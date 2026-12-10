@@ -622,7 +622,7 @@ _B64_BAND_RATIO_TOP: dict[int, float | None] = {
 # across 5 lists, worst ratios 0.56-0.62; 400k, 0.69-0.75 (the walk
 # share grows with size). 0.80 sits ~1.3x above the worst 200k-cell
 # ratio and ~20% below the ~1.0 a lost-detach shape shows; the pinned
-# cell is the 200k size, where the 100ms ceiling still holds ~3x margin.
+# workload is four 200k-entry calls, with the ceiling scaled to 400ms.
 # Id-shape caveat: the band was measured on cheap-to-hash ids (short str
 # ids, the _ident_items idiom); hash-expensive ids (10-int tuples are the
 # measured pathological shape) drive the walk's dict operations toward
@@ -2186,6 +2186,17 @@ def test_identity_paths_on_already_normalized_prose_are_ceiling_only(
     )
 
 
+# The 12/32 MiB entity-scan cells' ratio budget, the scrub_pii derivation
+# shape: the detached scan dominates the work, but the ~12 MiB decoded output's
+# marshalling is GIL-held by design, so the residue is 0.19-0.22 of the wall at
+# 12 MiB (0.13-0.18 at 32 MiB), where the shared 0.30 sat only ~1.4x above its
+# own band and tripped on a co-tenant burst (measured 0.34 at load ~90,
+# 176-213ms of 519-619ms walls, no code change). 0.55 sits ~2.5x above the quiet
+# band and ~1.5-1.8x below the ~0.8-1.0 a lost detach shows (the whole scan
+# held, gap ~= wall); the 100ms ceiling holds independently.
+_HTML_UNESCAPE_RATIO_BUDGET = 0.55
+
+
 @pytest.mark.parametrize("size_bytes", [12 * _MIB, 32 * _MIB], ids=["12MiB", "32MiB"])
 def test_html_unescape_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     size_bytes: int,
@@ -2211,10 +2222,23 @@ def test_html_unescape_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity
     walls (ratio 0.15-0.20). tors still roughly halves the worst gap
     (16.4-17.6 vs 35.7-49.4ms) and is ~3x faster in wall time (the
     callbacks are the cost); the accurate statement is "half the block time,
-    a third of the wall", not "unblocked vs fully blocked"."""
+    a third of the wall", not "unblocked vs fully blocked".
+
+    The ratio budget is this cell's own 0.55, not the shared 0.30: the
+    by-design GIL-held tail is the ~12 MiB output marshalling (0.19-0.22 of
+    the wall when quiet, 0.13-0.18 at 32 MiB), so 0.30 sat only ~1.4x above
+    its own band, and a co-tenant burst that leaves the process ~11% of a core
+    stretches the tail's wall past it (measured 0.34 at load ~90, 176-213ms of
+    519-619ms walls, no code change; focused reruns at load 55-70 pass). A
+    lost detach is the whole scan held by the loop -- ratio ~0.8-1.0 -- so it
+    still trips both this budget and the 100ms ceiling, and under 0.75 the
+    tier-1 wall-pin record (not a silent pass) covers the stretched window."""
     corpus = entities(size_bytes)
     asyncio.run(
-        _assert_loop_stays_responsive(lambda: asyncio.to_thread(tors.html_unescape, corpus))
+        _assert_loop_stays_responsive(
+            lambda: asyncio.to_thread(tors.html_unescape, corpus),
+            ratio_budget=_HTML_UNESCAPE_RATIO_BUDGET,
+        )
     )
 
 
@@ -4673,18 +4697,31 @@ def test_rank_fuse_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity() -
     the budget pins the str-id shape, not a detach guarantee for every
     hashable id type.
 
+    Each sample runs four calls in ONE worker invocation, with the absolute
+    ceiling scaled by the same factor. A single 30-45ms call is short enough
+    that a tick interval can extend beyond the operation and report a
+    nonsensical gap/wall ratio above 1.0 under load; the longer aggregate
+    removes that alignment artifact. A lost detach still holds the worker
+    across all four calls and exceeds the existing gap/ratio magnitude bound.
+
     The advisory verdict's magnitude bound (the mutation finding): the
     band-stretch excuse covers only GIL-signature strikes under 4 x 28.4ms
     = 114ms of gap AND under max(0.80, 1.15 x 0.74) = 0.851 of ratio (see
     ``_RANK_BAND_GAP_TOP_S``); a strike at/above either raises even in
     this advisory cell."""
     lists = _ranked_lists(200_000)
+
+    def run_four() -> None:
+        for _ in range(4):
+            tors.rank_fuse(lists)
+
     asyncio.run(
         _assert_loop_stays_responsive(
-            lambda: asyncio.to_thread(tors.rank_fuse, lists),
+            lambda: asyncio.to_thread(run_four),
             ratio_budget=_RANK_FUSE_RATIO_BUDGET,
             band_top_s=_RANK_BAND_GAP_TOP_S,
             band_ratio_top=_FUSION_BAND_RATIO_TOP,
+            abs_ceiling_s=4 * _ABS_CEILING_S,
         )
     )
 

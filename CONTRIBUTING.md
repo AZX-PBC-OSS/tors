@@ -17,8 +17,9 @@ always carrying the extra). The `--group docs` matters for the same exactness re
 the docs group is non-default, and `make lint`'s mkdocs gate needs it installed.
 
 The repo pins its Python interpreter with `.python-version` (`3.14.10`), so local
-`uv` commands resolve to that version automatically; set `UV_PYTHON` to override
-it explicitly (CI's matrix legs do exactly that to pin each leg's interpreter).
+`uv` commands resolve to that version automatically; use `UV_PYTHON=3.14.10` when
+an explicit environment pin is wanted (CI's matrix legs set `UV_PYTHON` to each
+leg's interpreter).
 
 After changing Rust code, rebuild with `make dev`: it re-syncs both extension
 wheels (`tors` and `tors-documents`) and clears the stale extension shadows a

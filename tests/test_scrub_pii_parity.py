@@ -1137,7 +1137,7 @@ class TestDomesticExtension:
             assert tors.scrub_pii(text, ["contact_phone"], salt="") == text, text
 
     def test_guard_nd_follows_tors_across_scripts(self) -> None:
-        """P2d: the guard's digit predicate is tors-observed, not the
+        """The guard's digit predicate is tors-observed, not the
         interpreter's `unicodedata` (the crate's own `Nd` table pins
         Unicode 16.0.0, distinct from `unicode-normalization`'s UCD 17.0.0
         normalization tables, while older interpreters run older UCDs) —
@@ -1334,7 +1334,7 @@ class TestBothLaneTrimmedRuns:
 
 
 class TestZeroLedShapes:
-    """P2c: ten-digit runs carry no leading-digit check — a `0`-led
+    """Ten-digit runs carry no leading-digit check — a `0`-led
     ten-digit shape scrubs like any other; only the eleven-digit
     non-`1`-led spelling is excluded. Pinned in both directions."""
 

@@ -31,7 +31,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import tors
-from loop_harness import first_clean, min_wall_ms
+from loop_harness import first_clean_ratio, min_thread_cpu_ms, min_wall_pair_ms
 
 json_repair_lib = pytest.importorskip("json_repair")  # pin: pyproject.toml's json-repair pin
 
@@ -1927,7 +1927,7 @@ class TestStreamingLinearity:
     quadrupled, the re-parse shape costs O(total^2 / chunk) (~16x wall
     per quadrupling; the suture/repair-json-stream publish measures ~15x)
     while a linear stream holds ~4x. Two gates, tests/test_scaling_pins.py's
-    idiom: the doubling gate on the streaming wall itself, and the
+    idiom: the doubling gate on the streaming cost itself, and the
     streaming-vs-one-shot ceiling (a fixed 64-chunk stream must not cost
     an order of magnitude more than one repair of the same text)."""
 
@@ -1956,28 +1956,26 @@ class TestStreamingLinearity:
         """128KiB -> 512KiB at 4KiB chunks (32 -> 128 pushes): measured
         2.55ms -> 10.87ms, ratio 4.26 (~2.1x per doubling), gate 3.0x per
         doubling. The per-chunk re-parse anti-pattern measures ~16x here
-        (quadratic in the total at a fixed chunk size)."""
+        (quadratic in the total at a fixed chunk size).
+
+        Measured in the calling thread's CPU time
+        (``loop_harness.min_thread_cpu_ms``): the stream is single-threaded
+        CPU work, so the ratio is the machine's cost class rather than the
+        co-tenants' -- measured in wall time on a saturated runner, the
+        ~11ms side absorbs proportionally more pre-emption than the ~2.5ms
+        one and reads as superlinear growth with no code change."""
         small_doc, large_doc = self._document(128 * 1024), self._document(512 * 1024)
         assert len(large_doc) // len(small_doc) >= 3
-
-        def measure() -> tuple[float, float]:
-            return min_wall_ms(lambda: self._stream(small_doc)), min_wall_ms(
-                lambda: self._stream(large_doc)
-            )
-
-        def check(walls: tuple[float, float]) -> None:
-            small, large = walls
-            factor = len(large_doc) / len(small_doc)
-            doublings = math.log2(factor)
-            allowed = LINEAR_GATE_PER_DOUBLING**doublings
-            assert large < allowed * small, (
-                f"streaming grew {small:.2f}ms -> {large:.2f}ms for a "
-                f"{factor:.1f}x document ({large / small:.2f}x, allowed "
-                f"{allowed:.1f}x at {LINEAR_GATE_PER_DOUBLING}x per doubling): "
-                "the machine regressed superlinear in the total bytes"
-            )
-
-        first_clean(measure, check, samples=3, label="the streaming linearity pin")
+        small_ms = min_thread_cpu_ms(lambda: self._stream(small_doc))
+        large_ms = min_thread_cpu_ms(lambda: self._stream(large_doc))
+        factor = len(large_doc) / len(small_doc)
+        allowed = LINEAR_GATE_PER_DOUBLING**math.log2(factor)
+        assert large_ms < allowed * small_ms, (
+            f"streaming grew {small_ms:.2f}ms -> {large_ms:.2f}ms of CPU for a "
+            f"{factor:.1f}x document ({large_ms / small_ms:.2f}x, allowed "
+            f"{allowed:.1f}x at {LINEAR_GATE_PER_DOUBLING}x per doubling): "
+            "the machine regressed superlinear in the total bytes"
+        )
 
     @pytest.mark.timing
     def test_streaming_stays_within_an_order_of_the_one_shot(self) -> None:
@@ -1985,12 +1983,14 @@ class TestStreamingLinearity:
         of the same text: measured 0.54x (the stream is the same single
         pass, minus the engine's re-serialization, plus the per-push
         delta returns), ceiling 10x: the re-parse anti-pattern lands
-        ~30x+ here and blows through."""
+        ~30x+ here and blows through. Measured over equal spans and judged
+        over up to 3 windows, so a co-tenant stall on either side cannot
+        read as the stream losing its order."""
         doc = self._document(512 * 1024)
 
         def measure() -> tuple[float, float]:
-            return min_wall_ms(lambda: self._stream(doc)), min_wall_ms(
-                lambda: tors.repair_json(doc)
+            return min_wall_pair_ms(
+                lambda: self._stream(doc), lambda: tors.repair_json(doc)
             )
 
         def check(walls: tuple[float, float]) -> None:
@@ -2001,7 +2001,9 @@ class TestStreamingLinearity:
                 "no longer linear in the chunk"
             )
 
-        first_clean(measure, check, samples=3, label="the streaming-vs-one-shot pin")
+        first_clean_ratio(
+            measure, check, samples=3, label="the streaming-vs-one-shot pin"
+        )
 
 
 class TestCloseTimeLinearity:
@@ -2013,8 +2015,8 @@ class TestCloseTimeLinearity:
     45k/90k/180k/360k marks (4.2x per doubling). The rebuild is one
     ascending pass (the segments between marks copied once, each
     resolved rendering spliced at its span), ~2.1x per doubling here.
-    tests/test_scaling_pins.py's idiom: min-of-samples walls, retried
-    on the first dirty sample."""
+    tests/test_scaling_pins.py's idiom: min-of-samples thread-CPU
+    measurements."""
 
     # The 4x-step growth gate: a linear close measures ~4x per
     # quadrupling (~2.1x per doubling at these sizes); the quadratic
@@ -2037,38 +2039,37 @@ class TestCloseTimeLinearity:
 
     @pytest.mark.timing
     def test_the_close_resolves_the_marks_linearly(self) -> None:
-        """The close render at 45k/90k/180k/360k marks (4x per step):
+        """The close render at 45k/90k/180k/360k marks (2x per step):
         measured 6.4ms -> 13.2ms -> 24.4ms -> 50.4ms (~2.1x per
         doubling), gate 6x per quadrupling. `snapshot` is pure and
-        renders closed exactly what `end` renders, so the wall is the
-        close's own (the push is paid once, outside the measurement)."""
+        renders closed exactly what `end` renders, so the cost is the
+        close's own (the push is paid once, outside the measurement).
 
-        def measure() -> list[float]:
-            return [
-                min_wall_ms(lambda r=r: r.snapshot())
-                for r in (self._prepared(m) for m in (45_000, 90_000, 180_000, 360_000))
-            ]
+        Measured in the calling thread's CPU time
+        (``loop_harness.min_thread_cpu_ms``): the close is single-threaded
+        CPU work (measured 6.1 -> 12.2 -> 25.7 -> 49.4ms, ~2x per doubling at
+        any load), where separately measured walls on a saturated runner read
+        6.1ms -> 37.6ms for one doubling with no code change."""
+        marks = (45_000, 90_000, 180_000, 360_000)
+        prepared = [self._prepared(m) for m in marks]
 
-        def check(walls: list[float]) -> None:
-            # Content-match first: the close actually resolved the
-            # marks (the re-rendered spelling is out, not the verbatim
-            # `\/` decode -- and every element's mark is in the count).
-            resolved = self._prepared(100)
-            out = resolved.snapshot()
-            assert out.startswith('["\\\\/0'), out[:24]
-            assert out.count('", "') == 99, "a mark stopped resolving"
-            for i in range(len(walls) - 1):
-                small, large = walls[i], walls[i + 1]
-                assert large < self.GATE_PER_QUAD * small, (
-                    f"the close render grew {small:.2f}ms -> {large:.2f}ms for a "
-                    f"2x mark count ({large / small:.2f}x, allowed "
-                    f"{self.GATE_PER_QUAD:.1f}x per 4x of marks): the close-time "
-                    "resolution regressed superlinear in the mark count"
-                )
+        # Content match first (independent of the measurement): the close
+        # actually resolved the marks (the re-rendered spelling is out, not
+        # the verbatim `\/` decode -- and every element's mark is counted).
+        out = self._prepared(100).snapshot()
+        assert out.startswith('["\\\\/0'), out[:24]
+        assert out.count('", "') == 99, "a mark stopped resolving"
 
-        first_clean(
-            measure, check, samples=3, label="the close-time linearity pin"
-        )
+        walls = [min_thread_cpu_ms(repairer.snapshot) for repairer in prepared]
+        # Judge the 4x span the gate names: adjacent 2x pairs would let the
+        # measured ~4.2x-per-doubling quadratic relapse through a 6x ceiling.
+        for small_ms, large_ms in zip(walls[:2], walls[2:], strict=True):
+            assert large_ms < self.GATE_PER_QUAD * small_ms, (
+                f"the close render grew {small_ms:.2f}ms -> {large_ms:.2f}ms "
+                f"of CPU for a 4x mark count ({large_ms / small_ms:.2f}x, allowed "
+                f"{self.GATE_PER_QUAD:.1f}x per 4x of marks): the close-time "
+                "resolution regressed superlinear in the mark count"
+            )
 
 
 # --- hypothesis: valid documents through random chunkings --------------------------

@@ -1479,24 +1479,27 @@ class TestRepairDeadline:
         # eager in the repairer constructor and linear in properties —
         # ~0.5s at 100k): the deadline's granularity there is the phase,
         # not the property (see docs/api.md's deadline section). So the
-        # pin asserts the ABORT (never a masked return) and a wall well
-        # under the unbounded ladder's ~5.5s band, not wall-clock
-        # precision: 3.0s sits 6x above the floor's runner noise (a
-        # shared runner measured 1.03s once) and still fails the
-        # unbounded shape.
+        # pin asserts the ABORT (never a masked return). The sibling
+        # ladder cell above retains the wall-clock separation; this
+        # shape's bounded and unbounded walls overlap too closely.
         schema = {
             "type": "object",
             "additionalProperties": False,
             "properties": {f"prop_{i:06d}": {"type": "string"} for i in range(100_000)},
         }
 
-        def fire() -> None:
-            with pytest.raises(TimeoutError):
-                repair_json_loads(
-                    '{"totally_unknown_key_xyz": "v"}', schema=schema, deadline_ms=5
-                )
-
-        assert_bounded(fire, 3.0, samples=3, label="the 100k-property one-key sweep")
+        # No wall band here: on a shared runner the schema's pre-repair floor
+        # and the unbounded sweep overlap (measured bounded 752-1019 ms
+        # against unbounded 998-1294 ms at 100k properties), so no ceiling
+        # separates "aborted inside the sweep" from "aborted after it". The
+        # per-key sweep's own interruption is pinned with real separation
+        # (bounded ~1 s against a ~5.5 s unbounded band) by the ladder cell
+        # above; what this cell still proves is the wide axis's contract: the
+        # abort fires, and never masks.
+        with pytest.raises(TimeoutError):
+            repair_json_loads(
+                '{"totally_unknown_key_xyz": "v"}', schema=schema, deadline_ms=5
+            )
         # The masking shape: a budget the base phases outrun must STILL
         # abort (the ladder's first consult reads a long-expired clock),
         # never return a repair that ignored the budget.
@@ -2001,8 +2004,8 @@ class TestEnumSuggestionDeadline:
     — a forced clock read per member, and the clock's remaining budget handed
     to each jaro-winkler comparison — and an expired clock raises rather than
     falling out as a silent ``None`` suggestion that would mask the timeout as
-    a plain data error. The wall pins below carry generous room (50ms at a 5ms
-    budget, measured ~8ms) for CI load."""
+    a plain data error. The wide-enum wall pin below carries generous room
+    (50ms at a 5ms budget, measured ~8ms) for CI load."""
 
     _WIDE_ENUM = [("a" * 1500) + str(i) for i in range(2000)]
 
@@ -2046,11 +2049,19 @@ class TestEnumSuggestionDeadline:
             "required": ["c"],
         }
 
-        def fire() -> None:
-            with pytest.raises(TimeoutError, match="deadline"):
-                repair_json_loads('{"c": "b"}', schema=schema, deadline_ms=5)
-
-        assert_bounded(fire, 0.1, samples=3, label="the 10^7-char enum member's bound")
+        # No wall band here: the member's materialization (an allocator-bound
+        # 10 MB str) is itself what the 5 ms budget trips on, so on a loaded
+        # runner the bounded wall (measured 121-475 ms under saturation) is
+        # dominated by allocation slowdown and overlaps the unbounded scan
+        # (183-337 ms) -- no ceiling separates "aborted at the handoff" from
+        # "aborted after the scan". What remains proven is the deadline
+        # contract on this axis: the abort fires and names the deadline, and
+        # a budget the materialization outruns still aborts rather than
+        # masking.
+        with pytest.raises(TimeoutError, match="deadline"):
+            repair_json_loads('{"c": "b"}', schema=schema, deadline_ms=5)
+        with pytest.raises(TimeoutError, match="deadline"):
+            repair_json_loads('{"c": "b"}', schema=schema, deadline_ms=1)
 
     def test_an_affordable_enum_suggests_identically_armed_or_not(self) -> None:
         # The suggestion-hint path is byte-identical with the clock armed

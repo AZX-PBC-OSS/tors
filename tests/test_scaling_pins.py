@@ -3,14 +3,19 @@ per (surface, adversarial shape) to catch accidental superlinear
 regressions.
 The pattern is test_chunk_text_overlap_scaling.py's, simplified to its
 two-size core: each cell times a small size n and a large one (2n or
-4n) with min-of-samples walls after a warmup and asserts the growth
-ratio stays below the complexity class's bound with a generous margin
-— a linear path doubles ~2.0-2.3x per doubling on a quiet box, so the
-3.0x-per-doubling gate (the parity suite's own C1 wording: "doubling
-... less than triples") sits ~1.3x above the measured band while any
-quadratic (4x per doubling) blows straight through it. Ratios are
-wall-clock only, never absolute times, so a shared-runner slowdown
-inflates both sizes together.
+4n) and asserts the growth ratio stays below the complexity class's
+bound with a generous margin — a linear path doubles ~2.0-2.3x per
+doubling on a quiet box, so the 3.0x-per-doubling gate (the parity
+suite's own C1 wording: "doubling ... less than triples") sits ~1.3x
+above the measured band while any quadratic (4x per doubling) blows
+straight through it. Ratios are wall-clock only, never absolute times,
+and both sides are measured over the SAME wall (``_assert_linear_pair``:
+the short size repeats to the long one's span), so a shared-runner
+slowdown inflates both sides together. Measuring the sizes separately
+is duration-asymmetric — the longer side absorbs proportionally more
+pre-emption — and read up to 11x on a 4x-oversubscribed runner against
+bands of ~2.1x (the same defect test_chunk_text_overlap_scaling.py's
+cells were recalibrated out of).
 
 Every shape below targets a known superlinear risk class: PEM-flood
 and escape-dense scrub_pii inputs, separator-heavy chunk_hierarchical
@@ -21,8 +26,8 @@ match-dense replace_many inputs, deeply-nested and backtick-heavy
 documents HTML, and the retrieval trio at their documented cost
 ceilings.
 
-Every cell below carries the ``timing`` marker: each one is a wall-clock
-ratio band, a load-sensitive measurement cell by the marker's own
+Every measurement cell below carries the ``timing`` marker: each one is a
+wall-clock ratio band, a load-sensitive measurement cell by the marker's own
 definition regardless of how small its two walls are -- magnitude is not
 a reason to expose per-PR legs to scheduler noise.
 """
@@ -31,12 +36,16 @@ from __future__ import annotations
 
 import itertools
 import json
-from time import monotonic
 
 import pytest
 
 import tors
-from loop_harness import first_clean
+from loop_harness import (
+    assert_bounded,
+    first_clean_ratio,
+    min_wall_ms,
+    min_wall_pair_ms,
+)
 
 # The growth gate per doubling: a linear path measures ~2.0-2.3x on a
 # quiet box (the chunk_text pin's own post-fix band: 2.03-2.26x); 3.0x
@@ -46,18 +55,36 @@ from loop_harness import first_clean
 LINEAR_GATE_PER_DOUBLING = 3.0
 
 
-def _min_wall_ms(fn, *, samples: int = 5) -> float:
-    """Min-of-N wall milliseconds after one warmup call: the fastest of
-    several draws approximates the uncontended cost, the measurement
-    discipline test_chunk_text_overlap_scaling.py's _min_wall_ms and
-    test_performance.py's timing cells share."""
-    fn()
-    best = float("inf")
-    for _ in range(samples):
-        started = monotonic()
-        fn()
-        best = min(best, monotonic() - started)
-    return best * 1e3
+def _assert_linear_pair(
+    small,
+    large,
+    *,
+    factor: int,
+    gate: float = LINEAR_GATE_PER_DOUBLING,
+    label: str,
+) -> None:
+    """The equal-span growth assert: ``large``'s wall must stay under
+    ``gate`` per doubling of its size over ``small``'s, both measured over the
+    same wall (``loop_harness.min_wall_pair_ms`` repeats the short side to the
+    long one's span) and judged on the first clean window over up to 3
+    (``loop_harness.first_clean_ratio``, which excuses a window set whose own
+    draws swing too far to judge).
+
+    A separately measured pair is duration-asymmetric: every slice the long
+    side runs is another chance to catch co-tenant pre-emption, so the ratio
+    inflates although neither side's cost class changed (measured 23ms ->
+    256ms, 11x, on a 4x-oversubscribed runner, against the same shape's ~2.1x
+    clean band). Equal spans make a shared slowdown inflate both sides
+    together."""
+
+    def measure() -> list[float]:
+        small_ms, large_ms = min_wall_pair_ms(small, large)
+        return [small_ms, large_ms]
+
+    def check(walls: list[float]) -> None:
+        _assert_linear_per_doubling(walls[0], walls[1], factor, gate)
+
+    first_clean_ratio(measure, check, samples=3, label=label)
 
 
 def _assert_linear_per_doubling(small_ms: float, large_ms: float, factor: int, gate: float) -> None:
@@ -87,27 +114,44 @@ def _assert_linear_sweep(
     *,
     sizes: tuple[float, ...] = (1, 2, 4, 8),
     gate: float = LINEAR_GATE_PER_DOUBLING,
-) -> list[float]:
+) -> None:
     """Assert ``call`` stays linear across a four-point size sweep.
 
     Every input is built ONCE, OUTSIDE the timer: a corpus build is a Python
     `str` allocation, so timing it would add a per-byte constant to both sides
     of every ratio and dilute the growth signal the cell exists to carry (the
-    file's own convention, e.g. `_lsh_signatures`). The measured walls (ms) are
-    returned so a cell can record them."""
+    file's own convention, e.g. `_lsh_signatures`). Each adjacent pair keeps
+    its own shared-wall measurement (``min_wall_pair_ms``), so a co-tenant
+    slowdown inflates both sides of every checked ratio together."""
     texts = [build(int(mib * _MIB)) for mib in sizes]
-    measured: list[float] = []
 
     def measure() -> list[float]:
-        return [_min_wall_ms(lambda text=text: call(text)) for text in texts]
+        walls: list[float] = []
+        for index in range(len(texts) - 1):
+            small_ms, large_ms = min_wall_pair_ms(
+                lambda text=texts[index]: call(text),
+                lambda text=texts[index + 1]: call(text),
+            )
+            walls.extend([small_ms, large_ms])
+        return walls
 
     def check(walls: list[float]) -> None:
-        for small, large in itertools.pairwise(walls):
+        for small, large in itertools.batched(walls, 2):
             _assert_linear_per_doubling(small, large, 2, gate)
-        measured[:] = walls
 
-    first_clean(measure, check, samples=3, label="the linear size sweep")
-    return measured
+    first_clean_ratio(measure, check, samples=3, label="the linear size sweep")
+
+
+def test_linear_sweep_judges_each_pair_within_its_own_measurement(monkeypatch) -> None:
+    """A later pair must use its own equal-span small wall, not the previous
+    pair's independently measured large wall."""
+    pairs = iter([(1.0, 2.0), (0.1, 1.0), (1.0, 2.0)] * 3)
+    monkeypatch.setattr(
+        f"{__name__}.min_wall_pair_ms", lambda _small, _large: next(pairs)
+    )
+
+    with pytest.raises(AssertionError, match=r"0\.10ms -> 1\.00ms.*10\.00x"):
+        _assert_linear_sweep(lambda size: size, lambda _text: None)
 
 
 # --- chunk_hierarchical: separator-heavy custom hierarchies ------------------------
@@ -132,10 +176,12 @@ class TestChunkHierarchicalSeparatorScaling:
         0.6ms, ratio 4.2 (linear; 2.05x per doubling), gate 3.0x per
         doubling. A per-window rescan of the separator list (the
         quadratic rescan shape) measures ~4x per doubling here."""
-        small, large = _min_wall_ms(lambda: _chunk_hier_shape(10_000)), _min_wall_ms(
-            lambda: _chunk_hier_shape(40_000)
+        _assert_linear_pair(
+            lambda: _chunk_hier_shape(10_000),
+            lambda: _chunk_hier_shape(40_000),
+            factor=4,
+            label="the separator-heavy hierarchy pin",
         )
-        _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
 
 # --- scrub_pii: PEM flood + escape-dense text --------------------------------------
@@ -158,11 +204,12 @@ class TestScrubPiiFloodScaling:
         ratio 3.9 (linear; ~1.97x per doubling), gate 3.0x per doubling.
         The pre-fix cubic measured 8x the input -> a few hundred x the
         time (~4.7x per doubling of the header count at these sizes)."""
-        small, large = (
-            _min_wall_ms(lambda: tors.scrub_pii(_pem_flood(25_000))),
-            _min_wall_ms(lambda: tors.scrub_pii(_pem_flood(100_000))),
+        _assert_linear_pair(
+            lambda: tors.scrub_pii(_pem_flood(25_000)),
+            lambda: tors.scrub_pii(_pem_flood(100_000)),
+            factor=4,
+            label="the PEM-flood pin",
         )
-        _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
     @pytest.mark.timing
     def test_escape_dense_text_stays_linear(self) -> None:
@@ -178,11 +225,12 @@ class TestScrubPiiFloodScaling:
                     pieces.append("sk-abcdefghijklmnopqrstuvwx")
             return "".join(pieces)
 
-        small, large = (
-            _min_wall_ms(lambda: tors.scrub_pii(shape(25_000))),
-            _min_wall_ms(lambda: tors.scrub_pii(shape(100_000))),
+        _assert_linear_pair(
+            lambda: tors.scrub_pii(shape(25_000)),
+            lambda: tors.scrub_pii(shape(100_000)),
+            factor=4,
+            label="the escape-dense text pin",
         )
-        _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
 
 # --- scrub_secrets: octal-escape near-miss -----------------------------------------
@@ -197,11 +245,12 @@ class TestScrubSecretsEscapeScaling:
         def shape(n: int) -> str:
             return "\\" + "1" * n
 
-        small, large = (
-            _min_wall_ms(lambda: tors.scrub_secrets(shape(10_000))),
-            _min_wall_ms(lambda: tors.scrub_secrets(shape(40_000))),
+        _assert_linear_pair(
+            lambda: tors.scrub_secrets(shape(10_000)),
+            lambda: tors.scrub_secrets(shape(40_000)),
+            factor=4,
+            label="the octal near-miss run pin",
         )
-        _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
     @pytest.mark.timing
     @pytest.mark.parametrize("surface", ["secrets", "pii"])
@@ -221,11 +270,12 @@ class TestScrubSecretsEscapeScaling:
                 return tors.scrub_secrets(text, "all")
             return tors.scrub_pii(text, ["api_keys"])
 
-        small, large = (
-            _min_wall_ms(lambda: scrub(shape(5_000))),
-            _min_wall_ms(lambda: scrub(shape(20_000))),
+        _assert_linear_pair(
+            lambda: scrub(shape(5_000)),
+            lambda: scrub(shape(20_000)),
+            factor=4,
+            label=f"the {surface} {unit!r} prefix flood pin",
         )
-        _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
     @pytest.mark.timing
     @pytest.mark.parametrize(
@@ -246,11 +296,12 @@ class TestScrubSecretsEscapeScaling:
         def shape(n: int) -> str:
             return unit * n
 
-        small, large = (
-            _min_wall_ms(lambda: tors.scrub_secrets(shape(1_000), rules)),
-            _min_wall_ms(lambda: tors.scrub_secrets(shape(4_000), rules)),
+        _assert_linear_pair(
+            lambda: tors.scrub_secrets(shape(1_000), rules),
+            lambda: tors.scrub_secrets(shape(4_000), rules),
+            factor=4,
+            label=f"the unselected {unit!r} grammar pin",
         )
-        _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
     @pytest.mark.timing
     def test_truncated_pem_flood_stays_linear(self) -> None:
@@ -260,11 +311,12 @@ class TestScrubSecretsEscapeScaling:
         def scrub(text: str) -> str:
             return tors.scrub_secrets(text, ["pem_key", "pem_key_truncated"])
 
-        small, large = (
-            _min_wall_ms(lambda: scrub(shape(2_000))),
-            _min_wall_ms(lambda: scrub(shape(8_000))),
+        _assert_linear_pair(
+            lambda: scrub(shape(2_000)),
+            lambda: scrub(shape(8_000)),
+            factor=4,
+            label="the truncated-PEM flood pin",
         )
-        _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
 
 # --- scrub_secrets / scrub_pii: hyphen left-boundary near-miss floods ---------------
@@ -339,11 +391,13 @@ class TestScrubLogTextTracebackScaling:
         (the chain's per-line regex work plus O(matches) output
         marshalling), so this cell carries its own 2.5x-per-doubling
         gate. The quadratic relapse (~4x per doubling) trips it."""
-        small, large = (
-            _min_wall_ms(lambda: tors.scrub_log_text(_traceback_corpus(12_000))),
-            _min_wall_ms(lambda: tors.scrub_log_text(_traceback_corpus(48_000))),
+        _assert_linear_pair(
+            lambda: tors.scrub_log_text(_traceback_corpus(12_000)),
+            lambda: tors.scrub_log_text(_traceback_corpus(48_000)),
+            factor=4,
+            gate=2.5,
+            label="the traceback-shaped corpus pin",
         )
-        _assert_linear_per_doubling(small, large, 4, 2.5)
 
 
 # --- repair_json: deep + wide schemas ----------------------------------------------
@@ -368,21 +422,22 @@ class TestRepairJsonSchemaScaling:
         accumulated schema path (the quadratic shape) measures 4x. Load-
         sensitive sub-millisecond ratios: the timing lane, the same
         discipline as the wide-schema sibling below."""
-        small = _min_wall_ms(lambda: tors.repair_json_loads("{}", schema=_deep_schema(40)))
-        large = _min_wall_ms(lambda: tors.repair_json_loads("{}", schema=_deep_schema(80)))
-        _assert_linear_per_doubling(small, large, 2, LINEAR_GATE_PER_DOUBLING)
+        _assert_linear_pair(
+            lambda: tors.repair_json_loads("{}", schema=_deep_schema(40)),
+            lambda: tors.repair_json_loads("{}", schema=_deep_schema(80)),
+            factor=2,
+            label="the deep-schema walk pin",
+        )
 
     @pytest.mark.timing
     def test_wide_schema_stays_linear_in_properties(self) -> None:
-        """GREEN since the F3 fix landed (the lazy schema-side property
-        index + the document-side EntryIndex in json_schema_impl.rs): the
-        per-key alignment scans became lookups. Pre-fix this cell measured
-        ~4-4.6x per doubling (quadratic) at 2500 -> 40000 properties;
-        post-fix ~2.1-2.3x per doubling, byte-identical output."""
-        """The WIDE axis: a properties map scaling with the document's
-        keys (the natural schema+doc shape) at 2500 -> 5000 properties
-        (2x). Currently RED — see the xfail reason; this cell is the
-        pin that goes green the day the quadratic is fixed."""
+        """The WIDE axis: a properties map scaling with the document's keys
+        (the natural schema+doc shape) at 2500 -> 5000 properties (2x). Green
+        since the lazy schema-side property index + the document-side
+        EntryIndex landed (the per-key alignment scans became lookups):
+        pre-fix ~4-4.6x per doubling (quadratic), post-fix ~2.1-2.3x per
+        doubling, byte-identical output."""
+
         def shape(w: int) -> None:
             schema = {
                 "type": "object",
@@ -391,8 +446,12 @@ class TestRepairJsonSchemaScaling:
             doc = json.dumps({f"k{i}": f"v{i}" for i in range(w)})
             tors.repair_json_loads(doc, schema=schema)
 
-        small, large = _min_wall_ms(lambda: shape(2_500)), _min_wall_ms(lambda: shape(5_000))
-        _assert_linear_per_doubling(small, large, 2, LINEAR_GATE_PER_DOUBLING)
+        _assert_linear_pair(
+            lambda: shape(2_500),
+            lambda: shape(5_000),
+            factor=2,
+            label="the wide-schema properties pin",
+        )
 
 
 # --- replace_many: match-dense inputs ----------------------------------------------
@@ -409,8 +468,12 @@ class TestReplaceManyMatchDenseScaling:
         def shape(n: int) -> str:
             return tors.replace_many("ab" * n, {"a": "x", "b": "yy"})
 
-        small, large = _min_wall_ms(lambda: shape(50_000)), _min_wall_ms(lambda: shape(200_000))
-        _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
+        _assert_linear_pair(
+            lambda: shape(50_000),
+            lambda: shape(200_000),
+            factor=4,
+            label="the match-dense replace_many pin",
+        )
 
 
 # --- documents.to_text: deeply-nested HTML -----------------------------------------
@@ -433,10 +496,12 @@ class TestDocumentsDeepHtmlScaling:
             )
             return documents.to_text(data=body, format="html")
 
-        small, large = _min_wall_ms(lambda: shape(500), samples=5), _min_wall_ms(
-            lambda: shape(2000), samples=5
+        _assert_linear_pair(
+            lambda: shape(500),
+            lambda: shape(2000),
+            factor=4,
+            label="the deeply-nested HTML pin",
         )
-        _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
     @pytest.mark.timing
     def test_backtick_runs_stay_linear(self) -> None:
@@ -464,10 +529,12 @@ class TestDocumentsDeepHtmlScaling:
             )
             return documents.to_text(data=body, format="html")
 
-        small, large = _min_wall_ms(lambda: shape(200), samples=3), _min_wall_ms(
-            lambda: shape(400), samples=3
+        _assert_linear_pair(
+            lambda: shape(200),
+            lambda: shape(400),
+            factor=4,
+            label="the backtick-run pin",
         )
-        _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
 
 # --- the retrieval trio at their documented ceilings -------------------------------
@@ -491,26 +558,24 @@ class TestRetrievalCeilingScaling:
         (linear), gate 3.0x per doubling. An unbudgeted fillable shingle
         re-hashing the whole window per token grows with the
         PRODUCT of the axes, not either alone."""
-        small = _min_wall_ms(
-            lambda: tors.minhash_signature(_tokens(20_000), num_perm=8, shingle_size=1000)
+        _assert_linear_pair(
+            lambda: tors.minhash_signature(_tokens(20_000), num_perm=8, shingle_size=1000),
+            lambda: tors.minhash_signature(_tokens(40_000), num_perm=8, shingle_size=1000),
+            factor=2,
+            label="the minhash token-axis pin",
         )
-        large = _min_wall_ms(
-            lambda: tors.minhash_signature(_tokens(40_000), num_perm=8, shingle_size=1000)
-        )
-        _assert_linear_per_doubling(small, large, 2, LINEAR_GATE_PER_DOUBLING)
 
     @pytest.mark.timing
     def test_minhash_shingle_axis_stays_linear(self) -> None:
         """shingle_size 1000 -> 2000 at 20k tokens (2x, both inside the
         budget): measured 107ms -> 206ms, ratio 1.9 (linear), gate 3.0x
         per doubling."""
-        small = _min_wall_ms(
-            lambda: tors.minhash_signature(_tokens(20_000), num_perm=8, shingle_size=1000)
+        _assert_linear_pair(
+            lambda: tors.minhash_signature(_tokens(20_000), num_perm=8, shingle_size=1000),
+            lambda: tors.minhash_signature(_tokens(20_000), num_perm=8, shingle_size=2000),
+            factor=2,
+            label="the minhash shingle-axis pin",
         )
-        large = _min_wall_ms(
-            lambda: tors.minhash_signature(_tokens(20_000), num_perm=8, shingle_size=2000)
-        )
-        _assert_linear_per_doubling(small, large, 2, LINEAR_GATE_PER_DOUBLING)
 
     @pytest.mark.timing
     def test_tfidf_corpus_axis_stays_linear(self) -> None:
@@ -522,8 +587,12 @@ class TestRetrievalCeilingScaling:
             ]
             return tors.tf_idf(corpus)
 
-        small, large = _min_wall_ms(lambda: shape(100)), _min_wall_ms(lambda: shape(200))
-        _assert_linear_per_doubling(small, large, 2, LINEAR_GATE_PER_DOUBLING)
+        _assert_linear_pair(
+            lambda: shape(100),
+            lambda: shape(200),
+            factor=2,
+            label="the tf_idf corpus-axis pin",
+        )
 
     @pytest.mark.timing
     def test_bm25_corpus_axis_stays_linear(self) -> None:
@@ -536,8 +605,12 @@ class TestRetrievalCeilingScaling:
             ]
             return tors.bm25_rank("w0_1 w1_2", corpus)
 
-        small, large = _min_wall_ms(lambda: shape(100)), _min_wall_ms(lambda: shape(200))
-        _assert_linear_per_doubling(small, large, 2, LINEAR_GATE_PER_DOUBLING)
+        _assert_linear_pair(
+            lambda: shape(100),
+            lambda: shape(200),
+            factor=2,
+            label="the bm25 corpus-axis pin",
+        )
 
 
 # --- rank_fuse: fusion at scale ------------------------------------------------------
@@ -574,21 +647,16 @@ class TestRankFusionScaling:
         table (the quadratic shape) would measure ~4x per doubling
         here. Load robustness (tests/loop_harness.py): the ratio is
         load-independent, so the cell passes on the first clean window
-        over up to 3 (first_clean, samples=3)."""
+        over up to 3 (first_clean_ratio, samples=3)."""
         small_lists = _fusion_lists(10_000)
         large_lists = _fusion_lists(40_000)
 
-        def measure() -> tuple[float, float]:
-            return (
-                _min_wall_ms(lambda: tors.rank_fuse(small_lists)),
-                _min_wall_ms(lambda: tors.rank_fuse(large_lists)),
-            )
-
-        def check(walls: tuple[float, float]) -> None:
-            small, large = walls
-            _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
-
-        first_clean(measure, check, samples=3, label="the rank_fuse scaling pin")
+        _assert_linear_pair(
+            lambda: tors.rank_fuse(small_lists),
+            lambda: tors.rank_fuse(large_lists),
+            factor=4,
+            label="the rank_fuse scaling pin",
+        )
 
     @pytest.mark.timing
     def test_weighted_rank_fuse_stays_linear_in_total_list_length(self) -> None:
@@ -603,24 +671,19 @@ class TestRankFusionScaling:
         ~38-45ms, ratios ~5.2-6.1 at load ~40-60), gate 3.0x per
         doubling. Load robustness (tests/loop_harness.py): the ratio is
         load-independent, so the cell passes on the first clean window
-        over up to 3 (first_clean, samples=3). A per-list rescan of
+        over up to 3 (first_clean_ratio, samples=3). A per-list rescan of
         the id table (the quadratic shape) would measure ~4x per
         doubling here."""
         weights = [2.0, 1.0, 1.0, 1.0, 0.5]
         small_lists = _fusion_lists(100_000)
         large_lists = _fusion_lists(400_000)
 
-        def measure() -> tuple[float, float]:
-            return (
-                _min_wall_ms(lambda: tors.rank_fuse(small_lists, weights=weights)),
-                _min_wall_ms(lambda: tors.rank_fuse(large_lists, weights=weights)),
-            )
-
-        def check(walls: tuple[float, float]) -> None:
-            small, large = walls
-            _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
-
-        first_clean(measure, check, samples=3, label="the weighted rank_fuse scaling pin")
+        _assert_linear_pair(
+            lambda: tors.rank_fuse(small_lists, weights=weights),
+            lambda: tors.rank_fuse(large_lists, weights=weights),
+            factor=4,
+            label="the weighted rank_fuse scaling pin",
+        )
 
     @pytest.mark.timing
     def test_ndcg_at_k_stays_linear_in_ranking_length(self) -> None:
@@ -638,7 +701,7 @@ class TestRankFusionScaling:
         ratio holds ~5.3-6.3 under the same load. Load robustness
         (tests/loop_harness.py): at this span the ratio is close
         enough to load-independent that the cell passes on the first
-        clean window over up to 3 (first_clean, samples=3). The
+        clean window over up to 3 (first_clean_ratio, samples=3). The
         quadratic red side
         (~16x per 4x) still fails the 9x gate by far."""
         small_ranked = [f"id_{i}" for i in range(200_000)]
@@ -646,17 +709,12 @@ class TestRankFusionScaling:
         large_ranked = [f"id_{i}" for i in range(800_000)]
         large_relevant = {large_ranked[i] for i in range(0, 800_000, 3)}
 
-        def measure() -> tuple[float, float]:
-            return (
-                _min_wall_ms(lambda: tors.ndcg_at_k(small_ranked, small_relevant)),
-                _min_wall_ms(lambda: tors.ndcg_at_k(large_ranked, large_relevant)),
-            )
-
-        def check(walls: tuple[float, float]) -> None:
-            small, large = walls
-            _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
-
-        first_clean(measure, check, samples=3, label="the ndcg_at_k scaling pin")
+        _assert_linear_pair(
+            lambda: tors.ndcg_at_k(small_ranked, small_relevant),
+            lambda: tors.ndcg_at_k(large_ranked, large_relevant),
+            factor=4,
+            label="the ndcg_at_k scaling pin",
+        )
 
 
 # --- score_fuse: fusion at scale -----------------------------------------------------
@@ -693,24 +751,25 @@ class TestScoreFusionScaling:
         measure ~4x per doubling here. Load robustness
         (tests/loop_harness.py): the ratio is load-independent, so the
         cell passes on the first clean window over up to 3
-        (first_clean, samples=3)."""
+        (first_clean_ratio, samples=3)."""
         small_lists = _scored_lists(10_000)
         large_lists = _scored_lists(40_000)
 
-        def measure() -> list[tuple[float, float]]:
-            return [
-                (
-                    _min_wall_ms(lambda m=m: tors.score_fuse(small_lists, method=m)),
-                    _min_wall_ms(lambda m=m: tors.score_fuse(large_lists, method=m)),
+        def measure() -> list[float]:
+            walls: list[float] = []
+            for m in ("combmnz", "borda", "linear"):
+                small_ms, large_ms = min_wall_pair_ms(
+                    lambda m=m: tors.score_fuse(small_lists, method=m),
+                    lambda m=m: tors.score_fuse(large_lists, method=m),
                 )
-                for m in ("combmnz", "borda", "linear")
-            ]
+                walls.extend([small_ms, large_ms])
+            return walls
 
-        def check(walls: list[tuple[float, float]]) -> None:
-            for small, large in walls:
+        def check(walls: list[float]) -> None:
+            for small, large in itertools.batched(walls, 2):
                 _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
-        first_clean(measure, check, samples=3, label="the score_fuse scaling pin")
+        first_clean_ratio(measure, check, samples=3, label="the score_fuse scaling pin")
 
 
 # --- ground_sentences / grounding_coverage: the grounding batch -------------
@@ -734,6 +793,16 @@ def _coverage_shape(tokens: int) -> float:
     return tors.grounding_coverage(("word " * tokens)[: 4 * tokens], ("word " * tokens))
 
 
+# The one-sided coverage cell's own per-doubling allowance (see the cell):
+# over its 4x query span the linear band measured 3.43-4.22x (quiet process,
+# fragmented heap, and the full timing lane's ambient load alike), while a
+# quadratic-in-query fill measures 15.8-16x. 2.6 per doubling allows 6.76x
+# over the span -- 1.6x above the band and 2.4x under the quadratic's, so a
+# quiet box convicts the regression the cell names instead of relying on
+# suite-order heap inflation to carry the reading past a looser gate.
+COVERAGE_ONE_SIDED_GATE_PER_DOUBLING = 2.6
+
+
 class TestGroundingBatchScaling:
     @pytest.mark.timing
     def test_ground_sentences_stays_linear_in_the_text(self) -> None:
@@ -750,60 +819,104 @@ class TestGroundingBatchScaling:
         holds the ratio in every measurement window, so the cell passes
         on the first clean window over up to 3."""
         def measure() -> tuple[float, float]:
-            small = _min_wall_ms(lambda: _ground_sentences_shape(32_000), samples=5)
-            large = _min_wall_ms(lambda: _ground_sentences_shape(64_000), samples=5)
-            return small, large
+            return min_wall_pair_ms(
+                lambda: _ground_sentences_shape(32_000),
+                lambda: _ground_sentences_shape(64_000),
+            )
 
         def check(walls: tuple[float, float]) -> None:
             small, large = walls
             _assert_linear_per_doubling(small, large, 2, LINEAR_GATE_PER_DOUBLING)
 
-        first_clean(measure, check, samples=3, label="the ground_sentences scaling pin")
+        first_clean_ratio(measure, check, samples=3, label="the ground_sentences scaling pin")
 
     @pytest.mark.timing
     def test_coverage_one_sided_doubling_stays_linear(self) -> None:
-        """Doubling the TEXT (the candidate stream) at a fixed source:
-        the DP's rows double, the width is fixed (measured ~2x, gate 3.0x
-        per doubling). Load robustness (tests/loop_harness.py): a real
-        superlinear fill holds the ratio in every measurement window, so
-        the cell passes on the first clean window over up to 3."""
-        source = "word " * 4_000
+        """Quadrupling the query (the candidate stream) at a fixed 8k-token
+        source: the DP's cell count is the product |S| x |T|, so the class is
+        linear in the query and the span doubles twice. Measured 3.43-4.22x
+        over the 4x span on a quiet process, on a deliberately fragmented
+        heap, and under the full timing lane's ambient load (the equal-span
+        pair plus ``first_clean_ratio`` make the ratio load-independent).
+
+        The span and allowance are sized so the gate rejects the regression
+        it names ON A QUIET BOX: a quadratic-in-query fill (a per-query-token
+        rescan of the DP) measures ~4x per doubling, i.e. 15.8-16x over this
+        span, against the 6.76x allowance -- 1.6x above the linear band and
+        2.4x under the quadratic's. The one-doubling 2k -> 4k span this cell
+        used is not usable: the linear band reaches 4.6x there (a sub-shape
+        skew between the two sides) while the quadratic's 4x per doubling
+        lands inside any gate that clears it. The red side is pinned by
+        ``test_the_coverage_one_sided_gate_convicts_a_quadratic_in_query_fill``."""
+        source = "word " * 8_000
 
         def measure() -> tuple[float, float]:
-            small = _min_wall_ms(lambda: tors.grounding_coverage(source, "word " * 2_000))
-            large = _min_wall_ms(lambda: tors.grounding_coverage(source, "word " * 4_000))
-            return small, large
+            return min_wall_pair_ms(
+                lambda: tors.grounding_coverage(source, "word " * 2_000),
+                lambda: tors.grounding_coverage(source, "word " * 8_000),
+            )
 
         def check(walls: tuple[float, float]) -> None:
             small, large = walls
-            _assert_linear_per_doubling(small, large, 2, LINEAR_GATE_PER_DOUBLING)
+            _assert_linear_per_doubling(
+                small, large, 4, COVERAGE_ONE_SIDED_GATE_PER_DOUBLING
+            )
 
-        first_clean(measure, check, samples=3, label="the coverage one-sided scaling pin")
+        # Five windows, not three: this cell's large side is the family's
+        # longest single draw (~70ms), so give it more chances to find a
+        # judgeable window when co-tenant stalls land on its large draws.
+        # A stable dirty regression still fails all five windows.
+        first_clean_ratio(
+            measure, check, samples=5, label="the coverage one-sided scaling pin"
+        )
+
+    @pytest.mark.timing
+    def test_the_coverage_one_sided_gate_convicts_a_quadratic_in_query_fill(self) -> None:
+        """The one-sided coverage cell's gate, judged on a real workload of
+        the class it must reject: a fill that rescans the whole query once per
+        query token (measured 15.3-15.8x over a 4x span) trips the gate, so
+        the cell convicts a quadratic-in-query regression on a quiet process
+        rather than relying on suite-order heap inflation to carry a reading
+        past a looser allowance."""
+
+        def quadratic_in_query(query: str) -> float:
+            """One full query scan per query token: the quadratic class."""
+            return float(sum(query.count(token) for token in query.split()))
+
+        small, large = min_wall_pair_ms(
+            lambda: quadratic_in_query("word " * 500),
+            lambda: quadratic_in_query("word " * 2_000),
+        )
+        with pytest.raises(AssertionError, match="grew superlinear"):
+            _assert_linear_per_doubling(
+                small, large, 4, COVERAGE_ONE_SIDED_GATE_PER_DOUBLING
+            )
 
     @pytest.mark.timing
     def test_coverage_two_sided_doubling_stays_at_the_product(self) -> None:
-        """Doubling BOTH operands (4x the DP cells): measured ~13ms ->
-        ~59ms (~4.4x), gate 5.0x per doubling, the documented
-        quadratic-product time class, pinned so an accidental CUBIC
-        formulation (per-cell reallocation, an n·m matrix) blows through.
-        Recalibrated (was 2k -> 4k): the per-cell powf table made those
-        walls sub-scheduler-slice (~2.7ms on the small side), so the
-        ratio read noise (5.02x observed); both sides now time
-        multi-slice floors that inflate together. Load robustness
-        (tests/loop_harness.py): a real cubic formulation holds the ratio
-        in every measurement window, so the cell passes on the first
-        clean window over up to 3."""
+        """Quadrupling the operands (4k -> 16k tokens each, 16x the DP
+        cells; both ends stay under the 16k token cap): the documented
+        quadratic-product class, isolated band 15.6-17.8x, pinned so an
+        accidental CUBIC formulation (per-cell reallocation, an n·m
+        matrix: 64x here) blows through. Sized by span, not by the old
+        2x step: the quadratic band and a cubic's are only 2x apart, so at
+        4k -> 8k a large-heap process's measured 1.7x inflation closed the
+        window; over a 4x span that inflation leaves the quadratic band below
+        the 36x allowance while the cubic's 64x still exceeds it. Load
+        robustness (tests/loop_harness.py):
+        equal-span sides plus ``first_clean_ratio`` over up to 3 windows."""
 
         def measure() -> tuple[float, float]:
-            small = _min_wall_ms(lambda: _coverage_shape(4_000))
-            large = _min_wall_ms(lambda: _coverage_shape(8_000))
-            return small, large
+            return min_wall_pair_ms(
+                lambda: _coverage_shape(4_000),
+                lambda: _coverage_shape(16_000),
+            )
 
         def check(walls: tuple[float, float]) -> None:
             small, large = walls
-            _assert_linear_per_doubling(small, large, 2, 5.0)
+            _assert_linear_per_doubling(small, large, 4, 6.0)
 
-        first_clean(measure, check, samples=3, label="the coverage two-sided scaling pin")
+        first_clean_ratio(measure, check, samples=3, label="the coverage two-sided scaling pin")
 
 
 # --- dedup_near_dup: the documented pair-sweep cost class -------------------------
@@ -853,10 +966,16 @@ class TestDedupNearDupPairSweepScaling:
         pair checks at full quadratic), gate 4.5x per doubling -- the
         quadratic bound 4.0 plus measurement margin, far under any
         cubic's 64x."""
-        small, large = _min_wall_ms(lambda: tors.dedup_near_dup(_dedup_corpus(1_000))), (
-            _min_wall_ms(lambda: tors.dedup_near_dup(_dedup_corpus(4_000)))
-        )
-        _assert_quadratic_per_doubling(small, large, 4, 4.5)
+        def measure() -> tuple[float, float]:
+            return min_wall_pair_ms(
+                lambda: tors.dedup_near_dup(_dedup_corpus(1_000)),
+                lambda: tors.dedup_near_dup(_dedup_corpus(4_000)),
+            )
+
+        def check(walls: tuple[float, float]) -> None:
+            _assert_quadratic_per_doubling(walls[0], walls[1], 4, 4.5)
+
+        first_clean_ratio(measure, check, samples=3, label="the dedup pair-sweep class pin")
 
     @pytest.mark.timing
     def test_documented_candidate_set_has_an_explicit_wall_budget(self) -> None:
@@ -870,9 +989,15 @@ class TestDedupNearDupPairSweepScaling:
         still an honest 'sub-second-scale call' contract, so a regression
         past it is a defect, not noise."""
         corpus = _dedup_corpus(1_000)
-        assert _min_wall_ms(lambda: tors.dedup_near_dup(corpus, method="simhash")) < 2_000.0
-        assert _min_wall_ms(lambda: tors.dedup_near_dup(corpus, method="shingle")) < 2_000.0
-        assert _min_wall_ms(lambda: tors.dedup_near_dup(corpus, method="minhash")) < 2_000.0
+        assert min_wall_ms(
+            lambda: tors.dedup_near_dup(corpus, method="simhash"), samples=5
+        ) < 2_000.0
+        assert min_wall_ms(
+            lambda: tors.dedup_near_dup(corpus, method="shingle"), samples=5
+        ) < 2_000.0
+        assert min_wall_ms(
+            lambda: tors.dedup_near_dup(corpus, method="minhash"), samples=5
+        ) < 2_000.0
 
 
 # --- scrub_secrets: token-dense logs + dense-class-run floods ------------------------
@@ -916,11 +1041,12 @@ class TestScrubSecretsScaling:
         grammar heads walk every byte, every unit fires. Measured
         0.12ms -> 0.48ms, ratio 3.90 (linear; ~1.96x per doubling),
         gate 3.0x per doubling."""
-        small, large = (
-            _min_wall_ms(lambda: tors.scrub_secrets(_secrets_log_corpus(25_000))),
-            _min_wall_ms(lambda: tors.scrub_secrets(_secrets_log_corpus(100_000))),
+        _assert_linear_pair(
+            lambda: tors.scrub_secrets(_secrets_log_corpus(25_000)),
+            lambda: tors.scrub_secrets(_secrets_log_corpus(100_000)),
+            factor=4,
+            label="the token-dense log corpus pin",
         )
-        _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
     @pytest.mark.timing
     def test_dense_class_run_flood_stays_linear(self) -> None:
@@ -930,11 +1056,12 @@ class TestScrubSecretsScaling:
         linear -- measured 0.71ms -> 2.88ms, ratio 4.08 (~2.04x per
         doubling), gate 3.0x per doubling; a rescan is ~4x per doubling
         and trips it."""
-        small, large = (
-            _min_wall_ms(lambda: tors.scrub_secrets(_aws_head_flood(100_000))),
-            _min_wall_ms(lambda: tors.scrub_secrets(_aws_head_flood(400_000))),
+        _assert_linear_pair(
+            lambda: tors.scrub_secrets(_aws_head_flood(100_000)),
+            lambda: tors.scrub_secrets(_aws_head_flood(400_000)),
+            factor=4,
+            label="the dense-class AWS-head flood pin",
         )
-        _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
 # --- lsh_candidates: the documented linear banding pass ----------------------------
 #
@@ -965,9 +1092,12 @@ class TestLshCandidatesScaling:
         gate 3.0x per doubling (a quadratic pairing pass over non-sharing
         buckets would be nowhere near this gate)."""
         small_sigs, large_sigs = _lsh_signatures(10_000), _lsh_signatures(20_000)
-        small = _min_wall_ms(lambda: tors.lsh_candidates(small_sigs, bands=16, rows=4))
-        large = _min_wall_ms(lambda: tors.lsh_candidates(large_sigs, bands=16, rows=4))
-        _assert_linear_per_doubling(small, large, 2, LINEAR_GATE_PER_DOUBLING)
+        _assert_linear_pair(
+            lambda: tors.lsh_candidates(small_sigs, bands=16, rows=4),
+            lambda: tors.lsh_candidates(large_sigs, bands=16, rows=4),
+            factor=2,
+            label="the lsh_candidates signature-count pin",
+        )
 
     @pytest.mark.timing
     def test_stays_linear_in_the_band_count(self) -> None:
@@ -975,9 +1105,12 @@ class TestLshCandidatesScaling:
         4, so every row is hashed exactly once either way and the bucket
         tables double): measured ~2.1x, gate 3.0x per doubling."""
         sigs = _lsh_signatures(10_000, num_perm=64)
-        small = _min_wall_ms(lambda: tors.lsh_candidates(sigs, bands=8, rows=8))
-        large = _min_wall_ms(lambda: tors.lsh_candidates(sigs, bands=16, rows=4))
-        _assert_linear_per_doubling(small, large, 2, LINEAR_GATE_PER_DOUBLING)
+        _assert_linear_pair(
+            lambda: tors.lsh_candidates(sigs, bands=8, rows=8),
+            lambda: tors.lsh_candidates(sigs, bands=16, rows=4),
+            factor=2,
+            label="the lsh_candidates band-count pin",
+        )
 
     @pytest.mark.timing
     def test_documented_corpus_shape_has_an_explicit_wall_budget(self) -> None:
@@ -988,7 +1121,9 @@ class TestLshCandidatesScaling:
         still pins the 'one fast pass' contract; a regression past it is
         a defect, not noise."""
         sigs = _lsh_signatures(20_000, num_perm=128)
-        assert _min_wall_ms(lambda: tors.lsh_candidates(sigs, bands=32, rows=4)) < 1_000.0
+        assert min_wall_ms(
+            lambda: tors.lsh_candidates(sigs, bands=32, rows=4), samples=5
+        ) < 1_000.0
 # --- minhash: the SuperMinHash and weighted (ICWS) engines --------------------------
 #
 # The two literature engines behind minhash_signature's method= knob and the
@@ -1010,13 +1145,16 @@ class TestMinhashEngineScaling:
         paper's O(n + m log^2 m) amortized shape, measured ~3.7x, gate
         3.0x per doubling (9x at 4x input)."""
         small_text, large_text = _distinct_rich_text(20_000), _distinct_rich_text(80_000)
-        small = _min_wall_ms(
-            lambda: tors.minhash_signature(small_text, num_perm=128, method="superminhash")
+        _assert_linear_pair(
+            lambda: tors.minhash_signature(
+                small_text, num_perm=128, method="superminhash"
+            ),
+            lambda: tors.minhash_signature(
+                large_text, num_perm=128, method="superminhash"
+            ),
+            factor=4,
+            label="the SuperMinHash token pin",
         )
-        large = _min_wall_ms(
-            lambda: tors.minhash_signature(large_text, num_perm=128, method="superminhash")
-        )
-        _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
     @pytest.mark.timing
     def test_weighted_icws_stays_linear_in_tokens(self) -> None:
@@ -1024,9 +1162,12 @@ class TestMinhashEngineScaling:
         walk is O(tokens) and the ICWS sweep O(distinct * num_perm),
         measured ~3.9x, gate 3.0x per doubling."""
         small_text, large_text = _distinct_rich_text(20_000), _distinct_rich_text(80_000)
-        small = _min_wall_ms(lambda: tors.weighted_minhash_signature(small_text, num_perm=128))
-        large = _min_wall_ms(lambda: tors.weighted_minhash_signature(large_text, num_perm=128))
-        _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
+        _assert_linear_pair(
+            lambda: tors.weighted_minhash_signature(small_text, num_perm=128),
+            lambda: tors.weighted_minhash_signature(large_text, num_perm=128),
+            factor=4,
+            label="the weighted ICWS token pin",
+        )
 
 
 # --- chunk_quality: the sentence/chunk boundary sweep -------------------------------
@@ -1057,15 +1198,23 @@ class TestChunkQualityScanScaling:
         gate is this axis's own 3.5x-per-3x band -- a linear sweep sits
         ~10% under it on a quiet box while a quadratic's 8x+ blows
         through; the ratio is load-independent, so the cell passes on
-        the first clean window over up to 3 (first_clean)."""
-        small, large = _min_wall_ms(lambda: _chunk_quality_shape(35_000)), _min_wall_ms(
-            lambda: _chunk_quality_shape(105_000)
-        )
-        assert large < 3.5 * small, (
-            f"cost grew {small:.2f}ms -> {large:.2f}ms for a 3x input "
-            f"({large / small:.2f}x, allowed 3.5x): the sentence/chunk "
-            "scans grew superlinear"
-        )
+        the first clean window over up to 3 (first_clean_ratio)."""
+
+        def measure() -> tuple[float, float]:
+            return min_wall_pair_ms(
+                lambda: _chunk_quality_shape(35_000),
+                lambda: _chunk_quality_shape(105_000),
+            )
+
+        def check(walls: tuple[float, float]) -> None:
+            small, large = walls
+            assert large < 3.5 * small, (
+                f"cost grew {small:.2f}ms -> {large:.2f}ms for a 3x input "
+                f"({large / small:.2f}x, allowed 3.5x): the sentence/chunk "
+                "scans grew superlinear"
+            )
+
+        first_clean_ratio(measure, check, samples=3, label="the chunk_quality sweep pin")
 
 
 # --- CompiledRedactor + fold: the 1/2/4/8 MiB adversarial sweeps --------------------
@@ -1247,15 +1396,12 @@ class TestFoldScaling:
         of output, orders of magnitude past that)."""
         for mib in (1, 2, 4, 8):
             text = "\ufdfa" * (mib * _MIB // 3)
-            started = monotonic()
-            with pytest.raises(ValueError, match="max_chars"):
-                tors.fold_with_offsets(text, max_chars=1024)
-            wall_ms = (monotonic() - started) * 1e3
-            assert wall_ms < 100.0, (
-                f"the {mib} MiB NFKC bomb took {wall_ms:.1f}ms to abort at "
-                "max_chars=1024: the cap is not being enforced inside the "
-                "expansion loop"
-            )
+
+            def fire(text: str = text) -> None:
+                with pytest.raises(ValueError, match="max_chars"):
+                    tors.fold_with_offsets(text, max_chars=1024)
+
+            assert_bounded(fire, 0.1, samples=3, label=f"the {mib} MiB NFKC bomb")
 
 
 # --- truncate_suffix_to_bounds: Regional Indicator linear scaling pin --------------
@@ -1277,19 +1423,18 @@ class TestTruncateSuffixScaling:
         large_text = "\U0001f1fa" * 40_000
 
         def measure() -> tuple[float, float]:
-            small = _min_wall_ms(
-                lambda: tors.truncate_suffix_to_bounds(small_text, 5_000, "word")
+            return min_wall_pair_ms(
+                lambda: tors.truncate_suffix_to_bounds(small_text, 5_000, "word"),
+                lambda: tors.truncate_suffix_to_bounds(large_text, 20_000, "word"),
             )
-            large = _min_wall_ms(
-                lambda: tors.truncate_suffix_to_bounds(large_text, 20_000, "word")
-            )
-            return small, large
 
         def check(walls: tuple[float, float]) -> None:
             small, large = walls
             _assert_linear_per_doubling(small, large, 4, LINEAR_GATE_PER_DOUBLING)
 
-        first_clean(measure, check, samples=3, label="the truncate_suffix_to_bounds RI scaling pin")
+        first_clean_ratio(
+            measure, check, samples=3, label="the truncate_suffix_to_bounds RI scaling pin"
+        )
 
 
 class TestKeyMatcherScaling:
@@ -1363,7 +1508,7 @@ class TestKeyMatcherScaling:
                 matcher.matching_key(text)
 
         def measure() -> tuple[float, float]:
-            return _min_wall_ms(lambda: calls(small)), _min_wall_ms(lambda: calls(large))
+            return min_wall_pair_ms(lambda: calls(small), lambda: calls(large))
 
         def check(walls: tuple[float, float]) -> None:
             small_ms, large_ms = walls
@@ -1373,7 +1518,7 @@ class TestKeyMatcherScaling:
                 "per-call path grew with the key count"
             )
 
-        first_clean(measure, check, samples=3, label=f"the {axis}-count ratio")
+        first_clean_ratio(measure, check, samples=3, label=f"the {axis}-count ratio")
 
     @pytest.mark.timing
     def test_key_matcher_canonical_duplicates_do_not_restore_per_key_rescan(self) -> None:
@@ -1397,7 +1542,7 @@ class TestKeyMatcherScaling:
                 matcher.matching_key(text)
 
         def measure() -> tuple[float, float]:
-            return _min_wall_ms(lambda: calls(small)), _min_wall_ms(lambda: calls(large))
+            return min_wall_pair_ms(lambda: calls(small), lambda: calls(large))
 
         def check(walls: tuple[float, float]) -> None:
             small_ms, large_ms = walls
@@ -1407,4 +1552,4 @@ class TestKeyMatcherScaling:
                 "canonical hit is walking the registration group"
             )
 
-        first_clean(measure, check, samples=3, label="the canonical-group ratio")
+        first_clean_ratio(measure, check, samples=3, label="the canonical-group ratio")

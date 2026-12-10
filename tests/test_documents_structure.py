@@ -1452,7 +1452,19 @@ class TestDocumentStructure:
         leg): the whole read+resolve+structure pass runs under py.detach
         and the payload construction lands after the GIL is reacquired,
         so a to_thread wrap keeps the 10ms heartbeat alive through a
-        workbook big enough to make the pass measurable."""
+        workbook big enough to make the pass measurable.
+
+        The cell declares its by-design band (the payload construction for
+        200k entries after the reacquire is GIL-held by construction), which
+        is what ``test_gil_release.py``'s advisory-band cells do. Measured
+        on this box: a fresh process reads gaps 12-21ms of 64-89ms walls
+        (ratio 0.16-0.27, unchanged under 24 saturating spinners); the
+        full-suite process (147k tests, a fragmented heap) stretches the
+        marshalling to 26-47ms of 71-78ms walls (ratio 0.37-0.61), which is
+        the band a 0.30 budget convicts. 0.85 sits ~1.4x above that worst
+        measured ratio and ~15% under the ~1.0 a whole-wall hold shows, and
+        the magnitude gate's ratio bound (max(0.85, 1.15 x 0.61) = 0.85)
+        keeps a lost detach convicting at every budget level."""
         from test_gil_release import _assert_loop_stays_responsive
 
         path = tmp_path / "structure_cells.xlsx"
@@ -1463,7 +1475,14 @@ class TestDocumentStructure:
             report = document_structure(str(path))
             assert report.payload.entries_truncated is False
 
-        asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
+        asyncio.run(
+            _assert_loop_stays_responsive(
+                lambda: asyncio.to_thread(op),
+                ratio_budget=0.85,
+                band_top_s=0.047,
+                band_ratio_top=0.61,
+            )
+        )
 
     def test_the_aio_spelling_wraps_the_typed_surface(self, tmp_path: Path) -> None:
         """The aio parity: the awaitable spelling carries the same typed

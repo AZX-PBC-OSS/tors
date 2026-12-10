@@ -44,6 +44,7 @@ from time import monotonic
 import pytest
 
 import tors
+from loop_harness import first_clean_ratio, min_wall_pair_ms
 
 pytestmark = pytest.mark.timing
 
@@ -141,13 +142,22 @@ def test_linear_shapes_stay_linear(name: str, build: Callable[[int], str], claim
     # evicts the real region past 64 band windows (the pinned limit).
     assert tors.is_grounded(claim, small, fuzzy=True) is False
     assert tors.is_grounded(claim, large, fuzzy=True) is False
-    small_us = _min_wall_us(_fuzzy, claim, small)
-    large_us = _min_wall_us(_fuzzy, claim, large)
-    assert large_us < 6.0 * small_us, (
-        f"{name}: 256 KiB {large_us:.0f}us vs 64 KiB {small_us:.0f}us"
-        f" (ratio {large_us / small_us:.1f}x; linear is ~4x) — the scan"
-        " grew superlinearly in the source"
-    )
+    def measure() -> tuple[float, float]:
+        return min_wall_pair_ms(
+            lambda: _fuzzy(claim, small),
+            lambda: _fuzzy(claim, large),
+            samples=_SAMPLES,
+        )
+
+    def check(walls: tuple[float, float]) -> None:
+        small_ms, large_ms = walls
+        assert large_ms < 6.0 * small_ms, (
+            f"{name}: 256 KiB {large_ms * 1e3:.0f}us vs 64 KiB {small_ms * 1e3:.0f}us"
+            f" (ratio {large_ms / small_ms:.1f}x; linear is ~4x) — the scan"
+            " grew superlinearly in the source"
+        )
+
+    first_clean_ratio(measure, check, samples=3, label=f"the {name} linear scan")
 
 
 def test_the_floor_is_one_contains_pass() -> None:
@@ -182,21 +192,42 @@ class TestGroundingCoverageWall:
         return _min_wall_us(tors.grounding_coverage, *args) / 1e6  # -> seconds
 
     def test_one_sided_doubling_stays_linear(self) -> None:
-        source = "word " * 4_000
-        small = self._wall(source, "word " * 2_000)
-        large = self._wall(source, "word " * 4_000)
-        assert large / max(small, 1e-9) < 2 * 1.6, (
-            f"one-sided doubling grew {large / small:.2f}x (allowed < 3.2x)"
-        )
+        # Match the scaling pin's wider span: the old one-doubling shape
+        # reaches 4.6x from sub-shape skew, inside any gate that clears it.
+        source = "word " * 8_000
+
+        def measure() -> tuple[float, float]:
+            return min_wall_pair_ms(
+                lambda: tors.grounding_coverage(source, "word " * 2_000),
+                lambda: tors.grounding_coverage(source, "word " * 8_000),
+                samples=_SAMPLES,
+            )
+
+        def check(walls: tuple[float, float]) -> None:
+            small, large = walls
+            assert large / max(small, 1e-9) < 2.6**2, (
+                f"one-sided quadrupling grew {large / small:.2f}x (allowed < 6.76x)"
+            )
+
+        first_clean_ratio(measure, check, samples=3, label="the one-sided coverage wall")
 
     def test_two_sided_doubling_stays_at_the_product(self) -> None:
-        small = self._wall("word " * 2_000, "word " * 2_000)
-        large = self._wall("word " * 4_000, "word " * 4_000)
-        # 4x cells for 2x per side: the documented product class; a
-        # cubic-per-doubling step (>= 8x) trips.
-        assert large / max(small, 1e-9) < 4.0 * 1.6, (
-            f"two-sided doubling grew {large / small:.2f}x (allowed < 6.4x)"
-        )
+        # Sixteen times the DP cells over a 4x span: the documented product
+        # class; a cubic's 64x growth exceeds the 36x allowance.
+        def measure() -> tuple[float, float]:
+            return min_wall_pair_ms(
+                lambda: tors.grounding_coverage("word " * 4_000, "word " * 4_000),
+                lambda: tors.grounding_coverage("word " * 16_000, "word " * 16_000),
+                samples=_SAMPLES,
+            )
+
+        def check(walls: tuple[float, float]) -> None:
+            small, large = walls
+            assert large / max(small, 1e-9) < 6.0**2, (
+                f"two-sided quadrupling grew {large / small:.2f}x (allowed < 36x)"
+            )
+
+        first_clean_ratio(measure, check, samples=3, label="the two-sided coverage wall")
 
     def test_the_realistic_rag_shape_completes_inside_the_thread_hop_budget(self) -> None:
         # The utilization lane's real shape: a 4k-token retrieved context

@@ -1,7 +1,8 @@
 """The chunk_text overlap path's bounded-work contract: the overlap-heavy
 whitespace-run shape (a long blank-line run under a budget with
-``overlap = max_chars - 1``) must stay within a linear factor of the
-same-size zero-overlap partition.
+``overlap = max_chars - 1``) must stay within a small linear factor of a
+zero-overlap partition that emits the SAME number of windows, and its cost
+per window must stay flat as the text grows.
 
 The shape that went quadratic: on ``"\\n" * n`` every newline is its own
 word segment, so the snap target ``chunk_end - overlap`` lands one
@@ -27,50 +28,112 @@ per-doubling wall ratios 3.55-3.92x before (quadratic), 2.03-2.26x after
 (linear); the chunk spans are identical before and after (the same
 ``n - max_chars + 1`` windows), so this is purely a cost-shape fix.
 
-The cells below are ratio-shaped on purpose (never absolute times): each
-size's overlap wall is divided by that same size's zero-overlap wall
-measured in the same process, so a shared-runner slowdown inflates both
-sides together (the load-fair pattern test_performance.py's chunking
-cells and test_grounded_performance.py's linear-shape cells use). Both
-ratio cells time only multi-millisecond walls (the smallest is the 200k
-zero-overlap base at ~5 ms): a sub-scheduler-slice wall lets a single
-preemption set a side's minimum, the fragility test_performance.py's
-own fast-cell note names. The quadratic relapse the gates guard against
-measures ~843x at 200k and ~4x growth per quadruple (far outside the
-gates), and was red-proofed against the pre-fix build through the same
-public API (the before-numbers above).
+The bounded-work cell divides by the zero-overlap partition of the SAME
+text at ``max_chars = 2``: it emits ``n // 2`` chunks against the ladder's
+``n // 2 + 1``, so both sides pay the same segmentation walk and
+materialize the same number of Python spans, and the ratio isolates the
+overlap path's own per-window add-on (the snap arithmetic plus the O(1)
+trim). The same-size partition at ``max_chars = n // 2`` it used to divide
+by emits TWO spans against the ladder's 100,001 at the pinned size: its
+wall is the ~3 ms segmentation floor, a sub-scheduler-slice measurement,
+while the ladder's ~24 ms spans ~8 slices, so that ratio compared Python
+span materialization against segmentation. Measured 7.25-7.91x across
+repeated runs on a 16-core aarch64 macOS box (CPython 3.14), where the
+earlier measurement's two-span base timed 4.6-7.4 ms against the same
+~24 ms ladder and so read the lower 4.45-5.02x band: the gate had 1-10%
+headroom here, and the ladder side inflating alone (36 ms against a clean
+3 ms base) broke it. On the same-window base both sides are multi-slice
+floors that inflate together: the same box measured 2.05-2.22 across
+repeated runs, 2.13-2.19 under 20 saturating spinner processes.
+
+The scaling cell counts WINDOWS, not pairs: it runs the small size's
+ladder four times per sample, so both sides process ~400,000 windows and
+span the same wall (measured ~96 ms against ~112 ms), and the compared
+per-window costs inflate together. A ratio between a 24 ms pair and a
+112 ms pair is duration-asymmetric instead: under the same 24-spinner
+saturation that comparison read 4.4-8.8x growth in all three samples
+while the 200k factor itself held 2.0-2.1x, growth that is not there.
+
+Both cells are ratio-shaped on purpose (never absolute times): each
+side is divided by a same-process measurement of the same work class, so
+a shared-runner slowdown inflates both together (the load-fair pattern
+test_performance.py's chunking cells and test_grounded_performance.py's
+linear-shape cells use). Both pass on their first clean window over up to
+3 measurements (``loop_harness.first_clean_ratio``), so one scheduler hit
+retries while a real cost regression dirties every window.
 """
 
 from __future__ import annotations
 
-from time import monotonic
-
 import pytest
 
 import tors
+from loop_harness import first_clean_ratio, min_wall_ms
 
-# The pathological shape: a pure whitespace run, a half-text budget, and
-# overlap one under it (the window advance collapses to one cluster per
-# iteration, every window's trim sits on the whole run behind it).
+_PINNED_SIZE = 200_000
+_SCALED_SIZE = 800_000
+# One scaled-size ladder per this many small ones, so both sides process
+# ~400,000 windows and span the same wall, hence the same exposure to
+# co-tenant preemption (header). Derived, not restated: the sizes alone
+# decide it.
+_SMALL_REPEATS = _SCALED_SIZE // _PINNED_SIZE
+
+# The zero-overlap base's budget: one chunk per two codepoints, so a run of
+# n codepoints yields n // 2 chunks -- the ladder's own window count.
+_SAME_WINDOW_MAX_CHARS = 2
+
+# The bounded-work gate at the pinned size: ~1.8x above the ~2.1x measured
+# band, so a per-window add-on that doubles fails while scheduler
+# granularity on either side does not.
+_BOUNDED_FACTOR = 4.0
+
+# The per-window growth gate as the text quadruples: a flat per-window cost
+# measures ~1.15x; the pre-fix quadratic grew it ~4x.
+_PER_WINDOW_GROWTH = 2.0
 
 
-def _min_wall_ms(fn, *, samples: int = 5, **kwargs) -> float:
-    """Min-of-N wall milliseconds after one warmup call (extension init,
-    allocator, cache): the fastest of several draws approximates the
-    uncontended cost, the same measurement discipline the repo's other
-    wall cells apply."""
-    fn(**kwargs)
-    best = float("inf")
-    for _ in range(samples):
-        started = monotonic()
-        fn(**kwargs)
-        best = min(best, monotonic() - started)
-    return best * 1e3
+def _shape(n: int) -> tuple[str, int]:
+    """The pathological shape at size ``n``: a pure whitespace run and a
+    half-text budget, with the caller's own ``overlap = max_chars - 1``
+    (the window advance collapses to one cluster per iteration, so every
+    window's cut sits on the whole run behind it)."""
+    return "\n" * n, n // 2
 
 
 def _run(n: int) -> list[tuple[int, int]]:
-    m = n // 2
-    return tors.chunk_text("\n" * n, m, overlap=m - 1)
+    text, m = _shape(n)
+    return tors.chunk_text(text, m, overlap=m - 1)
+
+
+def _same_window_base(n: int) -> list[tuple[int, int]]:
+    text, _m = _shape(n)
+    return tors.chunk_text(text, _SAME_WINDOW_MAX_CHARS)
+
+
+def _overlap_walls_ms(n: int) -> list[float]:
+    """Both sides' walls at ``n`` -- the overlap ladder and the same-window
+    zero-overlap base -- min-of-5 after warmup in this process (the suite's
+    load-fair primitive, ``loop_harness.min_wall_ms``)."""
+    text, m = _shape(n)
+    overlap_ms = min_wall_ms(lambda: tors.chunk_text(text, m, overlap=m - 1), samples=5)
+    base_ms = min_wall_ms(lambda: tors.chunk_text(text, _SAME_WINDOW_MAX_CHARS), samples=5)
+    return [overlap_ms, base_ms]
+
+
+def _per_window_us(n: int, repeats: int) -> float:
+    """The ladder's wall per window at size ``n``, in microseconds, with
+    the call repeated ``repeats`` times per sample (min-of-5 after one
+    warmup, the suite's load-fair primitive). The window count the divisor
+    uses is the ladder's own ``n - n // 2 + 1`` (the contract
+    ``_assert_overlap_contract`` pins at every size)."""
+    text, m = _shape(n)
+
+    def run() -> None:
+        for _ in range(repeats):
+            tors.chunk_text(text, m, overlap=m - 1)
+
+    wall_ms = min_wall_ms(run, samples=5)
+    return wall_ms * 1e3 / (repeats * (n - m + 1))
 
 
 def _assert_overlap_contract(chunks: list[tuple[int, int]], n: int) -> None:
@@ -88,77 +151,87 @@ def _assert_overlap_contract(chunks: list[tuple[int, int]], n: int) -> None:
         assert prev_start < next_start < prev_end, "no shared content"
 
 
+def _assert_same_window_pair(n: int) -> None:
+    """The timed pair really is window-for-window comparable: the ladder's
+    exact full set of windows (``_assert_overlap_contract``) against the
+    base's ``n // 2`` chunks, one per two codepoints. Without that parity
+    the ratio would quietly stop measuring the per-window add-on (the
+    output-cardinality confound the same-window base exists to remove)."""
+    overlap = _run(n)
+    _assert_overlap_contract(overlap, n)
+    base = _same_window_base(n)
+    assert len(base) == n // _SAME_WINDOW_MAX_CHARS, len(base)
+    assert len(overlap) == len(base) + 1, (len(overlap), len(base))
+
+
 @pytest.mark.timing
 def test_high_overlap_stays_within_a_linear_factor_of_no_overlap() -> None:
     """The bounded-work cell: at a fixed size, the overlap-heavy call's
-    wall must stay within a linear factor of the same-size zero-overlap
+    wall must stay within a small factor of the same-window zero-overlap
     partition measured in the same process. Both sides pay the same
-    segmentation walk and grid build; the overlap path's own add-on (the
-    per-window snap arithmetic) is constant per window post-fix, so the
-    ratio sits ~4.5-5x and is flat across sizes. Measured, three
-    consecutive cell runs on this box, across three builds of the
-    in-flight tree (min of 5 per side, each): ratio 4.45-5.02x, overlap
-    23-26 ms against base 4.6-7.4 ms, so the 8x gate sits ~1.6-1.8x
-    above the measured band.
-    The pre-fix trim walk made the
-    overlap side quadratic (~843x at this size, red-proofed through this
-    API): a superlinear add-on (the walk or anything like it) blows
-    straight through the 8x gate."""
-    n = 200_000
-    m = n // 2
-    text = "\n" * n
-    overlap_chunks = _run(n)
-    _assert_overlap_contract(overlap_chunks, n)
-    overlap_ms = _min_wall_ms(tors.chunk_text, text=text, max_chars=m, overlap=m - 1)
-    base_ms = _min_wall_ms(tors.chunk_text, text=text, max_chars=m, overlap=0)
-    assert overlap_ms < 8.0 * base_ms, (
-        f"overlap {overlap_ms:.1f}ms vs no-overlap {base_ms:.1f}ms "
-        f"(ratio {overlap_ms / base_ms:.0f}x; the flat post-fix band is "
-        "~4-5x): the overlap path grew superlinear in the text"
+    segmentation walk and materialize the same number of spans; the
+    overlap path's own add-on is the per-window snap arithmetic, O(1) per
+    window post-fix, so the factor sits ~2.1 (measured 2.05-2.22 across
+    repeated runs, 2.13-2.19 under saturation; header). The pre-fix trim
+    walk made the overlap side quadratic (measured 528-594x in all three
+    samples against an output-identical walk-back build of this API,
+    red-proofed): a superlinear add-on blows through the 4.0x gate, and a
+    per-window constant that merely doubles trips it too.
+    Load robustness (tests/loop_harness.py): both sides are multi-slice
+    floors that inflate together, and the cell passes on the first clean
+    window over up to 3 (first_clean_ratio, samples=3), so one scheduler hit
+    neither sets a side's minimum nor fails the cell."""
+    _assert_same_window_pair(_PINNED_SIZE)
+
+    def check(walls: list[float]) -> None:
+        factor = walls[0] / walls[1]
+        assert factor < _BOUNDED_FACTOR, (
+            f"overlap wall {factor:.1f}x the same-window zero-overlap base "
+            f"(flat post-fix band ~2.1x, gate {_BOUNDED_FACTOR:.1f}x): the "
+            "overlap path grew a per-window cost that scales with the text"
+        )
+
+    first_clean_ratio(
+        lambda: _overlap_walls_ms(_PINNED_SIZE),
+        check,
+        samples=3,
+        label="the overlap bounded-work ratio",
     )
 
 
 @pytest.mark.timing
 def test_high_overlap_whitespace_run_stays_linear_across_sizes() -> None:
-    """The scaling curve, load-fair: normalize each size's overlap wall by
-    its own same-process zero-overlap wall, then require the normalized
-    factor to stay flat as the input quadruples. Post-fix the factor is
-    ~4.45-5.1x at 200k and ~5.1-5.7x at 800k (growth 1.06-1.21x across
-    three consecutive cell runs on this box, three builds of the
-    in-flight tree, well under the 2.0x gate);
-    the pre-fix trim walk grew the factor with the input (measured
-    ~212x -> ~843x over 50k -> 200k, growth ~4x, red-proofed; the same
-    quadratic, projected from the 709.6 ms pre-fix row at 80k in the
-    table above, puts these sizes at ~820x -> ~3,400x, growth ~4x); any
-    per-window cost that scales with the text behind the window trips
-    this.
+    """The scaling curve, load-fair: the ladder's cost PER WINDOW must stay
+    flat as the text quadruples, with the small size's ladder run four
+    times so both sides process ~400,000 windows and span the same wall
+    (header). Post-fix the per-window cost grows ~1.15x from 200k to 800k
+    (the ladder's total wall grows ~4.6x for 4x the windows, its span
+    materialization constant), gate 2.0x. The pre-fix trim walk grew the
+    per-window cost with the text: a walk-back build of this API read
+    62us -> 263us in a single draw of these same quantities (4.25x, far
+    outside the gate), and the former build's overlap-to-partition ratio
+    grew 212x -> 843x over 50k -> 200k, so any per-window cost that scales
+    with the text behind the window trips this. Load robustness
+    (tests/loop_harness.py): equal-span sides plus first_clean_ratio over up to
+    3 samples."""
+    _assert_overlap_contract(_run(_PINNED_SIZE), _PINNED_SIZE)
+    _assert_overlap_contract(_run(_SCALED_SIZE), _SCALED_SIZE)
 
-    The sizes are the measurement's own robustness knob: the smallest
-    wall this cell times is the 200k zero-overlap base (~4.6-7.4 ms), a
-    multi-scheduler-slice sample whose minimum-of-5 no single preemption
-    can set. The 50k base it used to time was ~1.1 ms, sub-slice, and a
-    deliberately starved run (nice 19 against 32 busy cores) reddened
-    the cell through exactly that skew: a side whose every sample fits
-    inside one scheduler burst keeps its clean floor while the multi-
-    burst side pays quantized bursts, and the factor moves for scheduler
-    reasons, not cost reasons."""
-    small, large = 200_000, 800_000
-    _assert_overlap_contract(_run(small), small)
-    _assert_overlap_contract(_run(large), large)
+    def measure() -> tuple[float, float]:
+        return (
+            _per_window_us(_PINNED_SIZE, _SMALL_REPEATS),
+            _per_window_us(_SCALED_SIZE, 1),
+        )
 
-    def factor(n: int) -> float:
-        m = n // 2
-        text = "\n" * n
-        overlap_ms = _min_wall_ms(tors.chunk_text, text=text, max_chars=m, overlap=m - 1)
-        base_ms = _min_wall_ms(tors.chunk_text, text=text, max_chars=m, overlap=0)
-        return overlap_ms / base_ms
+    def check(costs: tuple[float, float]) -> None:
+        small_us, large_us = costs
+        assert large_us < _PER_WINDOW_GROWTH * small_us, (
+            f"per-window cost grew {small_us:.0f}us -> {large_us:.0f}us as the text "
+            f"quadrupled (flat post-fix at ~1.15x, gate {_PER_WINDOW_GROWTH:.1f}x): "
+            "the overlap path's per-window cost scales with the text"
+        )
 
-    small_factor, large_factor = factor(small), factor(large)
-    assert large_factor < 2.0 * small_factor, (
-        f"overlap-to-base factor grew {small_factor:.1f}x -> {large_factor:.1f}x "
-        f"as the input quadrupled (flat post-fix at ~1.1x growth): the "
-        "overlap path's per-window cost scales with the text"
-    )
+    first_clean_ratio(measure, check, samples=3, label="the overlap scaling curve", unit="us")
 
 
 def test_whitespace_run_overlap_windows_are_exact_at_pin_size() -> None:

@@ -42,6 +42,10 @@ instead of restating the pattern:
   with every run's detail otherwise.
 - ``min_wall_ms``: min-of-N wall after warmup, the suite's standard
   load-fair measurement primitive.
+- ``min_thread_cpu_ms``: the same min-of-N measurement over the calling
+  thread's CPU time, for a single-threaded CPU-bound call: a saturated
+  runner stretches the wall several times over without touching the work,
+  so a growth pin measured this way is judgeable with no retry verdict.
 - ``assert_bounded``: the load-robust replacement for the single-shot
   absolute-wall assert (``start = ...; op(); assert elapsed < X``): run
   ``call`` up to ``samples`` times and pass on the first sample whose wall
@@ -60,9 +64,11 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import numbers
 import threading
 import time
-from collections.abc import Callable
+import warnings
+from collections.abc import Callable, Sequence
 
 # The shared budgets (tests/test_gil_release.py's defaults): the ratio
 # budget against the op's own wall, plus the absolute ceiling.
@@ -451,9 +457,107 @@ def first_clean[T](
         else:
             return result
     raise AssertionError(
+        f"{label} was dirty in every one of {samples} samples:\n" + "\n".join(failures)
+    )
+
+
+# The same-measurement spread above which a wall ratio cannot be judged: a
+# process whose own repeated draws of ONE side disagree by this factor is in
+# a different cost state (the regex engine's lazy DFA falling back, a
+# fragmented heap, a cache-regime shift), and the ratio then compares two
+# states rather than two sizes. Measured in the full timing lane: a
+# scrub_secrets sweep's 0.5 MiB side read 3.15 ms in one sample and 13.06 ms
+# in the next, inflating a linear pair's ratio to 7.8x against its 2.0x band.
+MAX_JUDGEABLE_SPREAD = 3.0
+
+
+def first_clean_ratio(
+    measure: Callable[[], Sequence[float]],
+    check: Callable[[Sequence[float]], None],
+    *,
+    samples: int = DEFAULT_SAMPLES,
+    spread: float = MAX_JUDGEABLE_SPREAD,
+    label: str = "the ratio cell",
+    unit: str = "ms",
+) -> None:
+    """``first_clean`` for wall-ratio cells, with the doctrine's
+    unjudgeable-runner verdict. ``measure`` returns one or more flat
+    ``(small, large)`` pairs and ``check`` judges each pair independently;
+    a sample is clean only when every pair passes.
+
+    When every sample is dirty, excuse the cell (a visible warning, not a
+    silent pass) only when no pair that failed every sample has stable draws:
+    a side whose own draws across the samples disagree by ``spread`` makes
+    THAT pair unjudgeable, but must not hide a stable regression in another
+    pair. This is the same arbitration ``assert_heartbeat_clean`` applies to
+    heartbeat windows. A stable dirty pair still raises: a genuine
+    superlinear shape inflates its sides in every sample, so their spreads
+    stay small."""
+    observed: list[Sequence[float]] = []
+    failures: list[str] = []
+    failed_pairs: dict[int, list[int]] = {}
+    for index in range(samples):
+        result = measure()
+        _require_scalar_draws(result, label)
+        observed.append(result)
+        sample_failures: list[str] = []
+        for pair_index in range(len(result) // 2):
+            pair = result[2 * pair_index : 2 * pair_index + 2]
+            try:
+                check(pair)
+            except AssertionError as miss:
+                failed_pairs.setdefault(pair_index, []).append(index)
+                sample_failures.append(f"pair {pair_index + 1}: {miss}")
+        if not sample_failures:
+            return
+        failures.append(
+            f"sample {index + 1}/{samples}: " + "; ".join(sample_failures)
+        )
+    unstable = [
+        (side, min(draws), max(draws))
+        for side, draws in enumerate(zip(*observed, strict=True))
+        if min(draws) > 0.0 and max(draws) >= spread * min(draws)
+    ]
+    excused_pairs = {side // 2 for side, _low, _high in unstable}
+    stable_dirty_pairs = {
+        pair_index
+        for pair_index, missed_samples in failed_pairs.items()
+        if len(missed_samples) == samples and pair_index not in excused_pairs
+    }
+    if unstable and not stable_dirty_pairs:
+        warnings.warn(
+            f"{label}: excused under a runner that cannot judge a wall ratio -- "
+            f"every one of {samples} samples missed the gate, but the measurement's "
+            "own draws disagree by "
+            + ", ".join(
+                f"{high / low:.1f}x on side {side} ({low:.1f}-{high:.1f}{unit})"
+                for side, low, high in unstable
+            )
+            + ": the process was in a different cost state in different samples, not "
+            "a stable superlinear shape (tests/loop_harness.py, first_clean_ratio)",
+            stacklevel=2,
+        )
+        return
+    raise AssertionError(
         f"{label} was dirty in every one of {samples} samples:\n"
         + "\n".join(failures)
     )
+
+
+def _require_scalar_draws(draws: Sequence[float], label: str) -> None:
+    """Every measured draw must be one scalar in a nonempty sequence of
+    ``(small, large)`` pairs: the disagreement verdict compares each draw
+    with ITSELF across samples (``zip(*observed)``), so nested pairs would
+    otherwise die with an opaque tuple-vs-float ``TypeError``."""
+    for draw in draws:
+        if isinstance(draw, bool) or not isinstance(draw, numbers.Real):
+            raise TypeError(
+                f"{label}: every measured draw must be a number, got "
+                f"{type(draw).__name__}; flatten a multi-pair measurement into one "
+                "sequence (each entry is compared with its own draws across samples)"
+            )
+    if not draws or len(draws) % 2:
+        raise ValueError(f"{label}: expected a nonempty sequence of (small, large) pairs")
 
 
 def min_wall_ms(
@@ -464,12 +568,104 @@ def min_wall_ms(
     standard load-fair measurement primitive."""
     for _ in range(warmup):
         fn(*args)
+    return _min_wall_seconds(lambda: fn(*args), samples) * 1000.0
+
+
+def min_thread_cpu_ms(
+    fn: Callable[..., object], *args: object, samples: int = 3, warmup: int = 1
+) -> float:
+    """Min-of-``samples`` THREAD CPU time in milliseconds after ``warmup``
+    calls: ``min_wall_ms``' load-independent twin, for a call that is
+    single-threaded CPU work.
+
+    ``time.thread_time()`` counts only the time the calling thread RAN, so a
+    runner's descheduling and co-tenant memory stalls leave the reading
+    alone. Measured on a box at load 45, a 12 MiB segmentation scan drew
+    408-644ms of wall across five draws while its thread CPU stayed at
+    112-116ms, and its 3 MiB -> 12 MiB growth ratio read 3.73-4.32 (linear is
+    exactly 4.0) where a separately measured wall pair read 2.06-8.60. That
+    stability is what lets a growth cell keep its teeth on a saturated box
+    without a pass-on-first-clean verdict.
+
+    Not for a call that waits on I/O, a lock, or another thread: thread CPU
+    excludes exactly that time, so the reading would miss cost the caller
+    means to pin."""
+    for _ in range(warmup):
+        fn(*args)
+    return _min_thread_cpu_seconds(lambda: fn(*args), samples) * 1000.0
+
+
+def _min_thread_cpu_seconds(fn: Callable[[], object], samples: int) -> float:
+    """Min-of-``samples`` thread CPU time in seconds, no warmup: the shared
+    core of ``min_thread_cpu_ms``."""
+    best = float("inf")
+    for _ in range(samples):
+        started = time.thread_time()
+        fn()
+        best = min(best, time.thread_time() - started)
+    return best
+
+
+def _min_wall_seconds(fn: Callable[[], object], samples: int) -> float:
+    """Min-of-``samples`` wall in seconds, no warmup: the shared core of
+    ``min_wall_ms`` and ``min_wall_pair_ms``."""
     best = float("inf")
     for _ in range(samples):
         started = time.monotonic()
-        fn(*args)
+        fn()
         best = min(best, time.monotonic() - started)
-    return best * 1000.0
+    return best
+
+
+def min_wall_pair_ms(
+    small: Callable[[], object],
+    large: Callable[[], object],
+    *,
+    samples: int = 3,
+) -> tuple[float, float]:
+    """Min-of-``samples`` walls (milliseconds) for two ops of one work class
+    at different sizes, the faster one repeated per sample so both sides span
+    the same wall: ``(small_ms_per_call, large_ms)``.
+
+    A ratio between a short call and a long one is duration-asymmetric: under
+    co-tenant load every slice the longer side runs is another chance to
+    catch a preemption the shorter side never had, so the ratio inflates even
+    though neither side's cost class changed. Measured on a saturated runner:
+    a pair whose clean growth is ~2.1x read up to 11x with the sizes measured
+    separately, and 1.9-2.1x once the short side repeated to the long side's
+    wall. Repeating equalises the exposure, so a shared slowdown inflates both
+    together: the doctrine's "both sides inflate together" rule applied to
+    duration instead of size.
+
+    The repeat counts come from warm calibration draws of each side (two
+    draws, minimum: one draw is still cold -- a coverage DP's first call pays
+    its scratch allocation, which can read as large as the big side's and
+    silently collapse the repeat count to 1, turning the ratio into a
+    like-for-like comparison that under-reports growth). Calibration feeds
+    only the repeat counts, never the reported sample walls. Each returned
+    wall is divided by its repeats, so callers compare per-call costs exactly
+    as in a separately measured pair."""
+    small()
+    large()
+    small_s = _min_wall_seconds(small, 2)
+    large_s = _min_wall_seconds(large, 2)
+    small_repeats = large_repeats = 1
+    if small_s > 0.0 and large_s > 0.0:
+        if small_s <= large_s:
+            small_repeats = max(1, round(large_s / small_s))
+        else:
+            large_repeats = max(1, round(small_s / large_s))
+    small_best = large_best = float("inf")
+    for _ in range(samples):
+        started = time.monotonic()
+        for _ in range(small_repeats):
+            small()
+        small_best = min(small_best, (time.monotonic() - started) / small_repeats)
+        started = time.monotonic()
+        for _ in range(large_repeats):
+            large()
+        large_best = min(large_best, (time.monotonic() - started) / large_repeats)
+    return small_best * 1000.0, large_best * 1000.0
 
 
 def assert_bounded[T](

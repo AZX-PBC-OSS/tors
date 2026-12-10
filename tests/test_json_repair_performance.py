@@ -2,7 +2,7 @@
 faster than the pure-Python oracle it pins, on the same bytes, with the
 outputs asserted equal in the same cell.
 
-Every cell is a measurement (min-of-samples wall) plus a differential
+Every cell is a measurement (min-of-samples wall or thread CPU) plus a differential
 correctness assertion: tors.repair_json_loads(raw) ==
 json_repair.loads(raw) on the exact benchmark payload, so a perf
 comparison can never silently diverge from the parity contract. The
@@ -36,6 +36,7 @@ pytest.importorskip("json_repair")  # pin: pyproject.toml's json-repair pin (cur
 
 import json_repair  # noqa: E402
 import tors  # noqa: E402
+from loop_harness import min_thread_cpu_ms  # noqa: E402
 
 _MIB = 1024 * 1024
 _SAMPLES = 5
@@ -112,6 +113,32 @@ def _min_wall_ms(op: Callable[[str], object], arg: str) -> float:
     return best * 1000.0
 
 
+def _assert_grows_within(
+    small: Callable[[], object],
+    large: Callable[[], object],
+    *,
+    allowed: float,
+    label: str,
+    claim: str,
+) -> None:
+    """The growth cells' gate: the large size's cost must stay under
+    ``allowed`` x the small size's, measured in the calling thread's CPU time
+    (``loop_harness.min_thread_cpu_ms``).
+
+    Repair is single-threaded CPU work, so CPU time is the same class the
+    wall measures minus the co-tenants: the two sizes were measured in wall
+    time before, and at load 89 the 100k lookahead shape's ~17ms side read
+    10.1x the ~9ms side against its 3.5x gate with no code change. The CPU
+    readings are the shapes' own work (1.1-2.1x for a linear class; ~4x for
+    the escaped-delimiter and merge ladders' 4x spans) at any load."""
+    small_ms = min_thread_cpu_ms(small, samples=2)
+    large_ms = min_thread_cpu_ms(large, samples=2)
+    assert large_ms < allowed * small_ms, (
+        f"{label}: {large_ms:.2f}ms of CPU vs {small_ms:.2f}ms "
+        f"(ratio {large_ms / small_ms:.2f}x, allowed {allowed:.1f}x): {claim}"
+    )
+
+
 def _assert_cell_beats_the_oracle(name: str, raw: str) -> None:
     """One measurement cell: outputs equal, then tors' best wall under the
     margin times the oracle's best wall on the same bytes."""
@@ -160,54 +187,51 @@ def _seq_merge_payload(count: int) -> str:
     return '{"a":[1]' + ", [2]" * count + "}"
 
 
-def test_escaped_delimiter_run_wall_scales_linearly_not_quadratically() -> None:
+def test_escaped_delimiter_run_scales_linearly_not_quadratically() -> None:
     """The escape normalizer's tail rewrites pop the counter-neutral
     backslash and push the replacement through the incremental
     accumulator bookkeeping (see rewrite_escape_tail's docs), so
     quadrupling the escaped-delimiter count quadruples the work: the
-    32k-fragment wall stays within a small factor of 4x the 8k-fragment
-    wall. The whole-accumulator rescan this gate pins out was O(n^2):
+    32k-fragment cost stays within a small factor of 4x the 8k-fragment
+    cost. The whole-accumulator rescan this gate pins out was O(n^2):
     16x per quadrupling, ~1.2s at 16k fragments. Machine-speed-immune by
-    construction: a ratio of two walls on the same box."""
+    construction: a ratio of two measurements on the same box, in the
+    calling thread's CPU time (see ``_assert_grows_within``)."""
     frag = r"{\"k\": 1}"
-
-    def payload(count: int) -> str:
-        return "{" + frag * count + "}"
-
-    small = _min_wall_ms(lambda p: tors.repair_json(p, skip_json_loads=True), payload(8_000))
-    large = _min_wall_ms(lambda p: tors.repair_json(p, skip_json_loads=True), payload(32_000))
-    # Linear scaling: 4x the fragments = 4x the wall; 1.5x slack for cache
+    small = "{" + frag * 8_000 + "}"
+    large = "{" + frag * 32_000 + "}"
+    # Linear scaling: 4x the fragments = 4x the cost; 1.5x slack for cache
     # effects. Quadratic would need 16x and fails loudly.
-    assert large < 6.0 * small, (
-        f"escaped-delimiter runs scale super-linearly: 32k {large:.1f}ms vs "
-        f"8k {small:.1f}ms (ratio {large / small:.1f}x; linear would be "
-        "~4x) — the whole-accumulator rescan is back"
+    _assert_grows_within(
+        lambda: tors.repair_json(small, skip_json_loads=True),
+        lambda: tors.repair_json(large, skip_json_loads=True),
+        allowed=6.0,
+        label="the escaped-delimiter run (32k vs 8k fragments)",
+        claim="the whole-accumulator rescan is back",
     )
 
 
-def test_sequential_merge_wall_scales_linearly_not_quadratically() -> None:
+def test_sequential_merge_scales_linearly_not_quadratically() -> None:
     """The array-merge continuation maintains its row-width summary
     incrementally across a same-level merge run (the summary lives in
     parse_object_key's key-scan loop and folds only what each merge
     appends), so quadrupling the merge count quadruples the work: the
-    100k-merge wall stays within a small factor of 4x the 25k-merge wall.
+    100k-merge cost stays within a small factor of 4x the 25k-merge cost.
     The rescan-the-whole-previous-array-per-merge shape this gate pins out
     was O(M^2): 16x per quadrupling, ~5s at 200k merges from 1.6 MB of
     input. Machine-speed-immune by construction: the assertion is a ratio
-    of two walls on the same box, never an absolute time."""
-    small = _min_wall_ms(
-        lambda p: tors.repair_json(p, skip_json_loads=True), _seq_merge_payload(25_000)
-    )
-    large = _min_wall_ms(
-        lambda p: tors.repair_json(p, skip_json_loads=True),
-        _seq_merge_payload(100_000),
-    )
-    # Linear scaling: 4x the merges = 4x the wall; 1.5x slack for cache
+    of two measurements on the same box, in the calling thread's CPU time
+    (see ``_assert_grows_within``)."""
+    small = _seq_merge_payload(25_000)
+    large = _seq_merge_payload(100_000)
+    # Linear scaling: 4x the merges = 4x the cost; 1.5x slack for cache
     # effects. Quadratic would need 16x and fails loudly.
-    assert large < 6.0 * small, (
-        f"sequential merges scale super-linearly: 100k merges {large:.1f}ms "
-        f"vs 25k merges {small:.1f}ms (ratio {large / small:.1f}x; linear "
-        "would be ~4x) — the per-merge row-width rescan is back"
+    _assert_grows_within(
+        lambda: tors.repair_json(small, skip_json_loads=True),
+        lambda: tors.repair_json(large, skip_json_loads=True),
+        allowed=6.0,
+        label="the sequential merge run (100k vs 25k merges)",
+        claim="the per-merge row-width rescan is back",
     )
 
 
@@ -268,20 +292,22 @@ _LOOKAHEAD_SHAPES: list[tuple[str, Callable[[int], str], Callable[[int], object]
 def test_adversarial_lookahead_shapes_stay_linear(
     name: str, build: Callable[[int], str], pin: Callable[[int], object]
 ) -> None:
-    """Doubling the input must ~double the wall on every fixed quadratic
+    """Doubling the input must ~double the cost on every fixed quadratic
     class: the memoized lookaheads, the incremental escape-tail rewrite,
     the pairing-walk outcome cache, and the lazy whitespace probe are all
     amortized-O(1) per event, so any superlinear creep is a regression of
-    the class, not noise (min-of-samples keeps the ratio tight). The
-    in-cell verdict pins are the shapes' oracle-pinned outputs, so a
-    fast-but-wrong scan can never pass on the wall ratio alone."""
+    the class, not noise (measured in the calling thread's CPU time, so a
+    co-tenant stall cannot read as growth; see
+    ``_assert_grows_within``). The in-cell verdict pins are the shapes'
+    oracle-pinned outputs, so a fast-but-wrong scan can never pass on the
+    growth ratio alone."""
     small, large = build(50_000), build(100_000)
     assert tors.repair_json_loads(small, skip_json_loads=True) == pin(50_000)
     assert tors.repair_json_loads(large, skip_json_loads=True) == pin(100_000)
-    small_ms = _min_wall_ms(lambda p: tors.repair_json(p, skip_json_loads=True), small)
-    large_ms = _min_wall_ms(lambda p: tors.repair_json(p, skip_json_loads=True), large)
-    assert large_ms < 3.5 * small_ms, (
-        f"{name}: 2n {large_ms:.2f}ms vs n {small_ms:.2f}ms"
-        f" (ratio {large_ms / small_ms:.2f}x; linear is ~2x, quadratic ~4x)"
-        " — the shape grew superlinearly"
+    _assert_grows_within(
+        lambda: tors.repair_json(small, skip_json_loads=True),
+        lambda: tors.repair_json(large, skip_json_loads=True),
+        allowed=3.5,
+        label=f"the {name} lookahead shape (2n vs n)",
+        claim="the shape grew superlinearly (linear is ~2x, quadratic ~4x)",
     )
