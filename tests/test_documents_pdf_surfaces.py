@@ -1,0 +1,1013 @@
+"""The PDF family's own surfaces, held apart from the cross-format matrix:
+the backend and input-budget vocabulary the PDF-only probes share with the
+conversion pair, the in-memory ``data=`` entry and the ``/Annots`` link
+walk, the password door's fail-closed lane, ``pdf_security``'s
+reported-state carve-out, and the ``/PageLabels`` numbering tree.
+
+These gates are PDF-specific — the cipher door, the ``/Annots`` walk, and the
+``/PageLabels`` tree have no counterpart on the other formats — so they sit
+beside, not inside, the cross-format suite in tests/test_documents_engines.py,
+and take their fixtures and corpus from tests/documents.py. The suite imports
+the payload surface from ``tors_documents`` (the tors-documents wheel) and
+skips cleanly when the payload wheel is not installed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import pytest
+
+from documents import (
+    ENGINES_CORPUS,
+    PDF_LINK_LABEL,
+    PDF_LINK_URL,
+    encrypted_pdf,
+    generate_docx_pgsz,
+    generate_pdf_big,
+    materialize_engine,
+)
+
+try:  # the payload wheel (tors[documents])
+    import tors_documents  # noqa: F401 -- availability probe for the skip guard below
+except ModuleNotFoundError as exc:
+    if exc.name == "tors_documents":
+        pytest.skip(
+            "documents surface not built: install the payload wheel "
+            "(uv sync --reinstall-package tors-documents, or maturin develop "
+            "in tors-documents/) — the suite has nothing to validate",
+            allow_module_level=True,
+        )
+    raise
+else:
+    from tors_documents import (
+        page_geometry,
+        page_images,
+        page_layout,
+        page_tables,
+        page_text_chars,
+        pdf_classify,
+        pdf_extract,
+        pdf_page_count,
+        pdf_page_labels,
+        pdf_page_markdown,
+        pdf_page_text,
+        pdf_security,
+        sniff,
+        to_markdown,
+        to_text,
+    )
+
+
+# --- the PDF family's backend lanes and input budget ------------------------------
+
+
+class TestPdfFamilyBackendAndBudget:
+    """The PDF-only entry points join the conversion pair's parameter
+    vocabulary (``backend=`` and ``max_bytes=``) with honest engine
+    routing: ``"auto"``/``"oxide"`` are the pdf_oxide lane (the mapping
+    ``engine_for`` makes for PDF, byte-identical either way), and
+    ``"anydoc"`` is a capability refusal raised under the GIL before any
+    work runs. Red, captured verbatim on this tree before the params
+    existed: ``pdf_extract(path, backend="anydoc")`` died as
+    ``TypeError: pdf_extract() got an unexpected keyword argument
+    'backend'`` (across the PDF-only family, ``max_bytes=`` the same shape)
+    the vocabulary was simply absent. The refusal is deliberately not the
+    format-level UnsupportedBackend (PDF+anydoc is a usable conversion
+    pair, pinned elsewhere in this suite): anydoc's entire PDF surface
+    is whole-document markdown (~anydoc-0.2.4/src/formats/pdf.rs: no
+    per-page text, no page-count success return, no per-page
+    classification, no annotation walk), and each of these calls needs
+    exactly one of those surfaces."""
+
+    def test_anydoc_is_a_capability_refusal_naming_the_lane_and_the_alternative(
+        self, tmp_path: Path
+    ) -> None:
+        """The named ValueError, message pinned: it names ``backend`` and
+        the value, names the capability the call needs, points at the
+        conversion pair as the anydoc PDF surface (with NeedsOcrError as
+        that lane's scanned-page signal), and names the lanes that serve
+        this call. On both source spellings (``path=`` and ``data=``) and
+        through the enum member: the doctrine text is one helper in the
+        core (next to the routing table), so one full pin plus the
+        capability names for the other calls."""
+        from tors_documents import Backend, pdf_link_uris
+
+        path = materialize_engine(tmp_path, "pdf_two_page")
+        data = ENGINES_CORPUS["pdf_two_page"]
+        capabilities = {
+            pdf_extract: "the per-page text probe",
+            pdf_page_count: "the page tree",
+            pdf_page_labels: "the /PageLabels numbering tree",
+            pdf_page_markdown: "per-page GFM markdown",
+            pdf_page_text: "per-page plain text",
+            pdf_security: "the /Encrypt security state",
+            pdf_classify: "per-page classification",
+            pdf_link_uris: "the /Annots link walk",
+        }
+        for call, capability in capabilities.items():
+            for source in ({"path": path}, {"data": data}):
+                with pytest.raises(ValueError, match="backend") as raised:
+                    call(**source, backend="anydoc")
+                message = str(raised.value)
+                assert 'backend "anydoc" cannot serve' in message, message
+                assert capability in message, message
+                assert "to_markdown/to_text" in message, message
+                assert "NeedsOcrError" in message, message
+                assert "backend='auto' or 'oxide'" in message, message
+        # the enum member is its string: the same refusal
+        with pytest.raises(ValueError, match="cannot serve the per-page text probe"):
+            pdf_extract(path=path, backend=Backend.ANYDOC)
+
+    def test_the_refusal_precedes_the_encrypted_door_check(self) -> None:
+        """A contract failure precedes work: on a locked PDF the
+        ``backend="anydoc"`` call surfaces the capability refusal, never
+        the door-check error: the refusal is raised under the GIL, ahead
+        of the detach where the door check lives, so the caller learns
+        the argument is wrong, not that a document they never asked to
+        convert is encrypted."""
+        from tors_documents import page_layout, pdf_link_uris
+
+        locked = encrypted_pdf()
+        for call in (
+            pdf_extract,
+            pdf_page_count,
+            pdf_classify,
+            pdf_link_uris,
+            pdf_page_markdown,
+            pdf_page_text,
+            page_layout,
+        ):
+            with pytest.raises(ValueError, match="cannot serve") as raised:
+                call(data=locked, backend="anydoc")
+            assert "encrypted" not in str(raised.value)
+
+    def test_the_refusal_precedes_the_missing_path_check(self, tmp_path: Path) -> None:
+        """Refusal-before-IO, the ``path=`` spelling (the ``data=`` rows
+        above): on a path that does not exist the ``backend="anydoc"``
+        call surfaces the capability ValueError, never FileNotFoundError:
+        the argument contract is checked under the GIL, ahead of the read
+        the missing path would fail, so the caller learns the argument is
+        wrong, not that a file they cannot use is also absent."""
+        missing = str(tmp_path / "not-there.pdf")
+        capabilities = {
+            pdf_extract: "the per-page text probe",
+            pdf_page_markdown: "per-page GFM markdown",
+            pdf_page_text: "per-page plain text",
+        }
+        for call, capability in capabilities.items():
+            with pytest.raises(ValueError, match=f"cannot serve {capability}"):
+                call(path=missing, backend="anydoc")
+
+    def test_the_same_bytes_convert_on_the_pair_and_refuse_on_the_probe(
+        self, tmp_path: Path
+    ) -> None:
+        """The surface's shape in one test, on one byte set (the corpus's
+        engines_report.pdf): the conversion pair's anydoc lane converts it
+        (``Format.PDF``, real markdown) while the probe's anydoc call
+        refuses with the capability message pointing at that pair. The two
+        halves are pinned separately elsewhere (the backend matrix's
+        overlap cell, this class's refusal pin); held together they are
+        the doctrine itself: the refusal is about the call's surface, not
+        the format's: PDF+anydoc is a usable pair, and the probe is not
+        the pair."""
+        from tors_documents import Format
+
+        data = ENGINES_CORPUS["pdf"]
+        resolved, markdown = to_markdown(data=data, backend="anydoc")
+        assert resolved is Format.PDF
+        assert "Quarterly Review Q3 2026" in markdown
+        with pytest.raises(ValueError, match="cannot serve the per-page text probe") as raised:
+            pdf_extract(data=data, backend="anydoc")
+        assert "to_markdown/to_text" in str(raised.value)
+
+    def test_oxide_is_the_default_lane_byte_identically(self, tmp_path: Path) -> None:
+        """"oxide" is the oxide-family engine for PDF (the same mapping
+        ``engine_for`` makes) so forcing it changes nothing: byte-identical
+        outputs on the exercised calls, both source spellings where cheap (the
+        default's preference for pdf_oxide is a routing choice, never a
+        behavior difference between the two spellings). The link walk's
+        identity pin rides the link-bearing fixture: the real URI list,
+        not the link-less empty shape the bytes-input suite already
+        holds."""
+        from tors_documents import pdf_link_uris
+
+        path = materialize_engine(tmp_path, "pdf_two_page")
+        data = ENGINES_CORPUS["pdf_two_page"]
+        assert pdf_extract(path, backend="oxide") == pdf_extract(path)
+        assert pdf_extract(data=data, backend="oxide") == pdf_extract(data=data)
+        assert pdf_page_markdown(path, backend="oxide") == pdf_page_markdown(path)
+        assert pdf_page_markdown(data=data, backend="oxide") == pdf_page_markdown(data=data)
+        assert pdf_page_text(path, backend="oxide") == pdf_page_text(path)
+        assert pdf_page_text(data=data, backend="oxide") == pdf_page_text(data=data)
+        assert pdf_page_count(path, backend="oxide") == pdf_page_count(path) == 2
+        link_path = materialize_engine(tmp_path, "pdf_link")
+        assert pdf_link_uris(link_path, backend="oxide") == pdf_link_uris(link_path) == [
+            [PDF_LINK_URL]
+        ]
+        by_default = pdf_classify(path)
+        by_oxide = pdf_classify(path, backend="oxide")
+        assert (by_oxide.page_count, by_oxide.page_kinds, by_oxide.pages_needing_ocr) == (
+            by_default.page_count,
+            by_default.page_kinds,
+            by_default.pages_needing_ocr,
+        )
+
+    def test_auto_and_the_enum_members_are_the_default_lane(self, tmp_path: Path) -> None:
+        """"auto" spelled explicitly, and the ``Backend.AUTO``/
+        ``Backend.OXIDE`` members (each member is its accepted string), are
+        the default lane on the whole family: the enum vocabulary costs
+        nothing at the boundary and never introduces a second routing
+        rule."""
+        from tors_documents import Backend, pdf_link_uris
+
+        path = materialize_engine(tmp_path, "pdf_two_page")
+        for call in (
+            pdf_extract,
+            pdf_page_count,
+            pdf_link_uris,
+            pdf_page_markdown,
+            pdf_page_text,
+            page_layout,
+        ):
+            for lane in ("auto", Backend.AUTO, Backend.OXIDE):
+                assert call(path, backend=lane) == call(path)
+        by_default = pdf_classify(path)
+        for lane in ("auto", Backend.AUTO, Backend.OXIDE):
+            forced = pdf_classify(path, backend=lane)
+            assert (forced.page_count, forced.page_kinds, forced.pages_needing_ocr) == (
+                by_default.page_count,
+                by_default.page_kinds,
+                by_default.pages_needing_ocr,
+            )
+
+    def test_backend_argument_convention_on_the_pdf_family(self) -> None:
+        """The type-vs-value convention, shared with the conversion pair's
+        ``parse_backend``: a non-str ``backend=`` (bool, int, float, bytes;
+        ``b"anydoc"`` is a str-shaped value of the wrong type, not a
+        lane name) is a TypeError naming the argument and repr'ing the
+        value; a str outside the vocabulary (the empty string included) is
+        a ValueError naming it: raised under the GIL before any work runs,
+        so arbitrary bytes carry the pin, no fixture needed."""
+        from tors_documents import pdf_link_uris
+
+        for call in (
+            pdf_extract,
+            pdf_page_count,
+            pdf_classify,
+            pdf_link_uris,
+            pdf_page_markdown,
+            pdf_page_text,
+            page_layout,
+        ):
+            for bad in (True, 1, 1.5, b"anydoc"):
+                with pytest.raises(TypeError, match="backend must be one of"):
+                    call(data=b"junk bytes", backend=bad)
+            for bad in ("", "nope"):
+                with pytest.raises(ValueError, match="backend must be one of"):
+                    call(data=b"junk bytes", backend=bad)
+
+    def test_max_bytes_argument_convention_on_the_pdf_family(self) -> None:
+        """The ceiling knob's convention, the conversion pair's pins
+        mirrored (``TestAnydocInputCeiling``'s): 0 and -1 are value
+        problems ("must be positive"); True, "64KB", and 1.5 are type
+        problems naming ``max_bytes=`` (True first, as a type: a bool
+        launders through an int extraction as 1); a 10**30 int is
+        type-correct, value-absurd: the too-large ValueError."""
+        from tors_documents import pdf_link_uris
+
+        for call in (
+            pdf_extract,
+            pdf_page_count,
+            pdf_classify,
+            pdf_link_uris,
+            pdf_page_markdown,
+            pdf_page_text,
+            page_layout,
+            page_tables,
+            page_images,
+            page_text_chars,
+        ):
+            for bad in (-1,):
+                with pytest.raises(ValueError, match="positive"):
+                    call(data=b"junk bytes", max_bytes=bad)
+            for bad in (True, "64KB", 1.5):
+                with pytest.raises(TypeError, match="max_bytes must be an int"):
+                    call(data=b"junk bytes", max_bytes=bad)
+            with pytest.raises(ValueError, match="too large"):
+                call(data=b"junk bytes", max_bytes=10**30)
+        # the ZERO value: the PDF-only probes refuse it at the binding
+        # (their family's parse), while page_layout/page_tables thread it
+        # through to the CORE's sequenced check (§6: after resolve/
+        # capability/password-kind) — on resolvable bytes it is the zero
+        # refusal, on junk the resolve error (resolve first)
+        for call in (
+            pdf_extract,
+            pdf_page_count,
+            pdf_classify,
+            pdf_link_uris,
+            pdf_page_markdown,
+            pdf_page_text,
+        ):
+            with pytest.raises(ValueError, match="positive"):
+                call(data=b"junk bytes", max_bytes=0)
+        with pytest.raises(ValueError, match="max_bytes must be positive"):
+            page_layout(data=generate_docx_pgsz(), max_bytes=0)
+        with pytest.raises(ValueError, match="(?i)unrecognized"):
+            page_layout(data=b"junk bytes", max_bytes=0)
+        with pytest.raises(ValueError, match="max_bytes must be positive"):
+            page_tables(data=generate_docx_pgsz(), max_bytes=0)
+        with pytest.raises(ValueError, match="(?i)unrecognized"):
+            page_tables(data=b"junk bytes", max_bytes=0)
+        with pytest.raises(ValueError, match="max_bytes must be positive"):
+            page_images(data=generate_docx_pgsz(), max_bytes=0)
+        with pytest.raises(ValueError, match="(?i)unrecognized"):
+            page_images(data=b"junk bytes", max_bytes=0)
+        with pytest.raises(ValueError, match="max_bytes must be positive"):
+            page_text_chars(data=generate_docx_pgsz(), max_bytes=0)
+        with pytest.raises(ValueError, match="(?i)unrecognized"):
+            page_text_chars(data=b"junk bytes", max_bytes=0)
+
+    def test_an_explicit_budget_binds_the_pdf_family_pre_read(self, tmp_path: Path) -> None:
+        """The shared source-spine gate, extended to the pdf family: the
+        two-page fixture (859 bytes) under ``max_bytes=1`` refuses on
+        every call, both source spellings, with the binding's own message
+        naming both sizes: the same pre-read refusal the hardening suite
+        pins on the conversion pair (the pdf lane's read path,
+        ``into_bytes``, now carries the same over-ceiling gate
+        ``into_input`` always had). ``max_bytes=None`` converts the same
+        fixture unmolested (the unmetered pin: the 32 MiB default is
+        the core's post-read check on the anydoc/office_oxide lanes only,
+        lanes these PDF-only calls never run) and a roomy budget is
+        byte-identical to None."""
+        from tors_documents import pdf_link_uris
+
+        path = materialize_engine(tmp_path, "pdf_two_page")
+        data = ENGINES_CORPUS["pdf_two_page"]
+        for call in (
+            pdf_extract,
+            pdf_page_count,
+            pdf_classify,
+            pdf_link_uris,
+            pdf_page_markdown,
+            pdf_page_text,
+            page_layout,
+        ):
+            for source in ({"path": path}, {"data": data}):
+                with pytest.raises(ValueError, match="ceiling") as raised:
+                    call(**source, max_bytes=1)
+                message = str(raised.value)
+                assert "the document is" in message and "input ceiling is" in message, message
+                assert "859 bytes" in message and "1 bytes" in message, message
+                assert "max_bytes" in message, message
+        assert pdf_extract(path) == pdf_extract(path, max_bytes=10_000_000)
+        assert pdf_page_count(data=data) == 2
+
+    def test_the_ceiling_is_inclusive_at_the_boundary(self) -> None:
+        """``max_bytes == len(data)`` converts: the off-by-one guard on
+        the pre-read gate: a budget exactly the document's size is not
+        over it (the comparison is ``size > ceiling``, never ``>=``), one
+        byte under is the refusal, both sizes named in the message."""
+        data = ENGINES_CORPUS["pdf_two_page"]
+        assert pdf_extract(data=data, max_bytes=len(data))[0] == [
+            "first page line",
+            "second page line",
+        ]
+        with pytest.raises(ValueError, match="ceiling") as raised:
+            pdf_extract(data=data, max_bytes=len(data) - 1)
+        assert "859 bytes" in str(raised.value) and "858 bytes" in str(raised.value)
+
+    def test_none_leaves_the_pdf_lane_unmetered_past_the_default_ceiling(
+        self, tmp_path: Path
+    ) -> None:
+        """The budget doctrine's headline pin: ``max_bytes=None`` (the
+        default) leaves the pdf lane unmetered: a PDF just over the 32
+        MiB default ceiling (the GIL heartbeat cells' own generator, sized
+        at 410_000 lines ≈ 33.6 MB to stay fast) page-counts fine with
+        both params at rest, while the same file under
+        ``max_bytes=<size-1>`` refuses with the ceiling ValueError. The
+        32 MiB default is the anydoc/office_oxide lanes' post-read check
+        (lanes these PDF-only calls never run) so a regression that wires
+        it into the pdf lane (pre-read or post) fails here."""
+        path = tmp_path / "big.pdf"
+        path.write_bytes(generate_pdf_big(410_000))
+        size = path.stat().st_size
+        assert size > 32 * 1024 * 1024
+        assert pdf_page_count(str(path)) == 1
+        assert pdf_page_count(str(path), backend=None, max_bytes=None) == 1
+        with pytest.raises(ValueError, match="ceiling") as raised:
+            pdf_page_count(str(path), max_bytes=size - 1)
+        assert "max_bytes" in str(raised.value)
+
+    def test_aio_carries_the_new_params_through_the_thread_hop(self, tmp_path: Path) -> None:
+        """aio parity for the new params (the existing aio gates' loop
+        pattern, both the payload's aio and the base shim's re-export),
+        for the PDF family: a representative ``backend="oxide"`` success
+        through the hop is the default lane's byte-identical answer,
+        ``backend="anydoc"`` the
+        same capability refusal (each call's own capability named), and
+        an explicit budget the same pre-read ceiling: the awaitable
+        spellings wrap the typed wrappers, so the contract rides along
+        unchanged."""
+        from tors_documents import aio as payload_aio
+        from tors_documents import pdf_extract as sync_extract
+
+        from tors.documents import aio as shim_aio
+
+        path = materialize_engine(tmp_path, "pdf_two_page")
+        capabilities = {
+            "pdf_extract": "the per-page text probe",
+            "pdf_page_count": "the page tree",
+            "pdf_page_labels": "the /PageLabels numbering tree",
+            "pdf_page_markdown": "per-page GFM markdown",
+            "pdf_page_text": "per-page plain text",
+            "pdf_security": "the /Encrypt security state",
+            "pdf_classify": "per-page classification",
+            "pdf_link_uris": "the /Annots link walk",
+        }
+        for aio_module in (payload_aio, shim_aio):
+            assert asyncio.run(aio_module.pdf_extract(path, backend="oxide")) == sync_extract(path)
+            for name, capability in capabilities.items():
+                call = getattr(aio_module, name)
+                with pytest.raises(ValueError, match=f"cannot serve {capability}"):
+                    asyncio.run(call(path, backend="anydoc"))
+                with pytest.raises(ValueError, match="ceiling"):
+                    asyncio.run(call(path, max_bytes=1))
+
+
+# --- in-memory bytes input + the annotation link walk ----------------------
+
+
+class TestBytesInputAndLinkWalk:
+    """In-memory ``data=`` entry and ``pdf_link_uris``: ``data=`` lets
+    callers holding uploads in memory avoid temp-file roundtrips with
+    byte-identical output, typed answers, and error taxonomy; ``pdf_link_uris``
+    exposes raw annotation URIs that text rendering omits. The O(n) copy a
+    ``data=`` call performs runs inside the GIL detach alongside the rest of
+    the conversion pass."""
+
+    def test_data_conversions_are_byte_identical_to_path_conversions(self, tmp_path: Path) -> None:
+        """The in-memory entry is not a second implementation: for a
+        marker-bearing format (docx) and a PDF alike, the ``data=`` call
+        returns exactly the ``path=`` call's pair: same resolved Format
+        member, byte-identical output, in both output modes."""
+        from tors_documents import Format  # noqa: F401 - assertion clarity
+
+        for kind in ("docx_rich", "pdf_two_page"):
+            path = materialize_engine(tmp_path, kind)
+            data = Path(path).read_bytes()
+            for convert in (to_markdown, to_text):
+                assert convert(path) == convert(data=data), f"{kind}: data= diverged"
+
+    def test_data_has_no_name_so_resolution_rests_on_markers_and_format(
+        self, tmp_path: Path
+    ) -> None:
+        """A ``data=`` call has no file name to consult: the content
+        markers carry it alone, the markerless formats name themselves via
+        ``format=``, and an undetectable byte set's error names the fix
+        (``format=``) instead of a path: the bytes-in half of the
+        resolution doctrine, pinned end to end."""
+        from tors_documents import Format
+
+        rows = Path(materialize_engine(tmp_path, "csv_rich")).read_text().encode()
+        # consistent delimitation resolves from content alone
+        resolved, _ = to_markdown(data=rows)
+        assert resolved == Format.CSV
+        # a single-column csv carries no witness: the error names format=
+        with pytest.raises(ValueError, match="format="):
+            to_markdown(data=b"single\ncolumn\n")
+        # ...and the explicit name is the escape hatch
+        assert to_markdown(data=b"single\ncolumn\n", format="csv")[0] == Format.CSV
+        # an HTML fragment (no full-document marker) same doctrine
+        fragment = b"<div><p>fragment body</p></div>"
+        with pytest.raises(ValueError, match="format="):
+            to_markdown(data=fragment)
+        assert to_markdown(data=fragment, format="html")[0] == Format.HTML
+
+    def test_the_pdf_family_takes_data_everywhere(self, tmp_path: Path) -> None:
+        """These PDF-only entry points take ``data=`` with the same
+        answers as ``path=`` (the probe, the page tree, the preflight,
+        and the link walk) through one source-resolution spine."""
+        from tors_documents import pdf_link_uris
+
+        path = materialize_engine(tmp_path, "pdf_link")
+        data = Path(path).read_bytes()
+        assert pdf_page_count(path) == pdf_page_count(data=data)
+        _pages_a, markdown_a = pdf_extract(path)
+        _pages_b, markdown_b = pdf_extract(data=data)
+        assert markdown_a == markdown_b
+        by_path = pdf_classify(path)
+        by_data = pdf_classify(data=data)
+        assert by_path.page_count == by_data.page_count
+        assert by_path.page_kinds == by_data.page_kinds
+        assert pdf_link_uris(path) == pdf_link_uris(data=data)
+
+    def test_exactly_one_of_path_or_data(self, tmp_path: Path) -> None:
+        """Both is a ValueError, neither a TypeError (the
+        missing-required-argument convention), a non-bytes ``data=`` a
+        TypeError naming the argument: on the convert lane and the PDF
+        lane alike, raised under the GIL before any work runs."""
+        path = materialize_engine(tmp_path, "pdf_two_page")
+        data = Path(path).read_bytes()
+        for convert in (to_markdown, to_text):
+            with pytest.raises(ValueError, match="either path or data"):
+                convert(path, data)
+            with pytest.raises(TypeError, match="missing required argument"):
+                convert()
+        from tors_documents import pdf_link_uris
+
+        for pdf_call in (
+            pdf_extract,
+            pdf_classify,
+            pdf_page_count,
+            pdf_page_markdown,
+            pdf_page_text,
+            pdf_link_uris,
+        ):
+            with pytest.raises(ValueError, match="either path or data"):
+                pdf_call(path, data)
+            with pytest.raises(TypeError, match="missing required argument"):
+                pdf_call()
+        with pytest.raises(TypeError, match="data must be bytes"):
+            to_markdown(data="not bytes")
+
+    def test_pdf_link_uris_walk_the_annotations_per_page(self, tmp_path: Path) -> None:
+        """The raw URI surface: the link-annotation fixture's page carries
+        its URI in annotation order (the generator wrote exactly one), a
+        document without link annotations yields empty lists per page:
+        never fabricated navigation, never deduped (the verbatim walk is
+        the honest output; canonicalization is the caller's)."""
+        from tors_documents import pdf_link_uris
+
+        path = materialize_engine(tmp_path, "pdf_link")
+        uris = pdf_link_uris(path)
+        assert uris == [[PDF_LINK_URL]]
+        plain = materialize_engine(tmp_path, "pdf_two_page")
+        plain_uris = pdf_link_uris(plain)
+        assert plain_uris == [[], []]
+
+    def test_sniff_then_data_is_the_bytes_pipeline_shape(self, tmp_path: Path) -> None:
+        """The upload route's two-step: sniff the leading bytes (via
+        bounded metadata-only ZIP preflight and the pre-open OLE
+        directory guard), then convert the full
+        body in memory: no temp file anywhere in the flow, and both
+        halves agree on what the bytes are."""
+        from tors_documents import Format
+
+        data = Path(materialize_engine(tmp_path, "pdf_link")).read_bytes()
+        assert sniff(data[:1024]) == Format.PDF
+        resolved, markdown = to_markdown(data=data)
+        assert resolved == Format.PDF
+        assert f"[{PDF_LINK_LABEL}]({PDF_LINK_URL})" in markdown
+
+    def test_aio_carries_data_and_the_link_walk(self, tmp_path: Path) -> None:
+        """The async twins pass the source pair through unchanged (a
+        thread hop must not reintroduce a temp file) and carry the new
+        link walk: ``data=`` in, typed answers out: both the payload's
+        aio and the base shim's re-export."""
+        from tors_documents import Format, pdf_link_uris
+        from tors_documents import aio as payload_aio
+
+        from tors.documents import aio as shim_aio
+
+        data = Path(materialize_engine(tmp_path, "pdf_link")).read_bytes()
+        expected = pdf_link_uris(data=data)
+        for aio_module in (payload_aio, shim_aio):
+            assert asyncio.run(aio_module.pdf_link_uris(data=data)) == expected
+            resolved, _text = asyncio.run(aio_module.to_text(data=data))
+            assert resolved is Format.PDF
+
+
+# --- encrypted PDFs: the password door (fail-closed lane) ------------------------
+
+
+class TestEncryptedPdfs:
+    """The password door, held to the fail-closed doctrine: a locked PDF
+    is a typed refusal on every entry point until the right password is
+    named: never empty output (the pre-fix masking: to_markdown and
+    pdf_extract silently returned "" on a locked PDF while classify
+    raised, so a routing caller read "no text" where the truth was "no
+    access"; the door check now sits in front of every engine lane).
+    The one documented carve-out is ``pdf_security``: it reports the locked
+    state instead of raising — its agreement with the door is pinned in its
+    own test below, never in this loop."""
+
+    def test_every_entry_fails_closed_without_a_password(self) -> None:
+        """Every raise-entry (both convert modes, the PDF-only probes
+        including ``pdf_page_labels``, ``pdf_page_markdown``, and
+        ``pdf_page_text``, and the
+        geometry-lane probes) refuse a locked PDF with pdf_oxide's ValueError
+        naming the encryption, before any engine work — ``pdf_security`` is
+        the deliberate carve-out (it reports state instead; its own
+        agreement test below pins that both doors answer the same
+        question). The defect this gate makes
+        impossible to regress: the pre-fix wheel's to_markdown/pdf_extract
+        returned EMPTY output on these same bytes (the empty-string
+        masking: indistinguishable from a blank document); today no entry
+        returns at all."""
+        from tors_documents import page_geometry, page_layout, page_tables, pdf_link_uris
+
+        locked = encrypted_pdf()
+        entries = (
+            to_markdown,
+            to_text,
+            page_geometry,
+            page_layout,
+            page_tables,
+            page_images,
+            page_text_chars,
+            pdf_classify,
+            pdf_extract,
+            pdf_page_count,
+            pdf_page_labels,
+            pdf_page_markdown,
+            pdf_page_text,
+            pdf_link_uris,
+        )
+        for entry in entries:
+            with pytest.raises(ValueError, match="encrypted and requires a password"):
+                entry(data=locked)
+
+    def test_a_wrong_password_is_refused_not_treated_as_none(self) -> None:
+        """A wrong password must be distinguishable from no password:
+        pdf_oxide's authenticate() refusal ("did not unlock") on the
+        convert lane and the probe lanes alike (a wrong password laundered
+        into the generic no-access error would send the caller hunting
+        the wrong knob)."""
+        locked = encrypted_pdf()
+        for entry in (to_markdown, pdf_extract, pdf_classify, pdf_page_markdown, pdf_page_text):
+            with pytest.raises(ValueError, match="did not unlock"):
+                entry(data=locked, password="not-the-password")
+
+    def test_the_right_password_converts_every_lane(self) -> None:
+        """The unlock: with the right password the document is exactly the
+        document: markdown carries the cell text, classify says one TEXT
+        page, the count is 1, the link walk says no links, and extract's
+        pages carry the text: no lane answers empty-on-success once
+        unlocked."""
+        from tors_documents import Format, PageKind, pdf_link_uris
+
+        locked = encrypted_pdf()
+        resolved, markdown = to_markdown(data=locked, password="torque")
+        assert resolved is Format.PDF
+        assert "Confidential torque figures" in markdown
+        classification = pdf_classify(data=locked, password="torque")
+        assert classification.page_kinds == [PageKind.TEXT]
+        assert pdf_page_count(data=locked, password="torque") == 1
+        assert pdf_link_uris(data=locked, password="torque") == [[]]
+        pages, extracted = pdf_extract(data=locked, password="torque")
+        assert len(pages) == 1
+        assert "Confidential torque figures" in pages[0]
+        assert pdf_page_text(data=locked, password="torque") == pages
+        assert "Confidential torque figures" in extracted
+
+    def test_password_on_a_non_pdf_format_is_refused_not_ignored(self, tmp_path: Path) -> None:
+        """A password on a docx is not a no-op: the caller believes the
+        document is protected, and the docx lane is not the lane that
+        would know: the refusal names the parameter and the format the
+        password does not apply to, in both convert modes."""
+        path = materialize_engine(tmp_path, "docx_rich")
+        for convert in (to_markdown, to_text):
+            with pytest.raises(
+                ValueError, match=r'password= applies to PDF documents only, not "docx"'
+            ):
+                convert(path, password="torque")
+
+    def test_password_must_be_a_str_not_an_int(self) -> None:
+        """password=123 is a type problem (the exception convention this
+        suite pins everywhere): TypeError naming password=, raised in the
+        binding before any bytes are sniffed or read: so arbitrary bytes
+        carry the pin, no fixture needed."""
+        with pytest.raises(TypeError, match="password must be a str"):
+            to_markdown(data=b"junk bytes", password=123)
+        with pytest.raises(TypeError, match="password must be a str"):
+            pdf_page_count(data=b"junk bytes", password=123)
+
+    def test_password_on_the_anydoc_pdf_lane_is_refused_not_ignored(self, tmp_path: Path) -> None:
+        """anydoc's PDF reader takes no password, so a correct password on
+        backend="anydoc" would otherwise fail as a bare "document is
+        encrypted": indistinguishable from having passed nothing, the
+        silently-ignored-argument shape. The refusal names the lane the
+        password needs instead (the guard fires before any parsing, so an
+        ordinary PDF carries the pin)."""
+        path = materialize_engine(tmp_path, "pdf_two_page")
+        from tors_documents import Format  # noqa: F401 - resolved-member assert
+
+        for convert in (to_markdown, to_text):
+            with pytest.raises(ValueError, match="password= requires the pdf_oxide lane"):
+                convert(path, backend="anydoc", password="anything")
+        # and the pdf_oxide lanes stay the password-bearing ones
+        assert to_markdown(path, password="anything")[0] == Format.PDF
+
+    def test_aio_carries_the_password_door_unchanged(self) -> None:
+        """The async twins pass password= through the thread hop with the
+        door intact: locked bytes still fail closed without the password,
+        and unlock with the right one: in the payload's aio and the base
+        shim's re-export, the same loop pattern the data= aio gate uses."""
+        from tors_documents import Format
+        from tors_documents import aio as payload_aio
+
+        from tors.documents import aio as shim_aio
+
+        locked = encrypted_pdf()
+        for aio_module in (payload_aio, shim_aio):
+            with pytest.raises(ValueError, match="encrypted and requires a password"):
+                asyncio.run(aio_module.to_markdown(data=locked))
+            resolved, markdown = asyncio.run(aio_module.to_markdown(data=locked, password="torque"))
+            assert resolved is Format.PDF
+            assert "Confidential torque figures" in markdown
+
+
+# --- pdf_security: the door's reported-state carve-out ---------------------------
+
+
+def _malformed_encrypt_pdf(encrypt_body: bytes) -> bytes:
+    """A valid two-page PDF whose trailer names a broken /Encrypt dict:
+    the handler-refused shape the conflation cells need (the door check
+    cannot initialize the handler, so it reports fail-closed on both
+    sides; pdf_security reports the same with or without a password)."""
+    out = bytearray(b"%PDF-1.4\n")
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+        encrypt_body,
+    ]
+    offsets = [0]
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += f"{number} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref_at = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n".encode()
+    out += b"0000000000 65535 f \n"
+    for offset in offsets[1:]:
+        out += f"{offset:010d} 00000 n \n".encode()
+    out += (
+        b"trailer\n<< /Size 6 /Root 1 0 R /Encrypt 5 0 R "
+        b"/ID [<00112233445566778899aabbccddeeff> "
+        b"<00112233445566778899aabbccddeeff>] >>\n"
+    )
+    out += f"startxref\n{xref_at}\n%%EOF\n".encode()
+    return bytes(out)
+
+
+class TestPdfSecurity:
+    """``pdf_security``: the typed encryption/permissions query. It is the
+    door's documented carve-out — it reports the locked state instead of
+    raising, so it must never join the fail-closed loop (its agreement with
+    the door is pinned here instead) — and its four fields carry the reading
+    rule ``readable = !encrypted || unlocked || owner_password_only``."""
+
+    def test_the_four_field_matrix_over_the_nine_cells(self, tmp_path: Path) -> None:
+        """Every cell pinned, NONE raising: unencrypted; user-locked
+        with None/""/right/wrong; owner-only (pypdf's ``user_password=""``
+        encrypt) with None/""/right/wrong. The trap cell is named: a
+        wrong password on an owner-only document reports
+        ``unlocked=False, owner_password_only=True`` — the document
+        reads fine with NO password, and the door raises on the wrong
+        one; ``unlocked == false`` is never "locked"."""
+        from tors_documents import PdfPermissions
+
+        unlocked_pdf = ENGINES_CORPUS["pdf_two_page"]
+        user_locked = encrypted_pdf()
+        owner_locked = encrypted_pdf(user_password="", owner_password="owner")
+
+        report = pdf_security(data=unlocked_pdf)
+        assert report.encrypted is False
+        assert report.unlocked_with_supplied_password is True
+        assert report.permissions is None
+        assert report.owner_password_only is False
+        # a password on an unencrypted document is a no-op, never an error
+        report = pdf_security(data=unlocked_pdf, password="anything")
+        assert report.encrypted is False and report.unlocked_with_supplied_password is True
+
+        for password in (None, ""):
+            report = pdf_security(data=user_locked, password=password)
+            assert report.encrypted is True
+            assert report.unlocked_with_supplied_password is False
+            assert report.owner_password_only is False
+            assert isinstance(report.permissions, PdfPermissions)
+        report = pdf_security(data=user_locked, password="torque")
+        assert (report.encrypted, report.unlocked_with_supplied_password) == (True, True)
+        assert report.owner_password_only is False
+        report = pdf_security(data=user_locked, password="wrong")
+        assert (report.encrypted, report.unlocked_with_supplied_password) == (True, False)
+
+        for password in (None, ""):
+            report = pdf_security(data=owner_locked, password=password)
+            assert report.encrypted is True
+            assert report.unlocked_with_supplied_password is True
+            assert report.owner_password_only is True
+        report = pdf_security(data=owner_locked, password="owner")
+        assert (report.encrypted, report.unlocked_with_supplied_password) == (True, True)
+        # the trap cell: unlocked=False yet owner_password_only=True
+        report = pdf_security(data=owner_locked, password="wrong")
+        assert report.unlocked_with_supplied_password is False
+        assert report.owner_password_only is True
+        assert isinstance(report.permissions, PdfPermissions)
+
+    def test_permissions_carry_the_named_bits_and_raw_p(self) -> None:
+        """The /P decode: the eight named bits plus ``raw_p`` (the
+        engine's within-i32 view). The pypdf fixture's /P reports
+        ``-4``-shaped (all named bits true: every bit of value 4 and up
+        is set in the two's-complement ``-4``)."""
+        report = pdf_security(data=encrypted_pdf())
+        permissions = report.permissions
+        assert permissions is not None
+        assert permissions.raw_p == -4
+        assert permissions.print_low_res is True
+        assert permissions.modify is True
+        assert permissions.copy is True
+        assert permissions.annotate is True
+        assert permissions.fill_forms is True
+        assert permissions.accessibility is True
+        assert permissions.assemble is True
+        assert permissions.print_high_res is True
+
+    def test_the_conflation_cells_report_identically_with_or_without_a_password(self) -> None:
+        """A malformed /Encrypt dict reports
+        ``{True, False, None, False}`` with OR without a supplied
+        password (R1's uniformity — the pre-fix pass raised exactly on
+        the with-password spelling); "needs a password" is
+        indistinguishable from "this build/policy refuses the cipher"."""
+        for body in (
+            b"<< >>",  # empty dict: missing /Filter /O /U
+            b"<< /Filter /Standard /V 99 /R 9 /O <00> /U <00> /P -4 >>",  # unsupported /V
+        ):
+            blob = _malformed_encrypt_pdf(body)
+            for password in (None, "torque"):
+                report = pdf_security(data=blob, password=password)
+                assert report.encrypted is True
+                assert report.unlocked_with_supplied_password is False
+                assert report.permissions is None
+                assert report.owner_password_only is False
+
+    def test_the_security_door_agreement_on_the_fixture_matrix(self, tmp_path: Path) -> None:
+        """The carve-out's own agreement pin (F16's scoping): the
+        geometry probe raises exactly when the security report says the
+        call held no working credentials —
+        ``page_geometry(...).is_err() == (encrypted &&
+        !unlocked_with_supplied_password)``. Booleans only; BOTH source
+        spellings (``path=`` and ``data=``); BOTH password spellings
+        (``None`` and ``""`` — the empty string takes the door's
+        did-not-unlock branch while None takes the no-password one); and
+        the malformed-/Encrypt cells where the guard reports. The ``==``
+        is a claim about these fixtures, not a law (a malformed page
+        tree breaks the converse)."""
+        unlocked_pdf = ENGINES_CORPUS["pdf_two_page"]
+        user_locked = encrypted_pdf()
+        owner_locked = encrypted_pdf(user_password="", owner_password="owner")
+        malformed = _malformed_encrypt_pdf(b"<< >>")
+        paths: dict[str, str] = {}
+        for name, blob in (
+            ("unencrypted", unlocked_pdf),
+            ("user-locked", user_locked),
+            ("owner-only", owner_locked),
+            ("malformed", malformed),
+        ):
+            path = tmp_path / f"{name}.pdf"
+            path.write_bytes(blob)
+            paths[name] = str(path)
+
+        for name, blob in (
+            ("unencrypted", unlocked_pdf),
+            ("user-locked", user_locked),
+            ("owner-only", owner_locked),
+            ("malformed", malformed),
+        ):
+            for password in (None, ""):
+                for source in ({"data": blob}, {"path": paths[name]}):
+                    report = pdf_security(**source, password=password)
+                    # the door's boolean: page_geometry raises or answers
+                    try:
+                        page_geometry(**source, password=password)
+                        door_raises = False
+                    except ValueError:
+                        door_raises = True
+                    assert door_raises == (
+                        report.encrypted and not report.unlocked_with_supplied_password
+                    ), f"{name} with password {password!r} ({source})"
+
+    def test_data_and_path_spellings_agree_and_aio_matches(self, tmp_path: Path) -> None:
+        """``data=`` and ``path=`` answer the same four fields, and the
+        aio spelling wraps the same probe (the family's parity law)."""
+        import asyncio
+
+        from tors_documents import aio as payload_aio
+
+        from tors.documents import aio as shim_aio
+
+        owner_locked = encrypted_pdf(user_password="", owner_password="owner")
+        path = tmp_path / "owner.pdf"
+        path.write_bytes(owner_locked)
+        by_data = pdf_security(data=owner_locked)
+        by_path = pdf_security(path=str(path))
+        assert by_data == by_path
+        assert asyncio.run(payload_aio.pdf_security(data=owner_locked)) == by_data
+        assert asyncio.run(shim_aio.pdf_security(data=owner_locked)) == by_data
+
+
+# --- pdf_page_labels ---------------------------------------------------------------
+
+
+class TestPdfPageLabels:
+    """``pdf_page_labels``: the page label a reader displays, per page —
+    the ISO 32000 §12.4.2 numbering tree, ``None`` reserved for "the page
+    declares no label" (the fabricate-an-ordinal signal), the door governing
+    unchanged (a locked document raises, never ciphertext labels)."""
+
+    def test_the_multi_range_fixture_renders_the_three_styles(self, tmp_path: Path) -> None:
+        """The generator fixture's goldens: lower-roman from value 3,
+        decimal with an "A-" prefix, and the styleless constant
+        "cover" — and the data=/path= spellings agree."""
+        from documents import generate_pdf_page_labels
+
+        blob = generate_pdf_page_labels()
+        path = tmp_path / "labels.pdf"
+        path.write_bytes(blob)
+        expected = ["iii", "iv", "v", "A-1", "A-2", "cover"]
+        assert pdf_page_labels(data=blob) == expected
+        assert pdf_page_labels(path=str(path)) == expected
+        assert pdf_page_labels(data=blob, backend="oxide") == expected
+
+    def test_no_tree_and_leading_gaps_answer_none_never_an_ordinal(self) -> None:
+        """A tree-less document answers every page None (the caller's
+        fabricate-an-ordinal signal — never a fabricated "1"); a tree
+        whose first range starts late leaves the leading pages None."""
+        from documents import ENGINES_CORPUS, generate_pdf_pages
+
+        two_page = ENGINES_CORPUS["pdf_two_page"]
+        assert pdf_page_labels(data=two_page) == [None, None]
+        # length is always the page count
+        assert len(pdf_page_labels(data=generate_pdf_pages(5))) == 5
+
+    def test_length_is_the_page_count_and_zero_pages_is_empty(self) -> None:
+        """The length law on several fixtures, and the zero-page shape
+        answers [] (a count, not an error)."""
+        from documents import ENGINES_CORPUS, generate_pdf_zero_pages
+
+        report = pdf_page_labels(data=ENGINES_CORPUS["pdf_two_page"])
+        assert len(report) == pdf_page_count(data=ENGINES_CORPUS["pdf_two_page"])
+        assert pdf_page_labels(data=generate_pdf_zero_pages()) == []
+
+    def test_the_encrypted_door_governs_labels_too(self) -> None:
+        """A user-locked document raises the door error (never
+        ciphertext labels — the extractor engine-side is not auth-gated,
+        so open() is the labels' only gate), and an owner-password-only
+        document reads its DECRYPTED labels with the empty password.
+        The writer must CLONE the catalog (``clone_from=``) for the
+        /PageLabels tree to survive the encrypt — ``append`` drops it
+        (measured: the appended file honestly answers all-None, a
+        tree-less document's true answer)."""
+        import io
+
+        from pypdf import PdfReader, PdfWriter
+
+        from documents import generate_pdf_page_labels
+
+        locked = encrypted_pdf()
+        with pytest.raises(ValueError, match="encrypted and requires a password"):
+            pdf_page_labels(data=locked)
+        with pytest.raises(ValueError, match="did not unlock"):
+            pdf_page_labels(data=locked, password="not-the-password")
+        # owner-only: the labels come through decrypted
+        source = io.BytesIO(generate_pdf_page_labels())
+        writer = PdfWriter(clone_from=PdfReader(source))
+        writer.encrypt(user_password="", owner_password="owner", algorithm="RC4-128")
+        out = io.BytesIO()
+        writer.write(out)
+        labels = pdf_page_labels(data=out.getvalue())
+        assert labels == ["iii", "iv", "v", "A-1", "A-2", "cover"]
+
+    def test_the_bounded_label_law(self) -> None:
+        """A roman render past the 4 KiB label bound bounds OUT to None
+        per page — never a truncated numeral (a truncated roman numeral
+        is a wrong label), never the multi-million-char build. The
+        pre-fix render was linear in the value (one 'm' per thousand):
+        this same legal /St 4294967294 materialized 4,294,967 chars PER
+        PAGE, for every page (858,994,700 total chars, 1.67 GiB RSS at
+        200 pages — the VmHWM-guarded subprocess cell in
+        test_documents_hardening.py pins the resource half; this pin is
+        the output half). Decimal and alpha at the same value render
+        fine (O(log n) — never reach the bound); a roman value whose
+        run fits the bound renders in full (4000 is 'mmmm')."""
+        from documents import generate_pdf_page_labels_value
+
+        hostile = generate_pdf_page_labels_value(3, "<< /S /r /St 4294967294 >>")
+        assert pdf_page_labels(data=hostile) == [None, None, None]
+        # the same value under decimal: 10 chars, exact through u32::MAX
+        decimal = generate_pdf_page_labels_value(3, "<< /S /D /St 4294967294 >>")
+        assert pdf_page_labels(data=decimal) == [
+            "4294967294",
+            "4294967295",
+            "4294967296",
+        ]
+        # /St 20000000 under roman: a 20,000-char run per page, the
+        # timing/space cell's value — bounded out.
+        mid = generate_pdf_page_labels_value(2, "<< /S /r /St 20000000 >>")
+        assert pdf_page_labels(data=mid) == [None, None]
+        # under the bound: exact
+        small = generate_pdf_page_labels_value(1, "<< /S /r /St 4000 >>")
+        assert pdf_page_labels(data=small) == ["mmmm"]

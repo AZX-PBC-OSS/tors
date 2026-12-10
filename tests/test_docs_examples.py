@@ -1820,18 +1820,16 @@ class TestDocumentsGeometryExamples:
     def test_pdf_security_examples(self) -> None:
         """docs/api.md's pdf_security section examples, re-derived
         against the built extension."""
-        from test_documents_engines import _encrypted_pdf
-
         import tors.documents
 
         # the unencrypted report (the doc's first example)
-        from documents import ENGINES_CORPUS
+        from documents import ENGINES_CORPUS, encrypted_pdf
 
         report = tors.documents.pdf_security(data=ENGINES_CORPUS["pdf_two_page"])
         assert (report.encrypted, report.permissions) == (False, None)
 
         # the locked report, then the unlock (the doc's examples)
-        locked = _encrypted_pdf()
+        locked = encrypted_pdf()
         report = tors.documents.pdf_security(data=locked)
         assert (report.encrypted, report.unlocked_with_supplied_password) == (True, False)
         report = tors.documents.pdf_security(data=locked, password="torque")

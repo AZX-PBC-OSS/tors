@@ -10053,9 +10053,12 @@ measures as GIL-held per call (worst heartbeat gap 23.6ms on a 9-page
 document under a 10ms ping, growing with document size); this
 payload calls the crate's Rust API directly under `py.detach` instead. The
 band is pinned by the suite (`tests/test_documents_engines.py`,
+`tests/test_documents_page_layout.py`, `tests/test_documents_page_extract.py`,
 `tests/test_documents_structure.py`, and `tests/test_pdf.py` hold the
-heartbeat-granularity gates; `tests/test_documents_engines.py` and
-`tests/test_pdf.py` also hold the 8-thread byte-identical concurrency gates).
+heartbeat-granularity gates; `tests/test_documents_engines.py`,
+`tests/test_documents_page_layout.py`, `tests/test_documents_page_extract.py`,
+and `tests/test_pdf.py` also hold the 8-thread byte-identical concurrency
+gates).
 
 **Error taxonomy** (shared by every path-taking function here):
 
@@ -11063,14 +11066,14 @@ report = tors.documents.pdf_security(data=ENGINES_CORPUS["pdf_two_page"])
 report.encrypted, report.permissions
 # (False, None): no /Encrypt dict, no /P to report
 
-# an RC4-128 user-locked fixture (the helper in tests/test_documents_engines.py,
-# the same bytes the fail-closed door tests pin)
-from test_documents_engines import _encrypted_pdf
+# an RC4-128 user-locked fixture (the helper in tests/documents.py, the
+# same behavioral fixture the fail-closed door tests use)
+from documents import encrypted_pdf
 
-report = tors.documents.pdf_security(data=_encrypted_pdf())
+report = tors.documents.pdf_security(data=encrypted_pdf())
 report.encrypted, report.unlocked_with_supplied_password
 # (True, False): locked, and no password was supplied
-report = tors.documents.pdf_security(data=_encrypted_pdf(), password="torque")
+report = tors.documents.pdf_security(data=encrypted_pdf(), password="torque")
 report.unlocked_with_supplied_password, report.owner_password_only
 # (True, False): the right password unlocks; the empty string does not
 ```

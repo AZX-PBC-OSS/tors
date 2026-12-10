@@ -1,6 +1,8 @@
 """The contract gates for the cross-format validation suite: what every
 engine/backend must hold to, checked identically wherever they run (the
-pytest suite in tests/test_documents_engines.py and the report runner in
+pytest suites in tests/test_documents_engines.py,
+tests/test_documents_page_layout.py, and
+tests/test_documents_page_extract.py, and the report runner in
 tools/eval_documents.py).
 
 The central idea is alignment: the generator emitted known content units
@@ -24,6 +26,8 @@ from __future__ import annotations
 import html as html_module
 import re
 from dataclasses import dataclass
+
+from documents import ENGINES_CORPUS, engine_resolved_name
 
 # --- the alignment normalizer -------------------------------------------------
 
@@ -235,3 +239,68 @@ def check_no_leak(output: str) -> list[str]:
         if tag in output:
             failures.append(f"head/script/style markup leaked into output: {tag!r}")
     return failures
+
+
+# --- the fixture-matrix gates ---------------------------------------------------
+#
+# The engines corpus's geometry/layout matrix, one row per corpus kind, shared
+# by every test module that holds it instead of re-derived per module: the §6
+# length law's unit counts, the format provenance marker's expected value, and
+# the one alias the geometry lane cannot read.
+
+# Tolerance for f32-borne box goldens on the Python surface (the engine's
+# advance widths are f32; ±0.01 pt).
+BOX_TOL = 0.01
+
+
+def assert_box_near(
+    box: tuple[float, float, float, float],
+    expected: tuple[float, float, float, float],
+) -> None:
+    """Assert every edge of a rendered box lies within BOX_TOL of its golden."""
+    assert all(
+        abs(a - b) <= BOX_TOL for a, b in zip(box, expected, strict=True)
+    ), f"expected {expected}, got {box}"
+
+
+# The §6 length rule per engines-corpus kind: PDF kinds align with
+# pdf_page_count (asserted, not tabled); docx/docm are one converter
+# section; xlsx/xlsm one worksheet; the pptx pair two slides; every
+# single-flow kind exactly one. No committed-corpus fixture declares a
+# page size, so every entry is None — the Some pins live on the dedicated
+# fixtures in the layout suite.
+SINGLE_FLOW_KINDS = (
+    "rtf",
+    "odt_rich",
+    "ods_rich",
+    "odp_rich",
+    "epub_rich",
+    "csv_rich",
+    "html_rich",
+)
+UNIT_COUNTS = {
+    "docx": 1,
+    "docx_rich": 1,
+    "docm_rich": 1,
+    "xlsx": 1,
+    "xlsm": 1,
+    "pptx_rich": 2,
+    "ppsx_rich": 2,
+    **{kind: 1 for kind in SINGLE_FLOW_KINDS},
+}
+# The one alias the geometry lane cannot read: ppsx_rich resolves as the
+# pptx kind, whose §6 lane is office_oxide — and office_oxide refuses the
+# slideshow content type (the conversion lane's auto route answers with
+# anydoc, a lane geometry has no answer on; never a silent fallback). The
+# refusal is the typed ValueError, pinned by the alias test.
+REFUSES_ON_THE_GEOMETRY_LANE = {"ppsx_rich"}
+# The format provenance marker's expected value per corpus kind: the
+# RESOLVED format's vocabulary name (the to_markdown spelling), not the
+# file extension — derived from engine_resolved_name so alias resolution
+# (docm → docx, xlsm → xlsx, ppsx → pptx) has one owner. (ppsx_rich is
+# excluded: its geometry-lane answer is the refusal above.)
+FORMAT_NAMES = {
+    kind: engine_resolved_name(kind)
+    for kind in ENGINES_CORPUS
+    if kind not in REFUSES_ON_THE_GEOMETRY_LANE
+}

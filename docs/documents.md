@@ -117,8 +117,8 @@ The full per-function contract (signatures, the `pages=` and
 format-resolution rules, the error taxonomy, the enums, `PdfClassification`,
 `NeedsOcrError`, `tors.documents.aio`) is the documents section of the
 [API reference](api.md#torsdocuments). The native docstrings live in
-`tors-documents/src/lib.rs`, held by `tests/test_documents_engines.py`,
-`tests/test_documents_structure.py`, and `tests/test_pdf.py`.
+`tors-documents/src/lib.rs`, held by the documents suites under `tests/`
+(`test_documents_*.py`, `test_pdf.py`).
 
 The rules in brief:
 
@@ -309,10 +309,12 @@ Five engines — the four third-party engines plus the crate's own `.msg`
 reader — routed per format family: head-to-head measurement for the
 third-party families, and the crate's own reader for `.msg`, which no
 third-party engine in the tree reads. The full comparison lives in the
-`documents_impl` crate docs; the suite pinning it is
-`tests/test_documents_engines.py`. `backend="auto"` is the measured-best
-lane; a forced backend raises on a format its engine cannot read, never a
-silent fallback:
+`documents_impl` crate docs; the suites pinning it are
+`tests/test_documents_engines.py` (the conversion matrix),
+`tests/test_documents_pdf_surfaces.py` (the PDF-only family's backend lanes),
+and `tests/test_documents_msg.py` (the `.msg` row).
+`backend="auto"` is the measured-best lane; a forced backend raises on a format
+its engine cannot read, never a silent fallback:
 
 | format family | `backend="auto"` | `backend="oxide"` | `backend="anydoc"` |
 |---|---|---|---|
@@ -381,7 +383,7 @@ converted byte-identically to their bases and pinned as such). The legacy
 `doc`/`xls`/`ppt` cells are exercised against committed binary OLE fixtures
 in `tests/legacy_corpus/` (`t.doc`, `book3.xls`, `deck3.ppt`), pinned by both
 the crate-side tests (`src/documents_impl.rs`) and the Python suite
-(`tests/test_documents_engines.py`). The `.msg` row's conversions and refusals
+(`tests/test_documents_page_layout.py`). The `.msg` row's conversions and refusals
 run against the suite's deterministic CFB v3 message builder in
 `tests/documents.py`, since no Outlook-authored sample is committed.
 
@@ -1226,10 +1228,13 @@ pdf_oxide pyo3 wheel measures as GIL-held per call (worst heartbeat gap
 calls the crate's Rust API directly under `py.detach` instead.
 
 The bands are pinned by the heartbeat-granularity gates in
-`tests/test_documents_engines.py`, `tests/test_documents_structure.py`, and
-`tests/test_pdf.py` (`timing`-lane marked; CI's matrix legs deselect the lane,
-one 3.12 leg runs it), alongside the 8-thread byte-identical concurrency gates
-in `tests/test_documents_engines.py` and `tests/test_pdf.py`.
+`tests/test_documents_engines.py`, `tests/test_documents_page_layout.py`,
+`tests/test_documents_page_extract.py`, `tests/test_documents_structure.py`,
+and `tests/test_pdf.py` (`timing`-lane marked; CI's matrix legs deselect the
+lane, one 3.12 leg runs it), alongside the 8-thread byte-identical concurrency
+gates in `tests/test_documents_engines.py`,
+`tests/test_documents_page_layout.py`, `tests/test_documents_page_extract.py`,
+and `tests/test_pdf.py`.
 
 `asyncio.to_thread` is uncancellable mid-pass (the aio docstrings carry this
 too): a `wait_for` timeout returns control while the thread runs the
