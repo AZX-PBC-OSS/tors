@@ -1279,6 +1279,26 @@ class TestPageTextChars:
         assert all(c.bbox[3] == 24.0 for c in hello)
         assert all(c.x_measured for c in hello)
 
+    def test_pages_selection_projects_the_whole_document(self) -> None:
+        """Ascending, unsorted, duplicated, and single-page selections
+        return exactly the corresponding whole-document char entries;
+        empty and out-of-range selections keep their exact refusals."""
+        data = generate_pdf_layout_pages(3)
+        whole = page_text_chars(data=data)
+        for selection in ([0, 1, 2], [2, 1, 0], [0, 0, 1, 1, 2, 2]):
+            assert page_text_chars(data=data, pages=selection) == whole, selection
+        assert page_text_chars(data=data, pages=[2]) == [whole[2]]
+
+        with pytest.raises(ValueError) as empty:
+            page_text_chars(data=data, pages=[])
+        assert str(empty.value) == "pages= selected no pages: pass None for the whole document"
+        with pytest.raises(ValueError) as out_of_range:
+            page_text_chars(data=data, pages=[3])
+        assert (
+            str(out_of_range.value)
+            == "page index 3 is out of range for a 3-page document (pages= is 0-based)"
+        )
+
     def test_the_180_page_chars_run_right_to_left_with_the_mirror_fix(self) -> None:
         """The R4 pin: on a /Rotate 180 page the char boxes DESCEND in x
         along the run (glyph order right-to-left in the displayed frame),

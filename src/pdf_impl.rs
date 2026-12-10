@@ -160,6 +160,8 @@
 //! `documents_markdown` fuzz target remains the repro harness for the
 //! upstream defect and stays out of every run list until 0.3.79 publishes.
 
+use std::borrow::Cow;
+
 use pdf_oxide::converters::ConversionOptions;
 use pdf_oxide::decoders::CcittParams;
 use pdf_oxide::document::PdfDocument;
@@ -2774,15 +2776,7 @@ fn page_layout_pass(
     format: &'static str,
 ) -> Result<Vec<PageLayoutData>, PagesError> {
     let doc = open(bytes, password).map_err(PagesError::Pdf)?;
-    let count = checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?;
-    let selected = match pages {
-        None => (0..count).collect::<Vec<usize>>(),
-        Some(pages) => {
-            let selected = normalize_selection(pages)?;
-            validate_selection_range(&selected, count)?;
-            selected
-        }
-    };
+    let selected = counted_selection(&doc, pages)?;
     selected
         .iter()
         .map(|&page| page_layout_one(&doc, page, format))
@@ -3233,15 +3227,7 @@ fn page_tables_pass(
     format: &'static str,
 ) -> Result<Vec<PageTablesData>, PagesError> {
     let doc = open(bytes, password).map_err(PagesError::Pdf)?;
-    let count = checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?;
-    let selected = match pages {
-        None => (0..count).collect::<Vec<usize>>(),
-        Some(pages) => {
-            let selected = normalize_selection(pages)?;
-            validate_selection_range(&selected, count)?;
-            selected
-        }
-    };
+    let selected = counted_selection(&doc, pages)?;
     Ok(selected
         .iter()
         .map(|&page| page_tables_one(&doc, page, format))
@@ -4137,15 +4123,7 @@ fn page_images_pass(
     max_image_bytes: Option<u64>,
 ) -> Result<Vec<PageImagesData>, PagesError> {
     let doc = open(bytes, password).map_err(PagesError::Pdf)?;
-    let count = checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?;
-    let selected = match pages {
-        None => (0..count).collect::<Vec<usize>>(),
-        Some(pages) => {
-            let selected = normalize_selection(pages)?;
-            validate_selection_range(&selected, count)?;
-            selected
-        }
-    };
+    let selected = counted_selection(&doc, pages)?;
     let max_image_bytes = max_image_bytes.unwrap_or(DEFAULT_MAX_IMAGE_BYTES);
     let mut spent: u64 = 0;
     Ok(selected
@@ -4349,7 +4327,7 @@ pub struct PageCharsData {
 /// The mirrored `to_chars` measured-path gate: the predicate
 /// `TextSpan::to_chars` itself branches on (layout/text_block.rs:325-331,
 /// `OFFSET_BBOX_TOLERANCE = 0.5`), evaluated against the bbox `to_chars`
-/// SEES (the unmapped clone's, for an engine-premapped span) — never
+/// SEES (the unmapped span's, for an engine-premapped span) — never
 /// `!char_x_offsets.is_empty()`.
 fn span_x_measured(span: &pdf_oxide::layout::TextSpan) -> bool {
     const OFFSET_BBOX_TOLERANCE: f32 = 0.5;
@@ -4385,9 +4363,9 @@ fn span_x_measured(span: &pdf_oxide::layout::TextSpan) -> bool {
 /// THE SPAN'S bbox — the engine's MAPPED frame, whose glyph order runs
 /// right-to-left while the prefix sums left-to-right — so every char box
 /// would land mirrored (~35 pt off: span (479.568, 68, 60.432, 24), 'W'
-/// box x 479.568, 'W' ink x 514.464). For such spans the pass runs
-/// `to_chars()` on a CLONE whose bbox is [`unmap_engine_box`]'s output
-/// (raw user space), then maps each char box forward through
+/// box x 479.568, 'W' ink x 514.464). For such spans the pass resets the
+/// owned span's bbox to [`unmap_engine_box`]'s output (raw user space),
+/// runs `to_chars()`, then maps each char box forward through
 /// [`map_box_forward`] — exact for the prefix-sum chars (advance-based;
 /// the bbox only anchors the origin). The stamped path never sees a
 /// mapped span (the stamping skips 180° pages wholesale and
@@ -4437,15 +4415,7 @@ fn page_text_chars_pass(
     format: &'static str,
 ) -> Result<Vec<PageCharsData>, PagesError> {
     let doc = open(bytes, password).map_err(PagesError::Pdf)?;
-    let count = checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?;
-    let selected = match pages {
-        None => (0..count).collect::<Vec<usize>>(),
-        Some(pages) => {
-            let selected = normalize_selection(pages)?;
-            validate_selection_range(&selected, count)?;
-            selected
-        }
-    };
+    let selected = counted_selection(&doc, pages)?;
     Ok(selected
         .iter()
         .map(|&page| page_text_chars_one(&doc, page, format))
@@ -4468,8 +4438,8 @@ fn empty_chars_entry(page: usize, format: &str) -> PageCharsData {
 /// same page frame inputs as [`page_layout_one`] (tolerant here — returning
 /// [`empty_chars_entry`] on frame-read errors rather than failing closed),
 /// the same span parse (`extract_spans`), and per span the `to_chars()`
-/// decomposition — on the raw-space clone for an engine-premapped span,
-/// each char box mapped forward through the one rule.
+/// decomposition — after resetting an engine-premapped span's bbox to raw
+/// space, each char box mapped forward through the one rule.
 fn page_text_chars_one(doc: &PdfDocument, page: usize, format: &str) -> PageCharsData {
     // The frame: any error here (the page's own get_page walk included)
     // is the per-entry None rule — no frame, so the chars have no render
@@ -4495,25 +4465,26 @@ fn page_text_chars_one(doc: &PdfDocument, page: usize, format: &str) -> PageChar
     // []`, geometry intact, never an error.
     let spans = doc.extract_spans(page).unwrap_or_default();
     let mut chars = Vec::new();
-    for (span_index, span) in spans.iter().enumerate() {
+    // The spans are owned and never reused after this loop, so each is
+    // consumed in place — no `TextSpan` clone (its heap `String`s included).
+    for (span_index, mut span) in spans.into_iter().enumerate() {
         // Unmap engine-premapped spans: when `page_rotation_applied == rotation`
         // (non-zero), `to_chars` derives char x from the MAPPED bbox — unmap
-        // the clone's bbox back to raw user space first, then map each char box
+        // the span's bbox back to raw user space first, then map each char box
         // forward with the one rule.
         let mapped = rotation != 0 && span.page_rotation_applied == rotation;
-        let mut char_source = span.clone();
         if mapped {
             let raw = unmap_engine_box(
                 (span.bbox.x, span.bbox.y, span.bbox.width, span.bbox.height),
                 media,
                 rotation,
             );
-            char_source.bbox = pdf_oxide::geometry::Rect::new(raw.0, raw.1, raw.2, raw.3);
+            span.bbox = pdf_oxide::geometry::Rect::new(raw.0, raw.1, raw.2, raw.3);
         }
         // The measured flag: `to_chars`'s own gate, evaluated against the bbox
-        // `to_chars` sees (the clone's — unmapped where mapped).
-        let x_measured = span_x_measured(&char_source);
-        for (index_in_span, text_char) in char_source.to_chars().into_iter().enumerate() {
+        // `to_chars` sees (unmapped where mapped).
+        let x_measured = span_x_measured(&span);
+        for (index_in_span, text_char) in span.to_chars().into_iter().enumerate() {
             let bbox = map_box_forward(
                 (
                     text_char.bbox.x,
@@ -4635,26 +4606,35 @@ impl std::error::Error for PagesError {
 pub const PAGE_SEPARATOR: &str = "\n---\n\n";
 
 /// The `pages=` selection's shape normalization, shared by every
-/// `pages=`-taking probe: sort + dedup into document order, then the
-/// empty-selection refusal. The range check is [`validate_selection_range`]
-/// (the two markdown passes fetch the page count after this shape half via
-/// [`selected_pages`], whereas the layout/tables/images/text-chars probes
-/// check the page count first). The error strings are byte-pinned (the
+/// `pages=`-taking probe: refuse an empty selection, then borrow an already
+/// ordered selection or sort + dedup it into document order. A strictly
+/// increasing selection borrows as [`Cow::Borrowed`] (no copy); anything
+/// else returns the sorted + deduped [`Cow::Owned`]. The range check is
+/// [`validate_selection_range`] (the two markdown passes fetch the page
+/// count after this shape half via [`selected_pages`], whereas the
+/// layout/tables/images/text-chars probes check the page count first via
+/// [`counted_selection`]). The error strings are byte-pinned (the
 /// binding layer's Python tests assert them verbatim), which is why the
 /// probes share these functions rather than re-spelling the checks: the
 /// messages cannot drift apart.
-fn normalize_selection(pages: &[usize]) -> Result<Vec<usize>, PagesError> {
-    // Sort + dedup the caller's selection: duplicates would repeat a
-    // page, an unsorted one would join out of document order.
-    let mut selected: Vec<usize> = pages.to_vec();
-    selected.sort_unstable();
-    selected.dedup();
-    if selected.is_empty() {
+fn normalize_selection(pages: &[usize]) -> Result<Cow<'_, [usize]>, PagesError> {
+    // The empty-selection refusal (byte-pinned) first, then the cheap path:
+    // an already strictly increasing selection is document order as-is, so
+    // it borrows without a copy. Anything else (unsorted, duplicated) gets
+    // the sort + dedup: duplicates would repeat a page, an unsorted one
+    // would join out of document order.
+    if pages.is_empty() {
         return Err(PagesError::Pages(
             "pages= selected no pages: pass None for the whole document".into(),
         ));
     }
-    Ok(selected)
+    if pages.windows(2).all(|pair| pair[0] < pair[1]) {
+        return Ok(Cow::Borrowed(pages));
+    }
+    let mut selected = pages.to_vec();
+    selected.sort_unstable();
+    selected.dedup();
+    Ok(Cow::Owned(selected))
 }
 
 /// The range half of the shared `pages=` normalization: every selected
@@ -4670,15 +4650,45 @@ fn validate_selection_range(selected: &[usize], count: usize) -> Result<(), Page
 }
 
 /// A `pages=` selection resolved against the open document: normalized into
-/// document order ([`normalize_selection`]) and range-checked against the
-/// counted page tree ([`validate_selection_range`]). Shared by both markdown
-/// surfaces and [`page_text`] so their selection contract cannot drift; the
-/// shape half runs before the count, preserving the byte-pinned refusal precedence.
-fn selected_pages(doc: &PdfDocument, pages: &[usize]) -> Result<Vec<usize>, PagesError> {
+/// document order ([`normalize_selection`], borrowing already-sorted
+/// selections) and range-checked against the counted page tree
+/// ([`validate_selection_range`]). Shared by both markdown surfaces and
+/// [`page_text`] so their selection contract cannot drift; the shape half
+/// runs before the count, preserving the byte-pinned refusal precedence
+/// ([`counted_selection`] is the four geometry probes' reverse order). The
+/// borrow comes from `pages` alone, never from `doc`.
+fn selected_pages<'a>(
+    doc: &PdfDocument,
+    pages: &'a [usize],
+) -> Result<Cow<'a, [usize]>, PagesError> {
     let selected = normalize_selection(pages)?;
     let count = checked_page_count(doc, MAX_PAGES).map_err(PagesError::Pdf)?;
     validate_selection_range(&selected, count)?;
     Ok(selected)
+}
+
+/// The count-first selection resolution the four geometry probes share
+/// ([`page_layout_pass`], [`page_tables_pass`], [`page_images_pass`],
+/// [`page_text_chars_pass`]): count the page tree, then resolve `pages=`
+/// against it — `None` is every page in document order, `Some` is
+/// normalized ([`normalize_selection`]) and range-checked
+/// ([`validate_selection_range`]). One home for the ordering is what keeps
+/// the refusal precedence identical across the four: the page count is
+/// checked BEFORE the shape half here, the reverse of [`selected_pages`]
+/// (which the markdown/text lane's byte-pinned precedence requires).
+fn counted_selection<'a>(
+    doc: &PdfDocument,
+    pages: Option<&'a [usize]>,
+) -> Result<Cow<'a, [usize]>, PagesError> {
+    let count = checked_page_count(doc, MAX_PAGES).map_err(PagesError::Pdf)?;
+    Ok(match pages {
+        None => Cow::Owned((0..count).collect::<Vec<usize>>()),
+        Some(pages) => {
+            let selected = normalize_selection(pages)?;
+            validate_selection_range(&selected, count)?;
+            selected
+        }
+    })
 }
 
 /// One selected page's GFM markdown: the per-page conversion both markdown
@@ -4708,10 +4718,13 @@ fn per_page_pass<T>(
 ) -> Result<Vec<T>, PagesError> {
     let selected = match pages {
         Some(pages) => selected_pages(doc, pages)?,
-        None => (0..checked_page_count(doc, MAX_PAGES).map_err(PagesError::Pdf)?).collect(),
+        None => {
+            let count = checked_page_count(doc, MAX_PAGES).map_err(PagesError::Pdf)?;
+            Cow::Owned((0..count).collect::<Vec<usize>>())
+        }
     };
     let mut out = Vec::with_capacity(selected.len());
-    for page in selected {
+    for &page in selected.iter() {
         out.push(convert(doc, page)?);
     }
     Ok(out)
@@ -5010,6 +5023,42 @@ mod tests {
             markdown_pages(bytes, Some(&[1, 1, 1]), None).unwrap(),
             only_second
         );
+    }
+
+    /// The borrow fast path: `normalize_selection` hands a strictly
+    /// increasing selection straight back as [`Cow::Borrowed`] (no copy),
+    /// and only pays the sort + dedup allocation (`Cow::Owned`) when the
+    /// caller's slice actually needs it. The empty slice refuses before
+    /// either arm, byte-pinned like every selection refusal.
+    #[test]
+    fn normalize_selection_borrows_strictly_increasing_slices_and_owns_the_rest() {
+        // Strictly increasing: document order as-is, borrowed.
+        for already_sorted in [&[1][..], &[0, 1, 2], &(0..500).collect::<Vec<usize>>()] {
+            match normalize_selection(already_sorted) {
+                Ok(Cow::Borrowed(borrowed)) => assert_eq!(borrowed, already_sorted),
+                other => panic!("strictly increasing selection must borrow, got {other:?}"),
+            }
+        }
+
+        // Unsorted or duplicated: same normalized values, but owned —
+        // the allocation is the sort + dedup, not a redundant copy.
+        for needs_work in [&[2, 1, 0][..], &[0, 0, 1, 1], &[1, 0, 1]] {
+            match normalize_selection(needs_work) {
+                Ok(Cow::Owned(owned)) => {
+                    let mut expected = needs_work.to_vec();
+                    expected.sort_unstable();
+                    expected.dedup();
+                    assert_eq!(owned, expected);
+                }
+                other => panic!("unsorted/duplicated selection must own, got {other:?}"),
+            }
+        }
+
+        // The empty selection refuses before either arm, byte-pinned.
+        assert!(matches!(
+            normalize_selection(&[]),
+            Err(PagesError::Pages(what)) if what == "pages= selected no pages: pass None for the whole document"
+        ));
     }
 
     /// The per-page surface's exact join oracle: whatever the selection
@@ -12018,6 +12067,23 @@ mod tests {
             .collect()
     }
 
+    /// Helper: the union law's box — the smallest `(x, y, w, h)` holding
+    /// every char box, which a span's chars must reproduce as the span's
+    /// own mapped box.
+    fn char_union(chars: &[TextCharBox]) -> (f32, f32, f32, f32) {
+        let left = chars.iter().map(|c| c.bbox.0).fold(f32::INFINITY, f32::min);
+        let bottom = chars.iter().map(|c| c.bbox.1).fold(f32::INFINITY, f32::min);
+        let right = chars
+            .iter()
+            .map(|c| c.bbox.0 + c.bbox.2)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let top = chars
+            .iter()
+            .map(|c| c.bbox.1 + c.bbox.3)
+            .fold(f32::NEG_INFINITY, f32::max);
+        (left, bottom, right - left, top - bottom)
+    }
+
     /// Render-anchored CHAR oracle: a plain fixture (no `text_rise` —
     /// `to_chars` puts every glyph at `span.bbox.y`, so a super/sub span's
     /// ink is not in its char boxes), cap-height glyphs ('H', no
@@ -12113,26 +12179,8 @@ mod tests {
         // mapped span box (page_layout's)
         let layout = page_layout(bytes, None, None, "pdf").unwrap().remove(0);
         let span_box = layout.spans[0].bbox;
-        let union = (
-            page.chars
-                .iter()
-                .map(|c| c.bbox.0)
-                .fold(f32::INFINITY, f32::min),
-            page.chars
-                .iter()
-                .map(|c| c.bbox.1)
-                .fold(f32::INFINITY, f32::min),
-            page.chars
-                .iter()
-                .map(|c| c.bbox.0 + c.bbox.2)
-                .fold(f32::NEG_INFINITY, f32::max),
-            page.chars
-                .iter()
-                .map(|c| c.bbox.1 + c.bbox.3)
-                .fold(f32::NEG_INFINITY, f32::max),
-        );
         assert_box_near(
-            (union.0, union.1, union.2 - union.0, union.3 - union.1),
+            char_union(&page.chars),
             span_box,
             0.01,
             "the union law on the 180 page",
@@ -12140,6 +12188,62 @@ mod tests {
         // and every char is the prefix-sum arm (the stamping skips 180
         // wholesale — the skip set coincides with the mapped set)
         assert!(page.chars.iter().all(|c| !c.x_measured));
+    }
+
+    /// The mapped arm at the quarter angles (the 180 pin's sibling): a
+    /// rotated-content run on a `/Rotate 90`/`270` page is engine-premapped
+    /// (`page_rotation_applied == rotation`), so its chars ride the unmap →
+    /// `to_chars` → forward-map path. Pinned against `page_layout`'s own
+    /// unmap → forward path for the same run: the char boxes tile ONE
+    /// advance-axis strip (one font-size wide perpendicular, contiguous
+    /// along the advance) whose union IS the span box `page_layout`
+    /// declares. Skipping the unmap breaks both halves — measured at 90°,
+    /// the boxes land 36 pt off and twice as wide (x 263.976, w 48.024
+    /// instead of x 300.0, w 24.0). The render is NOT the oracle here: a
+    /// rotated-content run's declared box is the documented flattened-box
+    /// mismatch, pinned as deliberately wrong against the ink by
+    /// `the_oracle_pins_the_sideways_run_s_documented_mismatch`, so the
+    /// cross-surface union law is this arm's honest check.
+    #[test]
+    fn chars_a_rotated_run_on_a_quarter_angle_page_unmaps_onto_the_span_box() {
+        let sideways = "BT /F1 24 Tf 0 1 -1 0 300 300 Tm (Side) Tj ET";
+        for rotation in [90, 270] {
+            let bytes = layout_pdf(sideways, &format!("/Rotate {rotation}"));
+            let doc = PdfDocument::from_bytes(bytes.clone()).unwrap();
+            let page = page_text_chars_bytes(&doc).remove(0);
+            assert_eq!(
+                page.chars.iter().map(|c| c.ch).collect::<String>(),
+                "Side",
+                "rotation {rotation}"
+            );
+            // a mapped span is never stamped: its chars are the prefix-sum arm
+            assert!(
+                page.chars.iter().all(|c| !c.x_measured),
+                "rotation {rotation}: a mapped span's chars are the prefix-sum arm"
+            );
+            // the boxes tile one strip: a shared perpendicular origin and
+            // extent (the font size), contiguous along the advance axis
+            for pair in page.chars.windows(2) {
+                let (first, next) = (pair[0].bbox, pair[1].bbox);
+                assert!(
+                    near(first.0, next.0, 0.001) && near(first.2, next.2, 0.001),
+                    "rotation {rotation}: one strip, {first:?} then {next:?}"
+                );
+                assert!(
+                    near(first.1 + first.3, next.1, 0.001) || near(next.1 + next.3, first.1, 0.001),
+                    "rotation {rotation}: contiguous advances, {first:?} then {next:?}"
+                );
+            }
+            // the union law: the strip IS the span box page_layout declares
+            // for the same run (its own unmap → forward path)
+            let layout = page_layout(bytes, None, None, "pdf").unwrap().remove(0);
+            assert_box_near(
+                char_union(&page.chars),
+                layout.spans[0].bbox,
+                0.01,
+                &format!("rotation {rotation}: the union law on a mapped run"),
+            );
+        }
     }
 
     /// WMode-1 pin: every char carries `wmode: 1`, `x_measured: false`
@@ -12198,21 +12302,7 @@ mod tests {
         let chars = &page.chars;
 
         // union over a range, the general form
-        let union = |range: std::ops::Range<usize>| {
-            let slice = &chars[range];
-            (
-                slice.iter().map(|c| c.bbox.0).fold(f32::INFINITY, f32::min),
-                slice.iter().map(|c| c.bbox.1).fold(f32::INFINITY, f32::min),
-                slice
-                    .iter()
-                    .map(|c| c.bbox.0 + c.bbox.2)
-                    .fold(f32::NEG_INFINITY, f32::max),
-                slice
-                    .iter()
-                    .map(|c| c.bbox.1 + c.bbox.3)
-                    .fold(f32::NEG_INFINITY, f32::max),
-            )
-        };
+        let union = |range: std::ops::Range<usize>| char_union(&chars[range]);
         // closed form == union on the LTR fixture (consecutive boxes)
         let closed_form = |range: std::ops::Range<usize>| {
             let slice = &chars[range];
@@ -12229,8 +12319,8 @@ mod tests {
             assert!(
                 near(u.0, f.0, 0.01)
                     && near(u.1, f.1, 0.01)
-                    && near(u.2 - u.0, f.3, 0.01)
-                    && near(u.3 - u.1, f.2, 0.01),
+                    && near(u.2, f.3, 0.01)
+                    && near(u.3, f.2, 0.01),
                 "{range:?}: the closed form is the union's telescoping: {f:?} vs {u:?}"
             );
         }
@@ -12238,7 +12328,7 @@ mod tests {
         // 'e' and 'l'
         let mid = union(1..3);
         assert_box_near(
-            (mid.0, mid.1, mid.2 - mid.0, mid.3 - mid.1),
+            mid,
             (
                 chars[1].bbox.0,
                 700.0,
@@ -12252,7 +12342,7 @@ mod tests {
         let layout = page_layout(bytes, None, None, "pdf").unwrap().remove(0);
         let whole = union(0..5);
         assert_box_near(
-            (whole.0, whole.1, whole.2 - whole.0, whole.3 - whole.1),
+            whole,
             layout.spans[0].bbox,
             0.01,
             "the whole-span union == the span's mapped box (LTR)",
@@ -12335,21 +12425,31 @@ mod tests {
             raw_chars.len()
         );
 
-        // the pages= selection laws
+        // Every selection spelling projects the whole-document output:
+        // ascending and unsorted forms, duplicates, and one page.
         let bytes = two_page_pdf("Alpha page text", "Beta page text");
-        let pages = page_text_chars(bytes.clone(), Some(&[1, 0]), None, "pdf").unwrap();
+        let whole = page_text_chars(bytes.clone(), None, None, "pdf").unwrap();
+        for selection in [&[0, 1][..], &[1, 0], &[0, 0, 1, 1]] {
+            assert_eq!(
+                page_text_chars(bytes.clone(), Some(selection), None, "pdf").unwrap(),
+                whole,
+                "selection {selection:?}"
+            );
+        }
         assert_eq!(
-            pages.iter().map(|p| p.page_index).collect::<Vec<_>>(),
-            [0, 1]
+            page_text_chars(bytes.clone(), Some(&[1]), None, "pdf").unwrap(),
+            vec![whole[1].clone()]
         );
-        assert!(matches!(
-            page_text_chars(bytes.clone(), Some(&[]), None, "pdf"),
-            Err(PagesError::Pages(_))
-        ));
-        assert!(matches!(
-            page_text_chars(bytes, Some(&[9]), None, "pdf"),
-            Err(PagesError::Pages(_))
-        ));
+        let empty = page_text_chars(bytes.clone(), Some(&[]), None, "pdf").unwrap_err();
+        assert_eq!(
+            empty.to_string(),
+            "pages= selected no pages: pass None for the whole document"
+        );
+        let out_of_range = page_text_chars(bytes, Some(&[9]), None, "pdf").unwrap_err();
+        assert_eq!(
+            out_of_range.to_string(),
+            "page index 9 is out of range for a 2-page document (pages= is 0-based)"
+        );
         // the encrypted door: fail closed, before any content walk
         let locked = encrypted_pdf("torque", "owner-pw");
         assert!(matches!(
