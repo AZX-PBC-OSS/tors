@@ -53,10 +53,14 @@ file rejected the trailing-directory shape the engine accepts.
 
 The remaining pins are the audit's standing refusals (encrypted parts,
 unsupported compression methods, unreadable local headers, degenerate
-directories) and its standing conversions (a legitimate zip64 archive,
+directories), its standing conversions (a legitimate zip64 archive,
 a prepended container, an embedded zip stored as a part, two entries
-sharing one local header): the shapes a real writer can produce must
-keep converting while the hostile ones stay refused.
+sharing one local header), and the signature floods: decoy end records
+planted over a dense run of central-directory or zip64-end signatures
+must resolve exactly as they do on a clean archive, so the flood neither
+hides a bomb nor changes the directory the audit and the reader agree
+on. The shapes a real writer can produce must keep converting while the
+hostile ones stay refused.
 """
 
 from __future__ import annotations
@@ -328,6 +332,50 @@ def _two_eocd_bomb(*, locator_sig: bool = True, sentinel: bool = True) -> bytes:
     return bytes(bomb_core + eocd1 + small_central + locator + eocd2)
 
 
+def _signature_pollution(entries: list[_Entry], pollution: bytes) -> bytes:
+    """The archive with a stored part carrying `pollution` (a run of
+    zip64-end or central-directory signatures), so the part's payload
+    becomes the densest signature region a decoy can point at without
+    disturbing the real directory."""
+    return _assemble([*entries, _Entry(b"junk/pollution.bin", pollution, method=0)])
+
+
+def _zip64_signature_flood(entries: list[_Entry]) -> bytes:
+    """A zip64 flotilla appended after the honest end record: every decoy
+    is a locator naming a record offset inside a `PK\\x06\\x06` run
+    planted in a stored part, plus the all-sentinel end record that puts
+    the reader on the zip64 ladder. No record ever matches a locator, so
+    each decoy is the reader's hard rejection and it falls back to the
+    honest end record."""
+    record = b"PK\x06\x06" + struct.pack("<QHHIIQQQQ", 44, 45, 45, 0, 0, 1, 1, 0, 0)
+    blob = bytearray(_signature_pollution(entries, record * 64))
+    flood_at = blob.find(b"PK\x06\x06")
+    assert flood_at > 0
+    for _ in range(200):
+        blob += b"PK\x06\x07" + struct.pack("<IQI", 0, flood_at, 1)
+        blob += b"PK\x05\x06" + struct.pack(
+            "<HHHHIIH", 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0
+        )
+    return bytes(blob)
+
+
+def _zip32_signature_flood(entries: list[_Entry]) -> bytes:
+    """A zip32 flotilla appended after the honest end record: every decoy
+    declares a directory offset four bytes before a `PK\\x01\\x02` run in
+    a stored part, so the direct check misses and the prepend search runs
+    over the run and stops on its first signature, whose record body no
+    walk can parse."""
+    pollution = (b"PK\x01\x02" + b"\xff" * 42) * 2
+    blob = bytearray(_signature_pollution(entries, pollution))
+    flood_at = blob.find(b"PK\x01\x02")
+    assert flood_at > 4
+    for _ in range(200):
+        blob += b"PK\x05\x06" + struct.pack(
+            "<HHHHIIH", 0, 0, 1, 1, 0, flood_at - 4, 0
+        )
+    return bytes(blob)
+
+
 _PROBE_CHILD = r"""
 import resource, sys, time
 from tors_documents import to_text
@@ -502,6 +550,41 @@ class TestTheLocatorFallback:
         path = tmp_path / "zip64_extra_lies.docx"
         path.write_bytes(_assemble(ents))
         _assert_refused_or_bounded(_probe(path), "zip64 extra fields declaring 1,000 bytes")
+
+
+class TestSignatureFloods:
+    """A container can carry any number of end-record candidates, and each
+    one is resolved the reader's way before it is rejected. Decoys that
+    point into a region dense with central-directory or zip64-end
+    signatures must therefore resolve exactly as they would on a clean
+    archive: the audited union stays the real directory and the reader's
+    own fallback still reaches the honest end record (the per-candidate
+    equivalence with the pre-index resolver is pinned differentially in
+    ``documents_impl``; these are the end-to-end shapes)."""
+
+    def test_a_zip64_signature_flood_still_resolves_the_real_directory(self) -> None:
+        """Two hundred locators naming a record offset inside a
+        `PK\\x06\\x06` run, each paired with the sentinel end record that
+        puts the reader on the zip64 ladder: every decoy is rejected for
+        the same reason a clean archive would reject it, the reader falls
+        back to the honest end record, and the document still converts."""
+        blob = _zip64_signature_flood(_meta_entries() + [_small_document()])
+        fmt, text = to_text(data=blob, format="docx", backend="oxide")
+        assert fmt == "docx"
+        assert "hello" in text
+
+    def test_a_zip32_signature_flood_does_not_hide_a_declared_size_bomb(self) -> None:
+        """Two hundred end records whose declared directory offset makes
+        the prepend search stop on an unparsable `PK\\x01\\x02` run in a
+        stored part: the decoys contribute no records, the real directory
+        still resolves, and its two 300 MiB declarations are refused."""
+        ents = _meta_entries() + [
+            _Entry(b"word/document.xml", b"x" * 64, method=0, declare=300 * 1024 * 1024),
+            _Entry(b"word/header1.xml", b"x" * 64, method=0, declare=300 * 1024 * 1024),
+        ]
+        blob = _zip32_signature_flood(ents)
+        with pytest.raises(ValueError, match="decompression limit exceeded"):
+            to_text(data=blob, format="docx", backend="oxide")
 
 
 class TestTheStandingRefusals:

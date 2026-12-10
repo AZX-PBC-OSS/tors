@@ -1950,6 +1950,9 @@ fn zip_parts(bytes: &[u8]) -> Result<Option<Vec<ZipPart<'_>>>, DocumentError> {
     let mut seen_dirs: HashMap<(usize, u64), DirState> = HashMap::new();
     let mut seen_parts: HashSet<(usize, u64)> = HashSet::new();
     let mut scratch: Vec<(usize, ZipPart<'_>)> = Vec::new();
+    // One signature index for every candidate below: the scans it owns are
+    // the per-candidate whole-buffer work this scan used to repeat.
+    let mut index = EocdScanIndex::new(bytes);
     // Candidates by backward scan on the signature's last byte (the rare
     // one: memchr's search over the reader's own whole-file range);
     // `probe` shrinks past each hit so earlier signatures surface next.
@@ -1961,7 +1964,7 @@ fn zip_parts(bytes: &[u8]) -> Result<Option<Vec<ZipPart<'_>>>, DocumentError> {
             continue;
         }
         saw_signature = true;
-        let Some(found) = resolve_eocd(bytes, pos) else {
+        let Some(found) = resolve_eocd(&mut index, pos) else {
             // The reader rejects this candidate (its disks, its comment,
             // its zip64 follow-ups) and tries an earlier signature: so
             // does this scan. Rejection is never silent acceptance of the
@@ -2059,6 +2062,7 @@ fn first_eocd_zip_parts(bytes: &[u8]) -> Option<Vec<ZipPart<'_>>> {
     let mut walked_records: u64 = 0;
     let mut seen_dirs: HashMap<(usize, u64), DirState> = HashMap::new();
     let mut scratch: Vec<ZipPart<'_>> = Vec::new();
+    let mut index = EocdScanIndex::new(bytes);
     let mut probe = bytes.len();
     while let Some(hit) = memchr::memrchr(0x06, &bytes[..probe]) {
         probe = hit;
@@ -2070,7 +2074,7 @@ fn first_eocd_zip_parts(bytes: &[u8]) -> Option<Vec<ZipPart<'_>>> {
             records,
             base,
             delta,
-        }) = resolve_eocd(bytes, pos)
+        }) = resolve_eocd(&mut index, pos)
         else {
             continue;
         };
@@ -2335,6 +2339,130 @@ struct ResolvedEocd {
     delta: u64,
 }
 
+/// Request-local lazy signature index: one per [`zip_parts`] /
+/// [`first_eocd_zip_parts`] call, shared by every end-of-directory
+/// candidate that call resolves.
+///
+/// Every candidate asks the buffer the same two questions — where the
+/// central directory's records start, and which zip64 end record a locator
+/// names — and answering either by rescanning the whole buffer per
+/// candidate made a signature-flooded archive Theta(K x N). Each table is
+/// built at most once per call, on the first candidate that needs it (a
+/// zip32 fallback miss, the first candidate on the zip64 ladder), so an
+/// ordinary ZIP32 archive whose declared directory offset is correct pays
+/// O(1) and allocates neither table.
+///
+/// The query offsets are monotone: `pos` strictly decreases across the
+/// backward EOCD enumeration and every locator is derived from it, so each
+/// candidate's zip64 bucket is disjoint from the next one's and the total
+/// query work stays O(N log N) even under a dual-signature flood.
+struct EocdScanIndex<'a> {
+    bytes: &'a [u8],
+    /// Every `PK\x01\x02` offset, ascending: the zip32 fallback's first
+    /// central signature at or after a declared offset is one
+    /// `partition_point` away instead of a fresh scan.
+    central_sigs: Option<Vec<usize>>,
+    /// Every zip64 end record that can resolve a locator, as
+    /// `(locator offset, record offset)` ascending.
+    zip64_records: Option<Vec<(usize, usize)>>,
+}
+
+impl<'a> EocdScanIndex<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            central_sigs: None,
+            zip64_records: None,
+        }
+    }
+
+    /// Where the central directory's records actually start. The common
+    /// case is the declared offset itself, checked directly and without the
+    /// table (the direct check is not bounded by `limit`: a declared offset
+    /// one byte before the end record still wins here, as it always has). A
+    /// prepended container (the reader's prepend handling) moved the
+    /// records together, so the fallback is the reader's own move: the first
+    /// central-directory signature from the declared offset up to `limit`
+    /// that fits wholly before it, and every local offset shifts by the same
+    /// delta.
+    fn locate_cd_base(&mut self, cd_offset: u64, limit: usize) -> Option<usize> {
+        let stated = usize::try_from(cd_offset).ok()?;
+        let sig_len = ZIP_CENTRAL_SIG.len();
+        if self
+            .bytes
+            .get(stated..stated.checked_add(sig_len)?)?
+            .starts_with(&ZIP_CENTRAL_SIG)
+        {
+            return Some(stated);
+        }
+        let bytes = self.bytes;
+        let sigs = self
+            .central_sigs
+            .get_or_insert_with(|| memchr::memmem::find_iter(bytes, &ZIP_CENTRAL_SIG).collect());
+        let hit = *sigs.get(sigs.partition_point(|&sig| sig < stated))?;
+        (hit + sig_len <= limit).then_some(hit)
+    }
+
+    /// This candidate's zip64 end record offsets, in the reader's
+    /// forward-search order: every record whose own size field puts it
+    /// `12 + record_size` bytes before `locator` (the reader's
+    /// `record_size == locator - record - 12` check), at or after the
+    /// locator's declared record offset.
+    ///
+    /// The indexing pass applies only the reader's candidate-INDEPENDENT
+    /// rejections — a record's size, extent, and the directory-fit
+    /// arithmetic read nothing but the record's own bytes, so a record they
+    /// reject could never resolve any candidate. A record the reader
+    /// hard-rejects for its own disk fields is deliberately kept: that
+    /// rejection stops the forward search for the whole candidate, so
+    /// dropping it here would let a later record resolve a candidate the
+    /// reader never reaches.
+    fn zip64_bucket(
+        &mut self,
+        locator: usize,
+        declared_record: usize,
+    ) -> impl Iterator<Item = usize> + '_ {
+        let bytes = self.bytes;
+        let records = self.zip64_records.get_or_insert_with(|| {
+            let mut records: Vec<(usize, usize)> =
+                memchr::memmem::find_iter(bytes, &ZIP64_EOCD_SIG)
+                    .filter_map(|record| {
+                        let record_size = le64(bytes, record + 4)?;
+                        if record_size < 40 {
+                            return None;
+                        }
+                        let expected_locator =
+                            (record as u64).checked_add(12)?.checked_add(record_size)?;
+                        if expected_locator > bytes.len() as u64 {
+                            return None;
+                        }
+                        // The fixed 56 bytes plus any extensible tail past
+                        // the 44-byte minimum must fit before the end of
+                        // file: the reader reads them off the whole-file
+                        // cursor.
+                        let tail = record_size.saturating_sub(44) as usize;
+                        if record.checked_add(56)?.checked_add(tail)? > bytes.len() {
+                            return None;
+                        }
+                        // The directory has to fit before the record.
+                        let count = le64(bytes, record + 32)?;
+                        let cd_offset = le64(bytes, record + 48)?;
+                        if (record as u64) < count.saturating_mul(46).saturating_add(cd_offset) {
+                            return None;
+                        }
+                        Some((expected_locator as usize, record))
+                    })
+                    .collect();
+            records.sort_unstable();
+            records
+        });
+        let from =
+            records.partition_point(|&(loc, record)| (loc, record) < (locator, declared_record));
+        let len = records[from..].partition_point(|&(loc, _)| loc == locator);
+        records[from..from + len].iter().map(|&(_, record)| record)
+    }
+}
+
 /// Resolve one end-of-directory candidate at `pos` under the reader's own
 /// acceptance ladder: the fixed fields must read (a truncated record is
 /// rejected), the comment must fit to the end of file (the reader's
@@ -2348,8 +2476,11 @@ struct ResolvedEocd {
 /// two field choices that are not what the record's names suggest: the
 /// record count comes from the on-this-disk field, and a total-entries
 /// of zero takes the reader's early accept whose directory starts at the
-/// declared offset itself.
-fn resolve_eocd(bytes: &[u8], pos: usize) -> Option<ResolvedEocd> {
+/// declared offset itself. The two whole-buffer scans this ladder needs
+/// come from the caller's [`EocdScanIndex`], built once per call and
+/// shared across candidates.
+fn resolve_eocd(index: &mut EocdScanIndex<'_>, pos: usize) -> Option<ResolvedEocd> {
+    let bytes = index.bytes;
     let comment_len = le16(bytes, pos + 20)? as usize;
     let end = pos.checked_add(22)?.checked_add(comment_len)?;
     if end > bytes.len() {
@@ -2369,16 +2500,17 @@ fn resolve_eocd(bytes: &[u8], pos: usize) -> Option<ResolvedEocd> {
     let zip64_capped =
         total == u64::from(u16::MAX) || cd_size == u32::MAX || cd_offset == u64::from(u32::MAX);
     if zip64_capped && let Some(locator) = read_zip64_locator(bytes, pos) {
-        return resolve_zip64(bytes, pos, locator);
+        return resolve_zip64(index, pos, locator);
     }
-    resolve_zip32(bytes, pos, on_this_disk, total, cd_offset)
+    resolve_zip32(index, pos, on_this_disk, total, cd_offset)
 }
 
 /// The zip32 resolution, the reader's two paths. A nonzero total takes the
 /// search path: the directory cannot start at or after this record, and
 /// its first record is the first central signature from the declared
-/// offset up to this record (prepended junk moved the real directory
-/// forward; the delta that search computes rebases every local offset).
+/// offset up to this record ([`EocdScanIndex::locate_cd_base`]; prepended
+/// junk moved the real directory forward, and the delta that search
+/// computes rebases every local offset).
 /// The record count is the on-this-disk field unioned with the total: the
 /// reader counts records from the on-this-disk field alone (zip 8.6's
 /// CentralDirectoryInfo reads that field, not the total, the divergence
@@ -2391,7 +2523,7 @@ fn resolve_eocd(bytes: &[u8], pos: usize) -> Option<ResolvedEocd> {
 /// would start on this record's own signature, a magic mismatch the
 /// reader's record parse rejects the whole candidate for.
 fn resolve_zip32(
-    bytes: &[u8],
+    index: &mut EocdScanIndex<'_>,
     pos: usize,
     on_this_disk: u64,
     total: u64,
@@ -2422,7 +2554,7 @@ fn resolve_zip32(
         // start at or after the end record on this path
         return None;
     }
-    let base = locate_cd_base(bytes, cd_offset, pos)?;
+    let base = index.locate_cd_base(cd_offset, pos)?;
     let delta = base as u64 - cd_offset;
     Some(ResolvedEocd {
         records: on_this_disk.max(total),
@@ -2469,49 +2601,31 @@ fn read_zip64_locator(bytes: &[u8], eocd_pos: usize) -> Option<(u32, u64, u32)> 
 /// On success the directory is EXACTLY the rebased offset (the zip64
 /// path does no first-signature search, unlike the zip32 one), and
 /// `delta` rebases every local offset.
+///
+/// The forward search is [`EocdScanIndex::zip64_bucket`]: this candidate's
+/// records in the reader's order, with the size, extent, and directory-fit
+/// checks (all candidate-independent) already applied. What is left is
+/// candidate-dependent — the locator's disk, and the two disk fields that
+/// reject the whole candidate — and is evaluated here, in the reader's
+/// order.
 fn resolve_zip64(
-    bytes: &[u8],
+    index: &mut EocdScanIndex<'_>,
     eocd_pos: usize,
     (locator_disk, declared_record, disks): (u32, u64, u32),
 ) -> Option<ResolvedEocd> {
+    let bytes = index.bytes;
     let locator = eocd_pos.checked_sub(20)?;
     // The reader's two locator-level candidate rejections.
     if declared_record >= locator as u64 || disks > 1 {
         return None;
     }
-    let start = usize::try_from(declared_record).ok()?;
-    let window = bytes.get(start..locator)?;
-    // Forward search for the record, first hit wins (the reader's
-    // OptimisticMagicFinder over the same window).
-    let mut probe = 0;
-    while let Some(hit) = memchr::memchr(0x06, &window[probe..]) {
-        let at = probe + hit;
-        probe = at + 1;
-        let Some(record) = at.checked_sub(3) else {
-            continue;
-        };
-        if !window[record..=at].starts_with(&ZIP64_EOCD_SIG) {
-            continue;
-        }
-        let record = start + record;
+    let declared_start = usize::try_from(declared_record).ok()?;
+    for record in index.zip64_bucket(locator, declared_start) {
+        // The bucket holds only records at or after the declared offset, so
+        // the rebase cannot run backwards.
         let delta = record as u64 - declared_record;
-        // try_read_eocd64's checks, in the reader's order; a failed check
+        // try_read_eocd64's locator-dependent checks first; a failed check
         // rejects this POSITION (the search continues), not the candidate.
-        let record_size = le64(bytes, record + 4)?;
-        if record_size < 40 {
-            continue;
-        }
-        if record_size.checked_add(12) != Some((locator - record) as u64) {
-            continue;
-        }
-        // The record's fixed 56 bytes plus any extensible tail past the
-        // 44-byte minimum must fit before the end of file: the reader
-        // reads them off the whole-file cursor.
-        let tail = record_size.saturating_sub(44) as usize;
-        let record_end = record.checked_add(56)?.checked_add(tail)?;
-        if record_end > bytes.len() {
-            continue;
-        }
         let disk = le32(bytes, record + 16)?;
         let disk_with = le32(bytes, record + 20)?;
         if disk_with != locator_disk {
@@ -2520,9 +2634,6 @@ fn resolve_zip64(
         let on_this_disk = le64(bytes, record + 24)?;
         let count = le64(bytes, record + 32)?;
         let cd_offset = le64(bytes, record + 48)?;
-        if (record as u64) < count.saturating_mul(46).saturating_add(cd_offset) {
-            continue;
-        }
         // CentralDirectoryInfo's and read_central_header's checks: these
         // reject the whole candidate, like the reader's retry ladder.
         if disk != disk_with || on_this_disk > count {
@@ -2538,37 +2649,6 @@ fn resolve_zip64(
     // The locator parsed but no record resolved: the reader rejects the
     // candidate outright: there is no zip32 fallback once the locator is
     // parseable, the divergence the old optional-zip64 enrichment missed.
-    None
-}
-
-/// Where the central directory's records actually start. The common case
-/// is the declared offset; a prepended container (the reader's prepend
-/// handling) moved them together, so the fallback is the reader's own
-/// move: the first central-directory signature between the declared
-/// offset and the end record, and every local offset shifts by the same
-/// delta. The search anchors on the signature's LAST byte (0x02) and
-/// matches the four bytes ENDING there; anchoring on the first byte and
-/// matching forward, or matching AT the anchor, finds nothing (the
-/// signature never starts with its own last byte), which is exactly how
-/// the prepended shape used to die unauditable before this was pinned.
-fn locate_cd_base(bytes: &[u8], cd_offset: u64, limit: usize) -> Option<usize> {
-    let stated = usize::try_from(cd_offset).ok()?;
-    let stated_end = stated.checked_add(4)?;
-    if bytes.get(stated..stated_end)?.starts_with(&ZIP_CENTRAL_SIG) {
-        return Some(stated);
-    }
-    let window = bytes.get(stated..limit)?;
-    let mut probe = 0;
-    while let Some(hit) = memchr::memchr(0x02, &window[probe..]) {
-        let at = probe + hit;
-        probe = at + 1;
-        let Some(sig) = at.checked_sub(3) else {
-            continue;
-        };
-        if window[sig..=at].starts_with(&ZIP_CENTRAL_SIG) {
-            return Some(stated + sig);
-        }
-    }
     None
 }
 
@@ -14912,6 +14992,649 @@ mod tests {
             err.to_string().contains("central-directory audit budget"),
             "{err}"
         );
+    }
+
+    // --- the end-of-directory resolver: the indexed answer must equal the
+    // pre-index answer, candidate for candidate -------------------------
+
+    /// A zip32 end record with every field a fixture wants to vary, so a
+    /// shape can be pinned by the field it exercises rather than by
+    /// byte-patching a writer's output.
+    fn zip32_end_record(
+        disk: u16,
+        cd_disk: u16,
+        on_this_disk: u16,
+        total: u16,
+        cd_size: u32,
+        cd_offset: u32,
+    ) -> Vec<u8> {
+        let mut out = ZIP_EOCD_SIG.to_vec();
+        out.extend(disk.to_le_bytes());
+        out.extend(cd_disk.to_le_bytes());
+        out.extend(on_this_disk.to_le_bytes());
+        out.extend(total.to_le_bytes());
+        out.extend(cd_size.to_le_bytes());
+        out.extend(cd_offset.to_le_bytes());
+        out.extend(0u16.to_le_bytes()); // comment length
+        out
+    }
+
+    /// The zip32 end record that puts a candidate on the zip64 ladder: all
+    /// three sentinel fields set, honest disks and counts.
+    fn sentinel_zip32_end_record() -> Vec<u8> {
+        zip32_end_record(0, 0, u16::MAX, u16::MAX, u32::MAX, u32::MAX)
+    }
+
+    /// A zip64 end record's fields at their fixed 56-byte width (the size
+    /// field names the bytes after itself, so 44 is the minimal honest
+    /// record).
+    #[derive(Clone, Copy)]
+    struct Zip64Record {
+        size: u64,
+        disk: u32,
+        disk_with: u32,
+        on_this_disk: u64,
+        count: u64,
+        cd_size: u64,
+        cd_offset: u64,
+    }
+
+    impl Zip64Record {
+        fn honest(count: u64) -> Self {
+            Self {
+                size: 44,
+                disk: 0,
+                disk_with: 0,
+                on_this_disk: count,
+                count,
+                cd_size: 0,
+                cd_offset: 0,
+            }
+        }
+
+        fn encode(self) -> Vec<u8> {
+            let mut out = ZIP64_EOCD_SIG.to_vec();
+            out.extend(self.size.to_le_bytes());
+            out.extend(45u16.to_le_bytes()); // version made by
+            out.extend(45u16.to_le_bytes()); // version needed
+            out.extend(self.disk.to_le_bytes());
+            out.extend(self.disk_with.to_le_bytes());
+            out.extend(self.on_this_disk.to_le_bytes());
+            out.extend(self.count.to_le_bytes());
+            out.extend(self.cd_size.to_le_bytes());
+            out.extend(self.cd_offset.to_le_bytes());
+            out
+        }
+    }
+
+    /// The 20-byte zip64 locator: the directory's disk, the offset the
+    /// record is declared at, and the disk count.
+    fn zip64_locator(disk: u32, record: u64, disks: u32) -> Vec<u8> {
+        let mut out = ZIP64_LOCATOR_SIG.to_vec();
+        out.extend(disk.to_le_bytes());
+        out.extend(record.to_le_bytes());
+        out.extend(disks.to_le_bytes());
+        out
+    }
+
+    /// A container whose zip64 footer is laid out by hand: each record is
+    /// written at its offset in the order given (later writes win, so a
+    /// fixture can make records overlap the way a hostile writer can), then
+    /// the locator, then an all-sentinel zip32 end record 20 bytes past it
+    /// (the locator's only legal position).
+    fn zip64_layout(
+        records: &[(usize, Zip64Record)],
+        locator_at: usize,
+        (locator_disk, declared_record, disks): (u32, u64, u32),
+    ) -> Vec<u8> {
+        let eocd_at = locator_at + 20;
+        let end = records
+            .iter()
+            .map(|&(at, _)| at + 56)
+            .chain([eocd_at + 22])
+            .max()
+            .unwrap_or(eocd_at + 22);
+        let mut bytes = vec![b'x'; end];
+        for &(at, record) in records {
+            bytes[at..at + 56].copy_from_slice(&record.encode());
+        }
+        bytes[locator_at..locator_at + 20].copy_from_slice(&zip64_locator(
+            locator_disk,
+            declared_record,
+            disks,
+        ));
+        bytes[eocd_at..eocd_at + 22].copy_from_slice(&sentinel_zip32_end_record());
+        bytes
+    }
+
+    /// A real archive with an honest zip64 footer: the zip64 end record
+    /// directly before its locator, the record's own directory size and
+    /// offset, and an all-sentinel zip32 end record.
+    fn zip64_of(parts: &[(&str, &[u8])]) -> Vec<u8> {
+        let zip32 = zip_of(parts);
+        let body = &zip32[..zip32.len() - 22];
+        let cd_offset = body
+            .windows(4)
+            .position(|window| window == ZIP_CENTRAL_SIG)
+            .expect("zip_of writes a central directory");
+        let record_at = body.len();
+        let count = parts.len() as u64;
+        let mut out = body.to_vec();
+        out.extend(
+            Zip64Record {
+                size: 44,
+                disk: 0,
+                disk_with: 0,
+                on_this_disk: count,
+                count,
+                cd_size: (record_at - cd_offset) as u64,
+                cd_offset: cd_offset as u64,
+            }
+            .encode(),
+        );
+        out.extend(zip64_locator(0, record_at as u64, 1));
+        out.extend(sentinel_zip32_end_record());
+        out
+    }
+
+    /// The pre-index resolver, kept verbatim as the differential oracle for
+    /// [`EocdScanIndex`]: the same ladder, but every candidate rescans the
+    /// buffer for the central signature and the zip64 end record. Only the
+    /// tests call it; the resolved triple is `(records, base, delta)`.
+    fn reference_resolve_eocd(bytes: &[u8], pos: usize) -> Option<(u64, u64, u64)> {
+        let comment_len = le16(bytes, pos + 20)? as usize;
+        let end = pos.checked_add(22)?.checked_add(comment_len)?;
+        if end > bytes.len() {
+            return None;
+        }
+        if le16(bytes, pos + 4)? != le16(bytes, pos + 6)? {
+            return None;
+        }
+        let on_this_disk = u64::from(le16(bytes, pos + 8)?);
+        let total = u64::from(le16(bytes, pos + 10)?);
+        let cd_size = le32(bytes, pos + 12)?;
+        let cd_offset = u64::from(le32(bytes, pos + 16)?);
+        let zip64_capped =
+            total == u64::from(u16::MAX) || cd_size == u32::MAX || cd_offset == u64::from(u32::MAX);
+        if zip64_capped && let Some(locator) = read_zip64_locator(bytes, pos) {
+            return reference_resolve_zip64(bytes, pos, locator);
+        }
+        reference_resolve_zip32(bytes, pos, on_this_disk, total, cd_offset)
+    }
+
+    fn reference_resolve_zip32(
+        bytes: &[u8],
+        pos: usize,
+        on_this_disk: u64,
+        total: u64,
+        cd_offset: u64,
+    ) -> Option<(u64, u64, u64)> {
+        if total == 0 {
+            if on_this_disk == 0 {
+                return Some((0, pos as u64, 0));
+            }
+            let base = cd_offset.max(pos as u64);
+            if base == pos as u64 {
+                return None;
+            }
+            return Some((on_this_disk, base, 0));
+        }
+        if cd_offset >= pos as u64 {
+            return None;
+        }
+        let base = reference_locate_cd_base(bytes, cd_offset, pos)?;
+        Some((
+            on_this_disk.max(total),
+            base as u64,
+            base as u64 - cd_offset,
+        ))
+    }
+
+    fn reference_locate_cd_base(bytes: &[u8], cd_offset: u64, limit: usize) -> Option<usize> {
+        let stated = usize::try_from(cd_offset).ok()?;
+        let stated_end = stated.checked_add(4)?;
+        if bytes.get(stated..stated_end)?.starts_with(&ZIP_CENTRAL_SIG) {
+            return Some(stated);
+        }
+        let window = bytes.get(stated..limit)?;
+        let mut probe = 0;
+        while let Some(hit) = memchr::memchr(0x02, &window[probe..]) {
+            let at = probe + hit;
+            probe = at + 1;
+            let Some(sig) = at.checked_sub(3) else {
+                continue;
+            };
+            if window[sig..=at].starts_with(&ZIP_CENTRAL_SIG) {
+                return Some(stated + sig);
+            }
+        }
+        None
+    }
+
+    fn reference_resolve_zip64(
+        bytes: &[u8],
+        eocd_pos: usize,
+        (locator_disk, declared_record, disks): (u32, u64, u32),
+    ) -> Option<(u64, u64, u64)> {
+        let locator = eocd_pos.checked_sub(20)?;
+        if declared_record >= locator as u64 || disks > 1 {
+            return None;
+        }
+        let start = usize::try_from(declared_record).ok()?;
+        let window = bytes.get(start..locator)?;
+        let mut probe = 0;
+        while let Some(hit) = memchr::memchr(0x06, &window[probe..]) {
+            let at = probe + hit;
+            probe = at + 1;
+            let Some(record) = at.checked_sub(3) else {
+                continue;
+            };
+            if !window[record..=at].starts_with(&ZIP64_EOCD_SIG) {
+                continue;
+            }
+            let record = start + record;
+            let delta = record as u64 - declared_record;
+            let record_size = le64(bytes, record + 4)?;
+            if record_size < 40 {
+                continue;
+            }
+            if record_size.checked_add(12) != Some((locator - record) as u64) {
+                continue;
+            }
+            let tail = record_size.saturating_sub(44) as usize;
+            let record_end = record.checked_add(56)?.checked_add(tail)?;
+            if record_end > bytes.len() {
+                continue;
+            }
+            let disk = le32(bytes, record + 16)?;
+            let disk_with = le32(bytes, record + 20)?;
+            if disk_with != locator_disk {
+                continue;
+            }
+            let on_this_disk = le64(bytes, record + 24)?;
+            let count = le64(bytes, record + 32)?;
+            let cd_offset = le64(bytes, record + 48)?;
+            if (record as u64) < count.saturating_mul(46).saturating_add(cd_offset) {
+                continue;
+            }
+            if disk != disk_with || on_this_disk > count {
+                return None;
+            }
+            let base = cd_offset.checked_add(delta)?;
+            return Some((count, base, delta));
+        }
+        None
+    }
+
+    /// Every end-record candidate a production scan visits, in its backward
+    /// order.
+    fn eocd_candidates(bytes: &[u8]) -> Vec<usize> {
+        let mut candidates = Vec::new();
+        let mut probe = bytes.len();
+        while let Some(hit) = memchr::memrchr(0x06, &bytes[..probe]) {
+            probe = hit;
+            if let Some(pos) = hit.checked_sub(3)
+                && bytes[pos..=hit].starts_with(&ZIP_EOCD_SIG)
+            {
+                candidates.push(pos);
+            }
+        }
+        candidates
+    }
+
+    /// Assert one shared index answers every candidate exactly as the
+    /// pre-index reference does (the shape both production scans use),
+    /// returning how many candidates the fixture carried and how many of
+    /// them resolved.
+    fn assert_indexed_matches_reference(label: &str, bytes: &[u8]) -> (usize, usize) {
+        let candidates = eocd_candidates(bytes);
+        let mut index = EocdScanIndex::new(bytes);
+        let mut resolved = 0;
+        for &pos in &candidates {
+            let indexed =
+                resolve_eocd(&mut index, pos).map(|found| (found.records, found.base, found.delta));
+            resolved += usize::from(indexed.is_some());
+            assert_eq!(
+                indexed,
+                reference_resolve_eocd(bytes, pos),
+                "{label}: candidate at {pos} resolved differently from the pre-index reference"
+            );
+        }
+        (candidates.len(), resolved)
+    }
+
+    /// The audited parts of an archive, as the fields a resolution decision
+    /// determines (`name`, `method`, rebased local-header start).
+    fn audited_parts(bytes: &[u8]) -> Vec<(Vec<u8>, u16, u64)> {
+        zip_parts(bytes)
+            .expect("fixture must be auditable")
+            .expect("fixture must carry a zip directory")
+            .into_iter()
+            .map(|part| (part.name.to_vec(), part.method, part.header_start))
+            .collect()
+    }
+
+    /// A deterministic xorshift draw (the suite's usual spelling), so the
+    /// synthetic layouts below are reproduced exactly on every run.
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// A value the resolver branches on: zero, the record widths, the zip64
+    /// sentinels, and a small range, so a synthetic layout lands on
+    /// interesting field values far more often than uniform noise would.
+    fn interesting_field(state: &mut u64) -> u64 {
+        const VALUES: [u64; 12] = [
+            0,
+            1,
+            4,
+            20,
+            22,
+            40,
+            44,
+            46,
+            56,
+            0xFFFF,
+            u32::MAX as u64,
+            u64::MAX,
+        ];
+        VALUES[(xorshift(state) % VALUES.len() as u64) as usize]
+    }
+
+    /// One synthetic signature block: a signature and its fixed-width body
+    /// filled with [`interesting_field`] words, so blocks can be dropped at
+    /// any offset and deliberately overlap.
+    fn synthetic_signature_block(state: &mut u64) -> Vec<u8> {
+        let (sig, width) = match xorshift(state) % 4 {
+            0 => (ZIP_CENTRAL_SIG.as_slice(), 46),
+            1 => (ZIP_EOCD_SIG.as_slice(), 22),
+            2 => (ZIP64_EOCD_SIG.as_slice(), 56),
+            _ => (ZIP64_LOCATOR_SIG.as_slice(), 20),
+        };
+        let mut out = sig.to_vec();
+        while out.len() < width {
+            out.extend((interesting_field(state) as u32).to_le_bytes());
+        }
+        out.truncate(width);
+        out
+    }
+
+    /// A synthetic zip64 footer laid out honestly for its own position —
+    /// record, its locator, the sentinel end record — with exactly one field
+    /// drawn to a branch-relevant value, so the sweep reaches both the
+    /// resolving and the rejecting paths at random offsets.
+    fn synthetic_zip64_footer(at: usize, state: &mut u64) -> Vec<u8> {
+        let count = xorshift(state) % 3;
+        let mut record = Zip64Record::honest(count);
+        match xorshift(state) % 6 {
+            0 => record.disk = 1,                 // hard rejection after the disk match
+            1 => record.disk_with = 1,            // locator-disk skip
+            2 => record.on_this_disk = count + 1, // hard rejection on the counts
+            3 => record.size = 40,                // never in a locator's bucket
+            4 => record.count = 0,
+            _ => {}
+        }
+        let mut out = record.encode();
+        out.extend(zip64_locator(0, at as u64, 1));
+        out.extend(sentinel_zip32_end_record());
+        out
+    }
+
+    /// A synthetic container of scattered signature blocks at random,
+    /// sometimes-overlapping offsets: a hostile layout the resolver must
+    /// answer identically with and without the index.
+    fn synthetic_eocd_container(seed: u64) -> Vec<u8> {
+        let mut state = seed | 1;
+        let len = 64 + (xorshift(&mut state) % 512) as usize;
+        let mut bytes = vec![b'x'; len];
+        for _ in 0..(2 + xorshift(&mut state) % 12) {
+            let at = (xorshift(&mut state) as usize) % len;
+            let block = if xorshift(&mut state).is_multiple_of(3) {
+                synthetic_zip64_footer(at, &mut state)
+            } else {
+                synthetic_signature_block(&mut state)
+            };
+            let end = (at + block.len()).min(len);
+            bytes[at..end].copy_from_slice(&block[..end - at]);
+        }
+        bytes
+    }
+
+    #[test]
+    fn the_indexed_eocd_resolver_matches_the_pre_index_reference_on_every_shape() {
+        // The families the resolution ladder distinguishes, each pinned as
+        // bytes: a valid zip32 archive, the same archive behind a prepend
+        // (the fallback-search shape), a prepend whose junk carries a decoy
+        // central signature (the fallback's first hit is garbage), a
+        // declared offset no central signature follows (the fallback miss),
+        // a multi-disk end record, an honest zip64 footer, false zip64
+        // records before the resolving one, a locator-disk skip, a hard
+        // rejection with a resolvable record behind it in the same locator
+        // bucket, and two candidates naming the same declared record.
+        let zip32 = zip_of(&[("a.txt", b"alpha"), ("b.txt", b"beta")]);
+        let prepended = [b"#!/bin/sh\nexec java -jar sfx.jar\n".as_slice(), &zip32].concat();
+        let mut decoy_prepend = b"junk".to_vec();
+        decoy_prepend.extend_from_slice(&ZIP_CENTRAL_SIG);
+        decoy_prepend.extend_from_slice(b"\xff\xff\xff\xff");
+        decoy_prepend.extend_from_slice(&zip32);
+
+        let mut fallback_miss = b"prefix".to_vec();
+        fallback_miss.extend(std::iter::repeat_n(b'x', 32));
+        fallback_miss.extend(zip32_end_record(0, 0, 1, 1, 0, 4));
+        // A later signature is outside this candidate's search window.
+        fallback_miss.extend_from_slice(&ZIP_CENTRAL_SIG);
+
+        let mut multi_disk = zip32.clone();
+        let last = multi_disk.len() - 22;
+        multi_disk[last..].copy_from_slice(&zip32_end_record(1, 0, 1, 1, 0, 0));
+
+        // Both false records sit before the one that resolves and miss the
+        // locator's bucket on their own size.
+        let false_records_before_valid = zip64_layout(
+            &[
+                (0, Zip64Record::honest(1)),
+                (300, Zip64Record::honest(1)),
+                (344, Zip64Record::honest(1)),
+            ],
+            400,
+            (0, 0, 1),
+        );
+        let skipped = Zip64Record {
+            disk_with: 1,
+            ..Zip64Record::honest(1)
+        };
+        let locator_disk_skip = zip64_layout(&[(300, skipped)], 356, (0, 300, 1));
+        let skipped_then_valid = Zip64Record {
+            size: 88,
+            ..skipped
+        };
+        let locator_disk_skip_then_valid = zip64_layout(
+            &[(300, skipped_then_valid), (344, Zip64Record::honest(1))],
+            400,
+            (0, 300, 1),
+        );
+
+        let mut directory_fit_miss = Zip64Record::honest(6);
+        directory_fit_miss.size = 88;
+        let directory_fit_miss_then_valid = zip64_layout(
+            &[(300, directory_fit_miss), (344, Zip64Record::honest(1))],
+            400,
+            (0, 300, 1),
+        );
+
+        let before_declared_start = zip64_layout(
+            &[
+                (
+                    300,
+                    Zip64Record {
+                        size: 88,
+                        ..Zip64Record::honest(1)
+                    },
+                ),
+                (344, Zip64Record::honest(1)),
+            ],
+            400,
+            (0, 344, 1),
+        );
+
+        // The bucket's first record passes the locator's disk check and then
+        // rejects the whole candidate on its own disk fields, so the
+        // resolvable record behind it is never reached — the one behaviour a
+        // pre-filtered index would silently change.
+        let mut hard_rejection = Zip64Record::honest(1);
+        hard_rejection.size = 88;
+        hard_rejection.disk = 1;
+        let hard_reject_then_valid = zip64_layout(
+            &[(300, hard_rejection), (344, Zip64Record::honest(1))],
+            400,
+            (0, 300, 1),
+        );
+        let mut count_rejection = Zip64Record::honest(1);
+        count_rejection.size = 88;
+        count_rejection.on_this_disk = 2;
+        let count_reject_then_valid = zip64_layout(
+            &[(300, count_rejection), (344, Zip64Record::honest(1))],
+            400,
+            (0, 300, 1),
+        );
+
+        // Two candidates naming the same declared record offset, each
+        // resolving the record its own locator sits after.
+        let mut duplicate_locators = vec![b'x'; 100];
+        duplicate_locators.extend(Zip64Record::honest(1).encode());
+        duplicate_locators.extend(zip64_locator(0, 100, 1));
+        duplicate_locators.extend(sentinel_zip32_end_record());
+        duplicate_locators.extend([b'x'; 2]);
+        duplicate_locators.extend(Zip64Record::honest(1).encode());
+        duplicate_locators.extend(zip64_locator(0, 100, 1));
+        duplicate_locators.extend(sentinel_zip32_end_record());
+
+        let zip64 = zip64_of(&[("a.txt", b"alpha"), ("b.txt", b"beta")]);
+
+        for (label, bytes, expected) in [
+            ("zip32", zip32, (1, 1)),
+            ("prepended", prepended, (1, 1)),
+            ("decoy_prepend", decoy_prepend, (1, 1)),
+            ("fallback_miss", fallback_miss, (1, 0)),
+            ("multi_disk", multi_disk, (1, 0)),
+            ("zip64", zip64, (1, 1)),
+            (
+                "false_records_before_valid",
+                false_records_before_valid,
+                (1, 1),
+            ),
+            ("locator_disk_skip", locator_disk_skip, (1, 0)),
+            (
+                "locator_disk_skip_then_valid",
+                locator_disk_skip_then_valid,
+                (1, 1),
+            ),
+            (
+                "directory_fit_miss_then_valid",
+                directory_fit_miss_then_valid,
+                (1, 1),
+            ),
+            ("before_declared_start", before_declared_start, (1, 1)),
+            ("hard_reject_then_valid", hard_reject_then_valid, (1, 0)),
+            ("count_reject_then_valid", count_reject_then_valid, (1, 0)),
+            ("duplicate_locators", duplicate_locators, (2, 2)),
+        ] {
+            let counts = assert_indexed_matches_reference(label, &bytes);
+            assert_eq!(
+                counts, expected,
+                "{label}: the fixture must carry the candidates its shape claims"
+            );
+        }
+    }
+
+    #[test]
+    fn synthetic_eocd_layouts_resolve_identically_with_and_without_the_index() {
+        // Deterministic sweep over hostile layouts: every signature kind at
+        // random, overlapping offsets with branch-relevant field values, so
+        // the index's pre-filters and bucket ordering are compared against
+        // the reference on shapes no hand-built fixture enumerates.
+        let mut candidates_seen = 0;
+        let mut resolved = 0;
+        for seed in 1..=64u64 {
+            let bytes = synthetic_eocd_container(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let (candidates, hits) =
+                assert_indexed_matches_reference(&format!("seed {seed}"), &bytes);
+            candidates_seen += candidates;
+            resolved += hits;
+        }
+        // Guard the sweep against silently degenerating into fixtures with
+        // no candidates or none that resolve.
+        assert!(
+            candidates_seen > 64,
+            "sweep produced {candidates_seen} candidates"
+        );
+        assert!(resolved > 0, "sweep resolved no candidate");
+    }
+
+    #[test]
+    fn dual_signature_floods_resolve_to_the_directory_of_the_clean_archive() {
+        // A real archive plus decoy end records whose declared directory
+        // offsets point into a flood of central-directory and zip64-end
+        // signatures: every decoy must resolve exactly as the pre-index
+        // reference decides (none of them to a walkable directory), so the
+        // audited union and the sniffed parts stay the real entries.
+        let owned: Vec<(String, Vec<u8>)> = (0..24)
+            .map(|i| (format!("part{i}.txt"), format!("body {i}").into_bytes()))
+            .collect();
+        let parts: Vec<(&str, &[u8])> = owned
+            .iter()
+            .map(|(name, body)| (name.as_str(), body.as_slice()))
+            .collect();
+        let clean = zip_of(&parts);
+        let eocd_at = clean.len() - 22;
+        let mut flood = clean[..eocd_at].to_vec();
+
+        // A region of central signatures whose record bodies cannot parse,
+        // then a region of zip64 end records no decoy locator can reach.
+        let unparsable_cd = flood.len();
+        flood.extend_from_slice(&ZIP_CENTRAL_SIG);
+        flood.extend(std::iter::repeat_n(0xFFu8, 42));
+        flood.extend_from_slice(&ZIP_CENTRAL_SIG);
+        flood.extend(std::iter::repeat_n(0xFFu8, 42));
+        let zip64_flood_at = flood.len();
+        for _ in 0..64 {
+            flood.extend(Zip64Record::honest(1).encode());
+        }
+
+        for _ in 0..200 {
+            flood.extend(zip32_end_record(0, 0, 1, 1, 0, unparsable_cd as u32));
+        }
+        for _ in 0..200 {
+            flood.extend(zip64_locator(0, zip64_flood_at as u64, 1));
+            flood.extend(sentinel_zip32_end_record());
+        }
+        // The real end record stays last, where the backward candidate scan
+        // meets it first and the decoys behind it are the rest of the union.
+        flood.extend_from_slice(&clean[eocd_at..]);
+
+        // All 401 candidates are visited: the 200 zip32 decoys resolve to
+        // the unparsable signature run (their walk then fails), the 200
+        // zip64 decoys resolve to no record at all, and only the real end
+        // record resolves to a walkable directory.
+        assert_eq!(
+            assert_indexed_matches_reference("dual_flood", &flood),
+            (401, 201)
+        );
+        assert_eq!(audited_parts(&flood), audited_parts(&clean));
+        let sniffed: Vec<Vec<u8>> = first_eocd_zip_parts(&flood)
+            .expect("flood must still sniff a directory")
+            .into_iter()
+            .map(|part| part.name.to_vec())
+            .collect();
+        let clean_sniffed: Vec<Vec<u8>> = first_eocd_zip_parts(&clean)
+            .expect("clean archive must sniff a directory")
+            .into_iter()
+            .map(|part| part.name.to_vec())
+            .collect();
+        assert_eq!(sniffed, clean_sniffed);
     }
 
     #[test]
