@@ -69,10 +69,9 @@ allow = [
     #   html-to-markdown-rs → ahash's `compile-time-rng` feature →
     #   const-random → const-random-macro → tiny-keccak, the Keccak
     #   permutation behind the macro's compile-time RNG). CC0 1.0 is a
-    #   public-domain dedication — no conditions at all, strictly more
-    #   permissive than the 0BSD already allowed. (Not OSI-approved as a
-    #   license precisely because it dedicates rather than licenses; inside
-    #   this gate's "permissive only" intent all the same.)
+    #   public-domain dedication with an unconditional permissive fallback
+    #   license. (Not OSI-approved; inside this gate's "permissive only"
+    #   intent all the same.)
     # - NCSA: libfuzzer-sys ((MIT OR Apache-2.0) AND NCSA), the fuzz
     #   crate's harness — the AND conjunct is LLVM's libFuzzer C++ sources
     #   it embeds, which the University of Illinois/NCSA Open Source

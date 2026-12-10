@@ -929,13 +929,14 @@ test("the redact policy answers fail-closed while span reports still refuse", ()
   }
 
   // A folded character cap and the span budget fail closed the same way:
-  // `scrub`/`scrubFolded` answer the replacement, while a report always throws.
+  // scrubbing answers the replacement, containment answers true, and reports throw.
   withHandle(
     CompiledRedactor.fromRules(rules, { maxSpans: 1, onLimitExceeded: "redact" }),
     (redactor) => {
       const two = "sk-abc12345 sk-def67890";
       assert.equal(redactor.scrub(two), "***");
       assert.equal(redactor.scrubFolded("abc", "ascii_printable", 2), "***");
+      assert.equal(redactor.containsFolded("abc", "ascii_printable", 2), true);
       refused("span_limit_exceeded", () => redactor.findSpans(two));
       refused("span_limit_exceeded", () => redactor.scrubReport(two));
       refused("span_limit_exceeded", () => redactor.findSpansFolded(two));

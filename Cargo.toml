@@ -287,8 +287,9 @@ office_oxide = { version = "=0.1.17", optional = true }
 # schemars/serde/image — an HTTP-serving + MCP + image stack) are pure
 # weight for this lane. The caret bounds to <4.
 html-to-markdown-rs = { version = "3.12", default-features = false, optional = true }
-# The HTML lane's `<title>` parser (`src/documents_impl.rs` `TitleSink`):
-# the WHATWG HTML5 tree-construction algorithm as a zero-DOM `TreeSink`.
+# The HTML lane's `<title>` parser (`src/documents_impl.rs` `TitleTokenSink`):
+# a streaming WHATWG HTML5 tokenizer driven as a zero-DOM `TokenSink`
+# (strictly O(n) in input length, immune to nesting depth).
 # NOT new weight: html-to-markdown-rs already pulls html5ever 0.40 into
 # every lock, so this is a direct API edge to a compiled crate, same as
 # flate2 above. Optional behind `documents` for the same reason.
@@ -458,7 +459,7 @@ pdf_oxide = { version = "0.3.78", features = ["rendering"] }
 # The random bench's uuid4 comparator only: `Uuid::new_v4()` (the crate's
 # own getrandom-per-call rng path — verified in its source; the
 # thread-cached engine is the separate opt-in fast-rng feature) is what
-# benches/random.rs measures the per-call-OsRng design against. The v4
+# benches/random.rs measures the per-call-SysRng design against. The v4
 # feature pulls only uuid's `rng` (getrandom, already in the lock) — and
 # because this is a dev-dependency, the features unify ONLY into
 # test/bench builds: the published crate's uuid stays the zero-feature

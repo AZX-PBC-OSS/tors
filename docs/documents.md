@@ -244,7 +244,7 @@ The rules in brief:
   ceiling enforced during the read itself (a bounded prefix picks the lane,
   then the rest is read under that lane's ceiling), plus the existing
   32 MiB default, a post-read check on the amplifying lanes (anydoc,
-  office_oxide, HTML — the HTML converter holds input and output at once,
+  office_oxide, HTML, msg — the HTML converter holds input and output at once,
   ~23x input, measured) only. On the PDF-only family `None` has no lane-specific
   32 MiB policy: those calls never run a metered lane, but they still
   read bounded by the 512 MiB backstop, a memory-safety floor rather than a
@@ -256,9 +256,10 @@ The rules in brief:
   inflate past 512 MiB in total (declared sizes summed, then the parts
   themselves re-inflated under a hard per-part bound, so a lying header
   cannot get past it) is refused with `ValueError` naming the ceiling, and
-  office_oxide's own 512 MiB per-part cap stands underneath it. Conversion
-  has no further output-size cap; `document_structure` separately bounds entry
-  counts and XLSX emitted cell text as described below.
+  office_oxide's own 512 MiB per-part cap stands underneath it, alongside its
+  package-wide, inflate-ratio, nesting, and truncate-with-notice text budgets.
+  Conversion has no further tors-level output-size cap; `document_structure`
+  separately bounds entry counts and XLSX emitted cell text as described below.
 - Errors: `OSError` for a missing/unreadable file (the matched subclass, e.g.
   `IsADirectoryError` on a directory, `FileNotFoundError` for a missing path);
   `ValueError` for an unknown format name, an undetectable file, an unusable
@@ -1147,14 +1148,15 @@ alone never surfaces, and raw bytes that are not always UTF-8.
   ```
 
 - `html_title(path=None, *, data=None, max_bytes=None, max_chars=None)`
-  is the document's own `<title>`, parsed by `html5ever` (the WHATWG HTML5
-  tree-construction algorithm) as a zero-DOM sink: no tree survives the
-  call, and the parser stops feeding at the chunk boundary after the title
-  closes. Apart from the input copy/decode, the bounded feed chunk (an
+  is the document's own `<title>`, parsed by `html5ever`'s streaming
+  tokenizer driven by a zero-DOM token sink: no tree survives the call, and
+  the parser stops feeding at the chunk boundary after the title closes.
+  Apart from the input copy/decode, the bounded feed chunk (an
   8 KiB slice, at most 5× grown by the `&`-escape that holds the title's
-  character references for the one decode below), and one small sink arena
-  entry per node the parser creates before that early exit — for a document with no
-  title, the whole document — temporary buffers are raw-title-sized, and
+  character references for the one decode below), and one small context-stack
+  frame per open `<template>`, foreign-content, or HTML-in-foreign element the
+  scan passes before that early exit — for a document with no title, the whole
+  document — temporary buffers are raw-title-sized, and
   `max_chars` bounds the returned string rather than those pre-truncation
   buffers. `None` means no title
   (none at all, an empty one, or one holding only whitespace/controls) —
@@ -1169,13 +1171,12 @@ alone never surfaces, and raw bytes that are not always UTF-8.
   decoded, C0 controls and DEL become spaces (no NUL survives — a NUL
   arrives as U+FFFD and is kept),
   whitespace collapsed; `max_chars=` truncates at that many code points
-  (a positive `int`, validated before anything is read). Two known
-  parser limitations: html5ever 0.40 implements no "in select" insertion
-  mode, so a `<title>` token inside a `<select>` becomes the document's
-  title where a browser drops it; and tree construction is quadratic in
-  nesting depth (each start tag scans the open-element stack, the spec's
-  own shape — browsers included), measured at ~4× per doubling of depth
-  past ~25k nested elements.
+  (a positive `int`, validated before anything is read). Scanning runs in
+  strictly O(n) time regardless of nesting depth (no DOM tree is built, and
+  no start tag scans an open-element stack). One known parser limitation:
+  html5ever 0.40 implements no "in select" insertion mode, so a `<title>`
+  token inside a `<select>` becomes the document's title where a browser
+  drops it.
 - `html_extract(path=None, *, data=None, exclude_tags=None, max_bytes=None,
   max_title_chars=None)` is the fused ingestion entry: the title and the
   boilerplate-stripped GFM markdown from ONE read, returned as the frozen,

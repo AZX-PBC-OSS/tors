@@ -908,15 +908,13 @@ def to_markdown(
     read). ``password=`` unlocks an encrypted PDF (the PDF kinds only);
     an explicit ``max_bytes=`` is binding on every engine lane, checked
     before a byte is read or copied, while ``None`` bounds the read in two
-    phases: the metered anydoc/oxide/HTML lanes refuse during the read at
+    phases: the metered anydoc/oxide/HTML/MSG lanes refuse during the read at
     the 32 MiB default, and the PDF lane reads under the 512 MiB backstop.
     ``exclude_tags=`` drops HTML elements and all of their descendants
     before anything renders (``HTML_BOILERPLATE_TAGS`` is the ready-made
     web-page set); a non-HTML format refuses a non-empty list.
     Returns ``(Format, markdown)``: the format the conversion actually
-    used. The whole read+sniff+convert pass runs GIL-free. ⚠ A malformed
-    PDF can crash the process (uncatchable native stack exhaustion in the
-    pdf_oxide engine): sandbox untrusted PDFs (docs/documents.md, SECURITY.md)."""
+    used. The whole read+sniff+convert pass runs GIL-free."""
 
 def to_text(
     path: str | os.PathLike[str] | None = None,
@@ -933,9 +931,7 @@ def to_text(
     with the markdown
     normalized to plain text: one text shape for every format and
     engine. A plain ``.msg`` body is already literal text and bypasses
-    Markdown stripping. Returns ``(Format, text)``. ⚠ A malformed PDF can crash the
-    process (uncatchable native stack exhaustion in the pdf_oxide engine):
-    sandbox untrusted PDFs (docs/documents.md, SECURITY.md)."""
+    Markdown stripping. Returns ``(Format, text)``."""
 
 def html_extract(
     path: str | os.PathLike[str] | None = None,
@@ -1015,10 +1011,8 @@ def pdf_classify(
     omit it from ``pages_needing_ocr``. ``backend=`` is ``"auto"``/``"oxide"``
     (the pdf_oxide lane; ``"anydoc"`` is a capability refusal: its PDF surface
     is the ``to_markdown``/``to_text`` conversion pair); an explicit
-    ``max_bytes=`` binds before the read, ``None`` leaves the lane unmetered.
-    Runs GIL-free. ⚠ A malformed PDF can crash the process (uncatchable native
-    stack exhaustion in the pdf_oxide engine): sandbox untrusted PDFs
-    (docs/documents.md, SECURITY.md)."""
+    ``max_bytes=`` binds before the read, ``None`` retains the finite 512 MiB
+    read backstop. Runs GIL-free."""
 
 def pdf_extract(
     path: str | os.PathLike[str] | None = None,
@@ -1034,10 +1028,8 @@ def pdf_extract(
     (the pdf_oxide lane; ``"anydoc"`` is a capability refusal: the
     per-page probe is the OCR-routing signal and anydoc has none; its
     PDF surface is the ``to_markdown``/``to_text`` conversion pair); an
-    explicit ``max_bytes=`` binds before the read, ``None`` leaves the
-    lane unmetered. ⚠ A malformed PDF can crash the process (uncatchable
-    native stack exhaustion in the pdf_oxide engine): sandbox untrusted
-    PDFs (docs/documents.md, SECURITY.md)."""
+    explicit ``max_bytes=`` binds before the read, ``None`` retains the
+    finite 512 MiB read backstop."""
 
 def pdf_page_count(
     path: str | os.PathLike[str] | None = None,
@@ -1051,10 +1043,8 @@ def pdf_page_count(
     (the pdf_oxide lane; ``"anydoc"`` is a capability refusal: a count
     its reader never returns on success; its PDF surface is the
     ``to_markdown``/``to_text`` conversion pair); an explicit
-    ``max_bytes=`` binds before the read, ``None`` leaves the lane
-    unmetered. ⚠ A malformed PDF can crash the process (uncatchable
-    native stack exhaustion in the pdf_oxide engine): sandbox untrusted
-    PDFs (docs/documents.md, SECURITY.md)."""
+    ``max_bytes=`` binds before the read, ``None`` retains the finite
+    512 MiB read backstop."""
 
 def pdf_page_labels(
     path: str | os.PathLike[str] | None = None,
@@ -1080,9 +1070,7 @@ def pdf_page_labels(
     conversion pair); ``password=`` unlocks an encrypted PDF (the door
     governs unchanged: a locked document raises, never ciphertext
     labels); an explicit ``max_bytes=`` binds before the read, ``None``
-    leaves the lane unmetered. ⚠ A malformed PDF can crash the process
-    (uncatchable native stack exhaustion in the pdf_oxide engine):
-    sandbox untrusted PDFs (docs/documents.md, SECURITY.md)."""
+    retains the finite 512 MiB read backstop."""
 
 def pdf_page_markdown(
     path: str | os.PathLike[str] | None = None,
@@ -1106,9 +1094,7 @@ def pdf_page_markdown(
     ``to_text`` conversion pair); ``password=`` unlocks an encrypted PDF
     (the fail-closed door governs unchanged); an explicit ``max_bytes=``
     binds before the read, ``None`` retains the finite 512 MiB read
-    backstop. Runs GIL-free. ⚠ A malformed PDF can crash the process
-    (uncatchable native stack exhaustion in the pdf_oxide engine): sandbox untrusted PDFs
-    (docs/documents.md, SECURITY.md)."""
+    backstop. Runs GIL-free."""
 
 def pdf_page_text(
     path: str | os.PathLike[str] | None = None,
@@ -1133,9 +1119,7 @@ def pdf_page_text(
     ``to_text`` conversion pair); ``password=`` unlocks an encrypted PDF
     (the fail-closed door governs unchanged); an explicit ``max_bytes=``
     binds before the read, ``None`` retains the finite 512 MiB read
-    backstop. Runs GIL-free. ⚠ A malformed PDF can crash the process
-    (uncatchable native stack exhaustion in the pdf_oxide engine): sandbox
-    untrusted PDFs (docs/documents.md, SECURITY.md)."""
+    backstop. Runs GIL-free."""
 
 def pdf_security(
     path: str | os.PathLike[str] | None = None,
@@ -1162,8 +1146,8 @@ def pdf_security(
     (the pdf_oxide lane; ``"anydoc"`` is a capability refusal: a report
     its reader never makes; its PDF surface is the
     ``to_markdown``/``to_text`` conversion pair); an explicit
-    ``max_bytes=`` binds before the read, ``None`` leaves the lane
-    unmetered."""
+    ``max_bytes=`` binds before the read, ``None`` retains the finite
+    512 MiB read backstop."""
 
 def pdf_link_uris(
     path: str | os.PathLike[str] | None = None,
@@ -1178,10 +1162,8 @@ def pdf_link_uris(
     ``backend=`` is ``"auto"``/``"oxide"`` (the pdf_oxide lane;
     ``"anydoc"`` is a capability refusal: it has no annotation surface;
     its PDF surface is the ``to_markdown``/``to_text`` conversion pair);
-    an explicit ``max_bytes=`` binds before the read, ``None`` leaves the
-    lane unmetered. ⚠ A malformed PDF can crash the process (uncatchable
-    native stack exhaustion in the pdf_oxide engine): sandbox untrusted
-    PDFs (docs/documents.md, SECURITY.md)."""
+    an explicit ``max_bytes=`` binds before the read, ``None`` retains the
+    finite 512 MiB read backstop."""
 
 def page_geometry(
     path: str | os.PathLike[str] | None = None,
@@ -1212,9 +1194,7 @@ def page_geometry(
     typed ``ValueError``); an explicit ``max_bytes=`` binds before the
     read, ``None`` keeps the 32 MiB default ceiling on the office leg and
     msg under ``format=None``. Explicit ``format="msg"`` takes the zero-read door.
-    Runs GIL-free. ⚠ A malformed PDF can crash the process (uncatchable
-    native stack exhaustion in the pdf_oxide engine): sandbox untrusted
-    PDFs (docs/documents.md, SECURITY.md)."""
+    Runs GIL-free."""
 
 def page_layout(
     path: str | os.PathLike[str] | None = None,
@@ -1284,9 +1264,7 @@ def page_layout(
     package: a typed ``ValueError``); an explicit ``max_bytes=`` binds
     before the read, ``None`` keeps the 32 MiB default ceiling on the
     office leg and msg under ``format=None`` (explicit ``format="msg"`` skips
-    the read). Runs GIL-free. ⚠ A malformed PDF can crash the process
-    (uncatchable native stack exhaustion in the pdf_oxide engine):
-    sandbox untrusted PDFs (docs/documents.md, SECURITY.md)."""
+    the read). Runs GIL-free."""
 
 def page_tables(
     path: str | os.PathLike[str] | None = None,
@@ -1326,10 +1304,7 @@ def page_tables(
     output parallel to the NORMALIZED selection with ``page_index`` on
     every entry), ``backend=``/``password=``/``max_bytes=`` and the
     refusal order are ``page_layout``'s exactly (the encrypted door
-    precedes the ``pages=`` validation). Runs GIL-free. ⚠ A malformed
-    PDF can crash the process (uncatchable native stack exhaustion in
-    the pdf_oxide engine): sandbox untrusted PDFs (docs/documents.md,
-    SECURITY.md)."""
+    precedes the ``pages=`` validation). Runs GIL-free."""
 
 def page_images(
     path: str | os.PathLike[str] | None = None,
@@ -1376,9 +1351,7 @@ def page_images(
     ``page_layout``'s ``images`` — the two surfaces are separate opens,
     so a changed file between the calls breaks the pairing.
     ``pages=``/``backend=``/``password=``/``max_bytes=`` and the
-    refusal order are ``page_layout``'s exactly. Runs GIL-free. A
-    malformed PDF can crash the process: sandbox untrusted PDFs
-    (docs/documents.md, SECURITY.md)."""
+    refusal order are ``page_layout``'s exactly. Runs GIL-free."""
 
 def page_text_chars(
     path: str | os.PathLike[str] | None = None,
@@ -1418,9 +1391,7 @@ def page_text_chars(
     ``chars: []`` with the geometry intact; office rows carry
     ``chars: []`` with ``format`` provenance. ``pages=``/``backend=``/
     ``password=``/``max_bytes=`` and the refusal order are
-    ``page_layout``'s exactly. Runs GIL-free. A malformed PDF can crash
-    the process: sandbox untrusted PDFs (docs/documents.md,
-    SECURITY.md)."""
+    ``page_layout``'s exactly. Runs GIL-free."""
 
 class DocumentStructure:
     """The ``document_structure`` report: the resolved format's vocabulary
