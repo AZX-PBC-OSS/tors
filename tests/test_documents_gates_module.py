@@ -15,6 +15,7 @@ touch: a plain unit has no legitimate alternative spelling."""
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -240,3 +241,23 @@ def test_the_box_tolerance_accepts_the_f32_band_and_rejects_beyond_it() -> None:
     assert_box_near((0.01, -0.01, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0))
     with pytest.raises(AssertionError, match="expected"):
         assert_box_near((72.011, 700.0, 54.67, 24.0), golden)
+
+
+def test_support_modules_import_without_pytest() -> None:
+    """The report runner can use both support modules in a Python environment
+    that does not have the test framework installed."""
+    code = """
+import sys
+sys.modules["pytest"] = None
+sys.path.insert(0, sys.argv[1])
+import documents
+import documents_gates
+assert sys.modules["pytest"] is None
+"""
+    done = subprocess.run(
+        [sys.executable, "-c", code, str(Path(__file__).resolve().parent)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert done.returncode == 0, f"{done.stdout}\n{done.stderr}"

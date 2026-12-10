@@ -1139,8 +1139,9 @@ class TestPageImages:
     # (test_documents_hardening.py::test_the_cumulative_image_budget_refuses_on_actuals):
     # an honest refusal needs the payload to HOLD over-budget actuals
     # (three 200 MB inflations from one ~584 KB PDF), and that is subprocess
-    # work by this suite's own convention. The refusal arithmetic is pinned
-    # Rust-side (images_the_call_budget_refuses_on_actuals).
+    # work by the engines suite's convention (tests/test_documents_engines.py).
+    # The refusal arithmetic is pinned Rust-side
+    # (images_the_call_budget_refuses_on_actuals).
 
     def test_the_ccitt_payload_carries_all_seven_params(self) -> None:
         """The packed codestream verbatim (in == out, measured), and the

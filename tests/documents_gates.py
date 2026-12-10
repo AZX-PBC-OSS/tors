@@ -1,6 +1,8 @@
 """The contract gates for the cross-format validation suite: what every
 engine/backend must hold to, checked identically wherever they run (the
-pytest suite in tests/test_documents_engines.py and the report runner in
+pytest suites in tests/test_documents_engines.py,
+tests/test_documents_page_layout.py, and
+tests/test_documents_page_extract.py, and the report runner in
 tools/eval_documents.py).
 
 The central idea is alignment: the generator emitted known content units
