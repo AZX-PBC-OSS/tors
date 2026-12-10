@@ -95,6 +95,41 @@ class TestKnownVectors:
         corpus = ["cat sat", "dog ran"]
         assert bm25_rank("nonexistentword", corpus) == [(0, 0.0), (1, 0.0)]
 
+    def test_all_oov_query_scores_positive_zero_in_index_order(self) -> None:
+        # All-OOV (like empty) queries must produce +0.0, not IEEE-754 -0.0
+        # from an empty summation identity; tuple == can't see the sign bit,
+        # hence the explicit copysign check.
+        corpus = ["cat sat", "dog ran", "bird flew"]
+        ranked = bm25_rank("zzz qwerty nonexistentword", corpus)
+        assert ranked == [(0, 0.0), (1, 0.0), (2, 0.0)]
+        for _, score in ranked:
+            assert math.copysign(1.0, score) == 1.0
+
+    def test_oov_terms_in_a_mixed_query_leave_scores_bit_identical(self) -> None:
+        # OOV query terms are dropped before scoring; appending them to a
+        # query must not perturb any score by even one bit.
+        corpus = [
+            "the cat sat on the mat",
+            "a dog ran in the park",
+            "cat dog",
+            "unrelated text",
+        ]
+        plain = bm25_rank("cat dog", corpus)
+        mixed = bm25_rank("cat zzz dog nonexistentword", corpus)
+        mixed_repeated = bm25_rank(
+            "cat cat zzz dog dog nonexistentword nonexistentword", corpus
+        )
+        plain_exact = [(index, score.hex()) for index, score in plain]
+        assert plain_exact == [(index, score.hex()) for index, score in mixed]
+        assert plain_exact == [(index, score.hex()) for index, score in mixed_repeated]
+
+    def test_mixed_in_vocab_and_oov_query_matches_the_reference_formula(self) -> None:
+        corpus = ["the cat sat on the mat", "a dog ran in the park", "cat dog"]
+        expected = _reference_score("cat zzz dog nonexistentword", corpus, 1.5, 0.75)
+        ranked = dict(bm25_rank("cat zzz dog nonexistentword", corpus))
+        for i, score in enumerate(expected):
+            assert ranked[i] == pytest.approx(score)
+
     def test_single_document_corpus_does_not_divide_by_zero(self) -> None:
         # avgdl == that document's own length; b-normalization is a no-op.
         result = bm25_rank("cat", ["the cat sat on the mat"])
@@ -177,8 +212,17 @@ class TestArgumentContract:
             bm25_rank("q", ["a"], b=b)
 
     def test_k1_zero_and_b_zero_and_b_one_are_legal_boundaries(self) -> None:
+        # Every boundary must stay finite for a document that does not
+        # contain the query term too: at k1 == 0.0 the saturated formula's
+        # denominator is 0.0 there, so an absent term has to contribute an
+        # exact 0.0 rather than 0.0 / 0.0 = NaN.
+        corpus = ["cat sat", "dog ran"]
         for k1, b in ((0.0, 0.0), (0.0, 1.0), (1.5, 0.0), (1.5, 1.0)):
-            bm25_rank("cat", ["cat sat"], k1=k1, b=b)  # must not raise
+            ranked = bm25_rank("cat", corpus, k1=k1, b=b)
+            assert [index for index, _ in ranked] == [0, 1]
+            assert all(math.isfinite(score) for _, score in ranked)
+            assert ranked[1] == (1, 0.0)
+            assert ranked[0][1] > 0.0
 
 
 class TestNormalizationKnobs:
