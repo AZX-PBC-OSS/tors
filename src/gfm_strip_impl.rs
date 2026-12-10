@@ -979,38 +979,33 @@ fn strip_emphasis_and_links_at_depth(line: &str, depth: usize) -> String {
         return line.to_string();
     }
     let chars: Vec<char> = line.chars().collect();
-    // Which characters are backslash-escaped (the engines escape literal
-    // markers: anydoc's styled runs escape their own content: `*a \* b*`,
-    // and its link labels escape `]`). An escaped marker is literal
-    // text, never a delimiter (CommonMark: a delimiter run is a string of
-    // unescaped marker characters), so every scan below consults this.
-    let mut escaped_at = vec![false; chars.len()];
-    let mut esc = false;
-    for (idx, c) in chars.iter().enumerate() {
-        if esc {
-            escaped_at[idx] = true;
-            esc = false;
-        } else if *c == '\\' {
-            esc = true;
-        }
-    }
+    // Which characters are backslash-escaped: an escaped marker is literal
+    // text, never a delimiter (see [`backslash_escaped`]), so every scan
+    // below consults this.
+    let escaped_at = backslash_escaped(&chars);
     // Both delimiter matches for the whole line, one forward pass, before
     // the main loop (see [`match_delimiters_into`]): the main loop's link
-    // parses become table lookups. Per-character rescans here were the strip's one
-    // superlinear cost: a line of N unmatched `[` re-scanned from each `[`
-    // to end-of-line (12 s measured at 200k, 4x per doubling, the clean
-    // N²/2), and N unclosed `[a](` url-paren scans did it again (21 s at
-    // 200k) independently of the first. The matcher is what the scans were:
-    // the same first-closer-that-balances pairing, computed once. A line
-    // with neither `[` nor `(` skips even that: both tables are consulted
-    // only at those positions, so a delimiter-free line (the common prose
-    // case) pays no pairing pass and no table storage at all.
+    // parses become table lookups. Per-character rescans here were one of
+    // the strip's two superlinear costs: a line of N unmatched `[`
+    // re-scanned from each `[` to end-of-line (12 s measured at 200k, 4x
+    // per doubling, the clean N²/2), and N unclosed `[a](` url-paren scans
+    // did it again (21 s at 200k) independently of the first (the other was
+    // the emphasis closer scan, now [`ClosingRunIndex`]). The matcher is
+    // what the scans were: the same first-closer-that-balances pairing,
+    // computed once. A line with neither `[` nor `(` skips even that: both
+    // tables are consulted only at those positions, so a delimiter-free line
+    // (the common prose case) pays no pairing pass and no table storage at
+    // all.
     let mut delimiter_storage: Vec<Option<usize>> = Vec::new();
     let (bracket_match, paren_match) = if chars.iter().any(|&c| c == '[' || c == '(') {
         match_delimiters_into(&chars, &escaped_at, &mut delimiter_storage)
     } else {
         (<&[Option<usize>]>::default(), <&[Option<usize>]>::default())
     };
+    // The emphasis branch's closing-run lookups (see [`ClosingRunIndex`]),
+    // built on the first opener that actually asks for one: prose, links,
+    // and whitespace-flanked arithmetic like `2 * 3` never build it.
+    let mut closing_runs: Option<ClosingRunIndex> = None;
     let mut out = String::with_capacity(line.len());
     let mut i = 0;
     while i < chars.len() {
@@ -1061,12 +1056,11 @@ fn strip_emphasis_and_links_at_depth(line: &str, depth: usize) -> String {
             i = next;
             continue;
         }
-        // Emphasis: `*` runs of 1..=3 (`*x*`, `**x**`, `***x***`) and `~`
-        // strikethrough runs of 1..=2 (`~x~`, `~~x~~`; GFM §6.5 specifies
-        // that three or more tildes do not create a strikethrough) open a
-        // span closed by a matching run; unwrap the markers, keep the
-        // content. `_` is deliberately absent: no engine emits it as a
-        // marker, so a bare `_` is always literal text (see the module docs).
+        // Emphasis: marker runs of [`EMPHASIS_MARKER_RUNS`] (the same table
+        // the closer index buckets by) open a span closed by a matching run;
+        // unwrap the markers, keep the content. `_` is deliberately absent:
+        // no engine emits it as a marker, so a bare `_` is always literal text
+        // (see the module docs).
         // CommonMark §6.2 / GFM §6.5 flanking rules apply to both openers
         // (left-flanking) and closers (right-flanking), so whitespace-flanked
         // arithmetic (`2 * 3 and 4 * 5`, `a ~ b and ~ c`) stays literal
@@ -1076,14 +1070,14 @@ fn strip_emphasis_and_links_at_depth(line: &str, depth: usize) -> String {
         // whole rather than half-stripping their tail.
         if matches!(c, '*' | '~') {
             let run_len = run_length(&chars, i, c);
-            let max_run = if c == '~' { 2 } else { 3 };
-            if (1..=max_run).contains(&run_len) {
+            if is_emphasis_marker_run(c, run_len) {
                 let prev_word = i > 0 && is_word_char(chars[i - 1]);
                 let next_word = i + run_len < chars.len() && is_word_char(chars[i + run_len]);
                 if !(prev_word && next_word)
                     && is_left_flanking(&chars, i, run_len)
-                    && let Some(close) =
-                        find_run_at(&chars, &escaped_at, i + run_len + 1, c, run_len)
+                    && let Some(close) = closing_runs
+                        .get_or_insert_with(|| ClosingRunIndex::build(&chars, &escaped_at))
+                        .find(c, run_len, i + run_len + 1)
                 {
                     let content: String = chars[i + run_len..close].iter().collect();
                     out.push_str(&strip_emphasis_and_links_at_depth(&content, depth + 1));
@@ -1109,6 +1103,27 @@ fn run_length(chars: &[char], from: usize, ch: char) -> usize {
         n += 1;
     }
     n
+}
+
+/// Which characters are backslash-escaped (the engines escape literal
+/// markers: anydoc's styled runs escape their own content: `*a \* b*`,
+/// and its link labels escape `]`). An escaped marker is literal text,
+/// never a delimiter (CommonMark: a delimiter run is a string of unescaped
+/// marker characters), so every scan consults this. A backslash escapes the
+/// character after it, so a doubled backslash leaves the second one escaped
+/// and a bracket after it still pairs.
+fn backslash_escaped(chars: &[char]) -> Vec<bool> {
+    let mut escaped_at = vec![false; chars.len()];
+    let mut esc = false;
+    for (idx, c) in chars.iter().enumerate() {
+        if esc {
+            escaped_at[idx] = true;
+            esc = false;
+        } else if *c == '\\' {
+            esc = true;
+        }
+    }
+    escaped_at
 }
 
 /// CommonMark's word character (the intraword-emphasis disqualifier).
@@ -1155,28 +1170,89 @@ fn is_right_flanking(chars: &[char], pos: usize, len: usize) -> bool {
     after.is_none_or(char::is_whitespace) || after.is_some_and(is_flanking_punctuation)
 }
 
-/// Find a closing delimiter run: a right-flanking window of exactly `len`
-/// unescaped `ch` characters, itself a whole run: neither preceded nor
-/// followed by an unescaped `ch` (an adjacent escaped one is literal text
-/// and does not extend the run), and none of its characters backslash-escaped.
-fn find_run_at(
-    chars: &[char],
-    escaped_at: &[bool],
-    from: usize,
-    ch: char,
-    len: usize,
-) -> Option<usize> {
-    let mut i = from;
-    while i + len <= chars.len() {
-        let window = (0..len).all(|k| chars[i + k] == ch && !escaped_at[i + k]);
-        let left_open = i == 0 || chars[i - 1] != ch || escaped_at[i - 1];
-        let right_open = i + len == chars.len() || chars[i + len] != ch || escaped_at[i + len];
-        if window && left_open && right_open && is_right_flanking(chars, i, len) {
-            return Some(i);
+/// The emphasis marker runs the inline pass strips, by marker and run
+/// length: `*` runs of 1..=3 (`*x*`, `**x**`, `***x***`) and `~` runs of
+/// 1..=2 (GFM §6.5 specifies three or more tildes create no strikethrough).
+/// One definition for the pass's two roles: a run is a candidate opener only
+/// at these lengths, and [`ClosingRunIndex`] indexes the closers for the same
+/// five pairs (a longer run is literal text on both sides).
+const EMPHASIS_MARKER_RUNS: [(char, usize); 5] = [('*', 1), ('*', 2), ('*', 3), ('~', 1), ('~', 2)];
+
+/// Whether `len`-wide `ch` is one of the emphasis marker runs (see
+/// [`EMPHASIS_MARKER_RUNS`]).
+fn is_emphasis_marker_run(ch: char, len: usize) -> bool {
+    EMPHASIS_MARKER_RUNS.contains(&(ch, len))
+}
+
+/// The closing-run positions of one line, one bucket per
+/// [`EMPHASIS_MARKER_RUNS`] pair, each ascending.
+///
+/// A position is a closing candidate for `(ch, len)` exactly when it is the
+/// start of a maximal run of `len` unescaped `ch` characters (an adjacent
+/// escaped marker is literal text and does not extend the run, so it does
+/// not disqualify the run either) that is right-flanking in the *original*
+/// neighbouring characters: the whole of the old per-opener forward scan's
+/// predicate, computed once instead of once per opener. That scan was the
+/// strip's remaining superlinear cost: a line of N unmatched `*a ` runs asked
+/// it for a closer from every opener and it answered by walking to
+/// end-of-line each time (debug build: 10 s at 8,000 runs, 4x per doubling,
+/// the clean N²/2).
+///
+/// A lookup is `partition_point`'s first position at or after the opener's
+/// search floor, which is what the scan returned. Building is O(n) and
+/// answers in O(log n), so a line of unmatched openers runs in O(n log n).
+struct ClosingRunIndex {
+    buckets: [Vec<usize>; EMPHASIS_MARKER_RUNS.len()],
+}
+
+impl ClosingRunIndex {
+    /// Index the line's closing candidates, one pass over it.
+    fn build(chars: &[char], escaped_at: &[bool]) -> Self {
+        let mut buckets: [Vec<usize>; EMPHASIS_MARKER_RUNS.len()] =
+            std::array::from_fn(|_| Vec::new());
+        let mut i = 0;
+        while i < chars.len() {
+            let ch = chars[i];
+            if escaped_at[i] || !matches!(ch, '*' | '~') {
+                i += 1;
+                continue;
+            }
+            // A maximal run of unescaped markers: every run start is a
+            // bucket candidate for its own length only (a longer or shorter
+            // run can never be the `len`-wide whole run a lookup asks for).
+            // The window predicate requires every member unescaped, which
+            // the loop states in full: a marker is escaped only when a
+            // backslash (never a marker) precedes it, so an escaped one can
+            // start a position but not continue a run.
+            let mut end = i;
+            while end < chars.len() && chars[end] == ch && !escaped_at[end] {
+                end += 1;
+            }
+            let run_len = end - i;
+            if let Some(bucket) = Self::bucket(ch, run_len)
+                && is_right_flanking(chars, i, run_len)
+            {
+                buckets[bucket].push(i);
+            }
+            i = end;
         }
-        i += 1;
+        Self { buckets }
     }
-    None
+
+    /// The bucket holding `len`-wide `ch` runs, or `None` for a run length
+    /// [`is_emphasis_marker_run`] rejects.
+    fn bucket(ch: char, len: usize) -> Option<usize> {
+        EMPHASIS_MARKER_RUNS
+            .iter()
+            .position(|&(bucket_ch, bucket_len)| bucket_ch == ch && bucket_len == len)
+    }
+
+    /// The first `len`-wide `ch` closing run starting at or after `from`.
+    fn find(&self, ch: char, len: usize, from: usize) -> Option<usize> {
+        let positions = &self.buckets[Self::bucket(ch, len)?];
+        let at = positions.partition_point(|&pos| pos < from);
+        positions.get(at).copied()
+    }
 }
 
 /// Parse `<content>` starting at `open` (which points at `<`). The content
@@ -1758,6 +1834,13 @@ mod tests {
             strip("**bold** and *italic* and ***both*** and ~~gone~~\n"),
             "bold and italic and both and gone\n"
         );
+        // The vocabulary stops at three stars and two tildes (the run-length
+        // cap the marker table states, which the closer index buckets by):
+        // a longer run is literal text on both sides, not half-stripped.
+        assert_eq!(
+            strip("****both**** and ~~~~gone~~~~\n"),
+            "****both**** and ~~~~gone~~~~\n"
+        );
     }
 
     #[test]
@@ -1823,6 +1906,22 @@ mod tests {
         assert_eq!(strip("a * b *c*\n"), "a * b c\n");
         // Punctuation-flanked emphasis still unwraps per CommonMark §6.2.
         assert_eq!(strip("*(a)* and (*b*) and *c*.\n"), "(a) and (b) and c.\n");
+    }
+
+    #[test]
+    fn escaped_markers_beside_a_run_do_not_extend_it() {
+        // A closer is a *whole* run of unescaped markers: an adjacent escaped
+        // marker is literal text, so it neither disqualifies the run it abuts
+        // nor joins it. The closer index's run scan reproduces both halves;
+        // these pins keep the behavioural consequence visible at the output
+        // level. The first three cases put the closer immediately after an
+        // escaped marker: `\*` then the closing `*`, and `\*` then the closing
+        // `**` (which would be a rejected `***` run if escapes counted).
+        assert_eq!(strip("*a\\**\n"), "a*\n");
+        assert_eq!(super::strip("**a\\***\n", true), "a*\n");
+        assert_eq!(strip("~a\\~~\n"), "a~\n");
+        // An escaped marker inside the span content is literal as usual.
+        assert_eq!(strip("*a \\* b*\n"), "a * b\n");
     }
 
     #[test]
@@ -1956,6 +2055,133 @@ mod tests {
         for count in [12usize, 256] {
             let line: String = (1..=count).map(|k| "`".repeat(k) + "x").collect();
             assert_eq!(super::strip(&line, false), format!("{line}\n"));
+        }
+    }
+
+    /// The pre-change per-opener forward scan (`find_run_at`, verbatim), kept
+    /// as the oracle the closing-run index must answer for: a right-flanking
+    /// window of exactly `len` unescaped `ch` characters that is itself a
+    /// whole run.
+    fn forward_scan(
+        chars: &[char],
+        escaped_at: &[bool],
+        from: usize,
+        ch: char,
+        len: usize,
+    ) -> Option<usize> {
+        let mut i = from;
+        while i + len <= chars.len() {
+            let window = (0..len).all(|k| chars[i + k] == ch && !escaped_at[i + k]);
+            let left_open = i == 0 || chars[i - 1] != ch || escaped_at[i - 1];
+            let right_open = i + len == chars.len() || chars[i + len] != ch || escaped_at[i + len];
+            if window && left_open && right_open && super::is_right_flanking(chars, i, len) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// The old emphasis branch with `forward_scan` as its closer lookup.
+    /// The differential alphabet below contains no `!`, `<`, or `(`, so its
+    /// brackets cannot form a link or image and this emphasis-only reference
+    /// is the whole old inline worker for every exercised line.
+    fn forward_scan_inline(line: &str, depth: usize) -> String {
+        if depth >= super::MAX_INLINE_DEPTH {
+            return line.to_string();
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let escaped_at = super::backslash_escaped(&chars);
+        let mut out = String::with_capacity(line.len());
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            if escaped_at[i] || c == '\\' {
+                out.push(c);
+                i += 1;
+                continue;
+            }
+            if matches!(c, '*' | '~') {
+                let run_len = super::run_length(&chars, i, c);
+                let max_run = if c == '~' { 2 } else { 3 };
+                if (1..=max_run).contains(&run_len) {
+                    let prev_word = i > 0 && super::is_word_char(chars[i - 1]);
+                    let next_word =
+                        i + run_len < chars.len() && super::is_word_char(chars[i + run_len]);
+                    if !(prev_word && next_word)
+                        && super::is_left_flanking(&chars, i, run_len)
+                        && let Some(close) =
+                            forward_scan(&chars, &escaped_at, i + run_len + 1, c, run_len)
+                    {
+                        let content: String = chars[i + run_len..close].iter().collect();
+                        out.push_str(&forward_scan_inline(&content, depth + 1));
+                        i = close + run_len;
+                        continue;
+                    }
+                }
+                for _ in 0..run_len {
+                    out.push(c);
+                }
+                i += run_len;
+                continue;
+            }
+            out.push(c);
+            i += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn the_closing_run_index_preserves_forward_scan_lookups_and_output() {
+        // The differential over the replaced scan: the index holds exactly
+        // the positions the scan's predicate accepted, so every lookup the
+        // emphasis branch can make returns the same position. The output
+        // assertion also exercises the caller's search floor, run-length
+        // gate, and recursive first-closer behavior rather than assuming
+        // those are unchanged. Exhaustive over every short line built from
+        // the markers, the escape, spaces, words, and brackets: paired,
+        // unpaired, escaped, adjacent, nested, and line-edge runs all appear.
+        let alphabet = ['*', '~', '\\', ' ', 'a', '[', ']'];
+        for len in 0..=6 {
+            for code in 0..alphabet.len().pow(len as u32) {
+                let line: Vec<char> = (0..len)
+                    .map(|place| alphabet[code / alphabet.len().pow(place as u32) % alphabet.len()])
+                    .collect();
+                let escaped_at = super::backslash_escaped(&line);
+                let index = super::ClosingRunIndex::build(&line, &escaped_at);
+                for &(ch, run_len) in super::EMPHASIS_MARKER_RUNS.iter() {
+                    for from in 0..=len + 1 {
+                        assert_eq!(
+                            index.find(ch, run_len, from),
+                            forward_scan(&line, &escaped_at, from, ch, run_len),
+                            "index diverged from the forward scan on {line:?} at \
+                             {ch:?}x{run_len} from={from}"
+                        );
+                    }
+                }
+                let line: String = line.iter().collect();
+                assert_eq!(
+                    super::strip_emphasis_and_links_at_depth(&line, 0),
+                    forward_scan_inline(&line, 0),
+                    "indexed stripping diverged from the forward scan on {line:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unmatched_star_and_tilde_runs_strip_in_one_pass() {
+        // The complexity regression behind the closing-run index: every
+        // `*a ` opener is left-flanking with no right-flanking closer
+        // anywhere on the line, so the old per-opener forward scan walked to
+        // end-of-line from each of them (release build, measured through
+        // `to_text`: 0.63 s at 5,000 runs, 1.97 s at 10,000, 7.92 s at
+        // 20,000: 4x per doubling, the clean N²/2). One indexing pass answers
+        // every lookup, so this asserts the exact plain text — markers and
+        // all — at a size the scan effectively cannot reach.
+        for unit in ["*a ", "~a "] {
+            let markdown = unit.repeat(20_000);
+            assert_eq!(strip(&markdown), format!("{}\n", markdown.trim_end()));
         }
     }
 

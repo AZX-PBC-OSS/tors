@@ -18,7 +18,10 @@
 - The ``data=`` copy runs inside ``py.detach`` so large uploads do not hold
   the GIL across the memcpy.
 - Resource bounds on roman page-label rendering, cumulative image decode
-  budgets, and two-phase metered reads guard against memory amplification.
+  budgets, and two-phase metered reads guard against memory amplification; the
+  GFM plain-text strip answers every emphasis closing-run lookup from one lazy
+  index, so unmatched ``*``/``~`` runs cost one pass rather than one
+  scan-to-end-of-line per opener.
 
 Hang and memory-bound checks run in disposable child subprocesses with timeouts
 and (where appropriate) an ``RLIMIT_AS`` cap so regressions fail cleanly
@@ -81,15 +84,17 @@ def _probe(code: str, *args: str, timeout: float = 30.0) -> subprocess.Completed
 
 def _run_or_fail(code: str, *args: str, timeout: float = 30.0) -> str:
     """_probe plus the timeout translation: a child that blocks past the
-    deadline is exactly the pre-fix hang under test, so it fails the test
-    saying that (with the deadline), instead of erroring opaquely."""
+    deadline is exactly the pathological shape under test (an unbounded
+    open(2)/read, or an input whose cost has gone superlinear), so it fails
+    the test saying that (with the deadline), instead of erroring
+    opaquely."""
     try:
         done = _probe(code, *args, timeout=timeout)
     except subprocess.TimeoutExpired:
         pytest.fail(
             f"probe child blocked past the {timeout:g}s deadline — the "
-            "forever-shape under test (pre-fix: open(2)/read unbounded); "
-            "child output lost with the kill"
+            "unbounded shape under test (pre-fix: a hang or superlinear "
+            "work); child output lost with the kill"
         )
     assert done.returncode == 0, f"probe child failed:\n{done.stdout}\n{done.stderr}"
     return done.stdout
@@ -799,3 +804,39 @@ class TestBoundedRead:
         # data= skips the read phase entirely, so this refusal is the core's
         # post-read shape: it names the lane ceiling and the byte size.
         assert "32.0 MiB" in done.stderr, done.stderr
+
+
+# --- the GFM plain-text strip: closing runs are indexed, not rescanned ------
+
+
+# Every `*a ` / `~a ` opener is left-flanking and no run on the line is
+# right-flanking, so the strip asks for a closer from each opener and finds
+# none. Pre-fix each of those asks walked to end-of-line: through ``to_text``
+# on the release build that measured 0.63 s at 5,000 runs, 1.97 s at 10,000,
+# and 7.92 s at 20,000 (4x per doubling, the clean N²/2) against 7 ms at
+# 20,000 once the closing-run index answers from one pass. 100,000 runs lands
+# far past the deadline that way and far inside it indexed, so the deadline is
+# a wide band rather than a measurement; the assertion that matters is the
+# exact text.
+_STRIP_MARKER_RUNS_PROBE = r"""
+import sys
+from tors_documents import to_text
+
+runs = int(sys.argv[1])
+for unit in ("*a ", "~a "):
+    paragraph = unit * runs
+    body = f"<html><body><p>{paragraph}</p></body></html>".encode()
+    _fmt, text = to_text(data=body, format="html")
+    expected = paragraph.rstrip() + "\n"
+    assert text == expected, f"{unit!r}: {len(text)} chars, expected {len(expected)}"
+print("ok")
+"""
+
+
+def test_unmatched_emphasis_markers_strip_in_one_pass() -> None:
+    """An HTML paragraph of 100,000 unmatched ``*a `` (then ``~a ``) runs
+    converts to that same text in one pass: the markers cannot pair, so they
+    survive verbatim, and the per-opener closer lookup is answered from one
+    lazy index instead of a scan to end-of-line per opener."""
+    report = _run_or_fail(_STRIP_MARKER_RUNS_PROBE, "100000", timeout=60)
+    assert "ok" in report, report
