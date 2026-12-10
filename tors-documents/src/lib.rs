@@ -1362,10 +1362,10 @@ fn name_decides_probe(format: Option<&str>) -> bool {
 /// 32 MiB default ceiling on the OFFICE leg (whose parse amplifies its
 /// container) and content-resolved MSG (whose OLE sniff must be bounded).
 /// The pdf row and other no-geometry rows carry no default ceiling here,
-/// reading under the finite 512 MiB backstop. Zero is
-/// refused as the nonsense it is — but CORE-side, sequenced (§6) after
-/// the capability and password-kind refusals, never pre-empting them the
-/// way the other surfaces' binding-side parse does.
+/// reading under the finite 512 MiB backstop. Zero is refused as invalid,
+/// but checked core-side — sequenced after the capability and
+/// password-kind refusals rather than pre-empting them at argument-parse
+/// time.
 ///
 /// With an explicit `format=` naming a no-geometry format
 /// (html/csv/rtf/epub/odt/ods/odp/msg), the answer is format-determined —
@@ -1377,10 +1377,10 @@ fn name_decides_probe(format: Option<&str>) -> bool {
 /// bytes that resolve to no format, an unknown `format=` name, a bad
 /// backend name, a password on a non-PDF, an over-budget input, a
 /// malformed/encrypted document, or an office container that will not
-/// parse — the pinned §6 order: the format resolves first (the
-/// capability refusal names it, so it cannot precede resolve), then the
+/// parse. Refusals run in a fixed order: the format resolves first (the
+/// capability refusal names it, so it cannot precede resolution), then the
 /// capability refusal (under the GIL, before the detach), then the
-/// password-kind refusal, then the max_bytes refusals (zero's included),
+/// password-kind refusal, then the `max_bytes` refusals (including zero),
 /// then the engine's own encrypted doors.
 ///
 /// GIL model: the argument marshalling under the GIL, plus — on
@@ -1458,17 +1458,12 @@ pub fn page_geometry(
 /// One `page_geometry` entry: a unit's declared render box, in points —
 /// the native pyclass the probe returns per page/section/slide/worksheet.
 ///
-/// Deliberate deviation from the `PdfClassification` wrapper precedent:
-/// this class is exposed DIRECTLY (no Python wrapper view around it).
-/// The wrapper pattern exists to add typing the native layer lacks —
-/// `PdfClassification` re-types verdict strings as `PageKind` members —
-/// while a geometry entry carries nothing to re-type: the fields are
-/// floats, an int, and a tuple-or-None, exactly as returned. §12 item 2
-/// resolved for native + Rust-side `__eq__`: comparisons are structural
-/// (`==` on two entries compares the four fields; lists of them compare
+/// Exposed directly without a Python wrapper view: its fields are plain
+/// floats, an int, and a tuple-or-None, exactly as returned. Equality is
+/// implemented natively in Rust with structural comparison (`==` on two
+/// entries compares all four fields, and lists of entries compare
 /// elementwise), so `page_geometry(path) == page_geometry(path,
-/// backend="oxide")` is a plain list equality — the property the tests
-/// pin.
+/// backend="oxide")` works as a plain list equality.
 #[pyclass(module = "_tors_documents")]
 pub struct PageGeometry {
     inner: documents_impl::PageGeometry,
@@ -1718,9 +1713,9 @@ impl PageGeometry {
 /// inspected, so bulk callers needing healthy pages from a partially damaged
 /// PDF can retry per page with `pages=[i]`), an office
 /// container that will not parse, or a `pages=` selection that names no
-/// page or an out-of-range index — the pinned §6 order: the format
+/// page or an out-of-range index. Refusals run in a fixed order: the format
 /// resolves first, then the capability refusal (under the GIL, before the
-/// detach), then the password-kind refusal, then the max_bytes refusals,
+/// detach), then the password-kind refusal, then the `max_bytes` refusals,
 /// then the engine's own encrypted doors, then the `pages=` range errors
 /// against the real page count (the range check needs `page_count`, which
 /// needs the open — `pages=[999]` on a locked PDF answers the door error).
@@ -1752,10 +1747,9 @@ impl PageGeometry {
 /// normalization) under the GIL; on `backend="anydoc"` only, a bounded
 /// 64 KiB prefix read that resolves the format so the capability refusal
 /// can fire before the detach; the whole read+resolve+layout pass under
-/// one `py.detach`; then the O(pages × boxes) nested pyobject
-/// construction (the residue class §12 item 2 names: every span, line,
-/// word, and image the consumer reads materializes its native object
-/// post-detach, on access).
+/// one `py.detach`; then the O(pages × boxes) post-detach native-object
+/// materialization (every span, line, word, and image the consumer reads
+/// materializes its native Python object after the detach, on access).
 #[pyfunction(signature = (
     path = None,
     data = None,
@@ -6503,7 +6497,8 @@ fn convert(
 /// holds) is scanned as given. Apart from the input copy/decode, the
 /// bounded feed chunk (an 8 KiB slice, at most 5× grown by the `&`-escape
 /// for the decode policy above), and the context stack tracking open
-/// `<template>` and foreign-content frames before the early exit, temporary
+/// `<template>`, foreign-content, and HTML-in-foreign frames before the
+/// early exit, temporary
 /// buffers are raw-title-sized; `max_chars` bounds the returned string, not
 /// those pre-truncation buffers.
 ///

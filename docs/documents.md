@@ -244,8 +244,8 @@ The rules in brief:
   ceiling enforced during the read itself (a bounded prefix picks the lane,
   then the rest is read under that lane's ceiling), plus the existing
   32 MiB default, a post-read check on the amplifying lanes (anydoc,
-  office_oxide, HTML, msg — the HTML converter holds input and output at once,
-  ~23x input, measured) only. On the PDF-only family `None` has no lane-specific
+  office_oxide, HTML, and msg; the HTML converter alone holds input and
+  output in memory at once, measured at ~23x input) only. On the PDF-only family `None` has no lane-specific
   32 MiB policy: those calls never run a metered lane, but they still
   read bounded by the 512 MiB backstop, a memory-safety floor rather than a
   lane policy, not unbounded. What the ceiling bounds is the bytes handed
@@ -273,13 +273,13 @@ The rules in brief:
   lane; the default pdf_oxide lane returns empty output for scanned pages and
   leaves the OCR decision to `pdf_classify`/`pdf_extract`.
 
-**A malformed PDF's crash class is refused at the seam, not passed to the
-parser.** The `ValueError` for a malformed document above is the ordinary
-path, and the one crash class found on it, pdf_oxide 0.3.78's object parser
-recurses with no depth cap (its `ParserConfig::max_nesting` is dead code; a
-trailer nesting `[` arrays 10,659 deep SIGSEGV'd every entry point, exit -11
-in ~170 ms, uncatchable from Python), is defended at the binding's own seam
-in three layers that run before pdf_oxide parses anything
+**Detected malformed-PDF nesting crash shapes are refused at the seam before
+the parser runs.** The `ValueError` for a malformed document above is the
+ordinary path, and the known crash class found on it — pdf_oxide 0.3.78's
+object parser recurses with no depth cap (its `ParserConfig::max_nesting` is
+dead code; a trailer nesting `[` arrays 10,659 deep SIGSEGV'd every entry
+point, exit -11 in ~170 ms, uncatchable from Python) — is mitigated at the
+binding's own seam in three layers that run before pdf_oxide parses anything
 (`src/pdf_impl.rs`'s module docs carry the full measured record): a linear
 raw-byte nesting scan (refusal past 100 levels, pdf_oxide's own intended
 cap) that honors stream `/Length` (so valid streams containing literal
@@ -290,19 +290,25 @@ on `/Type`, `/Filter`, and `/Length`, applying repeated FlateDecode filter
 chains up to 8 stages, and failing closed on unsupported/indirect filters)
 after inflating them under a hard 256 MiB cumulative inflated-bytes ceiling
 and an 8,192 object-stream cap, and the whole native pass on a 256 MiB-stack
-thread whose panic maps to the same catchable error. After opening, every
-PDF entry point also validates the `/Pages` tree iteratively—refusing cyclic
-or duplicate `/Kids` node references, page-tree nesting past 50 levels, and
-documents exceeding the 50,000-page `max_pages` ceiling before allocating
-per-page vectors—so malformed page trees fail consistently with `ValueError`
-across all sibling surfaces (`pdf_security` still reports locked encrypted
-documents without traversing their encrypted page trees). Over-depth,
-over-ceiling, and malformed-tree documents raise the malformed-document
-`ValueError` on every entry point; all shapes pinned in
-`tests/test_documents_pdf_crashes.py` and `tests/test_pdf.py`. The real cap
+thread whose panic maps to the same catchable error. One residual remains
+inherent to linear pre-scans: a document crafted to lie about its stream
+boundaries (such as `>>` glued to `endstream`) can hide structure from the
+pre-scan walks; the 256 MiB stack headroom mitigates that shape by pushing
+the stack-exhaustion kill point to ~341k levels rather than mathematically
+eliminating it. After opening, every PDF entry point also validates the
+`/Pages` tree iteratively—refusing cyclic or duplicate `/Kids` node
+references, page-tree nesting past 50 levels, and documents exceeding the
+50,000-page `max_pages` ceiling before allocating per-page vectors—so
+malformed page trees fail consistently with `ValueError` across all sibling
+surfaces (`pdf_security` still reports locked encrypted documents without
+traversing their encrypted page trees). All detected over-depth,
+over-ceiling, and malformed-tree shapes raise the malformed-document
+`ValueError` on every entry point (pinned in
+`tests/test_documents_pdf_crashes.py` and `tests/test_pdf.py`). The real cap
 belongs upstream (issue yfedoseev/pdf_oxide#1474, fix commit 68da2cf8,
 0.3.79+); the in-repo layers stay as defense-in-depth after it ships, and
-see SECURITY.md for the coordination status.
+see `SECURITY.md` for coordination status and isolation guidance when
+parsing untrusted PDFs.
 
 ## The engine matrix
 
@@ -1173,10 +1179,10 @@ alone never surfaces, and raw bytes that are not always UTF-8.
   whitespace collapsed; `max_chars=` truncates at that many code points
   (a positive `int`, validated before anything is read). Scanning runs in
   strictly O(n) time regardless of nesting depth (no DOM tree is built, and
-  no start tag scans an open-element stack). One known parser limitation:
-  html5ever 0.40 implements no "in select" insertion mode, so a `<title>`
-  token inside a `<select>` becomes the document's title where a browser
-  drops it.
+  no start tag scans an open-element stack). One known limitation: the
+  streaming zero-DOM tokenizer sink (`TitleScanState`) tracks no "in select"
+  insertion mode, so a `<title>` token inside a `<select>` becomes the
+  document's title where a browser drops it.
 - `html_extract(path=None, *, data=None, exclude_tags=None, max_bytes=None,
   max_title_chars=None)` is the fused ingestion entry: the title and the
   boilerplate-stripped GFM markdown from ONE read, returned as the frozen,

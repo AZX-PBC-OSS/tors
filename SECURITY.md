@@ -94,7 +94,14 @@ When reporting, include:
    `tests/test_documents_pdf_crashes.py`. Upstream: issue
    yfedoseev/pdf_oxide#1474, fix commit 68da2cf8 on the release/v0.3.79
    branch, unpublished on crates.io at this writing; the in-repo layers
-   stay as defense-in-depth once it publishes. The `documents_markdown`
+   stay as defense-in-depth once it publishes. One residual remains
+   inherent to linear pre-scans: a document crafted with malformed stream
+   boundaries (such as `>>` glued to `endstream`) can hide nested
+   structure from the pre-scan walks, where the 256 MiB stack headroom
+   mitigates rather than mathematically eliminates stack exhaustion.
+   Deployments parsing untrusted PDFs should isolate PDF parsing in a
+   dedicated worker process or sandbox alongside these seam protections.
+   The `documents_markdown`
    fuzz target is built, committed, and type-checked on every PR as the
    repro/differential harness (its PDF conversions are checked against
    `pdf_impl::page_markdown`'s per-page join and `pdf_impl::extract`'s

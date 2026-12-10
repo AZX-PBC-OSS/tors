@@ -1800,20 +1800,21 @@ fn looks_like_csv(bytes: &[u8]) -> bool {
 /// four record layouts, not an archive API):
 ///
 /// 1. the **declared pass** sums every entry's declared uncompressed size
-///    and refuses past the ceiling without inflating a byte: the honest
-///    multi-part bomb (600 MiB declared across two 300 MiB parts, each
-///    far under office_oxide's 512 MiB per-part cap, so that cap cannot
-///    fire) dies here sub-ms at ~40 MiB RSS;
-/// 2. the **actual pass** does not trust those sizes (they are
-///    attacker-controlled and office_oxide validates none of them:
-///    measured, parts declaring 1,000 bytes inflate to 300 MiB each and
-///    convert identically): it re-inflates every part itself, each under
-///    a hard `take(ceiling + 1)`, counts the bytes through a 64 KiB
-///    scratch (nothing is ever materialized at part size), and refuses
-///    when the running sum passes the ceiling. office_oxide reads a
-///    subset of the entries audited here, under its own per-part cap, so
-///    a container this audit passes cannot hand it more than the ceiling
-///    of inflated bytes in total.
+///    and refuses past the ceiling without inflating a byte: an honest
+///    multi-part container over the seam's 512 MiB ceiling (e.g. 600 MiB
+///    declared across two 300 MiB parts, under office_oxide 0.1.17's own
+///    512 MiB per-part cap and 2 GiB package-wide account) is refused
+///    here sub-ms before parsing;
+/// 2. the **actual pass** does not trust those declared sizes (they are
+///    attacker-controlled; while office_oxide 0.1.17 enforces per-part
+///    and inflate-ratio caps plus a 2 GiB package-wide account, tors
+///    independently enforces its stricter 512 MiB total ceiling before
+///    parsing): it re-inflates every part itself, each under a hard
+///    `take(ceiling + 1)`, counts the bytes through a 64 KiB scratch
+///    (nothing is ever materialized at part size), and refuses when the
+///    running sum passes the ceiling. office_oxide reads a subset of the
+///    entries audited here, so a container this audit passes cannot hand
+///    it more than the ceiling of inflated bytes in total.
 ///
 /// The audit reads the exact spans the reader will: data located through
 /// each entry's LOCAL header (whose name/extra lengths can differ from
@@ -1858,9 +1859,8 @@ fn audit_oxide_container(bytes: &[u8]) -> Result<(), DocumentError> {
         if declared_total > OXIDE_MAX_TOTAL_DECOMPRESSED {
             return Err(Convert(format!(
                 "office_oxide: decompression limit exceeded: part '{}' declares {} uncompressed \
-                 bytes ({} across all parts), over this lane's {}-byte ceiling across all parts \
-                 of one container (office_oxide's own cap bounds each part separately and cannot \
-                 see the sum)",
+                 bytes ({} across all parts), over this lane's {}-byte total ceiling across all \
+                 parts of one container (stricter than office_oxide's 2 GiB package-wide account)",
                 String::from_utf8_lossy(part.name),
                 part.uncompressed_size,
                 declared_total,
@@ -8363,11 +8363,11 @@ mod tests {
 
     #[test]
     fn html_title_selects_title_elements_inside_a_select() {
-        // html5ever 0.40 does not implement the spec's "in select"
-        // insertion mode (no `InSelect` in its insertion-mode set), so a
-        // `<title>` token inside a select becomes an element like any
-        // other, and being the first HTML title in the document tree, IT
-        // is the title (the known limitation `docs/documents.md` records).
+        // `TitleScanState` is a streaming zero-DOM tokenizer sink and
+        // tracks no "in select" insertion mode, so a `<title>` start tag
+        // inside a `<select>` is captured whenever `!in_template` and no
+        // title has been captured yet (the known limitation documented in
+        // `docs/documents.md` and `docs/api.md`).
         assert_eq!(
             title_of("<select><title>fake</title></select><title>Real</title>"),
             Some("fake".to_string())
@@ -8390,9 +8390,9 @@ mod tests {
             let page = format!("<select><{dropped}></select><title>Real</title>");
             assert_eq!(title_of(&page), None, "dropped: {dropped}");
         }
-        // A script keeps its own raw text, so the title after it is an
-        // ordinary element again; a title inside a template is that
-        // template's inert content, and the title after it wins.
+        // A script keeps its own raw text, so the `<title>` token after it
+        // is captured normally; a `<title>` inside a `<template>` is
+        // ignored by the template-depth check, so the title after it wins.
         assert_eq!(
             title_of("<select><script>x</script><title>fake</title></select><title>Real</title>"),
             Some("fake".to_string())
@@ -12407,11 +12407,11 @@ mod tests {
 
     #[test]
     fn oxide_audit_refuses_a_multi_part_bomb_on_declared_sizes() {
-        // Two parts declaring 300 MiB each: every one far under
-        // office_oxide's 512 MiB per-part cap (that cap cannot fire), so
-        // only the total across parts catches the bomb. The declared pass
-        // refuses without inflating a byte, naming the part that breaches,
-        // the sum, and the ceiling's own number.
+        // Two parts declaring 300 MiB each: both are under office_oxide
+        // 0.1.17's 512 MiB per-part cap and 2 GiB package-wide account, so
+        // tors's stricter 512 MiB total ceiling catches the container. The
+        // declared pass refuses without inflating a byte, naming the part
+        // that breaches, the sum, and the ceiling's own number.
         let tiny = b"<w:document/>";
         let container = zip_container(&[
             ("word/document.xml", 0, tiny, Some(300 * 1024 * 1024)),

@@ -3738,9 +3738,8 @@ at most 4,096 total keys across `keys` and `exact_keys`
 (`MAX_KEY_MATCHER_KEYS`) and at most 65,536 UTF-8 bytes across `keys`,
 `exact_keys`, and `separators` (`MAX_KEY_MATCHER_BYTES`) — raising
 `ValueError` when either budget is exceeded. Every `ValueError` raised by
-`CompiledKeyMatcher` carries a `.kind` attribute (`"refused"`, from the
-`"refused"` / `"input_limit_exceeded"` / `"span_limit_exceeded"` /
-`"char_limit_exceeded"` taxonomy shared with `CompiledRedactor`).
+`CompiledKeyMatcher` carries a `.kind` attribute set to `"refused"` (the
+configuration/validation kind in the taxonomy shared with `CompiledRedactor`).
 
 `matching_key(key)` returns the matched entry **in its original
 registration spelling** (`"api_key"` comes back as `"api_key"`, not the
@@ -4403,7 +4402,8 @@ def repair_json_diagnostics(
 ```
 
 The `(value, diagnostics)` spelling: `tors.repair_json_loads`'s exact
-result paired with one `RepairAction` record per repair action taken. Upstream narrates
+result paired with one `RepairAction` record (the `TypedDict` re-exported as
+`tors.RepairAction`) per repair action taken. Upstream narrates
 these actions to its `logging` facility; tors does not port that text log:
 this function is the replacement, the same narration as data. Each record
 carries `action` (from the closed vocabulary below), `path` (json_repair's
@@ -10504,10 +10504,10 @@ whitespace collapsed; `max_chars=` then
 truncates at that many code points (a positive `int`, validated before
 anything is read). Scanning runs in strictly O(n) time regardless of nesting
 depth (no DOM tree is built, and no start tag scans an open-element stack).
-One known parser limitation:
-html5ever 0.40 implements no "in select" insertion
-mode, so a `<title>` token inside a `<select>` becomes the document's
-title where a browser drops it.
+One known limitation: the streaming zero-DOM tokenizer sink
+(`TitleScanState`) tracks no "in select" insertion mode, so a `<title>`
+token inside a `<select>` becomes the document's title where a browser
+drops it.
 
 `max_bytes=` is the input budget, checked before the read (`path=`) or
 copy (`data=`) and before encoding detection. Like every input budget on this surface it bounds the
