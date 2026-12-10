@@ -5575,11 +5575,22 @@ fn compare_spellings(left: &str, right: &str, case_matching: CaseMatching) -> Or
             .map(|byte| byte.to_ascii_lowercase())
             .cmp(right.bytes().map(|byte| byte.to_ascii_lowercase())),
         // UTF-8 byte order equals Unicode scalar order, so comparing folded
-        // scalars is a total order consistent with the byte ordering.
-        CaseMatching::UnicodeInsensitive => left
-            .chars()
-            .map(casefold_table::fold_char)
-            .cmp(right.chars().map(casefold_table::fold_char)),
+        // scalars is a total order consistent with the byte ordering. An ASCII
+        // pair is folded and compared as bytes: folding an ASCII scalar is its
+        // ASCII lowercase, and both sides being ASCII makes that the identical
+        // order without decoding a single scalar. Metadata keys are ASCII far
+        // more often than not, and this comparison runs per candidate hit.
+        CaseMatching::UnicodeInsensitive => {
+            if left.is_ascii() && right.is_ascii() {
+                return left
+                    .bytes()
+                    .map(|byte| byte.to_ascii_lowercase())
+                    .cmp(right.bytes().map(|byte| byte.to_ascii_lowercase()));
+            }
+            left.chars()
+                .map(casefold_table::fold_char)
+                .cmp(right.chars().map(casefold_table::fold_char))
+        }
     }
 }
 
@@ -10847,20 +10858,6 @@ mod tests {
                 .expect("separator_equivalence must be a bool");
         }
         options
-    }
-
-    #[cfg(feature = "full")]
-    #[test]
-    fn parity_options_reads_the_portable_case_fold_name() {
-        // The shared matrix gains its `case_fold` cases with the cross-surface
-        // suites; the adapter must read the portable spelling now, because a
-        // silently ignored field would leave every such case at the default.
-        let unicode = parity_options(&serde_json::json!({"case_fold": "unicode"}));
-        assert_eq!(unicode.case_fold, KeyCaseFold::Unicode);
-        let ascii = parity_options(&serde_json::json!({"case_fold": "ascii"}));
-        assert_eq!(ascii.case_fold, KeyCaseFold::Ascii);
-        let absent = parity_options(&serde_json::json!({}));
-        assert_eq!(absent.case_fold, KeyCaseFold::Ascii);
     }
 
     #[cfg(feature = "full")]

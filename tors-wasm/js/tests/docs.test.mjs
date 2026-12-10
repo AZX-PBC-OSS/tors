@@ -174,6 +174,38 @@ test("docs key-matcher segmentation examples match runtime behavior", () => {
   }
 });
 
+test("docs key-matcher case-fold examples match runtime behavior", () => {
+  // The README and `docs/wasm.md` fold examples, through the built package.
+  withHandle(CompiledKeyMatcher.fromKeys(["passwd", "api_key"], { caseFold: "unicode" }), (folded) => {
+    assert.equal(folded.matchingKey("x.paſswd"), "passwd");
+    assert.equal(folded.matchingKey("api_Key"), "api_key");
+    assert.equal(folded.matchingKey("paſſſwd"), undefined);
+    // The same option through the portable document Python stores.
+    withHandle(
+      CompiledKeyMatcher.fromJson(JSON.stringify({ keys: ["passwd"], case_fold: "unicode" })),
+      (ported) => {
+        assert.equal(ported.matchingKey("paſswd"), "passwd");
+      },
+    );
+  });
+
+  // The documented fail-closed error classes for the option.
+  refused("invalid_rule", () =>
+    CompiledKeyMatcher.fromJson(JSON.stringify({ keys: ["a"], case_fold: "full" })),
+  );
+  refused("invalid_spec", () =>
+    CompiledKeyMatcher.fromJson(JSON.stringify({ keys: ["a"], case_fold: null })),
+  );
+  refused("invalid_spec", () =>
+    CompiledKeyMatcher.fromJson(
+      JSON.stringify({ keys: ["a"], case_insensitive: false, case_fold: "unicode" }),
+    ),
+  );
+  refused("invalid_spec", () =>
+    CompiledKeyMatcher.fromKeys(["a"], { caseInsensitive: false, caseFold: "unicode" }),
+  );
+});
+
 test("docs lone-surrogate examples match runtime behavior", () => {
   assert.equal(hasVisibleInk("\ud800"), false);
   assert.equal(hasVisibleInk("\ufffd"), true);

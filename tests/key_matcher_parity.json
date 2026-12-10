@@ -184,9 +184,424 @@
         { "key": "my-token-here", "match": "token" },
         { "key": "xapikey", "match": null }
       ]
+    },
+    {
+      "name": "unicode-fold-latin-equivalents",
+      "spec": {
+        "keys": ["passwd", "api_key", "admin"],
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "x.pa\u017fswd", "match": "passwd" },
+        { "key": "PA\u017fSWD", "match": "passwd" },
+        { "key": "api_\u212aey", "match": "api_key" },
+        { "key": "x.API_\u212aEY", "match": "api_key" },
+        { "key": "adm\u0130n", "match": "admin" },
+        { "key": "adm\u0131n", "match": "admin" },
+        { "key": "ADM\u0130N", "match": "admin" },
+        { "key": "pa\u017f\u017f\u017fwd", "match": null }
+      ]
+    },
+    {
+      "name": "unicode-fold-non-latin-scripts",
+      "spec": {
+        "keys": ["\u043f\u0430\u0440\u043e\u043b\u044c", "\u03ba\u03c9\u03b4\u03b9\u03ba\u03bf\u03c2", "caf\u00e9", "\u13a0", "\ud801\udc28", "\ud83a\udd22"],
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "secret.\u041f\u0410\u0420\u041e\u041b\u042c", "match": "\u043f\u0430\u0440\u043e\u043b\u044c" },
+        { "key": "\u039a\u03a9\u0394\u0399\u039a\u039f\u03a3", "match": "\u03ba\u03c9\u03b4\u03b9\u03ba\u03bf\u03c2" },
+        { "key": "\u03ba\u03c9\u03b4\u03b9\u03ba\u03bf\u03c3", "match": "\u03ba\u03c9\u03b4\u03b9\u03ba\u03bf\u03c2" },
+        { "key": "x.CAF\u00c9", "match": "caf\u00e9" },
+        { "key": "\uab70", "match": "\u13a0" },
+        { "key": "x.\ud801\udc00", "match": "\ud801\udc28" },
+        { "key": "x.\ud83a\udd00", "match": "\ud83a\udd22" },
+        { "key": "\u03ba\u03c9\u03b4\u03b9\u03ba\u03bf\u03c2", "match": "\u03ba\u03c9\u03b4\u03b9\u03ba\u03bf\u03c2" },
+        { "key": "secret.\u03a0\u0391\u03a1\u039f\u039b\u0397", "match": null }
+      ]
+    },
+    {
+      "name": "unicode-fold-exact-keys-stay-whole-key",
+      "spec": {
+        "keys": ["other"],
+        "exact_keys": ["\u017fecret", "adm\u0130n"],
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "SECRET", "match": "\u017fecret" },
+        { "key": "ADMIN", "match": "adm\u0130n" },
+        { "key": "x.s\u017fecret", "match": null },
+        { "key": "other", "match": "other" }
+      ]
+    },
+    {
+      "name": "unicode-fold-exact-mode",
+      "spec": {
+        "keys": ["token"],
+        "match_mode": "exact",
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "TOKEN", "match": "token" },
+        { "key": "to\u212aen", "match": "token" },
+        { "key": "x.token", "match": null }
+      ]
+    },
+    {
+      "name": "unicode-fold-substring-mode",
+      "spec": {
+        "keys": ["passwd"],
+        "match_mode": "substring",
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "xpa\u017fswd.y", "match": "passwd" },
+        { "key": "PASSWD", "match": "passwd" },
+        { "key": "pa\u017f\u017f\u017fwd", "match": null }
+      ]
+    },
+    {
+      "name": "unicode-fold-growing-spans",
+      "spec": {
+        "keys": ["a\u2c65b", "a\u2c66b", "key"],
+        "match_mode": "substring",
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "a\u023ab", "match": "a\u2c65b" },
+        { "key": "xa\u023ab", "match": "a\u2c65b" },
+        { "key": "a\u023eb", "match": "a\u2c66b" },
+        { "key": "x\u023akey", "match": "key" },
+        { "key": "key\u023a", "match": "key" }
+      ]
+    },
+    {
+      "name": "unicode-fold-ranking-longest-cover-across-growth",
+      "spec": {
+        "keys": ["\u023ab", "\u023abcd"],
+        "match_mode": "substring",
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "\u023abcd", "match": "\u023abcd" },
+        { "key": "x\u023ab", "match": "\u023ab" }
+      ]
+    },
+    {
+      "name": "unicode-fold-ranking-earliest-raw-start-across-shrink",
+      "spec": {
+        "keys": ["key", "a\u212aey"],
+        "match_mode": "substring",
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "a\u212aey", "match": "a\u212aey" },
+        { "key": "x\u212aey", "match": "key" }
+      ]
+    },
+    {
+      "name": "unicode-fold-ranking-earliest-start-precedes-cover",
+      "spec": {
+        "keys": ["a", "\u212aey"],
+        "match_mode": "substring",
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "a\u212aey", "match": "a" }
+      ]
+    },
+    {
+      "name": "unicode-fold-ranking-longest-cover-precedes-pattern-length",
+      "spec": {
+        "keys": ["a\u212a", "akb"],
+        "match_mode": "substring",
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "akb", "match": "akb" }
+      ]
+    },
+    {
+      "name": "unicode-fold-shrinking-spans",
+      "spec": {
+        "keys": ["key", "apikey", "passwd", "\u03c9"],
+        "match_mode": "substring",
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "\u212aey", "match": "key" },
+        { "key": "api\u212aey", "match": "apikey" },
+        { "key": "pa\u017fswd!", "match": "passwd" },
+        { "key": "key\u212a", "match": "key" },
+        { "key": "key\u03a9", "match": "key" },
+        { "key": "\u03a9", "match": "\u03c9" }
+      ]
+    },
+    {
+      "name": "unicode-fold-ascii-literal-tie-break",
+      "spec": {
+        "keys": ["passwd_key", "passwd-key"],
+        "separator_equivalence": true,
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "x.passwd-key", "match": "passwd-key" },
+        { "key": "x.passwd_key", "match": "passwd_key" },
+        { "key": "x.PASSWD_KEY", "match": "passwd_key" },
+        { "key": "x.passwd.key", "match": "passwd_key" }
+      ]
+    },
+    {
+      "name": "unicode-fold-exact-literal-tie-break",
+      "spec": {
+        "keys": ["passwd_key", "pa\u017fswd-key"],
+        "separator_equivalence": true,
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "x.PA\u017fSWD-KEY", "match": "pa\u017fswd-key" },
+        { "key": "x.passwd_key", "match": "passwd_key" }
+      ]
+    },
+    {
+      "name": "unicode-fold-first-separator-equivalence-long-s",
+      "spec": {
+        "keys": ["a\u017fb"],
+        "separators": "s",
+        "separator_equivalence": true,
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "asb", "match": "a\u017fb" },
+        { "key": "aSb", "match": "a\u017fb" },
+        { "key": "a\u017fb", "match": "a\u017fb" },
+        { "key": "axb", "match": null }
+      ]
+    },
+    {
+      "name": "unicode-fold-first-separator-equivalence-kelvin",
+      "spec": {
+        "keys": ["a_b"],
+        "separators": "k_",
+        "separator_equivalence": true,
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "a\u212ab", "match": "a_b" },
+        { "key": "akb", "match": "a_b" },
+        { "key": "aKb", "match": "a_b" },
+        { "key": "a_b", "match": "a_b" }
+      ]
+    },
+    {
+      "name": "unicode-folded-separator-letter-stays-a-boundary",
+      "spec": {
+        "keys": ["b"],
+        "separators": "k_",
+        "separator_equivalence": false,
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "a\u212ab", "match": "b" },
+        { "key": "akb", "match": "b" },
+        { "key": "aKb", "match": "b" }
+      ]
+    },
+    {
+      "name": "unicode-default-separators-do-not-fold-kelvin",
+      "spec": {
+        "keys": ["a_b"],
+        "separator_equivalence": true,
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "a\u212ab", "match": null },
+        { "key": "aKb", "match": null },
+        { "key": "a.b", "match": "a_b" }
+      ]
+    },
+    {
+      "name": "unicode-folded-letter-matches-literal-word",
+      "spec": {
+        "keys": ["akb"],
+        "separator_equivalence": true,
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "a\u212ab", "match": "akb" },
+        { "key": "a_kb", "match": null }
+      ]
+    },
+    {
+      "name": "unicode-camel-boundaries-with-folded-scalar",
+      "spec": {
+        "keys": ["passwd"],
+        "split_camel_case": true,
+        "separator_equivalence": true,
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "xPa\u017fswdKey", "match": "passwd" },
+        { "key": "PAS\u017fWD", "match": "passwd" },
+        { "key": "xpa\u017fswdkey", "match": null }
+      ]
+    },
+    {
+      "name": "unicode-camel-second-pass-materializes-boundaries",
+      "spec": {
+        "keys": ["passwd_key"],
+        "split_camel_case": true,
+        "separator_equivalence": true,
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "xPa\u017fswdKey", "match": "passwd_key" },
+        { "key": "xpa\u017fswdkey", "match": null }
+      ]
+    },
+    {
+      "name": "unicode-camel-boundary-before-folded-scalar",
+      "spec": {
+        "keys": ["user_api"],
+        "split_camel_case": true,
+        "separator_equivalence": true,
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "userAp\u0131", "match": "user_api" },
+        { "key": "userap\u0131", "match": null }
+      ]
+    },
+    {
+      "name": "unicode-camel-boundaries-materialize-around-kelvin",
+      "spec": {
+        "keys": ["apikey"],
+        "split_camel_case": true,
+        "separator_equivalence": true,
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "xApi\u212aey", "match": "apikey" },
+        { "key": "xAp\u0131Key", "match": "apikey" }
+      ]
+    },
+    {
+      "name": "unicode-camel-boundaries-never-split-at-non-ascii",
+      "spec": {
+        "keys": ["api", "api_key", "key"],
+        "split_camel_case": true,
+        "separator_equivalence": true,
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "xApi\u212aey", "match": null },
+        { "key": "xAp\u0131Key", "match": null }
+      ]
+    },
+    {
+      "name": "unicode-simple-fold-never-expands",
+      "spec": {
+        "keys": ["ss", "fi"],
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "\u00df", "match": null },
+        { "key": "\u1e9e", "match": null },
+        { "key": "SS", "match": "ss" },
+        { "key": "\ufb01", "match": null }
+      ]
+    },
+    {
+      "name": "unicode-simple-fold-matches-the-sharp-s-case-pair",
+      "spec": {
+        "keys": ["\u00df"],
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "\u1e9e", "match": "\u00df" },
+        { "key": "\u00df", "match": "\u00df" }
+      ]
+    },
+    {
+      "name": "unicode-simple-fold-does-not-expand-inside-a-substring",
+      "spec": {
+        "keys": ["as"],
+        "match_mode": "substring",
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "pa\u00dfwd", "match": null },
+        { "key": "asdf", "match": "as" }
+      ]
+    },
+    {
+      "name": "ascii-fold-is-the-default",
+      "spec": {
+        "keys": ["passwd"]
+      },
+      "queries": [
+        { "key": "PASSWD", "match": "passwd" },
+        { "key": "pa\u017fswd", "match": null }
+      ]
+    },
+    {
+      "name": "ascii-fold-explicit",
+      "spec": {
+        "keys": ["passwd"],
+        "case_insensitive": true,
+        "case_fold": "ascii"
+      },
+      "queries": [
+        { "key": "PASSWD", "match": "passwd" },
+        { "key": "x.pa\u017fswd", "match": null }
+      ]
+    },
+    {
+      "name": "sensitive-matching-accepts-an-explicit-ascii-fold",
+      "spec": {
+        "keys": ["Token"],
+        "match_mode": "exact",
+        "case_insensitive": false,
+        "case_fold": "ascii"
+      },
+      "queries": [
+        { "key": "Token", "match": "Token" },
+        { "key": "token", "match": null },
+        { "key": "TOKEN", "match": null }
+      ]
+    },
+    {
+      "name": "unicode-fold-ucd-17-pair",
+      "spec": {
+        "keys": ["\ud81b\udebb"],
+        "match_mode": "exact",
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "\ud81b\udea0", "match": "\ud81b\udebb" }
+      ]
+    },
+    {
+      "name": "unicode-fold-ucd-18-pair-not-yet-mapped",
+      "spec": {
+        "keys": ["\ud837\udf41"],
+        "match_mode": "exact",
+        "case_fold": "unicode"
+      },
+      "queries": [
+        { "key": "\ud837\udf40", "match": null }
+      ]
     }
   ],
   "refusals": [
+    {
+      "name": "unicode-fold-without-case-insensitivity",
+      "spec": {
+        "keys": ["a"],
+        "case_insensitive": false,
+        "case_fold": "unicode"
+      }
+    },
     {
       "name": "camel-splitting-outside-segment-mode",
       "spec": {

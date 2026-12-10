@@ -22,6 +22,12 @@
 //! the Rust `RuleSpec` API, the same shape the pyo3 layer builds from the
 //! mapping schema.
 //!
+//! The key matcher is benched twice over the same key set: the default ASCII
+//! fold and `case_fold: "unicode"`. The Unicode group scans the same 4,096
+//! ASCII paths (`matching_key_ascii_4k`), so it compares cell-for-cell with the
+//! ASCII group's `matching_key_4k`, and adds the non-ASCII and multi-KiB fold
+//! lanes.
+//!
 //! Run locally with `cargo bench --no-default-features --features full --bench
 //! redactor` (`--no-default-features` because `extension-module` does not link
 //! libpython, which a bench binary needs; `--features full` because every bench
@@ -39,8 +45,9 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use std::hint::black_box;
 use tors::fold_impl::Mode;
 use tors::redactor_impl::{
-    Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher, CompiledRedactor, KeyMatch,
-    KeyMode, QuoteMode, RedactTarget, Replace, RuleSpec, RuleSpecKind, Seg, Validator,
+    Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher, CompiledRedactor, KeyCaseFold,
+    KeyMatch, KeyMatcherOptions, KeyMode, QuoteMode, RedactTarget, Replace, RuleSpec, RuleSpecKind,
+    Seg, Validator,
 };
 
 fn spec(name: &str, stage: u8, kind: RuleSpecKind) -> RuleSpec {
@@ -392,39 +399,14 @@ fn bench_scrub_folded(c: &mut Criterion) {
 
 fn bench_key_matcher(c: &mut Criterion) {
     let matcher = CompiledKeyMatcher::compile(
-        [
-            "authorization",
-            "cookie",
-            "password",
-            "passwd",
-            "secret",
-            "token",
-            "credential",
-            "credentials",
-            "session",
-            "api.key",
-            "api-key",
-            "api_key",
-            "apikey",
-            "email",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect(),
+        key_matcher_registrations(),
         Vec::new(),
         KeyMode::Segment,
         "._-".to_owned(),
         true,
     )
     .expect("the WFA key set compiles");
-    let keys: Vec<String> = (0..4096)
-        .map(|i| match i % 4 {
-            0 => format!("http.request.header.authorization.{i}"),
-            1 => format!("gen_ai.session.id.{i}"),
-            2 => format!("user.email.{i}"),
-            _ => format!("tokenizer.version.{i}"),
-        })
-        .collect();
+    let keys = key_matcher_paths();
     let mut group = c.benchmark_group("compiled_key_matcher");
     group.throughput(Throughput::Elements(keys.len() as u64));
     group.bench_function("matching_key_4k", |bench| {
@@ -445,11 +427,110 @@ fn bench_key_matcher(c: &mut Criterion) {
     group.finish();
 }
 
+/// The same key set with `case_fold: Unicode`: a pure-ASCII key never enters
+/// the fold path, so `matching_key_ascii_4k` should track
+/// `compiled_key_matcher`'s `matching_key_4k`. A non-ASCII query pays the fold,
+/// and the fold stays linear in the query's byte length.
+fn bench_key_matcher_unicode(c: &mut Criterion) {
+    let mut options = KeyMatcherOptions::default();
+    options.case_fold = KeyCaseFold::Unicode;
+    let matcher =
+        CompiledKeyMatcher::compile_with_options(key_matcher_registrations(), Vec::new(), options)
+            .expect("the WFA key set compiles with Unicode folding");
+
+    let mut group = c.benchmark_group("compiled_key_matcher_unicode");
+    let keys = key_matcher_paths();
+    group.throughput(Throughput::Elements(keys.len() as u64));
+    group.bench_function("matching_key_ascii_4k", |bench| {
+        bench.iter(|| {
+            keys.iter()
+                .map(|key| matcher.matching_key(black_box(key)))
+                .filter(|matched| matched.is_some())
+                .count()
+        })
+    });
+
+    // Every shape of simple folding: byte-length growth (`Ⱥ`, `Ⱦ`), shrink
+    // (`ſ`, `K`, `İ`, `ı`, `ẞ`, `Ω`), an unchanged multi-byte scalar (`é`),
+    // a non-Latin script, and scalars that must not fold at all (`ﬁ`).
+    let non_ascii: [&str; 8] = [
+        "x.pa\u{17f}swd",
+        "x.api_\u{212a}ey",
+        "x.adm\u{130}n",
+        "x.adm\u{131}n",
+        "\u{23a}\u{23e}\u{1e9e}\u{fb01}",
+        "secret.\u{41f}\u{410}\u{420}\u{41e}\u{41b}\u{42c}",
+        "\u{39a}\u{3a9}\u{394}\u{399}\u{39a}\u{39f}\u{3a3}",
+        "user.email.\u{e9}",
+    ];
+    group.throughput(Throughput::Elements(non_ascii.len() as u64));
+    group.bench_function("matching_key_non_ascii", |bench| {
+        bench.iter(|| {
+            non_ascii
+                .iter()
+                .map(|key| matcher.matching_key(black_box(key)))
+                .filter(|matched| matched.is_some())
+                .count()
+        })
+    });
+
+    // A multi-KiB non-ASCII haystack: `Ⱥ` is two raw UTF-8 bytes and three
+    // folded ones, so the fold buffer outgrows the input while the match sits
+    // at the very end. Linear scaling is what keeps a long metadata key from
+    // turning the fold path quadratic.
+    for kib in [1usize, 4, 16] {
+        let text = format!("{}x.pa\u{17f}swd", "\u{23a}".repeat(kib * 512));
+        group.throughput(Throughput::Bytes(text.len() as u64));
+        group.bench_with_input(
+            BenchmarkId::new("matching_key_non_ascii_kib", text.len() / 1024),
+            &text,
+            |bench, text| bench.iter(|| matcher.matching_key(black_box(text))),
+        );
+    }
+    group.finish();
+}
+
+/// The WFA key set every key-matcher bench registers.
+fn key_matcher_registrations() -> Vec<String> {
+    [
+        "authorization",
+        "cookie",
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "credential",
+        "credentials",
+        "session",
+        "api.key",
+        "api-key",
+        "api_key",
+        "apikey",
+        "email",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+/// 4,096 metadata key paths: three firing and one clear shape per four.
+fn key_matcher_paths() -> Vec<String> {
+    (0..4096)
+        .map(|i| match i % 4 {
+            0 => format!("http.request.header.authorization.{i}"),
+            1 => format!("gen_ai.session.id.{i}"),
+            2 => format!("user.email.{i}"),
+            _ => format!("tokenizer.version.{i}"),
+        })
+        .collect()
+}
+
 criterion_group!(
     benches,
     bench_compile,
     bench_scrub_lanes,
     bench_scrub_folded,
-    bench_key_matcher
+    bench_key_matcher,
+    bench_key_matcher_unicode
 );
 criterion_main!(benches);

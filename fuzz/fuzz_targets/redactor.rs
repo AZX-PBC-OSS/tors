@@ -35,13 +35,16 @@
 //!   rebuilds `scrub_folded`'s output.
 //! * `CompiledKeyMatcher` is driven from fuzzed option combinations
 //!   (`compile_with_options`: arbitrary keys/exact keys/separators/mode/
-//!   `case_insensitive`, both segmentation flags, and query strings including
-//!   over-128-byte and non-ASCII inputs). Every compiled matcher is panic-free,
-//!   every refusal carries a message, with both segmentation flags off the
-//!   `compile` wrapper agrees with `compile_with_options`, any returned key is
-//!   one of the registered spellings, every registered entry in `keys` and
-//!   `exact_keys` matches itself, and every entry in `exact_keys` resolves
-//!   specifically to a spelling in `exact_keys` (exact-key precedence).
+//!   `case_insensitive`, both `case_fold` alphabets, both segmentation flags,
+//!   and query strings including over-128-byte and non-ASCII inputs). Every
+//!   compiled matcher is panic-free, every refusal carries a message, a
+//!   `case_fold: Unicode` compile without `case_insensitive` is always refused
+//!   for that reason, with both segmentation flags off and the default ASCII
+//!   fold the `compile` wrapper agrees with `compile_with_options`, any
+//!   returned key is one of the registered spellings, every registered entry
+//!   in `keys` and `exact_keys` matches itself, and every entry in `exact_keys`
+//!   resolves specifically to a spelling in `exact_keys` (exact-key
+//!   precedence).
 //!
 //! Fixed cells run each iteration as well: the **non-retriggering idempotence**
 //! lane, the checked `max_spans` budget (the exact count succeeds, one below it
@@ -64,9 +67,9 @@ use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use tors::redactor_impl::{
     Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher, CompiledRedactor,
-    CompiledRedactorOptions, KeyMatch, KeyMatcherOptions, KeyMode, LimitPolicy, QuoteMode,
-    RedactTarget, RedactorError, RedactorErrorKind, Replace, RuleSpec, RuleSpecKind, Seg,
-    Validator,
+    CompiledRedactorOptions, KeyCaseFold, KeyMatch, KeyMatcherOptions, KeyMode, LimitPolicy,
+    QuoteMode, RedactTarget, RedactorError, RedactorErrorKind, Replace, RuleSpec, RuleSpecKind,
+    Seg, Validator,
 };
 
 // --- spec generation -------------------------------------------------------
@@ -845,9 +848,16 @@ fn check_idempotence() {
 
 /// `CompiledKeyMatcher` under fuzzed option combinations: every registered key
 /// matches itself, `exact_keys` take precedence over `keys`, any returned key
-/// is a registered spelling, and with both segmentation flags off `compile`
-/// agrees with `compile_with_options`.
+/// is a registered spelling, and with both segmentation flags off (and the
+/// default ASCII fold) `compile` agrees with `compile_with_options`. Both
+/// `case_fold` alphabets ride the options; `case_fold: Unicode` with
+/// `case_insensitive: false` is the one combination the engine refuses.
 fn check_key_matcher(case: &KeyMatcherCase) {
+    let case_fold = if case.unicode_case_fold {
+        KeyCaseFold::Unicode
+    } else {
+        KeyCaseFold::Ascii
+    };
     let base = seed(&case.key_seed, "password").to_owned();
     // A registered spelling for every segmentation the flags can open up: a
     // plain entry, a > 128-byte two-segment entry (the heap scratch path), a
@@ -879,15 +889,19 @@ fn check_key_matcher(case: &KeyMatcherCase) {
     options.mode = mode;
     options.separators = separators.clone();
     options.case_insensitive = case.case_insensitive;
+    options.case_fold = case_fold;
     options.split_camel_case = case.split_camel_case;
     options.separator_equivalence = case.separator_equivalence;
 
     // The queries cover the shapes each feature claims to handle: the
     // registered spellings themselves (including exact_keys), case-swapped and
     // separator-swapped variants, camelCase framings, doubled separators, a
-    // > 128-byte query, and a non-ASCII one. Panic-freedom is the target's base
+    // > 128-byte query, and non-ASCII ones — representative scalars simple
+    // folding moves (`ſ`, `K`, `İ`, `ı`, `Ⱥ`, `Ⱦ`, `ß`, `ẞ`) or leaves alone (`ﬁ`),
+    // alone and mixed into one key. Panic-freedom is the target's base
     // contract: any panic below fails the run.
     let capitalized = capitalize_first(&base);
+    let foldable = "\u{17f}\u{212a}\u{130}\u{131}\u{23a}\u{23e}\u{df}\u{1e9e}\u{fb01}";
     let mut queries = vec![
         case.query_seed.clone(),
         String::new(),
@@ -902,7 +916,11 @@ fn check_key_matcher(case: &KeyMatcherCase) {
         format!("{base}__{base}"),
         format!("{}\u{e9}", base),
         format!("{base}_{}", "y".repeat(160)),
+        foldable.to_owned(),
+        format!("{base}.{foldable}"),
+        format!("\u{23a}{base}\u{212a}"),
     ];
+    queries.extend(foldable.chars().map(|fold| format!("{base}{fold}")));
     if let Some(exact) = exact_keys.first() {
         queries.push(exact.clone());
         queries.push(exact.to_ascii_uppercase());
@@ -929,7 +947,9 @@ fn check_key_matcher(case: &KeyMatcherCase) {
     // With both segmentations off, `compile` is the same constructor spelled
     // through its wrapper: identical matches, and identical accept/refuse
     // outcomes even when no matcher is available for the query assertions.
-    if !case.split_camel_case && !case.separator_equivalence {
+    // `compile` pins the ASCII fold, so the fuzzed `case_fold: Unicode` lane
+    // is outside its contract by design.
+    if !case.split_camel_case && !case.separator_equivalence && case_fold == KeyCaseFold::Ascii {
         let plain = CompiledKeyMatcher::compile(
             keys.clone(),
             exact_keys.clone(),
@@ -962,9 +982,21 @@ fn check_key_matcher(case: &KeyMatcherCase) {
                 !err.message().is_empty(),
                 "a key matcher compile refusal carried an empty message"
             );
+            // The one refusal the option combination itself implies.
+            if case_fold == KeyCaseFold::Unicode && !case.case_insensitive {
+                assert!(
+                    err.message().contains("case_insensitive"),
+                    "a Unicode fold without case insensitivity was refused for another reason: {}",
+                    err.message()
+                );
+            }
             return;
         }
     };
+    assert!(
+        !(case_fold == KeyCaseFold::Unicode && !case.case_insensitive),
+        "case_fold: Unicode without case insensitivity must be refused"
+    );
     for registered in keys.iter().chain(exact_keys.iter()) {
         let matched = compiled.matching_key(registered);
         assert!(
@@ -1044,6 +1076,8 @@ struct KeyMatcherCase {
     /// Picks the match mode.
     mode: u8,
     case_insensitive: bool,
+    /// Whether the registered keys fold by Unicode simple case folding.
+    unicode_case_fold: bool,
     split_camel_case: bool,
     separator_equivalence: bool,
     /// Seeds the query strings.

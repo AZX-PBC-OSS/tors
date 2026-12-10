@@ -956,6 +956,53 @@ class TestCompiledKeyMatcherExamples:
                 ["api_key"], match_mode="exact", separator_equivalence=True
             )
 
+    def test_case_fold_examples(self) -> None:
+        folded = tors.CompiledKeyMatcher(
+            ["passwd", "api_key", "admin"], case_fold="unicode"
+        )
+        assert (
+            folded.matching_key("x.pa\u017fswd"),
+            folded.matching_key("api_\u212aey"),
+        ) == ("passwd", "api_key")
+        assert (
+            folded.matching_key("ADM\u0130N"),
+            folded.matching_key("adm\u0131n"),
+        ) == ("admin", "admin")
+        assert folded.matching_key("pa\u017f\u017f\u017fwd") is None
+        assert tors.CompiledKeyMatcher(["passwd"]).matching_key("pa\u017fswd") is None
+
+        sharp_s = tors.CompiledKeyMatcher(["ss", "\u00df"], case_fold="unicode")
+        assert (
+            sharp_s.matching_key("\u1e9e"),
+            sharp_s.matching_key("\u00df"),
+            sharp_s.matching_key("SS"),
+        ) == ("\u00df", "\u00df", "ss")
+
+        folded_separator = tors.CompiledKeyMatcher(
+            ["a\u017fb"], separators="s", separator_equivalence=True, case_fold="unicode"
+        )
+        assert folded_separator.matching_key("aSb") == "a\u017fb"
+
+        camel = tors.CompiledKeyMatcher(
+            ["apikey"],
+            split_camel_case=True,
+            separator_equivalence=True,
+            case_fold="unicode",
+        )
+        assert camel.matching_key("xApi\u212aey") == "apikey"
+        assert (
+            tors.CompiledKeyMatcher(
+                ["key"],
+                split_camel_case=True,
+                separator_equivalence=True,
+                case_fold="unicode",
+            ).matching_key("xApi\u212aey")
+            is None
+        )
+
+        with pytest.raises(ValueError, match='case_fold="unicode" requires case_insensitive=true'):
+            tors.CompiledKeyMatcher(["a"], case_insensitive=False, case_fold="unicode")
+
 
 class TestRedactorBuilderExamples:
     """docs/api.md's Rule/Seg/Replace section, pinned literal by literal."""
