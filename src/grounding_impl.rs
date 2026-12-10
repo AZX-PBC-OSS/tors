@@ -227,6 +227,9 @@
 //! pinned in `tests/test_grounding.py` and, under raw adversarial bytes,
 //! `fuzz_targets/grounding.rs`.
 
+use std::cell::OnceCell;
+use std::collections::HashSet;
+
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -327,6 +330,8 @@ fn fold(segment: &str) -> String {
 /// punctuation (U+30FB, U+3099) stays token-free too. At most
 /// [`MAX_TEXT_TOKENS`] tokens are emitted — the scan just stops there.
 fn tokens(text: &str) -> Vec<Token> {
+    #[cfg(test)]
+    prep_seam::bump_tokenizations();
     let mut out: Vec<Token> = Vec::new();
     let mut cp = 0usize; // running codepoint offset across the whole text
     for (byte_start, segment) in text.split_word_bound_indices() {
@@ -604,7 +609,7 @@ struct Candidate {
 /// overlapping or after `cp`); `toks` is sorted by position, so binary
 /// search is sound. OVERLAP semantics: a token straddling `cp` from the
 /// left is included (the wholly-contained bound is `partition_point`
-/// inline, see `highlight`'s sentence expansion).
+/// inline, see `PreparedText::candidates_into`'s sentence expansion).
 fn token_at_or_after(toks: &[Token], cp: usize) -> usize {
     let mut lo = 0usize;
     let mut hi = toks.len();
@@ -651,6 +656,8 @@ fn token_strictly_after(toks: &[Token], cp: usize) -> usize {
 /// re-deriving a second segmentation that could drift from
 /// `sentence_bounds`' (the family-wide one-segmentation discipline).
 pub(crate) fn sentence_spans(text: &str) -> Vec<(usize, usize, usize, usize)> {
+    #[cfg(test)]
+    prep_seam::bump_segmentations();
     let mut sentences: Vec<(usize, usize, usize, usize)> = Vec::new();
     let mut cp = 0usize;
     for (byte_start, segment) in text.split_sentence_bound_indices() {
@@ -665,6 +672,248 @@ pub(crate) fn sentence_spans(text: &str) -> Vec<(usize, usize, usize, usize)> {
     sentences
 }
 
+/// The query's normalized terms in order, capped at [`MAX_QUERY_TOKENS`]: the
+/// one spelling of "tokenize a query" every alignment shares.
+fn query_terms(query: &str) -> Vec<String> {
+    tokens(query)
+        .into_iter()
+        .map(|t| t.norm)
+        .take(MAX_QUERY_TOKENS)
+        .collect()
+}
+
+/// A query prepared for alignment: its normalized terms in order (the
+/// ROUGE-W DP's row stream) and a set of those same terms (the anchor walk's
+/// O(1) membership test). Both borrow the caller's term vector ([`query_terms`]),
+/// so the set costs one index rather than a second copy of the terms. `highlight`
+/// builds one per call; [`grounding_report_core`] builds one per claim sentence
+/// and reuses it against every source.
+struct QueryTerms<'q> {
+    terms: &'q [String],
+    anchors: HashSet<&'q str>,
+}
+
+impl<'q> QueryTerms<'q> {
+    fn new(terms: &'q [String]) -> Self {
+        Self {
+            terms,
+            anchors: terms.iter().map(String::as_str).collect(),
+        }
+    }
+
+    /// No terms means nothing can anchor: every text scores 0.
+    fn is_empty(&self) -> bool {
+        self.terms.is_empty()
+    }
+
+    fn contains(&self, norm: &str) -> bool {
+        self.anchors.contains(norm)
+    }
+}
+
+/// One maximal run of consecutive matched text tokens: the token range
+/// `[s, e)` and how many matched tokens it holds (the density pre-rank's
+/// key).
+#[derive(Clone, Copy)]
+struct Run {
+    s: usize,
+    e: usize,
+    matched: usize,
+}
+
+/// The reusable state of one candidate-building pass over a text: the anchor
+/// runs found there, their density order, and the candidate spans they expand
+/// to. Owned by the caller and cleared per (query, text) alignment, so a
+/// grounding report's many (claim, source) pairs reuse their allocations.
+#[derive(Default)]
+struct CandidateScratch {
+    runs: Vec<Run>,
+    /// Indices into `runs`, ranked by (matched desc, position asc) and
+    /// truncated to [`MAX_CANDIDATES`].
+    ranked: Vec<usize>,
+    candidates: Vec<Candidate>,
+}
+
+/// A text prepared for alignment: its tokens, built once, and its UAX #29
+/// sentence segmentation, built on first use. `highlight` prepares the one
+/// text it scores; [`grounding_report_core`] prepares each source once and
+/// reuses it across every claim sentence, so a source is tokenized (and, if
+/// some claim anchors in it, segmented) once per report rather than once per
+/// (claim, source) pair.
+struct PreparedText<'a> {
+    text: &'a str,
+    toks: Vec<Token>,
+    sentences: OnceCell<Vec<(usize, usize, usize, usize)>>,
+}
+
+impl<'a> PreparedText<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            toks: tokens(text),
+            sentences: OnceCell::new(),
+        }
+    }
+
+    /// The tokens' matching forms in position order: the scorer's view. One
+    /// `Vec<&str>` per prepared text, not one per scored candidate.
+    fn norms(&self) -> Vec<&str> {
+        self.toks.iter().map(|t| t.norm.as_str()).collect()
+    }
+
+    /// The sentence segmentation, computed on first use: a text no query
+    /// anchors in never pays for it.
+    fn sentences(&self) -> &[(usize, usize, usize, usize)] {
+        self.sentences.get_or_init(|| sentence_spans(self.text))
+    }
+
+    /// Fill `out` with the candidate spans this text offers `q` (the module
+    /// docs' steps 3 and 4): maximal runs of matched tokens merged while the
+    /// merged span fits `max_chars`, density-ranked and capped at
+    /// [`MAX_CANDIDATES`], each expanded to the sentence enclosing it when a
+    /// single sentence does and fits the budget. `out.candidates` is left
+    /// empty when the query shares no token with the text.
+    fn candidates_into(&self, q: &QueryTerms<'_>, max_chars: usize, out: &mut CandidateScratch) {
+        out.runs.clear();
+        out.ranked.clear();
+        out.candidates.clear();
+        let toks = &self.toks;
+        // --- anchor runs: maximal runs of consecutive matched tokens, merged
+        // while the merged character span still fits max_chars.
+        let mut i = 0usize;
+        while i < toks.len() {
+            if !q.contains(&toks[i].norm) {
+                i += 1;
+                continue;
+            }
+            let (s, mut e, mut matched) = (i, i + 1, 1usize);
+            // Extend the run over consecutive matches while the span fits.
+            while e < toks.len()
+                && q.contains(&toks[e].norm)
+                && toks[e].end - toks[s].start <= max_chars
+            {
+                e += 1;
+                matched += 1;
+            }
+            out.runs.push(Run { s, e, matched });
+            i = e;
+        }
+        if out.runs.is_empty() {
+            return;
+        }
+        // --- density pre-rank: the top MAX_CANDIDATES runs by (matched desc,
+        // position asc) reach the DP; the rest are discarded (the documented
+        // adversarial-density cap).
+        out.ranked.extend(0..out.runs.len());
+        out.ranked.sort_by(|&a, &b| {
+            out.runs[b]
+                .matched
+                .cmp(&out.runs[a].matched)
+                .then(out.runs[a].s.cmp(&out.runs[b].s))
+        });
+        out.ranked.truncate(MAX_CANDIDATES);
+        // --- candidate expansion: sentence bounds (UAX #29, the citation unit
+        // the ALCE snippet baselines use) when a SINGLE sentence encloses the
+        // whole run and fits the budget, scoring only the tokens wholly
+        // contained in it; otherwise the run's own token span stands.
+        // Sentences keep their own byte spans (taken from `sentence_spans`
+        // rather than `sentence_bounds`, whose char-only tuples cannot slice
+        // the text) so an expanded snippet can present the sentence's
+        // punctuation in its returned text: the offsets are sentence bounds,
+        // not token bounds, by design.
+        for &r in &out.ranked {
+            let Run { s, e, .. } = out.runs[r];
+            let (mut cs, mut ce) = (s, e);
+            let mut presented = (
+                toks[s].start,
+                toks[e - 1].end,
+                toks[s].byte_start,
+                toks[e - 1].byte_end,
+            );
+            // The sentence enclosing the WHOLE run: a UAX #29 sentence may
+            // split a UAX #29 word (SB7 fires inside a WB6/WB7 word — one
+            // token spans two sentences), and a run may itself cross a
+            // sentence break. Expanding to a sentence that merely contains the
+            // run's start would SHRINK the candidate and truncate a matched
+            // word mid-token.
+            if let Some((ss, se, bs, be)) =
+                enclosing_sentence(self.sentences(), (toks[s].start, toks[e - 1].end))
+                && se - ss <= max_chars
+            {
+                // Tokens wholly inside the sentence: a token straddling an
+                // edge extends outside the presented span and must not be
+                // scored with it (both bounds are partition points over the
+                // sorted, disjoint token slice — the same wholly-contained
+                // pattern `chunk_quality_impl` uses for chunk-contains-sentence
+                // lookup). Enclosure gives `s_lo <= s < e <= s_hi`, so the
+                // guard below cannot fire; it stays so `norms[cs..ce]` is
+                // panic-free without leaning on that proof.
+                let s_lo = toks.partition_point(|t| t.start < ss);
+                let s_hi = toks.partition_point(|t| t.end <= se);
+                if s_lo < s_hi {
+                    cs = s_lo;
+                    ce = s_hi;
+                    presented = (ss, se, bs, be);
+                }
+            }
+            // No max_chars clamp here: both branches above are budget-bounded
+            // by construction — the run builder merges only while the merged
+            // span fits max_chars, and the sentence expansion fires only when
+            // the sentence fits — so the candidate's token span cannot exceed
+            // the budget at this point (a one-token run can only exceed it if
+            // that token alone does, and the keep-at-least-one-token floor is
+            // the documented answer there). The sentence scorer keeps the live
+            // clamp: raw sentences have no such build-time bound.
+            out.candidates.push(Candidate {
+                tok_s: cs,
+                tok_e: ce,
+                start: presented.0,
+                end: presented.1,
+                byte_start: presented.2,
+                byte_end: presented.3,
+            });
+        }
+    }
+}
+
+/// The sentence enclosing the whole token run `(run_start, run_end)` (both
+/// CHARACTER offsets), when one exists: the `partition_point` spelling of the
+/// linear "first sentence starting at or before the run and ending at or
+/// after it" search, O(log S) instead of O(S).
+///
+/// The two agree because sentences are disjoint and in position order: if a
+/// sentence `a` starts at or before the run and ends at or after it, any
+/// later sentence `b` starting at or before the run would need
+/// `a.end <= b.start <= run_start < run_end <= a.end`, a contradiction — so
+/// `a` is the LAST sentence starting at or before the run. Exactly one
+/// sentence can enclose a run.
+fn enclosing_sentence(
+    sentences: &[(usize, usize, usize, usize)],
+    (run_start, run_end): (usize, usize),
+) -> Option<(usize, usize, usize, usize)> {
+    let idx = sentences.partition_point(|&(ss, _, _, _)| ss <= run_start);
+    let &(ss, se, bs, be) = sentences.get(idx.checked_sub(1)?)?;
+    (run_end <= se).then_some((ss, se, bs, be))
+}
+
+/// The best ROUGE-W F1 any of `candidates` reaches against `terms`:
+/// `highlight`'s returned score with the snippet selection and materialization
+/// dropped. With `max_snippets == 1` the selection's only effect on the score
+/// is taking the maximum (the overlap filter never rejects the first,
+/// highest-scoring, candidate, and an empty selection reads 0.0), so the
+/// grounding report's per-pair step needs no `Snippet`.
+fn best_candidate_score(
+    terms: &[String],
+    norms: &[&str],
+    candidates: &[Candidate],
+    scratch: &mut Scratch,
+) -> f64 {
+    candidates
+        .iter()
+        .map(|c| rouge_w_f1(terms, &norms[c.tok_s..c.tok_e], scratch))
+        .fold(0.0, f64::max)
+}
+
 /// Compute the best-matching snippets of `text` for `query` — see the
 /// module docs for the algorithm and its bounds. Never panics on any
 /// input: empty or token-free query/text, and `max_snippets == 0`, all
@@ -677,145 +926,50 @@ pub fn highlight(query: &str, text: &str, max_snippets: usize, max_chars: usize)
     if query.is_empty() || text.is_empty() || max_snippets == 0 || max_chars == 0 {
         return empty;
     }
-    let q: Vec<String> = tokens(query)
-        .into_iter()
-        .map(|t| t.norm)
-        .take(MAX_QUERY_TOKENS)
-        .collect();
-    if q.is_empty() {
+    let terms = query_terms(query);
+    if terms.is_empty() {
         return empty;
     }
-    let q_set: std::collections::HashSet<&str> = q.iter().map(String::as_str).collect();
-    let toks = tokens(text);
-    if toks.is_empty() {
+    let q = QueryTerms::new(&terms);
+    // The anchor runs, the density cap and the sentence expansion: the same
+    // per-(query, text) pass the grounding report's per-pair step runs.
+    let prepped = PreparedText::new(text);
+    let mut walk = CandidateScratch::default();
+    prepped.candidates_into(&q, max_chars, &mut walk);
+    if walk.candidates.is_empty() {
         return empty;
     }
-    let norms: Vec<&str> = toks.iter().map(|t| t.norm.as_str()).collect();
+    let norms = prepped.norms();
 
-    // --- anchor runs: maximal runs of consecutive matched tokens, merged
-    // while the merged character span still fits max_chars.
-    let mut runs: Vec<(usize, usize)> = Vec::new(); // token ranges
-    let mut matched_counts: Vec<usize> = Vec::new();
-    let mut i = 0usize;
-    while i < toks.len() {
-        if !q_set.contains(norms[i]) {
-            i += 1;
-            continue;
-        }
-        let (s, mut e, mut count) = (i, i + 1, 1usize);
-        // Extend the run over consecutive matches while the span fits.
-        while e < toks.len() && q_set.contains(norms[e]) && toks[e].end - toks[s].start <= max_chars
-        {
-            e += 1;
-            count += 1;
-        }
-        runs.push((s, e));
-        matched_counts.push(count);
-        i = e;
-    }
-    if runs.is_empty() {
-        return empty;
-    }
-
-    // --- density pre-rank: the top MAX_CANDIDATES runs by (matched desc,
-    // position asc) reach the DP; the rest are discarded (the documented
-    // adversarial-density cap).
-    let mut order: Vec<usize> = (0..runs.len()).collect();
-    order.sort_by(|&a, &b| {
-        matched_counts[b]
-            .cmp(&matched_counts[a])
-            .then(runs[a].0.cmp(&runs[b].0))
-    });
-    order.truncate(MAX_CANDIDATES);
-
-    // --- candidate expansion: sentence bounds (UAX #29, the citation unit
-    // the ALCE snippet baselines use) when a SINGLE sentence encloses the
-    // whole run and fits the budget, scoring only the tokens wholly
-    // contained in it; otherwise the run's own token span stands. Sentences
-    // keep their own byte spans (built here rather than via
-    // `sentence_bounds`, whose char-only tuples cannot slice the text) so an
-    // expanded snippet can present the sentence's punctuation in its
-    // returned text: the offsets are sentence bounds, not token bounds, by
-    // design.
-    let sentences = sentence_spans(text);
     let mut scratch = Scratch::default();
-    let mut candidates: Vec<Candidate> = Vec::with_capacity(order.len());
-    for &r in &order {
-        let (s, e) = runs[r];
-        let (mut cs, mut ce) = (s, e);
-        let mut presented = (
-            toks[s].start,
-            toks[e - 1].end,
-            toks[s].byte_start,
-            toks[e - 1].byte_end,
-        );
-        // The sentence enclosing the WHOLE run: a UAX #29 sentence may
-        // split a UAX #29 word (SB7 fires inside a WB6/WB7 word — one token
-        // spans two sentences), and a run may itself cross a sentence break.
-        // Expanding to a sentence that merely contains the run's start would
-        // SHRINK the candidate and truncate a matched word mid-token.
-        if let Some(&(ss, se, bs, be)) = sentences
-            .iter()
-            .find(|&&(ss, se, _, _)| ss <= toks[s].start && toks[e - 1].end <= se)
-            && se - ss <= max_chars
-        {
-            // Tokens wholly inside the sentence: a token straddling an edge
-            // extends outside the presented span and must not be scored with
-            // it (both bounds are partition points over the sorted, disjoint
-            // token slice — the same wholly-contained pattern
-            // `chunk_quality_impl` uses for chunk-contains-sentence lookup).
-            // Enclosure gives `s_lo <= s < e <= s_hi`, so the guard below
-            // cannot fire; it stays so `norms[cs..ce]` is panic-free without
-            // leaning on that proof.
-            let s_lo = toks.partition_point(|t| t.start < ss);
-            let s_hi = toks.partition_point(|t| t.end <= se);
-            if s_lo < s_hi {
-                cs = s_lo;
-                ce = s_hi;
-                presented = (ss, se, bs, be);
-            }
-        }
-        // No max_chars clamp here: both branches above are budget-bounded
-        // by construction — the run builder merges only while the merged
-        // span fits max_chars, and the sentence expansion fires only when
-        // the sentence fits — so the candidate's token span cannot exceed
-        // the budget at this point (a one-token run can only exceed it if
-        // that token alone does, and the keep-at-least-one-token floor is
-        // the documented answer there). The sentence scorer keeps the live
-        // clamp: raw sentences have no such build-time bound.
-        candidates.push(Candidate {
-            tok_s: cs,
-            tok_e: ce,
-            start: presented.0,
-            end: presented.1,
-            byte_start: presented.2,
-            byte_end: presented.3,
-        });
-    }
-
-    // --- score, select, present.
-    let mut scored: Vec<(f64, usize, usize, usize, usize, usize)> = candidates
-        .into_iter()
+    let mut scored: Vec<(f64, &Candidate)> = walk
+        .candidates
+        .iter()
         .map(|c| {
-            let norm_slice: Vec<&str> = norms[c.tok_s..c.tok_e].to_vec();
-            let score = rouge_w_f1(&q, &norm_slice, &mut scratch);
-            (score, c.start, c.end, c.byte_start, c.byte_end, c.tok_s)
+            let score = rouge_w_f1(q.terms, &norms[c.tok_s..c.tok_e], &mut scratch);
+            (score, c)
         })
-        .filter(|&(score, _, _, _, _, _)| score > 0.0)
+        .filter(|&(score, _)| score > 0.0)
         .collect();
     scored.sort_by(|a, b| {
         b.0.partial_cmp(&a.0)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.1.cmp(&b.1))
+            .then(a.1.start.cmp(&b.1.start))
     });
 
-    let mut chosen: Vec<(usize, usize, usize, usize, f64)> = Vec::new(); // (start, end, byte_start, byte_end, score)
-    for &(score, start, end, byte_start, byte_end, _) in &scored {
+    // The greedy non-overlapping selection in score order (multiple snippets
+    // are the attribution-report shape: different regions of a chunk support
+    // different parts of an answer), presented in position order.
+    let mut chosen: Vec<(f64, &Candidate)> = Vec::new();
+    for &(score, c) in &scored {
         if chosen.len() == max_snippets {
             break;
         }
-        if !chosen.iter().any(|&(s, e, _, _, _)| s < end && start < e) {
-            chosen.push((start, end, byte_start, byte_end, score));
+        if !chosen
+            .iter()
+            .any(|&(_, k)| k.start < c.end && c.start < k.end)
+        {
+            chosen.push((score, c));
         }
     }
     if chosen.is_empty() {
@@ -823,10 +977,10 @@ pub fn highlight(query: &str, text: &str, max_snippets: usize, max_chars: usize)
     }
     let mut snippets: Vec<Snippet> = chosen
         .into_iter()
-        .map(|(start, end, byte_start, byte_end, score)| Snippet {
-            text: text[byte_start..byte_end].to_owned(),
-            start,
-            end,
+        .map(|(score, c)| Snippet {
+            text: text[c.byte_start..c.byte_end].to_owned(),
+            start: c.start,
+            end: c.end,
             score,
         })
         .collect();
@@ -927,15 +1081,11 @@ pub fn ground_sentences(query: &str, text: &str, max_chars: Option<usize>) -> Se
             score: 0.0,
         };
     }
-    let q: Vec<String> = tokens(query)
-        .into_iter()
-        .map(|t| t.norm)
-        .take(MAX_QUERY_TOKENS)
-        .collect();
-    let toks = tokens(text);
-    let norms: Vec<&str> = toks.iter().map(|t| t.norm.as_str()).collect();
+    let terms = query_terms(query);
+    let prepped = PreparedText::new(text);
+    let norms = prepped.norms();
     let mut scratch = Scratch::default();
-    for &(ss, se, bs, be) in &sentence_spans(text) {
+    for &(ss, se, bs, be) in prepped.sentences() {
         // The sentence's OVERLAPPING token range: binary searches. UAX #29
         // tokens CAN straddle sentence boundaries (SB7 fires inside a
         // WB6/WB7 word like "¸.À"); the batch emits the fixed
@@ -945,19 +1095,19 @@ pub fn ground_sentences(query: &str, text: &str, max_chars: Option<usize>) -> Se
         // intentionally diverges on straddling text from `highlight` (and
         // `grounding_report`, which calls it), whose expansion scores only
         // wholly-contained tokens and leaves non-enclosed runs unexpanded.
-        let lo = token_at_or_after(&toks, ss);
-        let mut hi = token_strictly_after(&toks, se.saturating_sub(1));
+        let lo = token_at_or_after(&prepped.toks, ss);
+        let mut hi = token_strictly_after(&prepped.toks, se.saturating_sub(1));
         let mut score = 0.0f64;
-        if !q.is_empty() && lo < hi {
+        if !terms.is_empty() && lo < hi {
             // The max_chars clamp at token boundaries, at least one token
             // kept (the documented floor): bounds the DP width on the
             // pathological one-giant-sentence shape.
             if let Some(mc) = max_chars {
-                while hi > lo + 1 && toks[hi - 1].end - toks[lo].start > mc {
+                while hi > lo + 1 && prepped.toks[hi - 1].end - prepped.toks[lo].start > mc {
                     hi -= 1;
                 }
             }
-            score = rouge_w_f1(&q, &norms[lo..hi], &mut scratch);
+            score = rouge_w_f1(&terms, &norms[lo..hi], &mut scratch);
         }
         best = best.max(score);
         sentences.push(SentenceScore {
@@ -1040,22 +1190,26 @@ pub struct GroundingReport {
 /// ([`sentence_spans`], the bounds `sentence_bounds` publishes, the
 /// citation unit the attribution literature converged on). Per-sentence
 /// scoring is the family's own best sentence-source alignment: for each
-/// (sentence, source) pair, [`highlight`]'s core scores the sentence as
-/// the query against the source at the report budget (1 snippet,
-/// [`REPORT_MAX_CHARS`]) and the sentence's `score`/`best_source` are the
-/// max/argmax over sources (earliest source wins ties; `None` when no
+/// (sentence, source) pair, [`highlight`]'s candidate pass scores the
+/// sentence as the query against the source at the report budget (1
+/// snippet's worth, [`REPORT_MAX_CHARS`], scored by
+/// [`best_candidate_score`]) and the sentence's `score`/`best_source` are
+/// the max/argmax over sources (earliest source wins ties; `None` when no
 /// source aligns at all, `score` `0.0` with it). Aggregation: the
 /// fraction of sentences whose best alignment reaches `threshold` (the
 /// per-sentence `grounded` verdict), plus the text-level coverage recall
 /// and the optional query's own best-sentence score, see
 /// [`GroundingReport`] for every field's exact definition.
 ///
-/// Total cost is linear in (sentences x sources) x highlight's bounded
-/// per-pair pass (the source re-tokenized per pair, the DP bounded by the
-/// query cap and the budget's token width, the documented
-/// adversarial-density caps all inherited), one reusable call shape the
-/// binding runs under a single `py.detach` for the WHOLE report (the
-/// composition is the detached pass; nothing inside it re-attaches).
+/// Total cost is (sentences x sources) anchored walks, each linear in its
+/// source at the documented adversarial-density caps, with each source
+/// tokenized — and, if some claim anchors in it, segmented — once per report
+/// instead of once per pair, each claim sentence tokenized once when sources
+/// exist, and one `Scratch` plus one `CandidateScratch` reused across every
+/// pair. That is one reusable call shape the binding runs under a single
+/// `py.detach` for
+/// the WHOLE report (the composition is the detached pass; nothing inside it
+/// re-attaches).
 fn grounding_report_core(
     sentences: &[(usize, usize, usize, usize)],
     text: &str,
@@ -1063,23 +1217,44 @@ fn grounding_report_core(
     query: Option<&str>,
     threshold: f64,
 ) -> GroundingReport {
+    // Each source prepared once per report — tokenized once here, segmented on
+    // first use, its token-norm view built once — and reused by every claim
+    // sentence that anchors in it. The views borrow the prepared sources
+    // immutably for the whole pass, which every accessor allows (the lazy
+    // segmentation memoizes through a plain `OnceCell`).
+    let prepped: Vec<PreparedText<'_>> = sources.iter().map(|&s| PreparedText::new(s)).collect();
+    let norms: Vec<Vec<&str>> = prepped.iter().map(PreparedText::norms).collect();
+    let mut scratch = Scratch::default();
+    let mut walk = CandidateScratch::default();
     let mut out: Vec<ReportSentence> = Vec::with_capacity(sentences.len());
     let mut grounded_count = 0usize;
     let mut sum = 0.0f64;
     let mut best = 0.0f64;
     for &(ss, se, bs, be) in sentences {
-        let claim = &text[bs..be];
+        // The claim's own terms, tokenized once and reused against every
+        // source. With no sources there is nothing to prepare for; a
+        // token-free claim likewise skips the source walk entirely.
+        let claim_terms = if prepped.is_empty() {
+            Vec::new()
+        } else {
+            query_terms(&text[bs..be])
+        };
+        let q = QueryTerms::new(&claim_terms);
         // The best sentence-source alignment: highlight's own score, the
         // argmax over sources with the earliest index winning ties (`>`,
         // never `>=`). No source sharing a token leaves the alignment
         // None at score 0.0: an empty source list grounds nothing.
         let mut best_score = 0.0f64;
         let mut best_src: Option<usize> = None;
-        for (j, src) in sources.iter().enumerate() {
-            let g = highlight(claim, src, 1, REPORT_MAX_CHARS);
-            if g.score > best_score {
-                best_score = g.score;
-                best_src = Some(j);
+        if !q.is_empty() {
+            for (j, src) in prepped.iter().enumerate() {
+                src.candidates_into(&q, REPORT_MAX_CHARS, &mut walk);
+                let score =
+                    best_candidate_score(q.terms, &norms[j], &walk.candidates, &mut scratch);
+                if score > best_score {
+                    best_score = score;
+                    best_src = Some(j);
+                }
             }
         }
         let grounded = best_src.is_some() && best_score >= threshold;
@@ -1154,6 +1329,46 @@ pub fn grounding_report(
         };
     }
     grounding_report_core(&sentences, text, sources, query, threshold)
+}
+
+/// The test-only counters behind the grounding prep pins: how many times this
+/// module tokenized a text and how many times it segmented one into sentences.
+/// They pin the report's prep shape deterministically — each source tokenized
+/// (and, when a claim anchors in it, segmented) once per report rather than
+/// once per (sentence, source) pair, each claim tokenized once, and a source
+/// no claim anchors in never segmented at all. Per-thread because the suite's
+/// tests run in parallel, so each test's calls bump only its own counters;
+/// production builds compile none of this, leaving the release path
+/// uncounted.
+#[cfg(test)]
+mod prep_seam {
+    use std::cell::Cell;
+
+    thread_local! {
+        static TOKENIZATIONS: Cell<usize> = const { Cell::new(0) };
+        static SEGMENTATIONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn reset() {
+        TOKENIZATIONS.with(|c| c.set(0));
+        SEGMENTATIONS.with(|c| c.set(0));
+    }
+
+    pub fn tokenizations() -> usize {
+        TOKENIZATIONS.with(Cell::get)
+    }
+
+    pub fn segmentations() -> usize {
+        SEGMENTATIONS.with(Cell::get)
+    }
+
+    pub fn bump_tokenizations() {
+        TOKENIZATIONS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn bump_segmentations() {
+        SEGMENTATIONS.with(|c| c.set(c.get() + 1));
+    }
 }
 
 #[cfg(test)]
@@ -1378,6 +1593,22 @@ mod tests {
             assert!(s.text.contains("relevant term"));
             assert!(s.score > 0.0);
         }
+        roundtrip(&text, &g);
+    }
+
+    #[test]
+    fn equal_density_runs_keep_the_earliest_candidates_at_the_cap() {
+        // More separated matches than can reach the DP: equal-density runs
+        // retain position order through the pre-rank and truncate to the cap.
+        let text = "alpha x ".repeat(MAX_CANDIDATES + 6);
+        let g = highlight("alpha", &text, MAX_CANDIDATES + 6, 1);
+        assert_eq!(g.snippets.len(), MAX_CANDIDATES);
+        let starts: Vec<usize> = g.snippets.iter().map(|s| s.start).collect();
+        assert_eq!(
+            starts,
+            (0..MAX_CANDIDATES).map(|i| i * 8).collect::<Vec<_>>()
+        );
+        assert!(g.snippets.iter().all(|s| s.text == "alpha"));
         roundtrip(&text, &g);
     }
 
@@ -1864,5 +2095,229 @@ mod tests {
         let wlcs_ba = rouge_w_wlcs_ids(&zi, &qi, &mut s3);
         assert!((wlcs_ab - wlcs_ba).abs() < 1e-12);
         assert_eq!(recall(&q, &["a", "z", "b"]), recall(&["a", "z", "b"], &q));
+    }
+
+    // --- grounding_report: prep-cost and parity pins ---------------------
+
+    /// The report's per-sentence alignment computed the straightforward way:
+    /// one `highlight` call per (sentence, source) pair, argmax with the
+    /// earliest source winning ties. The prepared report pass must be
+    /// byte-identical to it.
+    fn per_pair_oracle(
+        text: &str,
+        sources: &[&str],
+        threshold: f64,
+    ) -> Vec<(Option<usize>, f64, bool)> {
+        sentence_spans(text)
+            .iter()
+            .map(|&(_, _, bs, be)| {
+                let claim = &text[bs..be];
+                let mut best_score = 0.0f64;
+                let mut best_source = None;
+                for (index, source) in sources.iter().enumerate() {
+                    let score = highlight(claim, source, 1, REPORT_MAX_CHARS).score;
+                    if score > best_score {
+                        best_score = score;
+                        best_source = Some(index);
+                    }
+                }
+                let grounded = best_source.is_some() && best_score >= threshold;
+                (best_source, best_score, grounded)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_report_matches_a_per_pair_highlight_oracle() {
+        // The prepared report pass against the per-pair `highlight`
+        // composition it replaces: exact score bits, `best_source` argmax
+        // (ties to the earliest source), the `grounded` verdict, and every
+        // aggregate — over the shapes the single-text highlight suite cannot
+        // see. A sentence past the report budget is included because its
+        // candidate set is the one place the budget clamp can change what the
+        // prepared pass scores.
+        let long_sentence = format!("{}bushing torque{}", "filler ".repeat(80), " tail");
+        let texts = [
+            "The pump failed. The bushing torque spec was 42 Nm. Replaced.",
+            "重要な情報です。全く無関係な文。重要な情報が再び。",
+            "¸.À straddles. And a token crosses here. Done.",
+            "café über naïve résumé. 東京タワー is tall. 👨‍👩‍👧‍👦 family!",
+            "!!! ... ???",
+            long_sentence.as_str(),
+        ];
+        let source_sets: [&[&str]; 8] = [
+            &[],
+            &[""],
+            &["!!!", "   "],
+            &["The bushing torque spec was 42 Nm.", "the pump failed"],
+            &["bushing torque", "bushing torque"],
+            &["重要な情報", "全く無関係", "重要な"],
+            &["café résumé", "東京タワー family"],
+            &[long_sentence.as_str(), "torque"],
+        ];
+        for text in texts {
+            for sources in source_sets {
+                for threshold in [0.0f64, 0.5, 0.85, 1.0] {
+                    let report = grounding_report(text, sources, None, threshold);
+                    let want = per_pair_oracle(text, sources, threshold);
+                    let context = format!("{text:?} {sources:?} t={threshold}");
+                    assert_eq!(report.sentences.len(), want.len(), "{context}");
+                    for (got, &(source, score, grounded)) in report.sentences.iter().zip(&want) {
+                        assert_eq!(got.best_source, source, "{context}");
+                        assert_eq!(got.score.to_bits(), score.to_bits(), "{context}");
+                        assert_eq!(got.grounded, grounded, "{context}");
+                    }
+                    let n = want.len();
+                    let grounded_count = want.iter().filter(|entry| entry.2).count();
+                    assert_eq!(report.grounded_count, grounded_count, "{context}");
+                    let ratio = if n == 0 {
+                        0.0
+                    } else {
+                        grounded_count as f64 / n as f64
+                    };
+                    assert_eq!(
+                        report.grounded_ratio.to_bits(),
+                        ratio.to_bits(),
+                        "{context}"
+                    );
+                    let sum: f64 = want.iter().map(|entry| entry.1).sum();
+                    let mean = if n == 0 { 0.0 } else { sum / n as f64 };
+                    assert_eq!(report.mean_score.to_bits(), mean.to_bits(), "{context}");
+                    let best = want.iter().map(|entry| entry.1).fold(0.0, f64::max);
+                    assert_eq!(report.best_score.to_bits(), best.to_bits(), "{context}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn report_candidate_reuse_is_isolated_between_sources() {
+        // A dense source fills and truncates the shared run order before a
+        // sparse source uses the same storage. The sparse source's complete
+        // match must still win rather than inheriting stale dense-run state.
+        let text = "Alpha beta gamma.";
+        let dense = "alpha x ".repeat(MAX_CANDIDATES + 6);
+        let sources = [dense.as_str(), "alpha beta gamma"];
+        let report = grounding_report(text, &sources, None, 0.85);
+        let want = per_pair_oracle(text, &sources, 0.85);
+        assert_eq!(report.sentences.len(), 1);
+        let got = &report.sentences[0];
+        assert_eq!(got.best_source, Some(1));
+        assert!((got.score - 1.0).abs() < 1e-12);
+        assert_eq!(
+            (got.best_source, got.score.to_bits(), got.grounded),
+            (want[0].0, want[0].1.to_bits(), want[0].2)
+        );
+    }
+
+    #[test]
+    fn the_report_tokenizes_each_source_and_claim_once() {
+        // The prep contract, pinned at the seam: the report tokenizes every
+        // source once and, when sources exist, every claim sentence once —
+        // never once per (claim, source) pair, the shape that made the pass
+        // quadratic in the source count. The coverage tail's own tokenizations are measured
+        // through the same seam so the assertions pin the prep step rather
+        // than that tail's cost.
+        fn tokenizations(text: &str, sources: &[&str]) -> usize {
+            prep_seam::reset();
+            let _ = grounding_report(text, sources, None, 0.85);
+            prep_seam::tokenizations()
+        }
+        let text = "First sentence here. Second sentence there. Third one.";
+        let sources = [
+            "the first sentence",
+            "another second one",
+            "unrelated words",
+        ];
+        let sentences = sentence_spans(text).len();
+        assert_eq!(sentences, 3);
+        prep_seam::reset();
+        let _ = crate::grounded_impl::grounding_coverage(text, &sources.join("\n"));
+        let coverage_tail = prep_seam::tokenizations();
+        // With no source there is no alignment work to prepare for: preserve
+        // the old per-pair composition's empty-source short circuit.
+        assert_eq!(tokenizations(text, &[]), 0);
+        assert_eq!(
+            tokenizations(text, &sources),
+            sentences + sources.len() + coverage_tail
+        );
+        // One more source costs exactly one tokenization, however many
+        // sentences are scored against it...
+        let mut more_sources = sources.to_vec();
+        more_sources.push("a fourth source");
+        assert_eq!(
+            tokenizations(text, &more_sources),
+            sentences + more_sources.len() + coverage_tail
+        );
+        // ...and one more sentence costs exactly one, however many sources it
+        // is scored against: neither dimension re-tokenizes the other.
+        let longer = format!("{text} Fourth sentence now.");
+        assert_eq!(
+            tokenizations(&longer, &sources),
+            sentences + 1 + sources.len() + coverage_tail
+        );
+        // A punctuation-only report has no claim term to align, so no claim
+        // walk runs — but the sources are still prepared once each (the
+        // per-report prep step, which the old per-pair calls skipped on this
+        // input), and the coverage tail still reads the text and the joined
+        // sources.
+        let punctuation = "!!! ... ???";
+        prep_seam::reset();
+        let _ = grounding_report(punctuation, &sources, None, 0.85);
+        assert_eq!(
+            prep_seam::tokenizations(),
+            sentence_spans(punctuation).len() + sources.len() + coverage_tail
+        );
+    }
+
+    #[test]
+    fn the_report_segments_a_source_lazily_and_once() {
+        // A source is segmented the first time a claim anchors in it and never
+        // again, however many sentences score against it; a source no claim
+        // anchors in is never segmented at all. The reported text itself is
+        // segmented once by the public entry: 3 segmentations, where a per-pair
+        // implementation would pay 1 + 2 x 3 and an eager one 1 + 3.
+        let text = "Torque specs changed. Brake pads worn. Nothing else at all.";
+        let sources = ["torque brake", "torque brake torque brake", "zzz zzz"];
+        prep_seam::reset();
+        let report = grounding_report(text, &sources, None, 0.85);
+        assert_eq!(report.sentences.len(), 3);
+        assert!(report.sentences.iter().any(|s| s.score > 0.0));
+        assert_eq!(prep_seam::segmentations(), 1 + 2);
+    }
+
+    #[test]
+    fn the_sentence_expansion_search_matches_the_linear_scan() {
+        // The expansion step's `partition_point` must select exactly the
+        // sentence a linear `find` selects, for every token run — including a
+        // token straddling a sentence boundary (SB7 fires inside a WB6/WB7
+        // word), a run that crosses a break, and a run flush with a sentence's
+        // first character.
+        let texts = [
+            "The quick brown fox. Jumps over the lazy dog. Done.",
+            "x ¸.À y. ¸.À straddles. À y again.",
+            "One sentence with no breaks at all",
+            "重要な情報です。全く無関係な文。重要な情報が再び。",
+            "A. B. C. D. E. F.",
+            "CRLF\r\nbreaks here.\rAnother one! Last.",
+        ];
+        for text in texts {
+            let sentences = sentence_spans(text);
+            let toks = tokens(text);
+            for s in 0..toks.len() {
+                for e in s + 1..=toks.len() {
+                    let run = (toks[s].start, toks[e - 1].end);
+                    let linear = sentences
+                        .iter()
+                        .find(|&&(ss, se, _, _)| ss <= run.0 && run.1 <= se)
+                        .copied();
+                    assert_eq!(
+                        enclosing_sentence(&sentences, run),
+                        linear,
+                        "{text:?} run {run:?}"
+                    );
+                }
+            }
+        }
     }
 }
