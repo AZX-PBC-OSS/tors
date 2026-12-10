@@ -570,12 +570,16 @@ from reference import (
     unescaped_false_positive,
 )
 
-# The timing lane: every test in this module is a measurement cell (worst
-# heartbeat-gap bands over multi-MiB corpora), slow and load-sensitive, so
-# CI's matrix legs deselect it (`-m "not timing"`) and one dedicated step on
-# the 3.12 leg runs it (`-m timing`): the GIL contracts still gate every
-# push, once, instead of being paid on every matrix leg. Locally a bare
-# ``pytest`` (and ``make test``) run everything, marker or not.
+# The timing lane: almost every test in this module is a measurement cell
+# (worst heartbeat-gap bands over multi-MiB corpora), slow and load-sensitive,
+# so CI's matrix legs deselect it (`-m "not timing and not sweep"`) and the
+# dedicated `test-heavy` job runs it (`-m timing`): the GIL contracts still
+# gate every push, once, instead of being paid on every matrix leg. The one
+# cell that is not a wall-clock band is the GIL-ownership probe for
+# `CompiledKeyMatcher` compilation, whose few-millisecond build sits below the
+# heartbeat floor; it rides this lane because it mutates the process-global
+# switch interval and is timing-sensitive under runner contention. Locally a
+# bare ``pytest`` (and ``make test``) run everything, marker or not.
 pytestmark = pytest.mark.timing
 
 _PING_S = 0.01
@@ -3367,6 +3371,55 @@ def test_compiled_redactor_folded_spans_in_a_thread_keeps_the_event_loop_at_hear
         _assert_loop_stays_responsive(
             lambda: asyncio.to_thread(_folded_span_report, redactor, corpus)
         )
+    )
+
+
+def test_key_matcher_compilation_releases_the_gil() -> None:
+    """Native key-matcher compilation leaves the interpreter schedulable.
+
+    A maximal build is shorter than the heartbeat floor, so this cell measures
+    GIL ownership instead of wall-clock gaps: with automatic switching disabled,
+    the probe thread can advance only while compilation releases the GIL. The
+    compiling thread reads its counter before releasing the GIL itself.
+    """
+    keys = [f"key{index:04d}\u017f" for index in range(4096)]
+    ticks = 0
+    stop = threading.Event()
+
+    def spin() -> None:
+        nonlocal ticks
+        # The timed wait is the GIL release this probe needs to exist at all:
+        # it lets the compiling thread re-acquire the GIL after each detached
+        # build instead of waiting out the raised switch interval, and it is
+        # the probe's own stop condition.
+        while not stop.wait(0.001):
+            ticks += 1
+
+    switch_interval = 60.0
+    previous_interval = sys.getswitchinterval()
+    probe = threading.Thread(target=spin, name="key-matcher-compile-probe", daemon=True)
+    sys.setswitchinterval(switch_interval)
+    try:
+        probe.start()
+        t0 = time.perf_counter()
+        baseline = ticks
+        for _ in range(64):
+            tors.CompiledKeyMatcher(keys, case_fold="unicode")
+        observed = ticks
+        elapsed = time.perf_counter() - t0
+    finally:
+        sys.setswitchinterval(previous_interval)
+        stop.set()
+        probe.join()
+    assert elapsed < switch_interval, (
+        f"compilation loop took {elapsed:.2f}s, reaching the {switch_interval:.1f}s "
+        "switch interval; automatic GIL switching could have let the probe advance "
+        "without py.detach"
+    )
+    assert observed > baseline, (
+        "compiling a CompiledKeyMatcher held the GIL: with the switch interval "
+        "above the whole cell the probe thread can only run inside a released "
+        f"stretch, and it stayed at {baseline} tick(s) across 64 compilations"
     )
 
 

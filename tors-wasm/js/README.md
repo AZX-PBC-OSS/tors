@@ -197,6 +197,26 @@ try {
 }
 ```
 
+Keys fold ASCII case by default. `caseFold: "unicode"` widens that to Unicode
+simple case folding plus CPython `re.IGNORECASE`'s Turkish-I tailoring
+(`U+0130` `İ` and `U+0131` `ı` both fold to `"i"`), so one registration covers
+every case spelling of a non-ASCII key too (`"x.paſswd"` and `"api_Key"`
+below); `case_fold` is the same option in the portable JSON. Non-ASCII
+camelCase never splits a segment, and full folding is never applied (`ß` does
+not match `ss`).
+
+```ts
+const folded = CompiledKeyMatcher.fromKeys(["passwd", "api_key"], {
+  caseFold: "unicode",
+});
+try {
+  folded.matchingKey("x.paſswd"); // "passwd"
+  folded.matchingKey("api_Key");  // "api_key"
+} finally {
+  folded.free();
+}
+```
+
 ## Limits and folded spans
 
 `fromRules` takes the same three limit options the portable document spells

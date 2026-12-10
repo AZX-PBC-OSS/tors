@@ -1210,9 +1210,10 @@ test("fromRules refuses non-finite numeric fields instead of applying defaults",
   }
 });
 
-test("compiled specs refuse values that JSON would omit", () => {
+test("compiled specs refuse values that JSON would omit or cannot encode", () => {
   // An invalid value must not silently become a default merely because JSON.stringify
   // omits symbol- and function-valued object properties, wherever it sits in the spec.
+  // BigInt has no JSON spelling and must be a spec refusal, not a serialization error.
   for (const options of [
     { maxInputChars: Symbol("cap") },
     { maxInputChars: () => 1 },
@@ -1230,7 +1231,11 @@ test("compiled specs refuse values that JSON would omit", () => {
   for (const options of [
     { caseInsensitive: Symbol("flag") },
     { matchMode: () => "exact" },
+    { matchMode: 1n },
+    { separators: Symbol("separators") },
+    { separators: 1n },
     { exactKeys: Symbol("keys") },
+    { caseFold: Symbol("fold") },
   ]) {
     refused("invalid_spec", () => CompiledKeyMatcher.fromKeys(["token"], options));
   }
@@ -1442,6 +1447,118 @@ test("the key matcher honours exact, substring and case sensitivity", () => {
     (withExact) => {
       assert.equal(withExact.matchingKey("authorization"), "authorization");
       assert.equal(withExact.isSensitive("tokenizer"), true);
+    },
+  );
+});
+
+test("the key matcher folds case over Unicode simple folding when asked", () => {
+  // The ASCII default folds `A-Z` only, so a non-ASCII case partner misses.
+  withHandle(CompiledKeyMatcher.fromKeys(["passwd"]), (ascii) => {
+    assert.equal(ascii.isSensitive("x.paſswd"), false);
+    assert.equal(ascii.matchingKey("x.PASSWD"), "passwd");
+  });
+  withHandle(CompiledKeyMatcher.fromKeys(["passwd"], { caseFold: "ascii" }), (explicit) => {
+    assert.equal(explicit.isSensitive("x.paſswd"), false);
+  });
+  // An omitted option takes that same default; only an explicit value changes it.
+  withHandle(CompiledKeyMatcher.fromKeys(["passwd"], { caseFold: undefined }), (omitted) => {
+    assert.equal(omitted.isSensitive("x.paſswd"), false);
+    assert.equal(omitted.matchingKey("x.PASSWD"), "passwd");
+  });
+
+  // `ſ`/`s`, `K`/`k`, `İ`/`i`, `ı`/`i`, and non-ASCII scripts all fold, in every mode.
+  withHandle(CompiledKeyMatcher.fromKeys(["passwd"], { caseFold: "unicode" }), (unicode) => {
+    for (const key of ["x.passwd", "x.paſswd", "PAſSWD"]) {
+      assert.equal(unicode.matchingKey(key), "passwd", key);
+    }
+  });
+  withHandle(CompiledKeyMatcher.fromKeys(["api_key"], { caseFold: "unicode" }), (kelvin) => {
+    assert.equal(kelvin.matchingKey("api_Key"), "api_key");
+    assert.equal(kelvin.matchingKey("APı_KEY"), "api_key");
+  });
+  withHandle(
+    CompiledKeyMatcher.fromKeys(["admİn"], { matchMode: "exact", caseFold: "unicode" }),
+    (dotted) => {
+      assert.equal(dotted.matchingKey("ADMİN"), "admİn");
+      assert.equal(dotted.isSensitive("x.admİn"), false);
+    },
+  );
+  withHandle(
+    CompiledKeyMatcher.fromKeys(["KEY"], { matchMode: "substring", caseFold: "unicode" }),
+    (substring) => {
+      assert.equal(substring.matchingKey("monkey"), "KEY");
+    },
+  );
+  withHandle(
+    CompiledKeyMatcher.fromKeys(["κωδικος"], { caseFold: "unicode" }),
+    (greek) => {
+      // Final sigma folds onto sigma, so either spelling of the key matches.
+      assert.equal(greek.matchingKey("ΚΩΔΙΚΟΣ"), "κωδικος");
+    },
+  );
+  withHandle(
+    CompiledKeyMatcher.fromKeys([], { exactKeys: ["İD"], caseFold: "unicode" }),
+    (exactKeys) => {
+      assert.equal(exactKeys.matchingKey("ID"), "İD");
+      assert.equal(exactKeys.isSensitive("x.ID"), false);
+    },
+  );
+
+  // Simple folding only: no `ß`->`ss`, no `ﬁ`->`fi`; `ẞ` folds to `ß`.
+  withHandle(CompiledKeyMatcher.fromKeys(["ss"], { caseFold: "unicode" }), (sharpS) => {
+    assert.equal(sharpS.isSensitive("ß"), false);
+    assert.equal(sharpS.isSensitive("ẞ"), false);
+  });
+  withHandle(CompiledKeyMatcher.fromKeys(["ß"], { caseFold: "unicode" }), (registered) => {
+    assert.equal(registered.matchingKey("ẞ"), "ß");
+  });
+  withHandle(CompiledKeyMatcher.fromKeys(["fi"], { caseFold: "unicode" }), (ligature) => {
+    assert.equal(ligature.isSensitive("ﬁ"), false);
+  });
+
+  // The portable document carries the same option.
+  withHandle(
+    CompiledKeyMatcher.fromJson(JSON.stringify({ keys: ["passwd"], case_fold: "unicode" })),
+    (ported) => {
+      assert.equal(ported.matchingKey("x.paſswd"), "passwd");
+    },
+  );
+});
+
+test("a case fold the engine cannot apply is refused fail-closed", () => {
+  // An unknown name is not one of the two folds; `null` and every non-string are
+  // refused before serialization, where JSON would drop or mangle them.
+  refused("invalid_rule", () => CompiledKeyMatcher.fromKeys(["token"], { caseFold: "full" }));
+  refused("invalid_rule", () =>
+    CompiledKeyMatcher.fromJson(JSON.stringify({ keys: ["token"], case_fold: "full" })),
+  );
+  for (const value of [null, 1, true]) {
+    refused("invalid_spec", () =>
+      CompiledKeyMatcher.fromJson(JSON.stringify({ keys: ["token"], case_fold: value })),
+    );
+  }
+  for (const caseFold of [null, 1, true, 1n, () => "unicode", Symbol("unicode")]) {
+    refused("invalid_spec", () => CompiledKeyMatcher.fromKeys(["token"], { caseFold }));
+  }
+
+  // A Unicode fold needs case-insensitive comparison; the explicit ASCII fold is legal.
+  refused("invalid_spec", () =>
+    CompiledKeyMatcher.fromKeys(["token"], { caseInsensitive: false, caseFold: "unicode" }),
+  );
+  refused("invalid_spec", () =>
+    CompiledKeyMatcher.fromJson(
+      JSON.stringify({ keys: ["token"], case_insensitive: false, case_fold: "unicode" }),
+    ),
+  );
+  withHandle(
+    CompiledKeyMatcher.fromKeys(["token"], {
+      matchMode: "exact",
+      caseInsensitive: false,
+      caseFold: "ascii",
+    }),
+    (sensitive) => {
+      assert.equal(sensitive.isSensitive("token"), true);
+      assert.equal(sensitive.isSensitive("TOKEN"), false);
     },
   );
 });

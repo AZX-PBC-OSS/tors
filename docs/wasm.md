@@ -511,8 +511,52 @@ composed.matchingKey("x.apikey");  // undefined — equivalence never collapses 
 `CompiledKeyMatcher.fromJson` reads a spec document with the same snake_case
 keys as Python's keywords, and no camelCase translation: `{"keys": ["api_key"],
 "split_camel_case": true, "separator_equivalence": true}`. An absent key takes
-its `false` default, and `null` or any non-boolean for either key is an
-`invalid_spec` refusal rather than a coerced truthiness.
+its documented default, and `null` or any non-boolean for either segmentation
+flag is an `invalid_spec` refusal rather than a coerced truthiness.
+
+`caseFold` (default `"ascii"`; `case_fold` in the portable JSON) selects the
+alphabet `caseInsensitive` folds with. `"unicode"` folds every scalar by
+Unicode 17.0.0 simple case folding plus the `U+0130`/`U+0131` to `i` tailoring
+CPython's `re.IGNORECASE` applies — `ſ`/`s`, `K`/`k`, `İ`/`i`, `ı`/`i`, and
+every Cyrillic, Greek, Latin Extended, Cherokee, Deseret, and Adlam pair — and
+never full folding: `ß` does not match `ss` and `ﬁ` does not match `fi`.
+Folding is fold-first, so registered entries and the key are folded before
+separator recognition, while `splitCamelCase` boundaries stay the key's raw
+ASCII transitions (a `K` or an `ı` never splits). A match still returns the
+entry's registration spelling, and an ASCII query keeps the raw-haystack fast
+path the default fold uses, without allocating a folded haystack.
+
+```ts
+const folded = CompiledKeyMatcher.fromKeys(["passwd", "api_key"], {
+  caseFold: "unicode",
+});
+try {
+  folded.matchingKey("x.paſswd"); // "passwd"
+  folded.matchingKey("api_Key");  // "api_key"
+  folded.matchingKey("paſſſwd");  // undefined — three ſ fold to three s, so this reads "passswd"
+} finally {
+  folded.free();
+}
+```
+
+`case_fold` follows the closed-vocabulary contract: `null` or any non-string is
+`invalid_spec`, an unknown spelling such as `"full"` is `invalid_rule`, and
+`"unicode"` with `"case_insensitive": false` is `invalid_spec` — Unicode
+folding is a case-insensitive notion, while naming the default `"ascii"`
+explicitly with `false` is legal. The two spellings are one option, so a spec
+document Python stores compiles unchanged, and `fromKeys` with `caseFold`
+produces the same matcher as `fromJson` with `case_fold`:
+
+```ts
+const ported = CompiledKeyMatcher.fromJson(
+  JSON.stringify({ keys: ["passwd"], case_fold: "unicode" }),
+);
+try {
+  ported.matchingKey("paſswd"); // "passwd"
+} finally {
+  ported.free();
+}
+```
 
 ## Disposal
 

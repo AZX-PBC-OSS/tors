@@ -189,6 +189,9 @@ from tors._types import (
     JSONValue as JSONValue,
 )
 from tors._types import (
+    KeyCaseFold as KeyCaseFold,
+)
+from tors._types import (
     LogRuleName as LogRuleName,
 )
 from tors._types import (

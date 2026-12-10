@@ -34,6 +34,7 @@ import {
   assertString,
   assertValidOptionalUtf16,
   assertValidUtf16,
+  kindOf,
   optionalOptions,
   rejection,
 } from "./errors.js";
@@ -154,8 +155,26 @@ function keyMatcherFlag(value: unknown, name: string): boolean | undefined {
   if (value === undefined || typeof value === "boolean") {
     return value;
   }
-  throw rejection("invalid_spec", `${name} must be a boolean or undefined`);
+  throw rejection("invalid_spec", `${name} must be a boolean or undefined, not ${kindOf(value)}`);
 }
+
+/**
+ * Keep JSON serialization from dropping or misclassifying a non-string JS option.
+ *
+ * `undefined` omits the field so the engine's own default applies. Every other
+ * non-string is refused here: `JSON.stringify` omits function- and symbol-valued
+ * properties (a silently applied default), writes nothing for `undefined`, and
+ * throws on a BigInt, so none of them can be read as the string the caller meant.
+ */
+function keyMatcherString(value: unknown, name: string): string | undefined {
+  if (value === undefined || typeof value === "string") {
+    return value;
+  }
+  throw rejection("invalid_spec", `${name} must be a string or undefined, not ${kindOf(value)}`);
+}
+
+/** How a compiled key matcher folds case. */
+export type KeyCaseFold = "ascii" | "unicode";
 
 /** What a compiled key matcher's spec sets besides its keys. */
 export interface KeyMatcherOptions {
@@ -170,6 +189,14 @@ export interface KeyMatcherOptions {
   readonly exactKeys?: readonly string[];
   /** Whether case is ignored. Absent means `true`. */
   readonly caseInsensitive?: boolean;
+  /**
+   * Which case-folding alphabet `caseInsensitive` uses. `"ascii"` folds `A-Z` only;
+   * `"unicode"` folds by Unicode 17.0.0 simple case folding (`ſ`/`s`, `K`/`k`,
+   * `İ`/`i`, `ı`/`i`, and every Cyrillic, Greek, and Latin Extended pair), never full
+   * folding (`ß` does not match `ss`, `ﬁ` does not match `fi`). Absent means `"ascii"`;
+   * `"unicode"` with `caseInsensitive: false` is `invalid_spec`.
+   */
+  readonly caseFold?: KeyCaseFold;
   /**
    * Whether an ASCII camelCase boundary splits a key into segments, so `"api"` matches
    * the middle of `userApiKey`. Boundaries are read from the key as written, before
@@ -521,6 +548,7 @@ export class CompiledKeyMatcher implements Disposable {
   ): CompiledKeyMatcher {
     const resolved = optionalOptions(options);
     const caseInsensitive = keyMatcherFlag(resolved.caseInsensitive, "caseInsensitive");
+    const caseFold = keyMatcherString(resolved.caseFold, "caseFold");
     const splitCamelCase = keyMatcherFlag(resolved.splitCamelCase, "splitCamelCase");
     const separatorEquivalence = keyMatcherFlag(
       resolved.separatorEquivalence,
@@ -530,12 +558,13 @@ export class CompiledKeyMatcher implements Disposable {
       {
         keys,
         // Every optional field is omitted when unset so the engine's own default
-        // applies; the engine accepts `null` for `exact_keys` alone, so a uniform
-        // omission is the one spelling that is right for all six.
+        // applies; the engine accepts `null` for `exact_keys` alone, so uniform
+        // omission is the one spelling that is right for every optional field.
         exact_keys: resolved.exactKeys,
-        match_mode: resolved.matchMode,
-        separators: resolved.separators,
+        match_mode: keyMatcherString(resolved.matchMode, "matchMode"),
+        separators: keyMatcherString(resolved.separators, "separators"),
         case_insensitive: caseInsensitive,
+        case_fold: caseFold,
         split_camel_case: splitCamelCase,
         separator_equivalence: separatorEquivalence,
       },

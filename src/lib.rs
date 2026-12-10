@@ -637,6 +637,11 @@ pub mod random_impl;
 pub mod rank_fusion_impl;
 #[cfg(feature = "documents")]
 mod xlsx_temporal;
+// The generated Unicode 17.0.0 simple case-folding table `redactor_impl`'s
+// `KeyCaseFold::Unicode` reads: pure data and one lookup, so it rides on
+// `redaction` with the key matcher that owns it.
+#[cfg(feature = "redaction")]
+mod casefold_table;
 // The declarative redaction engine (`tors.CompiledRedactor`,
 // `tors.CompiledKeyMatcher`): built on the redaction family's already-
 // direct `aho-corasick`/`memchr` deps and its validators, so it rides on

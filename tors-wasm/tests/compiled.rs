@@ -1570,6 +1570,71 @@ fn key_matcher_modes_separators_and_case_are_configurable() {
 }
 
 #[test]
+fn key_matcher_folds_case_over_unicode_when_asked() {
+    // The ASCII default folds `A-Z` only, so a non-ASCII case partner misses.
+    let ascii = matcher(json!({"keys": ["passwd"]}));
+    assert!(!ascii.is_sensitive("x.paſswd"));
+    assert_eq!(ascii.matching_key("x.PASSWD"), Some("passwd".to_owned()));
+    let explicit_ascii = matcher(json!({"keys": ["passwd"], "case_fold": "ascii"}));
+    assert!(!explicit_ascii.is_sensitive("x.paſswd"));
+
+    // `ſ`->`s`, `K`->`k`, `İ`/`ı`->`i`: every non-ASCII partner is a simple fold,
+    // so both spellings in the pair match a registration written with either.
+    let unicode = matcher(json!({"keys": ["passwd"], "case_fold": "unicode"}));
+    for key in ["x.passwd", "x.paſswd", "PAſSWD"] {
+        assert_eq!(
+            unicode.matching_key(key),
+            Some("passwd".to_owned()),
+            "{key}"
+        );
+    }
+    let kelvin = matcher(json!({"keys": ["api_key"], "case_fold": "unicode"}));
+    assert_eq!(kelvin.matching_key("api_Key"), Some("api_key".to_owned()));
+    assert_eq!(kelvin.matching_key("APı_KEY"), Some("api_key".to_owned()));
+
+    // Non-ASCII scripts fold the same way, final sigma included.
+    let cyrillic = matcher(json!({"keys": ["пароль"], "case_fold": "unicode"}));
+    assert_eq!(cyrillic.matching_key("ПАРОЛЬ"), Some("пароль".to_owned()));
+    let greek = matcher(json!({"keys": ["κωδικος"], "case_fold": "unicode"}));
+    assert_eq!(greek.matching_key("ΚΩΔΙΚΟΣ"), Some("κωδικος".to_owned()));
+
+    // The fold applies to every mode: whole keys, and substrings of them.
+    let exact = matcher(json!({
+        "keys": ["admİn"], "match_mode": "exact", "case_fold": "unicode"
+    }));
+    assert_eq!(exact.matching_key("ADMİN"), Some("admİn".to_owned()));
+    assert!(!exact.is_sensitive("x.admİn"));
+    let substring = matcher(json!({
+        "keys": ["KEY"], "match_mode": "substring", "case_fold": "unicode"
+    }));
+    assert_eq!(substring.matching_key("monkey"), Some("KEY".to_owned()));
+
+    // `exact_keys` fold too, and stay whole-input literals.
+    let with_exact = matcher(json!({
+        "keys": [], "exact_keys": ["İD"], "case_fold": "unicode"
+    }));
+    assert_eq!(with_exact.matching_key("ID"), Some("İD".to_owned()));
+    assert!(!with_exact.is_sensitive("x.ID"));
+
+    // Simple folding only: no `ß`->`ss`, no `ﬁ`->`fi`; `ẞ` folds to `ß`.
+    let sharp_s = matcher(json!({"keys": ["ss"], "case_fold": "unicode"}));
+    assert!(!sharp_s.is_sensitive("ß"));
+    assert!(!sharp_s.is_sensitive("ẞ"));
+    let registered = matcher(json!({"keys": ["ß"], "case_fold": "unicode"}));
+    assert_eq!(registered.matching_key("ẞ"), Some("ß".to_owned()));
+    let ligature = matcher(json!({"keys": ["fi"], "case_fold": "unicode"}));
+    assert!(!ligature.is_sensitive("ﬁ"));
+
+    // An explicit ASCII fold is legal alongside case sensitivity where Unicode is not.
+    let sensitive_ascii = matcher(json!({
+        "keys": ["token"], "match_mode": "exact",
+        "case_insensitive": false, "case_fold": "ascii"
+    }));
+    assert!(sensitive_ascii.is_sensitive("token"));
+    assert!(!sensitive_ascii.is_sensitive("TOKEN"));
+}
+
+#[test]
 fn key_matcher_supports_exact_keys_without_pattern_keys() {
     let matcher = matcher(json!({"keys": [], "exact_keys": ["Authorization"]}));
     assert!(matcher.is_sensitive("authorization"));
@@ -1738,6 +1803,23 @@ fn key_matcher_specs_fail_closed() {
             ErrorCode::InvalidSpec,
         ),
         (
+            json!({"keys": ["a"], "case_fold": "full"}),
+            ErrorCode::InvalidRule,
+        ),
+        (
+            json!({"keys": ["a"], "case_fold": "ASCII"}),
+            ErrorCode::InvalidRule,
+        ),
+        (
+            json!({"keys": ["a"], "case_fold": 1}),
+            ErrorCode::InvalidSpec,
+        ),
+        (
+            // A Unicode fold needs case-insensitive comparison to mean anything.
+            json!({"keys": ["a"], "case_insensitive": false, "case_fold": "unicode"}),
+            ErrorCode::InvalidSpec,
+        ),
+        (
             json!({"keys": ["a"], "split_camel_case": "yes"}),
             ErrorCode::InvalidSpec,
         ),
@@ -1771,6 +1853,7 @@ fn key_matcher_rejects_null_for_non_nullable_options() {
         "match_mode",
         "separators",
         "case_insensitive",
+        "case_fold",
         "split_camel_case",
         "separator_equivalence",
     ] {

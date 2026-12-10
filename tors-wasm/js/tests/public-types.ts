@@ -14,6 +14,7 @@ import {
   type FoldedFindSpansOptions,
   type FoldMode,
   type FoldedText,
+  type KeyCaseFold,
   type KeyMatcherOptions,
   type LimitExceededAction,
   type RedactorReport,
@@ -95,6 +96,18 @@ export function scrubWithHandles(): readonly string[] {
   const camelOnly: KeyMatcherOptions = { splitCamelCase: true, separators: "" };
   const equivalent: KeyMatcherOptions = { separatorEquivalence: true };
   const composed: KeyMatcherOptions = { splitCamelCase: true, separatorEquivalence: true };
+  // Case folding is a closed pair of names, and omitting it is the ASCII default
+  // (`exactOptionalPropertyTypes` forbids spelling that omission as `undefined` here;
+  // the runtime spelling is covered by the JS suite).
+  const unicodeFold: KeyCaseFold = "unicode";
+  const unicodeFolding: KeyMatcherOptions = { caseFold: unicodeFold };
+  const asciiFolding: KeyMatcherOptions = { caseFold: "ascii" };
+  // @ts-expect-error -- full folding is deliberately not a supported key fold.
+  const invalidFold: KeyCaseFold = "full";
+  // @ts-expect-error -- the options field keeps the same closed vocabulary.
+  const invalidFolding: KeyMatcherOptions = { caseFold: "full" };
+  void invalidFold;
+  void invalidFolding;
   using redactor = CompiledRedactor.fromRules(rules, { maxSpans: 8, salt: null });
   using defaultRedactor = CompiledRedactor.fromRules([Rule.prefix("q", ["q-"], null)], null);
   const limitAction: LimitExceededAction = "redact";
@@ -109,6 +122,8 @@ export function scrubWithHandles(): readonly string[] {
   using camelMatcher = CompiledKeyMatcher.fromKeys(["api"], camelOnly);
   using equivalentMatcher = CompiledKeyMatcher.fromKeys(["api_key"], equivalent);
   using composedMatcher = CompiledKeyMatcher.fromKeys(["api_key"], composed);
+  using unicodeMatcher = CompiledKeyMatcher.fromKeys(["passwd"], unicodeFolding);
+  using asciiMatcher = CompiledKeyMatcher.fromKeys(["passwd"], asciiFolding);
   void defaultRedactor;
   void throwing;
   void defaultMatcher;
@@ -126,6 +141,8 @@ export function scrubWithHandles(): readonly string[] {
   const camelMatched: string | undefined = camelMatcher.matchingKey("userApiKey");
   const equivalentMatched: string | undefined = equivalentMatcher.matchingKey("x-api-key");
   const composedMatched: string | undefined = composedMatcher.matchingKey("xApiKey");
+  const unicodeMatched: string | undefined = unicodeMatcher.matchingKey("x.pa\u017fswd");
+  const asciiMatched: string | undefined = asciiMatcher.matchingKey("x.passwd");
   const spans: readonly CompiledSpan[] = redactor.findSpans("text", false);
   const foldedOptions: FoldedFindSpansOptions = {
     mode: diMode,
@@ -148,7 +165,8 @@ export function scrubWithHandles(): readonly string[] {
     ...foldedSpans.map((span) => `${span.rule}:${span.start}-${span.end}`),
     ...defaultFoldedSpans.map((span) => span.label),
     `${matched ?? ""}:${camelMatched ?? ""}:${equivalentMatched ?? ""}`,
-    `${composedMatched ?? ""}:${count}:${foldedText}`,
+    `${composedMatched ?? ""}:${unicodeMatched ?? ""}:${asciiMatched ?? ""}`,
+    `${count}:${foldedText}`,
     String(foundFolded),
   ];
 }

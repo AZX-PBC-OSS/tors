@@ -297,6 +297,12 @@ RedactorRule = Mapping[str, Any]
 # accept.
 RedactorMatchMode = Literal["exact", "segment", "substring"]
 
+# `CompiledKeyMatcher`'s case-fold alphabet. `"unicode"` folds every scalar
+# by Unicode 17.0.0 simple case folding (`CaseFolding.txt` statuses `C` and
+# `S`) plus the `U+0130`/`U+0131` to `i` tailoring CPython's `re.IGNORECASE`
+# applies; full folding is excluded (`ß` does not match `ss`).
+KeyCaseFold = Literal["ascii", "unicode"]
+
 # The closed set of modes `fold_with_offsets` (and its `tors.aio` twin),
 # `CompiledRedactor.scrub_folded`, `CompiledRedactor.contains_folded`, and
 # `CompiledRedactor.find_spans_folded` accept.

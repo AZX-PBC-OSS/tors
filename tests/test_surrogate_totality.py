@@ -407,6 +407,32 @@ class TestKeyMatcher:
             assert matcher.is_sensitive("token" + surrogate) is False
             assert matcher.matching_key("token" + surrogate) is None
 
+    def test_unicode_fold_stays_total_and_a_surrogate_is_never_a_separator(self) -> None:
+        matcher = tors.CompiledKeyMatcher(["passwd"], case_fold="unicode")
+        for surrogate in (_HIGH, _LOW, _PAIR):
+            # The neutralized `U+FFFD` is folded as itself, so the Unicode fold
+            # still sees the registered key.
+            assert matcher.matching_key(surrogate + ".pa\u017fswd") == "passwd"
+            assert matcher.is_sensitive(surrogate + ".PA\u017fSWD") is True
+            # Neutralized 1:1, never dropped or doubled: a key spelled with
+            # exactly one `U+FFFD` per surrogate matches the surrogate.
+            replacement = "\ufffd" * len(surrogate)
+            key_with_replacement = "pa" + replacement + "sswd"
+            neutralized = tors.CompiledKeyMatcher([key_with_replacement], case_fold="unicode")
+            assert neutralized.matching_key("pa" + surrogate + "sswd") == key_with_replacement
+            # The whole-key literal path must receive the same neutralized
+            # text; it returns before the automaton path above.
+            neutralized_exact = tors.CompiledKeyMatcher(
+                [], exact_keys=[key_with_replacement], case_fold="unicode"
+            )
+            assert (
+                neutralized_exact.matching_key("pa" + surrogate + "sswd")
+                == key_with_replacement
+            )
+            # And it never separates: the run it sits in is a different key.
+            assert matcher.matching_key("pa" + surrogate + "sswd") is None
+            assert matcher.matching_key("pa\u017fswd" + surrogate) is None
+
     @pytest.mark.parametrize(
         ("entry", "options", "bounded", "unbounded"),
         [

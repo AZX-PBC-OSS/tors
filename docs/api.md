@@ -3654,6 +3654,7 @@ class CompiledKeyMatcher:
         case_insensitive: bool = True,
         split_camel_case: bool = False,
         separator_equivalence: bool = False,
+        case_fold: Literal["ascii", "unicode"] = "ascii",
     ) -> None: ...
     def matching_key(self, key: str) -> str | None: ...
     def is_sensitive(self, key: str) -> bool: ...
@@ -3698,6 +3699,32 @@ matches `x_api_key`, `x-api-key`, `x.api.key`, `xApiKey`, `apiKey`, and
 `x-apiKey` in one call, while a single-word entry such as `apikey` or
 `oauth` still matches `xApiKey` or `userOAuth`. `exact_keys` stay whole-key
 literals either way: neither flag splits them or folds their separators.
+
+The `case_fold` keyword (default `"ascii"`) selects the alphabet
+`case_insensitive` folds with. `"ascii"` folds `A-Z` only, so `passwd`
+matches `PASSWD` but not `paſswd`. `"unicode"` folds every scalar by Unicode
+17.0.0 simple case folding (`CaseFolding.txt` statuses `C` and `S`) plus the
+`U+0130`/`U+0131` to `i` tailoring CPython's `re.IGNORECASE` applies — the
+same equivalences a Python literal match sees — so `ſ`/`s`, `K`/`k`, `İ`/`i`,
+`ı`/`i`, and every Cyrillic, Greek, Latin Extended, Cherokee, Deseret, and
+Adlam pair match. It is simple folding, not full folding and not
+normalization: `ß` stays one scalar and never matches `ss`, `ﬁ` never matches
+`fi`, and no composed/decomposed pair is unified. Folding is fold-first —
+registered entries and the queried key are folded, then separator recognition
+runs in folded coordinates — so a scalar that folds to a separator letter is
+that separator (`separators="s"` makes `ſ` a separator too). The exception is
+`split_camel_case`, which stays strictly ASCII and reads the key as written:
+`K` and `ı` never split a segment even though they fold to `k` and `i`.
+Matches still report the entry's registration spelling, and a
+`case_fold="unicode"` matcher keeps a pure-ASCII query on the raw-haystack
+fast path the `"ascii"` matcher uses, without allocating a folded haystack.
+Literal-spelling resolution against a non-ASCII registration still compares
+folded scalars.
+Because Unicode folding is a case-insensitive notion, `case_fold="unicode"`
+with `case_insensitive=False` is refused; naming the default `"ascii"`
+explicitly with `case_insensitive=False` is legal. An unknown spelling raises
+`ValueError` carrying `.kind == "refused"`, exactly as an unknown
+`match_mode` does.
 
 `exact_keys` is additive and highest precedence: an entry there matches
 by whole-key equality first, whatever `match_mode` says. The constructor
@@ -3774,6 +3801,40 @@ composed.matching_key("xApiKey"), composed.matching_key("x-api-key.v1")
 # ('api_key', 'api_key')
 tors.CompiledKeyMatcher(["api_key"], match_mode="exact", separator_equivalence=True)
 # ValueError: separator_equivalence requires segment matching
+```
+
+Unicode case folding, and the fold-first interaction with the two opt-in
+segmentations:
+
+```python
+folded = tors.CompiledKeyMatcher(["passwd", "api_key", "admin"], case_fold="unicode")
+folded.matching_key("x.paſswd"), folded.matching_key("api_Key")
+# ('passwd', 'api_key')
+folded.matching_key("ADMİN"), folded.matching_key("admın")
+# ('admin', 'admin')
+folded.matching_key("paſſſwd")
+# None  (three ſ read as three s, so this is "passswd")
+tors.CompiledKeyMatcher(["passwd"]).matching_key("paſswd")
+# None  (the default fold is ASCII)
+sharp_s = tors.CompiledKeyMatcher(["ss", "ß"], case_fold="unicode")
+sharp_s.matching_key("ẞ"), sharp_s.matching_key("ß"), sharp_s.matching_key("SS")
+# ('ß', 'ß', 'ss')
+folded_separator = tors.CompiledKeyMatcher(
+    ["aſb"], separators="s", separator_equivalence=True, case_fold="unicode"
+)
+folded_separator.matching_key("aSb")
+# 'aſb'  (ſ folded to the s separator)
+camel = tors.CompiledKeyMatcher(
+    ["apikey"], split_camel_case=True, separator_equivalence=True, case_fold="unicode"
+)
+camel.matching_key("xApiKey")
+# 'apikey'  (the raw x -> A boundary still splits; K folds to k)
+tors.CompiledKeyMatcher(
+    ["key"], split_camel_case=True, separator_equivalence=True, case_fold="unicode"
+).matching_key("xApiKey")
+# None  (K never creates a camelCase boundary)
+tors.CompiledKeyMatcher(["a"], case_insensitive=False, case_fold="unicode")
+# ValueError: case_fold="unicode" requires case_insensitive=true
 ```
 
 ## `tors.Rule` / `tors.Seg` / `tors.Replace`

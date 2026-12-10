@@ -359,6 +359,28 @@ def test_redactor_match_mode_literal_covers_the_runtime_closed_set() -> None:
         )
 
 
+def test_key_case_fold_literal_covers_the_runtime_closed_set() -> None:
+    """Every advertised `KeyCaseFold` spelling is accepted by
+    `CompiledKeyMatcher`, and the matcher's refusal names exactly the
+    advertised set: the alias, the stub, and the Rust parser share one closed
+    set, so a spelling added on one side alone fails here."""
+    from typing import get_args
+
+    published = set(get_args(tors.KeyCaseFold))
+    assert published == {"ascii", "unicode"}
+    for spelling in published:
+        assert tors.CompiledKeyMatcher(["api"], case_fold=spelling).is_sensitive("API") is True
+    with pytest.raises(ValueError, match="must be one of") as exc_info:
+        tors.CompiledKeyMatcher(["api"], case_fold="__invalid__")  # type: ignore[arg-type]
+    assert getattr(exc_info.value, "kind", None) == "refused"
+    reported = _advertised_one_of(str(exc_info.value))
+    assert reported == published, (
+        f"CompiledKeyMatcher reports {sorted(reported)} while KeyCaseFold "
+        f"advertises {sorted(published)}: keep the alias and the Rust parser "
+        "in lockstep"
+    )
+
+
 def test_fold_mode_literal_covers_the_runtime_closed_set() -> None:
     """Every advertised `FoldMode` folds through `fold_with_offsets` (sync
     and `tors.aio` twin), `CompiledRedactor.scrub_folded`,
