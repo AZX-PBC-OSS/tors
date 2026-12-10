@@ -1,16 +1,19 @@
-"""Tors-native end-to-end suite for the pydantic round-trip.
+"""Tors-native end-to-end suite for the pydantic round-trip and assembled pipeline.
 
 Provenance: this file is tors-native (no upstream twin). It proves the
 real-world agent pattern end to end: a pydantic v2 model goes straight into
 ``schema=`` (the runtime calls ``Model.model_json_schema()`` itself),
 damaged LLM output is repaired against it, and the result round-trips
-through ``Model.model_validate``. Upstream ``json_repair`` 0.63.4 by Stefano
-Baccianella (MIT, https://github.com/mangiucugna/json_repair) is context
-only: its ``schema=`` accepts pydantic v2 models too, but the agent
-round-trip pattern is tors-native scope (tors additionally injects field
-defaults/default-factories into the generated schema and skips the phantom
-alias-name entries upstream creates: see design §9). Contract:
-design-json-repair-port.md §§4, 6, 8.
+through ``Model.model_validate``. It also pins the assembled composition
+behind those entry points: the CommonMark fence pre-pass feeding the batch
+repair parser and schema alignment, the ``deadline_ms`` budget bounding the
+composed call, and streaming/batch agreement on the same payloads. Upstream
+``json_repair`` 0.63.4 by Stefano Baccianella (MIT,
+https://github.com/mangiucugna/json_repair) is context only: its ``schema=``
+accepts pydantic v2 models too, but the agent round-trip pattern is
+tors-native scope (tors additionally injects field defaults/default-factories
+into the generated schema and skips the phantom alias-name entries upstream
+creates: see design §9). Contract: design-json-repair-port.md §§4, 6, 8.
 """
 
 from __future__ import annotations
@@ -21,7 +24,7 @@ from typing import Any, Literal
 
 import pytest
 
-from tors import repair_json, repair_json_diagnostics, repair_json_loads
+from tors import JsonRepairer, repair_json, repair_json_diagnostics, repair_json_loads
 
 pydantic = pytest.importorskip("pydantic")
 
@@ -188,6 +191,119 @@ class TestObservability:
         raw = 'Here is your review:\n```json\n{"name": "x", "rating": "4",}\n```\nHope this helps!'
         text = repair_json(raw, schema=ProductReview)
         assert json.loads(text) == repair_json_loads(raw, schema=ProductReview)
+
+
+# Positive and finite but rounds to Duration::ZERO at the native boundary, so
+# deadline checks fire deterministically on the first check: no wall-clock race.
+_EXPIRED_DEADLINE_MS = 1e-9
+# Far larger than any repair this suite drives, so the budget is a no-op.
+_GENEROUS_DEADLINE_MS = 1e9
+
+
+class TestFencedPipelineAssembly:
+    """The assembled batch pipeline through the real entry points: the
+    CommonMark fence pre-pass unwraps one wrapping fence, and the batch
+    repair parser repairs and schema-aligns the payload. Every fence
+    spelling of the same damaged payload must land where the non-fenced
+    payload lands, and the deadline must bound the composed call.
+    """
+
+    # Bare keys, trailing commas, and string-typed numbers: the repair
+    # parse and the schema alignment both have to run for this to land on
+    # _WANT, and the fence unwrap has to hand them the payload intact.
+    _DAMAGED = '{order_id: "A-1", items: [{sku: "w-1", qty: "2", price: 3.5},], total: "19.99",}'
+    _WANT = {
+        "order_id": "A-1",
+        "items": [{"sku": "w-1", "qty": 2, "price": 3.5}],
+        "total": 19.99,
+    }
+
+    _FENCE_SHAPES = {
+        "fence-json": ("```json", "```"),
+        "fence-untagged": ("```", "```"),
+        "fence-tilde": ("~~~json", "~~~"),
+        "fence-indented": ("  ```json", "  ```"),
+    }
+
+    def test_non_fenced_baseline_repairs_against_the_model(self) -> None:
+        value = repair_json_loads(self._DAMAGED, schema=Order)
+        assert value == self._WANT
+        assert Order.model_validate(value).total == 19.99
+
+    @pytest.mark.parametrize("shape", sorted(_FENCE_SHAPES))
+    def test_fenced_malformed_payload_lands_on_the_baseline(self, shape: str) -> None:
+        opener, closer = self._FENCE_SHAPES[shape]
+        value = repair_json_loads(f"{opener}\n{self._DAMAGED}\n{closer}", schema=Order)
+        assert value == self._WANT
+        Order.model_validate(value)
+
+    @pytest.mark.parametrize("terminator", ["\n", ""], ids=["newline", "no-final-newline"])
+    def test_crlf_fenced_payload_repairs_with_or_without_a_final_newline(
+        self, terminator: str
+    ) -> None:
+        raw = f"```json\r\n{self._DAMAGED}\r\n```{terminator}"
+        assert repair_json_loads(raw, schema=Order) == self._WANT
+
+    def test_diagnostics_agree_across_the_fence_boundary(self) -> None:
+        fenced = f"```json\n{self._DAMAGED}\n```"
+        value, diags = repair_json_diagnostics(fenced, schema=Order)
+        assert value == self._WANT
+        assert diags == repair_json_diagnostics(self._DAMAGED, schema=Order)[1]
+        assert any(d["action"] == "coerce" for d in diags)
+
+    def test_expired_deadline_bounds_the_fenced_pipeline(self) -> None:
+        fenced = f"```json\n{self._DAMAGED}\n```"
+        for call in (repair_json, repair_json_loads, repair_json_diagnostics):
+            with pytest.raises(TimeoutError, match="deadline exceeded"):
+                call(fenced, schema=Order, deadline_ms=_EXPIRED_DEADLINE_MS)
+
+    def test_generous_deadline_preserves_the_unbounded_answer(self) -> None:
+        fenced = f"```json\n{self._DAMAGED}\n```"
+        assert (
+            repair_json_loads(fenced, schema=Order, deadline_ms=_GENEROUS_DEADLINE_MS) == self._WANT
+        )
+
+
+class TestStreamingBatchParity:
+    """The streaming surface (``JsonRepairer``) finalizes to the batch
+    engine's answer on the same damaged payloads the batch pipeline
+    repairs: the cross-slice consistency every token-stream consumer
+    depends on. The fence pre-pass is batch-side only (a documented
+    streaming divergence), so a fenced shape reaches the stream through
+    its garbage-skip instead: the single-fence container payloads below
+    land on the same text either way, and are pinned here. The stream's
+    divergence classes keep their documented shapes inside a fence too
+    (a fenced top-level scalar recovers to ``"hi"`` in the engine and to
+    the empty sentinel in the stream), so they are deliberately not
+    asserted.
+    """
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            '{order_id: "A-1", items: [], total: "19.99",}',
+            '```json\n{order_id: "A-1", items: [], total: "19.99",}\n```',
+            '~~~json\n{order_id: "A-1", items: [], total: "19.99",}\n~~~',
+            '```json\n{order_id: "A-1", items: [1, 2,, "trunc"',
+            'Here:\n```json\n{"name": "x", "rating": "4",}\n```\nHope this helps!',
+        ],
+        ids=["bare", "fenced", "tilde-fenced", "fenced-truncated", "prose-fenced"],
+    )
+    def test_stream_end_matches_batch_repair(self, raw: str) -> None:
+        repairer = JsonRepairer()
+        repairer.push(raw)
+        assert repairer.end() == repair_json(raw)
+
+    def test_prose_fenced_parity_survives_every_chunk_boundary(self) -> None:
+        # A fence opener split across pushes can otherwise leave its info
+        # string in a provisional top-level token and change garbage-skip.
+        raw = 'Here:\n```json\n{"name": "x", "rating": "4",}\n```\nHope this helps!'
+        want = repair_json(raw)
+        for split in range(len(raw) + 1):
+            repairer = JsonRepairer()
+            repairer.push(raw[:split])
+            repairer.push(raw[split:])
+            assert repairer.end() == want, f"split at {split}"
 
 
 class TestModelEdgeCases:
