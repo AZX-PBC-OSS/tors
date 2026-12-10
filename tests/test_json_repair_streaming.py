@@ -759,6 +759,12 @@ DIVERGENCES = [
     # probe is gated on non-comma trailing content, so the repair lane
     # decided and the element dropped; the stream's local rule kept it
     ('[[] , 1] ,', '[1]', '[[], 1]'),
+    # ancestor or unrelated syntax error outside a properly closed inner
+    # array: batch repair_json drops off its strict fast path onto its
+    # repair lane and drops whitespace-followed empty elements inside the
+    # inner array, while JsonRepairer's local per-array rule keeps them
+    ('{a: [[] , []]}', '{"a": [[]]}', '{"a": [[], []]}'),
+    ('{"a": [[] , []] ,}', '{"a": [[]]}', '{"a": [[], []]}'),
     # the object-lane comma classification: a comma after a bare VALUE
     # word belongs to the string when the next member's key is
     # garbage-led — the engine's whole-text classifier absorbs the tail

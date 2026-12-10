@@ -3900,8 +3900,8 @@ mod tests {
     #[test]
     fn overlapping_literal_separators_chunk_identically_to_the_reference() {
         // The row lists feed the window walk's cut ranking and its
-        // leading-separator skip, so the overlapping needles and the
-        // borderless separators the ticket names are swept end to end
+        // leading-separator skip, so the overlapping needles and
+        // common borderless separators are swept end to end
         // through the real entry point against the eager reference.
         let texts = [
             "First, second, third.\r\nnext, line\r\n\r\naaaa abaaba %%%%ab%%%% abababab",

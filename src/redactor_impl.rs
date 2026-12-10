@@ -113,6 +113,15 @@
 //! past `max_input_chars` or `max_spans` instead of silently truncating a
 //! report.
 //!
+//! Non-thrashing scans allocate zero dense memo bytes. When a rule's sparse
+//! walk budget is exceeded on adversarial or repetitive text, a thrashing slot
+//! promotes at most once per rule scan to a transient dense table (`~4N` bytes
+//! per promoted charset `RunTable`, `~4N` per promoted `OverlapSuffix`, and up
+//! to `~12N` per promoted `DisjointSuffix` for inputs `< 4 GiB`, dropped as
+//! soon as that rule finishes) to preserve guaranteed O(N) DoS immunity.
+//! Operators bounding worst-case transient memory on untrusted multi-MiB
+//! inputs should set `max_input_chars` (default `None`).
+//!
 //! [`LimitPolicy::Redact`] turns exactly the three bounded-work refusals
 //! (input, character, and span limits) into a fail-closed answer: `scrub`
 //! returns the configured replacement and `contains` answers `true`, while
@@ -715,10 +724,14 @@ impl Seg {
     }
 }
 
-/// Bytes of walking one memo slot may charge before it pays for a dense table.
-/// Above it the table costs less than the walking it replaces; below it the
-/// sparse bookkeeping stays a bounded constant per slot instead of an O(text)
-/// allocation on a scan that only ever probes a few positions.
+/// Bytes of walking one memo slot may charge before it pays for a transient
+/// dense table (`~4N` bytes per promoted charset `RunTable`, `~4N` per
+/// promoted `OverlapSuffix`, up to `~12N` per promoted `DisjointSuffix` for
+/// inputs `< 4 GiB`, dropped when the rule scan finishes). Above this budget
+/// the table costs less than the walking it replaces and preserves O(N) DoS
+/// immunity; below it the sparse bookkeeping stays a bounded constant per slot
+/// with zero dense allocation. Operators bounding peak transient memory on
+/// untrusted multi-MiB inputs should set `max_input_chars`.
 const MIN_MEMO_BUDGET: usize = 4096;
 
 /// The index a slot table holds where it has no answer.
@@ -1148,13 +1161,13 @@ impl DisjointSuffix {
 /// char-boundary floor can never back off onto it — and is followed by the one
 /// delimiter the next part starts after: a constant stride of
 /// `max_part_len + 1`. So per position a chain is fully described by how many
-/// parts it holds and where its last part ends.
+/// parts it holds; its last part starts at `pos + (count - 1) * stride` and
+/// its end comes from one O(1) lookup against the already-promoted dense
+/// `RunTable`.
 struct OverlapSuffix {
     /// Parts in the chain starting at each position; 0 where no part starts (in
     /// particular wherever the first part is shorter than `min_part_len`).
     count: IndexBuf,
-    /// End of each position's last part.
-    final_end: IndexBuf,
     /// `max_part_len + 1`.
     stride: usize,
 }
@@ -1168,7 +1181,6 @@ impl OverlapSuffix {
         let len = bytes.len();
         let compact = len < u32::MAX as usize;
         let mut count = IndexBuf::new(len + 1, 0, compact);
-        let mut final_end = IndexBuf::new(len + 1, 0, compact);
         for (pos, _) in text.char_indices().rev() {
             let part = part_len_at(pos, &key.charset, key.max_part_len, runs);
             if part < key.min_part_len {
@@ -1177,15 +1189,12 @@ impl OverlapSuffix {
             let end = pos + part;
             if part == cap && bytes.get(end) == Some(&key.delim) && count.get(end + 1) > 0 {
                 count.set(pos, count.get(end + 1) + 1);
-                final_end.set(pos, final_end.get(end + 1));
             } else {
                 count.set(pos, 1);
-                final_end.set(pos, end);
             }
         }
         Self {
             count,
-            final_end,
             stride: cap + 1,
         }
     }
@@ -1195,7 +1204,9 @@ impl OverlapSuffix {
         bytes: &[u8],
         pos: usize,
         delim: u8,
+        charset: &Charset,
         window: DelimitedWindow,
+        runs: &mut RunTable<'_>,
     ) -> Option<usize> {
         let available = self.count.get(pos);
         if available < window.min_parts {
@@ -1205,7 +1216,8 @@ impl OverlapSuffix {
             .max_parts
             .map_or(available, |limit| available.min(limit));
         let mut end = if used == available {
-            self.final_end.get(pos)
+            let last_start = pos.checked_add((available - 1).checked_mul(self.stride)?)?;
+            last_start + part_len_at(last_start, charset, Some(self.stride - 1), runs)
         } else {
             pos.checked_add((used - 1).checked_mul(self.stride)?)?
                 .checked_add(self.stride - 1)?
@@ -1286,12 +1298,16 @@ fn next_boundary(text: &str, pos: usize) -> usize {
     next
 }
 
-/// The per-scan memo of maximal charset runs and delimited part chains: one
-/// lazily-filled run slot per distinct charset in the rule plus one chain slot
-/// per distinct `Delimited` geometry. Each slot answers sparsely until the work
-/// it charges passes its budget, then promotes once to a dense table — so both
-/// `segment` and `context` rules stay strictly O(n) whatever order their
-/// candidates ask in, and pay no O(text) table on a scan that never thrashes.
+/// The per-rule-scan memo of maximal charset runs and delimited part chains:
+/// one lazily-filled run slot per distinct charset in the rule plus one chain
+/// slot per distinct `Delimited` geometry. Non-thrashing scans allocate zero
+/// dense bytes; each thrashing slot promotes at most once per rule scan to a
+/// transient dense table (`~4N` bytes per promoted charset `RunTable`, `~4N`
+/// per promoted `OverlapSuffix`, up to `~12N` per promoted `DisjointSuffix`
+/// for inputs `< 4 GiB`, dropped when that rule finishes) — keeping both
+/// `segment` and `context` rules strictly O(N) whatever order their candidates
+/// ask in. Operators bounding peak transient memory on untrusted multi-MiB
+/// inputs should set `max_input_chars` (default `None`).
 struct RunMemo<'a> {
     runs: RunTable<'a>,
     delimited: Vec<(DelimitedKey, DelimitedSlot)>,
@@ -1391,14 +1407,17 @@ impl<'a> RunMemo<'a> {
                     return dense.match_at(bytes, pos, delim, window);
                 }
                 DelimitedSlot::Overlap(dense) => {
-                    return dense.match_at(bytes, pos, delim, window);
+                    return dense.match_at(bytes, pos, delim, &key.charset, window, &mut self.runs);
                 }
                 DelimitedSlot::Sparse { walked } => {
-                    // A non-ASCII delimiter byte can neither continue a chain
-                    // for certain nor satisfy the stride invariants below, and
-                    // every rule surface rejects it (`delim` must be one ASCII
-                    // byte), so such a slot stays on the exact walk and is
-                    // never bounded by a budget it cannot promote out of.
+                    // `Seg::validate` permits non-ASCII `delim` bytes in Rust.
+                    // A non-ASCII delimiter byte can neither guarantee a char
+                    // boundary at `end + 1` nor satisfy the dense stride
+                    // invariants below, so this `delim.is_ascii()` guard is
+                    // load-bearing: it keeps non-ASCII delimiter walks on the
+                    // exact char-boundary-safe sparse path (O(1) per part once
+                    // runs are memoized) instead of promoting into an unsound
+                    // dense table.
                     let allowed = if key.delim.is_ascii() {
                         self.delimited_budget.saturating_sub(*walked)
                     } else {
@@ -1431,7 +1450,8 @@ impl<'a> RunMemo<'a> {
                             "an uncapped in-charset delimiter takes the single-part answer above",
                         );
                         let dense = OverlapSuffix::build(text, key, cap, &mut self.runs);
-                        let result = dense.match_at(bytes, pos, delim, window);
+                        let result =
+                            dense.match_at(bytes, pos, delim, &key.charset, window, &mut self.runs);
                         (DelimitedSlot::Overlap(dense), result)
                     } else {
                         let dense = DisjointSuffix::build(text, key, &mut self.runs);

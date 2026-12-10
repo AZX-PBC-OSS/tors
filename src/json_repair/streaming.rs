@@ -218,8 +218,8 @@
 //!   re-parses as the next element — the skip ate exactly one char —
 //!   `[...e` to `["e"]`, `[1, ...E` to `[1, "E"]`) and the strictly-empty item whose next char
 //!   is not a separator (`[[] ,` -> `[]`, `[[] , 1` -> `[1]`).
-//! - **The strictly-empty element's drops are LOCAL to their own
-//!   array's closing shape**: the element's one-char skip decision (the engine's
+//! - **The strictly-empty element's drops follow `JsonRepairer`'s local
+//!   per-array rule**: the element's one-char skip decision (the engine's
 //!   `parse_array_items` skip reads the char right after the element)
 //!   resolves per char —
 //!   a `,` or the array's closer DIRECTLY keeps the element finally
@@ -229,21 +229,25 @@
 //!   one preceded (the char re-parses as the next member/item:
 //!   `[[] x, 1]` -> `["x", 1]`), else the char itself (`[[]x]` ->
 //!   `[]`). A held decision (whitespace seen) converts to a deferred
-//!   MARK at the next `,`/closer, and the mark's fate is the ARRAY'S
-//!   OWN closing shape, decided at that array's pop: a TRAILING
+//!   MARK at the next `,`/closer, and `JsonRepairer` decides each mark's
+//!   fate from the ARRAY'S OWN closing shape at that array's pop: a TRAILING
 //!   separator where a value was required drops it (`[[] ,]` -> `[]`,
 //!   `[1, [] ,]` -> `[1]`, `{"a": [[] ,]}` -> `{"a": []}` — a trailing
 //!   comma is never strict-valid, so neither fast path can cover the
 //!   array and the engine's repair lane decided it); a PROPER close
-//!   keeps it (`[[] , 1]` -> `[[], 1]`, `[true, [] , 1]`,
-//!   `[[] ]` -> `[[]]`, `{"a": ["" , 1]}` -> `{"a": ["", 1]}` — the
-//!   whole-input `json.loads` fast path and the strict-suffix probe
-//!   keep every element of an array whose own body is strict-valid,
-//!   trailing garbage after the valid root included: `[[] , 1] x` ->
-//!   `[[], 1]`); and a CUT root (the root never closed) drops every
-//!   mark still alive, properly-closed arrays' marks included — the
-//!   repair lane decided the whole parse there (`[[], [[] , 2], 3` ->
-//!   `[[], [2], 3]`). The PAREN TAINT never defers: a paren-derived
+//!   keeps it, matching batch `repair_json` on self-contained
+//!   strict-valid documents and valid-root-plus-garbage inputs (`[[] , 1]`
+//!   -> `[[], 1]`, `[true, [] , 1]`, `[[] ]` -> `[[]]`, `{"a": ["" , 1]}`
+//!   -> `{"a": ["", 1]}`, `[[] , 1] x` -> `[[], 1]`); and a CUT root (the
+//!   root never closed) drops every mark still alive, properly-closed
+//!   arrays' marks included — the repair lane decided the whole parse
+//!   there (`[[], [[] , 2], 3` -> `[[], [2], 3]`). By contrast, an
+//!   ancestor or unrelated syntax error outside a properly closed inner
+//!   array (e.g. `{"a": [[] , []] ,}` or `{a: [[] , []]}`) forces batch
+//!   `repair_json` off its strict fast path onto its repair lane and drops
+//!   whitespace-followed empty elements inside that inner array, whereas
+//!   `JsonRepairer`'s local per-array rule keeps them (see Scope below).
+//!   The PAREN TAINT never defers: a paren-derived
 //!   empty group, or any element inside a paren's parse, drops on the
 //!   first char whatever it is (the tuple grammar is never
 //!   strict-valid, so the repair lane always decides: `[() ]` -> `[]`,
@@ -408,6 +412,15 @@
 //!   decided and the element dropped (`[[] , 1] ,` -> the engine `[1]`);
 //!   the stream's local rule kept it (`[[], 1]`). Any other trailing
 //!   garbage keeps on both sides.
+//! - **Ancestor or unrelated syntax errors around a properly closed
+//!   array**: `JsonRepairer`'s local per-array rule matches batch
+//!   `repair_json` on self-contained strict-valid documents and cut
+//!   streams, but an ancestor or unrelated syntax error (such as an
+//!   unquoted key or outer trailing comma) forces batch `repair_json` off
+//!   its strict fast path onto its repair lane and drops
+//!   whitespace-followed empty elements even inside a properly closed
+//!   inner array (`{a: [[] , []]}` and `{"a": [[] , []] ,}` -> batch
+//!   `{"a": [[]]}`, stream `{"a": [[], []]}`).
 //! - **The unquoted-value `}`-absorption without the ws**: a non-strict
 //!   run VALUE at an object's close absorbs the object's own `}` when
 //!   the tail past it holds two chars before the next `}`
@@ -541,10 +554,16 @@ pub struct StreamingRepairer {
     /// because the WHOLE-INPUT `json.loads` fast path and the strict-
     /// suffix probe keep the element whenever the text (or the initial
     /// container plus junk) ends up one strict JSON value. The marks'
-    /// fate is the LOCAL rule of `empty_pending`'s doc: each mark's own
-    /// array's closing shape decides at that array's pop, and a cut
-    /// (the root never closed) drops every mark still alive. Drained
-    /// by `render_closed` (pure, local).
+    /// fate follows `JsonRepairer`'s local per-array rule (see
+    /// `EmptyPending` and the module's Scope docs): each mark's own
+    /// array's closing shape decides at that array's pop, and a cut (the
+    /// root never closed) drops every mark still alive. This matches batch
+    /// `repair_json` on self-contained strict-valid documents and cut
+    /// streams, while an ancestor or unrelated syntax error that forces
+    /// batch `repair_json` onto its repair lane (e.g. `{"a": [[] , []] ,}`
+    /// or `{a: [[] , []]}`) drops whitespace-followed empty elements even
+    /// inside a properly closed inner array. Drained by `render_closed`
+    /// (pure, local).
     empty_marks: Vec<EmptyMark>,
     /// The strictly-empty element's deferred one-char decision; see
     /// `EmptyPending`. Armed when a strictly-empty element (an empty
@@ -3439,22 +3458,24 @@ impl StreamingRepairer {
         }
         // The deferred strictly-empty element drops (the engine's array
         // skip; see `empty_marks`). Every mark still alive at close time
-        // drops, and that is the LOCAL rule the engine's own decision
-        // procedure reduces to: a mark whose array closed with a
-        // TRAILING separator where a value was required stays alive
-        // (`dropped` recorded at that array's pop -- a trailing comma is
-        // never strict-valid, so no fast path can cover the array and the
-        // repair lane's skip fired), and a CUT root (the root never
-        // closed) drains every mark still alive, the properly-closed
-        // arrays' marks included -- the engine's repair lane decided the
-        // whole parse there (the whole-input `json.loads` fast path and
-        // the strict-suffix probe both need a closed root or a decodable
-        // container). A mark whose array closed PROPERLY was
-        // resolved-keep at the root's own close (`pop_frame`'s retain)
-        // and never gets here. The one-char decision still armed
-        // (`empty_pending`: the element was the input's last token) joins
-        // the marks as the newest span: the element was pending at the
-        // cut, the cut class.
+        // drops under `JsonRepairer`'s local per-array streaming rule
+        // (matching batch `repair_json` on self-contained strict-valid
+        // documents and cut streams, whereas an ancestor or unrelated
+        // syntax error forcing batch `repair_json` onto its repair lane,
+        // such as `{"a": [[] , []] ,}` or `{a: [[] , []]}`, drops
+        // whitespace-followed empty elements even inside a properly closed
+        // inner array): a mark whose array closed with a TRAILING separator
+        // where a value was required stays alive (`dropped` recorded at
+        // that array's pop -- a trailing comma is never strict-valid, so no
+        // fast path can cover the array and the repair lane's skip fired),
+        // and a CUT root (the root never closed) drains every mark still
+        // alive, the properly-closed arrays' marks included -- the engine's
+        // repair lane decided the whole parse there. A mark whose array
+        // closed PROPERLY was resolved-keep at the root's own close
+        // (`pop_frame`'s retain) and never gets here. The one-char decision
+        // still armed (`empty_pending`: the element was the input's last
+        // token) joins the marks as the newest span: the element was
+        // pending at the cut, the cut class.
         {
             let mut marks: Vec<EmptyMark> = self
                 .empty_marks
@@ -4827,15 +4848,18 @@ mod tests {
 
     #[test]
     fn the_strictly_empty_drops_are_local_to_their_arrays_closing_shape() {
-        // THE LOCAL RULE: a deferred strictly-empty element drops iff
-        // its OWN array closed on a trailing separator (a `,` where a
-        // value was required -- the repair lane decided that array, no
-        // fast path can cover it), or the stream cut with it pending,
-        // or the paren taint holds (a paren-derived element, or a
-        // paren anywhere enclosing it: the tuple grammar is never
-        // strict-valid). A proper array close keeps it (the fast
-        // paths do), trailing garbage after a valid root included.
-        // Byte-exact against the engine for every family.
+        // `JsonRepairer`'s local per-array streaming rule: a deferred
+        // strictly-empty element drops iff its OWN array closed on a
+        // trailing separator (a `,` where a value was required -- the
+        // repair lane decided that array, no fast path can cover it), or
+        // the stream cut with it pending, or the paren taint holds (a
+        // paren-derived element, or a paren anywhere enclosing it: the
+        // tuple grammar is never strict-valid). A proper array close keeps
+        // it, matching batch `repair_json` on self-contained strict-valid
+        // documents, valid-root-plus-garbage inputs, and cut streams (an
+        // ancestor or unrelated syntax error outside the array forces batch
+        // `repair_json` onto its repair lane and drops the element; see
+        // Scope). Byte-exact against the engine for every family below.
         for text in [
             // the trailing-separator drops (the array's own closer)
             "[[] ,]",

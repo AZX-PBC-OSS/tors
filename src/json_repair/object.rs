@@ -1314,6 +1314,48 @@ mod tests {
     }
 
     #[test]
+    fn escaped_object_splice_clears_the_fence_closing_quote_cache() {
+        // The first object's value ends with an escaped quote before `}``` `,
+        // reaching `brace_before_code_fence_belongs_to_string` and warming
+        // `fence_closing_quote_cache['"'] = Some((abs_start, None))` because
+        // every subsequent `"` in the initial buffer is backslash-escaped.
+        // The second object then enters `repair_empty_object_result` and
+        // unescapes `\"` -> `"` in place, creating a real closing quote after
+        // its own `}``` ` fence (the `\n` escape keeps the reparsed string on
+        // `scan_string_body`). If the splice did not clear
+        // `fence_closing_quote_cache`, the stale `None` entry would misread
+        // the second fence as closing the object early and truncate `"y\n}```"`
+        // to `"y"`.
+        assert_eq!(
+            parse_ok(r#"[{"a": "\"x\"}```, {\"b\": \"y\n}```\"}"#),
+            a(vec![
+                obj(&[("a", s(r#""x""#))]),
+                obj(&[("b", s("y\n}```"))]),
+            ])
+        );
+    }
+
+    #[test]
+    fn duplicate_key_split_splice_clears_the_parser_lookahead_memo() {
+        // The first object's value contains a `"` inside a compact `[...]`
+        // character class, warming `lookahead_cache` for `']'` with the
+        // initial absolute position of the outer array's closing `]`. The
+        // uncomma'd duplicate `"a"` key then triggers
+        // `split_object_on_duplicate_key`, inserting `{` and shifting the
+        // closing `]` right by one position. The second object's value checks
+        // `quote_belongs_to_regex_character_class` via the same `']'` lookup;
+        // a stale cache entry points at `}` instead of `]`, misclassifying the
+        // interior quote and absorbing the trailing `"}` into the string.
+        assert_eq!(
+            parse_ok(r#"[{"a": "[x" y" "a": "[c" d"}]"#),
+            a(vec![
+                obj(&[("a", s(r#"[x" y"#))]),
+                obj(&[("a", s(r#"[c" d"#))]),
+            ])
+        );
+    }
+
+    #[test]
     fn comma_merged_object_fragments_hit_the_depth_cap_not_the_stack() {
         // `{"a":1}` + `, "k":1}` * N recurses through complete_object_parse's
         // comma-merge continuation; without the depth guard it overflows the

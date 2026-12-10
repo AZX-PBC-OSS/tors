@@ -4733,16 +4733,19 @@ the parse ending on a `.`: the cut's open string ` [\r\r"...` to `[]`,
 a bare number-run `[1, ...` to `[1]`, the closed `["..."]` element
 staying) and the strictly-empty item whose next char is not a separator
 (`[[] ,` to `[]`, `[[] , 1` to `[1]`, the comma directly after the
-element keeping it — the decision is LOCAL to the element's own array's
-closing shape: a trailing separator where a value was required drops it
-(`[[] ,]` to `[]`, `[1, [] ,]` to `[1]`, `{"a": [[] ,]}` to
-`{"a": []}` — a trailing comma is never strict-valid, so neither fast
-path can cover the array and the repair lane's skip fired), a proper
-close keeps it through the whole-input `json.loads` fast path and the
-strict-suffix probe (`[[] , 1]` to `[[], 1]`, `[true, [] , 1]`,
-`[[] ]` to `[[]]`, `{"a": ["" , 1]}` to `{"a": ["", 1]}`, trailing
-garbage after the valid root included: `[[] , 1] x` to `[[], 1]`), a
-cut root drops every mark still alive (`[[], [[] , 2], 3` to
+element keeping it — `JsonRepairer`'s streaming rule is LOCAL to the
+element's own array's closing shape: a trailing separator where a value was
+required drops it (`[[] ,]` to `[]`, `[1, [] ,]` to `[1]`, `{"a": [[] ,]}` to
+`{"a": []}` — a trailing comma is never strict-valid, so neither fast path can
+cover the array and the repair lane's skip fired), a proper close keeps it
+matching batch `repair_json` on self-contained strict-valid documents and
+valid-root-plus-garbage inputs (`[[] , 1]` to `[[], 1]`, `[true, [] , 1]`,
+`[[] ]` to `[[]]`, `{"a": ["" , 1]}` to `{"a": ["", 1]}`, `[[] , 1] x` to
+`[[], 1]`) — note that an ancestor or unrelated syntax error that forces batch
+`repair_json` off its strict fast path onto its repair lane (such as
+`{"a": [[] , []] ,}` or `{a: [[] , []]}`) drops whitespace-followed empty
+elements even inside a properly closed inner array where `JsonRepairer` keeps
+them — a cut root drops every mark still alive (`[[], [[] , 2], 3` to
 `[[], [2], 3]`), a whitespace-held decision followed by anything but a
 separator drops with the stall guard eating the whitespace (the char
 re-parsing as the next member: `[[] x, 1]` to `["x", 1]`) or the char
