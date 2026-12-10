@@ -23,6 +23,11 @@ reason where a surface has not landed yet: the skips disappear the moment the
 implementation arrives, and the tests then hold it. The suite imports the
 payload surface from ``tors_documents`` (the tors-documents wheel) and skips
 cleanly when the payload wheel is not installed.
+
+PDF-only surfaces and page-level geometry/extraction lanes sit in sibling
+modules: tests/test_documents_pdf_surfaces.py,
+tests/test_documents_page_layout.py, and
+tests/test_documents_page_extract.py.
 """
 
 from __future__ import annotations

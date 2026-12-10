@@ -37,7 +37,7 @@ from documents_gates import (  # noqa: E402
     check_text_clean,
 )
 
-from documents import ENGINES_CORPUS, ENGINES_FILENAMES, oracle_lines  # noqa: E402
+from documents import ENGINES_CORPUS, materialize_engine, oracle_lines  # noqa: E402
 
 try:
     from tors_documents import NeedsOcrError, to_markdown, to_text
@@ -142,13 +142,12 @@ def run(
         for kind in sorted(ENGINES_CORPUS):
             if kind_filter is not None and kind != kind_filter:
                 continue
-            path = root / ENGINES_FILENAMES[kind]
-            path.write_bytes(ENGINES_CORPUS[kind])
+            fixture_path = materialize_engine(root, kind)
             truth = _oracle_truth(kind)
             for backend in BACKENDS:
                 for mode in ("markdown", "text"):
                     if _selected(kind, backend, mode):
-                        rows.append(_gate_cell(kind, backend, mode, str(path), truth))
+                        rows.append(_gate_cell(kind, backend, mode, fixture_path, truth))
         for kind, generator in sorted(GENERATORS.items()):
             if kind_filter is not None and kind != kind_filter:
                 continue

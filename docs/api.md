@@ -11067,7 +11067,7 @@ report.encrypted, report.permissions
 # (False, None): no /Encrypt dict, no /P to report
 
 # an RC4-128 user-locked fixture (the helper in tests/documents.py, the
-# same bytes the fail-closed door tests pin)
+# same behavioral fixture the fail-closed door tests use)
 from documents import encrypted_pdf
 
 report = tors.documents.pdf_security(data=encrypted_pdf())
