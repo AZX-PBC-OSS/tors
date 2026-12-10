@@ -26,6 +26,7 @@ from documents import (
     _xlsx_package,
     _xlsx_temporal_package,
     generate_docx_blocks,
+    generate_docx_merge_grid,
     generate_docx_structure,
     generate_html_fragment,
     generate_html_nodes,
@@ -181,6 +182,32 @@ class TestDocumentStructure:
         assert (docx.footnotes, docx.endnotes, docx.comments) == (1, 0, 0)
         assert len(docx.unreadable_parts) == 1
         assert "header1.xml" in docx.unreadable_parts[0]
+        assert docx.entries_truncated is False
+
+    def test_docx_merge_grid_geometry_is_pinned(self) -> None:
+        """The merge-geometry walk over one adversarial table, through the
+        real ``document_structure`` entry point: the gridSpan accumulation
+        puts the second cell at col 2, a hostile ``w:gridSpan="2000"``
+        rides clamped at 1000 (the raw layer's own ceiling), ADJACENT
+        restarts span independently (only the one with a same-column
+        Continue below walks a span), the continuation-only row leaves the
+        second restart at span 1 (its column is missing below), and an
+        orphan continue plus an unmerged cell each stay span 1. The grid
+        metadata stays complete (4×4) with ``entries_truncated`` false."""
+        docx = document_structure(data=generate_docx_merge_grid()).payload
+        grid = docx.blocks[0].table
+        assert (grid.rows, grid.cols) == (4, 4)
+        assert [
+            (cell.row, cell.col, cell.row_span, cell.col_span) for cell in grid.cells
+        ] == [
+            (0, 0, 1, 2),
+            (0, 2, 1, 1000),
+            (1, 0, 2, 1),
+            (1, 1, 1, 1),
+            (2, 0, 1, 1),
+            (3, 0, 1, 1),
+            (3, 1, 1, 1),
+        ]
         assert docx.entries_truncated is False
 
     def test_docx_markdown_parity_is_the_outline_subset(self, tmp_path: Path) -> None:

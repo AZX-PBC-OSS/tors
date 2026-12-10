@@ -1938,6 +1938,41 @@ def generate_docx_cells(cells: int) -> bytes:
     )
 
 
+def generate_docx_merge_grid() -> bytes:
+    """One 4-column docx table carrying the merge geometry the structure
+    grid must survive in a single walk: a gridSpan pair, a hostile
+    gridSpan (the raw layer's clamp), ADJACENT vMerge restarts, a
+    continuation-only row (the below row missing the restart's column),
+    an orphan continue, and an unmerged cell. Consumed by the structure
+    suite's merge-geometry pin."""
+    rows = (
+        '<w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p/></w:tc>'
+        '<w:tc><w:tcPr><w:gridSpan w:val="2000"/></w:tcPr><w:p/></w:tc></w:tr>'
+        '<w:tr><w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p/></w:tc>'
+        '<w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p/></w:tc></w:tr>'
+        '<w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc></w:tr>'
+        '<w:tr><w:tc><w:p/></w:tc>'
+        '<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc></w:tr>'
+    )
+    document = (
+        _XML_DECL
+        + f'<w:document xmlns:w="{_W_NS}"><w:body>'
+        + '<w:tbl><w:tblPr/><w:tblGrid>'
+        + '<w:gridCol w:w="1000"/>' * 4
+        + "</w:tblGrid>"
+        + rows
+        + "</w:tbl>"
+        + "</w:body></w:document>"
+    )
+    return _zip_bytes(
+        [
+            ("[Content_Types].xml", DOCX_CONTENT_TYPES.encode("utf-8")),
+            ("_rels/.rels", DOCX_RELS.encode("utf-8")),
+            ("word/document.xml", document.encode("utf-8")),
+        ]
+    )
+
+
 def generate_html_grid_cells(cells: int) -> bytes:
     """A document whose ONE table carries `cells` `<td>` cells (one row
     per cell): the html leg's nested-entry fixture — pre-fix the cells
