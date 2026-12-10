@@ -1062,9 +1062,16 @@ def pdf_page_labels(
     prefix yields that same string for every page it covers (constant
     labels); the render arithmetic is u64 (a legal ``/St 4294967294``
     never panics or wraps; an over-u32 ``/St`` carries the engine's own
-    parse-time truncation). Rotation/crop irrelevant; a corrupt tree is
-    presented as "no labels" (every page ``None`` — the documented
-    masking). ``backend=`` is ``"auto"``/``"oxide"`` (the pdf_oxide
+    parse-time truncation). A label past the 4 KiB bound — a long render or
+    a long ``/P`` prefix, measured in Unicode scalars — bounds out to
+    ``None`` for the pages it covers, never truncated; a document whose
+    labels would pass 16 MiB of total output raises ``ValueError`` rather
+    than returning a partial list, and a conservative upper bound on its
+    ``/Nums`` references' decoded ``/P`` prefixes is charged against a 16 MiB
+    extraction ceiling ahead of rendering (repeated references to one shared
+    dictionary are charged once per reference). Rotation/crop irrelevant; a
+    corrupt tree is presented as "no labels" (every page ``None`` — the
+    documented masking). ``backend=`` is ``"auto"``/``"oxide"`` (the pdf_oxide
     lane; ``"anydoc"`` is a capability refusal: a surface its reader
     never renders; its PDF surface is the ``to_markdown``/``to_text``
     conversion pair); ``password=`` unlocks an encrypted PDF (the door

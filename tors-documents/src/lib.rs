@@ -599,9 +599,21 @@ pub fn pdf_page_count(
 /// `/St 4294967294` renders 4,294,967 chars per page (measured 858,994,700
 /// total chars, 1.67 GiB RSS at 200 pages before the bound), a value
 /// display-prohibitive by construction. Decimal and alpha renders are
-/// O(log n) and can never reach the bound. The arithmetic itself never
-/// panics or wraps (never the engine formatter's `u32 + u32`; an
-/// over-u32 `/St` carries the engine's own parse-time truncation, e.g.
+/// O(log n) and can never reach the bound. The same 4 KiB bound covers the
+/// range's `/P` prefix, measured in Unicode scalar values: a prefix past the
+/// bound bounds every page it covers out to `None` before the number renders;
+/// one that fits alone but not together with the number's render also bounds
+/// out, before the combined label is allocated (so a 4 KiB prefix in a ~5 MB,
+/// 50,000-page document cannot become 200 MB of labels). Above it sits a
+/// document-wide 16 MiB ceiling on the labels' total UTF-8 output
+/// (`pdf_impl::MAX_TOTAL_LABEL_BYTES`): the label that would cross it fails
+/// the whole call closed, never a partial list. Before any label is
+/// rendered, the extraction seam also charges a conservative upper bound on
+/// every `/Nums` reference's decoded `/P` against a 16 MiB extraction ceiling
+/// (`pdf_impl::MAX_PAGE_LABEL_PREFIX_BYTES`) and raises `ValueError` when that
+/// bound crosses it (repeated references to one shared dictionary are charged
+/// once per reference). The arithmetic itself never panics or wraps (never the
+/// engine formatter's `u32 + u32`; an over-u32 `/St` carries the engine's own parse-time truncation, e.g.
 /// 5000000000 reads back as 705032704). Rotation and crop are irrelevant
 /// (tree data). A corrupt tree (a non-dict `/PageLabels`, tree node,
 /// `/Kids` member, or label entry) is presented as "no labels" — every
@@ -652,10 +664,12 @@ pub fn pdf_page_count(
 /// the capability `ValueError` for `backend="anydoc"` (under the GIL,
 /// before any work runs, so an encrypted document under it surfaces the
 /// backend refusal, never the door-check error), the encrypted door
-/// `ValueError` (with `password=`: its "did not unlock" error), and the ceiling
-/// `ValueError` for an input over an explicit `max_bytes` (both sizes
-/// named, refused before the read or copy): the input-side refusals
-/// constructed after the GIL is reacquired.
+/// `ValueError` (with `password=`: its "did not unlock" error), the label
+/// `ValueError` where a document's rendered labels pass the 16 MiB total
+/// output ceiling or its `/PageLabels` prefix upper bound passes the 16 MiB
+/// extraction ceiling, and the ceiling `ValueError` for an input over an
+/// explicit `max_bytes` (both sizes named, refused before the read or
+/// copy): the input-side refusals constructed after the GIL is reacquired.
 ///
 /// GIL model: `pdf_page_count`'s shape — the path str marshalling
 /// (`parse_path`), the open+tree walk under `py.detach`, and one

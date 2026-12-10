@@ -171,6 +171,7 @@ pub use pdf_oxide::Error as PdfError;
 pub use pdf_oxide::extractors::images::PixelFormat;
 use pdf_oxide::extractors::images::{ColorSpace, ImageData, PdfFilter, PdfImageHandle};
 use pdf_oxide::extractors::{PageLabelExtractor, PageLabelRange, PageLabelStyle};
+use pdf_oxide::object::Object;
 use pdf_oxide::{AnnotationSubtype, LinkAction};
 
 /// One `pdf_extract` result: the per-page plain text and the whole-document
@@ -1529,7 +1530,11 @@ pub fn page_count(bytes: Vec<u8>, password: Option<&str>) -> Result<usize, PdfEr
 /// page resolve to the last in traversal order — root `/Nums` before
 /// `/Kids`, kids in array order; a negative `/Nums` key is dropped at
 /// parse; a range whose start page is past the last page is kept and
-/// simply never covers).
+/// simply never covers). The walk is page-major over a FORWARD cursor:
+/// each range activates once, as the walk reaches its start page, and
+/// stays active until the next range's — `O(P + R)` for the whole
+/// document, where the per-page reverse scan it replaces was
+/// `O(P · R)` on a page tree that declares one range per page.
 ///
 /// The arithmetic is u64/checked by construction here, NOT the engine's
 /// [`PageLabelRange::format_label`]: that formatter adds
@@ -1557,6 +1562,44 @@ pub fn page_count(bytes: Vec<u8>, password: Option<&str>) -> Result<usize, PdfEr
 /// the first rendered number is still the truncated one) — bounded or
 /// not.
 ///
+/// The same bound covers the range's `/P` prefix, measured in Unicode
+/// scalar values and folded into the one per-label check: an active
+/// range's prefix is counted ONCE when the cursor reaches it
+/// (`prefix.chars().take(MAX_LABEL_CHARS + 1).count()` — a longer prefix
+/// is never scanned past the cap), a prefix over [`MAX_LABEL_CHARS`]
+/// bounds every page the range covers out to `None` BEFORE the number is
+/// rendered, and a prefix that fits alone but not together with the number's
+/// (ASCII) render also bounds out, before the combined allocation. Without this
+/// half a tiny `/PageLabels` entry re-emits an arbitrarily long prefix on every page
+/// it covers: one megabyte of `/P` in a ~6 MB, 50,000-page document is a
+/// ~50 GiB output — the allocation amplification this bound closes,
+/// losing no display label a reader would show.
+///
+/// The extractor's own retention is bounded before it runs: it decodes
+/// a fresh owned prefix for EVERY `/Nums` reference, resolving a shared
+/// indirect label dictionary once per reference (pdf_oxide's object cache
+/// hands back clones), so a one-page file with R references to one large
+/// `/P` retains R copies of it before any label bound above can run —
+/// 50,000 references to a 1 MiB prefix is ~49 GiB from a ~1.5 MiB file.
+/// [`check_page_label_prefix_budget`] walks the number tree first and
+/// refuses the document with `PdfError::InvalidPdf` when those prefixes
+/// could decode past [`MAX_PAGE_LABEL_PREFIX_BYTES`] (16 MiB), before the
+/// extractor allocates any of them. That refusal is checked ahead of the
+/// extractor call, so the corrupt-tree masking below cannot swallow it.
+///
+/// Above the per-label bound sits the DOCUMENT-wide ceiling: every
+/// rendered label's UTF-8 bytes (prefix + number) are charged against
+/// [`MAX_TOTAL_LABEL_BYTES`] (16 MiB) BEFORE the combined string is
+/// built, and the label that would cross it fails the whole call closed
+/// with `PdfError::InvalidPdf` — never a partial, silently truncated
+/// list. The per-label bound alone still composes with the page count:
+/// a 4 KiB prefix over 50,000 pages is 200 MiB of output from a ~5 MB
+/// document. 16 MiB is thousands of maximal labels, far past any
+/// document whose labels a reader displays. Unlike the
+/// engine-failure masking below (a failed content read answered as the
+/// empty answer), this refusal is this surface's own fail-closed
+/// resource law and reaches the caller as an error.
+///
 /// The None ladder (failures raise; the per-page None is the only soft
 /// answer): door/parse/page-count failures raise — document-level;
 /// no `/PageLabels` → every page `None`; an `extract()` ERROR (a
@@ -1573,11 +1616,13 @@ pub fn page_count(bytes: Vec<u8>, password: Option<&str>) -> Result<usize, PdfEr
 /// dropped; invalid UTF-16 decodes to nothing) is silently lost: with
 /// `/S` absent the page still answers `Some("")` (styleless +
 /// no-prefix), with a style it answers the bare number. And the newest
-/// rung, the bound: a page whose covering range's render exceeds
-/// [`MAX_LABEL_CHARS`] answers `None` for that page (the
-/// bounded-out-label law, [`render_roman`]) — the same soft answer, a
-/// different reason, named here so a consumer can tell them apart only
-/// by the value that produced them.
+/// rung, the bound: a page whose covering range's prefix-plus-render
+/// passes [`MAX_LABEL_CHARS`] answers `None` for that page (the
+/// bounded-out-label law, [`render_roman`] and [`ActiveLabelRange`]) —
+/// the same soft answer, a different reason, named here so a consumer
+/// can tell them apart only by the value that produced them. The one
+/// label-side answer that is NOT per page is the document ceiling:
+/// output past [`MAX_TOTAL_LABEL_BYTES`] raises, for the whole call.
 ///
 /// The door: page labels are read from ENCRYPTED string objects, and the
 /// extractor is NOT auth-gated engine-side — on a locked document it
@@ -1597,58 +1642,276 @@ pub fn page_labels(
         move || {
             let doc = open(bytes, password.as_deref())?;
             let count = checked_page_count(&doc, MAX_PAGES)?;
+            // Ahead of the extractor, so the prefix-storage refusal is an
+            // error rather than one of the masked per-page Nones below.
+            check_page_label_prefix_budget(&doc)?;
             // Security invariant: this extractor is NOT
             // auth-gated engine-side and returns ciphertext prefixes on
             // locked files — `open()` above is the ONLY gate. An extract
             // ERROR is the all-None masking the docstring states (the
             // content-read-failure law), never a raise.
             let ranges = PageLabelExtractor::extract(&doc).unwrap_or_default();
-            Ok((0..count)
-                .map(|page| render_page_label(&ranges, page))
-                .collect())
+            render_page_labels(&ranges, count)
         },
         pdf_error_identity,
     )
 }
 
-/// One page's label: the covering range's render, or `None` where no
-/// range covers (the engine's covering rule replicated — see
-/// [`page_labels`]; never [`PageLabelExtractor::get_label`], which
-/// fabricates an ordinal fallback) and `None` where the render bounds
-/// out ([`MAX_LABEL_CHARS`] — the bounded-label law).
-fn render_page_label(ranges: &[PageLabelRange], page: usize) -> Option<String> {
-    let range = ranges.iter().rev().find(|r| r.start_page <= page)?;
-    // start_value is the engine's u32 (an over-u32 /St is the engine's
-    // own truncation, already applied at parse); the render arithmetic is
-    // u64, so no legal value panics or wraps (format_label's u32 + u32
-    // does both — page_labels's docstring). The BOUND above it is the
-    // render's own law: a value whose render is display-prohibitive
-    // bounds out to None, never a truncated string.
-    let number = range.start_value as u64 + (page - range.start_page) as u64;
-    render_label_number(range.style, number, range.prefix.as_deref())
+/// The extraction seam's memory guard ([`page_labels`]): walk the same
+/// `/PageLabels` number tree and charge every direct `/P` against
+/// [`decoded_prefix_upper_bound`], refusing at
+/// [`MAX_PAGE_LABEL_PREFIX_BYTES`] BEFORE the extractor decodes and
+/// retains a prefix per `/Nums` reference. The walk stops early wherever
+/// the extractor would reject the tree (it then answers all-`None`), so a
+/// malformed tree costs the guard nothing; only the budget is an error.
+/// Runs before [`PageLabelExtractor::extract`], whose own traversal this
+/// mirrors — depth cap, cycle set, `/Nums` before `/Kids`, negative keys
+/// skipped, direct `/P` strings only.
+fn check_page_label_prefix_budget(doc: &PdfDocument) -> Result<(), PdfError> {
+    let catalog = match doc.catalog() {
+        Ok(catalog) => catalog,
+        // The extractor reports the same failure; the caller masks it to
+        // all-None and nothing is retained.
+        Err(_) => return Ok(()),
+    };
+    let Some(catalog) = catalog.as_dict() else {
+        return Ok(());
+    };
+    let Some(page_labels) = catalog.get("PageLabels") else {
+        return Ok(());
+    };
+    let mut visited = std::collections::HashSet::new();
+    let mut decoded_prefix_bytes = 0;
+    // `ExtractorRejects` is not a guard failure: the extractor masks that
+    // tree to all-None and retains nothing past the rejected node. The
+    // walk's only error is the budget refusal, propagated here.
+    let _ = scan_page_label_prefixes(doc, page_labels, &mut visited, 0, &mut decoded_prefix_bytes)?;
+    Ok(())
 }
 
-/// The per-style render, the engine's spellings on u64 arithmetic
-/// ([`render_page_label`]): decimal; subtractive Roman, bounded
-/// ([`MAX_LABEL_CHARS`] — the one style whose length is linear in the
-/// value); bijective base-26 alpha (1=A … 26=Z, 27=AA — no zero glyph,
-/// so Z wraps to AA; O(log₂₆ n), never bounded); styleless renders the
-/// empty string (the prefix, alone, if any). `None` = the bounded-out
-/// label.
-fn render_label_number(style: PageLabelStyle, number: u64, prefix: Option<&str>) -> Option<String> {
-    let rendered = match style {
-        PageLabelStyle::Decimal => number.to_string(),
-        PageLabelStyle::RomanUpper => render_roman(number, true)?,
-        PageLabelStyle::RomanLower => render_roman(number, false)?,
-        PageLabelStyle::AlphaUpper => render_alpha(number, true),
-        PageLabelStyle::AlphaLower => render_alpha(number, false),
-        // The engine's own render: an empty string, prefix included.
-        PageLabelStyle::None => String::new(),
+/// An upper bound, in UTF-8 bytes, on the prefix [`PageLabelExtractor`]
+/// will retain for one `/P`: UTF-16BE (BOM-led) packs two bytes per code
+/// unit and no unit exceeds three UTF-8 bytes; PDFDocEncoding maps a byte
+/// to at most one BMP scalar, so ASCII is one byte and only high bytes can
+/// cost three. An undecodable prefix is dropped by the extractor, so
+/// over-counting it is safe. Decoding exactly would either re-implement
+/// the engine's PDFDocEncoding table or reach into the module it marks
+/// private, so the guard charges a sound upper bound instead.
+fn decoded_prefix_upper_bound(raw: &[u8]) -> usize {
+    if raw.starts_with(&[0xFE, 0xFF]) {
+        return (raw.len() - 2) / 2 * 3;
+    }
+    let high_bytes = raw.iter().filter(|byte| **byte >= 0x80).count();
+    raw.len() + 2 * high_bytes
+}
+
+/// A number-tree scan's outcome: every reachable prefix measured, or a
+/// node the engine extractor rejects (which it masks to all-`None`, so no
+/// range past that point is retained and the guard has nothing left to
+/// bound).
+enum PageLabelPrefixScan {
+    Measured,
+    ExtractorRejects,
+}
+
+fn scan_page_label_prefixes(
+    doc: &PdfDocument,
+    node: &Object,
+    visited: &mut std::collections::HashSet<pdf_oxide::object::ObjectRef>,
+    depth: u32,
+    decoded_prefix_bytes: &mut usize,
+) -> Result<PageLabelPrefixScan, PdfError> {
+    if depth >= PAGE_LABEL_TREE_DEPTH {
+        return Ok(PageLabelPrefixScan::Measured);
+    }
+    if let Some(reference) = node.as_reference()
+        && !visited.insert(reference)
+    {
+        return Ok(PageLabelPrefixScan::Measured);
+    }
+    let Some(resolved) = resolve_label_object(doc, node) else {
+        return Ok(PageLabelPrefixScan::ExtractorRejects);
     };
-    Some(match prefix {
-        Some(prefix) => format!("{prefix}{rendered}"),
-        None => rendered,
-    })
+    let Some(node) = resolved.as_dict() else {
+        return Ok(PageLabelPrefixScan::ExtractorRejects);
+    };
+    if let Some(nums) = node.get("Nums") {
+        let Some(nums) = resolve_label_object(doc, nums) else {
+            return Ok(PageLabelPrefixScan::ExtractorRejects);
+        };
+        if let Some(pairs) = nums.as_array() {
+            let mut index = 0;
+            while index + 1 < pairs.len() {
+                if pairs[index].as_integer().is_some_and(|start| start >= 0) {
+                    let Some(label) = resolve_label_object(doc, &pairs[index + 1]) else {
+                        return Ok(PageLabelPrefixScan::ExtractorRejects);
+                    };
+                    let Some(label) = label.as_dict() else {
+                        return Ok(PageLabelPrefixScan::ExtractorRejects);
+                    };
+                    if let Some(prefix) = label.get("P").and_then(Object::as_string) {
+                        *decoded_prefix_bytes =
+                            decoded_prefix_bytes.saturating_add(decoded_prefix_upper_bound(prefix));
+                        if *decoded_prefix_bytes > MAX_PAGE_LABEL_PREFIX_BYTES {
+                            return Err(prefix_budget_refusal(*decoded_prefix_bytes));
+                        }
+                    }
+                }
+                index += 2;
+            }
+        }
+    }
+    if let Some(kids) = node.get("Kids") {
+        let Some(kids) = resolve_label_object(doc, kids) else {
+            return Ok(PageLabelPrefixScan::ExtractorRejects);
+        };
+        if let Some(kids) = kids.as_array() {
+            for kid in kids {
+                if matches!(
+                    scan_page_label_prefixes(doc, kid, visited, depth + 1, decoded_prefix_bytes)?,
+                    PageLabelPrefixScan::ExtractorRejects
+                ) {
+                    return Ok(PageLabelPrefixScan::ExtractorRejects);
+                }
+            }
+        }
+    }
+    Ok(PageLabelPrefixScan::Measured)
+}
+
+/// Resolve a number-tree object the way [`PageLabelExtractor`] does: a
+/// reference loads through the document (its cache clone is dropped here,
+/// which is what keeps the guard's own retention at one object), a direct
+/// object is borrowed. `None` = a load failure, which the extractor turns
+/// into the all-`None` masking.
+fn resolve_label_object<'a>(
+    doc: &PdfDocument,
+    object: &'a Object,
+) -> Option<std::borrow::Cow<'a, Object>> {
+    match object.as_reference() {
+        Some(reference) => doc.load_object(reference).ok().map(std::borrow::Cow::Owned),
+        None => Some(std::borrow::Cow::Borrowed(object)),
+    }
+}
+
+/// The page-major bounded walk ([`page_labels`]): one forward cursor over
+/// the extractor's stable-sorted `ranges` (`O(P + R)`), each activated
+/// range's prefix measured once, and [`MAX_TOTAL_LABEL_BYTES`] charged
+/// before each rendered label is built.
+fn render_page_labels(
+    ranges: &[PageLabelRange],
+    page_count: usize,
+) -> Result<Vec<Option<String>>, PdfError> {
+    // The cursor's premise: `PageLabelExtractor::extract` returns the ranges
+    // stable-sorted by start page (its own `sort_by_key`), which is what
+    // makes "the last activated range wins" the covering rule.
+    debug_assert!(
+        ranges
+            .windows(2)
+            .all(|pair| pair[0].start_page <= pair[1].start_page),
+        "the extractor's ranges are stable-sorted by start page"
+    );
+    let mut labels = Vec::with_capacity(page_count);
+    let mut active: Option<ActiveLabelRange<'_>> = None;
+    let mut next_range = 0;
+    let mut total_bytes = 0;
+    for page in 0..page_count {
+        // Every range whose start page this page has reached takes over, in
+        // traversal order: the last one wins (the covering rule).
+        while next_range < ranges.len() && ranges[next_range].start_page <= page {
+            active = Some(ActiveLabelRange::new(&ranges[next_range]));
+            next_range += 1;
+        }
+        let label = match &active {
+            Some(range) => range.render(page, &mut total_bytes)?,
+            None => None,
+        };
+        labels.push(label);
+    }
+    Ok(labels)
+}
+
+/// One activated range from the walk: the extractor's range plus the two
+/// facts a bounded render needs, measured once when the cursor reaches it
+/// (the prefix scalar count is per RANGE, not per page).
+struct ActiveLabelRange<'a> {
+    range: &'a PageLabelRange,
+    /// The range's prefix in Unicode scalar values, capped at
+    /// `MAX_LABEL_CHARS + 1` — the cap is all the bound needs to know, so
+    /// an over-long prefix is never scanned to its end.
+    prefix_chars: usize,
+}
+
+impl<'a> ActiveLabelRange<'a> {
+    fn new(range: &'a PageLabelRange) -> Self {
+        Self {
+            range,
+            prefix_chars: range
+                .prefix
+                .as_deref()
+                .map_or(0, |prefix| prefix.chars().take(MAX_LABEL_CHARS + 1).count()),
+        }
+    }
+
+    /// The label for `page`, or `None` where it bounds out (the
+    /// bounded-label law, [`page_labels`]): the per-label bound is checked
+    /// on the prefix's scalars plus the number render's scalars BEFORE the
+    /// combined string is built, and the document ceiling on the label's
+    /// UTF-8 bytes before that build too — never a truncated label, never
+    /// a partially built list.
+    fn render(&self, page: usize, total_bytes: &mut usize) -> Result<Option<String>, PdfError> {
+        if self.prefix_chars > MAX_LABEL_CHARS {
+            return Ok(None);
+        }
+        // start_value is the engine's u32 (an over-u32 /St is the engine's
+        // own truncation, already applied at parse); the render arithmetic
+        // is u64, so no legal value panics or wraps (format_label's
+        // u32 + u32 does both — page_labels's docstring). The bound above it
+        // is the render's own law: a value whose render is
+        // display-prohibitive bounds out to None, never a truncated string.
+        let number = self.range.start_value as u64 + (page - self.range.start_page) as u64;
+        let Some(rendered) = render_label_number(self.range.style, number) else {
+            return Ok(None);
+        };
+        let prefix = self.range.prefix.as_deref().unwrap_or_default();
+        // Every style renders ASCII, so the render's byte length is its
+        // scalar count (the combined-label bound's other half).
+        if self.prefix_chars + rendered.len() > MAX_LABEL_CHARS {
+            return Ok(None);
+        }
+        let label_bytes = prefix.len() + rendered.len();
+        let next_total = total_bytes.saturating_add(label_bytes);
+        if next_total > MAX_TOTAL_LABEL_BYTES {
+            return Err(label_bytes_refusal(next_total));
+        }
+        *total_bytes = next_total;
+        Ok(Some(if prefix.is_empty() {
+            rendered
+        } else {
+            format!("{prefix}{rendered}")
+        }))
+    }
+}
+
+/// The per-style NUMBER render, the engine's spellings on u64 arithmetic
+/// ([`ActiveLabelRange::render`] prepends the prefix): decimal;
+/// subtractive Roman, bounded ([`MAX_LABEL_CHARS`] — the one style whose
+/// length is linear in the value); bijective base-26 alpha (1=A … 26=Z,
+/// 27=AA — no zero glyph, so Z wraps to AA; O(log₂₆ n), never bounded);
+/// styleless renders the empty string (the prefix, alone, if any). `None`
+/// = the bounded-out number. Every render is ASCII, which is what makes
+/// its byte length its scalar count one level up.
+fn render_label_number(style: PageLabelStyle, number: u64) -> Option<String> {
+    match style {
+        PageLabelStyle::Decimal => Some(number.to_string()),
+        PageLabelStyle::RomanUpper => render_roman(number, true),
+        PageLabelStyle::RomanLower => render_roman(number, false),
+        PageLabelStyle::AlphaUpper => Some(render_alpha(number, true)),
+        PageLabelStyle::AlphaLower => Some(render_alpha(number, false)),
+        // The engine's own render: an empty string — the prefix, if any, is
+        // the whole label.
+        PageLabelStyle::None => Some(String::new()),
+    }
 }
 
 /// The bounded-label law's own constant: 4 KiB per label. A display label
@@ -1659,6 +1922,54 @@ fn render_label_number(style: PageLabelStyle, number: u64, prefix: Option<&str>)
 /// RSS at 200 pages before the bound. Above it the label is bounded OUT
 /// (None), never truncated.
 pub(crate) const MAX_LABEL_CHARS: usize = 4 * 1024;
+
+/// The document-wide ceiling on the rendered labels' UTF-8 bytes: 16 MiB.
+/// The per-label bound stops one label from being a memory amplifier, but
+/// it still composes with the page count — a 4 KiB `/P` prefix over
+/// 50,000 pages is 200 MiB of output from a ~5 MB document — so the walk
+/// charges every label against this total and fails closed, with
+/// `PdfError::InvalidPdf`, before building the label that would cross it.
+/// Thousands of maximal labels fit; no document whose labels a reader
+/// displays comes near it.
+const MAX_TOTAL_LABEL_BYTES: usize = 16 * 1024 * 1024;
+
+/// The extraction seam's ceiling on the decoded `/P` prefix bytes one
+/// document may retain: 16 MiB. The extractor decodes a fresh owned
+/// prefix per `/Nums` reference, so a shared indirect label dictionary
+/// is copied once per reference before the render bounds above can run;
+/// [`check_page_label_prefix_budget`] charges each reference against
+/// [`decoded_prefix_upper_bound`] and refuses past this ceiling. 16 MiB
+/// is thousands of maximal labels and far past any displayable tree.
+const MAX_PAGE_LABEL_PREFIX_BYTES: usize = 16 * 1024 * 1024;
+
+/// The engine's own `/PageLabels` number-tree depth cap (pdf_oxide 0.3.78
+/// `MAX_NUMBER_TREE_DEPTH`): the guard must stop where the extractor stops
+/// or it would measure subtrees the extractor never reads.
+const PAGE_LABEL_TREE_DEPTH: u32 = 100;
+
+/// [`page_labels`]'s refusal when the extraction seam's prefix budget is
+/// crossed: the charged decoded upper bound has passed
+/// [`MAX_PAGE_LABEL_PREFIX_BYTES`], so extraction is refused before it
+/// copies the prefixes per reference.
+fn prefix_budget_refusal(decoded_upper_bound: usize) -> PdfError {
+    PdfError::InvalidPdf(format!(
+        "the document's /PageLabels prefixes could decode to {decoded_upper_bound} bytes in \
+         total (an upper bound), past the {MAX_PAGE_LABEL_PREFIX_BYTES}-byte extraction ceiling: \
+         refused before extraction, because the engine retains one decoded prefix per /Nums \
+         reference and a shared label dictionary would otherwise be copied once per reference"
+    ))
+}
+
+/// [`page_labels`]'s refusal when the rendered labels would pass
+/// [`MAX_TOTAL_LABEL_BYTES`]: fail closed on the label that crosses the
+/// ceiling, never a partial or silently truncated list.
+fn label_bytes_refusal(would_be: usize) -> PdfError {
+    PdfError::InvalidPdf(format!(
+        "the document's page labels would reach {would_be} bytes of output, past the \
+         {MAX_TOTAL_LABEL_BYTES}-byte total ceiling: refused before allocating the label \
+         that would cross it"
+    ))
+}
 
 /// The longest a sub-1000 roman tail can render: 12 (`DCCCLXXXVIII` —
 /// 888; the subtractive pairs only shorten a render). The bound's head
@@ -9533,6 +9844,290 @@ mod tests {
         )
         .unwrap();
         assert!(labels[0].as_deref().is_some_and(|l| l.len() < 20));
+    }
+
+    /// A `/P` hex string of `count` copies of `unit` as UTF-16BE with BOM
+    /// (the extractor decodes it): one char here is one label scalar, and
+    /// `unit.len_utf8()` bytes of the rendered label.
+    fn utf16be_prefix(unit: char, count: usize) -> String {
+        let mut hex = String::with_capacity(4 + 4 * count + 1);
+        hex.push_str("<FEFF");
+        for _ in 0..count {
+            hex.push_str(&format!("{:04X}", unit as u32));
+        }
+        hex.push('>');
+        hex
+    }
+
+    /// The prefix half of the bounded-label law, on an exact boundary: the
+    /// prefix is measured in Unicode SCALAR values against the same 4 KiB
+    /// bound as the number render ("é" is 2 UTF-8 bytes, so the boundary
+    /// values are 8 KiB of prefix for 4,096 scalars). A prefix past the
+    /// bound bounds every page its range covers out to `None` before any
+    /// render; a prefix that fits alone but not together with the number's
+    /// render does too.
+    #[test]
+    fn page_labels_prefix_bounds_out_above_max_label_chars() {
+        // 4,096 scalars fill the bound exactly: the styleless label is the
+        // prefix, in full — never a truncated prefix.
+        let labels = page_labels(
+            labeled_pdf(
+                2,
+                &format!(
+                    " /PageLabels << /Nums [0 << /P {} >>] >>",
+                    utf16be_prefix('é', MAX_LABEL_CHARS)
+                ),
+            ),
+            None,
+        )
+        .unwrap();
+        for label in &labels {
+            let label = label.as_deref().expect("4,096 scalars is within the bound");
+            assert_eq!(label.chars().count(), MAX_LABEL_CHARS);
+            assert_eq!(label.len(), 2 * MAX_LABEL_CHARS, "é is two UTF-8 bytes");
+        }
+        // One scalar past the bound: still only 8,194 bytes of prefix, and
+        // every covered page answers None.
+        let labels = page_labels(
+            labeled_pdf(
+                2,
+                &format!(
+                    " /PageLabels << /Nums [0 << /P {} >>] >>",
+                    utf16be_prefix('é', MAX_LABEL_CHARS + 1)
+                ),
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(labels, vec![None, None]);
+        // The prefix shares the bound with the number render: 4,095 scalars
+        // plus the decimal "1" is exactly 4,096; 4,096 plus "1" bounds out.
+        let labels = page_labels(
+            labeled_pdf(
+                1,
+                &format!(
+                    " /PageLabels << /Nums [0 << /S /D /P {} >>] >>",
+                    utf16be_prefix('é', MAX_LABEL_CHARS - 1)
+                ),
+            ),
+            None,
+        )
+        .unwrap();
+        let label = labels[0].as_deref().expect("4,095 + 1 scalars fit");
+        assert_eq!(label.chars().count(), MAX_LABEL_CHARS);
+        assert!(label.ends_with('1'), "{label:?}");
+        let labels = page_labels(
+            labeled_pdf(
+                1,
+                &format!(
+                    " /PageLabels << /Nums [0 << /S /D /P {} >>] >>",
+                    utf16be_prefix('é', MAX_LABEL_CHARS)
+                ),
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(labels, vec![None]);
+    }
+
+    /// The document-wide ceiling, on an exact boundary: 2,048 pages covered
+    /// by one 4,096-scalar styleless `é` prefix emit exactly
+    /// [`MAX_TOTAL_LABEL_BYTES`] (16 MiB) of UTF-8 and succeed; one more page
+    /// adds one byte and fails the WHOLE call closed with `InvalidPdf`, never
+    /// a partially rendered list. The multibyte prefix also proves that this
+    /// ceiling counts UTF-8 bytes, not the per-label bound's Unicode scalars.
+    #[test]
+    fn page_labels_total_output_ceiling_fails_closed() {
+        let prefix = "é".repeat(MAX_LABEL_CHARS);
+        let encoded_prefix = utf16be_prefix('é', MAX_LABEL_CHARS);
+        let label_count = MAX_TOTAL_LABEL_BYTES / prefix.len();
+        let exact = format!(" /PageLabels << /Nums [0 << /P {encoded_prefix} >>] >>");
+        let labels = page_labels(labeled_pdf(label_count, &exact), None).unwrap();
+        assert_eq!(labels.len(), label_count);
+        assert_eq!(labels.len() * prefix.len(), MAX_TOTAL_LABEL_BYTES);
+        assert!(
+            labels
+                .iter()
+                .all(|label| label.as_deref() == Some(prefix.as_str())),
+            "every page carries the 4,096-scalar prefix in full"
+        );
+
+        // The last page's range is one byte long: the total becomes
+        // 16 MiB + 1 and the call refuses.
+        let over = format!(
+            " /PageLabels << /Nums [0 << /P {encoded_prefix} >> {label_count} << /P (b) >>] >>"
+        );
+        let Err(err) = page_labels(labeled_pdf(label_count + 1, &over), None) else {
+            panic!("16 MiB + 1 of page labels must fail closed");
+        };
+        assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+        assert!(
+            err.to_string().contains(&MAX_TOTAL_LABEL_BYTES.to_string()),
+            "the refusal names the ceiling: {err}"
+        );
+    }
+
+    /// The extraction seam's prefix ceiling: repeated `/Nums` references
+    /// to ONE indirect label dictionary make the engine decode a fresh
+    /// owned prefix per reference, so the render bounds alone cannot stop
+    /// a one-page file retaining R copies of a large `/P`. The guard
+    /// refuses the document before extraction with `InvalidPdf` naming the
+    /// ceiling — never the extractor's all-`None` masking — while one
+    /// reference fewer stays at or under the ceiling and the oversized prefix
+    /// then bounds out per page.
+    #[test]
+    fn page_labels_shared_prefix_references_fail_closed_before_extraction() {
+        let chars_per_prefix = 32 * 1024;
+        // UTF-16BE: at most three decoded UTF-8 bytes per scalar.
+        let cases = [
+            (utf16be_prefix('a', chars_per_prefix), 3 * chars_per_prefix),
+            (
+                // Half PDFDocEncoding 0x80 (U+2022, three UTF-8 bytes),
+                // half ASCII: 32 KiB raw charges as exactly 64 KiB decoded.
+                format!(
+                    "<{}{}>",
+                    "80".repeat(chars_per_prefix / 2),
+                    "61".repeat(chars_per_prefix / 2)
+                ),
+                2 * chars_per_prefix,
+            ),
+        ];
+        let shared_prefix_pdf = |references: usize, prefix: &str, nested: bool| {
+            let nums = (0..references)
+                .map(|start| format!("{start} 4 0 R"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let (page_labels, extra_objects) = if nested {
+                (
+                    "/PageLabels 5 0 R".to_string(),
+                    vec![
+                        b"<< /Kids [6 0 R] >>".to_vec(),
+                        format!("<< /Nums [{nums}] >>").into_bytes(),
+                    ],
+                )
+            } else {
+                (format!("/PageLabels << /Nums [{nums}] >>"), Vec::new())
+            };
+            let mut objects: Vec<Vec<u8>> = vec![
+                format!("<< /Type /Catalog /Pages 2 0 R {page_labels} >>").into_bytes(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_vec(),
+                format!("<< /S /D /P {prefix} >>").into_bytes(),
+            ];
+            objects.extend(extra_objects);
+            let objects: Vec<&[u8]> = objects.iter().map(|object| object.as_slice()).collect();
+            objects_pdf(&objects)
+        };
+
+        // The same amplification is hostile in a direct root `/Nums` and in
+        // the standard indirect `/Kids` form: both must reach the budget.
+        for nested in [false, true] {
+            for (prefix, decoded_per_prefix) in &cases {
+                let references = MAX_PAGE_LABEL_PREFIX_BYTES / decoded_per_prefix + 1;
+                let err =
+                    page_labels(shared_prefix_pdf(references, prefix, nested), None).unwrap_err();
+                assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+                assert!(
+                    err.to_string()
+                        .contains(&MAX_PAGE_LABEL_PREFIX_BYTES.to_string()),
+                    "the refusal names the ceiling: {err}"
+                );
+
+                // One reference fewer stays at or under the ceiling (exactly at
+                // it for the PDFDocEncoding case): extraction runs, and the
+                // 32,768-scalar prefix bounds every page out to None.
+                assert_eq!(
+                    page_labels(shared_prefix_pdf(references - 1, prefix, nested), None).unwrap(),
+                    vec![None]
+                );
+            }
+        }
+    }
+
+    /// The forward cursor resolves the covering rule exactly as the naive
+    /// per-page reverse scan does — the pre-cursor rule kept here as the
+    /// oracle — over every shape a stable-sorted tree can produce:
+    /// duplicated start pages (last in traversal order wins), a leading
+    /// gap, a range past the last page, adjacent ranges, and no ranges at
+    /// all.
+    #[test]
+    fn page_labels_cursor_matches_the_naive_covering_scan() {
+        fn range(start_page: usize, style: PageLabelStyle, prefix: Option<&str>) -> PageLabelRange {
+            PageLabelRange {
+                start_page,
+                style,
+                prefix: prefix.map(str::to_string),
+                start_value: 1,
+            }
+        }
+        fn naive_label(ranges: &[PageLabelRange], page: usize) -> Option<String> {
+            let range = ranges.iter().rev().find(|r| r.start_page <= page)?;
+            let number = range.start_value as u64 + (page - range.start_page) as u64;
+            let rendered = render_label_number(range.style, number)?;
+            Some(match range.prefix.as_deref() {
+                Some(prefix) => format!("{prefix}{rendered}"),
+                None => rendered,
+            })
+        }
+
+        let shapes: Vec<(usize, Vec<PageLabelRange>)> = vec![
+            (0, vec![range(0, PageLabelStyle::Decimal, None)]),
+            (5, Vec::new()),
+            (
+                6,
+                vec![
+                    range(0, PageLabelStyle::Decimal, None),
+                    range(0, PageLabelStyle::RomanLower, None),
+                    range(2, PageLabelStyle::AlphaUpper, Some("p-")),
+                    range(2, PageLabelStyle::None, Some("dup")),
+                    range(4, PageLabelStyle::None, Some("x")),
+                    range(9, PageLabelStyle::Decimal, Some("never")),
+                ],
+            ),
+            (4, vec![range(3, PageLabelStyle::Decimal, Some("late"))]),
+            (
+                3,
+                vec![
+                    range(0, PageLabelStyle::AlphaLower, Some("")),
+                    range(1, PageLabelStyle::Decimal, None),
+                    range(2, PageLabelStyle::RomanUpper, Some("r")),
+                ],
+            ),
+        ];
+        for (page_count, ranges) in shapes {
+            let expected: Vec<Option<String>> = (0..page_count)
+                .map(|page| naive_label(&ranges, page))
+                .collect();
+            assert_eq!(
+                render_page_labels(&ranges, page_count).unwrap(),
+                expected,
+                "ranges:{ranges:?}"
+            );
+        }
+    }
+
+    /// Large page and range counts complete cleanly, every page answered from
+    /// its own range: 2,048 pages declared as 2,048 ranges is the shape that
+    /// turned the per-page reverse scan into ~2M range visits across the
+    /// document.
+    #[test]
+    fn page_labels_many_pages_and_ranges_complete_cleanly() {
+        let count = 2048;
+        let nums: Vec<String> = (0..count)
+            .map(|page| format!("{page} << /S /D /St {} /P (p{page}-) >>", page + 1))
+            .collect();
+        let labels = page_labels(
+            labeled_pdf(
+                count,
+                &format!(" /PageLabels << /Nums [{}] >>", nums.join(" ")),
+            ),
+            None,
+        )
+        .unwrap();
+        let expected: Vec<Option<String>> = (0..count)
+            .map(|page| Some(format!("p{page}-{}", page + 1)))
+            .collect();
+        assert_eq!(labels, expected);
     }
 
     /// The alpha style is bijective base-26 (no zero glyph): 26 is "Z",

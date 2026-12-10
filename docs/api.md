@@ -10823,7 +10823,19 @@ render is one char per thousand of the value, so a legal `/St 4294967294`
 renders 4,294,967 chars per page (858,994,700 total chars and 1.67 GiB RSS
 at 200 pages, measured before the bound), a value display-prohibitive by
 construction; decimal and alpha renders are O(log n) and never reach the
-bound. The arithmetic itself never panics or wraps; an over-u32 `/St`
+bound. The same 4 KiB bound covers the range's `/P` prefix, measured in
+Unicode scalar values: a prefix past the bound bounds every page it
+covers out to `None` before the number renders; one that fits alone but
+not together with the number's render also bounds out, before the
+combined label is allocated — so a few-KB tree cannot re-emit a megabyte
+prefix on every page it covers. Above that sits a document-wide
+16 MiB ceiling on the labels' total UTF-8 output: the label that would
+cross it raises `ValueError` for the whole call, never a partial list.
+Before rendering, the extraction seam charges a conservative upper bound on
+every `/Nums` reference's decoded `/P` against a 16 MiB extraction ceiling and
+raises `ValueError` when that bound crosses it (repeated references to one
+shared dictionary are charged once per reference). The
+arithmetic itself never panics or wraps; an over-u32 `/St`
 carries the engine's own parse-time truncation, e.g. `/St 5000000000` reads
 back as `705032704`. Rotation and crop are irrelevant
 (tree data). A corrupt tree (a non-dict `/PageLabels`, tree node, `/Kids`

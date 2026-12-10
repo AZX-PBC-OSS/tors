@@ -188,6 +188,18 @@ The rules in brief:
   value, so a legal `/St 4294967294` renders 4,294,967 chars per page, a value
   display-prohibitive by construction (decimal and alpha renders are O(log n)
   and never reach the bound); the arithmetic itself never panics or wraps.
+  The same 4 KiB bound covers the range's `/P` prefix, measured in Unicode
+  scalar values: a prefix past the bound bounds every page it covers out
+  to `None` before the number renders; one that fits alone but not together
+  with the number's render also bounds out, before the combined label is
+  allocated, so a few-KB tree cannot re-emit a megabyte prefix on every page.
+  Above that sits a document-wide 16 MiB ceiling on the labels' total UTF-8
+  output: the label that would cross it raises
+  `ValueError` for the whole call, never a partial list. Before rendering,
+  the extraction seam also charges a conservative upper bound on every
+  `/Nums` reference's decoded `/P` against a 16 MiB extraction ceiling,
+  raising `ValueError` when that bound crosses it (repeated references to one
+  shared dictionary are charged once per reference).
   Rotation and crop are irrelevant (tree data); a corrupt tree is presented as
   "no labels" (the documented masking). The encrypted door governs unchanged:
   a locked document raises, never ciphertext labels.

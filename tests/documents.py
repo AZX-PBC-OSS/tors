@@ -2268,25 +2268,57 @@ LAYOUT_RED_1X1 = (
 )
 
 
-def generate_pdf_page_labels_value(count: int, fragment: str) -> bytes:
-    """A `count`-page PDF whose catalog carries ONE `/PageLabels` range
-    declared as `fragment` (the `/Nums` entry: e.g. `<< /S /r /St
-    4294967294 >>`): the bounded-label probes' fixture. The tree is
-    catalog data, so no page needs content — a 200-page hostile-label
-    document is a few KB, and the label render (not the parse) is what
-    the probe measures."""
+def generate_pdf_page_labels_nums(count: int, nums: str) -> bytes:
+    """A `count`-page PDF whose catalog carries the `/PageLabels` `/Nums`
+    array body `nums` verbatim (`"0 << /S /D >> 3 << /P (x) >>"`): the
+    label-tree fixtures' builder, for the shapes one range cannot express
+    (duplicate start pages, leading gaps, a different range per page, the
+    cumulative-output boundary). The tree is catalog data, so no page
+    needs content."""
     kids = " ".join(f"{3 + page} 0 R" for page in range(count))
     return _pdf_from_objects(
         [
             (
                 f"<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums "
-                f"[0 {fragment}] >> >>"
+                f"[{nums}] >> >>"
             ).encode("ascii"),
             f"<< /Type /Pages /Kids [{kids}] /Count {count} >>".encode("ascii"),
             *(
                 b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>"
                 for _ in range(count)
             ),
+        ]
+    )
+
+
+def generate_pdf_page_labels_value(count: int, fragment: str) -> bytes:
+    """A `count`-page PDF whose catalog carries ONE `/PageLabels` range
+    starting at page 0, declared as `fragment` (the `/Nums` entry: e.g.
+    `<< /S /r /St 4294967294 >>`): the bounded-label probes' fixture. A
+    200-page hostile-label document is a few KB, so the label render (not
+    the parse) is what the probe measures."""
+    return generate_pdf_page_labels_nums(count, f"0 {fragment}")
+
+
+def generate_pdf_page_labels_shared_prefix(count: int, prefix: str, references: int) -> bytes:
+    """A ``count``-page PDF whose ``/PageLabels`` ``/Nums`` array names
+    ``references`` distinct sorted start pages, every one resolving the SAME
+    indirect label dictionary with ``/P`` set to ``prefix``: the repeated-
+    reference shape that makes the extractor decode one owned prefix copy
+    per reference. The dictionary is stored once, so the input stays small
+    however many references it carries."""
+    label_object = 3 + count
+    kids = " ".join(f"{3 + page} 0 R" for page in range(count))
+    nums = " ".join(f"{start} {label_object} 0 R" for start in range(references))
+    return _pdf_from_objects(
+        [
+            (f"<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [{nums}] >> >>").encode("ascii"),
+            f"<< /Type /Pages /Kids [{kids}] /Count {count} >>".encode("ascii"),
+            *(
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>"
+                for _ in range(count)
+            ),
+            f"<< /S /D /P {prefix} >>".encode("ascii"),
         ]
     )
 

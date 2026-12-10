@@ -912,6 +912,13 @@ class TestPdfSecurity:
 # --- pdf_page_labels ---------------------------------------------------------------
 
 
+def _utf16be_prefix(unit: str, count: int) -> str:
+    """A ``/P`` hex string of ``count`` copies of ``unit`` as UTF-16BE with
+    BOM: the extractor decodes it, so one char here is one label scalar (and
+    ``len(unit.encode())`` bytes of the rendered label)."""
+    return "<FEFF" + f"{ord(unit):04X}" * count + ">"
+
+
 class TestPdfPageLabels:
     """``pdf_page_labels``: the page label a reader displays, per page —
     the ISO 32000 §12.4.2 numbering tree, ``None`` reserved for "the page
@@ -1011,3 +1018,106 @@ class TestPdfPageLabels:
         # under the bound: exact
         small = generate_pdf_page_labels_value(1, "<< /S /r /St 4000 >>")
         assert pdf_page_labels(data=small) == ["mmmm"]
+
+    def test_the_multibyte_prefix_bounds_out_at_4096_scalars(self) -> None:
+        """The prefix half of the bounded-label law, on an exact boundary:
+        4,096 scalars of "é" (8 KiB of UTF-8) is a declared label in full,
+        4,097 scalars answers None for every covered page rather than
+        re-emitting the prefix per page, and the prefix shares the bound
+        with the number render that follows it."""
+        from documents import generate_pdf_page_labels_value
+
+        full = _utf16be_prefix("é", 4096)
+        assert pdf_page_labels(data=generate_pdf_page_labels_value(2, f"<< /P {full} >>")) == [
+            "é" * 4096
+        ] * 2
+        over = _utf16be_prefix("é", 4097)
+        assert pdf_page_labels(data=generate_pdf_page_labels_value(2, f"<< /P {over} >>")) == [
+            None,
+            None,
+        ]
+        fitting = _utf16be_prefix("é", 4095)
+        assert pdf_page_labels(
+            data=generate_pdf_page_labels_value(1, f"<< /S /D /P {fitting} >>")
+        ) == ["é" * 4095 + "1"]
+        assert pdf_page_labels(
+            data=generate_pdf_page_labels_value(1, f"<< /S /D /P {full} >>")
+        ) == [None]
+
+    def test_the_total_label_output_ceiling_fails_closed(self) -> None:
+        """The document-wide ceiling, on an exact boundary: 2,048 pages of
+        one 4,096-scalar ``é`` prefix are exactly 16 MiB of UTF-8 and come
+        back whole; one more byte (a final one-char page) raises ValueError
+        instead of returning a partial list. The multibyte prefix prevents
+        scalar accounting from masquerading as the required byte ceiling."""
+        from documents import generate_pdf_page_labels_nums
+
+        prefix = "é" * 4096
+        encoded_prefix = _utf16be_prefix("é", 4096)
+        label_count = 2048
+        exact = generate_pdf_page_labels_nums(
+            label_count, f"0 << /P {encoded_prefix} >>"
+        )
+        labels = pdf_page_labels(data=exact)
+        assert len(labels) == label_count
+        assert len(labels) * len(prefix.encode()) == 16 * 1024 * 1024
+        assert all(label == prefix for label in labels)
+        over = generate_pdf_page_labels_nums(
+            label_count + 1,
+            f"0 << /P {encoded_prefix} >> {label_count} << /P (b) >>",
+        )
+        with pytest.raises(ValueError, match="16777216"):
+            pdf_page_labels(data=over)
+
+    def test_shared_prefix_references_fail_closed_before_extraction(self) -> None:
+        """One indirect ``/P`` dictionary referenced from many sorted
+        ``/Nums`` keys is decoded into a fresh owned prefix per reference,
+        so the per-label and total-output bounds alone cannot stop a
+        one-page file retaining copies. The extraction ceiling raises
+        ValueError naming the ceiling instead of masking to ``None``; one
+        reference fewer stays at or under it, and the oversized prefix then
+        bounds out per page."""
+        from documents import generate_pdf_page_labels_shared_prefix
+
+        prefix_chars = 32 * 1024
+        ceiling = 16 * 1024 * 1024
+        cases = (
+            (_utf16be_prefix("a", prefix_chars), 3 * prefix_chars),
+            (
+                # Half PDFDocEncoding 0x80 (U+2022, three UTF-8 bytes),
+                # half ASCII: 32 KiB raw charges as exactly 64 KiB decoded.
+                "<" + "80" * (prefix_chars // 2) + "61" * (prefix_chars // 2) + ">",
+                2 * prefix_chars,
+            ),
+        )
+        for prefix, decoded_per_prefix in cases:
+            references = ceiling // decoded_per_prefix + 1
+            with pytest.raises(ValueError, match="16777216"):
+                pdf_page_labels(
+                    data=generate_pdf_page_labels_shared_prefix(1, prefix, references)
+                )
+            # The PDFDocEncoding control is exactly at the ceiling.
+            assert pdf_page_labels(
+                data=generate_pdf_page_labels_shared_prefix(1, prefix, references - 1)
+            ) == [None]
+
+    def test_a_duplicate_start_page_resolves_to_the_last_range(self) -> None:
+        """Two ranges sharing a start page resolve to the last in traversal
+        order, and the range after them takes over at its own start page."""
+        from documents import generate_pdf_page_labels_nums
+
+        data = generate_pdf_page_labels_nums(
+            3, "0 << /S /D /P (first) >> 0 << /S /D /P (second) >> 2 << /P (tail) >>"
+        )
+        assert pdf_page_labels(data=data) == ["second1", "second2", "tail"]
+
+    def test_many_pages_and_ranges_complete_cleanly(self) -> None:
+        """One range per page over a 2,048-page document — the shape that
+        turned the covering lookup into a per-page reverse scan — answers
+        every page from its own range."""
+        from documents import generate_pdf_page_labels_nums
+
+        count = 2048
+        nums = " ".join(f"{page} << /S /D /St {page + 1} /P (p{page}-) >>" for page in range(count))
+        labels = pdf_page_labels(data=generate_pdf_page_labels_nums(count, nums))
+        assert labels == [f"p{page}-{page + 1}" for page in range(count)]
