@@ -2425,13 +2425,17 @@ LAYOUT_RED_1X1 = (
 )
 
 
-def generate_pdf_page_labels_nums(count: int, nums: str) -> bytes:
+def generate_pdf_page_labels_nums(
+    count: int, nums: str, *, extra_objects: tuple[bytes, ...] = ()
+) -> bytes:
     """A `count`-page PDF whose catalog carries the `/PageLabels` `/Nums`
     array body `nums` verbatim (`"0 << /S /D >> 3 << /P (x) >>"`): the
     label-tree fixtures' builder, for the shapes one range cannot express
     (duplicate start pages, leading gaps, a different range per page, the
     cumulative-output boundary). The tree is catalog data, so no page
-    needs content."""
+    needs content. `extra_objects` are appended unreferenced after the
+    pages: the document is still valid, and a raw pre-scan still walks
+    them (the combined-hostility fixtures' injection point)."""
     kids = " ".join(f"{3 + page} 0 R" for page in range(count))
     return _pdf_from_objects(
         [
@@ -2444,6 +2448,7 @@ def generate_pdf_page_labels_nums(count: int, nums: str) -> bytes:
                 b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>"
                 for _ in range(count)
             ),
+            *extra_objects,
         ]
     )
 

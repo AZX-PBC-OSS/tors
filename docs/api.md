@@ -10271,9 +10271,10 @@ on a PDF has no unlock and refuses encrypted documents outright.
 
 `max_bytes=` is the input ceiling, and its contract has two halves. An explicit
 `max_bytes` binds every engine lane, pdf and HTML included, and is enforced
-before any work runs: the file's size at open (a `path=` call never reads an
-over-budget byte), the buffer's length on entry (a `data=` call is refused
-before any engine sees one of its bytes). `max_bytes=None` (the default) is the two-phase doctrine: the read is
+before the authoritative read or copy: the file's size at open and the buffer's
+length on entry (a `data=` call is refused before any engine sees one of its
+bytes). Capability-probing surfaces may first sniff/read their bounded 64 KiB
+prefix. `max_bytes=None` (the default) is the two-phase doctrine: the read is
 bounded from the start, a prefix sniff picks the lane, and then the metered
 lanes — the ones that hold or amplify input in resident memory: anydoc,
 office_oxide, HTML (~23x input; the HTML converter holds the whole input and

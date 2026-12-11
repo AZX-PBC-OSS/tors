@@ -1458,8 +1458,16 @@ _HTML_TITLE_MEMORY_CHILD = (
 import sys
 from tors_documents import html_title
 
+lane, path = sys.argv[1], sys.argv[2]
+if lane == "data":
+    # The caller's buffer is materialized before the window: the bound is what
+    # the call adds on top of bytes the caller already holds.
+    with open(path, "rb") as handle:
+        call = {"data": handle.read()}
+else:
+    call = {"path": path}
 before_kib, _ = _peak_kib()
-title = html_title(path=sys.argv[1], max_bytes=64 * 1024 * 1024)
+title = html_title(**call, max_bytes=64 * 1024 * 1024)
 after_kib, source = _peak_kib()
 delta_kib = after_kib - before_kib
 assert title == "Report Q3", f"unexpected title: {title!r}"
@@ -1477,15 +1485,19 @@ def _parse_html_title_memory_report(report: str) -> tuple[int, str]:
 
 class TestHtmlTitleTranscodeStaysBounded:
     """``html_title`` scans a transcoded document as it decodes it, so a title
-    that closes in the head never allocates the body's UTF-8 expansion."""
+    that closes in the head never allocates the body's UTF-8 expansion — and
+    the ``data=`` lane borrows the caller's buffer for the same scan rather
+    than copying it first."""
 
+    @pytest.mark.parametrize("lane", ["path", "data"], ids=["path", "data"])
     def test_early_title_on_a_large_legacy_document_never_transcodes_the_body(
-        self, tmp_path: Path
+        self, tmp_path: Path, lane: str
     ) -> None:
         path = tmp_path / "large_legacy.html"
         # 24 MiB of windows-1252 ``é``: two UTF-8 bytes each once decoded, so an
         # eager whole-document transcode would peak around 72 MiB (the read plus
-        # 48 MiB of text), far past the cap. The title closes immediately.
+        # 48 MiB of text) on the path lane and 48 MiB on the borrowed data lane;
+        # the title closes immediately.
         with path.open("wb") as handle:
             handle.write(
                 b'<html><head><meta charset="windows-1252"><title>Report Q3</title></head>'
@@ -1497,7 +1509,7 @@ class TestHtmlTitleTranscodeStaysBounded:
             handle.write(b"</p></body></html>")
         assert path.stat().st_size > 24 * 1024 * 1024, "the fixture lost its bulk"
 
-        done = _run_subprocess(_HTML_TITLE_MEMORY_CHILD, str(path), timeout=60.0)
+        done = _run_subprocess(_HTML_TITLE_MEMORY_CHILD, lane, str(path), timeout=60.0)
         report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
         assert done.returncode not in _KILLED_RCS, f"html_title child died by signal:\n{report}"
         assert done.returncode == 0, f"html_title child failed:\n{report}"
@@ -1505,9 +1517,9 @@ class TestHtmlTitleTranscodeStaysBounded:
         delta_kib, source = _parse_html_title_memory_report(done.stdout)
         peak_rss.skip_unmeasurable_peak(source)
         assert delta_kib < _HTML_TITLE_RSS_DELTA_CAP_KIB, (
-            f"html_title grew VmHWM by {delta_kib} KiB on a 24 MiB windows-1252 page "
-            f"whose title closes in the head (cap {_HTML_TITLE_RSS_DELTA_CAP_KIB} KiB): "
-            f"the body was transcoded:\n{report}"
+            f"html_title ({lane}=) grew VmHWM by {delta_kib} KiB on a 24 MiB "
+            f"windows-1252 page whose title closes in the head (cap "
+            f"{_HTML_TITLE_RSS_DELTA_CAP_KIB} KiB): the body was transcoded:\n{report}"
         )
 
 

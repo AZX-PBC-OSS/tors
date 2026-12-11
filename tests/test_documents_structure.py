@@ -11,6 +11,7 @@ async parity, and GIL-release responsiveness.
 from __future__ import annotations
 
 import asyncio
+import gc
 import io
 import os
 from datetime import datetime, time
@@ -62,6 +63,8 @@ except ModuleNotFoundError as exc:
     raise
 else:
     from tors_documents import (
+        DocumentStructure,
+        DocxCell,
         DocxStructure,
         HtmlStructure,
         XlsxStructure,
@@ -1763,6 +1766,72 @@ class TestStructureValueSemantics:
         assert annotated_node.annotations[0].url == annotated_node.annotations[0].url
 
 
+class TestStructureAcrossSourceLanes:
+    """The ``path=`` and ``data=`` lanes run every structure slice at once:
+    the probing read's single open, source routing and borrowing where
+    supported, the binding-private ``Arc`` views, and the bounded repr must
+    answer the same report whichever lane supplied the bytes."""
+
+    _FIXTURES = {
+        "docx": ("blocks", generate_docx_structure),
+        "xlsx": ("sheets", generate_xlsx_structure),
+        "html": ("nodes", generate_html_structure),
+    }
+
+    @pytest.mark.parametrize("kind", sorted(_FIXTURES))
+    def test_both_lanes_report_the_same_shared_payload(
+        self, kind: str, tmp_path: Path
+    ) -> None:
+        """One file, two spellings: the report, its payload, its entry list
+        and its bounded repr are value-equal across the lanes, while the
+        payloads remain distinct objects. Pointer-comparing ``Arc`` equality
+        would fail; the resource-bound suite separately proves each source
+        lane's allocation behaviour."""
+        field, generate = self._FIXTURES[kind]
+        raw = generate()
+        path = tmp_path / f"sample.{kind}"
+        path.write_bytes(raw)
+        by_path = document_structure(str(path))
+        by_data = document_structure(data=raw)
+        assert by_path == by_data
+        assert by_path.payload == by_data.payload
+        assert by_path.payload is not by_data.payload
+        assert getattr(by_path.payload, field) == getattr(by_data.payload, field)
+        assert repr(by_path) == repr(by_data)
+        assert repr(by_path.payload) == repr(by_data.payload)
+
+    def test_a_retained_leaf_outlives_its_parent_identically_on_both_lanes(
+        self, tmp_path: Path
+    ) -> None:
+        """A leaf kept from each lane's report is value-equal and quotes the
+        same bounded repr once both parents are dropped: the shared view
+        holds storage the caller owns, never a pointer into a parent the
+        report releases, and the repr stays the codepoint preview."""
+        text = "é" * 100 + "漢" * 40  # 140 codepoints, 320 UTF-8 bytes
+        raw = generate_docx_shared_leaves(1, text)
+        path = tmp_path / "shared.docx"
+        path.write_bytes(raw)
+
+        def retain(report: DocumentStructure) -> tuple[DocxCell, str]:
+            cell = report.payload.blocks[0].table.cells[0]
+            return cell, repr(cell)
+
+        from_path = retain(document_structure(path=str(path)))
+        from_data = retain(document_structure(data=raw))
+        gc.collect()
+        # Both parents are gone and collected: the retained leaves still answer
+        # and still quote the same bounded preview they quoted alongside them.
+        assert repr(from_path[0]) == from_path[1]
+        assert repr(from_data[0]) == from_data[1]
+        assert from_path[0] == from_data[0]
+        assert from_path[1] == from_data[1]
+        assert from_path[0].text == text
+        assert from_path[1].startswith(
+            'DocxCell(row=0, col=0, text="' + text[:120] + '" + 60 more bytes,'
+        )
+        assert "\ufffd" not in from_path[1]
+
+
 class TestDocumentStructureSpinePins:
     """Additional structure edge-case regressions: path= with explicit
     format="html", unreadable_sheets/unreadable_parts and salvaged
@@ -1922,6 +1991,29 @@ class TestStructureReadSpine:
         start = data.index(self._SEAM_MARKER)
         assert start < self._SNIFF_PREFIX < start + len(self._SEAM_MARKER)
         return data
+
+    @pytest.mark.parametrize(
+        "lead",
+        [b"\x0b\x0b\t ", "\u3000\u2028\u00a0".encode()],
+        ids=["ascii-vertical-tab", "non-ascii-whitespace"],
+    )
+    def test_leading_utf8_whitespace_resolves_the_html_marker_on_both_lanes(
+        self, tmp_path: Path, lead: bytes
+    ) -> None:
+        """The marker scan skips leading whitespace the way ``str.trim_start``
+        does — ``0x0B`` is whitespace to ``char`` but not to
+        ``u8::is_ascii_whitespace``, and non-ASCII whitespace is decided from
+        its own bytes — and a name-less file resolves through the probe's
+        prefix: both lanes answer the same report under an exact-length
+        budget, so the sniffing slice and the single-open read agree."""
+        body = b"<!doctype html><html><body><p>leading</p></body></html>"
+        data = lead + body
+        path = tmp_path / "extensionless"
+        path.write_bytes(data)
+        by_path = document_structure(str(path))
+        assert by_path.format == "html"
+        assert by_path == document_structure(data=data, max_bytes=len(data))
+        assert by_path == document_structure(str(path), max_bytes=len(data))
 
     def test_the_sniff_prefix_feeds_one_read_across_the_seam(
         self, tmp_path: Path
