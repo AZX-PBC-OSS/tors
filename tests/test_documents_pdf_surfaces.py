@@ -26,6 +26,11 @@ from documents import (
     encrypted_pdf,
     generate_docx_pgsz,
     generate_pdf_big,
+    generate_pdf_blank,
+    generate_pdf_mixed,
+    generate_pdf_pages,
+    generate_pdf_scanned_pages,
+    generate_pdf_zero_pages,
     materialize_engine,
 )
 
@@ -1124,3 +1129,67 @@ class TestPdfPageLabels:
         nums = " ".join(f"{page} << /S /D /St {page + 1} /P (p{page}-) >>" for page in range(count))
         labels = pdf_page_labels(data=generate_pdf_page_labels_nums(count, nums))
         assert labels == [f"p{page}-{page + 1}" for page in range(count)]
+
+
+class TestPdfClassificationRepr:
+    """``PdfClassification.__repr__`` is a bounded shape preview: byte-
+    identical on small documents, capped with exact remainder counts on large
+    ones, and built from the native preview rather than the full-list
+    getters (a 50k-page document must not materialize two lists to print
+    itself)."""
+
+    def test_small_classifications_repr_byte_identically(self) -> None:
+        """The pre-existing spellings survive exactly: the Python ``PageKind``
+        member repr, the empty OCR list, and the zero-page shape."""
+        assert repr(pdf_classify(data=generate_pdf_mixed())) == (
+            "PdfClassification(page_count=2, page_kinds=[<PageKind.TEXT: 'text'>, "
+            "<PageKind.SCANNED: 'scanned'>], pages_needing_ocr=[1])"
+        )
+        assert repr(pdf_classify(data=generate_pdf_blank())) == (
+            "PdfClassification(page_count=1, page_kinds=[<PageKind.EMPTY: 'empty'>], "
+            "pages_needing_ocr=[])"
+        )
+        assert repr(pdf_classify(data=generate_pdf_zero_pages())) == (
+            "PdfClassification(page_count=0, page_kinds=[], pages_needing_ocr=[])"
+        )
+
+    def test_large_classifications_cap_both_lists_with_exact_remainders(self) -> None:
+        """Past three entries each list closes with ``… N more`` where N is
+        exactly the entries not shown."""
+        empty_pages = pdf_classify(data=generate_pdf_pages(6))
+        assert len(empty_pages.page_kinds) == 6
+        assert repr(empty_pages) == (
+            "PdfClassification(page_count=6, page_kinds=[<PageKind.EMPTY: 'empty'>, "
+            "<PageKind.EMPTY: 'empty'>, <PageKind.EMPTY: 'empty'>, … 3 more], "
+            "pages_needing_ocr=[])"
+        )
+
+        scanned = pdf_classify(data=generate_pdf_scanned_pages(5))
+        assert scanned.pages_needing_ocr == [0, 1, 2, 3, 4]
+        assert repr(scanned) == (
+            "PdfClassification(page_count=5, page_kinds=[<PageKind.SCANNED: 'scanned'>, "
+            "<PageKind.SCANNED: 'scanned'>, <PageKind.SCANNED: 'scanned'>, … 2 more], "
+            "pages_needing_ocr=[0, 1, 2, … 2 more])"
+        )
+
+    def test_repr_reads_the_bounded_preview_not_the_full_list_getters(self) -> None:
+        """Any full-list access during ``repr`` fails the test: the wrapper
+        stands in for the native classification and refuses ``page_kinds``,
+        ``pages_needing_ocr``, and ``pages``, so a repr that materialized any
+        of them is caught even though the lists are small enough to succeed."""
+        from tors_documents import PdfClassification
+
+        class _FullListGuard:
+            """Forwards everything but the three full-list getters."""
+
+            def __init__(self, inner: object) -> None:
+                self._inner = inner
+
+            def __getattr__(self, name: str) -> object:
+                if name in ("page_kinds", "pages_needing_ocr", "pages"):
+                    raise AssertionError(f"repr read the full {name} list")
+                return getattr(self._inner, name)
+
+        real = pdf_classify(data=generate_pdf_scanned_pages(5))
+        guarded = PdfClassification(_FullListGuard(real._inner))
+        assert repr(guarded) == repr(real)

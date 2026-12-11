@@ -2192,6 +2192,13 @@ def generate_pdf_blank() -> bytes:
     )
 
 
+def _scanned_image_samples() -> bytes:
+    """The scanned fixtures' pixel payload: a Flate-compressed 64×64
+    DeviceGray gradient. The samples vary on purpose — a uniform raster reads
+    as near-empty to the classifier."""
+    return zlib.compress(bytes((index * 7) % 256 for index in range(64 * 64)), 9)
+
+
 def generate_pdf_scanned() -> bytes:
     """A single image-only page: a 64x64 grayscale FlateDecode image XObject
     with varying pixel values (a deterministic gradient: a uniform raster
@@ -2200,7 +2207,7 @@ def generate_pdf_scanned() -> bytes:
     operators: the scanned shape every engine must route to OCR
     (pdf_oxide classify: ``"scanned"``, in ``pages_needing_ocr``; the anydoc
     backend: NeedsOcr naming it)."""
-    image = zlib.compress(bytes((index * 7) % 256 for index in range(64 * 64)), 9)
+    image = _scanned_image_samples()
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -2217,12 +2224,43 @@ def generate_pdf_scanned() -> bytes:
     return _pdf_from_objects(objects)
 
 
+def generate_pdf_scanned_pages(count: int) -> bytes:
+    """`count` image-only pages sharing one 64×64 gradient image XObject:
+    the multi-page scanned shape, so `pages_needing_ocr` carries `count`
+    entries (the classification repr's OCR-list fixture)."""
+    kids = " ".join(f"{4 + page * 2} 0 R" for page in range(count))
+    image_object = 4 + count * 2
+    fill = b"q 612 0 0 792 0 0 cm /Im0 Do Q"
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Pages /Kids [{kids}] /Count {count} >>".encode("ascii"),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    for page in range(count):
+        objects.append(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]"
+            f" /Resources << /XObject << /Im0 {image_object} 0 R >> >>"
+            f" /Contents {5 + page * 2} 0 R >>".encode("ascii")
+        )
+        objects.append(
+            f"<< /Length {len(fill)} >>\nstream\n".encode("ascii") + fill + b"\nendstream"
+        )
+    objects.append(
+        _image_xobject(
+            "/Type /XObject /Subtype /Image /Width 64 /Height 64"
+            " /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+            _scanned_image_samples(),
+        )
+    )
+    return _pdf_from_objects(objects)
+
+
 def generate_pdf_mixed() -> bytes:
     """Page 1 born-digital text, page 2 image-only: the mixed document:
     classify must say ``["text", "scanned"]`` with ``pages_needing_ocr ==
     [1]`` (0-based), ``has_text`` true, ``image_only`` false; the text page
     still extracts locally."""
-    image = zlib.compress(bytes((index * 7) % 256 for index in range(64 * 64)), 9)
+    image = _scanned_image_samples()
     text = b"BT /F1 12 Tf 50 700 Td (first page line) Tj ET"
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
@@ -2776,6 +2814,36 @@ def generate_pdf_layout_gradient_images(size: int, count: int) -> bytes:
 def generate_pdf_layout_gradient_source(size: int = 64) -> bytes:
     """The gradient fixture's own sample bytes (the decode pin's oracle)."""
     return bytes(y * 256 // size for y in range(size) for _ in range(size))
+
+
+def generate_pdf_layout_filter_chain(filter_name: str = "ASCIIHexDecode") -> bytes:
+    """One 2×2 DeviceGray image whose `/Filter` array declares four stages:
+    the file-controlled filter-chain shape, served in handles mode — the
+    image entry's `filters` list is longer than a repr shows. The default
+    ASCIIHex stages hex-encode the preceding one; an unknown name exercises
+    the engine's verbatim `Other(name)` metadata without decoding."""
+    stage = b"04 05 06 07>"
+    for _ in range(3):
+        stage = stage.hex().encode("ascii") + b">"
+    content = b"q 100 0 0 100 50 600 cm /Im0 Do Q"
+    image = _image_xobject(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 2"
+        " /ColorSpace /DeviceGray /BitsPerComponent 8"
+        f" /Filter [/{filter_name} /{filter_name} /{filter_name} /{filter_name}]",
+        stage,
+    )
+    return _pdf_from_objects(
+        [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]"
+            b" /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>",
+            f"<< /Length {len(content)} >>\nstream\n".encode("ascii")
+            + content
+            + b"\nendstream",
+            image,
+        ]
+    )
 
 
 def generate_pdf_layout_jpx(kind: str = "jp2") -> bytes:
@@ -3518,6 +3586,75 @@ def generate_pdf_table_prose() -> bytes:
         b"BT /F1 12 Tf 72 664 Td (The captain stood at the rail and watched the sea.) Tj ET"
     )
     return generate_pdf_layout(content)
+
+
+def _ruled_grid_ops(
+    x: float,
+    y: float,
+    rows: int,
+    cols: int,
+    cell_width: float,
+    cell_height: float,
+    texts: list[str],
+    *,
+    font_size: int = 12,
+) -> list[str]:
+    """One ruled grid's content operators: `rows` × `cols` ruling
+    rectangles at (`x`, `y`), one cell text per cell in reading order
+    (row-major, already PDF-escaped by the caller)."""
+    right = x + cols * cell_width
+    top = y + rows * cell_height
+    ops = [
+        f"0.5 w {x + column * cell_width} {y} m {x + column * cell_width} {top} l S"
+        for column in range(cols + 1)
+    ]
+    ops.extend(
+        f"0.5 w {x} {y + row * cell_height} m {right} {y + row * cell_height} l S"
+        for row in range(rows + 1)
+    )
+    ops.extend(
+        f"BT /F1 {font_size} Tf {x + (index % cols) * cell_width + 10}"
+        f" {y + (index // cols) * cell_height + 20} Td ({text}) Tj ET"
+        for index, text in enumerate(texts)
+    )
+    return ops
+
+
+def generate_pdf_table_grid(rows: int, cols: int) -> bytes:
+    """One ruled `rows` × `cols` grid of 100×50pt rectangles at (100, 500),
+    one glyph `r{row}c{col}` per cell: the table repr fixtures' many-rows /
+    many-cells page. The engine's own measured grid limits are `rows` ≤ 4
+    and `rows × cols` ≤ 8 — a larger grid is detected as no table at all."""
+    texts = [f"r{row}c{col}" for row in range(rows) for col in range(cols)]
+    return generate_pdf_layout(
+        "\n".join(_ruled_grid_ops(100, 500, rows, cols, 100, 50, texts)).encode("ascii")
+    )
+
+
+def generate_pdf_table_long_cell() -> bytes:
+    """A 2×2 ruled grid of 290×60pt cells at (100, 500), the first holding a
+    130-character text drawn at 4pt: the measured shape that keeps the grid
+    detected while a cell's text crosses the repr preview (a 12pt text that
+    wide overruns its cell and the engine drops the whole grid)."""
+    texts = [_pdf_literal("abcdefghij" * 13)] + ["x", "x", "x"]
+    return generate_pdf_layout(
+        "\n".join(
+            _ruled_grid_ops(100, 500, 2, 2, 290, 60, texts, font_size=4)
+        ).encode("ascii")
+    )
+
+
+def generate_pdf_tables_quad() -> bytes:
+    """Four 2×2 ruled grids on one page, cascaded diagonally (60×40pt
+    cells at x ∈ {40, 320}, y ∈ {660, 500, 340, 180}): the measured shape
+    the engine serves as FOUR tables — grids sharing a row band merge into
+    one wider table, and three or more grid rows stop detection entirely.
+    The per-page `tables` list repr fixture."""
+    ops: list[str] = []
+    for index, (x, y) in enumerate([(40, 660), (320, 500), (40, 340), (320, 180)]):
+        texts = [f"g{index}r{row}c{col}" for row in range(2) for col in range(2)]
+        ops.extend(_ruled_grid_ops(x, y, 2, 2, 60, 40, texts))
+    return generate_pdf_layout("\n".join(ops).encode("ascii"))
 
 
 def generate_pdf_table_toc() -> bytes:

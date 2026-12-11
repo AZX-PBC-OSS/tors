@@ -1000,11 +1000,23 @@ def document_structure(
     )
 
 
+def _bounded_repr_list(items: Sequence[object], remaining: int) -> str:
+    """A list's ``repr``, or its capped preview when the native side reported
+    entries past the cap: the same ``… N more`` shape the payload classes'
+    ``structure_list_repr`` uses, so a document-sized list never prints in
+    full."""
+    if remaining == 0:
+        return repr(items)
+    return "[" + ", ".join(repr(item) for item in items) + f", … {remaining} more]"
+
+
 class PdfClassification:
     """The ``pdf_classify`` result, typed: the native preflight's answer
     with ``page_kinds`` as ``PageKind`` members. The derivation rules
     (``has_text``/``image_only``) live in the native getters, exactly
-    once; this view adds only typing, never a second copy of a rule."""
+    once; this view adds only typing, never a second copy of a rule. Its
+    ``repr`` is a bounded shape preview read from the native preview, so a
+    document-sized classification never materializes its full lists."""
 
     __slots__ = ("_inner",)
 
@@ -1047,7 +1059,10 @@ class PdfClassification:
         return self._inner.pages
 
     def __repr__(self) -> str:
+        kinds, kinds_more, ocr, ocr_more = self._inner._repr_preview()
+        page_kinds = _bounded_repr_list([PageKind(kind) for kind in kinds], kinds_more)
         return (
             f"PdfClassification(page_count={self.page_count}, "
-            f"page_kinds={self.page_kinds}, pages_needing_ocr={self.pages_needing_ocr})"
+            f"page_kinds={page_kinds}, "
+            f"pages_needing_ocr={_bounded_repr_list(ocr, ocr_more)})"
         )

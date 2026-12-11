@@ -43,7 +43,9 @@ from documents import (
     generate_pdf_layout_ccitt,
     generate_pdf_layout_crop,
     generate_pdf_layout_dct,
+    generate_pdf_layout_filter_chain,
     generate_pdf_layout_gradient,
+    generate_pdf_layout_gradient_images,
     generate_pdf_layout_gradient_source,
     generate_pdf_layout_huge_image,
     generate_pdf_layout_image,
@@ -58,6 +60,8 @@ from documents import (
     generate_pdf_table_cluster_shared_x,
     generate_pdf_table_crop_survivor,
     generate_pdf_table_crop_vanished,
+    generate_pdf_table_grid,
+    generate_pdf_table_long_cell,
     generate_pdf_table_mixed_spans,
     generate_pdf_table_multi,
     generate_pdf_table_pages,
@@ -70,6 +74,7 @@ from documents import (
     generate_pdf_table_text_only,
     generate_pdf_table_text_only_rot180,
     generate_pdf_table_toc,
+    generate_pdf_tables_quad,
     materialize_engine,
 )
 
@@ -915,6 +920,112 @@ class TestLayoutClassContracts:
         chars_repr = repr(chars)
         assert "more" in chars_repr, chars_repr[:200]
         assert len(chars_repr) < 5_000, len(chars_repr)
+
+    def test_the_tables_and_image_reprs_are_capped(self) -> None:
+        """The tables classes and the image entries print capped list
+        previews (three entries + the exact ``… N more`` remainder) on every
+        list the engine can grow — a page's tables, a table's rows, a row's
+        cells, a page's images — and a cell's own text is a codepoint-bounded
+        preview (a ruling cell can carry a long unwrapped run)."""
+        quad = page_tables(data=generate_pdf_tables_quad())[0]
+        assert len(quad.tables) == 4
+        assert repr(quad).count("Table(rows=") == 3, repr(quad)
+        assert repr(quad).endswith("… 1 more], tables_refused=False)"), repr(quad)
+
+        tall = page_tables(data=generate_pdf_table_grid(4, 2))[0].tables[0]
+        assert len(tall.rows) == 4
+        assert all(len(row.cells) == 2 for row in tall.rows)
+        assert ", … 1 more]" in repr(tall), repr(tall)
+
+        wide = page_tables(data=generate_pdf_table_grid(2, 4))[0].tables[0]
+        assert all(len(row.cells) == 4 for row in wide.rows)
+        assert ", … 1 more]" in repr(wide.rows[0]), repr(wide.rows[0])
+
+        long_table = page_tables(data=generate_pdf_table_long_cell())[0].tables[0]
+        long_cell = max(
+            (cell for row in long_table.rows for cell in row.cells),
+            key=lambda cell: len(cell.text),
+        )
+        assert len(long_cell.text) == 130
+        assert repr(long_cell).startswith(
+            f'Cell(text="{long_cell.text[:120]}" + 10 more bytes,'
+        ), repr(long_cell)
+
+        images = page_images(data=generate_pdf_layout_gradient_images(8, 5))[0]
+        assert len(images.images) == 5
+        assert repr(images).count("PageImageEntry(") == 3, repr(images)
+        assert repr(images).endswith("… 2 more])"), repr(images)
+        assert len(repr(images)) < 1_500, len(repr(images))
+
+        chained = page_images(data=generate_pdf_layout_filter_chain())[0].images[0]
+        assert len(chained.filters) == 4
+        assert 'filters=["ASCIIHexDecode", "ASCIIHexDecode", "ASCIIHexDecode", … 1 more]' in (
+            repr(chained)
+        ), repr(chained)
+
+    def test_long_unknown_filter_names_are_bounded_text_previews(self) -> None:
+        """An unrecognised PDF filter keeps its raw, file-controlled name in
+        the public metadata; each shown name is previewed independently of
+        the filter-list cap, with the exact omitted UTF-8 byte count."""
+        name = "Custom" + "x" * 124
+        entry = page_images(data=generate_pdf_layout_filter_chain(name))[0].images[0]
+        assert entry.filters == [name] * 4
+
+        rendered = repr(entry)
+
+        assert f'filters=["{name[:120]}" + 10 more bytes,' in rendered, rendered
+        assert "… 1 more]" in rendered, rendered
+        assert name not in rendered, rendered
+
+    def test_image_error_messages_are_bounded_text_previews(self) -> None:
+        """A failed decode keeps its complete message on the getter, while the
+        owning image entry's repr previews that file-controlled text too."""
+        name = "Custom" + "x" * 124
+        entry = page_images(
+            data=generate_pdf_layout_filter_chain(name), decode="pixels"
+        )[0].images[0]
+        assert entry.data.error_kind == "unsupported"
+        assert entry.data.message == name
+
+        rendered = repr(entry)
+
+        assert f'message="{name[:120]}" + 10 more bytes' in rendered, rendered
+        assert name not in rendered, rendered
+
+    def test_the_small_table_and_image_reprs_are_byte_identical(self) -> None:
+        """Under the cap nothing changes: the leaves keep their exact Python
+        shape, and each container repr is exactly its leaves' reprs (the
+        bounding only engages past three entries)."""
+        entry = page_tables(data=generate_pdf_table_ruled())[0]
+        assert repr(entry.tables[0].rows[1].cells[0]) == (
+            'Cell(text="C", bbox=(100.0, 600.0, 200.0, 100.0), colspan=1, rowspan=1)'
+        )
+        assert repr(entry.tables[0].rows[1]) == (
+            'Row(cells=[Cell(text="C", bbox=(100.0, 600.0, 200.0, 100.0), colspan=1, '
+            'rowspan=1), Cell(text="D", bbox=(300.0, 600.0, 200.0, 100.0), colspan=1, '
+            "rowspan=1)], is_header=False)"
+        )
+        assert repr(entry.tables[0]) == (
+            f"Table(rows={entry.tables[0].rows!r}, has_header=False, col_count=2, "
+            f"bbox={entry.tables[0].bbox!r})"
+        )
+        assert repr(entry) == (
+            f'PageTables(page_index=0, format="pdf", geometry={entry.geometry!r}, '
+            f"tables={entry.tables!r}, tables_refused=False)"
+        )
+
+        images = page_images(data=generate_pdf_layout_gradient())[0]
+        assert repr(images.images[0]) == (
+            'PageImageEntry(bbox=(50.0, 600.0, 100.0, 100.0), width_px=64, height_px=64, '
+            'rotation_degrees=0, paint_order=0, color_space="DeviceGray", '
+            "color_space_declared=true, indexed_base=None, bits_per_component=8, "
+            'byte_size_compressed=165, filters=["FlateDecode"], is_inline=false, '
+            "data=ImageBytes(kind='not_requested'))"
+        )
+        assert repr(images) == (
+            f'PageImagesData(page_index=0, format="pdf", geometry={images.geometry!r}, '
+            f"images={images.images!r})"
+        )
 
 
 # --- page_images and page_text_chars surfaces -----------------------------------

@@ -395,6 +395,36 @@ impl PdfClassification {
             .map(|inner| PageClassification { inner })
             .collect()
     }
+
+    /// The bounded material for the Python view's `__repr__`:
+    /// `(previewed verdict tokens, verdicts past the preview, previewed OCR
+    /// indices, OCR indices past the preview)`. Deliberately NOT the
+    /// `page_kinds`/`pages_needing_ocr` getters: a 50k-page document's repr must
+    /// not materialize either full list under the GIL. The Python view formats
+    /// the member spelling, since its `PageKind` owns that vocabulary.
+    #[pyo3(name = "_repr_preview")]
+    fn repr_preview(&self) -> (Vec<&'static str>, usize, Vec<usize>, usize) {
+        let kinds: Vec<&'static str> = self
+            .pages
+            .iter()
+            .take(REPR_PREVIEW_ENTRIES)
+            .map(|page| page.kind.name())
+            .collect();
+        let ocr: Vec<usize> = self
+            .pages_needing_ocr
+            .iter()
+            .take(REPR_PREVIEW_ENTRIES)
+            .copied()
+            .collect();
+        (
+            kinds,
+            self.pages.len().saturating_sub(REPR_PREVIEW_ENTRIES),
+            ocr,
+            self.pages_needing_ocr
+                .len()
+                .saturating_sub(REPR_PREVIEW_ENTRIES),
+        )
+    }
 }
 
 /// `tors.documents.pdf_extract(path, data=None, password=None,
@@ -2316,8 +2346,8 @@ fn tables_box_repr(bbox: Option<(f32, f32, f32, f32)>) -> String {
 
 fn tables_cell_repr(cell: &tors::pdf_impl::Cell) -> String {
     format!(
-        "Cell(text={:?}, bbox={}, colspan={}, rowspan={})",
-        cell.text,
+        "Cell(text={}, bbox={}, colspan={}, rowspan={})",
+        text_preview_repr(&cell.text),
         tables_box_repr(cell.bbox),
         cell.colspan,
         cell.rowspan
@@ -2326,29 +2356,17 @@ fn tables_cell_repr(cell: &tors::pdf_impl::Cell) -> String {
 
 fn tables_row_repr(row: &tors::pdf_impl::Row) -> String {
     // the cells as their own class's repr — the Row getter's element shape
-    let cells = row
-        .cells
-        .iter()
-        .map(tables_cell_repr)
-        .collect::<Vec<_>>()
-        .join(", ");
     format!(
-        "Row(cells=[{}], is_header={})",
-        cells,
+        "Row(cells={}, is_header={})",
+        structure_list_repr(&row.cells, tables_cell_repr),
         if row.is_header { "True" } else { "False" }
     )
 }
 
 fn tables_table_repr(table: &tors::pdf_impl::TableEntry) -> String {
-    let rows = table
-        .rows
-        .iter()
-        .map(tables_row_repr)
-        .collect::<Vec<_>>()
-        .join(", ");
     format!(
-        "Table(rows=[{}], has_header={}, col_count={}, bbox={})",
-        rows,
+        "Table(rows={}, has_header={}, col_count={}, bbox={})",
+        structure_list_repr(&table.rows, tables_row_repr),
         if table.has_header { "True" } else { "False" },
         table.col_count,
         tables_box_repr(table.bbox)
@@ -2602,16 +2620,10 @@ impl PageTables {
 
     fn __repr__(&self) -> String {
         // each list formatted via its class's own Python shape — never
-        // the Rust Debug of the inner structs (page_layout's repr law)
-        let tables = self
-            .inner
-            .tables
-            .iter()
-            .map(tables_table_repr)
-            .collect::<Vec<_>>()
-            .join(", ");
+        // the Rust Debug of the inner structs — through the ONE capped
+        // list renderer (a grid page's table/row/cell lists are unbounded)
         format!(
-            "PageTables(page_index={}, format={:?}, geometry={}, tables=[{}], tables_refused={})",
+            "PageTables(page_index={}, format={:?}, geometry={}, tables={}, tables_refused={})",
             self.inner.page_index,
             self.inner.format,
             match &self.inner.geometry {
@@ -2619,7 +2631,7 @@ impl PageTables {
                     page_geometry_repr(&documents_impl::PageGeometry::from_page_box(*box_,)),
                 None => "None".to_string(),
             },
-            tables,
+            structure_list_repr(&self.inner.tables, tables_table_repr),
             if self.inner.tables_refused {
                 "True"
             } else {
@@ -3061,15 +3073,9 @@ impl PageImagesData {
     }
 
     fn __repr__(&self) -> String {
-        let images = self
-            .inner
-            .images
-            .iter()
-            .map(|entry| image_entry_repr(entry))
-            .collect::<Vec<_>>()
-            .join(", ");
+        // the capped list renderer: a page can carry hundreds of images
         format!(
-            "PageImagesData(page_index={}, format={:?}, geometry={}, images=[{}])",
+            "PageImagesData(page_index={}, format={:?}, geometry={}, images={})",
             self.inner.page_index,
             self.inner.format,
             match &self.inner.geometry {
@@ -3077,7 +3083,7 @@ impl PageImagesData {
                     page_geometry_repr(&documents_impl::PageGeometry::from_page_box(*box_)),
                 None => "None".to_string(),
             },
-            images,
+            structure_list_repr(&self.inner.images, |entry| image_entry_repr(entry)),
         )
     }
 }
@@ -3088,7 +3094,7 @@ fn image_entry_repr(entry: &SharedImageEntry) -> String {
     format!(
         "PageImageEntry(bbox={}, width_px={}, height_px={}, rotation_degrees={}, \
          paint_order={}, color_space={:?}, color_space_declared={}, indexed_base={}, \
-         bits_per_component={}, byte_size_compressed={}, filters={:?}, is_inline={}, data={})",
+         bits_per_component={}, byte_size_compressed={}, filters={}, is_inline={}, data={})",
         match entry.bbox {
             Some(bbox) => format!("{bbox:?}"),
             None => "None".to_string(),
@@ -3105,7 +3111,9 @@ fn image_entry_repr(entry: &SharedImageEntry) -> String {
         },
         entry.bits_per_component,
         entry.byte_size_compressed,
-        entry.filters,
+        // the chain is file-controlled (`/Filter` array, raw names kept), so
+        // both the list and its entries are bounded previews
+        structure_list_repr(&entry.filters, |name| text_preview_repr(name)),
         entry.is_inline,
         image_bytes_repr(&entry.data),
     )
@@ -3171,10 +3179,16 @@ fn image_bytes_repr(data: &tors::pdf_impl::ImageBytes) -> String {
         ),
         IB::Error(error) => match error {
             tors::pdf_impl::ImageDataError::Decode(message) => {
-                format!("ImageBytes(kind='error', error_kind='decode', message={message:?})")
+                format!(
+                    "ImageBytes(kind='error', error_kind='decode', message={})",
+                    text_preview_repr(message)
+                )
             }
             tors::pdf_impl::ImageDataError::Unsupported(message) => {
-                format!("ImageBytes(kind='error', error_kind='unsupported', message={message:?})")
+                format!(
+                    "ImageBytes(kind='error', error_kind='unsupported', message={})",
+                    text_preview_repr(message)
+                )
             }
             tors::pdf_impl::ImageDataError::SizeCap {
                 scope,
@@ -4156,6 +4170,11 @@ fn structure_payload_repr(payload: &SharedStructurePayload) -> String {
     }
 }
 
+/// How many entries of a list a repr shows before the `… N more` remainder:
+/// the shape every list-bearing pyclass repr shares (`PdfClassification`'s
+/// native preview and the html attribute map included).
+const REPR_PREVIEW_ENTRIES: usize = 3;
+
 /// The payload lists' repr: the entries as their own classes' Python
 /// shapes, capped so a repr of a capped payload stays usable (the
 /// truncation marker is part of the shape).
@@ -4163,7 +4182,7 @@ fn structure_list_repr<T>(entries: &[T], repr: impl Fn(&T) -> String) -> String 
     if entries.is_empty() {
         return "[]".to_string();
     }
-    let shown = entries.len().min(3);
+    let shown = entries.len().min(REPR_PREVIEW_ENTRIES);
     let items = entries[..shown]
         .iter()
         .map(repr)
@@ -4179,19 +4198,19 @@ fn structure_list_repr<T>(entries: &[T], repr: impl Fn(&T) -> String) -> String 
 
 fn docx_link_repr(link: &documents_impl::DocxLink) -> String {
     format!(
-        "DocxLink(text={:?}, href={}, anchor={})",
-        link.text,
-        option_str_repr(link.href.as_deref()),
-        option_str_repr(link.anchor.as_deref()),
+        "DocxLink(text={}, href={}, anchor={})",
+        text_preview_repr(&link.text),
+        option_text_preview_repr(link.href.as_deref()),
+        option_text_preview_repr(link.anchor.as_deref()),
     )
 }
 
 fn docx_image_repr(image: &documents_impl::DocxImage) -> String {
     format!(
-        "DocxImage(relationship_id={:?}, file_ext={}, description={}, width_pt={}, height_pt={}, inline={}, decorative={})",
-        image.relationship_id,
-        option_str_repr(image.file_ext.as_deref()),
-        option_str_repr(image.description.as_deref()),
+        "DocxImage(relationship_id={}, file_ext={}, description={}, width_pt={}, height_pt={}, inline={}, decorative={})",
+        text_preview_repr(&image.relationship_id),
+        option_text_preview_repr(image.file_ext.as_deref()),
+        option_text_preview_repr(image.description.as_deref()),
         option_float_repr(image.width_pt),
         option_float_repr(image.height_pt),
         image.inline,
@@ -4232,8 +4251,12 @@ fn option_text_preview_repr(value: Option<&str>) -> String {
 
 fn docx_cell_repr(cell: &documents_impl::DocxCell) -> String {
     format!(
-        "DocxCell(row={}, col={}, text={:?}, row_span={}, col_span={})",
-        cell.row, cell.col, cell.text, cell.row_span, cell.col_span,
+        "DocxCell(row={}, col={}, text={}, row_span={}, col_span={})",
+        cell.row,
+        cell.col,
+        text_preview_repr(&cell.text),
+        cell.row_span,
+        cell.col_span,
     )
 }
 
@@ -4243,17 +4266,17 @@ fn docx_table_repr(table: &SharedDocxTable) -> String {
         table.rows,
         table.cols,
         structure_list_repr(&table.cells, |cell| docx_cell_repr(cell)),
-        option_str_repr(table.caption.as_deref()),
+        option_text_preview_repr(table.caption.as_deref()),
     )
 }
 
 fn docx_block_repr(block: &SharedDocxBlock) -> String {
     format!(
-        "DocxBlock(index={}, section={}, kind={:?}, text={:?}, level={}, outline_level={}, table={}, links={}, images={})",
+        "DocxBlock(index={}, section={}, kind={:?}, text={}, level={}, outline_level={}, table={}, links={}, images={})",
         block.index,
         block.section,
         block.kind,
-        block.text,
+        text_preview_repr(&block.text),
         option_match_repr(block.level),
         option_match_repr(block.outline_level),
         block
@@ -4389,15 +4412,20 @@ fn html_annotation_repr(annotation: &documents_impl::HtmlAnnotation) -> String {
         annotation.kind,
         annotation.start,
         annotation.end,
-        option_str_repr(annotation.url.as_deref()),
-        option_str_repr(annotation.title.as_deref()),
+        option_text_preview_repr(annotation.url.as_deref()),
+        option_text_preview_repr(annotation.title.as_deref()),
     )
 }
 
 fn html_grid_cell_repr(cell: &documents_impl::HtmlGridCell) -> String {
     format!(
-        "HtmlGridCell(row={}, col={}, row_span={}, col_span={}, is_header={}, content={:?})",
-        cell.row, cell.col, cell.row_span, cell.col_span, cell.is_header, cell.content,
+        "HtmlGridCell(row={}, col={}, row_span={}, col_span={}, is_header={}, content={})",
+        cell.row,
+        cell.col,
+        cell.row_span,
+        cell.col_span,
+        cell.is_header,
+        text_preview_repr(&cell.content),
     )
 }
 
@@ -4410,19 +4438,50 @@ fn html_grid_repr(grid: &SharedHtmlGrid) -> String {
     )
 }
 
+/// The html node's attribute-map repr: at most the three lexicographically
+/// smallest keys, in that order, each key and value a bounded text preview.
+/// A node's map is file-controlled, and a repr is a shape preview, so the
+/// selection runs in one pass over the map through three fixed slots — never
+/// a key vector sorted just to truncate it.
 fn html_attributes_repr(attributes: Option<&std::collections::HashMap<String, String>>) -> String {
-    match attributes {
-        None => "None".to_string(),
-        Some(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let pairs = keys
-                .iter()
-                .map(|key| format!("{key:?}: {:?}", map[*key]))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{{{pairs}}}")
+    let Some(map) = attributes else {
+        return "None".to_string();
+    };
+    // Ascending insertion into `REPR_PREVIEW_ENTRIES` slots: when the
+    // candidate sorts before an occupied slot, it takes that slot and the
+    // displaced key continues towards the next one (an insertion sort bounded
+    // by the slots).
+    let mut smallest: [Option<&str>; REPR_PREVIEW_ENTRIES] = [None; REPR_PREVIEW_ENTRIES];
+    for key in map.keys() {
+        let mut candidate = key.as_str();
+        for slot in &mut smallest {
+            match slot {
+                None => {
+                    *slot = Some(candidate);
+                    break;
+                }
+                Some(current) if candidate < *current => {
+                    candidate = std::mem::replace(current, candidate);
+                }
+                Some(_) => {}
+            }
         }
+    }
+    let pairs = smallest
+        .iter()
+        .flatten()
+        .map(|key| {
+            format!(
+                "{}: {}",
+                text_preview_repr(key),
+                text_preview_repr(&map[*key])
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    match map.len().saturating_sub(REPR_PREVIEW_ENTRIES) {
+        0 => format!("{{{pairs}}}"),
+        rest => format!("{{{pairs}, … {rest} more}}"),
     }
 }
 
@@ -4431,7 +4490,7 @@ fn html_node_repr(node: &SharedHtmlNode) -> String {
         "HtmlNode(id={:?}, kind={:?}, text={}, level={}, parent={}, attributes={}, annotations={})",
         node.id,
         node.kind,
-        option_str_repr(node.text.as_deref()),
+        option_text_preview_repr(node.text.as_deref()),
         option_match_repr(node.level),
         option_match_repr(node.parent),
         html_attributes_repr(node.attributes.as_deref()),
@@ -8214,4 +8273,70 @@ fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(html_extract, m)?)?;
     m.add_function(wrap_pyfunction!(sniff, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod repr_tests {
+    use std::collections::HashMap;
+
+    use super::html_attributes_repr;
+
+    fn attributes(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn an_absent_attribute_map_reprs_none_and_an_empty_one_reprs_an_empty_dict() {
+        assert_eq!(html_attributes_repr(None), "None");
+        assert_eq!(html_attributes_repr(Some(&HashMap::new())), "{}");
+    }
+
+    #[test]
+    fn a_map_under_the_cap_reprs_every_pair_in_key_order() {
+        let map = attributes(&[("id", "top"), ("class", "lead")]);
+        assert_eq!(
+            html_attributes_repr(Some(&map)),
+            r#"{"class": "lead", "id": "top"}"#
+        );
+    }
+
+    #[test]
+    fn a_map_past_the_cap_reprs_the_three_smallest_keys_and_the_remainder() {
+        // the html structure collector serves at most a heading's `id`, so this
+        // pure formatter contract is the only place a wider map is exercised
+        let map = attributes(&[
+            ("z", "1"),
+            ("a", "2"),
+            ("m", "3"),
+            ("b", "4"),
+            ("y", "5"),
+            ("c", "6"),
+        ]);
+        assert_eq!(
+            html_attributes_repr(Some(&map)),
+            r#"{"a": "2", "b": "4", "c": "6", … 3 more}"#
+        );
+    }
+
+    #[test]
+    fn attribute_keys_and_values_past_the_preview_cap_count_their_bytes() {
+        let value = "v".repeat(150);
+        let map = attributes(&[("id", value.as_str())]);
+        let rendered = html_attributes_repr(Some(&map));
+        assert_eq!(
+            rendered,
+            format!("{{\"id\": \"{}\" + 30 more bytes}}", "v".repeat(120))
+        );
+
+        let key = "é".repeat(121);
+        let map = attributes(&[(key.as_str(), "value")]);
+        let rendered = html_attributes_repr(Some(&map));
+        assert_eq!(
+            rendered,
+            format!("{{\"{}\" + 2 more bytes: \"value\"}}", "é".repeat(120))
+        );
+    }
 }

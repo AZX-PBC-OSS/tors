@@ -27,10 +27,14 @@ from documents import (
     _xlsx_package,
     _xlsx_temporal_package,
     generate_docx_blocks,
+    generate_docx_cells,
     generate_docx_merge_grid,
+    generate_docx_shared_leaves,
     generate_docx_structure,
     generate_html_fragment,
+    generate_html_grid_cells,
     generate_html_nodes,
+    generate_html_shared_leaves,
     generate_html_structure,
     generate_xlsx_cells,
     generate_xlsx_chart,
@@ -637,6 +641,136 @@ class TestDocumentStructure:
         assert len(xlsx_repr) < 4_000
         assert len(repr(sheet.hyperlinks[0])) < 1_000
         assert len(repr(sheet.comments[0])) < 1_000
+
+    def test_docx_and_html_reprs_cap_list_fields(self) -> None:
+        """Every list a payload can grow prints a capped preview (three
+        entries + the exact ``… N more`` remainder): a docx's blocks, its
+        table cells, a block's links and images, the html tree's nodes, a
+        table's grid cells, and a node's inline annotations."""
+        blocks = document_structure(data=generate_docx_blocks(5)).payload
+        assert len(blocks.blocks) == 5
+        assert repr(blocks).count("DocxBlock(") == 3, repr(blocks)
+        assert ", … 2 more]" in repr(blocks)
+
+        cells = document_structure(data=generate_docx_cells(5)).payload.blocks[0].table
+        assert len(cells.cells) == 5
+        assert repr(cells).count("DocxCell(") == 3, repr(cells)
+        assert ", … 2 more]" in repr(cells)
+
+        shared_docx = document_structure(data=generate_docx_shared_leaves(5, "leaf")).payload
+        linked = next(block for block in shared_docx.blocks if block.links)
+        assert len(linked.links) == 5
+        assert repr(linked).count("DocxLink(") == 3, repr(linked)
+        assert ", … 2 more]" in repr(linked)
+        imaged = next(block for block in shared_docx.blocks if block.images)
+        assert repr(imaged).count("DocxImage(") == 3, repr(imaged)
+
+        nodes = document_structure(data=generate_html_nodes(5)).payload
+        assert len(nodes.nodes) == 5
+        assert repr(nodes).count("HtmlNode(") == 3, repr(nodes)
+        assert ", … 2 more]" in repr(nodes)
+
+        gridded = document_structure(data=generate_html_grid_cells(5)).payload
+        table_node = next(node for node in gridded.nodes if node.grid is not None)
+        assert len(table_node.grid.cells) == 5
+        assert repr(table_node.grid).count("HtmlGridCell(") == 3, repr(table_node.grid)
+        assert ", … 2 more]" in repr(table_node.grid)
+
+        shared_html = document_structure(data=generate_html_shared_leaves(5, "leaf")).payload
+        annotated = next(node for node in shared_html.nodes if node.annotations)
+        assert len(annotated.annotations) == 5
+        assert repr(annotated).count("HtmlAnnotation(") == 3, repr(annotated)
+        assert ", … 2 more]" in repr(annotated)
+
+    def test_docx_and_html_text_previews_stop_on_codepoints_and_count_utf8_bytes(
+        self,
+    ) -> None:
+        """File-controlled payload text is previewed at 120 CODEPOINTS — never
+        split mid-character — with the exact count of the UTF-8 bytes left
+        out, at every level (a docx cell and block, an html node, a grid
+        cell)."""
+        text = "é" * 100 + "漢" * 40  # 140 codepoints, 320 UTF-8 bytes
+        marker = '"' + text[:120] + '" + 60 more bytes'  # 120 codepoints, 260 bytes
+
+        docx = document_structure(data=generate_docx_shared_leaves(1, text)).payload
+        cell = docx.blocks[0].table.cells[0]
+        assert cell.text == text
+        assert repr(cell).startswith(f"DocxCell(row=0, col=0, text={marker},"), repr(cell)
+        paragraph_block = next(block for block in docx.blocks if block.text)
+        assert paragraph_block.text == text
+        assert f"text={marker}" in repr(paragraph_block), repr(paragraph_block)
+
+        html = document_structure(data=generate_html_shared_leaves(1, text)).payload
+        paragraph = next(node for node in html.nodes if node.text is not None)
+        assert paragraph.text == text
+        assert f"text={marker}" in repr(paragraph), repr(paragraph)
+        grid_cell = next(node for node in html.nodes if node.grid is not None).grid.cells[0]
+        assert grid_cell.content == text
+        assert f"content={marker}" in repr(grid_cell), repr(grid_cell)
+        assert "\ufffd" not in repr(docx) and "\ufffd" not in repr(html)
+
+    def test_small_docx_and_html_reprs_are_byte_identical_to_the_leaf_shapes(self) -> None:
+        """Under the caps nothing changes: each DOCX/HTML leaf keeps its exact
+        Python shape (the table/image containers' composition is pinned in the
+        page-extract suite that owns those classes)."""
+        docx = document_structure(data=generate_docx_structure()).payload
+        table_block = next(block for block in docx.blocks if block.table is not None)
+        assert repr(table_block.table.cells[0]) == (
+            'DocxCell(row=0, col=0, text="Unit", row_span=1, col_span=2)'
+        )
+        linked = next(block for block in docx.blocks if block.links)
+        assert repr(linked.links[0]) == (
+            'DocxLink(text="the external link", href="https://handbook.example.com/structure", '
+            "anchor=None)"
+        )
+        imaged = next(block for block in docx.blocks if block.images)
+        assert repr(imaged.images[0]) == (
+            'DocxImage(relationship_id="rId9", file_ext="png", description="units chart", '
+            "width_pt=150.0, height_pt=100.0, inline=true, decorative=false)"
+        )
+        assert repr(docx.blocks[0]) == (
+            'DocxBlock(index=0, section=0, kind="heading", text="Annual Engineering Report", '
+            "level=1, outline_level=0, table=None, links=[], images=[])"
+        )
+
+        html = document_structure(data=generate_html_structure()).payload
+        heading = next(node for node in html.nodes if node.kind == "heading")
+        assert repr(heading) == (
+            f'HtmlNode(id="{heading.id}", kind="heading", text="Structure Report", level=1, '
+            f"parent={heading.parent}, attributes={{\"id\": \"top\"}}, annotations=[])"
+        )
+
+    def test_small_docx_container_reprs_are_byte_identical(self) -> None:
+        """A small DOCX table and its owning structure compose the unchanged
+        leaf reprs without engaging the list cap."""
+        docx = document_structure(data=generate_docx_cells(2)).payload
+        table = docx.blocks[0].table
+        assert len(docx.blocks) == 1 and len(table.cells) == 2
+
+        assert repr(table) == f"DocxTable(rows=2, cols=1, cells={table.cells!r}, caption=None)"
+        assert repr(docx) == (
+            f"DocxStructure(blocks={docx.blocks!r}, sections=1, footnotes=0, "
+            "endnotes=0, comments=0, entries_truncated=false)"
+        )
+
+    def test_small_html_container_and_annotation_reprs_are_byte_identical(self) -> None:
+        """A small HTML grid, its owning structure, and an inline annotation
+        keep their exact pre-cap shapes."""
+        html = document_structure(data=generate_html_grid_cells(2)).payload
+        grid = next(node for node in html.nodes if node.grid is not None).grid
+        assert len(html.nodes) <= 3 and len(grid.cells) == 2
+        assert repr(grid.cells[0]) == (
+            'HtmlGridCell(row=0, col=0, row_span=1, col_span=1, is_header=true, content="x")'
+        )
+        assert repr(grid) == f"HtmlGrid(rows=2, cols=1, cells={grid.cells!r})"
+        assert repr(html) == f"HtmlStructure(nodes={html.nodes!r}, entries_truncated=false)"
+
+        annotated = document_structure(data=generate_html_shared_leaves(1, "leaf")).payload
+        annotation = next(node for node in annotated.nodes if node.annotations).annotations[0]
+        assert repr(annotation) == (
+            f'HtmlAnnotation(kind="link", start={annotation.start}, end={annotation.end}, '
+            'url="https://example.com/0", title=None)'
+        )
 
     def test_xlsx_multi_sheet_budget_exhaustion_omits_sheets_whole(self) -> None:
         """When worksheet headers exhaust the 64 MiB cumulative text budget,

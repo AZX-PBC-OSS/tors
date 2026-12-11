@@ -68,17 +68,21 @@ from tors_documents import (
     page_layout,
     page_tables,
     page_text_chars,
+    pdf_classify,
     to_markdown,
     to_text,
 )
 
 from documents import (
     ENGINES_CORPUS,
+    generate_docx_blocks,
     generate_docx_shared_leaves,
+    generate_html_nodes,
     generate_html_shared_leaves,
     generate_msg_structure,
     generate_msg_with_attachment,
     generate_pdf_layout_gradient_images,
+    generate_pdf_pages,
     generate_xlsx_inline_text,
     generate_xlsx_shared_text,
 )
@@ -1741,3 +1745,31 @@ class TestRetainedLeafOutlivesItsParent:
 
         retained, _, _ = _parse_shared_view_report(done.stdout, family)
         assert retained == _SHARED_VIEW_CYCLES, report
+
+
+class TestReprStaysBounded:
+    """``repr`` returns a shape preview, so the Python string it allocates stays
+    bounded however many entries the payload carries. The owning suites pin the
+    exact remainder markers; these cells pin the allocation size (and that the
+    getters still serve every entry)."""
+
+    def test_a_large_classification_repr_allocates_only_the_preview(self) -> None:
+        """A 2,048-page classification reprs in a few hundred bytes with the
+        exact remainder count — the full verdict list is available through its
+        getter and is never materialized to print the object."""
+        classification = pdf_classify(data=generate_pdf_pages(2048))
+        assert len(classification.page_kinds) == 2048
+        rendered = repr(classification)
+        assert ", … 2045 more]" in rendered, rendered
+        assert sys.getsizeof(rendered) < 1_000, sys.getsizeof(rendered)
+
+    def test_large_structure_reprs_allocate_only_the_preview(self) -> None:
+        """A 2,000-block docx and a 2,000-node html tree repr in a few hundred
+        bytes each, with exact remainder counts."""
+        docx = document_structure(data=generate_docx_blocks(2000)).payload
+        html = document_structure(data=generate_html_nodes(2000)).payload
+        assert len(docx.blocks) == 2000 and len(html.nodes) == 2000
+        for payload in (docx, html):
+            rendered = repr(payload)
+            assert ", … 1997 more]" in rendered, rendered
+            assert sys.getsizeof(rendered) < 20_000, sys.getsizeof(rendered)
