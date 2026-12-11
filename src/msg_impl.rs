@@ -452,7 +452,10 @@ pub(crate) struct Message {
 /// reported raw: the conversion lane's HTML/RTF engines never run here, so
 /// `body_html` is the decoded `PR_HTML` and `body_text` the decoded
 /// `PR_BODY`, each independently present or absent.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct MsgStructure {
     /// The sender, when the message names one.
@@ -506,6 +509,9 @@ pub struct MsgStructure {
 
 /// One address: a display name and/or an address with the directory its
 /// type names.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct MsgPerson {
@@ -522,7 +528,10 @@ pub struct MsgPerson {
 /// One attachment's metadata. The payload bytes never cross this surface:
 /// `size_bytes` is the container's declared stream length and the payload
 /// stream is never opened.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct MsgAttachment {
     /// The message's own attachment number, from the
@@ -554,10 +563,12 @@ pub struct MsgAttachment {
 struct Losses {
     parts: Vec<String>,
     capped: bool,
+    recorded: usize,
 }
 
 impl Losses {
     fn record(&mut self, part: String) {
+        self.recorded += 1;
         if self.parts.len() < MAX_UNREADABLE_PARTS {
             self.parts.push(part);
         } else {
@@ -979,21 +990,6 @@ impl Properties {
     fn get(&self, tag: u32) -> Option<&PropertyEntry> {
         self.entries.get(&tag)
     }
-
-    /// A `PtypInteger32` (or `PtypInteger16`) property. Codepages are
-    /// always 32-bit in practice; the 16-bit arm keeps a writer that used
-    /// the narrow type readable.
-    fn integer(&self, id: u16) -> Option<u32> {
-        if let Some(entry) = self.get(property_tag(id, PT_I4))
-            && entry.readable()
-        {
-            return Some(entry.u32_value());
-        }
-        let entry = self.get(property_tag(id, PT_I2))?;
-        entry
-            .readable()
-            .then(|| u32::from(u16::from_le_bytes([entry.value[0], entry.value[1]])))
-    }
 }
 
 /// Parse the 16-byte entries that follow a `header_len`-byte property
@@ -1321,6 +1317,16 @@ fn decode_codepage(bytes: &[u8], codepage: u32) -> String {
     trim_nul(text.into_owned())
 }
 
+/// Decode `PR_HTML` bytes: when the message declares an internet or message
+/// codepage, honor it; when neither is present, fall back to the HTML lane's
+/// BOM / `<meta charset>` / UTF-8 / `chardetng` decoder.
+fn decode_html(bytes: &[u8], codepage: Option<u32>) -> String {
+    match codepage {
+        Some(cp) => decode_codepage(bytes, cp),
+        None => trim_nul(crate::documents_impl::html_text(bytes).into_owned()),
+    }
+}
+
 fn trim_nul(mut text: String) -> String {
     while text.ends_with('\0') {
         text.pop();
@@ -1592,10 +1598,11 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Message, MsgError> {
     let properties = Properties::parse_root(&properties_bytes)?;
     properties.enforce_conversion_entry_caps()?;
 
-    let message_codepage =
-        reader.codepage_property(&properties, PID_TAG_MESSAGE_CODEPAGE, DEFAULT_CODEPAGE)?;
-    let internet_codepage =
-        reader.codepage_property(&properties, PID_TAG_INTERNET_CODEPAGE, message_codepage)?;
+    let explicit_message_cp = reader.codepage_property(&properties, PID_TAG_MESSAGE_CODEPAGE)?;
+    let message_codepage = explicit_message_cp.unwrap_or(DEFAULT_CODEPAGE);
+    let html_codepage = reader
+        .codepage_property(&properties, PID_TAG_INTERNET_CODEPAGE)?
+        .or(explicit_message_cp);
     let fields = Fields::root(properties);
 
     let subject = reader
@@ -1641,10 +1648,10 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Message, MsgError> {
 
     let body =
         if let Some(html) = reader.binary_property(&fields, PID_TAG_HTML, MAX_BODY_STREAM_BYTES)? {
-            // PR_HTML is a byte string in the internet codepage; decode it
-            // once into a String so the HTML converter does not re-decode
-            // raw bytes or honor a legacy in-band <meta charset>.
-            Body::Html(decode_codepage(&html, internet_codepage))
+            // Decode PR_HTML once into a String: honor an explicit internet or
+            // message codepage when present, otherwise sniff via html_text so
+            // the HTML converter receives decoded UTF-8 without re-decoding.
+            Body::Html(decode_html(&html, html_codepage))
         } else if let Some(rtf) =
             reader.binary_property(&fields, PID_TAG_RTF_COMPRESSED, MAX_BODY_STREAM_BYTES)?
         {
@@ -1697,16 +1704,12 @@ pub(crate) fn structure(bytes: &[u8]) -> Result<MsgStructure, MsgError> {
         .ok_or(MsgError::NotMsg)?;
     let fields = Fields::root(Properties::parse_root(&properties_bytes)?);
 
-    let message_codepage = reader.codepage_property(
-        &fields.properties,
-        PID_TAG_MESSAGE_CODEPAGE,
-        DEFAULT_CODEPAGE,
-    )?;
-    let internet_codepage = reader.codepage_property(
-        &fields.properties,
-        PID_TAG_INTERNET_CODEPAGE,
-        message_codepage,
-    )?;
+    let explicit_message_cp =
+        reader.codepage_property(&fields.properties, PID_TAG_MESSAGE_CODEPAGE)?;
+    let message_codepage = explicit_message_cp.unwrap_or(DEFAULT_CODEPAGE);
+    let html_codepage = reader
+        .codepage_property(&fields.properties, PID_TAG_INTERNET_CODEPAGE)?
+        .or(explicit_message_cp);
 
     let subject = reader.first_text(
         &fields,
@@ -1748,7 +1751,7 @@ pub(crate) fn structure(bytes: &[u8]) -> Result<MsgStructure, MsgError> {
     )?;
     let body_html = reader
         .binary_property(&fields, PID_TAG_HTML, MAX_BODY_STREAM_BYTES)?
-        .map(|html| decode_codepage(&html, internet_codepage));
+        .map(|html| decode_html(&html, html_codepage));
     let has_rtf = reader.rtf_body_present(&fields)?;
     let body_format = if body_html.is_some() {
         "html"
@@ -1794,25 +1797,30 @@ impl MessageReader<'_> {
         }
     }
 
-    /// A message codepage property. An id the decoder map does not assign
-    /// decodes as Windows-1252, the protocol's default, and is noted; the
-    /// conversion lane keeps its fallback silent because an unknown
-    /// codepage is common in the wild and the message must still convert.
+    /// Total number of recorded losses (including any past the retention cap).
+    fn loss_count(&self) -> usize {
+        self.losses.as_ref().map_or(0, |losses| losses.recorded)
+    }
+
+    /// A message codepage property. Returns `None` when absent. An explicit id
+    /// the decoder map does not assign decodes as Windows-1252, the protocol's
+    /// default, and is noted; the conversion lane keeps its fallback silent
+    /// because an unknown codepage is common in the wild and the message must
+    /// still convert.
     fn codepage_property(
         &mut self,
         properties: &Properties,
         id: u16,
-        fallback: u32,
-    ) -> Result<u32, MsgError> {
+    ) -> Result<Option<u32>, MsgError> {
         let Some(codepage) = self.integer_property(properties, id)? else {
-            return Ok(fallback);
+            return Ok(None);
         };
         if decoder_for_codepage(codepage).is_none() {
             self.note(format!(
                 "codepage {codepage} is unassigned; text decoded as windows-1252"
             ));
         }
-        Ok(codepage)
+        Ok(Some(codepage))
     }
 
     /// An integer property read under the active lane's loss policy. An
@@ -2008,15 +2016,19 @@ impl MessageReader<'_> {
             else {
                 continue;
             };
-            let target = match recipient.properties.integer(PID_TAG_RECIPIENT_TYPE) {
-                Some(RECIPIENT_TYPE_TO) => &mut lists.to,
-                Some(RECIPIENT_TYPE_CC) => &mut lists.cc,
-                Some(RECIPIENT_TYPE_BCC) => &mut lists.bcc,
-                _ => {
-                    self.note(format!("recipient {position} has no usable recipient type"));
-                    continue;
-                }
-            };
+            let losses_before = self.loss_count();
+            let target =
+                match self.integer_property(&recipient.properties, PID_TAG_RECIPIENT_TYPE)? {
+                    Some(RECIPIENT_TYPE_TO) => &mut lists.to,
+                    Some(RECIPIENT_TYPE_CC) => &mut lists.cc,
+                    Some(RECIPIENT_TYPE_BCC) => &mut lists.bcc,
+                    _ => {
+                        if self.loss_count() == losses_before {
+                            self.note(format!("recipient {position} has no usable recipient type"));
+                        }
+                        continue;
+                    }
+                };
             target.push(self.person(&recipient, codepage)?);
         }
         Ok(lists)
@@ -2979,6 +2991,73 @@ mod tests {
         assert_eq!(
             parse(&bytes).unwrap().body,
             Body::Html("<p>café</p>".into())
+        );
+    }
+
+    #[test]
+    fn html_body_without_codepages_decodes_utf8_in_both_lanes() {
+        let bytes = MsgBuilder::new()
+            .binary(PID_TAG_HTML, b"<p>caf\xc3\xa9</p>")
+            .build();
+        assert_eq!(
+            parse(&bytes).unwrap().body,
+            Body::Html("<p>café</p>".into())
+        );
+        let parsed = structure(&bytes).unwrap();
+        assert_eq!(parsed.body_html.as_deref(), Some("<p>café</p>"));
+        assert!(parsed.unreadable_parts.is_empty());
+    }
+
+    #[test]
+    fn html_body_without_codepages_honors_meta_charset() {
+        let bytes = MsgBuilder::new()
+            .binary(PID_TAG_HTML, b"<meta charset=windows-1252><p>caf\xe9</p>")
+            .build();
+        let expected = "<meta charset=windows-1252><p>café</p>";
+        assert_eq!(parse(&bytes).unwrap().body, Body::Html(expected.into()));
+        let parsed = structure(&bytes).unwrap();
+        assert_eq!(parsed.body_html.as_deref(), Some(expected));
+        assert!(parsed.unreadable_parts.is_empty());
+    }
+
+    #[test]
+    fn explicit_codepage_overrides_html_meta_and_utf8_sniffing() {
+        let html = b"<meta charset=utf-8><p>caf\xe9</p>";
+        let expected = "<meta charset=utf-8><p>café</p>";
+
+        let internet = MsgBuilder::new()
+            .integer(PID_TAG_INTERNET_CODEPAGE, 1252)
+            .binary(PID_TAG_HTML, html)
+            .build();
+        assert_eq!(parse(&internet).unwrap().body, Body::Html(expected.into()));
+        assert_eq!(
+            structure(&internet).unwrap().body_html.as_deref(),
+            Some(expected)
+        );
+
+        let message = MsgBuilder::new()
+            .integer(PID_TAG_MESSAGE_CODEPAGE, 1252)
+            .binary(PID_TAG_HTML, html)
+            .build();
+        assert_eq!(parse(&message).unwrap().body, Body::Html(expected.into()));
+        assert_eq!(
+            structure(&message).unwrap().body_html.as_deref(),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn unreadable_recipient_type_records_unreadable_property_loss() {
+        let mut recipient = MsgBuilder::object();
+        recipient
+            .raw_entry(PID_TAG_RECIPIENT_TYPE, PT_I4, 0x4, [0u8; 8])
+            .string(PID_TAG_DISPLAY_NAME, "Hidden");
+        let bytes = MsgBuilder::new().recipient(0, recipient).build();
+        let parsed = structure(&bytes).unwrap();
+        assert!(parsed.to.is_empty() && parsed.cc.is_empty() && parsed.bcc.is_empty());
+        assert_eq!(
+            parsed.unreadable_parts,
+            vec!["property 0x0C15 is marked unreadable".to_string()]
         );
     }
 

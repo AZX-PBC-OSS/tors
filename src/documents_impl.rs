@@ -300,26 +300,21 @@ impl Kind {
         }
     }
 
-    fn to_anydoc(self) -> Format {
+    fn to_anydoc(self) -> Option<Format> {
         match self {
-            Kind::Pdf => Format::Pdf,
-            Kind::Docx => Format::Docx,
-            Kind::Doc => Format::Doc,
-            Kind::Excel => Format::Excel,
-            Kind::Ppt => Format::Ppt,
-            Kind::Pptx => Format::Pptx,
-            Kind::Rtf => Format::Rtf,
-            Kind::Odt => Format::Odt,
-            Kind::Ods => Format::Ods,
-            Kind::Odp => Format::Odp,
-            Kind::Epub => Format::Epub,
-            Kind::Csv => Format::Csv,
-            // unreachable by construction: engine_for only routes Html to
-            // the HTML engine, which never touches anydoc.
-            Kind::Html => Format::Csv,
-            // unreachable by construction: message_markdown calls anydoc
-            // directly for RTF bodies rather than routing Kind::Msg here.
-            Kind::Msg => Format::Csv,
+            Kind::Pdf => Some(Format::Pdf),
+            Kind::Docx => Some(Format::Docx),
+            Kind::Doc => Some(Format::Doc),
+            Kind::Excel => Some(Format::Excel),
+            Kind::Ppt => Some(Format::Ppt),
+            Kind::Pptx => Some(Format::Pptx),
+            Kind::Rtf => Some(Format::Rtf),
+            Kind::Odt => Some(Format::Odt),
+            Kind::Ods => Some(Format::Ods),
+            Kind::Odp => Some(Format::Odp),
+            Kind::Epub => Some(Format::Epub),
+            Kind::Csv => Some(Format::Csv),
+            Kind::Html | Kind::Msg => None,
         }
     }
 }
@@ -1218,7 +1213,11 @@ fn render(
                 msg_impl::check_ole_directory(&bytes)
                     .map_err(|err| Convert(msg_impl::format_ole_guard_error(&err)))?;
             }
-            match anydoc::to_markdown_bytes(&bytes, Some(kind.to_anydoc())) {
+            let format = kind.to_anydoc().ok_or(DocumentError::UnsupportedBackend {
+                format: kind.name(),
+                backend: "anydoc",
+            })?;
+            match anydoc::to_markdown_bytes(&bytes, Some(format)) {
                 Ok(markdown) => Ok(Rendered::Whole {
                     markdown,
                     // anydoc HTML-escapes `&` (and friends) in its markdown;
@@ -7672,7 +7671,7 @@ fn prescan_meta_charset(bytes: &[u8]) -> Option<&'static Encoding> {
 
 /// The whole document as text, for the lanes that render it (see
 /// [`html_decoding`] for the tier ordering).
-fn html_text(bytes: &[u8]) -> Cow<'_, str> {
+pub(crate) fn html_text(bytes: &[u8]) -> Cow<'_, str> {
     match html_decoding(bytes) {
         HtmlDecoding::Borrowed(text) => Cow::Borrowed(text),
         HtmlDecoding::Transcoded(encoding, body) => encoding.decode_without_bom_handling(body).0,
