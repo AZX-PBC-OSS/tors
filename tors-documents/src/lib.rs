@@ -6203,9 +6203,10 @@ pub fn pdf_link_uris(
 /// notice; XML nesting depth 100 on its own 16 MB
 /// parse stack) with the tors-documents seam's stricter 512 MiB
 /// total-across-parts audit in front of it (declared sizes summed, then
-/// the parts re-inflated under a hard per-part bound, so a lying header
-/// cannot get past it), HTML (~23x input: the converter holds the
-/// whole input and output at once; a 48 MiB doctype HTML peaked at
+/// the parts re-inflated under a hard remaining-budget bound of one byte
+/// past what the earlier parts left, so a lying header cannot get past it
+/// and no part inflates a second ceiling's worth), HTML (~23x input: the
+/// converter holds the whole input and output at once; a 48 MiB doctype HTML peaked at
 /// 1118 MiB, measured), and msg (the whole container plus bounded MAPI
 /// streams, with a 16 MiB decompressed-RTF cap). The pdf lane runs no lane-specific 32 MiB
 /// policy under the default (pdf_oxide's own resource limits govern
