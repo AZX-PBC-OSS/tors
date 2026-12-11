@@ -1,5 +1,6 @@
 //! Engine-decoupled per-page PDF analysis: word-shape text-quality evidence,
-//! the invisible-text OCR policy, and the structural column layout.
+//! the invisible-text OCR policy, the structural column layout, and the guarded
+//! visual reading order its plain text is rendered in.
 //!
 //! [`crate::pdf_impl`] owns every `pdf_oxide` type; this module sees only plain
 //! word strings, the raw ratios the engine's signal pass already computed, and
@@ -174,8 +175,43 @@ pub(crate) struct PageAnalysis {
     pub visual_order: Vec<usize>,
 }
 
+/// One page's detection: the column verdict, and the visual lines its reading
+/// order is made of.
+///
+/// The lines are the single source of truth for the order — [`PageAnalysis`]'s
+/// permutation is their members flattened, and the visual text renderer joins
+/// the same lines with the same separator rule — so the order a caller indexes
+/// and the text a caller reads can never describe different pages.
+struct PageDetection {
+    /// The verified column layout.
+    columns: ColumnLayout,
+    /// The page's visual lines, top to bottom, with block boundaries marked;
+    /// the spans the detector did not place in a row tail them in engine order.
+    lines: Vec<VisualLine>,
+}
+
+impl PageDetection {
+    /// The page's spans in visual reading order.
+    fn visual_order(&self) -> Vec<usize> {
+        self.lines
+            .iter()
+            .flat_map(|line| line.members.iter().copied())
+            .collect()
+    }
+}
+
+/// One line of a page's visual reading order: the spans a reader takes in as one
+/// line, left to right.
+struct VisualLine {
+    /// Member span indices, X-ordered.
+    members: Vec<usize>,
+    /// Whether a block break (`\n\n`) precedes this line; the rest are soft
+    /// wraps (`\n`) of the line above.
+    opens_block: bool,
+}
+
 /// One text span as the engine's render-space normalization hands it to the
-/// column detector.
+/// column detector and the visual text renderer.
 ///
 /// No engine type crosses this seam: the caller normalizes its spans into the
 /// page's render space first (one rule for every box on the page), and the
@@ -184,11 +220,17 @@ pub(crate) struct PageAnalysis {
 pub(crate) struct SpanInput<'a> {
     /// The run's text, verbatim.
     pub text: &'a str,
+    /// The run's font name/family.
+    pub font_name: &'a str,
     /// The run's render-space box `(x, y, w, h)`: y-up, `h` the run's font
     /// size, the bottom edge on the glyph baseline.
     pub bbox: (f32, f32, f32, f32),
     /// The run's font size in points.
     pub font_size: f32,
+    /// Whether the run is set in a bold face.
+    pub is_bold: bool,
+    /// Whether the run is set in an italic face.
+    pub is_italic: bool,
     /// The run's own content rotation in degrees (`0.0` for upright text).
     pub rotation_degrees: f32,
     /// Declared `/Artifact` marked content (a header, footer, or watermark:
@@ -233,6 +275,41 @@ pub(crate) fn analyze_page_spans(
     frame: &PdfPageFrame,
     spans: &[SpanInput<'_>],
 ) -> Option<PageAnalysis> {
+    let detection = detect_page(frame, spans)?;
+    Some(PageAnalysis {
+        columns: detection.columns,
+        visual_order: detection.visual_order(),
+    })
+}
+
+/// Render the page's plain text in guarded visual reading order, or `None` when
+/// the page has no layout the detector can reason about — the caller then falls
+/// back to the engine's own text assembly, which is exactly `Raw` mode's answer.
+///
+/// The text follows the detection's lines: soft wraps are `\n`, block breaks
+/// (column and crossing-band boundaries, and vertical gaps wider than the
+/// column's own pitch) are `\n\n`, and there is no leading or trailing blank
+/// line. Every span carrying word characters is emitted exactly once, so a
+/// caller loses no word to the reordering. Spans the detector did not place in a
+/// row — declared artifacts, whitespace-only runs, and wholly off-page ink —
+/// keep the words they carry and read last, in engine order.
+///
+/// The separator between two runs on one line is the producer's own where it
+/// placed whitespace or a word-sized gap, the geometric kern position inside a
+/// word where the gap is tight, and a space where the geometry is ambiguous.
+/// See [`join_line`] for the rule.
+pub(crate) fn render_visual_page_text(
+    frame: &PdfPageFrame,
+    spans: &[SpanInput<'_>],
+) -> Option<String> {
+    let detection = detect_page(frame, spans)?;
+    Some(render_lines(&detection.lines, spans))
+}
+
+/// The detection [`analyze_page_spans`] and [`render_visual_page_text`] share:
+/// one column verdict and one set of visual lines, the same `None` cases as
+/// [`analyze_page_spans`] documents.
+fn detect_page(frame: &PdfPageFrame, spans: &[SpanInput<'_>]) -> Option<PageDetection> {
     // Applicability: a frame or a run the detector cannot reason about has no
     // layout at all.
     if frame.rotation != 0 {
@@ -308,7 +385,7 @@ pub(crate) fn analyze_page_spans(
         [] => Some(single_column(
             &rows,
             &placed,
-            spans.len(),
+            modal_font_size,
             rows.len(),
             leftovers,
         )),
@@ -317,7 +394,7 @@ pub(crate) fn analyze_page_spans(
             &placed,
             *gutter,
             row_tolerance,
-            spans.len(),
+            modal_font_size,
             leftovers,
         ),
         _ => None,
@@ -667,9 +744,9 @@ fn candidate_analysis(
     placed: &[PlacedSpan],
     gutter: (f32, f32),
     row_tolerance: f32,
-    span_count: usize,
+    body_font_size: f32,
     leftovers: Vec<usize>,
-) -> Option<PageAnalysis> {
+) -> Option<PageDetection> {
     let centre = (gutter.0 + gutter.1) * 0.5;
     let left = side_evidence(rows, placed, centre, Side::Left);
     let right = side_evidence(rows, placed, centre, Side::Right);
@@ -692,13 +769,17 @@ fn candidate_analysis(
             &right,
             gutter,
             crossing_ratio,
-            span_count,
+            body_font_size,
             leftovers,
         ));
     }
     let body_rows = single_column_guard(&left, &right, row_tolerance)?;
     Some(single_column(
-        rows, placed, span_count, body_rows, leftovers,
+        rows,
+        placed,
+        body_font_size,
+        body_rows,
+        leftovers,
     ))
 }
 
@@ -917,20 +998,18 @@ fn is_ordered_marker(token: &str) -> bool {
 fn single_column(
     rows: &[Row],
     placed: &[PlacedSpan],
-    span_count: usize,
+    body_font_size: f32,
     body_rows: usize,
     leftovers: Vec<usize>,
-) -> PageAnalysis {
-    let mut visual_order = Vec::with_capacity(span_count);
-    for row in rows {
-        for segment in &row.segments {
-            for &member in &segment.members {
-                visual_order.push(placed[member].index);
-            }
-        }
-    }
-    visual_order.extend(leftovers);
-    PageAnalysis {
+) -> PageDetection {
+    let flow: Vec<(f32, Vec<usize>)> = rows
+        .iter()
+        .map(|row| (row.baseline, row_members(row, placed)))
+        .collect();
+    let mut lines = Vec::with_capacity(flow.len() + leftovers.len());
+    append_flow(&mut lines, flow, body_font_size);
+    append_leftovers(&mut lines, leftovers);
+    PageDetection {
         columns: ColumnLayout {
             column_count: 1,
             gutter: None,
@@ -939,7 +1018,7 @@ fn single_column(
             vertical_overlap_ratio: None,
             crossing_ratio: None,
         },
-        visual_order,
+        lines,
     }
 }
 
@@ -956,39 +1035,50 @@ fn two_column_analysis(
     right: &SideEvidence,
     gutter: (f32, f32),
     crossing_ratio: f32,
-    span_count: usize,
+    body_font_size: f32,
     leftovers: Vec<usize>,
-) -> PageAnalysis {
+) -> PageDetection {
     let centre = (gutter.0 + gutter.1) * 0.5;
-    let mut visual_order = Vec::with_capacity(span_count);
-    let mut left_column = Vec::new();
-    let mut right_column = Vec::new();
+    let mut lines = Vec::with_capacity(rows.len() + leftovers.len());
+    let mut left_flow: Vec<(f32, Vec<usize>)> = Vec::new();
+    let mut right_flow: Vec<(f32, Vec<usize>)> = Vec::new();
+    let mut crossing_flow: Vec<(f32, Vec<usize>)> = Vec::new();
     for row in rows {
         if row.is_crossing() {
-            visual_order.append(&mut left_column);
-            visual_order.append(&mut right_column);
-            for segment in &row.segments {
-                for &member in &segment.members {
-                    visual_order.push(placed[member].index);
-                }
-            }
+            append_flow(&mut lines, std::mem::take(&mut left_flow), body_font_size);
+            append_flow(&mut lines, std::mem::take(&mut right_flow), body_font_size);
+            crossing_flow.push((row.baseline, row_members(row, placed)));
             continue;
         }
+        // Body resumes: a band that wrapped onto several rows reads as one
+        // block in place, its rows soft-wrapped rather than split apart.
+        append_flow(
+            &mut lines,
+            std::mem::take(&mut crossing_flow),
+            body_font_size,
+        );
+        let mut left_members = Vec::new();
+        let mut right_members = Vec::new();
         for segment in &row.segments {
-            let column = if segment.x1 <= centre {
-                &mut left_column
+            let members = if segment.x1 <= centre {
+                &mut left_members
             } else {
-                &mut right_column
+                &mut right_members
             };
-            for &member in &segment.members {
-                column.push(placed[member].index);
-            }
+            members.extend(segment.members.iter().map(|&member| placed[member].index));
+        }
+        if !left_members.is_empty() {
+            left_flow.push((row.baseline, left_members));
+        }
+        if !right_members.is_empty() {
+            right_flow.push((row.baseline, right_members));
         }
     }
-    visual_order.append(&mut left_column);
-    visual_order.append(&mut right_column);
-    visual_order.extend(leftovers);
-    PageAnalysis {
+    append_flow(&mut lines, crossing_flow, body_font_size);
+    append_flow(&mut lines, left_flow, body_font_size);
+    append_flow(&mut lines, right_flow, body_font_size);
+    append_leftovers(&mut lines, leftovers);
+    PageDetection {
         columns: ColumnLayout {
             column_count: 2,
             gutter: Some(gutter),
@@ -997,7 +1087,195 @@ fn two_column_analysis(
             vertical_overlap_ratio: Some(vertical_overlap(left, right)),
             crossing_ratio: Some(crossing_ratio),
         },
-        visual_order,
+        lines,
+    }
+}
+
+/// One row's span indices in X order.
+fn row_members(row: &Row, placed: &[PlacedSpan]) -> Vec<usize> {
+    row.segments
+        .iter()
+        .flat_map(|segment| segment.members.iter())
+        .map(|&member| placed[member].index)
+        .collect()
+}
+
+/// Append one text flow's rows as visual lines: a new flow always opens a block
+/// (it follows the page start, a column switch, or a crossing band), and within
+/// the flow a gap wider than the column's own pitch opens one.
+fn append_flow(lines: &mut Vec<VisualLine>, flow: Vec<(f32, Vec<usize>)>, body_font_size: f32) {
+    let column_pitch = median_pitch(&flow, body_font_size);
+    let mut previous: Option<f32> = None;
+    for (baseline, members) in flow {
+        let opens_block = previous.is_none_or(|previous| {
+            vertical_gap_breaks(previous, baseline, body_font_size, column_pitch)
+        });
+        lines.push(VisualLine {
+            members,
+            opens_block,
+        });
+        previous = Some(baseline);
+    }
+}
+
+/// Append the spans the detector did not place in a row as their own lines: page
+/// furniture and ink outside the page read last, separated from the body and
+/// carrying no reading-order claim of their own.
+fn append_leftovers(lines: &mut Vec<VisualLine>, leftovers: Vec<usize>) {
+    for (position, index) in leftovers.into_iter().enumerate() {
+        lines.push(VisualLine {
+            members: vec![index],
+            opens_block: position == 0,
+        });
+    }
+}
+
+/// The column's own line pitch: the median of its positive adjacent baseline
+/// pitches no longer than [`MAX_SOFT_PITCH_FACTOR`] body heights. `None` below
+/// [`MIN_PITCH_SAMPLES`] pitches, where one gap cannot tell a median from a
+/// block break.
+fn median_pitch(flow: &[(f32, Vec<usize>)], body_font_size: f32) -> Option<f32> {
+    let max_pitch = MAX_SOFT_PITCH_FACTOR * body_font_size;
+    let pitches: Vec<f32> = flow
+        .windows(2)
+        .map(|pair| pair[0].0 - pair[1].0)
+        .filter(|&pitch| pitch > 0.0 && pitch <= max_pitch)
+        .collect();
+    if pitches.len() < MIN_PITCH_SAMPLES {
+        return None;
+    }
+    Some(median_f32(pitches))
+}
+
+/// Whether the gap between two consecutive baselines is a block break rather
+/// than a soft wrap: wider than both a comfortable multiple of the column's own
+/// pitch and a comfortable multiple of the body height, so a paragraph gap
+/// separates blocks while ordinary leading never does.
+fn vertical_gap_breaks(
+    previous_baseline: f32,
+    baseline: f32,
+    body_font_size: f32,
+    column_pitch: Option<f32>,
+) -> bool {
+    let Some(column_pitch) = column_pitch else {
+        return false;
+    };
+    let gap = previous_baseline - baseline;
+    gap > (BLOCK_GAP_PITCH_FACTOR * column_pitch).max(BLOCK_GAP_BODY_FACTOR * body_font_size)
+}
+
+/// Render the detection's lines as plain text: one line per visual line, soft
+/// wraps `\n`, block breaks `\n\n`. A line with no word characters leaves no
+/// line at all, and no separator is written before the first one, so the text
+/// never starts or ends with a blank line.
+fn render_lines(lines: &[VisualLine], spans: &[SpanInput<'_>]) -> String {
+    let mut text = String::new();
+    for line in lines {
+        let rendered = join_line(&line.members, spans);
+        if rendered.is_empty() {
+            continue;
+        }
+        if !text.is_empty() {
+            text.push_str(if line.opens_block { "\n\n" } else { "\n" });
+        }
+        text.push_str(&rendered);
+    }
+    text
+}
+
+/// One line's text: its spans joined left to right with the canonical separator
+/// rule.
+///
+/// Within a span, every internal whitespace run becomes one ASCII space and the
+/// span's own edge whitespace becomes the separator, so a producer's run of
+/// spaces cannot reach the text and a line never opens or closes with one.
+fn join_line(members: &[usize], spans: &[SpanInput<'_>]) -> String {
+    let mut text = String::new();
+    let mut previous: Option<SpanEdge> = None;
+    for &member in members {
+        let span = &spans[member];
+        if !has_ink(span.text) {
+            // A whitespace-only run is a separator the producer already drew,
+            // not a word: it contributes nothing to the line.
+            continue;
+        }
+        let leading_whitespace = span.text.starts_with(char::is_whitespace);
+        let separator = previous.is_some_and(|previous| {
+            previous.trailing_whitespace || leading_whitespace || !kerned_together(&previous, span)
+        });
+        if separator {
+            text.push(' ');
+        }
+        push_canonical_text(&mut text, span.text);
+        previous = Some(SpanEdge {
+            right: span.bbox.0 + span.bbox.2,
+            font_name: span.font_name,
+            font_size: span.font_size,
+            is_bold: span.is_bold,
+            is_italic: span.is_italic,
+            trailing_whitespace: span.text.ends_with(char::is_whitespace),
+        });
+    }
+    text
+}
+
+/// The trailing facts about a span that decide the next span's separator.
+#[derive(Clone, Copy)]
+struct SpanEdge<'a> {
+    /// The span's right edge in render space.
+    right: f32,
+    font_name: &'a str,
+    font_size: f32,
+    is_bold: bool,
+    is_italic: bool,
+    /// Whether the span's text ended in whitespace: the separator that follows
+    /// is already the producer's.
+    trailing_whitespace: bool,
+}
+
+/// Whether two runs are close enough to read as one word, so that no separating
+/// space is written: the run starts no further than [`KERN_UPPER_FACTOR`] of the
+/// font size after the previous run's right edge, and no further back than
+/// [`KERN_OVERLAP_FACTOR`] of it.
+///
+/// The lower bound is the one that matters for reading: a run starting well
+/// behind the previous run's right edge is overlapping ink (a superscript, a
+/// backstepped span, a producer's centring quirk), and omitting the space there
+/// would fuse two words into one. Across a style change the upper bound drops to
+/// [`STYLE_CHANGE_MAX_GAP_PT`]: style boundaries are exactly where producers
+/// split one word into several runs, so only near-touching ink is trusted.
+fn kerned_together(previous: &SpanEdge<'_>, span: &SpanInput<'_>) -> bool {
+    let gap = span.bbox.0 - previous.right;
+    let font_size = previous.font_size.max(span.font_size);
+    let style_changed = previous.font_name != span.font_name
+        || previous.is_bold != span.is_bold
+        || previous.is_italic != span.is_italic
+        || (previous.font_size - span.font_size).abs() > STYLE_FONT_SIZE_TOLERANCE_PT;
+    let upper = if style_changed {
+        STYLE_CHANGE_MAX_GAP_PT
+    } else {
+        KERN_UPPER_FACTOR * font_size
+    };
+    gap >= -KERN_OVERLAP_FACTOR * font_size && gap <= upper
+}
+
+/// Append one span's text with every internal whitespace run collapsed to a
+/// single ASCII space and its edge whitespace dropped (the separator carries
+/// it).
+fn push_canonical_text(text: &mut String, span_text: &str) {
+    let mut pending_space = false;
+    let mut started = false;
+    for ch in span_text.chars() {
+        if ch.is_whitespace() {
+            pending_space |= started;
+            continue;
+        }
+        if pending_space {
+            text.push(' ');
+            pending_space = false;
+        }
+        text.push(ch);
+        started = true;
     }
 }
 
@@ -1134,6 +1412,36 @@ const MIN_MARKER_ROW_SHARE: f32 = 0.60;
 
 /// The longest ordered-list marker token (`100.`, `(12)`, `a)`).
 const MAX_ORDERED_MARKER_LEN: usize = 5;
+
+// --- visual text joining ------------------------------------------------
+
+/// A run starting further back than this share of the font size behind the
+/// previous run's right edge is overlapping ink, not a kern: the separating
+/// space stays.
+const KERN_OVERLAP_FACTOR: f32 = 0.5;
+
+/// A same-style run starting within this share of the font size after the
+/// previous run's right edge is the next word's own kern: no space is added.
+const KERN_UPPER_FACTOR: f32 = 0.15;
+
+/// Across a style change only near-touching ink is trusted without a space,
+/// because style boundaries are where producers split one word into runs.
+const STYLE_CHANGE_MAX_GAP_PT: f32 = 0.5;
+
+/// A font-size difference under this is one style, not a transition.
+const STYLE_FONT_SIZE_TOLERANCE_PT: f32 = 0.5;
+
+/// A baseline gap wider than both this multiple of the column's median pitch
+/// and [`BLOCK_GAP_BODY_FACTOR`] body heights is a block break, not a soft wrap.
+const BLOCK_GAP_PITCH_FACTOR: f32 = 1.45;
+const BLOCK_GAP_BODY_FACTOR: f32 = 1.55;
+
+/// Pitches longer than this many body heights are gaps between blocks, not line
+/// pitch, and never vote in the median.
+const MAX_SOFT_PITCH_FACTOR: f32 = 3.5;
+
+/// The pitches a column needs before their median describes its line pitch.
+const MIN_PITCH_SAMPLES: usize = 2;
 
 /// Words a page needs before the engine's per-word ratios describe it.
 const MIN_ENGINE_WORDS: usize = 8;
@@ -1699,11 +2007,28 @@ mod tests {
     fn run(text: &'static str, x: f32, y: f32, width: f32) -> SpanInput<'static> {
         SpanInput {
             text,
+            font_name: "Helvetica",
             bbox: (x, y, width, BODY_FONT_PT),
             font_size: BODY_FONT_PT,
+            is_bold: false,
+            is_italic: false,
             rotation_degrees: 0.0,
             is_artifact: false,
             wmode: 0,
+        }
+    }
+
+    /// A run at `x`, baseline `y`, `width` wide, set at `font_size` points.
+    fn sized_run(
+        text: &'static str,
+        x: f32,
+        y: f32,
+        width: f32,
+        font_size: f32,
+    ) -> SpanInput<'static> {
+        SpanInput {
+            font_size,
+            ..run(text, x, y, width)
         }
     }
 
@@ -1716,6 +2041,14 @@ mod tests {
             spans.push(run(BODY_LINE, 320.0, y, 200.0));
         }
         spans
+    }
+
+    /// `rows` baselines of uniform 12 pt pitch at the left margin: a verified
+    /// single column.
+    fn single_column_body(rows: usize) -> Vec<SpanInput<'static>> {
+        (0..rows)
+            .map(|row| run(BODY_LINE, 72.0, 700.0 - 12.0 * row as f32, 468.0))
+            .collect()
     }
 
     /// Assert `order` visits every span index exactly once.
@@ -1847,9 +2180,7 @@ mod tests {
 
     #[test]
     fn a_single_column_page_of_full_width_lines_is_verified_as_one_column() {
-        let spans: Vec<SpanInput<'static>> = (0..8)
-            .map(|row| run(BODY_LINE, 72.0, 700.0 - 12.0 * row as f32, 468.0))
-            .collect();
+        let spans = single_column_body(8);
         let analysis = analyze_page_spans(&LETTER, &spans).expect("a single column");
         assert_eq!(analysis.columns.column_count, 1);
         assert_eq!(analysis.columns.gutter, None);
@@ -2100,5 +2431,240 @@ mod tests {
             rotation: 0,
         };
         assert_eq!(analyze_page_spans(&narrow, &two_column_body(6)), None);
+    }
+
+    // --- visual-mode text -------------------------------------------------
+
+    /// Two 10 pt runs whose boxes abut, then a gap `gap` wide between them.
+    fn kerning_pair(left: &'static str, right: &'static str, gap: f32) -> Vec<SpanInput<'static>> {
+        vec![
+            run(left, 50.0, 700.0, 100.0),
+            run(right, 150.0 + gap, 700.0, 100.0),
+        ]
+    }
+
+    #[test]
+    fn tightly_kerned_same_style_runs_join_without_a_space() {
+        // The 10 pt body font's own upper bound is 0.15 × 10 = 1.5 pt, so a run
+        // starting at or before it is the next glyph of the same word.
+        for gap in [0.0, 0.5, 1.5] {
+            let spans = kerning_pair("Hel", "lo", gap);
+            assert_eq!(
+                join_line(&[0, 1], &spans),
+                "Hello",
+                "a {gap} pt same-style gap is one word"
+            );
+        }
+        // The lower bound is the overlap allowance: half the font size back is
+        // still one word.
+        let overlapping = kerning_pair("Hel", "lo", -5.0);
+        assert_eq!(join_line(&[0, 1], &overlapping), "Hello");
+    }
+
+    #[test]
+    fn wide_gaps_and_strong_overlap_separate_words() {
+        // Beyond the 1.5 pt same-style bound.
+        let wide = kerning_pair("quarterly", "report", 1.6);
+        assert_eq!(join_line(&[0, 1], &wide), "quarterly report");
+        // A run starting more than half the font size behind the previous run's
+        // right edge is overlapping ink, never a kern: the space stays.
+        let backstepped = kerning_pair("quarterly", "report", -5.1);
+        assert_eq!(join_line(&[0, 1], &backstepped), "quarterly report");
+        let backstepped_far = kerning_pair("quarterly", "report", -40.0);
+        assert_eq!(join_line(&[0, 1], &backstepped_far), "quarterly report");
+    }
+
+    #[test]
+    fn a_style_transition_needs_near_touching_ink_to_join() {
+        // A 1.2 pt gap is inside the 14 pt run's 0.15 × 14 = 2.1 pt same-style
+        // bound, but a font-size change is a style boundary: only ink within
+        // the 0.5 pt style bound is trusted, so a word is not fused across it.
+        let spans = vec![
+            run("quarterly", 50.0, 700.0, 100.0),
+            sized_run("report", 151.2, 700.0, 100.0, 14.0),
+        ];
+        assert_eq!(join_line(&[0, 1], &spans), "quarterly report");
+
+        // The same gap across a bold transition, at one font size.
+        let mut bold = run("quarterly", 50.0, 700.0, 100.0);
+        bold.is_bold = true;
+        let spans = vec![bold, run("report", 151.2, 700.0, 100.0)];
+        assert_eq!(join_line(&[0, 1], &spans), "quarterly report");
+
+        // Ink that touches stays one word whatever the style.
+        let mut bold = run("Hel", 50.0, 700.0, 100.0);
+        bold.is_bold = true;
+        let spans = vec![bold, sized_run("lo", 150.0, 700.0, 100.0, 14.0)];
+        assert_eq!(join_line(&[0, 1], &spans), "Hello");
+    }
+
+    #[test]
+    fn boundary_whitespace_separates_and_internal_runs_canonicalize() {
+        // The producer's own boundary whitespace is the separator, emitted once.
+        let spans = vec![
+            run("quarterly ", 50.0, 700.0, 100.0),
+            run("engineering", 400.0, 700.0, 100.0),
+        ];
+        assert_eq!(join_line(&[0, 1], &spans), "quarterly engineering");
+        let spans = vec![
+            run("quarterly", 50.0, 700.0, 100.0),
+            run("  engineering", 400.0, 700.0, 100.0),
+        ];
+        assert_eq!(join_line(&[0, 1], &spans), "quarterly engineering");
+
+        // Internal whitespace runs become one ASCII space, whatever they were.
+        let spans = [run("quarterly \t\n engineering", 50.0, 700.0, 200.0)];
+        assert_eq!(join_line(&[0], &spans), "quarterly engineering");
+
+        // The line's own edges carry no whitespace.
+        let spans = [run("  quarterly engineering  ", 50.0, 700.0, 200.0)];
+        assert_eq!(join_line(&[0], &spans), "quarterly engineering");
+    }
+
+    #[test]
+    fn a_uniform_pitch_page_renders_one_line_per_row_and_no_blank_lines() {
+        let spans = single_column_body(8);
+        let text = render_visual_page_text(&LETTER, &spans).expect("a verified single column");
+        let expected = [BODY_LINE; 8].join("\n");
+        assert_eq!(text, expected, "uniform 12 pt leading is a soft wrap");
+        assert!(!text.starts_with('\n') && !text.ends_with('\n'));
+    }
+
+    #[test]
+    fn a_vertical_gap_wider_than_the_pitch_opens_a_block() {
+        // Six 12 pt lines, a 40 pt paragraph gap, then two more: the gap is not
+        // line pitch, so it separates blocks while the rows stay soft wraps.
+        let mut spans = Vec::new();
+        for baseline in [700.0f32, 688.0, 676.0, 664.0, 652.0, 640.0, 600.0, 588.0] {
+            spans.push(run(BODY_LINE, 72.0, baseline, 468.0));
+        }
+        let text = render_visual_page_text(&LETTER, &spans).expect("a verified single column");
+        let expected = format!(
+            "{}\n\n{}",
+            [BODY_LINE; 6].join("\n"),
+            [BODY_LINE; 2].join("\n")
+        );
+        assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn a_two_column_page_renders_its_banner_and_each_column_as_blocks() {
+        let mut spans = two_column_body(6);
+        spans.insert(
+            0,
+            run(
+                "page heading across the whole text block",
+                50.0,
+                720.0,
+                400.0,
+            ),
+        );
+        let text = render_visual_page_text(&LETTER, &spans).expect("a verified two-column page");
+        let column = [BODY_LINE; 6].join("\n");
+        let expected = format!("page heading across the whole text block\n\n{column}\n\n{column}");
+        assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn a_banner_wrapped_onto_two_rows_stays_one_block() {
+        // A title that wrapped onto two crossing rows is one band: its own rows
+        // are soft wraps, and only the band's boundaries are block breaks.
+        let mut spans = vec![
+            run(
+                "page heading across the whole text block of",
+                50.0,
+                740.0,
+                400.0,
+            ),
+            run(
+                "the quarterly engineering review, continued",
+                50.0,
+                724.0,
+                400.0,
+            ),
+        ];
+        spans.extend(two_column_body(6));
+        let text = render_visual_page_text(&LETTER, &spans).expect("a verified two-column page");
+        let column = [BODY_LINE; 6].join("\n");
+        assert_eq!(
+            text,
+            format!(
+                "page heading across the whole text block of\n\
+                 the quarterly engineering review, continued\n\n{column}\n\n{column}"
+            )
+        );
+    }
+
+    #[test]
+    fn a_right_aligned_rail_stays_on_its_entry_line() {
+        let mut spans = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            spans.push(run(BODY_LINE, 50.0, y, 300.0));
+            spans.push(run("12", 560.0, y, 25.0));
+        }
+        let text = render_visual_page_text(&LETTER, &spans).expect("a verified single column");
+        let expected = vec![format!("{BODY_LINE} 12"); 6].join("\n");
+        assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn every_non_whitespace_span_reaches_the_text_once_in_visual_order() {
+        // Unique words per span so a drop, a duplication, or a reordering is
+        // visible; the last two spans are page furniture the detector does not
+        // place in a row, and a whitespace-only run that carries no word.
+        let rows = [
+            "alpha bravo charlie delta",
+            "echo foxtrot golf hotel",
+            "india juliet kilo november",
+            "oscar papa quebec romeo",
+            "sierra tango uniform victor",
+            "whiskey xray yankee zulu",
+        ];
+        let mut spans = Vec::new();
+        for (row, text) in rows.iter().enumerate() {
+            let y = 700.0 - 12.0 * row as f32;
+            spans.push(run(text, 50.0, y, 200.0));
+            spans.push(run(text, 320.0, y, 200.0));
+        }
+        for (index, text) in ["alpine beacon", "cobalt drift"].into_iter().enumerate() {
+            let mut artifact = run(text, 50.0, 600.0 - 12.0 * index as f32, 200.0);
+            artifact.is_artifact = true;
+            spans.push(artifact);
+        }
+        spans.push(run("   ", 50.0, 560.0, 20.0));
+
+        let analysis = analyze_page_spans(&LETTER, &spans).expect("a verified two-column page");
+        assert_full_permutation(&analysis.visual_order, spans.len());
+        let text = render_visual_page_text(&LETTER, &spans).expect("a verified layout");
+
+        let expected_words: Vec<&str> = analysis
+            .visual_order
+            .iter()
+            .flat_map(|&index| spans[index].text.split_whitespace())
+            .collect();
+        let words: Vec<&str> = text.split_whitespace().collect();
+        assert_eq!(
+            words, expected_words,
+            "the text reads exactly the published order, once per span"
+        );
+        assert!(!text.starts_with('\n') && !text.ends_with('\n'));
+        assert!(
+            !text.contains("\n\n\n"),
+            "no blank line beyond a block break"
+        );
+    }
+
+    #[test]
+    fn a_page_without_a_layout_renders_no_visual_text() {
+        // The rendered text is only as good as the layout it reads in: a page
+        // the detector declines has no visual rendering, and the caller falls
+        // back to the engine's own text.
+        let rotated = PdfPageFrame {
+            visible: LETTER.visible,
+            rotation: 90,
+        };
+        assert_eq!(render_visual_page_text(&rotated, &two_column_body(6)), None);
+        assert_eq!(render_visual_page_text(&LETTER, &two_column_body(3)), None);
     }
 }
