@@ -4034,7 +4034,9 @@ fn docx_section_geometry(
 /// geometry lane, the unit's geometry PLUS — PDF only — the page's text
 /// spans, lines, and image boxes in the page's declared render space
 /// (`pdf_impl::page_layout`: one coordinate space, one transform, one
-/// open). The spine is [`page_geometry`]'s exactly (resolve → capability →
+/// open). For the same entries with each PDF page's column evidence and
+/// visual reading order attached, see [`page_layout_with_analysis`]. The
+/// spine is [`page_geometry`]'s exactly (resolve → capability →
 /// password-kind → max_bytes → door), with the `pages=` selection the two
 /// conversion probes take: delivered to the PDF leg, which normalizes it
 /// with `markdown_pages`' exact rule and error strings, and returns the
@@ -4125,6 +4127,116 @@ pub fn page_layout_cow(
     pages: Option<Vec<usize>>,
     options: &ConvertOptions,
 ) -> Result<Vec<pdf_impl::PageLayoutData>, DocumentError> {
+    page_layout_spine(bytes, name_hint, format, backend, pages, options)
+}
+
+/// [`page_layout`] plus each PDF page's structural column evidence and visual
+/// reading order ([`pdf_impl::AnalyzedPageLayout`]): the same spine, the same
+/// `pages=` rule, the same refusals, and the same failure semantics, with the
+/// analysis attached.
+///
+/// Layout content is PDF-only, so every non-PDF row answers its geometry with
+/// `columns: None` and `visual_order: None` — the honest absence of a text
+/// surface, never a fabricated single column. The [`pdf_impl::PageLayoutData`]
+/// inside each entry is exactly what `page_layout` returns, `spans` and `lines`
+/// in the engine's own order.
+pub fn page_layout_with_analysis(
+    bytes: Vec<u8>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    pages: Option<Vec<usize>>,
+    options: &ConvertOptions,
+) -> Result<Vec<pdf_impl::AnalyzedPageLayout>, DocumentError> {
+    page_layout_with_analysis_cow(
+        Cow::Owned(bytes),
+        name_hint,
+        format,
+        backend,
+        pages,
+        options,
+    )
+}
+
+/// [`page_layout_with_analysis`], borrowing the caller's buffer:
+/// [`page_geometry_cow`]'s copy contract.
+#[doc(hidden)]
+pub fn page_layout_with_analysis_cow(
+    bytes: Cow<'_, [u8]>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    pages: Option<Vec<usize>>,
+    options: &ConvertOptions,
+) -> Result<Vec<pdf_impl::AnalyzedPageLayout>, DocumentError> {
+    page_layout_spine(bytes, name_hint, format, backend, pages, options)
+}
+
+/// The entry type a `page_layout` variant returns: the plain layout entry, or
+/// the layout entry paired with its column analysis.
+///
+/// The two variants differ in nothing but the analysis, so the whole routing
+/// spine — resolve, capability, `pages=`/password refusals, the engine legs —
+/// lives once in [`page_layout_spine`] and each type names only what is its
+/// own: how a row with no text surface is spelled, and which `pdf_impl` entry
+/// point the PDF lane calls.
+trait LayoutEntry: Sized {
+    /// An entry for a row the PDF engine does not analyze: its layout with no
+    /// analysis attached.
+    fn without_analysis(layout: pdf_impl::PageLayoutData) -> Self;
+
+    /// The PDF lane's own entry point.
+    fn pdf(
+        bytes: Vec<u8>,
+        pages: Option<&[usize]>,
+        password: Option<&str>,
+        format: &'static str,
+    ) -> Result<Vec<Self>, pdf_impl::PagesError>;
+}
+
+impl LayoutEntry for pdf_impl::PageLayoutData {
+    fn without_analysis(layout: pdf_impl::PageLayoutData) -> Self {
+        layout
+    }
+
+    fn pdf(
+        bytes: Vec<u8>,
+        pages: Option<&[usize]>,
+        password: Option<&str>,
+        format: &'static str,
+    ) -> Result<Vec<Self>, pdf_impl::PagesError> {
+        pdf_impl::page_layout(bytes, pages, password, format)
+    }
+}
+
+impl LayoutEntry for pdf_impl::AnalyzedPageLayout {
+    fn without_analysis(layout: pdf_impl::PageLayoutData) -> Self {
+        pdf_impl::AnalyzedPageLayout {
+            layout,
+            columns: None,
+            visual_order: None,
+        }
+    }
+
+    fn pdf(
+        bytes: Vec<u8>,
+        pages: Option<&[usize]>,
+        password: Option<&str>,
+        format: &'static str,
+    ) -> Result<Vec<Self>, pdf_impl::PagesError> {
+        pdf_impl::page_layout_with_analysis(bytes, pages, password, format)
+    }
+}
+
+/// The routing spine both `page_layout` variants share.
+fn page_layout_spine<T: LayoutEntry>(
+    bytes: Cow<'_, [u8]>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    pages: Option<Vec<usize>>,
+    options: &ConvertOptions,
+) -> Result<Vec<T>, DocumentError> {
     let kind = resolve(&bytes, name_hint, format)?;
     let lane = geometry_engine(kind, backend, &bytes)?;
     // The entry's provenance marker: the resolved format's vocabulary
@@ -4166,16 +4278,16 @@ pub fn page_layout_cow(
         // every backend.
         None => {
             enforce_msg_sniffing_ceiling(&bytes, kind, format, options)?;
-            Ok(vec![pdf_impl::PageLayoutData {
+            Ok(vec![T::without_analysis(pdf_impl::PageLayoutData {
                 page_index: 0,
                 format: format_name.to_string(),
                 geometry: None,
                 spans: Vec::new(),
                 lines: Vec::new(),
                 images: Vec::new(),
-            }])
+            })])
         }
-        Some(Engine::PdfOxide) => pdf_impl::page_layout(
+        Some(Engine::PdfOxide) => T::pdf(
             bytes.into_owned(),
             pages.as_deref(),
             options.password,
@@ -4197,18 +4309,20 @@ pub fn page_layout_cow(
             Ok(office_geometry(bytes, kind)?
                 .into_iter()
                 .enumerate()
-                .map(|(page_index, geometry)| pdf_impl::PageLayoutData {
-                    page_index,
-                    format: format_name.to_string(),
-                    geometry: geometry.map(|g| pdf_impl::PageBox {
-                        width_pt: g.width_pt,
-                        height_pt: g.height_pt,
-                        rotation: g.rotation,
-                        crop: g.crop,
-                    }),
-                    spans: Vec::new(),
-                    lines: Vec::new(),
-                    images: Vec::new(),
+                .map(|(page_index, geometry)| {
+                    T::without_analysis(pdf_impl::PageLayoutData {
+                        page_index,
+                        format: format_name.to_string(),
+                        geometry: geometry.map(|g| pdf_impl::PageBox {
+                            width_pt: g.width_pt,
+                            height_pt: g.height_pt,
+                            rotation: g.rotation,
+                            crop: g.crop,
+                        }),
+                        spans: Vec::new(),
+                        lines: Vec::new(),
+                        images: Vec::new(),
+                    })
                 })
                 .collect())
         }
@@ -8978,30 +9092,10 @@ mod tests {
         ])
     }
 
-    /// A minimal readable two-page PDF: the same hand-built object-graph
-    /// byte layout `pdf_impl`'s test module writes (correct offsets, xref,
-    /// trailer; that module's pins defend the layout: this one only needs
-    /// a document the pdf lane can actually convert, for the lane guards
-    /// and the entity-policy wiring).
-    fn two_page_pdf(first: &str, second: &str) -> Vec<u8> {
-        let stream = |text: &str| -> Vec<u8> {
-            let content = format!("BT /F1 12 Tf 50 700 Td ({text}) Tj ET").into_bytes();
-            let mut v = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
-            v.extend(&content);
-            v.extend(b"\nendstream");
-            v
-        };
-        let s1 = stream(first);
-        let s2 = stream(second);
-        let objects: Vec<&[u8]> = vec![
-            b"<< /Type /Catalog /Pages 2 0 R >>",
-            b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
-            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /MediaBox [0 0 612 792] /Contents 5 0 R >>",
-            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-            &s1,
-            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /MediaBox [0 0 612 792] /Contents 7 0 R >>",
-            &s2,
-        ];
+    /// Wrap an object graph in the hand-built xref/trailer layout
+    /// (`pdf_impl`'s test module pins that layout; this one only needs a
+    /// document the pdf lane can actually convert).
+    fn pdf_objects(objects: &[&[u8]]) -> Vec<u8> {
         let mut out = b"%PDF-1.4\n".to_vec();
         let mut offsets = vec![0usize];
         for (number, body) in objects.iter().enumerate() {
@@ -9024,6 +9118,41 @@ mod tests {
             .as_bytes(),
         );
         out
+    }
+
+    /// A content-stream object around `content`.
+    fn content_stream(content: &str) -> Vec<u8> {
+        let mut v = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+        v.extend_from_slice(content.as_bytes());
+        v.extend(b"\nendstream");
+        v
+    }
+
+    /// A minimal readable two-page PDF (one Helvetica line per page).
+    fn two_page_pdf(first: &str, second: &str) -> Vec<u8> {
+        let s1 = content_stream(&format!("BT /F1 12 Tf 50 700 Td ({first}) Tj ET"));
+        let s2 = content_stream(&format!("BT /F1 12 Tf 50 700 Td ({second}) Tj ET"));
+        pdf_objects(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /MediaBox [0 0 612 792] /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &s1,
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /MediaBox [0 0 612 792] /Contents 7 0 R >>",
+            &s2,
+        ])
+    }
+
+    /// A minimal readable one-page PDF around `content`.
+    fn one_page_pdf(content: &str) -> Vec<u8> {
+        let stream = content_stream(content);
+        pdf_objects(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /MediaBox [0 0 612 792] /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &stream,
+        ])
     }
 
     /// The must-fail probe: a conversion that succeeds is a test bug, not
@@ -12273,6 +12402,162 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("cross-reference"), "{err:?}");
+    }
+
+    /// The two-column fixture the analyzed-layout pins measure on: a title band
+    /// over six rows of two columns.
+    fn two_column_content() -> String {
+        let body = "quarterly engineering report";
+        let mut content = String::from(
+            "BT /F1 10 Tf 50 720 Td (annual review of the quarterly) Tj ET\n\
+             BT /F1 10 Tf 190 720 Td (engineering program across both printed columns and \
+             the appendix) Tj ET\n",
+        );
+        for row in 0..6 {
+            let y = 700 - 12 * row;
+            content.push_str(&format!("BT /F1 10 Tf 50 {y} Td ({body}) Tj ET\n"));
+            content.push_str(&format!("BT /F1 10 Tf 320 {y} Td ({body}) Tj ET\n"));
+        }
+        content
+    }
+
+    /// The analyzed spine on the PDF lane carries the real column analysis and
+    /// answers the very layout entry `page_layout` does; every non-PDF row
+    /// answers no analysis at all.
+    #[test]
+    fn the_analyzed_layout_spine_carries_pdf_columns_and_nothing_elsewhere() {
+        let analyzed = page_layout_with_analysis(
+            one_page_pdf(&two_column_content()),
+            Some("a.pdf"),
+            None,
+            Backend::Auto,
+            None,
+            &ConvertOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(analyzed.len(), 1);
+        let entry = &analyzed[0];
+        let columns = entry.columns.expect("the fixture is a two-column page");
+        assert_eq!(columns.column_count, 2);
+        assert_eq!(columns.left_line_count, 6);
+        assert_eq!(columns.right_line_count, 6);
+        assert!(columns.gutter.is_some());
+        let order = entry
+            .visual_order
+            .as_ref()
+            .expect("a verified layout has an order");
+        assert_eq!(order.len(), entry.layout.spans.len());
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(
+            sorted,
+            (0..entry.layout.spans.len()).collect::<Vec<_>>(),
+            "visual_order is a full permutation of the entry's spans"
+        );
+
+        // The plain surface answers the same layout entry, untouched.
+        let plain = page_layout(
+            one_page_pdf(&two_column_content()),
+            Some("a.pdf"),
+            None,
+            Backend::Auto,
+            None,
+            &ConvertOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            entry.layout, plain[0],
+            "the analysis rides beside the layout entry, never inside it"
+        );
+
+        // No text surface means no analysis: an office row, an HTML row, and
+        // the no-geometry row all answer geometry with no columns and no order.
+        for (name, bytes) in [
+            (
+                "a.docx",
+                docx_with_body("<w:p><w:r><w:t>x</w:t></w:r></w:p>"),
+            ),
+            (
+                "a.html",
+                b"<!DOCTYPE html>\n<html><body>hi</body></html>".to_vec(),
+            ),
+            ("x.csv", b"single line only".to_vec()),
+        ] {
+            let entries = page_layout_with_analysis(
+                bytes,
+                Some(name),
+                None,
+                Backend::Auto,
+                None,
+                &ConvertOptions::default(),
+            )
+            .unwrap();
+            assert!(!entries.is_empty(), "{name}: one entry per unit");
+            for entry in &entries {
+                assert_eq!(entry.columns, None, "{name}: no text surface, no columns");
+                assert_eq!(entry.visual_order, None, "{name}: no order without columns");
+                assert!(entry.layout.spans.is_empty(), "{name}");
+            }
+        }
+    }
+
+    /// The analyzed spine is the plain one: same open, same `pages=` rule, same
+    /// refusals, byte for byte.
+    #[test]
+    fn the_analyzed_layout_spine_keeps_the_plain_surfaces_refusals() {
+        let err = page_layout_with_analysis(
+            one_page_pdf("BT /F1 12 Tf 50 700 Td (alpha) Tj ET"),
+            Some("a.pdf"),
+            None,
+            Backend::Auto,
+            Some(vec![1]),
+            &ConvertOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "page index 1 is out of range for a 1-page document (pages= is 0-based)"
+        );
+        let err = page_layout_with_analysis(
+            docx_with_body("<w:p><w:r><w:t>x</w:t></w:r></w:p>"),
+            Some("a.docx"),
+            None,
+            Backend::Auto,
+            Some(vec![0]),
+            &ConvertOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "pages= applies to PDF documents only, not \"docx\""
+        );
+    }
+
+    /// The new analysis surface is additive: `page_layout` and
+    /// `page_layout_cow` keep their exact signatures.
+    #[test]
+    fn page_layout_signatures_stay_compatible() {
+        type OwnedLayoutFn<T> = fn(
+            Vec<u8>,
+            Option<&str>,
+            Option<&str>,
+            Backend,
+            Option<Vec<usize>>,
+            &ConvertOptions,
+        ) -> Result<Vec<T>, DocumentError>;
+        type CowLayoutFn<T> = fn(
+            Cow<'_, [u8]>,
+            Option<&str>,
+            Option<&str>,
+            Backend,
+            Option<Vec<usize>>,
+            &ConvertOptions,
+        ) -> Result<Vec<T>, DocumentError>;
+        let _: OwnedLayoutFn<pdf_impl::PageLayoutData> = page_layout;
+        let _: CowLayoutFn<pdf_impl::PageLayoutData> = page_layout_cow;
+        let _: OwnedLayoutFn<pdf_impl::AnalyzedPageLayout> = page_layout_with_analysis;
+        let _: CowLayoutFn<pdf_impl::AnalyzedPageLayout> = page_layout_with_analysis_cow;
     }
 
     #[test]
