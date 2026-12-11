@@ -12410,7 +12410,7 @@ mod tests {
         let body = "quarterly engineering report";
         let mut content = String::from(
             "BT /F1 10 Tf 50 720 Td (annual review of the quarterly) Tj ET\n\
-             BT /F1 10 Tf 190 720 Td (engineering program across both printed columns and \
+             BT /F1 10 Tf 187 720 Td (engineering program across both printed columns and \
              the appendix) Tj ET\n",
         );
         for row in 0..6 {
