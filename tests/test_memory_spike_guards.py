@@ -369,3 +369,41 @@ class TestScrubSecretsPeakIsTiedToInput:
             f"{ceiling_kib / 1024:.0f} MiB ({input_bytes / _MIB:.1f} MiB input): the "
             "secret scan buffers per-match state that scales with the match count"
         )
+
+
+# --- CompiledRedactor: pre-borrow max_input_chars guard -----------------------------
+#
+# A 16M-char lone-surrogate string occupies ~32 MiB as UCS-2 in CPython, while
+# `borrow_str_surrogate_safe` would allocate a ~48 MiB neutralized UTF-8 string
+# plus a ~128 MiB surrogate-position vector (>176 MiB total). With the cap
+# checked on the Python string's codepoint length first, peak RSS stays tied
+# to the baseline child's allocation.
+
+
+class TestCompiledRedactorInputCapMemoryGuard:
+    def test_oversized_lone_surrogate_input_refuses_before_neutralization_copy(self) -> None:
+        setup = (
+            "redactor = tors.CompiledRedactor([], max_input_chars=8)\n"
+            "text = '\\ud800' * (16 * 1024 * 1024)\n"
+        )
+        base_kind, base_msg, base_peak_kib, base_source, base_done = _run_child(
+            "output = len(text)", setup=setup, timeout=60.0
+        )
+        _assert_alive(base_kind, base_msg, base_done)
+        assert base_kind == "OK", base_msg
+
+        kind, message, peak_kib, source, done = _run_child(
+            "output = redactor.scrub(text)", setup=setup, timeout=60.0
+        )
+        _assert_alive(kind, message, done)
+        assert kind == "ValueError", (
+            f"expected max_input_chars refusal, got {kind}: {message}"
+        )
+        assert "max_input_chars" in message, message
+        peak_rss.skip_unmeasurable_peak(base_source)
+        peak_rss.skip_unmeasurable_peak(source)
+        ceiling_kib = base_peak_kib + 32 * 1024
+        assert peak_kib < ceiling_kib, (
+            f"peak {peak_kib / 1024:.0f} MiB exceeds baseline + 32 MiB "
+            f"({ceiling_kib / 1024:.0f} MiB): the cap check ran after surrogate neutralization"
+        )

@@ -874,6 +874,76 @@ test("maxInputChars short-circuits oversized text before any WASM copy", () => {
   });
 });
 
+test("maxInputChars refuses oversized text without growing WASM linear memory", () => {
+  const huge = "a".repeat(32 * 1024 * 1024);
+  const MiB = 1024 * 1024;
+  withHandle(
+    CompiledRedactor.fromRules([], { maxInputChars: 8, onLimitExceeded: "throw" }),
+    (throwRedactor) => {
+      withHandle(
+        CompiledRedactor.fromRules([], { maxInputChars: 8, onLimitExceeded: "redact" }),
+        (redactRedactor) => {
+          withHandle(CompiledRedactor.fromRules([]), (uncapped) => {
+            const before = process.memoryUsage();
+
+            for (const call of [
+              () => throwRedactor.scrub(huge),
+              () => throwRedactor.contains(huge),
+              () => throwRedactor.findSpans(huge),
+              () => throwRedactor.scrubReport(huge),
+              () => throwRedactor.scrubFolded(huge),
+              () => throwRedactor.containsFolded(huge),
+              () => throwRedactor.findSpansFolded(huge),
+            ]) {
+              refused("input_limit_exceeded", call);
+            }
+
+            assert.equal(redactRedactor.scrub(huge), "***");
+            assert.equal(redactRedactor.scrubFolded(huge), "***");
+            assert.equal(redactRedactor.contains(huge), true);
+            assert.equal(redactRedactor.containsFolded(huge), true);
+            for (const call of [
+              () => redactRedactor.findSpans(huge),
+              () => redactRedactor.scrubReport(huge),
+              () => redactRedactor.findSpansFolded(huge),
+            ]) {
+              refused("input_limit_exceeded", call);
+            }
+
+            const afterShortCircuit = process.memoryUsage();
+            const shortCircuitExternal = afterShortCircuit.external - before.external;
+            const shortCircuitRss = afterShortCircuit.rss - before.rss;
+            assert.ok(
+              shortCircuitExternal < 8 * MiB,
+              `pre-WASM short-circuit grew external memory by ${(shortCircuitExternal / MiB).toFixed(1)} MiB`,
+            );
+            assert.ok(
+              shortCircuitRss < 16 * MiB,
+              `pre-WASM short-circuit grew RSS by ${(shortCircuitRss / MiB).toFixed(1)} MiB`,
+            );
+
+            // Positive control: crossing into WASM with the same 32 MiB string
+            // grows external memory and RSS by at least 32 MiB.
+            const controlBefore = process.memoryUsage();
+            assert.equal(uncapped.scrub(huge).length, huge.length);
+            const controlAfter = process.memoryUsage();
+            const controlExternal = controlAfter.external - controlBefore.external;
+            const controlRss = controlAfter.rss - controlBefore.rss;
+            assert.ok(
+              controlExternal >= 32 * MiB,
+              `expected WASM copy to grow external memory by >= 32 MiB, got ${(controlExternal / MiB).toFixed(1)} MiB`,
+            );
+            assert.ok(
+              controlRss >= 32 * MiB,
+              `expected WASM copy to grow RSS by >= 32 MiB, got ${(controlRss / MiB).toFixed(1)} MiB`,
+            );
+          });
+        },
+      );
+    },
+  );
+});
+
 test("the redact policy answers fail-closed while span reports still refuse", () => {
   const rules = [Rule.prefix("sk", ["sk-"], { minTail: 4 })];
   withHandle(

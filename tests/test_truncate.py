@@ -18,32 +18,54 @@ from tors import grapheme_count, truncate_suffix_to_bounds, truncate_to_bounds
 _TEXT = st.text(
     alphabet=st.characters(
         # L/N/Zs/P for the bulk (plain words/numbers/spaces/punctuation),
-        # plus Mn/Mc (combining marks, the class that grapheme-safety
-        # depends on) and Cf (format chars, e.g. ZWJ) so property
-        # testing can actually reach the class of input where a word/
-        # sentence boundary can land mid-grapheme-cluster.
-        whitelist_categories=("L", "N", "Zs", "P", "Mn", "Mc", "Cf"),
+        # Mn/Mc (combining marks), Cf (format chars, e.g. ZWJ), and So
+        # (symbols/emoji/regional indicators) so property testing reaches
+        # every grapheme-cluster class a boundary cut must keep intact.
+        whitelist_categories=("L", "N", "Zs", "P", "Mn", "Mc", "Cf", "So"),
         max_codepoint=0x2FFFF,
     ),
     max_size=300,
 )
 
 
+def _is_cluster_boundary(text: str, cut: int) -> bool:
+    return (
+        cut == 0
+        or cut == len(text)
+        or grapheme_count(text[: cut + 1]) > grapheme_count(text[:cut])
+    )
+
+
 class TestNeverExceedsBudget:
     @given(text=_TEXT, max_chars=st.integers(min_value=0, max_value=320))
     @settings(max_examples=300)
     def test_word_boundary_never_exceeds_max_chars(self, text: str, max_chars: int) -> None:
-        assert len(truncate_to_bounds(text, max_chars, "word")) <= max_chars
+        got = truncate_to_bounds(text, max_chars, "word")
+        assert len(got) <= max_chars
+        assert text.startswith(got)
+        assert _is_cluster_boundary(text, len(got))
+        if got:
+            assert grapheme_count(got) + grapheme_count(text[len(got) :]) == grapheme_count(text)
 
     @given(text=_TEXT, max_chars=st.integers(min_value=0, max_value=320))
     @settings(max_examples=300)
     def test_sentence_boundary_never_exceeds_max_chars(self, text: str, max_chars: int) -> None:
-        assert len(truncate_to_bounds(text, max_chars, "sentence")) <= max_chars
+        got = truncate_to_bounds(text, max_chars, "sentence")
+        assert len(got) <= max_chars
+        assert text.startswith(got)
+        assert _is_cluster_boundary(text, len(got))
+        if got:
+            assert grapheme_count(got) + grapheme_count(text[len(got) :]) == grapheme_count(text)
 
     @given(text=_TEXT, max_chars=st.integers(min_value=0, max_value=320))
     @settings(max_examples=300)
     def test_grapheme_boundary_never_exceeds_max_chars(self, text: str, max_chars: int) -> None:
-        assert len(truncate_to_bounds(text, max_chars, "grapheme")) <= max_chars
+        got = truncate_to_bounds(text, max_chars, "grapheme")
+        assert len(got) <= max_chars
+        assert text.startswith(got)
+        assert _is_cluster_boundary(text, len(got))
+        if got:
+            assert grapheme_count(got) + grapheme_count(text[len(got) :]) == grapheme_count(text)
 
     @given(text=_TEXT)
     @settings(max_examples=200)
@@ -229,8 +251,10 @@ class TestSuffixProperties:
         assert len(got) <= max_chars
         assert text.endswith(got)
         assert (got is text) == (len(text) <= max_chars)
+        cut = len(text) - len(got)
+        assert _is_cluster_boundary(text, cut)
         if got:
-            prefix = text[: len(text) - len(got)]
+            prefix = text[:cut]
             assert grapheme_count(prefix) + grapheme_count(got) == grapheme_count(text)
 
 

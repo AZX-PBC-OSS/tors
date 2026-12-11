@@ -3554,6 +3554,16 @@ mod tests {
     }
 
     #[test]
+    fn extended_param_names_is_a_superset_of_shared_param_names() {
+        for name in PARAM_NAMES {
+            assert!(
+                EXTENDED_PARAM_NAMES.contains(&name),
+                "PARAM_NAMES entry {name:?} missing from EXTENDED_PARAM_NAMES"
+            );
+        }
+    }
+
+    #[test]
     fn extended_param_names_are_longest_first_with_documented_prefix_pairs() {
         // The scanner's first-hit-is-longest contract needs the sorted
         // order. Prefix-freedom holds for every pair but the documented

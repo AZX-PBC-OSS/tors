@@ -24,6 +24,7 @@ import hashlib
 import inspect
 import json
 import re
+import sys
 import unicodedata
 from pathlib import Path
 from typing import Literal, get_type_hints
@@ -3188,6 +3189,54 @@ def test_every_scan_method_enforces_max_input_chars() -> None:
             with pytest.raises(ValueError) as error:
                 entry_point(oversized)
             assert getattr(error.value, "kind", None) == "input_limit_exceeded"
+
+
+def test_max_input_chars_short_circuits_before_utf8_materialization() -> None:
+    if sys.implementation.name != "cpython":
+        pytest.skip("requires CPython compact-str lazy UTF-8 cache")
+
+    s = "é" * 100_000
+    before = sys.getsizeof(s)
+
+    throw_redactor = tors.CompiledRedactor([], max_input_chars=8, on_limit_exceeded="throw")
+    for entry_point in (
+        throw_redactor.scrub,
+        throw_redactor.contains,
+        throw_redactor.find_spans,
+        throw_redactor.scrub_report,
+        throw_redactor.scrub_folded,
+        throw_redactor.contains_folded,
+        throw_redactor.find_spans_folded,
+    ):
+        with pytest.raises(ValueError, match="max_input_chars") as error:
+            entry_point(s)
+        assert getattr(error.value, "kind", None) == "input_limit_exceeded"
+        assert sys.getsizeof(s) == before
+
+    redact_redactor = tors.CompiledRedactor([], max_input_chars=8, on_limit_exceeded="redact")
+    assert redact_redactor.scrub(s) == "***"
+    assert sys.getsizeof(s) == before
+    assert redact_redactor.scrub_folded(s) == "***"
+    assert sys.getsizeof(s) == before
+    assert redact_redactor.contains(s) is True
+    assert sys.getsizeof(s) == before
+    assert redact_redactor.contains_folded(s) is True
+    assert sys.getsizeof(s) == before
+    for entry_point in (
+        redact_redactor.find_spans,
+        redact_redactor.scrub_report,
+        redact_redactor.find_spans_folded,
+    ):
+        with pytest.raises(ValueError, match="max_input_chars") as error:
+            entry_point(s)
+        assert getattr(error.value, "kind", None) == "input_limit_exceeded"
+        assert sys.getsizeof(s) == before
+
+    # Positive control: crossing into the Rust UTF-8 borrow materializes CPython's
+    # lazy UTF-8 buffer on an identical compact Latin-1 string.
+    control = "é" * 100_000
+    assert tors.CompiledRedactor([]).scrub(control) is control
+    assert sys.getsizeof(control) > before + 100_000
 
 
 def test_rule_free_redactor_applies_overflow_policy_to_every_scan_shape() -> None:

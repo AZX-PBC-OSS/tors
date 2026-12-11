@@ -699,18 +699,10 @@ DIVERGENCES = [
     ('{"a": "x\\", "b": 1}', '{"a": "x\\"", "b": 1}', '{"a": "x\\", ", "b\\"": 1}'),
     # doubled-escape repair: whole-text-only
     ('{"a": "\\\\\\\\"', '{"a": "\\""}', '{"a": "\\\\\\\\"}'),
-    # the engine's unterminated-string fixup re-deciding a trailing
-    # backslash-escape run: NOW PARITY (the open-string drain's escape
-    # walk collapses the odd run with the run's own delimiter taken
-    # INTO the value, the engine's own observable) — pinned in
-    # TRUNCATION
     # missing colon: the stream keeps the value, the engine heals ""
     ('{"a" 1}', '{"a": ""}', '{"a": 1}'),
     # the first-member dangling key: the engine falls back to an array
     ('{"a"', '["a"]', '{}'),
-    # the compound missing-key shape: NOW PARITY (the key lane's string
-    # semantics commit the compound attempt the engine's own way,
-    # `{"1,": 2}`) — pinned in MALFORMED
     # the word-swallow: a bare word born at an array position runs past
     # a mismatched closer in the engine's reparse
     ('[1e}', '[1, "e}"]', '[1, "e"]'),
