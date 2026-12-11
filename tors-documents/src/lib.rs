@@ -255,7 +255,7 @@ pub fn pdf_classify(
 
 /// One page's structural column evidence: the text flows the page's geometry
 /// shows, as reported on both `PageClassification.columns` and
-/// `PageLayout.columns`. `None` (the attribute's absence, never an instance)
+/// `PageLayout.columns`. Those attributes are `None` — never an instance —
 /// on any page whose column structure the detector cannot determine
 /// (indeterminate, rotated, vertical-writing, degenerate, or below the
 /// evidence floor) and on every non-PDF row.
@@ -274,8 +274,8 @@ impl ColumnLayout {
         self.inner.column_count
     }
 
-    /// The gutter corridor `(x0, x1)` in render-space points: `Some` exactly
-    /// when `column_count == 2`.
+    /// The gutter corridor `(x0, x1)` in render-space points: a tuple exactly
+    /// when `column_count == 2`, and `None` for a single column.
     #[getter]
     fn gutter(&self) -> Option<(f32, f32)> {
         self.inner.gutter
@@ -296,14 +296,14 @@ impl ColumnLayout {
     }
 
     /// How far the two columns' vertical extents overlap, clamped to
-    /// `[0.0, 1.0]`: `Some` exactly when `column_count == 2`.
+    /// `[0.0, 1.0]`: `None` exactly when `column_count == 1`.
     #[getter]
     fn vertical_overlap_ratio(&self) -> Option<f32> {
         self.inner.vertical_overlap_ratio
     }
 
     /// The share of the page's alphabetic scalars sitting on crossing (banner)
-    /// rows, `[0.0, 1.0]`: `Some` exactly when `column_count == 2`.
+    /// rows, `[0.0, 1.0]`: `None` exactly when `column_count == 1`.
     #[getter]
     fn crossing_ratio(&self) -> Option<f32> {
         self.inner.crossing_ratio

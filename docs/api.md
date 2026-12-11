@@ -11955,7 +11955,7 @@ page, and every non-PDF `page_layout` row. Attributes:
   `column_count == 1`.
 
 The `repr` names the class and every field:
-`ColumnLayout(column_count=2, gutter=(203.4, 230.0), left_line_count=6, right_line_count=6, vertical_overlap_ratio=1.0, crossing_ratio=0.18…)`
+`ColumnLayout(column_count=2, gutter=(203.4, 230.0), left_line_count=6, right_line_count=6, vertical_overlap_ratio=1.0, crossing_ratio=0.18)`
 (the numbers are the page's own measurements).
 
 ## `tors.documents.PdfSecurity`

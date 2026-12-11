@@ -1282,8 +1282,8 @@ fn vertical_gap_breaks(
 }
 
 /// Render the detection's lines as plain text: one line per visual line, soft
-/// wraps `\n`, block breaks `\n\n`. A line with no word characters leaves no
-/// line at all, and no separator is written before the first one, so the text
+/// wraps `\n`, block breaks `\n\n`. A whitespace-only line leaves no line at
+/// all, and no separator is written before the first rendered line, so the text
 /// never starts or ends with a blank line.
 fn render_lines(lines: &[VisualLine], spans: &[SpanInput<'_>]) -> String {
     let mut text = String::new();
@@ -1708,6 +1708,9 @@ fn is_supported_script_alpha(ch: char) -> bool {
             | 0xAB30..=0xAB6F
             | 0xFB00..=0xFB06
             | 0x10780..=0x107BF
+            // Mathematical styled Latin and Greek letters (the block also
+            // contains digits and operators, excluded by `is_alphabetic`).
+            | 0x1D400..=0x1D7FF
             | 0xFF21..=0xFF3A
             | 0xFF41..=0xFF5A
             // Greek and Greek Extended.
@@ -1728,6 +1731,8 @@ fn is_supported_script_alpha(ch: char) -> bool {
             | 0x0750..=0x077F
             | 0x0870..=0x08FF
             | 0x10EC0..=0x10EFF
+            // Arabic Mathematical Alphabetic Symbols.
+            | 0x1EE00..=0x1EEFF
             | 0xFB50..=0xFDFF
             | 0xFE70..=0xFEFF
             // Devanagari and its extended blocks.
@@ -1901,6 +1906,36 @@ mod tests {
             assert!(
                 evidence.fragmented_word_ratio.is_some(),
                 "{script}: supported-script fragmentation must be reported"
+            );
+        }
+    }
+
+    #[test]
+    fn mathematical_alphanumeric_symbols_keep_their_supported_scripts() {
+        // STEM PDFs commonly extract mathematical styled letters from this
+        // block. Styling does not change their Latin, Greek, or Arabic script.
+        let pages: [(&str, &str); 3] = [
+            ("mathematical latin", "\u{1D400}\u{1D401}\u{1D402}\u{1D403}"),
+            ("mathematical greek", "\u{1D6A8}\u{1D6A9}\u{1D6AA}\u{1D6AB}"),
+            (
+                "mathematical arabic",
+                "\u{1EE00}\u{1EE01}\u{1EE02}\u{1EE03}",
+            ),
+        ];
+        for (script, word) in pages {
+            let page = [word; 8];
+            let evidence = analyze_page(&page);
+            assert!(
+                evidence.mean_word_length.is_some(),
+                "{script}: supported-script word shape must be reported"
+            );
+            assert!(
+                evidence.fragmented_word_ratio.is_some(),
+                "{script}: supported-script fragmentation must be reported"
+            );
+            assert!(
+                evidence.run_together_ratio.is_some(),
+                "{script}: supported-script run-together evidence must be reported"
             );
         }
     }
