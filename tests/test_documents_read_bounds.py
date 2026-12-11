@@ -23,6 +23,7 @@ import sys
 import textwrap
 import zipfile
 from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 
 import peak_rss
@@ -257,9 +258,11 @@ def _html_with_sentinels(total: int, head_token: str, tail_token: str) -> bytes:
     return out
 
 
+@cache
 def _fat_stored_docx() -> bytes:
     """Build a >32 MiB stored DOCX whose ZIP central directory sits far past
-    the 64 KiB sniff prefix."""
+    the 64 KiB sniff prefix. Built once and shared: the bytes are read-only and
+    every caller only copies them into its own ``tmp_path``."""
     with zipfile.ZipFile(io.BytesIO(ENGINES_CORPUS["docx_rich"])) as src:
         entries = [(i.filename, src.read(i.filename)) for i in src.infolist()]
     filler = b"<w:p><w:r><w:t>geometry filler paragraph</w:t></w:r></w:p>" * 640_000
@@ -274,9 +277,10 @@ def _fat_stored_docx() -> bytes:
     return raw
 
 
+@cache
 def _fat_stored_odt() -> bytes:
     """Build a >32 MiB stored ODT whose ZIP central directory sits far past
-    the 64 KiB sniff prefix."""
+    the 64 KiB sniff prefix. Built once and shared, like ``_fat_stored_docx``."""
     with zipfile.ZipFile(io.BytesIO(ENGINES_CORPUS["odt_rich"])) as src:
         entries = [(i.filename, src.read(i.filename)) for i in src.infolist()]
     filler = b"<text:p>geometry filler paragraph</text:p>" * 850_000
@@ -592,6 +596,39 @@ class TestProvisionalLaneSniffing:
         assert "default read ceiling" in message and "32.0 MiB" in message, (
             f"conversion did not refuse >32 MiB ODT during read at 32 MiB: {message}"
         )
+
+    def test_large_late_odt_does_not_inherit_a_misleading_pdf_ceiling(
+        self, tmp_path: Path
+    ) -> None:
+        """Content resolution owns the no-geometry read policy above 32 MiB too.
+
+        A stored ODT whose central directory lies past the sniff prefix is still
+        a no-geometry row when misleadingly named `.pdf`: path and data lanes
+        both answer `[None]` rather than inheriting the PDF/office read ceiling.
+        """
+        raw = _fat_stored_odt()
+        assert sniff(raw) == Format.ODT
+        assert sniff(raw[:_SNIFF_PREFIX]) is None
+        path = tmp_path / "large.pdf"
+        path.write_bytes(raw)
+
+        assert page_geometry(data=raw, backend="anydoc") == [None]
+        assert page_geometry(str(path), backend="anydoc") == [None]
+
+    def test_large_late_odt_reaches_its_structure_refusal_not_the_read_ceiling(
+        self, tmp_path: Path
+    ) -> None:
+        """The structure capability refusal also survives a late directory.
+
+        ODT has no structure surface, but its resolved-format refusal must not
+        be masked by the provisional 32 MiB read ceiling when named `.pdf`.
+        """
+        raw = _fat_stored_odt()
+        path = tmp_path / "large.pdf"
+        path.write_bytes(raw)
+
+        with pytest.raises(ValueError, match="document_structure cannot serve odt"):
+            document_structure(str(path))
 
 
 # --- 5. Error kinds, special files, and OOM mapping --------------------------

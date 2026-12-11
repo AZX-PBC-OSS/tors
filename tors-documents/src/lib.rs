@@ -1353,9 +1353,11 @@ fn permissions_repr(permissions: &tors::pdf_impl::PdfPermissions) -> String {
 /// `backend="anydoc"` only — the name-only capability phase (an explicit
 /// non-Excel `format=` decides with zero filesystem access) and the
 /// content phase in its own `py.detach` (the bounded 64 KiB prefix that
-/// resolves the format, plus the path lane's stat/open/fstat). The opened
-/// handle and prefix are reused by the authoritative read (one open, one
-/// read), and the read+resolve+geometry pass runs under a second
+/// resolves the format — plus, when that prefix is a ZIP container whose own
+/// directory lies past it, one bounded tail-window read and the package
+/// metadata from the same handle — and the path lane's stat/open/fstat). The
+/// opened handle and prefix are reused by the authoritative read (one open,
+/// one document read), and the read+resolve+geometry pass runs under a second
 /// `py.detach`; then the entry-list marshalling (O(units): one small
 /// native object per `Some` entry).
 #[pyfunction(signature = (
@@ -1386,10 +1388,11 @@ pub fn page_geometry(
     // `format=` decides from the name alone under the GIL (zero
     // filesystem access); everything else resolves off-GIL in its own
     // `py.detach`, and the path lane's opened handle and sniff prefix are
-    // kept for the read below (one open, one read). When even the prefix
-    // cannot resolve the format, the refusal defers to the core's
-    // authoritative resolve — §6's resolve-first clause: a capability
-    // refusal cannot name a format it has not resolved.
+    // kept for the read below (one open, one document read). When a late
+    // outer ZIP directory cannot resolve, after one bounded tail-window read,
+    // the refusal defers to
+    // the core's authoritative resolve — §6's resolve-first clause: a
+    // capability refusal cannot name a format it has not resolved.
     let Probe {
         capability,
         file: probed,
@@ -1401,9 +1404,10 @@ pub fn page_geometry(
     // core's sequenced check is this surface's zero refusal.
     let max_bytes = parse_max_bytes_on(max_bytes, ZeroRefusal::CoreSide)?;
     let entries = match py.detach(move || {
-        let (bytes, hint) = source
+        let (bytes, hint, resolved) = source
             .into_geometry_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
+        let format = core_format_for_zero_budget(max_bytes, resolved, format);
         documents_impl::page_geometry_cow(
             bytes,
             hint.as_deref(),
@@ -1776,9 +1780,10 @@ pub fn page_layout(
     // the door. The pdf_impl docstring states the PDF leg alone.
     let pages = parse_pages(pages)?;
     let entries = match py.detach(move || {
-        let (bytes, hint) = source
+        let (bytes, hint, resolved) = source
             .into_geometry_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
+        let format = core_format_for_zero_budget(max_bytes, resolved, format);
         documents_impl::page_layout_cow(
             bytes,
             hint.as_deref(),
@@ -2306,9 +2311,10 @@ pub fn page_tables(
     // the door. The pdf_impl docstring states the PDF leg alone.
     let pages = parse_pages(pages)?;
     let entries = match py.detach(move || {
-        let (bytes, hint) = source
+        let (bytes, hint, resolved) = source
             .into_geometry_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
+        let format = core_format_for_zero_budget(max_bytes, resolved, format);
         documents_impl::page_tables_cow(
             bytes,
             hint.as_deref(),
@@ -2786,9 +2792,10 @@ pub fn page_images(
     // the door. The pdf_impl docstring states the PDF leg alone.
     let pages = parse_pages(pages)?;
     let entries = match py.detach(move || {
-        let (bytes, hint) = source
+        let (bytes, hint, resolved) = source
             .into_geometry_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
+        let format = core_format_for_zero_budget(max_bytes, resolved, format);
         documents_impl::page_images_cow(
             bytes,
             hint.as_deref(),
@@ -2985,9 +2992,10 @@ pub fn page_text_chars(
     // the door. The pdf_impl docstring states the PDF leg alone.
     let pages = parse_pages(pages)?;
     let entries = match py.detach(move || {
-        let (bytes, hint) = source
+        let (bytes, hint, resolved) = source
             .into_geometry_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
+        let format = core_format_for_zero_budget(max_bytes, resolved, format);
         documents_impl::page_text_chars_cow(
             bytes,
             hint.as_deref(),
@@ -3969,10 +3977,11 @@ impl TextChar {
 /// refusal, its OSError never fires); `ValueError` for
 /// bytes that resolve to no format (`sniff()` is the fix-it), an unknown
 /// `format=` name, a bad backend name, every refused format row (binding-side,
-/// resolved from `format=`/the 64 KiB prefix alone, no body read — the 64
-/// KiB format probe runs only when the name alone cannot decide; a
-/// positive content-resolve to a refused kind stops at the prefix and
-/// refuses), the Excel-OLE union, `backend="anydoc"` on a served office
+/// resolved from `format=`/the 64 KiB prefix alone — or from the ZIP
+/// container's own bounded tail directory when that lies past the prefix — so
+/// no body read is needed; the 64 KiB format probe runs only when the name
+/// alone cannot decide; a positive content-resolve to a refused kind stops at
+/// the prefix and refuses), the Excel-OLE union, `backend="anydoc"` on a served office
 /// row, an over-budget input, `max_bytes=0`, a malformed/encrypted
 /// document, an office container that will not parse or pass the
 /// decompression audit, and an over-ceiling input.
@@ -3981,9 +3990,10 @@ impl TextChar {
 /// phase under the GIL (an explicit non-Excel `format=` consults no bytes
 /// and touches no filesystem); the content phase — the bounded 64 KiB
 /// prefix on the data= lane (NEVER the full buffer) or the path lane's
-/// stat/open/fstat/prefix read — in its own `py.detach`, keeping the
-/// opened handle and prefix for the authoritative read (one open, one
-/// read); the read+resolve+structure pass, the shared-view construction it
+/// stat/open/fstat/prefix read, plus one bounded tail-window read when that
+/// prefix is a ZIP container whose own directory lies past it — in its own
+/// `py.detach`, keeping the opened handle and prefix for the authoritative
+/// read (one open, one document read); the read+resolve+structure pass, the shared-view construction it
 /// feeds, in a second `py.detach`; then O(1) of native-object
 /// construction post-detach (the payload pyclasses are thin getters over
 /// binding-private shared views — structural `==` throughout). The html lane
@@ -4020,9 +4030,11 @@ pub fn document_structure(
     // probe the BOUNDED prefix, never the full buffer) or the name
     // hint's extension — the same precedence the core's resolve runs — in
     // the content phase's own `py.detach`, which also keeps the opened
-    // handle and prefix for the read below. The probe defers when even
-    // the prefix cannot resolve (the core's authoritative resolve is the
-    // only truth).
+    // handle and prefix for the read below. The probe resolves a ZIP whose
+    // directory lies past the prefix from the file's own tail directory; it
+    // defers when a late outer container will not resolve, even if an
+    // embedded archive's footer happened to resolve in the prefix (the core's
+    // authoritative resolve is the truth).
     let Probe {
         capability,
         file: probed,
@@ -4031,7 +4043,7 @@ pub fn document_structure(
         &source,
         format,
         backend,
-        documents_impl::probe_structure_capability,
+        documents_impl::probe_structure_capability_with_container,
     );
     let probed_kind = match capability {
         Ok(kind) => kind,
@@ -4056,9 +4068,10 @@ pub fn document_structure(
         structure_options = structure_options.with_max_cell_chars(limit);
     }
     let report = match py.detach(move || {
-        let (bytes, hint) = source
+        let (bytes, hint, resolved) = source
             .into_structure_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
+        let format = core_format_for_zero_budget(max_bytes, resolved, format);
         documents_impl::document_structure_cow(
             bytes,
             hint.as_deref(),
@@ -6848,8 +6861,10 @@ const SNIFF_PREFIX: usize = documents_impl::SNIFF_PREFIX_BYTES;
 
 /// An opened `path=` input kept from the pre-read capability probe so the
 /// authoritative read never opens the file a second time: the handle, the
-/// post-open `fstat` the probe gated on, and the bounded sniff prefix
-/// already read from it (the handle's offset sits at the prefix's end).
+/// post-open `fstat` the probe gated on, the bounded sniff prefix
+/// already read from it (the handle's offset sits at the prefix's end), and
+/// the ZIP container kind its own directory named when that directory lay
+/// past the prefix.
 /// Dropping it releases the fd, so every exit from the probe and the
 /// option phase — success, refusal, option error, I/O error — is leak-free
 /// by `Drop`, never by a hand-written close.
@@ -6857,15 +6872,20 @@ struct ProbedFile {
     file: std::fs::File,
     meta: std::fs::Metadata,
     prefix: Vec<u8>,
+    /// [`documents_impl::sniff_late_zip_container`]'s answer: `None` when the
+    /// prefix covers the whole input, is not ZIP, or the outer container's
+    /// directory did not resolve within its window.
+    container: Option<documents_impl::Kind>,
 }
 
 /// The pre-read capability probe's outcome: the routing table's answer and
 /// the opened handle the authoritative read reuses.
 struct Probe {
     /// `Err` = the probed row is one this surface/backend cannot serve.
-    /// `Ok(None)` = the format did not resolve (or the probe could not
-    /// open/read the input): the core's authoritative resolve on the real
-    /// bytes, post-read, stays the only truth.
+    /// `Ok(None)` = the format did not resolve, only an extension answered for
+    /// a ZIP whose directory did not resolve within its window, or the probe
+    /// could not open/read the input: the core's authoritative resolve on the
+    /// real bytes, post-read, stays the only truth.
     capability: Result<Option<documents_impl::Kind>, DocumentError>,
     /// The `path=` lane's kept handle; `None` on the `data=` lane (its
     /// bytes are resident), when the input could not be opened/read (the
@@ -6885,14 +6905,15 @@ impl Probe {
 }
 
 /// One surface's pre-read capability table
-/// ([`documents_impl::probe_geometry_capability`] /
-/// [`documents_impl::probe_structure_capability`]): the two share this
+/// ([`documents_impl::probe_geometry_capability_with_container`] /
+/// [`documents_impl::probe_structure_capability_with_container`]): the two share this
 /// signature, so the probe machinery is written once.
 type CapabilityProbe = fn(
     bytes: &[u8],
     name_hint: Option<&str>,
     format: Option<&str>,
     backend: Backend,
+    container: Option<documents_impl::Kind>,
 ) -> Result<Option<documents_impl::Kind>, DocumentError>;
 
 /// The pre-read capability probe, split so no filesystem access and no
@@ -6904,8 +6925,9 @@ type CapabilityProbe = fn(
 ///    `PermissionError`, a directory's `IsADirectoryError`, or a missing
 ///    path's `FileNotFoundError`.
 /// 2. **content, off-GIL** — the `data=` lane sniffs the bounded
-///    [`SNIFF_PREFIX`] head of the caller's bytes (never the whole buffer),
-///    and the `path=` lane stats, opens, re-stats the open handle (`fstat`,
+///    [`SNIFF_PREFIX`] head plus, for a late ZIP, the bounded tail directory
+///    and capped metadata parts (never a whole-buffer scan), and the `path=`
+///    lane stats, opens, re-stats the open handle (`fstat`,
 ///    the authority a stat/open race cannot fool), gates the kind on both
 ///    stats, and reads the same bounded prefix. The handle and prefix are
 ///    kept in the returned [`Probe`] for the authoritative read.
@@ -6925,7 +6947,7 @@ fn probe_source(
 ) -> Probe {
     if name_decides_probe(format) {
         return Probe {
-            capability: capability(&[], None, format, backend),
+            capability: capability(&[], None, format, backend, None),
             file: None,
         };
     }
@@ -6948,7 +6970,7 @@ fn probe_geometry(
         source,
         format,
         backend,
-        documents_impl::probe_geometry_capability,
+        documents_impl::probe_geometry_capability_with_container,
     )
 }
 
@@ -6962,26 +6984,65 @@ fn probe_content(
 ) -> Probe {
     match source {
         // The data= lane's own byte budget: the bounded 64 KiB head the path
-        // lane reads, NEVER the whole buffer — the sniff walks the slice
-        // (`looks_like_html` is a lossy-UTF-8 walk of the whole input), and a
-        // 128 MiB blob held the GIL 356.5 ms max (measured) when this ran
-        // pre-detach. The Excel carve-out survives here (name-decided calls
+        // lane reads, plus a late ZIP's bounded tail and capped metadata —
+        // never a whole-buffer scan (`looks_like_html` is a lossy-UTF-8 walk
+        // of the whole slice it is given), and a 128 MiB blob held the GIL
+        // 356.5 ms max (measured) when this ran pre-detach. The Excel
+        // carve-out survives here (name-decided calls
         // never reach this phase), so the OLE-container union decision still
         // fires pre-read.
-        Source::Data(bytes) => Probe {
-            capability: capability(
-                &bytes[..bytes.len().min(SNIFF_PREFIX)],
-                None,
-                format,
-                backend,
-            ),
-            file: None,
-        },
+        Source::Data(bytes) => {
+            let prefix = &bytes[..bytes.len().min(SNIFF_PREFIX)];
+            // A prefix can contain an embedded archive's complete footer
+            // while the outer package's directory is still beyond it. The
+            // resident tail can resolve that outer package without scanning
+            // the full buffer; only unresolved ambiguity defers to the core.
+            let late_zip =
+                documents_impl::zip_prefix_may_be_late(prefix, bytes.len() as u64, format);
+            let container = documents_impl::sniff_late_zip_bytes(bytes, prefix, format);
+            if late_zip && container.is_none() {
+                return Probe::deferred();
+            }
+            Probe {
+                capability: capability(prefix, None, format, backend, container),
+                file: None,
+            }
+        }
         Source::Path(path) => {
-            let Ok(ProbedFile { file, meta, prefix }) = open_probe_file(path) else {
+            let Ok(mut probed) = open_probe_file(path) else {
                 return Probe::deferred();
             };
-            let capability = capability(&prefix, path.to_str(), format, backend);
+            // A ZIP's directory past the sniff bound leaves the prefix with
+            // only the file's extension to offer, and a misleading suffix is
+            // exactly that: resolve the container from the file itself so the
+            // capability decision — and the read ceiling — key on the format
+            // the package names rather than on what it is called. A read
+            // failure here defers like every other probe I/O failure: the
+            // authoritative read raises the real error.
+            let late_zip =
+                documents_impl::zip_prefix_may_be_late(&probed.prefix, probed.meta.len(), format);
+            probed.container = documents_impl::sniff_late_zip_container(
+                &mut probed.file,
+                probed.meta.len(),
+                &probed.prefix,
+                format,
+            )
+            .ok()
+            .flatten();
+            let capability = if late_zip && probed.container.is_none() {
+                // An inner footer may have resolved in the prefix, but the
+                // outer directory did not resolve in its bounded window.
+                // Defer rather than naming the wrong package.
+                Ok(None)
+            } else {
+                capability(
+                    &probed.prefix,
+                    path.to_str(),
+                    format,
+                    backend,
+                    probed.container,
+                )
+            };
             if capability.is_err() {
                 // Refused: nothing will read the handle; drop it now.
                 return Probe {
@@ -6991,7 +7052,7 @@ fn probe_content(
             }
             Probe {
                 capability,
-                file: Some(ProbedFile { file, meta, prefix }),
+                file: Some(probed),
             }
         }
     }
@@ -7007,7 +7068,12 @@ fn open_probe_file(path: &std::path::Path) -> Result<ProbedFile, InputError> {
     refuse_non_regular(path, meta.file_type())?;
     let (prefix, _over) = documents_impl::read_bounded_into(&mut file, Vec::new(), SNIFF_PREFIX)
         .map_err(InputError::Io)?;
-    Ok(ProbedFile { file, meta, prefix })
+    Ok(ProbedFile {
+        file,
+        meta,
+        prefix,
+        container: None,
+    })
 }
 
 /// Whether an explicit `format=` alone decides this probe: the name resolves
@@ -7070,6 +7136,7 @@ impl<'a> Source<'a> {
         backend: Backend,
     ) -> Result<(Cow<'a, [u8]>, Option<String>), InputError> {
         self.read_input_with_probed(max_bytes, format, backend, Spine::Conversion, None)
+            .map(|(bytes, hint, _)| (bytes, hint))
     }
 
     /// The bytes and the name hint: the GEOMETRY probe's entry. The
@@ -7078,7 +7145,7 @@ impl<'a> Source<'a> {
     /// read metering keys on the table the surface actually routes by):
     ///
     /// - the provisional read ceiling (the `None` budget's two-phase
-    ///   guess) keys on [`documents_impl::provisional_geometry_read_ceiling`]
+    ///   guess) keys on [`documents_impl::provisional_geometry_read_ceiling_with_container`]
     ///   — the office and content-resolved msg rows meter at 32 MiB; the
     ///   pdf row and other no-geometry rows read under [`MAX_INPUT_READ`], so a
     ///   40 MiB HTML answers `[None]` on `path=` exactly as on `data=`
@@ -7102,7 +7169,7 @@ impl<'a> Source<'a> {
         format: Option<&str>,
         backend: Backend,
         probed: Option<ProbedFile>,
-    ) -> Result<(Cow<'a, [u8]>, Option<String>), InputError> {
+    ) -> Result<ResolvedInput<'a>, InputError> {
         self.read_input_with_probed(max_bytes, format, backend, Spine::Geometry, probed)
     }
 
@@ -7129,7 +7196,7 @@ impl<'a> Source<'a> {
         format: Option<&str>,
         backend: Backend,
         probed: Option<ProbedFile>,
-    ) -> Result<(Cow<'a, [u8]>, Option<String>), InputError> {
+    ) -> Result<ResolvedInput<'a>, InputError> {
         self.read_input_with_probed(max_bytes, format, backend, Spine::Structure, probed)
     }
 
@@ -7151,7 +7218,7 @@ impl<'a> Source<'a> {
         backend: Backend,
         spine: Spine,
         probed: Option<ProbedFile>,
-    ) -> Result<(Cow<'a, [u8]>, Option<String>), InputError> {
+    ) -> Result<ResolvedInput<'a>, InputError> {
         match self {
             Source::Path(path) => {
                 // parse_path already validated the Unicode, so the hint is
@@ -7161,7 +7228,19 @@ impl<'a> Source<'a> {
                     // The probe already ran both kind gates on this exact
                     // handle (the pre-open stat and the post-open fstat), so
                     // only the budget gate and the no-read door rerun.
-                    Some(ProbedFile { file, meta, prefix }) => (file, meta, Some(prefix)),
+                    Some(ProbedFile {
+                        file,
+                        meta,
+                        prefix,
+                        container,
+                    }) => (
+                        file,
+                        meta,
+                        Some(ProbedPrefix {
+                            bytes: prefix,
+                            container,
+                        }),
+                    ),
                     None => {
                         // The fast refusal, before open(2) is ever entered:
                         // a FIFO with no writer blocks inside open (the GIL
@@ -7197,20 +7276,23 @@ impl<'a> Source<'a> {
                     && !meta.is_dir()
                     && format.is_some_and(documents_impl::is_no_geometry_format)
                 {
-                    return Ok((Cow::Borrowed(&[]), hint_name));
+                    return Ok((Cow::Borrowed(&[]), hint_name, None));
                 }
 
                 // The stat is no longer the authority on how much to read: a
                 // lying stat (procfs' st_size=0) or a sparse hole made the
                 // old read_to_end unbounded. The bounded read is the ceiling.
-                let (bytes, over, used_ceiling) = read_open_file(
+                let (bytes, over, used_ceiling, resolved) = read_open_file(
                     file,
                     prefix,
+                    meta.len(),
                     max_bytes,
-                    hint_name.as_deref(),
-                    format,
-                    backend,
-                    spine,
+                    ReadRouting {
+                        hint_name: hint_name.as_deref(),
+                        format,
+                        backend,
+                        spine,
+                    },
                 )?;
                 if over {
                     // The honest number: the ceiling phase 2 actually enforced
@@ -7219,7 +7301,7 @@ impl<'a> Source<'a> {
                     // 32 MiB was what was hit.
                     return Err(over_ceiling_refusal(max_bytes, used_ceiling));
                 }
-                Ok((Cow::Owned(bytes), hint_name))
+                Ok((Cow::Owned(bytes), hint_name, resolved))
             }
             Source::Data(bytes) => {
                 // The data lane's twin gate: the budget refuses before the
@@ -7239,33 +7321,62 @@ impl<'a> Source<'a> {
                 if spine == Spine::Geometry
                     && format.is_some_and(documents_impl::is_no_geometry_format)
                 {
-                    return Ok((Cow::Borrowed(&[]), None));
+                    return Ok((Cow::Borrowed(&[]), None, None));
                 }
                 // The caller's bytes stay WHOLE even under a zero budget: the
                 // core's resolve reads them (the zero VALUE refusal is
                 // sequenced after resolve/capability/password-kind in the
                 // core, and resolve is the step that needs the truth).
-                Ok((Cow::Borrowed(bytes), None))
+                Ok((Cow::Borrowed(bytes), None, None))
             }
         }
     }
+}
+
+/// Bytes and routing provenance returned by the shared input reader. The
+/// optional kind is the outer ZIP container resolved from a late directory;
+/// it is needed only by the core's zero-budget, prefix-only refusal sequence.
+type ResolvedInput<'a> = (Cow<'a, [u8]>, Option<String>, Option<documents_impl::Kind>);
+
+/// The sniff head the capability probe already read from a `path=`, with the
+/// ZIP container kind its own directory named beyond that prefix.
+struct ProbedPrefix {
+    /// The bytes; the handle's offset sits at its end.
+    bytes: Vec<u8>,
+    /// [`documents_impl::sniff_late_zip_container`]'s answer, computed by the
+    /// probe so the read never repeats the tail read.
+    container: Option<documents_impl::Kind>,
+}
+
+/// The routing context the two-phase read's ceiling keys on: the caller's
+/// `format=`/`backend=`, the `path=` lane's name hint, and which routing table
+/// ([`Spine`]) meters this surface's reads.
+#[derive(Clone, Copy)]
+struct ReadRouting<'a> {
+    hint_name: Option<&'a str>,
+    format: Option<&'a str>,
+    backend: Backend,
+    spine: Spine,
 }
 
 /// The authoritative read over an already-open, already-gated handle: the
 /// two-phase read, the zero-budget prefix return, and the ceiling answer.
 /// `prefix` is the probe's already-read sniff head — the handle's offset
 /// sits at its end — or `None` when this read itself opens the bytes.
-/// Returns the bytes, whether the input exceeded the enforced ceiling, and
-/// that ceiling.
+/// `len` is the handle's stat'd length, used only to bound the late-container
+/// directory window on the geometry spine.
+/// Returns the bytes, whether the input exceeded the enforced ceiling, that
+/// ceiling, and the outer ZIP kind when a late directory resolved it. The last
+/// value lets a zero-budget caller preserve resolve/capability ordering without
+/// mistaking an embedded prefix footer for the outer document.
 fn read_open_file(
     mut file: std::fs::File,
-    prefix: Option<Vec<u8>>,
+    prefix: Option<ProbedPrefix>,
+    len: u64,
     max_bytes: Option<usize>,
-    hint_name: Option<&str>,
-    format: Option<&str>,
-    backend: Backend,
-    spine: Spine,
-) -> Result<(Vec<u8>, bool, usize), InputError> {
+    routing: ReadRouting<'_>,
+) -> Result<(Vec<u8>, bool, usize, Option<documents_impl::Kind>), InputError> {
+    let ReadRouting { format, spine, .. } = routing;
     match max_bytes {
         // Explicit budget: it is the ceiling, no sniff needed. The zero value
         // binds maximally — nothing of the document is read — but the value
@@ -7274,60 +7385,124 @@ fn read_open_file(
         // metering read's own first phase) still feeds the core's resolve and
         // nothing more.
         Some(0) => {
-            let prefix = match prefix {
-                Some(prefix) => prefix,
+            let (prefix, container) = match prefix {
+                Some(ProbedPrefix { bytes, container }) => (bytes, container),
                 None => {
-                    documents_impl::read_bounded_into(&mut file, Vec::new(), SNIFF_PREFIX)
-                        .map_err(map_read_err)?
-                        .0
+                    let bytes =
+                        documents_impl::read_bounded_into(&mut file, Vec::new(), SNIFF_PREFIX)
+                            .map_err(map_read_err)?
+                            .0;
+                    // Auto/oxide geometry has no capability probe, but its
+                    // zero-budget core call still needs the outer kind when
+                    // only a prefix is read. Structure/anydoc probes already
+                    // supply this value through ProbedPrefix.
+                    let container = if spine == Spine::Geometry {
+                        documents_impl::sniff_late_zip_container(&mut file, len, &bytes, format)
+                            .map_err(map_read_err)?
+                    } else {
+                        None
+                    };
+                    (bytes, container)
                 }
             };
-            Ok((prefix, false, SNIFF_PREFIX))
+            Ok((prefix, false, SNIFF_PREFIX, container))
         }
         Some(limit) => {
             // The probe's prefix is this read's first phase: when it alone is
             // over the budget, the input is over the budget, and a second
             // read would only discover the same thing.
+            let prefix = prefix.map(|prefix| prefix.bytes);
             if prefix.as_ref().is_some_and(|prefix| prefix.len() > limit) {
-                return Ok((Vec::new(), true, limit));
+                return Ok((Vec::new(), true, limit, None));
             }
             let (bytes, over) =
                 documents_impl::read_bounded_into(file, prefix.unwrap_or_default(), limit)
                     .map_err(map_read_err)?;
-            Ok((bytes, over, limit))
+            Ok((bytes, over, limit, None))
         }
         None => {
             // Phase 1: a bounded prefix, then a content-only lane guess. A
             // prefix the probe already read skips the first phase (its `over`
             // flag is ignored: it is true for any file over 64 KiB, while the
             // real ceiling, >= 32 MiB, governs the refusal).
-            let prefix = match prefix {
-                Some(prefix) => prefix,
+            let (prefix, container) = match prefix {
+                Some(ProbedPrefix { bytes, container }) => (bytes, container),
                 None => {
-                    documents_impl::read_bounded_into(&mut file, Vec::new(), SNIFF_PREFIX)
-                        .map_err(map_read_err)?
-                        .0
+                    let bytes =
+                        documents_impl::read_bounded_into(&mut file, Vec::new(), SNIFF_PREFIX)
+                            .map_err(map_read_err)?
+                            .0;
+                    // Only the geometry ceiling's answer changes when the
+                    // container resolves (every ZIP-backed kind is metered on
+                    // the conversion table, and the structure surface refuses
+                    // a refused row in its probe), so no other spine pays for
+                    // the tail read. What the geometry spine pays is one
+                    // bounded window (`LATE_ZIP_WINDOW_BYTES`) on a ZIP whose
+                    // directory the prefix could not reach, before the
+                    // whole-document read it already owed.
+                    let container = if spine == Spine::Geometry {
+                        documents_impl::sniff_late_zip_container(&mut file, len, &bytes, format)
+                            .map_err(map_read_err)?
+                    } else {
+                        None
+                    };
+                    (bytes, container)
                 }
             };
-            let ceiling = provisional_ceiling(&prefix, hint_name, format, backend, spine);
+            let ceiling = if spine == Spine::Geometry
+                && container.is_none()
+                && documents_impl::zip_prefix_may_be_late(&prefix, len, format)
+            {
+                // The outer directory was not resolved. A prefix footer can
+                // belong to an embedded no-geometry archive, so fail safe at
+                // the metered ceiling instead of trusting that inner answer.
+                documents_impl::DEFAULT_ANYDOC_INPUT_LIMIT
+            } else {
+                provisional_ceiling(&prefix, container, routing)
+            };
             // Phase 2: continue from the SAME handle (its position is already
             // past the prefix), prepending the prefix already read.
             let (bytes, over) =
                 documents_impl::read_bounded_into(file, prefix, ceiling).map_err(map_read_err)?;
-            Ok((bytes, over, ceiling))
+            Ok((bytes, over, ceiling, container))
         }
     }
 }
 
+/// A zero-budget core call still resolves and checks capability before its
+/// value refusal. When the read had only a prefix, use the outer ZIP kind the
+/// probe/read already resolved so an embedded footer or misleading suffix
+/// cannot change that established order. Explicit formats remain authoritative.
+fn core_format_for_zero_budget(
+    max_bytes: Option<usize>,
+    resolved: Option<documents_impl::Kind>,
+    format: Option<&str>,
+) -> Option<&str> {
+    if max_bytes == Some(0) && format.is_none() {
+        resolved.map(documents_impl::Kind::name).or(format)
+    } else {
+        format
+    }
+}
+
 /// The two-phase read's provisional lane ceiling, keyed on the routing table
-/// that meters the read.
+/// that meters the read. `container` is the outer ZIP kind a late directory
+/// named ([`documents_impl::sniff_late_zip_container`]); only the geometry spine's
+/// ceiling consults it, because that is the one lane whose answer a ZIP-backed
+/// no-geometry row changes (the conversion table meters every ZIP-backed kind,
+/// and the structure surface's refused rows are refused by its probe, before
+/// this read runs).
 fn provisional_ceiling(
     prefix: &[u8],
-    hint_name: Option<&str>,
-    format: Option<&str>,
-    backend: Backend,
-    spine: Spine,
+    container: Option<documents_impl::Kind>,
+    routing: ReadRouting<'_>,
 ) -> usize {
+    let ReadRouting {
+        hint_name,
+        format,
+        backend,
+        spine,
+    } = routing;
     match spine {
         Spine::Conversion => documents_impl::provisional_read_ceiling(
             prefix,
@@ -7336,20 +7511,23 @@ fn provisional_ceiling(
             backend,
             MAX_INPUT_READ,
         ),
-        Spine::Geometry => documents_impl::provisional_geometry_read_ceiling(
+        Spine::Geometry => documents_impl::provisional_geometry_read_ceiling_with_container(
             prefix,
             hint_name,
             format,
             backend,
             MAX_INPUT_READ,
+            container,
         ),
         // The structure surface's every served row meters at the 32 MiB
         // default (the html lane included: the conversion lane's ~23x
         // measured amplification is a LOWER bound for the structure lane,
         // which also holds the node array); refused rows never reach this
-        // read (the capability probe refuses them), and an unresolvable
-        // prefix meters — the safe direction, the core's authoritative
-        // resolve refusing it post-read anyway.
+        // read — the capability probe refuses them, resolving a ZIP
+        // container whose directory lies past the prefix from the file itself
+        // so a late `.odt` cannot spend the ceiling where it should spend the
+        // refusal — and an unresolvable prefix meters: the safe direction, the
+        // core's authoritative resolve refusing it post-read anyway.
         Spine::Structure => documents_impl::DEFAULT_ANYDOC_INPUT_LIMIT,
     }
 }
@@ -7358,7 +7536,7 @@ fn provisional_ceiling(
 /// whether the no-read door exists): the conversion spine's own
 /// ([`documents_impl::provisional_read_ceiling`] — the anydoc,
 /// office_oxide, HTML, and msg lanes meter at the 32 MiB default) or the
-/// geometry surface's ([`documents_impl::provisional_geometry_read_ceiling`]
+/// geometry surface's ([`documents_impl::provisional_geometry_read_ceiling_with_container`]
 /// — the office and content-resolved msg rows meter; the pdf row and other
 /// no-geometry rows carry no default ceiling). The structure spine
 /// ([`Source::into_structure_input`]) is the third: no no-read door, and

@@ -878,14 +878,22 @@ backend with a format-level `ValueError` ("document_structure cannot serve
 …") fired before the backend check, resolved from `format=`/the 64 KiB
 prefix alone — a `path=` + `format="pdf"` call on a 40 MiB file answers
 the refusal, never a ceiling error: no body read (the 64 KiB format probe
-runs only when the name alone cannot decide). The probe's own byte
+runs only when the name alone cannot decide). A ZIP whose outer directory
+lies past that prefix is resolved from the input's own bounded tail directory
+(the same bounded package-metadata preflight the sniffer
+uses), so the refusal still precedes the read; only a container whose
+directory does not resolve within that window defers the refusal to the
+authoritative full-document read instead of trusting the suffix. The probe's own byte
 budget: an explicit `format=` naming a non-Excel kind consults NO bytes
 and touches NO filesystem (a chmod-000 file, a directory, or a missing
 path with `format="pdf"` answers the refusal without touching the
 filesystem, so its `OSError` never fires), and on `data=` the probe sniffs
-only the bounded 64 KiB prefix, never the whole buffer. The content probe
+the bounded 64 KiB prefix plus, for a late ZIP, the bounded tail directory
+and its capped metadata parts rather than scanning the whole buffer. The content probe
 runs in its own `py.detach`, and on `path=` it keeps the opened handle and
-that prefix for the authoritative read — one open, one read, with the
+that prefix for the authoritative read — one open, one document read (a ZIP
+container whose own directory lies past the prefix adds one bounded
+tail-window read on the same handle) — with the
 file's fstat taken after the open. The authoritative resolve on the full
 bytes stays in the read's own detach. The served office
 rows refuse `backend="anydoc"` as a capability (its office lane is

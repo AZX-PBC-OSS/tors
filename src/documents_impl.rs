@@ -1516,19 +1516,71 @@ pub fn provisional_read_ceiling(
 ///   needed a resolved format. (§6's resolve-first clause is why the
 ///   probe cannot fire on an unresolvable prefix — a refusal cannot name
 ///   a format it has not resolved.)
-/// - `Ok(None)`: the probe could not resolve the format. The core's
-///   authoritative `resolve` — on the real bytes, post-read — stays the
-///   only truth; whatever refusal fires there fires then.
+/// - `Ok(None)`: the probe could not resolve the format, or has only an
+///   extension answer for a ZIP whose directory lies beyond the prefix and
+///   could not be read either. The core's authoritative `resolve` — on the
+///   real bytes, post-read — stays the only truth; whatever refusal fires
+///   there fires then.
 /// - `Ok(Some(kind))`: resolved, and the row serves this backend.
+///
 pub fn probe_geometry_capability(
     bytes: &[u8],
     name_hint: Option<&str>,
     format: Option<&str>,
     backend: Backend,
 ) -> Result<Option<Kind>, DocumentError> {
-    match resolve(bytes, name_hint, format) {
-        Err(_) => Ok(None),
-        Ok(kind) => geometry_engine(kind, backend, bytes).map(|_| Some(kind)),
+    probe_geometry_capability_with_container(bytes, name_hint, format, backend, None)
+}
+
+/// Container-aware twin of [`probe_geometry_capability`] for the payload's
+/// retained-file probe. `container` is the kind a ZIP container's own
+/// directory named when the file extends past the prefix
+/// ([`sniff_late_zip_container`]): the authority over either an extension-only
+/// answer or a footer belonging to an embedded archive in that prefix.
+#[doc(hidden)]
+pub fn probe_geometry_capability_with_container(
+    bytes: &[u8],
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    container: Option<Kind>,
+) -> Result<Option<Kind>, DocumentError> {
+    match probe_resolved_kind(bytes, name_hint, format, container) {
+        Some(kind) => geometry_engine(kind, backend, bytes).map(|_| Some(kind)),
+        None => Ok(None),
+    }
+}
+
+/// The shared resolution body of the two capability probes
+/// ([`probe_geometry_capability`], [`probe_structure_capability`]): an outer
+/// ZIP container's answer wins whenever supplied, because a bounded prefix can
+/// contain an embedded archive's footer; otherwise the prefix's authoritative
+/// content, explicit format, or extension answer applies. `None` = nothing
+/// resolved, so the probe defers to the core's whole-document resolve.
+fn probe_resolved_kind(
+    bytes: &[u8],
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    container: Option<Kind>,
+) -> Option<Kind> {
+    let zip_prefix = bytes.starts_with(&ZIP_LOCAL_HEADER_SIG);
+    if zip_prefix
+        && format.is_none()
+        && let Some(kind) = container
+    {
+        // A footer in a bounded prefix may belong to an embedded archive;
+        // the outer container's own directory is the stronger authority.
+        return Some(kind);
+    }
+    match resolve_with_authority(bytes, name_hint, format) {
+        Ok((kind, true)) => Some(kind),
+        // Only the extension answered, and the extension is what a misleading
+        // suffix gets wrong: a ZIP's own directory is the authority there, and
+        // without it the capability decision still defers to the full read.
+        Ok((_, false)) if zip_prefix => container,
+        Ok((kind, false)) => Some(kind),
+        Err(_) if zip_prefix => container,
+        Err(_) => None,
     }
 }
 
@@ -1543,14 +1595,15 @@ pub fn probe_geometry_capability(
 /// renamed `.pdf` or `.html`) — use the 32 MiB default (taking strict
 /// precedence if resolved in either the newline-trimmed head or the untrimmed
 /// prefix). The pdf row (pdf_oxide's own limits govern) and the other
-/// no-geometry rows (including ZIP-based ODT/ODS/ODP/EPUB packages whose
-/// central directory sits past the sniff prefix) carry NO default ceiling: an
-/// unbounded-prefix 40 MiB HTML or ODT is answered `[None]`, not refused, on
-/// this surface, `path=` and `data=` alike (the parity the conversion table's
-/// ceiling broke). An explicit `max_bytes` still binds everywhere, pre-read —
+/// no-geometry rows resolved from the supplied prefix carry NO default ceiling:
+/// an unbounded-prefix 40 MiB HTML or resolved ODT is answered `[None]`, not
+/// refused, on this surface (the parity the conversion table's ceiling broke).
+/// The container-aware twin extends that parity to a ZIP whose directory lies
+/// past the prefix. An explicit `max_bytes` still binds everywhere, pre-read —
 /// this function is only consulted under `None`. An unresolvable prefix meters
 /// — the safe direction (the office leg's post-read default still binds if the
 /// full bytes resolve there), the conversion twin's own bias.
+///
 pub fn provisional_geometry_read_ceiling(
     prefix: &[u8],
     name_hint: Option<&str>,
@@ -1558,46 +1611,84 @@ pub fn provisional_geometry_read_ceiling(
     backend: Backend,
     fallback: usize,
 ) -> usize {
+    provisional_geometry_read_ceiling_with_container(
+        prefix, name_hint, format, backend, fallback, None,
+    )
+}
+
+/// Container-aware twin of [`provisional_geometry_read_ceiling`] for the
+/// payload's retained-file read. `container` is the ZIP kind the file's own
+/// directory named when the file extends past the prefix
+/// ([`sniff_late_zip_container`]). It outranks the prefix under `format=None`:
+/// the prefix may offer only the file's extension, or a complete footer from an
+/// embedded archive rather than the outer package. Without it the ZIP signature
+/// rule above has to assume the metered direction, which refuses a valid 40 MiB
+/// `.pdf`-named ODT during the read.
+#[doc(hidden)]
+pub fn provisional_geometry_read_ceiling_with_container(
+    prefix: &[u8],
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    fallback: usize,
+    container: Option<Kind>,
+) -> usize {
     resolve_provisional_ceiling(prefix, fallback, |bytes| {
-        if format.is_none() && has_metered_container_signature(bytes) {
-            // Every supported OLE format (`doc`/`xls`/`ppt`/`msg`) is metered
-            // on the geometry spine, as are ZIP office containers and
-            // containers mislabeled with non-ZIP extensions (such as `.pdf` or
-            // `.html`). Only ZIP packages resolving to a ZIP-backed non-`msg`
-            // no-geometry row (`geometry_engine == Ok(None)`: ODT/ODS/ODP/EPUB)
-            // stay unmetered so large packages whose central directory sits
-            // past the sniff prefix preserve `path=`/`data=` parity.
-            if bytes.starts_with(&ZIP_LOCAL_HEADER_SIG)
-                && resolve(bytes, name_hint, None).is_ok_and(|kind| {
-                    kind.is_zip_container()
-                        && kind != Kind::Msg
-                        && matches!(geometry_engine(kind, backend, bytes), Ok(None))
-                })
-            {
-                return Some(ProvisionalLane::Unmetered);
+        if format.is_none() {
+            if let Some(kind) = container {
+                return geometry_provisional_lane(bytes, kind, backend);
             }
-            return Some(ProvisionalLane::Metered);
+            if has_metered_container_signature(bytes) {
+                // Every supported OLE format (`doc`/`xls`/`ppt`/`msg`) is metered
+                // on the geometry spine, as are ZIP office containers and
+                // containers mislabeled with non-ZIP extensions (such as `.pdf` or
+                // `.html`). Only ZIP packages resolving to a ZIP-backed non-`msg`
+                // no-geometry row (`geometry_engine == Ok(None)`: ODT/ODS/ODP/EPUB)
+                // stay unmetered so large packages whose central directory sits
+                // past the sniff prefix preserve `path=`/`data=` parity.
+                if bytes.starts_with(&ZIP_LOCAL_HEADER_SIG)
+                    && resolve(bytes, name_hint, None).is_ok_and(|kind| {
+                        kind.is_zip_container()
+                            && kind != Kind::Msg
+                            && matches!(geometry_engine(kind, backend, bytes), Ok(None))
+                    })
+                {
+                    return Some(ProvisionalLane::Unmetered);
+                }
+                return Some(ProvisionalLane::Metered);
+            }
         }
         let kind = resolve(bytes, name_hint, format).ok()?;
-        if kind == Kind::Msg {
-            return Some(ProvisionalLane::Metered);
-        }
-        match geometry_engine(kind, backend, bytes) {
-            Ok(Some(Engine::OfficeOxide)) => Some(ProvisionalLane::Metered),
-            Ok(Some(Engine::PdfOxide) | None) => Some(ProvisionalLane::Unmetered),
-            // `geometry_engine` only returns `PdfOxide`, `OfficeOxide`, `None`,
-            // or `Err(_)`; any other engine lane is unreachable and fails safe.
-            Ok(Some(_)) => Some(ProvisionalLane::Metered),
-            Err(_) => match geometry_engine(kind, Backend::Auto, bytes) {
-                // Under `Backend::Anydoc`, office formats return a capability
-                // refusal from `geometry_engine`; keep the office family
-                // metered so a newline-trimmed head falling back to a
-                // no-geometry extension never overrides an office prefix.
-                Ok(Some(Engine::OfficeOxide)) => Some(ProvisionalLane::Metered),
-                _ => None,
-            },
-        }
+        geometry_provisional_lane(bytes, kind, backend)
     })
+}
+
+/// One resolved kind's provisional lane on the geometry spine: the capability
+/// table's own answer, `Msg` carved out explicitly because that row runs no
+/// geometry engine yet must bound its OLE sniffing.
+fn geometry_provisional_lane(
+    bytes: &[u8],
+    kind: Kind,
+    backend: Backend,
+) -> Option<ProvisionalLane> {
+    if kind == Kind::Msg {
+        return Some(ProvisionalLane::Metered);
+    }
+    match geometry_engine(kind, backend, bytes) {
+        Ok(Some(Engine::OfficeOxide)) => Some(ProvisionalLane::Metered),
+        Ok(Some(Engine::PdfOxide) | None) => Some(ProvisionalLane::Unmetered),
+        // `geometry_engine` only returns `PdfOxide`, `OfficeOxide`, `None`,
+        // or `Err(_)`; any other engine lane is unreachable and fails safe.
+        Ok(Some(_)) => Some(ProvisionalLane::Metered),
+        Err(_) => match geometry_engine(kind, Backend::Auto, bytes) {
+            // Under `Backend::Anydoc`, office formats return a capability
+            // refusal from `geometry_engine`; keep the office family
+            // metered so a newline-trimmed head falling back to a
+            // no-geometry extension never overrides an office prefix.
+            Ok(Some(Engine::OfficeOxide)) => Some(ProvisionalLane::Metered),
+            _ => None,
+        },
+    }
 }
 
 /// Whether an explicit format NAME lands on the geometry table's
@@ -1612,33 +1703,37 @@ pub fn is_no_geometry_format(name: &str) -> bool {
         .is_some_and(|kind| geometry_engine(kind, Backend::Auto, &[]).ok() == Some(None))
 }
 
-/// Resolve the format: the explicit name (any leading dot tolerated) beats
-/// the content markers, which beat the name hint's extension, and the
-/// extension resolves through the same [`Kind::from_name`] vocabulary the
-/// explicit name uses, so `file.xhtml`/`file.tsv`/`file.html` work by
+/// Resolve the format, recording whether the answer is authoritative rather
+/// than an extension-only fallback: the explicit name (any leading dot
+/// tolerated) beats the content markers, which beat the name hint's extension,
+/// and the extension resolves through the same [`Kind::from_name`] vocabulary
+/// the explicit name uses, so `file.xhtml`/`file.tsv`/`file.html` work by
 /// extension exactly as `format="xhtml"`/`"tsv"`/`"html"` do by name, with
 /// no second spelling table to keep in step (anydoc's own extension
 /// vocabulary rides inside `from_name`; its `from_path` adds nothing to
 /// it). `UnknownFormat` carries what was tried: the name hint when there
 /// was one, the no-hint doctrine's fix (an explicit `format=`) when the
-/// bytes came in bare.
-fn resolve(
+/// bytes came in bare. An explicit name and a content marker are final; an
+/// extension answer is not, because a container whose identifying metadata
+/// lies beyond these bytes can still displace it.
+fn resolve_with_authority(
     bytes: &[u8],
     name_hint: Option<&str>,
     format: Option<&str>,
-) -> Result<Kind, DocumentError> {
+) -> Result<(Kind, bool), DocumentError> {
     if let Some(named) = format {
         return Kind::from_name(named)
+            .map(|kind| (kind, true))
             .ok_or_else(|| DocumentError::UnknownFormat(format!("unknown format name {named:?}")));
     }
     if let Some(kind) = sniff_kind(bytes) {
-        return Ok(kind);
+        return Ok((kind, true));
     }
     if let Some(kind) = name_hint
         .and_then(|hint| hint.rsplit('.').next())
         .and_then(Kind::from_name)
     {
-        return Ok(kind);
+        return Ok((kind, false));
     }
     let what = match name_hint {
         Some(hint) => format!("unrecognized content and extension: {hint}"),
@@ -1649,6 +1744,15 @@ fn resolve(
             .into(),
     };
     Err(DocumentError::UnknownFormat(what))
+}
+
+/// The format alone: [`resolve_with_authority`] without the authority flag.
+fn resolve(
+    bytes: &[u8],
+    name_hint: Option<&str>,
+    format: Option<&str>,
+) -> Result<Kind, DocumentError> {
+    resolve_with_authority(bytes, name_hint, format).map(|(kind, _)| kind)
 }
 
 /// The content-marker sniffer: binary signatures first (with ZIP packages
@@ -2052,7 +2156,7 @@ fn zip_parts(bytes: &[u8]) -> Result<Option<Vec<ZipPart<'_>>>, DocumentError> {
     let mut scratch: Vec<(usize, ZipPart<'_>)> = Vec::new();
     // One signature index for every candidate below: the scans it owns are
     // the per-candidate whole-buffer work this scan used to repeat.
-    let mut index = EocdScanIndex::new(bytes);
+    let mut index = EocdScanIndex::new(bytes, 0);
     // Candidates by backward scan on the signature's last byte (the rare
     // one: memchr's search over the reader's own whole-file range);
     // `probe` shrinks past each hit so earlier signatures surface next.
@@ -2153,16 +2257,40 @@ fn zip_parts(bytes: &[u8]) -> Result<Option<Vec<ZipPart<'_>>>, DocumentError> {
     }
 }
 
+/// The bytes one ZIP directory walk may read, with the offset those bytes sit
+/// at in the input they came from.
+///
+/// The whole-input callers ([`zip_parts`], [`sniff_zip_bounded`]) pass the
+/// input itself at base zero, so a declared archive offset is already its own
+/// buffer index. [`sniff_late_zip_container`] passes a bounded TAIL window of
+/// a file whose central directory lies past the sniff prefix: `base` is that
+/// window's offset, so a declared offset translates into the window with one
+/// subtraction, and a container whose directory starts BEFORE the window is a
+/// candidate this walk cannot see (nothing resolves there: the safe
+/// direction, since an unresolved container keeps the conservative ceiling).
+struct ZipWindow<'a> {
+    bytes: &'a [u8],
+    base: u64,
+}
+
+impl<'a> ZipWindow<'a> {
+    /// The whole input, at base zero.
+    fn whole(bytes: &'a [u8]) -> Self {
+        Self { bytes, base: 0 }
+    }
+}
+
 /// Match `zip::ZipArchive`'s first-accepting EOCD resolution under strict
 /// entry-count and record-walk bounds so sniffing never materializes an
 /// unbounded directory table.
-fn first_eocd_zip_parts(bytes: &[u8]) -> Option<Vec<ZipPart<'_>>> {
+fn first_eocd_zip_parts(window: ZipWindow<'_>) -> Option<Vec<ZipPart<'_>>> {
     const SNIFF_MAX_ZIP_ENTRIES: u64 = 100_000;
+    let bytes = window.bytes;
     let max_total_records = max_audited_cd_records(bytes.len());
     let mut walked_records: u64 = 0;
     let mut seen_dirs: HashMap<(usize, u64), DirState> = HashMap::new();
     let mut scratch: Vec<ZipPart<'_>> = Vec::new();
-    let mut index = EocdScanIndex::new(bytes);
+    let mut index = EocdScanIndex::new(bytes, window.base);
     let mut probe = bytes.len();
     while let Some(hit) = memchr::memrchr(0x06, &bytes[..probe]) {
         probe = hit;
@@ -2225,15 +2353,131 @@ fn first_eocd_zip_parts(bytes: &[u8]) -> Option<Vec<ZipPart<'_>>> {
     None
 }
 
-/// Bounded ZIP format sniffer: inspects only the small package metadata
+/// Bounded ZIP format sniffer: walks the whole input's directory and
+/// classifies it with [`sniff_zip_parts`].
+fn sniff_zip_bounded(bytes: &[u8]) -> Option<Kind> {
+    let parts = first_eocd_zip_parts(ZipWindow::whole(bytes))?;
+    sniff_zip_parts(&parts, |part, cap| read_zip_part_bounded(bytes, part, cap))
+}
+
+/// The most of a file's tail [`sniff_late_zip_container`] materializes: room
+/// for the end-of-directory record (22 bytes plus its 64 KiB comment bound) and
+/// a central directory naming roughly twenty thousand entries at 46 fixed bytes
+/// each. A container whose directory is larger than this is not resolved here:
+/// its answer stays whatever the prefix gave, the conservative ceiling exactly
+/// as before this reader existed.
+const LATE_ZIP_WINDOW_BYTES: usize = 1024 * 1024;
+
+/// Resolve a ZIP container that a bounded prefix cannot: its central directory
+/// (and with it the `mimetype`/OPC metadata that names the format) lies past
+/// the sniff prefix, so the prefix has nothing but the file's extension to
+/// offer, and the extension is exactly what a misleading suffix gets wrong.
+///
+/// Reads only the container's bounded tail window and its small package
+/// metadata parts, through the same directory walk ([`first_eocd_zip_parts`])
+/// and classifier ([`sniff_zip_parts`]) the whole-input sniff uses, so there is
+/// one ZIP resolver and one classification rule in the tree. The `zip` crate's
+/// own directory reader is deliberately not used here either: it materializes
+/// every record with no cap, which is the amplification these bounds exist to
+/// stop. `file`'s cursor is left where it was found: the authoritative read
+/// splices from it.
+///
+/// `None` when nothing needs resolving (an explicit `format=` decides, the
+/// prefix is not a ZIP container, or the prefix already covers the whole
+/// input) and when the container's own directory does not resolve within the
+/// window. A marker found in a non-whole prefix is not sufficient: it may
+/// belong to an embedded archive rather than the outer package.
+///
+/// Both callers are the read's own decisions: the capability probe (so a
+/// refused row is refused before the read) and the provisional ceiling (so a
+/// ZIP-backed no-geometry row keeps its unmetered lane). Content beats a
+/// suffix either way: a `.pdf`-named ODT package is answered, and read, by its
+/// real row.
+pub fn sniff_late_zip_container(
+    file: &mut std::fs::File,
+    len: u64,
+    prefix: &[u8],
+    format: Option<&str>,
+) -> std::io::Result<Option<Kind>> {
+    use std::io::{Seek, SeekFrom};
+    if !zip_prefix_may_be_late(prefix, len, format) {
+        return Ok(None);
+    }
+    let saved = file.stream_position()?;
+    let resolved = read_late_zip_container(file, len);
+    // Restored before the outcome is returned, error or not: the caller's
+    // read continues from this cursor, so a cursor left anywhere else would
+    // splice the document from the wrong offset.
+    file.seek(SeekFrom::Start(saved))?;
+    resolved
+}
+
+/// Whether a ZIP prefix can be only an inner/early view of a larger file.
+/// A complete embedded archive's footer is not authoritative for the outer
+/// package when more bytes follow the prefix. Explicit formats and a prefix
+/// that already covers the whole input need no late-directory lookup.
+#[doc(hidden)]
+pub fn zip_prefix_may_be_late(prefix: &[u8], len: u64, format: Option<&str>) -> bool {
+    format.is_none() && len > prefix.len() as u64 && prefix.starts_with(&ZIP_LOCAL_HEADER_SIG)
+}
+
+/// The resident-byte twin of [`sniff_late_zip_container`]. Only the bounded
+/// tail directory and its capped metadata parts are inspected; the full input
+/// is never scanned by the probe. The part reader uses the whole slice solely
+/// to address local headers named by that directory.
+#[doc(hidden)]
+pub fn sniff_late_zip_bytes(bytes: &[u8], prefix: &[u8], format: Option<&str>) -> Option<Kind> {
+    if !zip_prefix_may_be_late(prefix, bytes.len() as u64, format) {
+        return None;
+    }
+    let window = bytes.len().min(LATE_ZIP_WINDOW_BYTES);
+    let base = bytes.len() - window;
+    let parts = first_eocd_zip_parts(ZipWindow {
+        bytes: &bytes[base..],
+        base: base as u64,
+    })?;
+    sniff_zip_parts(&parts, |part, cap| read_zip_part_bounded(bytes, part, cap))
+}
+
+/// [`sniff_late_zip_container`]'s read: the bounded tail window, its directory
+/// walk, and the metadata parts read back through the file.
+fn read_late_zip_container(file: &mut std::fs::File, len: u64) -> std::io::Result<Option<Kind>> {
+    use std::io::{Seek, SeekFrom};
+    // The cast is lossless: `min` bounds the length by the window constant.
+    let window = len.min(LATE_ZIP_WINDOW_BYTES as u64) as usize;
+    let base = len - window as u64;
+    file.seek(SeekFrom::Start(base))?;
+    let (tail, over) = read_bounded_into(&mut *file, Vec::new(), window)?;
+    if over {
+        // The file grew past the length this read was anchored to, so the
+        // window no longer ends at EOF and the walk's end-of-file rules do not
+        // hold: nothing resolves, and the ceiling keeps its conservative
+        // answer.
+        return Ok(None);
+    }
+    let Some(parts) = first_eocd_zip_parts(ZipWindow { bytes: &tail, base }) else {
+        return Ok(None);
+    };
+    Ok(sniff_zip_parts(&parts, |part, cap| {
+        read_zip_part_from_file(&mut *file, part, cap)
+    }))
+}
+
+/// The classification half of the bounded ZIP sniffer, over one walked
+/// directory: inspects only the small package metadata
 /// entries (`mimetype`, `_rels/.rels`, `[Content_Types].xml`,
 /// `META-INF/manifest.xml`) under tight per-part decompression caps, assembles
 /// a minimal stored-only ZIP from those bounded bytes plus zero-byte
 /// conventional-path presence markers, and delegates classification to
 /// `anydoc::Format::from_bytes`. Guarantees sniffing never inflates large
 /// document payloads or zip bombs into memory while preserving anydoc's full
-/// OPC/ODF/EPUB classification rules.
-fn sniff_zip_bounded(bytes: &[u8]) -> Option<Kind> {
+/// OPC/ODF/EPUB classification rules. `read_part` supplies one part's bytes
+/// under a cap: the in-memory lane slices the input the directory came from,
+/// the late-container lane seeks the file.
+fn sniff_zip_parts(
+    parts: &[ZipPart<'_>],
+    mut read_part: impl FnMut(&ZipPart<'_>, usize) -> BoundedPart,
+) -> Option<Kind> {
     const SNIFF_MIMETYPE_CAP: usize = 4 * 1024;
     const SNIFF_RELS_CAP: usize = 512 * 1024;
     const SNIFF_XML_CAP: usize = 2 * 1024 * 1024;
@@ -2248,12 +2492,11 @@ fn sniff_zip_bounded(bytes: &[u8]) -> Option<Kind> {
         b"META-INF/container.xml",
     ];
 
-    let parts = first_eocd_zip_parts(bytes)?;
     // Match `zip::ZipArchive::index_for_name`'s last-entry-wins HashMap order.
     let find_part = |name: &[u8]| parts.iter().rev().find(|part| part.name == name);
 
     if let Some(mime_part) = find_part(b"mimetype") {
-        match read_zip_part_bounded(bytes, mime_part, SNIFF_MIMETYPE_CAP) {
+        match read_part(mime_part, SNIFF_MIMETYPE_CAP) {
             BoundedPart::Ok(data) => {
                 let mini = build_stored_zip(&[(b"mimetype", data.as_slice())]);
                 return Format::from_bytes(&mini).map(Kind::from_anydoc);
@@ -2271,7 +2514,7 @@ fn sniff_zip_bounded(bytes: &[u8]) -> Option<Kind> {
         (b"META-INF/manifest.xml".as_slice(), SNIFF_XML_CAP),
     ] {
         if let Some(part) = find_part(name) {
-            match read_zip_part_bounded(bytes, part, cap) {
+            match read_part(part, cap) {
                 BoundedPart::Ok(data) => {
                     if name == b"_rels/.rels" {
                         has_rels = true;
@@ -2335,7 +2578,7 @@ fn sniff_zip_bounded(bytes: &[u8]) -> Option<Kind> {
         }
         let remaining = SNIFF_FALLBACK_TOTAL_CAP.saturating_sub(fallback_total);
         let cap = SNIFF_FALLBACK_PART_CAP.min(remaining);
-        if let BoundedPart::Ok(data) = read_zip_part_bounded(bytes, part, cap) {
+        if let BoundedPart::Ok(data) = read_part(part, cap) {
             fallback_total += data.len();
             fallback_count += 1;
             owned_entries.push((name, data));
@@ -2458,6 +2701,11 @@ struct ResolvedEocd {
 /// query work stays O(N log N) even under a dual-signature flood.
 struct EocdScanIndex<'a> {
     bytes: &'a [u8],
+    /// The offset `bytes` sits at in the input (zero for a whole-input walk).
+    /// Declared archive offsets are input-absolute, so the three sites that
+    /// compare one against a buffer position subtract this first; a declared
+    /// offset before `bytes` belongs to a candidate this walk cannot see.
+    base: u64,
     /// Every `PK\x01\x02` offset, ascending: the zip32 fallback's first
     /// central signature at or after a declared offset is one
     /// `partition_point` away instead of a fresh scan.
@@ -2468,15 +2716,18 @@ struct EocdScanIndex<'a> {
 }
 
 impl<'a> EocdScanIndex<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    fn new(bytes: &'a [u8], base: u64) -> Self {
         Self {
             bytes,
+            base,
             central_sigs: None,
             zip64_records: None,
         }
     }
 
-    /// Where the central directory's records actually start. The common
+    /// Where the central directory's records actually start. `stated` is the
+    /// declared offset ALREADY translated into this walk's buffer coordinates
+    /// ([`resolve_zip32`] does that subtraction). The common
     /// case is the declared offset itself, checked directly and without the
     /// table (the direct check is not bounded by `limit`: a declared offset
     /// one byte before the end record still wins here, as it always has). A
@@ -2485,8 +2736,7 @@ impl<'a> EocdScanIndex<'a> {
     /// central-directory signature from the declared offset up to `limit`
     /// that fits wholly before it, and every local offset shifts by the same
     /// delta.
-    fn locate_cd_base(&mut self, cd_offset: u64, limit: usize) -> Option<usize> {
-        let stated = usize::try_from(cd_offset).ok()?;
+    fn locate_cd_base(&mut self, stated: usize, limit: usize) -> Option<usize> {
         let sig_len = ZIP_CENTRAL_SIG.len();
         if self
             .bytes
@@ -2507,7 +2757,8 @@ impl<'a> EocdScanIndex<'a> {
     /// forward-search order: every record whose own size field puts it
     /// `12 + record_size` bytes before `locator` (the reader's
     /// `record_size == locator - record - 12` check), at or after the
-    /// locator's declared record offset.
+    /// locator's declared record offset (`declared_record`, already
+    /// translated into this walk's buffer coordinates).
     ///
     /// The indexing pass applies only the reader's candidate-INDEPENDENT
     /// rejections — a record's size, extent, and the directory-fit
@@ -2523,6 +2774,7 @@ impl<'a> EocdScanIndex<'a> {
         declared_record: usize,
     ) -> impl Iterator<Item = usize> + '_ {
         let bytes = self.bytes;
+        let base = self.base;
         let records = self.zip64_records.get_or_insert_with(|| {
             let mut records: Vec<(usize, usize)> =
                 memchr::memmem::find_iter(bytes, &ZIP64_EOCD_SIG)
@@ -2544,10 +2796,14 @@ impl<'a> EocdScanIndex<'a> {
                         if record.checked_add(56)?.checked_add(tail)? > bytes.len() {
                             return None;
                         }
-                        // The directory has to fit before the record.
+                        // The directory has to fit before the record
+                        // (the record is a buffer position, the declared
+                        // directory offset is input-absolute).
                         let count = le64(bytes, record + 32)?;
                         let cd_offset = le64(bytes, record + 48)?;
-                        if (record as u64) < count.saturating_mul(46).saturating_add(cd_offset) {
+                        if (record as u64).saturating_add(base)
+                            < count.saturating_mul(46).saturating_add(cd_offset)
+                        {
                             return None;
                         }
                         Some((expected_locator as usize, record))
@@ -2622,6 +2878,12 @@ fn resolve_eocd(index: &mut EocdScanIndex<'_>, pos: usize) -> Option<ResolvedEoc
 /// reader computes clamps to zero), and when it does not, the directory
 /// would start on this record's own signature, a magic mismatch the
 /// reader's record parse rejects the whole candidate for.
+///
+/// `cd_offset` is the declared (input-absolute) directory offset: it is
+/// translated into this walk's buffer coordinates before any comparison, and
+/// a directory that starts before the buffer is a candidate this walk cannot
+/// see. `delta` is the same shift in either frame, so the local offsets
+/// [`parse_cd_record`] rebases stay input-absolute.
 fn resolve_zip32(
     index: &mut EocdScanIndex<'_>,
     pos: usize,
@@ -2629,6 +2891,7 @@ fn resolve_zip32(
     total: u64,
     cd_offset: u64,
 ) -> Option<ResolvedEocd> {
+    let stated = usize::try_from(cd_offset.checked_sub(index.base)?).ok()?;
     if total == 0 {
         if on_this_disk == 0 {
             // The reader's empty archive: zero records walk, whatever the
@@ -2639,23 +2902,23 @@ fn resolve_zip32(
                 delta: 0,
             });
         }
-        let base = cd_offset.max(pos as u64);
-        if base == pos as u64 {
+        let base = stated.max(pos);
+        if base == pos {
             return None;
         }
         return Some(ResolvedEocd {
             records: on_this_disk,
-            base,
+            base: base as u64,
             delta: 0,
         });
     }
-    if cd_offset >= pos as u64 {
+    if stated >= pos {
         // the reader's "Invalid CDFH offset in EOCD": the directory cannot
         // start at or after the end record on this path
         return None;
     }
-    let base = index.locate_cd_base(cd_offset, pos)?;
-    let delta = base as u64 - cd_offset;
+    let base = index.locate_cd_base(stated, pos)?;
+    let delta = base as u64 - stated as u64;
     Some(ResolvedEocd {
         records: on_this_disk.max(total),
         base: base as u64,
@@ -2708,6 +2971,11 @@ fn read_zip64_locator(bytes: &[u8], eocd_pos: usize) -> Option<(u32, u64, u32)> 
 /// candidate-dependent — the locator's disk, and the two disk fields that
 /// reject the whole candidate — and is evaluated here, in the reader's
 /// order.
+///
+/// Both declared offsets this branch reads (the locator's record offset and
+/// the record's directory offset) are input-absolute: each is translated into
+/// this walk's buffer coordinates before it meets a buffer position, and one
+/// that points before the buffer is a candidate this walk cannot see.
 fn resolve_zip64(
     index: &mut EocdScanIndex<'_>,
     eocd_pos: usize,
@@ -2715,15 +2983,16 @@ fn resolve_zip64(
 ) -> Option<ResolvedEocd> {
     let bytes = index.bytes;
     let locator = eocd_pos.checked_sub(20)?;
+    let declared_start = usize::try_from(declared_record.checked_sub(index.base)?).ok()?;
     // The reader's two locator-level candidate rejections.
-    if declared_record >= locator as u64 || disks > 1 {
+    if declared_start >= locator || disks > 1 {
         return None;
     }
-    let declared_start = usize::try_from(declared_record).ok()?;
+    let window_base = index.base;
     for record in index.zip64_bucket(locator, declared_start) {
         // The bucket holds only records at or after the declared offset, so
         // the rebase cannot run backwards.
-        let delta = record as u64 - declared_record;
+        let delta = record as u64 - declared_start as u64;
         // try_read_eocd64's locator-dependent checks first; a failed check
         // rejects this POSITION (the search continues), not the candidate.
         let disk = le32(bytes, record + 16)?;
@@ -2739,7 +3008,7 @@ fn resolve_zip64(
         if disk != disk_with || on_this_disk > count {
             return None;
         }
-        let base = cd_offset.checked_add(delta)?;
+        let base = cd_offset.checked_sub(window_base)?.checked_add(delta)?;
         return Some(ResolvedEocd {
             records: count,
             base,
@@ -2925,6 +3194,20 @@ fn zip64_extra(extra: &[u8], uncompressed: u64, compressed: u64, header_start: u
     }
 }
 
+/// Where a part's compressed bytes begin, relative to its local header: the 30
+/// fixed header bytes plus that header's own name and extra-field lengths,
+/// which can differ from the central record's and are therefore read from the
+/// header itself. `None` when the fixed fields do not read or the bytes there
+/// are not a local file header.
+fn local_header_data_offset(fixed: &[u8]) -> Option<usize> {
+    if !fixed.starts_with(&ZIP_LOCAL_HEADER_SIG) {
+        return None;
+    }
+    let name_len = le16(fixed, 26)? as usize;
+    let extra_len = le16(fixed, 28)? as usize;
+    30usize.checked_add(name_len)?.checked_add(extra_len)
+}
+
 /// Locate a ZIP part's compressed byte span through its local file header.
 fn part_compressed_span<'a>(
     bytes: &'a [u8],
@@ -2944,16 +3227,8 @@ fn part_compressed_span<'a>(
         ))
     })?;
     let data_start = (|| {
-        let fixed_end = header.checked_add(30)?;
-        if !bytes
-            .get(header..fixed_end)?
-            .starts_with(&ZIP_LOCAL_HEADER_SIG)
-        {
-            return None;
-        }
-        let name_len = le16(bytes, header + 26)? as usize;
-        let extra_len = le16(bytes, header + 28)? as usize;
-        fixed_end.checked_add(name_len)?.checked_add(extra_len)
+        let fixed = bytes.get(header..header.checked_add(30)?)?;
+        header.checked_add(local_header_data_offset(fixed)?)
     })()
     .ok_or_else(|| {
         Convert(format!(
@@ -3043,27 +3318,87 @@ fn read_zip_part_bounded(bytes: &[u8], part: &ZipPart<'_>, cap: usize) -> Bounde
                 BoundedPart::Ok(span.to_vec())
             }
         }
-        8 => {
-            use std::io::Read as _;
-            let decoder = flate2::read::DeflateDecoder::new(span);
-            let mut capped = decoder.take((cap as u64).saturating_add(1));
+        8 => inflate_bounded(flate2::read::DeflateDecoder::new(span), cap),
+        _ => BoundedPart::Unreadable,
+    }
+}
+
+/// [`read_zip_part_bounded`]'s file twin: read one stored or deflated part
+/// through its LOCAL header (whose name/extra lengths can differ from the
+/// central record's, exactly as [`part_compressed_span`] reads them) by seeking
+/// the file the directory came from, into memory up to `cap` bytes and never
+/// trusting a declared size. Every unreadable header, encrypted part, or
+/// unsupported method is `Unreadable`, the sniff's "this part cannot help"
+/// answer.
+fn read_zip_part_from_file(
+    file: &mut std::fs::File,
+    part: &ZipPart<'_>,
+    cap: usize,
+) -> BoundedPart {
+    use std::io::{Read as _, Seek, SeekFrom};
+    if part.encrypted {
+        return BoundedPart::Unreadable;
+    }
+    if file.seek(SeekFrom::Start(part.header_start)).is_err() {
+        return BoundedPart::Unreadable;
+    }
+    let mut fixed = [0u8; 30];
+    if file.read_exact(&mut fixed).is_err() {
+        return BoundedPart::Unreadable;
+    }
+    let Some(offset) = local_header_data_offset(&fixed) else {
+        return BoundedPart::Unreadable;
+    };
+    let Some(data_start) = part.header_start.checked_add(offset as u64) else {
+        return BoundedPart::Unreadable;
+    };
+    if file.seek(SeekFrom::Start(data_start)).is_err() {
+        return BoundedPart::Unreadable;
+    }
+    match part.method {
+        0 => {
+            // Stored: the inflated bytes are the compressed span, read
+            // through the +1 sentinel that tells an over-cap part apart
+            // from one that merely fills the cap exactly.
+            let span = part.compressed_size.min(cap as u64 + 1);
             let mut out = Vec::new();
-            let mut scratch = [0u8; 8 * 1024];
-            loop {
-                match capped.read(&mut scratch) {
-                    Ok(0) => return BoundedPart::Ok(out),
-                    Ok(n) => {
-                        if out.len().saturating_add(n) > cap {
-                            return BoundedPart::ExceedsCap;
-                        }
-                        out.extend_from_slice(&scratch[..n]);
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => return BoundedPart::Unreadable,
-                }
+            if file.by_ref().take(span).read_to_end(&mut out).is_err() {
+                return BoundedPart::Unreadable;
+            }
+            if out.len() > cap {
+                BoundedPart::ExceedsCap
+            } else {
+                BoundedPart::Ok(out)
             }
         }
+        8 => inflate_bounded(
+            flate2::read::DeflateDecoder::new(file.by_ref().take(part.compressed_size)),
+            cap,
+        ),
         _ => BoundedPart::Unreadable,
+    }
+}
+
+/// Inflate a deflated ZIP part into memory up to `cap` bytes, stopping at
+/// `cap + 1` without trusting declared sizes. `compressed` is the part's
+/// compressed stream: a sliced span in memory, a bounded file read otherwise.
+fn inflate_bounded<R: std::io::Read>(compressed: R, cap: usize) -> BoundedPart {
+    use std::io::Read as _;
+    let mut capped = compressed.take((cap as u64).saturating_add(1));
+    let mut out = Vec::new();
+    let mut scratch = [0u8; 8 * 1024];
+    loop {
+        match capped.read(&mut scratch) {
+            Ok(0) => return BoundedPart::Ok(out),
+            Ok(n) => {
+                if out.len().saturating_add(n) > cap {
+                    return BoundedPart::ExceedsCap;
+                }
+                out.extend_from_slice(&scratch[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return BoundedPart::Unreadable,
+        }
     }
 }
 
@@ -4309,20 +4644,40 @@ fn structure_engine(
 ///   container: an OLE workbook says `xls`). The binding raises it after the
 ///   capability probe and before the authoritative read: a
 ///   positive content-resolve to a refused kind stops at the 64 KiB
-///   prefix and refuses, never reading the 32 MiB default first.
-/// - `Ok(None)`: the probe could not resolve the format. The core's
-///   authoritative `resolve` — on the real bytes, post-read — stays the
-///   only truth; whatever refusal fires there fires then.
+///   prefix (or at the container's own directory) and refuses, never
+///   reading the 32 MiB default first.
+/// - `Ok(None)`: the probe could not resolve the format, or has only an
+///   extension answer for a ZIP whose directory lies beyond the prefix and
+///   could not be read either. The core's authoritative `resolve` — on the
+///   real bytes, post-read — stays the only truth; whatever refusal fires
+///   there fires then.
 /// - `Ok(Some(kind))`: resolved, and the row serves this backend.
+///
 pub fn probe_structure_capability(
     bytes: &[u8],
     name_hint: Option<&str>,
     format: Option<&str>,
     backend: Backend,
 ) -> Result<Option<Kind>, DocumentError> {
-    match resolve(bytes, name_hint, format) {
-        Err(_) => Ok(None),
-        Ok(kind) => structure_engine(kind, backend, bytes).map(|_| Some(kind)),
+    probe_structure_capability_with_container(bytes, name_hint, format, backend, None)
+}
+
+/// Container-aware twin of [`probe_structure_capability`] for the payload's
+/// retained-file probe. `container` is the kind a ZIP container's own
+/// directory named when that directory lay past the prefix
+/// ([`sniff_late_zip_container`]), the same authority
+/// [`probe_geometry_capability_with_container`] consults.
+#[doc(hidden)]
+pub fn probe_structure_capability_with_container(
+    bytes: &[u8],
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    container: Option<Kind>,
+) -> Result<Option<Kind>, DocumentError> {
+    match probe_resolved_kind(bytes, name_hint, format, container) {
+        Some(kind) => structure_engine(kind, backend, bytes).map(|_| Some(kind)),
+        None => Ok(None),
     }
 }
 
@@ -12452,9 +12807,17 @@ mod tests {
                 .contains("cannot serve the declared page-box geometry"),
             "{err:?}"
         );
-        let err = probe_geometry_capability(b"PK\x03\x04", Some("a.docx"), None, Backend::Anydoc)
-            .unwrap_err();
+        let docx = write_docx_bytes();
+        let err =
+            probe_geometry_capability(&docx, Some("a.docx"), None, Backend::Anydoc).unwrap_err();
         assert!(err.to_string().contains("for docx"), "{err:?}");
+        // An extension-only ZIP prefix is not yet a resolved DOCX: its
+        // directory may be beyond the probe and change the answer.
+        assert_eq!(
+            probe_geometry_capability(b"PK\x03\x04", Some("a.docx"), None, Backend::Anydoc)
+                .unwrap(),
+            None
+        );
         // resolved to the no-geometry row under anydoc: no refusal
         assert_eq!(
             probe_geometry_capability(
@@ -13687,7 +14050,7 @@ mod tests {
                 POLLUTED_HTML.as_bytes(),
                 Some("p.html"),
                 None,
-                Backend::Auto
+                Backend::Auto,
             )
             .unwrap(),
             Some(Kind::Html)
@@ -16299,7 +16662,7 @@ mod tests {
     /// them resolved.
     fn assert_indexed_matches_reference(label: &str, bytes: &[u8]) -> (usize, usize) {
         let candidates = eocd_candidates(bytes);
-        let mut index = EocdScanIndex::new(bytes);
+        let mut index = EocdScanIndex::new(bytes, 0);
         let mut resolved = 0;
         for &pos in &candidates {
             let indexed =
@@ -16635,17 +16998,88 @@ mod tests {
             (401, 201)
         );
         assert_eq!(audited_parts(&flood), audited_parts(&clean));
-        let sniffed: Vec<Vec<u8>> = first_eocd_zip_parts(&flood)
+        let sniffed: Vec<Vec<u8>> = first_eocd_zip_parts(ZipWindow::whole(&flood))
             .expect("flood must still sniff a directory")
             .into_iter()
             .map(|part| part.name.to_vec())
             .collect();
-        let clean_sniffed: Vec<Vec<u8>> = first_eocd_zip_parts(&clean)
+        let clean_sniffed: Vec<Vec<u8>> = first_eocd_zip_parts(ZipWindow::whole(&clean))
             .expect("clean archive must sniff a directory")
             .into_iter()
             .map(|part| part.name.to_vec())
             .collect();
         assert_eq!(sniffed, clean_sniffed);
+    }
+
+    #[test]
+    fn a_tail_window_walks_the_same_directory_a_whole_input_walk_does() {
+        use std::io::{Seek as _, SeekFrom};
+
+        // The late-container resolver reads only a file's tail window, so
+        // every declared offset in the footer is input-absolute while the walk
+        // sees window coordinates. Both footers must resolve to the same parts
+        // the whole-input walk finds: the directory (and the metadata that
+        // names the format) can lie far past a 64 KiB sniff prefix.
+        let padding = vec![b'p'; LATE_ZIP_WINDOW_BYTES + 512 * 1024];
+        let parts: [(&str, &[u8]); 2] =
+            [("mimetype", b"application/epub+zip"), ("big.bin", &padding)];
+        let deflated = zip_container(&[
+            ("mimetype", 8, b"application/epub+zip", None),
+            ("big.bin", 0, &padding, None),
+        ]);
+        for (label, archive) in [
+            ("zip32", zip_of(&parts)),
+            ("zip64", zip64_of(&parts)),
+            ("zip32-deflated", deflated),
+        ] {
+            let names = |window: ZipWindow<'_>| -> Vec<Vec<u8>> {
+                first_eocd_zip_parts(window)
+                    .unwrap_or_else(|| panic!("{label}: no directory resolved"))
+                    .into_iter()
+                    .map(|part| part.name.to_vec())
+                    .collect()
+            };
+            let whole = names(ZipWindow::whole(&archive));
+            assert_eq!(whole.len(), parts.len(), "{label}: {whole:?}");
+            let base = archive.len() - 4096;
+            let windowed = names(ZipWindow {
+                bytes: &archive[base..],
+                base: base as u64,
+            });
+            assert_eq!(windowed, whole, "{label}: window walk drifted");
+            assert_eq!(sniff(&archive), Some("epub"), "{label}");
+
+            let prefix = &archive[..SNIFF_PREFIX_BYTES];
+            assert_eq!(
+                sniff_late_zip_bytes(&archive, prefix, None),
+                Some(Kind::Epub),
+                "{label}: resident late resolution did not classify the outer package"
+            );
+
+            let path = std::env::temp_dir().join(format!(
+                "tors-late-container-{label}-{}",
+                std::process::id()
+            ));
+            std::fs::write(&path, &archive).expect("write late-container fixture");
+            let mut file = std::fs::File::open(&path).expect("open late-container fixture");
+            let len = file.metadata().expect("stat late-container fixture").len();
+            file.seek(SeekFrom::Start(SNIFF_PREFIX_BYTES as u64))
+                .expect("position late-container fixture after its prefix");
+            let resolved = sniff_late_zip_container(&mut file, len, prefix, None)
+                .expect("read late-container fixture");
+            let cursor = file.stream_position().expect("read restored cursor");
+            drop(file);
+            std::fs::remove_file(&path).expect("remove late-container fixture");
+            assert_eq!(
+                resolved,
+                Some(Kind::Epub),
+                "{label}: file late resolution did not classify the outer package"
+            );
+            assert_eq!(
+                cursor, SNIFF_PREFIX_BYTES as u64,
+                "{label}: cursor was not restored"
+            );
+        }
     }
 
     #[test]

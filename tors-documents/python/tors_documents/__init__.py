@@ -964,8 +964,13 @@ def document_structure(
     attachments). Entries carry container anchors, never boxes. ``backend=``
     is ``"auto"``/``"oxide"`` (identical on the served office rows); every
     refused format (pdf, doc/xls/ppt, pptx, rtf/odt/ods/odp/epub/csv) refuses
-    on every backend with a format-level ``ValueError`` fired before any read (``pdf``'s answer is
-    already ``page_layout``/``page_tables``), the served office rows refuse
+    on every backend with a format-level ``ValueError`` fired before the
+    authoritative whole-document read (``pdf``'s answer is already
+    ``page_layout``/``page_tables``); a ZIP whose outer directory lies past
+    the prefix resolves that bounded tail directory first, so its refusal
+    precedes the read too, and only one that does not resolve there defers the
+    refusal to the full read.
+    The served office rows refuse
     ``"anydoc"`` as a capability, html's and msg's forced backends are
     conversion's own ``UnsupportedBackend`` pair, and an OLE container under the Excel
     kind refuses with the legacy-xls-or-encrypted-xlsx union message.

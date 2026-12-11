@@ -2030,6 +2030,54 @@ class TestStructureReadSpine:
         texts = [node.text for node in from_path.payload.nodes if node.text]
         assert sum(text.count(self._SEAM_MARKER.decode()) for text in texts) == 1
 
+    def test_a_late_zip_directory_uses_content_for_structure_decisions(
+        self, tmp_path: Path
+    ) -> None:
+        """Content resolution, not a misleading extension, owns the decision.
+
+        A stored workbook whose central directory lies past the 64 KiB probe
+        prefix is still XLSX: the probe resolves the container from the file's
+        own tail directory, so the XLSX-only option check and the format-level
+        refusal both key on the container rather than on the suffix.
+        """
+        import zipfile
+
+        source = generate_xlsx_shared_text("é" * 100, 1)
+        for suffix, cap in (("html", 10), ("pdf", None)):
+            path = tmp_path / f"workbook.{suffix}"
+            with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as archive:
+                with zipfile.ZipFile(io.BytesIO(source)) as original:
+                    for item in original.infolist():
+                        archive.writestr(item, original.read(item.filename))
+                archive.writestr("padding.bin", b"x" * (128 * 1024))
+
+            expected = document_structure(data=path.read_bytes(), max_cell_chars=cap)
+            assert expected.format == "xlsx"
+            assert expected.payload.sheets[0].cells[0].value == "é" * (cap or 100)
+            assert document_structure(str(path), max_cell_chars=cap) == expected
+
+    def test_an_embedded_archive_does_not_name_the_outer_container(
+        self, tmp_path: Path
+    ) -> None:
+        """An inner ZIP footer must not outrank the outer document's directory."""
+        import zipfile
+
+        path = tmp_path / "outer.pdf"
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as outer:
+            outer.writestr("embedded.odt", ENGINES_CORPUS["odt_rich"])
+            with zipfile.ZipFile(io.BytesIO(generate_docx_structure())) as source:
+                for item in source.infolist():
+                    outer.writestr(item, source.read(item.filename))
+            outer.writestr("padding.bin", b"x" * (128 * 1024))
+
+        raw = path.read_bytes()
+        expected = document_structure(data=raw, format="docx")
+        assert expected.format == "docx"
+        assert document_structure(data=raw) == expected
+        assert document_structure(str(path)) == expected
+        with pytest.raises(ValueError, match="max_bytes must be positive"):
+            document_structure(str(path), max_bytes=0)
+
     def test_a_budget_at_the_sniff_prefix_passes_and_one_byte_under_refuses(
         self, tmp_path: Path
     ) -> None:

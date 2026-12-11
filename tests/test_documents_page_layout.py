@@ -589,6 +589,33 @@ class TestPageGeometry:
         # file answers under the default budget
         assert len(page_geometry(str(pdf_path))) == 1
 
+    def test_a_late_zip_container_overrides_a_misleading_anydoc_suffix(
+        self, tmp_path: Path
+    ) -> None:
+        """A ZIP directory beyond the probe prefix can still displace the suffix.
+
+        ODT is a no-geometry row, so an anydoc call must answer it rather than
+        refusing the PDF row merely because the misleading filename ends in
+        `.pdf`.
+        """
+        import io
+        import zipfile
+
+        path = tmp_path / "document.pdf"
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as archive:
+            with zipfile.ZipFile(io.BytesIO(ENGINES_CORPUS["odt_rich"])) as original:
+                for item in original.infolist():
+                    archive.writestr(item, original.read(item.filename))
+            archive.writestr("padding.bin", b"x" * (128 * 1024))
+
+        assert page_geometry(str(path), backend="anydoc") == [None]
+        layout = page_layout(str(path), backend="anydoc")
+        assert len(layout) == 1
+        assert layout[0].format == "odt"
+        assert layout[0].geometry is None
+        with pytest.raises(ValueError, match="max_bytes must be positive"):
+            page_geometry(str(path), backend="anydoc", max_bytes=0)
+
     def test_the_anydoc_handle_feeds_the_geometry_read_once(
         self, tmp_path: Path
     ) -> None:
