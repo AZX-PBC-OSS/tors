@@ -1005,6 +1005,23 @@ class TestCompiledKeyMatcherExamples:
             tors.CompiledKeyMatcher(["a"], case_insensitive=False, case_fold="unicode")
 
 
+class TestCompiledPatternsExamples:
+    """docs/api.md's ``tors.CompiledPatterns`` membership and overlap
+    examples, pinned literal by literal."""
+
+    def test_membership_overlap_and_replace_examples(self) -> None:
+        compiled = tors.CompiledPatterns(["cat", "catalogue"])
+        assert compiled.contains("no animals here") is False
+        assert (
+            compiled.replace_many("the cat sat", {"cat": "dog", "catalogue": "library"})
+            == "the dog sat"
+        )
+
+        overlapping = tors.CompiledPatterns(["aa", "aba"])
+        assert overlapping.find("aaba") == [(0, 2, 0)]
+        assert overlapping.find_overlapping("aaba") == [(0, 2, 0), (1, 4, 1)]
+
+
 class TestRedactorBuilderExamples:
     """docs/api.md's Rule/Seg/Replace section, pinned literal by literal."""
 

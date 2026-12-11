@@ -360,25 +360,50 @@ def test_redactor_match_mode_literal_covers_the_runtime_closed_set() -> None:
 
 
 def test_key_case_fold_literal_covers_the_runtime_closed_set() -> None:
-    """Every advertised `KeyCaseFold` spelling is accepted by
-    `CompiledKeyMatcher`, and the matcher's refusal names exactly the
-    advertised set: the alias, the stub, and the Rust parser share one closed
-    set, so a spelling added on one side alone fails here."""
+    """Every advertised `KeyCaseFold` spelling is accepted by both
+    `CompiledKeyMatcher` and `CompiledPatterns(case_insensitive=True, ...)`,
+    and each entry point's refusal names exactly the advertised set: the
+    alias, the stub, and the Rust parsers share one closed set, so a spelling
+    added on one side alone fails here."""
     from typing import get_args
 
     published = set(get_args(tors.KeyCaseFold))
     assert published == {"ascii", "unicode"}
     for spelling in published:
         assert tors.CompiledKeyMatcher(["api"], case_fold=spelling).is_sensitive("API") is True
-    with pytest.raises(ValueError, match="must be one of") as exc_info:
-        tors.CompiledKeyMatcher(["api"], case_fold="__invalid__")  # type: ignore[arg-type]
-    assert getattr(exc_info.value, "kind", None) == "refused"
-    reported = _advertised_one_of(str(exc_info.value))
-    assert reported == published, (
-        f"CompiledKeyMatcher reports {sorted(reported)} while KeyCaseFold "
-        f"advertises {sorted(published)}: keep the alias and the Rust parser "
-        "in lockstep"
+        assert (
+            tors.CompiledPatterns(["api"], case_insensitive=True, case_fold=spelling).contains(
+                "API"
+            )
+            is True
+        )
+
+    refusals = (
+        (
+            "CompiledKeyMatcher",
+            "refused",
+            lambda: tors.CompiledKeyMatcher(["api"], case_fold="__invalid__"),  # type: ignore[arg-type]
+        ),
+        (
+            "CompiledPatterns",
+            None,
+            lambda: tors.CompiledPatterns(
+                ["api"],
+                case_insensitive=True,
+                case_fold="__invalid__",  # type: ignore[arg-type]
+            ),
+        ),
     )
+    for name, expected_kind, build in refusals:
+        with pytest.raises(ValueError, match="must be one of") as exc_info:
+            build()
+        assert getattr(exc_info.value, "kind", None) == expected_kind
+        reported = _advertised_one_of(str(exc_info.value))
+        assert reported == published, (
+            f"{name} reports {sorted(reported)} while KeyCaseFold "
+            f"advertises {sorted(published)}: keep the alias and the Rust parser "
+            "in lockstep"
+        )
 
 
 def test_fold_mode_literal_covers_the_runtime_closed_set() -> None:

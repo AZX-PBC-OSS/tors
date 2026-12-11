@@ -584,6 +584,65 @@ def case_fold_spelling(value: tors.KeyCaseFold) -> str:
 
 assert case_fold_spelling(case_fold_mode) == "unicode"
 
+# CompiledPatterns carries the same closed `case_fold` alias and derives its
+# repr from the configured options; the original list length survives the
+# canonical dedup.
+compiled_ascii: tors.CompiledPatterns = tors.CompiledPatterns(
+    ["Cat", "catalogue"], case_insensitive=True
+)
+assert compiled_ascii.find("the CATALOGUE") == [(4, 13, 1)]
+assert compiled_ascii.count("Cat catalogue") == 2
+assert len(compiled_ascii) == 2
+assert repr(compiled_ascii) == "CompiledPatterns(2 patterns, case_insensitive=True)"
+compiled_unicode: tors.CompiledPatterns = tors.CompiledPatterns(
+    ["Straße"], case_insensitive=True, case_fold=case_fold_mode
+)
+assert compiled_unicode.find("STRASSE STRAẞE straße") == [(8, 14, 0), (15, 21, 0)]
+assert repr(compiled_unicode) == (
+    "CompiledPatterns(1 patterns, case_insensitive=True, case_fold='unicode')"
+)
+assert repr(tors.CompiledPatterns(["a"])) == "CompiledPatterns(1 patterns)"
+
+# `word_boundaries=True` narrows matching to whole words; the repr flag comes
+# last in the fixed order, and the option composes with the fold modes.
+compiled_words: tors.CompiledPatterns = tors.CompiledPatterns(
+    ["budget", "budget workshop"], word_boundaries=True
+)
+assert compiled_words.find("budget workshopper") == [(0, 6, 0)]
+assert compiled_words.count("budget workshopper") == 1
+assert list(compiled_words.find_iter("a budget workshop")) == [(2, 17, 1)]
+assert compiled_words.replace_many(
+    "budget workshopper", {"budget": "B", "budget workshop": "BW"}
+) == "B workshopper"
+assert compiled_words.replace_many_masked(
+    "budget workshopper", {"budget": "B", "budget workshop": "BW"}
+) == "B***** workshopper"
+assert repr(compiled_words) == "CompiledPatterns(2 patterns, word_boundaries=True)"
+assert repr(
+    tors.CompiledPatterns(["a"], case_insensitive=True, word_boundaries=True)
+) == "CompiledPatterns(1 patterns, case_insensitive=True, word_boundaries=True)"
+assert repr(
+    tors.CompiledPatterns(["a"], case_insensitive=True, case_fold="unicode", word_boundaries=True)
+) == (
+    "CompiledPatterns(1 patterns, case_insensitive=True, case_fold='unicode', "
+    "word_boundaries=True)"
+)
+
+# `contains` is the membership question over the same scan, and
+# `find_overlapping` reports every occurrence (overlaps included) ascending by
+# `(start, end, pattern_index)` — the leftmost-longest `find` reports only the
+# non-overlapping subset.
+overlapping_patterns: tors.CompiledPatterns = tors.CompiledPatterns(["aa", "aba"])
+assert overlapping_patterns.contains("aaba")
+assert not overlapping_patterns.contains("nothing here")
+overlapping_matches: list[tuple[int, int, int]] = overlapping_patterns.find_overlapping(
+    "aaba"
+)
+assert overlapping_matches == [(0, 2, 0), (1, 4, 1)]
+assert overlapping_patterns.find("aaba") == [(0, 2, 0)]
+assert compiled_words.contains("a budget workshop")
+assert compiled_words.find_overlapping("budget workshopper") == [(0, 6, 0)]
+
 # The implementation module itself, not only the package stub, accepts the
 # builder contract's Sequence parameters.
 direct_rule = DirectRule.prefix("direct", ("sk-",), allow_prefixes=("safe",))
@@ -760,6 +819,7 @@ if TYPE_CHECKING:
 
     tors.CompiledKeyMatcher(["api"], match_mode="invalid")  # pyright: ignore[reportArgumentType]
     tors.CompiledKeyMatcher(["api"], case_fold="invalid")  # pyright: ignore[reportArgumentType]
+    tors.CompiledPatterns(["api"], case_fold="invalid")  # pyright: ignore[reportArgumentType]
     tors.Rule.kv("k", ["api"], key_match="invalid")  # pyright: ignore[reportArgumentType]
     DirectRule.kv("k", ["api"], key_match="invalid")  # pyright: ignore[reportArgumentType]
 

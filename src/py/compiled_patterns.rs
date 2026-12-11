@@ -24,10 +24,17 @@
 //! tests/test_compiled_patterns.py re-running the free functions' own
 //! batteries through a compiled fixture.
 //!
+//! Two of the compiled scans have no free-function twin: `contains` (the
+//! membership question, which stops at the first match instead of collecting
+//! them) and `find_overlapping` (every occurrence, the overlapping ones
+//! included, over a `MatchKind::Standard` automaton built on first use and
+//! reused after). Their contract and their oracles are in
+//! `search_impl`'s module docs and in the owning test module.
+//!
 //! The `CompiledLemmaDict` discipline, carried over whole: the compiled
-//! object is immutable once built (every field is only ever read), so
-//! sharing one across many calls and threads is sound with no
-//! synchronization beyond the `Arc` refcount itself; and it is scoped
+//! object is logically immutable once built (the only interior state is the
+//! lazy overlapping automaton's thread-safe `OnceLock`), so sharing one
+//! across many calls and threads is sound; and it is scoped
 //! narrowly and explicitly opt-in, no silent identity-keyed cache inside
 //! the pyo3 layer, because a caller mutating a list in place between
 //! calls (same `id()`, different content) would then silently search a
@@ -42,25 +49,46 @@
 //! automaton cannot match could never be honored (the free function
 //! would have built it in), and a pattern with no value could never be
 //! spliced, so both directions are refused with a `ValueError` naming
-//! them; the exact set makes `cp.replace_many(text, m) ==
-//! tors.replace_many(text, m)` an unconditional theorem. The empty
+//! them; in the default case-sensitive mode the exact set makes
+//! `cp.replace_many(text, m) == tors.replace_many(text, m)` hold by
+//! construction. The empty
 //! compiled list accepts only the empty dict (and then answers the input
-//! itself, the identity lane).
+//! itself, the identity lane). Under a case-insensitive mode keys are
+//! compared through their canonical form, so two spellings of one
+//! pattern are one key; supplying both spellings is refused rather than
+//! choosing between them by dict order.
 
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
 use pyo3::{Py, PyAny};
 
 use crate::EagerIter;
 use crate::py::_borrow::{
-    EmptyPolicy, borrow_dict_pairs, borrow_str_list, borrow_str_surrogate_safe,
+    EmptyPolicy, borrow_dict_pairs, borrow_str_list, borrow_str_surrogate_safe, quoted_names,
 };
 use crate::py::eager_iter_class;
 use crate::search_impl;
+
+/// The Python `case_fold` closed set, the spelling the constructor's refusal
+/// renders through [`quoted_names`] and the stub's `KeyCaseFold` alias
+/// advertises.
+const CASE_FOLD_NAMES: [&str; 2] = ["ascii", "unicode"];
+
+/// `OverlapError`'s Python face: the overlapping automaton's build limit is a
+/// `ValueError` (the free spellings' build-failure mapping), a refused
+/// match-vector reservation a catchable `MemoryError` (the crate's
+/// fallible-reservation convention, never an abort).
+fn overlap_into_pyerr(err: search_impl::OverlapError) -> PyErr {
+    let message = err.to_string();
+    match err {
+        search_impl::OverlapError::Build(_) => PyValueError::new_err(message),
+        search_impl::OverlapError::ReservationRefused => PyMemoryError::new_err(message),
+    }
+}
 
 eager_iter_class! {
     /// `CompiledPatterns.find_iter(text)`: the streaming spelling of the
@@ -73,10 +101,10 @@ eager_iter_class! {
     CompiledFindIter, (usize, usize, usize)
 }
 
-/// A pattern list compiled once. Immutable after construction (the
-/// automaton and the remaps are only ever read, never mutated through
-/// this handle), so sharing one `Arc` across many calls and threads is
-/// sound with no synchronization beyond the refcount itself.
+/// A pattern list compiled once. Logically immutable after construction:
+/// only the lazy overlapping automaton is initialized through its
+/// thread-safe `OnceLock`; the eager automaton and remaps are read-only.
+/// Sharing one `Arc` across many calls and threads is therefore sound.
 #[pyclass(name = "CompiledPatterns", frozen)]
 pub struct CompiledPatterns {
     /// The compiled core: the automaton, the owned pattern strings, the
@@ -88,24 +116,64 @@ pub struct CompiledPatterns {
 
 #[pymethods]
 impl CompiledPatterns {
-    /// `tors.CompiledPatterns(patterns)`: compiles `patterns` (exactly a
-    /// `list` of `str`, the `find_patterns` argument contract: a tuple or
-    /// a non-`str` entry raises `TypeError`, an empty pattern string
-    /// raises `ValueError("empty pattern")`, lone surrogates raise
-    /// `UnicodeEncodeError` at the str-in boundary) once: the automaton
-    /// build, the remaps, and the owned pattern copies, under one
-    /// `py.detach`. An empty list is legal and compiles to a
-    /// zero-pattern fixture whose scans find nothing (the free
-    /// spellings' own empty-list answer). A build failure on engine
-    /// limits maps to a `ValueError` carrying the engine's message, the
-    /// free functions' own mapping.
+    /// `tors.CompiledPatterns(patterns, *, case_insensitive=False,
+    /// case_fold="ascii", word_boundaries=False)`: compiles `patterns` (exactly
+    /// a `list` of `str`, the `find_patterns` argument contract: a tuple or a
+    /// non-`str` entry raises `TypeError`, an empty pattern string raises
+    /// `ValueError("empty pattern")`, lone surrogates raise
+    /// `UnicodeEncodeError` at the str-in boundary) once: the canonical
+    /// deduplication, the automaton build, and the owned pattern copies,
+    /// under one `py.detach`.
+    ///
+    /// `case_insensitive` and `case_fold` select the comparison mode: the
+    /// historical case-sensitive matching by default, ASCII-only folding, or
+    /// Unicode simple case folding. `case_fold="unicode"` without
+    /// `case_insensitive=True` is refused (the Rust side cannot represent the
+    /// state); the message mirrors `CompiledKeyMatcher`'s, without redaction's
+    /// `.kind` attribute.
+    ///
+    /// `word_boundaries=True` matches only whole words — `(?<!\w)LITERAL(?!\w)`
+    /// on the raw text, so `"C++"` matches in `"use C++ here"` but not in
+    /// `"C++17"`. It composes with either folding mode.
+    ///
+    /// An empty list is legal and compiles to a zero-pattern fixture whose
+    /// scans find nothing (the free spellings' own empty-list answer). A build
+    /// failure on engine limits maps to a `ValueError` carrying the engine's
+    /// message, the free functions' own mapping.
     #[new]
-    fn new(py: Python<'_>, patterns: &Bound<'_, PyList>) -> PyResult<Self> {
+    #[pyo3(signature = (patterns, *, case_insensitive = false, case_fold = "ascii", word_boundaries = false))]
+    fn new(
+        py: Python<'_>,
+        patterns: &Bound<'_, PyList>,
+        case_insensitive: bool,
+        case_fold: &str,
+        word_boundaries: bool,
+    ) -> PyResult<Self> {
+        let case_matching = match (case_insensitive, case_fold) {
+            (false, "unicode") => {
+                return Err(PyValueError::new_err(
+                    "case_fold=\"unicode\" requires case_insensitive=true",
+                ));
+            }
+            (false, "ascii") => search_impl::PatternCaseMatching::Sensitive,
+            (true, "ascii") => search_impl::PatternCaseMatching::AsciiInsensitive,
+            (true, "unicode") => search_impl::PatternCaseMatching::UnicodeInsensitive,
+            (_, other) => {
+                return Err(PyValueError::new_err(format!(
+                    "case_fold must be one of ({}), not {other:?}",
+                    quoted_names(&CASE_FOLD_NAMES)
+                )));
+            }
+        };
         // The shared pattern-list walk (`_borrow.rs`'s soundness story:
         // handles alive across the detach by construction), patterns
         // refused empty, then one detached build.
+        let options = search_impl::CompiledPatternsOptions {
+            case_matching,
+            word_boundaries,
+        };
         let core = borrow_str_list(patterns, EmptyPolicy::Refuse, |borrowed| {
-            py.detach(|| search_impl::CompiledPatterns::build(borrowed))
+            py.detach(|| search_impl::CompiledPatterns::build_with_options(borrowed, options))
                 .map_err(|err| PyValueError::new_err(err.to_string()))
         })?;
         Ok(CompiledPatterns {
@@ -114,20 +182,50 @@ impl CompiledPatterns {
     }
 
     /// The list's length, mirroring `len(patterns)` on the source list
-    /// (duplicates included, the automaton's own id-space count): a cheap
-    /// sanity check that needs no scan.
+    /// (duplicates and case-equivalent spellings included; the canonical
+    /// automaton may hold fewer entries): a cheap sanity check that needs no
+    /// scan. The `repr` below carries the same count.
     fn __len__(&self) -> usize {
         self.core.pattern_count()
     }
 
     fn __repr__(&self) -> String {
-        format!("CompiledPatterns({} patterns)", self.core.pattern_count())
+        let mut repr = format!("CompiledPatterns({} patterns", self.core.pattern_count());
+        match self.core.case_matching() {
+            search_impl::PatternCaseMatching::Sensitive => {}
+            search_impl::PatternCaseMatching::AsciiInsensitive => {
+                repr.push_str(", case_insensitive=True");
+            }
+            search_impl::PatternCaseMatching::UnicodeInsensitive => {
+                repr.push_str(", case_insensitive=True, case_fold='unicode'");
+            }
+        }
+        if self.core.word_boundaries() {
+            repr.push_str(", word_boundaries=True");
+        }
+        repr.push(')');
+        repr
     }
 
-    /// `cp.find(text)`: `find_patterns(patterns, text)`'s exact answer
-    /// over the held automaton: the same leftmost-longest,
-    /// non-overlapping matches, the same Python `str` index offsets (the
-    /// ASCII fast path and the byte→char conversion pass alike), the same
+    /// `cp.contains(text)`: `bool(cp.find(text))`, the membership question
+    /// answered by stopping at the first match instead of resolving and
+    /// collecting them all (the earliest hit under the default options, the
+    /// first boundary-valid candidate under `word_boundaries`). Argument
+    /// contract: `find`'s text side exactly (exactly `str`; lone surrogates
+    /// `UnicodeEncodeError`).
+    ///
+    /// GIL model: `find`'s minus the match marshalling: one `Arc`-clone, the
+    /// whole scan under one `py.detach`, a `bool` out.
+    fn contains(&self, py: Python<'_>, text: &str) -> PyResult<bool> {
+        let core = self.core.clone();
+        Ok(py.detach(|| core.contains(text)))
+    }
+
+    /// `cp.find(text)`: `find_patterns(patterns, text)`'s exact answer over
+    /// the held automaton for the default options (the configured options
+    /// apply on top): the same leftmost-longest, non-overlapping
+    /// matches, the same Python `str` index offsets (the ASCII fast path and
+    /// the folded/byte→char conversion passes alike), the same canonical
     /// first-index duplicate reporting. Argument contract:
     /// `find_patterns`' text side exactly (exactly `str`; lone surrogates
     /// `UnicodeEncodeError`).
@@ -145,10 +243,47 @@ impl CompiledPatterns {
             .collect())
     }
 
-    /// `cp.count(text)`: `count_matches(patterns, text)`'s exact answer:
-    /// the same scan, the matches counted, O(1) memory, a single int out
-    /// (no marshalling class at all). Argument contract: the text side of
-    /// `find`'s.
+    /// `cp.find_overlapping(text)`: every occurrence of every compiled
+    /// pattern, the overlapping ones included, as `(start, end, pattern_index)`
+    /// triples ascending by start, then end, then pattern index. `find`'s
+    /// non-overlapping leftmost-longest answer cannot report them — `"aa"`
+    /// occurs twice in `"aaa"` here and once there — and every `find` span does
+    /// appear here at the same offsets. Canonical duplicates (and, under a
+    /// case-insensitive mode, case-equivalent spellings) are one pattern,
+    /// reported under its first list index, and the configured options
+    /// (`case_insensitive`, `case_fold`, `word_boundaries`) all apply. An empty
+    /// compiled list answers `[]` without building anything. Argument contract:
+    /// `find`'s text side exactly.
+    ///
+    /// Failure mapping: the lazily built overlapping automaton's build limit is
+    /// a `ValueError` (the free spellings' build-failure mapping), and a refused
+    /// match-vector or Python tuple-vector reservation a catchable `MemoryError`,
+    /// so an out-of-memory is an exception rather than an abort.
+    ///
+    /// GIL model: `find`'s exactly — the first call builds the overlapping
+    /// automaton inside the same `py.detach`, so threads sharing one instance
+    /// never hold the GIL for that build.
+    fn find_overlapping(&self, py: Python<'_>, text: &str) -> PyResult<Vec<(usize, usize, usize)>> {
+        let core = self.core.clone();
+        let matches = py
+            .detach(|| core.find_overlapping(text))
+            .map_err(overlap_into_pyerr)?;
+        // PyO3's tuple conversion needs its own dense vector. Reserve it
+        // fallibly too: collecting directly would make this second match-list
+        // allocation an abort path after the core's fallible vector succeeded.
+        let mut tuples = Vec::new();
+        tuples
+            .try_reserve_exact(matches.len())
+            .map_err(|_| overlap_into_pyerr(search_impl::OverlapError::ReservationRefused))?;
+        tuples.extend(matches.into_iter().map(|m| (m.start, m.end, m.pattern)));
+        Ok(tuples)
+    }
+
+    /// `cp.count(text)`: `count_matches(patterns, text)`'s exact answer for
+    /// the default options (the configured options apply on top): the same
+    /// scan, the matches counted without an O(matches) buffer, and a
+    /// single int out. Unicode folding of non-ASCII text still needs its O(text)
+    /// scratch copy. Argument contract: the text side of `find`'s.
     ///
     /// GIL model: one `Arc`-clone, the whole scan under one `py.detach`,
     /// a single int return.
@@ -180,7 +315,8 @@ impl CompiledPatterns {
     }
 
     /// `cp.replace_many(text, replacements)`: `tors.replace_many(text,
-    /// replacements)`'s exact answer over the held automaton, with the
+    /// replacements)`'s exact answer over the held automaton for the default
+    /// options (the configured options apply on top), with the
     /// same leftmost-longest, non-overlapping, never-rescanned splice and
     /// the same identity contract (`cp.replace_many(s, m) is s` exactly
     /// when `== s`), plus the one compiled-side contract: `replacements`
@@ -188,8 +324,12 @@ impl CompiledPatterns {
     /// contract) must key exactly the compiled pattern set, validated at
     /// call time (values change per call; the automaton is the compiled
     /// part): an unknown key or a pattern left without a value raises
-    /// `ValueError` naming them, the exact set makes the answer equal to
-    /// the free function's by construction.
+    /// `ValueError` naming them; in the default mode the exact set makes
+    /// the answer equal to the free function's by construction. Under a
+    /// case-insensitive mode
+    /// keys are canonicalised before validation and two distinct spellings of
+    /// one pattern are refused (`ValueError`) rather than one value being
+    /// dropped by dict order.
     ///
     /// GIL model: the free function's classes minus the build: one
     /// GIL-held dict walk (the standard str-in borrow class over keys and
@@ -213,9 +353,15 @@ impl CompiledPatterns {
         let s = view.text();
         let core = self.core.clone();
         let out = borrow_dict_pairs(&replacements, |pairs| {
-            py.detach(|| match core.replace_values(pairs) {
-                Ok(values) => core.replace_many(s, &values).map_err(|err| err.to_string()),
-                Err(mismatch) => Err(mismatch.message()),
+            // One pass: the pair walk's borrowed slice is resolved straight
+            // into the canonical-id value table (no intermediate map, one
+            // canonicalization per key), then validated + scanned under one
+            // `py.detach`. Both refusal kinds cross as the message string,
+            // the same currency a build failure uses, and become the
+            // ValueError after the GIL is reacquired.
+            py.detach(|| {
+                core.replace_many_pairs(s, pairs)
+                    .map_err(|err| err.message())
             })
             .map_err(PyValueError::new_err)
         })?;
@@ -258,11 +404,9 @@ impl CompiledPatterns {
         };
         let core = self.core.clone();
         let out = borrow_dict_pairs(&replacements, |pairs| {
-            py.detach(|| match core.replace_values(pairs) {
-                Ok(values) => core
-                    .replace_many_masked(s, &values, mask_char)
-                    .map_err(|err| err.to_string()),
-                Err(mismatch) => Err(mismatch.message()),
+            py.detach(|| {
+                core.replace_many_masked_pairs(s, pairs, mask_char)
+                    .map_err(|err| err.message())
             })
             .map_err(PyValueError::new_err)
         })?;

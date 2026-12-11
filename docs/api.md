@@ -2915,10 +2915,20 @@ alone, and the scan detaches.
 
 ```python
 class CompiledPatterns:
-    def __init__(self, patterns: list[str]) -> None: ...
+    def __init__(
+        self,
+        patterns: list[str],
+        *,
+        case_insensitive: bool = False,
+        case_fold: Literal["ascii", "unicode"] = "ascii",
+        word_boundaries: bool = False,
+    ) -> None: ...
     def __len__(self) -> int: ...
+    def __repr__(self) -> str: ...
+    def contains(self, text: str) -> bool: ...
     def find(self, text: str) -> list[tuple[int, int, int]]: ...
     def find_iter(self, text: str) -> Iterator[tuple[int, int, int]]: ...
+    def find_overlapping(self, text: str) -> list[tuple[int, int, int]]: ...
     def count(self, text: str) -> int: ...
     def replace_many(self, text: str, replacements: dict[str, str]) -> str: ...
     def replace_many_masked(
@@ -2934,35 +2944,95 @@ lemmatization; see `tors.apply_pipeline`'s docs below): building the Aho-Corasic
 automaton is the expensive part of every multi-key search or replace call, and a fixed
 vocabulary scanned over many documents (a redaction pipeline, a tagger) otherwise
 rebuilds it on every single call for no reason. `CompiledPatterns(patterns)` builds it
-once under one GIL-released pass; every method after that is the free function's exact
-scan minus the automaton build, sharing the compiled automaton by one `Arc` clone per
-call, sound to reuse across many calls and threads with no synchronization beyond that
-refcount.
+once under one GIL-released pass; with default options, every method with a free-function
+twin is that function's exact scan minus the automaton build, sharing the compiled
+automaton by one `Arc` clone per call. Reuse across calls and threads is sound: the object is logically
+immutable, with the lazy overlapping automaton's `OnceLock` providing the only interior
+state and serializing its first initialization.
 The `*_iter` objects are the opposite: an iterator returned by e.g.
 `word_bounds_iter` holds a mutable native cursor, belongs to one thread, and must
 not be drained concurrently — a concurrent `__next__` raises `RuntimeError: Already
 borrowed` (a clean exception, no corruption); the `Compiled*` classes are the
 shareable ones.
 
-Each method mirrors its free-function twin exactly: `cp.find(text) ==
-tors.find_patterns(patterns, text)`, `cp.count(text) == tors.count_matches(patterns,
-text)`, and so on, for every method above. The two `replace_many*` methods validate
+With the default case-sensitive options, each method that has a free-function twin mirrors
+it exactly: `cp.find(text) == tors.find_patterns(patterns, text)`, `cp.count(text) ==
+tors.count_matches(patterns, text)`, and so on. `contains` and `find_overlapping` have no
+free-function twin; their contract follows.
+
+`contains(text)` answers the membership question — `cp.contains(t) == bool(cp.find(t)) ==
+(cp.count(t) > 0) == bool(cp.find_overlapping(t))` — by stopping at the first match: the
+automaton's earliest hit under the default options, the first boundary-valid candidate
+under `word_boundaries=True`. It pays for neither the full match list nor the
+leftmost-longest resolution.
+
+`find_overlapping(text)` reports every occurrence of every pattern, overlapping ones
+included, ascending by `(start, end, pattern_index)`: `find` reports only the
+non-overlapping leftmost-longest subset, so `CompiledPatterns(["aa"]).find("aaa")` is
+`[(0, 2, 0)]` while `find_overlapping("aaa")` is `[(0, 2, 0), (1, 3, 0)]`. Every `find`
+span appears here at the same offsets, duplicates and case-equivalent spellings are still
+one canonical pattern reported under its first list index, and `word_boundaries=True`
+reports only the boundary-valid occurrences — not their leftmost-longest resolution, so a
+valid shorter candidate and a valid longer one at the same start are both reported. The
+`MatchKind::Standard` automaton behind it is built on the first `find_overlapping` call,
+inside that call's GIL-released pass, and reused by every call after it; with
+`word_boundaries=True` the automaton the boundary scan already holds is reused, so no
+second one is compiled. A refused match-list allocation raises `MemoryError` (catchable,
+not fatal); the answer costs one 3-tuple per occurrence, so a one-character pattern over a
+large corpus answers a correspondingly large list.
+
+`contains`, `find`, `find_iter`, `find_overlapping`, and `count` take the crate-wide
+strict `str` boundary (a lone surrogate raises `UnicodeEncodeError`, even on a zero-pattern
+fixture), while the two replace spellings stay total via the 1:1 `U+FFFD` neutralization
+described in [Lone surrogates](#lone-surrogates).
+
+The two `replace_many*` methods validate
 their `replacements` dict at call time (values can change per call; only the pattern
 set is fixed at construction): it must key exactly the compiled pattern set, every
 compiled pattern paired with a value and no extra keys, or `ValueError` names the
-unknown and missing keys. `len(cp)` is the number of compiled patterns. Construction
-takes the same argument contract as `find_patterns`' pattern list (`list[str]`,
-non-empty
+unknown and missing keys. `len(cp)` is the number of patterns passed to the
+constructor (duplicates and case-equivalent spellings included).
+Construction takes the same argument contract as `find_patterns`' pattern list
+(`list[str]`, non-empty
 entries); the empty pattern list compiles successfully (every scan finds nothing) and
 then accepts only the empty replacements dict. Immutable once built: there is no way to
 add or remove a pattern from an existing `CompiledPatterns`.
+
+`case_insensitive=True` compares ASCII letters without regard to case;
+`case_fold="unicode"` (which requires `case_insensitive=True`, otherwise
+`ValueError`) additionally applies Unicode simple case folding, so `İ`, `ı` and
+`i` are one letter, as are `ſ`/`s`, `K`/`k`, `ẞ`/`ß`, and `Ⱥ`/`ⱥ`. Both modes
+deduplicate case-equivalent patterns at construction, so `CompiledPatterns(["Cat",
+"cat"], case_insensitive=True)` holds one automaton pattern and reports the first
+list index (`0`) for either spelling. Under a case-insensitive mode, replacement keys are compared
+through their canonical form: a dict that supplies two distinct spellings for
+one compiled pattern (`{"Cat": "X", "cat": "Y"}`) raises `ValueError` rather
+than dropping a value by dict order. `repr(cp)` stays `"CompiledPatterns(N
+patterns)"` for the defaults and appends the active flags in fixed order
+(`case_insensitive=True`, `case_fold='unicode'`, `word_boundaries=True`)
+otherwise.
+
+`word_boundaries=True` matches whole words only, the CPython `re` reading
+`(?<!\w)LITERAL(?!\w)`: `CompiledPatterns(["C++"], word_boundaries=True)` matches
+in `"use C++ here"` but not in `"C++17"`, and `.env` does not match inside
+`foo.env`. The test runs on the raw text (not on a case-folded copy), so a
+character whose fold changes its word class keeps its raw classification. A
+boundary-invalid longer pattern never hides a boundary-valid shorter one:
+`CompiledPatterns(["budget", "budget workshop"], word_boundaries=True)` reports
+the `budget` of `budget workshopper`, which a filter applied after a
+leftmost-longest scan could not do. Boundaries compose with both folding modes.
 
 ```python
 cp = tors.CompiledPatterns(["cat", "catalogue"])  # pay the automaton build once
 for doc in corpus:
     cp.find(doc)  # O(1) automaton reuse per call
+cp.contains("no animals here")  # False
 cp.replace_many("the cat sat", {"cat": "dog", "catalogue": "library"})
 # 'the dog sat'
+
+overlapping = tors.CompiledPatterns(["aa", "aba"])
+overlapping.find("aaba")  # [(0, 2, 0)]: leftmost-longest, non-overlapping
+overlapping.find_overlapping("aaba")  # [(0, 2, 0), (1, 4, 1)]: both occurrences
 ```
 
 ## `tors.CompiledRedactor`

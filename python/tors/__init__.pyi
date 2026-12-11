@@ -745,32 +745,63 @@ def utf16_byte_len(s: str) -> int: ...
 # pattern list compiled once (one detached build at construction), then
 # every call is the free function's scan classes minus the per-call
 # automaton build: one Arc refcount bump, the scan under one detach, the
-# same marshalling as the free spelling. Immutable after construction, so
-# sharing one across many calls and threads is sound with no
-# synchronization beyond the refcount (the *_iter objects are the
+# same marshalling as the free spelling. Logically immutable after construction
+# (the lazy overlapping automaton's OnceLock is the only interior state), so
+# sharing one across many calls and threads is sound (the *_iter objects are the
 # opposite: single-thread, see word_bounds_iter). The replace spellings validate the
 # replacements dict at call time (values change per call; the automaton is
 # the compiled part): it must key exactly the compiled pattern set, every
 # pattern paired with a value and no others (ValueError otherwise, naming
 # the unknown keys and the missing count), which is what makes
 # cp.replace_many(text, m) == tors.replace_many(text, m) hold by
-# construction. The empty pattern list compiles (its scans find nothing)
+# construction in the default case-sensitive mode. The empty pattern list
+# compiles (its scans find nothing)
 # and then accepts only the empty dict. Argument contracts otherwise match
 # the free functions' exactly (list-of-str patterns at construction, the
 # empty-pattern-string ValueError, lone surrogates neutralized 1:1 to
 # U+FFFD in `replace_many`/`replace_many_masked`'s `text` while patterns,
-# keys, values, `mask`, and `find`/`find_iter`/`count` stay strict UTF-8,
+# keys, values, `mask`, and `contains`/`find`/`find_iter`/`find_overlapping`/`count`
+# stay strict UTF-8,
 # and the one-character mask rule on the masked spelling).
 class CompiledPatterns:
     """A pattern list compiled once: the `re.compile()` answer to the free
     search spellings' per-call automaton build. Build once, reuse across
     many calls (a fixed vocabulary over a document pipeline) instead of
-    rebuilding the same automaton every call. Immutable once built."""
+    rebuilding the same automaton every call. Immutable once built.
 
-    def __init__(self, patterns: list[str]) -> None: ...
+    ``case_insensitive=True`` selects ASCII-only folding, while
+    ``case_fold="unicode"`` (which requires ``case_insensitive=True``)
+    selects Unicode simple case folding. Under either mode, replacement
+    keys are compared through their canonical form: two distinct keys that
+    fold to the same compiled pattern are refused with ``ValueError``
+    rather than one value being dropped by dict order.
+
+    ``word_boundaries=True`` matches whole words only
+    (``(?<!\\w)LITERAL(?!\\w)``), so ``"C++"`` matches in ``"use C++ here"``
+    but not in ``"C++17"``. Boundaries compose with either folding mode.
+
+    ``contains(text)`` is the membership question
+    (``contains(t) == bool(find(t)) == (count(t) > 0) ==
+    bool(find_overlapping(t))``) answered without resolving or collecting
+    the matches, while ``find_overlapping(text)``
+    reports every occurrence of every pattern, the overlapping ones included,
+    ascending by ``(start, end, pattern_index)`` — ``find`` reports only the
+    non-overlapping leftmost-longest subset."""
+
+    def __init__(
+        self,
+        patterns: list[str],
+        *,
+        case_insensitive: bool = False,
+        case_fold: KeyCaseFold = "ascii",
+        word_boundaries: bool = False,
+    ) -> None: ...
     def __len__(self) -> int: ...
+    def __repr__(self) -> str: ...
+    def contains(self, text: str) -> bool: ...
     def find(self, text: str) -> list[tuple[int, int, int]]: ...
     def find_iter(self, text: str) -> Iterator[tuple[int, int, int]]: ...
+    def find_overlapping(self, text: str) -> list[tuple[int, int, int]]: ...
     def count(self, text: str) -> int: ...
     def replace_many(self, text: str, replacements: dict[str, str]) -> str: ...
     def replace_many_masked(
