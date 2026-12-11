@@ -180,9 +180,11 @@ PII_RULES_ALL: tuple[PiiRuleName, ...]
 # decimal digit script). Two grammars feed it: the `+`-led
 # international one and the domestic NANP shapes (an un-plussed run of
 # exactly ten digits, or eleven with an ASCII leading `1`, carrying a
-# separator): the domestic match's token keeps no digits, the digest
-# alone. Bare digit runs never match (the `+` anchoring is deliberate:
-# order numbers and byte counts must survive). A bounded canonical UUID
+# separator strictly between its first and last digit): the domestic
+# match's token keeps no digits, the digest alone. Bare digit runs never
+# match (the `+` anchoring is deliberate: order numbers and byte counts
+# must survive), including a bare run behind a leading `-`, `.`, `(`, or
+# `)` that the match span absorbs. A bounded canonical UUID
 # (8-4-4-4-12 ASCII hex, either case) is opaque to the domestic grammar:
 # its head digits never scrub and its tail never swallows the phone after
 # it, while a number chained to one by `-`, `.`, `(`, or `)` stays unredacted

@@ -4823,6 +4823,41 @@ def test_pii_contact_phone_builtin_keeps_canonical_uuids_and_masks_adjacent_phon
     )
 
 
+def test_pii_contact_phone_stage_leaves_a_bearer_token_whole_for_the_bearer_rule() -> None:
+    """Stage 0's ``pii:contact_phone`` must not fire on a credential's bare
+    digit run (no separator between digits), or its ``***`` literal would
+    break the b64token run stage 1's ``log:bare_bearer`` needs to see and
+    the tail would leak."""
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("phone", "pii:contact_phone", stage=0),
+            tors.Rule.builtin("bearer", "log:bare_bearer", stage=1),
+        ]
+    )
+    text = "Bearer opaque-token-1234567890abcdef"
+    assert redactor.scrub(text) == "Bearer ***"
+    assert redactor.find_spans(text) == [
+        {"start": 7, "end": 36, "rule": "bearer", "label": "bearer"}
+    ]
+
+
+def test_bare_bearer_same_or_earlier_stage_protects_formatted_phone_shaped_tokens() -> None:
+    """A formatted phone run inside a credential must not be replaced before
+    the bearer rule can consume the whole b64token."""
+    text = "Bearer opaque-token-415-555-2671abcdef"
+    for bearer_stage, phone_stage in [(0, 0), (0, 1)]:
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin("bearer", "log:bare_bearer", stage=bearer_stage),
+                tors.Rule.builtin("phone", "pii:contact_phone", stage=phone_stage),
+            ]
+        )
+        assert redactor.scrub(text) == "Bearer ***"
+        assert redactor.find_spans(text) == [
+            {"start": 7, "end": 38, "rule": "bearer", "label": "bearer"}
+        ]
+
+
 def test_pii_credit_card_builtin_enforces_non_alphanumeric_boundaries() -> None:
     """The `pii:credit_card` builtin rule enforces non-ASCII-alphanumeric
     boundaries per candidate group end, keeping single-token embedded runs

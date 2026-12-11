@@ -320,10 +320,13 @@ The seven rules, a closed set (anything else is a `ValueError` naming it):
     shapes — a full run of exactly ten digits, or eleven with an ASCII
     leading `1`, in any `( ) - . ` spelling, `1 (415) 555-2671` and
     `1-415-555-2671` included. THREE discipline rules, all load-bearing:
-    (1) the match must carry at least one SEPARATOR, so a bare unseparated
-    digit run is never scrubbed even at exactly ten digits — it is an
-    order number or id (the same reasoning that anchors the
-    international matcher on `+`), and the requirement is also what
+    (1) the match must carry at least one SEPARATOR STRICTLY BETWEEN its
+    first and last digit, so a bare unseparated digit run is never
+    scrubbed even at exactly ten digits — it is an order number or id
+    (the same reasoning that anchors the international matcher on `+`),
+    and neither is a bare run behind a `-`, `.`, `(`, or `)` that the
+    span absorbs: the absorbed leading separator is part of the
+    spelling, not one between digits; the requirement is also what
     keeps a token's own digest hex unmatchable, so phone-only stays
     strictly idempotent and scrub-twice convergence cannot be chained
     adversarially through chosen digests; (2) the match must start at a
@@ -343,9 +346,10 @@ The seven rules, a closed set (anything else is a `ValueError` naming it):
     id, not a phone — EXCEPT the width cut's group re-scan: a wider run
     that bridges numbers with SPACES (`415-555-2671 415-555-2672`) is
     re-scanned at group granularity, and each group the domestic grammar
-    accepts (exactly 10 or 11-with-`1` digits, an internal separator, a
-    clean start, the completing digit followed by a space or the run's
-    end) scrubs with its own digest — the old whole-run skip silently
+    accepts (exactly 10 or 11-with-`1` digits, a separator between its
+    first and last digit, a clean start, the completing digit followed
+    by a space or the run's end) scrubs with its own digest — the old
+    whole-run skip silently
     leaked every bridged number. The cut fires on SPACES only, which is
     what keeps the near-miss neighbors out (see the residual list).
     The scanner also steps over a canonical RFC 4122 / 9562 UUID
@@ -664,7 +668,10 @@ timestamps:
   (`user@exämple.com` → `user@xn--exmple-cua.com`) so the ASCII grammar
   can see it — and treat the pre-image as sensitive until that step runs.
 - Bare digit runs never match even at ten/eleven digits (`4155552671`,
-  `14155552671` are order numbers), and short `+`-led runs never match
+  `14155552671` are order numbers), and a bare run behind a leading
+  structural separator the span would absorb is still an id
+  (`order-1234567890`, `(1234567890)`, `v.1234567890`): the separator
+  has to sit between digits. Short `+`-led runs never match
   (`+1234567`, seven digits, is the ported non-match).
 - The domestic group re-scan cuts on SPACES only: dash- or dot-bridged
   pairs leak whole (`415-555-2671-415-555-2672`, `415-555-2671.415-555-2672`
@@ -685,8 +692,9 @@ timestamps:
 - Extensions survive past the last digit: `415-555-2671 x1234` scrubs
   `415-555-2671` and leaves ` x1234` untouched, same as international
   (trailing separators survive; the extension is not part of the match).
-- NPA/NXX are unvalidated: any ten-digit NANP-width run with a separator
-  matches — area/exchange codes are never checked against the NANP plan.
+- NPA/NXX are unvalidated: any ten-digit NANP-width run with a
+  separator between digits matches — area/exchange codes are never
+  checked against the NANP plan.
 - Email-then-phone composition over-redacts in the safe direction: the
   email local removal can trim a too-long digit run into exactly ten
   (or eleven-with-`1`) digits that then scrub (`1415 555 2671
@@ -3572,6 +3580,33 @@ warden.scrub("https://user:pass@host/var/app/file.py")
 warden.scrub("https://user:pass@host/v1/file.py")
 # 'https://user:***@host/v1/file.py'   (allow_prefixes exempted the path)
 ```
+
+Order the stages so a broad rule cannot eat what a later, more
+specific one needs: stage *n* scans stage *n-1*'s output, replacement
+included. A `pii:contact_phone` builtin is safe at stage 0 beside
+`log:bare_bearer` at stage 1 — its separator rule leaves a
+credential's bare digit run whole, so the bearer rule still sees the
+full `b64token` and masks it with its own span:
+
+```python
+import tors
+from tors import Rule
+
+worker = tors.CompiledRedactor([
+    Rule.builtin("phone", "pii:contact_phone", stage=0),
+    Rule.builtin("bearer", "log:bare_bearer", stage=1),
+])
+worker.scrub("Bearer opaque-token-1234567890abcdef")
+# 'Bearer ***'
+```
+
+A stage-0 rule that rewrote part of the token instead would hand stage
+1 a broken candidate and leave the credential's tail in clear. The example
+above is safe specifically because the credential's digit run is bare. If a
+credential may contain a FORMATTED phone-shaped run (for example
+`Bearer opaque-token-415-555-2671abcdef`), put `log:bare_bearer` in the SAME
+stage as, or an earlier stage than, `pii:contact_phone`: the bearer's longer
+span wins before a phone replacement can split the `b64token`.
 
 ### `scrub_folded`
 

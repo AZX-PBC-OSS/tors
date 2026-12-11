@@ -363,6 +363,22 @@ fn priority_and_stage_choose_the_winner_and_the_scan_order() {
 }
 
 #[test]
+fn a_phone_stage_leaves_a_bearer_token_whole_for_the_bearer_rule() {
+    // Stage 0's `pii:contact_phone` must not fire on a credential's bare
+    // digit run (no separator between digits), or its `***` literal would
+    // break the b64token run stage 1's `log:bare_bearer` needs to see and
+    // the tail would leak.
+    let redactor = compiled(json!({"rules": [
+        {"kind": "builtin", "name": "phone", "builtin": "pii:contact_phone", "stage": 0},
+        {"kind": "builtin", "name": "bearer", "builtin": "log:bare_bearer", "stage": 1}
+    ]}));
+    let text = "Bearer opaque-token-1234567890abcdef";
+    assert_eq!(redactor.scrub(text).expect("a scan"), "Bearer ***");
+    let report = parse_json(&redactor.find_spans_json(text, true).expect("a scan"));
+    assert_eq!(spans(&report), vec![(7, 36, "bearer".to_owned())]);
+}
+
+#[test]
 fn allow_lists_and_validators_filter_candidates_before_redaction() {
     let text = "sk-abc12345";
     let eventually_allowed = |key: &str, value: &str| {

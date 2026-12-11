@@ -6243,6 +6243,43 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_stage_leaves_a_bearer_token_whole_for_the_bearer_rule() {
+        // Stage 0's `pii:contact_phone` must not fire on a credential's
+        // bare digit run (no separator between digits), or its `***`
+        // literal would break the `b64token` run stage 1's
+        // `log:bare_bearer` needs to see — the tail `abcdef` would leak.
+        let redactor = compile(vec![
+            rule(
+                "phone",
+                RuleSpecKind::Builtin {
+                    builtin: BuiltinRule::Pii(
+                        pii_impl::rules_from_name("contact_phone").expect("a known PII rule"),
+                    ),
+                },
+            ),
+            RuleSpec {
+                stage: 1,
+                ..rule(
+                    "bearer",
+                    RuleSpecKind::Builtin {
+                        builtin: BuiltinRule::Log(LogRule::BareBearer),
+                    },
+                )
+            },
+        ]);
+        let text = "Bearer opaque-token-1234567890abcdef";
+        assert_eq!(scrub(&redactor, text), "Bearer ***");
+        let spans = redactor.find_spans(text, true).expect("scan runs");
+        assert_eq!(
+            spans
+                .iter()
+                .map(|s| (s.start, s.end, s.rule.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(7, 36, "bearer")]
+        );
+    }
+
+    #[test]
     fn taskq_hold_tokens_and_bare_auth_schemes() {
         let hold = rule(
             "hold_token",

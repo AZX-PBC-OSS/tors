@@ -323,9 +323,10 @@ def _domestic_group_spans(
     following separator run — up to the NEXT digit, or the run's end —
     carries a SPACE, or reaches the run's end (the idempotence
     contract, the transform's own cut rule — see its doc). The group
-    carries an internal separator (the bare cut, re-checked on the
-    space-trimmed span), and the group starts clean (the single-run
-    clean-boundary rule, so digest composition stays impossible).
+    carries a separator STRICTLY BETWEEN its first and last digit (the
+    bare cut, re-checked on the space-trimmed span), and the group
+    starts clean (the single-run clean-boundary rule, so digest
+    composition stays impossible).
     `chained_uuid_tail` (see `_chained_to_canonical_uuid`) disables the
     run's-end arm: a prefix chained to a canonical UUID is part of that
     identifier, not a number.
@@ -345,6 +346,7 @@ def _domestic_group_spans(
         gs += 1
     count = 0
     first: str | None = None
+    first_digit_end = gs
     first_space: int | None = None
     i = gs
     while i < run_end:
@@ -354,6 +356,7 @@ def _domestic_group_spans(
             count += 1
             if first is None:
                 first = c
+                first_digit_end = i
             complete = count == 10 or (count == 11 and first == "1")
             if complete:
                 # The separator run after the completing digit, up to the
@@ -374,7 +377,10 @@ def _domestic_group_spans(
                         or _token_ends_at(text, s)
                     )
                     if (
-                        any(ch in _DOMESTIC_SEPARATORS for ch in text[s:i])
+                        any(
+                            ch in _DOMESTIC_SEPARATORS
+                            for ch in text[first_digit_end:i]
+                        )
                         and clean
                         and not _is_non_phone_domestic_shape(text[s:i])
                     ):
@@ -383,7 +389,14 @@ def _domestic_group_spans(
                     j = i
                     while j < run_end and text[j] == " ":
                         j += 1
-                    gs, i, count, first, first_space = j, j, 0, None, None
+                    gs, i, count, first, first_digit_end, first_space = (
+                        j,
+                        j,
+                        0,
+                        None,
+                        j,
+                        None,
+                    )
                     continue
             if count == 12 or (count == 11 and first != "1"):
                 if first_space is not None:
@@ -395,7 +408,14 @@ def _domestic_group_spans(
                     anchor = k
                 while anchor < run_end and text[anchor] == " ":
                     anchor += 1
-                gs, i, count, first, first_space = anchor, anchor, 0, None, None
+                gs, i, count, first, first_digit_end, first_space = (
+                    anchor,
+                    anchor,
+                    0,
+                    None,
+                    anchor,
+                    None,
+                )
         elif c in _DOMESTIC_SEPARATORS:
             if c == " " and count > 0 and first_space is None:
                 first_space = i + 1
@@ -435,6 +455,7 @@ def has_domestic_shape(text: str) -> bool:
             j = i
             digits = 0
             first_digit: str | None = None
+            first_digit_end = run_start
             last_digit = -1
             last_digit_char_idx = 0
             char_idx = 0
@@ -451,6 +472,7 @@ def has_domestic_shape(text: str) -> bool:
                     digits += 1
                     if first_digit is None:
                         first_digit = text[j]
+                        first_digit_end = j + 1
                     last_digit = j
                     last_digit_char_idx = char_idx
                 char_idx += 1
@@ -468,7 +490,9 @@ def has_domestic_shape(text: str) -> bool:
                 k = run_start
                 while k < n and text[k] == " ":
                     k += 1
-                if k < n and any(ch in _DOMESTIC_SEPARATORS for ch in text[k:last_digit]):
+                if any(
+                    ch in _DOMESTIC_SEPARATORS for ch in text[first_digit_end:last_digit]
+                ):
                     clean = (
                         k == 0
                         or text[k - 1] not in _TOKEN_INTERIOR
@@ -1064,6 +1088,8 @@ _DOMESTIC_CASES: list[tuple[str, str]] = [
     ("1415 555 2671", "1415 555 2671"),
     ("call 415-555-2671 ok", "415-555-2671"),
     ("415-555-2671 x1234", "415-555-2671"),
+    ("(415)5551234", "(415)5551234"),
+    ("x -415-555-2671", "-415-555-2671"),
 ]
 
 _DOMESTIC_NON_MATCHES: list[str] = [
@@ -1090,6 +1116,14 @@ _DOMESTIC_NON_MATCHES: list[str] = [
     "2024-01-15 12:34:56",
     "127.0.0.1 8080",
     "2026-12-05 14",
+    # A bare id behind a leading structural separator: the absorbed `-`,
+    # `.`, `(` or `)` is not a separator BETWEEN digits.
+    "order-1234567890",
+    "backup-1700000000.tar.gz",
+    "v.1234567890",
+    "(1234567890)",
+    "order-11234567890",
+    "order-1234567890 -9876543210",
 ]
 
 
@@ -1190,6 +1224,14 @@ class TestDomesticExtension:
         assert reference_scrub_pii(text, None, salt="") == text
         token = f"~{hashlib.sha256(b'415-555-2671').hexdigest()[:12]}"
         assert tors.scrub_pii(text, salt="") == f"9876543210 {token}"
+        # A bare id bridged to a real number: the id group's probe starts
+        # after its first digit, so the absorbed leading separator cannot
+        # make it a match; only the real number scrubs.
+        text = "order-1234567890 555-123-4567"
+        assert has_domestic_shape(text)
+        assert reference_scrub_pii(text, None, salt="") == text
+        token = f"~{hashlib.sha256(b'555-123-4567').hexdigest()[:12]}"
+        assert tors.scrub_pii(text, salt="") == f"order-1234567890 {token}"
 
     @pytest.mark.parametrize(
         "text",
@@ -1292,16 +1334,23 @@ class TestEmailTokenAdjacentNumbers:
     def test_unicode_nd_digits_after_a_token_scrub_exactly(self) -> None:
         # The non-ASCII spelling of the same corner: an email token whose
         # digest ends hex-dirty, glued to a dot-led ten-digit Nd run
-        # (mathematical bold digits + one Arabic-Indic one).
+        # (mathematical bold digits + one Arabic-Indic one). The match
+        # needs a separator BETWEEN digits, so the positive case carries
+        # an internal dot; the bare dot-led spelling is an id and both
+        # engines leave it alone.
         digits = "".join(chr(0x1D7D8 + i % 3) for i in range(9)) + _ARABIC_ONE
-        text = f"a@b.co.{digits}"
-        matched = f".{digits}"
+        separated = f"{digits[:5]}.{digits[5:]}"
+        email_token = _unsalted_token("@b.co", "a@b.co")
+        text = f"a@b.co.{separated}"
+        matched = f".{separated}"
         out = reference_scrub_pii(text, None, salt="")
         assert "a@b.co" not in out
         assert matched in out
-        email_token = _unsalted_token("@b.co", "a@b.co")
-        phone_token = _unsalted_token("", matched)
-        assert tors.scrub_pii(text, salt="") == email_token + phone_token
+        assert tors.scrub_pii(text, salt="") == email_token + _unsalted_token("", matched)
+
+        bare = f"a@b.co.{digits}"
+        assert reference_scrub_pii(bare, None, salt="") == email_token + f".{digits}"
+        assert tors.scrub_pii(bare, salt="") == email_token + f".{digits}"
 
 
 class TestBothLaneTrimmedRuns:

@@ -974,8 +974,10 @@ class TestDomesticPhoneZoo:
     grammar (the source leaves every un-plussed digit run untouched; tors
     scrubs the NANP shapes, maintainer-directed). The discipline rules that
     keep it safe are pinned here with the same literal thoroughness as the
-    source port: the separator requirement (a bare digit run is an id even
-    at exactly ten digits, and the requirement is what keeps a token's own
+    source port: the separator requirement (a separator strictly between
+    the first and last digit, so a bare digit run is an id even at exactly
+    ten digits — an absorbed leading separator does not count — and the
+    requirement is what keeps a token's own
     digest hex unmatchable, so phone-only stays strictly idempotent), the
     full-run width rule (no partial match inside a longer run), and the
     ``+``-territory rule (a run behind a ``+`` is international-only, never
@@ -1021,6 +1023,53 @@ class TestDomesticPhoneZoo:
             "order 1234567890 closed",
         ]:
             assert scrub_pii(text, ["contact_phone"], salt="") == text
+
+    def test_bare_ids_behind_a_leading_separator_stay_untouched(self) -> None:
+        # A leading structural separator is absorbed into a real match's
+        # span, but it is not a separator BETWEEN digits: the same bare
+        # ten- or eleven-digit run behind `-`, `.`, `(`, or `)` is still
+        # an id, the scrub is the borrowed identity, and the report is
+        # empty.
+        for text in [
+            "order-1234567890",
+            "backup-1700000000.tar.gz",
+            "v.1234567890",
+            "(1234567890)",
+            "order-11234567890",
+            "order-1234567890 -9876543210",
+        ]:
+            out = scrub_pii(text, ["contact_phone"], salt="")
+            assert out == text
+            assert out is text
+            report = scrub_pii_report(text, ["contact_phone"], salt="")
+            assert report["text"] == text
+            assert report["spans"] == []
+
+    def test_leading_separator_spellings_match_around_internal_separators(self) -> None:
+        # The controls the narrower probe must not disturb: an absorbed
+        # leading separator plus a separator between digits is a phone,
+        # and an unspaced extension still survives past the last digit.
+        for text, matched in [
+            ("(415)5551234", "(415)5551234"),
+            ("x -415-555-2671", "-415-555-2671"),
+            ("tel:555-123-4567", "555-123-4567"),
+            ("phone=555-123-4567", "555-123-4567"),
+            ("call555-123-4567", "555-123-4567"),
+        ]:
+            assert scrub_pii(text, ["contact_phone"], salt="") == text.replace(
+                matched, _phone_token(matched), 1
+            )
+        for text, expected in [
+            ("555-123-4567x100", f"{_phone_token('555-123-4567')}x100"),
+            ("555-123-4567ext100", f"{_phone_token('555-123-4567')}ext100"),
+        ]:
+            assert scrub_pii(text, ["contact_phone"], salt="") == expected
+
+    def test_a_bare_id_bridged_to_a_real_number_lets_only_the_number_scrub(self) -> None:
+        text = "order-1234567890 555-123-4567"
+        out = scrub_pii(text, ["contact_phone"], salt="")
+        assert out == f"order-1234567890 {_phone_token('555-123-4567')}"
+        assert scrub_pii(out, ["contact_phone"], salt="") == out
 
     def test_the_width_rule_rejects_short_long_and_wrong_leading_digits(self) -> None:
         for text in [
