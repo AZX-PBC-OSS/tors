@@ -10766,6 +10766,7 @@ def pdf_extract(
     password: str | None = None,
     backend: Backend | str = Backend.AUTO,
     max_bytes: int | None = None,
+    layout: Literal["raw", "visual"] = "raw",
 ) -> tuple[list[str], str]: ...
 ```
 
@@ -10778,6 +10779,20 @@ caller's, made on these values (or on `pdf_classify`'s verdicts), never silently
 here. `markdown` is pdf_oxide's whole-document conversion: heading detection on,
 images off, Tagged-PDF structure-tree reading order falling back to XY-Cut on
 untagged documents, `/Link` annotations rendered as `[text](uri)`.
+
+**`layout=`** orders each page's plain text and never touches `markdown`
+(byte-identical across modes). `"raw"` (the default) is pdf_oxide's own
+assembly, byte-identical to every call made without the option. `"visual"`
+reads the page's detected text flows one at a time: the columns, crossing
+bands, and vertical gaps the page's geometry shows become block breaks, so a
+tight gutter or a title split across runs cannot interleave two columns, and
+a right-aligned value stays on the line of the entry it belongs to. A page
+whose layout cannot be determined (rotated, vertical-writing, degenerate,
+below the evidence floor, or blank/scanned) falls back to `"raw"` byte for
+byte, and no `/Link` action or URI is ever read into the text. A non-`str` is
+a `TypeError` and a string outside `("raw", "visual")` — `"paragraphs"`
+included, which a later release adds — a `ValueError`, both naming `layout`,
+raised under the GIL before any file is read or decrypted.
 
 **The PDF family's engine lanes and input budget**: `backend=` and `max_bytes=`
 on all eight PDF-only functions, the same vocabulary the conversion pair takes.
@@ -11077,6 +11092,7 @@ def pdf_page_text(
     backend: Backend | str = Backend.AUTO,
     pages: int | list[int] | tuple[int, int] | None = None,
     max_bytes: int | None = None,
+    layout: Literal["raw", "visual"] = "raw",
 ) -> list[str]: ...
 ```
 
@@ -11087,10 +11103,18 @@ OCR-routing signal): `pdf_extract` returns that list *and* the whole-document
 markdown, and this one pays for the text alone, still opening and parsing the
 document once instead of reopening it per page.
 
-The cross-surface oracle: for the same selection, the list is byte-identical to
-`pdf_extract(...)[0]` (the whole document) or to its entries at the normalized
-physical indices (a `pages=` subset) — both are the same `extract_text(page)`
-sequence.
+The cross-surface oracle: for the same selection **and the same `layout=`**, the
+list is byte-identical to `pdf_extract(..., layout=...)`'s `[0]` (the whole
+document) or to its entries at the normalized physical indices (a `pages=`
+subset) — both are the same per-page text pass under the same option.
+
+`layout=` is `pdf_extract`'s option with the same contract: `"raw"` (the
+default) is pdf_oxide's own per-page assembly, `"visual"` reads the page's
+detected text flows one at a time (block breaks at column, crossing-band, and
+vertical-gap boundaries) and falls back to `"raw"` byte for byte where the
+page's layout cannot be determined. A non-`str` is a `TypeError` and a string
+outside `("raw", "visual")` a `ValueError`, both naming `layout`, raised under
+the GIL before any file is read or decrypted.
 
 `pages=None` (the default) returns one entry per physical page in document
 order, parallel 1:1 with [`pdf_page_count`](#torsdocumentspdf_page_count),
@@ -11313,6 +11337,7 @@ def pdf_classify(
     password: str | None = None,
     backend: Backend | str = Backend.AUTO,
     max_bytes: int | None = None,
+    treat_invisible_text_as_scanned: bool = False,
 ) -> PdfClassification: ...
 ```
 
@@ -11353,6 +11378,21 @@ document to an OCR stage).
 
 The indices here are 0-based, like every page number this surface names; see the
 convention note in the [`tors.documents`](#torsdocuments) section above.
+
+**`treat_invisible_text_as_scanned=True`** reports a forged scan as the scan it
+is. An upstream `text` page whose image covers at least half the page
+(`image_area_ratio >= 0.50`) and whose text is at least half invisible `3 Tr`
+drawing (`invisible_text_ratio >= 0.50`) becomes `scanned` with reason
+`"text_layer_below_threshold"` — the OCR sidecar text OCR itself wrote over a
+scan is not a native text layer a caller can extract. The overlay runs BEFORE
+`page_kinds`, `pages_needing_ocr`, `has_text`, and `image_only` are derived, so
+every routing answer stays coherent; the measured per-page signals
+(`text_area_ratio`, `image_area_ratio`, `invisible_text_ratio`,
+`text_char_count`, and the word-shape evidence) are never re-measured or
+changed. Image-free invisible text and invisible text under a small image keep
+their verdict: there is no scan to re-OCR. The flag is strict: any non-`bool`
+value (an `int` included) is a `TypeError` naming it, raised under the GIL
+before any file is read or decrypted.
 
 ```python
 import tors.documents
@@ -11831,7 +11871,7 @@ construction shape shown above; it previews up to 3 entries per list (`… N mor
 One page's `pdf_classify` verdict and supporting inspection signals
 (`PdfClassification.pages[]`). Exposed directly as a native read-only pyclass
 (lazily materialized as a fresh list on each `.pages` access, avoiding eager per-page
-marshalling under the GIL); `==` is structural across all nine fields. Signal values
+marshalling under the GIL); `==` is structural across all fourteen fields. Signal values
 reflect `pdf_oxide`'s best-effort `gather_page_signals` pass (`text_char_count` is the
 Unicode scalar count `s.text.chars().count()` of non-artifact native text, and
 `gather_page_signals` inspects embedded images to compute `image_area_ratio`; image or
@@ -11865,6 +11905,58 @@ Attributes:
 - `garbled_ratio: float` — ratio `[0.0, 1.0]` of replacement (`U+FFFD`), control, and
   private-use characters to total extracted text characters.
 - `vector_path_count: int` — count of painted vector paths on the page.
+- `fragmented_word_ratio: float | None` — ratio `[0.0, 1.0]` of words of two scalars
+  or fewer to the page's word count: the broken-CMap signature, where every glyph
+  arrives as its own "word". `None` below 8 words, and on any page where fewer than
+  90% of the alphabetic scalars belong to a script with space-delimited words
+  (Latin, Cyrillic, Greek, Arabic, Hebrew, Devanagari) — CJK, Thai, Lao, Khmer,
+  Myanmar, Tibetan, unknown scripts — where the ratio would measure tokenisation
+  rather than extraction quality.
+- `consecutive_repeat_ratio: float | None` — ratio `[0.0, 1.0]` of adjacent equal
+  word pairs to the page's word count: the 2-column born-digital scramble
+  signature. `None` below 8 words. Script-agnostic: repeated tokens are evidence
+  whatever the script.
+- `mean_word_length: float | None` — mean length in alphabetic scalars of the page's
+  plain words (edge punctuation trimmed; digit-bearing, identifier, path, URL,
+  email, and hex-digest tokens excluded; combining diacritics carry no length, so
+  NFC and NFD measure alike). `None` below 24 alphabetic scalars, and under the
+  same supported-script share as `fragmented_word_ratio`.
+- `run_together_ratio: float | None` — ratio `[0.0, 1.0]` of the page's alphabetic
+  scalars that sit in plain words of 20 scalars or more: the run-together
+  (missing-word-space) signature. Character-weighted, so one 39-scalar compound
+  among short words reads far higher than its one-of-many-tokens share. `None`
+  under the same conditions as `mean_word_length`.
+- `columns: ColumnLayout | None` — the page's structural column evidence (below),
+  `None` when the detector cannot determine it. Additive evidence only: an
+  unknown column structure is never a classification failure, and the same verdict
+  is on `page_layout`'s entry for the same page.
+
+## `tors.documents.ColumnLayout`
+
+One page's structural column evidence: the text flows the page's geometry shows,
+reported on both `PageClassification.columns` and `PageLayout.columns` (the native
+frozen pyclass exposed directly; `==` is structural across all six fields). It is
+`None`, never an instance, wherever the detector cannot determine the structure:
+an indeterminate, rotated, vertical-writing, degenerate, or below-evidence-floor
+page, and every non-PDF `page_layout` row. Attributes:
+
+- `column_count: int` — the number of text flows: `1` or `2` in this version.
+- `gutter: tuple[float, float] | None` — the gutter corridor `(x0, x1)` in
+  render-space points; `None` exactly when `column_count == 1`.
+- `left_line_count: int` — the body rows of a single-column page, or the
+  left-column rows of a two-column page.
+- `right_line_count: int` — `0` on a single-column page, or the right-column rows
+  of a two-column page.
+- `vertical_overlap_ratio: float | None` — how far the two columns' vertical
+  extents overlap, clamped to `[0.0, 1.0]`; `None` exactly when
+  `column_count == 1`.
+- `crossing_ratio: float | None` — the share of the page's alphabetic scalars
+  sitting on crossing (banner) rows, `[0.0, 1.0]`; `None` exactly when
+  `column_count == 1`.
+
+The `repr` names the class and every field:
+`ColumnLayout(column_count=2, gutter=(203.4, 230.0), left_line_count=6, right_line_count=6, vertical_overlap_ratio=1.0, crossing_ratio=0.18…)`
+(the numbers are the page's own measurements).
 
 ## `tors.documents.PdfSecurity`
 
@@ -12461,9 +12553,11 @@ list equality. Attributes:
 ## `tors.documents.PageLayout`
 
 One `page_layout` entry: the unit's geometry plus its text spans, lines,
-and image boxes in the page's declared render space — the native pyclass
-exposed directly (the `PageGeometry` deviation note applies to all five
-layout classes); `==` is structural (the six fields). Attributes:
+and image boxes in the page's declared render space, and — on PDF pages whose
+column structure the detector can determine — the page's column evidence and
+visual reading order. The native pyclass is exposed directly (the
+`PageGeometry` deviation note applies to all six layout classes); `==` is
+structural (the eight fields). Attributes:
 `page_index: int` (0-based, mandatory on every entry — the `pages=`
 normalization reorders), `format: str` (the resolved format's vocabulary
 name — the `to_markdown` spelling, the container-aware `xls`/`xlsx` case
@@ -12473,7 +12567,17 @@ non-positive/non-finite such as `/MediaBox [0 0 0 0]` or on a
 no-geometry/undeclared office unit — then the layout lists are empty too;
 PDF page-frame errors surfaced by `pdf_oxide` fail closed with `ValueError`),
 `spans: list[TextSpan]`, `lines: list[TextLine]` (words nested),
-`images: list[ImageBox]`.
+`images: list[ImageBox]`, `columns: ColumnLayout | None` (the page's
+structural column evidence — the same verdict `PageClassification.columns`
+reports for the same page), and `visual_order: list[int] | None` (a full
+permutation of `0..len(spans)` in visual reading order, `None` exactly when
+`columns` is `None`; every index appears exactly once, so
+`pdf_page_text(layout="visual")` reads page `p` as `spans[i]` for `i` in its
+`visual_order`). `spans` and `lines` stay in the engine's own order,
+untouched: `TextChar.span_index` keeps indexing `spans` exactly as
+[`page_text_chars`](#torsdocumentspage_text_chars) reports it, and
+`visual_order` is how a consumer re-reads that list in reading order.
+Every non-PDF row answers `None` for both (text layout is PDF-only).
 
 Provenance rides on the entry: `format` — not the entry's shape — tells
 you why `spans`/`lines`/`images` may be empty. An office row carries

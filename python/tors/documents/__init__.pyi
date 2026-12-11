@@ -102,11 +102,44 @@ class NeedsOcrError(ValueError):
     ``pages=`` and ``pages_needing_ocr``."""
     page_count: int
 
+class ColumnLayout:
+    """One page's structural column evidence — the text flows the page's
+    geometry shows, reported on both ``PageClassification.columns`` and
+    ``PageLayout.columns`` (the native frozen pyclass exposed directly; ``==``
+    is structural across all six fields). ``None``, never an instance, wherever
+    the detector cannot determine the structure: an indeterminate, rotated,
+    vertical-writing, degenerate, or below-evidence-floor page, and every
+    non-PDF ``page_layout`` row."""
+    @property
+    def column_count(self) -> int:
+        """The number of text flows: ``1`` or ``2`` in this version."""
+    @property
+    def gutter(self) -> tuple[float, float] | None:
+        """The gutter corridor ``(x0, x1)`` in render-space points; ``None``
+        exactly when ``column_count == 1``."""
+    @property
+    def left_line_count(self) -> int:
+        """The body rows of a single-column page, or the left-column rows of
+        a two-column page."""
+    @property
+    def right_line_count(self) -> int:
+        """``0`` on a single-column page, or the right-column rows of a
+        two-column page."""
+    @property
+    def vertical_overlap_ratio(self) -> float | None:
+        """How far the two columns' vertical extents overlap, clamped to
+        ``[0.0, 1.0]``; ``None`` exactly when ``column_count == 1``."""
+    @property
+    def crossing_ratio(self) -> float | None:
+        """The share of the page's alphabetic scalars sitting on crossing
+        (banner) rows, ``[0.0, 1.0]``; ``None`` exactly when
+        ``column_count == 1``."""
+
 class PageClassification:
     """One page's ``pdf_classify`` verdict and supporting inspection signals:
     the native pyclass returned by ``PdfClassification.pages`` (exposed
     directly, lazily materialized as a fresh list on each ``.pages`` access;
-    ``==`` is structural across all nine fields).
+    ``==`` is structural across all fourteen fields).
 
     Signal fields reflect ``pdf_oxide``'s best-effort ``gather_page_signals``
     pass: ``text_char_count`` is the Unicode scalar count of non-artifact
@@ -168,6 +201,41 @@ class PageClassification:
     @property
     def vector_path_count(self) -> int:
         """Count of painted vector paths on the page."""
+    @property
+    def fragmented_word_ratio(self) -> float | None:
+        """Ratio ``[0.0, 1.0]`` of words of two scalars or fewer to the page's
+        word count: the broken-CMap signature, where every glyph arrives as its
+        own "word". ``None`` below 8 words, and on any page where fewer than
+        90% of the alphabetic scalars belong to a script with space-delimited
+        words (Latin, Cyrillic, Greek, Arabic, Hebrew, Devanagari) — CJK, Thai,
+        Lao, Khmer, Myanmar, Tibetan, unknown scripts — where the ratio
+        measures tokenisation rather than extraction quality."""
+    @property
+    def consecutive_repeat_ratio(self) -> float | None:
+        """Ratio ``[0.0, 1.0]`` of adjacent equal word pairs to the page's
+        word count: the 2-column born-digital scramble signature. ``None``
+        below 8 words. Script-agnostic: repeated tokens are evidence whatever
+        the script."""
+    @property
+    def mean_word_length(self) -> float | None:
+        """Mean length in alphabetic scalars of the page's plain words (edge
+        punctuation trimmed; digit-bearing, identifier, path, URL, email, and
+        hex-digest tokens excluded; combining diacritics carry no length, so
+        NFC and NFD measure alike). ``None`` below 24 alphabetic scalars, and
+        under the same supported-script share as
+        ``fragmented_word_ratio``."""
+    @property
+    def run_together_ratio(self) -> float | None:
+        """Ratio ``[0.0, 1.0]`` of the page's alphabetic scalars that sit in
+        plain words of 20 scalars or more: the run-together (missing-word-space)
+        signature. Character-weighted, so one 39-scalar compound among short
+        words reads far higher than its one-of-many-tokens share. ``None``
+        under the same conditions as ``mean_word_length``."""
+    @property
+    def columns(self) -> ColumnLayout | None:
+        """The page's structural column evidence; ``None`` when the detector
+        cannot determine it. Additive evidence only: an unknown column
+        structure is never a classification failure."""
 
 class PdfClassification:
     """The ``pdf_classify`` result: the text-vs-image preflight's answer,
@@ -246,10 +314,12 @@ class PageGeometry:
 
 class PageLayout:
     """One ``page_layout`` entry: the unit's geometry plus its text
-    spans, lines, and image boxes in the page's declared render space —
-    the native pyclass exposed directly (the ``PageGeometry`` deviation
-    note applies to all five layout classes); ``==`` is structural (the
-    six fields). Provenance rides on the entry: ``format`` is the
+    spans, lines, and image boxes in the page's declared render space, and —
+    on PDF pages whose column structure the detector can determine — the
+    page's column evidence and visual reading order. The native pyclass is
+    exposed directly (the ``PageGeometry`` deviation note applies to all six
+    layout classes); ``==`` is structural (the eight fields). Provenance rides
+    on the entry: ``format`` is the
     resolved format's vocabulary name (the ``to_markdown`` spelling),
     and it — not the entry's shape — tells you why
     ``spans``/``lines``/``images`` may be empty: an office row carries
@@ -282,7 +352,10 @@ class PageLayout:
         """The unit's text spans, reading order (PDF pages only; office
         units carry empty lists — no office engine exposes text
         boxes; the entry's ``format`` field is the provenance that tells
-        the office case from a blank/scanned PDF page)."""
+        the office case from a blank/scanned PDF page). The engine's own
+        order, untouched: ``TextChar.span_index`` indexes into this list
+        exactly as ``page_text_chars`` reports it, and ``visual_order`` gives
+        these spans the page's visual reading order."""
     @property
     def lines(self) -> list[TextLine]:
         """The unit's text lines, reading order, words nested (PDF pages
@@ -294,6 +367,17 @@ class PageLayout:
         visibility-filtered: an image wholly outside the visible box is
         still returned with out-of-range coordinates — the consumer
         clips to the page box."""
+    @property
+    def columns(self) -> ColumnLayout | None:
+        """The page's structural column evidence, or ``None`` when the
+        detector cannot determine it — the same verdict
+        ``PageClassification.columns`` reports for the same page."""
+    @property
+    def visual_order(self) -> list[int] | None:
+        """A full permutation of ``0..len(spans)`` in visual reading order,
+        ``None`` exactly when ``columns`` is ``None``:
+        ``pdf_page_text(layout="visual")`` reads ``spans[i]`` in this order.
+        Every index appears exactly once."""
 
 class TextSpan:
     """One ``page_layout`` text span: a run's text, its box, and the
@@ -1011,6 +1095,7 @@ def pdf_classify(
     password: str | None = None,
     backend: Backend | str = ...,
     max_bytes: int | None = None,
+    treat_invisible_text_as_scanned: bool = False,
 ) -> PdfClassification:
     """The text-vs-image preflight over an open PDF: no content conversion,
     no OCR, no page rasterization (``pdf_oxide``'s ``gather_page_signals``
@@ -1024,7 +1109,15 @@ def pdf_classify(
     (the pdf_oxide lane; ``"anydoc"`` is a capability refusal: its PDF surface
     is the ``to_markdown``/``to_text`` conversion pair); an explicit
     ``max_bytes=`` binds before the read, ``None`` retains the finite 512 MiB
-    read backstop. Runs GIL-free."""
+    read backstop. ``treat_invisible_text_as_scanned=True`` reports an
+    upstream text-layer page whose image covers at least half the page
+    (``image_area_ratio >= 0.50``) and whose text is at least half invisible
+    ``3 Tr`` drawing (``invisible_text_ratio >= 0.50``) as
+    ``PageKind.SCANNED`` with reason ``"text_layer_below_threshold"``, before
+    ``page_kinds``, ``pages_needing_ocr``, ``has_text``, and ``image_only``
+    are derived: the OCR-sidecar text OCR itself wrote over a scan is not a
+    native text layer, and the measured per-page signals are never changed.
+    Runs GIL-free."""
 
 def pdf_extract(
     path: str | os.PathLike[str] | None = None,
@@ -1032,6 +1125,7 @@ def pdf_extract(
     password: str | None = None,
     backend: Backend | str = ...,
     max_bytes: int | None = None,
+    layout: Literal["raw", "visual"] = "raw",
 ) -> tuple[list[str], str]:
     """Open a PDF and return ``(per_page_plain_text, markdown)``: one
     GIL-free pass over one open document (the parse is paid once for both
@@ -1041,7 +1135,12 @@ def pdf_extract(
     per-page probe is the OCR-routing signal and anydoc has none; its
     PDF surface is the ``to_markdown``/``to_text`` conversion pair); an
     explicit ``max_bytes=`` binds before the read, ``None`` retains the
-    finite 512 MiB read backstop."""
+    finite 512 MiB read backstop. ``layout=`` orders each page's plain text
+    and never touches ``markdown``: ``"raw"`` (the default) is pdf_oxide's
+    own assembly, ``"visual"`` reads the page's detected text flows one at a
+    time (column, crossing-band, and paragraph-gap boundaries become block
+    breaks) and falls back to ``"raw"`` byte for byte where the page's layout
+    cannot be determined."""
 
 def pdf_page_count(
     path: str | os.PathLike[str] | None = None,
@@ -1122,6 +1221,7 @@ def pdf_page_text(
     backend: Backend | str = ...,
     pages: int | list[int] | tuple[int, int] | None = None,
     max_bytes: int | None = None,
+    layout: Literal["raw", "visual"] = "raw",
 ) -> list[str]:
     """One plain-text string per selected page, from one open and one
     parse: the standalone form of ``pdf_extract``'s per-page text.
@@ -1130,15 +1230,20 @@ def pdf_page_text(
     ``[]``); ``pages=`` normalizes exactly as ``to_markdown``'s does
     (sorted, deduped into document order), and the result is parallel to
     that normalized selection; carry the normalized physical indices when
-    mapping a subset back to the full document. For the same selection the
-    list is byte-identical to ``pdf_extract(...)[0]`` or its entries at the
+    mapping a subset back to the full document. For the same selection and
+    the same ``layout=``, the list is byte-identical to
+    ``pdf_extract(..., layout=...)``'s ``[0]`` or its entries at the
     normalized indices.
     ``backend=`` is ``"auto"``/``"oxide"`` (the pdf_oxide lane; ``"anydoc"``
     is a capability refusal: its PDF surface is the ``to_markdown``/
     ``to_text`` conversion pair); ``password=`` unlocks an encrypted PDF
     (the fail-closed door governs unchanged); an explicit ``max_bytes=``
     binds before the read, ``None`` retains the finite 512 MiB read
-    backstop. Runs GIL-free."""
+    backstop. ``layout=`` is ``pdf_extract``'s option: ``"raw"`` (the
+    default) is pdf_oxide's own per-page assembly, ``"visual"`` reads the
+    page's detected text flows one at a time and falls back to ``"raw"``
+    byte for byte where the page's layout cannot be determined.
+    Runs GIL-free."""
 
 def pdf_security(
     path: str | os.PathLike[str] | None = None,

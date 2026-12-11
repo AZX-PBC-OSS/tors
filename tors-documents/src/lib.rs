@@ -92,8 +92,9 @@ pyo3::create_exception!(
 );
 
 /// `tors.documents.pdf_classify(path, data=None, password=None,
-/// backend="auto", max_bytes=None) -> PdfClassification`: or
-/// `pdf_classify(data=...)`: the text-vs-image preflight over a PDF:
+/// backend="auto", max_bytes=None, treat_invisible_text_as_scanned=False)
+/// -> PdfClassification`: or `pdf_classify(data=...)`: the text-vs-image
+/// preflight over a PDF:
 /// no content conversion, no OCR, no page rasterization (note that
 /// `pdf_oxide`'s `gather_page_signals` decodes embedded images to measure
 /// image coverage and codec signals). The answer to "does this PDF have a
@@ -118,8 +119,11 @@ pyo3::create_exception!(
 ///   `page_index`, `kind`, `reason`, `text_char_count` (Unicode scalar count
 ///   of non-artifact native text), `text_area_ratio`, `image_area_ratio`,
 ///   `invisible_text_ratio` (the `3 Tr` OCR-sidecar signal), `garbled_ratio`,
-///   and `vector_path_count`. Signal values reflect `pdf_oxide`'s best-effort
-///   `gather_page_signals` pass.
+///   `vector_path_count`, the word-shape evidence
+///   (`fragmented_word_ratio`, `consecutive_repeat_ratio`,
+///   `mean_word_length`, `run_together_ratio`), and `columns` (the page's
+///   [`ColumnLayout`] structural column evidence, or `None`). Signal values
+///   reflect `pdf_oxide`'s best-effort `gather_page_signals` pass.
 ///
 /// `backend` names the engine lane, the same vocabulary the conversion
 /// pair takes: `"auto"` (the default; the native layer takes `None` as
@@ -149,6 +153,22 @@ pyo3::create_exception!(
 /// (pdf_oxide's own resource limits govern here); the pdf lane instead
 /// reads under [`MAX_INPUT_READ`], the finite 512 MiB backstop, a
 /// memory-safety floor rather than a lane policy.
+///
+/// `treat_invisible_text_as_scanned` (a `bool`, default `False`) rewrites
+/// the verdict of a forged scan: an upstream `TextLayer` page whose image
+/// covers at least half the page (`image_area_ratio >= 0.50`) and whose
+/// text is at least half invisible `3 Tr` drawing
+/// (`invisible_text_ratio >= 0.50`) is reported as `Scanned` with reason
+/// `text_layer_below_threshold`, so the OCR-sidecar text OCR itself wrote
+/// over a scan does not pass for a native text layer. The overlay runs
+/// BEFORE `page_kinds`, `pages_needing_ocr`, `has_text`, and `image_only`
+/// are derived, so every routing answer stays coherent; the per-page
+/// measured signals (`text_area_ratio`, `image_area_ratio`,
+/// `invisible_text_ratio`, `text_char_count`, and the word-shape evidence)
+/// are never re-measured. Image-free invisible text and invisible text
+/// under a small image keep their verdict: there is no scan to re-OCR.
+/// Any non-`bool` value is a `TypeError` naming the argument, raised under
+/// the GIL before any work runs.
 ///
 /// Encrypted documents fail closed (`ValueError`, pdf_oxide's security
 /// rule: a security state is never masked as "all pages empty"):
@@ -186,6 +206,7 @@ pyo3::create_exception!(
     password = None,
     backend = None,
     max_bytes = None,
+    treat_invisible_text_as_scanned = None,
 ))]
 pub fn pdf_classify(
     py: Python<'_>,
@@ -194,6 +215,9 @@ pub fn pdf_classify(
     password: Option<&Bound<'_, PyAny>>,
     backend: Option<&Bound<'_, PyAny>>,
     max_bytes: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = preserve_explicit_none)] treat_invisible_text_as_scanned: Option<
+        &Bound<'_, PyAny>,
+    >,
 ) -> PyResult<PdfClassification> {
     let source = parse_source(path, data, "pdf_classify")?;
     let password = parse_password(password)?;
@@ -205,10 +229,21 @@ pub fn pdf_classify(
         ));
     }
     let max_bytes = parse_max_bytes(max_bytes)?;
+    let invisible_text_policy =
+        if parse_treat_invisible_text_as_scanned(treat_invisible_text_as_scanned)? {
+            tors::pdf_impl::InvisibleTextPolicy::Reocr
+        } else {
+            tors::pdf_impl::InvisibleTextPolicy::UseExisting
+        };
     let classification = py
         .detach(move || {
             let bytes = source.into_bytes(max_bytes)?;
-            tors::pdf_impl::classify(bytes, password.as_deref()).map_err(PdfLaneError::Pdf)
+            tors::pdf_impl::classify_with_options(
+                bytes,
+                password.as_deref(),
+                tors::pdf_impl::ClassifyOptions::new(invisible_text_policy),
+            )
+            .map_err(PdfLaneError::Pdf)
         })
         .map_err(pdf_lane_error)?;
     Ok(PdfClassification {
@@ -218,10 +253,94 @@ pub fn pdf_classify(
     })
 }
 
+/// One page's structural column evidence: the text flows the page's geometry
+/// shows, as reported on both `PageClassification.columns` and
+/// `PageLayout.columns`. `None` (the attribute's absence, never an instance)
+/// on any page whose column structure the detector cannot determine
+/// (indeterminate, rotated, vertical-writing, degenerate, or below the
+/// evidence floor) and on every non-PDF row.
+///
+/// Frozen read-only pyclass; `==` is structural across all six fields.
+#[pyclass(frozen, module = "_tors_documents")]
+pub struct ColumnLayout {
+    inner: tors::pdf_impl::ColumnLayout,
+}
+
+#[pymethods]
+impl ColumnLayout {
+    /// The number of text flows: `1` or `2` in this version.
+    #[getter]
+    fn column_count(&self) -> usize {
+        self.inner.column_count
+    }
+
+    /// The gutter corridor `(x0, x1)` in render-space points: `Some` exactly
+    /// when `column_count == 2`.
+    #[getter]
+    fn gutter(&self) -> Option<(f32, f32)> {
+        self.inner.gutter
+    }
+
+    /// The body rows of a single-column page, or the left-column rows of a
+    /// two-column page.
+    #[getter]
+    fn left_line_count(&self) -> usize {
+        self.inner.left_line_count
+    }
+
+    /// `0` on a single-column page, or the right-column rows of a two-column
+    /// page.
+    #[getter]
+    fn right_line_count(&self) -> usize {
+        self.inner.right_line_count
+    }
+
+    /// How far the two columns' vertical extents overlap, clamped to
+    /// `[0.0, 1.0]`: `Some` exactly when `column_count == 2`.
+    #[getter]
+    fn vertical_overlap_ratio(&self) -> Option<f32> {
+        self.inner.vertical_overlap_ratio
+    }
+
+    /// The share of the page's alphabetic scalars sitting on crossing (banner)
+    /// rows, `[0.0, 1.0]`: `Some` exactly when `column_count == 2`.
+    #[getter]
+    fn crossing_ratio(&self) -> Option<f32> {
+        self.inner.crossing_ratio
+    }
+
+    /// Structural equality (all six fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        column_layout_repr(&self.inner)
+    }
+}
+
+/// The `ColumnLayout` repr, the Python shape (never Rust Debug).
+fn column_layout_repr(columns: &tors::pdf_impl::ColumnLayout) -> String {
+    let gutter = match columns.gutter {
+        Some((x0, x1)) => format!("({x0:?}, {x1:?})"),
+        None => "None".to_string(),
+    };
+    format!(
+        "ColumnLayout(column_count={}, gutter={}, left_line_count={}, \
+         right_line_count={}, vertical_overlap_ratio={}, crossing_ratio={})",
+        columns.column_count,
+        gutter,
+        columns.left_line_count,
+        columns.right_line_count,
+        option_float_repr(columns.vertical_overlap_ratio),
+        option_float_repr(columns.crossing_ratio),
+    )
+}
+
 /// One page's `pdf_classify` verdict and supporting inspection signals: the
 /// native pyclass returned by `PdfClassification.pages`. Exposed directly
 /// (lazy materialization on `.pages` access, zero eager dict marshalling
-/// under the GIL); `==` is structural across all nine fields.
+/// under the GIL); `==` is structural across all fourteen fields.
 ///
 /// Signal fields reflect `pdf_oxide`'s best-effort `gather_page_signals`
 /// pass (`text_char_count` is Unicode scalar count `s.text.chars().count()`,
@@ -297,7 +416,56 @@ impl PageClassification {
         self.inner.vector_path_count
     }
 
-    /// Structural equality across all nine fields.
+    /// Ratio `[0.0, 1.0]` of words of two scalars or fewer to the page's word
+    /// count: the broken-CMap signature, where every glyph arrives as its own
+    /// "word". `None` below 8 words, and on any page where fewer than 90% of
+    /// the alphabetic scalars belong to a script with space-delimited words
+    /// (Latin, Cyrillic, Greek, Arabic, Hebrew, Devanagari) — CJK, Thai, Lao,
+    /// Khmer, Myanmar, Tibetan, unknown scripts — where the ratio measures
+    /// tokenisation rather than extraction quality.
+    #[getter]
+    fn fragmented_word_ratio(&self) -> Option<f32> {
+        self.inner.fragmented_word_ratio
+    }
+
+    /// Ratio `[0.0, 1.0]` of adjacent equal word pairs to the page's word
+    /// count: the 2-column born-digital scramble signature. `None` below 8
+    /// words. Script-agnostic: repeated tokens are evidence whatever the
+    /// script.
+    #[getter]
+    fn consecutive_repeat_ratio(&self) -> Option<f32> {
+        self.inner.consecutive_repeat_ratio
+    }
+
+    /// Mean length in alphabetic scalars of the page's plain words (edge
+    /// punctuation trimmed; digit-bearing, identifier, path, URL, email, and
+    /// hex-digest tokens excluded; combining diacritics carry no length, so
+    /// NFC and NFD measure alike). `None` below 24 alphabetic scalars, and
+    /// under the same supported-script share as `fragmented_word_ratio`.
+    #[getter]
+    fn mean_word_length(&self) -> Option<f32> {
+        self.inner.mean_word_length
+    }
+
+    /// Ratio `[0.0, 1.0]` of the page's alphabetic scalars that sit in plain
+    /// words of 20 scalars or more: the run-together (missing-word-space)
+    /// signature. Character-weighted, so one 39-scalar compound among short
+    /// words reads far higher than its one-of-many-tokens share. `None` under
+    /// the same conditions as `mean_word_length`.
+    #[getter]
+    fn run_together_ratio(&self) -> Option<f32> {
+        self.inner.run_together_ratio
+    }
+
+    /// The page's structural column evidence (`ColumnLayout`), or `None` when
+    /// the detector cannot determine it. Additive evidence only: a page whose
+    /// column structure is unknown is never a classification failure.
+    #[getter]
+    fn columns(&self) -> Option<ColumnLayout> {
+        self.inner.columns.map(|inner| ColumnLayout { inner })
+    }
+
+    /// Structural equality across all fourteen fields.
     fn __eq__(&self, other: &Self) -> bool {
         self.inner == other.inner
     }
@@ -309,10 +477,16 @@ impl PageClassification {
 
 /// The `PageClassification` repr, the Python shape (never Rust Debug).
 fn page_classification_repr(page: &tors::pdf_impl::PageClassification) -> String {
+    let columns = match page.columns {
+        Some(columns) => column_layout_repr(&columns),
+        None => "None".to_string(),
+    };
     format!(
         "PageClassification(page_index={}, kind={:?}, reason={:?}, \
          text_char_count={}, text_area_ratio={:?}, image_area_ratio={:?}, \
-         invisible_text_ratio={:?}, garbled_ratio={:?}, vector_path_count={})",
+         invisible_text_ratio={:?}, garbled_ratio={:?}, vector_path_count={}, \
+         fragmented_word_ratio={}, consecutive_repeat_ratio={}, \
+         mean_word_length={}, run_together_ratio={}, columns={})",
         page.page_index,
         page.kind.name(),
         page.reason.name(),
@@ -322,6 +496,11 @@ fn page_classification_repr(page: &tors::pdf_impl::PageClassification) -> String
         page.invisible_text_ratio,
         page.garbled_ratio,
         page.vector_path_count,
+        option_float_repr(page.fragmented_word_ratio),
+        option_float_repr(page.consecutive_repeat_ratio),
+        option_float_repr(page.mean_word_length),
+        option_float_repr(page.run_together_ratio),
+        columns,
     )
 }
 
@@ -428,23 +607,36 @@ impl PdfClassification {
 }
 
 /// `tors.documents.pdf_extract(path, data=None, password=None,
-/// backend="auto", max_bytes=None) -> (pages, markdown)`: or
+/// backend="auto", max_bytes=None, layout="raw") -> (pages, markdown)`: or
 /// `pdf_extract(data=...)`: read a PDF
 /// (from `path`, or from the caller's `data=` bytes) and return
 /// `(per_page_plain_text, whole_document_markdown)`: one native pass over
 /// one open document (the parse is paid once for both outputs).
 ///
 /// `pages` is a `list[str]`, one entry per page in page order, from
-/// pdf_oxide's per-page plain-text surface (`extract_text`): the
-/// text-layer-probe view. An image-only/scanned page is an empty string,
-/// not an error, and a zero-page or textless document yields empty output:
-/// routing decisions ("this PDF needs OCR") are the caller's, made on these
-/// values, never silently made here. `markdown` is whole-document markdown
+/// pdf_oxide's per-page plain-text surface (`extract_text`) under the
+/// default `layout="raw"`: the text-layer-probe view. An image-only/scanned
+/// page is an empty string, not an error, and a zero-page or textless
+/// document yields empty output: routing decisions ("this PDF needs OCR")
+/// are the caller's, made on these values, never silently made here.
+/// `markdown` is whole-document markdown
 /// assembled from pdf_oxide's per-page `to_markdown` joined with
 /// `PAGE_SEPARATOR` (byte-identical to `to_markdown_all`) under default
 /// conversion options: heading detection on, images off (no base64 bloat),
 /// Tagged-PDF structure-tree reading order falling back to XY-Cut on
 /// untagged documents, and `/Link` annotations rendered as `[text](uri)`.
+///
+/// `layout` chooses how each page's plain text is ordered, and never
+/// touches `markdown` (byte-identical across modes). `"raw"` (the default)
+/// is pdf_oxide's own assembly, byte-identical to every pre-existing call.
+/// `"visual"` reads the page's detected text flows one at a time — column,
+/// crossing-band, and paragraph-gap boundaries become block breaks — so a
+/// tight gutter or a title split across runs cannot interleave two columns;
+/// a page whose layout cannot be determined falls back to `"raw"` byte for
+/// byte, and no `/Link` action or URI is ever read into the text. A
+/// non-`str` value is a `TypeError` and a string outside the vocabulary a
+/// `ValueError`, both naming `layout`, raised under the GIL before any file
+/// is read or decrypted.
 ///
 /// `backend` names the engine lane, the same vocabulary the conversion
 /// pair takes: `"auto"` (the default; the native layer takes `None` as
@@ -501,6 +693,7 @@ impl PdfClassification {
     password = None,
     backend = None,
     max_bytes = None,
+    layout = None,
 ))]
 pub fn pdf_extract(
     py: Python<'_>,
@@ -509,6 +702,7 @@ pub fn pdf_extract(
     password: Option<&Bound<'_, PyAny>>,
     backend: Option<&Bound<'_, PyAny>>,
     max_bytes: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = preserve_explicit_none)] layout: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<(Vec<String>, String)> {
     let source = parse_source(path, data, "pdf_extract")?;
     let password = parse_password(password)?;
@@ -519,10 +713,12 @@ pub fn pdf_extract(
         ));
     }
     let max_bytes = parse_max_bytes(max_bytes)?;
+    let options = tors::pdf_impl::PdfTextOptions::new(parse_text_layout(layout)?);
     let extracted = py
         .detach(move || {
             let bytes = source.into_bytes(max_bytes)?;
-            tors::pdf_impl::extract(bytes, password.as_deref()).map_err(PdfLaneError::Pdf)
+            tors::pdf_impl::extract_with_options(bytes, password.as_deref(), options)
+                .map_err(PdfLaneError::Pdf)
         })
         .map_err(pdf_lane_error)?;
     Ok((extracted.pages, extracted.markdown))
@@ -846,12 +1042,12 @@ pub fn pdf_page_markdown(
 }
 
 /// `tors.documents.pdf_page_text(path, data=None, password=None,
-/// backend="auto", pages=None, max_bytes=None) -> list[str]` (or
-/// `pdf_page_text(data=...)`): read a PDF and return one plain-text string per
-/// selected page: pdf_oxide's per-page text layer, from ONE open and ONE parse
-/// instead of a reopen per page. The standalone form of the per-page text
-/// `pdf_extract` returns as its first element, for a caller that wants the
-/// text and nothing else.
+/// backend="auto", pages=None, max_bytes=None, layout="raw") -> list[str]`
+/// (or `pdf_page_text(data=...)`): read a PDF and return one plain-text
+/// string per selected page: pdf_oxide's per-page text layer, from ONE open
+/// and ONE parse instead of a reopen per page. The standalone form of the
+/// per-page text `pdf_extract` returns as its first element, for a caller
+/// that wants the text and nothing else.
 ///
 /// `pages=None` (the default) returns one entry per physical page in document
 /// order, parallel to `pdf_page_count`/`pdf_page_labels`/`pdf_page_markdown`;
@@ -865,9 +1061,10 @@ pub fn pdf_page_markdown(
 /// skipping it omits that entry, so carry the normalized physical indices when
 /// mapping a subset back to the full document.
 ///
-/// The cross-surface oracle: for the same selection, the list is byte-identical
-/// to `pdf_extract(...)[0]` (whole document) or its entries at the normalized
-/// indices (a subset): both are the same `extract_text(page)` sequence.
+/// The cross-surface oracle: for the same selection and `layout=`, the list is
+/// byte-identical to `pdf_extract(..., layout=...)[0]` (whole document) or its
+/// entries at the normalized indices (a subset): both use the same per-page
+/// text rule under the same option.
 ///
 /// `backend` names the engine lane, the same vocabulary the conversion pair
 /// takes: `"auto"` (the default; the native layer takes `None` as the same
@@ -888,6 +1085,16 @@ pub fn pdf_page_markdown(
 /// read or copied. `None` (the default) still runs no lane-specific policy on
 /// the pdf lane: the pdf lane reads under [`MAX_INPUT_READ`], the finite
 /// 512 MiB backstop, a memory-safety floor rather than a lane policy.
+///
+/// `layout` chooses how each page's text is ordered: `"raw"` (the default,
+/// pdf_oxide's own assembly) or `"visual"` (the page's detected text flows
+/// read one at a time, falling back to `"raw"` byte for byte where the
+/// layout cannot be determined). It is `pdf_extract`'s option with the same
+/// contract, so a per-page selection under the same layout is byte-identical
+/// to `pdf_extract(..., layout=<same>)[0]` at the normalized indices. A
+/// non-`str` value is a `TypeError` and a string outside the vocabulary a
+/// `ValueError`, both naming `layout`, raised under the GIL before any file
+/// is read or decrypted.
 ///
 /// Errors: `OSError` for a missing/unreadable file, `ValueError` for bytes
 /// that do not parse as a PDF, `ValueError` naming `path` for a
@@ -910,7 +1117,12 @@ pub fn pdf_page_markdown(
     backend = None,
     pages = None,
     max_bytes = None,
+    layout = None,
 ))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pyo3 pyfunction requires flat Rust parameters matching the Python API"
+)]
 pub fn pdf_page_text(
     py: Python<'_>,
     path: Option<&Bound<'_, PyAny>>,
@@ -919,6 +1131,7 @@ pub fn pdf_page_text(
     backend: Option<&Bound<'_, PyAny>>,
     pages: Option<&Bound<'_, PyAny>>,
     max_bytes: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = preserve_explicit_none)] layout: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Vec<String>> {
     let source = parse_source(path, data, "pdf_page_text")?;
     let password = parse_password(password)?;
@@ -928,12 +1141,14 @@ pub fn pdf_page_text(
     }
     let pages = parse_pages(pages)?;
     let max_bytes = parse_max_bytes(max_bytes)?;
+    let options = tors::pdf_impl::PdfTextOptions::new(parse_text_layout(layout)?);
     let pages_text = py.detach(move || -> Result<Vec<String>, PdfLaneError> {
         let bytes = source.into_bytes(max_bytes)?;
-        Ok(tors::pdf_impl::page_text(
+        Ok(tors::pdf_impl::page_text_with_options(
             bytes,
             pages.as_deref(),
             password.as_deref(),
+            options,
         )?)
     });
     pages_text.map_err(pdf_lane_error)
@@ -1550,7 +1765,15 @@ impl PageGeometry {
 /// -> list[PageLayout]` (or `page_layout(data=...)`): the layout probe —
 /// per unit of the resolved format's geometry lane, the unit's geometry
 /// plus, for PDF pages, the page's text spans, text lines, and image
-/// boxes, all in the page's declared render space, from ONE open.
+/// boxes, all in the page's declared render space, from ONE open; PDF
+/// pages whose column structure the detector can determine also carry
+/// the page's `columns` (the structural column evidence, the same verdict
+/// `PageClassification.columns` reports) and `visual_order` (a full
+/// permutation of `0..len(spans)` in visual reading order, `None` exactly
+/// when `columns` is). `spans` and `lines` stay in the engine's own order,
+/// untouched, so `TextChar.span_index` keeps indexing `spans` exactly as
+/// `page_text_chars` reports it; read a page in visual order by iterating
+/// `visual_order` (the order `pdf_page_text(layout="visual")` renders).
 ///
 /// The coordinate space (every box-bearing class here states it):
 /// "points, bottom-left origin of the page's render space; y is the
@@ -1713,7 +1936,7 @@ impl PageGeometry {
 /// tokens succeed with geometry intact and empty lists.
 ///
 /// Deliberate deviation from the `PdfClassification` wrapper precedent,
-/// the same one `page_geometry` states: these five classes are exposed
+/// the same one `page_geometry` states: these six classes are exposed
 /// DIRECTLY (no Python wrapper view) — the fields are floats, ints,
 /// bools, strs, and tuples, exactly as returned, nothing to re-type —
 /// and comparison is structural (`==` compares all fields; lists of
@@ -1784,7 +2007,7 @@ pub fn page_layout(
             .into_geometry_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
         let format = core_format_for_zero_budget(max_bytes, resolved, format);
-        documents_impl::page_layout_cow(
+        documents_impl::page_layout_with_analysis_cow(
             bytes,
             hint.as_deref(),
             format,
@@ -2055,7 +2278,9 @@ impl ImageBox {
 }
 
 /// One `page_layout` entry: the unit's geometry plus its text spans,
-/// lines, and image boxes in the page's render space.
+/// lines, and image boxes in the page's render space, with — on PDF pages
+/// whose column structure the detector can determine — the page's column
+/// evidence and visual reading order.
 ///
 /// Provenance rides ON the entry: `format` is the resolved format's
 /// vocabulary name (the `to_markdown` spelling — `resolved_name`'s, the
@@ -2065,14 +2290,15 @@ impl ImageBox {
 /// surfaces (no office engine exposes text/image boxes), while a blank or
 /// scanned PDF page looks identical in shape on the pdf lane. Every entry
 /// of one call carries the same name (the format resolves once, before any
-/// entry exists).
+/// entry exists). `columns`/`visual_order` are text-layout evidence, so
+/// every non-PDF row answers `None` for both.
 ///
 /// Exposed DIRECTLY (no Python wrapper view) — the same deliberate
 /// deviation from the `PdfClassification` wrapper precedent `PageGeometry`
 /// states; `==` is structural.
 #[pyclass(module = "_tors_documents")]
 pub struct PageLayout {
-    inner: tors::pdf_impl::PageLayoutData,
+    inner: tors::pdf_impl::AnalyzedPageLayout,
 }
 
 #[pymethods]
@@ -2082,7 +2308,7 @@ impl PageLayout {
     /// normalization reorders.
     #[getter]
     fn page_index(&self) -> usize {
-        self.inner.page_index
+        self.inner.layout.page_index
     }
 
     /// The resolved format's vocabulary name (``to_markdown``'s
@@ -2092,7 +2318,7 @@ impl PageLayout {
     /// surfaces; a blank or scanned PDF page looks identical.
     #[getter]
     fn format(&self) -> &str {
-        &self.inner.format
+        &self.inner.layout.format
     }
 
     /// The unit's declared render box (the `page_geometry` entry):
@@ -2103,7 +2329,7 @@ impl PageLayout {
     /// with `ValueError`.
     #[getter]
     fn geometry(&self) -> Option<PageGeometry> {
-        self.inner.geometry.map(|box_| PageGeometry {
+        self.inner.layout.geometry.map(|box_| PageGeometry {
             inner: documents_impl::PageGeometry::from_page_box(box_),
         })
     }
@@ -2111,10 +2337,14 @@ impl PageLayout {
     /// The unit's text spans, reading order (PDF pages only; office
     /// units carry empty lists — no office engine exposes text boxes;
     /// the entry's `format` field is the provenance that tells the
-    /// office case from a blank/scanned PDF page).
+    /// office case from a blank/scanned PDF page). The engine's own order,
+    /// untouched: `TextChar.span_index` indexes into this list exactly as
+    /// `page_text_chars` reports it. `visual_order` is the permutation that
+    /// gives these spans the page's visual reading order.
     #[getter]
     fn spans(&self) -> Vec<TextSpan> {
         self.inner
+            .layout
             .spans
             .iter()
             .map(|s| TextSpan { inner: s.clone() })
@@ -2123,10 +2353,12 @@ impl PageLayout {
 
     /// The unit's text lines, reading order, words nested (PDF pages
     /// only; office units carry empty lists — the entry's `format`
-    /// field is the provenance the class docstring points at).
+    /// field is the provenance the class docstring points at). The
+    /// engine's own order, untouched, like `spans`.
     #[getter]
     fn lines(&self) -> Vec<TextLine> {
         self.inner
+            .layout
             .lines
             .iter()
             .map(|l| TextLine { inner: l.clone() })
@@ -2141,13 +2373,31 @@ impl PageLayout {
     #[getter]
     fn images(&self) -> Vec<ImageBox> {
         self.inner
+            .layout
             .images
             .iter()
             .map(|i| ImageBox { inner: i.clone() })
             .collect()
     }
 
-    /// Structural equality (all six fields).
+    /// The page's structural column evidence (`ColumnLayout`), or `None`
+    /// when the detector cannot determine it — the same verdict
+    /// `PageClassification.columns` reports for the same page.
+    #[getter]
+    fn columns(&self) -> Option<ColumnLayout> {
+        self.inner.columns.map(|inner| ColumnLayout { inner })
+    }
+
+    /// A full permutation of `0..len(spans)` in visual reading order,
+    /// `None` exactly when `columns` is `None`: `pdf_page_text(layout="visual")`
+    /// reads `spans[i]` in this order. Every index appears exactly once, so
+    /// a consumer can iterate it without a membership check.
+    #[getter]
+    fn visual_order(&self) -> Option<Vec<usize>> {
+        self.inner.visual_order.clone()
+    }
+
+    /// Structural equality (all eight fields).
     fn __eq__(&self, other: &Self) -> bool {
         self.inner == other.inner
     }
@@ -2159,18 +2409,29 @@ impl PageLayout {
         // list renderer (an uncapped repr printed every element;
         // a 4,288-char page's repr was 511,468 chars — the repr
         // of a container is a shape preview, not a serialization).
+        let columns = match self.inner.columns {
+            Some(columns) => column_layout_repr(&columns),
+            None => "None".to_string(),
+        };
+        let visual_order = match &self.inner.visual_order {
+            Some(order) => structure_list_repr(order, |index| index.to_string()),
+            None => "None".to_string(),
+        };
         format!(
-            "PageLayout(page_index={}, format={:?}, geometry={}, spans={}, lines={}, images={})",
-            self.inner.page_index,
-            self.inner.format,
-            match &self.inner.geometry {
+            "PageLayout(page_index={}, format={:?}, geometry={}, spans={}, lines={}, \
+             images={}, columns={}, visual_order={})",
+            self.inner.layout.page_index,
+            self.inner.layout.format,
+            match &self.inner.layout.geometry {
                 Some(box_) =>
                     page_geometry_repr(&documents_impl::PageGeometry::from_page_box(*box_,)),
                 None => "None".to_string(),
             },
-            structure_list_repr(&self.inner.spans, text_span_repr),
-            structure_list_repr(&self.inner.lines, text_line_repr),
-            structure_list_repr(&self.inner.images, image_box_repr),
+            structure_list_repr(&self.inner.layout.spans, text_span_repr),
+            structure_list_repr(&self.inner.layout.lines, text_line_repr),
+            structure_list_repr(&self.inner.layout.images, image_box_repr),
+            columns,
+            visual_order,
         )
     }
 }
@@ -7988,6 +8249,73 @@ fn parse_max_title_chars(max_title_chars: Option<&Bound<'_, PyAny>>) -> PyResult
     )
 }
 
+/// Preserve a supplied optional argument, including Python's `None`. PyO3's
+/// ordinary `Option` extraction maps both an omitted argument and an explicit
+/// `None` to Rust's `None`; this extractor runs only for a supplied argument, so
+/// the body's validator can reject explicit `None` without losing the omitted
+/// default. Validation stays in the body, after the family's earlier arguments,
+/// rather than jumping ahead of their refusals during PyO3 extraction.
+fn preserve_explicit_none<'a, 'py>(
+    value: &'a Bound<'py, PyAny>,
+) -> PyResult<Option<&'a Bound<'py, PyAny>>> {
+    Ok(Some(value))
+}
+
+/// Parse and validate the `treat_invisible_text_as_scanned=` flag under the
+/// GIL, before any work runs: `None` is the omitted argument's default, while
+/// an explicit Python `None` arrives as `Some` and is refused. Anything but a
+/// `bool` is a `TypeError` naming the argument and repr'ing the value. An `int`
+/// is refused even though Python's `bool` is its subclass: `1` is a different
+/// word for "yes", not the caller spelling this flag.
+fn parse_treat_invisible_text_as_scanned(value: Option<&Bound<'_, PyAny>>) -> PyResult<bool> {
+    let Some(value) = value else {
+        return Ok(false);
+    };
+    match value.cast::<PyBool>() {
+        Ok(flag) => Ok(flag.is_true()),
+        Err(_) => Err(PyTypeError::new_err(format!(
+            "treat_invisible_text_as_scanned must be a bool (the `true` that reports \
+             an OCR-sidecar text layer over a scan as the scan it is), not {}",
+            py_repr(value)
+        ))),
+    }
+}
+
+/// Parse and validate the `layout=` argument under the GIL, before any work
+/// runs: `None` is the omitted argument's default, while an explicit Python
+/// `None` arrives as `Some` and is refused. A non-str is a `TypeError` and a str
+/// outside the vocabulary (the empty string included, and `"paragraphs"`, which
+/// this release does not serve) a `ValueError`, both naming the argument and
+/// repr'ing the value (`parse_backend`'s convention).
+fn parse_text_layout(layout: Option<&Bound<'_, PyAny>>) -> PyResult<tors::pdf_impl::PdfTextLayout> {
+    use tors::pdf_impl::PdfTextLayout;
+    let Some(layout) = layout else {
+        return Ok(PdfTextLayout::Raw);
+    };
+    let name = layout
+        .cast::<PyString>()
+        .map_err(|_| {
+            PyTypeError::new_err(format!(
+                "layout must be one of ('raw', 'visual'), not {}",
+                py_repr(layout)
+            ))
+        })?
+        .to_str()
+        .map_err(|_| {
+            PyValueError::new_err(format!(
+                "layout must be valid Unicode (no lone surrogates), not {}",
+                py_repr(layout)
+            ))
+        })?;
+    match name {
+        "raw" => Ok(PdfTextLayout::Raw),
+        "visual" => Ok(PdfTextLayout::Visual),
+        other => Err(PyValueError::new_err(format!(
+            "layout must be one of ('raw', 'visual'), not {other:?}"
+        ))),
+    }
+}
+
 /// Parse and validate the `backend=` argument under the GIL, before any
 /// work runs: the house rule (invalid input raises before the detach, so
 /// nothing native ever runs for a call that will fail anyway). `None` (the
@@ -8392,6 +8720,7 @@ fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PageClassification>()?;
     m.add_class::<PageGeometry>()?;
     m.add_class::<PageLayout>()?;
+    m.add_class::<ColumnLayout>()?;
     m.add_class::<TextSpan>()?;
     m.add_class::<TextLine>()?;
     m.add_class::<Word>()?;

@@ -2559,6 +2559,36 @@ def generate_pdf_layout_baseline() -> bytes:
     return generate_pdf_layout(content)
 
 
+def generate_pdf_layout_columns() -> bytes:
+    """A two-column page under a full-width banner: six rows at 12 pt pitch
+    per column with a 26 pt gutter between them (left runs end at x≈203.4,
+    the right column starts at x=230), plus the banner's two runs 3 pt apart.
+    The verified `column_count == 2` shape the column evidence and the
+    `layout="visual"` reading order are pinned on."""
+    rows = [
+        "BT /F1 10 Tf 50 720 Td (annual review of the quarterly) Tj ET",
+        "BT /F1 10 Tf 190 720 Td (engineering program across both columns and the appendix) Tj ET",
+    ]
+    for row, suffix in enumerate(("one", "two", "three", "four", "five", "six")):
+        y = 700 - 12 * row
+        rows.append(f"BT /F1 10 Tf 50 {y} Td (left column body line number {suffix}) Tj ET")
+        rows.append(f"BT /F1 10 Tf 230 {y} Td (right column text line number {suffix}) Tj ET")
+    return generate_pdf_layout("\n".join(rows).encode("ascii"))
+
+
+def generate_pdf_layout_rail() -> bytes:
+    """Six body rows with a right-aligned short value on each row (x=560):
+    the rail the positive single-column guard keeps inline, so the page is a
+    verified `column_count == 1` whose visual order interleaves the value
+    with its own row rather than reading the whole rail after the prose."""
+    rows = []
+    for row in range(6):
+        y = 700 - 12 * row
+        rows.append(f"BT /F1 10 Tf 50 {y} Td (quarterly engineering report) Tj ET")
+        rows.append(f"BT /F1 10 Tf 560 {y} Td (12) Tj ET")
+    return generate_pdf_layout("\n".join(rows).encode("ascii"))
+
+
 def generate_pdf_layout_rotated(angle: int) -> bytes:
     """A horizontal run at (72, 700) on a page declared /Rotate `angle`:
     the forward-rule goldens ((700, 485.33, 24, 54.67) at 90;

@@ -2,7 +2,11 @@
 the backend and input-budget vocabulary the PDF-only probes share with the
 conversion pair, the in-memory ``data=`` entry and the ``/Annots`` link
 walk, the password door's fail-closed lane, ``pdf_security``'s
-reported-state carve-out, and the ``/PageLabels`` numbering tree.
+reported-state carve-out, the ``/PageLabels`` numbering tree, and the two new
+option arguments' contracts (``layout=``, ``treat_invisible_text_as_scanned=``)
+with the column evidence they rest on. The reading orders those options select
+are pinned by the PDF-surface suite, which owns ``pdf_extract`` and
+``pdf_page_text`` behaviour.
 
 These gates are PDF-specific — the cipher door, the ``/Annots`` walk, and the
 ``/PageLabels`` tree have no counterpart on the other formats — so they sit
@@ -27,6 +31,8 @@ from documents import (
     generate_docx_pgsz,
     generate_pdf_big,
     generate_pdf_blank,
+    generate_pdf_layout_columns,
+    generate_pdf_layout_rail,
     generate_pdf_mixed,
     generate_pdf_pages,
     generate_pdf_scanned_pages,
@@ -1311,3 +1317,205 @@ class TestPdfClassificationRepr:
         real = pdf_classify(data=generate_pdf_scanned_pages(5))
         guarded = PdfClassification(_FullListGuard(real._inner))
         assert repr(guarded) == repr(real)
+
+
+# --- the reading-order and classification option contracts ---------------------
+
+
+class TestPdfTextLayoutArgumentContract:
+    """The `layout=` argument's contract on `pdf_extract`/`pdf_page_text`
+    (sync and `aio`): the type-vs-value taxonomy and its position ahead of
+    the read and the encrypted door. The reading orders the argument selects
+    are pinned by the PDF-surface suite, which owns `pdf_extract` and
+    `pdf_page_text` behaviour."""
+
+    def test_the_layout_argument_convention_matches_the_backend_and_decode_parsers(
+        self,
+    ) -> None:
+        """The type-vs-value convention: a non-str (`None`, bool, int, bytes,
+        float) is a TypeError naming `layout`; a str outside the vocabulary — the
+        empty string, `"paragraphs"` (a later release's mode, not this one),
+        any other word — is a ValueError naming it; a lone surrogate is a
+        ValueError naming the Unicode rule. All under the GIL, so arbitrary
+        bytes carry the pin with no fixture."""
+        from tors_documents import _tors_documents as native
+
+        for call in (pdf_extract, pdf_page_text, native.pdf_extract, native.pdf_page_text):
+            for bad in (None, True, 1, 1.5, b"raw"):
+                with pytest.raises(TypeError, match="layout must be one of"):
+                    call(data=b"junk bytes", layout=bad)
+            for bad in ("", "nope", "paragraphs"):
+                with pytest.raises(ValueError, match="layout must be one of"):
+                    call(data=b"junk bytes", layout=bad)
+            with pytest.raises(ValueError, match="layout must be valid Unicode"):
+                call(data=b"junk bytes", layout="\ud800")
+
+        # The native defaults are Rust values supplied only for omitted
+        # arguments; they remain the public wrappers' raw behavior.
+        data = generate_pdf_layout_rail()
+        assert native.pdf_page_text(data=data) == pdf_page_text(data=data)
+        assert native.pdf_extract(data=data) == pdf_extract(data=data)
+
+    def test_the_layout_is_validated_before_the_read_and_the_encryption_door(
+        self,
+    ) -> None:
+        """An invalid `layout` is a contract failure, so it precedes the work:
+        it answers for a locked document (no door-check error), for bytes that
+        do not parse, and for a path that does not exist."""
+        locked = encrypted_pdf()
+        with pytest.raises(ValueError, match="layout must be one of"):
+            pdf_extract(data=locked, layout="paragraphs")
+        with pytest.raises(ValueError, match="layout must be one of"):
+            pdf_page_text(data=locked, layout="paragraphs")
+        with pytest.raises(ValueError, match="layout must be one of"):
+            pdf_page_text(data=b"junk bytes", layout="paragraphs")
+        with pytest.raises(ValueError, match="layout must be one of"):
+            pdf_page_text("no-such-file.pdf", layout="paragraphs")
+
+    def test_layout_keeps_the_family_argument_refusal_order(self) -> None:
+        """The new trailing argument validates after the source, backend,
+        selection, and budget contracts, not during PyO3's earlier extraction."""
+        with pytest.raises(ValueError, match="either path or data"):
+            pdf_extract("also-a-path.pdf", data=b"junk", layout="paragraphs")
+        with pytest.raises(ValueError, match="cannot serve"):
+            pdf_page_text(data=b"junk", backend="anydoc", layout="paragraphs")
+        with pytest.raises(ValueError, match="max_bytes must be positive"):
+            pdf_page_text(data=b"junk", max_bytes=0, layout="paragraphs")
+
+    def test_aio_carries_the_layout_through_the_thread_hop(self) -> None:
+        """Both aio modules forward the option unchanged, and the answer is
+        the sync answer."""
+        from tors_documents import aio as payload_aio
+
+        from tors.documents import aio as shim_aio
+
+        data = generate_pdf_layout_rail()
+        expected = pdf_page_text(data=data, layout="visual")
+        assert expected != pdf_page_text(data=data)
+        for aio_module in (payload_aio, shim_aio):
+            assert asyncio.run(aio_module.pdf_page_text(data=data, layout="visual")) == expected
+            assert asyncio.run(aio_module.pdf_extract(data=data, layout="visual"))[0] == expected
+            assert asyncio.run(
+                aio_module.pdf_page_text(None, data, None, "auto", None, None, "visual")
+            ) == expected
+            assert asyncio.run(
+                aio_module.pdf_extract(None, data, None, "auto", None, "visual")
+            )[0] == expected
+
+
+class TestPdfClassifyInvisibleTextFlag:
+    """The `treat_invisible_text_as_scanned=` argument's contract on
+    `pdf_classify` (sync and `aio`): a bool flag validated under the GIL
+    before the read or the door. The verdict it rewrites is pinned by the
+    classification-evidence suite, which owns the per-page answers."""
+
+    def test_the_flag_refuses_non_bools_under_the_gil(self) -> None:
+        """`True`/`False` (and the default) are accepted; every other value is
+        a TypeError naming the argument, raised before the encrypted door and
+        before the read."""
+        from tors_documents import _tors_documents as native
+
+        for call in (pdf_classify, native.pdf_classify):
+            for bad in (None, 1, 0, "true", b"true", 1.0):
+                with pytest.raises(TypeError, match="treat_invisible_text_as_scanned"):
+                    call(data=b"junk bytes", treat_invisible_text_as_scanned=bad)
+                with pytest.raises(TypeError, match="treat_invisible_text_as_scanned"):
+                    call(data=encrypted_pdf(), treat_invisible_text_as_scanned=bad)
+        data = generate_pdf_mixed()
+        kept = pdf_classify(data=data)
+        assert native.pdf_classify(data=data).pages == kept.pages
+        assert pdf_classify(data=data, treat_invisible_text_as_scanned=False).pages == kept.pages
+        promoted = pdf_classify(data=data, treat_invisible_text_as_scanned=True)
+        assert promoted.page_count == kept.page_count
+        assert promoted.pages == kept.pages
+
+    def test_the_flag_keeps_the_family_argument_refusal_order(self) -> None:
+        """The strict flag does not jump ahead of the source, backend, or
+        budget refusals merely because PyO3 can extract arguments eagerly."""
+        with pytest.raises(ValueError, match="either path or data"):
+            pdf_classify(
+                "also-a-path.pdf",
+                data=b"junk",
+                treat_invisible_text_as_scanned=None,
+            )
+        with pytest.raises(ValueError, match="cannot serve"):
+            pdf_classify(
+                data=b"junk",
+                backend="anydoc",
+                treat_invisible_text_as_scanned=None,
+            )
+        with pytest.raises(ValueError, match="max_bytes must be positive"):
+            pdf_classify(
+                data=b"junk",
+                max_bytes=0,
+                treat_invisible_text_as_scanned=None,
+            )
+
+    def test_aio_carries_the_flag_through_the_thread_hop(self) -> None:
+        """Both aio modules forward the flag unchanged, and the answer is the
+        sync answer."""
+        from tors_documents import aio as payload_aio
+
+        from tors.documents import aio as shim_aio
+
+        data = generate_pdf_mixed()
+        expected = pdf_classify(data=data, treat_invisible_text_as_scanned=True)
+        for aio_module in (payload_aio, shim_aio):
+            carried = asyncio.run(
+                aio_module.pdf_classify(data=data, treat_invisible_text_as_scanned=True)
+            )
+            assert carried.page_kinds == expected.page_kinds
+            assert carried.pages == expected.pages
+            positional = asyncio.run(
+                aio_module.pdf_classify(None, data, None, "auto", None, True)
+            )
+            assert positional.page_kinds == expected.page_kinds
+            assert positional.pages == expected.pages
+
+
+class TestPdfColumnEvidence:
+    """The column evidence as a Python value: `ColumnLayout` equality and
+    repr, `PageClassification.columns` agreeing with `PageLayout.columns` for
+    the same bytes, and the classification repr carrying the evidence."""
+
+    def test_the_column_layout_is_a_structural_value_with_a_python_repr(self) -> None:
+        data = generate_pdf_layout_columns()
+        columns = page_layout(data=data)[0].columns
+        assert columns is not None
+        same = page_layout(data=data)[0].columns
+        assert columns == same
+        assert columns != page_layout(data=generate_pdf_layout_rail())[0].columns
+        # The Python shape: named fields in declaration order, the gutter as a
+        # tuple (never Rust's `Some(…)`), never the struct debug spelling.
+        columns_repr = repr(columns)
+        assert columns_repr.startswith("ColumnLayout(column_count=2, gutter=(")
+        assert "Some(" not in columns_repr, columns_repr
+        assert columns_repr.index("left_line_count=") < columns_repr.index("right_line_count=")
+        assert columns_repr.index("vertical_overlap_ratio=") < columns_repr.index("crossing_ratio=")
+        assert columns_repr.endswith(")")
+
+    def test_classification_and_layout_report_the_same_column_evidence(self) -> None:
+        """One detector, one verdict: the classification's evidence for a page
+        equals the layout probe's for the same bytes, and the classification
+        repr carries that same `ColumnLayout` shape."""
+        data = generate_pdf_layout_columns()
+        classified = pdf_classify(data=data).pages[0]
+        laid_out = page_layout(data=data)[0].columns
+        assert classified.columns is not None
+        assert classified.columns == laid_out
+        assert repr(classified.columns) == repr(laid_out)
+        assert "columns=ColumnLayout(column_count=2" in repr(classified), repr(classified)
+
+        # A page the classifier cannot lay out says so in the same repr slot.
+        (blank_page,) = pdf_classify(data=generate_pdf_blank()).pages
+        assert blank_page.columns is None
+        assert repr(blank_page).endswith("columns=None)"), repr(blank_page)
+
+    def test_non_pdf_rows_report_no_text_layout_evidence(self) -> None:
+        """The evidence is text layout, so an office row answers `None` for
+        both fields: the absence of a text surface is stated, never fabricated
+        as a single column."""
+        (office,) = page_layout(data=generate_docx_pgsz())
+        assert office.format == "docx"
+        assert office.columns is None
+        assert office.visual_order is None

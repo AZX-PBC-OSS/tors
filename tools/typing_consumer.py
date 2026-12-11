@@ -205,6 +205,10 @@ match classified_reason:
         assert_never(classified_reason)
 assert classified_chars > 0 and classified_text_area >= 0.0 and classified_image_area == 0.0
 assert classified_invisible == 0.0 and classified_garbled == 0.0 and classified_paths >= 0
+promoted: tors.documents.PdfClassification = tors.documents.pdf_classify(
+    data=pdf_page, treat_invisible_text_as_scanned=True
+)
+assert promoted.pages == classified_pages
 
 # Every `pages=` union arm and optional keyword, on the 1-page fixture:
 # (0, 1) is a half-open range selecting page 0, so every arm yields the
@@ -262,6 +266,50 @@ assert (
     == page_text_none_kwargs
     == page_texts
 )
+
+# The plain-text reading-order option: `"raw"` is the default and the legacy
+# answer, `"visual"` reads the page's detected text flows one at a time.
+extracted_raw: tuple[list[str], str] = tors.documents.pdf_extract(
+    data=pdf_page, layout="raw"
+)
+extracted_visual: tuple[list[str], str] = tors.documents.pdf_extract(
+    data=pdf_page, layout="visual"
+)
+assert extracted_raw[1] == extracted_visual[1]
+page_text_visual: list[str] = tors.documents.pdf_page_text(data=pdf_page, layout="visual")
+assert page_text_visual == extracted_visual[0]
+
+# The column evidence those reading orders come from, on both types that
+# carry it: `PageClassification.columns` and `PageLayout.columns`.
+classified_columns: tors.documents.ColumnLayout | None = first_classified.columns
+if classified_columns is not None:
+    classified_column_count: int = classified_columns.column_count
+    classified_gutter: tuple[float, float] | None = classified_columns.gutter
+    classified_left_rows: int = classified_columns.left_line_count
+    classified_right_rows: int = classified_columns.right_line_count
+    classified_overlap: float | None = classified_columns.vertical_overlap_ratio
+    classified_crossing: float | None = classified_columns.crossing_ratio
+    assert classified_column_count in (1, 2)
+    assert classified_left_rows >= 0 and classified_right_rows >= 0
+    assert (classified_gutter is None) == (classified_column_count == 1)
+    assert (classified_overlap is None) == (classified_column_count == 1)
+    assert (classified_crossing is None) == (classified_column_count == 1)
+lay_out: list[tors.documents.PageLayout] = tors.documents.page_layout(data=pdf_page)
+layout_columns: tors.documents.ColumnLayout | None = lay_out[0].columns
+visual_order: list[int] | None = lay_out[0].visual_order
+if visual_order is not None:
+    assert sorted(visual_order) == list(range(len(lay_out[0].spans)))
+assert (layout_columns is None) == (visual_order is None)
+
+# The word-shape evidence: four optional ratios on every page.
+classified_fragmented: float | None = first_classified.fragmented_word_ratio
+classified_repeated: float | None = first_classified.consecutive_repeat_ratio
+classified_mean_length: float | None = first_classified.mean_word_length
+classified_run_together: float | None = first_classified.run_together_ratio
+assert classified_fragmented is None or 0.0 <= classified_fragmented <= 1.0
+assert classified_repeated is None or 0.0 <= classified_repeated <= 1.0
+assert classified_run_together is None or 0.0 <= classified_run_together <= 1.0
+assert classified_mean_length is None or classified_mean_length >= 0.0
 
 # The structure surface's xlsx cell-text knobs and markers, typed through
 # the shim's stubs: the per-cell cap rides the call and the flags narrow
@@ -376,6 +424,22 @@ async def _consume_aio() -> None:
         == aio_page_text_none_kwargs
         == page_texts
     )
+
+    # The reading-order option and the invisible-text flag ride the aio twins
+    # with the same types as their sync spellings.
+    aio_extracted_visual: tuple[list[str], str] = await tors.documents.aio.pdf_extract(
+        data=pdf_page, layout="visual"
+    )
+    assert aio_extracted_visual[1] == extracted_visual[1]
+    aio_page_text_visual: list[str] = await tors.documents.aio.pdf_page_text(
+        data=pdf_page, layout="visual"
+    )
+    assert aio_page_text_visual == extracted_visual[0]
+    aio_promoted: tors.documents.PdfClassification = await tors.documents.aio.pdf_classify(
+        data=pdf_page, treat_invisible_text_as_scanned=True
+    )
+    aio_promoted_pages: list[tors.documents.PageClassification] = aio_promoted.pages
+    assert aio_promoted_pages == classified_pages
 
 
 asyncio.run(_consume_aio())
@@ -837,3 +901,14 @@ if TYPE_CHECKING:
 
     tors.scrub_pii("text", rules=["invalid"])  # pyright: ignore[reportArgumentType]
     tors.scrub_pii_report("text", rules=["invalid"])  # pyright: ignore[reportArgumentType]
+
+    # `layout` is the closed set this release serves: the later `paragraphs`
+    # mode and any other word are not accepted yet on either surface or lane.
+    _ = tors.documents.pdf_extract(data=pdf_page, layout="paragraphs")  # pyright: ignore[reportArgumentType]
+    _ = tors.documents.pdf_page_text(data=pdf_page, layout="paragraphs")  # pyright: ignore[reportArgumentType]
+    _ = tors.documents.pdf_extract(data=pdf_page, layout="invalid")  # pyright: ignore[reportArgumentType]
+    _ = tors.documents.pdf_page_text(data=pdf_page, layout="invalid")  # pyright: ignore[reportArgumentType]
+    _ = tors.documents.aio.pdf_extract(data=pdf_page, layout="paragraphs")  # pyright: ignore[reportArgumentType]
+    _ = tors.documents.aio.pdf_page_text(data=pdf_page, layout="paragraphs")  # pyright: ignore[reportArgumentType]
+    _ = tors.documents.aio.pdf_extract(data=pdf_page, layout="invalid")  # pyright: ignore[reportArgumentType]
+    _ = tors.documents.aio.pdf_page_text(data=pdf_page, layout="invalid")  # pyright: ignore[reportArgumentType]

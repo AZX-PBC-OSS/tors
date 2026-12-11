@@ -1,7 +1,8 @@
 """The PDF surface (`pdf_extract`/`pdf_page_count`/`pdf_page_markdown`/
 `pdf_page_text`): correctness over real PDF bytes, the structure-preservation
-properties that motivated the surface (headings, links, column separation),
-error mapping, concurrent correctness under real parallelism (the GIL is
+properties that motivated the surface (headings, links, column separation,
+reading-order layout), error mapping, concurrent correctness under real
+parallelism (the GIL is
 released, so N threads run the native core simultaneously: the property pdfium
 does not have), and the GIL-release band, pinned with the suite's shared
 heartbeat methodology.
@@ -58,6 +59,9 @@ from documents import (
     PDF_TEXT,
     generate_pdf,
     generate_pdf_encrypted_dct,
+    generate_pdf_layout_columns,
+    generate_pdf_layout_rail,
+    generate_pdf_layout_rotated,
     generate_pdf_mixed,
     generate_pdf_scanned,
     generate_pdf_two_page,
@@ -756,6 +760,119 @@ class TestPdfPageText:
         asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(pdf_page_text, path)))
 
 
+def _two_column_visual_text() -> str:
+    """The two-column fixture's visual reading order: the banner, then the
+    left column top to bottom, then the right column, blocks separated by a
+    blank line."""
+    suffixes = ["one", "two", "three", "four", "five", "six"]
+    banner = (
+        "annual review of the quarterly engineering program across both "
+        "columns and the appendix"
+    )
+    left = [f"left column body line number {suffix}" for suffix in suffixes]
+    right = [f"right column text line number {suffix}" for suffix in suffixes]
+    return "\n\n".join([banner, "\n".join(left), "\n".join(right)])
+
+
+class TestPdfTextLayout:
+    """The `layout=` option on `pdf_extract`/`pdf_page_text` (sync and
+    `aio`): `"raw"` is the default and the legacy text, `"visual"` renders
+    the page's verified column structure in reading order, a page without a
+    verified layout falls back to `"raw"` byte for byte, and the markdown
+    element never moves. The argument's own type/value taxonomy and its
+    position ahead of the read live in the PDF-surfaces contract suite."""
+
+    def test_raw_is_the_default_and_the_legacy_text(self) -> None:
+        """`layout="raw"` is byte-identical to the pre-existing answer on
+        every surface, and the default is that same answer."""
+        for data in (
+            generate_pdf_two_page(),
+            generate_pdf_layout_columns(),
+            generate_pdf_layout_rail(),
+        ):
+            pages, markdown = pdf_extract(data=data)
+            assert pdf_extract(data=data, layout="raw") == (pages, markdown)
+            assert pdf_page_text(data=data) == pages
+            assert pdf_page_text(data=data, layout="raw") == pages
+
+    def test_visual_reads_a_verified_single_column_rail_inline(self) -> None:
+        """The rail page is a verified single column whose values sit on
+        their own row: the raw assembly reads every body line and then every
+        value, while visual order keeps each value on its entry's line. The
+        detected layout is pinned first, so the assertion cannot pass through
+        the raw fallback."""
+        data = generate_pdf_layout_rail()
+        (page,) = page_layout(data=data)
+        assert page.columns is not None
+        assert (page.columns.column_count, page.columns.left_line_count) == (1, 6)
+        assert page.columns.right_line_count == 0
+
+        raw = pdf_page_text(data=data)[0]
+        visual = pdf_page_text(data=data, layout="visual")[0]
+        assert visual == "\n".join(["quarterly engineering report 12"] * 6)
+        assert raw != visual, "the engine's own order is not the rail's row order"
+
+    def test_visual_reads_a_verified_two_column_page_column_by_column(self) -> None:
+        """The tight-gutter two-column page under a banner: the column
+        evidence reports two flows and a gutter corridor, `visual_order` is a
+        full permutation of the spans that puts the banner first and the left
+        column before the right, and the rendered text is the banner then one
+        column at a time."""
+        data = generate_pdf_layout_columns()
+        (page,) = page_layout(data=data)
+        assert page.columns is not None
+        assert page.columns.column_count == 2
+        gutter = page.columns.gutter
+        assert gutter is not None
+        gutter_x0, gutter_x1 = gutter
+        assert gutter_x1 - gutter_x0 < 50.0, (gutter_x0, gutter_x1)
+        assert (page.columns.left_line_count, page.columns.right_line_count) == (6, 6)
+
+        order = page.visual_order
+        assert order is not None
+        assert sorted(order) == list(range(len(page.spans)))
+        ordered_text = [page.spans[index].text for index in order]
+        assert ordered_text[0] == "annual review of the quarterly"
+        left_index = ordered_text.index("left column body line number one")
+        right_index = ordered_text.index("right column text line number one")
+        assert left_index < right_index
+
+        expected = _two_column_visual_text()
+        assert pdf_page_text(data=data, layout="visual") == [expected]
+        assert pdf_page_text(data=data)[0] != expected
+        # positional-or-keyword, after max_bytes, like every neighbour
+        assert pdf_page_text(None, data, None, "auto", None, None, "visual") == [expected]
+        assert pdf_extract(None, data, None, "auto", None, "visual")[0] == [expected]
+
+    def test_extract_and_page_text_agree_in_both_layouts(self) -> None:
+        """The cross-surface oracle, per layout: `pdf_page_text` is
+        `pdf_extract[0]` at the normalized indices under the same option, and
+        the markdown element never changes with the layout."""
+        data = generate_pdf_layout_columns()
+        for layout in ("raw", "visual"):
+            pages, _ = pdf_extract(data=data, layout=layout)
+            assert pdf_page_text(data=data, layout=layout) == pages
+        raw_markdown = pdf_extract(data=data)[1]
+        assert pdf_extract(data=data, layout="visual")[1] == raw_markdown
+
+        two_page = generate_pdf_two_page()
+        for layout in ("raw", "visual"):
+            whole = pdf_page_text(data=two_page, layout=layout)
+            subset = pdf_page_text(data=two_page, pages=[1], layout=layout)
+            assert subset == [whole[1]]
+            assert subset == [pdf_extract(data=two_page, layout=layout)[0][1]]
+
+    def test_visual_falls_back_to_raw_where_the_layout_is_unknown(self) -> None:
+        """A page the detector declines reads `"raw"` byte for byte in
+        `"visual"` mode, rather than a half-read page."""
+        rotated = generate_pdf_layout_rotated(90)
+        (page,) = page_layout(data=rotated)
+        assert page.columns is None
+        assert page.visual_order is None
+        assert pdf_page_text(data=rotated, layout="visual") == pdf_page_text(data=rotated)
+        assert pdf_extract(data=rotated, layout="visual") == pdf_extract(data=rotated)
+
+
 class TestConcurrency:
     def test_parallel_extracts_are_byte_identical(self, tmp_path: Path) -> None:
         """8 threads, one pdf_extract each, GIL released for every native pass:
@@ -938,8 +1055,10 @@ class TestMalformedPageTreesAndMaxPages:
 
 
 class TestPdfClassifyEvidence:
-    """Per-page classification evidence, fail-closed per-page error propagation,
-    ``ImageText`` hybrid routing, signal accuracy, immutability, and async parity."""
+    """Per-page classification evidence (the upstream signals, the word-shape
+    evidence, and the column evidence), fail-closed per-page error propagation,
+    ``ImageText`` hybrid routing, the invisible-text OCR policy, immutability,
+    and async parity."""
 
     @staticmethod
     def _gray_image_obj() -> bytes:
@@ -1155,6 +1274,25 @@ class TestPdfClassifyEvidence:
         assert p_blank.image_area_ratio == 0.0
         assert p_blank.vector_path_count == 0
 
+        # The word-shape evidence: measured on the pages that carry alphabetic
+        # text, absent where there is none to measure. `p_text` is a seven-word
+        # sentence (below the eight-word floor for the two count ratios) but
+        # past the 24-alphabetic-scalar floor for the length ratios.
+        assert p_text.fragmented_word_ratio is None
+        assert p_text.consecutive_repeat_ratio is None
+        assert p_text.mean_word_length is not None and p_text.mean_word_length > 4.0
+        assert p_text.run_together_ratio == 0.0
+        assert p_sidecar.fragmented_word_ratio == 0.0
+        assert p_sidecar.consecutive_repeat_ratio == 0.0
+        for textless in (p_scan, p_vector, p_blank):
+            assert textless.fragmented_word_ratio is None
+            assert textless.consecutive_repeat_ratio is None
+            assert textless.mean_word_length is None
+            assert textless.run_together_ratio is None
+        # A single text row is below the column detector's evidence floor: the
+        # additive evidence reports its absence rather than inventing a column.
+        assert p_text.columns is None
+
         # Immutability on every exposed field
         for attr in (
             "page_index",
@@ -1166,6 +1304,11 @@ class TestPdfClassifyEvidence:
             "invisible_text_ratio",
             "garbled_ratio",
             "vector_path_count",
+            "fragmented_word_ratio",
+            "consecutive_repeat_ratio",
+            "mean_word_length",
+            "run_together_ratio",
+            "columns",
         ):
             with pytest.raises(AttributeError):
                 setattr(p_text, attr, 0)
@@ -1213,7 +1356,14 @@ class TestPdfClassifyEvidence:
         assert text_repr.startswith(
             'PageClassification(page_index=0, kind="text", reason="native_text_high_confidence"'
         )
-        assert "vector_path_count=0)" in text_repr
+        # every added evidence field rides the repr in its Python spelling;
+        # this page is one text row, below the column detector's floor
+        assert "fragmented_word_ratio=" in text_repr, text_repr
+        assert "consecutive_repeat_ratio=" in text_repr, text_repr
+        assert "mean_word_length=" in text_repr, text_repr
+        assert "run_together_ratio=" in text_repr, text_repr
+        assert text_repr.endswith("columns=None)"), text_repr
+        assert "vector_path_count=0" in text_repr, text_repr
 
         # Async parity
         aio_cls = asyncio.run(documents_aio.pdf_classify(data=blob))
@@ -1224,6 +1374,101 @@ class TestPdfClassifyEvidence:
         assert aio_cls.has_text == cls.has_text
         assert aio_cls.image_only == cls.image_only
         assert aio_cls.pages == cls.pages
+
+    def test_treat_invisible_text_as_scanned_promotes_only_the_sidecar_scan(self) -> None:
+        """`treat_invisible_text_as_scanned=True` reports an upstream text-layer
+        page whose image covers the page and whose text is invisible `3 Tr`
+        drawing as the scan it is, before the routing answers are derived: the
+        sidecar page flips to `scanned` / `text_layer_below_threshold` and joins
+        `pages_needing_ocr`, while the born-digital page and the image-only scan
+        keep their own verdicts and no measured signal moves."""
+        import asyncio
+
+        from tors.documents import PageKind, pdf_classify
+        from tors.documents import aio as documents_aio
+
+        text_stream = self._stream_obj(
+            b"BT /F1 12 Tf 50 700 Td "
+            b"(Quarterly engineering report with clean native text.) Tj ET"
+        )
+        scan_stream = self._stream_obj(b"q 612 0 0 792 0 0 cm /Im0 Do Q")
+        sidecar_stream = self._stream_obj(
+            b"q 612 0 0 792 0 0 cm /Im0 Do Q\n"
+            b"BT /F1 12 Tf 3 Tr 50 700 Td "
+            b"(Searchable invisible OCR text layer over scanned page.) Tj ET"
+        )
+        blob = _objects_pdf(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [5 0 R 6 0 R 7 0 R] /Count 3 >>",
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                self._gray_image_obj(),
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> "
+                b"/MediaBox [0 0 612 792] /Contents 8 0 R >>",
+                b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im0 4 0 R >> >> "
+                b"/MediaBox [0 0 612 792] /Contents 9 0 R >>",
+                b"<< /Type /Page /Parent 2 0 R "
+                b"/Resources << /Font << /F1 3 0 R >> /XObject << /Im0 4 0 R >> >> "
+                b"/MediaBox [0 0 612 792] /Contents 10 0 R >>",
+                text_stream,
+                scan_stream,
+                sidecar_stream,
+            ]
+        )
+
+        kept = pdf_classify(data=blob)
+        assert kept.page_kinds == [PageKind.TEXT, PageKind.SCANNED, PageKind.TEXT]
+        assert kept.pages_needing_ocr == [1]
+
+        promoted = pdf_classify(data=blob, treat_invisible_text_as_scanned=True)
+        assert promoted.page_kinds == [PageKind.TEXT, PageKind.SCANNED, PageKind.SCANNED]
+        assert promoted.pages_needing_ocr == [1, 2]
+        assert promoted.has_text is True
+        assert promoted.image_only is False
+        assert kept.pages[2].reason == "native_text_high_confidence"
+        assert promoted.pages[2].reason == "text_layer_below_threshold"
+        # The overlay reinterprets the verdict; it never re-measures the page.
+        assert [
+            (
+                page.text_char_count,
+                page.text_area_ratio,
+                page.image_area_ratio,
+                page.invisible_text_ratio,
+                page.garbled_ratio,
+                page.fragmented_word_ratio,
+                page.consecutive_repeat_ratio,
+                page.mean_word_length,
+                page.run_together_ratio,
+                page.columns,
+            )
+            for page in kept.pages
+        ] == [
+            (
+                page.text_char_count,
+                page.text_area_ratio,
+                page.image_area_ratio,
+                page.invisible_text_ratio,
+                page.garbled_ratio,
+                page.fragmented_word_ratio,
+                page.consecutive_repeat_ratio,
+                page.mean_word_length,
+                page.run_together_ratio,
+                page.columns,
+            )
+            for page in promoted.pages
+        ]
+        # The flag is positional-or-keyword, after max_bytes, like every
+        # neighbour, and the aio twin carries it through the same path.
+        positional = pdf_classify(None, blob, None, "auto", None, True)
+        assert positional.page_kinds == promoted.page_kinds
+        assert positional.pages_needing_ocr == promoted.pages_needing_ocr
+        assert positional.pages == promoted.pages
+        aio_promoted = asyncio.run(
+            documents_aio.pdf_classify(data=blob, treat_invisible_text_as_scanned=True)
+        )
+        assert aio_promoted.page_kinds == promoted.page_kinds
+        assert aio_promoted.pages_needing_ocr == promoted.pages_needing_ocr
+        assert aio_promoted.pages == promoted.pages
 
     def test_corrupt_flate_image_stream_pins_upstream_best_effort_limit(self) -> None:
         import zlib
