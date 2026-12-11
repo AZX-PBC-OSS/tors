@@ -31,11 +31,11 @@
   backstop), while an explicit ``format="msg"`` answers the single-flow
   unit without reading the body at all.
 - Zero-copy ``data=`` reads: a caller's ``bytes`` buffer reaches the
-  borrow-only lanes and the pre-engine refusals as a borrow, so
-  ``html_title(data=...)``, a conversion refusal, a structure refusal, and a
-  geometry no-geometry ``format=`` fast path all peak far below the buffer
-  size, while the pdf/office lanes (whose readers take an owned buffer) still
-  materialize it.
+  borrow-only lanes and pre-engine refusals as a borrow, so
+  ``html_title(data=...)``, pre-engine conversion/explicit-budget/structure
+  refusals, and a no-geometry ``format=`` fast path all peak far below the
+  buffer size (the pdf and office lanes are excluded here because their
+  readers require an owned buffer).
 - Shared binding views: eight HELD answers from a ``PageImagesData`` /
   ``XlsxStructure`` / ``DocxStructure`` / ``HtmlStructure`` getter cost the
   wrapper handles, not eight copies of the payload, and a leaf retained across
@@ -1446,11 +1446,85 @@ class TestSniffStaysMemoryBounded:
             f"(cap {_SNIFF_RSS_DELTA_CAP_KIB} KiB):\n{report}"
         )
 
+    def test_sniff_dense_zip32_signature_flood_stays_memory_bounded(
+        self, tmp_path: Path
+    ) -> None:
+        """A ~24 MiB buffer dense with central-directory signatures followed
+        by multi-decoy ZIP32 EOCDs exhausts the direct scan budget and builds
+        the stride-spaced sparse index while staying well under the RSS cap."""
+        dense_bytes = 20 * 1024 * 1024
+        gap_bytes = 4 * 1024 * 1024
+        eocd = b"PK\x05\x06" + struct.pack("<HHHHIIH", 0, 0, 1, 1, 0, dense_bytes, 0)
+        path = tmp_path / "zip32_sig_flood.bin"
+        with path.open("wb") as handle:
+            handle.write(b"PK\x01\x02" * (dense_bytes // 4))
+            handle.write(b"\x00" * gap_bytes)
+            handle.write(eocd * 8)
+
+        done = _run_subprocess(_SNIFF_MEMORY_CHILD, str(path), timeout=30.0)
+        report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+        assert done.returncode not in _KILLED_RCS, f"sniff child died by signal:\n{report}"
+        assert done.returncode == 0, f"sniff child failed:\n{report}"
+
+        detected, delta_kib, source = _parse_sniff_memory_report(done.stdout)
+        assert detected == "None", (
+            f"expected None for dense ZIP32 signature flood, got {detected!r}:\n{report}"
+        )
+        peak_rss.skip_unmeasurable_peak(source)
+        assert delta_kib < _SNIFF_RSS_DELTA_CAP_KIB, (
+            f"sniff grew VmHWM by {delta_kib} KiB on a 24 MiB ZIP32 signature flood "
+            f"(cap {_SNIFF_RSS_DELTA_CAP_KIB} KiB):\n{report}"
+        )
+
+    def test_sniff_dense_zip64_signature_flood_stays_memory_bounded(
+        self, tmp_path: Path
+    ) -> None:
+        """A ~24 MiB buffer dense with ZIP64 EOCD signatures followed by
+        multi-decoy ZIP64 locators exhausts the direct scan budget and builds
+        the bounded first-match-per-locator map without unbounded growth."""
+        record = b"PK\x06\x06" + struct.pack("<QIIQQQQ", 44, 0, 1, 0, 0, 0, 0)
+        dense_records = (20 * 1024 * 1024) // len(record)
+        dense_bytes = dense_records * len(record)
+        gap_bytes = 4 * 1024 * 1024
+        locator = b"PK\x06\x07" + struct.pack("<IQI", 0, dense_bytes, 1)
+        sentinel_eocd = b"PK\x05\x06" + struct.pack(
+            "<HHHHIIH", 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0
+        )
+        path = tmp_path / "zip64_sig_flood.bin"
+        with path.open("wb") as handle:
+            handle.write(record * dense_records)
+            handle.write(b"\x00" * gap_bytes)
+            handle.write((locator + sentinel_eocd) * 8)
+
+        done = _run_subprocess(_SNIFF_MEMORY_CHILD, str(path), timeout=30.0)
+        report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+        assert done.returncode not in _KILLED_RCS, f"sniff child died by signal:\n{report}"
+        assert done.returncode == 0, f"sniff child failed:\n{report}"
+
+        detected, delta_kib, source = _parse_sniff_memory_report(done.stdout)
+        assert detected == "None", (
+            f"expected None for dense ZIP64 signature flood, got {detected!r}:\n{report}"
+        )
+        peak_rss.skip_unmeasurable_peak(source)
+        assert delta_kib < _SNIFF_RSS_DELTA_CAP_KIB, (
+            f"sniff grew VmHWM by {delta_kib} KiB on a 24 MiB ZIP64 signature flood "
+            f"(cap {_SNIFF_RSS_DELTA_CAP_KIB} KiB):\n{report}"
+        )
+
 
 # --- Streaming HTML title decoding ------------------------------------------
 
 
-_HTML_TITLE_RSS_DELTA_CAP_KIB = 48 * 1024
+# Per-lane incremental VmHWM ceilings for a 24 MiB windows-1252 page whose
+# title closes in the head (an eager transcode expands to 48 MiB of UTF-8,
+# peaking at ~48 MiB on the borrowed data lane and ~72 MiB on the path lane):
+# each cap leaves >30 MiB margin below the eager-transcode regression while
+# staying tight to its own lane's honest baseline (~0 MiB on data, ~24 MiB on
+# path).
+_HTML_TITLE_RSS_DELTA_CAPS_KIB: dict[str, int] = {
+    "data": 16 * 1024,
+    "path": 40 * 1024,
+}
 
 _HTML_TITLE_MEMORY_CHILD = (
     peak_rss.CHILD_PEAK_KIB
@@ -1516,10 +1590,11 @@ class TestHtmlTitleTranscodeStaysBounded:
 
         delta_kib, source = _parse_html_title_memory_report(done.stdout)
         peak_rss.skip_unmeasurable_peak(source)
-        assert delta_kib < _HTML_TITLE_RSS_DELTA_CAP_KIB, (
+        cap_kib = _HTML_TITLE_RSS_DELTA_CAPS_KIB[lane]
+        assert delta_kib < cap_kib, (
             f"html_title ({lane}=) grew VmHWM by {delta_kib} KiB on a 24 MiB "
             f"windows-1252 page whose title closes in the head (cap "
-            f"{_HTML_TITLE_RSS_DELTA_CAP_KIB} KiB): the body was transcoded:\n{report}"
+            f"{cap_kib} KiB): the body was transcoded:\n{report}"
         )
 
 
