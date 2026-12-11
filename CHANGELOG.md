@@ -1,5 +1,67 @@
 # Changelog
 
+## [0.24.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.23.4...v0.24.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **redactor:** `CompiledRedactor::contains` (Rust) and `WasmRedactor::contains` (WASM) now return a fallible `Result<bool, ...>` instead of `bool` so `max_input_chars` overflow is surfaced uniformly under the default `"throw"` policy. In `@azx-pbc/tors`, `CompiledRedactor.findSpans(text, resolveOverlaps)` now validates `resolveOverlaps` strictly as a boolean (`invalid_argument` on non-boolean values such as `null` or strings instead of implicit coercion).
+* **scrub:** `LOG_RULES_ALL` and `rules="all"` in `scrub_log_text` (Rust, Python, and `@azx-pbc/tors`) now include the opt-in `uri_userinfo_full` and `bare_bearer` rules (`12` -> `14` rules). `LOG_RULES_DEFAULT` and default `scrub_log_text(text)` behavior are unchanged.
+* **secrets:** pii:api_keys and secret:* scanners now redact unambiguous vendor-prefixed secrets immediately preceded by '-' (e.g. foo-ghp_..., prefix-AKIA..., id-xoxb-...).
+* **pii:** pii:credit_card no longer matches card-digit runs directly glued to ASCII alphanumeric characters (e.g. VISA4111..., ...1111exp, hex commit SHAs).
+* **scrub:** scrub_log_text() / scrubLogText() now redact Cookie: and Set-Cookie: headers by default and mask aws_secret_access_key= in the shared uri_query_creds / conninfo rules; Rust tors_core::scrub_impl::LogRule adds the CookieHeaders variant.
+* **documents:** `pdf_classify` now raises `ValueError` (or `OSError` on I/O errors) when `pdf_oxide` surfaces a per-page classification error instead of silently reporting `"empty"`, and Rust `tors_core::pdf_impl::Classification` now carries a public `pages: Vec<PageClassification>` field.
+* **documents:** `page_layout` now raises `ValueError` (or `OSError` on I/O errors) when `pdf_oxide` surfaces a page-tree, page-box, content, or resource error on any selected page instead of returning a blank entry. Callers that need healthy pages from a partially damaged PDF can retry per page with `pages=[i]`.
+* **documents:** `Backend`, `Format`, and `PageKind` now inherit from `enum.StrEnum`, so `str(member)` and `f"{member}"` return the member value (e.g. `"docx"`) instead of `"Format.DOCX"`.
+
+### Features
+
+* **documents:** add bounded Outlook .msg extraction and structure support ([#319](https://github.com/AZX-PBC-OSS/tors/issues/319)) ([3f96c04](https://github.com/AZX-PBC-OSS/tors/commit/3f96c0442fb5f8674ca9c5fbd23ee624b118d3b1))
+* **documents:** add standalone pdf_page_text and aio twin ([#352](https://github.com/AZX-PBC-OSS/tors/issues/352)) ([f95e059](https://github.com/AZX-PBC-OSS/tors/commit/f95e059e686c53cb0d8c87a2aad72d8da24b28dc)), closes [#336](https://github.com/AZX-PBC-OSS/tors/issues/336)
+* **documents:** decode Excel numFmt temporal cells and bound XlsxStructure cell text ([#316](https://github.com/AZX-PBC-OSS/tors/issues/316)) ([7acfec3](https://github.com/AZX-PBC-OSS/tors/commit/7acfec3529b02c4be195546824d111c9cd7ea615))
+* **documents:** expose single-open per-page PDF Markdown (pdf_page_markdown) ([#312](https://github.com/AZX-PBC-OSS/tors/issues/312)) ([2fc1948](https://github.com/AZX-PBC-OSS/tors/commit/2fc1948007998c24d2026be3a6ebb7561dc10072))
+* **eval:** support duplicates="preserve_positions" across IR metrics ([#349](https://github.com/AZX-PBC-OSS/tors/issues/349)) ([2c51da7](https://github.com/AZX-PBC-OSS/tors/commit/2c51da72b2e90d2cc20789a0fdac444f43e36817)), closes [#320](https://github.com/AZX-PBC-OSS/tors/issues/320)
+* **redaction:** add optional Unicode simple casefolding (case_fold="unicode") to CompiledKeyMatcher ([#365](https://github.com/AZX-PBC-OSS/tors/issues/365)) ([1746235](https://github.com/AZX-PBC-OSS/tors/commit/1746235e9175d8f2150e810fa4df687bd14293f8))
+* **redaction:** add split_camel_case, separator_equivalence, and Aho-Corasick to CompiledKeyMatcher ([#356](https://github.com/AZX-PBC-OSS/tors/issues/356)) ([73a1fa4](https://github.com/AZX-PBC-OSS/tors/commit/73a1fa42bf25a9f802037bea220f2199d63079d6)), closes [#331](https://github.com/AZX-PBC-OSS/tors/issues/331) [#332](https://github.com/AZX-PBC-OSS/tors/issues/332)
+* **redactor:** add max_input_chars, fail-closed overflow mode, and find_spans_folded ([#359](https://github.com/AZX-PBC-OSS/tors/issues/359)) ([fa5155c](https://github.com/AZX-PBC-OSS/tors/commit/fa5155c2dc59f12c1958b210e291d3efd1a0c29a)), closes [#334](https://github.com/AZX-PBC-OSS/tors/issues/334) [#338](https://github.com/AZX-PBC-OSS/tors/issues/338)
+* **scrub:** add cookie_headers default rule and promote aws_secret_access_key ([#329](https://github.com/AZX-PBC-OSS/tors/issues/329)) ([09c9c23](https://github.com/AZX-PBC-OSS/tors/commit/09c9c234f843332456a51423845009bc4fafcd6a))
+* **scrub:** add opt-in uri_userinfo_full and bare_bearer log rules ([#358](https://github.com/AZX-PBC-OSS/tors/issues/358)) ([7d10022](https://github.com/AZX-PBC-OSS/tors/commit/7d10022f3c9c99ac35d80f4e8ff8ce86ba13ccb6)), closes [#330](https://github.com/AZX-PBC-OSS/tors/issues/330) [#333](https://github.com/AZX-PBC-OSS/tors/issues/333)
+* **secrets:** allow hyphen left boundary before unambiguous secret prefixes ([#348](https://github.com/AZX-PBC-OSS/tors/issues/348)) ([dc48463](https://github.com/AZX-PBC-OSS/tors/commit/dc48463e854dfa177dddf1e6213e38a4636bdb71)), closes [#324](https://github.com/AZX-PBC-OSS/tors/issues/324)
+* **text:** add grapheme-safe suffix truncation (truncate_suffix_to_bounds) ([#350](https://github.com/AZX-PBC-OSS/tors/issues/350)) ([51ad8f2](https://github.com/AZX-PBC-OSS/tors/commit/51ad8f2ac4a54316d518f88db93ea774ece7917c)), closes [#321](https://github.com/AZX-PBC-OSS/tors/issues/321)
+* **text:** add whitespace-preserving nfkc_default_ignorable fold mode ([#351](https://github.com/AZX-PBC-OSS/tors/issues/351)) ([d4581ec](https://github.com/AZX-PBC-OSS/tors/commit/d4581ecff0bf4df1ce816cb1a7cef270b7247f0e)), closes [#323](https://github.com/AZX-PBC-OSS/tors/issues/323)
+
+
+### Bug Fixes
+
+* **documents:** decode HTML bytes via BOM, WHATWG meta prescan, UTF-8, and bounded chardetng ([#327](https://github.com/AZX-PBC-OSS/tors/issues/327)) ([c0e1499](https://github.com/AZX-PBC-OSS/tors/commit/c0e149938bf8ab471db5e6a6c7f4884891e05bed))
+* **documents:** fail closed on PDF page_layout engine errors ([#326](https://github.com/AZX-PBC-OSS/tors/issues/326)) ([717aef7](https://github.com/AZX-PBC-OSS/tors/commit/717aef7882ca0b5a3e926b80f2b4048454d5d1b8))
+* **documents:** fail closed on pdf_classify page errors and expose per-page evidence ([#328](https://github.com/AZX-PBC-OSS/tors/issues/328)) ([dd6bc5f](https://github.com/AZX-PBC-OSS/tors/commit/dd6bc5f8d71440890b826801476a12c1397fbe5f))
+* **documents:** harden sniff bounds, metered-lane precedence, and bounded reads ([#346](https://github.com/AZX-PBC-OSS/tors/issues/346)) ([9e41c8d](https://github.com/AZX-PBC-OSS/tors/commit/9e41c8d74428f5239207fe96f081842e71e986a3))
+* **documents:** migrate Backend, Format, and PageKind to StrEnum ([#325](https://github.com/AZX-PBC-OSS/tors/issues/325)) ([ced1f14](https://github.com/AZX-PBC-OSS/tors/commit/ced1f14c72a88daf0db3ffc0b64c9ae021fe42b5))
+* **pii:** enforce non-alphanumeric boundaries on credit_card ([#347](https://github.com/AZX-PBC-OSS/tors/issues/347)) ([989bb85](https://github.com/AZX-PBC-OSS/tors/commit/989bb85eb57d8558fb669a2e4e8d6eed48891d96)), closes [#322](https://github.com/AZX-PBC-OSS/tors/issues/322)
+* pre-release MSG HTML decoding, Arc views, scaling/cap test hardening, and strict Pyright scope ([#372](https://github.com/AZX-PBC-OSS/tors/issues/372)) ([892651d](https://github.com/AZX-PBC-OSS/tors/commit/892651d0c9698db63030d4cc4e3b0722d330f7c5))
+* **redaction:** canonicalize uri_userinfo before pg_detail_lines, support email usernames, and drop literal U+FFFD in nfkc_renderless ([#318](https://github.com/AZX-PBC-OSS/tors/issues/318)) ([1a1b243](https://github.com/AZX-PBC-OSS/tors/commit/1a1b2437e06dce57a1516f4cf35c7acfc3bdcfd1))
+* **tests:** remove brittle wall-clock test and dead scratchpad in gfm_strip_impl ([#313](https://github.com/AZX-PBC-OSS/tors/issues/313)) ([8acb20a](https://github.com/AZX-PBC-OSS/tors/commit/8acb20a0d205bc4379c9714e44d73787b9f66eb6))
+* **typing,toolchain:** pin Python 3.14.10 with CI UV_PYTHON, covariant JSONValue, generic rank_fuse/IR, and single-source _types ([#317](https://github.com/AZX-PBC-OSS/tors/issues/317)) ([89581e6](https://github.com/AZX-PBC-OSS/tors/commit/89581e619a83f3617586ea02b183636783a09f97))
+
+
+### Performance Improvements
+
+* **core:** eliminate quadratic core/JSON/redactor paths and harden PyO3 boundaries ([#369](https://github.com/AZX-PBC-OSS/tors/issues/369)) ([f8f09ac](https://github.com/AZX-PBC-OSS/tors/commit/f8f09acac10680143e4096c11a502c5a0df53324))
+* **documents:** eliminate quadratic documents/PDF paths and harden memory bounds ([#371](https://github.com/AZX-PBC-OSS/tors/issues/371)) ([45593c6](https://github.com/AZX-PBC-OSS/tors/commit/45593c61946d43b3bff898bd2195428bae8503ee))
+* **pdf:** interleave extract_text and to_markdown per page in pdf_extract ([#315](https://github.com/AZX-PBC-OSS/tors/issues/315)) ([0935ebf](https://github.com/AZX-PBC-OSS/tors/commit/0935ebf1c66e9a1381fe1d66196841b261e3ea9f))
+
+
+### Documentation
+
+* sync documentation, stubs, and docstrings to v0.24.0 behavior ([#370](https://github.com/AZX-PBC-OSS/tors/issues/370)) ([5d8eea4](https://github.com/AZX-PBC-OSS/tors/commit/5d8eea42941e205385e1d85d84d4161b0a0634c8))
+
+
+### Miscellaneous Chores
+
+* **deps:** resolve serde 1.0.228 across Cargo lockfiles after 1.0.229 yank ([#335](https://github.com/AZX-PBC-OSS/tors/issues/335)) ([ed43f4a](https://github.com/AZX-PBC-OSS/tors/commit/ed43f4a06c0b75f50ae240080374cd161f665210))
+* v0.24 hygiene, Axis 4 typing pins, aged deps refresh, and timing-lane hardening ([#361](https://github.com/AZX-PBC-OSS/tors/issues/361)) ([6ce6d40](https://github.com/AZX-PBC-OSS/tors/commit/6ce6d405a5a3f02a12d650dbf6690b71c0ba2b2f))
+
 ## [0.23.4](https://github.com/AZX-PBC-OSS/tors/compare/v0.23.3...v0.23.4) (2026-12-07)
 
 
