@@ -3374,53 +3374,96 @@ def test_compiled_redactor_folded_spans_in_a_thread_keeps_the_event_loop_at_hear
     )
 
 
-def test_key_matcher_compilation_releases_the_gil() -> None:
-    """Native key-matcher compilation leaves the interpreter schedulable.
+def _assert_operations_release_gil(
+    operations: tuple[tuple[str, Callable[[], object]], ...], *, repetitions: int
+) -> None:
+    """Give each native operation its own GIL-ownership observation window.
 
-    A maximal build is shorter than the heartbeat floor, so this cell measures
-    GIL ownership instead of wall-clock gaps: with automatic switching disabled,
-    the probe thread can advance only while compilation releases the GIL. The
-    compiling thread reads its counter before releasing the GIL itself.
+    Automatic switching is disabled, so the waiting heartbeat can advance only
+    while native code releases the GIL. The wait also lets the operating thread
+    re-acquire the GIL between detached calls. Scheduler state is always
+    restored and the heartbeat is always joined.
     """
-    keys = [f"key{index:04d}\u017f" for index in range(4096)]
     ticks = 0
     stop = threading.Event()
 
     def spin() -> None:
         nonlocal ticks
-        # The timed wait is the GIL release this probe needs to exist at all:
-        # it lets the compiling thread re-acquire the GIL after each detached
-        # build instead of waiting out the raised switch interval, and it is
-        # the probe's own stop condition.
         while not stop.wait(0.001):
             ticks += 1
 
     switch_interval = 60.0
     previous_interval = sys.getswitchinterval()
-    probe = threading.Thread(target=spin, name="key-matcher-compile-probe", daemon=True)
+    heartbeat = threading.Thread(target=spin, name="native-release-heartbeat", daemon=True)
     sys.setswitchinterval(switch_interval)
+    missed: list[str] = []
     try:
-        probe.start()
-        t0 = time.perf_counter()
-        baseline = ticks
-        for _ in range(64):
-            tors.CompiledKeyMatcher(keys, case_fold="unicode")
-        observed = ticks
-        elapsed = time.perf_counter() - t0
+        heartbeat.start()
+        started = time.perf_counter()
+        for name, operation in operations:
+            baseline = ticks
+            for _ in range(repetitions):
+                operation()
+            if ticks == baseline:
+                missed.append(name)
+        elapsed = time.perf_counter() - started
     finally:
         sys.setswitchinterval(previous_interval)
         stop.set()
-        probe.join()
+        heartbeat.join()
     assert elapsed < switch_interval, (
-        f"compilation loop took {elapsed:.2f}s, reaching the {switch_interval:.1f}s "
-        "switch interval; automatic GIL switching could have let the probe advance "
-        "without py.detach"
+        f"native operation loop took {elapsed:.2f}s, reaching the "
+        f"{switch_interval:.1f}s switch interval; automatic GIL switching "
+        "could have let the heartbeat advance without py.detach"
     )
-    assert observed > baseline, (
-        "compiling a CompiledKeyMatcher held the GIL: with the switch interval "
-        "above the whole cell the probe thread can only run inside a released "
-        f"stretch, and it stayed at {baseline} tick(s) across 64 compilations"
+    assert not missed, f"operations that gave the heartbeat no released-GIL window: {missed}"
+
+
+def test_key_matcher_compilation_releases_the_gil() -> None:
+    """Native key-matcher compilation leaves the interpreter schedulable.
+
+    A maximal build is shorter than the heartbeat floor, so this cell measures
+    GIL ownership instead of wall-clock gaps: with automatic switching disabled,
+    the heartbeat thread can advance only while compilation releases the GIL. The
+    compiling thread reads its counter before releasing the GIL itself.
+    """
+    keys = [f"key{index:04d}\u017f" for index in range(4096)]
+    _assert_operations_release_gil(
+        (
+            (
+                "CompiledKeyMatcher construction",
+                lambda: tors.CompiledKeyMatcher(keys, case_fold="unicode"),
+            ),
+        ),
+        repetitions=64,
     )
+
+
+def test_compiled_patterns_unicode_operations_release_the_gil() -> None:
+    """Unicode construction, scanning, and replacement each leave the heartbeat
+    thread schedulable. Each operation gets its own observation window so one
+    detached sibling cannot mask another operation holding the GIL."""
+    patterns = [f"key{index:04d}\u017f" for index in range(4096)]
+    compiled = tors.CompiledPatterns(["never"], case_insensitive=True, case_fold="unicode")
+    text = "\u023a\u0130" * 262_144
+    replacements = {"never": "x"}
+    operations = (
+        (
+            "construction",
+            lambda: tors.CompiledPatterns(
+                patterns, case_insensitive=True, case_fold="unicode"
+            ),
+        ),
+        ("find", lambda: compiled.find(text)),
+        ("find_iter", lambda: compiled.find_iter(text)),
+        ("count", lambda: compiled.count(text)),
+        ("replace_many", lambda: compiled.replace_many(text, replacements)),
+        (
+            "replace_many_masked",
+            lambda: compiled.replace_many_masked(text, replacements),
+        ),
+    )
+    _assert_operations_release_gil(operations, repetitions=16)
 
 
 @pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])

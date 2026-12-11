@@ -754,7 +754,8 @@ def utf16_byte_len(s: str) -> int: ...
 # pattern paired with a value and no others (ValueError otherwise, naming
 # the unknown keys and the missing count), which is what makes
 # cp.replace_many(text, m) == tors.replace_many(text, m) hold by
-# construction. The empty pattern list compiles (its scans find nothing)
+# construction in the default case-sensitive mode. The empty pattern list
+# compiles (its scans find nothing)
 # and then accepts only the empty dict. Argument contracts otherwise match
 # the free functions' exactly (list-of-str patterns at construction, the
 # empty-pattern-string ValueError, lone surrogates neutralized 1:1 to
@@ -765,10 +766,24 @@ class CompiledPatterns:
     """A pattern list compiled once: the `re.compile()` answer to the free
     search spellings' per-call automaton build. Build once, reuse across
     many calls (a fixed vocabulary over a document pipeline) instead of
-    rebuilding the same automaton every call. Immutable once built."""
+    rebuilding the same automaton every call. Immutable once built.
 
-    def __init__(self, patterns: list[str]) -> None: ...
+    ``case_insensitive=True`` selects ASCII-only folding, while
+    ``case_fold="unicode"`` (which requires ``case_insensitive=True``)
+    selects Unicode simple case folding. Under either mode, replacement
+    keys are compared through their canonical form: two distinct keys that
+    fold to the same compiled pattern are refused with ``ValueError``
+    rather than one value being dropped by dict order."""
+
+    def __init__(
+        self,
+        patterns: list[str],
+        *,
+        case_insensitive: bool = False,
+        case_fold: KeyCaseFold = "ascii",
+    ) -> None: ...
     def __len__(self) -> int: ...
+    def __repr__(self) -> str: ...
     def find(self, text: str) -> list[tuple[int, int, int]]: ...
     def find_iter(self, text: str) -> Iterator[tuple[int, int, int]]: ...
     def count(self, text: str) -> int: ...

@@ -25,9 +25,9 @@ The one contract the compiled replace spellings add, pinned below: the
 the automaton is the compiled part) and must key exactly the compiled
 pattern set, every pattern paired with a value and no others, because a
 key the automaton cannot match could never be honored and a pattern with
-no value could never be spliced; the exact set is what makes
-``cp.replace_many(text, m) == tors.replace_many(text, m)`` an
-unconditional theorem.
+no value could never be spliced; in the default case-sensitive mode the
+exact set is what makes ``cp.replace_many(text, m) ==
+tors.replace_many(text, m)`` hold by construction.
 
 The amortization story is pinned as a measured wall cell: construction
 plus N calls vs N free calls over a document-scale corpus with a fixed
@@ -42,6 +42,7 @@ import os
 
 import pytest
 from hypothesis import given, settings
+from hypothesis import strategies as st
 from test_find_patterns import (
     _GOLDEN_OVERLAP_CASES,
     _GOLDEN_OVERLAP_IDS,
@@ -324,6 +325,12 @@ class TestIdentityContract:
         assert list(cp.find_iter(s)) == []
         assert cp.replace_many(s, {}) is s
         assert cp.replace_many_masked(s, {}) is s
+        # A non-empty dict has no compiled pattern to pair with, so it is
+        # refused rather than silently ignored.
+        with pytest.raises(ValueError, match=r'unknown keys \["a"\]'):
+            cp.replace_many(s, {"a": "b"})
+        with pytest.raises(ValueError, match=r'unknown keys \["a"\]'):
+            cp.replace_many_masked(s, {"a": "b"})
 
     def test_a_map_that_changes_anything_returns_a_new_object(self) -> None:
         """The contrapositive, compiled side: a real splice returns a
@@ -440,6 +447,18 @@ class TestArgumentContract:
         with pytest.raises(TypeError):
             CompiledPatterns(not_list)  # type: ignore[arg-type]
 
+    def test_list_length_override_does_not_drive_compilation(self) -> None:
+        """Compilation walks the actual list slots; a subclass's lying length
+        cannot provoke a huge reservation or hide its real entries."""
+
+        class LyingLengthList(list[str]):
+            def __len__(self) -> int:
+                return 2**62
+
+        cp = CompiledPatterns(LyingLengthList(["Cat"]), case_insensitive=True)
+        assert len(cp) == 1
+        assert cp.find("CAT") == [(0, 3, 0)]
+
     def test_lone_surrogates_boundary_contract(self) -> None:
         """Patterns, replacement keys/values, masks, and ``find`` text stay
         strict UTF-8; ``replace_many`` and ``replace_many_masked`` neutralize
@@ -461,6 +480,28 @@ class TestArgumentContract:
             cp.replace_many("abc", {"a": "b\ud800"})
         with pytest.raises(UnicodeEncodeError):
             cp.replace_many_masked("abc", {"abc": "b"}, mask="\ud800")
+
+    def test_surrogates_stay_strict_or_total_under_every_option(self) -> None:
+        """The option lanes keep the boundary contract: strict UTF-8 for the
+        scans, 1:1 ``U+FFFD`` neutralization for the replace spellings (the
+        fold runs on the neutralized text)."""
+        option_sets = (
+            {"case_insensitive": True},
+            {"case_insensitive": True, "case_fold": "unicode"},
+        )
+        for options in option_sets:
+            cp = CompiledPatterns(["abc"], **options)
+            with pytest.raises(UnicodeEncodeError):
+                cp.find("abc\ud800")
+            with pytest.raises(UnicodeEncodeError):
+                cp.count("abc\ud800")
+            with pytest.raises(UnicodeEncodeError):
+                cp.find_iter("abc\ud800")
+            assert cp.replace_many("x\ud800abc", {"abc": "***"}) == "x\ufffd***"
+            assert cp.replace_many_masked("x\ud800abc", {"abc": ""}, "*") == "x\ufffd***"
+            assert cp.replace_many("x\ud800y", {"abc": "***"}) == "x\ufffdy"
+        with pytest.raises(UnicodeEncodeError):
+            CompiledPatterns(["abc\ud800"], case_insensitive=True)
 
     @pytest.mark.parametrize(
         "not_str",
@@ -528,6 +569,280 @@ class TestArgumentContract:
         the automaton's id-space count), and the repr names the count."""
         assert len(CompiledPatterns(["a", "b", "a"])) == 3
         assert "3 patterns" in repr(CompiledPatterns(["a", "b", "a"]))
+
+
+# --- Case-insensitive matching -------------------------------------------------------
+#
+# The Python surface delegates folding to the Rust core, so the oracle here is
+# an independent brute-force leftmost-longest over scalars folded by an
+# explicit simple-fold table: Unicode simple folding is not `str.lower()` for
+# `ſ`, not `str.casefold()` for `İ`/`ẞ` (both expand), and its non-ASCII
+# mappings can change a scalar's UTF-8 width, which is exactly what the sparse
+# offset map has to survive.
+
+_SIMPLE_FOLDS = {
+    "İ": "i",  # U+0130 -> i, the CPython re.IGNORECASE tailoring
+    "ı": "i",  # U+0131 -> i
+    "ſ": "s",  # U+017F -> s
+    "K": "k",  # U+212A -> k
+    "ẞ": "ß",  # U+1E9E -> ß (3 bytes -> 2)
+    "Ⱥ": "ⱥ",  # U+023A -> U+2C65 (2 bytes -> 3)
+    "Ⱦ": "ⱦ",  # U+023E -> U+2C66 (2 bytes -> 3)
+}
+
+_FOLD_ALPHABET = ["a", "A", "b", "B", "é", "É", "東", "İ", "ı", "ſ", "K", "ẞ", "Ⱥ", "Ⱦ", "🦀"]
+
+
+def _simple_fold(text: str) -> str:
+    """The scalar-for-scalar simple fold of ``text`` over the test alphabet.
+    Every ``str.lower()`` in this alphabet is one scalar (the expanding
+    folds are all in the override table), so the fold preserves length and
+    the offsets stay comparable to the raw text."""
+    return "".join(_SIMPLE_FOLDS.get(ch, ch.lower()) for ch in text)
+
+
+def _folded_reference_find(patterns: list[str], text: str) -> list[tuple[int, int, int]]:
+    """Brute-force leftmost-longest over the folded scalars, reporting the
+    first original index of a canonical (folded) pattern."""
+    folded_text = _simple_fold(text)
+    folded_patterns = [_simple_fold(pattern) for pattern in patterns]
+    first_index: dict[str, int] = {}
+    for index, pattern in enumerate(folded_patterns):
+        first_index.setdefault(pattern, index)
+    out: list[tuple[int, int, int]] = []
+    pos = 0
+    while pos < len(folded_text):
+        best: tuple[str, int] | None = None
+        for pattern in folded_patterns:
+            if (
+                pattern
+                and (best is None or len(pattern) > len(best[0]))
+                and folded_text.startswith(pattern, pos)
+            ):
+                best = (pattern, first_index[pattern])
+        if best is None:
+            pos += 1
+        else:
+            out.append((pos, pos + len(best[0]), best[1]))
+            pos += len(best[0])
+    return out
+
+
+def _folded_reference_replace(
+    text: str, replacements: dict[str, str], mask: str | None = None
+) -> str:
+    """Brute-force leftmost-longest splice over the folded scalars: the raw
+    span (same scalar count) is replaced by the value, masked to the span's
+    scalar count when ``mask`` is given."""
+    folded_text = _simple_fold(text)
+    folded = {_simple_fold(key): value for key, value in replacements.items()}
+    out: list[str] = []
+    pos = 0
+    while pos < len(folded_text):
+        best_key: str | None = None
+        for key in folded:
+            if (
+                key
+                and (best_key is None or len(key) > len(best_key))
+                and folded_text.startswith(key, pos)
+            ):
+                best_key = key
+        if best_key is None:
+            out.append(text[pos])
+            pos += 1
+            continue
+        value = folded[best_key]
+        if mask is None:
+            out.append(value)
+        else:
+            kept = value[: len(best_key)]
+            out.append(kept + mask * (len(best_key) - len(kept)))
+        pos += len(best_key)
+    return "".join(out)
+
+
+def _canonical_replacements(patterns: list[str]) -> dict[str, str]:
+    """One replacement key per canonical pattern (a collision-free map)."""
+    replacements: dict[str, str] = {}
+    for pattern in patterns:
+        canonical = _simple_fold(pattern)
+        replacements.setdefault(canonical, "X" if len(replacements) % 2 == 0 else "yz")
+    return replacements
+
+
+class TestCaseInsensitiveMatching:
+    def test_ascii_insensitive_folds_letters_but_not_other_scalars(self) -> None:
+        """``case_insensitive=True`` (the default ``case_fold="ascii"``)
+        folds ASCII letters only: ``É`` does not match ``é``."""
+        cp = CompiledPatterns(["Cat", "DOG", "É"], case_insensitive=True)
+        text = "the CAT sat with a dog"
+        assert cp.find(text) == [(4, 7, 0), (19, 22, 1)]
+        assert cp.count(text) == 2
+        assert cp.find("é É") == [(2, 3, 2)]
+        assert cp.replace_many(text, {"CAT": "X", "dog": "Y", "É": "E"}) == (
+            "the X sat with a Y"
+        )
+        assert cp.replace_many_masked(text, {"CAT": "X", "dog": "Y", "É": "E"}) == (
+            "the X** sat with a Y**"
+        )
+
+    def test_unicode_insensitive_shrinking_folds_keep_raw_offsets(self) -> None:
+        """Shrinking folds (``İ``/``ı`` 2 bytes -> 1, ``ſ``/``K`` -> 1,
+        ``ẞ`` 3 -> 2) still report raw character indices."""
+        cp = CompiledPatterns(
+            ["İstanbul", "STRAẞE", "paſsword"],
+            case_insensitive=True,
+            case_fold="unicode",
+        )
+        assert cp.find("iSTANBUL then İstanbul") == [(0, 8, 0), (14, 22, 0)]
+        assert cp.find("strasse STRAẞE straße") == [(8, 14, 1), (15, 21, 1)]
+        assert cp.find("a PASSWORD and paſsword") == [(2, 10, 2), (15, 23, 2)]
+        assert cp.count("PASSWORD paſsword") == 2
+
+    def test_unicode_ascii_haystack_matches_patterns_folded_to_ascii(self) -> None:
+        """The ASCII-haystack lane still applies Unicode folding to the
+        patterns: these non-ASCII spellings canonicalize to ASCII and must
+        match ASCII text in either case."""
+        cp = CompiledPatterns(["ſ", "K", "İ"], case_insensitive=True, case_fold="unicode")
+        expected = [(0, 1, 0), (2, 3, 1), (4, 5, 2)]
+        assert cp.find("S k I") == expected
+        assert list(cp.find_iter("S k I")) == expected
+        assert cp.count("S k I") == 3
+
+    def test_unicode_insensitive_growing_folds_keep_raw_offsets(self) -> None:
+        """Growing folds (``Ⱥ``/``Ⱦ`` 2 bytes -> 3) map folded offsets back
+        to the raw spans, and splicing uses those raw spans."""
+        cp = CompiledPatterns(["Ⱥ", "Ⱦ"], case_insensitive=True, case_fold="unicode")
+        assert cp.find("xȺyȾz") == [(1, 2, 0), (3, 4, 1)]
+        assert cp.find("xⱥyⱦz") == [(1, 2, 0), (3, 4, 1)]
+        assert cp.replace_many("xȺyȾ", {"Ⱥ": "A", "Ⱦ": "B"}) == "xAyB"
+        assert cp.replace_many_masked("xȺyȾ", {"Ⱥ": "A", "Ⱦ": "B"}, mask="#") == "xAyB"
+
+    def test_mixed_growing_and_shrinking_folds_cross_zero_delta(self) -> None:
+        """``Ⱥİ`` folds to ``ⱥi``: the same scalar count over different byte
+        widths, with the cumulative delta crossing from -1 back to 0."""
+        cp = CompiledPatterns(["i", "ⱥi"], case_insensitive=True, case_fold="unicode")
+        assert cp.find("Ⱥİ") == [(0, 2, 1)]
+        assert cp.find("xİ") == [(1, 2, 0)]
+        cp = CompiledPatterns(["ⱥi"], case_insensitive=True, case_fold="unicode")
+        assert cp.find("aȺİb") == [(1, 3, 0)]
+        assert cp.replace_many("aȺİb", {"ⱥi": "Z"}) == "aZb"
+
+    def test_masked_replace_counts_the_raw_span_on_a_folded_haystack(self) -> None:
+        cp = CompiledPatterns(["İ"], case_insensitive=True, case_fold="unicode")
+        masked = cp.replace_many_masked("aİb", {"İ": ""}, mask="#")
+        assert masked == "a#b"
+        assert len(masked) == len("aİb")
+
+    def test_replacement_keys_resolve_through_their_canonical_form(self) -> None:
+        cp = CompiledPatterns(["Cat", "DOG"], case_insensitive=True)
+        assert cp.replace_many("CAT dog", {"cat": "X", "dog": "Y"}) == "X Y"
+        assert cp.replace_many("CAT dog", {"CAT": "X", "DoG": "Y"}) == "X Y"
+        # Case-equivalent compiled patterns collapse to one canonical pattern,
+        # so they need exactly one key, not one per spelling.
+        collapsed = CompiledPatterns(["Cat", "cat"], case_insensitive=True)
+        assert collapsed.replace_many("CAT cat", {"CAT": "X"}) == "X X"
+        assert collapsed.replace_many_masked("CAT cat", {"cat": ""}, mask="#") == "### ###"
+
+    def test_two_keys_for_one_folded_pattern_are_refused(self) -> None:
+        """Fail closed: no value may be dropped by dict order, even when both
+        spellings carry the same value."""
+        cp = CompiledPatterns(["Cat"], case_insensitive=True)
+        with pytest.raises(ValueError, match="supply exactly one key per compiled pattern"):
+            cp.replace_many("CAT", {"Cat": "X", "cat": "Y"})
+        with pytest.raises(ValueError, match="supply exactly one key per compiled pattern"):
+            cp.replace_many("CAT", {"Cat": "X", "cat": "X"})
+        with pytest.raises(ValueError, match="supply exactly one key per compiled pattern"):
+            cp.replace_many_masked("CAT", {"Cat": "X", "cat": "Y"}, mask="#")
+        with pytest.raises(ValueError, match='compiled pattern "cat"'):
+            cp.replace_many("CAT", {"Cat": "X", "cat": "Y"})
+
+        unicode_cp = CompiledPatterns(
+            ["İstanbul"], case_insensitive=True, case_fold="unicode"
+        )
+        colliding = {"İstanbul": "X", "istanbul": "X"}
+        with pytest.raises(ValueError, match="supply exactly one key per compiled pattern"):
+            unicode_cp.replace_many("İSTANBUL", colliding)
+        with pytest.raises(ValueError, match="supply exactly one key per compiled pattern"):
+            unicode_cp.replace_many_masked("İSTANBUL", colliding)
+
+    def test_a_missing_or_unknown_key_is_still_refused(self) -> None:
+        cp = CompiledPatterns(["Cat", "DOG"], case_insensitive=True)
+        with pytest.raises(ValueError, match=r'unknown keys \["bird"\]'):
+            cp.replace_many("text", {"cat": "X", "dog": "Y", "bird": "Z"})
+        with pytest.raises(ValueError, match="1 pattern\\(s\\) missing a value"):
+            cp.replace_many("text", {"cat": "X"})
+        # A dict that is both incomplete and colliding reports the incomplete
+        # refusal first, the two-stage route's own precedence.
+        with pytest.raises(ValueError, match="1 pattern\\(s\\) missing a value"):
+            cp.replace_many("text", {"Cat": "X", "CAT": "Y"})
+
+    def test_repr_reports_the_active_options_and_len_the_original_list(self) -> None:
+        assert repr(CompiledPatterns(["a"])) == "CompiledPatterns(1 patterns)"
+        assert repr(CompiledPatterns(["a"], case_insensitive=True)) == (
+            "CompiledPatterns(1 patterns, case_insensitive=True)"
+        )
+        assert repr(CompiledPatterns(["a"], case_insensitive=True, case_fold="unicode")) == (
+            "CompiledPatterns(1 patterns, case_insensitive=True, case_fold='unicode')"
+        )
+        assert len(CompiledPatterns(["a", "A", "a"], case_insensitive=True)) == 3
+        assert CompiledPatterns(["a", "A"], case_insensitive=True).find("A a") == [
+            (0, 1, 0),
+            (2, 3, 0),
+        ]
+
+    def test_case_fold_is_a_closed_set_requiring_case_insensitivity(self) -> None:
+        with pytest.raises(ValueError, match=r"case_fold must be one of \('ascii', 'unicode'\)"):
+            CompiledPatterns(["a"], case_fold="bogus")
+        # The uncompilable Rust state is refused up front with the exact
+        # message and a plain ValueError (no redaction `.kind`).
+        with pytest.raises(
+            ValueError, match='case_fold="unicode" requires case_insensitive=true'
+        ) as exc_info:
+            CompiledPatterns(["a"], case_fold="unicode")
+        assert getattr(exc_info.value, "kind", None) is None
+
+    def test_the_empty_pattern_list_short_circuits_under_every_option(self) -> None:
+        cp = CompiledPatterns([], case_insensitive=True, case_fold="unicode")
+        assert cp.find("İ Ⱥ") == []
+        assert cp.count("İ Ⱥ") == 0
+        assert list(cp.find_iter("İ Ⱥ")) == []
+        text = "İ Ⱥ"
+        assert cp.replace_many(text, {}) is text
+        assert cp.replace_many_masked(text, {}) is text
+        # The O(1) shortcut is behind the normal strict text boundary, not a
+        # way for lone surrogates to bypass it.
+        for scan in (cp.find, cp.count, lambda value: list(cp.find_iter(value))):
+            with pytest.raises(UnicodeEncodeError):
+                scan("\ud800")
+        for replacements in ({"\ud800": "x"}, {"unknown": "\ud800"}):
+            with pytest.raises(UnicodeEncodeError):
+                cp.replace_many("text", replacements)
+            with pytest.raises(UnicodeEncodeError):
+                cp.replace_many_masked("text", replacements)
+
+
+@given(
+    st.text(alphabet=_FOLD_ALPHABET, max_size=20),
+    st.lists(st.text(alphabet=_FOLD_ALPHABET, min_size=1, max_size=3), max_size=3),
+)
+@settings(max_examples=300)
+def test_unicode_case_insensitive_matches_the_folded_oracle(
+    text: str, patterns: list[str]
+) -> None:
+    """The differential property: across an alphabet whose simple folds
+    shrink, grow, and mix, every case-insensitive spelling agrees with the
+    independent folded oracle (find, count, iterator, both replace lanes)."""
+    cp = CompiledPatterns(patterns, case_insensitive=True, case_fold="unicode")
+    expected = _folded_reference_find(patterns, text)
+    assert cp.find(text) == expected
+    assert cp.count(text) == len(expected)
+    assert list(cp.find_iter(text)) == expected
+    replacements = _canonical_replacements(patterns)
+    assert cp.replace_many(text, replacements) == _folded_reference_replace(text, replacements)
+    masked = cp.replace_many_masked(text, replacements, mask="#")
+    assert masked == _folded_reference_replace(text, replacements, mask="#")
+    assert len(masked) == len(text)
 
 
 # --- The amortization wall cell -------------------------------------------------------

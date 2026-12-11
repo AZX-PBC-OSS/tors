@@ -584,6 +584,25 @@ def case_fold_spelling(value: tors.KeyCaseFold) -> str:
 
 assert case_fold_spelling(case_fold_mode) == "unicode"
 
+# CompiledPatterns carries the same closed `case_fold` alias and derives its
+# repr from the configured options; the original list length survives the
+# canonical dedup.
+compiled_ascii: tors.CompiledPatterns = tors.CompiledPatterns(
+    ["Cat", "catalogue"], case_insensitive=True
+)
+assert compiled_ascii.find("the CATALOGUE") == [(4, 13, 1)]
+assert compiled_ascii.count("Cat catalogue") == 2
+assert len(compiled_ascii) == 2
+assert repr(compiled_ascii) == "CompiledPatterns(2 patterns, case_insensitive=True)"
+compiled_unicode: tors.CompiledPatterns = tors.CompiledPatterns(
+    ["Straße"], case_insensitive=True, case_fold=case_fold_mode
+)
+assert compiled_unicode.find("STRASSE STRAẞE straße") == [(8, 14, 0), (15, 21, 0)]
+assert repr(compiled_unicode) == (
+    "CompiledPatterns(1 patterns, case_insensitive=True, case_fold='unicode')"
+)
+assert repr(tors.CompiledPatterns(["a"])) == "CompiledPatterns(1 patterns)"
+
 # The implementation module itself, not only the package stub, accepts the
 # builder contract's Sequence parameters.
 direct_rule = DirectRule.prefix("direct", ("sk-",), allow_prefixes=("safe",))
@@ -760,6 +779,7 @@ if TYPE_CHECKING:
 
     tors.CompiledKeyMatcher(["api"], match_mode="invalid")  # pyright: ignore[reportArgumentType]
     tors.CompiledKeyMatcher(["api"], case_fold="invalid")  # pyright: ignore[reportArgumentType]
+    tors.CompiledPatterns(["api"], case_fold="invalid")  # pyright: ignore[reportArgumentType]
     tors.Rule.kv("k", ["api"], key_match="invalid")  # pyright: ignore[reportArgumentType]
     DirectRule.kv("k", ["api"], key_match="invalid")  # pyright: ignore[reportArgumentType]
 

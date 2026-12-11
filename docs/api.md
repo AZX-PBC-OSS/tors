@@ -2915,8 +2915,15 @@ alone, and the scan detaches.
 
 ```python
 class CompiledPatterns:
-    def __init__(self, patterns: list[str]) -> None: ...
+    def __init__(
+        self,
+        patterns: list[str],
+        *,
+        case_insensitive: bool = False,
+        case_fold: Literal["ascii", "unicode"] = "ascii",
+    ) -> None: ...
     def __len__(self) -> int: ...
+    def __repr__(self) -> str: ...
     def find(self, text: str) -> list[tuple[int, int, int]]: ...
     def find_iter(self, text: str) -> Iterator[tuple[int, int, int]]: ...
     def count(self, text: str) -> int: ...
@@ -2934,28 +2941,43 @@ lemmatization; see `tors.apply_pipeline`'s docs below): building the Aho-Corasic
 automaton is the expensive part of every multi-key search or replace call, and a fixed
 vocabulary scanned over many documents (a redaction pipeline, a tagger) otherwise
 rebuilds it on every single call for no reason. `CompiledPatterns(patterns)` builds it
-once under one GIL-released pass; every method after that is the free function's exact
-scan minus the automaton build, sharing the compiled automaton by one `Arc` clone per
-call, sound to reuse across many calls and threads with no synchronization beyond that
-refcount.
+once under one GIL-released pass; with default options, every method after that is the
+free function's exact scan minus the automaton build, sharing the compiled automaton by
+one `Arc` clone per call, sound to reuse across many calls and threads with no
+synchronization beyond that refcount.
 The `*_iter` objects are the opposite: an iterator returned by e.g.
 `word_bounds_iter` holds a mutable native cursor, belongs to one thread, and must
 not be drained concurrently — a concurrent `__next__` raises `RuntimeError: Already
 borrowed` (a clean exception, no corruption); the `Compiled*` classes are the
 shareable ones.
 
-Each method mirrors its free-function twin exactly: `cp.find(text) ==
-tors.find_patterns(patterns, text)`, `cp.count(text) == tors.count_matches(patterns,
-text)`, and so on, for every method above. The two `replace_many*` methods validate
+With the default case-sensitive options, each method mirrors its free-function twin
+exactly: `cp.find(text) == tors.find_patterns(patterns, text)`, `cp.count(text) ==
+tors.count_matches(patterns, text)`, and so on, for every method above. The two
+`replace_many*` methods validate
 their `replacements` dict at call time (values can change per call; only the pattern
 set is fixed at construction): it must key exactly the compiled pattern set, every
 compiled pattern paired with a value and no extra keys, or `ValueError` names the
-unknown and missing keys. `len(cp)` is the number of compiled patterns. Construction
-takes the same argument contract as `find_patterns`' pattern list (`list[str]`,
-non-empty
+unknown and missing keys. `len(cp)` is the number of patterns passed to the
+constructor (duplicates and case-equivalent spellings included).
+Construction takes the same argument contract as `find_patterns`' pattern list
+(`list[str]`, non-empty
 entries); the empty pattern list compiles successfully (every scan finds nothing) and
 then accepts only the empty replacements dict. Immutable once built: there is no way to
 add or remove a pattern from an existing `CompiledPatterns`.
+
+`case_insensitive=True` compares ASCII letters without regard to case;
+`case_fold="unicode"` (which requires `case_insensitive=True`, otherwise
+`ValueError`) additionally applies Unicode simple case folding, so `İ`, `ı` and
+`i` are one letter, as are `ſ`/`s`, `K`/`k`, `ẞ`/`ß`, and `Ⱥ`/`ⱥ`. Both modes
+deduplicate case-equivalent patterns at construction, so `CompiledPatterns(["Cat",
+"cat"], case_insensitive=True)` holds one automaton pattern and reports the first
+list index (`0`) for either spelling. Under a case-insensitive mode, replacement keys are compared
+through their canonical form: a dict that supplies two distinct spellings for
+one compiled pattern (`{"Cat": "X", "cat": "Y"}`) raises `ValueError` rather
+than dropping a value by dict order. `repr(cp)` stays `"CompiledPatterns(N
+patterns)"` for the defaults and appends the active flags
+(`case_insensitive=True`, `case_fold='unicode'`) otherwise.
 
 ```python
 cp = tors.CompiledPatterns(["cat", "catalogue"])  # pay the automaton build once
