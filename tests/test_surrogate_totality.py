@@ -97,6 +97,7 @@ class TestNeutralization:
         unicode_patterns = tors.CompiledPatterns(
             ["__never_matches__"], case_insensitive=True, case_fold="unicode"
         )
+        bounded_patterns = tors.CompiledPatterns(["__never_matches__"], word_boundaries=True)
         probes = {
             "CompiledRedactor.scrub": lambda s: redactor.scrub(s),
             "CompiledRedactor.scrub_report": lambda s: redactor.scrub_report(s)["text"],
@@ -127,6 +128,12 @@ class TestNeutralization:
             ),
             "CompiledPatterns.replace_many_masked (unicode fold)": lambda s: (
                 unicode_patterns.replace_many_masked(s, {"__never_matches__": ""})
+            ),
+            "CompiledPatterns.replace_many (word boundaries)": lambda s: (
+                bounded_patterns.replace_many(s, {"__never_matches__": "*"})
+            ),
+            "CompiledPatterns.replace_many_masked (word boundaries)": lambda s: (
+                bounded_patterns.replace_many_masked(s, {"__never_matches__": ""})
             ),
             "strip_invisible": lambda s: tors.strip_invisible(s, mode="minimal"),
             "strip_controls": lambda s: tors.strip_controls(s),

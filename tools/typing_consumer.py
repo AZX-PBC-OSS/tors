@@ -603,6 +603,31 @@ assert repr(compiled_unicode) == (
 )
 assert repr(tors.CompiledPatterns(["a"])) == "CompiledPatterns(1 patterns)"
 
+# `word_boundaries=True` narrows matching to whole words; the repr flag comes
+# last in the fixed order, and the option composes with the fold modes.
+compiled_words: tors.CompiledPatterns = tors.CompiledPatterns(
+    ["budget", "budget workshop"], word_boundaries=True
+)
+assert compiled_words.find("budget workshopper") == [(0, 6, 0)]
+assert compiled_words.count("budget workshopper") == 1
+assert list(compiled_words.find_iter("a budget workshop")) == [(2, 17, 1)]
+assert compiled_words.replace_many(
+    "budget workshopper", {"budget": "B", "budget workshop": "BW"}
+) == "B workshopper"
+assert compiled_words.replace_many_masked(
+    "budget workshopper", {"budget": "B", "budget workshop": "BW"}
+) == "B***** workshopper"
+assert repr(compiled_words) == "CompiledPatterns(2 patterns, word_boundaries=True)"
+assert repr(
+    tors.CompiledPatterns(["a"], case_insensitive=True, word_boundaries=True)
+) == "CompiledPatterns(1 patterns, case_insensitive=True, word_boundaries=True)"
+assert repr(
+    tors.CompiledPatterns(["a"], case_insensitive=True, case_fold="unicode", word_boundaries=True)
+) == (
+    "CompiledPatterns(1 patterns, case_insensitive=True, case_fold='unicode', "
+    "word_boundaries=True)"
+)
+
 # The implementation module itself, not only the package stub, accepts the
 # builder contract's Sequence parameters.
 direct_rule = DirectRule.prefix("direct", ("sk-",), allow_prefixes=("safe",))

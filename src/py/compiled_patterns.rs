@@ -98,9 +98,9 @@ pub struct CompiledPatterns {
 #[pymethods]
 impl CompiledPatterns {
     /// `tors.CompiledPatterns(patterns, *, case_insensitive=False,
-    /// case_fold="ascii")`: compiles `patterns` (exactly a `list` of `str`,
-    /// the `find_patterns` argument contract: a tuple or a non-`str` entry
-    /// raises `TypeError`, an empty pattern string raises
+    /// case_fold="ascii", word_boundaries=False)`: compiles `patterns` (exactly
+    /// a `list` of `str`, the `find_patterns` argument contract: a tuple or a
+    /// non-`str` entry raises `TypeError`, an empty pattern string raises
     /// `ValueError("empty pattern")`, lone surrogates raise
     /// `UnicodeEncodeError` at the str-in boundary) once: the canonical
     /// deduplication, the automaton build, and the owned pattern copies,
@@ -113,17 +113,22 @@ impl CompiledPatterns {
     /// state); the message mirrors `CompiledKeyMatcher`'s, without redaction's
     /// `.kind` attribute.
     ///
+    /// `word_boundaries=True` matches only whole words — `(?<!\w)LITERAL(?!\w)`
+    /// on the raw text, so `"C++"` matches in `"use C++ here"` but not in
+    /// `"C++17"`. It composes with either folding mode.
+    ///
     /// An empty list is legal and compiles to a zero-pattern fixture whose
     /// scans find nothing (the free spellings' own empty-list answer). A build
     /// failure on engine limits maps to a `ValueError` carrying the engine's
     /// message, the free functions' own mapping.
     #[new]
-    #[pyo3(signature = (patterns, *, case_insensitive = false, case_fold = "ascii"))]
+    #[pyo3(signature = (patterns, *, case_insensitive = false, case_fold = "ascii", word_boundaries = false))]
     fn new(
         py: Python<'_>,
         patterns: &Bound<'_, PyList>,
         case_insensitive: bool,
         case_fold: &str,
+        word_boundaries: bool,
     ) -> PyResult<Self> {
         let case_matching = match (case_insensitive, case_fold) {
             (false, "unicode") => {
@@ -144,7 +149,10 @@ impl CompiledPatterns {
         // The shared pattern-list walk (`_borrow.rs`'s soundness story:
         // handles alive across the detach by construction), patterns
         // refused empty, then one detached build.
-        let options = search_impl::CompiledPatternsOptions { case_matching };
+        let options = search_impl::CompiledPatternsOptions {
+            case_matching,
+            word_boundaries,
+        };
         let core = borrow_str_list(patterns, EmptyPolicy::Refuse, |borrowed| {
             py.detach(|| search_impl::CompiledPatterns::build_with_options(borrowed, options))
                 .map_err(|err| PyValueError::new_err(err.to_string()))
@@ -173,13 +181,16 @@ impl CompiledPatterns {
                 repr.push_str(", case_insensitive=True, case_fold='unicode'");
             }
         }
+        if self.core.word_boundaries() {
+            repr.push_str(", word_boundaries=True");
+        }
         repr.push(')');
         repr
     }
 
     /// `cp.find(text)`: `find_patterns(patterns, text)`'s exact answer over
-    /// the held automaton for the default options (the configured case
-    /// matching applies on top): the same leftmost-longest, non-overlapping
+    /// the held automaton for the default options (the configured options
+    /// apply on top): the same leftmost-longest, non-overlapping
     /// matches, the same Python `str` index offsets (the ASCII fast path and
     /// the folded/byte→char conversion passes alike), the same canonical
     /// first-index duplicate reporting. Argument contract:
@@ -200,8 +211,8 @@ impl CompiledPatterns {
     }
 
     /// `cp.count(text)`: `count_matches(patterns, text)`'s exact answer for
-    /// the default options (the configured case matching applies on top):
-    /// the same scan, the matches counted without an O(matches) buffer, and a
+    /// the default options (the configured options apply on top): the same
+    /// scan, the matches counted without an O(matches) buffer, and a
     /// single int out. Unicode folding of non-ASCII text still needs its O(text)
     /// scratch copy. Argument contract: the text side of `find`'s.
     ///
@@ -236,7 +247,7 @@ impl CompiledPatterns {
 
     /// `cp.replace_many(text, replacements)`: `tors.replace_many(text,
     /// replacements)`'s exact answer over the held automaton for the default
-    /// options (the configured case matching applies on top), with the
+    /// options (the configured options apply on top), with the
     /// same leftmost-longest, non-overlapping, never-rescanned splice and
     /// the same identity contract (`cp.replace_many(s, m) is s` exactly
     /// when `== s`), plus the one compiled-side contract: `replacements`

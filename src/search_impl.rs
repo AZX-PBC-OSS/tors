@@ -70,6 +70,54 @@
 //! spans, and the masked spelling counts characters in the raw matched
 //! substring.
 //!
+//! # Word boundaries
+//!
+//! [`CompiledPatternsOptions::word_boundaries`] narrows matching to whole
+//! words: CPython `re`'s `(?<!\w)LITERAL(?!\w)`. The filter is evaluated on
+//! the **raw** text, never on a folded haystack, so a scalar whose fold
+//! changes its `\w` class keeps its raw reading (`U+0345` is not `\w` even
+//! though it folds to `ι`, which is). `\w` itself is
+//! `scrub_impl::is_python_word`, the crate's one CPython-exact spelling (with a
+//! 1-byte ASCII fast path), so a pattern searched at a `\w` boundary and a
+//! secret masked at a `\w` boundary can never disagree.
+//!
+//! Filtering *after* a leftmost-longest scan would be unsound: a
+//! boundary-invalid longer candidate has already swallowed the position a
+//! boundary-valid shorter candidate needed (`"budget workshop"` inside
+//! `"budget workshopper"` shadowing `"budget"`). The mode therefore compiles
+//! a `MatchKind::Standard` automaton — every candidate, overlapping ones
+//! included — drops the boundary-invalid ones, and only then resolves
+//! leftmost-longest, through the sweep below. That topology also means the
+//! single-distinct-key `str::match_indices` shortcut in the replace path (an
+//! exact, non-overlapping byte scan) is bypassed here.
+//!
+//! # The streaming boundary sweep
+//!
+//! `MatchKind::Standard`'s overlapping iterator yields candidates in increasing
+//! end order, so a start position can be decided the moment a candidate ends
+//! more than `max_canonical_bytes` past it: no pattern is longer than that, so
+//! no later candidate can begin there. A `BTreeMap` keyed by start keeps the
+//! longest boundary-valid candidate seen per start, and drains ready starts in
+//! ascending order — the leftmost one at or past the emitted cursor is
+//! reported and the cursor moves past its end, so a candidate starting inside
+//! an emitted match is dropped and the answer never overlaps. Every insertion
+//! follows a drain, so pending starts lie inside one `max_canonical_bytes`
+//! window measured at that insertion; filtered candidates can advance the scan
+//! horizon between drains but add no entries. The active map therefore holds
+//! at most one entry per distinct start in that window: `O(W)` space,
+//! `W = min(N, max_canonical_bytes + 1)`.
+//!
+//! Time is `O(N + R(1 + log(1 + D)) + V log(1 + W) + out)`: `N` is the scanned
+//! byte count; `R` every overlapping candidate the automaton reports, which
+//! nesting makes larger than the reported span count; `D` the width deltas a
+//! folded scan maps offsets through, zero for an exact scan; `V <= R` the
+//! boundary-valid candidates that reach the map and pay its tree operations;
+//! and `out` the reported spans. Every candidate not already covered by an
+//! emitted match pays the two offset lookups before its boundary check. The
+//! tree probe that starts a drain is paid only by candidates that can enter
+//! the map. Sorting every candidate instead would cost `O(R log R)`, and the
+//! streaming form keeps the memory at one window.
+//!
 //! # Bounded automaton construction
 //!
 //! Aho-corasick's auto-selector builds a dense DFA for any vocabulary up to
@@ -104,7 +152,9 @@
 //! is a fixed cost the work keeps re-paying for an automaton it already
 //! had. [`CompiledPatterns`] is the `re.compile()` answer: build once,
 //! hold the automaton and the remaps behind one `Arc`, and every scan
-//! afterwards is the free function's scan classes minus the build (the
+//! afterwards is the free functions' own scan classes minus the build
+//! (plus, for the options the free spellings do not take, the same
+//! `ScanEngine` dispatch every compiled scan runs through; the
 //! pyo3 wrapper `tors.CompiledPatterns` in `src/py/compiled_patterns.rs`
 //! holds it; its gate is tests/test_compiled_patterns.py, which re-runs
 //! the free functions' own batteries through a compiled fixture so the
@@ -133,12 +183,14 @@
 //! build.
 
 use std::borrow::Cow;
+use std::collections::btree_map;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use aho_corasick::{AhoCorasickBuilder, AhoCorasickKind, MatchKind};
 
 use crate::casefold_table;
+use crate::scrub_impl;
 
 /// Re-exported so the pyo3 layer (and any Rust caller of this module) can
 /// name the engine's build-failure type: the pub `find_patterns` /
@@ -176,12 +228,16 @@ pub enum PatternCaseMatching {
 }
 
 /// [`CompiledPatterns::build_with_options`]'s configuration. Start from
-/// [`CompiledPatternsOptions::default`] (case-sensitive) and assign the
-/// fields to change.
+/// [`CompiledPatternsOptions::default`] (case-sensitive, substring matching)
+/// and assign the fields to change.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CompiledPatternsOptions {
     pub case_matching: PatternCaseMatching,
+    /// Match only at outer word boundaries: `(?<!\w) LITERAL (?!\w)`,
+    /// evaluated on the caller's raw text. `"C++"` then matches in
+    /// `"use C++ here"` but not in `"C++17"`.
+    pub word_boundaries: bool,
 }
 
 /// [`CompiledPatterns::build_with_options`]'s failure set: the empty-pattern
@@ -413,6 +469,249 @@ fn build_leftmost(patterns: &[&str]) -> Result<aho_corasick::AhoCorasick, BuildE
     build_automaton(patterns, MatchKind::LeftmostLongest, false)
 }
 
+/// The compiled automaton, tagged with the scan topology it serves.
+///
+/// Word boundaries need every overlapping candidate (`MatchKind::Standard`),
+/// because a boundary-invalid longer candidate has to be discarded *before*
+/// leftmost-longest resolution — filtering afterwards would already have lost
+/// the shorter match it shadowed. The default mode has no such filter, so the
+/// engine resolves leftmost-longest itself and the scan needs no sweep.
+enum ScanEngine {
+    /// The engine's own leftmost-longest, non-overlapping scan.
+    LeftmostLongest(aho_corasick::AhoCorasick),
+    /// Every candidate (`MatchKind::Standard`, scanned with
+    /// `find_overlapping_iter`), resolved by [`sweep_word_boundaries`] after
+    /// the raw-boundary filter.
+    /// `max_canonical_bytes` is the resolver's horizon: in the scanned
+    /// (canonical) byte space no candidate reaches further than that past its
+    /// own start.
+    WordBoundaries {
+        ac: aho_corasick::AhoCorasick,
+        max_canonical_bytes: usize,
+    },
+}
+
+/// The outer-not-word test at a raw match boundary: `(?<!\w)` before `start`
+/// and `(?!\w)` after `end`. `start` and `end` are character boundaries, so
+/// both slices are safe, and each probe decodes at most one scalar.
+fn outer_word_boundaries_hold(raw: &str, start: usize, end: usize) -> bool {
+    !raw[..start]
+        .chars()
+        .next_back()
+        .is_some_and(scrub_impl::is_python_word)
+        && !raw[end..]
+            .chars()
+            .next()
+            .is_some_and(scrub_impl::is_python_word)
+}
+
+/// The streaming leftmost-longest resolver for the boundary mode.
+///
+/// Reports the raw `(start, end)` byte span and the automaton's pattern id of
+/// each surviving match, in ascending order and never overlapping. Every
+/// insert follows a drain, so a pending start is always inside one
+/// `max_canonical_bytes` window measured from that drain's horizon: the active
+/// map is bounded by the longest pattern, not by the text.
+fn sweep_word_boundaries(
+    ac: &aho_corasick::AhoCorasick,
+    haystack: &Haystack<'_>,
+    max_canonical_bytes: usize,
+    visit: &mut impl FnMut(usize, usize, usize),
+) {
+    /// The longest boundary-valid candidate seen so far at one start.
+    struct Candidate {
+        /// End in the scanned (canonical) byte space, the resolver's ordering
+        /// unit.
+        scanned_end: usize,
+        raw_start: usize,
+        raw_end: usize,
+        pattern: usize,
+    }
+
+    /// Drain every start no later candidate can extend, reporting the
+    /// leftmost ones in ascending order. `horizon` is the scanned end of the
+    /// candidate just seen, or `None` at end of scan.
+    fn resolve_ready(
+        active: &mut BTreeMap<usize, Candidate>,
+        cursor: &mut usize,
+        horizon: Option<usize>,
+        max_canonical_bytes: usize,
+        visit: &mut impl FnMut(usize, usize, usize),
+    ) {
+        // Keys are ordered, so the smallest not-yet-ready start ends the
+        // drain: a larger start could only become ready later still.
+        loop {
+            let Some((&start, candidate)) = active.first_key_value() else {
+                return;
+            };
+            if horizon.is_some_and(|horizon| horizon <= start.saturating_add(max_canonical_bytes)) {
+                return;
+            }
+            let Candidate {
+                scanned_end,
+                raw_start,
+                raw_end,
+                pattern,
+            } = *candidate;
+            // Settled: consume the map entry (the peek above guarantees it is
+            // there) and report it unless an already-emitted match covers it.
+            active.remove(&start);
+            // A start behind the cursor lies inside an already-reported match.
+            if start >= *cursor {
+                visit(raw_start, raw_end, pattern);
+                *cursor = scanned_end;
+            }
+        }
+    }
+
+    let raw = haystack.raw;
+    let mut active: BTreeMap<usize, Candidate> = BTreeMap::new();
+    let mut cursor = 0usize;
+    // `find_overlapping_iter`, not `find_iter`: the latter resumes past each
+    // reported match under every match kind, so it never yields the longer
+    // candidate this resolver has to weigh. The overlap iterator walks the
+    // haystack position by position and reports every match ending there, which
+    // is what the horizon below relies on — all candidates at one start have
+    // arrived by the time it is drained. The call also requires
+    // `MatchKind::Standard`, which the `ScanEngine` variant guarantees.
+    for m in ac.find_overlapping_iter(haystack.scanned()) {
+        let (scanned_start, scanned_end) = (m.start(), m.end());
+        // Reject before the drain. A drain is driven by the horizon alone, so
+        // a candidate that cannot enter `active` has nothing to decide, and
+        // the next drain settles at least as much as this one would have (it
+        // sees a later horizon over a map this candidate never touched).
+        // The trade is that `cursor` may lag, so a candidate covered by a
+        // match that settles at *this* horizon can reach the map; the
+        // drain-time `start >= cursor` check is the authority on coverage and
+        // drops it there. Filtered candidates add no entries and every insert
+        // is preceded by a drain, so neither the reported spans nor the
+        // one-window space bound moves.
+        if scanned_start < cursor {
+            continue;
+        }
+        let raw_start = haystack.raw_offset(scanned_start);
+        let raw_end = haystack.raw_offset(scanned_end);
+        if !outer_word_boundaries_hold(raw, raw_start, raw_end) {
+            continue;
+        }
+        resolve_ready(
+            &mut active,
+            &mut cursor,
+            Some(scanned_end),
+            max_canonical_bytes,
+            visit,
+        );
+        let pattern = m.pattern().as_usize();
+        match active.entry(scanned_start) {
+            btree_map::Entry::Occupied(mut slot) => {
+                let best = slot.get_mut();
+                // Longest wins at one start. An equal span is the same
+                // canonical pattern by construction (canonical
+                // deduplication), so the id tie-break only makes the
+                // unreachable case deterministic.
+                if scanned_end > best.scanned_end
+                    || (scanned_end == best.scanned_end && pattern < best.pattern)
+                {
+                    *best = Candidate {
+                        scanned_end,
+                        raw_start,
+                        raw_end,
+                        pattern,
+                    };
+                }
+            }
+            btree_map::Entry::Vacant(slot) => {
+                slot.insert(Candidate {
+                    scanned_end,
+                    raw_start,
+                    raw_end,
+                    pattern,
+                });
+            }
+        }
+    }
+    resolve_ready(&mut active, &mut cursor, None, max_canonical_bytes, visit);
+}
+
+/// Report one scan's resolved matches — non-overlapping, leftmost-longest — as
+/// raw `(start, end)` byte spans plus the automaton's pattern id, in ascending
+/// start order. Re-runnable rather than buffered: the replace spellings size
+/// their output in one pass and splice in a second.
+fn visit_resolved_matches(
+    engine: &ScanEngine,
+    haystack: &Haystack<'_>,
+    visit: &mut impl FnMut(usize, usize, usize),
+) {
+    match engine {
+        ScanEngine::LeftmostLongest(ac) => {
+            for m in ac.find_iter(haystack.scanned()) {
+                visit(
+                    haystack.raw_offset(m.start()),
+                    haystack.raw_offset(m.end()),
+                    m.pattern().as_usize(),
+                );
+            }
+        }
+        ScanEngine::WordBoundaries {
+            ac,
+            max_canonical_bytes,
+        } => sweep_word_boundaries(ac, haystack, *max_canonical_bytes, visit),
+    }
+}
+
+/// The number of resolved matches. The leftmost-longest lane never reads an
+/// offset; the boundary lane resolves on offsets by construction (the filter
+/// reads the raw text), so counting runs the sweep. Matched exhaustively: a
+/// third topology must decide its own count instead of falling into the
+/// sweep's.
+fn count_resolved_matches(engine: &ScanEngine, haystack: &Haystack<'_>) -> usize {
+    match engine {
+        ScanEngine::LeftmostLongest(ac) => ac.find_iter(haystack.scanned()).count(),
+        ScanEngine::WordBoundaries { .. } => {
+            let mut count = 0usize;
+            visit_resolved_matches(engine, haystack, &mut |_, _, _| count += 1);
+            count
+        }
+    }
+}
+
+/// Converts a scan's ascending raw byte spans to Python `str` (codepoint)
+/// indices in one forward pass: gaps and spans between successive matches
+/// partition the text, so each byte is visited at most once. An ASCII text
+/// makes every byte offset a char offset, collapsing the pass to identity.
+struct CharCursor<'a> {
+    raw: &'a str,
+    byte_offset: usize,
+    char_offset: usize,
+    identity: bool,
+}
+
+impl<'a> CharCursor<'a> {
+    fn new(raw: &'a str) -> Self {
+        Self {
+            raw,
+            byte_offset: 0,
+            char_offset: 0,
+            identity: raw.is_ascii(),
+        }
+    }
+
+    /// The `[start, end)` character span of a raw byte span that begins at or
+    /// after the previous span's end. Both offsets sit on character boundaries
+    /// by construction: a match begins and ends on a whole scalar, and a fold
+    /// maps whole scalars.
+    fn span(&mut self, start: usize, end: usize) -> (usize, usize) {
+        if self.identity {
+            return (start, end);
+        }
+        self.char_offset += self.raw[self.byte_offset..start].chars().count();
+        let char_start = self.char_offset;
+        self.char_offset += self.raw[start..end].chars().count();
+        self.byte_offset = end;
+        (char_start, self.char_offset)
+    }
+}
+
 /// The canonical-id remap of the find side: one slot per pattern (indexed
 /// by automaton id, which is the pattern's position in the list the
 /// automaton was built over), holding the first list index that pattern
@@ -449,51 +748,27 @@ fn first_values_by_id<'a>(
     values
 }
 
-/// The shared scan of the find side: the automaton's matches over the
-/// haystack, with each match's raw byte span converted to Python `str`
-/// indices. Driven identically by the free spelling (a fresh automaton per
-/// call, the identity [`Haystack`]) and the compiled one ([`CompiledPatterns`]:
-/// the automaton and the option-aware haystack built once per call).
+/// The shared scan of the find side: the engine's resolved matches, with each
+/// match's raw byte span converted to Python `str` indices and its automaton id
+/// mapped to the first original list index. Driven identically by the free
+/// spelling (a fresh automaton per call, the identity [`Haystack`]) and the
+/// compiled one ([`CompiledPatterns`]: the automaton and the option-aware
+/// haystack built once per call).
 fn scan_matches(
-    ac: &aho_corasick::AhoCorasick,
+    engine: &ScanEngine,
     first_original: &[usize],
     haystack: &Haystack<'_>,
 ) -> Vec<PatternMatch> {
     let mut matches = Vec::new();
-    if haystack.raw.is_ascii() {
-        // Fast path: the haystack was never folded and every byte offset is a
-        // char offset; nothing to map or convert.
-        for m in ac.find_iter(haystack.scanned()) {
-            matches.push(PatternMatch {
-                start: m.start(),
-                end: m.end(),
-                pattern: first_original[m.pattern().as_usize()],
-            });
-        }
-    } else {
-        // One boundary-aware pass: gaps and spans between successive raw match
-        // boundaries partition the text, so the char counts below visit each
-        // byte at most once in total. Both cursors sit on char boundaries at
-        // every step (0 initially, then each match's mapped raw end; the
-        // module docs' construction and the scalar-for-scalar fold both keep
-        // match boundaries on character boundaries).
-        let raw = haystack.raw;
-        let mut byte_cursor = 0;
-        let mut char_cursor = 0;
-        for m in ac.find_iter(haystack.scanned()) {
-            let start = haystack.raw_offset(m.start());
-            let end = haystack.raw_offset(m.end());
-            char_cursor += raw[byte_cursor..start].chars().count();
-            let char_start = char_cursor;
-            char_cursor += raw[start..end].chars().count();
-            matches.push(PatternMatch {
-                start: char_start,
-                end: char_cursor,
-                pattern: first_original[m.pattern().as_usize()],
-            });
-            byte_cursor = end;
-        }
-    }
+    let mut cursor = CharCursor::new(haystack.raw);
+    visit_resolved_matches(engine, haystack, &mut |start, end, pattern| {
+        let (start, end) = cursor.span(start, end);
+        matches.push(PatternMatch {
+            start,
+            end,
+            pattern: first_original[pattern],
+        });
+    });
     matches
 }
 
@@ -501,10 +776,10 @@ fn scan_matches(
 /// Python `str` index units, in increasing start order; the full contract is
 /// the module docs above.
 pub fn find_patterns(patterns: &[&str], text: &str) -> Result<Vec<PatternMatch>, BuildError> {
-    let ac = build_leftmost(patterns)?;
+    let engine = ScanEngine::LeftmostLongest(build_leftmost(patterns)?);
     let first_id = first_id_remap(patterns);
     Ok(scan_matches(
-        &ac,
+        &engine,
         &first_id,
         &Haystack::new(text, PatternCaseMatching::Sensitive),
     ))
@@ -651,11 +926,11 @@ pub fn replace_many<'a>(
         return scan_replace_single(text, first_key, first_value);
     }
     let keys: Vec<&str> = replacements.iter().map(|(key, _)| *key).collect();
-    let ac = build_leftmost(&keys)?;
+    let engine = ScanEngine::LeftmostLongest(build_leftmost(&keys)?);
     let first_id = first_id_remap(&keys);
     let values = first_values_by_id(replacements, &first_id);
     scan_replace(
-        &ac,
+        &engine,
         &values,
         text,
         &Haystack::new(text, PatternCaseMatching::Sensitive),
@@ -783,13 +1058,13 @@ impl From<BuildError> for ReplaceError {
 /// consumes.
 pub const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 
-/// Enforce [`MAX_OUTPUT_BYTES`], reserve an exact output buffer via
-/// `try_reserve`, splice `(start, end, replacement)` spans over `text`, and
+/// Enforce [`MAX_OUTPUT_BYTES`] on the pre-computed size, reserve an exact
+/// output buffer via `try_reserve`, let `fill` append the spliced text, and
 /// preserve the `Cow::Borrowed` identity-return contract.
-fn splice_bounded<'a, 'v>(
+fn splice_bounded<'a>(
     text: &'a str,
     out_len: usize,
-    spans: impl Iterator<Item = (usize, usize, &'v str)>,
+    fill: impl FnOnce(&mut String),
 ) -> Result<Cow<'a, str>, ReplaceError> {
     if out_len > MAX_OUTPUT_BYTES {
         return Err(ReplaceError::OutputOverCeiling { requested: out_len });
@@ -797,13 +1072,7 @@ fn splice_bounded<'a, 'v>(
     let mut out = String::new();
     out.try_reserve(out_len)
         .map_err(|_| ReplaceError::ReservationRefused { requested: out_len })?;
-    let mut last = 0usize;
-    for (start, end, value) in spans {
-        out.push_str(&text[last..start]);
-        out.push_str(value);
-        last = end;
-    }
-    out.push_str(&text[last..]);
+    fill(&mut out);
     debug_assert_eq!(out.len(), out_len);
     if out == text {
         return Ok(Cow::Borrowed(text));
@@ -831,12 +1100,15 @@ fn scan_replace_single<'a>(
         text.len()
             .saturating_sub(matches.saturating_mul(key.len() - value.len()))
     };
-    splice_bounded(
-        text,
-        out_len,
-        text.match_indices(key)
-            .map(|(start, _)| (start, start + key.len(), value)),
-    )
+    splice_bounded(text, out_len, |out| {
+        let mut last = 0usize;
+        for (start, _) in text.match_indices(key) {
+            out.push_str(&text[last..start]);
+            out.push_str(value);
+            last = start + key.len();
+        }
+        out.push_str(&text[last..]);
+    })
 }
 
 /// The shared multi-pattern splice: [`replace_many`]'s scan over a built
@@ -853,7 +1125,7 @@ fn scan_replace_single<'a>(
 /// ceiling raises even when its net effect would be the identity — the
 /// documented price of the ceiling (docs/api.md).
 fn scan_replace<'a>(
-    ac: &aho_corasick::AhoCorasick,
+    engine: &ScanEngine,
     values: &[&str],
     text: &'a str,
     haystack: &Haystack<'_>,
@@ -865,28 +1137,26 @@ fn scan_replace<'a>(
     let mut out_len: usize = 0;
     let mut last = 0usize;
     let mut matched = false;
-    for m in ac.find_iter(haystack.scanned()) {
+    visit_resolved_matches(engine, haystack, &mut |start, end, pattern| {
         matched = true;
-        let start = haystack.raw_offset(m.start());
         out_len = out_len.saturating_add(start - last);
-        out_len = out_len.saturating_add(values[m.pattern().as_usize()].len());
-        last = haystack.raw_offset(m.end());
-    }
+        out_len = out_len.saturating_add(values[pattern].len());
+        last = end;
+    });
     if !matched {
         return Ok(Cow::Borrowed(text));
     }
     out_len = out_len.saturating_add(text.len() - last);
-    splice_bounded(
-        text,
-        out_len,
-        ac.find_iter(haystack.scanned()).map(|m| {
-            (
-                haystack.raw_offset(m.start()),
-                haystack.raw_offset(m.end()),
-                values[m.pattern().as_usize()],
-            )
-        }),
-    )
+    // Pass 2: the same resolved spans, spliced.
+    splice_bounded(text, out_len, |out| {
+        let mut last = 0usize;
+        visit_resolved_matches(engine, haystack, &mut |start, end, pattern| {
+            out.push_str(&text[last..start]);
+            out.push_str(values[pattern]);
+            last = end;
+        });
+        out.push_str(&text[last..]);
+    })
 }
 
 /// The length-preserving redaction spelling of [`replace_many`]: the same
@@ -998,11 +1268,11 @@ pub fn replace_many_masked<'a>(
     mask: char,
 ) -> Result<Cow<'a, str>, BuildError> {
     let keys: Vec<&str> = replacements.iter().map(|(key, _)| *key).collect();
-    let ac = build_leftmost(&keys)?;
+    let engine = ScanEngine::LeftmostLongest(build_leftmost(&keys)?);
     let first_id = first_id_remap(&keys);
     let values = masked_values_by_id(replacements, &first_id);
     Ok(scan_replace_masked(
-        &ac,
+        &engine,
         &values,
         text,
         mask,
@@ -1037,7 +1307,7 @@ fn masked_values_by_id<'a>(
 /// documented on [`replace_many_masked`]), driven identically by the
 /// free and compiled spellings.
 fn scan_replace_masked<'a>(
-    ac: &aho_corasick::AhoCorasick,
+    engine: &ScanEngine,
     values: &[(&str, usize)],
     text: &'a str,
     mask: char,
@@ -1050,9 +1320,7 @@ fn scan_replace_masked<'a>(
     // own byte width (e.g. all-ASCII).
     let mut out: Option<String> = None;
     let mut last = 0usize;
-    for m in ac.find_iter(haystack.scanned()) {
-        let start = haystack.raw_offset(m.start());
-        let end = haystack.raw_offset(m.end());
+    visit_resolved_matches(engine, haystack, &mut |start, end, pattern| {
         let out = out.get_or_insert_with(|| String::with_capacity(text.len()));
         // The span is the caller's raw matched substring: the masked
         // character length is the raw span's, independent of how the fold
@@ -1060,7 +1328,7 @@ fn scan_replace_masked<'a>(
         let span = &text[start..end];
         out.push_str(&text[last..start]);
         let span_chars = span.chars().count();
-        let (value, value_chars) = values[m.pattern().as_usize()];
+        let (value, value_chars) = values[pattern];
         if value_chars >= span_chars {
             // Truncation: the value's first L characters; the mask is
             // never consulted on this branch.
@@ -1071,7 +1339,7 @@ fn scan_replace_masked<'a>(
             out.extend(std::iter::repeat_n(mask, span_chars - value_chars));
         }
         last = end;
-    }
+    });
     let Some(mut out) = out else {
         return Cow::Borrowed(text);
     };
@@ -1144,25 +1412,27 @@ impl ReplacePairError {
     }
 }
 
-/// A pattern list compiled once (the module docs' compiled spelling): the
-/// one leftmost-longest automaton over the list's canonical form, the
-/// canonical-to-original-index mapping the find side reports, and the
+/// A pattern list compiled once (the module docs' compiled spelling): one
+/// automaton over the list's canonical form in the configured scan topology,
+/// the canonical-to-original-index mapping the find side reports, and the
 /// canonical pattern set the replace side validates call-time dicts against.
 /// Immutable after [`CompiledPatterns::build`], so sharing one behind an
 /// `Arc` across many calls and threads is sound with no synchronization
 /// beyond the refcount itself (the `CompiledLemmaDict` discipline).
 ///
 /// The scans are the free functions' own (`scan_matches`,
-/// `scan_replace`, `scan_replace_masked`, and the count spelling's
-/// `find_iter(...).count()`), driven over the held automaton and an
-/// option-aware `Haystack`: a compiled call is the free call's scan
-/// classes minus the build, by construction rather than by
-/// reimplementation, which is what the parity gates in this module and in
+/// `scan_replace`, `scan_replace_masked`, and the resolved count scan), driven
+/// over the held automaton and an option-aware `Haystack`: a compiled call is
+/// the free call's scan classes minus the build, by construction rather than
+/// by reimplementation, which is what the parity gates in this module and in
 /// tests/test_compiled_patterns.py pin.
 pub struct CompiledPatterns {
-    /// The automaton over the canonical pattern set, `MatchKind::LeftmostLongest`,
-    /// with the engine's ASCII insensitivity on for the two insensitive modes.
-    ac: aho_corasick::AhoCorasick,
+    /// The automaton over the canonical pattern set together with the scan
+    /// topology it serves: `MatchKind::LeftmostLongest` by default, or
+    /// `MatchKind::Standard` behind the boundary sweep when
+    /// `word_boundaries` is on. The variant is the single source of truth for
+    /// that flag.
+    engine: ScanEngine,
     /// The configured comparison mode; `Sensitive` is the historical default.
     case_matching: PatternCaseMatching,
     /// Distinct canonical patterns in first-occurrence order (the automaton's
@@ -1192,11 +1462,11 @@ impl CompiledPatterns {
     }
 
     /// The one-time build under `options`: canonicalize and deduplicate the
-    /// pattern list, build the bounded automaton over the canonical set, and
-    /// keep the canonical id to first-original-index mapping. The empty list
-    /// is legal and compiles to a zero-pattern automaton that finds nothing;
-    /// an empty pattern entry is [`PatternBuildError::EmptyPattern`] instead
-    /// of a panic.
+    /// pattern list, build the bounded automaton over the canonical set in the
+    /// topology the options ask for, and keep the canonical id to
+    /// first-original-index mapping. The empty list is legal and compiles to a
+    /// zero-pattern automaton that finds nothing; an empty pattern entry is
+    /// [`PatternBuildError::EmptyPattern`] instead of a panic.
     pub fn build_with_options(
         patterns: &[&str],
         options: CompiledPatternsOptions,
@@ -1206,13 +1476,23 @@ impl CompiledPatterns {
         }
         let canonical = canonicalize(patterns, options.case_matching);
         let refs: Vec<&str> = canonical.unique.iter().map(String::as_str).collect();
-        let ac = build_automaton(
-            &refs,
-            MatchKind::LeftmostLongest,
-            options.case_matching != PatternCaseMatching::Sensitive,
-        )?;
+        let ascii_insensitive = options.case_matching != PatternCaseMatching::Sensitive;
+        let engine = if options.word_boundaries {
+            ScanEngine::WordBoundaries {
+                ac: build_automaton(&refs, MatchKind::Standard, ascii_insensitive)?,
+                // The sweep's horizon, measured in the scanned (canonical)
+                // byte space the automaton reports offsets in.
+                max_canonical_bytes: refs.iter().map(|pattern| pattern.len()).max().unwrap_or(0),
+            }
+        } else {
+            ScanEngine::LeftmostLongest(build_automaton(
+                &refs,
+                MatchKind::LeftmostLongest,
+                ascii_insensitive,
+            )?)
+        };
         Ok(CompiledPatterns {
-            ac,
+            engine,
             case_matching: options.case_matching,
             canonical: canonical.unique,
             first_original: canonical.first_original,
@@ -1228,34 +1508,42 @@ impl CompiledPatterns {
         self.case_matching
     }
 
+    /// Whether the compiled scans match only at outer word boundaries, the
+    /// other flag the Python `repr` derives (read off the engine topology, so
+    /// the flag and the sweep it selects cannot disagree).
+    pub(crate) fn word_boundaries(&self) -> bool {
+        matches!(self.engine, ScanEngine::WordBoundaries { .. })
+    }
+
     /// The list's length, mirroring `len(patterns)` on the source list
     /// (duplicates included; the canonical automaton may hold fewer entries).
     pub fn pattern_count(&self) -> usize {
         self.pattern_count
     }
 
-    /// The find spelling: [`find_patterns`]' scan over the held automaton and
-    /// the option-aware haystack, same matches, canonical duplicate ids
-    /// reported as the first original index.
+    /// The find spelling: [`find_patterns`]' scan over the held engine and the
+    /// option-aware haystack, same matches, canonical duplicate ids reported as
+    /// the first original index. In the boundary mode these are the
+    /// boundary-valid subset the sweep resolves, still leftmost-longest and
+    /// non-overlapping.
     pub fn find(&self, text: &str) -> Vec<PatternMatch> {
         if self.canonical.is_empty() {
             return Vec::new();
         }
         scan_matches(
-            &self.ac,
+            &self.engine,
             &self.first_original,
             &Haystack::new(text, self.case_matching),
         )
     }
 
-    /// The count spelling: [`count_matches`]' scan over the held automaton and
-    /// the option-aware haystack.
+    /// The count spelling: [`count_matches`]' scan over the held engine and the
+    /// option-aware haystack.
     pub fn count(&self, text: &str) -> usize {
         if self.canonical.is_empty() {
             return 0;
         }
-        let haystack = Haystack::new(text, self.case_matching);
-        self.ac.find_iter(haystack.scanned()).count()
+        count_resolved_matches(&self.engine, &Haystack::new(text, self.case_matching))
     }
 
     /// Validates a call-time replacements pairing and builds the value
@@ -1298,10 +1586,10 @@ impl CompiledPatterns {
         Ok(values)
     }
 
-    /// The replace spelling: routes a single distinct case-sensitive
-    /// pattern through the `str::match_indices` fast path
-    /// (`scan_replace_single`) and everything else through `scan_replace` over
-    /// the held automaton and a dense per-call `Vec<&str>` value table indexed
+    /// The replace spelling: a single distinct case-sensitive pattern with no
+    /// boundary filter takes the `str::match_indices` fast path
+    /// (`scan_replace_single`) and everything else goes through `scan_replace`
+    /// over the held engine and a dense per-call `Vec<&str>` value table indexed
     /// by canonical id. Returns [`ReplaceError::MissingValue`] if `values`
     /// omits any compiled pattern, [`ReplaceError::Collision`] if two distinct
     /// keys resolve to one pattern, [`ReplaceError::OutputOverCeiling`] if the
@@ -1375,19 +1663,24 @@ impl CompiledPatterns {
 
     /// The scan the replace spellings share once values are routed into
     /// canonical-id space: the single-distinct-key case-sensitive fast path
-    /// (it compares byte-exactly, so it is only sound when sensitive), else
-    /// the automaton splice over an option-aware haystack.
+    /// (`str::match_indices` compares byte-exactly and finds only
+    /// non-overlapping occurrences, so it is sound only when sensitive, and it
+    /// ignores the boundary filter the sweep provides), else the automaton
+    /// splice over an option-aware haystack.
     fn scan_replace_values<'a>(
         &self,
         text: &'a str,
         by_id: &[&str],
     ) -> Result<Cow<'a, str>, ReplaceError> {
         debug_assert_eq!(by_id.len(), self.canonical.len());
-        if self.case_matching == PatternCaseMatching::Sensitive && self.canonical.len() == 1 {
+        if self.case_matching == PatternCaseMatching::Sensitive
+            && !self.word_boundaries()
+            && self.canonical.len() == 1
+        {
             return scan_replace_single(text, self.canonical[0].as_str(), by_id[0]);
         }
         scan_replace(
-            &self.ac,
+            &self.engine,
             by_id,
             text,
             &Haystack::new(text, self.case_matching),
@@ -1407,7 +1700,7 @@ impl CompiledPatterns {
             .map(|value| (*value, value.chars().count()))
             .collect();
         scan_replace_masked(
-            &self.ac,
+            &self.engine,
             &with_counts,
             text,
             mask,
@@ -1874,6 +2167,19 @@ mod tests {
         }
     }
 
+    /// The deterministic pseudo-random stream the sweeps below share: a plain
+    /// LCG over a fixed seed, so every run draws the same texts and pattern
+    /// lists (and a failing case names inputs a reader can reproduce).
+    fn lcg(seed: u64) -> impl FnMut() -> usize {
+        let mut state = seed;
+        move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        }
+    }
+
     #[test]
     fn multibyte_random_texts_match_the_reference() {
         // A deterministic pseudo-random sweep over the multi-byte alphabet
@@ -1884,16 +2190,11 @@ mod tests {
         // does not depend on a hypothesis installation.
         let alphabet = ['a', 'b', 'é', '\u{301}', '東', '京', '\u{1F980}'];
         let patterns = ["éa", "東京", "\u{1F980}", "ab", "b\u{301}"];
-        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = lcg(0x9E37_79B9_7F4A_7C15);
         for case in 0..200u64 {
             let length = (case % 40) as usize;
             let text: String = (0..length)
-                .map(|_| {
-                    state = state
-                        .wrapping_mul(6364136223846793005)
-                        .wrapping_add(1442695040888963407);
-                    alphabet[(state >> 33) as usize % alphabet.len()]
-                })
+                .map(|_| alphabet[next() % alphabet.len()])
                 .collect();
             let found = find(&patterns, &text);
             assert_eq!(found, reference(&patterns, &text), "case {case}: {text:?}");
@@ -3019,8 +3320,42 @@ mod tests {
     // --- case-insensitive matching, canonical dedup, and the bounded build --
 
     fn compiled_with(patterns: &[&str], case_matching: PatternCaseMatching) -> CompiledPatterns {
-        CompiledPatterns::build_with_options(patterns, CompiledPatternsOptions { case_matching })
+        compiled_with_options(
+            patterns,
+            CompiledPatternsOptions {
+                case_matching,
+                ..CompiledPatternsOptions::default()
+            },
+        )
+    }
+
+    /// The boundary-mode fixture: word boundaries on, at the given case
+    /// matching.
+    fn compiled_bounded(patterns: &[&str], case_matching: PatternCaseMatching) -> CompiledPatterns {
+        compiled_with_options(
+            patterns,
+            CompiledPatternsOptions {
+                case_matching,
+                word_boundaries: true,
+            },
+        )
+    }
+
+    fn compiled_with_options(
+        patterns: &[&str],
+        options: CompiledPatternsOptions,
+    ) -> CompiledPatterns {
+        CompiledPatterns::build_with_options(patterns, options)
             .unwrap_or_else(|err| panic!("build failed: {err}"))
+    }
+
+    /// The compiled automaton, whichever topology the options selected: the
+    /// engine enum is the only place either kind lives, and the bounded-build
+    /// pins have to reach the engine's own kind to verify the heuristic.
+    fn automaton(cp: &CompiledPatterns) -> &aho_corasick::AhoCorasick {
+        match &cp.engine {
+            ScanEngine::LeftmostLongest(ac) | ScanEngine::WordBoundaries { ac, .. } => ac,
+        }
     }
 
     fn tuples(matches: Vec<PatternMatch>) -> Vec<(usize, usize, usize)> {
@@ -3187,30 +3522,33 @@ mod tests {
         // Inside both caps and at each exact boundary: the auto selector's
         // dense DFA.
         let cp = compiled(&["cat", "catalogue"]);
-        assert_eq!(cp.ac.kind(), AhoCorasickKind::DFA);
+        assert_eq!(automaton(&cp).kind(), AhoCorasickKind::DFA);
         let at_byte_cap = "x".repeat(DFA_TOTAL_BYTES_CAP);
         assert_eq!(
-            compiled(&[at_byte_cap.as_str()]).ac.kind(),
+            automaton(&compiled(&[at_byte_cap.as_str()])).kind(),
             AhoCorasickKind::DFA
         );
         let at_count_cap: Vec<String> = (0..DFA_PATTERN_CAP).map(|i| format!("p{i:03}")).collect();
         let refs: Vec<&str> = at_count_cap.iter().map(String::as_str).collect();
-        assert_eq!(compiled(&refs).ac.kind(), AhoCorasickKind::DFA);
+        assert_eq!(automaton(&compiled(&refs)).kind(), AhoCorasickKind::DFA);
         // Canonical deduplication happens before either cap is measured.
         let refs: Vec<&str> = (0..=DFA_PATTERN_CAP)
             .map(|index| if index % 2 == 0 { "Cat" } else { "cat" })
             .collect();
         let cp = compiled_with(&refs, PatternCaseMatching::AsciiInsensitive);
         assert_eq!(cp.canonical.len(), 1);
-        assert_eq!(cp.ac.kind(), AhoCorasickKind::DFA);
+        assert_eq!(automaton(&cp).kind(), AhoCorasickKind::DFA);
         // One pattern over the byte cap: the DFA is never attempted.
         let long = "x".repeat(DFA_TOTAL_BYTES_CAP + 1);
         let cp = compiled(&[long.as_str()]);
-        assert_eq!(cp.ac.kind(), AhoCorasickKind::ContiguousNFA);
+        assert_eq!(automaton(&cp).kind(), AhoCorasickKind::ContiguousNFA);
         // One pattern past the count cap, all tiny: the same lean shape.
         let many: Vec<String> = (0..=DFA_PATTERN_CAP).map(|i| format!("p{i:03}")).collect();
         let refs: Vec<&str> = many.iter().map(String::as_str).collect();
-        assert_eq!(compiled(&refs).ac.kind(), AhoCorasickKind::ContiguousNFA);
+        assert_eq!(
+            automaton(&compiled(&refs)).kind(),
+            AhoCorasickKind::ContiguousNFA
+        );
         // The lean automaton is not merely built: it matches, on both the
         // compiled and the free spelling (the shared builder).
         let text = format!("a{long}b");
@@ -3497,13 +3835,7 @@ mod tests {
         let alphabet = [
             'a', 'A', 'b', 'B', 'é', 'É', '東', 'İ', 'ı', 'ſ', 'K', 'ẞ', 'Ⱥ', 'Ⱦ', '🦀',
         ];
-        let mut state: u64 = 0x2545_F491_4F6C_DD1D;
-        let mut next = move || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (state >> 33) as usize
-        };
+        let mut next = lcg(0x2545_F491_4F6C_DD1D);
         for case in 0..300u64 {
             let length = (case % 24) as usize;
             let text: String = (0..length)
@@ -3551,5 +3883,394 @@ mod tests {
                 "case {case}: patterns {patterns:?} over {text:?}"
             );
         }
+    }
+
+    // --- word boundaries --------------------------------------------------
+    //
+    // The oracle here is the brute-force char-space scan restricted to the
+    // outer-not-word rule, so the sweep-line resolver, the raw-vs-folded
+    // boundary decision, and all four compiled spellings are differentially
+    // pinned rather than spot-checked.
+
+    fn identity_fold(c: char) -> char {
+        c
+    }
+
+    /// The brute-force leftmost-longest find restricted to outer word
+    /// boundaries, in character space: at each position the longest folded
+    /// candidate that *also* satisfies `(?<!\w)…(?!\w)` on the raw scalars.
+    ///
+    /// `\w` is the crate's own classifier: CPython's `\w` has no other local
+    /// authority, and `tests/test_compiled_patterns.py` pins that classifier
+    /// against CPython's `str.isalnum`/`_` from the Python side.
+    fn reference_find_at_boundaries(
+        patterns: &[&str],
+        text: &str,
+        fold: fn(char) -> char,
+    ) -> Vec<(usize, usize, usize)> {
+        let raw: Vec<char> = text.chars().collect();
+        let folded_text = fold_with(text, fold);
+        let folded_patterns: Vec<Vec<char>> = patterns.iter().map(|p| fold_with(p, fold)).collect();
+        let mut first: HashMap<Vec<char>, usize> = HashMap::with_capacity(patterns.len());
+        for (index, pattern) in folded_patterns.iter().enumerate() {
+            first.entry(pattern.clone()).or_insert(index);
+        }
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos < folded_text.len() {
+            let mut best: Option<(usize, usize)> = None;
+            for pattern in &folded_patterns {
+                if pattern.is_empty() || !folded_text[pos..].starts_with(pattern) {
+                    continue;
+                }
+                let end = pos + pattern.len();
+                let before_is_word = pos
+                    .checked_sub(1)
+                    .is_some_and(|index| scrub_impl::is_python_word(raw[index]));
+                let after_is_word = raw.get(end).is_some_and(|c| scrub_impl::is_python_word(*c));
+                if !before_is_word
+                    && !after_is_word
+                    && best.is_none_or(|(len, _)| pattern.len() > len)
+                {
+                    best = Some((pattern.len(), first[pattern]));
+                }
+            }
+            match best {
+                Some((len, index)) => {
+                    out.push((pos, pos + len, index));
+                    pos += len;
+                }
+                // A boundary-invalid candidate consumes nothing: the scan
+                // advances one scalar so a valid candidate can still start
+                // inside or after it.
+                None => pos += 1,
+            }
+        }
+        out
+    }
+
+    /// The test-side splice of a match list: gaps verbatim, each span replaced
+    /// by its pattern's value — or, with `mask`, by the pinned mask rule, so
+    /// both replace spellings' answers can be re-derived from the oracle's
+    /// spans.
+    fn splice_spans(
+        text: &str,
+        matches: &[(usize, usize, usize)],
+        values: &[&str],
+        mask: Option<char>,
+    ) -> String {
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = String::new();
+        let mut last = 0usize;
+        for &(start, end, pattern) in matches {
+            out.extend(&chars[last..start]);
+            let value = values[pattern];
+            match mask {
+                None => out.push_str(value),
+                Some(mask) => {
+                    let span = end - start;
+                    let mut emitted = 0usize;
+                    for c in value.chars() {
+                        if emitted == span {
+                            break;
+                        }
+                        out.push(c);
+                        emitted += 1;
+                    }
+                    out.extend(std::iter::repeat_n(mask, span - emitted));
+                }
+            }
+            last = end;
+        }
+        out.extend(&chars[last..]);
+        out
+    }
+
+    #[test]
+    fn a_boundary_invalid_longer_candidate_never_shadows_a_valid_shorter_one() {
+        // The whole reason the mode cannot filter after a leftmost-longest
+        // scan: "budget workshop" is the longer candidate at 0, is
+        // boundary-invalid (followed by "er"), and must not hide "budget".
+        let patterns = ["budget", "budget workshop"];
+        let cp = compiled_bounded(&patterns, PatternCaseMatching::Sensitive);
+        assert_eq!(tuples(cp.find("budget workshopper")), vec![(0, 6, 0)]);
+        assert_eq!(cp.count("budget workshopper"), 1);
+        assert_eq!(
+            tuples(cp.find("budget workshopper budget")),
+            vec![(0, 6, 0), (19, 25, 0)]
+        );
+        // The phrase is a match when it really is a whole phrase.
+        assert_eq!(tuples(cp.find("a budget workshop here")), vec![(2, 17, 1)]);
+
+        // The shadowing also happens across *different* starts: "abc d" is
+        // boundary-invalid, and a leftmost-longest scan would have consumed
+        // its span and lost the valid "def" inside it.
+        let patterns = ["abc d", "def"];
+        let cp = compiled_bounded(&patterns, PatternCaseMatching::Sensitive);
+        assert_eq!(tuples(cp.find("abc def")), vec![(4, 7, 1)]);
+        let unbounded = compiled(&patterns);
+        assert_eq!(tuples(unbounded.find("abc def")), vec![(0, 5, 0)]);
+    }
+
+    #[test]
+    fn non_word_literals_bound_their_own_outer_edges() {
+        // `C++`, `.env`, and `@admin` do not begin or end with a word scalar,
+        // so the outer rule is what decides their superstrings: only the
+        // neighbouring scalar's class matters.
+        let cp = compiled_bounded(&["C++"], PatternCaseMatching::Sensitive);
+        assert_eq!(tuples(cp.find("use C++ here")), vec![(4, 7, 0)]);
+        assert_eq!(tuples(cp.find("C++17 and C#")), Vec::new());
+        assert_eq!(tuples(cp.find("C++")), vec![(0, 3, 0)]);
+
+        let cp = compiled_bounded(&[".env"], PatternCaseMatching::Sensitive);
+        assert_eq!(tuples(cp.find("read .env now")), vec![(5, 9, 0)]);
+        // A non-word scalar may follow: `(?!\w)`, not `(?![^\s])`.
+        assert_eq!(tuples(cp.find("foo.env and .env.bak")), vec![(12, 16, 0)]);
+
+        let cp = compiled_bounded(&["@admin"], PatternCaseMatching::Sensitive);
+        assert_eq!(tuples(cp.find("@admin here")), vec![(0, 6, 0)]);
+        assert_eq!(tuples(cp.find("ping @administrator")), Vec::new());
+    }
+
+    #[test]
+    fn same_end_candidates_resolve_leftmost_longest_and_drop_overlaps() {
+        // Both candidates end at 2: "-b" (0..2) and "b" (1..2) are
+        // boundary-valid, since "-" is not a word scalar. Leftmost-longest
+        // takes the longer, earlier span whatever the list order.
+        let cp = compiled_bounded(&["b", "-b"], PatternCaseMatching::Sensitive);
+        assert_eq!(tuples(cp.find("-b")), vec![(0, 2, 1)]);
+        let cp = compiled_bounded(&["-b", "b"], PatternCaseMatching::Sensitive);
+        assert_eq!(tuples(cp.find("-b")), vec![(0, 2, 0)]);
+
+        // A nested overlap: the whole phrase wins at each start, and the
+        // shorter keys inside an emitted match are dropped, not re-reported.
+        let cp = compiled_bounded(&["foo bar", "bar", "foo"], PatternCaseMatching::Sensitive);
+        assert_eq!(
+            tuples(cp.find("foo bar foo bar")),
+            vec![(0, 7, 0), (8, 15, 0)]
+        );
+        // A shorter-but-valid key still wins where the phrase does not fit.
+        assert_eq!(tuples(cp.find("foo bar foo")), vec![(0, 7, 0), (8, 11, 2)]);
+
+        // A candidate that only starts inside an emitted match is dropped even
+        // when its own end settles that match: `b c d` is boundary-valid here
+        // and arrives after `a b` has already been decided, so it reaches the
+        // map and has to be suppressed when its start drains, not on the way
+        // in.
+        let cp = compiled_bounded(&["a b", "b c d"], PatternCaseMatching::Sensitive);
+        assert_eq!(tuples(cp.find("a b c d")), vec![(0, 3, 0)]);
+
+        // Canonical deduplication keeps reporting the first list index.
+        let cp = compiled_bounded(&["Cat", "cat"], PatternCaseMatching::AsciiInsensitive);
+        assert_eq!(tuples(cp.find("CAT cat")), vec![(0, 3, 0), (4, 7, 0)]);
+    }
+
+    #[test]
+    fn word_boundaries_compose_with_both_case_folding_modes() {
+        let cp = compiled_bounded(&["Cat"], PatternCaseMatching::AsciiInsensitive);
+        assert_eq!(tuples(cp.find("the CAT sat")), vec![(4, 7, 0)]);
+        assert_eq!(tuples(cp.find("CATALOGUE")), Vec::new());
+
+        let cp = compiled_bounded(&["İstanbul"], PatternCaseMatching::UnicodeInsensitive);
+        assert_eq!(tuples(cp.find("İSTANBUL ok")), vec![(0, 8, 0)]);
+        assert_eq!(tuples(cp.find("İSTANBULU ok")), Vec::new());
+
+        // A shrinking fold still reports raw character offsets at the edge.
+        let cp = compiled_bounded(&["STRAẞE"], PatternCaseMatching::UnicodeInsensitive);
+        assert_eq!(tuples(cp.find("a STRAẞE b")), vec![(2, 8, 0)]);
+        // A growing fold does too (`Ⱥ` is 2 raw bytes, 3 folded).
+        let cp = compiled_bounded(&["Ⱥ"], PatternCaseMatching::UnicodeInsensitive);
+        assert_eq!(tuples(cp.find("x Ⱥ y")), vec![(2, 3, 0)]);
+        assert_eq!(tuples(cp.find("xȺy")), Vec::new());
+        // Mixed growth then shrinkage (`Ⱥİ` folds to `ⱥi`, 4 raw and 4 folded
+        // bytes): the reported span is still the raw one and the outer
+        // boundary still reads raw scalars.
+        let cp = compiled_bounded(&["ⱥi"], PatternCaseMatching::UnicodeInsensitive);
+        assert_eq!(tuples(cp.find("a Ⱥİ b")), vec![(2, 4, 0)]);
+    }
+
+    #[test]
+    fn word_boundaries_read_the_raw_text_not_the_folded_haystack() {
+        // U+0345 is not CPython `\w`, but its simple fold is `ι`, which is.
+        // Evaluating the outer rule on the folded haystack would reject both
+        // of these rows; the raw reading accepts them.
+        assert!(!scrub_impl::is_python_word('\u{0345}'));
+        assert!(scrub_impl::is_python_word(casefold_table::fold_char(
+            '\u{0345}'
+        )));
+
+        let cp = compiled_bounded(&["b"], PatternCaseMatching::UnicodeInsensitive);
+        assert_eq!(tuples(cp.find("\u{0345}b")), vec![(1, 2, 0)]);
+        let cp = compiled_bounded(&["a"], PatternCaseMatching::UnicodeInsensitive);
+        assert_eq!(tuples(cp.find("a\u{0345}")), vec![(0, 1, 0)]);
+        // The same scalar inside a word still suppresses the inner match.
+        let cp = compiled_bounded(&["a"], PatternCaseMatching::UnicodeInsensitive);
+        assert_eq!(tuples(cp.find("aa\u{0345}")), Vec::new());
+    }
+
+    #[test]
+    fn boundary_replace_spellings_agree_with_find() {
+        // The single-pattern case must bypass the `str::match_indices`
+        // shortcut: that scan is an exact byte search over the whole text, so
+        // using it here would replace the "cat" inside "concatenate".
+        let cp = compiled_bounded(&["cat"], PatternCaseMatching::Sensitive);
+        let values: HashMap<&str, &str> = [("cat", "X")].into_iter().collect();
+        assert_eq!(
+            &*cp.replace_many("concatenate cat", &values).expect("splice"),
+            "concatenate X"
+        );
+        // The masked spelling counts the *raw* span's characters, so a folded
+        // scalar stays one slot.
+        let cp = compiled_bounded(&["İ"], PatternCaseMatching::UnicodeInsensitive);
+        let values: HashMap<&str, &str> = [("İ", "")].into_iter().collect();
+        let masked = cp
+            .replace_many_masked("a İ b", &values, '#')
+            .expect("masked");
+        assert_eq!(&*masked, "a # b");
+        assert_eq!(masked.chars().count(), "a İ b".chars().count());
+
+        // The identity lane and the output ceiling are the shared splice's,
+        // unchanged by the boundary mode.
+        let cp = compiled_bounded(&["cat"], PatternCaseMatching::Sensitive);
+        let values: HashMap<&str, &str> = [("cat", "cat")].into_iter().collect();
+        assert!(matches!(
+            cp.replace_many("cat here", &values).expect("splice"),
+            Cow::Borrowed(s) if s == "cat here"
+        ));
+        assert!(matches!(
+            cp.replace_many("nothing", &values).expect("splice"),
+            Cow::Borrowed(s) if s == "nothing"
+        ));
+        // 1,000 boundary matches times a 34 KB value is over the ceiling, so
+        // the size pass refuses before allocating — the boundary mode drives
+        // the same bounded splice as the default one.
+        let cp = compiled_bounded(&["a"], PatternCaseMatching::Sensitive);
+        let text = "-a".repeat(1_000);
+        let huge = "y".repeat(34_000);
+        let values: HashMap<&str, &str> = [("a", huge.as_str())].into_iter().collect();
+        let err = cp.replace_many(&text, &values).unwrap_err();
+        assert!(
+            matches!(err, ReplaceError::OutputOverCeiling { .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn boundary_scans_match_the_raw_boundary_reference() {
+        // The deterministic sweep: boundary-sensitive alphabets mixing word
+        // scalars, punctuation, a space, an astral scalar, and U+0345 (which
+        // folds to a word scalar though it is not one), crossed with pattern
+        // lists drawn from each text's own scalars — find, count, and both
+        // replace spellings against the char-space oracle.
+        boundary_sweep(PatternCaseMatching::Sensitive, identity_fold);
+        boundary_sweep(PatternCaseMatching::AsciiInsensitive, ascii_fold);
+        boundary_sweep(
+            PatternCaseMatching::UnicodeInsensitive,
+            casefold_table::fold_char,
+        );
+    }
+
+    fn boundary_sweep(case_matching: PatternCaseMatching, fold: fn(char) -> char) {
+        let alphabet = ['a', 'B', 'é', '-', '.', '+', ' ', '\u{0345}', '東', '🦀'];
+        let mut next = lcg(0x1234_5678_9ABC_DEF1);
+        for case in 0..250u64 {
+            let length = (case % 18) as usize;
+            let text: String = (0..length)
+                .map(|_| alphabet[next() % alphabet.len()])
+                .collect();
+            let chars: Vec<char> = text.chars().collect();
+            let mut patterns: Vec<String> = Vec::new();
+            if !chars.is_empty() {
+                for _ in 0..3 {
+                    let start = next() % chars.len();
+                    let len = 1 + next() % (chars.len() - start).min(3);
+                    patterns.push(chars[start..start + len].iter().collect());
+                }
+            }
+            let refs: Vec<&str> = patterns.iter().map(String::as_str).collect();
+            let cp = compiled_bounded(&refs, case_matching);
+            let expected = reference_find_at_boundaries(&refs, &text, fold);
+            let context = format!("case {case}: patterns {patterns:?} over {text:?}");
+            assert_eq!(tuples(cp.find(&text)), expected, "find: {context}");
+            assert_eq!(cp.count(&text), expected.len(), "count: {context}");
+
+            // One replacement key per canonical pattern (a collision-free
+            // map), values alternating in length so both mask branches fire.
+            // The key set is the compiled contract; the expected splice is
+            // re-derived from the oracle's own spans.
+            let canonical: Vec<String> = refs
+                .iter()
+                .map(|pattern| canonical_pattern(pattern, case_matching).into_owned())
+                .collect();
+            let mut values: HashMap<&str, &str> = HashMap::new();
+            for (index, key) in canonical.iter().enumerate() {
+                values
+                    .entry(key.as_str())
+                    .or_insert(if index % 2 == 0 { "X" } else { "yz" });
+            }
+            let original_values: Vec<&str> =
+                canonical.iter().map(|key| values[key.as_str()]).collect();
+            let replaced = cp
+                .replace_many(&text, &values)
+                .unwrap_or_else(|err| panic!("splice failed: {context}: {err}"));
+            assert_eq!(
+                &*replaced,
+                splice_spans(&text, &expected, &original_values, None),
+                "replace: {context}"
+            );
+            let masked = cp
+                .replace_many_masked(&text, &values, '#')
+                .unwrap_or_else(|err| panic!("masked splice failed: {context}: {err}"));
+            assert_eq!(
+                &*masked,
+                splice_spans(&text, &expected, &original_values, Some('#')),
+                "masked: {context}"
+            );
+            assert_eq!(
+                masked.chars().count(),
+                text.chars().count(),
+                "masked length: {context}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_boundary_scans_resolve_within_the_horizon() {
+        // The horizon at scale: a 60 KiB token stream where a boundary-valid
+        // two-token phrase wins at every other start and the single token must
+        // still be reported at the remaining ones. The resolver never needs
+        // more than `max_canonical_bytes` of look-ahead to get that right, so
+        // this is also the shape that would blow up if the sweep buffered
+        // candidates instead of draining them.
+        let text = "ab ".repeat(20_000);
+        let patterns = ["ab", "ab ab"];
+        let cp = compiled_bounded(&patterns, PatternCaseMatching::Sensitive);
+        let found = tuples(cp.find(&text));
+        assert_eq!(
+            found,
+            reference_find_at_boundaries(&patterns, &text, identity_fold)
+        );
+        assert_eq!(cp.count(&text), found.len());
+        assert_eq!(found.first(), Some(&(0, 5, 1)));
+        assert_eq!(found.get(1), Some(&(6, 11, 1)));
+        assert!(found.windows(2).all(|pair| pair[0].1 <= pair[1].0));
+    }
+
+    #[test]
+    fn the_boundary_option_selects_the_sweep_and_defaults_off() {
+        // The topology is the option's single source of truth.
+        assert!(!CompiledPatternsOptions::default().word_boundaries);
+        assert!(compiled_bounded(&["cat"], PatternCaseMatching::Sensitive).word_boundaries());
+        assert!(!compiled(&["cat"]).word_boundaries());
+        // Both topologies are the bounded-DFA build for a small vocabulary.
+        assert_eq!(
+            automaton(&compiled_bounded(&["cat"], PatternCaseMatching::Sensitive)).kind(),
+            AhoCorasickKind::DFA
+        );
+        // The boundary mode also gets the lean build past the caps.
+        let long = "x".repeat(DFA_TOTAL_BYTES_CAP + 1);
+        let cp = compiled_bounded(&[long.as_str()], PatternCaseMatching::Sensitive);
+        assert_eq!(automaton(&cp).kind(), AhoCorasickKind::ContiguousNFA);
+        assert_eq!(cp.find(&format!("a {long} b")).len(), 1);
     }
 }

@@ -29,6 +29,14 @@ no value could never be spliced; in the default case-sensitive mode the
 exact set is what makes ``cp.replace_many(text, m) ==
 tors.replace_many(text, m)`` hold by construction.
 
+``word_boundaries`` has no free-function twin to diff against, so that
+section brings its own brute-force oracle: a leftmost-longest scan over the
+raw scalars restricted to ``(?<!\\w)...(?!\\w)``. It is pinned with the
+four superstring families the option exists for, a deterministic
+three-folding-mode sweep, and a hypothesis property, so both the sweep-line
+resolver and the raw-vs-folded boundary decision are differentially checked
+rather than spot-checked.
+
 The amortization story is pinned as a measured wall cell: construction
 plus N calls vs N free calls over a document-scale corpus with a fixed
 large vocabulary, min-of-3 (the suite's shared methodology), load
@@ -39,6 +47,7 @@ from __future__ import annotations
 
 import itertools
 import os
+from collections.abc import Callable
 
 import pytest
 from hypothesis import given, settings
@@ -58,6 +67,7 @@ from test_replace_many import _replacements_and_text, _substring_key_replacement
 from reference import SEARCH_DENSE_PATTERNS, prose, reference_find_patterns
 from tors import (
     CompiledPatterns,
+    KeyCaseFold,
     count_matches,
     find_patterns,
     replace_many,
@@ -488,6 +498,8 @@ class TestArgumentContract:
         option_sets = (
             {"case_insensitive": True},
             {"case_insensitive": True, "case_fold": "unicode"},
+            {"word_boundaries": True},
+            {"case_insensitive": True, "case_fold": "unicode", "word_boundaries": True},
         )
         for options in option_sets:
             cp = CompiledPatterns(["abc"], **options)
@@ -588,6 +600,7 @@ _SIMPLE_FOLDS = {
     "ẞ": "ß",  # U+1E9E -> ß (3 bytes -> 2)
     "Ⱥ": "ⱥ",  # U+023A -> U+2C65 (2 bytes -> 3)
     "Ⱦ": "ⱦ",  # U+023E -> U+2C66 (2 bytes -> 3)
+    "\u0345": "\u03b9",  # COMBINING GREEK YPOGEGRAMMENI -> iota (not `\w` raw, `\w` folded)
 }
 
 _FOLD_ALPHABET = ["a", "A", "b", "B", "é", "É", "東", "İ", "ı", "ſ", "K", "ẞ", "Ⱥ", "Ⱦ", "🦀"]
@@ -801,6 +814,11 @@ class TestCaseInsensitiveMatching:
         ) as exc_info:
             CompiledPatterns(["a"], case_fold="unicode")
         assert getattr(exc_info.value, "kind", None) is None
+        # The option is orthogonal to the fold validation, not a bypass for it.
+        with pytest.raises(
+            ValueError, match='case_fold="unicode" requires case_insensitive=true'
+        ):
+            CompiledPatterns(["a"], case_fold="unicode", word_boundaries=True)
 
     def test_the_empty_pattern_list_short_circuits_under_every_option(self) -> None:
         cp = CompiledPatterns([], case_insensitive=True, case_fold="unicode")
@@ -843,6 +861,405 @@ def test_unicode_case_insensitive_matches_the_folded_oracle(
     masked = cp.replace_many_masked(text, replacements, mask="#")
     assert masked == _folded_reference_replace(text, replacements, mask="#")
     assert len(masked) == len(text)
+
+
+# --- Word boundaries ------------------------------------------------------------------
+#
+# The option narrows matching to whole words: CPython `re`'s
+# `(?<!\w)LITERAL(?!\w)`, evaluated on the raw text. The oracle below is an
+# independent brute-force leftmost-longest restricted to that rule, so the
+# compiled answer is checked against a second implementation rather than
+# against hand-computed spans.
+
+_BOUNDARY_ALPHABET = ["a", "B", "é", "-", ".", "+", " ", "\u0345", "東", "🦀"]
+
+
+def _is_word(ch: str) -> bool:
+    """CPython ``re``'s ``\\w`` for one scalar: letters, numbers, and ``_``.
+
+    ``re`` implements ``\\w`` as ``Py_UNICODE_ISALNUM(ch) or ch == "_"``, i.e.
+    exactly ``str.isalnum()``; the Unicode demotion table the Rust side carries
+    compensates for Rust's *broader* ``char::is_alphanumeric``, so the Python
+    oracle states CPython's own rule directly.
+    """
+    return ch == "_" or ch.isalnum()
+
+
+def _has_outer_word_boundaries(text: str, start: int, end: int) -> bool:
+    before = text[start - 1] if start > 0 else ""
+    after = text[end] if end < len(text) else ""
+    return (not before or not _is_word(before)) and (not after or not _is_word(after))
+
+
+def _identity_fold(text: str) -> str:
+    return text
+
+
+def _ascii_lower(text: str) -> str:
+    """ASCII-only folding: the canonical form of ``case_insensitive=True``
+    with the default ``case_fold="ascii"``."""
+    return "".join(ch.lower() if ch.isascii() else ch for ch in text)
+
+
+def _boundary_reference_find(
+    patterns: list[str], text: str, fold: Callable[[str], str]
+) -> list[tuple[int, int, int]]:
+    """Brute-force leftmost-longest restricted to outer word boundaries.
+
+    At each position the longest folded candidate that also satisfies
+    ``(?<!\\w)...(?!\\w)`` on the *raw* scalars wins, and the scan then resumes
+    past it; a boundary-invalid candidate consumes nothing, so a valid shorter
+    one at the same or a later position is still reachable. ``fold`` is
+    scalar-for-scalar, so a folded index is a raw index and the boundary test
+    can read ``text`` itself.
+    """
+    folded_text = fold(text)
+    assert len(folded_text) == len(text), "the oracle's fold must be scalar-for-scalar"
+    folded_patterns = [fold(pattern) for pattern in patterns]
+    first_index: dict[str, int] = {}
+    for index, pattern in enumerate(folded_patterns):
+        first_index.setdefault(pattern, index)
+    out: list[tuple[int, int, int]] = []
+    pos = 0
+    while pos < len(folded_text):
+        best: tuple[int, int] | None = None
+        for pattern in folded_patterns:
+            if not pattern or not folded_text.startswith(pattern, pos):
+                continue
+            end = pos + len(pattern)
+            if not _has_outer_word_boundaries(text, pos, end):
+                continue
+            if best is None or len(pattern) > best[0]:
+                best = (len(pattern), first_index[pattern])
+        if best is None:
+            pos += 1
+        else:
+            out.append((pos, pos + best[0], best[1]))
+            pos += best[0]
+    return out
+
+
+def _splice_boundary_spans(
+    text: str,
+    matches: list[tuple[int, int, int]],
+    values: list[str],
+    mask: str | None = None,
+) -> str:
+    """The test-side splice of a match list: gaps verbatim, each span replaced
+    by its pattern's value — or, with ``mask``, by the pinned mask rule — so
+    both replace spellings' answers can be re-derived from the oracle's spans."""
+    out: list[str] = []
+    last = 0
+    for start, end, pattern in matches:
+        out.append(text[last:start])
+        value = values[pattern]
+        if mask is None:
+            out.append(value)
+        else:
+            span = end - start
+            kept = value[:span]
+            out.append(kept + mask * (span - len(kept)))
+        last = end
+    out.append(text[last:])
+    return "".join(out)
+
+
+class TestWordBoundaries:
+    def test_a_boundary_invalid_longer_candidate_never_shadows_a_shorter_one(self) -> None:
+        """The reason the option cannot be a post-scan filter: "budget
+        workshop" is the longer candidate at 0, is boundary-invalid (followed
+        by "er"), and must not hide "budget"."""
+        patterns = ["budget", "budget workshop"]
+        cp = CompiledPatterns(patterns, word_boundaries=True)
+        assert cp.find("budget workshopper") == [(0, 6, 0)]
+        assert cp.count("budget workshopper") == 1
+        assert cp.find("budget workshopper budget") == [(0, 6, 0), (19, 25, 0)]
+        # The phrase is a match when it really is a whole phrase.
+        assert cp.find("a budget workshop here") == [(2, 17, 1)]
+        # Shadowing across different starts: a leftmost-longest scan would
+        # have consumed "abc d"'s span and lost the valid "def" inside it.
+        cp = CompiledPatterns(["abc d", "def"], word_boundaries=True)
+        assert cp.find("abc def") == [(4, 7, 1)]
+        assert CompiledPatterns(["abc d", "def"]).find("abc def") == [(0, 5, 0)]
+
+    def test_non_word_literals_bound_their_own_outer_edges(self) -> None:
+        """``C++``, ``.env``, and ``@admin`` do not start or end with a word
+        scalar, so the outer rule alone decides their superstrings."""
+        cp = CompiledPatterns(["C++"], word_boundaries=True)
+        assert cp.find("use C++ here") == [(4, 7, 0)]
+        assert cp.find("C++17 and C#") == []
+        assert cp.find("C++") == [(0, 3, 0)]
+
+        cp = CompiledPatterns([".env"], word_boundaries=True)
+        assert cp.find("read .env now") == [(5, 9, 0)]
+        # A non-word scalar may follow: `(?!\w)`, not `(?![^\s])`.
+        assert cp.find("foo.env and .env.bak") == [(12, 16, 0)]
+
+        cp = CompiledPatterns(["@admin"], word_boundaries=True)
+        assert cp.find("@admin here") == [(0, 6, 0)]
+        assert cp.find("ping @administrator") == []
+
+    def test_same_end_candidates_and_nested_overlaps(self) -> None:
+        """Both ``-b`` (0..2) and ``b`` (1..2) end at 2 and are
+        boundary-valid, since ``-`` is not a word scalar: leftmost-longest
+        takes the longer, earlier span whatever the list order. Nested keys
+        inside an emitted match are dropped, not re-reported."""
+        assert CompiledPatterns(["b", "-b"], word_boundaries=True).find("-b") == [(0, 2, 1)]
+        assert CompiledPatterns(["-b", "b"], word_boundaries=True).find("-b") == [(0, 2, 0)]
+        cp = CompiledPatterns(["foo bar", "bar", "foo"], word_boundaries=True)
+        assert cp.find("foo bar foo bar") == [(0, 7, 0), (8, 15, 0)]
+        assert cp.find("foo bar foo") == [(0, 7, 0), (8, 11, 2)]
+        # Canonical deduplication keeps reporting the first list index.
+        cp = CompiledPatterns(["Cat", "cat"], case_insensitive=True, word_boundaries=True)
+        assert cp.find("CAT cat") == [(0, 3, 0), (4, 7, 0)]
+
+    def test_nested_ascii_candidates_match_the_oracle_exhaustively(self) -> None:
+        """Every pair of short word/punctuation patterns over every small
+        haystack exercises the sweep's horizon drains, same-end candidates,
+        and cursor overlap drops systematically rather than by random draw."""
+        pattern_pool = ["a", "ab", "b", "-a", "-"]
+        pattern_lists: list[list[str]] = [[]]
+        for size in (1, 2):
+            pattern_lists.extend(
+                list(combo) for combo in itertools.product(pattern_pool, repeat=size)
+            )
+        texts = [
+            "".join(combo)
+            for length in range(7)
+            for combo in itertools.product("ab-", repeat=length)
+        ]
+        for patterns in pattern_lists:
+            cp = CompiledPatterns(patterns, word_boundaries=True)
+            for text in texts:
+                expected = _boundary_reference_find(patterns, text, _identity_fold)
+                context = f"patterns {patterns!r} over {text!r}"
+                assert cp.find(text) == expected, context
+                assert cp.count(text) == len(expected), context
+                assert list(cp.find_iter(text)) == expected, context
+
+    def test_boundaries_compose_with_both_folding_modes(self) -> None:
+        cp = CompiledPatterns(["Cat"], case_insensitive=True, word_boundaries=True)
+        assert cp.find("the CAT sat") == [(4, 7, 0)]
+        assert cp.find("CATALOGUE") == []
+
+        cp = CompiledPatterns(
+            ["İstanbul"], case_insensitive=True, case_fold="unicode", word_boundaries=True
+        )
+        assert cp.find("İSTANBUL ok") == [(0, 8, 0)]
+        assert cp.find("İSTANBULU ok") == []
+        # A growing fold (`Ⱥ` is 2 raw bytes, 3 folded) still reports raw
+        # character offsets at the edge.
+        cp = CompiledPatterns(
+            ["Ⱥ"], case_insensitive=True, case_fold="unicode", word_boundaries=True
+        )
+        assert cp.find("x Ⱥ y") == [(2, 3, 0)]
+        assert cp.find("xȺy") == []
+
+    @pytest.mark.parametrize(
+        ("raw", "folded"),
+        [("ı", "i"), ("K", "k"), ("Ⱦ", "ⱦ")],
+        ids=["dotless-i-shrinks", "kelvin-shrinks", "t-with-stroke-grows"],
+    )
+    def test_dotless_i_kelvin_and_t_stroke_keep_raw_boundary_spans(
+        self, raw: str, folded: str
+    ) -> None:
+        """These shrinking and growing folds compose with boundaries:
+        folded matching still splices the raw span, and adjacent word scalars
+        reject both the raw and folded spellings."""
+        text = f"{raw} {folded} x{raw}y x{folded}y"
+        cp = CompiledPatterns(
+            [folded], case_insensitive=True, case_fold="unicode", word_boundaries=True
+        )
+        expected = [(0, len(raw), 0), (len(raw) + 1, len(raw) + 1 + len(folded), 0)]
+
+        assert cp.find(text) == expected
+        assert cp.count(text) == 2
+        assert list(cp.find_iter(text)) == expected
+        assert cp.replace_many(text, {folded: ""}) == f"  x{raw}y x{folded}y"
+        assert cp.replace_many_masked(text, {folded: ""}, mask="#") == (
+            f"{'#' * len(raw)} {'#' * len(folded)} x{raw}y x{folded}y"
+        )
+
+    def test_boundaries_read_the_raw_text_not_the_folded_copy(self) -> None:
+        """U+0345 is not ``\\w`` but its simple fold is ``ι``, which is.
+        Evaluating the outer rule on the folded haystack would reject both
+        rows; the raw reading accepts them."""
+        assert not _is_word("\u0345")
+        assert _is_word(_simple_fold("\u0345"))
+        cp = CompiledPatterns(
+            ["b"], case_insensitive=True, case_fold="unicode", word_boundaries=True
+        )
+        assert cp.find("\u0345b") == [(1, 2, 0)]
+        cp = CompiledPatterns(
+            ["a"], case_insensitive=True, case_fold="unicode", word_boundaries=True
+        )
+        assert cp.find("a\u0345") == [(0, 1, 0)]
+        # Inside a word the same scalar still suppresses nothing it should not.
+        assert cp.find("aa\u0345") == []
+
+    def test_count_replace_and_masked_agree_with_find(self) -> None:
+        """The single-pattern replace must bypass the ``str::match_indices``
+        shortcut (an exact whole-text byte scan, which would also replace the
+        "cat" inside "concatenate"), and the masked spelling must count the raw
+        span's characters."""
+        cp = CompiledPatterns(["cat"], word_boundaries=True)
+        assert cp.replace_many("concatenate cat", {"cat": "X"}) == "concatenate X"
+        assert cp.replace_many_masked("concatenate cat", {"cat": "X"}) == "concatenate X**"
+
+        patterns = ["budget", "budget workshop"]
+        text = "budget workshopper budget workshop"
+        cp = CompiledPatterns(patterns, word_boundaries=True)
+        replacements = {"budget": "B", "budget workshop": "BW"}
+        found = cp.find(text)
+        assert cp.count(text) == len(found)
+        assert cp.replace_many(text, replacements) == _splice_boundary_spans(
+            text, found, [replacements[pattern] for pattern in patterns]
+        )
+        masked = cp.replace_many_masked(text, replacements)
+        assert masked == _splice_boundary_spans(
+            text, found, [replacements[pattern] for pattern in patterns], mask="*"
+        )
+        assert len(masked) == len(text)
+
+        # A folded scalar stays one masked slot.
+        cp = CompiledPatterns(
+            ["İ"], case_insensitive=True, case_fold="unicode", word_boundaries=True
+        )
+        assert cp.replace_many_masked("a İ b", {"İ": ""}, "#") == "a # b"
+
+    def test_repr_flags_come_last_in_fixed_order(self) -> None:
+        """Every option combination renders its active flags in the fixed
+        order ``case_insensitive``, ``case_fold``, ``word_boundaries``."""
+        assert repr(CompiledPatterns(["a"], word_boundaries=True)) == (
+            "CompiledPatterns(1 patterns, word_boundaries=True)"
+        )
+        assert repr(CompiledPatterns(["a"], case_insensitive=True, word_boundaries=True)) == (
+            "CompiledPatterns(1 patterns, case_insensitive=True, word_boundaries=True)"
+        )
+        assert (
+            repr(
+                CompiledPatterns(
+                    ["a"],
+                    case_insensitive=True,
+                    case_fold="unicode",
+                    word_boundaries=True,
+                )
+            )
+            == "CompiledPatterns(1 patterns, case_insensitive=True, "
+            "case_fold='unicode', word_boundaries=True)"
+        )
+
+    def test_the_empty_pattern_list_short_circuits_with_boundaries(self) -> None:
+        cp = CompiledPatterns([], word_boundaries=True)
+        text = "anything at all"
+        assert cp.find(text) == []
+        assert cp.count(text) == 0
+        assert list(cp.find_iter(text)) == []
+        assert cp.replace_many(text, {}) is text
+        assert cp.replace_many_masked(text, {}) is text
+
+    def test_the_deterministic_boundary_sweep_matches_the_oracle(self) -> None:
+        """A fixed pseudo-random sweep over the boundary alphabet, crossed with
+        pattern lists drawn from each text's own scalars: find, count, the
+        iterator, and both replace spellings against the brute-force oracle in
+        all three folding modes."""
+        _run_boundary_sweep(_identity_fold)
+        _run_boundary_sweep(_ascii_lower, case_insensitive=True)
+        _run_boundary_sweep(_simple_fold, case_insensitive=True, case_fold="unicode")
+
+
+def _run_boundary_sweep(
+    fold: Callable[[str], str],
+    *,
+    case_insensitive: bool = False,
+    case_fold: KeyCaseFold = "ascii",
+) -> None:
+    """One folding mode's deterministic sweep: `fold` is both the mode's
+    canonical form (what the engine compares through) and what the oracle
+    folds with, so the replacement keys below are the engine's own canonical
+    patterns."""
+    state = 0x1234_5678_9ABC_DEF1
+
+    def next_value() -> int:
+        nonlocal state
+        state = (state * 6364136223846793005 + 1442695040888963407) & ((1 << 64) - 1)
+        return state >> 33
+
+    for case in range(120):
+        length = case % 18
+        text = "".join(
+            _BOUNDARY_ALPHABET[next_value() % len(_BOUNDARY_ALPHABET)] for _ in range(length)
+        )
+        patterns: list[str] = []
+        for _ in range(3 if text else 0):
+            start = next_value() % len(text)
+            size = 1 + next_value() % min(len(text) - start, 3)
+            patterns.append(text[start : start + size])
+        context = f"case {case}: patterns {patterns!r} over {text!r}"
+        cp = CompiledPatterns(
+            patterns, word_boundaries=True, case_insensitive=case_insensitive, case_fold=case_fold
+        )
+        expected = _boundary_reference_find(patterns, text, fold)
+        assert cp.find(text) == expected, context
+        assert cp.count(text) == len(expected), context
+        assert list(cp.find_iter(text)) == expected, context
+
+        # One replacement key per canonical pattern (a collision-free map),
+        # values alternating in length so both mask branches fire.
+        replacements: dict[str, str] = {}
+        for index, pattern in enumerate(patterns):
+            replacements.setdefault(fold(pattern), "X" if index % 2 == 0 else "yz")
+        values = [replacements[fold(pattern)] for pattern in patterns]
+        assert cp.replace_many(text, replacements) == _splice_boundary_spans(
+            text, expected, values
+        ), context
+        masked = cp.replace_many_masked(text, replacements)
+        assert masked == _splice_boundary_spans(text, expected, values, mask="*"), context
+        assert len(masked) == len(text), context
+
+
+@given(
+    st.text(alphabet=_BOUNDARY_ALPHABET, max_size=18),
+    st.lists(st.text(alphabet=_BOUNDARY_ALPHABET, min_size=1, max_size=3), max_size=3),
+)
+@settings(max_examples=300)
+def test_word_boundary_matching_matches_the_oracle(
+    text: str, patterns: list[str]
+) -> None:
+    """The differential property: across an alphabet that mixes word scalars,
+    punctuation, spaces, an astral scalar, and U+0345, every boundary-mode
+    spelling agrees with the independent raw-boundary oracle — under plain
+    matching and under Unicode simple folding, where raw and folded boundary
+    classes can disagree."""
+    cp = CompiledPatterns(patterns, word_boundaries=True)
+    expected = _boundary_reference_find(patterns, text, _identity_fold)
+    assert cp.find(text) == expected
+    assert cp.count(text) == len(expected)
+    assert list(cp.find_iter(text)) == expected
+
+    folded = CompiledPatterns(
+        patterns, case_insensitive=True, case_fold="unicode", word_boundaries=True
+    )
+    folded_expected = _boundary_reference_find(patterns, text, _simple_fold)
+    assert folded.find(text) == folded_expected
+    assert folded.count(text) == len(folded_expected)
+
+
+@given(_substring_patterns_and_text())
+@settings(max_examples=300)
+def test_word_boundaries_over_arbitrary_unicode_match_the_oracle(
+    patterns_text: tuple[list[str], str],
+) -> None:
+    """Substring-biased patterns over arbitrary Unicode verify that raw
+    boundary classification and character offsets hold outside the curated
+    boundary alphabet, including digits, marks, and less common scripts."""
+    patterns, text = patterns_text
+    cp = CompiledPatterns(patterns, word_boundaries=True)
+    expected = _boundary_reference_find(patterns, text, _identity_fold)
+
+    assert cp.find(text) == expected
+    assert cp.count(text) == len(expected)
+    assert list(cp.find_iter(text)) == expected
 
 
 # --- The amortization wall cell -------------------------------------------------------

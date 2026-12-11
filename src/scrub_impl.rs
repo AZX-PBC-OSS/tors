@@ -880,8 +880,19 @@ impl std::ops::BitOr for RuleSet {
 /// CPython `re`'s `\w` for one char: `_`, or alphanumeric under Rust's std
 /// MINUS the Other_Alphabetic codepoints Python's letter/number classes
 /// reject (see [`WORD_DEMOTE_RANGES`]).
-fn is_python_word(c: char) -> bool {
-    c == '_' || (c.is_alphanumeric() && !word_demoted(c as u32))
+///
+/// The crate's single spelling of `\w`: `search_impl`'s word-boundary mode
+/// calls it for the same reason the redaction scanners do — one authority, so
+/// a pattern searched at a `\w` boundary and a secret masked at a `\w`
+/// boundary can never disagree about which scalars are word characters.
+pub(crate) fn is_python_word(c: char) -> bool {
+    if c.is_ascii() {
+        // 1-byte fast path: over ASCII, CPython's `\w` is exactly
+        // alphanumeric-or-underscore, so the Unicode classification and the
+        // demotion-table search are both skipped.
+        return c.is_ascii_alphanumeric() || c == '_';
+    }
+    c.is_alphanumeric() && !word_demoted(c as u32)
 }
 
 fn word_demoted(cp: u32) -> bool {

@@ -2921,6 +2921,7 @@ class CompiledPatterns:
         *,
         case_insensitive: bool = False,
         case_fold: Literal["ascii", "unicode"] = "ascii",
+        word_boundaries: bool = False,
     ) -> None: ...
     def __len__(self) -> int: ...
     def __repr__(self) -> str: ...
@@ -2976,8 +2977,19 @@ list index (`0`) for either spelling. Under a case-insensitive mode, replacement
 through their canonical form: a dict that supplies two distinct spellings for
 one compiled pattern (`{"Cat": "X", "cat": "Y"}`) raises `ValueError` rather
 than dropping a value by dict order. `repr(cp)` stays `"CompiledPatterns(N
-patterns)"` for the defaults and appends the active flags
-(`case_insensitive=True`, `case_fold='unicode'`) otherwise.
+patterns)"` for the defaults and appends the active flags in fixed order
+(`case_insensitive=True`, `case_fold='unicode'`, `word_boundaries=True`)
+otherwise.
+
+`word_boundaries=True` matches whole words only, the CPython `re` reading
+`(?<!\w)LITERAL(?!\w)`: `CompiledPatterns(["C++"], word_boundaries=True)` matches
+in `"use C++ here"` but not in `"C++17"`, and `.env` does not match inside
+`foo.env`. The test runs on the raw text (not on a case-folded copy), so a
+character whose fold changes its word class keeps its raw classification. A
+boundary-invalid longer pattern never hides a boundary-valid shorter one:
+`CompiledPatterns(["budget", "budget workshop"], word_boundaries=True)` reports
+the `budget` of `budget workshopper`, which a filter applied after a
+leftmost-longest scan could not do. Boundaries compose with both folding modes.
 
 ```python
 cp = tors.CompiledPatterns(["cat", "catalogue"])  # pay the automaton build once

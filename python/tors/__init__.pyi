@@ -773,7 +773,11 @@ class CompiledPatterns:
     selects Unicode simple case folding. Under either mode, replacement
     keys are compared through their canonical form: two distinct keys that
     fold to the same compiled pattern are refused with ``ValueError``
-    rather than one value being dropped by dict order."""
+    rather than one value being dropped by dict order.
+
+    ``word_boundaries=True`` matches whole words only
+    (``(?<!\\w)LITERAL(?!\\w)``), so ``"C++"`` matches in ``"use C++ here"``
+    but not in ``"C++17"``. Boundaries compose with either folding mode."""
 
     def __init__(
         self,
@@ -781,6 +785,7 @@ class CompiledPatterns:
         *,
         case_insensitive: bool = False,
         case_fold: KeyCaseFold = "ascii",
+        word_boundaries: bool = False,
     ) -> None: ...
     def __len__(self) -> int: ...
     def __repr__(self) -> str: ...
