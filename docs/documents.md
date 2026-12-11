@@ -442,7 +442,10 @@ frontmatter, no attachments prose block). The body is the highest-priority part
 present: `PR_HTML` through the HTML engine; else compressed RTF through the
 bounded MS-OXRTFCP decompressor and anydoc's RTF reader; else the plain
 `PR_BODY` literally (a plain body is already text, so Markdown punctuation in
-it is not stripped). A message with no body part renders the header block alone.
+it is not stripped). `PR_HTML` decodes through an explicit
+`PidTagInternetCodepage` when present, else an explicit
+`PidTagMessageCodepage`, else the HTML lane's
+BOM/`<meta charset>`/UTF-8/`chardetng` decoder. A message with no body part renders the header block alone.
 `to_text` renders the same header as plain text and keeps its values literal,
 so `&amp;` and backslashes in an untrusted subject or display name survive
 untouched.

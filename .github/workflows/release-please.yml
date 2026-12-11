@@ -8,7 +8,7 @@
 # tors-wasm/Cargo.toml's, tors-wasm/js/package.json's and
 # tors-wasm/js/src/constants.ts's versions (the `tors-wasm` crate and the
 # `@azx-pbc/tors` npm package, which `make check-version` holds to the same
-# number), so the registries never drift apart. The three Cargo.locks' own
+# number), so the registries never drift apart. The four Cargo.locks' own
 # version fields for their packages self-heal on the next resolving cargo pass, and
 # release-lock-sync.yml refreshes them plus tors-wasm/js/package-lock.json on the
 # release PR itself — publish.yml's wheel builds pass `--locked`, so the tag's locks

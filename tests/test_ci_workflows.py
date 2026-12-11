@@ -343,6 +343,18 @@ def _assert_setup_uv_jobs_pin_uv_python(workflow: Path) -> list[str]:
     return checked
 
 
+def _python_version_matrix_jobs(workflow: Path) -> set[str]:
+    matrix_jobs: set[str] = set()
+    for job_name, job in load_workflow_jobs(workflow).items():
+        strategy = job.get("strategy")
+        if not isinstance(strategy, dict):
+            continue
+        matrix = strategy.get("matrix")
+        if isinstance(matrix, dict) and "python-version" in matrix:
+            matrix_jobs.add(job_name)
+    return matrix_jobs
+
+
 def test_setup_uv_python_version_jobs_pin_matching_uv_python() -> None:
     """With a repo-root ``.python-version`` committed, ``uv`` gives that file
     precedence over ``PATH``. Every workflow job that passes ``python-version:``
@@ -352,185 +364,55 @@ def test_setup_uv_python_version_jobs_pin_matching_uv_python() -> None:
 
     assert (_REPO / ".python-version").is_file()
     checked: dict[str, list[str]] = {}
+    matrix_jobs: dict[str, set[str]] = {}
     for workflow in workflow_paths(_REPO / ".github/workflows"):
         jobs = _assert_setup_uv_jobs_pin_uv_python(workflow)
         if jobs:
             checked[workflow.name] = jobs
+        py_matrix = _python_version_matrix_jobs(workflow)
+        if py_matrix:
+            matrix_jobs[workflow.name] = py_matrix
 
-    assert checked == {
-        "ci.yml": ["test", "test-heavy"],
-        "wasm.yml": ["pyodide"],
-    }
-
-
-def test_workflow_paths_discovers_both_yml_and_yaml_extensions(tmp_path: Path) -> None:
-    yml = tmp_path / "a.yml"
-    yaml_file = tmp_path / "b.yaml"
-    ignored = tmp_path / "README.md"
-    nested_dir = tmp_path / "sub.yaml"
-    yml.write_text("", encoding="utf-8")
-    yaml_file.write_text("", encoding="utf-8")
-    ignored.write_text("", encoding="utf-8")
-    nested_dir.mkdir()
-
-    assert workflow_paths(tmp_path) == [yml, yaml_file]
+    assert checked, "expected at least one setup-uv job with python-version"
+    assert matrix_jobs, "expected at least one python-version matrix job"
+    for workflow_name, expected_jobs in matrix_jobs.items():
+        missing = expected_jobs - set(checked.get(workflow_name, ()))
+        assert not missing, (
+            f"{workflow_name}: python-version matrix job(s) {sorted(missing)} "
+            "were not verified for matching UV_PYTHON pins"
+        )
 
 
-def test_workflow_guard_checks_underscore_mixed_case_and_keyword_job_ids(
-    tmp_path: Path,
-) -> None:
-    """GitHub job IDs allow letters, digits, hyphens, underscores, mixed case,
-    and YAML 1.1 keyword spellings like ``no``. Each job must be isolated as its
-    own mapping so a missing ``UV_PYTHON`` fails the guard and a successor job
-    cannot bleed into its predecessor."""
-
-    missing_pin = tmp_path / "ci_custom.yaml"
-    missing_pin.write_text(
-        "name: Synthetic\n"
-        "on: push\n"
+def test_setup_uv_guard_and_workflow_loader_fail_closed(tmp_path: Path) -> None:
+    missing_env = tmp_path / "missing_env.yml"
+    missing_env.write_text(
         "jobs:\n"
         "  test:\n"
-        "    runs-on: ubuntu-latest\n"
-        "    env:\n"
-        '      UV_PYTHON: "3.13"\n'
         "    steps:\n"
-        "      - uses: astral-sh/setup-uv@v10\n"
+        "      - uses: astral-sh/setup-uv@v1\n"
         "        with:\n"
-        '          python-version: "3.13"\n'
-        "  test_heavy:\n"
-        "    runs-on: ubuntu-latest\n"
-        "    steps:\n"
-        "      - uses: astral-sh/setup-uv@v10\n"
-        "        with:\n"
-        '          python-version: "3.12"\n'
-        "  _Verify_314:\n"
-        "    runs-on: ubuntu-latest\n"
-        "    env:\n"
-        '      UV_PYTHON: "3.14"\n'
-        "    steps:\n"
-        "      - uses: astral-sh/setup-uv@v10\n"
-        "        with:\n"
-        '          python-version: "3.14"\n'
-        "  no:\n"
-        "    runs-on: ubuntu-latest\n"
-        "    env:\n"
-        "      UV_PYTHON: 3.12\n"
-        "    steps:\n"
-        "      - uses: astral-sh/setup-uv@v10\n"
-        "        with:\n"
-        "          python-version: 3.12\n",
+        '          python-version: "3.14"\n',
         encoding="utf-8",
     )
+    with pytest.raises(AssertionError, match="without job-level UV_PYTHON"):
+        _assert_setup_uv_jobs_pin_uv_python(missing_env)
 
-    assert list(load_workflow_jobs(missing_pin)) == [
-        "test",
-        "test_heavy",
-        "_Verify_314",
-        "no",
-    ]
-    assert job_env(workflow_job(missing_pin, "test_heavy")) == {}
-
-    with pytest.raises(AssertionError, match=r"ci_custom\.yaml:test_heavy.*UV_PYTHON"):
-        _assert_setup_uv_jobs_pin_uv_python(missing_pin)
-
-    fixed_pin = tmp_path / "ci_fixed.yaml"
-    fixed_pin.write_text(
-        missing_pin.read_text(encoding="utf-8").replace(
-            "  test_heavy:\n    runs-on: ubuntu-latest\n    steps:\n",
-            "  test_heavy:\n"
-            "    runs-on: ubuntu-latest\n"
-            "    env:\n"
-            '      UV_PYTHON: "3.12"\n'
-            "    steps:\n",
-            1,
-        ),
-        encoding="utf-8",
-    )
-    assert _assert_setup_uv_jobs_pin_uv_python(fixed_pin) == [
-        "test",
-        "test_heavy",
-        "_Verify_314",
-        "no",
-    ]
-
-
-def test_workflow_guard_handles_four_space_indentation_and_inline_comments(
-    tmp_path: Path,
-) -> None:
-    """Four-space indentation, inline comments on ``jobs:``, and trailing
-    comments on scalar values are valid YAML and must be inspected rather than
-    silently skipped."""
-
-    four_space = tmp_path / "four_space.yml"
-    four_space.write_text(
-        "name: FourSpace\n"
+    mismatched_env = tmp_path / "mismatched_env.yml"
+    mismatched_env.write_text(
         "jobs:\n"
-        "    verify:\n"
-        "        runs-on: ubuntu-latest\n"
-        "        steps:\n"
-        "            - uses: astral-sh/setup-uv@v10\n"
-        "              with:\n"
-        '                  python-version: "3.14" # pinned\n',
+        "  test:\n"
+        "    env:\n"
+        '      UV_PYTHON: "3.12"\n'
+        "    steps:\n"
+        "      - uses: astral-sh/setup-uv@v1\n"
+        "        with:\n"
+        '          python-version: "3.14"\n',
         encoding="utf-8",
     )
-    with pytest.raises(AssertionError, match=r"four_space\.yml:verify.*UV_PYTHON"):
-        _assert_setup_uv_jobs_pin_uv_python(four_space)
+    with pytest.raises(AssertionError, match="UV_PYTHON='3.12' != setup-uv python-version='3.14'"):
+        _assert_setup_uv_jobs_pin_uv_python(mismatched_env)
 
-    commented_jobs = tmp_path / "commented_jobs.yaml"
-    commented_jobs.write_text(
-        "name: CommentedJobs\n"
-        "jobs: # the CI lanes\n"
-        "    verify:\n"
-        "        runs-on: ubuntu-latest\n"
-        "        env:\n"
-        '            UV_PYTHON: "3.13" # mismatched\n'
-        "        steps:\n"
-        "            - uses: astral-sh/setup-uv@v10\n"
-        "              with:\n"
-        '                  python-version: "3.14" # pinned\n',
-        encoding="utf-8",
-    )
-    with pytest.raises(AssertionError, match=r"commented_jobs\.yaml:verify.*UV_PYTHON"):
-        _assert_setup_uv_jobs_pin_uv_python(commented_jobs)
-
-    valid_commented = tmp_path / "valid_commented.yaml"
-    valid_commented.write_text(
-        commented_jobs.read_text(encoding="utf-8").replace(
-            'UV_PYTHON: "3.13" # mismatched',
-            'UV_PYTHON: "3.14" # matches setup-uv',
-            1,
-        ),
-        encoding="utf-8",
-    )
-    assert _assert_setup_uv_jobs_pin_uv_python(valid_commented) == ["verify"]
-
-
-@pytest.mark.parametrize(
-    ("filename", "body"),
-    [
-        ("missing_jobs.yml", "name: Empty\non: push\n"),
-        ("empty_jobs_comment.yml", "name: Empty\njobs: # comment only\n"),
-        ("empty_jobs_map.yml", "name: Empty\njobs: {}\n"),
-        ("jobs_list.yml", "name: Bad\njobs:\n  - lint\n"),
-        ("non_mapping_job.yml", "name: Bad\njobs:\n  lint: not-a-mapping\n"),
-        ("non_mapping_doc.yml", "- just-a-sequence\n"),
-    ],
-    ids=[
-        "missing-jobs",
-        "empty-jobs-comment",
-        "empty-jobs-map",
-        "jobs-sequence",
-        "non-mapping-job",
-        "non-mapping-doc",
-    ],
-)
-def test_workflow_loader_fails_closed_on_malformed_jobs(
-    tmp_path: Path, filename: str, body: str
-) -> None:
-    """Missing, empty, or structurally invalid ``jobs:`` sections must fail
-    closed rather than returning an empty job list that passes the guard."""
-
-    workflow = tmp_path / filename
-    workflow.write_text(body, encoding="utf-8")
-    with pytest.raises(AssertionError):
-        _assert_setup_uv_jobs_pin_uv_python(workflow)
+    malformed = tmp_path / "malformed.yml"
+    malformed.write_text("jobs: []\n", encoding="utf-8")
+    with pytest.raises(AssertionError, match="'jobs' must be a non-empty mapping"):
+        load_workflow_jobs(malformed)

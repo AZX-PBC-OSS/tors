@@ -42,6 +42,7 @@ import tors
 from loop_harness import (
     assert_bounded,
     first_clean_ratio,
+    min_thread_cpu_ms,
     min_wall_ms,
     min_wall_pair_ms,
 )
@@ -161,12 +162,6 @@ def test_linear_sweep_judges_each_pair_within_its_own_measurement(monkeypatch) -
 # per-level match rescans would show a superlinear add-on.
 
 
-def _chunk_hier_shape(n: int) -> list[tuple[int, int]]:
-    text = "ab" * n
-    separators = ["a", "ab", "ba", "abab", "b"]
-    return tors.chunk_hierarchical(text, 64, separators=separators, overlap=8)
-
-
 class TestChunkHierarchicalSeparatorScaling:
     @pytest.mark.timing
     def test_separator_heavy_lists_stay_linear(self) -> None:
@@ -175,9 +170,12 @@ class TestChunkHierarchicalSeparatorScaling:
         0.6ms, ratio 4.2 (linear; 2.05x per doubling), gate 3.0x per
         doubling. A per-window rescan of the separator list (the
         quadratic rescan shape) measures ~4x per doubling here."""
+        separators = ["a", "ab", "ba", "abab", "b"]
+        small_text = "ab" * 10_000
+        large_text = "ab" * 40_000
         _assert_linear_pair(
-            lambda: _chunk_hier_shape(10_000),
-            lambda: _chunk_hier_shape(40_000),
+            lambda: tors.chunk_hierarchical(small_text, 64, separators=separators, overlap=8),
+            lambda: tors.chunk_hierarchical(large_text, 64, separators=separators, overlap=8),
             factor=4,
             label="the separator-heavy hierarchy pin",
         )
@@ -203,9 +201,11 @@ class TestScrubPiiFloodScaling:
         ratio 3.9 (linear; ~1.97x per doubling), gate 3.0x per doubling.
         The pre-fix cubic measured 8x the input -> a few hundred x the
         time (~4.7x per doubling of the header count at these sizes)."""
+        small_text = _pem_flood(25_000)
+        large_text = _pem_flood(100_000)
         _assert_linear_pair(
-            lambda: tors.scrub_pii(_pem_flood(25_000)),
-            lambda: tors.scrub_pii(_pem_flood(100_000)),
+            lambda: tors.scrub_pii(small_text),
+            lambda: tors.scrub_pii(large_text),
             factor=4,
             label="the PEM-flood pin",
         )
@@ -224,9 +224,11 @@ class TestScrubPiiFloodScaling:
                     pieces.append("sk-abcdefghijklmnopqrstuvwx")
             return "".join(pieces)
 
+        small_text = shape(25_000)
+        large_text = shape(100_000)
         _assert_linear_pair(
-            lambda: tors.scrub_pii(shape(25_000)),
-            lambda: tors.scrub_pii(shape(100_000)),
+            lambda: tors.scrub_pii(small_text),
+            lambda: tors.scrub_pii(large_text),
             factor=4,
             label="the escape-dense text pin",
         )
@@ -241,12 +243,11 @@ class TestScrubPiiFloodScaling:
 class TestScrubSecretsEscapeScaling:
     @pytest.mark.timing
     def test_octal_near_miss_run_stays_linear(self) -> None:
-        def shape(n: int) -> str:
-            return "\\" + "1" * n
-
+        small_text = "\\" + "1" * 10_000
+        large_text = "\\" + "1" * 40_000
         _assert_linear_pair(
-            lambda: tors.scrub_secrets(shape(10_000)),
-            lambda: tors.scrub_secrets(shape(40_000)),
+            lambda: tors.scrub_secrets(small_text),
+            lambda: tors.scrub_secrets(large_text),
             factor=4,
             label="the octal near-miss run pin",
         )
@@ -259,10 +260,10 @@ class TestScrubSecretsEscapeScaling:
         ids=["pat", "SG", "whsec", "github_pat"],
     )
     def test_vendor_prefix_floods_stay_linear(self, surface: str, unit: str) -> None:
-        def shape(n: int) -> str:
-            # The dot forces every prefixed candidate to fail its tail;
-            # without it the underscore-bearing heads form one long match.
-            return unit * n
+        # The dot forces every prefixed candidate to fail its tail;
+        # without it the underscore-bearing heads form one long match.
+        small_text = unit * 5_000
+        large_text = unit * 20_000
 
         def scrub(text: str) -> str:
             if surface == "secrets":
@@ -270,8 +271,8 @@ class TestScrubSecretsEscapeScaling:
             return tors.scrub_pii(text, ["api_keys"])
 
         _assert_linear_pair(
-            lambda: scrub(shape(5_000)),
-            lambda: scrub(shape(20_000)),
+            lambda: scrub(small_text),
+            lambda: scrub(large_text),
             factor=4,
             label=f"the {surface} {unit!r} prefix flood pin",
         )
@@ -291,28 +292,25 @@ class TestScrubSecretsEscapeScaling:
         glue class), so matching-then-discarding each candidate rescans every
         suffix instead of spending one disjoint run.
         """
-
-        def shape(n: int) -> str:
-            return unit * n
+        small_text = unit * 1_000
+        large_text = unit * 4_000
 
         _assert_linear_pair(
-            lambda: tors.scrub_secrets(shape(1_000), rules),
-            lambda: tors.scrub_secrets(shape(4_000), rules),
+            lambda: tors.scrub_secrets(small_text, rules),
+            lambda: tors.scrub_secrets(large_text, rules),
             factor=4,
             label=f"the unselected {unit!r} grammar pin",
         )
 
     @pytest.mark.timing
     def test_truncated_pem_flood_stays_linear(self) -> None:
-        def shape(n: int) -> str:
-            return "-----BEGIN PRIVATE KEY-----\n" * n
-
-        def scrub(text: str) -> str:
-            return tors.scrub_secrets(text, ["pem_key", "pem_key_truncated"])
+        small_text = "-----BEGIN PRIVATE KEY-----\n" * 2_000
+        large_text = "-----BEGIN PRIVATE KEY-----\n" * 8_000
+        rules = ["pem_key", "pem_key_truncated"]
 
         _assert_linear_pair(
-            lambda: scrub(shape(2_000)),
-            lambda: scrub(shape(8_000)),
+            lambda: tors.scrub_secrets(small_text, rules),
+            lambda: tors.scrub_secrets(large_text, rules),
             factor=4,
             label="the truncated-PEM flood pin",
         )
@@ -390,9 +388,11 @@ class TestScrubLogTextTracebackScaling:
         (the chain's per-line regex work plus O(matches) output
         marshalling), so this cell carries its own 2.5x-per-doubling
         gate. The quadratic relapse (~4x per doubling) trips it."""
+        small_text = _traceback_corpus(12_000)
+        large_text = _traceback_corpus(48_000)
         _assert_linear_pair(
-            lambda: tors.scrub_log_text(_traceback_corpus(12_000)),
-            lambda: tors.scrub_log_text(_traceback_corpus(48_000)),
+            lambda: tors.scrub_log_text(small_text),
+            lambda: tors.scrub_log_text(large_text),
             factor=4,
             gate=2.5,
             label="the traceback-shaped corpus pin",
@@ -421,9 +421,11 @@ class TestRepairJsonSchemaScaling:
         accumulated schema path (the quadratic shape) measures 4x. Load-
         sensitive sub-millisecond ratios: the timing lane, the same
         discipline as the wide-schema sibling below."""
+        small_schema = _deep_schema(40)
+        large_schema = _deep_schema(80)
         _assert_linear_pair(
-            lambda: tors.repair_json_loads("{}", schema=_deep_schema(40)),
-            lambda: tors.repair_json_loads("{}", schema=_deep_schema(80)),
+            lambda: tors.repair_json_loads("{}", schema=small_schema),
+            lambda: tors.repair_json_loads("{}", schema=large_schema),
             factor=2,
             label="the deep-schema walk pin",
         )
@@ -437,17 +439,19 @@ class TestRepairJsonSchemaScaling:
         pre-fix ~4-4.6x per doubling (quadratic), post-fix ~2.1-2.3x per
         doubling, byte-identical output."""
 
-        def shape(w: int) -> None:
+        def build(w: int) -> tuple[str, dict]:
             schema = {
                 "type": "object",
                 "properties": {f"k{i}": {"type": "string"} for i in range(w)},
             }
             doc = json.dumps({f"k{i}": f"v{i}" for i in range(w)})
-            tors.repair_json_loads(doc, schema=schema)
+            return doc, schema
 
+        small_doc, small_schema = build(2_500)
+        large_doc, large_schema = build(5_000)
         _assert_linear_pair(
-            lambda: shape(2_500),
-            lambda: shape(5_000),
+            lambda: tors.repair_json_loads(small_doc, schema=small_schema),
+            lambda: tors.repair_json_loads(large_doc, schema=large_schema),
             factor=2,
             label="the wide-schema properties pin",
         )
@@ -464,12 +468,12 @@ class TestReplaceManyMatchDenseScaling:
         pinned in tests/test_memory_spike_guards.py). 50k ->
         200k keys (4x): measured 3.6ms -> 14.1ms, ratio 3.9 (linear;
         ~1.98x per doubling), gate 3.0x per doubling."""
-        def shape(n: int) -> str:
-            return tors.replace_many("ab" * n, {"a": "x", "b": "yy"})
-
+        replacements = {"a": "x", "b": "yy"}
+        small_text = "ab" * 50_000
+        large_text = "ab" * 200_000
         _assert_linear_pair(
-            lambda: shape(50_000),
-            lambda: shape(200_000),
+            lambda: tors.replace_many(small_text, replacements),
+            lambda: tors.replace_many(large_text, replacements),
             factor=4,
             label="the match-dense replace_many pin",
         )
@@ -488,16 +492,20 @@ class TestDocumentsDeepHtmlScaling:
         measures 4x per doubling."""
         import tors.documents as documents
 
-        def shape(depth: int) -> str:
-            body = (
-                b"<html><body>" + b"<div>" * depth + b"payload text here" + b"</div>" * depth
+        def build(depth: int) -> bytes:
+            return (
+                b"<html><body>"
+                + b"<div>" * depth
+                + b"payload text here"
+                + b"</div>" * depth
                 + b"</body></html>"
             )
-            return documents.to_text(data=body, format="html")
 
+        small_body = build(500)
+        large_body = build(2000)
         _assert_linear_pair(
-            lambda: shape(500),
-            lambda: shape(2000),
+            lambda: documents.to_text(data=small_body, format="html"),
+            lambda: documents.to_text(data=large_body, format="html"),
             factor=4,
             label="the deeply-nested HTML pin",
         )
@@ -520,17 +528,18 @@ class TestDocumentsDeepHtmlScaling:
         factor=4 (two input doublings, allowed 9x at the gate)."""
         import tors.documents as documents
 
-        def shape(runs: int) -> str:
-            body = (
+        def build(runs: int) -> bytes:
+            return (
                 b"<html><body><p>"
                 + b"".join((b"`" * k + b"x") for k in range(1, runs))
                 + b"</p></body></html>"
             )
-            return documents.to_text(data=body, format="html")
 
+        small_body = build(200)
+        large_body = build(400)
         _assert_linear_pair(
-            lambda: shape(200),
-            lambda: shape(400),
+            lambda: documents.to_text(data=small_body, format="html"),
+            lambda: documents.to_text(data=large_body, format="html"),
             factor=4,
             label="the backtick-run pin",
         )
@@ -557,9 +566,11 @@ class TestRetrievalCeilingScaling:
         (linear), gate 3.0x per doubling. An unbudgeted fillable shingle
         re-hashing the whole window per token grows with the
         PRODUCT of the axes, not either alone."""
+        small_text = _tokens(20_000)
+        large_text = _tokens(40_000)
         _assert_linear_pair(
-            lambda: tors.minhash_signature(_tokens(20_000), num_perm=8, shingle_size=1000),
-            lambda: tors.minhash_signature(_tokens(40_000), num_perm=8, shingle_size=1000),
+            lambda: tors.minhash_signature(small_text, num_perm=8, shingle_size=1000),
+            lambda: tors.minhash_signature(large_text, num_perm=8, shingle_size=1000),
             factor=2,
             label="the minhash token-axis pin",
         )
@@ -569,9 +580,10 @@ class TestRetrievalCeilingScaling:
         """shingle_size 1000 -> 2000 at 20k tokens (2x, both inside the
         budget): measured 107ms -> 206ms, ratio 1.9 (linear), gate 3.0x
         per doubling."""
+        text = _tokens(20_000)
         _assert_linear_pair(
-            lambda: tors.minhash_signature(_tokens(20_000), num_perm=8, shingle_size=1000),
-            lambda: tors.minhash_signature(_tokens(20_000), num_perm=8, shingle_size=2000),
+            lambda: tors.minhash_signature(text, num_perm=8, shingle_size=1000),
+            lambda: tors.minhash_signature(text, num_perm=8, shingle_size=2000),
             factor=2,
             label="the minhash shingle-axis pin",
         )
@@ -580,15 +592,16 @@ class TestRetrievalCeilingScaling:
     def test_tfidf_corpus_axis_stays_linear(self) -> None:
         """100 -> 200 documents x 500 words (2x in total tokens):
         measured 21ms -> 43ms, ratio 2.0, gate 3.0x per doubling."""
-        def shape(docs: int) -> list:
-            corpus = [
+        def build(docs: int) -> list[str]:
+            return [
                 " ".join(f"w{d % 50}_{t % 500}" for t in range(500)) for d in range(docs)
             ]
-            return tors.tf_idf(corpus)
 
+        small_corpus = build(100)
+        large_corpus = build(200)
         _assert_linear_pair(
-            lambda: shape(100),
-            lambda: shape(200),
+            lambda: tors.tf_idf(small_corpus),
+            lambda: tors.tf_idf(large_corpus),
             factor=2,
             label="the tf_idf corpus-axis pin",
         )
@@ -598,15 +611,16 @@ class TestRetrievalCeilingScaling:
         """The bm25 twin of the tf_idf pin: measured 12ms -> 26ms for
         100 -> 200 documents x 500 words, ratio 2.1, gate 3.0x per
         doubling."""
-        def shape(docs: int) -> list:
-            corpus = [
+        def build(docs: int) -> list[str]:
+            return [
                 " ".join(f"w{d % 50}_{t % 500}" for t in range(500)) for d in range(docs)
             ]
-            return tors.bm25_rank("w0_1 w1_2", corpus)
 
+        small_corpus = build(100)
+        large_corpus = build(200)
         _assert_linear_pair(
-            lambda: shape(100),
-            lambda: shape(200),
+            lambda: tors.bm25_rank("w0_1 w1_2", small_corpus),
+            lambda: tors.bm25_rank("w0_1 w1_2", large_corpus),
             factor=2,
             label="the bm25 corpus-axis pin",
         )
@@ -783,15 +797,6 @@ class TestScoreFusionScaling:
 # band, the one-sided axis (doubling one operand only) at the linear gate.
 
 
-def _ground_sentences_shape(tokens: int) -> object:
-    text = ("Word. " * (tokens // 2))[:-1]
-    return tors.ground_sentences(text, "word")
-
-
-def _coverage_shape(tokens: int) -> float:
-    return tors.grounding_coverage(("word " * tokens)[: 4 * tokens], ("word " * tokens))
-
-
 # The one-sided coverage cell's own per-doubling allowance (see the cell):
 # over its 4x query span the linear band measured 3.43-4.22x (quiet process,
 # fragmented heap, and the full timing lane's ambient load alike), while a
@@ -817,10 +822,13 @@ class TestGroundingBatchScaling:
         robustness (tests/loop_harness.py): a real per-sentence rescan
         holds the ratio in every measurement window, so the cell passes
         on the first clean window over up to 3."""
+        small_text = ("Word. " * (32_000 // 2))[:-1]
+        large_text = ("Word. " * (64_000 // 2))[:-1]
+
         def measure() -> tuple[float, float]:
             return min_wall_pair_ms(
-                lambda: _ground_sentences_shape(32_000),
-                lambda: _ground_sentences_shape(64_000),
+                lambda: tors.ground_sentences(small_text, "word"),
+                lambda: tors.ground_sentences(large_text, "word"),
             )
 
         def check(walls: tuple[float, float]) -> None:
@@ -848,11 +856,13 @@ class TestGroundingBatchScaling:
         lands inside any gate that clears it. The red side is pinned by
         ``test_the_coverage_one_sided_gate_convicts_a_quadratic_in_query_fill``."""
         source = "word " * 8_000
+        small_query = "word " * 2_000
+        large_query = "word " * 8_000
 
         def measure() -> tuple[float, float]:
             return min_wall_pair_ms(
-                lambda: tors.grounding_coverage(source, "word " * 2_000),
-                lambda: tors.grounding_coverage(source, "word " * 8_000),
+                lambda: tors.grounding_coverage(source, small_query),
+                lambda: tors.grounding_coverage(source, large_query),
             )
 
         def check(walls: tuple[float, float]) -> None:
@@ -874,21 +884,38 @@ class TestGroundingBatchScaling:
         """The one-sided coverage cell's gate, judged on a real workload of
         the class it must reject: a fill that rescans the whole query once per
         query token (measured 15.3-15.8x over a 4x span) trips the gate, so
-        the cell convicts a quadratic-in-query regression on a quiet process
-        rather than relying on suite-order heap inflation to carry a reading
-        past a looser allowance."""
+        the cell convicts a quadratic-in-query regression rather than relying
+        on suite-order heap inflation to carry a reading past a looser
+        allowance. Timed with thread CPU (``min_thread_cpu_ms``) through
+        ``first_clean_ratio`` so ambient CPU load cannot skew this pure-Python
+        workload into a false pass or an unjudgeable-spread excuse."""
 
         def quadratic_in_query(query: str) -> float:
             """One full query scan per query token: the quadratic class."""
             return float(sum(query.count(token) for token in query.split()))
 
-        small, large = min_wall_pair_ms(
-            lambda: quadratic_in_query("word " * 500),
-            lambda: quadratic_in_query("word " * 2_000),
-        )
-        with pytest.raises(AssertionError, match="grew superlinear"):
+        small_query = "word " * 500
+        large_query = "word " * 2_000
+
+        def measure() -> tuple[float, float]:
+            return (
+                min_thread_cpu_ms(quadratic_in_query, small_query),
+                min_thread_cpu_ms(quadratic_in_query, large_query),
+            )
+
+        def check(cpus: tuple[float, float]) -> None:
+            small, large = cpus
             _assert_linear_per_doubling(
                 small, large, 4, COVERAGE_ONE_SIDED_GATE_PER_DOUBLING
+            )
+
+        with pytest.raises(AssertionError, match="grew superlinear"):
+            first_clean_ratio(
+                measure,
+                check,
+                samples=3,
+                label="the coverage one-sided quadratic conviction",
+                unit="ms CPU",
             )
 
     @pytest.mark.timing
@@ -904,11 +931,15 @@ class TestGroundingBatchScaling:
         the 36x allowance while the cubic's 64x still exceeds it. Load
         robustness (tests/loop_harness.py):
         equal-span sides plus ``first_clean_ratio`` over up to 3 windows."""
+        small_full = "word " * 4_000
+        small_src = small_full[: 4 * 4_000]
+        large_full = "word " * 16_000
+        large_src = large_full[: 4 * 16_000]
 
         def measure() -> tuple[float, float]:
             return min_wall_pair_ms(
-                lambda: _coverage_shape(4_000),
-                lambda: _coverage_shape(16_000),
+                lambda: tors.grounding_coverage(small_src, small_full),
+                lambda: tors.grounding_coverage(large_src, large_full),
             )
 
         def check(walls: tuple[float, float]) -> None:
@@ -965,10 +996,13 @@ class TestDedupNearDupPairSweepScaling:
         pair checks at full quadratic), gate 4.5x per doubling -- the
         quadratic bound 4.0 plus measurement margin, far under any
         cubic's 64x."""
+        small_corpus = _dedup_corpus(1_000)
+        large_corpus = _dedup_corpus(4_000)
+
         def measure() -> tuple[float, float]:
             return min_wall_pair_ms(
-                lambda: tors.dedup_near_dup(_dedup_corpus(1_000)),
-                lambda: tors.dedup_near_dup(_dedup_corpus(4_000)),
+                lambda: tors.dedup_near_dup(small_corpus),
+                lambda: tors.dedup_near_dup(large_corpus),
             )
 
         def check(walls: tuple[float, float]) -> None:
@@ -1040,9 +1074,11 @@ class TestScrubSecretsScaling:
         grammar heads walk every byte, every unit fires. Measured
         0.12ms -> 0.48ms, ratio 3.90 (linear; ~1.96x per doubling),
         gate 3.0x per doubling."""
+        small_text = _secrets_log_corpus(25_000)
+        large_text = _secrets_log_corpus(100_000)
         _assert_linear_pair(
-            lambda: tors.scrub_secrets(_secrets_log_corpus(25_000)),
-            lambda: tors.scrub_secrets(_secrets_log_corpus(100_000)),
+            lambda: tors.scrub_secrets(small_text),
+            lambda: tors.scrub_secrets(large_text),
             factor=4,
             label="the token-dense log corpus pin",
         )
@@ -1055,9 +1091,11 @@ class TestScrubSecretsScaling:
         linear -- measured 0.71ms -> 2.88ms, ratio 4.08 (~2.04x per
         doubling), gate 3.0x per doubling; a rescan is ~4x per doubling
         and trips it."""
+        small_text = _aws_head_flood(100_000)
+        large_text = _aws_head_flood(400_000)
         _assert_linear_pair(
-            lambda: tors.scrub_secrets(_aws_head_flood(100_000)),
-            lambda: tors.scrub_secrets(_aws_head_flood(400_000)),
+            lambda: tors.scrub_secrets(small_text),
+            lambda: tors.scrub_secrets(large_text),
             factor=4,
             label="the dense-class AWS-head flood pin",
         )
@@ -1181,11 +1219,6 @@ class TestMinhashEngineScaling:
 # same shape 355ms -> 2956ms, 8.3x).
 
 
-def _chunk_quality_shape(n_sentences: int) -> dict:
-    text = "The oil sample read fine. " * n_sentences
-    return tors.chunk_quality(tors.chunk_text(text, 50), text)
-
-
 class TestChunkQualityScanScaling:
     @pytest.mark.timing
     def test_the_sentence_chunk_sweep_stays_linear(self) -> None:
@@ -1198,11 +1231,15 @@ class TestChunkQualityScanScaling:
         ~10% under it on a quiet box while a quadratic's 8x+ blows
         through; the ratio is load-independent, so the cell passes on
         the first clean window over up to 3 (first_clean_ratio)."""
+        small_text = "The oil sample read fine. " * 35_000
+        small_chunks = tors.chunk_text(small_text, 50)
+        large_text = "The oil sample read fine. " * 105_000
+        large_chunks = tors.chunk_text(large_text, 50)
 
         def measure() -> tuple[float, float]:
             return min_wall_pair_ms(
-                lambda: _chunk_quality_shape(35_000),
-                lambda: _chunk_quality_shape(105_000),
+                lambda: tors.chunk_quality(small_chunks, small_text),
+                lambda: tors.chunk_quality(large_chunks, large_text),
             )
 
         def check(walls: tuple[float, float]) -> None:

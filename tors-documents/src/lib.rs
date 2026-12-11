@@ -80,8 +80,8 @@ mod shared_views;
 
 use shared_views::{
     SharedDocxBlock, SharedDocxStructure, SharedDocxTable, SharedHtmlGrid, SharedHtmlNode,
-    SharedHtmlStructure, SharedImageEntry, SharedPageImages, SharedStructurePayload,
-    SharedXlsxSheet, SharedXlsxStructure,
+    SharedHtmlStructure, SharedImageEntry, SharedMsgStructure, SharedPageImages,
+    SharedStructurePayload, SharedXlsxSheet, SharedXlsxStructure,
 };
 
 pyo3::create_exception!(
@@ -4540,18 +4540,18 @@ fn msg_attachment_repr(attachment: &tors::msg_impl::MsgAttachment) -> String {
 /// The msg payload's repr. `body_text`/`body_html` stay out of it: each can
 /// be a 16 MiB body, and a repr that materializes one is a debugging hazard
 /// rather than a help (the getters carry them).
-fn msg_structure_repr(message: &tors::msg_impl::MsgStructure) -> String {
+fn msg_structure_repr(message: &SharedMsgStructure) -> String {
     let sender = message
         .sender
-        .as_ref()
+        .as_deref()
         .map(msg_person_repr)
         .unwrap_or_else(|| "None".to_string());
     format!(
         "MsgStructure(sender={}, to={}, cc={}, bcc={}, subject={}, message_class={}, sent_at={}, received_at={}, message_id={}, in_reply_to={}, body_format={:?}, has_rtf={}, attachments={}, unreadable_parts={}, entries_truncated={})",
         sender,
-        structure_list_repr(&message.to, msg_person_repr),
-        structure_list_repr(&message.cc, msg_person_repr),
-        structure_list_repr(&message.bcc, msg_person_repr),
+        structure_list_repr(&message.to, |person| msg_person_repr(person)),
+        structure_list_repr(&message.cc, |person| msg_person_repr(person)),
+        structure_list_repr(&message.bcc, |person| msg_person_repr(person)),
         option_text_preview_repr(message.subject.as_deref()),
         option_text_preview_repr(message.message_class.as_deref()),
         option_text_preview_repr(message.sent_at.as_deref()),
@@ -4560,7 +4560,9 @@ fn msg_structure_repr(message: &tors::msg_impl::MsgStructure) -> String {
         option_text_preview_repr(message.in_reply_to.as_deref()),
         message.body_format,
         message.has_rtf,
-        structure_list_repr(&message.attachments, msg_attachment_repr),
+        structure_list_repr(&message.attachments, |attachment| {
+            msg_attachment_repr(attachment)
+        }),
         structure_list_repr(&message.unreadable_parts, |part| text_preview_repr(part)),
         message.entries_truncated,
     )
@@ -5791,13 +5793,13 @@ impl HtmlAnnotation {
 }
 
 /// The msg payload (the `document_structure` report's `payload` for a
-/// `.msg` message): thin getters over the core's plain struct; `==` is
-/// structural. Every body part is reported raw — no engine ran on it —
-/// and the attachments are metadata only (payload bytes never cross this
-/// surface).
+/// `.msg` message): thin getters over `Arc<SharedMsgStructure>`, the
+/// binding-private shared view of the core's struct; `==` is structural.
+/// Every body part is reported raw — no engine ran on it — and the
+/// attachments are metadata only (payload bytes never cross this surface).
 #[pyclass(module = "_tors_documents")]
 pub struct MsgStructure {
-    inner: Arc<tors::msg_impl::MsgStructure>,
+    inner: Arc<SharedMsgStructure>,
 }
 
 #[pymethods]
@@ -5805,7 +5807,9 @@ impl MsgStructure {
     /// The sender (the `From:` parts), when the message names one.
     #[getter]
     fn sender(&self) -> Option<MsgPerson> {
-        self.inner.sender.clone().map(|inner| MsgPerson { inner })
+        self.inner.sender.as_ref().map(|inner| MsgPerson {
+            inner: Arc::clone(inner),
+        })
     }
 
     /// The To recipients, in the message's recipient order.
@@ -5828,39 +5832,39 @@ impl MsgStructure {
 
     /// `PidTagSubject`, verbatim (trailing NULs stripped).
     #[getter]
-    fn subject(&self) -> Option<String> {
-        self.inner.subject.clone()
+    fn subject(&self) -> Option<&str> {
+        self.inner.subject.as_deref()
     }
 
     /// `PidTagMessageClass` ("IPM.Note", …).
     #[getter]
-    fn message_class(&self) -> Option<String> {
-        self.inner.message_class.clone()
+    fn message_class(&self) -> Option<&str> {
+        self.inner.message_class.as_deref()
     }
 
     /// `PidTagClientSubmitTime`, RFC 3339 UTC; never conflated with
     /// `received_at`.
     #[getter]
-    fn sent_at(&self) -> Option<String> {
-        self.inner.sent_at.clone()
+    fn sent_at(&self) -> Option<&str> {
+        self.inner.sent_at.as_deref()
     }
 
     /// `PidTagMessageDeliveryTime`, RFC 3339 UTC.
     #[getter]
-    fn received_at(&self) -> Option<String> {
-        self.inner.received_at.clone()
+    fn received_at(&self) -> Option<&str> {
+        self.inner.received_at.as_deref()
     }
 
     /// `PidTagInternetMessageId`.
     #[getter]
-    fn message_id(&self) -> Option<String> {
-        self.inner.message_id.clone()
+    fn message_id(&self) -> Option<&str> {
+        self.inner.message_id.as_deref()
     }
 
     /// `PidTagInReplyToId`.
     #[getter]
-    fn in_reply_to(&self) -> Option<String> {
-        self.inner.in_reply_to.clone()
+    fn in_reply_to(&self) -> Option<&str> {
+        self.inner.in_reply_to.as_deref()
     }
 
     /// Which body part the property table selects: `"html"`,
@@ -5872,8 +5876,8 @@ impl MsgStructure {
 
     /// The raw `PR_BODY` text, decoded through the message codepage.
     #[getter]
-    fn body_text(&self) -> Option<String> {
-        self.inner.body_text.clone()
+    fn body_text(&self) -> Option<&str> {
+        self.inner.body_text.as_deref()
     }
 
     /// The raw decoded `PR_HTML` — UNTRUSTED raw email HTML, so sanitize
@@ -5882,8 +5886,8 @@ impl MsgStructure {
     /// HTML, and the payload says so rather than handing back markup it
     /// did not extract.
     #[getter]
-    fn body_html(&self) -> Option<String> {
-        self.inner.body_html.clone()
+    fn body_html(&self) -> Option<&str> {
+        self.inner.body_html.as_deref()
     }
 
     /// Whether an RTF body property is present.
@@ -5899,7 +5903,7 @@ impl MsgStructure {
             .attachments
             .iter()
             .map(|attachment| MsgAttachment {
-                inner: attachment.clone(),
+                inner: Arc::clone(attachment),
             })
             .collect()
     }
@@ -5910,8 +5914,12 @@ impl MsgStructure {
     /// carrying a collection prefix, or a declared collection count above
     /// the storages found), capped at 32.
     #[getter]
-    fn unreadable_parts(&self) -> Vec<String> {
-        self.inner.unreadable_parts.clone()
+    fn unreadable_parts(&self) -> Vec<&str> {
+        self.inner
+            .unreadable_parts
+            .iter()
+            .map(AsRef::as_ref)
+            .collect()
     }
 
     /// True when a list cap stopped the build (the recipient/attachment
@@ -5932,11 +5940,11 @@ impl MsgStructure {
     }
 }
 
-fn people(entries: &[tors::msg_impl::MsgPerson]) -> Vec<MsgPerson> {
+fn people(entries: &[Arc<tors::msg_impl::MsgPerson>]) -> Vec<MsgPerson> {
     entries
         .iter()
         .map(|person| MsgPerson {
-            inner: person.clone(),
+            inner: Arc::clone(person),
         })
         .collect()
 }
@@ -5944,28 +5952,28 @@ fn people(entries: &[tors::msg_impl::MsgPerson]) -> Vec<MsgPerson> {
 /// One message address (a sender or a recipient).
 #[pyclass(module = "_tors_documents")]
 pub struct MsgPerson {
-    inner: tors::msg_impl::MsgPerson,
+    inner: Arc<tors::msg_impl::MsgPerson>,
 }
 
 #[pymethods]
 impl MsgPerson {
     /// The display name.
     #[getter]
-    fn name(&self) -> Option<String> {
-        self.inner.name.clone()
+    fn name(&self) -> Option<&str> {
+        self.inner.name.as_deref()
     }
 
     /// The address: an SMTP spelling wins over an X.500 DN.
     #[getter]
-    fn address(&self) -> Option<String> {
-        self.inner.address.clone()
+    fn address(&self) -> Option<&str> {
+        self.inner.address.as_deref()
     }
 
     /// `"SMTP"` when the address came from an SMTP property; otherwise the
     /// message's own address type (`"EX"` for an X.500 DN).
     #[getter]
-    fn address_type(&self) -> Option<String> {
-        self.inner.address_type.clone()
+    fn address_type(&self) -> Option<&str> {
+        self.inner.address_type.as_deref()
     }
 
     /// Structural equality (all three fields).
@@ -5981,7 +5989,7 @@ impl MsgPerson {
 /// One attachment's metadata. The payload bytes never cross this surface.
 #[pyclass(module = "_tors_documents")]
 pub struct MsgAttachment {
-    inner: tors::msg_impl::MsgAttachment,
+    inner: Arc<tors::msg_impl::MsgAttachment>,
 }
 
 #[pymethods]
@@ -5996,20 +6004,20 @@ impl MsgAttachment {
     /// UNTRUSTED: the message chooses it, so never use it as a path
     /// without the caller's own containment check.
     #[getter]
-    fn filename(&self) -> Option<String> {
-        self.inner.filename.clone()
+    fn filename(&self) -> Option<&str> {
+        self.inner.filename.as_deref()
     }
 
     /// `PidTagAttachMimeTag`.
     #[getter]
-    fn mime_type(&self) -> Option<String> {
-        self.inner.mime_type.clone()
+    fn mime_type(&self) -> Option<&str> {
+        self.inner.mime_type.as_deref()
     }
 
     /// `PidTagAttachContentId`, the inline-part identifier.
     #[getter]
-    fn content_id(&self) -> Option<String> {
-        self.inner.content_id.clone()
+    fn content_id(&self) -> Option<&str> {
+        self.inner.content_id.as_deref()
     }
 
     /// A by-value payload stream's declared length, read from the

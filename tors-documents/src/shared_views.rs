@@ -352,6 +352,53 @@ impl From<documents_impl::HtmlGrid> for SharedHtmlGrid {
     }
 }
 
+/// The MSG payload: [`msg_impl::MsgStructure`] with its sender, recipients,
+/// attachments and text fields shared element-wise.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedMsgStructure {
+    pub(crate) sender: Option<Arc<msg_impl::MsgPerson>>,
+    pub(crate) to: Arc<[Arc<msg_impl::MsgPerson>]>,
+    pub(crate) cc: Arc<[Arc<msg_impl::MsgPerson>]>,
+    pub(crate) bcc: Arc<[Arc<msg_impl::MsgPerson>]>,
+    pub(crate) subject: Option<Arc<str>>,
+    pub(crate) message_class: Option<Arc<str>>,
+    pub(crate) sent_at: Option<Arc<str>>,
+    pub(crate) received_at: Option<Arc<str>>,
+    pub(crate) message_id: Option<Arc<str>>,
+    pub(crate) in_reply_to: Option<Arc<str>>,
+    pub(crate) body_format: &'static str,
+    pub(crate) body_text: Option<Arc<str>>,
+    pub(crate) body_html: Option<Arc<str>>,
+    pub(crate) has_rtf: bool,
+    pub(crate) attachments: Arc<[Arc<msg_impl::MsgAttachment>]>,
+    pub(crate) unreadable_parts: Arc<[Arc<str>]>,
+    pub(crate) entries_truncated: bool,
+}
+
+impl From<msg_impl::MsgStructure> for SharedMsgStructure {
+    fn from(message: msg_impl::MsgStructure) -> Self {
+        Self {
+            sender: message.sender.map(Arc::new),
+            to: shared_leaves(message.to),
+            cc: shared_leaves(message.cc),
+            bcc: shared_leaves(message.bcc),
+            subject: message.subject.map(Arc::<str>::from),
+            message_class: message.message_class.map(Arc::<str>::from),
+            sent_at: message.sent_at.map(Arc::<str>::from),
+            received_at: message.received_at.map(Arc::<str>::from),
+            message_id: message.message_id.map(Arc::<str>::from),
+            in_reply_to: message.in_reply_to.map(Arc::<str>::from),
+            body_format: message.body_format,
+            body_text: message.body_text.map(Arc::<str>::from),
+            body_html: message.body_html.map(Arc::<str>::from),
+            has_rtf: message.has_rtf,
+            attachments: shared_leaves(message.attachments),
+            unreadable_parts: shared_strs(message.unreadable_parts),
+            entries_truncated: message.entries_truncated,
+        }
+    }
+}
+
 /// The `document_structure` payload, one-of by construction like
 /// [`documents_impl::StructurePayload`], with every variant a handle clone.
 #[derive(Debug, PartialEq)]
@@ -359,7 +406,7 @@ pub(crate) enum SharedStructurePayload {
     Docx(Arc<SharedDocxStructure>),
     Xlsx(Arc<SharedXlsxStructure>),
     Html(Arc<SharedHtmlStructure>),
-    Msg(Arc<msg_impl::MsgStructure>),
+    Msg(Arc<SharedMsgStructure>),
     /// The core enum is `#[non_exhaustive]`, so a payload variant this
     /// binding does not project is representable; the `payload` getter
     /// refuses it loudly rather than inventing a shape for it.
@@ -378,7 +425,9 @@ impl From<documents_impl::StructurePayload> for SharedStructurePayload {
             documents_impl::StructurePayload::Html(html) => {
                 Self::Html(Arc::new(SharedHtmlStructure::from(html)))
             }
-            documents_impl::StructurePayload::Msg(message) => Self::Msg(message),
+            documents_impl::StructurePayload::Msg(message) => Self::Msg(Arc::new(
+                SharedMsgStructure::from(Arc::unwrap_or_clone(message)),
+            )),
             _ => Self::Unsupported,
         }
     }
@@ -391,7 +440,7 @@ mod tests {
     use std::sync::Weak;
 
     use super::*;
-    use crate::{DocxStructure, HtmlStructure, PageImagesData, XlsxStructure};
+    use crate::{DocxStructure, HtmlStructure, MsgStructure, PageImagesData, XlsxStructure};
 
     fn assert_dropped<T>(name: &str, weak: &Weak<T>) {
         assert!(weak.upgrade().is_none(), "{name} is still retained");
@@ -850,6 +899,169 @@ mod tests {
             vec![
                 ("nodes", |s| s.nodes.clear()),
                 ("entries_truncated", |s| s.entries_truncated = true),
+            ],
+        );
+    }
+
+    fn msg_person(name: &str, address: &str) -> msg_impl::MsgPerson {
+        let mut person = msg_impl::MsgPerson::default();
+        person.name = Some(name.to_string());
+        person.address = Some(address.to_string());
+        person.address_type = Some("SMTP".to_string());
+        person
+    }
+
+    fn msg_attachment(index: u32, filename: &str) -> msg_impl::MsgAttachment {
+        let mut attachment = msg_impl::MsgAttachment::default();
+        attachment.index = index;
+        attachment.filename = Some(filename.to_string());
+        attachment.mime_type = Some("application/pdf".to_string());
+        attachment.content_id = Some(format!("cid-{index}"));
+        attachment.size_bytes = Some(1024);
+        attachment.method = "by_value";
+        attachment.is_inline = true;
+        attachment
+    }
+
+    #[test]
+    fn msg_leaf_getters_release_message_and_siblings() {
+        let mut message = msg_impl::MsgStructure::default();
+        message.sender = Some(msg_person("Alice", "alice@example.com"));
+        message.to = vec![
+            msg_person("Bob", "bob@example.com"),
+            msg_person("Carol", "carol@example.com"),
+        ];
+        message.cc = vec![msg_person("Dave", "dave@example.com")];
+        message.bcc = vec![msg_person("Eve", "eve@example.com")];
+        message.attachments = vec![
+            msg_attachment(0, "kept.pdf"),
+            msg_attachment(1, "sibling.pdf"),
+        ];
+        message.body_format = "plain";
+        let shared = Arc::new(SharedMsgStructure::from(message));
+        let parent = Arc::downgrade(&shared);
+        let sender_weak = Arc::downgrade(shared.sender.as_ref().expect("the fixture has a sender"));
+        let sibling_to = Arc::downgrade(&shared.to[1]);
+        let sibling_cc = Arc::downgrade(&shared.cc[0]);
+        let sibling_bcc = Arc::downgrade(&shared.bcc[0]);
+        let sibling_attachment = Arc::downgrade(&shared.attachments[1]);
+
+        let view = MsgStructure { inner: shared };
+        let kept_person = view.to().remove(0);
+        let kept_attachment = view.attachments().remove(0);
+
+        drop(view);
+
+        assert_dropped("the MSG message", &parent);
+        assert_dropped("the MSG sender", &sender_weak);
+        assert_dropped("the sibling To recipient", &sibling_to);
+        assert_dropped("the sibling Cc recipient", &sibling_cc);
+        assert_dropped("the sibling Bcc recipient", &sibling_bcc);
+        assert_dropped("the sibling attachment", &sibling_attachment);
+        assert_eq!(kept_person.name(), Some("Bob"));
+        assert_eq!(kept_person.address(), Some("bob@example.com"));
+        assert_eq!(kept_attachment.filename(), Some("kept.pdf"));
+    }
+
+    #[test]
+    fn msg_views_project_every_field_for_equality() {
+        let mut message = msg_impl::MsgStructure::default();
+        message.sender = Some(msg_person("Alice", "alice@example.com"));
+        message.to = vec![msg_person("Bob", "bob@example.com")];
+        message.cc = vec![msg_person("Carol", "carol@example.com")];
+        message.bcc = vec![msg_person("Dave", "dave@example.com")];
+        message.subject = Some("Quarterly report".to_string());
+        message.message_class = Some("IPM.Note".to_string());
+        message.sent_at = Some("2026-12-07T16:26:35Z".to_string());
+        message.received_at = Some("2026-12-07T16:26:40Z".to_string());
+        message.message_id = Some("<msg-1@example.com>".to_string());
+        message.in_reply_to = Some("<msg-0@example.com>".to_string());
+        message.body_format = "html";
+        message.body_text = Some("Plain text".to_string());
+        message.body_html = Some("<p>HTML</p>".to_string());
+        message.has_rtf = false;
+        message.attachments = vec![msg_attachment(0, "report.pdf")];
+        message.unreadable_parts = vec!["recipient 1 has no usable recipient type".to_string()];
+        message.entries_truncated = false;
+        assert_field_mutations_break_equality::<_, SharedMsgStructure>(
+            "MsgStructure",
+            message,
+            vec![
+                ("sender", |m| m.sender = None),
+                ("to", |m| m.to.clear()),
+                ("cc", |m| m.cc.clear()),
+                ("bcc", |m| m.bcc.clear()),
+                ("subject", |m| m.subject = Some("Other".to_string())),
+                ("message_class", |m| m.message_class = None),
+                ("sent_at", |m| m.sent_at = None),
+                ("received_at", |m| m.received_at = None),
+                ("message_id", |m| m.message_id = None),
+                ("in_reply_to", |m| m.in_reply_to = None),
+                ("body_format", |m| m.body_format = "plain"),
+                ("body_text", |m| m.body_text = None),
+                ("body_html", |m| m.body_html = None),
+                ("has_rtf", |m| m.has_rtf = true),
+                ("attachments", |m| m.attachments.clear()),
+                ("unreadable_parts", |m| m.unreadable_parts.clear()),
+                ("entries_truncated", |m| m.entries_truncated = true),
+            ],
+        );
+    }
+
+    #[test]
+    fn page_image_views_project_every_field_for_equality() {
+        let mut entry = image_entry(7);
+        entry.bbox = Some((1.0, 2.0, 3.0, 4.0));
+        entry.width_px = 10;
+        entry.height_px = 20;
+        entry.rotation_degrees = 90.0;
+        entry.paint_order = 1;
+        entry.color_space = "Indexed".to_string();
+        entry.color_space_declared = true;
+        entry.indexed_base = Some("DeviceRGB".to_string());
+        entry.bits_per_component = 8;
+        entry.byte_size_compressed = 128;
+        entry.filters = vec!["FlateDecode".to_string()];
+        entry.is_inline = false;
+        assert_field_mutations_break_equality::<_, SharedImageEntry>(
+            "PageImageEntry",
+            entry.clone(),
+            vec![
+                ("bbox", |e| e.bbox = None),
+                ("width_px", |e| e.width_px = 11),
+                ("height_px", |e| e.height_px = 21),
+                ("rotation_degrees", |e| e.rotation_degrees = 180.0),
+                ("paint_order", |e| e.paint_order = 2),
+                ("color_space", |e| e.color_space = "DeviceRGB".to_string()),
+                ("color_space_declared", |e| e.color_space_declared = false),
+                ("indexed_base", |e| e.indexed_base = None),
+                ("bits_per_component", |e| e.bits_per_component = 4),
+                ("byte_size_compressed", |e| e.byte_size_compressed = 256),
+                ("filters", |e| e.filters.clear()),
+                ("is_inline", |e| e.is_inline = true),
+                ("data", |e| e.data = image_entry(9).data),
+            ],
+        );
+
+        let page = pdf_impl::PageImagesData {
+            page_index: 0,
+            format: "pdf".to_string(),
+            geometry: Some(pdf_impl::PageBox {
+                width_pt: 612.0,
+                height_pt: 792.0,
+                rotation: 0,
+                crop: None,
+            }),
+            images: vec![entry],
+        };
+        assert_field_mutations_break_equality::<_, SharedPageImages>(
+            "PageImagesData",
+            page,
+            vec![
+                ("page_index", |p| p.page_index = 1),
+                ("format", |p| p.format = "pdf_v2".to_string()),
+                ("geometry", |p| p.geometry = None),
+                ("images", |p| p.images.clear()),
             ],
         );
     }

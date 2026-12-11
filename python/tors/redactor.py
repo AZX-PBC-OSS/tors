@@ -39,7 +39,7 @@ from tors._types import RedactorMatchMode
 _MAX_SEQUENCE_ITEMS = 100_000
 
 
-def _sequence(value: Sequence[Any], param: str) -> list[Any]:
+def _sequence[T](value: Sequence[T], param: str) -> list[T]:
     """Copy a builder's sequence parameter, refusing a bare ``str``/``bytes``.
 
     ``str`` satisfies ``Sequence[str]`` structurally, so ``list("Bearer")``
@@ -58,7 +58,7 @@ def _sequence(value: Sequence[Any], param: str) -> list[Any]:
     # ``list(value)`` trusts ``__len__`` as an allocation hint; a hostile or
     # broken sequence can turn that into MemoryError before the engine's
     # bounded walker sees it. Append through iteration under the same cap.
-    out = []
+    out: list[T] = []
     for item in value:
         out.append(item)
         if len(out) > _MAX_SEQUENCE_ITEMS:

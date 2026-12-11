@@ -2534,7 +2534,10 @@ list/iter sequence parity. Measured at 12 MiB of prose: 170,037 sentences (~1/22
 the word count), so the list API's marshalling meets the shared GIL budgets. The
 limitations note shared with `word_bounds`: rule-based UAX #29 only, no dictionary
 segmentation for spaceless scripts (Thai/Khmer/Burmese/Japanese); ICU4X is the
-heavyweight alternative if you need those.
+heavyweight alternative if you need those. Complexity is linear on normal prose,
+inheriting upstream `unicode-segmentation`'s SB8 quadratic scan on pathological
+long `Close`/`Sp` runs after `.` / `ATerm` (matching the note on
+`truncate_to_bounds` and `truncate_suffix_to_bounds`).
 
 ```python
 tors.sentence_bounds("One. Two. U.S. stocks fell.")
@@ -11770,7 +11773,9 @@ Attributes:
 
 - `page_index: int` — 0-based page index.
 - `kind: str` — per-page verdict string (`"text"`, `"scanned"`, `"image_text"`,
-  `"mixed"`, or `"empty"`), comparing equal to `PageKind` enum members.
+  `"mixed"`, or `"empty"`), comparing equal to `PageKind` enum members. An
+  unknown future upstream page kind fails closed with `ValueError` (unlike
+  `reason`, which degrades to `"unrecognized"`).
 - `reason: Literal["ok", "native_text_high_confidence", "no_text_layer_present",
   "text_layer_below_threshold", "glyph_mapping_missing",
   "encrypted_no_extract_permission", "image_table_reconstructed",
@@ -12326,7 +12331,9 @@ str | None`, `message_class: str | None`, `sent_at: str | None`
 selects), `body_text: str | None` (the raw `PR_BODY`), `body_html: str |
 None` (the raw decoded `PR_HTML` — untrusted email HTML, sanitize before
 rendering in a browser or webview; `None` for an MS-OXRTFEX `\fromhtml1`
-message, whose HTML v1 does not de-encapsulate), `has_rtf: bool`,
+message, whose HTML v1 does not de-encapsulate; `PR_HTML` decodes through an
+explicit `PidTagInternetCodepage`, else an explicit `PidTagMessageCodepage`,
+else the HTML lane's BOM/`<meta charset>`/UTF-8/`chardetng` decoder), `has_rtf: bool`,
 `attachments: list[MsgAttachment]` (metadata only), `unreadable_parts:
 list[str]` (independent metadata losses — an unassigned codepage, an
 unrepresentable FILETIME, a missing value or payload stream, a recipient

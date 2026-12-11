@@ -21,6 +21,7 @@ import uuid as stdlib_uuid
 import pytest
 
 import tors
+from documents import ENGINES_DIR
 
 
 class TestReadmeExamples:
@@ -1651,7 +1652,7 @@ class TestDocumentsGeometryExamples:
     def test_page_geometry_examples(self) -> None:
         import tors.documents
 
-        entries = tors.documents.page_geometry("tests/engines_corpus/engines_two_page.pdf")
+        entries = tors.documents.page_geometry(ENGINES_DIR / "engines_two_page.pdf")
         assert [(e.width_pt, e.height_pt, e.rotation, e.crop) for e in entries] == [
             (612.0, 792.0, 0, None),
             (612.0, 792.0, 0, None),
@@ -1666,7 +1667,7 @@ class TestDocumentsGeometryExamples:
     def test_page_layout_examples(self) -> None:
         import tors.documents
 
-        pages = tors.documents.page_layout("tests/engines_corpus/engines_two_page.pdf")
+        pages = tors.documents.page_layout(ENGINES_DIR / "engines_two_page.pdf")
         assert (pages[0].page_index, pages[0].spans[0].text, pages[0].spans[0].bbox) == (
             0,
             "first page line",
@@ -1688,7 +1689,7 @@ class TestDocumentsGeometryExamples:
         )
         # the pages= PDF-only refusal, byte-exact (the doc's example)
         with pytest.raises(ValueError) as raised:
-            tors.documents.page_layout("tests/engines_corpus/engines_report.docx", pages=[0])
+            tors.documents.page_layout(ENGINES_DIR / "engines_report.docx", pages=[0])
         assert str(raised.value) == 'pages= applies to PDF documents only, not "docx"'
 
     def test_page_tables_examples(self) -> None:
@@ -1697,11 +1698,11 @@ class TestDocumentsGeometryExamples:
         import tors.documents
 
         # the no-tables page (the doc's example)
-        entry = tors.documents.page_tables("tests/engines_corpus/engines_two_page.pdf")[0]
+        entry = tors.documents.page_tables(ENGINES_DIR / "engines_two_page.pdf")[0]
         assert entry.tables == [] and entry.tables_refused is False
 
         # the office row: the capability statement with the format marker
-        (docx_entry,) = tors.documents.page_tables("tests/engines_corpus/engines_report.docx")
+        (docx_entry,) = tors.documents.page_tables(ENGINES_DIR / "engines_report.docx")
         assert docx_entry.tables == [] and docx_entry.tables_refused is False
         assert docx_entry.format == "docx"
         assert repr(docx_entry) == (
@@ -1737,18 +1738,16 @@ class TestDocumentsGeometryExamples:
 
         # a tree-less PDF: declared nowhere — the caller fabricates the
         # ordinal (the doc's None example)
-        treeless = tors.documents.pdf_page_labels("tests/engines_corpus/engines_two_page.pdf")
+        treeless = tors.documents.pdf_page_labels(ENGINES_DIR / "engines_two_page.pdf")
         assert treeless == [None, None]
 
     def test_pdf_page_markdown_examples(self) -> None:
         """docs/api.md's pdf_page_markdown section examples, re-derived
         against the built extension: the per-page list, the join oracle,
         the normalized selection, and the same-bytes citation loop."""
-        from pathlib import Path
-
         import tors.documents
 
-        raw = Path("tests/engines_corpus/engines_two_page.pdf").read_bytes()
+        raw = (ENGINES_DIR / "engines_two_page.pdf").read_bytes()
 
         # one entry per physical page, document order (the doc's first example)
         assert tors.documents.pdf_page_markdown(data=raw) == [
@@ -1795,7 +1794,7 @@ class TestDocumentsGeometryExamples:
 
         import tors.documents
 
-        writer = PdfWriter(clone_from="tests/engines_corpus/engines_two_page.pdf")
+        writer = PdfWriter(clone_from=ENGINES_DIR / "engines_two_page.pdf")
         writer.set_page_label(0, 1, prefix="")
         output = io.BytesIO()
         writer.write(output)
@@ -1821,11 +1820,9 @@ class TestDocumentsGeometryExamples:
         """docs/api.md's pdf_page_text section examples, re-derived against
         the built extension: the per-page list, the cross-surface oracle, the
         normalized selection, and the same-bytes citation loop."""
-        from pathlib import Path
-
         import tors.documents
 
-        raw = Path("tests/engines_corpus/engines_two_page.pdf").read_bytes()
+        raw = (ENGINES_DIR / "engines_two_page.pdf").read_bytes()
 
         # one entry per physical page, document order (the doc's first example)
         assert tors.documents.pdf_page_text(data=raw) == [
@@ -1904,7 +1901,7 @@ class TestDocumentsHtmlExtractExamples:
         import tors.documents
 
         assert (
-            tors.documents.html_title("tests/engines_corpus/engines_page.html")
+            tors.documents.html_title(ENGINES_DIR / "engines_page.html")
             == "Page Title"
         )
         assert (
@@ -1915,7 +1912,7 @@ class TestDocumentsHtmlExtractExamples:
         import tors.documents
 
         result = tors.documents.html_extract(
-            "tests/engines_corpus/engines_page.html",
+            ENGINES_DIR / "engines_page.html",
             exclude_tags=tors.documents.HTML_BOILERPLATE_TAGS,
         )
         assert result.title == "Page Title"
