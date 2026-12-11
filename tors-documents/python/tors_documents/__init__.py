@@ -725,23 +725,28 @@ def page_layout(
     """The layout probe (the full contract is the native function's
     docstring): per unit of the resolved format's geometry lane, the
     unit's geometry plus — PDF pages only — the page's text spans, text
-    lines (words nested), and image boxes, all in the page's declared
-    render space: **points, bottom-left origin of the page's render
-    space; y is the box's bottom edge; for text the bottom edge is the
-    glyph baseline and the box extends one font-size upward (em-box;
-    descenders may extend below). Boxes are unclipped; the page box is
-    the consumer's clip.** One transform owns the mapping (raw y-up
-    boxes, /Rotate applied; the engine's pre-mapped spans mapped back to
-    raw first), so no consumer re-implements it. A non-zero
-    ``rotation_degrees`` means the box is the engine's flattened
-    approximation and MUST NOT be used as a highlight box (transposed or
-    mis-anchored at every non-zero content rotation, on any page).
-    Image boxes are never visibility-filtered: an image wholly outside
-    the visible box is still returned with out-of-range coordinates —
-    the consumer clips to the page box. The classes are the native
-    :class:`PageLayout`, :class:`TextSpan`, :class:`TextLine`,
-    :class:`Word`, and :class:`ImageBox` (exposed directly, structural
-    ``==`` — the deliberate deviation from the PdfClassification wrapper
+    lines (words nested), image boxes, and (where the detector can verify
+    the page's structure) structural column evidence (``columns``) and
+    visual reading order (``visual_order``, a full permutation of
+    ``0..len(spans)``), all in the page's declared render space:
+    **points, bottom-left origin of the page's render space; y is the
+    box's bottom edge; for text the bottom edge is the glyph baseline
+    and the box extends one font-size upward (em-box; descenders may
+    extend below). Boxes are unclipped; the page box is the consumer's
+    clip.** Both ``columns`` and ``visual_order`` are ``None`` on
+    declined/indeterminate PDF pages and on every non-PDF row. One
+    transform owns the mapping (raw y-up boxes, /Rotate applied; the
+    engine's pre-mapped spans mapped back to raw first), so no consumer
+    re-implements it. A non-zero ``rotation_degrees`` means the box is
+    the engine's flattened approximation and MUST NOT be used as a
+    highlight box (transposed or mis-anchored at every non-zero content
+    rotation, on any page). Image boxes are never visibility-filtered:
+    an image wholly outside the visible box is still returned with
+    out-of-range coordinates — the consumer clips to the page box. The
+    classes are the native :class:`PageLayout`, :class:`ColumnLayout`,
+    :class:`TextSpan`, :class:`TextLine`, :class:`Word`, and
+    :class:`ImageBox` (exposed directly, structural ``==`` — the
+    deliberate deviation from the PdfClassification wrapper
     precedent). ``pages=`` is PDF-only (a page index cannot name a
     section): a non-None selection on any other format raises the
     conversion lane's own ``ValueError``; on a PDF it normalizes exactly

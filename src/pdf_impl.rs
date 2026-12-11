@@ -222,10 +222,12 @@ pub enum PdfTextLayout {
     Raw,
     /// Guarded visual reading order: the page's detected text flows read one at
     /// a time, with column, crossing-band, and paragraph-gap boundaries as block
-    /// breaks, so a tight gutter or a title split across runs cannot interleave
-    /// two columns. A page whose layout the detector cannot determine falls back
-    /// to [`Raw`](Self::Raw) byte-for-byte, and no `/Link` action or URI is ever
-    /// read or rendered into the text.
+    /// breaks, so verified two-column gutters (down to the 9 pt corridor floor)
+    /// and multi-span titles read cleanly without interleaving. A page whose
+    /// layout the detector cannot determine — including sub-floor or ambiguous
+    /// gutters — declines and falls back to [`Raw`](Self::Raw) byte-for-byte
+    /// rather than interleaving two columns, and no `/Link` action or URI is
+    /// ever read or rendered into the text.
     Visual,
 }
 
@@ -328,7 +330,10 @@ pub enum ClassifyReason {
     NativeTextHighConfidence,
     /// No usable text layer on the page.
     NoTextLayerPresent,
-    /// Text layer present but below the usable-quality or coverage threshold.
+    /// Text layer present but below the usable-quality or coverage threshold;
+    /// also assigned when [`InvisibleTextPolicy::Reocr`] reclassifies an
+    /// invisible-text OCR sidecar over a scan (distinguishable via
+    /// [`PageClassification::invisible_text_ratio`]).
     TextLayerBelowThreshold,
     /// Glyphs without usable ToUnicode/`(cid:NN)`/garbled mapping.
     GlyphMappingMissing,
@@ -2178,7 +2183,12 @@ fn contextualize_classify_page_error(page: usize, err: PdfError) -> PdfError {
 
 /// The text-vs-image preflight: page count, per-page verdicts, OCR routing
 /// list (`Scanned`, `ImageText`, or `Mixed`), and per-page inspection signals
-/// from one explicit `for page in 0..page_count` `classify_page(page)` pass.
+/// from one explicit `for page in 0..page_count` pass that runs
+/// `classify_page(page)` for the verdict, diagnostic reason, and core signals,
+/// best-effort `extract_words(page)` for word-shape evidence
+/// (`fragmented_word_ratio`, `consecutive_repeat_ratio`, `mean_word_length`,
+/// `run_together_ratio`), and best-effort `RenderFrame::read` +
+/// `extract_spans(page)` for structural column layout (`columns`).
 ///
 /// Fails closed on encrypted documents (`PdfError::EncryptedPdf`) and on every
 /// error returned by `classify_page` (with 0-based page index context) instead
@@ -13908,12 +13918,12 @@ mod tests {
         "engineering program across both printed columns and the appendix";
 
     /// A two-column page body under a full-width title band: six rows of 12 pt
-    /// pitch in each column. The title is two runs 3 pt apart, so the row merge
-    /// is what makes one crossing band of them.
+    /// pitch in each column. The title is two runs ~6 pt apart, so the row
+    /// merge is what makes one crossing band of them.
     fn two_column_content() -> String {
         let mut content = format!(
             "BT /F1 10 Tf 50 720 Td (annual review of the quarterly) Tj ET\n\
-             BT /F1 10 Tf 190 720 Td ({COLUMN_BANNER_TAIL}) Tj ET\n"
+             BT /F1 10 Tf 187 720 Td ({COLUMN_BANNER_TAIL}) Tj ET\n"
         );
         for row in 0..6 {
             let y = 700 - 12 * row;
@@ -14235,7 +14245,7 @@ mod tests {
         let suffixes = ["one", "two", "three", "four", "five", "six"];
         let mut content = format!(
             "BT /F1 10 Tf 50 720 Td (annual review of the quarterly) Tj ET\n\
-             BT /F1 10 Tf 190 720 Td ({COLUMN_BANNER_TAIL}) Tj ET\n"
+             BT /F1 10 Tf 187 720 Td ({COLUMN_BANNER_TAIL}) Tj ET\n"
         );
         for (row, suffix) in suffixes.iter().enumerate() {
             let y = 700 - 12 * row;

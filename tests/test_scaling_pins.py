@@ -1589,3 +1589,38 @@ class TestKeyMatcherScaling:
             )
 
         first_clean_ratio(measure, check, samples=3, label="the canonical-group ratio")
+
+
+class TestDocumentsPdfAnalysisScaling:
+    @pytest.mark.timing
+    def test_dense_two_column_page_layout_stays_near_linear(self) -> None:
+        """250 -> 1,000 two-column rows (500 -> 2,000 spans, 4x) on one tall
+        page through `page_layout`: the column detector and reading-order pass
+        are O(S log S) (sorting + binary searches), so a 4x span increase stays
+        well under 3.0x per doubling while any quadratic scan (~16x) fails."""
+        import tors.documents as documents
+        from documents import generate_pdf_layout
+
+        def build(rows: int) -> bytes:
+            height = rows * 12 + 40
+            ops = []
+            for row in range(rows):
+                y = height - 20 - 12 * row
+                ops.append(f"BT /F1 10 Tf 50 {y} Td (left column body line number one) Tj ET")
+                ops.append(f"BT /F1 10 Tf 320 {y} Td (right column text line number one) Tj ET")
+            return generate_pdf_layout(
+                "\n".join(ops).encode("ascii"),
+                mediabox=f"[0 0 612 {height}]",
+            )
+
+        small_pdf = build(250)
+        large_pdf = build(1_000)
+        (sample,) = documents.page_layout(data=small_pdf)
+        assert sample.columns is not None and sample.columns.column_count == 2
+
+        _assert_linear_pair(
+            lambda: documents.page_layout(data=small_pdf),
+            lambda: documents.page_layout(data=large_pdf),
+            factor=4,
+            label="the PDF column-analysis scaling pin",
+        )

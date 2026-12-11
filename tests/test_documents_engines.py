@@ -663,6 +663,11 @@ def test_random_documents_align_in_both_modes(tmp_path: Path, kind: str, seed: i
     assert not text_result.failures, text_result.failures
     assert not check_text_clean(text)
 
+    if kind == "pdf":
+        visual_pages = pdf_page_text(str(path), layout="visual")
+        visual_result = check_alignment(truth, "\n".join(visual_pages))
+        assert not visual_result.failures, visual_result.failures
+
     _, again = to_markdown(str(path))
     assert again == markdown, "conversion must be deterministic"
 

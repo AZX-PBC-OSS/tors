@@ -870,6 +870,47 @@ class TestPdfTextLayout:
         assert pdf_extract(None, data, None, "auto", None, "visual")[0] == [expected]
 
     @pytest.mark.parametrize(
+        ("right_x", "min_gutter", "max_gutter"),
+        [
+            pytest.param(217, 12.0, 14.0, id="sub-14pt-indesign-band"),
+            pytest.param(214, 9.0, 12.0, id="sub-12pt-latex-band"),
+        ],
+    )
+    def test_narrow_two_column_gutters_down_to_floor_stay_two_columns(
+        self, right_x: int, min_gutter: float, max_gutter: float
+    ) -> None:
+        """Gutters in [12, 14) pt (e.g. 13.6 pt) and [9, 12) pt (e.g. 10.6 pt,
+        covering LaTeX's 10 pt default and InDesign's 12 pt default) are
+        detected as two columns rather than fused or misclassified as one
+        column, and never interleave the two columns."""
+        data = generate_pdf_layout_columns(right_x=right_x)
+        (page,) = page_layout(data=data)
+        assert page.columns is not None
+        assert page.columns.column_count == 2
+        assert page.columns.gutter is not None
+        gutter_width = page.columns.gutter[1] - page.columns.gutter[0]
+        assert min_gutter <= gutter_width < max_gutter, page.columns.gutter
+
+        visual = pdf_page_text(data=data, layout="visual")[0]
+        assert "number one right column" not in visual
+        assert visual == _two_column_visual_text()
+
+    def test_sub_floor_gutter_declines_to_raw_without_claiming_one_column(self) -> None:
+        """A two-column gutter narrower than the 9 pt corridor floor (right_x=211,
+        ~7.6 pt gap) declines cleanly (`columns is None`, `visual_order is None`,
+        on both `page_layout` and `pdf_classify`) and falls back to raw byte for
+        byte rather than publishing a false single-column verdict."""
+        data = generate_pdf_layout_columns(right_x=211)
+        (page,) = page_layout(data=data)
+        assert page.columns is None
+        assert page.visual_order is None
+        assert pdf_classify(data=data).pages[0].columns is None
+
+        raw = pdf_page_text(data=data, layout="raw")[0]
+        visual = pdf_page_text(data=data, layout="visual")[0]
+        assert visual == raw
+
+    @pytest.mark.parametrize(
         "pdf",
         [
             pytest.param(generate_pdf_layout_columns(), id="two-column"),
@@ -1336,6 +1377,81 @@ class TestPdfClassifyEvidence:
         assert nfd.run_together_ratio == nfc.run_together_ratio == 0.0
         # the engine hands on the sequence the producer drew, unnormalized
         assert pdf_page_text(data=nfd_data)[0].startswith("cafe\u0301 ")
+
+    def test_conjunct_bearing_hindi_and_persian_zwnj_stay_in_word_shape_sample(self) -> None:
+        """Devanagari conjuncts (virama U+094D) and Persian ZWNJ (U+200C)
+        remain eligible and length-free rather than dropping the word from
+        word-shape metrics, so fused Indic tokens surface run-together ratio."""
+        hindi = "शिक्षा कक्षा प्रशिक्षण कार्यक्रम प्रशासन संस्थान अध्ययन परीक्षण"
+        plain_hindi = pdf_classify(data=generate_pdf_unicode_text(hindi)).pages[0]
+        assert plain_hindi.mean_word_length is not None
+        assert plain_hindi.run_together_ratio == 0.0
+
+        fused = f"{hindi} शिक्षणप्रशिक्षणकार्यक्रमप्रशिक्षण"
+        fused_hindi = pdf_classify(data=generate_pdf_unicode_text(fused)).pages[0]
+        assert fused_hindi.mean_word_length is not None
+        assert fused_hindi.run_together_ratio is not None
+        assert fused_hindi.run_together_ratio > 0.0
+
+        persian_plain = "میخواهم میروم میگوید کتابها دانشگاه برنامه گزارش تحلیل"
+        persian_zwnj = (
+            "می\u200cخواهم می\u200cروم می\u200cگوید کتاب\u200cها دانشگاه برنامه گزارش تحلیل"
+        )
+        plain_fa = pdf_classify(data=generate_pdf_unicode_text(persian_plain)).pages[0]
+        zwnj_fa = pdf_classify(data=generate_pdf_unicode_text(persian_zwnj)).pages[0]
+        assert zwnj_fa.mean_word_length is not None
+        assert zwnj_fa.mean_word_length == pytest.approx(plain_fa.mean_word_length)
+        assert zwnj_fa.run_together_ratio == 0.0
+
+    def test_script_and_line_wrap_edge_punctuation_keep_word_shape_invariant(self) -> None:
+        """Devanagari danda, Arabic punctuation, and edge line-wrap hyphens are
+        trimmed without dropping words, while interior hyphens still exclude
+        kebab-case identifiers."""
+        hindi_plain = pdf_classify(
+            data=generate_pdf_unicode_text(
+                "शिक्षा प्रशिक्षण कार्यक्रम प्रशासन संस्थान अध्ययन परीक्षण विश्लेषण"
+            )
+        ).pages[0]
+        hindi_danda = pdf_classify(
+            data=generate_pdf_unicode_text(
+                "शिक्षा। प्रशिक्षण॥ कार्यक्रम प्रशासन। संस्थान अध्ययन परीक्षण। विश्लेषण॥"
+            )
+        ).pages[0]
+        assert hindi_danda.mean_word_length == pytest.approx(hindi_plain.mean_word_length)
+
+        arabic_plain = pdf_classify(
+            data=generate_pdf_unicode_text(
+                "التوثيق التحليل البرنامج التقرير المشروع النظام الاختبار الملخص"
+            )
+        ).pages[0]
+        arabic_punct = pdf_classify(
+            data=generate_pdf_unicode_text(
+                "التوثيق، التحليل؛ البرنامج؟ التقرير، المشروع؛ النظام؟ الاختبار، الملخص؟"
+            )
+        ).pages[0]
+        assert arabic_punct.mean_word_length == pytest.approx(arabic_plain.mean_word_length)
+
+        latin_plain = pdf_classify(
+            data=generate_pdf_unicode_text(
+                "engineer ing quarterly report analysis summary documentation review"
+            )
+        ).pages[0]
+        latin_hyphen = pdf_classify(
+            data=generate_pdf_unicode_text(
+                "engineer- ing quarterly report analysis summary documentation review"
+            )
+        ).pages[0]
+        assert latin_hyphen.mean_word_length == pytest.approx(latin_plain.mean_word_length)
+
+        kebab_page = pdf_classify(
+            data=generate_pdf_unicode_text(
+                "internationalization documentation kebab-case-identifier"
+            )
+        ).pages[0]
+        base_page = pdf_classify(
+            data=generate_pdf_unicode_text("internationalization documentation")
+        ).pages[0]
+        assert kebab_page.mean_word_length == base_page.mean_word_length
 
     def test_a_pua_bullet_stays_a_small_garbled_ratio_on_a_text_page(self) -> None:
         """One U+F0B7 bullet among seventy letters (1.4% of the page's

@@ -2712,13 +2712,13 @@ def generate_pdf_layout_baseline() -> bytes:
 def generate_pdf_layout_columns(*, right_x: int = 230) -> bytes:
     """A two-column page under a full-width banner: six rows at 12 pt pitch
     per column with a 26 pt gutter by default (left runs end at x≈203.4,
-    the right column starts at x=230), plus the banner's two runs 3 pt apart.
+    the right column starts at x=230), plus the banner's two runs ~6 pt apart.
     `right_x` moves the right column to exercise a different gutter width.
     The verified `column_count == 2` shape the column evidence and the
     `layout="visual"` reading order are pinned on."""
     rows = [
         "BT /F1 10 Tf 50 720 Td (annual review of the quarterly) Tj ET",
-        "BT /F1 10 Tf 190 720 Td (engineering program across both columns and the appendix) Tj ET",
+        "BT /F1 10 Tf 187 720 Td (engineering program across both columns and the appendix) Tj ET",
     ]
     for row, suffix in enumerate(("one", "two", "three", "four", "five", "six")):
         y = 700 - 12 * row
@@ -2797,8 +2797,8 @@ def generate_pdf_layout_kerned() -> bytes:
     for row in range(6):
         y = 700 - 12 * row
         rows.append(f"BT /F1 12 Tf 72 {y} Td (engineer) Tj /F2 12 Tf (ing) Tj ET")
-        rows.append(f"BT /F1 12 Tf 145 {y} Td (super) Tj ET")
-        rows.append(f"BT /F2 12 Tf 160 {y} Td (word) Tj ET")
+        rows.append(f"BT /F1 12 Tf 141 {y} Td (super) Tj ET")
+        rows.append(f"BT /F2 12 Tf 156 {y} Td (word) Tj ET")
     return generate_pdf_layout("\n".join(rows).encode("ascii"), fonts=["Helvetica-Bold"])
 
 

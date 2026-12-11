@@ -11,6 +11,8 @@
 
 use std::collections::BTreeMap;
 
+use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+
 /// Word-level ratios the engine's signal pass already computed for the page.
 ///
 /// Carried through untouched: the engine counts these over its own word
@@ -149,8 +151,8 @@ pub struct ColumnLayout {
     /// The gutter corridor `(x0, x1)` in render-space points: `Some` exactly
     /// when `column_count == 2`.
     pub gutter: Option<(f32, f32)>,
-    /// The body rows of a single-column page, or the left-column rows of a
-    /// two-column page.
+    /// The body rows of a single-column page (including any full-width
+    /// heading or banner rows), or the left-column rows of a two-column page.
     pub left_line_count: usize,
     /// `0` on a single-column page, or the right-column rows of a two-column
     /// page.
@@ -378,13 +380,12 @@ fn detect_page(frame: &PdfPageFrame, spans: &[SpanInput<'_>]) -> Option<PageDete
     if row_groups.len() < MIN_VISUAL_ROWS {
         return None;
     }
-    let merge_limit = (MERGE_GAP_FACTOR * modal_font_size).max(MERGE_GAP_MIN_PT);
     let banner_width = BANNER_WIDTH_SHARE * content_width;
     let mut rows: Vec<Row> = row_groups
         .iter()
         .map(|group| Row {
             baseline: placed[group[0]].baseline,
-            segments: row_segments(group, &placed, merge_limit, banner_width),
+            segments: row_segments(group, &placed, banner_width),
         })
         .collect();
 
@@ -398,27 +399,35 @@ fn detect_page(frame: &PdfPageFrame, spans: &[SpanInput<'_>]) -> Option<PageDete
     let leftovers = leftover_indices(&in_a_line);
     // No narrow segment at all means no corridor to examine: every row is a
     // crossing band, so the page is one verified text flow.
-    let corridors = match narrow_extent(&rows) {
+    let scan = match narrow_extent(&rows) {
         Some(sweep) => corridor_candidates(&rows, sweep, visible, content_width),
-        None => Vec::new(),
+        None => CorridorScan::None,
     };
-    match corridors.as_slice() {
-        [] => Some(single_column(
+    match scan {
+        CorridorScan::None => Some(single_column(
             &rows,
             &placed,
             modal_font_size,
             rows.len(),
             leftovers,
         )),
-        [gutter] => candidate_analysis(
+        CorridorScan::One(gutter) => candidate_analysis(
             &rows,
             &placed,
-            *gutter,
+            gutter,
             row_tolerance,
             modal_font_size,
             leftovers,
         ),
-        _ => None,
+        CorridorScan::NarrowOnly(gutter) => narrow_gutter_analysis(
+            &rows,
+            &placed,
+            gutter,
+            row_tolerance,
+            modal_font_size,
+            leftovers,
+        ),
+        CorridorScan::Ambiguous => None,
     }
 }
 
@@ -665,18 +674,20 @@ fn visual_rows(placed: &[PlacedSpan], tolerance: f32) -> Vec<Vec<usize>> {
 }
 
 /// Merge one X-ordered row's spans into segments: adjacent spans join when the
-/// gap between them is under both [`MERGE_GAP_PT`] and the font-relative
-/// limit, so a title split across runs reads as one crossing band.
-fn row_segments(
-    members: &[usize],
-    placed: &[PlacedSpan],
-    merge_limit: f32,
-    banner_width: f32,
-) -> Vec<Segment> {
+/// gap between them is under both [`MERGE_GAP_PT`] and their pair's
+/// font-relative limit, so a title split across runs reads as one crossing band
+/// without fusing a narrow two-column gutter.
+fn row_segments(members: &[usize], placed: &[PlacedSpan], banner_width: f32) -> Vec<Segment> {
     let mut segments: Vec<Segment> = Vec::new();
     for &member in members {
         let span = &placed[member];
         let merging = segments.last_mut().filter(|segment| {
+            let prev_fs = segment
+                .members
+                .last()
+                .map_or(span.font_size, |&last| placed[last].font_size);
+            let pair_fs = prev_fs.max(span.font_size);
+            let merge_limit = (MERGE_GAP_FACTOR * pair_fs).max(MERGE_GAP_MIN_PT);
             let gap = span.x0 - segment.x1;
             gap < MERGE_GAP_PT && gap <= merge_limit
         });
@@ -802,18 +813,36 @@ fn narrow_extent(rows: &[Row]) -> Option<(f32, f32)> {
         })
 }
 
-/// The maximal uncovered x-gaps across the page's narrow segments, restricted
-/// to the corridor band and the minimum corridor width.
+/// Outcome of sweeping narrow segments for central-band vertical corridors.
+enum CorridorScan {
+    /// No uncovered gap lies inside the central band: genuine single flow.
+    None,
+    /// Exactly one central-band corridor, at least [`MIN_CORRIDOR_WIDTH_PT`]
+    /// wide: evaluate two-column evidence and fall back to the rail/marker
+    /// single-column guard.
+    One((f32, f32)),
+    /// Exactly one central-band corridor, narrower than
+    /// [`MIN_CORRIDOR_WIDTH_PT`]: run only the rail/marker single-column guard
+    /// and otherwise decline rather than publishing a false single column.
+    NarrowOnly((f32, f32)),
+    /// More than one central-band corridor (wide or narrow): ambiguous layout
+    /// (grid or 3+ columns), fail closed.
+    Ambiguous,
+}
+
+/// The maximal uncovered x-gaps across the page's narrow segments inside the
+/// central corridor band.
 ///
-/// One sort of the segment intervals plus one linear merge: `O(S log S)`. An
-/// empty answer is a verified single text flow; more than one is an ambiguous
-/// page (a grid or three or more columns) and yields no layout at all.
+/// One sort of the segment intervals plus one linear merge: `O(S log S)`.
+/// Distinguishes genuine zero-corridor pages from sub-floor narrow corridors
+/// and multi-corridor grids so a narrow two-column gutter never masquerades as
+/// a verified single column.
 fn corridor_candidates(
     rows: &[Row],
     sweep: (f32, f32),
     visible: (f32, f32, f32, f32),
     content_width: f32,
-) -> Vec<(f32, f32)> {
+) -> CorridorScan {
     let mut covered: Vec<(f32, f32)> = rows
         .iter()
         .flat_map(|row| row.segments.iter())
@@ -844,9 +873,19 @@ fn corridor_candidates(
     let band_hi = visible.0 + CORRIDOR_BAND_HI * content_width;
     corridors.retain(|&(x0, x1)| {
         let centre = (x0 + x1) * 0.5;
-        x1 - x0 >= MIN_CORRIDOR_WIDTH_PT && centre >= band_lo && centre <= band_hi
+        x1 > x0 && centre >= band_lo && centre <= band_hi
     });
-    corridors
+    match corridors.as_slice() {
+        [] => CorridorScan::None,
+        &[gap] => {
+            if gap.1 - gap.0 >= MIN_CORRIDOR_WIDTH_PT {
+                CorridorScan::One(gap)
+            } else {
+                CorridorScan::NarrowOnly(gap)
+            }
+        }
+        _ => CorridorScan::Ambiguous,
+    }
 }
 
 /// The one-candidate case: accept the two-column verdict when its evidence
@@ -887,12 +926,61 @@ fn candidate_analysis(
             leftovers,
         ));
     }
-    let body_rows = single_column_guard(&left, &right, row_tolerance)?;
+    guard_single_column(
+        rows,
+        placed,
+        &left,
+        &right,
+        row_tolerance,
+        body_font_size,
+        leftovers,
+    )
+}
+
+/// A sub-floor central-band corridor: never promote to two columns and never
+/// assume a single column — confirm only a rail or marker column, and decline
+/// everything else to raw reading order.
+fn narrow_gutter_analysis(
+    rows: &[Row],
+    placed: &[PlacedSpan],
+    gutter: (f32, f32),
+    row_tolerance: f32,
+    body_font_size: f32,
+    leftovers: Vec<usize>,
+) -> Option<PageDetection> {
+    let centre = (gutter.0 + gutter.1) * 0.5;
+    let left = side_evidence(rows, placed, centre, Side::Left);
+    let right = side_evidence(rows, placed, centre, Side::Right);
+    guard_single_column(
+        rows,
+        placed,
+        &left,
+        &right,
+        row_tolerance,
+        body_font_size,
+        leftovers,
+    )
+}
+
+/// Shared single-column guard completion: include crossing/banner rows in the
+/// single-column `left_line_count` so banner-bearing pages report the same body
+/// row count on both the empty-corridor and guard paths.
+fn guard_single_column(
+    rows: &[Row],
+    placed: &[PlacedSpan],
+    left: &SideEvidence,
+    right: &SideEvidence,
+    row_tolerance: f32,
+    body_font_size: f32,
+    leftovers: Vec<usize>,
+) -> Option<PageDetection> {
+    let prose_rows = single_column_guard(left, right, row_tolerance)?;
+    let crossing_rows = rows.iter().filter(|row| row.is_crossing()).count();
     Some(single_column(
         rows,
         placed,
         body_font_size,
-        body_rows,
+        prose_rows + crossing_rows,
         leftovers,
     ))
 }
@@ -1492,17 +1580,18 @@ const ROW_TOLERANCE_MIN_PT: f32 = 0.75;
 const ROW_TOLERANCE_MAX_PT: f32 = 3.0;
 
 /// The absolute gap below which two same-row runs are one segment, and the
-/// font-relative cap a body font size puts on it.
-const MERGE_GAP_PT: f32 = 12.0;
-const MERGE_GAP_FACTOR: f32 = 1.2;
-const MERGE_GAP_MIN_PT: f32 = 6.0;
+/// per-pair font-relative cap applied beside it.
+const MERGE_GAP_PT: f32 = 8.0;
+const MERGE_GAP_FACTOR: f32 = 0.65;
+const MERGE_GAP_MIN_PT: f32 = 4.5;
 
 /// A segment wider than this share of the content area is a crossing band.
 const BANNER_WIDTH_SHARE: f32 = 0.60;
 
-/// The narrowest gutter worth calling a column separator, and the central band
-/// of the content area its centre must fall in.
-const MIN_CORRIDOR_WIDTH_PT: f32 = 14.0;
+/// The narrowest gutter worth calling a column separator (covering standard
+/// 10 pt LaTeX and 12 pt InDesign gutters), and the central band of the
+/// content area its centre must fall in.
+const MIN_CORRIDOR_WIDTH_PT: f32 = 9.0;
 const CORRIDOR_BAND_LO: f32 = 0.20;
 const CORRIDOR_BAND_HI: f32 = 0.80;
 
@@ -1647,8 +1736,11 @@ fn eligible_word_shape(word_texts: &[&str]) -> (Option<f32>, Option<f32>) {
 /// digest punctuation, measures extraction noise rather than vocabulary.
 ///
 /// Edge punctuation and quotes are trimmed first, because a sentence-final
-/// period says nothing about the word. Combining diacritical marks are allowed
-/// but carry no length, so NFC `café` and NFD `cafe\u{301}` measure the same.
+/// period or line-wrap hyphen says nothing about the word. Non-alphabetic
+/// combining marks (`Mn`/`Mc`) and orthographic joiners (`U+200C`/`U+200D`) are
+/// allowed inside the core without adding to its alphabetic length, so NFC
+/// `café` and NFD `cafe\u{301}` measure the same and conjunct-bearing
+/// Devanagari or Persian ZWNJ words stay eligible.
 fn eligible_token_alpha_len(token: &str) -> Option<usize> {
     let core = token.trim_matches(is_edge_punctuation);
     if core.is_empty() {
@@ -1658,7 +1750,7 @@ fn eligible_token_alpha_len(token: &str) -> Option<usize> {
     for ch in core.chars() {
         if is_supported_script_alpha(ch) {
             alpha_len += 1;
-        } else if !is_combining_diacritical_mark(ch) {
+        } else if !is_in_word_mark_or_joiner(ch) {
             return None;
         }
     }
@@ -1742,15 +1834,29 @@ fn is_supported_script_alpha(ch: char) -> bool {
     )
 }
 
-/// Whether `ch` is a combining diacritical mark, which joins the preceding
-/// letter rather than standing on its own.
-fn is_combining_diacritical_mark(ch: char) -> bool {
-    matches!(u32::from(ch), 0x0300..=0x036F)
+/// Whether `ch` is a non-alphabetic combining mark (`Mn`/`Mc`) or orthographic
+/// joiner (`U+200C` ZWNJ / `U+200D` ZWJ) that joins adjacent letters without
+/// adding alphabetic length.
+///
+/// Alphabetic spacing marks (such as Devanagari vowel matras) are matched by
+/// [`is_supported_script_alpha`] first and counted in `alpha_len`. This admits
+/// the remaining combining marks — Latin diacritics, Devanagari virāma
+/// (`U+094D`) and nukta (`U+093C`), Arabic harakat, Hebrew niqqud — plus
+/// ZWNJ/ZWJ, without admitting arbitrary `Format` (`Cf`) scalars.
+fn is_in_word_mark_or_joiner(ch: char) -> bool {
+    matches!(
+        ch.general_category(),
+        GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark
+    ) || matches!(ch, '\u{200C}' | '\u{200D}')
 }
 
 /// Whether `ch` is punctuation that can sit at a word's edge without changing
-/// the word: sentence punctuation, quotes (ASCII, curly, and guillemets), and
-/// brackets.
+/// the word: sentence punctuation across the supported scripts, quotes (ASCII,
+/// curly, and guillemets), brackets, ellipsis, and edge hyphens/dashes.
+///
+/// Interior hyphens (such as `kebab-case-identifier`) stay rejected because
+/// `trim_matches` strips only leading and trailing characters, and path/URI/
+/// email punctuation (`/`, `@`, `#`, `%`, `*`) is deliberately omitted.
 fn is_edge_punctuation(ch: char) -> bool {
     matches!(
         ch,
@@ -1769,6 +1875,17 @@ fn is_edge_punctuation(ch: char) -> bool {
             | '}'
             | '<'
             | '>'
+            | '-'
+            | '\u{00A1}' // ¡
+            | '\u{00BF}' // ¿
+            | '\u{0387}' // · (Greek ano teleia)
+            | '\u{060C}' // ، (Arabic comma)
+            | '\u{061B}' // ؛ (Arabic semicolon)
+            | '\u{061F}' // ؟ (Arabic question mark)
+            | '\u{0964}' // । (Devanagari danda)
+            | '\u{0965}' // ॥ (Devanagari double danda)
+            | '\u{2010}'
+            ..='\u{2015}' // ‐ ‑ ‒ – — ― (hyphens & dashes)
             | '\u{2018}' // ‘
             | '\u{2019}' // ’
             | '\u{201A}' // ‚
@@ -1777,6 +1894,7 @@ fn is_edge_punctuation(ch: char) -> bool {
             | '\u{201D}' // ”
             | '\u{201E}' // „
             | '\u{201F}' // ‟
+            | '\u{2026}' // … (horizontal ellipsis)
             | '\u{00AB}' // «
             | '\u{00BB}' // »
             | '\u{2039}' // ‹
@@ -2019,6 +2137,149 @@ mod tests {
             nfd_evidence.run_together_ratio
         );
         assert!(nfc_evidence.mean_word_length.is_some());
+    }
+
+    #[test]
+    fn conjunct_bearing_devanagari_and_persian_zwnj_words_remain_eligible() {
+        // Devanagari conjuncts carry virama (U+094D, Mn) and nukta (U+093C, Mn),
+        // and Persian prose uses ZWNJ (U+200C): all remain length-free inside
+        // eligible words while fused conjunct words surface run-together ratio.
+        let hindi = [
+            "शिक्षा",
+            "कक्षा",
+            "प्रशिक्षण",
+            "कार्यक्रम",
+            "प्रशासन",
+            "संस्थान",
+            "अध्ययन",
+            "परीक्षण",
+        ];
+        let hindi_evidence = analyze_page(&hindi);
+        assert!(hindi_evidence.mean_word_length.is_some());
+        assert_eq!(hindi_evidence.run_together_ratio, Some(0.0));
+
+        let mut fused_hindi = hindi.to_vec();
+        fused_hindi.push("शिक्षणप्रशिक्षणकार्यक्रमप्रशिक्षण");
+        let fused_evidence = analyze_page(&fused_hindi);
+        assert!(fused_evidence.mean_word_length.is_some());
+        assert!(
+            fused_evidence
+                .run_together_ratio
+                .is_some_and(|ratio| ratio > 0.0),
+            "a fused conjunct-bearing word must contribute run-together evidence: {fused_evidence:?}"
+        );
+
+        // Nukta (U+093C) stays length-free, matching the unmarked base word.
+        let nukta_plain = ["फसल", "शिक्षा", "प्रशिक्षण", "कार्यक्रम", "प्रशासन", "संस्थान"];
+        let nukta_marked = ["फ़सल", "शिक्षा", "प्रशिक्षण", "कार्यक्रम", "प्रशासन", "संस्थान"];
+        assert_eq!(
+            analyze_page(&nukta_marked).mean_word_length,
+            analyze_page(&nukta_plain).mean_word_length,
+        );
+
+        // Persian ZWNJ (U+200C) and ZWJ (U+200D) stay eligible and length-free.
+        let persian_plain = [
+            "میخواهم",
+            "میروم",
+            "میگوید",
+            "کتابها",
+            "دانشگاه",
+            "برنامه",
+            "گزارش",
+            "تحلیل",
+        ];
+        let persian_zwnj = [
+            "می\u{200C}خواهم",
+            "می\u{200C}روم",
+            "می\u{200C}گوید",
+            "کتاب\u{200C}ها",
+            "دانشگاه",
+            "برنامه",
+            "گزارش",
+            "تحلیل",
+        ];
+        let zwnj_evidence = analyze_page(&persian_zwnj);
+        assert_eq!(
+            zwnj_evidence.mean_word_length,
+            analyze_page(&persian_plain).mean_word_length
+        );
+        assert_eq!(zwnj_evidence.run_together_ratio, Some(0.0));
+
+        // Arbitrary Cf format scalars (such as ZWSP U+200B or RLO U+202E) are
+        // still rejected rather than treated as orthographic joiners.
+        const BASE: &str = "internationalization"; // 20 scalars
+        for (label, token) in [
+            ("zero-width space", "docu\u{200B}mentation"),
+            ("rtl override", "docu\u{202E}mentation"),
+        ] {
+            let evidence = analyze_page(&[BASE, token]);
+            assert_eq!(
+                evidence.mean_word_length, None,
+                "{label}: arbitrary format scalar must stay rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn script_and_line_wrap_edge_punctuation_do_not_change_the_measurement() {
+        // Devanagari danda / double-danda.
+        let hindi_plain =
+            analyze_page(&["शिक्षा", "प्रशिक्षण", "कार्यक्रम", "प्रशासन", "संस्थान", "अध्ययन"]);
+        let hindi_punct = analyze_page(&[
+            "शिक्षा।",
+            "प्रशिक्षण॥",
+            "कार्यक्रम",
+            "प्रशासन।",
+            "संस्थान",
+            "अध्ययन॥",
+        ]);
+        assert_eq!(hindi_punct.mean_word_length, hindi_plain.mean_word_length);
+        assert!(hindi_plain.mean_word_length.is_some());
+
+        // Arabic comma, semicolon, and question mark.
+        let arabic_plain = analyze_page(&[
+            "التوثيق",
+            "التحليل",
+            "البرنامج",
+            "التقرير",
+            "المشروع",
+            "النظام",
+        ]);
+        let arabic_punct = analyze_page(&[
+            "التوثيق،",
+            "التحليل؛",
+            "البرنامج؟",
+            "التقرير،",
+            "المشروع؛",
+            "النظام؟",
+        ]);
+        assert_eq!(arabic_punct.mean_word_length, arabic_plain.mean_word_length);
+        assert!(arabic_plain.mean_word_length.is_some());
+
+        // Greek ano teleia, inverted Spanish punctuation, ellipsis, and edge
+        // hyphens/dashes (line-wrap hyphens trim at edges, while interior
+        // hyphens stay rejected).
+        let latin_plain = analyze_page(&[
+            "engineer",
+            "ing",
+            "quarterly",
+            "report",
+            "analysis",
+            "summary",
+        ]);
+        let latin_punct = analyze_page(&[
+            "engineer-",
+            "ing…",
+            "¡quarterly!",
+            "¿report?",
+            "—analysis—",
+            "summary\u{0387}",
+        ]);
+        assert_eq!(latin_punct.mean_word_length, latin_plain.mean_word_length);
+
+        // Interior-hyphen negative control: kebab-case identifiers stay excluded.
+        let with_kebab = analyze_page(&["internationalization", "kebab-case-identifier"]);
+        assert_eq!(with_kebab.mean_word_length, None);
     }
 
     #[test]
@@ -2288,17 +2549,244 @@ mod tests {
 
     #[test]
     fn a_tight_gutter_still_reads_as_two_columns() {
-        // An 18 pt gutter: wide enough to separate and beyond the 12 pt
-        // run-merge limit, so the two columns never fuse into one segment.
+        // 18 pt, 13.6 pt (InDesign/sub-14 pt), and 10 pt (LaTeX default)
+        // gutters all clear the 9 pt corridor floor without being fused by
+        // intra-row merging.
+        for gutter_width in [18.0f32, 13.6, 10.0] {
+            let mut spans = Vec::new();
+            for row in 0..6 {
+                let y = 700.0 - 12.0 * row as f32;
+                spans.push(run(BODY_LINE, 50.0, y, 200.0));
+                spans.push(run(BODY_LINE, 250.0 + gutter_width, y, 200.0));
+            }
+            let analysis = analyze_page_spans(&LETTER, &spans)
+                .unwrap_or_else(|| panic!("expected two columns at {gutter_width} pt gutter"));
+            assert_eq!(analysis.columns.column_count, 2, "gutter {gutter_width} pt");
+            assert_eq!(
+                analysis.columns.gutter,
+                Some((250.0, 250.0 + gutter_width)),
+                "gutter {gutter_width} pt"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sub_floor_gutter_declines_instead_of_claiming_one_column() {
+        // A 7.5 pt gutter between two full body columns is narrower than the
+        // 9 pt corridor floor and wider than the 6.5 pt intra-row merge cap at
+        // 10 pt font size: it must decline (`None`) so callers fall back to raw
+        // rather than interleaving two columns as a verified single column.
         let mut spans = Vec::new();
         for row in 0..6 {
             let y = 700.0 - 12.0 * row as f32;
             spans.push(run(BODY_LINE, 50.0, y, 200.0));
-            spans.push(run(BODY_LINE, 268.0, y, 200.0));
+            spans.push(run(BODY_LINE, 257.5, y, 200.0));
         }
-        let analysis = analyze_page_spans(&LETTER, &spans).expect("a tight two-column page");
-        assert_eq!(analysis.columns.column_count, 2);
-        assert_eq!(analysis.columns.gutter, Some((250.0, 268.0)));
+        assert_eq!(analyze_page_spans(&LETTER, &spans), None);
+        assert_eq!(render_visual_page_text(&LETTER, &spans), None);
+
+        // A sub-floor central gap beside a confirmed right-aligned rail is
+        // still rescued as a single column by `single_column_guard`.
+        let mut rail_spans = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            rail_spans.push(run(BODY_LINE, 50.0, y, 200.0));
+            rail_spans.push(run("12", 257.5, y, 25.0));
+        }
+        let rail = analyze_page_spans(&LETTER, &rail_spans).expect("narrow rail still rescues");
+        assert_eq!(rail.columns.column_count, 1);
+        assert_eq!(rail.columns.left_line_count, 6);
+
+        // One wide corridor plus one narrow central-band corridor is ambiguous
+        // and declines fail-closed.
+        let mut mixed_corridors = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            mixed_corridors.push(run(BODY_LINE, 50.0, y, 150.0));
+            mixed_corridors.push(run(BODY_LINE, 207.5, y, 150.0));
+            mixed_corridors.push(run(BODY_LINE, 380.0, y, 150.0));
+        }
+        assert_eq!(analyze_page_spans(&LETTER, &mixed_corridors), None);
+
+        // An off-band gap (left hanging-indent margin below 20% of content
+        // width, centre = 58 < 122.4) is ignored and stays a single column.
+        let mut hanging = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            hanging.push(run("•", 50.0, y, 5.0));
+            hanging.push(run(BODY_LINE, 63.0, y, 200.0));
+        }
+        let hanging_analysis =
+            analyze_page_spans(&LETTER, &hanging).expect("off-band hanging indent is one column");
+        assert_eq!(hanging_analysis.columns.column_count, 1);
+        assert_eq!(hanging_analysis.columns.left_line_count, 6);
+    }
+
+    #[test]
+    fn banner_bearing_single_column_reports_identical_line_count_on_empty_and_guard_paths() {
+        // Multi-span banner (2 runs 5 pt apart -> 1 crossing row) + 6 body rows
+        // clears the 8-span floor on both paths and reports 7 rows on both.
+        let mut no_corridor = vec![
+            run("page heading across the", 50.0, 720.0, 220.0),
+            run("whole text block", 275.0, 720.0, 175.0),
+        ];
+        for row in 0..6 {
+            no_corridor.push(run(BODY_LINE, 50.0, 700.0 - 12.0 * row as f32, 300.0));
+        }
+        let empty_path =
+            analyze_page_spans(&LETTER, &no_corridor).expect("banner + body is one column");
+        assert_eq!(empty_path.columns.column_count, 1);
+        assert_eq!(empty_path.columns.left_line_count, 7);
+
+        // Same banner + 6 body rows with a right-aligned rail (guard path) -> 7 body rows.
+        let mut with_rail = no_corridor;
+        for row in 0..6 {
+            with_rail.push(run("12", 560.0, 700.0 - 12.0 * row as f32, 25.0));
+        }
+        let guard_path =
+            analyze_page_spans(&LETTER, &with_rail).expect("banner + rail is one column");
+        assert_eq!(guard_path.columns.column_count, 1);
+        assert_eq!(
+            guard_path.columns.left_line_count, empty_path.columns.left_line_count,
+            "banner-bearing single-column pages must report the same left_line_count on both paths"
+        );
+    }
+
+    #[test]
+    fn every_two_column_validation_gate_rejects_a_targeted_fixture() {
+        // Control: symmetric 6-row two-column page passes all gates.
+        let control = analyze_page_spans(&LETTER, &two_column_body(6))
+            .expect("baseline two-column page must accept");
+        assert_eq!(control.columns.column_count, 2);
+
+        // 1. MIN_SIDE_ROWS (< 3 rows on one side; right is body-sized so rail guard declines).
+        let mut few_rows = Vec::new();
+        for row in 0..6 {
+            few_rows.push(run(BODY_LINE, 50.0, 700.0 - 12.0 * row as f32, 200.0));
+        }
+        for row in 0..2 {
+            few_rows.push(run(BODY_LINE, 320.0, 700.0 - 12.0 * row as f32, 200.0));
+        }
+
+        // 2. MIN_SIDE_ALPHA_CHARS (< 80 alpha chars on each side, 3 rows of 26 = 78 < 80;
+        //    add 3 short crossing rows? No, 6 total rows needed for MIN_VISUAL_ROWS:
+        //    use 3 rows on left (78 alpha) staggered slightly or 3 banners with crossing_ratio?
+        //    Better: left has 6 rows (156 alpha) and right has 3 rows of 26 alpha = 78 < 80,
+        //    aligned at top/mid/bottom so overlap = 1.0, balance = 0.50 >= 0.25, median = 26 >= 20,
+        //    width = 200 >= 60, and right alpha share = 78/234 = 0.33 so rail guard declines).
+        let mut low_side_alpha = Vec::new();
+        for row in 0..6 {
+            low_side_alpha.push(run(BODY_LINE, 50.0, 700.0 - 12.0 * row as f32, 200.0));
+        }
+        for row in [0usize, 2, 5] {
+            low_side_alpha.push(run(BODY_LINE, 320.0, 700.0 - 12.0 * row as f32, 200.0));
+        }
+
+        // 3. MIN_SIDE_MEDIAN_ALPHA_CHARS (6 rows of 18 alpha chars = 108 >= 80, width 200 >= 60,
+        //    symmetric so all balances = 1.0 and rail guard declines, only median 18 < 20 fails).
+        let short_line = "quarterly engineer"; // 17 alpha chars, 17 < 20, 6 * 17 = 102 >= 80
+        let mut low_median_alpha = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            low_median_alpha.push(run(short_line, 50.0, y, 200.0));
+            low_median_alpha.push(run(short_line, 320.0, y, 200.0));
+        }
+
+        // 4. MIN_SIDE_MEDIAN_WIDTH_PT (6 rows of BODY_LINE at 55 pt width < 60 pt on both sides;
+        //    all counts/balances/overlap clear, only median width fails).
+        let mut narrow_width = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            narrow_width.push(run(BODY_LINE, 50.0, y, 55.0));
+            narrow_width.push(run(BODY_LINE, 320.0, y, 55.0));
+        }
+
+        // 5. MIN_LINE_BALANCE (13 left rows vs 3 right rows -> 3/13 = 0.231 < 0.25;
+        //    right rows carry 30 alpha chars each = 90 >= 80, overlap = 1.0, char balance = 90/338 = 0.266 >= 0.20,
+        //    width balance = 1.0, prose share = 338/428 = 0.79 < 0.80 so rail guard declines).
+        let mut line_imbalance = Vec::new();
+        for row in 0..13 {
+            line_imbalance.push(run(BODY_LINE, 50.0, 700.0 - 12.0 * row as f32, 200.0));
+        }
+        let dense_line = "quarterly engineering report data"; // 30 alpha chars
+        for row in [0usize, 6, 12] {
+            line_imbalance.push(run(dense_line, 320.0, 700.0 - 12.0 * row as f32, 200.0));
+        }
+
+        // 6. MIN_CHAR_BALANCE (left 6 rows * 110 alpha = 660, right 6 rows * 20 alpha = 120;
+        //    120/660 = 0.182 < 0.20; all other floors pass; right has 20 chars >= MAX_RAIL_CHARS_PER_ROW
+        //    so rail guard declines).
+        let long_left = "quarterly engineering report covering architecture documentation analysis verification benchmarks summary reviews"; // 104 alpha
+        let min_right = "engineeringanalysisx"; // 20 alpha, 20 chars
+        let mut char_imbalance = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            char_imbalance.push(run(long_left, 50.0, y, 200.0));
+            char_imbalance.push(run(min_right, 320.0, y, 200.0));
+        }
+
+        // 7. MIN_WIDTH_BALANCE (left width 250 pt vs right width 60 pt -> 60/250 = 0.24 < 0.25;
+        //    both sides clear 60 pt floor and carry BODY_LINE so alpha/line/overlap are 1.0).
+        let mut width_imbalance = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            width_imbalance.push(run(BODY_LINE, 50.0, y, 250.0));
+            width_imbalance.push(run(BODY_LINE, 360.0, y, 60.0));
+        }
+
+        // 8. MIN_VERTICAL_OVERLAP (left at y=700..640, right at y=630..570 -> overlap = 0.0 <= 0.50).
+        let mut low_overlap = Vec::new();
+        for row in 0..6 {
+            low_overlap.push(run(BODY_LINE, 50.0, 700.0 - 12.0 * row as f32, 200.0));
+            low_overlap.push(run(BODY_LINE, 320.0, 620.0 - 12.0 * row as f32, 200.0));
+        }
+
+        // 9. MAX_CROSSING_RATIO (6 two-column rows = 312 alpha + 4 banner rows * 32 alpha = 128 alpha;
+        //    crossing_ratio = 128/440 = 0.291 > 0.25).
+        let mut heavy_crossing = two_column_body(6);
+        for banner in 0..4 {
+            heavy_crossing.push(run(
+                "annual quarterly engineering program review",
+                50.0,
+                760.0 - 12.0 * banner as f32,
+                400.0,
+            ));
+        }
+
+        // 10. crossing_rows_mix_body (crossing row carrying >= 20 alpha narrow segments on BOTH
+        //     sides of the gutter centre = 285.0, while crossing_ratio = 78/390 = 0.20 <= 0.25).
+        let mut mixed_crossing = two_column_body(6);
+        mixed_crossing.push(run(BODY_LINE, 10.0, 720.0, 100.0));
+        mixed_crossing.push(run(BODY_LINE, 120.0, 720.0, 370.0));
+        // Control: with only one side's narrow run beside the banner, the page accepts.
+        assert_eq!(
+            analyze_page_spans(&LETTER, &mixed_crossing)
+                .expect("one-sided narrow run beside a banner does not mix both body sides")
+                .columns
+                .column_count,
+            2
+        );
+        mixed_crossing.push(run(BODY_LINE, 500.0, 720.0, 100.0));
+
+        let cases: [(&str, Vec<SpanInput<'static>>); 10] = [
+            ("MIN_SIDE_ROWS", few_rows),
+            ("MIN_SIDE_ALPHA_CHARS", low_side_alpha),
+            ("MIN_SIDE_MEDIAN_ALPHA_CHARS", low_median_alpha),
+            ("MIN_SIDE_MEDIAN_WIDTH_PT", narrow_width),
+            ("MIN_LINE_BALANCE", line_imbalance),
+            ("MIN_CHAR_BALANCE", char_imbalance),
+            ("MIN_WIDTH_BALANCE", width_imbalance),
+            ("MIN_VERTICAL_OVERLAP", low_overlap),
+            ("MAX_CROSSING_RATIO", heavy_crossing),
+            ("crossing_rows_mix_body", mixed_crossing),
+        ];
+        for (gate, spans) in cases {
+            assert_eq!(
+                analyze_page_spans(&LETTER, &spans),
+                None,
+                "gate {gate} must reject its targeted fixture"
+            );
+        }
     }
 
     #[test]

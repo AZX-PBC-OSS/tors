@@ -10782,14 +10782,15 @@ untagged documents, `/Link` annotations rendered as `[text](uri)`.
 
 **`layout=`** orders each page's plain text and never touches `markdown`
 (byte-identical across modes). `"raw"` (the default) is pdf_oxide's own
-assembly, byte-identical to every call made without the option. `"visual"`
-reads the page's detected text flows one at a time: the columns, crossing
-bands, and vertical gaps the page's geometry shows become block breaks, so a
-tight gutter or a title split across runs cannot interleave two columns, and
-a right-aligned value stays on the line of the entry it belongs to. A page
-whose layout cannot be determined (rotated, vertical-writing, degenerate,
-below the evidence floor, or blank/scanned) falls back to `"raw"` byte for
-byte, and no `/Link` action or URI is ever read into the text. A non-`str` is
+assembly, byte-identical to every call made without the option. `"visual"` reads the page's detected text flows one at a time: the columns,
+crossing bands, and vertical gaps the page's geometry shows become block breaks,
+so verified two-column gutters (down to the 9 pt corridor floor) and titles
+split across runs read cleanly without interleaving, and a right-aligned value
+stays on the line of the entry it belongs to. A page whose layout cannot be
+determined (rotated, vertical-writing, degenerate, below the evidence floor,
+sub-floor or ambiguous gutters, or blank/scanned) declines (`columns is None`)
+and falls back to `"raw"` byte for byte rather than interleaving two columns,
+and no `/Link` action or URI is ever read into the text. A non-`str` is
 a `TypeError` and a string outside `("raw", "visual")` — `"paragraphs"`
 included, which a later release adds — a `ValueError`, both naming `layout`,
 raised under the GIL before any file is read or decrypted.
@@ -11372,7 +11373,10 @@ regions), `"mixed"`, or `"empty"`.
 page is neither extractable nor an image to recover (not an error, not OCR work),
 so `pages_needing_ocr` deliberately excludes it while including `"scanned"`,
 `"image_text"`, and `"mixed"` pages. `has_text` is true when at least one
-page is `text`/`image_text`/`mixed` (extraction will yield something); `image_only` is
+page is `text`/`image_text`/`mixed` (under the default policy, extraction will
+yield something; with `treat_invisible_text_as_scanned=True`, an invisible OCR
+sidecar reclassified as `scanned` yields `has_text=False` even though
+`pdf_extract` still returns that sidecar text); `image_only` is
 true when every page is `scanned` and there is at least one page (route the whole
 document to an OCR stage).
 
@@ -11491,13 +11495,18 @@ def page_layout(
 
 The layout probe: per unit of the resolved format's geometry lane, the
 unit's geometry plus — PDF pages only — the page's text spans, text lines
-(words nested), and image boxes, all in the page's declared render space
+(words nested), image boxes, and — where the detector can verify the page's
+structure — structural column evidence (`columns`) and visual reading order
+(`visual_order`, a full permutation of `0..len(spans)`), all in the page's
+declared render space
 (**points, bottom-left origin, y-up; /Rotate applied; one transform owned by
 the library**, the same frame `page_geometry` declares; boxes are unclipped,
 the page box is the consumer's clip; coordinates are single-precision f32 —
-expect ~1e-4 pt quantization). One open per call. Office rows serve
-their declared geometry with empty layout lists (no office engine exposes
-text/image boxes); the no-geometry formats answer one `geometry=None` entry.
+expect ~1e-4 pt quantization). Both `columns` and `visual_order` are `None`
+on declined/indeterminate PDF pages and on every non-PDF row. One open per
+call. Office rows serve their declared geometry with empty layout lists (no
+office engine exposes text/image boxes); the no-geometry formats answer one
+`geometry=None` entry.
 
 The three honesty laws a highlight/evidence consumer must read first (full
 statements in [documents.md](documents.md#page-geometry-and-layout)):

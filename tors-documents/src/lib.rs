@@ -111,7 +111,11 @@ pyo3::create_exception!(
 ///   pages are deliberately not listed: a blank page is not an image to
 ///   recover).
 /// - `.has_text`: at least one page carries a text layer (`"text"`,
-///   `"image_text"`, or `"mixed"`); extraction will yield something.
+///   `"image_text"`, or `"mixed"`); under the default policy extraction will
+///   yield something, whereas with `treat_invisible_text_as_scanned=True` a
+///   page whose only text is an invisible OCR sidecar over a scan is
+///   reclassified as `"scanned"` so `has_text` can be `False` even though
+///   extraction would still return that sidecar text.
 /// - `.image_only`: every page is `"scanned"`; nothing local can read
 ///   this document, route it to an OCR stage.
 /// - `.pages`: per-page [`PageClassification`] entries in 0-based page
@@ -542,9 +546,12 @@ impl PdfClassification {
         self.pages_needing_ocr.clone()
     }
 
-    /// At least one page carries a text layer: extraction will yield
-    /// something. `False` for a zero-page, all-blank, or fully-scanned
-    /// document.
+    /// At least one page carries a usable text layer (under the default
+    /// policy, extraction will yield something; with
+    /// `treat_invisible_text_as_scanned=True`, an invisible OCR sidecar
+    /// reclassified as `"scanned"` yields `False` even though extraction still
+    /// returns that sidecar text). `False` for a zero-page, all-blank, or
+    /// fully-scanned document.
     #[getter]
     fn has_text(&self) -> bool {
         self.pages.iter().any(|page| page.kind.has_text())
@@ -630,10 +637,12 @@ impl PdfClassification {
 /// touches `markdown` (byte-identical across modes). `"raw"` (the default)
 /// is pdf_oxide's own assembly, byte-identical to every pre-existing call.
 /// `"visual"` reads the page's detected text flows one at a time — column,
-/// crossing-band, and paragraph-gap boundaries become block breaks — so a
-/// tight gutter or a title split across runs cannot interleave two columns;
-/// a page whose layout cannot be determined falls back to `"raw"` byte for
-/// byte, and no `/Link` action or URI is ever read into the text. A
+/// crossing-band, and paragraph-gap boundaries become block breaks — so
+/// verified two-column gutters (down to the 9 pt corridor floor) and titles
+/// split across runs read cleanly without interleaving; a page whose layout
+/// cannot be determined (including sub-floor or ambiguous gutters) declines
+/// and falls back to `"raw"` byte for byte, and no `/Link` action or URI is
+/// ever read into the text. A
 /// non-`str` value is a `TypeError` and a string outside the vocabulary a
 /// `ValueError`, both naming `layout`, raised under the GIL before any file
 /// is read or decrypted.

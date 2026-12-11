@@ -243,8 +243,11 @@ class PdfClassification:
         deliberately not listed because they are ``PageKind.EMPTY``)."""
     @property
     def has_text(self) -> bool:
-        """At least one page carries a text layer: extraction will yield
-        something."""
+        """At least one page carries a usable text layer (under the default
+        policy, extraction will yield something; with
+        ``treat_invisible_text_as_scanned=True``, an invisible OCR sidecar
+        reclassified as ``PageKind.SCANNED`` yields ``False`` even though
+        ``pdf_extract`` still returns that sidecar text)."""
     @property
     def image_only(self) -> bool:
         """Every page is ``PageKind.SCANNED``: nothing local can read this
@@ -364,7 +367,7 @@ class PageLayout:
     def visual_order(self) -> list[int] | None:
         """A full permutation of ``0..len(spans)`` in visual reading order,
         ``None`` exactly when ``columns`` is ``None``:
-        ``pdf_page_text(layout="visual")`` reads ``spans[i]`` in this order.
+        ``pdf_page_text(layout="visual")`` renders ``spans[i]`` in this order.
         Every index appears exactly once."""
 
 class TextSpan:
@@ -1319,10 +1322,14 @@ def page_layout(
 ) -> list[PageLayout]:
     """The layout probe: per unit of the resolved format's geometry lane,
     the unit's geometry plus — PDF pages only — the page's text spans,
-    text lines (words nested), and image boxes, all in the page's
-    declared render space (points, bottom-left origin, y-up; /Rotate
-    applied; one transform owned by the library, the same frame
-    ``page_geometry`` declares). A non-zero ``rotation_degrees`` means
+    text lines (words nested), image boxes, and (where the detector can
+    verify the page's structure) structural column evidence (``columns``)
+    and visual reading order (``visual_order``, a full permutation of
+    ``0..len(spans)``), all in the page's declared render space (points,
+    bottom-left origin, y-up; /Rotate applied; one transform owned by the
+    library, the same frame ``page_geometry`` declares). Both ``columns``
+    and ``visual_order`` are ``None`` on declined/indeterminate PDF pages
+    and on every non-PDF row. A non-zero ``rotation_degrees`` means
     the box is the engine's flattened approximation and MUST NOT be used
     as a highlight box (transposed or mis-anchored at every non-zero
     content rotation, on any page). Image boxes are never
