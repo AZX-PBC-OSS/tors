@@ -176,6 +176,14 @@ use pdf_oxide::extractors::{PageLabelExtractor, PageLabelRange, PageLabelStyle};
 use pdf_oxide::object::Object;
 use pdf_oxide::{AnnotationSubtype, LinkAction};
 
+// Public: the classification options live in the engine-decoupled
+// [`pdf_page_analysis_impl`] core (plain ratios and word strings only), and
+// this module is their one public path.
+pub use crate::pdf_page_analysis_impl::{ClassifyOptions, InvisibleTextPolicy};
+use crate::pdf_page_analysis_impl::{
+    TextQualityEvidence, UpstreamWordSignals, invisible_text_masks_scanned_page,
+};
+
 /// One `pdf_extract` result: the per-page plain text and the whole-document
 /// markdown, as the binding marshals them.
 pub struct PdfExtract {
@@ -353,6 +361,10 @@ impl ClassifyReason {
 /// `extract_images_filtered` can still yield [`PageKind::Empty`] with
 /// `image_area_ratio == 0.0` instead of returning an error.
 ///
+/// The four word-shape fields come from one `extract_words` pass per page on
+/// top of the signal pass, and degrade to `None` together if that pass fails:
+/// they are additive evidence, never a reason to fail a classification.
+///
 /// Synced mirrors (keep fields in lockstep on any additive change):
 /// `tors-documents/python/tors_documents/__init__.pyi`,
 /// `python/tors/documents/__init__.pyi`, `docs/api.md`, and
@@ -384,6 +396,32 @@ pub struct PageClassification {
     pub garbled_ratio: f32,
     /// Count of painted vector paths on the page.
     pub vector_path_count: usize,
+    /// Ratio `[0.0, 1.0]` of words of two scalars or fewer to the page's word
+    /// count: the broken-CMap signature, where every glyph arrives as its own
+    /// "word". `None` below 8 words, and on any page where fewer than 90% of
+    /// the alphabetic scalars belong to a script with space-delimited words
+    /// (Latin, Cyrillic, Greek, Arabic, Hebrew, Devanagari) — CJK, Thai, Lao,
+    /// Khmer, Myanmar, Tibetan, unknown scripts — where the ratio measures
+    /// tokenisation rather than extraction quality.
+    pub fragmented_word_ratio: Option<f32>,
+    /// Ratio `[0.0, 1.0]` of adjacent equal word pairs to the page's word
+    /// count: the 2-column born-digital scramble signature. `None` below 8
+    /// words. Script-agnostic: repeated tokens are evidence whatever the
+    /// script.
+    pub consecutive_repeat_ratio: Option<f32>,
+    /// Mean length in alphabetic scalars of the page's plain words (edge
+    /// punctuation trimmed; digit-bearing, identifier, path, URL, email, and
+    /// hex-digest tokens excluded; combining diacritics carry no length, so
+    /// NFC and NFD measure alike). `None` below 24 alphabetic scalars, and
+    /// under the same supported-script share as
+    /// [`Self::fragmented_word_ratio`].
+    pub mean_word_length: Option<f32>,
+    /// Ratio `[0.0, 1.0]` of the page's alphabetic scalars that sit in plain
+    /// words of 20 scalars or more: the run-together (missing-word-space)
+    /// signature. Character-weighted, so one 39-scalar compound among short
+    /// words reads far higher than its one-of-many-tokens share. `None` under
+    /// the same conditions as [`Self::mean_word_length`].
+    pub run_together_ratio: Option<f32>,
 }
 
 /// One `pdf_classify` result: the page tree's text-vs-image preflight.
@@ -2076,7 +2114,31 @@ fn contextualize_classify_page_error(page: usize, err: PdfError) -> PdfError {
 /// [`PageKind::Empty`] with `image_area_ratio == 0.0`, omitting it from
 /// `pages_needing_ocr`. Runs under [`with_depth_headroom`], like every entry
 /// point.
+///
+/// Equivalent to [`classify_with_options`] with the SemVer-preserving default
+/// [`InvisibleTextPolicy::UseExisting`].
 pub fn classify(bytes: Vec<u8>, password: Option<&str>) -> Result<Classification, PdfError> {
+    classify_with_options(
+        bytes,
+        password,
+        ClassifyOptions::new(InvisibleTextPolicy::UseExisting),
+    )
+}
+
+/// [`classify`] with per-page policy options.
+///
+/// The options only ever reinterpret the engine's verdict for the page: with
+/// [`InvisibleTextPolicy::Reocr`] a `TextLayer` page with an image covering at
+/// least half the page whose text is at least half invisible (`3 Tr`) is
+/// reported as the scan it is (`Scanned`, `TextLayerBelowThreshold`) before
+/// `page_kinds` and `pages_needing_ocr` are derived, so the routing answer
+/// stays coherent.
+/// Every error path and every signal field is exactly [`classify`]'s.
+pub fn classify_with_options(
+    bytes: Vec<u8>,
+    password: Option<&str>,
+    options: ClassifyOptions,
+) -> Result<Classification, PdfError> {
     let password = password.map(str::to_string);
     with_depth_headroom(
         move || {
@@ -2088,12 +2150,30 @@ pub fn classify(bytes: Vec<u8>, password: Option<&str>) -> Result<Classification
                 let raw = doc
                     .classify_page(page)
                     .map_err(|err| contextualize_classify_page_error(page, err))?;
-                let kind = PageKind::try_from_engine(raw.kind)
+                let mut kind = PageKind::try_from_engine(raw.kind)
                     .map_err(|err| contextualize_classify_page_error(page, err))?;
-                let reason = ClassifyReason::from_engine(raw.reason);
+                let mut reason = ClassifyReason::from_engine(raw.reason);
+                if options.invisible_text_policy == InvisibleTextPolicy::Reocr
+                    && invisible_text_masks_scanned_page(
+                        kind == PageKind::TextLayer,
+                        raw.signals.image_area_ratio,
+                        raw.signals.invisible_text_ratio,
+                    )
+                {
+                    kind = PageKind::Scanned;
+                    reason = ClassifyReason::TextLayerBelowThreshold;
+                }
                 if kind.needs_ocr() {
                     pages_needing_ocr.push(page);
                 }
+                let evidence = word_quality_evidence(
+                    &doc,
+                    page,
+                    UpstreamWordSignals {
+                        fragmented_word_ratio: raw.signals.fragmented_word_ratio,
+                        consecutive_repeat_ratio: raw.signals.consecutive_repeat_ratio,
+                    },
+                );
                 pages.push(PageClassification {
                     page_index: page,
                     kind,
@@ -2104,6 +2184,10 @@ pub fn classify(bytes: Vec<u8>, password: Option<&str>) -> Result<Classification
                     invisible_text_ratio: raw.signals.invisible_text_ratio,
                     garbled_ratio: raw.signals.garbled_ratio,
                     vector_path_count: raw.signals.vector_path_count,
+                    fragmented_word_ratio: evidence.fragmented_word_ratio,
+                    consecutive_repeat_ratio: evidence.consecutive_repeat_ratio,
+                    mean_word_length: evidence.mean_word_length,
+                    run_together_ratio: evidence.run_together_ratio,
                 });
             }
             // Derive `page_kinds` once from `pages` so the two fields share a
@@ -2118,6 +2202,22 @@ pub fn classify(bytes: Vec<u8>, password: Option<&str>) -> Result<Classification
         },
         pdf_error_identity,
     )
+}
+
+/// The page's word-shape evidence, best-effort: the word clustering pass
+/// is additive evidence over a classification that has already succeeded, so a
+/// failure here degrades only these four fields to `None` and never changes an
+/// error path of [`classify`].
+fn word_quality_evidence(
+    doc: &PdfDocument,
+    page: usize,
+    upstream: UpstreamWordSignals,
+) -> TextQualityEvidence {
+    let Ok(words) = doc.extract_words(page) else {
+        return TextQualityEvidence::default();
+    };
+    let word_texts: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
+    TextQualityEvidence::analyze(&word_texts, upstream)
 }
 
 /// One decoded `/P` permission flag set ([`security`]): the engine's
@@ -13029,5 +13129,344 @@ mod tests {
         let refs: Vec<&[u8]> = objs.iter().map(Vec::as_slice).collect();
         let deep_pdf = objects_pdf(&refs);
         assert!(page_count(deep_pdf, None).is_err());
+    }
+
+    /// A float signal the engine computed: compared with a tolerance so the
+    /// assertion states the derived value, not a bit pattern.
+    fn assert_ratio(actual: Option<f32>, expected: f32, label: &str) {
+        let actual = actual.unwrap_or_else(|| panic!("{label}: expected {expected}, got None"));
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "{label}: expected {expected}, got {actual}"
+        );
+    }
+
+    /// Every signal and evidence field except the verdict itself: what the
+    /// invisible-text policy must leave untouched.
+    fn assert_signals_unchanged(left: &PageClassification, right: &PageClassification) {
+        assert_eq!(left.page_index, right.page_index);
+        assert_eq!(left.text_char_count, right.text_char_count);
+        assert_eq!(left.text_area_ratio, right.text_area_ratio);
+        assert_eq!(left.image_area_ratio, right.image_area_ratio);
+        assert_eq!(left.invisible_text_ratio, right.invisible_text_ratio);
+        assert_eq!(left.garbled_ratio, right.garbled_ratio);
+        assert_eq!(left.vector_path_count, right.vector_path_count);
+        assert_eq!(left.fragmented_word_ratio, right.fragmented_word_ratio);
+        assert_eq!(
+            left.consecutive_repeat_ratio,
+            right.consecutive_repeat_ratio
+        );
+        assert_eq!(left.mean_word_length, right.mean_word_length);
+        assert_eq!(left.run_together_ratio, right.run_together_ratio);
+    }
+
+    /// A well-extracted born-digital page: the four evidence fields describe
+    /// the page's words and nothing else.
+    #[test]
+    fn classify_reports_word_shape_evidence_for_a_born_digital_page() {
+        let body = "quarterly engineering report classification documentation review \
+                    analysis summary of the born digital page body text";
+        let classification = classify(pages_pdf(&[SamplePage::Text(body)]), None).unwrap();
+        let page = &classification.pages[0];
+        assert_eq!(page.kind, PageKind::TextLayer);
+        assert_eq!(page.garbled_ratio, 0.0);
+        // One two-scalar word ("of") out of fifteen.
+        assert_ratio(page.fragmented_word_ratio, 1.0 / 15.0, "fragmented");
+        assert_ratio(page.consecutive_repeat_ratio, 0.0, "repeated");
+        // 102 alphabetic scalars over fifteen words.
+        assert_ratio(page.mean_word_length, 102.0 / 15.0, "mean word length");
+        assert_ratio(page.run_together_ratio, 0.0, "run together");
+    }
+
+    #[test]
+    fn classify_reports_fragmented_and_repeated_word_evidence() {
+        // A clean body plus a run of one-glyph words: the broken-CMap shape.
+        let fragmented_body = "quarterly engineering report classification documentation \
+                               review analysis summary of the born digital page body text \
+                               a b c d e f g h i j k l";
+        let classification =
+            classify(pages_pdf(&[SamplePage::Text(fragmented_body)]), None).unwrap();
+        let page = &classification.pages[0];
+        assert_eq!(page.kind, PageKind::TextLayer);
+        // Twenty-seven words, thirteen of them two scalars or fewer.
+        assert_ratio(page.fragmented_word_ratio, 13.0 / 27.0, "fragmented");
+
+        // The same word over and over: the 2-column scramble shape.
+        let repeated_body = "report report report report report report report report";
+        let classification = classify(pages_pdf(&[SamplePage::Text(repeated_body)]), None).unwrap();
+        let page = &classification.pages[0];
+        // Seven of the eight adjacent word pairs repeat.
+        assert_ratio(page.consecutive_repeat_ratio, 7.0 / 8.0, "repeated");
+        assert_ratio(page.fragmented_word_ratio, 0.0, "fragmented");
+    }
+
+    #[test]
+    fn classify_keeps_kind_and_garbled_ratio_for_run_together_text() {
+        // Two German compounds among short words: run-together evidence, with
+        // the engine's own garbled verdict and page kind untouched.
+        let body = "Rechtsschutzversicherungsgesellschaften \
+                    Donaudampfschifffahrtsgesellschaft the and for with from this";
+        let classification = classify(pages_pdf(&[SamplePage::Text(body)]), None).unwrap();
+        let page = &classification.pages[0];
+        assert_eq!(page.kind, PageKind::TextLayer);
+        assert_eq!(page.garbled_ratio, 0.0);
+        assert_ratio(page.mean_word_length, 11.75, "mean word length");
+        assert_ratio(page.run_together_ratio, 73.0 / 94.0, "run together");
+    }
+
+    #[test]
+    fn classify_keeps_kind_and_garbled_ratio_for_pua_bullets() {
+        // A 159-scalar body with two `U+F0B7` bullets: roughly one percent of
+        // the page's glyphs are private-use bullet characters, the shape real
+        // Word/OCR-sidecar documents carry.
+        let body = "The quarterly engineering report covers the classification of \
+                    documentation review analysis and summary text for the whole \
+                    production corpus under review today";
+        let classification = classify(pua_bullet_pdf(body, 2), None).unwrap();
+        let page = &classification.pages[0];
+        assert_eq!(page.kind, PageKind::TextLayer);
+        assert!(
+            (0.005..0.02).contains(&page.garbled_ratio),
+            "two bullets over a {} scalar body stay a small garbled ratio: got {}",
+            page.text_char_count,
+            page.garbled_ratio
+        );
+        // A lone `U+F0B7` glyph is a one-scalar token to the engine, so the
+        // passed-through fragmented ratio counts it; the eligibility rules here
+        // do not, because a private-use glyph is not alphabetic.
+        let without_bullets = classify(pua_bullet_pdf(body, 0), None).unwrap();
+        let clean = &without_bullets.pages[0];
+        assert_eq!(clean.garbled_ratio, 0.0);
+        assert_eq!(page.mean_word_length, clean.mean_word_length);
+        assert_ratio(page.run_together_ratio, 0.0, "run together");
+    }
+
+    /// Five pages spanning the invisible-text policy's decision boundary.
+    fn invisible_text_policy_pdf() -> Vec<u8> {
+        let pixels = vec![0u8; 64 * 64];
+        let image = stream_object(
+            b"/Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceGray /BitsPerComponent 8",
+            &pixels,
+        );
+        // A born-digital page: no image to re-OCR.
+        let born_digital = stream_object(
+            b"",
+            b"BT /F1 12 Tf 50 700 Td (Quarterly engineering report with clean native text.) Tj ET",
+        );
+        // The qualifying shape: a full-page scan whose whole text layer is
+        // invisible `3 Tr` OCR sidecar text.
+        let invisible_sidecar = stream_object(
+            b"",
+            b"q 612 0 0 792 0 0 cm /Im0 Do Q\nBT /F1 12 Tf 3 Tr 50 700 Td (Searchable invisible OCR text layer over the scanned page) Tj ET",
+        );
+        // A full-page image under text that is mostly visible: the engine
+        // already routes it to OCR, and the policy must not change that
+        // verdict or its reason.
+        let visible_text_over_scan = stream_object(
+            b"",
+            b"q 612 0 0 792 0 0 cm /Im0 Do Q\nBT /F1 12 Tf 3 Tr 50 700 Td (sidecar) Tj ET\nBT /F1 12 Tf 0 Tr 50 650 Td (The visible native text line dominates this page because it carries the whole paragraph of body text a reader actually sees in the document) Tj ET",
+        );
+        // An image-only page: already a scan, with no text layer to discard.
+        let image_only = stream_object(b"", b"q 612 0 0 792 0 0 cm /Im0 Do Q");
+        // Invisible text beneath a small image, not a full-page scan.
+        let invisible_text_over_thumbnail = stream_object(
+            b"",
+            b"q 60 0 0 60 0 0 cm /Im0 Do Q\nBT /F1 12 Tf 3 Tr 50 700 Td (Searchable invisible OCR text layer over the scanned page) Tj ET",
+        );
+        text_and_image_pdf(
+            &[
+                &born_digital,
+                &invisible_sidecar,
+                &visible_text_over_scan,
+                &image_only,
+                &invisible_text_over_thumbnail,
+            ],
+            &image,
+        )
+    }
+
+    #[test]
+    fn classify_with_options_promotes_invisible_text_layers_over_scans() {
+        let bytes = invisible_text_policy_pdf();
+        let kept = classify_with_options(
+            bytes.clone(),
+            None,
+            ClassifyOptions::new(InvisibleTextPolicy::UseExisting),
+        )
+        .unwrap();
+        let reocr = classify_with_options(
+            bytes.clone(),
+            None,
+            ClassifyOptions::new(InvisibleTextPolicy::Reocr),
+        )
+        .unwrap();
+
+        // `UseExisting` is exactly the default `classify` answer.
+        let default = classify(bytes, None).unwrap();
+        assert_eq!(default.page_kinds, kept.page_kinds);
+        assert_eq!(default.pages_needing_ocr, kept.pages_needing_ocr);
+
+        assert_eq!(
+            kept.page_kinds,
+            vec![
+                PageKind::TextLayer,
+                PageKind::TextLayer,
+                PageKind::Scanned,
+                PageKind::Scanned,
+                PageKind::TextLayer,
+            ]
+        );
+        assert_eq!(kept.pages_needing_ocr, vec![2, 3]);
+
+        // Only the invisible sidecar over a full-page scan changes verdict.
+        assert_eq!(
+            reocr.page_kinds,
+            vec![
+                PageKind::TextLayer,
+                PageKind::Scanned,
+                PageKind::Scanned,
+                PageKind::Scanned,
+                PageKind::TextLayer,
+            ]
+        );
+        assert_eq!(
+            reocr.pages[1].reason,
+            ClassifyReason::TextLayerBelowThreshold
+        );
+        assert_eq!(reocr.pages_needing_ocr, vec![1, 2, 3]);
+        // The page nobody can extract from keeps the engine's own reason.
+        assert_eq!(reocr.pages[3].reason, ClassifyReason::NoTextLayerPresent);
+
+        // Every signal and every word-shape field is the same as before the
+        // policy rewrote the verdict: the policy reinterprets, it does not
+        // re-measure.
+        for (kept_page, reocr_page) in kept.pages.iter().zip(&reocr.pages) {
+            assert_signals_unchanged(kept_page, reocr_page);
+            let promoted = reocr_page.page_index == 1;
+            if !promoted {
+                assert_eq!(kept_page.kind, reocr_page.kind);
+                assert_eq!(kept_page.reason, reocr_page.reason);
+            }
+        }
+    }
+
+    #[test]
+    fn classify_with_options_keeps_fail_closed_errors_for_each_policy() {
+        let locked = encrypted_pdf("torque", "owner-pw");
+        let healthy_content = stream_object(b"", &content_stream("Page zero succeeds"));
+        let malformed = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /MediaBox [0 0 612 792] /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &healthy_content,
+            b"<< /Type /Page /Parent 2 0 R >>",
+        ]);
+        for policy in [InvisibleTextPolicy::UseExisting, InvisibleTextPolicy::Reocr] {
+            let options = ClassifyOptions::new(policy);
+            assert!(matches!(
+                classify_with_options(locked.clone(), None, options),
+                Err(PdfError::EncryptedPdf)
+            ));
+            let err = classify_with_options(malformed.clone(), None, options)
+                .err()
+                .expect("malformed page 1 must fail closed under either policy");
+            assert!(
+                err.to_string().contains("page 1"),
+                "{policy:?}: malformed page error must retain its page context: {err}"
+            );
+        }
+    }
+
+    /// The new evidence and options are additive: `classify` keeps its exact
+    /// signature and `PageClassification` keeps its nine original fields with
+    /// their types, still `Copy`.
+    #[test]
+    fn classify_signature_and_page_classification_shape_stay_compatible() {
+        const _CLASSIFY: fn(Vec<u8>, Option<&str>) -> Result<Classification, PdfError> = classify;
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<PageClassification>();
+
+        let classification = classify(
+            pages_pdf(&[SamplePage::Text("born digital text page")]),
+            None,
+        )
+        .unwrap();
+        let PageClassification {
+            page_index,
+            kind,
+            reason,
+            text_char_count,
+            text_area_ratio,
+            image_area_ratio,
+            invisible_text_ratio,
+            garbled_ratio,
+            vector_path_count,
+            ..
+        } = classification.pages[0];
+        let _: usize = page_index;
+        let _: PageKind = kind;
+        let _: ClassifyReason = reason;
+        let _: usize = text_char_count;
+        let _: f32 = text_area_ratio;
+        let _: f32 = image_area_ratio;
+        let _: f32 = invisible_text_ratio;
+        let _: f32 = garbled_ratio;
+        let _: usize = vector_path_count;
+        // And the pinned shape is the shape of a live value, not just a type.
+        assert_eq!(page_index, 0);
+    }
+
+    /// N pages sharing one font and one image resource; every page keeps the
+    /// font and image in scope so a page can use either.
+    fn text_and_image_pdf(contents: &[&[u8]], image: &[u8]) -> Vec<u8> {
+        let mut objs: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            Vec::new(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            image.to_vec(),
+        ];
+        let mut kids = Vec::with_capacity(contents.len());
+        for content in contents {
+            let page_id = objs.len() + 1;
+            let stream_id = page_id + 1;
+            kids.push(format!("{page_id} 0 R"));
+            objs.push(
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> /XObject << /Im0 4 0 R >> >> /MediaBox [0 0 612 792] /Contents {stream_id} 0 R >>"
+                )
+                .into_bytes(),
+            );
+            objs.push(content.to_vec());
+        }
+        objs[1] = format!(
+            "<< /Type /Pages /Kids [{}] /Count {} >>",
+            kids.join(" "),
+            contents.len()
+        )
+        .into_bytes();
+        let refs: Vec<&[u8]> = objs.iter().map(Vec::as_slice).collect();
+        objects_pdf(&refs)
+    }
+
+    /// One Helvetica body line plus `bullets` glyphs of `U+F0B7` drawn from a
+    /// Type0 `/Identity-H` font whose `/ToUnicode` CMap maps them: the only
+    /// way a private-use bullet reaches the extractor from a non-embedded
+    /// font.
+    fn pua_bullet_pdf(body: &str, bullets: usize) -> Vec<u8> {
+        let tounicode = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName /Test-Pua def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n1 beginbfchar\n<0001> <F0B7>\nendbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend";
+        let glyphs = "<0001>".repeat(bullets);
+        let content =
+            format!("BT /F1 12 Tf 50 700 Td ({body}) Tj ET\nBT /F2 12 Tf 50 680 Td {glyphs} Tj ET");
+        objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /MediaBox [0 0 612 792] /Contents 8 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            b"<< /Type /Font /Subtype /Type0 /BaseFont /TestPua /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>",
+            b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /TestPua /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 1000 >>",
+            &stream_object(b"", tounicode.as_bytes()),
+            &stream_object(b"", content.as_bytes()),
+        ])
     }
 }
