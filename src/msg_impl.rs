@@ -1085,12 +1085,20 @@ impl<'a> MessageReader<'a> {
     }
 
     /// Read one stream by name. `None` means the stream is absent; a
-    /// present but over-ceiling, aliased, or short stream is an error,
-    /// never a truncated value. `cfb`'s `Allocator::validate` and
+    /// present but over-ceiling, over-budget, aliased, or short stream is an
+    /// error, never a truncated value. `cfb`'s `Allocator::validate` and
     /// `MiniAllocator::validate` reject duplicate-pointee FAT/MiniFAT sector
     /// aliases and `Chain::new` rejects cycles, bounding chain construction by
     /// the container's sector count; `read_bounded_into` independently caps
     /// the bytes yielded here.
+    ///
+    /// The three checks are ordered, and the order is the contract: the
+    /// stream's own ceiling is a property of the format (a 16 MiB body is a
+    /// bomb whatever the budget says), the budget's exhaustion is the
+    /// reader's own state (and reports the single byte it would ask for, the
+    /// smallest possible read), and a declared length the remaining budget
+    /// cannot cover fails before a byte is buffered rather than after the
+    /// read discovers it.
     fn read_stream(&mut self, name: &str, ceiling: usize) -> Result<Option<Vec<u8>>, MsgError> {
         let mut stream = match self.container.open_stream(name) {
             Ok(stream) => stream,
@@ -1112,14 +1120,18 @@ impl<'a> MessageReader<'a> {
                 requested: 1,
             });
         }
-        let (bytes, over) =
-            read_bounded_into(&mut stream, Vec::new(), effective).map_err(MsgError::Container)?;
-        if over {
+        if declared > effective as u64 {
             return Err(MsgError::ReadBudgetExceeded {
                 remaining: self.budget.remaining,
-                requested: bytes.len(),
+                requested: declared as usize,
             });
         }
+        // The declaration now fits the budget and the container's own reader
+        // bounds every read by it, so the buffer needs only `declared` bytes
+        // and any disagreement between the directory entry and the chain
+        // shows up as a length mismatch, refused below.
+        let (bytes, _) = read_bounded_into(&mut stream, Vec::new(), declared as usize)
+            .map_err(MsgError::Container)?;
         if bytes.len() as u64 != declared {
             // The directory entry and the chain disagree: a container
             // defect, not a single property's metadata loss.
@@ -3045,6 +3057,103 @@ mod tests {
         assert!(
             matches!(err, MsgError::StreamTooLarge { .. }),
             "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn stream_reads_fail_closed_on_the_first_bound_that_cannot_hold() {
+        // `read_stream`'s three refusals and their precedence: an
+        // over-ceiling declaration is the format's own bomb whatever the
+        // budget holds; a spent budget is the reader's own state (reporting
+        // the one byte it would ask for); a declaration the remaining budget
+        // cannot cover is refused naming the declared length, before any of
+        // it is buffered.
+        let text = "x".repeat(64);
+        let bytes = MsgBuilder::new().string(PID_TAG_BODY, &text).build();
+        let path = substg_stream_name(PID_TAG_BODY, PT_STRING);
+        // A `PtypString` value is UTF-16LE plus its terminating NUL.
+        let declared = (text.len() * 2 + 2) as u64;
+
+        let mut reader = MessageReader::open(&bytes).expect("the fixture is a message");
+        reader.budget = ReadBudget { remaining: 0 };
+        assert!(
+            matches!(
+                reader.read_stream(&path, 8),
+                Err(MsgError::StreamTooLarge {
+                    declared: size,
+                    ceiling: 8,
+                    ..
+                }) if size == declared
+            ),
+            "a stream over its own ceiling is refused regardless of the budget"
+        );
+
+        let mut reader = MessageReader::open(&bytes).expect("the fixture is a message");
+        reader.budget = ReadBudget { remaining: 0 };
+        assert!(
+            matches!(
+                reader.read_stream(&path, MAX_BODY_STREAM_BYTES),
+                Err(MsgError::ReadBudgetExceeded {
+                    remaining: 0,
+                    requested: 1,
+                })
+            ),
+            "a spent budget reports the one-byte read it would attempt"
+        );
+
+        let mut reader = MessageReader::open(&bytes).expect("the fixture is a message");
+        reader.budget = ReadBudget { remaining: 4 };
+        assert!(
+            matches!(
+                reader.read_stream(&path, MAX_BODY_STREAM_BYTES),
+                Err(MsgError::ReadBudgetExceeded {
+                    remaining: 4,
+                    requested,
+                }) if requested as u64 == declared
+            ),
+            "a declaration past the remaining budget names the declared length, not the \
+             truncated read it would have produced"
+        );
+        assert_eq!(
+            reader.budget.remaining, 4,
+            "the refused read charges nothing"
+        );
+
+        let mut reader = MessageReader::open(&bytes).expect("the fixture is a message");
+        reader.budget = ReadBudget {
+            remaining: declared as usize,
+        };
+        let body = reader
+            .read_stream(&path, MAX_BODY_STREAM_BYTES)
+            .expect("a budget that covers the declaration reads it")
+            .expect("the stream is present");
+        assert_eq!(body.len() as u64, declared);
+        assert_eq!(reader.budget.remaining, 0, "the read charges its bytes");
+    }
+
+    #[test]
+    fn over_budget_stream_is_refused_before_its_contents_are_read() {
+        // A severed data chain makes any attempted content read fail. The
+        // declared length still cannot fit the remaining budget, so that
+        // refusal must win before the reader touches the broken chain.
+        let marker = b"BODY-STREAM-CONTENT-MARKER";
+        let mut payload = marker.to_vec();
+        payload.resize(8192, 0xAB);
+        let mut bytes = MsgBuilder::new().binary(PID_TAG_HTML, &payload).build();
+        assert!(sever_stream_chain(&mut bytes, marker));
+        let path = substg_stream_name(PID_TAG_HTML, PT_BINARY);
+        let mut reader = MessageReader::open(&bytes).expect("the directory itself is readable");
+        reader.budget = ReadBudget { remaining: 4 };
+
+        assert!(
+            matches!(
+                reader.read_stream(&path, MAX_BODY_STREAM_BYTES),
+                Err(MsgError::ReadBudgetExceeded {
+                    remaining: 4,
+                    requested,
+                }) if requested == payload.len()
+            ),
+            "the over-budget declaration must be refused without reading its contents"
         );
     }
 

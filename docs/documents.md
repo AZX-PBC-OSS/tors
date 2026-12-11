@@ -3,7 +3,9 @@
 `tors.documents` converts document formats to GitHub-Flavored Markdown or plain
 text: PDF, the office and text formats (doc/docx, xls/xlsx, ppt/pptx, rtf,
 odt/ods/odp, epub, csv/tsv), Outlook `.msg` messages, and HTML. The whole
-read + sniff + convert pass runs inside one `py.detach`, so the GIL stays free
+read + sniff + convert pass runs inside `py.detach` — the capability-probing
+surfaces split it into two, the pre-read probe and the authoritative read,
+never holding the GIL for either — so the GIL stays free
 for the rest of your program while a large document converts. It ships as a
 second wheel:
 
@@ -188,6 +190,18 @@ The rules in brief:
   value, so a legal `/St 4294967294` renders 4,294,967 chars per page, a value
   display-prohibitive by construction (decimal and alpha renders are O(log n)
   and never reach the bound); the arithmetic itself never panics or wraps.
+  The same 4 KiB bound covers the range's `/P` prefix, measured in Unicode
+  scalar values: a prefix past the bound bounds every page it covers out
+  to `None` before the number renders; one that fits alone but not together
+  with the number's render also bounds out, before the combined label is
+  allocated, so a few-KB tree cannot re-emit a megabyte prefix on every page.
+  Above that sits a document-wide 16 MiB ceiling on the labels' total UTF-8
+  output: the label that would cross it raises
+  `ValueError` for the whole call, never a partial list. Before rendering,
+  the extraction seam also charges a conservative upper bound on every
+  `/Nums` reference's decoded `/P` against a 16 MiB extraction ceiling,
+  raising `ValueError` when that bound crosses it (repeated references to one
+  shared dictionary are charged once per reference).
   Rotation and crop are irrelevant (tree data); a corrupt tree is presented as
   "no labels" (the documented masking). The encrypted door governs unchanged:
   a locked document raises, never ciphertext labels.
@@ -239,7 +253,8 @@ The rules in brief:
   attempt); the fail-closed door stays every content surface's single encryption
   authority.
 - `max_bytes=` is the input budget. An explicit value binds every engine lane
-  before a byte is read or copied, overriding the default in either
+  before the authoritative read or copy (capability-probing surfaces may first
+  sniff/read their bounded 64 KiB prefix), overriding the default in either
   direction; `None` reads under `MAX_INPUT_READ`, a finite 512 MiB read
   ceiling enforced during the read itself (a bounded prefix picks the lane,
   then the rest is read under that lane's ceiling), plus the existing
@@ -254,12 +269,14 @@ The rules in brief:
   512 MiB total across entries). The oxide lane runs a decompression audit
   at the seam before its engine parses anything: a container whose parts
   inflate past 512 MiB in total (declared sizes summed, then the parts
-  themselves re-inflated under a hard per-part bound, so a lying header
-  cannot get past it) is refused with `ValueError` naming the ceiling, and
-  office_oxide's own 512 MiB per-part cap stands underneath it, alongside its
-  package-wide, inflate-ratio, nesting, and truncate-with-notice text budgets.
-  Conversion has no further tors-level output-size cap; `document_structure`
-  separately bounds entry counts and XLSX emitted cell text as described below.
+  themselves re-inflated under a hard bound of one byte past what the
+  earlier parts left of that 512 MiB, so a lying header cannot get past it
+  and no part inflates a second ceiling's worth) is refused with
+  `ValueError` naming the ceiling, and office_oxide's own 512 MiB per-part
+  cap stands underneath it, alongside its package-wide, inflate-ratio,
+  nesting, and truncate-with-notice text budgets. Conversion has no further
+  tors-level output-size cap; `document_structure` separately bounds entry
+  counts and XLSX emitted cell text as described below.
 - Errors: `OSError` for a missing/unreadable file (the matched subclass, e.g.
   `IsADirectoryError` on a directory, `FileNotFoundError` for a missing path);
   `ValueError` for an unknown format name, an undetectable file, an unusable
@@ -281,30 +298,36 @@ dead code; a trailer nesting `[` arrays 10,659 deep SIGSEGV'd every entry
 point, exit -11 in ~170 ms, uncatchable from Python) — is mitigated at the
 binding's own seam in three layers that run before pdf_oxide parses anything
 (`src/pdf_impl.rs`'s module docs carry the full measured record): a linear
-raw-byte nesting scan (refusal past 100 levels, pdf_oxide's own intended
-cap) that honors stream `/Length` (so valid streams containing literal
-`endstream` bytes are not falsely split) and treats `%` comments as
-whitespace before `stream`, the same scan re-run over FlateDecode
-object-stream and xref-stream payloads (decoding ISO 32000 `#XX` name escapes
-on `/Type`, `/Filter`, and `/Length`, applying repeated FlateDecode filter
-chains up to 8 stages, and failing closed on unsupported/indirect filters)
-after inflating them under a hard 256 MiB cumulative inflated-bytes ceiling
-and an 8,192 object-stream cap, and the whole native pass on a 256 MiB-stack
-thread whose panic maps to the same catchable error. One residual remains
-inherent to linear pre-scans: a document crafted to lie about its stream
-boundaries (such as `>>` glued to `endstream`) can hide structure from the
-pre-scan walks; the 256 MiB stack headroom mitigates that shape by pushing
-the stack-exhaustion kill point to ~341k levels rather than mathematically
-eliminating it. After opening, every PDF entry point also validates the
-`/Pages` tree iteratively—refusing cyclic or duplicate `/Kids` node
-references, page-tree nesting past 50 levels, and documents exceeding the
-50,000-page `max_pages` ceiling before allocating per-page vectors—so
-malformed page trees fail consistently with `ValueError` across all sibling
-surfaces (`pdf_security` still reports locked encrypted documents without
-traversing their encrypted page trees). All detected over-depth,
-over-ceiling, and malformed-tree shapes raise the malformed-document
-`ValueError` on every entry point (pinned in
-`tests/test_documents_pdf_crashes.py` and `tests/test_pdf.py`). The real cap
+raw-byte nesting scan that honors stream `/Length` (so valid streams
+containing literal `endstream` bytes are not falsely split) and treats `%`
+comments as whitespace before `stream`, counts array and dictionary nesting
+separately (refusal past 100 combined levels, pdf_oxide's own intended cap,
+so a mismatched `<<]` cannot retire a dictionary open), and bounds two kinds
+of rescan work at twice the size of each scanned buffer — the dictionary
+bytes re-parsed per `>>stream` and the whitespace skipped to validate a
+direct `/Length` — so neither overlapping dictionaries nor many streams
+pointing their declared end into one shared run can multiply its work; the
+same scan re-run over FlateDecode object-stream and xref-stream payloads
+(decoding ISO 32000 `#XX` name escapes on `/Type`, `/Filter`, and `/Length`,
+applying repeated FlateDecode filter chains up to 8 stages, and failing
+closed on unsupported/indirect filters) after inflating them under a hard
+256 MiB cumulative inflated-bytes ceiling and an 8,192 object-stream cap;
+and the whole native pass on a 256 MiB-stack thread whose panic maps to the
+same catchable error. One residual remains inherent to linear pre-scans: a
+document crafted to lie about its stream boundaries (such as `>>` glued to
+`endstream`) can hide structure from the pre-scan walks; the 256 MiB stack
+headroom mitigates that shape by pushing the stack-exhaustion kill point to
+~341k levels rather than mathematically eliminating it. After opening, every
+PDF entry point also validates the `/Pages` tree iteratively—refusing cyclic
+or duplicate `/Kids` node references, page-tree nesting past 50 levels, and
+documents exceeding the 50,000-page `max_pages` ceiling before allocating
+per-page vectors—so malformed page trees fail consistently with `ValueError`
+across all sibling surfaces (`pdf_security` still reports locked encrypted
+documents without traversing their encrypted page trees). All detected
+over-depth, over-ceiling, and malformed-tree shapes raise the
+malformed-document `ValueError` on every entry point (pinned in
+`tests/test_documents_pdf_crashes.py`, `tests/test_pdf_prescan_hostility.py`,
+and `tests/test_pdf.py`). The real cap
 belongs upstream (issue yfedoseev/pdf_oxide#1474, fix commit 68da2cf8,
 0.3.79+); the in-repo layers stay as defense-in-depth after it ships, and
 see `SECURITY.md` for coordination status and isolation guidance when
@@ -369,8 +392,10 @@ normalizes back). The opt-in lane carries its own bounds: the 32 MiB input
 ceiling (or the caller's `max_bytes=`), office_oxide's 512 MiB per-part
 cap, and the seam's decompression audit refusing any container whose parts
 inflate past 512 MiB in total (declared sizes summed first, then the parts
-re-inflated under a hard per-part bound: a lying header cannot get past
-it), the multi-part shape every per-part cap alone slips under.
+re-inflated under a hard remaining-budget bound of one byte past what the
+earlier parts left, so a lying header cannot get past it and the audit
+never inflates a second ceiling's worth), the multi-part shape every
+per-part cap alone slips under.
 
 No engine already in the dependency tree reads MS-OXMSG. Standalone
 third-party crates exist (`msg_parser` for MS-OXMSG and `compressed-rtf` for
@@ -853,14 +878,24 @@ backend with a format-level `ValueError` ("document_structure cannot serve
 …") fired before the backend check, resolved from `format=`/the 64 KiB
 prefix alone — a `path=` + `format="pdf"` call on a 40 MiB file answers
 the refusal, never a ceiling error: no body read (the 64 KiB format probe
-runs only when the name alone cannot decide). The probe's own byte
+runs only when the name alone cannot decide). A ZIP whose outer directory
+lies past that prefix is resolved from the input's own bounded tail directory
+(the same bounded package-metadata preflight the sniffer
+uses), so the refusal still precedes the read; only a container whose
+directory does not resolve within that window defers the refusal to the
+authoritative full-document read instead of trusting the suffix. The probe's own byte
 budget: an explicit `format=` naming a non-Excel kind consults NO bytes
 and touches NO filesystem (a chmod-000 file, a directory, or a missing
 path with `format="pdf"` answers the refusal without touching the
 filesystem, so its `OSError` never fires), and on `data=` the probe sniffs
-only the bounded 64 KiB prefix, never the whole buffer (keeping the GIL
-hold bounded on large buffers; the authoritative resolve on the full bytes
-stays post-detach). The served office
+the bounded 64 KiB prefix plus, for a late ZIP, the bounded tail directory
+and its capped metadata parts rather than scanning the whole buffer. The content probe
+runs in its own `py.detach`, and on `path=` it keeps the opened handle and
+that prefix for the authoritative read — one open, one document read (a ZIP
+container whose own directory lies past the prefix adds one bounded
+tail-window read on the same handle) — with the
+file's fstat taken after the open. The authoritative resolve on the full
+bytes stays in the read's own detach. The served office
 rows refuse `backend="anydoc"` as a capability (its office lane is
 whole-document markdown; the raw layers are office_oxide's). html's and
 msg's forced backends are conversion's own `UnsupportedBackend` pair,
@@ -1127,9 +1162,9 @@ alone never surfaces, and raw bytes that are not always UTF-8.
        matched and UTF-8 validation fails): samples up to 64 KiB anchored at
        the first non-ASCII byte (catching non-ASCII text even after large ASCII
        `<head>`/`<style>` blocks) with `Utf8Detection::Allow` and
-       `Iso2022JpDetection::Deny`, then decodes the full buffer lossily
-       (`U+FFFD`) via `decode_without_bom_handling`; it never raises on a wrong
-       guess.
+       `Iso2022JpDetection::Deny`. The selected encoding decodes lossily
+       (`U+FFFD`), either whole for rendering or streamed for `html_title`; a
+       wrong guess never raises.
 
 - `exclude_tags=` on `to_markdown`/`to_text` drops every element whose tag
   name is listed, together with all of its nested descendants — the
@@ -1157,7 +1192,11 @@ alone never surfaces, and raw bytes that are not always UTF-8.
   is the document's own `<title>`, parsed by `html5ever`'s streaming
   tokenizer driven by a zero-DOM token sink: no tree survives the call, and
   the parser stops feeding at the chunk boundary after the title closes.
-  Apart from the input copy/decode, the bounded feed chunk (an
+  Valid UTF-8 is scanned in place; a document the selected tier must
+  transcode is decoded in an 8 KiB window as the scan consumes it, so a
+  title in the head never transcodes the body. Apart from the caller's
+  buffer (read in place when valid UTF-8, never copied),
+  that decode window, the bounded feed chunk (an
   8 KiB slice, at most 5× grown by the `&`-escape that holds the title's
   character references for the one decode below), and one small context-stack
   frame per open `<template>`, foreign-content, or HTML-in-foreign element the
@@ -1198,8 +1237,8 @@ alone never surfaces, and raw bytes that are not always UTF-8.
   engine's peak RSS: an explicit value binds before a byte is read or
   copied. Under `None`, the conversion pair and `html_extract` apply the
   HTML lane's 32 MiB default ceiling on both input spellings (a `path=`
-  read refuses pre-read; an over-ceiling `data=` call refuses after its
-  copy, before the scan or conversion). `html_title(path=...)` has the same
+  read refuses pre-read; an over-ceiling `data=` call refuses before the
+  scan or conversion, without copying the caller's bytes). `html_title(path=...)` has the same
   bounded read, while `html_title(data=...)` scans the caller-held bytes
   without that default ceiling. What the ceiling never bounds is the
   conversion's amplification — the HTML converter holds input and output
@@ -1226,13 +1265,16 @@ branch). `sniff` stays sync-only: its cost is a container parse, but it
 remains a single short native pass a sync caller runs directly.
 
 Every function runs its whole native pass (file read, format sniff, engine
-conversion, and `to_text`'s strip) inside one `py.detach`, with only the
-argument borrow, validation, and the O(output) return marshalling under the
-GIL. The O(n) bytes copy a `data=` call pays rides inside the detach with the
-rest of the pass: a 400 MB call's max heartbeat gap is ~1.1 ms. The official
-pdf_oxide pyo3 wheel measures as GIL-held per call (worst heartbeat gap
-23.6 ms on a 9-page document, growing with document size), so this payload
-calls the crate's Rust API directly under `py.detach` instead.
+conversion, and `to_text`'s strip) inside `py.detach` (the capability-probing
+surfaces take two: the pre-read probe and the authoritative read), with only
+the argument borrow, validation, and the O(output) return marshalling under
+the GIL. A `data=` call's bytes are borrowed from the caller's `bytes`, so the
+ordinary anydoc, HTML, and msg lanes pay no copy at all. The pdf and office
+engines, plus anydoc's guarded zero-slide PPTX fallback, copy inside the detach
+with the rest of the pass: a 400 MB call's max heartbeat gap is ~1.1 ms. The
+official pdf_oxide pyo3 wheel measures as GIL-held per call (worst heartbeat
+gap 23.6 ms on a 9-page document, growing with document size), so this
+payload calls the crate's Rust API directly under `py.detach` instead.
 
 The bands are pinned by the heartbeat-granularity gates in
 `tests/test_documents_engines.py`, `tests/test_documents_page_layout.py`,

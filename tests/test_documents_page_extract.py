@@ -16,7 +16,9 @@ payload wheel is not installed.
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -41,7 +43,9 @@ from documents import (
     generate_pdf_layout_ccitt,
     generate_pdf_layout_crop,
     generate_pdf_layout_dct,
+    generate_pdf_layout_filter_chain,
     generate_pdf_layout_gradient,
+    generate_pdf_layout_gradient_images,
     generate_pdf_layout_gradient_source,
     generate_pdf_layout_huge_image,
     generate_pdf_layout_image,
@@ -56,6 +60,8 @@ from documents import (
     generate_pdf_table_cluster_shared_x,
     generate_pdf_table_crop_survivor,
     generate_pdf_table_crop_vanished,
+    generate_pdf_table_grid,
+    generate_pdf_table_long_cell,
     generate_pdf_table_mixed_spans,
     generate_pdf_table_multi,
     generate_pdf_table_pages,
@@ -68,6 +74,7 @@ from documents import (
     generate_pdf_table_text_only,
     generate_pdf_table_text_only_rot180,
     generate_pdf_table_toc,
+    generate_pdf_tables_quad,
     materialize_engine,
 )
 
@@ -914,6 +921,112 @@ class TestLayoutClassContracts:
         assert "more" in chars_repr, chars_repr[:200]
         assert len(chars_repr) < 5_000, len(chars_repr)
 
+    def test_the_tables_and_image_reprs_are_capped(self) -> None:
+        """The tables classes and the image entries print capped list
+        previews (three entries + the exact ``… N more`` remainder) on every
+        list the engine can grow — a page's tables, a table's rows, a row's
+        cells, a page's images — and a cell's own text is a codepoint-bounded
+        preview (a ruling cell can carry a long unwrapped run)."""
+        quad = page_tables(data=generate_pdf_tables_quad())[0]
+        assert len(quad.tables) == 4
+        assert repr(quad).count("Table(rows=") == 3, repr(quad)
+        assert repr(quad).endswith("… 1 more], tables_refused=False)"), repr(quad)
+
+        tall = page_tables(data=generate_pdf_table_grid(4, 2))[0].tables[0]
+        assert len(tall.rows) == 4
+        assert all(len(row.cells) == 2 for row in tall.rows)
+        assert ", … 1 more]" in repr(tall), repr(tall)
+
+        wide = page_tables(data=generate_pdf_table_grid(2, 4))[0].tables[0]
+        assert all(len(row.cells) == 4 for row in wide.rows)
+        assert ", … 1 more]" in repr(wide.rows[0]), repr(wide.rows[0])
+
+        long_table = page_tables(data=generate_pdf_table_long_cell())[0].tables[0]
+        long_cell = max(
+            (cell for row in long_table.rows for cell in row.cells),
+            key=lambda cell: len(cell.text),
+        )
+        assert len(long_cell.text) == 130
+        assert repr(long_cell).startswith(
+            f'Cell(text="{long_cell.text[:120]}" + 10 more bytes,'
+        ), repr(long_cell)
+
+        images = page_images(data=generate_pdf_layout_gradient_images(8, 5))[0]
+        assert len(images.images) == 5
+        assert repr(images).count("PageImageEntry(") == 3, repr(images)
+        assert repr(images).endswith("… 2 more])"), repr(images)
+        assert len(repr(images)) < 1_500, len(repr(images))
+
+        chained = page_images(data=generate_pdf_layout_filter_chain())[0].images[0]
+        assert len(chained.filters) == 4
+        assert 'filters=["ASCIIHexDecode", "ASCIIHexDecode", "ASCIIHexDecode", … 1 more]' in (
+            repr(chained)
+        ), repr(chained)
+
+    def test_long_unknown_filter_names_are_bounded_text_previews(self) -> None:
+        """An unrecognised PDF filter keeps its raw, file-controlled name in
+        the public metadata; each shown name is previewed independently of
+        the filter-list cap, with the exact omitted UTF-8 byte count."""
+        name = "Custom" + "x" * 124
+        entry = page_images(data=generate_pdf_layout_filter_chain(name))[0].images[0]
+        assert entry.filters == [name] * 4
+
+        rendered = repr(entry)
+
+        assert f'filters=["{name[:120]}" + 10 more bytes,' in rendered, rendered
+        assert "… 1 more]" in rendered, rendered
+        assert name not in rendered, rendered
+
+    def test_image_error_messages_are_bounded_text_previews(self) -> None:
+        """A failed decode keeps its complete message on the getter, while the
+        owning image entry's repr previews that file-controlled text too."""
+        name = "Custom" + "x" * 124
+        entry = page_images(
+            data=generate_pdf_layout_filter_chain(name), decode="pixels"
+        )[0].images[0]
+        assert entry.data.error_kind == "unsupported"
+        assert entry.data.message == name
+
+        rendered = repr(entry)
+
+        assert f'message="{name[:120]}" + 10 more bytes' in rendered, rendered
+        assert name not in rendered, rendered
+
+    def test_the_small_table_and_image_reprs_are_byte_identical(self) -> None:
+        """Under the cap nothing changes: the leaves keep their exact Python
+        shape, and each container repr is exactly its leaves' reprs (the
+        bounding only engages past three entries)."""
+        entry = page_tables(data=generate_pdf_table_ruled())[0]
+        assert repr(entry.tables[0].rows[1].cells[0]) == (
+            'Cell(text="C", bbox=(100.0, 600.0, 200.0, 100.0), colspan=1, rowspan=1)'
+        )
+        assert repr(entry.tables[0].rows[1]) == (
+            'Row(cells=[Cell(text="C", bbox=(100.0, 600.0, 200.0, 100.0), colspan=1, '
+            'rowspan=1), Cell(text="D", bbox=(300.0, 600.0, 200.0, 100.0), colspan=1, '
+            "rowspan=1)], is_header=False)"
+        )
+        assert repr(entry.tables[0]) == (
+            f"Table(rows={entry.tables[0].rows!r}, has_header=False, col_count=2, "
+            f"bbox={entry.tables[0].bbox!r})"
+        )
+        assert repr(entry) == (
+            f'PageTables(page_index=0, format="pdf", geometry={entry.geometry!r}, '
+            f"tables={entry.tables!r}, tables_refused=False)"
+        )
+
+        images = page_images(data=generate_pdf_layout_gradient())[0]
+        assert repr(images.images[0]) == (
+            'PageImageEntry(bbox=(50.0, 600.0, 100.0, 100.0), width_px=64, height_px=64, '
+            'rotation_degrees=0, paint_order=0, color_space="DeviceGray", '
+            "color_space_declared=true, indexed_base=None, bits_per_component=8, "
+            'byte_size_compressed=165, filters=["FlateDecode"], is_inline=false, '
+            "data=ImageBytes(kind='not_requested'))"
+        )
+        assert repr(images) == (
+            f'PageImagesData(page_index=0, format="pdf", geometry={images.geometry!r}, '
+            f"images={images.images!r})"
+        )
+
 
 # --- page_images and page_text_chars surfaces -----------------------------------
 
@@ -1244,6 +1357,98 @@ class TestPageImages:
         with pytest.raises(ValueError, match="encrypted"):
             page_images(data=locked, pages=[9])
 
+    def test_two_parses_agree_by_value_and_distinct_leaves_compare_unequal(self) -> None:
+        """The page/image classes' value semantics: two independent parses
+        answer structurally equal entries (distinct objects — no shared
+        handle), while leaves that differ in any projected field compare
+        unequal (an `==` that answered True unconditionally would pass the
+        equality half alone)."""
+        from tors_documents import page_images
+
+        first = page_images(data=generate_pdf_layout_gradient(), decode="pixels")[0]
+        second = page_images(data=generate_pdf_layout_gradient(), decode="pixels")[0]
+        assert first == second
+        assert first is not second
+        assert first.images == second.images
+        assert first.images is not second.images
+        assert first.images[0] == second.images[0]
+        assert first.images[0] is not second.images[0]
+        assert first.images[0].data == second.images[0].data
+        assert first.images[0].data is not second.images[0].data
+
+        two = page_images(data=generate_pdf_layout_two_images())[0]
+        assert two.images[0] != two.images[1]
+        undecoded = page_images(data=generate_pdf_layout_gradient())[0].images[0]
+        assert undecoded != first.images[0]
+        assert undecoded.data != first.images[0].data
+        office = page_images(data=generate_docx_pgsz())[0]
+        assert office == page_images(data=generate_docx_pgsz())[0]
+        assert office != first
+
+    def test_repeated_reads_answer_equal_fresh_objects(self) -> None:
+        """Every getter is a pure function of one extraction: reading twice
+        answers structurally equal values in a fresh native object each
+        time, and a read never consumes the entry's own state."""
+        from tors_documents import page_images
+
+        page = page_images(data=generate_pdf_layout_gradient(), decode="pixels")[0]
+        assert page.images == page.images
+        assert page.images is not page.images
+        assert page.geometry == page.geometry
+        entry = page.images[0]
+        assert entry.filters == entry.filters
+        assert entry.filters is not entry.filters
+        assert entry.color_space == entry.color_space
+        assert entry.indexed_base == entry.indexed_base
+        assert entry.data == entry.data
+        assert entry.data is not entry.data
+        assert entry.data.pixels == entry.data.pixels
+        assert repr(entry) == repr(entry)
+        indexed = page_images(data=generate_pdf_layout_indexed(), decode="pixels")[0].images[0]
+        assert indexed.indexed_base == "DeviceRGB"
+        assert indexed.data == indexed.data
+
+    def test_the_four_arms_copy_exactly_their_own_bytes(self) -> None:
+        """Each arm serves its bytes through a fresh Python ``bytes`` object
+        (exactly `bytes`, never `bytearray`/`memoryview`, never an alias):
+        the container arm exactly the engine's container, the raw arm exactly
+        the decoded samples, and the two byte-less arms exactly None."""
+        from tors_documents import page_images
+
+        arms = {
+            "not_requested": page_images(data=generate_pdf_layout_gradient())[0].images[0].data,
+            "container": page_images(data=generate_pdf_layout_dct(), decode="container")[
+                0
+            ].images[0].data,
+            "raw": page_images(data=generate_pdf_layout_gradient(), decode="pixels")[
+                0
+            ].images[0].data,
+            "error": page_images(data=generate_pdf_layout_broken_image(), decode="pixels")[
+                0
+            ].images[1].data,
+        }
+        assert {name: data.kind for name, data in arms.items()} == {
+            "not_requested": "not_requested",
+            "container": "container",
+            "raw": "raw",
+            "error": "error",
+        }
+        assert arms["raw"].pixels == generate_pdf_layout_gradient_source()
+        assert len(arms["container"].bytes) == 301
+        assert arms["container"].bytes[:2] == b"\xff\xd8"
+        for arm in ("bytes", "pixels"):
+            for name, data in arms.items():
+                first = getattr(data, arm)
+                second = getattr(data, arm)
+                if name != {"bytes": "container", "pixels": "raw"}[arm]:
+                    assert first is None and second is None, (name, arm)
+                    continue
+                assert type(first) is bytes, (name, arm, type(first))
+                assert first == second, (name, arm)
+                assert first is not second, (
+                    f"{name}.{arm} must be a fresh bytes object per access"
+                )
+
 
 class TestPageTextChars:
     """The char-boxes probe's Python pins (§2.6's Python half): the join
@@ -1278,6 +1483,26 @@ class TestPageTextChars:
         assert abs(hello[0].bbox[0] - 72.0) <= 0.5
         assert all(c.bbox[3] == 24.0 for c in hello)
         assert all(c.x_measured for c in hello)
+
+    def test_pages_selection_projects_the_whole_document(self) -> None:
+        """Ascending, unsorted, duplicated, and single-page selections
+        return exactly the corresponding whole-document char entries;
+        empty and out-of-range selections keep their exact refusals."""
+        data = generate_pdf_layout_pages(3)
+        whole = page_text_chars(data=data)
+        for selection in ([0, 1, 2], [2, 1, 0], [0, 0, 1, 1, 2, 2]):
+            assert page_text_chars(data=data, pages=selection) == whole, selection
+        assert page_text_chars(data=data, pages=[2]) == [whole[2]]
+
+        with pytest.raises(ValueError) as empty:
+            page_text_chars(data=data, pages=[])
+        assert str(empty.value) == "pages= selected no pages: pass None for the whole document"
+        with pytest.raises(ValueError) as out_of_range:
+            page_text_chars(data=data, pages=[3])
+        assert (
+            str(out_of_range.value)
+            == "page index 3 is out of range for a 3-page document (pages= is 0-based)"
+        )
 
     def test_the_180_page_chars_run_right_to_left_with_the_mirror_fix(self) -> None:
         """The R4 pin: on a /Rotate 180 page the char boxes DESCEND in x
@@ -1388,3 +1613,98 @@ class TestPageTextChars:
         # the crop-dropped run stays beyond the span parse
         page = page_text_chars(data=generate_pdf_layout_crop())[0]
         assert [c.char for c in page.chars] == list("Inside")
+
+
+class TestGeometryReadSpine:
+    """The anydoc capability probe's opened handle and 64 KiB sniff prefix
+    feed the authoritative geometry read exactly once: a file larger than the
+    prefix serves under a budget exactly equal to its length (a duplicated
+    prefix would overflow that budget), and the path=/data= answers agree."""
+
+    _SNIFF_PREFIX = 64 * 1024
+
+    def _large_html(self) -> bytes:
+        filler = b"<p>lorem ipsum dolor sit amet</p>\n"
+        data = b"<!doctype html><html><body>" + filler * (self._SNIFF_PREFIX // len(filler) + 1)
+        data += b"</body></html>"
+        assert len(data) > self._SNIFF_PREFIX
+        return data
+
+    @pytest.mark.parametrize(
+        "call",
+        [page_tables, page_images, page_text_chars],
+        ids=["page_tables", "page_images", "page_text_chars"],
+    )
+    def test_the_anydoc_handle_feeds_the_read_once(
+        self, call: Callable[..., object], tmp_path: Path
+    ) -> None:
+        data = self._large_html()
+        path = tmp_path / "large.html"
+        path.write_bytes(data)
+        expected = call(data=data, backend="anydoc")
+        assert call(str(path), backend="anydoc") == expected
+        assert call(str(path), backend="anydoc", max_bytes=len(data)) == expected
+
+    @pytest.mark.parametrize(
+        "call",
+        [page_tables, page_images, page_text_chars],
+        ids=["page_tables", "page_images", "page_text_chars"],
+    )
+    def test_zero_budget_on_a_retained_input_defers_to_the_core(
+        self, call: Callable[..., object], tmp_path: Path
+    ) -> None:
+        """The content phase has already read the sniff prefix when max_bytes=0
+        reaches the read; the core still owns the sequenced positive-value error."""
+        path = tmp_path / "zero"
+        path.write_bytes(b"<!doctype html><html><body><p>zero</p></body></html>")
+
+        with pytest.raises(ValueError, match="max_bytes must be positive"):
+            call(str(path), backend="anydoc", max_bytes=0)
+
+    @pytest.mark.parametrize(
+        "call",
+        [page_tables, page_images, page_text_chars],
+        ids=["page_tables", "page_images", "page_text_chars"],
+    )
+    def test_content_capability_refusal_precedes_option_errors(
+        self, call: Callable[..., object], tmp_path: Path
+    ) -> None:
+        """A readable PDF resolves to a refused anydoc row before max_bytes=
+        is parsed, so a malformed option cannot mask the capability error."""
+        path = tmp_path / "refused"
+        path.write_bytes(b"%PDF-1.4\n" + b"0" * 64)
+
+        with pytest.raises(ValueError, match="cannot serve the declared page-box geometry"):
+            call(str(path), backend="anydoc", max_bytes="nope")
+
+    @pytest.mark.parametrize(
+        "call",
+        [page_tables, page_images, page_text_chars],
+        ids=["page_tables", "page_images", "page_text_chars"],
+    )
+    def test_content_io_failure_defers_to_option_errors(
+        self, call: Callable[..., object], tmp_path: Path
+    ) -> None:
+        """A missing input cannot resolve a capability, so option parsing runs
+        before the authoritative read raises its FileNotFoundError."""
+        path = tmp_path / "missing.html"
+
+        with pytest.raises(TypeError, match="max_bytes must be an int"):
+            call(str(path), backend="anydoc", max_bytes="nope")
+        with pytest.raises(FileNotFoundError):
+            call(str(path), backend="anydoc")
+
+    @pytest.mark.parametrize(
+        "call",
+        [page_tables, page_images, page_text_chars],
+        ids=["page_tables", "page_images", "page_text_chars"],
+    )
+    def test_a_directory_defers_to_the_pinned_eisdir(
+        self, call: Callable[..., object], tmp_path: Path
+    ) -> None:
+        """The probe's own EISDIR deferral keeps the read's pinned error: a
+        directory is opened by the probe, fails its prefix read, and the
+        authoritative read raises the same IsADirectoryError a fresh read
+        would — the probe never invents a capability answer."""
+        with pytest.raises(IsADirectoryError if os.name == "posix" else OSError):
+            call(str(tmp_path), backend="anydoc")

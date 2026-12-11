@@ -220,9 +220,10 @@ lint: check-version
 # Rust unit tests (extension-module off: it doesn't link libpython) in both
 # shipped feature configurations — `full,python` is the base wheel's Rust
 # surface, `full,documents` the engine surface's (routing table, separator
-# pin, classify semantics) — plus the lean WASM-safe `redaction,utf16` graph
-# unit tests, which are the ones a wasm consumer's build actually carries —
-# and the pytest suite. Depends on `dev` so pytest always imports the
+# pin, classify semantics) — plus the payload binding's ownership tests and
+# the lean WASM-safe `redaction,utf16` graph unit tests, which are the ones a
+# wasm consumer's build actually carries — and the pytest suite. Depends on
+# `dev` so pytest always imports the
 # extension built from the current tree, never a stale wheel. NOTE: unlike
 # ci.yml's matrix legs (which deselect the timing lane and run it in ONE
 # dedicated 3.12 step), this target runs EVERYTHING, the timing measurement
@@ -246,6 +247,7 @@ endif
 test: dev
 	$(CARGO_TEST) --locked --no-default-features --features full,python
 	$(CARGO_TEST) --locked --no-default-features --features full,documents
+	$(CARGO_TEST) --locked --manifest-path tors-documents/Cargo.toml
 	$(CARGO_TEST) --locked --lib --no-default-features --features redaction,utf16
 	uv run --no-sync pytest -q
 

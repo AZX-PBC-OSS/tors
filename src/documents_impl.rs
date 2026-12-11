@@ -125,7 +125,7 @@ use std::sync::Arc;
 use anydoc::ConvertError as AnydocError;
 use anydoc::Format;
 use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
-use encoding_rs::Encoding;
+use encoding_rs::{CoderResult, Encoding};
 use memchr::memchr;
 
 use crate::documents_impl::DocumentError::{Convert, Io};
@@ -336,7 +336,7 @@ pub struct Converted {
 
 /// One fused HTML extraction: the document's own title (`None` when it has
 /// none) and its boilerplate-stripped GFM markdown, both taken from one
-/// read of one byte vector (see [`html_extract`]).
+/// read of one byte buffer (see [`html_extract`]).
 #[derive(Debug)]
 pub struct HtmlExtracted {
     pub title: Option<String>,
@@ -836,6 +836,32 @@ pub fn to_markdown_with<'a>(
     pages: Option<Vec<usize>>,
     options: ConvertOptions<'a>,
 ) -> Result<Converted, DocumentError> {
+    to_markdown_with_cow(
+        Cow::Owned(bytes),
+        name_hint,
+        format,
+        backend,
+        pages,
+        options,
+    )
+}
+
+/// [`to_markdown_with`], borrowing the caller's buffer instead of taking
+/// ownership of it: the binding layer's entry, so a `data=` call hands the
+/// caller's `PyBytes` through as [`Cow::Borrowed`]. The ordinary anydoc, HTML,
+/// and `.msg` lanes and every pre-engine refusal read that memory directly;
+/// `pdf_oxide`, `office_oxide`, and anydoc's guarded zero-slide PPTX fallback
+/// call [`Cow::into_owned`], after all route, refusal, and ceiling checks have
+/// passed. `tors-documents` is its production caller, hence the hidden surface.
+#[doc(hidden)]
+pub fn to_markdown_with_cow<'a>(
+    bytes: Cow<'_, [u8]>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    pages: Option<Vec<usize>>,
+    options: ConvertOptions<'a>,
+) -> Result<Converted, DocumentError> {
     let (format, rendered) = convert(bytes, name_hint, format, backend, pages, &options)?;
     Ok(Converted {
         format,
@@ -868,6 +894,27 @@ pub fn to_text(
 /// [`to_text`] with the caller-tuned knobs (password, input ceiling, HTML exclusions).
 pub fn to_text_with<'a>(
     bytes: Vec<u8>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    pages: Option<Vec<usize>>,
+    options: ConvertOptions<'a>,
+) -> Result<Converted, DocumentError> {
+    to_text_with_cow(
+        Cow::Owned(bytes),
+        name_hint,
+        format,
+        backend,
+        pages,
+        options,
+    )
+}
+
+/// [`to_text_with`], borrowing the caller's buffer: [`to_markdown_with_cow`]'s
+/// contract, for the plain-text lane.
+#[doc(hidden)]
+pub fn to_text_with_cow<'a>(
+    bytes: Cow<'_, [u8]>,
     name_hint: Option<&str>,
     format: Option<&str>,
     backend: Backend,
@@ -1027,8 +1074,11 @@ fn enforce_msg_sniffing_ceiling(
 /// The shared spine of both public functions: resolve, route, convert. The
 /// bytes are already in hand: the payload read the `path=` (or took the
 /// caller's `data=`) before calling here, so no IO happens in this seam.
+/// They arrive as a [`Cow`] because none of `route`'s work needs to own
+/// them: [`render`]'s PDF/office legs and anydoc's guarded zero-slide PPTX
+/// fallback are the only paths that take the copy.
 fn convert(
-    bytes: Vec<u8>,
+    bytes: Cow<'_, [u8]>,
     name_hint: Option<&str>,
     format: Option<&str>,
     backend: Backend,
@@ -1140,21 +1190,25 @@ fn route(
 }
 
 /// Render the bytes on the routed engine: the one engine match in
-/// [`convert`].
+/// [`convert`]. The `pdf_oxide` page loader and `office_oxide` reader take an
+/// owned buffer, as does anydoc's guarded zero-slide PPTX fallback; every other
+/// lane reads the caller's bytes in place.
 fn render(
     engine: Engine,
-    bytes: Vec<u8>,
+    bytes: Cow<'_, [u8]>,
     kind: Kind,
     pages: Option<Vec<usize>>,
     options: &ConvertOptions,
 ) -> Result<Rendered, DocumentError> {
     match engine {
-        Engine::PdfOxide => pdf_impl::markdown_pages(bytes, pages.as_deref(), options.password)
-            .map(|markdown| Rendered::Whole {
-                markdown,
-                unescape_entities: false,
-            })
-            .map_err(pages_error),
+        Engine::PdfOxide => {
+            pdf_impl::markdown_pages(bytes.into_owned(), pages.as_deref(), options.password)
+                .map(|markdown| Rendered::Whole {
+                    markdown,
+                    unescape_entities: false,
+                })
+                .map_err(pages_error)
+        }
         Engine::OfficeOxide => office_markdown(bytes, kind).map(|markdown| Rendered::Whole {
             markdown,
             unescape_entities: false,
@@ -1172,10 +1226,14 @@ fn render(
                     // theirs would corrupt text that contains `&amp;`.
                     unescape_entities: true,
                 }),
-                Err(AnydocError::Malformed { ref detail, .. })
+                Err(err)
                     if kind == Kind::Pptx
-                        && detail == "presentation has no slide list"
-                        && is_valid_empty_pptx(&bytes) =>
+                        && matches!(
+                            &err,
+                            AnydocError::Malformed { detail, .. }
+                                if detail == "presentation has no slide list"
+                        )
+                        && is_valid_empty_pptx(bytes) =>
                 {
                     Ok(Rendered::Whole {
                         markdown: String::new(),
@@ -1226,36 +1284,54 @@ fn message_markdown(bytes: &[u8]) -> Result<Rendered, DocumentError> {
 /// Confirm that a PPTX container rejected by anydoc for having no slide list
 /// is actually a valid zero-slide PresentationML package (`<p:sldIdLst>`
 /// absent or empty), never a corrupt presentation with dangling slide
-/// relationships. Audits the container before opening it with office_oxide.
-fn is_valid_empty_pptx(bytes: &[u8]) -> bool {
-    if audit_oxide_container(bytes).is_err() {
+/// relationships.
+///
+/// The cheap checks — the container audit and the presentation part's
+/// relationship list — run first, on the borrowed bytes: a genuinely empty
+/// deck has no slide relationships at all, whereas a corrupt or partially
+/// written presentation carrying dangling/orphaned slide relationships must
+/// fail closed rather than returning empty output. Only then does the
+/// engine read the package, and it reads it through
+/// [`office_oxide::Document::from_reader`], whose `Read + Seek + Send +
+/// 'static` reader bound is what forces the one copy of the caller's buffer;
+/// that call also parses on office_oxide's own 16 MiB stack, whereas the
+/// format-specific `PptxDocument::from_reader` would recurse on whatever
+/// stack this thread happens to have.
+fn is_valid_empty_pptx(bytes: Cow<'_, [u8]>) -> bool {
+    if audit_oxide_container(&bytes).is_err() {
         return false;
     }
-    let Ok(doc) = office_oxide::pptx::PptxDocument::from_reader(Cursor::new(bytes)) else {
-        return false;
+    // Scoped so the OPC reader's borrow of `bytes` ends here: the parse
+    // below needs the buffer owned.
+    let declares_a_slide = {
+        let Ok(mut opc) = office_oxide::core::opc::OpcReader::new(Cursor::new(bytes.as_ref()))
+        else {
+            return false;
+        };
+        let Ok(main_part) = opc.main_document_part() else {
+            return false;
+        };
+        let Ok(pres_rels) = opc.read_rels_for(&main_part) else {
+            return false;
+        };
+        pres_rels
+            .first_by_type(office_oxide::core::relationships::rel_types::SLIDE)
+            .is_some()
     };
-    if !doc.presentation.slides.is_empty()
-        || !doc.slides.is_empty()
-        || !doc.unreadable_parts.is_empty()
-    {
+    if declares_a_slide {
         return false;
     }
-    // Audit the presentation part's relationships (`ppt/_rels/presentation.xml.rels`):
-    // a genuinely empty deck has no slide relationships at all, whereas a corrupt
-    // or partially written presentation carrying dangling/orphaned slide
-    // relationships must fail closed rather than returning empty output.
-    let Ok(mut opc) = office_oxide::core::opc::OpcReader::new(Cursor::new(bytes)) else {
+    let Ok(doc) = office_oxide::Document::from_reader(
+        Cursor::new(bytes.into_owned()),
+        office_oxide::DocumentFormat::Pptx,
+    ) else {
         return false;
     };
-    let Ok(main_part) = opc.main_document_part() else {
-        return false;
-    };
-    let Ok(pres_rels) = opc.read_rels_for(&main_part) else {
-        return false;
-    };
-    pres_rels
-        .first_by_type(office_oxide::core::relationships::rel_types::SLIDE)
-        .is_none()
+    doc.as_pptx().is_some_and(|pptx| {
+        pptx.slides.is_empty()
+            && pptx.presentation.slides.is_empty()
+            && pptx.unreadable_parts.is_empty()
+    })
 }
 
 /// Read from `reader` into `buf` (which may already hold a prefix) until EOF
@@ -1434,25 +1510,77 @@ pub fn provisional_read_ceiling(
 ///
 /// - `Err(refusal)`: the probed format is on a row anydoc cannot serve
 ///   (the pdf row, the office row — the refusal names the container, so
-///   an OLE workbook says `xls`). The binding raises it under the GIL,
-///   before the detach and before the read: the eight PDF-only siblings'
+///   an OLE workbook says `xls`). The binding raises it after the capability
+///   probe and before the authoritative read: the eight PDF-only siblings'
 ///   exact ordering, which this surface could not keep while its refusal
 ///   needed a resolved format. (§6's resolve-first clause is why the
 ///   probe cannot fire on an unresolvable prefix — a refusal cannot name
 ///   a format it has not resolved.)
-/// - `Ok(None)`: the probe could not resolve the format. The core's
-///   authoritative `resolve` — on the real bytes, post-read — stays the
-///   only truth; whatever refusal fires there fires then.
+/// - `Ok(None)`: the probe could not resolve the format, or has only an
+///   extension answer for a ZIP whose directory lies beyond the prefix and
+///   could not be read either. The core's authoritative `resolve` — on the
+///   real bytes, post-read — stays the only truth; whatever refusal fires
+///   there fires then.
 /// - `Ok(Some(kind))`: resolved, and the row serves this backend.
+///
 pub fn probe_geometry_capability(
     bytes: &[u8],
     name_hint: Option<&str>,
     format: Option<&str>,
     backend: Backend,
 ) -> Result<Option<Kind>, DocumentError> {
-    match resolve(bytes, name_hint, format) {
-        Err(_) => Ok(None),
-        Ok(kind) => geometry_engine(kind, backend, bytes).map(|_| Some(kind)),
+    probe_geometry_capability_with_container(bytes, name_hint, format, backend, None)
+}
+
+/// Container-aware twin of [`probe_geometry_capability`] for the payload's
+/// retained-file probe. `container` is the kind a ZIP container's own
+/// directory named when the file extends past the prefix
+/// ([`sniff_late_zip_container`]): the authority over either an extension-only
+/// answer or a footer belonging to an embedded archive in that prefix.
+#[doc(hidden)]
+pub fn probe_geometry_capability_with_container(
+    bytes: &[u8],
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    container: Option<Kind>,
+) -> Result<Option<Kind>, DocumentError> {
+    match probe_resolved_kind(bytes, name_hint, format, container) {
+        Some(kind) => geometry_engine(kind, backend, bytes).map(|_| Some(kind)),
+        None => Ok(None),
+    }
+}
+
+/// The shared resolution body of the two capability probes
+/// ([`probe_geometry_capability`], [`probe_structure_capability`]): an outer
+/// ZIP container's answer wins whenever supplied, because a bounded prefix can
+/// contain an embedded archive's footer; otherwise the prefix's authoritative
+/// content, explicit format, or extension answer applies. `None` = nothing
+/// resolved, so the probe defers to the core's whole-document resolve.
+fn probe_resolved_kind(
+    bytes: &[u8],
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    container: Option<Kind>,
+) -> Option<Kind> {
+    let zip_prefix = bytes.starts_with(&ZIP_LOCAL_HEADER_SIG);
+    if zip_prefix
+        && format.is_none()
+        && let Some(kind) = container
+    {
+        // A footer in a bounded prefix may belong to an embedded archive;
+        // the outer container's own directory is the stronger authority.
+        return Some(kind);
+    }
+    match resolve_with_authority(bytes, name_hint, format) {
+        Ok((kind, true)) => Some(kind),
+        // Only the extension answered, and the extension is what a misleading
+        // suffix gets wrong: a ZIP's own directory is the authority there, and
+        // without it the capability decision still defers to the full read.
+        Ok((_, false)) if zip_prefix => container,
+        Ok((kind, false)) => Some(kind),
+        Err(_) if zip_prefix => container,
+        Err(_) => None,
     }
 }
 
@@ -1467,14 +1595,15 @@ pub fn probe_geometry_capability(
 /// renamed `.pdf` or `.html`) — use the 32 MiB default (taking strict
 /// precedence if resolved in either the newline-trimmed head or the untrimmed
 /// prefix). The pdf row (pdf_oxide's own limits govern) and the other
-/// no-geometry rows (including ZIP-based ODT/ODS/ODP/EPUB packages whose
-/// central directory sits past the sniff prefix) carry NO default ceiling: an
-/// unbounded-prefix 40 MiB HTML or ODT is answered `[None]`, not refused, on
-/// this surface, `path=` and `data=` alike (the parity the conversion table's
-/// ceiling broke). An explicit `max_bytes` still binds everywhere, pre-read —
+/// no-geometry rows resolved from the supplied prefix carry NO default ceiling:
+/// an unbounded-prefix 40 MiB HTML or resolved ODT is answered `[None]`, not
+/// refused, on this surface (the parity the conversion table's ceiling broke).
+/// The container-aware twin extends that parity to a ZIP whose directory lies
+/// past the prefix. An explicit `max_bytes` still binds everywhere, pre-read —
 /// this function is only consulted under `None`. An unresolvable prefix meters
 /// — the safe direction (the office leg's post-read default still binds if the
 /// full bytes resolve there), the conversion twin's own bias.
+///
 pub fn provisional_geometry_read_ceiling(
     prefix: &[u8],
     name_hint: Option<&str>,
@@ -1482,46 +1611,84 @@ pub fn provisional_geometry_read_ceiling(
     backend: Backend,
     fallback: usize,
 ) -> usize {
+    provisional_geometry_read_ceiling_with_container(
+        prefix, name_hint, format, backend, fallback, None,
+    )
+}
+
+/// Container-aware twin of [`provisional_geometry_read_ceiling`] for the
+/// payload's retained-file read. `container` is the ZIP kind the file's own
+/// directory named when the file extends past the prefix
+/// ([`sniff_late_zip_container`]). It outranks the prefix under `format=None`:
+/// the prefix may offer only the file's extension, or a complete footer from an
+/// embedded archive rather than the outer package. Without it the ZIP signature
+/// rule above has to assume the metered direction, which refuses a valid 40 MiB
+/// `.pdf`-named ODT during the read.
+#[doc(hidden)]
+pub fn provisional_geometry_read_ceiling_with_container(
+    prefix: &[u8],
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    fallback: usize,
+    container: Option<Kind>,
+) -> usize {
     resolve_provisional_ceiling(prefix, fallback, |bytes| {
-        if format.is_none() && has_metered_container_signature(bytes) {
-            // Every supported OLE format (`doc`/`xls`/`ppt`/`msg`) is metered
-            // on the geometry spine, as are ZIP office containers and
-            // containers mislabeled with non-ZIP extensions (such as `.pdf` or
-            // `.html`). Only ZIP packages resolving to a ZIP-backed non-`msg`
-            // no-geometry row (`geometry_engine == Ok(None)`: ODT/ODS/ODP/EPUB)
-            // stay unmetered so large packages whose central directory sits
-            // past the sniff prefix preserve `path=`/`data=` parity.
-            if bytes.starts_with(&ZIP_LOCAL_HEADER_SIG)
-                && resolve(bytes, name_hint, None).is_ok_and(|kind| {
-                    kind.is_zip_container()
-                        && kind != Kind::Msg
-                        && matches!(geometry_engine(kind, backend, bytes), Ok(None))
-                })
-            {
-                return Some(ProvisionalLane::Unmetered);
+        if format.is_none() {
+            if let Some(kind) = container {
+                return geometry_provisional_lane(bytes, kind, backend);
             }
-            return Some(ProvisionalLane::Metered);
+            if has_metered_container_signature(bytes) {
+                // Every supported OLE format (`doc`/`xls`/`ppt`/`msg`) is metered
+                // on the geometry spine, as are ZIP office containers and
+                // containers mislabeled with non-ZIP extensions (such as `.pdf` or
+                // `.html`). Only ZIP packages resolving to a ZIP-backed non-`msg`
+                // no-geometry row (`geometry_engine == Ok(None)`: ODT/ODS/ODP/EPUB)
+                // stay unmetered so large packages whose central directory sits
+                // past the sniff prefix preserve `path=`/`data=` parity.
+                if bytes.starts_with(&ZIP_LOCAL_HEADER_SIG)
+                    && resolve(bytes, name_hint, None).is_ok_and(|kind| {
+                        kind.is_zip_container()
+                            && kind != Kind::Msg
+                            && matches!(geometry_engine(kind, backend, bytes), Ok(None))
+                    })
+                {
+                    return Some(ProvisionalLane::Unmetered);
+                }
+                return Some(ProvisionalLane::Metered);
+            }
         }
         let kind = resolve(bytes, name_hint, format).ok()?;
-        if kind == Kind::Msg {
-            return Some(ProvisionalLane::Metered);
-        }
-        match geometry_engine(kind, backend, bytes) {
-            Ok(Some(Engine::OfficeOxide)) => Some(ProvisionalLane::Metered),
-            Ok(Some(Engine::PdfOxide) | None) => Some(ProvisionalLane::Unmetered),
-            // `geometry_engine` only returns `PdfOxide`, `OfficeOxide`, `None`,
-            // or `Err(_)`; any other engine lane is unreachable and fails safe.
-            Ok(Some(_)) => Some(ProvisionalLane::Metered),
-            Err(_) => match geometry_engine(kind, Backend::Auto, bytes) {
-                // Under `Backend::Anydoc`, office formats return a capability
-                // refusal from `geometry_engine`; keep the office family
-                // metered so a newline-trimmed head falling back to a
-                // no-geometry extension never overrides an office prefix.
-                Ok(Some(Engine::OfficeOxide)) => Some(ProvisionalLane::Metered),
-                _ => None,
-            },
-        }
+        geometry_provisional_lane(bytes, kind, backend)
     })
+}
+
+/// One resolved kind's provisional lane on the geometry spine: the capability
+/// table's own answer, `Msg` carved out explicitly because that row runs no
+/// geometry engine yet must bound its OLE sniffing.
+fn geometry_provisional_lane(
+    bytes: &[u8],
+    kind: Kind,
+    backend: Backend,
+) -> Option<ProvisionalLane> {
+    if kind == Kind::Msg {
+        return Some(ProvisionalLane::Metered);
+    }
+    match geometry_engine(kind, backend, bytes) {
+        Ok(Some(Engine::OfficeOxide)) => Some(ProvisionalLane::Metered),
+        Ok(Some(Engine::PdfOxide) | None) => Some(ProvisionalLane::Unmetered),
+        // `geometry_engine` only returns `PdfOxide`, `OfficeOxide`, `None`,
+        // or `Err(_)`; any other engine lane is unreachable and fails safe.
+        Ok(Some(_)) => Some(ProvisionalLane::Metered),
+        Err(_) => match geometry_engine(kind, Backend::Auto, bytes) {
+            // Under `Backend::Anydoc`, office formats return a capability
+            // refusal from `geometry_engine`; keep the office family
+            // metered so a newline-trimmed head falling back to a
+            // no-geometry extension never overrides an office prefix.
+            Ok(Some(Engine::OfficeOxide)) => Some(ProvisionalLane::Metered),
+            _ => None,
+        },
+    }
 }
 
 /// Whether an explicit format NAME lands on the geometry table's
@@ -1536,33 +1703,37 @@ pub fn is_no_geometry_format(name: &str) -> bool {
         .is_some_and(|kind| geometry_engine(kind, Backend::Auto, &[]).ok() == Some(None))
 }
 
-/// Resolve the format: the explicit name (any leading dot tolerated) beats
-/// the content markers, which beat the name hint's extension, and the
-/// extension resolves through the same [`Kind::from_name`] vocabulary the
-/// explicit name uses, so `file.xhtml`/`file.tsv`/`file.html` work by
+/// Resolve the format, recording whether the answer is authoritative rather
+/// than an extension-only fallback: the explicit name (any leading dot
+/// tolerated) beats the content markers, which beat the name hint's extension,
+/// and the extension resolves through the same [`Kind::from_name`] vocabulary
+/// the explicit name uses, so `file.xhtml`/`file.tsv`/`file.html` work by
 /// extension exactly as `format="xhtml"`/`"tsv"`/`"html"` do by name, with
 /// no second spelling table to keep in step (anydoc's own extension
 /// vocabulary rides inside `from_name`; its `from_path` adds nothing to
 /// it). `UnknownFormat` carries what was tried: the name hint when there
 /// was one, the no-hint doctrine's fix (an explicit `format=`) when the
-/// bytes came in bare.
-fn resolve(
+/// bytes came in bare. An explicit name and a content marker are final; an
+/// extension answer is not, because a container whose identifying metadata
+/// lies beyond these bytes can still displace it.
+fn resolve_with_authority(
     bytes: &[u8],
     name_hint: Option<&str>,
     format: Option<&str>,
-) -> Result<Kind, DocumentError> {
+) -> Result<(Kind, bool), DocumentError> {
     if let Some(named) = format {
         return Kind::from_name(named)
+            .map(|kind| (kind, true))
             .ok_or_else(|| DocumentError::UnknownFormat(format!("unknown format name {named:?}")));
     }
     if let Some(kind) = sniff_kind(bytes) {
-        return Ok(kind);
+        return Ok((kind, true));
     }
     if let Some(kind) = name_hint
         .and_then(|hint| hint.rsplit('.').next())
         .and_then(Kind::from_name)
     {
-        return Ok(kind);
+        return Ok((kind, false));
     }
     let what = match name_hint {
         Some(hint) => format!("unrecognized content and extension: {hint}"),
@@ -1573,6 +1744,15 @@ fn resolve(
             .into(),
     };
     Err(DocumentError::UnknownFormat(what))
+}
+
+/// The format alone: [`resolve_with_authority`] without the authority flag.
+fn resolve(
+    bytes: &[u8],
+    name_hint: Option<&str>,
+    format: Option<&str>,
+) -> Result<Kind, DocumentError> {
+    resolve_with_authority(bytes, name_hint, format).map(|(kind, _)| kind)
 }
 
 /// The content-marker sniffer: binary signatures first (with ZIP packages
@@ -1609,26 +1789,36 @@ fn sniff_kind(bytes: &[u8]) -> Option<Kind> {
 /// Skip leading UTF-8 whitespace without allocating or scanning past the first
 /// non-whitespace codepoint (invalid UTF-8 bytes decode as U+FFFD under lossy
 /// conversion and terminate leading whitespace immediately).
+///
+/// `0x0B` (vertical tab) is not `u8::is_ascii_whitespace` but is
+/// `char::is_whitespace`, so the ASCII skip names it explicitly to keep exact
+/// parity with [`str::trim_start`]. A leading non-ASCII byte is then decided by
+/// a four-byte window (the longest UTF-8 codepoint) instead of validating the
+/// rest of the buffer: every whitespace codepoint is at most three bytes, and a
+/// truncated or malformed sequence decodes as U+FFFD, which is not whitespace.
 fn skip_leading_utf8_whitespace(mut bytes: &[u8]) -> &[u8] {
     loop {
         let ascii_skip = bytes
             .iter()
-            .position(|b| !b.is_ascii_whitespace())
+            .position(|b| !(b.is_ascii_whitespace() || *b == 0x0B))
             .unwrap_or(bytes.len());
         bytes = &bytes[ascii_skip..];
-        let Some(chunk) = bytes.utf8_chunks().next() else {
+        let Some(&lead) = bytes.first() else {
             return bytes;
         };
-        let valid = chunk.valid();
-        if valid.is_empty() {
+        if lead.is_ascii() {
             return bytes;
         }
-        let trimmed = valid.trim_start();
-        let consumed = valid.len() - trimmed.len();
-        bytes = &bytes[consumed..];
-        if !trimmed.is_empty() {
+        let Some(chunk) = bytes[..bytes.len().min(4)].utf8_chunks().next() else {
+            return bytes;
+        };
+        let Some(ch) = chunk.valid().chars().next() else {
+            return bytes;
+        };
+        if !ch.is_whitespace() {
             return bytes;
         }
+        bytes = &bytes[ch.len_utf8()..];
     }
 }
 
@@ -1810,7 +2000,8 @@ fn looks_like_csv(bytes: &[u8]) -> bool {
 ///    and inflate-ratio caps plus a 2 GiB package-wide account, tors
 ///    independently enforces its stricter 512 MiB total ceiling before
 ///    parsing): it re-inflates every part itself, each under a hard
-///    `take(ceiling + 1)`, counts the bytes through a 64 KiB scratch
+///    `take(remaining + 1)` where `remaining` is what the earlier parts
+///    left of the ceiling, counts the bytes through a 64 KiB scratch
 ///    (nothing is ever materialized at part size), and refuses when the
 ///    running sum passes the ceiling. office_oxide reads a subset of the
 ///    entries audited here, so a container this audit passes cannot hand
@@ -1845,6 +2036,14 @@ fn looks_like_csv(bytes: &[u8]) -> bool {
 /// office_oxide reads them through its own CFB reader, whose sector
 /// addressing is bounded by the input length.
 fn audit_oxide_container(bytes: &[u8]) -> Result<(), DocumentError> {
+    audit_oxide_container_within(bytes, OXIDE_MAX_TOTAL_DECOMPRESSED)
+}
+
+/// [`audit_oxide_container`] against an explicit total-inflate ceiling.
+/// Production always passes [`OXIDE_MAX_TOTAL_DECOMPRESSED`]; the tests
+/// drive fixture-scale ceilings so the remaining-budget arithmetic runs
+/// over real containers instead of 512 MiB of inflated bytes.
+fn audit_oxide_container_within(bytes: &[u8], ceiling: u64) -> Result<(), DocumentError> {
     if is_ole_container(bytes) {
         return Ok(());
     }
@@ -1856,7 +2055,7 @@ fn audit_oxide_container(bytes: &[u8]) -> Result<(), DocumentError> {
     let mut declared_total: u64 = 0;
     for part in &parts {
         declared_total = declared_total.saturating_add(part.uncompressed_size);
-        if declared_total > OXIDE_MAX_TOTAL_DECOMPRESSED {
+        if declared_total > ceiling {
             return Err(Convert(format!(
                 "office_oxide: decompression limit exceeded: part '{}' declares {} uncompressed \
                  bytes ({} across all parts), over this lane's {}-byte total ceiling across all \
@@ -1864,21 +2063,26 @@ fn audit_oxide_container(bytes: &[u8]) -> Result<(), DocumentError> {
                 String::from_utf8_lossy(part.name),
                 part.uncompressed_size,
                 declared_total,
-                OXIDE_MAX_TOTAL_DECOMPRESSED,
+                ceiling,
             )));
         }
     }
     // Stage 2: the inflated bytes themselves, the bound the declared sizes
-    // cannot give.
+    // cannot give. Each part inflates only up to the budget the earlier
+    // parts left (`remaining + 1` bytes, the one byte past the ceiling that
+    // proves the breach), so the work here is bounded by the ceiling rather
+    // than by parts × per-part cap.
     let mut inflated_total: u64 = 0;
     for part in &parts {
-        inflated_total = inflated_total.saturating_add(part_inflated_bytes(bytes, part)?);
-        if inflated_total > OXIDE_MAX_TOTAL_DECOMPRESSED {
+        let remaining = ceiling.saturating_sub(inflated_total);
+        inflated_total =
+            inflated_total.saturating_add(part_inflated_bytes(bytes, part, remaining)?);
+        if inflated_total > ceiling {
             return Err(Convert(format!(
                 "office_oxide: decompression limit exceeded: the container's parts inflate past \
                  this lane's {}-byte ceiling across all parts while their declared sizes sum to \
                  only {} (a declared size does not bound what a part inflates to)",
-                OXIDE_MAX_TOTAL_DECOMPRESSED, declared_total,
+                ceiling, declared_total,
             )));
         }
     }
@@ -1936,6 +2140,13 @@ fn max_audited_cd_records(len: usize) -> u64 {
 /// audited. Cumulative record walks across non-subsumed candidates are bounded
 /// by [`max_audited_cd_records`] and fail closed if exceeded.
 fn zip_parts(bytes: &[u8]) -> Result<Option<Vec<ZipPart<'_>>>, DocumentError> {
+    zip_parts_with_index(EocdScanIndex::new(bytes, 0))
+}
+
+fn zip_parts_with_index<'a>(
+    mut index: EocdScanIndex<'a>,
+) -> Result<Option<Vec<ZipPart<'a>>>, DocumentError> {
+    let bytes = index.bytes;
     let unauditable = |why: &str| {
         Convert(format!(
             "office_oxide: the container's zip directory did not parse under this lane's \
@@ -1961,7 +2172,19 @@ fn zip_parts(bytes: &[u8]) -> Result<Option<Vec<ZipPart<'_>>>, DocumentError> {
             continue;
         }
         saw_signature = true;
-        let Some(found) = resolve_eocd(bytes, pos) else {
+        let Some(found) = (match resolve_eocd(&mut index, pos) {
+            Ok(found) => found,
+            Err(EocdIndexError::LimitExceeded) => {
+                return Err(unauditable(
+                    "end-of-directory candidates exceed this lane's signature-index budget",
+                ));
+            }
+            Err(EocdIndexError::OutOfMemory) => {
+                return Err(unauditable(
+                    "insufficient memory to build this lane's end-of-directory signature index",
+                ));
+            }
+        }) else {
             // The reader rejects this candidate (its disks, its comment,
             // its zip64 follow-ups) and tries an earlier signature: so
             // does this scan. Rejection is never silent acceptance of the
@@ -2050,11 +2273,39 @@ fn zip_parts(bytes: &[u8]) -> Result<Option<Vec<ZipPart<'_>>>, DocumentError> {
     }
 }
 
+/// The bytes one ZIP directory walk may read, with the offset those bytes sit
+/// at in the input they came from.
+///
+/// The whole-input callers ([`zip_parts`], [`sniff_zip_bounded`]) pass the
+/// input itself at base zero, so a declared archive offset is already its own
+/// buffer index. [`sniff_late_zip_container`] passes a bounded TAIL window of
+/// a file whose central directory lies past the sniff prefix: `base` is that
+/// window's offset, so a declared offset translates into the window with one
+/// subtraction, and a container whose directory starts BEFORE the window is a
+/// candidate this walk cannot see (nothing resolves there: the safe
+/// direction, since an unresolved container keeps the conservative ceiling).
+struct ZipWindow<'a> {
+    bytes: &'a [u8],
+    base: u64,
+}
+
+impl<'a> ZipWindow<'a> {
+    /// The whole input, at base zero.
+    fn whole(bytes: &'a [u8]) -> Self {
+        Self { bytes, base: 0 }
+    }
+}
+
 /// Match `zip::ZipArchive`'s first-accepting EOCD resolution under strict
 /// entry-count and record-walk bounds so sniffing never materializes an
 /// unbounded directory table.
-fn first_eocd_zip_parts(bytes: &[u8]) -> Option<Vec<ZipPart<'_>>> {
+fn first_eocd_zip_parts(window: ZipWindow<'_>) -> Option<Vec<ZipPart<'_>>> {
+    first_eocd_zip_parts_with_index(EocdScanIndex::new(window.bytes, window.base))
+}
+
+fn first_eocd_zip_parts_with_index<'a>(mut index: EocdScanIndex<'a>) -> Option<Vec<ZipPart<'a>>> {
     const SNIFF_MAX_ZIP_ENTRIES: u64 = 100_000;
+    let bytes = index.bytes;
     let max_total_records = max_audited_cd_records(bytes.len());
     let mut walked_records: u64 = 0;
     let mut seen_dirs: HashMap<(usize, u64), DirState> = HashMap::new();
@@ -2070,7 +2321,10 @@ fn first_eocd_zip_parts(bytes: &[u8]) -> Option<Vec<ZipPart<'_>>> {
             records,
             base,
             delta,
-        }) = resolve_eocd(bytes, pos)
+        }) = (match resolve_eocd(&mut index, pos) {
+            Ok(found) => found,
+            Err(_) => return None,
+        })
         else {
             continue;
         };
@@ -2121,15 +2375,131 @@ fn first_eocd_zip_parts(bytes: &[u8]) -> Option<Vec<ZipPart<'_>>> {
     None
 }
 
-/// Bounded ZIP format sniffer: inspects only the small package metadata
+/// Bounded ZIP format sniffer: walks the whole input's directory and
+/// classifies it with [`sniff_zip_parts`].
+fn sniff_zip_bounded(bytes: &[u8]) -> Option<Kind> {
+    let parts = first_eocd_zip_parts(ZipWindow::whole(bytes))?;
+    sniff_zip_parts(&parts, |part, cap| read_zip_part_bounded(bytes, part, cap))
+}
+
+/// The most of a file's tail [`sniff_late_zip_container`] materializes: room
+/// for the end-of-directory record (22 bytes plus its 64 KiB comment bound) and
+/// a central directory naming roughly twenty thousand entries at 46 fixed bytes
+/// each. A container whose directory is larger than this is not resolved here:
+/// its answer stays whatever the prefix gave, the conservative ceiling exactly
+/// as before this reader existed.
+const LATE_ZIP_WINDOW_BYTES: usize = 1024 * 1024;
+
+/// Resolve a ZIP container that a bounded prefix cannot: its central directory
+/// (and with it the `mimetype`/OPC metadata that names the format) lies past
+/// the sniff prefix, so the prefix has nothing but the file's extension to
+/// offer, and the extension is exactly what a misleading suffix gets wrong.
+///
+/// Reads only the container's bounded tail window and its small package
+/// metadata parts, through the same directory walk ([`first_eocd_zip_parts`])
+/// and classifier ([`sniff_zip_parts`]) the whole-input sniff uses, so there is
+/// one ZIP resolver and one classification rule in the tree. The `zip` crate's
+/// own directory reader is deliberately not used here either: it materializes
+/// every record with no cap, which is the amplification these bounds exist to
+/// stop. `file`'s cursor is left where it was found: the authoritative read
+/// splices from it.
+///
+/// `None` when nothing needs resolving (an explicit `format=` decides, the
+/// prefix is not a ZIP container, or the prefix already covers the whole
+/// input) and when the container's own directory does not resolve within the
+/// window. A marker found in a non-whole prefix is not sufficient: it may
+/// belong to an embedded archive rather than the outer package.
+///
+/// Both callers are the read's own decisions: the capability probe (so a
+/// refused row is refused before the read) and the provisional ceiling (so a
+/// ZIP-backed no-geometry row keeps its unmetered lane). Content beats a
+/// suffix either way: a `.pdf`-named ODT package is answered, and read, by its
+/// real row.
+pub fn sniff_late_zip_container(
+    file: &mut std::fs::File,
+    len: u64,
+    prefix: &[u8],
+    format: Option<&str>,
+) -> std::io::Result<Option<Kind>> {
+    use std::io::{Seek, SeekFrom};
+    if !zip_prefix_may_be_late(prefix, len, format) {
+        return Ok(None);
+    }
+    let saved = file.stream_position()?;
+    let resolved = read_late_zip_container(file, len);
+    // Restored before the outcome is returned, error or not: the caller's
+    // read continues from this cursor, so a cursor left anywhere else would
+    // splice the document from the wrong offset.
+    file.seek(SeekFrom::Start(saved))?;
+    resolved
+}
+
+/// Whether a ZIP prefix can be only an inner/early view of a larger file.
+/// A complete embedded archive's footer is not authoritative for the outer
+/// package when more bytes follow the prefix. Explicit formats and a prefix
+/// that already covers the whole input need no late-directory lookup.
+#[doc(hidden)]
+pub fn zip_prefix_may_be_late(prefix: &[u8], len: u64, format: Option<&str>) -> bool {
+    format.is_none() && len > prefix.len() as u64 && prefix.starts_with(&ZIP_LOCAL_HEADER_SIG)
+}
+
+/// The resident-byte twin of [`sniff_late_zip_container`]. Only the bounded
+/// tail directory and its capped metadata parts are inspected; the full input
+/// is never scanned by the probe. The part reader uses the whole slice solely
+/// to address local headers named by that directory.
+#[doc(hidden)]
+pub fn sniff_late_zip_bytes(bytes: &[u8], prefix: &[u8], format: Option<&str>) -> Option<Kind> {
+    if !zip_prefix_may_be_late(prefix, bytes.len() as u64, format) {
+        return None;
+    }
+    let window = bytes.len().min(LATE_ZIP_WINDOW_BYTES);
+    let base = bytes.len() - window;
+    let parts = first_eocd_zip_parts(ZipWindow {
+        bytes: &bytes[base..],
+        base: base as u64,
+    })?;
+    sniff_zip_parts(&parts, |part, cap| read_zip_part_bounded(bytes, part, cap))
+}
+
+/// [`sniff_late_zip_container`]'s read: the bounded tail window, its directory
+/// walk, and the metadata parts read back through the file.
+fn read_late_zip_container(file: &mut std::fs::File, len: u64) -> std::io::Result<Option<Kind>> {
+    use std::io::{Seek, SeekFrom};
+    // The cast is lossless: `min` bounds the length by the window constant.
+    let window = len.min(LATE_ZIP_WINDOW_BYTES as u64) as usize;
+    let base = len - window as u64;
+    file.seek(SeekFrom::Start(base))?;
+    let (tail, over) = read_bounded_into(&mut *file, Vec::new(), window)?;
+    if over {
+        // The file grew past the length this read was anchored to, so the
+        // window no longer ends at EOF and the walk's end-of-file rules do not
+        // hold: nothing resolves, and the ceiling keeps its conservative
+        // answer.
+        return Ok(None);
+    }
+    let Some(parts) = first_eocd_zip_parts(ZipWindow { bytes: &tail, base }) else {
+        return Ok(None);
+    };
+    Ok(sniff_zip_parts(&parts, |part, cap| {
+        read_zip_part_from_file(&mut *file, part, cap)
+    }))
+}
+
+/// The classification half of the bounded ZIP sniffer, over one walked
+/// directory: inspects only the small package metadata
 /// entries (`mimetype`, `_rels/.rels`, `[Content_Types].xml`,
 /// `META-INF/manifest.xml`) under tight per-part decompression caps, assembles
 /// a minimal stored-only ZIP from those bounded bytes plus zero-byte
 /// conventional-path presence markers, and delegates classification to
 /// `anydoc::Format::from_bytes`. Guarantees sniffing never inflates large
 /// document payloads or zip bombs into memory while preserving anydoc's full
-/// OPC/ODF/EPUB classification rules.
-fn sniff_zip_bounded(bytes: &[u8]) -> Option<Kind> {
+/// OPC/ODF/EPUB classification rules. `read_part` supplies one part's bytes
+/// under a cap: the in-memory lane slices the input the directory came from,
+/// the late-container lane seeks the file.
+fn sniff_zip_parts(
+    parts: &[ZipPart<'_>],
+    mut read_part: impl FnMut(&ZipPart<'_>, usize) -> BoundedPart,
+) -> Option<Kind> {
     const SNIFF_MIMETYPE_CAP: usize = 4 * 1024;
     const SNIFF_RELS_CAP: usize = 512 * 1024;
     const SNIFF_XML_CAP: usize = 2 * 1024 * 1024;
@@ -2144,12 +2514,11 @@ fn sniff_zip_bounded(bytes: &[u8]) -> Option<Kind> {
         b"META-INF/container.xml",
     ];
 
-    let parts = first_eocd_zip_parts(bytes)?;
     // Match `zip::ZipArchive::index_for_name`'s last-entry-wins HashMap order.
     let find_part = |name: &[u8]| parts.iter().rev().find(|part| part.name == name);
 
     if let Some(mime_part) = find_part(b"mimetype") {
-        match read_zip_part_bounded(bytes, mime_part, SNIFF_MIMETYPE_CAP) {
+        match read_part(mime_part, SNIFF_MIMETYPE_CAP) {
             BoundedPart::Ok(data) => {
                 let mini = build_stored_zip(&[(b"mimetype", data.as_slice())]);
                 return Format::from_bytes(&mini).map(Kind::from_anydoc);
@@ -2167,7 +2536,7 @@ fn sniff_zip_bounded(bytes: &[u8]) -> Option<Kind> {
         (b"META-INF/manifest.xml".as_slice(), SNIFF_XML_CAP),
     ] {
         if let Some(part) = find_part(name) {
-            match read_zip_part_bounded(bytes, part, cap) {
+            match read_part(part, cap) {
                 BoundedPart::Ok(data) => {
                     if name == b"_rels/.rels" {
                         has_rels = true;
@@ -2231,7 +2600,7 @@ fn sniff_zip_bounded(bytes: &[u8]) -> Option<Kind> {
         }
         let remaining = SNIFF_FALLBACK_TOTAL_CAP.saturating_sub(fallback_total);
         let cap = SNIFF_FALLBACK_PART_CAP.min(remaining);
-        if let BoundedPart::Ok(data) = read_zip_part_bounded(bytes, part, cap) {
+        if let BoundedPart::Ok(data) = read_part(part, cap) {
             fallback_total += data.len();
             fallback_count += 1;
             owned_entries.push((name, data));
@@ -2335,6 +2704,418 @@ struct ResolvedEocd {
     delta: u64,
 }
 
+const CENTRAL_SIG_STRIDE: usize = 1024;
+const MAX_CENTRAL_INDEX_ENTRIES: usize = 262_144; // 2 MiB of usize on 64-bit
+const MAX_ZIP64_INDEX_ENTRIES: usize = 65_536;
+
+/// Budget or allocation failure while constructing a bounded [`EocdScanIndex`]
+/// fallback table. Callers fail closed ([`zip_parts`] returns an unauditable
+/// error; [`first_eocd_zip_parts`] returns `None`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EocdIndexError {
+    OutOfMemory,
+    LimitExceeded,
+}
+
+/// Request-local bounded lazy signature index: one per [`zip_parts`] /
+/// [`first_eocd_zip_parts`] call, shared by every end-of-directory
+/// candidate that call resolves.
+///
+/// Every candidate asks the buffer the same two questions — where the
+/// central directory's records start, and which zip64 end record a locator
+/// names — and answering either by rescanning the whole buffer per
+/// candidate made a signature-flooded archive Theta(K x N).
+///
+/// Both lookups stay zero-allocation while their cumulative direct SIMD
+/// scans remain below `bytes.len()`, so normal ZIP32/ZIP64 archives,
+/// single-prepended archives, single-decoy inputs, and dense-hit multi-decoy
+/// inputs allocate nothing. Only once direct scans spend `bytes.len()` bytes
+/// does a lookup build its bounded fallback index once in O(N) time with
+/// fallible allocation:
+/// - ZIP32 fallback (`sparse_central_sigs`): stride-spaced central-signature
+///   offsets hard-capped at `MAX_CENTRAL_INDEX_ENTRIES` (<= 2 MiB entry payload
+///   on 64-bit), answering every query exactly in O(log M + stride) time.
+/// - ZIP64 (`zip64_first_match`): first matching record per valid ZIP64
+///   locator hard-capped at `MAX_ZIP64_INDEX_ENTRIES` (~2 MiB on 64-bit),
+///   answering every query in O(1) time.
+struct EocdScanIndex<'a> {
+    bytes: &'a [u8],
+    /// The offset `bytes` sits at in the input (zero for a whole-input walk).
+    /// Declared archive offsets are input-absolute, so the three sites that
+    /// compare one against a buffer position subtract this first; a declared
+    /// offset before `bytes` belongs to a candidate this walk cannot see.
+    base: u64,
+    /// Cumulative bytes scanned directly by [`Self::locate_cd_base`] before
+    /// constructing `sparse_central_sigs`.
+    direct_central_scan_bytes: usize,
+    /// Stride-spaced `PK\x01\x02` offsets `(stride, sigs)`, ascending, hard-
+    /// capped at [`MAX_CENTRAL_INDEX_ENTRIES`].
+    sparse_central_sigs: Option<(usize, Vec<usize>)>,
+    /// Cumulative bytes scanned directly by [`Self::first_zip64_record`]
+    /// before constructing `zip64_first_match`.
+    direct_zip64_scan_bytes: usize,
+    /// First matching `PK\x06\x06` record offset per valid ZIP64 locator
+    /// offset, hard-capped at [`MAX_ZIP64_INDEX_ENTRIES`].
+    zip64_first_match: Option<HashMap<usize, usize>>,
+    #[cfg(test)]
+    max_zip64_entries: usize,
+}
+
+impl<'a> EocdScanIndex<'a> {
+    fn new(bytes: &'a [u8], base: u64) -> Self {
+        Self {
+            bytes,
+            base,
+            direct_central_scan_bytes: 0,
+            sparse_central_sigs: None,
+            direct_zip64_scan_bytes: 0,
+            zip64_first_match: None,
+            #[cfg(test)]
+            max_zip64_entries: MAX_ZIP64_INDEX_ENTRIES,
+        }
+    }
+
+    fn max_zip64_entries(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.max_zip64_entries
+        }
+        #[cfg(not(test))]
+        {
+            MAX_ZIP64_INDEX_ENTRIES
+        }
+    }
+
+    /// Where the central directory's records actually start. `stated` is the
+    /// declared offset ALREADY translated into this walk's buffer coordinates
+    /// ([`resolve_zip32`] does that subtraction). The common
+    /// case is the declared offset itself, checked directly and without the
+    /// table (the direct check is not bounded by `limit`: a declared offset
+    /// one byte before the end record still wins here, as it always has). A
+    /// prepended container (the reader's prepend handling) moved the
+    /// records together, so the fallback is the reader's own move: the first
+    /// central-directory signature from the declared offset up to `limit`
+    /// that fits wholly before it, and every local offset shifts by the same
+    /// delta.
+    fn locate_cd_base(
+        &mut self,
+        stated: usize,
+        limit: usize,
+    ) -> Result<Option<usize>, EocdIndexError> {
+        let sig_len = ZIP_CENTRAL_SIG.len();
+        let Some(stated_end) = stated.checked_add(sig_len) else {
+            return Ok(None);
+        };
+        let Some(head) = self.bytes.get(stated..stated_end) else {
+            return Ok(None);
+        };
+        if head.starts_with(&ZIP_CENTRAL_SIG) {
+            return Ok(Some(stated));
+        }
+        let Some(window) = self.bytes.get(stated..limit) else {
+            return Ok(None);
+        };
+        if window.len() < sig_len {
+            return Ok(None);
+        }
+        if self.sparse_central_sigs.is_none() && self.direct_central_scan_bytes < self.bytes.len() {
+            return match memchr::memmem::find(window, &ZIP_CENTRAL_SIG) {
+                Some(rel) => {
+                    self.direct_central_scan_bytes = self
+                        .direct_central_scan_bytes
+                        .saturating_add(rel.saturating_add(sig_len));
+                    Ok(Some(stated + rel))
+                }
+                None => {
+                    self.direct_central_scan_bytes =
+                        self.direct_central_scan_bytes.saturating_add(window.len());
+                    Ok(None)
+                }
+            };
+        }
+        if self.sparse_central_sigs.is_none() {
+            self.build_sparse_central_sigs()?;
+        }
+        let (stride, sigs) = self
+            .sparse_central_sigs
+            .as_ref()
+            .expect("sparse_central_sigs initialized above");
+        let stride = *stride;
+        let idx = sigs.partition_point(|&sig| sig < stated);
+        if idx > 0 {
+            let prev = sigs[idx - 1];
+            // Any skipped signature s in (prev, prev + stride) ends at
+            // s + sig_len <= prev + stride + sig_len - 1.
+            let window_end = prev
+                .saturating_add(stride)
+                .saturating_add(sig_len - 1)
+                .min(limit);
+            if stated.saturating_add(sig_len) <= window_end
+                && let Some(rel) =
+                    memchr::memmem::find(&self.bytes[stated..window_end], &ZIP_CENTRAL_SIG)
+            {
+                return Ok(Some(stated + rel));
+            }
+        }
+        Ok(sigs
+            .get(idx)
+            .copied()
+            .filter(|&hit| hit.saturating_add(sig_len) <= limit))
+    }
+
+    fn build_sparse_central_sigs(&mut self) -> Result<(), EocdIndexError> {
+        let stride = self
+            .bytes
+            .len()
+            .div_ceil(MAX_CENTRAL_INDEX_ENTRIES)
+            .max(CENTRAL_SIG_STRIDE);
+        let mut sigs: Vec<usize> = Vec::new();
+        let mut pos = 0usize;
+        while pos < self.bytes.len() {
+            let Some(rel) = memchr::memmem::find(&self.bytes[pos..], &ZIP_CENTRAL_SIG) else {
+                break;
+            };
+            let sig = pos + rel;
+            sigs.try_reserve(1)
+                .map_err(|_| EocdIndexError::OutOfMemory)?;
+            sigs.push(sig);
+            pos = sig.saturating_add(stride);
+        }
+        self.sparse_central_sigs = Some((stride, sigs));
+        Ok(())
+    }
+
+    /// The first zip64 end record at or after `declared_start` before
+    /// `locator` that satisfies [`zip64_record_matches_locator`] for this
+    /// locator and its `locator_disk`.
+    ///
+    /// A record that matches here but fails its own disk/count consistency
+    /// checks in [`resolve_zip64`] hard-rejects the whole candidate without
+    /// continuing to later records, so storing only the first matching record
+    /// per valid locator is exact.
+    fn first_zip64_record(
+        &mut self,
+        locator: usize,
+        declared_start: usize,
+        locator_disk: u32,
+    ) -> Result<Option<usize>, EocdIndexError> {
+        if self.zip64_first_match.is_none() && self.direct_zip64_scan_bytes < self.bytes.len() {
+            let Some(window) = self.bytes.get(declared_start..locator) else {
+                return Ok(None);
+            };
+            for rel in memchr::memmem::find_iter(window, &ZIP64_EOCD_SIG) {
+                let record = declared_start + rel;
+                if zip64_record_matches_locator(
+                    self.bytes,
+                    self.base,
+                    record,
+                    locator,
+                    locator_disk,
+                ) {
+                    self.direct_zip64_scan_bytes = self
+                        .direct_zip64_scan_bytes
+                        .saturating_add(rel.saturating_add(ZIP64_EOCD_SIG.len()));
+                    return Ok(Some(record));
+                }
+            }
+            self.direct_zip64_scan_bytes =
+                self.direct_zip64_scan_bytes.saturating_add(window.len());
+            return Ok(None);
+        }
+        if self.zip64_first_match.is_none() {
+            self.build_zip64_first_match()?;
+        }
+        Ok(self
+            .zip64_first_match
+            .as_ref()
+            .and_then(|map| map.get(&locator).copied()))
+    }
+
+    fn build_zip64_first_match(&mut self) -> Result<(), EocdIndexError> {
+        let bytes = self.bytes;
+        let base = self.base;
+        let max_entries = self.max_zip64_entries();
+        let mut map: HashMap<usize, usize> = HashMap::new();
+        for record in memchr::memmem::find_iter(bytes, &ZIP64_EOCD_SIG) {
+            let Some(record_size) = le64(bytes, record + 4) else {
+                continue;
+            };
+            if record_size < 40 {
+                continue;
+            }
+            let Some(expected_locator) = (record as u64)
+                .checked_add(12)
+                .and_then(|v| v.checked_add(record_size))
+                .and_then(|v| usize::try_from(v).ok())
+            else {
+                continue;
+            };
+            if expected_locator > bytes.len() || map.contains_key(&expected_locator) {
+                continue;
+            }
+            let Some(eocd_pos) = expected_locator.checked_add(20) else {
+                continue;
+            };
+            let Some(ParsedEocd::Zip64 {
+                locator,
+                locator_disk,
+                declared_start,
+            }) = parse_eocd_candidate(bytes, base, eocd_pos)
+            else {
+                continue;
+            };
+            debug_assert_eq!(locator, expected_locator);
+            if record < declared_start {
+                continue;
+            }
+            if !zip64_record_matches_locator(bytes, base, record, locator, locator_disk) {
+                continue;
+            }
+            if map.len() >= max_entries {
+                return Err(EocdIndexError::LimitExceeded);
+            }
+            map.try_reserve(1)
+                .map_err(|_| EocdIndexError::OutOfMemory)?;
+            map.insert(locator, record);
+        }
+        self.zip64_first_match = Some(map);
+        Ok(())
+    }
+}
+
+/// Whether a `PK\x06\x06` record at `record` satisfies every per-position
+/// acceptance check for `locator` and `locator_disk` (a failed check here
+/// skips only this position and continues the forward search).
+///
+/// The record's own disk/count consistency (`disk != disk_with ||
+/// on_this_disk > count`) is deliberately NOT checked here: those checks
+/// hard-reject the entire candidate in [`resolve_zip64`].
+fn zip64_record_matches_locator(
+    bytes: &[u8],
+    base: u64,
+    record: usize,
+    locator: usize,
+    locator_disk: u32,
+) -> bool {
+    let Some(record_size) = le64(bytes, record + 4) else {
+        return false;
+    };
+    if record_size < 40 {
+        return false;
+    }
+    let Some(expected_locator) = (record as u64)
+        .checked_add(12)
+        .and_then(|v| v.checked_add(record_size))
+    else {
+        return false;
+    };
+    if expected_locator != locator as u64 {
+        return false;
+    }
+    // The fixed 56 bytes plus any extensible tail past the 44-byte minimum
+    // must fit before the end of file: the reader reads them off the
+    // whole-file cursor.
+    let Some(tail) = usize::try_from(record_size.saturating_sub(44)).ok() else {
+        return false;
+    };
+    let Some(record_end) = record.checked_add(56).and_then(|end| end.checked_add(tail)) else {
+        return false;
+    };
+    if record_end > bytes.len() {
+        return false;
+    }
+    let Some(disk_with) = le32(bytes, record + 20) else {
+        return false;
+    };
+    if disk_with != locator_disk {
+        return false;
+    }
+    // The directory has to fit before the record (the record is a buffer
+    // position, the declared directory offset is input-absolute).
+    let Some(count) = le64(bytes, record + 32) else {
+        return false;
+    };
+    let Some(cd_offset) = le64(bytes, record + 48) else {
+        return false;
+    };
+    (record as u64).saturating_add(base) >= count.saturating_mul(46).saturating_add(cd_offset)
+}
+
+/// Dispatch outcome of [`parse_eocd_candidate`]: either the zip32 ladder or the
+/// hard zip64 ladder with its locator already validated in buffer coordinates.
+enum ParsedEocd {
+    Zip32 {
+        on_this_disk: u64,
+        total: u64,
+        cd_offset: u64,
+    },
+    Zip64 {
+        locator: usize,
+        locator_disk: u32,
+        declared_start: usize,
+    },
+}
+
+/// Parse the fixed EOCD candidate at `eocd_pos` and apply the shared
+/// candidate- and locator-level acceptance checks in window coordinates
+/// (`base`).
+///
+/// Both [`resolve_eocd`] and [`EocdScanIndex::build_zip64_first_match`] call
+/// this helper so the direct and indexed paths share one acceptance gate.
+/// A zip64-capped candidate whose parseable locator fails `disks <= 1` or
+/// `declared_start < locator` returns `None` (hard rejection, no zip32
+/// fallback), matching the reader's ladder.
+fn parse_eocd_candidate(bytes: &[u8], base: u64, eocd_pos: usize) -> Option<ParsedEocd> {
+    if !bytes
+        .get(eocd_pos..eocd_pos.checked_add(ZIP_EOCD_SIG.len())?)?
+        .starts_with(&ZIP_EOCD_SIG)
+    {
+        return None;
+    }
+    let comment_len = usize::from(le16(bytes, eocd_pos + 20)?);
+    let end = eocd_pos.checked_add(22)?.checked_add(comment_len)?;
+    if end > bytes.len() {
+        return None;
+    }
+    let disk_num = le16(bytes, eocd_pos + 4)?;
+    let cd_disk = le16(bytes, eocd_pos + 6)?;
+    if disk_num != cd_disk {
+        // multi-disk: the reader's UnsupportedArchive, a candidate rejection
+        return None;
+    }
+    let on_this_disk = u64::from(le16(bytes, eocd_pos + 8)?);
+    let total = u64::from(le16(bytes, eocd_pos + 10)?);
+    let cd_size = le32(bytes, eocd_pos + 12)?;
+    let cd_offset = u64::from(le32(bytes, eocd_pos + 16)?);
+    // The reader's may_be_zip64: any one of the three sentinel fields puts
+    // the candidate on the zip64 ladder (a locator that fails to parse
+    // falls back to these zip32 values, the reader's own behavior).
+    let zip64_capped =
+        total == u64::from(u16::MAX) || cd_size == u32::MAX || cd_offset == u64::from(u32::MAX);
+    if zip64_capped
+        && let Some((locator_disk, declared_record, disks)) = read_zip64_locator(bytes, eocd_pos)
+    {
+        let locator = eocd_pos.checked_sub(20)?;
+        if disks > 1 {
+            return None;
+        }
+        let declared_start = usize::try_from(declared_record.checked_sub(base)?).ok()?;
+        if declared_start >= locator {
+            return None;
+        }
+        return Some(ParsedEocd::Zip64 {
+            locator,
+            locator_disk,
+            declared_start,
+        });
+    }
+    Some(ParsedEocd::Zip32 {
+        on_this_disk,
+        total,
+        cd_offset,
+    })
+}
+
 /// Resolve one end-of-directory candidate at `pos` under the reader's own
 /// acceptance ladder: the fixed fields must read (a truncated record is
 /// rejected), the comment must fit to the end of file (the reader's
@@ -2348,37 +3129,34 @@ struct ResolvedEocd {
 /// two field choices that are not what the record's names suggest: the
 /// record count comes from the on-this-disk field, and a total-entries
 /// of zero takes the reader's early accept whose directory starts at the
-/// declared offset itself.
-fn resolve_eocd(bytes: &[u8], pos: usize) -> Option<ResolvedEocd> {
-    let comment_len = le16(bytes, pos + 20)? as usize;
-    let end = pos.checked_add(22)?.checked_add(comment_len)?;
-    if end > bytes.len() {
-        return None;
+/// declared offset itself. The two whole-buffer scans this ladder needs
+/// come from the caller's [`EocdScanIndex`], built at most once per call
+/// after the direct-scan budget is spent.
+fn resolve_eocd(
+    index: &mut EocdScanIndex<'_>,
+    pos: usize,
+) -> Result<Option<ResolvedEocd>, EocdIndexError> {
+    match parse_eocd_candidate(index.bytes, index.base, pos) {
+        None => Ok(None),
+        Some(ParsedEocd::Zip32 {
+            on_this_disk,
+            total,
+            cd_offset,
+        }) => resolve_zip32(index, pos, on_this_disk, total, cd_offset),
+        Some(ParsedEocd::Zip64 {
+            locator,
+            locator_disk,
+            declared_start,
+        }) => resolve_zip64(index, locator, locator_disk, declared_start),
     }
-    if le16(bytes, pos + 4)? != le16(bytes, pos + 6)? {
-        // multi-disk: the reader's UnsupportedArchive, a candidate rejection
-        return None;
-    }
-    let on_this_disk = u64::from(le16(bytes, pos + 8)?);
-    let total = u64::from(le16(bytes, pos + 10)?);
-    let cd_size = le32(bytes, pos + 12)?;
-    let cd_offset = u64::from(le32(bytes, pos + 16)?);
-    // The reader's may_be_zip64: any one of the three sentinel fields puts
-    // the candidate on the zip64 ladder (a locator that fails to parse
-    // falls back to these zip32 values, the reader's own behavior).
-    let zip64_capped =
-        total == u64::from(u16::MAX) || cd_size == u32::MAX || cd_offset == u64::from(u32::MAX);
-    if zip64_capped && let Some(locator) = read_zip64_locator(bytes, pos) {
-        return resolve_zip64(bytes, pos, locator);
-    }
-    resolve_zip32(bytes, pos, on_this_disk, total, cd_offset)
 }
 
 /// The zip32 resolution, the reader's two paths. A nonzero total takes the
 /// search path: the directory cannot start at or after this record, and
 /// its first record is the first central signature from the declared
-/// offset up to this record (prepended junk moved the real directory
-/// forward; the delta that search computes rebases every local offset).
+/// offset up to this record ([`EocdScanIndex::locate_cd_base`]; prepended
+/// junk moved the real directory forward, and the delta that search
+/// computes rebases every local offset).
 /// The record count is the on-this-disk field unioned with the total: the
 /// reader counts records from the on-this-disk field alone (zip 8.6's
 /// CentralDirectoryInfo reads that field, not the total, the divergence
@@ -2390,45 +3168,59 @@ fn resolve_eocd(bytes: &[u8], pos: usize) -> Option<ResolvedEocd> {
 /// reader computes clamps to zero), and when it does not, the directory
 /// would start on this record's own signature, a magic mismatch the
 /// reader's record parse rejects the whole candidate for.
+///
+/// `cd_offset` is the declared (input-absolute) directory offset: it is
+/// translated into this walk's buffer coordinates before any comparison, and
+/// a directory that starts before the buffer is a candidate this walk cannot
+/// see. `delta` is the same shift in either frame, so the local offsets
+/// [`parse_cd_record`] rebases stay input-absolute.
 fn resolve_zip32(
-    bytes: &[u8],
+    index: &mut EocdScanIndex<'_>,
     pos: usize,
     on_this_disk: u64,
     total: u64,
     cd_offset: u64,
-) -> Option<ResolvedEocd> {
+) -> Result<Option<ResolvedEocd>, EocdIndexError> {
+    let Some(stated) = cd_offset
+        .checked_sub(index.base)
+        .and_then(|v| usize::try_from(v).ok())
+    else {
+        return Ok(None);
+    };
     if total == 0 {
         if on_this_disk == 0 {
             // The reader's empty archive: zero records walk, whatever the
             // declared offset was, and its missing-part error stands.
-            return Some(ResolvedEocd {
+            return Ok(Some(ResolvedEocd {
                 records: 0,
                 base: pos as u64,
                 delta: 0,
-            });
+            }));
         }
-        let base = cd_offset.max(pos as u64);
-        if base == pos as u64 {
-            return None;
+        let base = stated.max(pos);
+        if base == pos {
+            return Ok(None);
         }
-        return Some(ResolvedEocd {
+        return Ok(Some(ResolvedEocd {
             records: on_this_disk,
-            base,
+            base: base as u64,
             delta: 0,
-        });
+        }));
     }
-    if cd_offset >= pos as u64 {
+    if stated >= pos {
         // the reader's "Invalid CDFH offset in EOCD": the directory cannot
         // start at or after the end record on this path
-        return None;
+        return Ok(None);
     }
-    let base = locate_cd_base(bytes, cd_offset, pos)?;
-    let delta = base as u64 - cd_offset;
-    Some(ResolvedEocd {
+    let Some(base) = index.locate_cd_base(stated, pos)? else {
+        return Ok(None);
+    };
+    let delta = base as u64 - stated as u64;
+    Ok(Some(ResolvedEocd {
         records: on_this_disk.max(total),
         base: base as u64,
         delta,
-    })
+    }))
 }
 
 /// The zip64 end-of-directory locator, 20 bytes before the zip32 end
@@ -2469,107 +3261,59 @@ fn read_zip64_locator(bytes: &[u8], eocd_pos: usize) -> Option<(u32, u64, u32)> 
 /// On success the directory is EXACTLY the rebased offset (the zip64
 /// path does no first-signature search, unlike the zip32 one), and
 /// `delta` rebases every local offset.
+///
+/// The forward search is [`EocdScanIndex::first_zip64_record`]: either a
+/// direct SIMD scan while the direct budget remains, or an O(1) lookup in
+/// the bounded first-match-per-locator map. The record's own disk/count
+/// hard-rejection checks remain here so a rejecting first match always
+/// terminates the candidate.
+///
+/// Both declared offsets this branch reads (the locator's record offset and
+/// the record's directory offset) are input-absolute: each is translated into
+/// this walk's buffer coordinates before it meets a buffer position, and one
+/// that points before the buffer is a candidate this walk cannot see.
 fn resolve_zip64(
-    bytes: &[u8],
-    eocd_pos: usize,
-    (locator_disk, declared_record, disks): (u32, u64, u32),
-) -> Option<ResolvedEocd> {
-    let locator = eocd_pos.checked_sub(20)?;
-    // The reader's two locator-level candidate rejections.
-    if declared_record >= locator as u64 || disks > 1 {
-        return None;
+    index: &mut EocdScanIndex<'_>,
+    locator: usize,
+    locator_disk: u32,
+    declared_start: usize,
+) -> Result<Option<ResolvedEocd>, EocdIndexError> {
+    let bytes = index.bytes;
+    let window_base = index.base;
+    let Some(record) = index.first_zip64_record(locator, declared_start, locator_disk)? else {
+        // The locator parsed but no record resolved: the reader rejects the
+        // candidate outright: there is no zip32 fallback once the locator is
+        // parseable, the divergence the old optional-zip64 enrichment missed.
+        return Ok(None);
+    };
+    // The match is always at or after the declared offset, so the rebase
+    // cannot run backwards.
+    let delta = record as u64 - declared_start as u64;
+    let (Some(disk), Some(disk_with), Some(on_this_disk), Some(count), Some(cd_offset)) = (
+        le32(bytes, record + 16),
+        le32(bytes, record + 20),
+        le64(bytes, record + 24),
+        le64(bytes, record + 32),
+        le64(bytes, record + 48),
+    ) else {
+        return Ok(None);
+    };
+    // CentralDirectoryInfo's and read_central_header's checks: these
+    // reject the whole candidate, like the reader's retry ladder.
+    if disk != disk_with || on_this_disk > count {
+        return Ok(None);
     }
-    let start = usize::try_from(declared_record).ok()?;
-    let window = bytes.get(start..locator)?;
-    // Forward search for the record, first hit wins (the reader's
-    // OptimisticMagicFinder over the same window).
-    let mut probe = 0;
-    while let Some(hit) = memchr::memchr(0x06, &window[probe..]) {
-        let at = probe + hit;
-        probe = at + 1;
-        let Some(record) = at.checked_sub(3) else {
-            continue;
-        };
-        if !window[record..=at].starts_with(&ZIP64_EOCD_SIG) {
-            continue;
-        }
-        let record = start + record;
-        let delta = record as u64 - declared_record;
-        // try_read_eocd64's checks, in the reader's order; a failed check
-        // rejects this POSITION (the search continues), not the candidate.
-        let record_size = le64(bytes, record + 4)?;
-        if record_size < 40 {
-            continue;
-        }
-        if record_size.checked_add(12) != Some((locator - record) as u64) {
-            continue;
-        }
-        // The record's fixed 56 bytes plus any extensible tail past the
-        // 44-byte minimum must fit before the end of file: the reader
-        // reads them off the whole-file cursor.
-        let tail = record_size.saturating_sub(44) as usize;
-        let record_end = record.checked_add(56)?.checked_add(tail)?;
-        if record_end > bytes.len() {
-            continue;
-        }
-        let disk = le32(bytes, record + 16)?;
-        let disk_with = le32(bytes, record + 20)?;
-        if disk_with != locator_disk {
-            continue;
-        }
-        let on_this_disk = le64(bytes, record + 24)?;
-        let count = le64(bytes, record + 32)?;
-        let cd_offset = le64(bytes, record + 48)?;
-        if (record as u64) < count.saturating_mul(46).saturating_add(cd_offset) {
-            continue;
-        }
-        // CentralDirectoryInfo's and read_central_header's checks: these
-        // reject the whole candidate, like the reader's retry ladder.
-        if disk != disk_with || on_this_disk > count {
-            return None;
-        }
-        let base = cd_offset.checked_add(delta)?;
-        return Some(ResolvedEocd {
-            records: count,
-            base,
-            delta,
-        });
-    }
-    // The locator parsed but no record resolved: the reader rejects the
-    // candidate outright: there is no zip32 fallback once the locator is
-    // parseable, the divergence the old optional-zip64 enrichment missed.
-    None
-}
-
-/// Where the central directory's records actually start. The common case
-/// is the declared offset; a prepended container (the reader's prepend
-/// handling) moved them together, so the fallback is the reader's own
-/// move: the first central-directory signature between the declared
-/// offset and the end record, and every local offset shifts by the same
-/// delta. The search anchors on the signature's LAST byte (0x02) and
-/// matches the four bytes ENDING there; anchoring on the first byte and
-/// matching forward, or matching AT the anchor, finds nothing (the
-/// signature never starts with its own last byte), which is exactly how
-/// the prepended shape used to die unauditable before this was pinned.
-fn locate_cd_base(bytes: &[u8], cd_offset: u64, limit: usize) -> Option<usize> {
-    let stated = usize::try_from(cd_offset).ok()?;
-    let stated_end = stated.checked_add(4)?;
-    if bytes.get(stated..stated_end)?.starts_with(&ZIP_CENTRAL_SIG) {
-        return Some(stated);
-    }
-    let window = bytes.get(stated..limit)?;
-    let mut probe = 0;
-    while let Some(hit) = memchr::memchr(0x02, &window[probe..]) {
-        let at = probe + hit;
-        probe = at + 1;
-        let Some(sig) = at.checked_sub(3) else {
-            continue;
-        };
-        if window[sig..=at].starts_with(&ZIP_CENTRAL_SIG) {
-            return Some(stated + sig);
-        }
-    }
-    None
+    let Some(base) = cd_offset
+        .checked_sub(window_base)
+        .and_then(|v| v.checked_add(delta))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(ResolvedEocd {
+        records: count,
+        base,
+        delta,
+    }))
 }
 
 /// One central-directory record: the fields the audit consumes plus the
@@ -2745,6 +3489,20 @@ fn zip64_extra(extra: &[u8], uncompressed: u64, compressed: u64, header_start: u
     }
 }
 
+/// Where a part's compressed bytes begin, relative to its local header: the 30
+/// fixed header bytes plus that header's own name and extra-field lengths,
+/// which can differ from the central record's and are therefore read from the
+/// header itself. `None` when the fixed fields do not read or the bytes there
+/// are not a local file header.
+fn local_header_data_offset(fixed: &[u8]) -> Option<usize> {
+    if !fixed.starts_with(&ZIP_LOCAL_HEADER_SIG) {
+        return None;
+    }
+    let name_len = le16(fixed, 26)? as usize;
+    let extra_len = le16(fixed, 28)? as usize;
+    30usize.checked_add(name_len)?.checked_add(extra_len)
+}
+
 /// Locate a ZIP part's compressed byte span through its local file header.
 fn part_compressed_span<'a>(
     bytes: &'a [u8],
@@ -2764,16 +3522,8 @@ fn part_compressed_span<'a>(
         ))
     })?;
     let data_start = (|| {
-        let fixed_end = header.checked_add(30)?;
-        if !bytes
-            .get(header..fixed_end)?
-            .starts_with(&ZIP_LOCAL_HEADER_SIG)
-        {
-            return None;
-        }
-        let name_len = le16(bytes, header + 26)? as usize;
-        let extra_len = le16(bytes, header + 28)? as usize;
-        fixed_end.checked_add(name_len)?.checked_add(extra_len)
+        let fixed = bytes.get(header..header.checked_add(30)?)?;
+        header.checked_add(local_header_data_offset(fixed)?)
     })()
     .ok_or_else(|| {
         Convert(format!(
@@ -2792,24 +3542,32 @@ fn part_compressed_span<'a>(
 }
 
 /// The bytes one part inflates to, counted (never materialized: the only
-/// buffer is a 64 KiB scratch) under a hard per-part
-/// `take(ceiling + 1)`. The span is the reader's own: data located
-/// through the LOCAL header (its name/extra lengths are the ones that
-/// matter and can differ from the central record's), sized by the
-/// central directory's compressed size, which is what the reader's
-/// `find_content` takes its compressed stream to. An entry the audit
-/// cannot bound (encrypted, an unsupported compression method: both are
-/// reader errors today) is refused here, before it can reach the engine.
-fn part_inflated_bytes(bytes: &[u8], part: &ZipPart<'_>) -> Result<u64, DocumentError> {
+/// buffer is a 64 KiB scratch) under a hard
+/// `take(remaining + 1)`. `remaining` is what the parts audited before this
+/// one left of the ceiling: stopping one byte past it is enough for the
+/// caller to refuse, so a container of many parts inflates at most
+/// `ceiling + 1` bytes in total instead of `ceiling + 1` per part. The span
+/// is the reader's own: data located through the LOCAL header (its
+/// name/extra lengths are the ones that matter and can differ from the
+/// central record's), sized by the central directory's compressed size,
+/// which is what the reader's `find_content` takes its compressed stream
+/// to. An entry the audit cannot bound (encrypted, an unsupported
+/// compression method: both are reader errors today) is refused here,
+/// before it can reach the engine.
+fn part_inflated_bytes(
+    bytes: &[u8],
+    part: &ZipPart<'_>,
+    remaining: u64,
+) -> Result<u64, DocumentError> {
     let span = part_compressed_span(bytes, part)?;
     match part.method {
         // Stored: the inflated bytes are the span.
         0 => Ok(span.len() as u64),
-        // Deflated: count the inflate under the per-part ceiling.
+        // Deflated: count the inflate under the remaining budget.
         8 => {
             use std::io::Read as _;
             let decoder = flate2::read::DeflateDecoder::new(span);
-            let mut capped = decoder.take(OXIDE_MAX_TOTAL_DECOMPRESSED + 1);
+            let mut capped = decoder.take(remaining.saturating_add(1));
             let mut scratch = [0u8; 64 * 1024];
             let mut count: u64 = 0;
             loop {
@@ -2855,42 +3613,90 @@ fn read_zip_part_bounded(bytes: &[u8], part: &ZipPart<'_>, cap: usize) -> Bounde
                 BoundedPart::Ok(span.to_vec())
             }
         }
-        8 => {
-            use std::io::Read as _;
-            let decoder = flate2::read::DeflateDecoder::new(span);
-            let mut capped = decoder.take((cap as u64).saturating_add(1));
-            let mut out = Vec::new();
-            let mut scratch = [0u8; 8 * 1024];
-            loop {
-                match capped.read(&mut scratch) {
-                    Ok(0) => return BoundedPart::Ok(out),
-                    Ok(n) => {
-                        if out.len().saturating_add(n) > cap {
-                            return BoundedPart::ExceedsCap;
-                        }
-                        out.extend_from_slice(&scratch[..n]);
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => return BoundedPart::Unreadable,
-                }
-            }
-        }
+        8 => inflate_bounded(flate2::read::DeflateDecoder::new(span), cap),
         _ => BoundedPart::Unreadable,
     }
 }
 
-/// The `backend="oxide"` office conversion: office_oxide's unified reader.
-/// Its `from_reader` takes the format explicitly, and anydoc's Excel kind
-/// covers both the xlsx family and legacy xls, so the shared container
-/// check ([`is_ole_container`]: the same one the reported name and sniff
-/// use) decides that one: the OLE signature is legacy, anything else (a
-/// ZIP local-file header) is OOXML. Takes the bytes owned: the container
-/// check borrows them, then they move into the `Cursor` whole: zero
-/// copies (convert() already owns the Vec; `from_reader`'s `Read + Seek +
-/// 'static` bound demands ownership of the reader, not a second copy of
-/// the bytes). Before any of that, the decompression audit
-/// ([`audit_oxide_container`]): office_oxide's own package-wide account is
-/// 2 GiB, so the seam's stricter 512 MiB total across parts is refused here.
+/// [`read_zip_part_bounded`]'s file twin: read one stored or deflated part
+/// through its LOCAL header (whose name/extra lengths can differ from the
+/// central record's, exactly as [`part_compressed_span`] reads them) by seeking
+/// the file the directory came from, into memory up to `cap` bytes and never
+/// trusting a declared size. Every unreadable header, encrypted part, or
+/// unsupported method is `Unreadable`, the sniff's "this part cannot help"
+/// answer.
+fn read_zip_part_from_file(
+    file: &mut std::fs::File,
+    part: &ZipPart<'_>,
+    cap: usize,
+) -> BoundedPart {
+    use std::io::{Read as _, Seek, SeekFrom};
+    if part.encrypted {
+        return BoundedPart::Unreadable;
+    }
+    if file.seek(SeekFrom::Start(part.header_start)).is_err() {
+        return BoundedPart::Unreadable;
+    }
+    let mut fixed = [0u8; 30];
+    if file.read_exact(&mut fixed).is_err() {
+        return BoundedPart::Unreadable;
+    }
+    let Some(offset) = local_header_data_offset(&fixed) else {
+        return BoundedPart::Unreadable;
+    };
+    let Some(data_start) = part.header_start.checked_add(offset as u64) else {
+        return BoundedPart::Unreadable;
+    };
+    if file.seek(SeekFrom::Start(data_start)).is_err() {
+        return BoundedPart::Unreadable;
+    }
+    match part.method {
+        0 => {
+            // Stored: the inflated bytes are the compressed span, read
+            // through the +1 sentinel that tells an over-cap part apart
+            // from one that merely fills the cap exactly.
+            let span = part.compressed_size.min(cap as u64 + 1);
+            let mut out = Vec::new();
+            if file.by_ref().take(span).read_to_end(&mut out).is_err() {
+                return BoundedPart::Unreadable;
+            }
+            if out.len() > cap {
+                BoundedPart::ExceedsCap
+            } else {
+                BoundedPart::Ok(out)
+            }
+        }
+        8 => inflate_bounded(
+            flate2::read::DeflateDecoder::new(file.by_ref().take(part.compressed_size)),
+            cap,
+        ),
+        _ => BoundedPart::Unreadable,
+    }
+}
+
+/// Inflate a deflated ZIP part into memory up to `cap` bytes, stopping at
+/// `cap + 1` without trusting declared sizes. `compressed` is the part's
+/// compressed stream: a sliced span in memory, a bounded file read otherwise.
+fn inflate_bounded<R: std::io::Read>(compressed: R, cap: usize) -> BoundedPart {
+    use std::io::Read as _;
+    let mut capped = compressed.take((cap as u64).saturating_add(1));
+    let mut out = Vec::new();
+    let mut scratch = [0u8; 8 * 1024];
+    loop {
+        match capped.read(&mut scratch) {
+            Ok(0) => return BoundedPart::Ok(out),
+            Ok(n) => {
+                if out.len().saturating_add(n) > cap {
+                    return BoundedPart::ExceedsCap;
+                }
+                out.extend_from_slice(&scratch[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return BoundedPart::Unreadable,
+        }
+    }
+}
+
 /// Maximum empty columns in an XLSX worksheet left uncompacted on
 /// `backend="oxide"`. Normal spreadsheets with a handful of leading or visual
 /// spacer columns keep their exact layout without cloning, while sparse sheets
@@ -2957,7 +3763,11 @@ fn compact_sparse_xlsx_columns(doc: &mut office_oxide::xlsx::XlsxDocument) {
     }
 }
 
-fn office_markdown(bytes: Vec<u8>, kind: Kind) -> Result<String, DocumentError> {
+/// Render the bytes on the office_oxide lane ([`render`]'s office arm and
+/// [`office_geometry`]'s single parse). The container audit is a refusal, so
+/// it runs on the borrowed bytes first; only the engine's `from_reader`
+/// bound forces the one copy.
+fn office_markdown(bytes: Cow<'_, [u8]>, kind: Kind) -> Result<String, DocumentError> {
     audit_oxide_container(&bytes)?;
     let format = match kind {
         Kind::Docx => office_oxide::DocumentFormat::Docx,
@@ -2979,7 +3789,7 @@ fn office_markdown(bytes: Vec<u8>, kind: Kind) -> Result<String, DocumentError> 
             ));
         }
     };
-    let doc = office_oxide::Document::from_reader(Cursor::new(bytes), format)
+    let doc = office_oxide::Document::from_reader(Cursor::new(bytes.into_owned()), format)
         .map_err(|e| Convert(format!("office_oxide: {e}")))?;
     if let Some(xlsx) = doc.as_xlsx()
         && xlsx_has_sparse_empty_columns(xlsx)
@@ -3020,6 +3830,21 @@ pub fn page_geometry(
     backend: Backend,
     options: &ConvertOptions,
 ) -> Result<Vec<Option<PageGeometry>>, DocumentError> {
+    page_geometry_cow(Cow::Owned(bytes), name_hint, format, backend, options)
+}
+
+/// [`page_geometry`], borrowing the caller's buffer: the geometry surfaces'
+/// binding entry, with [`to_markdown_with_cow`]'s copy contract. Only the
+/// office leg needs an owned container; the PDF leg's reader does too, and
+/// the no-geometry row answers without touching the bytes.
+#[doc(hidden)]
+pub fn page_geometry_cow(
+    bytes: Cow<'_, [u8]>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    options: &ConvertOptions,
+) -> Result<Vec<Option<PageGeometry>>, DocumentError> {
     let kind = resolve(&bytes, name_hint, format)?;
     let lane = geometry_engine(kind, backend, &bytes)?;
     if options.password.is_some() && kind != Kind::Pdf {
@@ -3039,7 +3864,8 @@ pub fn page_geometry(
             Ok(vec![None])
         }
         Some(Engine::PdfOxide) => {
-            let entries = pdf_impl::page_geometry(bytes, options.password).map_err(pdf_error)?;
+            let entries =
+                pdf_impl::page_geometry(bytes.into_owned(), options.password).map_err(pdf_error)?;
             Ok(entries
                 .into_iter()
                 .map(|entry| entry.map(PageGeometry::from_page_box))
@@ -3079,10 +3905,13 @@ pub fn page_geometry(
 /// conversion lane, and the parse's typed errors (an encrypted-OOXML CFB
 /// container named as such, a missing part) are the whole call's
 /// `ValueError`s, never `None`/`[]`.
-fn office_geometry(bytes: Vec<u8>, kind: Kind) -> Result<Vec<Option<PageGeometry>>, DocumentError> {
+fn office_geometry(
+    bytes: Cow<'_, [u8]>,
+    kind: Kind,
+) -> Result<Vec<Option<PageGeometry>>, DocumentError> {
     audit_oxide_container(&bytes)?;
-    // The Excel kind's container decision, taken while the bytes are
-    // still owned (the parse below moves them): the OLE signature is
+    // The Excel kind's container decision, taken on the borrowed bytes (the
+    // parse below takes the one copy): the OLE signature is
     // legacy xls, a ZIP package is xlsx — the same check the reported
     // name and the conversion lane's engine choice make.
     let legacy_xls = kind == Kind::Excel && is_ole_container(&bytes);
@@ -3102,7 +3931,7 @@ fn office_geometry(bytes: Vec<u8>, kind: Kind) -> Result<Vec<Option<PageGeometry
             return Err(Convert("office_oxide: unreachable kind".into()));
         }
     };
-    let doc = office_oxide::Document::from_reader(Cursor::new(bytes), format)
+    let doc = office_oxide::Document::from_reader(Cursor::new(bytes.into_owned()), format)
         .map_err(|e| Convert(format!("office_oxide: {e}")))?;
     match kind {
         // DOCX: the declared bit AND the size from the RAW sections
@@ -3276,6 +4105,27 @@ pub fn page_layout(
     pages: Option<Vec<usize>>,
     options: &ConvertOptions,
 ) -> Result<Vec<pdf_impl::PageLayoutData>, DocumentError> {
+    page_layout_cow(
+        Cow::Owned(bytes),
+        name_hint,
+        format,
+        backend,
+        pages,
+        options,
+    )
+}
+
+/// [`page_layout`], borrowing the caller's buffer: [`page_geometry_cow`]'s
+/// copy contract.
+#[doc(hidden)]
+pub fn page_layout_cow(
+    bytes: Cow<'_, [u8]>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    pages: Option<Vec<usize>>,
+    options: &ConvertOptions,
+) -> Result<Vec<pdf_impl::PageLayoutData>, DocumentError> {
     let kind = resolve(&bytes, name_hint, format)?;
     let lane = geometry_engine(kind, backend, &bytes)?;
     // The entry's provenance marker: the resolved format's vocabulary
@@ -3326,10 +4176,13 @@ pub fn page_layout(
                 images: Vec::new(),
             }])
         }
-        Some(Engine::PdfOxide) => {
-            pdf_impl::page_layout(bytes, pages.as_deref(), options.password, format_name)
-                .map_err(pages_error)
-        }
+        Some(Engine::PdfOxide) => pdf_impl::page_layout(
+            bytes.into_owned(),
+            pages.as_deref(),
+            options.password,
+            format_name,
+        )
+        .map_err(pages_error),
         Some(Engine::OfficeOxide) => {
             // The office leg parses the container into resident memory (the
             // same amplification class the conversion lane meters): the
@@ -3409,6 +4262,27 @@ pub fn page_tables(
     pages: Option<Vec<usize>>,
     options: &ConvertOptions,
 ) -> Result<Vec<pdf_impl::PageTablesData>, DocumentError> {
+    page_tables_cow(
+        Cow::Owned(bytes),
+        name_hint,
+        format,
+        backend,
+        pages,
+        options,
+    )
+}
+
+/// [`page_tables`], borrowing the caller's buffer: [`page_geometry_cow`]'s
+/// copy contract.
+#[doc(hidden)]
+pub fn page_tables_cow(
+    bytes: Cow<'_, [u8]>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    pages: Option<Vec<usize>>,
+    options: &ConvertOptions,
+) -> Result<Vec<pdf_impl::PageTablesData>, DocumentError> {
     let kind = resolve(&bytes, name_hint, format)?;
     let lane = geometry_engine(kind, backend, &bytes)?;
     // The entry's provenance marker: the resolved format's vocabulary
@@ -3452,10 +4326,13 @@ pub fn page_tables(
                 tables_refused: false,
             }])
         }
-        Some(Engine::PdfOxide) => {
-            pdf_impl::page_tables(bytes, pages.as_deref(), options.password, format_name)
-                .map_err(pages_error)
-        }
+        Some(Engine::PdfOxide) => pdf_impl::page_tables(
+            bytes.into_owned(),
+            pages.as_deref(),
+            options.password,
+            format_name,
+        )
+        .map_err(pages_error),
         Some(Engine::OfficeOxide) => {
             // The office leg parses the container into resident memory (the
             // same amplification class the conversion lane meters): the
@@ -3531,6 +4408,35 @@ pub fn page_images(
     decode: pdf_impl::ImageDecode,
     max_image_bytes: Option<u64>,
 ) -> Result<Vec<pdf_impl::PageImagesData>, DocumentError> {
+    page_images_cow(
+        Cow::Owned(bytes),
+        name_hint,
+        format,
+        backend,
+        pages,
+        options,
+        decode,
+        max_image_bytes,
+    )
+}
+
+/// [`page_images`], borrowing the caller's buffer: [`page_geometry_cow`]'s
+/// copy contract.
+#[doc(hidden)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the public page_images surface parameters"
+)]
+pub fn page_images_cow(
+    bytes: Cow<'_, [u8]>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    pages: Option<Vec<usize>>,
+    options: &ConvertOptions,
+    decode: pdf_impl::ImageDecode,
+    max_image_bytes: Option<u64>,
+) -> Result<Vec<pdf_impl::PageImagesData>, DocumentError> {
     let kind = resolve(&bytes, name_hint, format)?;
     let lane = geometry_engine(kind, backend, &bytes)?;
     // The entry's provenance marker: the resolved format's vocabulary
@@ -3566,7 +4472,7 @@ pub fn page_images(
             }])
         }
         Some(Engine::PdfOxide) => pdf_impl::page_images(
-            bytes,
+            bytes.into_owned(),
             pages.as_deref(),
             options.password,
             format_name,
@@ -3631,6 +4537,27 @@ pub fn page_text_chars(
     pages: Option<Vec<usize>>,
     options: &ConvertOptions,
 ) -> Result<Vec<pdf_impl::PageCharsData>, DocumentError> {
+    page_text_chars_cow(
+        Cow::Owned(bytes),
+        name_hint,
+        format,
+        backend,
+        pages,
+        options,
+    )
+}
+
+/// [`page_text_chars`], borrowing the caller's buffer: [`page_geometry_cow`]'s
+/// copy contract.
+#[doc(hidden)]
+pub fn page_text_chars_cow(
+    bytes: Cow<'_, [u8]>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    pages: Option<Vec<usize>>,
+    options: &ConvertOptions,
+) -> Result<Vec<pdf_impl::PageCharsData>, DocumentError> {
     let kind = resolve(&bytes, name_hint, format)?;
     let lane = geometry_engine(kind, backend, &bytes)?;
     let format_name = resolved_name(kind, &bytes);
@@ -3659,10 +4586,13 @@ pub fn page_text_chars(
                 chars: Vec::new(),
             }])
         }
-        Some(Engine::PdfOxide) => {
-            pdf_impl::page_text_chars(bytes, pages.as_deref(), options.password, format_name)
-                .map_err(pages_error)
-        }
+        Some(Engine::PdfOxide) => pdf_impl::page_text_chars(
+            bytes.into_owned(),
+            pages.as_deref(),
+            options.password,
+            format_name,
+        )
+        .map_err(pages_error),
         Some(Engine::OfficeOxide) => {
             let limit = options.max_bytes.unwrap_or(DEFAULT_ANYDOC_INPUT_LIMIT);
             if bytes.len() > limit {
@@ -4006,23 +4936,43 @@ fn structure_engine(
 /// from the name alone.
 ///
 /// - `Err(refusal)`: the probed format is on a refused row (naming the
-///   container: an OLE workbook says `xls`). The binding raises it under
-///   the GIL, before the detach and before the read: a
+///   container: an OLE workbook says `xls`). The binding raises it after the
+///   capability probe and before the authoritative read: a
 ///   positive content-resolve to a refused kind stops at the 64 KiB
-///   prefix and refuses, never reading the 32 MiB default first.
-/// - `Ok(None)`: the probe could not resolve the format. The core's
-///   authoritative `resolve` — on the real bytes, post-read — stays the
-///   only truth; whatever refusal fires there fires then.
+///   prefix (or at the container's own directory) and refuses, never
+///   reading the 32 MiB default first.
+/// - `Ok(None)`: the probe could not resolve the format, or has only an
+///   extension answer for a ZIP whose directory lies beyond the prefix and
+///   could not be read either. The core's authoritative `resolve` — on the
+///   real bytes, post-read — stays the only truth; whatever refusal fires
+///   there fires then.
 /// - `Ok(Some(kind))`: resolved, and the row serves this backend.
+///
 pub fn probe_structure_capability(
     bytes: &[u8],
     name_hint: Option<&str>,
     format: Option<&str>,
     backend: Backend,
 ) -> Result<Option<Kind>, DocumentError> {
-    match resolve(bytes, name_hint, format) {
-        Err(_) => Ok(None),
-        Ok(kind) => structure_engine(kind, backend, bytes).map(|_| Some(kind)),
+    probe_structure_capability_with_container(bytes, name_hint, format, backend, None)
+}
+
+/// Container-aware twin of [`probe_structure_capability`] for the payload's
+/// retained-file probe. `container` is the kind a ZIP container's own
+/// directory named when that directory lay past the prefix
+/// ([`sniff_late_zip_container`]), the same authority
+/// [`probe_geometry_capability_with_container`] consults.
+#[doc(hidden)]
+pub fn probe_structure_capability_with_container(
+    bytes: &[u8],
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    container: Option<Kind>,
+) -> Result<Option<Kind>, DocumentError> {
+    match probe_resolved_kind(bytes, name_hint, format, container) {
+        Some(kind) => structure_engine(kind, backend, bytes).map(|_| Some(kind)),
+        None => Ok(None),
     }
 }
 
@@ -4050,6 +5000,9 @@ pub struct StructureReport {
 /// binding layer wraps them in thin getter pyclasses the
 /// `PageGeometry` way. `isinstance(report.payload, DocxStructure)` is the
 /// Python narrowing.
+///
+/// Synced mirrors (keep variants in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum StructurePayload {
@@ -4069,6 +5022,9 @@ pub enum StructurePayload {
 /// [`DocxStructure::section_breaks`] counts; tables are nested payloads);
 /// the list is the anchor surface. Entries carry container anchors, never
 /// boxes — no coordinates anywhere.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
 #[derive(Clone, Debug, PartialEq, Default)]
 #[non_exhaustive]
 pub struct DocxStructure {
@@ -4112,6 +5068,9 @@ pub struct DocxStructure {
 /// exist for headings, `num_*`/`list_*` for list state (a numbered
 /// heading carries BOTH — kind alone is the discriminator), `table` for
 /// tables.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
 #[derive(Clone, Debug, PartialEq, Default)]
 #[non_exhaustive]
 pub struct DocxBlock {
@@ -4181,6 +5140,9 @@ pub struct DocxBlock {
 
 /// One DOCX table's grid. `cells` are present cells in row-major order;
 /// every grid position is either a cell's origin or covered by a span.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
 #[derive(Clone, Debug, PartialEq, Default)]
 #[non_exhaustive]
 pub struct DocxTable {
@@ -4275,6 +5237,9 @@ pub struct DocxImage {
 }
 
 /// The XLSX structure payload.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
 #[derive(Clone, Debug, PartialEq, Default)]
 #[non_exhaustive]
 pub struct XlsxStructure {
@@ -4332,6 +5297,9 @@ pub struct XlsxStructure {
 }
 
 /// One XLSX worksheet.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
 #[derive(Clone, Debug, PartialEq, Default)]
 #[non_exhaustive]
 pub struct XlsxSheet {
@@ -4544,6 +5512,9 @@ pub struct XlsxComment {
 /// `ConversionResult.tables`, whose `TableData` also carries the markdown
 /// rendering this surface discards; exposing both would double the table
 /// payload for zero information).
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
 #[derive(Clone, Debug, PartialEq, Default)]
 #[non_exhaustive]
 pub struct HtmlStructure {
@@ -4569,6 +5540,9 @@ pub struct HtmlStructure {
 /// a builder nothing in the convert path calls, and a future/unreachable
 /// variant mapping here is a typed `Convert` error, never a silent
 /// `kind=None`.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
 #[derive(Clone, Debug, PartialEq, Default)]
 #[non_exhaustive]
 pub struct HtmlNode {
@@ -4618,6 +5592,9 @@ pub struct HtmlNode {
 }
 
 /// One HTML table grid (the crate's `TableGrid`, verbatim shape).
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
 #[derive(Clone, Debug, PartialEq, Default)]
 #[non_exhaustive]
 pub struct HtmlGrid {
@@ -4720,6 +5697,21 @@ pub fn document_structure(
     backend: Backend,
     options: &StructureOptions,
 ) -> Result<StructureReport, DocumentError> {
+    document_structure_cow(Cow::Owned(bytes), name_hint, format, backend, options)
+}
+
+/// [`document_structure`], borrowing the caller's buffer: the structure
+/// surface's binding entry, with [`to_markdown_with_cow`]'s copy contract.
+/// Only the office leg (`Docx`/`Xlsx`) needs an owned container; the HTML
+/// and `.msg` legs read the caller's bytes in place.
+#[doc(hidden)]
+pub fn document_structure_cow(
+    bytes: Cow<'_, [u8]>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    options: &StructureOptions,
+) -> Result<StructureReport, DocumentError> {
     let kind = resolve(&bytes, name_hint, format)?;
     let lane = structure_engine(kind, backend, &bytes)?;
     if options.max_bytes.is_some_and(|limit| limit == 0) {
@@ -4757,7 +5749,7 @@ pub fn document_structure(
                     ));
                 }
             };
-            let doc = office_oxide::Document::from_reader(Cursor::new(bytes), format)
+            let doc = office_oxide::Document::from_reader(Cursor::new(bytes.into_owned()), format)
                 .map_err(|e| Convert(format!("office_oxide: {e}")))?;
             match kind {
                 Kind::Docx => {
@@ -6075,24 +7067,11 @@ mod docx_prose {
         budget: &mut usize,
         truncated: &mut bool,
     ) -> super::DocxTable {
-        // Each row's cells' starting columns: the gridSpan accumulation
-        // (the raw layer's `grid_starts` walk, re-derived with the same
-        // clamp).
-        let starts: Vec<Vec<usize>> = table
-            .rows
-            .iter()
-            .map(|row| {
-                let mut col = 0usize;
-                row.cells
-                    .iter()
-                    .map(|cell| {
-                        let start = col;
-                        col = col.saturating_add(grid_span(cell) as usize);
-                        start
-                    })
-                    .collect()
-            })
-            .collect();
+        // Each row's cells' starting columns, derived on demand: a row's
+        // index is materialized only when the walk visits it or looks
+        // below it (see [`ensure_starts`]), so a budget exhausted early
+        // never pays for the rows it never reaches.
+        let mut starts: Vec<Option<Vec<usize>>> = vec![None; table.rows.len()];
         let mut cells = Vec::new();
         'outer: for (row_index, row) in table.rows.iter().enumerate() {
             for (cell_index, cell) in row.cells.iter().enumerate() {
@@ -6101,7 +7080,7 @@ mod docx_prose {
                     break 'outer;
                 }
                 *budget -= 1;
-                let col = starts[row_index][cell_index];
+                let col = ensure_starts(table, &mut starts, row_index)[cell_index];
                 // A vMerge Restart spans the same-column Continue cells
                 // below it; a Continue cell is emitted as its own cell
                 // (disclosed as inside the Restart span), row span 1.
@@ -6114,10 +7093,16 @@ mod docx_prose {
                         let mut span = 1usize;
                         let mut below = row_index + 1;
                         while below < table.rows.len() {
-                            let Some(index) = starts[below].iter().position(|&start| start == col)
-                            else {
+                            // The row's starts are non-decreasing (each
+                            // cell spends at least one column), so the
+                            // binary search lands on the FIRST match
+                            // `position` would find — exact parity even
+                            // if saturating sums ever made them repeat.
+                            let below_starts = ensure_starts(table, &mut starts, below);
+                            let index = below_starts.partition_point(|&start| start < col);
+                            if below_starts.get(index) != Some(&col) {
                                 break;
-                            };
+                            }
                             let merged = &table.rows[below].cells[index];
                             match merged
                                 .properties
@@ -6154,6 +7139,30 @@ mod docx_prose {
                 .as_ref()
                 .and_then(|properties| properties.caption.clone()),
         }
+    }
+
+    /// Row `row_index`'s cell starting columns (the raw layer's
+    /// `grid_starts` walk, re-derived with the same clamp), materializing
+    /// the row's slot on first use and returning the cached slice after.
+    fn ensure_starts<'a>(
+        table: &Table,
+        starts: &'a mut [Option<Vec<usize>>],
+        row_index: usize,
+    ) -> &'a [usize] {
+        starts[row_index]
+            .get_or_insert_with(|| {
+                let mut col = 0usize;
+                table.rows[row_index]
+                    .cells
+                    .iter()
+                    .map(|cell| {
+                        let start = col;
+                        col = col.saturating_add(grid_span(cell) as usize);
+                        start
+                    })
+                    .collect()
+            })
+            .as_slice()
     }
 
     /// The cell's `w:gridSpan`, clamped to `1..=MAX_GRID_SPAN` (the raw
@@ -6334,7 +7343,9 @@ impl TokenSink for UnclosedScriptStyleSink {
 /// raw-text element (according to WHATWG HTML5 tokenization), close that
 /// element at EOF so downstream conversion strips its body instead of
 /// emitting raw script/stylesheet text. Runs the zero-DOM `html5ever`
-/// tokenizer (strictly linear in input length, immune to nesting depth).
+/// tokenizer (strictly linear in input length, immune to nesting depth) over
+/// bounded [`FEED_CHUNK`] slices, so peak memory is one feed window rather
+/// than a second copy of the document's tendril.
 fn close_unterminated_script_or_style(html: &str) -> Cow<'_, str> {
     if !may_contain_script_or_style(html) {
         return Cow::Borrowed(html);
@@ -6346,13 +7357,12 @@ fn close_unterminated_script_or_style(html: &str) -> Cow<'_, str> {
             ..Default::default()
         },
     );
-    let queue = BufferQueue::default();
-    queue.push_back(StrTendril::from(html));
-    loop {
-        match tokenizer.feed(&queue) {
-            TokenizerResult::Done => break,
-            TokenizerResult::Script(..) | TokenizerResult::EncodingIndicator(..) => continue,
-        }
+    let mut rest = html;
+    while !rest.is_empty() {
+        let end = feed_end(rest);
+        let (chunk, tail) = rest.split_at(end);
+        feed_chunk(&tokenizer, chunk);
+        rest = tail;
     }
     tokenizer.end();
     match tokenizer.sink.state.into_inner().open_rawtext {
@@ -6365,6 +7375,37 @@ fn close_unterminated_script_or_style(html: &str) -> Cow<'_, str> {
             Cow::Owned(closed)
         }
         None => Cow::Borrowed(html),
+    }
+}
+
+/// The lane's stream window: the tokenizer is fed — and a document the lane
+/// must transcode is decoded — in slices of this size, so the parser's working
+/// set and the decode buffer each stay at one 8 KiB window.
+const FEED_CHUNK: usize = 8 * 1024;
+
+/// The end of the next bounded feed into a stream tokenizer: at most
+/// [`FEED_CHUNK`] bytes, extended to the next character boundary so a feed is
+/// always a whole `&str` slice (the tokenizer reads characters, not bytes).
+fn feed_end(rest: &str) -> usize {
+    let mut end = FEED_CHUNK.min(rest.len());
+    while !rest.is_char_boundary(end) {
+        end += 1;
+    }
+    end
+}
+
+/// Drive `tokenizer` to `Done` over one fresh [`BufferQueue`], so the queue
+/// (and the tendril it owns) is released before the next feed.
+fn feed_chunk<S: TokenSink>(tokenizer: &Tokenizer<S>, chunk: &str) {
+    let queue = BufferQueue::default();
+    queue.push_back(StrTendril::from(chunk));
+    loop {
+        match tokenizer.feed(&queue) {
+            TokenizerResult::Done => return,
+            // A script end tag suspends tokenization for the sink's handle;
+            // this lane's sinks ignore the handle, so resume immediately.
+            TokenizerResult::Script(..) | TokenizerResult::EncodingIndicator(..) => continue,
+        }
     }
 }
 
@@ -6629,7 +7670,18 @@ fn prescan_meta_charset(bytes: &[u8]) -> Option<&'static Encoding> {
     None
 }
 
-/// The HTML lane's single-source-of-truth byte-boundary decoder:
+/// The whole document as text, for the lanes that render it (see
+/// [`html_decoding`] for the tier ordering).
+fn html_text(bytes: &[u8]) -> Cow<'_, str> {
+    match html_decoding(bytes) {
+        HtmlDecoding::Borrowed(text) => Cow::Borrowed(text),
+        HtmlDecoding::Transcoded(encoding, body) => encoding.decode_without_bom_handling(body).0,
+    }
+}
+
+/// The HTML lane's single-source-of-truth encoding decision, separated from
+/// decoding so [`html_title`] can stop as soon as the title scan has its answer
+/// instead of transcoding a body it never reads:
 ///
 /// 1. **BOM sniffing** (`Encoding::for_bom` for UTF-8, UTF-16LE, UTF-16BE):
 ///    strips the BOM and overrides any conflicting `<meta>` declaration.
@@ -6641,17 +7693,26 @@ fn prescan_meta_charset(bytes: &[u8]) -> Option<&'static Encoding> {
 ///    the bytes are already valid UTF-8.
 /// 4. **Bounded `chardetng` fallback** (only when UTF-8 validation failed):
 ///    feeds up to 64 KiB starting two bytes before the first non-ASCII byte
-///    with `Utf8Detection::Allow` and `Iso2022JpDetection::Deny`, then decodes
-///    the full buffer lossily (`U+FFFD`) via `decode_without_bom_handling`.
-fn html_text(bytes: &[u8]) -> Cow<'_, str> {
-    if let Some((enc, bom_len)) = Encoding::for_bom(bytes) {
-        return enc.decode_without_bom_handling(&bytes[bom_len..]).0;
+///    with `Utf8Detection::Allow` and `Iso2022JpDetection::Deny`. The selected
+///    encoding decodes lossily (`U+FFFD`), either whole or streamed by the caller.
+enum HtmlDecoding<'a> {
+    /// The bytes already are the document text: valid UTF-8 after any BOM the
+    /// lane strips.
+    Borrowed(&'a str),
+    /// The bytes are in `encoding`, which the caller decodes (all at once, or
+    /// in bounded slices) from `body` (the bytes after any BOM).
+    Transcoded(&'static Encoding, &'a [u8]),
+}
+
+fn html_decoding(bytes: &[u8]) -> HtmlDecoding<'_> {
+    if let Some((encoding, bom_len)) = Encoding::for_bom(bytes) {
+        return decoding_for(encoding, &bytes[bom_len..]);
     }
-    if let Some(enc) = prescan_meta_charset(bytes) {
-        return enc.decode_without_bom_handling(bytes).0;
+    if let Some(encoding) = prescan_meta_charset(bytes) {
+        return decoding_for(encoding, bytes);
     }
     if let Ok(text) = std::str::from_utf8(bytes) {
-        return Cow::Borrowed(text);
+        return HtmlDecoding::Borrowed(text);
     }
     let first_non_ascii = bytes.iter().position(|&b| b >= 0x80).unwrap_or(0);
     let start = first_non_ascii.saturating_sub(2);
@@ -6664,7 +7725,19 @@ fn html_text(bytes: &[u8]) -> Cow<'_, str> {
     let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
     detector.feed(&bytes[start..end], true);
     let guessed = detector.guess(None, Utf8Detection::Allow);
-    guessed.decode_without_bom_handling(bytes).0
+    decoding_for(guessed, bytes)
+}
+
+/// `body` under the selected `encoding`: borrowed when it is UTF-8 the lane can
+/// scan directly, otherwise transcoded (invalid UTF-8 included: the selected
+/// encoding replaces it with U+FFFD, as it always has).
+fn decoding_for<'a>(encoding: &'static Encoding, body: &'a [u8]) -> HtmlDecoding<'a> {
+    if encoding == encoding_rs::UTF_8
+        && let Ok(text) = std::str::from_utf8(body)
+    {
+        return HtmlDecoding::Borrowed(text);
+    }
+    HtmlDecoding::Transcoded(encoding, body)
 }
 
 /// One fused HTML pass: the document's own title and its
@@ -6689,6 +7762,18 @@ fn html_text(bytes: &[u8]) -> Cow<'_, str> {
 /// it as a positive int; `Some(0)` degenerates to `None`).
 pub fn html_extract(
     bytes: Vec<u8>,
+    max_title_chars: Option<usize>,
+    options: ConvertOptions<'_>,
+) -> Result<HtmlExtracted, DocumentError> {
+    html_extract_cow(Cow::Owned(bytes), max_title_chars, options)
+}
+
+/// [`html_extract`], borrowing the caller's buffer: the fused HTML pass's
+/// binding entry. The HTML lane reads the caller's bytes in place (the
+/// decoded text may borrow them), so a `data=` call copies nothing.
+#[doc(hidden)]
+pub fn html_extract_cow(
+    bytes: Cow<'_, [u8]>,
     max_title_chars: Option<usize>,
     options: ConvertOptions<'_>,
 ) -> Result<HtmlExtracted, DocumentError> {
@@ -6721,20 +7806,33 @@ pub fn html_extract(
 /// template stack lookups are indexed in O(1), scanning runs in strictly
 /// O(n) time regardless of nesting depth, stopping immediately at the chunk
 /// that closes the first `<title>` (or enters a frameset / `<plaintext>`).
+///
+/// A document the lane must transcode is decoded in bounded slices and the
+/// scan stops as soon as it is done, so a title in the head never transcodes
+/// the body; valid UTF-8 is scanned in place.
 pub fn html_title(bytes: &[u8], max_chars: Option<usize>) -> Option<String> {
-    let html = html_text(bytes);
-    html_title_from_str(&html, max_chars)
+    let mut scanner = TitleScanner::new();
+    match html_decoding(bytes) {
+        HtmlDecoding::Borrowed(text) => scanner.push_str(text),
+        HtmlDecoding::Transcoded(encoding, body) => scanner.push_decoded(encoding, body),
+    }
+    finalize_title(&scanner.finish()?, max_chars)
 }
 
 fn html_title_from_str(html: &str, max_chars: Option<usize>) -> Option<String> {
-    let raw = title_text(html)?;
-    // Strip the RCDATA's literal markup first, then decode character
-    // references once. `title_text` returns the title element's text as
-    // the SOURCE spells it (see `title_text`): html5ever's own decode is
-    // neutralized at the feed, so stripping here cannot see an
-    // entity-encoded `<` (`&lt;b&gt;` is character data, not license to
-    // delete the text around it after decoding).
-    normalize_title(&crate::html_impl::unescape(&strip_markup(&raw)), max_chars)
+    let mut scanner = TitleScanner::new();
+    scanner.push_str(html);
+    finalize_title(&scanner.finish()?, max_chars)
+}
+
+/// The caller's title from the scan's source-spelled RCDATA: strip its literal
+/// markup first, then decode character references once.
+/// [`TitleScanner`] returns the title element's text as the SOURCE spells it:
+/// html5ever's own decode is neutralized at the feed, so stripping here cannot
+/// see an entity-encoded `<` (`&lt;b&gt;` is character data, not license to
+/// delete the text around it after decoding).
+fn finalize_title(raw: &str, max_chars: Option<usize>) -> Option<String> {
+    normalize_title(&crate::html_impl::unescape(&strip_markup(raw)), max_chars)
 }
 
 /// The first HTML-namespace `<title>` element's text, captured by
@@ -6746,77 +7844,120 @@ fn html_title_from_str(html: &str, max_chars: Option<usize>) -> Option<String> {
 /// RCDATA back verbatim. Attribute references keep their normal parser
 /// semantics because pre-capture feeds are not rewritten. Decoding to the
 /// caller's semantics (Python's `html.unescape`, legacy no-semicolon
-/// references included) happens once, in [`html_title`], after markup
-/// stripping. `None` when the scan yields no such element.
+/// references included) happens once, in [`finalize_title`], after markup
+/// stripping.
 ///
-/// The input is fed in bounded [`FEED_CHUNK`] chunks and stops immediately
-/// once the captured title closes (or a frameset / `<plaintext>` rules out
-/// any title), so a multi-MiB document with the title in its head never reads
-/// the body.
-fn title_text(html: &str) -> Option<String> {
-    let tokenizer = Tokenizer::new(
-        TitleTokenSink::default(),
-        // `discard_bom` is a stream-once rule the tokenizer re-applies at
-        // the head of every `BufferQueue` it is handed, and each bounded
-        // feed below is a fresh queue: left on, it would silently drop a
-        // U+FEFF that happens to land at a feed boundary — out of the
-        // captured title, and out of the token stream that decides
-        // `frameset-ok`. `html_text` already stripped the document's one
-        // BOM at the door, so this is the only BOM policy the parse needs.
-        TokenizerOpts {
-            discard_bom: false,
-            ..Default::default()
-        },
-    );
-    let mut rest = html;
-    while !rest.is_empty() {
-        let capturing = tokenizer.sink.capturing.get();
-        let mut end = FEED_CHUNK.min(rest.len());
-        // A chunk is a `&str` slice, so it ends on a character boundary
-        // (the tokenizer reads characters, not bytes).
-        while !rest.is_char_boundary(end) {
-            end += 1;
-        }
-        if !capturing && let Some(gt) = memchr(b'>', &rest.as_bytes()[..end]) {
-            // Commit every possible title start tag before feeding its
-            // text. A `>` inside a quoted value merely adds one harmless
-            // feed boundary; the real tag-closing `>` gets one too.
-            end = gt + 1;
-        }
-        let (chunk, tail) = rest.split_at(end);
-        // Only captured RCDATA needs its source spelling protected. The
-        // replacement is a single-byte decision (`&` -> `&amp;`), so
-        // chunks may split anywhere — even mid-reference; the escaped
-        // source reference (`&amp;nbsp;` for `&nbsp;`) arrives intact and
-        // decodes back to its own spelling. The escaped chunk is at most
-        // five times the FEED_CHUNK slice, never the document.
-        let chunk = if capturing {
-            Cow::Owned(chunk.replace('&', "&amp;"))
-        } else {
-            Cow::Borrowed(chunk)
-        };
-        let queue = BufferQueue::default();
-        queue.push_back(StrTendril::from(chunk.as_ref()));
-        loop {
-            match tokenizer.feed(&queue) {
-                TokenizerResult::Done => break,
-                TokenizerResult::Script(..) | TokenizerResult::EncodingIndicator(..) => continue,
-            }
-        }
-        if tokenizer.sink.done.get() {
-            break;
-        }
-        rest = tail;
-    }
-    if !tokenizer.sink.done.get() {
-        tokenizer.end();
-    }
-    tokenizer.sink.state.into_inner().title
+/// Text is fed in bounded [`FEED_CHUNK`] slices and stops immediately once the
+/// captured title closes (or a frameset / `<plaintext>` rules out any title),
+/// so a multi-MiB document with the title in its head never reads the body.
+struct TitleScanner {
+    tokenizer: Tokenizer<TitleTokenSink>,
 }
 
-/// The feed chunk size for [`title_text`]: an 8 KiB [`BufferQueue`] bounds
-/// the parser's working window.
-const FEED_CHUNK: usize = 8 * 1024;
+impl TitleScanner {
+    fn new() -> Self {
+        Self {
+            tokenizer: Tokenizer::new(
+                TitleTokenSink::default(),
+                // `discard_bom` is a stream-once rule the tokenizer re-applies
+                // at the head of every `BufferQueue` it is handed, and each
+                // bounded feed is a fresh queue: left on, it would silently drop
+                // a U+FEFF that happens to land at a feed boundary — out of the
+                // captured title, and out of the token stream that decides
+                // `frameset-ok`. The lane already stripped the document's one
+                // BOM at the door, so this is the only BOM policy the parse
+                // needs.
+                TokenizerOpts {
+                    discard_bom: false,
+                    ..Default::default()
+                },
+            ),
+        }
+    }
+
+    /// Scan `text`: any chunking is equivalent, because the tokenizer resumes
+    /// its state across feeds.
+    fn push_str(&mut self, mut rest: &str) {
+        while !rest.is_empty() {
+            let capturing = self.tokenizer.sink.capturing.get();
+            let mut end = feed_end(rest);
+            if !capturing && let Some(gt) = memchr(b'>', &rest.as_bytes()[..end]) {
+                // Commit every possible title start tag before feeding its
+                // text. A `>` inside a quoted value merely adds one harmless
+                // feed boundary; the real tag-closing `>` gets one too.
+                end = gt + 1;
+            }
+            let (chunk, tail) = rest.split_at(end);
+            // Only captured RCDATA needs its source spelling protected. The
+            // replacement is a single-byte decision (`&` -> `&amp;`), so
+            // chunks may split anywhere — even mid-reference; the escaped
+            // source reference (`&amp;nbsp;` for `&nbsp;`) arrives intact and
+            // decodes back to its own spelling. The escaped chunk is at most
+            // five times the FEED_CHUNK slice, never the document.
+            let chunk = if capturing {
+                Cow::Owned(chunk.replace('&', "&amp;"))
+            } else {
+                Cow::Borrowed(chunk)
+            };
+            feed_chunk(&self.tokenizer, &chunk);
+            if self.is_done() {
+                return;
+            }
+            rest = tail;
+        }
+    }
+
+    /// Stream a document the lane must transcode: decode it in bounded slices,
+    /// feeding each to the scan and stopping as soon as the scan is done, so a
+    /// title in the head never transcodes the body.
+    fn push_decoded(&mut self, encoding: &'static Encoding, body: &[u8]) {
+        let mut decoder = encoding.new_decoder_without_bom_handling();
+        // `decode_to_string` fills the string's spare capacity, so clearing
+        // (not reallocating) each round keeps the decoded window at one
+        // [`FEED_CHUNK`] while the scan consumes it.
+        let mut decoded = String::with_capacity(FEED_CHUNK);
+        let mut tail = body;
+        'stream: loop {
+            let end = tail.len().min(FEED_CHUNK);
+            let is_last = end == tail.len();
+            let (slice, rest) = tail.split_at(end);
+            let mut src = slice;
+            loop {
+                decoded.clear();
+                let (result, read, _replaced) =
+                    decoder.decode_to_string(src, &mut decoded, is_last);
+                src = &src[read..];
+                self.push_str(&decoded);
+                if self.is_done() {
+                    break 'stream;
+                }
+                if result == CoderResult::InputEmpty {
+                    break;
+                }
+            }
+            if is_last {
+                break;
+            }
+            tail = rest;
+        }
+    }
+
+    /// Whether the scan already has its answer, so a streaming caller can stop
+    /// decoding the rest of the document.
+    fn is_done(&self) -> bool {
+        self.tokenizer.sink.done.get()
+    }
+
+    /// The captured title, spelled as the source spells it. Ends the token
+    /// stream unless the scan already stopped at the title's end tag; `None`
+    /// when the scan saw no such element.
+    fn finish(self) -> Option<String> {
+        if !self.is_done() {
+            self.tokenizer.end();
+        }
+        self.tokenizer.sink.state.into_inner().title
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ForeignNs {
@@ -9128,6 +10269,175 @@ mod tests {
         );
     }
 
+    /// The eager pipeline [`html_title`]'s streaming scan must agree with:
+    /// decode the whole document, then scan the decoded text.
+    fn eager_title(bytes: &[u8], max_chars: Option<usize>) -> Option<String> {
+        let html = html_text(bytes);
+        html_title_from_str(&html, max_chars)
+    }
+
+    /// Title parity without dumping a document-sized title into the failure
+    /// message: report both lengths and where they first diverge.
+    fn assert_title_parity(bytes: &[u8], max_chars: Option<usize>, label: &str) {
+        let streamed = html_title(bytes, max_chars);
+        let eager = eager_title(bytes, max_chars);
+        if streamed == eager {
+            return;
+        }
+        let length = |title: &Option<String>| title.as_ref().map_or(0, String::len);
+        let at = streamed
+            .as_deref()
+            .unwrap_or_default()
+            .bytes()
+            .zip(eager.as_deref().unwrap_or_default().bytes())
+            .position(|(streamed, eager)| streamed != eager)
+            .unwrap_or_else(|| length(&streamed).min(length(&eager)));
+        panic!(
+            "{label}: the streaming scan ({} bytes) disagreed with a whole-document \
+             decode ({} bytes) at byte {at}",
+            length(&streamed),
+            length(&eager)
+        );
+    }
+
+    #[test]
+    fn streaming_title_scan_agrees_with_a_whole_document_decode() {
+        // A transcoded document is decoded in bounded slices and scanned as it
+        // arrives, so the answer must be exactly the whole-document answer: no
+        // decode-slice boundary may change it, and the title must be complete
+        // even when it refills the decoder's output buffer many times.
+        fn encode(encoding: &'static Encoding, text: &str, bom: &[u8]) -> Vec<u8> {
+            let (body, _, _) = encoding.encode(text);
+            let mut out = bom.to_vec();
+            out.extend_from_slice(&body);
+            out
+        }
+        fn page(head_prefix: &str, title: &str, tail: &str) -> String {
+            format!("<html><head>{head_prefix}<title>{title}</title></head>{tail}")
+        }
+
+        // A one-word title pins the exact answer; the longer repeats drive the
+        // same title across many decode slices and output-buffer refills.
+        let utf8_word = "Quarterly &amp; <i>annual</i> café 日本語 ";
+        let utf8_one_word = encode_utf16_with_bom(&page("", utf8_word, ""), true);
+        assert_title_parity(&utf8_one_word, None, "utf16 one word");
+        assert_eq!(
+            html_title(&utf8_one_word, None).as_deref(),
+            Some("Quarterly & annual café 日本語")
+        );
+
+        for count in [0usize, 3, 900, 3_000] {
+            let title = utf8_word.repeat(1 + count / utf8_word.len());
+            let utf8_page = page("", &title, "<body><p>body text</p></body></html>");
+            assert_title_parity(utf8_page.as_bytes(), None, &format!("utf8 count={count}"));
+
+            for little_endian in [true, false] {
+                let utf16 = encode_utf16_with_bom(&utf8_page, little_endian);
+                let label = format!("utf16 little_endian={little_endian} count={count}");
+                assert_title_parity(&utf16, None, &label);
+                assert_title_parity(&utf16, Some(9), &format!("{label} budget=9"));
+            }
+
+            // A legacy encoding declared by <meta>: its non-ASCII bytes decode
+            // threefold, so a long title refills the bounded output buffer with
+            // a partial character run each round.
+            let legacy_word = "Résumé &amp; café “naïve” façade ";
+            let legacy_title = legacy_word.repeat(1 + count / legacy_word.len());
+            for (label, encoding, head_prefix) in [
+                (
+                    "windows-1252",
+                    encoding_rs::WINDOWS_1252,
+                    "<meta charset=\"windows-1252\">",
+                ),
+                (
+                    "shift_jis",
+                    encoding_rs::SHIFT_JIS,
+                    "<meta charset='shift_jis'>",
+                ),
+            ] {
+                let legacy = encode(
+                    encoding,
+                    &page(
+                        head_prefix,
+                        &legacy_title,
+                        "<body><p>body text</p></body></html>",
+                    ),
+                    b"",
+                );
+                assert_title_parity(&legacy, None, &format!("{label} count={count}"));
+            }
+        }
+
+        // The unlabeled fallback tiers: `chardetng` guessing a legacy encoding,
+        // and malformed bytes the selected UTF-8 decoder must replace.
+        let guessed = encode(
+            encoding_rs::WINDOWS_1252,
+            &page("", "Résumé café", "<body><p>naïve façade</p></body></html>"),
+            b"",
+        );
+        assert_title_parity(&guessed, None, "chardetng fallback");
+        assert_eq!(html_title(&guessed, None).as_deref(), Some("Résumé café"));
+
+        let malformed = b"<meta charset=utf-8><title>caf\xe9 tail</title>".to_vec();
+        assert_title_parity(&malformed, None, "malformed utf-8");
+        assert_eq!(
+            html_title(&malformed, None).as_deref(),
+            Some("caf\u{fffd} tail")
+        );
+
+        // A title that never closes streams to EOF: the answer is the whole run
+        // of title text, so nothing may be dropped at a slice boundary.
+        let unclosed_text = "続きの文章です。".repeat(8_000);
+        let unclosed = encode(
+            encoding_rs::SHIFT_JIS,
+            &format!("<meta charset=shift_jis><title>{unclosed_text}"),
+            b"",
+        );
+        assert_title_parity(&unclosed, None, "unclosed shift_jis title");
+    }
+
+    #[test]
+    fn streaming_title_decode_resumes_split_codepoints_and_flushes_malformed_eof() {
+        // The high surrogate is the final code unit in the first input slice;
+        // its low surrogate arrives in the next. Both UTF-16 endiannesses must
+        // resume the pair rather than emitting two replacement characters.
+        let prefix = "<title>";
+        let padding = "x".repeat((FEED_CHUNK - 2) / 2 - prefix.len());
+        let expected = format!("{padding}😀tail");
+        let page = format!("{prefix}{expected}</title>");
+        for little_endian in [true, false] {
+            let bytes = encode_utf16_with_bom(&page, little_endian);
+            assert_title_parity(
+                &bytes,
+                None,
+                &format!("split utf16 surrogate, little_endian={little_endian}"),
+            );
+            assert_eq!(html_title(&bytes, None).as_deref(), Some(expected.as_str()));
+        }
+
+        // A Shift_JIS lead byte at the end of one input slice likewise resumes
+        // with its trail byte in the next, after an explicit meta declaration.
+        let head = b"<meta charset=shift_jis><title>";
+        let (japanese, _, _) = encoding_rs::SHIFT_JIS.encode("日本tail");
+        let mut split_sjis = head.to_vec();
+        split_sjis.resize(FEED_CHUNK - 1, b'x');
+        split_sjis.extend_from_slice(&japanese);
+        split_sjis.extend_from_slice(b"</title>");
+        let expected = format!("{}日本tail", "x".repeat(FEED_CHUNK - 1 - head.len()));
+        assert_title_parity(&split_sjis, None, "split shift_jis lead");
+        assert_eq!(
+            html_title(&split_sjis, None).as_deref(),
+            Some(expected.as_str())
+        );
+
+        // The final `last = true` call must flush an incomplete code unit at
+        // EOF, including when the title itself remains open.
+        let mut odd_utf16 = encode_utf16_with_bom("<title>café", true);
+        odd_utf16.pop();
+        assert_title_parity(&odd_utf16, None, "odd utf16 byte at eof");
+        assert_eq!(html_title(&odd_utf16, None).as_deref(), Some("caf\u{fffd}"));
+    }
+
     /// `exclude_tags` as the owned vector a `ConvertOptions` borrows.
     fn owned_tags(tags: &[&str]) -> Vec<String> {
         tags.iter().map(|tag| (*tag).to_string()).collect()
@@ -9687,6 +10997,79 @@ mod tests {
         .unwrap();
         assert_eq!(converted.format, "html");
         assert!(converted.output.contains("# Prologue Heading"));
+    }
+
+    /// The reference the HTML marker's prefix scan must agree with: lossy
+    /// decoding turns every invalid sequence into U+FFFD (not whitespace), and
+    /// `trim_start` is the definition of leading whitespace. Leading whitespace
+    /// is always valid UTF-8, so the consumed prefix has the same byte length in
+    /// the decoded string as in the input.
+    fn trim_start_lossy(bytes: &[u8]) -> &[u8] {
+        let text = String::from_utf8_lossy(bytes);
+        let trimmed = text.trim_start();
+        &bytes[text.len() - trimmed.len()..]
+    }
+
+    #[test]
+    fn html_document_marker_skip_matches_trim_start_on_every_leading_shape() {
+        // The prefix scan decides whether an extensionless file is HTML, so its
+        // notion of "leading whitespace" has to BE `char::is_whitespace`, not a
+        // byte approximation of it: `0x0B` is whitespace to `char` but not to
+        // `u8::is_ascii_whitespace`, and every non-ASCII whitespace codepoint
+        // must be recognised from its own bytes alone.
+        let cases: &[&[u8]] = &[
+            b"",
+            b" ",
+            b"\t\n\x0c\r ",
+            // vertical tab: ASCII, but not `u8::is_ascii_whitespace`
+            b"\x0b",
+            b"\x0b \x0b<html>",
+            // the rest of `char::is_whitespace`
+            "\u{0085}<html>".as_bytes(),
+            "\u{00a0}<html>".as_bytes(),
+            "\u{1680}<html>".as_bytes(),
+            "\u{2000}<html>".as_bytes(),
+            "\u{200a}<html>".as_bytes(),
+            "\u{2028}<html>".as_bytes(),
+            "\u{2029}<html>".as_bytes(),
+            "\u{202f}<html>".as_bytes(),
+            "\u{205f}<html>".as_bytes(),
+            "\u{3000}<html>".as_bytes(),
+            "\u{3000}\u{00a0}\t<html>".as_bytes(),
+            // U+FEFF is a zero-width no-break space, not White_Space
+            "\u{feff}<html>".as_bytes(),
+            // a four-byte codepoint is not whitespace and must survive the window
+            "😀<html>".as_bytes(),
+            // invalid, truncated, overlong, and surrogate leads stop the scan
+            b"\xff<html>",
+            b"\x80<html>",
+            b"\xc2",
+            b"\xe3\x80",
+            b"\xf0\x9f\x98",
+            b"\xc0\x80<html>",
+            b"\xe0\x80\x80<html>",
+            b"\xed\xa0\x80<html>",
+            // whitespace up to an invalid byte, then stop
+            b"\xc2\xa0\xff",
+            b"x<html>",
+        ];
+        for bytes in cases {
+            assert_eq!(
+                skip_leading_utf8_whitespace(bytes),
+                trim_start_lossy(bytes),
+                "leading-whitespace skip disagreed on {bytes:?}"
+            );
+        }
+        // The whole U+2000..=U+200A family, each ahead of the marker.
+        for code in 0x2000u32..=0x200a {
+            let space = char::from_u32(code).expect("U+2000..=U+200A are scalar values");
+            let leading = format!("{space}<html>");
+            assert_eq!(
+                skip_leading_utf8_whitespace(leading.as_bytes()),
+                trim_start_lossy(leading.as_bytes()),
+                "U+{code:04X}"
+            );
+        }
     }
 
     #[test]
@@ -11746,9 +13129,17 @@ mod tests {
                 .contains("cannot serve the declared page-box geometry"),
             "{err:?}"
         );
-        let err = probe_geometry_capability(b"PK\x03\x04", Some("a.docx"), None, Backend::Anydoc)
-            .unwrap_err();
+        let docx = write_docx_bytes();
+        let err =
+            probe_geometry_capability(&docx, Some("a.docx"), None, Backend::Anydoc).unwrap_err();
         assert!(err.to_string().contains("for docx"), "{err:?}");
+        // An extension-only ZIP prefix is not yet a resolved DOCX: its
+        // directory may be beyond the probe and change the answer.
+        assert_eq!(
+            probe_geometry_capability(b"PK\x03\x04", Some("a.docx"), None, Backend::Anydoc)
+                .unwrap(),
+            None
+        );
         // resolved to the no-geometry row under anydoc: no refusal
         assert_eq!(
             probe_geometry_capability(
@@ -12428,8 +13819,8 @@ mod tests {
     #[test]
     fn oxide_audit_counts_the_inflated_bytes_exactly() {
         // The actual pass's number is the inflated count (the reader's own
-        // per-part take discipline, mirrored): a deflated part counts its
-        // content length, a stored one its span.
+        // take discipline, mirrored): a deflated part counts its content
+        // length, a stored one its span.
         let mut content = Vec::new();
         for _ in 0..6_000 {
             content.extend_from_slice(b"<w:t>quarterly</w:t>");
@@ -12437,14 +13828,85 @@ mod tests {
         let container = zip_container(&[("word/document.xml", 8, &content, None)]);
         let parts = zip_parts(&container).unwrap().unwrap();
         assert_eq!(parts.len(), 1);
-        let count = part_inflated_bytes(&container, &parts[0]).unwrap();
+        let count = part_inflated_bytes(&container, &parts[0], u64::MAX).unwrap();
         assert_eq!(count, content.len() as u64);
         let stored = zip_container(&[("word/document.xml", 0, &content, None)]);
         let parts = zip_parts(&stored).unwrap().unwrap();
         assert_eq!(
-            part_inflated_bytes(&stored, &parts[0]).unwrap(),
+            part_inflated_bytes(&stored, &parts[0], u64::MAX).unwrap(),
             content.len() as u64
         );
+    }
+
+    #[test]
+    fn oxide_audit_inflates_only_one_byte_past_the_remaining_budget() {
+        // The per-part inflate stops at `remaining + 1` bytes: that one byte
+        // is what lets the audit refuse, and reading further only burns CPU
+        // on a container already known to be over the ceiling. The stored
+        // path stays O(1) whatever the budget (`span.len()`), because a
+        // stored part's size is its span, not an inflate to perform.
+        let mut content = Vec::new();
+        for _ in 0..6_000 {
+            content.extend_from_slice(b"<w:t>quarterly</w:t>");
+        }
+        let container = zip_container(&[("word/document.xml", 8, &content, None)]);
+        let parts = zip_parts(&container).unwrap().unwrap();
+        assert_eq!(
+            part_inflated_bytes(&container, &parts[0], 1024).unwrap(),
+            1025,
+            "a deflated part counts at most `remaining + 1` bytes"
+        );
+        assert_eq!(
+            part_inflated_bytes(&container, &parts[0], 0).unwrap(),
+            1,
+            "a spent budget still proves the breach with one byte"
+        );
+        assert_eq!(
+            part_inflated_bytes(&container, &parts[0], content.len() as u64 + 7).unwrap(),
+            content.len() as u64,
+            "a budget the part fits in returns the part's own size"
+        );
+        let stored = zip_container(&[("word/document.xml", 0, &content, None)]);
+        let parts = zip_parts(&stored).unwrap().unwrap();
+        assert_eq!(
+            part_inflated_bytes(&stored, &parts[0], 0).unwrap(),
+            content.len() as u64,
+            "a stored part's count is its span, whatever the budget"
+        );
+    }
+
+    #[test]
+    fn oxide_audit_refuses_past_the_ceiling_with_the_remaining_budget_spent() {
+        // Fixture-scale ceilings drive the real two-stage audit over real
+        // containers: a first part that spends the whole ceiling leaves the
+        // second one no budget, and the outer refusal is the same message a
+        // part inflating past a healthy budget produces. The empty part case
+        // is the boundary: nothing more inflates, so the container is not
+        // refused for inflation (the engine's own missing-part error is what
+        // such a container meets next).
+        const CEILING: u64 = 64 * 1024;
+        let filler = b"x".repeat(CEILING as usize);
+        let document = b"<w:document/>".as_slice();
+        let container = zip_container(&[
+            ("word/header1.xml", 8, &filler, Some(4)),
+            ("word/document.xml", 8, document, Some(4)),
+        ]);
+        let Err(DocumentError::Convert(what)) = audit_oxide_container_within(&container, CEILING)
+        else {
+            panic!("a part past a spent budget must be refused");
+        };
+        assert!(
+            what.contains("the container's parts inflate past"),
+            "{what}"
+        );
+        assert!(what.contains(&format!("{CEILING}-byte ceiling")), "{what}");
+        assert!(what.contains("declared sizes sum to only 8"), "{what}");
+
+        let empty_part = zip_container(&[
+            ("word/header1.xml", 8, &filler, Some(4)),
+            ("word/document.xml", 8, b"".as_slice(), Some(0)),
+        ]);
+        assert!(audit_oxide_container_within(&empty_part, CEILING).is_ok());
     }
 
     #[test]
@@ -12910,7 +14372,7 @@ mod tests {
                 POLLUTED_HTML.as_bytes(),
                 Some("p.html"),
                 None,
-                Backend::Auto
+                Backend::Auto,
             )
             .unwrap(),
             Some(Kind::Html)
@@ -13205,6 +14667,320 @@ mod tests {
         for (index, block) in blocks.iter().enumerate() {
             assert_eq!(block.index, index);
         }
+    }
+
+    // --- the docx table grid: the lazy column-start index, differential
+    // --- pins against the eager scan -------------------------------------
+
+    type GridCell = office_oxide::docx::table::TableCell;
+
+    /// One grid cell: the given untrusted `gridSpan` / `vMerge` and no
+    /// content (the grid walk's output never depends on cell text for
+    /// position or span, so empty cells isolate the geometry).
+    fn grid_cell(
+        span: Option<u32>,
+        merge: Option<office_oxide::docx::table::MergeType>,
+    ) -> GridCell {
+        let properties = (span.is_some() || merge.is_some()).then(|| {
+            office_oxide::docx::table::TableCellProperties {
+                grid_span: span,
+                vertical_merge: merge,
+                ..Default::default()
+            }
+        });
+        GridCell {
+            properties,
+            content: Vec::new(),
+        }
+    }
+
+    /// A grid declaring `cols` columns whose rows are (gridSpan, vMerge)
+    /// pairs (ragged rows — fewer cells than the grid declares — are the
+    /// "missing columns" shape).
+    fn grid_table(
+        cols: usize,
+        rows: &[Vec<(Option<u32>, Option<office_oxide::docx::table::MergeType>)>],
+    ) -> office_oxide::docx::table::Table {
+        office_oxide::docx::table::Table {
+            grid: vec![office_oxide::core::units::Twip(2000); cols],
+            rows: rows
+                .iter()
+                .map(|cells| office_oxide::docx::table::TableRow {
+                    properties: None,
+                    cells: cells
+                        .iter()
+                        .map(|(span, merge)| grid_cell(*span, *merge))
+                        .collect(),
+                })
+                .collect(),
+            properties: None,
+        }
+    }
+
+    /// The oracle's own gridSpan clamp — re-derived here, not called from
+    /// the code under test, so the two sides cannot drift together.
+    fn oracle_grid_span(cell: &GridCell) -> u32 {
+        cell.properties
+            .as_ref()
+            .and_then(|props| props.grid_span)
+            .unwrap_or(1)
+            .clamp(1, 1_000)
+    }
+
+    /// The pre-change `table_structure_budgeted`, verbatim: eager per-row
+    /// start columns for every row (visited or not) and a linear
+    /// first-match scan for the continuation lookup. The differential
+    /// oracle the lazy index + binary-search version must answer for.
+    fn table_structure_eager(
+        table: &office_oxide::docx::table::Table,
+        budget: &mut usize,
+        truncated: &mut bool,
+    ) -> DocxTable {
+        let starts: Vec<Vec<usize>> = table
+            .rows
+            .iter()
+            .map(|row| {
+                let mut col = 0usize;
+                row.cells
+                    .iter()
+                    .map(|cell| {
+                        let start = col;
+                        col = col.saturating_add(oracle_grid_span(cell) as usize);
+                        start
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut cells = Vec::new();
+        'outer: for (row_index, row) in table.rows.iter().enumerate() {
+            for (cell_index, cell) in row.cells.iter().enumerate() {
+                if *budget == 0 {
+                    *truncated = true;
+                    break 'outer;
+                }
+                *budget -= 1;
+                let col = starts[row_index][cell_index];
+                let row_span = match cell
+                    .properties
+                    .as_ref()
+                    .and_then(|props| props.vertical_merge)
+                {
+                    Some(office_oxide::docx::table::MergeType::Restart) => {
+                        let mut span = 1usize;
+                        let mut below = row_index + 1;
+                        while below < table.rows.len() {
+                            let Some(index) = starts[below].iter().position(|&start| start == col)
+                            else {
+                                break;
+                            };
+                            let merged = &table.rows[below].cells[index];
+                            match merged
+                                .properties
+                                .as_ref()
+                                .and_then(|props| props.vertical_merge)
+                            {
+                                Some(office_oxide::docx::table::MergeType::Continue) => {
+                                    span += 1;
+                                    below += 1;
+                                }
+                                _ => break,
+                            }
+                        }
+                        span
+                    }
+                    _ => 1,
+                };
+                cells.push(DocxCell {
+                    row: row_index,
+                    col,
+                    text: docx_prose::block_text(&cell.content, None),
+                    row_span,
+                    col_span: oracle_grid_span(cell) as usize,
+                });
+            }
+        }
+        DocxTable {
+            rows: table.rows.len(),
+            cols: table.grid.len(),
+            col_widths_twips: table.grid.iter().map(|width| width.0).collect(),
+            cells,
+            caption: table
+                .properties
+                .as_ref()
+                .and_then(|properties| properties.caption.clone()),
+        }
+    }
+
+    #[test]
+    fn the_lazy_column_start_index_matches_the_eager_scan() {
+        use office_oxide::docx::table::MergeType;
+        let no_merge: Vec<(Option<u32>, Option<MergeType>)> =
+            vec![(None, None), (None, None), (None, None)];
+        let tables = vec![
+            // the empty degenerates: no rows, and rows with no cells
+            grid_table(0, &[]),
+            grid_table(1, &[vec![], vec![]]),
+            // a plain row, no merges
+            grid_table(3, std::slice::from_ref(&no_merge)),
+            // gridSpan accumulation: the cell after a wide one lands at
+            // the accumulated column
+            grid_table(
+                5,
+                &[vec![
+                    (Some(2), None),
+                    (None, None),
+                    (Some(2), None),
+                    (None, None),
+                ]],
+            ),
+            // the clamp ceiling: a hostile gridSpan rides at 1000, and
+            // the bisect must land mid-row on the wide columns
+            grid_table(
+                3001,
+                &[
+                    vec![(Some(1000), None), (None, Some(MergeType::Restart))],
+                    vec![
+                        (Some(1000), None),
+                        (None, Some(MergeType::Continue)),
+                        (None, None),
+                    ],
+                ],
+            ),
+            grid_table(
+                3000,
+                &[
+                    vec![(Some(u32::MAX), None), (None, Some(MergeType::Restart))],
+                    vec![(Some(u32::MAX), None), (None, Some(MergeType::Continue))],
+                ],
+            ),
+            // ragged rows (missing columns) under a merge: the restart
+            // at col 0 finds its continuation; a restart past the below
+            // row's columns finds nothing
+            grid_table(
+                3,
+                &[
+                    vec![
+                        (None, Some(MergeType::Restart)),
+                        (None, None),
+                        (None, Some(MergeType::Restart)),
+                    ],
+                    vec![(None, Some(MergeType::Continue)), (None, None)],
+                ],
+            ),
+            // A missing continuation column whose bisect lands BETWEEN
+            // two present starts must not accept the next cell as a match.
+            grid_table(
+                4,
+                &[
+                    vec![(None, None), (None, Some(MergeType::Restart)), (None, None)],
+                    vec![
+                        (Some(2), None),
+                        (None, Some(MergeType::Continue)),
+                        (None, None),
+                    ],
+                ],
+            ),
+            // adjacent restarts: a Restart directly below a Restart stops
+            // the walk (span 1), and two restarts in ONE row stay
+            // independent
+            grid_table(
+                2,
+                &[
+                    vec![(None, Some(MergeType::Restart)), (None, None)],
+                    vec![(None, Some(MergeType::Restart)), (None, None)],
+                    vec![(None, Some(MergeType::Continue)), (None, None)],
+                ],
+            ),
+            // a Continue with no Restart above is its own span-1 cell; a
+            // restart whose continuation chain breaks on a non-merge cell
+            // stops there
+            grid_table(
+                2,
+                &[
+                    vec![(None, Some(MergeType::Restart)), (None, None)],
+                    vec![(None, Some(MergeType::Continue)), (None, None)],
+                    vec![(None, None), (None, Some(MergeType::Continue))],
+                    vec![(None, Some(MergeType::Continue)), (None, None)],
+                ],
+            ),
+        ];
+        for table in &tables {
+            let cell_count: usize = table.rows.iter().map(|row| row.cells.len()).sum();
+            // 0 and 1 are the exhaustion boundaries; exact and exact-1
+            // bracket the exact fit; the rest pin the unbounded walk.
+            let mut budgets = vec![0usize, 1, cell_count, cell_count + 1, usize::MAX];
+            if cell_count > 1 {
+                budgets.push(cell_count - 1);
+            }
+            for budget in budgets {
+                let (mut eager_budget, mut lazy_budget) = (budget, budget);
+                let (mut eager_truncated, mut lazy_truncated) = (false, false);
+                let eager = table_structure_eager(table, &mut eager_budget, &mut eager_truncated);
+                let lazy = docx_prose::table_structure_budgeted(
+                    table,
+                    None,
+                    &mut lazy_budget,
+                    &mut lazy_truncated,
+                );
+                // Cells first: on the wide-grid cases a whole-`DocxTable`
+                // mismatch buries the differing cell under thousands of
+                // identical `col_widths_twips`. The whole-struct assert
+                // still follows, so the grid metadata stays compared.
+                assert_eq!(eager.cells, lazy.cells, "budget {budget} cells");
+                assert_eq!(eager, lazy, "budget {budget} grid metadata");
+                assert_eq!(eager_budget, lazy_budget, "budget {budget} remainder");
+                assert_eq!(eager_truncated, lazy_truncated, "budget {budget} truncated");
+            }
+        }
+    }
+
+    #[test]
+    fn the_budgeted_grid_walk_stops_at_zero_and_spends_one_per_cell() {
+        use office_oxide::docx::table::MergeType;
+        // a 2×2 with a vertical merge: 4 cells, the restart spanning 2
+        let table = grid_table(
+            2,
+            &[
+                vec![(None, Some(MergeType::Restart)), (None, None)],
+                vec![(None, Some(MergeType::Continue)), (None, None)],
+            ],
+        );
+        let mut budget = 0;
+        let mut truncated = false;
+        let grid = docx_prose::table_structure_budgeted(&table, None, &mut budget, &mut truncated);
+        assert_eq!(grid.cells, []);
+        assert!(
+            truncated,
+            "a non-empty table stopped at budget 0 is truncated"
+        );
+
+        let mut budget = 1;
+        let mut truncated = false;
+        let grid = docx_prose::table_structure_budgeted(&table, None, &mut budget, &mut truncated);
+        assert_eq!(grid.cells.len(), 1);
+        assert_eq!(
+            grid.cells[0],
+            DocxCell {
+                row: 0,
+                col: 0,
+                text: String::new(),
+                row_span: 2,
+                col_span: 1
+            }
+        );
+        assert!(truncated);
+
+        let mut budget = 4;
+        let mut truncated = false;
+        let grid = docx_prose::table_structure_budgeted(&table, None, &mut budget, &mut truncated);
+        assert_eq!(grid.cells.len(), 4);
+        assert_eq!(grid.cells[0].row_span, 2);
+        assert_eq!(
+            grid.cells[2].row_span, 1,
+            "the Continue cell is its own span-1 entry"
+        );
+        assert_eq!(budget, 0);
+        assert!(!truncated, "the exact fit is not truncated");
     }
 
     #[test]
@@ -14914,6 +16690,1072 @@ mod tests {
         );
     }
 
+    // --- the end-of-directory resolver: the indexed answer must equal the
+    // pre-index answer, candidate for candidate -------------------------
+
+    /// A zip32 end record with every field a fixture wants to vary, so a
+    /// shape can be pinned by the field it exercises rather than by
+    /// byte-patching a writer's output.
+    fn zip32_end_record(
+        disk: u16,
+        cd_disk: u16,
+        on_this_disk: u16,
+        total: u16,
+        cd_size: u32,
+        cd_offset: u32,
+    ) -> Vec<u8> {
+        let mut out = ZIP_EOCD_SIG.to_vec();
+        out.extend(disk.to_le_bytes());
+        out.extend(cd_disk.to_le_bytes());
+        out.extend(on_this_disk.to_le_bytes());
+        out.extend(total.to_le_bytes());
+        out.extend(cd_size.to_le_bytes());
+        out.extend(cd_offset.to_le_bytes());
+        out.extend(0u16.to_le_bytes()); // comment length
+        out
+    }
+
+    /// The zip32 end record that puts a candidate on the zip64 ladder: all
+    /// three sentinel fields set, honest disks and counts.
+    fn sentinel_zip32_end_record() -> Vec<u8> {
+        zip32_end_record(0, 0, u16::MAX, u16::MAX, u32::MAX, u32::MAX)
+    }
+
+    /// A zip64 end record's fields at their fixed 56-byte width (the size
+    /// field names the bytes after itself, so 44 is the minimal honest
+    /// record).
+    #[derive(Clone, Copy)]
+    struct Zip64Record {
+        size: u64,
+        disk: u32,
+        disk_with: u32,
+        on_this_disk: u64,
+        count: u64,
+        cd_size: u64,
+        cd_offset: u64,
+    }
+
+    impl Zip64Record {
+        fn honest(count: u64) -> Self {
+            Self {
+                size: 44,
+                disk: 0,
+                disk_with: 0,
+                on_this_disk: count,
+                count,
+                cd_size: 0,
+                cd_offset: 0,
+            }
+        }
+
+        fn encode(self) -> Vec<u8> {
+            let mut out = ZIP64_EOCD_SIG.to_vec();
+            out.extend(self.size.to_le_bytes());
+            out.extend(45u16.to_le_bytes()); // version made by
+            out.extend(45u16.to_le_bytes()); // version needed
+            out.extend(self.disk.to_le_bytes());
+            out.extend(self.disk_with.to_le_bytes());
+            out.extend(self.on_this_disk.to_le_bytes());
+            out.extend(self.count.to_le_bytes());
+            out.extend(self.cd_size.to_le_bytes());
+            out.extend(self.cd_offset.to_le_bytes());
+            out
+        }
+    }
+
+    /// The 20-byte zip64 locator: the directory's disk, the offset the
+    /// record is declared at, and the disk count.
+    fn zip64_locator(disk: u32, record: u64, disks: u32) -> Vec<u8> {
+        let mut out = ZIP64_LOCATOR_SIG.to_vec();
+        out.extend(disk.to_le_bytes());
+        out.extend(record.to_le_bytes());
+        out.extend(disks.to_le_bytes());
+        out
+    }
+
+    /// A container whose zip64 footer is laid out by hand: each record is
+    /// written at its offset in the order given (later writes win, so a
+    /// fixture can make records overlap the way a hostile writer can), then
+    /// the locator, then an all-sentinel zip32 end record 20 bytes past it
+    /// (the locator's only legal position).
+    fn zip64_layout(
+        records: &[(usize, Zip64Record)],
+        locator_at: usize,
+        (locator_disk, declared_record, disks): (u32, u64, u32),
+    ) -> Vec<u8> {
+        let eocd_at = locator_at + 20;
+        let end = records
+            .iter()
+            .map(|&(at, _)| at + 56)
+            .chain([eocd_at + 22])
+            .max()
+            .unwrap_or(eocd_at + 22);
+        let mut bytes = vec![b'x'; end];
+        for &(at, record) in records {
+            bytes[at..at + 56].copy_from_slice(&record.encode());
+        }
+        bytes[locator_at..locator_at + 20].copy_from_slice(&zip64_locator(
+            locator_disk,
+            declared_record,
+            disks,
+        ));
+        bytes[eocd_at..eocd_at + 22].copy_from_slice(&sentinel_zip32_end_record());
+        bytes
+    }
+
+    /// A real archive with an honest zip64 footer: the zip64 end record
+    /// directly before its locator, the record's own directory size and
+    /// offset, and an all-sentinel zip32 end record.
+    fn zip64_of(parts: &[(&str, &[u8])]) -> Vec<u8> {
+        let zip32 = zip_of(parts);
+        let body = &zip32[..zip32.len() - 22];
+        let cd_offset = body
+            .windows(4)
+            .position(|window| window == ZIP_CENTRAL_SIG)
+            .expect("zip_of writes a central directory");
+        let record_at = body.len();
+        let count = parts.len() as u64;
+        let mut out = body.to_vec();
+        out.extend(
+            Zip64Record {
+                size: 44,
+                disk: 0,
+                disk_with: 0,
+                on_this_disk: count,
+                count,
+                cd_size: (record_at - cd_offset) as u64,
+                cd_offset: cd_offset as u64,
+            }
+            .encode(),
+        );
+        out.extend(zip64_locator(0, record_at as u64, 1));
+        out.extend(sentinel_zip32_end_record());
+        out
+    }
+
+    /// The pre-index resolver, kept verbatim as the differential oracle for
+    /// [`EocdScanIndex`]: the same ladder, but every candidate rescans the
+    /// buffer for the central signature and the zip64 end record. Only the
+    /// tests call it; the resolved triple is `(records, base, delta)`.
+    fn reference_resolve_eocd(bytes: &[u8], pos: usize) -> Option<(u64, u64, u64)> {
+        let comment_len = le16(bytes, pos + 20)? as usize;
+        let end = pos.checked_add(22)?.checked_add(comment_len)?;
+        if end > bytes.len() {
+            return None;
+        }
+        if le16(bytes, pos + 4)? != le16(bytes, pos + 6)? {
+            return None;
+        }
+        let on_this_disk = u64::from(le16(bytes, pos + 8)?);
+        let total = u64::from(le16(bytes, pos + 10)?);
+        let cd_size = le32(bytes, pos + 12)?;
+        let cd_offset = u64::from(le32(bytes, pos + 16)?);
+        let zip64_capped =
+            total == u64::from(u16::MAX) || cd_size == u32::MAX || cd_offset == u64::from(u32::MAX);
+        if zip64_capped && let Some(locator) = read_zip64_locator(bytes, pos) {
+            return reference_resolve_zip64(bytes, pos, locator);
+        }
+        reference_resolve_zip32(bytes, pos, on_this_disk, total, cd_offset)
+    }
+
+    fn reference_resolve_zip32(
+        bytes: &[u8],
+        pos: usize,
+        on_this_disk: u64,
+        total: u64,
+        cd_offset: u64,
+    ) -> Option<(u64, u64, u64)> {
+        if total == 0 {
+            if on_this_disk == 0 {
+                return Some((0, pos as u64, 0));
+            }
+            let base = cd_offset.max(pos as u64);
+            if base == pos as u64 {
+                return None;
+            }
+            return Some((on_this_disk, base, 0));
+        }
+        if cd_offset >= pos as u64 {
+            return None;
+        }
+        let base = reference_locate_cd_base(bytes, cd_offset, pos)?;
+        Some((
+            on_this_disk.max(total),
+            base as u64,
+            base as u64 - cd_offset,
+        ))
+    }
+
+    fn reference_locate_cd_base(bytes: &[u8], cd_offset: u64, limit: usize) -> Option<usize> {
+        let stated = usize::try_from(cd_offset).ok()?;
+        let stated_end = stated.checked_add(4)?;
+        if bytes.get(stated..stated_end)?.starts_with(&ZIP_CENTRAL_SIG) {
+            return Some(stated);
+        }
+        let window = bytes.get(stated..limit)?;
+        let mut probe = 0;
+        while let Some(hit) = memchr::memchr(0x02, &window[probe..]) {
+            let at = probe + hit;
+            probe = at + 1;
+            let Some(sig) = at.checked_sub(3) else {
+                continue;
+            };
+            if window[sig..=at].starts_with(&ZIP_CENTRAL_SIG) {
+                return Some(stated + sig);
+            }
+        }
+        None
+    }
+
+    fn reference_resolve_zip64(
+        bytes: &[u8],
+        eocd_pos: usize,
+        (locator_disk, declared_record, disks): (u32, u64, u32),
+    ) -> Option<(u64, u64, u64)> {
+        let locator = eocd_pos.checked_sub(20)?;
+        if declared_record >= locator as u64 || disks > 1 {
+            return None;
+        }
+        let start = usize::try_from(declared_record).ok()?;
+        let window = bytes.get(start..locator)?;
+        let mut probe = 0;
+        while let Some(hit) = memchr::memchr(0x06, &window[probe..]) {
+            let at = probe + hit;
+            probe = at + 1;
+            let Some(record) = at.checked_sub(3) else {
+                continue;
+            };
+            if !window[record..=at].starts_with(&ZIP64_EOCD_SIG) {
+                continue;
+            }
+            let record = start + record;
+            let delta = record as u64 - declared_record;
+            let record_size = le64(bytes, record + 4)?;
+            if record_size < 40 {
+                continue;
+            }
+            if record_size.checked_add(12) != Some((locator - record) as u64) {
+                continue;
+            }
+            let tail = record_size.saturating_sub(44) as usize;
+            let record_end = record.checked_add(56)?.checked_add(tail)?;
+            if record_end > bytes.len() {
+                continue;
+            }
+            let disk = le32(bytes, record + 16)?;
+            let disk_with = le32(bytes, record + 20)?;
+            if disk_with != locator_disk {
+                continue;
+            }
+            let on_this_disk = le64(bytes, record + 24)?;
+            let count = le64(bytes, record + 32)?;
+            let cd_offset = le64(bytes, record + 48)?;
+            if (record as u64) < count.saturating_mul(46).saturating_add(cd_offset) {
+                continue;
+            }
+            if disk != disk_with || on_this_disk > count {
+                return None;
+            }
+            let base = cd_offset.checked_add(delta)?;
+            return Some((count, base, delta));
+        }
+        None
+    }
+
+    /// Every end-record candidate a production scan visits, in its backward
+    /// order.
+    fn eocd_candidates(bytes: &[u8]) -> Vec<usize> {
+        let mut candidates = Vec::new();
+        let mut probe = bytes.len();
+        while let Some(hit) = memchr::memrchr(0x06, &bytes[..probe]) {
+            probe = hit;
+            if let Some(pos) = hit.checked_sub(3)
+                && bytes[pos..=hit].starts_with(&ZIP_EOCD_SIG)
+            {
+                candidates.push(pos);
+            }
+        }
+        candidates
+    }
+
+    /// Assert one shared index answers every candidate exactly as the
+    /// pre-index reference does (the shape both production scans use),
+    /// in both the normal direct-then-indexed path and a forced-indexed pass,
+    /// returning how many candidates the fixture carried and how many of
+    /// them resolved.
+    fn assert_indexed_matches_reference(label: &str, bytes: &[u8]) -> (usize, usize) {
+        let candidates = eocd_candidates(bytes);
+        let mut normal_index = EocdScanIndex::new(bytes, 0);
+        let mut forced_index = EocdScanIndex {
+            direct_central_scan_bytes: bytes.len(),
+            direct_zip64_scan_bytes: bytes.len(),
+            ..EocdScanIndex::new(bytes, 0)
+        };
+        let mut resolved = 0;
+        for &pos in &candidates {
+            let expected = reference_resolve_eocd(bytes, pos);
+            let normal = resolve_eocd(&mut normal_index, pos)
+                .expect("normal index must not exceed budget on test fixture")
+                .map(|found| (found.records, found.base, found.delta));
+            let forced = resolve_eocd(&mut forced_index, pos)
+                .expect("forced index must not exceed budget on test fixture")
+                .map(|found| (found.records, found.base, found.delta));
+            resolved += usize::from(normal.is_some());
+            assert_eq!(
+                normal, expected,
+                "{label}: candidate at {pos} resolved differently from the pre-index reference (normal)"
+            );
+            assert_eq!(
+                forced, expected,
+                "{label}: candidate at {pos} resolved differently from the pre-index reference (forced-indexed)"
+            );
+        }
+        (candidates.len(), resolved)
+    }
+
+    /// The audited parts of an archive, as the fields a resolution decision
+    /// determines (`name`, `method`, rebased local-header start).
+    fn audited_parts(bytes: &[u8]) -> Vec<(Vec<u8>, u16, u64)> {
+        zip_parts(bytes)
+            .expect("fixture must be auditable")
+            .expect("fixture must carry a zip directory")
+            .into_iter()
+            .map(|part| (part.name.to_vec(), part.method, part.header_start))
+            .collect()
+    }
+
+    /// A deterministic xorshift draw (the suite's usual spelling), so the
+    /// synthetic layouts below are reproduced exactly on every run.
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// A value the resolver branches on: zero, the record widths, the zip64
+    /// sentinels, and a small range, so a synthetic layout lands on
+    /// interesting field values far more often than uniform noise would.
+    fn interesting_field(state: &mut u64) -> u64 {
+        const VALUES: [u64; 12] = [
+            0,
+            1,
+            4,
+            20,
+            22,
+            40,
+            44,
+            46,
+            56,
+            0xFFFF,
+            u32::MAX as u64,
+            u64::MAX,
+        ];
+        VALUES[(xorshift(state) % VALUES.len() as u64) as usize]
+    }
+
+    /// One synthetic signature block: a signature and its fixed-width body
+    /// filled with [`interesting_field`] words, so blocks can be dropped at
+    /// any offset and deliberately overlap.
+    fn synthetic_signature_block(state: &mut u64) -> Vec<u8> {
+        let (sig, width) = match xorshift(state) % 4 {
+            0 => (ZIP_CENTRAL_SIG.as_slice(), 46),
+            1 => (ZIP_EOCD_SIG.as_slice(), 22),
+            2 => (ZIP64_EOCD_SIG.as_slice(), 56),
+            _ => (ZIP64_LOCATOR_SIG.as_slice(), 20),
+        };
+        let mut out = sig.to_vec();
+        while out.len() < width {
+            out.extend((interesting_field(state) as u32).to_le_bytes());
+        }
+        out.truncate(width);
+        out
+    }
+
+    /// A synthetic zip64 footer laid out honestly for its own position —
+    /// record, its locator, the sentinel end record — with exactly one field
+    /// drawn to a branch-relevant value, so the sweep reaches both the
+    /// resolving and the rejecting paths at random offsets.
+    fn synthetic_zip64_footer(at: usize, state: &mut u64) -> Vec<u8> {
+        let count = xorshift(state) % 3;
+        let mut record = Zip64Record::honest(count);
+        match xorshift(state) % 6 {
+            0 => record.disk = 1,                 // hard rejection after the disk match
+            1 => record.disk_with = 1,            // locator-disk skip
+            2 => record.on_this_disk = count + 1, // hard rejection on the counts
+            3 => record.size = 40,                // never in a locator's bucket
+            4 => record.count = 0,
+            _ => {}
+        }
+        let mut out = record.encode();
+        out.extend(zip64_locator(0, at as u64, 1));
+        out.extend(sentinel_zip32_end_record());
+        out
+    }
+
+    /// A synthetic container of scattered signature blocks at random,
+    /// sometimes-overlapping offsets: a hostile layout the resolver must
+    /// answer identically with and without the index.
+    fn synthetic_eocd_container(seed: u64) -> Vec<u8> {
+        let mut state = seed | 1;
+        let len = 64 + (xorshift(&mut state) % 512) as usize;
+        let mut bytes = vec![b'x'; len];
+        for _ in 0..(2 + xorshift(&mut state) % 12) {
+            let at = (xorshift(&mut state) as usize) % len;
+            let block = if xorshift(&mut state).is_multiple_of(3) {
+                synthetic_zip64_footer(at, &mut state)
+            } else {
+                synthetic_signature_block(&mut state)
+            };
+            let end = (at + block.len()).min(len);
+            bytes[at..end].copy_from_slice(&block[..end - at]);
+        }
+        bytes
+    }
+
+    #[test]
+    fn the_indexed_eocd_resolver_matches_the_pre_index_reference_on_every_shape() {
+        // The families the resolution ladder distinguishes, each pinned as
+        // bytes: a valid zip32 archive, the same archive behind a prepend
+        // (the fallback-search shape), a prepend whose junk carries a decoy
+        // central signature (the fallback's first hit is garbage), a
+        // declared offset no central signature follows (the fallback miss),
+        // a multi-disk end record, an honest zip64 footer, false zip64
+        // records before the resolving one, a locator-disk skip, a hard
+        // rejection with a resolvable record behind it in the same locator
+        // bucket, and two candidates naming the same declared record.
+        let zip32 = zip_of(&[("a.txt", b"alpha"), ("b.txt", b"beta")]);
+        let prepended = [b"#!/bin/sh\nexec java -jar sfx.jar\n".as_slice(), &zip32].concat();
+        let mut decoy_prepend = b"junk".to_vec();
+        decoy_prepend.extend_from_slice(&ZIP_CENTRAL_SIG);
+        decoy_prepend.extend_from_slice(b"\xff\xff\xff\xff");
+        decoy_prepend.extend_from_slice(&zip32);
+
+        let mut fallback_miss = b"prefix".to_vec();
+        fallback_miss.extend(std::iter::repeat_n(b'x', 32));
+        fallback_miss.extend(zip32_end_record(0, 0, 1, 1, 0, 4));
+        // A later signature is outside this candidate's search window.
+        fallback_miss.extend_from_slice(&ZIP_CENTRAL_SIG);
+
+        let mut multi_disk = zip32.clone();
+        let last = multi_disk.len() - 22;
+        multi_disk[last..].copy_from_slice(&zip32_end_record(1, 0, 1, 1, 0, 0));
+
+        // Both false records sit before the one that resolves and miss the
+        // locator's bucket on their own size.
+        let false_records_before_valid = zip64_layout(
+            &[
+                (0, Zip64Record::honest(1)),
+                (300, Zip64Record::honest(1)),
+                (344, Zip64Record::honest(1)),
+            ],
+            400,
+            (0, 0, 1),
+        );
+        let skipped = Zip64Record {
+            disk_with: 1,
+            ..Zip64Record::honest(1)
+        };
+        let locator_disk_skip = zip64_layout(&[(300, skipped)], 356, (0, 300, 1));
+        let skipped_then_valid = Zip64Record {
+            size: 88,
+            ..skipped
+        };
+        let locator_disk_skip_then_valid = zip64_layout(
+            &[(300, skipped_then_valid), (344, Zip64Record::honest(1))],
+            400,
+            (0, 300, 1),
+        );
+
+        let mut directory_fit_miss = Zip64Record::honest(6);
+        directory_fit_miss.size = 88;
+        let directory_fit_miss_then_valid = zip64_layout(
+            &[(300, directory_fit_miss), (344, Zip64Record::honest(1))],
+            400,
+            (0, 300, 1),
+        );
+
+        let before_declared_start = zip64_layout(
+            &[
+                (
+                    300,
+                    Zip64Record {
+                        size: 88,
+                        ..Zip64Record::honest(1)
+                    },
+                ),
+                (344, Zip64Record::honest(1)),
+            ],
+            400,
+            (0, 344, 1),
+        );
+
+        // The bucket's first record passes the locator's disk check and then
+        // rejects the whole candidate on its own disk fields, so the
+        // resolvable record behind it is never reached — the one behaviour a
+        // pre-filtered index would silently change.
+        let mut hard_rejection = Zip64Record::honest(1);
+        hard_rejection.size = 88;
+        hard_rejection.disk = 1;
+        let hard_reject_then_valid = zip64_layout(
+            &[(300, hard_rejection), (344, Zip64Record::honest(1))],
+            400,
+            (0, 300, 1),
+        );
+        let mut count_rejection = Zip64Record::honest(1);
+        count_rejection.size = 88;
+        count_rejection.on_this_disk = 2;
+        let count_reject_then_valid = zip64_layout(
+            &[(300, count_rejection), (344, Zip64Record::honest(1))],
+            400,
+            (0, 300, 1),
+        );
+
+        // Two candidates naming the same declared record offset, each
+        // resolving the record its own locator sits after.
+        let mut duplicate_locators = vec![b'x'; 100];
+        duplicate_locators.extend(Zip64Record::honest(1).encode());
+        duplicate_locators.extend(zip64_locator(0, 100, 1));
+        duplicate_locators.extend(sentinel_zip32_end_record());
+        duplicate_locators.extend([b'x'; 2]);
+        duplicate_locators.extend(Zip64Record::honest(1).encode());
+        duplicate_locators.extend(zip64_locator(0, 100, 1));
+        duplicate_locators.extend(sentinel_zip32_end_record());
+
+        let zip64 = zip64_of(&[("a.txt", b"alpha"), ("b.txt", b"beta")]);
+
+        for (label, bytes, expected) in [
+            ("zip32", zip32, (1, 1)),
+            ("prepended", prepended, (1, 1)),
+            ("decoy_prepend", decoy_prepend, (1, 1)),
+            ("fallback_miss", fallback_miss, (1, 0)),
+            ("multi_disk", multi_disk, (1, 0)),
+            ("zip64", zip64, (1, 1)),
+            (
+                "false_records_before_valid",
+                false_records_before_valid,
+                (1, 1),
+            ),
+            ("locator_disk_skip", locator_disk_skip, (1, 0)),
+            (
+                "locator_disk_skip_then_valid",
+                locator_disk_skip_then_valid,
+                (1, 1),
+            ),
+            (
+                "directory_fit_miss_then_valid",
+                directory_fit_miss_then_valid,
+                (1, 1),
+            ),
+            ("before_declared_start", before_declared_start, (1, 1)),
+            ("hard_reject_then_valid", hard_reject_then_valid, (1, 0)),
+            ("count_reject_then_valid", count_reject_then_valid, (1, 0)),
+            ("duplicate_locators", duplicate_locators, (2, 2)),
+        ] {
+            let counts = assert_indexed_matches_reference(label, &bytes);
+            assert_eq!(
+                counts, expected,
+                "{label}: the fixture must carry the candidates its shape claims"
+            );
+        }
+    }
+
+    #[test]
+    fn synthetic_eocd_layouts_resolve_identically_with_and_without_the_index() {
+        // Deterministic sweep over hostile layouts: every signature kind at
+        // random, overlapping offsets with branch-relevant field values, so
+        // the index's pre-filters and bucket ordering are compared against
+        // the reference on shapes no hand-built fixture enumerates.
+        let mut candidates_seen = 0;
+        let mut resolved = 0;
+        for seed in 1..=64u64 {
+            let bytes = synthetic_eocd_container(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let (candidates, hits) =
+                assert_indexed_matches_reference(&format!("seed {seed}"), &bytes);
+            candidates_seen += candidates;
+            resolved += hits;
+        }
+        // Guard the sweep against silently degenerating into fixtures with
+        // no candidates or none that resolve.
+        assert!(
+            candidates_seen > 64,
+            "sweep produced {candidates_seen} candidates"
+        );
+        assert!(resolved > 0, "sweep resolved no candidate");
+    }
+
+    #[test]
+    fn dual_signature_floods_resolve_to_the_directory_of_the_clean_archive() {
+        // A real archive plus decoy end records whose declared directory
+        // offsets point into a flood of central-directory and zip64-end
+        // signatures: every decoy must resolve exactly as the pre-index
+        // reference decides (none of them to a walkable directory), so the
+        // audited union and the sniffed parts stay the real entries.
+        let owned: Vec<(String, Vec<u8>)> = (0..24)
+            .map(|i| (format!("part{i}.txt"), format!("body {i}").into_bytes()))
+            .collect();
+        let parts: Vec<(&str, &[u8])> = owned
+            .iter()
+            .map(|(name, body)| (name.as_str(), body.as_slice()))
+            .collect();
+        let clean = zip_of(&parts);
+        let eocd_at = clean.len() - 22;
+        let mut flood = clean[..eocd_at].to_vec();
+
+        // A region of central signatures whose record bodies cannot parse,
+        // then a region of zip64 end records no decoy locator can reach.
+        let unparsable_cd = flood.len();
+        flood.extend_from_slice(&ZIP_CENTRAL_SIG);
+        flood.extend(std::iter::repeat_n(0xFFu8, 42));
+        flood.extend_from_slice(&ZIP_CENTRAL_SIG);
+        flood.extend(std::iter::repeat_n(0xFFu8, 42));
+        let zip64_flood_at = flood.len();
+        for _ in 0..64 {
+            flood.extend(Zip64Record::honest(1).encode());
+        }
+
+        for _ in 0..200 {
+            flood.extend(zip32_end_record(0, 0, 1, 1, 0, unparsable_cd as u32));
+        }
+        for _ in 0..200 {
+            flood.extend(zip64_locator(0, zip64_flood_at as u64, 1));
+            flood.extend(sentinel_zip32_end_record());
+        }
+        // The real end record stays last, where the backward candidate scan
+        // meets it first and the decoys behind it are the rest of the union.
+        flood.extend_from_slice(&clean[eocd_at..]);
+
+        // All 401 candidates are visited: the 200 zip32 decoys resolve to
+        // the unparsable signature run (their walk then fails), the 200
+        // zip64 decoys resolve to no record at all, and only the real end
+        // record resolves to a walkable directory.
+        assert_eq!(
+            assert_indexed_matches_reference("dual_flood", &flood),
+            (401, 201)
+        );
+        assert_eq!(audited_parts(&flood), audited_parts(&clean));
+        let sniffed: Vec<Vec<u8>> = first_eocd_zip_parts(ZipWindow::whole(&flood))
+            .expect("flood must still sniff a directory")
+            .into_iter()
+            .map(|part| part.name.to_vec())
+            .collect();
+        let clean_sniffed: Vec<Vec<u8>> = first_eocd_zip_parts(ZipWindow::whole(&clean))
+            .expect("clean archive must sniff a directory")
+            .into_iter()
+            .map(|part| part.name.to_vec())
+            .collect();
+        assert_eq!(sniffed, clean_sniffed);
+    }
+
+    #[test]
+    fn sparse_central_signature_index_is_exact_across_stride_boundaries() {
+        let mut bytes = vec![b'x'; CENTRAL_SIG_STRIDE * 6];
+        let p0 = 16;
+        // Cluster 1: skipped sig at prev + stride - 1, stored sig at prev + stride.
+        // Cluster 2: skipped sig at prev2 + stride - 1, stored sig at prev2 + stride + 1.
+        let p1 = p0 + CENTRAL_SIG_STRIDE * 3;
+        let placements = [
+            p0,
+            p0 + CENTRAL_SIG_STRIDE - 1,
+            p0 + CENTRAL_SIG_STRIDE,
+            p1,
+            p1 + CENTRAL_SIG_STRIDE - 1,
+            p1 + CENTRAL_SIG_STRIDE + 1,
+        ];
+        for at in placements {
+            bytes[at..at + 4].copy_from_slice(&ZIP_CENTRAL_SIG);
+        }
+
+        let mut index = EocdScanIndex {
+            direct_central_scan_bytes: bytes.len(),
+            ..EocdScanIndex::new(&bytes, 0)
+        };
+        let query_points = [
+            0,
+            p0,
+            p0 + 1,
+            p0 + CENTRAL_SIG_STRIDE - 5,
+            p0 + CENTRAL_SIG_STRIDE - 2,
+            p0 + CENTRAL_SIG_STRIDE - 1,
+            p0 + CENTRAL_SIG_STRIDE,
+            p0 + CENTRAL_SIG_STRIDE + 1,
+            p1 - 1,
+            p1,
+            p1 + 1,
+            p1 + CENTRAL_SIG_STRIDE - 2,
+            p1 + CENTRAL_SIG_STRIDE - 1,
+            p1 + CENTRAL_SIG_STRIDE,
+            p1 + CENTRAL_SIG_STRIDE + 1,
+            p1 + CENTRAL_SIG_STRIDE + 2,
+            bytes.len() - 4,
+        ];
+        let limit_points = [
+            p0 + CENTRAL_SIG_STRIDE - 1,
+            p0 + CENTRAL_SIG_STRIDE + 2,
+            p0 + CENTRAL_SIG_STRIDE + 3,
+            p0 + CENTRAL_SIG_STRIDE + 4,
+            p1 + CENTRAL_SIG_STRIDE + 2,
+            p1 + CENTRAL_SIG_STRIDE + 3,
+            p1 + CENTRAL_SIG_STRIDE + 4,
+            p1 + CENTRAL_SIG_STRIDE + 5,
+            bytes.len(),
+        ];
+        for &stated in &query_points {
+            for &limit in &limit_points {
+                if stated >= limit {
+                    continue;
+                }
+                let got = index
+                    .locate_cd_base(stated, limit)
+                    .expect("sparse index must not error on valid test buffer");
+                let expected = reference_locate_cd_base(&bytes, stated as u64, limit);
+                assert_eq!(
+                    got, expected,
+                    "stated={stated}, limit={limit}: sparse index drifted from reference"
+                );
+            }
+        }
+        assert!(index.sparse_central_sigs.is_some());
+    }
+
+    #[test]
+    fn dense_central_signature_flood_stays_bounded_by_stride() {
+        let dense_len = CENTRAL_SIG_STRIDE * 32;
+        let gap_len = CENTRAL_SIG_STRIDE * 4;
+        let mut bytes = Vec::with_capacity(dense_len + gap_len + 22 * 16);
+        while bytes.len() < dense_len {
+            bytes.extend_from_slice(&ZIP_CENTRAL_SIG);
+        }
+        let gap_start = bytes.len();
+        bytes.resize(gap_start + gap_len, 0);
+        // Enough decoys scanning the empty gap to exhaust direct_central_scan_bytes
+        // and force sparse_central_sigs construction across the dense flood.
+        for _ in 0..16 {
+            bytes.extend(zip32_end_record(0, 0, 1, 1, 0, gap_start as u32));
+        }
+
+        let candidates = eocd_candidates(&bytes);
+        let mut index = EocdScanIndex::new(&bytes, 0);
+        for &pos in &candidates {
+            assert!(
+                resolve_eocd(&mut index, pos)
+                    .expect("sparse index must fit within cap")
+                    .is_none()
+            );
+        }
+        let (stride, sigs) = index
+            .sparse_central_sigs
+            .as_ref()
+            .expect("multi-decoy gap misses must engage sparse_central_sigs");
+        assert_eq!(*stride, CENTRAL_SIG_STRIDE);
+        assert!(
+            sigs.len() <= bytes.len() / CENTRAL_SIG_STRIDE + 1,
+            "sparse_central_sigs kept {} entries for {} bytes",
+            sigs.len(),
+            bytes.len()
+        );
+        assert_eq!(
+            assert_indexed_matches_reference("dense_central_flood", &bytes),
+            (16, 0)
+        );
+    }
+
+    #[test]
+    fn dense_zip64_flood_targeting_one_locator_deduplicates_and_preserves_hard_rejection() {
+        for (label, first_bad) in [
+            (
+                "disk_mismatch",
+                Zip64Record {
+                    disk: 1,
+                    ..Zip64Record::honest(0)
+                },
+            ),
+            (
+                "on_this_disk_exceeds_count",
+                Zip64Record {
+                    on_this_disk: 1,
+                    ..Zip64Record::honest(0)
+                },
+            ),
+        ] {
+            let record_count = 200;
+            let locator_at = record_count * 56;
+            let mut records = Vec::with_capacity(record_count);
+            for i in 0..record_count {
+                let offset = i * 56;
+                let mut rec = if i == 0 {
+                    first_bad
+                } else {
+                    Zip64Record::honest(0)
+                };
+                rec.size = (locator_at - offset - 12) as u64;
+                records.push((offset, rec));
+            }
+            let bytes = zip64_layout(&records, locator_at, (0, 0, 1));
+            let candidates = eocd_candidates(&bytes);
+            assert_eq!(candidates.len(), 1);
+            let mut index = EocdScanIndex {
+                direct_zip64_scan_bytes: bytes.len(),
+                ..EocdScanIndex::new(&bytes, 0)
+            };
+            let resolved = resolve_eocd(&mut index, candidates[0])
+                .expect("single-locator flood must deduplicate within cap");
+            assert!(
+                resolved.is_none(),
+                "{label}: first matching record must hard-reject the candidate"
+            );
+            let map = index
+                .zip64_first_match
+                .as_ref()
+                .expect("forced-indexed pass must populate zip64_first_match");
+            assert_eq!(
+                map.len(),
+                1,
+                "{label}: 200 records targeting one locator must deduplicate to 1 map entry"
+            );
+            assert_eq!(map.get(&locator_at), Some(&0));
+            assert_eq!(assert_indexed_matches_reference(label, &bytes), (1, 0));
+        }
+    }
+
+    #[test]
+    fn distinct_zip64_locator_cap_fails_closed_in_audit_and_sniff() {
+        // 6 distinct valid ZIP64 (record, locator, sentinel EOCD) units.
+        let mut bytes = Vec::new();
+        for _ in 0..6 {
+            let record_at = bytes.len();
+            bytes.extend(Zip64Record::honest(0).encode());
+            bytes.extend(zip64_locator(0, record_at as u64, 1));
+            bytes.extend(sentinel_zip32_end_record());
+        }
+
+        // At the exact cap (6), both audit and sniff succeed cleanly.
+        let exact_index = EocdScanIndex {
+            direct_zip64_scan_bytes: bytes.len(),
+            max_zip64_entries: 6,
+            ..EocdScanIndex::new(&bytes, 0)
+        };
+        assert!(
+            first_eocd_zip_parts_with_index(exact_index).is_some_and(|parts| parts.is_empty()),
+            "exact cap must resolve cleanly"
+        );
+
+        // One over the cap (5 < 6), zip_parts fails closed with a budget error
+        // and first_eocd_zip_parts returns None immediately.
+        let capped_audit = EocdScanIndex {
+            direct_zip64_scan_bytes: bytes.len(),
+            max_zip64_entries: 5,
+            ..EocdScanIndex::new(&bytes, 0)
+        };
+        let err = match zip_parts_with_index(capped_audit) {
+            Err(err) => err,
+            Ok(_) => panic!("exceeding the zip64 index cap must fail closed"),
+        };
+        assert!(
+            err.to_string().contains("signature-index budget"),
+            "unexpected error: {err}"
+        );
+
+        let capped_sniff = EocdScanIndex {
+            direct_zip64_scan_bytes: bytes.len(),
+            max_zip64_entries: 5,
+            ..EocdScanIndex::new(&bytes, 0)
+        };
+        assert!(
+            first_eocd_zip_parts_with_index(capped_sniff).is_none(),
+            "sniff must fail closed to None when the zip64 index cap is exceeded"
+        );
+    }
+
+    #[test]
+    fn normal_and_single_decoy_scans_allocate_neither_eocd_index() {
+        let zip32 = zip_of(&[("a.txt", b"alpha")]);
+        let prepended = [b"#!/bin/sh\n".as_slice(), &zip32].concat();
+        let zip64 = zip64_of(&[("a.txt", b"alpha")]);
+        for (label, bytes) in [
+            ("zip32", zip32.as_slice()),
+            ("prepended_zip32", prepended.as_slice()),
+            ("zip64", zip64.as_slice()),
+        ] {
+            let mut index = EocdScanIndex::new(bytes, 0);
+            for pos in eocd_candidates(bytes) {
+                let _ = resolve_eocd(&mut index, pos).expect("normal scan must not error");
+            }
+            assert!(
+                index.sparse_central_sigs.is_none(),
+                "{label}: normal scan must not build sparse_central_sigs"
+            );
+            assert!(
+                index.zip64_first_match.is_none(),
+                "{label}: normal scan must not build zip64_first_match"
+            );
+        }
+    }
+
+    #[test]
+    fn forced_index_windowed_walk_matches_direct_walk_with_nonzero_base() {
+        let padding = vec![b'p'; 64 * 1024];
+        let parts: [(&str, &[u8]); 2] =
+            [("mimetype", b"application/epub+zip"), ("big.bin", &padding)];
+        let zip32 = zip_of(&parts);
+        let prepended_zip32 = [vec![b'x'; 2048].as_slice(), &zip32].concat();
+        let zip64 = zip64_of(&parts);
+
+        for (label, archive, expect_sparse, expect_zip64_map) in [
+            ("prepended_zip32", prepended_zip32, true, false),
+            ("zip64", zip64, false, true),
+        ] {
+            let base = archive.len() - 4096;
+            assert!(base > 0, "{label}: test requires a nonzero window base");
+            let window = &archive[base..];
+            let candidates = eocd_candidates(window);
+            assert!(
+                !candidates.is_empty(),
+                "{label}: tail window must contain EOCD"
+            );
+
+            let mut direct_index = EocdScanIndex::new(window, base as u64);
+            let mut forced_index = EocdScanIndex {
+                direct_central_scan_bytes: window.len(),
+                direct_zip64_scan_bytes: window.len(),
+                ..EocdScanIndex::new(window, base as u64)
+            };
+            for &pos in &candidates {
+                let direct = resolve_eocd(&mut direct_index, pos)
+                    .expect("direct windowed scan must not error")
+                    .map(|found| (found.records, found.base, found.delta));
+                let forced = resolve_eocd(&mut forced_index, pos)
+                    .expect("forced-index windowed scan must not error")
+                    .map(|found| (found.records, found.base, found.delta));
+                assert_eq!(
+                    forced, direct,
+                    "{label}: forced-index windowed resolution drifted from direct walk at pos={pos}"
+                );
+            }
+            assert_eq!(
+                forced_index.sparse_central_sigs.is_some(),
+                expect_sparse,
+                "{label}: sparse_central_sigs engagement mismatch"
+            );
+            assert_eq!(
+                forced_index.zip64_first_match.is_some(),
+                expect_zip64_map,
+                "{label}: zip64_first_match engagement mismatch"
+            );
+
+            let whole_parts: Vec<(Vec<u8>, u16, u64)> =
+                first_eocd_zip_parts(ZipWindow::whole(&archive))
+                    .expect("whole archive must resolve")
+                    .into_iter()
+                    .map(|part| (part.name.to_vec(), part.method, part.header_start))
+                    .collect();
+            let forced_parts: Vec<(Vec<u8>, u16, u64)> =
+                first_eocd_zip_parts_with_index(EocdScanIndex {
+                    direct_central_scan_bytes: window.len(),
+                    direct_zip64_scan_bytes: window.len(),
+                    ..EocdScanIndex::new(window, base as u64)
+                })
+                .expect("forced-index tail window must resolve")
+                .into_iter()
+                .map(|part| (part.name.to_vec(), part.method, part.header_start))
+                .collect();
+            assert_eq!(
+                forced_parts, whole_parts,
+                "{label}: forced-index tail window parts drifted from whole-input walk"
+            );
+
+            // A window starting AFTER the directory/zip64 record must reject
+            // identically on both direct and forced-index paths.
+            let tiny_base = archive.len() - 64;
+            let tiny_window = &archive[tiny_base..];
+            assert!(
+                first_eocd_zip_parts_with_index(EocdScanIndex::new(tiny_window, tiny_base as u64))
+                    .is_none(),
+                "{label}: direct walk must reject a directory starting before window base"
+            );
+            assert!(
+                first_eocd_zip_parts_with_index(EocdScanIndex {
+                    direct_central_scan_bytes: tiny_window.len(),
+                    direct_zip64_scan_bytes: tiny_window.len(),
+                    ..EocdScanIndex::new(tiny_window, tiny_base as u64)
+                })
+                .is_none(),
+                "{label}: forced-index walk must reject a directory starting before window base"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tail_window_walks_the_same_directory_a_whole_input_walk_does() {
+        use std::io::{Seek as _, SeekFrom};
+
+        // The late-container resolver reads only a file's tail window, so
+        // every declared offset in the footer is input-absolute while the walk
+        // sees window coordinates. Both footers must resolve to the same parts
+        // the whole-input walk finds: the directory (and the metadata that
+        // names the format) can lie far past a 64 KiB sniff prefix.
+        let padding = vec![b'p'; LATE_ZIP_WINDOW_BYTES + 512 * 1024];
+        let parts: [(&str, &[u8]); 2] =
+            [("mimetype", b"application/epub+zip"), ("big.bin", &padding)];
+        let deflated = zip_container(&[
+            ("mimetype", 8, b"application/epub+zip", None),
+            ("big.bin", 0, &padding, None),
+        ]);
+        for (label, archive) in [
+            ("zip32", zip_of(&parts)),
+            ("zip64", zip64_of(&parts)),
+            ("zip32-deflated", deflated),
+        ] {
+            let names = |window: ZipWindow<'_>| -> Vec<Vec<u8>> {
+                first_eocd_zip_parts(window)
+                    .unwrap_or_else(|| panic!("{label}: no directory resolved"))
+                    .into_iter()
+                    .map(|part| part.name.to_vec())
+                    .collect()
+            };
+            let whole = names(ZipWindow::whole(&archive));
+            assert_eq!(whole.len(), parts.len(), "{label}: {whole:?}");
+            let base = archive.len() - 4096;
+            let windowed = names(ZipWindow {
+                bytes: &archive[base..],
+                base: base as u64,
+            });
+            assert_eq!(windowed, whole, "{label}: window walk drifted");
+            assert_eq!(sniff(&archive), Some("epub"), "{label}");
+
+            let prefix = &archive[..SNIFF_PREFIX_BYTES];
+            assert_eq!(
+                sniff_late_zip_bytes(&archive, prefix, None),
+                Some(Kind::Epub),
+                "{label}: resident late resolution did not classify the outer package"
+            );
+
+            let path = std::env::temp_dir().join(format!(
+                "tors-late-container-{label}-{}",
+                std::process::id()
+            ));
+            std::fs::write(&path, &archive).expect("write late-container fixture");
+            let mut file = std::fs::File::open(&path).expect("open late-container fixture");
+            let len = file.metadata().expect("stat late-container fixture").len();
+            file.seek(SeekFrom::Start(SNIFF_PREFIX_BYTES as u64))
+                .expect("position late-container fixture after its prefix");
+            let resolved = sniff_late_zip_container(&mut file, len, prefix, None)
+                .expect("read late-container fixture");
+            let cursor = file.stream_position().expect("read restored cursor");
+            drop(file);
+            std::fs::remove_file(&path).expect("remove late-container fixture");
+            assert_eq!(
+                resolved,
+                Some(Kind::Epub),
+                "{label}: file late resolution did not classify the outer package"
+            );
+            assert_eq!(
+                cursor, SNIFF_PREFIX_BYTES as u64,
+                "{label}: cursor was not restored"
+            );
+        }
+    }
+
     #[test]
     fn sniff_bounds_zip_metadata_decompression_while_preserving_large_body_ooxml() {
         // Oversized deflated `mimetype` (> 4 KiB cap, even when declaring a
@@ -15144,6 +17986,137 @@ mod tests {
     }
 
     #[test]
+    fn unterminated_rawtext_closes_at_every_feed_boundary_shift() {
+        // The scanner hands the tokenizer bounded FEED_CHUNK slices, so an open
+        // tag, its raw text, and an end tag can each straddle a feed boundary.
+        // Every placement must reach the whole-buffer answer: close an
+        // unterminated raw-text element at EOF, leave a terminated one alone,
+        // and never split a character.
+        for shift in 0..=12usize {
+            let pad = "x".repeat(FEED_CHUNK - 8 - shift);
+            let unterminated = format!("{pad}<script>var secret = 1;");
+            assert_eq!(
+                close_unterminated_script_or_style(&unterminated).as_ref(),
+                format!("{unterminated}</script>"),
+                "open tag at feed boundary -{shift}"
+            );
+            let terminated = format!("{pad}<script>var secret = 1;</script>");
+            let untouched = close_unterminated_script_or_style(&terminated);
+            assert_eq!(untouched.as_ref(), terminated, "shift {shift}");
+            assert!(
+                matches!(untouched, Cow::Borrowed(_)),
+                "a closed element needs no owned copy (shift {shift})"
+            );
+            let unterminated = format!("{pad}<style>.a{{color:red}}");
+            assert_eq!(
+                close_unterminated_script_or_style(&unterminated).as_ref(),
+                format!("{unterminated}</style>"),
+                "style open tag at feed boundary -{shift}"
+            );
+        }
+
+        // The end tag itself, starting one to eleven bytes before a boundary:
+        // `</scr` + `ipt>` must still close the element (an undetected close
+        // would append a second, bogus `</script>` at EOF).
+        for shift in 0..=10usize {
+            let payload = "x".repeat(FEED_CHUNK - 9 - shift);
+            let terminated = format!("<script>{payload}</script>");
+            assert_eq!(
+                close_unterminated_script_or_style(&terminated).as_ref(),
+                terminated,
+                "end tag at feed boundary -{shift}"
+            );
+            let unterminated = format!("<script>{payload}");
+            assert_eq!(
+                close_unterminated_script_or_style(&unterminated).as_ref(),
+                format!("{unterminated}</script>"),
+                "same body without the end tag (shift {shift})"
+            );
+        }
+
+        // A two-byte character straddling the boundary: the feed must extend to
+        // the next character boundary instead of slicing it in half.
+        for pad_len in [FEED_CHUNK - 1, FEED_CHUNK - 2] {
+            let pad = format!("{}é", "x".repeat(pad_len));
+            let terminated = format!("{pad}<script>var secret = 1;</script>");
+            assert_eq!(
+                close_unterminated_script_or_style(&terminated).as_ref(),
+                terminated,
+                "multibyte character at feed offset {pad_len}"
+            );
+        }
+
+        // A fresh queue must not re-apply BOM discard at a later feed head.
+        // U+FEFF makes this end-tag name differ from `script`, so the raw text
+        // still runs to EOF; deleting it would close the element early.
+        let open_and_partial_end = "<script>secret</scr";
+        let html = format!(
+            "{}{open_and_partial_end}\u{feff}ipt>still raw",
+            "x".repeat(FEED_CHUNK - open_and_partial_end.len())
+        );
+        assert!(html.as_bytes()[FEED_CHUNK..].starts_with("\u{feff}".as_bytes()));
+        assert_eq!(
+            close_unterminated_script_or_style(&html).as_ref(),
+            format!("{html}</script>")
+        );
+
+        // The no-candidate fast path allocates nothing at all.
+        let plain = "<html><body><p>no script or style here</p></body></html>";
+        assert!(matches!(
+            close_unterminated_script_or_style(plain),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn deeply_nested_empty_pptx_answers_catchably() {
+        let pptx_with_presentation = |presentation: &[u8]| -> Vec<u8> {
+            zip_of(&[
+                (
+                    "[Content_Types].xml",
+                    br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/></Types>"#,
+                ),
+                (
+                    "_rels/.rels",
+                    br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>"#,
+                ),
+                ("ppt/presentation.xml", presentation),
+            ])
+        };
+        let nested = |depth: usize| -> Vec<u8> {
+            pptx_with_presentation(
+                format!(
+                    "<?xml version=\"1.0\"?><p:presentation \
+                     xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\">\
+                     <p:sldIdLst/>{}{}</p:presentation>",
+                    "<p:extLst>".repeat(depth),
+                    "</p:extLst>".repeat(depth),
+                )
+                .as_bytes(),
+            )
+        };
+
+        // Nesting anydoc tolerates: the fallback parses the package through
+        // office_oxide's guarded reader and answers the empty deck.
+        // `p:extLst` nests far deeper than either reader recurses, so this is
+        // the shape the parse stack exists for.
+        let nested_but_readable = nested(200);
+        for backend in [Backend::Auto, Backend::Anydoc, Backend::Oxide] {
+            let md = to_markdown(nested_but_readable.clone(), None, None, backend, None).unwrap();
+            assert_eq!((md.format, md.output.as_str()), ("pptx", ""), "{backend:?}");
+        }
+
+        // Past anydoc's own nesting bound the deck is a catchable refusal,
+        // never empty output and never an abort: the fallback does not get to
+        // answer for a package no reader could have walked.
+        let past_the_bound = nested(5_000);
+        for backend in [Backend::Auto, Backend::Anydoc] {
+            to_markdown(past_the_bound.clone(), None, None, backend, None)
+                .expect_err("a deck past the readers' nesting bound is refused");
+        }
+    }
+
+    #[test]
     fn valid_zero_slide_pptx_converts_on_all_backends_while_dangling_slides_refuse() {
         let make_pptx = |pres_xml: &[u8]| -> Vec<u8> {
             zip_of(&[
@@ -15329,5 +18302,445 @@ mod tests {
             .output;
         assert!(dense_md.contains("| H1 |  | H3 |"), "{dense_md:?}");
         assert!(dense_md.contains("| a |  | c |"), "{dense_md:?}");
+    }
+    // --- the borrowing entrypoints: every surface answers from a caller
+    // --- buffer it borrows, so the binding layer can hand a `data=` call's
+    // --- `PyBytes` straight through instead of copying it first. The
+    // --- assertions are absolute rather than a differential against the
+    // --- `Vec<u8>` twins: under the mandated one-line delegation every twin
+    // --- IS its `_cow` sibling plus `Cow::Owned`, so a Vec-vs-Cow comparison
+    // --- could never fail. `both_spellings` holds the two `Cow` arms to the
+    // --- same answer, and each test pins what its surface promises. The
+    // --- binding's Python VmHWM tests own the allocation half.
+
+    /// One `_cow` entrypoint's answer, normalized so both spellings are
+    /// comparable: errors by their rendered message (the text the binding
+    /// layer raises, so a refusal-path divergence is visible too),
+    /// successes by value.
+    type Answer<T> = Result<T, String>;
+
+    fn rendered<T>(answer: Result<T, DocumentError>) -> Answer<T> {
+        answer.map_err(|err| err.to_string())
+    }
+
+    /// Run `probe` with a borrowed and with an owned buffer over the same
+    /// bytes and return the answer: both ownership spellings must agree.
+    fn both_spellings<T: PartialEq + std::fmt::Debug>(
+        bytes: &[u8],
+        probe: impl Fn(Cow<'_, [u8]>) -> T,
+    ) -> T {
+        let borrowed = probe(Cow::Borrowed(bytes));
+        let owned = probe(Cow::Owned(bytes.to_vec()));
+        assert_eq!(borrowed, owned, "Cow::Borrowed and Cow::Owned diverged");
+        borrowed
+    }
+
+    #[test]
+    fn conversion_cow_entrypoints_render_the_caller_buffer_in_place() {
+        let html = POLLUTED_HTML.as_bytes().to_vec();
+        let docx = write_docx_bytes();
+        let pdf = two_page_pdf("first page", "second page");
+        // The conversion pair takes its knobs by value, so a factory keeps the
+        // closure captures copyable.
+        let knobs = || ConvertOptions::default();
+
+        // The conversion pair. The borrow-only HTML lane must render the real
+        // body from the caller's bytes; the lanes whose readers need an owned
+        // buffer (office, PDF) must convert identically; `to_text` must
+        // normalize the same way.
+        let (format_name, markdown) = both_spellings(&html, |cow| {
+            rendered(to_markdown_with_cow(
+                cow,
+                None,
+                Some("html"),
+                Backend::Auto,
+                None,
+                knobs(),
+            ))
+            .map(|converted| (converted.format, converted.output))
+        })
+        .expect("the HTML lane converts borrowed bytes");
+        assert_eq!(format_name, "html");
+        assert!(
+            markdown.contains("Real Heading"),
+            "lost the body: {markdown:?}"
+        );
+        assert!(
+            !markdown.contains("tracking junk"),
+            "leaked script text: {markdown:?}"
+        );
+
+        // Auto exercises anydoc's borrow-only reader; Oxide exercises the
+        // office reader that must materialize the borrowed container.
+        for backend in [Backend::Auto, Backend::Oxide] {
+            let (format_name, markdown) = both_spellings(&docx, |cow| {
+                rendered(to_markdown_with_cow(
+                    cow,
+                    None,
+                    Some("docx"),
+                    backend,
+                    None,
+                    knobs(),
+                ))
+                .map(|converted| (converted.format, converted.output))
+            })
+            .unwrap_or_else(|err| panic!("{backend:?} DOCX lane refused borrowed bytes: {err}"));
+            assert_eq!(format_name, "docx");
+            assert!(markdown.contains("Torque figures"), "{markdown:?}");
+        }
+
+        let (format_name, markdown) = both_spellings(&pdf, |cow| {
+            rendered(to_markdown_with_cow(
+                cow,
+                None,
+                Some("pdf"),
+                Backend::Auto,
+                Some(vec![1]),
+                knobs(),
+            ))
+            .map(|converted| (converted.format, converted.output))
+        })
+        .expect("the PDF lane converts borrowed bytes");
+        assert_eq!(format_name, "pdf");
+        assert!(markdown.contains("second page"), "{markdown:?}");
+        assert!(!markdown.contains("first page"), "{markdown:?}");
+
+        let text = both_spellings(&html, |cow| {
+            rendered(to_text_with_cow(
+                cow,
+                None,
+                Some("html"),
+                Backend::Auto,
+                None,
+                knobs(),
+            ))
+            .map(|converted| converted.output)
+        })
+        .expect("the text lane converts borrowed bytes");
+        assert!(text.contains("Real Heading"), "{text:?}");
+    }
+
+    /// The refusals that fire before any engine runs must fire identically
+    /// from a borrowed buffer, with their own typed messages.
+    #[test]
+    fn conversion_cow_refusals_fire_with_their_own_messages() {
+        let html = POLLUTED_HTML.as_bytes().to_vec();
+        for (label, format, pages, password, max_bytes, expected) in [
+            (
+                "unknown format",
+                Some("nope"),
+                None,
+                None,
+                None,
+                "unknown format name",
+            ),
+            (
+                "pages on a non-PDF",
+                Some("html"),
+                Some(vec![0]),
+                None,
+                None,
+                "pages= applies to PDF documents only",
+            ),
+            (
+                "password on a non-PDF",
+                Some("html"),
+                None,
+                Some("pw"),
+                None,
+                "password= applies to PDF documents only",
+            ),
+            (
+                "zero budget",
+                Some("html"),
+                None,
+                None,
+                Some(0),
+                "max_bytes must be positive",
+            ),
+        ] {
+            let error = both_spellings(&html, |cow| {
+                rendered(to_markdown_with_cow(
+                    cow,
+                    None,
+                    format,
+                    Backend::Auto,
+                    pages.clone(),
+                    ConvertOptions {
+                        password,
+                        max_bytes,
+                        exclude_tags: None,
+                    },
+                ))
+                .err()
+            })
+            .unwrap_or_else(|| panic!("{label} must be refused, not converted"));
+            assert!(
+                error.contains(expected),
+                "{label} answered {error:?}, not {expected:?}"
+            );
+        }
+    }
+
+    /// The geometry surfaces' no-geometry row is the answer the binding's
+    /// `data=` no-read door relies on: an explicit no-geometry `format=` must
+    /// produce the single-flow unit from ZERO bytes, because that door hands
+    /// the core an empty slice rather than the caller's buffer.
+    #[test]
+    fn geometry_cow_entrypoints_answer_no_geometry_rows_from_zero_bytes() {
+        let options = ConvertOptions::default();
+        let empty: &[u8] = &[];
+        let geometry = both_spellings(empty, |cow| {
+            rendered(page_geometry_cow(
+                cow,
+                None,
+                Some("html"),
+                Backend::Auto,
+                &options,
+            ))
+        })
+        .expect("the no-geometry row answers without any bytes");
+        assert_eq!(geometry, vec![None], "one unit, no geometry");
+        let layout = both_spellings(empty, |cow| {
+            rendered(page_layout_cow(
+                cow,
+                None,
+                Some("html"),
+                Backend::Auto,
+                None,
+                &options,
+            ))
+        })
+        .unwrap_or_else(|err| panic!("page_layout refused the no-read door: {err}"));
+        assert_eq!(layout.len(), 1, "page_layout: one single-flow unit");
+        assert_eq!(layout[0].format, "html", "page_layout");
+        assert!(layout[0].geometry.is_none(), "page_layout: no geometry");
+        for (label, answered) in [
+            (
+                "page_tables",
+                both_spellings(empty, |cow| {
+                    rendered(page_tables_cow(
+                        cow,
+                        None,
+                        Some("html"),
+                        Backend::Auto,
+                        None,
+                        &options,
+                    ))
+                    .map(|entries| entries.len())
+                }),
+            ),
+            (
+                "page_images",
+                both_spellings(empty, |cow| {
+                    rendered(page_images_cow(
+                        cow,
+                        None,
+                        Some("html"),
+                        Backend::Auto,
+                        None,
+                        &options,
+                        pdf_impl::ImageDecode::None,
+                        None,
+                    ))
+                    .map(|entries| entries.len())
+                }),
+            ),
+            (
+                "page_text_chars",
+                both_spellings(empty, |cow| {
+                    rendered(page_text_chars_cow(
+                        cow,
+                        None,
+                        Some("html"),
+                        Backend::Auto,
+                        None,
+                        &options,
+                    ))
+                    .map(|entries| entries.len())
+                }),
+            ),
+        ] {
+            assert_eq!(answered, Ok(1), "{label}: one single-flow unit");
+        }
+    }
+
+    /// The PDF legs of all five geometry surfaces, from a borrowed buffer:
+    /// the readers require an owned `Vec<u8>`, so this is where the one copy
+    /// legitimately happens — and the answer must still be one entry per page.
+    #[test]
+    fn geometry_cow_entrypoints_convert_borrowed_pdf_buffers() {
+        let pdf = two_page_pdf("first page", "second page");
+        let html = POLLUTED_HTML.as_bytes().to_vec();
+        let options = ConvertOptions::default();
+        assert_eq!(
+            both_spellings(&pdf, |cow| rendered(page_geometry_cow(
+                cow,
+                None,
+                Some("pdf"),
+                Backend::Auto,
+                &options,
+            ))
+            .map(|entries| entries.len())),
+            Ok(2),
+            "page_geometry_cow: one entry per page"
+        );
+        assert_eq!(
+            both_spellings(&pdf, |cow| rendered(page_layout_cow(
+                cow,
+                None,
+                Some("pdf"),
+                Backend::Auto,
+                None,
+                &options,
+            ))
+            .map(|entries| entries.len())),
+            Ok(2),
+            "page_layout_cow: one entry per page"
+        );
+        assert_eq!(
+            both_spellings(&pdf, |cow| rendered(page_tables_cow(
+                cow,
+                None,
+                Some("pdf"),
+                Backend::Auto,
+                None,
+                &options,
+            ))
+            .map(|entries| entries.len())),
+            Ok(2),
+            "page_tables_cow: one entry per page"
+        );
+        assert_eq!(
+            both_spellings(&pdf, |cow| rendered(page_images_cow(
+                cow,
+                None,
+                Some("pdf"),
+                Backend::Auto,
+                None,
+                &options,
+                pdf_impl::ImageDecode::None,
+                None,
+            ))
+            .map(|entries| entries.len())),
+            Ok(2),
+            "page_images_cow: one entry per page"
+        );
+        assert_eq!(
+            both_spellings(&pdf, |cow| rendered(page_text_chars_cow(
+                cow,
+                None,
+                Some("pdf"),
+                Backend::Auto,
+                None,
+                &options,
+            ))
+            .map(|entries| entries.len())),
+            Ok(2),
+            "page_text_chars_cow: one entry per page"
+        );
+        let refusal = both_spellings(&html, |cow| {
+            rendered(page_geometry_cow(
+                cow,
+                None,
+                Some("pdf"),
+                Backend::Anydoc,
+                &options,
+            ))
+            .err()
+        })
+        .expect("anydoc refuses the PDF geometry row");
+        assert!(
+            refusal.contains("geometry"),
+            "the capability refusal names the surface: {refusal:?}"
+        );
+    }
+
+    /// The structure surface from a borrowed buffer: the office leg needs an
+    /// owned container, the HTML leg reads in place, and the refusals that
+    /// fire before either engine runs keep their own messages.
+    #[test]
+    fn structure_cow_entrypoints_parse_borrowed_containers() {
+        let html = POLLUTED_HTML.as_bytes().to_vec();
+        let docx = write_docx_bytes();
+        let pdf = two_page_pdf("first page", "second page");
+        let structure = |bytes: &[u8], format_name: &'static str, knobs: StructureOptions| {
+            both_spellings(bytes, |cow| {
+                rendered(document_structure_cow(
+                    cow,
+                    None,
+                    Some(format_name),
+                    Backend::Auto,
+                    &knobs,
+                ))
+            })
+        };
+        let report = structure(&docx, "docx", StructureOptions::default())
+            .expect("the docx office leg parses a borrowed container");
+        let StructurePayload::Docx(docx_payload) = report.payload else {
+            panic!("docx bytes must answer the docx payload");
+        };
+        assert_eq!(report.format, "docx");
+        assert!(
+            docx_payload
+                .blocks
+                .iter()
+                .any(|block| block.text.contains("Torque figures")),
+            "the borrowed container lost its body: {docx_payload:?}"
+        );
+
+        let report = structure(&html, "html", StructureOptions::default())
+            .expect("the html structure leg parses borrowed bytes");
+        let StructurePayload::Html(html_payload) = report.payload else {
+            panic!("html bytes must answer the html payload");
+        };
+        assert_eq!(report.format, "html");
+        assert!(
+            html_payload
+                .nodes
+                .iter()
+                .filter_map(|node| node.text.as_deref())
+                .any(|text| text.contains("Real Heading")),
+            "the borrow-only lane lost its body: {html_payload:?}"
+        );
+
+        let error = structure(&pdf, "pdf", StructureOptions::default())
+            .expect_err("the structure surface serves no PDF row");
+        assert!(
+            error.contains("pdf"),
+            "the refusal names the resolved format: {error:?}"
+        );
+        let error = structure(
+            &docx,
+            "docx",
+            StructureOptions {
+                max_cell_chars: Some(0),
+                ..StructureOptions::default()
+            },
+        )
+        .expect_err("a zero cell cap is refused");
+        assert!(
+            error.contains("max_cell_chars must be positive"),
+            "{error:?}"
+        );
+    }
+
+    /// The fused HTML pass reads the caller's bytes in place: one read, both
+    /// answers (title and boilerplate-stripped markdown) from a borrowed
+    /// buffer.
+    #[test]
+    fn html_extract_cow_reads_the_caller_buffer_in_place() {
+        let html = POLLUTED_HTML.as_bytes().to_vec();
+        let (title, markdown) = both_spellings(&html, |cow| {
+            rendered(html_extract_cow(cow, None, ConvertOptions::default()))
+                .map(|extracted| (extracted.title, extracted.markdown))
+        })
+        .expect("the HTML lane extracts borrowed bytes");
+        assert_eq!(title.as_deref(), Some("Page Title"));
+        assert!(markdown.contains("Real Heading"), "{markdown:?}");
+        assert!(
+            !markdown.contains("tracking junk"),
+            "leaked script text: {markdown:?}"
+        );
     }
 }

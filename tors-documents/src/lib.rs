@@ -58,13 +58,16 @@
 //! GIL model (the crate-wide discipline, applied per function): the
 //! argument borrow of the path string plus argument validation happen
 //! under the GIL, the whole native pass (file read, format sniff, engine
-//! conversion, and for `to_text` the markdown strip) runs under one
-//! `py.detach`, and the exception mapping and return marshalling happen
+//! conversion, and for `to_text` the markdown strip) runs under
+//! `py.detach` — the capability-probing surfaces split it into two, the
+//! pre-read probe and the authoritative read, never holding the GIL for
+//! either — and the exception mapping and return marshalling happen
 //! after the GIL is reacquired. Nothing raises from inside the detached
 //! region. The residue classes are `pdf_extract`'s (documented on it) for
 //! every function here: the O(output) string marshalling, plus
 //! `to_markdown`/`to_text`'s two-string tuple.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -72,6 +75,14 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyInt, PyList, PySequence, PyString, PyTuple};
 use tors::documents_impl::{self, Backend, Converted, DocumentError};
+
+mod shared_views;
+
+use shared_views::{
+    SharedDocxBlock, SharedDocxStructure, SharedDocxTable, SharedHtmlGrid, SharedHtmlNode,
+    SharedHtmlStructure, SharedImageEntry, SharedPageImages, SharedStructurePayload,
+    SharedXlsxSheet, SharedXlsxStructure,
+};
 
 pyo3::create_exception!(
     _tors_documents,
@@ -384,6 +395,36 @@ impl PdfClassification {
             .map(|inner| PageClassification { inner })
             .collect()
     }
+
+    /// The bounded material for the Python view's `__repr__`:
+    /// `(previewed verdict tokens, verdicts past the preview, previewed OCR
+    /// indices, OCR indices past the preview)`. Deliberately NOT the
+    /// `page_kinds`/`pages_needing_ocr` getters: a 50k-page document's repr must
+    /// not materialize either full list under the GIL. The Python view formats
+    /// the member spelling, since its `PageKind` owns that vocabulary.
+    #[pyo3(name = "_repr_preview")]
+    fn repr_preview(&self) -> (Vec<&'static str>, usize, Vec<usize>, usize) {
+        let kinds: Vec<&'static str> = self
+            .pages
+            .iter()
+            .take(REPR_PREVIEW_ENTRIES)
+            .map(|page| page.kind.name())
+            .collect();
+        let ocr: Vec<usize> = self
+            .pages_needing_ocr
+            .iter()
+            .take(REPR_PREVIEW_ENTRIES)
+            .copied()
+            .collect();
+        (
+            kinds,
+            self.pages.len().saturating_sub(REPR_PREVIEW_ENTRIES),
+            ocr,
+            self.pages_needing_ocr
+                .len()
+                .saturating_sub(REPR_PREVIEW_ENTRIES),
+        )
+    }
 }
 
 /// `tors.documents.pdf_extract(path, data=None, password=None,
@@ -599,9 +640,21 @@ pub fn pdf_page_count(
 /// `/St 4294967294` renders 4,294,967 chars per page (measured 858,994,700
 /// total chars, 1.67 GiB RSS at 200 pages before the bound), a value
 /// display-prohibitive by construction. Decimal and alpha renders are
-/// O(log n) and can never reach the bound. The arithmetic itself never
-/// panics or wraps (never the engine formatter's `u32 + u32`; an
-/// over-u32 `/St` carries the engine's own parse-time truncation, e.g.
+/// O(log n) and can never reach the bound. The same 4 KiB bound covers the
+/// range's `/P` prefix, measured in Unicode scalar values: a prefix past the
+/// bound bounds every page it covers out to `None` before the number renders;
+/// one that fits alone but not together with the number's render also bounds
+/// out, before the combined label is allocated (so a 4 KiB prefix in a ~5 MB,
+/// 50,000-page document cannot become 200 MB of labels). Above it sits a
+/// document-wide 16 MiB ceiling on the labels' total UTF-8 output
+/// (`pdf_impl::MAX_TOTAL_LABEL_BYTES`): the label that would cross it fails
+/// the whole call closed, never a partial list. Before any label is
+/// rendered, the extraction seam also charges a conservative upper bound on
+/// every `/Nums` reference's decoded `/P` against a 16 MiB extraction ceiling
+/// (`pdf_impl::MAX_PAGE_LABEL_PREFIX_BYTES`) and raises `ValueError` when that
+/// bound crosses it (repeated references to one shared dictionary are charged
+/// once per reference). The arithmetic itself never panics or wraps (never the
+/// engine formatter's `u32 + u32`; an over-u32 `/St` carries the engine's own parse-time truncation, e.g.
 /// 5000000000 reads back as 705032704). Rotation and crop are irrelevant
 /// (tree data). A corrupt tree (a non-dict `/PageLabels`, tree node,
 /// `/Kids` member, or label entry) is presented as "no labels" — every
@@ -652,10 +705,12 @@ pub fn pdf_page_count(
 /// the capability `ValueError` for `backend="anydoc"` (under the GIL,
 /// before any work runs, so an encrypted document under it surfaces the
 /// backend refusal, never the door-check error), the encrypted door
-/// `ValueError` (with `password=`: its "did not unlock" error), and the ceiling
-/// `ValueError` for an input over an explicit `max_bytes` (both sizes
-/// named, refused before the read or copy): the input-side refusals
-/// constructed after the GIL is reacquired.
+/// `ValueError` (with `password=`: its "did not unlock" error), the label
+/// `ValueError` where a document's rendered labels pass the 16 MiB total
+/// output ceiling or its `/PageLabels` prefix upper bound passes the 16 MiB
+/// extraction ceiling, and the ceiling `ValueError` for an input over an
+/// explicit `max_bytes` (both sizes named, refused before the read or
+/// copy): the input-side refusals constructed after the GIL is reacquired.
 ///
 /// GIL model: `pdf_page_count`'s shape — the path str marshalling
 /// (`parse_path`), the open+tree walk under `py.detach`, and one
@@ -1208,96 +1263,6 @@ fn permissions_repr(permissions: &tors::pdf_impl::PdfPermissions) -> String {
     )
 }
 
-/// The `backend="anydoc"` capability probe's GIL-side half
-/// (`page_geometry`'s only pre-detach work beyond argument parsing):
-/// resolve the format as far as it resolves WITHOUT the authoritative
-/// read — an explicit `format=` decides alone, the `data=` lane sniffs
-/// its own resident bytes, the `path=` lane reads the same bounded 64
-/// KiB prefix the two-phase read's first phase reads — and return the
-/// geometry capability refusal when the probed row is one anydoc cannot
-/// serve (the pdf row, the office row; the refusal names the container:
-/// an OLE workbook says `xls`).
-///
-/// `None` = the format did not resolve (defer to the core's
-/// authoritative resolve, post-read) or the row serves the backend. The
-/// path lane's IO failures defer the same way — the detached read
-/// re-runs every gate and produces the real `OSError`/refusal, so a
-/// missing file stays an `OSError` and never a swallowed decision. The
-/// FIFO/device gate runs BEFORE the open: open(2) on a no-writer FIFO
-/// blocks, and this probe runs under the GIL, where that block is
-/// unreclaimable.
-fn probe_capability_refusal(
-    source: &Source<'_>,
-    format: Option<&str>,
-    backend: Backend,
-) -> Option<DocumentError> {
-    let probed: Result<Option<tors::documents_impl::Kind>, DocumentError> = match source {
-        Source::Data(bytes) => documents_impl::probe_geometry_capability(
-            probe_sniff_bytes(bytes, format),
-            None,
-            format,
-            backend,
-        ),
-        Source::Path(path) => {
-            // The name-decided answer touches nothing (the
-            // probe_sniff_bytes law, the path branch): an explicit
-            // format= that resolves to a non-Excel kind decides from the
-            // name alone — open(2) and the 64 KiB read have no business
-            // running, and their failures (a chmod-000 file, a
-            // directory, a missing path) must not bury the refusal.
-            if name_decides_probe(format) {
-                return documents_impl::probe_geometry_capability(&[], None, format, backend).err();
-            }
-            let gated = std::fs::metadata(path)
-                .map_err(|_| ())
-                .and_then(|meta| refuse_non_regular(path, meta.file_type()).map_err(|_| ()));
-            if gated.is_err() {
-                return None;
-            }
-            let mut file = std::fs::File::open(path).ok()?;
-            let (prefix, _over) =
-                documents_impl::read_bounded_into(&mut file, Vec::new(), SNIFF_PREFIX).ok()?;
-            documents_impl::probe_geometry_capability(&prefix, path.to_str(), format, backend)
-        }
-    };
-    probed.err()
-}
-
-/// The probe's own byte budget for a `data=` call: an explicit `format=`
-/// that resolves to a non-Excel kind consults NO bytes (the core's
-/// `resolve` short-circuits on the name; the probe's tables consult
-/// bytes for the Excel kind's OLE-container case only) — the full
-/// buffer is skipped entirely. Every other case hands the probe the
-/// bounded 64 KiB prefix the path lane reads — NEVER the full buffer:
-/// pre-fix the probe sniffed all of `data=` under the GIL
-/// (`looks_like_html` is a lossy-UTF-8 walk of the whole slice), and a
-/// 128 MiB blob held the GIL 356.5 ms max (measured), against the
-/// crate's own GIL contract — the whole native pass runs under
-/// `py.detach`.
-///
-/// The Excel carve-out keeps the prefix so the OLE-container decision
-/// (a legacy xls workbook or an encrypted xlsx package — the union
-/// refusal) can fire pre-read exactly as before. A name that resolves
-/// to NOTHING (an unknown `format=`) falls through to the prefix path
-/// and defers, exactly as an unresolvable prefix does — the core's
-/// authoritative resolve post-read raises the unknown-name error.
-fn probe_sniff_bytes<'a>(bytes: &'a [u8], format: Option<&str>) -> &'a [u8] {
-    if name_decides_probe(format) {
-        return &[];
-    }
-    &bytes[..bytes.len().min(SNIFF_PREFIX)]
-}
-
-/// Whether an explicit `format=` alone decides this probe: the name
-/// resolves to a kind, and that kind is not Excel (the one kind whose
-/// probe consults bytes — the OLE-container decision).
-fn name_decides_probe(format: Option<&str>) -> bool {
-    matches!(
-        format.map(documents_impl::Kind::from_name),
-        Some(Some(kind)) if kind != documents_impl::Kind::Excel
-    )
-}
-
 /// `tors.documents.page_geometry(path, data=None, format=None,
 /// password=None, backend=None, max_bytes=None)
 /// -> list[PageGeometry | None]` (or `page_geometry(data=...)`): the
@@ -1379,17 +1344,22 @@ fn name_decides_probe(format: Option<&str>) -> bool {
 /// malformed/encrypted document, or an office container that will not
 /// parse. Refusals run in a fixed order: the format resolves first (the
 /// capability refusal names it, so it cannot precede resolution), then the
-/// capability refusal (under the GIL, before the detach), then the
+/// capability refusal (name-only under the GIL, or resolved off-GIL by the
+/// content probe, ahead of the option parses), then the
 /// password-kind refusal, then the `max_bytes` refusals (including zero),
 /// then the engine's own encrypted doors.
 ///
 /// GIL model: the argument marshalling under the GIL, plus — on
-/// `backend="anydoc"` only — a bounded 64 KiB prefix read that resolves
-/// the format so the capability refusal can fire before the detach (the
-/// sibling PDF probes' ordering, which this surface's format-aware
-/// refusal needs a resolved format to keep); the whole
-/// read+resolve+geometry pass under one `py.detach`, then the entry-list
-/// marshalling (O(units): one small native object per `Some` entry).
+/// `backend="anydoc"` only — the name-only capability phase (an explicit
+/// non-Excel `format=` decides with zero filesystem access) and the
+/// content phase in its own `py.detach` (the bounded 64 KiB prefix that
+/// resolves the format — plus, when that prefix is a ZIP container whose own
+/// directory lies past it, one bounded tail-window read and the package
+/// metadata from the same handle — and the path lane's stat/open/fstat). The
+/// opened handle and prefix are reused by the authoritative read (one open,
+/// one document read), and the read+resolve+geometry pass runs under a second
+/// `py.detach`; then the entry-list marshalling (O(units): one small
+/// native object per `Some` entry).
 #[pyfunction(signature = (
     path = None,
     data = None,
@@ -1411,28 +1381,34 @@ pub fn page_geometry(
     let format = parse_format(format)?;
     let password = parse_password(password)?;
     let backend = parse_backend(backend)?;
-    // The capability refusal fires HERE — under the GIL, before the
-    // detach and before any byte of the document is read — exactly where
-    // the eight PDF-only siblings fire theirs. They can name their format
-    // without resolving (PDF-only by construction); this surface's
-    // refusal is format-aware, so the format resolves first (the helper
-    // below). When even the prefix cannot resolve the format, the
-    // refusal defers to the core's authoritative resolve — §6's
-    // resolve-first clause: a capability refusal cannot name a format it
-    // has not resolved.
-    if backend == Backend::Anydoc
-        && let Some(refusal) = probe_capability_refusal(&source, format, backend)
-    {
+    // The capability refusal fires HERE — exactly where the eight
+    // PDF-only siblings fire theirs. They can name their format without
+    // resolving (PDF-only by construction); this surface's refusal is
+    // format-aware, so the probe resolves it first. An explicit non-Excel
+    // `format=` decides from the name alone under the GIL (zero
+    // filesystem access); everything else resolves off-GIL in its own
+    // `py.detach`, and the path lane's opened handle and sniff prefix are
+    // kept for the read below (one open, one document read). When a late
+    // outer ZIP directory cannot resolve, after one bounded tail-window read,
+    // the refusal defers to
+    // the core's authoritative resolve — §6's resolve-first clause: a
+    // capability refusal cannot name a format it has not resolved.
+    let Probe {
+        capability,
+        file: probed,
+    } = probe_geometry(py, &source, format, backend);
+    if let Err(refusal) = capability {
         return Err(document_error(py, refusal)?);
     }
     // The zero value threads through (see `parse_max_bytes_on`): the
     // core's sequenced check is this surface's zero refusal.
     let max_bytes = parse_max_bytes_on(max_bytes, ZeroRefusal::CoreSide)?;
     let entries = match py.detach(move || {
-        let (bytes, hint) = source
-            .into_geometry_input(max_bytes, format, backend)
+        let (bytes, hint, resolved) = source
+            .into_geometry_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
-        documents_impl::page_geometry(
+        let format = core_format_for_zero_budget(max_bytes, resolved, format);
+        documents_impl::page_geometry_cow(
             bytes,
             hint.as_deref(),
             format,
@@ -1489,12 +1465,12 @@ fn text_span_repr(span: &tors::pdf_impl::LayoutSpan) -> String {
     // the bools spell Python's `True`/`False`, not Rust's `false`
     let py_bool = |value: bool| if value { "True" } else { "False" };
     format!(
-        "TextSpan(text={:?}, bbox={:?}, font_size={:?}, font_name={:?}, \
+        "TextSpan(text={}, bbox={:?}, font_size={:?}, font_name={}, \
          is_bold={}, is_italic={}, rotation_degrees={:?}, is_artifact={})",
-        span.text,
+        text_preview_repr(&span.text),
         span.bbox,
         span.font_size,
-        span.font_name,
+        text_preview_repr(&span.font_name),
         py_bool(span.is_bold),
         py_bool(span.is_italic),
         span.rotation_degrees,
@@ -1504,15 +1480,15 @@ fn text_span_repr(span: &tors::pdf_impl::LayoutSpan) -> String {
 
 fn text_line_repr(line: &tors::pdf_impl::LayoutLine) -> String {
     // the words as (text, bbox) pairs — the Word getter's own element shape
-    let words = line
-        .words
-        .iter()
-        .map(|w| format!("({:?}, {:?})", w.text, w.bbox))
-        .collect::<Vec<_>>()
-        .join(", ");
     format!(
-        "TextLine(text={:?}, bbox={:?}, words=[{}])",
-        line.text, line.bbox, words
+        "TextLine(text={}, bbox={:?}, words={})",
+        text_preview_repr(&line.text),
+        line.bbox,
+        structure_list_repr(&line.words, |w| format!(
+            "({}, {:?})",
+            text_preview_repr(&w.text),
+            w.bbox
+        )),
     )
 }
 
@@ -1714,9 +1690,10 @@ impl PageGeometry {
 /// PDF can retry per page with `pages=[i]`), an office
 /// container that will not parse, or a `pages=` selection that names no
 /// page or an out-of-range index. Refusals run in a fixed order: the format
-/// resolves first, then the capability refusal (under the GIL, before the
-/// detach), then the password-kind refusal, then the `max_bytes` refusals,
-/// then the engine's own encrypted doors, then the `pages=` range errors
+/// resolves first, then the capability refusal (from the name-only or
+/// detached content probe, ahead of option parsing), then the password-kind
+/// refusal, then the `max_bytes` refusals, then the engine's own encrypted
+/// doors, then the `pages=` range errors
 /// against the real page count (the range check needs `page_count`, which
 /// needs the open — `pages=[999]` on a locked PDF answers the door error).
 /// Every malformed `pages=`/`max_bytes` refusal reports AFTER the
@@ -1744,10 +1721,12 @@ impl PageGeometry {
 /// page_layout(path, backend="oxide")` is a plain list equality.
 ///
 /// GIL model: the argument marshalling (including `pages=`' parse and
-/// normalization) under the GIL; on `backend="anydoc"` only, a bounded
-/// 64 KiB prefix read that resolves the format so the capability refusal
-/// can fire before the detach; the whole read+resolve+layout pass under
-/// one `py.detach`; then the O(pages × boxes) post-detach native-object
+/// normalization) under the GIL; on `backend="anydoc"` only, the
+/// name-only capability phase under the GIL and the content phase in its
+/// own `py.detach` (the bounded 64 KiB prefix that resolves the format,
+/// plus the path lane's stat/open/fstat), whose opened handle and prefix
+/// the authoritative read reuses; the read+resolve+layout pass under a
+/// second `py.detach`; then the O(pages × boxes) post-detach native-object
 /// materialization (every span, line, word, and image the consumer reads
 /// materializes its native Python object after the detach, on access).
 #[pyfunction(signature = (
@@ -1779,11 +1758,14 @@ pub fn page_layout(
     let backend = parse_backend(backend)?;
     // The capability refusal fires HERE — the geometry capability table's
     // own refusal, byte-identical to page_geometry's (one table, one
-    // message), under the GIL, before the detach and before any byte of
-    // the document is read.
-    if backend == Backend::Anydoc
-        && let Some(refusal) = probe_capability_refusal(&source, format, backend)
-    {
+    // message). The name-only phase runs under the GIL; the content phase
+    // runs in its own `py.detach` and keeps the path lane's opened handle
+    // and sniff prefix for the read below.
+    let Probe {
+        capability,
+        file: probed,
+    } = probe_geometry(py, &source, format, backend);
+    if let Err(refusal) = capability {
         return Err(document_error(py, refusal)?);
     }
     // The zero value threads through (see `parse_max_bytes_on`): the
@@ -1798,10 +1780,11 @@ pub fn page_layout(
     // the door. The pdf_impl docstring states the PDF leg alone.
     let pages = parse_pages(pages)?;
     let entries = match py.detach(move || {
-        let (bytes, hint) = source
-            .into_geometry_input(max_bytes, format, backend)
+        let (bytes, hint, resolved) = source
+            .into_geometry_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
-        documents_impl::page_layout(
+        let format = core_format_for_zero_budget(max_bytes, resolved, format);
+        documents_impl::page_layout_cow(
             bytes,
             hint.as_deref(),
             format,
@@ -1951,8 +1934,9 @@ impl Word {
 
     fn __repr__(&self) -> String {
         format!(
-            "Word(text={:?}, bbox={:?})",
-            self.inner.text, self.inner.bbox
+            "Word(text={}, bbox={:?})",
+            text_preview_repr(&self.inner.text),
+            self.inner.bbox
         )
     }
 }
@@ -2271,10 +2255,12 @@ impl PageLayout {
 /// except the zero-value refusal (pdf_oxide's own limits govern there).
 ///
 /// GIL model: page_layout's shape — argument marshalling under the GIL,
-/// the capability refusal (on `backend="anydoc"`) under the GIL before
-/// the detach, the whole read+resolve+tables pass under one `py.detach`,
-/// then the O(pages) entry construction (the nested tables are the
-/// getters', on access, post-detach).
+/// the name-only capability phase under the GIL and (on
+/// `backend="anydoc"`) the content phase in its own `py.detach`, whose
+/// opened handle and prefix the read reuses, then the
+/// read+resolve+tables pass under a second `py.detach`, then the O(pages)
+/// entry construction (the nested tables are the getters', on access,
+/// post-detach).
 #[pyfunction(signature = (
     path = None,
     data = None,
@@ -2304,11 +2290,14 @@ pub fn page_tables(
     let backend = parse_backend(backend)?;
     // The capability refusal fires HERE — the geometry capability table's
     // own refusal, byte-identical to page_geometry's/page_layout's (one
-    // table, one message), under the GIL, before the detach and before
-    // any byte of the document is read.
-    if backend == Backend::Anydoc
-        && let Some(refusal) = probe_capability_refusal(&source, format, backend)
-    {
+    // table, one message). The name-only phase runs under the GIL; the
+    // content phase runs in its own `py.detach` and keeps the path lane's
+    // opened handle and sniff prefix for the read below.
+    let Probe {
+        capability,
+        file: probed,
+    } = probe_geometry(py, &source, format, backend);
+    if let Err(refusal) = capability {
         return Err(document_error(py, refusal)?);
     }
     // The zero value threads through (see `parse_max_bytes_on`): the
@@ -2323,10 +2312,11 @@ pub fn page_tables(
     // the door. The pdf_impl docstring states the PDF leg alone.
     let pages = parse_pages(pages)?;
     let entries = match py.detach(move || {
-        let (bytes, hint) = source
-            .into_geometry_input(max_bytes, format, backend)
+        let (bytes, hint, resolved) = source
+            .into_geometry_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
-        documents_impl::page_tables(
+        let format = core_format_for_zero_budget(max_bytes, resolved, format);
+        documents_impl::page_tables_cow(
             bytes,
             hint.as_deref(),
             format,
@@ -2363,8 +2353,8 @@ fn tables_box_repr(bbox: Option<(f32, f32, f32, f32)>) -> String {
 
 fn tables_cell_repr(cell: &tors::pdf_impl::Cell) -> String {
     format!(
-        "Cell(text={:?}, bbox={}, colspan={}, rowspan={})",
-        cell.text,
+        "Cell(text={}, bbox={}, colspan={}, rowspan={})",
+        text_preview_repr(&cell.text),
         tables_box_repr(cell.bbox),
         cell.colspan,
         cell.rowspan
@@ -2373,29 +2363,17 @@ fn tables_cell_repr(cell: &tors::pdf_impl::Cell) -> String {
 
 fn tables_row_repr(row: &tors::pdf_impl::Row) -> String {
     // the cells as their own class's repr — the Row getter's element shape
-    let cells = row
-        .cells
-        .iter()
-        .map(tables_cell_repr)
-        .collect::<Vec<_>>()
-        .join(", ");
     format!(
-        "Row(cells=[{}], is_header={})",
-        cells,
+        "Row(cells={}, is_header={})",
+        structure_list_repr(&row.cells, tables_cell_repr),
         if row.is_header { "True" } else { "False" }
     )
 }
 
 fn tables_table_repr(table: &tors::pdf_impl::TableEntry) -> String {
-    let rows = table
-        .rows
-        .iter()
-        .map(tables_row_repr)
-        .collect::<Vec<_>>()
-        .join(", ");
     format!(
-        "Table(rows=[{}], has_header={}, col_count={}, bbox={})",
-        rows,
+        "Table(rows={}, has_header={}, col_count={}, bbox={})",
+        structure_list_repr(&table.rows, tables_row_repr),
         if table.has_header { "True" } else { "False" },
         table.col_count,
         tables_box_repr(table.bbox)
@@ -2649,16 +2627,10 @@ impl PageTables {
 
     fn __repr__(&self) -> String {
         // each list formatted via its class's own Python shape — never
-        // the Rust Debug of the inner structs (page_layout's repr law)
-        let tables = self
-            .inner
-            .tables
-            .iter()
-            .map(tables_table_repr)
-            .collect::<Vec<_>>()
-            .join(", ");
+        // the Rust Debug of the inner structs — through the ONE capped
+        // list renderer (a grid page's table/row/cell lists are unbounded)
         format!(
-            "PageTables(page_index={}, format={:?}, geometry={}, tables=[{}], tables_refused={})",
+            "PageTables(page_index={}, format={:?}, geometry={}, tables={}, tables_refused={})",
             self.inner.page_index,
             self.inner.format,
             match &self.inner.geometry {
@@ -2666,7 +2638,7 @@ impl PageTables {
                     page_geometry_repr(&documents_impl::PageGeometry::from_page_box(*box_,)),
                 None => "None".to_string(),
             },
-            tables,
+            structure_list_repr(&self.inner.tables, tables_table_repr),
             if self.inner.tables_refused {
                 "True"
             } else {
@@ -2756,15 +2728,16 @@ impl PageTables {
 /// there is no per-image selection.
 ///
 /// `format`/`password`/`backend`/`max_bytes`/`pages=` and the refusal
-/// order are `page_layout`'s exactly (the capability refusal under the
-/// GIL first, then the password-kind and max_bytes refusals, then the
-/// engine doors, then the `pages=` range against the real count).
+/// order are `page_layout`'s exactly (the capability refusal first, then
+/// the password-kind and max_bytes refusals, then the engine doors, then the
+/// `pages=` range against the real count).
 ///
 /// GIL model: page_tables' shape — argument marshalling under the GIL,
-/// the capability refusal (on `backend="anydoc"`) under the GIL before
-/// the detach, the whole read+resolve+images pass under one
-/// `py.detach`, then the O(pages) entry construction (the nested images
-/// are the getters', on access, post-detach).
+/// the name-only capability phase under the GIL and (on
+/// `backend="anydoc"`) the content phase in its own `py.detach`, whose
+/// opened handle and prefix the read reuses, then the read+resolve+images
+/// pass under a second `py.detach`, then the O(pages) entry construction
+/// (the nested images are the getters', on access, post-detach).
 #[pyfunction(signature = (
     path = None,
     data = None,
@@ -2798,11 +2771,14 @@ pub fn page_images(
     let backend = parse_backend(backend)?;
     // The capability refusal fires HERE — the geometry capability table's
     // own refusal, byte-identical to page_geometry's/page_layout's (one
-    // table, one message), under the GIL, before the detach and before
-    // any byte of the document is read.
-    if backend == Backend::Anydoc
-        && let Some(refusal) = probe_capability_refusal(&source, format, backend)
-    {
+    // table, one message). The name-only phase runs under the GIL; the
+    // content phase runs in its own `py.detach` and keeps the path lane's
+    // opened handle and sniff prefix for the read below.
+    let Probe {
+        capability,
+        file: probed,
+    } = probe_geometry(py, &source, format, backend);
+    if let Err(refusal) = capability {
         return Err(document_error(py, refusal)?);
     }
     let max_bytes = parse_max_bytes_on(max_bytes, ZeroRefusal::CoreSide)?;
@@ -2817,10 +2793,11 @@ pub fn page_images(
     // the door. The pdf_impl docstring states the PDF leg alone.
     let pages = parse_pages(pages)?;
     let entries = match py.detach(move || {
-        let (bytes, hint) = source
-            .into_geometry_input(max_bytes, format, backend)
+        let (bytes, hint, resolved) = source
+            .into_geometry_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
-        documents_impl::page_images(
+        let format = core_format_for_zero_budget(max_bytes, resolved, format);
+        documents_impl::page_images_cow(
             bytes,
             hint.as_deref(),
             format,
@@ -2834,12 +2811,18 @@ pub fn page_images(
             decode,
             max_image_bytes,
         )
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(|entry| Arc::new(SharedPageImages::from(entry)))
+                .collect::<Vec<_>>()
+        })
     }) {
         Ok(entries) => entries,
         Err(err) => return Err(document_error(py, err)?),
     };
-    // O(pages) of pyclass construction here; the O(pages × images) nested
-    // construction is the getters', on access, post-detach.
+    // O(pages) of pyclass construction here; the shared views (and the O(pages
+    // × images) sharing inside them) were built in the detached pass above.
     Ok(entries
         .into_iter()
         .map(|inner| PageImagesData { inner })
@@ -2989,10 +2972,15 @@ pub fn page_text_chars(
     let password = parse_password(password)?;
     let backend = parse_backend(backend)?;
     // The capability refusal fires HERE — byte-identical to the other
-    // geometry surfaces' (one table, one message).
-    if backend == Backend::Anydoc
-        && let Some(refusal) = probe_capability_refusal(&source, format, backend)
-    {
+    // geometry surfaces' (one table, one message). The name-only phase
+    // runs under the GIL; the content phase runs in its own `py.detach`
+    // and keeps the path lane's opened handle and sniff prefix for the
+    // read below.
+    let Probe {
+        capability,
+        file: probed,
+    } = probe_geometry(py, &source, format, backend);
+    if let Err(refusal) = capability {
         return Err(document_error(py, refusal)?);
     }
     let max_bytes = parse_max_bytes_on(max_bytes, ZeroRefusal::CoreSide)?;
@@ -3005,10 +2993,11 @@ pub fn page_text_chars(
     // the door. The pdf_impl docstring states the PDF leg alone.
     let pages = parse_pages(pages)?;
     let entries = match py.detach(move || {
-        let (bytes, hint) = source
-            .into_geometry_input(max_bytes, format, backend)
+        let (bytes, hint, resolved) = source
+            .into_geometry_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
-        documents_impl::page_text_chars(
+        let format = core_format_for_zero_budget(max_bytes, resolved, format);
+        documents_impl::page_text_chars_cow(
             bytes,
             hint.as_deref(),
             format,
@@ -3037,7 +3026,7 @@ pub fn page_text_chars(
 /// structural (the four fields).
 #[pyclass(module = "_tors_documents")]
 pub struct PageImagesData {
-    inner: tors::pdf_impl::PageImagesData,
+    inner: Arc<SharedPageImages>,
 }
 
 #[pymethods]
@@ -3071,19 +3060,19 @@ impl PageImagesData {
 
     /// The page's images, paint order — the same order `page_layout`'s
     /// `images` lists (same enumeration, same transform). Each access
-    /// materializes a fresh list of fresh entries (a clone per element —
-    /// the `geometry` getter's fresh-object law, the deliberate shape of
-    /// these pyclasses: thin getters over plain core structs, no shared
-    /// mutable state, `==` stays structural). The bytes the entries
-    /// carry are COPIED, not aliased: on `decode=` payloads that is
-    /// O(decode-output) transient per access, by construction — the
-    /// caller holding the entry list owns its bytes outright.
+    /// materializes a fresh list of fresh native objects, each holding a
+    /// shared handle to the entry the call already built: the entries ride
+    /// one extraction, so a caller retaining one image never retains the
+    /// page's other images, and the byte getters below still COPY into a
+    /// fresh Python `bytes` (never alias).
     #[getter]
     fn images(&self) -> Vec<PageImageEntry> {
         self.inner
             .images
             .iter()
-            .map(|i| PageImageEntry { inner: i.clone() })
+            .map(|entry| PageImageEntry {
+                inner: Arc::clone(entry),
+            })
             .collect()
     }
 
@@ -3093,34 +3082,28 @@ impl PageImagesData {
     }
 
     fn __repr__(&self) -> String {
-        let images = self
-            .inner
-            .images
-            .iter()
-            .map(image_entry_repr)
-            .collect::<Vec<_>>()
-            .join(", ");
+        // the capped list renderer: a page can carry hundreds of images
         format!(
-            "PageImagesData(page_index={}, format={:?}, geometry={}, images=[{}])",
+            "PageImagesData(page_index={}, format={:?}, geometry={}, images={})",
             self.inner.page_index,
             self.inner.format,
             match &self.inner.geometry {
                 Some(box_) =>
-                    page_geometry_repr(&documents_impl::PageGeometry::from_page_box(*box_,)),
+                    page_geometry_repr(&documents_impl::PageGeometry::from_page_box(*box_)),
                 None => "None".to_string(),
             },
-            images,
+            structure_list_repr(&self.inner.images, |entry| image_entry_repr(entry)),
         )
     }
 }
 
 /// The `PageImagesData.images` element's repr: the entry's own Python
 /// shape (the repr law — never the Rust Debug).
-fn image_entry_repr(entry: &tors::pdf_impl::PageImageEntry) -> String {
+fn image_entry_repr(entry: &SharedImageEntry) -> String {
     format!(
         "PageImageEntry(bbox={}, width_px={}, height_px={}, rotation_degrees={}, \
          paint_order={}, color_space={:?}, color_space_declared={}, indexed_base={}, \
-         bits_per_component={}, byte_size_compressed={}, filters={:?}, is_inline={}, data={})",
+         bits_per_component={}, byte_size_compressed={}, filters={}, is_inline={}, data={})",
         match entry.bbox {
             Some(bbox) => format!("{bbox:?}"),
             None => "None".to_string(),
@@ -3137,7 +3120,9 @@ fn image_entry_repr(entry: &tors::pdf_impl::PageImageEntry) -> String {
         },
         entry.bits_per_component,
         entry.byte_size_compressed,
-        entry.filters,
+        // the chain is file-controlled (`/Filter` array, raw names kept), so
+        // both the list and its entries are bounded previews
+        structure_list_repr(&entry.filters, |name| text_preview_repr(name)),
         entry.is_inline,
         image_bytes_repr(&entry.data),
     )
@@ -3203,10 +3188,16 @@ fn image_bytes_repr(data: &tors::pdf_impl::ImageBytes) -> String {
         ),
         IB::Error(error) => match error {
             tors::pdf_impl::ImageDataError::Decode(message) => {
-                format!("ImageBytes(kind='error', error_kind='decode', message={message:?})")
+                format!(
+                    "ImageBytes(kind='error', error_kind='decode', message={})",
+                    text_preview_repr(message)
+                )
             }
             tors::pdf_impl::ImageDataError::Unsupported(message) => {
-                format!("ImageBytes(kind='error', error_kind='unsupported', message={message:?})")
+                format!(
+                    "ImageBytes(kind='error', error_kind='unsupported', message={})",
+                    text_preview_repr(message)
+                )
             }
             tors::pdf_impl::ImageDataError::SizeCap {
                 scope,
@@ -3232,7 +3223,7 @@ fn image_bytes_repr(data: &tors::pdf_impl::ImageBytes) -> String {
 /// Exposed DIRECTLY; `==` is structural (all thirteen fields).
 #[pyclass(module = "_tors_documents")]
 pub struct PageImageEntry {
-    inner: tors::pdf_impl::PageImageEntry,
+    inner: Arc<SharedImageEntry>,
 }
 
 #[pymethods]
@@ -3300,8 +3291,8 @@ impl PageImageEntry {
     /// For an Indexed image, the de-indexed base space's name; None
     /// otherwise.
     #[getter]
-    fn indexed_base(&self) -> Option<String> {
-        self.inner.indexed_base.clone()
+    fn indexed_base(&self) -> Option<&str> {
+        self.inner.indexed_base.as_deref()
     }
 
     /// /BitsPerComponent — the dictionary's value; the decoded
@@ -3322,8 +3313,8 @@ impl PageImageEntry {
     /// The filter chain, outermost first, spelled (`"FlateDecode"`, …);
     /// an unlisted filter keeps its raw PDF name.
     #[getter]
-    fn filters(&self) -> Vec<String> {
-        self.inner.filters.clone()
+    fn filters(&self) -> Vec<&str> {
+        self.inner.filters.iter().map(AsRef::as_ref).collect()
     }
 
     /// Inline (BI/ID/EI) vs an XObject Do.
@@ -3335,13 +3326,13 @@ impl PageImageEntry {
     /// The decode result — the always-present four-arm sum:
     /// `kind` is `"not_requested" | "container" | "raw" | "error"` and
     /// every other getter is None unless `kind` names it. A fresh native
-    /// object per access — a clone of the entry's own arm (the
-    /// `geometry` getter's fresh-object law): the byte getters below
-    /// copy, they do not alias.
+    /// object per access over the extraction's own shared handle (a handle
+    /// clone, never a payload copy); the byte getters below COPY into a
+    /// fresh Python `bytes`, they do not alias.
     #[getter]
     fn data(&self) -> ImageBytes {
         ImageBytes {
-            inner: self.inner.data.clone(),
+            inner: Arc::clone(&self.inner.data),
         }
     }
 
@@ -3363,7 +3354,7 @@ impl PageImageEntry {
 /// Exposed DIRECTLY; `==` is structural (the whole arm).
 #[pyclass(module = "_tors_documents")]
 pub struct ImageBytes {
-    inner: tors::pdf_impl::ImageBytes,
+    inner: Arc<tors::pdf_impl::ImageBytes>,
 }
 
 #[pymethods]
@@ -3378,7 +3369,7 @@ impl ImageBytes {
     #[getter]
     fn kind(&self) -> &str {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::NotRequested => "not_requested",
             IB::Container { .. } => "container",
             IB::Raw { .. } => "raw",
@@ -3390,13 +3381,13 @@ impl ImageBytes {
     /// Each access COPIES the bytes into a fresh Python object (no
     /// aliasing, no caching: the getters are pure functions of the arm,
     /// and a caller mutating the returned `bytes` can never reach the
-    /// entry). The copy is O(container) transient per access, by
-    /// construction.
+    /// entry). `PyBytes::new` is that single copy — no intermediate Rust
+    /// buffer is materialized.
     #[getter]
-    fn bytes(&self) -> Option<Vec<u8>> {
+    fn bytes<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
-            IB::Container { bytes, .. } => Some(bytes.clone()),
+        match &*self.inner {
+            IB::Container { bytes, .. } => Some(PyBytes::new(py, bytes)),
             _ => None,
         }
     }
@@ -3406,7 +3397,7 @@ impl ImageBytes {
     #[getter]
     fn container(&self) -> Option<&'static str> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Container {
                 container: tors::pdf_impl::ContainerFormat::Jpeg,
                 ..
@@ -3425,12 +3416,13 @@ impl ImageBytes {
 
     /// The sample bytes — None unless `kind == "raw"`. Each access
     /// COPIES the pixels into a fresh Python object (no aliasing, no
-    /// caching: the `bytes` getter's copy law).
+    /// caching: the `bytes` getter's copy law), through that same single
+    /// `PyBytes::new` copy.
     #[getter]
-    fn pixels(&self) -> Option<Vec<u8>> {
+    fn pixels<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
-            IB::Raw { pixels, .. } => Some(pixels.clone()),
+        match &*self.inner {
+            IB::Raw { pixels, .. } => Some(PyBytes::new(py, pixels)),
             _ => None,
         }
     }
@@ -3439,7 +3431,7 @@ impl ImageBytes {
     #[getter]
     fn width_px(&self) -> Option<u32> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Raw { width_px, .. } => Some(*width_px),
             _ => None,
         }
@@ -3449,7 +3441,7 @@ impl ImageBytes {
     #[getter]
     fn height_px(&self) -> Option<u32> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Raw { height_px, .. } => Some(*height_px),
             _ => None,
         }
@@ -3462,7 +3454,7 @@ impl ImageBytes {
     #[getter]
     fn components(&self) -> Option<u8> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Raw { components, .. } => Some(*components),
             _ => None,
         }
@@ -3475,7 +3467,7 @@ impl ImageBytes {
     #[getter]
     fn bpc(&self) -> Option<u8> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Raw {
                 bits_per_component, ..
             } => Some(*bits_per_component),
@@ -3491,7 +3483,7 @@ impl ImageBytes {
     #[getter]
     fn pixel_format(&self) -> Option<&'static str> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Raw {
                 pixel_format: tors::pdf_impl::PixelFormat::RGB,
                 ..
@@ -3516,7 +3508,7 @@ impl ImageBytes {
     #[getter]
     fn samples_are_raw(&self) -> Option<bool> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Raw {
                 samples_are_raw, ..
             } => Some(*samples_are_raw),
@@ -3531,7 +3523,7 @@ impl ImageBytes {
     #[getter]
     fn decode_folded_in(&self) -> Option<bool> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Raw {
                 decode_folded_in, ..
             } => Some(*decode_folded_in),
@@ -3546,7 +3538,7 @@ impl ImageBytes {
     #[getter]
     fn icc(&self) -> Option<bool> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Raw { icc, .. } => Some(*icc),
             _ => None,
         }
@@ -3565,7 +3557,7 @@ impl ImageBytes {
     )]
     fn ccitt(&self) -> Option<(i64, u32, Option<u32>, bool, bool, bool, bool)> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Raw {
                 ccitt: Some(params),
                 ..
@@ -3591,7 +3583,7 @@ impl ImageBytes {
     #[getter]
     fn error_kind(&self) -> Option<&'static str> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Error(tors::pdf_impl::ImageDataError::Decode(_)) => Some("decode"),
             IB::Error(tors::pdf_impl::ImageDataError::Unsupported(_)) => Some("unsupported"),
             IB::Error(tors::pdf_impl::ImageDataError::SizeCap { .. }) => Some("size_cap"),
@@ -3604,28 +3596,26 @@ impl ImageBytes {
     /// None unless `kind == "error"`. The size-cap message names its
     /// scope (image vs. call).
     #[getter]
-    fn message(&self) -> Option<String> {
+    fn message(&self) -> Option<&str> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Error(tors::pdf_impl::ImageDataError::Decode(message))
             | IB::Error(tors::pdf_impl::ImageDataError::Unsupported(message)) => {
-                Some(message.clone())
+                Some(message.as_str())
             }
             IB::Error(tors::pdf_impl::ImageDataError::SizeCap {
                 scope: tors::pdf_impl::CapScope::Image,
                 ..
             }) => Some(
                 "the image's decoded size exceeded the per-image ceiling \
-                 (the caps bind on actual bytes)"
-                    .to_string(),
+                 (the caps bind on actual bytes)",
             ),
             IB::Error(tors::pdf_impl::ImageDataError::SizeCap {
                 scope: tors::pdf_impl::CapScope::Call,
                 ..
             }) => Some(
                 "serving this image would push the call past the cumulative \
-                 decode budget (the caps bind on actual bytes)"
-                    .to_string(),
+                 decode budget (the caps bind on actual bytes)",
             ),
             _ => None,
         }
@@ -3638,7 +3628,7 @@ impl ImageBytes {
     #[getter]
     fn scope(&self) -> Option<&'static str> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Error(tors::pdf_impl::ImageDataError::SizeCap {
                 scope: tors::pdf_impl::CapScope::Image,
                 ..
@@ -3658,7 +3648,7 @@ impl ImageBytes {
     #[getter]
     fn limit_bytes(&self) -> Option<u64> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Error(tors::pdf_impl::ImageDataError::SizeCap { limit_bytes, .. }) => {
                 Some(*limit_bytes)
             }
@@ -3673,7 +3663,7 @@ impl ImageBytes {
     #[getter]
     fn needed_bytes(&self) -> Option<u64> {
         use tors::pdf_impl::ImageBytes as IB;
-        match &self.inner {
+        match &*self.inner {
             IB::Error(tors::pdf_impl::ImageDataError::SizeCap { needed_bytes, .. }) => {
                 Some(*needed_bytes)
             }
@@ -3987,24 +3977,29 @@ impl TextChar {
 /// no filesystem (a chmod-000/directory/missing path answers the format
 /// refusal, its OSError never fires); `ValueError` for
 /// bytes that resolve to no format (`sniff()` is the fix-it), an unknown
-/// `format=` name, a bad backend name, every refused format row (GIL-side,
-/// resolved from `format=`/the 64 KiB prefix alone, no body read — the 64
-/// KiB format probe runs only when the name alone cannot decide; a
-/// positive content-resolve to a refused kind stops at the prefix and
-/// refuses), the Excel-OLE union, `backend="anydoc"` on a served office
+/// `format=` name, a bad backend name, every refused format row (binding-side,
+/// resolved from `format=`/the 64 KiB prefix alone — or from the ZIP
+/// container's own bounded tail directory when that lies past the prefix — so
+/// no body read is needed; the 64 KiB format probe runs only when the name
+/// alone cannot decide; a positive content-resolve to a refused kind stops at
+/// the prefix and refuses), the Excel-OLE union, `backend="anydoc"` on a served office
 /// row, an over-budget input, `max_bytes=0`, a malformed/encrypted
 /// document, an office container that will not parse or pass the
 /// decompression audit, and an over-ceiling input.
 ///
-/// GIL model: the argument marshalling plus the capability probe — a
-/// bounded 64 KiB prefix on the data= lane (NEVER the full buffer; an
-/// explicit non-Excel name consults no bytes at all) or a bounded
-/// prefix read on the path lane — under the GIL; the whole
-/// read+resolve+structure pass under one `py.detach`; then O(payload) of
-/// native-object construction post-detach (the payload pyclasses are
-/// thin getters over plain core structs — structural `==` throughout).
-/// The html lane parses UNTRUSTED markup with the same engine the
-/// conversion pair uses; see docs/documents.md, SECURITY.md.
+/// GIL model: the argument marshalling plus the name-only capability
+/// phase under the GIL (an explicit non-Excel `format=` consults no bytes
+/// and touches no filesystem); the content phase — the bounded 64 KiB
+/// prefix on the data= lane (NEVER the full buffer) or the path lane's
+/// stat/open/fstat/prefix read, plus one bounded tail-window read when that
+/// prefix is a ZIP container whose own directory lies past it — in its own
+/// `py.detach`, keeping the opened handle and prefix for the authoritative
+/// read (one open, one document read); the read+resolve+structure pass, the shared-view construction it
+/// feeds, in a second `py.detach`; then O(1) of native-object
+/// construction post-detach (the payload pyclasses are thin getters over
+/// binding-private shared views — structural `==` throughout). The html lane
+/// parses UNTRUSTED markup with the same
+/// engine the conversion pair uses; see docs/documents.md, SECURITY.md.
 #[pyfunction(signature = (
     path = None,
     data = None,
@@ -4025,20 +4020,33 @@ pub fn document_structure(
     let source = parse_source(path, data, "document_structure")?;
     let format = parse_format(format)?;
     let backend = parse_backend(backend)?;
-    // The capability refusal fires HERE — under the GIL, before the
-    // detach and before any byte of the document is read — for EVERY
-    // backend (the format-level family precedes the backend check; the
-    // geometry surfaces' probe is anydoc-only because their refusals
-    // are, and this surface's are not). The probe resolves from the
-    // format name (an explicit name that resolves to a non-Excel kind
-    // consults NO bytes and touches NO filesystem — the path branch's
-    // open(2) has no business running when the name decides), the
-    // content markers in the 64 KiB prefix (data= hands the probe the
-    // BOUNDED prefix, never the full buffer), or the
-    // name hint's extension — the same precedence the core's resolve
-    // runs — and defers when even the prefix cannot resolve (the
-    // core's authoritative resolve is the only truth).
-    let probed_kind = match probe_structure(&source, format, backend) {
+    // The capability refusal fires HERE — for EVERY backend (the
+    // format-level family precedes the backend check; the geometry
+    // surfaces' probe is anydoc-only because their refusals are, and
+    // this surface's are not). The name-only phase runs under the GIL:
+    // an explicit `format=` that resolves to a non-Excel kind consults
+    // NO bytes and touches NO filesystem (the path lane's open(2) has no
+    // business running when the name decides). Everything else resolves
+    // from the content markers in the 64 KiB prefix (data= hands the
+    // probe the BOUNDED prefix, never the full buffer) or the name
+    // hint's extension — the same precedence the core's resolve runs — in
+    // the content phase's own `py.detach`, which also keeps the opened
+    // handle and prefix for the read below. The probe resolves a ZIP whose
+    // directory lies past the prefix from the file's own tail directory; it
+    // defers when a late outer container will not resolve, even if an
+    // embedded archive's footer happened to resolve in the prefix (the core's
+    // authoritative resolve is the truth).
+    let Probe {
+        capability,
+        file: probed,
+    } = probe_source(
+        py,
+        &source,
+        format,
+        backend,
+        documents_impl::probe_structure_capability_with_container,
+    );
+    let probed_kind = match capability {
         Ok(kind) => kind,
         Err(refusal) => return Err(document_error(py, refusal)?),
     };
@@ -4061,77 +4069,28 @@ pub fn document_structure(
         structure_options = structure_options.with_max_cell_chars(limit);
     }
     let report = match py.detach(move || {
-        let (bytes, hint) = source
-            .into_structure_input(max_bytes, format, backend)
+        let (bytes, hint, resolved) = source
+            .into_structure_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
-        documents_impl::document_structure(
+        let format = core_format_for_zero_budget(max_bytes, resolved, format);
+        documents_impl::document_structure_cow(
             bytes,
             hint.as_deref(),
             format,
             backend,
             &structure_options,
         )
+        .map(|report| DocumentStructure {
+            format: report.format,
+            payload: SharedStructurePayload::from(report.payload),
+        })
     }) {
         Ok(report) => report,
         Err(err) => return Err(document_error(py, err)?),
     };
-    // O(1) of native construction here — the payload pyclasses are thin
-    // getters, materializing their entries on access (the PageTables
-    // residue class).
-    Ok(DocumentStructure { inner: report })
-}
-
-/// The structure surface's pre-read capability probe (the
-/// `probe_capability_refusal` twin, keyed on the structure table and
-/// fired for EVERY backend): the format-level refusal the call will
-/// raise, resolved as far as the format resolves without the
-/// authoritative read. `Ok(None)` defers an unresolved or unreadable
-/// probe to the core; `Ok(Some(kind))` also feeds pre-read option checks.
-fn probe_structure(
-    source: &Source<'_>,
-    format: Option<&str>,
-    backend: Backend,
-) -> Result<Option<documents_impl::Kind>, DocumentError> {
-    match source {
-        Source::Data(bytes) => documents_impl::probe_structure_capability(
-            probe_sniff_bytes(bytes, format),
-            None,
-            format,
-            backend,
-        ),
-        Source::Path(path) => {
-            // The name-decided refusal opens NOTHING (the claim at the
-            // docstring above — "resolved from format=… no body read" —
-            // is now true of the path lane too): an explicit format=
-            // that resolves to a non-Excel kind decides from the name
-            // alone, so a chmod-000 file with format=pdf answers the
-            // "cannot serve pdf" refusal (measured pre-fix:
-            // PermissionError INSTEAD of the refusal — the probe
-            // opened and read the file it was about to refuse), a
-            // directory answers it (pre-fix IsADirectoryError), a
-            // missing path answers it (pre-fix FileNotFoundError).
-            // Excel keeps the prefix read: the OLE-container union
-            // decision is bytes'.
-            if name_decides_probe(format) {
-                return documents_impl::probe_structure_capability(&[], None, format, backend);
-            }
-            let gated = std::fs::metadata(path)
-                .map_err(|_| ())
-                .and_then(|meta| refuse_non_regular(path, meta.file_type()).map_err(|_| ()));
-            if gated.is_err() {
-                return Ok(None);
-            }
-            let Ok(mut file) = std::fs::File::open(path) else {
-                return Ok(None);
-            };
-            let Ok((prefix, _over)) =
-                documents_impl::read_bounded_into(&mut file, Vec::new(), SNIFF_PREFIX)
-            else {
-                return Ok(None);
-            };
-            documents_impl::probe_structure_capability(&prefix, path.to_str(), format, backend)
-        }
-    }
+    // O(1) of native construction here — the shared payload was built in the
+    // detached pass above, and the payload pyclasses clone handles only.
+    Ok(report)
 }
 
 /// The `document_structure` report: the resolved format's vocabulary name
@@ -4140,7 +4099,8 @@ fn probe_structure(
 /// narrows); `==` is structural (the whole report).
 #[pyclass(module = "_tors_documents")]
 pub struct DocumentStructure {
-    inner: documents_impl::StructureReport,
+    format: &'static str,
+    payload: SharedStructurePayload,
 }
 
 #[pymethods]
@@ -4150,46 +4110,46 @@ impl DocumentStructure {
     /// the same spelling the refusals use.
     #[getter]
     fn format(&self) -> &str {
-        self.inner.format
+        self.format
     }
 
     /// The per-format structure: exactly one of `DocxStructure`,
     /// `XlsxStructure`, `HtmlStructure`, or `MsgStructure` — narrow with
-    /// `isinstance`. A fresh native object per access (the
-    /// `PageLayout.geometry` precedent), structurally equal to its
-    /// siblings.
+    /// `isinstance`. A fresh native object per access over the report's own
+    /// shared payload (a handle clone, never a payload copy), structurally
+    /// equal to its siblings.
     #[getter]
     fn payload(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        match &self.inner.payload {
-            documents_impl::StructurePayload::Docx(inner) => Ok(Py::new(
+        match &self.payload {
+            SharedStructurePayload::Docx(inner) => Ok(Py::new(
                 py,
                 DocxStructure {
-                    inner: inner.clone(),
+                    inner: Arc::clone(inner),
                 },
             )?
             .into_any()),
-            documents_impl::StructurePayload::Xlsx(inner) => Ok(Py::new(
+            SharedStructurePayload::Xlsx(inner) => Ok(Py::new(
                 py,
                 XlsxStructure {
-                    inner: inner.clone(),
+                    inner: Arc::clone(inner),
                 },
             )?
             .into_any()),
-            documents_impl::StructurePayload::Html(inner) => Ok(Py::new(
+            SharedStructurePayload::Html(inner) => Ok(Py::new(
                 py,
                 HtmlStructure {
-                    inner: inner.clone(),
+                    inner: Arc::clone(inner),
                 },
             )?
             .into_any()),
-            documents_impl::StructurePayload::Msg(inner) => Ok(Py::new(
+            SharedStructurePayload::Msg(inner) => Ok(Py::new(
                 py,
                 MsgStructure {
                     inner: Arc::clone(inner),
                 },
             )?
             .into_any()),
-            _ => Err(PyValueError::new_err(
+            SharedStructurePayload::Unsupported => Err(PyValueError::new_err(
                 "unsupported document structure payload variant",
             )),
         }
@@ -4200,29 +4160,34 @@ impl DocumentStructure {
     /// structs — office_oxide's own types carry no `PartialEq`, so the
     /// seam's types are the comparison's home).
     fn __eq__(&self, other: &Self) -> bool {
-        self.inner == other.inner
+        self.format == other.format && self.payload == other.payload
     }
 
     fn __repr__(&self) -> String {
         format!(
             "DocumentStructure(format={:?}, payload={})",
-            self.inner.format,
-            structure_payload_repr(&self.inner.payload)
+            self.format,
+            structure_payload_repr(&self.payload)
         )
     }
 }
 
 /// The payload pyclasses' shared repr shape: each payload's own class
 /// name and fields, the way its own `__repr__` prints standalone.
-fn structure_payload_repr(payload: &documents_impl::StructurePayload) -> String {
+fn structure_payload_repr(payload: &SharedStructurePayload) -> String {
     match payload {
-        documents_impl::StructurePayload::Docx(inner) => docx_structure_repr(inner),
-        documents_impl::StructurePayload::Xlsx(inner) => xlsx_structure_repr(inner),
-        documents_impl::StructurePayload::Html(inner) => html_structure_repr(inner),
-        documents_impl::StructurePayload::Msg(inner) => msg_structure_repr(inner),
-        _ => "UnknownStructure(...)".to_string(),
+        SharedStructurePayload::Docx(inner) => docx_structure_repr(inner),
+        SharedStructurePayload::Xlsx(inner) => xlsx_structure_repr(inner),
+        SharedStructurePayload::Html(inner) => html_structure_repr(inner),
+        SharedStructurePayload::Msg(inner) => msg_structure_repr(inner),
+        SharedStructurePayload::Unsupported => "UnknownStructure(...)".to_string(),
     }
 }
+
+/// How many entries of a list a repr shows before the `… N more` remainder:
+/// the shape every list-bearing pyclass repr shares (`PdfClassification`'s
+/// native preview and the html attribute map included).
+const REPR_PREVIEW_ENTRIES: usize = 3;
 
 /// The payload lists' repr: the entries as their own classes' Python
 /// shapes, capped so a repr of a capped payload stays usable (the
@@ -4231,7 +4196,7 @@ fn structure_list_repr<T>(entries: &[T], repr: impl Fn(&T) -> String) -> String 
     if entries.is_empty() {
         return "[]".to_string();
     }
-    let shown = entries.len().min(3);
+    let shown = entries.len().min(REPR_PREVIEW_ENTRIES);
     let items = entries[..shown]
         .iter()
         .map(repr)
@@ -4247,31 +4212,24 @@ fn structure_list_repr<T>(entries: &[T], repr: impl Fn(&T) -> String) -> String 
 
 fn docx_link_repr(link: &documents_impl::DocxLink) -> String {
     format!(
-        "DocxLink(text={:?}, href={}, anchor={})",
-        link.text,
-        option_str_repr(link.href.as_deref()),
-        option_str_repr(link.anchor.as_deref()),
+        "DocxLink(text={}, href={}, anchor={})",
+        text_preview_repr(&link.text),
+        option_text_preview_repr(link.href.as_deref()),
+        option_text_preview_repr(link.anchor.as_deref()),
     )
 }
 
 fn docx_image_repr(image: &documents_impl::DocxImage) -> String {
     format!(
-        "DocxImage(relationship_id={:?}, file_ext={}, description={}, width_pt={}, height_pt={}, inline={}, decorative={})",
-        image.relationship_id,
-        option_str_repr(image.file_ext.as_deref()),
-        option_str_repr(image.description.as_deref()),
+        "DocxImage(relationship_id={}, file_ext={}, description={}, width_pt={}, height_pt={}, inline={}, decorative={})",
+        text_preview_repr(&image.relationship_id),
+        option_text_preview_repr(image.file_ext.as_deref()),
+        option_text_preview_repr(image.description.as_deref()),
         option_float_repr(image.width_pt),
         option_float_repr(image.height_pt),
         image.inline,
         image.decorative,
     )
-}
-
-fn option_str_repr(value: Option<&str>) -> String {
-    match value {
-        Some(text) => format!("{text:?}"),
-        None => "None".to_string(),
-    }
 }
 
 fn option_float_repr(value: Option<f32>) -> String {
@@ -4300,37 +4258,41 @@ fn option_text_preview_repr(value: Option<&str>) -> String {
 
 fn docx_cell_repr(cell: &documents_impl::DocxCell) -> String {
     format!(
-        "DocxCell(row={}, col={}, text={:?}, row_span={}, col_span={})",
-        cell.row, cell.col, cell.text, cell.row_span, cell.col_span,
+        "DocxCell(row={}, col={}, text={}, row_span={}, col_span={})",
+        cell.row,
+        cell.col,
+        text_preview_repr(&cell.text),
+        cell.row_span,
+        cell.col_span,
     )
 }
 
-fn docx_table_repr(table: &documents_impl::DocxTable) -> String {
+fn docx_table_repr(table: &SharedDocxTable) -> String {
     format!(
         "DocxTable(rows={}, cols={}, cells={}, caption={})",
         table.rows,
         table.cols,
-        structure_list_repr(&table.cells, docx_cell_repr),
-        option_str_repr(table.caption.as_deref()),
+        structure_list_repr(&table.cells, |cell| docx_cell_repr(cell)),
+        option_text_preview_repr(table.caption.as_deref()),
     )
 }
 
-fn docx_block_repr(block: &documents_impl::DocxBlock) -> String {
+fn docx_block_repr(block: &SharedDocxBlock) -> String {
     format!(
-        "DocxBlock(index={}, section={}, kind={:?}, text={:?}, level={}, outline_level={}, table={}, links={}, images={})",
+        "DocxBlock(index={}, section={}, kind={:?}, text={}, level={}, outline_level={}, table={}, links={}, images={})",
         block.index,
         block.section,
         block.kind,
-        block.text,
+        text_preview_repr(&block.text),
         option_match_repr(block.level),
         option_match_repr(block.outline_level),
         block
             .table
-            .as_ref()
+            .as_deref()
             .map(docx_table_repr)
             .unwrap_or_else(|| "None".to_string()),
-        structure_list_repr(&block.links, docx_link_repr),
-        structure_list_repr(&block.images, docx_image_repr),
+        structure_list_repr(&block.links, |link| docx_link_repr(link)),
+        structure_list_repr(&block.images, |image| docx_image_repr(image)),
     )
 }
 
@@ -4341,10 +4303,10 @@ fn option_match_repr(value: Option<impl std::fmt::Display>) -> String {
     }
 }
 
-fn docx_structure_repr(docx: &documents_impl::DocxStructure) -> String {
+fn docx_structure_repr(docx: &SharedDocxStructure) -> String {
     format!(
         "DocxStructure(blocks={}, sections={}, footnotes={}, endnotes={}, comments={}, entries_truncated={})",
-        structure_list_repr(&docx.blocks, docx_block_repr),
+        structure_list_repr(&docx.blocks, |block| docx_block_repr(block)),
         docx.sections,
         docx.footnotes,
         docx.endnotes,
@@ -4355,8 +4317,8 @@ fn docx_structure_repr(docx: &documents_impl::DocxStructure) -> String {
 
 fn xlsx_cell_repr(cell: &documents_impl::XlsxCell) -> String {
     format!(
-        "XlsxCell(ref={:?}, row={}, col={}, type={:?}, value={}, formula={}, has_cached_value={}, raw_serial={}, number_format_id={}, number_format={}, value_truncated={}, formula_truncated={})",
-        cell.reference,
+        "XlsxCell(ref={}, row={}, col={}, type={:?}, value={}, formula={}, has_cached_value={}, raw_serial={}, number_format_id={}, number_format={}, value_truncated={}, formula_truncated={})",
+        text_preview_repr(&cell.reference),
         cell.row,
         cell.col,
         cell.kind,
@@ -4417,34 +4379,34 @@ fn xlsx_defined_name_repr(name: &documents_impl::XlsxDefinedName) -> String {
     )
 }
 
-fn xlsx_sheet_repr(sheet: &documents_impl::XlsxSheet) -> String {
+fn xlsx_sheet_repr(sheet: &SharedXlsxSheet) -> String {
     format!(
         "XlsxSheet(name={}, state={:?}, used_range={}, declared_dimension={}, max_row={}, max_col={}, cells={}, merged_cells={}, hyperlinks={}, comments={}, formulas_dropped={}, comments_truncated={}, damage={})",
         text_preview_repr(&sheet.name),
         sheet.state,
-        option_str_repr(sheet.used_range.as_deref()),
+        option_text_preview_repr(sheet.used_range.as_deref()),
         option_text_preview_repr(sheet.declared_dimension.as_deref()),
         option_match_repr(sheet.max_row),
         option_match_repr(sheet.max_col),
-        structure_list_repr(&sheet.cells, xlsx_cell_repr),
-        structure_list_repr(&sheet.merged_cells, |s| text_preview_repr(s)),
-        structure_list_repr(&sheet.hyperlinks, xlsx_hyperlink_repr),
-        structure_list_repr(&sheet.comments, xlsx_comment_repr),
+        structure_list_repr(&sheet.cells, |cell| xlsx_cell_repr(cell)),
+        structure_list_repr(&sheet.merged_cells, |range| text_preview_repr(range)),
+        structure_list_repr(&sheet.hyperlinks, |link| xlsx_hyperlink_repr(link)),
+        structure_list_repr(&sheet.comments, |comment| xlsx_comment_repr(comment)),
         sheet.formulas_dropped,
         sheet.comments_truncated,
         option_text_preview_repr(sheet.damage.as_deref()),
     )
 }
 
-fn xlsx_structure_repr(xlsx: &documents_impl::XlsxStructure) -> String {
+fn xlsx_structure_repr(xlsx: &SharedXlsxStructure) -> String {
     format!(
         "XlsxStructure(sheets={}, chartsheets={}, defined_names={}, date1904={}, unreadable_sheets={}, unreadable_parts={}, entries_truncated={}, text_truncated={}, number_format_omitted={})",
-        structure_list_repr(&xlsx.sheets, xlsx_sheet_repr),
-        structure_list_repr(&xlsx.chartsheets, |s| text_preview_repr(s)),
-        structure_list_repr(&xlsx.defined_names, xlsx_defined_name_repr),
+        structure_list_repr(&xlsx.sheets, |sheet| xlsx_sheet_repr(sheet)),
+        structure_list_repr(&xlsx.chartsheets, |name| text_preview_repr(name)),
+        structure_list_repr(&xlsx.defined_names, |name| xlsx_defined_name_repr(name)),
         xlsx.date1904,
-        structure_list_repr(&xlsx.unreadable_sheets, |s| text_preview_repr(s)),
-        structure_list_repr(&xlsx.unreadable_parts, |s| text_preview_repr(s)),
+        structure_list_repr(&xlsx.unreadable_sheets, |name| text_preview_repr(name)),
+        structure_list_repr(&xlsx.unreadable_parts, |part| text_preview_repr(part)),
         xlsx.entries_truncated,
         xlsx.text_truncated,
         xlsx.number_format_omitted,
@@ -4457,60 +4419,98 @@ fn html_annotation_repr(annotation: &documents_impl::HtmlAnnotation) -> String {
         annotation.kind,
         annotation.start,
         annotation.end,
-        option_str_repr(annotation.url.as_deref()),
-        option_str_repr(annotation.title.as_deref()),
+        option_text_preview_repr(annotation.url.as_deref()),
+        option_text_preview_repr(annotation.title.as_deref()),
     )
 }
 
 fn html_grid_cell_repr(cell: &documents_impl::HtmlGridCell) -> String {
     format!(
-        "HtmlGridCell(row={}, col={}, row_span={}, col_span={}, is_header={}, content={:?})",
-        cell.row, cell.col, cell.row_span, cell.col_span, cell.is_header, cell.content,
+        "HtmlGridCell(row={}, col={}, row_span={}, col_span={}, is_header={}, content={})",
+        cell.row,
+        cell.col,
+        cell.row_span,
+        cell.col_span,
+        cell.is_header,
+        text_preview_repr(&cell.content),
     )
 }
 
-fn html_grid_repr(grid: &documents_impl::HtmlGrid) -> String {
+fn html_grid_repr(grid: &SharedHtmlGrid) -> String {
     format!(
         "HtmlGrid(rows={}, cols={}, cells={})",
         grid.rows,
         grid.cols,
-        structure_list_repr(&grid.cells, html_grid_cell_repr),
+        structure_list_repr(&grid.cells, |cell| html_grid_cell_repr(cell)),
     )
 }
 
-fn html_attributes_repr(attributes: &Option<std::collections::HashMap<String, String>>) -> String {
-    match attributes {
-        None => "None".to_string(),
-        Some(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let pairs = keys
-                .iter()
-                .map(|key| format!("{key:?}: {:?}", map[*key]))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{{{pairs}}}")
+/// The html node's attribute-map repr: at most the three lexicographically
+/// smallest keys, in that order, each key and value a bounded text preview.
+/// A node's map is file-controlled, and a repr is a shape preview, so the
+/// selection runs in one pass over the map through three fixed slots — never
+/// a key vector sorted just to truncate it.
+fn html_attributes_repr(attributes: Option<&std::collections::HashMap<String, String>>) -> String {
+    let Some(map) = attributes else {
+        return "None".to_string();
+    };
+    // Ascending insertion into `REPR_PREVIEW_ENTRIES` slots: when the
+    // candidate sorts before an occupied slot, it takes that slot and the
+    // displaced key continues towards the next one (an insertion sort bounded
+    // by the slots).
+    let mut smallest: [Option<&str>; REPR_PREVIEW_ENTRIES] = [None; REPR_PREVIEW_ENTRIES];
+    for key in map.keys() {
+        let mut candidate = key.as_str();
+        for slot in &mut smallest {
+            match slot {
+                None => {
+                    *slot = Some(candidate);
+                    break;
+                }
+                Some(current) if candidate < *current => {
+                    candidate = std::mem::replace(current, candidate);
+                }
+                Some(_) => {}
+            }
         }
+    }
+    let pairs = smallest
+        .iter()
+        .flatten()
+        .map(|key| {
+            format!(
+                "{}: {}",
+                text_preview_repr(key),
+                text_preview_repr(&map[*key])
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    match map.len().saturating_sub(REPR_PREVIEW_ENTRIES) {
+        0 => format!("{{{pairs}}}"),
+        rest => format!("{{{pairs}, … {rest} more}}"),
     }
 }
 
-fn html_node_repr(node: &documents_impl::HtmlNode) -> String {
+fn html_node_repr(node: &SharedHtmlNode) -> String {
     format!(
-        "HtmlNode(id={:?}, kind={:?}, text={}, level={}, parent={}, attributes={}, annotations={})",
-        node.id,
+        "HtmlNode(id={}, kind={:?}, text={}, level={}, parent={}, attributes={}, annotations={})",
+        text_preview_repr(&node.id),
         node.kind,
-        option_str_repr(node.text.as_deref()),
+        option_text_preview_repr(node.text.as_deref()),
         option_match_repr(node.level),
         option_match_repr(node.parent),
-        html_attributes_repr(&node.attributes),
-        structure_list_repr(&node.annotations, html_annotation_repr),
+        html_attributes_repr(node.attributes.as_deref()),
+        structure_list_repr(&node.annotations, |annotation| html_annotation_repr(
+            annotation
+        )),
     )
 }
 
-fn html_structure_repr(html: &documents_impl::HtmlStructure) -> String {
+fn html_structure_repr(html: &SharedHtmlStructure) -> String {
     format!(
         "HtmlStructure(nodes={}, entries_truncated={})",
-        structure_list_repr(&html.nodes, html_node_repr),
+        structure_list_repr(&html.nodes, |node| html_node_repr(node)),
         html.entries_truncated,
     )
 }
@@ -4518,9 +4518,9 @@ fn html_structure_repr(html: &documents_impl::HtmlStructure) -> String {
 fn msg_person_repr(person: &tors::msg_impl::MsgPerson) -> String {
     format!(
         "MsgPerson(name={}, address={}, address_type={})",
-        option_str_repr(person.name.as_deref()),
-        option_str_repr(person.address.as_deref()),
-        option_str_repr(person.address_type.as_deref()),
+        option_text_preview_repr(person.name.as_deref()),
+        option_text_preview_repr(person.address.as_deref()),
+        option_text_preview_repr(person.address_type.as_deref()),
     )
 }
 
@@ -4528,9 +4528,9 @@ fn msg_attachment_repr(attachment: &tors::msg_impl::MsgAttachment) -> String {
     format!(
         "MsgAttachment(index={}, filename={}, mime_type={}, content_id={}, size_bytes={}, method={:?}, is_inline={})",
         attachment.index,
-        option_str_repr(attachment.filename.as_deref()),
-        option_str_repr(attachment.mime_type.as_deref()),
-        option_str_repr(attachment.content_id.as_deref()),
+        option_text_preview_repr(attachment.filename.as_deref()),
+        option_text_preview_repr(attachment.mime_type.as_deref()),
+        option_text_preview_repr(attachment.content_id.as_deref()),
         option_match_repr(attachment.size_bytes),
         attachment.method,
         attachment.is_inline,
@@ -4552,25 +4552,26 @@ fn msg_structure_repr(message: &tors::msg_impl::MsgStructure) -> String {
         structure_list_repr(&message.to, msg_person_repr),
         structure_list_repr(&message.cc, msg_person_repr),
         structure_list_repr(&message.bcc, msg_person_repr),
-        option_str_repr(message.subject.as_deref()),
-        option_str_repr(message.message_class.as_deref()),
-        option_str_repr(message.sent_at.as_deref()),
-        option_str_repr(message.received_at.as_deref()),
-        option_str_repr(message.message_id.as_deref()),
-        option_str_repr(message.in_reply_to.as_deref()),
+        option_text_preview_repr(message.subject.as_deref()),
+        option_text_preview_repr(message.message_class.as_deref()),
+        option_text_preview_repr(message.sent_at.as_deref()),
+        option_text_preview_repr(message.received_at.as_deref()),
+        option_text_preview_repr(message.message_id.as_deref()),
+        option_text_preview_repr(message.in_reply_to.as_deref()),
         message.body_format,
         message.has_rtf,
         structure_list_repr(&message.attachments, msg_attachment_repr),
-        structure_list_repr(&message.unreadable_parts, |part| format!("{part:?}")),
+        structure_list_repr(&message.unreadable_parts, |part| text_preview_repr(part)),
         message.entries_truncated,
     )
 }
 
 /// The DOCX payload (the `document_structure` report's `payload` for a
-/// docx): thin getters over the core's plain struct; `==` is structural.
+/// docx): thin getters over the binding-private shared view of the core's
+/// struct; `==` is structural.
 #[pyclass(module = "_tors_documents")]
 pub struct DocxStructure {
-    inner: documents_impl::DocxStructure,
+    inner: Arc<SharedDocxStructure>,
 }
 
 #[pymethods]
@@ -4582,7 +4583,7 @@ impl DocxStructure {
             .blocks
             .iter()
             .map(|block| DocxBlock {
-                inner: block.clone(),
+                inner: Arc::clone(block),
             })
             .collect()
     }
@@ -4595,8 +4596,8 @@ impl DocxStructure {
 
     /// `body.section_breaks` verbatim (anchor math for `block.section`).
     #[getter]
-    fn section_breaks(&self) -> Vec<usize> {
-        self.inner.section_breaks.clone()
+    fn section_breaks(&self) -> &[usize] {
+        &self.inner.section_breaks
     }
 
     /// Footnote body count.
@@ -4620,8 +4621,12 @@ impl DocxStructure {
     /// The raw layer's unreadable parts, verbatim (the report-the-loss
     /// law).
     #[getter]
-    fn unreadable_parts(&self) -> Vec<String> {
-        self.inner.unreadable_parts.clone()
+    fn unreadable_parts(&self) -> Vec<&str> {
+        self.inner
+            .unreadable_parts
+            .iter()
+            .map(AsRef::as_ref)
+            .collect()
     }
 
     /// True when the blocks stopped at `MAX_STRUCTURE_ENTRIES` (the
@@ -4644,7 +4649,7 @@ impl DocxStructure {
 /// One DOCX body block.
 #[pyclass(module = "_tors_documents")]
 pub struct DocxBlock {
-    inner: documents_impl::DocxBlock,
+    inner: Arc<SharedDocxBlock>,
 }
 
 #[pymethods]
@@ -4690,8 +4695,8 @@ impl DocxBlock {
 
     /// The raw `w:pStyle` string.
     #[getter]
-    fn style_id(&self) -> Option<String> {
-        self.inner.style_id.clone()
+    fn style_id(&self) -> Option<&str> {
+        self.inner.style_id.as_deref()
     }
 
     /// The numbering instance, whenever the EFFECTIVE properties carry
@@ -4709,8 +4714,8 @@ impl DocxBlock {
 
     /// The resolved number format's own name ("decimal", "bullet", …).
     #[getter]
-    fn list_format(&self) -> Option<String> {
-        self.inner.list_format.clone()
+    fn list_format(&self) -> Option<&str> {
+        self.inner.list_format.as_deref()
     }
 
     /// The level's effective start (startOverride-aware).
@@ -4722,10 +4727,9 @@ impl DocxBlock {
     /// `kind == "table"` only: the grid.
     #[getter]
     fn table(&self) -> Option<DocxTable> {
-        self.inner
-            .table
-            .clone()
-            .map(|table| DocxTable { inner: table })
+        self.inner.table.as_ref().map(|table| DocxTable {
+            inner: Arc::clone(table),
+        })
     }
 
     /// The block's hyperlinks, in order.
@@ -4735,7 +4739,7 @@ impl DocxBlock {
             .links
             .iter()
             .map(|link| DocxLink {
-                inner: link.clone(),
+                inner: Arc::clone(link),
             })
             .collect()
     }
@@ -4747,7 +4751,7 @@ impl DocxBlock {
             .images
             .iter()
             .map(|image| DocxImage {
-                inner: image.clone(),
+                inner: Arc::clone(image),
             })
             .collect()
     }
@@ -4765,7 +4769,7 @@ impl DocxBlock {
 /// One DOCX table's grid.
 #[pyclass(module = "_tors_documents")]
 pub struct DocxTable {
-    inner: documents_impl::DocxTable,
+    inner: Arc<SharedDocxTable>,
 }
 
 #[pymethods]
@@ -4784,8 +4788,8 @@ impl DocxTable {
 
     /// The `w:tblGrid` column widths, twips, verbatim.
     #[getter]
-    fn col_widths_twips(&self) -> Vec<i32> {
-        self.inner.col_widths_twips.clone()
+    fn col_widths_twips(&self) -> &[i32] {
+        &self.inner.col_widths_twips
     }
 
     /// The present cells, row-major (vMerge-continue cells emitted as
@@ -4796,15 +4800,15 @@ impl DocxTable {
             .cells
             .iter()
             .map(|cell| DocxCell {
-                inner: cell.clone(),
+                inner: Arc::clone(cell),
             })
             .collect()
     }
 
     /// The `w:tblCaption` accessibility caption.
     #[getter]
-    fn caption(&self) -> Option<String> {
-        self.inner.caption.clone()
+    fn caption(&self) -> Option<&str> {
+        self.inner.caption.as_deref()
     }
 
     /// Structural equality (all five fields).
@@ -4820,7 +4824,7 @@ impl DocxTable {
 /// One DOCX table cell.
 #[pyclass(module = "_tors_documents")]
 pub struct DocxCell {
-    inner: documents_impl::DocxCell,
+    inner: Arc<documents_impl::DocxCell>,
 }
 
 #[pymethods]
@@ -4868,7 +4872,7 @@ impl DocxCell {
 /// One DOCX hyperlink.
 #[pyclass(module = "_tors_documents")]
 pub struct DocxLink {
-    inner: documents_impl::DocxLink,
+    inner: Arc<documents_impl::DocxLink>,
 }
 
 #[pymethods]
@@ -4881,26 +4885,26 @@ impl DocxLink {
 
     /// The external URL (rels-resolved); `None` for an internal link.
     #[getter]
-    fn href(&self) -> Option<String> {
-        self.inner.href.clone()
+    fn href(&self) -> Option<&str> {
+        self.inner.href.as_deref()
     }
 
     /// The internal bookmark name; `None` for an external link.
     #[getter]
-    fn anchor(&self) -> Option<String> {
-        self.inner.anchor.clone()
+    fn anchor(&self) -> Option<&str> {
+        self.inner.anchor.as_deref()
     }
 
     /// The URI fragment when an external link also declares `w:anchor`.
     #[getter]
-    fn fragment(&self) -> Option<String> {
-        self.inner.fragment.clone()
+    fn fragment(&self) -> Option<&str> {
+        self.inner.fragment.as_deref()
     }
 
     /// The screen-tip tooltip, when declared.
     #[getter]
-    fn tooltip(&self) -> Option<String> {
-        self.inner.tooltip.clone()
+    fn tooltip(&self) -> Option<&str> {
+        self.inner.tooltip.as_deref()
     }
 
     /// Structural equality (all five fields).
@@ -4916,7 +4920,7 @@ impl DocxLink {
 /// One DOCX picture.
 #[pyclass(module = "_tors_documents")]
 pub struct DocxImage {
-    inner: documents_impl::DocxImage,
+    inner: Arc<documents_impl::DocxImage>,
 }
 
 #[pymethods]
@@ -4930,14 +4934,14 @@ impl DocxImage {
 
     /// The image part's extension from the package's map ("png", …).
     #[getter]
-    fn file_ext(&self) -> Option<String> {
-        self.inner.file_ext.clone()
+    fn file_ext(&self) -> Option<&str> {
+        self.inner.file_ext.as_deref()
     }
 
     /// The alt text (`wp:docPr/@descr`).
     #[getter]
-    fn description(&self) -> Option<String> {
-        self.inner.description.clone()
+    fn description(&self) -> Option<&str> {
+        self.inner.description.as_deref()
     }
 
     /// The declared width, points (EMU ÷ 12700.0); `None` when the
@@ -4976,10 +4980,11 @@ impl DocxImage {
 }
 
 /// The XLSX payload (the `document_structure` report's `payload` for an
-/// xlsx): thin getters over the core's plain struct; `==` is structural.
+/// xlsx): thin getters over the binding-private shared view of the core's
+/// struct; `==` is structural.
 #[pyclass(module = "_tors_documents")]
 pub struct XlsxStructure {
-    inner: documents_impl::XlsxStructure,
+    inner: Arc<SharedXlsxStructure>,
 }
 
 #[pymethods]
@@ -4991,15 +4996,15 @@ impl XlsxStructure {
             .sheets
             .iter()
             .map(|sheet| XlsxSheet {
-                inner: sheet.clone(),
+                inner: Arc::clone(sheet),
             })
             .collect()
     }
 
     /// The workbook's chart/dialog sheet names, capped at `max_cell_chars`.
     #[getter]
-    fn chartsheets(&self) -> Vec<String> {
-        self.inner.chartsheets.clone()
+    fn chartsheets(&self) -> Vec<&str> {
+        self.inner.chartsheets.iter().map(AsRef::as_ref).collect()
     }
 
     /// The workbook-level defined names.
@@ -5009,7 +5014,7 @@ impl XlsxStructure {
             .defined_names
             .iter()
             .map(|name| XlsxDefinedName {
-                inner: name.clone(),
+                inner: Arc::clone(name),
             })
             .collect()
     }
@@ -5023,8 +5028,12 @@ impl XlsxStructure {
     /// Names of sheets whose part could not be parsed (the intact sheets
     /// are served; the loss is on record), capped at `max_cell_chars`.
     #[getter]
-    fn unreadable_sheets(&self) -> Vec<String> {
-        self.inner.unreadable_sheets.clone()
+    fn unreadable_sheets(&self) -> Vec<&str> {
+        self.inner
+            .unreadable_sheets
+            .iter()
+            .map(AsRef::as_ref)
+            .collect()
     }
 
     /// Names of non-sheet package parts that could not be read or parsed
@@ -5033,8 +5042,12 @@ impl XlsxStructure {
     /// numeric date serials stay ordinary `"number"` cells and the failed
     /// part is recorded here.
     #[getter]
-    fn unreadable_parts(&self) -> Vec<String> {
-        self.inner.unreadable_parts.clone()
+    fn unreadable_parts(&self) -> Vec<&str> {
+        self.inner
+            .unreadable_parts
+            .iter()
+            .map(AsRef::as_ref)
+            .collect()
     }
 
     /// True when emission stopped at `MAX_STRUCTURE_ENTRIES` (shared across
@@ -5075,7 +5088,7 @@ impl XlsxStructure {
 /// One XLSX worksheet.
 #[pyclass(module = "_tors_documents")]
 pub struct XlsxSheet {
-    inner: documents_impl::XlsxSheet,
+    inner: Arc<SharedXlsxSheet>,
 }
 
 #[pymethods]
@@ -5095,15 +5108,15 @@ impl XlsxSheet {
     /// The used range, computed from the parsed cells (styled-empty
     /// cells included); `None` for a sheet with no cells.
     #[getter]
-    fn used_range(&self) -> Option<String> {
-        self.inner.used_range.clone()
+    fn used_range(&self) -> Option<&str> {
+        self.inner.used_range.as_deref()
     }
 
     /// The declared `<dimension>` string, capped at `max_cell_chars`
     /// (provenance, never the used range's source).
     #[getter]
-    fn declared_dimension(&self) -> Option<String> {
-        self.inner.declared_dimension.clone()
+    fn declared_dimension(&self) -> Option<&str> {
+        self.inner.declared_dimension.as_deref()
     }
 
     /// The used range's max row index, 0-based; `None` for an empty
@@ -5127,15 +5140,15 @@ impl XlsxSheet {
             .cells
             .iter()
             .map(|cell| XlsxCell {
-                inner: cell.clone(),
+                inner: Arc::clone(cell),
             })
             .collect()
     }
 
     /// The merged ranges as ref strings, capped at `max_cell_chars`.
     #[getter]
-    fn merged_cells(&self) -> Vec<String> {
-        self.inner.merged_cells.clone()
+    fn merged_cells(&self) -> Vec<&str> {
+        self.inner.merged_cells.iter().map(AsRef::as_ref).collect()
     }
 
     /// The sheet's hyperlinks.
@@ -5145,7 +5158,7 @@ impl XlsxSheet {
             .hyperlinks
             .iter()
             .map(|link| XlsxHyperlink {
-                inner: link.clone(),
+                inner: Arc::clone(link),
             })
             .collect()
     }
@@ -5157,7 +5170,7 @@ impl XlsxSheet {
             .comments
             .iter()
             .map(|comment| XlsxComment {
-                inner: comment.clone(),
+                inner: Arc::clone(comment),
             })
             .collect()
     }
@@ -5181,8 +5194,8 @@ impl XlsxSheet {
     /// before the damage were salvaged: describes what was kept and where
     /// parsing stopped. Capped at `max_cell_chars`; `None` for intact sheets.
     #[getter]
-    fn damage(&self) -> Option<String> {
-        self.inner.damage.clone()
+    fn damage(&self) -> Option<&str> {
+        self.inner.damage.as_deref()
     }
 
     /// Structural equality (all thirteen fields).
@@ -5199,7 +5212,7 @@ impl XlsxSheet {
 /// `type`, never coerced.
 #[pyclass(module = "_tors_documents")]
 pub struct XlsxCell {
-    inner: documents_impl::XlsxCell,
+    inner: Arc<documents_impl::XlsxCell>,
 }
 
 #[pymethods]
@@ -5265,8 +5278,8 @@ impl XlsxCell {
     /// The resolved `<f>` formula text (including shared-formula follower
     /// expansion), capped at `max_cell_chars`.
     #[getter]
-    fn formula(&self) -> Option<String> {
-        self.inner.formula.clone()
+    fn formula(&self) -> Option<&str> {
+        self.inner.formula.as_deref()
     }
 
     /// Formula cells: whether a cached value rode the file.
@@ -5298,8 +5311,8 @@ impl XlsxCell {
     /// General, omitted for size, or a locale built-in whose canonical text
     /// the engine does not carry.
     #[getter]
-    fn number_format(&self) -> Option<String> {
-        self.inner.number_format.as_deref().map(str::to_string)
+    fn number_format(&self) -> Option<&str> {
+        self.inner.number_format.as_deref()
     }
 
     /// True when this cell's value text was capped at `max_cell_chars`;
@@ -5328,7 +5341,7 @@ impl XlsxCell {
 /// One defined name.
 #[pyclass(module = "_tors_documents")]
 pub struct XlsxDefinedName {
-    inner: documents_impl::XlsxDefinedName,
+    inner: Arc<documents_impl::XlsxDefinedName>,
 }
 
 #[pymethods]
@@ -5356,8 +5369,8 @@ impl XlsxDefinedName {
     /// That sheet's display name, resolved from the workbook's sheet
     /// list when in range, capped at `max_cell_chars`.
     #[getter]
-    fn local_sheet_name(&self) -> Option<String> {
-        self.inner.local_sheet_name.clone()
+    fn local_sheet_name(&self) -> Option<&str> {
+        self.inner.local_sheet_name.as_deref()
     }
 
     /// The name's hidden flag.
@@ -5386,7 +5399,7 @@ impl XlsxDefinedName {
 /// One XLSX sheet hyperlink.
 #[pyclass(module = "_tors_documents")]
 pub struct XlsxHyperlink {
-    inner: documents_impl::XlsxHyperlink,
+    inner: Arc<documents_impl::XlsxHyperlink>,
 }
 
 #[pymethods]
@@ -5400,20 +5413,20 @@ impl XlsxHyperlink {
     /// The external URL, capped at `max_cell_chars`; `None` for an internal
     /// location.
     #[getter]
-    fn href(&self) -> Option<String> {
-        self.inner.href.clone()
+    fn href(&self) -> Option<&str> {
+        self.inner.href.as_deref()
     }
 
     /// The internal location, capped at `max_cell_chars`; `None` for a URL.
     #[getter]
-    fn anchor(&self) -> Option<String> {
-        self.inner.anchor.clone()
+    fn anchor(&self) -> Option<&str> {
+        self.inner.anchor.as_deref()
     }
 
     /// The tooltip, capped at `max_cell_chars`, when declared.
     #[getter]
-    fn tooltip(&self) -> Option<String> {
-        self.inner.tooltip.clone()
+    fn tooltip(&self) -> Option<&str> {
+        self.inner.tooltip.as_deref()
     }
 
     /// True when `cell_ref`, `href`, `anchor`, or `tooltip` was capped at
@@ -5436,7 +5449,7 @@ impl XlsxHyperlink {
 /// One XLSX cell comment.
 #[pyclass(module = "_tors_documents")]
 pub struct XlsxComment {
-    inner: documents_impl::XlsxComment,
+    inner: Arc<documents_impl::XlsxComment>,
 }
 
 #[pymethods]
@@ -5450,8 +5463,8 @@ impl XlsxComment {
     /// The comment's author, capped at `max_cell_chars`, when the part
     /// names one.
     #[getter]
-    fn author(&self) -> Option<String> {
-        self.inner.author.clone()
+    fn author(&self) -> Option<&str> {
+        self.inner.author.as_deref()
     }
 
     /// The comment's text, capped at `max_cell_chars`.
@@ -5478,10 +5491,11 @@ impl XlsxComment {
 }
 
 /// The HTML payload (the `document_structure` report's `payload` for
-/// html): thin getters over the core's plain struct; `==` is structural.
+/// html): thin getters over the binding-private shared view of the core's
+/// struct; `==` is structural.
 #[pyclass(module = "_tors_documents")]
 pub struct HtmlStructure {
-    inner: documents_impl::HtmlStructure,
+    inner: Arc<SharedHtmlStructure>,
 }
 
 #[pymethods]
@@ -5493,7 +5507,7 @@ impl HtmlStructure {
             .nodes
             .iter()
             .map(|node| HtmlNode {
-                inner: node.clone(),
+                inner: Arc::clone(node),
             })
             .collect()
     }
@@ -5518,7 +5532,7 @@ impl HtmlStructure {
 /// One HTML node (the nine reachable kinds).
 #[pyclass(module = "_tors_documents")]
 pub struct HtmlNode {
-    inner: documents_impl::HtmlNode,
+    inner: Arc<SharedHtmlNode>,
 }
 
 #[pymethods]
@@ -5537,8 +5551,8 @@ impl HtmlNode {
 
     /// The children's indices, reading order.
     #[getter]
-    fn children(&self) -> Vec<u32> {
-        self.inner.children.clone()
+    fn children(&self) -> &[u32] {
+        &self.inner.children
     }
 
     /// The crate's per-node attribute map — headings carry `{"id": …}`
@@ -5546,8 +5560,8 @@ impl HtmlNode {
     /// collector drops img attributes: declared dimensions are NOT
     /// served — the disclosed v1 gap).
     #[getter]
-    fn attributes(&self) -> Option<std::collections::HashMap<String, String>> {
-        self.inner.attributes.clone()
+    fn attributes(&self) -> Option<&std::collections::HashMap<String, String>> {
+        self.inner.attributes.as_deref()
     }
 
     /// The node kind: `"heading" | "paragraph" | "list" | "list_item" |
@@ -5561,8 +5575,8 @@ impl HtmlNode {
 
     /// The node's text (heading/paragraph/list_item/code).
     #[getter]
-    fn text(&self) -> Option<String> {
-        self.inner.text.clone()
+    fn text(&self) -> Option<&str> {
+        self.inner.text.as_deref()
     }
 
     /// Heading level 1-6 (a Group: the level that created it).
@@ -5579,33 +5593,35 @@ impl HtmlNode {
 
     /// Code: the language, when declared.
     #[getter]
-    fn language(&self) -> Option<String> {
-        self.inner.language.clone()
+    fn language(&self) -> Option<&str> {
+        self.inner.language.as_deref()
     }
 
     /// Group: the section label — the creating heading's text (the
     /// crate's `label` and `heading_text` are the same string).
     #[getter]
-    fn label(&self) -> Option<String> {
-        self.inner.label.clone()
+    fn label(&self) -> Option<&str> {
+        self.inner.label.as_deref()
     }
 
     /// Image: the src URL.
     #[getter]
-    fn src(&self) -> Option<String> {
-        self.inner.src.clone()
+    fn src(&self) -> Option<&str> {
+        self.inner.src.as_deref()
     }
 
     /// Image: the alt text.
     #[getter]
-    fn alt(&self) -> Option<String> {
-        self.inner.alt.clone()
+    fn alt(&self) -> Option<&str> {
+        self.inner.alt.as_deref()
     }
 
     /// Table: the grid.
     #[getter]
     fn grid(&self) -> Option<HtmlGrid> {
-        self.inner.grid.clone().map(|grid| HtmlGrid { inner: grid })
+        self.inner.grid.as_ref().map(|grid| HtmlGrid {
+            inner: Arc::clone(grid),
+        })
     }
 
     /// Inline annotations, byte offsets into `text`.
@@ -5615,7 +5631,7 @@ impl HtmlNode {
             .annotations
             .iter()
             .map(|annotation| HtmlAnnotation {
-                inner: annotation.clone(),
+                inner: Arc::clone(annotation),
             })
             .collect()
     }
@@ -5633,7 +5649,7 @@ impl HtmlNode {
 /// One HTML table grid.
 #[pyclass(module = "_tors_documents")]
 pub struct HtmlGrid {
-    inner: documents_impl::HtmlGrid,
+    inner: Arc<SharedHtmlGrid>,
 }
 
 #[pymethods]
@@ -5657,7 +5673,7 @@ impl HtmlGrid {
             .cells
             .iter()
             .map(|cell| HtmlGridCell {
-                inner: cell.clone(),
+                inner: Arc::clone(cell),
             })
             .collect()
     }
@@ -5675,7 +5691,7 @@ impl HtmlGrid {
 /// One HTML grid cell.
 #[pyclass(module = "_tors_documents")]
 pub struct HtmlGridCell {
-    inner: documents_impl::HtmlGridCell,
+    inner: Arc<documents_impl::HtmlGridCell>,
 }
 
 #[pymethods]
@@ -5729,7 +5745,7 @@ impl HtmlGridCell {
 /// One inline annotation on an HTML node's text.
 #[pyclass(module = "_tors_documents")]
 pub struct HtmlAnnotation {
-    inner: documents_impl::HtmlAnnotation,
+    inner: Arc<documents_impl::HtmlAnnotation>,
 }
 
 #[pymethods]
@@ -5754,14 +5770,14 @@ impl HtmlAnnotation {
 
     /// Link: the href, verbatim (no decoding, no resolution).
     #[getter]
-    fn url(&self) -> Option<String> {
-        self.inner.url.clone()
+    fn url(&self) -> Option<&str> {
+        self.inner.url.as_deref()
     }
 
     /// Link: the `title` attribute, when declared.
     #[getter]
-    fn title(&self) -> Option<String> {
-        self.inner.title.clone()
+    fn title(&self) -> Option<&str> {
+        self.inner.title.as_deref()
     }
 
     /// Structural equality (all five fields).
@@ -6167,7 +6183,8 @@ pub fn pdf_link_uris(
 /// read forever: the ceiling ran only in the core, only after the
 /// read). `None` (the default) keeps the default-ceiling doctrine
 /// exactly as before: the measured 32 MiB, enforced during the path read
-/// and after the data copy, on the lanes that amplify input into resident
+/// and, on the data lane, over the caller's resident bytes, on the lanes that
+/// amplify input into resident
 /// memory: anydoc
 /// (~36x on benign csv shapes but ~146x worst case on adversarial ones (a
 /// 24 MiB many-short-cells csv peaked at 3.4 GiB, stable across sizes,
@@ -6180,9 +6197,10 @@ pub fn pdf_link_uris(
 /// notice; XML nesting depth 100 on its own 16 MB
 /// parse stack) with the tors-documents seam's stricter 512 MiB
 /// total-across-parts audit in front of it (declared sizes summed, then
-/// the parts re-inflated under a hard per-part bound, so a lying header
-/// cannot get past it), HTML (~23x input: the converter holds the
-/// whole input and output at once; a 48 MiB doctype HTML peaked at
+/// the parts re-inflated under a hard remaining-budget bound of one byte
+/// past what the earlier parts left, so a lying header cannot get past it
+/// and no part inflates a second ceiling's worth), HTML (~23x input: the
+/// converter holds the whole input and output at once; a 48 MiB doctype HTML peaked at
 /// 1118 MiB, measured), and msg (the whole container plus bounded MAPI
 /// streams, with a 16 MiB decompressed-RTF cap). The pdf lane runs no lane-specific 32 MiB
 /// policy under the default (pdf_oxide's own resource limits govern
@@ -6296,7 +6314,7 @@ pub fn to_markdown(
         max_bytes,
         exclude_tags,
         "to_markdown",
-        documents_impl::to_markdown_with,
+        documents_impl::to_markdown_with_cow,
     )
 }
 
@@ -6353,17 +6371,19 @@ pub fn to_text(
         max_bytes,
         exclude_tags,
         "to_text",
-        documents_impl::to_text_with,
+        documents_impl::to_text_with_cow,
     )
 }
 
 /// The core conversion entry points `convert` routes between: the exact
-/// signature `tors-core`'s `to_markdown` and `to_text` share (named for
-/// the clippy `type_complexity` lint; one alias, both functions). The core
-/// is bytes-in: the name hint is the `path=` the payload read, the `data=`
-/// entry passing none (see [`Source`]).
-type CoreConvert = for<'a> fn(
-    Vec<u8>,
+/// signature `tors-core`'s borrowing `_cow` twins share (named for the
+/// clippy `type_complexity` lint; one alias, both functions). The core is bytes-in: the name hint is the `path=` the
+/// payload read, the `data=` entry passing none (see [`Source`]). The
+/// bytes are a [`Cow`] so a `data=` call's borrow reaches the core without
+/// a copy; the lifetime is the caller's buffer, independent of
+/// `ConvertOptions`' own.
+type CoreConvert = for<'a, 'bytes> fn(
+    Cow<'bytes, [u8]>,
     Option<&str>,
     Option<&str>,
     Backend,
@@ -6492,13 +6512,14 @@ fn convert(
 /// (a positive int: `0` and negatives are refused, not silently empty).
 ///
 /// `max_bytes` is binding on every lane before a byte is read (path) or
-/// copied (data); with `None`, the `path=` read is bounded by the HTML
+/// handed to the scan (data: the caller's `bytes` are borrowed, never
+/// copied); with `None`, the `path=` read is bounded by the HTML
 /// lane's 32 MiB default ceiling, and `data=` (bytes the caller already
-/// holds) is scanned as given. Apart from the input copy/decode, the
-/// bounded feed chunk (an 8 KiB slice, at most 5× grown by the `&`-escape
-/// for the decode policy above), and the context stack tracking open
-/// `<template>`, foreign-content, and HTML-in-foreign frames before the
-/// early exit, temporary
+/// holds) is scanned as given. Apart from that decode window (valid UTF-8 is
+/// scanned in place), the bounded feed chunk (an 8 KiB slice, at most 5×
+/// grown by the `&`-escape for the decode policy above), and the context
+/// stack tracking open `<template>`, foreign-content, and HTML-in-foreign
+/// frames before the early exit, temporary
 /// buffers are raw-title-sized; `max_chars` bounds the returned string, not
 /// those pre-truncation buffers.
 ///
@@ -6630,13 +6651,14 @@ fn text_preview_repr(text: &str) -> String {
 ///
 /// `max_title_chars` bounds the title's codepoints (a positive int: `0` and
 /// negatives are refused, not silently empty); the markdown is unbounded by
-/// it. An explicit `max_bytes` binds before a byte is read (path) or copied
-/// (data). Under `None` the conversion lane's 32 MiB default ceiling applies
+/// it. An explicit `max_bytes` binds before a byte is read (path) or before
+/// an engine sees the `data=` bytes. Under `None` the conversion lane's
+/// 32 MiB default ceiling applies
 /// on both lanes: a `path=` read is refused pre-read at the provisional
-/// ceiling, while a `data=` call copies the caller's bytes first and is
-/// refused before the title scan or the conversion (the same ordering
-/// `to_markdown(data=...)` has). `data=` is strict `bytes`, the shared
-/// source-spine convention.
+/// ceiling, while a `data=` call is refused before the title scan or the
+/// conversion (the same ordering `to_markdown(data=...)` has), and the
+/// caller's `bytes` are borrowed rather than copied. `data=` is strict
+/// `bytes`, the shared source-spine convention.
 ///
 /// GIL model: the whole argument marshalling under the GIL (`parse_source`,
 /// `parse_max_bytes`, `parse_exclude_tags`, `parse_max_title_chars`), the
@@ -6665,7 +6687,7 @@ pub fn html_extract(
         let (bytes, _) = source
             .into_input(max_bytes, Some("html"), Backend::Auto)
             .map_err(input_document_error)?;
-        documents_impl::html_extract(
+        documents_impl::html_extract_cow(
             bytes,
             max_title_chars,
             documents_impl::ConvertOptions {
@@ -6780,14 +6802,20 @@ fn parse_path(path: &Bound<'_, PyAny>) -> PyResult<PathBuf> {
 /// precedent, the same argument restated: the buffer is immutable
 /// (nothing can mutate a `bytes` object GIL-free), and CPython holds the
 /// caller's argument reference for the whole call, so the slice outlives
-/// the detached pass that reads it. The one copy (`to_vec`) runs inside
-/// the detach, where it belongs: measured, a 400 MB `data=`
-/// call held the GIL ~78 ms when the copy ran parse-side: a 1 GiB
-/// upload is a 1 GiB GIL-held interpreter stall that way, and pure
-/// memory bandwidth inside the detach. Do not extend this pattern to a
-/// mutable buffer (bytearray/memoryview): the immutability is the whole
-/// safety argument, which is why `parse_source` refuses those on the
-/// spot (strict `bytes`) and must keep refusing them.
+/// the detached pass that reads it. Nothing is copied at this seam: the
+/// read hands on a [`Cow::Borrowed`] slice, and only the engines whose
+/// readers demand an owned `Vec<u8>` (`pdf_oxide`, `office_oxide`) take a
+/// copy, after all pre-engine route, refusal, and ceiling checks have passed.
+///
+/// Where that copy does run it stays inside the detach, and the placement is
+/// measured rather than assumed: with the copy parse-side (GIL held) a 400 MB
+/// `data=` call starved a 1 ms monitor for ~78 ms, so a 1 GiB upload was a
+/// 1 GiB interpreter stall. Borrow-only lanes skip the copy entirely instead
+/// of merely rescheduling it.
+///
+/// Do not extend this pattern to a mutable buffer (bytearray/memoryview): the
+/// immutability is the whole safety argument, which is why `parse_source`
+/// refuses those on the spot (strict `bytes`) and must keep refusing them.
 ///
 /// `into_input` also yields the name hint the extension fallback of
 /// format resolution consults: the path, when there was one; a `data=`
@@ -6826,7 +6854,234 @@ pub(crate) const MAX_INPUT_READ: usize = 512 * 1024 * 1024;
 /// prefix and the CSV sniff bound cannot drift.
 const SNIFF_PREFIX: usize = documents_impl::SNIFF_PREFIX_BYTES;
 
-impl Source<'_> {
+/// An opened `path=` input kept from the pre-read capability probe so the
+/// authoritative read never opens the file a second time: the handle, the
+/// post-open `fstat` the probe gated on, the bounded sniff prefix
+/// already read from it (the handle's offset sits at the prefix's end), and
+/// the ZIP container kind its own directory named when that directory lay
+/// past the prefix.
+/// Dropping it releases the fd, so every exit from the probe and the
+/// option phase — success, refusal, option error, I/O error — is leak-free
+/// by `Drop`, never by a hand-written close.
+struct ProbedFile {
+    file: std::fs::File,
+    meta: std::fs::Metadata,
+    prefix: Vec<u8>,
+    /// [`documents_impl::sniff_late_zip_container`]'s answer: `None` when the
+    /// prefix covers the whole input, is not ZIP, or the outer container's
+    /// directory did not resolve within its window.
+    container: Option<documents_impl::Kind>,
+}
+
+/// The pre-read capability probe's outcome: the routing table's answer and
+/// the opened handle the authoritative read reuses.
+struct Probe {
+    /// `Err` = the probed row is one this surface/backend cannot serve.
+    /// `Ok(None)` = the format did not resolve, only an extension answered for
+    /// a ZIP whose directory did not resolve within its window, or the probe
+    /// could not open/read the input: the core's authoritative resolve on the
+    /// real bytes, post-read, stays the only truth.
+    capability: Result<Option<documents_impl::Kind>, DocumentError>,
+    /// The `path=` lane's kept handle; `None` on the `data=` lane (its
+    /// bytes are resident), when the input could not be opened/read (the
+    /// authoritative read then raises the real `OSError`/refusal), and
+    /// when the row was refused (the handle is dropped immediately).
+    file: Option<ProbedFile>,
+}
+
+impl Probe {
+    /// Nothing probed and nothing refused: the read opens the path itself.
+    fn deferred() -> Self {
+        Self {
+            capability: Ok(None),
+            file: None,
+        }
+    }
+}
+
+/// One surface's pre-read capability table
+/// ([`documents_impl::probe_geometry_capability_with_container`] /
+/// [`documents_impl::probe_structure_capability_with_container`]): the two share this
+/// signature, so the probe machinery is written once.
+type CapabilityProbe = fn(
+    bytes: &[u8],
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    container: Option<documents_impl::Kind>,
+) -> Result<Option<documents_impl::Kind>, DocumentError>;
+
+/// The pre-read capability probe, split so no filesystem access and no
+/// content sniff runs under the GIL:
+///
+/// 1. **name-only, under the GIL** — an explicit `format=` that resolves to
+///    a non-Excel kind decides from the name alone: zero filesystem access
+///    and zero detach. The refusal must fire ahead of a chmod-000 file's
+///    `PermissionError`, a directory's `IsADirectoryError`, or a missing
+///    path's `FileNotFoundError`.
+/// 2. **content, off-GIL** — the `data=` lane sniffs the bounded
+///    [`SNIFF_PREFIX`] head plus, for a late ZIP, the bounded tail directory
+///    and capped metadata parts (never a whole-buffer scan), and the `path=`
+///    lane stats, opens, re-stats the open handle (`fstat`,
+///    the authority a stat/open race cannot fool), gates the kind on both
+///    stats, and reads the same bounded prefix. The handle and prefix are
+///    kept in the returned [`Probe`] for the authoritative read.
+///
+/// A FIFO/device is refused before `open(2)`: a no-writer FIFO blocks inside
+/// open, and `/dev/zero` reads unboundedly. Any I/O or non-regular failure
+/// during the probe drops the handle and defers to the authoritative read,
+/// so option parsing runs first and the read raises the exact pinned
+/// `OSError`/non-regular `ValueError`. A capability refusal drops the handle
+/// immediately and is returned ahead of option parsing.
+fn probe_source(
+    py: Python<'_>,
+    source: &Source<'_>,
+    format: Option<&str>,
+    backend: Backend,
+    capability: CapabilityProbe,
+) -> Probe {
+    if name_decides_probe(format) {
+        return Probe {
+            capability: capability(&[], None, format, backend, None),
+            file: None,
+        };
+    }
+    py.detach(|| probe_content(source, format, backend, capability))
+}
+
+/// The geometry surfaces' probe: their refusals are anydoc-only, so the
+/// `auto`/`oxide` rows serve every format and pay for no probe at all.
+fn probe_geometry(
+    py: Python<'_>,
+    source: &Source<'_>,
+    format: Option<&str>,
+    backend: Backend,
+) -> Probe {
+    if backend != Backend::Anydoc {
+        return Probe::deferred();
+    }
+    probe_source(
+        py,
+        source,
+        format,
+        backend,
+        documents_impl::probe_geometry_capability_with_container,
+    )
+}
+
+/// [`probe_source`]'s content phase: the part that must never run under the
+/// GIL.
+fn probe_content(
+    source: &Source<'_>,
+    format: Option<&str>,
+    backend: Backend,
+    capability: CapabilityProbe,
+) -> Probe {
+    match source {
+        // The data= lane's own byte budget: the bounded 64 KiB head the path
+        // lane reads, plus a late ZIP's bounded tail and capped metadata —
+        // never a whole-buffer scan (`looks_like_html` is a lossy-UTF-8 walk
+        // of the whole slice it is given), and a 128 MiB blob held the GIL
+        // 356.5 ms max (measured) when this ran pre-detach. The Excel
+        // carve-out survives here (name-decided calls
+        // never reach this phase), so the OLE-container union decision still
+        // fires pre-read.
+        Source::Data(bytes) => {
+            let prefix = &bytes[..bytes.len().min(SNIFF_PREFIX)];
+            // A prefix can contain an embedded archive's complete footer
+            // while the outer package's directory is still beyond it. The
+            // resident tail can resolve that outer package without scanning
+            // the full buffer; only unresolved ambiguity defers to the core.
+            let late_zip =
+                documents_impl::zip_prefix_may_be_late(prefix, bytes.len() as u64, format);
+            let container = documents_impl::sniff_late_zip_bytes(bytes, prefix, format);
+            if late_zip && container.is_none() {
+                return Probe::deferred();
+            }
+            Probe {
+                capability: capability(prefix, None, format, backend, container),
+                file: None,
+            }
+        }
+        Source::Path(path) => {
+            let Ok(mut probed) = open_probe_file(path) else {
+                return Probe::deferred();
+            };
+            // A ZIP's directory past the sniff bound leaves the prefix with
+            // only the file's extension to offer, and a misleading suffix is
+            // exactly that: resolve the container from the file itself so the
+            // capability decision — and the read ceiling — key on the format
+            // the package names rather than on what it is called. A read
+            // failure here defers like every other probe I/O failure: the
+            // authoritative read raises the real error.
+            let late_zip =
+                documents_impl::zip_prefix_may_be_late(&probed.prefix, probed.meta.len(), format);
+            probed.container = documents_impl::sniff_late_zip_container(
+                &mut probed.file,
+                probed.meta.len(),
+                &probed.prefix,
+                format,
+            )
+            .ok()
+            .flatten();
+            let capability = if late_zip && probed.container.is_none() {
+                // An inner footer may have resolved in the prefix, but the
+                // outer directory did not resolve in its bounded window.
+                // Defer rather than naming the wrong package.
+                Ok(None)
+            } else {
+                capability(
+                    &probed.prefix,
+                    path.to_str(),
+                    format,
+                    backend,
+                    probed.container,
+                )
+            };
+            if capability.is_err() {
+                // Refused: nothing will read the handle; drop it now.
+                return Probe {
+                    capability,
+                    file: None,
+                };
+            }
+            Probe {
+                capability,
+                file: Some(probed),
+            }
+        }
+    }
+}
+
+/// Open `path` for the content probe: the pre-open stat refusal, the open,
+/// the post-open `fstat` refusal, and the bounded sniff-prefix read.
+fn open_probe_file(path: &std::path::Path) -> Result<ProbedFile, InputError> {
+    let pre = std::fs::metadata(path).map_err(InputError::Io)?;
+    refuse_non_regular(path, pre.file_type())?;
+    let mut file = std::fs::File::open(path).map_err(InputError::Io)?;
+    let meta = file.metadata().map_err(InputError::Io)?;
+    refuse_non_regular(path, meta.file_type())?;
+    let (prefix, _over) = documents_impl::read_bounded_into(&mut file, Vec::new(), SNIFF_PREFIX)
+        .map_err(InputError::Io)?;
+    Ok(ProbedFile {
+        file,
+        meta,
+        prefix,
+        container: None,
+    })
+}
+
+/// Whether an explicit `format=` alone decides this probe: the name resolves
+/// to a kind, and that kind is not Excel (the one kind whose probe consults
+/// bytes — the OLE-container decision).
+fn name_decides_probe(format: Option<&str>) -> bool {
+    matches!(
+        format.map(documents_impl::Kind::from_name),
+        Some(Some(kind)) if kind != documents_impl::Kind::Excel
+    )
+}
+
+impl<'a> Source<'a> {
     /// The bytes alone: the PDF family's entry (no name to consult:
     /// those functions are PDF-only by construction). `max_bytes` is the
     /// caller's explicit budget, binding pre-read on this family exactly
@@ -6843,9 +7098,13 @@ impl Source<'_> {
     fn into_bytes(self, max_bytes: Option<usize>) -> Result<Vec<u8>, InputError> {
         // The PDF-only calls have no format/backend to sniff by; a real PDF
         // resolves to the unmetered lane and gets the MAX_INPUT_READ fallback,
-        // which is the correct ceiling for them.
+        // which is the correct ceiling for them. They are the one family that
+        // always needs the owned buffer (every one of them hands the bytes to
+        // `pdf_impl`), so this is where the zero-copy borrow ends by design.
+        // `pdf_impl` gains no `_cow` entrypoints: its readers take `Vec<u8>`
+        // too, and a second borrowing surface there would only move the copy.
         self.into_input(max_bytes, None, Backend::Auto)
-            .map(|(b, _)| b)
+            .map(|(b, _)| b.into_owned())
     }
 
     /// The bytes and the name hint: the convert spine's entry (the
@@ -6870,8 +7129,9 @@ impl Source<'_> {
         max_bytes: Option<usize>,
         format: Option<&str>,
         backend: Backend,
-    ) -> Result<(Vec<u8>, Option<String>), InputError> {
-        self.read_input(max_bytes, format, backend, Spine::Conversion)
+    ) -> Result<(Cow<'a, [u8]>, Option<String>), InputError> {
+        self.read_input_with_probed(max_bytes, format, backend, Spine::Conversion, None)
+            .map(|(bytes, hint, _)| (bytes, hint))
     }
 
     /// The bytes and the name hint: the GEOMETRY probe's entry. The
@@ -6880,7 +7140,7 @@ impl Source<'_> {
     /// read metering keys on the table the surface actually routes by):
     ///
     /// - the provisional read ceiling (the `None` budget's two-phase
-    ///   guess) keys on [`documents_impl::provisional_geometry_read_ceiling`]
+    ///   guess) keys on [`documents_impl::provisional_geometry_read_ceiling_with_container`]
     ///   — the office and content-resolved msg rows meter at 32 MiB; the
     ///   pdf row and other no-geometry rows read under [`MAX_INPUT_READ`], so a
     ///   40 MiB HTML answers `[None]` on `path=` exactly as on `data=`
@@ -6895,13 +7155,17 @@ impl Source<'_> {
     ///   `OSError`, a FIFO the same refusal) but nothing is read. A
     ///   directory keeps its pinned EISDIR read refusal, so only regular
     ///   files pass.
+    ///
+    /// `probed` is the capability probe's kept handle and prefix: where
+    /// present the read continues from it instead of opening the path again.
     fn into_geometry_input(
         self,
         max_bytes: Option<usize>,
         format: Option<&str>,
         backend: Backend,
-    ) -> Result<(Vec<u8>, Option<String>), InputError> {
-        self.read_input(max_bytes, format, backend, Spine::Geometry)
+        probed: Option<ProbedFile>,
+    ) -> Result<ResolvedInput<'a>, InputError> {
+        self.read_input_with_probed(max_bytes, format, backend, Spine::Geometry, probed)
     }
 
     /// The bytes and the name hint: the STRUCTURE surface's entry. No
@@ -6918,132 +7182,113 @@ impl Source<'_> {
     /// so a 40 MiB odt would get a ceiling refusal instead of "no
     /// structure surface for odt". Every served row meters at the 32
     /// MiB default; an explicit budget binds pre-read as everywhere;
-    /// the zero value threads through (CoreSide).
+    /// the zero value threads through (CoreSide). `probed` is the capability
+    /// probe's kept handle and prefix: where present the read continues from
+    /// it instead of opening the path again.
     fn into_structure_input(
         self,
         max_bytes: Option<usize>,
         format: Option<&str>,
         backend: Backend,
-    ) -> Result<(Vec<u8>, Option<String>), InputError> {
-        self.read_input(max_bytes, format, backend, Spine::Structure)
+        probed: Option<ProbedFile>,
+    ) -> Result<ResolvedInput<'a>, InputError> {
+        self.read_input_with_probed(max_bytes, format, backend, Spine::Structure, probed)
     }
 
-    /// [`Source::into_input`]/[`Source::into_geometry_input`]'s shared
-    /// body, keyed by which routing table meters the read.
-    fn read_input(
+    /// [`Source::into_input`]/[`Source::into_geometry_input`]/
+    /// [`Source::into_structure_input`]'s shared body, keyed by which
+    /// routing table meters the read. `probed` is the capability probe's
+    /// kept handle: where present the input is neither re-opened nor
+    /// re-stat'd, and the read continues from the probe's offset; the
+    /// `data=` lane never carries one (its bytes are resident).
+    ///
+    /// A `path=` read returns an owned buffer; a no-read door returns an empty
+    /// borrow. The `data=` lane borrows the caller's `PyBytes` until either
+    /// [`Source::into_bytes`] or a core `pdf_oxide`/`office_oxide` leg needs
+    /// an owned buffer.
+    fn read_input_with_probed(
         self,
         max_bytes: Option<usize>,
         format: Option<&str>,
         backend: Backend,
         spine: Spine,
-    ) -> Result<(Vec<u8>, Option<String>), InputError> {
+        probed: Option<ProbedFile>,
+    ) -> Result<ResolvedInput<'a>, InputError> {
         match self {
             Source::Path(path) => {
                 // parse_path already validated the Unicode, so the hint is
                 // always representable; `.to_str()` cannot fail here.
                 let hint_name = path.to_str().map(str::to_string);
-                // The fast refusal, before open(2) is ever entered: a FIFO
-                // with no writer blocks inside open (the GIL released, the
-                // thread unreclaimable), and /dev/zero reads unboundedly
-                // once opened, so the exotic kinds must be turned away at
-                // the stat, not at the open. This is the cheap gate; the
-                // fstat below is the authority.
-                let pre = std::fs::metadata(&path).map_err(InputError::Io)?;
-                refuse_non_regular(&path, pre.file_type())?;
-                refuse_over_ceiling(max_bytes, Some(pre.file_type()), pre.len())?;
-                // The authority: fstat on the open handle; whatever a
-                // stat/open race did to the path in between, this is the
-                // file the read below actually reads, and it must be a
-                // regular file under the same budget. (Directories
-                // deliberately flow past both checks: their pinned
-                // refusal is the read's own EISDIR OSError, unchanged.)
-                let mut file = std::fs::File::open(&path).map_err(InputError::Io)?;
-                let meta = file.metadata().map_err(InputError::Io)?;
-                refuse_non_regular(&path, meta.file_type())?;
+                let (file, meta, prefix) = match probed {
+                    // The probe already ran both kind gates on this exact
+                    // handle (the pre-open stat and the post-open fstat), so
+                    // only the budget gate and the no-read door rerun.
+                    Some(ProbedFile {
+                        file,
+                        meta,
+                        prefix,
+                        container,
+                    }) => (
+                        file,
+                        meta,
+                        Some(ProbedPrefix {
+                            bytes: prefix,
+                            container,
+                        }),
+                    ),
+                    None => {
+                        // The fast refusal, before open(2) is ever entered:
+                        // a FIFO with no writer blocks inside open (the GIL
+                        // released, the thread unreclaimable), and /dev/zero
+                        // reads unboundedly once opened, so the exotic kinds
+                        // must be turned away at the stat, not at the open.
+                        // This is the cheap gate; the fstat below is the
+                        // authority.
+                        let pre = std::fs::metadata(&path).map_err(InputError::Io)?;
+                        refuse_non_regular(&path, pre.file_type())?;
+                        refuse_over_ceiling(max_bytes, Some(pre.file_type()), pre.len())?;
+                        // The authority: fstat on the open handle; whatever a
+                        // stat/open race did to the path in between, this is
+                        // the file the read below actually reads, and it must
+                        // be a regular file under the same budget.
+                        // (Directories deliberately flow past both checks:
+                        // their pinned refusal is the read's own EISDIR
+                        // OSError, unchanged.)
+                        let file = std::fs::File::open(&path).map_err(InputError::Io)?;
+                        let meta = file.metadata().map_err(InputError::Io)?;
+                        refuse_non_regular(&path, meta.file_type())?;
+                        (file, meta, None)
+                    }
+                };
                 refuse_over_ceiling(max_bytes, Some(meta.file_type()), meta.len())?;
 
-                // The geometry spine's no-read door (the method's doc):
-                // an explicit format name that settles the row as
-                // no-geometry answers without the file. Directories fall
-                // through to the read — the EISDIR refusal is the read's
-                // own, and the door must not swallow it.
+                // The geometry spine's no-read door (the method's doc): an
+                // explicit format name that settles the row as no-geometry
+                // answers without the file. Directories fall through to the
+                // read — the EISDIR refusal is the read's own, and the door
+                // must not swallow it.
                 if spine == Spine::Geometry
                     && !meta.is_dir()
                     && format.is_some_and(documents_impl::is_no_geometry_format)
                 {
-                    return Ok((Vec::new(), hint_name));
+                    return Ok((Cow::Borrowed(&[]), hint_name, None));
                 }
 
                 // The stat is no longer the authority on how much to read: a
                 // lying stat (procfs' st_size=0) or a sparse hole made the
                 // old read_to_end unbounded. The bounded read is the ceiling.
-                let (bytes, over, used_ceiling) = match max_bytes {
-                    // Explicit budget: it is the ceiling, no sniff needed.
-                    Some(limit) => {
-                        if limit == 0 {
-                            // A zero budget binds maximally — nothing of
-                            // the document is read — but the value itself
-                            // is the CORE's sequenced refusal on this
-                            // surface (§6: after the capability and
-                            // password-kind checks), so the sniff prefix
-                            // (the metering read's own first phase) still
-                            // feeds the core's resolve and nothing more.
-                            let (prefix, _) = documents_impl::read_bounded_into(
-                                &mut file,
-                                Vec::new(),
-                                SNIFF_PREFIX,
-                            )
-                            .map_err(map_read_err)?;
-                            return Ok((prefix, hint_name));
-                        }
-                        let (b, o) = documents_impl::read_bounded_into(file, Vec::new(), limit)
-                            .map_err(map_read_err)?;
-                        (b, o, limit)
-                    }
-                    None => {
-                        // Phase 1: a bounded prefix, then a content-only lane guess.
-                        let (prefix, _prefix_over) =
-                            documents_impl::read_bounded_into(&mut file, Vec::new(), SNIFF_PREFIX)
-                                .map_err(map_read_err)?;
-                        // We ignore whether the prefix alone exceeded SNIFF_PREFIX
-                        // (_prefix_over is true for any file over 64 KiB): phase 2
-                        // re-reads from the current file position and the real
-                        // ceiling (>= 32 MiB) governs the refusal below.
-                        let ceiling = match spine {
-                            Spine::Conversion => documents_impl::provisional_read_ceiling(
-                                &prefix,
-                                hint_name.as_deref(),
-                                format,
-                                backend,
-                                MAX_INPUT_READ,
-                            ),
-                            Spine::Geometry => documents_impl::provisional_geometry_read_ceiling(
-                                &prefix,
-                                hint_name.as_deref(),
-                                format,
-                                backend,
-                                MAX_INPUT_READ,
-                            ),
-                            // The structure surface's every served row
-                            // meters at the 32 MiB default (the html
-                            // lane included: the conversion lane's ~23x
-                            // measured amplification is a LOWER bound
-                            // for the structure lane, which also holds
-                            // the node array); refused rows never reach
-                            // this read (the capability probe refuses
-                            // them under the GIL), and an unresolvable
-                            // prefix meters — the safe direction, the
-                            // core's authoritative resolve refusing it
-                            // post-read anyway.
-                            Spine::Structure => documents_impl::DEFAULT_ANYDOC_INPUT_LIMIT,
-                        };
-                        // Phase 2: continue from the SAME file (position is already past
-                        // the prefix), prepending the prefix we already read.
-                        let (b, o) = documents_impl::read_bounded_into(file, prefix, ceiling)
-                            .map_err(map_read_err)?;
-                        (b, o, ceiling)
-                    }
-                };
+                let (bytes, over, used_ceiling, resolved) = read_open_file(
+                    file,
+                    prefix,
+                    meta.len(),
+                    max_bytes,
+                    ReadRouting {
+                        hint_name: hint_name.as_deref(),
+                        format,
+                        backend,
+                        spine,
+                    },
+                )?;
                 if over {
                     // The honest number: the ceiling phase 2 actually enforced
                     // (the explicit budget, or the provisional lane ceiling under
@@ -7051,22 +7296,229 @@ impl Source<'_> {
                     // 32 MiB was what was hit.
                     return Err(over_ceiling_refusal(max_bytes, used_ceiling));
                 }
-                Ok((bytes, hint_name))
+                Ok((Cow::Owned(bytes), hint_name, resolved))
             }
             Source::Data(bytes) => {
                 // The data lane's twin gate: the budget refuses before the
-                // copy (the bytes are already resident: the caller's own
-                // memory, but the parse it would feed is not free). No new
-                // backstop: resident bytes cannot grow past themselves.
+                // core sees a byte (the bytes are already resident: the
+                // caller's own memory, but the parse they would feed is not
+                // free). No new backstop: resident bytes cannot grow past
+                // themselves.
                 refuse_over_ceiling(max_bytes, None, bytes.len() as u64)?;
-                // The one copy, inside the detach (the enum's docs). The
-                // caller's bytes stay WHOLE even under a zero budget: the
+                // The geometry spine's no-read door, the `path=` arm's twin:
+                // an explicit format name that settles the row as
+                // no-geometry answers `[None]` without any engine seeing the
+                // caller's bytes. The ceiling gate above still runs first, so
+                // an over-budget `data=` call refuses before it can learn the
+                // row needed nothing. (The `path=` arm guards the door on
+                // `!meta.is_dir()`: a resident buffer is never a directory, so
+                // the EISDIR refusal that guard protects cannot exist here.)
+                if spine == Spine::Geometry
+                    && format.is_some_and(documents_impl::is_no_geometry_format)
+                {
+                    return Ok((Cow::Borrowed(&[]), None, None));
+                }
+                // The caller's bytes stay WHOLE even under a zero budget: the
                 // core's resolve reads them (the zero VALUE refusal is
                 // sequenced after resolve/capability/password-kind in the
                 // core, and resolve is the step that needs the truth).
-                Ok((bytes.to_vec(), None))
+                Ok((Cow::Borrowed(bytes), None, None))
             }
         }
+    }
+}
+
+/// Bytes and routing provenance returned by the shared input reader. The
+/// optional kind is the outer ZIP container resolved from a late directory;
+/// it is needed only by the core's zero-budget, prefix-only refusal sequence.
+type ResolvedInput<'a> = (Cow<'a, [u8]>, Option<String>, Option<documents_impl::Kind>);
+
+/// The sniff head the capability probe already read from a `path=`, with the
+/// ZIP container kind its own directory named beyond that prefix.
+struct ProbedPrefix {
+    /// The bytes; the handle's offset sits at its end.
+    bytes: Vec<u8>,
+    /// [`documents_impl::sniff_late_zip_container`]'s answer, computed by the
+    /// probe so the read never repeats the tail read.
+    container: Option<documents_impl::Kind>,
+}
+
+/// The routing context the two-phase read's ceiling keys on: the caller's
+/// `format=`/`backend=`, the `path=` lane's name hint, and which routing table
+/// ([`Spine`]) meters this surface's reads.
+#[derive(Clone, Copy)]
+struct ReadRouting<'a> {
+    hint_name: Option<&'a str>,
+    format: Option<&'a str>,
+    backend: Backend,
+    spine: Spine,
+}
+
+/// Return the bounded sniff prefix and resolved outer ZIP container kind for an
+/// open handle, reusing `prefix` when a prior probe already read it. When
+/// `prefix` is `None`, reads up to [`SNIFF_PREFIX`] bytes and — on
+/// [`Spine::Geometry`] only — pays one bounded tail-window read
+/// (`LATE_ZIP_WINDOW_BYTES`) via [`documents_impl::sniff_late_zip_container`]
+/// for late-directory ZIPs before the whole-document read it already owes.
+fn read_prefix_and_container(
+    file: &mut std::fs::File,
+    prefix: Option<ProbedPrefix>,
+    len: u64,
+    format: Option<&str>,
+    spine: Spine,
+) -> Result<(Vec<u8>, Option<documents_impl::Kind>), InputError> {
+    match prefix {
+        Some(ProbedPrefix { bytes, container }) => Ok((bytes, container)),
+        None => {
+            let bytes = documents_impl::read_bounded_into(&mut *file, Vec::new(), SNIFF_PREFIX)
+                .map_err(map_read_err)?
+                .0;
+            // Only the geometry spine changes its ceiling or zero-budget
+            // resolution when a late ZIP container resolves (every ZIP-backed
+            // kind is metered on the conversion table, and structure/anydoc
+            // probes already supply this value through ProbedPrefix), so no
+            // other spine pays for the bounded `LATE_ZIP_WINDOW_BYTES` tail read.
+            let container = if spine == Spine::Geometry {
+                documents_impl::sniff_late_zip_container(file, len, &bytes, format)
+                    .map_err(map_read_err)?
+            } else {
+                None
+            };
+            Ok((bytes, container))
+        }
+    }
+}
+
+/// The authoritative read over an already-open, already-gated handle: the
+/// two-phase read, the zero-budget prefix return, and the ceiling answer.
+/// `prefix` is the probe's already-read sniff head — the handle's offset
+/// sits at its end — or `None` when this read itself opens the bytes.
+/// `len` is the handle's stat'd length, used only to bound the late-container
+/// directory window on the geometry spine.
+/// Returns the bytes, whether the input exceeded the enforced ceiling, that
+/// ceiling, and the outer ZIP kind when a late directory resolved it. The last
+/// value lets a zero-budget caller preserve resolve/capability ordering without
+/// mistaking an embedded prefix footer for the outer document.
+fn read_open_file(
+    mut file: std::fs::File,
+    prefix: Option<ProbedPrefix>,
+    len: u64,
+    max_bytes: Option<usize>,
+    routing: ReadRouting<'_>,
+) -> Result<(Vec<u8>, bool, usize, Option<documents_impl::Kind>), InputError> {
+    let ReadRouting { format, spine, .. } = routing;
+    match max_bytes {
+        // Explicit budget: it is the ceiling, no sniff needed. The zero value
+        // binds maximally — nothing of the document is read — but the value
+        // itself is the CORE's sequenced refusal on this surface (§6: after
+        // the capability and password-kind checks), so the sniff prefix (the
+        // metering read's own first phase) still feeds the core's resolve and
+        // nothing more.
+        Some(0) => {
+            let (prefix, container) =
+                read_prefix_and_container(&mut file, prefix, len, format, spine)?;
+            Ok((prefix, false, SNIFF_PREFIX, container))
+        }
+        Some(limit) => {
+            // The probe's prefix is this read's first phase: when it alone is
+            // over the budget, the input is over the budget, and a second
+            // read would only discover the same thing.
+            let prefix = prefix.map(|prefix| prefix.bytes);
+            if prefix.as_ref().is_some_and(|prefix| prefix.len() > limit) {
+                return Ok((Vec::new(), true, limit, None));
+            }
+            let (bytes, over) =
+                documents_impl::read_bounded_into(file, prefix.unwrap_or_default(), limit)
+                    .map_err(map_read_err)?;
+            Ok((bytes, over, limit, None))
+        }
+        None => {
+            // Phase 1: a bounded prefix, then a content-only lane guess. A
+            // prefix the probe already read skips the first phase (its `over`
+            // flag is ignored: it is true for any file over 64 KiB, while the
+            // real ceiling, >= 32 MiB, governs the refusal).
+            let (prefix, container) =
+                read_prefix_and_container(&mut file, prefix, len, format, spine)?;
+            let ceiling = if spine == Spine::Geometry
+                && container.is_none()
+                && documents_impl::zip_prefix_may_be_late(&prefix, len, format)
+            {
+                // The outer directory was not resolved. A prefix footer can
+                // belong to an embedded no-geometry archive, so fail safe at
+                // the metered ceiling instead of trusting that inner answer.
+                documents_impl::DEFAULT_ANYDOC_INPUT_LIMIT
+            } else {
+                provisional_ceiling(&prefix, container, routing)
+            };
+            // Phase 2: continue from the SAME handle (its position is already
+            // past the prefix), prepending the prefix already read.
+            let (bytes, over) =
+                documents_impl::read_bounded_into(file, prefix, ceiling).map_err(map_read_err)?;
+            Ok((bytes, over, ceiling, container))
+        }
+    }
+}
+
+/// A zero-budget core call still resolves and checks capability before its
+/// value refusal. When the read had only a prefix, use the outer ZIP kind the
+/// probe/read already resolved so an embedded footer or misleading suffix
+/// cannot change that established order. Explicit formats remain authoritative.
+fn core_format_for_zero_budget(
+    max_bytes: Option<usize>,
+    resolved: Option<documents_impl::Kind>,
+    format: Option<&str>,
+) -> Option<&str> {
+    if max_bytes == Some(0) && format.is_none() {
+        resolved.map(documents_impl::Kind::name)
+    } else {
+        format
+    }
+}
+
+/// The two-phase read's provisional lane ceiling, keyed on the routing table
+/// that meters the read. `container` is the outer ZIP kind a late directory
+/// named ([`documents_impl::sniff_late_zip_container`]); only the geometry spine's
+/// ceiling consults it, because that is the one lane whose answer a ZIP-backed
+/// no-geometry row changes (the conversion table meters every ZIP-backed kind,
+/// and the structure surface's refused rows are refused by its probe, before
+/// this read runs).
+fn provisional_ceiling(
+    prefix: &[u8],
+    container: Option<documents_impl::Kind>,
+    routing: ReadRouting<'_>,
+) -> usize {
+    let ReadRouting {
+        hint_name,
+        format,
+        backend,
+        spine,
+    } = routing;
+    match spine {
+        Spine::Conversion => documents_impl::provisional_read_ceiling(
+            prefix,
+            hint_name,
+            format,
+            backend,
+            MAX_INPUT_READ,
+        ),
+        Spine::Geometry => documents_impl::provisional_geometry_read_ceiling_with_container(
+            prefix,
+            hint_name,
+            format,
+            backend,
+            MAX_INPUT_READ,
+            container,
+        ),
+        // The structure surface's every served row meters at the 32 MiB
+        // default (the html lane included: the conversion lane's ~23x
+        // measured amplification is a LOWER bound for the structure lane,
+        // which also holds the node array); refused rows never reach this
+        // read — the capability probe refuses them, resolving a ZIP
+        // container whose directory lies past the prefix from the file itself
+        // so a late `.odt` cannot spend the ceiling where it should spend the
+        // refusal — and an unresolvable prefix meters: the safe direction, the
+        // core's authoritative resolve refusing it post-read anyway.
+        Spine::Structure => documents_impl::DEFAULT_ANYDOC_INPUT_LIMIT,
     }
 }
 
@@ -7074,7 +7526,7 @@ impl Source<'_> {
 /// whether the no-read door exists): the conversion spine's own
 /// ([`documents_impl::provisional_read_ceiling`] — the anydoc,
 /// office_oxide, HTML, and msg lanes meter at the 32 MiB default) or the
-/// geometry surface's ([`documents_impl::provisional_geometry_read_ceiling`]
+/// geometry surface's ([`documents_impl::provisional_geometry_read_ceiling_with_container`]
 /// — the office and content-resolved msg rows meter; the pdf row and other
 /// no-geometry rows carry no default ceiling). The structure spine
 /// ([`Source::into_structure_input`]) is the third: no no-read door, and
@@ -7123,8 +7575,9 @@ fn refuse_non_regular(
 
 /// The explicit-budget pre-gate: `Some(limit)` with the input over it is
 /// the same ceiling `ValueError` the engine lanes raise, fired before
-/// the read (path) or the copy (data): same class, same two rendered
-/// sizes. Where the core's message names the engine lane (knowable only
+/// the read (path) or before any engine sees the bytes (data): same class,
+/// same two rendered sizes. Where the core's message names the engine lane
+/// (knowable only
 /// after the sniff), this one names the knob and states the doctrine:
 /// an explicit budget binds every lane; the 32 MiB default is the
 /// core's post-read check on the anydoc/oxide/HTML/msg lanes. `None` never
@@ -7306,8 +7759,8 @@ fn pdf_lane_error(err: PdfLaneError) -> PyErr {
 /// probed). Strict `bytes`, matching the typed surface's
 /// signature: `bytearray`/`memoryview` callers pass `bytes(data)`, the
 /// copy they are paying anyway. A `data=` call borrows the buffer here
-/// (see [`Source`]'s docs for the soundness argument); the copy runs
-/// inside the detach.
+/// (see [`Source`]'s docs for the soundness argument); any engine-required
+/// copy runs inside the detach.
 fn parse_source<'a>(
     path: Option<&'a Bound<'_, PyAny>>,
     data: Option<&'a Bound<'_, PyAny>>,
@@ -7988,4 +8441,70 @@ fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(html_extract, m)?)?;
     m.add_function(wrap_pyfunction!(sniff, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod repr_tests {
+    use std::collections::HashMap;
+
+    use super::html_attributes_repr;
+
+    fn attributes(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn an_absent_attribute_map_reprs_none_and_an_empty_one_reprs_an_empty_dict() {
+        assert_eq!(html_attributes_repr(None), "None");
+        assert_eq!(html_attributes_repr(Some(&HashMap::new())), "{}");
+    }
+
+    #[test]
+    fn a_map_under_the_cap_reprs_every_pair_in_key_order() {
+        let map = attributes(&[("id", "top"), ("class", "lead")]);
+        assert_eq!(
+            html_attributes_repr(Some(&map)),
+            r#"{"class": "lead", "id": "top"}"#
+        );
+    }
+
+    #[test]
+    fn a_map_past_the_cap_reprs_the_three_smallest_keys_and_the_remainder() {
+        // the html structure collector serves at most a heading's `id`, so this
+        // pure formatter contract is the only place a wider map is exercised
+        let map = attributes(&[
+            ("z", "1"),
+            ("a", "2"),
+            ("m", "3"),
+            ("b", "4"),
+            ("y", "5"),
+            ("c", "6"),
+        ]);
+        assert_eq!(
+            html_attributes_repr(Some(&map)),
+            r#"{"a": "2", "b": "4", "c": "6", … 3 more}"#
+        );
+    }
+
+    #[test]
+    fn attribute_keys_and_values_past_the_preview_cap_count_their_bytes() {
+        let value = "v".repeat(150);
+        let map = attributes(&[("id", value.as_str())]);
+        let rendered = html_attributes_repr(Some(&map));
+        assert_eq!(
+            rendered,
+            format!("{{\"id\": \"{}\" + 30 more bytes}}", "v".repeat(120))
+        );
+
+        let key = "é".repeat(121);
+        let map = attributes(&[(key.as_str(), "value")]);
+        let rendered = html_attributes_repr(Some(&map));
+        assert_eq!(
+            rendered,
+            format!("{{\"{}\" + 2 more bytes: \"value\"}}", "é".repeat(120))
+        );
+    }
 }

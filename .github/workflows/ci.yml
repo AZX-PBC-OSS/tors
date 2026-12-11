@@ -470,6 +470,11 @@ jobs:
         # above never compiles.
         run: cargo test --locked --no-default-features --features full,documents
 
+      - name: Cargo test (documents payload bindings)
+        # The standalone payload crate is outside the root Cargo workspace;
+        # run its binding-level ownership tests through its own manifest.
+        run: cargo test --locked --manifest-path tors-documents/Cargo.toml
+
       - name: Cargo test (lean WASM-safe graph)
         # The unit tests a pure-Rust/WASM consumer actually carries: the
         # redaction family and the UTF-16 cores, with every other module

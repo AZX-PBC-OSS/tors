@@ -53,10 +53,14 @@ file rejected the trailing-directory shape the engine accepts.
 
 The remaining pins are the audit's standing refusals (encrypted parts,
 unsupported compression methods, unreadable local headers, degenerate
-directories) and its standing conversions (a legitimate zip64 archive,
+directories), its standing conversions (a legitimate zip64 archive,
 a prepended container, an embedded zip stored as a part, two entries
-sharing one local header): the shapes a real writer can produce must
-keep converting while the hostile ones stay refused.
+sharing one local header), and the signature floods: decoy end records
+planted over a dense run of central-directory or zip64-end signatures
+must resolve exactly as they do on a clean archive, so the flood neither
+hides a bomb nor changes the directory the audit and the reader agree
+on. The shapes a real writer can produce must keep converting while the
+hostile ones stay refused.
 """
 
 from __future__ import annotations
@@ -65,7 +69,7 @@ import struct
 import subprocess
 import sys
 import zlib
-from functools import lru_cache
+from functools import cache, lru_cache
 from pathlib import Path
 
 import pytest
@@ -167,6 +171,32 @@ def _meta_entries() -> list[_Entry]:
 def _small_document() -> _Entry:
     prefix, suffix = _WRAPS[b"word/document.xml"]
     return _Entry(b"word/document.xml", prefix + b"hello" + suffix, method=0)
+
+
+_MIB = 1024 * 1024
+
+# The 512 MiB the oxide lane allows one container across all parts, from
+# `OXIDE_MAX_TOTAL_DECOMPRESSED`: the number the refusal message names.
+_OXIDE_CEILING = 512 * _MIB
+
+
+@cache
+def _deflated_zeros(name: bytes, size: int, declare: int) -> _Entry:
+    """One part whose stream inflates to `size` zero bytes while declaring
+    `declare`: the shape that makes the audit's actual pass do the work. The
+    payload is streamed through `zlib` in megabyte blocks, so neither
+    building the fixture nor auditing it ever holds `size` bytes of
+    content."""
+    compressor = zlib.compressobj(1, zlib.DEFLATED, -15)
+    compressed = bytearray()
+    remaining = size
+    block = bytes(_MIB)
+    while remaining:
+        chunk = min(remaining, len(block))
+        compressed += compressor.compress(block[:chunk])
+        remaining -= chunk
+    compressed += compressor.flush()
+    return _Entry(name, b"", method=8, declare=declare, comp_override=bytes(compressed))
 
 
 @lru_cache(maxsize=1)
@@ -326,6 +356,50 @@ def _two_eocd_bomb(*, locator_sig: bool = True, sentinel: bool = True) -> bytes:
         0,
     )
     return bytes(bomb_core + eocd1 + small_central + locator + eocd2)
+
+
+def _signature_pollution(entries: list[_Entry], pollution: bytes) -> bytes:
+    """The archive with a stored part carrying `pollution` (a run of
+    zip64-end or central-directory signatures), so the part's payload
+    becomes the densest signature region a decoy can point at without
+    disturbing the real directory."""
+    return _assemble([*entries, _Entry(b"junk/pollution.bin", pollution, method=0)])
+
+
+def _zip64_signature_flood(entries: list[_Entry]) -> bytes:
+    """A zip64 flotilla appended after the honest end record: every decoy
+    is a locator naming a record offset inside a `PK\\x06\\x06` run
+    planted in a stored part, plus the all-sentinel end record that puts
+    the reader on the zip64 ladder. No record ever matches a locator, so
+    each decoy is the reader's hard rejection and it falls back to the
+    honest end record."""
+    record = b"PK\x06\x06" + struct.pack("<QHHIIQQQQ", 44, 45, 45, 0, 0, 1, 1, 0, 0)
+    blob = bytearray(_signature_pollution(entries, record * 64))
+    flood_at = blob.find(b"PK\x06\x06")
+    assert flood_at > 0
+    for _ in range(200):
+        blob += b"PK\x06\x07" + struct.pack("<IQI", 0, flood_at, 1)
+        blob += b"PK\x05\x06" + struct.pack(
+            "<HHHHIIH", 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0
+        )
+    return bytes(blob)
+
+
+def _zip32_signature_flood(entries: list[_Entry]) -> bytes:
+    """A zip32 flotilla appended after the honest end record: every decoy
+    declares a directory offset four bytes before a `PK\\x01\\x02` run in
+    a stored part, so the direct check misses and the prepend search runs
+    over the run and stops on its first signature, whose record body no
+    walk can parse."""
+    pollution = (b"PK\x01\x02" + b"\xff" * 42) * 2
+    blob = bytearray(_signature_pollution(entries, pollution))
+    flood_at = blob.find(b"PK\x01\x02")
+    assert flood_at > 4
+    for _ in range(200):
+        blob += b"PK\x05\x06" + struct.pack(
+            "<HHHHIIH", 0, 0, 1, 1, 0, flood_at - 4, 0
+        )
+    return bytes(blob)
 
 
 _PROBE_CHILD = r"""
@@ -502,6 +576,41 @@ class TestTheLocatorFallback:
         path = tmp_path / "zip64_extra_lies.docx"
         path.write_bytes(_assemble(ents))
         _assert_refused_or_bounded(_probe(path), "zip64 extra fields declaring 1,000 bytes")
+
+
+class TestSignatureFloods:
+    """A container can carry any number of end-record candidates, and each
+    one is resolved the reader's way before it is rejected. Decoys that
+    point into a region dense with central-directory or zip64-end
+    signatures must therefore resolve exactly as they would on a clean
+    archive: the audited union stays the real directory and the reader's
+    own fallback still reaches the honest end record (the per-candidate
+    equivalence with the pre-index resolver is pinned differentially in
+    ``documents_impl``; these are the end-to-end shapes)."""
+
+    def test_a_zip64_signature_flood_still_resolves_the_real_directory(self) -> None:
+        """Two hundred locators naming a record offset inside a
+        `PK\\x06\\x06` run, each paired with the sentinel end record that
+        puts the reader on the zip64 ladder: every decoy is rejected for
+        the same reason a clean archive would reject it, the reader falls
+        back to the honest end record, and the document still converts."""
+        blob = _zip64_signature_flood(_meta_entries() + [_small_document()])
+        fmt, text = to_text(data=blob, format="docx", backend="oxide")
+        assert fmt == "docx"
+        assert "hello" in text
+
+    def test_a_zip32_signature_flood_does_not_hide_a_declared_size_bomb(self) -> None:
+        """Two hundred end records whose declared directory offset makes
+        the prepend search stop on an unparsable `PK\\x01\\x02` run in a
+        stored part: the decoys contribute no records, the real directory
+        still resolves, and its two 300 MiB declarations are refused."""
+        ents = _meta_entries() + [
+            _Entry(b"word/document.xml", b"x" * 64, method=0, declare=300 * 1024 * 1024),
+            _Entry(b"word/header1.xml", b"x" * 64, method=0, declare=300 * 1024 * 1024),
+        ]
+        blob = _zip32_signature_flood(ents)
+        with pytest.raises(ValueError, match="decompression limit exceeded"):
+            to_text(data=blob, format="docx", backend="oxide")
 
 
 class TestTheStandingRefusals:
@@ -735,3 +844,43 @@ class TestTheStandingConversions:
             )
         with pytest.raises(ValueError, match="central-directory audit budget"):
             to_text(data=base + tail, format="docx", backend="oxide")
+
+
+class TestTheRemainingBudgetInflate:
+    """The actual pass counts each part's inflate under what the earlier
+    parts left of the ceiling, not under the whole ceiling again. The
+    observable half is the refusal: a part reached with no budget left must
+    produce exactly the message a part reached with budget left produces, so
+    the bound moved without the contract moving. The work half — one byte
+    past the remaining budget instead of a whole part — is pinned directly
+    on the audit's counting in ``documents_impl``'s unit tests, because a
+    container cannot report how much of it was inflated."""
+
+    def test_a_part_with_no_budget_left_refuses_like_one_with_budget_left(self) -> None:
+        """Both containers declare the same total and both inflate one byte
+        past the ceiling: the first crosses it on the second of the cached
+        two 300 MiB parts, which still had 212 MiB of budget to inflate
+        under, the second on a part reached after a flat ceiling's worth had
+        been spent, leaving its cap at `0 + 1` bytes. The refusal is the same
+        message, byte for byte — a spent budget changes the work, not the
+        answer."""
+        metadata_declared = sum(len(body) for _, body in _META)
+        with_budget_left = _assemble(_meta_entries() + _bomb_entries())
+        with_none_left = _assemble(
+            [
+                _deflated_zeros(
+                    b"word/document.xml", _OXIDE_CEILING, declare=metadata_declared
+                ),
+                _Entry(b"word/header1.xml", b"x", method=8, declare=2_000),
+            ]
+        )
+        messages = []
+        for blob in (with_budget_left, with_none_left):
+            with pytest.raises(ValueError) as caught:
+                to_text(data=blob, format="docx", backend="oxide")
+            messages.append(str(caught.value))
+        assert "536870912-byte ceiling across all parts" in messages[0], messages[0]
+        assert (
+            f"declared sizes sum to only {metadata_declared + 2_000}" in messages[0]
+        ), messages[0]
+        assert messages[0] == messages[1], messages

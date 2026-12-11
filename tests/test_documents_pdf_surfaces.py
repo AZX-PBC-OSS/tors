@@ -26,6 +26,11 @@ from documents import (
     encrypted_pdf,
     generate_docx_pgsz,
     generate_pdf_big,
+    generate_pdf_blank,
+    generate_pdf_mixed,
+    generate_pdf_pages,
+    generate_pdf_scanned_pages,
+    generate_pdf_zero_pages,
     materialize_engine,
 )
 
@@ -281,6 +286,7 @@ class TestPdfFamilyBackendAndBudget:
             pdf_extract,
             pdf_page_count,
             pdf_classify,
+            pdf_page_labels,
             pdf_link_uris,
             pdf_page_markdown,
             pdf_page_text,
@@ -306,6 +312,7 @@ class TestPdfFamilyBackendAndBudget:
             pdf_extract,
             pdf_page_count,
             pdf_classify,
+            pdf_page_labels,
             pdf_link_uris,
             pdf_page_markdown,
             pdf_page_text,
@@ -349,6 +356,7 @@ class TestPdfFamilyBackendAndBudget:
             pdf_extract,
             pdf_page_count,
             pdf_classify,
+            pdf_page_labels,
             pdf_link_uris,
             pdf_page_markdown,
             pdf_page_text,
@@ -443,9 +451,9 @@ class TestBytesInputAndLinkWalk:
     """In-memory ``data=`` entry and ``pdf_link_uris``: ``data=`` lets
     callers holding uploads in memory avoid temp-file roundtrips with
     byte-identical output, typed answers, and error taxonomy; ``pdf_link_uris``
-    exposes raw annotation URIs that text rendering omits. The O(n) copy a
-    ``data=`` call performs runs inside the GIL detach alongside the rest of
-    the conversion pass."""
+    exposes raw annotation URIs that text rendering omits. Any engine-required
+    O(n) copy of a ``data=`` buffer runs inside the GIL detach alongside the
+    rest of the conversion pass; borrow-only lanes read the caller's bytes in place."""
 
     def test_data_conversions_are_byte_identical_to_path_conversions(self, tmp_path: Path) -> None:
         """The in-memory entry is not a second implementation: for a
@@ -502,6 +510,36 @@ class TestBytesInputAndLinkWalk:
         assert by_path.page_count == by_data.page_count
         assert by_path.page_kinds == by_data.page_kinds
         assert pdf_link_uris(path) == pdf_link_uris(data=data)
+
+    def test_pdf_page_images_answer_the_same_shared_views_on_both_lanes(
+        self, tmp_path: Path
+    ) -> None:
+        """``page_images``' decoded entries are binding-private ``Arc`` views,
+        so the ``path=`` and ``data=`` inputs must agree by value at every
+        level — page entry, image entry, decode result and pixels —
+        while remaining distinct Python objects. Pointer-comparing ``==``
+        would fail; storage sharing itself is deliberately not observable
+        through this value-semantics contract."""
+        from documents import generate_pdf_layout_gradient_images
+
+        blob = generate_pdf_layout_gradient_images(64, 3)
+        path = tmp_path / "images.pdf"
+        path.write_bytes(blob)
+        by_path = page_images(str(path), decode="pixels")
+        by_data = page_images(data=blob, decode="pixels")
+        assert by_path == by_data
+        assert repr(by_path) == repr(by_data)
+        (page_by_path,) = by_path
+        (page_by_data,) = by_data
+        assert page_by_path is not page_by_data
+        assert page_by_path.images == page_by_data.images
+        assert len(page_by_path.images) == 3
+        for left, right in zip(page_by_path.images, page_by_data.images, strict=True):
+            assert left is not right
+            assert left == right
+            assert left.data.kind == right.data.kind == "raw"
+            assert left.data == right.data
+            assert left.data.pixels == right.data.pixels
 
     def test_exactly_one_of_path_or_data(self, tmp_path: Path) -> None:
         """Both is a ValueError, neither a TypeError (the
@@ -912,6 +950,37 @@ class TestPdfSecurity:
 # --- pdf_page_labels ---------------------------------------------------------------
 
 
+def _utf16be_prefix(unit: str, count: int) -> str:
+    """A ``/P`` hex string of ``count`` copies of ``unit`` as UTF-16BE with
+    BOM: the extractor decodes it, so one char here is one label scalar (and
+    ``len(unit.encode())`` bytes of the rendered label)."""
+    return "<FEFF" + f"{ord(unit):04X}" * count + ">"
+
+
+# 2,048 pages of one 4,096-scalar ``é`` prefix are exactly 16 MiB of UTF-8;
+# one extra one-character page is one byte past that ceiling.
+_LABEL_CEILING_PAGES = 2048
+_LABEL_CEILING_PREFIX = "é" * 4096
+# A mismatched ``<<]`` flood: every open is a dictionary open (the ``]`` closes
+# no array), so 99 is the last depth a whole document can carry — the xref
+# trailer's own dict is the 100th open — and 100 is past the pre-scan's
+# ceiling.
+_LEGAL_DICT_FLOOD = b"<<]" * 99
+_OVER_DICT_FLOOD = b"<<]" * 100
+
+
+def _label_ceiling_document(pages: int, *, one_past: bool, flood: bytes) -> bytes:
+    """A ``/PageLabels`` document on the 16 MiB output boundary carrying
+    ``flood`` as unreferenced bytes the pre-scan still walks: the combined-
+    bound fixture. ``one_past`` adds the one-character page that crosses it."""
+    from documents import generate_pdf_page_labels_nums
+
+    nums = f"0 << /P {_utf16be_prefix('é', 4096)} >>"
+    if one_past:
+        nums += f" {_LABEL_CEILING_PAGES} << /P (b) >>"
+    return generate_pdf_page_labels_nums(pages, nums, extra_objects=(flood,))
+
+
 class TestPdfPageLabels:
     """``pdf_page_labels``: the page label a reader displays, per page —
     the ISO 32000 §12.4.2 numbering tree, ``None`` reserved for "the page
@@ -1011,3 +1080,234 @@ class TestPdfPageLabels:
         # under the bound: exact
         small = generate_pdf_page_labels_value(1, "<< /S /r /St 4000 >>")
         assert pdf_page_labels(data=small) == ["mmmm"]
+
+    def test_the_multibyte_prefix_bounds_out_at_4096_scalars(self) -> None:
+        """The prefix half of the bounded-label law, on an exact boundary:
+        4,096 scalars of "é" (8 KiB of UTF-8) is a declared label in full,
+        4,097 scalars answers None for every covered page rather than
+        re-emitting the prefix per page, and the prefix shares the bound
+        with the number render that follows it."""
+        from documents import generate_pdf_page_labels_value
+
+        full = _utf16be_prefix("é", 4096)
+        assert pdf_page_labels(data=generate_pdf_page_labels_value(2, f"<< /P {full} >>")) == [
+            "é" * 4096
+        ] * 2
+        over = _utf16be_prefix("é", 4097)
+        assert pdf_page_labels(data=generate_pdf_page_labels_value(2, f"<< /P {over} >>")) == [
+            None,
+            None,
+        ]
+        fitting = _utf16be_prefix("é", 4095)
+        assert pdf_page_labels(
+            data=generate_pdf_page_labels_value(1, f"<< /S /D /P {fitting} >>")
+        ) == ["é" * 4095 + "1"]
+        assert pdf_page_labels(
+            data=generate_pdf_page_labels_value(1, f"<< /S /D /P {full} >>")
+        ) == [None]
+
+    def test_the_total_label_output_ceiling_fails_closed(self) -> None:
+        """The document-wide ceiling, on an exact boundary: 2,048 pages of
+        one 4,096-scalar ``é`` prefix are exactly 16 MiB of UTF-8 and come
+        back whole; one more byte (a final one-char page) raises ValueError
+        instead of returning a partial list. The multibyte prefix prevents
+        scalar accounting from masquerading as the required byte ceiling."""
+        from documents import generate_pdf_page_labels_nums
+
+        prefix = "é" * 4096
+        encoded_prefix = _utf16be_prefix("é", 4096)
+        label_count = 2048
+        exact = generate_pdf_page_labels_nums(
+            label_count, f"0 << /P {encoded_prefix} >>"
+        )
+        labels = pdf_page_labels(data=exact)
+        assert len(labels) == label_count
+        assert len(labels) * len(prefix.encode()) == 16 * 1024 * 1024
+        assert all(label == prefix for label in labels)
+        over = generate_pdf_page_labels_nums(
+            label_count + 1,
+            f"0 << /P {encoded_prefix} >> {label_count} << /P (b) >>",
+        )
+        with pytest.raises(ValueError, match="16777216"):
+            pdf_page_labels(data=over)
+
+    def test_a_legal_nesting_flood_leaves_exactly_16_mib_of_labels_whole(
+        self, tmp_path: Path
+    ) -> None:
+        """The pre-scan's nesting bound and the label ceiling compose: the
+        deepest legal ``<<]`` flood leaves a document whose 16 MiB of labels is
+        served whole on both lanes, and ``pdf_classify`` answers the same page
+        count through the same pre-scan — neither bound misfires on the
+        other's input. The unflooded boundary is
+        ``test_the_total_label_output_ceiling_fails_closed``'s pin; this cell
+        proves the flood and the ``path=`` lane leave it unchanged."""
+        data = _label_ceiling_document(
+            _LABEL_CEILING_PAGES, one_past=False, flood=_LEGAL_DICT_FLOOD
+        )
+        path = tmp_path / "labels_exact.pdf"
+        path.write_bytes(data)
+        labels = pdf_page_labels(data=data)
+        assert pdf_page_labels(path=str(path)) == labels
+        assert len(labels) * len(_LABEL_CEILING_PREFIX.encode()) == 16 * 1024 * 1024
+        assert all(label == _LABEL_CEILING_PREFIX for label in labels)
+        assert pdf_classify(data=data).page_count == _LABEL_CEILING_PAGES
+        assert pdf_classify(path=str(path)).page_count == _LABEL_CEILING_PAGES
+
+    def test_one_byte_past_the_label_ceiling_refuses_identically_on_both_lanes(
+        self, tmp_path: Path
+    ) -> None:
+        """One page-character past 16 MiB fails closed with the ceiling named,
+        identically by ``path=`` and ``data=``; classification has no label
+        tree to render and still answers the same document. The unflooded
+        refusal is ``test_the_total_label_output_ceiling_fails_closed``'s pin;
+        this cell proves the legal flood cannot mask it on either lane."""
+        data = _label_ceiling_document(
+            _LABEL_CEILING_PAGES + 1, one_past=True, flood=_LEGAL_DICT_FLOOD
+        )
+        path = tmp_path / "labels_over.pdf"
+        path.write_bytes(data)
+        with pytest.raises(ValueError, match="16777216") as from_data:
+            pdf_page_labels(data=data)
+        with pytest.raises(ValueError, match="16777216") as from_path:
+            pdf_page_labels(path=str(path))
+        assert str(from_data.value) == str(from_path.value)
+        assert pdf_classify(data=data).page_count == _LABEL_CEILING_PAGES + 1
+
+    def test_a_flood_past_the_nesting_ceiling_refuses_before_the_label_ceiling(
+        self, tmp_path: Path
+    ) -> None:
+        """A flood one level past the pre-scan's ceiling refuses with the
+        nesting error on both entry points and both lanes, so the label
+        ceiling is never reached and the pre-scan never lets the over-cap
+        tree through to be reported as the wrong failure."""
+        data = _label_ceiling_document(
+            _LABEL_CEILING_PAGES + 1, one_past=True, flood=_OVER_DICT_FLOOD
+        )
+        path = tmp_path / "labels_nested.pdf"
+        path.write_bytes(data)
+        with pytest.raises(ValueError, match="nests arrays/dictionaries") as from_data:
+            pdf_page_labels(data=data)
+        with pytest.raises(ValueError, match="nests arrays/dictionaries") as from_path:
+            pdf_page_labels(path=str(path))
+        assert str(from_data.value) == str(from_path.value)
+        with pytest.raises(ValueError, match="nests arrays/dictionaries"):
+            pdf_classify(data=data)
+        with pytest.raises(ValueError, match="nests arrays/dictionaries"):
+            pdf_classify(path=str(path))
+
+    def test_shared_prefix_references_fail_closed_before_extraction(self) -> None:
+        """One indirect ``/P`` dictionary referenced from many sorted
+        ``/Nums`` keys is decoded into a fresh owned prefix per reference,
+        so the per-label and total-output bounds alone cannot stop a
+        one-page file retaining copies. The extraction ceiling raises
+        ValueError naming the ceiling instead of masking to ``None``; one
+        reference fewer stays at or under it, and the oversized prefix then
+        bounds out per page."""
+        from documents import generate_pdf_page_labels_shared_prefix
+
+        prefix_chars = 32 * 1024
+        ceiling = 16 * 1024 * 1024
+        cases = (
+            (_utf16be_prefix("a", prefix_chars), 3 * prefix_chars),
+            (
+                # Half PDFDocEncoding 0x80 (U+2022, three UTF-8 bytes),
+                # half ASCII: 32 KiB raw charges as exactly 64 KiB decoded.
+                "<" + "80" * (prefix_chars // 2) + "61" * (prefix_chars // 2) + ">",
+                2 * prefix_chars,
+            ),
+        )
+        for prefix, decoded_per_prefix in cases:
+            references = ceiling // decoded_per_prefix + 1
+            with pytest.raises(ValueError, match="16777216"):
+                pdf_page_labels(
+                    data=generate_pdf_page_labels_shared_prefix(1, prefix, references)
+                )
+            # The PDFDocEncoding control is exactly at the ceiling.
+            assert pdf_page_labels(
+                data=generate_pdf_page_labels_shared_prefix(1, prefix, references - 1)
+            ) == [None]
+
+    def test_a_duplicate_start_page_resolves_to_the_last_range(self) -> None:
+        """Two ranges sharing a start page resolve to the last in traversal
+        order, and the range after them takes over at its own start page."""
+        from documents import generate_pdf_page_labels_nums
+
+        data = generate_pdf_page_labels_nums(
+            3, "0 << /S /D /P (first) >> 0 << /S /D /P (second) >> 2 << /P (tail) >>"
+        )
+        assert pdf_page_labels(data=data) == ["second1", "second2", "tail"]
+
+    def test_many_pages_and_ranges_complete_cleanly(self) -> None:
+        """One range per page over a 2,048-page document — the shape that
+        turned the covering lookup into a per-page reverse scan — answers
+        every page from its own range."""
+        from documents import generate_pdf_page_labels_nums
+
+        count = 2048
+        nums = " ".join(f"{page} << /S /D /St {page + 1} /P (p{page}-) >>" for page in range(count))
+        labels = pdf_page_labels(data=generate_pdf_page_labels_nums(count, nums))
+        assert labels == [f"p{page}-{page + 1}" for page in range(count)]
+
+
+class TestPdfClassificationRepr:
+    """``PdfClassification.__repr__`` is a bounded shape preview: byte-
+    identical on small documents, capped with exact remainder counts on large
+    ones, and built from the native preview rather than the full-list
+    getters (a 50k-page document must not materialize two lists to print
+    itself)."""
+
+    def test_small_classifications_repr_byte_identically(self) -> None:
+        """The pre-existing spellings survive exactly: the Python ``PageKind``
+        member repr, the empty OCR list, and the zero-page shape."""
+        assert repr(pdf_classify(data=generate_pdf_mixed())) == (
+            "PdfClassification(page_count=2, page_kinds=[<PageKind.TEXT: 'text'>, "
+            "<PageKind.SCANNED: 'scanned'>], pages_needing_ocr=[1])"
+        )
+        assert repr(pdf_classify(data=generate_pdf_blank())) == (
+            "PdfClassification(page_count=1, page_kinds=[<PageKind.EMPTY: 'empty'>], "
+            "pages_needing_ocr=[])"
+        )
+        assert repr(pdf_classify(data=generate_pdf_zero_pages())) == (
+            "PdfClassification(page_count=0, page_kinds=[], pages_needing_ocr=[])"
+        )
+
+    def test_large_classifications_cap_both_lists_with_exact_remainders(self) -> None:
+        """Past three entries each list closes with ``… N more`` where N is
+        exactly the entries not shown."""
+        empty_pages = pdf_classify(data=generate_pdf_pages(6))
+        assert len(empty_pages.page_kinds) == 6
+        assert repr(empty_pages) == (
+            "PdfClassification(page_count=6, page_kinds=[<PageKind.EMPTY: 'empty'>, "
+            "<PageKind.EMPTY: 'empty'>, <PageKind.EMPTY: 'empty'>, … 3 more], "
+            "pages_needing_ocr=[])"
+        )
+
+        scanned = pdf_classify(data=generate_pdf_scanned_pages(5))
+        assert scanned.pages_needing_ocr == [0, 1, 2, 3, 4]
+        assert repr(scanned) == (
+            "PdfClassification(page_count=5, page_kinds=[<PageKind.SCANNED: 'scanned'>, "
+            "<PageKind.SCANNED: 'scanned'>, <PageKind.SCANNED: 'scanned'>, … 2 more], "
+            "pages_needing_ocr=[0, 1, 2, … 2 more])"
+        )
+
+    def test_repr_reads_the_bounded_preview_not_the_full_list_getters(self) -> None:
+        """Any full-list access during ``repr`` fails the test: the wrapper
+        stands in for the native classification and refuses ``page_kinds``,
+        ``pages_needing_ocr``, and ``pages``, so a repr that materialized any
+        of them is caught even though the lists are small enough to succeed."""
+        from tors_documents import PdfClassification
+
+        class _FullListGuard:
+            """Forwards everything but the three full-list getters."""
+
+            def __init__(self, inner: object) -> None:
+                self._inner = inner
+
+            def __getattr__(self, name: str) -> object:
+                if name in ("page_kinds", "pages_needing_ocr", "pages"):
+                    raise AssertionError(f"repr read the full {name} list")
+                return getattr(self._inner, name)
+
+        real = pdf_classify(data=generate_pdf_scanned_pages(5))
+        guarded = PdfClassification(_FullListGuard(real._inner))
+        assert repr(guarded) == repr(real)

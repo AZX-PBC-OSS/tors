@@ -951,8 +951,8 @@ def html_extract(
     a positive codepoint budget for the title; ``max_bytes`` binds before
     the read or copy, and under ``None`` the conversion lane's 32 MiB
     default ceiling applies on both lanes (a ``path=`` read refuses
-    pre-read; an over-ceiling ``data=`` call refuses before the scan, after
-    its copy). Runs GIL-free."""
+    pre-read; an over-ceiling ``data=`` call refuses before the scan,
+    without copying the caller's bytes). Runs GIL-free."""
 
 def html_title(
     path: str | os.PathLike[str] | None = None,
@@ -1062,9 +1062,16 @@ def pdf_page_labels(
     prefix yields that same string for every page it covers (constant
     labels); the render arithmetic is u64 (a legal ``/St 4294967294``
     never panics or wraps; an over-u32 ``/St`` carries the engine's own
-    parse-time truncation). Rotation/crop irrelevant; a corrupt tree is
-    presented as "no labels" (every page ``None`` — the documented
-    masking). ``backend=`` is ``"auto"``/``"oxide"`` (the pdf_oxide
+    parse-time truncation). A label past the 4 KiB bound — a long render or
+    a long ``/P`` prefix, measured in Unicode scalars — bounds out to
+    ``None`` for the pages it covers, never truncated; a document whose
+    labels would pass 16 MiB of total output raises ``ValueError`` rather
+    than returning a partial list, and a conservative upper bound on its
+    ``/Nums`` references' decoded ``/P`` prefixes is charged against a 16 MiB
+    extraction ceiling ahead of rendering (repeated references to one shared
+    dictionary are charged once per reference). Rotation/crop irrelevant; a
+    corrupt tree is presented as "no labels" (every page ``None`` — the
+    documented masking). ``backend=`` is ``"auto"``/``"oxide"`` (the pdf_oxide
     lane; ``"anydoc"`` is a capability refusal: a surface its reader
     never renders; its PDF surface is the ``to_markdown``/``to_text``
     conversion pair); ``password=`` unlocks an encrypted PDF (the door
@@ -2142,9 +2149,13 @@ def document_structure(
     raw, metadata-only attachments, ``unreadable_parts``). Entries carry
     container anchors, never boxes. Every refused format (pdf,
     doc/xls/ppt, pptx, rtf/odt/ods/odp/epub/csv) refuses on EVERY backend
-    with a format-level ValueError fired before any read (pdf's answer is
-    already page_layout/page_tables; "no structure surface", never
-    "unreadable"); the served office rows refuse ``"anydoc"`` as a
+    with a format-level ValueError fired before the authoritative
+    whole-document read (pdf's answer is already page_layout/page_tables;
+    a ZIP whose outer directory lies past the prefix resolves that bounded
+    tail directory first, so its refusal precedes the read too, and one that
+    does not resolve there defers the refusal to the full read; "no structure surface", never
+    "unreadable");
+    the served office rows refuse ``"anydoc"`` as a
     capability; html's and msg's forced backends are conversion's own
     UnsupportedBackend pair; an OLE container under the Excel kind
     refuses with the legacy-xls-or-encrypted-xlsx union message.

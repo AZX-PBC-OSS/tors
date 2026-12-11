@@ -11,7 +11,9 @@ async parity, and GIL-release responsiveness.
 from __future__ import annotations
 
 import asyncio
+import gc
 import io
+import os
 from datetime import datetime, time
 from pathlib import Path
 
@@ -23,13 +25,20 @@ from documents import (
     STRUCTURE_H1,
     STRUCTURE_H2,
     STRUCTURE_LINK_URL,
+    MsgBuilder,
     _xlsx_package,
     _xlsx_temporal_package,
     generate_docx_blocks,
+    generate_docx_cells,
+    generate_docx_merge_grid,
+    generate_docx_shared_leaves,
     generate_docx_structure,
     generate_html_fragment,
+    generate_html_grid_cells,
     generate_html_nodes,
+    generate_html_shared_leaves,
     generate_html_structure,
+    generate_msg_structure,
     generate_xlsx_cells,
     generate_xlsx_chart,
     generate_xlsx_damaged,
@@ -56,6 +65,8 @@ except ModuleNotFoundError as exc:
     raise
 else:
     from tors_documents import (
+        DocumentStructure,
+        DocxCell,
         DocxStructure,
         HtmlStructure,
         XlsxStructure,
@@ -181,6 +192,32 @@ class TestDocumentStructure:
         assert (docx.footnotes, docx.endnotes, docx.comments) == (1, 0, 0)
         assert len(docx.unreadable_parts) == 1
         assert "header1.xml" in docx.unreadable_parts[0]
+        assert docx.entries_truncated is False
+
+    def test_docx_merge_grid_geometry_is_pinned(self) -> None:
+        """The merge-geometry walk over one adversarial table, through the
+        real ``document_structure`` entry point: the gridSpan accumulation
+        puts the second cell at col 2, a hostile ``w:gridSpan="2000"``
+        rides clamped at 1000 (the raw layer's own ceiling), ADJACENT
+        restarts span independently (only the one with a same-column
+        Continue below walks a span), the continuation-only row leaves the
+        second restart at span 1 (its column is missing below), and an
+        orphan continue plus an unmerged cell each stay span 1. The grid
+        metadata stays complete (4×4) with ``entries_truncated`` false."""
+        docx = document_structure(data=generate_docx_merge_grid()).payload
+        grid = docx.blocks[0].table
+        assert (grid.rows, grid.cols) == (4, 4)
+        assert [
+            (cell.row, cell.col, cell.row_span, cell.col_span) for cell in grid.cells
+        ] == [
+            (0, 0, 1, 2),
+            (0, 2, 1, 1000),
+            (1, 0, 2, 1),
+            (1, 1, 1, 1),
+            (2, 0, 1, 1),
+            (3, 0, 1, 1),
+            (3, 1, 1, 1),
+        ]
         assert docx.entries_truncated is False
 
     def test_docx_markdown_parity_is_the_outline_subset(self, tmp_path: Path) -> None:
@@ -609,6 +646,238 @@ class TestDocumentStructure:
         assert len(xlsx_repr) < 4_000
         assert len(repr(sheet.hyperlinks[0])) < 1_000
         assert len(repr(sheet.comments[0])) < 1_000
+
+    def test_docx_and_html_reprs_cap_list_fields(self) -> None:
+        """Every list a payload can grow prints a capped preview (three
+        entries + the exact ``… N more`` remainder): a docx's blocks, its
+        table cells, a block's links and images, the html tree's nodes, a
+        table's grid cells, and a node's inline annotations."""
+        blocks = document_structure(data=generate_docx_blocks(5)).payload
+        assert len(blocks.blocks) == 5
+        assert repr(blocks).count("DocxBlock(") == 3, repr(blocks)
+        assert ", … 2 more]" in repr(blocks)
+
+        cells = document_structure(data=generate_docx_cells(5)).payload.blocks[0].table
+        assert len(cells.cells) == 5
+        assert repr(cells).count("DocxCell(") == 3, repr(cells)
+        assert ", … 2 more]" in repr(cells)
+
+        shared_docx = document_structure(data=generate_docx_shared_leaves(5, "leaf")).payload
+        linked = next(block for block in shared_docx.blocks if block.links)
+        assert len(linked.links) == 5
+        assert repr(linked).count("DocxLink(") == 3, repr(linked)
+        assert ", … 2 more]" in repr(linked)
+        imaged = next(block for block in shared_docx.blocks if block.images)
+        assert repr(imaged).count("DocxImage(") == 3, repr(imaged)
+
+        nodes = document_structure(data=generate_html_nodes(5)).payload
+        assert len(nodes.nodes) == 5
+        assert repr(nodes).count("HtmlNode(") == 3, repr(nodes)
+        assert ", … 2 more]" in repr(nodes)
+
+        gridded = document_structure(data=generate_html_grid_cells(5)).payload
+        table_node = next(node for node in gridded.nodes if node.grid is not None)
+        assert len(table_node.grid.cells) == 5
+        assert repr(table_node.grid).count("HtmlGridCell(") == 3, repr(table_node.grid)
+        assert ", … 2 more]" in repr(table_node.grid)
+
+        shared_html = document_structure(data=generate_html_shared_leaves(5, "leaf")).payload
+        annotated = next(node for node in shared_html.nodes if node.annotations)
+        assert len(annotated.annotations) == 5
+        assert repr(annotated).count("HtmlAnnotation(") == 3, repr(annotated)
+        assert ", … 2 more]" in repr(annotated)
+
+    def test_docx_and_html_text_previews_stop_on_codepoints_and_count_utf8_bytes(
+        self,
+    ) -> None:
+        """File-controlled payload text is previewed at 120 CODEPOINTS — never
+        split mid-character — with the exact count of the UTF-8 bytes left
+        out, at every level (a docx cell and block, an html node, a grid
+        cell)."""
+        text = "é" * 100 + "漢" * 40  # 140 codepoints, 320 UTF-8 bytes
+        marker = '"' + text[:120] + '" + 60 more bytes'  # 120 codepoints, 260 bytes
+
+        docx = document_structure(data=generate_docx_shared_leaves(1, text)).payload
+        cell = docx.blocks[0].table.cells[0]
+        assert cell.text == text
+        assert repr(cell).startswith(f"DocxCell(row=0, col=0, text={marker},"), repr(cell)
+        paragraph_block = next(block for block in docx.blocks if block.text)
+        assert paragraph_block.text == text
+        assert f"text={marker}" in repr(paragraph_block), repr(paragraph_block)
+
+        html = document_structure(data=generate_html_shared_leaves(1, text)).payload
+        paragraph = next(node for node in html.nodes if node.text is not None)
+        assert paragraph.text == text
+        assert f"text={marker}" in repr(paragraph), repr(paragraph)
+        grid_cell = next(node for node in html.nodes if node.grid is not None).grid.cells[0]
+        assert grid_cell.content == text
+        assert f"content={marker}" in repr(grid_cell), repr(grid_cell)
+        assert "\ufffd" not in repr(docx) and "\ufffd" not in repr(html)
+
+    def test_small_docx_and_html_reprs_are_byte_identical_to_the_leaf_shapes(self) -> None:
+        """Under the caps nothing changes: each DOCX/HTML leaf keeps its exact
+        Python shape (the table/image containers' composition is pinned in the
+        page-extract suite that owns those classes)."""
+        docx = document_structure(data=generate_docx_structure()).payload
+        table_block = next(block for block in docx.blocks if block.table is not None)
+        assert repr(table_block.table.cells[0]) == (
+            'DocxCell(row=0, col=0, text="Unit", row_span=1, col_span=2)'
+        )
+        linked = next(block for block in docx.blocks if block.links)
+        assert repr(linked.links[0]) == (
+            'DocxLink(text="the external link", href="https://handbook.example.com/structure", '
+            "anchor=None)"
+        )
+        imaged = next(block for block in docx.blocks if block.images)
+        assert repr(imaged.images[0]) == (
+            'DocxImage(relationship_id="rId9", file_ext="png", description="units chart", '
+            "width_pt=150.0, height_pt=100.0, inline=true, decorative=false)"
+        )
+        assert repr(docx.blocks[0]) == (
+            'DocxBlock(index=0, section=0, kind="heading", text="Annual Engineering Report", '
+            "level=1, outline_level=0, table=None, links=[], images=[])"
+        )
+
+        html = document_structure(data=generate_html_structure()).payload
+        heading = next(node for node in html.nodes if node.kind == "heading")
+        assert repr(heading) == (
+            f'HtmlNode(id="{heading.id}", kind="heading", text="Structure Report", level=1, '
+            f"parent={heading.parent}, attributes={{\"id\": \"top\"}}, annotations=[])"
+        )
+
+    def test_small_docx_container_reprs_are_byte_identical(self) -> None:
+        """A small DOCX table and its owning structure compose the unchanged
+        leaf reprs without engaging the list cap."""
+        docx = document_structure(data=generate_docx_cells(2)).payload
+        table = docx.blocks[0].table
+        assert len(docx.blocks) == 1 and len(table.cells) == 2
+
+        assert repr(table) == f"DocxTable(rows=2, cols=1, cells={table.cells!r}, caption=None)"
+        assert repr(docx) == (
+            f"DocxStructure(blocks={docx.blocks!r}, sections=1, footnotes=0, "
+            "endnotes=0, comments=0, entries_truncated=false)"
+        )
+
+    def test_small_html_container_and_annotation_reprs_are_byte_identical(self) -> None:
+        """A small HTML grid, its owning structure, and an inline annotation
+        keep their exact pre-cap shapes."""
+        html = document_structure(data=generate_html_grid_cells(2)).payload
+        grid = next(node for node in html.nodes if node.grid is not None).grid
+        assert len(html.nodes) <= 3 and len(grid.cells) == 2
+        assert repr(grid.cells[0]) == (
+            'HtmlGridCell(row=0, col=0, row_span=1, col_span=1, is_header=true, content="x")'
+        )
+        assert repr(grid) == f"HtmlGrid(rows=2, cols=1, cells={grid.cells!r})"
+        assert repr(html) == f"HtmlStructure(nodes={html.nodes!r}, entries_truncated=false)"
+
+        annotated = document_structure(data=generate_html_shared_leaves(1, "leaf")).payload
+        annotation = next(node for node in annotated.nodes if node.annotations).annotations[0]
+        assert repr(annotation) == (
+            f'HtmlAnnotation(kind="link", start={annotation.start}, end={annotation.end}, '
+            'url="https://example.com/0", title=None)'
+        )
+
+    def test_msg_repr_bounds_long_fields_and_preserves_small_shapes(self) -> None:
+        """Long MSG string fields (subject, person name/address/address_type,
+        attachment filename/mime_type/content_id) preview at 120 codepoints
+        with exact remainder byte counts, while short fields stay unchanged."""
+        long_subject = "S" * 160
+        long_name = "N" * 150
+        long_address = "a" * 145 + "@example.com"
+        long_addr_type = "T" * 140
+        long_filename = "F" * 155 + ".txt"
+        long_mime = "text/" + "m" * 140
+        long_cid = "C" * 135
+
+        to = MsgBuilder.object()
+        to.integer(0x0C15, 1)
+        to.string(0x3001, long_name)
+        to.string(0x3003, long_address)
+        to.string(0x3002, long_addr_type)
+
+        attached = MsgBuilder.object()
+        attached.integer(0x3705, 1)
+        attached.string(0x3707, long_filename)
+        attached.string(0x370E, long_mime)
+        attached.string(0x3712, long_cid)
+        attached.binary(0x3701, b"payload")
+
+        raw = (
+            MsgBuilder()
+            .declared_counts(1, 1)
+            .string(0x0037, long_subject)
+            .string(0x0042, long_name)
+            .string(0x0C1F, long_address)
+            .string(0x0C1E, long_addr_type)
+            .recipient(0, to)
+            .attachment(0, attached)
+            .build()
+        )
+        msg = document_structure(data=raw).payload
+        assert msg.subject == long_subject
+        assert msg.to[0].name == long_name
+        assert msg.to[0].address == long_address
+        assert msg.to[0].address_type == long_addr_type
+        assert msg.attachments[0].filename == long_filename
+        assert msg.attachments[0].mime_type == long_mime
+        assert msg.attachments[0].content_id == long_cid
+
+        msg_repr = repr(msg)
+        person_repr = repr(msg.to[0])
+        attachment_repr = repr(msg.attachments[0])
+        assert len(msg_repr) < 2_500, len(msg_repr)
+        assert len(person_repr) < 600, len(person_repr)
+        assert len(attachment_repr) < 600, len(attachment_repr)
+        assert "+ 40 more bytes" in msg_repr, msg_repr
+        assert "+ 30 more bytes" in person_repr, person_repr
+        assert "+ 37 more bytes" in person_repr, person_repr
+        assert "+ 20 more bytes" in person_repr, person_repr
+        assert "+ 39 more bytes" in attachment_repr, attachment_repr
+        assert "+ 25 more bytes" in attachment_repr, attachment_repr
+        assert "+ 15 more bytes" in attachment_repr, attachment_repr
+
+        # Normal small MSG stays byte-identical (no truncation markers).
+        small = document_structure(data=generate_msg_structure()).payload
+        assert "more bytes" not in repr(small)
+        assert repr(small.to[0]) == (
+            'MsgPerson(name="Bob", address="bob@example.com", address_type="SMTP")'
+        )
+        assert repr(small.attachments[0]) == (
+            'MsgAttachment(index=0, filename="quarterly.txt", mime_type="text/plain", '
+            'content_id="part-1", size_bytes=16, method="by_value", is_inline=true)'
+        )
+
+        # Non-empty unreadable_parts renders cleanly via the bounded list preview.
+        stripped = MsgBuilder.object()
+        stripped.integer(0x3705, 1)
+        stripped.string(0x3707, "stripped.txt")
+        with_loss = (
+            MsgBuilder()
+            .declared_counts(0, 1)
+            .string(0x0037, "Loss")
+            .attachment(0, stripped)
+            .build()
+        )
+        loss_msg = document_structure(data=with_loss).payload
+        assert loss_msg.unreadable_parts == ["attachment 0 payload stream is missing"]
+        assert (
+            'unreadable_parts=["attachment 0 payload stream is missing"]' in repr(loss_msg)
+        ), repr(loss_msg)
+
+        many_losses_builder = MsgBuilder().declared_counts(0, 5).string(0x0037, "Many")
+        for idx in range(5):
+            entry = MsgBuilder.object()
+            entry.integer(0x3705, 1)
+            entry.string(0x3707, f"stripped-{idx}.txt")
+            many_losses_builder.attachment(idx, entry)
+        many_losses = document_structure(data=many_losses_builder.build()).payload
+        assert len(many_losses.unreadable_parts) == 5
+        assert (
+            'unreadable_parts=["attachment 0 payload stream is missing", '
+            '"attachment 1 payload stream is missing", '
+            '"attachment 2 payload stream is missing", … 2 more]'
+            in repr(many_losses)
+        ), repr(many_losses)
 
     def test_xlsx_multi_sheet_budget_exhaustion_omits_sheets_whole(self) -> None:
         """When worksheet headers exhaust the 64 MiB cumulative text budget,
@@ -1496,6 +1765,177 @@ class TestDocumentStructure:
                 asyncio.run(aio_module.document_structure(str(path), format="pdf"))
 
 
+class TestStructureValueSemantics:
+    """The payload classes' value semantics: ``==`` is structural over the
+    complete projected payload (never pointer identity), and every getter
+    materializes a fresh native object per access without disturbing the
+    report's own state."""
+
+    def test_two_independent_parses_are_value_equal_and_distinct_objects(self) -> None:
+        """Two parses of the same bytes answer structurally equal reports,
+        payloads and nested leaves — and are distinct objects, so equality
+        is the payload's value, not a shared handle (a pointer-identity
+        shortcut would still pass here, which is why the inequality half
+        below is pinned too)."""
+        first = document_structure(data=generate_docx_structure())
+        second = document_structure(data=generate_docx_structure())
+        assert first == second
+        assert first is not second
+        assert first.payload == second.payload
+        assert first.payload is not second.payload
+        assert first.payload.blocks == second.payload.blocks
+        assert first.payload.blocks[0] == second.payload.blocks[0]
+        assert first.payload.section_breaks == second.payload.section_breaks
+
+        xlsx_first = document_structure(data=generate_xlsx_structure()).payload
+        xlsx_second = document_structure(data=generate_xlsx_structure()).payload
+        assert xlsx_first == xlsx_second
+        assert xlsx_first.sheets[0] == xlsx_second.sheets[0]
+        assert xlsx_first.sheets[0].cells[0] == xlsx_second.sheets[0].cells[0]
+        assert xlsx_first.defined_names == xlsx_second.defined_names
+
+        html_first = document_structure(data=generate_html_structure()).payload
+        html_second = document_structure(data=generate_html_structure()).payload
+        assert html_first == html_second
+        assert html_first.nodes == html_second.nodes
+        assert html_first.nodes[0] == html_second.nodes[0]
+
+    def test_distinct_payload_leaves_compare_unequal(self) -> None:
+        """Value equality must also say NO: different payload families, and
+        sibling leaves that differ in a projected field, compare unequal
+        (an `==` that always answered True would pass the equality pin
+        above)."""
+        docx = document_structure(data=generate_docx_structure()).payload
+        xlsx = document_structure(data=generate_xlsx_structure()).payload
+        html = document_structure(data=generate_html_structure()).payload
+        assert docx != xlsx
+        assert xlsx != html
+        assert docx != html
+
+        assert docx.blocks[0] != docx.blocks[1]
+        assert xlsx.sheets[0].cells[0] != xlsx.sheets[0].cells[1]
+        assert html.nodes[0] != html.nodes[1]
+        table = next(block for block in docx.blocks if block.table is not None)
+        assert table.table.cells[0] != table.table.cells[1]
+        linked = next(block for block in docx.blocks if block.links)
+        assert linked.links[0] != docx.blocks[0]
+
+    def test_repeated_reads_answer_equal_fresh_objects(self) -> None:
+        """Every getter is a pure function of the payload: reading it twice
+        answers structurally equal values, in a fresh native object each
+        time (the caller owns the list it gets, and the payload's own state
+        is not consumed by the read)."""
+        docx = document_structure(data=generate_docx_structure()).payload
+        assert docx.blocks == docx.blocks
+        assert docx.blocks is not docx.blocks
+        assert docx.section_breaks == docx.section_breaks
+        assert docx.unreadable_parts == docx.unreadable_parts
+        table_block = next(block for block in docx.blocks if block.table is not None)
+        assert table_block.table.cells == table_block.table.cells
+        assert table_block.table.col_widths_twips == table_block.table.col_widths_twips
+        linked_block = next(block for block in docx.blocks if block.links)
+        assert linked_block.links == linked_block.links
+        assert linked_block.links is not linked_block.links
+        imaged_block = next(block for block in docx.blocks if block.images)
+        assert imaged_block.images == imaged_block.images
+        assert imaged_block.images[0].relationship_id == imaged_block.images[0].relationship_id
+
+        xlsx = document_structure(data=generate_xlsx_structure()).payload
+        assert xlsx.sheets == xlsx.sheets
+        assert xlsx.sheets is not xlsx.sheets
+        assert xlsx.chartsheets == xlsx.chartsheets
+        assert xlsx.defined_names == xlsx.defined_names
+        sheet = xlsx.sheets[0]
+        assert sheet.cells == sheet.cells
+        assert sheet.cells is not sheet.cells
+        assert sheet.merged_cells == sheet.merged_cells
+        assert sheet.hyperlinks == sheet.hyperlinks
+        assert sheet.comments == sheet.comments
+        assert sheet.cells[0].value == sheet.cells[0].value
+
+        html = document_structure(data=generate_html_structure()).payload
+        assert html.nodes == html.nodes
+        assert html.nodes is not html.nodes
+        node = html.nodes[0]
+        assert node.children == node.children
+        assert node.annotations == node.annotations
+        table_node = next(node for node in html.nodes if node.grid is not None)
+        assert table_node.grid == table_node.grid
+        assert table_node.grid.cells == table_node.grid.cells
+        assert table_node.grid.cells is not table_node.grid.cells
+        assert table_node.grid.cells[0] == table_node.grid.cells[0]
+        annotated_node = next(node for node in html.nodes if node.annotations)
+        assert annotated_node.annotations == annotated_node.annotations
+        assert annotated_node.annotations is not annotated_node.annotations
+        assert annotated_node.annotations[0].url == annotated_node.annotations[0].url
+
+
+class TestStructureAcrossSourceLanes:
+    """The ``path=`` and ``data=`` lanes run every structure slice at once:
+    the probing read's single open, source routing and borrowing where
+    supported, the binding-private ``Arc`` views, and the bounded repr must
+    answer the same report whichever lane supplied the bytes."""
+
+    _FIXTURES = {
+        "docx": ("blocks", generate_docx_structure),
+        "xlsx": ("sheets", generate_xlsx_structure),
+        "html": ("nodes", generate_html_structure),
+    }
+
+    @pytest.mark.parametrize("kind", sorted(_FIXTURES))
+    def test_both_lanes_report_the_same_shared_payload(
+        self, kind: str, tmp_path: Path
+    ) -> None:
+        """One file, two spellings: the report, its payload, its entry list
+        and its bounded repr are value-equal across the lanes, while the
+        payloads remain distinct objects. Pointer-comparing ``Arc`` equality
+        would fail; the resource-bound suite separately proves each source
+        lane's allocation behaviour."""
+        field, generate = self._FIXTURES[kind]
+        raw = generate()
+        path = tmp_path / f"sample.{kind}"
+        path.write_bytes(raw)
+        by_path = document_structure(str(path))
+        by_data = document_structure(data=raw)
+        assert by_path == by_data
+        assert by_path.payload == by_data.payload
+        assert by_path.payload is not by_data.payload
+        assert getattr(by_path.payload, field) == getattr(by_data.payload, field)
+        assert repr(by_path) == repr(by_data)
+        assert repr(by_path.payload) == repr(by_data.payload)
+
+    def test_a_retained_leaf_outlives_its_parent_identically_on_both_lanes(
+        self, tmp_path: Path
+    ) -> None:
+        """A leaf kept from each lane's report is value-equal and quotes the
+        same bounded repr once both parents are dropped: the shared view
+        holds storage the caller owns, never a pointer into a parent the
+        report releases, and the repr stays the codepoint preview."""
+        text = "é" * 100 + "漢" * 40  # 140 codepoints, 320 UTF-8 bytes
+        raw = generate_docx_shared_leaves(1, text)
+        path = tmp_path / "shared.docx"
+        path.write_bytes(raw)
+
+        def retain(report: DocumentStructure) -> tuple[DocxCell, str]:
+            cell = report.payload.blocks[0].table.cells[0]
+            return cell, repr(cell)
+
+        from_path = retain(document_structure(path=str(path)))
+        from_data = retain(document_structure(data=raw))
+        gc.collect()
+        # Both parents are gone and collected: the retained leaves still answer
+        # and still quote the same bounded preview they quoted alongside them.
+        assert repr(from_path[0]) == from_path[1]
+        assert repr(from_data[0]) == from_data[1]
+        assert from_path[0] == from_data[0]
+        assert from_path[1] == from_data[1]
+        assert from_path[0].text == text
+        assert from_path[1].startswith(
+            'DocxCell(row=0, col=0, text="' + text[:120] + '" + 60 more bytes,'
+        )
+        assert "\ufffd" not in from_path[1]
+
+
 class TestDocumentStructureSpinePins:
     """Additional structure edge-case regressions: path= with explicit
     format="html", unreadable_sheets/unreadable_parts and salvaged
@@ -1628,3 +2068,210 @@ class TestDocumentStructureSpinePins:
             node.kind == "heading" and node.text == "Outside heading"
             for node in nodes
         )
+
+
+class TestStructureReadSpine:
+    """The capability probe's opened handle and 64 KiB sniff prefix feed the
+    authoritative read exactly once: path=/data= parity across the sniff
+    seam, the exact budget boundaries the probe's prefix introduces, the
+    zero-budget sequenced refusal, the pinned non-regular outcomes, the
+    refusal precedence the probe keeps, and fd hygiene on every exit."""
+
+    _SNIFF_PREFIX = 64 * 1024
+    _SEAM_MARKER = b"SEAMMARK_STARTS_HERE"
+
+    def _seam_html(self) -> bytes:
+        """An HTML document whose marker paragraph straddles the 64 KiB sniff
+        seam, so a read that restarts at the probe's prefix (duplicating or
+        truncating it) cannot hide."""
+        head = b"<!doctype html><html><body>"
+        filler = b"<p>lorem ipsum dolor sit amet</p>\n"
+        # Pad so the marker (after its "<p>") starts just before the sniff
+        # seam and runs past it.
+        data = head + filler * ((self._SNIFF_PREFIX - 6 - len(head)) // len(filler))
+        data += b"x" * (self._SNIFF_PREFIX - 6 - len(data))
+        data += b"<p>" + self._SEAM_MARKER + b"</p>"
+        data += filler * 50 + b"</body></html>"
+        start = data.index(self._SEAM_MARKER)
+        assert start < self._SNIFF_PREFIX < start + len(self._SEAM_MARKER)
+        return data
+
+    @pytest.mark.parametrize(
+        "lead",
+        [b"\x0b\x0b\t ", "\u3000\u2028\u00a0".encode()],
+        ids=["ascii-vertical-tab", "non-ascii-whitespace"],
+    )
+    def test_leading_utf8_whitespace_resolves_the_html_marker_on_both_lanes(
+        self, tmp_path: Path, lead: bytes
+    ) -> None:
+        """The marker scan skips leading whitespace the way ``str.trim_start``
+        does — ``0x0B`` is whitespace to ``char`` but not to
+        ``u8::is_ascii_whitespace``, and non-ASCII whitespace is decided from
+        its own bytes — and a name-less file resolves through the probe's
+        prefix: both lanes answer the same report under an exact-length
+        budget, so the sniffing slice and the single-open read agree."""
+        body = b"<!doctype html><html><body><p>leading</p></body></html>"
+        data = lead + body
+        path = tmp_path / "extensionless"
+        path.write_bytes(data)
+        by_path = document_structure(str(path))
+        assert by_path.format == "html"
+        assert by_path == document_structure(data=data, max_bytes=len(data))
+        assert by_path == document_structure(str(path), max_bytes=len(data))
+
+    def test_the_sniff_prefix_feeds_one_read_across_the_seam(
+        self, tmp_path: Path
+    ) -> None:
+        """The probe's prefix and the authoritative read are one open: the
+        path= report equals the data= report and the seam-straddling marker
+        survives exactly once (a duplicated prefix would show it twice)."""
+        data = self._seam_html()
+        path = tmp_path / "seam.html"
+        path.write_bytes(data)
+        from_path = document_structure(str(path))
+        from_data = document_structure(data=data)
+        assert from_path == from_data
+        texts = [node.text for node in from_path.payload.nodes if node.text]
+        assert sum(text.count(self._SEAM_MARKER.decode()) for text in texts) == 1
+
+    def test_a_late_zip_directory_uses_content_for_structure_decisions(
+        self, tmp_path: Path
+    ) -> None:
+        """Content resolution, not a misleading extension, owns the decision.
+
+        A stored workbook whose central directory lies past the 64 KiB probe
+        prefix is still XLSX: the probe resolves the container from the file's
+        own tail directory, so the XLSX-only option check and the format-level
+        refusal both key on the container rather than on the suffix.
+        """
+        import zipfile
+
+        source = generate_xlsx_shared_text("é" * 100, 1)
+        for suffix, cap in (("html", 10), ("pdf", None)):
+            path = tmp_path / f"workbook.{suffix}"
+            with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as archive:
+                with zipfile.ZipFile(io.BytesIO(source)) as original:
+                    for item in original.infolist():
+                        archive.writestr(item, original.read(item.filename))
+                archive.writestr("padding.bin", b"x" * (128 * 1024))
+
+            expected = document_structure(data=path.read_bytes(), max_cell_chars=cap)
+            assert expected.format == "xlsx"
+            assert expected.payload.sheets[0].cells[0].value == "é" * (cap or 100)
+            assert document_structure(str(path), max_cell_chars=cap) == expected
+
+    def test_an_embedded_archive_does_not_name_the_outer_container(
+        self, tmp_path: Path
+    ) -> None:
+        """An inner ZIP footer must not outrank the outer document's directory."""
+        import zipfile
+
+        path = tmp_path / "outer.pdf"
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as outer:
+            outer.writestr("embedded.odt", ENGINES_CORPUS["odt_rich"])
+            with zipfile.ZipFile(io.BytesIO(generate_docx_structure())) as source:
+                for item in source.infolist():
+                    outer.writestr(item, source.read(item.filename))
+            outer.writestr("padding.bin", b"x" * (128 * 1024))
+
+        raw = path.read_bytes()
+        expected = document_structure(data=raw, format="docx")
+        assert expected.format == "docx"
+        assert document_structure(data=raw) == expected
+        assert document_structure(str(path)) == expected
+        with pytest.raises(ValueError, match="max_bytes must be positive"):
+            document_structure(str(path), max_bytes=0)
+
+    def test_a_budget_at_the_sniff_prefix_passes_and_one_byte_under_refuses(
+        self, tmp_path: Path
+    ) -> None:
+        """The probe's prefix length is the read's first boundary: a file of
+        exactly the 64 KiB sniff prefix reads to EOF under an equal budget,
+        while one byte under refuses before the read with the pinned
+        explicit-budget message."""
+        head = b"<!doctype html><html><body><p>exact</p>"
+        tail = b"</body></html>"
+        data = head + b"y" * (self._SNIFF_PREFIX - len(head) - len(tail)) + tail
+        assert len(data) == self._SNIFF_PREFIX
+        path = tmp_path / "exact.html"
+        path.write_bytes(data)
+        exact_budget = document_structure(str(path), max_bytes=len(data))
+        assert exact_budget.format == "html"
+        assert exact_budget == document_structure(data=data, max_bytes=len(data))
+        with pytest.raises(ValueError) as raised:
+            document_structure(str(path), max_bytes=len(data) - 1)
+        message = str(raised.value)
+        assert f"the document is {len(data)} bytes" in message, message
+        assert f"the input ceiling is {len(data) - 1} bytes" in message, message
+
+    def test_the_zero_budget_reuses_the_prefix_and_defers_to_the_core(
+        self, tmp_path: Path
+    ) -> None:
+        """A zero budget binds maximally but is the core's sequenced refusal:
+        the probe's prefix feeds the resolve and the call answers the core's
+        ``max_bytes must be positive`` — never a ceiling error, and with the
+        same message on both input spellings."""
+        data = self._seam_html()
+        path = tmp_path / "zero"
+        path.write_bytes(data)
+        with pytest.raises(ValueError, match="max_bytes must be positive") as from_path:
+            document_structure(str(path), max_bytes=0)
+        with pytest.raises(ValueError, match="max_bytes must be positive") as from_data:
+            document_structure(data=data, max_bytes=0)
+        assert str(from_path.value) == str(from_data.value)
+        assert "ceiling" not in str(from_path.value)
+
+    def test_a_content_io_failure_defers_to_the_option_then_read_errors(
+        self, tmp_path: Path
+    ) -> None:
+        """The probe's own I/O failures defer: the option parse runs first
+        (a missing path plus a bad max_bytes is the TypeError), and with
+        valid options the read raises the pinned OSError. A directory defers
+        the probe's EISDIR to the read's own pinned error."""
+        missing = tmp_path / "missing.html"
+        with pytest.raises(TypeError, match="max_bytes must be an int"):
+            document_structure(str(missing), max_bytes="nope")
+        with pytest.raises(FileNotFoundError):
+            document_structure(str(missing))
+        with pytest.raises(IsADirectoryError if os.name == "posix" else OSError):
+            document_structure(str(tmp_path))
+
+    def test_a_capability_refusal_precedes_the_option_parse(self, tmp_path: Path) -> None:
+        """A probe that resolves and refuses precedes option parsing: the
+        readable PDF's content resolves to the refused row, so a nonsense
+        max_bytes never fires the option TypeError first."""
+        pdf = tmp_path / "refused"
+        pdf.write_bytes(b"%PDF-1.4\n" + b"0" * 64)
+        with pytest.raises(ValueError, match="cannot serve pdf"):
+            document_structure(str(pdf))
+        with pytest.raises(ValueError, match="cannot serve pdf"):
+            document_structure(str(pdf), max_bytes="nope")
+
+    def test_every_exit_releases_the_retained_file_handle(self, tmp_path: Path) -> None:
+        """Success, capability refusal, option-parse error, and I/O error all
+        drop the probe's handle: the open-fd count returns to its baseline
+        after every loop, so no exit path leaks a descriptor."""
+        fd_table = Path("/proc/self/fd")
+        if not fd_table.is_dir():
+            fd_table = Path("/dev/fd")
+        if not fd_table.is_dir():
+            pytest.skip("this platform exposes no fd table to count")
+        good = tmp_path / "good.html"
+        good.write_bytes(b"<!doctype html><html><body><p>x</p></body></html>")
+        refused = tmp_path / "refused.pdf"
+        refused.write_bytes(b"%PDF-1.4\n" + b"0" * 64)
+
+        def run_every_exit() -> None:
+            document_structure(str(good))
+            with pytest.raises(ValueError, match="cannot serve pdf"):
+                document_structure(str(refused))
+            with pytest.raises(TypeError):
+                document_structure(str(good), max_bytes="nope")
+            with pytest.raises(FileNotFoundError):
+                document_structure(str(tmp_path / "missing.html"))
+
+        run_every_exit()  # warm up lazy imports before the baseline
+        before = len(os.listdir(fd_table))
+        for _ in range(20):
+            run_every_exit()
+        assert len(os.listdir(fd_table)) == before

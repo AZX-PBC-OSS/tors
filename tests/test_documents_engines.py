@@ -274,6 +274,66 @@ class TestStructureGates:
             with pytest.raises(ValueError):
                 to_text(data=corrupt, backend=backend)
 
+    def test_deeply_nested_zero_slide_pptx_answers_catchably(self) -> None:
+        """An empty deck whose presentation part nests elements far past any
+        reader's recursion is answered, never crashed: within anydoc's
+        nesting bound the fallback's guarded parse still recognises the
+        zero-slide package and returns ``('pptx', '')``; past it the deck is
+        a typed refusal. Both lanes run in this process, so an uncatchable
+        stack overflow would take the interpreter down rather than fail an
+        assertion."""
+        import io
+
+        ct_ns = "http://schemas.openxmlformats.org/package/2006/content-types"
+        rels_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+        rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        pres_ns = "http://schemas.openxmlformats.org/presentationml/2006/main"
+        pres_ct = (
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
+        )
+
+        def deck(depth: int) -> bytes:
+            presentation = (
+                f'<?xml version="1.0"?><p:presentation xmlns:p="{pres_ns}">'
+                "<p:sldIdLst/>" + "<p:extLst>" * depth + "</p:extLst>" * depth + "</p:presentation>"
+            )
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(
+                    "[Content_Types].xml",
+                    f'<?xml version="1.0"?><Types xmlns="{ct_ns}">'
+                    '<Default Extension="rels" '
+                    'ContentType="application/vnd.openxmlformats-package'
+                    '.relationships+xml"/>'
+                    '<Default Extension="xml" ContentType="application/xml"/>'
+                    f'<Override PartName="/ppt/presentation.xml" ContentType="{pres_ct}"/>'
+                    "</Types>",
+                )
+                zf.writestr(
+                    "_rels/.rels",
+                    f'<?xml version="1.0"?><Relationships xmlns="{rels_ns}">'
+                    f'<Relationship Id="rId1" Type="{rel_ns}/officeDocument" '
+                    'Target="ppt/presentation.xml"/>'
+                    "</Relationships>",
+                )
+                zf.writestr("ppt/presentation.xml", presentation)
+            return buf.getvalue()
+
+        nested_but_readable = deck(200)
+        for backend in ("auto", "anydoc", "oxide"):
+            assert to_markdown(data=nested_but_readable, backend=backend) == (
+                "pptx",
+                "",
+            ), backend
+            assert to_text(data=nested_but_readable, backend=backend) == (
+                "pptx",
+                "",
+            ), backend
+
+        past_the_bound = deck(5_000)
+        with pytest.raises(ValueError):
+            to_markdown(data=past_the_bound)
+
     def test_oxide_xlsx_sparse_columns_stay_compact(self) -> None:
         """An XLSX sheet with cells only at column XFD (16,384) must not
         amplify into tens of megabytes of empty GFM table padding on
@@ -1190,12 +1250,12 @@ def test_page_geometry_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity
 
 @pytest.mark.timing
 def test_document_structures_probe_sniffs_a_prefix_not_the_whole_blob() -> None:
-    """Pre-detach format sniffing must only inspect a bounded prefix under
-    the GIL: sniffing the full ``data=`` buffer (e.g. lossy-walking a
-    128 MiB invalid-UTF-8 blob in ``looks_like_html``) blocks the GIL for
-    hundreds of milliseconds. Passing only the bounded 64 KiB prefix keeps
+    """Content probing must inspect only a bounded prefix, off the GIL:
+    sniffing the full ``data=`` buffer (e.g. lossy-walking a 128 MiB
+    invalid-UTF-8 blob in ``looks_like_html``) would otherwise block the GIL
+    for hundreds of milliseconds. Detaching the bounded 64 KiB probe keeps
     the worst event-loop heartbeat gap at the ping floor while the call
-    refuses unknown content post-detach."""
+    refuses unknown content in the authoritative read."""
     from test_gil_release import _assert_loop_stays_responsive
 
     blob = b"\xff" * (128 * 1024 * 1024)  # invalid UTF-8, every byte

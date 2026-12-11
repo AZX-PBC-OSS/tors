@@ -80,17 +80,28 @@
 //! afterwards as defense-in-depth (a future upstream cap and these agree on
 //! the 100 value by construction):
 //!
-//! 1. **Raw nesting scan** ([`scan_document`]): one linear, allocation-free
-//!    byte walk before `PdfDocument::from_bytes`, counting `[`/`]` and
+//! 1. **Raw nesting scan** ([`scan_document`]): one linear byte walk before
+//!    `PdfDocument::from_bytes`, counting `[`/`]` and
 //!    `<<`/`>>` nesting (a `<<` is a dictionary open, never a hex-string
 //!    open) and skipping the regions pdf_oxide's parser never recurses
 //!    through: `stream…endstream` payloads, literal strings `(…)` (escape-
 //!    and nesting-aware), hex strings, and `%` comments. It is a region
 //!    lexer (normal, comment, literal string, hex string, stream payload)
-//!    with no object model: O(bytes) time and O(1) state (a depth counter
-//!    and three indices; the walk allocates nothing), so over-depth comes
-//!    back as a catchable `InvalidPdf` refusal (the malformed-document
-//!    `ValueError` shape) instead of signal death. The cap is
+//!    with no object model: O(bytes) time and O(nesting) state (one array
+//!    counter plus the stack of open `<<` offsets, both capped by
+//!    [`MAX_OBJECT_NESTING`]), so over-depth comes back as a catchable
+//!    `InvalidPdf` refusal (the malformed-document `ValueError` shape)
+//!    instead of signal death. The two nesting kinds are counted
+//!    separately: a `]` decrements only the array counter, so a mismatched
+//!    `<<]` sequence cannot keep dictionary opens unbounded. Each
+//!    stream's dictionary is rescanned from its own `<<` to its `>>`, so a
+//!    pass also refuses once cumulative rescanned dictionary bytes exceed
+//!    twice the scanned size: dictionary rescan work stays bounded by the
+//!    input size no matter how many dictionaries overlap. The whitespace and
+//!    comments skipped to validate a declared `/Length` are bounded the same
+//!    way: many streams can point a mismatched length into one long shared
+//!    run, and each would walk it again before falling back to `endstream`.
+//!    The cap is
 //!    [`MAX_OBJECT_NESTING`], pdf_oxide's own dead-config value. Measured
 //!    (release, this box, load ~1.5): ~1.0 ms/MiB, flat across 0.2/1.6/
 //!    6.5 MiB mixed-token fixtures (±15%); a depth bomb exits at the cap,
@@ -149,6 +160,8 @@
 //! `documents_markdown` fuzz target remains the repro harness for the
 //! upstream defect and stays out of every run list until 0.3.79 publishes.
 
+use std::borrow::Cow;
+
 use pdf_oxide::converters::ConversionOptions;
 use pdf_oxide::decoders::CcittParams;
 use pdf_oxide::document::PdfDocument;
@@ -160,6 +173,7 @@ pub use pdf_oxide::Error as PdfError;
 pub use pdf_oxide::extractors::images::PixelFormat;
 use pdf_oxide::extractors::images::{ColorSpace, ImageData, PdfFilter, PdfImageHandle};
 use pdf_oxide::extractors::{PageLabelExtractor, PageLabelRange, PageLabelStyle};
+use pdf_oxide::object::Object;
 use pdf_oxide::{AnnotationSubtype, LinkAction};
 
 /// One `pdf_extract` result: the per-page plain text and the whole-document
@@ -445,6 +459,31 @@ fn nesting_refusal() -> PdfError {
          pdf_oxide 0.3.78's object parser has no depth cap (its ParserConfig::max_nesting is \
          dead code; the parser cap lands upstream in 0.3.79, commit 68da2cf8) and would exhaust \
          the native stack and kill the process, so the document is refused here, before parsing"
+    ))
+}
+
+/// The scan's refusal when its stream-dictionary rescans would grow past
+/// twice the scanned size. Each `>>stream` rescans its dictionary from the
+/// matching `<<`, and open dictionaries can overlap, so without a cumulative
+/// ceiling the rescan work would multiply by the nesting depth.
+fn dict_scan_refusal(ceiling: usize) -> PdfError {
+    PdfError::InvalidPdf(format!(
+        "the document's stream dictionaries need more than {ceiling} cumulative dictionary \
+         bytes re-scanned (twice the scanned size): refused before parsing, because overlapping \
+         dictionaries would otherwise be re-scanned once per close"
+    ))
+}
+
+/// The scan's refusal when the whitespace/comments skipped while validating
+/// declared stream lengths grow past twice the scanned size. A direct
+/// `/Length` whose end lands in a long whitespace or comment run is skipped to
+/// the next token before the walk falls back to `endstream`, so many streams
+/// can each walk the same shared run.
+fn length_scan_refusal(ceiling: usize) -> PdfError {
+    PdfError::InvalidPdf(format!(
+        "the document's stream length checks need more than {ceiling} cumulative bytes skipped \
+         (twice the scanned size): refused before parsing, because many streams can declare \
+         their end inside the same whitespace or comment run"
     ))
 }
 
@@ -852,33 +891,39 @@ fn stream_payload_start(bytes: &[u8], i: usize) -> usize {
 /// indirect, out-of-bounds, or disagrees with the stream terminator. Never
 /// found: the payload runs to EOF and the walk ends.
 fn endstream_at(bytes: &[u8], from: usize) -> usize {
-    let mut k = from;
-    while k + b"endstream".len() <= bytes.len() {
-        if bytes[k..k + b"endstream".len()] == *b"endstream" {
-            return k;
-        }
-        k += 1;
-    }
-    bytes.len()
+    let Some(tail) = bytes.get(from..) else {
+        return bytes.len();
+    };
+    memchr::memmem::find(tail, b"endstream").map_or(bytes.len(), |pos| from + pos)
 }
 
 /// Resolve a stream's `(payload_end, resume_pos)`: honors direct `/Length`
 /// when it lands before `endstream` (over optional whitespace/comments), so
 /// valid streams containing literal `endstream` bytes are never split early
 /// and fake object markers inside stream data are skipped; falls back to
-/// [`endstream_at`] when `/Length` is absent, indirect, or invalid.
+/// [`endstream_at`] when `/Length` is absent, indirect, or invalid. The
+/// whitespace/comments skipped here are charged against the pass's
+/// `length_scan_bytes`: a declared end that lands in a long shared run makes
+/// every stream walk that run again before falling back.
 fn stream_payload_extent(
     bytes: &[u8],
     payload_start: usize,
     declared_length: Option<usize>,
-) -> (usize, usize) {
+    length_scan_bytes: &mut usize,
+) -> Result<(usize, usize), PdfError> {
     if let Some(len) = declared_length
         && let Some(end) = payload_start.checked_add(len)
         && end <= bytes.len()
     {
         let after_ws = skip_ws_and_comments(bytes, end);
+        let planned = length_scan_bytes.saturating_add(after_ws - end);
+        let ceiling = bytes.len().saturating_mul(2);
+        if planned > ceiling {
+            return Err(length_scan_refusal(ceiling));
+        }
+        *length_scan_bytes = planned;
         if bytes[after_ws..].starts_with(b"endstream") {
-            return (end, after_ws + b"endstream".len());
+            return Ok((end, after_ws + b"endstream".len()));
         }
     }
     let pos = endstream_at(bytes, payload_start);
@@ -887,7 +932,7 @@ fn stream_payload_extent(
     } else {
         bytes.len()
     };
-    (pos, next_i)
+    Ok((pos, next_i))
 }
 
 /// The filter names pdf_oxide resolves and decodes (its decoders/mod.rs:
@@ -1071,14 +1116,32 @@ fn inflate_capped(payload: &[u8], budget: &mut ScanBudget) -> Result<Vec<u8>, Pd
 }
 
 /// The walk itself. `budget = Some(...)` marks the top-level pass (layers 1+2
-/// together); the nested pass over an inflated payload is depth-only (`None`).
+/// together); the nested pass over an inflated or unfiltered payload owns its
+/// own dictionary-rescan and length-skip ceilings and no shared scan budgets
+/// (`None`).
 fn scan_walk(bytes: &[u8], mut budget: Option<&mut ScanBudget>) -> Result<(), PdfError> {
     let n = bytes.len();
+    // The cumulative ceiling on dictionary bytes re-scanned by this pass.
+    // Each `>>stream` rescans the dictionary it closes, and nested open
+    // dictionaries make those ranges overlap, so the pass bounds the total
+    // rather than each dictionary alone.
+    let dict_scan_ceiling = n.saturating_mul(2);
+    let mut dict_scan_bytes = 0usize;
+    // Cumulative whitespace/comments skipped while validating declared stream
+    // lengths. Each check skips from its declared end to the next non-
+    // whitespace byte; a mismatched length that lands in a long shared run
+    // makes every stream walk that run again before falling back to
+    // `endstream`, so the pass bounds the total.
+    let mut length_scan_bytes = 0usize;
     let mut i = 0usize;
-    let mut depth = 0usize;
+    // Array and dictionary nesting are counted separately: `]` and `>>` each
+    // close only their own kind, so a mismatched `<<]` cannot keep `<<` opens
+    // growing while the shared depth stays flat.
+    let mut array_depth = 0usize;
     // Stack of open `<<` offsets so a matching `>>` always pairs with its own
     // dictionary open even if unreferenced bytes earlier in the file contained
-    // unmatched `[` or `<<` tokens.
+    // unmatched `[` or `<<` tokens. Bounded by [`MAX_OBJECT_NESTING`] together
+    // with `array_depth`.
     let mut dict_opens: Vec<usize> = Vec::new();
     // Set when a `>>` closes a dictionary; preserved across PDF whitespace and
     // `%` comments (pdf_oxide's lexer skips both before `stream`), cleared on
@@ -1107,11 +1170,10 @@ fn scan_walk(bytes: &[u8], mut budget: Option<&mut ScanBudget>) -> Result<(), Pd
             // A dictionary open (`<<`, two bytes: a lone `<` is a hex string).
             b'<' if bytes.get(i + 1) == Some(&b'<') => {
                 pending_stream_dict = None;
-                depth += 1;
-                if depth > MAX_OBJECT_NESTING {
+                dict_opens.push(i);
+                if array_depth.saturating_add(dict_opens.len()) > MAX_OBJECT_NESTING {
                     return Err(nesting_refusal());
                 }
-                dict_opens.push(i);
                 i += 2;
             }
             // A hex string `<…>`: a token, not nesting; skip to its close.
@@ -1121,7 +1183,6 @@ fn scan_walk(bytes: &[u8], mut budget: Option<&mut ScanBudget>) -> Result<(), Pd
             }
             b'>' if bytes.get(i + 1) == Some(&b'>') => {
                 pending_stream_dict = dict_opens.pop().map(|open| (open, i + 2));
-                depth = depth.saturating_sub(1);
                 i += 2;
             }
             // A lone `>` (a hex close handled at its `<`, or stray junk).
@@ -1131,8 +1192,8 @@ fn scan_walk(bytes: &[u8], mut budget: Option<&mut ScanBudget>) -> Result<(), Pd
             }
             b'[' => {
                 pending_stream_dict = None;
-                depth += 1;
-                if depth > MAX_OBJECT_NESTING {
+                array_depth += 1;
+                if array_depth.saturating_add(dict_opens.len()) > MAX_OBJECT_NESTING {
                     return Err(nesting_refusal());
                 }
                 i += 1;
@@ -1141,16 +1202,25 @@ fn scan_walk(bytes: &[u8], mut budget: Option<&mut ScanBudget>) -> Result<(), Pd
             // (xref gaps, comment tails) can never manufacture depth.
             b']' => {
                 pending_stream_dict = None;
-                depth = depth.saturating_sub(1);
+                array_depth = array_depth.saturating_sub(1);
                 i += 1;
             }
             b's' if pending_stream_dict.is_some() && bytes[i..].starts_with(b"stream") => {
                 if let Some((dict_start, dict_end)) = pending_stream_dict.take() {
                     let dict = &bytes[dict_start..dict_end];
+                    let planned = dict_scan_bytes.saturating_add(dict.len());
+                    if planned > dict_scan_ceiling {
+                        return Err(dict_scan_refusal(dict_scan_ceiling));
+                    }
+                    dict_scan_bytes = planned;
                     let payload_start = stream_payload_start(bytes, i);
                     let meta = parse_stream_dict_meta(dict);
-                    let (payload_end, next_i) =
-                        stream_payload_extent(bytes, payload_start, meta.length);
+                    let (payload_end, next_i) = stream_payload_extent(
+                        bytes,
+                        payload_start,
+                        meta.length,
+                        &mut length_scan_bytes,
+                    )?;
                     if let Some(scan_budget) = budget.as_deref_mut() {
                         scan_stream_object(&meta, &bytes[payload_start..payload_end], scan_budget)?;
                     }
@@ -1462,7 +1532,11 @@ pub fn page_count(bytes: Vec<u8>, password: Option<&str>) -> Result<usize, PdfEr
 /// page resolve to the last in traversal order — root `/Nums` before
 /// `/Kids`, kids in array order; a negative `/Nums` key is dropped at
 /// parse; a range whose start page is past the last page is kept and
-/// simply never covers).
+/// simply never covers). The walk is page-major over a FORWARD cursor:
+/// each range activates once, as the walk reaches its start page, and
+/// stays active until the next range's — `O(P + R)` for the whole
+/// document, where the per-page reverse scan it replaces was
+/// `O(P · R)` on a page tree that declares one range per page.
 ///
 /// The arithmetic is u64/checked by construction here, NOT the engine's
 /// [`PageLabelRange::format_label`]: that formatter adds
@@ -1490,6 +1564,44 @@ pub fn page_count(bytes: Vec<u8>, password: Option<&str>) -> Result<usize, PdfEr
 /// the first rendered number is still the truncated one) — bounded or
 /// not.
 ///
+/// The same bound covers the range's `/P` prefix, measured in Unicode
+/// scalar values and folded into the one per-label check: an active
+/// range's prefix is counted ONCE when the cursor reaches it
+/// (`prefix.chars().take(MAX_LABEL_CHARS + 1).count()` — a longer prefix
+/// is never scanned past the cap), a prefix over [`MAX_LABEL_CHARS`]
+/// bounds every page the range covers out to `None` BEFORE the number is
+/// rendered, and a prefix that fits alone but not together with the number's
+/// (ASCII) render also bounds out, before the combined allocation. Without this
+/// half a tiny `/PageLabels` entry re-emits an arbitrarily long prefix on every page
+/// it covers: one megabyte of `/P` in a ~6 MB, 50,000-page document is a
+/// ~50 GiB output — the allocation amplification this bound closes,
+/// losing no display label a reader would show.
+///
+/// The extractor's own retention is bounded before it runs: it decodes
+/// a fresh owned prefix for EVERY `/Nums` reference, resolving a shared
+/// indirect label dictionary once per reference (pdf_oxide's object cache
+/// hands back clones), so a one-page file with R references to one large
+/// `/P` retains R copies of it before any label bound above can run —
+/// 50,000 references to a 1 MiB prefix is ~49 GiB from a ~1.5 MiB file.
+/// [`check_page_label_prefix_budget`] walks the number tree first and
+/// refuses the document with `PdfError::InvalidPdf` when those prefixes
+/// could decode past [`MAX_PAGE_LABEL_PREFIX_BYTES`] (16 MiB), before the
+/// extractor allocates any of them. That refusal is checked ahead of the
+/// extractor call, so the corrupt-tree masking below cannot swallow it.
+///
+/// Above the per-label bound sits the DOCUMENT-wide ceiling: every
+/// rendered label's UTF-8 bytes (prefix + number) are charged against
+/// [`MAX_TOTAL_LABEL_BYTES`] (16 MiB) BEFORE the combined string is
+/// built, and the label that would cross it fails the whole call closed
+/// with `PdfError::InvalidPdf` — never a partial, silently truncated
+/// list. The per-label bound alone still composes with the page count:
+/// a 4 KiB prefix over 50,000 pages is 200 MiB of output from a ~5 MB
+/// document. 16 MiB is thousands of maximal labels, far past any
+/// document whose labels a reader displays. Unlike the
+/// engine-failure masking below (a failed content read answered as the
+/// empty answer), this refusal is this surface's own fail-closed
+/// resource law and reaches the caller as an error.
+///
 /// The None ladder (failures raise; the per-page None is the only soft
 /// answer): door/parse/page-count failures raise — document-level;
 /// no `/PageLabels` → every page `None`; an `extract()` ERROR (a
@@ -1506,11 +1618,13 @@ pub fn page_count(bytes: Vec<u8>, password: Option<&str>) -> Result<usize, PdfEr
 /// dropped; invalid UTF-16 decodes to nothing) is silently lost: with
 /// `/S` absent the page still answers `Some("")` (styleless +
 /// no-prefix), with a style it answers the bare number. And the newest
-/// rung, the bound: a page whose covering range's render exceeds
-/// [`MAX_LABEL_CHARS`] answers `None` for that page (the
-/// bounded-out-label law, [`render_roman`]) — the same soft answer, a
-/// different reason, named here so a consumer can tell them apart only
-/// by the value that produced them.
+/// rung, the bound: a page whose covering range's prefix-plus-render
+/// passes [`MAX_LABEL_CHARS`] answers `None` for that page (the
+/// bounded-out-label law, [`render_roman`] and [`ActiveLabelRange`]) —
+/// the same soft answer, a different reason, named here so a consumer
+/// can tell them apart only by the value that produced them. The one
+/// label-side answer that is NOT per page is the document ceiling:
+/// output past [`MAX_TOTAL_LABEL_BYTES`] raises, for the whole call.
 ///
 /// The door: page labels are read from ENCRYPTED string objects, and the
 /// extractor is NOT auth-gated engine-side — on a locked document it
@@ -1530,58 +1644,276 @@ pub fn page_labels(
         move || {
             let doc = open(bytes, password.as_deref())?;
             let count = checked_page_count(&doc, MAX_PAGES)?;
+            // Ahead of the extractor, so the prefix-storage refusal is an
+            // error rather than one of the masked per-page Nones below.
+            check_page_label_prefix_budget(&doc)?;
             // Security invariant: this extractor is NOT
             // auth-gated engine-side and returns ciphertext prefixes on
             // locked files — `open()` above is the ONLY gate. An extract
             // ERROR is the all-None masking the docstring states (the
             // content-read-failure law), never a raise.
             let ranges = PageLabelExtractor::extract(&doc).unwrap_or_default();
-            Ok((0..count)
-                .map(|page| render_page_label(&ranges, page))
-                .collect())
+            render_page_labels(&ranges, count)
         },
         pdf_error_identity,
     )
 }
 
-/// One page's label: the covering range's render, or `None` where no
-/// range covers (the engine's covering rule replicated — see
-/// [`page_labels`]; never [`PageLabelExtractor::get_label`], which
-/// fabricates an ordinal fallback) and `None` where the render bounds
-/// out ([`MAX_LABEL_CHARS`] — the bounded-label law).
-fn render_page_label(ranges: &[PageLabelRange], page: usize) -> Option<String> {
-    let range = ranges.iter().rev().find(|r| r.start_page <= page)?;
-    // start_value is the engine's u32 (an over-u32 /St is the engine's
-    // own truncation, already applied at parse); the render arithmetic is
-    // u64, so no legal value panics or wraps (format_label's u32 + u32
-    // does both — page_labels's docstring). The BOUND above it is the
-    // render's own law: a value whose render is display-prohibitive
-    // bounds out to None, never a truncated string.
-    let number = range.start_value as u64 + (page - range.start_page) as u64;
-    render_label_number(range.style, number, range.prefix.as_deref())
+/// The extraction seam's memory guard ([`page_labels`]): walk the same
+/// `/PageLabels` number tree and charge every direct `/P` against
+/// [`decoded_prefix_upper_bound`], refusing at
+/// [`MAX_PAGE_LABEL_PREFIX_BYTES`] BEFORE the extractor decodes and
+/// retains a prefix per `/Nums` reference. The walk stops early wherever
+/// the extractor would reject the tree (it then answers all-`None`), so a
+/// malformed tree costs the guard nothing; only the budget is an error.
+/// Runs before [`PageLabelExtractor::extract`], whose own traversal this
+/// mirrors — depth cap, cycle set, `/Nums` before `/Kids`, negative keys
+/// skipped, direct `/P` strings only.
+fn check_page_label_prefix_budget(doc: &PdfDocument) -> Result<(), PdfError> {
+    let catalog = match doc.catalog() {
+        Ok(catalog) => catalog,
+        // The extractor reports the same failure; the caller masks it to
+        // all-None and nothing is retained.
+        Err(_) => return Ok(()),
+    };
+    let Some(catalog) = catalog.as_dict() else {
+        return Ok(());
+    };
+    let Some(page_labels) = catalog.get("PageLabels") else {
+        return Ok(());
+    };
+    let mut visited = std::collections::HashSet::new();
+    let mut decoded_prefix_bytes = 0;
+    // `ExtractorRejects` is not a guard failure: the extractor masks that
+    // tree to all-None and retains nothing past the rejected node. The
+    // walk's only error is the budget refusal, propagated here.
+    let _ = scan_page_label_prefixes(doc, page_labels, &mut visited, 0, &mut decoded_prefix_bytes)?;
+    Ok(())
 }
 
-/// The per-style render, the engine's spellings on u64 arithmetic
-/// ([`render_page_label`]): decimal; subtractive Roman, bounded
-/// ([`MAX_LABEL_CHARS`] — the one style whose length is linear in the
-/// value); bijective base-26 alpha (1=A … 26=Z, 27=AA — no zero glyph,
-/// so Z wraps to AA; O(log₂₆ n), never bounded); styleless renders the
-/// empty string (the prefix, alone, if any). `None` = the bounded-out
-/// label.
-fn render_label_number(style: PageLabelStyle, number: u64, prefix: Option<&str>) -> Option<String> {
-    let rendered = match style {
-        PageLabelStyle::Decimal => number.to_string(),
-        PageLabelStyle::RomanUpper => render_roman(number, true)?,
-        PageLabelStyle::RomanLower => render_roman(number, false)?,
-        PageLabelStyle::AlphaUpper => render_alpha(number, true),
-        PageLabelStyle::AlphaLower => render_alpha(number, false),
-        // The engine's own render: an empty string, prefix included.
-        PageLabelStyle::None => String::new(),
+/// An upper bound, in UTF-8 bytes, on the prefix [`PageLabelExtractor`]
+/// will retain for one `/P`: UTF-16BE (BOM-led) packs two bytes per code
+/// unit and no unit exceeds three UTF-8 bytes; PDFDocEncoding maps a byte
+/// to at most one BMP scalar, so ASCII is one byte and only high bytes can
+/// cost three. An undecodable prefix is dropped by the extractor, so
+/// over-counting it is safe. Decoding exactly would either re-implement
+/// the engine's PDFDocEncoding table or reach into the module it marks
+/// private, so the guard charges a sound upper bound instead.
+fn decoded_prefix_upper_bound(raw: &[u8]) -> usize {
+    if raw.starts_with(&[0xFE, 0xFF]) {
+        return (raw.len() - 2) / 2 * 3;
+    }
+    let high_bytes = raw.iter().filter(|byte| **byte >= 0x80).count();
+    raw.len() + 2 * high_bytes
+}
+
+/// A number-tree scan's outcome: every reachable prefix measured, or a
+/// node the engine extractor rejects (which it masks to all-`None`, so no
+/// range past that point is retained and the guard has nothing left to
+/// bound).
+enum PageLabelPrefixScan {
+    Measured,
+    ExtractorRejects,
+}
+
+fn scan_page_label_prefixes(
+    doc: &PdfDocument,
+    node: &Object,
+    visited: &mut std::collections::HashSet<pdf_oxide::object::ObjectRef>,
+    depth: u32,
+    decoded_prefix_bytes: &mut usize,
+) -> Result<PageLabelPrefixScan, PdfError> {
+    if depth >= PAGE_LABEL_TREE_DEPTH {
+        return Ok(PageLabelPrefixScan::Measured);
+    }
+    if let Some(reference) = node.as_reference()
+        && !visited.insert(reference)
+    {
+        return Ok(PageLabelPrefixScan::Measured);
+    }
+    let Some(resolved) = resolve_label_object(doc, node) else {
+        return Ok(PageLabelPrefixScan::ExtractorRejects);
     };
-    Some(match prefix {
-        Some(prefix) => format!("{prefix}{rendered}"),
-        None => rendered,
-    })
+    let Some(node) = resolved.as_dict() else {
+        return Ok(PageLabelPrefixScan::ExtractorRejects);
+    };
+    if let Some(nums) = node.get("Nums") {
+        let Some(nums) = resolve_label_object(doc, nums) else {
+            return Ok(PageLabelPrefixScan::ExtractorRejects);
+        };
+        if let Some(pairs) = nums.as_array() {
+            let mut index = 0;
+            while index + 1 < pairs.len() {
+                if pairs[index].as_integer().is_some_and(|start| start >= 0) {
+                    let Some(label) = resolve_label_object(doc, &pairs[index + 1]) else {
+                        return Ok(PageLabelPrefixScan::ExtractorRejects);
+                    };
+                    let Some(label) = label.as_dict() else {
+                        return Ok(PageLabelPrefixScan::ExtractorRejects);
+                    };
+                    if let Some(prefix) = label.get("P").and_then(Object::as_string) {
+                        *decoded_prefix_bytes =
+                            decoded_prefix_bytes.saturating_add(decoded_prefix_upper_bound(prefix));
+                        if *decoded_prefix_bytes > MAX_PAGE_LABEL_PREFIX_BYTES {
+                            return Err(prefix_budget_refusal(*decoded_prefix_bytes));
+                        }
+                    }
+                }
+                index += 2;
+            }
+        }
+    }
+    if let Some(kids) = node.get("Kids") {
+        let Some(kids) = resolve_label_object(doc, kids) else {
+            return Ok(PageLabelPrefixScan::ExtractorRejects);
+        };
+        if let Some(kids) = kids.as_array() {
+            for kid in kids {
+                if matches!(
+                    scan_page_label_prefixes(doc, kid, visited, depth + 1, decoded_prefix_bytes)?,
+                    PageLabelPrefixScan::ExtractorRejects
+                ) {
+                    return Ok(PageLabelPrefixScan::ExtractorRejects);
+                }
+            }
+        }
+    }
+    Ok(PageLabelPrefixScan::Measured)
+}
+
+/// Resolve a number-tree object the way [`PageLabelExtractor`] does: a
+/// reference loads through the document (its cache clone is dropped here,
+/// which is what keeps the guard's own retention at one object), a direct
+/// object is borrowed. `None` = a load failure, which the extractor turns
+/// into the all-`None` masking.
+fn resolve_label_object<'a>(
+    doc: &PdfDocument,
+    object: &'a Object,
+) -> Option<std::borrow::Cow<'a, Object>> {
+    match object.as_reference() {
+        Some(reference) => doc.load_object(reference).ok().map(std::borrow::Cow::Owned),
+        None => Some(std::borrow::Cow::Borrowed(object)),
+    }
+}
+
+/// The page-major bounded walk ([`page_labels`]): one forward cursor over
+/// the extractor's stable-sorted `ranges` (`O(P + R)`), each activated
+/// range's prefix measured once, and [`MAX_TOTAL_LABEL_BYTES`] charged
+/// before each rendered label is built.
+fn render_page_labels(
+    ranges: &[PageLabelRange],
+    page_count: usize,
+) -> Result<Vec<Option<String>>, PdfError> {
+    // The cursor's premise: `PageLabelExtractor::extract` returns the ranges
+    // stable-sorted by start page (its own `sort_by_key`), which is what
+    // makes "the last activated range wins" the covering rule.
+    debug_assert!(
+        ranges
+            .windows(2)
+            .all(|pair| pair[0].start_page <= pair[1].start_page),
+        "the extractor's ranges are stable-sorted by start page"
+    );
+    let mut labels = Vec::with_capacity(page_count);
+    let mut active: Option<ActiveLabelRange<'_>> = None;
+    let mut next_range = 0;
+    let mut total_bytes = 0;
+    for page in 0..page_count {
+        // Every range whose start page this page has reached takes over, in
+        // traversal order: the last one wins (the covering rule).
+        while next_range < ranges.len() && ranges[next_range].start_page <= page {
+            active = Some(ActiveLabelRange::new(&ranges[next_range]));
+            next_range += 1;
+        }
+        let label = match &active {
+            Some(range) => range.render(page, &mut total_bytes)?,
+            None => None,
+        };
+        labels.push(label);
+    }
+    Ok(labels)
+}
+
+/// One activated range from the walk: the extractor's range plus the two
+/// facts a bounded render needs, measured once when the cursor reaches it
+/// (the prefix scalar count is per RANGE, not per page).
+struct ActiveLabelRange<'a> {
+    range: &'a PageLabelRange,
+    /// The range's prefix in Unicode scalar values, capped at
+    /// `MAX_LABEL_CHARS + 1` — the cap is all the bound needs to know, so
+    /// an over-long prefix is never scanned to its end.
+    prefix_chars: usize,
+}
+
+impl<'a> ActiveLabelRange<'a> {
+    fn new(range: &'a PageLabelRange) -> Self {
+        Self {
+            range,
+            prefix_chars: range
+                .prefix
+                .as_deref()
+                .map_or(0, |prefix| prefix.chars().take(MAX_LABEL_CHARS + 1).count()),
+        }
+    }
+
+    /// The label for `page`, or `None` where it bounds out (the
+    /// bounded-label law, [`page_labels`]): the per-label bound is checked
+    /// on the prefix's scalars plus the number render's scalars BEFORE the
+    /// combined string is built, and the document ceiling on the label's
+    /// UTF-8 bytes before that build too — never a truncated label, never
+    /// a partially built list.
+    fn render(&self, page: usize, total_bytes: &mut usize) -> Result<Option<String>, PdfError> {
+        if self.prefix_chars > MAX_LABEL_CHARS {
+            return Ok(None);
+        }
+        // start_value is the engine's u32 (an over-u32 /St is the engine's
+        // own truncation, already applied at parse); the render arithmetic
+        // is u64, so no legal value panics or wraps (format_label's
+        // u32 + u32 does both — page_labels's docstring). The bound above it
+        // is the render's own law: a value whose render is
+        // display-prohibitive bounds out to None, never a truncated string.
+        let number = self.range.start_value as u64 + (page - self.range.start_page) as u64;
+        let Some(rendered) = render_label_number(self.range.style, number) else {
+            return Ok(None);
+        };
+        let prefix = self.range.prefix.as_deref().unwrap_or_default();
+        // Every style renders ASCII, so the render's byte length is its
+        // scalar count (the combined-label bound's other half).
+        if self.prefix_chars + rendered.len() > MAX_LABEL_CHARS {
+            return Ok(None);
+        }
+        let label_bytes = prefix.len() + rendered.len();
+        let next_total = total_bytes.saturating_add(label_bytes);
+        if next_total > MAX_TOTAL_LABEL_BYTES {
+            return Err(label_bytes_refusal(next_total));
+        }
+        *total_bytes = next_total;
+        Ok(Some(if prefix.is_empty() {
+            rendered
+        } else {
+            format!("{prefix}{rendered}")
+        }))
+    }
+}
+
+/// The per-style NUMBER render, the engine's spellings on u64 arithmetic
+/// ([`ActiveLabelRange::render`] prepends the prefix): decimal;
+/// subtractive Roman, bounded ([`MAX_LABEL_CHARS`] — the one style whose
+/// length is linear in the value); bijective base-26 alpha (1=A … 26=Z,
+/// 27=AA — no zero glyph, so Z wraps to AA; O(log₂₆ n), never bounded);
+/// styleless renders the empty string (the prefix, alone, if any). `None`
+/// = the bounded-out number. Every render is ASCII, which is what makes
+/// its byte length its scalar count one level up.
+fn render_label_number(style: PageLabelStyle, number: u64) -> Option<String> {
+    match style {
+        PageLabelStyle::Decimal => Some(number.to_string()),
+        PageLabelStyle::RomanUpper => render_roman(number, true),
+        PageLabelStyle::RomanLower => render_roman(number, false),
+        PageLabelStyle::AlphaUpper => Some(render_alpha(number, true)),
+        PageLabelStyle::AlphaLower => Some(render_alpha(number, false)),
+        // The engine's own render: an empty string — the prefix, if any, is
+        // the whole label.
+        PageLabelStyle::None => Some(String::new()),
+    }
 }
 
 /// The bounded-label law's own constant: 4 KiB per label. A display label
@@ -1592,6 +1924,54 @@ fn render_label_number(style: PageLabelStyle, number: u64, prefix: Option<&str>)
 /// RSS at 200 pages before the bound. Above it the label is bounded OUT
 /// (None), never truncated.
 pub(crate) const MAX_LABEL_CHARS: usize = 4 * 1024;
+
+/// The document-wide ceiling on the rendered labels' UTF-8 bytes: 16 MiB.
+/// The per-label bound stops one label from being a memory amplifier, but
+/// it still composes with the page count — a 4 KiB `/P` prefix over
+/// 50,000 pages is 200 MiB of output from a ~5 MB document — so the walk
+/// charges every label against this total and fails closed, with
+/// `PdfError::InvalidPdf`, before building the label that would cross it.
+/// Thousands of maximal labels fit; no document whose labels a reader
+/// displays comes near it.
+const MAX_TOTAL_LABEL_BYTES: usize = 16 * 1024 * 1024;
+
+/// The extraction seam's ceiling on the decoded `/P` prefix bytes one
+/// document may retain: 16 MiB. The extractor decodes a fresh owned
+/// prefix per `/Nums` reference, so a shared indirect label dictionary
+/// is copied once per reference before the render bounds above can run;
+/// [`check_page_label_prefix_budget`] charges each reference against
+/// [`decoded_prefix_upper_bound`] and refuses past this ceiling. 16 MiB
+/// is thousands of maximal labels and far past any displayable tree.
+const MAX_PAGE_LABEL_PREFIX_BYTES: usize = 16 * 1024 * 1024;
+
+/// The engine's own `/PageLabels` number-tree depth cap (pdf_oxide 0.3.78
+/// `MAX_NUMBER_TREE_DEPTH`): the guard must stop where the extractor stops
+/// or it would measure subtrees the extractor never reads.
+const PAGE_LABEL_TREE_DEPTH: u32 = 100;
+
+/// [`page_labels`]'s refusal when the extraction seam's prefix budget is
+/// crossed: the charged decoded upper bound has passed
+/// [`MAX_PAGE_LABEL_PREFIX_BYTES`], so extraction is refused before it
+/// copies the prefixes per reference.
+fn prefix_budget_refusal(decoded_upper_bound: usize) -> PdfError {
+    PdfError::InvalidPdf(format!(
+        "the document's /PageLabels prefixes could decode to {decoded_upper_bound} bytes in \
+         total (an upper bound), past the {MAX_PAGE_LABEL_PREFIX_BYTES}-byte extraction ceiling: \
+         refused before extraction, because the engine retains one decoded prefix per /Nums \
+         reference and a shared label dictionary would otherwise be copied once per reference"
+    ))
+}
+
+/// [`page_labels`]'s refusal when the rendered labels would pass
+/// [`MAX_TOTAL_LABEL_BYTES`]: fail closed on the label that crosses the
+/// ceiling, never a partial or silently truncated list.
+fn label_bytes_refusal(would_be: usize) -> PdfError {
+    PdfError::InvalidPdf(format!(
+        "the document's page labels would reach {would_be} bytes of output, past the \
+         {MAX_TOTAL_LABEL_BYTES}-byte total ceiling: refused before allocating the label \
+         that would cross it"
+    ))
+}
 
 /// The longest a sub-1000 roman tail can render: 12 (`DCCCLXXXVIII` —
 /// 888; the subtractive pairs only shorten a render). The bound's head
@@ -2396,15 +2776,7 @@ fn page_layout_pass(
     format: &'static str,
 ) -> Result<Vec<PageLayoutData>, PagesError> {
     let doc = open(bytes, password).map_err(PagesError::Pdf)?;
-    let count = checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?;
-    let selected = match pages {
-        None => (0..count).collect::<Vec<usize>>(),
-        Some(pages) => {
-            let selected = normalize_selection(pages)?;
-            validate_selection_range(&selected, count)?;
-            selected
-        }
-    };
+    let selected = counted_selection(&doc, pages)?;
     selected
         .iter()
         .map(|&page| page_layout_one(&doc, page, format))
@@ -2855,15 +3227,7 @@ fn page_tables_pass(
     format: &'static str,
 ) -> Result<Vec<PageTablesData>, PagesError> {
     let doc = open(bytes, password).map_err(PagesError::Pdf)?;
-    let count = checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?;
-    let selected = match pages {
-        None => (0..count).collect::<Vec<usize>>(),
-        Some(pages) => {
-            let selected = normalize_selection(pages)?;
-            validate_selection_range(&selected, count)?;
-            selected
-        }
-    };
+    let selected = counted_selection(&doc, pages)?;
     Ok(selected
         .iter()
         .map(|&page| page_tables_one(&doc, page, format))
@@ -3759,15 +4123,7 @@ fn page_images_pass(
     max_image_bytes: Option<u64>,
 ) -> Result<Vec<PageImagesData>, PagesError> {
     let doc = open(bytes, password).map_err(PagesError::Pdf)?;
-    let count = checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?;
-    let selected = match pages {
-        None => (0..count).collect::<Vec<usize>>(),
-        Some(pages) => {
-            let selected = normalize_selection(pages)?;
-            validate_selection_range(&selected, count)?;
-            selected
-        }
-    };
+    let selected = counted_selection(&doc, pages)?;
     let max_image_bytes = max_image_bytes.unwrap_or(DEFAULT_MAX_IMAGE_BYTES);
     let mut spent: u64 = 0;
     Ok(selected
@@ -3971,7 +4327,7 @@ pub struct PageCharsData {
 /// The mirrored `to_chars` measured-path gate: the predicate
 /// `TextSpan::to_chars` itself branches on (layout/text_block.rs:325-331,
 /// `OFFSET_BBOX_TOLERANCE = 0.5`), evaluated against the bbox `to_chars`
-/// SEES (the unmapped clone's, for an engine-premapped span) — never
+/// SEES (the unmapped span's, for an engine-premapped span) — never
 /// `!char_x_offsets.is_empty()`.
 fn span_x_measured(span: &pdf_oxide::layout::TextSpan) -> bool {
     const OFFSET_BBOX_TOLERANCE: f32 = 0.5;
@@ -4007,9 +4363,9 @@ fn span_x_measured(span: &pdf_oxide::layout::TextSpan) -> bool {
 /// THE SPAN'S bbox — the engine's MAPPED frame, whose glyph order runs
 /// right-to-left while the prefix sums left-to-right — so every char box
 /// would land mirrored (~35 pt off: span (479.568, 68, 60.432, 24), 'W'
-/// box x 479.568, 'W' ink x 514.464). For such spans the pass runs
-/// `to_chars()` on a CLONE whose bbox is [`unmap_engine_box`]'s output
-/// (raw user space), then maps each char box forward through
+/// box x 479.568, 'W' ink x 514.464). For such spans the pass resets the
+/// owned span's bbox to [`unmap_engine_box`]'s output (raw user space),
+/// runs `to_chars()`, then maps each char box forward through
 /// [`map_box_forward`] — exact for the prefix-sum chars (advance-based;
 /// the bbox only anchors the origin). The stamped path never sees a
 /// mapped span (the stamping skips 180° pages wholesale and
@@ -4059,15 +4415,7 @@ fn page_text_chars_pass(
     format: &'static str,
 ) -> Result<Vec<PageCharsData>, PagesError> {
     let doc = open(bytes, password).map_err(PagesError::Pdf)?;
-    let count = checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?;
-    let selected = match pages {
-        None => (0..count).collect::<Vec<usize>>(),
-        Some(pages) => {
-            let selected = normalize_selection(pages)?;
-            validate_selection_range(&selected, count)?;
-            selected
-        }
-    };
+    let selected = counted_selection(&doc, pages)?;
     Ok(selected
         .iter()
         .map(|&page| page_text_chars_one(&doc, page, format))
@@ -4090,8 +4438,8 @@ fn empty_chars_entry(page: usize, format: &str) -> PageCharsData {
 /// same page frame inputs as [`page_layout_one`] (tolerant here — returning
 /// [`empty_chars_entry`] on frame-read errors rather than failing closed),
 /// the same span parse (`extract_spans`), and per span the `to_chars()`
-/// decomposition — on the raw-space clone for an engine-premapped span,
-/// each char box mapped forward through the one rule.
+/// decomposition — after resetting an engine-premapped span's bbox to raw
+/// space, each char box mapped forward through the one rule.
 fn page_text_chars_one(doc: &PdfDocument, page: usize, format: &str) -> PageCharsData {
     // The frame: any error here (the page's own get_page walk included)
     // is the per-entry None rule — no frame, so the chars have no render
@@ -4117,25 +4465,26 @@ fn page_text_chars_one(doc: &PdfDocument, page: usize, format: &str) -> PageChar
     // []`, geometry intact, never an error.
     let spans = doc.extract_spans(page).unwrap_or_default();
     let mut chars = Vec::new();
-    for (span_index, span) in spans.iter().enumerate() {
+    // The spans are owned and never reused after this loop, so each is
+    // consumed in place — no `TextSpan` clone (its heap `String`s included).
+    for (span_index, mut span) in spans.into_iter().enumerate() {
         // Unmap engine-premapped spans: when `page_rotation_applied == rotation`
         // (non-zero), `to_chars` derives char x from the MAPPED bbox — unmap
-        // the clone's bbox back to raw user space first, then map each char box
+        // the span's bbox back to raw user space first, then map each char box
         // forward with the one rule.
         let mapped = rotation != 0 && span.page_rotation_applied == rotation;
-        let mut char_source = span.clone();
         if mapped {
             let raw = unmap_engine_box(
                 (span.bbox.x, span.bbox.y, span.bbox.width, span.bbox.height),
                 media,
                 rotation,
             );
-            char_source.bbox = pdf_oxide::geometry::Rect::new(raw.0, raw.1, raw.2, raw.3);
+            span.bbox = pdf_oxide::geometry::Rect::new(raw.0, raw.1, raw.2, raw.3);
         }
         // The measured flag: `to_chars`'s own gate, evaluated against the bbox
-        // `to_chars` sees (the clone's — unmapped where mapped).
-        let x_measured = span_x_measured(&char_source);
-        for (index_in_span, text_char) in char_source.to_chars().into_iter().enumerate() {
+        // `to_chars` sees (unmapped where mapped).
+        let x_measured = span_x_measured(&span);
+        for (index_in_span, text_char) in span.to_chars().into_iter().enumerate() {
             let bbox = map_box_forward(
                 (
                     text_char.bbox.x,
@@ -4257,26 +4606,35 @@ impl std::error::Error for PagesError {
 pub const PAGE_SEPARATOR: &str = "\n---\n\n";
 
 /// The `pages=` selection's shape normalization, shared by every
-/// `pages=`-taking probe: sort + dedup into document order, then the
-/// empty-selection refusal. The range check is [`validate_selection_range`]
-/// (the two markdown passes fetch the page count after this shape half via
-/// [`selected_pages`], whereas the layout/tables/images/text-chars probes
-/// check the page count first). The error strings are byte-pinned (the
+/// `pages=`-taking probe: refuse an empty selection, then borrow an already
+/// ordered selection or sort + dedup it into document order. A strictly
+/// increasing selection borrows as [`Cow::Borrowed`] (no copy); anything
+/// else returns the sorted + deduped [`Cow::Owned`]. The range check is
+/// [`validate_selection_range`] (the two markdown passes fetch the page
+/// count after this shape half via [`selected_pages`], whereas the
+/// layout/tables/images/text-chars probes check the page count first via
+/// [`counted_selection`]). The error strings are byte-pinned (the
 /// binding layer's Python tests assert them verbatim), which is why the
 /// probes share these functions rather than re-spelling the checks: the
 /// messages cannot drift apart.
-fn normalize_selection(pages: &[usize]) -> Result<Vec<usize>, PagesError> {
-    // Sort + dedup the caller's selection: duplicates would repeat a
-    // page, an unsorted one would join out of document order.
-    let mut selected: Vec<usize> = pages.to_vec();
-    selected.sort_unstable();
-    selected.dedup();
-    if selected.is_empty() {
+fn normalize_selection(pages: &[usize]) -> Result<Cow<'_, [usize]>, PagesError> {
+    // The empty-selection refusal (byte-pinned) first, then the cheap path:
+    // an already strictly increasing selection is document order as-is, so
+    // it borrows without a copy. Anything else (unsorted, duplicated) gets
+    // the sort + dedup: duplicates would repeat a page, an unsorted one
+    // would join out of document order.
+    if pages.is_empty() {
         return Err(PagesError::Pages(
             "pages= selected no pages: pass None for the whole document".into(),
         ));
     }
-    Ok(selected)
+    if pages.windows(2).all(|pair| pair[0] < pair[1]) {
+        return Ok(Cow::Borrowed(pages));
+    }
+    let mut selected = pages.to_vec();
+    selected.sort_unstable();
+    selected.dedup();
+    Ok(Cow::Owned(selected))
 }
 
 /// The range half of the shared `pages=` normalization: every selected
@@ -4292,15 +4650,45 @@ fn validate_selection_range(selected: &[usize], count: usize) -> Result<(), Page
 }
 
 /// A `pages=` selection resolved against the open document: normalized into
-/// document order ([`normalize_selection`]) and range-checked against the
-/// counted page tree ([`validate_selection_range`]). Shared by both markdown
-/// surfaces and [`page_text`] so their selection contract cannot drift; the
-/// shape half runs before the count, preserving the byte-pinned refusal precedence.
-fn selected_pages(doc: &PdfDocument, pages: &[usize]) -> Result<Vec<usize>, PagesError> {
+/// document order ([`normalize_selection`], borrowing already-sorted
+/// selections) and range-checked against the counted page tree
+/// ([`validate_selection_range`]). Shared by both markdown surfaces and
+/// [`page_text`] so their selection contract cannot drift; the shape half
+/// runs before the count, preserving the byte-pinned refusal precedence
+/// ([`counted_selection`] is the four geometry probes' reverse order). The
+/// borrow comes from `pages` alone, never from `doc`.
+fn selected_pages<'a>(
+    doc: &PdfDocument,
+    pages: &'a [usize],
+) -> Result<Cow<'a, [usize]>, PagesError> {
     let selected = normalize_selection(pages)?;
     let count = checked_page_count(doc, MAX_PAGES).map_err(PagesError::Pdf)?;
     validate_selection_range(&selected, count)?;
     Ok(selected)
+}
+
+/// The count-first selection resolution the four geometry probes share
+/// ([`page_layout_pass`], [`page_tables_pass`], [`page_images_pass`],
+/// [`page_text_chars_pass`]): count the page tree, then resolve `pages=`
+/// against it — `None` is every page in document order, `Some` is
+/// normalized ([`normalize_selection`]) and range-checked
+/// ([`validate_selection_range`]). One home for the ordering is what keeps
+/// the refusal precedence identical across the four: the page count is
+/// checked BEFORE the shape half here, the reverse of [`selected_pages`]
+/// (which the markdown/text lane's byte-pinned precedence requires).
+fn counted_selection<'a>(
+    doc: &PdfDocument,
+    pages: Option<&'a [usize]>,
+) -> Result<Cow<'a, [usize]>, PagesError> {
+    let count = checked_page_count(doc, MAX_PAGES).map_err(PagesError::Pdf)?;
+    Ok(match pages {
+        None => Cow::Owned((0..count).collect::<Vec<usize>>()),
+        Some(pages) => {
+            let selected = normalize_selection(pages)?;
+            validate_selection_range(&selected, count)?;
+            selected
+        }
+    })
 }
 
 /// One selected page's GFM markdown: the per-page conversion both markdown
@@ -4330,10 +4718,13 @@ fn per_page_pass<T>(
 ) -> Result<Vec<T>, PagesError> {
     let selected = match pages {
         Some(pages) => selected_pages(doc, pages)?,
-        None => (0..checked_page_count(doc, MAX_PAGES).map_err(PagesError::Pdf)?).collect(),
+        None => {
+            let count = checked_page_count(doc, MAX_PAGES).map_err(PagesError::Pdf)?;
+            Cow::Owned((0..count).collect::<Vec<usize>>())
+        }
     };
     let mut out = Vec::with_capacity(selected.len());
-    for page in selected {
+    for &page in selected.iter() {
         out.push(convert(doc, page)?);
     }
     Ok(out)
@@ -4632,6 +5023,42 @@ mod tests {
             markdown_pages(bytes, Some(&[1, 1, 1]), None).unwrap(),
             only_second
         );
+    }
+
+    /// The borrow fast path: `normalize_selection` hands a strictly
+    /// increasing selection straight back as [`Cow::Borrowed`] (no copy),
+    /// and only pays the sort + dedup allocation (`Cow::Owned`) when the
+    /// caller's slice actually needs it. The empty slice refuses before
+    /// either arm, byte-pinned like every selection refusal.
+    #[test]
+    fn normalize_selection_borrows_strictly_increasing_slices_and_owns_the_rest() {
+        // Strictly increasing: document order as-is, borrowed.
+        for already_sorted in [&[1][..], &[0, 1, 2], &(0..500).collect::<Vec<usize>>()] {
+            match normalize_selection(already_sorted) {
+                Ok(Cow::Borrowed(borrowed)) => assert_eq!(borrowed, already_sorted),
+                other => panic!("strictly increasing selection must borrow, got {other:?}"),
+            }
+        }
+
+        // Unsorted or duplicated: same normalized values, but owned —
+        // the allocation is the sort + dedup, not a redundant copy.
+        for needs_work in [&[2, 1, 0][..], &[0, 0, 1, 1], &[1, 0, 1]] {
+            match normalize_selection(needs_work) {
+                Ok(Cow::Owned(owned)) => {
+                    let mut expected = needs_work.to_vec();
+                    expected.sort_unstable();
+                    expected.dedup();
+                    assert_eq!(owned, expected);
+                }
+                other => panic!("unsorted/duplicated selection must own, got {other:?}"),
+            }
+        }
+
+        // The empty selection refuses before either arm, byte-pinned.
+        assert!(matches!(
+            normalize_selection(&[]),
+            Err(PagesError::Pages(what)) if what == "pages= selected no pages: pass None for the whole document"
+        ));
     }
 
     /// The per-page surface's exact join oracle: whatever the selection
@@ -5777,6 +6204,181 @@ mod tests {
         assert!(message.contains("100"), "{message}");
         assert!(message.contains("depth cap"), "{message}");
         assert!(matches!(err, PdfError::InvalidPdf(_)));
+    }
+
+    /// `]` retires an array only and `>>` a dictionary only, so the two
+    /// nesting kinds cannot borrow each other's closes: a mismatched `<<]`
+    /// leaves the dictionary open and the ceiling still fires.
+    #[test]
+    fn mismatched_array_closes_cannot_unbind_dictionary_nesting() {
+        assert!(scan_walk(&b"<<]".repeat(MAX_OBJECT_NESTING), None).is_ok());
+        let over = b"<<]".repeat(MAX_OBJECT_NESTING + 1);
+        let err = scan_walk(&over, None).unwrap_err();
+        assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+        assert!(
+            err.to_string().contains("nests arrays/dictionaries"),
+            "{err}"
+        );
+    }
+
+    /// Nested dictionaries have overlapping byte ranges, so closing each with
+    /// `>>stream` rescans their shared prefixes repeatedly. The pass refuses
+    /// once its cumulative rescans pass twice its own length; a short run of
+    /// the identical shape stays inside that ceiling.
+    #[test]
+    fn repeated_stream_dictionary_rescans_are_bounded() {
+        let rescans = |count: usize| {
+            let mut doc = b"<<]".repeat(MAX_OBJECT_NESTING);
+            doc.extend_from_slice(&b">>streamendstream".repeat(count));
+            doc
+        };
+
+        scan_walk(&rescans(3), None).unwrap();
+
+        let err = scan_walk(&rescans(100), None).unwrap_err();
+        assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+        assert!(
+            err.to_string().contains("cumulative dictionary bytes"),
+            "{err}"
+        );
+    }
+
+    fn direct_length_shared_suffix_document(count: usize, suffix_len: usize) -> Vec<u8> {
+        const LEN_WIDTH: usize = 10;
+        let mut doc = b"%PDF-1.7\n".to_vec();
+        let mut fields: Vec<(usize, usize, usize)> = Vec::new();
+        for _ in 0..count {
+            doc.extend_from_slice(b"<< /Length ");
+            let field_start = doc.len();
+            doc.extend(std::iter::repeat_n(b' ', LEN_WIDTH));
+            let field_end = doc.len();
+            doc.extend_from_slice(b" >>\nstream\nX\nendstream\n");
+            fields.push((field_start, field_end, field_end + b" >>\nstream\n".len()));
+        }
+        let suffix_start = doc.len();
+        doc.extend(std::iter::repeat_n(b' ', suffix_len));
+        // Point every declared end one byte into the shared run; each stream's
+        // real payload still ends at its immediate `endstream`, so the
+        // fallback is cheap and the walk reaches the next stream.
+        for (field_start, field_end, payload_start) in fields {
+            let len = suffix_start + 1 - payload_start;
+            let digits = format!("{len:0width$}", width = LEN_WIDTH);
+            assert!(digits.len() <= field_end - field_start);
+            doc[field_start..field_start + digits.len()].copy_from_slice(digits.as_bytes());
+        }
+        doc
+    }
+
+    /// A mismatched direct `/Length` whose end lands in a shared whitespace
+    /// run is skipped to the next token before the walk falls back to the
+    /// stream's own immediate `endstream`. Many streams can point at one run,
+    /// so the pass caps the cumulative skip at twice its own length.
+    #[test]
+    fn direct_length_checks_share_one_skip_budget() {
+        // A short run stays well inside the budget and is accepted.
+        scan_walk(&direct_length_shared_suffix_document(3, 64), None).unwrap();
+
+        // Every stream re-walks the shared run before falling back, so the
+        // cumulative skip passes twice the document and the pass refuses.
+        let err =
+            scan_walk(&direct_length_shared_suffix_document(100, 4 * 1024), None).unwrap_err();
+        assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+        assert!(
+            err.to_string().contains("cumulative bytes skipped"),
+            "{err}"
+        );
+    }
+
+    /// A valid direct `/Length` that ends before a long whitespace gap is
+    /// charged once and the walk jumps past it, so the new budget never
+    /// refuses a legal long gap.
+    #[test]
+    fn a_valid_length_over_a_long_whitespace_gap_is_accepted() {
+        let mut doc = b"%PDF-1.7\n<< /Length 1 >>\nstream\nX".to_vec();
+        doc.extend(std::iter::repeat_n(b' ', 32 * 1024));
+        doc.extend_from_slice(b"endstream\n");
+        scan_document(&doc).unwrap();
+    }
+
+    /// Length validation inside an inflated payload uses that payload's size
+    /// and a fresh counter, independently of the outer document and sibling
+    /// payloads.
+    #[test]
+    fn inflated_payload_length_checks_use_independent_budgets() {
+        let object_stream = |payload: &[u8]| {
+            stream_object(
+                b"/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode",
+                &zlib_flow(payload),
+            )
+        };
+
+        // The large outer buffer must not raise the inner payload's ceiling.
+        let mut doc = vec![b' '; 256 * 1024];
+        doc.extend_from_slice(&object_stream(&direct_length_shared_suffix_document(
+            100,
+            4 * 1024,
+        )));
+        let err = scan_document(&doc).unwrap_err();
+        assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+        assert!(
+            err.to_string().contains("cumulative bytes skipped"),
+            "{err}"
+        );
+
+        // Each small payload fits its own ceiling; their combined charge does
+        // not, so a counter shared between payloads would refuse the second.
+        let mut two_payloads = b"%PDF-1.7\n".to_vec();
+        for _ in 0..2 {
+            two_payloads.extend_from_slice(&object_stream(&direct_length_shared_suffix_document(
+                3, 256,
+            )));
+        }
+        scan_document(&two_payloads).unwrap();
+    }
+
+    /// The pass over an inflated stream payload owns its own
+    /// rescanned-dictionary ceiling: a shared one derived from the outer
+    /// document would let a large file pay for an inner payload whose rescan
+    /// work is heavy relative to its own length.
+    #[test]
+    fn an_inflated_payload_rescans_under_its_own_dictionary_budget() {
+        let payload = |count: usize| {
+            let mut payload = b"<<]".repeat(MAX_OBJECT_NESTING);
+            payload.extend_from_slice(&b">>streamendstream".repeat(count));
+            payload
+        };
+        let document = |payload: &[u8]| {
+            let objstm = stream_object(
+                b"/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode",
+                &zlib_flow(payload),
+            );
+            let mut doc = b"%PDF-1.7\n".to_vec();
+            // Padding far past the inflated payload's size: a ceiling shared
+            // with the outer walk would let the inner rescans through.
+            doc.extend_from_slice(&vec![b' '; 64 * 1024]);
+            doc.extend_from_slice(&objstm);
+            doc
+        };
+
+        scan_document(&document(&payload(3))).unwrap();
+
+        // Nine closes fit one payload's own ceiling, but two such payloads
+        // exceed it if either one inherits the other's accumulated charge.
+        let mut two_payloads = b"%PDF-1.7\n".to_vec();
+        for _ in 0..2 {
+            two_payloads.extend_from_slice(&stream_object(
+                b"/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode",
+                &zlib_flow(&payload(9)),
+            ));
+        }
+        scan_document(&two_payloads).unwrap();
+
+        let err = scan_document(&document(&payload(100))).unwrap_err();
+        assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+        assert!(
+            err.to_string().contains("cumulative dictionary bytes"),
+            "{err}"
+        );
     }
 
     /// Layer 2: a bomb hidden inside a FlateDecode object stream (the
@@ -9293,6 +9895,290 @@ mod tests {
         assert!(labels[0].as_deref().is_some_and(|l| l.len() < 20));
     }
 
+    /// A `/P` hex string of `count` copies of `unit` as UTF-16BE with BOM
+    /// (the extractor decodes it): one char here is one label scalar, and
+    /// `unit.len_utf8()` bytes of the rendered label.
+    fn utf16be_prefix(unit: char, count: usize) -> String {
+        let mut hex = String::with_capacity(4 + 4 * count + 1);
+        hex.push_str("<FEFF");
+        for _ in 0..count {
+            hex.push_str(&format!("{:04X}", unit as u32));
+        }
+        hex.push('>');
+        hex
+    }
+
+    /// The prefix half of the bounded-label law, on an exact boundary: the
+    /// prefix is measured in Unicode SCALAR values against the same 4 KiB
+    /// bound as the number render ("é" is 2 UTF-8 bytes, so the boundary
+    /// values are 8 KiB of prefix for 4,096 scalars). A prefix past the
+    /// bound bounds every page its range covers out to `None` before any
+    /// render; a prefix that fits alone but not together with the number's
+    /// render does too.
+    #[test]
+    fn page_labels_prefix_bounds_out_above_max_label_chars() {
+        // 4,096 scalars fill the bound exactly: the styleless label is the
+        // prefix, in full — never a truncated prefix.
+        let labels = page_labels(
+            labeled_pdf(
+                2,
+                &format!(
+                    " /PageLabels << /Nums [0 << /P {} >>] >>",
+                    utf16be_prefix('é', MAX_LABEL_CHARS)
+                ),
+            ),
+            None,
+        )
+        .unwrap();
+        for label in &labels {
+            let label = label.as_deref().expect("4,096 scalars is within the bound");
+            assert_eq!(label.chars().count(), MAX_LABEL_CHARS);
+            assert_eq!(label.len(), 2 * MAX_LABEL_CHARS, "é is two UTF-8 bytes");
+        }
+        // One scalar past the bound: still only 8,194 bytes of prefix, and
+        // every covered page answers None.
+        let labels = page_labels(
+            labeled_pdf(
+                2,
+                &format!(
+                    " /PageLabels << /Nums [0 << /P {} >>] >>",
+                    utf16be_prefix('é', MAX_LABEL_CHARS + 1)
+                ),
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(labels, vec![None, None]);
+        // The prefix shares the bound with the number render: 4,095 scalars
+        // plus the decimal "1" is exactly 4,096; 4,096 plus "1" bounds out.
+        let labels = page_labels(
+            labeled_pdf(
+                1,
+                &format!(
+                    " /PageLabels << /Nums [0 << /S /D /P {} >>] >>",
+                    utf16be_prefix('é', MAX_LABEL_CHARS - 1)
+                ),
+            ),
+            None,
+        )
+        .unwrap();
+        let label = labels[0].as_deref().expect("4,095 + 1 scalars fit");
+        assert_eq!(label.chars().count(), MAX_LABEL_CHARS);
+        assert!(label.ends_with('1'), "{label:?}");
+        let labels = page_labels(
+            labeled_pdf(
+                1,
+                &format!(
+                    " /PageLabels << /Nums [0 << /S /D /P {} >>] >>",
+                    utf16be_prefix('é', MAX_LABEL_CHARS)
+                ),
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(labels, vec![None]);
+    }
+
+    /// The document-wide ceiling, on an exact boundary: 2,048 pages covered
+    /// by one 4,096-scalar styleless `é` prefix emit exactly
+    /// [`MAX_TOTAL_LABEL_BYTES`] (16 MiB) of UTF-8 and succeed; one more page
+    /// adds one byte and fails the WHOLE call closed with `InvalidPdf`, never
+    /// a partially rendered list. The multibyte prefix also proves that this
+    /// ceiling counts UTF-8 bytes, not the per-label bound's Unicode scalars.
+    #[test]
+    fn page_labels_total_output_ceiling_fails_closed() {
+        let prefix = "é".repeat(MAX_LABEL_CHARS);
+        let encoded_prefix = utf16be_prefix('é', MAX_LABEL_CHARS);
+        let label_count = MAX_TOTAL_LABEL_BYTES / prefix.len();
+        let exact = format!(" /PageLabels << /Nums [0 << /P {encoded_prefix} >>] >>");
+        let labels = page_labels(labeled_pdf(label_count, &exact), None).unwrap();
+        assert_eq!(labels.len(), label_count);
+        assert_eq!(labels.len() * prefix.len(), MAX_TOTAL_LABEL_BYTES);
+        assert!(
+            labels
+                .iter()
+                .all(|label| label.as_deref() == Some(prefix.as_str())),
+            "every page carries the 4,096-scalar prefix in full"
+        );
+
+        // The last page's range is one byte long: the total becomes
+        // 16 MiB + 1 and the call refuses.
+        let over = format!(
+            " /PageLabels << /Nums [0 << /P {encoded_prefix} >> {label_count} << /P (b) >>] >>"
+        );
+        let Err(err) = page_labels(labeled_pdf(label_count + 1, &over), None) else {
+            panic!("16 MiB + 1 of page labels must fail closed");
+        };
+        assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+        assert!(
+            err.to_string().contains(&MAX_TOTAL_LABEL_BYTES.to_string()),
+            "the refusal names the ceiling: {err}"
+        );
+    }
+
+    /// The extraction seam's prefix ceiling: repeated `/Nums` references
+    /// to ONE indirect label dictionary make the engine decode a fresh
+    /// owned prefix per reference, so the render bounds alone cannot stop
+    /// a one-page file retaining R copies of a large `/P`. The guard
+    /// refuses the document before extraction with `InvalidPdf` naming the
+    /// ceiling — never the extractor's all-`None` masking — while one
+    /// reference fewer stays at or under the ceiling and the oversized prefix
+    /// then bounds out per page.
+    #[test]
+    fn page_labels_shared_prefix_references_fail_closed_before_extraction() {
+        let chars_per_prefix = 32 * 1024;
+        // UTF-16BE: at most three decoded UTF-8 bytes per scalar.
+        let cases = [
+            (utf16be_prefix('a', chars_per_prefix), 3 * chars_per_prefix),
+            (
+                // Half PDFDocEncoding 0x80 (U+2022, three UTF-8 bytes),
+                // half ASCII: 32 KiB raw charges as exactly 64 KiB decoded.
+                format!(
+                    "<{}{}>",
+                    "80".repeat(chars_per_prefix / 2),
+                    "61".repeat(chars_per_prefix / 2)
+                ),
+                2 * chars_per_prefix,
+            ),
+        ];
+        let shared_prefix_pdf = |references: usize, prefix: &str, nested: bool| {
+            let nums = (0..references)
+                .map(|start| format!("{start} 4 0 R"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let (page_labels, extra_objects) = if nested {
+                (
+                    "/PageLabels 5 0 R".to_string(),
+                    vec![
+                        b"<< /Kids [6 0 R] >>".to_vec(),
+                        format!("<< /Nums [{nums}] >>").into_bytes(),
+                    ],
+                )
+            } else {
+                (format!("/PageLabels << /Nums [{nums}] >>"), Vec::new())
+            };
+            let mut objects: Vec<Vec<u8>> = vec![
+                format!("<< /Type /Catalog /Pages 2 0 R {page_labels} >>").into_bytes(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_vec(),
+                format!("<< /S /D /P {prefix} >>").into_bytes(),
+            ];
+            objects.extend(extra_objects);
+            let objects: Vec<&[u8]> = objects.iter().map(|object| object.as_slice()).collect();
+            objects_pdf(&objects)
+        };
+
+        // The same amplification is hostile in a direct root `/Nums` and in
+        // the standard indirect `/Kids` form: both must reach the budget.
+        for nested in [false, true] {
+            for (prefix, decoded_per_prefix) in &cases {
+                let references = MAX_PAGE_LABEL_PREFIX_BYTES / decoded_per_prefix + 1;
+                let err =
+                    page_labels(shared_prefix_pdf(references, prefix, nested), None).unwrap_err();
+                assert!(matches!(err, PdfError::InvalidPdf(_)), "{err}");
+                assert!(
+                    err.to_string()
+                        .contains(&MAX_PAGE_LABEL_PREFIX_BYTES.to_string()),
+                    "the refusal names the ceiling: {err}"
+                );
+
+                // One reference fewer stays at or under the ceiling (exactly at
+                // it for the PDFDocEncoding case): extraction runs, and the
+                // 32,768-scalar prefix bounds every page out to None.
+                assert_eq!(
+                    page_labels(shared_prefix_pdf(references - 1, prefix, nested), None).unwrap(),
+                    vec![None]
+                );
+            }
+        }
+    }
+
+    /// The forward cursor resolves the covering rule exactly as the naive
+    /// per-page reverse scan does — the pre-cursor rule kept here as the
+    /// oracle — over every shape a stable-sorted tree can produce:
+    /// duplicated start pages (last in traversal order wins), a leading
+    /// gap, a range past the last page, adjacent ranges, and no ranges at
+    /// all.
+    #[test]
+    fn page_labels_cursor_matches_the_naive_covering_scan() {
+        fn range(start_page: usize, style: PageLabelStyle, prefix: Option<&str>) -> PageLabelRange {
+            PageLabelRange {
+                start_page,
+                style,
+                prefix: prefix.map(str::to_string),
+                start_value: 1,
+            }
+        }
+        fn naive_label(ranges: &[PageLabelRange], page: usize) -> Option<String> {
+            let range = ranges.iter().rev().find(|r| r.start_page <= page)?;
+            let number = range.start_value as u64 + (page - range.start_page) as u64;
+            let rendered = render_label_number(range.style, number)?;
+            Some(match range.prefix.as_deref() {
+                Some(prefix) => format!("{prefix}{rendered}"),
+                None => rendered,
+            })
+        }
+
+        let shapes: Vec<(usize, Vec<PageLabelRange>)> = vec![
+            (0, vec![range(0, PageLabelStyle::Decimal, None)]),
+            (5, Vec::new()),
+            (
+                6,
+                vec![
+                    range(0, PageLabelStyle::Decimal, None),
+                    range(0, PageLabelStyle::RomanLower, None),
+                    range(2, PageLabelStyle::AlphaUpper, Some("p-")),
+                    range(2, PageLabelStyle::None, Some("dup")),
+                    range(4, PageLabelStyle::None, Some("x")),
+                    range(9, PageLabelStyle::Decimal, Some("never")),
+                ],
+            ),
+            (4, vec![range(3, PageLabelStyle::Decimal, Some("late"))]),
+            (
+                3,
+                vec![
+                    range(0, PageLabelStyle::AlphaLower, Some("")),
+                    range(1, PageLabelStyle::Decimal, None),
+                    range(2, PageLabelStyle::RomanUpper, Some("r")),
+                ],
+            ),
+        ];
+        for (page_count, ranges) in shapes {
+            let expected: Vec<Option<String>> = (0..page_count)
+                .map(|page| naive_label(&ranges, page))
+                .collect();
+            assert_eq!(
+                render_page_labels(&ranges, page_count).unwrap(),
+                expected,
+                "ranges:{ranges:?}"
+            );
+        }
+    }
+
+    /// Large page and range counts complete cleanly, every page answered from
+    /// its own range: 2,048 pages declared as 2,048 ranges is the shape that
+    /// turned the per-page reverse scan into ~2M range visits across the
+    /// document.
+    #[test]
+    fn page_labels_many_pages_and_ranges_complete_cleanly() {
+        let count = 2048;
+        let nums: Vec<String> = (0..count)
+            .map(|page| format!("{page} << /S /D /St {} /P (p{page}-) >>", page + 1))
+            .collect();
+        let labels = page_labels(
+            labeled_pdf(
+                count,
+                &format!(" /PageLabels << /Nums [{}] >>", nums.join(" ")),
+            ),
+            None,
+        )
+        .unwrap();
+        let expected: Vec<Option<String>> = (0..count)
+            .map(|page| Some(format!("p{page}-{}", page + 1)))
+            .collect();
+        assert_eq!(labels, expected);
+    }
+
     /// The alpha style is bijective base-26 (no zero glyph): 26 is "Z",
     /// 27 wraps to "AA". Roman is bounded at [`MAX_LABEL_CHARS`] on the
     /// u64 render: 4000 is "mmmm" (the engine's subtractive table, one "m"
@@ -11181,6 +12067,23 @@ mod tests {
             .collect()
     }
 
+    /// Helper: the union law's box — the smallest `(x, y, w, h)` holding
+    /// every char box, which a span's chars must reproduce as the span's
+    /// own mapped box.
+    fn char_union(chars: &[TextCharBox]) -> (f32, f32, f32, f32) {
+        let left = chars.iter().map(|c| c.bbox.0).fold(f32::INFINITY, f32::min);
+        let bottom = chars.iter().map(|c| c.bbox.1).fold(f32::INFINITY, f32::min);
+        let right = chars
+            .iter()
+            .map(|c| c.bbox.0 + c.bbox.2)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let top = chars
+            .iter()
+            .map(|c| c.bbox.1 + c.bbox.3)
+            .fold(f32::NEG_INFINITY, f32::max);
+        (left, bottom, right - left, top - bottom)
+    }
+
     /// Render-anchored CHAR oracle: a plain fixture (no `text_rise` —
     /// `to_chars` puts every glyph at `span.bbox.y`, so a super/sub span's
     /// ink is not in its char boxes), cap-height glyphs ('H', no
@@ -11276,26 +12179,8 @@ mod tests {
         // mapped span box (page_layout's)
         let layout = page_layout(bytes, None, None, "pdf").unwrap().remove(0);
         let span_box = layout.spans[0].bbox;
-        let union = (
-            page.chars
-                .iter()
-                .map(|c| c.bbox.0)
-                .fold(f32::INFINITY, f32::min),
-            page.chars
-                .iter()
-                .map(|c| c.bbox.1)
-                .fold(f32::INFINITY, f32::min),
-            page.chars
-                .iter()
-                .map(|c| c.bbox.0 + c.bbox.2)
-                .fold(f32::NEG_INFINITY, f32::max),
-            page.chars
-                .iter()
-                .map(|c| c.bbox.1 + c.bbox.3)
-                .fold(f32::NEG_INFINITY, f32::max),
-        );
         assert_box_near(
-            (union.0, union.1, union.2 - union.0, union.3 - union.1),
+            char_union(&page.chars),
             span_box,
             0.01,
             "the union law on the 180 page",
@@ -11303,6 +12188,62 @@ mod tests {
         // and every char is the prefix-sum arm (the stamping skips 180
         // wholesale — the skip set coincides with the mapped set)
         assert!(page.chars.iter().all(|c| !c.x_measured));
+    }
+
+    /// The mapped arm at the quarter angles (the 180 pin's sibling): a
+    /// rotated-content run on a `/Rotate 90`/`270` page is engine-premapped
+    /// (`page_rotation_applied == rotation`), so its chars ride the unmap →
+    /// `to_chars` → forward-map path. Pinned against `page_layout`'s own
+    /// unmap → forward path for the same run: the char boxes tile ONE
+    /// advance-axis strip (one font-size wide perpendicular, contiguous
+    /// along the advance) whose union IS the span box `page_layout`
+    /// declares. Skipping the unmap breaks both halves — measured at 90°,
+    /// the boxes land 36 pt off and twice as wide (x 263.976, w 48.024
+    /// instead of x 300.0, w 24.0). The render is NOT the oracle here: a
+    /// rotated-content run's declared box is the documented flattened-box
+    /// mismatch, pinned as deliberately wrong against the ink by
+    /// `the_oracle_pins_the_sideways_run_s_documented_mismatch`, so the
+    /// cross-surface union law is this arm's honest check.
+    #[test]
+    fn chars_a_rotated_run_on_a_quarter_angle_page_unmaps_onto_the_span_box() {
+        let sideways = "BT /F1 24 Tf 0 1 -1 0 300 300 Tm (Side) Tj ET";
+        for rotation in [90, 270] {
+            let bytes = layout_pdf(sideways, &format!("/Rotate {rotation}"));
+            let doc = PdfDocument::from_bytes(bytes.clone()).unwrap();
+            let page = page_text_chars_bytes(&doc).remove(0);
+            assert_eq!(
+                page.chars.iter().map(|c| c.ch).collect::<String>(),
+                "Side",
+                "rotation {rotation}"
+            );
+            // a mapped span is never stamped: its chars are the prefix-sum arm
+            assert!(
+                page.chars.iter().all(|c| !c.x_measured),
+                "rotation {rotation}: a mapped span's chars are the prefix-sum arm"
+            );
+            // the boxes tile one strip: a shared perpendicular origin and
+            // extent (the font size), contiguous along the advance axis
+            for pair in page.chars.windows(2) {
+                let (first, next) = (pair[0].bbox, pair[1].bbox);
+                assert!(
+                    near(first.0, next.0, 0.001) && near(first.2, next.2, 0.001),
+                    "rotation {rotation}: one strip, {first:?} then {next:?}"
+                );
+                assert!(
+                    near(first.1 + first.3, next.1, 0.001) || near(next.1 + next.3, first.1, 0.001),
+                    "rotation {rotation}: contiguous advances, {first:?} then {next:?}"
+                );
+            }
+            // the union law: the strip IS the span box page_layout declares
+            // for the same run (its own unmap → forward path)
+            let layout = page_layout(bytes, None, None, "pdf").unwrap().remove(0);
+            assert_box_near(
+                char_union(&page.chars),
+                layout.spans[0].bbox,
+                0.01,
+                &format!("rotation {rotation}: the union law on a mapped run"),
+            );
+        }
     }
 
     /// WMode-1 pin: every char carries `wmode: 1`, `x_measured: false`
@@ -11361,21 +12302,7 @@ mod tests {
         let chars = &page.chars;
 
         // union over a range, the general form
-        let union = |range: std::ops::Range<usize>| {
-            let slice = &chars[range];
-            (
-                slice.iter().map(|c| c.bbox.0).fold(f32::INFINITY, f32::min),
-                slice.iter().map(|c| c.bbox.1).fold(f32::INFINITY, f32::min),
-                slice
-                    .iter()
-                    .map(|c| c.bbox.0 + c.bbox.2)
-                    .fold(f32::NEG_INFINITY, f32::max),
-                slice
-                    .iter()
-                    .map(|c| c.bbox.1 + c.bbox.3)
-                    .fold(f32::NEG_INFINITY, f32::max),
-            )
-        };
+        let union = |range: std::ops::Range<usize>| char_union(&chars[range]);
         // closed form == union on the LTR fixture (consecutive boxes)
         let closed_form = |range: std::ops::Range<usize>| {
             let slice = &chars[range];
@@ -11392,8 +12319,8 @@ mod tests {
             assert!(
                 near(u.0, f.0, 0.01)
                     && near(u.1, f.1, 0.01)
-                    && near(u.2 - u.0, f.3, 0.01)
-                    && near(u.3 - u.1, f.2, 0.01),
+                    && near(u.2, f.3, 0.01)
+                    && near(u.3, f.2, 0.01),
                 "{range:?}: the closed form is the union's telescoping: {f:?} vs {u:?}"
             );
         }
@@ -11401,7 +12328,7 @@ mod tests {
         // 'e' and 'l'
         let mid = union(1..3);
         assert_box_near(
-            (mid.0, mid.1, mid.2 - mid.0, mid.3 - mid.1),
+            mid,
             (
                 chars[1].bbox.0,
                 700.0,
@@ -11415,7 +12342,7 @@ mod tests {
         let layout = page_layout(bytes, None, None, "pdf").unwrap().remove(0);
         let whole = union(0..5);
         assert_box_near(
-            (whole.0, whole.1, whole.2 - whole.0, whole.3 - whole.1),
+            whole,
             layout.spans[0].bbox,
             0.01,
             "the whole-span union == the span's mapped box (LTR)",
@@ -11498,21 +12425,31 @@ mod tests {
             raw_chars.len()
         );
 
-        // the pages= selection laws
+        // Every selection spelling projects the whole-document output:
+        // ascending and unsorted forms, duplicates, and one page.
         let bytes = two_page_pdf("Alpha page text", "Beta page text");
-        let pages = page_text_chars(bytes.clone(), Some(&[1, 0]), None, "pdf").unwrap();
+        let whole = page_text_chars(bytes.clone(), None, None, "pdf").unwrap();
+        for selection in [&[0, 1][..], &[1, 0], &[0, 0, 1, 1]] {
+            assert_eq!(
+                page_text_chars(bytes.clone(), Some(selection), None, "pdf").unwrap(),
+                whole,
+                "selection {selection:?}"
+            );
+        }
         assert_eq!(
-            pages.iter().map(|p| p.page_index).collect::<Vec<_>>(),
-            [0, 1]
+            page_text_chars(bytes.clone(), Some(&[1]), None, "pdf").unwrap(),
+            vec![whole[1].clone()]
         );
-        assert!(matches!(
-            page_text_chars(bytes.clone(), Some(&[]), None, "pdf"),
-            Err(PagesError::Pages(_))
-        ));
-        assert!(matches!(
-            page_text_chars(bytes, Some(&[9]), None, "pdf"),
-            Err(PagesError::Pages(_))
-        ));
+        let empty = page_text_chars(bytes.clone(), Some(&[]), None, "pdf").unwrap_err();
+        assert_eq!(
+            empty.to_string(),
+            "pages= selected no pages: pass None for the whole document"
+        );
+        let out_of_range = page_text_chars(bytes, Some(&[9]), None, "pdf").unwrap_err();
+        assert_eq!(
+            out_of_range.to_string(),
+            "page index 9 is out of range for a 2-page document (pages= is 0-based)"
+        );
         // the encrypted door: fail closed, before any content walk
         let locked = encrypted_pdf("torque", "owner-pw");
         assert!(matches!(
@@ -11915,6 +12852,33 @@ mod tests {
         assert!(
             err.to_string().contains("nests arrays/dictionaries"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn prescan_falls_back_to_endstream_when_length_is_indirect() {
+        // An indirect `/Length` is unresolvable to the byte walk, so the stream
+        // extent comes from `endstream`; the engine resolves the reference, so
+        // a document using one still opens and extracts.
+        let content = b"BT /F1 12 Tf 50 700 Td (Indirect length) Tj ET";
+        let mut stream = b"<< /Length 6 0 R >>\nstream\n".to_vec();
+        stream.extend_from_slice(content);
+        stream.extend_from_slice(b"\nendstream");
+        let length_object = content.len().to_string().into_bytes();
+        let pdf = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> \
+               /MediaBox [0 0 612 792] /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &stream,
+            &length_object,
+        ]);
+
+        scan_document(&pdf).unwrap();
+        assert_eq!(
+            extract(pdf, None).unwrap().pages,
+            vec!["Indirect length".to_string()]
         );
     }
 

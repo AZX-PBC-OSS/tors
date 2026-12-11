@@ -20,13 +20,29 @@
   the 256 MiB peak-RSS ceiling with no payload bytes in the output.
 - Bounded ``sniff(data)`` memory usage: sniffing a valid OOXML package with
   a 300 MiB deflated document body resolves ``Format.DOCX`` without inflating
-  the body, and sniffing a crafted ZIP whose ``[Content_Types].xml`` declares
-  100 bytes while inflating to 200 MiB returns ``None`` cleanly — both with
-  incremental Linux ``VmHWM`` growth under 16 MiB.
+  the body, sniffing a crafted ZIP whose ``[Content_Types].xml`` declares
+  100 bytes while inflating to 200 MiB returns ``None`` cleanly, and dense
+  ZIP32 / ZIP64 signature floods that exhaust direct EOCD scan budgets build
+  their bounded fallback indexes cleanly — all with incremental Linux
+  ``VmHWM`` growth under 16 MiB.
+- Streaming ``html_title`` decoding: a 24 MiB windows-1252 page whose title
+  closes in its first hundred bytes answers without transcoding the body, so
+  the child's peak-RSS growth stays far below the document's decoded size.
 - The ``.msg`` geometry read policy: an OLE container under ``format=None``
   meters at the 32 MiB engine ceiling (never the PDF lane's 512 MiB
   backstop), while an explicit ``format="msg"`` answers the single-flow
   unit without reading the body at all.
+- Zero-copy ``data=`` reads: a caller's ``bytes`` buffer reaches the
+  borrow-only lanes and pre-engine refusals as a borrow, so
+  ``html_title(data=...)``, pre-engine conversion/explicit-budget/structure
+  refusals, and a no-geometry ``format=`` fast path all peak far below the
+  buffer size (the pdf and office lanes are excluded here because their
+  readers require an owned buffer).
+- Shared binding views: eight HELD answers from a ``PageImagesData`` /
+  ``XlsxStructure`` / ``DocxStructure`` / ``HtmlStructure`` getter cost the
+  wrapper handles, not eight copies of the payload, and a leaf retained across
+  repeated parse-extract-retain-drop cycles (parent and siblings dropped,
+  collected) still answers exactly what it answered while the parent lived.
 
 Subprocess tests run in disposable child interpreters with explicit
 timeouts so a regression fails loudly with captured output rather than
@@ -54,14 +70,22 @@ from tors_documents import (
     page_layout,
     page_tables,
     page_text_chars,
+    pdf_classify,
     to_markdown,
     to_text,
 )
 
 from documents import (
     ENGINES_CORPUS,
+    generate_docx_blocks,
+    generate_docx_shared_leaves,
+    generate_html_nodes,
+    generate_html_shared_leaves,
     generate_msg_structure,
     generate_msg_with_attachment,
+    generate_pdf_layout_gradient_images,
+    generate_pdf_pages,
+    generate_xlsx_inline_text,
     generate_xlsx_shared_text,
 )
 
@@ -1182,6 +1206,137 @@ class TestMsgGeometryReadPolicy:
             page_geometry(str(directory), format="msg")
 
 
+# --- zero-copy data= reads ----------------------------------------------------
+
+# The caller's buffer every probe below holds: far over the 32 MiB default
+# input ceiling and over the 64 KiB sniff prefix, so a binding that copied it
+# up front (the pre-fix `bytes.to_vec()` on every `Source::Data` call) would
+# show the whole buffer again in the child's incremental peak RSS.
+_ZERO_COPY_BUFFER_BYTES = 48 * 1024 * 1024
+
+# Incremental VmHWM ceiling around one `data=` call (16 MiB): every case below
+# borrows the buffer, so the only growth the call can cause is its own answer.
+_ZERO_COPY_RSS_DELTA_CAP_KIB = 16_384
+
+_ZERO_COPY_CHILD = (
+    peak_rss.CHILD_PEAK_KIB
+    + """\
+import sys
+from tors_documents import document_structure, html_title, page_geometry, to_markdown
+
+case = sys.argv[1]
+size = int(sys.argv[2])
+# Build a small complete document, then repeat it with ONE document-sized
+# allocation. Concatenating document-sized pieces here would raise VmHWM before
+# the baseline and mask the very caller-buffer copy this measurement must catch.
+# The title closes in the first unit, so the scan never reads the repeated body.
+head = b"<html><head><title>Report Q3</title></head><body>"
+tail = b"</body></html>"
+unit = head + b"x" * (1024 - len(head) - len(tail)) + tail
+payload = unit * (size // len(unit))
+assert len(payload) == size, len(payload)
+
+before_kib, _ = _peak_kib()
+if case == "html-title":
+    answer = html_title(data=payload)
+    assert answer == "Report Q3", f"unexpected title: {answer!r}"
+    detail = "outcome=title"
+elif case == "conversion-refusal":
+    try:
+        to_markdown(data=payload, format="html", pages=[0])
+    except ValueError as err:
+        assert "pages=" in str(err), str(err)
+        detail = "outcome=pages-refusal"
+    else:
+        raise SystemExit("pages= on an HTML document must be refused")
+elif case == "explicit-budget-refusal":
+    try:
+        to_markdown(data=payload, format="html", max_bytes=1024)
+    except ValueError as err:
+        assert "an explicit max_bytes is binding" in str(err), str(err)
+        detail = "outcome=explicit-budget-refusal"
+    else:
+        raise SystemExit("a 48 MiB input must meet an explicit 1024-byte budget")
+elif case == "structure-refusal":
+    try:
+        document_structure(data=payload, format="html")
+    except ValueError as err:
+        assert "input ceiling" in str(err), str(err)
+        detail = "outcome=ceiling-refusal"
+    else:
+        raise SystemExit("a 48 MiB structure input must meet the ceiling")
+elif case == "geometry-no-geometry":
+    answer = page_geometry(data=payload, format="html")
+    assert answer == [None], f"unexpected geometry answer: {answer!r}"
+    detail = "outcome=single-unit"
+else:
+    raise SystemExit(f"unknown case {case}")
+after_kib, source = _peak_kib()
+delta_kib = after_kib - before_kib
+print(
+    f"case={case} {detail} before={before_kib} after={after_kib} "
+    f"delta={delta_kib} kB source={source}"
+)
+"""
+)
+
+
+def _parse_zero_copy_report(report: str, case: str) -> tuple[int, str]:
+    """Parse the probe child's incremental ``delta`` (KiB) and RSS ``source``."""
+    found = re.search(
+        rf"^case={re.escape(case)} \S+ before=\d+ after=\d+ delta=(-?\d+) kB source=(\w+)$",
+        report,
+        re.M,
+    )
+    assert found, f"the {case} probe did not report its peak RSS:\n{report}"
+    return int(found.group(1)), found.group(2)
+
+
+class TestDataLaneIsZeroCopy:
+    """A ``data=`` call hands the caller's immutable buffer to the borrow-only
+    lanes and to the pre-engine refusals in place: the whole-buffer copy the
+    pre-fix read made unconditionally shows up as the buffer's own size in the
+    child's incremental peak RSS, which these bounds exclude.
+
+    The pdf and office lanes are deliberately absent: their readers take an
+    owned buffer, so they are where the copy legitimately happens (and the
+    conversion tests above pin that they still convert)."""
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "html-title",
+            "conversion-refusal",
+            "explicit-budget-refusal",
+            "structure-refusal",
+            "geometry-no-geometry",
+        ],
+        ids=[
+            "html_title-data",
+            "conversion-pre-engine-refusal",
+            "conversion-explicit-budget-refusal",
+            "structure-pre-engine-refusal",
+            "geometry-no-geometry-fast-path",
+        ],
+    )
+    def test_the_caller_buffer_is_borrowed_not_copied(self, case: str) -> None:
+        done = _run_subprocess(
+            _ZERO_COPY_CHILD, case, str(_ZERO_COPY_BUFFER_BYTES), timeout=120.0
+        )
+        report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+        assert done.returncode not in _KILLED_RCS, f"the {case} probe died by signal:\n{report}"
+        assert done.returncode == 0, f"the {case} probe failed:\n{report}"
+
+        delta_kib, source = _parse_zero_copy_report(done.stdout, case)
+        peak_rss.skip_unmeasurable_peak(source)
+        assert delta_kib < _ZERO_COPY_RSS_DELTA_CAP_KIB, (
+            f"{case} grew VmHWM by {delta_kib} KiB on a "
+            f"{_ZERO_COPY_BUFFER_BYTES // (1024 * 1024)} MiB data= buffer "
+            f"(cap {_ZERO_COPY_RSS_DELTA_CAP_KIB} KiB): the read copied the "
+            f"caller's bytes:\n{report}"
+        )
+
+
 # --- bounded sniff memory usage ----------------------------------------------
 
 # Incremental VmHWM ceiling around a single `sniff(data)` call (16 MiB):
@@ -1292,3 +1447,435 @@ class TestSniffStaysMemoryBounded:
             f"sniff grew VmHWM by {delta_kib} KiB on a 200 MiB lying [Content_Types].xml "
             f"(cap {_SNIFF_RSS_DELTA_CAP_KIB} KiB):\n{report}"
         )
+
+    def test_sniff_dense_zip32_signature_flood_stays_memory_bounded(
+        self, tmp_path: Path
+    ) -> None:
+        """A ~24 MiB ZIP-prefixed buffer dense with central-directory
+        signatures followed by a signature-free gap and multi-decoy ZIP32
+        EOCDs enters ``sniff_zip_bounded``, exhausts the direct scan budget,
+        and builds the stride-spaced sparse index while staying well under the
+        RSS cap (an unbounded ``Vec<usize>`` would allocate >40 MiB)."""
+        stub = b"PK\x03\x04" + b"\x00" * 28
+        dense_bytes = 20 * 1024 * 1024
+        gap_start = len(stub) + dense_bytes
+        gap_bytes = 4 * 1024 * 1024
+        eocd = b"PK\x05\x06" + struct.pack("<HHHHIIH", 0, 0, 1, 1, 0, gap_start, 0)
+        path = tmp_path / "zip32_sig_flood.bin"
+        with path.open("wb") as handle:
+            handle.write(stub)
+            chunk = b"PK\x01\x02" * (256 * 1024)
+            for _ in range(dense_bytes // len(chunk)):
+                handle.write(chunk)
+            handle.write(b"\x00" * gap_bytes)
+            handle.write(eocd * 10)
+
+        done = _run_subprocess(_SNIFF_MEMORY_CHILD, str(path), timeout=30.0)
+        report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+        assert done.returncode not in _KILLED_RCS, f"sniff child died by signal:\n{report}"
+        assert done.returncode == 0, f"sniff child failed:\n{report}"
+
+        detected, delta_kib, source = _parse_sniff_memory_report(done.stdout)
+        assert detected == "None", (
+            f"expected None for dense ZIP32 signature flood, got {detected!r}:\n{report}"
+        )
+        peak_rss.skip_unmeasurable_peak(source)
+        assert delta_kib < _SNIFF_RSS_DELTA_CAP_KIB, (
+            f"sniff grew VmHWM by {delta_kib} KiB on a 24 MiB ZIP32 signature flood "
+            f"(cap {_SNIFF_RSS_DELTA_CAP_KIB} KiB):\n{report}"
+        )
+
+    def test_sniff_dense_zip64_signature_flood_stays_memory_bounded(
+        self, tmp_path: Path
+    ) -> None:
+        """A ZIP-prefixed buffer holding 1.2M minimal 56-byte ZIP64 EOCD
+        records followed by a signature-free gap and multi-decoy ZIP64
+        locators enters ``sniff_zip_bounded``, exhausts the direct scan
+        budget, and builds the bounded first-match-per-locator map without
+        unbounded growth (an unbounded ``Vec<(usize, usize)>`` would allocate
+        >19 MiB)."""
+        stub = b"PK\x03\x04" + b"\x00" * 28
+        record = b"PK\x06\x06" + struct.pack("<QHHIIQQQQ", 44, 45, 45, 0, 0, 0, 0, 0, 0)
+        assert len(record) == 56
+        dense_records = 1_200_000
+        dense_bytes = dense_records * len(record)
+        gap_start = len(stub) + dense_bytes
+        gap_bytes = 8 * 1024 * 1024
+        locator = b"PK\x06\x07" + struct.pack("<IQI", 0, gap_start, 1)
+        sentinel_eocd = b"PK\x05\x06" + struct.pack(
+            "<HHHHIIH", 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0
+        )
+        path = tmp_path / "zip64_sig_flood.bin"
+        with path.open("wb") as handle:
+            handle.write(stub)
+            chunk_records = 20_000
+            chunk = record * chunk_records
+            for _ in range(dense_records // chunk_records):
+                handle.write(chunk)
+            handle.write(b"\x00" * gap_bytes)
+            handle.write((locator + sentinel_eocd) * 12)
+
+        done = _run_subprocess(_SNIFF_MEMORY_CHILD, str(path), timeout=30.0)
+        report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+        assert done.returncode not in _KILLED_RCS, f"sniff child died by signal:\n{report}"
+        assert done.returncode == 0, f"sniff child failed:\n{report}"
+
+        detected, delta_kib, source = _parse_sniff_memory_report(done.stdout)
+        assert detected == "None", (
+            f"expected None for dense ZIP64 signature flood, got {detected!r}:\n{report}"
+        )
+        peak_rss.skip_unmeasurable_peak(source)
+        assert delta_kib < _SNIFF_RSS_DELTA_CAP_KIB, (
+            f"sniff grew VmHWM by {delta_kib} KiB on a 72 MiB ZIP64 signature flood "
+            f"(cap {_SNIFF_RSS_DELTA_CAP_KIB} KiB):\n{report}"
+        )
+
+
+# --- Streaming HTML title decoding ------------------------------------------
+
+
+# Per-lane incremental VmHWM ceilings for a 24 MiB windows-1252 page whose
+# title closes in the head (an eager transcode expands to 48 MiB of UTF-8,
+# peaking at ~48 MiB on the borrowed data lane and ~72 MiB on the path lane):
+# each cap leaves >30 MiB margin below the eager-transcode regression while
+# staying tight to its own lane's honest baseline (~0 MiB on data, ~24 MiB on
+# path).
+_HTML_TITLE_RSS_DELTA_CAPS_KIB: dict[str, int] = {
+    "data": 16 * 1024,
+    "path": 40 * 1024,
+}
+
+_HTML_TITLE_MEMORY_CHILD = (
+    peak_rss.CHILD_PEAK_KIB
+    + """\
+import sys
+from tors_documents import html_title
+
+lane, path = sys.argv[1], sys.argv[2]
+if lane == "data":
+    # The caller's buffer is materialized before the window: the bound is what
+    # the call adds on top of bytes the caller already holds.
+    with open(path, "rb") as handle:
+        call = {"data": handle.read()}
+else:
+    call = {"path": path}
+before_kib, _ = _peak_kib()
+title = html_title(**call, max_bytes=64 * 1024 * 1024)
+after_kib, source = _peak_kib()
+delta_kib = after_kib - before_kib
+assert title == "Report Q3", f"unexpected title: {title!r}"
+print(f"title_ok=1 before={before_kib} after={after_kib} delta={delta_kib} kB source={source}")
+"""
+)
+
+
+def _parse_html_title_memory_report(report: str) -> tuple[int, str]:
+    """Parse the child's incremental ``delta`` (KiB) and RSS ``source``."""
+    found = re.search(r"title_ok=1 before=\d+ after=\d+ delta=(-?\d+) kB source=(\w+)", report)
+    assert found, f"the html_title child did not report its outcome and peak RSS:\n{report}"
+    return int(found.group(1)), found.group(2)
+
+
+class TestHtmlTitleTranscodeStaysBounded:
+    """``html_title`` scans a transcoded document as it decodes it, so a title
+    that closes in the head never allocates the body's UTF-8 expansion — and
+    the ``data=`` lane borrows the caller's buffer for the same scan rather
+    than copying it first."""
+
+    @pytest.mark.parametrize("lane", ["path", "data"], ids=["path", "data"])
+    def test_early_title_on_a_large_legacy_document_never_transcodes_the_body(
+        self, tmp_path: Path, lane: str
+    ) -> None:
+        path = tmp_path / "large_legacy.html"
+        # 24 MiB of windows-1252 ``é``: two UTF-8 bytes each once decoded, so an
+        # eager whole-document transcode would peak around 72 MiB (the read plus
+        # 48 MiB of text) on the path lane and 48 MiB on the borrowed data lane;
+        # the title closes immediately.
+        with path.open("wb") as handle:
+            handle.write(
+                b'<html><head><meta charset="windows-1252"><title>Report Q3</title></head>'
+                b"<body><p>"
+            )
+            chunk = b"\xe9" * (1024 * 1024)
+            for _ in range(24):
+                handle.write(chunk)
+            handle.write(b"</p></body></html>")
+        assert path.stat().st_size > 24 * 1024 * 1024, "the fixture lost its bulk"
+
+        done = _run_subprocess(_HTML_TITLE_MEMORY_CHILD, lane, str(path), timeout=60.0)
+        report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+        assert done.returncode not in _KILLED_RCS, f"html_title child died by signal:\n{report}"
+        assert done.returncode == 0, f"html_title child failed:\n{report}"
+
+        delta_kib, source = _parse_html_title_memory_report(done.stdout)
+        peak_rss.skip_unmeasurable_peak(source)
+        cap_kib = _HTML_TITLE_RSS_DELTA_CAPS_KIB[lane]
+        assert delta_kib < cap_kib, (
+            f"html_title ({lane}=) grew VmHWM by {delta_kib} KiB on a 24 MiB "
+            f"windows-1252 page whose title closes in the head (cap "
+            f"{cap_kib} KiB): the body was transcoded:\n{report}"
+        )
+
+
+# --- shared getter access and retained-leaf lifetimes ------------------------
+
+# Every entry of the four payload fixtures below owns `_SHARED_VIEW_TEXT`
+# (~8 KiB), so one payload is ~8 MiB and the docx's is ~24 MiB (its paragraph
+# repeats the links' text in its own block text): a getter that copies the
+# payload per access costs one payload per read, which is what the access bound
+# below excludes.
+_SHARED_VIEW_ENTRIES = 1024
+_SHARED_VIEW_MARKER = "RETAINED-LEAF-MARKER "
+_SHARED_VIEW_TEXT = _SHARED_VIEW_MARKER + "S" * (8192 - len(_SHARED_VIEW_MARKER))
+_SHARED_VIEW_IMAGE_SIZE = 512
+_SHARED_VIEW_IMAGE_COUNT = 32
+_SHARED_VIEW_READS = 8
+_SHARED_VIEW_CYCLES = 10
+
+# Incremental VmHWM ceiling for eight HELD getter answers: a per-access payload
+# copy would add 8 x payload (64 MiB on the smallest fixture, 192 MiB on the
+# docx), while the shared views hold one wrapper handle per entry (~0.5 MiB for
+# the widest list). Measured on this tree by emulating the copy (one held
+# payload copy per access): +56 to +86 MiB, against +0.0 MiB for the shared
+# views.
+_SHARED_VIEW_ACCESS_CAP_KIB = 20 * 1024
+
+_SHARED_VIEW_FIXTURES = {
+    "page-images": lambda: generate_pdf_layout_gradient_images(
+        _SHARED_VIEW_IMAGE_SIZE, _SHARED_VIEW_IMAGE_COUNT
+    ),
+    "xlsx": lambda: generate_xlsx_inline_text(_SHARED_VIEW_TEXT, _SHARED_VIEW_ENTRIES),
+    "docx": lambda: generate_docx_shared_leaves(_SHARED_VIEW_ENTRIES, _SHARED_VIEW_TEXT),
+    "html": lambda: generate_html_shared_leaves(_SHARED_VIEW_ENTRIES, _SHARED_VIEW_TEXT),
+}
+
+# The leaf families the shared views claim, each resolved out of one of the
+# fixtures above (the fixture is the leaf's parent container).
+_RETAINED_LEAF_FAMILIES = {
+    "image-entry": "page-images",
+    "image-bytes": "page-images",
+    "xlsx-cell": "xlsx",
+    "docx-cell": "docx",
+    "docx-link": "docx",
+    "docx-image": "docx",
+    "html-grid-cell": "html",
+    "html-annotation": "html",
+}
+
+_SHARED_VIEW_ACCESS_CHILD = (
+    peak_rss.CHILD_PEAK_KIB
+    + """\
+import sys
+
+from tors_documents import document_structure, page_images
+
+family, path, reads = sys.argv[1], sys.argv[2], int(sys.argv[3])
+data = open(path, "rb").read()
+if family == "page-images":
+    page = page_images(data=data, decode="pixels")[0]
+    read = lambda: page.images
+elif family == "xlsx":
+    payload = document_structure(data=data).payload
+    read = lambda: payload.sheets
+elif family == "docx":
+    payload = document_structure(data=data).payload
+    read = lambda: payload.blocks
+elif family == "html":
+    payload = document_structure(data=data).payload
+    read = lambda: payload.nodes
+else:
+    raise SystemExit(f"unknown family {family}")
+
+# The parse pass sits outside the window and every answer is HELD: a getter
+# that copies the payload grows the peak by reads x payload, while a
+# wrapper-per-entry answer grows it by the wrapper objects alone.
+before, _ = _peak_kib()
+answers = [read() for _ in range(reads)]
+assert all(len(answer) > 0 for answer in answers), "a getter answered an empty payload"
+after, source = _peak_kib()
+print(f"family={family} units={len(answers[0])} growth={after - before} kB source={source}")
+"""
+)
+
+_SHARED_VIEW_RETAIN_CHILD = """\
+import gc
+import sys
+
+from tors_documents import document_structure, page_images
+
+family, path, cycles, marker = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+data = open(path, "rb").read()
+
+
+def extract_leaf():
+    if family == "image-entry":
+        leaf = page_images(data=data, decode="pixels")[0].images[0]
+        assert leaf.data.kind == "raw"
+        assert len(leaf.data.pixels) == leaf.width_px * leaf.height_px
+        return leaf
+    if family == "image-bytes":
+        leaf = page_images(data=data, decode="pixels")[0].images[0].data
+        assert leaf.kind == "raw" and len(leaf.pixels) > 0
+        return leaf
+    payload = document_structure(data=data).payload
+    if family == "xlsx-cell":
+        leaf = payload.sheets[0].cells[0]
+        assert leaf.value.startswith(marker)
+        return leaf
+    if family == "docx-cell":
+        table = next(block for block in payload.blocks if block.table is not None)
+        leaf = table.table.cells[0]
+        assert leaf.text.startswith(marker)
+        return leaf
+    if family == "docx-link":
+        block = next(block for block in payload.blocks if block.links)
+        leaf = block.links[0]
+        assert leaf.text.startswith(marker) and leaf.href
+        return leaf
+    if family == "docx-image":
+        block = next(block for block in payload.blocks if block.images)
+        leaf = block.images[0]
+        assert (leaf.relationship_id, leaf.file_ext) == ("rId9", "png")
+        return leaf
+    if family == "html-grid-cell":
+        node = next(node for node in payload.nodes if node.grid is not None)
+        leaf = node.grid.cells[0]
+        assert leaf.content.startswith(marker)
+        return leaf
+    if family == "html-annotation":
+        node = next(node for node in payload.nodes if node.annotations)
+        leaf = node.annotations[0]
+        assert leaf.url.startswith("https://example.com/")
+        return leaf
+    raise SystemExit(f"unknown family {family}")
+
+
+retained = []
+for _ in range(cycles):
+    leaf = extract_leaf()
+    retained.append((leaf, repr(leaf)))
+    del leaf
+    gc.collect()
+# Every parent is dropped and collected, and the leaves still answer exactly
+# what they answered while the parent was alive: a retained handle that had
+# leaned on its parent's storage would read back freed or differing state.
+for leaf, fingerprint in retained:
+    assert repr(leaf) == fingerprint, family
+print(f"family={family} units={len(retained)}")
+"""
+
+
+def _parse_shared_view_report(report: str, family: str) -> tuple[int, int, str]:
+    """Parse the access probe's ``units``, ``growth`` (KiB) and peak ``source``."""
+    found = re.search(
+        rf"^family={re.escape(family)} units=(\d+)( growth=(-?\d+) kB source=(\w+))?$",
+        report,
+        re.M,
+    )
+    assert found, f"the {family} probe did not report its outcome:\n{report}"
+    growth = found.group(3)
+    return int(found.group(1)), int(growth) if growth is not None else 0, found.group(4) or "none"
+
+
+class TestSharedViewsDoNotCopyPayloads:
+    """A getter over a shared payload answers wrapper handles: eight held
+    answers cost the wrappers, never eight copies of the payload (the
+    regression this excludes is a getter that deep-clones the vector, string
+    or byte buffer on every attribute access)."""
+
+    @pytest.mark.parametrize(
+        ("family", "units"),
+        [("page-images", _SHARED_VIEW_IMAGE_COUNT), ("xlsx", 1), ("docx", 2), ("html", 2)],
+        ids=["page-images", "xlsx-sheets", "docx-blocks", "html-nodes"],
+    )
+    def test_repeated_getter_access_stays_bounded(
+        self, family: str, units: int, tmp_path: Path
+    ) -> None:
+        path = tmp_path / f"{family}.bin"
+        path.write_bytes(_SHARED_VIEW_FIXTURES[family]())
+        done = _run_subprocess(
+            _SHARED_VIEW_ACCESS_CHILD, family, str(path), str(_SHARED_VIEW_READS), timeout=120.0
+        )
+        report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+        assert done.returncode not in _KILLED_RCS, f"the {family} probe died by signal:\n{report}"
+        assert done.returncode == 0, f"the {family} probe failed:\n{report}"
+
+        answered, growth_kib, source = _parse_shared_view_report(done.stdout, family)
+        assert answered == units, (
+            f"{family}: the getter answered {answered} entries for a fixture of {units}:\n{report}"
+        )
+        peak_rss.skip_unmeasurable_peak(source)
+        assert growth_kib < _SHARED_VIEW_ACCESS_CAP_KIB, (
+            f"{family}: {_SHARED_VIEW_READS} held getter answers grew VmHWM by "
+            f"{growth_kib} KiB (cap {_SHARED_VIEW_ACCESS_CAP_KIB} KiB): the getter "
+            f"copies the payload on every access:\n{report}"
+        )
+
+
+class TestRetainedLeafOutlivesItsParent:
+    """A retained leaf stands on its own: each cycle parses the document,
+    keeps one leaf, drops the parent and collects, and every retained leaf
+    still answers exactly what it answered while the parent was alive.
+
+    The parent's own memory is free because every leaf is its own `Arc` (the
+    construction site is the guarantee); what a Python probe CAN observe is
+    that the leaf does not lean on the parent's storage, which is what this
+    pins. It is not pinned as an RSS threshold: repeated parses of one document
+    retain ~one payload per call in the office and html lanes independently of
+    this binding (measured on this tree — a bare `document_structure` re-parse
+    with nothing retained grows RSS by the payload's size each cycle, while the
+    pdf lane grows only by the leaves it keeps), so such a bound would judge the
+    engine's own per-call behaviour rather than leaf lifetime."""
+
+    @pytest.mark.parametrize("family", sorted(_RETAINED_LEAF_FAMILIES))
+    def test_retained_leaves_stay_readable_after_every_parent_is_dropped(
+        self, family: str, tmp_path: Path
+    ) -> None:
+        fixture = _RETAINED_LEAF_FAMILIES[family]
+        path = tmp_path / f"{fixture}.bin"
+        path.write_bytes(_SHARED_VIEW_FIXTURES[fixture]())
+        done = _run_subprocess(
+            _SHARED_VIEW_RETAIN_CHILD,
+            family,
+            str(path),
+            str(_SHARED_VIEW_CYCLES),
+            _SHARED_VIEW_MARKER,
+            timeout=180.0,
+        )
+        report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+        assert done.returncode not in _KILLED_RCS, f"the {family} probe died by signal:\n{report}"
+        assert done.returncode == 0, (
+            f"the {family} probe failed (the retained leaves must stay intact and "
+            f"readable once every parent is dropped):\n{report}"
+        )
+
+        retained, _, _ = _parse_shared_view_report(done.stdout, family)
+        assert retained == _SHARED_VIEW_CYCLES, report
+
+
+class TestReprStaysBounded:
+    """``repr`` returns a shape preview, so the Python string it allocates stays
+    bounded however many entries the payload carries. The owning suites pin the
+    exact remainder markers; these cells pin the allocation size (and that the
+    getters still serve every entry)."""
+
+    def test_a_large_classification_repr_allocates_only_the_preview(self) -> None:
+        """A 2,048-page classification reprs in a few hundred bytes with the
+        exact remainder count — the full verdict list is available through its
+        getter and is never materialized to print the object."""
+        classification = pdf_classify(data=generate_pdf_pages(2048))
+        assert len(classification.page_kinds) == 2048
+        rendered = repr(classification)
+        assert ", … 2045 more]" in rendered, rendered
+        assert sys.getsizeof(rendered) < 1_000, sys.getsizeof(rendered)
+
+    def test_large_structure_reprs_allocate_only_the_preview(self) -> None:
+        """A 2,000-block docx and a 2,000-node html tree repr in a few hundred
+        bytes each, with exact remainder counts."""
+        docx = document_structure(data=generate_docx_blocks(2000)).payload
+        html = document_structure(data=generate_html_nodes(2000)).payload
+        assert len(docx.blocks) == 2000 and len(html.nodes) == 2000
+        for payload in (docx, html):
+            rendered = repr(payload)
+            assert ", … 1997 more]" in rendered, rendered
+            assert sys.getsizeof(rendered) < 20_000, sys.getsizeof(rendered)

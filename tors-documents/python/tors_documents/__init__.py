@@ -381,8 +381,8 @@ def html_extract(
     bounds the title's codepoints (a positive int); ``max_bytes`` binds
     before any read or copy, and with ``None`` the conversion lane's 32 MiB
     default ceiling applies on both lanes: a ``path=`` read is refused
-    pre-read, while a ``data=`` call copies first and refuses before the
-    scan or the conversion. Runs GIL-free."""
+    pre-read, while a ``data=`` call refuses before the scan or the
+    conversion, without copying the caller's bytes. Runs GIL-free."""
     return _native_html_extract(
         _coerce_path(path),
         data=data,
@@ -964,8 +964,13 @@ def document_structure(
     attachments). Entries carry container anchors, never boxes. ``backend=``
     is ``"auto"``/``"oxide"`` (identical on the served office rows); every
     refused format (pdf, doc/xls/ppt, pptx, rtf/odt/ods/odp/epub/csv) refuses
-    on every backend with a format-level ``ValueError`` fired before any read (``pdf``'s answer is
-    already ``page_layout``/``page_tables``), the served office rows refuse
+    on every backend with a format-level ``ValueError`` fired before the
+    authoritative whole-document read (``pdf``'s answer is already
+    ``page_layout``/``page_tables``); a ZIP whose outer directory lies past
+    the prefix resolves that bounded tail directory first, so its refusal
+    precedes the read too, and only one that does not resolve there defers the
+    refusal to the full read.
+    The served office rows refuse
     ``"anydoc"`` as a capability, html's and msg's forced backends are
     conversion's own ``UnsupportedBackend`` pair, and an OLE container under the Excel
     kind refuses with the legacy-xls-or-encrypted-xlsx union message.
@@ -1000,11 +1005,23 @@ def document_structure(
     )
 
 
+def _bounded_repr_list(items: Sequence[object], remaining: int) -> str:
+    """A list's ``repr``, or its capped preview when the native side reported
+    entries past the cap: the same ``… N more`` shape the payload classes'
+    ``structure_list_repr`` uses, so a document-sized list never prints in
+    full."""
+    if remaining == 0:
+        return repr(items)
+    return "[" + ", ".join(repr(item) for item in items) + f", … {remaining} more]"
+
+
 class PdfClassification:
     """The ``pdf_classify`` result, typed: the native preflight's answer
     with ``page_kinds`` as ``PageKind`` members. The derivation rules
     (``has_text``/``image_only``) live in the native getters, exactly
-    once; this view adds only typing, never a second copy of a rule."""
+    once; this view adds only typing, never a second copy of a rule. Its
+    ``repr`` is a bounded shape preview read from the native preview, so a
+    document-sized classification never materializes its full lists."""
 
     __slots__ = ("_inner",)
 
@@ -1047,7 +1064,10 @@ class PdfClassification:
         return self._inner.pages
 
     def __repr__(self) -> str:
+        kinds, kinds_more, ocr, ocr_more = self._inner._repr_preview()
+        page_kinds = _bounded_repr_list([PageKind(kind) for kind in kinds], kinds_more)
         return (
             f"PdfClassification(page_count={self.page_count}, "
-            f"page_kinds={self.page_kinds}, pages_needing_ocr={self.pages_needing_ocr})"
+            f"page_kinds={page_kinds}, "
+            f"pages_needing_ocr={_bounded_repr_list(ocr, ocr_more)})"
         )

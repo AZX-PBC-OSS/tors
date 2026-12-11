@@ -17,7 +17,9 @@ payload wheel is not installed.
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -557,8 +559,8 @@ class TestPageGeometry:
         ``path=`` and ``data=`` (no engine runs on HTML here, so the
         conversion table's ceiling must not refuse ``path=``), and a
         34 MiB PDF under backend='anydoc' surfaces the capability refusal
-        rather than a ceiling refusal — refused before the read, under the
-        GIL, matching the sibling PDF queries."""
+        rather than a ceiling refusal — refused before the read, matching
+        the sibling PDF queries."""
         fat_html = (
             b"<!DOCTYPE html><html><body><p>x</p>"
             + b" " * (40 * 1024 * 1024)
@@ -587,14 +589,107 @@ class TestPageGeometry:
         # file answers under the default budget
         assert len(page_geometry(str(pdf_path))) == 1
 
+    def test_a_late_zip_container_overrides_a_misleading_anydoc_suffix(
+        self, tmp_path: Path
+    ) -> None:
+        """A ZIP directory beyond the probe prefix can still displace the suffix.
+
+        ODT is a no-geometry row, so an anydoc call must answer it rather than
+        refusing the PDF row merely because the misleading filename ends in
+        `.pdf`.
+        """
+        import io
+        import zipfile
+
+        path = tmp_path / "document.pdf"
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as archive:
+            with zipfile.ZipFile(io.BytesIO(ENGINES_CORPUS["odt_rich"])) as original:
+                for item in original.infolist():
+                    archive.writestr(item, original.read(item.filename))
+            archive.writestr("padding.bin", b"x" * (128 * 1024))
+
+        assert page_geometry(str(path), backend="anydoc") == [None]
+        layout = page_layout(str(path), backend="anydoc")
+        assert len(layout) == 1
+        assert layout[0].format == "odt"
+        assert layout[0].geometry is None
+        with pytest.raises(ValueError, match="max_bytes must be positive"):
+            page_geometry(str(path), backend="anydoc", max_bytes=0)
+
+    def test_the_anydoc_handle_feeds_the_geometry_read_once(
+        self, tmp_path: Path
+    ) -> None:
+        """A file larger than the 64 KiB sniff prefix serves under a budget
+        exactly equal to its length: the probe's prefix and the read are one
+        open, so the prefix is never re-read (which would overflow the
+        budget) and path=/data= agree."""
+        data = (
+            b"<!doctype html><html><body>"
+            + b"<p>lorem ipsum dolor sit amet</p>\n" * 3000
+            + b"</body></html>"
+        )
+        assert len(data) > 64 * 1024
+        path = tmp_path / "large.html"
+        path.write_bytes(data)
+        for call in (page_geometry, page_layout):
+            expected = call(data=data, backend="anydoc")
+            assert call(str(path), backend="anydoc") == expected
+            assert call(str(path), backend="anydoc", max_bytes=len(data)) == expected
+
+    @pytest.mark.parametrize("call", [page_geometry, page_layout], ids=["geometry", "layout"])
+    def test_zero_budget_on_a_retained_input_defers_to_the_core(
+        self, call: Callable[..., object], tmp_path: Path
+    ) -> None:
+        """The content phase has already read the sniff prefix when max_bytes=0
+        reaches the read; the core still owns the sequenced positive-value error."""
+        path = tmp_path / "zero"
+        path.write_bytes(b"<!doctype html><html><body><p>zero</p></body></html>")
+
+        with pytest.raises(ValueError, match="max_bytes must be positive"):
+            call(str(path), backend="anydoc", max_bytes=0)
+
+    @pytest.mark.parametrize("call", [page_geometry, page_layout], ids=["geometry", "layout"])
+    def test_content_capability_refusal_precedes_option_errors(
+        self, call: Callable[..., object], tmp_path: Path
+    ) -> None:
+        """A readable PDF resolves to a refused anydoc row before max_bytes=
+        is parsed, so a malformed option cannot mask the capability error."""
+        path = tmp_path / "refused"
+        path.write_bytes(b"%PDF-1.4\n" + b"0" * 64)
+
+        with pytest.raises(ValueError, match="cannot serve the declared page-box geometry"):
+            call(str(path), backend="anydoc", max_bytes="nope")
+
+    @pytest.mark.parametrize("call", [page_geometry, page_layout], ids=["geometry", "layout"])
+    def test_content_io_failure_defers_to_option_errors(
+        self, call: Callable[..., object], tmp_path: Path
+    ) -> None:
+        """A missing input cannot resolve a capability, so option parsing runs
+        before the authoritative read raises its FileNotFoundError."""
+        path = tmp_path / "missing.html"
+
+        with pytest.raises(TypeError, match="max_bytes must be an int"):
+            call(str(path), backend="anydoc", max_bytes="nope")
+        with pytest.raises(FileNotFoundError):
+            call(str(path), backend="anydoc")
+
+    @pytest.mark.parametrize("call", [page_geometry, page_layout], ids=["geometry", "layout"])
+    def test_directory_defers_to_the_authoritative_read(
+        self, call: Callable[..., object], tmp_path: Path
+    ) -> None:
+        """A directory's failed content read defers to the pinned EISDIR from
+        the authoritative read rather than inventing a capability answer."""
+        with pytest.raises(IsADirectoryError if os.name == "posix" else OSError):
+            call(str(tmp_path), backend="anydoc")
+
     def test_the_refusal_order_matches_the_locked_precedence(self, tmp_path: Path) -> None:
         """§6's refusal order, pinned on the Python surface (the core test
-        only sees the core): resolve/format → capability refusal (under the
-        GIL, before detach) → password-kind refusal → max_bytes → encrypted
-        door. A zero max_bytes must not mask the capability refusal (or the
-        password-kind refusal behind it), and a resolve failure on garbage
-        precedes everything (a capability refusal cannot name a format it
-        has not resolved)."""
+        only sees the core): resolve/format → capability refusal (name-only
+        under the GIL, or resolved off-GIL by the content probe) →
+        password-kind refusal → max_bytes → encrypted door. A zero max_bytes
+        must not mask the capability refusal (or the password-kind refusal
+        behind it), and a resolve failure on garbage precedes everything (a
+        capability refusal cannot name a format it has not resolved)."""
         docx = generate_docx_pgsz()
         # the capability refusal precedes the zero-max_bytes refusal...
         with pytest.raises(ValueError, match="cannot serve page geometry for docx"):
@@ -632,6 +727,31 @@ class TestPageGeometry:
         # surfaces the zero refusal, never the encrypted door
         with pytest.raises(ValueError, match="max_bytes must be positive"):
             page_geometry(data=encrypted_pdf(), max_bytes=0)
+
+    @pytest.mark.parametrize(
+        "surface", [page_geometry, page_layout], ids=["page_geometry", "page_layout"]
+    )
+    def test_an_explicit_no_geometry_name_answers_the_data_lane_without_the_bytes(
+        self, surface: Callable[..., object], tmp_path: Path
+    ) -> None:
+        """The no-read door covers ``data=`` as well as ``path=``: an explicit
+        no-geometry ``format=`` settles the single-flow row before any engine
+        sees the caller's bytes, which is what lets the binding hand the core
+        an empty slice instead of a copy. The answer is the ``path=`` answer,
+        and the budget gate still runs first."""
+        page = b"<!doctype html><html><body>" + b"<p>lorem ipsum</p>" * 20_000 + b"</body></html>"
+        assert len(page) > 64 * 1024, "the fixture must exceed the sniff prefix"
+        path = tmp_path / "single_flow.html"
+        path.write_bytes(page)
+
+        expected = surface(str(path), format="html")
+        assert surface(data=page, format="html") == expected
+        assert len(expected) == 1, f"the single-flow row must be one unit: {expected!r}"
+
+        # The budget gate precedes the door, so a resident buffer over an
+        # explicit budget still refuses rather than answering from nothing.
+        with pytest.raises(ValueError, match="ceiling"):
+            surface(data=page, format="html", max_bytes=1)
 
     def test_aio_carries_the_geometry_lane(self, tmp_path: Path) -> None:
         """The awaitable spellings (both aio modules) wrap the typed
@@ -1192,6 +1312,65 @@ class TestPageLayout:
         # and the equality is field-structural: a different call's entries
         # are not equal
         assert page_layout(data=data) != page_layout(data=generate_pdf_layout_rotated(90))
+
+    def test_layout_repr_bounds_long_spans_and_multiword_lines(self) -> None:
+        """Long ``TextSpan``/``Word`` text and ``TextSpan.font_name`` preview at
+        120 codepoints with exact byte remainder, and ``TextLine`` caps its
+        inline ``words`` preview at 3 entries while leaving short layouts
+        byte-identical."""
+        long_text = "x" * 150
+        (long_page,) = page_layout(
+            data=generate_pdf_layout(
+                b"BT /F1 10 Tf 10 700 Td (" + long_text.encode("ascii") + b") Tj ET"
+            )
+        )
+        assert len(long_page.spans) == 1
+        span = long_page.spans[0]
+        assert span.text == long_text
+        assert "+ 30 more bytes" in repr(span), repr(span)
+        assert len(repr(span)) < 400, repr(span)
+        assert "+ 30 more bytes" in repr(long_page.lines[0]), repr(long_page.lines[0])
+        assert "+ 30 more bytes" in repr(long_page.lines[0].words[0]), repr(
+            long_page.lines[0].words[0]
+        )
+
+        (multiword_page,) = page_layout(
+            data=generate_pdf_layout(
+                b"BT /F1 10 Tf 10 700 Td (one two three four five) Tj ET"
+            )
+        )
+        assert len(multiword_page.lines) == 1
+        line = multiword_page.lines[0]
+        assert len(line.words) == 5
+        assert ", … 2 more]" in repr(line), repr(line)
+
+        (short_page,) = page_layout(
+            data=generate_pdf_layout(b"BT /F1 10 Tf 10 700 Td (one two) Tj ET")
+        )
+        assert "more" not in repr(short_page.lines[0])
+        assert repr(short_page.spans[0]) == (
+            'TextSpan(text="one two", bbox=(10.0, 700.0, 35.020004, 10.0), '
+            'font_size=10.0, font_name="Helvetica", '
+            "is_bold=False, is_italic=False, rotation_degrees=0.0, is_artifact=False)"
+        )
+        assert repr(short_page.lines[0].words[0]) == (
+            'Word(text="one", bbox=(10.0, 700.0, 16.68, 10.0))'
+        )
+
+        long_font = "F" * 5_000
+        (long_font_page,) = page_layout(
+            data=generate_pdf_layout(
+                b"BT /F2 10 Tf 10 700 Td (hi) Tj ET",
+                fonts=[long_font],
+            )
+        )
+        assert len(long_font_page.spans) == 1
+        long_font_span = long_font_page.spans[0]
+        assert long_font_span.font_name == long_font
+        assert len(long_font_span.font_name) == 5_000
+        long_font_repr = repr(long_font_span)
+        assert "+ 4880 more bytes" in long_font_repr, long_font_repr
+        assert len(long_font_repr) < 400, long_font_repr
 
     def test_the_office_and_no_geometry_rows(self) -> None:
         """The capability table applies to page_layout identically, with

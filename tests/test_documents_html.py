@@ -393,6 +393,27 @@ class TestExclusion:
         RCDATA elements must not trigger raw-text EOF closure."""
         assert "kept" in to_markdown(data=html, format="html")[1]
 
+    @pytest.mark.parametrize("shift", [0, 1, 2, 3, 5, 8, 9, 11])
+    def test_an_unterminated_raw_text_block_closes_across_feed_offsets(self, shift: int) -> None:
+        """The raw-text EOF closer feeds the tokenizer in 8 KiB slices, so an
+        open tag landing anywhere around a slice boundary must still leave the
+        document closed at EOF: the payload never reaches the output, while
+        the body before it survives."""
+        feed = 8 * 1024
+        padding = "x" * (feed - len("<script>") - shift)
+        html = (
+            "<html><head><title>Report</title></head><body><p>before</p>"
+            f"{padding}<script>var secret = 'S3CR3T';<p>after</p></body></html>"
+        ).encode()
+
+        md = to_markdown(data=html, format="html")[1]
+        assert "before" in md
+        assert "S3CR3T" not in md
+        assert "after" not in md, "the unterminated script must run to EOF"
+        extracted = html_extract(data=html)
+        assert extracted.title == "Report"
+        assert "S3CR3T" not in extracted.markdown
+
     def test_deeply_nested_html_sets_entries_truncated_on_document_structure(self) -> None:
         """When DOM nesting exceeds the HTML traversal depth ceiling,
         ``document_structure`` must report ``entries_truncated=True`` instead
@@ -1511,8 +1532,8 @@ class TestHtmlExtract:
     def test_a_data_call_over_the_default_ceiling_refuses_before_the_scan(self) -> None:
         """The conversion lane's 32 MiB default ceiling applies to the fused
         pass on both lanes: bytes ``html_title(data=...)`` would scan (no
-        conversion, so no lane ceiling) are refused here, after the copy but
-        before the title scan or the conversion."""
+        conversion, so no lane ceiling) are refused here, before the title
+        scan or the conversion and without copying the caller's bytes."""
         big = (
             b"<html><head><title>Real</title></head><body>"
             + b"<p>filler</p>" * 3_000_000
@@ -1940,6 +1961,7 @@ class TestHtmlAutoEncoding:
         ext_win = documents.html_extract(data=win1252)
         assert ext_win.title == "Café"
         assert "Naïve façade" in ext_win.markdown
+        assert documents.html_title(data=win1252) == "Café"
 
         # Non-ASCII Shift_JIS starting after >64 KiB of ASCII <style> padding.
         japanese = "日本語の文章と漢字かな交じり文のテストです。"
@@ -1955,6 +1977,72 @@ class TestHtmlAutoEncoding:
         ext_sjis = documents.html_extract(data=padded_sjis)
         assert ext_sjis.title == japanese
         assert japanese in ext_sjis.markdown
+        assert documents.html_title(data=padded_sjis) == japanese
+
+    @pytest.mark.parametrize(
+        ("head", "codec", "bom", "title_word", "body_word"),
+        [
+            pytest.param(
+                "", "utf-16-le", b"\xff\xfe", "Résumé 日本語 ", "Naïve 本文", id="utf16le-bom"
+            ),
+            pytest.param(
+                "", "utf-16-be", b"\xfe\xff", "Résumé 日本語 ", "Naïve 本文", id="utf16be-bom"
+            ),
+            pytest.param(
+                '<meta charset="windows-1252">',
+                "cp1252",
+                b"",
+                "Résumé façade ",
+                "Naïve façade",
+                id="windows-1252-meta",
+            ),
+            pytest.param(
+                "<meta charset='shift_jis'>",
+                "shift_jis",
+                b"",
+                "日本語タイトル ",
+                "日本語の本文",
+                id="shift-jis-meta",
+            ),
+        ],
+    )
+    def test_a_long_title_on_a_large_transcoded_document_is_complete(
+        self, head: str, codec: str, bom: bytes, title_word: str, body_word: str
+    ) -> None:
+        """``html_title`` scans a transcoded document as it decodes it: the
+        whole title comes back even when the title alone refills the bounded
+        decode buffer many times, and a body carrying the same text does not
+        shorten it."""
+        title = (title_word * 4_000).strip()
+        body = body_word * 20_000
+        page = (
+            f"<html><head>{head}<title>{title}</title></head>"
+            f"<body><p>{body}</p></body></html>"
+        )
+        raw = bom + page.encode(codec)
+        assert len(raw) > 256 * 1024, "the fixture must exceed many decode slices"
+
+        assert documents.html_title(data=raw) == title
+        extracted = documents.html_extract(data=raw)
+        assert extracted.title == title
+        assert body_word in extracted.markdown
+
+    def test_an_early_title_on_a_large_transcoded_document_is_still_the_first_one(self) -> None:
+        """A title that closes in the head is the answer even when a second
+        title and a body of the same legacy encoding follow: the scan stops at
+        the first closed element instead of decoding on."""
+        title = "Report Q3"
+        body = "Café " * 40_000
+        page = (
+            '<html><head><meta charset="windows-1252">'
+            f"<title>{title}</title></head>"
+            f"<body><p>{body}</p><title>decoy</title></body></html>"
+        )
+        raw = page.encode("cp1252")
+        assert len(raw) > 128 * 1024
+
+        assert documents.html_title(data=raw) == title
+        assert documents.html_extract(data=raw).title == title
 
     def test_valid_utf8_and_esc_bytes_stay_utf8_while_explicit_utf8_is_lossy(self) -> None:
         valid_utf8 = (
