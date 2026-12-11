@@ -25,6 +25,7 @@ from documents import (
     STRUCTURE_H1,
     STRUCTURE_H2,
     STRUCTURE_LINK_URL,
+    MsgBuilder,
     _xlsx_package,
     _xlsx_temporal_package,
     generate_docx_blocks,
@@ -37,6 +38,7 @@ from documents import (
     generate_html_nodes,
     generate_html_shared_leaves,
     generate_html_structure,
+    generate_msg_structure,
     generate_xlsx_cells,
     generate_xlsx_chart,
     generate_xlsx_damaged,
@@ -773,6 +775,76 @@ class TestDocumentStructure:
         assert repr(annotation) == (
             f'HtmlAnnotation(kind="link", start={annotation.start}, end={annotation.end}, '
             'url="https://example.com/0", title=None)'
+        )
+
+    def test_msg_repr_bounds_long_fields_and_preserves_small_shapes(self) -> None:
+        """Long MSG string fields (subject, person name/address/address_type,
+        attachment filename/mime_type/content_id) preview at 120 codepoints
+        with exact remainder byte counts, while short fields stay unchanged."""
+        long_subject = "S" * 160
+        long_name = "N" * 150
+        long_address = "a" * 145 + "@example.com"
+        long_addr_type = "T" * 140
+        long_filename = "F" * 155 + ".txt"
+        long_mime = "text/" + "m" * 140
+        long_cid = "C" * 135
+
+        to = MsgBuilder.object()
+        to.integer(0x0C15, 1)
+        to.string(0x3001, long_name)
+        to.string(0x3003, long_address)
+        to.string(0x3002, long_addr_type)
+
+        attached = MsgBuilder.object()
+        attached.integer(0x3705, 1)
+        attached.string(0x3707, long_filename)
+        attached.string(0x370E, long_mime)
+        attached.string(0x3712, long_cid)
+        attached.binary(0x3701, b"payload")
+
+        raw = (
+            MsgBuilder()
+            .declared_counts(1, 1)
+            .string(0x0037, long_subject)
+            .string(0x0042, long_name)
+            .string(0x0C1F, long_address)
+            .string(0x0C1E, long_addr_type)
+            .recipient(0, to)
+            .attachment(0, attached)
+            .build()
+        )
+        msg = document_structure(data=raw).payload
+        assert msg.subject == long_subject
+        assert msg.to[0].name == long_name
+        assert msg.to[0].address == long_address
+        assert msg.to[0].address_type == long_addr_type
+        assert msg.attachments[0].filename == long_filename
+        assert msg.attachments[0].mime_type == long_mime
+        assert msg.attachments[0].content_id == long_cid
+
+        msg_repr = repr(msg)
+        person_repr = repr(msg.to[0])
+        attachment_repr = repr(msg.attachments[0])
+        assert len(msg_repr) < 2_500, len(msg_repr)
+        assert len(person_repr) < 600, len(person_repr)
+        assert len(attachment_repr) < 600, len(attachment_repr)
+        assert "+ 40 more bytes" in msg_repr, msg_repr
+        assert "+ 30 more bytes" in person_repr, person_repr
+        assert "+ 37 more bytes" in person_repr, person_repr
+        assert "+ 20 more bytes" in person_repr, person_repr
+        assert "+ 39 more bytes" in attachment_repr, attachment_repr
+        assert "+ 25 more bytes" in attachment_repr, attachment_repr
+        assert "+ 15 more bytes" in attachment_repr, attachment_repr
+
+        # Normal small MSG stays byte-identical (no truncation markers).
+        small = document_structure(data=generate_msg_structure()).payload
+        assert "more bytes" not in repr(small)
+        assert repr(small.to[0]) == (
+            'MsgPerson(name="Bob", address="bob@example.com", address_type="SMTP")'
+        )
+        assert repr(small.attachments[0]) == (
+            'MsgAttachment(index=0, filename="quarterly.txt", mime_type="text/plain", '
+            'content_id="part-1", size_bytes=16, method="by_value", is_inline=true)'
         )
 
     def test_xlsx_multi_sheet_budget_exhaustion_omits_sheets_whole(self) -> None:

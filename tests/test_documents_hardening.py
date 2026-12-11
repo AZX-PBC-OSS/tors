@@ -611,8 +611,9 @@ def test_a_400mb_data_call_keeps_the_gil_at_heartbeat_granularity() -> None:
     """A 400 MB ``data=`` call keeps a 1 ms monitor thread at heartbeat
     granularity: the HTML lane borrows the caller's bytes (no GIL-held
     copy anywhere) and its 32 MiB input ceiling refuses before any engine
-    runs. Peak RSS stays far under the two-copy band, so no copy of the
-    caller's buffer is introduced on this lane."""
+    runs. The RSS cap (< 1,600,000 kB) bounds peak memory to at most two
+    extra copies on top of the ~800 MB fixture; strict zero-copy residency
+    is pinned by ``TestDataLaneIsZeroCopy``."""
     def check(report: str) -> None:
         found = re.search(r"max_gap=(\d+(?:\.\d+)?)ms", report)
         assert found, f"child did not report its max gap:\n{report}"
@@ -642,8 +643,9 @@ def test_a_400mb_data_call_keeps_the_gil_at_heartbeat_granularity() -> None:
     )
     peak = _hwm_kb(report)
     assert peak < 1_600_000, (
-        f"peak RSS grew to {peak} kB — a copy of the caller's buffer appeared "
-        f"on a lane that must borrow it:\n{report}"
+        f"peak RSS grew to {peak} kB — exceeded the two-extra-copy ceiling on top "
+        f"of the ~800 MB fixture (strict zero-copy is pinned by "
+        f"TestDataLaneIsZeroCopy):\n{report}"
     )
 
 

@@ -4984,6 +4984,9 @@ pub struct StructureReport {
 /// binding layer wraps them in thin getter pyclasses the
 /// `PageGeometry` way. `isinstance(report.payload, DocxStructure)` is the
 /// Python narrowing.
+///
+/// Synced mirrors (keep variants in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum StructurePayload {
@@ -5003,6 +5006,9 @@ pub enum StructurePayload {
 /// [`DocxStructure::section_breaks`] counts; tables are nested payloads);
 /// the list is the anchor surface. Entries carry container anchors, never
 /// boxes — no coordinates anywhere.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
 #[derive(Clone, Debug, PartialEq, Default)]
 #[non_exhaustive]
 pub struct DocxStructure {
@@ -5046,6 +5052,9 @@ pub struct DocxStructure {
 /// exist for headings, `num_*`/`list_*` for list state (a numbered
 /// heading carries BOTH — kind alone is the discriminator), `table` for
 /// tables.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
 #[derive(Clone, Debug, PartialEq, Default)]
 #[non_exhaustive]
 pub struct DocxBlock {
@@ -5115,6 +5124,9 @@ pub struct DocxBlock {
 
 /// One DOCX table's grid. `cells` are present cells in row-major order;
 /// every grid position is either a cell's origin or covered by a span.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
 #[derive(Clone, Debug, PartialEq, Default)]
 #[non_exhaustive]
 pub struct DocxTable {
@@ -5209,6 +5221,9 @@ pub struct DocxImage {
 }
 
 /// The XLSX structure payload.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
 #[derive(Clone, Debug, PartialEq, Default)]
 #[non_exhaustive]
 pub struct XlsxStructure {
@@ -5266,6 +5281,9 @@ pub struct XlsxStructure {
 }
 
 /// One XLSX worksheet.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
 #[derive(Clone, Debug, PartialEq, Default)]
 #[non_exhaustive]
 pub struct XlsxSheet {
@@ -5478,6 +5496,9 @@ pub struct XlsxComment {
 /// `ConversionResult.tables`, whose `TableData` also carries the markdown
 /// rendering this surface discards; exposing both would double the table
 /// payload for zero information).
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
 #[derive(Clone, Debug, PartialEq, Default)]
 #[non_exhaustive]
 pub struct HtmlStructure {
@@ -5503,6 +5524,9 @@ pub struct HtmlStructure {
 /// a builder nothing in the convert path calls, and a future/unreachable
 /// variant mapping here is a typed `Convert` error, never a silent
 /// `kind=None`.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
 #[derive(Clone, Debug, PartialEq, Default)]
 #[non_exhaustive]
 pub struct HtmlNode {
@@ -5552,6 +5576,9 @@ pub struct HtmlNode {
 }
 
 /// One HTML table grid (the crate's `TableGrid`, verbatim shape).
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
 #[derive(Clone, Debug, PartialEq, Default)]
 #[non_exhaustive]
 pub struct HtmlGrid {

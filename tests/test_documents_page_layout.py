@@ -1313,6 +1313,42 @@ class TestPageLayout:
         # are not equal
         assert page_layout(data=data) != page_layout(data=generate_pdf_layout_rotated(90))
 
+    def test_layout_repr_bounds_long_spans_and_multiword_lines(self) -> None:
+        """Long ``TextSpan``/``Word`` text previews at 120 codepoints with exact
+        byte remainder, and ``TextLine`` caps its inline ``words`` preview at
+        3 entries while leaving short layouts unchanged."""
+        long_text = "x" * 150
+        (long_page,) = page_layout(
+            data=generate_pdf_layout(
+                b"BT /F1 10 Tf 10 700 Td (" + long_text.encode("ascii") + b") Tj ET"
+            )
+        )
+        assert len(long_page.spans) == 1
+        span = long_page.spans[0]
+        assert span.text == long_text
+        assert "+ 30 more bytes" in repr(span), repr(span)
+        assert len(repr(span)) < 400, repr(span)
+        assert "+ 30 more bytes" in repr(long_page.lines[0]), repr(long_page.lines[0])
+        assert "+ 30 more bytes" in repr(long_page.lines[0].words[0]), repr(
+            long_page.lines[0].words[0]
+        )
+
+        (multiword_page,) = page_layout(
+            data=generate_pdf_layout(
+                b"BT /F1 10 Tf 10 700 Td (one two three four five) Tj ET"
+            )
+        )
+        assert len(multiword_page.lines) == 1
+        line = multiword_page.lines[0]
+        assert len(line.words) == 5
+        assert ", … 2 more]" in repr(line), repr(line)
+
+        (short_page,) = page_layout(
+            data=generate_pdf_layout(b"BT /F1 10 Tf 10 700 Td (one two) Tj ET")
+        )
+        assert "more" not in repr(short_page.lines[0])
+        assert "more" not in repr(short_page.spans[0])
+
     def test_the_office_and_no_geometry_rows(self) -> None:
         """The capability table applies to page_layout identically, with
         layout content PDF-only: the office rows serve their declared

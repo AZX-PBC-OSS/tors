@@ -1465,12 +1465,12 @@ fn text_span_repr(span: &tors::pdf_impl::LayoutSpan) -> String {
     // the bools spell Python's `True`/`False`, not Rust's `false`
     let py_bool = |value: bool| if value { "True" } else { "False" };
     format!(
-        "TextSpan(text={:?}, bbox={:?}, font_size={:?}, font_name={:?}, \
+        "TextSpan(text={}, bbox={:?}, font_size={:?}, font_name={}, \
          is_bold={}, is_italic={}, rotation_degrees={:?}, is_artifact={})",
-        span.text,
+        text_preview_repr(&span.text),
         span.bbox,
         span.font_size,
-        span.font_name,
+        text_preview_repr(&span.font_name),
         py_bool(span.is_bold),
         py_bool(span.is_italic),
         span.rotation_degrees,
@@ -1480,15 +1480,15 @@ fn text_span_repr(span: &tors::pdf_impl::LayoutSpan) -> String {
 
 fn text_line_repr(line: &tors::pdf_impl::LayoutLine) -> String {
     // the words as (text, bbox) pairs — the Word getter's own element shape
-    let words = line
-        .words
-        .iter()
-        .map(|w| format!("({:?}, {:?})", w.text, w.bbox))
-        .collect::<Vec<_>>()
-        .join(", ");
     format!(
-        "TextLine(text={:?}, bbox={:?}, words=[{}])",
-        line.text, line.bbox, words
+        "TextLine(text={}, bbox={:?}, words={})",
+        text_preview_repr(&line.text),
+        line.bbox,
+        structure_list_repr(&line.words, |w| format!(
+            "({}, {:?})",
+            text_preview_repr(&w.text),
+            w.bbox
+        )),
     )
 }
 
@@ -1934,8 +1934,9 @@ impl Word {
 
     fn __repr__(&self) -> String {
         format!(
-            "Word(text={:?}, bbox={:?})",
-            self.inner.text, self.inner.bbox
+            "Word(text={}, bbox={:?})",
+            text_preview_repr(&self.inner.text),
+            self.inner.bbox
         )
     }
 }
@@ -4231,13 +4232,6 @@ fn docx_image_repr(image: &documents_impl::DocxImage) -> String {
     )
 }
 
-fn option_str_repr(value: Option<&str>) -> String {
-    match value {
-        Some(text) => format!("{text:?}"),
-        None => "None".to_string(),
-    }
-}
-
 fn option_float_repr(value: Option<f32>) -> String {
     match value {
         Some(number) => format!("{number:?}"),
@@ -4323,8 +4317,8 @@ fn docx_structure_repr(docx: &SharedDocxStructure) -> String {
 
 fn xlsx_cell_repr(cell: &documents_impl::XlsxCell) -> String {
     format!(
-        "XlsxCell(ref={:?}, row={}, col={}, type={:?}, value={}, formula={}, has_cached_value={}, raw_serial={}, number_format_id={}, number_format={}, value_truncated={}, formula_truncated={})",
-        cell.reference,
+        "XlsxCell(ref={}, row={}, col={}, type={:?}, value={}, formula={}, has_cached_value={}, raw_serial={}, number_format_id={}, number_format={}, value_truncated={}, formula_truncated={})",
+        text_preview_repr(&cell.reference),
         cell.row,
         cell.col,
         cell.kind,
@@ -4390,7 +4384,7 @@ fn xlsx_sheet_repr(sheet: &SharedXlsxSheet) -> String {
         "XlsxSheet(name={}, state={:?}, used_range={}, declared_dimension={}, max_row={}, max_col={}, cells={}, merged_cells={}, hyperlinks={}, comments={}, formulas_dropped={}, comments_truncated={}, damage={})",
         text_preview_repr(&sheet.name),
         sheet.state,
-        option_str_repr(sheet.used_range.as_deref()),
+        option_text_preview_repr(sheet.used_range.as_deref()),
         option_text_preview_repr(sheet.declared_dimension.as_deref()),
         option_match_repr(sheet.max_row),
         option_match_repr(sheet.max_col),
@@ -4500,8 +4494,8 @@ fn html_attributes_repr(attributes: Option<&std::collections::HashMap<String, St
 
 fn html_node_repr(node: &SharedHtmlNode) -> String {
     format!(
-        "HtmlNode(id={:?}, kind={:?}, text={}, level={}, parent={}, attributes={}, annotations={})",
-        node.id,
+        "HtmlNode(id={}, kind={:?}, text={}, level={}, parent={}, attributes={}, annotations={})",
+        text_preview_repr(&node.id),
         node.kind,
         option_text_preview_repr(node.text.as_deref()),
         option_match_repr(node.level),
@@ -4524,9 +4518,9 @@ fn html_structure_repr(html: &SharedHtmlStructure) -> String {
 fn msg_person_repr(person: &tors::msg_impl::MsgPerson) -> String {
     format!(
         "MsgPerson(name={}, address={}, address_type={})",
-        option_str_repr(person.name.as_deref()),
-        option_str_repr(person.address.as_deref()),
-        option_str_repr(person.address_type.as_deref()),
+        option_text_preview_repr(person.name.as_deref()),
+        option_text_preview_repr(person.address.as_deref()),
+        option_text_preview_repr(person.address_type.as_deref()),
     )
 }
 
@@ -4534,9 +4528,9 @@ fn msg_attachment_repr(attachment: &tors::msg_impl::MsgAttachment) -> String {
     format!(
         "MsgAttachment(index={}, filename={}, mime_type={}, content_id={}, size_bytes={}, method={:?}, is_inline={})",
         attachment.index,
-        option_str_repr(attachment.filename.as_deref()),
-        option_str_repr(attachment.mime_type.as_deref()),
-        option_str_repr(attachment.content_id.as_deref()),
+        option_text_preview_repr(attachment.filename.as_deref()),
+        option_text_preview_repr(attachment.mime_type.as_deref()),
+        option_text_preview_repr(attachment.content_id.as_deref()),
         option_match_repr(attachment.size_bytes),
         attachment.method,
         attachment.is_inline,
@@ -4558,12 +4552,12 @@ fn msg_structure_repr(message: &tors::msg_impl::MsgStructure) -> String {
         structure_list_repr(&message.to, msg_person_repr),
         structure_list_repr(&message.cc, msg_person_repr),
         structure_list_repr(&message.bcc, msg_person_repr),
-        option_str_repr(message.subject.as_deref()),
-        option_str_repr(message.message_class.as_deref()),
-        option_str_repr(message.sent_at.as_deref()),
-        option_str_repr(message.received_at.as_deref()),
-        option_str_repr(message.message_id.as_deref()),
-        option_str_repr(message.in_reply_to.as_deref()),
+        option_text_preview_repr(message.subject.as_deref()),
+        option_text_preview_repr(message.message_class.as_deref()),
+        option_text_preview_repr(message.sent_at.as_deref()),
+        option_text_preview_repr(message.received_at.as_deref()),
+        option_text_preview_repr(message.message_id.as_deref()),
+        option_text_preview_repr(message.in_reply_to.as_deref()),
         message.body_format,
         message.has_rtf,
         structure_list_repr(&message.attachments, msg_attachment_repr),
@@ -7370,6 +7364,34 @@ struct ReadRouting<'a> {
 /// ceiling, and the outer ZIP kind when a late directory resolved it. The last
 /// value lets a zero-budget caller preserve resolve/capability ordering without
 /// mistaking an embedded prefix footer for the outer document.
+fn read_prefix_and_container(
+    file: &mut std::fs::File,
+    prefix: Option<ProbedPrefix>,
+    len: u64,
+    format: Option<&str>,
+    spine: Spine,
+) -> Result<(Vec<u8>, Option<documents_impl::Kind>), InputError> {
+    match prefix {
+        Some(ProbedPrefix { bytes, container }) => Ok((bytes, container)),
+        None => {
+            let bytes = documents_impl::read_bounded_into(&mut *file, Vec::new(), SNIFF_PREFIX)
+                .map_err(map_read_err)?
+                .0;
+            // Only the geometry spine changes its ceiling or zero-budget
+            // resolution when a late ZIP container resolves (every ZIP-backed
+            // kind is metered on the conversion table, and structure/anydoc
+            // probes already supply this value through ProbedPrefix).
+            let container = if spine == Spine::Geometry {
+                documents_impl::sniff_late_zip_container(file, len, &bytes, format)
+                    .map_err(map_read_err)?
+            } else {
+                None
+            };
+            Ok((bytes, container))
+        }
+    }
+}
+
 fn read_open_file(
     mut file: std::fs::File,
     prefix: Option<ProbedPrefix>,
@@ -7386,26 +7408,8 @@ fn read_open_file(
         // metering read's own first phase) still feeds the core's resolve and
         // nothing more.
         Some(0) => {
-            let (prefix, container) = match prefix {
-                Some(ProbedPrefix { bytes, container }) => (bytes, container),
-                None => {
-                    let bytes =
-                        documents_impl::read_bounded_into(&mut file, Vec::new(), SNIFF_PREFIX)
-                            .map_err(map_read_err)?
-                            .0;
-                    // Auto/oxide geometry has no capability probe, but its
-                    // zero-budget core call still needs the outer kind when
-                    // only a prefix is read. Structure/anydoc probes already
-                    // supply this value through ProbedPrefix.
-                    let container = if spine == Spine::Geometry {
-                        documents_impl::sniff_late_zip_container(&mut file, len, &bytes, format)
-                            .map_err(map_read_err)?
-                    } else {
-                        None
-                    };
-                    (bytes, container)
-                }
-            };
+            let (prefix, container) =
+                read_prefix_and_container(&mut file, prefix, len, format, spine)?;
             Ok((prefix, false, SNIFF_PREFIX, container))
         }
         Some(limit) => {
@@ -7426,30 +7430,8 @@ fn read_open_file(
             // prefix the probe already read skips the first phase (its `over`
             // flag is ignored: it is true for any file over 64 KiB, while the
             // real ceiling, >= 32 MiB, governs the refusal).
-            let (prefix, container) = match prefix {
-                Some(ProbedPrefix { bytes, container }) => (bytes, container),
-                None => {
-                    let bytes =
-                        documents_impl::read_bounded_into(&mut file, Vec::new(), SNIFF_PREFIX)
-                            .map_err(map_read_err)?
-                            .0;
-                    // Only the geometry ceiling's answer changes when the
-                    // container resolves (every ZIP-backed kind is metered on
-                    // the conversion table, and the structure surface refuses
-                    // a refused row in its probe), so no other spine pays for
-                    // the tail read. What the geometry spine pays is one
-                    // bounded window (`LATE_ZIP_WINDOW_BYTES`) on a ZIP whose
-                    // directory the prefix could not reach, before the
-                    // whole-document read it already owed.
-                    let container = if spine == Spine::Geometry {
-                        documents_impl::sniff_late_zip_container(&mut file, len, &bytes, format)
-                            .map_err(map_read_err)?
-                    } else {
-                        None
-                    };
-                    (bytes, container)
-                }
-            };
+            let (prefix, container) =
+                read_prefix_and_container(&mut file, prefix, len, format, spine)?;
             let ceiling = if spine == Spine::Geometry
                 && container.is_none()
                 && documents_impl::zip_prefix_may_be_late(&prefix, len, format)
@@ -7480,7 +7462,7 @@ fn core_format_for_zero_budget(
     format: Option<&str>,
 ) -> Option<&str> {
     if max_bytes == Some(0) && format.is_none() {
-        resolved.map(documents_impl::Kind::name).or(format)
+        resolved.map(documents_impl::Kind::name)
     } else {
         format
     }

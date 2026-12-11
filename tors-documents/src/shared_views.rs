@@ -20,8 +20,9 @@
 //! mirrors stay a container-only concern.
 //!
 //! The trade is one shared-count header (and one allocator rounding) per leaf,
-//! paid once here instead of a payload copy per attribute access; the entries
-//! themselves are MOVED into their `Arc`, never duplicated.
+//! paid once here instead of a payload copy per attribute access: container
+//! and leaf structs move into their `Arc`, while `Arc::<str>::from(String)`
+//! copies string bytes once at construction into a single-allocation DST.
 //!
 //! Every mirror derives `PartialEq` field for field, so the pyclasses' `==`
 //! stays value-based over the complete projected payload (never `Arc` pointer
@@ -383,6 +384,8 @@ impl From<documents_impl::StructurePayload> for SharedStructurePayload {
     }
 }
 
+// Standalone `tors-documents` unit tests must remain GIL-free: this crate
+// builds with `pyo3/extension-module` and does not link `libpython`.
 #[cfg(test)]
 mod tests {
     use std::sync::Weak;
@@ -597,5 +600,257 @@ mod tests {
         assert_dropped("the sibling HTML annotation", &sibling_annotation);
         assert_eq!(cell.content(), "kept cell");
         assert_eq!(annotation.url(), Some("https://example.com/kept"));
+    }
+
+    type FieldMutation<Core> = (&'static str, fn(&mut Core));
+
+    fn assert_field_mutations_break_equality<Core, View>(
+        label: &str,
+        base: Core,
+        mutations: Vec<FieldMutation<Core>>,
+    ) where
+        Core: Clone,
+        View: From<Core> + PartialEq + std::fmt::Debug,
+    {
+        let baseline = View::from(base.clone());
+        assert_eq!(
+            baseline,
+            View::from(base.clone()),
+            "{label}: identical cores must build value-equal views"
+        );
+        for (field, mutate) in mutations {
+            let mut changed = base.clone();
+            mutate(&mut changed);
+            assert_ne!(
+                baseline,
+                View::from(changed),
+                "{label}.{field} was not projected into shared-view equality"
+            );
+        }
+    }
+
+    #[test]
+    fn docx_views_project_every_field_for_equality() {
+        let mut cell = documents_impl::DocxCell::default();
+        cell.text = "a".to_string();
+        let mut table = documents_impl::DocxTable::default();
+        table.rows = 1;
+        table.cols = 1;
+        table.col_widths_twips = vec![2400];
+        table.cells = vec![cell];
+        table.caption = Some("cap".to_string());
+        assert_field_mutations_break_equality::<_, SharedDocxTable>(
+            "DocxTable",
+            table.clone(),
+            vec![
+                ("rows", |t| t.rows = 2),
+                ("cols", |t| t.cols = 2),
+                ("col_widths_twips", |t| t.col_widths_twips.push(1200)),
+                ("cells", |t| t.cells.clear()),
+                ("caption", |t| t.caption = Some("other".to_string())),
+            ],
+        );
+
+        let mut block = documents_impl::DocxBlock::default();
+        block.index = 0;
+        block.section = 0;
+        block.kind = "heading";
+        block.text = "Title".to_string();
+        block.level = Some(1);
+        block.outline_level = Some(0);
+        block.style_id = Some("Heading1".to_string());
+        block.num_id = Some(1);
+        block.ilvl = Some(0);
+        block.list_format = Some("decimal".to_string());
+        block.start_number = Some(1);
+        block.table = Some(table);
+        block.links = vec![docx_link("link")];
+        block.images = vec![docx_image("rId1")];
+        assert_field_mutations_break_equality::<_, SharedDocxBlock>(
+            "DocxBlock",
+            block.clone(),
+            vec![
+                ("index", |b| b.index = 1),
+                ("section", |b| b.section = 1),
+                ("kind", |b| b.kind = "paragraph"),
+                ("text", |b| b.text = "Other".to_string()),
+                ("level", |b| b.level = Some(2)),
+                ("outline_level", |b| b.outline_level = Some(1)),
+                ("style_id", |b| b.style_id = None),
+                ("num_id", |b| b.num_id = Some(2)),
+                ("ilvl", |b| b.ilvl = Some(1)),
+                ("list_format", |b| {
+                    b.list_format = Some("bullet".to_string())
+                }),
+                ("start_number", |b| b.start_number = Some(2)),
+                ("table", |b| b.table = None),
+                ("links", |b| b.links.clear()),
+                ("images", |b| b.images.clear()),
+            ],
+        );
+
+        let mut structure = documents_impl::DocxStructure::default();
+        structure.blocks = vec![block];
+        structure.sections = 1;
+        structure.section_breaks = vec![1];
+        structure.footnotes = 1;
+        structure.endnotes = 1;
+        structure.comments = 1;
+        structure.unreadable_parts = vec!["word/header1.xml".to_string()];
+        structure.entries_truncated = false;
+        assert_field_mutations_break_equality::<_, SharedDocxStructure>(
+            "DocxStructure",
+            structure,
+            vec![
+                ("blocks", |s| s.blocks.clear()),
+                ("sections", |s| s.sections = 2),
+                ("section_breaks", |s| s.section_breaks.push(2)),
+                ("footnotes", |s| s.footnotes = 2),
+                ("endnotes", |s| s.endnotes = 2),
+                ("comments", |s| s.comments = 2),
+                ("unreadable_parts", |s| s.unreadable_parts.clear()),
+                ("entries_truncated", |s| s.entries_truncated = true),
+            ],
+        );
+    }
+
+    #[test]
+    fn xlsx_views_project_every_field_for_equality() {
+        let mut cell = documents_impl::XlsxCell::default();
+        cell.reference = "A1".to_string();
+        let mut hyperlink = documents_impl::XlsxHyperlink::default();
+        hyperlink.cell_ref = "A1".to_string();
+        let mut comment = documents_impl::XlsxComment::default();
+        comment.cell_ref = "A1".to_string();
+        let mut sheet = documents_impl::XlsxSheet::default();
+        sheet.name = "Sheet1".to_string();
+        sheet.state = "visible";
+        sheet.used_range = Some("A1:A1".to_string());
+        sheet.declared_dimension = Some("A1:A1".to_string());
+        sheet.max_row = Some(0);
+        sheet.max_col = Some(0);
+        sheet.cells = vec![cell];
+        sheet.merged_cells = vec!["A1:B1".to_string()];
+        sheet.hyperlinks = vec![hyperlink];
+        sheet.comments = vec![comment];
+        sheet.formulas_dropped = 1;
+        sheet.comments_truncated = false;
+        sheet.damage = Some("truncated".to_string());
+        assert_field_mutations_break_equality::<_, SharedXlsxSheet>(
+            "XlsxSheet",
+            sheet.clone(),
+            vec![
+                ("name", |s| s.name = "Sheet2".to_string()),
+                ("state", |s| s.state = "hidden"),
+                ("used_range", |s| s.used_range = None),
+                ("declared_dimension", |s| s.declared_dimension = None),
+                ("max_row", |s| s.max_row = Some(1)),
+                ("max_col", |s| s.max_col = Some(1)),
+                ("cells", |s| s.cells.clear()),
+                ("merged_cells", |s| s.merged_cells.clear()),
+                ("hyperlinks", |s| s.hyperlinks.clear()),
+                ("comments", |s| s.comments.clear()),
+                ("formulas_dropped", |s| s.formulas_dropped = 2),
+                ("comments_truncated", |s| s.comments_truncated = true),
+                ("damage", |s| s.damage = None),
+            ],
+        );
+
+        let mut defined = documents_impl::XlsxDefinedName::default();
+        defined.name = "Rate".to_string();
+        let mut structure = documents_impl::XlsxStructure::default();
+        structure.sheets = vec![sheet];
+        structure.chartsheets = vec!["Chart1".to_string()];
+        structure.defined_names = vec![defined];
+        structure.date1904 = false;
+        structure.unreadable_sheets = vec!["Broken".to_string()];
+        structure.unreadable_parts = vec!["xl/styles.xml".to_string()];
+        structure.entries_truncated = false;
+        structure.text_truncated = false;
+        structure.number_format_omitted = false;
+        assert_field_mutations_break_equality::<_, SharedXlsxStructure>(
+            "XlsxStructure",
+            structure,
+            vec![
+                ("sheets", |s| s.sheets.clear()),
+                ("chartsheets", |s| s.chartsheets.clear()),
+                ("defined_names", |s| s.defined_names.clear()),
+                ("date1904", |s| s.date1904 = true),
+                ("unreadable_sheets", |s| s.unreadable_sheets.clear()),
+                ("unreadable_parts", |s| s.unreadable_parts.clear()),
+                ("entries_truncated", |s| s.entries_truncated = true),
+                ("text_truncated", |s| s.text_truncated = true),
+                ("number_format_omitted", |s| s.number_format_omitted = true),
+            ],
+        );
+    }
+
+    #[test]
+    fn html_views_project_every_field_for_equality() {
+        let mut cell = documents_impl::HtmlGridCell::default();
+        cell.content = "x".to_string();
+        let mut grid = documents_impl::HtmlGrid::default();
+        grid.rows = 1;
+        grid.cols = 1;
+        grid.cells = vec![cell];
+        assert_field_mutations_break_equality::<_, SharedHtmlGrid>(
+            "HtmlGrid",
+            grid.clone(),
+            vec![
+                ("rows", |g| g.rows = 2),
+                ("cols", |g| g.cols = 2),
+                ("cells", |g| g.cells.clear()),
+            ],
+        );
+
+        let mut attrs = HashMap::new();
+        attrs.insert("id".to_string(), "top".to_string());
+        let mut node = documents_impl::HtmlNode::default();
+        node.id = "n0".to_string();
+        node.parent = Some(0);
+        node.children = vec![1];
+        node.attributes = Some(attrs);
+        node.kind = "heading";
+        node.text = Some("Hello".to_string());
+        node.level = Some(1);
+        node.ordered = Some(false);
+        node.language = Some("rust".to_string());
+        node.label = Some("Section".to_string());
+        node.src = Some("img.png".to_string());
+        node.alt = Some("alt".to_string());
+        node.grid = Some(grid);
+        node.annotations = vec![html_annotation("https://example.com")];
+        assert_field_mutations_break_equality::<_, SharedHtmlNode>(
+            "HtmlNode",
+            node.clone(),
+            vec![
+                ("id", |n| n.id = "n1".to_string()),
+                ("parent", |n| n.parent = None),
+                ("children", |n| n.children.clear()),
+                ("attributes", |n| n.attributes = None),
+                ("kind", |n| n.kind = "paragraph"),
+                ("text", |n| n.text = None),
+                ("level", |n| n.level = Some(2)),
+                ("ordered", |n| n.ordered = Some(true)),
+                ("language", |n| n.language = None),
+                ("label", |n| n.label = None),
+                ("src", |n| n.src = None),
+                ("alt", |n| n.alt = None),
+                ("grid", |n| n.grid = None),
+                ("annotations", |n| n.annotations.clear()),
+            ],
+        );
+
+        let mut structure = documents_impl::HtmlStructure::default();
+        structure.nodes = vec![node];
+        structure.entries_truncated = false;
+        assert_field_mutations_break_equality::<_, SharedHtmlStructure>(
+            "HtmlStructure",
+            structure,
+            vec![
+                ("nodes", |s| s.nodes.clear()),
+                ("entries_truncated", |s| s.entries_truncated = true),
+            ],
+        );
     }
 }

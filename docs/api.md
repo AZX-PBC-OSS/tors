@@ -11751,7 +11751,7 @@ excluded), `has_text: bool`, `image_only: bool`, and
 `pages: list[PageClassification]` (per-page verdicts and supporting signals in 0-based
 page order, materialized lazily as a fresh list on each access; bind `pages = cls.pages`
 once before indexed access in a loop to avoid repeated O(N) materialization). The `repr` is the
-construction shape shown above.
+construction shape shown above; it previews up to 3 entries per list (`… N more` when truncated).
 
 ## `tors.documents.PageClassification`
 
