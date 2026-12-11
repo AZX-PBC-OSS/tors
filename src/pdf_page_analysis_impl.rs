@@ -186,7 +186,7 @@ struct PageDetection {
     /// The verified column layout.
     columns: ColumnLayout,
     /// The page's visual lines, top to bottom, with block boundaries marked;
-    /// the spans the detector did not place in a row tail them in engine order.
+    /// the spans no line carries tail them in engine order.
     lines: Vec<VisualLine>,
 }
 
@@ -290,9 +290,10 @@ pub(crate) fn analyze_page_spans(
 /// (column and crossing-band boundaries, and vertical gaps wider than the
 /// column's own pitch) are `\n\n`, and there is no leading or trailing blank
 /// line. Every span carrying word characters is emitted exactly once, so a
-/// caller loses no word to the reordering. Spans the detector did not place in a
-/// row — declared artifacts, whitespace-only runs, and wholly off-page ink —
-/// keep the words they carry and read last, in engine order.
+/// caller loses no word to the reordering. Declared artifacts and wholly
+/// off-page ink keep the words they carry and read last, in engine order; a
+/// whitespace-only run joins the line it sits on as the producer's separator,
+/// and one that sits on no line tails the page the same way.
 ///
 /// The separator between two runs on one line is the producer's own where it
 /// placed whitespace or a word-sized gap, the geometric kern position inside a
@@ -322,6 +323,9 @@ fn detect_page(frame: &PdfPageFrame, spans: &[SpanInput<'_>]) -> Option<PageDete
     }
 
     let mut placed = Vec::new();
+    // A separator run is placed for the renderer alone; `body_spans` counts only
+    // the inked runs the column rules and the evidence floor read.
+    let mut body_spans = 0usize;
     for (index, span) in spans.iter().enumerate() {
         let (x, y, w, h) = span.bbox;
         if !span.text.is_empty() {
@@ -332,8 +336,18 @@ fn detect_page(frame: &PdfPageFrame, spans: &[SpanInput<'_>]) -> Option<PageDete
                 return None;
             }
         }
+        // Ink wholly off the page says nothing about this page's columns.
+        let on_page =
+            !(x >= visible.2 || x + w <= visible.0 || y >= visible.3 || y + h <= visible.1);
         if !has_ink(span.text) {
-            // Whitespace carries neither geometry evidence nor reading order.
+            // A whitespace-only run is the separator the producer drew between
+            // the words beside it: it carries no column evidence and forms no
+            // row of its own, but it joins the row it sits on so visual order
+            // keeps its space. Page furniture and off-page ink separate
+            // nothing.
+            if !span.text.is_empty() && on_page && !span.is_artifact {
+                placed.push(placed_span(index, span, visible));
+            }
             continue;
         }
         if !span.is_artifact && span.rotation_degrees.abs() > UPRIGHT_TOLERANCE_DEGREES {
@@ -342,8 +356,7 @@ fn detect_page(frame: &PdfPageFrame, spans: &[SpanInput<'_>]) -> Option<PageDete
         if span.wmode == VERTICAL_WMODE {
             return None;
         }
-        // Ink wholly off the page says nothing about this page's columns.
-        if x >= visible.2 || x + w <= visible.0 || y >= visible.3 || y + h <= visible.1 {
+        if !on_page {
             continue;
         }
         // Declared artifacts are page furniture: they neither form body rows
@@ -351,9 +364,10 @@ fn detect_page(frame: &PdfPageFrame, spans: &[SpanInput<'_>]) -> Option<PageDete
         if span.is_artifact {
             continue;
         }
+        body_spans += 1;
         placed.push(placed_span(index, span, visible));
     }
-    if placed.len() < MIN_ELIGIBLE_SPANS {
+    if body_spans < MIN_ELIGIBLE_SPANS {
         return None;
     }
 
@@ -366,7 +380,7 @@ fn detect_page(frame: &PdfPageFrame, spans: &[SpanInput<'_>]) -> Option<PageDete
     }
     let merge_limit = (MERGE_GAP_FACTOR * modal_font_size).max(MERGE_GAP_MIN_PT);
     let banner_width = BANNER_WIDTH_SHARE * content_width;
-    let rows: Vec<Row> = row_groups
+    let mut rows: Vec<Row> = row_groups
         .iter()
         .map(|group| Row {
             baseline: placed[group[0]].baseline,
@@ -374,7 +388,14 @@ fn detect_page(frame: &PdfPageFrame, spans: &[SpanInput<'_>]) -> Option<PageDete
         })
         .collect();
 
-    let leftovers = leftover_indices(&placed, spans.len());
+    // The spans the flow carries: every body span, plus the separator runs that
+    // found the row they belong to. A span no line carries tails the page.
+    let mut in_a_line = vec![false; spans.len()];
+    for span in placed.iter().filter(|span| !span.is_separator()) {
+        in_a_line[span.index] = true;
+    }
+    attach_separators(&mut rows, &placed, row_tolerance, &mut in_a_line);
+    let leftovers = leftover_indices(&in_a_line);
     // No narrow segment at all means no corridor to examine: every row is a
     // crossing band, so the page is one verified text flow.
     let corridors = match narrow_extent(&rows) {
@@ -401,9 +422,8 @@ fn detect_page(frame: &PdfPageFrame, spans: &[SpanInput<'_>]) -> Option<PageDete
     }
 }
 
-/// One inked, non-artifact span as the detector sees it: its page-clipped
-/// x-interval, its vertical extent, and the text counters the column rules
-/// read.
+/// One span as the detector sees it: its page-clipped x-interval, its vertical
+/// extent, and the text counters the column rules read.
 #[derive(Clone, Copy, Debug)]
 struct PlacedSpan {
     /// The span's index in the page's span list (its identity in the
@@ -425,6 +445,14 @@ struct PlacedSpan {
     words: usize,
     /// Whether the span's text is a standalone bullet or ordered-list marker.
     is_marker: bool,
+}
+
+impl PlacedSpan {
+    /// Whether the run carries no ink at all: the producer's own whitespace,
+    /// separator evidence for the words beside it and never body geometry.
+    fn is_separator(&self) -> bool {
+        self.chars == 0
+    }
 }
 
 /// One visual row: spans whose baselines fall within the row tolerance of the
@@ -456,7 +484,9 @@ impl Row {
 /// One intra-row segment: adjacent spans whose gap is under the merge limit, so
 /// a single logical line the engine split into several runs reads as one.
 struct Segment {
-    /// Member positions in the page's placed-span list, X-ordered.
+    /// Member positions in the page's placed-span list, X-ordered. A separator
+    /// run's position may appear among them (see [`attach_separators`]); it
+    /// never changes this segment's extent or its text counters.
     members: Vec<usize>,
     x0: f32,
     x1: f32,
@@ -592,14 +622,18 @@ fn modal_font_size(placed: &[PlacedSpan]) -> Option<f32> {
     best.map(|(_, bucket)| (bucket as f32 + 0.5) * FONT_BUCKET_PT)
 }
 
-/// Group the page's spans into visual rows, top to bottom, each row X-ordered.
+/// Group the page's body spans into visual rows, top to bottom, each row
+/// X-ordered. A separator run forms no row: it joins one later, in
+/// [`attach_separators`].
 ///
 /// One baseline sort plus one X sort per row: `O(S log S)` total. A span joins
 /// the current row while its baseline is within `tolerance` of the row's
 /// anchor, so a chain of slightly drifting baselines cannot crawl a row across
 /// the page.
 fn visual_rows(placed: &[PlacedSpan], tolerance: f32) -> Vec<Vec<usize>> {
-    let mut order: Vec<usize> = (0..placed.len()).collect();
+    let mut order: Vec<usize> = (0..placed.len())
+        .filter(|&position| !placed[position].is_separator())
+        .collect();
     order.sort_unstable_by(|&a, &b| {
         let (a, b) = (&placed[a], &placed[b]);
         b.baseline
@@ -671,6 +705,86 @@ fn row_segments(
         segment.is_banner = segment.x1 - segment.x0 > banner_width;
     }
     segments
+}
+
+/// Attach each separator run to the visual row that shares its baseline, in X
+/// order among that row's segments, so the renderer sees the producer's space
+/// between the words it separates. A run that shares no row's baseline (page
+/// furniture, ink outside the text block) joins no line and tails the page in
+/// engine order.
+///
+/// One binary row lookup per run, one sort of each row's separators, then a
+/// linear merge through its segments: `O(W log W + S)` overall. A run never
+/// touches a segment's extent or counters, so the column rules read exactly the
+/// ink they read without it.
+fn attach_separators(
+    rows: &mut [Row],
+    placed: &[PlacedSpan],
+    row_tolerance: f32,
+    in_a_line: &mut [bool],
+) {
+    let mut by_row: Vec<Vec<usize>> = (0..rows.len()).map(|_| Vec::new()).collect();
+    for (position, span) in placed.iter().enumerate() {
+        if !span.is_separator() {
+            continue;
+        }
+        // A row owns the baselines in its own band, `anchor - tolerance` to
+        // `anchor`, and consecutive anchors are further apart than the
+        // tolerance, so at most one row can own this baseline.
+        let Some(index) = rows
+            .partition_point(|row| row.baseline >= span.baseline)
+            .checked_sub(1)
+        else {
+            continue;
+        };
+        if rows[index].baseline - span.baseline > row_tolerance {
+            continue;
+        }
+        by_row[index].push(position);
+        in_a_line[span.index] = true;
+    }
+
+    for (row, mut separators) in rows.iter_mut().zip(by_row) {
+        if separators.is_empty() {
+            continue;
+        }
+        separators.sort_unstable_by(|&a, &b| {
+            placed[a]
+                .x0
+                .total_cmp(&placed[b].x0)
+                .then_with(|| placed[a].index.cmp(&placed[b].index))
+        });
+        let mut separators = separators.into_iter().peekable();
+        for index in 0..row.segments.len() {
+            // A separator belongs to the last segment starting left of it, or
+            // to the first when none does. Equal X keeps body members first,
+            // then separators in engine order, matching one-by-one insertion.
+            let next_x = row
+                .segments
+                .get(index + 1)
+                .map_or(f32::INFINITY, |segment| segment.x0);
+            let segment = &mut row.segments[index];
+            let mut members = Vec::with_capacity(segment.members.len());
+            for &member in &segment.members {
+                while let Some(&position) = separators.peek() {
+                    if placed[position].x0 >= placed[member].x0 {
+                        break;
+                    }
+                    members.push(position);
+                    separators.next();
+                }
+                members.push(member);
+            }
+            while let Some(&position) = separators.peek() {
+                if placed[position].x0 >= next_x {
+                    break;
+                }
+                members.push(position);
+                separators.next();
+            }
+            segment.members = members;
+        }
+    }
 }
 
 /// The extent of the page's narrow (non-crossing) segments: the corridor sweep
@@ -824,6 +938,9 @@ fn side_evidence(rows: &[Row], placed: &[PlacedSpan], centre: f32, side: Side) -
             x1 = x1.max(segment.x1);
             marker_only &= segment.marker_only;
             for &member in &segment.members {
+                if placed[member].is_separator() {
+                    continue;
+                }
                 bottom = bottom.min(placed[member].baseline);
                 top = top.max(placed[member].top);
             }
@@ -1118,9 +1235,9 @@ fn append_flow(lines: &mut Vec<VisualLine>, flow: Vec<(f32, Vec<usize>)>, body_f
     }
 }
 
-/// Append the spans the detector did not place in a row as their own lines: page
-/// furniture and ink outside the page read last, separated from the body and
-/// carrying no reading-order claim of their own.
+/// Append the spans no row carries as their own lines: page furniture, ink
+/// outside the page, and a separator run on no row read last, separated from
+/// the body and carrying no reading-order claim of their own.
 fn append_leftovers(lines: &mut Vec<VisualLine>, leftovers: Vec<usize>) {
     for (position, index) in leftovers.into_iter().enumerate() {
         lines.push(VisualLine {
@@ -1189,20 +1306,29 @@ fn render_lines(lines: &[VisualLine], spans: &[SpanInput<'_>]) -> String {
 /// Within a span, every internal whitespace run becomes one ASCII space and the
 /// span's own edge whitespace becomes the separator, so a producer's run of
 /// spaces cannot reach the text and a line never opens or closes with one.
+///
+/// A whitespace-only run is the separator the producer drew between the words
+/// beside it: it sets the space the next run needs whatever the geometry says,
+/// so a producer that emitted a space of its own can never have its two words
+/// fused by a tight kern.
 fn join_line(members: &[usize], spans: &[SpanInput<'_>]) -> String {
     let mut text = String::new();
     let mut previous: Option<SpanEdge> = None;
+    let mut pending_separator = false;
     for &member in members {
         let span = &spans[member];
         if !has_ink(span.text) {
-            // A whitespace-only run is a separator the producer already drew,
-            // not a word: it contributes nothing to the line.
+            pending_separator = true;
             continue;
         }
         let leading_whitespace = span.text.starts_with(char::is_whitespace);
         let separator = previous.is_some_and(|previous| {
-            previous.trailing_whitespace || leading_whitespace || !kerned_together(&previous, span)
+            pending_separator
+                || previous.trailing_whitespace
+                || leading_whitespace
+                || !kerned_together(&previous, span)
         });
+        pending_separator = false;
         if separator {
             text.push(' ');
         }
@@ -1279,16 +1405,12 @@ fn push_canonical_text(text: &mut String, span_text: &str) {
     }
 }
 
-/// The spans the analysis did not place in a row (declared artifacts,
-/// whitespace-only runs, and wholly off-page ink) in engine order: they carry
-/// no body flow, so they tail the permutation deterministically.
-fn leftover_indices(placed: &[PlacedSpan], span_count: usize) -> Vec<usize> {
-    let mut placed_flags = vec![false; span_count];
-    for span in placed {
-        placed_flags[span.index] = true;
-    }
-    (0..span_count)
-        .filter(|&index| !placed_flags[index])
+/// The spans no line carries, in engine order: declared artifacts, ink outside
+/// the page, and a separator run that sits on no row. They carry no body flow,
+/// so they tail the permutation deterministically.
+fn leftover_indices(in_a_line: &[bool]) -> Vec<usize> {
+    (0..in_a_line.len())
+        .filter(|&index| !in_a_line[index])
         .collect()
 }
 
@@ -2345,7 +2467,8 @@ mod tests {
         assert_eq!(analyze_page_spans(&LETTER, &spans), None);
 
         // A whitespace-only run carries no ink, so its writing mode says
-        // nothing about the page.
+        // nothing about the page; it separates no row either, so it tails the
+        // permutation while still appearing in it exactly once.
         let mut inkless = run("   ", 550.0, 400.0, 24.0);
         inkless.wmode = 1;
         let mut spans = two_column_body(6);
@@ -2519,6 +2642,101 @@ mod tests {
         // The line's own edges carry no whitespace.
         let spans = [run("  quarterly engineering  ", 50.0, 700.0, 200.0)];
         assert_eq!(join_line(&[0], &spans), "quarterly engineering");
+    }
+
+    /// One row of `hel` + a producer-drawn space run + `lo` whose boxes abut
+    /// `0.25 pt` apart: the geometry alone would fuse the two into `hello`.
+    fn kerned_word_split_by_a_space_run(baseline: f32) -> [SpanInput<'static>; 3] {
+        [
+            run("hel", 50.0, baseline, 100.0),
+            run(" ", 150.0, baseline, 3.336),
+            run("lo", 150.25, baseline, 100.0),
+        ]
+    }
+
+    #[test]
+    fn a_producer_drawn_space_run_outranks_the_geometric_kern() {
+        let mut spans = Vec::new();
+        for row in 0..8 {
+            spans.extend(kerned_word_split_by_a_space_run(700.0 - 12.0 * row as f32));
+        }
+
+        let analysis = analyze_page_spans(&LETTER, &spans).expect("a verified single column");
+        assert_eq!(
+            analysis.visual_order,
+            (0..spans.len()).collect::<Vec<usize>>(),
+            "each separator run keeps its own place between its two words"
+        );
+
+        let text = render_visual_page_text(&LETTER, &spans).expect("a verified single column");
+        assert_eq!(
+            text,
+            ["hel lo"; 8].join("\n"),
+            "the producer's own space run is the separator, not a kern"
+        );
+    }
+
+    #[test]
+    fn a_two_column_page_keeps_each_columns_own_separator_runs() {
+        // Each column's row is one long run, then the producer's own space run,
+        // then a word 0.25 pt after the run's right edge: the geometry alone
+        // would fuse the tail into the word before it, and a run placed on the
+        // wrong side of the gutter would reorder the columns.
+        let mut spans = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            for x in [50.0f32, 320.0] {
+                spans.push(run(BODY_LINE, x, y, 150.0));
+                spans.push(run(" ", x + 150.0, y, 3.336));
+                spans.push(run("tail", x + 150.25, y, 30.0));
+            }
+        }
+
+        let analysis = analyze_page_spans(&LETTER, &spans).expect("a verified two-column page");
+        assert_eq!(analysis.columns.column_count, 2);
+        assert_full_permutation(&analysis.visual_order, spans.len());
+
+        let text = render_visual_page_text(&LETTER, &spans).expect("a verified two-column page");
+        let line = format!("{BODY_LINE} tail");
+        let column = [line.as_str(); 6].join("\n");
+        assert_eq!(text, format!("{column}\n\n{column}"));
+    }
+
+    #[test]
+    fn separator_runs_do_not_change_column_vertical_evidence() {
+        // The columns' ink overlaps for only 10 of their 70 points, below the
+        // two-column vertical-overlap floor. Large fonts on whitespace-only
+        // runs must not manufacture the missing overlap: separators carry no
+        // column geometry, however the producer sized them.
+        let mut spans = Vec::new();
+        for row in 0..6 {
+            let left_y = 700.0 - 12.0 * row as f32;
+            let right_y = left_y - 60.0;
+            spans.push(run(BODY_LINE, 50.0, left_y, 200.0));
+            spans.push(run(BODY_LINE, 320.0, right_y, 200.0));
+        }
+        assert_eq!(analyze_page_spans(&LETTER, &spans), None);
+
+        for row in 0..6 {
+            let left_y = 700.0 - 12.0 * row as f32;
+            let right_y = left_y - 60.0;
+            spans.push(SpanInput {
+                bbox: (250.0, left_y, 3.336, 200.0),
+                font_size: 200.0,
+                ..run(" ", 250.0, left_y, 3.336)
+            });
+            spans.push(SpanInput {
+                bbox: (520.0, right_y, 3.336, 180.0),
+                font_size: 180.0,
+                ..run(" ", 520.0, right_y, 3.336)
+            });
+        }
+
+        assert_eq!(
+            analyze_page_spans(&LETTER, &spans),
+            None,
+            "whitespace-only runs must not change the column verdict"
+        );
     }
 
     #[test]

@@ -31,7 +31,10 @@ from documents import (
     generate_docx_pgsz,
     generate_pdf_big,
     generate_pdf_blank,
+    generate_pdf_invisible_sidecar,
+    generate_pdf_layout_bullets,
     generate_pdf_layout_columns,
+    generate_pdf_layout_grid,
     generate_pdf_layout_rail,
     generate_pdf_mixed,
     generate_pdf_pages,
@@ -1356,6 +1359,21 @@ class TestPdfTextLayoutArgumentContract:
         assert native.pdf_page_text(data=data) == pdf_page_text(data=data)
         assert native.pdf_extract(data=data) == pdf_extract(data=data)
 
+    def test_the_aio_spelling_refuses_the_same_layout_values(self) -> None:
+        """The awaitable spelling reaches the same validator, so a later
+        release's `"paragraphs"` is a `ValueError` naming `layout` there too
+        (raised from the thread hop, not swallowed by it)."""
+        from tors_documents import aio as payload_aio
+
+        from tors.documents import aio as shim_aio
+
+        for aio_module in (payload_aio, shim_aio):
+            for call in (aio_module.pdf_page_text, aio_module.pdf_extract):
+                with pytest.raises(ValueError, match="layout must be one of"):
+                    asyncio.run(call(data=b"junk bytes", layout="paragraphs"))
+                with pytest.raises(TypeError, match="layout must be one of"):
+                    asyncio.run(call(data=b"junk bytes", layout=None))
+
     def test_the_layout_is_validated_before_the_read_and_the_encryption_door(
         self,
     ) -> None:
@@ -1383,24 +1401,29 @@ class TestPdfTextLayoutArgumentContract:
             pdf_page_text(data=b"junk", max_bytes=0, layout="paragraphs")
 
     def test_aio_carries_the_layout_through_the_thread_hop(self) -> None:
-        """Both aio modules forward the option unchanged, and the answer is
-        the sync answer."""
+        """Both aio modules forward the option unchanged on a verified rail page
+        and a verified two-column page, and the answer is the sync answer."""
         from tors_documents import aio as payload_aio
 
         from tors.documents import aio as shim_aio
 
-        data = generate_pdf_layout_rail()
-        expected = pdf_page_text(data=data, layout="visual")
-        assert expected != pdf_page_text(data=data)
-        for aio_module in (payload_aio, shim_aio):
-            assert asyncio.run(aio_module.pdf_page_text(data=data, layout="visual")) == expected
-            assert asyncio.run(aio_module.pdf_extract(data=data, layout="visual"))[0] == expected
-            assert asyncio.run(
-                aio_module.pdf_page_text(None, data, None, "auto", None, None, "visual")
-            ) == expected
-            assert asyncio.run(
-                aio_module.pdf_extract(None, data, None, "auto", None, "visual")
-            )[0] == expected
+        for data in (
+            generate_pdf_layout_rail(),
+            generate_pdf_layout_columns(right_x=222),
+        ):
+            expected = pdf_page_text(data=data, layout="visual")
+            assert expected != pdf_page_text(data=data)
+            for aio_module in (payload_aio, shim_aio):
+                assert asyncio.run(aio_module.pdf_page_text(data=data, layout="visual")) == expected
+                assert (
+                    asyncio.run(aio_module.pdf_extract(data=data, layout="visual"))[0] == expected
+                )
+                assert asyncio.run(
+                    aio_module.pdf_page_text(None, data, None, "auto", None, None, "visual")
+                ) == expected
+                assert asyncio.run(
+                    aio_module.pdf_extract(None, data, None, "auto", None, "visual")
+                )[0] == expected
 
 
 class TestPdfClassifyInvisibleTextFlag:
@@ -1458,19 +1481,27 @@ class TestPdfClassifyInvisibleTextFlag:
 
         from tors.documents import aio as shim_aio
 
-        data = generate_pdf_mixed()
+        data = generate_pdf_invisible_sidecar()
+        kept = pdf_classify(data=data)
         expected = pdf_classify(data=data, treat_invisible_text_as_scanned=True)
+        assert expected.pages != kept.pages, "the fixture must exercise the flag"
+        assert (expected.has_text, expected.image_only) == (False, True)
         for aio_module in (payload_aio, shim_aio):
             carried = asyncio.run(
                 aio_module.pdf_classify(data=data, treat_invisible_text_as_scanned=True)
             )
             assert carried.page_kinds == expected.page_kinds
             assert carried.pages == expected.pages
+            assert (carried.has_text, carried.image_only) == (False, True)
             positional = asyncio.run(
                 aio_module.pdf_classify(None, data, None, "auto", None, True)
             )
             assert positional.page_kinds == expected.page_kinds
             assert positional.pages == expected.pages
+            with pytest.raises(TypeError, match="treat_invisible_text_as_scanned"):
+                asyncio.run(
+                    aio_module.pdf_classify(data=data, treat_invisible_text_as_scanned=None)
+                )
 
 
 class TestPdfColumnEvidence:
@@ -1496,14 +1527,23 @@ class TestPdfColumnEvidence:
 
     def test_classification_and_layout_report_the_same_column_evidence(self) -> None:
         """One detector, one verdict: the classification's evidence for a page
-        equals the layout probe's for the same bytes, and the classification
-        repr carries that same `ColumnLayout` shape."""
+        equals the layout probe's over the verified two-column, rail, and marker
+        pages and over the grid the detector declines (both `None`), and the
+        classification repr carries that same `ColumnLayout` shape."""
+        for data in (
+            generate_pdf_layout_columns(),
+            generate_pdf_layout_rail(),
+            generate_pdf_layout_bullets(),
+            generate_pdf_layout_grid(),
+        ):
+            classified = pdf_classify(data=data).pages[0]
+            laid_out = page_layout(data=data)[0].columns
+            assert classified.columns == laid_out
+
         data = generate_pdf_layout_columns()
         classified = pdf_classify(data=data).pages[0]
-        laid_out = page_layout(data=data)[0].columns
         assert classified.columns is not None
-        assert classified.columns == laid_out
-        assert repr(classified.columns) == repr(laid_out)
+        assert repr(classified.columns) == repr(page_layout(data=data)[0].columns)
         assert "columns=ColumnLayout(column_count=2" in repr(classified), repr(classified)
 
         # A page the classifier cannot lay out says so in the same repr slot.
