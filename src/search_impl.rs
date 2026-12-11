@@ -1766,6 +1766,8 @@ impl CompiledPatterns {
         // Two matches cannot share `(start, end)` — one span of text spells
         // one canonical pattern — so the pattern key only makes the order
         // total.
+        // `m.start` is still a raw byte offset while `m.end` is already a char offset;
+        // UTF-8 byte→char monotonicity guarantees `(char_start, char_end, pattern)` order for `start_cursor`.
         matches.sort_unstable_by_key(|m| (m.start, m.end, m.pattern));
         let mut start_cursor = origin;
         for m in &mut matches {
@@ -1822,25 +1824,16 @@ impl CompiledPatterns {
         &self,
         pairs: &[(&'a str, &'a str)],
     ) -> Result<HashMap<&'a str, &'a str>, ReplacementsMismatch> {
-        let mut values: HashMap<&str, &str> = HashMap::with_capacity(pairs.len());
-        let mut unknown: Vec<String> = Vec::new();
-        let mut seen_unknown: HashSet<&str> = HashSet::new();
-        let mut covered = vec![false; self.canonical.len()];
-        for (key, value) in pairs {
-            if let Some(id) = self.resolve_key(key) {
-                covered[id] = true;
-            } else if seen_unknown.insert(*key) {
-                // Each DISTINCT unknown key is reported once, in
-                // first-occurrence pair order (the message's own
-                // contract): a duplicated unknown pair is one unknown
-                // key, not two.
-                unknown.push((*key).to_string());
-            }
-            values.entry(*key).or_insert(*value);
+        let routed = self.route_replace_entries(pairs.iter().copied(), true);
+        if !routed.unknown.is_empty() || routed.missing > 0 {
+            return Err(ReplacementsMismatch {
+                unknown: routed.unknown,
+                missing: routed.missing,
+            });
         }
-        let missing = covered.iter().filter(|is_covered| !**is_covered).count();
-        if !unknown.is_empty() || missing > 0 {
-            return Err(ReplacementsMismatch { unknown, missing });
+        let mut values: HashMap<&'a str, &'a str> = HashMap::with_capacity(pairs.len());
+        for &(key, value) in pairs {
+            values.entry(key).or_insert(value);
         }
         Ok(values)
     }
@@ -1978,17 +1971,99 @@ impl CompiledPatterns {
     }
 
     /// The fold-collision refusal for two distinct keys routed to one
-    /// canonical id, the two spellings sorted so the message is deterministic.
-    fn collision_error(&self, id: usize, existing: &str, key: &str) -> ReplaceError {
-        let (first, second) = if existing <= key {
-            (existing, key)
-        } else {
-            (key, existing)
-        };
+    /// canonical id; callers pass `first < second` so the message is
+    /// deterministic.
+    fn collision_error(&self, id: usize, first: &str, second: &str) -> ReplaceError {
+        debug_assert!(first < second);
         ReplaceError::Collision {
             pattern: self.canonical[id].clone(),
             first: first.to_string(),
             second: second.to_string(),
+        }
+    }
+
+    /// Single-source routing of call-time `(key, value)` entries into
+    /// canonical-id space, shared by [`CompiledPatterns::replace_values`],
+    /// `values_from_pairs`, and `values_by_id`:
+    ///
+    /// * Known keys write straight into `by_id` (first-pair-wins for identical
+    ///   repeated keys, preserving the zero-`HashMap` hot path).
+    /// * Unknown keys are deduplicated in first-occurrence order when
+    ///   `track_unknown` is true (skipped otherwise).
+    /// * Missing canonical patterns are counted and the earliest missing id
+    ///   (in compile order) is recorded.
+    /// * Distinct keys folding to the same canonical id record the collision
+    ///   at the earliest canonical id, keeping its lexicographically smallest
+    ///   two spellings so the result never depends on `HashMap` iteration
+    ///   order.
+    fn route_replace_entries<'k, 'v>(
+        &self,
+        entries: impl Iterator<Item = (&'k str, &'v str)>,
+        track_unknown: bool,
+    ) -> RoutedReplaceEntries<'k, 'v> {
+        let mut by_id = vec![""; self.canonical.len()];
+        let mut supplied: Vec<Option<&'k str>> = vec![None; self.canonical.len()];
+        let mut unknown: Vec<String> = Vec::new();
+        let mut seen_unknown: HashSet<&'k str> = HashSet::new();
+        let mut collision: Option<(usize, &'k str, &'k str)> = None;
+
+        for (key, value) in entries {
+            let Some(id) = self.resolve_key(key) else {
+                if track_unknown && seen_unknown.insert(key) {
+                    // Each DISTINCT unknown key is reported once, in
+                    // first-occurrence order (the mismatch message contract).
+                    unknown.push(key.to_string());
+                }
+                continue;
+            };
+            match supplied[id] {
+                None => {
+                    supplied[id] = Some(key);
+                    by_id[id] = value;
+                }
+                Some(existing) if existing == key => {
+                    // Repeated identical key: keep the first value (the slice
+                    // spelling's first-pair-wins rule), not a collision.
+                }
+                Some(existing) => match &mut collision {
+                    Some((cid, first, second)) if id == *cid => {
+                        if key < *first {
+                            *second = *first;
+                            *first = key;
+                        } else if key > *first && key < *second {
+                            *second = key;
+                        }
+                    }
+                    Some((cid, _, _)) if id > *cid => {}
+                    _ => {
+                        let (first, second) = if existing < key {
+                            (existing, key)
+                        } else {
+                            (key, existing)
+                        };
+                        collision = Some((id, first, second));
+                    }
+                },
+            }
+        }
+
+        let mut missing = 0usize;
+        let mut first_missing = None;
+        for (id, slot) in supplied.iter().enumerate() {
+            if slot.is_none() {
+                missing += 1;
+                if first_missing.is_none() {
+                    first_missing = Some(id);
+                }
+            }
+        }
+
+        RoutedReplaceEntries {
+            by_id,
+            unknown,
+            missing,
+            first_missing,
+            collision,
         }
     }
 
@@ -2004,77 +2079,52 @@ impl CompiledPatterns {
         &self,
         pairs: &[(&str, &'v str)],
     ) -> Result<Vec<&'v str>, ReplacePairError> {
-        let mut by_id = vec![""; self.canonical.len()];
-        let mut supplied: Vec<Option<&str>> = vec![None; self.canonical.len()];
-        let mut unknown: Vec<String> = Vec::new();
-        let mut seen_unknown: HashSet<&str> = HashSet::new();
-        let mut collision: Option<ReplaceError> = None;
-        for &(key, value) in pairs {
-            let Some(id) = self.resolve_key(key) else {
-                if seen_unknown.insert(key) {
-                    // Each DISTINCT unknown key is reported once, in
-                    // first-occurrence pair order (the message's contract).
-                    unknown.push(key.to_string());
-                }
-                continue;
-            };
-            match supplied[id] {
-                // Two DISTINCT spellings folding to one pattern collide; a
-                // repeated identical key keeps the slice spelling's
-                // first-pair-wins rule (`replace_values`).
-                Some(existing) if existing != key && collision.is_none() => {
-                    collision = Some(self.collision_error(id, existing, key));
-                }
-                Some(_) => {}
-                None => {
-                    supplied[id] = Some(key);
-                    by_id[id] = value;
-                }
-            }
-        }
-        let missing = supplied.iter().filter(|slot| slot.is_none()).count();
-        if !unknown.is_empty() || missing > 0 {
+        let routed = self.route_replace_entries(pairs.iter().copied(), true);
+        if !routed.unknown.is_empty() || routed.missing > 0 {
             return Err(ReplacePairError::Mismatch(ReplacementsMismatch {
-                unknown,
-                missing,
+                unknown: routed.unknown,
+                missing: routed.missing,
             }));
         }
-        match collision {
-            Some(err) => Err(ReplacePairError::Replace(err)),
-            None => Ok(by_id),
+        if let Some((id, first, second)) = routed.collision {
+            return Err(ReplacePairError::Replace(
+                self.collision_error(id, first, second),
+            ));
         }
+        Ok(routed.by_id)
     }
 
     /// Route validated call-time values into the canonical-id space the
-    /// replace scans read, refusing two distinct keys that resolve to the same
-    /// pattern. Canonical ids are walked in compile order so missing-key
-    /// reporting is deterministic; the collision's two keys are sorted so its
-    /// message is too (the caller's map has no order).
+    /// replace scans read, refusing missing patterns before fold collisions
+    /// (matching [`CompiledPatterns::replace_values`] and `values_from_pairs`).
+    /// Both missing-pattern and collision reporting are deterministic in
+    /// canonical-id order, independent of the caller's `HashMap` iteration
+    /// order.
     fn values_by_id<'v>(
         &self,
         values: &HashMap<&str, &'v str>,
     ) -> Result<Vec<&'v str>, ReplaceError> {
-        let mut by_id = vec![""; self.canonical.len()];
-        let mut supplied: Vec<Option<&str>> = vec![None; self.canonical.len()];
-        for (key, value) in values {
-            let Some(id) = self.resolve_key(key) else {
-                continue;
-            };
-            if let Some(existing) = supplied[id] {
-                return Err(self.collision_error(id, existing, key));
-            }
-            supplied[id] = Some(key);
-            by_id[id] = value;
+        let routed = self.route_replace_entries(values.iter().map(|(&k, &v)| (k, v)), false);
+        if let Some(id) = routed.first_missing {
+            return Err(ReplaceError::MissingValue {
+                pattern: self.canonical[id].clone(),
+            });
         }
-        for (id, key) in supplied.iter().enumerate() {
-            if key.is_none() {
-                return Err(ReplaceError::MissingValue {
-                    pattern: self.canonical[id].clone(),
-                });
-            }
+        if let Some((id, first, second)) = routed.collision {
+            return Err(self.collision_error(id, first, second));
         }
-        Ok(by_id)
+        Ok(routed.by_id)
     }
+}
+
+/// The single-pass routing outcome shared by [`CompiledPatterns::replace_values`],
+/// `values_from_pairs`, and `values_by_id`.
+struct RoutedReplaceEntries<'k, 'v> {
+    by_id: Vec<&'v str>,
+    unknown: Vec<String>,
+    missing: usize,
+    first_missing: Option<usize>,
+    collision: Option<(usize, &'k str, &'k str)>,
 }
 
 #[cfg(test)]
@@ -3804,6 +3854,10 @@ mod tests {
         let long = "x".repeat(DFA_TOTAL_BYTES_CAP + 1);
         let cp = compiled(&[long.as_str()]);
         assert_eq!(automaton(&cp).kind(), AhoCorasickKind::ContiguousNFA);
+        assert_eq!(
+            build_leftmost(&[long.as_str()]).expect("free build").kind(),
+            AhoCorasickKind::ContiguousNFA
+        );
         // One pattern past the count cap, all tiny: the same lean shape.
         let many: Vec<String> = (0..=DFA_PATTERN_CAP).map(|i| format!("p{i:03}")).collect();
         let refs: Vec<&str> = many.iter().map(String::as_str).collect();
@@ -3962,6 +4016,113 @@ mod tests {
         let cp = compiled_with(&["Cat"], PatternCaseMatching::Sensitive);
         let values = cp.replace_values(&[("Cat", "X")]).expect("exact set");
         assert_eq!(&*cp.replace_many("Cat", &values).expect("splice"), "X");
+    }
+
+    #[test]
+    fn collision_and_missing_pattern_precedence_matches_across_replace_routes() {
+        // A map that both collides on "cat" and omits "dog" and "bird" must
+        // report the missing pattern before the collision on every route:
+        // direct Rust maps (`replace_many` / `replace_many_masked`),
+        // `replace_values`, and the Python pair path.
+        let cp = compiled_with(
+            &["Cat", "DOG", "Bird"],
+            PatternCaseMatching::AsciiInsensitive,
+        );
+        let pairs = [("Cat", "x"), ("CAT", "y")];
+        let map: HashMap<&str, &str> = pairs.iter().copied().collect();
+
+        let direct_err = cp.replace_many("CAT", &map).unwrap_err();
+        assert!(
+            matches!(&direct_err, ReplaceError::MissingValue { pattern } if pattern == "dog"),
+            "direct replace_many must report first missing pattern before collision, got {direct_err:?}"
+        );
+        let masked_err = cp.replace_many_masked("CAT", &map, '*').unwrap_err();
+        assert!(
+            matches!(&masked_err, ReplaceError::MissingValue { pattern } if pattern == "dog"),
+            "direct replace_many_masked must report first missing pattern before collision, got {masked_err:?}"
+        );
+
+        let values_err = cp.replace_values(&pairs).unwrap_err();
+        assert_eq!(
+            values_err,
+            ReplacementsMismatch {
+                unknown: Vec::new(),
+                missing: 2,
+            }
+        );
+
+        #[cfg(feature = "python")]
+        {
+            let pair_err = cp.replace_many_pairs("CAT", &pairs).unwrap_err();
+            assert!(
+                matches!(pair_err, ReplacePairError::Mismatch(ref mismatch) if mismatch == &values_err),
+                "pair path must match replace_values mismatch precedence, got {pair_err:?}"
+            );
+            let pair_masked_err = cp
+                .replace_many_masked_pairs("CAT", &pairs, '*')
+                .unwrap_err();
+            assert!(
+                matches!(pair_masked_err, ReplacePairError::Mismatch(ref mismatch) if mismatch == &values_err),
+                "masked pair path must match replace_values mismatch precedence, got {pair_masked_err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_collision_reporting_is_deterministic_across_hash_maps() {
+        // Multiple colliding patterns and three colliding spellings on the
+        // earliest canonical id: every fresh HashMap (new random hasher seed,
+        // varied insertion order) and the pair route must report the earliest
+        // canonical id ("cat") with its two lexicographically smallest
+        // spellings ("CAT", "Cat").
+        let cp = compiled_with(
+            &["Cat", "Dog", "Bird"],
+            PatternCaseMatching::AsciiInsensitive,
+        );
+        let entries = [
+            ("dog", "1"),
+            ("Dog", "2"),
+            ("cat", "3"),
+            ("Cat", "4"),
+            ("CAT", "5"),
+            ("bird", "6"),
+        ];
+
+        for rotation in 0..32 {
+            let mut map: HashMap<&str, &str> = HashMap::new();
+            for offset in 0..entries.len() {
+                let (key, value) = entries[(rotation + offset) % entries.len()];
+                map.insert(key, value);
+            }
+            for err in [
+                cp.replace_many("CAT DOG", &map).unwrap_err(),
+                cp.replace_many_masked("CAT DOG", &map, '*').unwrap_err(),
+            ] {
+                assert!(
+                    matches!(
+                        &err,
+                        ReplaceError::Collision { pattern, first, second }
+                            if pattern == "cat" && first == "CAT" && second == "Cat"
+                    ),
+                    "rotation {rotation}: expected deterministic earliest-id collision, got {err:?}"
+                );
+            }
+        }
+
+        #[cfg(feature = "python")]
+        {
+            // Even when "dog" collides earlier in slice order than "cat", the
+            // pair path reports the same earliest canonical id and spelling pair.
+            let pair_err = cp.replace_many_pairs("CAT DOG", &entries).unwrap_err();
+            assert!(
+                matches!(
+                    &pair_err,
+                    ReplacePairError::Replace(ReplaceError::Collision { pattern, first, second })
+                        if pattern == "cat" && first == "CAT" && second == "Cat"
+                ),
+                "pair path must match direct-map earliest-id collision, got {pair_err:?}"
+            );
+        }
     }
 
     /// The pair path is the binding's own (`python`-gated), so its test rides

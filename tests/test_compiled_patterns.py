@@ -48,8 +48,8 @@ hypothesis properties.
 
 The amortization story is pinned as a measured wall cell: construction
 plus N calls vs N free calls over a document-scale corpus with a fixed
-large vocabulary, min-of-3 (the suite's shared methodology), load
-disclosed, asserted with a generous margin.
+large vocabulary, min-of-8 (the suite's shared methodology), load
+disclosed on assertion failure, asserted with a generous margin.
 """
 
 from __future__ import annotations
@@ -622,10 +622,11 @@ class TestArgumentContract:
             cp.replace_many_masked("cat", {}, mask="**")
 
     def test_len_and_repr_mirror_the_source_list(self) -> None:
-        """``len(cp)`` is the source list's length (duplicates included,
-        the automaton's id-space count), and the repr names the count."""
-        assert len(CompiledPatterns(["a", "b", "a"])) == 3
-        assert "3 patterns" in repr(CompiledPatterns(["a", "b", "a"]))
+        """``len(cp)`` is the source list's length (duplicates included), and
+        ``repr(cp)`` renders that count."""
+        cp = CompiledPatterns(["a", "b", "a"])
+        assert len(cp) == 3
+        assert repr(cp) == "CompiledPatterns(3 patterns)"
 
 
 # --- Case-insensitive matching -------------------------------------------------------
@@ -1612,11 +1613,18 @@ def test_boundary_overlaps_match_the_raw_boundary_oracle(
 #
 # The story being pinned: a fixed large vocabulary over a document-scale
 # corpus, where the free spellings' per-call automaton build is a fixed
-# cost re-paid N times and the compiled fixture pays it once. Min-of-3
-# (the suite's shared methodology), load disclosed in the docstrings,
-# asserted with a generous margin (the measured ratio sits far below the
-# ceiling, so only a real per-call build regression or a lost shared scan
-# can blow through it).
+# cost re-paid N times and the compiled fixture pays it once. Min-of-8
+# (the suite's shared methodology), ambient load included on assertion
+# failure, asserted with a generous margin (the measured ratio sits far
+# below the ceiling, so only a real per-call build regression or a lost
+# shared scan can blow through it).
+
+
+def _ambient_load_note() -> str:
+    if hasattr(os, "getloadavg"):
+        load = tuple(round(x, 2) for x in os.getloadavg())
+        return f", ambient load {load}"
+    return ""
 
 
 def _fixed_vocabulary(size: int) -> list[str]:
@@ -1685,8 +1693,8 @@ def test_compiled_amortizes_the_build_over_a_fixed_vocabulary() -> None:
     assert compiled_ms < free_ms * 0.75, (
         f"amortization regression: construction + {_AMORTIZATION_CALLS} compiled "
         f"calls took {compiled_ms:.1f}ms against {_AMORTIZATION_CALLS} free calls' "
-        f"{free_ms:.1f}ms (measured ratio 0.48, ceiling 0.75); the compiled "
-        "route is rebuilding per call or the scans diverged"
+        f"{free_ms:.1f}ms (measured ratio 0.48, ceiling 0.75{_ambient_load_note()}); "
+        "the compiled route is rebuilding per call or the scans diverged"
     )
 
 
@@ -1723,19 +1731,5 @@ def test_compiled_amortizes_the_build_on_the_replace_side() -> None:
         f"amortization regression (replace): construction + "
         f"{_AMORTIZATION_CALLS} compiled calls took {compiled_ms:.1f}ms against "
         f"{_AMORTIZATION_CALLS} free calls' {free_ms:.1f}ms (measured ratio "
-        "0.33, ceiling 0.75)"
-    )
-
-
-@pytest.mark.timing
-def test_the_amortization_cell_load_is_disclosed() -> None:
-    """The load disclosure companion: the two amortization cells above
-    assert wall ratios, which load can shift, so the run's ambient load
-    is recorded here (printed with the suite output) rather than asserted
-    on; the generous 0.5 ceilings keep ~2x headroom over the measured
-    ratios, the wall-cell discipline the GIL cells use for loaded CI
-    runners. Rides the timing lane with the cells it documents, so the
-    disclosure lands in the same run's output."""
-    print(
-        f"[amortization cells] ambient load at run: {tuple(round(x, 2) for x in os.getloadavg())}"
+        f"0.33, ceiling 0.75{_ambient_load_note()})"
     )
