@@ -24,10 +24,17 @@
 //! tests/test_compiled_patterns.py re-running the free functions' own
 //! batteries through a compiled fixture.
 //!
+//! Two of the compiled scans have no free-function twin: `contains` (the
+//! membership question, which stops at the first match instead of collecting
+//! them) and `find_overlapping` (every occurrence, the overlapping ones
+//! included, over a `MatchKind::Standard` automaton built on first use and
+//! reused after). Their contract and their oracles are in
+//! `search_impl`'s module docs and in the owning test module.
+//!
 //! The `CompiledLemmaDict` discipline, carried over whole: the compiled
-//! object is immutable once built (every field is only ever read), so
-//! sharing one across many calls and threads is sound with no
-//! synchronization beyond the `Arc` refcount itself; and it is scoped
+//! object is logically immutable once built (the only interior state is the
+//! lazy overlapping automaton's thread-safe `OnceLock`), so sharing one
+//! across many calls and threads is sound; and it is scoped
 //! narrowly and explicitly opt-in, no silent identity-keyed cache inside
 //! the pyo3 layer, because a caller mutating a list in place between
 //! calls (same `id()`, different content) would then silently search a
@@ -54,7 +61,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
 use pyo3::{Py, PyAny};
@@ -71,6 +78,18 @@ use crate::search_impl;
 /// advertises.
 const CASE_FOLD_NAMES: [&str; 2] = ["ascii", "unicode"];
 
+/// `OverlapError`'s Python face: the overlapping automaton's build limit is a
+/// `ValueError` (the free spellings' build-failure mapping), a refused
+/// match-vector reservation a catchable `MemoryError` (the crate's
+/// fallible-reservation convention, never an abort).
+fn overlap_into_pyerr(err: search_impl::OverlapError) -> PyErr {
+    let message = err.to_string();
+    match err {
+        search_impl::OverlapError::Build(_) => PyValueError::new_err(message),
+        search_impl::OverlapError::ReservationRefused => PyMemoryError::new_err(message),
+    }
+}
+
 eager_iter_class! {
     /// `CompiledPatterns.find_iter(text)`: the streaming spelling of the
     /// compiled find (`find_patterns_iter`'s design over a compiled
@@ -82,10 +101,10 @@ eager_iter_class! {
     CompiledFindIter, (usize, usize, usize)
 }
 
-/// A pattern list compiled once. Immutable after construction (the
-/// automaton and the remaps are only ever read, never mutated through
-/// this handle), so sharing one `Arc` across many calls and threads is
-/// sound with no synchronization beyond the refcount itself.
+/// A pattern list compiled once. Logically immutable after construction:
+/// only the lazy overlapping automaton is initialized through its
+/// thread-safe `OnceLock`; the eager automaton and remaps are read-only.
+/// Sharing one `Arc` across many calls and threads is therefore sound.
 #[pyclass(name = "CompiledPatterns", frozen)]
 pub struct CompiledPatterns {
     /// The compiled core: the automaton, the owned pattern strings, the
@@ -188,6 +207,20 @@ impl CompiledPatterns {
         repr
     }
 
+    /// `cp.contains(text)`: `bool(cp.find(text))`, the membership question
+    /// answered by stopping at the first match instead of resolving and
+    /// collecting them all (the earliest hit under the default options, the
+    /// first boundary-valid candidate under `word_boundaries`). Argument
+    /// contract: `find`'s text side exactly (exactly `str`; lone surrogates
+    /// `UnicodeEncodeError`).
+    ///
+    /// GIL model: `find`'s minus the match marshalling: one `Arc`-clone, the
+    /// whole scan under one `py.detach`, a `bool` out.
+    fn contains(&self, py: Python<'_>, text: &str) -> PyResult<bool> {
+        let core = self.core.clone();
+        Ok(py.detach(|| core.contains(text)))
+    }
+
     /// `cp.find(text)`: `find_patterns(patterns, text)`'s exact answer over
     /// the held automaton for the default options (the configured options
     /// apply on top): the same leftmost-longest, non-overlapping
@@ -208,6 +241,42 @@ impl CompiledPatterns {
             .into_iter()
             .map(|m| (m.start, m.end, m.pattern))
             .collect())
+    }
+
+    /// `cp.find_overlapping(text)`: every occurrence of every compiled
+    /// pattern, the overlapping ones included, as `(start, end, pattern_index)`
+    /// triples ascending by start, then end, then pattern index. `find`'s
+    /// non-overlapping leftmost-longest answer cannot report them — `"aa"`
+    /// occurs twice in `"aaa"` here and once there — and every `find` span does
+    /// appear here at the same offsets. Canonical duplicates (and, under a
+    /// case-insensitive mode, case-equivalent spellings) are one pattern,
+    /// reported under its first list index, and the configured options
+    /// (`case_insensitive`, `case_fold`, `word_boundaries`) all apply. An empty
+    /// compiled list answers `[]` without building anything. Argument contract:
+    /// `find`'s text side exactly.
+    ///
+    /// Failure mapping: the lazily built overlapping automaton's build limit is
+    /// a `ValueError` (the free spellings' build-failure mapping), and a refused
+    /// match-vector or Python tuple-vector reservation a catchable `MemoryError`,
+    /// so an out-of-memory is an exception rather than an abort.
+    ///
+    /// GIL model: `find`'s exactly — the first call builds the overlapping
+    /// automaton inside the same `py.detach`, so threads sharing one instance
+    /// never hold the GIL for that build.
+    fn find_overlapping(&self, py: Python<'_>, text: &str) -> PyResult<Vec<(usize, usize, usize)>> {
+        let core = self.core.clone();
+        let matches = py
+            .detach(|| core.find_overlapping(text))
+            .map_err(overlap_into_pyerr)?;
+        // PyO3's tuple conversion needs its own dense vector. Reserve it
+        // fallibly too: collecting directly would make this second match-list
+        // allocation an abort path after the core's fallible vector succeeded.
+        let mut tuples = Vec::new();
+        tuples
+            .try_reserve_exact(matches.len())
+            .map_err(|_| overlap_into_pyerr(search_impl::OverlapError::ReservationRefused))?;
+        tuples.extend(matches.into_iter().map(|m| (m.start, m.end, m.pattern)));
+        Ok(tuples)
     }
 
     /// `cp.count(text)`: `count_matches(patterns, text)`'s exact answer for

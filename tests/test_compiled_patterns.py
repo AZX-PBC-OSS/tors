@@ -37,6 +37,15 @@ three-folding-mode sweep, and a hypothesis property, so both the sweep-line
 resolver and the raw-vs-folded boundary decision are differentially checked
 rather than spot-checked.
 
+``contains`` and ``find_overlapping`` have no free-function twin either. The
+membership invariant ``contains(t) == bool(find(t)) == (count(t) > 0) ==
+bool(find_overlapping(t))`` is pinned across the whole option matrix, and the
+every-occurrence scan is differenced against its own brute-force oracle in
+folded character space (deduplicated to the first original index, restricted
+to the raw outer word boundaries when the option is on): an exhaustive
+tiny-alphabet sweep, the boundary section's deterministic sweep, and two
+hypothesis properties.
+
 The amortization story is pinned as a measured wall cell: construction
 plus N calls vs N free calls over a document-scale corpus with a fixed
 large vocabulary, min-of-3 (the suite's shared methodology), load
@@ -48,6 +57,7 @@ from __future__ import annotations
 import itertools
 import os
 from collections.abc import Callable
+from typing import TypedDict
 
 import pytest
 from hypothesis import given, settings
@@ -72,6 +82,29 @@ from tors import (
     find_patterns,
     replace_many,
     replace_many_masked,
+)
+
+
+# --- The option matrix ----------------------------------------------------------------
+#
+# Every `(case matching, word_boundaries)` combination the constructor accepts, the
+# space the membership invariant and the option-lane boundary pins must hold over.
+class _PatternOptions(TypedDict, total=False):
+    """One constructor option set from the matrix (``total=False`` because each
+    combination names only the flags it turns on)."""
+
+    case_insensitive: bool
+    case_fold: KeyCaseFold
+    word_boundaries: bool
+
+
+_OPTION_COMBINATIONS: tuple[_PatternOptions, ...] = (
+    {},
+    {"case_insensitive": True},
+    {"case_insensitive": True, "case_fold": "unicode"},
+    {"word_boundaries": True},
+    {"case_insensitive": True, "word_boundaries": True},
+    {"case_insensitive": True, "case_fold": "unicode", "word_boundaries": True},
 )
 
 # --- The free batteries re-run through compiled fixtures ------------------------------
@@ -470,7 +503,7 @@ class TestArgumentContract:
         assert cp.find("CAT") == [(0, 3, 0)]
 
     def test_lone_surrogates_boundary_contract(self) -> None:
-        """Patterns, replacement keys/values, masks, and ``find`` text stay
+        """Patterns, replacement keys/values, masks, and the scan text stay
         strict UTF-8; ``replace_many`` and ``replace_many_masked`` neutralize
         lone surrogates in ``text`` 1:1 to ``U+FFFD``."""
         with pytest.raises(UnicodeEncodeError):
@@ -478,12 +511,21 @@ class TestArgumentContract:
         cp = CompiledPatterns(["abc"])
         with pytest.raises(UnicodeEncodeError):
             cp.find("abc\ud800")
+        with pytest.raises(UnicodeEncodeError):
+            cp.contains("abc\ud800")
+        with pytest.raises(UnicodeEncodeError):
+            cp.find_overlapping("abc\ud800")
         assert cp.replace_many("x\ud800abc", {"abc": "***"}) == "x\ufffd***"
         assert cp.replace_many("x\ud800y", {"abc": "***"}) == "x\ufffdy"
         assert cp.replace_many_masked("x\ud800abc", {"abc": ""}, "*") == "x\ufffd***"
         assert cp.replace_many_masked("x\ud800y", {"abc": ""}, "*") == "x\ufffdy"
         assert CompiledPatterns([]).replace_many("x\ud800y", {}) == "x\ufffdy"
         assert CompiledPatterns([]).replace_many_masked("x\ud800y", {}) == "x\ufffdy"
+        # The scan family stays strict even on the zero-pattern fixture.
+        with pytest.raises(UnicodeEncodeError):
+            CompiledPatterns([]).contains("\ud800")
+        with pytest.raises(UnicodeEncodeError):
+            CompiledPatterns([]).find_overlapping("\ud800")
         with pytest.raises(UnicodeEncodeError):
             cp.replace_many("abc", {"a\ud800": "b"})
         with pytest.raises(UnicodeEncodeError):
@@ -495,20 +537,19 @@ class TestArgumentContract:
         """The option lanes keep the boundary contract: strict UTF-8 for the
         scans, 1:1 ``U+FFFD`` neutralization for the replace spellings (the
         fold runs on the neutralized text)."""
-        option_sets = (
-            {"case_insensitive": True},
-            {"case_insensitive": True, "case_fold": "unicode"},
-            {"word_boundaries": True},
-            {"case_insensitive": True, "case_fold": "unicode", "word_boundaries": True},
-        )
-        for options in option_sets:
+        for options in _OPTION_COMBINATIONS:
             cp = CompiledPatterns(["abc"], **options)
+            for scan in (cp.contains, cp.find, cp.count, cp.find_overlapping):
+                with pytest.raises(UnicodeEncodeError):
+                    scan("abc\ud800")
             with pytest.raises(UnicodeEncodeError):
-                cp.find("abc\ud800")
+                list(cp.find_iter("abc\ud800"))
+            empty = CompiledPatterns([], **options)
+            for scan in (empty.contains, empty.find, empty.count, empty.find_overlapping):
+                with pytest.raises(UnicodeEncodeError):
+                    scan("abc\ud800")
             with pytest.raises(UnicodeEncodeError):
-                cp.count("abc\ud800")
-            with pytest.raises(UnicodeEncodeError):
-                cp.find_iter("abc\ud800")
+                list(empty.find_iter("abc\ud800"))
             assert cp.replace_many("x\ud800abc", {"abc": "***"}) == "x\ufffd***"
             assert cp.replace_many_masked("x\ud800abc", {"abc": ""}, "*") == "x\ufffd***"
             assert cp.replace_many("x\ud800y", {"abc": "***"}) == "x\ufffdy"
@@ -523,11 +564,15 @@ class TestArgumentContract:
     def test_non_str_text_raises_type_error_on_every_method(self, not_str: object) -> None:
         cp = CompiledPatterns(["ok"])
         with pytest.raises(TypeError):
+            cp.contains(not_str)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
             cp.find(not_str)  # type: ignore[arg-type]
         with pytest.raises(TypeError):
             cp.count(not_str)  # type: ignore[arg-type]
         with pytest.raises(TypeError):
             cp.find_iter(not_str)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            cp.find_overlapping(not_str)  # type: ignore[arg-type]
         with pytest.raises(TypeError):
             cp.replace_many(not_str, {"ok": "x"})  # type: ignore[arg-type]
         with pytest.raises(TypeError):
@@ -824,6 +869,8 @@ class TestCaseInsensitiveMatching:
         cp = CompiledPatterns([], case_insensitive=True, case_fold="unicode")
         assert cp.find("İ Ⱥ") == []
         assert cp.count("İ Ⱥ") == 0
+        assert cp.contains("İ Ⱥ") is False
+        assert cp.find_overlapping("İ Ⱥ") == []
         assert list(cp.find_iter("İ Ⱥ")) == []
         text = "İ Ⱥ"
         assert cp.replace_many(text, {}) is text
@@ -1154,6 +1201,8 @@ class TestWordBoundaries:
         text = "anything at all"
         assert cp.find(text) == []
         assert cp.count(text) == 0
+        assert cp.contains(text) is False
+        assert cp.find_overlapping(text) == []
         assert list(cp.find_iter(text)) == []
         assert cp.replace_many(text, {}) is text
         assert cp.replace_many_masked(text, {}) is text
@@ -1203,6 +1252,10 @@ def _run_boundary_sweep(
         assert cp.find(text) == expected, context
         assert cp.count(text) == len(expected), context
         assert list(cp.find_iter(text)) == expected, context
+        assert cp.find_overlapping(text) == _folded_reference_find_overlapping(
+            patterns, text, fold, word_boundaries=True
+        ), context
+        assert cp.contains(text) == bool(expected), context
 
         # One replacement key per canonical pattern (a collision-free map),
         # values alternating in length so both mask branches fire.
@@ -1260,6 +1313,242 @@ def test_word_boundaries_over_arbitrary_unicode_match_the_oracle(
     assert cp.find(text) == expected
     assert cp.count(text) == len(expected)
     assert list(cp.find_iter(text)) == expected
+
+
+# --- Membership and overlapping matches ----------------------------------------------
+#
+# `contains` is the membership question and `find_overlapping` the every-occurrence
+# scan (`find` reports only the non-overlapping leftmost-longest subset). Neither has
+# a free-function twin, so the oracle below is an independent every-occurrence
+# reference in folded character space: it enumerates each position against each
+# canonical (folded) pattern, restricted to the raw outer word boundaries when the
+# option is on, and sorts `(start, end, pattern_index)`.
+
+
+def _folded_reference_find_overlapping(
+    patterns: list[str],
+    text: str,
+    fold: Callable[[str], str],
+    *,
+    word_boundaries: bool = False,
+) -> list[tuple[int, int, int]]:
+    """Every occurrence of every canonical (folded) pattern, deduplicated to the
+    first original index and sorted ``(start, end, pattern_index)``.
+
+    ``fold`` is scalar-for-scalar, so a folded index is a raw index and the
+    boundary rule can read ``text`` itself.
+    """
+    folded_text = fold(text)
+    assert len(folded_text) == len(text), "the oracle's fold must be scalar-for-scalar"
+    first_index: dict[str, int] = {}
+    for index, pattern in enumerate(patterns):
+        first_index.setdefault(fold(pattern), index)
+    out: list[tuple[int, int, int]] = []
+    for start in range(len(folded_text)):
+        for pattern, index in first_index.items():
+            end = start + len(pattern)
+            if not folded_text.startswith(pattern, start):
+                continue
+            if word_boundaries and not _has_outer_word_boundaries(text, start, end):
+                continue
+            out.append((start, end, index))
+    out.sort()
+    return out
+
+
+class TestMembership:
+    def test_contains_is_the_membership_question_across_options(self) -> None:
+        """``contains(t) == bool(find(t)) == (count(t) > 0) ==
+        bool(find_overlapping(t))`` on every option combination, over a battery
+        that includes an overlap-only hit, a boundary-only rejection, both fold
+        directions, an empty text, and the empty pattern list."""
+        cases: list[tuple[list[str], str]] = [
+            (["abc", "abcd"], "abcd"),
+            (["aa"], "aaa"),
+            (["a"], "bbb"),
+            (["Cat"], "a concatenate"),
+            (["İ"], "İSTANBUL"),
+            (["Ⱥ"], "xȺy"),
+            (["budget", "budget workshop"], "budget workshopper"),
+            (["C++"], "C++17"),
+            (["a"], ""),
+            ([], "anything"),
+        ]
+        for options in _OPTION_COMBINATIONS:
+            for patterns, text in cases:
+                cp = CompiledPatterns(patterns, **options)
+                context = f"options {options!r}, patterns {patterns!r} over {text!r}"
+                contains = cp.contains(text)
+                assert type(contains) is bool, context
+                assert contains == bool(cp.find(text)), context
+                assert contains == (cp.count(text) > 0), context
+                assert contains == bool(cp.find_overlapping(text)), context
+
+
+class TestOverlappingMatches:
+    def test_every_occurrence_is_reported_in_canonical_order(self) -> None:
+        """The overlap the leftmost-longest scan necessarily hides, the
+        nested and same-start candidates, the dedup rule, and character
+        offsets over multibyte text."""
+        cp = CompiledPatterns(["aa"])
+        assert cp.find("aaa") == [(0, 2, 0)]
+        assert cp.find_overlapping("aaa") == [(0, 2, 0), (1, 3, 0)]
+
+        assert CompiledPatterns(["b", "ab", "a"]).find_overlapping("ab") == [
+            (0, 1, 2),
+            (0, 2, 1),
+            (1, 2, 0),
+        ]
+        # Starts and ends both overlap: sorted by (start, end, pattern).
+        assert CompiledPatterns(["aba", "ba", "a"]).find_overlapping("ababa") == [
+            (0, 1, 2),
+            (0, 3, 0),
+            (1, 3, 1),
+            (2, 3, 2),
+            (2, 5, 0),
+            (3, 5, 1),
+            (4, 5, 2),
+        ]
+
+        # Duplicates and case-equivalent spellings are one canonical pattern,
+        # reported once per occurrence under the first list index.
+        assert CompiledPatterns(["abc", "abc"]).find_overlapping("abcabc") == [
+            (0, 3, 0),
+            (3, 6, 0),
+        ]
+        assert CompiledPatterns(["Cat", "cat"], case_insensitive=True).find_overlapping(
+            "CAT cat"
+        ) == [(0, 3, 0), (4, 7, 0)]
+
+        # Character offsets, not byte offsets, for multibyte and astral spans.
+        assert CompiledPatterns(["é", "東京", "🦀"]).find_overlapping("é東京🦀") == [
+            (0, 1, 0),
+            (1, 3, 1),
+            (3, 4, 2),
+        ]
+
+        # No match, empty text, and every `find` span appearing here unchanged.
+        assert cp.find_overlapping("") == []
+        assert cp.find_overlapping("bbb") == []
+        patterns = ["ab", "bab", "b"]
+        cp = CompiledPatterns(patterns)
+        found = cp.find("abab")
+        overlapping = cp.find_overlapping("abab")
+        assert overlapping == [(0, 2, 0), (1, 2, 2), (1, 4, 1), (2, 4, 0), (3, 4, 2)]
+        assert all(span in overlapping for span in found)
+
+    def test_offsets_survive_both_fold_directions(self) -> None:
+        """A shrinking fold (``İ`` 2 bytes -> 1) and a growing fold (``Ⱥ``
+        2 -> 3) still report raw character offsets for every occurrence."""
+        cp = CompiledPatterns(["İ"], case_insensitive=True, case_fold="unicode")
+        assert cp.find_overlapping("İİ") == [(0, 1, 0), (1, 2, 0)]
+        cp = CompiledPatterns(["Ⱥ"], case_insensitive=True, case_fold="unicode")
+        assert cp.find_overlapping("xȺȺy") == [(1, 2, 0), (2, 3, 0)]
+        cp = CompiledPatterns(["Ⱥİ"], case_insensitive=True, case_fold="unicode")
+        assert cp.find_overlapping("aȺİȺİb") == [(1, 3, 0), (3, 5, 0)]
+
+    def test_boundary_mode_reports_every_boundary_valid_occurrence(self) -> None:
+        """``find`` resolves the phrase as one leftmost-longest match; the
+        overlapping scan reports both boundary-valid candidates at that start,
+        and neither reports the boundary-invalid superstring."""
+        cp = CompiledPatterns(["budget", "budget workshop"], word_boundaries=True)
+        assert cp.find("budget workshop") == [(0, 15, 1)]
+        assert cp.find_overlapping("budget workshop") == [(0, 6, 0), (0, 15, 1)]
+        assert cp.find_overlapping("budget workshopper") == [(0, 6, 0)]
+        assert cp.contains("budget workshopper")
+        assert not cp.contains("budgetworkshopper")
+
+    def test_overlapping_matches_over_the_tiny_alphabet_match_the_oracle(self) -> None:
+        """The exhaustive sweep: every pattern list of size 0-2 over
+        ``{"a", "ab", "b"}`` crossed with every text over ``{"a", "b"}`` up to
+        length 4. Overlaps, duplicates, and nested candidates are the whole
+        point of the scan, and this space enumerates them completely."""
+        pattern_pool = ["a", "ab", "b"]
+        pattern_lists: list[list[str]] = [[]]
+        for size in (1, 2):
+            pattern_lists.extend(
+                list(combo) for combo in itertools.product(pattern_pool, repeat=size)
+            )
+        texts = [
+            "".join(combo)
+            for length in range(5)
+            for combo in itertools.product("ab", repeat=length)
+        ]
+        for patterns in pattern_lists:
+            cp = CompiledPatterns(patterns)
+            for text in texts:
+                assert cp.find_overlapping(text) == _folded_reference_find_overlapping(
+                    patterns, text, _identity_fold
+                ), f"patterns {patterns!r} over {text!r}"
+
+
+@given(
+    st.text(alphabet=_FOLD_ALPHABET, max_size=12),
+    st.lists(st.text(alphabet=_FOLD_ALPHABET, min_size=1, max_size=3), max_size=3),
+)
+@settings(max_examples=200)
+def test_overlapping_matches_match_the_every_occurrence_oracle(
+    text: str, patterns: list[str]
+) -> None:
+    """The overlapping differential over an alphabet whose simple folds shrink,
+    grow, and mix: the compiled every-occurrence answer against the oracle,
+    with membership and ``find`` agreeing."""
+    cp = CompiledPatterns(patterns, case_insensitive=True, case_fold="unicode")
+    expected = _folded_reference_find_overlapping(patterns, text, _simple_fold)
+    assert cp.find_overlapping(text) == expected
+    assert all(span in expected for span in cp.find(text))
+    assert cp.contains(text) == bool(expected)
+
+
+@given(_substring_patterns_and_text())
+@settings(max_examples=300)
+def test_overlapping_matches_over_arbitrary_unicode_match_the_oracle(
+    patterns_text: tuple[list[str], str],
+) -> None:
+    """The every-occurrence scan outside the curated alphabets: substring-biased
+    patterns over hypothesis's full text strategy (astral scalars, combining
+    marks, any script), where the byte→char conversion has the most room to go
+    wrong, plain and under ``word_boundaries``."""
+    patterns, text = patterns_text
+    cp = CompiledPatterns(patterns)
+    expected = _folded_reference_find_overlapping(patterns, text, _identity_fold)
+    assert cp.find_overlapping(text) == expected
+    assert cp.contains(text) == bool(expected)
+
+    bounded = CompiledPatterns(patterns, word_boundaries=True)
+    bounded_expected = _folded_reference_find_overlapping(
+        patterns, text, _identity_fold, word_boundaries=True
+    )
+    assert bounded.find_overlapping(text) == bounded_expected
+    assert bounded.contains(text) == bool(bounded_expected)
+
+
+@given(
+    st.text(alphabet=_BOUNDARY_ALPHABET, max_size=12),
+    st.lists(st.text(alphabet=_BOUNDARY_ALPHABET, min_size=1, max_size=3), max_size=3),
+)
+@settings(max_examples=200)
+def test_boundary_overlaps_match_the_raw_boundary_oracle(
+    text: str, patterns: list[str]
+) -> None:
+    """The same differential under ``word_boundaries=True``, plain and
+    Unicode-folded: the raw boundary rule decides which occurrences exist, and
+    the folded scan reports the raw character spans."""
+    bounded = CompiledPatterns(patterns, word_boundaries=True)
+    expected = _folded_reference_find_overlapping(
+        patterns, text, _identity_fold, word_boundaries=True
+    )
+    assert bounded.find_overlapping(text) == expected
+    assert bounded.contains(text) == bool(expected)
+
+    folded = CompiledPatterns(
+        patterns, case_insensitive=True, case_fold="unicode", word_boundaries=True
+    )
+    folded_expected = _folded_reference_find_overlapping(
+        patterns, text, _simple_fold, word_boundaries=True
+    )
+    assert folded.find_overlapping(text) == folded_expected
+    assert folded.contains(text) == bool(folded_expected)
 
 
 # --- The amortization wall cell -------------------------------------------------------

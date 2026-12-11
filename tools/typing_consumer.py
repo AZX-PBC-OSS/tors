@@ -628,6 +628,21 @@ assert repr(
     "word_boundaries=True)"
 )
 
+# `contains` is the membership question over the same scan, and
+# `find_overlapping` reports every occurrence (overlaps included) ascending by
+# `(start, end, pattern_index)` — the leftmost-longest `find` reports only the
+# non-overlapping subset.
+overlapping_patterns: tors.CompiledPatterns = tors.CompiledPatterns(["aa", "aba"])
+assert overlapping_patterns.contains("aaba")
+assert not overlapping_patterns.contains("nothing here")
+overlapping_matches: list[tuple[int, int, int]] = overlapping_patterns.find_overlapping(
+    "aaba"
+)
+assert overlapping_matches == [(0, 2, 0), (1, 4, 1)]
+assert overlapping_patterns.find("aaba") == [(0, 2, 0)]
+assert compiled_words.contains("a budget workshop")
+assert compiled_words.find_overlapping("budget workshopper") == [(0, 6, 0)]
+
 # The implementation module itself, not only the package stub, accepts the
 # builder contract's Sequence parameters.
 direct_rule = DirectRule.prefix("direct", ("sk-",), allow_prefixes=("safe",))

@@ -745,9 +745,9 @@ def utf16_byte_len(s: str) -> int: ...
 # pattern list compiled once (one detached build at construction), then
 # every call is the free function's scan classes minus the per-call
 # automaton build: one Arc refcount bump, the scan under one detach, the
-# same marshalling as the free spelling. Immutable after construction, so
-# sharing one across many calls and threads is sound with no
-# synchronization beyond the refcount (the *_iter objects are the
+# same marshalling as the free spelling. Logically immutable after construction
+# (the lazy overlapping automaton's OnceLock is the only interior state), so
+# sharing one across many calls and threads is sound (the *_iter objects are the
 # opposite: single-thread, see word_bounds_iter). The replace spellings validate the
 # replacements dict at call time (values change per call; the automaton is
 # the compiled part): it must key exactly the compiled pattern set, every
@@ -760,7 +760,8 @@ def utf16_byte_len(s: str) -> int: ...
 # the free functions' exactly (list-of-str patterns at construction, the
 # empty-pattern-string ValueError, lone surrogates neutralized 1:1 to
 # U+FFFD in `replace_many`/`replace_many_masked`'s `text` while patterns,
-# keys, values, `mask`, and `find`/`find_iter`/`count` stay strict UTF-8,
+# keys, values, `mask`, and `contains`/`find`/`find_iter`/`find_overlapping`/`count`
+# stay strict UTF-8,
 # and the one-character mask rule on the masked spelling).
 class CompiledPatterns:
     """A pattern list compiled once: the `re.compile()` answer to the free
@@ -777,7 +778,14 @@ class CompiledPatterns:
 
     ``word_boundaries=True`` matches whole words only
     (``(?<!\\w)LITERAL(?!\\w)``), so ``"C++"`` matches in ``"use C++ here"``
-    but not in ``"C++17"``. Boundaries compose with either folding mode."""
+    but not in ``"C++17"``. Boundaries compose with either folding mode.
+
+    ``contains(text)`` is the membership question
+    (``contains(t) == bool(find(t)) == (count(t) > 0)``) answered without
+    resolving or collecting the matches, while ``find_overlapping(text)``
+    reports every occurrence of every pattern, the overlapping ones included,
+    ascending by ``(start, end, pattern_index)`` — ``find`` reports only the
+    non-overlapping leftmost-longest subset."""
 
     def __init__(
         self,
@@ -789,8 +797,10 @@ class CompiledPatterns:
     ) -> None: ...
     def __len__(self) -> int: ...
     def __repr__(self) -> str: ...
+    def contains(self, text: str) -> bool: ...
     def find(self, text: str) -> list[tuple[int, int, int]]: ...
     def find_iter(self, text: str) -> Iterator[tuple[int, int, int]]: ...
+    def find_overlapping(self, text: str) -> list[tuple[int, int, int]]: ...
     def count(self, text: str) -> int: ...
     def replace_many(self, text: str, replacements: dict[str, str]) -> str: ...
     def replace_many_masked(

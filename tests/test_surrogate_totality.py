@@ -27,7 +27,11 @@ across that whole surface:
   scan still sees is never hidden by the drop;
 - key matching: ``CompiledKeyMatcher.{matching_key,is_sensitive}`` are total;
   the surrogate is neutralized before matching and is never a separator, so it
-  cannot close a ``token`` segment.
+  cannot close a ``token`` segment;
+- the strict complement: the compiled pattern scan family (``contains``,
+  ``find``, ``find_iter``, ``find_overlapping``, ``count``) refuses a lone
+  surrogate with ``UnicodeEncodeError``, even on the zero-pattern fixture, while
+  that same fixture's replace spellings stay total.
 
 Config parameters stay strict: a surrogate in ``salt=``/``rules=``/
 ``families=`` still raises ``UnicodeEncodeError`` (pinned in the owning
@@ -35,6 +39,8 @@ Config parameters stay strict: a surrogate in ``salt=``/``rules=``/
 """
 
 from __future__ import annotations
+
+from collections.abc import Callable
 
 import pytest
 from hypothesis import given, settings
@@ -163,6 +169,40 @@ class TestNeutralization:
         assert tors.CompiledPatterns([]).replace_many(clean, {}) is clean
         assert tors.CompiledPatterns([]).replace_many_masked(clean, {}) is clean
         assert _redactor().scrub(clean) is clean
+
+
+class TestStrictScanBoundary:
+    """The other side of the same boundary: the compiled scan family re-encodes
+    the text and therefore refuses a lone surrogate outright, under every option
+    and on the zero-pattern fixture, while the replace spellings stay total."""
+
+    @pytest.mark.parametrize("surrogate", [_HIGH, _LOW, _PAIR], ids=["high", "low", "pair"])
+    def test_the_scan_family_is_strict_and_the_replace_family_total(self, surrogate: str) -> None:
+        text = _surrogate_at("middle", surrogate)
+        assert _refuses_utf8(text), "the fixture must hold a real lone surrogate"
+        fixtures = (
+            tors.CompiledPatterns(["__never_matches__"]),
+            tors.CompiledPatterns([]),
+            tors.CompiledPatterns(
+                ["__never_matches__"], case_insensitive=True, case_fold="unicode"
+            ),
+            tors.CompiledPatterns(["__never_matches__"], word_boundaries=True),
+        )
+        scans: tuple[Callable[[tors.CompiledPatterns], object], ...] = (
+            lambda cp: cp.contains(text),
+            lambda cp: cp.find(text),
+            lambda cp: cp.count(text),
+            lambda cp: cp.find_overlapping(text),
+            lambda cp: list(cp.find_iter(text)),
+        )
+        for cp in fixtures:
+            for scan in scans:
+                with pytest.raises(UnicodeEncodeError):
+                    scan(cp)
+        # The zero-pattern fixture's replace spellings neutralize instead.
+        empty = tors.CompiledPatterns([])
+        assert empty.replace_many(text, {}) == _neutralize(text)
+        assert empty.replace_many_masked(text, {}) == _neutralize(text)
 
 
 class TestRedactionSpans:

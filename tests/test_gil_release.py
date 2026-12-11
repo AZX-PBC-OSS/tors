@@ -3440,13 +3440,22 @@ def test_key_matcher_compilation_releases_the_gil() -> None:
 
 
 def test_compiled_patterns_unicode_operations_release_the_gil() -> None:
-    """Unicode construction, scanning, and replacement each leave the heartbeat
-    thread schedulable. Each operation gets its own observation window so one
-    detached sibling cannot mask another operation holding the GIL."""
+    """Unicode construction, scanning (membership and the overlapping scan
+    included), and replacement each leave the heartbeat thread schedulable, in
+    both the default and the boundary topology. Each operation gets its own
+    observation window so one detached sibling cannot mask another operation
+    holding the GIL."""
     patterns = [f"key{index:04d}\u017f" for index in range(4096)]
     compiled = tors.CompiledPatterns(["never"], case_insensitive=True, case_fold="unicode")
+    bounded = tors.CompiledPatterns(
+        ["i"], case_insensitive=True, case_fold="unicode", word_boundaries=True
+    )
     text = "\u023a\u0130" * 262_144
+    # A boundary-mode text with no candidate at all, so every probed scan runs a
+    # full detached pass over the fold rather than stopping at a first match.
+    bounded_text = "\u023a-" * 524_288
     replacements = {"never": "x"}
+    bounded_replacements = {"i": "x"}
     operations = (
         (
             "construction",
@@ -3454,16 +3463,60 @@ def test_compiled_patterns_unicode_operations_release_the_gil() -> None:
                 patterns, case_insensitive=True, case_fold="unicode"
             ),
         ),
+        (
+            "construction (word boundaries)",
+            lambda: tors.CompiledPatterns(patterns, word_boundaries=True),
+        ),
+        ("contains", lambda: compiled.contains(text)),
         ("find", lambda: compiled.find(text)),
         ("find_iter", lambda: compiled.find_iter(text)),
+        ("find_overlapping", lambda: compiled.find_overlapping(text)),
         ("count", lambda: compiled.count(text)),
         ("replace_many", lambda: compiled.replace_many(text, replacements)),
         (
             "replace_many_masked",
             lambda: compiled.replace_many_masked(text, replacements),
         ),
+        ("find (word boundaries)", lambda: bounded.find(bounded_text)),
+        ("contains (word boundaries)", lambda: bounded.contains(bounded_text)),
+        (
+            "find_overlapping (word boundaries)",
+            lambda: bounded.find_overlapping(bounded_text),
+        ),
+        (
+            "replace_many (word boundaries)",
+            lambda: bounded.replace_many(bounded_text, bounded_replacements),
+        ),
     )
     _assert_operations_release_gil(operations, repetitions=16)
+
+
+def test_compiled_patterns_first_overlapping_call_releases_the_gil() -> None:
+    """The first ``find_overlapping`` call compiles the overlapping automaton;
+    that build runs inside the call's ``py.detach``, so a thread's first
+    overlapping call on an instance never blocks the interpreter for the
+    compilation while other threads share it.
+
+    Each operation below is a distinct pre-built instance's first overlapping
+    call, so no other detached work (construction in particular) can give the
+    heartbeat its window; the 20,000-pattern vocabulary makes that first call
+    almost entirely automaton build against a 128-scalar text, so a GIL-held
+    build could not hide behind a detached scan.
+    """
+    patterns = [f"key{index:05d}\u017f" for index in range(20_000)]
+    text = "\u023a\u0130" * 64
+    fixtures = [
+        tors.CompiledPatterns(patterns, case_insensitive=True, case_fold="unicode")
+        for _ in range(4)
+    ]
+    operations = tuple(
+        (
+            f"find_overlapping first call #{index}",
+            lambda cp=fixture: cp.find_overlapping(text),
+        )
+        for index, fixture in enumerate(fixtures)
+    )
+    _assert_operations_release_gil(operations, repetitions=1)
 
 
 @pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])

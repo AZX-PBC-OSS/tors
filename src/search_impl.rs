@@ -118,6 +118,43 @@
 //! the map. Sorting every candidate instead would cost `O(R log R)`, and the
 //! streaming form keeps the memory at one window.
 //!
+//! # Membership and overlapping matches
+//!
+//! [`CompiledPatterns::contains`] is the membership question, and it takes the
+//! cheapest sound route in each topology: the default engine asks the
+//! automaton for its earliest hit and stops (`Input::earliest(true)`), so
+//! neither the leftmost-longest preference nor any match record is paid for,
+//! and the boundary engine streams candidates until the first boundary-valid
+//! one (membership has no order to resolve, so it needs no sweep). Both are
+//! `!find(t).is_empty()` by construction, pinned across every option
+//! combination.
+//!
+//! [`CompiledPatterns::find_overlapping`] answers the question the
+//! leftmost-longest scan cannot: every occurrence of every pattern, the
+//! overlapping ones included (`"aa"` occurs twice in `"aaa"`, `find` reports
+//! one), as `(start, end, pattern)` triples ascending by start, then end, then
+//! the canonical pattern's first original index. It scans a
+//! `MatchKind::Standard` automaton, which reports candidates in increasing
+//! *end* order, so one forward cursor converts each end to a character offset
+//! as it arrives; the vector is then sorted by `(start, end, pattern)` and a
+//! second forward cursor converts the now non-decreasing starts in place. No
+//! byte→char table is ever built: each byte of the text is visited once per
+//! cursor. The vector grows through `try_reserve`, so an allocator refusal is
+//! the catchable [`OverlapError::ReservationRefused`] rather than an abort.
+//! Time is `O(N + R(1 + log(1 + D)) + Z log Z)` and space `O(Z)`, with `N` the
+//! scanned byte count, `R` every candidate the automaton reports, `D` the
+//! width deltas a folded scan maps offsets through (zero for an exact scan),
+//! and `Z` the reported occurrences. Converting ends as the iterator streams
+//! them (its order) is what leaves the post-sort pass only the starts, which
+//! are the one coordinate the sort touches.
+//!
+//! That `Standard` automaton is built lazily, on the first `find_overlapping`
+//! call, and its `Result` is cached: the default options pay for it only if
+//! they are asked for an overlapping scan, and a build failure neither panics
+//! nor recompiles. The boundary engine already holds one (every candidate,
+//! leftmost-longest-resolved by the sweep), so it reuses that automaton
+//! instead of compiling a second.
+//!
 //! # Bounded automaton construction
 //!
 //! Aho-corasick's auto-selector builds a dense DFA for any vocabulary up to
@@ -151,14 +188,18 @@
 //! rewrite table) over many texts or many times, where the per-call build
 //! is a fixed cost the work keeps re-paying for an automaton it already
 //! had. [`CompiledPatterns`] is the `re.compile()` answer: build once,
-//! hold the automaton and the remaps behind one `Arc`, and every scan
-//! afterwards is the free functions' own scan classes minus the build
+//! hold the automaton and the remaps behind one `Arc`, and every scan a free
+//! spelling also offers is that spelling's own scan class minus the build
 //! (plus, for the options the free spellings do not take, the same
-//! `ScanEngine` dispatch every compiled scan runs through; the
+//! `ScanEngine` dispatch every compiled scan runs through; the two scans no
+//! free spelling offers, [`CompiledPatterns::contains`] and
+//! [`CompiledPatterns::find_overlapping`], are this module's own, documented in
+//! the membership and overlapping section above). The
 //! pyo3 wrapper `tors.CompiledPatterns` in `src/py/compiled_patterns.rs`
 //! holds it; its gate is tests/test_compiled_patterns.py, which re-runs
 //! the free functions' own batteries through a compiled fixture so the
-//! two spellings cannot drift independently, plus the amortization story
+//! two spellings cannot drift independently, pins the twin-less pair against
+//! their own oracles, plus the amortization story
 //! pinned as construction + N calls vs N free calls at a document-scale
 //! corpus).
 //!
@@ -186,8 +227,9 @@ use std::borrow::Cow;
 use std::collections::btree_map;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::OnceLock;
 
-use aho_corasick::{AhoCorasickBuilder, AhoCorasickKind, MatchKind};
+use aho_corasick::{AhoCorasickBuilder, AhoCorasickKind, Input, MatchKind};
 
 use crate::casefold_table;
 use crate::scrub_impl;
@@ -225,6 +267,16 @@ pub enum PatternCaseMatching {
     /// `U+0130`/`U+0131` tailoring), ASCII fast path without folding the
     /// haystack.
     UnicodeInsensitive,
+}
+
+impl PatternCaseMatching {
+    /// Whether the automaton itself runs with ASCII case insensitivity on,
+    /// which every insensitive mode needs and the sensitive mode must not
+    /// (it compares byte-exactly). The one place that mapping lives, so the
+    /// eager build and the lazily built overlapping automaton cannot drift.
+    fn builds_ascii_insensitive(self) -> bool {
+        self != PatternCaseMatching::Sensitive
+    }
 }
 
 /// [`CompiledPatterns::build_with_options`]'s configuration. Start from
@@ -275,6 +327,49 @@ impl std::error::Error for PatternBuildError {
 impl From<BuildError> for PatternBuildError {
     fn from(err: BuildError) -> Self {
         PatternBuildError::Build(err)
+    }
+}
+
+/// [`CompiledPatterns::find_overlapping`]'s failure set: the lazily built
+/// automaton's build limits (the same ones the eager build reports) and the
+/// fallible reservation the growing match vector uses. The pyo3 wrapper maps
+/// the first to `ValueError`, the free spellings' build-failure mapping, and
+/// the second to the catchable `MemoryError` this crate's fallible
+/// reservations raise (`random_string`'s convention), never an abort.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub enum OverlapError {
+    /// The `MatchKind::Standard` automaton hit an engine limit.
+    Build(BuildError),
+    /// The allocator refused a reservation for the match vector.
+    ReservationRefused,
+}
+
+impl std::fmt::Display for OverlapError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OverlapError::Build(err) => write!(f, "{err}"),
+            OverlapError::ReservationRefused => write!(
+                f,
+                "find_overlapping could not reserve memory for the match list \
+                 (the allocator refused a reservation)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for OverlapError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            OverlapError::Build(err) => Some(err),
+            OverlapError::ReservationRefused => None,
+        }
+    }
+}
+
+impl From<BuildError> for OverlapError {
+    fn from(err: BuildError) -> Self {
+        OverlapError::Build(err)
     }
 }
 
@@ -477,8 +572,16 @@ fn build_leftmost(patterns: &[&str]) -> Result<aho_corasick::AhoCorasick, BuildE
 /// the shorter match it shadowed. The default mode has no such filter, so the
 /// engine resolves leftmost-longest itself and the scan needs no sweep.
 enum ScanEngine {
-    /// The engine's own leftmost-longest, non-overlapping scan.
-    LeftmostLongest(aho_corasick::AhoCorasick),
+    /// The engine's own leftmost-longest, non-overlapping scan, plus the
+    /// `MatchKind::Standard` automaton [`CompiledPatterns::find_overlapping`]
+    /// needs and this topology does not otherwise build. It is built on first
+    /// use and its `Result` is cached, so the default options pay nothing for
+    /// an overlapping scan they never run and a build failure neither panics
+    /// nor recompiles.
+    LeftmostLongest {
+        ac: aho_corasick::AhoCorasick,
+        overlap: OnceLock<Result<aho_corasick::AhoCorasick, BuildError>>,
+    },
     /// Every candidate (`MatchKind::Standard`, scanned with
     /// `find_overlapping_iter`), resolved by [`sweep_word_boundaries`] after
     /// the raw-boundary filter.
@@ -489,6 +592,18 @@ enum ScanEngine {
         ac: aho_corasick::AhoCorasick,
         max_canonical_bytes: usize,
     },
+}
+
+impl ScanEngine {
+    /// The default topology over an already-built leftmost-longest automaton,
+    /// with the overlapping slot empty (the scan that needs it asks for it
+    /// once, if ever).
+    fn leftmost_longest(ac: aho_corasick::AhoCorasick) -> Self {
+        ScanEngine::LeftmostLongest {
+            ac,
+            overlap: OnceLock::new(),
+        }
+    }
 }
 
 /// The outer-not-word test at a raw match boundary: `(?<!\w)` before `start`
@@ -643,7 +758,7 @@ fn visit_resolved_matches(
     visit: &mut impl FnMut(usize, usize, usize),
 ) {
     match engine {
-        ScanEngine::LeftmostLongest(ac) => {
+        ScanEngine::LeftmostLongest { ac, .. } => {
             for m in ac.find_iter(haystack.scanned()) {
                 visit(
                     haystack.raw_offset(m.start()),
@@ -666,7 +781,7 @@ fn visit_resolved_matches(
 /// sweep's.
 fn count_resolved_matches(engine: &ScanEngine, haystack: &Haystack<'_>) -> usize {
     match engine {
-        ScanEngine::LeftmostLongest(ac) => ac.find_iter(haystack.scanned()).count(),
+        ScanEngine::LeftmostLongest { ac, .. } => ac.find_iter(haystack.scanned()).count(),
         ScanEngine::WordBoundaries { .. } => {
             let mut count = 0usize;
             visit_resolved_matches(engine, haystack, &mut |_, _, _| count += 1);
@@ -679,6 +794,10 @@ fn count_resolved_matches(engine: &ScanEngine, haystack: &Haystack<'_>) -> usize
 /// indices in one forward pass: gaps and spans between successive matches
 /// partition the text, so each byte is visited at most once. An ASCII text
 /// makes every byte offset a char offset, collapsing the pass to identity.
+/// `Copy`, so a scan that needs two independent coordinates (the overlapping
+/// scan converts ends and starts separately) takes both from one origin and
+/// shares the one `is_ascii` decision that decides the fast path.
+#[derive(Clone, Copy)]
 struct CharCursor<'a> {
     raw: &'a str,
     byte_offset: usize,
@@ -696,19 +815,25 @@ impl<'a> CharCursor<'a> {
         }
     }
 
+    /// The character offset of `byte_offset`, which must be at or after the
+    /// offset the previous call was given: the gap between the two is counted
+    /// once, so a forward walk of ascending offsets visits each byte of the
+    /// text at most once.
+    fn at(&mut self, byte_offset: usize) -> usize {
+        if self.identity {
+            return byte_offset;
+        }
+        self.char_offset += self.raw[self.byte_offset..byte_offset].chars().count();
+        self.byte_offset = byte_offset;
+        self.char_offset
+    }
+
     /// The `[start, end)` character span of a raw byte span that begins at or
     /// after the previous span's end. Both offsets sit on character boundaries
     /// by construction: a match begins and ends on a whole scalar, and a fold
     /// maps whole scalars.
     fn span(&mut self, start: usize, end: usize) -> (usize, usize) {
-        if self.identity {
-            return (start, end);
-        }
-        self.char_offset += self.raw[self.byte_offset..start].chars().count();
-        let char_start = self.char_offset;
-        self.char_offset += self.raw[start..end].chars().count();
-        self.byte_offset = end;
-        (char_start, self.char_offset)
+        (self.at(start), self.at(end))
     }
 }
 
@@ -776,7 +901,7 @@ fn scan_matches(
 /// Python `str` index units, in increasing start order; the full contract is
 /// the module docs above.
 pub fn find_patterns(patterns: &[&str], text: &str) -> Result<Vec<PatternMatch>, BuildError> {
-    let engine = ScanEngine::LeftmostLongest(build_leftmost(patterns)?);
+    let engine = ScanEngine::leftmost_longest(build_leftmost(patterns)?);
     let first_id = first_id_remap(patterns);
     Ok(scan_matches(
         &engine,
@@ -926,7 +1051,7 @@ pub fn replace_many<'a>(
         return scan_replace_single(text, first_key, first_value);
     }
     let keys: Vec<&str> = replacements.iter().map(|(key, _)| *key).collect();
-    let engine = ScanEngine::LeftmostLongest(build_leftmost(&keys)?);
+    let engine = ScanEngine::leftmost_longest(build_leftmost(&keys)?);
     let first_id = first_id_remap(&keys);
     let values = first_values_by_id(replacements, &first_id);
     scan_replace(
@@ -1268,7 +1393,7 @@ pub fn replace_many_masked<'a>(
     mask: char,
 ) -> Result<Cow<'a, str>, BuildError> {
     let keys: Vec<&str> = replacements.iter().map(|(key, _)| *key).collect();
-    let engine = ScanEngine::LeftmostLongest(build_leftmost(&keys)?);
+    let engine = ScanEngine::leftmost_longest(build_leftmost(&keys)?);
     let first_id = first_id_remap(&keys);
     let values = masked_values_by_id(replacements, &first_id);
     Ok(scan_replace_masked(
@@ -1393,14 +1518,17 @@ impl ReplacementsMismatch {
 /// ([`ReplacementsMismatch`], the two-stage route's first refusal) or a fold
 /// collision ([`ReplaceError::Collision`], its second), carried together so
 /// the Python dict path can raise either without building an intermediate map.
-/// Crate-internal: the public replace surface is frozen around a borrowed pair
-/// slice plus an unordered map, and the pair slice is the dict walk's currency.
+/// Crate-internal and `python`-gated, like the dict walk it serves: the public
+/// replace surface is frozen around a borrowed pair slice plus an unordered
+/// map, and the pair slice is the binding's currency.
+#[cfg(feature = "python")]
 #[derive(Debug)]
 pub(crate) enum ReplacePairError {
     Mismatch(ReplacementsMismatch),
     Replace(ReplaceError),
 }
 
+#[cfg(feature = "python")]
 impl ReplacePairError {
     /// The `str()` of the `ValueError` the pyo3 layer raises, the same
     /// currency the two-stage route produced.
@@ -1416,9 +1544,10 @@ impl ReplacePairError {
 /// automaton over the list's canonical form in the configured scan topology,
 /// the canonical-to-original-index mapping the find side reports, and the
 /// canonical pattern set the replace side validates call-time dicts against.
-/// Immutable after [`CompiledPatterns::build`], so sharing one behind an
-/// `Arc` across many calls and threads is sound with no synchronization
-/// beyond the refcount itself (the `CompiledLemmaDict` discipline).
+/// Logically immutable after [`CompiledPatterns::build`]: the only interior
+/// state is the lazy overlapping automaton's `OnceLock`, so sharing one behind
+/// an `Arc` across many calls and threads is sound (the `CompiledLemmaDict`
+/// discipline plus that one-time initialization's own synchronization).
 ///
 /// The scans are the free functions' own (`scan_matches`,
 /// `scan_replace`, `scan_replace_masked`, and the resolved count scan), driven
@@ -1476,19 +1605,22 @@ impl CompiledPatterns {
         }
         let canonical = canonicalize(patterns, options.case_matching);
         let refs: Vec<&str> = canonical.unique.iter().map(String::as_str).collect();
-        let ascii_insensitive = options.case_matching != PatternCaseMatching::Sensitive;
         let engine = if options.word_boundaries {
             ScanEngine::WordBoundaries {
-                ac: build_automaton(&refs, MatchKind::Standard, ascii_insensitive)?,
+                ac: build_automaton(
+                    &refs,
+                    MatchKind::Standard,
+                    options.case_matching.builds_ascii_insensitive(),
+                )?,
                 // The sweep's horizon, measured in the scanned (canonical)
                 // byte space the automaton reports offsets in.
                 max_canonical_bytes: refs.iter().map(|pattern| pattern.len()).max().unwrap_or(0),
             }
         } else {
-            ScanEngine::LeftmostLongest(build_automaton(
+            ScanEngine::leftmost_longest(build_automaton(
                 &refs,
                 MatchKind::LeftmostLongest,
-                ascii_insensitive,
+                options.case_matching.builds_ascii_insensitive(),
             )?)
         };
         Ok(CompiledPatterns {
@@ -1502,17 +1634,24 @@ impl CompiledPatterns {
     }
 
     /// The configured comparison mode, the single source the Python `repr`
-    /// flags are derived from (crate-internal: the public surface states the
-    /// mode at construction, and no Rust caller needs to re-read it).
+    /// flags are derived from (`python`-gated with that caller: the public
+    /// surface states the mode at construction, and no Rust caller needs to
+    /// re-read it).
+    #[cfg(feature = "python")]
     pub(crate) fn case_matching(&self) -> PatternCaseMatching {
         self.case_matching
     }
 
     /// Whether the compiled scans match only at outer word boundaries, the
     /// other flag the Python `repr` derives (read off the engine topology, so
-    /// the flag and the sweep it selects cannot disagree).
+    /// the flag and the sweep it selects cannot disagree). Matched exhaustively
+    /// on the crate's own enum: a third topology must decide its own answer
+    /// instead of inheriting the default's.
     pub(crate) fn word_boundaries(&self) -> bool {
-        matches!(self.engine, ScanEngine::WordBoundaries { .. })
+        match &self.engine {
+            ScanEngine::LeftmostLongest { .. } => false,
+            ScanEngine::WordBoundaries { .. } => true,
+        }
     }
 
     /// The list's length, mirroring `len(patterns)` on the source list
@@ -1535,6 +1674,126 @@ impl CompiledPatterns {
             &self.first_original,
             &Haystack::new(text, self.case_matching),
         )
+    }
+
+    /// Whether any compiled pattern occurs in `text` under the configured
+    /// options: `!find(text).is_empty()`, answered by stopping at the first
+    /// match instead of resolving and collecting them all (the module docs'
+    /// membership scan).
+    pub fn contains(&self, text: &str) -> bool {
+        if self.canonical.is_empty() {
+            return false;
+        }
+        let haystack = Haystack::new(text, self.case_matching);
+        match &self.engine {
+            // `earliest(true)` asks for the first hit rather than the
+            // leftmost-longest one and stops the scan: membership needs
+            // neither the match kind's preference nor any offset.
+            ScanEngine::LeftmostLongest { ac, .. } => {
+                ac.is_match(Input::new(haystack.scanned()).earliest(true))
+            }
+            // The boundary rule reads raw offsets, so candidates stream until
+            // one is boundary-valid. The first is enough: an unordered yes/no
+            // needs none of the sweep's resolution.
+            ScanEngine::WordBoundaries { ac, .. } => {
+                ac.find_overlapping_iter(haystack.scanned()).any(|m| {
+                    outer_word_boundaries_hold(
+                        haystack.raw,
+                        haystack.raw_offset(m.start()),
+                        haystack.raw_offset(m.end()),
+                    )
+                })
+            }
+        }
+    }
+
+    /// Every occurrence of any compiled pattern in `text`, the overlapping ones
+    /// included, as `(start, end, pattern)` matches in Python `str` index units:
+    /// `text[start:end]` compares equal to the pattern under the configured
+    /// case matching, ascending by start, then end, then the canonical
+    /// pattern's first original index. It
+    /// is not `find`'s answer rescan: `find` reports non-overlapping
+    /// leftmost-longest matches, so `"aa"` occurs twice in `"aaa"` here and
+    /// once there, and every `find` span does appear here at the same offsets.
+    /// The module docs' overlapping scan documents the offset conversion and
+    /// the lazy automaton.
+    ///
+    /// Returns [`OverlapError::Build`] if the lazily built automaton hits an
+    /// engine limit, and [`OverlapError::ReservationRefused`] if the allocator
+    /// refuses the result vector. An empty compiled list answers `Ok(vec![])`
+    /// without building anything.
+    pub fn find_overlapping(&self, text: &str) -> Result<Vec<PatternMatch>, OverlapError> {
+        if self.canonical.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ac = self.overlap_automaton()?;
+        // The boundary engine's candidates are filtered by the same raw rule
+        // the leftmost-longest sweep applies; the default engine has no rule,
+        // so it keeps every occurrence.
+        let boundaries = self.word_boundaries();
+        let haystack = Haystack::new(text, self.case_matching);
+        // The overlap iterator reports candidates in increasing *end* order
+        // (it walks the haystack position by position and yields every match
+        // ending there), and a fold's delta map is monotone across character
+        // boundaries, so a raw end never precedes the previous one: one
+        // forward cursor converts every end as it arrives. Both cursors below
+        // start from this same origin value, so the text's ASCII decision is
+        // made once.
+        let origin = CharCursor::new(text);
+        let mut end_cursor = origin;
+        let mut matches: Vec<PatternMatch> = Vec::new();
+        for m in ac.find_overlapping_iter(haystack.scanned()) {
+            let raw_start = haystack.raw_offset(m.start());
+            let raw_end = haystack.raw_offset(m.end());
+            if boundaries && !outer_word_boundaries_hold(haystack.raw, raw_start, raw_end) {
+                continue;
+            }
+            if matches.len() == matches.capacity() {
+                // Amortized growth through the fallible reservation, so an
+                // allocator refusal is the catchable error, never an abort.
+                matches
+                    .try_reserve(1)
+                    .map_err(|_| OverlapError::ReservationRefused)?;
+            }
+            matches.push(PatternMatch {
+                start: raw_start,
+                end: end_cursor.at(raw_end),
+                pattern: self.first_original[m.pattern().as_usize()],
+            });
+        }
+        // Start order is not the iterator's order, so the vector is sorted
+        // before the second cursor (which needs non-decreasing offsets) runs.
+        // Two matches cannot share `(start, end)` — one span of text spells
+        // one canonical pattern — so the pattern key only makes the order
+        // total.
+        matches.sort_unstable_by_key(|m| (m.start, m.end, m.pattern));
+        let mut start_cursor = origin;
+        for m in &mut matches {
+            m.start = start_cursor.at(m.start);
+        }
+        Ok(matches)
+    }
+
+    /// The `MatchKind::Standard` automaton the overlapping scan drives: the
+    /// boundary engine's own (it holds every candidate already), or the default
+    /// engine's, built once on first use with the `Result` cached.
+    fn overlap_automaton(&self) -> Result<&aho_corasick::AhoCorasick, OverlapError> {
+        match &self.engine {
+            ScanEngine::WordBoundaries { ac, .. } => Ok(ac),
+            ScanEngine::LeftmostLongest { overlap, .. } => {
+                let built = overlap.get_or_init(|| {
+                    let canonical: Vec<&str> = self.canonical.iter().map(String::as_str).collect();
+                    build_automaton(
+                        &canonical,
+                        MatchKind::Standard,
+                        self.case_matching.builds_ascii_insensitive(),
+                    )
+                });
+                built
+                    .as_ref()
+                    .map_err(|err| OverlapError::Build(err.clone()))
+            }
+        }
     }
 
     /// The count spelling: [`count_matches`]' scan over the held engine and the
@@ -1634,6 +1893,7 @@ impl CompiledPatterns {
     /// the same scan the public spelling runs. Error precedence matches the
     /// two-stage route it replaces: a key-set mismatch is reported before a
     /// fold collision.
+    #[cfg(feature = "python")]
     pub(crate) fn replace_many_pairs<'a>(
         &self,
         text: &'a str,
@@ -1648,6 +1908,7 @@ impl CompiledPatterns {
     }
 
     /// The masked twin of [`CompiledPatterns::replace_many_pairs`].
+    #[cfg(feature = "python")]
     pub(crate) fn replace_many_masked_pairs<'a>(
         &self,
         text: &'a str,
@@ -1738,6 +1999,7 @@ impl CompiledPatterns {
     /// unknown or missing key is reported before a fold collision, so a dict
     /// that is both incomplete and colliding raises the incomplete refusal,
     /// exactly as the two-stage route did.
+    #[cfg(feature = "python")]
     fn values_from_pairs<'v>(
         &self,
         pairs: &[(&str, &'v str)],
@@ -3354,7 +3616,7 @@ mod tests {
     /// pins have to reach the engine's own kind to verify the heuristic.
     fn automaton(cp: &CompiledPatterns) -> &aho_corasick::AhoCorasick {
         match &cp.engine {
-            ScanEngine::LeftmostLongest(ac) | ScanEngine::WordBoundaries { ac, .. } => ac,
+            ScanEngine::LeftmostLongest { ac, .. } | ScanEngine::WordBoundaries { ac, .. } => ac,
         }
     }
 
@@ -3702,6 +3964,10 @@ mod tests {
         assert_eq!(&*cp.replace_many("Cat", &values).expect("splice"), "X");
     }
 
+    /// The pair path is the binding's own (`python`-gated), so its test rides
+    /// the same feature: the `full,python` test leg runs it, while a
+    /// python-free leg has no pair path to compare against.
+    #[cfg(feature = "python")]
     #[test]
     fn the_pair_path_matches_the_public_route_and_keeps_its_error_order() {
         let cp = compiled_with(
@@ -3946,6 +4212,53 @@ mod tests {
                 None => pos += 1,
             }
         }
+        out
+    }
+
+    /// The brute-force overlapping oracle, in character space: every
+    /// occurrence of every canonical (folded) pattern in the folded text,
+    /// deduplicated to the first original index, optionally restricted to the
+    /// raw outer word boundaries, sorted `(start, end, pattern)` exactly as
+    /// `find_overlapping` documents. The fold is scalar-for-scalar, so a folded
+    /// index is a raw index and the boundary rule can read the raw scalars.
+    fn reference_find_overlapping(
+        patterns: &[&str],
+        text: &str,
+        fold: fn(char) -> char,
+        word_boundaries: bool,
+    ) -> Vec<(usize, usize, usize)> {
+        let raw: Vec<char> = text.chars().collect();
+        let folded = fold_with(text, fold);
+        let mut canonical: Vec<Vec<char>> = Vec::new();
+        let mut first: HashMap<Vec<char>, usize> = HashMap::with_capacity(patterns.len());
+        for (index, pattern) in patterns.iter().enumerate() {
+            let folded_pattern = fold_with(pattern, fold);
+            if !first.contains_key(&folded_pattern) {
+                first.insert(folded_pattern.clone(), index);
+                canonical.push(folded_pattern);
+            }
+        }
+        let mut out = Vec::new();
+        for start in 0..folded.len() {
+            for pattern in &canonical {
+                if !folded[start..].starts_with(pattern) {
+                    continue;
+                }
+                let end = start + pattern.len();
+                if word_boundaries {
+                    let before_is_word = start
+                        .checked_sub(1)
+                        .is_some_and(|index| scrub_impl::is_python_word(raw[index]));
+                    let after_is_word =
+                        raw.get(end).is_some_and(|c| scrub_impl::is_python_word(*c));
+                    if before_is_word || after_is_word {
+                        continue;
+                    }
+                }
+                out.push((start, end, first[pattern]));
+            }
+        }
+        out.sort_unstable();
         out
     }
 
@@ -4272,5 +4585,329 @@ mod tests {
         let cp = compiled_bounded(&[long.as_str()], PatternCaseMatching::Sensitive);
         assert_eq!(automaton(&cp).kind(), AhoCorasickKind::ContiguousNFA);
         assert_eq!(cp.find(&format!("a {long} b")).len(), 1);
+    }
+
+    // --- membership and overlapping matches ------------------------------
+
+    /// The refused reservation is a leaf error with nothing underneath; the
+    /// build arm forwards `aho_corasick::BuildError` (arm type-checked by the
+    /// compiler: the type implements `Error + 'static`).
+    #[test]
+    fn overlap_reservation_refusal_is_a_leaf_error_with_no_source() {
+        use std::error::Error as _;
+
+        let refused = OverlapError::ReservationRefused;
+        assert!(refused.source().is_none());
+        assert_eq!(
+            refused.to_string(),
+            "find_overlapping could not reserve memory for the match list \
+             (the allocator refused a reservation)"
+        );
+    }
+
+    #[test]
+    fn overlapping_matches_report_every_occurrence_in_canonical_order() {
+        // The overlap the leftmost-longest scan necessarily hides: "aa"
+        // occurs twice in "aaa", and both belong in the overlapping answer.
+        let cp = compiled(&["aa"]);
+        assert_eq!(tuples(cp.find("aaa")), vec![(0, 2, 0)]);
+        assert_eq!(
+            tuples(cp.find_overlapping("aaa").expect("overlap scan")),
+            vec![(0, 2, 0), (1, 3, 0)]
+        );
+
+        // Nested patterns at one start, ordered by end, then by pattern.
+        let cp = compiled(&["b", "ab", "a"]);
+        assert_eq!(
+            tuples(cp.find_overlapping("ab").expect("overlap scan")),
+            vec![(0, 1, 2), (0, 2, 1), (1, 2, 0)]
+        );
+
+        // Starts and ends both overlap: the sort is by (start, end, pattern),
+        // so a later-start candidate that ends first comes before a
+        // longer span that starts after it.
+        let cp = compiled(&["aba", "ba", "a"]);
+        assert_eq!(
+            tuples(cp.find_overlapping("ababa").expect("overlap scan")),
+            vec![
+                (0, 1, 2),
+                (0, 3, 0),
+                (1, 3, 1),
+                (2, 3, 2),
+                (2, 5, 0),
+                (3, 5, 1),
+                (4, 5, 2),
+            ]
+        );
+
+        // Duplicates and case-equivalent spellings are one canonical pattern
+        // by construction, so each occurrence is reported once, under the
+        // first original index.
+        let cp = compiled(&["abc", "abc"]);
+        assert_eq!(
+            tuples(cp.find_overlapping("abcabc").expect("overlap scan")),
+            vec![(0, 3, 0), (3, 6, 0)]
+        );
+        let cp = compiled_with(&["Cat", "cat"], PatternCaseMatching::AsciiInsensitive);
+        assert_eq!(
+            tuples(cp.find_overlapping("CAT cat").expect("overlap scan")),
+            vec![(0, 3, 0), (4, 7, 0)]
+        );
+
+        // Character offsets, not byte offsets, for multibyte and astral spans.
+        let cp = compiled(&["é", "東京", "🦀"]);
+        assert_eq!(
+            tuples(cp.find_overlapping("é東京🦀").expect("overlap scan")),
+            vec![(0, 1, 0), (1, 3, 1), (3, 4, 2)]
+        );
+    }
+
+    #[test]
+    fn overlapping_offsets_survive_both_fold_directions() {
+        // A shrinking fold (İ is 2 raw bytes, i is 1 folded) keeps raw
+        // character offsets for every occurrence.
+        let cp = compiled_with(&["İ"], PatternCaseMatching::UnicodeInsensitive);
+        assert_eq!(
+            tuples(cp.find_overlapping("İİ").expect("overlap scan")),
+            vec![(0, 1, 0), (1, 2, 0)]
+        );
+        // A growing fold (Ⱥ is 2 raw bytes, ⱥ is 3 folded).
+        let cp = compiled_with(&["Ⱥ"], PatternCaseMatching::UnicodeInsensitive);
+        assert_eq!(
+            tuples(cp.find_overlapping("xȺȺy").expect("overlap scan")),
+            vec![(1, 2, 0), (2, 3, 0)]
+        );
+        // A mixed fold (Ⱥİ grows then shrinks, back to the same byte count).
+        let cp = compiled_with(&["Ⱥİ"], PatternCaseMatching::UnicodeInsensitive);
+        assert_eq!(
+            tuples(cp.find_overlapping("aȺİȺİb").expect("overlap scan")),
+            vec![(1, 3, 0), (3, 5, 0)]
+        );
+        // No match, empty text, and the empty compiled list all answer empty
+        // without a failure.
+        assert_eq!(
+            cp.find_overlapping("nothing").expect("overlap scan"),
+            Vec::new()
+        );
+        assert_eq!(cp.find_overlapping("").expect("overlap scan"), Vec::new());
+        let empty = compiled(&[]);
+        assert_eq!(
+            empty.find_overlapping("anything").expect("overlap scan"),
+            Vec::new()
+        );
+        assert!(!empty.contains("anything"));
+    }
+
+    #[test]
+    fn boundary_overlaps_report_every_boundary_valid_occurrence() {
+        let cp = compiled_bounded(
+            &["budget", "budget workshop"],
+            PatternCaseMatching::Sensitive,
+        );
+        // `find` resolves the phrase as one leftmost-longest match; the
+        // overlap scan reports both boundary-valid candidates at that start,
+        // shorter first.
+        assert_eq!(tuples(cp.find("budget workshop")), vec![(0, 15, 1)]);
+        assert_eq!(
+            tuples(
+                cp.find_overlapping("budget workshop")
+                    .expect("overlap scan")
+            ),
+            vec![(0, 6, 0), (0, 15, 1)]
+        );
+        // The boundary-invalid superstring is absent from both answers, and
+        // membership follows the boundary rule rather than the raw substring.
+        assert_eq!(
+            tuples(
+                cp.find_overlapping("budget workshopper")
+                    .expect("overlap scan")
+            ),
+            vec![(0, 6, 0)]
+        );
+        assert!(cp.contains("budget workshopper"));
+        assert!(cp.contains("budget workshop"));
+        assert!(!cp.contains("budgetworkshopper"));
+    }
+
+    #[test]
+    fn contains_agrees_with_find_count_and_the_overlapping_scan() {
+        // The membership invariant across every option combination and a
+        // battery that includes an overlap-only hit (`aa` in `aaa`), a
+        // boundary-only hit, both fold directions, an empty list, and an
+        // empty text.
+        type Case<'a> = (Vec<&'a str>, &'a str);
+        let cases: Vec<Case> = vec![
+            (vec!["abc", "abcd"], "abcd"),
+            (vec!["bcd", "cd"], "abcdcd"),
+            (vec!["aa"], "aaa"),
+            (vec!["a"], "bbb"),
+            (vec!["cat"], "a concatenate"),
+            (vec!["İ"], "İSTANBUL"),
+            (vec!["Ⱥ"], "xȺy"),
+            (vec!["budget", "budget workshop"], "budget workshopper"),
+            (vec!["C++"], "C++17"),
+            (vec!["a"], ""),
+            (Vec::new(), "anything"),
+        ];
+        let modes = [
+            PatternCaseMatching::Sensitive,
+            PatternCaseMatching::AsciiInsensitive,
+            PatternCaseMatching::UnicodeInsensitive,
+        ];
+        for case_matching in modes {
+            for word_boundaries in [false, true] {
+                for (patterns, text) in &cases {
+                    let cp = compiled_with_options(
+                        patterns,
+                        CompiledPatternsOptions {
+                            case_matching,
+                            word_boundaries,
+                        },
+                    );
+                    let context = format!(
+                        "{case_matching:?} boundaries={word_boundaries} patterns {patterns:?} over {text:?}"
+                    );
+                    let found = cp.find(text);
+                    let overlaps = cp
+                        .find_overlapping(text)
+                        .unwrap_or_else(|err| panic!("overlap scan failed: {context}: {err}"));
+                    let contains = cp.contains(text);
+                    assert_eq!(contains, !found.is_empty(), "find: {context}");
+                    assert_eq!(contains, cp.count(text) > 0, "count: {context}");
+                    assert_eq!(contains, !overlaps.is_empty(), "overlaps: {context}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_scans_match_the_reference_across_folding_and_boundaries() {
+        for word_boundaries in [false, true] {
+            overlap_sweep(
+                PatternCaseMatching::Sensitive,
+                identity_fold,
+                word_boundaries,
+            );
+            overlap_sweep(
+                PatternCaseMatching::AsciiInsensitive,
+                ascii_fold,
+                word_boundaries,
+            );
+            overlap_sweep(
+                PatternCaseMatching::UnicodeInsensitive,
+                casefold_table::fold_char,
+                word_boundaries,
+            );
+        }
+    }
+
+    /// One folding mode's deterministic overlapping sweep: short texts over an
+    /// alphabet that spans both fold directions, a mixed pair, a scalar whose
+    /// fold changes its `\w` class, word scalars, punctuation, and an astral
+    /// scalar, crossed with pattern lists drawn from each text's own scalars.
+    /// Every case pins the whole overlapping answer against the brute-force
+    /// oracle, that every resolved `find` span is one of those occurrences,
+    /// and that membership agrees with both.
+    fn overlap_sweep(
+        case_matching: PatternCaseMatching,
+        fold: fn(char) -> char,
+        word_boundaries: bool,
+    ) {
+        let alphabet = [
+            'a', 'B', 'é', 'İ', 'ı', 'ſ', 'ẞ', 'Ⱥ', 'Ⱦ', '-', '.', ' ', '\u{0345}', '東', '🦀',
+        ];
+        let mut next = lcg(0x5DEE_CE66_D1CE_4B1F);
+        for case in 0..250u64 {
+            let length = (case % 14) as usize;
+            let text: String = (0..length)
+                .map(|_| alphabet[next() % alphabet.len()])
+                .collect();
+            let chars: Vec<char> = text.chars().collect();
+            let mut patterns: Vec<String> = Vec::new();
+            if !chars.is_empty() {
+                for _ in 0..3 {
+                    let start = next() % chars.len();
+                    let len = 1 + next() % (chars.len() - start).min(3);
+                    patterns.push(chars[start..start + len].iter().collect());
+                }
+            }
+            let refs: Vec<&str> = patterns.iter().map(String::as_str).collect();
+            let cp = compiled_with_options(
+                &refs,
+                CompiledPatternsOptions {
+                    case_matching,
+                    word_boundaries,
+                },
+            );
+            let expected = reference_find_overlapping(&refs, &text, fold, word_boundaries);
+            let context = format!(
+                "{case_matching:?} boundaries={word_boundaries} case {case}: patterns {patterns:?} over {text:?}"
+            );
+            assert_eq!(
+                tuples(
+                    cp.find_overlapping(&text)
+                        .unwrap_or_else(|err| panic!("overlap scan failed: {context}: {err}"))
+                ),
+                expected,
+                "overlaps: {context}"
+            );
+            // A resolved leftmost-longest match is one of the occurrences, so
+            // the two answers cannot disagree about what matched.
+            for found in tuples(cp.find(&text)) {
+                assert!(
+                    expected.contains(&found),
+                    "find span {found:?} missing from the overlapping answer: {context}"
+                );
+            }
+            assert_eq!(
+                cp.contains(&text),
+                !expected.is_empty(),
+                "contains: {context}"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_first_overlapping_scans_initialize_and_reuse_one_automaton() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let patterns = ["aa", "ab", "b", "é", "Ⱥ", "İ"];
+        let cp = Arc::new(compiled_with(
+            &patterns,
+            PatternCaseMatching::UnicodeInsensitive,
+        ));
+        let text = "aab éȺ abaa İȺ";
+        let expected =
+            reference_find_overlapping(&patterns, text, casefold_table::fold_char, false);
+        assert!(!expected.is_empty(), "the fixture must produce overlaps");
+        // No warm-up call: every thread is released against the same cold
+        // OnceLock. Each returns its automaton address after repeated scans;
+        // one address across all threads proves they shared the initialized
+        // automaton rather than building private replacements.
+        let barrier = Arc::new(Barrier::new(8));
+        let addresses = thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let cp = Arc::clone(&cp);
+                let barrier = Arc::clone(&barrier);
+                let expected = expected.clone();
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..64 {
+                        let found = tuples(cp.find_overlapping(text).expect("overlap scan"));
+                        assert_eq!(found, expected);
+                    }
+                    cp.overlap_automaton().expect("overlap automaton") as *const _ as usize
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("overlap worker"))
+                .collect::<Vec<_>>()
+        });
+        assert!(addresses.windows(2).all(|pair| pair[0] == pair[1]));
+        let built = cp.overlap_automaton().expect("overlap automaton") as *const _ as usize;
+        assert!(addresses.iter().all(|&address| address == built));
     }
 }
