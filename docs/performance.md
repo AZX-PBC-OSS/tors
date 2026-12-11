@@ -325,7 +325,7 @@ Measured on the dev box (Apple Silicon, quiet; min-of-25 after warm-up,
   2.96ms at 87382; `random_b62` (the same engine, length-first all along)
   4.4µs for a 22-char id, 33.8µs at 1 KiB, 2.13ms at 64 KiB chars —
   reconfirmed unchanged by the refactor.
-- `uuid4` full path (fresh `OsRng` fill + builder + format) vs the uuid
+- `uuid4` full path (fresh `SysRng` fill + builder + format) vs the uuid
   crate's own `Uuid::new_v4()`: ~parity, 1.03µs vs 1.01µs — the byte path
   the refactor did not touch — and that comparator is itself
   getrandom-per-call in uuid 1.26 (verified in its source; the

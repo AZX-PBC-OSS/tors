@@ -18,9 +18,11 @@ to report vulnerabilities privately.
 
 ## Scope
 
-This policy covers `tors` itself (the Rust extension and its Python bindings), the
-second wheel `tors-documents` (the `tors.documents` payload and its engines), and
-their CI/CD pipeline. Vulnerabilities in third-party dependencies (PyO3,
+This policy covers every artifact `publish.yml` ships: `tors` itself (the Rust
+extension and its Python bindings), the second wheel `tors-documents` (the
+`tors.documents` payload and its engines), the `@azx-pbc/tors` npm package (the
+WebAssembly build), and the `tors-core` crate on crates.io — plus their CI/CD
+pipeline. Vulnerabilities in third-party dependencies (PyO3,
 `unicode-normalization`, the document engines (`pdf_oxide`, `anydoc`, `office_oxide`,
 `html-to-markdown-rs`), or others in `Cargo.lock`/`uv.lock`) should be reported to
 their respective maintainers; if you're unsure who owns a dependency, report it to us
@@ -41,7 +43,8 @@ When reporting, include:
   threat model is part of this surface: the explicit `max_bytes=` pre-read bound
   (every lane), the 32 MiB default post-read ceiling on the amplifying lanes
   (anydoc, office_oxide, html, msg — the geometry surfaces' office leg
-  included, on `page_geometry`, `page_layout`, and `page_tables` alike; their
+  included, on `page_geometry`, `page_layout`, `page_tables`, `page_images`, and
+  `page_text_chars` alike; their
   PDF row and their other no-geometry rows carry no default ceiling, with the
   content-resolved MSG exception below), and the decompression
   caps: anydoc's per-entry and total package limits;
@@ -91,7 +94,14 @@ When reporting, include:
    `tests/test_documents_pdf_crashes.py`. Upstream: issue
    yfedoseev/pdf_oxide#1474, fix commit 68da2cf8 on the release/v0.3.79
    branch, unpublished on crates.io at this writing; the in-repo layers
-   stay as defense-in-depth once it publishes. The `documents_markdown`
+   stay as defense-in-depth once it publishes. One residual remains
+   inherent to linear pre-scans: a document crafted with malformed stream
+   boundaries (such as `>>` glued to `endstream`) can hide nested
+   structure from the pre-scan walks, where the 256 MiB stack headroom
+   mitigates rather than mathematically eliminates stack exhaustion.
+   Deployments parsing untrusted PDFs should isolate PDF parsing in a
+   dedicated worker process or sandbox alongside these seam protections.
+   The `documents_markdown`
    fuzz target is built, committed, and type-checked on every PR as the
    repro/differential harness (its PDF conversions are checked against
    `pdf_impl::page_markdown`'s per-page join and `pdf_impl::extract`'s
@@ -101,10 +111,13 @@ When reporting, include:
    matrix): a target aimed at a known-uncapped parser is a time bomb until
    0.3.79 ships, and the measured bombs are covered by the pin suite
    instead.
-- **Supply chain**: the PyPI release pipeline (`publish.yml`, which builds and
-  publishes both wheels, each through its own Trusted Publishing identity) uses
-  PyPI Trusted Publishing (OIDC): there is no long-lived API token to leak, but a
-  compromised GitHub Actions dependency in that workflow's chain is in scope.
+- **Supply chain**: the release pipeline (`publish.yml`) publishes every
+  artifact through Trusted Publishing (OIDC), each publish job with its own
+  identity: both wheels (`tors` and `tors-documents`) to PyPI, `@azx-pbc/tors`
+  to npm with `--provenance`, and `tors-core` to crates.io (the
+  `crates-io-auth-action` token exchange). There is no long-lived registry token
+  to leak, but a compromised GitHub Actions dependency in that workflow's chain
+  is in scope.
 
 ## Disclosure
 

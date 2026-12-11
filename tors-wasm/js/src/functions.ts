@@ -234,9 +234,10 @@ export function stripControls(text: string, mode?: ControlMode): string {
  * `true` with a table mode is `invalid_argument` rather than a silently ignored argument.
  *
  * The origin map keeps exact source UTF-16 offsets even when the text holds a lone
- * surrogate: the `renderless` modes drop it like any other non-printable, the others keep
- * the `U+FFFD` the boundary substituted, and either way a fold that reshapes a scalar still
- * unfolds onto that scalar's whole range.
+ * surrogate: `renderless`, `nfkc_renderless`, and `ascii_printable` drop it like any other
+ * non-printable, while `minimal`, `default_ignorable`, `nfkc_invisible`, and
+ * `nfkc_default_ignorable` keep the `U+FFFD` the boundary substituted; either way a fold
+ * that reshapes a scalar still unfolds onto that scalar's whole range.
  */
 export function foldWithOffsets(
   text: string,

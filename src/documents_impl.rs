@@ -479,7 +479,7 @@ fn engine_for(kind: Kind, backend: Backend) -> Result<Engine, DocumentError> {
 /// the pair; this one answers "can this engine serve this call"). The
 /// probe-rich calls need per-engine surfaces anydoc's PDF reader
 /// structurally lacks: its entire PDF surface is `to_markdown(bytes)`
-/// whole-document markdown (~anydoc-0.2.4/src/formats/pdf.rs: no
+/// whole-document markdown (~anydoc-0.2.5/src/formats/pdf.rs: no
 /// per-page text, no page-count success return, no per-page
 /// classification, no annotation walk, no page-box read), while
 /// `pdf_extract`'s per-page probe is the OCR-routing signal,
@@ -652,17 +652,17 @@ const OFFICE_GEOMETRY_CAPABILITY: &str = "page geometry";
 /// 100 MiB csv → 3.7 GiB) was a benign-shape measurement; cells per
 /// byte, not file size, drives the multiple) and additionally caps
 /// decompression engine-side (its own package limits: 128 MiB per entry,
-/// 512 MiB total, a 4M× expansion bound). office_oxide 0.1.10 enforces
-/// MAX_PART_SIZE = 512 MiB per part: declared and actual bytes; XML
-/// nesting depth 256 on its own 16 MB parse stack. Its remaining gap, no
-/// total-across-parts cap (measured: a 399 KiB zip with a 400 MiB
-/// word/document.xml converted successfully at 1.58 GiB peak RSS in under
-/// a second, the ~400 MiB markdown handed over whole), is closed at the
-/// seam: the oxide lane audits every container before the engine parses
-/// it and refuses when the parts' inflated bytes pass 512 MiB in total
-/// (see [`OXIDE_MAX_TOTAL_DECOMPRESSED`] and [`audit_oxide_container`]),
-/// so this input-side bound now composes with a decompression-side one
-/// instead of standing alone against it. At the measured ~146×, the 32
+/// 512 MiB total, a 4M× expansion bound). office_oxide 0.1.17 enforces
+/// a 512 MiB per-part cap (declared and actual), a 2 GiB package-wide
+/// decompressed-byte account, a 1,000× inflate-ratio cap past a 64 MiB
+/// floor, XML nesting depth 100 on its own 16 MB parse stack, and a
+/// per-document text budget (256 Mi-character ceiling, scaled down for
+/// small inputs) that truncates with an explicit notice. The seam adds a
+/// stricter 512 MiB total-across-parts audit before the engine parses the
+/// container (see [`OXIDE_MAX_TOTAL_DECOMPRESSED`] and
+/// [`audit_oxide_container`]), so this input-side bound composes with a
+/// decompression-side one instead of standing alone against it. At the
+/// measured ~146×, the 32
 /// MiB default ceiling's honest worst case on the anydoc lane is ~4.6
 /// GiB: not a survivable spike on a small ingestion worker; callers
 /// with tight budgets must lower [`ConvertOptions::max_bytes`] (or
@@ -684,14 +684,10 @@ pub const DEFAULT_ANYDOC_INPUT_LIMIT: usize = 32 * 1024 * 1024;
 /// The oxide lane's total-decompression ceiling: 512 MiB, the most one
 /// container's parts may inflate to IN SUM on `backend="oxide"`, the same
 /// number anydoc's package limit carries and office_oxide's per-part cap
-/// names. office_oxide 0.1.10 bounds each part separately (its
-/// `MAX_PART_SIZE`, declared and actual) and nothing bounds their sum,
-/// and it never checks a declared size against the inflated bytes:
-/// measured on this tree, a 599 KiB docx whose two parts inflate to
-/// 300 MiB each (each far under the per-part cap) converted on
-/// `backend="oxide"` at ~2.1 GiB peak RSS in ~1.2 s, and with both parts
-/// declaring 1,000 bytes it converted identically. The ceiling is ours,
-/// enforced at the seam before the engine parses anything: see
+/// names. office_oxide 0.1.17's own package-wide account is 2 GiB; this
+/// seam's 512 MiB ceiling is deliberately stricter. Declared sizes are
+/// attacker-controlled, so the seam checks both their sum and the actual
+/// inflated bytes before the engine parses anything: see
 /// [`audit_oxide_container`].
 pub const OXIDE_MAX_TOTAL_DECOMPRESSED: u64 = 512 * 1024 * 1024;
 
@@ -771,8 +767,8 @@ pub struct ConvertOptions<'a> {
     /// the lanes that amplify input into resident memory: anydoc
     /// (~146× RSS worst case on adversarial delimiter formats: a 24 MiB
     /// csv → 3.42 GiB peak, a 12 MiB one → 1.73 GiB),
-    /// office_oxide (a 399 KiB zip-bombed docx with a 400 MiB part →
-    /// 1.58 GiB peak on that lane, same date), HTML (~23× input:
+    /// office_oxide (bounded by the decompression audit and engine budgets
+    /// below), HTML (~23× input:
     /// a 48 MiB doctype HTML → 1118 MiB peak, measured 2026-09-14), and
     /// `.msg` (the container/MAPI parse holds the document and the
     /// selected body; each stream is itself capped by the msg engine).
@@ -1122,10 +1118,9 @@ fn route(
     // The input ceiling: the lanes that amplify their input into resident
     // memory: anydoc (~146x worst case on adversarial delimiter formats, and
     // engine-side decompression caps on top; see [DEFAULT_ANYDOC_INPUT_LIMIT]),
-    // office_oxide (512 MiB per part since 0.1.10, plus the seam's
-    // total-across-parts audit below: [audit_oxide_container]; the 399 KiB
-    // zip-bomb docx with a 400 MiB part that peaked at 1.58 GiB RSS was
-    // measured through that per-part cap before the total audit existed),
+    // office_oxide (512 MiB per part plus its package-wide and text
+    // budgets, and the seam's stricter total-across-parts audit below:
+    // [audit_oxide_container]),
     // HTML (~23x input: the converter holds the whole input and output at
     // once; a 48 MiB doctype HTML peaked at 1118 MiB, measured), and msg
     // (whole container plus bounded property/body streams).
@@ -1805,20 +1800,21 @@ fn looks_like_csv(bytes: &[u8]) -> bool {
 /// four record layouts, not an archive API):
 ///
 /// 1. the **declared pass** sums every entry's declared uncompressed size
-///    and refuses past the ceiling without inflating a byte: the honest
-///    multi-part bomb (600 MiB declared across two 300 MiB parts, each
-///    far under office_oxide's 512 MiB per-part cap, so that cap cannot
-///    fire) dies here sub-ms at ~40 MiB RSS;
-/// 2. the **actual pass** does not trust those sizes (they are
-///    attacker-controlled and office_oxide validates none of them:
-///    measured, parts declaring 1,000 bytes inflate to 300 MiB each and
-///    convert identically): it re-inflates every part itself, each under
-///    a hard `take(ceiling + 1)`, counts the bytes through a 64 KiB
-///    scratch (nothing is ever materialized at part size), and refuses
-///    when the running sum passes the ceiling. office_oxide reads a
-///    subset of the entries audited here, under its own per-part cap, so
-///    a container this audit passes cannot hand it more than the ceiling
-///    of inflated bytes in total.
+///    and refuses past the ceiling without inflating a byte: an honest
+///    multi-part container over the seam's 512 MiB ceiling (e.g. 600 MiB
+///    declared across two 300 MiB parts, under office_oxide 0.1.17's own
+///    512 MiB per-part cap and 2 GiB package-wide account) is refused
+///    here sub-ms before parsing;
+/// 2. the **actual pass** does not trust those declared sizes (they are
+///    attacker-controlled; while office_oxide 0.1.17 enforces per-part
+///    and inflate-ratio caps plus a 2 GiB package-wide account, tors
+///    independently enforces its stricter 512 MiB total ceiling before
+///    parsing): it re-inflates every part itself, each under a hard
+///    `take(ceiling + 1)`, counts the bytes through a 64 KiB scratch
+///    (nothing is ever materialized at part size), and refuses when the
+///    running sum passes the ceiling. office_oxide reads a subset of the
+///    entries audited here, so a container this audit passes cannot hand
+///    it more than the ceiling of inflated bytes in total.
 ///
 /// The audit reads the exact spans the reader will: data located through
 /// each entry's LOCAL header (whose name/extra lengths can differ from
@@ -1863,9 +1859,8 @@ fn audit_oxide_container(bytes: &[u8]) -> Result<(), DocumentError> {
         if declared_total > OXIDE_MAX_TOTAL_DECOMPRESSED {
             return Err(Convert(format!(
                 "office_oxide: decompression limit exceeded: part '{}' declares {} uncompressed \
-                 bytes ({} across all parts), over this lane's {}-byte ceiling across all parts \
-                 of one container (office_oxide's own cap bounds each part separately and cannot \
-                 see the sum)",
+                 bytes ({} across all parts), over this lane's {}-byte total ceiling across all \
+                 parts of one container (stricter than office_oxide's 2 GiB package-wide account)",
                 String::from_utf8_lossy(part.name),
                 part.uncompressed_size,
                 declared_total,
@@ -2894,8 +2889,8 @@ fn read_zip_part_bounded(bytes: &[u8], part: &ZipPart<'_>, cap: usize) -> Bounde
 /// copies (convert() already owns the Vec; `from_reader`'s `Read + Seek +
 /// 'static` bound demands ownership of the reader, not a second copy of
 /// the bytes). Before any of that, the decompression audit
-/// ([`audit_oxide_container`]): office_oxide bounds each part at 512 MiB
-/// and nothing else, so the total across parts is refused here.
+/// ([`audit_oxide_container`]): office_oxide's own package-wide account is
+/// 2 GiB, so the seam's stricter 512 MiB total across parts is refused here.
 /// Maximum empty columns in an XLSX worksheet left uncompacted on
 /// `backend="oxide"`. Normal spreadsheets with a handful of leading or visual
 /// spacer columns keep their exact layout without cloning, while sparse sheets
@@ -8368,11 +8363,11 @@ mod tests {
 
     #[test]
     fn html_title_selects_title_elements_inside_a_select() {
-        // html5ever 0.40 does not implement the spec's "in select"
-        // insertion mode (no `InSelect` in its insertion-mode set), so a
-        // `<title>` token inside a select becomes an element like any
-        // other, and being the first HTML title in the document tree, IT
-        // is the title (the known limitation `docs/documents.md` records).
+        // `TitleScanState` is a streaming zero-DOM tokenizer sink and
+        // tracks no "in select" insertion mode, so a `<title>` start tag
+        // inside a `<select>` is captured whenever `!in_template` and no
+        // title has been captured yet (the known limitation documented in
+        // `docs/documents.md` and `docs/api.md`).
         assert_eq!(
             title_of("<select><title>fake</title></select><title>Real</title>"),
             Some("fake".to_string())
@@ -8395,9 +8390,9 @@ mod tests {
             let page = format!("<select><{dropped}></select><title>Real</title>");
             assert_eq!(title_of(&page), None, "dropped: {dropped}");
         }
-        // A script keeps its own raw text, so the title after it is an
-        // ordinary element again; a title inside a template is that
-        // template's inert content, and the title after it wins.
+        // A script keeps its own raw text, so the `<title>` token after it
+        // is captured normally; a `<title>` inside a `<template>` is
+        // ignored by the template-depth check, so the title after it wins.
         assert_eq!(
             title_of("<select><script>x</script><title>fake</title></select><title>Real</title>"),
             Some("fake".to_string())
@@ -9362,10 +9357,9 @@ mod tests {
         // KiB zip-bombed docx peaked at 1.7 GiB RSS on that lane, before
         // the ceiling was extended to it), so the opt-in lane gets the
         // same input-side guard as the default one: named for its
-        // engine lane. What the guard does not do is bound decompression
-        // beyond office_oxide 0.1.10's own 512 MiB-per-part cap: there is
-        // no total-across-parts cap and no output cap (see
-        // ConvertOptions::max_bytes's honest statement of that).
+        // engine lane. The input guard complements office_oxide 0.1.17's
+        // per-part, package-wide, inflate-ratio, and text budgets, plus the
+        // seam's stricter total-across-parts audit.
         let docx = write_docx_bytes();
         let over = to_markdown_with(
             docx.clone(),
@@ -12413,11 +12407,11 @@ mod tests {
 
     #[test]
     fn oxide_audit_refuses_a_multi_part_bomb_on_declared_sizes() {
-        // Two parts declaring 300 MiB each: every one far under
-        // office_oxide's 512 MiB per-part cap (that cap cannot fire), so
-        // only the total across parts catches the bomb. The declared pass
-        // refuses without inflating a byte, naming the part that breaches,
-        // the sum, and the ceiling's own number.
+        // Two parts declaring 300 MiB each: both are under office_oxide
+        // 0.1.17's 512 MiB per-part cap and 2 GiB package-wide account, so
+        // tors's stricter 512 MiB total ceiling catches the container. The
+        // declared pass refuses without inflating a byte, naming the part
+        // that breaches, the sum, and the ceiling's own number.
         let tiny = b"<w:document/>";
         let container = zip_container(&[
             ("word/document.xml", 0, tiny, Some(300 * 1024 * 1024)),

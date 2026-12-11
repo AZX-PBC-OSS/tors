@@ -945,12 +945,11 @@ fn find_equal_run(runs: &[(usize, Vec<usize>)], from: usize, len: usize) -> Opti
 /// or emphasis content, and that recursion is otherwise unbounded: a docx
 /// whose paragraph text is `[[[…]]()…]()` ~30,000 deep (~120 KB) drives
 /// it into a stack overflow (SIGSEGV, uncatchable in any binding) because
-/// the recursion runs on the caller's stack. 256 is the document engines'
-/// own nesting convention, adopted for the same role here: anydoc and
-/// office_oxide both cap XML nesting depth at 256 (calibrated against a
-/// 2 MiB thread stack), sitting far past any real engine output (no
-/// engine nests labels more than 2-3 deep: the module docs' input
-/// contract). Past the cap the remainder degrades to literal text (see
+/// the recursion runs on the caller's stack. 256 is calibrated against a
+/// 2 MiB thread stack (and matches anydoc's XML nesting cap, while
+/// office_oxide 0.1.17 is stricter at 100), sitting far past any real
+/// engine output (no engine nests labels more than 2-3 deep: the module docs'
+/// input contract). Past the cap the remainder degrades to literal text (see
 /// [`strip_emphasis_and_links_at_depth`]).
 const MAX_INLINE_DEPTH: usize = 256;
 

@@ -2795,8 +2795,8 @@ def refined_soundex(text: str) -> str: ...
 # ("I want a base62 id X characters long" is the whole call), and all four
 # are one char-sampling engine — random_hex/random_b62/random_b64url are
 # exactly random_string over their fixed alphabets (Lemire, no modulo
-# bias). All six are one GIL-released pass (draw + sampling/formatting
-# under py.detach).
+# bias). All eight are one GIL-released pass under py.detach (draw, plus
+# sampling/formatting where a string is produced).
 # The seed contract shared by every seeded spelling below: any int-like —
 # an int instance (bools, IntEnums) or any __index__ object — reduced mod
 # 2**64, or None for the unseeded OS-entropy spelling. A non-int-like seed

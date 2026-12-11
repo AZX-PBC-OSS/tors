@@ -52,8 +52,20 @@ resolves this wheel; the matching versions install side by side.
 - [Documents](https://azx-pbc-oss.github.io/tors/documents/): what the
   surface is, the engine table, and why the split into two wheels
 - [The full API reference](https://azx-pbc-oss.github.io/tors/api/#torsdocuments):
-  `to_markdown`/`to_text`/`html_title`/`html_extract`/`sniff`/`pdf_extract`/`pdf_page_count`/`pdf_page_labels`/`pdf_page_markdown`/`pdf_page_text`/`pdf_security`/`pdf_classify`/`pdf_link_uris`/`page_geometry`/`page_layout`/`page_tables`,
-  the `Backend`/`Format`/`PageKind` enums, `PdfClassification`, `PdfSecurity`,
-  `PdfPermissions`, `PageGeometry`,
-  `PageLayout`, `TextSpan`, `TextLine`, `ImageBox`,
-  `NeedsOcrError`, `HtmlExtractResult`, and `tors.documents.aio`
+  the conversion pair (`to_markdown`/`to_text`), format sniffing (`sniff`),
+  and the HTML lane (`html_title`/`html_extract`), the PDF-only
+  probes
+  (`pdf_extract`/`pdf_page_count`/`pdf_page_labels`/`pdf_page_markdown`/`pdf_page_text`/`pdf_security`/`pdf_classify`/`pdf_link_uris`),
+  the geometry probes
+  (`page_geometry`/`page_layout`/`page_tables`/`page_images`/`page_text_chars`),
+  `document_structure`, and the `HTML_BOILERPLATE_TAGS` constant; the
+  `Backend`/`Format`/`PageKind` enums, `PdfClassification`, `PdfSecurity`,
+  `PdfPermissions`, `PageClassification`, `PageGeometry`, `PageLayout`,
+  `PageTables`, `PageImagesData`, `PageCharsData`, `DocumentStructure`,
+  `HtmlExtractResult`, `NeedsOcrError`, the box and cell types (`TextSpan`,
+  `TextLine`, `ImageBox`, `TextChar`, `ImageBytes`, `PageImageEntry`, `Cell`,
+  `Row`, `Table`, `Word`), the per-format payload types
+  (`DocxStructure`/`DocxBlock`/`DocxTable`/`DocxCell`/`DocxLink`/`DocxImage`,
+  `XlsxStructure`/`XlsxSheet`/`XlsxCell`/`XlsxDefinedName`/`XlsxHyperlink`/`XlsxComment`,
+  `HtmlStructure`/`HtmlNode`/`HtmlGrid`/`HtmlGridCell`/`HtmlAnnotation`,
+  `MsgStructure`/`MsgPerson`/`MsgAttachment`), and `tors.documents.aio`

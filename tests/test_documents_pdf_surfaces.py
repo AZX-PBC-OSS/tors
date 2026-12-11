@@ -76,7 +76,7 @@ class TestPdfFamilyBackendAndBudget:
     the vocabulary was simply absent. The refusal is deliberately not the
     format-level UnsupportedBackend (PDF+anydoc is a usable conversion
     pair, pinned elsewhere in this suite): anydoc's entire PDF surface
-    is whole-document markdown (~anydoc-0.2.4/src/formats/pdf.rs: no
+    is whole-document markdown (~anydoc-0.2.5/src/formats/pdf.rs: no
     per-page text, no page-count success return, no per-page
     classification, no annotation walk), and each of these calls needs
     exactly one of those surfaces."""

@@ -366,13 +366,16 @@ export class CompiledRedactor implements Disposable {
    * one: anything {@link contains} flags this flags too.
    *
    * `mode` is a fold mode; absent means `"ascii_printable"`. `maxChars` caps the folded
-   * text: a valid cap that folding exceeds is `char_limit_exceeded`, while a limit that
-   * is negative, fractional, non-finite or above `u32::MAX` is `invalid_argument`.
+   * text: a limit that is negative, fractional, non-finite or above `u32::MAX` is
+   * `invalid_argument`, while a valid cap that folding exceeds follows the compiled
+   * `onLimitExceeded` policy — `char_limit_exceeded` under `"throw"`, the
+   * `overflowReplacement` under `"redact"` (fail-closed: never the unscanned text).
    * `foldFullstop` turns `U+3002` into `.`; absent means the mode's default, and `true`
    * with a table mode is `invalid_argument` rather than a silently ignored argument.
    *
-   * A lone surrogate is non-printable here exactly as it is in `foldWithOffsets`: the
-   * `renderless` modes drop it, so a secret it was splitting becomes visible to the rules.
+   * A lone surrogate is non-printable here exactly as it is in `foldWithOffsets`:
+   * `renderless`, `nfkc_renderless`, and `ascii_printable` drop it, so a secret it was
+   * splitting becomes visible to the rules.
    */
   scrubFolded(text: string, mode?: FoldMode, maxChars?: number, foldFullstop?: boolean): string {
     const handle = this.#managed.live("scrubFolded");
@@ -395,9 +398,10 @@ export class CompiledRedactor implements Disposable {
    * {@link scrubFolded}'s detection without the splice, taking `mode`, `maxChars` and
    * `foldFullstop` exactly as it does: a rule that fires answers `true` even when its
    * replacement reproduces the match, while a candidate a validator rejects on the
-   * original text does not fire. `maxChars` refuses the same way — a valid cap folding
-   * exceeds is `char_limit_exceeded`, a limit that is negative, fractional, non-finite or
-   * above `u32::MAX` is `invalid_argument`.
+   * original text does not fire. `maxChars` is handled the same way — a limit that is negative,
+   * fractional, non-finite or above `u32::MAX` is `invalid_argument`, while a valid cap
+   * folding exceeds is `char_limit_exceeded` under `"throw"` and `true` under `"redact"`
+   * (fail-closed: an unscanned text never answers `false`).
    */
   containsFolded(
     text: string,

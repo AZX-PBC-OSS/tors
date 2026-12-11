@@ -253,7 +253,7 @@
 //! axis rather than a new residue class: entropy. The default spelling has
 //! no input to borrow at all — the argument validation is the whole
 //! GIL-held prelude, and the entire draw (a fresh per-call OS fill via
-//! `rand`'s `OsRng`, no process or thread RNG state, hence fork-safe,
+//! `rand`'s `SysRng`, no process or thread RNG state, hence fork-safe,
 //! `secrets`' own per-call semantics) plus the formatting run under one
 //! `py.detach`, with the O(output) string marshalling as the only other
 //! residue. The unseeded calls are the crate's fastest native passes

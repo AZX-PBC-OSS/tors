@@ -254,8 +254,8 @@ surrogate cannot shift the mask.
 A raw scan sees the substituted `U+FFFD`: `CompiledRedactor.scrub`,
 `contains`, `findSpans` and `scrubReport` treat it as the printable scalar it
 is, and their spans still index the caller's string 1:1. What a lone surrogate
-must not do is hide a credential from the folded scans, so `renderless` and
-`nfkc_renderless` drop it first:
+must not do is hide a credential from the folded scans, so `renderless`,
+`nfkc_renderless`, and `ascii_printable` drop it first:
 
 ```ts
 import { CompiledRedactor } from "@azx-pbc/tors";

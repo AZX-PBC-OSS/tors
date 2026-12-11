@@ -668,9 +668,7 @@ def page_geometry(
     default ceiling on the office leg and msg under ``format=None`` (explicit
     ``format="msg"`` skips the read) while the pdf lane reads under the
     finite 512 MiB backstop. The whole
-    read+resolve+geometry pass runs GIL-free. ⚠ A malformed PDF can crash
-    the process (uncatchable native stack exhaustion in the pdf_oxide
-    engine): sandbox untrusted PDFs (docs/documents.md, SECURITY.md)."""
+    read+resolve+geometry pass runs GIL-free."""
     return _native_page_geometry(
         _coerce_path(path),
         data,
@@ -757,10 +755,7 @@ def page_layout(
     read, ``None`` keeps the 32 MiB default ceiling on the office leg
     and msg under ``format=None`` (explicit ``format="msg"`` skips the
     read) while the pdf lane reads under the finite 512 MiB backstop.
-    The whole read+resolve+layout pass runs GIL-free. ⚠ A malformed PDF
-    can crash the process (uncatchable native stack exhaustion in the
-    pdf_oxide engine): sandbox untrusted PDFs (docs/documents.md,
-    SECURITY.md)."""
+    The whole read+resolve+layout pass runs GIL-free."""
     return _native_page_layout(
         _coerce_path(path),
         data,
@@ -806,9 +801,7 @@ def page_tables(
     and cell bboxes must NOT be used to subtract). ``pages=``,
     ``backend=``, ``password=``, ``max_bytes=``, and the refusal order
     are ``page_layout``'s exactly. The whole read+resolve+tables pass
-    runs GIL-free. ⚠ A malformed PDF can crash the process (uncatchable
-    native stack exhaustion in the pdf_oxide engine): sandbox untrusted
-    PDFs (docs/documents.md, SECURITY.md)."""
+    runs GIL-free."""
     return _native_page_tables(
         _coerce_path(path),
         data,
@@ -871,9 +864,7 @@ def page_images(
     between the calls breaks the pairing. ``pages=``,
     ``backend=``, ``password=``, ``max_bytes=``, and the refusal order
     are ``page_layout``'s exactly. The whole read+resolve+images pass
-    runs GIL-free. ⚠ A malformed PDF can crash the process (uncatchable
-    native stack exhaustion in the pdf_oxide engine): sandbox untrusted
-    PDFs (docs/documents.md, SECURITY.md)."""
+    runs GIL-free."""
     return _native_page_images(
         _coerce_path(path),
         data,
@@ -927,9 +918,7 @@ def page_text_chars(
     ``chars: []`` with ``format`` provenance. ``pages=``, ``backend=``,
     ``password=``, ``max_bytes=``, and the refusal order are
     ``page_layout``'s exactly. The whole read+resolve+chars pass runs
-    GIL-free. ⚠ A malformed PDF can crash the process (uncatchable
-    native stack exhaustion in the pdf_oxide engine): sandbox untrusted
-    PDFs (docs/documents.md, SECURITY.md)."""
+    GIL-free."""
     return _native_page_text_chars(
         _coerce_path(path),
         data,

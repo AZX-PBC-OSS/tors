@@ -2983,8 +2983,8 @@ class CompiledRedactor:
     def contains(self, text: str) -> bool: ...
     def find_spans(
         self, text: str, *, resolve_overlaps: bool = True
-    ) -> list[dict[str, Any]]: ...
-    def scrub_report(self, text: str) -> dict[str, Any]: ...
+    ) -> list[RedactorSpan]: ...
+    def scrub_report(self, text: str) -> RedactorReport: ...
     def scrub_folded(
         self,
         text: str,
@@ -3009,7 +3009,7 @@ class CompiledRedactor:
         fold_fullstop: bool | None = None,
         max_chars: int | None = None,
         resolve_overlaps: bool = True,
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[RedactorSpan]: ...
 ```
 
 A declarative redaction spec compiled once, scanned in strict O(n). This
@@ -3404,7 +3404,8 @@ closed.scrub("\U0001f510" * 9)
 surviving span rather than building the output. It is still fallible: under
 `on_limit_exceeded="throw"` an input past `max_input_chars` raises rather
 than answering `False`. `find_spans(text)`
-returns `{"start", "end", "rule", "label"}` records in **codepoint**
+returns `RedactorSpan` records (`{"start", "end", "rule", "label"}`, the
+TypedDict re-exported as `tors.RedactorSpan`) in **codepoint**
 indices of the input, ordered by start; `resolve_overlaps=False` reports
 every rule's surviving candidates against the input with no stage
 splicing (the diagnostic view), while the default replays the staged
@@ -3412,7 +3413,8 @@ pipeline and maps each span back to input coordinates. Overlap resolution is
 per stage, so cross-stage spans can overlap in input coordinates, and a
 later-stage match contained in or extending across an earlier replacement maps
 through that replacement's full source span, never an empty range. `scrub_report`
-returns `{"text", "counts", "spans"}`, all three keys present every
+returns a `RedactorReport` (`{"text", "counts", "spans"}`; `tors.RedactorReport`),
+all three keys present every
 time: `text` is exactly `scrub`'s output, `counts` is the per-rule
 redaction count (absent rules omitted, only winners counted), and
 `spans` is the same list `find_spans` returns. `scrub_folded` is the
@@ -3736,9 +3738,8 @@ at most 4,096 total keys across `keys` and `exact_keys`
 (`MAX_KEY_MATCHER_KEYS`) and at most 65,536 UTF-8 bytes across `keys`,
 `exact_keys`, and `separators` (`MAX_KEY_MATCHER_BYTES`) — raising
 `ValueError` when either budget is exceeded. Every `ValueError` raised by
-`CompiledKeyMatcher` carries a `.kind` attribute (`"refused"`, from the
-`"refused"` / `"span_limit_exceeded"` / `"char_limit_exceeded"` taxonomy
-shared with `CompiledRedactor`).
+`CompiledKeyMatcher` carries a `.kind` attribute set to `"refused"` (the
+configuration/validation kind in the taxonomy shared with `CompiledRedactor`).
 
 `matching_key(key)` returns the matched entry **in its original
 registration spelling** (`"api_key"` comes back as `"api_key"`, not the
@@ -4397,11 +4398,12 @@ def repair_json_diagnostics(
     salvage: bool = False,
     locale: str | dict[str, str] | None = None,
     deadline_ms: float | None = None,
-) -> tuple[dict[str, Any] | list[Any] | str | int | float | bool | None, list[dict[str, Any]]]: ...
+) -> tuple[dict[str, Any] | list[Any] | str | int | float | bool | None, list[RepairAction]]: ...
 ```
 
 The `(value, diagnostics)` spelling: `tors.repair_json_loads`'s exact
-result paired with one record per repair action taken. Upstream narrates
+result paired with one `RepairAction` record (the `TypedDict` re-exported as
+`tors.RepairAction`) per repair action taken. Upstream narrates
 these actions to its `logging` facility; tors does not port that text log:
 this function is the replacement, the same narration as data. Each record
 carries `action` (from the closed vocabulary below), `path` (json_repair's
@@ -9415,7 +9417,7 @@ length.
 family.** Two spellings, never interchangeable:
 
 - **Unseeded (the default)**: fresh bytes from the operating system's CSPRNG
-  on every call — `getrandom`/`getentropy` through `rand`'s `OsRng`, drawn
+  on every call — `getrandom`/`getentropy` through `rand`'s `SysRng`, drawn
   per call. There is no process or thread RNG state anywhere in tors, so a
   `fork()` child cannot inherit and replay a parent's stream — fork-safe,
   matching stdlib `secrets`' own per-call semantics exactly. This is the
@@ -10294,12 +10296,13 @@ parses anything, refusing any container whose parts inflate past 512 MiB in
 total (declared sizes summed first, then the parts themselves re-inflated
 under a hard per-part bound so a lying header cannot bypass it) with
 `ValueError` naming the ceiling. Underneath that seam audit stand
-office_oxide's own 512 MiB per-part caps (declared and actual), inflate-ratio
-and embedded-OOXML recursion bounds, and an XML nesting cap of 256 on a
-16 MiB parse stack. Output size itself has no separate cap beyond those
-decompression bounds: a 399 KiB zip carrying a 400 MiB `word/document.xml`
-(under the 512 MiB total ceiling) converts at ~1.6 GiB peak RSS, emitting
-~400 MiB of markdown. anydoc caps decompression engine-side as well:
+office_oxide's own 512 MiB per-part caps (declared and actual), a 2 GiB
+package-wide decompressed-byte account, a 1,000× inflate-ratio cap past a
+64 MiB floor, embedded-OOXML recursion bounds, and an XML nesting cap of 100
+on a 16 MiB parse stack. Its per-document text budget (256 Mi-character
+ceiling, scaled down for small inputs) truncates with an explicit notice;
+tors adds no further general output-size cap. anydoc caps decompression
+engine-side as well:
 128 MiB per entry, 512 MiB total; a zip-bomb fixture lane in the suite pins
 both engines' caps firing.
 
@@ -10471,12 +10474,13 @@ def html_title(
 ```
 
 The document's own `<title>` text from a file or from bytes, parsed by
-`html5ever` (the WHATWG HTML5 tree-construction algorithm) as a zero-DOM
-sink — no tree survives the call, and the parser stops feeding at the
+`html5ever`'s streaming tokenizer driven by a zero-DOM token sink — no tree
+survives the call, and the parser stops feeding at the
 chunk boundary after the title closes. Apart from the input copy/decode,
 the bounded feed chunk (an 8 KiB slice, at most 5× grown by the
 `&`-escape that holds the title's character references for the one decode
-below), and one small sink arena entry per node the parser creates before that
+below), and one small context-stack frame per open `<template>`,
+foreign-content, or HTML-in-foreign element the scan passes before that
 early exit — for a document with no title, the whole document —
 temporary buffers are raw-title-sized, and `max_chars` bounds the returned
 string rather than those pre-truncation buffers. Exactly one of `path` (a
@@ -10498,13 +10502,12 @@ column: nested markup stripped, entities decoded, C0 controls and DEL
 become spaces (no NUL survives — a NUL arrives as U+FFFD and is kept),
 whitespace collapsed; `max_chars=` then
 truncates at that many code points (a positive `int`, validated before
-anything is read). Two known
-parser limitations: html5ever 0.40 implements no "in select" insertion
-mode, so a `<title>` token inside a `<select>` becomes the document's
-title where a browser drops it; and tree construction is quadratic in
-nesting depth (each start tag scans the open-element stack — the spec's
-own shape, browsers included), measured at ~4× per doubling of depth past
-~25k nested elements.
+anything is read). Scanning runs in strictly O(n) time regardless of nesting
+depth (no DOM tree is built, and no start tag scans an open-element stack).
+One known limitation: the streaming zero-DOM tokenizer sink
+(`TitleScanState`) tracks no "in select" insertion mode, so a `<title>`
+token inside a `<select>` becomes the document's title where a browser
+drops it.
 
 `max_bytes=` is the input budget, checked before the read (`path=`) or
 copy (`data=`) and before encoding detection. Like every input budget on this surface it bounds the
@@ -10714,7 +10717,7 @@ exactly as on the conversion pair, the `path=`'s size at open, the `data=`
 length on entry, never an over-budget byte read or copied; `None` (the default)
 reads the pdf lane under the finite 512 MiB backstop (a memory-safety floor,
 raised with an explicit `max_bytes=`); the 32 MiB default ceiling is the
-amplified lanes' (anydoc, office_oxide, HTML) during-the-read check, lanes
+amplified lanes' (anydoc, office_oxide, HTML, msg) during-the-read check, lanes
 these PDF-only calls never run.
 `password=` unlocks an encrypted PDF; without it the entry fails closed,
 `ValueError` at open, never empty output masquerading as "no content" (the empty

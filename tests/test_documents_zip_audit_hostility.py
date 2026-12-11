@@ -171,10 +171,12 @@ def _small_document() -> _Entry:
 
 @lru_cache(maxsize=1)
 def _bomb_entries() -> list[_Entry]:
-    """Two 300 MiB parts declaring 1,000 uncompressed bytes each (the
-    declared lie the audit's second stage exists for), built once and
-    shared by every bomb pin: 600 MiB total, each part far under
-    office_oxide's 512 MiB per-part cap."""
+    """Two 300 MiB parts declaring 1,000 uncompressed bytes each (600 MiB
+    total), built once and shared by every bomb pin. Entry size
+    declarations are attacker-controlled; office_oxide 0.1.17 enforces
+    per-part/ratio caps and a 2 GiB package-wide account, while tors's
+    second audit pass independently enforces a stricter 512 MiB total
+    ceiling before parsing."""
     out = []
     for name in (b"word/document.xml", b"word/header1.xml"):
         prefix, suffix = _WRAPS[name]

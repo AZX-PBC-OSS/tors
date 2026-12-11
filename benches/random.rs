@@ -21,7 +21,7 @@
 //! (docs/performance.md's random table records it).
 //!
 //! The uuid4 pair is the comparison the family's design turns on:
-//! `tors_osrng_per_call` is the full shipped path — a FRESH `OsRng` fill
+//! `tors_osrng_per_call` is the full shipped path — a FRESH `SysRng` fill
 //! per call (one getrandom syscall, no process or thread RNG state, hence
 //! fork-safe) plus the builder and the canonical formatting — against
 //! `uuid_crate_new_v4`, the uuid crate's own `Uuid::new_v4()` spelling.

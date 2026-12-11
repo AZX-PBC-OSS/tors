@@ -1820,13 +1820,13 @@ class TestZipBombRefusals:
     def test_the_oxide_lane_refuses_a_600_mib_declared_part_pre_decompression(
         self, tmp_path: Path
     ) -> None:
-        """office_oxide 0.1.10's per-part cap (512 MiB, declared and
+        """office_oxide 0.1.17's per-part cap (512 MiB, declared and
         actual): the refusal fires on the declared size in the zip
         directory, before a single byte is inflated: pinned as the typed
         refusal naming the part and the cap's own number, plus a
-        sub-second wall (measured 0.03s on this box; inflating 600 MiB
-        and parsing it would cost seconds and ~1.6 GiB, so the wall band
-        is the pre-decompression proof that cannot flake)."""
+        sub-second wall (measured 0.03s on this box; an inflated refusal
+        would cost the time and memory this guard exists to avoid, so the
+        wall band is the pre-decompression proof that cannot flake)."""
         path = tmp_path / "bomb_oxide.docx"
         _zip_bomb_docx(path, inflated_mib=600)
         assert path.stat().st_size < _MIB, "the fixture lost the bomb shape (stored > 1 MiB)"

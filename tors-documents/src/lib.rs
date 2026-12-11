@@ -119,7 +119,7 @@ pyo3::create_exception!(
 /// raised under the GIL ahead of the detach and the encrypted door
 /// check: a capability refusal, not the format-level UnsupportedBackend
 /// (PDF+anydoc is a usable conversion pair): anydoc's PDF surface is
-/// whole-document markdown only (~anydoc-0.2.4/src/formats/pdf.rs), and
+/// whole-document markdown only (~anydoc-0.2.5/src/formats/pdf.rs), and
 /// this call needs per-page classification, of which that engine's only
 /// per-page knowledge is the binary needs-OCR refusal. Whole-document
 /// conversion is the conversion pair's call: `to_markdown`/`to_text`
@@ -134,7 +134,7 @@ pyo3::create_exception!(
 /// default in either direction. `None` (the default) still runs no
 /// lane-specific policy on the pdf lane, the unchanged doctrine: the
 /// 32 MiB default ceiling is the core's post-read check on the
-/// amplified lanes (anydoc/office_oxide/html), lanes these PDF-only calls never run
+/// amplified lanes (anydoc/office_oxide/html/msg), lanes these PDF-only calls never run
 /// (pdf_oxide's own resource limits govern here); the pdf lane instead
 /// reads under [`MAX_INPUT_READ`], the finite 512 MiB backstop, a
 /// memory-safety floor rather than a lane policy.
@@ -415,7 +415,7 @@ impl PdfClassification {
 /// encrypted door check: a capability refusal, not the format-level
 /// UnsupportedBackend (PDF+anydoc is a usable conversion pair):
 /// anydoc's PDF surface is whole-document markdown only
-/// (~anydoc-0.2.4/src/formats/pdf.rs), and this call needs the per-page
+/// (~anydoc-0.2.5/src/formats/pdf.rs), and this call needs the per-page
 /// text probe, which is the OCR-routing signal and has no anydoc
 /// counterpart. Whole-document conversion is the conversion pair's
 /// call: `to_markdown`/`to_text` with `backend="anydoc"`
@@ -429,7 +429,7 @@ impl PdfClassification {
 /// default in either direction. `None` (the default) still runs no
 /// lane-specific policy on the pdf lane, the unchanged doctrine: the
 /// 32 MiB default ceiling is the core's post-read check on the
-/// amplified lanes (anydoc/office_oxide/html), lanes these PDF-only calls never run
+/// amplified lanes (anydoc/office_oxide/html/msg), lanes these PDF-only calls never run
 /// (pdf_oxide's own resource limits govern here); the pdf lane instead
 /// reads under [`MAX_INPUT_READ`], the finite 512 MiB backstop, a
 /// memory-safety floor rather than a lane policy.
@@ -503,7 +503,7 @@ pub fn pdf_extract(
 /// raised under the GIL ahead of the detach and the encrypted door
 /// check: a capability refusal, not the format-level UnsupportedBackend
 /// (PDF+anydoc is a usable conversion pair): anydoc's PDF surface is
-/// whole-document markdown only (~anydoc-0.2.4/src/formats/pdf.rs), and
+/// whole-document markdown only (~anydoc-0.2.5/src/formats/pdf.rs), and
 /// this call needs the page tree (a count its reader never returns on
 /// success). Whole-document conversion is the
 /// conversion pair's call: `to_markdown`/`to_text` with
@@ -518,7 +518,7 @@ pub fn pdf_extract(
 /// default in either direction. `None` (the default) still runs no
 /// lane-specific policy on the pdf lane, the unchanged doctrine: the
 /// 32 MiB default ceiling is the core's post-read check on the
-/// amplified lanes (anydoc/office_oxide/html), lanes these PDF-only calls never run
+/// amplified lanes (anydoc/office_oxide/html/msg), lanes these PDF-only calls never run
 /// (pdf_oxide's own resource limits govern here); the pdf lane instead
 /// reads under [`MAX_INPUT_READ`], the finite 512 MiB backstop, a
 /// memory-safety floor rather than a lane policy.
@@ -618,7 +618,7 @@ pub fn pdf_page_count(
 /// raised under the GIL ahead of the detach and the encrypted door
 /// check: a capability refusal, not the format-level UnsupportedBackend
 /// (PDF+anydoc is a usable conversion pair): anydoc's PDF surface is
-/// whole-document markdown only (~anydoc-0.2.4/src/formats/pdf.rs), and
+/// whole-document markdown only (~anydoc-0.2.5/src/formats/pdf.rs), and
 /// this call needs the /PageLabels numbering tree (labels its reader
 /// never renders). Whole-document conversion is the
 /// conversion pair's call: `to_markdown`/`to_text` with
@@ -633,7 +633,7 @@ pub fn pdf_page_count(
 /// default in either direction. `None` (the default) still runs no
 /// lane-specific policy on the pdf lane, the unchanged doctrine: the
 /// 32 MiB default ceiling is the core's post-read check on the
-/// amplified lanes (anydoc/office_oxide/html), lanes these PDF-only calls never run
+/// amplified lanes (anydoc/office_oxide/html/msg), lanes these PDF-only calls never run
 /// (pdf_oxide's own resource limits govern here); the pdf lane instead
 /// reads under the finite 512 MiB backstop, a
 /// memory-safety floor rather than a lane policy.
@@ -954,7 +954,7 @@ pub fn pdf_page_text(
 /// raised under the GIL ahead of the detach: a capability refusal, not
 /// the format-level UnsupportedBackend (PDF+anydoc is a usable
 /// conversion pair): anydoc's PDF surface is whole-document markdown
-/// only (~anydoc-0.2.4/src/formats/pdf.rs), and
+/// only (~anydoc-0.2.5/src/formats/pdf.rs), and
 /// this call needs the /Encrypt security state (an encryption report
 /// its reader never makes). Whole-document conversion is the
 /// conversion pair's call: `to_markdown`/`to_text` with
@@ -969,7 +969,7 @@ pub fn pdf_page_text(
 /// default in either direction. `None` (the default) still runs no
 /// lane-specific policy on the pdf lane, the unchanged doctrine: the
 /// 32 MiB default ceiling is the core's post-read check on the
-/// amplified lanes (anydoc/office_oxide/html), lanes these PDF-only calls never run
+/// amplified lanes (anydoc/office_oxide/html/msg), lanes these PDF-only calls never run
 /// (pdf_oxide's own resource limits govern here); the pdf lane instead
 /// reads under the finite 512 MiB backstop, a
 /// memory-safety floor rather than a lane policy.
@@ -1362,10 +1362,10 @@ fn name_decides_probe(format: Option<&str>) -> bool {
 /// 32 MiB default ceiling on the OFFICE leg (whose parse amplifies its
 /// container) and content-resolved MSG (whose OLE sniff must be bounded).
 /// The pdf row and other no-geometry rows carry no default ceiling here,
-/// reading under the finite 512 MiB backstop. Zero is
-/// refused as the nonsense it is — but CORE-side, sequenced (§6) after
-/// the capability and password-kind refusals, never pre-empting them the
-/// way the other surfaces' binding-side parse does.
+/// reading under the finite 512 MiB backstop. Zero is refused as invalid,
+/// but checked core-side — sequenced after the capability and
+/// password-kind refusals rather than pre-empting them at argument-parse
+/// time.
 ///
 /// With an explicit `format=` naming a no-geometry format
 /// (html/csv/rtf/epub/odt/ods/odp/msg), the answer is format-determined —
@@ -1377,10 +1377,10 @@ fn name_decides_probe(format: Option<&str>) -> bool {
 /// bytes that resolve to no format, an unknown `format=` name, a bad
 /// backend name, a password on a non-PDF, an over-budget input, a
 /// malformed/encrypted document, or an office container that will not
-/// parse — the pinned §6 order: the format resolves first (the
-/// capability refusal names it, so it cannot precede resolve), then the
+/// parse. Refusals run in a fixed order: the format resolves first (the
+/// capability refusal names it, so it cannot precede resolution), then the
 /// capability refusal (under the GIL, before the detach), then the
-/// password-kind refusal, then the max_bytes refusals (zero's included),
+/// password-kind refusal, then the `max_bytes` refusals (including zero),
 /// then the engine's own encrypted doors.
 ///
 /// GIL model: the argument marshalling under the GIL, plus — on
@@ -1390,9 +1390,6 @@ fn name_decides_probe(format: Option<&str>) -> bool {
 /// refusal needs a resolved format to keep); the whole
 /// read+resolve+geometry pass under one `py.detach`, then the entry-list
 /// marshalling (O(units): one small native object per `Some` entry).
-/// ⚠ A malformed PDF can crash the process (uncatchable native stack
-/// exhaustion in the pdf_oxide engine): sandbox untrusted PDFs
-/// (docs/documents.md, SECURITY.md).
 #[pyfunction(signature = (
     path = None,
     data = None,
@@ -1461,17 +1458,12 @@ pub fn page_geometry(
 /// One `page_geometry` entry: a unit's declared render box, in points —
 /// the native pyclass the probe returns per page/section/slide/worksheet.
 ///
-/// Deliberate deviation from the `PdfClassification` wrapper precedent:
-/// this class is exposed DIRECTLY (no Python wrapper view around it).
-/// The wrapper pattern exists to add typing the native layer lacks —
-/// `PdfClassification` re-types verdict strings as `PageKind` members —
-/// while a geometry entry carries nothing to re-type: the fields are
-/// floats, an int, and a tuple-or-None, exactly as returned. §12 item 2
-/// resolved for native + Rust-side `__eq__`: comparisons are structural
-/// (`==` on two entries compares the four fields; lists of them compare
+/// Exposed directly without a Python wrapper view: its fields are plain
+/// floats, an int, and a tuple-or-None, exactly as returned. Equality is
+/// implemented natively in Rust with structural comparison (`==` on two
+/// entries compares all four fields, and lists of entries compare
 /// elementwise), so `page_geometry(path) == page_geometry(path,
-/// backend="oxide")` is a plain list equality — the property the tests
-/// pin.
+/// backend="oxide")` works as a plain list equality.
 #[pyclass(module = "_tors_documents")]
 pub struct PageGeometry {
     inner: documents_impl::PageGeometry,
@@ -1721,9 +1713,9 @@ impl PageGeometry {
 /// inspected, so bulk callers needing healthy pages from a partially damaged
 /// PDF can retry per page with `pages=[i]`), an office
 /// container that will not parse, or a `pages=` selection that names no
-/// page or an out-of-range index — the pinned §6 order: the format
+/// page or an out-of-range index. Refusals run in a fixed order: the format
 /// resolves first, then the capability refusal (under the GIL, before the
-/// detach), then the password-kind refusal, then the max_bytes refusals,
+/// detach), then the password-kind refusal, then the `max_bytes` refusals,
 /// then the engine's own encrypted doors, then the `pages=` range errors
 /// against the real page count (the range check needs `page_count`, which
 /// needs the open — `pages=[999]` on a locked PDF answers the door error).
@@ -1755,12 +1747,9 @@ impl PageGeometry {
 /// normalization) under the GIL; on `backend="anydoc"` only, a bounded
 /// 64 KiB prefix read that resolves the format so the capability refusal
 /// can fire before the detach; the whole read+resolve+layout pass under
-/// one `py.detach`; then the O(pages × boxes) nested pyobject
-/// construction (the residue class §12 item 2 names: every span, line,
-/// word, and image the consumer reads materializes its native object
-/// post-detach, on access). ⚠ A malformed PDF can crash the process
-/// (uncatchable native stack exhaustion in the pdf_oxide engine):
-/// sandbox untrusted PDFs (docs/documents.md, SECURITY.md).
+/// one `py.detach`; then the O(pages × boxes) post-detach native-object
+/// materialization (every span, line, word, and image the consumer reads
+/// materializes its native Python object after the detach, on access).
 #[pyfunction(signature = (
     path = None,
     data = None,
@@ -2285,9 +2274,7 @@ impl PageLayout {
 /// the capability refusal (on `backend="anydoc"`) under the GIL before
 /// the detach, the whole read+resolve+tables pass under one `py.detach`,
 /// then the O(pages) entry construction (the nested tables are the
-/// getters', on access, post-detach). ⚠ A malformed PDF can crash the
-/// process (uncatchable native stack exhaustion in the pdf_oxide engine):
-/// sandbox untrusted PDFs (docs/documents.md, SECURITY.md).
+/// getters', on access, post-detach).
 #[pyfunction(signature = (
     path = None,
     data = None,
@@ -2777,10 +2764,7 @@ impl PageTables {
 /// the capability refusal (on `backend="anydoc"`) under the GIL before
 /// the detach, the whole read+resolve+images pass under one
 /// `py.detach`, then the O(pages) entry construction (the nested images
-/// are the getters', on access, post-detach). ⚠ A malformed PDF can
-/// crash the process (uncatchable native stack exhaustion in the
-/// pdf_oxide engine): sandbox untrusted PDFs (docs/documents.md,
-/// SECURITY.md).
+/// are the getters', on access, post-detach).
 #[pyfunction(signature = (
     path = None,
     data = None,
@@ -2976,10 +2960,7 @@ fn parse_max_image_bytes(max_image_bytes: Option<&Bound<'_, PyAny>>) -> PyResult
 /// order match `page_layout`.
 ///
 /// GIL model: page_tables' shape (the O(pages × chars) nested
-/// construction is the getters', on access, post-detach). ⚠ A malformed
-/// PDF can crash the process (uncatchable native stack exhaustion in the
-/// pdf_oxide engine): sandbox untrusted PDFs (docs/documents.md,
-/// SECURITY.md).
+/// construction is the getters', on access, post-detach).
 #[pyfunction(signature = (
     path = None,
     data = None,
@@ -6082,7 +6063,7 @@ impl MsgAttachment {
 /// detach and the encrypted door check: a capability refusal, not the
 /// format-level UnsupportedBackend (PDF+anydoc is a usable conversion
 /// pair): anydoc's PDF surface is whole-document markdown only
-/// (~anydoc-0.2.4/src/formats/pdf.rs), and it has no annotation surface
+/// (~anydoc-0.2.5/src/formats/pdf.rs), and it has no annotation surface
 /// at all to walk. Whole-document conversion is the conversion pair's
 /// call: `to_markdown`/`to_text` with `backend="anydoc"`
 /// (`NeedsOcrError` is that lane's scanned-page signal).
@@ -6095,7 +6076,7 @@ impl MsgAttachment {
 /// default in either direction. `None` (the default) still runs no
 /// lane-specific policy on the pdf lane, the unchanged doctrine: the
 /// 32 MiB default ceiling is the core's post-read check on the
-/// amplified lanes (anydoc/office_oxide/html), lanes these PDF-only calls never run
+/// amplified lanes (anydoc/office_oxide/html/msg), lanes these PDF-only calls never run
 /// (pdf_oxide's own resource limits govern here); the pdf lane instead
 /// reads under [`MAX_INPUT_READ`], the finite 512 MiB backstop, a
 /// memory-safety floor rather than a lane policy.
@@ -6192,11 +6173,15 @@ pub fn pdf_link_uris(
 /// 24 MiB many-short-cells csv peaked at 3.4 GiB, stable across sizes,
 /// so the 32 MiB default ceiling budgets ~4.6 GiB worst case: size
 /// workers for that or pass a lower `max_bytes`), office_oxide
-/// 0.1.10 (per-part decompression caps of 512 MiB per part, declared
-/// and actual, XML depth 256 on a 16 MiB parse stack) but still has no
-/// total-across-parts cap and no output cap (a 399 KiB zip carrying a
-/// 400 MiB part converts at ~1.6 GiB peak; a 600 MiB part is refused
-/// pre-decompression), HTML (~23x input: the converter holds the
+/// 0.1.17 (per-part decompression caps of 512 MiB, declared and actual; a
+/// 1,000× inflate-ratio cap past a 64 MiB floor; a 2 GiB package-wide
+/// decompressed-byte account; a per-document text budget (256 Mi-character
+/// ceiling, scaled down for small inputs) that truncates with an explicit
+/// notice; XML nesting depth 100 on its own 16 MB
+/// parse stack) with the tors-documents seam's stricter 512 MiB
+/// total-across-parts audit in front of it (declared sizes summed, then
+/// the parts re-inflated under a hard per-part bound, so a lying header
+/// cannot get past it), HTML (~23x input: the converter holds the
 /// whole input and output at once; a 48 MiB doctype HTML peaked at
 /// 1118 MiB, measured), and msg (the whole container plus bounded MAPI
 /// streams, with a 16 MiB decompressed-RTF cap). The pdf lane runs no lane-specific 32 MiB
@@ -6512,7 +6497,8 @@ fn convert(
 /// holds) is scanned as given. Apart from the input copy/decode, the
 /// bounded feed chunk (an 8 KiB slice, at most 5× grown by the `&`-escape
 /// for the decode policy above), and the context stack tracking open
-/// `<template>` and foreign-content frames before the early exit, temporary
+/// `<template>`, foreign-content, and HTML-in-foreign frames before the
+/// early exit, temporary
 /// buffers are raw-title-sized; `max_chars` bounds the returned string, not
 /// those pre-truncation buffers.
 ///

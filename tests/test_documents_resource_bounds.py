@@ -277,8 +277,9 @@ def _zip_bomb_docx(path: Path, parts: list[tuple[str, int]], declare: int | None
     """A valid docx container whose XML parts each inflate to their listed
     MiB (streamed in 1 MiB chunks: the test never holds an inflated part).
     ``declare=None`` writes honest zip sizes; an int makes every bomb part
-    DECLARE that many uncompressed bytes while actually inflating fully
-    (office_oxide 0.1.10 never checks declared against actual; measured)."""
+    DECLARE that many uncompressed bytes while actually inflating fully.
+    Declared sizes are attacker-controlled, so the seam must measure actual
+    inflated bytes rather than trusting the header."""
     if declare is None:
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
             for name, meta in _BOMB_META:
@@ -432,12 +433,12 @@ def _assert_refused_or_bounded(done: subprocess.CompletedProcess[str], detail: s
 class TestOxideLaneBoundsTotalDecompression:
     """Bounded total decompression and typed refusal on the oxide lane: a
     sub-MiB OOXML archive must not expand into gigabytes of resident memory.
-    office_oxide 0.1.10 caps each part at 512 MiB but not the total across
-    parts, and the 32 MiB input ceiling checks only compressed bytes, so the
-    oxide seam audits total decompressed bytes across all parts against the
-    512 MiB ceiling (pre-inflation on declared sizes and streamed during
-    inflation when declared sizes lie). Each case must either raise a
-    catchable ValueError naming the ceiling/max_bytes or finish under the
+    office_oxide 0.1.17's own package-wide cap is 2 GiB, and the 32 MiB
+    input ceiling checks only compressed bytes, so the oxide seam applies a
+    stricter 512 MiB ceiling across all parts (pre-inflation on declared
+    sizes and streamed during inflation when declared sizes lie). Each case
+    must either raise a catchable ValueError naming the ceiling/max_bytes or
+    finish under the
     400 MiB RSS cap, never dying by signal (SIGABRT/SIGKILL). The anydoc
     control refuses the same bomb pre-decompression via its 128 MiB per-entry
     cap."""
@@ -456,9 +457,8 @@ class TestOxideLaneBoundsTotalDecompression:
 
     def test_declared_size_lies_are_not_trusted(self, tmp_path: Path) -> None:
         """The same bomb with every part DECLARING 1,000 uncompressed bytes
-        while inflating to 300 MiB: office_oxide 0.1.10 never validates
-        declared against actual (measured: it converts identically at
-        ~2.1 GiB), so a fix that sums declared sizes alone is defeated.
+        while inflating to 300 MiB: declared sizes do not bound actual
+        inflation, so a fix that sums declared sizes alone is defeated.
         The contract is the same refusal-or-bound, enforced on the bytes
         that actually inflate."""
         path = tmp_path / "bomb_2x300l.docx"
