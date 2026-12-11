@@ -53,7 +53,7 @@ fmt, markdown = tors.documents.to_markdown("report.docx")
 
 cls = tors.documents.pdf_classify("incoming.pdf")
 if cls.image_only:
-    route_to_ocr("incoming.pdf")  # every page is a scan: nothing local can read it
+    route_to_ocr("incoming.pdf")  # every page is scanned (no local text under default policy; re-OCR sidecars if treat_invisible_text_as_scanned=True)
 elif cls.pages_needing_ocr:  # 0-based indices of scanned / image_text / mixed pages
     ocr_pages("incoming.pdf", cls.pages_needing_ocr)
 

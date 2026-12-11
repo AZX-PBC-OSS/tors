@@ -227,10 +227,12 @@ class PageClassification:
     @property
     def run_together_ratio(self) -> float | None:
         """Ratio ``[0.0, 1.0]`` of the page's alphabetic scalars that sit in
-        plain words of 20 scalars or more: the run-together (missing-word-space)
-        signature. Character-weighted, so one 39-scalar compound among short
-        words reads far higher than its one-of-many-tokens share. ``None``
-        under the same conditions as ``mean_word_length``."""
+        plain words of 20 scalars or more: a length heuristic for run-together
+        (missing-word-space) text. Character-weighted, so one long token among
+        short words reads far higher than its token share; legitimate long
+        compound words in compounding languages (such as German, Dutch, or
+        Finnish) can also trigger this heuristic. ``None`` under the same
+        conditions as ``mean_word_length``."""
     @property
     def columns(self) -> ColumnLayout | None:
         """The page's structural column evidence; ``None`` when the detector
@@ -262,8 +264,12 @@ class PdfClassification:
         ``pdf_extract`` still returns that sidecar text)."""
     @property
     def image_only(self) -> bool:
-        """Every page is ``PageKind.SCANNED``: nothing local can read this
-        document; route it to an OCR stage."""
+        """Every page is ``PageKind.SCANNED`` and there is at least one page
+        (under the default policy, nothing local can read this document and it
+        should be routed to an OCR stage; with
+        ``treat_invisible_text_as_scanned=True``, an all-sidecar document
+        reclassified as ``PageKind.SCANNED`` yields ``True`` even though
+        ``pdf_extract`` still returns that sidecar text)."""
     @property
     def pages(self) -> list[PageClassification]:
         """Per-page classification verdicts and supporting inspection signals

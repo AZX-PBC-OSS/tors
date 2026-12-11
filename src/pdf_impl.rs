@@ -63,7 +63,7 @@
 //! [`extract_with_options`]): [`PdfTextLayout::Raw`] is that same engine
 //! assembly, and [`PdfTextLayout::Visual`] renders the page's guarded visual
 //! reading order from the shared visual-row assembler in
-//! [`pdf_page_analysis_impl`], falling back to `Raw` on a page whose column
+//! [`crate::pdf_page_analysis_impl`], falling back to `Raw` on a page whose column
 //! layout cannot be determined.
 //!
 //! # The unbounded-recursion crash class: three in-repo layers plus upstream
@@ -475,10 +475,12 @@ pub struct PageClassification {
     /// [`Self::fragmented_word_ratio`].
     pub mean_word_length: Option<f32>,
     /// Ratio `[0.0, 1.0]` of the page's alphabetic scalars that sit in plain
-    /// words of 20 scalars or more: the run-together (missing-word-space)
-    /// signature. Character-weighted, so one 39-scalar compound among short
-    /// words reads far higher than its one-of-many-tokens share. `None` under
-    /// the same conditions as [`Self::mean_word_length`].
+    /// words of 20 scalars or more: a length heuristic for run-together
+    /// (missing-word-space) text. Character-weighted, so one long token among
+    /// short words reads far higher than its token share; legitimate long
+    /// compound words in compounding languages (such as German, Dutch, or
+    /// Finnish) can also trigger this heuristic. `None` under the same
+    /// conditions as [`Self::mean_word_length`].
     pub run_together_ratio: Option<f32>,
     /// The page's structural column evidence: its text flows and the geometry
     /// that says so. `None` on any page whose column structure the detector
@@ -13577,8 +13579,9 @@ mod tests {
 
     #[test]
     fn classify_keeps_kind_and_garbled_ratio_for_run_together_text() {
-        // Two German compounds among short words: run-together evidence, with
-        // the engine's own garbled verdict and page kind untouched.
+        // Two long tokens crossing the 20-scalar threshold among short words:
+        // exercises `run_together_ratio` while keeping the engine's own
+        // garbled verdict and page kind untouched.
         let body = "Rechtsschutzversicherungsgesellschaften \
                     Donaudampfschifffahrtsgesellschaft the and for with from this";
         let classification = classify(pages_pdf(&[SamplePage::Text(body)]), None).unwrap();

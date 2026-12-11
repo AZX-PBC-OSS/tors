@@ -329,8 +329,10 @@ crc32fast = { version = "1.5", optional = true }
 # already resolved at 0.1.5 in Cargo.lock and tors-documents/Cargo.lock
 # via stringprep, so this direct edge adds zero new packages to either
 # lockfile. `default-features = false`, `features = ["general-category"]`
-# keeps the unused `emoji` tables out, and gating behind `documents` keeps
-# lean/WASM builds free of it.
+# declares only the feature tors uses (Cargo feature unification with
+# `stringprep` still enables `unicode-properties`'s default `emoji` feature in
+# the `documents` graph), and gating behind `documents` keeps lean/WASM builds
+# free of it.
 unicode-properties = { version = "0.1.5", default-features = false, features = ["general-category"], optional = true }
 
 [features]

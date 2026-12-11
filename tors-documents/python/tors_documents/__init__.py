@@ -1086,12 +1086,21 @@ class PdfClassification:
 
     @property
     def has_text(self) -> bool:
-        """At least one page carries a text layer."""
+        """At least one page carries a usable text layer (under the default
+        policy, extraction will yield something; with
+        ``treat_invisible_text_as_scanned=True``, an invisible OCR sidecar
+        reclassified as ``PageKind.SCANNED`` yields ``False`` even though
+        ``pdf_extract`` still returns that sidecar text)."""
         return self._inner.has_text
 
     @property
     def image_only(self) -> bool:
-        """Every page is ``PageKind.SCANNED``: route the document to an OCR stage."""
+        """Every page is ``PageKind.SCANNED`` and there is at least one page
+        (under the default policy, nothing local can read this document and it
+        should be routed to an OCR stage; with
+        ``treat_invisible_text_as_scanned=True``, an all-sidecar document
+        reclassified as ``PageKind.SCANNED`` yields ``True`` even though
+        ``pdf_extract`` still returns that sidecar text)."""
         return self._inner.image_only
 
     @property

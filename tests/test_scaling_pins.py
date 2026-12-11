@@ -1617,6 +1617,10 @@ class TestDocumentsPdfAnalysisScaling:
         large_pdf = build(1_000)
         (sample,) = documents.page_layout(data=small_pdf)
         assert sample.columns is not None and sample.columns.column_count == 2
+        (large_sample,) = documents.page_layout(data=large_pdf)
+        assert large_sample.columns is not None and large_sample.columns.column_count == 2
+        assert large_sample.visual_order is not None
+        assert len(large_sample.visual_order) == len(large_sample.spans)
 
         _assert_linear_pair(
             lambda: documents.page_layout(data=small_pdf),

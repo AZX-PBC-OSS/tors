@@ -910,6 +910,22 @@ class TestPdfTextLayout:
         visual = pdf_page_text(data=data, layout="visual")[0]
         assert visual == raw
 
+    def test_sub_merge_cap_gutter_declines_to_raw_without_claiming_one_column(self) -> None:
+        """A two-column gutter below the intra-row merge cap (right_x=209,
+        ~5.6 pt gap at 10 pt type) declines cleanly (`columns is None`,
+        `visual_order is None`, on both `page_layout` and `pdf_classify`) and
+        falls back to raw byte for byte rather than publishing a false
+        single-column verdict that interleaves both columns."""
+        data = generate_pdf_layout_columns(right_x=209)
+        (page,) = page_layout(data=data)
+        assert page.columns is None
+        assert page.visual_order is None
+        assert pdf_classify(data=data).pages[0].columns is None
+
+        raw = pdf_page_text(data=data, layout="raw")[0]
+        visual = pdf_page_text(data=data, layout="visual")[0]
+        assert visual == raw
+
     @pytest.mark.parametrize(
         "pdf",
         [

@@ -397,20 +397,26 @@ fn detect_page(frame: &PdfPageFrame, spans: &[SpanInput<'_>]) -> Option<PageDete
     }
     attach_separators(&mut rows, &placed, row_tolerance, &mut in_a_line);
     let leftovers = leftover_indices(&in_a_line);
-    // No narrow segment at all means no corridor to examine: every row is a
-    // crossing band, so the page is one verified text flow.
+    // Sweep merged narrow segments first; if none reveals a corridor, also
+    // check unmerged raw spans so a two-column gutter below the intra-row merge
+    // cap declines to raw instead of publishing a false single column.
     let scan = match narrow_extent(&rows) {
         Some(sweep) => corridor_candidates(&rows, sweep, visible, content_width),
         None => CorridorScan::None,
     };
     match scan {
-        CorridorScan::None => Some(single_column(
-            &rows,
-            &placed,
-            modal_font_size,
-            rows.len(),
-            leftovers,
-        )),
+        CorridorScan::None => {
+            if has_fused_column_corridor(&rows, &placed, visible, content_width, banner_width) {
+                return None;
+            }
+            Some(single_column(
+                &rows,
+                &placed,
+                modal_font_size,
+                rows.len(),
+                leftovers,
+            ))
+        }
         CorridorScan::One(gutter) => candidate_analysis(
             &rows,
             &placed,
@@ -576,6 +582,14 @@ impl Side {
         match self {
             Side::Left => segment.x1 <= centre,
             Side::Right => segment.x0 >= centre,
+        }
+    }
+
+    /// Whether a raw placed `span` sits wholly on this side of `centre`.
+    fn owns_span(self, span: &PlacedSpan, centre: f32) -> bool {
+        match self {
+            Side::Left => span.x1 <= centre,
+            Side::Right => span.x0 >= centre,
         }
     }
 }
@@ -830,26 +844,16 @@ enum CorridorScan {
     Ambiguous,
 }
 
-/// The maximal uncovered x-gaps across the page's narrow segments inside the
-/// central corridor band.
+/// Uncovered x-gaps across `covered` intervals inside `[sweep.0, sweep.1]`
+/// whose centres lie in the central corridor band.
 ///
-/// One sort of the segment intervals plus one linear merge: `O(S log S)`.
-/// Distinguishes genuine zero-corridor pages from sub-floor narrow corridors
-/// and multi-corridor grids so a narrow two-column gutter never masquerades as
-/// a verified single column.
-fn corridor_candidates(
-    rows: &[Row],
+/// One sort plus one linear sweep: `O(S log S)`.
+fn central_band_corridors(
+    mut covered: Vec<(f32, f32)>,
     sweep: (f32, f32),
     visible: (f32, f32, f32, f32),
     content_width: f32,
-) -> CorridorScan {
-    let mut covered: Vec<(f32, f32)> = rows
-        .iter()
-        .flat_map(|row| row.segments.iter())
-        .filter(|segment| !segment.is_banner)
-        .map(|segment| (segment.x0.max(sweep.0), segment.x1.min(sweep.1)))
-        .filter(|(x0, x1)| x1 > x0)
-        .collect();
+) -> Vec<(f32, f32)> {
     covered.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
     let mut corridors = Vec::new();
@@ -875,6 +879,30 @@ fn corridor_candidates(
         let centre = (x0 + x1) * 0.5;
         x1 > x0 && centre >= band_lo && centre <= band_hi
     });
+    corridors
+}
+
+/// The maximal uncovered x-gaps across the page's narrow segments inside the
+/// central corridor band.
+///
+/// One sort of the segment intervals plus one linear merge: `O(S log S)`.
+/// Distinguishes genuine zero-corridor pages from sub-floor narrow corridors
+/// and multi-corridor grids so a narrow two-column gutter never masquerades as
+/// a verified single column.
+fn corridor_candidates(
+    rows: &[Row],
+    sweep: (f32, f32),
+    visible: (f32, f32, f32, f32),
+    content_width: f32,
+) -> CorridorScan {
+    let covered: Vec<(f32, f32)> = rows
+        .iter()
+        .flat_map(|row| row.segments.iter())
+        .filter(|segment| !segment.is_banner)
+        .map(|segment| (segment.x0.max(sweep.0), segment.x1.min(sweep.1)))
+        .filter(|(x0, x1)| x1 > x0)
+        .collect();
+    let corridors = central_band_corridors(covered, sweep, visible, content_width);
     match corridors.as_slice() {
         [] => CorridorScan::None,
         &[gap] => {
@@ -886,6 +914,185 @@ fn corridor_candidates(
         }
         _ => CorridorScan::Ambiguous,
     }
+}
+
+/// Whether raw unmerged body spans expose a central-band vertical corridor
+/// separating two column-sized text bodies that intra-row merging bridged.
+///
+/// When non-crossing rows exist, crossing (banner) rows are skipped just as in
+/// [`corridor_candidates`]. When every merged segment exceeded `banner_width`
+/// (for example, two wide columns fused across a sub-merge-cap gutter), raw
+/// spans narrower than `banner_width` are swept directly. Requiring both sides
+/// to clear [`SideEvidence::clears_side_floor`] preserves single-column pages
+/// with aligned short split words, kerned runs, or narrow rails.
+fn has_fused_column_corridor(
+    rows: &[Row],
+    placed: &[PlacedSpan],
+    visible: (f32, f32, f32, f32),
+    content_width: f32,
+    banner_width: f32,
+) -> bool {
+    let skip_crossing = rows.iter().any(|row| !row.is_crossing());
+    let mut extent: Option<(f32, f32)> = None;
+    let mut covered: Vec<(f32, f32)> = Vec::new();
+    let mut alpha_by_x: Vec<(f32, usize)> = Vec::new();
+    let mut total_alpha = 0usize;
+
+    for row in rows {
+        if skip_crossing && row.is_crossing() {
+            continue;
+        }
+        for segment in &row.segments {
+            for &member in &segment.members {
+                let span = &placed[member];
+                if span.is_separator() {
+                    continue;
+                }
+                if !skip_crossing && span.x1 - span.x0 > banner_width {
+                    continue;
+                }
+                if span.x1 <= span.x0 {
+                    continue;
+                }
+                extent = Some(match extent {
+                    Some((x0, x1)) => (x0.min(span.x0), x1.max(span.x1)),
+                    None => (span.x0, span.x1),
+                });
+                covered.push((span.x0, span.x1));
+                if span.alpha_chars > 0 {
+                    alpha_by_x.push(((span.x0 + span.x1) * 0.5, span.alpha_chars));
+                    total_alpha += span.alpha_chars;
+                }
+            }
+        }
+    }
+
+    let Some(sweep) = extent else {
+        return false;
+    };
+    let corridors = central_band_corridors(covered, sweep, visible, content_width);
+    let Some(widest) = corridors
+        .iter()
+        .copied()
+        .max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)))
+    else {
+        return false;
+    };
+
+    // Evaluate at most two corridors (widest and alpha-midpoint) so even a
+    // multi-corridor grid stays O(S log S).
+    let balanced = if corridors.len() > 1 && total_alpha > 0 {
+        alpha_by_x.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let half = total_alpha / 2;
+        let mut seen = 0usize;
+        let mut midpoint_x = (sweep.0 + sweep.1) * 0.5;
+        for (x, alpha) in alpha_by_x {
+            seen += alpha;
+            if seen >= half {
+                midpoint_x = x;
+                break;
+            }
+        }
+        corridors
+            .iter()
+            .copied()
+            .min_by(|a, b| {
+                let da = ((a.0 + a.1) * 0.5 - midpoint_x).abs();
+                let db = ((b.0 + b.1) * 0.5 - midpoint_x).abs();
+                da.total_cmp(&db)
+            })
+            .filter(|&gap| gap != widest)
+    } else {
+        None
+    };
+
+    for gap in [Some(widest), balanced].into_iter().flatten() {
+        let centre = (gap.0 + gap.1) * 0.5;
+        let left = raw_side_evidence(
+            rows,
+            placed,
+            skip_crossing,
+            banner_width,
+            centre,
+            Side::Left,
+        );
+        let right = raw_side_evidence(
+            rows,
+            placed,
+            skip_crossing,
+            banner_width,
+            centre,
+            Side::Right,
+        );
+        if left.clears_side_floor() && right.clears_side_floor() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Collect one side's row statistics over raw unmerged spans on the same rows
+/// swept by [`has_fused_column_corridor`].
+fn raw_side_evidence(
+    rows: &[Row],
+    placed: &[PlacedSpan],
+    skip_crossing: bool,
+    banner_width: f32,
+    centre: f32,
+    side: Side,
+) -> SideEvidence {
+    let mut evidence = SideEvidence::default();
+    for row in rows {
+        if skip_crossing && row.is_crossing() {
+            continue;
+        }
+        let mut alpha_chars = 0;
+        let mut chars = 0;
+        let mut words = 0;
+        let mut x0 = f32::INFINITY;
+        let mut x1 = f32::NEG_INFINITY;
+        let mut bottom = f32::INFINITY;
+        let mut top = f32::NEG_INFINITY;
+        let mut marker_only = true;
+        let mut any = false;
+        for segment in &row.segments {
+            for &member in &segment.members {
+                let span = &placed[member];
+                if span.is_separator() {
+                    continue;
+                }
+                if !skip_crossing && span.x1 - span.x0 > banner_width {
+                    continue;
+                }
+                if !side.owns_span(span, centre) {
+                    continue;
+                }
+                any = true;
+                alpha_chars += span.alpha_chars;
+                chars += span.chars;
+                words += span.words;
+                x0 = x0.min(span.x0);
+                x1 = x1.max(span.x1);
+                bottom = bottom.min(span.baseline);
+                top = top.max(span.top);
+                marker_only &= span.is_marker;
+            }
+        }
+        if !any {
+            continue;
+        }
+        evidence.rows.push(SideRow {
+            baseline: row.baseline,
+            alpha_chars,
+            chars,
+            words,
+            width: x1 - x0,
+            bottom,
+            top,
+            marker_only,
+        });
+    }
+    evidence
 }
 
 /// The one-candidate case: accept the two-column verdict when its evidence
@@ -1665,8 +1872,9 @@ const MIN_ELIGIBLE_ALPHA_CHARS: usize = 24;
 /// before its word shape is judged at all.
 const SUPPORTED_SCRIPT_MIN_SHARE: f32 = 0.90;
 
-/// Alphabetic scalars at which a word is longer than any real single word in
-/// the supported scripts: a run-together pair of words.
+/// Alphabetic-scalar length heuristic for flagging likely run-together
+/// (missing-word-space) tokens. Valid long compound words in compounding
+/// languages (such as German, Dutch, or Finnish) can also cross this threshold.
 const RUN_TOGETHER_MIN_ALPHA_CHARS: usize = 20;
 
 /// Minimum image coverage for the Reocr sidecar policy.
@@ -2623,6 +2831,66 @@ mod tests {
     }
 
     #[test]
+    fn a_sub_merge_cap_gutter_declines_without_false_single_column_declines() {
+        // Two 150 pt columns separated by 5.6 pt (below the 6.5 pt merge cap at
+        // 10 pt type) under a crossing banner: intra-row merging bridges the
+        // gutter, and the unmerged raw-span check must decline rather than
+        // publishing a false single-column verdict.
+        let mut fused_with_banner = vec![
+            run("annual review of the quarterly", 50.0, 720.0, 131.0),
+            run(
+                "engineering program across both columns and the appendix",
+                187.0,
+                720.0,
+                266.0,
+            ),
+        ];
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            fused_with_banner.push(run(BODY_LINE, 50.0, y, 153.4));
+            fused_with_banner.push(run(BODY_LINE, 209.0, y, 153.4));
+        }
+        assert_eq!(analyze_page_spans(&LETTER, &fused_with_banner), None);
+        assert_eq!(render_visual_page_text(&LETTER, &fused_with_banner), None);
+
+        // Two 200 pt columns separated by 5.0 pt: the fused row is 405 pt wide
+        // (above the 367.2 pt banner threshold), so every merged segment is
+        // flagged as a banner; the raw-span fallback still catches the corridor.
+        let mut wide_fused = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            wide_fused.push(run(BODY_LINE, 50.0, y, 200.0));
+            wide_fused.push(run(BODY_LINE, 255.0, y, 200.0));
+        }
+        assert_eq!(analyze_page_spans(&LETTER, &wide_fused), None);
+
+        // A genuine single-column page with an aligned word-space gap between
+        // short runs (neither side clears the column body floor) stays one column.
+        let mut short_split = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            short_split.push(sized_run("engineering", 72.0, y, 64.7, 12.0));
+            short_split.push(sized_run("super word", 141.0, y, 43.7, 12.0));
+        }
+        let split_analysis =
+            analyze_page_spans(&LETTER, &short_split).expect("short split words stay one column");
+        assert_eq!(split_analysis.columns.column_count, 1);
+        assert_eq!(split_analysis.columns.left_line_count, 6);
+
+        // A narrow rail fused 5.0 pt beside prose stays a single column.
+        let mut fused_rail = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            fused_rail.push(run(BODY_LINE, 50.0, y, 200.0));
+            fused_rail.push(run("12", 255.0, y, 25.0));
+        }
+        let rail_analysis =
+            analyze_page_spans(&LETTER, &fused_rail).expect("narrow fused rail stays one column");
+        assert_eq!(rail_analysis.columns.column_count, 1);
+        assert_eq!(rail_analysis.columns.left_line_count, 6);
+    }
+
+    #[test]
     fn banner_bearing_single_column_reports_identical_line_count_on_empty_and_guard_paths() {
         // Multi-span banner (2 runs 5 pt apart -> 1 crossing row) + 6 body rows
         // clears the 8-span floor on both paths and reports 7 rows on both.
@@ -2668,11 +2936,8 @@ mod tests {
             few_rows.push(run(BODY_LINE, 320.0, 700.0 - 12.0 * row as f32, 200.0));
         }
 
-        // 2. MIN_SIDE_ALPHA_CHARS (< 80 alpha chars on each side, 3 rows of 26 = 78 < 80;
-        //    add 3 short crossing rows? No, 6 total rows needed for MIN_VISUAL_ROWS:
-        //    use 3 rows on left (78 alpha) staggered slightly or 3 banners with crossing_ratio?
-        //    Better: left has 6 rows (156 alpha) and right has 3 rows of 26 alpha = 78 < 80,
-        //    aligned at top/mid/bottom so overlap = 1.0, balance = 0.50 >= 0.25, median = 26 >= 20,
+        // 2. MIN_SIDE_ALPHA_CHARS (left has 6 rows = 156 alpha, right has 3 rows of 26 = 78 < 80,
+        //    aligned at top/mid/bottom so overlap = 1.0, line balance = 0.50 >= 0.25, median = 26 >= 20,
         //    width = 200 >= 60, and right alpha share = 78/234 = 0.33 so rail guard declines).
         let mut low_side_alpha = Vec::new();
         for row in 0..6 {

@@ -11377,8 +11377,11 @@ page is `text`/`image_text`/`mixed` (under the default policy, extraction will
 yield something; with `treat_invisible_text_as_scanned=True`, an invisible OCR
 sidecar reclassified as `scanned` yields `has_text=False` even though
 `pdf_extract` still returns that sidecar text); `image_only` is
-true when every page is `scanned` and there is at least one page (route the whole
-document to an OCR stage).
+true when every page is `scanned` and there is at least one page (under the
+default policy, nothing local can read the document and it should be routed to
+an OCR stage; with `treat_invisible_text_as_scanned=True`, an all-sidecar
+document reclassified as `scanned` also yields `image_only=True` even though
+`pdf_extract` still returns that sidecar text).
 
 The indices here are 0-based, like every page number this surface names; see the
 convention note in the [`tors.documents`](#torsdocuments) section above.
@@ -11931,10 +11934,12 @@ Attributes:
   NFC and NFD measure alike). `None` below 24 alphabetic scalars, and under the
   same supported-script share as `fragmented_word_ratio`.
 - `run_together_ratio: float | None` — ratio `[0.0, 1.0]` of the page's alphabetic
-  scalars that sit in plain words of 20 scalars or more: the run-together
-  (missing-word-space) signature. Character-weighted, so one 39-scalar compound
-  among short words reads far higher than its one-of-many-tokens share. `None`
-  under the same conditions as `mean_word_length`.
+  scalars that sit in plain words of 20 scalars or more: a length heuristic for
+  run-together (missing-word-space) text. Character-weighted, so one long token
+  among short words reads far higher than its token share; legitimate long
+  compound words in compounding languages (such as German, Dutch, or Finnish)
+  can also trigger this heuristic. `None` under the same conditions as
+  `mean_word_length`.
 - `columns: ColumnLayout | None` — the page's structural column evidence (below),
   `None` when the detector cannot determine it. Additive evidence only: an
   unknown column structure is never a classification failure, and the same verdict

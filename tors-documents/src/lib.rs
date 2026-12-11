@@ -116,8 +116,12 @@ pyo3::create_exception!(
 ///   page whose only text is an invisible OCR sidecar over a scan is
 ///   reclassified as `"scanned"` so `has_text` can be `False` even though
 ///   extraction would still return that sidecar text.
-/// - `.image_only`: every page is `"scanned"`; nothing local can read
-///   this document, route it to an OCR stage.
+/// - `.image_only`: every page is `"scanned"` and there is at least one
+///   page; under the default policy nothing local can read this document and
+///   it should be routed to an OCR stage, whereas with
+///   `treat_invisible_text_as_scanned=True` an all-sidecar document
+///   reclassified as `"scanned"` also yields `image_only=True` even though
+///   extraction still returns that sidecar text.
 /// - `.pages`: per-page [`PageClassification`] entries in 0-based page
 ///   order (materialized lazily as a fresh list on each access), exposing
 ///   `page_index`, `kind`, `reason`, `text_char_count` (Unicode scalar count
@@ -452,10 +456,12 @@ impl PageClassification {
     }
 
     /// Ratio `[0.0, 1.0]` of the page's alphabetic scalars that sit in plain
-    /// words of 20 scalars or more: the run-together (missing-word-space)
-    /// signature. Character-weighted, so one 39-scalar compound among short
-    /// words reads far higher than its one-of-many-tokens share. `None` under
-    /// the same conditions as `mean_word_length`.
+    /// words of 20 scalars or more: a length heuristic for run-together
+    /// (missing-word-space) text. Character-weighted, so one long token among
+    /// short words reads far higher than its token share; legitimate long
+    /// compound words in compounding languages (such as German, Dutch, or
+    /// Finnish) can also trigger this heuristic. `None` under the same
+    /// conditions as `mean_word_length`.
     #[getter]
     fn run_together_ratio(&self) -> Option<f32> {
         self.inner.run_together_ratio
@@ -557,9 +563,13 @@ impl PdfClassification {
         self.pages.iter().any(|page| page.kind.has_text())
     }
 
-    /// Every page is `"scanned"`: nothing local can read this document;
-    /// route it to an OCR stage. `False` for a zero-page document (and for
-    /// documents with `"image_text"`, `"mixed"`, `"text"`, or `"empty"` pages).
+    /// Every page is `"scanned"` and there is at least one page (under the
+    /// default policy, nothing local can read this document and it should be
+    /// routed to an OCR stage; with `treat_invisible_text_as_scanned=True`, an
+    /// all-sidecar document reclassified as `"scanned"` yields `True` even
+    /// though extraction still returns that sidecar text). `False` for a
+    /// zero-page document (and for documents with `"image_text"`, `"mixed"`,
+    /// `"text"`, or `"empty"` pages).
     #[getter]
     fn image_only(&self) -> bool {
         self.page_count > 0
