@@ -781,8 +781,9 @@ class CompiledPatterns:
     but not in ``"C++17"``. Boundaries compose with either folding mode.
 
     ``contains(text)`` is the membership question
-    (``contains(t) == bool(find(t)) == (count(t) > 0)``) answered without
-    resolving or collecting the matches, while ``find_overlapping(text)``
+    (``contains(t) == bool(find(t)) == (count(t) > 0) ==
+    bool(find_overlapping(t))``) answered without resolving or collecting
+    the matches, while ``find_overlapping(text)``
     reports every occurrence of every pattern, the overlapping ones included,
     ascending by ``(start, end, pattern_index)`` — ``find`` reports only the
     non-overlapping leftmost-longest subset."""

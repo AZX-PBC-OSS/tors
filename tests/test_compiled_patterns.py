@@ -659,11 +659,13 @@ def _simple_fold(text: str) -> str:
     return "".join(_SIMPLE_FOLDS.get(ch, ch.lower()) for ch in text)
 
 
-def _folded_reference_find(patterns: list[str], text: str) -> list[tuple[int, int, int]]:
+def _folded_reference_find(
+    patterns: list[str], text: str, fold: Callable[[str], str] = _simple_fold
+) -> list[tuple[int, int, int]]:
     """Brute-force leftmost-longest over the folded scalars, reporting the
     first original index of a canonical (folded) pattern."""
-    folded_text = _simple_fold(text)
-    folded_patterns = [_simple_fold(pattern) for pattern in patterns]
+    folded_text = fold(text)
+    folded_patterns = [fold(pattern) for pattern in patterns]
     first_index: dict[str, int] = {}
     for index, pattern in enumerate(folded_patterns):
         first_index.setdefault(pattern, index)
@@ -1480,6 +1482,61 @@ class TestOverlappingMatches:
                 assert cp.find_overlapping(text) == _folded_reference_find_overlapping(
                     patterns, text, _identity_fold
                 ), f"patterns {patterns!r} over {text!r}"
+
+    def test_large_vocabularies_match_the_oracle_under_every_option(self) -> None:
+        """Cross the 100-pattern construction boundary with nested matches,
+        both fold directions, and a boundary-invalid occurrence. The small
+        vocabulary oracles cannot reach this automaton representation."""
+        patterns = ["a", "aa", "aaa", "ab", "b", "İ", "Ⱥ", "ⱥi"] + [
+            f"unused{index:03d}" for index in range(100)
+        ]
+        text = "Aaa ab İ Ⱥİ xȺy"
+        modes: tuple[tuple[_PatternOptions, Callable[[str], str]], ...] = (
+            ({}, _identity_fold),
+            ({"case_insensitive": True}, _ascii_lower),
+            ({"case_insensitive": True, "case_fold": "unicode"}, _simple_fold),
+            ({"word_boundaries": True}, _identity_fold),
+            ({"case_insensitive": True, "word_boundaries": True}, _ascii_lower),
+            (
+                {
+                    "case_insensitive": True,
+                    "case_fold": "unicode",
+                    "word_boundaries": True,
+                },
+                _simple_fold,
+            ),
+        )
+        for options, fold in modes:
+            cp = CompiledPatterns(patterns, **options)
+            bounded = options.get("word_boundaries", False)
+            expected = (
+                _boundary_reference_find(patterns, text, fold)
+                if bounded
+                else _folded_reference_find(patterns, text, fold)
+            )
+            overlapping = _folded_reference_find_overlapping(
+                patterns, text, fold, word_boundaries=bounded
+            )
+            context = f"options {options!r}"
+
+            assert cp.find(text) == expected, context
+            assert list(cp.find_iter(text)) == expected, context
+            assert cp.count(text) == len(expected), context
+            assert cp.contains(text) == bool(expected), context
+            assert cp.find_overlapping(text) == overlapping, context
+
+            replacements: dict[str, str] = {}
+            for index, pattern in enumerate(patterns):
+                replacements.setdefault(fold(pattern), "X" if index % 2 == 0 else "yz")
+            values = [replacements[fold(pattern)] for pattern in patterns]
+            assert cp.replace_many(text, replacements) == _splice_boundary_spans(
+                text, expected, values
+            ), context
+            masked = cp.replace_many_masked(text, replacements)
+            assert masked == _splice_boundary_spans(
+                text, expected, values, mask="*"
+            ), context
+            assert len(masked) == len(text), context
 
 
 @given(
