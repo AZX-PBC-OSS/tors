@@ -268,20 +268,18 @@ jobs:
         run: uv run --no-sync mkdocs build --strict --site-dir /tmp/tors-docs-site
 
       - name: Pyright
-        # The typed-surface gate: strict checking over python/tors/_types.py,
-        # the stubs, and the consumer scratch (pyrightconfig.json owns the
-        # scope). python/tors/_types.py is the deliberate source-file exception
-        # because it is the single declaration source for the public type
-        # aliases and TypedDicts re-exported by both __init__.py and
-        # __init__.pyi, so it must stay explicitly included for those
-        # declarations to be checked directly. Other source trees remain out
-        # of scope (the Rust binding's .py companions are pyo3-macros'
-        # business, clippy's lane, and the test suite speaks pytest). uvx pins
-        # the version the config is verified against (1.1.414), so the gate is
-        # deterministic; --no-install-project means `import tors` resolves
-        # through the stubs via pyrightconfig's extraPaths (the checker never
-        # executes the wheel, so the maturin build stays the test job's
-        # business).
+        # The typed-surface gate: strict checking over the pure-Python public
+        # modules (python/tors/_types.py and python/tors/redactor.py), the
+        # stubs, and the consumer scratch (pyrightconfig.json owns the scope).
+        # _types.py is the single declaration source for the public type aliases
+        # and TypedDicts re-exported by both __init__.py and __init__.pyi, and
+        # redactor.py ships the pure-Python Rule/Seg/Replace builders directly.
+        # Extension-bound companions (__init__.py and aio.py) and the test suite
+        # remain out of scope. uvx pins the version the config is verified
+        # against (1.1.414), so the gate is deterministic; --no-install-project
+        # means `import tors` resolves through the stubs via pyrightconfig's
+        # extraPaths (the checker never executes the wheel, so the maturin build
+        # stays the test job's business).
         run: uvx pyright@1.1.414
 
   msrv:

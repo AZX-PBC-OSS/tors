@@ -652,10 +652,10 @@ impl Parser<'_> {
     /// parse_object.py's `_split_object_on_duplicate_key`: the splice.
     /// Rewind onto the key's opening and insert a `{` there, so the parent
     /// container re-parses the tail as a fresh object. The insert shifts
-    /// every absolute position at/after it, so the parser-level lookahead
-    /// memo (pure buffer facts keyed by absolute positions) is cleared
-    /// here: with repair_empty_object_result's normalization splice, one
-    /// of the two buffer-mutating sites.
+    /// every absolute position at/after it and breaks the `raw == s`
+    /// invariant, so `invalidate_buffer_caches()` drops every buffer-keyed
+    /// memo and resets `raw`: with `repair_empty_object_result`'s
+    /// normalization splice, one of the two buffer-mutating sites.
     fn split_object_on_duplicate_key(&mut self, rollback_index: usize) {
         self.index = rollback_index - 1;
         // Python's json_str[:index+1] + "{" + json_str[index+1:]: an insert

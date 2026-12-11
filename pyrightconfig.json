@@ -3,6 +3,7 @@
   "pythonVersion": "3.12",
   "include": [
     "python/tors/_types.py",
+    "python/tors/redactor.py",
     "python/tors/*.pyi",
     "python/tors/documents/*.pyi",
     "tools/typing_consumer.py"

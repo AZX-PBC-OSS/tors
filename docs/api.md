@@ -2534,7 +2534,10 @@ list/iter sequence parity. Measured at 12 MiB of prose: 170,037 sentences (~1/22
 the word count), so the list API's marshalling meets the shared GIL budgets. The
 limitations note shared with `word_bounds`: rule-based UAX #29 only, no dictionary
 segmentation for spaceless scripts (Thai/Khmer/Burmese/Japanese); ICU4X is the
-heavyweight alternative if you need those.
+heavyweight alternative if you need those. Complexity is linear on normal prose,
+inheriting upstream `unicode-segmentation`'s SB8 quadratic scan on pathological
+long `Close`/`Sp` runs after `.` / `ATerm` (matching the note on
+`truncate_to_bounds` and `truncate_suffix_to_bounds`).
 
 ```python
 tors.sentence_bounds("One. Two. U.S. stocks fell.")
@@ -11770,7 +11773,9 @@ Attributes:
 
 - `page_index: int` — 0-based page index.
 - `kind: str` — per-page verdict string (`"text"`, `"scanned"`, `"image_text"`,
-  `"mixed"`, or `"empty"`), comparing equal to `PageKind` enum members.
+  `"mixed"`, or `"empty"`), comparing equal to `PageKind` enum members. An
+  unknown future upstream page kind fails closed with `ValueError` (unlike
+  `reason`, which degrades to `"unrecognized"`).
 - `reason: Literal["ok", "native_text_high_confidence", "no_text_layer_present",
   "text_layer_below_threshold", "glyph_mapping_missing",
   "encrypted_no_extract_permission", "image_table_reconstructed",
