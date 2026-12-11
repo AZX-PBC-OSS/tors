@@ -759,6 +759,12 @@ DIVERGENCES = [
     # probe is gated on non-comma trailing content, so the repair lane
     # decided and the element dropped; the stream's local rule kept it
     ('[[] , 1] ,', '[1]', '[[], 1]'),
+    # ancestor or unrelated syntax error outside a properly closed inner
+    # array: batch repair_json drops off its strict fast path onto its
+    # repair lane and drops whitespace-followed empty elements inside the
+    # inner array, while JsonRepairer's local per-array rule keeps them
+    ('{a: [[] , []]}', '{"a": [[]]}', '{"a": [[], []]}'),
+    ('{"a": [[] , []] ,}', '{"a": [[]]}', '{"a": [[], []]}'),
     # the object-lane comma classification: a comma after a bare VALUE
     # word belongs to the string when the next member's key is
     # garbage-led — the engine's whole-text classifier absorbs the tail
@@ -1131,6 +1137,44 @@ class TestDeferredEscapeStrings:
         r2.push('["\\f", 1, "\\/"]')
         assert r2.end() == '["\\f", 1, "/"]'
         assert r2.end() == json_repair_lib.repair_json('["\\f", 1, "\\/"]')
+
+
+# --- the deferred empty-element drops --------------------------------------------
+
+
+class TestDeferredEmptyMarkDrops:
+    """The strictly-empty element drops the stream defers to close time
+    (the engine's array skip): a marked `[]`/`{}`/`""` drains when its
+    own array closed on a trailing separator, and when the root never
+    closed. A dropped FIRST element takes its deferred `", "` with it,
+    which promotes the next element into the frame's first slot and can
+    cascade through the next dropped sibling. The close-time plan
+    compacts every marked rendering out in one pass, so a document with
+    many marks renders exactly the survivors the engine does at every
+    chunking."""
+
+    DOCUMENTS = [
+        # the promotions: a dropped first element, then a dropped
+        # sibling whose span starts with its own deferred separator
+        "[{}  , []  , [{} ,]",
+        "[[{} , [], ,[[]], 1 , {} , [], , [[], 1], [] , 1  ,]]",
+        # many marks, all dropped (the cut/trailing-separator class)
+        "[" + "[] , " * 40 + "]",
+        # dropped marks mixed with survivors, one close pass
+        "[" + "[] , 1 , " * 20 + "]",
+        '{"a": [' + "{} , " * 25 + "1]}",
+    ]
+
+    @pytest.mark.parametrize("text", DOCUMENTS)
+    def test_every_split_matches_the_engine(self, text: str) -> None:
+        """Every split position: the closed render is byte-identical to
+        the whole-text engine, and the render stays valid JSON (or the
+        nothing-recoverable sentinel)."""
+        want = tors.repair_json(text)
+        _assert_loads_or_empty(want)
+        for k in range(1, len(text)):
+            _, got = stream(text, [k])
+            assert got == want, f"split {k} of {text!r}: {got!r} != {want!r}"
 
 
 # --- the open-string cut's escape drain ------------------------------------------

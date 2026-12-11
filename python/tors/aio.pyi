@@ -273,7 +273,7 @@ async def weighted_minhash_signature(
 async def shingle_jaccard(a: str, b: str, *, width: int = 3) -> float: ...
 async def shingle_dice(a: str, b: str, *, width: int = 3) -> float: ...
 async def dedup_near_dup(
-    texts: list[str],
+    texts: Sequence[str],
     *,
     threshold: float = 0.9,
     method: Literal["simhash", "shingle", "minhash"] = "simhash",

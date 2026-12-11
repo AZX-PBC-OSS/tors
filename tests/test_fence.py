@@ -165,7 +165,9 @@ class TestStripCodeFences:
 
     def test_no_op_does_not_even_trim_whitespace(self) -> None:
         text = "  no fences here  "
-        assert strip_code_fences(text) == text
+        result = strip_code_fences(text)
+        assert result == text
+        assert result is text
 
     def test_trailing_bom_prevents_the_single_block_unwrap(self) -> None:
         # A cleanly closed fence (its own line is bare "```", nothing
@@ -181,10 +183,11 @@ class TestStripCodeFences:
     def test_never_panics_and_the_identity_contract_holds(self, text: str) -> None:
         """``strip_code_fences`` never panics over the same wide alphabet as
         its sibling ``extract_code_blocks`` (backticks/tildes, combining
-        marks, astral emoji, rtl script, zero-width/BOM), under the
-        documented no-op contract (src/py/fence.rs, python/tors/__init__.pyi)
-        documented contract the result is the input object itself (``is``, not just ``==``)
-        whenever it isn't the single-wrapping-block unwrap case."""
+        marks, astral emoji, rtl script, zero-width/BOM), and holds the
+        documented no-op contract (src/py/fence.rs,
+        python/tors/__init__.pyi): the result is the input object itself
+        (``is``, not just ``==``) whenever it isn't the single-wrapping-block
+        unwrap case."""
         result = strip_code_fences(text)
         assert isinstance(result, str)
         if result == text:

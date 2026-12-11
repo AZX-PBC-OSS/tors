@@ -107,17 +107,19 @@ fn lines(text: &str) -> Vec<Line<'_>> {
 
 /// A recognized opening fence: `fence_char` (`` ` `` or `~`), `fence_len`
 /// (3+), `indent` (0-3 leading ASCII spaces, stripped from content lines),
-/// and `language`.
+/// and `language` (borrowed from the opener line: fence matching runs per
+/// line on the hot path of every scan, so the info string is carried as a
+/// `&str` slice and only `CodeBlock`'s public `Option<String>` copies it).
 ///
 /// `pub(crate)`: `chunk_hierarchical_impl`'s heading-level scan
 /// reuses this exact CommonMark §4.5 state machine to keep heading-shaped
 /// lines inside fenced code blocks from cutting (`# comment` inside a
 /// fence is code, not a heading).
-pub(crate) struct OpenFence {
+pub(crate) struct OpenFence<'a> {
     fence_char: char,
     fence_len: usize,
     indent: usize,
-    language: Option<String>,
+    language: Option<&'a str>,
 }
 
 /// Does `line` open a fence? CommonMark §4.5: up to 3 leading spaces, then
@@ -128,7 +130,7 @@ pub(crate) struct OpenFence {
 ///
 /// `pub(crate)`: `chunk_hierarchical_impl`'s heading-level scan
 /// reuses this exact CommonMark §4.5 predicate (see [`OpenFence`]).
-pub(crate) fn match_open_fence(line: &str) -> Option<OpenFence> {
+pub(crate) fn match_open_fence(line: &str) -> Option<OpenFence<'_>> {
     let indent = line.chars().take_while(|&c| c == ' ').count().min(3);
     if line.chars().take(indent).any(|c| c != ' ') {
         return None;
@@ -146,7 +148,7 @@ pub(crate) fn match_open_fence(line: &str) -> Option<OpenFence> {
     if fence_char == '`' && info.contains('`') {
         return None;
     }
-    let language = info.split_whitespace().next().map(|s| s.to_string());
+    let language = info.split_whitespace().next();
     Some(OpenFence {
         fence_char,
         fence_len,
@@ -197,6 +199,8 @@ fn strip_indent(line: &str, indent: usize) -> &str {
 /// every block (unfiltered); the `lang` filter is applied by the caller so
 /// this core has one job.
 fn scan(text: &str) -> Vec<CodeBlock> {
+    #[cfg(test)]
+    scan_seam::bump_scan_calls();
     let physical = lines(text);
     let mut blocks = Vec::new();
     let mut i = 0usize;
@@ -240,7 +244,7 @@ fn scan(text: &str) -> Vec<CodeBlock> {
             None => text.chars().count(),
         };
         blocks.push(CodeBlock {
-            language: open.language,
+            language: open.language.map(str::to_owned),
             code,
             start,
             end,
@@ -272,6 +276,16 @@ pub fn extract_code_blocks(text: &str, lang: Option<&str>) -> Vec<CodeBlock> {
     }
 }
 
+/// The O(1) opener gate shared by [`strip_code_fences`] and
+/// [`unwrap_code_fence`]: after `text.trim()` the opener's indent is 0, so
+/// a trimmed input that does not start with a 3-byte fence run cannot
+/// contain a block starting at char 0, which is the only span either
+/// function acts on. Checking these 3 bytes lets a 10 MiB single-line
+/// minified JSON exit without any newline scan or [`scan`] call.
+fn trimmed_starts_with_fence_opener(trimmed: &str) -> bool {
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
 /// `tors.strip_code_fences`'s core: if `text`, trimmed of leading/trailing
 /// whitespace, is exactly one fenced code block (nothing before the opening
 /// fence, nothing after the closing fence or EOF), return its dedented code
@@ -281,6 +295,9 @@ pub fn extract_code_blocks(text: &str, lang: Option<&str>) -> Vec<CodeBlock> {
 /// model forgot to close it): the block still runs to the trimmed text's end.
 pub fn strip_code_fences(text: &str) -> Cow<'_, str> {
     let trimmed = text.trim();
+    if !trimmed_starts_with_fence_opener(trimmed) {
+        return Cow::Borrowed(text);
+    }
     let mut blocks = scan(trimmed);
     if let [block] = blocks.as_mut_slice()
         && block.start == 0
@@ -300,30 +317,53 @@ pub fn strip_code_fences(text: &str) -> Cow<'_, str> {
 /// are payload, not indentation. `None` for every non-single-block input
 /// (prose around the fence, multiple blocks, no fence). The CommonMark
 /// grammar (backtick or tilde fences, 3+ long, longer closers, tolerated
-/// fence indent) is the same scan `extract_code_blocks` runs: json_repair
-/// itself reaches the embedded JSON by skipping the wrapper characters, which
-/// lands on the same result for container payloads; tors additionally runs
-/// its strict fast path over the unwrapped text and recovers fenced
-/// top-level scalars, both documented on the repair surface.
+/// fence indent) is `extract_code_blocks`' own: the same opener and closer
+/// predicates, not a second specification of them. The unwrap needs exactly
+/// one span, so it walks the trimmed input's lines computing that span's
+/// byte offsets as it goes rather than materializing the whole block list
+/// and its per-line char offsets, and allocates nothing.
+/// json_repair itself reaches the embedded JSON by skipping the wrapper
+/// characters, which lands on the same result for container payloads; tors
+/// additionally runs its strict fast path over the unwrapped text and
+/// recovers fenced top-level scalars, both documented on the repair
+/// surface.
 pub fn unwrap_code_fence(text: &str) -> Option<&str> {
     let trimmed = text.trim();
-    let blocks = scan(trimmed);
-    let total_chars = trimmed.chars().count();
-    if let [block] = &blocks[..]
-        && block.start == 0
-        && block.end == total_chars
-    {
-        let to_byte = |char_idx: usize| -> usize {
-            trimmed
-                .char_indices()
-                .nth(char_idx)
-                .map_or(trimmed.len(), |(byte, _)| byte)
-        };
-        let start = to_byte(block.code_start);
-        let end = to_byte(block.code_end);
-        return trimmed.get(start..end);
+    if !trimmed_starts_with_fence_opener(trimmed) {
+        return None;
     }
-    None
+    // Trimmed input never leads with whitespace, so the opener sits at
+    // char 0 — the only position whose block either function unwraps.
+    // If the first line is not an opener (e.g. a backtick in the info
+    // string), no block starts at char 0: `scan` would skip it identically.
+    let (first_line, content) = trimmed.split_once('\n').unwrap_or((trimmed, ""));
+    let open = match_open_fence(first_line)?;
+    // The raw content span runs from just past the opener line's
+    // terminator to the start of the closing fence line — or to the end
+    // of input for an unterminated fence (including the degenerate
+    // no-terminator-opener-only input, whose content span is empty).
+    // `search` is a byte offset into a `&str`, so the slices below are
+    // only sound because it advances solely past `\n` bytes: ASCII, one
+    // byte, never a UTF-8 continuation, so every position it lands on is
+    // a char boundary however multi-byte the content is.
+    let mut search = 0usize;
+    while let Some(rel) = memchr(b'\n', &content.as_bytes()[search..]) {
+        if is_closing_fence(&content[search..search + rel], &open) {
+            // A closer with anything after it means text trails the
+            // block (or another block follows): not the single-block
+            // case. `trimmed` never ends in `\n` (`str::trim` stripped
+            // it), so a line terminated mid-input always has a successor.
+            return None;
+        }
+        search += rel + 1;
+    }
+    if is_closing_fence(&content[search..], &open) {
+        // The closing fence is the final line: the block spans the whole
+        // trimmed input, and the raw content ends where the closer starts.
+        return Some(&content[..search]);
+    }
+    // Unterminated: the block runs to the end of the trimmed input.
+    Some(content)
 }
 
 /// `tors.dedent`'s core: `textwrap.dedent`'s CPython 3.14+ algorithm (see
@@ -417,6 +457,32 @@ pub fn dedent(text: &str) -> Cow<'_, str> {
         Cow::Borrowed(text)
     } else {
         Cow::Owned(out)
+    }
+}
+
+/// The test-only counting seam behind the opener-gate pins: how many times
+/// [`scan`] ran for this thread since `reset`, so a test can prove the
+/// single-block unwraps exit on the 3-byte opener gate without scanning a
+/// huge non-fenced input at all. Per-thread because the suite's tests run
+/// in parallel. Production builds compile none of this.
+#[cfg(test)]
+mod scan_seam {
+    use std::cell::Cell;
+
+    thread_local! {
+        static SCAN_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn reset() {
+        SCAN_CALLS.with(|c| c.set(0));
+    }
+
+    pub fn scan_calls() -> usize {
+        SCAN_CALLS.with(Cell::get)
+    }
+
+    pub fn bump_scan_calls() {
+        SCAN_CALLS.with(|c| c.set(c.get() + 1));
     }
 }
 
@@ -732,6 +798,209 @@ mod tests {
                 assert!(block.start <= block.code_start);
                 assert!(block.code_end <= block.end);
             }
+        }
+    }
+
+    /// The scan-based oracle `unwrap_code_fence` must match exactly: one
+    /// block spanning the whole trimmed input, sliced out via its
+    /// codepoint offsets. This is the pre-existing `scan` +
+    /// `char_indices().nth` implementation, kept here as the differential
+    /// reference for the zero-alloc byte-offset rewrite.
+    fn unwrap_oracle(text: &str) -> Option<String> {
+        let trimmed = text.trim();
+        let mut blocks = scan(trimmed);
+        let total_chars = trimmed.chars().count();
+        if let [block] = blocks.as_mut_slice()
+            && block.start == 0
+            && block.end == total_chars
+        {
+            let to_byte = |char_idx: usize| -> usize {
+                trimmed
+                    .char_indices()
+                    .nth(char_idx)
+                    .map_or(trimmed.len(), |(byte, _)| byte)
+            };
+            let start = to_byte(block.code_start);
+            let end = to_byte(block.code_end);
+            return trimmed.get(start..end).map(str::to_string);
+        }
+        None
+    }
+
+    #[test]
+    fn single_block_apis_exit_on_the_opener_gate_without_scanning() {
+        // The shape repair_json actually feeds the pre-pass: a single-line
+        // non-fenced document (no `\n` to stop a naive line split at all).
+        // The 3-byte opener gate must reject it without running `scan`'s
+        // whole-document line split — 10 MiB or 10 bytes, same zero cost.
+        let minified = format!("{{\"k\":\"{}\"}}", "x".repeat(10 * 1024 * 1024));
+        for text in [minified.as_str(), "just some prose"] {
+            scan_seam::reset();
+            assert_eq!(strip_code_fences(text), text);
+            assert_eq!(unwrap_code_fence(text), None);
+            assert_eq!(
+                scan_seam::scan_calls(),
+                0,
+                "non-fenced input must not reach scan"
+            );
+        }
+
+        // Positive controls: fenced inputs do reach the scan (strip_code_fences
+        // needs the full dedent pass), so the seam is live and the zeros above
+        // are the gate, not a dead counter.
+        scan_seam::reset();
+        assert_eq!(strip_code_fences("```json\n{}\n```"), "{}\n");
+        assert!(scan_seam::scan_calls() >= 1);
+    }
+
+    #[test]
+    fn unwrap_avoids_the_whole_document_scan_on_single_fenced_blocks() {
+        // The unwrap computes its one span directly, so a large fenced
+        // block never materializes `scan`'s block list or char offsets.
+        let body = format!("{{\"k\":\"{}\"}}\n", "y".repeat(1024 * 1024));
+        let text = format!("```json\n{body}```");
+        scan_seam::reset();
+        assert_eq!(unwrap_code_fence(&text), Some(body.as_str()));
+        assert_eq!(scan_seam::scan_calls(), 0);
+    }
+
+    /// A reproducible xorshift for the generated fence corpus: the same
+    /// rolling-state helper `json_repair/streaming.rs`'s cascade corpus
+    /// uses, so the sweep below stays hermetic and reproducible.
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    fn pick<'a>(state: &mut u64, options: &[&'a str]) -> &'a str {
+        options[(xorshift(state) % options.len() as u64) as usize]
+    }
+
+    #[test]
+    fn unwrap_matches_the_scan_oracle_over_a_generated_battery() {
+        // A flat random character string essentially never forms a fence
+        // at offset 0, so the corpus is composed from fence parts instead:
+        // a random opener (char, run length, info string), random body
+        // lines over the fence-relevant alphabet (multi-byte content, CRLF
+        // terminators, stray and indented fence runs), an optional closer
+        // that may mismatch the opener's char or length, and optional
+        // trailing prose or a second block. The mismatched and multi-byte
+        // parts are the point: they are where a byte-offset walk and the
+        // char-offset `scan` oracle could disagree.
+        let leads = ["", "  ", "\n", " \t", "\r\n"];
+        let fences = ["```", "~~~", "````", "`````", "~~~~~~"];
+        let infos = ["", "json", "é😀中", "text with ` backtick", " ", "x"];
+        let ends = ["\n", "\r\n"];
+        let bodies = [
+            "",
+            "{\"a\": 1}",
+            "é😀中",
+            "x",
+            "  ",
+            "\t~~~",
+            "```",
+            "````",
+            "~~",
+            "  ```",
+            "``` ",
+        ];
+        let closers = [
+            "```", "~~~", "````", "  ```", "```\t", "~~~ ", "``", "```x", "`````",
+        ];
+        let tails = ["", "prose", "é😀中", "```json\n[]\n```"];
+
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let (mut unwrapped, mut opened_then_rejected) = (0usize, 0usize);
+        for _ in 0..600 {
+            let mut doc = format!("{}{}", pick(&mut state, &leads), pick(&mut state, &fences));
+            doc.push_str(pick(&mut state, &infos));
+            for _ in 0..(xorshift(&mut state) % 4) {
+                doc.push_str(pick(&mut state, &ends));
+                doc.push_str(pick(&mut state, &bodies));
+            }
+            if xorshift(&mut state).is_multiple_of(2) {
+                doc.push_str(pick(&mut state, &ends));
+                doc.push_str(pick(&mut state, &closers));
+            }
+            let tail = pick(&mut state, &tails);
+            if !tail.is_empty() {
+                doc.push_str(pick(&mut state, &ends));
+                doc.push_str(tail);
+            }
+            let got = unwrap_code_fence(&doc);
+            assert_eq!(
+                got,
+                unwrap_oracle(&doc).as_deref(),
+                "unwrap diverged from the scan oracle on {doc:?}"
+            );
+            if got.is_some() {
+                unwrapped += 1;
+            } else if scan(doc.trim()).first().is_some_and(|b| b.start == 0) {
+                // The first line parsed as an opener, so the unwrap walked
+                // the body and rejected it on a mid-input closer.
+                opened_then_rejected += 1;
+            }
+        }
+        // Positive control, the convention `json_repair/streaming.rs`'s
+        // cascade corpus uses: both sides of the closer decision were
+        // actually reached, otherwise the parity above would only prove
+        // nothing ran.
+        assert!(
+            unwrapped > 0 && opened_then_rejected > 0,
+            "the generated corpus did not reach both sides of the closer decision \
+             (unwrapped {unwrapped}, opened-then-rejected {opened_then_rejected})"
+        );
+    }
+
+    #[test]
+    fn unwrap_matches_the_scan_oracle_across_the_fence_matrix() {
+        let multi_byte = "é😀中";
+        let cases: Vec<String> = [
+            // Backtick and tilde fences, plain and whitespace-padded.
+            "```json\n{\"a\": 1}\n```",
+            "  \n```json\n{\"a\": 1}\n```\n  ",
+            "~~~json\n[1]\n~~~",
+            " \t~~~\nx\t~~~ ",
+            // Longer closers than openers, and a longer opener a short
+            // closer line must not terminate.
+            "````json\n{\"a\": 1}\n````",
+            "````json\n{\"a\": 1}\n```",
+            // Unterminated fences, including fence-only input.
+            "```rust\nfn main() {}\n",
+            "```",
+            "```x",
+            "```\n```",
+            // CRLF preserved verbatim.
+            "```json\r\n{\"a\": 1}\r\n```\r\n",
+            "```json\r\n{\"a\": 1}\r\n```",
+            // Multi-byte UTF-8 in info string, body, and trailing text.
+            &format!("```{multi_byte}\n{multi_byte}\n```"),
+            &format!("```json\n{multi_byte}\n```\n{multi_byte}"),
+            // Multiple blocks, prose around the fence, non-fenced input.
+            "```json\n{}\n```\n```json\n[]\n```",
+            "prose\n```json\n{}\n```\ntail",
+            "no fences here",
+            "",
+            "   ",
+            // Info-string edges: backtick in a backtick fence's info is
+            // not an opener at all; tilde fences tolerate it.
+            "```has ` backtick\nbody\n```",
+            "~~~text with ` backtick\nbody\n~~~",
+            "``` ```",
+            // Indented closer is still a closer (up to 3 spaces).
+            "```\nx\n  ```",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        for text in &cases {
+            assert_eq!(
+                unwrap_code_fence(text),
+                unwrap_oracle(text).as_deref(),
+                "unwrap diverged from the scan oracle on {text:?}"
+            );
         }
     }
 }

@@ -615,9 +615,9 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
-# Zero-unsafe discipline: the crate's one unsafe block (src/py/minhash.rs's
-# PyLong_AsUnsignedLongLongMask seed reduction) is fenced by a #[expect]
-# at the block itself, so any new unsafe code fails the build until it
-# carries its own justified expectation.
+# Zero-unsafe discipline: each exceptional unsafe block (the PyO3 FFI calls in
+# src/py/minhash.rs and src/py/_borrow.rs) is fenced by a #[expect] at the
+# block itself, so any new unsafe code fails the build until it carries its
+# own justified expectation.
 [lints.rust]
 unsafe_code = "deny"

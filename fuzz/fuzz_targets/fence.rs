@@ -1,6 +1,7 @@
-//! `extract_code_blocks`/`strip_code_fences`/`dedent` never panic on
-//! arbitrary strings, including pathological fence-like sequences
-//! (thousands of backticks, malformed nesting, mixed tilde/backtick runs).
+//! `extract_code_blocks`/`strip_code_fences`/`unwrap_code_fence`/`dedent`
+//! never panic on arbitrary strings, including pathological fence-like
+//! sequences (thousands of backticks, malformed nesting, mixed
+//! tilde/backtick runs).
 
 #![no_main]
 
@@ -20,6 +21,11 @@ fuzz_target!(|s: &str| {
     }
 
     let _ = tors::fence_impl::strip_code_fences(s);
+    // `unwrap_code_fence` slices `s` at raw byte offsets walked with
+    // `memchr`, so a cursor that ever landed off a char boundary would
+    // panic here rather than return a bad span. It is `repair_json`'s
+    // fence pre-pass, i.e. reached on untrusted model output.
+    let _ = tors::fence_impl::unwrap_code_fence(s);
     let _ = tors::fence_impl::dedent(s);
 });
 

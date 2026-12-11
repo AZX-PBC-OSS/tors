@@ -149,8 +149,10 @@
 //! Performance: every consulted level's candidate cut-position list is
 //! computed at most once per call, at the first window that consults it
 //! (lazy levels: one scan per distinct level (`paragraph_bounds`/
-//! `sentence_bounds`/`word_bounds` for the default levels, one `memmem`
-//! pass per custom literal), never re-scanned per chunk, never scanned
+//! `sentence_bounds`/`word_bounds` for the default levels, one
+//! match-enumeration pass per custom literal: a borderless needle's
+//! single SIMD scan, or a bordered needle's one hybrid SIMD-finder + KMP
+//! pass), never re-scanned per chunk, never scanned
 //! at all for a level no window descends to, and never repeated for a
 //! duplicate entry the slot-construction dedup already collapsed; a
 //! single-chunk budget, `max_chars >= total`, consults no level and
@@ -210,11 +212,12 @@ use crate::truncate_impl::{GraphemeIndex, char_count};
 /// paragraph gap is what the paragraph level is FOR).
 struct Level {
     cuts: Vec<(usize, usize)>,
-    /// The skip question's extra rows (literal levels only, empty
-    /// elsewhere): every match's `(start, end)` INCLUDING the overlapping
-    /// ones. A start inside another match's span is never a CUT candidate
-    /// ([`Self::best_cut`] never sees it — a chunk boundary there leaks
-    /// the earlier match's material into the chunk), but a snap-landed
+    /// The skip question's extra rows: every match's `(start, end)` for a
+    /// bordered literal, INCLUDING the overlapping ones; empty for a
+    /// borderless literal (whose `cuts` already hold every match) and for
+    /// non-literal levels. A start inside another match's span is never a CUT
+    /// candidate ([`Self::best_cut`] never sees it — a chunk boundary there
+    /// leaks the earlier match's material into the chunk), but a snap-landed
     /// window start can sit on one, and the leading-separator skip must fire
     /// wherever a match begins. Same `(end, next)` shape and the same grapheme
     /// filter as `cuts`.
@@ -335,27 +338,41 @@ fn level_from_paragraph_bounds(bounds: Vec<(usize, usize)>) -> Level {
 /// ends at the match start (the separator is not part of either chunk),
 /// the next chunk resumes at the match end (the separator is dropped, the
 /// same convention [`level_from_paragraph_bounds`] already applies to
-/// blank-line runs). One `memchr::memmem` pass over the whole text
-/// (SIMD-skipped two-way: std's `match_indices` runs the same algorithm
-/// without the SIMD skip and crawls on degenerate repeated-byte
-/// documents), converted from byte to codepoint offsets in the same
-/// forward walk (no second pass).
+/// blank-line runs).
 ///
-/// The enumeration is OVERLAPPING, one char boundary per recorded match —
-/// `memmem::find_iter`'s non-overlapping resume misses overlapping matches:
-/// with separator `"%%"` over `"%%%%%"`, `find_iter`
-/// sees matches at 0 and 2 and misses the one at 3 (chars 3-4); an
-/// overlap-snap-landed window start at 3 then consulted the cut list,
-/// found no match, and the final exit pushed `(3, 5)` — a chunk that IS
-/// the separator. The skip question ("could a match begin at `at`?") is
-/// answered from these cuts, so the cuts must carry every match a
-/// snap-landed start can open on; the window walk itself reaches the
-/// overlapping rows only through that skip (a walk that lands past a
-/// match's first char is always past the match's start, so the extra
-/// rows are pure skip candidates — the walk's `next_start` stays
-/// strictly monotone, its chunk spans stay disjoint).
+/// The enumeration is OVERLAPPING: `memmem::find_iter`'s non-overlapping
+/// resume misses overlapping matches — with separator `"%%"` over
+/// `"%%%%%"`, `find_iter` sees matches at 0 and 2 and misses the one at 3
+/// (chars 3-4); an overlap-snap-landed window start at 3 then consulted
+/// the cut list, found no match, and the final exit pushed `(3, 5)` — a
+/// chunk that IS the separator. So the level carries two row lists: `cuts`
+/// (the non-overlapping selection [`Level::best_cut`] ranks) and
+/// `skip_starts` (every match start, for [`Level::skip_cut`]). The window
+/// walk itself reaches the overlapping rows only through that skip (a walk
+/// that lands past a match's first char is always past the match's start,
+/// so the extra rows are pure skip candidates — the walk's `next_start`
+/// stays strictly monotone, its chunk spans stay disjoint).
+///
+/// Two occurrences of a needle can overlap only if the needle has a proper
+/// border (a proper prefix that is also a suffix — the overlap itself is
+/// that border), so the last entry of the needle's KMP prefix table is the
+/// exact test. A borderless needle (every one-char separator, `" "`,
+/// `"\n"`, `". "`, `"\r\n"`, `", "`, ...) can match only
+/// non-overlappingly: one SIMD `memmem::find_iter` pass already enumerates
+/// every match, so the overlapping pass is skipped outright and
+/// `skip_starts` stays empty ([`Level::skip_cut`] consults `cuts` first,
+/// and every match of a borderless needle is already a cut). A bordered
+/// needle (the default `"\n\n"`, `"aba"`, an adversarial `"aa…a"`) runs
+/// ONE pass — [`for_each_overlapping_match`]'s KMP machine, which
+/// fast-forwards with the SIMD finder whenever no partial match is live —
+/// enumerating every match start in `O(text + separator)` worst-case time,
+/// and `cuts` is then the greedy non-overlapping selection over those rows
+/// (the same leftmost selection `find_iter` makes), never a second scan.
+/// Both lists are converted from byte to codepoint offsets in one forward
+/// walk; UTF-8 self-synchronization keeps them boundary-safe (a valid-UTF-8
+/// needle never matches at a continuation byte).
 fn level_from_literal(text: &str, separator: &str) -> Level {
-    let Some(first_char) = separator.chars().next() else {
+    if separator.is_empty() {
         // An empty literal matches everywhere and cuts nothing meaningful
         // (LangChain's own trailing "" sentinel means "raw character
         // fallback," which this crate provides unconditionally via the
@@ -366,48 +383,165 @@ fn level_from_literal(text: &str, separator: &str) -> Level {
             skip_starts: Vec::new(),
             bounding: false,
         };
-    };
-    let first_char_len = first_char.len_utf8();
+    }
     // Every match of a literal needle is the needle: its char length is a
     // loop-invariant, counted once.
     let sep_chars = separator.chars().count();
-    // The SELECTION rows first: the NON-overlapping matches, exactly
-    // `memmem::find_iter`'s enumeration — a chunk boundary may land only
-    // on a match start that is past the previous match's end (a boundary
-    // inside another match's span leaks that match's material into the
-    // chunk before it: `"a\n\n\n\nb"`, sep "\n\n", max_chars 2 chunked
-    // (0, 2) = "a\n" on the combined-list spelling).
-    let mut cuts = Vec::new();
-    let mut char_idx = 0usize;
-    let mut byte_idx = 0usize;
-    for byte_start in memmem::find_iter(text.as_bytes(), separator.as_bytes()) {
-        char_idx += text[byte_idx..byte_start].chars().count();
-        cuts.push((char_idx, char_idx + sep_chars));
-        char_idx += sep_chars;
-        byte_idx = byte_start + separator.len();
-    }
-    // The SKIP rows: every match start, overlapping enumeration — one
-    // char boundary per step. UTF-8 self-synchronization (a valid-UTF-8
-    // needle's byte matches only at char boundaries; a continuation byte
-    // never begins a match) keeps both slices in this walk boundary-safe.
-    let bytes = text.as_bytes();
     let needle = separator.as_bytes();
+    let pi = kmp_prefix_table(needle);
+    let mut offsets = CharOffsetWalk::new(text);
+    // The SELECTION rows: the non-overlapping matches — a chunk boundary
+    // may land only on a match start that is past the previous match's end
+    // (a boundary inside another match's span leaks that match's material
+    // into the chunk before it: `"a\n\n\n\nb"`, sep "\n\n", max_chars 2
+    // chunked (0, 2) = "a\n" on the combined-list spelling).
+    let mut cuts = Vec::new();
+    if pi[needle.len() - 1] == 0 {
+        for byte_start in memmem::find_iter(text.as_bytes(), needle) {
+            let start = offsets.at(byte_start);
+            cuts.push((start, start + sep_chars));
+        }
+        return Level {
+            cuts,
+            skip_starts: Vec::new(),
+            bounding: false,
+        };
+    }
+    // The SKIP rows: every match start, overlapping enumeration.
     let mut skip_starts = Vec::new();
-    let mut char_idx = 0usize;
-    let mut byte_idx = 0usize;
-    let mut pos = 0usize;
-    while let Some(found) = memmem::find(&bytes[pos..], needle) {
-        let byte_start = pos + found;
-        char_idx += text[byte_idx..byte_start].chars().count();
-        skip_starts.push((char_idx, char_idx + sep_chars));
-        char_idx += 1;
-        byte_idx = byte_start + first_char_len;
-        pos = byte_idx;
+    for_each_overlapping_match(text.as_bytes(), needle, &pi, |byte_start| {
+        let start = offsets.at(byte_start);
+        skip_starts.push((start, start + sep_chars));
+    });
+    // `cuts` from `skip_starts`: keep each match that starts at or past the
+    // previous kept match's end, which is exactly the leftmost
+    // non-overlapping selection `memmem::find_iter` makes.
+    let mut cut_end = 0usize;
+    for &(start, end) in &skip_starts {
+        if start >= cut_end {
+            cuts.push((start, end));
+            cut_end = end;
+        }
     }
     Level {
         cuts,
         skip_starts,
         bounding: false,
+    }
+}
+
+/// A forward-only byte-to-codepoint offset converter. Match offsets arrive
+/// in ascending byte order, so one running `chars().count()` over the
+/// not-yet-counted span converts them all in a single total pass over the
+/// text instead of re-counting from the start per match.
+struct CharOffsetWalk<'a> {
+    text: &'a str,
+    chars: usize,
+    byte: usize,
+}
+
+impl<'a> CharOffsetWalk<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            chars: 0,
+            byte: 0,
+        }
+    }
+
+    /// The codepoint offset of `byte`; `byte` must be at or past every
+    /// earlier query and on a codepoint boundary.
+    fn at(&mut self, byte: usize) -> usize {
+        debug_assert!(byte >= self.byte, "match offsets must ascend");
+        self.chars += self.text[self.byte..byte].chars().count();
+        self.byte = byte;
+        self.chars
+    }
+}
+
+/// The KMP prefix table of `needle`: `pi[i]` is the length of the longest
+/// proper prefix of `needle[..=i]` that is also a suffix. One `O(m)` pass
+/// (the fallback loop is amortized by `pi[i] <= pi[i - 1] + 1`). Its last
+/// entry is the border test [`level_from_literal`] runs: non-zero exactly
+/// when two occurrences of the needle can overlap. The rest drives the
+/// border transitions of [`for_each_overlapping_match`].
+fn kmp_prefix_table(needle: &[u8]) -> Vec<usize> {
+    let mut pi = vec![0usize; needle.len()];
+    let mut border = 0usize;
+    for i in 1..needle.len() {
+        while border > 0 && needle[i] != needle[border] {
+            border = pi[border - 1];
+        }
+        if needle[i] == needle[border] {
+            border += 1;
+        }
+        pi[i] = border;
+    }
+    pi
+}
+
+/// Every match start of `needle` in `bytes`, left to right, overlapping
+/// matches included, handed to `on_match` as a byte offset. `pi` is
+/// [`kmp_prefix_table`]'s table for `needle`, which must be non-empty.
+///
+/// One pass bounded by `O(bytes.len() + needle.len())`: the byte-by-byte
+/// KMP machine advances only while a partial match is live (`q > 0`), and
+/// while none is, no prefix of the needle is a suffix of the bytes consumed
+/// so far — so no occurrence can start before the scan position and the
+/// SIMD [`memmem::Finder`] jumps straight to the next occurrence instead of
+/// walking the bytes between matches one at a time. Every byte is consumed
+/// by at most one KMP step, every border fallback is charged to an earlier
+/// step, and each finder jump scans a span disjoint from the others, so the
+/// whole walk is linear. This is what keeps a periodic needle (an
+/// adversarial `"a"` × m in `"a"` × n) out of the Θ(n·m) shape a
+/// per-match `memmem::find` restart produces.
+fn for_each_overlapping_match(
+    bytes: &[u8],
+    needle: &[u8],
+    pi: &[usize],
+    mut on_match: impl FnMut(usize),
+) {
+    debug_assert!(!needle.is_empty() && pi.len() == needle.len());
+    #[cfg(test)]
+    build_seam::bump_overlap_scans();
+    let m = needle.len();
+    let finder = memmem::Finder::new(needle);
+    // `q` is the KMP state: the length of the longest prefix of `needle`
+    // that is a suffix of the bytes consumed so far. `i` is the next byte
+    // to consume.
+    let mut q = 0usize;
+    let mut i = 0usize;
+    loop {
+        if q == 0 {
+            let Some(found) = finder.find(&bytes[i..]) else {
+                return;
+            };
+            i += found;
+            on_match(i);
+            i += m;
+            // The state after a full match is the needle's longest border,
+            // whatever the state before it was: the match's own bytes are
+            // the needle, so every prefix that is a suffix here is a border
+            // of the needle.
+            q = pi[m - 1];
+        }
+        while q > 0 && i < bytes.len() {
+            #[cfg(test)]
+            build_seam::bump_overlap_steps();
+            if bytes[i] == needle[q] {
+                q += 1;
+                i += 1;
+                if q == m {
+                    on_match(i - m);
+                    q = pi[m - 1];
+                }
+            } else {
+                q = pi[q - 1];
+            }
+        }
+        if i >= bytes.len() {
+            return;
+        }
     }
 }
 
@@ -574,9 +708,9 @@ fn is_atx_heading_line(line: &str) -> bool {
 /// copies exist as specs until the first window that consults them;
 /// a custom literal exists as a spec until the same first
 /// consultation. Realization (one whole-text pass: `paragraph_bounds`,
-/// UAX #29 `sentence_bounds`, UAX #29 `word_bounds`, or one `memmem`
-/// scan for [`LevelSpec::Literal`]) happens in [`LevelSlot::realize`],
-/// never here; building a spec list walks no text at all.
+/// UAX #29 `sentence_bounds`, UAX #29 `word_bounds`, or one border-checked
+/// match-enumeration pass for [`LevelSpec::Literal`]) happens in
+/// [`LevelSlot::realize`], never here; building a spec list walks no text at all.
 #[derive(Clone, Copy)]
 enum LevelSpec<'a> {
     /// The ATX heading-line walk: cuts at heading starts, nothing
@@ -591,7 +725,8 @@ enum LevelSpec<'a> {
     Sentence,
     /// The UAX #29 word walk, contiguous.
     Word,
-    /// One `memchr::memmem` scan for this caller-supplied literal.
+    /// One border-checked match-enumeration pass for this caller-supplied
+    /// literal.
     Literal(&'a str),
 }
 
@@ -795,7 +930,7 @@ fn custom_level_specs<'a>(seps: &[Option<&'a str>]) -> Vec<LevelSlot<'a>> {
                 // None for this window, and its level is bit-identical
                 // to the original's: the same None again, inert. The
                 // walk a duplicate would otherwise re-pay is one
-                // `memmem` scan plus a full cut vector, so `[Some("
+                // match-enumeration pass plus a full cut vector, so `[Some("
                 // "); N]` is the literal spelling of the `[None; 100]`
                 // OOM shape: caller-controlled unbounded allocation.
                 if seen_literals.insert(s) {
@@ -1449,7 +1584,13 @@ pub fn chunk_hierarchical(
 /// module issues, so the tests can assert exactly which levels a call
 /// built, how often, and whether it built the bitmap at all, counts
 /// the differential sweep cannot see (it pins lazy == eager output;
-/// this pins the laziness itself). Per-thread because the suite's
+/// this pins the laziness itself). The overlapping-literal counters pin
+/// the separator scan's algorithmic shape the same way: `overlap_scans`
+/// is how many overlapping-match passes ran (zero for a borderless
+/// separator, which is the whole point of the border check) and
+/// `overlap_steps` is how many byte comparisons its KMP machine made
+/// (linear in the text, and far below the text length when the SIMD
+/// finder is carrying the scan). Per-thread because the suite's
 /// tests run in parallel: each test's calls bump its own thread's
 /// counters and cannot interfere. Production builds compile none of
 /// this, so the release path carries zero counting cost.
@@ -1460,11 +1601,15 @@ mod build_seam {
     thread_local! {
         static LEVELS_BUILT: Cell<usize> = const { Cell::new(0) };
         static GRAPHEME_INDEX_BUILDS: Cell<usize> = const { Cell::new(0) };
+        static OVERLAP_SCANS: Cell<usize> = const { Cell::new(0) };
+        static OVERLAP_STEPS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub fn reset() {
         LEVELS_BUILT.with(|c| c.set(0));
         GRAPHEME_INDEX_BUILDS.with(|c| c.set(0));
+        OVERLAP_SCANS.with(|c| c.set(0));
+        OVERLAP_STEPS.with(|c| c.set(0));
     }
 
     pub fn levels_built() -> usize {
@@ -1475,12 +1620,28 @@ mod build_seam {
         GRAPHEME_INDEX_BUILDS.with(Cell::get)
     }
 
+    pub fn overlap_scans() -> usize {
+        OVERLAP_SCANS.with(Cell::get)
+    }
+
+    pub fn overlap_steps() -> usize {
+        OVERLAP_STEPS.with(Cell::get)
+    }
+
     pub fn bump_levels() {
         LEVELS_BUILT.with(|c| c.set(c.get() + 1));
     }
 
     pub fn bump_graphemes() {
         GRAPHEME_INDEX_BUILDS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn bump_overlap_scans() {
+        OVERLAP_SCANS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn bump_overlap_steps() {
+        OVERLAP_STEPS.with(|c| c.set(c.get() + 1));
     }
 }
 
@@ -3472,6 +3633,317 @@ mod tests {
                     boundaries.contains(&s) && boundaries.contains(&e),
                     "chunk ({s}, {e}) splits a cluster at max_chars={max_chars}"
                 );
+            }
+        }
+    }
+
+    // ---- Literal separator match enumeration ----
+
+    /// The oracle's two row lists: every overlapping match start, and the
+    /// greedy non-overlapping cuts over them.
+    type MatchRows = (Vec<(usize, usize)>, Vec<(usize, usize)>);
+
+    /// The naive overlapping-match oracle: every match start of `separator`
+    /// in `text`, at every codepoint boundary, as `(start, end)` codepoint
+    /// pairs, plus the greedy non-overlapping selection over them (the
+    /// `cuts` shape). Derived from the definition — `str::starts_with` at
+    /// each boundary — rather than from [`level_from_literal`], so the
+    /// differentials below pin the scan instead of restating it. A
+    /// valid-UTF-8 needle can only match at a boundary, so the boundary
+    /// walk is exact.
+    fn literal_match_rows_reference(text: &str, separator: &str) -> MatchRows {
+        let mut starts = Vec::new();
+        if !separator.is_empty() {
+            let sep_chars = separator.chars().count();
+            for (byte_start, _) in text.char_indices() {
+                if text[byte_start..].starts_with(separator) {
+                    let start = text[..byte_start].chars().count();
+                    starts.push((start, start + sep_chars));
+                }
+            }
+        }
+        let mut cuts = Vec::new();
+        let mut cut_end = 0usize;
+        for &(start, end) in &starts {
+            if start >= cut_end {
+                cuts.push((start, end));
+                cut_end = end;
+            }
+        }
+        (starts, cuts)
+    }
+
+    /// Whether `needle` has a proper border (a proper prefix that is also a
+    /// suffix) — the property that lets two occurrences of it overlap.
+    /// Spelled on the char grid with slice equality, independent of the KMP
+    /// table production consults.
+    fn needle_has_a_border(needle: &str) -> bool {
+        let chars: Vec<char> = needle.chars().collect();
+        (1..chars.len()).any(|k| chars[..k] == chars[chars.len() - k..])
+    }
+
+    /// A reproducible xorshift for the generated separator battery: the same
+    /// rolling-state helper the fence and streaming corpora use.
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// Assert one `(text, needle)` cell against the naive oracle: exact
+    /// `cuts` parity always; exact `skip_starts` parity when the needle can
+    /// overlap itself (it has a proper border); empty skip rows, with an
+    /// oracle-confirmed absence of overlaps, when it cannot.
+    fn assert_literal_rows_match_the_oracle(text: &str, needle: &str) {
+        let (starts, cuts) = literal_match_rows_reference(text, needle);
+        let level = level_from_literal(text, needle);
+        assert_eq!(level.cuts, cuts, "cuts: text={text:?} needle={needle:?}");
+        if needle_has_a_border(needle) {
+            assert_eq!(
+                level.skip_starts, starts,
+                "skip rows: text={text:?} needle={needle:?}"
+            );
+        } else {
+            // A borderless needle cannot overlap itself: its skip rows are
+            // redundant with the cuts and must be omitted, and the oracle
+            // must agree there was nothing to miss.
+            assert!(
+                level.skip_starts.is_empty(),
+                "a borderless needle built skip rows: text={text:?} needle={needle:?}"
+            );
+            assert_eq!(
+                starts, cuts,
+                "oracle saw an overlap for a borderless needle: text={text:?} \
+                 needle={needle:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_match_rows_match_the_naive_overlapping_oracle() {
+        // The differential pin behind the border-checked scan: whichever
+        // branch a needle takes — the single non-overlapping pass when it
+        // has no proper border, the KMP-with-SIMD-jump pass when it has one
+        // — both row lists must be exactly the naive oracle's. The matrix
+        // crosses borderless and bordered needles (periodic and not, ASCII
+        // and multi-byte), needles longer than the text, and text that is
+        // nothing but matches.
+        let needle_shapes = [
+            " ", "\n", ". ", "\r\n", ", ", "x", "ab", "→", "中", "ä", "→a", "a→", "\n\n", "aa",
+            "aaa", "aba", "abab", "abcab", "aaaa", "%%", "→→", "äöä", "中中", "a a",
+        ];
+        let texts = [
+            "",
+            "a",
+            "aaaaaaa",
+            "abababab",
+            "aabaabaab",
+            "aa\n\n\n\naa",
+            "abcabcabc",
+            "→→→→",
+            "中中中中",
+            "one, two, three. four\r\nfive\n six, seven. eight",
+            "a\r\nb\r\n\r\nc",
+            "\n\n\n\n",
+            "äöäöäöä",
+            "👍🏽👍🏽👍🏽",
+            "x\u{0E33}\u{0E33}x",
+        ];
+        for text in texts {
+            for needle in needle_shapes {
+                assert_literal_rows_match_the_oracle(text, needle);
+            }
+        }
+    }
+
+    #[test]
+    fn literal_match_rows_match_the_naive_oracle_over_a_generated_battery() {
+        // Beyond the hand-picked matrix: a deterministic sweep whose
+        // alphabet mixes ASCII with multi-byte codepoints, so multi-byte
+        // borders and the byte-to-char offset conversion get exercised in
+        // combinations nobody hand-wrote.
+        let alphabet = ["a", "b", "c", "\n", "→", "ä", "中"];
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        for _ in 0..400 {
+            let text_len = (xorshift(&mut state) % 32) as usize;
+            let needle_len = 1 + (xorshift(&mut state) % 5) as usize;
+            let mut sample = |len: usize| -> String {
+                (0..len)
+                    .map(|_| alphabet[(xorshift(&mut state) % alphabet.len() as u64) as usize])
+                    .collect()
+            };
+            let text = sample(text_len);
+            let needle = sample(needle_len);
+            assert_literal_rows_match_the_oracle(&text, &needle);
+        }
+    }
+
+    #[test]
+    fn literal_match_rows_cover_every_tiny_mixed_width_transition() {
+        // Exhaust the small state space rather than hoping random needles
+        // reach every KMP fallback and finder-restart shape. The two
+        // alphabet symbols have different UTF-8 widths, so the same sweep
+        // also pins byte-border classification and byte-to-char conversion.
+        fn strings(alphabet: &[&str], max_len: usize) -> Vec<String> {
+            let mut strings = vec![String::new()];
+            for len in 1..=max_len {
+                for bits in 0..1usize << len {
+                    strings.push((0..len).map(|i| alphabet[(bits >> i) & 1]).collect());
+                }
+            }
+            strings
+        }
+
+        let texts = strings(&["a", "→"], 6);
+        let needles = strings(&["a", "→"], 4);
+        for text in &texts {
+            for needle in needles.iter().skip(1) {
+                assert_literal_rows_match_the_oracle(text, needle);
+            }
+        }
+    }
+
+    #[test]
+    fn borderless_literal_separators_skip_the_overlapping_pass() {
+        // A needle with no proper border cannot match itself overlappingly,
+        // so its single non-overlapping enumeration already holds every
+        // match: the second pass must not run at all. The seam answers zero
+        // scans and zero KMP steps and the level carries no skip rows. The
+        // seam is live — the bordered test below watches it fire — so these
+        // zeroes are real zeroes, not a dead counter.
+        for separator in [" ", "\n", ". ", "\r\n", ", ", "x", "ab", "→", "ä", "中"] {
+            let text = format!("alpha{separator}beta{separator}gamma{separator}{separator}delta");
+            build_seam::reset();
+            let level = level_from_literal(&text, separator);
+            assert_eq!(
+                build_seam::overlap_scans(),
+                0,
+                "separator {separator:?} ran the overlapping pass"
+            );
+            assert_eq!(
+                build_seam::overlap_steps(),
+                0,
+                "separator {separator:?} took KMP steps"
+            );
+            assert!(
+                !level.cuts.is_empty(),
+                "the pin is vacuous: separator {separator:?} never matched"
+            );
+            assert!(
+                level.skip_starts.is_empty(),
+                "separator {separator:?} built redundant skip rows"
+            );
+        }
+    }
+
+    #[test]
+    fn bordered_literal_separators_run_one_linear_overlapping_pass() {
+        // The adversarial periodic shape: needle "a" * m in "a" * n, the
+        // Theta(n*m) pathology a per-match `memmem::find` restart produced.
+        // The finder jumps to the first match, then the KMP machine consumes
+        // each remaining byte exactly once, so the pass is one scan with
+        // exactly n - m byte transitions — linear, with no restart per
+        // match.
+        let (n, m) = (4096usize, 2048usize);
+        let text = "a".repeat(n);
+        let needle = "a".repeat(m);
+        build_seam::reset();
+        let level = level_from_literal(&text, &needle);
+        assert_eq!(
+            build_seam::overlap_scans(),
+            1,
+            "one overlapping pass expected"
+        );
+        assert_eq!(
+            build_seam::overlap_steps(),
+            n - m,
+            "the KMP machine must consume each byte once, not restart per match"
+        );
+        assert_eq!(
+            level.skip_starts.len(),
+            n - m + 1,
+            "every start is a skip row"
+        );
+        assert_eq!(
+            level.cuts,
+            [(0, m), (m, 2 * m)],
+            "greedy non-overlapping cuts"
+        );
+
+        // The same shape with the non-uniform border of "aba" in
+        // "ababab…": a match every two codepoints, still one pass and one
+        // transition per byte after the first match.
+        let text = "ab".repeat(2048);
+        let needle = "aba";
+        build_seam::reset();
+        let level = level_from_literal(&text, needle);
+        assert_eq!(build_seam::overlap_scans(), 1);
+        assert_eq!(build_seam::overlap_steps(), text.len() - needle.len());
+        let (starts, cuts) = literal_match_rows_reference(&text, needle);
+        assert_eq!(level.skip_starts, starts);
+        assert_eq!(level.cuts, cuts);
+
+        // And the sparse side of the hybrid: with no partial match live, the
+        // SIMD finder carries sparse matches, so a bordered needle's scan
+        // costs one failed probe per gap rather than a byte walk of the
+        // text. Two "abab" matches 1000 bytes apart take exactly one KMP
+        // step over a 2008-byte text.
+        let text = format!("{}abab{}abab", "x".repeat(1000), "x".repeat(1000));
+        build_seam::reset();
+        let level = level_from_literal(&text, "abab");
+        assert_eq!(build_seam::overlap_scans(), 1);
+        assert_eq!(build_seam::overlap_steps(), 1);
+        assert_eq!(level.skip_starts, [(1000, 1004), (2004, 2008)]);
+    }
+
+    #[test]
+    fn overlapping_literal_separators_chunk_identically_to_the_reference() {
+        // The row lists feed the window walk's cut ranking and its
+        // leading-separator skip, so the overlapping needles and
+        // common borderless separators are swept end to end
+        // through the real entry point against the eager reference.
+        let texts = [
+            "First, second, third.\r\nnext, line\r\n\r\naaaa abaaba %%%%ab%%%% abababab",
+            "aabaaabaaaab abababab abab \r\n\r\n, , , ",
+        ];
+        let separator_lists: &[&[Option<&str>]] = &[
+            &[Some("aa")],
+            &[Some("aaa")],
+            &[Some("aba")],
+            &[Some("%%")],
+            &[Some("abab")],
+            &[Some("\r\n"), Some(", ")],
+            &[Some("aa"), Some("aba"), Some("%%")],
+        ];
+        for text in texts {
+            let total = text.chars().count();
+            for separators in separator_lists {
+                for max_chars in [1usize, 2, 3, 4, 5, 7, 11]
+                    .into_iter()
+                    .filter(|&m| m <= total)
+                {
+                    for overlap in [0usize, 1, 2, 3].into_iter().filter(|&o| o < max_chars) {
+                        assert_eq!(
+                            super::chunk_hierarchical(
+                                text,
+                                max_chars,
+                                Some(separators),
+                                overlap,
+                                OverlapBoundary::Grapheme,
+                            ),
+                            chunk_hierarchical_reference(
+                                text,
+                                max_chars,
+                                Some(separators),
+                                overlap,
+                                OverlapBoundary::Grapheme,
+                            ),
+                            "divergence: text={text:?} separators={separators:?} \
+                             max_chars={max_chars} overlap={overlap}"
+                        );
+                    }
+                }
             }
         }
     }

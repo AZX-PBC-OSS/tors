@@ -66,7 +66,7 @@
 //! batteries.
 
 use super::parser::{Ctx, Parser};
-use super::{ObjectBuilder, STRING_DELIMITERS, Value};
+use super::{LINEAR_OBJECT_MAX, ObjectBuilder, STRING_DELIMITERS, Value};
 use crate::json_schema_impl::{
     ObjectSchemaConfig, SchemaRepairer, match_pattern_properties, resolve_parser_object_schema,
 };
@@ -99,21 +99,43 @@ enum EmptyObjectRepair {
 /// parse_object.py's `_finalize_object`: after a schema-guided object parse
 /// closed, enforce `required` (standard mode raises; salvage defers) and
 /// insert declared `default` values for absent optional properties.
+///
+/// Takes the builder (not a finished `Value`) so the default inserts go
+/// through its side index: a finalized `Value::Object` offers only a linear
+/// duplicate scan per insert, which made K defaults O(K·N). The absent-key
+/// and `required` probes use the same index, with a `HashSet` for `required`
+/// past [`LINEAR_OBJECT_MAX`]; key insertion order and duplicate-key
+/// overwrite semantics stay exactly CPython's.
 fn finalize_object(
-    mut obj: Value,
+    mut obj: ObjectBuilder,
     repairer: Option<&SchemaRepairer>,
     schema_config: Option<&ObjectSchemaConfig>,
     path: &str,
 ) -> Result<Value, String> {
     let (repairer, schema_config) = match (repairer, schema_config) {
         (Some(repairer), Some(schema_config)) => (repairer, schema_config),
-        _ => return Ok(obj),
+        _ => return Ok(obj.finish()),
+    };
+
+    // A wide `required` list makes the per-property membership scan
+    // O(required·properties); the set pays for itself past the same
+    // crossover as the builder's own index. The `missing_required` order
+    // stays the schema's `required` order either way.
+    let required_set: Option<std::collections::HashSet<&str>> =
+        if schema_config.required.len() > LINEAR_OBJECT_MAX {
+            Some(schema_config.required.iter().map(String::as_str).collect())
+        } else {
+            None
+        };
+    let is_required = |key: &str| match &required_set {
+        Some(required) => required.contains(key),
+        None => schema_config.required.iter().any(|r| r == key),
     };
 
     let missing_required: Vec<&str> = schema_config
         .required
         .iter()
-        .filter(|key| obj.object_get(key).is_none())
+        .filter(|key| !obj.contains_key(key))
         .map(|key| key.as_str())
         .collect();
     if !missing_required.is_empty() && !repairer.is_salvage() {
@@ -122,7 +144,7 @@ fn finalize_object(
     }
 
     for (key, prop_schema) in &schema_config.properties {
-        if obj.object_get(key).is_some() || schema_config.required.iter().any(|r| r == key) {
+        if obj.contains_key(key) || is_required(key) {
             continue;
         }
         if let Value::Object(entries) = prop_schema
@@ -131,7 +153,7 @@ fn finalize_object(
             // Upstream deep-copies the default via repairer._copy_json_value
             // (a Value tree is already JSON-domain, so clone is that copy
             // and the non-JSON raise arms cannot fire).
-            obj.object_insert(key.to_string(), default.clone());
+            obj.insert(key.to_string(), default.clone());
             repairer.record(
                 "insert_default",
                 &format!("{path}.{key}"),
@@ -142,7 +164,7 @@ fn finalize_object(
             );
         }
     }
-    Ok(obj)
+    Ok(obj.finish())
 }
 
 /// parse_object.py's `_strip_comments_for_empty_object_classification`: a
@@ -279,7 +301,7 @@ impl Parser<'_> {
         path: &str,
     ) -> Result<Value, String> {
         // The builder's side index keeps member insertion O(1) (a linear
-        // object_insert scan is O(n²) on large objects), and the seen set
+        // duplicate-key scan is O(n²) on large objects), and the seen set
         // carries the duplicate-key gate the same way.
         let mut obj = ObjectBuilder::new();
         let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -641,15 +663,10 @@ impl Parser<'_> {
         self.s.insert(self.index + 1, '{');
         // An O(n) buffer splice: the next deadline check must read the
         // clock, keeping the splice-rescan bound tight. It also shifts
-        // every absolute position at/after it, so the parser-level
-        // lookahead memo (pure buffer facts keyed by absolute positions)
-        // is cleared here: with repair_empty_object_result's normalization
-        // splice, one of the two buffer-mutating sites.
+        // every absolute position at/after it and breaks the `raw == s`
+        // invariant, so every buffer-keyed memo is dropped.
         self.force_deadline_check();
-        self.lookahead_cache.clear();
-        // The buffer no longer matches the borrowed source, so the
-        // zero-copy missing-opening-brace probe must not read it.
-        self.raw = None;
+        self.invalidate_buffer_caches();
     }
 
     /// parse_object.py's `_resolve_object_property_schema`: pick the schema
@@ -782,15 +799,10 @@ impl Parser<'_> {
                 .splice(start_index - 1..end_index, normalized_object.chars());
             // An O(n) buffer splice: the next deadline check must read the
             // clock, keeping the reparse bound tight. It also rewrites the
-            // buffer in place, so the parser-level lookahead memo (pure
-            // buffer facts keyed by absolute positions) is cleared here:
-            // with split_object_on_duplicate_key's insert, one of the two
-            // buffer-mutating sites.
+            // buffer in place, so every buffer-keyed memo is dropped and the
+            // zero-copy missing-opening-brace probe stops reading `raw`.
             self.force_deadline_check();
-            self.lookahead_cache.clear();
-            // The buffer no longer matches the borrowed source, so the
-            // zero-copy missing-opening-brace probe must not read it.
-            self.raw = None;
+            self.invalidate_buffer_caches();
             self.index = start_index;
             self.ctx_push(Ctx::ObjectKey);
             let repaired = self.parse_object(schema, path);
@@ -820,13 +832,13 @@ impl Parser<'_> {
                 if key_candidates.len() == items.len() {
                     // dict.fromkeys: the candidate keys in order, every
                     // value null, duplicates collapsed to the first
-                    // occurrence (build through object_insert, which
-                    // updates in place at first position).
-                    let mut set_object = Value::Object(Vec::new());
+                    // occurrence (the builder updates in place at the first
+                    // slot, keeping the append O(1) on wide sets).
+                    let mut set_object = ObjectBuilder::new();
                     for key in key_candidates {
-                        set_object.object_insert(key.to_string(), Value::Null);
+                        set_object.insert(key.to_string(), Value::Null);
                     }
-                    return Ok((true, Some(set_object)));
+                    return Ok((true, Some(set_object.finish())));
                 }
             }
             return Ok((true, Some(set_items)));
@@ -983,7 +995,7 @@ impl Parser<'_> {
         } else {
             None
         };
-        finalize_object(obj.finish(), repairer, schema_config, path)
+        finalize_object(obj, repairer, schema_config, path)
     }
 }
 
@@ -1299,6 +1311,48 @@ mod tests {
             a(vec![a(vec![obj(&[("", s("w]"))])])])
         );
         assert_eq!(parse_ok(r#"x [{\"\":]w]""#), a(vec![obj(&[("", s("w]"))])]));
+    }
+
+    #[test]
+    fn escaped_object_splice_clears_the_fence_closing_quote_cache() {
+        // The first object's value ends with an escaped quote before `}``` `,
+        // reaching `brace_before_code_fence_belongs_to_string` and warming
+        // `fence_closing_quote_cache['"'] = Some((abs_start, None))` because
+        // every subsequent `"` in the initial buffer is backslash-escaped.
+        // The second object then enters `repair_empty_object_result` and
+        // unescapes `\"` -> `"` in place, creating a real closing quote after
+        // its own `}``` ` fence (the `\n` escape keeps the reparsed string on
+        // `scan_string_body`). If the splice did not clear
+        // `fence_closing_quote_cache`, the stale `None` entry would misread
+        // the second fence as closing the object early and truncate `"y\n}```"`
+        // to `"y"`.
+        assert_eq!(
+            parse_ok(r#"[{"a": "\"x\"}```, {\"b\": \"y\n}```\"}"#),
+            a(vec![
+                obj(&[("a", s(r#""x""#))]),
+                obj(&[("b", s("y\n}```"))]),
+            ])
+        );
+    }
+
+    #[test]
+    fn duplicate_key_split_splice_clears_the_parser_lookahead_memo() {
+        // The first object's value contains a `"` inside a compact `[...]`
+        // character class, warming `lookahead_cache` for `']'` with the
+        // initial absolute position of the outer array's closing `]`. The
+        // uncomma'd duplicate `"a"` key then triggers
+        // `split_object_on_duplicate_key`, inserting `{` and shifting the
+        // closing `]` right by one position. The second object's value checks
+        // `quote_belongs_to_regex_character_class` via the same `']'` lookup;
+        // a stale cache entry points at `}` instead of `]`, misclassifying the
+        // interior quote and absorbing the trailing `"}` into the string.
+        assert_eq!(
+            parse_ok(r#"[{"a": "[x" y" "a": "[c" d"}]"#),
+            a(vec![
+                obj(&[("a", s(r#"[x" y"#))]),
+                obj(&[("a", s(r#"[c" d"#))]),
+            ])
+        );
     }
 
     #[test]
@@ -1678,5 +1732,112 @@ mod tests {
                     .to_string()
             )
         );
+    }
+
+    fn repair_with_schema(raw: &str, schema: Value, salvage: bool) -> Result<Value, String> {
+        let cfg = crate::json_repair::RepairConfig {
+            skip_json_loads: true,
+            salvage,
+            schema: Some(schema),
+            ..Default::default()
+        };
+        crate::json_repair::repair(raw, &cfg).map(|(value, _)| value)
+    }
+
+    fn wide_integer_object_schema(width: usize, extra_defaults: bool) -> Value {
+        let required: Vec<String> = (0..width).map(|i| format!("k{i}")).collect();
+        let mut properties: Vec<(String, Value)> = required
+            .iter()
+            .map(|key| (key.clone(), obj(&[("type", s("integer"))])))
+            .collect();
+        if extra_defaults {
+            properties.extend((0..width).map(|i| {
+                (
+                    format!("extra{i}"),
+                    obj(&[("type", s("integer")), ("default", Value::Int(i as i64))]),
+                )
+            }));
+        }
+        obj(&[
+            ("type", s("object")),
+            ("properties", Value::Object(properties)),
+            ("required", a(required.iter().map(|key| s(key)).collect())),
+        ])
+    }
+
+    #[test]
+    fn schema_finalization_keeps_wide_object_order_and_appends_defaults() {
+        // Past the builder's linear threshold and the `required` HashSet
+        // threshold: existing members keep their insertion order (an update
+        // in place must not resurrect an earlier slot), absent optional
+        // defaults append in schema order, and present required keys are not
+        // re-inserted.
+        let width = LINEAR_OBJECT_MAX + 8;
+        let schema = wide_integer_object_schema(width, true);
+        let config = crate::json_schema_impl::object_schema_config(&schema);
+        let repairer = SchemaRepairer::new(
+            Value::Bool(true),
+            false,
+            false,
+            crate::json_repair::NumericLocale::Auto,
+        )
+        .expect("an unconstrained schema is accepted");
+        let mut obj = ObjectBuilder::new();
+        for i in (0..width).rev() {
+            obj.insert(format!("k{i}"), Value::Int(i as i64));
+        }
+
+        let value = finalize_object(obj, Some(&repairer), Some(&config), "$")
+            .expect("every required key is present");
+        let Value::Object(entries) = value else {
+            panic!("expected an object");
+        };
+        let keys: Vec<&str> = entries.iter().map(|(k, _)| k.as_str()).collect();
+        let mut expected: Vec<String> = (0..width).rev().map(|i| format!("k{i}")).collect();
+        expected.extend((0..width).map(|i| format!("extra{i}")));
+        assert_eq!(keys, expected);
+        assert_eq!(
+            entries.first().map(|(_, value)| value),
+            Some(&Value::Int((width - 1) as i64))
+        );
+        assert_eq!(entries[width], ("extra0".to_string(), Value::Int(0)));
+    }
+
+    #[test]
+    fn missing_required_past_the_linear_threshold_keeps_schema_order() {
+        let width = LINEAR_OBJECT_MAX + 8;
+        let schema = wide_integer_object_schema(width, false);
+        let body: Vec<String> = (0..width)
+            .filter(|i| *i != 7 && *i != width - 1)
+            .map(|i| format!("\"k{i}\": {i}"))
+            .collect();
+        let raw = format!("{{{}}}", body.join(", "));
+
+        let err = repair_with_schema(&raw, schema, false).expect_err("missing required keys");
+        assert_eq!(
+            err,
+            format!("Missing required properties at $: k7, k{}", width - 1)
+        );
+    }
+
+    #[test]
+    fn salvage_set_object_builds_wide_keys_without_duplicates() {
+        // The set-like object fallback builds through the same builder: a
+        // wide key set stays O(keys), and a repeated key collapses at its
+        // first position with a null value.
+        let width = LINEAR_OBJECT_MAX + 8;
+        let mut items: Vec<String> = (0..width).map(|i| format!("'k{i}'")).collect();
+        items.push("'k3'".to_string());
+        let raw = format!("{{{}}}", items.join(", "));
+        let schema = obj(&[("type", s("object"))]);
+
+        let value = repair_with_schema(&raw, schema, true).expect("set-like object salvages");
+        let Value::Object(entries) = value else {
+            panic!("expected an object");
+        };
+        let keys: Vec<&str> = entries.iter().map(|(k, _)| k.as_str()).collect();
+        let expected: Vec<String> = (0..width).map(|i| format!("k{i}")).collect();
+        assert_eq!(keys, expected);
+        assert!(entries.iter().all(|(_, value)| *value == Value::Null));
     }
 }

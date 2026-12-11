@@ -279,7 +279,8 @@ fn region_ratio(claim: &[char], window: &[char], deadline: Option<Instant>) -> f
 
 /// A refinement candidate: one coarse window worth re-scanning at fine
 /// stride: its score (for priority and the top-K cut), its char start
-/// (for the fine-range arithmetic) and byte start (the reposition anchor).
+/// (for the fine-range arithmetic) and byte start (the reposition anchor and
+/// the offset its window content is re-read from by [`is_duplicate_window`]).
 /// The truncated tail window competes like any other (score-gated, top-K),
 /// with its range clamped to the last possible region start `n - L`.
 /// `content_hash` dedups identical window contents at admission: a
@@ -740,21 +741,22 @@ fn exceeded_after(started: Instant, deadline_ms: Option<f64>) -> Option<Deadline
 
 /// Whether `window`'s content equals an already-kept candidate's window:
 /// hash-equal candidates are compared char-for-char (re-reading the kept
-/// window from `source` at its char start), so a hash collision never
-/// drops a distinct window. Content-equal windows refine identically, so
-/// the duplicate adds no coverage and its admission would only spend one
-/// of the `REFINE_CANDIDATES` seats on a region the set already holds.
+/// window from `source` at the candidate's own byte offset), so a hash
+/// collision never drops a distinct window. Content-equal windows refine
+/// identically, so the duplicate adds no coverage and its admission would
+/// only spend one of the `REFINE_CANDIDATES` seats on a region the set
+/// already holds.
 fn is_duplicate_window(source: &str, candidates: &[Candidate], window: &[char], l: usize) -> bool {
     let hash = window_hash(window);
     candidates
         .iter()
         .filter(|c| c.content_hash == hash)
         .any(|c| {
-            source
-                .chars()
-                .skip(c.start)
-                .take(l)
-                .eq(window.iter().copied())
+            // `c.byte` is the candidate window's own start, so the slice
+            // begins there (O(1)) instead of re-walking `source` from byte 0;
+            // `Candidate` records it from the same `CharWindows` step that
+            // recorded `c.start`, so the two always name the same position.
+            source[c.byte..].chars().take(l).eq(window.iter().copied())
         })
 }
 
@@ -796,6 +798,103 @@ mod tests {
         for lead in [369, 512, 1023] {
             let source = format!("{}{}{}", "q".repeat(lead), near, "q".repeat(113));
             assert_eq!(is_grounded_fuzzy(claim, &source, 0.85, None), Ok(true));
+        }
+    }
+
+    #[test]
+    fn a_repetitive_multibyte_source_still_finds_its_near_match() {
+        // The same flood geometry as the ASCII case above, over three-byte
+        // UTF-8 chars: the dedup's window comparison has to read each kept
+        // candidate at its own byte offset, which diverges from its char
+        // offset by a factor of three here, so an implementation that mixes
+        // the two coordinates compares the wrong window content (or slices
+        // mid-character) and drops the distinct near-match window the
+        // refinement needs.
+        let claim = "ああああああぱあ＋ああああ"; // 13 chars
+        let near = "ああああああぱあ＋いあああ"; // one substitution at index 9
+        assert_eq!(claim.chars().count(), 13);
+        let source = format!("{}{}{}", "あ".repeat(369), near, "あ".repeat(113));
+        assert_eq!(is_grounded_fuzzy(claim, &source, 0.85, None), Ok(true));
+        assert_eq!(is_grounded_fuzzy(claim, &source, 0.5, None), Ok(true));
+        assert_eq!(is_grounded_fuzzy(claim, &source, 1.0, None), Ok(false));
+        for lead in [369, 512, 1023] {
+            let source = format!("{}{}{}", "あ".repeat(lead), near, "あ".repeat(113));
+            assert_eq!(is_grounded_fuzzy(claim, &source, 0.85, None), Ok(true));
+        }
+    }
+
+    #[test]
+    fn duplicate_window_detection_matches_reading_from_the_candidates_own_start() {
+        // The dedup admission check re-reads each hash-equal candidate's
+        // window from the candidate's own byte offset (a direct slice) rather
+        // than rescanning `source` from byte 0. Both spellings must answer
+        // identically for ASCII, where char and byte offsets coincide, and for
+        // multi-byte UTF-8, where they diverge; the exact char comparison (not
+        // the hash) is what decides.
+        fn read_from_zero(
+            source: &str,
+            candidates: &[Candidate],
+            window: &[char],
+            l: usize,
+        ) -> bool {
+            let hash = window_hash(window);
+            candidates
+                .iter()
+                .filter(|c| c.content_hash == hash)
+                .any(|c| {
+                    source
+                        .chars()
+                        .skip(c.start)
+                        .take(l)
+                        .eq(window.iter().copied())
+                })
+        }
+        for source in [
+            "abababababababababababababab",
+            "日本語日本語日本語日本語日本語",
+            "aébcéaébcéaébcéaébcéaébcéaébcé",
+        ] {
+            let chars: Vec<char> = source.chars().collect();
+            let l = 3usize;
+            // One candidate per window start, with the pair of coordinates the
+            // walker records for that same position.
+            let candidates: Vec<Candidate> = (0..=chars.len() - l)
+                .map(|start| Candidate {
+                    score: 0.0,
+                    start,
+                    byte: source
+                        .char_indices()
+                        .nth(start)
+                        .map_or(source.len(), |(byte, _)| byte),
+                    content_hash: window_hash(&chars[start..start + l]),
+                })
+                .collect();
+            for start in 0..=chars.len() - l {
+                let window = &chars[start..start + l];
+                assert_eq!(
+                    is_duplicate_window(source, &candidates, window, l),
+                    read_from_zero(source, &candidates, window, l),
+                    "{source:?} window at {start}"
+                );
+                assert!(is_duplicate_window(source, &candidates, window, l));
+            }
+            // A candidate whose hash collides with the probe but whose content
+            // differs is kept: the exact comparison is against the candidate's
+            // own window, never against whatever the hash happened to match.
+            let probe = &chars[0..l];
+            let other = (1..=chars.len() - l)
+                .find(|&start| chars[start..start + l] != *probe)
+                .expect("each battery source has at least two distinct windows");
+            let collided = [Candidate {
+                score: 0.0,
+                start: other,
+                byte: source
+                    .char_indices()
+                    .nth(other)
+                    .map_or(source.len(), |(byte, _)| byte),
+                content_hash: window_hash(probe),
+            }];
+            assert!(!is_duplicate_window(source, &collided, probe, l));
         }
     }
 

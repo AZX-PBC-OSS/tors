@@ -343,6 +343,16 @@ impl ObjectBuilder {
         self.entries.last_mut()
     }
 
+    /// CPython `key in dict`: does the key have an entry? Uses the side
+    /// index when it exists, so the check stays O(1) on large objects (the
+    /// schema finalizer asks once per declared property).
+    pub(crate) fn contains_key(&self, key: &str) -> bool {
+        match &self.index {
+            Some(index) => index.contains_key(key),
+            None => self.entries.iter().any(|(k, _)| k == key),
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -359,27 +369,6 @@ impl Default for ObjectBuilder {
 }
 
 impl Value {
-    /// Is this key present? CPython `dict.__contains__`: first occurrence
-    /// position, `None` if absent.
-    pub(crate) fn object_get(&self, key: &str) -> Option<&Value> {
-        match self {
-            Value::Object(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-
-    /// CPython `dict[k] = v`: insert at the end when new, update in place
-    /// (keeping the first-occurrence position) when the key exists.
-    pub(crate) fn object_insert(&mut self, key: String, value: Value) {
-        if let Value::Object(entries) = self
-            && let Some(slot) = entries.iter_mut().find(|(k, _)| *k == key)
-        {
-            slot.1 = value;
-        } else if let Value::Object(entries) = self {
-            entries.push((key, value));
-        }
-    }
-
     /// Python truthiness: `None`/`False`/`0`/`0.0`/`-0.0`/`""`/`[]`/`{}`
     /// are falsy; `float("nan")` is truthy (CPython semantics, which the
     /// top-level multi-value logic depends on).
@@ -878,30 +867,44 @@ mod tests {
     }
 
     #[test]
-    fn object_insert_updates_in_place() {
-        let mut v = Value::Object(vec![
-            ("a".into(), Value::Int(1)),
-            ("b".into(), Value::Int(2)),
-        ]);
-        v.object_insert("a".into(), Value::Int(9));
+    fn object_builder_matches_python_dict_assignment_semantics() {
+        let mut obj = ObjectBuilder::new();
+        obj.insert("a".into(), Value::Int(1));
+        obj.insert("b".into(), Value::Int(2));
+        // An existing key updates in place, keeping its first position.
+        obj.insert("a".into(), Value::Int(9));
+        assert!(obj.contains_key("a"));
+        assert!(obj.contains_key("b"));
+        assert!(!obj.contains_key("zz"));
+        obj.insert("c".into(), Value::Int(3));
         assert_eq!(
-            v,
-            Value::Object(vec![
-                ("a".into(), Value::Int(9)),
-                ("b".into(), Value::Int(2)),
-            ])
-        );
-        v.object_insert("c".into(), Value::Int(3));
-        assert_eq!(
-            v,
+            obj.finish(),
             Value::Object(vec![
                 ("a".into(), Value::Int(9)),
                 ("b".into(), Value::Int(2)),
                 ("c".into(), Value::Int(3)),
             ])
         );
-        assert_eq!(v.object_get("b"), Some(&Value::Int(2)));
-        assert_eq!(v.object_get("zz"), None);
+    }
+
+    #[test]
+    fn object_builder_keeps_order_and_overwrite_slot_past_the_linear_threshold() {
+        let mut obj = ObjectBuilder::new();
+        for i in 0..(LINEAR_OBJECT_MAX + 8) {
+            obj.insert(format!("k{i}"), Value::Int(i as i64));
+        }
+        // Both sides of `LINEAR_OBJECT_MAX` must agree: an overwrite keeps
+        // the first-occurrence slot, an append lands last.
+        obj.insert("k5".into(), Value::Int(-5));
+        obj.insert("k99".into(), Value::Int(99));
+        assert!(obj.contains_key("k5"));
+        assert!(!obj.contains_key("missing"));
+        let Value::Object(entries) = obj.finish() else {
+            panic!("an object builder finishes as a Value::Object");
+        };
+        assert_eq!(entries.len(), LINEAR_OBJECT_MAX + 9);
+        assert_eq!(entries[5], ("k5".into(), Value::Int(-5)));
+        assert_eq!(entries.last(), Some(&("k99".into(), Value::Int(99))));
     }
 
     #[test]

@@ -37,9 +37,13 @@
 //! `aho-corasick` walks are linear, `kv`'s delimiter loop is linear in the
 //! delimiters (plus a bounded backward key comparison over that
 //! delimiter's index bucket), and every maximal charset run — a prefix
-//! tail, a segment run, a delimited part — goes through one per-scan run
-//! memo, so a run is walked forward once for the whole scan rather than
-//! once per candidate start.
+//! tail, a segment run, a delimited part — goes through one per-scan memo.
+//! A memo slot answers from a constant-size sparse record until the work it
+//! has charged passes a budget proportional to the text, then promotes once
+//! to a dense index that answers every later query in one lookup. So a run is
+//! walked a bounded number of times and a chain of parts is walked a bounded
+//! number of times for the whole scan, whatever order candidates ask in, and a
+//! scan that only probes a few positions pays no O(n) table at all.
 //! A rule scan is therefore O(n) and a stage O(n · rules).
 //!
 //! No host callback, no regex engine, no new dependency: `aho-corasick`
@@ -109,6 +113,15 @@
 //! past `max_input_chars` or `max_spans` instead of silently truncating a
 //! report.
 //!
+//! Non-thrashing scans allocate zero dense memo bytes. When a rule's sparse
+//! walk budget is exceeded on adversarial or repetitive text, a thrashing slot
+//! promotes at most once per rule scan to a transient dense table (`~4N` bytes
+//! per promoted charset `RunTable`, `~4N` per promoted `OverlapSuffix`, and up
+//! to `~12N` per promoted `DisjointSuffix` for inputs `< 4 GiB`, dropped as
+//! soon as that rule finishes) to preserve guaranteed O(N) DoS immunity.
+//! Operators bounding worst-case transient memory on untrusted multi-MiB
+//! inputs should set `max_input_chars` (default `None`).
+//!
 //! [`LimitPolicy::Redact`] turns exactly the three bounded-work refusals
 //! (input, character, and span limits) into a fail-closed answer: `scrub`
 //! returns the configured replacement and `contains` answers `true`, while
@@ -121,7 +134,6 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::num::NonZeroUsize;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
 use memchr::memchr2_iter;
@@ -620,7 +632,7 @@ impl Seg {
                 // caller's next segment to decide the rest. Both are
                 // deterministic — no backtracking — and the memo resolves a
                 // run's end in O(1) after its first walk.
-                let available = memo.end(charset, bytes, pos) - pos;
+                let available = memo.end(charset, pos) - pos;
                 if available < *min {
                     return None;
                 }
@@ -651,15 +663,16 @@ impl Seg {
                 trailing_delim,
                 ..
             } => memo.match_delimited(
-                bytes,
                 pos,
                 *delim,
                 charset,
-                *min_parts,
-                *max_parts,
                 *min_part_len,
                 *max_part_len,
-                *trailing_delim,
+                DelimitedWindow {
+                    min_parts: *min_parts,
+                    max_parts: *max_parts,
+                    trailing_delim: *trailing_delim,
+                },
             ),
             Self::Repeat {
                 item,
@@ -711,59 +724,299 @@ impl Seg {
     }
 }
 
-/// The per-scan charset run table: one lazily-filled entry per distinct run
-/// charset in the rule, each holding the bounds of the last run resolved.
+/// Bytes of walking one memo slot may charge before it pays for a transient
+/// dense table (`~4N` bytes per promoted charset `RunTable`, `~4N` per
+/// promoted `OverlapSuffix`, up to `~12N` per promoted `DisjointSuffix` for
+/// inputs `< 4 GiB`, dropped when the rule scan finishes). Above this budget
+/// the table costs less than the walking it replaces and preserves O(N) DoS
+/// immunity; below it the sparse bookkeeping stays a bounded constant per slot
+/// with zero dense allocation. Operators bounding peak transient memory on
+/// untrusted multi-MiB inputs should set `max_input_chars`.
+const MIN_MEMO_BUDGET: usize = 4096;
+
+/// The index a slot table holds where it has no answer.
+const NO_INDEX: usize = usize::MAX;
+
+/// A per-position index table: packed into `u32` whenever the scan's text is
+/// shorter than `u32::MAX` bytes (4 bytes per position instead of 8), with a
+/// seamless `usize` fallback above, so a dense memo is half the size of a
+/// `usize`-backed table.
+enum IndexBuf {
+    Packed(Vec<u32>),
+    Wide(Vec<usize>),
+}
+
+impl IndexBuf {
+    fn new(len: usize, value: usize, compact: bool) -> Self {
+        if compact {
+            Self::Packed(vec![pack(value); len])
+        } else {
+            Self::Wide(vec![value; len])
+        }
+    }
+
+    fn with_capacity(capacity: usize, compact: bool) -> Self {
+        if compact {
+            Self::Packed(Vec::with_capacity(capacity))
+        } else {
+            Self::Wide(Vec::with_capacity(capacity))
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Packed(table) => table.len(),
+            Self::Wide(table) => table.len(),
+        }
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Packed(table) => table.capacity(),
+            Self::Wide(table) => table.capacity(),
+        }
+    }
+
+    fn get(&self, index: usize) -> usize {
+        match self {
+            Self::Packed(table) => table.get(index).map_or(NO_INDEX, |&value| unpack(value)),
+            Self::Wide(table) => table.get(index).copied().unwrap_or(NO_INDEX),
+        }
+    }
+
+    fn set(&mut self, index: usize, value: usize) {
+        match self {
+            Self::Packed(table) => table[index] = pack(value),
+            Self::Wide(table) => table[index] = value,
+        }
+    }
+
+    fn push(&mut self, value: usize) {
+        match self {
+            Self::Packed(table) => table.push(pack(value)),
+            Self::Wide(table) => table.push(value),
+        }
+    }
+}
+
+fn pack(value: usize) -> u32 {
+    if value == NO_INDEX {
+        return u32::MAX;
+    }
+    u32::try_from(value).expect("packed tables only hold indices of a text shorter than u32::MAX")
+}
+
+fn unpack(value: u32) -> usize {
+    if value == u32::MAX {
+        NO_INDEX
+    } else {
+        value as usize
+    }
+}
+
+/// One charset's run cache. Sparse — one remembered run, no heap — until the
+/// bytes it walks pass the scan budget, then a dense backward run-end table
+/// that answers every further query for that charset in one lookup.
+enum RunSlot {
+    Sparse {
+        /// Bounds of the last run resolved, kept so neighbouring and
+        /// retreating queries resolve without re-walking it.
+        last: Option<(usize, usize)>,
+        /// Bytes this slot has walked resolving runs.
+        scanned: usize,
+    },
+    Dense(IndexBuf),
+}
+
+impl RunSlot {
+    fn dense(&self) -> Option<&IndexBuf> {
+        match self {
+            Self::Dense(table) => Some(table),
+            Self::Sparse { .. } => None,
+        }
+    }
+}
+
+/// The per-scan charset run table: one lazily-filled slot per distinct run
+/// charset in the rule. A slot answers from its sparse memo until the walking
+/// it charges passes the scan budget, then promotes once to a dense table — so
+/// the whole scan walks each run a bounded number of times, whatever order its
+/// candidates ask in, and pays at most one O(text) pass per charset it actually
+/// thrashes.
 struct RunTable<'a> {
-    runs: Vec<(Charset, Option<(usize, usize)>)>,
+    slots: Vec<(Charset, RunSlot)>,
     /// The scan's text. The one Unicode-aware class (`non_ws_delim`) decodes
     /// scalars, so it needs a `&str`; re-deriving one from the byte slice at
     /// every run walk would re-validate the WHOLE buffer per candidate — an
     /// O(text) cost at every candidate start, the quadratic shape this memo
     /// exists to remove.
     text: &'a str,
+    /// Bytes of run walking one slot may charge before it goes dense.
+    budget: usize,
+    /// Test-only accounting: bytes walked and dense tables built, so the
+    /// complexity tests can pin the budget and the one-way promotion.
+    #[cfg(test)]
+    scanned: usize,
+    #[cfg(test)]
+    promotions: usize,
 }
 
 impl<'a> RunTable<'a> {
-    fn new(charsets: Vec<Charset>, text: &'a str) -> Self {
+    fn new(charsets: Vec<Charset>, text: &'a str, budget: usize) -> Self {
         Self {
-            runs: charsets
+            slots: charsets
                 .into_iter()
-                .map(|charset| (charset, None))
+                .map(|charset| {
+                    (
+                        charset,
+                        RunSlot::Sparse {
+                            last: None,
+                            scanned: 0,
+                        },
+                    )
+                })
                 .collect(),
             text,
+            budget,
+            #[cfg(test)]
+            scanned: 0,
+            #[cfg(test)]
+            promotions: 0,
         }
     }
 
-    /// The end of the charset run starting at `pos` (memoized when a
-    /// later or earlier position connects to that run), or `pos` outside the class.
-    fn end(&mut self, charset: &Charset, bytes: &[u8], pos: usize) -> usize {
-        let pos = pos.min(bytes.len());
-        let Some(slot) = self.runs.iter().position(|(known, _)| known == charset) else {
-            return run_end(self.text, bytes, pos, charset);
+    fn text(&self) -> &'a str {
+        self.text
+    }
+
+    /// The end of the charset run starting at `pos` (memoized when a later or
+    /// earlier position connects to that run), or `pos` outside the class.
+    fn end(&mut self, charset: &Charset, pos: usize) -> usize {
+        let pos = pos.min(self.text.len());
+        let Some(slot) = self.slots.iter().position(|(known, _)| known == charset) else {
+            return run_end(self.text, self.text.as_bytes(), pos, charset);
         };
-        if let Some((start, end)) = self.runs[slot].1 {
-            if start <= pos && pos < end {
-                return end;
-            }
-            if pos < start {
-                let stop = run_end_until(self.text, bytes, pos, start, charset);
-                if stop == start {
-                    self.runs[slot].1 = Some((pos, end));
-                    return end;
-                }
-                self.runs[slot].1 = Some((pos, stop));
-                return stop;
-            }
+        if let Some(table) = self.slots[slot].1.dense() {
+            return table.get(pos);
         }
-        let end = run_end(self.text, bytes, pos, charset);
-        self.runs[slot].1 = Some((pos, end));
+        // An empty run at the end of the text can never become a useful entry:
+        // answer it without evicting the run a retreating scan is reusing.
+        if pos == self.text.len() {
+            return pos;
+        }
+        let budget = self.budget;
+        let RunSlot::Sparse { last, scanned } = &mut self.slots[slot].1 else {
+            unreachable!("dense slots answer above")
+        };
+        let (end, work, next) = sparse_run_end(self.text, pos, charset, *last);
+        *last = next;
+        *scanned += work;
+        let over_budget = *scanned > budget;
+        #[cfg(test)]
+        {
+            self.scanned += work;
+        }
+        if !over_budget {
+            return end;
+        }
+        let dense = dense_run_table(self.text, charset);
+        debug_assert_eq!(
+            dense.get(pos),
+            end,
+            "the dense run table disagrees with the sparse walk it replaces"
+        );
+        #[cfg(test)]
+        {
+            self.promotions += 1;
+        }
+        self.slots[slot].1 = RunSlot::Dense(dense);
         end
+    }
+
+    /// Force `charset`'s slot dense, so a dense delimited table is built from
+    /// O(1) run lookups rather than charging the sparse walk it supersedes.
+    fn promote(&mut self, charset: &Charset) {
+        let Some(slot) = self.slots.iter().position(|(known, _)| known == charset) else {
+            return;
+        };
+        if self.slots[slot].1.dense().is_some() {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.promotions += 1;
+        }
+        self.slots[slot].1 = RunSlot::Dense(dense_run_table(self.text, charset));
     }
 }
 
+/// One sparse run query: the run's end, the bytes the walk charged, and the
+/// memo entry to keep afterwards. An empty run never replaces a live one.
+fn sparse_run_end(
+    text: &str,
+    pos: usize,
+    charset: &Charset,
+    last: Option<(usize, usize)>,
+) -> (usize, usize, Option<(usize, usize)>) {
+    match last {
+        Some((start, end)) if start <= pos && pos < end => (end, 0, last),
+        Some((start, end)) if pos < start => {
+            // Retreat: walk from `pos` back up to the cached run's start. If it
+            // connects, the cached run already carries the answer.
+            let stop = run_end_until(text, text.as_bytes(), pos, start, charset);
+            if stop == start {
+                (end, stop - pos, Some((pos, end)))
+            } else {
+                let keep = if stop > pos { Some((pos, stop)) } else { last };
+                (stop, stop - pos, keep)
+            }
+        }
+        _ => {
+            let end = run_end(text, text.as_bytes(), pos, charset);
+            let keep = if end > pos { Some((pos, end)) } else { last };
+            (end, end - pos, keep)
+        }
+    }
+}
+
+/// The dense run-end table for one charset: entry `p` is the end of the run
+/// containing byte `p`, so every query is one lookup. Built in one backward
+/// pass — a run walk is forward-only, its end is therefore already known when
+/// its start is reached.
+fn dense_run_table(text: &str, charset: &Charset) -> IndexBuf {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut table = IndexBuf::new(len + 1, 0, len < u32::MAX as usize);
+    table.set(len, len);
+    if matches!(charset, Charset::NonWsDelim) {
+        let mut end = len;
+        for (index, scalar) in text.char_indices().rev() {
+            let stop = is_python_space(scalar) || matches!(scalar, ',' | ';' | '"' | '\'' | '\\');
+            if stop {
+                end = index;
+            }
+            // A byte inside a scalar is not a run start of its own, so its
+            // entry answers itself: every lookup stays at or past its position.
+            for byte in index..index + scalar.len_utf8() {
+                table.set(byte, end.max(byte));
+            }
+        }
+    } else {
+        let mut end = len;
+        for index in (0..len).rev() {
+            if !charset.contains(bytes[index]) {
+                end = index;
+            }
+            table.set(index, end);
+        }
+    }
+    table
+}
+
 /// The geometry key of one `Seg::Delimited` chain cache: parts depend only on
-/// `(delim, charset, min_part_len, max_part_len)`, while `min_parts`,
-/// `max_parts`, and `trailing_delim` only slice or extend the resulting chain.
+/// `(delim, charset, min_part_len, max_part_len)`, which is why the per-query
+/// slicing lives in [`DelimitedWindow`] instead.
 #[derive(Clone, PartialEq, Eq)]
 struct DelimitedKey {
     delim: u8,
@@ -772,203 +1025,323 @@ struct DelimitedKey {
     max_part_len: Option<usize>,
 }
 
-/// One memoized chain of delimiter-separated parts: `starts[j]..ends[j]` is
-/// the j-th part, with `bytes[ends[j]] == delim` and `starts[j + 1] == ends[j] + 1`
-/// for every `j + 1 < starts.len()`. `complete` is true once the chain reached
-/// its natural end (no further valid part follows `ends.last()`).
-#[derive(Default)]
-struct DelimitedChain {
-    starts: Vec<usize>,
-    ends: Vec<usize>,
-    complete: bool,
+/// Which parts of a chain one query keeps. Two segments over the same geometry
+/// share a cache slot because these only slice or extend the chain it builds.
+#[derive(Clone, Copy)]
+struct DelimitedWindow {
+    min_parts: usize,
+    max_parts: Option<usize>,
+    trailing_delim: bool,
 }
 
-impl DelimitedChain {
-    fn reset(&mut self, start: usize, end: usize) {
-        self.starts.clear();
-        self.ends.clear();
-        self.starts.push(start);
-        self.ends.push(end);
-        self.complete = false;
-    }
+/// One `Delimited` geometry's chain cache: the parts it walks until that work
+/// passes the scan budget, then the dense table that answers every further
+/// query in one lookup. Promotion is one-way and happens at most once.
+enum DelimitedSlot {
+    Sparse { walked: usize },
+    Disjoint(DisjointSuffix),
+    Overlap(OverlapSuffix),
+}
 
-    fn extend_to(
-        &mut self,
-        from: usize,
-        max_parts: Option<usize>,
-        bytes: &[u8],
-        key: &DelimitedKey,
-        runs: &mut RunTable<'_>,
-    ) {
-        while !self.complete && max_parts.is_none_or(|limit| self.starts.len() - from < limit) {
-            let last_end = *self.ends.last().expect("delimited chain is non-empty");
-            if bytes.get(last_end) != Some(&key.delim) {
-                self.complete = true;
-                break;
+impl DelimitedSlot {
+    /// Test-only: has this slot promoted to its dense table? The complexity
+    /// tests read the promotion through this one accessor rather than matching
+    /// the variant at every assertion site.
+    #[cfg(test)]
+    fn is_dense(&self) -> bool {
+        !matches!(self, Self::Sparse { .. })
+    }
+}
+
+/// Dense answer table for a `Delimited` whose delimiter is outside its part
+/// charset, so parts are disjoint charset runs and a chain is parts joined by
+/// exactly one delimiter byte each.
+///
+/// Every char boundary that starts a valid part is a node, in text order, and a
+/// chain is a *consecutive* run of nodes — so a node's chain is the ordinal
+/// slice `ordinal..=chain_last` and the `k`-th part's end is one indexed read.
+/// That keeps an arbitrary `max_parts` O(1) without duplicating chain suffixes.
+struct DisjointSuffix {
+    /// Ordinal of the part covering each byte position, or [`NO_INDEX`].
+    node: IndexBuf,
+    /// End of each node's part.
+    ends: IndexBuf,
+    /// Ordinal of the last node in each node's chain.
+    chain_last: IndexBuf,
+    min_part_len: usize,
+}
+
+impl DisjointSuffix {
+    /// One forward pass over the text's char boundaries. A boundary inside an
+    /// already-built part is memoized only when its own part reaches the same
+    /// end (it then has the same chain); otherwise it starts a node of its own,
+    /// which is exactly what a capped part length inside a longer run produces.
+    fn build(text: &str, key: &DelimitedKey, runs: &mut RunTable<'_>) -> Self {
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let compact = len < u32::MAX as usize;
+        let mut node = IndexBuf::new(len + 1, NO_INDEX, compact);
+        // There is at most one node per byte. Pre-sizing keeps geometric Vec
+        // growth from pushing the packed three-table layout past its 12N budget.
+        let mut ends = IndexBuf::with_capacity(len, compact);
+        let mut pos = 0;
+        while pos < len {
+            if node.get(pos) == NO_INDEX {
+                let part = part_len_at(pos, &key.charset, key.max_part_len, runs);
+                if part >= key.min_part_len {
+                    let end = pos + part;
+                    let ordinal = ends.len();
+                    ends.push(end);
+                    node.set(pos, ordinal);
+                    let mut inner = next_boundary(text, pos);
+                    while inner < end
+                        && part_len_at(inner, &key.charset, key.max_part_len, runs) == end - inner
+                    {
+                        node.set(inner, ordinal);
+                        inner = next_boundary(text, inner);
+                    }
+                }
             }
-            let next_start = last_end + 1;
-            let next_len = part_len_at(bytes, next_start, &key.charset, key.max_part_len, runs);
-            if next_len < key.min_part_len {
-                self.complete = true;
-                break;
-            }
-            self.starts.push(next_start);
-            self.ends.push(next_start + next_len);
+            pos = next_boundary(text, pos);
+        }
+        // Backward: a node continues into its successor only through the one
+        // delimiter byte that separates them, so every chain resolves in one
+        // pass over the nodes.
+        let mut chain_last = IndexBuf::new(ends.len(), NO_INDEX, compact);
+        for ordinal in (0..ends.len()).rev() {
+            let end = ends.get(ordinal);
+            let continues = bytes.get(end) == Some(&key.delim) && node.get(end + 1) == ordinal + 1;
+            let last = if continues {
+                chain_last.get(ordinal + 1)
+            } else {
+                ordinal
+            };
+            chain_last.set(ordinal, last);
+        }
+        Self {
+            node,
+            ends,
+            chain_last,
+            min_part_len: key.min_part_len,
         }
     }
 
-    fn finish(
+    fn match_at(
         &self,
-        from: usize,
-        min_parts: usize,
-        max_parts: Option<usize>,
-        trailing_delim: bool,
-        delim: u8,
         bytes: &[u8],
+        pos: usize,
+        delim: u8,
+        window: DelimitedWindow,
     ) -> Option<usize> {
-        let available = self.starts.len() - from;
-        if available < min_parts {
+        let ordinal = self.node.get(pos);
+        if ordinal == NO_INDEX {
             return None;
         }
-        let used = match max_parts {
-            Some(limit) => available.min(limit),
-            None => available,
-        };
-        let last = from + used - 1;
-        let mut end = self.ends[last];
-        if trailing_delim && bytes.get(end) == Some(&delim) {
+        if self.ends.get(ordinal).saturating_sub(pos) < self.min_part_len {
+            return None;
+        }
+        let available = self.chain_last.get(ordinal) - ordinal + 1;
+        if available < window.min_parts {
+            return None;
+        }
+        let used = window
+            .max_parts
+            .map_or(available, |limit| available.min(limit));
+        let mut end = self.ends.get(ordinal + used - 1);
+        if window.trailing_delim && bytes.get(end) == Some(&delim) {
             end += 1;
         }
         Some(end)
     }
 }
 
-/// Hard cap on residue slots kept by one overlapping `Delimited` cache.
-/// At 32 bytes per `Option<StrideChain>`, 65,536 slots cap memory at 2 MiB
-/// even for adversarial `max_part_len` values on multi-megabyte inputs; for
-/// typical `max_part_len` (e.g. 4..=64) only `max_part_len + 1` slots
-/// (hundreds of bytes) are allocated.
-const MAX_OVERLAPPING_RESIDUES: usize = 65_536;
-
-/// One constant-stride chain of delimiter-separated parts where `delim` lies
-/// inside `charset` and `max_part_len == Some(cap)`:
-/// - `stride = cap + 1`.
-/// - Every non-final part `j` (`0 <= j < count - 1`) starts at
-///   `first_start + j * stride`, has exact length `cap` (because `delim` is
-///   ASCII and inside `charset`, so `floor_char_boundary` can never back off
-///   onto `delim`), and is followed by `delim` at `first_start + j * stride + cap`.
-/// - The final part `count - 1` starts at `first_start + (count - 1) * stride`
-///   and ends at `final_end`.
-/// - `complete` is true once no further valid part can follow `final_end`.
-#[derive(Clone, Copy, Debug)]
-struct StrideChain {
-    first_start: usize,
-    count: NonZeroUsize,
-    final_end: usize,
-    complete: bool,
+/// Dense answer table for a `Delimited` whose delimiter is inside its part
+/// charset with a capped part length. Every part but the last then has exact
+/// length `max_part_len` — `delim` is ASCII and inside the charset, so the
+/// char-boundary floor can never back off onto it — and is followed by the one
+/// delimiter the next part starts after: a constant stride of
+/// `max_part_len + 1`. So per position a chain is fully described by how many
+/// parts it holds; its last part starts at `pos + (count - 1) * stride` and
+/// its end comes from one O(1) lookup against the already-promoted dense
+/// `RunTable`.
+struct OverlapSuffix {
+    /// Parts in the chain starting at each position; 0 where no part starts (in
+    /// particular wherever the first part is shorter than `min_part_len`).
+    count: IndexBuf,
+    /// `max_part_len + 1`.
+    stride: usize,
 }
 
-impl StrideChain {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors StrideChain extension inputs directly without a throwaway context struct"
-    )]
-    fn extend_to(
-        &mut self,
-        from: usize,
-        max_parts: Option<usize>,
-        stride: usize,
-        cap: usize,
-        bytes: &[u8],
-        key: &DelimitedKey,
-        runs: &mut RunTable<'_>,
-    ) {
-        while !self.complete && max_parts.is_none_or(|limit| self.count.get() - from < limit) {
-            let last_end = self.final_end;
-            if bytes.get(last_end) != Some(&key.delim) {
-                self.complete = true;
-                break;
+impl OverlapSuffix {
+    /// One backward pass over the text's char boundaries: a position continues
+    /// its successor's chain when its part is full-length and the delimiter
+    /// that would separate them is where the stride puts it.
+    fn build(text: &str, key: &DelimitedKey, cap: usize, runs: &mut RunTable<'_>) -> Self {
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let compact = len < u32::MAX as usize;
+        let mut count = IndexBuf::new(len + 1, 0, compact);
+        for (pos, _) in text.char_indices().rev() {
+            let part = part_len_at(pos, &key.charset, key.max_part_len, runs);
+            if part < key.min_part_len {
+                continue;
             }
-            let next_start = last_end + 1;
-            let next_len = part_len_at(bytes, next_start, &key.charset, key.max_part_len, runs);
-            if next_len < key.min_part_len {
-                self.complete = true;
-                break;
+            let end = pos + part;
+            if part == cap && bytes.get(end) == Some(&key.delim) && count.get(end + 1) > 0 {
+                count.set(pos, count.get(end + 1) + 1);
+            } else {
+                count.set(pos, 1);
             }
-            debug_assert_eq!(
-                last_end,
-                self.first_start + (self.count.get() - 1) * stride + cap
-            );
-            debug_assert_eq!(next_start, self.first_start + self.count.get() * stride);
-            self.count = NonZeroUsize::new(self.count.get() + 1).expect("chain count overflow");
-            self.final_end = next_start + next_len;
+        }
+        Self {
+            count,
+            stride: cap + 1,
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors DelimitedChain::finish directly for parity"
-    )]
-    fn finish(
+    fn match_at(
         &self,
-        from: usize,
-        min_parts: usize,
-        max_parts: Option<usize>,
-        stride: usize,
-        cap: usize,
-        trailing_delim: bool,
-        delim: u8,
         bytes: &[u8],
+        pos: usize,
+        delim: u8,
+        charset: &Charset,
+        window: DelimitedWindow,
+        runs: &mut RunTable<'_>,
     ) -> Option<usize> {
-        let total = self.count.get();
-        let available = total - from;
-        if available < min_parts {
+        let available = self.count.get(pos);
+        if available < window.min_parts {
             return None;
         }
-        let used = match max_parts {
-            Some(limit) => available.min(limit),
-            None => available,
-        };
-        let last = from + used - 1;
-        let mut end = if last + 1 == total {
-            self.final_end
+        let used = window
+            .max_parts
+            .map_or(available, |limit| available.min(limit));
+        let mut end = if used == available {
+            let last_start = pos.checked_add((available - 1).checked_mul(self.stride)?)?;
+            last_start + part_len_at(last_start, charset, Some(self.stride - 1), runs)
         } else {
-            self.first_start + last * stride + cap
+            pos.checked_add((used - 1).checked_mul(self.stride)?)?
+                .checked_add(self.stride - 1)?
         };
-        if trailing_delim && bytes.get(end) == Some(&delim) {
+        if window.trailing_delim && bytes.get(end) == Some(&delim) {
             end += 1;
         }
         Some(end)
     }
 }
 
-/// Per-`Delimited` chain cache. When `delim` is outside `charset`, consecutive
-/// chains occupy disjoint byte intervals so one active chain suffices; when
-/// `delim` lies inside `charset` AND `max_part_len` caps parts, every non-final
-/// part has exact stride `max_part_len + 1`, so one compact 32-byte
-/// [`StrideChain`] per stride residue (capped at [`MAX_OVERLAPPING_RESIDUES`])
-/// keeps both time O(n) and memory strictly bounded.
-enum DelimitedCache {
-    Disjoint(DelimitedChain),
-    Overlapping(Vec<Option<StrideChain>>),
+/// One walk of a delimited chain from `pos`, bounded to `allowed` parts.
+/// Returns the walk's answer and the parts it consumed, or gives up the moment
+/// it crosses the caller's budget so a thrashed slot cannot spend a whole
+/// document walking before it promotes.
+enum DelimitedWalk {
+    Done(Option<usize>, usize),
+    OverBudget,
 }
 
-/// The per-scan memo of maximal charset runs and delimited part chains: one
-/// lazily-filled run entry per distinct charset in the rule plus one chain
-/// cache per distinct `Delimited` geometry. Each charset run and each
-/// delimiter-separated part run is therefore walked forward once for the whole
-/// scan rather than once per candidate start, keeping both `segment` and
-/// `context` rules strictly O(n).
+fn walk_delimited(
+    bytes: &[u8],
+    pos: usize,
+    key: &DelimitedKey,
+    window: DelimitedWindow,
+    allowed: usize,
+    runs: &mut RunTable<'_>,
+) -> DelimitedWalk {
+    let mut at = pos;
+    let mut parts = 0usize;
+    loop {
+        if parts >= allowed {
+            return DelimitedWalk::OverBudget;
+        }
+        let len = part_len_at(at, &key.charset, key.max_part_len, runs);
+        if len < key.min_part_len {
+            break;
+        }
+        parts += 1;
+        at += len;
+        if bytes.get(at) != Some(&key.delim) {
+            break;
+        }
+        if window.max_parts.is_some_and(|limit| parts >= limit) {
+            if window.trailing_delim && runs.text().is_char_boundary(at + 1) {
+                at += 1;
+            }
+            break;
+        }
+        if parts >= allowed {
+            return DelimitedWalk::OverBudget;
+        }
+        if part_len_at(at + 1, &key.charset, key.max_part_len, runs) >= key.min_part_len {
+            at += 1;
+        } else {
+            // A non-ASCII delimiter byte can end inside a scalar. Leave that
+            // byte unconsumed rather than returning an unsliceable match end.
+            if window.trailing_delim && runs.text().is_char_boundary(at + 1) {
+                at += 1;
+            }
+            break;
+        }
+    }
+    let end = if parts < window.min_parts {
+        None
+    } else {
+        Some(at)
+    };
+    DelimitedWalk::Done(end, parts)
+}
+
+/// The next char boundary after `pos`: at most three bytes ahead in UTF-8.
+fn next_boundary(text: &str, pos: usize) -> usize {
+    let mut next = pos + 1;
+    while next < text.len() && !text.is_char_boundary(next) {
+        next += 1;
+    }
+    next
+}
+
+/// The per-rule-scan memo of maximal charset runs and delimited part chains:
+/// one lazily-filled run slot per distinct charset in the rule plus one chain
+/// slot per distinct `Delimited` geometry. Non-thrashing scans allocate zero
+/// dense bytes; each thrashing slot promotes at most once per rule scan to a
+/// transient dense table (`~4N` bytes per promoted charset `RunTable`, `~4N`
+/// per promoted `OverlapSuffix`, up to `~12N` per promoted `DisjointSuffix`
+/// for inputs `< 4 GiB`, dropped when that rule finishes) — keeping both
+/// `segment` and `context` rules strictly O(N) whatever order their candidates
+/// ask in. Operators bounding peak transient memory on untrusted multi-MiB
+/// inputs should set `max_input_chars` (default `None`).
 struct RunMemo<'a> {
     runs: RunTable<'a>,
-    delimited: Vec<(DelimitedKey, DelimitedCache)>,
+    delimited: Vec<(DelimitedKey, DelimitedSlot)>,
+    /// Parts one delimited slot may walk before it goes dense.
+    delimited_budget: usize,
+    /// Test-only accounting, so the complexity tests can pin the budget and
+    /// the one-way promotion of both slot kinds.
+    #[cfg(test)]
+    walked: usize,
+    #[cfg(test)]
+    promotions: usize,
 }
 
 impl<'a> RunMemo<'a> {
     fn new(charsets: Vec<Charset>, text: &'a str) -> Self {
+        let run_budget = text.len().max(MIN_MEMO_BUDGET);
+        let delimited_budget = text.len().saturating_mul(2).max(MIN_MEMO_BUDGET);
+        Self::with_budgets(charsets, text, run_budget, delimited_budget)
+    }
+
+    fn with_budgets(
+        charsets: Vec<Charset>,
+        text: &'a str,
+        run_budget: usize,
+        delimited_budget: usize,
+    ) -> Self {
         Self {
-            runs: RunTable::new(charsets, text),
+            runs: RunTable::new(charsets, text, run_budget),
             delimited: Vec::new(),
+            delimited_budget,
+            #[cfg(test)]
+            walked: 0,
+            #[cfg(test)]
+            promotions: 0,
         }
     }
 
@@ -979,34 +1352,30 @@ impl<'a> RunMemo<'a> {
 
     /// The end of the charset run starting at `pos` (memoized when a
     /// later position lies inside that run), or `pos` outside the class.
-    fn end(&mut self, charset: &Charset, bytes: &[u8], pos: usize) -> usize {
-        self.runs.end(charset, bytes, pos)
+    fn end(&mut self, charset: &Charset, pos: usize) -> usize {
+        self.runs.end(charset, pos)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors Seg::Delimited fields directly to avoid intermediate wrapper churn"
-    )]
+    /// Match one `Delimited` segment at `pos` against the scan's own text (the
+    /// memo is built over it, so the bytes are never a second input).
     fn match_delimited(
         &mut self,
-        bytes: &[u8],
         pos: usize,
         delim: u8,
         charset: &Charset,
-        min_parts: usize,
-        max_parts: Option<usize>,
         min_part_len: usize,
         max_part_len: Option<usize>,
-        trailing_delim: bool,
+        window: DelimitedWindow,
     ) -> Option<usize> {
+        let bytes = self.runs.text().as_bytes();
         let delim_in_charset = delim.is_ascii() && charset.contains_char(delim as char);
         // If the delimiter is itself in `charset` and parts are uncapped (or
         // capped at or beyond the entire input), the first part consumes every
         // delimiter byte in the run, so at most one part can ever match and no
         // delimiter can follow it.
         if delim_in_charset && max_part_len.is_none_or(|cap| cap >= bytes.len()) {
-            let len = part_len_at(bytes, pos, charset, max_part_len, &mut self.runs);
-            return if len < min_part_len || min_parts > 1 {
+            let len = part_len_at(pos, charset, max_part_len, &mut self.runs);
+            return if len < min_part_len || window.min_parts > 1 {
                 None
             } else {
                 Some(pos + len)
@@ -1026,221 +1395,79 @@ impl<'a> RunMemo<'a> {
                     min_part_len,
                     max_part_len,
                 };
-                let cache = if delim_in_charset {
-                    DelimitedCache::Overlapping(Vec::new())
-                } else {
-                    DelimitedCache::Disjoint(DelimitedChain::default())
-                };
-                self.delimited.push((key, cache));
+                self.delimited
+                    .push((key, DelimitedSlot::Sparse { walked: 0 }));
                 self.delimited.len() - 1
             }
         };
-        let (key, cache) = &mut self.delimited[slot];
-        match cache {
-            DelimitedCache::Disjoint(chain) => match_delimited_disjoint(
-                chain,
-                bytes,
-                pos,
-                min_parts,
-                max_parts,
-                trailing_delim,
-                key,
-                &mut self.runs,
-            ),
-            DelimitedCache::Overlapping(slots) => match_delimited_overlapping(
-                slots,
-                bytes,
-                pos,
-                min_parts,
-                max_parts,
-                trailing_delim,
-                key,
-                &mut self.runs,
-            ),
-        }
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper factoring the disjoint-delimiter memo arm"
-)]
-fn match_delimited_disjoint(
-    chain: &mut DelimitedChain,
-    bytes: &[u8],
-    pos: usize,
-    min_parts: usize,
-    max_parts: Option<usize>,
-    trailing_delim: bool,
-    key: &DelimitedKey,
-    runs: &mut RunTable<'_>,
-) -> Option<usize> {
-    let idx = chain.starts.partition_point(|&s| s <= pos);
-    if idx > 0 {
-        let j = idx - 1;
-        if pos == chain.starts[j] {
-            chain.extend_to(j, max_parts, bytes, key, runs);
-            return chain.finish(j, min_parts, max_parts, trailing_delim, key.delim, bytes);
-        }
-        if pos < chain.ends[j] {
-            let len = part_len_at(bytes, pos, &key.charset, key.max_part_len, runs);
-            if len < key.min_part_len {
-                return None;
+        let (dense, result) = {
+            let (key, state) = &mut self.delimited[slot];
+            match state {
+                DelimitedSlot::Disjoint(dense) => {
+                    return dense.match_at(bytes, pos, delim, window);
+                }
+                DelimitedSlot::Overlap(dense) => {
+                    return dense.match_at(bytes, pos, delim, &key.charset, window, &mut self.runs);
+                }
+                DelimitedSlot::Sparse { walked } => {
+                    // `Seg::validate` permits non-ASCII `delim` bytes in Rust.
+                    // A non-ASCII delimiter byte can neither guarantee a char
+                    // boundary at `end + 1` nor satisfy the dense stride
+                    // invariants below, so this `delim.is_ascii()` guard is
+                    // load-bearing: it keeps non-ASCII delimiter walks on the
+                    // exact char-boundary-safe sparse path (O(1) per part once
+                    // runs are memoized) instead of promoting into an unsound
+                    // dense table.
+                    let allowed = if key.delim.is_ascii() {
+                        self.delimited_budget.saturating_sub(*walked)
+                    } else {
+                        usize::MAX
+                    };
+                    match walk_delimited(bytes, pos, key, window, allowed, &mut self.runs) {
+                        DelimitedWalk::Done(result, work) => {
+                            *walked += work;
+                            #[cfg(test)]
+                            {
+                                self.walked += work;
+                            }
+                            return result;
+                        }
+                        DelimitedWalk::OverBudget => {
+                            #[cfg(test)]
+                            {
+                                self.walked += allowed;
+                            }
+                            *walked = self.delimited_budget;
+                        }
+                    }
+                    // Promote once: the run slot first, so the table is built
+                    // from O(1) run lookups rather than the sparse walk it
+                    // supersedes.
+                    self.runs.promote(&key.charset);
+                    let text = self.runs.text();
+                    if delim_in_charset {
+                        let cap = max_part_len.expect(
+                            "an uncapped in-charset delimiter takes the single-part answer above",
+                        );
+                        let dense = OverlapSuffix::build(text, key, cap, &mut self.runs);
+                        let result =
+                            dense.match_at(bytes, pos, delim, &key.charset, window, &mut self.runs);
+                        (DelimitedSlot::Overlap(dense), result)
+                    } else {
+                        let dense = DisjointSuffix::build(text, key, &mut self.runs);
+                        let result = dense.match_at(bytes, pos, delim, window);
+                        (DelimitedSlot::Disjoint(dense), result)
+                    }
+                }
             }
-            if pos + len == chain.ends[j] {
-                chain.extend_to(j, max_parts, bytes, key, runs);
-                return chain.finish(j, min_parts, max_parts, trailing_delim, key.delim, bytes);
-            }
-        }
-    }
-    let first_len = part_len_at(bytes, pos, &key.charset, key.max_part_len, runs);
-    if first_len < key.min_part_len {
-        return None;
-    }
-    let first_end = pos + first_len;
-    if max_parts == Some(1) || bytes.get(first_end) != Some(&key.delim) {
-        if min_parts > 1 {
-            return None;
-        }
-        let mut end = first_end;
-        if trailing_delim && bytes.get(end) == Some(&key.delim) {
-            end += 1;
-        }
-        return Some(end);
-    }
-    let second_start = first_end + 1;
-    let second_len = part_len_at(bytes, second_start, &key.charset, key.max_part_len, runs);
-    if second_len < key.min_part_len {
-        if min_parts > 1 {
-            return None;
-        }
-        let mut end = first_end;
-        if trailing_delim {
-            end += 1;
-        }
-        return Some(end);
-    }
-    chain.reset(pos, first_end);
-    chain.starts.push(second_start);
-    chain.ends.push(second_start + second_len);
-    chain.extend_to(0, max_parts, bytes, key, runs);
-    chain.finish(0, min_parts, max_parts, trailing_delim, key.delim, bytes)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper factoring the overlapping-delimiter memo arm"
-)]
-fn match_delimited_overlapping(
-    slots: &mut Vec<Option<StrideChain>>,
-    bytes: &[u8],
-    pos: usize,
-    min_parts: usize,
-    max_parts: Option<usize>,
-    trailing_delim: bool,
-    key: &DelimitedKey,
-    runs: &mut RunTable<'_>,
-) -> Option<usize> {
-    let cap = key
-        .max_part_len
-        .expect("overlapping delimited cache requires max_part_len");
-    let stride = cap + 1;
-    let table_len = stride.min(bytes.len() + 1).min(MAX_OVERLAPPING_RESIDUES);
-    let slot_idx = (pos % stride) % table_len;
-
-    if let Some(chain) = slots.get_mut(slot_idx).and_then(Option::as_mut) {
-        let last_start = chain.first_start + (chain.count.get() - 1) * stride;
-        if pos >= chain.first_start
-            && pos <= last_start
-            && (pos - chain.first_start).is_multiple_of(stride)
+        };
+        #[cfg(test)]
         {
-            let j = (pos - chain.first_start) / stride;
-            chain.extend_to(j, max_parts, stride, cap, bytes, key, runs);
-            return chain.finish(
-                j,
-                min_parts,
-                max_parts,
-                stride,
-                cap,
-                trailing_delim,
-                key.delim,
-                bytes,
-            );
+            self.promotions += 1;
         }
-        // Backward sweep: `pos` sits one stride immediately before `chain.first_start`.
-        if pos.checked_add(stride) == Some(chain.first_start) {
-            let first_len = part_len_at(bytes, pos, &key.charset, key.max_part_len, runs);
-            if first_len == cap && bytes.get(pos + cap) == Some(&key.delim) {
-                chain.first_start = pos;
-                chain.count =
-                    NonZeroUsize::new(chain.count.get() + 1).expect("chain count overflow");
-                chain.extend_to(0, max_parts, stride, cap, bytes, key, runs);
-                return chain.finish(
-                    0,
-                    min_parts,
-                    max_parts,
-                    stride,
-                    cap,
-                    trailing_delim,
-                    key.delim,
-                    bytes,
-                );
-            }
-        }
+        self.delimited[slot].1 = dense;
+        result
     }
-
-    let first_len = part_len_at(bytes, pos, &key.charset, key.max_part_len, runs);
-    if first_len < key.min_part_len {
-        return None;
-    }
-    let first_end = pos + first_len;
-    if max_parts == Some(1) || bytes.get(first_end) != Some(&key.delim) {
-        if min_parts > 1 {
-            return None;
-        }
-        let mut end = first_end;
-        if trailing_delim && bytes.get(end) == Some(&key.delim) {
-            end += 1;
-        }
-        return Some(end);
-    }
-    let second_start = first_end + 1;
-    let second_len = part_len_at(bytes, second_start, &key.charset, key.max_part_len, runs);
-    if second_len < key.min_part_len {
-        if min_parts > 1 {
-            return None;
-        }
-        let mut end = first_end;
-        if trailing_delim {
-            end += 1;
-        }
-        return Some(end);
-    }
-
-    if slots.is_empty() {
-        slots.resize(table_len, None);
-    }
-    debug_assert_eq!(first_len, cap);
-    debug_assert_eq!(second_start, pos + stride);
-    let mut chain = StrideChain {
-        first_start: pos,
-        count: NonZeroUsize::new(2).expect("2 is non-zero"),
-        final_end: second_start + second_len,
-        complete: false,
-    };
-    chain.extend_to(0, max_parts, stride, cap, bytes, key, runs);
-    let result = chain.finish(
-        0,
-        min_parts,
-        max_parts,
-        stride,
-        cap,
-        trailing_delim,
-        key.delim,
-        bytes,
-    );
-    slots[slot_idx] = Some(chain);
-    result
 }
 
 /// The end of the charset run starting at `pos`.
@@ -1283,18 +1510,26 @@ fn floor_char_boundary(text: &str, mut pos: usize) -> usize {
 /// The length of the part run at `pos`: charset bytes, capped at
 /// `max_part_len`, never splitting a Unicode scalar.
 fn part_len_at(
-    bytes: &[u8],
     pos: usize,
     charset: &Charset,
     max_part_len: Option<usize>,
     runs: &mut RunTable<'_>,
 ) -> usize {
-    let available = runs.end(charset, bytes, pos) - pos;
+    let pos = pos.min(runs.text.len());
+    // A non-ASCII delimiter byte can leave the continuation probe inside a
+    // scalar. No part can start there, and the run walker requires a boundary.
+    if !runs.text().is_char_boundary(pos) {
+        return 0;
+    }
+    let available = runs.end(charset, pos).saturating_sub(pos);
     let len = match max_part_len {
         Some(limit) => available.min(limit),
         None => available,
     };
-    floor_char_boundary(runs.text, pos + len) - pos
+    // `pos` is a char boundary for every position a rule can produce, but a
+    // non-ASCII delimiter byte can continue a chain at one that is not, and the
+    // floor must never walk back past the start it is measuring from.
+    floor_char_boundary(runs.text, pos + len).max(pos) - pos
 }
 
 /// Match a segment sequence at `pos`: the concatenation, with the single
@@ -2815,12 +3050,29 @@ impl CompiledRedactor {
     pub fn scrub_report(&self, text: &str) -> Result<Report> {
         self.check_input_chars(text)?;
         let (scrubbed, collected) = self.pipeline(text)?;
+        // Counts are one entry per distinct rule name, in the order each name
+        // first fires, with rules that share a name merging into one entry. A
+        // report that redacted nothing builds neither lookup table.
         let mut counts: Vec<(String, usize)> = Vec::new();
-        for span in &collected {
-            let name = &self.rules[span.rule].name;
-            match counts.iter_mut().find(|(known, _)| known == name) {
-                Some((_, count)) => *count += 1,
-                None => counts.push((name.clone(), 1)),
+        if !collected.is_empty() {
+            // Resolve each rule's slot once, so the per-span work is a push
+            // after the first hit rather than a scan of the counts so far.
+            let mut slot_by_rule: Vec<Option<usize>> = vec![None; self.rules.len()];
+            let mut slot_by_name: HashMap<&str, usize> = HashMap::new();
+            for span in &collected {
+                let slot = match slot_by_rule[span.rule] {
+                    Some(slot) => slot,
+                    None => {
+                        let name = self.rules[span.rule].name.as_str();
+                        let slot = *slot_by_name.entry(name).or_insert_with(|| {
+                            counts.push((name.to_owned(), 0));
+                            counts.len() - 1
+                        });
+                        slot_by_rule[span.rule] = Some(slot);
+                        slot
+                    }
+                };
+                counts[slot].1 += 1;
             }
         }
         Ok(Report {
@@ -3600,17 +3852,34 @@ fn render_template(template: &str, label: &str, rule: &str) -> String {
 const ORDER_RADIX_BITS: usize = 11;
 const ORDER_RADIX: usize = 1 << ORDER_RADIX_BITS;
 
+/// Up to this many keys a comparison sort beats setting up the radix buffers,
+/// and its stability is exactly what the radix passes give.
+const ORDER_SORT_MAX_KEYS: usize = 128;
+
+#[cfg(test)]
+thread_local! {
+    /// Radix passes on this test thread; synchronous calls cannot interleave.
+    static ORDER_RADIX_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The ascending order of `keys`, in linear time: a stable LSD radix sort
-/// over eleven-bit digits. Every key the engine orders is a position in a
-/// text whose length bounds it, and a dense report has as many keys as
-/// bytes, so the comparison sort this replaces would be the only
-/// superlinear step left in a scan.
+/// over eleven-bit digits, skipping the passes a bounded key range cannot
+/// reach. Every key the engine orders is a position in a text whose length
+/// bounds it, and a dense report has as many keys as bytes, so the comparison
+/// sort this replaces would be the only superlinear step left in a scan.
 fn order_by_key(keys: &[usize]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..keys.len()).collect();
+    if keys.len() <= ORDER_SORT_MAX_KEYS {
+        order.sort_by_key(|&index| keys[index]);
+        return order;
+    }
+    let max_key = keys.iter().copied().max().expect("at least one key");
     let mut buffer = vec![0usize; keys.len()];
     let mut counts = [0usize; ORDER_RADIX];
     let mut shift = 0;
-    while shift < usize::BITS as usize {
+    while shift < usize::BITS as usize && max_key >> shift != 0 {
+        #[cfg(test)]
+        ORDER_RADIX_PASSES.with(|passes| passes.set(passes.get() + 1));
         counts.fill(0);
         for &index in &order {
             counts[(keys[index] >> shift) & (ORDER_RADIX - 1)] += 1;
@@ -3783,7 +4052,7 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                 // resolves its end in O(1) after the run's first walk, so a
                 // flood of repeated prefixes sharing one long tail stays
                 // linear.
-                let available = memo.end(tail_charset, bytes, tail_start) - tail_start;
+                let available = memo.end(tail_charset, tail_start) - tail_start;
                 let count = match max_tail {
                     Some(limit) => available.min(*limit),
                     None => available,
@@ -7771,6 +8040,33 @@ mod tests {
     }
 
     #[test]
+    fn scrub_report_counts_merge_same_name_rules_in_first_fire_order() {
+        // Two rules share a name: their hits merge into one count entry, kept
+        // at the position where that name first fired, and each rule resolves
+        // its slot once rather than scanning the counts per span.
+        let redactor = compile(vec![
+            rule("shared", literal_segments(&["aa"])),
+            rule("other", literal_segments(&["bb"])),
+            rule("shared", literal_segments(&["cc"])),
+        ]);
+        let report = redactor.scrub_report("cc bb aa aa").expect("runs");
+        assert_eq!(
+            report.counts,
+            vec![("shared".to_owned(), 3), ("other".to_owned(), 1)]
+        );
+        // The scrubbed text is the same pass as `scrub`, and no rule fires on
+        // a text it cannot match.
+        assert_eq!(report.text, "*** *** *** ***");
+        assert!(
+            redactor
+                .scrub_report("nothing")
+                .expect("runs")
+                .counts
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn max_spans_refuses_instead_of_truncating() {
         let spec = prefix("sk", &["sk-"], 4);
         let redactor = CompiledRedactor::compile(vec![spec], None, Some(1)).expect("compiles");
@@ -9436,13 +9732,15 @@ mod tests {
     ) -> Option<usize> {
         let bytes = text.as_bytes();
         let part_len = |at: usize| -> usize {
-            let available =
-                run_end(text, bytes, at.min(bytes.len()), charset) - at.min(bytes.len());
+            let at = at.min(bytes.len());
+            let available = run_end(text, bytes, at, charset) - at;
             let len = match max_part_len {
                 Some(limit) => available.min(limit),
                 None => available,
             };
-            floor_char_boundary(text, at.min(bytes.len()) + len) - at.min(bytes.len())
+            // A part never starts before the position it is measured from, even
+            // where a non-ASCII delimiter byte landed off a char boundary.
+            floor_char_boundary(text, at + len).max(at) - at
         };
         let mut at = pos;
         let mut parts = 0usize;
@@ -9457,7 +9755,7 @@ mod tests {
                 break;
             }
             if max_parts.is_some_and(|limit| parts >= limit) {
-                if trailing_delim {
+                if trailing_delim && text.is_char_boundary(at + 1) {
                     at += 1;
                 }
                 break;
@@ -9465,7 +9763,7 @@ mod tests {
             if part_len(at + 1) >= min_part_len {
                 at += 1;
             } else {
-                if trailing_delim {
+                if trailing_delim && text.is_char_boundary(at + 1) {
                     at += 1;
                 }
                 break;
@@ -9531,49 +9829,87 @@ mod tests {
                                         trailing_delim,
                                         capture: false,
                                     };
-                                    // Forward sweep (Segment / Context common order)
-                                    let mut fwd = RunMemo::new(vec![charset.clone()], text);
-                                    for &pos in &positions {
-                                        let actual = seg.match_end(bytes, pos, &mut fwd);
-                                        let expected = reference_delimited_end(
-                                            text,
-                                            pos,
-                                            delim,
-                                            &charset,
-                                            min_parts,
-                                            max_parts,
-                                            min_part_len,
-                                            max_part_len,
-                                            trailing_delim,
-                                        );
-                                        assert_eq!(
-                                            actual, expected,
-                                            "forward mismatch on {text:?}@{pos} delim={} charset={charset:?} \
-                                             parts={min_parts}..={max_parts:?} len={min_part_len}..={max_part_len:?} \
-                                             trailing={trailing_delim}",
-                                            delim as char
-                                        );
-                                    }
-                                    // Backward sweep (non-monotonic overlapping Context order)
-                                    let mut bwd = RunMemo::new(vec![charset.clone()], text);
-                                    for &pos in positions.iter().rev() {
-                                        let actual = seg.match_end(bytes, pos, &mut bwd);
-                                        let expected = reference_delimited_end(
-                                            text,
-                                            pos,
-                                            delim,
-                                            &charset,
-                                            min_parts,
-                                            max_parts,
-                                            min_part_len,
-                                            max_part_len,
-                                            trailing_delim,
-                                        );
-                                        assert_eq!(
-                                            actual, expected,
-                                            "backward mismatch on {text:?}@{pos} delim={} charset={charset:?}",
-                                            delim as char
-                                        );
+                                    // Forward sweep (the order a Segment or
+                                    // Context rule scans in) and backward sweep
+                                    // (the non-monotonic order an overlapping
+                                    // Context value walks), each with the sparse
+                                    // memo and with a zero budget that forces the
+                                    // dense table on its first productive walk —
+                                    // so both shapes are held to the same oracle.
+                                    for force_dense in [false, true] {
+                                        let make = |charset: &Charset| {
+                                            if force_dense {
+                                                RunMemo::with_budgets(
+                                                    vec![charset.clone()],
+                                                    text,
+                                                    0,
+                                                    0,
+                                                )
+                                            } else {
+                                                RunMemo::new(vec![charset.clone()], text)
+                                            }
+                                        };
+                                        let mut fwd = make(&charset);
+                                        for &pos in &positions {
+                                            let actual = seg.match_end(bytes, pos, &mut fwd);
+                                            let expected = reference_delimited_end(
+                                                text,
+                                                pos,
+                                                delim,
+                                                &charset,
+                                                min_parts,
+                                                max_parts,
+                                                min_part_len,
+                                                max_part_len,
+                                                trailing_delim,
+                                            );
+                                            assert_eq!(
+                                                actual, expected,
+                                                "forward mismatch on {text:?}@{pos} delim={} charset={charset:?} \
+                                                 parts={min_parts}..={max_parts:?} len={min_part_len}..={max_part_len:?} \
+                                                 trailing={trailing_delim} dense={force_dense}",
+                                                delim as char
+                                            );
+                                        }
+                                        let mut bwd = make(&charset);
+                                        for &pos in positions.iter().rev() {
+                                            let actual = seg.match_end(bytes, pos, &mut bwd);
+                                            let expected = reference_delimited_end(
+                                                text,
+                                                pos,
+                                                delim,
+                                                &charset,
+                                                min_parts,
+                                                max_parts,
+                                                min_part_len,
+                                                max_part_len,
+                                                trailing_delim,
+                                            );
+                                            assert_eq!(
+                                                actual, expected,
+                                                "backward mismatch on {text:?}@{pos} delim={} charset={charset:?} dense={force_dense}",
+                                                delim as char
+                                            );
+                                        }
+                                        for memo in [&fwd, &bwd] {
+                                            // A geometry the single-part answer
+                                            // handles never builds a slot.
+                                            if memo.delimited.is_empty() {
+                                                assert_eq!(memo.promotions, 0);
+                                            } else if force_dense {
+                                                assert_eq!(
+                                                    memo.promotions, 1,
+                                                    "a zero budget must promote the geometry once"
+                                                );
+                                                assert!(memo.delimited[0].1.is_dense());
+                                                assert!(memo.runs.promotions <= 1);
+                                            } else {
+                                                assert_eq!(
+                                                    memo.promotions, 0,
+                                                    "the default budget keeps the sparse walk"
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -9702,127 +10038,579 @@ mod tests {
         assert_eq!(scrub(&overlap, &dashes), "***");
     }
 
+    /// A `Delimited` segment over one geometry, for the memo tests.
+    fn delimited(
+        delim: u8,
+        charset: Charset,
+        min_parts: usize,
+        max_parts: Option<usize>,
+        min_part_len: usize,
+        max_part_len: Option<usize>,
+        trailing_delim: bool,
+    ) -> Seg {
+        Seg::Delimited {
+            delim,
+            charset,
+            min_parts,
+            max_parts,
+            min_part_len,
+            max_part_len,
+            trailing_delim,
+            capture: false,
+        }
+    }
+
+    /// [`reference_delimited_end`] for a `Delimited` segment: the unmemoized
+    /// oracle every memoized answer is compared against.
+    fn delimited_oracle(seg: &Seg, text: &str, pos: usize) -> Option<usize> {
+        let Seg::Delimited {
+            delim,
+            charset,
+            min_parts,
+            max_parts,
+            min_part_len,
+            max_part_len,
+            trailing_delim,
+            ..
+        } = seg
+        else {
+            panic!("expected a delimited segment");
+        };
+        reference_delimited_end(
+            text,
+            pos,
+            *delim,
+            charset,
+            *min_parts,
+            *max_parts,
+            *min_part_len,
+            *max_part_len,
+            *trailing_delim,
+        )
+    }
+
+    fn delimited_charset(seg: &Seg) -> Charset {
+        match seg {
+            Seg::Delimited { charset, .. } => charset.clone(),
+            _ => panic!("expected a delimited segment"),
+        }
+    }
+
+    /// The probe orders one scan can produce over a text: ascending,
+    /// descending, oscillation back onto the previous position (a `Repeat`
+    /// walking a run and a delimited value), and repeated end-of-text probes.
+    fn probe_orders(len: usize) -> Vec<(&'static str, Vec<usize>)> {
+        let mut oscillating = Vec::with_capacity(2 * (len + 1));
+        let mut eof = Vec::with_capacity(2 * (len + 1));
+        for pos in 0..=len {
+            oscillating.push(pos);
+            oscillating.push(pos.saturating_sub(1));
+            eof.push(len);
+            eof.push(pos);
+        }
+        vec![
+            ("forward", (0..=len).collect()),
+            ("backward", (0..=len).rev().collect()),
+            ("oscillating", oscillating),
+            ("eof", eof),
+        ]
+    }
+
+    /// Geometries whose every probe order stays below the 4096-byte floor: a
+    /// short document must answer from the sparse slots alone and never pay a
+    /// dense table.
+    fn short_delimited_cases() -> Vec<(&'static str, Seg)> {
+        vec![
+            (
+                "a/b/c/d/e/f/g",
+                delimited(b'/', Charset::PathSeg, 1, None, 1, None, false),
+            ),
+            (
+                "ab-cd-ef-gh-ij",
+                delimited(b'-', Charset::Token, 1, Some(2), 1, Some(2), true),
+            ),
+            (
+                "12.34.56.78",
+                delimited(b'.', Charset::Digits, 2, None, 1, Some(2), true),
+            ),
+            (
+                "x--y--z--w",
+                delimited(b'-', Charset::Token, 1, None, 1, Some(2), false),
+            ),
+        ]
+    }
+
     #[test]
-    fn overlapping_delimited_cache_stays_bounded_on_long_runs() {
-        assert!(std::mem::size_of::<Option<StrideChain>>() <= 32);
+    fn index_buf_packs_and_widens_the_same_indices() {
+        // The packed backing is what a dense memo uses below `u32::MAX` bytes;
+        // the wide one takes over above it. Both spell the same table, and the
+        // absent-index sentinel survives the packing.
+        for compact in [true, false] {
+            let mut table = IndexBuf::new(3, NO_INDEX, compact);
+            assert_eq!(table.get(0), NO_INDEX);
+            assert_eq!(table.get(3), NO_INDEX, "an out-of-range read is absent");
+            table.set(1, 42);
+            table.push(7);
+            assert_eq!(table.len(), 4);
+            assert_eq!(table.get(1), 42);
+            assert_eq!(table.get(3), 7);
+        }
+    }
 
-        // Long hostile `-` run under `delim = '-'`, `charset = Token`,
-        // `min_parts = 2`, `max_part_len = Some(4)`: only `stride = 5` residue
-        // slots are retained regardless of input length, and forward + backward
-        // sweeps match the unmemoized reference verbatim.
-        let dashes = "-".repeat(100_000);
-        let bytes = dashes.as_bytes();
-        let seg = Seg::Delimited {
-            delim: b'-',
-            charset: Charset::Token,
-            min_parts: 2,
-            max_parts: None,
-            min_part_len: 1,
-            max_part_len: Some(4),
-            trailing_delim: false,
+    #[test]
+    fn sparse_memo_slots_stay_exact_and_promote_nothing_below_budget() {
+        for (text, seg) in short_delimited_cases() {
+            for (order, probes) in probe_orders(text.len()) {
+                let mut memo = RunMemo::new(vec![delimited_charset(&seg)], text);
+                for &pos in &probes {
+                    assert_eq!(
+                        seg.match_end(text.as_bytes(), pos, &mut memo),
+                        delimited_oracle(&seg, text, pos),
+                        "{order} probe at {pos} of {text:?}"
+                    );
+                }
+                assert_eq!(memo.promotions, 0, "{order}: no dense table below budget");
+                assert_eq!(
+                    memo.runs.promotions, 0,
+                    "{order}: no dense run table below budget"
+                );
+                assert!(
+                    memo.walked <= MIN_MEMO_BUDGET,
+                    "{order}: {} parts walked past the budget",
+                    memo.walked
+                );
+                assert!(
+                    memo.runs.scanned <= MIN_MEMO_BUDGET,
+                    "{order}: {} bytes of runs walked past the budget",
+                    memo.runs.scanned
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn adversarial_probe_orders_promote_each_slot_once() {
+        // A zero budget makes every thrashing order promote on its first
+        // productive walk; afterwards each slot must answer from its dense
+        // table — at most one table per slot, whatever the order.
+        for (text, seg) in short_delimited_cases() {
+            for (order, probes) in probe_orders(text.len()) {
+                let charset = delimited_charset(&seg);
+                let mut memo = RunMemo::with_budgets(vec![charset], text, 0, 0);
+                for &pos in &probes {
+                    assert_eq!(
+                        seg.match_end(text.as_bytes(), pos, &mut memo),
+                        delimited_oracle(&seg, text, pos),
+                        "{order} probe at {pos} of {text:?}"
+                    );
+                }
+                assert_eq!(memo.promotions, 1, "{order}: one dense table per geometry");
+                assert!(memo.delimited[0].1.is_dense());
+                assert!(memo.runs.promotions <= 1, "{order}: one dense run table");
+            }
+        }
+    }
+
+    #[test]
+    fn dense_delimited_slots_stay_exact_and_promote_once_on_long_runs() {
+        // Both dense shapes on hostile long runs. The overlapping one is one
+        // constant-stride chain (`-` is in `token`, so every part runs to the
+        // cap); the disjoint one is one chain over the whole text. Memory is
+        // now proportional to the text instead of a residue table, and the
+        // table has to reproduce the walk at every sampled position without
+        // walking again. The differential pair is dense against an unbounded
+        // sparse memo: the sparse path is the reference walk, and on a run this
+        // long the raw oracle's own run walk is quadratic.
+        let cases = [
+            (
+                "-".repeat(100_000),
+                delimited(b'-', Charset::Token, 2, None, 1, Some(4), false),
+            ),
+            (
+                "a/".repeat(50_000),
+                delimited(b'/', Charset::PathSeg, 2, None, 1, None, false),
+            ),
+        ];
+        for (text, seg) in cases {
+            let bytes = text.as_bytes();
+            let charset = delimited_charset(&seg);
+            let positions: Vec<usize> = (0..=text.len()).step_by(997).collect();
+            let mut sparse =
+                RunMemo::with_budgets(vec![charset.clone()], &text, usize::MAX, usize::MAX);
+            let expected: Vec<Option<usize>> = positions
+                .iter()
+                .map(|&pos| seg.match_end(bytes, pos, &mut sparse))
+                .collect();
+            assert_eq!(sparse.promotions, 0, "the unbounded memo stays sparse");
+
+            let mut memo = RunMemo::new(vec![charset], &text);
+            for (&pos, &want) in positions.iter().zip(&expected) {
+                assert_eq!(
+                    seg.match_end(bytes, pos, &mut memo),
+                    want,
+                    "forward probe at {pos}"
+                );
+            }
+            assert_eq!(memo.promotions, 1, "the geometry promoted exactly once");
+            assert!(
+                memo.delimited[0].1.is_dense(),
+                "the sweep must have crossed the budget"
+            );
+            for (&pos, &want) in positions.iter().zip(&expected).rev() {
+                assert_eq!(
+                    seg.match_end(bytes, pos, &mut memo),
+                    want,
+                    "backward probe at {pos}"
+                );
+            }
+            assert_eq!(memo.promotions, 1, "promotion is one-way");
+            assert!(memo.runs.promotions <= 1, "one dense run table");
+            // The delimited slot's walking stops at the budget (the crossing
+            // walk aborts mid-flight), and the run slot's is its budget plus at
+            // most the one run it was resolving when it crossed. Neither walks
+            // again after the one O(text) build, so no query pays a second walk.
+            assert!(
+                memo.walked <= memo.delimited_budget,
+                "{} parts walked past a {} part budget",
+                memo.walked,
+                memo.delimited_budget
+            );
+            assert!(memo.runs.scanned <= memo.runs.budget + text.len());
+            let walked = memo.walked;
+            let scanned = memo.runs.scanned;
+            for &pos in &positions {
+                let _ = seg.match_end(bytes, pos, &mut memo);
+            }
+            assert_eq!(memo.walked, walked, "a dense slot walks no parts");
+            assert_eq!(memo.runs.scanned, scanned, "a dense slot walks no bytes");
+        }
+    }
+
+    #[test]
+    fn delimited_budget_crossing_does_not_probe_past_the_remaining_parts() {
+        let text = "a/a";
+        let seg = delimited(b'/', Charset::PathSeg, 1, None, 1, None, false);
+        let mut memo = RunMemo::with_budgets(vec![Charset::PathSeg], text, usize::MAX, 1);
+
+        assert_eq!(seg.match_end(text.as_bytes(), 0, &mut memo), Some(3));
+        assert_eq!(memo.walked, 1);
+        assert_eq!(
+            memo.runs.scanned, 1,
+            "the crossing walk probed a second part before promoting"
+        );
+    }
+
+    #[test]
+    fn dense_delimited_tables_match_the_oracle_on_every_short_text() {
+        // Exhaustive over a three-symbol alphabet: every adjacency of valid,
+        // too-short and capped parts, every delimiter/part-byte overlap, and
+        // every `min_parts`/`max_parts`/`trailing_delim` slice that a curated
+        // text can miss. `-` is in `token` (so the delimiter is a part byte) and
+        // `/` is not, so both dense shapes are covered by one alphabet.
+        let mut texts: Vec<String> = vec![String::new()];
+        let mut frontier: Vec<String> = vec![String::new()];
+        for _ in 0..5 {
+            let mut next = Vec::new();
+            for prefix in &frontier {
+                for symbol in ['a', '/', '-'] {
+                    let mut text = prefix.clone();
+                    text.push(symbol);
+                    next.push(text);
+                }
+            }
+            texts.extend(next.iter().cloned());
+            frontier = next;
+        }
+        // Every geometry over the one part charset that keeps one delimiter as a
+        // part byte and the other outside it, minus the combinations compile
+        // refuses.
+        let mut geometries = Vec::new();
+        for delim in *b"/-" {
+            for min_parts in [1usize, 2] {
+                for max_parts in [None, Some(1), Some(2)] {
+                    for min_part_len in [1usize, 2] {
+                        for max_part_len in [None, Some(1), Some(2)] {
+                            if max_part_len.is_some_and(|cap| cap < min_part_len)
+                                || max_parts.is_some_and(|cap| cap < min_parts)
+                            {
+                                continue;
+                            }
+                            for trailing_delim in [false, true] {
+                                geometries.push(delimited(
+                                    delim,
+                                    Charset::Token,
+                                    min_parts,
+                                    max_parts,
+                                    min_part_len,
+                                    max_part_len,
+                                    trailing_delim,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for text in &texts {
+            let bytes = text.as_bytes();
+            for seg in &geometries {
+                let mut memo = RunMemo::with_budgets(vec![Charset::Token], text, 0, 0);
+                for pos in 0..=text.len() {
+                    assert_eq!(
+                        seg.match_end(bytes, pos, &mut memo),
+                        delimited_oracle(seg, text, pos),
+                        "{text:?}@{pos} with {seg:?}"
+                    );
+                }
+                if let Some((_, DelimitedSlot::Disjoint(dense))) = memo.delimited.first() {
+                    assert!(
+                        dense.ends.capacity() <= text.len(),
+                        "geometric growth over-allocates {text:?} with {seg:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn run_memo_dense_table_answers_every_position_like_the_reference() {
+        let custom = Charset::from_chars("ab-").expect("ASCII custom class");
+        let texts = [
+            "a-b_c 12\t\u{e9}-\u{e9},ab",
+            "x1/y2.z3 .. a",
+            "\u{e9}\u{e9} -- aa  ",
+            "",
+            "----",
+        ];
+        for text in texts {
+            let bytes = text.as_bytes();
+            let positions: Vec<usize> = text
+                .char_indices()
+                .map(|(index, _)| index)
+                .chain([text.len()])
+                .collect();
+            for charset in [
+                Charset::Token,
+                Charset::Digits,
+                Charset::NonWsDelim,
+                custom.clone(),
+            ] {
+                for budget in [usize::MAX, 0] {
+                    let mut memo =
+                        RunMemo::with_budgets(vec![charset.clone()], text, budget, usize::MAX);
+                    for &pos in &positions {
+                        assert_eq!(
+                            memo.end(&charset, pos),
+                            run_end(text, bytes, pos, &charset),
+                            "forward run end at {pos} of {text:?}"
+                        );
+                    }
+                    for &pos in positions.iter().rev() {
+                        assert_eq!(
+                            memo.end(&charset, pos),
+                            run_end(text, bytes, pos, &charset),
+                            "backward run end at {pos} of {text:?}"
+                        );
+                    }
+                    let promotions = memo.runs.promotions;
+                    assert!(
+                        promotions <= 1,
+                        "{promotions} dense run tables for one charset"
+                    );
+                    if budget == usize::MAX {
+                        assert_eq!(promotions, 0, "no dense table without a budget overrun");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_retreat_does_not_evict_the_cached_run() {
+        let text = "a!bcdef";
+        let mut memo = RunMemo::with_budgets(vec![Charset::Alpha], text, usize::MAX, usize::MAX);
+        assert_eq!(memo.end(&Charset::Alpha, 2), text.len());
+        let scanned = memo.runs.scanned;
+
+        // The disconnected empty run before the cached one has no answer worth
+        // caching. A later query inside the original run must still hit it.
+        assert_eq!(memo.end(&Charset::Alpha, 1), 1);
+        assert_eq!(memo.end(&Charset::Alpha, 4), text.len());
+        assert_eq!(memo.runs.scanned, scanned);
+    }
+
+    #[test]
+    fn non_ascii_delimiter_bytes_keep_the_reference_walk() {
+        // `Seg::validate` permits a non-ASCII `u8` delimiter even though every
+        // binding surface rejects one, so the memo must not build a table whose
+        // continuation and stride reasoning assumes an ASCII delimiter byte.
+        let texts = [
+            "a\u{e9}b/c/d",
+            "\u{e9}\u{e9}/\u{e9}x",
+            "aa/\u{e9}\u{e9}/bb",
+            "\u{e9}-\u{e9}-\u{e9}",
+        ];
+        for text in texts {
+            let bytes = text.as_bytes();
+            for delim in [0xC3u8, 0xA9, 0x80] {
+                for charset in [Charset::Token, Charset::PathSeg] {
+                    for max_part_len in [None, Some(2)] {
+                        let seg = delimited(delim, charset.clone(), 1, None, 1, max_part_len, true);
+                        for (order, probes) in probe_orders(text.len()) {
+                            let mut memo = RunMemo::with_budgets(vec![charset.clone()], text, 0, 0);
+                            for &pos in &probes {
+                                assert_eq!(
+                                    seg.match_end(bytes, pos, &mut memo),
+                                    delimited_oracle(&seg, text, pos),
+                                    "{order} probe at {pos} of {text:?} delim={delim:#04x} \
+                                     charset={charset:?} max_part_len={max_part_len:?}"
+                                );
+                            }
+                            assert_eq!(
+                                memo.promotions, 0,
+                                "a non-ASCII delimiter stays on the exact walk"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn non_ascii_delimiter_bytes_do_not_slice_unicode_runs_inside_scalars() {
+        for max_parts in [None, Some(1)] {
+            let redactor = compile(vec![rule(
+                "unicode_delimited",
+                RuleSpecKind::Segment {
+                    segments: vec![delimited(
+                        0xE2,
+                        Charset::NonWsDelim,
+                        1,
+                        max_parts,
+                        1,
+                        Some(1),
+                        true,
+                    )],
+                    case_insensitive: false,
+                    left: Boundary::None,
+                    right: Boundary::None,
+                },
+            )]);
+
+            assert_eq!(scrub(&redactor, "a€b"), "***€***");
+        }
+    }
+
+    #[test]
+    fn non_ascii_delimiter_before_whitespace_preserves_char_boundaries() {
+        for max_parts in [None, Some(1)] {
+            let redactor = compile(vec![rule(
+                "unicode_whitespace_delimited",
+                RuleSpecKind::Segment {
+                    segments: vec![delimited(
+                        0xC2,
+                        Charset::NonWsDelim,
+                        1,
+                        max_parts,
+                        1,
+                        Some(1),
+                        true,
+                    )],
+                    case_insensitive: false,
+                    left: Boundary::None,
+                    right: Boundary::None,
+                },
+            )]);
+
+            assert_eq!(scrub(&redactor, "a b"), "*** ***");
+        }
+    }
+
+    #[test]
+    fn composite_segment_walks_stay_exact_across_probe_orders_and_budgets() {
+        // The two shapes that bounce between a run slot and a delimited slot:
+        // a `Repeat` re-asks its item's run at every separator, and a segment
+        // sequence asks a run and a delimited chain at the same start. The
+        // unbounded sparse memo is the reference here — the oracle tests above
+        // pin the sparse walk for each geometry, so this pins the dense tables
+        // to it for the composite shapes that have no closed-form oracle.
+        let text = "12/34/56 78-90-12 34/56 xyz-abcd-ab-abcde 56/78/90".repeat(4);
+        let bytes = text.as_bytes();
+        let segments = vec![
+            Seg::Run {
+                charset: Charset::Digits,
+                min: 1,
+                max: Some(2),
+                maximal: true,
+                capture: false,
+            },
+            delimited(b'/', Charset::Digits, 1, Some(2), 1, None, false),
+        ];
+        let repeated = Seg::Repeat {
+            item: Box::new(Seg::Run {
+                charset: Charset::Alpha,
+                min: 1,
+                max: Some(3),
+                maximal: true,
+                capture: false,
+            }),
+            min: 1,
+            max: 4,
+            sep: Some("-".to_owned()),
             capture: false,
         };
-        let expected_for = |len: usize, pos: usize| -> Option<usize> {
-            let rem = len - pos;
-            if rem < 6 {
-                None
-            } else if rem.is_multiple_of(5) {
-                // `trailing_delim: false` leaves the final delimiter unconsumed
-                // when the remaining length is an exact multiple of `stride = 5`.
-                Some(len - 1)
-            } else {
-                Some(len)
+        let charsets = vec![
+            Charset::Digits,
+            Charset::Alpha,
+            Charset::PathSeg,
+            Charset::Token,
+        ];
+        let mut probes: Vec<usize> = Vec::new();
+        for (_, order) in probe_orders(text.len()) {
+            probes.extend(order);
+        }
+        // A `context` rule asks its value segments at `phrase_end + separator`,
+        // so a longer separator followed by a shorter one walks the value start
+        // backwards over positions it already visited.
+        for trigger in 0..text.len() {
+            for separator in [6usize, 1, 5, 2, 4, 3] {
+                probes.push((trigger + separator).min(text.len()));
             }
-        };
-        // Pin the closed-form expectation against the unmemoized reference oracle
-        // on a small run covering every residue mod 5.
-        let small_dashes = "-".repeat(60);
-        for pos in 0..small_dashes.len() {
-            assert_eq!(
-                expected_for(small_dashes.len(), pos),
-                reference_delimited_end(
-                    &small_dashes,
-                    pos,
-                    b'-',
-                    &Charset::Token,
-                    2,
-                    None,
-                    1,
-                    Some(4),
-                    false,
-                ),
-                "oracle mismatch at {pos}"
-            );
         }
-        let mut fwd = RunMemo::new(vec![Charset::Token], &dashes);
-        for pos in 0..bytes.len() {
-            let actual = seg.match_end(bytes, pos, &mut fwd);
-            assert_eq!(
-                actual,
-                expected_for(bytes.len(), pos),
-                "forward mismatch at {pos}"
-            );
-        }
-        assert_eq!(fwd.delimited.len(), 1);
-        match &fwd.delimited[0].1 {
-            DelimitedCache::Overlapping(slots) => {
-                assert_eq!(slots.len(), 5);
-                assert!(slots.capacity() <= 16);
-            }
-            DelimitedCache::Disjoint(_) => panic!("expected overlapping cache"),
-        }
+        let mut sparse = RunMemo::with_budgets(charsets.clone(), &text, usize::MAX, usize::MAX);
+        let expected = probes
+            .iter()
+            .map(|&pos| match_segments(&segments, bytes, pos, &mut sparse))
+            .collect::<Vec<_>>();
+        assert_eq!(sparse.runs.promotions, 0);
+        let repeated_expected: Vec<Option<usize>> = probes
+            .iter()
+            .map(|&pos| repeated.match_end(bytes, pos, &mut sparse))
+            .collect();
+        assert_eq!(sparse.runs.promotions, 0);
 
-        let mut bwd = RunMemo::new(vec![Charset::Token], &dashes);
-        for pos in (0..bytes.len()).rev() {
-            let actual = seg.match_end(bytes, pos, &mut bwd);
-            assert_eq!(
-                actual,
-                expected_for(bytes.len(), pos),
-                "backward mismatch at {pos}"
-            );
-        }
-        match &bwd.delimited[0].1 {
-            DelimitedCache::Overlapping(slots) => {
-                assert_eq!(slots.len(), 5);
+        for budget in [0, text.len(), usize::MAX] {
+            let mut memo = RunMemo::with_budgets(charsets.clone(), &text, budget, budget);
+            for (&pos, want) in probes.iter().zip(&expected) {
+                assert_eq!(
+                    match_segments(&segments, bytes, pos, &mut memo),
+                    *want,
+                    "segment walk at {pos} with budget {budget}"
+                );
             }
-            DelimitedCache::Disjoint(_) => panic!("expected overlapping cache"),
-        }
-
-        // Even an adversarial huge `max_part_len` strictly respects
-        // `MAX_OVERLAPPING_RESIDUES`.
-        let wide_text = "-".repeat(150_000);
-        let wide_bytes = wide_text.as_bytes();
-        let wide_seg = Seg::Delimited {
-            delim: b'-',
-            charset: Charset::Token,
-            min_parts: 2,
-            max_parts: None,
-            min_part_len: 1,
-            max_part_len: Some(70_000),
-            trailing_delim: false,
-            capture: false,
-        };
-        let mut wide_memo = RunMemo::new(vec![Charset::Token], &wide_text);
-        for pos in [0usize, 1, 70_000, 70_001, 79_998, 79_999] {
-            let actual = wide_seg.match_end(wide_bytes, pos, &mut wide_memo);
-            let expected = reference_delimited_end(
-                &wide_text,
-                pos,
-                b'-',
-                &Charset::Token,
-                2,
-                None,
-                1,
-                Some(70_000),
-                false,
-            );
-            assert_eq!(actual, expected, "wide mismatch at {pos}");
-        }
-        match &wide_memo.delimited[0].1 {
-            DelimitedCache::Overlapping(slots) => {
-                assert!(slots.len() <= MAX_OVERLAPPING_RESIDUES);
+            for (&pos, want) in probes.iter().zip(&repeated_expected) {
+                assert_eq!(
+                    repeated.match_end(bytes, pos, &mut memo),
+                    *want,
+                    "repeat walk at {pos} with budget {budget}"
+                );
             }
-            DelimitedCache::Disjoint(_) => panic!("expected overlapping cache"),
+            assert!(
+                memo.runs.promotions <= charsets.len(),
+                "one dense table per charset at most"
+            );
+            assert!(memo.promotions <= 1, "one dense table per geometry at most");
         }
     }
 
@@ -11250,26 +12038,54 @@ mod tests {
     }
 
     #[test]
-    fn the_linear_order_is_ascending_and_stable() {
-        // Every ordering the engine does now goes through this radix pass:
-        // it must be a stable ascending order, duplicates included.
-        let keys = [7usize, 0, 7, 4, 0, 7, 1 << 20, 3, usize::MAX, 4];
-        let order = order_by_key(&keys);
-        let ordered: Vec<usize> = order.iter().map(|&index| keys[index]).collect();
-        assert!(ordered.windows(2).all(|pair| pair[0] <= pair[1]));
-        // Stability: equal keys keep their input order.
-        let mut seen = std::collections::HashMap::new();
-        let mut previous = 0usize;
-        for &index in &order {
-            let key = keys[index];
-            if key == previous && seen.contains_key(&key) {
-                assert!(index > *seen.get(&key).unwrap());
-            }
-            seen.insert(key, index);
-            previous = key;
+    fn the_linear_order_ascending_and_stable_at_every_size_and_key_range() {
+        // Every ordering the engine does goes through this one pass: a stable
+        // ascending order, duplicates included, for the small inputs that take
+        // the comparison path, the inputs just past it, and key ranges whose
+        // wide digits are all zero (the radix passes must stop early there).
+        let mut cases: Vec<Vec<usize>> = Vec::new();
+        for len in [0, 1, 2, 3, 127, 128, 129, 256, 1_000] {
+            cases.push((0..len).map(|index| index * 37 % 5).collect());
+            cases.push((0..len).map(|index| index * 37 % 1_000).collect());
+            cases.push((0..len).map(|index| index * 1_000_003).collect());
+            cases.push((0..len).map(|index| usize::MAX - index).collect());
+            cases.push(vec![7usize; len]);
+        }
+        for keys in cases {
+            let order = order_by_key(&keys);
+            let mut want: Vec<usize> = (0..keys.len()).collect();
+            want.sort_by_key(|&index| keys[index]);
+            assert_eq!(
+                order,
+                want,
+                "keys of length {} in {:?}",
+                keys.len(),
+                &keys[..keys.len().min(8)]
+            );
         }
         assert_eq!(order_by_key(&[]), Vec::<usize>::new());
         assert_eq!(order_by_key(&[5]), vec![0]);
+    }
+
+    #[test]
+    fn the_linear_order_skips_comparison_and_radix_work_it_cannot_need() {
+        fn radix_passes(keys: &[usize]) -> usize {
+            ORDER_RADIX_PASSES.with(|passes| {
+                passes.set(0);
+                let order = order_by_key(keys);
+                let mut want: Vec<usize> = (0..keys.len()).collect();
+                want.sort_by_key(|&index| keys[index]);
+                assert_eq!(order, want);
+                passes.get()
+            })
+        }
+
+        assert_eq!(radix_passes(&vec![usize::MAX; ORDER_SORT_MAX_KEYS]), 0);
+        assert_eq!(radix_passes(&vec![0; ORDER_SORT_MAX_KEYS + 1]), 0);
+        assert_eq!(radix_passes(&vec![1; ORDER_SORT_MAX_KEYS + 1]), 1);
+        let mut two_digits = vec![1; ORDER_SORT_MAX_KEYS + 1];
+        two_digits[0] = 1 << ORDER_RADIX_BITS;
+        assert_eq!(radix_passes(&two_digits), 2);
     }
 
     #[test]

@@ -146,12 +146,31 @@ pub fn bm25_rank(
     if corpus.is_empty() {
         return Vec::new();
     }
+    let n = corpus.len();
+
+    // Distinct query terms in first-occurrence order: a repeated query
+    // word contributes its IDF term once (the module doc's
+    // Robertson/Spärck-Jones convention), not once per occurrence.
+    let query_tokens = normalized_word_tokens(query, strip_accents, stemmer, lemma_dict);
+    let mut seen = std::collections::HashSet::new();
+    let query_terms: Vec<&str> = query_tokens
+        .iter()
+        .map(String::as_str)
+        .filter(|t| seen.insert(*t))
+        .collect();
+
+    // No query terms: nothing to score against, so skip the corpus
+    // tokenization/scoring passes entirely and answer the documented
+    // "every document scores 0.0" result in index order.
+    if query_terms.is_empty() {
+        return (0..n).map(|i| (i, 0.0)).collect();
+    }
+
     let doc_tokens: Vec<Vec<String>> = corpus
         .iter()
         .map(|doc| normalized_word_tokens(doc, strip_accents, stemmer, lemma_dict))
         .collect();
     let doc_lens: Vec<usize> = doc_tokens.iter().map(Vec::len).collect();
-    let n = corpus.len();
     let avgdl = doc_lens.iter().sum::<usize>() as f64 / n as f64;
 
     // Document frequency per term: how many documents contain it at least
@@ -168,15 +187,21 @@ pub fn bm25_rank(
         }
     }
 
-    // Distinct query terms: a repeated query word contributes its IDF
-    // term once (the module doc's Robertson/Spärck-Jones convention), not
-    // once per occurrence.
-    let query_tokens = normalized_word_tokens(query, strip_accents, stemmer, lemma_dict);
-    let mut seen = std::collections::HashSet::new();
-    let query_terms: Vec<&str> = query_tokens
+    // IDF is document-invariant: compute it once per distinct query term,
+    // in the same first-occurrence order (the per-document summation order
+    // is exactly the order below, so scores stay bit-identical to computing
+    // the IDF inside the loop). Out-of-vocabulary terms (`n_t == 0`) can
+    // never match any document, so they're dropped here rather than carried
+    // through the document loop as guaranteed-zero contributions.
+    let query_idfs: Vec<(&str, f64)> = query_terms
         .iter()
-        .map(String::as_str)
-        .filter(|t| seen.insert(*t))
+        .filter_map(|term| match doc_freq.get(term) {
+            None => None,
+            Some(&n_t) => {
+                let n_t = n_t as f64;
+                Some((*term, ((n as f64 - n_t + 0.5) / (n_t + 0.5) + 1.0).ln()))
+            }
+        })
         .collect();
 
     let mut scores: Vec<(usize, f64)> = (0..n)
@@ -188,16 +213,17 @@ pub fn bm25_rank(
             // documented "scores 0.0" case to print); the trailing `+ 0.0`
             // normalizes an all-zero-terms sum back to `+0.0` (IEEE-754:
             // `-0.0 + 0.0 == 0.0`) without touching any nonzero result.
-            let score: f64 = query_terms
+            let score: f64 = query_idfs
                 .iter()
-                .map(|term| {
-                    let n_t = doc_freq.get(term).copied().unwrap_or(0) as f64;
-                    let idf = ((n as f64 - n_t + 0.5) / (n_t + 0.5) + 1.0).ln();
+                .map(|(term, idf)| {
                     let f_td = doc_term_counts[i].get(term).copied().unwrap_or(0) as f64;
+                    // An absent term must not reach `bm25_term_score`: at the
+                    // legal `k1 == 0.0` boundary its `f_td == 0.0` case is
+                    // `0.0 / 0.0` = NaN, not the exact `0.0` returned here.
                     if f_td == 0.0 {
                         0.0
                     } else {
-                        bm25_term_score(idf, f_td, k1, len_norm)
+                        bm25_term_score(*idf, f_td, k1, len_norm)
                     }
                 })
                 .sum::<f64>()
@@ -290,6 +316,84 @@ mod tests {
             bm25_rank("nonexistentword", &corpus, 1.5, 0.75, false, None, None),
             vec![(0, 0.0), (1, 0.0)]
         );
+    }
+
+    #[test]
+    fn all_oov_query_scores_positive_zero_in_index_order() {
+        // The all-OOV path sums an empty `query_idfs` list; the result must
+        // still be `+0.0` (sign bit clear) for every document, in index
+        // order. `assert_eq!` can't see the sign bit (-0.0 == 0.0), hence
+        // the explicit check.
+        let corpus = ["cat sat", "dog ran", "bird flew"];
+        let ranked = bm25_rank(
+            "zzz qwerty nonexistentword",
+            &corpus,
+            1.5,
+            0.75,
+            false,
+            None,
+            None,
+        );
+        assert_eq!(ranked, vec![(0, 0.0), (1, 0.0), (2, 0.0)]);
+        for (_, score) in &ranked {
+            assert!(!score.is_sign_negative(), "{score} has a negative sign bit");
+        }
+    }
+
+    #[test]
+    fn oov_terms_in_a_mixed_query_leave_scores_bit_identical() {
+        // OOV query terms are filtered out before the document loop, so
+        // appending them to a query (once or repeated) must not perturb any
+        // score by even one bit (dropping exact-0.0 addends is bit-exact
+        // under IEEE-754, including the all-terms-miss `+0.0` case).
+        let corpus = [
+            "the cat sat on the mat",
+            "a dog ran in the park",
+            "cat dog",
+            "unrelated text",
+        ];
+        let plain = bm25_rank("cat dog", &corpus, 1.5, 0.75, false, None, None);
+        let mixed = bm25_rank(
+            "cat zzz dog nonexistentword",
+            &corpus,
+            1.5,
+            0.75,
+            false,
+            None,
+            None,
+        );
+        let mixed_repeated = bm25_rank(
+            "cat cat zzz dog dog nonexistentword nonexistentword",
+            &corpus,
+            1.5,
+            0.75,
+            false,
+            None,
+            None,
+        );
+        let exact = |ranked: &[(usize, f64)]| {
+            ranked
+                .iter()
+                .map(|(index, score)| (*index, score.to_bits()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(exact(&plain), exact(&mixed));
+        assert_eq!(exact(&plain), exact(&mixed_repeated));
+    }
+
+    #[test]
+    fn mixed_in_vocab_and_oov_query_matches_the_textbook_formula() {
+        // corpus[0]="cat dog" (len 2), corpus[1]="cat cat" (len 2), so
+        // avgdl = 2.0, N = 2. n(cat) = 2, n(dog) = 1, and "zzz" is OOV
+        // (n_t == 0, filtered before scoring).
+        let corpus = ["cat dog", "cat cat"];
+        let idf_cat = ((2.0_f64 - 2.0 + 0.5) / (2.0 + 0.5) + 1.0).ln();
+        let idf_dog = ((2.0_f64 - 1.0 + 0.5) / (1.0 + 0.5) + 1.0).ln();
+        // Both docs have len_norm = 0.25 + 0.75*(2/2) = 1.0.
+        let expected0 = idf_cat * (1.0 * 2.5) / (1.0 + 1.5) + idf_dog * (1.0 * 2.5) / (1.0 + 1.5);
+        let expected1 = idf_cat * (2.0 * 2.5) / (2.0 + 1.5);
+        let ranked = bm25_rank("cat dog zzz", &corpus, 1.5, 0.75, false, None, None);
+        assert_eq!(ranked, vec![(0, expected0), (1, expected1)]);
     }
 
     #[test]

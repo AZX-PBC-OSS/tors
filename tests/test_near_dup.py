@@ -1567,6 +1567,145 @@ class TestMethodConsistency:
 
 
 # ---------------------------------------------------------------------------
+# HOSTILE ARGUMENT-WALK BOUNDS
+# ---------------------------------------------------------------------------
+
+
+class TestBoundarySequenceWalk:
+    """``texts`` is walked as a ``Sequence``, never sized from ``__len__``.
+    pyo3's ``Vec<String>`` extraction reserved ``with_capacity(__len__())``
+    before iterating, so a subclass whose ``__len__`` lied (2**62) died as a
+    ``PanicException`` -- ``except Exception`` cannot catch it. The walk
+    iterates instead: honest inputs (list, tuple, any honest ``Sequence``)
+    answer exactly as before, and a subclass walk past the shared batch
+    bound is a catchable ``ValueError``."""
+
+    @staticmethod
+    def _run_in_fresh_interpreter(source: str) -> str:
+        """Run a hostile-input case in a fresh interpreter: a regression to
+        ``PanicException`` there fails this cell instead of taking the
+        runner down."""
+        done = subprocess.run(
+            [sys.executable, "-c", "import tors\n" + source],
+            capture_output=True,
+            text=True,
+            timeout=60.0,
+        )
+        assert done.returncode == 0, done.stderr[-800:]
+        return done.stdout
+
+    _LYING_SEQUENCES = (
+        "from collections.abc import Sequence\n"
+        "class LyingList(list):\n"
+        "    def __len__(self): return 2**62\n"
+        "class LyingSeq(Sequence):\n"
+        "    def __len__(self): return 2**62\n"
+        "    def __getitem__(self, i):\n"
+        "        if i >= 2: raise IndexError\n"
+        "        return 'alpha beta gamma'\n"
+    )
+
+    def test_a_len_that_lies_huge_is_never_a_panic(self) -> None:
+        # Both lying spellings yield the honest two-item dedup, so the walk
+        # took its items from iteration and never from the reported size.
+        out = self._run_in_fresh_interpreter(
+            self._LYING_SEQUENCES
+            + "expected = {'kept': [0], 'dropped': [1], 'groups': [[0, 1]]}\n"
+            "assert tors.dedup_near_dup(LyingList(['alpha beta gamma'] * 2)) == expected\n"
+            "assert tors.dedup_near_dup(LyingSeq()) == expected\n"
+            "print('OK')\n"
+        )
+        assert out.strip() == "OK"
+
+    def test_a_subclass_walk_past_the_batch_bound_is_a_catchable_value_error(self) -> None:
+        # An endless ``__iter__`` would otherwise hold the GIL growing the
+        # handle vector forever; the cap refuses it with the batch walks'
+        # generic ValueError (no cap value leaked).
+        out = self._run_in_fresh_interpreter(
+            "from collections.abc import Sequence\n"
+            "class Endless(Sequence):\n"
+            "    def __len__(self): return 2**62\n"
+            "    def __getitem__(self, i): raise IndexError(i)\n"
+            "    def __iter__(self):\n"
+            "        while True:\n"
+            "            yield 'a b c'\n"
+            "try:\n"
+            "    tors.dedup_near_dup(Endless())\n"
+            "except ValueError as exc:\n"
+            "    assert 'too many items' in str(exc), exc\n"
+            "    assert '1000000' not in str(exc), exc\n"
+            "    print('OK')\n"
+            "else:\n"
+            "    print('NO RAISE')\n"
+        )
+        assert out.strip() == "OK"
+
+    def test_an_honest_sequence_subclass_matches_without_reading_length(self) -> None:
+        from collections.abc import Sequence
+
+        length_reads: list[None] = []
+
+        class CustomSeq(Sequence):  # type: ignore[type-arg]
+            def __init__(self, items: list[str]) -> None:
+                self._items = items
+
+            def __len__(self) -> int:
+                length_reads.append(None)
+                return len(self._items)
+
+            def __getitem__(self, i: int) -> str:
+                return self._items[i]
+
+        texts = ["alpha beta gamma", "alpha beta gamma", "delta epsilon zeta"]
+        assert tors.dedup_near_dup(CustomSeq(texts)) == tors.dedup_near_dup(texts)
+        assert length_reads == []
+
+    def test_a_getitem_only_sequence_matches_the_list(self) -> None:
+        # Vec<String> used CPython's PySequence_Check, which accepts the
+        # __getitem__ protocol without requiring Sequence ABC registration.
+        class GetItemSeq:
+            def __len__(self) -> int:
+                return 2
+
+            def __getitem__(self, i: int) -> str:
+                if i >= 2:
+                    raise IndexError
+                return "alpha beta gamma"
+
+        expected = tors.dedup_near_dup(["alpha beta gamma"] * 2)
+        assert tors.dedup_near_dup(GetItemSeq()) == expected  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("not_a_sequence", [123, None, {"a b c"}, {"a b c": 1}])
+    def test_non_sequence_inputs_stay_type_errors(self, not_a_sequence: object) -> None:
+        # The sequence contract pyo3's `Vec` extraction enforced: a set,
+        # dict, or scalar is not a batch of texts.
+        with pytest.raises(TypeError):
+            tors.dedup_near_dup(not_a_sequence)  # type: ignore[arg-type]
+
+    def test_a_lone_surrogate_propagates_as_unicode_encode_error(self) -> None:
+        # The crate-wide str-borrow contract: the walk borrows every item's
+        # UTF-8 before the detach, so the offender raises at the boundary.
+        with pytest.raises(UnicodeEncodeError):
+            tors.dedup_near_dup(["alpha beta", "a\ud800b"])
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            pytest.param({"threshold": "bad"}, id="threshold"),
+            pytest.param({"method": 1}, id="method"),
+        ],
+    )
+    def test_text_extraction_precedes_scalar_extraction(
+        self, kwargs: dict[str, object]
+    ) -> None:
+        # The old Vec<String> parameter finished extracting texts before
+        # either scalar. Moving only texts to Bound<PyAny> must not let a
+        # scalar extraction error hide the corpus's UnicodeEncodeError.
+        with pytest.raises(UnicodeEncodeError):
+            tors.dedup_near_dup(["a\ud800b"], **kwargs)
+
+
+# ---------------------------------------------------------------------------
 # DEGENERATE INPUTS
 # ---------------------------------------------------------------------------
 
@@ -1604,7 +1743,7 @@ class TestDegenerateInputs:
 
     def test_tuple_is_accepted_and_generator_rejected(self) -> None:
         # pyo3's sequence extraction accepts any Sequence: a tuple is
-        # liberal acceptance (stub says list[str]) — pinned actual.
+        # liberal acceptance, now mirrored by the Sequence[str] stub.
         assert tors.dedup_near_dup(("a b c", "a b c")) == {
             "kept": [0],
             "dropped": [1],
