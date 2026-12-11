@@ -352,9 +352,11 @@ impl std::error::Error for MsgError {
 }
 
 /// The decoded body of a message. `Html` carries decoded UTF-8 HTML
-/// (already decoded through the message's internet codepage) for the
-/// string-level HTML converter; `Rtf` carries decompressed RTF for
-/// anydoc's RTF reader; `Plain` is the decoded `PR_BODY` text.
+/// (`PR_HTML` decoded through explicit `PidTagInternetCodepage`, else
+/// explicit `PidTagMessageCodepage`, else the HTML lane's
+/// BOM/`<meta>`/UTF-8/`chardetng` decoder) for the string-level HTML
+/// converter; `Rtf` carries decompressed RTF for anydoc's RTF reader;
+/// `Plain` is the decoded `PR_BODY` text.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Body {
     Html(String),
@@ -509,9 +511,6 @@ pub struct MsgStructure {
 
 /// One address: a display name and/or an address with the directory its
 /// type names.
-///
-/// Synced mirrors (keep fields in lockstep on any additive change):
-/// `tors-documents/src/shared_views.rs`.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct MsgPerson {
@@ -528,9 +527,6 @@ pub struct MsgPerson {
 /// One attachment's metadata. The payload bytes never cross this surface:
 /// `size_bytes` is the container's declared stream length and the payload
 /// stream is never opened.
-///
-/// Synced mirrors (keep fields in lockstep on any additive change):
-/// `tors-documents/src/shared_views.rs`.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct MsgAttachment {
@@ -3044,6 +3040,35 @@ mod tests {
             structure(&message).unwrap().body_html.as_deref(),
             Some(expected)
         );
+    }
+
+    #[test]
+    fn explicit_codepage_overrides_valid_utf8_html_bytes() {
+        let bytes = MsgBuilder::new()
+            .integer(PID_TAG_INTERNET_CODEPAGE, 1252)
+            .binary(PID_TAG_HTML, b"<p>caf\xc3\xa9</p>")
+            .build();
+        let expected = "<p>cafÃ©</p>";
+        assert_eq!(parse(&bytes).unwrap().body, Body::Html(expected.into()));
+        assert_eq!(
+            structure(&bytes).unwrap().body_html.as_deref(),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn html_body_without_codepages_strips_utf8_bom_and_overrides_meta() {
+        let bytes = MsgBuilder::new()
+            .binary(
+                PID_TAG_HTML,
+                b"\xef\xbb\xbf<meta charset=windows-1252><p>caf\xc3\xa9</p>",
+            )
+            .build();
+        let expected = "<meta charset=windows-1252><p>café</p>";
+        assert_eq!(parse(&bytes).unwrap().body, Body::Html(expected.into()));
+        let parsed = structure(&bytes).unwrap();
+        assert_eq!(parsed.body_html.as_deref(), Some(expected));
+        assert!(parsed.unreadable_parts.is_empty());
     }
 
     #[test]

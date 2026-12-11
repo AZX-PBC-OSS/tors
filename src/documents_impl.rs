@@ -7678,9 +7678,10 @@ pub(crate) fn html_text(bytes: &[u8]) -> Cow<'_, str> {
     }
 }
 
-/// The HTML lane's single-source-of-truth encoding decision, separated from
-/// decoding so [`html_title`] can stop as soon as the title scan has its answer
-/// instead of transcoding a body it never reads:
+/// The HTML lane's single-source-of-truth encoding decision (also shared by
+/// `msg_impl` for absent-codepage `PR_HTML` bodies via [`html_text`]),
+/// separated from decoding so [`html_title`] can stop as soon as the title
+/// scan has its answer instead of transcoding a body it never reads:
 ///
 /// 1. **BOM sniffing** (`Encoding::for_bom` for UTF-8, UTF-16LE, UTF-16BE):
 ///    strips the BOM and overrides any conflicting `<meta>` declaration.

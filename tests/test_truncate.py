@@ -15,17 +15,58 @@ from hypothesis import strategies as st
 
 from tors import grapheme_count, truncate_suffix_to_bounds, truncate_to_bounds
 
-_TEXT = st.text(
-    alphabet=st.characters(
-        # L/N/Zs/P for the bulk (plain words/numbers/spaces/punctuation),
-        # Mn/Mc (combining marks), Cf (format chars, e.g. ZWJ), and So
-        # (symbols/emoji/regional indicators) so property testing reaches
-        # every grapheme-cluster class a boundary cut must keep intact.
-        whitelist_categories=("L", "N", "Zs", "P", "Mn", "Mc", "Cf", "So"),
-        max_codepoint=0x2FFFF,
-    ),
-    max_size=300,
+_GENERAL_ALPHABET = st.characters(
+    whitelist_categories=("L", "N", "Zs", "P", "Mn", "Mc", "Cf", "So"),
+    max_codepoint=0x2FFFF,
 )
+
+# Explicit multi-codepoint cluster atoms mixed with general Unicode text so
+# property draws routinely contain regional-indicator flag pairs, ZWJ emoji
+# sequences, combining accents, Thai SARA AM, GB9b Prepend pairs, and CRLF
+# alongside ordinary words and punctuation.
+_CLUSTER_ATOMS = st.sampled_from(
+    (
+        "e\u0301",
+        "a\u0301\u0327",
+        "0\u0e33",
+        "\u0600\u00a0",
+        "\U0001f1fa\U0001f1f8",
+        "\U0001f1ef\U0001f1f5",
+        "\U0001f469\u200d\U0001f52c",
+        "\U0001f468\u200d\U0001f469\u200d\U0001f467",
+        "\r\n",
+        " ",
+        ". ",
+    )
+)
+
+_CLUSTER_MIXED_TEXT = st.lists(
+    st.one_of(
+        _CLUSTER_ATOMS,
+        _CLUSTER_ATOMS,
+        st.text(alphabet=_GENERAL_ALPHABET, min_size=1, max_size=4),
+    ),
+    max_size=40,
+).map("".join)
+
+_UNICODE_TEXT = st.text(alphabet=_GENERAL_ALPHABET, max_size=300)
+
+_TEXT = st.one_of(_CLUSTER_MIXED_TEXT, _CLUSTER_MIXED_TEXT, _UNICODE_TEXT)
+
+
+@st.composite
+def _text_and_budget(draw: st.DrawFn) -> tuple[str, int]:
+    """Pair drawn text with a ``max_chars`` budget strongly biased to
+    ``[0, len(text)]`` so most draws actually truncate — frequently strictly
+    inside multi-codepoint clusters — while still covering zero, exact-length,
+    and over-budget identity draws."""
+    text = draw(_TEXT)
+    n = len(text)
+    if n >= 2 and draw(st.integers(min_value=0, max_value=3)) != 0:
+        max_chars = draw(st.integers(min_value=1, max_value=n - 1))
+    else:
+        max_chars = draw(st.integers(min_value=0, max_value=n + 20))
+    return text, max_chars
 
 
 def _is_cluster_boundary(text: str, cut: int) -> bool:
@@ -37,9 +78,10 @@ def _is_cluster_boundary(text: str, cut: int) -> bool:
 
 
 class TestNeverExceedsBudget:
-    @given(text=_TEXT, max_chars=st.integers(min_value=0, max_value=320))
+    @given(pair=_text_and_budget())
     @settings(max_examples=300)
-    def test_word_boundary_never_exceeds_max_chars(self, text: str, max_chars: int) -> None:
+    def test_word_boundary_never_exceeds_max_chars(self, pair: tuple[str, int]) -> None:
+        text, max_chars = pair
         got = truncate_to_bounds(text, max_chars, "word")
         assert len(got) <= max_chars
         assert text.startswith(got)
@@ -47,9 +89,10 @@ class TestNeverExceedsBudget:
         if got:
             assert grapheme_count(got) + grapheme_count(text[len(got) :]) == grapheme_count(text)
 
-    @given(text=_TEXT, max_chars=st.integers(min_value=0, max_value=320))
+    @given(pair=_text_and_budget())
     @settings(max_examples=300)
-    def test_sentence_boundary_never_exceeds_max_chars(self, text: str, max_chars: int) -> None:
+    def test_sentence_boundary_never_exceeds_max_chars(self, pair: tuple[str, int]) -> None:
+        text, max_chars = pair
         got = truncate_to_bounds(text, max_chars, "sentence")
         assert len(got) <= max_chars
         assert text.startswith(got)
@@ -57,9 +100,10 @@ class TestNeverExceedsBudget:
         if got:
             assert grapheme_count(got) + grapheme_count(text[len(got) :]) == grapheme_count(text)
 
-    @given(text=_TEXT, max_chars=st.integers(min_value=0, max_value=320))
+    @given(pair=_text_and_budget())
     @settings(max_examples=300)
-    def test_grapheme_boundary_never_exceeds_max_chars(self, text: str, max_chars: int) -> None:
+    def test_grapheme_boundary_never_exceeds_max_chars(self, pair: tuple[str, int]) -> None:
+        text, max_chars = pair
         got = truncate_to_bounds(text, max_chars, "grapheme")
         assert len(got) <= max_chars
         assert text.startswith(got)
@@ -241,12 +285,12 @@ class TestArgumentContract:
 
 class TestSuffixProperties:
     @given(
-        text=_TEXT,
-        max_chars=st.integers(min_value=0, max_value=320),
+        pair=_text_and_budget(),
         boundary=st.sampled_from(["word", "sentence", "grapheme"]),
     )
     @settings(max_examples=300)
-    def test_suffix_universal_invariants(self, text: str, max_chars: int, boundary: str) -> None:
+    def test_suffix_universal_invariants(self, pair: tuple[str, int], boundary: str) -> None:
+        text, max_chars = pair
         got = truncate_suffix_to_bounds(text, max_chars, boundary)  # type: ignore[arg-type]
         assert len(got) <= max_chars
         assert text.endswith(got)

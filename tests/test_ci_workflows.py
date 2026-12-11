@@ -9,6 +9,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from workflow_yaml import (
     job_env,
     job_steps,
@@ -341,6 +343,18 @@ def _assert_setup_uv_jobs_pin_uv_python(workflow: Path) -> list[str]:
     return checked
 
 
+def _python_version_matrix_jobs(workflow: Path) -> set[str]:
+    matrix_jobs: set[str] = set()
+    for job_name, job in load_workflow_jobs(workflow).items():
+        strategy = job.get("strategy")
+        if not isinstance(strategy, dict):
+            continue
+        matrix = strategy.get("matrix")
+        if isinstance(matrix, dict) and "python-version" in matrix:
+            matrix_jobs.add(job_name)
+    return matrix_jobs
+
+
 def test_setup_uv_python_version_jobs_pin_matching_uv_python() -> None:
     """With a repo-root ``.python-version`` committed, ``uv`` gives that file
     precedence over ``PATH``. Every workflow job that passes ``python-version:``
@@ -350,9 +364,55 @@ def test_setup_uv_python_version_jobs_pin_matching_uv_python() -> None:
 
     assert (_REPO / ".python-version").is_file()
     checked: dict[str, list[str]] = {}
+    matrix_jobs: dict[str, set[str]] = {}
     for workflow in workflow_paths(_REPO / ".github/workflows"):
         jobs = _assert_setup_uv_jobs_pin_uv_python(workflow)
         if jobs:
             checked[workflow.name] = jobs
+        py_matrix = _python_version_matrix_jobs(workflow)
+        if py_matrix:
+            matrix_jobs[workflow.name] = py_matrix
 
     assert checked, "expected at least one setup-uv job with python-version"
+    assert matrix_jobs, "expected at least one python-version matrix job"
+    for workflow_name, expected_jobs in matrix_jobs.items():
+        missing = expected_jobs - set(checked.get(workflow_name, ()))
+        assert not missing, (
+            f"{workflow_name}: python-version matrix job(s) {sorted(missing)} "
+            "were not verified for matching UV_PYTHON pins"
+        )
+
+
+def test_setup_uv_guard_and_workflow_loader_fail_closed(tmp_path: Path) -> None:
+    missing_env = tmp_path / "missing_env.yml"
+    missing_env.write_text(
+        "jobs:\n"
+        "  test:\n"
+        "    steps:\n"
+        "      - uses: astral-sh/setup-uv@v1\n"
+        "        with:\n"
+        '          python-version: "3.14"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match="without job-level UV_PYTHON"):
+        _assert_setup_uv_jobs_pin_uv_python(missing_env)
+
+    mismatched_env = tmp_path / "mismatched_env.yml"
+    mismatched_env.write_text(
+        "jobs:\n"
+        "  test:\n"
+        "    env:\n"
+        '      UV_PYTHON: "3.12"\n'
+        "    steps:\n"
+        "      - uses: astral-sh/setup-uv@v1\n"
+        "        with:\n"
+        '          python-version: "3.14"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match="UV_PYTHON='3.12' != setup-uv python-version='3.14'"):
+        _assert_setup_uv_jobs_pin_uv_python(mismatched_env)
+
+    malformed = tmp_path / "malformed.yml"
+    malformed.write_text("jobs: []\n", encoding="utf-8")
+    with pytest.raises(AssertionError, match="'jobs' must be a non-empty mapping"):
+        load_workflow_jobs(malformed)

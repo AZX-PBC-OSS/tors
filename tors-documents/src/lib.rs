@@ -5793,10 +5793,10 @@ impl HtmlAnnotation {
 }
 
 /// The msg payload (the `document_structure` report's `payload` for a
-/// `.msg` message): thin getters over the core's plain struct; `==` is
-/// structural. Every body part is reported raw — no engine ran on it —
-/// and the attachments are metadata only (payload bytes never cross this
-/// surface).
+/// `.msg` message): thin getters over `Arc<SharedMsgStructure>`, the
+/// binding-private shared view of the core's struct; `==` is structural.
+/// Every body part is reported raw — no engine ran on it — and the
+/// attachments are metadata only (payload bytes never cross this surface).
 #[pyclass(module = "_tors_documents")]
 pub struct MsgStructure {
     inner: Arc<SharedMsgStructure>,

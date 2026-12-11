@@ -12331,7 +12331,9 @@ str | None`, `message_class: str | None`, `sent_at: str | None`
 selects), `body_text: str | None` (the raw `PR_BODY`), `body_html: str |
 None` (the raw decoded `PR_HTML` — untrusted email HTML, sanitize before
 rendering in a browser or webview; `None` for an MS-OXRTFEX `\fromhtml1`
-message, whose HTML v1 does not de-encapsulate), `has_rtf: bool`,
+message, whose HTML v1 does not de-encapsulate; `PR_HTML` decodes through an
+explicit `PidTagInternetCodepage`, else an explicit `PidTagMessageCodepage`,
+else the HTML lane's BOM/`<meta charset>`/UTF-8/`chardetng` decoder), `has_rtf: bool`,
 `attachments: list[MsgAttachment]` (metadata only), `unreadable_parts:
 list[str]` (independent metadata losses — an unassigned codepage, an
 unrepresentable FILETIME, a missing value or payload stream, a recipient

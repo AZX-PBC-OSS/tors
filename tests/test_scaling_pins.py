@@ -42,6 +42,7 @@ import tors
 from loop_harness import (
     assert_bounded,
     first_clean_ratio,
+    min_thread_cpu_ms,
     min_wall_ms,
     min_wall_pair_ms,
 )
@@ -883,9 +884,11 @@ class TestGroundingBatchScaling:
         """The one-sided coverage cell's gate, judged on a real workload of
         the class it must reject: a fill that rescans the whole query once per
         query token (measured 15.3-15.8x over a 4x span) trips the gate, so
-        the cell convicts a quadratic-in-query regression on a quiet process
-        rather than relying on suite-order heap inflation to carry a reading
-        past a looser allowance."""
+        the cell convicts a quadratic-in-query regression rather than relying
+        on suite-order heap inflation to carry a reading past a looser
+        allowance. Timed with thread CPU (``min_thread_cpu_ms``) through
+        ``first_clean_ratio`` so ambient CPU load cannot skew this pure-Python
+        workload into a false pass or an unjudgeable-spread excuse."""
 
         def quadratic_in_query(query: str) -> float:
             """One full query scan per query token: the quadratic class."""
@@ -893,13 +896,26 @@ class TestGroundingBatchScaling:
 
         small_query = "word " * 500
         large_query = "word " * 2_000
-        small, large = min_wall_pair_ms(
-            lambda: quadratic_in_query(small_query),
-            lambda: quadratic_in_query(large_query),
-        )
-        with pytest.raises(AssertionError, match="grew superlinear"):
+
+        def measure() -> tuple[float, float]:
+            return (
+                min_thread_cpu_ms(quadratic_in_query, small_query),
+                min_thread_cpu_ms(quadratic_in_query, large_query),
+            )
+
+        def check(cpus: tuple[float, float]) -> None:
+            small, large = cpus
             _assert_linear_per_doubling(
                 small, large, 4, COVERAGE_ONE_SIDED_GATE_PER_DOUBLING
+            )
+
+        with pytest.raises(AssertionError, match="grew superlinear"):
+            first_clean_ratio(
+                measure,
+                check,
+                samples=3,
+                label="the coverage one-sided quadratic conviction",
+                unit="ms CPU",
             )
 
     @pytest.mark.timing
