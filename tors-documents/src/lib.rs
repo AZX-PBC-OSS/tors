@@ -4561,7 +4561,7 @@ fn msg_structure_repr(message: &tors::msg_impl::MsgStructure) -> String {
         message.body_format,
         message.has_rtf,
         structure_list_repr(&message.attachments, msg_attachment_repr),
-        structure_list_repr(&message.unreadable_parts, |part| format!("{part:?}")),
+        structure_list_repr(&message.unreadable_parts, |part| text_preview_repr(part)),
         message.entries_truncated,
     )
 }
@@ -7354,16 +7354,12 @@ struct ReadRouting<'a> {
     spine: Spine,
 }
 
-/// The authoritative read over an already-open, already-gated handle: the
-/// two-phase read, the zero-budget prefix return, and the ceiling answer.
-/// `prefix` is the probe's already-read sniff head — the handle's offset
-/// sits at its end — or `None` when this read itself opens the bytes.
-/// `len` is the handle's stat'd length, used only to bound the late-container
-/// directory window on the geometry spine.
-/// Returns the bytes, whether the input exceeded the enforced ceiling, that
-/// ceiling, and the outer ZIP kind when a late directory resolved it. The last
-/// value lets a zero-budget caller preserve resolve/capability ordering without
-/// mistaking an embedded prefix footer for the outer document.
+/// Return the bounded sniff prefix and resolved outer ZIP container kind for an
+/// open handle, reusing `prefix` when a prior probe already read it. When
+/// `prefix` is `None`, reads up to [`SNIFF_PREFIX`] bytes and — on
+/// [`Spine::Geometry`] only — pays one bounded tail-window read
+/// (`LATE_ZIP_WINDOW_BYTES`) via [`documents_impl::sniff_late_zip_container`]
+/// for late-directory ZIPs before the whole-document read it already owes.
 fn read_prefix_and_container(
     file: &mut std::fs::File,
     prefix: Option<ProbedPrefix>,
@@ -7380,7 +7376,8 @@ fn read_prefix_and_container(
             // Only the geometry spine changes its ceiling or zero-budget
             // resolution when a late ZIP container resolves (every ZIP-backed
             // kind is metered on the conversion table, and structure/anydoc
-            // probes already supply this value through ProbedPrefix).
+            // probes already supply this value through ProbedPrefix), so no
+            // other spine pays for the bounded `LATE_ZIP_WINDOW_BYTES` tail read.
             let container = if spine == Spine::Geometry {
                 documents_impl::sniff_late_zip_container(file, len, &bytes, format)
                     .map_err(map_read_err)?
@@ -7392,6 +7389,16 @@ fn read_prefix_and_container(
     }
 }
 
+/// The authoritative read over an already-open, already-gated handle: the
+/// two-phase read, the zero-budget prefix return, and the ceiling answer.
+/// `prefix` is the probe's already-read sniff head — the handle's offset
+/// sits at its end — or `None` when this read itself opens the bytes.
+/// `len` is the handle's stat'd length, used only to bound the late-container
+/// directory window on the geometry spine.
+/// Returns the bytes, whether the input exceeded the enforced ceiling, that
+/// ceiling, and the outer ZIP kind when a late directory resolved it. The last
+/// value lets a zero-budget caller preserve resolve/capability ordering without
+/// mistaking an embedded prefix footer for the outer document.
 fn read_open_file(
     mut file: std::fs::File,
     prefix: Option<ProbedPrefix>,

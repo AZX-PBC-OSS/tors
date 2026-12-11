@@ -847,6 +847,38 @@ class TestDocumentStructure:
             'content_id="part-1", size_bytes=16, method="by_value", is_inline=true)'
         )
 
+        # Non-empty unreadable_parts renders cleanly via the bounded list preview.
+        stripped = MsgBuilder.object()
+        stripped.integer(0x3705, 1)
+        stripped.string(0x3707, "stripped.txt")
+        with_loss = (
+            MsgBuilder()
+            .declared_counts(0, 1)
+            .string(0x0037, "Loss")
+            .attachment(0, stripped)
+            .build()
+        )
+        loss_msg = document_structure(data=with_loss).payload
+        assert loss_msg.unreadable_parts == ["attachment 0 payload stream is missing"]
+        assert (
+            'unreadable_parts=["attachment 0 payload stream is missing"]' in repr(loss_msg)
+        ), repr(loss_msg)
+
+        many_losses_builder = MsgBuilder().declared_counts(0, 5).string(0x0037, "Many")
+        for idx in range(5):
+            entry = MsgBuilder.object()
+            entry.integer(0x3705, 1)
+            entry.string(0x3707, f"stripped-{idx}.txt")
+            many_losses_builder.attachment(idx, entry)
+        many_losses = document_structure(data=many_losses_builder.build()).payload
+        assert len(many_losses.unreadable_parts) == 5
+        assert (
+            'unreadable_parts=["attachment 0 payload stream is missing", '
+            '"attachment 1 payload stream is missing", '
+            '"attachment 2 payload stream is missing", … 2 more]'
+            in repr(many_losses)
+        ), repr(many_losses)
+
     def test_xlsx_multi_sheet_budget_exhaustion_omits_sheets_whole(self) -> None:
         """When worksheet headers exhaust the 64 MiB cumulative text budget,
         subsequent sheets are omitted completely (never emitted with empty

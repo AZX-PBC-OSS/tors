@@ -20,9 +20,11 @@
   the 256 MiB peak-RSS ceiling with no payload bytes in the output.
 - Bounded ``sniff(data)`` memory usage: sniffing a valid OOXML package with
   a 300 MiB deflated document body resolves ``Format.DOCX`` without inflating
-  the body, and sniffing a crafted ZIP whose ``[Content_Types].xml`` declares
-  100 bytes while inflating to 200 MiB returns ``None`` cleanly — both with
-  incremental Linux ``VmHWM`` growth under 16 MiB.
+  the body, sniffing a crafted ZIP whose ``[Content_Types].xml`` declares
+  100 bytes while inflating to 200 MiB returns ``None`` cleanly, and dense
+  ZIP32 / ZIP64 signature floods that exhaust direct EOCD scan budgets build
+  their bounded fallback indexes cleanly — all with incremental Linux
+  ``VmHWM`` growth under 16 MiB.
 - Streaming ``html_title`` decoding: a 24 MiB windows-1252 page whose title
   closes in its first hundred bytes answers without transcoding the body, so
   the child's peak-RSS growth stays far below the document's decoded size.
@@ -1449,17 +1451,24 @@ class TestSniffStaysMemoryBounded:
     def test_sniff_dense_zip32_signature_flood_stays_memory_bounded(
         self, tmp_path: Path
     ) -> None:
-        """A ~24 MiB buffer dense with central-directory signatures followed
-        by multi-decoy ZIP32 EOCDs exhausts the direct scan budget and builds
-        the stride-spaced sparse index while staying well under the RSS cap."""
+        """A ~24 MiB ZIP-prefixed buffer dense with central-directory
+        signatures followed by a signature-free gap and multi-decoy ZIP32
+        EOCDs enters ``sniff_zip_bounded``, exhausts the direct scan budget,
+        and builds the stride-spaced sparse index while staying well under the
+        RSS cap (an unbounded ``Vec<usize>`` would allocate >40 MiB)."""
+        stub = b"PK\x03\x04" + b"\x00" * 28
         dense_bytes = 20 * 1024 * 1024
+        gap_start = len(stub) + dense_bytes
         gap_bytes = 4 * 1024 * 1024
-        eocd = b"PK\x05\x06" + struct.pack("<HHHHIIH", 0, 0, 1, 1, 0, dense_bytes, 0)
+        eocd = b"PK\x05\x06" + struct.pack("<HHHHIIH", 0, 0, 1, 1, 0, gap_start, 0)
         path = tmp_path / "zip32_sig_flood.bin"
         with path.open("wb") as handle:
-            handle.write(b"PK\x01\x02" * (dense_bytes // 4))
+            handle.write(stub)
+            chunk = b"PK\x01\x02" * (256 * 1024)
+            for _ in range(dense_bytes // len(chunk)):
+                handle.write(chunk)
             handle.write(b"\x00" * gap_bytes)
-            handle.write(eocd * 8)
+            handle.write(eocd * 10)
 
         done = _run_subprocess(_SNIFF_MEMORY_CHILD, str(path), timeout=30.0)
         report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
@@ -1479,22 +1488,32 @@ class TestSniffStaysMemoryBounded:
     def test_sniff_dense_zip64_signature_flood_stays_memory_bounded(
         self, tmp_path: Path
     ) -> None:
-        """A ~24 MiB buffer dense with ZIP64 EOCD signatures followed by
-        multi-decoy ZIP64 locators exhausts the direct scan budget and builds
-        the bounded first-match-per-locator map without unbounded growth."""
-        record = b"PK\x06\x06" + struct.pack("<QIIQQQQ", 44, 0, 1, 0, 0, 0, 0)
-        dense_records = (20 * 1024 * 1024) // len(record)
+        """A ZIP-prefixed buffer holding 1.2M minimal 56-byte ZIP64 EOCD
+        records followed by a signature-free gap and multi-decoy ZIP64
+        locators enters ``sniff_zip_bounded``, exhausts the direct scan
+        budget, and builds the bounded first-match-per-locator map without
+        unbounded growth (an unbounded ``Vec<(usize, usize)>`` would allocate
+        >19 MiB)."""
+        stub = b"PK\x03\x04" + b"\x00" * 28
+        record = b"PK\x06\x06" + struct.pack("<QHHIIQQQQ", 44, 45, 45, 0, 0, 0, 0, 0, 0)
+        assert len(record) == 56
+        dense_records = 1_200_000
         dense_bytes = dense_records * len(record)
-        gap_bytes = 4 * 1024 * 1024
-        locator = b"PK\x06\x07" + struct.pack("<IQI", 0, dense_bytes, 1)
+        gap_start = len(stub) + dense_bytes
+        gap_bytes = 8 * 1024 * 1024
+        locator = b"PK\x06\x07" + struct.pack("<IQI", 0, gap_start, 1)
         sentinel_eocd = b"PK\x05\x06" + struct.pack(
             "<HHHHIIH", 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0
         )
         path = tmp_path / "zip64_sig_flood.bin"
         with path.open("wb") as handle:
-            handle.write(record * dense_records)
+            handle.write(stub)
+            chunk_records = 20_000
+            chunk = record * chunk_records
+            for _ in range(dense_records // chunk_records):
+                handle.write(chunk)
             handle.write(b"\x00" * gap_bytes)
-            handle.write((locator + sentinel_eocd) * 8)
+            handle.write((locator + sentinel_eocd) * 12)
 
         done = _run_subprocess(_SNIFF_MEMORY_CHILD, str(path), timeout=30.0)
         report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
@@ -1507,7 +1526,7 @@ class TestSniffStaysMemoryBounded:
         )
         peak_rss.skip_unmeasurable_peak(source)
         assert delta_kib < _SNIFF_RSS_DELTA_CAP_KIB, (
-            f"sniff grew VmHWM by {delta_kib} KiB on a 24 MiB ZIP64 signature flood "
+            f"sniff grew VmHWM by {delta_kib} KiB on a 72 MiB ZIP64 signature flood "
             f"(cap {_SNIFF_RSS_DELTA_CAP_KIB} KiB):\n{report}"
         )
 

@@ -1314,9 +1314,10 @@ class TestPageLayout:
         assert page_layout(data=data) != page_layout(data=generate_pdf_layout_rotated(90))
 
     def test_layout_repr_bounds_long_spans_and_multiword_lines(self) -> None:
-        """Long ``TextSpan``/``Word`` text previews at 120 codepoints with exact
-        byte remainder, and ``TextLine`` caps its inline ``words`` preview at
-        3 entries while leaving short layouts unchanged."""
+        """Long ``TextSpan``/``Word`` text and ``TextSpan.font_name`` preview at
+        120 codepoints with exact byte remainder, and ``TextLine`` caps its
+        inline ``words`` preview at 3 entries while leaving short layouts
+        byte-identical."""
         long_text = "x" * 150
         (long_page,) = page_layout(
             data=generate_pdf_layout(
@@ -1347,7 +1348,29 @@ class TestPageLayout:
             data=generate_pdf_layout(b"BT /F1 10 Tf 10 700 Td (one two) Tj ET")
         )
         assert "more" not in repr(short_page.lines[0])
-        assert "more" not in repr(short_page.spans[0])
+        assert repr(short_page.spans[0]) == (
+            'TextSpan(text="one two", bbox=(10.0, 700.0, 35.020004, 10.0), '
+            'font_size=10.0, font_name="Helvetica", '
+            "is_bold=False, is_italic=False, rotation_degrees=0.0, is_artifact=False)"
+        )
+        assert repr(short_page.lines[0].words[0]) == (
+            'Word(text="one", bbox=(10.0, 700.0, 16.68, 10.0))'
+        )
+
+        long_font = "F" * 5_000
+        (long_font_page,) = page_layout(
+            data=generate_pdf_layout(
+                b"BT /F2 10 Tf 10 700 Td (hi) Tj ET",
+                fonts=[long_font],
+            )
+        )
+        assert len(long_font_page.spans) == 1
+        long_font_span = long_font_page.spans[0]
+        assert long_font_span.font_name == long_font
+        assert len(long_font_span.font_name) == 5_000
+        long_font_repr = repr(long_font_span)
+        assert "+ 4880 more bytes" in long_font_repr, long_font_repr
+        assert len(long_font_repr) < 400, long_font_repr
 
     def test_the_office_and_no_geometry_rows(self) -> None:
         """The capability table applies to page_layout identically, with

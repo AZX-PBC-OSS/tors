@@ -2174,9 +2174,14 @@ fn zip_parts_with_index<'a>(
         saw_signature = true;
         let Some(found) = (match resolve_eocd(&mut index, pos) {
             Ok(found) => found,
-            Err(_) => {
+            Err(EocdIndexError::LimitExceeded) => {
                 return Err(unauditable(
                     "end-of-directory candidates exceed this lane's signature-index budget",
+                ));
+            }
+            Err(EocdIndexError::OutOfMemory) => {
+                return Err(unauditable(
+                    "insufficient memory to build this lane's end-of-directory signature index",
                 ));
             }
         }) else {
@@ -2728,8 +2733,8 @@ enum EocdIndexError {
 /// does a lookup build its bounded fallback index once in O(N) time with
 /// fallible allocation:
 /// - ZIP32 fallback (`sparse_central_sigs`): stride-spaced central-signature
-///   offsets hard-capped at `MAX_CENTRAL_INDEX_ENTRIES` (<= 2 MiB on 64-bit),
-///   answering every query exactly in O(log M + stride) time.
+///   offsets hard-capped at `MAX_CENTRAL_INDEX_ENTRIES` (<= 2 MiB entry payload
+///   on 64-bit), answering every query exactly in O(log M + stride) time.
 /// - ZIP64 (`zip64_first_match`): first matching record per valid ZIP64
 ///   locator hard-capped at `MAX_ZIP64_INDEX_ENTRIES` (~2 MiB on 64-bit),
 ///   answering every query in O(1) time.
@@ -2865,12 +2870,16 @@ impl<'a> EocdScanIndex<'a> {
             .div_ceil(MAX_CENTRAL_INDEX_ENTRIES)
             .max(CENTRAL_SIG_STRIDE);
         let mut sigs: Vec<usize> = Vec::new();
-        for sig in memchr::memmem::find_iter(self.bytes, &ZIP_CENTRAL_SIG) {
-            if sigs.last().is_none_or(|&prev| sig - prev >= stride) {
-                sigs.try_reserve(1)
-                    .map_err(|_| EocdIndexError::OutOfMemory)?;
-                sigs.push(sig);
-            }
+        let mut pos = 0usize;
+        while pos < self.bytes.len() {
+            let Some(rel) = memchr::memmem::find(&self.bytes[pos..], &ZIP_CENTRAL_SIG) else {
+                break;
+            };
+            let sig = pos + rel;
+            sigs.try_reserve(1)
+                .map_err(|_| EocdIndexError::OutOfMemory)?;
+            sigs.push(sig);
+            pos = sig.saturating_add(stride);
         }
         self.sparse_central_sigs = Some((stride, sigs));
         Ok(())
@@ -2944,15 +2953,22 @@ impl<'a> EocdScanIndex<'a> {
             if expected_locator > bytes.len() || map.contains_key(&expected_locator) {
                 continue;
             }
-            let Some((locator_disk, declared_start)) =
-                zip64_locator_for_eocd(bytes, base, expected_locator)
+            let Some(eocd_pos) = expected_locator.checked_add(20) else {
+                continue;
+            };
+            let Some(ParsedEocd::Zip64 {
+                locator,
+                locator_disk,
+                declared_start,
+            }) = parse_eocd_candidate(bytes, base, eocd_pos)
             else {
                 continue;
             };
+            debug_assert_eq!(locator, expected_locator);
             if record < declared_start {
                 continue;
             }
-            if !zip64_record_matches_locator(bytes, base, record, expected_locator, locator_disk) {
+            if !zip64_record_matches_locator(bytes, base, record, locator, locator_disk) {
                 continue;
             }
             if map.len() >= max_entries {
@@ -2960,7 +2976,7 @@ impl<'a> EocdScanIndex<'a> {
             }
             map.try_reserve(1)
                 .map_err(|_| EocdIndexError::OutOfMemory)?;
-            map.insert(expected_locator, record);
+            map.insert(locator, record);
         }
         self.zip64_first_match = Some(map);
         Ok(())
@@ -3025,46 +3041,79 @@ fn zip64_record_matches_locator(
     (record as u64).saturating_add(base) >= count.saturating_mul(46).saturating_add(cd_offset)
 }
 
-/// Validate that `expected_locator` sits 20 bytes before a real ZIP64-capped
-/// EOCD whose locator passes the locator-level checks, returning
-/// `(locator_disk, declared_start)` in buffer coordinates.
-fn zip64_locator_for_eocd(
-    bytes: &[u8],
-    base: u64,
-    expected_locator: usize,
-) -> Option<(u32, usize)> {
-    let eocd_pos = expected_locator.checked_add(20)?;
+/// Dispatch outcome of [`parse_eocd_candidate`]: either the zip32 ladder or the
+/// hard zip64 ladder with its locator already validated in buffer coordinates.
+enum ParsedEocd {
+    Zip32 {
+        on_this_disk: u64,
+        total: u64,
+        cd_offset: u64,
+    },
+    Zip64 {
+        locator: usize,
+        locator_disk: u32,
+        declared_start: usize,
+    },
+}
+
+/// Parse the fixed EOCD candidate at `eocd_pos` and apply the shared
+/// candidate- and locator-level acceptance checks in window coordinates
+/// (`base`).
+///
+/// Both [`resolve_eocd`] and [`EocdScanIndex::build_zip64_first_match`] call
+/// this helper so the direct and indexed paths share one acceptance gate.
+/// A zip64-capped candidate whose parseable locator fails `disks <= 1` or
+/// `declared_start < locator` returns `None` (hard rejection, no zip32
+/// fallback), matching the reader's ladder.
+fn parse_eocd_candidate(bytes: &[u8], base: u64, eocd_pos: usize) -> Option<ParsedEocd> {
     if !bytes
         .get(eocd_pos..eocd_pos.checked_add(ZIP_EOCD_SIG.len())?)?
         .starts_with(&ZIP_EOCD_SIG)
     {
         return None;
     }
-    let comment_len = le16(bytes, eocd_pos + 20)? as usize;
+    let comment_len = usize::from(le16(bytes, eocd_pos + 20)?);
     let end = eocd_pos.checked_add(22)?.checked_add(comment_len)?;
     if end > bytes.len() {
         return None;
     }
-    if le16(bytes, eocd_pos + 4)? != le16(bytes, eocd_pos + 6)? {
+    let disk_num = le16(bytes, eocd_pos + 4)?;
+    let cd_disk = le16(bytes, eocd_pos + 6)?;
+    if disk_num != cd_disk {
+        // multi-disk: the reader's UnsupportedArchive, a candidate rejection
         return None;
     }
+    let on_this_disk = u64::from(le16(bytes, eocd_pos + 8)?);
     let total = u64::from(le16(bytes, eocd_pos + 10)?);
     let cd_size = le32(bytes, eocd_pos + 12)?;
     let cd_offset = u64::from(le32(bytes, eocd_pos + 16)?);
+    // The reader's may_be_zip64: any one of the three sentinel fields puts
+    // the candidate on the zip64 ladder (a locator that fails to parse
+    // falls back to these zip32 values, the reader's own behavior).
     let zip64_capped =
         total == u64::from(u16::MAX) || cd_size == u32::MAX || cd_offset == u64::from(u32::MAX);
-    if !zip64_capped {
-        return None;
+    if zip64_capped
+        && let Some((locator_disk, declared_record, disks)) = read_zip64_locator(bytes, eocd_pos)
+    {
+        let locator = eocd_pos.checked_sub(20)?;
+        if disks > 1 {
+            return None;
+        }
+        let declared_start = usize::try_from(declared_record.checked_sub(base)?).ok()?;
+        if declared_start >= locator {
+            return None;
+        }
+        return Some(ParsedEocd::Zip64 {
+            locator,
+            locator_disk,
+            declared_start,
+        });
     }
-    let (locator_disk, declared_record, disks) = read_zip64_locator(bytes, eocd_pos)?;
-    if disks > 1 {
-        return None;
-    }
-    let declared_start = usize::try_from(declared_record.checked_sub(base)?).ok()?;
-    if declared_start >= expected_locator {
-        return None;
-    }
-    Some((locator_disk, declared_start))
+    Some(ParsedEocd::Zip32 {
+        on_this_disk,
+        total,
+        cd_offset,
+    })
 }
 
 /// Resolve one end-of-directory candidate at `pos` under the reader's own
@@ -3087,40 +3136,19 @@ fn resolve_eocd(
     index: &mut EocdScanIndex<'_>,
     pos: usize,
 ) -> Result<Option<ResolvedEocd>, EocdIndexError> {
-    let bytes = index.bytes;
-    let Some(comment_len) = le16(bytes, pos + 20).map(usize::from) else {
-        return Ok(None);
-    };
-    let Some(end) = pos.checked_add(22).and_then(|v| v.checked_add(comment_len)) else {
-        return Ok(None);
-    };
-    if end > bytes.len() {
-        return Ok(None);
+    match parse_eocd_candidate(index.bytes, index.base, pos) {
+        None => Ok(None),
+        Some(ParsedEocd::Zip32 {
+            on_this_disk,
+            total,
+            cd_offset,
+        }) => resolve_zip32(index, pos, on_this_disk, total, cd_offset),
+        Some(ParsedEocd::Zip64 {
+            locator,
+            locator_disk,
+            declared_start,
+        }) => resolve_zip64(index, locator, locator_disk, declared_start),
     }
-    let (Some(disk_num), Some(cd_disk)) = (le16(bytes, pos + 4), le16(bytes, pos + 6)) else {
-        return Ok(None);
-    };
-    if disk_num != cd_disk {
-        // multi-disk: the reader's UnsupportedArchive, a candidate rejection
-        return Ok(None);
-    }
-    let (Some(on_this_disk), Some(total), Some(cd_size), Some(cd_offset)) = (
-        le16(bytes, pos + 8).map(u64::from),
-        le16(bytes, pos + 10).map(u64::from),
-        le32(bytes, pos + 12),
-        le32(bytes, pos + 16).map(u64::from),
-    ) else {
-        return Ok(None);
-    };
-    // The reader's may_be_zip64: any one of the three sentinel fields puts
-    // the candidate on the zip64 ladder (a locator that fails to parse
-    // falls back to these zip32 values, the reader's own behavior).
-    let zip64_capped =
-        total == u64::from(u16::MAX) || cd_size == u32::MAX || cd_offset == u64::from(u32::MAX);
-    if zip64_capped && let Some(locator) = read_zip64_locator(bytes, pos) {
-        return resolve_zip64(index, pos, locator);
-    }
-    resolve_zip32(index, pos, on_this_disk, total, cd_offset)
 }
 
 /// The zip32 resolution, the reader's two paths. A nonzero total takes the
@@ -3246,23 +3274,11 @@ fn read_zip64_locator(bytes: &[u8], eocd_pos: usize) -> Option<(u32, u64, u32)> 
 /// that points before the buffer is a candidate this walk cannot see.
 fn resolve_zip64(
     index: &mut EocdScanIndex<'_>,
-    eocd_pos: usize,
-    (locator_disk, declared_record, disks): (u32, u64, u32),
+    locator: usize,
+    locator_disk: u32,
+    declared_start: usize,
 ) -> Result<Option<ResolvedEocd>, EocdIndexError> {
     let bytes = index.bytes;
-    let Some(locator) = eocd_pos.checked_sub(20) else {
-        return Ok(None);
-    };
-    let Some(declared_start) = declared_record
-        .checked_sub(index.base)
-        .and_then(|v| usize::try_from(v).ok())
-    else {
-        return Ok(None);
-    };
-    // The reader's two locator-level candidate rejections.
-    if declared_start >= locator || disks > 1 {
-        return Ok(None);
-    }
     let window_base = index.base;
     let Some(record) = index.first_zip64_record(locator, declared_start, locator_disk)? else {
         // The locator parsed but no record resolved: the reader rejects the
@@ -17572,6 +17588,99 @@ mod tests {
             assert!(
                 index.zip64_first_match.is_none(),
                 "{label}: normal scan must not build zip64_first_match"
+            );
+        }
+    }
+
+    #[test]
+    fn forced_index_windowed_walk_matches_direct_walk_with_nonzero_base() {
+        let padding = vec![b'p'; 64 * 1024];
+        let parts: [(&str, &[u8]); 2] =
+            [("mimetype", b"application/epub+zip"), ("big.bin", &padding)];
+        let zip32 = zip_of(&parts);
+        let prepended_zip32 = [vec![b'x'; 2048].as_slice(), &zip32].concat();
+        let zip64 = zip64_of(&parts);
+
+        for (label, archive, expect_sparse, expect_zip64_map) in [
+            ("prepended_zip32", prepended_zip32, true, false),
+            ("zip64", zip64, false, true),
+        ] {
+            let base = archive.len() - 4096;
+            assert!(base > 0, "{label}: test requires a nonzero window base");
+            let window = &archive[base..];
+            let candidates = eocd_candidates(window);
+            assert!(
+                !candidates.is_empty(),
+                "{label}: tail window must contain EOCD"
+            );
+
+            let mut direct_index = EocdScanIndex::new(window, base as u64);
+            let mut forced_index = EocdScanIndex {
+                direct_central_scan_bytes: window.len(),
+                direct_zip64_scan_bytes: window.len(),
+                ..EocdScanIndex::new(window, base as u64)
+            };
+            for &pos in &candidates {
+                let direct = resolve_eocd(&mut direct_index, pos)
+                    .expect("direct windowed scan must not error")
+                    .map(|found| (found.records, found.base, found.delta));
+                let forced = resolve_eocd(&mut forced_index, pos)
+                    .expect("forced-index windowed scan must not error")
+                    .map(|found| (found.records, found.base, found.delta));
+                assert_eq!(
+                    forced, direct,
+                    "{label}: forced-index windowed resolution drifted from direct walk at pos={pos}"
+                );
+            }
+            assert_eq!(
+                forced_index.sparse_central_sigs.is_some(),
+                expect_sparse,
+                "{label}: sparse_central_sigs engagement mismatch"
+            );
+            assert_eq!(
+                forced_index.zip64_first_match.is_some(),
+                expect_zip64_map,
+                "{label}: zip64_first_match engagement mismatch"
+            );
+
+            let whole_parts: Vec<(Vec<u8>, u16, u64)> =
+                first_eocd_zip_parts(ZipWindow::whole(&archive))
+                    .expect("whole archive must resolve")
+                    .into_iter()
+                    .map(|part| (part.name.to_vec(), part.method, part.header_start))
+                    .collect();
+            let forced_parts: Vec<(Vec<u8>, u16, u64)> =
+                first_eocd_zip_parts_with_index(EocdScanIndex {
+                    direct_central_scan_bytes: window.len(),
+                    direct_zip64_scan_bytes: window.len(),
+                    ..EocdScanIndex::new(window, base as u64)
+                })
+                .expect("forced-index tail window must resolve")
+                .into_iter()
+                .map(|part| (part.name.to_vec(), part.method, part.header_start))
+                .collect();
+            assert_eq!(
+                forced_parts, whole_parts,
+                "{label}: forced-index tail window parts drifted from whole-input walk"
+            );
+
+            // A window starting AFTER the directory/zip64 record must reject
+            // identically on both direct and forced-index paths.
+            let tiny_base = archive.len() - 64;
+            let tiny_window = &archive[tiny_base..];
+            assert!(
+                first_eocd_zip_parts_with_index(EocdScanIndex::new(tiny_window, tiny_base as u64))
+                    .is_none(),
+                "{label}: direct walk must reject a directory starting before window base"
+            );
+            assert!(
+                first_eocd_zip_parts_with_index(EocdScanIndex {
+                    direct_central_scan_bytes: tiny_window.len(),
+                    direct_zip64_scan_bytes: tiny_window.len(),
+                    ..EocdScanIndex::new(tiny_window, tiny_base as u64)
+                })
+                .is_none(),
+                "{label}: forced-index walk must reject a directory starting before window base"
             );
         }
     }
