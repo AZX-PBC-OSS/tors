@@ -3583,30 +3583,37 @@ warden.scrub("https://user:pass@host/v1/file.py")
 
 Order the stages so a broad rule cannot eat what a later, more
 specific one needs: stage *n* scans stage *n-1*'s output, replacement
-included. A `pii:contact_phone` builtin is safe at stage 0 beside
-`log:bare_bearer` at stage 1 — its separator rule leaves a
-credential's bare digit run whole, so the bearer rule still sees the
-full `b64token` and masks it with its own span:
+included. When combining credential rules (`log:bare_bearer`,
+`log:auth_headers`, and `secret:*` rules) with `pii:contact_phone`,
+place the credential rules in the **same stage as, or an earlier stage
+than**, `pii:contact_phone`:
 
 ```python
 import tors
 from tors import Rule
 
 worker = tors.CompiledRedactor([
+    Rule.builtin("bearer", "log:bare_bearer", stage=0),
     Rule.builtin("phone", "pii:contact_phone", stage=0),
-    Rule.builtin("bearer", "log:bare_bearer", stage=1),
 ])
 worker.scrub("Bearer opaque-token-1234567890abcdef")
 # 'Bearer ***'
+worker.scrub("Bearer abc+4155552671xyz")
+# 'Bearer ***'
 ```
 
-A stage-0 rule that rewrote part of the token instead would hand stage
-1 a broken candidate and leave the credential's tail in clear. The example
-above is safe specifically because the credential's digit run is bare. If a
-credential may contain a FORMATTED phone-shaped run (for example
-`Bearer opaque-token-415-555-2671abcdef`), put `log:bare_bearer` in the SAME
-stage as, or an earlier stage than, `pii:contact_phone`: the bearer's longer
-span wins before a phone replacement can split the `b64token`.
+Even though domestic `contact_phone` leaves bare digit runs intact,
+`pii:contact_phone` also includes the `+`-anchored international matcher
+(`\+\d[\d\-. ()]{6,}\d`), and `+` is a valid `b64token` character. If
+`pii:contact_phone` runs in an earlier stage than `log:bare_bearer` or
+`log:auth_headers` on a credential such as `Bearer abc+4155552671xyz`
+(or one containing a formatted phone-shaped run such as
+`Bearer opaque-token-415-555-2671abcdef`) with the default `***`
+replacement, the phone replacement breaks the `b64token` and can leave a
+trailing suffix (`xyz`) unredacted. Placing credential rules in an earlier
+stage lets them consume the whole credential first; placing them in the
+same stage is equally safe because same-stage overlapping matches are
+merged into a fail-closed union covering the whole credential value.
 
 ### `scrub_folded`
 

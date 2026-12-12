@@ -379,6 +379,30 @@ fn a_phone_stage_leaves_a_bearer_token_whole_for_the_bearer_rule() {
 }
 
 #[test]
+fn credential_same_or_earlier_stage_protects_plus_led_phone_tokens() {
+    // `+` is a valid b64token character and anchors `pii:contact_phone`'s
+    // international matcher. Placing credential rules in the same stage as,
+    // or earlier than, `pii:contact_phone` masks the whole credential rather
+    // than splitting it and leaving a trailing suffix unredacted.
+    let text = "Bearer abc+4155552671xyz";
+    for cred_builtin in ["log:bare_bearer", "log:auth_headers"] {
+        for (cred_stage, phone_stage) in [(0, 0), (0, 1)] {
+            let redactor = compiled(json!({"rules": [
+                {"kind": "builtin", "name": "cred", "builtin": cred_builtin, "stage": cred_stage},
+                {"kind": "builtin", "name": "phone", "builtin": "pii:contact_phone", "stage": phone_stage}
+            ]}));
+            assert_eq!(
+                redactor.scrub(text).expect("a scan"),
+                "Bearer ***",
+                "{cred_builtin} stage {cred_stage} / phone stage {phone_stage}"
+            );
+            let report = parse_json(&redactor.find_spans_json(text, true).expect("a scan"));
+            assert_eq!(spans(&report), vec![(7, 24, "cred".to_owned())]);
+        }
+    }
+}
+
+#[test]
 fn allow_lists_and_validators_filter_candidates_before_redaction() {
     let text = "sk-abc12345";
     let eventually_allowed = |key: &str, value: &str| {

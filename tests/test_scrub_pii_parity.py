@@ -124,12 +124,13 @@ _SALT_LANES: list[str | None] = [None, "", "site-secret"]
 
 # The domestic guard: whether tors's domestic matcher (the extension
 # past the source's + anchored grammar) would fire anywhere in `text`.
-# A faithful test-side mirror of the landed grammar — a FULL un-plussed
+# A faithful test-side mirror of the landed grammar: a FULL un-plussed
 # class run of exactly ten Nd digits, or eleven with an ASCII leading
-# '1', carrying at least one separator inside the match span, starting
+# '1', carrying at least one separator strictly between its first and
+# last digit (an absorbed leading separator does not count), starting
 # at a CLEAN boundary (the first char glued to neither `~` nor a lowercase
 # a-f, the token-interior alphabet, unless a token span ends exactly
-# there) — used only to route inputs between the parity lanes
+# there). Used only to route inputs between the parity lanes
 # (conservative by design: an input this flags whose domestic shape the
 # email pass then consumes still agrees between the engines, and is
 # simply not asserted here). The clean-boundary clause is load-bearing:
@@ -1423,6 +1424,7 @@ _DOMESTIC_SEEDS = [c[0] for c in _DOMESTIC_CASES] + [
     "\u0664\u0661\u0665 \u0665\u0665\u0665 \u0662\u0666\u0667\u0661",
     "415-555-267123",
     "415-555-267",
+    "-1234567890",
     # The canonical-UUID breaker: an intact UUID alone, phones
     # space-separated either side (the UUID's all-digit tail must not
     # swallow the phone after it), a phone DASH-chained to a UUID (the
@@ -1531,6 +1533,13 @@ class TestDomesticSeedCoverage:
         assert "96964210-92db-4a47-b4e4-861204680757" in _DOMESTIC_SEEDS, (
             "no canonical-UUID seed"
         )
+        assert any(
+            s.startswith(("-", ".", "(", ")"))
+            and s[1:].isascii()
+            and s[1:].isdigit()
+            and len(s) == 11
+            for s in _DOMESTIC_SEEDS
+        ), "no leading-separator bare-id seed"
 
 
 # --- The api-keys extension lane: the keys rule past the source -----------------

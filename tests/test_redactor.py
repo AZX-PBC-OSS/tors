@@ -4858,6 +4858,44 @@ def test_bare_bearer_same_or_earlier_stage_protects_formatted_phone_shaped_token
         ]
 
 
+@pytest.mark.parametrize("cred_builtin", ["log:bare_bearer", "log:auth_headers"])
+@pytest.mark.parametrize(("cred_stage", "phone_stage"), [(0, 0), (0, 1)])
+def test_credential_same_or_earlier_stage_protects_plus_led_phone_tokens(
+    cred_builtin: str, cred_stage: int, phone_stage: int
+) -> None:
+    """A credential containing a ``+``-led international phone run must be
+    masked whole when the credential rule runs in the same stage as, or
+    earlier than, ``pii:contact_phone``."""
+    text = "Bearer abc+4155552671xyz"
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("cred", cred_builtin, stage=cred_stage),
+            tors.Rule.builtin("phone", "pii:contact_phone", stage=phone_stage),
+        ]
+    )
+    assert redactor.scrub(text) == "Bearer ***"
+    assert redactor.find_spans(text) == [
+        {"start": 7, "end": 24, "rule": "cred", "label": "cred"}
+    ]
+
+
+def test_same_stage_phone_and_credential_union_covers_whole_token_regardless_of_priority() -> None:
+    """Same-stage overlapping matches merge into a fail-closed union covering
+    the whole credential value even when ``pii:contact_phone`` has higher
+    priority than the credential rule."""
+    text = "Bearer abc+4155552671xyz"
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("cred", "log:bare_bearer", stage=0, priority=0),
+            tors.Rule.builtin("phone", "pii:contact_phone", stage=0, priority=5),
+        ]
+    )
+    assert redactor.scrub(text) == "Bearer ***"
+    spans = redactor.find_spans(text)
+    assert len(spans) == 1
+    assert (spans[0]["start"], spans[0]["end"]) == (7, 24)
+
+
 def test_pii_credit_card_builtin_enforces_non_alphanumeric_boundaries() -> None:
     """The `pii:credit_card` builtin rule enforces non-ASCII-alphanumeric
     boundaries per candidate group end, keeping single-token embedded runs

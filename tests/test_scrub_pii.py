@@ -24,12 +24,14 @@ telemetry-safety module, pinned byte-identical to it at ``salt=""``):
   international spelling of a NANP number, ``"+47"`` for a compact one;
   a domestic match's token is the digest alone (its head digits are
   the area code); and DOMESTIC (the extension past the
-  source), un-plussed NANP shapes — a full run of exactly ten digits,
+  source), un-plussed NANP shapes: a full run of exactly ten digits,
   or eleven with an ASCII leading ``1``, in any ``[-. ()]`` spelling,
-  carrying at least one separator (a bare digit run is an id even at
-  ten digits, and the requirement is what keeps a token's own digest
-  hex unmatchable, so phone-only stays strictly idempotent), no partial
-  match inside a longer run, and never firing behind a ``+``
+  carrying at least one separator strictly between its first and last
+  digit (an absorbed leading separator does not count, so a bare digit
+  run is an id even at ten digits or behind a leading ``-``, ``.``,
+  ``(``, or ``)``, and the requirement is what keeps a token's own
+  digest hex unmatchable, so phone-only stays strictly idempotent), no
+  partial match inside a longer run, and never firing behind a ``+``
   (international territory: match or the source's non-match).
 - token shapes: ``@domain~<12 hex>`` for email, ``prefix~<12 hex>`` for
   phone (the prefix only on a ``+``-led match; a domestic token is

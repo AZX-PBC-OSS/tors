@@ -824,7 +824,12 @@ class CompiledRedactor:
     character indices and the folded scans fold it as non-printable).
     Scans run in a single pass without re-scanning replacements; when
     composing built-in ``log:*`` rules and fixed-point convergence is needed,
-    use ``scrub_log_text`` directly.
+    use ``scrub_log_text`` directly. When staging rules across passes, place
+    credential rules (``log:bare_bearer``, ``log:auth_headers``, and
+    ``secret:*`` rules) in the same stage as, or an earlier stage than,
+    ``pii:contact_phone``: ``pii:contact_phone`` includes the ``+``-anchored
+    international matcher, so running it in an earlier stage can split a
+    credential value and leave a trailing suffix unredacted.
 
     ``max_input_chars`` caps the Unicode scalar values one scan accepts
     (lone surrogates and astral scalars each count one), checked before the
