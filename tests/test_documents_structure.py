@@ -75,6 +75,14 @@ else:
     )
 
 
+def _xlsx_worksheet(rows: str) -> str:
+    main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<worksheet xmlns="{main}"><sheetData>{rows}</sheetData></worksheet>'
+    )
+
+
 class TestDocumentStructure:
     """The structure surface's contract: one report, one payload, three
     per-format shapes from the raw layers, and ordered refusal families.
@@ -320,6 +328,161 @@ class TestDocumentStructure:
         # no text bound fired on this fixture
         assert all(cell.value_truncated is False for cell in sheet.cells)
         assert xlsx.text_truncated is False
+
+    def test_xlsx_implicit_cell_rows_are_zero_based(self) -> None:
+        """A worksheet whose ``<c>`` elements omit ``r`` (ECMA-376 lets the
+        enclosing row imply the position) reports the same coordinates and
+        computed used range as the identical sheet with every reference
+        written out. The parser substitutes the row element's own 1-based
+        index for an omitted ``r``, so the payload must normalize it to the
+        0-based row and render the reference at that coordinate."""
+        implicit_rows = (
+            '<row r="1"><c t="inlineStr"><is><t>label</t></is></c><c><v>2.5</v></c></row>'
+            '<row r="2"><c><v>3</v></c></row>'
+            '<row r="10"><c><v>4</v></c></row>'
+        )
+        explicit_rows = (
+            '<row r="1"><c r="A1" t="inlineStr"><is><t>label</t></is></c>'
+            '<c r="B1"><v>2.5</v></c></row>'
+            '<row r="2"><c r="A2"><v>3</v></c></row>'
+            '<row r="10"><c r="A10"><v>4</v></c></row>'
+        )
+        implicit = document_structure(data=_xlsx_package(_xlsx_worksheet(implicit_rows))).payload
+        sheet = implicit.sheets[0]
+        assert [(cell.ref, cell.row, cell.col) for cell in sheet.cells] == [
+            ("A1", 0, 0),
+            ("B1", 0, 1),
+            ("A2", 1, 0),
+            ("A10", 9, 0),
+        ]
+        assert sheet.used_range == "A1:B10"
+        assert (sheet.max_row, sheet.max_col) == (9, 1)
+        # the same sheet with its references spelled out is the same payload
+        explicit = document_structure(data=_xlsx_package(_xlsx_worksheet(explicit_rows))).payload
+        assert implicit == explicit
+
+    def test_xlsx_mixed_explicit_and_implicit_cells_share_coordinates(self) -> None:
+        rows = (
+            '<row r="1"><c r="A1"><v>1</v></c><c><v>2</v></c></row>'
+            '<row r="2"><c r="A2"><v>3</v></c><c><v>4</v></c></row>'
+            '<row><c><v>5</v></c><c r="D3"><v>6</v></c></row>'
+        )
+
+        sheet = document_structure(data=_xlsx_package(_xlsx_worksheet(rows))).payload.sheets[0]
+
+        assert [(cell.ref, cell.row, cell.col, cell.value) for cell in sheet.cells] == [
+            ("A1", 0, 0, 1.0),
+            ("B1", 0, 1, 2.0),
+            ("A2", 1, 0, 3.0),
+            ("B2", 1, 1, 4.0),
+            ("A3", 2, 0, 5.0),
+            ("D3", 2, 3, 6.0),
+        ]
+        assert sheet.used_range == "A1:D3"
+        assert (sheet.max_row, sheet.max_col) == (2, 3)
+
+    def test_xlsx_fully_implicit_rows_use_sequential_coordinates(self) -> None:
+        rows = (
+            '<row><c><v>1</v></c><c/></row>'
+            '<row><c><v>2</v></c><c/></row>'
+        )
+
+        sheet = document_structure(data=_xlsx_package(_xlsx_worksheet(rows))).payload.sheets[0]
+
+        assert [(cell.ref, cell.row, cell.col, cell.value) for cell in sheet.cells] == [
+            ("A1", 0, 0, 1.0),
+            ("B1", 0, 1, None),
+            ("A2", 1, 0, 2.0),
+            ("B2", 1, 1, None),
+        ]
+        assert sheet.used_range == "A1:B2"
+        assert (sheet.max_row, sheet.max_col) == (1, 1)
+
+    def test_xlsx_implicit_cells_cover_sparse_and_last_excel_rows(self) -> None:
+        sparse = document_structure(
+            data=_xlsx_package(
+                _xlsx_worksheet('<row r="5"><c><v>10</v></c><c/></row>')
+            )
+        ).payload.sheets[0]
+        assert [(cell.ref, cell.row, cell.col, cell.value) for cell in sparse.cells] == [
+            ("A5", 4, 0, 10.0),
+            ("B5", 4, 1, None),
+        ]
+        assert sparse.used_range == "A5:B5"
+        assert (sparse.max_row, sparse.max_col) == (4, 1)
+
+        last = document_structure(
+            data=_xlsx_package(_xlsx_worksheet('<row r="1048576"><c/></row>'))
+        ).payload.sheets[0]
+        assert [(cell.ref, cell.row, cell.col, cell.value) for cell in last.cells] == [
+            ("A1048576", 1_048_575, 0, None)
+        ]
+        assert last.used_range == "A1048576:A1048576"
+        assert (last.max_row, last.max_col) == (1_048_575, 0)
+
+    @pytest.mark.parametrize(
+        ("rows", "expected_cells", "expected_range", "expected_bounds"),
+        [
+            (
+                '<row r="5"><c r="A5"><v>10</v></c><c/></row>',
+                [("A5", 4, 0, 10.0), ("B5", 4, 1, None)],
+                "A5:B5",
+                (4, 1),
+            ),
+            (
+                '<row><c r="A5"><v>10</v></c></row>',
+                [("A5", 4, 0, 10.0)],
+                "A5:A5",
+                (4, 0),
+            ),
+            (
+                '<row r="0"><c r="A5"><v>10</v></c></row>',
+                [("A5", 4, 0, 10.0)],
+                "A5:A5",
+                (4, 0),
+            ),
+            (
+                '<row r="9999999"><c r="A1"><v>10</v></c></row>',
+                [("A1", 0, 0, 10.0)],
+                "A1:A1",
+                (0, 0),
+            ),
+        ],
+        ids=["sparse-row", "unindexed-row", "zero-row", "out-of-grid-row"],
+    )
+    def test_xlsx_explicit_references_keep_their_coordinates(
+        self,
+        rows: str,
+        expected_cells: list[tuple[str, int, int, float | None]],
+        expected_range: str,
+        expected_bounds: tuple[int, int],
+    ) -> None:
+        """Explicit ``c/@r`` references keep their own coordinates except for
+        the single malformed-OOXML shape where an explicit cell sits exactly
+        one row below its enclosing ``<row r>`` (which office_oxide 0.1.17
+        cannot distinguish from an omitted ``c/@r``)."""
+        sheet = document_structure(data=_xlsx_package(_xlsx_worksheet(rows))).payload.sheets[0]
+
+        assert [(cell.ref, cell.row, cell.col, cell.value) for cell in sheet.cells] == (
+            expected_cells
+        )
+        assert sheet.used_range == expected_range
+        assert (sheet.max_row, sheet.max_col) == expected_bounds
+
+    def test_xlsx_malformed_next_row_explicit_ref_normalizes_to_enclosing_row(self) -> None:
+        """Known malformed-OOXML collision in office_oxide 0.1.17:
+        ``<row r="5"><c r="A6">`` parses to ``row.index == 5`` and
+        ``cell.reference.row == 5``, matching an omitted ``c/@r``, so it
+        normalizes to row 4 (``A5``)."""
+        sheet = document_structure(
+            data=_xlsx_package(_xlsx_worksheet('<row r="5"><c r="A6"><v>1</v></c></row>'))
+        ).payload.sheets[0]
+
+        assert [(cell.ref, cell.row, cell.col, cell.value) for cell in sheet.cells] == [
+            ("A5", 4, 0, 1.0)
+        ]
+        assert sheet.used_range == "A5:A5"
+        assert (sheet.max_row, sheet.max_col) == (4, 0)
 
     def test_xlsx_cell_text_is_capped_at_codepoint_boundaries(self) -> None:
         """The default 32,768-scalar cap across all three text shapes

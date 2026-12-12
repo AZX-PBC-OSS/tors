@@ -5474,7 +5474,8 @@ pub struct XlsxSheet {
 #[derive(Clone, Debug, PartialEq, Default)]
 #[non_exhaustive]
 pub struct XlsxCell {
-    /// The cell reference ("B3" — the raw `CellRef`'s own Display).
+    /// The cell reference ("B3"): the 0-based `row`/`col` coordinate rendered
+    /// as an Excel A1 reference.
     pub reference: String,
     /// 0-based row.
     pub row: usize,
@@ -6623,6 +6624,30 @@ fn cap_cell_text(text: &str, limit: usize) -> (&str, bool) {
     }
 }
 
+/// The cell coordinate to report, with office_oxide 0.1.17's implicit-row
+/// fallback corrected: its `xlsx/worksheet.rs` stores a `<c>` without `r`
+/// with the enclosing row element's own 1-based `Row::index` in the 0-based
+/// `CellRef::row` slot, while an explicit `c/@r` parses to `row - 1`. A
+/// well-formed explicit reference inside `<row r="N">` is `N - 1`, so a cell
+/// that sits at `N` came from the row default or from a malformed explicit
+/// reference the parser placed there. A no-op for every well-formed sheet
+/// once office_oxide defaults implicit cells to `row_index - 1`.
+#[inline]
+fn effective_xlsx_cell_ref(
+    row_index: u32,
+    cell_ref: &office_oxide::xlsx::CellRef,
+) -> office_oxide::xlsx::CellRef {
+    let row = if row_index > 0 && cell_ref.row == row_index {
+        row_index - 1
+    } else {
+        cell_ref.row
+    };
+    office_oxide::xlsx::CellRef {
+        col: cell_ref.col,
+        row,
+    }
+}
+
 /// Phase 1 for one worksheet: sheet header (`name`, `declared_dimension`,
 /// and `damage`), computed used range, bounded merged ranges, hyperlinks and
 /// comments, and upstream loss propagation. Returns `None` if the sheet's
@@ -6660,11 +6685,12 @@ fn structure_sheet_metadata(
     let mut any = false;
     for row in &ws.rows {
         for cell in &row.cells {
+            let cell_ref = effective_xlsx_cell_ref(row.index, &cell.reference);
             any = true;
-            min_row = min_row.min(cell.reference.row);
-            min_col = min_col.min(cell.reference.col);
-            max_row = max_row.max(cell.reference.row);
-            max_col = max_col.max(cell.reference.col);
+            min_row = min_row.min(cell_ref.row);
+            min_col = min_col.min(cell_ref.col);
+            max_row = max_row.max(cell_ref.row);
+            max_col = max_col.max(cell_ref.col);
         }
     }
     let used_range = any.then(|| {
@@ -6852,10 +6878,11 @@ fn structure_sheet_cells(
             if !walk.admit_cell_entry(emitted_text_bytes, value_truncated || formula_truncated) {
                 break 'outer;
             }
+            let cell_ref = effective_xlsx_cell_ref(row.index, &cell.reference);
             cells.push(XlsxCell {
-                reference: cell.reference.to_string(),
-                row: cell.reference.row as usize,
-                col: cell.reference.col as usize,
+                reference: cell_ref.to_string(),
+                row: cell_ref.row as usize,
+                col: cell_ref.col as usize,
                 kind,
                 value,
                 has_cached_value: formula.is_some()
@@ -15290,6 +15317,277 @@ mod tests {
             (xlsx.sheets[1].max_row, xlsx.sheets[1].max_col),
             (None, None)
         );
+    }
+
+    /// One worksheet part over `rows`, in the SML namespace.
+    fn xlsx_worksheet(rows: &str) -> String {
+        const M: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        format!(
+            "<?xml version=\"1.0\"?><worksheet xmlns=\"{M}\"><sheetData>{rows}</sheetData></worksheet>"
+        )
+    }
+
+    /// A one-sheet workbook over one worksheet part, and its xlsx payload.
+    fn xlsx_payload_of(worksheet: &str) -> XlsxStructure {
+        let report = structure_of("book.xlsx", &structure_xlsx_package(&[worksheet], None));
+        match report.payload {
+            StructurePayload::Xlsx(xlsx) => xlsx,
+            _ => panic!("xlsx payload expected"),
+        }
+    }
+
+    /// A worksheet whose `<c>` elements all omit `r`, on rows 1, 2 and 10.
+    fn xlsx_implicit_row_worksheet() -> String {
+        xlsx_worksheet(
+            "<row r=\"1\"><c t=\"inlineStr\"><is><t>label</t></is></c><c><v>2.5</v></c></row>\
+             <row r=\"2\"><c><v>3</v></c></row>\
+             <row r=\"10\"><c><v>4</v></c></row>",
+        )
+    }
+
+    /// [`xlsx_implicit_row_worksheet`] with every `c/@r` written out.
+    fn xlsx_explicit_row_worksheet() -> String {
+        xlsx_worksheet(
+            "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>label</t></is></c>\
+             <c r=\"B1\"><v>2.5</v></c></row>\
+             <row r=\"2\"><c r=\"A2\"><v>3</v></c></row>\
+             <row r=\"10\"><c r=\"A10\"><v>4</v></c></row>",
+        )
+    }
+
+    #[test]
+    fn xlsx_implicit_cell_rows_normalize_to_zero_based_coordinates() {
+        // No `c/@r` anywhere: the parser substitutes the row element's own
+        // 1-based index, which the payload must report as the 0-based row,
+        // with the reference spelling the same coordinate.
+        let xlsx = xlsx_payload_of(&xlsx_implicit_row_worksheet());
+        let sheet = &xlsx.sheets[0];
+        assert_eq!(
+            sheet
+                .cells
+                .iter()
+                .map(|cell| (cell.reference.as_str(), cell.row, cell.col))
+                .collect::<Vec<_>>(),
+            [("A1", 0, 0), ("B1", 0, 1), ("A2", 1, 0), ("A10", 9, 0)]
+        );
+        assert_eq!(sheet.used_range.as_deref(), Some("A1:B10"));
+        assert_eq!((sheet.max_row, sheet.max_col), (Some(9), Some(1)));
+    }
+
+    #[test]
+    fn xlsx_implicit_and_explicit_cell_references_produce_the_same_structure() {
+        // The same sheet with every reference spelled out: the payload must
+        // be identical, so the normalization adds nothing of its own and
+        // survives a parser release that defaults implicit rows to the
+        // 0-based coordinate.
+        assert_eq!(
+            xlsx_payload_of(&xlsx_implicit_row_worksheet()),
+            xlsx_payload_of(&xlsx_explicit_row_worksheet())
+        );
+    }
+
+    #[test]
+    fn xlsx_explicit_cell_references_keep_their_own_coordinates() {
+        // Explicit `c/@r` references keep their own coordinates on sparse rows,
+        // rows without `r` (implied index 1), row indices far past the cell,
+        // and cells whose unparseable `r` falls back to the row default. The
+        // one exception is the malformed-OOXML shape where an explicit cell
+        // sits exactly one row below its enclosing `<row r>` (for example,
+        // `<row r="5"><c r="A6">`), which office_oxide 0.1.17 stores
+        // identically to an omitted `c/@r`.
+        let sheets = [
+            (
+                "<row r=\"5\"><c r=\"A5\"><v>1</v></c></row>",
+                "A5",
+                4,
+                "A5:A5",
+            ),
+            ("<row><c r=\"A5\"><v>1</v></c></row>", "A5", 4, "A5:A5"),
+            (
+                "<row r=\"0\"><c r=\"A5\"><v>1</v></c></row>",
+                "A5",
+                4,
+                "A5:A5",
+            ),
+            (
+                "<row r=\"9999999\"><c r=\"A1\"><v>1</v></c></row>",
+                "A1",
+                0,
+                "A1:A1",
+            ),
+            (
+                "<row r=\"3\"><c r=\"A0\"><v>1</v></c></row>",
+                "A3",
+                2,
+                "A3:A3",
+            ),
+        ];
+        for (rows, reference, row, used_range) in sheets {
+            let xlsx = xlsx_payload_of(&xlsx_worksheet(rows));
+            let sheet = &xlsx.sheets[0];
+            let cells = sheet
+                .cells
+                .iter()
+                .map(|cell| (cell.reference.as_str(), cell.row))
+                .collect::<Vec<_>>();
+            assert_eq!(cells, [(reference, row)], "{rows}");
+            assert_eq!(sheet.used_range.as_deref(), Some(used_range), "{rows}");
+        }
+
+        // Known malformed-OOXML collision in office_oxide 0.1.17: `<row r="5"><c r="A6">`
+        // parses to `row.index == 5` and `cell.reference.row == 5`, matching an omitted
+        // `c/@r`, so it normalizes to row 4 ("A5").
+        let collision = xlsx_payload_of(&xlsx_worksheet(
+            "<row r=\"5\"><c r=\"A6\"><v>1</v></c></row>",
+        ));
+        let sheet = &collision.sheets[0];
+        assert_eq!(
+            sheet
+                .cells
+                .iter()
+                .map(|cell| (cell.reference.as_str(), cell.row, cell.col))
+                .collect::<Vec<_>>(),
+            [("A5", 4, 0)]
+        );
+        assert_eq!(sheet.used_range.as_deref(), Some("A5:A5"));
+        assert_eq!((sheet.max_row, sheet.max_col), (Some(4), Some(0)));
+    }
+
+    #[test]
+    fn xlsx_row_index_zero_keeps_cells_at_the_first_row() {
+        // `<row r="0">` is not a legal Excel row, but the parser accepts
+        // the index as written and defaults its cells to it; the correction
+        // must leave those cells at row 0 instead of underflowing below it.
+        let xlsx = xlsx_payload_of(&xlsx_worksheet("<row r=\"0\"><c><v>1</v></c></row>"));
+        let sheet = &xlsx.sheets[0];
+        assert_eq!(
+            sheet
+                .cells
+                .iter()
+                .map(|cell| (cell.reference.as_str(), cell.row))
+                .collect::<Vec<_>>(),
+            [("A1", 0)]
+        );
+        assert_eq!(sheet.used_range.as_deref(), Some("A1:A1"));
+    }
+
+    #[test]
+    fn xlsx_mixed_explicit_and_implicit_cells_share_row_coordinates() {
+        let xlsx = xlsx_payload_of(&xlsx_worksheet(
+            "<row r=\"1\"><c r=\"A1\"><v>1</v></c><c><v>2</v></c></row>\
+             <row r=\"2\"><c r=\"A2\"><v>3</v></c><c><v>4</v></c></row>\
+             <row><c><v>5</v></c><c r=\"D3\"><v>6</v></c></row>",
+        ));
+        let sheet = &xlsx.sheets[0];
+        assert_eq!(
+            sheet
+                .cells
+                .iter()
+                .map(|cell| (cell.reference.as_str(), cell.row, cell.col))
+                .collect::<Vec<_>>(),
+            [
+                ("A1", 0, 0),
+                ("B1", 0, 1),
+                ("A2", 1, 0),
+                ("B2", 1, 1),
+                ("A3", 2, 0),
+                ("D3", 2, 3),
+            ]
+        );
+        assert_eq!(sheet.used_range.as_deref(), Some("A1:D3"));
+        assert_eq!((sheet.max_row, sheet.max_col), (Some(2), Some(3)));
+    }
+
+    #[test]
+    fn xlsx_fully_implicit_rows_use_sequential_zero_based_coordinates() {
+        let xlsx = xlsx_payload_of(&xlsx_worksheet(
+            "<row><c><v>1</v></c><c/></row>\
+             <row><c><v>2</v></c><c/></row>",
+        ));
+        let sheet = &xlsx.sheets[0];
+        assert_eq!(
+            sheet
+                .cells
+                .iter()
+                .map(|cell| (cell.reference.as_str(), cell.row, cell.col))
+                .collect::<Vec<_>>(),
+            [("A1", 0, 0), ("B1", 0, 1), ("A2", 1, 0), ("B2", 1, 1)]
+        );
+        assert_eq!(sheet.used_range.as_deref(), Some("A1:B2"));
+        assert_eq!((sheet.max_row, sheet.max_col), (Some(1), Some(1)));
+    }
+
+    #[test]
+    fn xlsx_implicit_cells_cover_sparse_and_last_excel_rows() {
+        let sparse = xlsx_payload_of(&xlsx_worksheet("<row r=\"5\"><c><v>10</v></c><c/></row>"));
+        let sheet = &sparse.sheets[0];
+        assert_eq!(
+            sheet
+                .cells
+                .iter()
+                .map(|cell| (cell.reference.as_str(), cell.row, cell.col))
+                .collect::<Vec<_>>(),
+            [("A5", 4, 0), ("B5", 4, 1)]
+        );
+        assert_eq!(sheet.cells[0].value, Some(XlsxScalar::Number(10.0)));
+        assert_eq!(sheet.cells[1].value, None);
+        assert_eq!(sheet.used_range.as_deref(), Some("A5:B5"));
+        assert_eq!((sheet.max_row, sheet.max_col), (Some(4), Some(1)));
+
+        let last = xlsx_payload_of(&xlsx_worksheet("<row r=\"1048576\"><c/></row>"));
+        let sheet = &last.sheets[0];
+        assert_eq!(
+            sheet
+                .cells
+                .iter()
+                .map(|cell| (cell.reference.as_str(), cell.row, cell.col))
+                .collect::<Vec<_>>(),
+            [("A1048576", 1_048_575, 0)]
+        );
+        assert_eq!(sheet.used_range.as_deref(), Some("A1048576:A1048576"));
+        assert_eq!((sheet.max_row, sheet.max_col), (Some(1_048_575), Some(0)));
+    }
+
+    #[test]
+    fn xlsx_uniform_implicit_shared_formulas_keep_their_relative_rows() {
+        let xlsx = xlsx_payload_of(&xlsx_worksheet(
+            "<row><c/><c><f t=\"shared\" ref=\"B1:B2\" si=\"0\">A1</f><v>10</v></c></row>\
+             <row><c/><c><f t=\"shared\" si=\"0\"/><v>20</v></c></row>",
+        ));
+        let sheet = &xlsx.sheets[0];
+        assert_eq!(
+            sheet
+                .cells
+                .iter()
+                .map(|cell| (cell.reference.as_str(), cell.row, cell.col))
+                .collect::<Vec<_>>(),
+            [("A1", 0, 0), ("B1", 0, 1), ("A2", 1, 0), ("B2", 1, 1)]
+        );
+        assert_eq!(sheet.cells[1].formula.as_deref(), Some("A1"));
+        assert_eq!(sheet.cells[3].formula.as_deref(), Some("A2"));
+        assert_eq!(sheet.cells[1].value, Some(XlsxScalar::Number(10.0)));
+        assert_eq!(sheet.cells[3].value, Some(XlsxScalar::Number(20.0)));
+        assert_eq!(sheet.formulas_dropped, 0);
+        assert_eq!(sheet.used_range.as_deref(), Some("A1:B2"));
+        assert_eq!((sheet.max_row, sheet.max_col), (Some(1), Some(1)));
+    }
+
+    #[test]
+    fn xlsx_already_zero_based_implicit_rows_are_not_shifted_again() {
+        let worksheet = xlsx_implicit_row_worksheet();
+        let zip = structure_xlsx_package(&[&worksheet], None);
+        let raw = office_oxide::xlsx::XlsxDocument::from_reader(Cursor::new(&zip))
+            .expect("fixture parses cleanly");
+        let mut fixed = raw.clone();
+        for worksheet in &mut fixed.worksheets {
+            for row in &mut worksheet.rows {
+                let row_index = row.index;
+                for cell in &mut row.cells {
+                    cell.reference.row = row_index.saturating_sub(1);
+                }
+            }
+        }
+        assert_eq!(structure_xlsx(&raw, None), structure_xlsx(&fixed, None));
     }
 
     /// Escape text for a worksheet SSt/inline/error value.
