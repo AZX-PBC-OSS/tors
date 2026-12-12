@@ -179,15 +179,20 @@ The rules in brief:
   fresh list on each access; the word-shape evidence `fragmented_word_ratio`,
   `consecutive_repeat_ratio`, `mean_word_length`, `run_together_ratio`; and
   `columns`, the page's `ColumnLayout` column evidence or `None`), and the
-  derived `.has_text` / `.image_only`. `treat_invisible_text_as_scanned=True`
-  reports a `text` page whose image covers at least half the page
-  (`image_area_ratio >= 0.50`) and whose text is at least half invisible
-  `3 Tr` drawing (`invisible_text_ratio >= 0.50`) as `scanned` with reason
-  `"text_layer_below_threshold"`, before `page_kinds`,
-  `pages_needing_ocr`, `has_text`, and `image_only` are derived: the OCR
-  sidecar text OCR itself wrote over a scan is not a native text layer. The
-  measured signals are unchanged; image-free invisible text and invisible
-  text under a small image keep their verdict.
+  derived `.has_text` / `.image_only`. Short, clean, image-free text pages of
+  one to seven words whose words pass the engine's own quality gate are
+  reported as `text` with reason `"native_text_high_confidence"` rather than
+  `scanned`: the engine's unfenced fragmented-word ratio alone does not route
+  them to OCR, and this runs before `treat_invisible_text_as_scanned` and
+  every derived answer while leaving the measured signals unchanged.
+  `treat_invisible_text_as_scanned=True` reports a `text` page whose image
+  covers at least half the page (`image_area_ratio >= 0.50`) and whose text
+  is at least half invisible `3 Tr` drawing (`invisible_text_ratio >= 0.50`)
+  as `scanned` with reason `"text_layer_below_threshold"`, before
+  `page_kinds`, `pages_needing_ocr`, `has_text`, and `image_only` are
+  derived: the OCR sidecar text OCR itself wrote over a scan is not a native
+  text layer. The measured signals are unchanged; image-free invisible text
+  and invisible text under a small image keep their verdict.
   Encrypted documents and errors returned by `classify_page` (such as a missing
   `/MediaBox`, a corrupt/null page object, or a truncated `/Kids` tree) fail
   closed with `ValueError` (or `OSError` on I/O errors; naming the 0-based page

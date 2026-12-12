@@ -171,6 +171,8 @@ use std::borrow::Cow;
 use pdf_oxide::converters::ConversionOptions;
 use pdf_oxide::decoders::CcittParams;
 use pdf_oxide::document::PdfDocument;
+use pdf_oxide::extractors::auto::{ImageCodecClass, text_quality_gate};
+
 // Public: the payload crate's error mapping and `documents_impl`'s
 // `PagesError` both name this type through `pdf_impl`.
 pub use pdf_oxide::Error as PdfError;
@@ -190,6 +192,7 @@ pub use crate::pdf_page_analysis_impl::{ClassifyOptions, ColumnLayout, Invisible
 use crate::pdf_page_analysis_impl::{
     PageAnalysis, PdfPageFrame, SpanInput, TextQualityEvidence, UpstreamWordSignals,
     analyze_page_spans, invisible_text_masks_scanned_page, render_visual_page_text,
+    ungated_fragmentation_falsely_scanned,
 };
 
 /// One `pdf_extract` result: the per-page plain text and the whole-document
@@ -2203,6 +2206,13 @@ fn contextualize_classify_page_error(page: usize, err: PdfError) -> PdfError {
 /// `pages_needing_ocr`. Runs under [`with_depth_headroom`], like every entry
 /// point.
 ///
+/// A page the engine reads as `Scanned`/`GlyphMappingMissing` whose only
+/// defect is the engine's unfenced fragmented-word ratio (a short, clean,
+/// image-free page of one to seven words whose words pass the engine's own
+/// quality gate) is reported as the text layer it is
+/// (`TextLayer`/`NativeTextHighConfidence`), with every measured signal left
+/// untouched.
+///
 /// Equivalent to [`classify_with_options`] with the SemVer-preserving default
 /// [`InvisibleTextPolicy::UseExisting`].
 pub fn classify(bytes: Vec<u8>, password: Option<&str>) -> Result<Classification, PdfError> {
@@ -2215,12 +2225,12 @@ pub fn classify(bytes: Vec<u8>, password: Option<&str>) -> Result<Classification
 
 /// [`classify`] with per-page policy options.
 ///
-/// The options only ever reinterpret the engine's verdict for the page: with
-/// [`InvisibleTextPolicy::Reocr`] a `TextLayer` page with an image covering at
-/// least half the page whose text is at least half invisible (`3 Tr`) is
-/// reported as the scan it is (`Scanned`, `TextLayerBelowThreshold`) before
-/// `page_kinds` and `pages_needing_ocr` are derived, so the routing answer
-/// stays coherent.
+/// The short-clean-text repair above runs first and the options only ever
+/// reinterpret the final verdict: with [`InvisibleTextPolicy::Reocr`] a
+/// `TextLayer` page with an image covering at least half the page whose text is
+/// at least half invisible (`3 Tr`) is reported as the scan it is (`Scanned`,
+/// `TextLayerBelowThreshold`) before `page_kinds` and `pages_needing_ocr` are
+/// derived, so the routing answer stays coherent.
 /// Every error path and every signal field is exactly [`classify`]'s.
 pub fn classify_with_options(
     bytes: Vec<u8>,
@@ -2233,56 +2243,19 @@ pub fn classify_with_options(
             let doc = open(bytes, password.as_deref())?;
             let page_count = checked_page_count(&doc, MAX_PAGES)?;
             let mut pages = Vec::with_capacity(page_count);
-            let mut pages_needing_ocr = Vec::new();
             for page in 0..page_count {
-                let raw = doc
-                    .classify_page(page)
-                    .map_err(|err| contextualize_classify_page_error(page, err))?;
-                let mut kind = PageKind::try_from_engine(raw.kind)
-                    .map_err(|err| contextualize_classify_page_error(page, err))?;
-                let mut reason = ClassifyReason::from_engine(raw.reason);
-                if options.invisible_text_policy == InvisibleTextPolicy::Reocr
-                    && invisible_text_masks_scanned_page(
-                        kind == PageKind::TextLayer,
-                        raw.signals.image_area_ratio,
-                        raw.signals.invisible_text_ratio,
-                    )
-                {
-                    kind = PageKind::Scanned;
-                    reason = ClassifyReason::TextLayerBelowThreshold;
-                }
-                if kind.needs_ocr() {
-                    pages_needing_ocr.push(page);
-                }
-                let evidence = word_quality_evidence(
-                    &doc,
-                    page,
-                    UpstreamWordSignals {
-                        fragmented_word_ratio: raw.signals.fragmented_word_ratio,
-                        consecutive_repeat_ratio: raw.signals.consecutive_repeat_ratio,
-                    },
-                );
-                let columns = page_column_layout(&doc, page);
-                pages.push(PageClassification {
-                    page_index: page,
-                    kind,
-                    reason,
-                    text_char_count: raw.signals.text_glyph_count,
-                    text_area_ratio: raw.signals.text_area_ratio,
-                    image_area_ratio: raw.signals.image_area_ratio,
-                    invisible_text_ratio: raw.signals.invisible_text_ratio,
-                    garbled_ratio: raw.signals.garbled_ratio,
-                    vector_path_count: raw.signals.vector_path_count,
-                    fragmented_word_ratio: evidence.fragmented_word_ratio,
-                    consecutive_repeat_ratio: evidence.consecutive_repeat_ratio,
-                    mean_word_length: evidence.mean_word_length,
-                    run_together_ratio: evidence.run_together_ratio,
-                    columns,
-                });
+                pages.push(classify_one_page(&doc, page, options)?);
             }
-            // Derive `page_kinds` once from `pages` so the two fields share a
-            // single source of truth and cannot diverge.
+            // Every rollup comes from the final per-page verdicts, after the
+            // repair and the invisible-text policy have both had their say, so
+            // no derived answer can describe a page the loop no longer reports
+            // that way.
             let page_kinds = pages.iter().map(|page| page.kind).collect();
+            let pages_needing_ocr = pages
+                .iter()
+                .filter(|page| page.kind.needs_ocr())
+                .map(|page| page.page_index)
+                .collect();
             Ok(Classification {
                 page_count,
                 page_kinds,
@@ -2294,20 +2267,119 @@ pub fn classify_with_options(
     )
 }
 
-/// The page's word-shape evidence, best-effort: the word clustering pass
-/// is additive evidence over a classification that has already succeeded, so a
-/// failure here degrades only these four fields to `None` and never changes an
-/// error path of [`classify`].
-fn word_quality_evidence(
+/// One page's verdict and evidence: the engine's own classification, the
+/// short-clean-text repair, the invisible-text policy, and the additive
+/// word-shape and column evidence.
+///
+/// Every classification surface classifies a page through this one path, so a
+/// page's verdict cannot depend on which loop reached it.
+fn classify_one_page(
     doc: &PdfDocument,
     page: usize,
-    upstream: UpstreamWordSignals,
-) -> TextQualityEvidence {
-    let Ok(words) = doc.extract_words(page) else {
-        return TextQualityEvidence::default();
+    options: ClassifyOptions,
+) -> Result<PageClassification, PdfError> {
+    let raw = doc
+        .classify_page(page)
+        .map_err(|err| contextualize_classify_page_error(page, err))?;
+    let mut kind = PageKind::try_from_engine(raw.kind)
+        .map_err(|err| contextualize_classify_page_error(page, err))?;
+    let mut reason = ClassifyReason::from_engine(raw.reason);
+
+    // One word-clustering pass feeds both the reported word-shape evidence and,
+    // for a short clean page the engine called a scan, the quality-gate
+    // re-check.
+    let words = doc.extract_words(page).ok();
+    let word_texts: Vec<&str> = words
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|word| word.text.as_str())
+        .collect();
+    let evidence = if words.is_some() {
+        TextQualityEvidence::analyze(
+            &word_texts,
+            UpstreamWordSignals {
+                fragmented_word_ratio: raw.signals.fragmented_word_ratio,
+                consecutive_repeat_ratio: raw.signals.consecutive_repeat_ratio,
+            },
+        )
+    } else {
+        TextQualityEvidence::default()
     };
-    let word_texts: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
-    TextQualityEvidence::analyze(&word_texts, upstream)
+
+    // The repair runs before the invisible-text policy and rewrites only the
+    // verdict: every measured signal and every word-shape field keeps reporting
+    // what the engine measured. Evaluate the cheap O(1) measured guard first;
+    // only on a candidate page passing it and the quality gate do we walk the
+    // page's image handles to catch undecodable codecs, inline images, and
+    // images inside Form XObjects.
+    let engine_called_it_a_glyph_mapping_scan =
+        kind == PageKind::Scanned && reason == ClassifyReason::GlyphMappingMissing;
+    let has_measured_raster =
+        raw.signals.codec != ImageCodecClass::None || raw.signals.image_area_ratio != 0.0;
+    let falsely_scanned = |has_raster: bool, gate_clean: bool| {
+        ungated_fragmentation_falsely_scanned(
+            engine_called_it_a_glyph_mapping_scan,
+            raw.signals.text_glyph_count,
+            raw.signals.garbled_ratio,
+            has_raster,
+            raw.signals.fragmented_word_ratio,
+            evidence.engine_word_count,
+            gate_clean,
+        )
+    };
+    if falsely_scanned(has_measured_raster, true)
+        && falsely_scanned(false, upstream_quality_gate_clean(&word_texts))
+        && falsely_scanned(page_has_drawn_raster(doc, page), true)
+    {
+        kind = PageKind::TextLayer;
+        reason = ClassifyReason::NativeTextHighConfidence;
+    }
+
+    if options.invisible_text_policy == InvisibleTextPolicy::Reocr
+        && invisible_text_masks_scanned_page(
+            kind == PageKind::TextLayer,
+            raw.signals.image_area_ratio,
+            raw.signals.invisible_text_ratio,
+        )
+    {
+        kind = PageKind::Scanned;
+        reason = ClassifyReason::TextLayerBelowThreshold;
+    }
+
+    Ok(PageClassification {
+        page_index: page,
+        kind,
+        reason,
+        text_char_count: raw.signals.text_glyph_count,
+        text_area_ratio: raw.signals.text_area_ratio,
+        image_area_ratio: raw.signals.image_area_ratio,
+        invisible_text_ratio: raw.signals.invisible_text_ratio,
+        garbled_ratio: raw.signals.garbled_ratio,
+        vector_path_count: raw.signals.vector_path_count,
+        fragmented_word_ratio: evidence.fragmented_word_ratio,
+        consecutive_repeat_ratio: evidence.consecutive_repeat_ratio,
+        mean_word_length: evidence.mean_word_length,
+        run_together_ratio: evidence.run_together_ratio,
+        columns: page_column_layout(doc, page),
+    })
+}
+
+/// Whether the page paints any raster image, including codecs that
+/// `extract_images` cannot decode (such as JBIG2 or JPEG 2000), inline
+/// images, and images inside Form XObjects. Fails closed on error so an
+/// unreadable page is never promoted.
+fn page_has_drawn_raster(doc: &PdfDocument, page: usize) -> bool {
+    doc.page_image_handles(page)
+        .map_or(true, |handles| !handles.is_empty())
+}
+
+/// Whether the engine's own quality gate calls these words clean.
+///
+/// The engine joins the same word list with one space before gating it, so the
+/// local join reproduces the verdict its scan cascade computed and discarded.
+fn upstream_quality_gate_clean(word_texts: &[&str]) -> bool {
+    text_quality_gate(&word_texts.join(" ")).is_none()
 }
 
 /// The page's structural column evidence for [`PageClassification`],
@@ -13617,6 +13689,133 @@ mod tests {
         assert_eq!(clean.garbled_ratio, 0.0);
         assert_eq!(page.mean_word_length, clean.mean_word_length);
         assert_ratio(page.run_together_ratio, 0.0, "run together");
+    }
+
+    /// A short clean page: few words, no images, no garbled glyphs. The engine
+    /// calls such a page a scan because it measures fragmentation without a
+    /// word floor; its own quality gate calls the same words clean.
+    #[test]
+    fn classify_promotes_short_clean_text_the_engine_called_a_scan() {
+        let bytes = pages_pdf(&[SamplePage::Text("hi")]);
+        let doc = PdfDocument::from_bytes(bytes.clone()).expect("the fixture opens");
+        let raw = doc
+            .classify_page(0)
+            .expect("the engine classifies the fixture");
+        assert_eq!(raw.kind, pdf_oxide::extractors::auto::PageKind::Scanned);
+        assert_eq!(
+            raw.reason,
+            pdf_oxide::extractors::auto::ReasonCode::GlyphMappingMissing
+        );
+
+        let classification = classify(bytes, None).unwrap();
+        let page = &classification.pages[0];
+        assert_eq!(page.kind, PageKind::TextLayer);
+        assert_eq!(page.reason, ClassifyReason::NativeTextHighConfidence);
+        assert_eq!(page.text_char_count, raw.signals.text_glyph_count);
+        assert_eq!(page.text_area_ratio, raw.signals.text_area_ratio);
+        assert_eq!(page.image_area_ratio, raw.signals.image_area_ratio);
+        assert_eq!(page.invisible_text_ratio, raw.signals.invisible_text_ratio);
+        assert_eq!(page.garbled_ratio, raw.signals.garbled_ratio);
+        assert_eq!(page.vector_path_count, raw.signals.vector_path_count);
+        assert_eq!(page.fragmented_word_ratio, None);
+        assert_eq!(page.consecutive_repeat_ratio, None);
+        assert_eq!(page.mean_word_length, None);
+        assert_eq!(page.run_together_ratio, None);
+        assert_eq!(page.columns, None);
+        assert_eq!(classification.page_kinds, vec![PageKind::TextLayer]);
+        assert!(classification.pages_needing_ocr.is_empty());
+
+        // The re-OCR policy runs after the repair and sees no scan: the page
+        // carries no image for the sidecar rule to require.
+        let reocr = classify_with_options(
+            pages_pdf(&[SamplePage::Text("hi")]),
+            None,
+            ClassifyOptions::new(InvisibleTextPolicy::Reocr),
+        )
+        .unwrap();
+        assert_eq!(reocr.pages[0].kind, PageKind::TextLayer);
+        assert_eq!(
+            reocr.pages[0].reason,
+            ClassifyReason::NativeTextHighConfidence
+        );
+    }
+
+    #[test]
+    fn classify_keeps_short_scans_whose_measurements_argue_for_the_scan() {
+        // Eight one-letter words: 15 glyphs, the engine's eight-word floor, so
+        // its gate is not enough evidence to call the page clean text.
+        let classification = classify(pages_pdf(&[SamplePage::Text("a b c d e f g h")]), None)
+            .expect("the fixture classifies");
+        let page = &classification.pages[0];
+        assert_eq!(page.kind, PageKind::Scanned);
+        assert_eq!(page.reason, ClassifyReason::GlyphMappingMissing);
+        assert_eq!(classification.pages_needing_ocr, vec![0]);
+
+        // A zero-area raster draw leaves the measured image area at 0.0 yet
+        // still sets the page's raster codec, which is the guard that keeps
+        // the page on the scan side.
+        let image = stream_object(
+            b"/Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceGray /BitsPerComponent 8",
+            &vec![0u8; 64 * 64],
+        );
+        let content = stream_object(
+            b"",
+            b"q 0 0 0 0 cm /Im0 Do Q\nBT /F1 12 Tf 50 400 Td (1) Tj ET",
+        );
+        let classification = classify(text_and_image_pdf(&[&content], &image), None)
+            .expect("the fixture classifies");
+        let page = &classification.pages[0];
+        assert_eq!(page.image_area_ratio, 0.0);
+        assert_eq!(page.kind, PageKind::Scanned);
+        assert_eq!(page.reason, ClassifyReason::GlyphMappingMissing);
+
+        // Twenty-four painted paths read as outlined text: the engine's own
+        // reason differs, so the repair's first guard never applies.
+        let paths: Vec<String> = (0..24)
+            .map(|index| format!("{index} 100 m {} 200 l S", index + 20))
+            .collect();
+        let content = format!("BT /F1 12 Tf 50 400 Td (hi) Tj ET\n{}", paths.join("\n"));
+        let classification =
+            classify(layout_pdf(&content, ""), None).expect("the fixture classifies");
+        let page = &classification.pages[0];
+        assert_eq!(page.kind, PageKind::Scanned);
+        assert_eq!(page.reason, ClassifyReason::NoTextLayerPresent);
+        assert_eq!(page.vector_path_count, 24);
+    }
+
+    #[test]
+    fn classify_keeps_short_text_over_undecodable_jpx_image_a_scan() {
+        // A full-page JPXDecode raster drawn over six short clean words:
+        // `extract_images` fails to decode the payload (leaving
+        // `image_area_ratio == 0.0` and `codec == None`), yet
+        // `page_has_drawn_raster` still sees the painted image handle and keeps
+        // the page classified as a scan.
+        let jpx_image = stream_object(
+            b"/Type /XObject /Subtype /Image /Width 612 /Height 792 \
+              /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /JPXDecode",
+            &jp2_signature_bytes(),
+        );
+        let content = stream_object(
+            b"",
+            b"q 612 0 0 792 0 0 cm /Im0 Do Q\nBT /F1 12 Tf 50 400 Td (a b c d e f) Tj ET",
+        );
+        let bytes = text_and_image_pdf(&[&content], &jpx_image);
+
+        let doc = PdfDocument::from_bytes(bytes.clone()).expect("the fixture opens");
+        let raw = doc
+            .classify_page(0)
+            .expect("the engine classifies the fixture");
+        assert_eq!(raw.signals.image_area_ratio, 0.0);
+        assert_eq!(raw.signals.codec, ImageCodecClass::None);
+        assert!(page_has_drawn_raster(&doc, 0));
+
+        let classification = classify(bytes, None).expect("the fixture classifies");
+        let page = &classification.pages[0];
+        assert_eq!(page.image_area_ratio, 0.0);
+        assert_eq!(page.kind, PageKind::Scanned);
+        assert_eq!(page.reason, ClassifyReason::GlyphMappingMissing);
+        assert_eq!(classification.page_kinds, vec![PageKind::Scanned]);
+        assert_eq!(classification.pages_needing_ocr, vec![0]);
     }
 
     /// Six pages spanning the invisible-text policy's decision boundary.

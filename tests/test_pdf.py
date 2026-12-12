@@ -110,17 +110,32 @@ def _objects_pdf(objects: list[bytes]) -> bytes:
     return bytes(out)
 
 
-def _page_objects(content: bytes, *, annots: bytes | None = None) -> list[bytes]:
+def _page_objects(
+    content: bytes,
+    *,
+    annots: bytes | None = None,
+    image: bytes | None = None,
+) -> list[bytes]:
     """Catalog/pages/page/font/contents: one page, arbitrary content stream."""
-    annot_entry = b" /Annots [6 0 R]" if annots is not None else b""
-    return [
+    xobject_entry = b" /XObject << /Im0 6 0 R >>" if image is not None else b""
+    annot_obj_id = 7 if image is not None else 6
+    annot_entry = (
+        f" /Annots [{annot_obj_id} 0 R]".encode("ascii") if annots is not None else b""
+    )
+    objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >>"
-        b" /MediaBox [0 0 612 792] /Contents 5 0 R" + annot_entry + b" >>",
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >>"
+        + xobject_entry
+        + b" >> /MediaBox [0 0 612 792] /Contents 5 0 R"
+        + annot_entry
+        + b" >>",
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
         f"<< /Length {len(content)} >>\nstream\n".encode("ascii") + content + b"\nendstream",
     ]
+    if image is not None:
+        objects.append(image)
+    return objects
 
 
 def _write(tmp_path: Path, name: str, blob: bytes) -> str:
@@ -132,6 +147,19 @@ def _write(tmp_path: Path, name: str, blob: bytes) -> str:
 def _digital_pdf(text: str, *, font_size: int = 12) -> bytes:
     content = f"BT /F1 {font_size} Tf 50 700 Td ({text}) Tj ET".encode("ascii")
     return _objects_pdf(_page_objects(content))
+
+
+def _text_run(text: str, *, y: int = 400, rendering: int = 0) -> bytes:
+    """One Helvetica run at a mid-page baseline: ``y=400`` keeps a lone
+    page-number digit out of the engine's running-artifact band, where it would
+    be dropped from the page's text entirely."""
+    return f"BT /F1 12 Tf {rendering} Tr 50 {y} Td ({text}) Tj ET".encode("ascii")
+
+
+def _content_pdf(content: bytes, *, image: bytes | None = None) -> bytes:
+    """One page carrying ``content``: the font is always ``/F1``, and ``image``
+    (when given) is the page's ``/Im0`` XObject."""
+    return _objects_pdf(_page_objects(content, image=image))
 
 
 def _blank_pdf() -> bytes:
@@ -1335,6 +1363,265 @@ class TestPdfClassifyEvidence:
         assert page.reason == "ok"
         assert page.text_char_count >= 24
         assert 0.05 < page.image_area_ratio < 0.80
+
+    @pytest.mark.parametrize(
+        "text",
+        ["hi", "A", "1", "a b c", "a b c d e abcdefghijklmnopqrs"],
+        ids=["two-letters", "one-letter", "one-digit", "three-words", "six-short-words"],
+    )
+    def test_short_clean_native_text_is_classified_as_text(self, text: str) -> None:
+        """Short, clean, image-free born-digital pages are text pages.
+
+        The engine measures the fragmented-word ratio over the whole page with
+        no word floor, so one or two short words read as fully fragmented and
+        it calls such a page a scan. The page carries a text layer: the repair
+        reports it as one, keeps every measured signal, and every document
+        answer follows the repaired verdict.
+        """
+        from tors.documents import PageKind
+
+        cls = pdf_classify(data=_content_pdf(_text_run(text)))
+        (page,) = cls.pages
+        assert page.kind == PageKind.TEXT
+        assert page.reason == "native_text_high_confidence"
+        assert page.text_char_count > 0
+        assert page.garbled_ratio == 0.0
+        assert page.image_area_ratio == 0.0
+        assert cls.page_kinds == [PageKind.TEXT]
+        assert cls.pages_needing_ocr == []
+        assert cls.has_text is True
+        assert cls.image_only is False
+
+    def test_short_clean_text_with_a_small_border_or_invisible_ink_stays_text(self) -> None:
+        """The repair keys on the text, not on incidental ink: four drawn
+        strokes stay far below the engine's outlined-text bar, and a wholly
+        invisible short run has no image for the re-OCR policy to reinterpret,
+        so both pages stay text under either policy."""
+        from tors.documents import PageKind
+
+        border = b"\n".join(
+            f"50 {row} m 250 {row} l S".encode("ascii") for row in (600, 620, 640, 660)
+        )
+        bordered = pdf_classify(data=_content_pdf(_text_run("hi") + b"\n" + border))
+        (page,) = bordered.pages
+        assert page.vector_path_count == 4
+        assert page.kind == PageKind.TEXT
+        assert page.reason == "native_text_high_confidence"
+
+        hidden = _content_pdf(_text_run("hi", rendering=3))
+        for treat_as_scanned in (False, True):
+            cls = pdf_classify(data=hidden, treat_invisible_text_as_scanned=treat_as_scanned)
+            (page,) = cls.pages
+            assert page.kind == PageKind.TEXT, treat_as_scanned
+            assert page.reason == "native_text_high_confidence", treat_as_scanned
+            assert page.invisible_text_ratio >= 0.99, treat_as_scanned
+            assert cls.pages_needing_ocr == [], treat_as_scanned
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "a b c d e f g h",
+            "a b c d e f g h i j",
+            "1 2 3 4 5 6 7 8 9 0 1 2",
+        ],
+        ids=["eight-one-letter-words", "ten-one-letter-words", "non-alphabetic-tokens"],
+    )
+    def test_a_short_page_whose_word_count_reaches_the_floor_stays_a_scan(
+        self, text: str
+    ) -> None:
+        """The repair stops at the engine's own eight-word floor: from eight
+        words up the fragmentation ratio describes the page, so a fragmented
+        page stays the scan the engine called it, and the quality gate's
+        short-text exemption does not override that floor."""
+        from tors.documents import PageKind
+
+        cls = pdf_classify(data=_content_pdf(_text_run(text)))
+        (page,) = cls.pages
+        assert page.kind == PageKind.SCANNED
+        assert page.reason == "glyph_mapping_missing"
+        assert cls.page_kinds == [PageKind.SCANNED]
+        assert cls.pages_needing_ocr == [0]
+        assert cls.has_text is False
+        assert cls.image_only is True
+
+    def test_a_garbled_short_page_stays_a_scan(self) -> None:
+        """Two private-use glyphs: the engine's own garbled ratio is above its
+        0.20 ceiling, so the repair leaves the scan verdict and its reason."""
+        from tors.documents import PageKind
+
+        cls = pdf_classify(data=generate_pdf_unicode_text("\uf0b7\uf0b7"))
+        (page,) = cls.pages
+        assert page.garbled_ratio > 0.20
+        assert page.kind == PageKind.SCANNED
+        assert page.reason == "glyph_mapping_missing"
+
+    def test_a_short_page_with_image_coverage_stays_a_scan(self) -> None:
+        """Any raster image blocks promotion: this 200x200 raster covers 8% of
+        the Letter page, so the page keeps the engine's scan verdict."""
+        from tors.documents import PageKind
+
+        pixels = b"\x00" * (200 * 200)
+        image = (
+            b"<< /Type /XObject /Subtype /Image /Width 200 /Height 200 "
+            b"/ColorSpace /DeviceGray /BitsPerComponent 8 /Length 40000 >>\n"
+            b"stream\n" + pixels + b"\nendstream"
+        )
+        content = b"q 200 0 0 200 0 0 cm /Im0 Do Q\n" + _text_run("hi")
+        cls = pdf_classify(data=_content_pdf(content, image=image))
+        (page,) = cls.pages
+        assert 0.05 <= page.image_area_ratio < 0.80
+        assert page.kind == PageKind.SCANNED
+        assert page.reason == "glyph_mapping_missing"
+
+    def test_a_zero_area_raster_draw_keeps_the_short_page_a_scan(self) -> None:
+        """A raster drawn through a zero CTM contributes no measured image
+        area, but the page still carries a raster image: that is the guard
+        that keeps the page on the scan side."""
+        from tors.documents import PageKind
+
+        content = b"q 0 0 0 0 cm /Im0 Do Q\n" + _text_run("1")
+        cls = pdf_classify(data=_content_pdf(content, image=self._gray_image_obj()))
+        (page,) = cls.pages
+        assert page.image_area_ratio == 0.0
+        assert page.kind == PageKind.SCANNED
+        assert page.reason == "glyph_mapping_missing"
+
+    def test_undecodable_and_inline_rasters_keep_short_text_pages_scanned(self) -> None:
+        """A JBIG2 or JPX Image XObject that `extract_images` cannot decode
+        (yielding zero measured image coverage) and an inline image (`BI/ID/EI`)
+        over six short clean words all keep the page classified as a scan."""
+        from tors.documents import PageKind
+
+        short_text = _text_run("a b c d e f")
+
+        jbig2_payload = b"\x00\x00\x00\x01\x30\x00\x01\x00\x00\x00\x13"
+        jbig2_image = (
+            b"<< /Type /XObject /Subtype /Image /Width 612 /Height 792 "
+            b"/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode "
+            + f"/Length {len(jbig2_payload)} >>\nstream\n".encode("ascii")
+            + jbig2_payload
+            + b"\nendstream"
+        )
+        jpx_payload = b"\x00\x00\x00\x0cjP  \r\n\x87\n"
+        jpx_image = (
+            b"<< /Type /XObject /Subtype /Image /Width 612 /Height 792 "
+            b"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /JPXDecode "
+            + f"/Length {len(jpx_payload)} >>\nstream\n".encode("ascii")
+            + jpx_payload
+            + b"\nendstream"
+        )
+        for image in (jbig2_image, jpx_image):
+            cls = pdf_classify(
+                data=_content_pdf(_FULL_PAGE_SCAN + b"\n" + short_text, image=image)
+            )
+            (page,) = cls.pages
+            assert page.image_area_ratio == 0.0
+            assert page.kind == PageKind.SCANNED
+            assert page.reason == "glyph_mapping_missing"
+            assert cls.pages_needing_ocr == [0]
+            assert cls.has_text is False
+            assert cls.image_only is True
+
+        inline_content = (
+            b"q 100 0 0 100 0 0 cm BI /W 2 /H 2 /CS /G /BPC 8 ID "
+            b"\x00\x00\x00\x00 EI Q\n" + short_text
+        )
+        inline_cls = pdf_classify(data=_content_pdf(inline_content))
+        (inline_page,) = inline_cls.pages
+        assert 0.0 < inline_page.image_area_ratio < 0.05
+        assert inline_page.kind == PageKind.SCANNED
+        assert inline_page.reason == "glyph_mapping_missing"
+        assert inline_cls.pages_needing_ocr == [0]
+        assert inline_cls.has_text is False
+        assert inline_cls.image_only is True
+
+    def test_mixed_document_with_promoted_short_text_and_scan_rolls_up_cleanly(self) -> None:
+        """A two-page document with a promoted short text page and a full-page
+        raster scan reports mixed document rollups from the final per-page
+        verdicts."""
+        from tors.documents import PageKind
+
+        blob = _objects_pdf(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [5 0 R 6 0 R] /Count 2 >>",
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                self._gray_image_obj(),
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> "
+                b"/MediaBox [0 0 612 792] /Contents 7 0 R >>",
+                b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im0 4 0 R >> >> "
+                b"/MediaBox [0 0 612 792] /Contents 8 0 R >>",
+                self._stream_obj(_text_run("hi")),
+                self._stream_obj(_FULL_PAGE_SCAN),
+            ]
+        )
+        cls = pdf_classify(data=blob)
+        assert cls.page_kinds == [PageKind.TEXT, PageKind.SCANNED]
+        assert cls.pages_needing_ocr == [1]
+        assert cls.has_text is True
+        assert cls.image_only is False
+        assert cls.pages[0].reason == "native_text_high_confidence"
+        assert cls.pages[1].reason == "no_text_layer_present"
+
+    def test_outlined_text_vectors_keep_the_engines_no_text_layer_verdict(self) -> None:
+        """Twenty-four painted paths under two glyphs read as outlined text:
+        the engine reports `no_text_layer_present`, a reason the repair never
+        touches."""
+        from tors.documents import PageKind
+
+        paths = b"\n".join(
+            f"{index} 100 m {index + 20} 200 l S".encode("ascii") for index in range(24)
+        )
+        cls = pdf_classify(data=_content_pdf(_text_run("hi") + b"\n" + paths))
+        (page,) = cls.pages
+        assert page.vector_path_count == 24
+        assert page.kind == PageKind.SCANNED
+        assert page.reason == "no_text_layer_present"
+
+    def test_punctuation_tokens_failing_the_quality_gate_keep_their_scan_verdict(self) -> None:
+        """Six six-scalar punctuation tokens: the engine's gate rejects the
+        page for carrying almost no alphanumeric scalars, and the repair's
+        first guard keeps that verdict and its reason."""
+        from tors.documents import PageKind
+
+        cls = pdf_classify(
+            data=_content_pdf(_text_run("...... ...... ...... ...... ...... ......"))
+        )
+        (page,) = cls.pages
+        assert page.text_char_count >= 16
+        assert page.kind == PageKind.SCANNED
+        assert page.reason == "text_layer_below_threshold"
+
+    def test_quality_gate_rejection_keeps_short_fragmented_punctuation_a_scan(self) -> None:
+        """Seven tokens, six of them one scalar, pass every cheap repair guard.
+        The engine's own gate rejects their lack of alphanumeric content, so the
+        locally re-evaluated gate must preserve the original scan verdict.
+        """
+        from tors.documents import PageKind
+
+        cls = pdf_classify(data=_content_pdf(_text_run(". . . . . . ..........")))
+        (page,) = cls.pages
+        # Sixteen punctuation scalars plus the six separating spaces.
+        assert page.text_char_count == 22
+        assert page.fragmented_word_ratio is None
+        assert page.kind == PageKind.SCANNED
+        assert page.reason == "glyph_mapping_missing"
+        assert cls.pages_needing_ocr == [0]
+
+    def test_empty_and_whitespace_only_short_pages_keep_their_verdicts(self) -> None:
+        """The repair needs a glyph to promote: the empty page stays empty and
+        the whitespace-only page, which the engine already reads as clean text,
+        keeps its own verdict."""
+        from tors.documents import PageKind
+
+        empty = pdf_classify(data=_content_pdf(_text_run(""))).pages[0]
+        assert empty.kind == PageKind.EMPTY
+        assert empty.reason == "empty"
+        assert empty.text_char_count == 0
+
+        whitespace = pdf_classify(data=_content_pdf(_text_run("   "))).pages[0]
+        assert whitespace.kind == PageKind.TEXT
+        assert whitespace.reason == "native_text_high_confidence"
 
     @pytest.mark.parametrize(
         "first_codepoint",

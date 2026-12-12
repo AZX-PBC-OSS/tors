@@ -162,6 +162,12 @@ pyo3::create_exception!(
 /// reads under [`MAX_INPUT_READ`], the finite 512 MiB backstop, a
 /// memory-safety floor rather than a lane policy.
 ///
+/// Short, clean, image-free text pages of one to seven words that the engine
+/// reports as `Scanned` with reason `glyph_mapping_missing` and whose words
+/// pass the engine's own quality gate are promoted to `TextLayer` with reason
+/// `native_text_high_confidence` before `treat_invisible_text_as_scanned` and
+/// document rollups run, leaving the measured signals unchanged.
+///
 /// `treat_invisible_text_as_scanned` (a `bool`, default `False`) rewrites
 /// the verdict of a forged scan: an upstream `TextLayer` page whose image
 /// covers at least half the page (`image_area_ratio >= 0.50`) and whose
