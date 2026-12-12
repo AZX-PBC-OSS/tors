@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.25.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.24.0...v0.25.0) (2026-12-12)
+
+
+### Features
+
+* **documents:** add max_pages ceiling to pdf extractors and pages= selection to pdf_classify ([#421](https://github.com/AZX-PBC-OSS/tors/issues/421)) ([43772c5](https://github.com/AZX-PBC-OSS/tors/commit/43772c5a59d551c1fe1417cd37734f7f00597c13)), closes [#388](https://github.com/AZX-PBC-OSS/tors/issues/388) [#391](https://github.com/AZX-PBC-OSS/tors/issues/391)
+* **documents:** add pdf column layout analysis and ocr quality signals ([#405](https://github.com/AZX-PBC-OSS/tors/issues/405)) ([2ee268d](https://github.com/AZX-PBC-OSS/tors/commit/2ee268db3731f14cfbde23cfaa97641f69c091c4))
+* **html:** add strip_html_tags to base tors and tors.aio ([#418](https://github.com/AZX-PBC-OSS/tors/issues/418)) ([84efbc0](https://github.com/AZX-PBC-OSS/tors/commit/84efbc0a40177ed3084fd2bc3a608add2fc41319)), closes [#392](https://github.com/AZX-PBC-OSS/tors/issues/392)
+* **scrub:** add max_input_chars limits to the standalone scrubbers ([#422](https://github.com/AZX-PBC-OSS/tors/issues/422)) ([08b9446](https://github.com/AZX-PBC-OSS/tors/commit/08b944626f442c7a2b28a31f1e842ffa73d5dc77)), closes [#385](https://github.com/AZX-PBC-OSS/tors/issues/385)
+* **search:** add CompiledPatterns case-folding, word boundaries, contains, and find_overlapping ([#403](https://github.com/AZX-PBC-OSS/tors/issues/403)) ([f90299f](https://github.com/AZX-PBC-OSS/tors/commit/f90299f6b2298b44522417bd7fba5771da5094ce))
+* **truncate:** add truncate_to_bytes for byte-budget truncation ([#424](https://github.com/AZX-PBC-OSS/tors/issues/424)) ([c8b8254](https://github.com/AZX-PBC-OSS/tors/commit/c8b8254269bb9c7f510961eded1586ee8b21d0af)), closes [#339](https://github.com/AZX-PBC-OSS/tors/issues/339)
+
+
+### Bug Fixes
+
+* **documents:** normalize implicit xlsx cell rows to 0-based coordinates ([#419](https://github.com/AZX-PBC-OSS/tors/issues/419)) ([abcb5ed](https://github.com/AZX-PBC-OSS/tors/commit/abcb5edb494047c124dfffde389b8cff619675cd)), closes [#407](https://github.com/AZX-PBC-OSS/tors/issues/407)
+* **pdf:** promote short clean text pages misclassified as scans ([#412](https://github.com/AZX-PBC-OSS/tors/issues/412)) ([e101f60](https://github.com/AZX-PBC-OSS/tors/commit/e101f602a34ee0b884aedc06bc5e968357009b00)), closes [#396](https://github.com/AZX-PBC-OSS/tors/issues/396)
+* **pii:** require domestic contact_phone separator strictly between digits ([#406](https://github.com/AZX-PBC-OSS/tors/issues/406)) ([d7e84a5](https://github.com/AZX-PBC-OSS/tors/commit/d7e84a505b2f394c23ea32b460c2437e9703dbc1))
+* **redaction:** validate folded-lane candidates on their folded capture ([#420](https://github.com/AZX-PBC-OSS/tors/issues/420)) ([9744712](https://github.com/AZX-PBC-OSS/tors/commit/9744712057291822e9f46332427dfc941e1b4408)), closes [#411](https://github.com/AZX-PBC-OSS/tors/issues/411)
+* **scrub:** preserve assignment anchors in bare_bearer and add scrub_log_text string presets ([#408](https://github.com/AZX-PBC-OSS/tors/issues/408)) ([7a40297](https://github.com/AZX-PBC-OSS/tors/commit/7a4029751094ed71dce0f6946a7d7c0552af784d))
+
 ## [0.24.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.23.4...v0.24.0) (2026-12-11)
 
 
