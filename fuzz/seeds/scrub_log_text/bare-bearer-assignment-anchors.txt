@@ -1,0 +1,29 @@
+Bearer access_token="my-real-oauth-secret-value"
+Bearer password="my-real-db-password"
+Bearer access_token = "secret123"
+{"Bearer access_token": "secret123"}
+{"Bearer access_token ": "secret123"}
+{"Bearer Set-Cookie": "sid=secret123"}
+Bearer password= mysecret
+Bearer password=)secret
+Bearer password==>secret
+Bearer access_token==>secret
+Bearer access_token= ***
+Bearer dG9rZW4= next
+Bearer dG9rZW4= rejected
+WWW-Authenticate: Bearer realm="admin", error="invalid_token"
+Bearer realm=" admin"
+Bearer realm=""
+Bearer realm= "admin"
+Bearer abc.def= "val"
+Bearer dG9rZW4=" next
+"Bearer dG9rZW4=" next
+curl -H 'Bearer dG9rZW4=' https://x
+{"msg": "failed Bearer dG9rZW4="}
+{"msg": "failed Bearer dG9rZW4=" , "k": 1}
+\"Bearer dG9rZW4=\"
+\'Bearer dG9rZW4=\'
+\"Bearer ab1234\"
+'"Bearer dG9rZW4="'
+"\"Bearer dG9rZW4=\""
+\"Bearer access_token\": \"secret123\"

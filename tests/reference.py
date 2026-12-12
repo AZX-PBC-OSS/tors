@@ -1222,6 +1222,15 @@ _BARE_BEARER_MIN_HYPHENATED_BYTES = 8
 #: excluded: it has its own shape guard.
 _BARE_BEARER_STRONG_PUNCT = frozenset("_.+/=~")
 
+#: The quote class at a key or value boundary: ``(escaped, quote_char)`` where
+#: ``escaped`` distinguishes singly escaped ``\"``/``\'`` from plain ``"``/``'``.
+#: In ``bare_bearer``, matching opening and closing frames widens post-quote
+#: boundary acceptance to enclosing outer quotes and distinguishes framed padded
+#: tokens from unframed KV pairs; a matching opening frame is not a precondition
+#: for closing at ordinary clean boundaries. Mirrors the live scanner's
+#: ``QuoteFrame``.
+_QuoteFrame = tuple[bool, str]
+
 
 def _is_ascii_digit(c: str) -> bool:
     return "0" <= c <= "9"
@@ -1233,6 +1242,105 @@ def _is_ascii_letter(c: str) -> bool:
 
 def _is_ascii_alnum(c: str) -> bool:
     return _is_ascii_letter(c) or _is_ascii_digit(c)
+
+
+def _ascii_lower(s: str) -> str:
+    return "".join(chr(ord(c) + 0x20) if "A" <= c <= "Z" else c for c in s)
+
+
+#: The reserved ``=``-anchored credential key names (ASCII-lowered): the OAuth
+#: parameter names plus the shared conninfo/password-family names the live
+#: scanner's ``OAUTH_KEY_NAMES``/``PARAM_NAMES`` tables carry. Lowering here is
+#: ASCII-only, matching the live scanner's ``eq_ignore_ascii_case``.
+_BARE_BEARER_RESERVED_EQ_KEYS: tuple[str, ...] = tuple(
+    _ascii_lower(name) for name in _OAUTH_KEY_NAMES + _CRED_PARAM_NAMES
+)
+
+
+def _skip_hspace(text: str, i: int) -> int:
+    """``[ \t]*`` forward: the horizontal whitespace these grammars allow
+    (never a newline, so no arm crosses a line)."""
+    while i < len(text) and text[i] in " \t":
+        i += 1
+    return i
+
+
+def _has_odd_preceding_backslashes_since(text: str, pos: int, floor: int = 0) -> bool:
+    """Whether ``pos`` is preceded (down to ``floor``) by an odd run of
+    backslashes."""
+    count = 0
+    i = pos
+    while i > floor and text[i - 1] == "\\":
+        count += 1
+        i -= 1
+    return count % 2 == 1
+
+
+def _quote_frame_at(text: str, index: int) -> tuple[_QuoteFrame, int] | None:
+    """The quote frame starting at ``index`` and the characters it spans: a
+    plain ``"``/``'`` (length 1) or a singly escaped ``\\"``/``\\'`` (length 2).
+    A double-escaped ``\\\\"`` returns ``None``."""
+    if index >= len(text):
+        return None
+    if text[index] in "\"'":
+        return ((False, text[index]), 1)
+    if text[index] == "\\" and index + 1 < len(text) and text[index + 1] in "\"'":
+        return ((True, text[index + 1]), 2)
+    return None
+
+
+def _quote_frame_before(
+    text: str, at: int, floor: int = 0
+) -> tuple[_QuoteFrame, int] | None:
+    """The quote frame ending at ``at`` (bounded below by ``floor``) and the
+    characters it spans: plain (length 1) for even preceding backslashes
+    (including ``\\\\"``) or escaped (length 2) for odd preceding backslashes
+    (such as ``\\"`` or ``\\\\\\"``)."""
+    if at <= floor or text[at - 1] not in "\"'":
+        return None
+    if _has_odd_preceding_backslashes_since(text, at - 1, floor):
+        return ((True, text[at - 1]), 2)
+    return ((False, text[at - 1]), 1)
+
+
+def _skip_quote_frame(text: str, i: int) -> int:
+    """An optional quote frame ``(?:\\?["'])?`` after a key or separator: the
+    index past it."""
+    frame = _quote_frame_at(text, i)
+    return i if frame is None else i + frame[1]
+
+
+def _is_bare_bearer_reserved_eq_key(key: str) -> bool:
+    lowered = _ascii_lower(key)
+    for name in _BARE_BEARER_RESERVED_EQ_KEYS:
+        if lowered.endswith(name):
+            prefix_len = len(lowered) - len(name)
+            if prefix_len == 0 or lowered[prefix_len - 1] not in _ASCII_WORD_CHARS:
+                return True
+    return False
+
+
+def _is_bare_bearer_post_quote_boundary(
+    text: str,
+    after_quote: int,
+    close_quote: _QuoteFrame,
+    frame_matches: bool,
+) -> bool:
+    """Whether the text just past a closing quote ends the value cleanly: end
+    of text, Python whitespace, or a non-quote structural closer. When the
+    frame matches the quote the scheme opened, the enclosing outer quote
+    (``'"Bearer token"'``, ``"\\"Bearer token\\""``) is a clean end too."""
+    if after_quote >= len(text):
+        return True
+    c = text[after_quote]
+    if c.isspace() or c in ",;)]}>":
+        return True
+    if not frame_matches:
+        return False
+    escaped, quote = close_quote
+    if escaped:
+        return c in "\"'"
+    return c == ("'" if quote == '"' else '"')
 
 
 def _bare_bearer_value(text: str, pos: int) -> tuple[int, int] | None:
@@ -1255,11 +1363,65 @@ def _bare_bearer_value(text: str, pos: int) -> tuple[int, int] | None:
     run = _BARE_BEARER_TOKEN_RE.match(text, start)
     if run is None:
         return None
-    end = run.end()
+    pad_start = run.end()
+    end = pad_start
     while end < len(text) and text[end] == "=":
         end += 1
-    if end < len(text) and not (
+    pad_len = end - pad_start
+    # The right boundary: a quote starting here is a candidate frame, judged by
+    # the guards below; anything else must be a clean end.
+    quote_at_end = _quote_frame_at(text, end)
+    if quote_at_end is None and end < len(text) and not (
         text[end] in _BARE_BEARER_RIGHT_BOUNDARY or text[end].isspace()
+    ):
+        return None
+    # Guard 1: a spaced or quoted `=`/`:` after the run marks a key/header frame
+    # the token must not overwrite.
+    after_hspace = _skip_hspace(text, end)
+    after_opt_quote = _skip_hspace(text, _skip_quote_frame(text, after_hspace))
+    if after_opt_quote < len(text) and text[after_opt_quote] in "=:":
+        return None
+    # Guard 2: a reserved `=`-anchored credential key followed by a value keeps
+    # its anchor, so `LOG_RULES_DEFAULT`'s scrubs stay scrubbed.
+    if (
+        pad_len > 0
+        and _is_bare_bearer_reserved_eq_key(text[start:pad_start])
+        and after_hspace < len(text)
+        and not text[after_hspace].isspace()
+        and text[after_hspace] != "&"
+    ):
+        return None
+    if quote_at_end is not None:
+        # Guard 3: a closing quote must end at a clean boundary; a matching
+        # opening frame also accepts its enclosing outer quote.
+        close_quote, quote_len = quote_at_end
+        escaped, _ = close_quote
+        if pad_len > 0 or escaped:
+            after_quote = end + quote_len
+            open_frame = _quote_frame_before(text, pos)
+            frame_matches = open_frame is not None and open_frame[0] == close_quote
+            if not _is_bare_bearer_post_quote_boundary(
+                text, after_quote, close_quote, frame_matches
+            ):
+                return None
+            # An unframed value whose leading space is content
+            # (`WWW-Authenticate: Bearer realm=" admin"`) is a KV pair.
+            if (
+                pad_len > 0
+                and not frame_matches
+                and after_quote < len(text)
+                and text[after_quote] in " \t"
+            ):
+                rhs = _skip_hspace(text, after_quote)
+                if rhs < len(text) and text[rhs] not in "\r\n,;)]}>":
+                    return None
+    elif (
+        # Guard 4: a spaced quote after the `=` is a spaced assignment
+        # (`Bearer realm= "admin"`), not a quoted token.
+        pad_len == 1
+        and end < len(text)
+        and text[end] in " \t"
+        and _quote_frame_at(text, after_hspace) is not None
     ):
         return None
     token = text[start:end]
@@ -1416,12 +1578,9 @@ def _cookie_headers_mask(text: str) -> str:
         while before_colon > cursor and text[before_colon - 1] in (" ", "\t"):
             before_colon -= 1
 
-        name_end = before_colon
-        if name_end > cursor and text[name_end - 1] in ('"', "'"):
-            name_end -= 1
-            if name_end > cursor and text[name_end - 1] == "\\":
-                name_end -= 1
-        key_had_closing_quote = name_end != before_colon
+        before_quote = _quote_frame_before(text, before_colon, cursor)
+        name_end = before_colon if before_quote is None else before_colon - before_quote[1]
+        key_had_closing_quote = before_quote is not None
 
         name_start: int | None = None
         for name in _COOKIE_HEADER_NAMES:
@@ -1455,18 +1614,11 @@ def _cookie_headers_mask(text: str) -> str:
             after_colon += 1
 
         frame_quote = ""
-        if after_colon < n and text[after_colon] in ('"', "'"):
-            frame_kind = "quoted"
-            frame_quote = text[after_colon]
-            value_start = after_colon + 1
-        elif (
-            after_colon + 1 < n
-            and text[after_colon] == "\\"
-            and text[after_colon + 1] in ('"', "'")
-        ):
-            frame_kind = "escaped"
-            frame_quote = text[after_colon + 1]
-            value_start = after_colon + 2
+        value_quote = _quote_frame_at(text, after_colon)
+        if value_quote is not None:
+            (is_escaped, frame_quote), quote_len = value_quote
+            frame_kind = "escaped" if is_escaped else "quoted"
+            value_start = after_colon + quote_len
         else:
             value_start = after_colon
             if (

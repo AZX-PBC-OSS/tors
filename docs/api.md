@@ -949,7 +949,8 @@ Unicode/dependency bump (owner: the scrub_pii maintainer).
 ```python
 def scrub_log_text(
     text: str,
-    rules: Sequence[
+    rules: Literal["default", "all"]
+    | Sequence[
         Literal[
             "uri_userinfo",
             "pg_detail_lines",
@@ -1136,12 +1137,34 @@ Fourteen names, one closed set:
   `Bearer` ONLY (never `Token` or `Basic`); a horizontal-whitespace
   separator only; and a value run of RFC 6750 §2.1 `b64token` bytes
   (`[A-Za-z0-9._~+/-]+` plus trailing `=*` padding) ending at end of text,
-  whitespace under Python's `str.isspace` rule, or a structural closer
-  (`,`, `;`, `'`, `"`, `)`, `]`, `}`, `>`) — deliberately NOT at `:`, because
+  whitespace under Python's `str.isspace` rule, a structural closer
+  (`,`, `;`, `'`, `"`, `)`, `]`, `}`, `>`), or a singly escaped `\"`/`\'`
+  — deliberately NOT at `:`, because
   `:` terminates header and key-value frames such as
   `Bearer access_token: secret` and `Bearer Set-Cookie: sid=secret`, so
   admitting `:` would overwrite the key or header name and suppress
-  downstream `cookie_headers`, `oauth_tokens`, and KV scrubbing. The run
+  downstream `cookie_headers`, `oauth_tokens`, and KV scrubbing. The run is a
+  VALUE, never an assignment anchor: four guards keep the lane monotonic
+  over `LOG_RULES_DEFAULT`, so opting in never re-exposes what the default
+  chain scrubs. A spaced or quoted `=`/`:` after the run marks a key/header
+  frame the token must not overwrite (`Bearer key = val`,
+  `{"Bearer access_token": "secret"}`, `\"Bearer access_token\": \"secret\"`).
+  A reserved `=`-anchored credential key followed by a value keeps its anchor,
+  both standalone (`Bearer password= mysecret`, `Bearer access_token= ***`)
+  and as a non-word-preceded suffix (`Bearer db.access_token= ...`,
+  `Bearer svc/password= ...`), reusing the scanner's canonical OAuth and
+  conninfo key tables. A closing quote ends the
+  value only at a clean boundary (end of text, whitespace, a non-quote
+  structural closer); a matching opening frame also accepts its enclosing
+  outer quote. Thus `\"Bearer dG9rZW4=\"` masks while a quoted auth challenge such as
+  `WWW-Authenticate: Bearer realm="admin", error="invalid_token"` keeps its
+  parameters; an unframed quoted value whose leading space is content
+  (`Bearer realm=" admin"`) is treated as a KV pair, and a spaced quote after
+  the `=` is a spaced assignment (`Bearer realm= "admin"`). The disclosed
+  lexical boundary: an unframed `Bearer dG9rZW4=" next` reads as
+  `key="value"` and stays, while `"Bearer dG9rZW4=" next`,
+  `curl -H 'Bearer dG9rZW4=' https://x`, and
+  `{"msg": "failed Bearer dG9rZW4="}` mask cleanly. The run
   must carry an ASCII letter and pass one of two shape
   guards: the STRONG shape (`len >= 6`, any scheme case: an ASCII digit,
   non-hyphen token punctuation (`_ . + / = ~`), or internal mixed case) or
@@ -1226,7 +1249,8 @@ Fourteen names, one closed set:
   joins `secret_tokens` in ONE unified scan when both are selected, and
   is part of `LOG_RULES_ALL`, never the default.
 
-`rules=None` (the default) runs `tors.LOG_RULES_DEFAULT` in canonical
+`rules=None` (the default) and `rules="default"` both run
+`tors.LOG_RULES_DEFAULT` in canonical
 order: `uri_userinfo` (the widest mode `uri_userinfo_full` when that opt-in
 lane is selected) → `pg_detail_lines` → `auth_headers` (combined with the
 opt-in `bare_bearer` scan by overlap union when both are selected) →
@@ -1272,7 +1296,8 @@ set, `libpq_conninfo_creds` the libpq/env keyword lookbehind over the shared
 six); any selection of them — including the default chain — runs the
 combined pass ONCE, each `=` matched against the widest key set its
 anchor selects, never two sequential substitutions. `tors.LOG_RULES_ALL`
-adds the three opt-in lanes — `pem_key_truncated`, `uri_userinfo_full`, and
+and its string spelling `rules="all"` add the three opt-in lanes —
+`pem_key_truncated`, `uri_userinfo_full`, and
 `bare_bearer`; `rules=[]` applies no rules (the original object for
 surrogate-free input).
 
@@ -1288,7 +1313,9 @@ surrogate-free input).
 
 `rules=[]` is the identity; duplicates
 dedupe and caller order is irrelevant; an unknown name raises `ValueError`
-naming the accepted set. A pass never rescans its own output; the whole
+naming the accepted set, and an unknown string preset raises `ValueError`
+naming the two presets (`"default"`, `"all"`). A pass never rescans its own
+output; the whole
 chain, however, repeats over its own output until the value stops changing.
 
 `tors.scrub_log_text(s, rules) is s` exactly when `s` is surrogate-free and no
@@ -1357,6 +1384,19 @@ tors.scrub_log_text(
 # "connect postgres://***@db.internal:5432/prod"  (the opt-in widest mode)
 tors.scrub_log_text("retry with Bearer status-secret", ["bare_bearer"])
 # "retry with Bearer ***"  (the opt-in bare-token lane)
+tors.scrub_log_text("Bearer status-secret", "all")
+# "Bearer ***"  (the string preset spelling of tors.LOG_RULES_ALL)
+tors.scrub_log_text('Bearer access_token="my-real-oauth-secret-value"', "all")
+# 'Bearer access_token="***"'  (the KV anchor survives: the token lane never
+# overwrites a reserved key, so the default chain still masks its value)
+tors.scrub_log_text(
+    'WWW-Authenticate: Bearer realm="admin", error="invalid_token"',
+    ["bare_bearer"],
+)
+# 'WWW-Authenticate: Bearer realm="admin", error="invalid_token"'  (a quoted
+# challenge parameter is not a bare credential value)
+tors.scrub_log_text(r'\"Bearer dG9rZW4=\"', ["bare_bearer"])
+# '\\"Bearer ***\\"'  (a singly escaped repr frame masks its token)
 ```
 
 **Async**: `await tors.aio.scrub_log_text(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).

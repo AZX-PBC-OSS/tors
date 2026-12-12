@@ -526,6 +526,95 @@ fn log_scrub_converges_for_a_single_rule_selection() {
 }
 
 #[test]
+fn log_scrub_preserves_assignment_anchors_and_escaped_frames() {
+    // The bare-Bearer lane never overwrites an assignment anchor or a header
+    // frame, and it accepts the singly escaped repr frames the boundary set
+    // used to miss: both halves of the preserved-frame contract on the WASM
+    // surface.
+    for (text, expected) in [
+        (
+            r#"Bearer access_token="my-real-oauth-secret-value""#,
+            r#"Bearer access_token="my-real-oauth-secret-value""#,
+        ),
+        ("Bearer password= mysecret", "Bearer password= mysecret"),
+        (
+            "Bearer db.access_token= SECRETVALUE",
+            "Bearer db.access_token= SECRETVALUE",
+        ),
+        (
+            "Bearer svc/password= SECRETVALUE",
+            "Bearer svc/password= SECRETVALUE",
+        ),
+        (
+            "Bearer PASSWORD= SECRETVALUE",
+            "Bearer PASSWORD= SECRETVALUE",
+        ),
+        (
+            r#"{"Bearer access_token": "secret123"}"#,
+            r#"{"Bearer access_token": "secret123"}"#,
+        ),
+        (
+            r#"WWW-Authenticate: Bearer realm="admin", error="invalid_token""#,
+            r#"WWW-Authenticate: Bearer realm="admin", error="invalid_token""#,
+        ),
+        (r#"Bearer realm=" admin""#, r#"Bearer realm=" admin""#),
+        (r#"\"Bearer dG9rZW4=\""#, r#"\"Bearer ***\""#),
+        ("Bearer dG9rZW4= next", "Bearer *** next"),
+        (
+            "curl -H 'Bearer dG9rZW4=' https://x",
+            "curl -H 'Bearer ***' https://x",
+        ),
+    ] {
+        let once = core::scrub_log_text(text, Some(r#"["bare_bearer"]"#))
+            .expect("the binding accepts the rule name");
+        assert_eq!(once, expected, "{text:?}");
+        assert_eq!(
+            core::scrub_log_text(&once, Some(r#"["bare_bearer"]"#))
+                .expect("the binding accepts the rule name"),
+            once,
+            "{text:?} is stable on a second call"
+        );
+    }
+    // The default chain stays monotonic once the opt-in lanes join it, and
+    // the string presets select exactly the published rule sets.
+    for (anchored, expected) in [
+        (
+            r#"Bearer access_token="my-real-oauth-secret-value""#,
+            r#"Bearer access_token="***""#,
+        ),
+        (
+            "Bearer db.access_token= SECRETVALUE",
+            "Bearer db.access_token= ***",
+        ),
+        (
+            "Bearer svc/password= SECRETVALUE",
+            "Bearer svc/password= ***",
+        ),
+        ("Bearer PASSWORD= SECRETVALUE", "Bearer PASSWORD= ***"),
+    ] {
+        assert_eq!(
+            core::scrub_log_text(anchored, None).expect("the default set"),
+            expected,
+            "{anchored:?}"
+        );
+        assert_eq!(
+            core::scrub_log_text(anchored, Some("all")).expect("the all preset"),
+            expected,
+            "{anchored:?}"
+        );
+    }
+    let sample = "Bearer status-secret and postgres://u:pw@h";
+    assert_eq!(
+        core::scrub_log_text(sample, Some("default")).expect("the default preset"),
+        "Bearer status-secret and postgres://u:***@h"
+    );
+    assert_eq!(
+        core::scrub_log_text(sample, Some("all")).expect("the all preset"),
+        "Bearer *** and postgres://***@h"
+    );
+}
+
+#[test]
 fn every_log_rule_name_selects_the_canonical_rule() {
     let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHc0FKW3YtV9";
     let cases = [

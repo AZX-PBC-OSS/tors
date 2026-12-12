@@ -258,6 +258,8 @@ class TestAwaitCorrectness:
                 ("job failed\nDETAIL:  Key (k)=('v') s. dsn=pg://u:pw@h/db?password=x",),
                 {},
             ),
+            ("scrub_log_text", ("Bearer status-secret",), {"rules": "all"}),
+            ("scrub_log_text", ("Bearer status-secret", "default"), {}),
         ],
         ids=lambda value: value if isinstance(value, str) else "",
     )

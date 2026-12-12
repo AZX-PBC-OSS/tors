@@ -977,9 +977,20 @@ def test_builtin_bare_bearer_masks_token_shaped_values_with_redactor_spans() -> 
         "Bearer secretword",
         "Bearer Authorization: Bearer short",
         "Bearer ***",
+        # An assignment anchor or header frame owns its value: the bare lane
+        # never reports a span that would overwrite the key.
+        'Bearer access_token="my-real-oauth-secret-value"',
+        'WWW-Authenticate: Bearer realm="admin", error="invalid_token"',
+        'Bearer realm=" admin"',
+        'Bearer password= mysecret',
     ]:
         assert redactor.scrub(untouched) is untouched, untouched
         assert redactor.find_spans(untouched) == [], untouched
+    # A singly escaped padded token masks on the single-pass surface exactly as
+    # it does through the chain.
+    escaped = r'\"Bearer dG9rZW4=\"'
+    assert redactor.scrub(escaped) == r'\"Bearer ***\"'
+    assert redactor.scrub(escaped) == tors.scrub_log_text(escaped, ["bare_bearer"])
     # Both grammars scan independently and union overlapping spans, so the
     # composed builtins match `scrub_log_text(..., ["auth_headers", "bare_bearer"])`
     # across mixed and doubled-scheme inputs.
@@ -1037,6 +1048,15 @@ _COMPOSITE_LOG_TEXT = st.lists(
             "=",
             ",",
             "'",
+            '"',
+            '\\"',
+            "access_token",
+            "password",
+            "realm",
+            "dG9rZW4",
+            '="x"',
+            '= "x"',
+            '" next',
             "é",
             "\u093e",
         ]

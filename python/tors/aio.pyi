@@ -23,6 +23,7 @@ from tors import (
     GroundingResult,
     JsonSchemaModel,
     LogRuleName,
+    LogRulePreset,
     PiiRuleName,
     RepairAction,
     ScrubPiiReport,
@@ -68,7 +69,7 @@ async def scrub_secrets_report(
 ) -> ScrubSecretsReport: ...
 async def scrub_log_text(
     text: str,
-    rules: Sequence[LogRuleName] | None = None,
+    rules: LogRulePreset | Sequence[LogRuleName] | None = None,
 ) -> str: ...
 async def strip_invisible(
     text: str,

@@ -4,7 +4,8 @@ use pyo3::types::{PyDict, PyList, PyString};
 use pyo3::{Py, PyAny};
 
 use crate::py::_borrow::{
-    borrow_str_surrogate_safe, bounded_str_list, detached_transform_surrogate_safe,
+    borrow_str_surrogate_safe, detached_transform_surrogate_safe, parse_rule_selection,
+    quoted_names,
 };
 use crate::secret_impl::{self, SecretKind, SecretRules};
 
@@ -17,33 +18,19 @@ use crate::secret_impl::{self, SecretKind, SecretRules};
 /// and caller order is irrelevant, so the parse folds the names straight
 /// into the rule bits.
 fn parse_secret_rules(function: &str, rules: Option<&Bound<'_, PyAny>>) -> PyResult<SecretRules> {
-    let Some(any) = rules else {
-        return Ok(secret_impl::SECRET_RULES_DEFAULT);
-    };
-    match any.extract::<&str>() {
-        Ok(preset) => {
-            return match preset {
-                "default" => Ok(secret_impl::SECRET_RULES_DEFAULT),
-                "all" => Ok(secret_impl::SECRET_RULES_ALL),
-                other => Err(PyValueError::new_err(format!(
-                    "{function}: rules must be 'default', 'all', a sequence of \
-                     rule names, or None, not {other:?}"
-                ))),
-            };
-        }
-        Err(err) if any.is_instance_of::<PyString>() => return Err(err),
-        Err(_) => {}
-    }
-    // The sequence param extracts through the bounded manual walk
-    // ([`bounded_str_list`]): pyo3's `Option<Vec<String>>` sizing from a
-    // lying `__len__` was the uncatchable capacity-overflow class (the
-    // same boundary every scrub here shares).
-    let mut names: Vec<String> = Vec::new();
-    bounded_str_list(function, "rules", any, |handle| {
-        names.push(handle.extract::<&str>()?.to_owned());
-        Ok(())
-    })?;
-    fold_secret_rules(function, &names)
+    parse_rule_selection(
+        function,
+        rules,
+        secret_impl::SECRET_RULES_DEFAULT,
+        secret_impl::SECRET_RULES_ALL,
+        |other| {
+            PyValueError::new_err(format!(
+                "{function}: rules must be 'default', 'all', a sequence of \
+                 rule names, or None, not {other:?}"
+            ))
+        },
+        |names| fold_secret_rules(function, names),
+    )
 }
 
 /// Fold a sequence of rule names into the bit set, the unknown name a
@@ -54,11 +41,7 @@ fn fold_secret_rules(function: &str, names: &[String]) -> PyResult<SecretRules> 
     let mut set = SecretRules::EMPTY;
     for name in names {
         let Some(bit) = SecretRules::from_name(name) else {
-            let accepted = secret_impl::SECRET_RULE_NAMES
-                .iter()
-                .map(|n| format!("'{n}'"))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let accepted = quoted_names(&secret_impl::SECRET_RULE_NAMES);
             return Err(PyValueError::new_err(format!(
                 "{function}: rules must be one of ({accepted}), not {name:?}"
             )));
@@ -122,10 +105,8 @@ pub fn scrub_secrets(
     rules: Option<Bound<'_, PyAny>>,
     salt: Option<&str>,
 ) -> PyResult<Py<PyAny>> {
-    // The list param extracts through the bounded manual walk
-    // ([`bounded_str_list`]): pyo3's `Option<Vec<String>>` sizing from a
-    // lying `__len__` was the uncatchable capacity-overflow class (the
-    // same boundary every scrub here shares).
+    // Preset/sequence parsing runs through the shared bounded walk
+    // (`parse_rule_selection`) so lying `__len__` sequences fail catchably.
     let rules = parse_secret_rules("scrub_secrets", rules.as_ref())?;
     let salt = salt.unwrap_or(secret_impl::SECRETS_DEFAULT_SALT);
     detached_transform_surrogate_safe(py, text, move |s, _| {

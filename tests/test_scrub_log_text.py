@@ -46,10 +46,16 @@ What this gate pins, oracle-derived literal by literal:
   The grammar: the protocol rules' ``[A-Za-z0-9_]`` left anchor, an
   ASCII case-insensitive ``Bearer`` scheme only, a horizontal-whitespace
   separator, and an RFC 6750 §2.1 ``b64token`` value run ending at end of
-  text, whitespace, or a structural closer — deliberately never at ``:``
+  text, whitespace, a structural closer, or a singly escaped ``\"``/``\'``
+  — deliberately never at ``:``
   (which terminates header and key-value frames such as
   ``Bearer access_token: secret`` and ``Bearer Set-Cookie: sid=secret`` whose
-  key name must survive for downstream rules). The run must
+  key name must survive for downstream rules). The run is a value, never an
+  assignment anchor: a spaced or quoted ``=``/``:`` after it, a reserved
+  credential key followed by an ``=``-anchored value, a quoted value whose
+  leading space is content, and a spaced quote after the ``=`` all keep the
+  key, so enabling the lane never re-exposes what ``LOG_RULES_DEFAULT``
+  scrubs. The run must
   carry an ASCII letter and clear the strong shape (``len >= 6``, any scheme
   case: a digit, one of ``_ . + / = ~``, or internal mixed case) or the
   hyphenated shape (``len >= 8``, uppercase-``B`` scheme, a ``-`` flanked by
@@ -1289,6 +1295,141 @@ class TestBareBearer:
         assert got_all == expected_all, text
         assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected_all, text
         assert "secret123" not in got_all
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # Guard 1: a spaced or quoted `=`/`:` keeps the key/header name.
+            "Bearer access_token = val",
+            "Bearer access_token : val",
+            '{"Bearer access_token": "secret123"}',
+            '{"Bearer access_token ": "secret123"}',
+            '{"Bearer Set-Cookie": "sid=secret123"}',
+            r'\"Bearer access_token\": \"secret123\"',
+            # Guard 2: a reserved `=`-anchored credential key keeps its anchor.
+            'Bearer access_token="my-real-oauth-secret-value"',
+            'Bearer password="my-real-db-password"',
+            'Bearer password=")secret"',
+            "Bearer password=)secret",
+            "Bearer password= mysecret",
+            "Bearer access_token= ***",
+            '"Bearer password=" my secret"',
+            "Bearer password==>secret",
+            "Bearer access_token==>secret",
+            # Suffix-anchored and mixed/uppercase reserved keys keep their anchor.
+            "Bearer db.access_token= SECRETVALUE",
+            "Bearer svc/password= SECRETVALUE",
+            "Bearer prod-sslpassword=\tSECRETVALUE",
+            "Bearer prod-client_secret= SECRETVALUE",
+            "Bearer x~id_token= SECRETVALUE",
+            "Bearer a+pwd= SECRETVALUE",
+            "Bearer .password= SECRETVALUE",
+            "Bearer PASSWORD= SECRETVALUE",
+            "Bearer Access_Token= SECRETVALUE",
+            "Bearer CLIENTSECRET= SECRETVALUE",
+            "Bearer db.ACCESS_TOKEN= SECRETVALUE",
+            # Guard 3: a closing quote must end at a clean boundary; a
+            # matching opening frame also accepts its enclosing outer quote.
+            'WWW-Authenticate: Bearer realm="admin", error="invalid_token"',
+            'Bearer realm=" admin"',
+            'Bearer realm=""',
+            # Even backslash parity before an opening quote is a plain quote, so
+            # it does not pair with an escaped closer before an outer quote or content.
+            r'\\"Bearer dG9rZW4=\""',
+            r'\\"Bearer dG9rZW4=\" next',
+            # The disclosed lexical boundary: an unframed quoted value reads as
+            # `key="value"` and stays.
+            'Bearer dG9rZW4=" next',
+            # Guard 4: a spaced quote after the `=` is a spaced assignment.
+            'Bearer abc.def= "val"',
+            r'Bearer abc.def= \"val\"',
+        ],
+    )
+    def test_assignment_anchors_and_frames_are_identity(self, text: str) -> None:
+        # The bare lane must never overwrite an assignment anchor or a header
+        # frame: that is what keeps it monotonic over LOG_RULES_DEFAULT.
+        assert scrub_log_text(text, BARE_BEARER) is text, text
+        assert reference_scrub_log_text(text, BARE_BEARER) == text, text
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            # Guard 2 preserves a non-reserved padded token, ASCII-word-preceded
+            # non-anchored names, and `&`-terminated empty assignments.
+            ("Bearer dG9rZW4= next", "Bearer *** next"),
+            ("Bearer dG9rZW4= rejected", "Bearer *** rejected"),
+            ("Bearer dG9rZW4==>secret", "Bearer ***>secret"),
+            ("Bearer myaccess_token= SECRETVALUE", "Bearer *** SECRETVALUE"),
+            ("Bearer notpassword= SECRETVALUE", "Bearer *** SECRETVALUE"),
+            ("Bearer db_password= SECRETVALUE", "Bearer *** SECRETVALUE"),
+            ("Bearer password= &x=1", "Bearer *** &x=1"),
+            ("Bearer db.access_token= &x=1", "Bearer *** &x=1"),
+            # Guard 3's accepted frames: a framed padded token, an enclosing
+            # outer quote, a structural closer, and the backing comma.
+            ('"Bearer dG9rZW4=" next', '"Bearer ***" next'),
+            (r'\\"Bearer dG9rZW4=" next', r'\\"Bearer ***" next'),
+            (
+                "curl -H 'Bearer dG9rZW4=' https://x",
+                "curl -H 'Bearer ***' https://x",
+            ),
+            ('{"msg": "failed Bearer dG9rZW4="}', '{"msg": "failed Bearer ***"}'),
+            (
+                '{"msg": "failed Bearer dG9rZW4=" , "k": 1}',
+                '{"msg": "failed Bearer ***" , "k": 1}',
+            ),
+            # The singly escaped repr/JSON frames the boundary set used to miss.
+            (r'\"Bearer dG9rZW4=\"', r'\"Bearer ***\"'),
+            (r"\'Bearer dG9rZW4=\'", r"\'Bearer ***\'"),
+            (r'\"Bearer ab1234\"', r'\"Bearer ***\"'),
+            ('\'"Bearer dG9rZW4="\'', '\'"Bearer ***"\''),
+            ('"\\"Bearer dG9rZW4=\\""', '"\\"Bearer ***\\""'),
+            # The shape guard still fires on a padded token whose padding is
+            # token content.
+            ("Bearer abcde=", "Bearer ***"),
+        ],
+    )
+    def test_framed_and_padded_tokens_mask_cleanly(self, text: str, expected: str) -> None:
+        assert scrub_log_text(text, BARE_BEARER) == expected, text
+        assert reference_scrub_log_text(text, BARE_BEARER) == expected, text
+        # One-round fixed point: the masked output never re-fires.
+        assert scrub_log_text(expected, BARE_BEARER) == expected, text
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                'Bearer access_token="my-real-oauth-secret-value"',
+                'Bearer access_token="***"',
+            ),
+            ('Bearer password="my-real-db-password"', "Bearer password=***"),
+            ('Bearer access_token = "secret123"', 'Bearer access_token = "***"'),
+            (
+                '{"Bearer access_token": "secret123"}',
+                '{"Bearer access_token": "***"}',
+            ),
+            ("Bearer password= mysecret", "Bearer password= ***"),
+            ("Bearer password=)secret", "Bearer password=***"),
+            ("Bearer password==>secret", "Bearer password=***"),
+            ("Bearer access_token==>secret", "Bearer access_token=***"),
+            ("Bearer db.access_token= SECRETVALUE", "Bearer db.access_token= ***"),
+            ("Bearer svc/password= SECRETVALUE", "Bearer svc/password= ***"),
+            ("Bearer prod-sslpassword=\tSECRETVALUE", "Bearer prod-sslpassword=\t***"),
+            ("Bearer PASSWORD= SECRETVALUE", "Bearer PASSWORD= ***"),
+            ("Bearer db.ACCESS_TOKEN= SECRETVALUE", "Bearer db.ACCESS_TOKEN= ***"),
+            (
+                'WWW-Authenticate: Bearer realm="admin", error="invalid_token"',
+                'WWW-Authenticate: Bearer realm="admin", error="invalid_token"',
+            ),
+        ],
+    )
+    def test_enabling_the_lane_never_un_redacts_the_default_chain(
+        self, text: str, expected: str
+    ) -> None:
+        # 100% LOG_RULES_DEFAULT monotonicity: whatever the default chain
+        # scrubs stays scrubbed once the opt-in lanes are added.
+        assert scrub_log_text(text) == expected, text
+        assert scrub_log_text(text, LOG_RULES_ALL) == expected, text
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected, text
 
     def test_the_pass_runs_before_jwt_tokens(self) -> None:
         # A padded JWT masks whole under `bare_bearer` (its `=` is token
@@ -2684,17 +2825,44 @@ class TestRulesParameter:
             "'uri_userinfo_full', 'bare_bearer'), not \"uri_creds\""
         )
 
+    def test_default_and_all_presets_match_the_exported_tuples(self) -> None:
+        text = (
+            "job failed\nDETAIL:  Key (k)=('v')\n"
+            "dsn=postgres://u:pw@h/db?password=x with Bearer status-secret"
+        )
+        default = scrub_log_text(text, LOG_RULES_DEFAULT)
+        assert scrub_log_text(text, "default") == default
+        assert scrub_log_text(text, None) == default
+        assert scrub_log_text(text, "all") == scrub_log_text(text, LOG_RULES_ALL)
+        # The presets select exactly their membership: the opt-in lanes fire
+        # under "all" and stay off under "default".
+        assert scrub_log_text("Bearer status-secret", "all") == "Bearer ***"
+        assert scrub_log_text("Bearer status-secret", "default") == (
+            "Bearer status-secret"
+        )
+
+    def test_an_unknown_string_preset_is_a_value_error(self) -> None:
+        with pytest.raises(ValueError) as excinfo:
+            scrub_log_text("x", rules="nope")
+        assert str(excinfo.value) == (
+            'unknown log rule preset "nope"; expected \'default\', \'all\', '
+            "or a sequence of rule names"
+        )
+
+    def test_a_lone_surrogate_in_a_string_preset_keeps_the_unicode_error(self) -> None:
+        with pytest.raises(UnicodeEncodeError):
+            scrub_log_text("x", rules="\ud800")
+
     @pytest.mark.parametrize(
         "rules",
         [
-            "uri_userinfo",  # a bare str is not a sequence of rule names
             123,
             {"uri_userinfo"},  # sets are not Sequences
             {"uri_userinfo": 1},  # neither are dicts
             ["uri_userinfo", 5],  # members must be str
             (x for x in ("uri_userinfo",)),  # generators are not Sequences
         ],
-        ids=["str", "int", "set", "dict", "non-str-member", "generator"],
+        ids=["int", "set", "dict", "non-str-member", "generator"],
     )
     def test_non_sequence_rules_raise_type_error(self, rules: object) -> None:
         with pytest.raises(TypeError):
@@ -2805,10 +2973,16 @@ class TestRulesExtractionBoundedWalk:
             == scrub_log_text("pg://u:p\\nDETAIL:x@h", ["uri_userinfo", "pg_detail_lines"])
         )
 
-    def test_a_bare_str_keeps_pyo3s_own_refusal_bytes(self) -> None:
-        with pytest.raises(TypeError) as excinfo:
-            scrub_log_text("postgres://u:pw@h", rules="uri_userinfo")  # type: ignore[arg-type]
-        assert str(excinfo.value) == "Can't extract `str` to `Vec`"
+    def test_a_string_preset_never_reaches_the_sequence_walk(self) -> None:
+        # A bare str is the preset spelling now, so the sequence walk's own
+        # "Can't extract `str` to `Vec`" refusal (the pre-preset contract) is
+        # unreachable here: the presets resolve before the walk, and only an
+        # unknown preset reaches the string branch's ValueError.
+        assert scrub_log_text("postgres://u:pw@h", rules="default") == (
+            scrub_log_text("postgres://u:pw@h")
+        )
+        with pytest.raises(ValueError, match="unknown log rule preset"):
+            scrub_log_text("postgres://u:pw@h", rules="uri_userinfo")
 
     def test_a_non_sequence_keeps_pyo3s_refusal_bytes(self) -> None:
         with pytest.raises(TypeError) as excinfo:

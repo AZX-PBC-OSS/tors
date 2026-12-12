@@ -141,6 +141,7 @@ LogRuleName = Literal[
     "uri_userinfo_full",
     "bare_bearer",
 ]
+LogRulePreset = Literal["default", "all"]
 
 # The `scrub_pii` `rules=` closed set: the two contact rules, the keys rule,
 # and the four opt-in structured rules.

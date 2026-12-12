@@ -195,6 +195,9 @@ from tors._types import (
     LogRuleName as LogRuleName,
 )
 from tors._types import (
+    LogRulePreset as LogRulePreset,
+)
+from tors._types import (
     PiiRuleName as PiiRuleName,
 )
 from tors._types import (
