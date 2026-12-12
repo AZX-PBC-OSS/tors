@@ -31,6 +31,9 @@ export interface SpanObject {
 /** A span `unfoldSpans` reads: a report span, an object span, or a coordinate pair. */
 export type SpanInput = RedactorSpan | SpanObject | SpanCoordinates;
 
+/** What a scan past a limit does: refuse, or answer fail-closed. */
+export type LimitExceededAction = "throw" | "redact";
+
 /** `scrubSecretsReport`'s answer: the scrubbed text, what fired, and where. */
 export interface SecretReport {
   /** The input with every matched secret replaced by its correlation token. */

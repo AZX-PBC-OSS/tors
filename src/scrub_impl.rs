@@ -362,7 +362,9 @@ use std::cmp::Ordering;
 
 use memchr::{memchr, memchr_iter, memchr2_iter, memmem, memrchr};
 
+use crate::limit_impl::{self, LimitPolicy};
 use crate::pii_impl::{ends_with_re_ci, starts_with_re_ci};
+use crate::redactor_error::RedactorError;
 
 /// Chars Rust's std classifies as alphanumeric but CPython's `re` `\w`
 /// (`L* ∪ N* ∪ _`) does not: the Other_Alphabetic codepoints that are
@@ -2805,6 +2807,30 @@ pub fn scrub_log_text(text: &str, rules: RuleSet) -> Cow<'_, str> {
     scrub_log_text_bounded(text, rules, MAX_SCRUB_ROUNDS)
 }
 
+/// Scrub `text` under an input cap and a fail-closed overflow policy.
+///
+/// The additive, fallible sibling of [`scrub_log_text`] for callers that
+/// bound the text they accept: `max_input_chars` caps Unicode scalar values
+/// and `limit_policy` decides what a text past the cap answers. `None` for
+/// `max_input_chars` is exactly [`scrub_log_text`], the unbounded default.
+///
+/// The cap is enforced before the rule chain runs, so a selection that would
+/// have matched nothing (`rules=[]`, the identity lane) still refuses an
+/// oversized text rather than echoing it back. Past the cap under
+/// [`LimitPolicy::Redact`] the answer is the policy's own replacement, owned
+/// and never borrowed from the argument: no rule examined that text, so the
+/// identity-return contract cannot claim it.
+pub fn scrub_log_text_with_limit<'a>(
+    text: &'a str,
+    rules: RuleSet,
+    max_input_chars: Option<usize>,
+    limit_policy: &LimitPolicy,
+) -> Result<Cow<'a, str>, RedactorError> {
+    limit_impl::scrub_with_limit(text, max_input_chars, limit_policy, |text| {
+        scrub_log_text(text, rules)
+    })
+}
+
 /// Run whole-chain rounds until the value stops changing, at most
 /// `round_limit` of them, and fail closed to [`FAIL_CLOSED_SCRUB`] if the
 /// value is still changing when the budget runs out. The limit is a
@@ -3054,6 +3080,39 @@ mod tests {
 
     fn scrub(text: &str, rules: RuleSet) -> String {
         scrub_log_text(text, rules).into_owned()
+    }
+
+    #[test]
+    fn the_input_limit_sibling_bounds_the_identity_lane_and_answers_owned() {
+        let text = "a://u:pw@h";
+        let policy = LimitPolicy::Redact("***".to_owned());
+        // Unbounded is the existing function, bit for bit.
+        assert_eq!(
+            scrub_log_text_with_limit(text, RuleSet::DEFAULT, None, &LimitPolicy::Throw)
+                .expect("unbounded"),
+            scrub_log_text(text, RuleSet::DEFAULT)
+        );
+        // The cap is enforced before the chain, so the identity lane (an empty
+        // selection) refuses rather than echoing the text back.
+        let error = scrub_log_text_with_limit(text, RuleSet::EMPTY, Some(4), &LimitPolicy::Throw)
+            .expect_err("over the cap");
+        assert_eq!(
+            error.kind(),
+            crate::redactor_error::RedactorErrorKind::InputLimitExceeded
+        );
+        assert_eq!(
+            scrub_log_text_with_limit(text, RuleSet::EMPTY, Some(text.chars().count()), &policy)
+                .expect("fits the cap")
+                .into_owned(),
+            text
+        );
+        let answer = scrub_log_text_with_limit(text, RuleSet::EMPTY, Some(4), &policy)
+            .expect("the policy answers");
+        assert!(
+            matches!(answer, Cow::Owned(_)),
+            "an unread input is never borrowed"
+        );
+        assert_eq!(answer, "***");
     }
 
     #[test]

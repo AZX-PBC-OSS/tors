@@ -3,7 +3,13 @@ use pyo3::prelude::*;
 use pyo3::types::PyString;
 use pyo3::{Py, PyAny};
 
-use crate::py::_borrow::{detached_transform_surrogate_safe, parse_rule_selection, quoted_names};
+use crate::py::_borrow::{
+    detached_try_transform_surrogate_safe, parse_rule_selection, quoted_names,
+};
+use crate::py::_limit::{
+    check_scrub_limit_pre_borrow, extract_max_input_chars_index, parse_limit_policy,
+    resolve_max_input_chars, value_error,
+};
 use crate::scrub_impl::{self, RuleSet};
 
 /// The `rules=` parameter's accepted spellings, the same closed-set-of-strings
@@ -101,12 +107,34 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// class) run under the GIL; the whole bounded multi-round pass runs under
 /// one `py.detach`; the residue is the single output string's marshalling, or
 /// nothing at all on the identity lane.
-#[pyfunction(signature = (text, rules = None))]
+///
+/// `max_input_chars` caps the Unicode scalar values one call accepts and
+/// `on_limit_exceeded` picks the answer past it: `"throw"` (the default)
+/// raises `ValueError` with `.kind == "input_limit_exceeded"`, while
+/// `"redact"` returns `overflow_replacement` (default `"***"`) without
+/// reading the text at all. The cap is checked from the `str`'s own length
+/// before the UTF-8 borrow, so an oversized text is never copied, and it is
+/// enforced for `rules=[]` too.
+#[pyfunction(signature = (text, rules = None, *, max_input_chars = None, on_limit_exceeded = "throw", overflow_replacement = None))]
 pub fn scrub_log_text(
     py: Python<'_>,
     text: Bound<'_, PyString>,
     rules: Option<Bound<'_, PyAny>>,
+    max_input_chars: Option<Bound<'_, PyAny>>,
+    on_limit_exceeded: &str,
+    overflow_replacement: Option<&str>,
 ) -> PyResult<Py<PyAny>> {
+    let max_input_chars = extract_max_input_chars_index(py, max_input_chars)?;
     let rules = parse_log_rules(rules.as_ref())?;
-    detached_transform_surrogate_safe(py, text, move |s, _| scrub_impl::scrub_log_text(s, rules))
+    let max_input_chars = resolve_max_input_chars(py, max_input_chars.as_ref())?;
+    let limit_policy = parse_limit_policy(py, on_limit_exceeded, overflow_replacement)?;
+    if let Some(answer) = check_scrub_limit_pre_borrow(py, &text, max_input_chars, &limit_policy)? {
+        return Ok(answer);
+    }
+    detached_try_transform_surrogate_safe(
+        py,
+        text,
+        move |s, _| scrub_impl::scrub_log_text_with_limit(s, rules, max_input_chars, &limit_policy),
+        |err| value_error(py, err),
+    )
 }

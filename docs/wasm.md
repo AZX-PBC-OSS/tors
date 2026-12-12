@@ -99,6 +99,42 @@ The constants (`LOG_RULES_DEFAULT`, `LOG_RULES_ALL`, `SECRET_RULES_DEFAULT`,
 `SECRET_RULES_ALL`, `PII_RULES_DEFAULT`, `PII_RULES_STRUCTURED`,
 `PII_RULES_ALL`) are plain data: they are read without loading WebAssembly.
 
+### Input limits
+
+The scrubbers take a trailing options bag with the compiled redactor's own
+limit vocabulary, so a bounded call answers a limit the same way:
+
+```ts
+import { scrubLogText, scrubPiiReport, scrubSecrets } from "@azx-pbc/tors";
+
+scrubLogText("GET /login?password=hunter2", "default", { maxInputChars: 64 });
+// "GET /login?password=***"
+scrubLogText("GET /login?password=hunter2", "default", { maxInputChars: 8 });
+// throws TorsError { code: "input_limit_exceeded" }
+scrubSecrets("AKIAIOSFODNN7EXAMPLE", null, null, {
+  maxInputChars: 8,
+  onLimitExceeded: "redact",
+  overflowReplacement: "[too long]",
+});
+// "[too long]"
+scrubPiiReport("george@example.com", null, null, null, { maxInputChars: 4 });
+// throws TorsError { code: "input_limit_exceeded" } (a report still refuses)
+```
+
+`maxInputChars` counts Unicode scalar values (a valid surrogate pair is one
+scalar, a lone surrogate one) and is measured on the caller's own string
+*before* it is copied into WASM memory, so an oversized text never crosses the
+boundary. Under `"throw"` (the default), the JS pre-copy cap check throws the
+same `input_limit_exceeded` code with message
+`text is longer than maxInputChars (<limit>)`; the two report twins accept
+`maxInputChars` alone and always refuse.
+
+Validation is ordered: argument types and the closed option bag are validated
+first (an unknown key or a non-numeric cap is `invalid_argument`), then
+`rules` and `families` are validated before an invalid numeric cap value or an
+`overflowReplacement` under `"throw"`, and finally the cap is enforced before
+scanning.
+
 ## Fold, then detect
 
 An attacker hides a credential behind invisible characters so a pattern match
@@ -627,7 +663,7 @@ the message. The current release emits the closed set of codes below;
 | `invalid_mode` | an unknown fold, strip or control mode name |
 | `span_limit_exceeded` | one scan needed more redactions than `maxSpans` allows |
 | `char_limit_exceeded` | folding exceeded a valid `maxChars` limit |
-| `input_limit_exceeded` | a scan's text holds more Unicode scalar values than the compiled `maxInputChars`; a `scrub`/`contains` call surfaces it only under `"throw"`, while a span report always throws it |
+| `input_limit_exceeded` | a scan's text holds more Unicode scalar values than the configured `maxInputChars`; a scrub or compiled `contains` call surfaces it only under `"throw"`, while every report always throws it |
 | `handle_disposed` | a compiled handle was used after `free()` |
 | `internal_error` | the engine refused a state it should never reach |
 | `wasm_unavailable` | the compiled module could not be loaded (a bundled build that inlined it) |

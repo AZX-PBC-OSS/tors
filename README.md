@@ -150,7 +150,11 @@ actually return.
 charset alphabets, the key-family tuple, and seven redaction rule presets),
 grouped by what they do; the `documents` extra adds nineteen document-extraction
 functions and its own helper types. Full signatures, argument contracts, and
-edge cases are in the [API reference](docs/api.md).
+edge cases are in the [API reference](docs/api.md). The three scrubbers
+(`scrub_log_text`, `scrub_pii`, `scrub_secrets`) and the two `_report` twins
+take the same `max_input_chars` cap as `CompiledRedactor`, and the three scrubs
+take the same `on_limit_exceeded`/`overflow_replacement` policy, so a bounded call
+refuses or answers fail-closed without ever reading an oversized text.
 
 | family | functions |
 |---|---|

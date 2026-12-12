@@ -47,30 +47,16 @@ use crate::py::_borrow::{
     UsizeFloor, borrow_str_surrogate_safe, bounded_str_list, detached_try_transform_surrogate_safe,
     extract_optional_usize, quoted_names,
 };
+use crate::py::_limit::{
+    extract_max_input_chars, over_input_cap, parse_limit_policy, refuse_input_limit,
+    refuse_report_limit_pre_borrow, value_error, with_refused_kind,
+};
 use crate::redactor_impl::{
     self, Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher as CoreKeyMatcher,
     CompiledRedactor as CoreRedactor, CompiledRedactorOptions, KeyCaseFold, KeyMatch,
-    KeyMatcherOptions, KeyMode, LimitPolicy, MAX_RULES, MAX_SEGMENTS, QuoteMode, RedactTarget,
-    RedactorError, RedactorErrorKind, Replace, RuleSpec, RuleSpecKind, Seg, Validator,
+    KeyMatcherOptions, KeyMode, MAX_RULES, MAX_SEGMENTS, QuoteMode, RedactTarget, Replace,
+    RuleSpec, RuleSpecKind, Seg, Validator,
 };
-
-fn value_error(py: Python<'_>, err: RedactorError) -> PyErr {
-    let py_err = PyValueError::new_err(err.message().to_owned());
-    let _ = py_err.value(py).setattr("kind", err.kind().as_str());
-    py_err
-}
-
-/// Ensure any `ValueError` raised during spec/option parsing carries
-/// `.kind = "refused"`, matching `RedactorErrorKind::Refused`.
-fn with_refused_kind(py: Python<'_>, err: PyErr) -> PyErr {
-    if err.is_instance_of::<PyValueError>(py) {
-        let value = err.value(py);
-        if value.getattr("kind").is_err() {
-            let _ = value.setattr("kind", RedactorErrorKind::Refused.as_str());
-        }
-    }
-    err
-}
 
 fn extract_i64(value: &Bound<'_, PyAny>, key: &str, what: Option<&str>) -> PyResult<i64> {
     if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
@@ -659,22 +645,8 @@ impl CompiledRedactor {
     ) -> PyResult<Self> {
         let max_spans = extract_optional_usize(max_spans, "max_spans", UsizeFloor::NonNegative)
             .map_err(|err| with_refused_kind(py, err))?;
-        // This option's contract classifies `bool` as a refused value, unlike
-        // the shared integer extractor's ordinary wrong-type `TypeError`.
-        if max_input_chars
-            .as_ref()
-            .is_some_and(|value| value.is_instance_of::<PyBool>())
-        {
-            return Err(with_refused_kind(
-                py,
-                PyValueError::new_err("max_input_chars must be an int, not bool"),
-            ));
-        }
-        let max_input_chars =
-            extract_optional_usize(max_input_chars, "max_input_chars", UsizeFloor::NonNegative)
-                .map_err(|err| with_refused_kind(py, err))?;
-        let limit_policy = parse_limit_policy(on_limit_exceeded, overflow_replacement)
-            .map_err(|err| with_refused_kind(py, err))?;
+        let max_input_chars = extract_max_input_chars(py, max_input_chars)?;
+        let limit_policy = parse_limit_policy(py, on_limit_exceeded, overflow_replacement)?;
         let default_replace = match default_replace {
             None => Replace::Literal("***".to_owned()),
             Some(value) => parse_replace(&value).map_err(|err| with_refused_kind(py, err))?,
@@ -873,23 +845,10 @@ impl CompiledRedactor {
     }
 }
 
-/// The pre-borrow input cap, and the fail-closed answer to it, shared by
-/// every scan method: an oversized text is answered from its code-point count
-/// alone, so no UTF-8 copy of it is ever materialized.
+/// The fail-closed answer to a compiled input cap, shared by every scan
+/// method: an oversized text is answered from its code-point count alone (see
+/// `_limit`), so no UTF-8 copy of it is ever materialized.
 impl CompiledRedactor {
-    /// The compiled `max_input_chars` when `text` reaches past it.
-    ///
-    /// `code_point_len` is the `str`'s own code-point count — the Unicode
-    /// scalar values the core counts, with lone surrogates 1:1 and astral
-    /// scalars 1 — read without touching the UTF-8 buffer and without
-    /// dispatching a `str` subclass's `__len__`.
-    fn over_input_cap(&self, text: &Bound<'_, PyString>) -> PyResult<Option<usize>> {
-        let Some(max) = self.core.max_input_chars() else {
-            return Ok(None);
-        };
-        Ok((text.code_point_len()? > max).then_some(max))
-    }
-
     /// What a scrubbed scan answers for an input past `max_input_chars`:
     /// `None` when the core must still scan, the output object otherwise.
     ///
@@ -904,11 +863,11 @@ impl CompiledRedactor {
         py: Python<'_>,
         text: &Bound<'_, PyString>,
     ) -> PyResult<Option<Py<PyAny>>> {
-        let Some(max) = self.over_input_cap(text)? else {
+        let Some(max) = over_input_cap(text, self.core.max_input_chars())? else {
             return Ok(None);
         };
         let Some(replacement) = self.core.overflow_replacement() else {
-            return Err(value_error(py, RedactorError::input_limit_exceeded(max)));
+            return Err(refuse_input_limit(py, max));
         };
         if replacement.chars().count() == text.code_point_len()? {
             return Ok(None);
@@ -925,23 +884,20 @@ impl CompiledRedactor {
         py: Python<'_>,
         text: &Bound<'_, PyString>,
     ) -> PyResult<Option<bool>> {
-        let Some(max) = self.over_input_cap(text)? else {
+        let Some(max) = over_input_cap(text, self.core.max_input_chars())? else {
             return Ok(None);
         };
         if self.core.overflow_replacement().is_some() {
             return Ok(Some(true));
         }
-        Err(value_error(py, RedactorError::input_limit_exceeded(max)))
+        Err(refuse_input_limit(py, max))
     }
 
     /// Refuse an input past `max_input_chars` for a span report: a report can
     /// never be fabricated from a text it did not scan, so it refuses
     /// whatever the overflow policy.
     fn refuse_overflow(&self, py: Python<'_>, text: &Bound<'_, PyString>) -> PyResult<()> {
-        match self.over_input_cap(text)? {
-            Some(max) => Err(value_error(py, RedactorError::input_limit_exceeded(max))),
-            None => Ok(()),
-        }
+        refuse_report_limit_pre_borrow(py, text, self.core.max_input_chars())
     }
 }
 
@@ -962,32 +918,6 @@ fn fold_options(mode: &str, fold_fullstop: Option<bool>) -> PyResult<(fold_impl:
     fold_impl::check_fold_options(parsed, fold_fullstop)
         .map_err(|err| PyValueError::new_err(err.to_string()))?;
     Ok((parsed, fold_fullstop))
-}
-
-/// The `on_limit_exceeded`/`overflow_replacement` pair as the core's
-/// fail-closed policy. The core's `LimitPolicy` makes "throw, but with a
-/// replacement configured" unrepresentable, so that combination is refused
-/// here rather than silently dropping either half; `"redact"` defaults to the
-/// `"***"` literal, never to a rule's own replacement, because an unread
-/// input says nothing about which rules would have matched.
-fn parse_limit_policy(
-    on_limit_exceeded: &str,
-    overflow_replacement: Option<&str>,
-) -> PyResult<LimitPolicy> {
-    match on_limit_exceeded {
-        "throw" => match overflow_replacement {
-            None => Ok(LimitPolicy::Throw),
-            Some(_) => Err(PyValueError::new_err(
-                "overflow_replacement requires on_limit_exceeded='redact'",
-            )),
-        },
-        "redact" => Ok(LimitPolicy::Redact(
-            overflow_replacement.unwrap_or("***").to_owned(),
-        )),
-        other => Err(PyValueError::new_err(format!(
-            "on_limit_exceeded must be 'throw' or 'redact', not {other:?}"
-        ))),
-    }
 }
 
 fn render_spans(

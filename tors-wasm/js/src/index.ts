@@ -37,6 +37,8 @@ export {
   type ControlMode,
   type FoldMode,
   type LogRules,
+  type ScrubLimitOptions,
+  type ScrubReportLimitOptions,
   type SecretRules,
   type StripMode,
 } from "./functions.js";
@@ -75,12 +77,12 @@ export {
   type FoldedFindSpansOptions,
   type KeyCaseFold,
   type KeyMatcherOptions,
-  type LimitExceededAction,
   type RedactorOptions,
 } from "./redactor.js";
 export type {
   CompiledSpan,
   FoldedText,
+  LimitExceededAction,
   PiiReport,
   RedactorReport,
   RedactorSpan,

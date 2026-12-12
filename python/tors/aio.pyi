@@ -22,6 +22,7 @@ from tors import (
     GroundingReport,
     GroundingResult,
     JsonSchemaModel,
+    LimitExceededAction,
     LogRuleName,
     LogRulePreset,
     PiiRuleName,
@@ -47,6 +48,9 @@ async def scrub_pii(
     *,
     salt: str | None = None,
     families: Sequence[str] | None = None,
+    max_input_chars: int | None = None,
+    on_limit_exceeded: LimitExceededAction = "throw",
+    overflow_replacement: str | None = None,
 ) -> str: ...
 async def scrub_pii_report(
     text: str,
@@ -54,22 +58,31 @@ async def scrub_pii_report(
     *,
     salt: str | None = None,
     families: Sequence[str] | None = None,
+    max_input_chars: int | None = None,
 ) -> ScrubPiiReport: ...
 async def scrub_secrets(
     text: str,
     rules: SecretRulePreset | Sequence[SecretRuleName] | None = None,
     *,
     salt: str | None = None,
+    max_input_chars: int | None = None,
+    on_limit_exceeded: LimitExceededAction = "throw",
+    overflow_replacement: str | None = None,
 ) -> str: ...
 async def scrub_secrets_report(
     text: str,
     rules: SecretRulePreset | Sequence[SecretRuleName] | None = None,
     *,
     salt: str | None = None,
+    max_input_chars: int | None = None,
 ) -> ScrubSecretsReport: ...
 async def scrub_log_text(
     text: str,
     rules: LogRulePreset | Sequence[LogRuleName] | None = None,
+    *,
+    max_input_chars: int | None = None,
+    on_limit_exceeded: LimitExceededAction = "throw",
+    overflow_replacement: str | None = None,
 ) -> str: ...
 async def strip_invisible(
     text: str,

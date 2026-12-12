@@ -193,6 +193,9 @@ from tors._types import (
     KeyCaseFold as KeyCaseFold,
 )
 from tors._types import (
+    LimitExceededAction as LimitExceededAction,
+)
+from tors._types import (
     LogRuleName as LogRuleName,
 )
 from tors._types import (

@@ -48,13 +48,21 @@ import {
   jsonText,
   textOf,
 } from "./json.js";
-import type { CompiledSpan, RedactorReport } from "./types.js";
+import type {
+  CompiledSpan,
+  LimitExceededAction,
+  RedactorReport,
+} from "./types.js";
 import {
   translated,
   wasmModule,
   type WasmKeyMatcherHandle,
   type WasmRedactorHandle,
 } from "./wasm.js";
+
+// The action vocabulary is shared with the scrub functions, so it lives in `types.ts`
+// and is re-exported here to keep this module's surface whole.
+export type { LimitExceededAction } from "./types.js";
 
 /** Internal lifetime guard for a WASM handle with idempotent disposal. */
 class ManagedHandle<H extends { free(): void }> {
@@ -87,9 +95,6 @@ class ManagedHandle<H extends { free(): void }> {
     translated(() => this.#handle.free());
   }
 }
-
-/** What a scan past a compiled limit does: refuse, or answer fail-closed. */
-export type LimitExceededAction = "throw" | "redact";
 
 /** What a compiled redactor's spec sets besides its rules. */
 export interface RedactorOptions {

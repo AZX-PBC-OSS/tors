@@ -25,6 +25,7 @@ use serde_json::Value;
 use tors::controls_impl::{self, ControlMode};
 use tors::fold_impl::{self, FoldError, Mode, StripMode};
 use tors::pii_impl::{self, KeyFamily, PiiRules, SpanKind, StructuredRule};
+use tors::redactor_impl::{LimitPolicy, RedactorError, RedactorErrorKind};
 use tors::scrub_impl::{self, RuleSet};
 use tors::secret_impl::{self, SecretKind, SecretRules};
 
@@ -271,16 +272,78 @@ fn parse_controls_mode(mode: Option<&str>) -> Result<ControlMode, CoreError> {
 /// `invalid_argument` (keeping `char_limit_exceeded` for a valid cap exceeded
 /// during folding, and matching `wasm32`'s `usize` range on host targets).
 pub fn validate_max_chars(raw: Option<f64>) -> Result<Option<usize>, CoreError> {
+    validate_limit(raw, "max_chars")
+}
+
+/// Validate a raw JS `max_input_chars` number, the scrubbers' input cap.
+///
+/// Rejects negative, fractional, non-finite, or above-`u32::MAX` values as
+/// `invalid_argument` (keeping `input_limit_exceeded` for a valid cap the
+/// text reaches past), so the host and the `wasm32` module accept exactly the
+/// same numbers.
+pub fn validate_max_input_chars(raw: Option<f64>) -> Result<Option<usize>, CoreError> {
+    validate_limit(raw, "max_input_chars")
+}
+
+/// The one numeric-limit validator behind both caps above.
+fn validate_limit(raw: Option<f64>, name: &str) -> Result<Option<usize>, CoreError> {
     let Some(value) = raw else {
         return Ok(None);
     };
     if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > f64::from(u32::MAX) {
         return Err(CoreError::invalid_argument(format!(
-            "max_chars must be a non-negative integer no greater than {}, got {value}",
+            "{name} must be a non-negative integer no greater than {}, got {value}",
             u32::MAX
         )));
     }
     Ok(Some(value as usize))
+}
+
+/// Resolve an `on_limit_exceeded`/`overflow_replacement` pair into the
+/// engine's fail-closed policy.
+///
+/// The vocabulary is closed at this boundary, so a replacement configured
+/// under `"throw"`, or an unknown action, is refused rather than half-applied:
+/// the combination has no meaning, and silently keeping one half would leave a
+/// call that does not do what it says. `"redact"` defaults to the `"***"`
+/// literal, never a rule's own replacement, because an unread input says
+/// nothing about which rules would have matched. `code` is the caller's own
+/// vocabulary for a bad value: a compiled spec is `invalid_spec`, a function
+/// argument is `invalid_argument`.
+pub(crate) fn parse_limit_policy(
+    on_limit_exceeded: Option<&str>,
+    overflow_replacement: Option<&str>,
+    code: ErrorCode,
+) -> Result<LimitPolicy, CoreError> {
+    match on_limit_exceeded.unwrap_or("throw") {
+        "throw" => match overflow_replacement {
+            None => Ok(LimitPolicy::Throw),
+            Some(_) => Err(CoreError::new(
+                code,
+                "overflow_replacement requires on_limit_exceeded \"redact\"",
+            )),
+        },
+        "redact" => Ok(LimitPolicy::Redact(
+            overflow_replacement.unwrap_or("***").to_owned(),
+        )),
+        other => Err(CoreError::new(
+            code,
+            format!("on_limit_exceeded must be one of (\"throw\", \"redact\"), not {other:?}"),
+        )),
+    }
+}
+
+/// Classify a scan refusal for the WASM boundary. `refused` is what a bad
+/// *argument* is called in the caller's vocabulary; the three bounded-work
+/// kinds keep their own codes.
+pub(crate) fn scrub_error(error: RedactorError, refused: ErrorCode) -> CoreError {
+    let message = error.message().to_owned();
+    match error.kind() {
+        RedactorErrorKind::SpanLimitExceeded => CoreError::span_limit_exceeded(message),
+        RedactorErrorKind::CharLimitExceeded => CoreError::char_limit_exceeded(message),
+        RedactorErrorKind::InputLimitExceeded => CoreError::input_limit_exceeded(message),
+        RedactorErrorKind::Refused => CoreError::new(refused, message),
+    }
 }
 
 // --- scrub --------------------------------------------------------------
@@ -290,8 +353,30 @@ pub fn validate_max_chars(raw: Option<f64>) -> Result<Option<usize>, CoreError> 
 /// fixed point (failing closed to `***` if the value is still changing at
 /// the round cap).
 pub fn scrub_log_text(text: &str, rules_json: Option<&str>) -> Result<String, CoreError> {
+    scrub_log_text_with_limit(text, rules_json, None, None, None)
+}
+
+/// [`scrub_log_text`] under an input cap and a fail-closed overflow policy:
+/// absent `on_limit_exceeded` (or `"throw"`) refuses a text past
+/// `max_input_chars` with `input_limit_exceeded`, while `"redact"` answers
+/// `overflow_replacement` (default `"***"`) without scanning it.
+pub fn scrub_log_text_with_limit(
+    text: &str,
+    rules_json: Option<&str>,
+    max_input_chars: Option<f64>,
+    on_limit_exceeded: Option<&str>,
+    overflow_replacement: Option<&str>,
+) -> Result<String, CoreError> {
     let rules = parse_log_rules(rules_json)?;
-    Ok(scrub_impl::scrub_log_text(text, rules).into_owned())
+    let max_input_chars = validate_max_input_chars(max_input_chars)?;
+    let policy = parse_limit_policy(
+        on_limit_exceeded,
+        overflow_replacement,
+        ErrorCode::InvalidArgument,
+    )?;
+    scrub_impl::scrub_log_text_with_limit(text, rules, max_input_chars, &policy)
+        .map(|out| out.into_owned())
+        .map_err(|error| scrub_error(error, ErrorCode::InvalidArgument))
 }
 
 /// Scrub vendor secrets into correlation tokens (`salt`: absent = default, `""` = unsalted).
@@ -300,9 +385,30 @@ pub fn scrub_secrets(
     rules_json: Option<&str>,
     salt: Option<&str>,
 ) -> Result<String, CoreError> {
+    scrub_secrets_with_limit(text, rules_json, salt, None, None, None)
+}
+
+/// [`scrub_secrets`] under an input cap and a fail-closed overflow policy (see
+/// [`scrub_log_text_with_limit`]).
+pub fn scrub_secrets_with_limit(
+    text: &str,
+    rules_json: Option<&str>,
+    salt: Option<&str>,
+    max_input_chars: Option<f64>,
+    on_limit_exceeded: Option<&str>,
+    overflow_replacement: Option<&str>,
+) -> Result<String, CoreError> {
     let rules = parse_secret_rules(rules_json)?;
     let salt = salt.unwrap_or(secret_impl::SECRETS_DEFAULT_SALT);
-    Ok(secret_impl::scrub_secrets(text, rules, salt).into_owned())
+    let max_input_chars = validate_max_input_chars(max_input_chars)?;
+    let policy = parse_limit_policy(
+        on_limit_exceeded,
+        overflow_replacement,
+        ErrorCode::InvalidArgument,
+    )?;
+    secret_impl::scrub_secrets_with_limit(text, rules, salt, max_input_chars, &policy)
+        .map(|out| out.into_owned())
+        .map_err(|error| scrub_error(error, ErrorCode::InvalidArgument))
 }
 
 /// [`scrub_secrets`] plus per-kind counts and UTF-16 redaction spans.
@@ -311,9 +417,24 @@ pub fn scrub_secrets_report_json(
     rules_json: Option<&str>,
     salt: Option<&str>,
 ) -> Result<String, CoreError> {
+    scrub_secrets_report_with_limit(text, rules_json, salt, None)
+}
+
+/// [`scrub_secrets_report_json`] refusing a text past `max_input_chars`.
+///
+/// A report has no overflow policy: an accounting assembled from a text no
+/// grammar examined would describe redactions that never happened.
+pub fn scrub_secrets_report_with_limit(
+    text: &str,
+    rules_json: Option<&str>,
+    salt: Option<&str>,
+    max_input_chars: Option<f64>,
+) -> Result<String, CoreError> {
     let rules = parse_secret_rules(rules_json)?;
     let salt = salt.unwrap_or(secret_impl::SECRETS_DEFAULT_SALT);
-    let report = secret_impl::scrub_secrets_report(text, rules, salt);
+    let max_input_chars = validate_max_input_chars(max_input_chars)?;
+    let report = secret_impl::scrub_secrets_report_with_limit(text, rules, salt, max_input_chars)
+        .map_err(|error| scrub_error(error, ErrorCode::InvalidArgument))?;
     let mut spans: Vec<SpanWire> = report
         .spans
         .iter()
@@ -346,9 +467,31 @@ pub fn scrub_pii(
     salt: Option<&str>,
     families_json: Option<&str>,
 ) -> Result<String, CoreError> {
+    scrub_pii_with_limit(text, rules_json, salt, families_json, None, None, None)
+}
+
+/// [`scrub_pii`] under an input cap and a fail-closed overflow policy (see
+/// [`scrub_log_text_with_limit`]).
+pub fn scrub_pii_with_limit(
+    text: &str,
+    rules_json: Option<&str>,
+    salt: Option<&str>,
+    families_json: Option<&str>,
+    max_input_chars: Option<f64>,
+    on_limit_exceeded: Option<&str>,
+    overflow_replacement: Option<&str>,
+) -> Result<String, CoreError> {
     let rules = parse_pii_rules_with_families(rules_json, families_json)?;
     let salt = salt.unwrap_or(pii_impl::DEFAULT_SALT);
-    Ok(pii_impl::scrub_pii(text, rules, salt).into_owned())
+    let max_input_chars = validate_max_input_chars(max_input_chars)?;
+    let policy = parse_limit_policy(
+        on_limit_exceeded,
+        overflow_replacement,
+        ErrorCode::InvalidArgument,
+    )?;
+    pii_impl::scrub_pii_with_limit(text, rules, salt, max_input_chars, &policy)
+        .map(|out| out.into_owned())
+        .map_err(|error| scrub_error(error, ErrorCode::InvalidArgument))
 }
 
 /// [`scrub_pii`] plus per-rule/family counts, skipped families, and UTF-16 spans.
@@ -358,9 +501,23 @@ pub fn scrub_pii_report_json(
     salt: Option<&str>,
     families_json: Option<&str>,
 ) -> Result<String, CoreError> {
+    scrub_pii_report_with_limit(text, rules_json, salt, families_json, None)
+}
+
+/// [`scrub_pii_report_json`] refusing a text past `max_input_chars` (see
+/// [`scrub_secrets_report_with_limit`]).
+pub fn scrub_pii_report_with_limit(
+    text: &str,
+    rules_json: Option<&str>,
+    salt: Option<&str>,
+    families_json: Option<&str>,
+    max_input_chars: Option<f64>,
+) -> Result<String, CoreError> {
     let rules = parse_pii_rules_with_families(rules_json, families_json)?;
     let salt = salt.unwrap_or(pii_impl::DEFAULT_SALT);
-    let report = pii_impl::scrub_pii_report(text, rules, salt);
+    let max_input_chars = validate_max_input_chars(max_input_chars)?;
+    let report = pii_impl::scrub_pii_report_with_limit(text, rules, salt, max_input_chars)
+        .map_err(|error| scrub_error(error, ErrorCode::InvalidArgument))?;
     let mut spans: Vec<SpanWire> = report
         .spans
         .iter()

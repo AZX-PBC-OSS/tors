@@ -58,6 +58,26 @@ assert assert_together == (
 default_secret: str = tors.scrub_secrets("plain", tors.SECRET_RULES_DEFAULT)
 all_secrets: str = tors.scrub_secrets_report("plain", tors.SECRET_RULES_ALL)["text"]
 
+# The input cap and the overflow policy are part of every scrubber's surface, the
+# same closed action vocabulary `CompiledRedactor` takes.
+limit_action: tors.LimitExceededAction = "redact"
+capped_log: str = tors.scrub_log_text(
+    "plain",
+    max_input_chars=64,
+    on_limit_exceeded=limit_action,
+    overflow_replacement="[too long]",
+)
+capped_secrets: str = tors.scrub_secrets("plain", max_input_chars=64)
+capped_secrets_report_text: str = tors.scrub_secrets_report("plain", max_input_chars=64)["text"]
+capped_pii: str = tors.scrub_pii("plain", max_input_chars=64, on_limit_exceeded="throw")
+capped_pii_report_text: str = tors.scrub_pii_report("plain", max_input_chars=64)["text"]
+
+
+async def scrub_capped_with_exported_preset() -> str:
+    return await tors.aio.scrub_log_text(
+        "plain", "all", max_input_chars=64, on_limit_exceeded="redact"
+    )
+
 
 async def scrub_with_exported_preset() -> str:
     return await tors.aio.scrub_secrets("plain", tors.SECRET_RULES_DEFAULT)
@@ -949,6 +969,14 @@ if TYPE_CHECKING:
 
     tors.scrub_pii("text", rules=["invalid"])  # pyright: ignore[reportArgumentType]
     tors.scrub_pii_report("text", rules=["invalid"])  # pyright: ignore[reportArgumentType]
+
+    # The overflow action is the same closed pair `CompiledRedactor` takes.
+    tors.scrub_log_text("text", on_limit_exceeded="invalid")  # pyright: ignore[reportArgumentType]
+    tors.scrub_secrets("text", on_limit_exceeded="invalid")  # pyright: ignore[reportArgumentType]
+    tors.scrub_pii("text", on_limit_exceeded="invalid")  # pyright: ignore[reportArgumentType]
+    # A report has no overflow answer to configure: the cap is all it takes.
+    tors.scrub_pii_report("text", on_limit_exceeded="redact")  # pyright: ignore[reportCallIssue]
+    tors.scrub_secrets_report("text", overflow_replacement="***")  # pyright: ignore[reportCallIssue]
 
     # `layout` is the closed set this release serves: the later `paragraphs`
     # mode and any other word are not accepted yet on either surface or lane.

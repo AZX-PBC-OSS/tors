@@ -657,6 +657,11 @@ mod casefold_table;
 // re-exported through `redactor_impl` so the public path stays one module.
 #[cfg(feature = "redaction")]
 mod redactor_error;
+// The input-limit machinery the redaction engine and the standalone scrubbers
+// share: one overflow policy (re-exported through `redactor_impl`) and the
+// scalar-count cap both layers enforce, so the engines cannot drift apart.
+#[cfg(feature = "redaction")]
+mod limit_impl;
 // The sensitive-key matcher behind `tors.CompiledKeyMatcher`, re-exported
 // through `redactor_impl`: one aho-corasick automaton over canonicalized
 // keys, so it rides on `redaction` and compiles in the lean WASM-safe graph.

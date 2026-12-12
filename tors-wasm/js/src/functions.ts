@@ -18,6 +18,8 @@ import {
   assertString,
   assertValidOptionalUtf16,
   assertValidUtf16,
+  kindOf,
+  optionalOptions,
   rejection,
 } from "./errors.js";
 import type { LogRuleName, PiiRuleName, SecretRuleName } from "./constants.js";
@@ -32,8 +34,14 @@ import {
   spansOf,
   textOf,
 } from "./json.js";
-import { loneSurrogateScalarIndices } from "./surrogates.js";
-import type { FoldedText, PiiReport, SecretReport, SpanInput } from "./types.js";
+import { exceedsScalarCap, loneSurrogateScalarIndices } from "./surrogates.js";
+import type {
+  FoldedText,
+  LimitExceededAction,
+  PiiReport,
+  SecretReport,
+  SpanInput,
+} from "./types.js";
 import { translated, wasmModule } from "./wasm.js";
 
 /** Load the compiled module on the first WASM-backed call and return its version. */
@@ -46,6 +54,135 @@ export type LogRules = "default" | "all" | readonly LogRuleName[];
 
 /** The secret rules `scrubSecrets` runs: the default preset, all rules, or a selection. */
 export type SecretRules = "default" | "all" | readonly SecretRuleName[];
+
+/**
+ * The input limit a scrub call applies.
+ *
+ * `maxInputChars` caps the Unicode scalar values one call accepts, counted as the module
+ * counts them: a valid surrogate pair is one scalar, a lone surrogate is one. `"throw"`
+ * (the default) refuses a text past it with `input_limit_exceeded`; `"redact"` answers
+ * `overflowReplacement` (default `"***"`) without reading the text at all, which is why
+ * the cap is measured on the caller's own string before it is ever copied into the
+ * module's linear memory. Unlike `scrubPii` and `scrubSecrets`, which replace matches
+ * with correlation tokens (`<head>~<digest>` or PII tags), `scrubLogText` masks matches
+ * with `"***"`; configure a distinct marker (such as `"[too long]"`) if callers need to
+ * tell an overflow from a normal redaction.
+ */
+export interface ScrubLimitOptions {
+  readonly maxInputChars?: number;
+  readonly onLimitExceeded?: LimitExceededAction;
+  readonly overflowReplacement?: string | null;
+}
+
+/**
+ * The report twins' limit options: the cap alone.
+ *
+ * A report can never be fabricated from a text the scan did not examine, so it has no
+ * overflow answer to configure and refuses an oversized text whatever the policy.
+ */
+export type ScrubReportLimitOptions = Pick<ScrubLimitOptions, "maxInputChars">;
+
+/** The keys a scrub call's limit bag carries. */
+const LIMIT_KEYS = ["maxInputChars", "onLimitExceeded", "overflowReplacement"] as const;
+
+/** The keys a report's limit bag carries. */
+const REPORT_LIMIT_KEYS = ["maxInputChars"] as const;
+
+/**
+ * Read a scrub call's closed limit-options bag.
+ *
+ * An unknown key is refused rather than ignored: a caller who mistyped
+ * `overflowReplacement`, or passed one to a report that can never answer with it, would
+ * otherwise get a plain `"***"` and never learn why. The cap's shape is checked here
+ * only as far as "a number": the module refuses a negative, fractional, non-finite or
+ * above-`u32::MAX` value as `invalid_argument`, after the rule selection and before the
+ * cap, exactly as the rest of the boundary's precedence does.
+ */
+function readLimitOptions(
+  operation: string,
+  options: ScrubLimitOptions | null | undefined,
+  reportOnly: boolean,
+): ScrubLimitOptions {
+  const keys: readonly string[] = reportOnly ? REPORT_LIMIT_KEYS : LIMIT_KEYS;
+  const limits = optionalOptions(options, `${operation} options`);
+  for (const key of Object.keys(limits)) {
+    if (!keys.includes(key)) {
+      throw rejection(
+        "invalid_argument",
+        `${operation} options must hold only ${keys.join(", ")}, not ${key}`,
+      );
+    }
+  }
+  if (limits.maxInputChars !== undefined && typeof limits.maxInputChars !== "number") {
+    throw rejection(
+      "invalid_argument",
+      `maxInputChars must be a number, not ${kindOf(limits.maxInputChars)}`,
+    );
+  }
+  assertValidOptionalUtf16(limits.onLimitExceeded, "onLimitExceeded");
+  assertValidOptionalUtf16(limits.overflowReplacement ?? undefined, "overflowReplacement");
+  return limits;
+}
+
+/** One crate call carrying the resolved limit arguments. */
+type LimitedScrub = (
+  text: string,
+  maxInputChars: number | null,
+  onLimitExceeded: string | null,
+  overflowReplacement: string | null,
+) => string;
+
+/**
+ * Whether `cap` is a value the pre-WASM scalar count can measure against.
+ *
+ * The module owns the cap's validation and reports an unusable number as `invalid_argument`
+ * at its own precedence point; this guard only says whether the cheap local pre-check can
+ * trust the number, and a value it cannot trust falls through to that refusal.
+ */
+function measurableCap(cap: number): boolean {
+  return Number.isInteger(cap) && cap >= 0 && cap <= 0xffffffff;
+}
+
+/**
+ * Run a scrub under the pre-WASM input cap.
+ *
+ * The scalar count is measured on the caller's own string, so an oversized text is never
+ * copied into the module. The rule selection and the limit options still have to be
+ * validated before the cap answers, so an oversized call makes one extra call with the
+ * empty text: zero bytes of the caller's text cross the boundary, and an invalid `rules`
+ * or an unaffordable `overflowReplacement` reports itself instead of being hidden behind
+ * `input_limit_exceeded`.
+ */
+function scrubWithLimit(text: string, limits: ScrubLimitOptions, run: LimitedScrub): string {
+  const max = limits.maxInputChars;
+  const action = limits.onLimitExceeded ?? null;
+  const replacement = limits.overflowReplacement ?? null;
+  if (max !== undefined && measurableCap(max) && exceedsScalarCap(text, max)) {
+    run("", max, action, replacement);
+    if (limits.onLimitExceeded === "redact") {
+      return limits.overflowReplacement ?? "***";
+    }
+    throw rejection("input_limit_exceeded", `text is longer than maxInputChars (${max})`);
+  }
+  return run(text, max ?? null, action, replacement);
+}
+
+/**
+ * Run a report under the same pre-WASM cap, always refusing an oversized text: a report
+ * assembled from text no scan examined would describe redactions that never happened.
+ */
+function reportWithLimit<T>(
+  text: string,
+  limits: ScrubReportLimitOptions,
+  run: (text: string, maxInputChars: number | null) => T,
+): T {
+  const max = limits.maxInputChars;
+  if (max !== undefined && measurableCap(max) && exceedsScalarCap(text, max)) {
+    run("", max);
+    throw rejection("input_limit_exceeded", `text is longer than maxInputChars (${max})`);
+  }
+  return run(text, max ?? null);
+}
 
 /**
  * A mode `foldWithOffsets` folds under.
@@ -85,11 +222,23 @@ export type ControlMode = "c0" | "nonprintable";
  * interaction (`scrubLogText("x://u&pwd=a/b&:pw@h")` returns
  * `"x://u&pwd=***&:***@h"`) therefore arrives fully redacted, and the result never
  * needs reapplying.
+ *
+ * `limits.maxInputChars` bounds the input without copying an oversized text into the
+ * module; see {@link ScrubLimitOptions}.
  */
-export function scrubLogText(text: string, rules?: LogRules | null): string {
+export function scrubLogText(
+  text: string,
+  rules?: LogRules | null,
+  limits?: ScrubLimitOptions | null,
+): string {
   assertString(text, "text");
+  const resolved = readLimitOptions("scrubLogText", limits, false);
   const rulesJson = presetOrList(rules);
-  return translated(() => wasmModule().scrub_log_text(text, rulesJson));
+  return scrubWithLimit(text, resolved, (input, max, action, replacement) =>
+    translated(() =>
+      wasmModule().scrub_log_text_with_limit(input, rulesJson, max, action, replacement),
+    ),
+  );
 }
 
 /**
@@ -102,11 +251,24 @@ export function scrubSecrets(
   text: string,
   rules?: SecretRules | null,
   salt?: string | null,
+  limits?: ScrubLimitOptions | null,
 ): string {
   assertString(text, "text");
+  const resolved = readLimitOptions("scrubSecrets", limits, false);
   assertValidOptionalUtf16(salt ?? undefined, "salt");
   const rulesJson = presetOrList(rules);
-  return translated(() => wasmModule().scrub_secrets(text, rulesJson, salt ?? null));
+  return scrubWithLimit(text, resolved, (input, max, action, replacement) =>
+    translated(() =>
+      wasmModule().scrub_secrets_with_limit(
+        input,
+        rulesJson,
+        salt ?? null,
+        max,
+        action,
+        replacement,
+      ),
+    ),
+  );
 }
 
 /** {@link scrubSecrets}, plus what fired and the spans it replaced in the input. */
@@ -114,12 +276,16 @@ export function scrubSecretsReport(
   text: string,
   rules?: SecretRules | null,
   salt?: string | null,
+  limits?: ScrubReportLimitOptions | null,
 ): SecretReport {
   assertString(text, "text");
+  const resolved = readLimitOptions("scrubSecretsReport", limits, true);
   assertValidOptionalUtf16(salt ?? undefined, "salt");
   const rulesJson = presetOrList(rules);
-  const answer = translated(() =>
-    wasmModule().scrub_secrets_report_json(text, rulesJson, salt ?? null),
+  const answer = reportWithLimit(text, resolved, (input, max) =>
+    translated(() =>
+      wasmModule().scrub_secrets_report_with_limit(input, rulesJson, salt ?? null, max),
+    ),
   );
   const operation = "scrubSecretsReport";
   const report = documentOf(answer, operation);
@@ -145,12 +311,26 @@ export function scrubPii(
   rules?: readonly PiiRuleName[] | null,
   salt?: string | null,
   families?: readonly string[] | null,
+  limits?: ScrubLimitOptions | null,
 ): string {
   assertString(text, "text");
+  const resolved = readLimitOptions("scrubPii", limits, false);
   assertValidOptionalUtf16(salt ?? undefined, "salt");
   const rulesJson = listJson(rules, "rules");
   const familiesJson = listJson(families, "families");
-  return translated(() => wasmModule().scrub_pii(text, rulesJson, salt ?? null, familiesJson));
+  return scrubWithLimit(text, resolved, (input, max, action, replacement) =>
+    translated(() =>
+      wasmModule().scrub_pii_with_limit(
+        input,
+        rulesJson,
+        salt ?? null,
+        familiesJson,
+        max,
+        action,
+        replacement,
+      ),
+    ),
+  );
 }
 
 /** {@link scrubPii}, plus what fired, what the family selection skipped, and the spans. */
@@ -159,13 +339,23 @@ export function scrubPiiReport(
   rules?: readonly PiiRuleName[] | null,
   salt?: string | null,
   families?: readonly string[] | null,
+  limits?: ScrubReportLimitOptions | null,
 ): PiiReport {
   assertString(text, "text");
+  const resolved = readLimitOptions("scrubPiiReport", limits, true);
   assertValidOptionalUtf16(salt ?? undefined, "salt");
   const rulesJson = listJson(rules, "rules");
   const familiesJson = listJson(families, "families");
-  const answer = translated(() =>
-    wasmModule().scrub_pii_report_json(text, rulesJson, salt ?? null, familiesJson),
+  const answer = reportWithLimit(text, resolved, (input, max) =>
+    translated(() =>
+      wasmModule().scrub_pii_report_with_limit(
+        input,
+        rulesJson,
+        salt ?? null,
+        familiesJson,
+        max,
+      ),
+    ),
   );
   const operation = "scrubPiiReport";
   const report = documentOf(answer, operation);

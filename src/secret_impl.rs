@@ -242,10 +242,12 @@
 
 use std::borrow::Cow;
 
+use crate::limit_impl::{self, LimitPolicy};
 use crate::pii_impl::{
     KeyFamily, KeyGrammar, KeyLeftBoundary, PemEndIndex, grammar_match_at, grammars_for_anchor,
     jwt_match_at, key_left_boundary, pem_match_at, slack_match_at, token_digest,
 };
+use crate::redactor_error::RedactorError;
 
 /// The secrets surface's own documented default digest salt: the same
 /// frozen-tag discipline as `pii_impl::DEFAULT_SALT`, and a tag of its
@@ -997,6 +999,26 @@ pub fn scrub_secrets<'a>(text: &'a str, rules: SecretRules, salt: &str) -> Cow<'
     Cow::Owned(out)
 }
 
+/// Scrub `text` under an input cap and a fail-closed overflow policy, the
+/// additive sibling of [`scrub_secrets`] for callers that bound the text they
+/// accept.
+///
+/// The cap is enforced before the grammars run, so `rules=[]` (the identity
+/// lane) still refuses an oversized text. Past the cap under
+/// [`LimitPolicy::Redact`] the answer is the policy's own replacement, owned
+/// and never borrowed from the argument.
+pub fn scrub_secrets_with_limit<'a>(
+    text: &'a str,
+    rules: SecretRules,
+    salt: &str,
+    max_input_chars: Option<usize>,
+    limit_policy: &LimitPolicy,
+) -> Result<Cow<'a, str>, RedactorError> {
+    limit_impl::scrub_with_limit(text, max_input_chars, limit_policy, |text| {
+        scrub_secrets(text, rules, salt)
+    })
+}
+
 /// The log-scrub spelling: the same scan over `rules`, each span spliced
 /// to `***` (the `scrub_log_text` family's own mask convention), one
 /// pass, no token digests. `Cow::Borrowed` exactly when no grammar
@@ -1051,6 +1073,22 @@ pub fn scrub_secrets_report(text: &str, rules: SecretRules, salt: &str) -> Secre
     }
 }
 
+/// Scrub `text` exactly as [`scrub_secrets`] would for the same arguments,
+/// refusing a text past `max_input_chars`.
+///
+/// The cap is enforced before the grammars run, and it always refuses: an
+/// accounting assembled from text no grammar examined would describe
+/// redactions that never happened.
+pub fn scrub_secrets_report_with_limit(
+    text: &str,
+    rules: SecretRules,
+    salt: &str,
+    max_input_chars: Option<usize>,
+) -> Result<SecretReport, RedactorError> {
+    limit_impl::refuse_input_over_limit(text, max_input_chars)?;
+    Ok(scrub_secrets_report(text, rules, salt))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1061,6 +1099,45 @@ mod tests {
 
     fn digest(matched: &str) -> String {
         token_digest("", matched)
+    }
+
+    #[test]
+    fn the_input_limit_sibling_bounds_the_identity_lane_and_the_report_always_refuses() {
+        let text = concat!("AKIA", "IOSFODNN7EXAMPLE");
+        let policy = LimitPolicy::Redact("***".to_owned());
+        assert_eq!(
+            scrub_secrets_with_limit(text, SecretRules::DEFAULT, "", None, &LimitPolicy::Throw)
+                .expect("unbounded"),
+            scrub_secrets(text, SecretRules::DEFAULT, "")
+        );
+        let error =
+            scrub_secrets_with_limit(text, SecretRules::EMPTY, "", Some(4), &LimitPolicy::Throw)
+                .expect_err("over the cap");
+        assert_eq!(
+            error.kind(),
+            crate::redactor_error::RedactorErrorKind::InputLimitExceeded
+        );
+        let answer = scrub_secrets_with_limit(text, SecretRules::EMPTY, "", Some(4), &policy)
+            .expect("the policy answers");
+        assert!(
+            matches!(answer, Cow::Owned(_)),
+            "an unread input is never borrowed"
+        );
+        assert_eq!(answer, "***");
+        // A report has no overflow policy: the cap always refuses, so an
+        // accounting can never describe a scan that did not happen.
+        assert_eq!(
+            scrub_secrets_report_with_limit(text, SecretRules::DEFAULT, "", None)
+                .expect("unbounded")
+                .text,
+            scrub_secrets_report(text, SecretRules::DEFAULT, "").text
+        );
+        let error = scrub_secrets_report_with_limit(text, SecretRules::DEFAULT, "", Some(4))
+            .expect_err("over the cap");
+        assert_eq!(
+            error.kind(),
+            crate::redactor_error::RedactorErrorKind::InputLimitExceeded
+        );
     }
 
     /// A synthesized uppercase-alphanumeric run (never a real

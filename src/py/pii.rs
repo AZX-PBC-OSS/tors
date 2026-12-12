@@ -5,7 +5,11 @@ use pyo3::{Py, PyAny};
 
 use crate::pii_impl::{self, KeyFamily, PiiRules, SpanKind, StructuredRule};
 use crate::py::_borrow::{
-    borrow_str_surrogate_safe, bounded_str_list, detached_transform_surrogate_safe,
+    borrow_str_surrogate_safe, bounded_str_list, detached_try_transform_surrogate_safe,
+};
+use crate::py::_limit::{
+    check_scrub_limit_pre_borrow, extract_max_input_chars_index, parse_limit_policy,
+    refuse_report_limit_pre_borrow, resolve_max_input_chars, value_error,
 };
 
 /// The `rules=`/`families=` extraction: the two list parameters are
@@ -182,14 +186,30 @@ pub(crate) fn parse_key_families(families: Option<Vec<String>>) -> PyResult<u32>
 /// single detach, no new GIL class) under one `py.detach`, then either
 /// the identity return (zero allocation, zero marshalling) or the O(output)
 /// string marshalling.
-#[pyfunction(signature = (text, rules = None, *, salt = None, families = None))]
+///
+/// `max_input_chars` caps the Unicode scalar values one call accepts and
+/// `on_limit_exceeded` picks the answer past it: `"throw"` (the default)
+/// raises `ValueError` with `.kind == "input_limit_exceeded"`, while
+/// `"redact"` returns `overflow_replacement` (default `"***"`) without
+/// reading the text at all. The cap is checked from the `str`'s own length
+/// before the UTF-8 borrow, so an oversized text is never copied, and it is
+/// enforced for `rules=[]` too.
+#[pyfunction(signature = (text, rules = None, *, salt = None, families = None, max_input_chars = None, on_limit_exceeded = "throw", overflow_replacement = None))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pyo3 pyfunction requires flat Rust parameters matching the Python API"
+)]
 pub fn scrub_pii(
     py: Python<'_>,
     text: Bound<'_, PyString>,
     rules: Option<Bound<'_, PyAny>>,
     salt: Option<&str>,
     families: Option<Bound<'_, PyAny>>,
+    max_input_chars: Option<Bound<'_, PyAny>>,
+    on_limit_exceeded: &str,
+    overflow_replacement: Option<&str>,
 ) -> PyResult<Py<PyAny>> {
+    let max_input_chars = extract_max_input_chars_index(py, max_input_chars)?;
     // The list params extract through the bounded manual walk
     // ([`bounded_str_list`]): pyo3's `Option<Vec<String>>` sizing from a
     // lying `__len__` was the uncatchable capacity-overflow class.
@@ -206,7 +226,17 @@ pub fn scrub_pii(
     // salt=None is the one unified default tag; an explicit string (""
     // included) salts every rule alike.
     let salt = salt.unwrap_or(pii_impl::DEFAULT_SALT);
-    detached_transform_surrogate_safe(py, text, |s, _| pii_impl::scrub_pii(s, rules, salt))
+    let max_input_chars = resolve_max_input_chars(py, max_input_chars.as_ref())?;
+    let limit_policy = parse_limit_policy(py, on_limit_exceeded, overflow_replacement)?;
+    if let Some(answer) = check_scrub_limit_pre_borrow(py, &text, max_input_chars, &limit_policy)? {
+        return Ok(answer);
+    }
+    detached_try_transform_surrogate_safe(
+        py,
+        text,
+        move |s, _| pii_impl::scrub_pii_with_limit(s, rules, salt, max_input_chars, &limit_policy),
+        |err| value_error(py, err),
+    )
 }
 
 /// `tors.scrub_pii_report`: the same scrub as `tors.scrub_pii` for the
@@ -245,14 +275,22 @@ pub fn scrub_pii(
 /// recorded pipeline (every scan, every splice, every digest, the
 /// offset-map folds, the byte-to-codepoint span rendering) under one
 /// `py.detach`, then the O(output + spans) dict marshalling.
-#[pyfunction(signature = (text, rules = None, *, salt = None, families = None))]
+///
+/// `max_input_chars` caps the Unicode scalar values one call accepts. A
+/// report always refuses an oversized text with `.kind ==
+/// "input_limit_exceeded"`, whatever the scrub's overflow policy: an
+/// accounting assembled from a text no pass examined would describe
+/// redactions that never happened.
+#[pyfunction(signature = (text, rules = None, *, salt = None, families = None, max_input_chars = None))]
 pub fn scrub_pii_report(
     py: Python<'_>,
     text: Bound<'_, PyString>,
     rules: Option<Bound<'_, PyAny>>,
     salt: Option<&str>,
     families: Option<Bound<'_, PyAny>>,
+    max_input_chars: Option<Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
+    let max_input_chars = extract_max_input_chars_index(py, max_input_chars)?;
     // The same bounded extraction as `scrub_pii` (same walk, same cap, the
     // same refusal bytes): the report spelling is the scrub plus
     // accounting, and its boundary must be the scrub's boundary.
@@ -267,6 +305,8 @@ pub fn scrub_pii_report(
     let mut rules = parse_pii_rules(rules)?;
     rules.key_families = parse_key_families(families)?;
     let salt = salt.unwrap_or(pii_impl::DEFAULT_SALT);
+    let max_input_chars = resolve_max_input_chars(py, max_input_chars.as_ref())?;
+    refuse_report_limit_pre_borrow(py, &text, max_input_chars)?;
     let view = borrow_str_surrogate_safe(&text)?;
     // The whole recorded pipeline under one detach: the scrub, the
     // counts, and the spans with byte offsets rendered to codepoint

@@ -18,7 +18,10 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use tors::scrub_impl::{LOG_RULES_ALL_NAMES, RuleSet, scrub_log_text};
+use tors::pii_impl::{PiiRules, scrub_pii_report_with_limit, scrub_pii_with_limit};
+use tors::redactor_impl::LimitPolicy;
+use tors::scrub_impl::{LOG_RULES_ALL_NAMES, RuleSet, scrub_log_text, scrub_log_text_with_limit};
+use tors::secret_impl::{SecretRules, scrub_secrets_report_with_limit, scrub_secrets_with_limit};
 
 /// Assert `secret` never survives `rules` in any of the planted `shapes`.
 fn assert_secret_absent(secret: &str, rules: RuleSet, shapes: &[String]) {
@@ -32,6 +35,93 @@ fn assert_secret_absent(secret: &str, rules: RuleSet, shapes: &[String]) {
 }
 
 fuzz_target!(|s: &str| {
+    // Input limits, over the raw fuzzer string: the cap counts scalars, is
+    // inclusive, and is enforced before any rule runs (an empty selection is the
+    // identity lane), while the redact policy answers owned and never the
+    // argument. Cheap by construction: the empty selections leave the at-cap
+    // scans as the identity.
+    let scalars = s.chars().count();
+    let empty_pii = PiiRules {
+        email: false,
+        phone: false,
+        keys: false,
+        key_families: tors::pii_impl::KEY_FAMILY_MASK_ALL,
+        structured: tors::pii_impl::StructuredRules::NONE,
+    };
+    assert!(
+        scrub_log_text_with_limit(s, RuleSet::EMPTY, Some(scalars), &LimitPolicy::Throw).is_ok(),
+        "a text exactly at its own scalar count fits: s={s:?}"
+    );
+    assert!(
+        scrub_pii_with_limit(s, empty_pii, "", Some(scalars), &LimitPolicy::Throw).is_ok(),
+        "a text exactly at its own scalar count fits: s={s:?}"
+    );
+    assert!(
+        scrub_secrets_with_limit(
+            s,
+            SecretRules::EMPTY,
+            "",
+            Some(scalars),
+            &LimitPolicy::Throw
+        )
+        .is_ok(),
+        "a text exactly at its own scalar count fits: s={s:?}"
+    );
+    if scalars > 0 {
+        let under = scalars - 1;
+        for (name, refused) in [
+            (
+                "log",
+                scrub_log_text_with_limit(s, RuleSet::EMPTY, Some(under), &LimitPolicy::Throw),
+            ),
+            (
+                "pii",
+                scrub_pii_with_limit(s, empty_pii, "", Some(under), &LimitPolicy::Throw),
+            ),
+            (
+                "secrets",
+                scrub_secrets_with_limit(
+                    s,
+                    SecretRules::EMPTY,
+                    "",
+                    Some(under),
+                    &LimitPolicy::Throw,
+                ),
+            ),
+        ] {
+            let error = refused.err().unwrap_or_else(|| {
+                panic!("one scalar over the cap must be refused: {name} s={s:?}")
+            });
+            assert_eq!(
+                error.kind(),
+                tors::redactor_impl::RedactorErrorKind::InputLimitExceeded,
+                "{name} s={s:?}"
+            );
+        }
+        // The redact policy never hands back the argument it did not read.
+        let answer = scrub_log_text_with_limit(
+            s,
+            RuleSet::EMPTY,
+            Some(under),
+            &LimitPolicy::Redact("***".to_owned()),
+        )
+        .expect("the policy answers");
+        assert!(
+            matches!(answer, std::borrow::Cow::Owned(_)),
+            "an oversized input is never borrowed: s={s:?}"
+        );
+        assert_eq!(answer, "***");
+        // A report always refuses, whatever the scrub's policy would answer.
+        assert!(
+            scrub_pii_report_with_limit(s, empty_pii, "", Some(under)).is_err(),
+            "a report refuses an oversized text: s={s:?}"
+        );
+        assert!(
+            scrub_secrets_report_with_limit(s, SecretRules::EMPTY, "", Some(under)).is_err(),
+            "a report refuses an oversized text: s={s:?}"
+        );
+    }
+
     // One-call fixed point — the public contract on raw inputs, on the full
     // chain and on every single-rule lane. Cross-rule interactions are real
     // (a param replacement can delete a `/` and arm a userinfo match; the

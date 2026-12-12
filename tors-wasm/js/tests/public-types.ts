@@ -18,6 +18,8 @@ import {
   type KeyMatcherOptions,
   type LimitExceededAction,
   type RedactorReport,
+  type ScrubLimitOptions,
+  type ScrubReportLimitOptions,
   type SpanInput,
 } from "../src/index.js";
 import {
@@ -135,6 +137,24 @@ export function scrubWithHandles(): readonly string[] {
   void scrubSecretsReport("text", null, null);
   void scrubPii("text", null, null, null);
   void scrubPiiReport("text", null, null, null);
+  // The scrubbers' input limit is the compiled redactor's option vocabulary.
+  const scrubLimit: LimitExceededAction = "redact";
+  const scrubLimits: ScrubLimitOptions = { maxInputChars: 8, onLimitExceeded: scrubLimit };
+  void scrubLogText("text", null, { maxInputChars: 8 });
+  void scrubLogText("text", "all", {
+    ...scrubLimits,
+    overflowReplacement: "[too long]",
+  });
+  void scrubSecrets("text", null, null, { maxInputChars: 8 });
+  void scrubPii("text", null, null, null, { maxInputChars: 8, onLimitExceeded: "throw" });
+  // A report takes the cap alone: it never has an overflow answer.
+  const reportLimits: ScrubReportLimitOptions = { maxInputChars: 8 };
+  void scrubSecretsReport("text", null, null, reportLimits);
+  void scrubPiiReport("text", null, null, null, reportLimits);
+  // @ts-expect-error -- a report has no overflow answer to configure.
+  void scrubPiiReport("text", null, null, null, { onLimitExceeded: "redact" });
+  // @ts-expect-error -- the action is the closed pair, never an arbitrary word.
+  void scrubLogText("text", null, { onLimitExceeded: "ignore" });
 
   const report: RedactorReport = redactor.scrubReport("text");
   const matched: string | undefined = matcher.matchingKey("x.token");
