@@ -645,14 +645,23 @@ pub mod rank_fusion_impl;
 #[cfg(feature = "documents")]
 mod xlsx_temporal;
 // The generated Unicode 17.0.0 simple case-folding table shared by
-// `redactor_impl` and `search_impl`: pure data and one lookup, so it rides on
-// `redaction`, which `full` includes.
+// `key_matcher_impl` and `search_impl`: pure data and one lookup, so it rides
+// on `redaction`, which `full` includes.
 #[cfg(feature = "redaction")]
 mod casefold_table;
-// The declarative redaction engine (`tors.CompiledRedactor`,
-// `tors.CompiledKeyMatcher`): built on the redaction family's already-
-// direct `aho-corasick`/`memchr` deps and its validators, so it rides on
-// `redaction` and compiles in the lean WASM-safe graph too.
+// The refusal type the redaction engine and its key matcher both return,
+// re-exported through `redactor_impl` so the public path stays one module.
+#[cfg(feature = "redaction")]
+mod redactor_error;
+// The sensitive-key matcher behind `tors.CompiledKeyMatcher`, re-exported
+// through `redactor_impl`: one aho-corasick automaton over canonicalized
+// keys, so it rides on `redaction` and compiles in the lean WASM-safe graph.
+#[cfg(feature = "redaction")]
+mod key_matcher_impl;
+// The declarative redaction engine (`tors.CompiledRedactor`), which
+// re-exports the key matcher and refusal types above: built on the redaction
+// family's already-direct `aho-corasick`/`memchr` deps and its validators, so
+// it rides on `redaction` and compiles in the lean WASM-safe graph too.
 #[cfg(feature = "redaction")]
 pub mod redactor_impl;
 #[cfg(feature = "full")]

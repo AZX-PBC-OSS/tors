@@ -194,7 +194,21 @@ lint: check-version
 	# UCD 17.0.0 (`=0.1.25`, the version the other three locks resolve) — while
 	# every host-, Python-, regex-, and document-bound crate stays forbidden.
 	bash -c 'set -e; tree=$$(cargo tree --locked --manifest-path tors-wasm/Cargo.toml -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast) "; printf "%s\n" "$$tree" | grep -Eq "^unicode-normalization v0\.1\.25$$"'
-	! grep -En '(Instant|SystemTime)' src/pii_impl.rs src/secret_impl.rs src/scrub_impl.rs src/utf16_impl.rs src/redactor_impl.rs src/fold_impl.rs src/fold_table.rs src/casefold_table.rs src/controls_impl.rs
+	@set -e; \
+	set -- src/pii_impl.rs src/secret_impl.rs src/scrub_impl.rs src/utf16_impl.rs src/redactor_impl.rs src/redactor_error.rs src/key_matcher_impl.rs src/fold_impl.rs src/fold_table.rs src/casefold_table.rs src/controls_impl.rs; \
+	for f in "$$@"; do \
+		if [ ! -f "$$f" ] || [ ! -r "$$f" ]; then \
+			echo "lean module missing or unreadable: $$f" >&2; \
+			exit 1; \
+		fi; \
+	done; \
+	rc=0; \
+	grep -En '(Instant|SystemTime)' "$$@" || rc=$$?; \
+	case "$$rc" in \
+		0) echo "the lean redaction,utf16 modules must not use the wall clock" >&2; exit 1 ;; \
+		1) ;; \
+		*) echo "wall-clock grep failed with status $$rc" >&2; exit "$$rc" ;; \
+	esac
 	uv run --no-sync ruff check .
 	# The rustdoc gate: rustdoc's own lints (broken intra-doc links, links
 	# to private items, bare URLs) fail the build like any other lint.
