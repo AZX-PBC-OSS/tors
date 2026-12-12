@@ -173,4 +173,11 @@ select = ["E", "W", "F", "I", "B", "UP", "BLE", "RUF022"]
 # tors (the package under test) and the shared test-support modules in tests/
 # are first-party, so their imports keep their own section after the
 # third-party block — the layout every test file already uses.
-known-first-party = ["tors", "reference", "documents", "loop_harness", "workflow_yaml"]
+known-first-party = [
+    "tors",
+    "reference",
+    "documents",
+    "loop_harness",
+    "workflow_yaml",
+    "truncate_corpus",
+]

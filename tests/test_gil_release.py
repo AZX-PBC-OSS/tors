@@ -5328,11 +5328,18 @@ def test_chunk_to_budget_sub_interval_counter_avoids_gil_switch_livelock() -> No
     "op",
     [
         lambda corpus: tors.truncate_to_bounds(corpus, 6 * _MIB, boundary="word"),
+        lambda corpus: tors.truncate_to_bytes(
+            corpus, 6 * _MIB, boundary="word", ellipsis="\u2026"
+        ),
         lambda corpus: tors.truncate_suffix_to_bounds(corpus, 1000, boundary="sentence"),
     ],
-    ids=["truncate_to_bounds-12MiB", "truncate_suffix_to_bounds-12MiB"],
+    ids=[
+        "truncate_to_bounds-12MiB",
+        "truncate_to_bytes-12MiB",
+        "truncate_suffix_to_bounds-12MiB",
+    ],
 )
-def test_truncate_to_bounds_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
+def test_truncate_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     op: Callable[[str], str],
 ) -> None:
     """The truncation bindings run their segmentation and cut under
@@ -5340,11 +5347,13 @@ def test_truncate_to_bounds_in_a_thread_keeps_the_event_loop_at_heartbeat_granul
     and O(output) string marshalling on the GIL.
 
     On 12 MiB ASCII prose, ``truncate_to_bounds`` at ``max_chars=6 MiB``
-    ``"word"`` walks ~6 MiB of graphemes and words (~115ms wall) and
+    ``"word"`` walks ~6 MiB of graphemes and words (~115ms wall),
+    ``truncate_to_bytes`` at ``max_bytes=6 MiB`` ``"word"`` runs the same
+    6 MiB prefix walk with the budget measured in bytes, and
     ``truncate_suffix_to_bounds`` at ``max_chars=1000`` ``"sentence"`` walks
     the full 12 MiB prose forward (~150ms wall; pure-ASCII ``"word"`` slices
     near the tail and finishes under the 10ms ping floor, where a held call
-    would be invisible). Both walls clear the 10ms ping floor by >10x so
+    would be invisible). Every wall clears the 10ms ping floor by >10x so
     both shared budgets (0.30 ratio, 100ms ceiling) discriminate a detach
     regression cleanly."""
     corpus = prose(12 * _MIB)

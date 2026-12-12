@@ -887,6 +887,7 @@ fn _tors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(repair_json_loads, m)?)?;
     m.add_function(wrap_pyfunction!(repair_json_diagnostics, m)?)?;
     m.add_function(wrap_pyfunction!(truncate_to_bounds, m)?)?;
+    m.add_function(wrap_pyfunction!(truncate_to_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(truncate_suffix_to_bounds, m)?)?;
     m.add_function(wrap_pyfunction!(truncate_ellipsis, m)?)?;
     m.add_function(wrap_pyfunction!(strip_controls, m)?)?;

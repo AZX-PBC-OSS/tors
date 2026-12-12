@@ -23,6 +23,19 @@ fn parse_truncate_boundary(boundary: &str) -> PyResult<TruncateBoundary> {
     }
 }
 
+/// Validate a Python `int` budget and narrow it to the platform `usize`.
+/// A negative value raises `ValueError` naming the parameter. A value wider
+/// than `usize` (possible only on 32-bit) saturates instead of wrapping:
+/// `as usize` would turn 5e9 into a ~700M budget and truncate a string that
+/// actually fits, while no `str` that large can exist there, so the
+/// saturated budget answers the identity path.
+fn budget_to_usize(value: i64, name: &str) -> PyResult<usize> {
+    if value < 0 {
+        return Err(PyValueError::new_err(format!("{name} must be >= 0")));
+    }
+    Ok(usize::try_from(value).unwrap_or(usize::MAX))
+}
+
 /// `tors.truncate_to_bounds(text, max_chars, boundary="word")`: truncate to
 /// at most `max_chars` codepoints, cutting at the last word (default),
 /// sentence (`boundary="sentence"`), or extended grapheme-cluster
@@ -62,11 +75,8 @@ pub fn truncate_to_bounds(
     max_chars: i64,
     boundary: &str,
 ) -> PyResult<Py<PyAny>> {
-    if max_chars < 0 {
-        return Err(PyValueError::new_err("max_chars must be >= 0"));
-    }
+    let max_chars = budget_to_usize(max_chars, "max_chars")?;
     let boundary = parse_truncate_boundary(boundary)?;
-    let max_chars = max_chars as usize;
     detached_transform(py, text, move |s| match boundary {
         TruncateBoundary::Word => {
             truncate_impl::truncate_to_bounds(s, max_chars, truncate_impl::Boundary::Word)
@@ -75,6 +85,71 @@ pub fn truncate_to_bounds(
             truncate_impl::truncate_to_bounds(s, max_chars, truncate_impl::Boundary::Sentence)
         }
         TruncateBoundary::Grapheme => truncate_impl::truncate_to_grapheme_bounds(s, max_chars),
+    })
+}
+
+/// `tors.truncate_to_bytes(text, max_bytes, boundary="grapheme", ellipsis="")`:
+/// truncate to at most `max_bytes` UTF-8 bytes, the wire/storage budget shape,
+/// appending `ellipsis` verbatim after the kept prefix.
+///
+/// `max_bytes` counts bytes, not codepoints, so the identity fast path is
+/// `utf8_byte_len(text) <= max_bytes`: the original object comes back even
+/// when `ellipsis` is non-empty (or longer than `max_bytes`). Once truncation
+/// is required, an `ellipsis` longer than `max_bytes` yields `""` (no result
+/// can fit), an `ellipsis` of exactly `max_bytes` is returned on its own, and
+/// otherwise the prefix budget is `max_bytes - utf8_byte_len(ellipsis)`.
+///
+/// * `"word"` and `"sentence"` cut at the largest cluster-safe UAX #29
+///   word/sentence boundary whose byte offset fits the prefix budget
+///   (falling back to the largest grapheme-cluster boundary that fits), then
+///   trim trailing pure-whitespace grapheme clusters.
+/// * `"grapheme"` (default) is a positional, cluster-safe hard cut at the
+///   largest extended grapheme-cluster boundary whose byte offset fits, with
+///   no word/sentence awareness and no trailing-whitespace trim.
+///
+/// All modes never exceed `max_bytes` bytes, and never split a grapheme
+/// cluster in the kept prefix: combining accents, Thai SARA AM, ZWJ emoji
+/// sequences, and regional-indicator flag pairs stay whole or are dropped.
+/// `"grapheme"` and pure-ASCII `"word"` stop once the budget is exceeded;
+/// `"sentence"` skips segmentation on terminator-free ASCII prefixes and
+/// otherwise delegates to `unicode-segmentation`'s forward UAX #29 sentence
+/// iterator (linear on normal prose, inheriting upstream SB8's quadratic scan
+/// on pathological long space/close runs after `.` / `ATerm`).
+///
+/// Identity-return contract: `tors.truncate_to_bytes(s, n, boundary, ellipsis)
+/// is s` exactly when `utf8_byte_len(s) <= n` (no truncation happens).
+///
+/// `max_bytes < 0` and an unrecognized `boundary` both raise `ValueError`
+/// before any work runs; a lone surrogate in `text` or `ellipsis` raises
+/// `UnicodeEncodeError` at the strict UTF-8 boundary.
+///
+/// GIL model: `detached_transform`'s shape. The str-in argument is borrowed
+/// under the GIL, prefix segmentation and the cut run under `py.detach`, then
+/// either the original object comes back (zero marshalling) or the O(output)
+/// truncated string is marshalled.
+#[pyfunction(signature = (text, max_bytes, boundary = "grapheme", ellipsis = ""))]
+pub fn truncate_to_bytes(
+    py: Python<'_>,
+    text: Bound<'_, PyString>,
+    max_bytes: i64,
+    boundary: &str,
+    ellipsis: &str,
+) -> PyResult<Py<PyAny>> {
+    let max_bytes = budget_to_usize(max_bytes, "max_bytes")?;
+    let boundary = parse_truncate_boundary(boundary)?;
+    detached_transform(py, text, move |s| match boundary {
+        TruncateBoundary::Word => {
+            truncate_impl::truncate_to_bytes(s, max_bytes, truncate_impl::Boundary::Word, ellipsis)
+        }
+        TruncateBoundary::Sentence => truncate_impl::truncate_to_bytes(
+            s,
+            max_bytes,
+            truncate_impl::Boundary::Sentence,
+            ellipsis,
+        ),
+        TruncateBoundary::Grapheme => {
+            truncate_impl::truncate_to_grapheme_bytes(s, max_bytes, ellipsis)
+        }
     })
 }
 
@@ -116,11 +191,8 @@ pub fn truncate_suffix_to_bounds(
     max_chars: i64,
     boundary: &str,
 ) -> PyResult<Py<PyAny>> {
-    if max_chars < 0 {
-        return Err(PyValueError::new_err("max_chars must be >= 0"));
-    }
+    let max_chars = budget_to_usize(max_chars, "max_chars")?;
     let boundary = parse_truncate_boundary(boundary)?;
-    let max_chars = max_chars as usize;
     detached_transform(py, text, move |s| match boundary {
         TruncateBoundary::Word => {
             truncate_impl::truncate_suffix_to_bounds(s, max_chars, truncate_impl::Boundary::Word)
@@ -159,10 +231,7 @@ pub fn truncate_ellipsis(
     text: Bound<'_, PyString>,
     max_chars: i64,
 ) -> PyResult<Py<PyAny>> {
-    if max_chars < 0 {
-        return Err(PyValueError::new_err("max_chars must be >= 0"));
-    }
-    let max_chars = max_chars as usize;
+    let max_chars = budget_to_usize(max_chars, "max_chars")?;
     detached_transform(py, text, move |s| {
         truncate_impl::truncate_ellipsis(s, max_chars)
     })

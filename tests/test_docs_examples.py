@@ -57,6 +57,14 @@ class TestApiReferenceExamples:
         )
         assert tors.truncate_suffix_to_bounds("cats are cute", 6, boundary="grapheme") == "e cute"
 
+    def test_truncate_to_bytes_examples(self) -> None:
+        assert tors.truncate_to_bytes("cats are cute", 12, boundary="word") == "cats are"
+        assert (
+            tors.truncate_to_bytes("One. Two. Three.", 10, boundary="sentence") == "One. Two."
+        )
+        assert tors.truncate_to_bytes("中文测试", 5) == "中"
+        assert tors.truncate_to_bytes("abcdef", 5, ellipsis="…") == "ab…"
+
     def test_chunk_text_and_chunk_text_iter_overlap_examples(self) -> None:
         # docs/api.md's chunk_text section, both output literals pinned
         # byte-exact: the lossless default and the overlap=3 shape whose

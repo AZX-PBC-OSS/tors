@@ -66,10 +66,10 @@ class TestCoverage:
         sync spelling alone: the fuzzy metrics and the JSON-repair family
         are quadratic/linear native passes whose documented measurements
         reach seconds and minutes on large inputs (``levenshtein`` alone
-        is the n² shape), and ``truncate_to_bounds`` is the same
-        input-scaling single native pass its ``truncate_ellipsis`` sibling
-        already is. Each must be an awaitable twin here, not a documented
-        exclusion."""
+        is the n² shape), and ``truncate_to_bounds``/``truncate_to_bytes``
+        are the same input-scaling single native passes their
+        ``truncate_ellipsis`` sibling already is. Each must be an awaitable
+        twin here, not a documented exclusion."""
         heavy = (
             "get_close_matches",
             "is_grounded",
@@ -85,6 +85,7 @@ class TestCoverage:
             "similarity_ratio",
             "truncate_suffix_to_bounds",
             "truncate_to_bounds",
+            "truncate_to_bytes",
             "word_count",
             "grapheme_count",
         )
@@ -228,6 +229,9 @@ class TestAwaitCorrectness:
             ("truncate_suffix_to_bounds", ("One. Two. Three.", 12), {"boundary": "sentence"}),
             ("truncate_suffix_to_bounds", ("cats are cute", 6), {"boundary": "grapheme"}),
             ("truncate_to_bounds", ("cats are cute", 9), {}),
+            ("truncate_to_bytes", ("cats are cute", 12), {"boundary": "word"}),
+            ("truncate_to_bytes", ("cats are cute", 12), {"boundary": "word", "ellipsis": "…"}),
+            ("truncate_to_bytes", ("中文测试", 5), {}),
             ("levenshtein", ("kitten", "sitting"), {}),
             ("jaro", ("dixon", "dicksonx"), {}),
             ("jaro_winkler", ("martha", "marhta"), {}),
@@ -299,6 +303,15 @@ class TestAwaitCorrectness:
             assert await tors.aio.truncate_suffix_to_bounds(s, len(s)) is s
             assert await tors.aio.truncate_suffix_to_bounds(s, len(s), boundary="sentence") is s
             assert await tors.aio.truncate_suffix_to_bounds(s, len(s), boundary="grapheme") is s
+
+        asyncio.run(run())
+
+    def test_awaiting_truncate_to_bytes_preserves_identity_when_within_budget(self) -> None:
+        s = "cats are cute"
+
+        async def run() -> None:
+            assert await tors.aio.truncate_to_bytes(s, len(s), ellipsis="…") is s
+            assert await tors.aio.truncate_to_bytes(s, len(s), boundary="word") is s
 
         asyncio.run(run())
 

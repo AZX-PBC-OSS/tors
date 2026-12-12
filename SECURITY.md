@@ -34,7 +34,8 @@ When reporting, include:
   untrusted Python-side input (`tors`'s functions take arbitrary `str`/`bytes`).
   Known upstream complexity limitation: sentence-segmentation entry points
   (`sentence_bounds`, `sentence_bounds_iter`, `sentence_count`, and
-  `boundary="sentence"` on `truncate_to_bounds` / `truncate_suffix_to_bounds`)
+  `boundary="sentence"` on `truncate_to_bounds` / `truncate_to_bytes` /
+  `truncate_suffix_to_bounds`)
   delegate to `unicode-segmentation`, inheriting its upstream UAX #29 SB8
   quadratic scan on pathological long `Close`/`Sp` runs after `.` / `ATerm`;
   bound untrusted input sizes before calling sentence segmentation.
