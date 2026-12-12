@@ -90,9 +90,11 @@ UTF-8 bytes and carries an ASCII digit, the guard
 pairing discipline ``secret_tokens`` below carries). The opt-in
 ``bare_bearer`` name combines with ``auth_headers`` in that same pass: each
 grammar scans the input independently (``bare_bearer`` matching a token-shaped
-``Bearer <token>`` run — RFC 6750 §2.1 ``b64token``, clean right boundary
-excluding ``:``, and the strong ``len >= 6`` or uppercase-``B`` hyphenated
-``len >= 8`` shape guard) and overlapping value spans are unioned before
+``Bearer <token>`` run — RFC 6750 §2.1 ``b64token``, a clean right boundary
+excluding ``:``, the four assignment-anchor/quote-frame guards that keep a
+key or header frame intact, and the strong ``len >= 6`` or uppercase-``B``
+hyphenated ``len >= 8`` shape guard) and overlapping value spans are unioned
+before
 splicing, so ``auth_headers`` keeps its wider span on shared matches while a
 framed header value never hides a following bare-Bearer credential; the
 conninfo pass is ONE pass under THREE names
@@ -1348,6 +1350,71 @@ def _bare_bearer_grid() -> list[str]:
             [";", "'", '"', ")", "]", "}", ">", "\u00a0", "\x1c", "\x1f", "\u2028"],
         )
     )
+    # The assignment-anchor and quote-frame neighborhoods: the guards decide on
+    # what follows the value run, so the grid crosses each "followed by" shape
+    # against reserved and non-reserved keys.
+    out.extend(
+        f"Bearer {key}{tail}"
+        for key, tail in itertools.product(
+            [
+                "access_token",
+                "password",
+                "db.access_token",
+                "svc/password",
+                "myaccess_token",
+                "PASSWORD",
+                "dG9rZW4",
+                "realm",
+                "abc.def",
+            ],
+            [
+                "= next",
+                "=next",
+                "= &x=1",
+                '=\"secret\"',
+                '=\" secret\"',
+                '=\"',
+                '\" next',
+                "' next",
+                "=, next",
+                "= ",
+                '= "secret"',
+                '= "secret" next',
+                " = secret",
+                " : secret",
+                '\": \"secret\"}',
+                "=;)",
+                '=\\"val\\"',
+                "=\u00a0\"val\"",
+            ],
+        )
+    )
+    # The escaped repr/JSON frames and the enclosing outer quotes no token-shape
+    # grid above can spell, plus the concrete challenge/record framings the
+    # guards were written for.
+    out.extend(
+        [
+            '\\"Bearer dG9rZW4=\\"',
+            "\\'Bearer dG9rZW4=\\'",
+            '\\"Bearer ab1234\\"',
+            '\'"Bearer dG9rZW4="\'',
+            '"\\"Bearer dG9rZW4=\\""',
+            r'\\"Bearer dG9rZW4=" next',
+            r'\\"Bearer dG9rZW4=\""',
+            "Bearer dG9rZW4=\" next",
+            '"Bearer dG9rZW4=" next',
+            "curl -H 'Bearer dG9rZW4=' https://x",
+            '{"msg": "failed Bearer dG9rZW4="}',
+            '{"msg": "failed Bearer dG9rZW4=" , "k": 1}',
+            'WWW-Authenticate: Bearer realm="admin", error="invalid_token"',
+            'Bearer realm=" admin"',
+            'Bearer realm=""',
+            '{"Bearer access_token": "secret123"}',
+            '{"Bearer access_token ": "secret123"}',
+            '{"Bearer Set-Cookie": "sid=secret123"}',
+            '\\"Bearer access_token\\": \\"secret123\\"',
+        ]
+    )
     return out
 
 
@@ -1432,8 +1499,8 @@ _CORPUS_CASES: list[str] = (
 #: pytest's collected-item count no longer proves that no case was dropped, so
 #: each loop asserts its executed total against the count this file had when
 #: every vector was its own item.
-_CORPUS_CASE_COUNT = 14_947
-_RULE_LANE_COUNT = 26  # 14,947 x 26 = 388,622 (lane, text) pairs
+_CORPUS_CASE_COUNT = 15_128
+_RULE_LANE_COUNT = 26  # 15,128 x 26 = 393,328 (lane, text) pairs
 _SWEEP_TEXT_COUNT = 67_200
 _QUOTE_SWEEP_TEXT_COUNT = 635
 _OAUTH_ESCAPE_SWEEP_TEXT_COUNT = 29_524
@@ -1601,6 +1668,19 @@ _BARE_BEARER_PIECES = st.lists(
             "abcdefg-",
             "ab--cdefg",
             "123456",
+            "dG9rZW4",
+            "dG9rZW4=",
+            "access_token",
+            "password",
+            "realm",
+            '="',
+            '": "',
+            '= "',
+            '" admin"',
+            '\"',
+            "\\'",
+            '{"msg": "',
+            '"}',
             "***",
             "=",
             ":",

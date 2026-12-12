@@ -3,30 +3,40 @@ use pyo3::prelude::*;
 use pyo3::types::PyString;
 use pyo3::{Py, PyAny};
 
-use crate::py::_borrow::{bounded_str_list, detached_transform_surrogate_safe};
+use crate::py::_borrow::{detached_transform_surrogate_safe, parse_rule_selection, quoted_names};
 use crate::scrub_impl::{self, RuleSet};
 
-/// The `rules=` parameter's accepted spellings, the same
-/// closed-set-of-strings convention as `errors=`/`boundary=` (the
-/// `parse_errors_mode` shape). Anything else is a `ValueError` naming the
-/// accepted set; the names dedupe and apply in canonical order
-/// (`uri_userinfo`/`uri_userinfo_full` → `pg_detail_lines` → `auth_headers`
-/// (combined with `bare_bearer` by independent scans and overlap union) →
-/// `cookie_headers` → `oauth_tokens` → `jwt_tokens` → `presigned_url_sigs` →
-/// the combined conninfo pass → the unified secret pass), so caller order is
-/// irrelevant by construction.
-fn parse_rules(rules: Option<Vec<String>>) -> PyResult<RuleSet> {
-    let Some(names) = rules else {
-        return Ok(RuleSet::DEFAULT);
-    };
+/// The `rules=` parameter's accepted spellings, the same closed-set-of-strings
+/// convention as `scrub_secrets`' (anything else is a `ValueError` naming the
+/// accepted set). `None` and `"default"` both select the high-precision
+/// `LOG_RULES_DEFAULT`; `"all"` adds the opt-in `pem_key_truncated`,
+/// `uri_userinfo_full`, and `bare_bearer` lanes; a sequence selects exactly the
+/// rule names it lists. Duplicates dedupe and caller order is irrelevant, so
+/// the parse folds the names straight into the rule bits.
+fn parse_log_rules(rules: Option<&Bound<'_, PyAny>>) -> PyResult<RuleSet> {
+    parse_rule_selection(
+        "scrub_log_text",
+        rules,
+        RuleSet::DEFAULT,
+        RuleSet::ALL,
+        |other| {
+            PyValueError::new_err(format!(
+                "unknown log rule preset {other:?}; expected 'default', 'all', \
+                 or a sequence of rule names"
+            ))
+        },
+        fold_log_rules,
+    )
+}
+
+/// Fold a sequence of rule names into the bit set, the unknown name a
+/// `ValueError` naming the accepted set (spelled from the canonical
+/// `LOG_RULES_ALL_NAMES`, so the message can never drift from the rule set).
+fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
     let mut set = RuleSet::EMPTY;
-    for name in &names {
+    for name in names {
         let Some(rule) = RuleSet::from_name(name) else {
-            let accepted = crate::scrub_impl::LOG_RULES_ALL_NAMES
-                .iter()
-                .map(|n| format!("'{n}'"))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let accepted = quoted_names(&scrub_impl::LOG_RULES_ALL_NAMES);
             return Err(PyValueError::new_err(format!(
                 "rules must be one of ({accepted}), not {name:?}"
             )));
@@ -61,11 +71,12 @@ fn parse_rules(rules: Option<Vec<String>>) -> PyResult<RuleSet> {
 /// `libpq_conninfo_creds` the libpq keyword lookbehind over the shared six;
 /// any combination runs the pass ONCE.
 ///
-/// `rules=None` (the default) runs `LOG_RULES_DEFAULT`, the eleven
-/// high-precision rules in canonical order; `LOG_RULES_ALL` adds the
-/// opt-in `pem_key_truncated`, `uri_userinfo_full`, and `bare_bearer` lanes;
-/// `rules=[]` is the identity; duplicates dedupe and caller order is
-/// irrelevant (rule interaction is why order is a contract, not a choice).
+/// `rules=None` and `"default"` BOTH run `LOG_RULES_DEFAULT`, the eleven
+/// high-precision rules in canonical order; `"all"` and `LOG_RULES_ALL` add
+/// the opt-in `pem_key_truncated`, `uri_userinfo_full`, and `bare_bearer`
+/// lanes; a sequence selects exactly the rule names it lists; `rules=[]` is
+/// the identity; duplicates dedupe and caller order is irrelevant (rule
+/// interaction is why order is a contract, not a choice).
 ///
 /// One-call contract: the chain repeats over its own output until the value
 /// stops changing (capped at the core's round budget; a value still
@@ -96,20 +107,6 @@ pub fn scrub_log_text(
     text: Bound<'_, PyString>,
     rules: Option<Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    // Extract through the bounded manual walk ([`bounded_str_list`]) so a
-    // lying `__len__` on `rules=` cannot trigger an uncatchable Vec
-    // capacity overflow.
-    let rules = match rules {
-        None => None,
-        Some(any) => {
-            let mut out: Vec<String> = Vec::new();
-            bounded_str_list("scrub_log_text", "rules", &any, |handle| {
-                out.push(handle.extract::<&str>()?.to_owned());
-                Ok(())
-            })?;
-            Some(out)
-        }
-    };
-    let rules = parse_rules(rules)?;
+    let rules = parse_log_rules(rules.as_ref())?;
     detached_transform_surrogate_safe(py, text, move |s, _| scrub_impl::scrub_log_text(s, rules))
 }

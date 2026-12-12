@@ -123,6 +123,18 @@ test("scrubLogText converges in one call for a single named rule", () => {
     [["bare_bearer"], "bearer status-secret", "bearer status-secret"],
     [["bare_bearer"], "Bearer secretword", "Bearer secretword"],
     [
+      ["bare_bearer"],
+      'Bearer access_token="my-real-oauth-secret-value"',
+      'Bearer access_token="my-real-oauth-secret-value"',
+    ],
+    [["bare_bearer"], "Bearer password= mysecret", "Bearer password= mysecret"],
+    [
+      ["bare_bearer"],
+      'WWW-Authenticate: Bearer realm="admin", error="invalid_token"',
+      'WWW-Authenticate: Bearer realm="admin", error="invalid_token"',
+    ],
+    [["bare_bearer"], '\\"Bearer dG9rZW4=\\"', '\\"Bearer ***\\"'],
+    [
       ["auth_headers", "bare_bearer"],
       "Authorization: Bearer short Bearer ab1234",
       "Authorization: Bearer *** Bearer ***",

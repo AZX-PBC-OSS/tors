@@ -193,6 +193,9 @@ fuzz_target!(|s: &str| {
             format!("Bearer status-{secret}"),
             format!("Bearer Authorization: Bearer {secret}"),
             format!("Bearer short Bearer {secret}"),
+            format!("Bearer db.access_token= {secret}"),
+            format!("Bearer svc/password= {secret}"),
+            format!("Bearer PASSWORD= {secret}"),
         ],
     );
 
@@ -410,6 +413,18 @@ fuzz_target!(|s: &str| {
     assert_eq!(
         scrub_log_text("Bearer Authorization: Bearer ab1234", RuleSet::BARE_BEARER).as_ref(),
         "Bearer Authorization: Bearer ***"
+    );
+    assert_eq!(
+        scrub_log_text("Bearer db.access_token= SECRETVALUE", RuleSet::ALL).as_ref(),
+        "Bearer db.access_token= ***"
+    );
+    assert_eq!(
+        scrub_log_text("Bearer svc/password= SECRETVALUE", RuleSet::ALL).as_ref(),
+        "Bearer svc/password= ***"
+    );
+    assert_eq!(
+        scrub_log_text("Bearer PASSWORD= SECRETVALUE", RuleSet::ALL).as_ref(),
+        "Bearer PASSWORD= ***"
     );
     // Cookie headers and promoted AWS_SECRET_ACCESS_KEY= pinned cases.
     assert_eq!(

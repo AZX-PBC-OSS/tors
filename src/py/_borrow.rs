@@ -379,6 +379,50 @@ pub(crate) fn bounded_str_list(
     bounded_str_list_capped(function, param, items, MAX_LIST_ITEMS, push)
 }
 
+/// Extract a bounded `Sequence[str]` into owned `String` values through
+/// [`bounded_str_list`].
+pub(crate) fn bounded_str_vec(
+    function: &str,
+    param: &str,
+    items: &Bound<'_, PyAny>,
+) -> PyResult<Vec<String>> {
+    let mut out = Vec::new();
+    bounded_str_list(function, param, items, |handle| {
+        out.push(handle.extract::<&str>()?.to_owned());
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Parse a `rules=` argument that accepts `None`, the `"default"` / `"all"`
+/// string presets, or a bounded sequence of rule names.
+///
+/// A lone surrogate in a `str` argument preserves PyO3's `UnicodeEncodeError`
+/// instead of falling through to the sequence walk, and callers supply their
+/// own `unknown_preset` and `fold` closures so pinned error messages stay
+/// exact.
+pub(crate) fn parse_rule_selection<R>(
+    function: &str,
+    rules: Option<&Bound<'_, PyAny>>,
+    default: R,
+    all: R,
+    unknown_preset: impl FnOnce(&str) -> PyErr,
+    fold: impl FnOnce(&[String]) -> PyResult<R>,
+) -> PyResult<R> {
+    let Some(any) = rules else {
+        return Ok(default);
+    };
+    match any.extract::<&str>() {
+        Ok("default") => return Ok(default),
+        Ok("all") => return Ok(all),
+        Ok(other) => return Err(unknown_preset(other)),
+        Err(err) if any.is_instance_of::<PyString>() => return Err(err),
+        Err(_) => {}
+    }
+    let names = bounded_str_vec(function, "rules", any)?;
+    fold(&names)
+}
+
 /// [`bounded_str_list`] with the call site's own cap. The default walk's
 /// [`MAX_LIST_ITEMS`] is sized for caller-typed CONFIG lists (closed
 /// rule/separator sets); the one parameter whose honest population is
@@ -692,28 +736,6 @@ pub(crate) fn validate_count_overlap(count_name: &str, count: i64, overlap: i64)
     Ok(())
 }
 
-/// The bounded manual walk behind every `rules=`-style `Option<Vec<String>>`
-/// list parameter (`scrub_log_text`'s `rules=` today; `scrub_pii`'s
-/// `rules=`/`families=` carry the same walk locally in `src/py/pii.rs` on
-/// the `fix/bounded-dos-111-115` branch — the merge-time dedup obligation
-/// is to fold that copy into this one, this file being the py layer's
-/// shared-walk home): precisely because the `Option<Vec<String>>` spelling
-/// let pyo3 size the Vec from the argument's `__len__` before iterating it
-/// — a `Sequence` whose `__len__` lies (2**62) blew up `Vec::with_capacity`
-/// as a `PanicException` (capacity overflow), which `except Exception`
-/// cannot catch: the one uncatchable crash class on the pyo3 boundary
-/// (the `pages=` range bomb's class, the same fix shape: never trust a
-/// reported size, walk under a cap). The manual walk never reads
-/// `__len__`, so the cap is the only bound it needs: past this many
-/// yielded items the walk aborts with a catchable `ValueError` — the
-/// `borrow_str_sequence` discipline ([`MAX_BATCH_ITEMS`], the
-/// content_hash walk cap's spirit), one order of
-/// magnitude tighter because the honest population here is tiny (the
-/// rules are closed sets of names): a legitimate call carries a handful
-/// of strings, and anything past 100_000 is not a miscounted batch, it is
-/// the bomb itself. The message is deliberately generic (no cap value):
-/// the bound is a DoS backstop, not a contract to advertise to sequence
-/// authors.
 /// The `TimeoutError` construction shared by every `deadline_ms`-bearing
 /// binding (`diff_opcodes` and its line spelling, the three fuzzy
 /// metrics, `similarity_ratio`, `get_close_matches`, `is_grounded`): the

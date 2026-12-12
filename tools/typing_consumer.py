@@ -41,6 +41,10 @@ assert "***" in scrubbed
 # Exported presets are valid `rules=` sequences, not merely runtime tuples.
 default_log: str = tors.scrub_log_text("plain", tors.LOG_RULES_DEFAULT)
 all_log: str = tors.scrub_log_text("plain", tors.LOG_RULES_ALL)
+default_log_preset: str = tors.scrub_log_text("plain", "default")
+all_log_preset: str = tors.scrub_log_text("plain", "all")
+log_preset: tors.LogRulePreset = "all"
+all_log_preset_via_alias: str = tors.scrub_log_text("plain", log_preset)
 all_log_rules: tuple[tors.LogRuleName, ...] = tors.LOG_RULES_ALL
 assert {"uri_userinfo_full", "bare_bearer"} <= set(all_log_rules)
 optin_log_rules: tuple[tors.LogRuleName, ...] = ("uri_userinfo_full", "bare_bearer")
@@ -57,6 +61,10 @@ all_secrets: str = tors.scrub_secrets_report("plain", tors.SECRET_RULES_ALL)["te
 
 async def scrub_with_exported_preset() -> str:
     return await tors.aio.scrub_secrets("plain", tors.SECRET_RULES_DEFAULT)
+
+
+async def scrub_log_text_with_preset() -> str:
+    return await tors.aio.scrub_log_text("plain", "all")
 
 
 valid: bool = tors.json_is_valid('{"a": 1}')
@@ -897,7 +905,9 @@ if TYPE_CHECKING:
     tors.scrub_secrets_report("text", rules="invalid")  # pyright: ignore[reportArgumentType]
     tors.scrub_secrets_report("text", rules=["invalid"])  # pyright: ignore[reportArgumentType]
 
+    tors.scrub_log_text("text", rules="invalid")  # pyright: ignore[reportArgumentType]
     tors.scrub_log_text("text", rules=["invalid"])  # pyright: ignore[reportArgumentType]
+    _ = tors.aio.scrub_log_text("text", rules="invalid")  # pyright: ignore[reportArgumentType]
 
     tors.scrub_pii("text", rules=["invalid"])  # pyright: ignore[reportArgumentType]
     tors.scrub_pii_report("text", rules=["invalid"])  # pyright: ignore[reportArgumentType]

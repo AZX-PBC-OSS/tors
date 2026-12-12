@@ -43,6 +43,9 @@ from ._types import (
     LogRuleName as LogRuleName,
 )
 from ._types import (
+    LogRulePreset as LogRulePreset,
+)
+from ._types import (
     PiiRuleName as PiiRuleName,
 )
 from ._types import (
@@ -314,9 +317,10 @@ def scrub_secrets_report(
 # Named-rule log and exception-text scrubbing, byte-identical to the
 # bounded fixed point of the grammar definition it ships with (the
 # reference grammar lives in tests/reference.py and is differentially
-# enforced by tests/test_scrub_log_text_parity.py). rules=None runs the
-# eleven-rule LOG_RULES_DEFAULT in canonical order (caller order is
-# irrelevant): uri_userinfo, pg_detail_lines, auth_headers,
+# enforced by tests/test_scrub_log_text_parity.py). rules=None and
+# "default" BOTH run the eleven-rule LOG_RULES_DEFAULT in canonical order
+# (caller order is irrelevant): uri_userinfo, pg_detail_lines,
+# auth_headers,
 # cookie_headers, oauth_tokens, jwt_tokens, presigned_url_sigs, then the
 # ONE conninfo pass, whose uri_query_creds / uri_query_creds_extended /
 # libpq_conninfo_creds names select the anchor grammars and key sets
@@ -334,16 +338,18 @@ def scrub_secrets_report(
 # too, and selecting uri_userinfo alongside it changes nothing (widest mode
 # wins). The auth-header pass combines `auth_headers` with the opt-in
 # bare_bearer rule (a token-shaped bare Bearer <token> value: RFC 6750
-# b64token run, clean right boundary excluding `:`, and a strong or
-# hyphenated shape guard): when both are selected, both grammars scan the
+# b64token run, clean right boundary excluding `:`, assignment-anchor and
+# escaped-quote frame guards, and a strong or hyphenated shape guard): when
+# both are selected, both grammars scan the
 # input and overlapping value spans are unioned before splicing, keeping
 # `auth_headers`' wider span on shared matches while ensuring a framed header
 # value never hides a following bare-Bearer credential (without touching
-# log:auth_headers' pinned standalone contract). LOG_RULES_ALL
-# adds the opt-in pem_key_truncated, uri_userinfo_full, and bare_bearer
-# lanes. [] is the
+# log:auth_headers' pinned standalone contract). "all" and LOG_RULES_ALL
+# add the opt-in pem_key_truncated, uri_userinfo_full, and bare_bearer
+# lanes. A sequence selects exactly its names; [] is the
 # identity; duplicates dedupe. An unknown name raises ValueError naming
-# the accepted set. SECURITY POLICY: the
+# the accepted set; an unknown string preset raises ValueError naming the
+# two presets. SECURITY POLICY: the
 # repr-flattened DETAIL run is FAIL-CLOSED -- a delimiter miss (an
 # unterminated repr, or one with text after the quote) scrubs through
 # end of line, never left alone.
@@ -364,13 +370,14 @@ def scrub_secrets_report(
 # detach).
 def scrub_log_text(
     text: str,
-    rules: Sequence[LogRuleName] | None = None,
+    rules: LogRulePreset | Sequence[LogRuleName] | None = None,
 ) -> str: ...
 
 # The `scrub_log_text` rule presets, in published name order: the exact
-# membership `rules=None` (= LOG_RULES_DEFAULT) and the opt-in
-# `pem_key_truncated` / `uri_userinfo_full` / `bare_bearer` lanes
-# (= LOG_RULES_ALL) select.
+# membership `rules=None`/`rules="default"` (= LOG_RULES_DEFAULT) and
+# `rules="all"` (= LOG_RULES_ALL, which adds the opt-in
+# `pem_key_truncated` / `uri_userinfo_full` / `bare_bearer` lanes)
+# select.
 # Passing a preset tuple back as `rules=` selects the same set.
 LOG_RULES_DEFAULT: tuple[LogRuleName, ...]
 LOG_RULES_ALL: tuple[LogRuleName, ...]

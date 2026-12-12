@@ -242,6 +242,18 @@ class TestApiReferenceExamples:
         ):
             assert tors.scrub_log_text(text, ["bare_bearer"]) is text, text
 
+    def test_scrub_log_text_assignment_anchors_and_presets_examples(self) -> None:
+        # docs/api.md's assignment-anchor, escaped-frame, and string-preset
+        # examples, pinned byte-exact.
+        assert (
+            tors.scrub_log_text('Bearer access_token="my-real-oauth-secret-value"', "all")
+            == 'Bearer access_token="***"'
+        )
+        challenge = 'WWW-Authenticate: Bearer realm="admin", error="invalid_token"'
+        assert tors.scrub_log_text(challenge, ["bare_bearer"]) == challenge
+        assert tors.scrub_log_text(r"\"Bearer dG9rZW4=\"", ["bare_bearer"]) == r"\"Bearer ***\""
+        assert tors.scrub_log_text("Bearer status-secret", "all") == "Bearer ***"
+
     def test_scrub_log_text_convergence_corner_is_final_in_one_call(self) -> None:
         # docs/api.md's one-call fixed-point contract: the corner needs
         # several internal rounds, but the first returned value is already

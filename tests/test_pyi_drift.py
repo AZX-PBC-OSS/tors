@@ -244,6 +244,7 @@ def test_literal_aliases_cover_the_runtime_closed_sets() -> None:
     assert set(get_args(tors.SecretRuleName)) == set(tors.SECRET_RULES_ALL)
     assert set(get_args(tors.SecretRulePreset)) == {"default", "all"}
     assert set(get_args(tors.LogRuleName)) == set(tors.LOG_RULES_ALL)
+    assert set(get_args(tors.LogRulePreset)) == {"default", "all"}
     assert set(get_args(tors.PiiRuleName)) == set(tors.PII_RULES_ALL)
 
 

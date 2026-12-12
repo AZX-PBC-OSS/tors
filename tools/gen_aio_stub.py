@@ -167,6 +167,7 @@ def _translate(source: str, wrapped: frozenset[str]) -> tuple[str, int]:
             "SecretRuleName",
             "SecretRulePreset",
             "LogRuleName",
+            "LogRulePreset",
             "PiiRuleName",
             "RepairAction",
             "DedupResult",
