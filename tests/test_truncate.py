@@ -14,67 +14,18 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from tors import grapheme_count, truncate_suffix_to_bounds, truncate_to_bounds
-
-_GENERAL_ALPHABET = st.characters(
-    whitelist_categories=("L", "N", "Zs", "P", "Mn", "Mc", "Cf", "So"),
-    max_codepoint=0x2FFFF,
-)
-
-# Explicit multi-codepoint cluster atoms mixed with general Unicode text so
-# property draws routinely contain regional-indicator flag pairs, ZWJ emoji
-# sequences, combining accents, Thai SARA AM, GB9b Prepend pairs, and CRLF
-# alongside ordinary words and punctuation.
-_CLUSTER_ATOMS = st.sampled_from(
-    (
-        "e\u0301",
-        "a\u0301\u0327",
-        "0\u0e33",
-        "\u0600\u00a0",
-        "\U0001f1fa\U0001f1f8",
-        "\U0001f1ef\U0001f1f5",
-        "\U0001f469\u200d\U0001f52c",
-        "\U0001f468\u200d\U0001f469\u200d\U0001f467",
-        "\r\n",
-        " ",
-        ". ",
-    )
-)
-
-_CLUSTER_MIXED_TEXT = st.lists(
-    st.one_of(
-        _CLUSTER_ATOMS,
-        _CLUSTER_ATOMS,
-        st.text(alphabet=_GENERAL_ALPHABET, min_size=1, max_size=4),
-    ),
-    max_size=40,
-).map("".join)
-
-_UNICODE_TEXT = st.text(alphabet=_GENERAL_ALPHABET, max_size=300)
-
-_TEXT = st.one_of(_CLUSTER_MIXED_TEXT, _CLUSTER_MIXED_TEXT, _UNICODE_TEXT)
+from truncate_corpus import TEXT as _TEXT
+from truncate_corpus import Boundary, draw_biased_budget
+from truncate_corpus import is_cluster_boundary as _is_cluster_boundary
 
 
 @st.composite
 def _text_and_budget(draw: st.DrawFn) -> tuple[str, int]:
-    """Pair drawn text with a ``max_chars`` budget strongly biased to
-    ``[0, len(text)]`` so most draws actually truncate — frequently strictly
-    inside multi-codepoint clusters — while still covering zero, exact-length,
-    and over-budget identity draws."""
+    """Pair drawn text with a ``max_chars`` budget biased to ``[1, len(text) - 1]``
+    so most draws truncate, while still covering zero, exact-length, and
+    over-budget identity draws."""
     text = draw(_TEXT)
-    n = len(text)
-    if n >= 2 and draw(st.integers(min_value=0, max_value=3)) != 0:
-        max_chars = draw(st.integers(min_value=1, max_value=n - 1))
-    else:
-        max_chars = draw(st.integers(min_value=0, max_value=n + 20))
-    return text, max_chars
-
-
-def _is_cluster_boundary(text: str, cut: int) -> bool:
-    return (
-        cut == 0
-        or cut == len(text)
-        or grapheme_count(text[: cut + 1]) > grapheme_count(text[:cut])
-    )
+    return text, draw_biased_budget(draw, len(text))
 
 
 class TestNeverExceedsBudget:
@@ -247,7 +198,7 @@ class TestGraphemeSafety:
 
     @pytest.mark.parametrize("boundary", ["word", "sentence", "grapheme"])
     def test_every_result_is_a_concatenation_of_whole_leading_clusters(
-        self, boundary: str
+        self, boundary: Boundary
     ) -> None:
         """The module doc's invariant, stated as the result's shape: every
         answer is some whole-number prefix of the input's grapheme
@@ -289,9 +240,11 @@ class TestSuffixProperties:
         boundary=st.sampled_from(["word", "sentence", "grapheme"]),
     )
     @settings(max_examples=300)
-    def test_suffix_universal_invariants(self, pair: tuple[str, int], boundary: str) -> None:
+    def test_suffix_universal_invariants(
+        self, pair: tuple[str, int], boundary: Boundary
+    ) -> None:
         text, max_chars = pair
-        got = truncate_suffix_to_bounds(text, max_chars, boundary)  # type: ignore[arg-type]
+        got = truncate_suffix_to_bounds(text, max_chars, boundary)
         assert len(got) <= max_chars
         assert text.endswith(got)
         assert (got is text) == (len(text) <= max_chars)
@@ -390,7 +343,7 @@ class TestSuffixGraphemeSafety:
 
     @pytest.mark.parametrize("boundary", ["word", "sentence", "grapheme"])
     def test_every_result_is_a_concatenation_of_whole_trailing_clusters(
-        self, boundary: str
+        self, boundary: Boundary
     ) -> None:
         battery = [
             ("x\u0600\u00a0bbbb", ["x", "\u0600\u00a0", "b", "b", "b", "b"]),
@@ -402,7 +355,7 @@ class TestSuffixGraphemeSafety:
         for text, clusters in battery:
             whole_suffixes = {"".join(clusters[k:]) for k in range(len(clusters) + 1)}
             for max_chars in range(len(text) + 1):
-                got = truncate_suffix_to_bounds(text, max_chars, boundary)  # type: ignore[arg-type]
+                got = truncate_suffix_to_bounds(text, max_chars, boundary)
                 assert got in whole_suffixes, (boundary, max_chars, got)
 
 

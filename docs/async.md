@@ -44,7 +44,8 @@ near-dup docs pin — and the `repair_json`/`repair_json_loads`/
 `repair_json_diagnostics` trio: quadratic and linear native passes whose
 documented measurements reach seconds and minutes on large inputs, exactly
 the calls that starve a loop un-wrapped), the truncate family
-(`truncate_ellipsis`, `truncate_suffix_to_bounds`, `truncate_to_bounds`), the search/replace family
+(`truncate_ellipsis`, `truncate_suffix_to_bounds`, `truncate_to_bounds`,
+`truncate_to_bytes`), the search/replace family
 (`find_patterns`, `count_matches`, `replace_many`, `replace_many_masked`),
 the code-block family (`extract_code_blocks`, `strip_code_fences`), the
 control stripping, HTML extraction, and redaction scrubbers (`strip_controls`,

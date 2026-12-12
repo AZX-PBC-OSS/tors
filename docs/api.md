@@ -2755,7 +2755,7 @@ segmentation for spaceless scripts (Thai/Khmer/Burmese/Japanese); ICU4X is the
 heavyweight alternative if you need those. Complexity is linear on normal prose,
 inheriting upstream `unicode-segmentation`'s SB8 quadratic scan on pathological
 long `Close`/`Sp` runs after `.` / `ATerm` (matching the note on
-`truncate_to_bounds` and `truncate_suffix_to_bounds`).
+`truncate_to_bounds`, `truncate_to_bytes`, and `truncate_suffix_to_bounds`).
 
 ```python
 tors.sentence_bounds("One. Two. U.S. stocks fell.")
@@ -5307,6 +5307,70 @@ tors.truncate_to_bounds("cats are cute", 6, boundary="grapheme")
 ```
 
 **Async**: `await tors.aio.truncate_to_bounds(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
+
+## `tors.truncate_to_bytes`
+
+```python
+def truncate_to_bytes(
+    text: str,
+    max_bytes: int,
+    boundary: Literal["word", "sentence", "grapheme"] = "grapheme",
+    ellipsis: str = "",
+) -> str: ...
+```
+
+Truncates `text` to at most `max_bytes` UTF-8 bytes, the wire/storage budget
+shape (`utf8_byte_len`, not `len`), releasing the GIL across the native work.
+The budget is bytes rather than codepoints, so a text whose codepoint count
+fits can still be truncated: three CJK codepoints are nine bytes. The
+`boundary` modes cut on the same UAX #29 machinery as `truncate_to_bounds`,
+but every cut is measured in bytes, and `ellipsis` is appended verbatim after
+the kept prefix, so the prefix budget is `max_bytes - utf8_byte_len(ellipsis)`.
+
+- **`"grapheme"`** (default) is a positional, cluster-safe hard cut at the
+  largest extended grapheme-cluster boundary whose byte offset fits the prefix
+  budget, with **no** word/sentence awareness and **no** trailing-whitespace
+  trim.
+- **`"word"` and `"sentence"`** cut at the largest cluster-safe UAX #29
+  word/sentence boundary whose byte offset fits (falling back to the largest
+  grapheme-cluster boundary that fits), then trim trailing whitespace, whole
+  whitespace clusters only, so the trim never ends the prefix mid-cluster.
+
+Every mode keeps the result at or under `max_bytes` bytes and never splits a
+grapheme cluster in the kept prefix: combining accents, Thai SARA AM, ZWJ emoji
+sequences, and regional-indicator flag pairs stay whole or are dropped. Cluster
+safety covers the kept prefix in the original text; `ellipsis` is appended byte
+for byte without normalization or re-segmentation, so a bare combining mark or
+ZWJ can join the final kept cluster rather than standing alone. The caller owns
+the marker's shape. `"grapheme"` and pure-ASCII `"word"` stop
+once the byte budget is exceeded; `"sentence"` skips segmentation on
+terminator-free ASCII prefixes and otherwise delegates to
+`unicode-segmentation`'s forward UAX #29 sentence iterator (linear on normal
+prose, inheriting upstream SB8's quadratic scan on pathological long
+space/close runs after `.` / `ATerm`).
+
+`tors.truncate_to_bytes(s, n, boundary, ellipsis) is s` exactly when
+`utf8_byte_len(s) <= n` (the `Cow` identity convention: zero allocation, zero
+marshalling), so unlike the codepoint siblings a non-ASCII text is not the
+identity merely because its codepoint count fits. Once truncation is required,
+an `ellipsis` longer than `max_bytes` yields `""` (there is no result that can
+fit), and an `ellipsis` of exactly `max_bytes` is returned on its own.
+`max_bytes < 0` and an unrecognized `boundary` both raise `ValueError` before
+any work runs; a lone surrogate in `text` or `ellipsis` raises
+`UnicodeEncodeError`.
+
+```python
+tors.truncate_to_bytes("cats are cute", 12, boundary="word")
+# "cats are"
+tors.truncate_to_bytes("One. Two. Three.", 10, boundary="sentence")
+# "One. Two."
+tors.truncate_to_bytes("中文测试", 5)
+# "中"
+tors.truncate_to_bytes("abcdef", 5, ellipsis="…")
+# "ab…"
+```
+
+**Async**: `await tors.aio.truncate_to_bytes(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
 
 ## `tors.truncate_suffix_to_bounds`
 

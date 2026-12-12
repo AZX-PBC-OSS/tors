@@ -1440,6 +1440,29 @@ class TestFoldScaling:
             assert_bounded(fire, 0.1, samples=3, label=f"the {mib} MiB NFKC bomb")
 
 
+class TestTruncatePrefixScaling:
+    @pytest.mark.timing
+    def test_zero_prefix_budget_avoids_proportional_word_segmentation(self) -> None:
+        """A zero total budget and an exact-fit marker both leave no prefix
+        bytes, so they must return in O(1) without scanning the input."""
+        text = "é" * (4 * _MIB)
+        cases = ((0, 1, "", ""), (3, 4, "...", "..."))
+
+        def truncate(max_bytes: int, ellipsis: str) -> str:
+            return tors.truncate_to_bytes(text, max_bytes, "word", ellipsis)
+
+        for zero_max, scanned_max, ellipsis, expected in cases:
+            assert truncate(zero_max, ellipsis) == expected
+            assert truncate(scanned_max, ellipsis) == expected
+
+        for zero_max, _scanned_max, ellipsis, _expected in cases:
+            cpu_ms = min_thread_cpu_ms(truncate, zero_max, ellipsis, samples=5)
+            assert cpu_ms < 5.0, (
+                f"zero-prefix call ({zero_max=}, {ellipsis=!r}) cost "
+                f"{cpu_ms:.2f}ms CPU, exceeding the 5.0ms O(1) ceiling"
+            )
+
+
 # --- truncate_suffix_to_bounds: Regional Indicator linear scaling pin --------------
 #
 # `unicode-segmentation`'s `UWordBounds::next_back()` re-scans Regional

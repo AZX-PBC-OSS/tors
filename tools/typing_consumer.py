@@ -933,12 +933,37 @@ async def _consume_truncate_suffix_aio() -> str:
 
 assert asyncio.run(_consume_truncate_suffix_aio()) == "are cute"
 
+# Byte-budget truncation (sync and async): the budget is UTF-8 bytes and the
+# optional marker is a real str argument, so the consumer exercises both the
+# default grapheme mode and the two semantic modes with a marker.
+bytes_default: str = tors.truncate_to_bytes("cats are cute", 12)
+bytes_word: str = tors.truncate_to_bytes("cats are cute", 12, boundary="word")
+bytes_sentence: str = tors.truncate_to_bytes("One. Two. Three.", 10, boundary="sentence")
+bytes_grapheme: str = tors.truncate_to_bytes("中文测试", 5, boundary="grapheme")
+bytes_marker: str = tors.truncate_to_bytes("abcdef", 5, ellipsis="…")
+assert (bytes_default, bytes_word, bytes_sentence, bytes_grapheme, bytes_marker) == (
+    "cats are cut",
+    "cats are",
+    "One. Two.",
+    "中",
+    "ab…",
+)
+
+
+async def _consume_truncate_bytes_aio() -> str:
+    return await tors.aio.truncate_to_bytes("cats are cute", 12, boundary="word")
+
+
+assert asyncio.run(_consume_truncate_bytes_aio()) == "cats are"
+
 # Negative literal-rejection pins for closed-set `Literal` aliases. Each call
 # must fail with `reportArgumentType` so `reportUnnecessaryTypeIgnoreComment`
 # in `pyrightconfig.json` fails CI if any stub widens back to `str`.
 if TYPE_CHECKING:
     tors.fold_with_offsets("text", mode="invalid")  # pyright: ignore[reportArgumentType]
     _ = tors.aio.fold_with_offsets("text", mode="invalid")  # pyright: ignore[reportArgumentType]
+    tors.truncate_to_bytes("text", 4, boundary="invalid")  # pyright: ignore[reportArgumentType]
+    _ = tors.aio.truncate_to_bytes("text", 4, boundary="invalid")  # pyright: ignore[reportArgumentType]
     redactor.scrub_folded("text", mode="invalid")  # pyright: ignore[reportArgumentType]
     redactor.contains_folded("text", mode="invalid")  # pyright: ignore[reportArgumentType]
     redactor.find_spans_folded("text", mode="invalid")  # pyright: ignore[reportArgumentType]

@@ -1,9 +1,10 @@
 //! The truncation family (`truncate_ellipsis`, `truncate_to_bounds`,
-//! `truncate_to_grapheme_bounds`, `truncate_suffix_to_bounds`, and
-//! `truncate_suffix_to_grapheme_bounds`) never panics on an arbitrary string
-//! at an arbitrary budget, never exceeds the budget, never splits a grapheme
+//! `truncate_to_grapheme_bounds`, `truncate_suffix_to_bounds`,
+//! `truncate_suffix_to_grapheme_bounds`, `truncate_to_bytes`, and
+//! `truncate_to_grapheme_bytes`) never panics on an arbitrary string at an
+//! arbitrary budget, never exceeds the budget, never splits a grapheme
 //! cluster (exact cluster-count additivity against `unicode-segmentation`),
-//! and the identity path never lies (`Cow::Borrowed` iff `total <= max_chars`).
+//! and the identity path never lies (`Cow::Borrowed` iff the text fits).
 
 #![no_main]
 
@@ -13,7 +14,8 @@ use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use tors::truncate_impl::{
     Boundary, ELLIPSIS, truncate_ellipsis, truncate_suffix_to_bounds,
-    truncate_suffix_to_grapheme_bounds, truncate_to_bounds, truncate_to_grapheme_bounds,
+    truncate_suffix_to_grapheme_bounds, truncate_to_bounds, truncate_to_bytes,
+    truncate_to_grapheme_bounds, truncate_to_grapheme_bytes,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -96,6 +98,58 @@ fn check_suffix_invariants(
             prefix.graphemes(true).count() + got.graphemes(true).count(),
             total_graphemes,
             "suffix split a grapheme cluster at {max_chars} on {text:?}: {got:?}"
+        );
+    }
+}
+
+fn check_byte_prefix_invariants(
+    text: &str,
+    total_graphemes: usize,
+    cluster_byte_starts: &[usize],
+    max_bytes: usize,
+    ellipsis: &str,
+    res: Cow<'_, str>,
+) {
+    let got = res.as_ref();
+    assert!(
+        got.len() <= max_bytes,
+        "byte prefix exceeded budget {max_bytes} on {text:?}: {got:?}"
+    );
+    assert_eq!(
+        matches!(res, Cow::Borrowed(_)),
+        text.len() <= max_bytes,
+        "byte prefix identity contract broken at {max_bytes} on {text:?}: {res:?}"
+    );
+    if text.len() <= max_bytes {
+        return;
+    }
+    if ellipsis.len() > max_bytes {
+        assert!(
+            got.is_empty(),
+            "an over-budget marker left output at {max_bytes} on {text:?}: {got:?}"
+        );
+        return;
+    }
+    assert!(
+        got.ends_with(ellipsis),
+        "byte prefix output lacks the marker at {max_bytes} on {text:?}: {got:?} ({ellipsis:?})"
+    );
+    let kept = &got[..got.len() - ellipsis.len()];
+    assert!(
+        text.starts_with(kept),
+        "byte prefix output is not a prefix of {text:?}: {got:?}"
+    );
+    assert!(
+        cluster_byte_starts.binary_search(&kept.len()).is_ok(),
+        "byte prefix cut {} is not a grapheme-cluster boundary at {max_bytes} on {text:?}: {got:?}",
+        kept.len()
+    );
+    if !kept.is_empty() {
+        let tail = &text[kept.len()..];
+        assert_eq!(
+            kept.graphemes(true).count() + tail.graphemes(true).count(),
+            total_graphemes,
+            "byte prefix split a grapheme cluster at {max_bytes} on {text:?}: {got:?}"
         );
     }
 }
@@ -185,5 +239,31 @@ fuzz_target!(|input: Input| {
         &cluster_byte_starts,
         max_chars,
         suffix_grapheme,
+    );
+
+    // The byte-budget prefix truncations: the same cluster-safety and cap
+    // contract with the budget measured in UTF-8 bytes, plus the marker
+    // arithmetic (the prefix budget is the byte budget minus the marker).
+    let max_bytes = (input.budget as usize) % 40;
+    let marker = ["", "\u{2026}", "..", "\u{0301}"][((input.budget as usize) / 40) % 4];
+    for boundary in [Boundary::Word, Boundary::Sentence] {
+        let res = truncate_to_bytes(text, max_bytes, boundary, marker);
+        check_byte_prefix_invariants(
+            text,
+            total_graphemes,
+            &cluster_byte_starts,
+            max_bytes,
+            marker,
+            res,
+        );
+    }
+    let res = truncate_to_grapheme_bytes(text, max_bytes, marker);
+    check_byte_prefix_invariants(
+        text,
+        total_graphemes,
+        &cluster_byte_starts,
+        max_bytes,
+        marker,
+        res,
     );
 });

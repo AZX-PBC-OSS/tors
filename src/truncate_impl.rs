@@ -1,5 +1,5 @@
-//! Boundary-safe truncation, the pure-Rust core of `tors.truncate_to_bounds`
-//! and `tors.truncate_suffix_to_bounds`.
+//! Boundary-safe truncation, the pure-Rust core of `tors.truncate_to_bounds`,
+//! `tors.truncate_to_bytes`, and `tors.truncate_suffix_to_bounds`.
 //!
 //! Composes the crate's own segmentation tables (`segmentation_impl::word_bounds`/
 //! `sentence_bounds`, the UAX #29 machinery already shipped) rather than
@@ -99,27 +99,68 @@ fn last_grapheme_byte_within(text: &str, max_chars: usize) -> usize {
     byte_idx
 }
 
-/// Every grapheme-cluster boundary at or before `max_chars`, in both
-/// index units at once: parallel ascending arrays of each boundary's
-/// codepoint index and byte offset, from one forward pass that stops at
-/// the budget. Every position a `truncate_to_bounds` cut can land on (a
-/// cluster-safe segment end, the hard-cut fallback, and the byte offset
-/// the final slice needs) is a cluster boundary inside that range, so
-/// the walk never passes it: a small budget on a huge corpus walks only
-/// the prefix instead of the whole text. The caller has already
-/// established the text exceeds `max_chars` codepoints, so the walk
-/// always stops at the first cluster boundary past the budget; 0 always
-/// records.
-fn grapheme_boundary_offsets_within(text: &str, max_chars: usize) -> (Vec<usize>, Vec<usize>) {
-    let cap = max_chars
-        .saturating_add(1)
-        .min(text.len().saturating_add(1));
+/// Byte offset of the largest grapheme-cluster boundary at or before
+/// `max_bytes` bytes. Pure-ASCII text in the budget uses the GB3 shortcut
+/// (CRLF is the only cluster join in ASCII, checked by
+/// [`is_ascii_grapheme_boundary`]); the ASCII probe reads only the bytes up to
+/// and including the budget, so a small budget on a huge text never scans the
+/// tail. Non-ASCII text in the budget runs the `O(max_bytes)` prefix walk.
+fn last_grapheme_byte_within_bytes(text: &str, max_bytes: usize) -> usize {
+    let cut = max_bytes.min(text.len());
+    let ascii_prefix = &text.as_bytes()[..cut.saturating_add(1).min(text.len())];
+    if ascii_prefix.is_ascii() {
+        return if is_ascii_grapheme_boundary(text.as_bytes(), cut) {
+            cut
+        } else {
+            cut - 1
+        };
+    }
+    let mut byte_idx = 0usize;
+    for cluster in text.graphemes(true) {
+        let next = byte_idx + cluster.len();
+        if next > max_bytes {
+            break;
+        }
+        byte_idx = next;
+    }
+    byte_idx
+}
+
+/// Unit used to bound a prefix grapheme-boundary walk.
+#[derive(Clone, Copy)]
+enum BudgetUnit {
+    Chars,
+    Bytes,
+}
+
+/// Every grapheme-cluster boundary at or before `limit` (in codepoints or
+/// UTF-8 bytes, per `unit`), in both index units at once: parallel ascending
+/// arrays of each boundary's codepoint index and byte offset, from one forward
+/// pass that stops at the budget.
+///
+/// Every position a prefix cut can land on (a cluster-safe segment end, the
+/// hard-cut fallback, and the byte offset the final slice needs) is a cluster
+/// boundary inside that range, so the walk never passes it: a small budget on
+/// a huge corpus walks only the prefix instead of the whole text. The caller
+/// has already established the text exceeds `limit`, so the walk always stops
+/// at the first cluster boundary past the budget; 0 always records.
+#[inline]
+fn grapheme_boundary_offsets_within(
+    text: &str,
+    limit: usize,
+    unit: BudgetUnit,
+) -> (Vec<usize>, Vec<usize>) {
+    let cap = limit.saturating_add(1).min(text.len().saturating_add(1));
     let mut char_starts = Vec::with_capacity(cap);
     let mut byte_starts = Vec::with_capacity(cap);
     let mut char_idx = 0usize;
     let mut byte_idx = 0usize;
     for cluster in text.graphemes(true) {
-        if char_idx > max_chars {
+        let pos = match unit {
+            BudgetUnit::Chars => char_idx,
+            BudgetUnit::Bytes => byte_idx,
+        };
+        if pos > limit {
             break;
         }
         char_starts.push(char_idx);
@@ -501,7 +542,8 @@ pub fn truncate_to_bounds(text: &str, max_chars: usize, boundary: Boundary) -> C
     // The text exceeds the budget, so the boundary walk below stops at
     // the first cluster boundary past it and never touches the rest of
     // the text.
-    let (grapheme_starts, byte_starts) = grapheme_boundary_offsets_within(text, max_chars);
+    let (grapheme_starts, byte_starts) =
+        grapheme_boundary_offsets_within(text, max_chars, BudgetUnit::Chars);
     if grapheme_starts.len() <= 1 {
         return Cow::Owned(String::new());
     }
@@ -546,6 +588,127 @@ pub fn truncate_to_grapheme_bounds(text: &str, max_chars: usize) -> Cow<'_, str>
     }
     let byte_cut = last_grapheme_byte_within(text, max_chars);
     Cow::Owned(text[..byte_cut].to_string())
+}
+
+/// Which boundary a byte-budget prefix cut lands on: a positional
+/// grapheme-cluster cut, or one of the word/sentence boundaries.
+#[derive(Clone, Copy)]
+enum PrefixMode {
+    Grapheme,
+    Bounded(Boundary),
+}
+
+/// Truncate `text` to at most `max_bytes` UTF-8 bytes, cutting the prefix at
+/// the last word (or sentence) boundary at or before the byte budget left by
+/// the caller's marker, and never mid-grapheme-cluster.
+///
+/// `max_bytes` counts UTF-8 bytes, not codepoints: the wire/storage budget
+/// shape (`str::len()` on the Rust side, `utf8_byte_len` on the Python one),
+/// so the identity fast path is `text.len() <= max_bytes` and the result
+/// never exceeds `max_bytes` bytes. A non-ASCII text that fits its codepoint
+/// budget can still be truncated here: three CJK codepoints are nine bytes.
+///
+/// * If `text` already fits, it comes back unchanged (the crate's `Cow`
+///   identity convention), even when `ellipsis` is non-empty or itself
+///   longer than `max_bytes`.
+/// * Otherwise `ellipsis` is appended verbatim after the cut prefix, so the
+///   prefix budget is `max_bytes - ellipsis.len()`. An `ellipsis` longer
+///   than `max_bytes` leaves no result that can fit, so the answer is empty
+///   (the same total answer `truncate_ellipsis(s, 0)` gives). An `ellipsis`
+///   of exactly `max_bytes` is returned on its own (the prefix budget is
+///   zero).
+/// * The cut is the largest `word_bounds`/`sentence_bounds` segment end
+///   whose byte offset is `<=` the prefix budget and that is also a
+///   grapheme-cluster boundary (a segment end inside a cluster is never
+///   used); if none fits, the fallback is the largest grapheme-cluster
+///   boundary `<=` the prefix budget. The cut therefore never splits a
+///   combining mark, Thai SARA AM, ZWJ emoji sequence, or regional-indicator
+///   flag pair. Trailing whitespace is then trimmed at cluster granularity
+///   (`trim_end_grapheme_safe`, never `str::trim_end`), so a dangling
+///   separator space does not survive and the trim itself cannot end the
+///   prefix mid-cluster.
+/// * The cluster-safety guarantee covers the prefix in the original text.
+///   `ellipsis` is appended byte for byte without normalization or
+///   re-segmentation, so a bare combining mark or ZWJ can join the final kept
+///   cluster rather than standing alone; the caller owns the marker's shape.
+pub fn truncate_to_bytes<'a>(
+    text: &'a str,
+    max_bytes: usize,
+    boundary: Boundary,
+    ellipsis: &str,
+) -> Cow<'a, str> {
+    truncate_prefix_bytes(text, max_bytes, ellipsis, PrefixMode::Bounded(boundary))
+}
+
+/// The `boundary="grapheme"` spelling of [`truncate_to_bytes`]: a positional
+/// cluster-safe byte-budget cut with the same identity, marker-overflow, and
+/// never-exceeds-`max_bytes` contract, but **no** word/sentence awareness and
+/// **no** trailing-whitespace trim. The byte-budget twin of
+/// [`truncate_to_grapheme_bounds`].
+pub fn truncate_to_grapheme_bytes<'a>(
+    text: &'a str,
+    max_bytes: usize,
+    ellipsis: &str,
+) -> Cow<'a, str> {
+    truncate_prefix_bytes(text, max_bytes, ellipsis, PrefixMode::Grapheme)
+}
+
+/// The shared body of the byte-budget prefix truncations: identity, the
+/// marker-overflow edges, the mode's cut, the mode's trim, and the verbatim
+/// marker.
+fn truncate_prefix_bytes<'a>(
+    text: &'a str,
+    max_bytes: usize,
+    ellipsis: &str,
+    mode: PrefixMode,
+) -> Cow<'a, str> {
+    if text.len() <= max_bytes {
+        return Cow::Borrowed(text);
+    }
+    if ellipsis.len() > max_bytes {
+        return Cow::Owned(String::new());
+    }
+    let budget = max_bytes - ellipsis.len();
+    if budget == 0 {
+        return Cow::Owned(ellipsis.to_string());
+    }
+    let (cut, trim) = match mode {
+        PrefixMode::Grapheme => (last_grapheme_byte_within_bytes(text, budget), false),
+        PrefixMode::Bounded(boundary) => {
+            (byte_prefix_cut_at_boundary(text, budget, boundary), true)
+        }
+    };
+    let kept = if trim {
+        trim_end_grapheme_safe(&text[..cut])
+    } else {
+        &text[..cut]
+    };
+    let mut out = String::with_capacity(kept.len() + ellipsis.len());
+    out.push_str(kept);
+    out.push_str(ellipsis);
+    debug_assert!(out.len() <= max_bytes);
+    Cow::Owned(out)
+}
+
+/// The largest word/sentence segment end at or before `budget` bytes that is
+/// also a grapheme-cluster boundary, as a byte offset. When no such end fits,
+/// this falls back to the largest grapheme-cluster boundary within budget.
+///
+/// Reuses [`last_cluster_safe_segment_end`] unchanged by translating the byte
+/// budget into the codepoint index of the last cluster boundary that fits:
+/// both indices increase strictly along cluster boundaries, so the
+/// cluster-safe segment ends with a byte offset `<= budget` are exactly those
+/// with a codepoint index `<= last_cp`. The returned codepoint end maps back
+/// through the same parallel arrays, with no second codepoint-to-byte walk.
+fn byte_prefix_cut_at_boundary(text: &str, budget: usize, boundary: Boundary) -> usize {
+    let (char_starts, byte_starts) =
+        grapheme_boundary_offsets_within(text, budget, BudgetUnit::Bytes);
+    let last_cp = *char_starts.last().expect("0 always records");
+    let last_byte = *byte_starts.last().expect("0 always records");
+    match last_cluster_safe_segment_end(text, last_cp, boundary, &char_starts, last_byte) {
+        Some(cp_end) => byte_starts[char_starts.partition_point(|&cp| cp < cp_end)],
+        None => last_byte,
+    }
 }
 
 /// The trailing-whitespace trim of a cut point, cluster-safe: whole
@@ -1397,7 +1560,8 @@ mod tests {
             if text.chars().count() <= max_chars {
                 return text.to_string();
             }
-            let (grapheme_starts, byte_starts) = grapheme_boundary_offsets_within(text, max_chars);
+            let (grapheme_starts, byte_starts) =
+                grapheme_boundary_offsets_within(text, max_chars, BudgetUnit::Chars);
             let bounds = match boundary {
                 Boundary::Word => segmentation_impl::word_bounds(text),
                 Boundary::Sentence => segmentation_impl::sentence_bounds(text),
@@ -1740,6 +1904,171 @@ mod tests {
                         prefix.graphemes(true).count() + ggot.graphemes(true).count(),
                         total_graphemes,
                         "grapheme cluster additivity failed for {text:?} max_chars={max_chars}: {ggot:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn byte_truncate(text: &str, max_bytes: usize, boundary: Boundary, ellipsis: &str) -> String {
+        truncate_to_bytes(text, max_bytes, boundary, ellipsis).into_owned()
+    }
+
+    fn grapheme_byte_truncate(text: &str, max_bytes: usize, ellipsis: &str) -> String {
+        truncate_to_grapheme_bytes(text, max_bytes, ellipsis).into_owned()
+    }
+
+    #[test]
+    fn byte_budget_counts_bytes_not_codepoints() {
+        // Two CJK codepoints are six UTF-8 bytes: a five-byte budget is
+        // not the identity even though the text is only two codepoints.
+        let text = "\u{4E2D}\u{6587}";
+        assert_eq!(text.len(), 6);
+        assert!(matches!(
+            truncate_to_grapheme_bytes(text, 6, ""),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(grapheme_byte_truncate(text, 5, ""), "\u{4E2D}");
+        assert_eq!(grapheme_byte_truncate(text, 2, ""), "");
+    }
+
+    #[test]
+    fn byte_budget_marker_edges_are_total() {
+        let text = "abcdef";
+        // The marker fits exactly: it is the whole answer.
+        assert_eq!(byte_truncate(text, 3, Boundary::Word, "..."), "...");
+        // The marker alone is over budget: total, like truncate_ellipsis(s, 0).
+        assert_eq!(byte_truncate(text, 2, Boundary::Word, "..."), "");
+        assert_eq!(grapheme_byte_truncate(text, 1, "..."), "");
+        // Identity wins over an oversized marker: no truncation happens.
+        assert!(matches!(
+            truncate_to_bytes(text, 6, Boundary::Word, "...."),
+            Cow::Borrowed(_)
+        ));
+        // Otherwise the marker is appended verbatim after the byte budget.
+        assert_eq!(grapheme_byte_truncate(text, 4, "\u{2026}"), "a\u{2026}");
+        assert_eq!(grapheme_byte_truncate(text, 5, "\u{0301}"), "abc\u{0301}");
+    }
+
+    #[test]
+    fn byte_budget_word_and_sentence_trim_but_grapheme_does_not() {
+        assert_eq!(
+            byte_truncate("cats are cute", 9, Boundary::Word, ""),
+            "cats are"
+        );
+        assert_eq!(
+            byte_truncate("One. Two. Three.", 10, Boundary::Sentence, ""),
+            "One. Two."
+        );
+        // Grapheme mode is positional: trailing whitespace stays.
+        assert_eq!(grapheme_byte_truncate("abc   def", 5, ""), "abc  ");
+        // Word mode trims the dangling separator the cut landed after.
+        assert_eq!(byte_truncate("abc   def", 5, Boundary::Word, ""), "abc");
+    }
+
+    #[test]
+    fn byte_budget_never_splits_a_cluster_or_exceeds_it() {
+        // Thai SARA AM is one two-codepoint, four-byte cluster: a three-byte
+        // budget cannot hold it, so the answer is empty rather than "0".
+        assert_eq!(grapheme_byte_truncate("0\u{0E33}", 3, ""), "");
+        assert_eq!(grapheme_byte_truncate("0\u{0E33}", 4, ""), "0\u{0E33}");
+        // A combining accent extends "b" to three bytes: back off to "a".
+        assert_eq!(grapheme_byte_truncate("ab\u{0301}cd", 2, ""), "a");
+        // A flag pair is eight bytes: four cannot split it.
+        let flag = "\u{1F1FA}\u{1F1F8}";
+        assert_eq!(flag.len(), 8);
+        assert_eq!(grapheme_byte_truncate(flag, 4, ""), "");
+        assert_eq!(grapheme_byte_truncate(flag, 7, ""), "");
+        assert_eq!(grapheme_byte_truncate(flag, 8, ""), flag);
+        // CRLF is one cluster on the pure-ASCII path too.
+        assert_eq!(grapheme_byte_truncate("a\r\nb", 2, ""), "a");
+        assert_eq!(grapheme_byte_truncate("a\r\nb", 3, ""), "a\r\n");
+        // The ASCII shortcut reads the byte at the budget too: a combining
+        // mark starting there joins the preceding base, so the cut backs off.
+        assert_eq!(grapheme_byte_truncate("a\u{0301}b", 1, ""), "");
+        assert_eq!(grapheme_byte_truncate("a\u{0301}b", 3, ""), "a\u{0301}");
+        for text in [
+            "0\u{0E33}abc",
+            "a\u{0301}b c",
+            "\u{1F1FA}\u{1F1F8}x",
+            "a\r\nb",
+        ] {
+            for max_bytes in 0..=text.len() + 2 {
+                let got = grapheme_byte_truncate(text, max_bytes, "");
+                assert!(got.len() <= max_bytes, "{text:?}@{max_bytes}: {got:?}");
+                assert!(text.starts_with(&got), "{text:?}@{max_bytes}: {got:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn byte_truncate_matches_the_full_segmentation_oracle() {
+        // Naive full-text reference: whole-text word/sentence bounds
+        // intersected with whole-text grapheme boundaries, filtered by the
+        // byte budget. The implementation walks only the fitting prefix, so
+        // this is a genuine differential over the same contract.
+        fn oracle(text: &str, max_bytes: usize, ellipsis: &str, mode: PrefixMode) -> String {
+            if text.len() <= max_bytes {
+                return text.to_string();
+            }
+            if ellipsis.len() > max_bytes {
+                return String::new();
+            }
+            let budget = max_bytes - ellipsis.len();
+            let char_starts = grapheme_boundary_chars(text);
+            let byte_starts: Vec<usize> = text
+                .grapheme_indices(true)
+                .map(|(byte, _)| byte)
+                .chain(std::iter::once(text.len()))
+                .collect();
+            let fitting = byte_starts.partition_point(|&byte| byte <= budget);
+            let last_cp = char_starts[fitting - 1];
+            let (cut_byte, trim) = match mode {
+                PrefixMode::Grapheme => (byte_starts[fitting - 1], false),
+                PrefixMode::Bounded(boundary) => {
+                    let bounds = match boundary {
+                        Boundary::Word => segmentation_impl::word_bounds(text),
+                        Boundary::Sentence => segmentation_impl::sentence_bounds(text),
+                    };
+                    let ends = cluster_safe_ends(&bounds, &char_starts);
+                    let hi = ends.partition_point(|&end| end <= last_cp);
+                    let cut_cp = if hi > 0 { ends[hi - 1] } else { last_cp };
+                    let index = char_starts.partition_point(|&cp| cp < cut_cp);
+                    (byte_starts[index], true)
+                }
+            };
+            let kept = if trim {
+                trim_end_grapheme_safe(&text[..cut_byte])
+            } else {
+                &text[..cut_byte]
+            };
+            format!("{kept}{ellipsis}")
+        }
+
+        let mut cases = boundary_corpus();
+        cases.extend([
+            String::new(),
+            "a".repeat(40),
+            "a ".repeat(40),
+            "\u{4E2D}\u{6587}\u{6587}\u{672C}".to_string(),
+            "hi \u{1F469}\u{200D}\u{1F52C} there".to_string(),
+            "\u{0600}\u{00A0}bbbb".to_string(),
+        ]);
+        for text in &cases {
+            for max_bytes in 0..=text.len() + 3 {
+                for ellipsis in ["", "\u{2026}", "..", "...."] {
+                    for boundary in [Boundary::Word, Boundary::Sentence] {
+                        let mode = PrefixMode::Bounded(boundary);
+                        assert_eq!(
+                            byte_truncate(text, max_bytes, boundary, ellipsis),
+                            oracle(text, max_bytes, ellipsis, mode),
+                            "oracle mismatch for {text:?} max_bytes={max_bytes} ellipsis={ellipsis:?} boundary={boundary:?}"
+                        );
+                    }
+                    assert_eq!(
+                        grapheme_byte_truncate(text, max_bytes, ellipsis),
+                        oracle(text, max_bytes, ellipsis, PrefixMode::Grapheme),
+                        "grapheme oracle mismatch for {text:?} max_bytes={max_bytes} ellipsis={ellipsis:?}"
                     );
                 }
             }

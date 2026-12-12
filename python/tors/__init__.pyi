@@ -1461,6 +1461,46 @@ def truncate_to_bounds(
     boundary: Literal["word", "sentence", "grapheme"] = "word",
 ) -> str: ...
 
+# Truncate text to at most max_bytes UTF-8 bytes (the wire/storage budget
+# shape), appending ellipsis verbatim after the kept prefix. This is a byte
+# budget, not a codepoint one: three CJK codepoints are nine bytes, so a text
+# whose codepoint count fits can still be truncated here. The default
+# boundary, "grapheme", is a positional, cluster-safe hard cut at the largest
+# extended grapheme-cluster boundary whose byte offset fits the prefix budget
+# (max_bytes - utf8_byte_len(ellipsis)), with no word/sentence awareness and
+# no trailing-whitespace trim. "word" and "sentence" cut at the largest
+# cluster-safe UAX #29 word/sentence boundary that fits, then trim trailing
+# pure-whitespace grapheme clusters (whole clusters only, so the trim never
+# ends the prefix mid-cluster). Every mode keeps whole grapheme clusters in
+# the prefix: combining accents, Thai SARA AM, ZWJ emoji sequences, and
+# regional-indicator flag pairs are never split, and the result never exceeds
+# max_bytes bytes. That guarantee covers the kept prefix in the original text:
+# ellipsis is appended byte for byte without normalization or re-segmentation,
+# so a bare combining mark or ZWJ can join the final kept cluster rather than
+# standing alone. The caller owns the marker's shape.
+# "grapheme" and pure-ASCII "word" stop once the byte budget is exceeded;
+# "sentence" skips segmentation on terminator-free ASCII prefixes and
+# otherwise delegates to unicode-segmentation's forward UAX #29 sentence
+# iterator (linear on normal prose, inheriting upstream SB8's quadratic scan
+# on pathological long space/close runs after "." / ATerm).
+# tors.truncate_to_bytes(s, n, boundary, ellipsis) is s exactly when
+# utf8_byte_len(s) <= n, so the identity fast path does not trigger on
+# non-ASCII text whose UTF-8 encoding exceeds n even when its codepoint count
+# fits. Once truncation is required, an ellipsis longer than max_bytes yields
+# "" (no result can fit) and an ellipsis of exactly max_bytes is returned on
+# its own. max_bytes < 0 and an unrecognized boundary both raise ValueError; a
+# lone surrogate in text or ellipsis raises UnicodeEncodeError.
+#
+# GIL note: detached_transform's shape: the prefix segmentation and cut run
+# with the GIL released, then either the original object back (zero
+# marshalling) or the O(output) truncated string.
+def truncate_to_bytes(
+    text: str,
+    max_bytes: int,
+    boundary: Literal["word", "sentence", "grapheme"] = "grapheme",
+    ellipsis: str = "",
+) -> str: ...
+
 # Truncate text from the left to a suffix of at most max_chars codepoints,
 # cutting at the earliest word (default), sentence (boundary="sentence"), or
 # extended grapheme-cluster (boundary="grapheme") boundary at or after
