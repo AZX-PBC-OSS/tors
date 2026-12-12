@@ -81,6 +81,7 @@ async def pdf_extract(
     backend: Backend | str = ...,
     max_bytes: int | None = ...,
     layout: Literal["raw", "visual"] = ...,
+    max_pages: int | None = ...,
 ) -> tuple[list[str], str]: ...
 async def pdf_page_count(
     path: str | os.PathLike[str] | None = ...,
@@ -103,6 +104,7 @@ async def pdf_page_markdown(
     backend: Backend | str = ...,
     pages: int | list[int] | tuple[int, int] | None = ...,
     max_bytes: int | None = ...,
+    max_pages: int | None = ...,
 ) -> list[str]: ...
 async def pdf_page_text(
     path: str | os.PathLike[str] | None = ...,
@@ -112,6 +114,7 @@ async def pdf_page_text(
     pages: int | list[int] | tuple[int, int] | None = ...,
     max_bytes: int | None = ...,
     layout: Literal["raw", "visual"] = ...,
+    max_pages: int | None = ...,
 ) -> list[str]: ...
 async def pdf_security(
     path: str | os.PathLike[str] | None = ...,
@@ -134,6 +137,7 @@ async def pdf_classify(
     backend: Backend | str = ...,
     max_bytes: int | None = ...,
     treat_invisible_text_as_scanned: bool = ...,
+    pages: int | list[int] | tuple[int, int] | None = ...,
 ) -> PdfClassification: ...
 async def page_geometry(
     path: str | os.PathLike[str] | None = ...,

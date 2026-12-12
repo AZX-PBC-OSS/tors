@@ -217,6 +217,11 @@ promoted: tors.documents.PdfClassification = tors.documents.pdf_classify(
     data=pdf_page, treat_invisible_text_as_scanned=True
 )
 assert promoted.pages == classified_pages
+classified_pages_only: tors.documents.PdfClassification = tors.documents.pdf_classify(
+    data=pdf_page, pages=0
+)
+assert classified_pages_only.page_count == classification.page_count
+assert classified_pages_only.pages == classified_pages
 
 # Every `pages=` union arm and optional keyword, on the 1-page fixture:
 # (0, 1) is a half-open range selecting page 0, so every arm yields the
@@ -274,6 +279,21 @@ assert (
     == page_text_none_kwargs
     == page_texts
 )
+
+# The pre-extraction page ceiling on all three extractors: the 1-page fixture
+# fits a budget of 1, so the budgeted answers equal the unbudgeted ones.
+extracted_budgeted: tuple[list[str], str] = tors.documents.pdf_extract(
+    data=pdf_page, max_pages=1
+)
+assert extracted_budgeted == tors.documents.pdf_extract(data=pdf_page)
+page_markdown_budgeted: list[str] = tors.documents.pdf_page_markdown(
+    data=pdf_page, pages=0, max_pages=1
+)
+assert page_markdown_budgeted == page_strings
+page_text_budgeted: list[str] = tors.documents.pdf_page_text(
+    data=pdf_page, max_pages=1
+)
+assert page_text_budgeted == page_texts
 
 # The plain-text reading-order option: `"raw"` is the default and the legacy
 # answer, `"visual"` reads the page's detected text flows one at a time.
@@ -449,6 +469,24 @@ async def _consume_aio() -> None:
     aio_promoted_pages: list[tors.documents.PageClassification] = aio_promoted.pages
     assert aio_promoted_pages == classified_pages
 
+    # The `pages=` selection and the `max_pages=` ceiling ride the aio twins
+    # with the same types as their sync spellings.
+    aio_classified_pages_only: tors.documents.PdfClassification = (
+        await tors.documents.aio.pdf_classify(data=pdf_page, pages=0)
+    )
+    assert aio_classified_pages_only.pages == classified_pages
+    aio_extracted_budgeted: tuple[list[str], str] = await tors.documents.aio.pdf_extract(
+        data=pdf_page, max_pages=1
+    )
+    assert aio_extracted_budgeted == extracted_budgeted
+    aio_page_markdown_budgeted: list[str] = await tors.documents.aio.pdf_page_markdown(
+        data=pdf_page, pages=0, max_pages=1
+    )
+    assert aio_page_markdown_budgeted == page_strings
+    aio_page_text_budgeted: list[str] = await tors.documents.aio.pdf_page_text(
+        data=pdf_page, layout="visual", max_pages=1
+    )
+    assert aio_page_text_budgeted == extracted_visual[0]
 
 asyncio.run(_consume_aio())
 

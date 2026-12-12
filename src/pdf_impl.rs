@@ -495,23 +495,28 @@ pub struct PageClassification {
 
 /// One `pdf_classify` result: the page tree's text-vs-image preflight.
 pub struct Classification {
-    /// Pages in the document.
+    /// Pages in the document: the total physical count, independent of any
+    /// `pages=` selection, so it stays the whole-document measure while the
+    /// fields below describe the inspected pages.
     pub page_count: usize,
-    /// Every page's verdict, page order, derived from [`Self::pages`]
-    /// (`pages.iter().map(|page| page.kind).collect()`): the full answer,
-    /// because the OCR list alone cannot derive it (an `Empty` page is
-    /// neither text nor an image to recover).
+    /// Every inspected page's verdict, in page order, derived from
+    /// [`Self::pages`] (`pages.iter().map(|page| page.kind).collect()`): the
+    /// full answer for those pages, because the OCR list alone cannot derive
+    /// it (an `Empty` page is neither text nor an image to recover). Under a
+    /// `pages=` selection this is aligned to `pages`, not to `page_count`.
     pub page_kinds: Vec<PageKind>,
-    /// The 0-based indices of pages needing OCR (`Scanned`, `ImageText`, or
-    /// `Mixed`): empty for a born-digital document, every page for a scan,
-    /// the difference for a mixed document. Blank pages are not listed (they
-    /// are `Empty`, not `Scanned`: see [`PageKind::Empty`]). The routing
+    /// The 0-based physical indices of inspected pages needing OCR
+    /// (`Scanned`, `ImageText`, or `Mixed`): empty for a born-digital
+    /// document, every inspected page for a scan, the difference for a mixed
+    /// document. Blank pages are not listed (they are `Empty`, not `Scanned`:
+    /// see [`PageKind::Empty`]). The routing
     /// rules are the caller's: all pages listed = "we cannot do anything
     /// with this locally", an empty list = extract, a partial list =
     /// per-page or whole-doc OCR.
     pub pages_needing_ocr: Vec<usize>,
-    /// Per-page classification verdicts and supporting inspection signals,
-    /// in 0-based page order.
+    /// The inspected page classification verdicts and supporting inspection
+    /// signals, in 0-based page order: every physical page for a whole-document
+    /// call, or the normalized `pages=` selection for a subset.
     pub pages: Vec<PageClassification>,
 }
 
@@ -1599,25 +1604,62 @@ pub fn extract_with_options(
         move || {
             let doc = open(bytes, password.as_deref())?;
             let count = checked_page_count(&doc, MAX_PAGES)?;
-            let conversion = ConversionOptions::default();
-            let mut pages = Vec::with_capacity(count);
-            let mut markdown = String::new();
-            for page in 0..count {
-                // Interleave per page so `to_markdown` hits `pdf_oxide` 0.3.78's
-                // 8-entry `page_spans_cache` (and 64-entry `page_content_cache`)
-                // populated by the text pass instead of evicting and re-parsing
-                // >8-page PDFs.
-                pages.push(page_text_one(&doc, page, options.layout)?);
-                let page_md = doc.to_markdown(page, &conversion)?;
-                if page > 0 {
-                    markdown.push_str(PAGE_SEPARATOR);
-                }
-                markdown.push_str(&page_md);
-            }
-            Ok(PdfExtract { pages, markdown })
+            extract_document(&doc, count, options)
         },
         pdf_error_identity,
     )
+}
+
+/// [`extract_with_options`] with a caller-level page ceiling.
+///
+/// `max_pages` is compared against the document's page count after the page
+/// tree is counted and strictly before the first page is extracted, so an
+/// over-limit call reports the ceiling even when page 0 itself is damaged.
+/// `None` is [`extract_with_options`] exactly (the document's own 50,000-page
+/// cap remains the only limit).
+pub fn extract_with_options_and_max_pages(
+    bytes: Vec<u8>,
+    password: Option<&str>,
+    options: PdfTextOptions,
+    max_pages: Option<usize>,
+) -> Result<PdfExtract, PagesError> {
+    let password = password.map(str::to_string);
+    with_depth_headroom(
+        move || {
+            let doc = open(bytes, password.as_deref()).map_err(PagesError::Pdf)?;
+            let count = checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?;
+            enforce_extraction_count(count, max_pages)?;
+            extract_document(&doc, count, options).map_err(PagesError::Pdf)
+        },
+        PagesError::Pdf,
+    )
+}
+
+/// The interleaved per-page body both extraction entry points share: the
+/// caller has already opened and counted the document (and enforced its own
+/// ceiling), so this pass only walks `count` pages, text and markdown
+/// interleaved.
+fn extract_document(
+    doc: &PdfDocument,
+    count: usize,
+    options: PdfTextOptions,
+) -> Result<PdfExtract, PdfError> {
+    let conversion = ConversionOptions::default();
+    let mut pages = Vec::with_capacity(count);
+    let mut markdown = String::new();
+    for page in 0..count {
+        // Interleave per page so `to_markdown` hits `pdf_oxide` 0.3.78's
+        // 8-entry `page_spans_cache` (and 64-entry `page_content_cache`)
+        // populated by the text pass instead of evicting and re-parsing
+        // >8-page PDFs.
+        pages.push(page_text_one(doc, page, options.layout)?);
+        let page_md = doc.to_markdown(page, &conversion)?;
+        if page > 0 {
+            markdown.push_str(PAGE_SEPARATOR);
+        }
+        markdown.push_str(&page_md);
+    }
+    Ok(PdfExtract { pages, markdown })
 }
 
 /// The cheap page-count probe: parse the page tree, nothing else. For
@@ -2232,6 +2274,8 @@ pub fn classify(bytes: Vec<u8>, password: Option<&str>) -> Result<Classification
 /// `TextLayerBelowThreshold`) before `page_kinds` and `pages_needing_ocr` are
 /// derived, so the routing answer stays coherent.
 /// Every error path and every signal field is exactly [`classify`]'s.
+///
+/// Equivalent to [`classify_pages`] with the whole document selected.
 pub fn classify_with_options(
     bytes: Vec<u8>,
     password: Option<&str>,
@@ -2242,29 +2286,80 @@ pub fn classify_with_options(
         move || {
             let doc = open(bytes, password.as_deref())?;
             let page_count = checked_page_count(&doc, MAX_PAGES)?;
-            let mut pages = Vec::with_capacity(page_count);
-            for page in 0..page_count {
-                pages.push(classify_one_page(&doc, page, options)?);
-            }
-            // Every rollup comes from the final per-page verdicts, after the
-            // repair and the invisible-text policy have both had their say, so
-            // no derived answer can describe a page the loop no longer reports
-            // that way.
-            let page_kinds = pages.iter().map(|page| page.kind).collect();
-            let pages_needing_ocr = pages
-                .iter()
-                .filter(|page| page.kind.needs_ocr())
-                .map(|page| page.page_index)
-                .collect();
-            Ok(Classification {
-                page_count,
-                page_kinds,
-                pages_needing_ocr,
-                pages,
-            })
+            classify_selected(&doc, page_count, 0..page_count, options)
         },
         pdf_error_identity,
     )
+}
+
+/// [`classify_with_options`] over a `pages=` selection: classify only
+/// the selected physical pages, in normalized document order, and report the
+/// document's total page count alongside them. `None` is the whole document,
+/// exactly [`classify_with_options`].
+///
+/// Every rollup (`page_kinds`, `pages_needing_ocr`) and the payload's derived
+/// `has_text`/`image_only` scope to the selected pages, so a caller can ask
+/// "do the pages I care about need OCR?" without the unselected pages, including
+/// unselected damaged ones, changing the answer. `page_count` stays the total
+/// physical count: the inspected subset is what `pages` carries. Document-level
+/// failures inside [`open`] (malformed bytes, encryption, an invalid page tree)
+/// still fail closed for the whole call.
+///
+/// The refusal precedence is [`resolve_selection_with_count`]'s: the selection
+/// shape is validated before the page tree is counted, preserving the
+/// byte-pinned order the markdown and text surfaces use.
+pub fn classify_pages(
+    bytes: Vec<u8>,
+    pages: Option<&[usize]>,
+    password: Option<&str>,
+    options: ClassifyOptions,
+) -> Result<Classification, PagesError> {
+    let selected = pages.map(<[usize]>::to_vec);
+    let password = password.map(str::to_string);
+    with_depth_headroom(
+        move || {
+            let doc = open(bytes, password.as_deref()).map_err(PagesError::Pdf)?;
+            let (page_count, selected) = resolve_selection_with_count(&doc, selected.as_deref())?;
+            classify_selected(&doc, page_count, selected.iter().copied(), options)
+                .map_err(PagesError::Pdf)
+        },
+        PagesError::Pdf,
+    )
+}
+
+/// Classify the given physical pages (already resolved against the open
+/// document) and derive every rollup from the final verdicts. `page_count` is
+/// the document's total, so a subset's classification reports both the whole
+/// and the inspected slice.
+fn classify_selected(
+    doc: &PdfDocument,
+    page_count: usize,
+    selected: impl IntoIterator<Item = usize>,
+    options: ClassifyOptions,
+) -> Result<Classification, PdfError> {
+    let selected = selected.into_iter();
+    // The range and the slice iterator both report their exact length, so the
+    // whole-document path keeps its single up-front allocation and a subset
+    // allocates only for the pages it actually inspects.
+    let mut pages = Vec::with_capacity(selected.size_hint().0);
+    for page in selected {
+        pages.push(classify_one_page(doc, page, options)?);
+    }
+    // Every rollup comes from the final per-page verdicts, after the repair
+    // and the invisible-text policy have both had their say, so no derived
+    // answer can describe a page the loop no longer reports that way.
+    let page_kinds = pages.iter().map(|page| page.kind).collect();
+    let pages_needing_ocr = pages
+        .iter()
+        .filter(|page| page.kind.needs_ocr())
+        .map(|page| page.page_index)
+        .collect();
+    Ok(Classification {
+        page_count,
+        page_kinds,
+        pages_needing_ocr,
+        pages,
+    })
 }
 
 /// One page's verdict and evidence: the engine's own classification, the
@@ -5051,8 +5146,9 @@ pub fn link_uris(bytes: Vec<u8>, password: Option<&str>) -> Result<Vec<Vec<Strin
     )
 }
 
-/// Every `pages=`-taking probe's error (markdown_pages, page_markdown,
-/// page_text, and the per-page layout/tables/images/chars probes):
+/// Every `pages=`-taking probe's error (classify_pages, markdown_pages,
+/// page_markdown, page_text, and the per-page layout/tables/images/chars probes),
+/// plus the caller-level extraction ceiling:
 /// pdf_oxide's own parse/conversion failures, or the `pages=` selection validation (an
 /// out-of-range index, an empty selection). The binding layer maps both to
 /// the Python side's taxonomy (`Pages` is a `ValueError`, `Pdf` follows
@@ -5097,8 +5193,9 @@ pub const PAGE_SEPARATOR: &str = "\n---\n\n";
 /// ordered selection or sort + dedup it into document order. A strictly
 /// increasing selection borrows as [`Cow::Borrowed`] (no copy); anything
 /// else returns the sorted + deduped [`Cow::Owned`]. The range check is
-/// [`validate_selection_range`] (the two markdown passes fetch the page
-/// count after this shape half via [`selected_pages`], whereas the
+/// [`validate_selection_range`] ([`per_page_pass`], [`markdown_pages_pass`],
+/// and [`classify_pages`] fetch the page count after this shape half via
+/// [`resolve_selection_with_count`], whereas the
 /// layout/tables/images/text-chars probes check the page count first via
 /// [`counted_selection`]). The error strings are byte-pinned (the
 /// binding layer's Python tests assert them verbatim), which is why the
@@ -5136,22 +5233,60 @@ fn validate_selection_range(selected: &[usize], count: usize) -> Result<(), Page
     Ok(())
 }
 
-/// A `pages=` selection resolved against the open document: normalized into
-/// document order ([`normalize_selection`], borrowing already-sorted
-/// selections) and range-checked against the counted page tree
-/// ([`validate_selection_range`]). Shared by both markdown surfaces and
-/// [`page_text`] so their selection contract cannot drift; the shape half
-/// runs before the count, preserving the byte-pinned refusal precedence
-/// ([`counted_selection`] is the four geometry probes' reverse order). The
-/// borrow comes from `pages` alone, never from `doc`.
+/// A `pages=` selection resolved against the open document, paired with the
+/// document's total physical page count: normalized into document order
+/// ([`normalize_selection`], borrowing already-sorted selections) and
+/// range-checked against the counted page tree ([`validate_selection_range`]).
+/// `None` is every page in document order. Shared by both markdown surfaces,
+/// [`page_text`], and [`classify_pages`] so their selection contract cannot
+/// drift; the shape half runs before the count, preserving the byte-pinned
+/// refusal precedence ([`counted_selection`] is the four geometry probes'
+/// reverse order). The borrow comes from `pages` alone, never from `doc`.
+fn resolve_selection_with_count<'a>(
+    doc: &PdfDocument,
+    pages: Option<&'a [usize]>,
+) -> Result<(usize, Cow<'a, [usize]>), PagesError> {
+    let Some(pages) = pages else {
+        let count = checked_page_count(doc, MAX_PAGES).map_err(PagesError::Pdf)?;
+        return Ok((count, Cow::Owned((0..count).collect())));
+    };
+    let selected = normalize_selection(pages)?;
+    let count = checked_page_count(doc, MAX_PAGES).map_err(PagesError::Pdf)?;
+    validate_selection_range(&selected, count)?;
+    Ok((count, selected))
+}
+
+/// The selection-only half of [`resolve_selection_with_count`]: the
+/// shape-first precedence the markdown join shares with the per-page surfaces,
+/// for a caller that only needs the normalized selection.
 fn selected_pages<'a>(
     doc: &PdfDocument,
     pages: &'a [usize],
 ) -> Result<Cow<'a, [usize]>, PagesError> {
-    let selected = normalize_selection(pages)?;
-    let count = checked_page_count(doc, MAX_PAGES).map_err(PagesError::Pdf)?;
-    validate_selection_range(&selected, count)?;
-    Ok(selected)
+    Ok(resolve_selection_with_count(doc, Some(pages))?.1)
+}
+
+/// The caller-level page ceiling for the extraction surfaces: compared
+/// against the effective page count (the document's page count in
+/// [`extract_with_options_and_max_pages`], or the normalized selection's
+/// length in [`per_page_pass`]) before any page content is extracted, so an
+/// over-limit call never pays for page 0 and never reports a per-page failure
+/// instead. `None` leaves the document's own 50,000-page cap ([`MAX_PAGES`])
+/// as the only limit. The message is byte-pinned by the Python suite (plain
+/// `ValueError`, no engine prefix).
+fn enforce_extraction_count(
+    effective_count: usize,
+    max_pages: Option<usize>,
+) -> Result<(), PagesError> {
+    let Some(limit) = max_pages else {
+        return Ok(());
+    };
+    if effective_count > limit {
+        return Err(PagesError::Pages(format!(
+            "PDF extraction count {effective_count} exceeds the max_pages ceiling of {limit}"
+        )));
+    }
+    Ok(())
 }
 
 /// The count-first selection resolution the four geometry probes share
@@ -5192,24 +5327,23 @@ fn page_markdown_at(
 
 /// The selection-and-convert engine both per-page surfaces share
 /// ([`page_markdown`] and [`page_text`]): resolve the caller's `pages=`
-/// against the open document ([`selected_pages`]: normalized into document
-/// order, range-checked against the counted page tree) and convert every
-/// selected page with `convert`, one open and one parse serving them all.
-/// `None` is the whole document, parallel to the page count (`[]` for a
+/// against the open document ([`resolve_selection_with_count`]: normalized
+/// into document order, range-checked against the counted page tree), enforce
+/// the caller-level `max_pages` ceiling against that selection, and convert
+/// every selected page with `convert`, one open and one parse serving them
+/// all. `None` is the whole document, parallel to the page count (`[]` for a
 /// zero-page document); the index list is bounded by [`MAX_PAGES`] (400 KiB
 /// of usize at the cap), a fraction of the per-page output it feeds.
 fn per_page_pass<T>(
     doc: &PdfDocument,
     pages: Option<&[usize]>,
+    max_pages: Option<usize>,
     convert: impl Fn(&PdfDocument, usize) -> Result<T, PagesError>,
 ) -> Result<Vec<T>, PagesError> {
-    let selected = match pages {
-        Some(pages) => selected_pages(doc, pages)?,
-        None => {
-            let count = checked_page_count(doc, MAX_PAGES).map_err(PagesError::Pdf)?;
-            Cow::Owned((0..count).collect::<Vec<usize>>())
-        }
-    };
+    let (_, selected) = resolve_selection_with_count(doc, pages)?;
+    // The ceiling is checked before the first page is allocated or converted,
+    // so an over-limit call never pays for content it will refuse.
+    enforce_extraction_count(selected.len(), max_pages)?;
     let mut out = Vec::with_capacity(selected.len());
     for &page in selected.iter() {
         out.push(convert(doc, page)?);
@@ -5296,26 +5430,42 @@ pub fn page_markdown(
     pages: Option<&[usize]>,
     password: Option<&str>,
 ) -> Result<Vec<String>, PagesError> {
+    page_markdown_with_max_pages(bytes, pages, password, None)
+}
+
+/// [`page_markdown`] with a caller-level page ceiling.
+///
+/// The ceiling is compared against the normalized selection's length after
+/// the selection resolves and strictly before the first selected page is
+/// converted, so an over-limit call reports the ceiling even when the first
+/// selected page is damaged. `None` is [`page_markdown`] exactly.
+pub fn page_markdown_with_max_pages(
+    bytes: Vec<u8>,
+    pages: Option<&[usize]>,
+    password: Option<&str>,
+    max_pages: Option<usize>,
+) -> Result<Vec<String>, PagesError> {
     let selected = pages.map(<[usize]>::to_vec);
     let password = password.map(str::to_string);
     with_depth_headroom(
-        move || page_markdown_pass(bytes, selected.as_deref(), password.as_deref()),
+        move || page_markdown_pass(bytes, selected.as_deref(), password.as_deref(), max_pages),
         PagesError::Pdf,
     )
 }
 
-/// The pass [`page_markdown`] runs under [`with_depth_headroom`], its own fn
-/// for [`markdown_pages_pass`]'s reason: the public signature stays
-/// `Option<&[usize]>` / `Option<&str>` while the closure carries owned
-/// selections.
+/// The pass [`page_markdown_with_max_pages`] runs under
+/// [`with_depth_headroom`], its own fn for [`markdown_pages_pass`]'s reason:
+/// the public signature stays `Option<&[usize]>` / `Option<&str>` while the
+/// closure carries owned selections.
 fn page_markdown_pass(
     bytes: Vec<u8>,
     pages: Option<&[usize]>,
     password: Option<&str>,
+    max_pages: Option<usize>,
 ) -> Result<Vec<String>, PagesError> {
     let doc = open(bytes, password).map_err(PagesError::Pdf)?;
     let options = ConversionOptions::default();
-    per_page_pass(&doc, pages, |doc, page| {
+    per_page_pass(&doc, pages, max_pages, |doc, page| {
         page_markdown_at(doc, page, &options)
     })
 }
@@ -5361,6 +5511,22 @@ pub fn page_text_with_options(
     password: Option<&str>,
     options: PdfTextOptions,
 ) -> Result<Vec<String>, PagesError> {
+    page_text_with_options_and_max_pages(bytes, pages, password, options, None)
+}
+
+/// [`page_text_with_options`] with a caller-level page ceiling.
+///
+/// The ceiling is compared against the normalized selection's length after
+/// the selection resolves and strictly before the first selected page is
+/// converted, so an over-limit call reports the ceiling even when the first
+/// selected page is damaged. `None` is [`page_text_with_options`] exactly.
+pub fn page_text_with_options_and_max_pages(
+    bytes: Vec<u8>,
+    pages: Option<&[usize]>,
+    password: Option<&str>,
+    options: PdfTextOptions,
+    max_pages: Option<usize>,
+) -> Result<Vec<String>, PagesError> {
     let selected = pages.map(<[usize]>::to_vec);
     let password = password.map(str::to_string);
     with_depth_headroom(
@@ -5370,24 +5536,26 @@ pub fn page_text_with_options(
                 selected.as_deref(),
                 password.as_deref(),
                 options.layout,
+                max_pages,
             )
         },
         PagesError::Pdf,
     )
 }
 
-/// The pass [`page_text_with_options`] runs under [`with_depth_headroom`], its
-/// own fn for [`page_markdown_pass`]'s reason: the public signature stays
-/// `Option<&[usize]>` / `Option<&str>` while the closure carries owned
-/// selections.
+/// The pass [`page_text_with_options_and_max_pages`] runs under
+/// [`with_depth_headroom`], its own fn for [`page_markdown_pass`]'s reason:
+/// the public signature stays `Option<&[usize]>` / `Option<&str>` while the
+/// closure carries owned selections.
 fn page_text_pass(
     bytes: Vec<u8>,
     pages: Option<&[usize]>,
     password: Option<&str>,
     layout: PdfTextLayout,
+    max_pages: Option<usize>,
 ) -> Result<Vec<String>, PagesError> {
     let doc = open(bytes, password).map_err(PagesError::Pdf)?;
-    per_page_pass(&doc, pages, |doc, page| {
+    per_page_pass(&doc, pages, max_pages, |doc, page| {
         page_text_one(doc, page, layout).map_err(PagesError::Pdf)
     })
 }
@@ -5732,6 +5900,214 @@ mod tests {
             assert!(matches!(per_page, PagesError::Pages(_)), "{per_page:?}");
             assert_eq!(per_page.to_string(), joined.to_string());
         }
+    }
+
+    /// A two-page text document whose second page is a null object: opening
+    /// and counting the document succeed, while classifying that page fails
+    /// closed.
+    fn damaged_second_page_pdf() -> Vec<u8> {
+        let s0 = stream_object(b"", &content_stream("Page zero text"));
+        let s1 = stream_object(b"", &content_stream("Page one text"));
+        objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> \
+              /MediaBox [0 0 612 792] /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &s0,
+            b"null",
+            &s1,
+        ])
+    }
+
+    /// A two-page document whose page entries are null objects: opening and
+    /// counting the document succeed (page count 2), reading page 0 fails with
+    /// a PDF error, and an over-limit call must refuse before reaching page 0.
+    fn damaged_first_page_pdf() -> Vec<u8> {
+        objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            b"null",
+            b"null",
+        ])
+    }
+
+    /// `classify_pages` reports the document's total page count while every
+    /// verdict, kind rollup, and OCR index describes only the normalized
+    /// selection. The indices stay physical (gaps included), so a subset maps
+    /// back to the full document.
+    #[test]
+    fn classify_pages_scopes_verdicts_to_the_selection_and_keeps_the_total_count() {
+        let bytes = pages_pdf(&[
+            SamplePage::Text("born digital text page"),
+            SamplePage::Scanned,
+            SamplePage::Blank,
+        ]);
+        let options = ClassifyOptions::new(InvisibleTextPolicy::UseExisting);
+
+        let whole = classify_pages(bytes.clone(), None, None, options).unwrap();
+        assert_eq!(whole.page_count, 3);
+        assert_eq!(
+            whole.page_kinds,
+            vec![PageKind::TextLayer, PageKind::Scanned, PageKind::Empty]
+        );
+        assert_eq!(whole.pages_needing_ocr, vec![1]);
+
+        // A selection of text + blank pages skips the scan: the scan's index
+        // is absent from every rollup, and the blank stays Empty (not OCR).
+        let quiet = classify_pages(bytes.clone(), Some(&[2, 0, 2]), None, options).unwrap();
+        assert_eq!(quiet.page_count, 3);
+        assert_eq!(quiet.page_kinds, vec![PageKind::TextLayer, PageKind::Empty]);
+        assert_eq!(quiet.pages_needing_ocr, Vec::<usize>::new());
+        assert_eq!(
+            quiet
+                .pages
+                .iter()
+                .map(|page| page.page_index)
+                .collect::<Vec<_>>(),
+            vec![0, 2]
+        );
+
+        // A selection of the scan alone reports its physical index, not an
+        // offset into the subset.
+        let scan = classify_pages(bytes, Some(&[1]), None, options).unwrap();
+        assert_eq!(scan.page_count, 3);
+        assert_eq!(scan.page_kinds, vec![PageKind::Scanned]);
+        assert_eq!(scan.pages_needing_ocr, vec![1]);
+    }
+
+    /// An unselected damaged page never reaches `classify_one_page`: the
+    /// selection succeeds cleanly, while the whole-document call still fails
+    /// closed naming that page.
+    #[test]
+    fn classify_pages_never_inspects_an_unselected_damaged_page() {
+        let bytes = damaged_second_page_pdf();
+        let options = ClassifyOptions::new(InvisibleTextPolicy::UseExisting);
+
+        let selected = classify_pages(bytes.clone(), Some(&[0]), None, options).unwrap();
+        assert_eq!(selected.page_count, 2);
+        assert_eq!(selected.page_kinds, vec![PageKind::TextLayer]);
+        assert_eq!(selected.pages[0].page_index, 0);
+
+        let whole = classify(bytes, None)
+            .err()
+            .expect("the whole-document call must reach the damaged page");
+        assert!(
+            whole.to_string().contains("page 1"),
+            "the unselected-damage case must not hide the whole-document failure: {whole}"
+        );
+    }
+
+    /// The caller ceiling is enforced before any page content is read: an
+    /// over-limit call reports the ceiling even when page 0 is damage the
+    /// content pass would trip over.
+    #[test]
+    fn max_pages_refuses_before_the_first_page_is_read() {
+        let bytes = damaged_first_page_pdf();
+
+        // Structural control: the PDF opens cleanly and its page tree counts
+        // cleanly to 2, so the extraction failure below comes from reading
+        // page 0 rather than a broken header, xref table, or catalog.
+        assert_eq!(page_count(bytes.clone(), None).unwrap(), 2);
+
+        // Selecting page 0 alone fits max_pages=1 and fails in the engine,
+        // confirming page 0 itself is unrecoverable when reached.
+        let page0_damage = page_text_with_options_and_max_pages(
+            bytes.clone(),
+            Some(&[0]),
+            None,
+            PdfTextOptions::default(),
+            Some(1),
+        )
+        .expect_err("reading damaged page 0 within budget must fail in the engine");
+        assert!(
+            matches!(page0_damage, PagesError::Pdf(_)),
+            "{page0_damage:?}"
+        );
+
+        let refusal = extract_with_options_and_max_pages(
+            bytes.clone(),
+            None,
+            PdfTextOptions::default(),
+            Some(1),
+        )
+        .err()
+        .expect("a budget below the two-page document must refuse");
+        assert_eq!(
+            refusal.to_string(),
+            "PDF extraction count 2 exceeds the max_pages ceiling of 1"
+        );
+        assert!(
+            matches!(&refusal, PagesError::Pages(msg) if msg.contains("max_pages")),
+            "{refusal:?}"
+        );
+
+        // Without the ceiling the whole-document call reaches damaged page 0
+        // and fails with a PDF error: the ceiling really did pre-empt reading it.
+        let damage =
+            extract_with_options_and_max_pages(bytes, None, PdfTextOptions::default(), None)
+                .err()
+                .expect("without a ceiling the whole-document walk reaches damaged page 0");
+        assert!(matches!(damage, PagesError::Pdf(_)), "{damage:?}");
+    }
+
+    /// The ceiling counts the normalized selection, not the document: repeats
+    /// and caller order collapse first, so `[0, 0, 1]` is two pages against a
+    /// budget of two, and a single-page selection fits a budget of one inside
+    /// a larger document.
+    #[test]
+    fn max_pages_counts_the_normalized_selection() {
+        let bytes = two_page_pdf("Alpha", "Beta");
+        assert_eq!(
+            page_markdown_with_max_pages(bytes.clone(), Some(&[0, 0, 1]), None, Some(2))
+                .unwrap()
+                .len(),
+            2
+        );
+        let refusal = page_markdown_with_max_pages(bytes.clone(), Some(&[0, 0, 1]), None, Some(1))
+            .unwrap_err();
+        assert_eq!(
+            refusal.to_string(),
+            "PDF extraction count 2 exceeds the max_pages ceiling of 1"
+        );
+        assert_eq!(
+            page_text_with_options_and_max_pages(
+                bytes.clone(),
+                Some(&[1]),
+                None,
+                PdfTextOptions::default(),
+                Some(1),
+            )
+            .unwrap(),
+            vec!["Beta"]
+        );
+        // A zero-page document is inside every positive budget.
+        let zero = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [] /Count 0 >>",
+        ]);
+        assert!(
+            page_markdown_with_max_pages(zero.clone(), None, None, Some(1))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            page_text_with_options_and_max_pages(
+                zero.clone(),
+                None,
+                None,
+                PdfTextOptions::default(),
+                Some(1),
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            extract_with_options_and_max_pages(zero, None, PdfTextOptions::default(), Some(1))
+                .unwrap()
+                .pages
+                .is_empty()
+        );
     }
 
     /// The plain-text surface's differential oracle: whatever the selection

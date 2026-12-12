@@ -92,38 +92,39 @@ pyo3::create_exception!(
 );
 
 /// `tors.documents.pdf_classify(path, data=None, password=None,
-/// backend="auto", max_bytes=None, treat_invisible_text_as_scanned=False)
-/// -> PdfClassification`: or `pdf_classify(data=...)`: the text-vs-image
+/// backend="auto", max_bytes=None, treat_invisible_text_as_scanned=False,
+/// pages=None) -> PdfClassification`: or `pdf_classify(data=...)`: the text-vs-image
 /// preflight over a PDF:
 /// no content conversion, no OCR, no page rasterization (note that
 /// `pdf_oxide`'s `gather_page_signals` decodes embedded images to measure
 /// image coverage and codec signals). The answer to "does this PDF have a
 /// text layer, or does it need OCR", with per-page inspection signals:
 ///
-/// - `.page_count`: the page tree.
-/// - `.page_kinds`: every page's verdict, page order: `"text"` (native
+/// - `.page_count`: the document's total physical page count, independent of
+///   any `pages=` selection.
+/// - `.page_kinds`: every inspected page's verdict, page order: `"text"` (native
 ///   text layer), `"scanned"` (image-dominated: OCR the page),
 ///   `"image_text"` (hybrid: native text plus image regions), `"mixed"`,
 ///   or `"empty"` (blank/near-empty: neither extract nor OCR, not an error,
 ///   and distinct from a scan).
-/// - `.pages_needing_ocr`: the 0-based indices of pages needing OCR
-///   (`"scanned"`, `"image_text"`, and `"mixed"` pages; `"empty"` blank
+/// - `.pages_needing_ocr`: the 0-based physical indices of inspected pages
+///   needing OCR (`"scanned"`, `"image_text"`, and `"mixed"` pages; `"empty"` blank
 ///   pages are deliberately not listed: a blank page is not an image to
 ///   recover).
-/// - `.has_text`: at least one page carries a text layer (`"text"`,
+/// - `.has_text`: at least one inspected page carries a text layer (`"text"`,
 ///   `"image_text"`, or `"mixed"`); under the default policy extraction will
 ///   yield something, whereas with `treat_invisible_text_as_scanned=True` a
 ///   page whose only text is an invisible OCR sidecar over a scan is
 ///   reclassified as `"scanned"` so `has_text` can be `False` even though
 ///   extraction would still return that sidecar text.
-/// - `.image_only`: every page is `"scanned"` and there is at least one
-///   page; under the default policy nothing local can read this document and
+/// - `.image_only`: every inspected page is `"scanned"` and there is at least
+///   one inspected page; under the default policy nothing local can read this document and
 ///   it should be routed to an OCR stage, whereas with
 ///   `treat_invisible_text_as_scanned=True` an all-sidecar document
 ///   reclassified as `"scanned"` also yields `image_only=True` even though
 ///   extraction still returns that sidecar text.
-/// - `.pages`: per-page [`PageClassification`] entries in 0-based page
-///   order (materialized lazily as a fresh list on each access), exposing
+/// - `.pages`: inspected [`PageClassification`] entries in 0-based physical
+///   page order (materialized lazily as a fresh list on each access), exposing
 ///   `page_index`, `kind`, `reason`, `text_char_count` (Unicode scalar count
 ///   of non-artifact native text), `text_area_ratio`, `image_area_ratio`,
 ///   `invisible_text_ratio` (the `3 Tr` OCR-sidecar signal), `garbled_ratio`,
@@ -206,6 +207,14 @@ pyo3::create_exception!(
 /// unboundedly); an input over an explicit `max_bytes` is the ceiling
 /// `ValueError`, both sizes named, refused before the read or copy.
 ///
+/// `pages=` (an `int`, a list, or a half-open `(start, stop)` tuple, the
+/// `pdf_page_markdown` vocabulary) classifies only the selected 0-based
+/// pages: the selection is normalized into document order and unselected
+/// pages, damaged ones included, are never inspected. `page_count` stays the
+/// document's total physical page count while `pages`, `page_kinds`,
+/// `pages_needing_ocr`, `has_text`, and `image_only` describe only the
+/// selected pages.
+///
 /// GIL model: the source marshalling under the GIL (`parse_source`: the
 /// path type-checked and Unicode-validated, a `data=` call borrowing
 /// the immutable buffer: the one bytes copy runs inside the detach,
@@ -221,7 +230,12 @@ pyo3::create_exception!(
     backend = None,
     max_bytes = None,
     treat_invisible_text_as_scanned = None,
+    pages = None,
 ))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pyo3 pyfunction requires flat Rust parameters matching the Python API"
+)]
 pub fn pdf_classify(
     py: Python<'_>,
     path: Option<&Bound<'_, PyAny>>,
@@ -232,6 +246,7 @@ pub fn pdf_classify(
     #[pyo3(from_py_with = preserve_explicit_none)] treat_invisible_text_as_scanned: Option<
         &Bound<'_, PyAny>,
     >,
+    pages: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PdfClassification> {
     let source = parse_source(path, data, "pdf_classify")?;
     let password = parse_password(password)?;
@@ -249,15 +264,16 @@ pub fn pdf_classify(
         } else {
             tors::pdf_impl::InvisibleTextPolicy::UseExisting
         };
+    let pages = parse_pages(pages)?;
     let classification = py
         .detach(move || {
             let bytes = source.into_bytes(max_bytes)?;
-            tors::pdf_impl::classify_with_options(
+            Ok(tors::pdf_impl::classify_pages(
                 bytes,
+                pages.as_deref(),
                 password.as_deref(),
                 tors::pdf_impl::ClassifyOptions::new(invisible_text_policy),
-            )
-            .map_err(PdfLaneError::Pdf)
+            )?)
         })
         .map_err(pdf_lane_error)?;
     Ok(PdfClassification {
@@ -536,57 +552,61 @@ pub struct PdfClassification {
 
 #[pymethods]
 impl PdfClassification {
-    /// Pages in the document.
+    /// The document's total physical page count, independent of `pages=`.
     #[getter]
     fn page_count(&self) -> usize {
         self.page_count
     }
 
-    /// Every page's verdict, page order: `"text"`, `"scanned"`,
+    /// Every inspected page's verdict, page order: `"text"`, `"scanned"`,
     /// `"image_text"`, `"mixed"`, or `"empty"`.
     #[getter]
     fn page_kinds(&self) -> Vec<&'static str> {
         self.pages.iter().map(|page| page.kind.name()).collect()
     }
 
-    /// The 0-based indices of pages needing OCR (`"scanned"`, `"image_text"`,
-    /// and `"mixed"`): empty for a born-digital document, every page for a
-    /// scan, the difference for a mixed one. Blank pages are not listed
+    /// The 0-based physical indices of inspected pages needing OCR (`"scanned"`,
+    /// `"image_text"`, and `"mixed"`): empty for a born-digital selection, every
+    /// inspected page for a scan, the difference for a mixed one. Blank pages are not listed
     /// (they are `"empty"`, not `"scanned"`, `"image_text"`, or `"mixed"`).
     #[getter]
     fn pages_needing_ocr(&self) -> Vec<usize> {
         self.pages_needing_ocr.clone()
     }
 
-    /// At least one page carries a usable text layer (under the default
-    /// policy, extraction will yield something; with
+    /// At least one inspected page carries a usable text layer (under the
+    /// default policy, extraction will yield something; with
     /// `treat_invisible_text_as_scanned=True`, an invisible OCR sidecar
     /// reclassified as `"scanned"` yields `False` even though extraction still
-    /// returns that sidecar text). `False` for a zero-page, all-blank, or
-    /// fully-scanned document.
+    /// returns that sidecar text). `False` for a zero-page document, for an
+    /// empty inspection set, an all-blank document, or a fully-scanned
+    /// document.
     #[getter]
     fn has_text(&self) -> bool {
         self.pages.iter().any(|page| page.kind.has_text())
     }
 
-    /// Every page is `"scanned"` and there is at least one page (under the
-    /// default policy, nothing local can read this document and it should be
-    /// routed to an OCR stage; with `treat_invisible_text_as_scanned=True`, an
-    /// all-sidecar document reclassified as `"scanned"` yields `True` even
-    /// though extraction still returns that sidecar text). `False` for a
-    /// zero-page document (and for documents with `"image_text"`, `"mixed"`,
-    /// `"text"`, or `"empty"` pages).
+    /// Every inspected page is `"scanned"` and there is at least one inspected
+    /// page (under the default policy, nothing local can read these pages and
+    /// they should be routed to an OCR stage; with
+    /// `treat_invisible_text_as_scanned=True`, an all-sidecar document
+    /// reclassified as `"scanned"` yields `True` even though extraction still
+    /// returns that sidecar text). Scoped to the inspected pages: a `pages=`
+    /// subset that is all scans is image-only even when the rest of the
+    /// document has text. `False` for a zero-page document, for an empty
+    /// inspection set, and for documents with `"image_text"`, `"mixed"`,
+    /// `"text"`, or `"empty"` inspected pages.
     #[getter]
     fn image_only(&self) -> bool {
-        self.page_count > 0
+        !self.pages.is_empty()
             && self
                 .pages
                 .iter()
                 .all(|page| page.kind == tors::pdf_impl::PageKind::Scanned)
     }
 
-    /// Per-page classification verdicts and supporting inspection signals in
-    /// 0-based page order (materialized lazily as a fresh list on each access;
+    /// Inspected-page classification verdicts and supporting inspection signals
+    /// in 0-based physical page order (materialized lazily as a fresh list on each access;
     /// bind `pages = cls.pages` once before indexed access in a loop to avoid
     /// repeated O(N) materialization).
     #[getter]
@@ -630,7 +650,8 @@ impl PdfClassification {
 }
 
 /// `tors.documents.pdf_extract(path, data=None, password=None,
-/// backend="auto", max_bytes=None, layout="raw") -> (pages, markdown)`: or
+/// backend="auto", max_bytes=None, layout="raw", max_pages=None)
+/// -> (pages, markdown)`: or
 /// `pdf_extract(data=...)`: read a PDF
 /// (from `path`, or from the caller's `data=` bytes) and return
 /// `(per_page_plain_text, whole_document_markdown)`: one native pass over
@@ -692,6 +713,13 @@ impl PdfClassification {
 /// reads under [`MAX_INPUT_READ`], the finite 512 MiB backstop, a
 /// memory-safety floor rather than a lane policy.
 ///
+/// `max_pages` is the caller's page budget (a positive `int`): the
+/// document's page count is compared against it after the page tree is
+/// counted and strictly before any page content is read, so an over-limit
+/// call raises a plain `ValueError` naming both counts rather than
+/// extracting a partial document. `None` (the default) leaves the document's
+/// own 50,000-page cap as the only limit.
+///
 /// Errors: a missing/unreadable file raises `OSError`; anything that fails
 /// to parse as a PDF raises `ValueError` with pdf_oxide's reason; a `path=`
 /// naming a FIFO, device, or socket is a `ValueError` naming `path` and
@@ -719,7 +747,12 @@ impl PdfClassification {
     backend = None,
     max_bytes = None,
     layout = None,
+    max_pages = None,
 ))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pyo3 pyfunction requires flat Rust parameters matching the Python API"
+)]
 pub fn pdf_extract(
     py: Python<'_>,
     path: Option<&Bound<'_, PyAny>>,
@@ -728,6 +761,7 @@ pub fn pdf_extract(
     backend: Option<&Bound<'_, PyAny>>,
     max_bytes: Option<&Bound<'_, PyAny>>,
     #[pyo3(from_py_with = preserve_explicit_none)] layout: Option<&Bound<'_, PyAny>>,
+    max_pages: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<(Vec<String>, String)> {
     let source = parse_source(path, data, "pdf_extract")?;
     let password = parse_password(password)?;
@@ -739,11 +773,16 @@ pub fn pdf_extract(
     }
     let max_bytes = parse_max_bytes(max_bytes)?;
     let options = tors::pdf_impl::PdfTextOptions::new(parse_text_layout(layout)?);
+    let max_pages = parse_max_pages(max_pages)?;
     let extracted = py
         .detach(move || {
             let bytes = source.into_bytes(max_bytes)?;
-            tors::pdf_impl::extract_with_options(bytes, password.as_deref(), options)
-                .map_err(PdfLaneError::Pdf)
+            Ok(tors::pdf_impl::extract_with_options_and_max_pages(
+                bytes,
+                password.as_deref(),
+                options,
+                max_pages,
+            )?)
         })
         .map_err(pdf_lane_error)?;
     Ok((extracted.pages, extracted.markdown))
@@ -969,7 +1008,7 @@ pub fn pdf_page_labels(
 }
 
 /// `tors.documents.pdf_page_markdown(path, data=None, password=None,
-/// backend="auto", pages=None, max_bytes=None) -> list[str]` (or
+/// backend="auto", pages=None, max_bytes=None, max_pages=None) -> list[str]` (or
 /// `pdf_page_markdown(data=...)`): read a PDF and return one GFM markdown
 /// string per selected page: the per-page surface whose list, joined with
 /// the whole-document separator, is `to_markdown`'s output, from ONE open
@@ -1015,6 +1054,13 @@ pub fn pdf_page_labels(
 /// lane reads under [`MAX_INPUT_READ`], the finite 512 MiB backstop, a
 /// memory-safety floor rather than a lane policy.
 ///
+/// `max_pages` is the caller's page budget (a positive `int`): the
+/// normalized selection's length is compared against it after the selection
+/// resolves and strictly before the first selected page is converted, so an
+/// over-limit call raises a plain `ValueError` naming both counts rather than
+/// extracting a partial document. `None` (the default) leaves the document's
+/// own 50,000-page cap as the only limit.
+///
 /// Errors: `OSError` for a missing/unreadable file, `ValueError` for bytes
 /// that do not parse as a PDF, `ValueError` naming `path` for a
 /// FIFO/device/socket path (regular files only, the shared source spine),
@@ -1037,7 +1083,12 @@ pub fn pdf_page_labels(
     backend = None,
     pages = None,
     max_bytes = None,
+    max_pages = None,
 ))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pyo3 pyfunction requires flat Rust parameters matching the Python API"
+)]
 pub fn pdf_page_markdown(
     py: Python<'_>,
     path: Option<&Bound<'_, PyAny>>,
@@ -1046,6 +1097,7 @@ pub fn pdf_page_markdown(
     backend: Option<&Bound<'_, PyAny>>,
     pages: Option<&Bound<'_, PyAny>>,
     max_bytes: Option<&Bound<'_, PyAny>>,
+    max_pages: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Vec<String>> {
     let source = parse_source(path, data, "pdf_page_markdown")?;
     let password = parse_password(password)?;
@@ -1055,19 +1107,22 @@ pub fn pdf_page_markdown(
     }
     let pages = parse_pages(pages)?;
     let max_bytes = parse_max_bytes(max_bytes)?;
+    let max_pages = parse_max_pages(max_pages)?;
     let pages_markdown = py.detach(move || -> Result<Vec<String>, PdfLaneError> {
         let bytes = source.into_bytes(max_bytes)?;
-        Ok(tors::pdf_impl::page_markdown(
+        Ok(tors::pdf_impl::page_markdown_with_max_pages(
             bytes,
             pages.as_deref(),
             password.as_deref(),
+            max_pages,
         )?)
     });
     pages_markdown.map_err(pdf_lane_error)
 }
 
 /// `tors.documents.pdf_page_text(path, data=None, password=None,
-/// backend="auto", pages=None, max_bytes=None, layout="raw") -> list[str]`
+/// backend="auto", pages=None, max_bytes=None, layout="raw", max_pages=None)
+/// -> list[str]`
 /// (or `pdf_page_text(data=...)`): read a PDF and return one plain-text
 /// string per selected page: pdf_oxide's per-page text layer, from ONE open
 /// and ONE parse instead of a reopen per page. The standalone form of the
@@ -1121,6 +1176,13 @@ pub fn pdf_page_markdown(
 /// `ValueError`, both naming `layout`, raised under the GIL before any file
 /// is read or decrypted.
 ///
+/// `max_pages` is the caller's page budget (a positive `int`): the
+/// normalized selection's length is compared against it after the selection
+/// resolves and strictly before the first selected page is converted, so an
+/// over-limit call raises a plain `ValueError` naming both counts rather than
+/// extracting a partial document. `None` (the default) leaves the document's
+/// own 50,000-page cap as the only limit.
+///
 /// Errors: `OSError` for a missing/unreadable file, `ValueError` for bytes
 /// that do not parse as a PDF, `ValueError` naming `path` for a
 /// FIFO/device/socket path (regular files only, the shared source spine), the
@@ -1143,6 +1205,7 @@ pub fn pdf_page_markdown(
     pages = None,
     max_bytes = None,
     layout = None,
+    max_pages = None,
 ))]
 #[expect(
     clippy::too_many_arguments,
@@ -1157,6 +1220,7 @@ pub fn pdf_page_text(
     pages: Option<&Bound<'_, PyAny>>,
     max_bytes: Option<&Bound<'_, PyAny>>,
     #[pyo3(from_py_with = preserve_explicit_none)] layout: Option<&Bound<'_, PyAny>>,
+    max_pages: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Vec<String>> {
     let source = parse_source(path, data, "pdf_page_text")?;
     let password = parse_password(password)?;
@@ -1167,13 +1231,15 @@ pub fn pdf_page_text(
     let pages = parse_pages(pages)?;
     let max_bytes = parse_max_bytes(max_bytes)?;
     let options = tors::pdf_impl::PdfTextOptions::new(parse_text_layout(layout)?);
+    let max_pages = parse_max_pages(max_pages)?;
     let pages_text = py.detach(move || -> Result<Vec<String>, PdfLaneError> {
         let bytes = source.into_bytes(max_bytes)?;
-        Ok(tors::pdf_impl::page_text_with_options(
+        Ok(tors::pdf_impl::page_text_with_options_and_max_pages(
             bytes,
             pages.as_deref(),
             password.as_deref(),
             options,
+            max_pages,
         )?)
     });
     pages_text.map_err(pdf_lane_error)
@@ -8183,7 +8249,7 @@ fn parse_max_bytes_on(
     )
 }
 
-/// The positive-int marshal `max_bytes=` and `max_chars=` share: `None`
+/// The positive-int marshal `max_bytes=`, `max_chars=`, and `max_pages=` share: `None`
 /// passes through, a wrong type is a `TypeError` naming the argument (bool
 /// first: it launders as an int), a non-positive value a `ValueError`
 /// naming the argument and the value, and an i64-overflowing int a
@@ -8241,6 +8307,22 @@ fn parse_max_chars(max_chars: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usiz
         max_chars,
         "max_chars",
         "the maximum number of title characters",
+        ZeroRefusal::Binding,
+    )
+}
+
+/// Marshal the `max_pages=` argument of the PDF extraction surfaces under the
+/// GIL: `None` leaves the document's own cap, otherwise a positive page
+/// budget with the same type-vs-value convention as `max_bytes=` (bool or
+/// non-int `TypeError`, zero or negative `ValueError`). Values above the
+/// hard 50,000-page safety cap are accepted here: that cap is the document's,
+/// enforced independently at open, so a caller budget above it is simply not
+/// the binding limit.
+fn parse_max_pages(max_pages: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usize>> {
+    parse_positive_count(
+        max_pages,
+        "max_pages",
+        "the maximum number of pages to extract",
         ZeroRefusal::Binding,
     )
 }
