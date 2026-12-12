@@ -52,6 +52,24 @@ scrubLogText("retry with Bearer status-secret", ["bare_bearer"]);
 // "retry with Bearer ***"
 ```
 
+Each scrubber takes a trailing options bag bounding its input, with the compiled
+redactor's own limit vocabulary: `maxInputChars` counts Unicode scalar values on the
+caller's own string before anything crosses the WASM boundary, `onLimitExceeded: "throw"`
+(the default) refuses with `input_limit_exceeded`, and `"redact"` answers
+`overflowReplacement` (default `"***"`). The `…Report` twins take `maxInputChars` only
+and always refuse, because a report can never be fabricated from a text no scan read:
+
+```ts
+scrubLogText("GET /login?password=hunter2", "default", { maxInputChars: 64 });
+// "GET /login?password=***"
+scrubSecrets("AKIAIOSFODNN7EXAMPLE", null, null, {
+  maxInputChars: 8,
+  onLimitExceeded: "redact",
+  overflowReplacement: "[too long]",
+});
+// "[too long]"
+```
+
 `stripControls` scrubs control runs out of a single-line log field or display
 string: every maximal run of controls becomes one ASCII space. The default
 mode `"c0"` covers C0 and DEL (`\t`, `\n`, `\r` included); `"nonprintable"`

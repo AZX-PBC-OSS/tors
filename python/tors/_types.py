@@ -298,6 +298,13 @@ RedactorRule = Mapping[str, Any]
 # accept.
 RedactorMatchMode = Literal["exact", "segment", "substring"]
 
+# What a scan past a configured limit does: `"throw"` raises `ValueError`
+# with the corresponding limit `.kind`, while `"redact"` answers fail-closed.
+# For a standalone scrubber's input cap, that answer is `overflow_replacement`
+# (default `"***"`), produced without reading the text. Shared by
+# `CompiledRedactor` and the standalone scrubbers.
+LimitExceededAction = Literal["throw", "redact"]
+
 # `CompiledKeyMatcher`'s case-fold alphabet. `"unicode"` folds every scalar
 # by Unicode 17.0.0 simple case folding (`CaseFolding.txt` statuses `C` and
 # `S`) plus the `U+0130`/`U+0131` to `i` tailoring CPython's `re.IGNORECASE`

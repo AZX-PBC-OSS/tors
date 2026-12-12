@@ -4,8 +4,12 @@ use pyo3::types::{PyDict, PyList, PyString};
 use pyo3::{Py, PyAny};
 
 use crate::py::_borrow::{
-    borrow_str_surrogate_safe, detached_transform_surrogate_safe, parse_rule_selection,
+    borrow_str_surrogate_safe, detached_try_transform_surrogate_safe, parse_rule_selection,
     quoted_names,
+};
+use crate::py::_limit::{
+    check_scrub_limit_pre_borrow, extract_max_input_chars_index, parse_limit_policy,
+    refuse_report_limit_pre_borrow, resolve_max_input_chars, value_error,
 };
 use crate::secret_impl::{self, SecretKind, SecretRules};
 
@@ -98,20 +102,42 @@ fn fold_secret_rules(function: &str, names: &[String]) -> PyResult<SecretRules> 
 /// surrogate (legal in a Python `str`, unencodable as UTF-8) is neutralized
 /// 1:1 to `U+FFFD` at that boundary, so the scan is total and its output is
 /// always valid UTF-8; a surrogate in `salt=`/`rules=` is still refused.
-#[pyfunction(signature = (text, rules = None, *, salt = None))]
+///
+/// `max_input_chars` caps the Unicode scalar values one call accepts and
+/// `on_limit_exceeded` picks the answer past it: `"throw"` (the default)
+/// raises `ValueError` with `.kind == "input_limit_exceeded"`, while
+/// `"redact"` returns `overflow_replacement` (default `"***"`) without
+/// reading the text at all. The cap is checked from the `str`'s own length
+/// before the UTF-8 borrow, so an oversized text is never copied, and it is
+/// enforced for `rules=[]` too.
+#[pyfunction(signature = (text, rules = None, *, salt = None, max_input_chars = None, on_limit_exceeded = "throw", overflow_replacement = None))]
 pub fn scrub_secrets(
     py: Python<'_>,
     text: Bound<'_, PyString>,
     rules: Option<Bound<'_, PyAny>>,
     salt: Option<&str>,
+    max_input_chars: Option<Bound<'_, PyAny>>,
+    on_limit_exceeded: &str,
+    overflow_replacement: Option<&str>,
 ) -> PyResult<Py<PyAny>> {
+    let max_input_chars = extract_max_input_chars_index(py, max_input_chars)?;
     // Preset/sequence parsing runs through the shared bounded walk
     // (`parse_rule_selection`) so lying `__len__` sequences fail catchably.
     let rules = parse_secret_rules("scrub_secrets", rules.as_ref())?;
     let salt = salt.unwrap_or(secret_impl::SECRETS_DEFAULT_SALT);
-    detached_transform_surrogate_safe(py, text, move |s, _| {
-        secret_impl::scrub_secrets(s, rules, salt)
-    })
+    let max_input_chars = resolve_max_input_chars(py, max_input_chars.as_ref())?;
+    let limit_policy = parse_limit_policy(py, on_limit_exceeded, overflow_replacement)?;
+    if let Some(answer) = check_scrub_limit_pre_borrow(py, &text, max_input_chars, &limit_policy)? {
+        return Ok(answer);
+    }
+    detached_try_transform_surrogate_safe(
+        py,
+        text,
+        move |s, _| {
+            secret_impl::scrub_secrets_with_limit(s, rules, salt, max_input_chars, &limit_policy)
+        },
+        |err| value_error(py, err),
+    )
 }
 
 /// `tors.scrub_secrets_report`: the same scrub as `tors.scrub_secrets`
@@ -137,18 +163,27 @@ pub fn scrub_secrets(
 /// recorded pass (scan, splice, digests, the byte-to-codepoint span
 /// rendering) under one `py.detach`, then the O(output + spans) dict
 /// marshalling.
-#[pyfunction(signature = (text, rules = None, *, salt = None))]
+///
+/// `max_input_chars` caps the Unicode scalar values one call accepts. A
+/// report always refuses an oversized text with `.kind ==
+/// "input_limit_exceeded"`: an accounting assembled from a text no grammar
+/// examined would describe redactions that never happened.
+#[pyfunction(signature = (text, rules = None, *, salt = None, max_input_chars = None))]
 pub fn scrub_secrets_report(
     py: Python<'_>,
     text: Bound<'_, PyString>,
     rules: Option<Bound<'_, PyAny>>,
     salt: Option<&str>,
+    max_input_chars: Option<Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
+    let max_input_chars = extract_max_input_chars_index(py, max_input_chars)?;
     // The same bounded extraction as `scrub_secrets` (same walk, same
     // cap, the same refusal bytes): the report spelling is the scrub
     // plus accounting, and its boundary must be the scrub's boundary.
     let rules = parse_secret_rules("scrub_secrets_report", rules.as_ref())?;
     let salt = salt.unwrap_or(secret_impl::SECRETS_DEFAULT_SALT);
+    let max_input_chars = resolve_max_input_chars(py, max_input_chars.as_ref())?;
+    refuse_report_limit_pre_borrow(py, &text, max_input_chars)?;
     let view = borrow_str_surrogate_safe(&text)?;
     let (out_text, kind_counts, char_spans) = py.detach(|| {
         let rep = secret_impl::scrub_secrets_report(view.text(), rules, salt);

@@ -106,6 +106,30 @@ class TestApiReferenceExamples:
             (10, 22),
         ]
 
+    def test_scrub_limit_examples(self) -> None:
+        # docs/api.md's "Input limits on the scrubbers" section: the same
+        # literals and the same refusals.
+        assert tors.scrub_log_text("postgres://u:pw@h", max_input_chars=17) == (
+            "postgres://u:***@h"
+        )
+        with pytest.raises(
+            ValueError, match="max_input_chars exceeded: more than 8 characters"
+        ):
+            tors.scrub_log_text("postgres://u:pw@h", max_input_chars=8)
+        assert (
+            tors.scrub_secrets(
+                "AKIAIOSFODNN7EXAMPLE",
+                max_input_chars=4,
+                on_limit_exceeded="redact",
+                overflow_replacement="[too long]",
+            )
+            == "[too long]"
+        )
+        with pytest.raises(
+            ValueError, match="max_input_chars exceeded: more than 2 characters"
+        ):
+            tors.scrub_pii_report("a@b.co", max_input_chars=2)
+
     def test_scrub_log_text_detail_dsn_and_repr_examples(self) -> None:
         # docs/api.md's scrub_log_text section, pinned the same way: the
         # literals the doc shows, every rules= spelling included.

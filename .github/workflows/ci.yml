@@ -153,6 +153,7 @@ jobs:
             src/utf16_impl.rs
             src/redactor_impl.rs
             src/redactor_error.rs
+            src/limit_impl.rs
             src/key_matcher_impl.rs
             src/fold_impl.rs
             src/fold_table.rs

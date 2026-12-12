@@ -15,6 +15,7 @@ import {
   hasVisibleInk,
   scrubLogText,
   scrubPii,
+  scrubPiiReport,
   scrubSecrets,
   scrubSecretsReport,
   stripControls,
@@ -241,6 +242,27 @@ test("docs error taxonomy examples produce their documented error codes", () => 
   refused("invalid_rule", () => CompiledRedactor.fromRules([{ kind: "prefx", name: "x" }]));
   refused("invalid_json", () => scrubLogText("text", "nope"));
   refused("invalid_mode", () => foldWithOffsets("abc", "nope"));
+});
+
+test("docs built-in scrubbers bound their input by the documented options", () => {
+  assert.equal(
+    scrubLogText("GET /login?password=hunter2", "default", { maxInputChars: 64 }),
+    "GET /login?password=***",
+  );
+  refused("input_limit_exceeded", () =>
+    scrubLogText("GET /login?password=hunter2", "default", { maxInputChars: 8 }),
+  );
+  assert.equal(
+    scrubSecrets("AKIAIOSFODNN7EXAMPLE", null, null, {
+      maxInputChars: 8,
+      onLimitExceeded: "redact",
+      overflowReplacement: "[too long]",
+    }),
+    "[too long]",
+  );
+  refused("input_limit_exceeded", () =>
+    scrubPiiReport("george@example.com", null, null, null, { maxInputChars: 4 }),
+  );
 });
 
 test("docs limits, overflow, and folded-span examples match runtime behavior", () => {

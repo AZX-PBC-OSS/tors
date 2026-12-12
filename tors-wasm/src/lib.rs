@@ -32,6 +32,21 @@ fn parse_max_chars(value: Option<&JsValue>) -> Result<Option<usize>, CoreError> 
     core::validate_max_chars(raw)
 }
 
+/// The scrubbers' raw `max_input_chars`: `null`/`undefined` are "unbounded",
+/// and every other non-number is refused rather than coerced. Semantic numeric
+/// validation stays in the core, after rule/family parsing, so the shell cannot
+/// reorder a bad cap ahead of a bad rule selection.
+fn parse_max_input_chars(value: Option<&JsValue>) -> Result<Option<f64>, CoreError> {
+    match value {
+        None => Ok(None),
+        Some(value) if value.is_null() || value.is_undefined() => Ok(None),
+        Some(value) => value
+            .as_f64()
+            .map(Some)
+            .ok_or_else(|| CoreError::invalid_argument("max_input_chars must be a number")),
+    }
+}
+
 /// The export takes `JsValue` rather than `Option<JsValue>`: the latter erases
 /// explicit `null` to `None` before this validator can reject it.
 fn parse_fold_fullstop(value: &JsValue) -> Result<Option<bool>, CoreError> {
@@ -69,6 +84,26 @@ pub fn scrub_log_text(text: &str, rules_json: Option<String>) -> Result<String, 
     js(core::scrub_log_text(text, rules_json.as_deref()))
 }
 
+/// Forward to [`core::scrub_log_text_with_limit`], extracting `max_input_chars`
+/// as a raw JS number for the core to validate after the rule selection.
+#[wasm_bindgen]
+pub fn scrub_log_text_with_limit(
+    text: &str,
+    rules_json: Option<String>,
+    max_input_chars: Option<JsValue>,
+    on_limit_exceeded: Option<String>,
+    overflow_replacement: Option<String>,
+) -> Result<String, String> {
+    let max_input_chars = js(parse_max_input_chars(max_input_chars.as_ref()))?;
+    js(core::scrub_log_text_with_limit(
+        text,
+        rules_json.as_deref(),
+        max_input_chars,
+        on_limit_exceeded.as_deref(),
+        overflow_replacement.as_deref(),
+    ))
+}
+
 /// Forward to [`core::scrub_secrets`].
 #[wasm_bindgen]
 pub fn scrub_secrets(
@@ -83,6 +118,28 @@ pub fn scrub_secrets(
     ))
 }
 
+/// Forward to [`core::scrub_secrets_with_limit`], extracting `max_input_chars`
+/// as a raw JS number for the core to validate after the rule selection.
+#[wasm_bindgen]
+pub fn scrub_secrets_with_limit(
+    text: &str,
+    rules_json: Option<String>,
+    salt: Option<String>,
+    max_input_chars: Option<JsValue>,
+    on_limit_exceeded: Option<String>,
+    overflow_replacement: Option<String>,
+) -> Result<String, String> {
+    let max_input_chars = js(parse_max_input_chars(max_input_chars.as_ref()))?;
+    js(core::scrub_secrets_with_limit(
+        text,
+        rules_json.as_deref(),
+        salt.as_deref(),
+        max_input_chars,
+        on_limit_exceeded.as_deref(),
+        overflow_replacement.as_deref(),
+    ))
+}
+
 /// Forward to [`core::scrub_secrets_report_json`].
 #[wasm_bindgen]
 pub fn scrub_secrets_report_json(
@@ -94,6 +151,23 @@ pub fn scrub_secrets_report_json(
         text,
         rules_json.as_deref(),
         salt.as_deref(),
+    ))
+}
+
+/// Forward to [`core::scrub_secrets_report_with_limit`].
+#[wasm_bindgen]
+pub fn scrub_secrets_report_with_limit(
+    text: &str,
+    rules_json: Option<String>,
+    salt: Option<String>,
+    max_input_chars: Option<JsValue>,
+) -> Result<String, String> {
+    let max_input_chars = js(parse_max_input_chars(max_input_chars.as_ref()))?;
+    js(core::scrub_secrets_report_with_limit(
+        text,
+        rules_json.as_deref(),
+        salt.as_deref(),
+        max_input_chars,
     ))
 }
 
@@ -113,6 +187,30 @@ pub fn scrub_pii(
     ))
 }
 
+/// Forward to [`core::scrub_pii_with_limit`], extracting `max_input_chars` as
+/// a raw JS number for the core to validate after rules and families.
+#[wasm_bindgen]
+pub fn scrub_pii_with_limit(
+    text: &str,
+    rules_json: Option<String>,
+    salt: Option<String>,
+    families_json: Option<String>,
+    max_input_chars: Option<JsValue>,
+    on_limit_exceeded: Option<String>,
+    overflow_replacement: Option<String>,
+) -> Result<String, String> {
+    let max_input_chars = js(parse_max_input_chars(max_input_chars.as_ref()))?;
+    js(core::scrub_pii_with_limit(
+        text,
+        rules_json.as_deref(),
+        salt.as_deref(),
+        families_json.as_deref(),
+        max_input_chars,
+        on_limit_exceeded.as_deref(),
+        overflow_replacement.as_deref(),
+    ))
+}
+
 /// Forward to [`core::scrub_pii_report_json`].
 #[wasm_bindgen]
 pub fn scrub_pii_report_json(
@@ -126,6 +224,25 @@ pub fn scrub_pii_report_json(
         rules_json.as_deref(),
         salt.as_deref(),
         families_json.as_deref(),
+    ))
+}
+
+/// Forward to [`core::scrub_pii_report_with_limit`].
+#[wasm_bindgen]
+pub fn scrub_pii_report_with_limit(
+    text: &str,
+    rules_json: Option<String>,
+    salt: Option<String>,
+    families_json: Option<String>,
+    max_input_chars: Option<JsValue>,
+) -> Result<String, String> {
+    let max_input_chars = js(parse_max_input_chars(max_input_chars.as_ref()))?;
+    js(core::scrub_pii_report_with_limit(
+        text,
+        rules_json.as_deref(),
+        salt.as_deref(),
+        families_json.as_deref(),
+        max_input_chars,
     ))
 }
 

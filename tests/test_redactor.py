@@ -3359,6 +3359,30 @@ def test_every_scan_method_enforces_max_input_chars() -> None:
             assert getattr(error.value, "kind", None) == "input_limit_exceeded"
 
 
+def test_max_input_chars_ignores_a_str_subclass_len_override() -> None:
+    class _ShortLenStr(str):
+        def __len__(self) -> int:
+            return 1
+
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.prefix("sk", ["sk-"], min_tail=4)], max_input_chars=4
+    )
+    oversized = _ShortLenStr("sk-abc12345")
+    assert len(oversized) == 1
+    for entry_point in (
+        redactor.scrub,
+        redactor.contains,
+        redactor.find_spans,
+        redactor.scrub_report,
+        redactor.scrub_folded,
+        redactor.contains_folded,
+        redactor.find_spans_folded,
+    ):
+        with pytest.raises(ValueError, match="max_input_chars") as error:
+            entry_point(oversized)
+        assert getattr(error.value, "kind", None) == "input_limit_exceeded"
+
+
 def test_max_input_chars_short_circuits_before_utf8_materialization() -> None:
     if sys.implementation.name != "cpython":
         pytest.skip("requires CPython compact-str lazy UTF-8 cache")

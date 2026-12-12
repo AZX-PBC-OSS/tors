@@ -8,10 +8,12 @@
 //! `validate_deadline_ms`, `parse_boundary`) and the `#[pymodule]`
 //! registration. This layer's own cross-feature helpers live here:
 //! `_borrow` (the shared list/dict argument walks and validators, private
-//! to the py layer) and the `eager_iter_class!` macro (the shared
+//! to the py layer), `_limit` (the shared input-limit argument contract and
+//! pre-borrow cap), and the `eager_iter_class!` macro (the shared
 //! `__iter__`/`__next__`/`__length_hint__` trio over `EagerIter`).
 
 mod _borrow;
+mod _limit;
 
 pub mod bm25;
 pub mod canon;

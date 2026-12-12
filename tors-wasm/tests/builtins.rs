@@ -1597,3 +1597,135 @@ fn nfkc_renderless_drops_a_literal_replacement_with_exact_utf16_offsets() {
         json(&core::unfold_spans_json(&raw, "[[0, 13], [0, 8], [4, 13]]").expect("unfold"));
     assert_eq!(mapped, json!([[0, 14], [0, 9], [5, 14]]));
 }
+
+// --- input limits -------------------------------------------------------
+
+#[test]
+fn every_scrub_enforces_max_input_chars_on_its_identity_lane() {
+    // An empty rule selection is the identity lane, so nothing here depends on
+    // a rule firing: the cap is checked before the scan.
+    let text = "four";
+    let log_refused = core::scrub_log_text_with_limit(text, Some("[]"), Some(3.0), None, None);
+    let log_redacted =
+        core::scrub_log_text_with_limit(text, Some("[]"), Some(3.0), Some("redact"), None);
+    assert_err(log_refused, ErrorCode::InputLimitExceeded);
+    assert_eq!(log_redacted.expect("the redact policy answers"), "***");
+
+    let pii_refused =
+        core::scrub_pii_with_limit(text, Some("[]"), None, None, Some(3.0), None, None);
+    let pii_redacted = core::scrub_pii_with_limit(
+        text,
+        Some("[]"),
+        None,
+        None,
+        Some(3.0),
+        Some("redact"),
+        None,
+    );
+    assert_err(pii_refused, ErrorCode::InputLimitExceeded);
+    assert_eq!(pii_redacted.expect("the redact policy answers"), "***");
+
+    let secret_refused =
+        core::scrub_secrets_with_limit(text, Some("[]"), None, Some(3.0), None, None);
+    let secret_redacted =
+        core::scrub_secrets_with_limit(text, Some("[]"), None, Some(3.0), Some("redact"), None);
+    assert_err(secret_refused, ErrorCode::InputLimitExceeded);
+    assert_eq!(secret_redacted.expect("the redact policy answers"), "***");
+}
+
+#[test]
+fn an_unbounded_or_fitting_call_is_the_existing_scrub() {
+    let text = concat!("json=\"sk_", "live_abcdefghijklmnopqrstuvwx\"");
+    for max in [None, Some(text.chars().count() as f64)] {
+        assert_eq!(
+            core::scrub_secrets_with_limit(text, None, None, max, None, None)
+                .expect("a valid call"),
+            core::scrub_secrets(text, None, None).expect("the same scrub")
+        );
+        assert_eq!(
+            core::scrub_log_text_with_limit(text, None, max, None, None).expect("a valid call"),
+            core::scrub_log_text(text, None).expect("the same scrub")
+        );
+        assert_eq!(
+            core::scrub_pii_with_limit(text, None, None, None, max, None, None)
+                .expect("a valid call"),
+            core::scrub_pii(text, None, None, None).expect("the same scrub")
+        );
+    }
+}
+
+#[test]
+fn a_report_with_a_cap_refuses_and_never_fabricates_an_empty_accounting() {
+    let text = "AKIAIOSFODNN7EXAMPLE";
+    assert_err(
+        core::scrub_secrets_report_with_limit(text, None, None, Some(4.0)),
+        ErrorCode::InputLimitExceeded,
+    );
+    assert_err(
+        core::scrub_pii_report_with_limit(text, None, None, None, Some(4.0)),
+        ErrorCode::InputLimitExceeded,
+    );
+    for report in [
+        core::scrub_secrets_report_with_limit(text, None, None, None).expect("unbounded"),
+        core::scrub_pii_report_with_limit(text, None, None, None, None).expect("unbounded"),
+    ] {
+        let report = json(&report);
+        let spans = report["spans"].as_array().expect("a span list");
+        assert!(
+            !spans.is_empty(),
+            "the unbounded report found the credential"
+        );
+        let (start, end) = span(&report, 0);
+        assert_eq!(js_slice(text, start, end), text);
+    }
+}
+
+#[test]
+fn the_limit_options_are_validated_before_the_cap() {
+    let text = "x".repeat(64);
+    // Every refused scan clones the replacement, so an unaffordable one is a
+    // bad argument on every call, reported before the cap could hide it.
+    let oversized = "y".repeat(64 * 1024 + 1);
+    assert_err(
+        core::scrub_log_text_with_limit(
+            &text,
+            None,
+            Some(1.0),
+            Some("redact"),
+            Some(oversized.as_str()),
+        ),
+        ErrorCode::InvalidArgument,
+    );
+    // A replacement under "throw" has no meaning.
+    assert_err(
+        core::scrub_secrets_with_limit(&text, None, None, Some(1.0), None, Some("***")),
+        ErrorCode::InvalidArgument,
+    );
+    // An unknown action names the closed pair.
+    let error = core::scrub_pii_with_limit(&text, None, None, None, Some(1.0), Some("nope"), None)
+        .expect_err("an unknown action is refused");
+    assert_eq!(error.code(), ErrorCode::InvalidArgument);
+    assert!(
+        error.message().contains("on_limit_exceeded"),
+        "{}",
+        error.message()
+    );
+}
+
+#[test]
+fn max_input_chars_rejects_an_unusable_number() {
+    for value in [-1.0, 1.5, f64::INFINITY, f64::from(u32::MAX) + 1.0] {
+        assert_err(
+            core::validate_max_input_chars(Some(value)),
+            ErrorCode::InvalidArgument,
+        );
+    }
+    assert_eq!(
+        core::validate_max_input_chars(Some(8.0)).expect("a usable cap"),
+        Some(8)
+    );
+    assert_eq!(
+        core::validate_max_input_chars(None).expect("an absent cap"),
+        None
+    );
+}

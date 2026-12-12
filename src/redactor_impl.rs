@@ -136,6 +136,11 @@
 //! a span report that cannot be completed must never look clean. Every other
 //! refusal — a `Refused`, such as `fold_fullstop` without an NFKC mode — is a
 //! bad argument and always propagates.
+//!
+//! The policy type and the input cap's scalar count come from
+//! `limit_impl`, the module the standalone scrubbers share, so both engines
+//! answer a limit the same way; [`LimitPolicy`] is re-exported here to keep
+//! `tors::redactor_impl::LimitPolicy` the one public path.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -144,6 +149,7 @@ use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use memchr::memchr2_iter;
 
 use crate::fold_impl::{self, PrintabilityMask};
+use crate::limit_impl;
 use crate::pii_impl::{self, PiiRules};
 use crate::redactor_error::Result;
 use crate::scrub_impl::{LogRule, is_python_space};
@@ -153,6 +159,7 @@ pub use crate::key_matcher_impl::{
     CompiledKeyMatcher, KeyCaseFold, KeyMatcherOptions, KeyMode, MAX_KEY_MATCHER_BYTES,
     MAX_KEY_MATCHER_KEYS,
 };
+pub use crate::limit_impl::LimitPolicy;
 pub use crate::redactor_error::{MAX_SPEC_BYTES, RedactorError, RedactorErrorKind};
 
 /// The `Replace.token` domain-separation salt `salt=None` resolves to: a
@@ -2706,22 +2713,6 @@ pub struct Report {
     pub spans: Vec<SpanInfo>,
 }
 
-/// What a scan does when it would exceed a compiled budget
-/// (`max_input_chars`, `max_chars`, or `max_spans`).
-///
-/// The two arms are the only reachable states: `Redact` carries its own
-/// replacement, so "throw, but with a replacement configured" cannot be
-/// built.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum LimitPolicy {
-    /// Propagate the limit refusal as an error.
-    #[default]
-    Throw,
-    /// Answer fail-closed instead: `scrub` returns this replacement,
-    /// `contains` answers `true`, and span reports still refuse.
-    Redact(String),
-}
-
 /// Everything [`CompiledRedactor::compile_with_options`] needs.
 ///
 /// `#[non_exhaustive]` because every limit the engine grows is another field
@@ -2787,8 +2778,11 @@ impl CompiledRedactor {
                 specs.len()
             )));
         }
-        // The replacement is spec bytes too: every refused scan clones it,
-        // so an unbounded one would be an unbounded per-scan allocation.
+        // The policy's own budget first (a replacement no standalone answer
+        // could carry), then the spec budget, which charges it again beside
+        // the rules: every fail-closed scrub answer clones it, so an
+        // unbounded one would be an unbounded per-scan allocation.
+        limit_impl::validate_limit_policy(&limit_policy)?;
         let mut spec_bytes = match &limit_policy {
             LimitPolicy::Redact(replacement) => replacement.len(),
             LimitPolicy::Throw => 0,
@@ -3615,22 +3609,13 @@ impl CompiledRedactor {
     }
 
     /// Refuse a text longer than the compiled `max_input_chars`, measured in
-    /// Unicode scalar values.
-    ///
-    /// Two byte-length shortcuts make the common answers O(1): a UTF-8 scalar
-    /// is at least one byte (`len <= max` accepts) and at most four
-    /// (`len > max * 4` rejects), so only the narrow band between them walks
-    /// the text, and then only as far as its `max + 1`st scalar. Measured in
-    /// scalar values so the count matches `max_chars` and the Python/JS
-    /// surfaces exactly.
+    /// Unicode scalar values by the shared guard
+    /// ([`limit_impl::over_input_chars`]) the standalone scrubbers run too.
     fn check_input_chars(&self, text: &str) -> Result<()> {
         let Some(max) = self.max_input_chars else {
             return Ok(());
         };
-        if text.len() <= max {
-            return Ok(());
-        }
-        if text.len() > max.saturating_mul(4) || text.chars().nth(max).is_some() {
+        if limit_impl::over_input_chars(text, max) {
             return Err(RedactorError::input_limit_exceeded(max));
         }
         Ok(())

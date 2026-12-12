@@ -40,6 +40,9 @@ from ._types import (
     KeyCaseFold as KeyCaseFold,
 )
 from ._types import (
+    LimitExceededAction as LimitExceededAction,
+)
+from ._types import (
     LogRuleName as LogRuleName,
 )
 from ._types import (
@@ -204,6 +207,17 @@ PII_RULES_ALL: tuple[PiiRuleName, ...]
 # boundary (a match AROUND it still scrubs; the output is valid UTF-8);
 # a surrogate in salt=/rules=/families= is refused.
 #
+# max_input_chars caps the Unicode scalar values one call accepts (lone
+# surrogates and astral scalars each count one), checked from the str's own
+# length before the UTF-8 borrow and enforced even for rules=[];
+# on_limit_exceeded picks the answer past it: "throw" (the default) raises
+# ValueError with .kind == "input_limit_exceeded", while "redact" returns
+# overflow_replacement (default "***") without reading the text at all.
+# Normal matches here emit correlation tokens (PII tags and <head>~<digest>
+# tokens rather than "***", which is scrub_log_text's mask), and callers can
+# still set a distinct overflow_replacement if they want an explicit marker.
+# An overflow_replacement configured under "throw" is refused.
+#
 # GIL note: detached_transform_surrogate_safe's shape, the same as
 # strip_controls -- every pass rides the same single detach.
 def scrub_pii(
@@ -212,6 +226,9 @@ def scrub_pii(
     *,
     salt: str | None = None,
     families: Sequence[str] | None = None,
+    max_input_chars: int | None = None,
+    on_limit_exceeded: LimitExceededAction = "throw",
+    overflow_replacement: str | None = None,
 ) -> str: ...
 
 # The canonical key-family tuple, in the KeyFamily discriminant order: the
@@ -232,12 +249,18 @@ KEY_FAMILIES: tuple[str, ...]
 # "spans" (ordered by start, codepoint indices into the INPUT text,
 # {"type": <rule> | "api_keys:<family>", "start": int, "end": int}).
 # Empty input is the empty accounting. Same single-detach GIL model.
+#
+# max_input_chars caps the Unicode scalar values one call accepts. A report
+# always refuses an oversized text with .kind == "input_limit_exceeded": an
+# accounting assembled from a text no pass examined would describe redactions
+# that never happened.
 def scrub_pii_report(
     text: str,
     rules: Sequence[PiiRuleName] | None = None,
     *,
     salt: str | None = None,
     families: Sequence[str] | None = None,
+    max_input_chars: int | None = None,
 ) -> ScrubPiiReport: ...
 
 
@@ -284,11 +307,20 @@ def scrub_pii_report(
 #
 # GIL note: detached_transform_surrogate_safe's shape (the rules=/salt=
 # validation under the GIL, the whole scan under one detach).
+#
+# max_input_chars caps the Unicode scalar values one call accepts;
+# on_limit_exceeded picks the answer past it ("throw" raises ValueError with
+# .kind == "input_limit_exceeded", "redact" returns overflow_replacement,
+# default "***", without reading the text). The cap is checked from the str's
+# own length before the UTF-8 borrow and enforced even for rules=[].
 def scrub_secrets(
     text: str,
     rules: SecretRulePreset | Sequence[SecretRuleName] | None = None,
     *,
     salt: str | None = None,
+    max_input_chars: int | None = None,
+    on_limit_exceeded: LimitExceededAction = "throw",
+    overflow_replacement: str | None = None,
 ) -> str: ...
 
 # The two `scrub_secrets` rule presets, in canonical rule order: the base
@@ -306,11 +338,15 @@ SECRET_RULES_ALL: tuple[SecretRuleName, ...]
 # "end": int}). The scan is one pass, so the spans are input coordinates
 # with no offset mapping. Empty input is the empty accounting. Same
 # single-detach GIL model.
+#
+# max_input_chars caps the Unicode scalar values one call accepts, and a
+# report always refuses an oversized text.
 def scrub_secrets_report(
     text: str,
     rules: SecretRulePreset | Sequence[SecretRuleName] | None = None,
     *,
     salt: str | None = None,
+    max_input_chars: int | None = None,
 ) -> ScrubSecretsReport: ...
 
 
@@ -365,12 +401,23 @@ def scrub_secrets_report(
 # it still scrubs; the output is valid UTF-8); a surrogate in rules= is
 # refused.
 #
+# max_input_chars caps the Unicode scalar values one call accepts;
+# on_limit_exceeded picks the answer past it ("throw" raises ValueError with
+# .kind == "input_limit_exceeded", "redact" returns overflow_replacement,
+# default "***", without reading the text). The cap is checked from the str's
+# own length before the UTF-8 borrow and enforced even for rules=[] (the
+# identity lane still refuses an oversized text rather than echoing it).
+#
 # GIL note: detached_transform_surrogate_safe's shape (the rules= name
 # walk under the GIL, the whole bounded multi-round pass under one
 # detach).
 def scrub_log_text(
     text: str,
     rules: LogRulePreset | Sequence[LogRuleName] | None = None,
+    *,
+    max_input_chars: int | None = None,
+    on_limit_exceeded: LimitExceededAction = "throw",
+    overflow_replacement: str | None = None,
 ) -> str: ...
 
 # The `scrub_log_text` rule presets, in published name order: the exact
@@ -894,7 +941,7 @@ class CompiledRedactor:
         salt: str | None = None,
         max_spans: int | None = None,
         max_input_chars: int | None = None,
-        on_limit_exceeded: Literal["throw", "redact"] = "throw",
+        on_limit_exceeded: LimitExceededAction = "throw",
         overflow_replacement: str | None = None,
     ) -> None: ...
     def __len__(self) -> int: ...

@@ -152,6 +152,27 @@ class TestNeutralization:
             assert out == expected, name
             assert not _refuses_utf8(out), f"{name} returned invalid UTF-8"
 
+    def test_a_capped_scan_refuses_an_oversized_surrogate_text_by_its_chars(self) -> None:
+        # The cap is read from the `str`'s own code-point count, so an
+        # oversized input holding lone surrogates is refused for its length
+        # instead of surfacing the boundary's UTF-8 failure: a caller that
+        # bounded its input must see the limit, never `UnicodeEncodeError`.
+        text = "\ud800" * 10
+        probes = (
+            lambda: tors.scrub_log_text(text, max_input_chars=4),
+            lambda: tors.scrub_pii(text, max_input_chars=4),
+            lambda: tors.scrub_secrets(text, max_input_chars=4),
+            lambda: tors.scrub_pii_report(text, max_input_chars=4),
+            lambda: tors.scrub_secrets_report(text, max_input_chars=4),
+        )
+        for probe in probes:
+            with pytest.raises(ValueError) as error:
+                probe()
+            assert getattr(error.value, "kind", None) == "input_limit_exceeded"
+        # And the redact answer is the replacement, never the surrogate text.
+        for scrub in (tors.scrub_log_text, tors.scrub_pii, tors.scrub_secrets):
+            assert scrub(text, max_input_chars=4, on_limit_exceeded="redact") == "***"
+
     def test_a_surrogate_bearing_input_never_returns_the_argument_object(self) -> None:
         text = "a\ud800b"
         assert tors.scrub_pii(text, []) is not text

@@ -233,6 +233,72 @@ tors.strip_controls("score\u200b: 4\u00a0great", mode="nonprintable")
 
 **Async**: `await tors.aio.strip_controls(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
 
+## Input limits on the scrubbers
+
+`tors.scrub_log_text`, `tors.scrub_pii`, `tors.scrub_secrets` and their
+`tors.aio` twins take the same input-limit options as
+[`tors.CompiledRedactor`](#torscompiledredactor), parsed by the same Rust
+module and the same boundary, so the two surfaces share one vocabulary and one
+fail-closed policy:
+
+```python
+LimitExceededAction = Literal["throw", "redact"]
+
+# Every scrubber, and its tors.aio twin, adds these keyword-only parameters.
+max_input_chars: int | None = None
+on_limit_exceeded: LimitExceededAction = "throw"
+overflow_replacement: str | None = None
+```
+
+- `max_input_chars=None` (the default) is unbounded, exactly the call made
+  without it: every existing caller keeps its result byte for byte.
+- The cap counts **Unicode scalar values** (a lone surrogate and an astral
+  scalar each count one), is inclusive, and is read from the `str`'s own
+  character count *before* the text crosses into the engine, so an oversized
+  input is never copied, never neutralized and never scanned.
+- It applies whatever `rules` selects, `rules=[]` included: the identity lane
+  still refuses rather than echoing an oversized text back.
+- `on_limit_exceeded="throw"` (the default) raises `ValueError` carrying
+  `.kind == "input_limit_exceeded"` and the message
+  `max_input_chars exceeded: more than N characters`: a character count only,
+  never a byte count.
+- `on_limit_exceeded="redact"` answers `overflow_replacement` (default
+  `"***"`) without reading the text, so the answer is never the argument and
+  never a partly scanned prefix. While `scrub_pii` and `scrub_secrets` emit
+  correlation tokens (`<head>~<digest>` or PII tags) for normal matches,
+  `scrub_log_text` masks matches with `"***"`; configure a distinct marker
+  (such as `"[too long]"`) if callers need to tell an overflow from a normal
+  redaction. A replacement longer than 64 KiB, or one configured under
+  `"throw"`, raises `ValueError` with `.kind == "refused"`.
+- The report twins (`tors.scrub_pii_report`, `tors.scrub_secrets_report`) take
+  `max_input_chars` only, and always refuse an oversized text: a report that
+  could not be completed must never look clean.
+
+Validation is ordered: argument types first, then `rules`/`families`/`salt`,
+then the limit options, then the cap, then the scan. A typo in a rule name is
+therefore always reported as that typo, never as a limit refusal.
+
+```python
+import tors
+
+tors.scrub_log_text("postgres://u:pw@h", max_input_chars=17)
+# 'postgres://u:***@h'
+tors.scrub_log_text("postgres://u:pw@h", max_input_chars=8)
+# ValueError: max_input_chars exceeded: more than 8 characters
+tors.scrub_secrets(
+    "AKIAIOSFODNN7EXAMPLE",
+    max_input_chars=4,
+    on_limit_exceeded="redact",
+    overflow_replacement="[too long]",
+)
+# '[too long]'
+tors.scrub_pii_report("a@b.co", max_input_chars=2)
+# ValueError: max_input_chars exceeded: more than 2 characters
+```
+
+**Async**: the `tors.aio` twins take the same options and enforce them in the
+worker thread (see [Async use](async.md)).
+
 ## `tors.scrub_pii`
 
 ```python
@@ -242,6 +308,9 @@ def scrub_pii(
     *,
     salt: str | None = None,
     families: Sequence[str] | None = None,
+    max_input_chars: int | None = None,
+    on_limit_exceeded: LimitExceededAction = "throw",
+    overflow_replacement: str | None = None,
 ) -> str: ...
 
 # PiiRuleName = Literal["contact_email", "contact_phone", "api_keys",
@@ -829,6 +898,7 @@ def scrub_pii_report(
     *,
     salt: str | None = None,
     families: Sequence[str] | None = None,
+    max_input_chars: int | None = None,
 ) -> ScrubPiiReport: ...
 ```
 
@@ -865,8 +935,11 @@ shared starts; a span END
 at the head boundary maps affinely to the head end, so the span text
 is exactly what the match ate). Empty input
 is the empty report: `{"text": "", "redacted": {}, "skipped": {},
-"spans": []}`. Salt, idempotence, and the surrogate boundary behave
-exactly as documented above.
+"spans": []}`. When `max_input_chars` is set and the text holds more Unicode
+scalar values than the cap, `scrub_pii_report` always refuses with
+`ValueError` carrying `.kind == "input_limit_exceeded"` (see
+[Input limits on the scrubbers](#input-limits-on-the-scrubbers)). Salt,
+idempotence, and the surrogate boundary behave exactly as documented above.
 
 **The salt trade-off, stated plainly.** `salt=None` resolves to ONE
 unified default tag, `"tors/scrub_pii/v1"`, for EVERY rule — the two
@@ -971,6 +1044,10 @@ def scrub_log_text(
         ]
     ]
     | None = None,
+    *,
+    max_input_chars: int | None = None,
+    on_limit_exceeded: LimitExceededAction = "throw",
+    overflow_replacement: str | None = None,
 ) -> str: ...
 
 #: The `rules=None` default: the eleven high-precision rules, in canonical
@@ -1442,6 +1519,9 @@ def scrub_secrets(
     | None = None,
     *,
     salt: str | None = None,
+    max_input_chars: int | None = None,
+    on_limit_exceeded: LimitExceededAction = "throw",
+    overflow_replacement: str | None = None,
 ) -> str: ...
 ```
 
@@ -1653,6 +1733,16 @@ around the replacement still running (see
 
 ### The report twin: `tors.scrub_secrets_report`
 
+```python
+def scrub_secrets_report(
+    text: str,
+    rules: SecretRulePreset | Sequence[SecretRuleName] | None = None,
+    *,
+    salt: str | None = None,
+    max_input_chars: int | None = None,
+) -> ScrubSecretsReport: ...
+```
+
 The same scrub for the
 same arguments (`report["text"] == scrub_secrets(...)` byte-exact) plus
 the accounting, `scrub_pii_report`'s shape with all three keys present
@@ -1661,7 +1751,11 @@ omitted) and `spans` (ordered by start, codepoint indices into the
 INPUT text, each `{"type": ..., "start": ..., "end": ...}`). The scan
 is one pass, so the spans are input coordinates with no offset mapping:
 `text[span["start"]:span["end"]]` re-derives the matched credential
-shape from the input directly. Empty input is the empty accounting.
+shape from the input directly. Empty input is the empty accounting. When
+`max_input_chars` is set and the text holds more Unicode scalar values than
+the cap, `scrub_secrets_report` always refuses with `ValueError` carrying
+`.kind == "input_limit_exceeded"` (see
+[Input limits on the scrubbers](#input-limits-on-the-scrubbers)).
 
 ```python
 # The full shapes are assembled at runtime: push protection scans the
@@ -3172,7 +3266,7 @@ class CompiledRedactor:
         salt: str | None = None,
         max_spans: int | None = None,
         max_input_chars: int | None = None,
-        on_limit_exceeded: Literal["throw", "redact"] = "throw",
+        on_limit_exceeded: LimitExceededAction = "throw",
         overflow_replacement: str | None = None,
     ) -> None: ...
     def __len__(self) -> int: ...

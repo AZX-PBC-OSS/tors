@@ -63,10 +63,11 @@ use tors::fold_impl;
 use tors::redactor_impl::{
     Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher, CompiledRedactor,
     CompiledRedactorOptions, KeyCaseFold, KeyMatch, KeyMatcherOptions, KeyMode, LimitPolicy,
-    MAX_RULES, MAX_SEGMENTS, QuoteMode, RedactTarget, RedactorError, RedactorErrorKind, Replace,
-    RuleSpec, RuleSpecKind, Seg, Validator,
+    MAX_RULES, MAX_SEGMENTS, QuoteMode, RedactTarget, RedactorError, Replace, RuleSpec,
+    RuleSpecKind, Seg, Validator,
 };
 
+use crate::core;
 use crate::core::{
     accepted, describe, json_of, parse_enum, parse_fold_mode, parse_json, resolve_fold_fullstop,
 };
@@ -623,32 +624,18 @@ struct RedactorSpec {
 }
 
 /// Resolve the spec's `on_limit_exceeded`/`overflow_replacement` pair into the
-/// engine's fail-closed policy.
-///
-/// The spec is closed, so a replacement configured under `"throw"`, or an
-/// unknown action, refuses the whole document: the combination has no meaning,
-/// and silently keeping one half of it would leave a config that does not do
-/// what it says. `"redact"` defaults to the `"***"` literal, never a rule's
-/// own replacement, because an unread input says nothing about which rules
-/// would have matched.
+/// engine's fail-closed policy, with the spec's own vocabulary for a bad value:
+/// the spec is closed, so a document that configures one half of the pair
+/// wrongly refuses whole (see [`core::parse_limit_policy`]).
 fn parse_limit_policy(
     on_limit_exceeded: Option<&str>,
     overflow_replacement: Option<String>,
 ) -> Result<LimitPolicy, CoreError> {
-    match on_limit_exceeded.unwrap_or("throw") {
-        "throw" => match overflow_replacement {
-            None => Ok(LimitPolicy::Throw),
-            Some(_) => Err(CoreError::invalid_spec(
-                "overflow_replacement requires on_limit_exceeded \"redact\"",
-            )),
-        },
-        "redact" => Ok(LimitPolicy::Redact(
-            overflow_replacement.unwrap_or_else(|| "***".to_owned()),
-        )),
-        other => Err(CoreError::invalid_spec(format!(
-            "on_limit_exceeded must be \"throw\" or \"redact\", not {other:?}"
-        ))),
-    }
+    core::parse_limit_policy(
+        on_limit_exceeded,
+        overflow_replacement.as_deref(),
+        ErrorCode::InvalidSpec,
+    )
 }
 
 /// A compiled rule set: parse once, scan many texts.
@@ -844,18 +831,7 @@ fn spans_document(
 
 /// Classify a scan refusal by the code the boundary reports.
 fn scan_error(error: RedactorError) -> CoreError {
-    match error.kind() {
-        RedactorErrorKind::SpanLimitExceeded => {
-            CoreError::span_limit_exceeded(error.message().to_owned())
-        }
-        RedactorErrorKind::CharLimitExceeded => {
-            CoreError::char_limit_exceeded(error.message().to_owned())
-        }
-        RedactorErrorKind::InputLimitExceeded => {
-            CoreError::input_limit_exceeded(error.message().to_owned())
-        }
-        RedactorErrorKind::Refused => CoreError::invalid_spec(error.message().to_owned()),
-    }
+    core::scrub_error(error, ErrorCode::InvalidSpec)
 }
 
 /// One redaction span in the wire documents.

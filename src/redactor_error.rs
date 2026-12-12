@@ -28,7 +28,7 @@ pub enum RedactorErrorKind {
     SpanLimitExceeded,
     /// A valid `max_chars` was exceeded while folding.
     CharLimitExceeded,
-    /// The text is longer than the compiled `max_input_chars` budget.
+    /// The text is longer than the configured `max_input_chars` budget.
     InputLimitExceeded,
 }
 

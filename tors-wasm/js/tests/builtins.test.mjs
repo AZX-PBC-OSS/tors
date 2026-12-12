@@ -13,6 +13,7 @@
  */
 
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 
 import {
   LOG_RULES_ALL,
@@ -1058,5 +1059,235 @@ test("explicit null rules, families, and salt select defaults, while wrong types
     refused("invalid_argument", () => scrubPiiReport("text", undefined, undefined, invalid));
     refused("invalid_argument", () => scrubSecrets("text", undefined, invalid));
     refused("invalid_argument", () => scrubPii("text", undefined, invalid));
+  }
+});
+
+// --- input limits -------------------------------------------------------
+
+test("the scrubbers bound their input and answer fail-closed past it", () => {
+  for (const surface of ["log", "secrets", "pii"]) {
+    const scrub = (text, limits) => {
+      if (surface === "log") {
+        return scrubLogText(text, "default", limits);
+      }
+      return surface === "secrets" ? scrubSecrets(text, null, null, limits) : scrubPii(text, null, null, null, limits);
+    };
+    // Unbounded and exactly-fits calls are the existing result, byte for byte.
+    const text = "secret AKIAIOSFODNN7EXAMPLE";
+    assert.equal(scrub(text, { maxInputChars: [...text].length }), scrub(text));
+    // The cap counts scalars: a valid surrogate pair is one, a lone surrogate one.
+    assert.equal(scrub("\u{1f510}a", { maxInputChars: 2 }), scrub("\u{1f510}a"));
+    refused("input_limit_exceeded", () => scrub("\u{1f510}ab", { maxInputChars: 2 }));
+    assert.equal(scrub("\ud800a", { maxInputChars: 2 }), "\ufffda");
+    refused("input_limit_exceeded", () => scrub("\ud800ab", { maxInputChars: 2 }));
+    // An empty selection is the identity lane and still enforces the cap.
+    refused("input_limit_exceeded", () => scrubLogText("four", [], { maxInputChars: 3 }));
+
+    refused("input_limit_exceeded", () => scrub(text, { maxInputChars: 8 }));
+    assert.equal(scrub(text, { maxInputChars: 8, onLimitExceeded: "redact" }), "***");
+    assert.equal(
+      scrub(text, {
+        maxInputChars: 8,
+        onLimitExceeded: "redact",
+        overflowReplacement: "[too long]",
+      }),
+      "[too long]",
+    );
+  }
+
+  // A report can never be fabricated from a text the scan did not examine.
+  for (const report of [scrubSecretsReport, scrubPiiReport]) {
+    const text = "secret AKIAIOSFODNN7EXAMPLE";
+    assert.deepEqual(report(text, null, null, null, { maxInputChars: 64 }), report(text));
+  }
+  refused("input_limit_exceeded", () =>
+    scrubSecretsReport(AWS_KEY, null, null, { maxInputChars: 4 }),
+  );
+  refused("input_limit_exceeded", () =>
+    scrubPiiReport("a@b.co", null, null, null, { maxInputChars: 4 }),
+  );
+});
+
+test("the limit options are a closed bag and are validated before the cap", () => {
+  const huge = "a".repeat(4096);
+  // An unknown key is refused rather than ignored, so a mistyped marker never
+  // silently becomes the "***" default.
+  refused("invalid_argument", () =>
+    scrubLogText(huge, null, { maxInputChars: 1, overflow_replacement: "*" }),
+  );
+  // A report has no overflow answer to configure.
+  refused("invalid_argument", () =>
+    scrubPiiReport(huge, null, null, null, { maxInputChars: 1, onLimitExceeded: "redact" }),
+  );
+  refused("invalid_argument", () => scrubLogText("text", null, { maxInputChars: "8" }));
+  refused("invalid_argument", () =>
+    scrubLogText("text", ["__nope__"], { maxInputChars: "8" }),
+  );
+  refused("invalid_argument", () =>
+    scrubLogText("text", null, { maxInputChars: 8, onLimitExceeded: "bogus" }),
+  );
+  refused("invalid_argument", () =>
+    scrubLogText("text", null, { maxInputChars: 8, overflowReplacement: "***" }),
+  );
+  refused("argument_not_utf8", () =>
+    scrubLogText("text", null, { maxInputChars: 8, onLimitExceeded: "redact", overflowReplacement: "\ud800" }),
+  );
+  // The replacement ceiling is UTF-8 bytes and is still validated by the
+  // empty-text call made before an oversized input is answered locally.
+  const atByteBudget = "é".repeat(32 * 1024);
+  assert.equal(
+    scrubLogText("text", null, {
+      maxInputChars: 1,
+      onLimitExceeded: "redact",
+      overflowReplacement: atByteBudget,
+    }),
+    atByteBudget,
+  );
+  refused("invalid_argument", () =>
+    scrubLogText(huge, null, {
+      maxInputChars: 1,
+      onLimitExceeded: "redact",
+      overflowReplacement: `${atByteBudget}é`,
+    }),
+  );
+  // An unusable cap is the module's own invalid_argument, and an invalid rule
+  // selection is reported ahead of the cap rather than hidden behind it.
+  for (const maxInputChars of [-1, 1.5, 2 ** 32, Number.NaN]) {
+    refused("invalid_argument", () => scrubLogText("text", null, { maxInputChars }));
+  }
+  refused("invalid_rule", () =>
+    scrubLogText(huge, ["__nope__"], { maxInputChars: 1 }),
+  );
+  refused("invalid_rule", () =>
+    scrubSecretsReport(huge, ["__nope__"], null, { maxInputChars: 1 }),
+  );
+  refused("invalid_rule", () =>
+    scrubPii(huge, null, null, ["__nope__"], { maxInputChars: 1 }),
+  );
+  refused("invalid_rule", () =>
+    scrubPiiReport(huge, null, null, ["__nope__"], { maxInputChars: 1 }),
+  );
+  refused("invalid_argument", () =>
+    scrubLogText(huge, null, { maxInputChars: 1, onLimitExceeded: "bogus" }),
+  );
+});
+
+test("every scrubber rejects an invalid numeric cap", () => {
+  const calls = [
+    () => scrubLogText("text", null, { maxInputChars: -1 }),
+    () => scrubSecrets("text", null, null, { maxInputChars: -1 }),
+    () => scrubSecretsReport("text", null, null, { maxInputChars: -1 }),
+    () => scrubPii("text", null, null, null, { maxInputChars: -1 }),
+    () => scrubPiiReport("text", null, null, null, { maxInputChars: -1 }),
+  ];
+  for (const call of calls) {
+    const error = refused("invalid_argument", call);
+    assert.match(error.message, /max_input_chars/);
+  }
+});
+
+test("rule and family errors precede an invalid numeric cap", () => {
+  // Numeric validation is a limit-option concern, not an argument-type concern: a
+  // caller with two configuration mistakes must still see the rule selection first.
+  const calls = [
+    () => scrubLogText("text", ["__nope__"], { maxInputChars: -1 }),
+    () => scrubSecrets("text", ["__nope__"], null, { maxInputChars: -1 }),
+    () => scrubSecretsReport("text", ["__nope__"], null, { maxInputChars: -1 }),
+    () => scrubPii("text", ["__nope__"], null, null, { maxInputChars: -1 }),
+    () => scrubPiiReport("text", ["__nope__"], null, null, { maxInputChars: -1 }),
+  ];
+  for (const call of calls) {
+    refused("invalid_rule", call);
+  }
+  refused("invalid_rule", () =>
+    scrubPii("text", null, null, ["__nope__"], { maxInputChars: -1 }),
+  );
+  refused("invalid_rule", () =>
+    scrubPiiReport("text", null, null, ["__nope__"], { maxInputChars: -1 }),
+  );
+});
+
+test("an oversized text is refused without copying it into WASM", () => {
+  const MiB = 1024 * 1024;
+  // Sized to dwarf the module's own growth while keeping the uncapped control
+  // (a full multi-round chain over the whole text) cheap enough to run per test.
+  const huge = "a".repeat(8 * MiB);
+  const before = process.memoryUsage();
+  refused("input_limit_exceeded", () => scrubLogText(huge, null, { maxInputChars: 8 }));
+  refused("input_limit_exceeded", () => scrubSecrets(huge, null, null, { maxInputChars: 8 }));
+  refused("input_limit_exceeded", () => scrubPii(huge, null, null, null, { maxInputChars: 8 }));
+  refused("input_limit_exceeded", () =>
+    scrubSecretsReport(huge, null, null, { maxInputChars: 8 }),
+  );
+  assert.equal(scrubLogText(huge, null, { maxInputChars: 8, onLimitExceeded: "redact" }), "***");
+  const after = process.memoryUsage();
+  assert.ok(
+    after.external - before.external < 8 * MiB,
+    `pre-WASM short-circuit grew external memory by ${((after.external - before.external) / MiB).toFixed(1)} MiB`,
+  );
+
+  // Positive control: the same string with no cap crosses into the module.
+  const controlBefore = process.memoryUsage();
+  assert.equal(scrubLogText(huge).length, huge.length);
+  assert.ok(
+    process.memoryUsage().external - controlBefore.external >= 8 * MiB,
+    "expected the uncapped call to copy the text into WASM",
+  );
+});
+
+test("the JS pre-copy cap stays in lockstep with the raw WASM module", () => {
+  const rawModule = createRequire(import.meta.url)("../dist/pkg/tors_wasm.cjs");
+  const rawCode = (call) => {
+    try {
+      call();
+    } catch (thrown) {
+      assert.equal(typeof thrown, "string");
+      return JSON.parse(thrown).code;
+    }
+    return assert.fail("expected raw WASM call to throw");
+  };
+
+  const text = `secret ${AWS_KEY}`;
+  const limit = 8;
+  const cases = [
+    [
+      "scrubLogText",
+      (limits) => scrubLogText(text, null, limits),
+      (action) => rawModule.scrub_log_text_with_limit(text, null, limit, action, null),
+    ],
+    [
+      "scrubPii",
+      (limits) => scrubPii(text, null, null, null, limits),
+      (action) => rawModule.scrub_pii_with_limit(text, null, null, null, limit, action, null),
+    ],
+    [
+      "scrubSecrets",
+      (limits) => scrubSecrets(text, null, null, limits),
+      (action) => rawModule.scrub_secrets_with_limit(text, null, null, limit, action, null),
+    ],
+  ];
+
+  for (const [name, wrapped, raw] of cases) {
+    const rawRedacted = raw("redact");
+    assert.equal(rawRedacted, "***", `${name} raw default redact replacement`);
+    assert.equal(
+      wrapped({ maxInputChars: limit, onLimitExceeded: "redact" }),
+      rawRedacted,
+      `${name} wrapper matches raw redact replacement`,
+    );
+
+    const wrappedError = refused("input_limit_exceeded", () =>
+      wrapped({ maxInputChars: limit }),
+    );
+    assert.equal(
+      wrappedError.message,
+      `text is longer than maxInputChars (${limit})`,
+      `${name} pre-copy throw message`,
+    );
+    assert.equal(
+      wrappedError.code,
+      rawCode(() => raw("throw")),
+      `${name} wrapper matches raw throw error code`,
+    );
   }
 });

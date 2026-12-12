@@ -52,7 +52,12 @@ control stripping, HTML extraction, and redaction scrubbers (`strip_controls`,
 `scrub_secrets`/`scrub_secrets_report` —
 `scrub_log_text` runs its whole chain to a bounded fixed point inside the
 one detached transform, failing closed to `"***"` if the value is still
-changing when the round cap is reached), the evasion-folding pair
+changing when the round cap is reached; all five take `max_input_chars`, and
+the three scrubbers also take `on_limit_exceeded`/`overflow_replacement`,
+exactly as their sync spellings do. An oversized call still runs in the worker
+thread, but it is refused or answered fail-closed before the text is borrowed
+or copied into Rust: the cap comes from the `str`'s own length), the
+evasion-folding pair
 `strip_invisible`/`fold_with_offsets` (one detached pass that can allocate
 the whole folded output, plus the O(text) offset vector beside it), the
 bounds reporters `word_bounds`/`sentence_bounds` (their marshalling band at

@@ -24,7 +24,7 @@ pub enum ErrorCode {
     SpanLimitExceeded,
     /// Folded output exceeded a valid `max_chars` cap.
     CharLimitExceeded,
-    /// Input is longer than the compiled `max_input_chars` budget.
+    /// Input is longer than the configured `max_input_chars` budget.
     InputLimitExceeded,
     /// Internal failure not attributable to caller input.
     Internal,

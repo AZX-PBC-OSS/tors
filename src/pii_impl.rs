@@ -372,6 +372,9 @@ use std::collections::HashMap;
 use memchr::{memchr, memchr_iter};
 use sha2::{Digest, Sha256};
 
+use crate::limit_impl::{self, LimitPolicy};
+use crate::redactor_error::RedactorError;
+
 /// tors's documented default digest salt for EVERY `scrub_pii` rule —
 /// the two contact rules, the keys rule and the four opt-in structured
 /// rules share this one unified tag, so there is deliberately no
@@ -4286,6 +4289,26 @@ pub fn scrub_pii<'a>(text: &'a str, rules: PiiRules, salt: &str) -> Cow<'a, str>
     )
 }
 
+/// Scrub `text` under an input cap and a fail-closed overflow policy, the
+/// additive sibling of [`scrub_pii`] for callers that bound the text they
+/// accept.
+///
+/// The cap is enforced before any pass runs, so `rules=[]` (the identity
+/// lane) still refuses an oversized text. Past the cap under
+/// [`LimitPolicy::Redact`] the answer is the policy's own replacement, owned
+/// and never borrowed from the argument.
+pub fn scrub_pii_with_limit<'a>(
+    text: &'a str,
+    rules: PiiRules,
+    salt: &str,
+    max_input_chars: Option<usize>,
+    limit_policy: &LimitPolicy,
+) -> Result<Cow<'a, str>, RedactorError> {
+    limit_impl::scrub_with_limit(text, max_input_chars, limit_policy, |text| {
+        scrub_pii(text, rules, salt)
+    })
+}
+
 /// Map a position in a pass's OUTPUT back to the pass's input, through
 /// that pass's recorded edits: a position in copied material shifts by
 /// the cumulative delta; a position inside a token's verbatim head maps
@@ -4541,6 +4564,22 @@ pub fn scrub_pii_report(text: &str, rules: PiiRules, salt: &str) -> ScrubReport 
     }
 }
 
+/// Scrub `text` exactly as [`scrub_pii`] would for the same arguments,
+/// refusing a text past `max_input_chars`.
+///
+/// The cap is enforced before any pass runs, and it always refuses: an
+/// accounting assembled from text no pass examined would describe redactions
+/// that never happened.
+pub fn scrub_pii_report_with_limit(
+    text: &str,
+    rules: PiiRules,
+    salt: &str,
+    max_input_chars: Option<usize>,
+) -> Result<ScrubReport, RedactorError> {
+    limit_impl::refuse_input_over_limit(text, max_input_chars)?;
+    Ok(scrub_pii_report(text, rules, salt))
+}
+
 /// The hyphen-denied table heads, spelled INDEPENDENTLY of
 /// [`KeyGrammar::allows_hyphen_left`] so the exhaustive boundary tests in
 /// this module and in `secret_impl` fail when a row's flag is mistyped
@@ -4585,6 +4624,51 @@ mod tests {
 
     fn digest(salt: &str, matched: &str) -> String {
         token_digest(salt, matched)
+    }
+
+    #[test]
+    fn the_input_limit_sibling_bounds_the_identity_lane_and_the_report_always_refuses() {
+        let text = "contact ana@example.com";
+        let policy = LimitPolicy::Redact("***".to_owned());
+        let empty = PiiRules {
+            email: false,
+            phone: false,
+            keys: false,
+            key_families: KEY_FAMILY_MASK_ALL,
+            structured: StructuredRules::NONE,
+        };
+        assert_eq!(
+            scrub_pii_with_limit(text, PiiRules::BOTH, "", None, &LimitPolicy::Throw)
+                .expect("unbounded"),
+            scrub_pii(text, PiiRules::BOTH, "")
+        );
+        let error = scrub_pii_with_limit(text, empty, "", Some(4), &LimitPolicy::Throw)
+            .expect_err("over the cap");
+        assert_eq!(
+            error.kind(),
+            crate::redactor_error::RedactorErrorKind::InputLimitExceeded
+        );
+        let answer =
+            scrub_pii_with_limit(text, empty, "", Some(4), &policy).expect("the policy answers");
+        assert!(
+            matches!(answer, Cow::Owned(_)),
+            "an unread input is never borrowed"
+        );
+        assert_eq!(answer, "***");
+        // A report has no overflow policy: the cap always refuses.
+        assert_eq!(
+            scrub_pii_report_with_limit(text, PiiRules::BOTH, "", None)
+                .expect("unbounded")
+                .text,
+            scrub_pii_report(text, PiiRules::BOTH, "").text
+        );
+        let error = scrub_pii_report_with_limit(text, PiiRules::BOTH, "", Some(4))
+            .err()
+            .expect("over the cap");
+        assert_eq!(
+            error.kind(),
+            crate::redactor_error::RedactorErrorKind::InputLimitExceeded
+        );
     }
 
     #[test]
