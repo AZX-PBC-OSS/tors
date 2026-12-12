@@ -2105,6 +2105,160 @@ class TestPdfClassifyEvidence:
         assert selected.page_kinds == [PageKind.TEXT]
         assert [page.page_index for page in selected.pages] == [1]
 
+    @classmethod
+    def _shared_form_dag_pdf(
+        cls,
+        depth: int,
+        leaf_content: bytes,
+        leaf_image: bytes | None = None,
+    ) -> bytes:
+        first_form_id = 4
+        leaf_form_id = first_form_id + depth
+        leaf_image_id = leaf_form_id + 1 if leaf_image is not None else None
+        page_content_id = leaf_form_id + (2 if leaf_image is not None else 1)
+
+        objects: list[bytes] = [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            (
+                f"<< /Type /Page /Parent 2 0 R "
+                f"/Resources << /XObject << /F0 {first_form_id} 0 R >> >> "
+                f"/MediaBox [0 0 612 792] /Contents {page_content_id} 0 R >>"
+            ).encode("ascii"),
+        ]
+        for level in range(depth):
+            next_id = first_form_id + level + 1
+            body = b"/Next Do\n/Next Do"
+            objects.append(
+                (
+                    f"<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] "
+                    f"/Resources << /XObject << /Next {next_id} 0 R >> >> "
+                    f"/Length {len(body)} >>\nstream\n"
+                ).encode("ascii")
+                + body
+                + b"\nendstream"
+            )
+
+        if leaf_image_id is not None:
+            leaf_header = (
+                f"<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] "
+                f"/Resources << /XObject << /Im0 {leaf_image_id} 0 R >> >> "
+                f"/Length {len(leaf_content)} >>\nstream\n"
+            )
+        else:
+            leaf_header = (
+                f"<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] "
+                f"/Length {len(leaf_content)} >>\nstream\n"
+            )
+        objects.append(leaf_header.encode("ascii") + leaf_content + b"\nendstream")
+        if leaf_image is not None:
+            objects.append(leaf_image)
+        objects.append(cls._stream_obj(b"/F0 Do"))
+        return _objects_pdf(objects)
+
+    def test_shared_form_xobject_dag_fails_closed_across_classify_and_layout(self) -> None:
+        """A depth-24 binary shared-Form DAG fails closed deterministically
+        naming page 0 on `pdf_classify`, `page_layout`, and `page_images` for
+        both an empty leaf and a 2x2 zero-area image leaf."""
+        from tors.documents import page_images, page_layout
+
+        empty_leaf = self._shared_form_dag_pdf(24, b"")
+        zero_area_leaf = self._shared_form_dag_pdf(
+            24,
+            b"q 0 0 0 0 0 0 cm /Im0 Do Q",
+            leaf_image=self._jbig2_image_obj(2, 2),
+        )
+        for blob in (empty_leaf, zero_area_leaf):
+            with pytest.raises(ValueError, match=r"page 0"):
+                pdf_classify(data=blob)
+            with pytest.raises(ValueError, match=r"page 0"):
+                page_layout(data=blob)
+            with pytest.raises(ValueError, match=r"page 0"):
+                page_images(data=blob)
+
+    def test_repeated_form_xobject_paints_within_budget_recover_as_scanned(self) -> None:
+        """Legitimate repeated Form XObject paints within the expansion ceiling
+        still recover an undecodable raster scan cleanly."""
+        from tors.documents import PageKind
+
+        blob = _objects_pdf(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R "
+                b"/Resources << /XObject << /F0 4 0 R >> >> "
+                b"/MediaBox [0 0 612 792] /Contents 6 0 R >>",
+                self._form_obj(_FULL_PAGE_SCAN, xobject_id=5),
+                self._jbig2_image_obj(),
+                self._stream_obj(b"\n".join([b"/F0 Do"] * 20)),
+            ]
+        )
+        cls = pdf_classify(data=blob)
+        assert cls.page_kinds == [PageKind.SCANNED]
+        assert cls.pages[0].reason == "no_text_layer_present"
+        assert cls.pages_needing_ocr == [0]
+
+    def test_contents_array_skips_corrupt_member_alongside_empty_or_scan_sibling(self) -> None:
+        """In a `/Contents` array, a corrupt member stream is skipped by the
+        engine rather than failing the page: paired with an empty sibling it
+        stays empty, and paired with a valid scan stream it recovers as scanned."""
+        from tors.documents import PageKind
+
+        junk = b"this is not zlib data"
+        broken = (
+            f"<< /Length {len(junk)} /Filter /FlateDecode >>\nstream\n".encode("ascii")
+            + junk
+            + b"\nendstream"
+        )
+        empty_sibling = _objects_pdf(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                b"/Contents [4 0 R 5 0 R] >>",
+                self._stream_obj(b""),
+                broken,
+            ]
+        )
+        empty_cls = pdf_classify(data=empty_sibling)
+        assert empty_cls.page_kinds == [PageKind.EMPTY]
+        assert empty_cls.pages_needing_ocr == []
+
+        scan_sibling = _objects_pdf(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R "
+                b"/Resources << /XObject << /Im0 4 0 R >> >> "
+                b"/MediaBox [0 0 612 792] /Contents [5 0 R 6 0 R] >>",
+                self._jbig2_image_obj(),
+                broken,
+                self._stream_obj(_FULL_PAGE_SCAN),
+            ]
+        )
+        scan_cls = pdf_classify(data=scan_sibling)
+        assert scan_cls.page_kinds == [PageKind.SCANNED]
+        assert scan_cls.pages[0].reason == "no_text_layer_present"
+        assert scan_cls.pages_needing_ocr == [0]
+
+    def test_overlapping_undecodable_draws_sum_areas_across_paints(self) -> None:
+        """Drawn raster areas are summed across paints (including overlaps): on
+        a 612x792 page, 12 stacked 20x20 pt draws sum to 0.99% (empty) while
+        13 stacked draws sum to 1.07% (scanned) despite a 0.08% union."""
+        from tors.documents import PageKind
+
+        image = self._jbig2_image_obj(20, 20)
+        draw = b"q 20 0 0 20 50 50 cm /Im0 Do Q"
+
+        below = pdf_classify(data=_content_pdf(b"\n".join([draw] * 12), image=image))
+        assert below.page_kinds == [PageKind.EMPTY]
+        assert below.pages_needing_ocr == []
+
+        above = pdf_classify(data=_content_pdf(b"\n".join([draw] * 13), image=image))
+        assert above.page_kinds == [PageKind.SCANNED]
+        assert above.pages[0].reason == "no_text_layer_present"
+        assert above.pages_needing_ocr == [0]
+
     def test_recovered_scans_join_a_selection_and_the_awaitable_twin(self) -> None:
         """A document of a text page, an undecodable scan, and a blank page
         reports the same verdicts through the selection and through

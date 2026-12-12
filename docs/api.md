@@ -11836,15 +11836,17 @@ the 0-based page index
 decode failures instead of returning an error, so an undecodable image contributes
 no measured area and `image_area_ratio` is `0.0` when none of the page's rasters
 can be decoded. A textless page the
-engine therefore calls `"empty"` whose MediaBox-clipped drawn raster boxes,
-counting only images at least two pixels wide and tall, cover at least a
-hundredth of the page is reported as the scan it is (`"scanned"` with reason
-`"no_text_layer_present"`) and enters `pages_needing_ocr`, its measured signals
-unchanged. Genuine blank pages, unused image resources, sub-threshold or
-off-page boxes, zero-area matrices, and images with a pixel dimension below two
-stay `"empty"`. Errors returned by the handle or MediaBox reads fail closed with
-page context; the handle API's existing best-effort degradation for
-content-operator syntax damage and skipped Form XObjects still yields no boxes.
+engine therefore calls `"empty"` whose MediaBox-clipped drawn raster box areas,
+summed over paints (including overlaps) and counting only images at least two
+pixels wide and tall, cover at least a hundredth of the page is reported as the
+scan it is (`"scanned"` with reason `"no_text_layer_present"`) and enters
+`pages_needing_ocr`, its measured signals unchanged. Genuine blank pages, unused
+image resources, sub-threshold or off-page boxes, zero-area matrices, and images
+with a pixel dimension below two stay `"empty"`. Errors returned by the handle
+or MediaBox reads, including pages that exceed the Form XObject expansion
+ceiling, fail closed with page context; the handle API's existing best-effort
+degradation for skipped `/Contents` array members, content-operator syntax
+damage, and skipped Form XObjects still yields no boxes.
 `backend=`/`max_bytes=` follow the family's shared lane
 note in the [`pdf_extract`](#torsdocumentspdf_extract) section above: auto/oxide
 run pdf_oxide byte-identically, `backend="anydoc"` the capability refusal
@@ -12406,10 +12408,10 @@ field is the decode-based measurement: an image whose codec or payload cannot be
 decoded contributes no area, so it is `0.0` when none of the page's rasters can be
 decoded, even though the page paints them. The
 verdict and `reason` therefore also read the page's drawn image boxes: a textless page
-the engine called `"empty"` whose MediaBox-clipped drawn raster boxes, counting
-only images at least two pixels wide and tall, cover at least a hundredth of the
-page is reported as `"scanned"` with reason `"no_text_layer_present"` while
-`image_area_ratio` keeps reporting what the engine measured.
+the engine called `"empty"` whose MediaBox-clipped drawn raster box areas, summed over
+paints (including overlaps) and counting only images at least two pixels wide and tall,
+cover at least a hundredth of the page is reported as `"scanned"` with reason
+`"no_text_layer_present"` while `image_area_ratio` keeps reporting what the engine measured.
 
 Attributes:
 

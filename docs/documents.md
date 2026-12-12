@@ -217,16 +217,18 @@ The rules in brief:
   swallows image decode failures instead of returning an error, so an
   undecodable image contributes no measured area and `image_area_ratio` is `0.0`
   when none of the page's rasters can be decoded. A textless page the engine
-  therefore calls `"empty"`
-  whose MediaBox-clipped drawn raster boxes, counting only images at least two
+  therefore calls `"empty"` whose MediaBox-clipped drawn raster box areas,
+  summed over paints (including overlaps) and counting only images at least two
   pixels wide and tall, cover at least a hundredth of the page is reported as
   the scan it is (`"scanned"` with reason `"no_text_layer_present"`) and enters
   `pages_needing_ocr`, its measured signals unchanged. Genuine blank pages,
   unused image resources, sub-threshold or off-page boxes, zero-area matrices,
   and images with a pixel dimension below two stay `"empty"`. Errors returned
-  by the handle or MediaBox reads fail closed with page context; the handle
-  API's existing best-effort degradation for content-operator syntax damage
-  and skipped Form XObjects still yields no boxes. `pages=` (an `int`, a list, or a half-open
+  by the handle or MediaBox reads, including pages that exceed the Form XObject
+  expansion ceiling, fail closed with page context; the handle API's existing
+  best-effort degradation for skipped `/Contents` array members,
+  content-operator syntax damage, and skipped Form XObjects still yields no
+  boxes. `pages=` (an `int`, a list, or a half-open
   `(start, stop)` tuple) classifies only the selected 0-based pages, normalized
   into document order like `pdf_page_markdown`'s selection; unselected pages,
   damaged ones included, are never inspected. `page_count` stays the total

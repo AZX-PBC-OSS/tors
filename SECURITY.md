@@ -114,6 +114,23 @@ When reporting, include:
    mitigates rather than mathematically eliminates stack exhaustion.
    Deployments parsing untrusted PDFs should isolate PDF parsing in a
    dedicated worker process or sandbox alongside these seam protections.
+   A second upstream `pdf_oxide 0.3.78` resource-exhaustion class is guarded at
+   the same seam: `PdfDocument::page_image_handles` recurses into Form XObjects
+   with a per-path cycle stack (depth 100) and no total visit or handle budget,
+   so a shared-Form DAG can expand exponentially in visit count and allocated
+   image handles. Every production caller in `src/pdf_impl.rs`
+   (`drawn_raster_area_ratio`, `page_has_drawn_raster`, `read_page_layout`, and
+   `page_images_one`) routes through `bounded_page_image_handles`, which takes
+   an O(1) fast path when a page declares no Form XObjects and otherwise counts
+   the exact Form XObject expansion in O(V + E) time via memoized DFS, failing
+   closed with `InvalidPdf` (`ValueError`) once a page exceeds 4,096 Form
+   XObject visits or 16,384 image handles. On encrypted documents (where
+   `pdf_oxide` does not expose Form stream decryption publicly), the guard
+   inspects the unencrypted `/Resources -> /XObject` graph alongside the
+   decrypted page content stream and bounds page-level Form `Do` calls to 4,096
+   and Form resource-graph nesting depth to 8; a shallow encrypted Form graph
+   with high fan-out inside encrypted Form streams remains a residual until
+   upstream `pdf_oxide` adds an internal expansion budget.
    The `documents_markdown`
    fuzz target is built, committed, and type-checked on every PR as the
    repro/differential harness (its PDF conversions are checked against
