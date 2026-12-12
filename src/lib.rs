@@ -640,6 +640,14 @@ pub mod pdf_impl;
 // type crosses into it.
 #[cfg(feature = "documents")]
 pub(crate) mod pdf_page_analysis_impl;
+// The three crate-private leaves under the documents surface: they depend on no
+// document type (only std, memchr, encoding_rs, chardetng, and flate2), so the
+// MSG engine can read bounded input and decode HTML bytes without the documents
+// module, which is what keeps the two modules acyclic.
+#[cfg(feature = "documents")]
+pub(crate) mod bounded_io;
+#[cfg(feature = "documents")]
+pub(crate) mod html_encoding;
 #[cfg(feature = "full")]
 pub mod pipeline_impl;
 #[cfg(feature = "full")]
@@ -648,6 +656,8 @@ pub mod random_impl;
 pub mod rank_fusion_impl;
 #[cfg(feature = "documents")]
 mod xlsx_temporal;
+#[cfg(feature = "documents")]
+pub(crate) mod zip_audit;
 // The generated Unicode 17.0.0 simple case-folding table shared by
 // `key_matcher_impl` and `search_impl`: pure data and one lookup, so it rides
 // on `redaction`, which `full` includes.

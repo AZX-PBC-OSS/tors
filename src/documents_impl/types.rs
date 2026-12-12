@@ -1,0 +1,1200 @@
+//! The documents surface's shared vocabulary: the format kinds, the result and
+//! error types, conversion and structure options, the page-geometry unit, the
+//! resource ceilings, and the per-format structure payloads. Values only: the
+//! routing, reading, and rendering that consume them live in the parent module
+//! and its submodules.
+
+use std::sync::Arc;
+
+use anydoc::Format;
+
+use self::DocumentError::{Convert, Io};
+use crate::msg_impl;
+use crate::pdf_impl;
+
+/// The working-format vocabulary: anydoc's `Format` (which also names the
+/// OOXML container variants: `docm`/`xlsm`/`xlsb`/`ppsx` map onto these),
+/// plus HTML (XHTML included: it is HTML's XML serialization on the same
+/// engine, which no anydoc parser reads and the lane's own engine serves)
+/// and Outlook `.msg` (the crate's own MS-OXMSG engine). The names are the
+/// `format=`/`Format::from_extension` vocabulary and the spelling the
+/// resolved format is reported back as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Pdf,
+    Html,
+    Doc,
+    Docx,
+    Excel,
+    Ppt,
+    Pptx,
+    Rtf,
+    Odt,
+    Ods,
+    Odp,
+    Epub,
+    Csv,
+    Msg,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Pdf => "pdf",
+            Kind::Html => "html",
+            Kind::Doc => "doc",
+            Kind::Docx => "docx",
+            Kind::Excel => "xlsx",
+            Kind::Ppt => "ppt",
+            Kind::Pptx => "pptx",
+            Kind::Rtf => "rtf",
+            Kind::Odt => "odt",
+            Kind::Ods => "ods",
+            Kind::Odp => "odp",
+            Kind::Epub => "epub",
+            Kind::Csv => "csv",
+            Kind::Msg => "msg",
+        }
+    }
+
+    /// Resolve an explicit format name: HTML's, XHTML's, and TSV's names
+    /// route here (HTML/XHTML have no anydoc parser and ride this lane's
+    /// own engine: XHTML is HTML's XML serialization, and its
+    /// `<?xml …?>` prologue is the one prefix variant the content marker
+    /// knows how to skip; TSV is the delimiter-separated family's other
+    /// half: anydoc's csv parser is delimiter-separated, and the content
+    /// heuristic already resolves TSV bytes, so the name is vocabulary
+    /// sugar mapping onto the csv kind), everything else through anydoc's
+    /// `from_extension` (which also maps the container variants:
+    /// `docm` → Docx, `xlsm`/`xlsb` → Excel, `ppsx` → Pptx).
+    pub fn from_name(named: &str) -> Option<Kind> {
+        let spelled = named.trim_start_matches('.').trim();
+        if spelled.eq_ignore_ascii_case("html")
+            || spelled.eq_ignore_ascii_case("htm")
+            || spelled.eq_ignore_ascii_case("xhtml")
+        {
+            return Some(Kind::Html);
+        }
+        if spelled.eq_ignore_ascii_case("tsv") {
+            return Some(Kind::Csv);
+        }
+        // anydoc has no .msg reader, so the vocabulary names it here; the
+        // engine is this crate's own (see `msg_impl`).
+        if spelled.eq_ignore_ascii_case("msg") {
+            return Some(Kind::Msg);
+        }
+        Format::from_extension(spelled).map(Kind::from_anydoc)
+    }
+
+    /// Whether this format can be packaged as a ZIP container (OOXML, ODF, or
+    /// EPUB). Exhaustive so adding a new [`Kind`] must declare its container
+    /// family.
+    pub(super) fn is_zip_container(self) -> bool {
+        match self {
+            Kind::Docx
+            | Kind::Excel
+            | Kind::Pptx
+            | Kind::Odt
+            | Kind::Ods
+            | Kind::Odp
+            | Kind::Epub => true,
+            Kind::Pdf | Kind::Html | Kind::Doc | Kind::Ppt | Kind::Rtf | Kind::Csv | Kind::Msg => {
+                false
+            }
+        }
+    }
+
+    pub(super) fn from_anydoc(format: Format) -> Kind {
+        match format {
+            Format::Pdf => Kind::Pdf,
+            Format::Docx => Kind::Docx,
+            Format::Doc => Kind::Doc,
+            Format::Excel => Kind::Excel,
+            Format::Ppt => Kind::Ppt,
+            Format::Pptx => Kind::Pptx,
+            Format::Rtf => Kind::Rtf,
+            Format::Odt => Kind::Odt,
+            Format::Ods => Kind::Ods,
+            Format::Odp => Kind::Odp,
+            Format::Epub => Kind::Epub,
+            Format::Csv => Kind::Csv,
+        }
+    }
+
+    pub(super) fn to_anydoc(self) -> Option<Format> {
+        match self {
+            Kind::Pdf => Some(Format::Pdf),
+            Kind::Docx => Some(Format::Docx),
+            Kind::Doc => Some(Format::Doc),
+            Kind::Excel => Some(Format::Excel),
+            Kind::Ppt => Some(Format::Ppt),
+            Kind::Pptx => Some(Format::Pptx),
+            Kind::Rtf => Some(Format::Rtf),
+            Kind::Odt => Some(Format::Odt),
+            Kind::Ods => Some(Format::Ods),
+            Kind::Odp => Some(Format::Odp),
+            Kind::Epub => Some(Format::Epub),
+            Kind::Csv => Some(Format::Csv),
+            Kind::Html | Kind::Msg => None,
+        }
+    }
+}
+
+/// One completed conversion: the format it actually was (the sniffed or
+/// explicit format name: the caller may have passed `format=None` and wants
+/// to know what came back) and the converted output (markdown for
+/// `to_markdown`, plain text for `to_text`).
+#[derive(Debug)]
+pub struct Converted {
+    pub format: &'static str,
+    pub output: String,
+}
+
+/// One fused HTML extraction: the document's own title (`None` when it has
+/// none) and its boilerplate-stripped GFM markdown, both taken from one
+/// read of one byte buffer (see [`crate::documents_impl::html_extract`]).
+#[derive(Debug)]
+pub struct HtmlExtracted {
+    pub title: Option<String>,
+    pub markdown: String,
+}
+
+/// Why a conversion could not run. The binding layer maps `Io` to `OSError`,
+/// `NeedsOcr` to the payload's `NeedsOcrError` (carrying the page list), and
+/// everything else to `ValueError`.
+#[derive(Debug)]
+pub enum DocumentError {
+    /// The file could not be read.
+    Io(std::io::Error),
+    /// `format=None` and neither the content markers nor the extension named
+    /// a known format, or an explicit format name is not in the vocabulary.
+    UnknownFormat(String),
+    /// The forced backend cannot read this format (`Backend::Oxide` on
+    /// anything but PDF and the OOXML/legacy office family;
+    /// `Backend::Anydoc` on HTML and MSG).
+    UnsupportedBackend {
+        format: &'static str,
+        backend: &'static str,
+    },
+    /// The `pages=` selection is invalid for this conversion: a non-PDF
+    /// format, the `anydoc` PDF lane, or (from `pdf_impl`) an out-of-range
+    /// or empty selection.
+    Pages(String),
+    /// `exclude_tags=` was given for a non-HTML conversion. The HTML lane
+    /// is the only one with an element tree to exclude from, so on any
+    /// other format the exclusion could only be ignored: never silently.
+    ExcludeTags(String),
+    /// anydoc's page-precise signal that these pages are image-only and need
+    /// OCR: routing information, not a generic failure: the caller's chain
+    /// should send this document to its OCR stage. `pages` holds 0-based
+    /// page indices (the surface-wide convention; anydoc's 1-based numbers
+    /// are re-based once, in `anydoc_error`, where the engine's answer
+    /// crosses the seam).
+    NeedsOcr { pages: Vec<u32>, page_count: u32 },
+    /// The document is not convertible: malformed, encrypted, over a
+    /// resource limit, a required part missing, or an engine parse failure.
+    Convert(String),
+}
+
+/// The error text: byte-equal to the strings the binding layer raises on
+/// the Python side, so a Rust caller `?`-ing into `Box<dyn Error>`/anyhow
+/// sees exactly what the payload's user sees (the payload's mapping arms
+/// carry the same strings; its `UnknownFormat`/`Pages`/`Convert` arms
+/// could now collapse onto `to_string()`: noted for that crate, not
+/// changed here).
+impl std::fmt::Display for DocumentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Io(io) => write!(f, "{io}"),
+            DocumentError::UnknownFormat(what) => write!(f, "{what}"),
+            DocumentError::UnsupportedBackend { format, backend } => write!(
+                f,
+                "backend {backend:?} cannot read format {format:?}: use backend='auto'"
+            ),
+            DocumentError::Pages(what) => write!(f, "{what}"),
+            DocumentError::ExcludeTags(what) => write!(f, "{what}"),
+            DocumentError::NeedsOcr { pages, page_count } => write!(
+                f,
+                "pages {} of {page_count} need OCR (indices are 0-based, like pages=): \
+                 route this document to an OCR stage",
+                pages
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Convert(what) => write!(f, "{what}"),
+        }
+    }
+}
+
+impl std::error::Error for DocumentError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Io(io) => Some(io),
+            DocumentError::UnknownFormat(_)
+            | DocumentError::UnsupportedBackend { .. }
+            | DocumentError::Pages(_)
+            | DocumentError::ExcludeTags(_)
+            | DocumentError::NeedsOcr { .. }
+            | Convert(_) => None,
+        }
+    }
+}
+
+/// One `page_geometry` entry: a unit's declared render box, in points —
+/// the shared core type. `pdf_impl::PageBox` (the PDF probe's own unit)
+/// maps into it, and the payload crate exposes it as the native
+/// `PageGeometry` pyclass; the fields are the same law on every lane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageGeometry {
+    /// The unit's render width in points. PDF: the visible box's extent,
+    /// the axes swapped for a 90/270 rotation. Office: the declared page
+    /// size (twips ÷ 20 for DOCX, EMU ÷ 12700.0 for PPTX — the raw
+    /// layers' honest conversions), never rotated (`w:orient` is never
+    /// used to swap declared dims — dims only).
+    pub width_pt: f32,
+    /// The unit's render height in points (the same law).
+    pub height_pt: f32,
+    /// The declared rotation, engine-normalized: the PDF engine's
+    /// `/Rotate` ∈ {0, 90, 180, 270} (a non-right-angle declaration
+    /// reports 0); an office unit has no rotation concept and reports 0.
+    pub rotation: i32,
+    /// The PDF page's declared CropBox reduced to the MediaBox (the
+    /// effective crop: the intersection the engine's visible box stands
+    /// on), normalized corners, the unrotated source frame, points —
+    /// `Some` only when a CropBox is declared AND it actually crops.
+    /// `None` on every office lane (no office format declares a crop) and
+    /// on PDF pages without an effective crop. (Phase 2's note, the same
+    /// on `pdf_impl::PageBox`: the visible-box ORIGIN is not carried —
+    /// provenance for the extent, never a rectangle to transform — and
+    /// the phase-2 layout transform must fetch the corners per page
+    /// itself.)
+    pub crop: Option<(f32, f32, f32, f32)>,
+}
+
+impl PageGeometry {
+    /// `pdf_impl::PageBox` (the PDF probe's unit) into the shared type:
+    /// the fields are already the same law, so this is one of the two
+    /// places the two vocabularies meet — the other is `page_layout`'s
+    /// office arm, which maps the shared type back into `pdf_impl::PageBox`
+    /// to serve the layout probe's uniform entry shape. Public for the
+    /// same reason: the payload binding's `PageLayout.geometry` getter
+    /// materializes the shared pyclass from the layout probe's `PageBox`
+    /// per page.
+    pub fn from_page_box(page: pdf_impl::PageBox) -> PageGeometry {
+        PageGeometry {
+            width_pt: page.width_pt,
+            height_pt: page.height_pt,
+            rotation: page.rotation,
+            crop: page.crop,
+        }
+    }
+}
+
+/// The document-engine lanes' default input ceiling: 32 MiB, applied to
+/// the metered lanes that hold or amplify their input in resident memory.
+/// anydoc amplifies at a measured ~146× worst case on
+/// adversarial delimiter formats (this box: a 24 MiB csv of
+/// 1,258,291 rows × 10 one-char cells peaked at 3.42 GiB RSS through
+/// to_text in 6.4 s, and a 12 MiB one at 1.73 GiB in 3.1 s: the
+/// multiple is stable across sizes, a per-byte property: anydoc
+/// materializes row structures per cell. The earlier ~36× figure (a
+/// 100 MiB csv → 3.7 GiB) was a benign-shape measurement; cells per
+/// byte, not file size, drives the multiple) and additionally caps
+/// decompression engine-side (its own package limits: 128 MiB per entry,
+/// 512 MiB total, a 4M× expansion bound). office_oxide 0.1.17 enforces
+/// a 512 MiB per-part cap (declared and actual), a 2 GiB package-wide
+/// decompressed-byte account, a 1,000× inflate-ratio cap past a 64 MiB
+/// floor, XML nesting depth 100 on its own 16 MB parse stack, and a
+/// per-document text budget (256 Mi-character ceiling, scaled down for
+/// small inputs) that truncates with an explicit notice. The seam adds a
+/// stricter 512 MiB total-across-parts audit before the engine parses the
+/// container (see [`OXIDE_MAX_TOTAL_DECOMPRESSED`] and
+/// `audit_oxide_container`), so this input-side bound composes with a
+/// decompression-side one instead of standing alone against it. At the
+/// measured ~146×, the 32
+/// MiB default ceiling's honest worst case on the anydoc lane is ~4.6
+/// GiB: not a survivable spike on a small ingestion worker; callers
+/// with tight budgets must lower [`ConvertOptions::max_bytes`] (or
+/// [`StructureOptions::max_bytes`] on `document_structure`) or split
+/// the file. The name stays anydoc-branded (history: the knob was born
+/// anydoc-only and the payload crate's docs reference it by this name);
+/// the semantics are all amplified lanes. The pdf_oxide lane is unmetered
+/// here: pdf_oxide's own resource limits govern there. The HTML lane is
+/// metered like the others: its converter holds the whole input and output
+/// in memory at once, measured at ~23x input peak RSS (a 48 MiB doctype
+/// HTML peaked at 1118 MiB), so it gets the same input-side bound as the
+/// lanes that amplify by delimiter or container. The `.msg` lane is
+/// metered too: its container/MAPI parse holds the document, the property
+/// table, and the selected body in memory, each already bounded by the
+/// engine's own stream caps, so the same 32 MiB input-side default applies
+/// (and the binding's `max_bytes=` binds it pre-read).
+pub const DEFAULT_ANYDOC_INPUT_LIMIT: usize = 32 * 1024 * 1024;
+
+/// The oxide lane's total-decompression ceiling: 512 MiB, the most one
+/// container's parts may inflate to IN SUM on `backend="oxide"`, the same
+/// number anydoc's package limit carries and office_oxide's per-part cap
+/// names. office_oxide 0.1.17's own package-wide account is 2 GiB; this
+/// seam's 512 MiB ceiling is deliberately stricter. Declared sizes are
+/// attacker-controlled, so the seam checks both their sum and the actual
+/// inflated bytes before the engine parses anything: see
+/// `audit_oxide_container`.
+pub const OXIDE_MAX_TOTAL_DECOMPRESSED: u64 = 512 * 1024 * 1024;
+
+/// The caller-tuned conversion knobs beyond the routing arguments: one
+/// struct so later knobs (an HTML title mode, positioned-output shape,
+/// …) extend the surface without re-breaking every signature. `Default`
+/// is the measured-safe posture: no password, no exclusions, the default input ceiling.
+#[derive(Default)]
+pub struct ConvertOptions<'a> {
+    /// The PDF's password, when it is encrypted. `None` keeps pdf_oxide's
+    /// fail-closed doctrine (the empty password is tried at open; a
+    /// document that stays locked fails its first content operation,
+    /// never masked as empty output). Applies to the pdf_oxide lane only
+    /// (`backend='auto'`/`'oxide'` on a PDF): a password on any other
+    /// format is a `Convert` error, and so is one on the anydoc PDF lane:
+    /// its reader takes no password, so a correct one would fail exactly
+    /// like a wrong one, indistinguishable from ignored. Never a silently
+    /// ignored argument.
+    pub password: Option<&'a str>,
+    /// The engine-lane input ceiling, in bytes: it bounds input size on
+    /// the lanes that amplify input into resident memory: anydoc
+    /// (~146× RSS worst case on adversarial delimiter formats: a 24 MiB
+    /// csv → 3.42 GiB peak, a 12 MiB one → 1.73 GiB),
+    /// office_oxide (bounded by the decompression audit and engine budgets
+    /// below), HTML (~23× input:
+    /// a 48 MiB doctype HTML → 1118 MiB peak, measured 2026-09-14), and
+    /// `.msg` (the container/MAPI parse holds the document and the
+    /// selected body; each stream is itself capped by the msg engine).
+    /// `None` is the default:
+    /// the 32 MiB [`DEFAULT_ANYDOC_INPUT_LIMIT`]; `Some(n)` raises or
+    /// lowers it for callers with a bigger (or tighter) memory budget:
+    /// at the measured multiple the default's anydoc-lane worst case is
+    /// ~4.6 GiB, so tighter is often right. The honest limits of what it
+    /// bounds: the bytes handed in, never the bytes they inflate to. The
+    /// inflated side is bounded one lane deep: anydoc caps decompression
+    /// engine-side (its package limits), the oxide lane caps what a
+    /// container's parts inflate to in total at the seam
+    /// ([`OXIDE_MAX_TOTAL_DECOMPRESSED`], 512 MiB across all parts, on
+    /// top of office_oxide's 512 MiB per-part cap), and msg caps
+    /// decompressed RTF at [`msg_impl::MAX_RTF_DECOMPRESSED_BYTES`]. Other
+    /// lanes have no general output-size cap. The pdf_oxide lane is unmetered by
+    /// this knob: its own limits govern.
+    pub max_bytes: Option<usize>,
+    /// HTML elements to drop from the conversion, with all of their
+    /// nested descendants: the caller's boilerplate filter (navigation,
+    /// sidebars, footers, scripts, styles) for web-page ingestion, applied
+    /// by the HTML lane before its DOM walk renders anything. Each entry
+    /// is one CSS type selector (a bare tag name, lowercased and
+    /// validated by the binding layer: the engine silently skips a
+    /// selector it cannot parse, which would pass excluded content
+    /// straight through). `None` or an empty list leaves the conversion
+    /// unchanged; a non-empty list on any other format is a
+    /// [`DocumentError`] refusal, mirroring `pages=`: a silently-ignored
+    /// exclusion would leave the boilerplate the caller asked to drop in
+    /// the output.
+    pub exclude_tags: Option<&'a [String]>,
+}
+
+/// The most entries one structure payload materializes: 200,000, applied
+/// in document order to ALL THREE entry lists as ONE RUNNING BUDGET —
+/// the cap counts every materialized entry object: docx BLOCKS and the
+/// TABLE CELLS inside a table block (a cell is an entry object: 1M cells
+/// rode inside ONE block pre-fix — blocks=1, marker false, 1M cell
+/// objects in the payload), xlsx CELLS, html NODES and the GRID CELLS
+/// inside a table node (300k cells rode inside ONE node pre-fix). The
+/// walk stops building at zero remaining (xlsx's sheet walk has always
+/// enforced the running budget; docx and html do now — the pre-fix
+/// truncate-after-build let the cell lists through whole). The honest
+/// statement of what this bounds: PAYLOAD CONSTRUCTION, not the parse —
+/// office_oxide has already materialized every Cell and every docx block
+/// by the time the seam sees them, so nothing here can un-spend the
+/// parse, and the html collector has already built the node array. A
+/// marshalling bound with a marker (`entries_truncated`), never a
+/// refusal: per-object Python overhead (>> string bytes) is what a big
+/// document costs past this point. Every format spends from the same
+/// 200,000-entry running budget: DOCX blocks and table cells, HTML nodes
+/// and grid cells, and XLSX metadata entries (worksheets, chartsheets,
+/// unreadable sheets, unreadable parts, defined names, merged cells,
+/// hyperlinks, comments) plus cells. XLSX marshals metadata in Phase 1
+/// before cells in Phase 2, so normal-sized metadata survives cell-count
+/// truncation while hostile metadata counts stay bounded. Truncate-with-
+/// marker, never refuse — and never `page_tables`' `tables_refused` shape,
+/// which is an engine-cost bail-out with per-page semantics, not a
+/// truncation precedent. The stopped prefix keeps the reading-order
+/// invariants: a docx table cut mid-cells keeps its grid metadata
+/// (rows/cols/widths), its kept cells row-major; an html walk stopped at
+/// the budget keeps parents-before-children (a parent is always earlier,
+/// so the kept prefix is closed under `parent`), and cells inside a
+/// stopped table drop WITH the table (a kept node's grid cells are its
+/// own, below its own budget spend).
+pub const MAX_STRUCTURE_ENTRIES: usize = 200_000;
+
+/// The default per-field cap on emitted XLSX text, in Unicode scalar
+/// values (32,768 — one above Excel's documented 32,767-character in-cell
+/// limit). A workbook may repeat one large shared string across thousands of
+/// cells, and dereferencing each cell to its full text amplifies one string
+/// into a payload sized by the cell count; the cap bounds each field, the
+/// SST memo bounds the copy, and [`MAX_XLSX_STRUCTURE_TEXT_BYTES`] bounds
+/// the total.
+pub const DEFAULT_XLSX_CELL_CHARS: usize = 32_768;
+
+/// The cumulative UTF-8 text budget across one XLSX structure payload
+/// (64 MiB — twice the default 32 MiB input ceiling). All file-controlled
+/// variable-length text in the payload — workbook defined names, chartsheet,
+/// unreadable-sheet, and unreadable-part names, worksheet names, declared
+/// dimensions, worksheet damage notices (`XlsxSheet::damage`), merged cell
+/// ranges, hyperlink refs/hrefs/anchors/tooltips,
+/// comment refs/authors/text, cell string/error/temporal values, cell
+/// formulas, and per-cell `number_format` strings — charges its emitted
+/// UTF-8 byte length against this budget (metadata first in Phase 1, then
+/// cells in document order in Phase 2). Generated or static fields whose
+/// width is bounded by construction (`XlsxCell::reference`, computed
+/// `XlsxSheet::used_range`, `XlsxCell::kind`, `XlsxSheet::state`) do not
+/// charge it. This is a logical emitted-text budget rather than an exact
+/// process-RSS bound: interned shared strings and memoized `number_format`
+/// `Arc<str>`s are charged per referencing cell because PyO3 getters
+/// materialize a fresh Python `str` on each access. When a charge would
+/// exceed the remaining budget, emission of that list (or worksheet header)
+/// stops and `entries_truncated` + `text_truncated` are set (plus
+/// `XlsxSheet::comments_truncated` if a sheet's comment list stopped early).
+pub const MAX_XLSX_STRUCTURE_TEXT_BYTES: usize = 64 * 1024 * 1024;
+
+/// The structure surface's caller-tuned knobs beyond the routing
+/// arguments, deliberately separate from [`ConvertOptions`]: no
+/// structure-only knob rides the conversion surface, and no
+/// conversion-only knob (a password, an element exclusion) rides this
+/// one. `Default` is the measured-safe posture: the 32 MiB input ceiling
+/// and the 32,768-scalar-value per-field XLSX text cap.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct StructureOptions {
+    /// The engine-lane input ceiling in bytes; `None` keeps the 32 MiB
+    /// [`DEFAULT_ANYDOC_INPUT_LIMIT`] default. Same contract as
+    /// [`ConvertOptions::max_bytes`].
+    pub max_bytes: Option<usize>,
+    /// The per-field cap on emitted XLSX text, in Unicode scalar values;
+    /// `None` applies [`DEFAULT_XLSX_CELL_CHARS`]. Applies to all
+    /// file-controlled variable-length text fields: worksheet names,
+    /// declared dimensions, worksheet damage notices (`XlsxSheet::damage`),
+    /// merged-cell range strings, chartsheet,
+    /// unreadable-sheet, and unreadable-part names, defined
+    /// name/value/sheet-name fields, hyperlink
+    /// cell_ref/href/anchor/tooltip fields, comment cell_ref/author/text
+    /// fields, cell string/error values, and cell formulas. Serves the
+    /// xlsx row only: a `Some` value on the docx, html, or msg rows is a
+    /// `Convert` refusal, never a silently-ignored knob. Decoded ISO-8601
+    /// temporal values are bounded by construction and are never cut (they
+    /// still charge [`MAX_XLSX_STRUCTURE_TEXT_BYTES`]); number-format codes
+    /// have their own 255-scalar-value cap
+    /// ([`crate::documents_impl::MAX_XLSX_NUMBER_FORMAT_CHARS`]).
+    pub max_cell_chars: Option<usize>,
+}
+
+impl StructureOptions {
+    /// Set the engine-lane input ceiling, in bytes.
+    #[must_use]
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Set the per-field XLSX text cap, in Unicode scalar values.
+    #[must_use]
+    pub fn with_max_cell_chars(mut self, max_cell_chars: usize) -> Self {
+        self.max_cell_chars = Some(max_cell_chars);
+        self
+    }
+}
+
+/// Validate the cell cap after format capability resolution and before any
+/// engine work. The binding uses an already-probed kind to apply the same
+/// refusal before its metered read; unresolved probes defer to the core's
+/// authoritative kind.
+pub fn validate_structure_cell_cap(
+    kind: Kind,
+    max_cell_chars: Option<usize>,
+) -> Result<(), DocumentError> {
+    if max_cell_chars == Some(0) {
+        return Err(DocumentError::Convert(
+            "max_cell_chars must be positive".into(),
+        ));
+    }
+    if max_cell_chars.is_some() && kind != Kind::Excel {
+        return Err(DocumentError::Convert(format!(
+            "max_cell_chars serves xlsx only: the resolved format is {}",
+            kind.name()
+        )));
+    }
+    Ok(())
+}
+
+/// One `document_structure` report: the resolved format's vocabulary name
+/// (the `resolved_name` spelling — the Excel kind's container-aware
+/// `xls`/`xlsx` case included, `PageLayout.format`'s provenance precedent)
+/// and exactly one per-format payload ([`StructurePayload`], the
+/// compile-time one-of).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct StructureReport {
+    /// The resolved format's vocabulary name. Provenance only (constant
+    /// per served payload type), but the same spelling the refusals use.
+    pub format: &'static str,
+    /// The payload: exactly one variant by construction.
+    pub payload: StructurePayload,
+}
+
+/// The one-of payload: a core enum, compile-time total — separate
+/// optional getters would make the invariant untypable and `format`
+/// un-narrowable for every static checker. The core owns plain
+/// `#[derive(Clone, Debug, PartialEq)]` structs (office_oxide's own types
+/// are `Debug, Clone` only — `CellValue` has no `PartialEq` — so
+/// structural `==` is only cheap on the seam's own types), and the
+/// binding layer wraps them in thin getter pyclasses the
+/// `PageGeometry` way. `isinstance(report.payload, DocxStructure)` is the
+/// Python narrowing.
+///
+/// Synced mirrors (keep variants in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum StructurePayload {
+    Docx(DocxStructure),
+    Xlsx(XlsxStructure),
+    Html(HtmlStructure),
+    /// Shared: the msg payload carries seventeen fields (eight optional
+    /// strings) and is the enum's largest variant by far. The indirection
+    /// keeps every `StructurePayload` small and lets the Python payload
+    /// getter share the immutable value instead of copying its body strings.
+    Msg(Arc<msg_impl::MsgStructure>),
+}
+
+/// The DOCX structure payload: the body's blocks in document
+/// order, the section partition they hang from, and the note counts. The
+/// tree is derivable by consumers (sections by the
+/// [`DocxStructure::section_breaks`] counts; tables are nested payloads);
+/// the list is the anchor surface. Entries carry container anchors, never
+/// boxes — no coordinates anywhere.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct DocxStructure {
+    /// The body's blocks, body order, one entry per
+    /// `BlockElement` (paragraph or table). Headers/footers and note
+    /// BODIES are not body blocks and are not here (the parity claim's
+    /// documented exclusions); their counts ride alongside.
+    pub blocks: Vec<DocxBlock>,
+    /// PINNED: `body.section_breaks.len() + 1` — the body partition law
+    /// `DocxBlock.section` derives from. NOT `doc.sections.len()`: a
+    /// document with no body-level sectPr declares zero
+    /// `SectionProperties` yet is one section. Declared sizes belong to
+    /// `page_geometry`, not here.
+    pub sections: usize,
+    /// `body.section_breaks` verbatim: section i covers body elements
+    /// `[prev_break, section_breaks[i])`; the final section runs to the
+    /// end. Anchor math for `DocxBlock.section`.
+    pub section_breaks: Vec<usize>,
+    /// Footnote/endnote/comment BODY counts (v1 keeps note bodies out;
+    /// the counts are the cheap part of the answer).
+    pub footnotes: usize,
+    /// Endnote body count.
+    pub endnotes: usize,
+    /// Comment body count.
+    pub comments: usize,
+    /// The raw layer's `unreadable_parts` verbatim (header/footer/note
+    /// parts that exist but could not be read or parsed): mirrors
+    /// [`XlsxStructure::unreadable_parts`] so partial-read loss is always on
+    /// record rather than skipped silently.
+    pub unreadable_parts: Vec<String>,
+    /// True when the budget stopped the build at
+    /// [`MAX_STRUCTURE_ENTRIES`] — blocks OR the table cells inside a
+    /// table block (a cell is an entry object; the pre-fix
+    /// truncate-after-build let 1M cells ride inside one block) — the
+    /// marshalling bound; sheet/section metadata above stays complete —
+    /// never a refusal.
+    pub entries_truncated: bool,
+}
+
+/// One DOCX body block. `kind` discriminates; `level`/`outline_level`
+/// exist for headings, `num_*`/`list_*` for list state (a numbered
+/// heading carries BOTH — kind alone is the discriminator), `table` for
+/// tables.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct DocxBlock {
+    /// Position in `body.elements` — the stable container anchor.
+    pub index: usize,
+    /// Which section covers this block: the count of
+    /// `section_breaks <= index` (section i owns elements
+    /// `[prev_break, section_breaks[i])`).
+    pub section: usize,
+    /// `"heading" | "list_item" | "paragraph" | "table"`. Heading wins
+    /// over list (Word's multilevel-list "Heading" gallery attaches numPr
+    /// to heading styles: a numbered heading is the normal shape of
+    /// headings), the converter's own rule.
+    pub kind: &'static str,
+    /// The block's visible text: runs joined with hidden-run resolution
+    /// through the style chain, `w:br` → newline, `w:tab` → tab,
+    /// text-box prose recursed, form-field display text surfaced,
+    /// note-ref marks skipped, hyperlink runs included inline — the
+    /// markdown lane's own block-text rules, re-derived. Pinned `""` for
+    /// table blocks (the cells carry the text; a table block's own text
+    /// would double it).
+    pub text: String,
+    /// Headings only: the markdown depth, `clamp(outline + 1, 1..=6)` —
+    /// a depth-7..9 outline renders `######` on every markdown lane, so
+    /// `level` clamps and `outline_level` carries the true depth.
+    /// `None` for everything else.
+    pub level: Option<u8>,
+    /// Headings only: the heading ladder's raw 0-based outline level
+    /// (0..8), the value `level` clamps away. The ladder: direct
+    /// `w:outlineLvl` → the stylesheet's `basedOn` chain
+    /// (`resolve_outline_level`) → the `Heading1..9` style-ID convention →
+    /// the `heading N` style-NAME convention — the converter's ladder,
+    /// re-derived in the seam (upstream keeps it crate-private).
+    /// `None` for everything else.
+    pub outline_level: Option<u8>,
+    /// The raw `w:pStyle` string ("Heading1", "Caption", …) — the
+    /// document's own name. `None` when the paragraph declares none.
+    pub style_id: Option<String>,
+    /// Numbering instance id, whenever the EFFECTIVE paragraph
+    /// properties carry `numPr` with `numId != 0` — including a numbered
+    /// heading's (that numPr is information, never suppressed) and
+    /// including style-carried numPr (Word's "List Bullet"/"List Number"
+    /// styles hold it in the style, and the markdown renders those
+    /// lists). `numId=0` is ECMA-376's "no numbering" and reports `None`.
+    pub num_id: Option<u32>,
+    /// The numbering level (0-based), alongside `num_id`.
+    pub ilvl: Option<u8>,
+    /// The resolved number format's own name ("decimal", "bullet",
+    /// "lower_letter", …) from `numbering.resolve_level` — the file's
+    /// own vocabulary, never a rendered marker.
+    pub list_format: Option<String>,
+    /// The level's effective start (`startOverride`-aware, from
+    /// `numbering.resolve_start`) — the level's own start, NOT a
+    /// rendered ordinal (the markdown lane renumbers sequentially).
+    pub start_number: Option<u32>,
+    /// `kind == "table"` only: the grid.
+    pub table: Option<DocxTable>,
+    /// The block's hyperlinks, in order (hyperlink runs included).
+    pub links: Vec<DocxLink>,
+    /// The block's real pictures (drawings with a relationship id), in
+    /// order. A DrawingML `shape` (no rid) is not a picture and is
+    /// filtered; text-box drawings are not collected (the text walk
+    /// recurses, the image list does not — v1 keeps the list anchored to
+    /// the block's own runs).
+    pub images: Vec<DocxImage>,
+}
+
+/// One DOCX table's grid. `cells` are present cells in row-major order;
+/// every grid position is either a cell's origin or covered by a span.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct DocxTable {
+    /// The grid's row count (`rows.len()`).
+    pub rows: usize,
+    /// The grid's column count (`grid.len()`).
+    pub cols: usize,
+    /// The `w:tblGrid` column widths, twips, verbatim (the raw layer's
+    /// own numbers).
+    pub col_widths_twips: Vec<i32>,
+    /// The cells, row-major, origin cells AND `vMerge`-continue cells
+    /// (a continue cell is emitted as its own cell at its own position,
+    /// disclosed as inside the Restart span — the raw layer parses it as
+    /// a real `w:tc`, and hiding it would misalign the row-major order).
+    pub cells: Vec<DocxCell>,
+    /// The `w:tblCaption` accessibility caption — the raw layer's only
+    /// caption field (there is no "style convention's caption" in the
+    /// raw layer to fall back to).
+    pub caption: Option<String>,
+}
+
+/// One DOCX table cell. `row`/`col` are 0-based grid positions (col
+/// accumulated through the row's `gridSpan`s, the raw layer's own
+/// `grid_starts` walk re-derived); spans are 1 unless a merge covers.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct DocxCell {
+    /// 0-based row.
+    pub row: usize,
+    /// 0-based starting column (gridSpan accumulation).
+    pub col: usize,
+    /// The cell's text (the same block walk as body blocks, trimmed).
+    pub text: String,
+    /// The row span: a `vMerge Restart` plus the count of same-column
+    /// `Continue` cells below it; 1 otherwise (a hostile/absent value
+    /// stays 1).
+    pub row_span: usize,
+    /// The column span (`w:gridSpan`, clamped to 1..=1000 — the raw
+    /// layer's own `MAX_GRID_SPAN` clamp, re-derived).
+    pub col_span: usize,
+}
+
+/// One DOCX hyperlink. `href`/`anchor` split the two target kinds
+/// (rels-resolved External URL vs `w:anchor` internal bookmark name); a
+/// target that carries BOTH a URL and a fragment keeps the fragment
+/// alongside (`externalURL#fragment` is one target's two halves, never
+/// an internal link).
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct DocxLink {
+    /// The hyperlink's runs' text.
+    pub text: String,
+    /// The external URL (already resolved through the rels). `None` for
+    /// an internal link.
+    pub href: Option<String>,
+    /// The internal bookmark name. `None` for an external link.
+    pub anchor: Option<String>,
+    /// The URI fragment when an external link also declares `w:anchor`.
+    pub fragment: Option<String>,
+    /// The screen-tip tooltip, when declared.
+    pub tooltip: Option<String>,
+}
+
+/// One DOCX picture (a drawing with a relationship id). Bytes never cross
+/// this surface; the rid joins to the package's image parts (the raw
+/// layer keys its image map by rid and does not retain the target path,
+/// so an image reports rid + extension, never `media/image5.png`).
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct DocxImage {
+    /// The relationship id (`a:blip/@r:embed`, or a linked picture's
+    /// `a:blip/@r:link`).
+    pub relationship_id: String,
+    /// The image part's file extension from the package's image map
+    /// ("png", "jpeg", …), `None` when the part is not in the map (a
+    /// linked image the package did not embed).
+    pub file_ext: Option<String>,
+    /// The alt text (`wp:docPr/@descr`).
+    pub description: Option<String>,
+    /// The declared width, points (EMU ÷ 12700.0, the pptx leg's own
+    /// rule). `None` when the declared extent is 0 or negative — an
+    /// undeclared extent is 0, and a non-positive one is no extent.
+    pub width_pt: Option<f32>,
+    /// The declared height, points (the same law).
+    pub height_pt: Option<f32>,
+    /// True for an inline drawing, false for a floating anchor.
+    pub inline: bool,
+    /// The `adec:decorative` flag: the picture carries no meaning
+    /// (alt-less placeholder), assistive technology skips it. Carried,
+    /// never dropped: it is the honest "why is there no alt text".
+    pub decorative: bool,
+}
+
+/// The XLSX structure payload.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct XlsxStructure {
+    /// The worksheets, sheet order, hidden included — built from the raw
+    /// layer's `worksheets` filtered to worksheet/macro kinds, each
+    /// carrying its own name and state (never zip'd against
+    /// `workbook.sheets`: that list also names chartsheets and partless
+    /// sheets, and a positional zip mislabels on any workbook with one).
+    /// Macro sheets are served (their cells are the worksheet cell
+    /// model).
+    pub sheets: Vec<XlsxSheet>,
+    /// The workbook's chart/dialog sheet names — kind-tagged worksheet
+    /// entries with no cells in the raw layer's own list, named here so
+    /// the tab list stays complete, capped at `max_cell_chars`.
+    pub chartsheets: Vec<String>,
+    /// The workbook-level defined names, capped at `max_cell_chars`, plus
+    /// the sheet name a sheet-scoped `local_sheet_id` resolves to (it
+    /// indexes `workbook.sheets`, not `sheets`).
+    pub defined_names: Vec<XlsxDefinedName>,
+    /// The 1904 date system flag, verbatim.
+    pub date1904: bool,
+    /// Names of sheets whose part could not be parsed — the raw layer's
+    /// own (name, error) pairs' names, capped at `max_cell_chars`. Content
+    /// IS partial here; the law is report-the-loss, the intact sheets
+    /// served.
+    pub unreadable_sheets: Vec<String>,
+    /// Names of non-sheet package parts that could not be read or parsed
+    /// (such as a malformed `xl/styles.xml` or a damaged relationship part),
+    /// capped at `max_cell_chars`. When `xl/styles.xml` fails to parse,
+    /// numeric date serials cannot be decoded and stay ordinary `"number"`
+    /// cells; surfacing the failed part here ensures the degradation is on
+    /// record, mirroring [`DocxStructure::unreadable_parts`].
+    pub unreadable_parts: Vec<String>,
+    /// True when emission stopped at [`MAX_STRUCTURE_ENTRIES`] (shared
+    /// across metadata entries and cells), when upstream omitted unreadable
+    /// sheets or parts past its own report cap, or when
+    /// [`MAX_XLSX_STRUCTURE_TEXT_BYTES`] omitted any sheets, chartsheets,
+    /// unreadable-sheet or unreadable-part names, merged ranges, cells,
+    /// defined names, hyperlinks, or comments. Never set merely because a
+    /// field was shortened by `max_cell_chars`.
+    pub entries_truncated: bool,
+    /// True when any file-controlled variable-length text field (sheet
+    /// name, declared dimension, worksheet damage notice, merged-cell range,
+    /// chartsheet, unreadable-sheet, or unreadable-part name, defined
+    /// name/value/sheet name, hyperlink cell_ref/href/anchor/tooltip, comment
+    /// cell_ref/author/text, cell value, or cell formula) was capped at
+    /// `max_cell_chars`, or when the cumulative text budget omitted an
+    /// entry.
+    pub text_truncated: bool,
+    /// True when any compiled number format's code exceeded
+    /// [`crate::documents_impl::MAX_XLSX_NUMBER_FORMAT_CHARS`]. Such a code is
+    /// omitted (never truncated mid-token): the cells that named it stay
+    /// non-temporal with `number_format: None`.
+    pub number_format_omitted: bool,
+}
+
+/// One XLSX worksheet.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct XlsxSheet {
+    /// The sheet's display name, capped at `max_cell_chars`.
+    pub name: String,
+    /// The visibility state spelled out: `"visible" | "hidden" |
+    /// "veryHidden"`.
+    pub state: &'static str,
+    /// PINNED DEFINITION: the used range computed from the PARSED cells
+    /// — min/max over every present cell (styled-but-empty cells count
+    /// as present: Excel's own used-range notion) — rendered
+    /// `"A1:D10"`. NOT the declared `<dimension>` (attacker-controlled,
+    /// frequently absent; a sparse sheet whose dimension lies keeps its
+    /// computed range and the declared string rides beside it).
+    /// `None` for a sheet with no cells at all.
+    pub used_range: Option<String>,
+    /// The declared `<dimension>` string, capped at `max_cell_chars`, for
+    /// provenance — never the used range's source.
+    pub declared_dimension: Option<String>,
+    /// The used range's max row index, 0-based. `None` for an empty
+    /// sheet (no cells → no bounds — `used_range` is `Option` and these
+    /// are too).
+    pub max_row: Option<usize>,
+    /// The used range's max column index, 0-based (the same law).
+    pub max_col: Option<usize>,
+    /// The sheet's present cells, row-major, sparse.
+    pub cells: Vec<XlsxCell>,
+    /// The merged ranges as ref strings ("B2:C3"), capped at
+    /// `max_cell_chars`. Emission stops when [`MAX_STRUCTURE_ENTRIES`] or
+    /// [`MAX_XLSX_STRUCTURE_TEXT_BYTES`] is exhausted, setting
+    /// [`XlsxStructure::entries_truncated`].
+    pub merged_cells: Vec<String>,
+    /// The sheet's hyperlinks, part order. Emission stops when
+    /// [`MAX_STRUCTURE_ENTRIES`] or [`MAX_XLSX_STRUCTURE_TEXT_BYTES`] is
+    /// exhausted, setting [`XlsxStructure::entries_truncated`].
+    pub hyperlinks: Vec<XlsxHyperlink>,
+    /// The sheet's cell comments, document order.
+    pub comments: Vec<XlsxComment>,
+    /// Number of formulas dropped upstream by the parser (for example, a
+    /// shared-formula master longer than Excel's 8,192-character limit, its
+    /// followers, or followers past the parser's text budget). Never
+    /// incremented for local `max_cell_chars` formula capping.
+    pub formulas_dropped: usize,
+    /// True when comments were omitted from this sheet — either upstream by
+    /// the parser or locally because [`MAX_STRUCTURE_ENTRIES`] or the
+    /// cumulative 64 MiB text budget stopped emitting this sheet's comment
+    /// list. Not set merely because an individual comment's text or author
+    /// was shortened by `max_cell_chars`.
+    pub comments_truncated: bool,
+    /// Set when the worksheet's XML is malformed or truncated and only rows
+    /// before the damage were salvaged: describes what was kept and where
+    /// parsing stopped. Capped at `max_cell_chars` and charged against
+    /// [`MAX_XLSX_STRUCTURE_TEXT_BYTES`]; `None` for intact worksheets.
+    pub damage: Option<String>,
+}
+
+/// One XLSX cell: the reference, value and formula, with the original serial
+/// and number-format provenance preserved when a temporal value is decoded.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct XlsxCell {
+    /// The cell reference ("B3"): the 0-based `row`/`col` coordinate rendered
+    /// as an Excel A1 reference.
+    pub reference: String,
+    /// 0-based row.
+    pub row: usize,
+    /// 0-based column.
+    pub col: usize,
+    /// The value's own type, spelled out: `"number" | "string" |
+    /// "boolean" | "error" | "date" | "datetime" | "time" |
+    /// "duration" | "empty"`. A numeric cell whose cell-level number format
+    /// (`<c s="...">`, including one-level `cellStyleXfs` fallback) is a
+    /// date, datetime, time or elapsed-duration format is decoded:
+    /// `date`/`datetime`/`time`/`duration` with a strict ISO-8601 value.
+    /// Formats carried only on `<row s="...">` or `<col style="...">`
+    /// without a cell `s` attribute are not inherited (the cell stays
+    /// `"number"` with `number_format_id: None`). A calendar serial that is
+    /// out of range (the phantom 1900-02-29, a negative date/time, a date
+    /// past 9999-12-31, or a non-finite serial) keeps its declared kind
+    /// with `value: None` and `raw_serial: Some(n)`; a time-only format
+    /// decodes the fractional time of day even on a full datetime serial.
+    /// `value_truncated` never applies to these bounded strings.
+    pub kind: &'static str,
+    /// The value by `kind`: number → float, boolean → bool,
+    /// string/error → the string, a decoded temporal cell → the ISO-8601
+    /// string, empty → `None`. Text is bounded at the caller's per-field
+    /// cap ([`StructureOptions::max_cell_chars`],
+    /// [`DEFAULT_XLSX_CELL_CHARS`] when unset): UTF-8 codepoint-boundary
+    /// safe, no ellipsis, and `value_truncated` says whether this cell's
+    /// text was cut. ISO-8601 temporal values are bounded by construction
+    /// and are never cut. A missing shared-string index reports `""` (the
+    /// renderer's own `unwrap_or("")`).
+    pub value: Option<XlsxScalar>,
+    /// The resolved `<f>` formula text (including shared-formula follower
+    /// expansion), capped at `max_cell_chars`, when present.
+    pub formula: Option<String>,
+    /// Formula cells: whether a cached value rode the file (`formula` is
+    /// Some AND the value is not Empty). A formula whose cached `<v>` is
+    /// absent reports False; a `t="e"` cell with no `<v>` parses to the
+    /// empty error string and reports True (the file stated an error). Note
+    /// that if the parser dropped a shared formula (`XlsxSheet::formulas_dropped`),
+    /// `formula` is `None` and `has_cached_value` is `false` even when the
+    /// cell still holds its cached value.
+    pub has_cached_value: bool,
+    /// The numeric value exactly as the file stores it, on a numeric cell
+    /// whose number format decoded as temporal — an invalid or non-finite
+    /// serial included (`value: None`, the file's own number kept, so a
+    /// hostile `<v>NaN</v>` surfaces as NaN rather than being invented
+    /// away). `None` everywhere else: a `t="d"` cell carries its ISO
+    /// text, not a serial.
+    pub raw_serial: Option<f64>,
+    /// The effective number-format id from the cell's stylesheet entry
+    /// (`<c s="...">`, one-level `cellStyleXfs` fallback included; row- and
+    /// column-carried styles on `<row s="...">` / `<col style="...">` are
+    /// not inherited). `None` when unstyled, or when the effective format
+    /// is the unoverridden General (id 0).
+    pub number_format_id: Option<u32>,
+    /// The effective format code, canonical built-in or workbook-declared,
+    /// at or under [`crate::documents_impl::MAX_XLSX_NUMBER_FORMAT_CHARS`].
+    /// `None` when unstyled, General, omitted for size (reported on
+    /// [`XlsxStructure::number_format_omitted`]), or a built-in id whose
+    /// canonical code text the engine does not carry (the locale 27–36 and
+    /// 50–58 formats, where `number_format_id` is still reported).
+    pub number_format: Option<Arc<str>>,
+    /// True when this cell's value text was capped at `max_cell_chars`.
+    /// Numeric, boolean, empty and temporal cells are never truncated.
+    pub value_truncated: bool,
+    /// True when this cell's formula text was capped at `max_cell_chars`.
+    pub formula_truncated: bool,
+}
+
+/// The Python-side value a cell's `value` getter returns: bool | float |
+/// str | None, discriminated by [`XlsxCell::kind`]. The core's own enum
+/// so the payload struct stays a plain `PartialEq` struct.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum XlsxScalar {
+    /// A boolean cell.
+    Bool(bool),
+    /// An ordinary numeric cell; temporal serials decode to `Text` and keep
+    /// the original number in `XlsxCell::raw_serial`.
+    Number(f64),
+    /// A string, error, temporal value, or dereferenced shared string.
+    /// Shared strings are interned once per SST index, so a string repeated
+    /// across many cells shares one allocation.
+    Text(Arc<str>),
+}
+
+/// One sheet-scoped or workbook-level defined name.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct XlsxDefinedName {
+    /// The name, capped at `max_cell_chars`.
+    pub name: String,
+    /// The formula/reference value, capped at `max_cell_chars`.
+    pub value: String,
+    /// The sheet the name is scoped to, 0-based into `workbook.sheets`
+    /// (the workbook's OWN sheet list — chartsheets included — never
+    /// this payload's `sheets`), verbatim; `None` for a workbook-level
+    /// name.
+    pub local_sheet_id: Option<u32>,
+    /// That sheet's display name resolved from `workbook.sheets`, when
+    /// `local_sheet_id` is in range, capped at `max_cell_chars`.
+    pub local_sheet_name: Option<String>,
+    /// The name's hidden flag, verbatim.
+    pub hidden: bool,
+    /// True when `name`, `value`, or `local_sheet_name` was capped at
+    /// `max_cell_chars`.
+    pub text_truncated: bool,
+}
+
+/// One XLSX sheet hyperlink: `href`/`anchor` split exactly like
+/// [`DocxLink`] (a sheet-internal location is not a URL string).
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct XlsxHyperlink {
+    /// The cell the link sits on ("A1"), capped at `max_cell_chars`.
+    pub cell_ref: String,
+    /// The external URL, capped at `max_cell_chars`. `None` for an internal
+    /// location.
+    pub href: Option<String>,
+    /// The internal location (sheet/cell), capped at `max_cell_chars`.
+    /// `None` for a URL.
+    pub anchor: Option<String>,
+    /// The tooltip, capped at `max_cell_chars`, when declared.
+    pub tooltip: Option<String>,
+    /// True when `cell_ref`, `href`, `anchor`, or `tooltip` was capped at
+    /// `max_cell_chars`.
+    pub text_truncated: bool,
+}
+
+/// One XLSX cell comment.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct XlsxComment {
+    /// The cell the comment is attached to, capped at `max_cell_chars`.
+    pub cell_ref: String,
+    /// The comment's author, capped at `max_cell_chars`, when the part
+    /// names one.
+    pub author: Option<String>,
+    /// The comment's text, capped at `max_cell_chars`.
+    pub text: String,
+    /// True when `cell_ref`, `author`, or `text` was capped at
+    /// `max_cell_chars`.
+    pub text_truncated: bool,
+}
+
+/// The HTML structure payload: the collector's flat node
+/// array. No second tables list — the Table nodes carry the grids (the
+/// collector clones each grid into the node AND into
+/// `ConversionResult.tables`, whose `TableData` also carries the markdown
+/// rendering this surface discards; exposing both would double the table
+/// payload for zero information).
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct HtmlStructure {
+    /// The nodes, reading order, parents before children (a parent index
+    /// is always earlier: the collector pushes the container before its
+    /// child). The auto-built `Group` tree IS the heading tree; the flat
+    /// `Heading` nodes are the entries.
+    pub nodes: Vec<HtmlNode>,
+    /// True when the budget stopped the build at
+    /// [`MAX_STRUCTURE_ENTRIES`] — nodes OR the grid cells inside a
+    /// table node (a cell is an entry object; the pre-fix
+    /// truncate-after-build let 300k cells ride inside one node): the
+    /// kept prefix stays index-sound (parents are always earlier) and
+    /// every kept node's `children` is filtered to kept indices; cells
+    /// inside a stopped table drop with the table.
+    pub entries_truncated: bool,
+}
+
+/// One HTML node. `kind` is one of the NINE reachable kinds
+/// ("heading", "paragraph", "list", "list_item", "table", "image",
+/// "code", "quote", "group"); the crate enum's other variants
+/// (definition lists, raw blocks, metadata blocks) are produced only by
+/// a builder nothing in the convert path calls, and a future/unreachable
+/// variant mapping here is a typed `Convert` error, never a silent
+/// `kind=None`.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct HtmlNode {
+    /// The crate's deterministic node id.
+    pub id: String,
+    /// The parent node's index (`None` for roots). Always earlier than
+    /// this node.
+    pub parent: Option<u32>,
+    /// The children's indices, reading order.
+    pub children: Vec<u32>,
+    /// The crate's per-node attribute map — headings carry `{"id": …}`
+    /// when the source heading had one (the anchor work's handle);
+    /// image nodes carry `None` (the collector drops img attributes:
+    /// declared dimensions are NOT served — the spec's own disclosure,
+    /// with the visitor-feature path as the v1.x completion).
+    pub attributes: Option<std::collections::HashMap<String, String>>,
+    /// The node kind (the nine reachable ones, above).
+    pub kind: &'static str,
+    /// The node's text (heading/paragraph/list_item/code).
+    pub text: Option<String>,
+    /// Heading level 1-6 (a Group: the level that created it).
+    pub level: Option<u8>,
+    /// List: whether ordered.
+    pub ordered: Option<bool>,
+    /// Code: the language, when declared.
+    pub language: Option<String>,
+    /// Group: the section label — the creating heading's text (the
+    /// crate's `label` and `heading_text` are the same string; one
+    /// field is carried).
+    pub label: Option<String>,
+    /// Image: the src URL.
+    pub src: Option<String>,
+    /// Image: the alt text.
+    pub alt: Option<String>,
+    /// Table: the grid (rows/cols + sparse origin cells with
+    /// row/col/row_span/col_span/is_header). Nested tables: the inner
+    /// grid is ALSO collected (its own Table node, the inner table
+    /// closing first) while the outer cell carries the flattened text —
+    /// the observed collector behavior, disclosed.
+    pub grid: Option<HtmlGrid>,
+    /// Inline annotations, byte offsets into `text` — links carry
+    /// url+title. The link-context rule: a link's enclosing section is
+    /// the nearest GROUP ancestor (walk `parent`); headings have no
+    /// children (a heading CREATEs a Group sibling), and a link on a
+    /// heading lives on the Heading node itself.
+    pub annotations: Vec<HtmlAnnotation>,
+}
+
+/// One HTML table grid (the crate's `TableGrid`, verbatim shape).
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct HtmlGrid {
+    /// The grid's row count.
+    pub rows: u32,
+    /// The grid's column count.
+    pub cols: u32,
+    /// The origin cells, ordered by (row, col), sparse: positions
+    /// covered by a span have no entry.
+    pub cells: Vec<HtmlGridCell>,
+}
+
+/// One HTML grid cell (the crate's `GridCell`, verbatim shape).
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct HtmlGridCell {
+    /// The cell's text.
+    pub content: String,
+    /// 0-based row.
+    pub row: u32,
+    /// 0-based column.
+    pub col: u32,
+    /// The row span (1 unless a merge covers).
+    pub row_span: u32,
+    /// The column span (1 unless a merge covers).
+    pub col_span: u32,
+    /// Whether this is a header cell (`<th>`).
+    pub is_header: bool,
+}
+
+/// One inline annotation on an HTML node's text: a byte range plus its
+/// kind — url+title for links.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct HtmlAnnotation {
+    /// The annotation kind ("link", "bold", "italic", "underline",
+    /// "strikethrough", "code", "subscript", "superscript",
+    /// "highlight").
+    pub kind: &'static str,
+    /// Start byte offset into the node's text (inclusive).
+    pub start: u32,
+    /// End byte offset (exclusive).
+    pub end: u32,
+    /// Link: the href, verbatim (no decoding, no resolution).
+    pub url: Option<String>,
+    /// Link: the `title` attribute, when declared.
+    pub title: Option<String>,
+}

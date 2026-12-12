@@ -1,0 +1,43 @@
+//! The documents surface's unit tests, split by domain: the routing and
+//! conversion spine, HTML (title scan, markdown, decoding), content sniffing,
+//! the message lane, the page surfaces, read metering, the office container
+//! audit, the end-of-directory resolver, the structure surfaces, and the
+//! borrowing entry points.
+//!
+//! Every module drives the real entry points. The deterministic in-memory
+//! builders (ZIP, OLE, PDF, OOXML) shared by more than one domain live in
+//! [`fixtures`]; a builder only one domain uses stays in that domain's module.
+
+mod fixtures;
+
+mod borrowing;
+mod conversion;
+mod docx;
+mod eocd;
+mod errors;
+mod geometry;
+mod html;
+mod metering;
+mod msg;
+mod sniffing;
+mod structure;
+mod xlsx;
+mod zip;
+use super::*;
+use crate::html_encoding::{HTML_META_PRESCAN_BYTES, html_text};
+use crate::zip_audit::*;
+
+use self::fixtures::*;
+// Fixtures a second domain drives: they stay beside the domain that owns the
+// bytes they build and are imported here so every test module sees one prelude.
+use self::msg::message_with_plain_body;
+use self::structure::{structure_of, structure_xlsx_fixture};
+use self::zip::zip_container;
+
+use super::docx::docx_prose;
+use super::html::*;
+use super::pages::*;
+use super::structure::*;
+use super::types::*;
+use super::xlsx::*;
+use super::zip::*;

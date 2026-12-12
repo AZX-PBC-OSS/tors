@@ -82,7 +82,7 @@
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
-use crate::documents_impl::read_bounded_into;
+use crate::bounded_io::read_bounded_into;
 
 /// The [MS-CFB] compound-file signature.
 const CFB_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
@@ -1319,7 +1319,7 @@ fn decode_codepage(bytes: &[u8], codepage: u32) -> String {
 fn decode_html(bytes: &[u8], codepage: Option<u32>) -> String {
     match codepage {
         Some(cp) => decode_codepage(bytes, cp),
-        None => trim_nul(crate::documents_impl::html_text(bytes).into_owned()),
+        None => trim_nul(crate::html_encoding::html_text(bytes).into_owned()),
     }
 }
 

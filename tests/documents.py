@@ -4175,7 +4175,7 @@ def generate_xlsx_chart() -> bytes:
 # the legacy MS-binary trio (doc/xls/ppt): OLE compound files are not
 # hand-generatable without an Office writer, so no fixture pins them:
 # their coverage rests on the crate-side routing-table test
-# (src/documents_impl.rs) and the mutation lane's typed-error contract,
+# (src/documents_impl/tests/conversion.rs) and the mutation lane's typed-error contract,
 # and docs/documents.md discloses them as uncovered.
 #
 # The engines kinds' content oracle: EXPECTED_TEXT began as the five-document
