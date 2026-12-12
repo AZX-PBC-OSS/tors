@@ -507,3 +507,344 @@ fn an_ole_workbook_sniffs_as_its_container_true_name() {
     let err = convert_err("workbook.xlsx", &workbook);
     assert!(matches!(err, DocumentError::Convert(_)), "got {err:?}");
 }
+
+// --- the seekable sniffer ---------------------------------------------------
+
+/// The reader lane's answer for the bytes a `path=` open holds must equal the
+/// byte-slice answer for the same bytes: one content doctrine, two entries.
+#[test]
+fn sniff_reader_agrees_with_sniff_on_every_container() {
+    let cases: [(&str, Vec<u8>); 11] = [
+        ("pdf", one_page_pdf("Torque")),
+        ("html", POLLUTED_HTML.as_bytes().to_vec()),
+        ("csv", b"unit,status\nT-101,healthy\n".to_vec()),
+        ("docx", write_docx_bytes()),
+        ("xlsx", zip_of(&[("xl/workbook.xml", b"<workbook/>")])),
+        ("doc", LEGACY_DOC.to_vec()),
+        ("xls", LEGACY_XLS.to_vec()),
+        ("ppt", LEGACY_PPT.to_vec()),
+        ("msg", message_with_plain_body("body")),
+        ("plain zip", zip_of(&[("readme.txt", b"hello\n")])),
+        ("garbage", b"not a document at all".to_vec()),
+    ];
+    for (label, bytes) in cases {
+        let len = bytes.len() as u64;
+        let expected = sniff(&bytes);
+        let mut reader = std::io::Cursor::new(bytes);
+        assert_eq!(sniff_reader(&mut reader, len).unwrap(), expected, "{label}");
+    }
+    // An empty input answers nothing, exactly as the byte slice does.
+    let mut empty = std::io::Cursor::new(Vec::new());
+    assert_eq!(sniff_reader(&mut empty, 0).unwrap(), None);
+}
+
+/// A container whose package metadata sits past the 64 KiB sniff prefix and
+/// whose classification cannot be satisfied by `CONVENTIONAL_PATHS` presence:
+/// the prefix alone names nothing, and only reading the late `[Content_Types].xml`
+/// and `_rels/.rels` classifies the package.
+#[test]
+fn a_package_whose_metadata_lies_past_the_prefix_still_resolves() {
+    let filler = incompressible_bytes(SNIFF_PREFIX_BYTES + 8192);
+    let content_types = b"<?xml version=\"1.0\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Override PartName=\"/custom/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/></Types>";
+    let rels = b"<?xml version=\"1.0\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"custom/workbook.xml\"/></Relationships>";
+    let package = zip_of(&[
+        ("media/blob.bin", &filler),
+        ("[Content_Types].xml", content_types),
+        ("_rels/.rels", rels),
+        ("custom/workbook.xml", b"<workbook/>"),
+    ]);
+    let ct_offset = package
+        .windows(b"[Content_Types].xml".len())
+        .position(|w| w == b"[Content_Types].xml")
+        .expect("package contains [Content_Types].xml");
+    assert!(
+        ct_offset > SNIFF_PREFIX_BYTES,
+        "metadata must sit strictly past SNIFF_PREFIX_BYTES (offset {ct_offset})"
+    );
+    assert_eq!(sniff(&package), Some("xlsx"));
+    let len = package.len() as u64;
+    let mut reader = std::io::Cursor::new(package);
+    assert_eq!(sniff_reader(&mut reader, len).unwrap(), Some("xlsx"));
+}
+
+/// A directory larger than the 1 MiB tail window: the pass re-reads the
+/// bounded region its end-of-directory record names.
+#[test]
+fn a_package_whose_directory_lies_past_the_tail_window_still_resolves() {
+    let content_types = b"<?xml version=\"1.0\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>";
+    let names: Vec<String> = (0..25_000)
+        .map(|index| format!("f{index:05}.txt"))
+        .collect();
+    let mut parts: Vec<(&str, &[u8])> = vec![
+        ("[Content_Types].xml", content_types),
+        ("word/document.xml", b"<w:document/>"),
+    ];
+    parts.extend(names.iter().map(|name| (name.as_str(), b"".as_slice())));
+    let package = zip_of(&parts);
+    assert_eq!(sniff(&package), Some("docx"));
+    let len = package.len() as u64;
+    let mut reader = std::io::Cursor::new(package);
+    assert_eq!(sniff_reader(&mut reader, len).unwrap(), Some("docx"));
+}
+
+/// The reader lane reads a bounded fraction of a large package: the tail
+/// window plus the small metadata parts, never the payload.
+#[test]
+fn sniff_reader_reads_a_bounded_fraction_of_a_large_package() {
+    let payload = vec![0u8; 8 * 1024 * 1024];
+    let content_types = b"<?xml version=\"1.0\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>";
+    let package = zip_of(&[
+        ("word/document.xml", b"<w:document/>"),
+        ("[Content_Types].xml", content_types),
+        ("word/media/blob.bin", &payload),
+    ]);
+    let mut reader = CountingReader::new(package);
+    let len = reader.len();
+    assert_eq!(sniff_reader(&mut reader, len).unwrap(), Some("docx"));
+    assert!(
+        reader.bytes_read() < 2 * 1024 * 1024,
+        "read {} of {len} bytes",
+        reader.bytes_read()
+    );
+}
+
+#[test]
+fn sniff_reader_preserves_csv_prefix_truncation_semantics() {
+    let mut bytes = b"unit,status\nT-101,".to_vec();
+    let euro = "€".as_bytes();
+    bytes.resize(SNIFF_PREFIX_BYTES - 2, b'x');
+    bytes.extend(&euro[..2]);
+    bytes.push(euro[2]);
+    bytes.push(b'\n');
+    assert_eq!(sniff(&bytes), Some("csv"));
+    let len = bytes.len() as u64;
+    let mut reader = std::io::Cursor::new(bytes);
+    assert_eq!(sniff_reader(&mut reader, len).unwrap(), Some("csv"));
+}
+
+#[test]
+fn malformed_deflated_metadata_is_unknown_not_an_io_error_or_panic() {
+    let bytes = invalid_deflated_metadata();
+    assert_eq!(sniff(&bytes), None);
+    let len = bytes.len() as u64;
+    let mut reader = std::io::Cursor::new(bytes);
+    assert_eq!(sniff_reader(&mut reader, len).unwrap(), None);
+}
+
+#[test]
+fn sniff_reader_surfaces_an_ole_directory_io_failure() {
+    let mut reader = FailingSeekReader::new(LEGACY_DOC.to_vec(), 1);
+    let len = reader.len();
+    let error = sniff_reader(&mut reader, len).expect_err("the OLE directory read failed");
+    assert_eq!(error.to_string(), "injected seek failure");
+}
+
+#[test]
+fn sniff_reader_preserves_an_inflate_input_io_error() {
+    struct ReadFailure {
+        inner: std::io::Cursor<Vec<u8>>,
+        fail_at: u64,
+    }
+
+    impl std::io::Read for ReadFailure {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.inner.position() == self.fail_at {
+                return Err(std::io::Error::other("injected inflate read failure"));
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    impl std::io::Seek for ReadFailure {
+        fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(position)
+        }
+    }
+
+    let bytes = zip_container(&[("[Content_Types].xml", 8, b"<Types/>", None)]);
+    let name_len = u16::from_le_bytes([bytes[26], bytes[27]]) as u64;
+    let extra_len = u16::from_le_bytes([bytes[28], bytes[29]]) as u64;
+    let fail_at = 30 + name_len + extra_len;
+    let len = bytes.len() as u64;
+    let mut reader = ReadFailure {
+        inner: std::io::Cursor::new(bytes),
+        fail_at,
+    };
+    let error = sniff_reader(&mut reader, len).expect_err("the compressed input read failed");
+    assert_eq!(error.to_string(), "injected inflate read failure");
+}
+
+#[test]
+fn sniff_reader_surfaces_a_metadata_part_io_failure() {
+    let mut reader = FailingSeekReader::new(write_docx_bytes(), 2);
+    let len = reader.len();
+    let error = sniff_reader(&mut reader, len).expect_err("the metadata part read failed");
+    assert_eq!(error.to_string(), "injected seek failure");
+}
+
+#[test]
+fn sniff_reader_surfaces_a_directory_io_failure() {
+    struct DirectorySeekFailure {
+        inner: std::io::Cursor<Vec<u8>>,
+        seeks: usize,
+    }
+
+    impl std::io::Read for DirectorySeekFailure {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl std::io::Seek for DirectorySeekFailure {
+        fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.seeks += 1;
+            if self.seeks > 1 {
+                return Err(std::io::Error::other("directory seek failed"));
+            }
+            self.inner.seek(position)
+        }
+    }
+
+    let bytes = write_docx_bytes();
+    let len = bytes.len() as u64;
+    let mut reader = DirectorySeekFailure {
+        inner: std::io::Cursor::new(bytes),
+        seeks: 0,
+    };
+    let error = sniff_reader(&mut reader, len).expect_err("the directory read failed");
+    assert_eq!(error.to_string(), "directory seek failed");
+}
+
+#[test]
+fn sniff_reader_matches_sniff_behind_a_tail_decoy_eocd() {
+    let (package, _cd_start) = zip_with_tail_decoy_eocd(true);
+    assert_eq!(sniff(&package), Some("docx"));
+    let len = package.len() as u64;
+    let mut reader = std::io::Cursor::new(package);
+    assert_eq!(sniff_reader(&mut reader, len).unwrap(), Some("docx"));
+}
+
+#[test]
+fn sniff_reader_matches_sniff_behind_an_eocd_comment_decoy() {
+    // Both a >1 MiB central directory and a >17 MiB package with a forged
+    // 22-byte EOCD inside the real EOCD's comment must agree across lanes.
+    let cases = [
+        (
+            "over-tail-cd comment decoy (cd_offset=0, total=100)",
+            zip_with_eocd_comment_decoy(0, 4_500, false, 100, 100, 0),
+        ),
+        (
+            "over-17MiB comment decoy (cd_offset=0, total=100)",
+            zip_with_eocd_comment_decoy(18 * 1024 * 1024, 0, false, 100, 100, 0),
+        ),
+        (
+            "over-17MiB comment decoy (cd_offset=0, total=0, on_disk=1)",
+            zip_with_eocd_comment_decoy(18 * 1024 * 1024, 0, false, 1, 0, 0),
+        ),
+    ];
+    for (label, package) in cases {
+        assert_eq!(sniff(&package), Some("docx"), "{label}: data lane");
+        let len = package.len() as u64;
+        let mut reader = std::io::Cursor::new(package);
+        assert_eq!(
+            sniff_reader(&mut reader, len).unwrap(),
+            Some("docx"),
+            "{label}: path lane"
+        );
+    }
+}
+
+#[test]
+fn sniff_reader_seek_directory_region_cap_boundary_is_exact() {
+    let at_cap = zip_with_exact_region_len(crate::zip_audit::SEEK_DIRECTORY_REGION_CAP, false);
+    let at_len = at_cap.len() as u64;
+    assert_eq!(
+        sniff_reader(&mut std::io::Cursor::new(at_cap), at_len).unwrap(),
+        Some("docx")
+    );
+    let over_cap =
+        zip_with_exact_region_len(crate::zip_audit::SEEK_DIRECTORY_REGION_CAP + 1, false);
+    let over_len = over_cap.len() as u64;
+    assert_eq!(
+        sniff_reader(&mut std::io::Cursor::new(over_cap), over_len).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn sniff_reader_surfaces_short_reads_on_prefix_zip_and_ole() {
+    // Prefix short read.
+    let mut short_prefix = std::io::Cursor::new(b"%PDF-1.7".to_vec());
+    let err = sniff_reader(&mut short_prefix, 1024).expect_err("short prefix must error");
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+    // ZIP tail short read (file shrank after fstat).
+    let docx = write_docx_bytes();
+    let inflated = docx.len() as u64 + 4096;
+    let err = sniff_reader(&mut std::io::Cursor::new(docx), inflated)
+        .expect_err("short ZIP tail must error");
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+    // OLE container shrank below opened length after prefix read (> 64 KiB).
+    let mut big_ole = LEGACY_DOC.to_vec();
+    if big_ole.len() <= SNIFF_PREFIX_BYTES {
+        big_ole.resize(SNIFF_PREFIX_BYTES + 4096, 0);
+    }
+    let inflated_ole = big_ole.len() as u64 + 4096;
+    let err = sniff_reader(&mut std::io::Cursor::new(big_ole), inflated_ole)
+        .expect_err("shrunk OLE file must error");
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+    // Underlying reader returning UnexpectedEof mid-CFB open must stay Io.
+    struct OleUnexpectedEof {
+        inner: std::io::Cursor<Vec<u8>>,
+        reads: usize,
+    }
+    impl std::io::Read for OleUnexpectedEof {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            // First read fills the prefix; subsequent CFB read fails.
+            if self.reads > 1 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "injected cfb eof",
+                ));
+            }
+            self.inner.read(buf)
+        }
+    }
+    impl std::io::Seek for OleUnexpectedEof {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+    let mut eof_ole = OleUnexpectedEof {
+        inner: std::io::Cursor::new(LEGACY_DOC.to_vec()),
+        reads: 0,
+    };
+    let len = LEGACY_DOC.len() as u64;
+    let err = sniff_reader(&mut eof_ole, len).expect_err("environmental CFB EOF must error");
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert_eq!(err.to_string(), "injected cfb eof");
+}
+
+#[test]
+fn truncated_stored_zip_part_is_unreadable_in_both_lanes() {
+    let content_types = b"<?xml version=\"1.0\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Override PartName=\"/custom/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/></Types>";
+    let mut package = zip_of(&[("[Content_Types].xml", content_types)]);
+    let cd = package
+        .windows(4)
+        .position(|window| window == ZIP_CENTRAL_SIG)
+        .expect("central record");
+    let inflated_len = (package.len() as u32) + 512;
+    package[cd + 20..cd + 24].copy_from_slice(&inflated_len.to_le_bytes());
+    package[cd + 24..cd + 28].copy_from_slice(&inflated_len.to_le_bytes());
+    // A truncated stored [Content_Types].xml must be treated as unreadable, not
+    // parsed as though its declared span had been read.
+    assert_eq!(sniff(&package), None);
+    let len = package.len() as u64;
+    assert_eq!(
+        sniff_reader(&mut std::io::Cursor::new(package), len).unwrap(),
+        None
+    );
+}

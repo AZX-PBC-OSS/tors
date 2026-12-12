@@ -17,6 +17,7 @@ mod eocd;
 mod errors;
 mod geometry;
 mod html;
+mod macros;
 mod metering;
 mod msg;
 mod sniffing;

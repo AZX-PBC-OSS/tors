@@ -1,0 +1,628 @@
+"""The macro detector's and the seekable sniffer's behavioural contract through
+the real typed surface (``tors.documents``), sync and ``aio`` alike.
+
+- ``has_macros`` answers ``True`` only for a container that carries macro
+  evidence (a macro part name, a macro content or relationship type, an OLE2
+  macro storage or corroborated project, a Word 6.0/95 macro-text count, a BIFF
+  ``ObProj``/macro sheet, a PowerPoint ``VBAInfoAtom``) and ``False`` for an
+  inspected container with none, including the macro-enabled-but-empty
+  ``.docm``/``.xlsm``/``.pptm`` shapes.
+- It fails closed: a corrupt, truncated, or encrypted-uninspectable container
+  raises ``ValueError``, never ``False``. In particular a ``FilePass`` BIFF
+  workbook whose ciphertext happens to place a macro-sheet byte at
+  ``BoundSheet8.dt`` must be refused, not read as a macro workbook.
+- Positive evidence short-circuits, so a damaged or encrypted metadata part
+  cannot hide a declared project.
+- ``sniff(path=...)`` answers from content alone, never from the filename, and
+  agrees with ``sniff(data=...)`` on the same bytes; a garbage file named
+  ``evil.pdf`` answers ``None`` on both lanes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+import struct
+import warnings
+import zipfile
+from pathlib import Path
+
+import pytest
+from tors_documents import Format, has_macros, sniff
+
+from documents import (
+    ENGINES_DIR,
+    _cfb_container,
+    _zip_bytes,
+    generate_docm_rich,
+    generate_xlsm,
+    generate_xlsx_macro,
+)
+
+_MACRO_ENABLED_PPTX = (
+    '<Override PartName="/ppt/presentation.xml" ContentType='
+    '"application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml"/>'
+)
+_MACRO_PROJECT_CONTENT_TYPE = "application/vnd.ms-office.vbaProject"
+
+
+def _content_types(extra_overrides: str = "") -> bytes:
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" ContentType="application/'
+        'vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        f"{extra_overrides}</Types>"
+    ).encode()
+
+
+def _package(extra: dict[str, bytes], overrides: str = "") -> bytes:
+    entries = [
+        ("[Content_Types].xml", _content_types(overrides)),
+        ("word/document.xml", b"<w:document/>"),
+    ]
+    entries.extend(extra.items())
+    return _zip_bytes(entries)
+
+
+def _biff_record(record_type: int, body: bytes = b"") -> bytes:
+    return record_type.to_bytes(2, "little") + len(body).to_bytes(2, "little") + body
+
+
+def _biff_bof(substream: int) -> bytes:
+    body = (0x0600).to_bytes(2, "little") + substream.to_bytes(2, "little") + bytes(12)
+    return _biff_record(0x0809, body)
+
+
+def _biff_boundsheet(dt: int) -> bytes:
+    body = bytes(4) + bytes([0, dt]) + bytes([3, 0]) + b"One"
+    return _biff_record(0x0085, body)
+
+
+def _zip_with_tail_decoy_eocd() -> tuple[bytes, int]:
+    """A valid ZIP whose real central directory starts before the 1 MiB tail
+    window and carries a forged EOCD inside a tail-window entry comment."""
+    entries: list[tuple[str, bytes]] = [
+        ("[Content_Types].xml", _content_types()),
+        ("word/document.xml", b"<w:document/>"),
+        ("word/vbaProject.bin", b"macro-project-bytes"),
+    ]
+    for i in range(4_500):
+        entries.append(("filler/" + "a" * 240 + f"{i:06d}.txt", b""))
+
+    out = bytearray()
+    local_offsets: list[int] = []
+    for name, data in entries:
+        encoded = name.encode()
+        local_offsets.append(len(out))
+        out += struct.pack(
+            "<4s5H3I2H",
+            b"PK\x03\x04",
+            20,
+            0,
+            0,
+            0,
+            0,
+            0,
+            len(data),
+            len(data),
+            len(encoded),
+            0,
+        )
+        out += encoded + data
+
+    cd_start = len(out)
+    cd_offsets: list[int] = []
+    target = len(entries) - 2
+    for index, ((name, data), local_offset) in enumerate(zip(entries, local_offsets, strict=True)):
+        encoded = name.encode()
+        cd_offsets.append(len(out))
+        record_comment = b""
+        if index == len(entries) - 1:
+            record_comment = struct.pack(
+                "<4s4H2IH", b"PK\x05\x06", 0, 0, 1, 1, 0, cd_offsets[target], 0
+            )
+        out += struct.pack(
+            "<4s6H3I5H2I",
+            b"PK\x01\x02",
+            20,
+            20,
+            0,
+            0,
+            0,
+            0,
+            0,
+            len(data),
+            len(data),
+            len(encoded),
+            0,
+            len(record_comment),
+            0,
+            0,
+            0,
+            local_offset,
+        )
+        out += encoded + record_comment
+    cd_size = len(out) - cd_start
+    out += struct.pack(
+        "<4s4H2IH",
+        b"PK\x05\x06",
+        0,
+        0,
+        len(entries),
+        len(entries),
+        cd_size,
+        cd_start,
+        0,
+    )
+    return bytes(out), cd_start
+
+
+def _zip_with_eocd_comment_decoy(*, with_macro: bool) -> bytes:
+    """A valid DOCX whose real central directory exceeds the 1 MiB tail and
+    whose real EOCD carries a forged 22-byte EOCD pointing at offset 0 in its
+    comment."""
+    entries: list[tuple[str, bytes]] = [
+        ("[Content_Types].xml", _content_types()),
+        ("word/document.xml", b"<w:document/>"),
+    ]
+    if with_macro:
+        entries.append(("word/vbaProject.bin", b"macro-project-bytes"))
+    for i in range(4_500):
+        entries.append(("filler/" + "b" * 240 + f"{i:06d}.txt", b""))
+
+    out = bytearray()
+    local_offsets: list[int] = []
+    for name, data in entries:
+        encoded = name.encode()
+        local_offsets.append(len(out))
+        out += struct.pack(
+            "<4s5H3I2H",
+            b"PK\x03\x04",
+            20,
+            0,
+            0,
+            0,
+            0,
+            0,
+            len(data),
+            len(data),
+            len(encoded),
+            0,
+        )
+        out += encoded + data
+
+    cd_start = len(out)
+    for (name, data), local_offset in zip(entries, local_offsets, strict=True):
+        encoded = name.encode()
+        out += struct.pack(
+            "<4s6H3I5H2I",
+            b"PK\x01\x02",
+            20,
+            20,
+            0,
+            0,
+            0,
+            0,
+            0,
+            len(data),
+            len(data),
+            len(encoded),
+            0,
+            0,
+            0,
+            0,
+            0,
+            local_offset,
+        )
+        out += encoded
+    cd_size = len(out) - cd_start
+    decoy_comment = struct.pack("<4s4H2IH", b"PK\x05\x06", 0, 0, 100, 100, 0, 0, 0)
+    out += struct.pack(
+        "<4s4H2IH",
+        b"PK\x05\x06",
+        0,
+        0,
+        len(entries),
+        len(entries),
+        cd_size,
+        cd_start,
+        len(decoy_comment),
+    )
+    out += decoy_comment
+    return bytes(out)
+
+
+def _ppt_with_out_of_range_persist_offset(offset: int) -> bytes:
+    def _rec(record_type: int, version_word: int, body: bytes) -> bytes:
+        return struct.pack("<HHI", version_word, record_type, len(body)) + body
+
+    document = _rec(0x03E8, 0x000F, b"")
+    directory = struct.pack("<II", 1 | (1 << 20), offset)
+    dir_offset = len(document)
+    document += _rec(0x1772, 0, directory)
+    edit = struct.pack("<7I", 0, 0, 0, dir_offset, 1, 0, 0)
+    edit_offset = len(document)
+    document += _rec(0x0FF5, 0, edit)
+    current_user_atom = struct.pack(
+        "<IIIHHBBH", 20, 0xE391C05F, edit_offset, 0, 0, 0, 0, 0
+    )
+    return _cfb_container(
+        {
+            "PowerPoint Document": document,
+            "Current User": _rec(0x0FF6, 0, current_user_atom),
+        }
+    )
+
+
+def _incompressible_bytes(size: int) -> bytes:
+    chunks: list[bytes] = []
+    produced = 0
+    counter = 0
+    while produced < size:
+        digest = hashlib.sha256(counter.to_bytes(8, "little")).digest()
+        chunks.append(digest)
+        produced += len(digest)
+        counter += 1
+    return b"".join(chunks)[:size]
+
+
+def _workbook_package(records: list[bytes], encrypted: bool) -> bytes:
+    stream = _biff_bof(0x0005)
+    if encrypted:
+        stream += _biff_record(0x002F, bytes([0x12, 0x34, 0x56, 0x78]))
+    for record in records:
+        stream += record
+    stream += _biff_record(0x000A)
+    return _cfb_container({"Workbook": stream})
+
+
+class TestOoxmlEvidence:
+    def test_a_plain_package_carries_no_macros(self, tmp_path: Path) -> None:
+        path = ENGINES_DIR / "engines_report.docx"
+        assert has_macros(path) is False
+        assert has_macros(data=path.read_bytes()) is False
+
+    @pytest.mark.parametrize(
+        "build",
+        [
+            generate_docm_rich,
+            generate_xlsm,
+            lambda: _package(
+                {"ppt/presentation.xml": b"<p:presentation/>"},
+                _MACRO_ENABLED_PPTX,
+            ),
+        ],
+        ids=["docm", "xlsm", "pptm"],
+    )
+    def test_a_macro_enabled_container_without_a_macro_part_answers_false(
+        self, build
+    ) -> None:
+        """`*.macroEnabled.main+xml` names a package that MAY carry macros,
+        not one that does: an empty macro-enabled container is clean."""
+        assert has_macros(data=build()) is False
+
+    def test_a_real_macro_sheet_answers_true(self, tmp_path: Path) -> None:
+        path = tmp_path / "macro.xlsm"
+        path.write_bytes(generate_xlsx_macro())
+        assert has_macros(path) is True
+        assert has_macros(data=path.read_bytes()) is True
+
+    @pytest.mark.parametrize(
+        "part",
+        [
+            "word/vbaProject.bin",
+            "xl/vbaProject.bin",
+            "custom/vbaProject.bin",
+            "word/vbaData.xml",
+            "xl/macrosheets/sheet1.xml",
+            "xl/intlmacrosheets/sheet1.xml",
+        ],
+    )
+    def test_a_macro_part_name_answers_true(self, part: str) -> None:
+        assert has_macros(data=_package({part: b"part"})) is True
+
+    @pytest.mark.parametrize(
+        "part",
+        ["xl/vbaData.xml", "ppt/vbaData.xml", "word/vbaProjectSignature.bin"],
+    )
+    def test_parts_that_are_not_macro_evidence_answer_false(self, part: str) -> None:
+        assert has_macros(data=_package({part: b"part"})) is False
+
+    def test_a_macro_content_type_answers_true_through_the_path_lane(
+        self, tmp_path: Path
+    ) -> None:
+        package = _package(
+            {"word/vbaProject.bin": b"project"},
+            f'<Override PartName="/word/vbaProject.bin" '
+            f'ContentType="{_MACRO_PROJECT_CONTENT_TYPE}"/>',
+        )
+        path = tmp_path / "declared.docm"
+        path.write_bytes(package)
+        assert has_macros(path) is True
+
+    def test_positive_evidence_short_circuits_a_damaged_metadata_part(self) -> None:
+        package = _zip_bytes(
+            [
+                ("[Content_Types].xml", b"<Types><Override"),
+                ("word/vbaProject.bin", b"project"),
+            ]
+        )
+        assert has_macros(data=package) is True
+
+    def test_a_duplicate_metadata_entry_cannot_hide_the_evidence(self) -> None:
+        macro_types = _content_types(
+            f'<Override PartName="/word/vbaProject.bin" '
+            f'ContentType="{_MACRO_PROJECT_CONTENT_TYPE}"/>'
+        )
+        for order in ((_content_types(), macro_types), (macro_types, _content_types())):
+            # zipfile warns about the duplicate name it is being asked to
+            # write; the duplicate is the fixture's whole point.
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                package = _zip_bytes(
+                    [
+                        ("[Content_Types].xml", order[0]),
+                        ("[Content_Types].xml", order[1]),
+                    ]
+                )
+            assert has_macros(data=package) is True
+
+
+class TestFailClosedRefusals:
+    def test_a_truncated_package_is_refused_not_reported_clean(self) -> None:
+        package = _package({})
+        truncated = package[: len(package) // 2]
+        with pytest.raises(ValueError, match="has_macros"):
+            has_macros(data=truncated)
+
+    def test_a_document_type_declaration_is_refused(self) -> None:
+        package = _zip_bytes(
+            [
+                (
+                    "[Content_Types].xml",
+                    b'<?xml version="1.0"?><!DOCTYPE Types ['
+                    b'<!ENTITY vba "application/vnd.ms-office.vbaProject">]>'
+                    b'<Types><Override PartName="/a" ContentType="&vba;"/></Types>',
+                )
+            ]
+        )
+        with pytest.raises(ValueError, match="document type definition"):
+            has_macros(data=package)
+
+    def test_an_encrypted_workbook_is_refused(self) -> None:
+        package = _workbook_package([_biff_boundsheet(0x00)], encrypted=True)
+        # The refusal names the stream and the reason; docs/api.md shows this
+        # message as its worked example, so the text is pinned here.
+        with pytest.raises(ValueError) as raised:
+            has_macros(data=package)
+        assert str(raised.value) == (
+            "has_macros: the Workbook stream: the workbook is encrypted (it carries "
+            "a FilePass record) and holds no readable macro project record"
+        )
+
+    def test_a_ciphertext_sheet_type_is_not_read_as_a_macro(self) -> None:
+        """[MS-XLS] 2.2.10: after FilePass only record headers stay in the
+        clear, so a macro-sheet byte at BoundSheet8.dt is ciphertext. The
+        answer must be a refusal, never True."""
+        for dt in (0x01, 0x06):
+            package = _workbook_package([_biff_boundsheet(dt)], encrypted=True)
+            with pytest.raises(ValueError, match="encrypted"):
+                has_macros(data=package)
+
+    def test_an_encrypted_workbook_that_declares_a_project_answers_true(self) -> None:
+        package = _workbook_package(
+            [_biff_record(0x00D3)], encrypted=True
+        )
+        assert has_macros(data=package) is True
+
+    def test_an_encrypted_ooxml_package_is_refused(self) -> None:
+        package = _cfb_container(
+            {
+                "EncryptionInfo": bytes([4, 0, 4, 0]),
+                "EncryptedPackage": bytes(4096),
+            }
+        )
+        with pytest.raises(ValueError, match="encrypted OOXML package"):
+            has_macros(data=package)
+
+    def test_a_ppt_persist_offset_past_stream_end_is_a_value_error(self) -> None:
+        package = _ppt_with_out_of_range_persist_offset(0xFFFF_FFF0)
+        with pytest.raises(ValueError, match="has_macros"):
+            has_macros(data=package)
+
+    def test_a_tail_decoy_eocd_cannot_hide_macros_on_either_lane(self, tmp_path: Path) -> None:
+        data, cd_start = _zip_with_tail_decoy_eocd()
+        assert cd_start < len(data) - 1024 * 1024
+        path = tmp_path / "decoy.docx"
+        path.write_bytes(data)
+        assert sniff(data=data) is Format.DOCX
+        assert sniff(path=path) is Format.DOCX
+        assert has_macros(data=data) is True
+        assert has_macros(path) is True
+
+    def test_an_eocd_comment_decoy_preserves_sniff_and_macro_parity(
+        self, tmp_path: Path
+    ) -> None:
+        data = _zip_with_eocd_comment_decoy(with_macro=True)
+        path = tmp_path / "comment_decoy.docx"
+        path.write_bytes(data)
+        assert sniff(data=data) is Format.DOCX
+        assert sniff(path=path) is Format.DOCX
+        assert has_macros(data=data) is True
+        assert has_macros(path) is True
+
+
+class TestOleEvidence:
+    def test_a_macro_storage_answers_true(self, tmp_path: Path) -> None:
+        package = _cfb_container({"Macros": {"VBA": {"dir": bytes(16)}}})
+        path = tmp_path / "macro.doc"
+        path.write_bytes(package)
+        assert has_macros(path) is True
+        assert has_macros(data=package) is True
+
+    def test_a_corroborated_project_shape_answers_true(self) -> None:
+        package = _cfb_container(
+            {
+                "PROJECT": bytes(32),
+                "VBA": {"_VBA_PROJECT": bytes(16), "dir": bytes(16)},
+            }
+        )
+        assert has_macros(data=package) is True
+
+    def test_a_partial_project_shape_is_not_evidence(self) -> None:
+        package = _cfb_container({"PROJECT": bytes(32), "VBA": {"dir": bytes(16)}})
+        assert has_macros(data=package) is False
+
+    def test_a_generic_compound_file_answers_false(self) -> None:
+        assert has_macros(data=_cfb_container({"Data": bytes(64)})) is False
+
+    def test_a_workbook_macro_sheet_declaration_answers_true(self) -> None:
+        package = _workbook_package([_biff_boundsheet(0x01)], encrypted=False)
+        assert has_macros(data=package) is True
+
+    def test_an_obproj_record_answers_true(self) -> None:
+        package = _workbook_package([_biff_record(0x00D3)], encrypted=False)
+        assert has_macros(data=package) is True
+
+    def test_a_clean_workbook_answers_false(self) -> None:
+        package = _workbook_package([_biff_boundsheet(0x00)], encrypted=False)
+        assert has_macros(data=package) is False
+
+
+class TestNonOfficeInput:
+    @pytest.mark.parametrize(
+        "data",
+        [b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n", b"<!DOCTYPE html><html></html>", b"", b"plain"],
+        ids=["pdf", "html", "empty", "prose"],
+    )
+    def test_non_office_input_answers_false(self, data: bytes) -> None:
+        assert has_macros(data=data) is False
+
+
+class TestArgumentContract:
+    def test_bare_bytes_in_the_path_position_is_a_type_error(self) -> None:
+        for value in (b"PK\x03\x04", bytearray(b"PK\x03\x04"), memoryview(b"PK\x03\x04")):
+            with pytest.raises(TypeError) as raised:
+                has_macros(value)
+            assert str(raised.value) == (
+                f"path must be a str or os.PathLike, not {type(value).__name__} "
+                "(pass data=... for raw bytes)"
+            )
+
+    def test_sniff_path_with_document_bytes_produces_a_bounded_value_error(self) -> None:
+        doc_bytes = (ENGINES_DIR / "engines_report.docx").read_bytes()
+        assert len(doc_bytes) > 1000
+        with pytest.raises(ValueError) as raised:
+            sniff(path=doc_bytes)  # type: ignore[arg-type]  # runtime boundary test
+        message = str(raised.value)
+        assert "path" in message
+        assert "data=" in message
+        assert len(message) < 512, f"unbounded path diagnostic ({len(message)} chars)"
+
+    def test_a_bytes_fspath_keeps_working(self, tmp_path: Path) -> None:
+        path = tmp_path / "clean.docx"
+        path.write_bytes(_package({}))
+
+        class BytesPath:
+            def __fspath__(self) -> bytes:
+                return os.fsencode(path)
+
+        assert has_macros(BytesPath()) is False
+
+    def test_both_sources_and_neither_source_are_refused(self, tmp_path: Path) -> None:
+        path = tmp_path / "clean.docx"
+        path.write_bytes(_package({}))
+        with pytest.raises(TypeError, match="missing required argument"):
+            sniff()
+        with pytest.raises(ValueError, match="not both"):
+            sniff(b"%PDF-1.7", path=path)
+        with pytest.raises(TypeError, match="missing required argument"):
+            has_macros()
+        with pytest.raises(ValueError, match="not both"):
+            has_macros(path, data=b"PK\x03\x04")
+
+
+class TestSeekableSniff:
+    @pytest.mark.parametrize(
+        ("name", "expected"),
+        [
+            ("engines_report.docx", Format.DOCX),
+            ("engines_samples.xlsx", Format.XLSX),
+            ("engines_review.pptx", Format.PPTX),
+            ("engines_two_page.pdf", Format.PDF),
+        ],
+    )
+    def test_sniff_path_agrees_with_sniff_data(
+        self, name: str, expected: Format
+    ) -> None:
+        path = ENGINES_DIR / name
+        assert sniff(path=path) is expected
+        assert sniff(data=path.read_bytes()) is expected
+
+    def test_a_garbage_file_named_pdf_answers_none_on_both_lanes(
+        self, tmp_path: Path
+    ) -> None:
+        spoofed = tmp_path / "evil.pdf"
+        spoofed.write_bytes(b"this is not a document at all")
+        assert sniff(path=spoofed) is None
+        assert sniff(data=spoofed.read_bytes()) is None
+
+    def test_a_package_whose_metadata_lies_past_the_prefix_resolves(
+        self, tmp_path: Path
+    ) -> None:
+        """The late-metadata shape: incompressible filler sits before
+        [Content_Types].xml and _rels/.rels (strictly past the 64 KiB sniff
+        prefix), and no conventional part path is present, so classification
+        genuinely depends on reading the late metadata parts."""
+        import io
+
+        content_types = (
+            b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            b'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            b'<Override PartName="/custom/workbook.xml" ContentType="application/'
+            b'vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>'
+        )
+        rels = (
+            b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            b'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/'
+            b'officeDocument/2006/relationships/officeDocument" '
+            b'Target="custom/workbook.xml"/></Relationships>'
+        )
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as archive:
+            archive.writestr("media/blob.bin", _incompressible_bytes(72 * 1024))
+            archive.writestr("[Content_Types].xml", content_types)
+            archive.writestr("_rels/.rels", rels)
+            archive.writestr("custom/workbook.xml", b"<workbook/>")
+        package = buf.getvalue()
+        assert package.index(b"[Content_Types].xml") > 64 * 1024
+        path = tmp_path / "late.xlsx"
+        path.write_bytes(package)
+        assert sniff(path=path) is Format.XLSX
+        assert sniff(data=package) is Format.XLSX
+
+
+class TestAsyncParity:
+    def test_the_aio_twins_answer_what_the_sync_calls_answer(
+        self, tmp_path: Path
+    ) -> None:
+        from tors_documents import aio as payload_aio
+
+        from tors.documents import aio as shim_aio
+
+        plain = tmp_path / "plain.docx"
+        plain.write_bytes(_package({}))
+        macro = tmp_path / "macro.docx"
+        macro.write_bytes(_package({"word/vbaProject.bin": b"project"}))
+
+        for module in (payload_aio, shim_aio):
+            assert "sniff" in module.__all__
+            assert "has_macros" in module.__all__
+            assert asyncio.run(module.sniff(path=plain)) is Format.DOCX
+            assert asyncio.run(module.sniff(data=plain.read_bytes())) is Format.DOCX
+            assert asyncio.run(module.has_macros(plain)) is False
+            assert asyncio.run(module.has_macros(macro)) is True

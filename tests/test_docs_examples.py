@@ -2243,3 +2243,69 @@ class TestPageContentExamples:
         assert "".join(c.char for c in page.chars[:5]) == "Hello"
         # y is the baseline; descenders hang below the box's bottom edge
         assert page.chars[0].bbox[:2] == (72.0, 700.0)
+
+
+class TestDocumentsMacrosExamples:
+    """docs/api.md's has_macros worked example, re-derived against the built
+    extension."""
+
+    def test_has_macros_worked_example(self) -> None:
+        import io
+        import sys
+        import zipfile
+
+        import tors.documents
+
+        sys.path.insert(0, "tests")
+        from documents import _cfb_container
+
+        def _zip_bytes(entries: list[tuple[str, bytes]]) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as archive:
+                for name, body in entries:
+                    archive.writestr(name, body)
+            return buf.getvalue()
+
+        assert tors.documents.has_macros(ENGINES_DIR / "engines_report.docx") is False
+
+        empty_docm = _zip_bytes(
+            [
+                (
+                    "[Content_Types].xml",
+                    b'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                    b'<Override PartName="/word/document.xml" ContentType='
+                    b'"application/vnd.ms-word.document.macroEnabled.main+xml"/></Types>',
+                ),
+                ("word/document.xml", b"<w:document/>"),
+            ]
+        )
+        assert tors.documents.has_macros(data=empty_docm) is False
+
+        macro_docm = _zip_bytes(
+            [
+                ("word/document.xml", b"<w:document/>"),
+                ("word/vbaProject.bin", b"project"),
+            ]
+        )
+        assert tors.documents.has_macros(data=macro_docm) is True
+
+        with pytest.raises(ValueError) as truncated_exc:
+            tors.documents.has_macros(data=empty_docm[: len(empty_docm) // 2])
+        assert str(truncated_exc.value) == (
+            "has_macros: the container opens with a zip local header but carries no "
+            "end-of-directory record"
+        )
+
+        # Encrypted BIFF workbook message shown in docs/api.md:
+        bof = (0x0809).to_bytes(2, "little") + (16).to_bytes(2, "little") + (
+            (0x0600).to_bytes(2, "little") + (0x0005).to_bytes(2, "little") + bytes(12)
+        )
+        filepass = (0x002F).to_bytes(2, "little") + (4).to_bytes(2, "little") + b"\x12\x34\x56\x78"
+        eof = (0x000A).to_bytes(2, "little") + (0).to_bytes(2, "little")
+        encrypted_xls = _cfb_container({"Workbook": bof + filepass + eof})
+        with pytest.raises(ValueError) as encrypted_exc:
+            tors.documents.has_macros(data=encrypted_xls)
+        assert str(encrypted_exc.value) == (
+            "has_macros: the Workbook stream: the workbook is encrypted (it carries "
+            "a FilePass record) and holds no readable macro project record"
+        )

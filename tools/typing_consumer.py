@@ -10,6 +10,7 @@ default-value drift is caught — a type checker cannot see a default's value)."
 from __future__ import annotations
 
 import asyncio
+import tempfile
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, assert_never
@@ -130,6 +131,12 @@ assert actions[0]["to"] == 12
 sniffed: tors.documents.Format | None = tors.documents.sniff(b"%PDF-1.4\n")
 assert sniffed == "pdf"
 
+# The content-metadata pair on both spellings.
+sniffed_markup: tors.documents.Format | None = tors.documents.sniff(
+    b"<!DOCTYPE html><html><body>markup</body></html>"
+)
+assert sniffed_markup == "html"
+
 backend: tors.documents.Backend = tors.documents.Backend.OXIDE
 assert backend == "oxide"
 
@@ -173,6 +180,18 @@ extracted: tors.documents.HtmlExtractResult = tors.documents.html_extract(
 )
 assert extracted.title == plain
 assert extracted.markdown == markdown
+
+# The macro detector and sniff's path lane: a regular file the surface opens
+# through its own stat-first gate, and the in-memory spelling beside it.
+with tempfile.TemporaryDirectory() as scratch:
+    page_path = Path(scratch) / "page.html"
+    _ = page_path.write_bytes(page)
+    sniffed_path: tors.documents.Format | None = tors.documents.sniff(path=page_path)
+    assert sniffed_path == sniffed_markup
+    page_macros: bool = tors.documents.has_macros(page_path)
+    assert page_macros is False
+    in_memory_macros: bool = tors.documents.has_macros(data=page)
+    assert in_memory_macros is False
 
 # The per-page PDF markdown surface (sync and async): one string per page,
 # the output `to_markdown` would join with "\n---\n\n". A one-page PDF with
@@ -424,6 +443,11 @@ async def _consume_aio() -> None:
     )
     assert aio_extracted.title == await tors.documents.aio.html_title(data=page) == plain
     assert aio_extracted == extracted
+
+    aio_sniffed: tors.documents.Format | None = await tors.documents.aio.sniff(data=page)
+    assert aio_sniffed == sniffed_path
+    aio_macros: bool = await tors.documents.aio.has_macros(data=page)
+    assert aio_macros is False
 
     aio_page_strings: list[str] = await tors.documents.aio.pdf_page_markdown(data=pdf_page)
     assert aio_page_strings == page_strings

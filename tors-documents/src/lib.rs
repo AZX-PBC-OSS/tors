@@ -73,7 +73,9 @@ use std::sync::Arc;
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyInt, PyList, PySequence, PyString, PyTuple};
+use pyo3::types::{
+    PyBool, PyByteArray, PyBytes, PyInt, PyList, PySequence, PySlice, PyString, PyTuple,
+};
 use tors::documents_impl::{self, Backend, Converted, DocumentError};
 
 mod shared_views;
@@ -7121,22 +7123,35 @@ pub fn html_extract(
     }
 }
 
-/// `tors.documents.sniff(data) -> str | None`: the standalone
-/// content-marker format detector: what `to_markdown`/`to_text` would
-/// resolve these bytes to from content alone, with no path and no
-/// extension: the PDF header, the RTF open group, OLE stream names, the
-/// ZIP package mimetype, the HTML document marker (after a UTF-8, UTF-16LE,
-/// or UTF-16BE BOM, whitespace, and optional `<?xml …?>` prologue; UTF-16
-/// marker detection inspects at most the first 2,048 bytes / 1,024 code units
-/// after the BOM), and the CSV delimiter-agreement heuristic (bounded to the
-/// first 64 KiB UTF-8 prefix). The routing caller's mislabeled-download
-/// answer: the bytes' verdict overrides any label the download carried.
+/// `tors.documents.sniff(data=None, *, path=None) -> str | None`: the
+/// standalone content-marker format detector: what `to_markdown`/`to_text`
+/// would resolve the same bytes to from content alone, with no extension
+/// fallback and no name hint: the PDF header, the RTF open group, OLE stream
+/// names, the ZIP package metadata, the HTML document marker (after a UTF-8,
+/// UTF-16LE, or UTF-16BE BOM, whitespace, and optional `<?xml …?>` prologue;
+/// UTF-16 marker detection inspects at most the first 2,048 bytes / 1,024 code
+/// units after the BOM), and the CSV delimiter-agreement heuristic (bounded to
+/// the first 64 KiB UTF-8 prefix). The routing caller's mislabeled-download
+/// answer: the bytes' verdict overrides any label the download carried, so a
+/// garbage file named `evil.pdf` answers `None`.
+///
+/// Either `data` (the bytes, positional or keyword) or `path` (a regular
+/// file, read through the same stat/open/fstat regular-file gate as every
+/// other `path=` surface: FIFOs, devices, and sockets are refused with
+/// `ValueError` before `open(2)`). The `path` lane reads only metadata: the
+/// 64 KiB prefix, and for a ZIP package a bounded tail window plus, past it,
+/// the bounded central-directory region and the small package metadata parts.
+/// Both lanes answer from content alone, so `sniff(path=...)` and
+/// `sniff(data=...)` agree on the same bytes within the 64 KiB HTML window.
+/// A package whose central directory exceeds the path lane's bounded seek
+/// window answers `None` there, while an in-memory call can still walk it.
 ///
 /// `None` is not an error: it covers unrecognized content (unstructured
 /// prose, single-column text needing an extension or `format=`, a declined
 /// shape such as JSON-lines, or not a document at all), ZIP packages whose
 /// metadata exceeds the sniff caps, and OLE containers rejected by the
-/// pre-open directory guard.
+/// pre-open directory guard. A `path` that cannot be opened raises the same
+/// `OSError` the read surfaces raise.
 ///
 /// Cost: `sniff` inspects ZIP packages via a bounded metadata-only preflight
 /// (reading the central directory and capped package metadata streams
@@ -7155,27 +7170,101 @@ pub fn html_extract(
 /// marshal replaces, `'bytearray' object is not an instance of 'bytes'`,
 /// probed on the 0.5.0 wheel, named neither); `bytearray`/`memoryview`
 /// callers pass `bytes(data)`, the same strict contract as the convert
-/// lane's `data=`.
+/// lane's `data=`. Passing both sources, or neither, is the argument
+/// contract's own typed refusal (a `ValueError` for both, a `TypeError` for
+/// neither), shared with every other `path`/`data` surface.
 ///
-/// GIL model: the bytes-in zero-copy borrow under the GIL, the
-/// bounded detection pass described above
-/// under `py.detach`, and the `str | None` return (the name is `&'static`
-/// (the vocabulary's own spelling) so no owned String is built just to
-/// be copied into the Python str): the bytes-in family's
+/// GIL model: the bytes-in zero-copy borrow or `path` marshal under the GIL,
+/// the regular-file gate and bounded detection pass under `py.detach`, and
+/// the `str | None` return (the name is
+/// `&'static` (the vocabulary's own spelling) so no owned String is built
+/// just to be copied into the Python str): the bytes-in family's
 /// `utf8_is_valid` residue class, no marshalling beyond the answer itself.
 #[pyfunction]
-pub fn sniff(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Option<&'static str>> {
-    // The manual marshal keeps the refusal in the house message style; the
-    // zero-copy borrow of the immutable buffer then crosses the detach for
-    // the scan (sound by construction: nothing can mutate it GIL-free).
-    let bytes = data.cast::<PyBytes>().map_err(|_| {
-        PyTypeError::new_err(format!(
-            "data must be bytes (the content to sniff), not {}",
-            type_name(data)
-        ))
-    })?;
-    let bytes = bytes.as_bytes();
-    Ok(py.detach(|| documents_impl::sniff(bytes)))
+#[pyo3(signature = (data=None, *, path=None))]
+pub fn sniff(
+    py: Python<'_>,
+    data: Option<&Bound<'_, PyAny>>,
+    path: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<&'static str>> {
+    let source = parse_source(path, data, "sniff")?;
+    match py.detach(|| sniff_source(source)) {
+        Ok(answer) => Ok(answer),
+        Err(err) => Err(document_error(py, err)?),
+    }
+}
+
+/// [`sniff`]'s detached half: the borrowed bytes straight to the content
+/// sniffer, or the opened file through the seekable sniffer. Neither lane
+/// reads the container's payload.
+fn sniff_source(source: Source<'_>) -> Result<Option<&'static str>, DocumentError> {
+    match source {
+        Source::Data(bytes) => Ok(documents_impl::sniff(bytes)),
+        Source::Path(path) => {
+            let (mut file, meta) = open_document_file(&path).map_err(input_document_error)?;
+            documents_impl::sniff_reader(&mut file, meta.len()).map_err(DocumentError::Io)
+        }
+    }
+}
+
+/// `tors.documents.has_macros(path=None, *, data=None) -> bool`: the
+/// fail-closed VBA/XLM macro detector for OOXML packages and OLE2 compound
+/// files. Path-first like the other `path=` surfaces, with `data=` as the
+/// in-memory spelling.
+///
+/// `True` means the container carries macro evidence: OOXML's
+/// `vbaProject.bin`, Word's `vbaData` part, XLM macro sheets, a macro content
+/// type or relationship type, or an OLE2 `Macros`/`_VBA_PROJECT_CUR` storage,
+/// a corroborated `PROJECT`+`VBA` project, a Word 6.0/95 macro-text count, an
+/// Excel `ObProj` record or macro/VBA-module sheet, or a PowerPoint
+/// `VBAInfoAtom` naming a project. `False` means the container was inspected
+/// and carries none, including a macro-enabled package (`*.docm`/`.xlsm`/
+/// `.pptm`, or any `...macroEnabled.main+xml` content type) with no macro
+/// part, and any non-office input.
+///
+/// The answer fails closed: a corrupt, truncated, over-cap, encrypted-
+/// uninspectable, or otherwise unreadable ZIP/OLE2 container raises
+/// `ValueError`, never `False`, so a damaged package can never be read as a
+/// clean one. Positive evidence is evaluated first and short-circuits, so a
+/// container that declares its macro part cannot hide it behind damaged or
+/// encrypted auxiliary bytes. Inspection is non-recursive: embedded documents
+/// and attachments (such as an OOXML package inside an `.msg` attachment
+/// stream) are not opened or scanned. A `path` that cannot be opened raises
+/// the same `OSError` the read surfaces raise, and a FIFO/device/socket is
+/// refused with `ValueError` before `open(2)`.
+///
+/// Cost: one bounded pass over the container's metadata. A ZIP package's
+/// 1 MiB tail window and, past it, its bounded central-directory region and
+/// small metadata parts are read; an OLE2 container's directory and the
+/// specific streams and records the evidence lives in are accessed by seek.
+/// No large part, slide, worksheet, or presentation stream is materialized,
+/// so a 500 MiB file costs metadata-sized reads. GIL model: the argument
+/// marshal under the GIL, the regular-file gate and whole inspection under
+/// `py.detach`.
+#[pyfunction]
+#[pyo3(signature = (path=None, *, data=None))]
+pub fn has_macros(
+    py: Python<'_>,
+    path: Option<&Bound<'_, PyAny>>,
+    data: Option<&Bound<'_, PyAny>>,
+) -> PyResult<bool> {
+    let source = parse_source(path, data, "has_macros")?;
+    match py.detach(|| has_macros_source(source)) {
+        Ok(found) => Ok(found),
+        Err(err) => Err(document_error(py, err)?),
+    }
+}
+
+/// [`has_macros`]'s detached half: the borrowed bytes straight to the
+/// detector, or the opened file through its seekable twin.
+fn has_macros_source(source: Source<'_>) -> Result<bool, DocumentError> {
+    match source {
+        Source::Data(bytes) => documents_impl::has_macros(bytes),
+        Source::Path(path) => {
+            let (mut file, meta) = open_document_file(&path).map_err(input_document_error)?;
+            documents_impl::has_macros_reader(&mut file, meta.len())
+        }
+    }
 }
 
 /// Marshal the `path` argument under the GIL: a `str` (the typed wrappers
@@ -7198,12 +7287,12 @@ fn parse_path(path: &Bound<'_, PyAny>) -> PyResult<PathBuf> {
     })?;
     match string.to_str() {
         Ok(text) if text.contains('\0') => Err(PyValueError::new_err(format!(
-            "path must be a valid filesystem path (no embedded null byte), not {}",
+            "path must be a valid filesystem path (no embedded null byte; pass data=... for raw bytes), not {}",
             py_repr(path)
         ))),
         Ok(text) => Ok(PathBuf::from(text)),
         Err(_) => Err(PyValueError::new_err(format!(
-            "path must be valid Unicode (no lone surrogates), not {}",
+            "path must be valid Unicode (no lone surrogates; pass data=... for raw bytes), not {}",
             py_repr(path)
         ))),
     }
@@ -7469,14 +7558,24 @@ fn probe_content(
     }
 }
 
-/// Open `path` for the content probe: the pre-open stat refusal, the open,
-/// the post-open `fstat` refusal, and the bounded sniff-prefix read.
-fn open_probe_file(path: &std::path::Path) -> Result<ProbedFile, InputError> {
+/// Open `path` once for a document read: the pre-open stat refusal, the open,
+/// the post-open `fstat` refusal, and the handle with the metadata the bounded
+/// readers anchor their windows on.
+fn open_document_file(
+    path: &std::path::Path,
+) -> Result<(std::fs::File, std::fs::Metadata), InputError> {
     let pre = std::fs::metadata(path).map_err(InputError::Io)?;
     refuse_non_regular(path, pre.file_type())?;
-    let mut file = std::fs::File::open(path).map_err(InputError::Io)?;
+    let file = std::fs::File::open(path).map_err(InputError::Io)?;
     let meta = file.metadata().map_err(InputError::Io)?;
     refuse_non_regular(path, meta.file_type())?;
+    Ok((file, meta))
+}
+
+/// Open `path` for the content probe: [`open_document_file`]'s regular-file
+/// gate plus the bounded sniff-prefix read.
+fn open_probe_file(path: &std::path::Path) -> Result<ProbedFile, InputError> {
+    let (mut file, meta) = open_document_file(path)?;
     let (prefix, _over) = documents_impl::read_bounded_into(&mut file, Vec::new(), SNIFF_PREFIX)
         .map_err(InputError::Io)?;
     Ok(ProbedFile {
@@ -8795,17 +8894,61 @@ fn type_name(value: &Bound<'_, PyAny>) -> String {
         .unwrap_or_else(|_| "<unknown type>".to_string())
 }
 
-/// repr() for the argument-validation errors: the repr names the type too
-/// (`123` vs `'123'` vs `1.5`), which a bare class name does not, and
-/// cannot fail on well-formed values (repr escapes lone surrogates); a
-/// hostile `__repr__` that raises or returns non-printable text falls
-/// back to a placeholder: the surrounding message already names the
-/// argument, which is the part that cannot be lost.
+const REPR_PREVIEW_ITEMS: usize = 120;
+const REPR_PREVIEW_MAX_BYTES: usize = 256;
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Bounded repr() for argument-validation errors: shows the value and its type
+/// (`123` vs `'123'` vs `1.5`), slices long `str`/`bytes`/`bytearray` values
+/// before calling `repr()` so a multi-megabyte blob passed to `path=` never
+/// allocates a multi-hundred-megabyte exception message, and falls back to a
+/// placeholder on a hostile `__repr__`.
 fn py_repr(value: &Bound<'_, PyAny>) -> String {
-    value
+    let py = value.py();
+    if value.is_instance_of::<PyString>()
+        && let Ok(total) = value.len()
+        && total > REPR_PREVIEW_ITEMS
+        && let Ok(slice) = value.get_item(PySlice::new(py, 0, REPR_PREVIEW_ITEMS as isize, 1))
+        && let Ok(repr) = slice.repr()
+        && let Ok(text) = repr.to_str()
+    {
+        return format!(
+            "{}... ({total} chars)",
+            truncate_utf8(text, REPR_PREVIEW_MAX_BYTES)
+        );
+    }
+    if (value.is_instance_of::<PyBytes>() || value.is_instance_of::<PyByteArray>())
+        && let Ok(total) = value.len()
+        && total > REPR_PREVIEW_ITEMS
+        && let Ok(slice) = value.get_item(PySlice::new(py, 0, REPR_PREVIEW_ITEMS as isize, 1))
+        && let Ok(repr) = slice.repr()
+        && let Ok(text) = repr.to_str()
+    {
+        return format!(
+            "{}... ({total} bytes)",
+            truncate_utf8(text, REPR_PREVIEW_MAX_BYTES)
+        );
+    }
+    match value
         .repr()
         .and_then(|repr| repr.to_str().map(str::to_string))
-        .unwrap_or_else(|_| "<unrepresentable value>".to_string())
+    {
+        Ok(text) if text.len() > REPR_PREVIEW_MAX_BYTES => {
+            format!("{}...", truncate_utf8(&text, REPR_PREVIEW_MAX_BYTES))
+        }
+        Ok(text) => text,
+        Err(_) => "<unrepresentable value>".to_string(),
+    }
 }
 
 /// pdf_oxide's error to the Python side, `pdf_extract`/`pdf_page_count`/
@@ -8940,6 +9083,7 @@ fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(html_title, m)?)?;
     m.add_function(wrap_pyfunction!(html_extract, m)?)?;
     m.add_function(wrap_pyfunction!(sniff, m)?)?;
+    m.add_function(wrap_pyfunction!(has_macros, m)?)?;
     Ok(())
 }
 

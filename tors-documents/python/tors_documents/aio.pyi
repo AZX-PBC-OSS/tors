@@ -4,10 +4,11 @@ answers carry the same types as the sync ones: ``Format`` for the
 resolved format, the ``PdfClassification`` view for ``pdf_classify``,
 and the ``path``/``data=`` pair flows through unchanged (``data=`` being
 the in-memory caller's whole point: no thread hop should reintroduce a
-temp file). ``sniff`` is deliberately absent:
-it stays sync-only, a single short, bounded native pass (metadata-only
-ZIP preflight and pre-open OLE directory guard), where the thread hop
-would price the awaitable spelling above its value.
+temp file). ``sniff`` and ``has_macros`` are wrapped like every other
+entry: on ``path=`` both open a file and seek through container metadata,
+while on ``data=`` both run a bounded in-memory pass wrapped for surface
+symmetry (on small in-memory payloads the thread hop can exceed the
+native pass).
 
 Cancellation semantics: ``asyncio.to_thread`` is uncancellable
 mid-pass: cancelling the awaiting task (or a ``wait_for`` timeout)
@@ -74,6 +75,16 @@ async def html_title(
     max_bytes: int | None = ...,
     max_chars: int | None = ...,
 ) -> str | None: ...
+async def has_macros(
+    path: str | os.PathLike[str] | None = ...,
+    *,
+    data: bytes | None = ...,
+) -> bool: ...
+async def sniff(
+    data: bytes | None = ...,
+    *,
+    path: str | os.PathLike[str] | None = ...,
+) -> Format | None: ...
 async def pdf_extract(
     path: str | os.PathLike[str] | None = ...,
     data: bytes | None = ...,

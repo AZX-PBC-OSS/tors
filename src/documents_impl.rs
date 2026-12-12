@@ -71,8 +71,8 @@
 //! vocabulary the
 //! explicit name uses, so one table owns both spellings. anydoc's
 //! doctrine, reused here so a mislabeled file still converts correctly.
-//! [`sniff`] exposes the content-marker half standalone, over bytes
-//! alone, reporting the same container-true name a conversion would.
+//! [`sniff`] exposes the content-marker half standalone, over bytes or a
+//! seekable reader, reporting the same container-true name a conversion would.
 //!
 //! # Plain-text output
 //!
@@ -122,7 +122,8 @@
 //! content resolution, and the read ceilings. Each cohesive surface lives in a
 //! private submodule whose public items are re-exported here, so every path
 //! stays `documents_impl::*`: `types` holds the shared vocabulary, `zip` the
-//! container classification and the oxide decompression audit, `html` the
+//! container classification and the oxide decompression audit, `macros` the
+//! fail-closed OOXML/OLE2 macro inspection, `html` the
 //! markdown lane and the title scan, `pages` the geometry/layout/table/image
 //! surfaces, `structure` the structure table and entry points, and `docx` and
 //! `xlsx` their structure builders. The byte-level leaves (`bounded_io`,
@@ -135,6 +136,7 @@
 // `documents_impl::*` exactly as it was when this was one file.
 mod docx;
 mod html;
+mod macros;
 mod pages;
 mod structure;
 #[cfg(test)]
@@ -158,9 +160,10 @@ use crate::zip_audit::{ZIP_LOCAL_HEADER_SIG, is_ole_container};
 use self::html::{html_markdown, html_markdown_from_str};
 use self::types::DocumentError::{Convert, Io};
 use self::xlsx::{compact_sparse_xlsx_columns, xlsx_has_sparse_empty_columns};
-use self::zip::{audit_oxide_container, sniff_zip_bounded};
+use self::zip::{audit_oxide_container, sniff_zip_bounded, sniff_zip_parts};
 
 pub use self::html::{html_extract, html_extract_cow, html_title};
+pub use self::macros::{has_macros, has_macros_reader};
 pub use self::pages::{
     is_no_geometry_format, page_geometry, page_geometry_cow, page_images, page_images_cow,
     page_layout, page_layout_cow, page_layout_with_analysis, page_layout_with_analysis_cow,
@@ -479,6 +482,120 @@ pub fn to_text_with_cow<'a>(
 /// sniffing.
 pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
     sniff_kind(bytes).map(|kind| resolved_name(kind, bytes))
+}
+
+/// [`sniff`] over a seekable reader whose total length is `len`: the same
+/// content-marker answer for a file the caller opened, without reading the
+/// whole file. The payload's `sniff(path=...)` lane hands it the handle and the
+/// `fstat` length it already validated, so one open serves the answer and no
+/// extension, name, or directory entry is consulted.
+///
+/// The pass reads only what it needs: the 64 KiB prefix ([`SNIFF_PREFIX_BYTES`])
+/// for the PDF/RTF signatures, the HTML document marker, and the CSV delimiter
+/// heuristic; for a ZIP package the bounded tail window and, past it, the
+/// bounded central-directory region (see
+/// [`crate::zip_audit::with_seekable_zip_parts`]) plus the same capped metadata
+/// parts the byte-slice sniffer reads; for a compound file the guarded directory
+/// and its root storage names. A container whose metadata does not resolve
+/// within those bounds answers `None`, exactly as [`sniff`] answers for the same
+/// bytes. I/O failures surface as `io::Error` rather than being folded into
+/// `None`, so a caller can tell an unreadable file from an unnamed format.
+pub fn sniff_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    len: u64,
+) -> std::io::Result<Option<&'static str>> {
+    use std::io::{Read as _, SeekFrom};
+    let prefix_len = usize::try_from(len)
+        .unwrap_or(usize::MAX)
+        .min(SNIFF_PREFIX_BYTES);
+    reader.seek(SeekFrom::Start(0))?;
+    let (prefix, _) = read_bounded_into(
+        reader.by_ref().take(prefix_len as u64),
+        Vec::new(),
+        prefix_len,
+    )?;
+    if prefix.len() != prefix_len {
+        // The file shrank under the read: an unreadable input, not an
+        // unnamed one.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "the input is shorter than the length it was opened with",
+        ));
+    }
+    if prefix.starts_with(&ZIP_LOCAL_HEADER_SIG) {
+        return sniff_zip_reader(reader, len);
+    }
+    if is_ole_container(&prefix) {
+        return sniff_ole_reader(reader, len);
+    }
+    if let Some(format) = Format::from_bytes(&prefix) {
+        return Ok(Some(Kind::from_anydoc(format).name()));
+    }
+    if looks_like_html(&prefix) {
+        return Ok(Some(Kind::Html.name()));
+    }
+    Ok(looks_like_csv(&prefix, len > prefix.len() as u64).then_some(Kind::Csv.name()))
+}
+
+/// [`sniff_reader`]'s ZIP lane: the bounded seekable directory walk, classified
+/// by the same rule the byte-slice sniffer uses. An unresolvable directory
+/// answers `None`, the byte-slice sniffer's own answer for a package whose
+/// metadata lies past its caps. An I/O failure stays an error.
+fn sniff_zip_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    len: u64,
+) -> std::io::Result<Option<&'static str>> {
+    let walked = crate::zip_audit::with_seekable_zip_parts(reader, len, |reader, parts| {
+        sniff_zip_parts(parts, |part, cap| {
+            crate::zip_audit::read_zip_part_from_seekable(reader, part, cap)
+        })
+    });
+    let kind = match walked {
+        Ok(Some(Ok(Some(kind)))) => kind,
+        Ok(Some(Ok(None))) | Ok(None) | Err(crate::zip_audit::ZipSeekError::Unresolved(_)) => {
+            return Ok(None);
+        }
+        Ok(Some(Err(err))) | Err(crate::zip_audit::ZipSeekError::Io(err)) => return Err(err),
+    };
+    // A ZIP container's Excel package is the OOXML one; the legacy OLE
+    // workbook is the other branch of `resolved_name`'s container check.
+    Ok(Some(kind.name()))
+}
+
+/// [`sniff_reader`]'s compound-file lane: the guarded directory's root stream
+/// names, read the way the content detector reads them (`WordDocument`,
+/// `PowerPoint Document`, `Workbook`/`Book`), then the `.msg` property table.
+fn sniff_ole_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    len: u64,
+) -> std::io::Result<Option<&'static str>> {
+    let container = match msg_impl::open_guarded_seekable(&mut *reader, len) {
+        Ok(container) => container,
+        Err(msg_impl::OpenGuardedError::Io(err)) => return Err(err),
+        Err(msg_impl::OpenGuardedError::Malformed(_)) => return Ok(None),
+    };
+    let mut streams: Vec<String> = Vec::new();
+    for entry in container.read_root_storage() {
+        if entry.is_stream() {
+            streams.push(entry.name().to_owned());
+        }
+    }
+    let has = |name: &str| streams.iter().any(|known| known.eq_ignore_ascii_case(name));
+    if has("WordDocument") {
+        return Ok(Some(Kind::Doc.name()));
+    }
+    if has("PowerPoint Document") {
+        return Ok(Some(Kind::Ppt.name()));
+    }
+    if has("Workbook") || has("Book") {
+        // The reported name is the container-true one: an OLE workbook is a
+        // legacy .xls.
+        return Ok(Some("xls"));
+    }
+    if msg_impl::is_msg_container(&container) {
+        return Ok(Some(Kind::Msg.name()));
+    }
+    Ok(None)
 }
 
 /// A message body is either already plain text or Markdown produced by a
@@ -1045,7 +1162,7 @@ fn sniff_kind(bytes: &[u8]) -> Option<Kind> {
     if looks_like_html(bytes) {
         return Some(Kind::Html);
     }
-    looks_like_csv(bytes).then_some(Kind::Csv)
+    looks_like_csv(bytes, bytes.len() > SNIFF_PREFIX_BYTES).then_some(Kind::Csv)
 }
 
 /// Skip leading UTF-8 whitespace without allocating or scanning past the first
@@ -1185,8 +1302,7 @@ pub const SNIFF_PREFIX_BYTES: usize = 64 * 1024;
 /// no suffix, so content, never the name, picks the extractor) demands;
 /// an explicit `format=` always overrides the heuristic, and every
 /// marker-bearing format was already ruled out before it runs.
-fn looks_like_csv(bytes: &[u8]) -> bool {
-    let truncated = bytes.len() > SNIFF_PREFIX_BYTES;
+fn looks_like_csv(bytes: &[u8], truncated: bool) -> bool {
     let raw = &bytes[..bytes.len().min(SNIFF_PREFIX_BYTES)];
     let text = match std::str::from_utf8(raw) {
         Ok(s) => s,

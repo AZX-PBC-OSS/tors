@@ -10,10 +10,13 @@ carry the same types as the sync ones (``Format`` for the resolved
 format, the ``PdfClassification`` view for ``pdf_classify``, never the
 raw native strings), and the ``path``/``data=`` pair flows through
 unchanged (``data=`` being the in-memory caller's whole point: no thread
-hop should reintroduce a temp file). ``sniff`` is deliberately absent:
-it stays sync-only, a single short, bounded native pass (metadata-only
-ZIP preflight and pre-open OLE directory guard), where the thread hop
-would price the awaitable spelling above its value.
+hop should reintroduce a temp file). ``sniff`` and ``has_macros`` are
+wrapped like every other entry: on ``path=`` both open a file and seek
+through container metadata, scaling with that metadata and file I/O; on
+``data=`` both run a bounded in-memory pass and are still wrapped for
+surface symmetry (on small in-memory payloads the thread hop can exceed
+the native pass, so call the sync spellings directly in tight in-memory
+loops).
 
 Unconditionally ``asyncio.to_thread``, no size-based branching, the same
 contract as ``tors.aio``: the choice between the sync spelling and this
@@ -67,6 +70,8 @@ _WRAPPED = (
     "to_text",
     "html_title",
     "html_extract",
+    "has_macros",
+    "sniff",
 )
 
 

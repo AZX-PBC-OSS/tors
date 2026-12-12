@@ -13,7 +13,7 @@ use crate::bounded_io::read_bounded_into;
 use crate::zip_audit::{
     self, BoundedPart, ZIP_CENTRAL_SIG, ZIP_EOCD_SIG, ZIP_LOCAL_HEADER_SIG, ZipAuditError, ZipPart,
     ZipWindow, first_eocd_zip_parts, is_ole_container, read_zip_part_bounded,
-    read_zip_part_from_file,
+    read_zip_part_from_seekable,
 };
 
 use super::DocumentError::Convert;
@@ -112,6 +112,7 @@ fn audit_refusal(err: ZipAuditError) -> DocumentError {
 pub(super) fn sniff_zip_bounded(bytes: &[u8]) -> Option<Kind> {
     let parts = first_eocd_zip_parts(ZipWindow::whole(bytes))?;
     sniff_zip_parts(&parts, |part, cap| read_zip_part_bounded(bytes, part, cap))
+        .expect("in-memory ZIP part reads do not perform I/O")
 }
 
 /// The most of a file's tail [`sniff_late_zip_container`] materializes: room
@@ -191,6 +192,7 @@ pub fn sniff_late_zip_bytes(bytes: &[u8], prefix: &[u8], format: Option<&str>) -
         base: base as u64,
     })?;
     sniff_zip_parts(&parts, |part, cap| read_zip_part_bounded(bytes, part, cap))
+        .expect("in-memory ZIP part reads do not perform I/O")
 }
 
 /// [`sniff_late_zip_container`]'s read: the bounded tail window, its directory
@@ -212,9 +214,9 @@ fn read_late_zip_container(file: &mut std::fs::File, len: u64) -> std::io::Resul
     let Some(parts) = first_eocd_zip_parts(ZipWindow { bytes: &tail, base }) else {
         return Ok(None);
     };
-    Ok(sniff_zip_parts(&parts, |part, cap| {
-        read_zip_part_from_file(&mut *file, part, cap)
-    }))
+    sniff_zip_parts(&parts, |part, cap| {
+        read_zip_part_from_seekable(&mut *file, part, cap)
+    })
 }
 
 /// The classification half of the bounded ZIP sniffer, over one walked
@@ -227,11 +229,12 @@ fn read_late_zip_container(file: &mut std::fs::File, len: u64) -> std::io::Resul
 /// document payloads or zip bombs into memory while preserving anydoc's full
 /// OPC/ODF/EPUB classification rules. `read_part` supplies one part's bytes
 /// under a cap: the in-memory lane slices the input the directory came from,
-/// the late-container lane seeks the file.
-fn sniff_zip_parts(
+/// the late-container and seekable-reader lanes seek the file. Their reader
+/// failures are the result's `Err`; malformed parts remain an unknown format.
+pub(super) fn sniff_zip_parts(
     parts: &[ZipPart<'_>],
     mut read_part: impl FnMut(&ZipPart<'_>, usize) -> BoundedPart,
-) -> Option<Kind> {
+) -> std::io::Result<Option<Kind>> {
     const SNIFF_MIMETYPE_CAP: usize = 4 * 1024;
     const SNIFF_RELS_CAP: usize = 512 * 1024;
     const SNIFF_XML_CAP: usize = 2 * 1024 * 1024;
@@ -253,10 +256,11 @@ fn sniff_zip_parts(
         match read_part(mime_part, SNIFF_MIMETYPE_CAP) {
             BoundedPart::Ok(data) => {
                 let mini = build_stored_zip(&[(b"mimetype", data.as_slice())]);
-                return Format::from_bytes(&mini).map(Kind::from_anydoc);
+                return Ok(Format::from_bytes(&mini).map(Kind::from_anydoc));
             }
-            BoundedPart::ExceedsCap => return None,
+            BoundedPart::ExceedsCap => return Ok(None),
             BoundedPart::Unreadable => {}
+            BoundedPart::Io(err) => return Err(err),
         }
     }
 
@@ -275,8 +279,9 @@ fn sniff_zip_parts(
                     }
                     owned_entries.push((name, data));
                 }
-                BoundedPart::ExceedsCap => return None,
+                BoundedPart::ExceedsCap => return Ok(None),
                 BoundedPart::Unreadable => {}
+                BoundedPart::Io(err) => return Err(err),
             }
         }
     }
@@ -304,7 +309,7 @@ fn sniff_zip_parts(
     };
 
     if let Some(kind) = build_and_sniff(&owned_entries, &presence_entries) {
-        return Some(kind);
+        return Ok(Some(kind));
     }
 
     // Rare fallback: `_rels/.rels` pointed at a non-conventional main part
@@ -312,7 +317,7 @@ fn sniff_zip_parts(
     // the main part's root XML element. Include only small XML parts under a
     // tight cumulative cap so a large/hostile XML part can never amplify RSS.
     if !has_rels {
-        return None;
+        return Ok(None);
     }
     let mut fallback_total = 0usize;
     let mut fallback_count = 0usize;
@@ -332,19 +337,23 @@ fn sniff_zip_parts(
         }
         let remaining = SNIFF_FALLBACK_TOTAL_CAP.saturating_sub(fallback_total);
         let cap = SNIFF_FALLBACK_PART_CAP.min(remaining);
-        if let BoundedPart::Ok(data) = read_part(part, cap) {
-            fallback_total += data.len();
-            fallback_count += 1;
-            owned_entries.push((name, data));
+        match read_part(part, cap) {
+            BoundedPart::Ok(data) => {
+                fallback_total += data.len();
+                fallback_count += 1;
+                owned_entries.push((name, data));
+            }
+            BoundedPart::Io(err) => return Err(err),
+            BoundedPart::ExceedsCap | BoundedPart::Unreadable => {}
         }
     }
     if fallback_count == 0 {
-        return None;
+        return Ok(None);
     }
     // Drop zero-byte placeholders for any conventional path whose real bounded
     // XML body was added above so the real entry wins cleanly.
     presence_entries.retain(|path| !owned_entries.iter().any(|(name, _)| name == path));
-    build_and_sniff(&owned_entries, &presence_entries)
+    Ok(build_and_sniff(&owned_entries, &presence_entries))
 }
 
 /// Assemble a minimal valid stored-only ZIP archive from bounded in-memory

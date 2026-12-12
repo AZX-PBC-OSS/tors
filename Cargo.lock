@@ -2810,6 +2810,7 @@ dependencies = [
  "office_oxide",
  "pdf_oxide",
  "pyo3",
+ "quick-xml 0.42.0",
  "rand",
  "rand_chacha",
  "rand_core",

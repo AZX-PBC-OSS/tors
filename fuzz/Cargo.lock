@@ -2451,6 +2451,7 @@ dependencies = [
  "memchr",
  "office_oxide",
  "pdf_oxide",
+ "quick-xml 0.42.0",
  "rand",
  "rand_chacha",
  "rand_core",

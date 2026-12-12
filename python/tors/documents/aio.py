@@ -2,10 +2,11 @@
 payload wheel (``tors_documents.aio``): the sync/async choice discipline is
 the base ``tors.aio``'s; the input-scaling functions (file read + parse +
 conversion) get ``asyncio.to_thread`` twins because a large document costs
-hundreds of milliseconds and the loop must never feel it. ``sniff``
-stays sync-only: a single short, bounded native pass (metadata-only
-ZIP preflight and pre-open OLE directory guard), where the thread hop
-would price the awaitable spelling above its value.
+hundreds of milliseconds and the loop must never feel it. ``sniff`` and
+``has_macros`` are wrapped too: on ``path=`` both open a file and seek
+through container metadata, while on ``data=`` both run a bounded
+in-memory pass wrapped for surface symmetry (on small in-memory payloads
+the thread hop can exceed the native pass).
 
 Cancellation semantics (the payload aio module's, stated here because this
 re-export is the surface base-wheel callers hold): ``asyncio.to_thread``
@@ -23,6 +24,9 @@ from __future__ import annotations
 
 from tors_documents.aio import (
     document_structure as document_structure,
+)
+from tors_documents.aio import (
+    has_macros as has_macros,
 )
 from tors_documents.aio import (
     html_extract as html_extract,
@@ -70,6 +74,9 @@ from tors_documents.aio import (
     pdf_security as pdf_security,
 )
 from tors_documents.aio import (
+    sniff as sniff,
+)
+from tors_documents.aio import (
     to_markdown as to_markdown,
 )
 from tors_documents.aio import (
@@ -78,6 +85,7 @@ from tors_documents.aio import (
 
 __all__ = [
     "document_structure",
+    "has_macros",
     "html_extract",
     "html_title",
     "page_geometry",
@@ -93,6 +101,7 @@ __all__ = [
     "pdf_page_markdown",
     "pdf_page_text",
     "pdf_security",
+    "sniff",
     "to_markdown",
     "to_text",
 ]

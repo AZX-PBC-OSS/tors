@@ -86,6 +86,7 @@ from tors_documents._tors_documents import PdfClassification as _NativePdfClassi
 # checkouts).
 from tors_documents._tors_documents import __version__ as __version__
 from tors_documents._tors_documents import document_structure as _native_document_structure
+from tors_documents._tors_documents import has_macros as _native_has_macros
 from tors_documents._tors_documents import html_extract as _native_html_extract
 from tors_documents._tors_documents import html_title as _native_html_title
 from tors_documents._tors_documents import page_geometry as _native_page_geometry
@@ -163,6 +164,7 @@ __all__ = [
     "XlsxStructure",
     "__version__",
     "document_structure",
+    "has_macros",
     "html_extract",
     "html_title",
     "page_geometry",
@@ -284,7 +286,13 @@ def _coerce_path(path: str | os.PathLike[str] | None) -> str | None:
     try:
         return os.fsdecode(os.fspath(path))
     except TypeError:
-        raise TypeError(f"path must be a str or os.PathLike, not {path!r}") from None
+        if isinstance(path, (bytes, bytearray, memoryview)):
+            preview = type(path).__name__
+        else:
+            preview = repr(path)
+            if len(preview) > 120:
+                preview = f"{preview[:117]}..."
+        raise TypeError(f"path must be a str or os.PathLike, not {preview}") from None
 
 
 def to_markdown(
@@ -434,20 +442,67 @@ def html_title(
     )
 
 
-def sniff(data: bytes) -> Format | None:
-    """The content-marker format detector over bytes alone: what a
-    content-sniffed ``to_markdown`` call (without an explicit ``format=``
-    override) would resolve ``data`` to with no path and no extension
-    (including UTF-8, UTF-16LE, and UTF-16BE BOM-prefixed HTML documents,
-    where UTF-16 marker detection inspects the first 2,048 bytes / 1,024
-    code units after the BOM while preserving the no-fragment rule).
-    Inspects ZIP packages via a bounded metadata-only preflight and walks
-    OLE container directory/FAT chains behind a pre-open 50,000-entry
-    directory guard before opening. ``None`` covers unrecognized content
-    (including declined shapes such as JSON-lines), ZIP packages whose
-    metadata exceeds the sniff caps, and OLE containers rejected by the
-    pre-open directory guard."""
-    name = _native_sniff(data)
+def has_macros(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    data: bytes | None = None,
+) -> bool:
+    """Whether an OOXML package or OLE2 compound file carries macro evidence
+    (the full contract is the native function's docstring). ``True`` for
+    OOXML's ``vbaProject.bin``, Word's ``vbaData`` part, XLM macro sheets, a
+    macro content type or relationship type, and for OLE2's
+    ``Macros``/``_VBA_PROJECT_CUR`` storages, a corroborated
+    ``PROJECT``+``VBA`` project, a Word 6.0/95 macro-text count, an Excel
+    ``ObProj`` record or macro/VBA-module sheet, or a PowerPoint
+    ``VBAInfoAtom`` naming a project. ``False`` for a container that was
+    inspected and carries none (a macro-enabled ``.docm``/``.xlsm``/
+    ``.pptm`` with no macro part included) and for any non-office input.
+
+    Exactly one of ``path`` (a regular file: FIFOs, devices, and sockets are
+    refused before the read) or ``data`` (the container's bytes). The answer
+    fails closed: a corrupt, truncated, over-cap, encrypted-uninspectable,
+    or otherwise unreadable container raises ``ValueError``, never
+    ``False``. Inspection is non-recursive: embedded documents and attachments
+    (such as an OOXML package inside an ``.msg`` attachment stream) are not
+    opened or scanned. ``path`` that is ``bytes``/``bytearray``/``memoryview``
+    is a ``TypeError`` telling the caller to pass ``data=``.
+
+    Cost: one bounded metadata pass. A package's tail window (and, past it,
+    its bounded directory region) and small metadata parts are read, an OLE2
+    container's directory and the records the evidence lives in are accessed
+    by seek, and no large payload, slide, or worksheet is read whole. Runs
+    GIL-free."""
+    if isinstance(path, (bytes, bytearray, memoryview)):
+        raise TypeError(
+            f"path must be a str or os.PathLike, not {type(path).__name__} "
+            "(pass data=... for raw bytes)"
+        )
+    return _native_has_macros(_coerce_path(path), data=data)
+
+
+def sniff(
+    data: bytes | None = None,
+    *,
+    path: str | os.PathLike[str] | None = None,
+) -> Format | None:
+    """The content-marker format detector: what a content-sniffed
+    ``to_markdown`` call (without an explicit ``format=`` override) would
+    resolve these bytes to from content alone, never from a name or an
+    extension (including UTF-8, UTF-16LE, and UTF-16BE BOM-prefixed HTML
+    documents, where UTF-16 marker detection inspects the first 2,048 bytes
+    / 1,024 code units after the BOM while preserving the no-fragment rule).
+    Inspects ZIP packages via a bounded metadata-only preflight and walks OLE
+    container directory/FAT chains behind a pre-open 50,000-entry directory
+    guard before opening. ``None`` covers unrecognized content (including
+    declined shapes such as JSON-lines), ZIP packages whose metadata exceeds
+    the sniff caps, and OLE containers rejected by the pre-open directory
+    guard.
+
+    ``data`` is the bytes (positional, the backwards-compatible spelling),
+    or ``path`` names a regular file whose metadata is read instead of being
+    loaded whole. Both answer from content alone, so a garbage file named
+    ``evil.pdf`` answers ``None`` on either lane. Runs GIL-free."""
+    name = _native_sniff(data, path=_coerce_path(path))
     return None if name is None else Format(name)
 
 
