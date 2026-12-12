@@ -3313,22 +3313,24 @@ keep the captured-subspan targeting described above. So
 `key=value` text is not the allowlist subject.
 
 Inside one rule the two filters mean different things, and the difference is
-deliberate. An **exempt** match is the operator declaring a *region* safe, so
-its whole span is skipped and nothing nested inside it is re-examined —
-`allow_prefixes=["/v1/"]` on a path rule exempts `/v1/file.py` entirely
-rather than redacting the `/file.py` inside it. A match its **validator**
-rejects is a per-candidate verdict ("this is not the number"): it is dropped
-without spending its span, so an overlapping match starting inside it — a
-15-digit run whose 16-digit outer match fails Luhn, say — is still
+deliberate. For `segment` and `kv` rules, an **exempt** match declares a
+*region* safe, so its whole span is skipped and nothing nested inside it is
+re-examined: `allow_prefixes=["/v1/"]` on a path rule exempts `/v1/file.py`
+entirely rather than redacting the `/file.py` inside it. For `prefix` and
+`context` rules, an allowlist match skips only that candidate, so nested
+candidates of the same rule remain enumerable. A match its **validator**
+rejects is always a per-candidate verdict ("this is not the number"): it is
+dropped without spending its span, so an overlapping match starting inside it
+(such as a 15-digit run whose 16-digit outer match fails Luhn) is still
 enumerated and can fire. `kv` reads the same way: an unquoted value runs
 past `:`/`=`, so the pairs nested inside a rejected value are enumerated
 too. A `segment` or `kv` match wholly contained in an earlier survivor of
 the same rule is redundant and suppressed, but a later match that extends
 beyond it is still enumerated: same-rule and cross-rule partial overlaps
 alike resolve as [The pipeline](#the-pipeline) step 5 spells. Only an exempt
-region spends its whole span during enumeration. A folded scan applies that
-exemption within its own lane and never suppresses a match the raw lane
-found — see [`scrub_folded`](#scrub_folded).
+`segment` or `kv` region spends its whole span during enumeration. A folded
+scan applies that exemption within its own lane and never suppresses a match
+the raw lane found (see [`scrub_folded`](#scrub_folded)).
 
 **`CharsetSpec`** (a tail/run alphabet): one of the named sets `alnum`,
 `alpha`, `digits`, `hex`, `upper_alnum`, `token` (`[A-Za-z0-9_-]`),
@@ -3736,9 +3738,10 @@ merged into a fail-closed union covering the whole credential value.
 `scrub_folded` runs the fold → detect → unfold → splice-the-original
 path: it folds the input under `mode`/`fold_fullstop`/
 `max_chars` (`fold_with_offsets`'s arguments and errors), detects on the
-folded text **and** on the unfolded text, maps each candidate back with the
-offset map, then applies the allowlist/validator/resolution pipeline and
-splices the **original** text. That order is the correctness property:
+folded text **and** on the unfolded text, then applies the
+allowlist/validator/resolution pipeline, mapping folded candidates back with
+the offset map for the allowlist and containment, and splices the **original**
+text. That order is the correctness property:
 detection sees what a reader sees, while the output is the input with only
 the matched spans replaced — an invisibly-spliced token is removed whole, and
 the surrounding text is never folded away.
@@ -3762,13 +3765,19 @@ under `nfkc_default_ignorable` where `nfkc_renderless` would drop it and glue
 the halves back together. Reserve `nfkc_renderless` for single-line,
 hostile-input lanes where the widest fold is worth more than the boundaries.
 
-The allowlist and validator run against each candidate's mapped **original**
-text during enumeration, with the same consumption rules as a direct scan:
-an exempt `segment` region is skipped whole, while a validator-rejected
-match does not hide a valid overlapping match. The exemption is **per lane**:
-an exempt folded region skips what is nested inside it within the folded
-lane, but it never suppresses a match the raw lane found independently, so a
-fold that fuses an exempt path with a live one cannot exempt the live one.
+The allowlist runs against each candidate's mapped **original** text, so an
+invisible or compatibility lookalike of an exempt value is not exempt. The
+validator runs against the capture in the lane the candidate was found in
+(the folded capture for a folded-lane match, the raw capture for a raw-lane
+match), so a join the fold makes cannot defeat a checksum. Both run during
+enumeration, with the same consumption rules as a direct scan: an exempt
+`segment` or `kv` region is skipped whole, an allowlist hit on a `prefix` or
+`context` rule skips only that candidate so nested candidates of the same rule
+remain enumerable, and a validator-rejected match does not hide a valid
+overlapping match. The exemption is **per lane**: an exempt folded `segment`
+or `kv` region skips what is nested inside it within the folded lane, but it
+never suppresses a match the raw lane found independently, so a fold that
+fuses an exempt path with a live one cannot exempt the live one.
 Cennan's PAT shape (a zero-width or en-dash separator inside the key):
 
 ```python
@@ -3806,15 +3815,15 @@ jwt_rules.scrub_folded("x\t" + jwt, mode="renderless")
 
 `contains_folded` takes `scrub_folded`'s arguments and answers its **fire
 predicate**: `True` as soon as one candidate survives the allowlist and
-validator filters, `False` otherwise. It answers without splicing, and it is
-`contains`'s answer extended by the fold, never narrowed by it. It is
-cheaper than `scrub_folded` — no splice, no offset tables on an identity
-fold, and a raw match answers before the folded lane runs — though a clean
-input that the fold does mutate pays both scans. Parity with `scrub_folded`
-is exact, not a text difference: a rule whose replacement reproduces its
-match still answers `True`, and a candidate whose validator rejects the
-**original** text answers `False` (the validators never see the folded
-bytes). Two consequences worth naming:
+validator filters, `False` otherwise. It answers without splicing, and it
+is `contains`'s answer extended by the fold, never narrowed by it. It is
+cheaper than `scrub_folded`: no splice, no offset tables unless a rule
+declares an allowlist, and a raw match answers before the folded lane runs,
+though a clean input that the fold does mutate pays both scans. Parity with
+`scrub_folded` is exact, not a text difference: a rule whose replacement
+reproduces its match still answers `True`, and a candidate whose validator
+rejects its own lane's capture answers `False` (a folded-lane rule validates
+the folded bytes). Two consequences worth naming:
 
 - the predicate answers per the first surviving candidate, so a stage that
   fires stops the scan before later stages run;

@@ -306,6 +306,35 @@ class TestFoldedRedaction:
         assert (unresolved["start"], unresolved["end"]) == (span["start"], span["end"])
 
     @pytest.mark.parametrize("mode", _MODES)
+    def test_a_validator_bearing_rule_matches_across_a_neutralized_surrogate(
+        self, mode: str
+    ) -> None:
+        # The folded lane validates the rejoined capture, so a surrogate split
+        # cannot defeat a checksum rule: the validator never sees U+FFFD.
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.segment(
+                    "card",
+                    [tors.Seg.run("digits", min=16, max=16)],
+                    left_boundary="none",
+                    right_boundary="none",
+                    validator="luhn",
+                    replace=tors.Replace.drop(),
+                )
+            ]
+        )
+        text = "4111" + _HIGH + "888888881881"
+        assert redactor.contains(text) is False
+        assert redactor.contains_folded(text, mode=mode) is True
+        assert redactor.scrub_folded(text, mode=mode) == ""
+        (span,) = redactor.find_spans_folded(text, mode=mode)
+        assert (span["start"], span["end"]) == (0, len(text))
+        (unresolved,) = redactor.find_spans_folded(
+            text, mode=mode, resolve_overlaps=False
+        )
+        assert (unresolved["start"], unresolved["end"]) == (span["start"], span["end"])
+
+    @pytest.mark.parametrize("mode", _MODES)
     def test_a_free_standing_secret_survives_the_surrogates_removal(self, mode: str) -> None:
         # Dropping the neutralized surrogate glues `x` onto the key, which is
         # exactly the boundary the raw scan still sees. Folding must not hide a
