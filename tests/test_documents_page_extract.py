@@ -41,6 +41,7 @@ from documents import (
     generate_pdf_layout_broken_flate,
     generate_pdf_layout_broken_image,
     generate_pdf_layout_ccitt,
+    generate_pdf_layout_columns,
     generate_pdf_layout_crop,
     generate_pdf_layout_dct,
     generate_pdf_layout_filter_chain,
@@ -53,6 +54,7 @@ from documents import (
     generate_pdf_layout_jpx,
     generate_pdf_layout_missing_colorspace,
     generate_pdf_layout_pages,
+    generate_pdf_layout_rail,
     generate_pdf_layout_rotated,
     generate_pdf_layout_two_images,
     generate_pdf_layout_wmode1,
@@ -92,6 +94,7 @@ except ModuleNotFoundError as exc:
 else:
     from tors_documents import (
         Cell,
+        ColumnLayout,
         ImageBox,
         ImageBytes,
         PageCharsData,
@@ -680,14 +683,37 @@ class TestPageTables:
 
 
 class TestLayoutClassContracts:
-    """The five layout classes' surface pins (§9 item 13 + D6's field
+    """The six layout classes' surface pins (§9 item 13 + D6's field
     bar): each class's getter set is EXACTLY the §5/D6 field list
     (documented in the stub), read-only, and structurally comparable."""
 
     @pytest.mark.parametrize(
         ("klass", "fields"),
         [
-            (PageLayout, ["page_index", "format", "geometry", "spans", "lines", "images"]),
+            (
+                PageLayout,
+                [
+                    "page_index",
+                    "format",
+                    "geometry",
+                    "spans",
+                    "lines",
+                    "images",
+                    "columns",
+                    "visual_order",
+                ],
+            ),
+            (
+                ColumnLayout,
+                [
+                    "column_count",
+                    "gutter",
+                    "left_line_count",
+                    "right_line_count",
+                    "vertical_overlap_ratio",
+                    "crossing_ratio",
+                ],
+            ),
             (TextSpan, [
                 "text",
                 "bbox",
@@ -798,6 +824,7 @@ class TestLayoutClassContracts:
         # native type's own descriptors (not `property` objects); the
         # read-only half is the setattr refusal.
         page = page_layout(data=generate_pdf_layout_baseline())[0]
+        two_column = page_layout(data=generate_pdf_layout_columns())[0]
         image_page = page_layout(data=generate_pdf_layout_image())[0]
         tabled = page_tables(data=generate_pdf_table_ruled())[0]
         security = pdf_security(data=encrypted_pdf())
@@ -808,6 +835,7 @@ class TestLayoutClassContracts:
         chars_page = page_text_chars(data=generate_pdf_layout_baseline())[0]
         samples: dict[type, object] = {
             PageLayout: page,
+            ColumnLayout: two_column.columns,
             TextSpan: page.spans[0],
             TextLine: page.lines[0],
             Word: page.lines[0].words[0],
@@ -842,6 +870,16 @@ class TestLayoutClassContracts:
         assert page.lines[0].words[0] == same.lines[0].words[0]
         assert page.geometry == same.geometry
         assert page is not same
+        # the column evidence: structural equality on both classes, and the
+        # one-column and no-layout pages are distinguishable from it
+        two_column = page_layout(data=generate_pdf_layout_columns())[0]
+        two_column_same = page_layout(data=generate_pdf_layout_columns())[0]
+        assert two_column == two_column_same
+        assert two_column.columns == two_column_same.columns
+        assert two_column.visual_order == two_column_same.visual_order
+        assert two_column.columns != page_layout(data=generate_pdf_layout_rail())[0].columns
+        assert two_column.columns != page_layout(data=generate_pdf_layout_rotated(90))[0].columns
+        assert repr(two_column.columns).startswith("ColumnLayout(column_count=2, gutter=(")
         # the tables classes: the same structural equality, nested
         tables_entry = page_tables(data=generate_pdf_table_ruled())[0]
         tables_same = page_tables(data=generate_pdf_table_ruled())[0]
@@ -869,6 +907,7 @@ class TestLayoutClassContracts:
             page.lines[0],
             page.lines[0].words[0],
             page.geometry,
+            two_column.columns,
             images_entry.images[0],
             images_entry.images[0].data,
             chars_entry.chars[0],
@@ -882,9 +921,14 @@ class TestLayoutClassContracts:
         ):
             assert type(value).__name__ in repr(value)
         # the format marker rides the repr (the provenance is surface, not
-        # a hidden field)
+        # a hidden field), and so does the analysis
         assert 'format="pdf"' in repr(page), repr(page)
         assert 'format="pdf"' in repr(tables_entry), repr(tables_entry)
+        assert "columns=ColumnLayout(column_count=2" in repr(two_column), repr(two_column)
+        assert "visual_order=[" in repr(two_column), repr(two_column)
+        # a page whose detector declines says so, in the same shape
+        declined = repr(page_layout(data=generate_pdf_layout_rotated(90))[0])
+        assert "columns=None, visual_order=None" in declined, declined
         # the refused marker rides the repr too
         assert "tables_refused=False" in repr(tables_entry), repr(tables_entry)
         # the security classes: structural equality (two calls over the
@@ -914,6 +958,13 @@ class TestLayoutClassContracts:
         layout_repr = repr(page)
         assert "more" in layout_repr, layout_repr[:200]
         assert len(layout_repr) < 5_000, len(layout_repr)
+
+        # `visual_order` is a second page-sized list, capped the same way: an
+        # analyzed page's permutation has one entry per span
+        analyzed = page_layout(data=generate_pdf_layout_columns())[0]
+        assert analyzed.visual_order is not None and len(analyzed.visual_order) > 3
+        order_repr = repr(analyzed).rsplit("visual_order=", 1)[1]
+        assert order_repr.startswith("[") and "…" in order_repr, order_repr
 
         chars = page_text_chars(data=generate_pdf_big(300))[0]
         assert len(chars.chars) > 3

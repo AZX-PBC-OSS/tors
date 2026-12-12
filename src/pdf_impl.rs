@@ -58,7 +58,13 @@
 //! a join: one open, one parse, and no guessing where a page ends from a
 //! separator a page's own content may contain. Its `page_text` sibling does
 //! the same for (a): the per-page `extract_text` sequence `extract` returns as
-//! its first element, without paying for the whole-document markdown.
+//! its first element, without paying for the whole-document markdown. Both
+//! plain-text surfaces take a layout option ([`page_text_with_options`],
+//! [`extract_with_options`]): [`PdfTextLayout::Raw`] is that same engine
+//! assembly, and [`PdfTextLayout::Visual`] renders the page's guarded visual
+//! reading order from the shared visual-row assembler in
+//! [`crate::pdf_page_analysis_impl`], falling back to `Raw` on a page whose column
+//! layout cannot be determined.
 //!
 //! # The unbounded-recursion crash class: three in-repo layers plus upstream
 //!
@@ -176,20 +182,71 @@ use pdf_oxide::extractors::{PageLabelExtractor, PageLabelRange, PageLabelStyle};
 use pdf_oxide::object::Object;
 use pdf_oxide::{AnnotationSubtype, LinkAction};
 
+// Public: the classification options and the column-layout evidence live in
+// the engine-decoupled [`pdf_page_analysis_impl`] core (plain ratios, word
+// strings, and render-space span geometry only), and this module is their one
+// public path.
+pub use crate::pdf_page_analysis_impl::{ClassifyOptions, ColumnLayout, InvisibleTextPolicy};
+use crate::pdf_page_analysis_impl::{
+    PageAnalysis, PdfPageFrame, SpanInput, TextQualityEvidence, UpstreamWordSignals,
+    analyze_page_spans, invisible_text_masks_scanned_page, render_visual_page_text,
+};
+
 /// One `pdf_extract` result: the per-page plain text and the whole-document
 /// markdown, as the binding marshals them.
 pub struct PdfExtract {
-    /// `extract_text(page)` per page, page order: the text-layer probe
-    /// surface. Empty-string pages (image-only/scanned) are kept so the
+    /// The requested layout's per-page plain text, page order: the text-layer
+    /// probe surface. Empty-string pages (image-only/scanned) are kept so the
     /// per-page average is honest, and a zero-page document yields an empty
-    /// vec, which the caller reads as "no text layer at all". [`page_text`]
-    /// serves this same list on its own, without the markdown pass.
+    /// vec, which the caller reads as "no text layer at all".
+    /// [`page_text_with_options`] serves this same list on its own when given
+    /// the same options, without the markdown pass.
     pub pages: Vec<String>,
     /// Whole-document markdown assembled from per-page `to_markdown` joined
     /// with [`PAGE_SEPARATOR`] (byte-identical to `to_markdown_all`):
     /// headings, lists, tables, and `[text](uri)` links, default conversion
-    /// options.
+    /// options. The layout option never touches it.
     pub markdown: String,
+}
+
+/// How a text surface orders a page's plain text.
+///
+/// `#[non_exhaustive]`: a later reading-order mode is an additive variant
+/// rather than a breaking change.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PdfTextLayout {
+    /// The engine's own text assembly (`extract_text(page)` verbatim): the
+    /// answer every pre-existing call already gets.
+    #[default]
+    Raw,
+    /// Guarded visual reading order: the page's detected text flows read one at
+    /// a time, with column, crossing-band, and paragraph-gap boundaries as block
+    /// breaks, so verified two-column gutters (down to the 9 pt corridor floor)
+    /// and multi-span titles read cleanly without interleaving. A page whose
+    /// layout the detector cannot determine — including sub-floor or ambiguous
+    /// gutters — declines and falls back to [`Raw`](Self::Raw) byte-for-byte
+    /// rather than interleaving two columns, and no `/Link` action or URI is
+    /// ever read or rendered into the text.
+    Visual,
+}
+
+/// Options for [`page_text_with_options`] and [`extract_with_options`].
+///
+/// `#[non_exhaustive]`: build it with [`PdfTextOptions::new`] (or
+/// [`Default`]) so a later additive option cannot break callers.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PdfTextOptions {
+    /// How each page's plain text is ordered.
+    pub layout: PdfTextLayout,
+}
+
+impl PdfTextOptions {
+    /// Options with the given layout and every other option at its default.
+    pub fn new(layout: PdfTextLayout) -> Self {
+        Self { layout }
+    }
 }
 
 /// One page's preflight verdict, pdf_oxide's classification mapped onto
@@ -273,7 +330,10 @@ pub enum ClassifyReason {
     NativeTextHighConfidence,
     /// No usable text layer on the page.
     NoTextLayerPresent,
-    /// Text layer present but below the usable-quality or coverage threshold.
+    /// Text layer present but below the usable-quality or coverage threshold;
+    /// also assigned when [`InvisibleTextPolicy::Reocr`] reclassifies an
+    /// invisible-text OCR sidecar over a scan (distinguishable via
+    /// [`PageClassification::invisible_text_ratio`]).
     TextLayerBelowThreshold,
     /// Glyphs without usable ToUnicode/`(cid:NN)`/garbled mapping.
     GlyphMappingMissing,
@@ -353,6 +413,16 @@ impl ClassifyReason {
 /// `extract_images_filtered` can still yield [`PageKind::Empty`] with
 /// `image_area_ratio == 0.0` instead of returning an error.
 ///
+/// The four word-shape fields come from one `extract_words` pass per page on
+/// top of the signal pass, and degrade to `None` together if that pass fails:
+/// they are additive evidence, never a reason to fail a classification.
+///
+/// `columns` is the page's structural column evidence, from the same span parse
+/// [`page_layout`] serves and through the same render-frame normalization, so it
+/// always agrees with [`AnalyzedPageLayout::columns`](struct@AnalyzedPageLayout)
+/// for the same page. It degrades to `None` on its own if that frame or span
+/// read fails, and is `None` for every page the detector cannot reason about.
+///
 /// Synced mirrors (keep fields in lockstep on any additive change):
 /// `tors-documents/python/tors_documents/__init__.pyi`,
 /// `python/tors/documents/__init__.pyi`, `docs/api.md`, and
@@ -384,6 +454,40 @@ pub struct PageClassification {
     pub garbled_ratio: f32,
     /// Count of painted vector paths on the page.
     pub vector_path_count: usize,
+    /// Ratio `[0.0, 1.0]` of words of two scalars or fewer to the page's word
+    /// count: the broken-CMap signature, where every glyph arrives as its own
+    /// "word". `None` below 8 words, and on any page where fewer than 90% of
+    /// the alphabetic scalars belong to a script with space-delimited words
+    /// (Latin, Cyrillic, Greek, Arabic, Hebrew, Devanagari) — CJK, Thai, Lao,
+    /// Khmer, Myanmar, Tibetan, unknown scripts — where the ratio measures
+    /// tokenisation rather than extraction quality.
+    pub fragmented_word_ratio: Option<f32>,
+    /// Ratio `[0.0, 1.0]` of adjacent equal word pairs to the page's word
+    /// count: the 2-column born-digital scramble signature. `None` below 8
+    /// words. Script-agnostic: repeated tokens are evidence whatever the
+    /// script.
+    pub consecutive_repeat_ratio: Option<f32>,
+    /// Mean length in alphabetic scalars of the page's plain words (edge
+    /// punctuation trimmed; digit-bearing, identifier, path, URL, email, and
+    /// hex-digest tokens excluded; combining diacritics carry no length, so
+    /// NFC and NFD measure alike). `None` below 24 alphabetic scalars, and
+    /// under the same supported-script share as
+    /// [`Self::fragmented_word_ratio`].
+    pub mean_word_length: Option<f32>,
+    /// Ratio `[0.0, 1.0]` of the page's alphabetic scalars that sit in plain
+    /// words of 20 scalars or more: a length heuristic for run-together
+    /// (missing-word-space) text. Character-weighted, so one long token among
+    /// short words reads far higher than its token share; legitimate long
+    /// compound words in compounding languages (such as German, Dutch, or
+    /// Finnish) can also trigger this heuristic. `None` under the same
+    /// conditions as [`Self::mean_word_length`].
+    pub run_together_ratio: Option<f32>,
+    /// The page's structural column evidence: its text flows and the geometry
+    /// that says so. `None` on any page whose column structure the detector
+    /// cannot determine (see [`ColumnLayout`]), and whenever this additive
+    /// evidence could not be extracted — never a reason to fail the
+    /// classification.
+    pub columns: Option<ColumnLayout>,
 }
 
 /// One `pdf_classify` result: the page tree's text-vs-image preflight.
@@ -1469,22 +1573,39 @@ fn open(bytes: Vec<u8>, password: Option<&str>) -> Result<PdfDocument, PdfError>
 /// bytes are the payload's to provide: a `path=` it read, or the caller's
 /// `data=` verbatim. The whole pass (scans, parse, extraction) runs under
 /// [`with_depth_headroom`].
+///
+/// Equivalent to [`extract_with_options`] with [`PdfTextLayout::Raw`].
 pub fn extract(bytes: Vec<u8>, password: Option<&str>) -> Result<PdfExtract, PdfError> {
+    extract_with_options(bytes, password, PdfTextOptions::default())
+}
+
+/// [`extract`] with per-page text-layout options.
+///
+/// The options choose only how each page's plain text is ordered; the markdown
+/// is the same bytes in every mode. Like [`extract`], the per-page text and the
+/// markdown are produced in ONE interleaved pass over one open document, so a
+/// [`PdfTextLayout::Visual`] call pays the visual assembly instead of, not
+/// alongside, the plain-text read.
+pub fn extract_with_options(
+    bytes: Vec<u8>,
+    password: Option<&str>,
+    options: PdfTextOptions,
+) -> Result<PdfExtract, PdfError> {
     let password = password.map(str::to_string);
     with_depth_headroom(
         move || {
             let doc = open(bytes, password.as_deref())?;
             let count = checked_page_count(&doc, MAX_PAGES)?;
-            let options = ConversionOptions::default();
+            let conversion = ConversionOptions::default();
             let mut pages = Vec::with_capacity(count);
             let mut markdown = String::new();
             for page in 0..count {
                 // Interleave per page so `to_markdown` hits `pdf_oxide` 0.3.78's
                 // 8-entry `page_spans_cache` (and 64-entry `page_content_cache`)
-                // populated by `extract_text` instead of evicting and re-parsing
+                // populated by the text pass instead of evicting and re-parsing
                 // >8-page PDFs.
-                pages.push(doc.extract_text(page)?);
-                let page_md = doc.to_markdown(page, &options)?;
+                pages.push(page_text_one(&doc, page, options.layout)?);
+                let page_md = doc.to_markdown(page, &conversion)?;
                 if page > 0 {
                     markdown.push_str(PAGE_SEPARATOR);
                 }
@@ -2064,7 +2185,12 @@ fn contextualize_classify_page_error(page: usize, err: PdfError) -> PdfError {
 
 /// The text-vs-image preflight: page count, per-page verdicts, OCR routing
 /// list (`Scanned`, `ImageText`, or `Mixed`), and per-page inspection signals
-/// from one explicit `for page in 0..page_count` `classify_page(page)` pass.
+/// from one explicit `for page in 0..page_count` pass that runs
+/// `classify_page(page)` for the verdict, diagnostic reason, and core signals,
+/// best-effort `extract_words(page)` for word-shape evidence
+/// (`fragmented_word_ratio`, `consecutive_repeat_ratio`, `mean_word_length`,
+/// `run_together_ratio`), and best-effort `RenderFrame::read` +
+/// `extract_spans(page)` for structural column layout (`columns`).
 ///
 /// Fails closed on encrypted documents (`PdfError::EncryptedPdf`) and on every
 /// error returned by `classify_page` (with 0-based page index context) instead
@@ -2076,7 +2202,31 @@ fn contextualize_classify_page_error(page: usize, err: PdfError) -> PdfError {
 /// [`PageKind::Empty`] with `image_area_ratio == 0.0`, omitting it from
 /// `pages_needing_ocr`. Runs under [`with_depth_headroom`], like every entry
 /// point.
+///
+/// Equivalent to [`classify_with_options`] with the SemVer-preserving default
+/// [`InvisibleTextPolicy::UseExisting`].
 pub fn classify(bytes: Vec<u8>, password: Option<&str>) -> Result<Classification, PdfError> {
+    classify_with_options(
+        bytes,
+        password,
+        ClassifyOptions::new(InvisibleTextPolicy::UseExisting),
+    )
+}
+
+/// [`classify`] with per-page policy options.
+///
+/// The options only ever reinterpret the engine's verdict for the page: with
+/// [`InvisibleTextPolicy::Reocr`] a `TextLayer` page with an image covering at
+/// least half the page whose text is at least half invisible (`3 Tr`) is
+/// reported as the scan it is (`Scanned`, `TextLayerBelowThreshold`) before
+/// `page_kinds` and `pages_needing_ocr` are derived, so the routing answer
+/// stays coherent.
+/// Every error path and every signal field is exactly [`classify`]'s.
+pub fn classify_with_options(
+    bytes: Vec<u8>,
+    password: Option<&str>,
+    options: ClassifyOptions,
+) -> Result<Classification, PdfError> {
     let password = password.map(str::to_string);
     with_depth_headroom(
         move || {
@@ -2088,12 +2238,31 @@ pub fn classify(bytes: Vec<u8>, password: Option<&str>) -> Result<Classification
                 let raw = doc
                     .classify_page(page)
                     .map_err(|err| contextualize_classify_page_error(page, err))?;
-                let kind = PageKind::try_from_engine(raw.kind)
+                let mut kind = PageKind::try_from_engine(raw.kind)
                     .map_err(|err| contextualize_classify_page_error(page, err))?;
-                let reason = ClassifyReason::from_engine(raw.reason);
+                let mut reason = ClassifyReason::from_engine(raw.reason);
+                if options.invisible_text_policy == InvisibleTextPolicy::Reocr
+                    && invisible_text_masks_scanned_page(
+                        kind == PageKind::TextLayer,
+                        raw.signals.image_area_ratio,
+                        raw.signals.invisible_text_ratio,
+                    )
+                {
+                    kind = PageKind::Scanned;
+                    reason = ClassifyReason::TextLayerBelowThreshold;
+                }
                 if kind.needs_ocr() {
                     pages_needing_ocr.push(page);
                 }
+                let evidence = word_quality_evidence(
+                    &doc,
+                    page,
+                    UpstreamWordSignals {
+                        fragmented_word_ratio: raw.signals.fragmented_word_ratio,
+                        consecutive_repeat_ratio: raw.signals.consecutive_repeat_ratio,
+                    },
+                );
+                let columns = page_column_layout(&doc, page);
                 pages.push(PageClassification {
                     page_index: page,
                     kind,
@@ -2104,6 +2273,11 @@ pub fn classify(bytes: Vec<u8>, password: Option<&str>) -> Result<Classification
                     invisible_text_ratio: raw.signals.invisible_text_ratio,
                     garbled_ratio: raw.signals.garbled_ratio,
                     vector_path_count: raw.signals.vector_path_count,
+                    fragmented_word_ratio: evidence.fragmented_word_ratio,
+                    consecutive_repeat_ratio: evidence.consecutive_repeat_ratio,
+                    mean_word_length: evidence.mean_word_length,
+                    run_together_ratio: evidence.run_together_ratio,
+                    columns,
                 });
             }
             // Derive `page_kinds` once from `pages` so the two fields share a
@@ -2118,6 +2292,32 @@ pub fn classify(bytes: Vec<u8>, password: Option<&str>) -> Result<Classification
         },
         pdf_error_identity,
     )
+}
+
+/// The page's word-shape evidence, best-effort: the word clustering pass
+/// is additive evidence over a classification that has already succeeded, so a
+/// failure here degrades only these four fields to `None` and never changes an
+/// error path of [`classify`].
+fn word_quality_evidence(
+    doc: &PdfDocument,
+    page: usize,
+    upstream: UpstreamWordSignals,
+) -> TextQualityEvidence {
+    let Ok(words) = doc.extract_words(page) else {
+        return TextQualityEvidence::default();
+    };
+    let word_texts: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
+    TextQualityEvidence::analyze(&word_texts, upstream)
+}
+
+/// The page's structural column evidence for [`PageClassification`],
+/// best-effort: the classification has already succeeded, so a frame or span
+/// read that fails here degrades only `columns` to `None` and never changes an
+/// error path of [`classify`].
+fn page_column_layout(doc: &PdfDocument, page: usize) -> Option<ColumnLayout> {
+    let frame = RenderFrame::read(doc, page).ok().flatten()?;
+    let spans = doc.extract_spans(page).ok()?;
+    analyze_spans(&frame, &spans).map(|analysis| analysis.columns)
 }
 
 /// One decoded `/P` permission flag set ([`security`]): the engine's
@@ -2573,6 +2773,28 @@ pub struct PageLayoutData {
     pub images: Vec<LayoutImage>,
 }
 
+/// One `page_layout_with_analysis` entry: the [`PageLayoutData`] entry
+/// unchanged, plus the page's structural column evidence and the permutation
+/// that renders its spans in reading order.
+///
+/// The layout entry keeps its exact shape and order — `spans` and `lines` stay
+/// in the engine's own order, preserving the `TextChar::span_index` join law
+/// with [`page_text_chars`] — so the analysis is purely additive evidence
+/// beside it. `columns` and `visual_order` are present together or absent
+/// together: a page the detector cannot reason about reports neither.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnalyzedPageLayout {
+    /// The page's layout entry, exactly as [`page_layout`] returns it.
+    pub layout: PageLayoutData,
+    /// The page's verified column layout, or `None` when it cannot be
+    /// determined.
+    pub columns: Option<ColumnLayout>,
+    /// A full permutation of `0..layout.spans.len()` in visual reading order,
+    /// present exactly when `columns` is.
+    pub visual_order: Option<Vec<usize>>,
+}
+
 /// The forward rotation transform (step 2 alone): a frame-relative box
 /// `(x, y, w, h)` in a frame of extents `(w, h)` (the visible box's),
 /// rotated by the page's declared rotation `r` (clockwise, the render's
@@ -2672,9 +2894,121 @@ fn engine_mapped(rotation: i32, content_rotation: f32) -> bool {
     }
 }
 
+/// One page's render frame, read once and shared by every span-derived surface
+/// ([`page_layout`], [`page_layout_with_analysis`], and the classification's
+/// [`PageClassification::columns`]), so a page's span boxes are normalized by
+/// exactly one rule wherever they are read.
+#[derive(Clone, Copy, Debug)]
+struct RenderFrame {
+    /// The page's media box, the engine-premapped spans' own frame.
+    media: (f32, f32, f32, f32),
+    /// The page's visible box (CropBox ∩ MediaBox), the render space's frame.
+    visible: (f32, f32, f32, f32),
+    /// The page's engine-normalized `/Rotate`.
+    rotation: i32,
+    /// The page's declared render extent, built from the box pair.
+    geometry: PageBox,
+}
+
+impl RenderFrame {
+    /// Read the page's frame. `Ok(None)` for a page whose declared extent is
+    /// degenerate (non-positive or non-finite): there is no frame to transform
+    /// into, and no analysis to run.
+    fn read(doc: &PdfDocument, page: usize) -> Result<Option<Self>, PdfError> {
+        let media = doc
+            .get_page_media_box(page)
+            .map_err(|err| page_layout_error(page, "media box", err))?;
+        let visible = doc
+            .get_page_visible_box(page)
+            .map_err(|err| page_layout_error(page, "visible box", err))?;
+        let rotation = doc
+            .get_page_rotation(page)
+            .map_err(|err| page_layout_error(page, "rotation", err))?;
+        Ok(
+            PageBox::from_visible_box(visible, rotation, media).map(|geometry| RenderFrame {
+                media,
+                visible,
+                rotation,
+                geometry,
+            }),
+        )
+    }
+
+    /// A box read in raw user space (an already-unmapped span, a line, a word,
+    /// or an image) as it appears in the page's render space.
+    fn bbox(&self, raw: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+        map_box_forward(raw, self.visible, self.rotation)
+    }
+
+    /// A span's own box as it appears in the page's render space. Spans the
+    /// engine already mapped are inverse-mapped to raw user space first, so
+    /// every box then rides the one forward rule.
+    fn span_bbox(&self, span: &pdf_oxide::layout::TextSpan) -> (f32, f32, f32, f32) {
+        let raw = (span.bbox.x, span.bbox.y, span.bbox.width, span.bbox.height);
+        let raw = if self.rotation != 0 && span.page_rotation_applied == self.rotation {
+            unmap_engine_box(raw, self.media, self.rotation)
+        } else {
+            raw
+        };
+        self.bbox(raw)
+    }
+
+    /// Whether a line's words are all in the engine's already-mapped frame:
+    /// the engine emits each rotated run as its own line, so a line never mixes
+    /// frames.
+    fn line_mapped(&self, words: &[pdf_oxide::layout::Word]) -> bool {
+        self.rotation != 0
+            && words
+                .iter()
+                .all(|word| engine_mapped(self.rotation, word.rotation_degrees))
+    }
+}
+
+/// The engine's render-space spans as the analysis needs them: the same frame,
+/// the same order, no engine type past the seam.
+fn span_inputs<'a>(
+    frame: &RenderFrame,
+    spans: &'a [pdf_oxide::layout::TextSpan],
+) -> Vec<SpanInput<'a>> {
+    spans
+        .iter()
+        .map(|span| SpanInput {
+            text: &span.text,
+            font_name: &span.font_name,
+            bbox: frame.span_bbox(span),
+            font_size: span.font_size,
+            is_bold: span.font_weight.is_bold(),
+            is_italic: span.is_italic,
+            rotation_degrees: span.rotation_degrees,
+            is_artifact: span.artifact_type.is_some(),
+            wmode: span.wmode,
+        })
+        .collect()
+}
+
+/// The page frame in the same render space [`span_inputs`] normalizes into.
+fn detector_frame(frame: &RenderFrame) -> PdfPageFrame {
+    PdfPageFrame {
+        // `span_bbox` translates the visible origin away; give the detector the
+        // frame in that same render space rather than raw user space.
+        visible: (0.0, 0.0, frame.geometry.width_pt, frame.geometry.height_pt),
+        rotation: frame.rotation,
+    }
+}
+
+/// The page's column analysis over its engine span parse.
+fn analyze_spans(
+    frame: &RenderFrame,
+    spans: &[pdf_oxide::layout::TextSpan],
+) -> Option<PageAnalysis> {
+    analyze_page_spans(&detector_frame(frame), &span_inputs(frame, spans))
+}
+
 /// The layout probe: one open, and per requested page the page's geometry
 /// plus every text span, text line, and image box in the page's declared
-/// render space ([`PageLayoutData`]). `pages` is the `pages=` selection:
+/// render space ([`PageLayoutData`]). For the same entries with each page's
+/// column evidence and visual reading order attached, see
+/// [`page_layout_with_analysis`]. `pages` is the `pages=` selection:
 /// `None` = the whole document in page order; `Some` is normalized here
 /// with `markdown_pages`' exact rule and error strings
 /// ([`normalize_selection`] / [`validate_selection_range`]), and the
@@ -2764,22 +3098,70 @@ pub fn page_layout(
     )
 }
 
-/// The pass [`page_layout`] runs under [`with_depth_headroom`] — the
-/// selection normalization (shared with `markdown_pages`, so the error
-/// strings are byte-identical) and the per-page fold. `format` is the
-/// resolved format's vocabulary name (the caller resolves it — this
-/// probe serves only the lane that name names), stamped on every entry.
+/// [`page_layout`] plus each page's structural column evidence and visual
+/// reading order ([`AnalyzedPageLayout`]).
+///
+/// Same open, same `pages=` rule, same per-page reads, and the same failure
+/// semantics as [`page_layout`]: the [`PageLayoutData`] inside every entry is
+/// exactly what [`page_layout`] returns for that page, with `spans` and `lines`
+/// in the engine's own order, so the additive analysis never disturbs the
+/// `TextChar::span_index` join law. The analysis runs over the span parse the
+/// layout entry was built from, so asking for it costs no second parse. Runs
+/// under [`with_depth_headroom`], like every entry point.
+pub fn page_layout_with_analysis(
+    bytes: Vec<u8>,
+    pages: Option<&[usize]>,
+    password: Option<&str>,
+    format: &'static str,
+) -> Result<Vec<AnalyzedPageLayout>, PagesError> {
+    let selected = pages.map(<[usize]>::to_vec);
+    let password = password.map(str::to_string);
+    with_depth_headroom(
+        move || page_layout_analysis_pass(bytes, selected.as_deref(), password.as_deref(), format),
+        PagesError::Pdf,
+    )
+}
+
+/// The pass [`page_layout`] runs under [`with_depth_headroom`].
 fn page_layout_pass(
     bytes: Vec<u8>,
     pages: Option<&[usize]>,
     password: Option<&str>,
     format: &'static str,
 ) -> Result<Vec<PageLayoutData>, PagesError> {
+    page_layout_fold(bytes, pages, password, |doc, page| {
+        page_layout_one(doc, page, format)
+    })
+}
+
+/// The pass [`page_layout_with_analysis`] runs under [`with_depth_headroom`].
+fn page_layout_analysis_pass(
+    bytes: Vec<u8>,
+    pages: Option<&[usize]>,
+    password: Option<&str>,
+    format: &'static str,
+) -> Result<Vec<AnalyzedPageLayout>, PagesError> {
+    page_layout_fold(bytes, pages, password, |doc, page| {
+        analyzed_page_layout_one(doc, page, format)
+    })
+}
+
+/// The spine both `page_layout` variants share: one open, the selection
+/// normalization shared with `markdown_pages` (so the error strings are
+/// byte-identical), and the per-page reader folded over it. Keeping the two
+/// variants on one spine is what stops their `pages=` rule and error framing
+/// from drifting apart.
+fn page_layout_fold<T>(
+    bytes: Vec<u8>,
+    pages: Option<&[usize]>,
+    password: Option<&str>,
+    one_page: impl Fn(&PdfDocument, usize) -> Result<T, PdfError>,
+) -> Result<Vec<T>, PagesError> {
     let doc = open(bytes, password).map_err(PagesError::Pdf)?;
     let selected = counted_selection(&doc, pages)?;
     selected
         .iter()
-        .map(|&page| page_layout_one(&doc, page, format))
+        .map(|&page| one_page(&doc, page))
         .collect::<Result<Vec<_>, _>>()
         .map_err(PagesError::Pdf)
 }
@@ -2812,139 +3194,172 @@ fn page_layout_error(page: usize, stage: &str, err: PdfError) -> PdfError {
     }
 }
 
-/// One page's layout ([`page_layout_pass`]'s per-page step): the box
-/// reads feed both the `PageBox` build and the transform (fetched ONCE —
-/// `PageBox` deliberately does not carry the visible-box origin). Frame
-/// and content-read errors surfaced by `pdf_oxide` fail closed with
-/// page-index and stage context; a valid page declaring a degenerate
-/// extent short-circuits to [`empty_entry`] before content reads run.
-fn page_layout_one(
+/// One page's layout read: the render frame, the assembled entry, and the
+/// engine's span parse the entry was built from.
+///
+/// The raw spans are kept so [`page_layout_with_analysis`] runs the detector
+/// over the very parse the entry was built from; [`page_layout`] simply drops
+/// them.
+struct PageLayoutRead {
+    /// The page's render frame, `None` on a page whose declared extent is
+    /// degenerate (there is no render space to transform into).
+    frame: Option<RenderFrame>,
+    /// The page's layout entry.
+    data: PageLayoutData,
+    /// The engine's spans in engine order, empty on a degenerate page.
+    spans: Vec<pdf_oxide::layout::TextSpan>,
+}
+
+/// One page's layout ([`page_layout`]'s read): the box reads feed both the
+/// `PageBox` build and the transform (fetched ONCE — `PageBox` deliberately
+/// does not carry the visible-box origin). Frame and content-read errors
+/// surfaced by `pdf_oxide` fail closed with page-index and stage context; a
+/// valid page declaring a degenerate extent short-circuits to [`empty_entry`]
+/// before content reads run.
+fn read_page_layout(
     doc: &PdfDocument,
     page: usize,
     format: &str,
-) -> Result<PageLayoutData, PdfError> {
-    // The frame: structural read failures (missing/null page dict, missing
-    // or dangling /MediaBox) fail closed with page context. A valid
-    // declared box with non-positive/non-finite extent short-circuits to
-    // `empty_entry` before any content reads run.
-    let media = doc
-        .get_page_media_box(page)
-        .map_err(|err| page_layout_error(page, "media box", err))?;
-    let visible = doc
-        .get_page_visible_box(page)
-        .map_err(|err| page_layout_error(page, "visible box", err))?;
-    let rotation = doc
-        .get_page_rotation(page)
-        .map_err(|err| page_layout_error(page, "rotation", err))?;
-    let geometry = PageBox::from_visible_box(visible, rotation, media);
-    if geometry.is_none() {
+) -> Result<PageLayoutRead, PdfError> {
+    let Some(frame) = RenderFrame::read(doc, page)? else {
         // A valid page declaring a non-positive/non-finite extent:
         // undeclarable — and the transform's frame with it.
-        return Ok(empty_entry(page, format));
-    }
+        return Ok(PageLayoutRead {
+            frame: None,
+            data: empty_entry(page, format),
+            spans: Vec::new(),
+        });
+    };
 
-    // Spans. Engine-premapped ones (page_rotation_applied == the page's
-    // rotation, non-zero) inverse-map through the engine's MediaBox-
-    // relative transform back to raw first; everything then rides the
+    // Spans. Engine-premapped ones inverse-map through the engine's
+    // MediaBox-relative transform back to raw first; everything then rides the
     // one forward rule. Errors returned by `extract_spans` propagate;
-    // `pdf_oxide 0.3.78` still tolerates certain decode errors and
-    // unparseable content-stream tokens by returning empty spans.
-    let spans = doc
+    // `pdf_oxide 0.3.78` still tolerates certain decode errors and unparseable
+    // content-stream tokens by returning empty spans.
+    let spanned = doc
         .extract_spans(page)
-        .map_err(|err| page_layout_error(page, "spans", err))?
+        .map_err(|err| page_layout_error(page, "spans", err))?;
+    let spans: Vec<LayoutSpan> = spanned
         .iter()
-        .map(|s| {
-            let raw_box = (s.bbox.x, s.bbox.y, s.bbox.width, s.bbox.height);
-            let raw = if rotation != 0 && s.page_rotation_applied == rotation {
-                unmap_engine_box(raw_box, media, rotation)
-            } else {
-                raw_box
-            };
-            LayoutSpan {
-                text: s.text.clone(),
-                bbox: map_box_forward(raw, visible, rotation),
-                font_size: s.font_size,
-                font_name: s.font_name.clone(),
-                is_bold: s.font_weight.is_bold(),
-                is_italic: s.is_italic,
-                rotation_degrees: s.rotation_degrees,
-                is_artifact: s.artifact_type.is_some(),
-            }
+        .map(|span| LayoutSpan {
+            text: span.text.clone(),
+            bbox: frame.span_bbox(span),
+            font_size: span.font_size,
+            font_name: span.font_name.clone(),
+            is_bold: span.font_weight.is_bold(),
+            is_italic: span.is_italic,
+            rotation_degrees: span.rotation_degrees,
+            is_artifact: span.artifact_type.is_some(),
         })
         .collect();
 
-    // Lines (words nested): the engine's own clustering over the cached
-    // span parse. A line's words never mix frames (the engine emits each
-    // rotated run as its own line), so the line's box is mapped-ness
-    // uniform; each word and the line box take the same unmap→forward
-    // path as the spans. The line's text is untouched (boxes transform;
-    // text never does) — the join law survives by construction.
+    // Lines (words nested): the engine's own clustering over the cached span
+    // parse. A line's words never mix frames (the engine emits each rotated run
+    // as its own line), so the line's box is mapped-ness uniform; each word and
+    // the line box take the same unmap→forward path as the spans. The line's
+    // text is untouched (boxes transform; text never does) — the join law
+    // survives by construction.
     let lines = doc
         .extract_text_lines(page)
         .map_err(|err| page_layout_error(page, "lines", err))?
         .iter()
-        .map(|l| {
-            let line_mapped = rotation != 0
-                && l.words
-                    .iter()
-                    .all(|w| engine_mapped(rotation, w.rotation_degrees));
+        .map(|line| {
+            let mapped = frame.line_mapped(&line.words);
             let map = |b: (f32, f32, f32, f32)| {
-                let raw = if line_mapped {
-                    unmap_engine_box(b, media, rotation)
+                let raw = if mapped {
+                    unmap_engine_box(b, frame.media, frame.rotation)
                 } else {
                     b
                 };
-                map_box_forward(raw, visible, rotation)
+                frame.bbox(raw)
             };
             LayoutLine {
-                text: l.text.clone(),
-                bbox: map((l.bbox.x, l.bbox.y, l.bbox.width, l.bbox.height)),
-                words: l
+                text: line.text.clone(),
+                bbox: map((line.bbox.x, line.bbox.y, line.bbox.width, line.bbox.height)),
+                words: line
                     .words
                     .iter()
-                    .map(|w| LayoutWord {
-                        text: w.text.clone(),
-                        bbox: map((w.bbox.x, w.bbox.y, w.bbox.width, w.bbox.height)),
+                    .map(|word| LayoutWord {
+                        text: word.text.clone(),
+                        bbox: map((word.bbox.x, word.bbox.y, word.bbox.width, word.bbox.height)),
                     })
                     .collect(),
             }
         })
         .collect();
 
-    // Images: handles ONLY (never extract_images), ALWAYS raw user
-    // space (the engine never /Rotate-maps them), so the forward rule
-    // applies directly. Errors returned by `page_image_handles` (including
-    // unreadable indirect `/XObject` dictionary targets and surfaced
-    // content-stream reads) propagate; `pdf_oxide` still tolerates
-    // individual `Operator::Do` target misses and unparseable tokens.
+    // Images: handles ONLY (never extract_images), ALWAYS raw user space (the
+    // engine never /Rotate-maps them), so the forward rule applies directly.
+    // Errors returned by `page_image_handles` (including unreadable indirect
+    // `/XObject` dictionary targets and surfaced content-stream reads)
+    // propagate; `pdf_oxide` still tolerates individual `Operator::Do` target
+    // misses and unparseable tokens.
     let images = doc
         .page_image_handles(page)
         .map_err(|err| page_layout_error(page, "images", err))?
         .iter()
-        .map(|h| LayoutImage {
-            bbox: map_box_forward(
-                (h.bbox.x, h.bbox.y, h.bbox.width, h.bbox.height),
-                visible,
-                rotation,
-            ),
-            width_px: h.width,
-            height_px: h.height,
-            rotation_degrees: h.rotation_degrees,
-            // The engine counts images painted on one page; u32 is far
-            // beyond any real content stream's operator count, and the
-            // clamp beats a wrong page-local identity if the impossible
-            // happens.
-            paint_order: u32::try_from(h.paint_order).unwrap_or(u32::MAX),
+        .map(|handle| LayoutImage {
+            bbox: frame.bbox((
+                handle.bbox.x,
+                handle.bbox.y,
+                handle.bbox.width,
+                handle.bbox.height,
+            )),
+            width_px: handle.width,
+            height_px: handle.height,
+            rotation_degrees: handle.rotation_degrees,
+            // The engine counts images painted on one page; u32 is far beyond
+            // any real content stream's operator count, and the clamp beats a
+            // wrong page-local identity if the impossible happens.
+            paint_order: u32::try_from(handle.paint_order).unwrap_or(u32::MAX),
         })
         .collect();
 
-    Ok(PageLayoutData {
-        page_index: page,
-        format: format.to_string(),
-        geometry,
-        spans,
-        lines,
-        images,
+    Ok(PageLayoutRead {
+        frame: Some(frame),
+        data: PageLayoutData {
+            page_index: page,
+            format: format.to_string(),
+            geometry: Some(frame.geometry),
+            spans,
+            lines,
+            images,
+        },
+        spans: spanned,
+    })
+}
+
+/// One page's layout entry ([`page_layout`]'s per-page step): the read above,
+/// with the analysis dropped.
+fn page_layout_one(
+    doc: &PdfDocument,
+    page: usize,
+    format: &str,
+) -> Result<PageLayoutData, PdfError> {
+    Ok(read_page_layout(doc, page, format)?.data)
+}
+
+/// One page's layout with its column analysis
+/// ([`page_layout_with_analysis`]'s per-page step): the same single read, with
+/// the detector run over the same span parse and the same render frame the
+/// layout entry came from.
+fn analyzed_page_layout_one(
+    doc: &PdfDocument,
+    page: usize,
+    format: &str,
+) -> Result<AnalyzedPageLayout, PdfError> {
+    let read = read_page_layout(doc, page, format)?;
+    let analysis = read
+        .frame
+        .and_then(|frame| analyze_spans(&frame, &read.spans));
+    let (columns, visual_order) = match analysis {
+        Some(analysis) => (Some(analysis.columns), Some(analysis.visual_order)),
+        None => (None, None),
+    };
+    Ok(AnalyzedPageLayout {
+        layout: read.data,
+        columns,
+        visual_order,
     })
 }
 
@@ -4847,7 +5262,9 @@ fn page_markdown_pass(
 /// result is parallel to that normalized selection, so a caller can skip a
 /// page it cannot read (a scan). Every selection refusal is
 /// [`PagesError::Pages`]. The text is byte-identical to the matching entries
-/// of `extract`'s `pages` field: both call `extract_text(page)`.
+/// of `extract`'s `pages` field: both call the same per-page text rule.
+///
+/// Equivalent to [`page_text_with_options`] with [`PdfTextLayout::Raw`].
 ///
 /// The whole pass runs under [`with_depth_headroom`], like every entry point.
 pub fn page_text(
@@ -4855,27 +5272,86 @@ pub fn page_text(
     pages: Option<&[usize]>,
     password: Option<&str>,
 ) -> Result<Vec<String>, PagesError> {
+    page_text_with_options(bytes, pages, password, PdfTextOptions::default())
+}
+
+/// [`page_text`] with per-page text-layout options.
+///
+/// Same open, same `pages=` rule, same refusals, and the same `extract_text`
+/// fallback as [`page_text`]; the layout only decides how each page's text is
+/// ordered. [`PdfTextLayout::Visual`] answers each page the way
+/// [`extract_with_options`] does with the same option, so the two surfaces stay
+/// byte-identical per page in every mode. Runs under [`with_depth_headroom`],
+/// like every entry point.
+pub fn page_text_with_options(
+    bytes: Vec<u8>,
+    pages: Option<&[usize]>,
+    password: Option<&str>,
+    options: PdfTextOptions,
+) -> Result<Vec<String>, PagesError> {
     let selected = pages.map(<[usize]>::to_vec);
     let password = password.map(str::to_string);
     with_depth_headroom(
-        move || page_text_pass(bytes, selected.as_deref(), password.as_deref()),
+        move || {
+            page_text_pass(
+                bytes,
+                selected.as_deref(),
+                password.as_deref(),
+                options.layout,
+            )
+        },
         PagesError::Pdf,
     )
 }
 
-/// The pass [`page_text`] runs under [`with_depth_headroom`], its own fn for
-/// [`page_markdown_pass`]'s reason: the public signature stays
+/// The pass [`page_text_with_options`] runs under [`with_depth_headroom`], its
+/// own fn for [`page_markdown_pass`]'s reason: the public signature stays
 /// `Option<&[usize]>` / `Option<&str>` while the closure carries owned
 /// selections.
 fn page_text_pass(
     bytes: Vec<u8>,
     pages: Option<&[usize]>,
     password: Option<&str>,
+    layout: PdfTextLayout,
 ) -> Result<Vec<String>, PagesError> {
     let doc = open(bytes, password).map_err(PagesError::Pdf)?;
     per_page_pass(&doc, pages, |doc, page| {
-        doc.extract_text(page).map_err(PagesError::Pdf)
+        page_text_one(doc, page, layout).map_err(PagesError::Pdf)
     })
+}
+
+/// One page's plain text in the requested layout: the guarded visual reading
+/// order when the page has one, and the engine's own assembly everywhere else —
+/// always under [`PdfTextLayout::Raw`], and as the documented fallback for a
+/// [`PdfTextLayout::Visual`] page whose frame or span parse the detector cannot
+/// use.
+///
+/// The match is exhaustive on purpose: a later layout mode has to decide here
+/// how it reads a page rather than inheriting `Raw` by falling through.
+fn page_text_one(
+    doc: &PdfDocument,
+    page: usize,
+    layout: PdfTextLayout,
+) -> Result<String, PdfError> {
+    match layout {
+        PdfTextLayout::Raw => doc.extract_text(page),
+        PdfTextLayout::Visual => match visual_page_text(doc, page) {
+            Some(text) => Ok(text),
+            None => doc.extract_text(page),
+        },
+    }
+}
+
+/// The page's guarded visual-mode text, best-effort exactly as
+/// [`page_column_layout`] is: the frame and span parse are additive evidence
+/// over a page the caller can still read the engine's way, so a failure here
+/// falls back to [`PdfTextLayout::Raw`] rather than inventing a half-read page.
+/// The text comes from the span parse alone: no link-annotation action or URI
+/// is read, so no link URI can reach it.
+fn visual_page_text(doc: &PdfDocument, page: usize) -> Option<String> {
+    let frame = RenderFrame::read(doc, page).ok().flatten()?;
+    let spans = doc.extract_spans(page).ok()?;
+    render_visual_page_text(&detector_frame(&frame), &span_inputs(&frame, &spans))
 }
 
 #[cfg(all(test, feature = "documents"))]
@@ -13029,5 +13505,1006 @@ mod tests {
         let refs: Vec<&[u8]> = objs.iter().map(Vec::as_slice).collect();
         let deep_pdf = objects_pdf(&refs);
         assert!(page_count(deep_pdf, None).is_err());
+    }
+
+    /// A float signal the engine computed: compared with a tolerance so the
+    /// assertion states the derived value, not a bit pattern.
+    fn assert_ratio(actual: Option<f32>, expected: f32, label: &str) {
+        let actual = actual.unwrap_or_else(|| panic!("{label}: expected {expected}, got None"));
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "{label}: expected {expected}, got {actual}"
+        );
+    }
+
+    /// Every signal and evidence field except the verdict itself: what the
+    /// invisible-text policy must leave untouched.
+    fn assert_signals_unchanged(left: &PageClassification, right: &PageClassification) {
+        assert_eq!(left.page_index, right.page_index);
+        assert_eq!(left.text_char_count, right.text_char_count);
+        assert_eq!(left.text_area_ratio, right.text_area_ratio);
+        assert_eq!(left.image_area_ratio, right.image_area_ratio);
+        assert_eq!(left.invisible_text_ratio, right.invisible_text_ratio);
+        assert_eq!(left.garbled_ratio, right.garbled_ratio);
+        assert_eq!(left.vector_path_count, right.vector_path_count);
+        assert_eq!(left.fragmented_word_ratio, right.fragmented_word_ratio);
+        assert_eq!(
+            left.consecutive_repeat_ratio,
+            right.consecutive_repeat_ratio
+        );
+        assert_eq!(left.mean_word_length, right.mean_word_length);
+        assert_eq!(left.run_together_ratio, right.run_together_ratio);
+        assert_eq!(left.columns, right.columns);
+    }
+
+    /// A well-extracted born-digital page: the four evidence fields describe
+    /// the page's words and nothing else.
+    #[test]
+    fn classify_reports_word_shape_evidence_for_a_born_digital_page() {
+        let body = "quarterly engineering report classification documentation review \
+                    analysis summary of the born digital page body text";
+        let classification = classify(pages_pdf(&[SamplePage::Text(body)]), None).unwrap();
+        let page = &classification.pages[0];
+        assert_eq!(page.kind, PageKind::TextLayer);
+        assert_eq!(page.garbled_ratio, 0.0);
+        // One two-scalar word ("of") out of fifteen.
+        assert_ratio(page.fragmented_word_ratio, 1.0 / 15.0, "fragmented");
+        assert_ratio(page.consecutive_repeat_ratio, 0.0, "repeated");
+        // 102 alphabetic scalars over fifteen words.
+        assert_ratio(page.mean_word_length, 102.0 / 15.0, "mean word length");
+        assert_ratio(page.run_together_ratio, 0.0, "run together");
+    }
+
+    #[test]
+    fn classify_reports_fragmented_and_repeated_word_evidence() {
+        // A clean body plus a run of one-glyph words: the broken-CMap shape.
+        let fragmented_body = "quarterly engineering report classification documentation \
+                               review analysis summary of the born digital page body text \
+                               a b c d e f g h i j k l";
+        let classification =
+            classify(pages_pdf(&[SamplePage::Text(fragmented_body)]), None).unwrap();
+        let page = &classification.pages[0];
+        assert_eq!(page.kind, PageKind::TextLayer);
+        // Twenty-seven words, thirteen of them two scalars or fewer.
+        assert_ratio(page.fragmented_word_ratio, 13.0 / 27.0, "fragmented");
+
+        // The same word over and over: the 2-column scramble shape.
+        let repeated_body = "report report report report report report report report";
+        let classification = classify(pages_pdf(&[SamplePage::Text(repeated_body)]), None).unwrap();
+        let page = &classification.pages[0];
+        // Seven of the eight adjacent word pairs repeat.
+        assert_ratio(page.consecutive_repeat_ratio, 7.0 / 8.0, "repeated");
+        assert_ratio(page.fragmented_word_ratio, 0.0, "fragmented");
+    }
+
+    #[test]
+    fn classify_keeps_kind_and_garbled_ratio_for_run_together_text() {
+        // Two long tokens crossing the 20-scalar threshold among short words:
+        // exercises `run_together_ratio` while keeping the engine's own
+        // garbled verdict and page kind untouched.
+        let body = "Rechtsschutzversicherungsgesellschaften \
+                    Donaudampfschifffahrtsgesellschaft the and for with from this";
+        let classification = classify(pages_pdf(&[SamplePage::Text(body)]), None).unwrap();
+        let page = &classification.pages[0];
+        assert_eq!(page.kind, PageKind::TextLayer);
+        assert_eq!(page.garbled_ratio, 0.0);
+        assert_ratio(page.mean_word_length, 11.75, "mean word length");
+        assert_ratio(page.run_together_ratio, 73.0 / 94.0, "run together");
+    }
+
+    #[test]
+    fn classify_keeps_kind_and_garbled_ratio_for_pua_bullets() {
+        // A 159-scalar body with two `U+F0B7` bullets: roughly one percent of
+        // the page's glyphs are private-use bullet characters, the shape real
+        // Word/OCR-sidecar documents carry.
+        let body = "The quarterly engineering report covers the classification of \
+                    documentation review analysis and summary text for the whole \
+                    production corpus under review today";
+        let classification = classify(pua_bullet_pdf(body, 2), None).unwrap();
+        let page = &classification.pages[0];
+        assert_eq!(page.kind, PageKind::TextLayer);
+        assert!(
+            (0.005..0.02).contains(&page.garbled_ratio),
+            "two bullets over a {} scalar body stay a small garbled ratio: got {}",
+            page.text_char_count,
+            page.garbled_ratio
+        );
+        // A lone `U+F0B7` glyph is a one-scalar token to the engine, so the
+        // passed-through fragmented ratio counts it; the eligibility rules here
+        // do not, because a private-use glyph is not alphabetic.
+        let without_bullets = classify(pua_bullet_pdf(body, 0), None).unwrap();
+        let clean = &without_bullets.pages[0];
+        assert_eq!(clean.garbled_ratio, 0.0);
+        assert_eq!(page.mean_word_length, clean.mean_word_length);
+        assert_ratio(page.run_together_ratio, 0.0, "run together");
+    }
+
+    /// Six pages spanning the invisible-text policy's decision boundary.
+    fn invisible_text_policy_pdf() -> Vec<u8> {
+        let pixels = vec![0u8; 64 * 64];
+        let image = stream_object(
+            b"/Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceGray /BitsPerComponent 8",
+            &pixels,
+        );
+        // A born-digital page: no image to re-OCR.
+        let born_digital = stream_object(
+            b"",
+            b"BT /F1 12 Tf 50 700 Td (Quarterly engineering report with clean native text.) Tj ET",
+        );
+        // The qualifying shape: a full-page scan whose whole text layer is
+        // invisible `3 Tr` OCR sidecar text.
+        let invisible_sidecar = stream_object(
+            b"",
+            b"q 612 0 0 792 0 0 cm /Im0 Do Q\nBT /F1 12 Tf 3 Tr 50 700 Td (Searchable invisible OCR text layer over the scanned page) Tj ET",
+        );
+        // A full-page image under text that is mostly visible: the engine
+        // already routes it to OCR, and the policy must not change that
+        // verdict or its reason.
+        let visible_text_over_scan = stream_object(
+            b"",
+            b"q 612 0 0 792 0 0 cm /Im0 Do Q\nBT /F1 12 Tf 3 Tr 50 700 Td (sidecar) Tj ET\nBT /F1 12 Tf 0 Tr 50 650 Td (The visible native text line dominates this page because it carries the whole paragraph of body text a reader actually sees in the document) Tj ET",
+        );
+        // An image-only page: already a scan, with no text layer to discard.
+        let image_only = stream_object(b"", b"q 612 0 0 792 0 0 cm /Im0 Do Q");
+        // Invisible text beneath a small image, not a full-page scan.
+        let invisible_text_over_thumbnail = stream_object(
+            b"",
+            b"q 60 0 0 60 0 0 cm /Im0 Do Q\nBT /F1 12 Tf 3 Tr 50 700 Td (Searchable invisible OCR text layer over the scanned page) Tj ET",
+        );
+        // A forged scan that is not full bleed: a 500x700 image on the Letter
+        // page is 72% of it, the shape a scan cropped to its content area has.
+        let invisible_text_over_most_of_the_page = stream_object(
+            b"",
+            b"q 500 0 0 700 56 46 cm /Im0 Do Q\nBT /F1 12 Tf 3 Tr 50 700 Td (Searchable invisible OCR text layer over the scanned page) Tj ET",
+        );
+        text_and_image_pdf(
+            &[
+                &born_digital,
+                &invisible_sidecar,
+                &visible_text_over_scan,
+                &image_only,
+                &invisible_text_over_thumbnail,
+                &invisible_text_over_most_of_the_page,
+            ],
+            &image,
+        )
+    }
+
+    #[test]
+    fn classify_with_options_promotes_invisible_text_layers_over_scans() {
+        let bytes = invisible_text_policy_pdf();
+        let kept = classify_with_options(
+            bytes.clone(),
+            None,
+            ClassifyOptions::new(InvisibleTextPolicy::UseExisting),
+        )
+        .unwrap();
+        let reocr = classify_with_options(
+            bytes.clone(),
+            None,
+            ClassifyOptions::new(InvisibleTextPolicy::Reocr),
+        )
+        .unwrap();
+
+        // `UseExisting` is exactly the default `classify` answer.
+        let default = classify(bytes, None).unwrap();
+        assert_eq!(default.page_kinds, kept.page_kinds);
+        assert_eq!(default.pages_needing_ocr, kept.pages_needing_ocr);
+
+        assert_eq!(
+            kept.page_kinds,
+            vec![
+                PageKind::TextLayer,
+                PageKind::TextLayer,
+                PageKind::Scanned,
+                PageKind::Scanned,
+                PageKind::TextLayer,
+                PageKind::ImageText,
+            ]
+        );
+        assert_eq!(kept.pages_needing_ocr, vec![2, 3, 5]);
+
+        // The invisible sidecar over a full-page scan changes verdict.
+        assert_eq!(
+            reocr.page_kinds,
+            vec![
+                PageKind::TextLayer,
+                PageKind::Scanned,
+                PageKind::Scanned,
+                PageKind::Scanned,
+                PageKind::TextLayer,
+                PageKind::ImageText,
+            ]
+        );
+        assert_eq!(
+            reocr.pages[1].reason,
+            ClassifyReason::TextLayerBelowThreshold
+        );
+        assert_eq!(reocr.pages_needing_ocr, vec![1, 2, 3, 5]);
+        // The page nobody can extract from keeps the engine's own reason.
+        assert_eq!(reocr.pages[3].reason, ClassifyReason::NoTextLayerPresent);
+
+        // The two promotion controls stay untouched: image-free invisible text
+        // has no scan to re-OCR, and neither does invisible text over a
+        // thumbnail-sized image.
+        assert_eq!(reocr.pages[0].kind, PageKind::TextLayer);
+        assert_eq!(reocr.pages[4].kind, PageKind::TextLayer);
+        // A forged scan that is not full bleed: pdf_oxide's own scan-cover bar
+        // is 0.80, so at 72% coverage the engine reports a hybrid image/text
+        // page - already routed to OCR - and the policy leaves it alone. The
+        // ratio is asserted so the fixture proves the sub-0.80 shape rather
+        // than the trivially-covered 1.0 case.
+        let forged = &reocr.pages[5];
+        assert!(
+            near(forged.image_area_ratio, 0.7221, 0.01),
+            "a 500x700 image on a 612x792 page covers 72%: got {}",
+            forged.image_area_ratio
+        );
+        assert!(forged.invisible_text_ratio >= 0.5);
+        assert_eq!(forged.reason, ClassifyReason::Ok);
+
+        // Every signal and every word-shape field is the same as before the
+        // policy rewrote the verdict: the policy reinterprets, it does not
+        // re-measure.
+        for (kept_page, reocr_page) in kept.pages.iter().zip(&reocr.pages) {
+            assert_signals_unchanged(kept_page, reocr_page);
+            let promoted = kept_page.kind != reocr_page.kind;
+            if !promoted {
+                assert_eq!(kept_page.reason, reocr_page.reason);
+            }
+        }
+    }
+
+    #[test]
+    fn classify_tolerates_content_decode_failure_without_inventing_columns() {
+        let junk = b"this is not zlib data, not even close";
+        let broken = format!(
+            "<< /Length {} /Filter /FlateDecode >>\nstream\n{}\nendstream",
+            junk.len(),
+            std::str::from_utf8(junk).unwrap()
+        );
+        let bytes = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>",
+            broken.as_bytes(),
+        ]);
+
+        let doc = PdfDocument::from_bytes(bytes.clone()).expect("the fixture opens");
+        assert!(
+            doc.extract_spans(0).is_ok_and(|spans| spans.is_empty()),
+            "pdf_oxide tolerates this content failure as an empty span parse"
+        );
+        let classification =
+            classify(bytes, None).expect("the engine's best-effort classification still succeeds");
+        assert_eq!(classification.pages[0].kind, PageKind::Empty);
+        assert_eq!(classification.pages[0].columns, None);
+    }
+
+    #[test]
+    fn classify_with_options_keeps_fail_closed_errors_for_each_policy() {
+        let locked = encrypted_pdf("torque", "owner-pw");
+        let healthy_content = stream_object(b"", &content_stream("Page zero succeeds"));
+        let malformed = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /MediaBox [0 0 612 792] /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &healthy_content,
+            b"<< /Type /Page /Parent 2 0 R >>",
+        ]);
+        for policy in [InvisibleTextPolicy::UseExisting, InvisibleTextPolicy::Reocr] {
+            let options = ClassifyOptions::new(policy);
+            assert!(matches!(
+                classify_with_options(locked.clone(), None, options),
+                Err(PdfError::EncryptedPdf)
+            ));
+            let err = classify_with_options(malformed.clone(), None, options)
+                .err()
+                .expect("malformed page 1 must fail closed under either policy");
+            assert!(
+                err.to_string().contains("page 1"),
+                "{policy:?}: malformed page error must retain its page context: {err}"
+            );
+        }
+    }
+
+    /// The new evidence and options are additive: `classify` keeps its exact
+    /// signature and `PageClassification` keeps its nine original fields with
+    /// their types, still `Copy`.
+    #[test]
+    fn classify_signature_and_page_classification_shape_stay_compatible() {
+        const _CLASSIFY: fn(Vec<u8>, Option<&str>) -> Result<Classification, PdfError> = classify;
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<PageClassification>();
+
+        let classification = classify(
+            pages_pdf(&[SamplePage::Text("born digital text page")]),
+            None,
+        )
+        .unwrap();
+        let PageClassification {
+            page_index,
+            kind,
+            reason,
+            text_char_count,
+            text_area_ratio,
+            image_area_ratio,
+            invisible_text_ratio,
+            garbled_ratio,
+            vector_path_count,
+            fragmented_word_ratio,
+            consecutive_repeat_ratio,
+            mean_word_length,
+            run_together_ratio,
+            columns,
+        } = classification.pages[0];
+        let _: usize = page_index;
+        let _: PageKind = kind;
+        let _: ClassifyReason = reason;
+        let _: usize = text_char_count;
+        let _: f32 = text_area_ratio;
+        let _: f32 = image_area_ratio;
+        let _: f32 = invisible_text_ratio;
+        let _: f32 = garbled_ratio;
+        let _: usize = vector_path_count;
+        let _: Option<f32> = fragmented_word_ratio;
+        let _: Option<f32> = consecutive_repeat_ratio;
+        let _: Option<f32> = mean_word_length;
+        let _: Option<f32> = run_together_ratio;
+        let _: Option<ColumnLayout> = columns;
+        // And the pinned shape is the shape of a live value, not just a type.
+        assert_eq!(page_index, 0);
+    }
+
+    /// N pages sharing one font and one image resource; every page keeps the
+    /// font and image in scope so a page can use either.
+    fn text_and_image_pdf(contents: &[&[u8]], image: &[u8]) -> Vec<u8> {
+        let mut objs: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            Vec::new(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            image.to_vec(),
+        ];
+        let mut kids = Vec::with_capacity(contents.len());
+        for content in contents {
+            let page_id = objs.len() + 1;
+            let stream_id = page_id + 1;
+            kids.push(format!("{page_id} 0 R"));
+            objs.push(
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> /XObject << /Im0 4 0 R >> >> /MediaBox [0 0 612 792] /Contents {stream_id} 0 R >>"
+                )
+                .into_bytes(),
+            );
+            objs.push(content.to_vec());
+        }
+        objs[1] = format!(
+            "<< /Type /Pages /Kids [{}] /Count {} >>",
+            kids.join(" "),
+            contents.len()
+        )
+        .into_bytes();
+        let refs: Vec<&[u8]> = objs.iter().map(Vec::as_slice).collect();
+        objects_pdf(&refs)
+    }
+
+    /// One Helvetica body line plus `bullets` glyphs of `U+F0B7` drawn from a
+    /// Type0 `/Identity-H` font whose `/ToUnicode` CMap maps them: the only
+    /// way a private-use bullet reaches the extractor from a non-embedded
+    /// font.
+    fn pua_bullet_pdf(body: &str, bullets: usize) -> Vec<u8> {
+        let tounicode = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName /Test-Pua def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n1 beginbfchar\n<0001> <F0B7>\nendbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend";
+        let glyphs = "<0001>".repeat(bullets);
+        let content =
+            format!("BT /F1 12 Tf 50 700 Td ({body}) Tj ET\nBT /F2 12 Tf 50 680 Td {glyphs} Tj ET");
+        objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /MediaBox [0 0 612 792] /Contents 8 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            b"<< /Type /Font /Subtype /Type0 /BaseFont /TestPua /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>",
+            b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /TestPua /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 1000 >>",
+            &stream_object(b"", tounicode.as_bytes()),
+            &stream_object(b"", content.as_bytes()),
+        ])
+    }
+
+    // --- column layout & analyzed page layout -----------------------------
+
+    /// The body line the column fixtures are set in: 26 alphabetic scalars
+    /// across three words, past every per-row floor the detector applies.
+    const COLUMN_BODY: &str = "quarterly engineering report";
+
+    /// The second run of the fixture's title band.
+    const COLUMN_BANNER_TAIL: &str =
+        "engineering program across both printed columns and the appendix";
+
+    /// A two-column page body under a full-width title band: six rows of 12 pt
+    /// pitch in each column. The title is two runs ~6 pt apart, so the row
+    /// merge is what makes one crossing band of them.
+    fn two_column_content() -> String {
+        let mut content = format!(
+            "BT /F1 10 Tf 50 720 Td (annual review of the quarterly) Tj ET\n\
+             BT /F1 10 Tf 187 720 Td ({COLUMN_BANNER_TAIL}) Tj ET\n"
+        );
+        for row in 0..6 {
+            let y = 700 - 12 * row;
+            content.push_str(&format!("BT /F1 10 Tf 50 {y} Td ({COLUMN_BODY}) Tj ET\n"));
+            content.push_str(&format!("BT /F1 10 Tf 320 {y} Td ({COLUMN_BODY}) Tj ET\n"));
+        }
+        content
+    }
+
+    /// The two-column fixture as bytes.
+    fn two_column_pdf() -> Vec<u8> {
+        layout_pdf(&two_column_content(), "")
+    }
+
+    /// A single-column fixture: eight body lines at the left margin.
+    fn single_column_content() -> String {
+        let mut content = String::new();
+        for row in 0..8 {
+            let y = 700 - 12 * row;
+            content.push_str(&format!("BT /F1 10 Tf 72 {y} Td ({COLUMN_BODY}) Tj ET\n"));
+        }
+        content
+    }
+
+    /// The single-column fixture as bytes.
+    fn single_column_pdf() -> Vec<u8> {
+        layout_pdf(&single_column_content(), "")
+    }
+
+    #[test]
+    fn a_two_column_page_agrees_across_classification_and_the_analyzed_layout() {
+        let bytes = two_column_pdf();
+        let analyzed = page_layout_with_analysis(bytes.clone(), None, None, "pdf")
+            .expect("the fixture analyzes")
+            .remove(0);
+
+        let columns = analyzed.columns.expect("the fixture is a two-column page");
+        assert_eq!(columns.column_count, 2);
+        let (gutter_x0, gutter_x1) = columns.gutter.expect("a two-column page has a gutter");
+        assert!(
+            near(gutter_x0, 172.83, 0.05) && near(gutter_x1, 320.0, 0.05),
+            "gutter {gutter_x0}..{gutter_x1}"
+        );
+        assert_eq!(columns.left_line_count, 6);
+        assert_eq!(columns.right_line_count, 6);
+        assert_eq!(columns.vertical_overlap_ratio, Some(1.0));
+        assert!(
+            columns
+                .crossing_ratio
+                .is_some_and(|ratio| ratio > 0.0 && ratio <= 0.25),
+            "{:?}",
+            columns.crossing_ratio
+        );
+
+        // The layout entry is `page_layout`'s verbatim: the analysis rides
+        // beside it, never inside it.
+        let plain = page_layout(bytes.clone(), None, None, "pdf").expect("the fixture lays out");
+        assert_eq!(
+            analyzed.layout, plain[0],
+            "the analyzed entry's layout must be page_layout's, byte for byte"
+        );
+
+        // The classification reaches the same verdict through the same rule.
+        let classification = classify(bytes, None).expect("the fixture classifies");
+        assert_eq!(
+            classification.pages[0].columns, analyzed.columns,
+            "one normalization and one detector must give one answer"
+        );
+    }
+
+    #[test]
+    fn column_analysis_uses_the_same_translated_frame_as_layout() {
+        let mut content = String::from(
+            "BT /F1 10 Tf 100 720 Td (annual review of the quarterly) Tj ET\n\
+             BT /F1 10 Tf 190 720 Td (engineering program across both printed columns and the appendix) Tj ET\n",
+        );
+        for row in 0..6 {
+            let y = 700 - 12 * row;
+            content.push_str(&format!("BT /F1 10 Tf 100 {y} Td ({COLUMN_BODY}) Tj ET\n"));
+            content.push_str(&format!("BT /F1 10 Tf 320 {y} Td ({COLUMN_BODY}) Tj ET\n"));
+        }
+        let stream = stream_object(b"", content.as_bytes());
+        let bytes = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> \
+               /MediaBox [100 100 712 892] /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &stream,
+        ]);
+
+        let analyzed = page_layout_with_analysis(bytes.clone(), None, None, "pdf")
+            .expect("the nonzero-origin fixture lays out")
+            .remove(0);
+        let columns = analyzed
+            .columns
+            .expect("translation must not discard a valid two-column page");
+        assert_eq!(columns.column_count, 2);
+        assert_eq!(columns.left_line_count, 6);
+        assert_eq!(columns.right_line_count, 6);
+        let (gutter_x0, gutter_x1) = columns.gutter.expect("a two-column gutter");
+        assert!(near(gutter_x0, 122.83, 0.05) && near(gutter_x1, 220.0, 0.05));
+        assert!(analyzed.layout.spans.iter().all(|span| span.bbox.0 >= 0.0));
+        assert_eq!(
+            classify(bytes, None).expect("the fixture classifies").pages[0].columns,
+            analyzed.columns,
+            "classification and layout must share the translated frame"
+        );
+    }
+
+    #[test]
+    fn a_two_column_page_reads_the_banner_then_each_column_top_to_bottom() {
+        let analyzed = page_layout_with_analysis(two_column_pdf(), None, None, "pdf")
+            .expect("the fixture analyzes")
+            .remove(0);
+        let order = analyzed
+            .visual_order
+            .clone()
+            .expect("a verified layout has an order");
+        assert_eq!(order.len(), analyzed.layout.spans.len());
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(
+            sorted,
+            (0..analyzed.layout.spans.len()).collect::<Vec<_>>(),
+            "visual_order is a full permutation of the page's spans"
+        );
+
+        let span = |index: usize| &analyzed.layout.spans[index];
+        // The title band first, its runs left to right.
+        assert_eq!(
+            order[..2]
+                .iter()
+                .map(|&i| span(i).text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["annual review of the quarterly", COLUMN_BANNER_TAIL]
+        );
+        // Then column one, then column two, each top to bottom.
+        assert!(
+            order[2..8].iter().all(|&i| span(i).bbox.0 == 50.0),
+            "column one reads before column two"
+        );
+        assert!(order[8..].iter().all(|&i| span(i).bbox.0 == 320.0));
+        for column in [&order[2..8], &order[8..]] {
+            let baselines: Vec<f32> = column.iter().map(|&i| span(i).bbox.1).collect();
+            assert!(
+                baselines.windows(2).all(|pair| pair[0] > pair[1]),
+                "each column reads top to bottom: {baselines:?}"
+            );
+        }
+        // The engine's own span order is untouched: the second title run sits
+        // at index 7 there, nowhere near its partner.
+        assert_eq!(analyzed.layout.spans[1].text, COLUMN_BODY);
+        assert_eq!(analyzed.layout.spans[7].text, COLUMN_BANNER_TAIL);
+    }
+
+    #[test]
+    fn a_single_column_page_reports_one_flow_in_reading_order() {
+        let analyzed = page_layout_with_analysis(single_column_pdf(), None, None, "pdf")
+            .expect("the fixture analyzes")
+            .remove(0);
+        let columns = analyzed.columns.expect("a verified single column");
+        assert_eq!(columns.column_count, 1);
+        assert_eq!(columns.gutter, None);
+        assert_eq!(columns.left_line_count, 8);
+        assert_eq!(columns.right_line_count, 0);
+        assert_eq!(analyzed.visual_order, Some((0..8).collect::<Vec<usize>>()));
+    }
+
+    #[test]
+    fn a_page_the_detector_cannot_reason_about_reports_no_analysis() {
+        // A rotated page: its spans live in a frame the detector declines.
+        let rotated = page_layout_with_analysis(
+            layout_pdf(&two_column_content(), "/Rotate 90"),
+            None,
+            None,
+            "pdf",
+        )
+        .expect("the fixture lays out");
+        assert_eq!(rotated[0].columns, None);
+        assert_eq!(rotated[0].visual_order, None);
+
+        // A blank page carries no column evidence either, and is not an error.
+        let blank =
+            page_layout_with_analysis(layout_pdf("", ""), None, None, "pdf").expect("blank page");
+        assert_eq!(blank[0].columns, None);
+        assert_eq!(blank[0].visual_order, None);
+        assert!(blank[0].layout.spans.is_empty());
+    }
+
+    /// The analysis is additive: `page_layout` keeps its exact signature,
+    /// `PageLayoutData` keeps its exact field set and types, and the new
+    /// analysis surface pairs its fields the way the contract states.
+    #[test]
+    fn page_layout_signatures_and_entry_shapes_stay_compatible() {
+        type LayoutFn<T> =
+            fn(Vec<u8>, Option<&[usize]>, Option<&str>, &'static str) -> Result<Vec<T>, PagesError>;
+        let _: LayoutFn<PageLayoutData> = page_layout;
+        let _: LayoutFn<AnalyzedPageLayout> = page_layout_with_analysis;
+
+        let analyzed = page_layout_with_analysis(two_column_pdf(), None, None, "pdf")
+            .expect("the fixture analyzes")
+            .remove(0);
+        // Exhaustive patterns: a field added, removed, or retyped is a compile
+        // error here, which is the SemVer claim.
+        let AnalyzedPageLayout {
+            layout,
+            columns,
+            visual_order,
+        } = analyzed;
+        let PageLayoutData {
+            page_index,
+            format,
+            geometry,
+            spans,
+            lines,
+            images,
+        } = layout;
+        let _: usize = page_index;
+        let _: String = format;
+        let _: Option<PageBox> = geometry;
+        let _: Vec<LayoutSpan> = spans;
+        let _: Vec<LayoutLine> = lines;
+        let _: Vec<LayoutImage> = images;
+        let _: Option<ColumnLayout> = columns;
+        let _: Option<Vec<usize>> = visual_order;
+        assert_eq!(page_index, 0);
+    }
+
+    // --- text layout: raw vs visual reading order -------------------------
+
+    /// The visual layout option, spelled once.
+    fn visual() -> PdfTextOptions {
+        PdfTextOptions::new(PdfTextLayout::Visual)
+    }
+
+    /// The text one page renders in a layout.
+    fn page_text_in(bytes: Vec<u8>, layout: PdfTextLayout) -> String {
+        page_text_with_options(bytes, None, None, PdfTextOptions::new(layout))
+            .expect("the fixture reads")
+            .remove(0)
+    }
+
+    /// The body rows of a fixture's verified single-column layout.
+    ///
+    /// A rendering assertion that expected the engine's own row order anyway
+    /// would also pass through the raw fallback, so the fixture's layout is
+    /// asserted first: the visual path really produced the text.
+    fn detected_single_column_rows(bytes: &[u8]) -> usize {
+        let analyzed = page_layout_with_analysis(bytes.to_vec(), None, None, "pdf")
+            .expect("the fixture lays out")
+            .remove(0);
+        let columns = analyzed.columns.expect("the fixture has a verified layout");
+        assert_eq!(columns.column_count, 1, "the fixture is one text flow");
+        columns.left_line_count
+    }
+
+    /// A one-font, N-page document from raw content streams: the base the
+    /// text-layout parity tests need.
+    fn layout_pages_pdf(page_contents: &[String]) -> Vec<u8> {
+        let mut objs: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            Vec::new(), // slot 2: filled once page object IDs are known
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        ];
+        let mut kids: Vec<String> = Vec::with_capacity(page_contents.len());
+        for content in page_contents {
+            let page_id = objs.len() + 1;
+            let stream_id = page_id + 1;
+            kids.push(format!("{page_id} 0 R"));
+            objs.push(
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> \
+                     /MediaBox [0 0 612 792] /Contents {stream_id} 0 R >>"
+                )
+                .into_bytes(),
+            );
+            objs.push(stream_object(b"", content.as_bytes()));
+        }
+        objs[1] = format!(
+            "<< /Type /Pages /Kids [{}] /Count {} >>",
+            kids.join(" "),
+            page_contents.len()
+        )
+        .into_bytes();
+        let refs: Vec<&[u8]> = objs.iter().map(Vec::as_slice).collect();
+        objects_pdf(&refs)
+    }
+
+    #[test]
+    fn raw_layout_is_the_legacy_text_byte_for_byte() {
+        let bytes = two_column_pdf();
+        let legacy = extract(bytes.clone(), None).unwrap();
+        let raw = PdfTextOptions::new(PdfTextLayout::Raw);
+
+        let with_options = extract_with_options(bytes.clone(), None, raw).unwrap();
+        assert_eq!(with_options.pages, legacy.pages);
+        assert_eq!(with_options.markdown, legacy.markdown);
+        assert_eq!(
+            page_text_with_options(bytes.clone(), None, None, raw).unwrap(),
+            page_text(bytes.clone(), None, None).unwrap()
+        );
+        // The default options are `Raw`, so an options-taking call that passes
+        // nothing has the legacy answer too.
+        assert_eq!(PdfTextOptions::default().layout, PdfTextLayout::Raw);
+        assert_eq!(
+            extract_with_options(bytes, None, PdfTextOptions::default())
+                .unwrap()
+                .pages,
+            legacy.pages
+        );
+    }
+
+    #[test]
+    fn visual_layout_reads_a_two_column_page_in_column_order() {
+        // The two columns' lines differ, so the rendered order - not just the
+        // block separation - is what the assertion proves.
+        let suffixes = ["one", "two", "three", "four", "five", "six"];
+        let mut content = format!(
+            "BT /F1 10 Tf 50 720 Td (annual review of the quarterly) Tj ET\n\
+             BT /F1 10 Tf 187 720 Td ({COLUMN_BANNER_TAIL}) Tj ET\n"
+        );
+        for (row, suffix) in suffixes.iter().enumerate() {
+            let y = 700 - 12 * row;
+            content.push_str(&format!(
+                "BT /F1 10 Tf 50 {y} Td (left column body line number {suffix}) Tj ET\n"
+            ));
+            content.push_str(&format!(
+                "BT /F1 10 Tf 250 {y} Td (right column text line number {suffix}) Tj ET\n"
+            ));
+        }
+        let bytes = layout_pdf(&content, "");
+
+        // The fixture really is a tight-gutter page: the columns are close
+        // enough that the legacy assembly cannot tell them apart.
+        let analyzed = page_layout_with_analysis(bytes.clone(), None, None, "pdf")
+            .expect("the fixture analyzes")
+            .remove(0);
+        let columns = analyzed.columns.expect("the fixture is a two-column page");
+        let (gutter_x0, gutter_x1) = columns.gutter.expect("a two-column page has a gutter");
+        assert!(
+            gutter_x1 - gutter_x0 < 50.0,
+            "expected a tight gutter, got {gutter_x0}..{gutter_x1}"
+        );
+
+        let banner = format!("annual review of the quarterly {COLUMN_BANNER_TAIL}");
+        let left: Vec<String> = suffixes
+            .iter()
+            .map(|suffix| format!("left column body line number {suffix}"))
+            .collect();
+        let right: Vec<String> = suffixes
+            .iter()
+            .map(|suffix| format!("right column text line number {suffix}"))
+            .collect();
+        assert_eq!(
+            page_text_in(bytes.clone(), PdfTextLayout::Visual),
+            format!("{banner}\n\n{}\n\n{}", left.join("\n"), right.join("\n")),
+            "the banner, then column one top to bottom, then column two"
+        );
+        assert_ne!(
+            page_text_in(bytes.clone(), PdfTextLayout::Raw),
+            page_text_in(bytes, PdfTextLayout::Visual),
+            "the legacy assembly must not already read this page column by column"
+        );
+    }
+
+    #[test]
+    fn visual_layout_separates_runs_across_a_font_change() {
+        // Helvetica's 10 pt `Hel` is 15 pt wide. The Times run starts 1.2 pt
+        // later: inside the same-style 1.5 pt kern window, but outside the
+        // 0.5 pt window a font transition permits.
+        let mut content = String::from(
+            "BT /F1 10 Tf 50 700 Td (Hel) Tj ET\n\
+             BT /F2 10 Tf 66.2 700 Td (lo) Tj ET\n",
+        );
+        for row in 1..8 {
+            content.push_str(&format!(
+                "BT /F1 10 Tf 50 {} Td ({COLUMN_BODY}) Tj ET\n",
+                700 - 12 * row
+            ));
+        }
+        let stream = stream_object(b"", content.as_bytes());
+        let bytes = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R /F2 6 0 R >> >> \
+               /MediaBox [0 0 612 792] /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &stream,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>",
+        ]);
+        assert_eq!(detected_single_column_rows(&bytes), 8);
+        let layout = page_layout(bytes.clone(), None, None, "pdf").unwrap();
+        let spans = &layout[0].spans;
+        assert_eq!(spans[0].font_name, "Helvetica");
+        assert_eq!(spans[1].font_name, "Times-Roman");
+        assert!(near(
+            spans[1].bbox.0 - (spans[0].bbox.0 + spans[0].bbox.2),
+            1.2,
+            0.01
+        ));
+
+        let expected = format!("Hel lo\n{}", [COLUMN_BODY; 7].join("\n"));
+        assert_eq!(page_text_in(bytes, PdfTextLayout::Visual), expected);
+    }
+
+    #[test]
+    fn visual_layout_keeps_a_right_aligned_rail_on_its_entry_line() {
+        let mut content = String::new();
+        for row in 0..6 {
+            let y = 700 - 12 * row;
+            content.push_str(&format!("BT /F1 10 Tf 50 {y} Td ({COLUMN_BODY}) Tj ET\n"));
+            content.push_str(&format!("BT /F1 10 Tf 560 {y} Td (12) Tj ET\n"));
+        }
+        let bytes = layout_pdf(&content, "");
+        assert_eq!(
+            detected_single_column_rows(&bytes),
+            6,
+            "the rail page is a verified single column of six prose rows"
+        );
+        let expected = vec![format!("{COLUMN_BODY} 12"); 6].join("\n");
+        assert_eq!(page_text_in(bytes, PdfTextLayout::Visual), expected);
+    }
+
+    #[test]
+    fn visual_layout_separates_a_paragraph_gap_from_uniform_leading() {
+        let mut content = String::new();
+        for baseline in [700, 688, 676, 664, 652, 640, 600, 588, 576] {
+            content.push_str(&format!(
+                "BT /F1 10 Tf 72 {baseline} Td ({COLUMN_BODY}) Tj ET\n"
+            ));
+        }
+        let bytes = layout_pdf(&content, "");
+        assert_eq!(
+            detected_single_column_rows(&bytes),
+            9,
+            "the fixture is a verified single column of nine rows"
+        );
+        let expected = format!(
+            "{}\n\n{}",
+            [COLUMN_BODY; 6].join("\n"),
+            [COLUMN_BODY; 3].join("\n")
+        );
+        assert_eq!(page_text_in(bytes, PdfTextLayout::Visual), expected);
+    }
+
+    #[test]
+    fn visual_layout_falls_back_to_raw_on_a_page_without_a_layout() {
+        // A rotated page: the detector declines the frame, so the visual answer
+        // is the engine's own text, byte for byte.
+        let rotated = layout_pdf(&two_column_content(), "/Rotate 90");
+        let raw = page_text(rotated.clone(), None, None).unwrap();
+        assert_eq!(
+            page_text_with_options(rotated.clone(), None, None, visual()).unwrap(),
+            raw
+        );
+        let raw_extract = extract(rotated.clone(), None).unwrap();
+        let visual_extract = extract_with_options(rotated, None, visual()).unwrap();
+        assert_eq!(visual_extract.pages, raw_extract.pages);
+
+        // And a page below the evidence floor (two body lines) reads raw too.
+        let sparse = layout_pdf(
+            "BT /F1 10 Tf 72 700 Td (one short line) Tj ET\n\
+             BT /F1 10 Tf 72 688 Td (another short line) Tj ET",
+            "",
+        );
+        assert_eq!(
+            page_text_in(sparse.clone(), PdfTextLayout::Visual),
+            page_text_in(sparse, PdfTextLayout::Raw)
+        );
+    }
+
+    #[test]
+    fn visual_layout_renders_no_link_uri_from_annotated_pages() {
+        let mut content = String::new();
+        for row in 0..8 {
+            content.push_str(&format!(
+                "BT /F1 10 Tf 72 {} Td ({COLUMN_BODY}) Tj ET\n",
+                700 - 12 * row
+            ));
+        }
+        let bytes = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> \
+               /MediaBox [0 0 612 792] /Contents 5 0 R /Annots [6 0 R] >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &stream_object(b"", content.as_bytes()),
+            b"<< /Type /Annot /Subtype /Link /Rect [72 696 300 710] \
+               /A << /S /URI /URI (https://example.com/handbook) >> >>",
+        ]);
+        // The annotation is real: the link surface still reports it, so the
+        // text assertion below is not passing on an unread fixture.
+        assert_eq!(
+            link_uris(bytes.clone(), None).unwrap(),
+            vec![vec!["https://example.com/handbook".to_string()]]
+        );
+        // And the page really rendered through the visual path rather than the
+        // raw fallback, which would also carry no annotation text.
+        assert_eq!(detected_single_column_rows(&bytes), 8);
+        let text = page_text_in(bytes, PdfTextLayout::Visual);
+        assert!(
+            !text.contains("https") && !text.contains("example.com"),
+            "visual text must never carry a /Link URI: {text}"
+        );
+    }
+
+    #[test]
+    fn text_layout_surfaces_agree_across_whole_document_and_selections() {
+        let bytes = layout_pages_pdf(&[two_column_content(), single_column_content()]);
+        for layout in [PdfTextLayout::Raw, PdfTextLayout::Visual] {
+            let options = PdfTextOptions::new(layout);
+            let extracted = extract_with_options(bytes.clone(), None, options).unwrap();
+            assert_eq!(
+                extracted.pages.len(),
+                2,
+                "{layout:?}: one text entry per page"
+            );
+            assert_eq!(
+                page_text_with_options(bytes.clone(), None, None, options).unwrap(),
+                extracted.pages,
+                "{layout:?}: whole document"
+            );
+            assert_eq!(
+                page_text_with_options(bytes.clone(), Some(&[1]), None, options).unwrap(),
+                vec![extracted.pages[1].clone()],
+                "{layout:?}: a selection reads the same page text"
+            );
+            assert_eq!(
+                page_text_with_options(bytes.clone(), Some(&[1, 0]), None, options).unwrap(),
+                extracted.pages,
+                "{layout:?}: a selection normalizes into document order"
+            );
+        }
+
+        // Markdown is the same bytes whichever mode the text takes.
+        let raw =
+            extract_with_options(bytes.clone(), None, PdfTextOptions::new(PdfTextLayout::Raw))
+                .unwrap();
+        let visual_markdown = extract_with_options(bytes, None, visual()).unwrap();
+        assert_eq!(raw.markdown, visual_markdown.markdown);
+        assert_ne!(
+            raw.pages, visual_markdown.pages,
+            "the fixture must actually read differently in the two modes"
+        );
+    }
+
+    /// The text surfaces are additive: `page_text` and `extract` keep their exact
+    /// signatures, and the options exist beside them with `Raw` defaults.
+    #[test]
+    fn text_surface_signatures_and_options_shape_stay_compatible() {
+        type PageTextFn =
+            fn(Vec<u8>, Option<&[usize]>, Option<&str>) -> Result<Vec<String>, PagesError>;
+        type PageTextOptionsFn = fn(
+            Vec<u8>,
+            Option<&[usize]>,
+            Option<&str>,
+            PdfTextOptions,
+        ) -> Result<Vec<String>, PagesError>;
+        type ExtractFn = fn(Vec<u8>, Option<&str>) -> Result<PdfExtract, PdfError>;
+        type ExtractOptionsFn =
+            fn(Vec<u8>, Option<&str>, PdfTextOptions) -> Result<PdfExtract, PdfError>;
+        let _: PageTextFn = page_text;
+        let _: PageTextOptionsFn = page_text_with_options;
+        let _: ExtractFn = extract;
+        let _: ExtractOptionsFn = extract_with_options;
+
+        fn assert_copy<T: Copy + Default>(value: T) -> T {
+            value
+        }
+        let options = assert_copy(PdfTextOptions::new(PdfTextLayout::Visual));
+        let PdfTextOptions { layout } = options;
+        assert_eq!(layout, PdfTextLayout::Visual);
+        assert_eq!(PdfTextOptions::default().layout, PdfTextLayout::Raw);
+
+        let PdfExtract { pages, markdown } = extract(two_page_pdf("Alpha", "Beta"), None).unwrap();
+        let _: Vec<String> = pages;
+        let _: String = markdown;
     }
 }

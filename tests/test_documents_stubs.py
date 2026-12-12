@@ -62,6 +62,7 @@ except ModuleNotFoundError as exc:  # pragma: no cover - the source-checkout alt
 else:
     from tors_documents import (
         Cell,
+        ColumnLayout,
         DocumentStructure,
         DocxStructure,
         HtmlStructure,
@@ -79,6 +80,7 @@ else:
         XlsxStructure,
         document_structure,
         page_geometry,
+        page_layout,
         pdf_classify,
     )
     from tors_documents import aio as payload_aio
@@ -436,14 +438,31 @@ def test_the_payload_classes_report_the_family_module() -> None:
 
 
 def test_page_layout_classes_carry_exactly_the_d6_field_lists() -> None:
-    """D6's field bar over the five layout classes, stub side: each class
+    """D6's field bar over the six layout classes, stub side: each class
     declares EXACTLY the §5/D6 field list as read-only properties (no
     setters, no writable attributes) in BOTH package stubs, and the live
     classes agree. (The runtime getter pin's stub half — the field bar is
     the frozen-shape contract: a drift here is a breaking shape change to
     a content-hashed downstream.)"""
     field_lists = {
-        "PageLayout": ["page_index", "format", "geometry", "spans", "lines", "images"],
+        "PageLayout": [
+            "page_index",
+            "format",
+            "geometry",
+            "spans",
+            "lines",
+            "images",
+            "columns",
+            "visual_order",
+        ],
+        "ColumnLayout": [
+            "column_count",
+            "gutter",
+            "left_line_count",
+            "right_line_count",
+            "vertical_overlap_ratio",
+            "crossing_ratio",
+        ],
         "TextSpan": [
             "text",
             "bbox",
@@ -464,6 +483,7 @@ def test_page_layout_classes_carry_exactly_the_d6_field_lists() -> None:
     }
     live_classes = {
         "PageLayout": PageLayout,
+        "ColumnLayout": ColumnLayout,
         "TextSpan": TextSpan,
         "TextLine": TextLine,
         "Word": Word,
@@ -500,6 +520,16 @@ def test_page_layout_classes_carry_exactly_the_d6_field_lists() -> None:
     for name, fields in field_lists.items():
         live = {n for n in vars(live_classes[name]) if not n.startswith("_")}
         assert live == set(fields), f"{name}: the live getter set drifted: {live}"
+    # ColumnLayout has no constructor, so its read-only half needs a page that
+    # really carries column evidence (the two-column fixture)
+    from documents import generate_pdf_layout_columns
+
+    columns = page_layout(data=generate_pdf_layout_columns())[0].columns
+    assert isinstance(columns, ColumnLayout)
+    for field in field_lists["ColumnLayout"]:
+        getattr(columns, field)
+        with pytest.raises(AttributeError):
+            setattr(columns, field, None)
 
 
 def test_page_geometry_getters_are_exactly_the_four_read_only_fields() -> None:
@@ -824,6 +854,11 @@ def test_pdf_classification_and_page_classification_carry_read_only_fields() -> 
             "invisible_text_ratio",
             "garbled_ratio",
             "vector_path_count",
+            "fragmented_word_ratio",
+            "consecutive_repeat_ratio",
+            "mean_word_length",
+            "run_together_ratio",
+            "columns",
         ],
     }
     for stub in (_PAYLOAD_STUB, _SHIM_STUB):

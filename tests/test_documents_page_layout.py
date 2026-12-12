@@ -47,6 +47,8 @@ from documents import (
     generate_pdf_layout_baseline,
     generate_pdf_layout_bold_mid_line,
     generate_pdf_layout_broken_flate,
+    generate_pdf_layout_bullets,
+    generate_pdf_layout_columns,
     generate_pdf_layout_corrupt_xobject,
     generate_pdf_layout_count_exceeds_kids,
     generate_pdf_layout_crop,
@@ -56,7 +58,9 @@ from documents import (
     generate_pdf_layout_dangling_mediabox,
     generate_pdf_layout_dangling_resources,
     generate_pdf_layout_drawn_image_xobject,
+    generate_pdf_layout_grid,
     generate_pdf_layout_image,
+    generate_pdf_layout_kerned,
     generate_pdf_layout_mediabox_dangling_element,
     generate_pdf_layout_missing_mediabox,
     generate_pdf_layout_non_stream_contents,
@@ -65,6 +69,7 @@ from documents import (
     generate_pdf_layout_partial_contents_array,
     generate_pdf_layout_rotated,
     generate_pdf_layout_rotated_run,
+    generate_pdf_layout_skewed_run,
     generate_pdf_layout_two_images,
     generate_pdf_layout_wmode1,
     generate_pdf_media_origin,
@@ -93,6 +98,7 @@ else:
         document_structure,
         page_geometry,
         page_layout,
+        page_text_chars,
         pdf_extract,
         pdf_page_count,
         sniff,
@@ -807,7 +813,65 @@ class TestPageLayout:
     the page's declared render space (bottom-left origin, y-up, /Rotate
     applied, unclipped), box-level goldens, join/union laws, handles-only
     image lane, pages='s byte-pinned refusals and reorder-with-page_index
-    law, auto==oxide as plain `==`, and the shared refusal spine."""
+    law, auto==oxide as plain `==`, and the shared refusal spine — plus the
+    text-layout evidence it reports beside the engine's order: the column
+    verdict, `visual_order` as a permutation of spans whose span order and
+    `TextChar.span_index` join are left untouched, and the pages the detector
+    declines."""
+
+    def test_the_visual_order_permutes_the_spans_without_touching_them(self) -> None:
+        """`visual_order` is a full permutation of `0..spans.len()` and `spans`
+        itself keeps the untouched engine order on every verified page: the char
+        boxes' `span_index` still indexes it and joins back to each span's text,
+        so the reading order is a second view, never a second span list."""
+        for data in (
+            generate_pdf_layout_columns(),
+            generate_pdf_layout_bullets(),
+            generate_pdf_layout_kerned(),
+        ):
+            (page,) = page_layout(data=data)
+            order = page.visual_order
+            assert order is not None
+            assert sorted(order) == list(range(len(page.spans)))
+            chars = page_text_chars(data=data)[0]
+            for span_index, span in enumerate(page.spans):
+                joined = "".join(c.char for c in chars.chars if c.span_index == span_index)
+                assert joined == span.text
+            for line in page.lines:
+                assert " ".join(word.text for word in line.words) == line.text
+
+        # The two-column page's engine order is not its reading order: the
+        # engine places the banner's second run between the left and right
+        # columns even though the content stream drew both banner runs first.
+        (page,) = page_layout(data=generate_pdf_layout_columns())
+        assert page.visual_order != list(range(len(page.spans)))
+        assert page_layout(data=generate_pdf_layout_columns())[0].visual_order == page.visual_order
+        assert page.spans[1].text == "left column body line number one"
+        assert [page.spans[index].text for index in page.visual_order][:2] == [
+            "annual review of the quarterly",
+            "engineering program across both columns and the appendix",
+        ]
+
+    @pytest.mark.parametrize(
+        "pdf",
+        [
+            pytest.param(generate_pdf_layout_rotated(90), id="rotated-page"),
+            pytest.param(generate_pdf_layout_grid(), id="dense-grid"),
+            pytest.param(generate_pdf_layout_skewed_run(), id="skewed-run"),
+            pytest.param(generate_pdf_layout_wmode1(), id="vertical-writing"),
+            pytest.param(generate_pdf_layout_baseline(), id="below-the-row-floor"),
+        ],
+    )
+    def test_pages_outside_the_detectors_evidence_report_no_text_layout(
+        self, pdf: bytes
+    ) -> None:
+        """Both column fields answer `None` on the pages the detector cannot
+        reason about: a rotated page, three columns (two gutter candidates), one
+        45-degree run on an upright page, vertical writing, and a page below the
+        row floor. Absence is stated, never fabricated as a single column."""
+        (page,) = page_layout(data=pdf)
+        assert page.columns is None
+        assert page.visual_order is None
 
     def test_the_rot0_identity_golden_no_y_flip(self) -> None:
         """The D2 resolution made permanent on the Python surface: the run
@@ -1467,8 +1531,9 @@ class TestPageLayout:
         from tors.documents import aio as shim_aio
 
         path = tmp_path / "layout_aio.pdf"
-        path.write_bytes(generate_pdf_layout_baseline())
+        path.write_bytes(generate_pdf_layout_columns())
         expected = page_layout(str(path))
+        assert expected[0].visual_order is not None, "the analysis must cross the aio hop"
         for aio_module in (payload_aio, shim_aio):
             assert asyncio.run(aio_module.page_layout(str(path))) == expected
             assert asyncio.run(aio_module.page_layout(str(path), backend="oxide")) == expected

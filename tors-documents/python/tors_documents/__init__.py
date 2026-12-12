@@ -30,9 +30,11 @@ from __future__ import annotations
 import os
 from collections.abc import Sequence
 from enum import StrEnum
+from typing import Literal
 
 from tors_documents._tors_documents import (
     Cell,
+    ColumnLayout,
     DocumentStructure,
     DocxBlock,
     DocxCell,
@@ -115,6 +117,7 @@ __all__ = [
     "HTML_BOILERPLATE_TAGS",
     "Backend",
     "Cell",
+    "ColumnLayout",
     "DocumentStructure",
     "DocxBlock",
     "DocxCell",
@@ -454,6 +457,7 @@ def pdf_classify(
     password: str | None = None,
     backend: Backend | str = Backend.AUTO,
     max_bytes: int | None = None,
+    treat_invisible_text_as_scanned: bool = False,
 ) -> PdfClassification:
     """The text-vs-image preflight (the full contract is the native
     function's docstring), as the typed view: no content conversion, no OCR,
@@ -470,9 +474,23 @@ def pdf_classify(
     ``to_markdown``/``to_text`` conversion pair); an explicit ``max_bytes=``
     binds before the read, ``None`` reads the pdf lane under the finite
     512 MiB backstop (a memory-safety floor, raised with an explicit
-    ``max_bytes=``)."""
+    ``max_bytes=``). ``treat_invisible_text_as_scanned=True`` reports an
+    upstream text-layer page whose image covers at least half the page
+    (``image_area_ratio >= 0.50``) and whose text is at least half invisible
+    ``3 Tr`` drawing (``invisible_text_ratio >= 0.50``) as ``PageKind.SCANNED``
+    with reason ``"text_layer_below_threshold"``, before ``page_kinds``,
+    ``pages_needing_ocr``, ``has_text``, and ``image_only`` are derived: the
+    OCR sidecar text OCR itself wrote over a scan is not a native text layer.
+    The measured per-page signals are never changed."""
     return PdfClassification(
-        _native_pdf_classify(_coerce_path(path), data, password, backend, max_bytes)
+        _native_pdf_classify(
+            _coerce_path(path),
+            data,
+            password,
+            backend,
+            max_bytes,
+            treat_invisible_text_as_scanned,
+        )
     )
 
 
@@ -482,6 +500,7 @@ def pdf_extract(
     password: str | None = None,
     backend: Backend | str = Backend.AUTO,
     max_bytes: int | None = None,
+    layout: Literal["raw", "visual"] = "raw",
 ) -> tuple[list[str], str]:
     """Read a PDF (``path`` or ``data=``) and return
     ``(per_page_plain_text, markdown)``: one GIL-free pass over one open
@@ -492,8 +511,15 @@ def pdf_extract(
     surface is the ``to_markdown``/``to_text`` conversion pair); an
     explicit ``max_bytes=`` binds before the read, ``None`` reads the pdf
     lane under the finite 512 MiB backstop (a memory-safety floor, raised
-    with an explicit ``max_bytes=``)."""
-    return _native_pdf_extract(_coerce_path(path), data, password, backend, max_bytes)
+    with an explicit ``max_bytes=``). ``layout=`` orders each page's plain
+    text and never touches ``markdown``: ``"raw"`` (the default) is
+    pdf_oxide's own assembly; ``"visual"`` reads the page's detected text
+    flows one at a time (column, crossing-band, and paragraph-gap
+    boundaries become block breaks), falling back to ``"raw"`` byte for
+    byte where the page's layout cannot be determined."""
+    return _native_pdf_extract(
+        _coerce_path(path), data, password, backend, max_bytes, layout
+    )
 
 
 def pdf_link_uris(
@@ -594,6 +620,7 @@ def pdf_page_text(
     backend: Backend | str = Backend.AUTO,
     pages: int | list[int] | tuple[int, int] | None = None,
     max_bytes: int | None = None,
+    layout: Literal["raw", "visual"] = "raw",
 ) -> list[str]:
     """One plain-text string per selected page, from ONE open and one
     parse (the full contract is the native function's docstring): the
@@ -605,16 +632,23 @@ def pdf_page_text(
     document order: the result is parallel to that normalized selection, so
     a skipped scan is omitted; carry the normalized physical indices when
     mapping a subset back to the full document). For the same selection
-    the list is byte-identical to ``pdf_extract(...)[0]`` or its entries at
-    the normalized indices: both are the same per-page text pass.
+    and the same ``layout=``, the list is byte-identical to
+    ``pdf_extract(..., layout=...)``'s ``[0]`` or its entries at the
+    normalized indices: both are the same per-page text pass.
     ``password=`` for an encrypted PDF. ``backend=`` is
     ``"auto"``/``"oxide"`` (the pdf_oxide lane, byte-identical;
     ``"anydoc"`` is refused: its PDF surface is the whole-document
     ``to_markdown``/``to_text`` conversion pair); an explicit ``max_bytes=``
     binds before the read, ``None`` reads the pdf lane under the finite
     512 MiB backstop (a memory-safety floor, raised with an explicit
-    ``max_bytes=``)."""
-    return _native_pdf_page_text(_coerce_path(path), data, password, backend, pages, max_bytes)
+    ``max_bytes=``). ``layout=`` is ``pdf_extract``'s option: ``"raw"``
+    (the default) is pdf_oxide's own per-page assembly, ``"visual"`` reads
+    the page's detected text flows one at a time and falls back to
+    ``"raw"`` byte for byte where the page's layout cannot be
+    determined."""
+    return _native_pdf_page_text(
+        _coerce_path(path), data, password, backend, pages, max_bytes, layout
+    )
 
 
 def pdf_security(
@@ -691,23 +725,28 @@ def page_layout(
     """The layout probe (the full contract is the native function's
     docstring): per unit of the resolved format's geometry lane, the
     unit's geometry plus — PDF pages only — the page's text spans, text
-    lines (words nested), and image boxes, all in the page's declared
-    render space: **points, bottom-left origin of the page's render
-    space; y is the box's bottom edge; for text the bottom edge is the
-    glyph baseline and the box extends one font-size upward (em-box;
-    descenders may extend below). Boxes are unclipped; the page box is
-    the consumer's clip.** One transform owns the mapping (raw y-up
-    boxes, /Rotate applied; the engine's pre-mapped spans mapped back to
-    raw first), so no consumer re-implements it. A non-zero
-    ``rotation_degrees`` means the box is the engine's flattened
-    approximation and MUST NOT be used as a highlight box (transposed or
-    mis-anchored at every non-zero content rotation, on any page).
-    Image boxes are never visibility-filtered: an image wholly outside
-    the visible box is still returned with out-of-range coordinates —
-    the consumer clips to the page box. The classes are the native
-    :class:`PageLayout`, :class:`TextSpan`, :class:`TextLine`,
-    :class:`Word`, and :class:`ImageBox` (exposed directly, structural
-    ``==`` — the deliberate deviation from the PdfClassification wrapper
+    lines (words nested), image boxes, and (where the detector can verify
+    the page's structure) structural column evidence (``columns``) and
+    visual reading order (``visual_order``, a full permutation of
+    ``0..len(spans)``), all in the page's declared render space:
+    **points, bottom-left origin of the page's render space; y is the
+    box's bottom edge; for text the bottom edge is the glyph baseline
+    and the box extends one font-size upward (em-box; descenders may
+    extend below). Boxes are unclipped; the page box is the consumer's
+    clip.** Both ``columns`` and ``visual_order`` are ``None`` on
+    declined/indeterminate PDF pages and on every non-PDF row. One
+    transform owns the mapping (raw y-up boxes, /Rotate applied; the
+    engine's pre-mapped spans mapped back to raw first), so no consumer
+    re-implements it. A non-zero ``rotation_degrees`` means the box is
+    the engine's flattened approximation and MUST NOT be used as a
+    highlight box (transposed or mis-anchored at every non-zero content
+    rotation, on any page). Image boxes are never visibility-filtered:
+    an image wholly outside the visible box is still returned with
+    out-of-range coordinates — the consumer clips to the page box. The
+    classes are the native :class:`PageLayout`, :class:`ColumnLayout`,
+    :class:`TextSpan`, :class:`TextLine`, :class:`Word`, and
+    :class:`ImageBox` (exposed directly, structural ``==`` — the
+    deliberate deviation from the PdfClassification wrapper
     precedent). ``pages=`` is PDF-only (a page index cannot name a
     section): a non-None selection on any other format raises the
     conversion lane's own ``ValueError``; on a PDF it normalizes exactly
@@ -1047,12 +1086,21 @@ class PdfClassification:
 
     @property
     def has_text(self) -> bool:
-        """At least one page carries a text layer."""
+        """At least one page carries a usable text layer (under the default
+        policy, extraction will yield something; with
+        ``treat_invisible_text_as_scanned=True``, an invisible OCR sidecar
+        reclassified as ``PageKind.SCANNED`` yields ``False`` even though
+        ``pdf_extract`` still returns that sidecar text)."""
         return self._inner.has_text
 
     @property
     def image_only(self) -> bool:
-        """Every page is ``PageKind.SCANNED``: route the document to an OCR stage."""
+        """Every page is ``PageKind.SCANNED`` and there is at least one page
+        (under the default policy, nothing local can read this document and it
+        should be routed to an OCR stage; with
+        ``treat_invisible_text_as_scanned=True``, an all-sidecar document
+        reclassified as ``PageKind.SCANNED`` yields ``True`` even though
+        ``pdf_extract`` still returns that sidecar text)."""
         return self._inner.image_only
 
     @property

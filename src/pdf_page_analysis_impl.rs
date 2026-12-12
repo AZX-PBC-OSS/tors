@@ -1,0 +1,3676 @@
+//! Engine-decoupled per-page PDF analysis: word-shape text-quality evidence,
+//! the invisible-text OCR policy, the structural column layout, and the guarded
+//! visual reading order its plain text is rendered in.
+//!
+//! [`crate::pdf_impl`] owns every `pdf_oxide` type; this module sees only plain
+//! word strings, the raw ratios the engine's signal pass already computed, and
+//! render-space span geometry, so each rule is unit-testable without a PDF
+//! document and stays reusable from any extraction engine. The public types
+//! defined here are re-exported through [`crate::pdf_impl`], which is their one
+//! public path.
+
+use std::collections::BTreeMap;
+
+use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+
+/// Word-level ratios the engine's signal pass already computed for the page.
+///
+/// Carried through untouched: the engine counts these over its own word
+/// clustering, which is the same clustering [`TextQualityEvidence::analyze`]
+/// reads, so re-deriving them here would only fork the definition.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct UpstreamWordSignals {
+    /// Words of two scalars or fewer, over the page's word count.
+    pub fragmented_word_ratio: f32,
+    /// Adjacent equal word pairs, over the page's word count.
+    pub consecutive_repeat_ratio: f32,
+}
+
+/// Word-shape evidence for one page: how broken the extracted words look.
+///
+/// Each field is `None` below its own evidence floor. The three word-shape
+/// fields are also `None` for scripts whose word shape says nothing about
+/// extraction quality (CJK Han/Kana/Hangul, Thai, Lao, Khmer, Myanmar, Tibetan,
+/// and any script outside [`is_supported_script_alpha`]'s six); the repeated-word
+/// ratio remains script-agnostic.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct TextQualityEvidence {
+    /// The engine's fragmented-word ratio, reported only for pages whose
+    /// script has meaningful word boundaries.
+    pub fragmented_word_ratio: Option<f32>,
+    /// The engine's repeated-word ratio, reported for every script: repeated
+    /// tokens are evidence of a scrambled reading order whatever the script.
+    pub consecutive_repeat_ratio: Option<f32>,
+    /// Mean alphabetic-scalar length of the page's eligible words.
+    pub mean_word_length: Option<f32>,
+    /// Character-weighted share of the page's eligible alphabetic scalars
+    /// sitting in words of [`RUN_TOGETHER_MIN_ALPHA_CHARS`] scalars or more.
+    pub run_together_ratio: Option<f32>,
+}
+
+impl TextQualityEvidence {
+    /// Derive the evidence from one page's engine words.
+    ///
+    /// `word_texts` is the `text` of each word the engine clustered; a word
+    /// can still carry whitespace of its own, so it is re-split exactly as the
+    /// engine's own signal pass splits the page (join with one space, then
+    /// split on whitespace).
+    pub(crate) fn analyze(word_texts: &[&str], upstream: UpstreamWordSignals) -> Self {
+        let (engine_words, alpha_total, supported_alpha) = count_engine_alpha(word_texts);
+        let shape_applicable = alpha_total > 0
+            && supported_alpha as f32 / alpha_total as f32 >= SUPPORTED_SCRIPT_MIN_SHARE;
+        let enough_words = engine_words >= MIN_ENGINE_WORDS;
+        let (mean_word_length, run_together_ratio) = if shape_applicable {
+            eligible_word_shape(word_texts)
+        } else {
+            (None, None)
+        };
+        Self {
+            fragmented_word_ratio: (enough_words && shape_applicable)
+                .then_some(upstream.fragmented_word_ratio),
+            consecutive_repeat_ratio: enough_words.then_some(upstream.consecutive_repeat_ratio),
+            mean_word_length,
+            run_together_ratio,
+        }
+    }
+}
+
+/// How to treat an invisible (`3 Tr`) text layer painted over an image that
+/// covers at least half the page.
+///
+/// Such a layer is an OCR sidecar: the page is a scan with a searchable text
+/// painting on it, and the text is the *output* of an earlier OCR pass rather
+/// than a native text layer. Which of the two an operator wants is a product
+/// decision, so it is opt-in here and [`UseExisting`](Self::UseExisting) keeps
+/// the engine's own verdict.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvisibleTextPolicy {
+    /// Keep the engine's verdict unchanged; in particular, do not promote a
+    /// `TextLayer` page solely because its text is invisible.
+    UseExisting,
+    /// Treat an upstream `TextLayer` page whose text is at least half invisible
+    /// over an image covering at least half the page as the scan it is, so the
+    /// caller re-OCRs it instead of trusting the existing sidecar.
+    Reocr,
+}
+
+/// Per-page classification options that do not change the SemVer-preserving
+/// defaults of [`crate::pdf_impl::classify`].
+///
+/// `#[non_exhaustive]`: build it with [`ClassifyOptions::new`] so a later
+/// additive option cannot break callers.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClassifyOptions {
+    /// How to treat invisible text layers painted over scan-sized images.
+    pub invisible_text_policy: InvisibleTextPolicy,
+}
+
+impl ClassifyOptions {
+    /// Options with the given invisible-text policy and every other option at
+    /// its default.
+    pub fn new(invisible_text_policy: InvisibleTextPolicy) -> Self {
+        Self {
+            invisible_text_policy,
+        }
+    }
+}
+
+/// Whether the opt-in re-OCR policy reclassifies this page as a scan: a
+/// `TextLayer` page whose text is at least half invisible (`3 Tr`) beneath an
+/// image covering at least half the page is an OCR sidecar over a scan, not a
+/// native text layer.
+pub(crate) fn invisible_text_masks_scanned_page(
+    is_text_layer: bool,
+    image_area_ratio: f32,
+    invisible_text_ratio: f32,
+) -> bool {
+    is_text_layer
+        && image_area_ratio >= MIN_SCAN_IMAGE_AREA_RATIO
+        && invisible_text_ratio >= INVISIBLE_TEXT_SIDECAR_RATIO
+}
+
+// --- column layout -------------------------------------------------------
+
+/// One page's structural column evidence, in the page's declared render space:
+/// how many text flows the page presents, and the geometry that says so.
+///
+/// `None` rather than a guessed `column_count == 1` whenever the page cannot be
+/// reasoned about: a rotated page, a rotated non-artifact run, an inked
+/// vertically written run, non-finite or degenerate geometry, a page below the
+/// evidence floor, or a candidate gutter whose two-column evidence does not
+/// hold and which is not a confirmed single-column rail or marker column (see
+/// `analyze_page_spans`'s
+/// rule set).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColumnLayout {
+    /// The number of text flows: `1` or `2` in this version.
+    pub column_count: usize,
+    /// The gutter corridor `(x0, x1)` in render-space points: `Some` exactly
+    /// when `column_count == 2`.
+    pub gutter: Option<(f32, f32)>,
+    /// The body rows of a single-column page (including any full-width
+    /// heading or banner rows), or the left-column rows of a two-column page.
+    pub left_line_count: usize,
+    /// `0` on a single-column page, or the right-column rows of a two-column
+    /// page.
+    pub right_line_count: usize,
+    /// How far the two columns' vertical extents overlap, clamped to
+    /// `[0.0, 1.0]`: `Some` exactly when `column_count == 2`.
+    pub vertical_overlap_ratio: Option<f32>,
+    /// The share of the page's alphabetic scalars sitting on crossing (banner)
+    /// rows, `[0.0, 1.0]`: `Some` exactly when `column_count == 2`.
+    pub crossing_ratio: Option<f32>,
+}
+
+/// One page's structural reading order: the column verdict together with the
+/// permutation that renders the page's spans in it.
+///
+/// Built together so that "a layout without an order" cannot be represented.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PageAnalysis {
+    /// The verified column layout.
+    pub columns: ColumnLayout,
+    /// A full permutation of `0..span_count` in visual reading order.
+    pub visual_order: Vec<usize>,
+}
+
+/// One page's detection: the column verdict, and the visual lines its reading
+/// order is made of.
+///
+/// The lines are the single source of truth for the order — [`PageAnalysis`]'s
+/// permutation is their members flattened, and the visual text renderer joins
+/// the same lines with the same separator rule — so the order a caller indexes
+/// and the text a caller reads can never describe different pages.
+struct PageDetection {
+    /// The verified column layout.
+    columns: ColumnLayout,
+    /// The page's visual lines, top to bottom, with block boundaries marked;
+    /// the spans no line carries tail them in engine order.
+    lines: Vec<VisualLine>,
+}
+
+impl PageDetection {
+    /// The page's spans in visual reading order.
+    fn visual_order(&self) -> Vec<usize> {
+        self.lines
+            .iter()
+            .flat_map(|line| line.members.iter().copied())
+            .collect()
+    }
+}
+
+/// One line of a page's visual reading order: the spans a reader takes in as one
+/// line, left to right.
+struct VisualLine {
+    /// Member span indices, X-ordered.
+    members: Vec<usize>,
+    /// Whether a block break (`\n\n`) precedes this line; the rest are soft
+    /// wraps (`\n`) of the line above.
+    opens_block: bool,
+}
+
+/// One text span as the engine's render-space normalization hands it to the
+/// column detector and the visual text renderer.
+///
+/// No engine type crosses this seam: the caller normalizes its spans into the
+/// page's render space first (one rule for every box on the page), and the
+/// detector never learns which extraction engine produced them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SpanInput<'a> {
+    /// The run's text, verbatim.
+    pub text: &'a str,
+    /// The run's font name/family.
+    pub font_name: &'a str,
+    /// The run's render-space box `(x, y, w, h)`: y-up, `h` the run's font
+    /// size, the bottom edge on the glyph baseline.
+    pub bbox: (f32, f32, f32, f32),
+    /// The run's font size in points.
+    pub font_size: f32,
+    /// Whether the run is set in a bold face.
+    pub is_bold: bool,
+    /// Whether the run is set in an italic face.
+    pub is_italic: bool,
+    /// The run's own content rotation in degrees (`0.0` for upright text).
+    pub rotation_degrees: f32,
+    /// Declared `/Artifact` marked content (a header, footer, or watermark:
+    /// page furniture rather than body flow).
+    pub is_artifact: bool,
+    /// The run's writing mode: `1` is vertical writing (tategaki).
+    pub wmode: u8,
+}
+
+/// The page frame the render-space spans were normalized into.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PdfPageFrame {
+    /// The page's visible box in render space as `(x0, y0, x1, y1)`, points.
+    pub visible: (f32, f32, f32, f32),
+    /// The page's engine-normalized `/Rotate`, in degrees.
+    pub rotation: i32,
+}
+
+/// Detect the page's column layout and visual reading order from its
+/// render-space spans.
+///
+/// Deterministic and `O(S log S)` in the span count: the spans are sorted once
+/// by baseline, the rows left-to-right once each, and the corridor sweep is one
+/// sort over the row segments. Ties break on geometry and then on the spans'
+/// engine order, so the answer is a pure function of the input.
+///
+/// The content area every threshold is measured against is the page's visible
+/// box — the page frame is the stable source of truth for where a gutter can
+/// sit, where a banner is wide, and where the evidence floor applies. The
+/// span extent only bounds the corridor search, so an empty margin can never
+/// masquerade as a gutter.
+///
+/// Returns `None` — never a guessed single column — for a page the detector
+/// cannot reason about: a rotated page, a rotated non-artifact run, an inked
+/// vertically written run, non-finite or degenerate geometry, fewer than
+/// [`MIN_ELIGIBLE_SPANS`] body spans, fewer than [`MIN_VISUAL_ROWS`] visual
+/// rows, a page narrower than [`MIN_CONTENT_WIDTH_PT`], more than one corridor
+/// (a grid or 3+ columns), or
+/// one corridor whose two-column evidence fails and which is not a confirmed
+/// single-column rail or marker column.
+pub(crate) fn analyze_page_spans(
+    frame: &PdfPageFrame,
+    spans: &[SpanInput<'_>],
+) -> Option<PageAnalysis> {
+    let detection = detect_page(frame, spans)?;
+    Some(PageAnalysis {
+        columns: detection.columns,
+        visual_order: detection.visual_order(),
+    })
+}
+
+/// Render the page's plain text in guarded visual reading order, or `None` when
+/// the page has no layout the detector can reason about — the caller then falls
+/// back to the engine's own text assembly, which is exactly `Raw` mode's answer.
+///
+/// The text follows the detection's lines: soft wraps are `\n`, block breaks
+/// (column and crossing-band boundaries, and vertical gaps wider than the
+/// column's own pitch) are `\n\n`, and there is no leading or trailing blank
+/// line. Every span carrying word characters is emitted exactly once, so a
+/// caller loses no word to the reordering. Declared artifacts and wholly
+/// off-page ink keep the words they carry and read last, in engine order; a
+/// whitespace-only run joins the line it sits on as the producer's separator,
+/// and one that sits on no line tails the page the same way.
+///
+/// The separator between two runs on one line is the producer's own where it
+/// placed whitespace or a word-sized gap, the geometric kern position inside a
+/// word where the gap is tight, and a space where the geometry is ambiguous.
+/// See [`join_line`] for the rule.
+pub(crate) fn render_visual_page_text(
+    frame: &PdfPageFrame,
+    spans: &[SpanInput<'_>],
+) -> Option<String> {
+    let detection = detect_page(frame, spans)?;
+    Some(render_lines(&detection.lines, spans))
+}
+
+/// The detection [`analyze_page_spans`] and [`render_visual_page_text`] share:
+/// one column verdict and one set of visual lines, the same `None` cases as
+/// [`analyze_page_spans`] documents.
+fn detect_page(frame: &PdfPageFrame, spans: &[SpanInput<'_>]) -> Option<PageDetection> {
+    // Applicability: a frame or a run the detector cannot reason about has no
+    // layout at all.
+    if frame.rotation != 0 {
+        return None;
+    }
+    let visible = visible_extent(frame.visible)?;
+    let content_width = visible.2 - visible.0;
+    if content_width < MIN_CONTENT_WIDTH_PT {
+        return None;
+    }
+
+    let mut placed = Vec::new();
+    // A separator run is placed for the renderer alone; `body_spans` counts only
+    // the inked runs the column rules and the evidence floor read.
+    let mut body_spans = 0usize;
+    for (index, span) in spans.iter().enumerate() {
+        let (x, y, w, h) = span.bbox;
+        if !span.text.is_empty() {
+            let finite = [x, y, w, h, span.font_size, span.rotation_degrees]
+                .into_iter()
+                .all(f32::is_finite);
+            if !finite || w <= 0.0 || h <= 0.0 || span.font_size <= 0.0 {
+                return None;
+            }
+        }
+        // Ink wholly off the page says nothing about this page's columns.
+        let on_page =
+            !(x >= visible.2 || x + w <= visible.0 || y >= visible.3 || y + h <= visible.1);
+        if !has_ink(span.text) {
+            // A whitespace-only run is the separator the producer drew between
+            // the words beside it: it carries no column evidence and forms no
+            // row of its own, but it joins the row it sits on so visual order
+            // keeps its space. Page furniture and off-page ink separate
+            // nothing.
+            if !span.text.is_empty() && on_page && !span.is_artifact {
+                placed.push(placed_span(index, span, visible));
+            }
+            continue;
+        }
+        if !span.is_artifact && span.rotation_degrees.abs() > UPRIGHT_TOLERANCE_DEGREES {
+            return None;
+        }
+        if span.wmode == VERTICAL_WMODE {
+            return None;
+        }
+        if !on_page {
+            continue;
+        }
+        // Declared artifacts are page furniture: they neither form body rows
+        // nor widen the content, and they stay out of the permutation's head.
+        if span.is_artifact {
+            continue;
+        }
+        body_spans += 1;
+        placed.push(placed_span(index, span, visible));
+    }
+    if body_spans < MIN_ELIGIBLE_SPANS {
+        return None;
+    }
+
+    let modal_font_size = modal_font_size(&placed)?;
+    let row_tolerance =
+        (ROW_TOLERANCE_FACTOR * modal_font_size).clamp(ROW_TOLERANCE_MIN_PT, ROW_TOLERANCE_MAX_PT);
+    let row_groups = visual_rows(&placed, row_tolerance);
+    if row_groups.len() < MIN_VISUAL_ROWS {
+        return None;
+    }
+    let banner_width = BANNER_WIDTH_SHARE * content_width;
+    let mut rows: Vec<Row> = row_groups
+        .iter()
+        .map(|group| Row {
+            baseline: placed[group[0]].baseline,
+            segments: row_segments(group, &placed, banner_width),
+        })
+        .collect();
+
+    // The spans the flow carries: every body span, plus the separator runs that
+    // found the row they belong to. A span no line carries tails the page.
+    let mut in_a_line = vec![false; spans.len()];
+    for span in placed.iter().filter(|span| !span.is_separator()) {
+        in_a_line[span.index] = true;
+    }
+    attach_separators(&mut rows, &placed, row_tolerance, &mut in_a_line);
+    let leftovers = leftover_indices(&in_a_line);
+    // Sweep merged narrow segments first; if none reveals a corridor, also
+    // check unmerged raw spans so a two-column gutter below the intra-row merge
+    // cap declines to raw instead of publishing a false single column.
+    let scan = match narrow_extent(&rows) {
+        Some(sweep) => corridor_candidates(&rows, sweep, visible, content_width),
+        None => CorridorScan::None,
+    };
+    match scan {
+        CorridorScan::None => {
+            if has_fused_column_corridor(&rows, &placed, visible, content_width, banner_width) {
+                return None;
+            }
+            Some(single_column(
+                &rows,
+                &placed,
+                modal_font_size,
+                rows.len(),
+                leftovers,
+            ))
+        }
+        CorridorScan::One(gutter) => candidate_analysis(
+            &rows,
+            &placed,
+            gutter,
+            row_tolerance,
+            modal_font_size,
+            leftovers,
+        ),
+        CorridorScan::NarrowOnly(gutter) => narrow_gutter_analysis(
+            &rows,
+            &placed,
+            gutter,
+            row_tolerance,
+            modal_font_size,
+            leftovers,
+        ),
+        CorridorScan::Ambiguous => None,
+    }
+}
+
+/// One span as the detector sees it: its page-clipped x-interval, its vertical
+/// extent, and the text counters the column rules read.
+#[derive(Clone, Copy, Debug)]
+struct PlacedSpan {
+    /// The span's index in the page's span list (its identity in the
+    /// permutation).
+    index: usize,
+    /// The span's render-space x-interval, clipped to the visible box.
+    x0: f32,
+    x1: f32,
+    /// The span's baseline and top edge (render space, y-up).
+    baseline: f32,
+    top: f32,
+    /// The span's font size in points.
+    font_size: f32,
+    /// Alphabetic scalars in the span's text.
+    alpha_chars: usize,
+    /// Non-whitespace scalars in the span's text.
+    chars: usize,
+    /// Whitespace-separated words in the span's text.
+    words: usize,
+    /// Whether the span's text is a standalone bullet or ordered-list marker.
+    is_marker: bool,
+}
+
+impl PlacedSpan {
+    /// Whether the run carries no ink at all: the producer's own whitespace,
+    /// separator evidence for the words beside it and never body geometry.
+    fn is_separator(&self) -> bool {
+        self.chars == 0
+    }
+}
+
+/// One visual row: spans whose baselines fall within the row tolerance of the
+/// row's anchor, in reading order left to right.
+struct Row {
+    /// The row's anchor baseline: its topmost span's.
+    baseline: f32,
+    /// The row's merged segments, X-ordered.
+    segments: Vec<Segment>,
+}
+
+impl Row {
+    /// Whether the row carries a crossing (banner) segment: a band that runs
+    /// across the gutter and is therefore emitted in place rather than folded
+    /// into a column.
+    fn is_crossing(&self) -> bool {
+        self.segments.iter().any(|segment| segment.is_banner)
+    }
+
+    /// The row's alphabetic scalars.
+    fn alpha_chars(&self) -> usize {
+        self.segments
+            .iter()
+            .map(|segment| segment.alpha_chars)
+            .sum()
+    }
+}
+
+/// One intra-row segment: adjacent spans whose gap is under the merge limit, so
+/// a single logical line the engine split into several runs reads as one.
+struct Segment {
+    /// Member positions in the page's placed-span list, X-ordered. A separator
+    /// run's position may appear among them (see [`attach_separators`]); it
+    /// never changes this segment's extent or its text counters.
+    members: Vec<usize>,
+    x0: f32,
+    x1: f32,
+    alpha_chars: usize,
+    chars: usize,
+    words: usize,
+    /// Every member is a standalone bullet or ordered-list marker.
+    marker_only: bool,
+    /// Wider than [`BANNER_WIDTH_SHARE`] of the content area: a title or other
+    /// crossing band, excluded from the corridor sweep.
+    is_banner: bool,
+}
+
+/// One side of a candidate gutter: the rows that side owns and the evidence the
+/// two-column rules read from them.
+#[derive(Default)]
+struct SideEvidence {
+    rows: Vec<SideRow>,
+}
+
+/// One row's statistics on one side of the gutter.
+struct SideRow {
+    baseline: f32,
+    alpha_chars: usize,
+    chars: usize,
+    words: usize,
+    width: f32,
+    bottom: f32,
+    top: f32,
+    /// Every segment this row contributes to this side is a standalone marker.
+    marker_only: bool,
+}
+
+impl SideEvidence {
+    /// The side's alphabetic scalars.
+    fn alpha_chars(&self) -> usize {
+        self.rows.iter().map(|row| row.alpha_chars).sum()
+    }
+
+    /// The lower median alphabetic scalars per row (`0` for an empty side).
+    fn median_alpha(&self) -> usize {
+        median_usize(self.rows.iter().map(|row| row.alpha_chars).collect())
+    }
+
+    /// The lower median row width (`0.0` for an empty side).
+    fn median_width(&self) -> f32 {
+        median_f32(self.rows.iter().map(|row| row.width).collect())
+    }
+
+    /// The side's vertical ink extent `(bottom, top)`; inverted when empty.
+    fn vertical_extent(&self) -> (f32, f32) {
+        self.rows
+            .iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(bottom, top), row| {
+                (bottom.min(row.bottom), top.max(row.top))
+            })
+    }
+
+    /// Whether the side alone clears the two-column evidence floor.
+    fn clears_side_floor(&self) -> bool {
+        self.rows.len() >= MIN_SIDE_ROWS
+            && self.alpha_chars() >= MIN_SIDE_ALPHA_CHARS
+            && self.median_alpha() >= MIN_SIDE_MEDIAN_ALPHA_CHARS
+            && self.median_width() >= MIN_SIDE_MEDIAN_WIDTH_PT
+    }
+}
+
+/// Which side of the gutter a segment belongs to.
+#[derive(Clone, Copy)]
+enum Side {
+    Left,
+    Right,
+}
+
+impl Side {
+    /// Whether `segment` sits wholly on this side of `centre`.
+    fn owns(self, segment: &Segment, centre: f32) -> bool {
+        match self {
+            Side::Left => segment.x1 <= centre,
+            Side::Right => segment.x0 >= centre,
+        }
+    }
+
+    /// Whether a raw placed `span` sits wholly on this side of `centre`.
+    fn owns_span(self, span: &PlacedSpan, centre: f32) -> bool {
+        match self {
+            Side::Left => span.x1 <= centre,
+            Side::Right => span.x0 >= centre,
+        }
+    }
+}
+
+/// The page's visible box, or `None` when it is not a finite positive frame.
+fn visible_extent(visible: (f32, f32, f32, f32)) -> Option<(f32, f32, f32, f32)> {
+    let (x0, y0, x1, y1) = visible;
+    let finite_positive = |extent: f32| extent.is_finite() && extent > 0.0;
+    (finite_positive(x1 - x0) && finite_positive(y1 - y0)).then_some(visible)
+}
+
+/// Whether a span's text carries any ink at all.
+fn has_ink(text: &str) -> bool {
+    text.chars().any(|ch| !ch.is_whitespace())
+}
+
+/// Place one span in the detector's terms, clipping its x-interval to the
+/// visible box.
+fn placed_span(index: usize, span: &SpanInput<'_>, visible: (f32, f32, f32, f32)) -> PlacedSpan {
+    let (x, y, w, h) = span.bbox;
+    PlacedSpan {
+        index,
+        x0: x.max(visible.0),
+        x1: (x + w).min(visible.2),
+        baseline: y,
+        top: y + h,
+        font_size: span.font_size,
+        alpha_chars: span.text.chars().filter(|ch| ch.is_alphabetic()).count(),
+        chars: span.text.chars().filter(|ch| !ch.is_whitespace()).count(),
+        words: span.text.split_whitespace().count(),
+        is_marker: is_standalone_marker(span.text),
+    }
+}
+
+/// The page's body font size: the `0.5 pt` bucket holding the most alphabetic
+/// scalars, at the bucket's centre. The smallest bucket wins a tie, so a page
+/// with two equally common sizes resolves downward deterministically.
+fn modal_font_size(placed: &[PlacedSpan]) -> Option<f32> {
+    let mut buckets: BTreeMap<i64, usize> = BTreeMap::new();
+    for span in placed {
+        if span.alpha_chars == 0 {
+            continue;
+        }
+        let bucket = (span.font_size / FONT_BUCKET_PT).floor() as i64;
+        *buckets.entry(bucket).or_default() += span.alpha_chars;
+    }
+    let mut best: Option<(usize, i64)> = None;
+    for (bucket, alpha_chars) in buckets {
+        if best.is_none_or(|(best_chars, _)| alpha_chars > best_chars) {
+            best = Some((alpha_chars, bucket));
+        }
+    }
+    best.map(|(_, bucket)| (bucket as f32 + 0.5) * FONT_BUCKET_PT)
+}
+
+/// Group the page's body spans into visual rows, top to bottom, each row
+/// X-ordered. A separator run forms no row: it joins one later, in
+/// [`attach_separators`].
+///
+/// One baseline sort plus one X sort per row: `O(S log S)` total. A span joins
+/// the current row while its baseline is within `tolerance` of the row's
+/// anchor, so a chain of slightly drifting baselines cannot crawl a row across
+/// the page.
+fn visual_rows(placed: &[PlacedSpan], tolerance: f32) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..placed.len())
+        .filter(|&position| !placed[position].is_separator())
+        .collect();
+    order.sort_unstable_by(|&a, &b| {
+        let (a, b) = (&placed[a], &placed[b]);
+        b.baseline
+            .total_cmp(&a.baseline)
+            .then_with(|| a.x0.total_cmp(&b.x0))
+            .then_with(|| a.index.cmp(&b.index))
+    });
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut anchor: Option<f32> = None;
+    for position in order {
+        let baseline = placed[position].baseline;
+        if anchor.is_none_or(|current| current - baseline > tolerance) {
+            anchor = Some(baseline);
+            rows.push(Vec::new());
+        }
+        rows.last_mut()
+            .expect("the row was pushed just above")
+            .push(position);
+    }
+    for row in &mut rows {
+        row.sort_unstable_by(|&a, &b| {
+            placed[a]
+                .x0
+                .total_cmp(&placed[b].x0)
+                .then_with(|| placed[a].index.cmp(&placed[b].index))
+        });
+    }
+    rows
+}
+
+/// Merge one X-ordered row's spans into segments: adjacent spans join when the
+/// gap between them is under both [`MERGE_GAP_PT`] and their pair's
+/// font-relative limit, so a title split across runs reads as one crossing band
+/// without fusing a narrow two-column gutter.
+fn row_segments(members: &[usize], placed: &[PlacedSpan], banner_width: f32) -> Vec<Segment> {
+    let mut segments: Vec<Segment> = Vec::new();
+    for &member in members {
+        let span = &placed[member];
+        let merging = segments.last_mut().filter(|segment| {
+            let prev_fs = segment
+                .members
+                .last()
+                .map_or(span.font_size, |&last| placed[last].font_size);
+            let pair_fs = prev_fs.max(span.font_size);
+            let merge_limit = (MERGE_GAP_FACTOR * pair_fs).max(MERGE_GAP_MIN_PT);
+            let gap = span.x0 - segment.x1;
+            gap < MERGE_GAP_PT && gap <= merge_limit
+        });
+        match merging {
+            Some(segment) => {
+                segment.members.push(member);
+                segment.x1 = segment.x1.max(span.x1);
+                segment.alpha_chars += span.alpha_chars;
+                segment.chars += span.chars;
+                segment.words += span.words;
+                segment.marker_only &= span.is_marker;
+            }
+            None => segments.push(Segment {
+                members: vec![member],
+                x0: span.x0,
+                x1: span.x1,
+                alpha_chars: span.alpha_chars,
+                chars: span.chars,
+                words: span.words,
+                marker_only: span.is_marker,
+                is_banner: false,
+            }),
+        }
+    }
+    for segment in &mut segments {
+        segment.is_banner = segment.x1 - segment.x0 > banner_width;
+    }
+    segments
+}
+
+/// Attach each separator run to the visual row that shares its baseline, in X
+/// order among that row's segments, so the renderer sees the producer's space
+/// between the words it separates. A run that shares no row's baseline (page
+/// furniture, ink outside the text block) joins no line and tails the page in
+/// engine order.
+///
+/// One binary row lookup per run, one sort of each row's separators, then a
+/// linear merge through its segments: `O(W log W + S)` overall. A run never
+/// touches a segment's extent or counters, so the column rules read exactly the
+/// ink they read without it.
+fn attach_separators(
+    rows: &mut [Row],
+    placed: &[PlacedSpan],
+    row_tolerance: f32,
+    in_a_line: &mut [bool],
+) {
+    let mut by_row: Vec<Vec<usize>> = (0..rows.len()).map(|_| Vec::new()).collect();
+    for (position, span) in placed.iter().enumerate() {
+        if !span.is_separator() {
+            continue;
+        }
+        // A row owns the baselines in its own band, `anchor - tolerance` to
+        // `anchor`, and consecutive anchors are further apart than the
+        // tolerance, so at most one row can own this baseline.
+        let Some(index) = rows
+            .partition_point(|row| row.baseline >= span.baseline)
+            .checked_sub(1)
+        else {
+            continue;
+        };
+        if rows[index].baseline - span.baseline > row_tolerance {
+            continue;
+        }
+        by_row[index].push(position);
+        in_a_line[span.index] = true;
+    }
+
+    for (row, mut separators) in rows.iter_mut().zip(by_row) {
+        if separators.is_empty() {
+            continue;
+        }
+        separators.sort_unstable_by(|&a, &b| {
+            placed[a]
+                .x0
+                .total_cmp(&placed[b].x0)
+                .then_with(|| placed[a].index.cmp(&placed[b].index))
+        });
+        let mut separators = separators.into_iter().peekable();
+        for index in 0..row.segments.len() {
+            // A separator belongs to the last segment starting left of it, or
+            // to the first when none does. Equal X keeps body members first,
+            // then separators in engine order, matching one-by-one insertion.
+            let next_x = row
+                .segments
+                .get(index + 1)
+                .map_or(f32::INFINITY, |segment| segment.x0);
+            let segment = &mut row.segments[index];
+            let mut members = Vec::with_capacity(segment.members.len());
+            for &member in &segment.members {
+                while let Some(&position) = separators.peek() {
+                    if placed[position].x0 >= placed[member].x0 {
+                        break;
+                    }
+                    members.push(position);
+                    separators.next();
+                }
+                members.push(member);
+            }
+            while let Some(&position) = separators.peek() {
+                if placed[position].x0 >= next_x {
+                    break;
+                }
+                members.push(position);
+                separators.next();
+            }
+            segment.members = members;
+        }
+    }
+}
+
+/// The extent of the page's narrow (non-crossing) segments: the corridor sweep
+/// searches only where column runs actually live, so a margin can never read as
+/// a gutter. `None` when every segment is a crossing band — a single text flow.
+fn narrow_extent(rows: &[Row]) -> Option<(f32, f32)> {
+    rows.iter()
+        .flat_map(|row| row.segments.iter())
+        .filter(|segment| !segment.is_banner)
+        .fold(None, |extent: Option<(f32, f32)>, segment| {
+            Some(match extent {
+                Some((x0, x1)) => (x0.min(segment.x0), x1.max(segment.x1)),
+                None => (segment.x0, segment.x1),
+            })
+        })
+}
+
+/// Outcome of sweeping narrow segments for central-band vertical corridors.
+enum CorridorScan {
+    /// No uncovered gap lies inside the central band: genuine single flow.
+    None,
+    /// Exactly one central-band corridor, at least [`MIN_CORRIDOR_WIDTH_PT`]
+    /// wide: evaluate two-column evidence and fall back to the rail/marker
+    /// single-column guard.
+    One((f32, f32)),
+    /// Exactly one central-band corridor, narrower than
+    /// [`MIN_CORRIDOR_WIDTH_PT`]: run only the rail/marker single-column guard
+    /// and otherwise decline rather than publishing a false single column.
+    NarrowOnly((f32, f32)),
+    /// More than one central-band corridor (wide or narrow): ambiguous layout
+    /// (grid or 3+ columns), fail closed.
+    Ambiguous,
+}
+
+/// Uncovered x-gaps across `covered` intervals inside `[sweep.0, sweep.1]`
+/// whose centres lie in the central corridor band.
+///
+/// One sort plus one linear sweep: `O(S log S)`.
+fn central_band_corridors(
+    mut covered: Vec<(f32, f32)>,
+    sweep: (f32, f32),
+    visible: (f32, f32, f32, f32),
+    content_width: f32,
+) -> Vec<(f32, f32)> {
+    covered.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut corridors = Vec::new();
+    let mut cursor = sweep.0;
+    for (x0, x1) in covered {
+        if x0 > cursor {
+            corridors.push((cursor, x0));
+        }
+        if x1 > cursor {
+            cursor = x1;
+        }
+        if cursor >= sweep.1 {
+            break;
+        }
+    }
+    if cursor < sweep.1 {
+        corridors.push((cursor, sweep.1));
+    }
+
+    let band_lo = visible.0 + CORRIDOR_BAND_LO * content_width;
+    let band_hi = visible.0 + CORRIDOR_BAND_HI * content_width;
+    corridors.retain(|&(x0, x1)| {
+        let centre = (x0 + x1) * 0.5;
+        x1 > x0 && centre >= band_lo && centre <= band_hi
+    });
+    corridors
+}
+
+/// The maximal uncovered x-gaps across the page's narrow segments inside the
+/// central corridor band.
+///
+/// One sort of the segment intervals plus one linear merge: `O(S log S)`.
+/// Distinguishes genuine zero-corridor pages from sub-floor narrow corridors
+/// and multi-corridor grids so a narrow two-column gutter never masquerades as
+/// a verified single column.
+fn corridor_candidates(
+    rows: &[Row],
+    sweep: (f32, f32),
+    visible: (f32, f32, f32, f32),
+    content_width: f32,
+) -> CorridorScan {
+    let covered: Vec<(f32, f32)> = rows
+        .iter()
+        .flat_map(|row| row.segments.iter())
+        .filter(|segment| !segment.is_banner)
+        .map(|segment| (segment.x0.max(sweep.0), segment.x1.min(sweep.1)))
+        .filter(|(x0, x1)| x1 > x0)
+        .collect();
+    let corridors = central_band_corridors(covered, sweep, visible, content_width);
+    match corridors.as_slice() {
+        [] => CorridorScan::None,
+        &[gap] => {
+            if gap.1 - gap.0 >= MIN_CORRIDOR_WIDTH_PT {
+                CorridorScan::One(gap)
+            } else {
+                CorridorScan::NarrowOnly(gap)
+            }
+        }
+        _ => CorridorScan::Ambiguous,
+    }
+}
+
+/// Whether raw unmerged body spans expose a central-band vertical corridor
+/// separating two column-sized text bodies that intra-row merging bridged.
+///
+/// When non-crossing rows exist, crossing (banner) rows are skipped just as in
+/// [`corridor_candidates`]. When every merged segment exceeded `banner_width`
+/// (for example, two wide columns fused across a sub-merge-cap gutter), raw
+/// spans narrower than `banner_width` are swept directly. Requiring both sides
+/// to clear [`SideEvidence::clears_side_floor`] preserves single-column pages
+/// with aligned short split words, kerned runs, or narrow rails.
+fn has_fused_column_corridor(
+    rows: &[Row],
+    placed: &[PlacedSpan],
+    visible: (f32, f32, f32, f32),
+    content_width: f32,
+    banner_width: f32,
+) -> bool {
+    let skip_crossing = rows.iter().any(|row| !row.is_crossing());
+    let mut extent: Option<(f32, f32)> = None;
+    let mut covered: Vec<(f32, f32)> = Vec::new();
+    let mut alpha_by_x: Vec<(f32, usize)> = Vec::new();
+    let mut total_alpha = 0usize;
+
+    for row in rows {
+        if skip_crossing && row.is_crossing() {
+            continue;
+        }
+        for segment in &row.segments {
+            for &member in &segment.members {
+                let span = &placed[member];
+                if span.is_separator() {
+                    continue;
+                }
+                if !skip_crossing && span.x1 - span.x0 > banner_width {
+                    continue;
+                }
+                if span.x1 <= span.x0 {
+                    continue;
+                }
+                extent = Some(match extent {
+                    Some((x0, x1)) => (x0.min(span.x0), x1.max(span.x1)),
+                    None => (span.x0, span.x1),
+                });
+                covered.push((span.x0, span.x1));
+                if span.alpha_chars > 0 {
+                    alpha_by_x.push(((span.x0 + span.x1) * 0.5, span.alpha_chars));
+                    total_alpha += span.alpha_chars;
+                }
+            }
+        }
+    }
+
+    let Some(sweep) = extent else {
+        return false;
+    };
+    let corridors = central_band_corridors(covered, sweep, visible, content_width);
+    let Some(widest) = corridors
+        .iter()
+        .copied()
+        .max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)))
+    else {
+        return false;
+    };
+
+    // Evaluate at most two corridors (widest and alpha-midpoint) so even a
+    // multi-corridor grid stays O(S log S).
+    let balanced = if corridors.len() > 1 && total_alpha > 0 {
+        alpha_by_x.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let half = total_alpha / 2;
+        let mut seen = 0usize;
+        let mut midpoint_x = (sweep.0 + sweep.1) * 0.5;
+        for (x, alpha) in alpha_by_x {
+            seen += alpha;
+            if seen >= half {
+                midpoint_x = x;
+                break;
+            }
+        }
+        corridors
+            .iter()
+            .copied()
+            .min_by(|a, b| {
+                let da = ((a.0 + a.1) * 0.5 - midpoint_x).abs();
+                let db = ((b.0 + b.1) * 0.5 - midpoint_x).abs();
+                da.total_cmp(&db)
+            })
+            .filter(|&gap| gap != widest)
+    } else {
+        None
+    };
+
+    for gap in [Some(widest), balanced].into_iter().flatten() {
+        let centre = (gap.0 + gap.1) * 0.5;
+        let left = raw_side_evidence(
+            rows,
+            placed,
+            skip_crossing,
+            banner_width,
+            centre,
+            Side::Left,
+        );
+        let right = raw_side_evidence(
+            rows,
+            placed,
+            skip_crossing,
+            banner_width,
+            centre,
+            Side::Right,
+        );
+        if left.clears_side_floor() && right.clears_side_floor() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Collect one side's row statistics over raw unmerged spans on the same rows
+/// swept by [`has_fused_column_corridor`].
+fn raw_side_evidence(
+    rows: &[Row],
+    placed: &[PlacedSpan],
+    skip_crossing: bool,
+    banner_width: f32,
+    centre: f32,
+    side: Side,
+) -> SideEvidence {
+    let mut evidence = SideEvidence::default();
+    for row in rows {
+        if skip_crossing && row.is_crossing() {
+            continue;
+        }
+        let mut alpha_chars = 0;
+        let mut chars = 0;
+        let mut words = 0;
+        let mut x0 = f32::INFINITY;
+        let mut x1 = f32::NEG_INFINITY;
+        let mut bottom = f32::INFINITY;
+        let mut top = f32::NEG_INFINITY;
+        let mut marker_only = true;
+        let mut any = false;
+        for segment in &row.segments {
+            for &member in &segment.members {
+                let span = &placed[member];
+                if span.is_separator() {
+                    continue;
+                }
+                if !skip_crossing && span.x1 - span.x0 > banner_width {
+                    continue;
+                }
+                if !side.owns_span(span, centre) {
+                    continue;
+                }
+                any = true;
+                alpha_chars += span.alpha_chars;
+                chars += span.chars;
+                words += span.words;
+                x0 = x0.min(span.x0);
+                x1 = x1.max(span.x1);
+                bottom = bottom.min(span.baseline);
+                top = top.max(span.top);
+                marker_only &= span.is_marker;
+            }
+        }
+        if !any {
+            continue;
+        }
+        evidence.rows.push(SideRow {
+            baseline: row.baseline,
+            alpha_chars,
+            chars,
+            words,
+            width: x1 - x0,
+            bottom,
+            top,
+            marker_only,
+        });
+    }
+    evidence
+}
+
+/// The one-candidate case: accept the two-column verdict when its evidence
+/// holds, and otherwise accept only a confirmed single-column rail or marker
+/// column beside the prose. Every other shape is `None` — a failed candidate is
+/// not blindly a single column.
+fn candidate_analysis(
+    rows: &[Row],
+    placed: &[PlacedSpan],
+    gutter: (f32, f32),
+    row_tolerance: f32,
+    body_font_size: f32,
+    leftovers: Vec<usize>,
+) -> Option<PageDetection> {
+    let centre = (gutter.0 + gutter.1) * 0.5;
+    let left = side_evidence(rows, placed, centre, Side::Left);
+    let right = side_evidence(rows, placed, centre, Side::Right);
+    let total_alpha: usize = placed.iter().map(|span| span.alpha_chars).sum();
+    let crossing_alpha: usize = rows
+        .iter()
+        .filter(|row| row.is_crossing())
+        .map(Row::alpha_chars)
+        .sum();
+    let crossing_ratio = share(crossing_alpha, total_alpha);
+
+    let two_column = two_column_holds(&left, &right)
+        && crossing_ratio <= MAX_CROSSING_RATIO
+        && !crossing_rows_mix_body(rows, centre);
+    if two_column {
+        return Some(two_column_analysis(
+            rows,
+            placed,
+            &left,
+            &right,
+            gutter,
+            crossing_ratio,
+            body_font_size,
+            leftovers,
+        ));
+    }
+    guard_single_column(
+        rows,
+        placed,
+        &left,
+        &right,
+        row_tolerance,
+        body_font_size,
+        leftovers,
+    )
+}
+
+/// A sub-floor central-band corridor: never promote to two columns and never
+/// assume a single column — confirm only a rail or marker column, and decline
+/// everything else to raw reading order.
+fn narrow_gutter_analysis(
+    rows: &[Row],
+    placed: &[PlacedSpan],
+    gutter: (f32, f32),
+    row_tolerance: f32,
+    body_font_size: f32,
+    leftovers: Vec<usize>,
+) -> Option<PageDetection> {
+    let centre = (gutter.0 + gutter.1) * 0.5;
+    let left = side_evidence(rows, placed, centre, Side::Left);
+    let right = side_evidence(rows, placed, centre, Side::Right);
+    guard_single_column(
+        rows,
+        placed,
+        &left,
+        &right,
+        row_tolerance,
+        body_font_size,
+        leftovers,
+    )
+}
+
+/// Shared single-column guard completion: include crossing/banner rows in the
+/// single-column `left_line_count` so banner-bearing pages report the same body
+/// row count on both the empty-corridor and guard paths.
+fn guard_single_column(
+    rows: &[Row],
+    placed: &[PlacedSpan],
+    left: &SideEvidence,
+    right: &SideEvidence,
+    row_tolerance: f32,
+    body_font_size: f32,
+    leftovers: Vec<usize>,
+) -> Option<PageDetection> {
+    let prose_rows = single_column_guard(left, right, row_tolerance)?;
+    let crossing_rows = rows.iter().filter(|row| row.is_crossing()).count();
+    Some(single_column(
+        rows,
+        placed,
+        body_font_size,
+        prose_rows + crossing_rows,
+        leftovers,
+    ))
+}
+
+/// Whether the two sides carry the evidence a two-column page presents: enough
+/// rows and text on each side, comparable line/character/width counts, and a
+/// vertical overlap that only side-by-side flows produce.
+fn two_column_holds(left: &SideEvidence, right: &SideEvidence) -> bool {
+    left.clears_side_floor()
+        && right.clears_side_floor()
+        && balance_usize(left.rows.len(), right.rows.len()) >= MIN_LINE_BALANCE
+        && balance_usize(left.alpha_chars(), right.alpha_chars()) >= MIN_CHAR_BALANCE
+        && balance_f32(left.median_width(), right.median_width()) >= MIN_WIDTH_BALANCE
+        && vertical_overlap(left, right) > MIN_VERTICAL_OVERLAP
+}
+
+/// Collect one side's rows and their statistics, skipping crossing rows (a
+/// banner belongs to no column).
+fn side_evidence(rows: &[Row], placed: &[PlacedSpan], centre: f32, side: Side) -> SideEvidence {
+    let mut evidence = SideEvidence::default();
+    for row in rows {
+        if row.is_crossing() {
+            continue;
+        }
+        let mut alpha_chars = 0;
+        let mut chars = 0;
+        let mut words = 0;
+        let mut x0 = f32::INFINITY;
+        let mut x1 = f32::NEG_INFINITY;
+        let mut bottom = f32::INFINITY;
+        let mut top = f32::NEG_INFINITY;
+        let mut marker_only = true;
+        let mut any = false;
+        for segment in &row.segments {
+            if !side.owns(segment, centre) {
+                continue;
+            }
+            any = true;
+            alpha_chars += segment.alpha_chars;
+            chars += segment.chars;
+            words += segment.words;
+            x0 = x0.min(segment.x0);
+            x1 = x1.max(segment.x1);
+            marker_only &= segment.marker_only;
+            for &member in &segment.members {
+                if placed[member].is_separator() {
+                    continue;
+                }
+                bottom = bottom.min(placed[member].baseline);
+                top = top.max(placed[member].top);
+            }
+        }
+        if !any {
+            continue;
+        }
+        evidence.rows.push(SideRow {
+            baseline: row.baseline,
+            alpha_chars,
+            chars,
+            words,
+            width: x1 - x0,
+            bottom,
+            top,
+            marker_only,
+        });
+    }
+    evidence
+}
+
+/// How far the two sides overlap vertically, as a share of the shorter side's
+/// extent, clamped to `[0.0, 1.0]`.
+fn vertical_overlap(left: &SideEvidence, right: &SideEvidence) -> f32 {
+    let (left_bottom, left_top) = left.vertical_extent();
+    let (right_bottom, right_top) = right.vertical_extent();
+    let shorter = (left_top - left_bottom).min(right_top - right_bottom);
+    if !shorter.is_finite() || shorter <= 0.0 {
+        return 0.0;
+    }
+    ((left_top.min(right_top) - left_bottom.max(right_bottom)) / shorter).clamp(0.0, 1.0)
+}
+
+/// Whether a crossing row also carries independently body-sized narrow runs on
+/// both sides: such a row mixes a band with column body, so the gutter it
+/// crosses cannot be trusted.
+fn crossing_rows_mix_body(rows: &[Row], centre: f32) -> bool {
+    rows.iter().filter(|row| row.is_crossing()).any(|row| {
+        let mut left = 0usize;
+        let mut right = 0usize;
+        for segment in &row.segments {
+            if segment.is_banner {
+                continue;
+            }
+            if segment.x1 <= centre {
+                left += segment.alpha_chars;
+            } else {
+                right += segment.alpha_chars;
+            }
+        }
+        left >= MIN_SIDE_MEDIAN_ALPHA_CHARS && right >= MIN_SIDE_MEDIAN_ALPHA_CHARS
+    })
+}
+
+/// Accept a failed candidate gutter as a single-column page only when the
+/// sparse side is a confirmed rail or marker column beside dominating prose.
+///
+/// Returns the prose row count — the single-column body rows — or `None`.
+fn single_column_guard(
+    left: &SideEvidence,
+    right: &SideEvidence,
+    row_tolerance: f32,
+) -> Option<usize> {
+    let (left_alpha, right_alpha) = (left.alpha_chars(), right.alpha_chars());
+    let (prose, prose_alpha, sparse) = if left_alpha >= right_alpha {
+        (left, left_alpha, right)
+    } else {
+        (right, right_alpha, left)
+    };
+    if prose.rows.len() < MIN_PROSE_ROWS || sparse.rows.is_empty() {
+        return None;
+    }
+    if share(prose_alpha, left_alpha + right_alpha) < MIN_PROSE_ALPHA_SHARE {
+        return None;
+    }
+    let rail = sparse_rail_on_prose_baselines(sparse, prose, row_tolerance);
+    let markers = standalone_marker_column(sparse);
+    (rail || markers).then_some(prose.rows.len())
+}
+
+/// A right-aligned rail: the sparse side's rows are short, few-worded, and
+/// share the prose's baselines, so they are dates, page numbers, or values
+/// beside their entries rather than a second column of prose.
+fn sparse_rail_on_prose_baselines(
+    sparse: &SideEvidence,
+    prose: &SideEvidence,
+    row_tolerance: f32,
+) -> bool {
+    if median_usize(sparse.rows.iter().map(|row| row.chars).collect()) >= MAX_RAIL_CHARS_PER_ROW {
+        return false;
+    }
+    if sparse
+        .rows
+        .iter()
+        .any(|row| row.words > MAX_RAIL_WORDS_PER_ROW)
+    {
+        return false;
+    }
+    // One sort of the prose baselines plus a binary search per sparse row: the
+    // alignment check stays `O(rows log rows)` instead of pairing every sparse
+    // row with every prose row.
+    let mut prose_baselines: Vec<f32> = prose.rows.iter().map(|row| row.baseline).collect();
+    prose_baselines.sort_unstable_by(f32::total_cmp);
+    let aligned = sparse
+        .rows
+        .iter()
+        .filter(|row| nearest_within(&prose_baselines, row.baseline, row_tolerance))
+        .count();
+    share(aligned, sparse.rows.len()) >= MIN_RAIL_BASELINE_SHARE
+}
+
+/// Whether a sorted baseline list holds a value within `tolerance` of
+/// `baseline`.
+fn nearest_within(sorted: &[f32], baseline: f32, tolerance: f32) -> bool {
+    let above = sorted.partition_point(|&candidate| candidate < baseline);
+    [
+        above.checked_sub(1).map(|index| sorted[index] - baseline),
+        sorted.get(above).map(|&candidate| candidate - baseline),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|distance| distance.abs() <= tolerance)
+}
+
+/// An indented bullet or number column: the sparse side's rows are standalone
+/// markers, whatever their baseline alignment.
+fn standalone_marker_column(sparse: &SideEvidence) -> bool {
+    let markers = sparse.rows.iter().filter(|row| row.marker_only).count();
+    share(markers, sparse.rows.len()) >= MIN_MARKER_ROW_SHARE
+}
+
+/// Whether `text` is a standalone bullet or ordered-list marker, with no words
+/// of its own.
+fn is_standalone_marker(text: &str) -> bool {
+    let token = text.trim();
+    is_bullet_glyph(token) || is_ordered_marker(token)
+}
+
+/// A single bullet glyph: the typographic bullets a PDF draws as text, the
+/// Symbol-font private-use bullet, and the ASCII/typographic dashes that stand
+/// in for one.
+fn is_bullet_glyph(token: &str) -> bool {
+    matches!(
+        token,
+        "•" | "◦" | "▪" | "▫" | "‣" | "⁃" | "\u{F0B7}" | "-" | "*" | "+" | "–" | "—"
+    )
+}
+
+/// An ordered-list marker: `1.`, `1)`, `(1)`, `a)`, or `(a)`.
+fn is_ordered_marker(token: &str) -> bool {
+    let core = if let Some(core) = token.strip_prefix('(') {
+        let Some(core) = core.strip_suffix(')') else {
+            return false;
+        };
+        core
+    } else {
+        let Some(core) = token.strip_suffix(')').or_else(|| token.strip_suffix('.')) else {
+            return false;
+        };
+        core
+    };
+    if core.is_empty() || core.len() > MAX_ORDERED_MARKER_LEN {
+        return false;
+    }
+    core.chars().all(|ch| ch.is_ascii_digit())
+        || (core.len() == 1 && core.chars().all(|ch| ch.is_ascii_lowercase()))
+}
+
+/// The verified single-column analysis: rows top to bottom, spans left to
+/// right within each row, so a right-aligned date keeps its place beside its
+/// entry.
+fn single_column(
+    rows: &[Row],
+    placed: &[PlacedSpan],
+    body_font_size: f32,
+    body_rows: usize,
+    leftovers: Vec<usize>,
+) -> PageDetection {
+    let flow: Vec<(f32, Vec<usize>)> = rows
+        .iter()
+        .map(|row| (row.baseline, row_members(row, placed)))
+        .collect();
+    let mut lines = Vec::with_capacity(flow.len() + leftovers.len());
+    append_flow(&mut lines, flow, body_font_size);
+    append_leftovers(&mut lines, leftovers);
+    PageDetection {
+        columns: ColumnLayout {
+            column_count: 1,
+            gutter: None,
+            left_line_count: body_rows,
+            right_line_count: 0,
+            vertical_overlap_ratio: None,
+            crossing_ratio: None,
+        },
+        lines,
+    }
+}
+
+/// The verified two-column analysis: each column is read top to bottom, and a
+/// crossing band flushes both columns before it appears in place.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the verdict, its evidence, and the ordering inputs are all distinct facts; bundling them into a struct would only rename the same fields"
+)]
+fn two_column_analysis(
+    rows: &[Row],
+    placed: &[PlacedSpan],
+    left: &SideEvidence,
+    right: &SideEvidence,
+    gutter: (f32, f32),
+    crossing_ratio: f32,
+    body_font_size: f32,
+    leftovers: Vec<usize>,
+) -> PageDetection {
+    let centre = (gutter.0 + gutter.1) * 0.5;
+    let mut lines = Vec::with_capacity(rows.len() + leftovers.len());
+    let mut left_flow: Vec<(f32, Vec<usize>)> = Vec::new();
+    let mut right_flow: Vec<(f32, Vec<usize>)> = Vec::new();
+    let mut crossing_flow: Vec<(f32, Vec<usize>)> = Vec::new();
+    for row in rows {
+        if row.is_crossing() {
+            append_flow(&mut lines, std::mem::take(&mut left_flow), body_font_size);
+            append_flow(&mut lines, std::mem::take(&mut right_flow), body_font_size);
+            crossing_flow.push((row.baseline, row_members(row, placed)));
+            continue;
+        }
+        // Body resumes: a band that wrapped onto several rows reads as one
+        // block in place, its rows soft-wrapped rather than split apart.
+        append_flow(
+            &mut lines,
+            std::mem::take(&mut crossing_flow),
+            body_font_size,
+        );
+        let mut left_members = Vec::new();
+        let mut right_members = Vec::new();
+        for segment in &row.segments {
+            let members = if segment.x1 <= centre {
+                &mut left_members
+            } else {
+                &mut right_members
+            };
+            members.extend(segment.members.iter().map(|&member| placed[member].index));
+        }
+        if !left_members.is_empty() {
+            left_flow.push((row.baseline, left_members));
+        }
+        if !right_members.is_empty() {
+            right_flow.push((row.baseline, right_members));
+        }
+    }
+    append_flow(&mut lines, crossing_flow, body_font_size);
+    append_flow(&mut lines, left_flow, body_font_size);
+    append_flow(&mut lines, right_flow, body_font_size);
+    append_leftovers(&mut lines, leftovers);
+    PageDetection {
+        columns: ColumnLayout {
+            column_count: 2,
+            gutter: Some(gutter),
+            left_line_count: left.rows.len(),
+            right_line_count: right.rows.len(),
+            vertical_overlap_ratio: Some(vertical_overlap(left, right)),
+            crossing_ratio: Some(crossing_ratio),
+        },
+        lines,
+    }
+}
+
+/// One row's span indices in X order.
+fn row_members(row: &Row, placed: &[PlacedSpan]) -> Vec<usize> {
+    row.segments
+        .iter()
+        .flat_map(|segment| segment.members.iter())
+        .map(|&member| placed[member].index)
+        .collect()
+}
+
+/// Append one text flow's rows as visual lines: a new flow always opens a block
+/// (it follows the page start, a column switch, or a crossing band), and within
+/// the flow a gap wider than the column's own pitch opens one.
+fn append_flow(lines: &mut Vec<VisualLine>, flow: Vec<(f32, Vec<usize>)>, body_font_size: f32) {
+    let column_pitch = median_pitch(&flow, body_font_size);
+    let mut previous: Option<f32> = None;
+    for (baseline, members) in flow {
+        let opens_block = previous.is_none_or(|previous| {
+            vertical_gap_breaks(previous, baseline, body_font_size, column_pitch)
+        });
+        lines.push(VisualLine {
+            members,
+            opens_block,
+        });
+        previous = Some(baseline);
+    }
+}
+
+/// Append the spans no row carries as their own lines: page furniture, ink
+/// outside the page, and a separator run on no row read last, separated from
+/// the body and carrying no reading-order claim of their own.
+fn append_leftovers(lines: &mut Vec<VisualLine>, leftovers: Vec<usize>) {
+    for (position, index) in leftovers.into_iter().enumerate() {
+        lines.push(VisualLine {
+            members: vec![index],
+            opens_block: position == 0,
+        });
+    }
+}
+
+/// The column's own line pitch: the median of its positive adjacent baseline
+/// pitches no longer than [`MAX_SOFT_PITCH_FACTOR`] body heights. `None` below
+/// [`MIN_PITCH_SAMPLES`] pitches, where one gap cannot tell a median from a
+/// block break.
+fn median_pitch(flow: &[(f32, Vec<usize>)], body_font_size: f32) -> Option<f32> {
+    let max_pitch = MAX_SOFT_PITCH_FACTOR * body_font_size;
+    let pitches: Vec<f32> = flow
+        .windows(2)
+        .map(|pair| pair[0].0 - pair[1].0)
+        .filter(|&pitch| pitch > 0.0 && pitch <= max_pitch)
+        .collect();
+    if pitches.len() < MIN_PITCH_SAMPLES {
+        return None;
+    }
+    Some(median_f32(pitches))
+}
+
+/// Whether the gap between two consecutive baselines is a block break rather
+/// than a soft wrap: wider than both a comfortable multiple of the column's own
+/// pitch and a comfortable multiple of the body height, so a paragraph gap
+/// separates blocks while ordinary leading never does.
+fn vertical_gap_breaks(
+    previous_baseline: f32,
+    baseline: f32,
+    body_font_size: f32,
+    column_pitch: Option<f32>,
+) -> bool {
+    let Some(column_pitch) = column_pitch else {
+        return false;
+    };
+    let gap = previous_baseline - baseline;
+    gap > (BLOCK_GAP_PITCH_FACTOR * column_pitch).max(BLOCK_GAP_BODY_FACTOR * body_font_size)
+}
+
+/// Render the detection's lines as plain text: one line per visual line, soft
+/// wraps `\n`, block breaks `\n\n`. A whitespace-only line leaves no line at
+/// all, and no separator is written before the first rendered line, so the text
+/// never starts or ends with a blank line.
+fn render_lines(lines: &[VisualLine], spans: &[SpanInput<'_>]) -> String {
+    let mut text = String::new();
+    for line in lines {
+        let rendered = join_line(&line.members, spans);
+        if rendered.is_empty() {
+            continue;
+        }
+        if !text.is_empty() {
+            text.push_str(if line.opens_block { "\n\n" } else { "\n" });
+        }
+        text.push_str(&rendered);
+    }
+    text
+}
+
+/// One line's text: its spans joined left to right with the canonical separator
+/// rule.
+///
+/// Within a span, every internal whitespace run becomes one ASCII space and the
+/// span's own edge whitespace becomes the separator, so a producer's run of
+/// spaces cannot reach the text and a line never opens or closes with one.
+///
+/// A whitespace-only run is the separator the producer drew between the words
+/// beside it: it sets the space the next run needs whatever the geometry says,
+/// so a producer that emitted a space of its own can never have its two words
+/// fused by a tight kern.
+fn join_line(members: &[usize], spans: &[SpanInput<'_>]) -> String {
+    let mut text = String::new();
+    let mut previous: Option<SpanEdge> = None;
+    let mut pending_separator = false;
+    for &member in members {
+        let span = &spans[member];
+        if !has_ink(span.text) {
+            pending_separator = true;
+            continue;
+        }
+        let leading_whitespace = span.text.starts_with(char::is_whitespace);
+        let separator = previous.is_some_and(|previous| {
+            pending_separator
+                || previous.trailing_whitespace
+                || leading_whitespace
+                || !kerned_together(&previous, span)
+        });
+        pending_separator = false;
+        if separator {
+            text.push(' ');
+        }
+        push_canonical_text(&mut text, span.text);
+        previous = Some(SpanEdge {
+            right: span.bbox.0 + span.bbox.2,
+            font_name: span.font_name,
+            font_size: span.font_size,
+            is_bold: span.is_bold,
+            is_italic: span.is_italic,
+            trailing_whitespace: span.text.ends_with(char::is_whitespace),
+        });
+    }
+    text
+}
+
+/// The trailing facts about a span that decide the next span's separator.
+#[derive(Clone, Copy)]
+struct SpanEdge<'a> {
+    /// The span's right edge in render space.
+    right: f32,
+    font_name: &'a str,
+    font_size: f32,
+    is_bold: bool,
+    is_italic: bool,
+    /// Whether the span's text ended in whitespace: the separator that follows
+    /// is already the producer's.
+    trailing_whitespace: bool,
+}
+
+/// Whether two runs are close enough to read as one word, so that no separating
+/// space is written: the run starts no further than [`KERN_UPPER_FACTOR`] of the
+/// font size after the previous run's right edge, and no further back than
+/// [`KERN_OVERLAP_FACTOR`] of it.
+///
+/// The lower bound is the one that matters for reading: a run starting well
+/// behind the previous run's right edge is overlapping ink (a superscript, a
+/// backstepped span, a producer's centring quirk), and omitting the space there
+/// would fuse two words into one. Across a style change the upper bound drops to
+/// [`STYLE_CHANGE_MAX_GAP_PT`]: style boundaries are exactly where producers
+/// split one word into several runs, so only near-touching ink is trusted.
+fn kerned_together(previous: &SpanEdge<'_>, span: &SpanInput<'_>) -> bool {
+    let gap = span.bbox.0 - previous.right;
+    let font_size = previous.font_size.max(span.font_size);
+    let style_changed = previous.font_name != span.font_name
+        || previous.is_bold != span.is_bold
+        || previous.is_italic != span.is_italic
+        || (previous.font_size - span.font_size).abs() > STYLE_FONT_SIZE_TOLERANCE_PT;
+    let upper = if style_changed {
+        STYLE_CHANGE_MAX_GAP_PT
+    } else {
+        KERN_UPPER_FACTOR * font_size
+    };
+    gap >= -KERN_OVERLAP_FACTOR * font_size && gap <= upper
+}
+
+/// Append one span's text with every internal whitespace run collapsed to a
+/// single ASCII space and its edge whitespace dropped (the separator carries
+/// it).
+fn push_canonical_text(text: &mut String, span_text: &str) {
+    let mut pending_space = false;
+    let mut started = false;
+    for ch in span_text.chars() {
+        if ch.is_whitespace() {
+            pending_space |= started;
+            continue;
+        }
+        if pending_space {
+            text.push(' ');
+            pending_space = false;
+        }
+        text.push(ch);
+        started = true;
+    }
+}
+
+/// The spans no line carries, in engine order: declared artifacts, ink outside
+/// the page, and a separator run that sits on no row. They carry no body flow,
+/// so they tail the permutation deterministically.
+fn leftover_indices(in_a_line: &[bool]) -> Vec<usize> {
+    (0..in_a_line.len())
+        .filter(|&index| !in_a_line[index])
+        .collect()
+}
+
+/// A share of `part` in `total`, `0.0` for an empty whole.
+fn share(part: usize, total: usize) -> f32 {
+    if total == 0 {
+        0.0
+    } else {
+        part as f32 / total as f32
+    }
+}
+
+/// `min / max` over two counts, `0.0` when either side is empty.
+fn balance_usize(left: usize, right: usize) -> f32 {
+    let (low, high) = if left <= right {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    if high == 0 {
+        0.0
+    } else {
+        low as f32 / high as f32
+    }
+}
+
+/// `min / max` over two widths, `0.0` when either side is empty.
+fn balance_f32(left: f32, right: f32) -> f32 {
+    let (low, high) = if left <= right {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    if high <= 0.0 { 0.0 } else { low / high }
+}
+
+/// The lower median of a set of counts (`0` when empty).
+fn median_usize(mut values: Vec<usize>) -> usize {
+    if values.is_empty() {
+        return 0;
+    }
+    values.sort_unstable();
+    values[(values.len() - 1) / 2]
+}
+
+/// The lower median of a set of widths (`0.0` when empty).
+fn median_f32(mut values: Vec<f32>) -> f32 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_unstable_by(f32::total_cmp);
+    values[(values.len() - 1) / 2]
+}
+
+/// The font-size bucket width: fine enough to separate real body sizes, coarse
+/// enough that a `0.1 pt` producer wobble cannot split one body size in two.
+const FONT_BUCKET_PT: f32 = 0.5;
+
+/// A run rotated further than this is not upright text, whatever its page.
+const UPRIGHT_TOLERANCE_DEGREES: f32 = 0.5;
+
+/// The engine's vertical-writing mode value (tategaki).
+const VERTICAL_WMODE: u8 = 1;
+
+/// Body spans a page needs before its column structure is evidence rather than
+/// noise.
+const MIN_ELIGIBLE_SPANS: usize = 8;
+
+/// Visual rows a page needs before its column structure is evidence.
+const MIN_VISUAL_ROWS: usize = 6;
+
+/// Content area width below which no multi-column structure can be told apart.
+const MIN_CONTENT_WIDTH_PT: f32 = 100.0;
+
+/// Row tolerance as a share of the body font size, clamped so tiny and huge
+/// type both behave.
+const ROW_TOLERANCE_FACTOR: f32 = 0.30;
+const ROW_TOLERANCE_MIN_PT: f32 = 0.75;
+const ROW_TOLERANCE_MAX_PT: f32 = 3.0;
+
+/// The absolute gap below which two same-row runs are one segment, and the
+/// per-pair font-relative cap applied beside it.
+const MERGE_GAP_PT: f32 = 8.0;
+const MERGE_GAP_FACTOR: f32 = 0.65;
+const MERGE_GAP_MIN_PT: f32 = 4.5;
+
+/// A segment wider than this share of the content area is a crossing band.
+const BANNER_WIDTH_SHARE: f32 = 0.60;
+
+/// The narrowest gutter worth calling a column separator (covering standard
+/// 10 pt LaTeX and 12 pt InDesign gutters), and the central band of the
+/// content area its centre must fall in.
+const MIN_CORRIDOR_WIDTH_PT: f32 = 9.0;
+const CORRIDOR_BAND_LO: f32 = 0.20;
+const CORRIDOR_BAND_HI: f32 = 0.80;
+
+/// One column's evidence floor: rows, alphabetic scalars, median row text, and
+/// median row width.
+const MIN_SIDE_ROWS: usize = 3;
+const MIN_SIDE_ALPHA_CHARS: usize = 80;
+const MIN_SIDE_MEDIAN_ALPHA_CHARS: usize = 20;
+const MIN_SIDE_MEDIAN_WIDTH_PT: f32 = 60.0;
+
+/// How closely two verified columns must match, and how far they must overlap
+/// vertically.
+const MIN_LINE_BALANCE: f32 = 0.25;
+const MIN_CHAR_BALANCE: f32 = 0.20;
+const MIN_WIDTH_BALANCE: f32 = 0.25;
+const MIN_VERTICAL_OVERLAP: f32 = 0.50;
+
+/// The most of a page's text a crossing band may carry on a two-column page.
+const MAX_CROSSING_RATIO: f32 = 0.25;
+
+/// The single-column guards: dominating prose beside a sparse side that is
+/// either a baseline-aligned rail or a marker column.
+const MIN_PROSE_ROWS: usize = 3;
+const MIN_PROSE_ALPHA_SHARE: f32 = 0.80;
+const MAX_RAIL_CHARS_PER_ROW: usize = 20;
+const MAX_RAIL_WORDS_PER_ROW: usize = 3;
+const MIN_RAIL_BASELINE_SHARE: f32 = 0.80;
+const MIN_MARKER_ROW_SHARE: f32 = 0.60;
+
+/// The longest ordered-list marker token (`100.`, `(12)`, `a)`).
+const MAX_ORDERED_MARKER_LEN: usize = 5;
+
+// --- visual text joining ------------------------------------------------
+
+/// A run starting further back than this share of the font size behind the
+/// previous run's right edge is overlapping ink, not a kern: the separating
+/// space stays.
+const KERN_OVERLAP_FACTOR: f32 = 0.5;
+
+/// A same-style run starting within this share of the font size after the
+/// previous run's right edge is the next word's own kern: no space is added.
+const KERN_UPPER_FACTOR: f32 = 0.15;
+
+/// Across a style change only near-touching ink is trusted without a space,
+/// because style boundaries are where producers split one word into runs.
+const STYLE_CHANGE_MAX_GAP_PT: f32 = 0.5;
+
+/// A font-size difference under this is one style, not a transition.
+const STYLE_FONT_SIZE_TOLERANCE_PT: f32 = 0.5;
+
+/// A baseline gap wider than both this multiple of the column's median pitch
+/// and [`BLOCK_GAP_BODY_FACTOR`] body heights is a block break, not a soft wrap.
+const BLOCK_GAP_PITCH_FACTOR: f32 = 1.45;
+const BLOCK_GAP_BODY_FACTOR: f32 = 1.55;
+
+/// Pitches longer than this many body heights are gaps between blocks, not line
+/// pitch, and never vote in the median.
+const MAX_SOFT_PITCH_FACTOR: f32 = 3.5;
+
+/// The pitches a column needs before their median describes its line pitch.
+const MIN_PITCH_SAMPLES: usize = 2;
+
+/// Words a page needs before the engine's per-word ratios describe it.
+const MIN_ENGINE_WORDS: usize = 8;
+
+/// Supported-script alphabetic scalars a page needs before its word lengths
+/// are reported: below this the mean is noise, not a measurement.
+const MIN_ELIGIBLE_ALPHA_CHARS: usize = 24;
+
+/// Share of a page's alphabetic scalars that must belong to a supported script
+/// before its word shape is judged at all.
+const SUPPORTED_SCRIPT_MIN_SHARE: f32 = 0.90;
+
+/// Alphabetic-scalar length heuristic for flagging likely run-together
+/// (missing-word-space) tokens. Valid long compound words in compounding
+/// languages (such as German, Dutch, or Finnish) can also cross this threshold.
+const RUN_TOGETHER_MIN_ALPHA_CHARS: usize = 20;
+
+/// Minimum image coverage for the Reocr sidecar policy.
+const MIN_SCAN_IMAGE_AREA_RATIO: f32 = 0.50;
+
+/// An OCR sidecar's text is at least this far invisible: below it the page
+/// still has a real, visible text layer worth extracting.
+const INVISIBLE_TEXT_SIDECAR_RATIO: f32 = 0.50;
+
+/// All-ASCII-hex words at least this long are digests and identifiers, not
+/// vocabulary.
+const HEX_CORE_MIN_LEN: usize = 8;
+
+/// The page's words, re-split exactly as the engine's signal pass sees them,
+/// without materializing the joined page string.
+fn engine_tokens<'a>(word_texts: &'a [&'a str]) -> impl Iterator<Item = &'a str> + 'a {
+    word_texts.iter().flat_map(|text| text.split_whitespace())
+}
+
+/// Count the page's words and their alphabetic scalars, split by whether the
+/// scalar belongs to a supported script.
+fn count_engine_alpha(word_texts: &[&str]) -> (usize, usize, usize) {
+    let mut words = 0usize;
+    let mut alpha_total = 0usize;
+    let mut supported_alpha = 0usize;
+    for token in engine_tokens(word_texts) {
+        words += 1;
+        for ch in token.chars().filter(|ch| ch.is_alphabetic()) {
+            alpha_total += 1;
+            if is_supported_script_alpha(ch) {
+                supported_alpha += 1;
+            }
+        }
+    }
+    (words, alpha_total, supported_alpha)
+}
+
+/// Mean alphabetic length and character-weighted run-together share over the
+/// page's eligible words, or `(None, None)` below the page floor.
+fn eligible_word_shape(word_texts: &[&str]) -> (Option<f32>, Option<f32>) {
+    let mut tokens = 0usize;
+    let mut alpha_chars = 0usize;
+    let mut run_together_chars = 0usize;
+    for token in engine_tokens(word_texts) {
+        let Some(alpha_len) = eligible_token_alpha_len(token) else {
+            continue;
+        };
+        tokens += 1;
+        alpha_chars += alpha_len;
+        if alpha_len >= RUN_TOGETHER_MIN_ALPHA_CHARS {
+            run_together_chars += alpha_len;
+        }
+    }
+    if alpha_chars < MIN_ELIGIBLE_ALPHA_CHARS {
+        return (None, None);
+    }
+    // The floor guarantees at least one eligible token and one alphabetic
+    // scalar, so neither division can be by zero.
+    (
+        Some(alpha_chars as f32 / tokens as f32),
+        Some(run_together_chars as f32 / alpha_chars as f32),
+    )
+}
+
+/// The alphabetic length of a token that is a plain word, or `None` when it is
+/// not one: anything carrying digits, or identifier, path, URL, email, or
+/// digest punctuation, measures extraction noise rather than vocabulary.
+///
+/// Edge punctuation and quotes are trimmed first, because a sentence-final
+/// period or line-wrap hyphen says nothing about the word. Non-alphabetic
+/// combining marks (`Mn`/`Mc`) and orthographic joiners (`U+200C`/`U+200D`) are
+/// allowed inside the core without adding to its alphabetic length, so NFC
+/// `café` and NFD `cafe\u{301}` measure the same and conjunct-bearing
+/// Devanagari or Persian ZWNJ words stay eligible.
+fn eligible_token_alpha_len(token: &str) -> Option<usize> {
+    let core = token.trim_matches(is_edge_punctuation);
+    if core.is_empty() {
+        return None;
+    }
+    let mut alpha_len = 0usize;
+    for ch in core.chars() {
+        if is_supported_script_alpha(ch) {
+            alpha_len += 1;
+        } else if !is_in_word_mark_or_joiner(ch) {
+            return None;
+        }
+    }
+    if alpha_len == 0 || is_ascii_hex_core(core) {
+        return None;
+    }
+    Some(alpha_len)
+}
+
+/// Whether a token is an all-ASCII-hex digest or identifier rather than a
+/// word. Pure-letter hex (`deadbeef`) survives the alphabetic filter, so it
+/// needs its own rule.
+fn is_ascii_hex_core(core: &str) -> bool {
+    core.len() >= HEX_CORE_MIN_LEN && core.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Whether `ch` is an alphabetic scalar of one of the six scripts whose word
+/// shape carries extraction-quality signal: Latin, Cyrillic, Greek, Arabic,
+/// Hebrew, and Devanagari.
+///
+/// A zero-dependency range union rather than a Unicode script table: these are
+/// the blocks real born-digital documents in those scripts use, and every
+/// scalar outside them (CJK, Thai, Lao, Khmer, Myanmar, Tibetan, unknown)
+/// counts against the page's supported share, which is what makes the
+/// evidence `None` there.
+fn is_supported_script_alpha(ch: char) -> bool {
+    if !ch.is_alphabetic() {
+        return false;
+    }
+    matches!(
+        u32::from(ch),
+        // Latin, including IPA/phonetic letters, ligatures, and fullwidth forms.
+        0x0041..=0x005A
+            | 0x0061..=0x007A
+            | 0x00C0..=0x00D6
+            | 0x00D8..=0x00F6
+            | 0x00F8..=0x00FF
+            | 0x0100..=0x017F
+            | 0x0180..=0x024F
+            | 0x0250..=0x02AF
+            | 0x02B0..=0x02FF
+            | 0x1D00..=0x1DBF
+            | 0x1DF00..=0x1DFFF
+            | 0x1E00..=0x1EFF
+            | 0x2C60..=0x2C7F
+            | 0xA720..=0xA7FF
+            | 0xAB30..=0xAB6F
+            | 0xFB00..=0xFB06
+            | 0x10780..=0x107BF
+            // Mathematical styled Latin and Greek letters (the block also
+            // contains digits and operators, excluded by `is_alphabetic`).
+            | 0x1D400..=0x1D7FF
+            | 0xFF21..=0xFF3A
+            | 0xFF41..=0xFF5A
+            // Greek and Greek Extended.
+            | 0x0370..=0x03FF
+            | 0x1F00..=0x1FFF
+            // Cyrillic, its supplements, and its extended blocks.
+            | 0x0400..=0x04FF
+            | 0x0500..=0x052F
+            | 0x1C80..=0x1C8F
+            | 0x1E030..=0x1E08F
+            | 0x2DE0..=0x2DFF
+            | 0xA640..=0xA69F
+            // Hebrew, including presentation forms.
+            | 0x0590..=0x05FF
+            | 0xFB1D..=0xFB4F
+            // Arabic, its supplements, extended blocks, and presentation forms.
+            | 0x0600..=0x06FF
+            | 0x0750..=0x077F
+            | 0x0870..=0x08FF
+            | 0x10EC0..=0x10EFF
+            // Arabic Mathematical Alphabetic Symbols.
+            | 0x1EE00..=0x1EEFF
+            | 0xFB50..=0xFDFF
+            | 0xFE70..=0xFEFF
+            // Devanagari and its extended blocks.
+            | 0x0900..=0x097F
+            | 0xA8E0..=0xA8FF
+            | 0x11B00..=0x11B5F
+    )
+}
+
+/// Whether `ch` is a non-alphabetic combining mark (`Mn`/`Mc`) or orthographic
+/// joiner (`U+200C` ZWNJ / `U+200D` ZWJ) that joins adjacent letters without
+/// adding alphabetic length.
+///
+/// Alphabetic spacing marks (such as Devanagari vowel matras) are matched by
+/// [`is_supported_script_alpha`] first and counted in `alpha_len`. This admits
+/// the remaining combining marks — Latin diacritics, Devanagari virāma
+/// (`U+094D`) and nukta (`U+093C`), Arabic harakat, Hebrew niqqud — plus
+/// ZWNJ/ZWJ, without admitting arbitrary `Format` (`Cf`) scalars.
+fn is_in_word_mark_or_joiner(ch: char) -> bool {
+    matches!(
+        ch.general_category(),
+        GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark
+    ) || matches!(ch, '\u{200C}' | '\u{200D}')
+}
+
+/// Whether `ch` is punctuation that can sit at a word's edge without changing
+/// the word: sentence punctuation across the supported scripts, quotes (ASCII,
+/// curly, and guillemets), brackets, ellipsis, and edge hyphens/dashes.
+///
+/// Interior hyphens (such as `kebab-case-identifier`) stay rejected because
+/// `trim_matches` strips only leading and trailing characters, and path/URI/
+/// email punctuation (`/`, `@`, `#`, `%`, `*`) is deliberately omitted.
+fn is_edge_punctuation(ch: char) -> bool {
+    matches!(
+        ch,
+        '.' | ','
+            | ';'
+            | ':'
+            | '!'
+            | '?'
+            | '"'
+            | '\''
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '<'
+            | '>'
+            | '-'
+            | '\u{00A1}' // ¡
+            | '\u{00BF}' // ¿
+            | '\u{0387}' // · (Greek ano teleia)
+            | '\u{060C}' // ، (Arabic comma)
+            | '\u{061B}' // ؛ (Arabic semicolon)
+            | '\u{061F}' // ؟ (Arabic question mark)
+            | '\u{0964}' // । (Devanagari danda)
+            | '\u{0965}' // ॥ (Devanagari double danda)
+            | '\u{2010}'
+            ..='\u{2015}' // ‐ ‑ ‒ – — ― (hyphens & dashes)
+            | '\u{2018}' // ‘
+            | '\u{2019}' // ’
+            | '\u{201A}' // ‚
+            | '\u{201B}' // ‛
+            | '\u{201C}' // “
+            | '\u{201D}' // ”
+            | '\u{201E}' // „
+            | '\u{201F}' // ‟
+            | '\u{2026}' // … (horizontal ellipsis)
+            | '\u{00AB}' // «
+            | '\u{00BB}' // »
+            | '\u{2039}' // ‹
+            | '\u{203A}' // ›
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The ratios a caller would carry in from the engine's signal pass.
+    const UPSTREAM: UpstreamWordSignals = UpstreamWordSignals {
+        fragmented_word_ratio: 0.25,
+        consecutive_repeat_ratio: 0.125,
+    };
+
+    fn analyze_page(word_texts: &[&str]) -> TextQualityEvidence {
+        TextQualityEvidence::analyze(word_texts, UPSTREAM)
+    }
+
+    /// Eight plain Latin words: the page shape every floor below is measured
+    /// against.
+    const PLAIN_WORDS: [&str; 8] = [
+        "quarterly",
+        "engineering",
+        "report",
+        "classification",
+        "documentation",
+        "review",
+        "analysis",
+        "summary",
+    ];
+
+    #[test]
+    fn a_plain_born_digital_page_reports_every_evidence_field() {
+        let evidence = analyze_page(&PLAIN_WORDS);
+        assert_eq!(evidence.fragmented_word_ratio, Some(0.25));
+        assert_eq!(evidence.consecutive_repeat_ratio, Some(0.125));
+        // 9 + 11 + 6 + 14 + 13 + 6 + 8 + 7 = 74 alphabetic scalars over 8 words.
+        assert_eq!(evidence.mean_word_length, Some(74.0 / 8.0));
+        // No word reaches the run-together length.
+        assert_eq!(evidence.run_together_ratio, Some(0.0));
+    }
+
+    #[test]
+    fn engine_word_strings_are_resplit_on_embedded_whitespace() {
+        let joined = [
+            "quarterly engineering",
+            "report classification",
+            "documentation review",
+            "analysis summary",
+        ];
+        assert_eq!(analyze_page(&joined), analyze_page(&PLAIN_WORDS));
+    }
+
+    #[test]
+    fn the_engine_word_floor_gates_only_the_passed_through_ratios() {
+        let seven_words = &PLAIN_WORDS[..7];
+        let evidence = analyze_page(seven_words);
+        assert_eq!(evidence.fragmented_word_ratio, None);
+        assert_eq!(evidence.consecutive_repeat_ratio, None);
+        // Word-shape evidence has its own floor and is unaffected.
+        assert!(evidence.mean_word_length.is_some());
+        assert!(evidence.run_together_ratio.is_some());
+    }
+
+    #[test]
+    fn every_supported_script_reports_word_shape_evidence() {
+        // The same eight-word page in each of the six scripts whose word shape
+        // carries signal.
+        let pages: [(&str, &str); 6] = [
+            ("latin", "documentation"),
+            ("cyrillic", "документация"),
+            ("greek", "τεκμηρίωση"),
+            ("arabic", "التوثيق"),
+            ("hebrew", "תיעוד"),
+            ("devanagari", "अभिलेखागार"),
+        ];
+        for (script, word) in pages {
+            let page = [word; 8];
+            let evidence = analyze_page(&page);
+            assert!(
+                evidence.mean_word_length.is_some(),
+                "{script}: mean word length must be reported"
+            );
+            assert!(
+                evidence.run_together_ratio.is_some(),
+                "{script}: run-together ratio must be reported"
+            );
+            assert!(
+                evidence.fragmented_word_ratio.is_some(),
+                "{script}: fragmented-word ratio must be reported"
+            );
+        }
+    }
+
+    #[test]
+    fn supported_scripts_include_extended_and_presentation_form_alphabets() {
+        // Real documents do not confine these scripts to their base Unicode
+        // blocks: dictionaries use IPA, PDF Arabic is often extracted in
+        // presentation forms, and fullwidth Latin occurs in CJK documents.
+        let pages: [(&str, &str); 6] = [
+            ("latin ipa", "ɐɐɐɐ"),
+            ("cyrillic extended-b", "ꙀꙀꙀꙀ"),
+            (
+                "arabic presentation forms-a",
+                "\u{FE8E}\u{FEB3}\u{FE98}\u{FEDF}",
+            ),
+            (
+                "arabic presentation forms-b",
+                "\u{FE8D}\u{FE91}\u{FE97}\u{FE9F}",
+            ),
+            (
+                "hebrew presentation forms",
+                "\u{FB1D}\u{FB1F}\u{FB2A}\u{FB2B}",
+            ),
+            ("fullwidth latin", "ＡＢＣＤ"),
+        ];
+        for (script, word) in pages {
+            let page = [word; 8];
+            let evidence = analyze_page(&page);
+            assert!(
+                evidence.mean_word_length.is_some(),
+                "{script}: supported-script word shape must be reported"
+            );
+            assert!(
+                evidence.fragmented_word_ratio.is_some(),
+                "{script}: supported-script fragmentation must be reported"
+            );
+        }
+    }
+
+    #[test]
+    fn mathematical_alphanumeric_symbols_keep_their_supported_scripts() {
+        // STEM PDFs commonly extract mathematical styled letters from this
+        // block. Styling does not change their Latin, Greek, or Arabic script.
+        let pages: [(&str, &str); 3] = [
+            ("mathematical latin", "\u{1D400}\u{1D401}\u{1D402}\u{1D403}"),
+            ("mathematical greek", "\u{1D6A8}\u{1D6A9}\u{1D6AA}\u{1D6AB}"),
+            (
+                "mathematical arabic",
+                "\u{1EE00}\u{1EE01}\u{1EE02}\u{1EE03}",
+            ),
+        ];
+        for (script, word) in pages {
+            let page = [word; 8];
+            let evidence = analyze_page(&page);
+            assert!(
+                evidence.mean_word_length.is_some(),
+                "{script}: supported-script word shape must be reported"
+            );
+            assert!(
+                evidence.fragmented_word_ratio.is_some(),
+                "{script}: supported-script fragmentation must be reported"
+            );
+            assert!(
+                evidence.run_together_ratio.is_some(),
+                "{script}: supported-script run-together evidence must be reported"
+            );
+        }
+    }
+
+    #[test]
+    fn non_word_script_pages_report_only_the_script_agnostic_ratio() {
+        // CJK, Thai, Lao, Khmer, Myanmar, and Tibetan have no space-delimited
+        // words, so word shape says nothing about their extraction quality;
+        // repeated tokens still do.
+        let pages: [(&str, &str); 8] = [
+            ("han", "文档分析"),
+            ("hiragana", "ぶんしょ"),
+            ("hangul", "문서분석"),
+            ("thai", "เอกสาร"),
+            ("lao", "ເອກະສານ"),
+            ("khmer", "ឯកសារ"),
+            ("myanmar", "စာရွက်"),
+            ("tibetan", "ཡིག་ཆ"),
+        ];
+        for (script, word) in pages {
+            let page = [word; 8];
+            let evidence = analyze_page(&page);
+            assert_eq!(
+                evidence.mean_word_length, None,
+                "{script}: word shape is not measured"
+            );
+            assert_eq!(
+                evidence.run_together_ratio, None,
+                "{script}: run-together is not measured"
+            );
+            assert_eq!(
+                evidence.fragmented_word_ratio, None,
+                "{script}: fragmentation is not measured"
+            );
+            assert_eq!(
+                evidence.consecutive_repeat_ratio,
+                Some(0.125),
+                "{script}: repeated tokens stay script-agnostic evidence"
+            );
+        }
+    }
+
+    #[test]
+    fn the_supported_script_share_boundary_is_ninety_percent() {
+        // Nine 9-scalar Latin words (81 supported scalars) against nine or ten
+        // single Han words: 81/90 == 0.90 is the floor, 81/91 is below it.
+        let mut at_floor: Vec<&str> = vec!["quarterly"; 9];
+        at_floor.extend(["文"; 9]);
+        let evidence = analyze_page(&at_floor);
+        assert_eq!(
+            evidence.mean_word_length,
+            Some(81.0 / 9.0),
+            "81/90 is exactly the 90% floor"
+        );
+
+        let mut below_floor: Vec<&str> = vec!["quarterly"; 9];
+        below_floor.extend(["文"; 10]);
+        let evidence = analyze_page(&below_floor);
+        assert_eq!(evidence.mean_word_length, None);
+        assert_eq!(evidence.run_together_ratio, None);
+        assert_eq!(evidence.fragmented_word_ratio, None);
+        assert_eq!(evidence.consecutive_repeat_ratio, Some(0.125));
+    }
+
+    #[test]
+    fn nfd_and_nfc_diacritics_measure_the_same_word_length() {
+        // The same four-scalar word in both normal forms: the combining acute
+        // accent joins the `e` and carries no length of its own.
+        let nfc = ["café", "documentation", "engineering", "classification"];
+        let nfd = [
+            "cafe\u{301}",
+            "documentation",
+            "engineering",
+            "classification",
+        ];
+        let nfc_evidence = analyze_page(&nfc);
+        let nfd_evidence = analyze_page(&nfd);
+        assert_eq!(nfc_evidence.mean_word_length, nfd_evidence.mean_word_length);
+        assert_eq!(
+            nfc_evidence.run_together_ratio,
+            nfd_evidence.run_together_ratio
+        );
+        assert!(nfc_evidence.mean_word_length.is_some());
+    }
+
+    #[test]
+    fn conjunct_bearing_devanagari_and_persian_zwnj_words_remain_eligible() {
+        // Devanagari conjuncts carry virama (U+094D, Mn) and nukta (U+093C, Mn),
+        // and Persian prose uses ZWNJ (U+200C): all remain length-free inside
+        // eligible words while fused conjunct words surface run-together ratio.
+        let hindi = [
+            "शिक्षा",
+            "कक्षा",
+            "प्रशिक्षण",
+            "कार्यक्रम",
+            "प्रशासन",
+            "संस्थान",
+            "अध्ययन",
+            "परीक्षण",
+        ];
+        let hindi_evidence = analyze_page(&hindi);
+        assert!(hindi_evidence.mean_word_length.is_some());
+        assert_eq!(hindi_evidence.run_together_ratio, Some(0.0));
+
+        let mut fused_hindi = hindi.to_vec();
+        fused_hindi.push("शिक्षणप्रशिक्षणकार्यक्रमप्रशिक्षण");
+        let fused_evidence = analyze_page(&fused_hindi);
+        assert!(fused_evidence.mean_word_length.is_some());
+        assert!(
+            fused_evidence
+                .run_together_ratio
+                .is_some_and(|ratio| ratio > 0.0),
+            "a fused conjunct-bearing word must contribute run-together evidence: {fused_evidence:?}"
+        );
+
+        // Nukta (U+093C) stays length-free, matching the unmarked base word.
+        let nukta_plain = ["फसल", "शिक्षा", "प्रशिक्षण", "कार्यक्रम", "प्रशासन", "संस्थान"];
+        let nukta_marked = ["फ़सल", "शिक्षा", "प्रशिक्षण", "कार्यक्रम", "प्रशासन", "संस्थान"];
+        assert_eq!(
+            analyze_page(&nukta_marked).mean_word_length,
+            analyze_page(&nukta_plain).mean_word_length,
+        );
+
+        // Persian ZWNJ (U+200C) and ZWJ (U+200D) stay eligible and length-free.
+        let persian_plain = [
+            "میخواهم",
+            "میروم",
+            "میگوید",
+            "کتابها",
+            "دانشگاه",
+            "برنامه",
+            "گزارش",
+            "تحلیل",
+        ];
+        let persian_zwnj = [
+            "می\u{200C}خواهم",
+            "می\u{200C}روم",
+            "می\u{200C}گوید",
+            "کتاب\u{200C}ها",
+            "دانشگاه",
+            "برنامه",
+            "گزارش",
+            "تحلیل",
+        ];
+        let zwnj_evidence = analyze_page(&persian_zwnj);
+        assert_eq!(
+            zwnj_evidence.mean_word_length,
+            analyze_page(&persian_plain).mean_word_length
+        );
+        assert_eq!(zwnj_evidence.run_together_ratio, Some(0.0));
+
+        // Arbitrary Cf format scalars (such as ZWSP U+200B or RLO U+202E) are
+        // still rejected rather than treated as orthographic joiners.
+        const BASE: &str = "internationalization"; // 20 scalars
+        for (label, token) in [
+            ("zero-width space", "docu\u{200B}mentation"),
+            ("rtl override", "docu\u{202E}mentation"),
+        ] {
+            let evidence = analyze_page(&[BASE, token]);
+            assert_eq!(
+                evidence.mean_word_length, None,
+                "{label}: arbitrary format scalar must stay rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn script_and_line_wrap_edge_punctuation_do_not_change_the_measurement() {
+        // Devanagari danda / double-danda.
+        let hindi_plain =
+            analyze_page(&["शिक्षा", "प्रशिक्षण", "कार्यक्रम", "प्रशासन", "संस्थान", "अध्ययन"]);
+        let hindi_punct = analyze_page(&[
+            "शिक्षा।",
+            "प्रशिक्षण॥",
+            "कार्यक्रम",
+            "प्रशासन।",
+            "संस्थान",
+            "अध्ययन॥",
+        ]);
+        assert_eq!(hindi_punct.mean_word_length, hindi_plain.mean_word_length);
+        assert!(hindi_plain.mean_word_length.is_some());
+
+        // Arabic comma, semicolon, and question mark.
+        let arabic_plain = analyze_page(&[
+            "التوثيق",
+            "التحليل",
+            "البرنامج",
+            "التقرير",
+            "المشروع",
+            "النظام",
+        ]);
+        let arabic_punct = analyze_page(&[
+            "التوثيق،",
+            "التحليل؛",
+            "البرنامج؟",
+            "التقرير،",
+            "المشروع؛",
+            "النظام؟",
+        ]);
+        assert_eq!(arabic_punct.mean_word_length, arabic_plain.mean_word_length);
+        assert!(arabic_plain.mean_word_length.is_some());
+
+        // Greek ano teleia, inverted Spanish punctuation, ellipsis, and edge
+        // hyphens/dashes (line-wrap hyphens trim at edges, while interior
+        // hyphens stay rejected).
+        let latin_plain = analyze_page(&[
+            "engineer",
+            "ing",
+            "quarterly",
+            "report",
+            "analysis",
+            "summary",
+        ]);
+        let latin_punct = analyze_page(&[
+            "engineer-",
+            "ing…",
+            "¡quarterly!",
+            "¿report?",
+            "—analysis—",
+            "summary\u{0387}",
+        ]);
+        assert_eq!(latin_punct.mean_word_length, latin_plain.mean_word_length);
+
+        // Interior-hyphen negative control: kebab-case identifiers stay excluded.
+        let with_kebab = analyze_page(&["internationalization", "kebab-case-identifier"]);
+        assert_eq!(with_kebab.mean_word_length, None);
+    }
+
+    #[test]
+    fn edge_punctuation_and_quotes_do_not_change_the_measurement() {
+        let plain = analyze_page(&[
+            "documentation",
+            "quarterly",
+            "engineering",
+            "report",
+            "classification",
+            "internationally",
+        ]);
+        let punctuated = analyze_page(&[
+            "(documentation)",
+            "\"quarterly\"",
+            "«engineering»,",
+            "report.",
+            "classification;",
+            "\u{2018}internationally\u{2019}!",
+        ]);
+        assert_eq!(punctuated.mean_word_length, plain.mean_word_length);
+        assert_eq!(punctuated.run_together_ratio, plain.run_together_ratio);
+        assert_eq!(
+            plain.mean_word_length,
+            Some(68.0 / 6.0),
+            "punctuation carries no length"
+        );
+    }
+
+    #[test]
+    fn identifiers_digits_and_hex_digests_are_not_eligible_words() {
+        // Every rejected token would carry the page from 20 to at least 24
+        // alphabetic scalars if it were counted, so `None` proves the token is
+        // excluded rather than merely too short.
+        const BASE: &str = "internationalization"; // 20 scalars
+        let rejected = [
+            ("digits inside", "abcdefghij1234567890"),
+            ("snake identifier", "user_identifier_name"),
+            ("path", "https://example.com/documentation"),
+            ("email", "someone@example.com"),
+            ("kebab identifier", "kebab-case-identifier"),
+            ("apostrophe", "don't"),
+            ("ascii hex digest", "deadbeefcafe"),
+        ];
+        for (label, token) in rejected {
+            let evidence = analyze_page(&[BASE, token]);
+            assert_eq!(
+                evidence.mean_word_length, None,
+                "{label}: {token} must not count as a word"
+            );
+            assert_eq!(
+                evidence.run_together_ratio, None,
+                "{label}: {token} must not count toward run-together length"
+            );
+        }
+
+        // The hex cutoff is inclusive: seven letters are vocabulary-shaped,
+        // eight are the digest/identifier shape the rule excludes.
+        let at_hex_floor = analyze_page(&[BASE, "deadbeef"]);
+        assert_eq!(at_hex_floor.mean_word_length, None);
+        let below_hex_floor = analyze_page(&[BASE, "deadbee"]);
+        assert_eq!(below_hex_floor.mean_word_length, Some(27.0 / 2.0));
+
+        // The same base plus a plain word clears the floor.
+        let control = analyze_page(&[BASE, "documentation"]);
+        assert_eq!(control.mean_word_length, Some(33.0 / 2.0));
+    }
+
+    #[test]
+    fn the_eligible_alpha_floor_gates_the_length_metrics() {
+        // 13 + 9 + 1 = 23 alphabetic scalars: immediately below the floor.
+        let short_page = analyze_page(&["documentation", "quarterly", "a"]);
+        assert_eq!(short_page.mean_word_length, None);
+        assert_eq!(short_page.run_together_ratio, None);
+
+        // Replacing the one-scalar word with two scalars reaches exactly 24.
+        let at_floor = analyze_page(&["documentation", "quarterly", "ab"]);
+        assert_eq!(at_floor.mean_word_length, Some(24.0 / 3.0));
+        assert_eq!(at_floor.run_together_ratio, Some(0.0));
+    }
+
+    #[test]
+    fn run_together_ratio_is_character_weighted_not_token_weighted() {
+        // Two 20-plus-scalar compounds among six short words: a token-weighted
+        // ratio would read 2/8, the character-weighted one 73/94.
+        let page = [
+            "Rechtsschutzversicherungsgesellschaften", // 39
+            "Donaudampfschifffahrtsgesellschaft",      // 34
+            "the",
+            "and",
+            "for",
+            "with",
+            "from",
+            "this",
+        ];
+        let evidence = analyze_page(&page);
+        assert_eq!(evidence.mean_word_length, Some(94.0 / 8.0));
+        let ratio = evidence.run_together_ratio.expect("page clears the floor");
+        assert!(
+            (ratio - 73.0 / 94.0).abs() < 1e-6,
+            "expected 73/94 character-weighted, got {ratio}"
+        );
+        assert!(
+            (ratio - 2.0 / 8.0).abs() > 0.4,
+            "a token-weighted ratio must not satisfy the character-weighted one"
+        );
+    }
+
+    #[test]
+    fn run_together_threshold_is_twenty_alphabetic_scalars() {
+        let evidence = analyze_page(&["uuuuuuuuuuuuuuuuuuu", "zzzzzzzzzzzzzzzzzzzz"]);
+        assert_eq!(evidence.mean_word_length, Some(39.0 / 2.0));
+        assert_eq!(evidence.run_together_ratio, Some(20.0 / 39.0));
+    }
+
+    #[test]
+    fn reocr_needs_sufficient_image_coverage_beneath_an_invisible_text_layer() {
+        assert!(invisible_text_masks_scanned_page(true, 0.50, 0.50));
+        assert!(invisible_text_masks_scanned_page(true, 0.72, 1.0));
+        // Below either threshold the page is a real text layer over an image.
+        assert!(!invisible_text_masks_scanned_page(true, 0.49, 0.99));
+        assert!(!invisible_text_masks_scanned_page(true, 0.99, 0.49));
+        // A page the engine already reads as a scan needs no promotion.
+        assert!(!invisible_text_masks_scanned_page(false, 0.99, 1.0));
+    }
+
+    // --- column layout ---------------------------------------------------
+
+    /// The body font size every layout fixture is set in.
+    const BODY_FONT_PT: f32 = 10.0;
+
+    /// The body line every column fixture is built from: 26 alphabetic scalars
+    /// across three words, past every per-row floor.
+    const BODY_LINE: &str = "quarterly engineering report";
+
+    /// A Letter page frame: 612 × 792 pt, upright.
+    const LETTER: PdfPageFrame = PdfPageFrame {
+        visible: (0.0, 0.0, 612.0, 792.0),
+        rotation: 0,
+    };
+
+    /// One upright body run at `x`, baseline `y`, `width` wide.
+    fn run(text: &'static str, x: f32, y: f32, width: f32) -> SpanInput<'static> {
+        SpanInput {
+            text,
+            font_name: "Helvetica",
+            bbox: (x, y, width, BODY_FONT_PT),
+            font_size: BODY_FONT_PT,
+            is_bold: false,
+            is_italic: false,
+            rotation_degrees: 0.0,
+            is_artifact: false,
+            wmode: 0,
+        }
+    }
+
+    /// A run at `x`, baseline `y`, `width` wide, set at `font_size` points.
+    fn sized_run(
+        text: &'static str,
+        x: f32,
+        y: f32,
+        width: f32,
+        font_size: f32,
+    ) -> SpanInput<'static> {
+        SpanInput {
+            font_size,
+            ..run(text, x, y, width)
+        }
+    }
+
+    /// `rows` baselines of 12 pt pitch, one left and one right run each.
+    fn two_column_body(rows: usize) -> Vec<SpanInput<'static>> {
+        let mut spans = Vec::new();
+        for row in 0..rows {
+            let y = 700.0 - 12.0 * row as f32;
+            spans.push(run(BODY_LINE, 50.0, y, 200.0));
+            spans.push(run(BODY_LINE, 320.0, y, 200.0));
+        }
+        spans
+    }
+
+    /// `rows` baselines of uniform 12 pt pitch at the left margin: a verified
+    /// single column.
+    fn single_column_body(rows: usize) -> Vec<SpanInput<'static>> {
+        (0..rows)
+            .map(|row| run(BODY_LINE, 72.0, 700.0 - 12.0 * row as f32, 468.0))
+            .collect()
+    }
+
+    /// Assert `order` visits every span index exactly once.
+    fn assert_full_permutation(order: &[usize], span_count: usize) {
+        assert_eq!(order.len(), span_count, "every span appears exactly once");
+        let mut seen = vec![false; span_count];
+        for &index in order {
+            assert!(index < span_count, "index {index} out of range");
+            assert!(!seen[index], "index {index} appears twice");
+            seen[index] = true;
+        }
+    }
+
+    #[test]
+    fn column_layout_shape_is_the_published_six_fields() {
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<ColumnLayout>();
+
+        let layout = ColumnLayout {
+            column_count: 2,
+            gutter: Some((250.0, 320.0)),
+            left_line_count: 6,
+            right_line_count: 5,
+            vertical_overlap_ratio: Some(0.75),
+            crossing_ratio: Some(0.125),
+        };
+        let ColumnLayout {
+            column_count,
+            gutter,
+            left_line_count,
+            right_line_count,
+            vertical_overlap_ratio,
+            crossing_ratio,
+        } = layout;
+        assert_eq!(column_count, 2);
+        assert_eq!(gutter, Some((250.0, 320.0)));
+        assert_eq!(left_line_count, 6);
+        assert_eq!(right_line_count, 5);
+        assert_eq!(vertical_overlap_ratio, Some(0.75));
+        assert_eq!(crossing_ratio, Some(0.125));
+    }
+
+    #[test]
+    fn a_verified_two_column_page_reports_the_gutter_and_reads_column_by_column() {
+        let mut spans = two_column_body(6);
+        // Spans are placed below the banner; the banner leads the permutation.
+        spans.insert(
+            0,
+            run(
+                "page heading across the whole text block",
+                50.0,
+                720.0,
+                400.0,
+            ),
+        );
+
+        let analysis = analyze_page_spans(&LETTER, &spans).expect("a two-column page");
+        assert_eq!(analysis.columns.column_count, 2);
+        assert_eq!(analysis.columns.gutter, Some((250.0, 320.0)));
+        assert_eq!(analysis.columns.left_line_count, 6);
+        assert_eq!(analysis.columns.right_line_count, 6);
+        assert_eq!(
+            analysis.columns.vertical_overlap_ratio,
+            Some(1.0),
+            "both columns run the same height"
+        );
+        assert!(
+            analysis
+                .columns
+                .crossing_ratio
+                .is_some_and(|ratio| ratio > 0.0)
+        );
+        assert_full_permutation(&analysis.visual_order, spans.len());
+        assert_eq!(
+            analysis.visual_order,
+            vec![0, 1, 3, 5, 7, 9, 11, 2, 4, 6, 8, 10, 12],
+            "banner, then column one top to bottom, then column two"
+        );
+    }
+
+    #[test]
+    fn a_tight_gutter_still_reads_as_two_columns() {
+        // 18 pt, 13.6 pt (InDesign/sub-14 pt), and 10 pt (LaTeX default)
+        // gutters all clear the 9 pt corridor floor without being fused by
+        // intra-row merging.
+        for gutter_width in [18.0f32, 13.6, 10.0] {
+            let mut spans = Vec::new();
+            for row in 0..6 {
+                let y = 700.0 - 12.0 * row as f32;
+                spans.push(run(BODY_LINE, 50.0, y, 200.0));
+                spans.push(run(BODY_LINE, 250.0 + gutter_width, y, 200.0));
+            }
+            let analysis = analyze_page_spans(&LETTER, &spans)
+                .unwrap_or_else(|| panic!("expected two columns at {gutter_width} pt gutter"));
+            assert_eq!(analysis.columns.column_count, 2, "gutter {gutter_width} pt");
+            assert_eq!(
+                analysis.columns.gutter,
+                Some((250.0, 250.0 + gutter_width)),
+                "gutter {gutter_width} pt"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sub_floor_gutter_declines_instead_of_claiming_one_column() {
+        // A 7.5 pt gutter between two full body columns is narrower than the
+        // 9 pt corridor floor and wider than the 6.5 pt intra-row merge cap at
+        // 10 pt font size: it must decline (`None`) so callers fall back to raw
+        // rather than interleaving two columns as a verified single column.
+        let mut spans = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            spans.push(run(BODY_LINE, 50.0, y, 200.0));
+            spans.push(run(BODY_LINE, 257.5, y, 200.0));
+        }
+        assert_eq!(analyze_page_spans(&LETTER, &spans), None);
+        assert_eq!(render_visual_page_text(&LETTER, &spans), None);
+
+        // A sub-floor central gap beside a confirmed right-aligned rail is
+        // still rescued as a single column by `single_column_guard`.
+        let mut rail_spans = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            rail_spans.push(run(BODY_LINE, 50.0, y, 200.0));
+            rail_spans.push(run("12", 257.5, y, 25.0));
+        }
+        let rail = analyze_page_spans(&LETTER, &rail_spans).expect("narrow rail still rescues");
+        assert_eq!(rail.columns.column_count, 1);
+        assert_eq!(rail.columns.left_line_count, 6);
+
+        // One wide corridor plus one narrow central-band corridor is ambiguous
+        // and declines fail-closed.
+        let mut mixed_corridors = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            mixed_corridors.push(run(BODY_LINE, 50.0, y, 150.0));
+            mixed_corridors.push(run(BODY_LINE, 207.5, y, 150.0));
+            mixed_corridors.push(run(BODY_LINE, 380.0, y, 150.0));
+        }
+        assert_eq!(analyze_page_spans(&LETTER, &mixed_corridors), None);
+
+        // An off-band gap (left hanging-indent margin below 20% of content
+        // width, centre = 58 < 122.4) is ignored and stays a single column.
+        let mut hanging = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            hanging.push(run("•", 50.0, y, 5.0));
+            hanging.push(run(BODY_LINE, 63.0, y, 200.0));
+        }
+        let hanging_analysis =
+            analyze_page_spans(&LETTER, &hanging).expect("off-band hanging indent is one column");
+        assert_eq!(hanging_analysis.columns.column_count, 1);
+        assert_eq!(hanging_analysis.columns.left_line_count, 6);
+    }
+
+    #[test]
+    fn a_sub_merge_cap_gutter_declines_without_false_single_column_declines() {
+        // Two 150 pt columns separated by 5.6 pt (below the 6.5 pt merge cap at
+        // 10 pt type) under a crossing banner: intra-row merging bridges the
+        // gutter, and the unmerged raw-span check must decline rather than
+        // publishing a false single-column verdict.
+        let mut fused_with_banner = vec![
+            run("annual review of the quarterly", 50.0, 720.0, 131.0),
+            run(
+                "engineering program across both columns and the appendix",
+                187.0,
+                720.0,
+                266.0,
+            ),
+        ];
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            fused_with_banner.push(run(BODY_LINE, 50.0, y, 153.4));
+            fused_with_banner.push(run(BODY_LINE, 209.0, y, 153.4));
+        }
+        assert_eq!(analyze_page_spans(&LETTER, &fused_with_banner), None);
+        assert_eq!(render_visual_page_text(&LETTER, &fused_with_banner), None);
+
+        // Two 200 pt columns separated by 5.0 pt: the fused row is 405 pt wide
+        // (above the 367.2 pt banner threshold), so every merged segment is
+        // flagged as a banner; the raw-span fallback still catches the corridor.
+        let mut wide_fused = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            wide_fused.push(run(BODY_LINE, 50.0, y, 200.0));
+            wide_fused.push(run(BODY_LINE, 255.0, y, 200.0));
+        }
+        assert_eq!(analyze_page_spans(&LETTER, &wide_fused), None);
+
+        // A genuine single-column page with an aligned word-space gap between
+        // short runs (neither side clears the column body floor) stays one column.
+        let mut short_split = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            short_split.push(sized_run("engineering", 72.0, y, 64.7, 12.0));
+            short_split.push(sized_run("super word", 141.0, y, 43.7, 12.0));
+        }
+        let split_analysis =
+            analyze_page_spans(&LETTER, &short_split).expect("short split words stay one column");
+        assert_eq!(split_analysis.columns.column_count, 1);
+        assert_eq!(split_analysis.columns.left_line_count, 6);
+
+        // A narrow rail fused 5.0 pt beside prose stays a single column.
+        let mut fused_rail = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            fused_rail.push(run(BODY_LINE, 50.0, y, 200.0));
+            fused_rail.push(run("12", 255.0, y, 25.0));
+        }
+        let rail_analysis =
+            analyze_page_spans(&LETTER, &fused_rail).expect("narrow fused rail stays one column");
+        assert_eq!(rail_analysis.columns.column_count, 1);
+        assert_eq!(rail_analysis.columns.left_line_count, 6);
+    }
+
+    #[test]
+    fn banner_bearing_single_column_reports_identical_line_count_on_empty_and_guard_paths() {
+        // Multi-span banner (2 runs 5 pt apart -> 1 crossing row) + 6 body rows
+        // clears the 8-span floor on both paths and reports 7 rows on both.
+        let mut no_corridor = vec![
+            run("page heading across the", 50.0, 720.0, 220.0),
+            run("whole text block", 275.0, 720.0, 175.0),
+        ];
+        for row in 0..6 {
+            no_corridor.push(run(BODY_LINE, 50.0, 700.0 - 12.0 * row as f32, 300.0));
+        }
+        let empty_path =
+            analyze_page_spans(&LETTER, &no_corridor).expect("banner + body is one column");
+        assert_eq!(empty_path.columns.column_count, 1);
+        assert_eq!(empty_path.columns.left_line_count, 7);
+
+        // Same banner + 6 body rows with a right-aligned rail (guard path) -> 7 body rows.
+        let mut with_rail = no_corridor;
+        for row in 0..6 {
+            with_rail.push(run("12", 560.0, 700.0 - 12.0 * row as f32, 25.0));
+        }
+        let guard_path =
+            analyze_page_spans(&LETTER, &with_rail).expect("banner + rail is one column");
+        assert_eq!(guard_path.columns.column_count, 1);
+        assert_eq!(
+            guard_path.columns.left_line_count, empty_path.columns.left_line_count,
+            "banner-bearing single-column pages must report the same left_line_count on both paths"
+        );
+    }
+
+    #[test]
+    fn every_two_column_validation_gate_rejects_a_targeted_fixture() {
+        // Control: symmetric 6-row two-column page passes all gates.
+        let control = analyze_page_spans(&LETTER, &two_column_body(6))
+            .expect("baseline two-column page must accept");
+        assert_eq!(control.columns.column_count, 2);
+
+        // 1. MIN_SIDE_ROWS (< 3 rows on one side; right is body-sized so rail guard declines).
+        let mut few_rows = Vec::new();
+        for row in 0..6 {
+            few_rows.push(run(BODY_LINE, 50.0, 700.0 - 12.0 * row as f32, 200.0));
+        }
+        for row in 0..2 {
+            few_rows.push(run(BODY_LINE, 320.0, 700.0 - 12.0 * row as f32, 200.0));
+        }
+
+        // 2. MIN_SIDE_ALPHA_CHARS (left has 6 rows = 156 alpha, right has 3 rows of 26 = 78 < 80,
+        //    aligned at top/mid/bottom so overlap = 1.0, line balance = 0.50 >= 0.25, median = 26 >= 20,
+        //    width = 200 >= 60, and right alpha share = 78/234 = 0.33 so rail guard declines).
+        let mut low_side_alpha = Vec::new();
+        for row in 0..6 {
+            low_side_alpha.push(run(BODY_LINE, 50.0, 700.0 - 12.0 * row as f32, 200.0));
+        }
+        for row in [0usize, 2, 5] {
+            low_side_alpha.push(run(BODY_LINE, 320.0, 700.0 - 12.0 * row as f32, 200.0));
+        }
+
+        // 3. MIN_SIDE_MEDIAN_ALPHA_CHARS (6 rows of 18 alpha chars = 108 >= 80, width 200 >= 60,
+        //    symmetric so all balances = 1.0 and rail guard declines, only median 18 < 20 fails).
+        let short_line = "quarterly engineer"; // 17 alpha chars, 17 < 20, 6 * 17 = 102 >= 80
+        let mut low_median_alpha = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            low_median_alpha.push(run(short_line, 50.0, y, 200.0));
+            low_median_alpha.push(run(short_line, 320.0, y, 200.0));
+        }
+
+        // 4. MIN_SIDE_MEDIAN_WIDTH_PT (6 rows of BODY_LINE at 55 pt width < 60 pt on both sides;
+        //    all counts/balances/overlap clear, only median width fails).
+        let mut narrow_width = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            narrow_width.push(run(BODY_LINE, 50.0, y, 55.0));
+            narrow_width.push(run(BODY_LINE, 320.0, y, 55.0));
+        }
+
+        // 5. MIN_LINE_BALANCE (13 left rows vs 3 right rows -> 3/13 = 0.231 < 0.25;
+        //    right rows carry 30 alpha chars each = 90 >= 80, overlap = 1.0, char balance = 90/338 = 0.266 >= 0.20,
+        //    width balance = 1.0, prose share = 338/428 = 0.79 < 0.80 so rail guard declines).
+        let mut line_imbalance = Vec::new();
+        for row in 0..13 {
+            line_imbalance.push(run(BODY_LINE, 50.0, 700.0 - 12.0 * row as f32, 200.0));
+        }
+        let dense_line = "quarterly engineering report data"; // 30 alpha chars
+        for row in [0usize, 6, 12] {
+            line_imbalance.push(run(dense_line, 320.0, 700.0 - 12.0 * row as f32, 200.0));
+        }
+
+        // 6. MIN_CHAR_BALANCE (left 6 rows * 110 alpha = 660, right 6 rows * 20 alpha = 120;
+        //    120/660 = 0.182 < 0.20; all other floors pass; right has 20 chars >= MAX_RAIL_CHARS_PER_ROW
+        //    so rail guard declines).
+        let long_left = "quarterly engineering report covering architecture documentation analysis verification benchmarks summary reviews"; // 104 alpha
+        let min_right = "engineeringanalysisx"; // 20 alpha, 20 chars
+        let mut char_imbalance = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            char_imbalance.push(run(long_left, 50.0, y, 200.0));
+            char_imbalance.push(run(min_right, 320.0, y, 200.0));
+        }
+
+        // 7. MIN_WIDTH_BALANCE (left width 250 pt vs right width 60 pt -> 60/250 = 0.24 < 0.25;
+        //    both sides clear 60 pt floor and carry BODY_LINE so alpha/line/overlap are 1.0).
+        let mut width_imbalance = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            width_imbalance.push(run(BODY_LINE, 50.0, y, 250.0));
+            width_imbalance.push(run(BODY_LINE, 360.0, y, 60.0));
+        }
+
+        // 8. MIN_VERTICAL_OVERLAP (left at y=700..640, right at y=630..570 -> overlap = 0.0 <= 0.50).
+        let mut low_overlap = Vec::new();
+        for row in 0..6 {
+            low_overlap.push(run(BODY_LINE, 50.0, 700.0 - 12.0 * row as f32, 200.0));
+            low_overlap.push(run(BODY_LINE, 320.0, 620.0 - 12.0 * row as f32, 200.0));
+        }
+
+        // 9. MAX_CROSSING_RATIO (6 two-column rows = 312 alpha + 4 banner rows * 32 alpha = 128 alpha;
+        //    crossing_ratio = 128/440 = 0.291 > 0.25).
+        let mut heavy_crossing = two_column_body(6);
+        for banner in 0..4 {
+            heavy_crossing.push(run(
+                "annual quarterly engineering program review",
+                50.0,
+                760.0 - 12.0 * banner as f32,
+                400.0,
+            ));
+        }
+
+        // 10. crossing_rows_mix_body (crossing row carrying >= 20 alpha narrow segments on BOTH
+        //     sides of the gutter centre = 285.0, while crossing_ratio = 78/390 = 0.20 <= 0.25).
+        let mut mixed_crossing = two_column_body(6);
+        mixed_crossing.push(run(BODY_LINE, 10.0, 720.0, 100.0));
+        mixed_crossing.push(run(BODY_LINE, 120.0, 720.0, 370.0));
+        // Control: with only one side's narrow run beside the banner, the page accepts.
+        assert_eq!(
+            analyze_page_spans(&LETTER, &mixed_crossing)
+                .expect("one-sided narrow run beside a banner does not mix both body sides")
+                .columns
+                .column_count,
+            2
+        );
+        mixed_crossing.push(run(BODY_LINE, 500.0, 720.0, 100.0));
+
+        let cases: [(&str, Vec<SpanInput<'static>>); 10] = [
+            ("MIN_SIDE_ROWS", few_rows),
+            ("MIN_SIDE_ALPHA_CHARS", low_side_alpha),
+            ("MIN_SIDE_MEDIAN_ALPHA_CHARS", low_median_alpha),
+            ("MIN_SIDE_MEDIAN_WIDTH_PT", narrow_width),
+            ("MIN_LINE_BALANCE", line_imbalance),
+            ("MIN_CHAR_BALANCE", char_imbalance),
+            ("MIN_WIDTH_BALANCE", width_imbalance),
+            ("MIN_VERTICAL_OVERLAP", low_overlap),
+            ("MAX_CROSSING_RATIO", heavy_crossing),
+            ("crossing_rows_mix_body", mixed_crossing),
+        ];
+        for (gate, spans) in cases {
+            assert_eq!(
+                analyze_page_spans(&LETTER, &spans),
+                None,
+                "gate {gate} must reject its targeted fixture"
+            );
+        }
+    }
+
+    #[test]
+    fn a_multi_span_banner_flushes_both_columns_before_it_appears() {
+        // One logical title split into two runs 5 pt apart: the row merge
+        // fuses them into a single crossing band.
+        let mut spans = two_column_body(6);
+        spans.insert(0, run("page heading across the", 50.0, 720.0, 220.0));
+        spans.insert(1, run("whole text block", 275.0, 720.0, 175.0));
+
+        let analysis = analyze_page_spans(&LETTER, &spans).expect("a two-column page");
+        assert_eq!(analysis.columns.column_count, 2);
+        assert_full_permutation(&analysis.visual_order, spans.len());
+        assert_eq!(
+            analysis.visual_order,
+            vec![0, 1, 2, 4, 6, 8, 10, 12, 3, 5, 7, 9, 11, 13],
+            "both banner runs first, then column one, then column two"
+        );
+    }
+
+    #[test]
+    fn a_mid_page_banner_flushes_the_preceding_columns_before_it_appears() {
+        let mut spans = two_column_body(6);
+        spans.push(run("page heading across the", 50.0, 680.0, 220.0));
+        spans.push(run("whole text block", 275.0, 680.0, 175.0));
+
+        let analysis = analyze_page_spans(&LETTER, &spans).expect("a two-column page");
+        assert_eq!(analysis.columns.column_count, 2);
+        assert_full_permutation(&analysis.visual_order, spans.len());
+        assert_eq!(
+            analysis.visual_order,
+            vec![0, 2, 1, 3, 12, 13, 4, 6, 8, 10, 5, 7, 9, 11],
+            "each accumulated column flushes before the banner; later columns follow it"
+        );
+    }
+
+    #[test]
+    fn a_single_column_page_of_full_width_lines_is_verified_as_one_column() {
+        let spans = single_column_body(8);
+        let analysis = analyze_page_spans(&LETTER, &spans).expect("a single column");
+        assert_eq!(analysis.columns.column_count, 1);
+        assert_eq!(analysis.columns.gutter, None);
+        assert_eq!(analysis.columns.left_line_count, 8);
+        assert_eq!(analysis.columns.right_line_count, 0);
+        assert_eq!(analysis.columns.vertical_overlap_ratio, None);
+        assert_eq!(analysis.columns.crossing_ratio, None);
+        assert_eq!(analysis.visual_order, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn a_single_column_page_of_short_lines_is_verified_as_one_column() {
+        // No corridor exists inside one column of short lines either.
+        let spans: Vec<SpanInput<'static>> = (0..8)
+            .map(|row| run(BODY_LINE, 72.0, 700.0 - 12.0 * row as f32, 200.0))
+            .collect();
+        let analysis = analyze_page_spans(&LETTER, &spans).expect("a single column");
+        assert_eq!(analysis.columns.column_count, 1);
+        assert_eq!(analysis.columns.left_line_count, 8);
+    }
+
+    #[test]
+    fn a_right_aligned_rail_is_a_single_column_with_each_value_beside_its_entry() {
+        // Prose on the left, page numbers against the right margin on the same
+        // baselines: a failed two-column candidate that is a rail, not a
+        // second column.
+        let mut spans = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            spans.push(run(BODY_LINE, 50.0, y, 300.0));
+            spans.push(run("12", 560.0, y, 25.0));
+        }
+        let analysis = analyze_page_spans(&LETTER, &spans).expect("a rail is not two columns");
+        assert_eq!(analysis.columns.column_count, 1);
+        assert_eq!(analysis.columns.gutter, None);
+        assert_eq!(
+            analysis.columns.left_line_count, 6,
+            "the prose rows are the body"
+        );
+        assert_eq!(
+            analysis.visual_order,
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            "each row is emitted left to right, keeping the value beside its entry"
+        );
+    }
+
+    #[test]
+    fn an_indented_marker_column_is_a_single_column_whatever_its_baselines() {
+        // Three list items of three wrapped lines each, with the markers set
+        // 4 pt off the text baselines (a vertically centred bullet): the rail
+        // rule cannot claim them, the standalone-marker rule does.
+        let text_baselines = [
+            700.0f32, 688.0, 676.0, 660.0, 648.0, 636.0, 620.0, 608.0, 596.0,
+        ];
+        for marker in ["•", "1.", "1)", "(1)", "a)", "(a)"] {
+            let mut spans: Vec<SpanInput<'static>> = text_baselines
+                .iter()
+                .map(|&y| run(BODY_LINE, 200.0, y, 300.0))
+                .collect();
+            for y in [684.0f32, 644.0, 604.0] {
+                spans.push(run(marker, 180.0, y, 6.0));
+            }
+            let analysis =
+                analyze_page_spans(&LETTER, &spans).expect("a marker column is one column");
+            assert_eq!(analysis.columns.column_count, 1, "marker {marker:?}");
+            assert_eq!(
+                analysis.columns.left_line_count, 9,
+                "marker {marker:?}: the prose rows are the body"
+            );
+            assert_full_permutation(&analysis.visual_order, spans.len());
+            assert_eq!(
+                analysis.visual_order,
+                vec![0, 1, 9, 2, 3, 4, 10, 5, 6, 7, 11, 8],
+                "marker {marker:?}: rows top to bottom, left to right"
+            );
+        }
+    }
+
+    #[test]
+    fn bare_numbers_do_not_qualify_as_an_ordered_marker_column() {
+        let text_baselines = [
+            700.0f32, 688.0, 676.0, 660.0, 648.0, 636.0, 620.0, 608.0, 596.0,
+        ];
+        let mut spans: Vec<SpanInput<'static>> = text_baselines
+            .iter()
+            .map(|&y| run(BODY_LINE, 200.0, y, 300.0))
+            .collect();
+        for y in [684.0f32, 644.0, 604.0] {
+            spans.push(run("2026", 160.0, y, 20.0));
+        }
+
+        assert_eq!(
+            analyze_page_spans(&LETTER, &spans),
+            None,
+            "an unadorned year is not a list marker, and the offset rows are not an aligned rail"
+        );
+    }
+
+    #[test]
+    fn a_failed_candidate_that_is_no_rail_yields_no_layout() {
+        // A narrow right run of body-sized prose under the three-row floor:
+        // neither a second column nor a rail, so the page reports nothing
+        // rather than guessing a single column.
+        let mut spans = Vec::new();
+        for row in 0..6 {
+            spans.push(run(BODY_LINE, 50.0, 700.0 - 12.0 * row as f32, 300.0));
+        }
+        for row in 0..2 {
+            spans.push(run(
+                "the quarterly engineering report covers documentation review analysis summaries",
+                402.0,
+                700.0 - 12.0 * row as f32,
+                300.0,
+            ));
+        }
+        assert_eq!(analyze_page_spans(&LETTER, &spans), None);
+    }
+
+    #[test]
+    fn a_rotated_page_yields_no_layout() {
+        let rotated = PdfPageFrame {
+            visible: LETTER.visible,
+            rotation: 90,
+        };
+        assert_eq!(
+            analyze_page_spans(&rotated, &two_column_body(6)),
+            None,
+            "a page rotation the detector cannot reason about"
+        );
+    }
+
+    #[test]
+    fn a_rotated_run_yields_no_layout_but_a_rotated_artifact_does_not() {
+        let mut spans = two_column_body(6);
+        let mut rotated = run(BODY_LINE, 50.0, 600.0, 200.0);
+        rotated.rotation_degrees = 45.0;
+        spans.push(rotated);
+        assert_eq!(analyze_page_spans(&LETTER, &spans), None);
+
+        // The same run declared an artifact is page furniture, not body flow.
+        let mut artifact = run(BODY_LINE, 50.0, 600.0, 200.0);
+        artifact.rotation_degrees = 90.0;
+        artifact.is_artifact = true;
+        let mut spans = two_column_body(6);
+        spans.push(artifact);
+        let analysis = analyze_page_spans(&LETTER, &spans).expect("artifact runs are not rows");
+        assert_eq!(analysis.columns.column_count, 2);
+        assert_full_permutation(&analysis.visual_order, spans.len());
+        assert_eq!(
+            analysis.visual_order.last(),
+            Some(&12),
+            "the artifact tails the permutation in engine order"
+        );
+    }
+
+    #[test]
+    fn an_inked_vertical_run_yields_no_layout() {
+        let mut spans = two_column_body(6);
+        let mut vertical = run("tategaki", 550.0, 400.0, 24.0);
+        vertical.wmode = 1;
+        spans.push(vertical);
+        assert_eq!(analyze_page_spans(&LETTER, &spans), None);
+
+        // A whitespace-only run carries no ink, so its writing mode says
+        // nothing about the page; it separates no row either, so it tails the
+        // permutation while still appearing in it exactly once.
+        let mut inkless = run("   ", 550.0, 400.0, 24.0);
+        inkless.wmode = 1;
+        let mut spans = two_column_body(6);
+        spans.push(inkless);
+        let analysis = analyze_page_spans(&LETTER, &spans).expect("inkless runs are not rows");
+        assert_full_permutation(&analysis.visual_order, spans.len());
+        assert_eq!(analysis.visual_order.last(), Some(&12));
+    }
+
+    #[test]
+    fn non_finite_or_degenerate_geometry_yields_no_layout_without_panicking() {
+        let cases: [(&str, SpanInput<'static>); 5] = [
+            (
+                "non-finite origin",
+                SpanInput {
+                    bbox: (f32::NAN, 700.0, 200.0, BODY_FONT_PT),
+                    ..run(BODY_LINE, 50.0, 700.0, 200.0)
+                },
+            ),
+            (
+                "infinite extent",
+                SpanInput {
+                    bbox: (50.0, f32::INFINITY, 200.0, BODY_FONT_PT),
+                    ..run(BODY_LINE, 50.0, 700.0, 200.0)
+                },
+            ),
+            (
+                "zero width",
+                SpanInput {
+                    bbox: (50.0, 700.0, 0.0, BODY_FONT_PT),
+                    ..run(BODY_LINE, 50.0, 700.0, 200.0)
+                },
+            ),
+            (
+                "zero font size",
+                SpanInput {
+                    font_size: 0.0,
+                    ..run(BODY_LINE, 50.0, 700.0, 200.0)
+                },
+            ),
+            (
+                "nonempty whitespace with non-finite geometry",
+                SpanInput {
+                    text: " ",
+                    bbox: (f32::NAN, 700.0, 200.0, BODY_FONT_PT),
+                    ..run(BODY_LINE, 50.0, 700.0, 200.0)
+                },
+            ),
+        ];
+        for (label, bad) in cases {
+            let mut spans = two_column_body(6);
+            spans.push(bad);
+            assert_eq!(analyze_page_spans(&LETTER, &spans), None, "{label}");
+        }
+    }
+
+    #[test]
+    fn a_dense_grid_yields_no_layout() {
+        // Three columns present two corridors: ambiguous, so no layout at all.
+        let mut spans = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            for x in [50.0f32, 230.0, 410.0] {
+                spans.push(run(BODY_LINE, x, y, 150.0));
+            }
+        }
+        assert_eq!(analyze_page_spans(&LETTER, &spans), None);
+    }
+
+    #[test]
+    fn pages_below_the_span_and_row_floors_yield_no_layout() {
+        // Four rows of two columns: eight spans (at the span floor) but only
+        // four visual rows.
+        assert_eq!(analyze_page_spans(&LETTER, &two_column_body(4)), None);
+        // Three rows of two columns: six spans, under the span floor too.
+        assert_eq!(analyze_page_spans(&LETTER, &two_column_body(3)), None);
+    }
+
+    #[test]
+    fn a_page_too_narrow_for_two_columns_yields_no_layout() {
+        let narrow = PdfPageFrame {
+            visible: (0.0, 0.0, 90.0, 792.0),
+            rotation: 0,
+        };
+        assert_eq!(analyze_page_spans(&narrow, &two_column_body(6)), None);
+    }
+
+    // --- visual-mode text -------------------------------------------------
+
+    /// Two 10 pt runs whose boxes abut, then a gap `gap` wide between them.
+    fn kerning_pair(left: &'static str, right: &'static str, gap: f32) -> Vec<SpanInput<'static>> {
+        vec![
+            run(left, 50.0, 700.0, 100.0),
+            run(right, 150.0 + gap, 700.0, 100.0),
+        ]
+    }
+
+    #[test]
+    fn tightly_kerned_same_style_runs_join_without_a_space() {
+        // The 10 pt body font's own upper bound is 0.15 × 10 = 1.5 pt, so a run
+        // starting at or before it is the next glyph of the same word.
+        for gap in [0.0, 0.5, 1.5] {
+            let spans = kerning_pair("Hel", "lo", gap);
+            assert_eq!(
+                join_line(&[0, 1], &spans),
+                "Hello",
+                "a {gap} pt same-style gap is one word"
+            );
+        }
+        // The lower bound is the overlap allowance: half the font size back is
+        // still one word.
+        let overlapping = kerning_pair("Hel", "lo", -5.0);
+        assert_eq!(join_line(&[0, 1], &overlapping), "Hello");
+    }
+
+    #[test]
+    fn wide_gaps_and_strong_overlap_separate_words() {
+        // Beyond the 1.5 pt same-style bound.
+        let wide = kerning_pair("quarterly", "report", 1.6);
+        assert_eq!(join_line(&[0, 1], &wide), "quarterly report");
+        // A run starting more than half the font size behind the previous run's
+        // right edge is overlapping ink, never a kern: the space stays.
+        let backstepped = kerning_pair("quarterly", "report", -5.1);
+        assert_eq!(join_line(&[0, 1], &backstepped), "quarterly report");
+        let backstepped_far = kerning_pair("quarterly", "report", -40.0);
+        assert_eq!(join_line(&[0, 1], &backstepped_far), "quarterly report");
+    }
+
+    #[test]
+    fn a_style_transition_needs_near_touching_ink_to_join() {
+        // A 1.2 pt gap is inside the 14 pt run's 0.15 × 14 = 2.1 pt same-style
+        // bound, but a font-size change is a style boundary: only ink within
+        // the 0.5 pt style bound is trusted, so a word is not fused across it.
+        let spans = vec![
+            run("quarterly", 50.0, 700.0, 100.0),
+            sized_run("report", 151.2, 700.0, 100.0, 14.0),
+        ];
+        assert_eq!(join_line(&[0, 1], &spans), "quarterly report");
+
+        // The same gap across a bold transition, at one font size.
+        let mut bold = run("quarterly", 50.0, 700.0, 100.0);
+        bold.is_bold = true;
+        let spans = vec![bold, run("report", 151.2, 700.0, 100.0)];
+        assert_eq!(join_line(&[0, 1], &spans), "quarterly report");
+
+        // Ink that touches stays one word whatever the style.
+        let mut bold = run("Hel", 50.0, 700.0, 100.0);
+        bold.is_bold = true;
+        let spans = vec![bold, sized_run("lo", 150.0, 700.0, 100.0, 14.0)];
+        assert_eq!(join_line(&[0, 1], &spans), "Hello");
+    }
+
+    #[test]
+    fn boundary_whitespace_separates_and_internal_runs_canonicalize() {
+        // The producer's own boundary whitespace is the separator, emitted once.
+        let spans = vec![
+            run("quarterly ", 50.0, 700.0, 100.0),
+            run("engineering", 400.0, 700.0, 100.0),
+        ];
+        assert_eq!(join_line(&[0, 1], &spans), "quarterly engineering");
+        let spans = vec![
+            run("quarterly", 50.0, 700.0, 100.0),
+            run("  engineering", 400.0, 700.0, 100.0),
+        ];
+        assert_eq!(join_line(&[0, 1], &spans), "quarterly engineering");
+
+        // Internal whitespace runs become one ASCII space, whatever they were.
+        let spans = [run("quarterly \t\n engineering", 50.0, 700.0, 200.0)];
+        assert_eq!(join_line(&[0], &spans), "quarterly engineering");
+
+        // The line's own edges carry no whitespace.
+        let spans = [run("  quarterly engineering  ", 50.0, 700.0, 200.0)];
+        assert_eq!(join_line(&[0], &spans), "quarterly engineering");
+    }
+
+    /// One row of `hel` + a producer-drawn space run + `lo` whose boxes abut
+    /// `0.25 pt` apart: the geometry alone would fuse the two into `hello`.
+    fn kerned_word_split_by_a_space_run(baseline: f32) -> [SpanInput<'static>; 3] {
+        [
+            run("hel", 50.0, baseline, 100.0),
+            run(" ", 150.0, baseline, 3.336),
+            run("lo", 150.25, baseline, 100.0),
+        ]
+    }
+
+    #[test]
+    fn a_producer_drawn_space_run_outranks_the_geometric_kern() {
+        let mut spans = Vec::new();
+        for row in 0..8 {
+            spans.extend(kerned_word_split_by_a_space_run(700.0 - 12.0 * row as f32));
+        }
+
+        let analysis = analyze_page_spans(&LETTER, &spans).expect("a verified single column");
+        assert_eq!(
+            analysis.visual_order,
+            (0..spans.len()).collect::<Vec<usize>>(),
+            "each separator run keeps its own place between its two words"
+        );
+
+        let text = render_visual_page_text(&LETTER, &spans).expect("a verified single column");
+        assert_eq!(
+            text,
+            ["hel lo"; 8].join("\n"),
+            "the producer's own space run is the separator, not a kern"
+        );
+    }
+
+    #[test]
+    fn a_two_column_page_keeps_each_columns_own_separator_runs() {
+        // Each column's row is one long run, then the producer's own space run,
+        // then a word 0.25 pt after the run's right edge: the geometry alone
+        // would fuse the tail into the word before it, and a run placed on the
+        // wrong side of the gutter would reorder the columns.
+        let mut spans = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            for x in [50.0f32, 320.0] {
+                spans.push(run(BODY_LINE, x, y, 150.0));
+                spans.push(run(" ", x + 150.0, y, 3.336));
+                spans.push(run("tail", x + 150.25, y, 30.0));
+            }
+        }
+
+        let analysis = analyze_page_spans(&LETTER, &spans).expect("a verified two-column page");
+        assert_eq!(analysis.columns.column_count, 2);
+        assert_full_permutation(&analysis.visual_order, spans.len());
+
+        let text = render_visual_page_text(&LETTER, &spans).expect("a verified two-column page");
+        let line = format!("{BODY_LINE} tail");
+        let column = [line.as_str(); 6].join("\n");
+        assert_eq!(text, format!("{column}\n\n{column}"));
+    }
+
+    #[test]
+    fn separator_runs_do_not_change_column_vertical_evidence() {
+        // The columns' ink overlaps for only 10 of their 70 points, below the
+        // two-column vertical-overlap floor. Large fonts on whitespace-only
+        // runs must not manufacture the missing overlap: separators carry no
+        // column geometry, however the producer sized them.
+        let mut spans = Vec::new();
+        for row in 0..6 {
+            let left_y = 700.0 - 12.0 * row as f32;
+            let right_y = left_y - 60.0;
+            spans.push(run(BODY_LINE, 50.0, left_y, 200.0));
+            spans.push(run(BODY_LINE, 320.0, right_y, 200.0));
+        }
+        assert_eq!(analyze_page_spans(&LETTER, &spans), None);
+
+        for row in 0..6 {
+            let left_y = 700.0 - 12.0 * row as f32;
+            let right_y = left_y - 60.0;
+            spans.push(SpanInput {
+                bbox: (250.0, left_y, 3.336, 200.0),
+                font_size: 200.0,
+                ..run(" ", 250.0, left_y, 3.336)
+            });
+            spans.push(SpanInput {
+                bbox: (520.0, right_y, 3.336, 180.0),
+                font_size: 180.0,
+                ..run(" ", 520.0, right_y, 3.336)
+            });
+        }
+
+        assert_eq!(
+            analyze_page_spans(&LETTER, &spans),
+            None,
+            "whitespace-only runs must not change the column verdict"
+        );
+    }
+
+    #[test]
+    fn a_uniform_pitch_page_renders_one_line_per_row_and_no_blank_lines() {
+        let spans = single_column_body(8);
+        let text = render_visual_page_text(&LETTER, &spans).expect("a verified single column");
+        let expected = [BODY_LINE; 8].join("\n");
+        assert_eq!(text, expected, "uniform 12 pt leading is a soft wrap");
+        assert!(!text.starts_with('\n') && !text.ends_with('\n'));
+    }
+
+    #[test]
+    fn a_vertical_gap_wider_than_the_pitch_opens_a_block() {
+        // Six 12 pt lines, a 40 pt paragraph gap, then two more: the gap is not
+        // line pitch, so it separates blocks while the rows stay soft wraps.
+        let mut spans = Vec::new();
+        for baseline in [700.0f32, 688.0, 676.0, 664.0, 652.0, 640.0, 600.0, 588.0] {
+            spans.push(run(BODY_LINE, 72.0, baseline, 468.0));
+        }
+        let text = render_visual_page_text(&LETTER, &spans).expect("a verified single column");
+        let expected = format!(
+            "{}\n\n{}",
+            [BODY_LINE; 6].join("\n"),
+            [BODY_LINE; 2].join("\n")
+        );
+        assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn a_two_column_page_renders_its_banner_and_each_column_as_blocks() {
+        let mut spans = two_column_body(6);
+        spans.insert(
+            0,
+            run(
+                "page heading across the whole text block",
+                50.0,
+                720.0,
+                400.0,
+            ),
+        );
+        let text = render_visual_page_text(&LETTER, &spans).expect("a verified two-column page");
+        let column = [BODY_LINE; 6].join("\n");
+        let expected = format!("page heading across the whole text block\n\n{column}\n\n{column}");
+        assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn a_banner_wrapped_onto_two_rows_stays_one_block() {
+        // A title that wrapped onto two crossing rows is one band: its own rows
+        // are soft wraps, and only the band's boundaries are block breaks.
+        let mut spans = vec![
+            run(
+                "page heading across the whole text block of",
+                50.0,
+                740.0,
+                400.0,
+            ),
+            run(
+                "the quarterly engineering review, continued",
+                50.0,
+                724.0,
+                400.0,
+            ),
+        ];
+        spans.extend(two_column_body(6));
+        let text = render_visual_page_text(&LETTER, &spans).expect("a verified two-column page");
+        let column = [BODY_LINE; 6].join("\n");
+        assert_eq!(
+            text,
+            format!(
+                "page heading across the whole text block of\n\
+                 the quarterly engineering review, continued\n\n{column}\n\n{column}"
+            )
+        );
+    }
+
+    #[test]
+    fn a_right_aligned_rail_stays_on_its_entry_line() {
+        let mut spans = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            spans.push(run(BODY_LINE, 50.0, y, 300.0));
+            spans.push(run("12", 560.0, y, 25.0));
+        }
+        let text = render_visual_page_text(&LETTER, &spans).expect("a verified single column");
+        let expected = vec![format!("{BODY_LINE} 12"); 6].join("\n");
+        assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn every_non_whitespace_span_reaches_the_text_once_in_visual_order() {
+        // Unique words per span so a drop, a duplication, or a reordering is
+        // visible; the last two spans are page furniture the detector does not
+        // place in a row, and a whitespace-only run that carries no word.
+        let rows = [
+            "alpha bravo charlie delta",
+            "echo foxtrot golf hotel",
+            "india juliet kilo november",
+            "oscar papa quebec romeo",
+            "sierra tango uniform victor",
+            "whiskey xray yankee zulu",
+        ];
+        let mut spans = Vec::new();
+        for (row, text) in rows.iter().enumerate() {
+            let y = 700.0 - 12.0 * row as f32;
+            spans.push(run(text, 50.0, y, 200.0));
+            spans.push(run(text, 320.0, y, 200.0));
+        }
+        for (index, text) in ["alpine beacon", "cobalt drift"].into_iter().enumerate() {
+            let mut artifact = run(text, 50.0, 600.0 - 12.0 * index as f32, 200.0);
+            artifact.is_artifact = true;
+            spans.push(artifact);
+        }
+        spans.push(run("   ", 50.0, 560.0, 20.0));
+
+        let analysis = analyze_page_spans(&LETTER, &spans).expect("a verified two-column page");
+        assert_full_permutation(&analysis.visual_order, spans.len());
+        let text = render_visual_page_text(&LETTER, &spans).expect("a verified layout");
+
+        let expected_words: Vec<&str> = analysis
+            .visual_order
+            .iter()
+            .flat_map(|&index| spans[index].text.split_whitespace())
+            .collect();
+        let words: Vec<&str> = text.split_whitespace().collect();
+        assert_eq!(
+            words, expected_words,
+            "the text reads exactly the published order, once per span"
+        );
+        assert!(!text.starts_with('\n') && !text.ends_with('\n'));
+        assert!(
+            !text.contains("\n\n\n"),
+            "no blank line beyond a block break"
+        );
+    }
+
+    #[test]
+    fn a_page_without_a_layout_renders_no_visual_text() {
+        // The rendered text is only as good as the layout it reads in: a page
+        // the detector declines has no visual rendering, and the caller falls
+        // back to the engine's own text.
+        let rotated = PdfPageFrame {
+            visible: LETTER.visible,
+            rotation: 90,
+        };
+        assert_eq!(render_visual_page_text(&rotated, &two_column_body(6)), None);
+        assert_eq!(render_visual_page_text(&LETTER, &two_column_body(3)), None);
+    }
+}

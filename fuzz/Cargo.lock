@@ -2465,6 +2465,7 @@ dependencies = [
  "similar",
  "twox-hash",
  "unicode-normalization",
+ "unicode-properties",
  "unicode-segmentation",
  "uuid",
 ]

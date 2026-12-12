@@ -320,6 +320,20 @@ cfb = { version = "0.14", optional = true }
 # seed plus the final complement cancels out). MIT OR Apache-2.0, MSRV
 # 1.63; already locked via flate2's tree.
 crc32fast = { version = "1.5", optional = true }
+# Unicode General_Category lookup for per-page PDF word-shape analysis
+# (`src/pdf_page_analysis_impl.rs` `is_in_word_mark_or_joiner`): admits
+# nonspacing and spacing combining marks (`Mn`/`Mc`) across all six
+# supported scripts (Latin combining diacritics, Devanagari virāma/nukta,
+# Arabic harakat, Hebrew niqqud) without hand-rolled codepoint tables.
+# `(MIT OR Apache-2.0) AND Unicode-3.0`, no_std, zero dependencies;
+# already resolved at 0.1.5 in Cargo.lock and tors-documents/Cargo.lock
+# via stringprep, so this direct edge adds zero new packages to either
+# lockfile. `default-features = false`, `features = ["general-category"]`
+# declares only the feature tors uses (Cargo feature unification with
+# `stringprep` still enables `unicode-properties`'s default `emoji` feature in
+# the `documents` graph), and gating behind `documents` keeps lean/WASM builds
+# free of it.
+unicode-properties = { version = "0.1.5", default-features = false, features = ["general-category"], optional = true }
 
 [features]
 # The complete Python extension, unchanged for maturin/PyPI/wasm builds and
@@ -432,6 +446,7 @@ documents = [
     "dep:encoding_rs",
     "dep:chardetng",
     "dep:jiff",
+    "dep:unicode-properties",
 ]
 
 # Host-only test/bench dependencies. Under a wasm target's cfg this dev tree

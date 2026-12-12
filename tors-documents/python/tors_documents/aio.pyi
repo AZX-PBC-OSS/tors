@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
+from typing import Literal
 
 from tors_documents import (
     Backend,
@@ -79,6 +80,7 @@ async def pdf_extract(
     password: str | None = ...,
     backend: Backend | str = ...,
     max_bytes: int | None = ...,
+    layout: Literal["raw", "visual"] = ...,
 ) -> tuple[list[str], str]: ...
 async def pdf_page_count(
     path: str | os.PathLike[str] | None = ...,
@@ -109,6 +111,7 @@ async def pdf_page_text(
     backend: Backend | str = ...,
     pages: int | list[int] | tuple[int, int] | None = ...,
     max_bytes: int | None = ...,
+    layout: Literal["raw", "visual"] = ...,
 ) -> list[str]: ...
 async def pdf_security(
     path: str | os.PathLike[str] | None = ...,
@@ -130,6 +133,7 @@ async def pdf_classify(
     password: str | None = ...,
     backend: Backend | str = ...,
     max_bytes: int | None = ...,
+    treat_invisible_text_as_scanned: bool = ...,
 ) -> PdfClassification: ...
 async def page_geometry(
     path: str | os.PathLike[str] | None = ...,

@@ -61,7 +61,7 @@ resolves this wheel; the matching versions install side by side.
   (`page_geometry`/`page_layout`/`page_tables`/`page_images`/`page_text_chars`),
   `document_structure`, and the `HTML_BOILERPLATE_TAGS` constant; the
   `Backend`/`Format`/`PageKind` enums, `PdfClassification`, `PdfSecurity`,
-  `PdfPermissions`, `PageClassification`, `PageGeometry`, `PageLayout`,
+  `PdfPermissions`, `PageClassification`, `ColumnLayout`, `PageGeometry`, `PageLayout`,
   `PageTables`, `PageImagesData`, `PageCharsData`, `DocumentStructure`,
   `HtmlExtractResult`, `NeedsOcrError`, the box and cell types (`TextSpan`,
   `TextLine`, `ImageBox`, `TextChar`, `ImageBytes`, `PageImageEntry`, `Cell`,

@@ -30,9 +30,11 @@ generator emits (the RTF control words below; ``w:p``/``w:r``/``w:t``/
 ``w:tab``/``w:br``; shared-string cells; one ``Tj`` per line with
 ``\\ (\\) \\\\`` and octal escapes in WinAnsi). They are not general
 parsers for those formats. One intentional content split: CJK and emoji live
-in every format except the PDF: WinAnsi-encoded Helvetica cannot
-represent them (the constraint of the minimal-PDF subset), so the
-PDF carries ASCII + latin-1 text only.
+in every format except the corpus PDF: WinAnsi-encoded Helvetica cannot
+represent them (the constraint of the minimal-PDF subset), so the corpus
+PDF carries ASCII + latin-1 text only. The non-WinAnsi text pages built
+further down reach any script through a Type0 font and its /ToUnicode
+CMap, so a PDF fixture never needs a host font.
 
 A later section builds the shared `.msg` (MS-OXMSG / CFB v3) fixtures for
 the document-structure suite, with a stdlib-only container writer: pinned
@@ -48,6 +50,7 @@ import hashlib
 import io
 import re
 import struct
+import unicodedata
 import zipfile
 import zlib
 from pathlib import Path
@@ -2255,6 +2258,36 @@ def generate_pdf_scanned_pages(count: int) -> bytes:
     return _pdf_from_objects(objects)
 
 
+def generate_pdf_invisible_sidecar() -> bytes:
+    """One full-page scan under a wholly invisible `3 Tr` OCR text layer:
+    the qualifying shape for `treat_invisible_text_as_scanned=True`, whose
+    default verdict is text and whose opt-in verdict is scanned."""
+    image = _scanned_image_samples()
+    content = (
+        b"q 612 0 0 792 0 0 cm /Im0 Do Q\n"
+        b"BT /F1 12 Tf 3 Tr 50 700 Td "
+        b"(Searchable invisible OCR text layer over scanned page.) Tj ET"
+    )
+    return _pdf_from_objects(
+        [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]"
+            b" /Resources << /Font << /F1 4 0 R >> /XObject << /Im0 5 0 R >> >>"
+            b" /Contents 6 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            b"<< /Type /XObject /Subtype /Image /Width 64 /Height 64"
+            b" /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode"
+            + f" /Length {len(image)} >>\nstream\n".encode("ascii")
+            + image
+            + b"\nendstream",
+            f"<< /Length {len(content)} >>\nstream\n".encode("ascii")
+            + content
+            + b"\nendstream",
+        ]
+    )
+
+
 def generate_pdf_mixed() -> bytes:
     """Page 1 born-digital text, page 2 image-only: the mixed document:
     classify must say ``["text", "scanned"]`` with ``pages_needing_ocr ==
@@ -2414,6 +2447,123 @@ def generate_pdf_page_labels() -> bytes:
     )
 
 
+# --- the non-WinAnsi text pages (a Type0 /Identity-H font whose /ToUnicode
+# --- CMap maps every glyph back to the character it draws: any Unicode script
+# --- extracts without a host font, and no content constant has to be typed
+# --- in a script whose codepoints a reader cannot verify by eye) --------------
+
+
+def script_letters(first_codepoint: int, count: int) -> list[str]:
+    """The first ``count`` letters at or above ``first_codepoint``: a script's
+    own letters, skipping the slots its block leaves unassigned and the marks
+    that share it (Thai's paiyannoi, Tibetan's subjoined consonants)."""
+    letters: list[str] = []
+    codepoint = first_codepoint
+    while len(letters) < count:
+        character = chr(codepoint)
+        if unicodedata.category(character).startswith("L"):
+            letters.append(character)
+        codepoint += 1
+    return letters
+
+
+def _to_unicode_cmap(characters: str) -> tuple[bytes, dict[str, int]]:
+    """The CMap a Type0 /Identity-H font needs for its text to extract: CID
+    ``i + 1`` draws the ``i``-th distinct character of ``characters`` in
+    first-appearance order, and one ``bfchar`` entry maps that CID back to the
+    character's UTF-16BE units. Returns the CMap stream and the
+    character→CID map the content stream spells its runs with."""
+    cids: dict[str, int] = {}
+    for character in characters:
+        cids.setdefault(character, len(cids) + 1)
+    entries = [
+        f"<{cid:04X}> <{character.encode('utf-16-be').hex().upper()}>"
+        for character, cid in cids.items()
+    ]
+    # a CMap dictionary carries at most 100 bfchar entries per block
+    blocks = "\n".join(
+        f"{len(chunk)} beginbfchar\n" + "\n".join(chunk) + "\nendbfchar"
+        for chunk in (entries[start : start + 100] for start in range(0, len(entries), 100))
+    )
+    cmap = (
+        "/CIDInit /ProcSet findresource begin\n"
+        "12 dict begin\n"
+        "begincmap\n"
+        "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n"
+        "/CMapName /Adobe-Identity-UCS def\n"
+        "/CMapType 2 def\n"
+        "1 begincodespacerange\n"
+        "<0000> <FFFF>\n"
+        "endcodespacerange\n"
+        f"{blocks}\n"
+        "endcmap\n"
+        "CMapName currentdict /CMap defineresource pop\n"
+        "end\n"
+        "end"
+    ).encode("ascii")
+    return cmap, cids
+
+
+def generate_pdf_unicode_text(*lines: str) -> bytes:
+    """One page drawing ``lines`` top to bottom at 12 pt / 18 pt pitch from a
+    non-embedded Type0 /Identity-H font: any Unicode script, either normal
+    form, and private-use glyphs reach the engine as the characters they were
+    drawn as, with no host font and no WinAnsi encoding to work around.
+
+    A glyph advances half an em (/DW 500), so the letter-strings the fixtures
+    feed it stay on the page; nothing here is a rendering-fidelity fixture —
+    the assertions read the extracted text and the word-shape evidence."""
+    cmap, cids = _to_unicode_cmap("".join(lines))
+    content = "\n".join(
+        "BT /F1 12 Tf 50 {y} Td <{run}> Tj ET".format(
+            y=700 - 18 * row,
+            run="".join(f"{cids[character]:04X}" for character in line),
+        )
+        for row, line in enumerate(lines)
+    ).encode("ascii")
+    return _pdf_from_objects(
+        [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            (
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >>"
+                b" /MediaBox [0 0 612 792] /Contents 5 0 R >>"
+            ),
+            (
+                b"<< /Type /Font /Subtype /Type0 /BaseFont /FixtureSans"
+                b" /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>"
+            ),
+            f"<< /Length {len(content)} >>\nstream\n".encode("ascii")
+            + content
+            + b"\nendstream",
+            (
+                b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /FixtureSans"
+                b" /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity)"
+                b" /Supplement 0 >> /DW 500 >>"
+            ),
+            f"<< /Length {len(cmap)} >>\nstream\n".encode("ascii") + cmap + b"\nendstream",
+        ]
+    )
+
+
+def generate_pdf_script_page(first_codepoint: int) -> bytes:
+    """A page of ten distinct three-letter words drawn from the letters of the
+    block at `first_codepoint` — a space-delimited sample of one script's
+    alphabet, so a script whose real prose is unspaced still reaches the
+    engine's eight-word floor and its script-agnostic signals can be read.
+
+    Code-point-driven rather than typed out: the fixtures assert WHICH scripts
+    the word-shape evidence applies to, and a sentence of Cyrillic, Devanagari,
+    or Tibetan literals in source is exactly the visually ambiguous text this
+    module builds with `chr()`."""
+    letters = script_letters(first_codepoint, 12)
+    sample = " ".join(
+        letters[word % 12] + letters[(word + 5) % 12] + letters[(word + 9) % 12]
+        for word in range(10)
+    )
+    return generate_pdf_unicode_text(sample)
+
+
 # --- the page-layout fixtures (standalone, on demand: the geometry
 # --- fixtures' precedent — none carries conversion content the matrix's
 # --- sweeps need; the layout probes build their own bytes) -------------------
@@ -2557,6 +2707,136 @@ def generate_pdf_layout_baseline() -> bytes:
     (72, 700, ~54.67, 24), no y-flip."""
     content = b"BT /F1 24 Tf 72 700 Td (Hello) Tj ET\nBT /F1 12 Tf 72 100 Td (World) Tj ET"
     return generate_pdf_layout(content)
+
+
+def generate_pdf_layout_columns(*, right_x: int = 230) -> bytes:
+    """A two-column page under a full-width banner: six rows at 12 pt pitch
+    per column with a 26 pt gutter by default (left runs end at x≈203.4,
+    the right column starts at x=230), plus the banner's two runs ~6 pt apart.
+    `right_x` moves the right column to exercise a different gutter width.
+    The verified `column_count == 2` shape the column evidence and the
+    `layout="visual"` reading order are pinned on."""
+    rows = [
+        "BT /F1 10 Tf 50 720 Td (annual review of the quarterly) Tj ET",
+        "BT /F1 10 Tf 187 720 Td (engineering program across both columns and the appendix) Tj ET",
+    ]
+    for row, suffix in enumerate(("one", "two", "three", "four", "five", "six")):
+        y = 700 - 12 * row
+        rows.append(f"BT /F1 10 Tf 50 {y} Td (left column body line number {suffix}) Tj ET")
+        rows.append(
+            f"BT /F1 10 Tf {right_x} {y} Td (right column text line number {suffix}) Tj ET"
+        )
+    return generate_pdf_layout("\n".join(rows).encode("ascii"))
+
+
+def generate_pdf_layout_rail() -> bytes:
+    """Six body rows with a right-aligned short value on each row (x=560):
+    the rail the positive single-column guard keeps inline, so the page is a
+    verified `column_count == 1` whose visual order interleaves the value
+    with its own row rather than reading the whole rail after the prose."""
+    rows = []
+    for row in range(6):
+        y = 700 - 12 * row
+        rows.append(f"BT /F1 10 Tf 50 {y} Td (quarterly engineering report) Tj ET")
+        rows.append(f"BT /F1 10 Tf 560 {y} Td (12) Tj ET")
+    return generate_pdf_layout("\n".join(rows).encode("ascii"))
+
+
+def generate_pdf_layout_bullets() -> bytes:
+    """Three numbered list items of three wrapped lines each: the prose at
+    x=200 and each item's marker 4 pt above its second baseline at x=150, so the
+    marker column shares neither baseline nor width with the prose. The failed
+    two-column candidate only the indented-marker guard can call — without it
+    the page is `None`, with it a verified single column of nine body rows."""
+    prose_baselines = [700, 688, 676, 660, 648, 636, 620, 608, 596]
+    rows = [
+        f"BT /F1 10 Tf 200 {baseline} Td (quarterly engineering report) Tj ET"
+        for baseline in prose_baselines
+    ]
+    rows.extend(
+        f"BT /F1 10 Tf 150 {baseline + 4} Td ({marker}) Tj ET"
+        for marker, baseline in zip(("1.", "2.", "3."), (688, 648, 608), strict=True)
+    )
+    return generate_pdf_layout("\n".join(rows).encode("ascii"))
+
+
+def generate_pdf_layout_grid() -> bytes:
+    """Six rows of three 10 pt columns (x=50, 230, 410): two gutter
+    candidates, so the detector reports no layout at all rather than guessing
+    which pair of them bounds its two columns (a dense grid or a three-column
+    page)."""
+    rows = [
+        f"BT /F1 10 Tf {x} {700 - 12 * row} Td (column text) Tj ET"
+        for row in range(6)
+        for x in (50, 230, 410)
+    ]
+    return generate_pdf_layout("\n".join(rows).encode("ascii"))
+
+
+def generate_pdf_layout_skewed_run() -> bytes:
+    """Seven body rows plus one run drawn at 45° (a rotated text
+    matrix) on an UPRIGHT page: eight spans clear the evidence floor, and every
+    rule but applicability would verify this as a one-column flow, so the page
+    pins the upright-run rule on its own. Distinct from
+    `generate_pdf_layout_rotated_run`, whose page itself is /Rotate 90."""
+    rows = [
+        f"BT /F1 10 Tf 50 {700 - 12 * row} Td (quarterly engineering report) Tj ET"
+        for row in range(7)
+    ]
+    rows.append("BT /F1 10 Tf 0.7071 0.7071 -0.7071 0.7071 300 400 Tm (Side) Tj ET")
+    return generate_pdf_layout("\n".join(rows).encode("ascii"))
+
+
+def generate_pdf_layout_kerned() -> bytes:
+    """Six rows of two split words: ``engineer`` + ``ing`` changes face with
+    no gap at all (Helvetica to Helvetica-Bold at the 118.69 pt advance), and
+    ``super`` + ``word`` starts 15 pt back inside the run before it. The join
+    law reads the first pair as one word and separates the overlapping second
+    pair, so each row renders ``engineering super word``."""
+    rows = []
+    for row in range(6):
+        y = 700 - 12 * row
+        rows.append(f"BT /F1 12 Tf 72 {y} Td (engineer) Tj /F2 12 Tf (ing) Tj ET")
+        rows.append(f"BT /F1 12 Tf 141 {y} Td (super) Tj ET")
+        rows.append(f"BT /F2 12 Tf 156 {y} Td (word) Tj ET")
+    return generate_pdf_layout("\n".join(rows).encode("ascii"), fonts=["Helvetica-Bold"])
+
+
+def generate_pdf_layout_space_run() -> bytes:
+    """Eight rows of ``hello`` + a standalone space run + ``world``: the space
+    is drawn as its own /Helvetica-Bold run because the engine fuses touching
+    same-face runs into one span, and ``world`` starts 0.25 pt after ``hello``
+    (inside the kerning join bound), so only the producer's own separator run
+    can keep the two words apart. Each row renders ``hello world``."""
+    rows = []
+    for row in range(8):
+        y = 700 - 12 * row
+        rows.extend(
+            (
+                f"BT /F1 12 Tf 72 {y} Td (hello) Tj ET",
+                f"BT /F2 12 Tf 97.344 {y} Td ( ) Tj ET",
+                f"BT /F1 12 Tf 97.594 {y} Td (world) Tj ET",
+            )
+        )
+    return generate_pdf_layout("\n".join(rows).encode("ascii"), fonts=["Helvetica-Bold"])
+
+
+def generate_pdf_layout_link() -> bytes:
+    """Eight body rows, the first covered by a /Link annotation with a /URI
+    action: a page the detector verifies as one column, so the reading-order
+    renderer runs on it and must still keep the target out of the text while
+    `pdf_link_uris` and the markdown element carry it."""
+    numbers = ("one", "two", "three", "four", "five", "six", "seven", "eight")
+    content = "\n".join(
+        f"BT /F1 10 Tf 50 {700 - 14 * row} Td (engineering report line {number}) Tj ET"
+        for row, number in enumerate(numbers)
+    ).encode("ascii")
+    annot = (
+        b"<< /Type /Annot /Subtype /Link /Rect [50 690 200 712]"
+        b" /A << /Type /Action /S /URI /URI (https://handbook.example.com/report) >>"
+        b" /Border [0 0 1] >>"
+    )
+    return _pdf_from_objects(_pdf_page_objects(content, annots=True) + [annot])
 
 
 def generate_pdf_layout_rotated(angle: int) -> bytes:

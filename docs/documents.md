@@ -53,7 +53,7 @@ fmt, markdown = tors.documents.to_markdown("report.docx")
 
 cls = tors.documents.pdf_classify("incoming.pdf")
 if cls.image_only:
-    route_to_ocr("incoming.pdf")  # every page is a scan: nothing local can read it
+    route_to_ocr("incoming.pdf")  # every page is scanned (no local text under default policy; re-OCR sidecars if treat_invisible_text_as_scanned=True)
 elif cls.pages_needing_ocr:  # 0-based indices of scanned / image_text / mixed pages
     ocr_pages("incoming.pdf", cls.pages_needing_ocr)
 
@@ -85,7 +85,7 @@ html_title(path=None, *, data=None, max_bytes=None, max_chars=None) -> str | Non
 html_extract(path=None, *, data=None, exclude_tags=None, max_bytes=None,
              max_title_chars=None) -> HtmlExtractResult
 pdf_extract(path=None, data=None, password=None, backend="auto",
-            max_bytes=None) -> tuple[list[str], str]
+            max_bytes=None, layout="raw") -> tuple[list[str], str]
 pdf_page_count(path=None, data=None, password=None, backend="auto",
                max_bytes=None) -> int
 pdf_page_labels(path=None, data=None, password=None, backend="auto",
@@ -93,11 +93,12 @@ pdf_page_labels(path=None, data=None, password=None, backend="auto",
 pdf_page_markdown(path=None, data=None, password=None, backend="auto",
                   pages=None, max_bytes=None) -> list[str]
 pdf_page_text(path=None, data=None, password=None, backend="auto",
-              pages=None, max_bytes=None) -> list[str]
+              pages=None, max_bytes=None, layout="raw") -> list[str]
 pdf_security(path=None, data=None, password=None, backend="auto",
              max_bytes=None) -> PdfSecurity
 pdf_classify(path=None, data=None, password=None, backend="auto",
-             max_bytes=None) -> PdfClassification
+             max_bytes=None,
+             treat_invisible_text_as_scanned=False) -> PdfClassification
 pdf_link_uris(path=None, data=None, password=None, backend="auto",
               max_bytes=None) -> list[list[str]]
 page_geometry(path=None, data=None, format=None, password=None, backend="auto",
@@ -156,7 +157,15 @@ The rules in brief:
 - `pdf_extract` returns `(per_page_plain_text, whole_document_markdown)` from
   one pass over one open document; the parse is paid once for both outputs.
   An image-only page is an empty string, not an error; routing is the
-  caller's decision.
+  caller's decision. `layout=` orders each page's plain text and never
+  touches the markdown: `"raw"` (the default) is pdf_oxide's own assembly,
+  `"visual"` reads the page's detected text flows one at a time — column,
+  crossing-band, and vertical-gap boundaries become block breaks, so a tight
+  gutter or a title split across runs cannot interleave two columns — and
+  falls back to `"raw"` byte for byte on a page whose layout the detector
+  cannot determine. A string outside `("raw", "visual")` (`"paragraphs"`
+  included, which a later release adds) is a `ValueError` naming `layout`,
+  raised under the GIL before anything is read or decrypted.
 - `pdf_classify` is the text-vs-image preflight (no content conversion, no OCR,
   no page rasterization; `pdf_oxide`'s `gather_page_signals` inspects embedded
   images to compute coverage): `PdfClassification` carries `.page_count`,
@@ -167,7 +176,18 @@ The rules in brief:
   `PageClassification` verdicts and best-effort inspection signals: `reason`,
   `text_char_count`, `text_area_ratio`, `image_area_ratio`,
   `invisible_text_ratio`, `garbled_ratio`, `vector_path_count`, returning a
-  fresh list on each access), and the derived `.has_text` / `.image_only`.
+  fresh list on each access; the word-shape evidence `fragmented_word_ratio`,
+  `consecutive_repeat_ratio`, `mean_word_length`, `run_together_ratio`; and
+  `columns`, the page's `ColumnLayout` column evidence or `None`), and the
+  derived `.has_text` / `.image_only`. `treat_invisible_text_as_scanned=True`
+  reports a `text` page whose image covers at least half the page
+  (`image_area_ratio >= 0.50`) and whose text is at least half invisible
+  `3 Tr` drawing (`invisible_text_ratio >= 0.50`) as `scanned` with reason
+  `"text_layer_below_threshold"`, before `page_kinds`,
+  `pages_needing_ocr`, `has_text`, and `image_only` are derived: the OCR
+  sidecar text OCR itself wrote over a scan is not a native text layer. The
+  measured signals are unchanged; image-free invisible text and invisible
+  text under a small image keep their verdict.
   Encrypted documents and errors returned by `classify_page` (such as a missing
   `/MediaBox`, a corrupt/null page object, or a truncated `/Kids` tree) fail
   closed with `ValueError` (or `OSError` on I/O errors; naming the 0-based page
@@ -231,11 +251,13 @@ The rules in brief:
   with `pdf_page_count`/`pdf_page_labels`/`pdf_page_markdown`. `pages=`
   normalizes exactly as `pdf_page_markdown`'s does: for an explicit list, the
   output is parallel to `sorted(set(pages))` — document order, deduplicated —
-  never the caller's input order. For the same selection the list is
-  byte-identical to `pdf_extract(...)[0]` or its entries at the normalized
-  physical indices. Citing across surfaces: hand every call the same
-  `data=raw` bytes object, so `pdf_page_labels`/`page_layout` align with the
-  text no matter what a concurrent rewrite of the file on disk does.
+  never the caller's input order. For the same selection and the same
+  `layout=`, the list is byte-identical to `pdf_extract(..., layout=...)`'s
+  `[0]` or its entries at the normalized physical indices. `layout=` is
+  `pdf_extract`'s option with the same contract and the same GIL-held
+  `ValueError`/`TypeError` refusals. Citing across surfaces: hand every call
+  the same `data=raw` bytes object, so `pdf_page_labels`/`page_layout` align
+  with the text no matter what a concurrent rewrite of the file on disk does.
 - `pdf_security` is the typed encryption/permissions probe — the door's one
   documented carve-out: it REPORTS the locked state (`ValueError`-free) instead
   of failing closed. `PdfSecurity` carries `.encrypted`,
@@ -627,6 +649,18 @@ stream, and a line break is not represented at all (lines are separate
 objects). A consumer grounding extracted fields by character offsets grounds
 into this stream — not into `extract_text`/`to_text` output, where the two
 differ; no `concat(spans) == extract_text` invariant exists or is implied.
+
+Reading order: each PDF entry also carries the page's structural column
+evidence (`columns`: a `ColumnLayout` with its flow count, gutter corridor,
+row counts, vertical overlap and crossing ratio, or `None`) and its visual
+reading order (`visual_order`: a full permutation of `0..len(spans)` in which
+every index appears exactly once, `None` exactly when `columns` is `None`).
+`spans` and `lines` stay in the engine's own order, untouched, so
+`TextChar.span_index` keeps indexing them; a consumer reads a page in visual
+order by iterating `visual_order`, which is the order
+`pdf_page_text(layout="visual")` renders for the same page. Both are `None`
+on every non-PDF row: text layout is PDF-only, and its absence there is
+stated, never fabricated as a single column.
 
 The office-row caveat, resolved at the entry level: an office unit's
 entry is its declared geometry with EMPTY `spans`/`lines`/`images` — the

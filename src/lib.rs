@@ -630,6 +630,12 @@ pub mod gfm_strip_impl;
 pub mod msg_impl;
 #[cfg(feature = "documents")]
 pub mod pdf_impl;
+// The engine-decoupled half of the PDF surfaces: word-shape text-quality
+// evidence, the invisible-text OCR policy, and structural/visual text layout,
+// over plain word strings, ratios, and normalized geometry, so no `pdf_oxide`
+// type crosses into it.
+#[cfg(feature = "documents")]
+pub(crate) mod pdf_page_analysis_impl;
 #[cfg(feature = "full")]
 pub mod pipeline_impl;
 #[cfg(feature = "full")]

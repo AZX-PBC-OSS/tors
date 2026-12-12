@@ -44,7 +44,7 @@ Every base crate below is an optional dependency owned by a cargo feature
 `redaction` owns memchr/sha2/const-hex/aho-corasick, `fold` owns
 unicode-normalization, `python` owns pyo3, `documents` owns the four
 third-party engines (plus html5ever, flate2, cfb, crc32fast, encoding_rs,
-chardetng, jiff, and memchr), and `full` owns the rest of the base set. That split is what
+chardetng, jiff, memchr, and unicode-properties), and `full` owns the rest of the base set. That split is what
 makes `redaction,utf16` (and `redaction,fold,utf16`, the graph the WASM
 binding ships) a WASM-safe pure-Rust graph. Only the engines' rows
 name their feature (the `*(optional, ...)*` marks); every normal-dependency
@@ -89,6 +89,7 @@ rows remain non-optional within the host-only test/bench dependency table.
 | flate2 *(optional, `documents`)* | 1.1.11 | MIT OR Apache-2.0 | FlateDecode stream inflation for the PDF depth pre-scan's compressed `/ObjStm` and `/XRef` streams (`src/pdf_impl.rs`); `default-features = false`, `features = ["zlib-rs"]` only; already in the lock as pdf_oxide's own decoder, so the direct edge adds no new package |
 | cfb *(optional, `documents`)* | 0.14.0 | MIT | the `.msg` engine's [MS-CFB] compound-file reader (`src/msg_impl.rs`: header/FAT/MiniFAT/directory access behind the guarded open, with per-stream buffers pinned to 8 KiB); already in the lock as anydoc's own CFB reader, so the direct edge adds no new package |
 | crc32fast *(optional, `documents`)* | 1.5.6 | MIT OR Apache-2.0 | the `.msg` RTF decompressor's MS-OXRTFCP CRC-32 verification (the protocol's raw reflected polynomial, seeded and complemented through the crate's `new_with_initial`/`finalize` pair); already in the lock as flate2's checksum dependency, so the direct edge adds no new package |
+| unicode-properties *(optional, `documents`)* | 0.1.5 | (MIT OR Apache-2.0) AND Unicode-3.0 | Unicode `General_Category` lookup for per-page PDF word-shape mark eligibility (`src/pdf_page_analysis_impl.rs`: `Mn`/`Mc` combining marks across Latin, Cyrillic, Greek, Arabic, Hebrew, and Devanagari); direct edge requests only `default-features = false`, `features = ["general-category"]` (Cargo feature unification with `stringprep` still enables `unicode-properties`'s default `emoji` feature in the `documents` graph), zero dependencies; already in `Cargo.lock` and `tors-documents/Cargo.lock` via `stringprep`, so the direct edge adds no new package to either lockfile |
 | criterion *(dev)* | 0.8.2 | Apache-2.0 OR MIT | the benchmark harness |
 | strsim *(dev)* | 0.11.1 | MIT | differential oracle for levenshtein/jaro/jaro_winkler tests |
 | uuid *(dev, `v4` feature)* | 1.29.3 | Apache-2.0 OR MIT | the random bench's `Uuid::new_v4()` comparator (the crate's own getrandom-per-call constructor — verified in its source; the thread-cached engine is the separate opt-in `fast-rng` feature): as a dev-dependency its features unify only into test/bench builds, never the published crate's |
