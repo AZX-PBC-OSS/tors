@@ -61,10 +61,11 @@
 //! its first element, without paying for the whole-document markdown. Both
 //! plain-text surfaces take a layout option ([`page_text_with_options`],
 //! [`extract_with_options`]): [`PdfTextLayout::Raw`] is that same engine
-//! assembly, and [`PdfTextLayout::Visual`] renders the page's guarded visual
+//! assembly, [`PdfTextLayout::Visual`] renders the page's guarded visual
 //! reading order from the shared visual-row assembler in
-//! [`crate::pdf_page_analysis_impl`], falling back to `Raw` on a page whose column
-//! layout cannot be determined.
+//! [`crate::pdf_page_analysis_impl`], and [`PdfTextLayout::Paragraphs`] adds
+//! canonical paragraph breaks on top of that order. Both decline to `Raw` on a
+//! page whose column layout cannot be determined.
 //!
 //! # The unbounded-recursion crash class: three in-repo layers plus upstream
 //!
@@ -191,8 +192,8 @@ use pdf_oxide::{AnnotationSubtype, LinkAction};
 pub use crate::pdf_page_analysis_impl::{ClassifyOptions, ColumnLayout, InvisibleTextPolicy};
 use crate::pdf_page_analysis_impl::{
     PageAnalysis, PdfPageFrame, SpanInput, TextQualityEvidence, UpstreamWordSignals,
-    analyze_page_spans, invisible_text_masks_scanned_page, render_visual_page_text,
-    ungated_fragmentation_falsely_scanned,
+    analyze_page_spans, invisible_text_masks_scanned_page, render_paragraph_page_text,
+    render_visual_page_text, ungated_fragmentation_falsely_scanned,
 };
 
 /// One `pdf_extract` result: the per-page plain text and the whole-document
@@ -232,6 +233,14 @@ pub enum PdfTextLayout {
     /// rather than interleaving two columns, and no `/Link` action or URI is
     /// ever read or rendered into the text.
     Visual,
+    /// Canonical plain-text paragraph restoration: [`Visual`](Self::Visual)'s
+    /// reading order plus the paragraph breaks the page's own line geometry
+    /// supports — heading blocks, list items and their continuations, indented
+    /// first lines, and short lines that wrapped early — so wrapped prose keeps
+    /// its soft line breaks while gaining blank-line-separated blocks. Falls back to
+    /// [`Raw`](Self::Raw) byte-for-byte wherever [`Visual`](Self::Visual) does,
+    /// and never reads a `/Link` action or URI into the text.
+    Paragraphs,
 }
 
 /// Options for [`page_text_with_options`] and [`extract_with_options`].
@@ -1592,8 +1601,8 @@ pub fn extract(bytes: Vec<u8>, password: Option<&str>) -> Result<PdfExtract, Pdf
 /// The options choose only how each page's plain text is ordered; the markdown
 /// is the same bytes in every mode. Like [`extract`], the per-page text and the
 /// markdown are produced in ONE interleaved pass over one open document, so a
-/// [`PdfTextLayout::Visual`] call pays the visual assembly instead of, not
-/// alongside, the plain-text read.
+/// [`PdfTextLayout::Visual`] or [`PdfTextLayout::Paragraphs`] call pays that
+/// page's reading-order assembly instead of, not alongside, the plain-text read.
 pub fn extract_with_options(
     bytes: Vec<u8>,
     password: Option<&str>,
@@ -5501,10 +5510,10 @@ pub fn page_text(
 ///
 /// Same open, same `pages=` rule, same refusals, and the same `extract_text`
 /// fallback as [`page_text`]; the layout only decides how each page's text is
-/// ordered. [`PdfTextLayout::Visual`] answers each page the way
-/// [`extract_with_options`] does with the same option, so the two surfaces stay
-/// byte-identical per page in every mode. Runs under [`with_depth_headroom`],
-/// like every entry point.
+/// ordered. [`PdfTextLayout::Visual`] and [`PdfTextLayout::Paragraphs`] answer
+/// each page the way [`extract_with_options`] does with the same option, so the
+/// two surfaces stay byte-identical per page in every mode. Runs under
+/// [`with_depth_headroom`], like every entry point.
 pub fn page_text_with_options(
     bytes: Vec<u8>,
     pages: Option<&[usize]>,
@@ -5560,11 +5569,10 @@ fn page_text_pass(
     })
 }
 
-/// One page's plain text in the requested layout: the guarded visual reading
-/// order when the page has one, and the engine's own assembly everywhere else —
+/// One page's plain text in the requested layout: the guarded reading order
+/// when the page has one, and the engine's own assembly everywhere else —
 /// always under [`PdfTextLayout::Raw`], and as the documented fallback for a
-/// [`PdfTextLayout::Visual`] page whose frame or span parse the detector cannot
-/// use.
+/// page whose frame or span parse the detector cannot use.
 ///
 /// The match is exhaustive on purpose: a later layout mode has to decide here
 /// how it reads a page rather than inheriting `Raw` by falling through.
@@ -5576,6 +5584,10 @@ fn page_text_one(
     match layout {
         PdfTextLayout::Raw => doc.extract_text(page),
         PdfTextLayout::Visual => match visual_page_text(doc, page) {
+            Some(text) => Ok(text),
+            None => doc.extract_text(page),
+        },
+        PdfTextLayout::Paragraphs => match paragraph_page_text(doc, page) {
             Some(text) => Ok(text),
             None => doc.extract_text(page),
         },
@@ -5592,6 +5604,16 @@ fn visual_page_text(doc: &PdfDocument, page: usize) -> Option<String> {
     let frame = RenderFrame::read(doc, page).ok().flatten()?;
     let spans = doc.extract_spans(page).ok()?;
     render_visual_page_text(&detector_frame(&frame), &span_inputs(&frame, &spans))
+}
+
+/// The page's paragraph-mode text, over the same span parse and separation rule
+/// as [`visual_page_text`] and with the same fallback: the paragraph rules only
+/// add block breaks between lines the visual order already fixed. Like the
+/// visual renderer it reads no link annotation, so no `/Link` URI can reach it.
+fn paragraph_page_text(doc: &PdfDocument, page: usize) -> Option<String> {
+    let frame = RenderFrame::read(doc, page).ok().flatten()?;
+    let spans = doc.extract_spans(page).ok()?;
+    render_paragraph_page_text(&detector_frame(&frame), &span_inputs(&frame, &spans))
 }
 
 #[cfg(all(test, feature = "documents"))]
@@ -14739,6 +14761,11 @@ mod tests {
         PdfTextOptions::new(PdfTextLayout::Visual)
     }
 
+    /// The paragraph layout option, spelled once.
+    fn paragraphs() -> PdfTextOptions {
+        PdfTextOptions::new(PdfTextLayout::Paragraphs)
+    }
+
     /// The text one page renders in a layout.
     fn page_text_in(bytes: Vec<u8>, layout: PdfTextLayout) -> String {
         page_text_with_options(bytes, None, None, PdfTextOptions::new(layout))
@@ -14951,17 +14978,19 @@ mod tests {
 
     #[test]
     fn visual_layout_falls_back_to_raw_on_a_page_without_a_layout() {
-        // A rotated page: the detector declines the frame, so the visual answer
-        // is the engine's own text, byte for byte.
+        // A rotated page: the detector declines the frame, so the reading-order
+        // answers are the engine's own text, byte for byte.
         let rotated = layout_pdf(&two_column_content(), "/Rotate 90");
         let raw = page_text(rotated.clone(), None, None).unwrap();
-        assert_eq!(
-            page_text_with_options(rotated.clone(), None, None, visual()).unwrap(),
-            raw
-        );
-        let raw_extract = extract(rotated.clone(), None).unwrap();
-        let visual_extract = extract_with_options(rotated, None, visual()).unwrap();
-        assert_eq!(visual_extract.pages, raw_extract.pages);
+        for options in [visual(), paragraphs()] {
+            assert_eq!(
+                page_text_with_options(rotated.clone(), None, None, options).unwrap(),
+                raw
+            );
+            let raw_extract = extract(rotated.clone(), None).unwrap();
+            let ordered_extract = extract_with_options(rotated.clone(), None, options).unwrap();
+            assert_eq!(ordered_extract.pages, raw_extract.pages);
+        }
 
         // And a page below the evidence floor (two body lines) reads raw too.
         let sparse = layout_pdf(
@@ -14969,10 +14998,12 @@ mod tests {
              BT /F1 10 Tf 72 688 Td (another short line) Tj ET",
             "",
         );
-        assert_eq!(
-            page_text_in(sparse.clone(), PdfTextLayout::Visual),
-            page_text_in(sparse, PdfTextLayout::Raw)
-        );
+        for layout in [PdfTextLayout::Visual, PdfTextLayout::Paragraphs] {
+            assert_eq!(
+                page_text_in(sparse.clone(), layout),
+                page_text_in(sparse.clone(), PdfTextLayout::Raw)
+            );
+        }
     }
 
     #[test]
@@ -15000,20 +15031,87 @@ mod tests {
             link_uris(bytes.clone(), None).unwrap(),
             vec![vec!["https://example.com/handbook".to_string()]]
         );
-        // And the page really rendered through the visual path rather than the
-        // raw fallback, which would also carry no annotation text.
+        // And the page really rendered through the reading-order path rather
+        // than the raw fallback, which would also carry no annotation text.
         assert_eq!(detected_single_column_rows(&bytes), 8);
-        let text = page_text_in(bytes, PdfTextLayout::Visual);
-        assert!(
-            !text.contains("https") && !text.contains("example.com"),
-            "visual text must never carry a /Link URI: {text}"
+        for layout in [PdfTextLayout::Visual, PdfTextLayout::Paragraphs] {
+            let text = page_text_in(bytes.clone(), layout);
+            assert!(
+                !text.contains("https") && !text.contains("example.com"),
+                "{layout:?} text must never carry a /Link URI: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn paragraph_layout_opens_a_heading_block_without_a_vertical_gap() {
+        // The heading shares the body's 12 pt leading, so the vertical-gap rule
+        // cannot be what separates it: only the larger font size can.
+        let mut content = String::from("BT /F1 14 Tf 72 712 Td (quarterly review) Tj ET\n");
+        for row in 0..7 {
+            content.push_str(&format!(
+                "BT /F1 10 Tf 72 {} Td ({COLUMN_BODY}) Tj ET\n",
+                700 - 12 * row
+            ));
+        }
+        let bytes = layout_pdf(&content, "");
+        assert_eq!(
+            detected_single_column_rows(&bytes),
+            8,
+            "the heading and the body are one verified flow of eight rows"
+        );
+        let body = [COLUMN_BODY; 7].join("\n");
+        assert_eq!(
+            page_text_in(bytes.clone(), PdfTextLayout::Paragraphs),
+            format!("quarterly review\n\n{body}"),
+            "the heading opens and closes a block"
+        );
+        assert_eq!(
+            page_text_in(bytes, PdfTextLayout::Visual),
+            format!("quarterly review\n{body}"),
+            "the visual order alone keeps the uniform leading as soft wraps"
+        );
+    }
+
+    #[test]
+    fn paragraph_layout_opens_list_items_and_keeps_their_continuations() {
+        let mut content = String::new();
+        for row in 0..4 {
+            content.push_str(&format!(
+                "BT /F1 10 Tf 72 {} Td ({COLUMN_BODY}) Tj ET\n",
+                700 - 12 * row
+            ));
+        }
+        content.push_str("BT /F1 10 Tf 72 652 Td (- quarterly engineering report) Tj ET\n");
+        content.push_str("BT /F1 10 Tf 90 640 Td (continued item text) Tj ET\n");
+        content.push_str("BT /F1 10 Tf 72 628 Td (1. second quarterly item) Tj ET\n");
+        content.push_str("BT /F1 10 Tf 90 616 Td (continued item text) Tj ET\n");
+        let bytes = layout_pdf(&content, "");
+        assert_eq!(detected_single_column_rows(&bytes), 8);
+        let prose = [COLUMN_BODY; 4].join("\n");
+        assert_eq!(
+            page_text_in(bytes.clone(), PdfTextLayout::Paragraphs),
+            format!(
+                "{prose}\n\n- quarterly engineering report\ncontinued item text\n\n\
+                 1. second quarterly item\ncontinued item text"
+            ),
+            "each item opens a block and its continuation stays wrapped"
+        );
+        assert_ne!(
+            page_text_in(bytes.clone(), PdfTextLayout::Paragraphs),
+            page_text_in(bytes, PdfTextLayout::Visual),
+            "the list breaks are paragraph mode's own"
         );
     }
 
     #[test]
     fn text_layout_surfaces_agree_across_whole_document_and_selections() {
         let bytes = layout_pages_pdf(&[two_column_content(), single_column_content()]);
-        for layout in [PdfTextLayout::Raw, PdfTextLayout::Visual] {
+        for layout in [
+            PdfTextLayout::Raw,
+            PdfTextLayout::Visual,
+            PdfTextLayout::Paragraphs,
+        ] {
             let options = PdfTextOptions::new(layout);
             let extracted = extract_with_options(bytes.clone(), None, options).unwrap();
             assert_eq!(
@@ -15042,11 +15140,17 @@ mod tests {
         let raw =
             extract_with_options(bytes.clone(), None, PdfTextOptions::new(PdfTextLayout::Raw))
                 .unwrap();
-        let visual_markdown = extract_with_options(bytes, None, visual()).unwrap();
+        let visual_markdown = extract_with_options(bytes.clone(), None, visual()).unwrap();
+        let paragraph_markdown = extract_with_options(bytes, None, paragraphs()).unwrap();
         assert_eq!(raw.markdown, visual_markdown.markdown);
+        assert_eq!(raw.markdown, paragraph_markdown.markdown);
         assert_ne!(
             raw.pages, visual_markdown.pages,
             "the fixture must actually read differently in the two modes"
+        );
+        assert_ne!(
+            raw.pages, paragraph_markdown.pages,
+            "the fixture must also read differently in paragraph mode"
         );
     }
 

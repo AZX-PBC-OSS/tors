@@ -67,6 +67,12 @@ from documents import (
     generate_pdf_layout_grid,
     generate_pdf_layout_kerned,
     generate_pdf_layout_link,
+    generate_pdf_layout_paragraph_gap,
+    generate_pdf_layout_paragraph_heading,
+    generate_pdf_layout_paragraph_indent,
+    generate_pdf_layout_paragraph_list,
+    generate_pdf_layout_paragraph_prose,
+    generate_pdf_layout_paragraph_wrapped_heading,
     generate_pdf_layout_rail,
     generate_pdf_layout_rotated,
     generate_pdf_layout_skewed_run,
@@ -830,11 +836,13 @@ class TestPdfTextLayout:
     `aio`): `"raw"` is the default and the legacy text, `"visual"` renders
     the page's verified column structure in reading order (its split words
     joined by the kern law, its marker columns kept inline, its link targets
-    never injected), a page without a verified layout falls back to `"raw"`
-    byte for byte, and the markdown element never moves. The argument's own
-    type/value taxonomy, its position ahead of the read, and the column
-    evidence behind the reading order live in the PDF-surfaces and layout
-    suites."""
+    never injected), and `"paragraphs"` adds canonical paragraph restoration
+    on top of that order (heading blocks, list items and their continuations,
+    indented first lines, and short lines that wrapped early). A page without
+    a verified layout falls back to `"raw"` byte for byte, and the markdown
+    element never moves. The argument's own type/value taxonomy, its position
+    ahead of the read, and the column evidence behind the reading order live in
+    the PDF-surfaces and layout suites."""
 
     def test_raw_is_the_default_and_the_legacy_text(self) -> None:
         """`layout="raw"` is byte-identical to the pre-existing answer on
@@ -848,6 +856,98 @@ class TestPdfTextLayout:
             assert pdf_extract(data=data, layout="raw") == (pages, markdown)
             assert pdf_page_text(data=data) == pages
             assert pdf_page_text(data=data, layout="raw") == pages
+
+    def test_paragraph_opens_a_heading_block_without_a_vertical_gap(self) -> None:
+        """A larger short line at the body's own 12 pt leading: no vertical gap
+        separates it, so only the heading rule can, and the visual order alone
+        keeps the uniform leading as soft wraps."""
+        data = generate_pdf_layout_paragraph_heading()
+        (page,) = page_layout(data=data)
+        assert page.columns is not None and page.columns.column_count == 1
+        body = "\n".join(["quarterly engineering report"] * 7)
+        assert pdf_page_text(data=data, layout="paragraphs") == [
+            f"quarterly review\n\n{body}"
+        ]
+        assert pdf_page_text(data=data, layout="visual") == [f"quarterly review\n{body}"]
+
+    def test_paragraph_keeps_a_wrapped_heading_in_one_block(self) -> None:
+        """A heading wrapped onto two rows is one block: its own rows stay soft
+        wraps and only its boundaries are paragraph breaks."""
+        data = generate_pdf_layout_paragraph_wrapped_heading()
+        (page,) = page_layout(data=data)
+        assert page.columns is not None and page.columns.column_count == 1
+        body = "\n".join(["quarterly engineering report"] * 6)
+        assert pdf_page_text(data=data, layout="paragraphs") == [
+            f"quarterly engineering review of\nthe whole program\n\n{body}"
+        ]
+
+    def test_paragraph_opens_list_items_and_wraps_their_continuations(self) -> None:
+        """Each item opens a block, an indented continuation wraps inside it,
+        and the dedent back to the body margin closes the list."""
+        data = generate_pdf_layout_paragraph_list()
+        (page,) = page_layout(data=data)
+        assert page.columns is not None and page.columns.column_count == 1
+        prose = "\n".join(["quarterly engineering report"] * 4)
+        expected = (
+            f"{prose}\n\n- quarterly engineering report\ncontinued item text\n\n"
+            "1. second quarterly item\ncontinued item text\n\n"
+            "quarterly engineering report"
+        )
+        assert pdf_page_text(data=data, layout="paragraphs") == [expected]
+
+    def test_paragraph_opens_an_indented_first_line(self) -> None:
+        """An indented first line opens a paragraph after a full-measure line;
+        the rows that follow it soft-wrap inside that paragraph."""
+        data = generate_pdf_layout_paragraph_indent()
+        (page,) = page_layout(data=data)
+        assert page.columns is not None and page.columns.column_count == 1
+        body = "quarterly engineering report"
+        expected = (
+            "\n".join([body] * 4) + f"\n\n{body}\n" + "\n".join([body] * 3)
+        )
+        assert pdf_page_text(data=data, layout="paragraphs") == [expected]
+
+    def test_paragraph_short_sentence_ends_prose_block(self) -> None:
+        """A short sentence with room for the next row's first word ends a
+        paragraph without any vertical-gap or style signal."""
+        data = generate_pdf_layout_paragraph_prose()
+        (page,) = page_layout(data=data)
+        assert page.columns is not None and page.columns.column_count == 1
+        body = "quarterly engineering report and analysis"
+        expected = (
+            "\n".join([body] * 4)
+            + "\nquarterly report.\n\n"
+            + "\n".join([body] * 3)
+        )
+        assert pdf_page_text(data=data, layout="paragraphs") == [expected]
+
+    def test_paragraph_one_and_a_half_line_gap_opens_a_block(self) -> None:
+        """An 18 pt gap among 12 pt pitches is 1.5 times the line pitch and
+        opens a block through the real PDF extraction surface."""
+        data = generate_pdf_layout_paragraph_gap()
+        (page,) = page_layout(data=data)
+        assert page.columns is not None and page.columns.column_count == 1
+        body = "quarterly engineering report"
+        assert pdf_page_text(data=data, layout="paragraphs") == [
+            "\n\n".join(("\n".join([body] * 4), "\n".join([body] * 4)))
+        ]
+
+    @pytest.mark.parametrize(
+        "pdf",
+        [
+            pytest.param(generate_pdf_layout_rail(), id="right-aligned-rail"),
+            pytest.param(generate_pdf_layout_columns(), id="two-column"),
+            pytest.param(generate_pdf_layout_bullets(), id="marker-column"),
+            pytest.param(generate_pdf_layout_kerned(), id="split-words"),
+        ],
+    )
+    def test_paragraph_adds_no_breaks_a_page_does_not_support(self, pdf: bytes) -> None:
+        """A rail value, a marker column, and split words keep their visual
+        rendering in paragraph mode: the paragraph rules only add a break where
+        the geometry is evidence of one."""
+        assert pdf_page_text(data=pdf, layout="paragraphs") == pdf_page_text(
+            data=pdf, layout="visual"
+        )
 
     def test_visual_reads_a_verified_single_column_rail_inline(self) -> None:
         """The rail page is a verified single column whose values sit on
@@ -963,23 +1063,49 @@ class TestPdfTextLayout:
             pytest.param(generate_pdf_layout_kerned(), id="split-words"),
         ],
     )
-    def test_extract_and_page_text_agree_in_both_layouts(self, pdf: bytes) -> None:
+    def test_extract_and_page_text_agree_in_every_layout(self, pdf: bytes) -> None:
         """The cross-surface oracle, per layout: `pdf_page_text` is
         `pdf_extract[0]` at the normalized indices under the same option, the
-        markdown element never changes with the layout, and a `pages=` subset
-        selects the same page the whole-document call renders."""
-        for layout in ("raw", "visual"):
+        markdown element never changes with the layout, a `pages=` subset
+        selects the same page the whole-document call renders, and the `aio`
+        lane forwards the option unchanged."""
+        import asyncio
+
+        from tors_documents import aio as payload_aio
+
+        from tors.documents import aio as shim_aio
+
+        for layout in ("raw", "visual", "paragraphs"):
             pages, markdown = pdf_extract(data=pdf, layout=layout)
             assert pdf_page_text(data=pdf, layout=layout) == pages
             assert pdf_page_text(data=pdf, pages=[0], layout=layout) == pages
             assert pdf_extract(data=pdf, layout="raw")[1] == markdown
+            for aio_module in (payload_aio, shim_aio):
+                assert asyncio.run(aio_module.pdf_page_text(data=pdf, layout=layout)) == pages
+                assert asyncio.run(aio_module.pdf_extract(data=pdf, layout=layout))[0] == pages
 
         two_page = generate_pdf_two_page()
-        for layout in ("raw", "visual"):
+        for layout in ("raw", "visual", "paragraphs"):
             whole = pdf_page_text(data=two_page, layout=layout)
             subset = pdf_page_text(data=two_page, pages=[1], layout=layout)
             assert subset == [whole[1]]
             assert subset == [pdf_extract(data=two_page, layout=layout)[0][1]]
+            limited = pdf_extract(data=two_page, layout=layout, max_pages=2)
+            assert limited[0] == whole
+            assert pdf_page_text(data=two_page, layout=layout, max_pages=2) == limited[0]
+            for aio_module in (payload_aio, shim_aio):
+                assert (
+                    asyncio.run(
+                        aio_module.pdf_page_text(data=two_page, layout=layout, max_pages=2)
+                    )
+                    == limited[0]
+                )
+                assert (
+                    asyncio.run(
+                        aio_module.pdf_extract(data=two_page, layout=layout, max_pages=2)
+                    )[0]
+                    == limited[0]
+                )
 
     def test_visual_joins_a_split_word_and_separates_an_overlapping_run(self) -> None:
         """The join law at the renderer: a face change with no gap at all stays
@@ -1027,14 +1153,14 @@ class TestPdfTextLayout:
         assert visual_lines.index("3.") == 9
 
     def test_a_verified_page_never_injects_a_link_uri_into_its_text(self) -> None:
-        """The reading-order renderer never reads the link annotations: the
-        verified one-column page's text stays free of the URI in both layouts,
+        """The reading-order renderers never read the link annotations: the
+        verified one-column page's text stays free of the URI in every layout,
         while `pdf_link_uris` and the markdown element still carry it."""
         data = generate_pdf_layout_link()
         (page,) = page_layout(data=data)
         assert page.columns is not None, "the reading order has to have run"
         link_uri = "https://handbook.example.com/report"
-        for layout in ("raw", "visual"):
+        for layout in ("raw", "visual", "paragraphs"):
             text = pdf_page_text(data=data, layout=layout)[0]
             assert "http" not in text, layout
             assert link_uri not in text, layout
@@ -1042,6 +1168,7 @@ class TestPdfTextLayout:
         markdown = pdf_extract(data=data)[1]
         assert link_uri in markdown
         assert pdf_extract(data=data, layout="visual")[1] == markdown
+        assert pdf_extract(data=data, layout="paragraphs")[1] == markdown
 
     @pytest.mark.parametrize(
         "pdf",
@@ -1053,12 +1180,15 @@ class TestPdfTextLayout:
             pytest.param(generate_pdf_layout_baseline(), id="below-the-row-floor"),
         ],
     )
-    def test_visual_falls_back_to_raw_where_the_layout_is_unknown(self, pdf: bytes) -> None:
-        """A page the detector declines reads `"raw"` byte for byte in
-        `"visual"` mode, rather than a half-read page. The evidence itself —
+    def test_ordered_layouts_fall_back_to_raw_where_the_layout_is_unknown(
+        self, pdf: bytes
+    ) -> None:
+        """A page the detector declines reads `"raw"` byte for byte in both
+        ordered modes, rather than a half-read page. The evidence itself —
         both fields `None` — belongs to the layout suite."""
-        assert pdf_page_text(data=pdf, layout="visual") == pdf_page_text(data=pdf)
-        assert pdf_extract(data=pdf, layout="visual") == pdf_extract(data=pdf)
+        for layout in ("visual", "paragraphs"):
+            assert pdf_page_text(data=pdf, layout=layout) == pdf_page_text(data=pdf)
+            assert pdf_extract(data=pdf, layout=layout) == pdf_extract(data=pdf)
 
 
 class TestConcurrency:

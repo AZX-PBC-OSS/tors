@@ -11128,7 +11128,7 @@ def pdf_extract(
     password: str | None = None,
     backend: Backend | str = Backend.AUTO,
     max_bytes: int | None = None,
-    layout: Literal["raw", "visual"] = "raw",
+    layout: Literal["raw", "visual", "paragraphs"] = "raw",
     max_pages: int | None = None,
 ) -> tuple[list[str], str]: ...
 ```
@@ -11149,13 +11149,20 @@ assembly, byte-identical to every call made without the option. `"visual"` reads
 crossing bands, and vertical gaps the page's geometry shows become block breaks,
 so verified two-column gutters (down to the 9 pt corridor floor) and titles
 split across runs read cleanly without interleaving, and a right-aligned value
-stays on the line of the entry it belongs to. A page whose layout cannot be
+stays on the line of the entry it belongs to. `"paragraphs"` is that reading
+order plus canonical paragraph restoration, so wrapped prose keeps its soft
+line breaks while gaining blank-line-separated paragraph blocks: a heading
+block (a short line set
+larger than the body, in a bold transition, or in all capitals), a list item,
+an indented first line, and a short line that wrapped early although the next
+line's first word still fit each open a block. A page whose layout cannot be
 determined (rotated, vertical-writing, degenerate, below the evidence floor,
 sub-floor or ambiguous gutters, or blank/scanned) declines (`columns is None`)
-and falls back to `"raw"` byte for byte rather than interleaving two columns,
-and no `/Link` action or URI is ever read into the text. A non-`str` is
-a `TypeError` and a string outside `("raw", "visual")` — `"paragraphs"`
-included, which a later release adds — a `ValueError`, both naming `layout`,
+and falls back to `"raw"` byte for byte rather than interleaving two columns
+or inventing paragraphs, and no `/Link` action or URI is ever read into the
+text. A non-`str` is
+a `TypeError` and a string outside `("raw", "visual", "paragraphs")`
+a `ValueError`, both naming `layout`,
 raised under the GIL before any file is read or decrypted.
 
 **`max_pages=`** is a pre-extraction ceiling on the document's page count: a
@@ -11476,7 +11483,7 @@ def pdf_page_text(
     backend: Backend | str = Backend.AUTO,
     pages: int | list[int] | tuple[int, int] | None = None,
     max_bytes: int | None = None,
-    layout: Literal["raw", "visual"] = "raw",
+    layout: Literal["raw", "visual", "paragraphs"] = "raw",
     max_pages: int | None = None,
 ) -> list[str]: ...
 ```
@@ -11496,10 +11503,13 @@ subset) — both are the same per-page text pass under the same option.
 `layout=` is `pdf_extract`'s option with the same contract: `"raw"` (the
 default) is pdf_oxide's own per-page assembly, `"visual"` reads the page's
 detected text flows one at a time (block breaks at column, crossing-band, and
-vertical-gap boundaries) and falls back to `"raw"` byte for byte where the
-page's layout cannot be determined. A non-`str` is a `TypeError` and a string
-outside `("raw", "visual")` a `ValueError`, both naming `layout`, raised under
-the GIL before any file is read or decrypted.
+vertical-gap boundaries), and `"paragraphs"` adds canonical paragraph
+restoration on top of that order (heading blocks, list items and their
+continuations, indented first lines, and short lines that wrapped early). Both
+ordered modes fall back to `"raw"` byte for byte where the page's layout cannot
+be determined. A non-`str` is a `TypeError` and a string
+outside `("raw", "visual", "paragraphs")` a `ValueError`, both naming `layout`,
+raised under the GIL before any file is read or decrypted.
 
 `pages=None` (the default) returns one entry per physical page in document
 order, parallel 1:1 with [`pdf_page_count`](#torsdocumentspdf_page_count),

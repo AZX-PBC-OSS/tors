@@ -2760,6 +2760,97 @@ def generate_pdf_layout_bullets() -> bytes:
     return generate_pdf_layout("\n".join(rows).encode("ascii"))
 
 
+def generate_pdf_layout_paragraph_heading() -> bytes:
+    """A 14 pt "quarterly review" heading at the body's own 12 pt leading,
+    followed by seven 10 pt body rows: the detector verifies one flow of eight
+    rows, and only the larger short line can separate the heading from the
+    body, because no vertical gap does. The page ``layout="paragraphs"`` must
+    read as a heading block, while ``layout="visual"`` keeps the uniform
+    leading as soft wraps."""
+    rows = ["BT /F1 14 Tf 72 712 Td (quarterly review) Tj ET"]
+    rows.extend(
+        f"BT /F1 10 Tf 72 {700 - 12 * row} Td (quarterly engineering report) Tj ET"
+        for row in range(7)
+    )
+    return generate_pdf_layout("\n".join(rows).encode("ascii"))
+
+
+def generate_pdf_layout_paragraph_wrapped_heading() -> bytes:
+    """A two-row 14 pt heading over six body rows: the heading's own rows are
+    one block (soft wraps), and only its boundaries are paragraph breaks."""
+    rows = [
+        "BT /F1 14 Tf 72 712 Td (quarterly engineering review of) Tj ET",
+        "BT /F1 14 Tf 72 700 Td (the whole program) Tj ET",
+    ]
+    rows.extend(
+        f"BT /F1 10 Tf 72 {688 - 12 * row} Td (quarterly engineering report) Tj ET"
+        for row in range(6)
+    )
+    return generate_pdf_layout("\n".join(rows).encode("ascii"))
+
+
+def generate_pdf_layout_paragraph_list() -> bytes:
+    """Four prose rows, a dashed bullet item with an indented continuation, an
+    ordered item with its own continuation, and a line back at the body margin:
+    the two items open blocks, their continuations wrap inside them, and the
+    dedent closes the list."""
+    rows = [
+        f"BT /F1 10 Tf 72 {700 - 12 * row} Td (quarterly engineering report) Tj ET"
+        for row in range(4)
+    ]
+    rows.extend(
+        (
+            "BT /F1 10 Tf 72 652 Td (- quarterly engineering report) Tj ET",
+            "BT /F1 10 Tf 90 640 Td (continued item text) Tj ET",
+            "BT /F1 10 Tf 72 628 Td (1. second quarterly item) Tj ET",
+            "BT /F1 10 Tf 90 616 Td (continued item text) Tj ET",
+            "BT /F1 10 Tf 72 604 Td (quarterly engineering report) Tj ET",
+        )
+    )
+    return generate_pdf_layout("\n".join(rows).encode("ascii"))
+
+
+def generate_pdf_layout_paragraph_indent() -> bytes:
+    """Four full-measure prose rows, one indented row at x=90, then three more
+    at the body margin: the indent opens a paragraph and the following
+    full-measure rows soft-wrap inside it."""
+    rows = [
+        f"BT /F1 10 Tf 72 {700 - 12 * row} Td (quarterly engineering report) Tj ET"
+        for row in range(4)
+    ]
+    rows.append("BT /F1 10 Tf 90 652 Td (quarterly engineering report) Tj ET")
+    rows.extend(
+        f"BT /F1 10 Tf 72 {640 - 12 * row} Td (quarterly engineering report) Tj ET"
+        for row in range(3)
+    )
+    return generate_pdf_layout("\n".join(rows).encode("ascii"))
+
+
+def generate_pdf_layout_paragraph_prose() -> bytes:
+    """Four full prose rows, a short sentence with room for the next row's
+    first word, then three more full rows: the short sentence ends a paragraph
+    even though every baseline has the same 12 pt leading."""
+    body = "quarterly engineering report and analysis"
+    rows = [
+        f"BT /F1 10 Tf 72 {700 - 12 * row} Td ({body}) Tj ET" for row in range(4)
+    ]
+    rows.append("BT /F1 10 Tf 72 652 Td (quarterly report.) Tj ET")
+    rows.extend(
+        f"BT /F1 10 Tf 72 {640 - 12 * row} Td ({body}) Tj ET" for row in range(3)
+    )
+    return generate_pdf_layout("\n".join(rows).encode("ascii"))
+
+
+def generate_pdf_layout_paragraph_gap() -> bytes:
+    """Eight prose rows with one 18 pt baseline gap among 12 pt pitches:
+    1.5 times the pitch opens a block, independently of style or indentation."""
+    rows = [
+        f"BT /F1 10 Tf 72 {baseline} Td (quarterly engineering report) Tj ET"
+        for baseline in (700, 688, 676, 664, 646, 634, 622, 610)
+    ]
+    return generate_pdf_layout("\n".join(rows).encode("ascii"))
+
+
 def generate_pdf_layout_grid() -> bytes:
     """Six rows of three 10 pt columns (x=50, 230, 410): two gutter
     candidates, so the detector reports no layout at all rather than guessing

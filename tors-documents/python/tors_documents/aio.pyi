@@ -80,7 +80,7 @@ async def pdf_extract(
     password: str | None = ...,
     backend: Backend | str = ...,
     max_bytes: int | None = ...,
-    layout: Literal["raw", "visual"] = ...,
+    layout: Literal["raw", "visual", "paragraphs"] = ...,
     max_pages: int | None = ...,
 ) -> tuple[list[str], str]: ...
 async def pdf_page_count(
@@ -113,7 +113,7 @@ async def pdf_page_text(
     backend: Backend | str = ...,
     pages: int | list[int] | tuple[int, int] | None = ...,
     max_bytes: int | None = ...,
-    layout: Literal["raw", "visual"] = ...,
+    layout: Literal["raw", "visual", "paragraphs"] = ...,
     max_pages: int | None = ...,
 ) -> list[str]: ...
 async def pdf_security(

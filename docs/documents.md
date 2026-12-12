@@ -164,9 +164,12 @@ The rules in brief:
   `"visual"` reads the page's detected text flows one at a time — column,
   crossing-band, and vertical-gap boundaries become block breaks, so a tight
   gutter or a title split across runs cannot interleave two columns — and
-  falls back to `"raw"` byte for byte on a page whose layout the detector
-  cannot determine. A string outside `("raw", "visual")` (`"paragraphs"`
-  included, which a later release adds) is a `ValueError` naming `layout`,
+  `"paragraphs"` adds canonical paragraph restoration on top of that order
+  (heading blocks, list items and their continuations, indented first lines,
+  and short lines that wrapped early). Both ordered modes fall back to `"raw"`
+  byte for byte on a page whose layout the detector
+  cannot determine. A string outside `("raw", "visual", "paragraphs")` is a
+  `ValueError` naming `layout`,
   raised under the GIL before anything is read or decrypted. `max_pages=` is
   a pre-extraction page ceiling: a document with more pages raises a plain
   `ValueError` (`PDF extraction count N exceeds the max_pages ceiling of M`)

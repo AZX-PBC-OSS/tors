@@ -20,6 +20,7 @@ skips cleanly when the payload wheel is not installed.
 from __future__ import annotations
 
 import asyncio
+import typing
 from pathlib import Path
 
 import pytest
@@ -45,7 +46,7 @@ from documents import (
 )
 
 try:  # the payload wheel (tors[documents])
-    import tors_documents  # noqa: F401 -- availability probe for the skip guard below
+    import tors_documents
 except ModuleNotFoundError as exc:
     if exc.name == "tors_documents":
         pytest.skip(
@@ -1347,19 +1348,26 @@ class TestPdfTextLayoutArgumentContract:
     ) -> None:
         """The type-vs-value convention: a non-str (`None`, bool, int, bytes,
         float) is a TypeError naming `layout`; a str outside the vocabulary — the
-        empty string, `"paragraphs"` (a later release's mode, not this one),
-        any other word — is a ValueError naming it; a lone surrogate is a
+        empty string, an unknown word, any other word — is a ValueError naming
+        it; a lone surrogate is a
         ValueError naming the Unicode rule. All under the GIL, so arbitrary
         bytes carry the pin with no fixture."""
         from tors_documents import _tors_documents as native
+
+        declared_layouts = typing.get_args(
+            typing.get_type_hints(tors_documents.pdf_page_text)["layout"]
+        )
+        assert declared_layouts
+        expected_refusal = f"layout must be one of {declared_layouts!r}, not "
 
         for call in (pdf_extract, pdf_page_text, native.pdf_extract, native.pdf_page_text):
             for bad in (None, True, 1, 1.5, b"raw"):
                 with pytest.raises(TypeError, match="layout must be one of"):
                     call(data=b"junk bytes", layout=bad)
-            for bad in ("", "nope", "paragraphs"):
-                with pytest.raises(ValueError, match="layout must be one of"):
+            for bad in ("", "nope", "blocks"):
+                with pytest.raises(ValueError) as raised:
                     call(data=b"junk bytes", layout=bad)
+                assert str(raised.value).startswith(expected_refusal), str(raised.value)
             with pytest.raises(ValueError, match="layout must be valid Unicode"):
                 call(data=b"junk bytes", layout="\ud800")
 
@@ -1368,10 +1376,18 @@ class TestPdfTextLayoutArgumentContract:
         data = generate_pdf_layout_rail()
         assert native.pdf_page_text(data=data) == pdf_page_text(data=data)
         assert native.pdf_extract(data=data) == pdf_extract(data=data)
+        # Every word the typed surface declares is accepted by the runtime.
+        for layout in declared_layouts:
+            assert pdf_page_text(data=data, layout=layout) == native.pdf_page_text(
+                data=data, layout=layout
+            )
+            assert pdf_extract(data=data, layout=layout) == native.pdf_extract(
+                data=data, layout=layout
+            )
 
     def test_the_aio_spelling_refuses_the_same_layout_values(self) -> None:
-        """The awaitable spelling reaches the same validator, so a later
-        release's `"paragraphs"` is a `ValueError` naming `layout` there too
+        """The awaitable spelling reaches the same validator, so an unknown
+        layout word is a `ValueError` naming `layout` there too
         (raised from the thread hop, not swallowed by it)."""
         from tors_documents import aio as payload_aio
 
@@ -1380,7 +1396,7 @@ class TestPdfTextLayoutArgumentContract:
         for aio_module in (payload_aio, shim_aio):
             for call in (aio_module.pdf_page_text, aio_module.pdf_extract):
                 with pytest.raises(ValueError, match="layout must be one of"):
-                    asyncio.run(call(data=b"junk bytes", layout="paragraphs"))
+                    asyncio.run(call(data=b"junk bytes", layout="blocks"))
                 with pytest.raises(TypeError, match="layout must be one of"):
                     asyncio.run(call(data=b"junk bytes", layout=None))
 
@@ -1392,23 +1408,23 @@ class TestPdfTextLayoutArgumentContract:
         do not parse, and for a path that does not exist."""
         locked = encrypted_pdf()
         with pytest.raises(ValueError, match="layout must be one of"):
-            pdf_extract(data=locked, layout="paragraphs")
+            pdf_extract(data=locked, layout="blocks")
         with pytest.raises(ValueError, match="layout must be one of"):
-            pdf_page_text(data=locked, layout="paragraphs")
+            pdf_page_text(data=locked, layout="blocks")
         with pytest.raises(ValueError, match="layout must be one of"):
-            pdf_page_text(data=b"junk bytes", layout="paragraphs")
+            pdf_page_text(data=b"junk bytes", layout="blocks")
         with pytest.raises(ValueError, match="layout must be one of"):
-            pdf_page_text("no-such-file.pdf", layout="paragraphs")
+            pdf_page_text("no-such-file.pdf", layout="blocks")
 
     def test_layout_keeps_the_family_argument_refusal_order(self) -> None:
         """The new trailing argument validates after the source, backend,
         selection, and budget contracts, not during PyO3's earlier extraction."""
         with pytest.raises(ValueError, match="either path or data"):
-            pdf_extract("also-a-path.pdf", data=b"junk", layout="paragraphs")
+            pdf_extract("also-a-path.pdf", data=b"junk", layout="blocks")
         with pytest.raises(ValueError, match="cannot serve"):
-            pdf_page_text(data=b"junk", backend="anydoc", layout="paragraphs")
+            pdf_page_text(data=b"junk", backend="anydoc", layout="blocks")
         with pytest.raises(ValueError, match="max_bytes must be positive"):
-            pdf_page_text(data=b"junk", max_bytes=0, layout="paragraphs")
+            pdf_page_text(data=b"junk", max_bytes=0, layout="blocks")
 
     def test_aio_carries_the_layout_through_the_thread_hop(self) -> None:
         """Both aio modules forward the option unchanged on a verified rail page
@@ -1563,7 +1579,7 @@ class TestPdfPageSelectionAndCeilingArguments:
         with pytest.raises(ValueError, match="max_bytes must be positive"):
             pdf_page_text(data=blob, max_bytes=0, max_pages=0)
         with pytest.raises(ValueError, match="layout must be one of"):
-            pdf_page_text(data=b"junk", layout="paragraphs", max_pages=0)
+            pdf_page_text(data=b"junk", layout="blocks", max_pages=0)
         with pytest.raises(TypeError, match="treat_invisible_text_as_scanned"):
             pdf_classify(
                 data=b"junk",
