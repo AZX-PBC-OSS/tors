@@ -11468,6 +11468,16 @@ document reclassified as `scanned` also yields `image_only=True` even though
 The indices here are 0-based, like every page number this surface names; see the
 convention note in the [`tors.documents`](#torsdocuments) section above.
 
+**Short clean text is text, never a scan.** A page the engine reports as
+`scanned` with reason `"glyph_mapping_missing"` whose only defect is the
+engine's unfenced fragmented-word ratio becomes `text` with reason
+`"native_text_high_confidence"`: the page carries one to seven words, no
+raster image drawn on the page, at most 20% garbled glyphs, and words the
+engine's own quality gate calls clean. The repair runs before the overlay
+below and before `page_kinds`, `pages_needing_ocr`, `has_text`, and
+`image_only` are derived; the measured per-page signals and word-shape
+evidence are never re-measured or changed.
+
 **`treat_invisible_text_as_scanned=True`** reports a forged scan as the scan it
 is. An upstream `text` page whose image covers at least half the page
 (`image_area_ratio >= 0.50`) and whose text is at least half invisible `3 Tr`

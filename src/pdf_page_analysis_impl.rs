@@ -1,6 +1,7 @@
 //! Engine-decoupled per-page PDF analysis: word-shape text-quality evidence,
-//! the invisible-text OCR policy, the structural column layout, and the guarded
-//! visual reading order its plain text is rendered in.
+//! the short-text and invisible-text classification overlays, the structural
+//! column layout, and the guarded visual reading order its plain text is
+//! rendered in.
 //!
 //! [`crate::pdf_impl`] owns every `pdf_oxide` type; this module sees only plain
 //! word strings, the raw ratios the engine's signal pass already computed, and
@@ -28,13 +29,20 @@ pub(crate) struct UpstreamWordSignals {
 
 /// Word-shape evidence for one page: how broken the extracted words look.
 ///
-/// Each field is `None` below its own evidence floor. The three word-shape
+/// Each ratio is `None` below its own evidence floor. The three word-shape
 /// fields are also `None` for scripts whose word shape says nothing about
 /// extraction quality (CJK Han/Kana/Hangul, Thai, Lao, Khmer, Myanmar, Tibetan,
 /// and any script outside [`is_supported_script_alpha`]'s six); the repeated-word
 /// ratio remains script-agnostic.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct TextQualityEvidence {
+    /// The page's word count as the engine's own signal pass splits it
+    /// (whitespace tokens over the extracted words), the count its
+    /// fragmentation ratio is measured over. `None` exactly when the word pass
+    /// failed, which also leaves every ratio absent. Distinct from
+    /// [`Self::fragmented_word_ratio`], which is absent below the eight-word
+    /// floor and therefore cannot stand in for the count.
+    pub engine_word_count: Option<usize>,
     /// The engine's fragmented-word ratio, reported only for pages whose
     /// script has meaningful word boundaries.
     pub fragmented_word_ratio: Option<f32>,
@@ -66,6 +74,7 @@ impl TextQualityEvidence {
             (None, None)
         };
         Self {
+            engine_word_count: Some(engine_words),
             fragmented_word_ratio: (enough_words && shape_applicable)
                 .then_some(upstream.fragmented_word_ratio),
             consecutive_repeat_ratio: enough_words.then_some(upstream.consecutive_repeat_ratio),
@@ -129,6 +138,43 @@ pub(crate) fn invisible_text_masks_scanned_page(
     is_text_layer
         && image_area_ratio >= MIN_SCAN_IMAGE_AREA_RATIO
         && invisible_text_ratio >= INVISIBLE_TEXT_SIDECAR_RATIO
+}
+
+/// Whether the engine's scan verdict is a false positive: a short page whose
+/// only extraction failure is the fragmented-word ratio the engine measures
+/// without a word floor.
+///
+/// The engine counts two-scalar words over the whole page and lets that ratio
+/// drive its scan verdict even on a page with fewer words than the ratio needs
+/// to mean anything, so one or two short words read as fully fragmented and
+/// land in `Scanned` with `glyph_mapping_missing`. Its own quality gate applies
+/// the same ratio only from [`MIN_ENGINE_WORDS`] up, so a clean short page
+/// passes the gate the scan verdict never consults.
+///
+/// Each of the seven guards pins an independent reason the scan verdict can
+/// still be right: the engine reported `Scanned`/`GlyphMappingMissing`, at
+/// least one non-artifact glyph is present, garbled glyphs stay at or below the
+/// 0.20 ceiling, no raster image is drawn on the page (`has_raster_image` is
+/// false), the raw fragmented-word ratio actually crossed the 0.80 bar, the
+/// engine word count sits in `1..MIN_ENGINE_WORDS`, and the engine's own
+/// quality gate accepts the words. A `NaN` ratio fails every comparison, so no
+/// such page is promoted.
+pub(crate) fn ungated_fragmentation_falsely_scanned(
+    is_scanned_glyph_mapping_missing: bool,
+    text_char_count: usize,
+    garbled_ratio: f32,
+    has_raster_image: bool,
+    raw_fragmented_word_ratio: f32,
+    engine_word_count: Option<usize>,
+    upstream_quality_gate_clean: bool,
+) -> bool {
+    is_scanned_glyph_mapping_missing
+        && text_char_count > 0
+        && garbled_ratio <= MAX_CLEAN_GARBLED_RATIO
+        && !has_raster_image
+        && raw_fragmented_word_ratio > MAX_CLEAN_FRAGMENTED_RATIO
+        && matches!(engine_word_count, Some(1..MIN_ENGINE_WORDS))
+        && upstream_quality_gate_clean
 }
 
 // --- column layout -------------------------------------------------------
@@ -1877,6 +1923,14 @@ const SUPPORTED_SCRIPT_MIN_SHARE: f32 = 0.90;
 /// languages (such as German, Dutch, or Finnish) can also cross this threshold.
 const RUN_TOGETHER_MIN_ALPHA_CHARS: usize = 20;
 
+/// Garbled-glyph share a short page may carry and still be clean native text:
+/// the engine's own ceiling in both its quality gate and its scan cascade.
+const MAX_CLEAN_GARBLED_RATIO: f32 = 0.20;
+
+/// Fragmented-word share above which the engine's scan cascade gives up on
+/// the text layer: the ratio a short page crosses on one or two short words.
+const MAX_CLEAN_FRAGMENTED_RATIO: f32 = 0.80;
+
 /// Minimum image coverage for the Reocr sidecar policy.
 const MIN_SCAN_IMAGE_AREA_RATIO: f32 = 0.50;
 
@@ -2157,6 +2211,18 @@ mod tests {
             "analysis summary",
         ];
         assert_eq!(analyze_page(&joined), analyze_page(&PLAIN_WORDS));
+    }
+
+    #[test]
+    fn the_evidence_reports_the_engine_word_count_its_floors_use() {
+        assert_eq!(analyze_page(&PLAIN_WORDS).engine_word_count, Some(8));
+        assert_eq!(analyze_page(&PLAIN_WORDS[..7]).engine_word_count, Some(7));
+        // The count is the engine's own token split, so a word carrying
+        // embedded whitespace contributes each of its tokens.
+        assert_eq!(
+            analyze_page(&["quarterly engineering", "report"]).engine_word_count,
+            Some(3)
+        );
     }
 
     #[test]
@@ -2612,6 +2678,153 @@ mod tests {
         assert!(!invisible_text_masks_scanned_page(true, 0.99, 0.49));
         // A page the engine already reads as a scan needs no promotion.
         assert!(!invisible_text_masks_scanned_page(false, 0.99, 1.0));
+    }
+
+    /// The repair's positive baseline: a two-glyph, one-word page the engine
+    /// called a scan whose words its own quality gate calls clean.
+    fn short_clean_false_scan() -> bool {
+        ungated_fragmentation_falsely_scanned(true, 2, 0.0, false, 1.0, Some(1), true)
+    }
+
+    #[test]
+    fn short_clean_pages_the_engine_called_scans_are_false_scans() {
+        assert!(short_clean_false_scan());
+        // "A" and "1": one glyph, one word. "a b c": five glyphs, three words.
+        assert!(ungated_fragmentation_falsely_scanned(
+            true,
+            1,
+            0.0,
+            false,
+            1.0,
+            Some(1),
+            true
+        ));
+        assert!(ungated_fragmentation_falsely_scanned(
+            true,
+            5,
+            0.0,
+            false,
+            1.0,
+            Some(3),
+            true
+        ));
+        // Six one-scalar words over 29 glyphs: the engine's ratio is 5/6.
+        assert!(ungated_fragmentation_falsely_scanned(
+            true,
+            29,
+            0.0,
+            false,
+            5.0 / 6.0,
+            Some(6),
+            true
+        ));
+        // The inclusive garbled boundary and values just inside the strict boundaries.
+        assert!(ungated_fragmentation_falsely_scanned(
+            true,
+            1,
+            MAX_CLEAN_GARBLED_RATIO,
+            false,
+            MAX_CLEAN_FRAGMENTED_RATIO + 0.01,
+            Some(MIN_ENGINE_WORDS - 1),
+            true
+        ));
+    }
+
+    #[test]
+    fn every_measured_reason_to_scan_blocks_the_repair() {
+        // Not the engine's glyph-mapping verdict: a blank, outlined-text, or
+        // gate-failed page keeps its own reason.
+        assert!(!ungated_fragmentation_falsely_scanned(
+            false,
+            2,
+            0.0,
+            false,
+            1.0,
+            Some(1),
+            true
+        ));
+        // No non-artifact glyph on the page: a lone page number in the chrome
+        // band reads as empty rather than as a one-glyph text page.
+        assert!(!ungated_fragmentation_falsely_scanned(
+            true,
+            0,
+            0.0,
+            false,
+            1.0,
+            Some(1),
+            true
+        ));
+        // Garbled glyphs above the engine's own 0.20 ceiling.
+        assert!(!ungated_fragmentation_falsely_scanned(
+            true,
+            2,
+            MAX_CLEAN_GARBLED_RATIO + 0.01,
+            false,
+            1.0,
+            Some(1),
+            true
+        ));
+        // Any raster image on the page blocks the repair.
+        assert!(!ungated_fragmentation_falsely_scanned(
+            true,
+            2,
+            0.0,
+            true,
+            1.0,
+            Some(1),
+            true
+        ));
+        // Fragmentation at the engine's ceiling is not the unfenced case.
+        assert!(!ungated_fragmentation_falsely_scanned(
+            true,
+            2,
+            0.0,
+            false,
+            MAX_CLEAN_FRAGMENTED_RATIO,
+            Some(1),
+            true
+        ));
+        // The engine's own gate rejected the words.
+        assert!(!ungated_fragmentation_falsely_scanned(
+            true,
+            2,
+            0.0,
+            false,
+            1.0,
+            Some(1),
+            false
+        ));
+    }
+
+    #[test]
+    fn the_repair_requires_an_engine_word_count_below_the_floor() {
+        for count in [None, Some(0), Some(MIN_ENGINE_WORDS), Some(24)] {
+            assert!(
+                !ungated_fragmentation_falsely_scanned(true, 2, 0.0, false, 1.0, count, true),
+                "word count {count:?} must not be repaired"
+            );
+        }
+        for count in 1..MIN_ENGINE_WORDS {
+            assert!(
+                ungated_fragmentation_falsely_scanned(true, 2, 0.0, false, 1.0, Some(count), true),
+                "word count {count} is below the engine floor"
+            );
+        }
+    }
+
+    #[test]
+    fn a_nan_measurement_never_promotes_a_page() {
+        for (garbled, fragmented) in [(f32::NAN, 1.0), (0.0, f32::NAN)] {
+            assert!(!ungated_fragmentation_falsely_scanned(
+                true,
+                2,
+                garbled,
+                false,
+                fragmented,
+                Some(1),
+                true
+            ));
+        }
     }
 
     // --- column layout ---------------------------------------------------

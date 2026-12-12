@@ -1118,7 +1118,13 @@ def pdf_classify(
     (the pdf_oxide lane; ``"anydoc"`` is a capability refusal: its PDF surface
     is the ``to_markdown``/``to_text`` conversion pair); an explicit
     ``max_bytes=`` binds before the read, ``None`` retains the finite 512 MiB
-    read backstop. ``treat_invisible_text_as_scanned=True`` reports an
+    read backstop. Short, clean, image-free text pages of one to seven words
+    that the engine reports as ``PageKind.SCANNED`` with reason
+    ``"glyph_mapping_missing"`` and whose words pass the engine's own quality
+    gate are promoted to ``PageKind.TEXT`` with reason
+    ``"native_text_high_confidence"`` before
+    ``treat_invisible_text_as_scanned`` and document rollups run, leaving the
+    measured signals unchanged. ``treat_invisible_text_as_scanned=True`` reports an
     upstream text-layer page whose image covers at least half the page
     (``image_area_ratio >= 0.50``) and whose text is at least half invisible
     ``3 Tr`` drawing (``invisible_text_ratio >= 0.50``) as
