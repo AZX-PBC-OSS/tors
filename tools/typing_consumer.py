@@ -316,7 +316,8 @@ page_text_budgeted: list[str] = tors.documents.pdf_page_text(
 assert page_text_budgeted == page_texts
 
 # The plain-text reading-order option: `"raw"` is the default and the legacy
-# answer, `"visual"` reads the page's detected text flows one at a time.
+# answer, `"visual"` reads the page's detected text flows one at a time, and
+# `"paragraphs"` adds canonical paragraph breaks on top of that order.
 extracted_raw: tuple[list[str], str] = tors.documents.pdf_extract(
     data=pdf_page, layout="raw"
 )
@@ -326,6 +327,14 @@ extracted_visual: tuple[list[str], str] = tors.documents.pdf_extract(
 assert extracted_raw[1] == extracted_visual[1]
 page_text_visual: list[str] = tors.documents.pdf_page_text(data=pdf_page, layout="visual")
 assert page_text_visual == extracted_visual[0]
+extracted_paragraphs: tuple[list[str], str] = tors.documents.pdf_extract(
+    data=pdf_page, layout="paragraphs"
+)
+assert extracted_paragraphs[1] == extracted_raw[1]
+page_text_paragraphs: list[str] = tors.documents.pdf_page_text(
+    data=pdf_page, layout="paragraphs"
+)
+assert page_text_paragraphs == extracted_paragraphs[0]
 
 # The column evidence those reading orders come from, on both types that
 # carry it: `PageClassification.columns` and `PageLayout.columns`.
@@ -483,6 +492,14 @@ async def _consume_aio() -> None:
         data=pdf_page, layout="visual"
     )
     assert aio_page_text_visual == extracted_visual[0]
+    aio_extracted_paragraphs: tuple[list[str], str] = await tors.documents.aio.pdf_extract(
+        data=pdf_page, layout="paragraphs"
+    )
+    assert aio_extracted_paragraphs == extracted_paragraphs
+    aio_page_text_paragraphs: list[str] = await tors.documents.aio.pdf_page_text(
+        data=pdf_page, layout="paragraphs"
+    )
+    assert aio_page_text_paragraphs == extracted_paragraphs[0]
     aio_promoted: tors.documents.PdfClassification = await tors.documents.aio.pdf_classify(
         data=pdf_page, treat_invisible_text_as_scanned=True
     )
@@ -1061,13 +1078,9 @@ if TYPE_CHECKING:
     tors.scrub_pii_report("text", on_limit_exceeded="redact")  # pyright: ignore[reportCallIssue]
     tors.scrub_secrets_report("text", overflow_replacement="***")  # pyright: ignore[reportCallIssue]
 
-    # `layout` is the closed set this release serves: the later `paragraphs`
-    # mode and any other word are not accepted yet on either surface or lane.
-    _ = tors.documents.pdf_extract(data=pdf_page, layout="paragraphs")  # pyright: ignore[reportArgumentType]
-    _ = tors.documents.pdf_page_text(data=pdf_page, layout="paragraphs")  # pyright: ignore[reportArgumentType]
+    # `layout` is the closed set this release serves: any word outside the
+    # three modes is a type error on either surface or lane.
     _ = tors.documents.pdf_extract(data=pdf_page, layout="invalid")  # pyright: ignore[reportArgumentType]
     _ = tors.documents.pdf_page_text(data=pdf_page, layout="invalid")  # pyright: ignore[reportArgumentType]
-    _ = tors.documents.aio.pdf_extract(data=pdf_page, layout="paragraphs")  # pyright: ignore[reportArgumentType]
-    _ = tors.documents.aio.pdf_page_text(data=pdf_page, layout="paragraphs")  # pyright: ignore[reportArgumentType]
     _ = tors.documents.aio.pdf_extract(data=pdf_page, layout="invalid")  # pyright: ignore[reportArgumentType]
     _ = tors.documents.aio.pdf_page_text(data=pdf_page, layout="invalid")  # pyright: ignore[reportArgumentType]

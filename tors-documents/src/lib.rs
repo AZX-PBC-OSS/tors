@@ -676,10 +676,13 @@ impl PdfClassification {
 /// `"visual"` reads the page's detected text flows one at a time — column,
 /// crossing-band, and paragraph-gap boundaries become block breaks — so
 /// verified two-column gutters (down to the 9 pt corridor floor) and titles
-/// split across runs read cleanly without interleaving; a page whose layout
-/// cannot be determined (including sub-floor or ambiguous gutters) declines
-/// and falls back to `"raw"` byte for byte, and no `/Link` action or URI is
-/// ever read into the text. A
+/// split across runs read cleanly without interleaving. `"paragraphs"` is
+/// that reading order plus canonical paragraph restoration: heading blocks,
+/// list items and their continuations, indented first lines, and short lines
+/// that wrapped early become blank-line-separated blocks. Both ordered modes
+/// decline to `"raw"` byte for byte on a page whose layout cannot be
+/// determined (including sub-floor or ambiguous gutters), and no `/Link`
+/// action or URI is ever read into the text. A
 /// non-`str` value is a `TypeError` and a string outside the vocabulary a
 /// `ValueError`, both naming `layout`, raised under the GIL before any file
 /// is read or decrypted.
@@ -1167,9 +1170,10 @@ pub fn pdf_page_markdown(
 /// 512 MiB backstop, a memory-safety floor rather than a lane policy.
 ///
 /// `layout` chooses how each page's text is ordered: `"raw"` (the default,
-/// pdf_oxide's own assembly) or `"visual"` (the page's detected text flows
-/// read one at a time, falling back to `"raw"` byte for byte where the
-/// layout cannot be determined). It is `pdf_extract`'s option with the same
+/// pdf_oxide's own assembly), `"visual"` (the page's detected text flows read
+/// one at a time), or `"paragraphs"` (that order plus canonical paragraph
+/// restoration), each falling back to `"raw"` byte for byte where the layout
+/// cannot be determined. It is `pdf_extract`'s option with the same
 /// contract, so a per-page selection under the same layout is byte-identical
 /// to `pdf_extract(..., layout=<same>)[0]` at the normalized indices. A
 /// non-`str` value is a `TypeError` and a string outside the vocabulary a
@@ -8391,9 +8395,8 @@ fn parse_treat_invisible_text_as_scanned(value: Option<&Bound<'_, PyAny>>) -> Py
 /// Parse and validate the `layout=` argument under the GIL, before any work
 /// runs: `None` is the omitted argument's default, while an explicit Python
 /// `None` arrives as `Some` and is refused. A non-str is a `TypeError` and a str
-/// outside the vocabulary (the empty string included, and `"paragraphs"`, which
-/// this release does not serve) a `ValueError`, both naming the argument and
-/// repr'ing the value (`parse_backend`'s convention).
+/// outside the vocabulary (the empty string included) a `ValueError`, both
+/// naming the argument and repr'ing the value (`parse_backend`'s convention).
 fn parse_text_layout(layout: Option<&Bound<'_, PyAny>>) -> PyResult<tors::pdf_impl::PdfTextLayout> {
     use tors::pdf_impl::PdfTextLayout;
     let Some(layout) = layout else {
@@ -8403,7 +8406,7 @@ fn parse_text_layout(layout: Option<&Bound<'_, PyAny>>) -> PyResult<tors::pdf_im
         .cast::<PyString>()
         .map_err(|_| {
             PyTypeError::new_err(format!(
-                "layout must be one of ('raw', 'visual'), not {}",
+                "layout must be one of ('raw', 'visual', 'paragraphs'), not {}",
                 py_repr(layout)
             ))
         })?
@@ -8417,8 +8420,9 @@ fn parse_text_layout(layout: Option<&Bound<'_, PyAny>>) -> PyResult<tors::pdf_im
     match name {
         "raw" => Ok(PdfTextLayout::Raw),
         "visual" => Ok(PdfTextLayout::Visual),
+        "paragraphs" => Ok(PdfTextLayout::Paragraphs),
         other => Err(PyValueError::new_err(format!(
-            "layout must be one of ('raw', 'visual'), not {other:?}"
+            "layout must be one of ('raw', 'visual', 'paragraphs'), not {other:?}"
         ))),
     }
 }

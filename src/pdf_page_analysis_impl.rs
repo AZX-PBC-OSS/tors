@@ -233,6 +233,9 @@ pub(crate) struct PageAnalysis {
 struct PageDetection {
     /// The verified column layout.
     columns: ColumnLayout,
+    /// The page's modal body font size, the reference every paragraph rule
+    /// that speaks of a multiple of the body size is measured against.
+    body_font_size: f32,
     /// The page's visual lines, top to bottom, with block boundaries marked;
     /// the spans no line carries tail them in engine order.
     lines: Vec<VisualLine>,
@@ -248,6 +251,20 @@ impl PageDetection {
     }
 }
 
+/// The text flow one visual line belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineFlow {
+    /// A single-column body (`0`), or a two-column page's left (`1`) or right
+    /// (`2`) body flow.
+    Body(u8),
+    /// A full-width band between body flows: heading rules apply, but the band
+    /// has no column margins of its own.
+    Crossing,
+    /// Page furniture, off-page ink, or an unattached separator after the
+    /// reading order: no paragraph rules apply.
+    Tail,
+}
+
 /// One line of a page's visual reading order: the spans a reader takes in as one
 /// line, left to right.
 struct VisualLine {
@@ -256,6 +273,48 @@ struct VisualLine {
     /// Whether a block break (`\n\n`) precedes this line; the rest are soft
     /// wraps (`\n`) of the line above.
     opens_block: bool,
+    /// The flow whose geometry and paragraph rules govern this line.
+    flow: LineFlow,
+    /// The line's inked extent in render space, clipped to the visible box.
+    /// `left > right` when the line carries no ink.
+    left: f32,
+    right: f32,
+    /// The largest font size among the line's inked runs, `0.0` for no ink.
+    font_size: f32,
+    /// Whether every inked run on the line is bold.
+    bold: bool,
+    /// The widest gap between two adjacent inked runs on the line. A wide gap
+    /// is a right-aligned rail beside the line's text, not part of it.
+    rail_gap: f32,
+}
+
+impl VisualLine {
+    /// One line before its geometry is measured from the placed spans.
+    fn unmeasured(members: Vec<usize>, opens_block: bool, flow: LineFlow) -> Self {
+        Self {
+            members,
+            opens_block,
+            flow,
+            left: f32::INFINITY,
+            right: f32::NEG_INFINITY,
+            font_size: 0.0,
+            bold: false,
+            rail_gap: 0.0,
+        }
+    }
+
+    /// Whether the line carries any ink, so its extent and style are evidence.
+    fn carries_ink(&self) -> bool {
+        self.font_size > 0.0
+    }
+
+    /// The body column, or `None` for a crossing band or trailing furniture.
+    fn column(&self) -> Option<u8> {
+        match self.flow {
+            LineFlow::Body(column) => Some(column),
+            LineFlow::Crossing | LineFlow::Tail => None,
+        }
+    }
 }
 
 /// One text span as the engine's render-space normalization hands it to the
@@ -352,7 +411,33 @@ pub(crate) fn render_visual_page_text(
     spans: &[SpanInput<'_>],
 ) -> Option<String> {
     let detection = detect_page(frame, spans)?;
-    Some(render_lines(&detection.lines, spans))
+    Some(render_lines(&detection.lines, spans, |index| {
+        detection.lines[index].opens_block
+    }))
+}
+
+/// Render the page's plain text with canonical paragraph restoration, or `None`
+/// when the page has no layout the detector can reason about (the caller then
+/// falls back to [`render_visual_page_text`]'s own fallback, the engine's
+/// assembly).
+///
+/// The text is the visual-mode rendering plus the paragraph breaks the page's
+/// own line geometry supports: a heading block and a list item each open a
+/// block, a line indented from the body margin opens a paragraph, a short line
+/// that leaves room for the next line's first word ends one, and a dedent closes
+/// a list. Every break is still a separation between two lines of the same
+/// text: the spans are emitted once, in the same order, by the same join rule
+/// as visual mode.
+pub(crate) fn render_paragraph_page_text(
+    frame: &PdfPageFrame,
+    spans: &[SpanInput<'_>],
+) -> Option<String> {
+    let mut detection = detect_page(frame, spans)?;
+    measure_lines(&mut detection.lines, spans, frame.visible);
+    let block_starts = paragraph_block_starts(&detection.lines, spans, detection.body_font_size);
+    Some(render_lines(&detection.lines, spans, |index| {
+        block_starts[index]
+    }))
 }
 
 /// The detection [`analyze_page_spans`] and [`render_visual_page_text`] share:
@@ -450,18 +535,12 @@ fn detect_page(frame: &PdfPageFrame, spans: &[SpanInput<'_>]) -> Option<PageDete
         Some(sweep) => corridor_candidates(&rows, sweep, visible, content_width),
         None => CorridorScan::None,
     };
-    match scan {
+    let detection = match scan {
         CorridorScan::None => {
             if has_fused_column_corridor(&rows, &placed, visible, content_width, banner_width) {
                 return None;
             }
-            Some(single_column(
-                &rows,
-                &placed,
-                modal_font_size,
-                rows.len(),
-                leftovers,
-            ))
+            single_column(&rows, &placed, modal_font_size, rows.len(), leftovers)
         }
         CorridorScan::One(gutter) => candidate_analysis(
             &rows,
@@ -470,7 +549,7 @@ fn detect_page(frame: &PdfPageFrame, spans: &[SpanInput<'_>]) -> Option<PageDete
             row_tolerance,
             modal_font_size,
             leftovers,
-        ),
+        )?,
         CorridorScan::NarrowOnly(gutter) => narrow_gutter_analysis(
             &rows,
             &placed,
@@ -478,9 +557,10 @@ fn detect_page(frame: &PdfPageFrame, spans: &[SpanInput<'_>]) -> Option<PageDete
             row_tolerance,
             modal_font_size,
             leftovers,
-        ),
-        CorridorScan::Ambiguous => None,
-    }
+        )?,
+        CorridorScan::Ambiguous => return None,
+    };
+    Some(detection)
 }
 
 /// One span as the detector sees it: its page-clipped x-interval, its vertical
@@ -652,14 +732,24 @@ fn has_ink(text: &str) -> bool {
     text.chars().any(|ch| !ch.is_whitespace())
 }
 
+/// One span's x-interval clipped to the visible box, shared by detection and
+/// paragraph measurement.
+fn clipped_x_extent(span: &SpanInput<'_>, visible: (f32, f32, f32, f32)) -> (f32, f32) {
+    (
+        span.bbox.0.max(visible.0),
+        (span.bbox.0 + span.bbox.2).min(visible.2),
+    )
+}
+
 /// Place one span in the detector's terms, clipping its x-interval to the
 /// visible box.
 fn placed_span(index: usize, span: &SpanInput<'_>, visible: (f32, f32, f32, f32)) -> PlacedSpan {
-    let (x, y, w, h) = span.bbox;
+    let (x0, x1) = clipped_x_extent(span, visible);
+    let (_, y, _, h) = span.bbox;
     PlacedSpan {
         index,
-        x0: x.max(visible.0),
-        x1: (x + w).min(visible.2),
+        x0,
+        x1,
         baseline: y,
         top: y + h,
         font_size: span.font_size,
@@ -1465,7 +1555,7 @@ fn single_column(
         .map(|row| (row.baseline, row_members(row, placed)))
         .collect();
     let mut lines = Vec::with_capacity(flow.len() + leftovers.len());
-    append_flow(&mut lines, flow, body_font_size);
+    append_flow(&mut lines, flow, body_font_size, Some(0));
     append_leftovers(&mut lines, leftovers);
     PageDetection {
         columns: ColumnLayout {
@@ -1476,6 +1566,7 @@ fn single_column(
             vertical_overlap_ratio: None,
             crossing_ratio: None,
         },
+        body_font_size,
         lines,
     }
 }
@@ -1503,8 +1594,18 @@ fn two_column_analysis(
     let mut crossing_flow: Vec<(f32, Vec<usize>)> = Vec::new();
     for row in rows {
         if row.is_crossing() {
-            append_flow(&mut lines, std::mem::take(&mut left_flow), body_font_size);
-            append_flow(&mut lines, std::mem::take(&mut right_flow), body_font_size);
+            append_flow(
+                &mut lines,
+                std::mem::take(&mut left_flow),
+                body_font_size,
+                Some(1),
+            );
+            append_flow(
+                &mut lines,
+                std::mem::take(&mut right_flow),
+                body_font_size,
+                Some(2),
+            );
             crossing_flow.push((row.baseline, row_members(row, placed)));
             continue;
         }
@@ -1514,6 +1615,7 @@ fn two_column_analysis(
             &mut lines,
             std::mem::take(&mut crossing_flow),
             body_font_size,
+            None,
         );
         let mut left_members = Vec::new();
         let mut right_members = Vec::new();
@@ -1532,9 +1634,9 @@ fn two_column_analysis(
             right_flow.push((row.baseline, right_members));
         }
     }
-    append_flow(&mut lines, crossing_flow, body_font_size);
-    append_flow(&mut lines, left_flow, body_font_size);
-    append_flow(&mut lines, right_flow, body_font_size);
+    append_flow(&mut lines, crossing_flow, body_font_size, None);
+    append_flow(&mut lines, left_flow, body_font_size, Some(1));
+    append_flow(&mut lines, right_flow, body_font_size, Some(2));
     append_leftovers(&mut lines, leftovers);
     PageDetection {
         columns: ColumnLayout {
@@ -1545,6 +1647,7 @@ fn two_column_analysis(
             vertical_overlap_ratio: Some(vertical_overlap(left, right)),
             crossing_ratio: Some(crossing_ratio),
         },
+        body_font_size,
         lines,
     }
 }
@@ -1561,17 +1664,20 @@ fn row_members(row: &Row, placed: &[PlacedSpan]) -> Vec<usize> {
 /// Append one text flow's rows as visual lines: a new flow always opens a block
 /// (it follows the page start, a column switch, or a crossing band), and within
 /// the flow a gap wider than the column's own pitch opens one.
-fn append_flow(lines: &mut Vec<VisualLine>, flow: Vec<(f32, Vec<usize>)>, body_font_size: f32) {
+fn append_flow(
+    lines: &mut Vec<VisualLine>,
+    flow: Vec<(f32, Vec<usize>)>,
+    body_font_size: f32,
+    column: Option<u8>,
+) {
     let column_pitch = median_pitch(&flow, body_font_size);
     let mut previous: Option<f32> = None;
     for (baseline, members) in flow {
         let opens_block = previous.is_none_or(|previous| {
             vertical_gap_breaks(previous, baseline, body_font_size, column_pitch)
         });
-        lines.push(VisualLine {
-            members,
-            opens_block,
-        });
+        let flow = column.map_or(LineFlow::Crossing, LineFlow::Body);
+        lines.push(VisualLine::unmeasured(members, opens_block, flow));
         previous = Some(baseline);
     }
 }
@@ -1581,10 +1687,11 @@ fn append_flow(lines: &mut Vec<VisualLine>, flow: Vec<(f32, Vec<usize>)>, body_f
 /// the body and carrying no reading-order claim of their own.
 fn append_leftovers(lines: &mut Vec<VisualLine>, leftovers: Vec<usize>) {
     for (position, index) in leftovers.into_iter().enumerate() {
-        lines.push(VisualLine {
-            members: vec![index],
-            opens_block: position == 0,
-        });
+        lines.push(VisualLine::unmeasured(
+            vec![index],
+            position == 0,
+            LineFlow::Tail,
+        ));
     }
 }
 
@@ -1626,15 +1733,19 @@ fn vertical_gap_breaks(
 /// wraps `\n`, block breaks `\n\n`. A whitespace-only line leaves no line at
 /// all, and no separator is written before the first rendered line, so the text
 /// never starts or ends with a blank line.
-fn render_lines(lines: &[VisualLine], spans: &[SpanInput<'_>]) -> String {
+fn render_lines(
+    lines: &[VisualLine],
+    spans: &[SpanInput<'_>],
+    block_start: impl Fn(usize) -> bool,
+) -> String {
     let mut text = String::new();
-    for line in lines {
+    for (index, line) in lines.iter().enumerate() {
         let rendered = join_line(&line.members, spans);
         if rendered.is_empty() {
             continue;
         }
         if !text.is_empty() {
-            text.push_str(if line.opens_block { "\n\n" } else { "\n" });
+            text.push_str(if block_start(index) { "\n\n" } else { "\n" });
         }
         text.push_str(&rendered);
     }
@@ -1744,6 +1855,449 @@ fn push_canonical_text(text: &mut String, span_text: &str) {
         text.push(ch);
         started = true;
     }
+}
+
+// --- paragraph restoration ----------------------------------------------
+
+/// Measure each line's inked extent, style facts, and widest interior gap for
+/// the opt-in paragraph renderer. Visual rendering and layout analysis do
+/// not pay for facts they never read.
+///
+/// One pass per line: the members are X-ordered, so the extent is a fold and
+/// the widest gap is one comparison per adjacent pair. The extents use the same
+/// visible-box clipping as the detector's placed spans.
+fn measure_lines(lines: &mut [VisualLine], spans: &[SpanInput<'_>], visible: (f32, f32, f32, f32)) {
+    for line in lines {
+        let mut left = f32::INFINITY;
+        let mut right = f32::NEG_INFINITY;
+        let mut font_size = 0.0f32;
+        let mut bold = true;
+        let mut inked = 0usize;
+        let mut previous_right: Option<f32> = None;
+        let mut rail_gap = 0.0f32;
+        for &member in &line.members {
+            let span = &spans[member];
+            if !has_ink(span.text) {
+                continue;
+            }
+            let (x0, x1) = clipped_x_extent(span, visible);
+            if let Some(previous_right) = previous_right {
+                rail_gap = rail_gap.max(x0 - previous_right);
+            }
+            previous_right = Some(x1);
+            left = left.min(x0);
+            right = right.max(x1);
+            font_size = font_size.max(span.font_size);
+            bold &= span.is_bold;
+            inked += 1;
+        }
+        line.left = left;
+        line.right = right;
+        line.font_size = font_size;
+        line.bold = inked > 0 && bold;
+        line.rail_gap = rail_gap;
+    }
+}
+
+/// One body flow's own margins, measured from the lines that belong to it.
+#[derive(Clone, Copy, Default)]
+struct ColumnBody {
+    /// The flow's modal left edge: its body margin (first-line indents and
+    /// list continuations sit to the right of it).
+    left: f32,
+    /// The flow's right margin: the [`BODY_RIGHT_PERCENTILE`] right edge of its
+    /// non-rail lines, so one outlier cannot widen it.
+    right: f32,
+    /// Whether most of the flow is set in a bold face, so a short line whose
+    /// weight differs from the body marks a heading transition.
+    bold: bool,
+}
+
+impl ColumnBody {
+    fn width(&self) -> f32 {
+        self.right - self.left
+    }
+
+    /// Whether the short-line fit test has a margin wide enough to read.
+    fn is_measurable(&self) -> bool {
+        self.width() >= MIN_BODY_WIDTH_PT
+    }
+}
+
+/// The render-space facts one line contributes to the paragraph rules.
+#[derive(Clone)]
+struct LineFacts {
+    column: u8,
+    left: f32,
+    right: f32,
+    rail_gap: f32,
+    heading: bool,
+    /// The heading's own style, so a wrapped heading's rows stay joined while
+    /// two headings of different styles open separate blocks.
+    heading_style: Option<HeadingStyle>,
+    marker: bool,
+    /// Whether the line's whole text is a marker, with no words after it: a
+    /// standalone marker row rather than an inline list item.
+    marker_only: bool,
+    indented: bool,
+    at_margin: bool,
+    terminal_punctuation: bool,
+    hyphen_wrap: bool,
+    first_word_chars: usize,
+    fill: f32,
+}
+
+/// What makes a short line a heading: its weight, whether it is all capitals,
+/// and its font-size bucket (coarse enough that a producer wobble cannot split
+/// one wrapped heading, fine enough to tell two heading sizes apart).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HeadingStyle {
+    bold: bool,
+    all_caps: bool,
+    font_bucket: i64,
+}
+
+/// The paragraph block starts for the detection's lines: visual mode's own
+/// block starts plus the paragraph breaks the page geometry supports.
+///
+/// `body_font_size` is the page's modal body size. Crossing bands take the
+/// heading rule but no column-margin rules; trailing page furniture keeps its
+/// visual block starts and takes no paragraph rule.
+fn paragraph_block_starts(
+    lines: &[VisualLine],
+    spans: &[SpanInput<'_>],
+    body_font_size: f32,
+) -> Vec<bool> {
+    let bodies: Vec<ColumnBody> = (0..BODY_COLUMN_COUNT)
+        .map(|column| column_body(lines, column as u8, body_font_size))
+        .collect();
+    let page_body_bold = bold_majority(lines.iter().filter(|line| line.column().is_some()));
+    let mut block_starts: Vec<bool> = lines.iter().map(|line| line.opens_block).collect();
+    let mut previous: Option<LineFacts> = None;
+    let mut previous_crossing: Option<Option<HeadingStyle>> = None;
+    let mut in_list: Option<ListKind> = None;
+    for (index, line) in lines.iter().enumerate() {
+        let LineFlow::Body(column) = line.flow else {
+            if line.flow == LineFlow::Crossing {
+                // A crossing band has no column margins, but its rows still
+                // have heading styles. Keep one wrapped heading together and
+                // separate it from a following row of another style.
+                let text = join_line(&line.members, spans);
+                let heading = line_heading_style(&text, line, page_body_bold, body_font_size);
+                if !block_starts[index]
+                    && let Some(previous) = previous_crossing
+                {
+                    block_starts[index] = heading != previous;
+                }
+                previous_crossing = Some(heading);
+            } else {
+                previous_crossing = None;
+            }
+            previous = None;
+            in_list = None;
+            continue;
+        };
+        previous_crossing = None;
+        let body = &bodies[column as usize];
+        let facts = line_facts(line, spans, body, body_font_size);
+        // A standalone marker drawn in its own column to the left of the body
+        // is page geometry, not an inline list item, so it opens no list. An
+        // inline marker whose text hangs into the column still is one.
+        let list_kind = (facts.marker && !is_marker_column(&facts, body)).then_some(
+            if facts.left < body.left - BODY_MARGIN_TOLERANCE_PT {
+                ListKind::Hanging
+            } else {
+                ListKind::Indented
+            },
+        );
+        if !block_starts[index]
+            && let Some(previous) = previous
+                .as_ref()
+                .filter(|previous| previous.column == column)
+        {
+            block_starts[index] = paragraph_break(previous, &facts, body, body_font_size, in_list);
+        }
+        if block_starts[index] && list_kind.is_none() {
+            in_list = None;
+        }
+        if list_kind.is_some() {
+            in_list = list_kind;
+        }
+        previous = Some(facts);
+    }
+    block_starts
+}
+
+/// How a list's item text is laid out against the body margin.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListKind {
+    /// The marker sits at the body margin and the item text is indented past
+    /// it, so a wrapped line stays indented and a line back at the margin
+    /// leaves the list.
+    Indented,
+    /// The marker hangs to the left of the body margin and the item text sits
+    /// at it, so a wrapped line sits at the same margin as the item text.
+    Hanging,
+}
+
+/// Whether most inked lines in one body flow are bold.
+fn bold_majority<'a>(lines: impl Iterator<Item = &'a VisualLine>) -> bool {
+    let mut bold = 0usize;
+    let mut plain = 0usize;
+    for line in lines.filter(|line| line.carries_ink()) {
+        if line.bold {
+            bold += 1;
+        } else {
+            plain += 1;
+        }
+    }
+    bold > plain
+}
+
+/// One column's margins: the modal left edge of its lines and the
+/// [`BODY_RIGHT_PERCENTILE`] right edge of those that are not rail rows.
+fn column_body(lines: &[VisualLine], column: u8, body_font_size: f32) -> ColumnBody {
+    let rail_limit = right_rail_limit(body_font_size);
+    let mut left_buckets: BTreeMap<i64, usize> = BTreeMap::new();
+    let mut rights: Vec<f32> = Vec::new();
+    for line in lines
+        .iter()
+        .filter(|line| line.column() == Some(column) && line.carries_ink())
+    {
+        let bucket = (line.left / FONT_BUCKET_PT).floor() as i64;
+        *left_buckets.entry(bucket).or_default() += 1;
+        if line.rail_gap <= rail_limit {
+            rights.push(line.right);
+        }
+    }
+    let mut best: Option<(usize, i64)> = None;
+    for (bucket, line_count) in left_buckets {
+        if best.is_none_or(|(best_count, _)| line_count > best_count) {
+            best = Some((line_count, bucket));
+        }
+    }
+    let left = best.map_or(0.0, |(_, bucket)| (bucket as f32 + 0.5) * FONT_BUCKET_PT);
+    rights.sort_unstable_by(f32::total_cmp);
+    let right = rights
+        .get((rights.len().saturating_sub(1)) * BODY_RIGHT_PERCENTILE / 100)
+        .copied()
+        .unwrap_or(left);
+    ColumnBody {
+        left,
+        right,
+        bold: bold_majority(lines.iter().filter(|line| line.column() == Some(column))),
+    }
+}
+
+/// One line's heading style, measured against its flow's dominant weight.
+fn line_heading_style(
+    text: &str,
+    line: &VisualLine,
+    body_bold: bool,
+    body_font_size: f32,
+) -> Option<HeadingStyle> {
+    let chars = text.chars().count();
+    if (1..=HEADING_MAX_CHARS).contains(&chars) {
+        classify_heading(text, line.font_size, line.bold, body_bold, body_font_size)
+    } else {
+        None
+    }
+}
+
+/// One line's paragraph facts, measured against its column's margins.
+fn line_facts(
+    line: &VisualLine,
+    spans: &[SpanInput<'_>],
+    body: &ColumnBody,
+    body_font_size: f32,
+) -> LineFacts {
+    let text = join_line(&line.members, spans);
+    let heading_style = line_heading_style(&text, line, body.bold, body_font_size);
+    let indent = paragraph_indent(body_font_size);
+    LineFacts {
+        column: line.column().unwrap_or_default(),
+        left: line.left,
+        right: line.right,
+        rail_gap: line.rail_gap,
+        heading: heading_style.is_some(),
+        heading_style,
+        marker: line_starts_marker(&text),
+        marker_only: is_standalone_marker(&text),
+        indented: line.left - body.left >= indent,
+        at_margin: (line.left - body.left).abs() <= BODY_MARGIN_TOLERANCE_PT,
+        terminal_punctuation: text.chars().last().is_some_and(is_terminal_punctuation),
+        hyphen_wrap: matches!(
+            text.chars().last(),
+            Some('-' | '\u{00AD}' | '\u{2010}' | '\u{2011}')
+        ),
+        first_word_chars: text
+            .split_whitespace()
+            .next()
+            .map_or(0, |word| word.chars().count()),
+        fill: if body.is_measurable() {
+            (line.right - body.left) / body.width()
+        } else {
+            1.0
+        },
+    }
+}
+
+/// Whether a block break separates `curr` from `prev`, applying the paragraph
+/// rules in the order that keeps the stronger, structural rule in charge:
+///
+/// 1. Every list item opens a block, and its continuation stays a soft wrap
+///    even when another heuristic would split it.
+/// 2. A heading block is broken before its first line and after its last;
+///    consecutive heading lines of one style stay soft wraps.
+/// 3. A line at the body margin closes the list it was indented in.
+/// 4. An indented first line opens a paragraph after a full-measure line.
+/// 5. A line that wrapped early although the next line's first word would have
+///    fit ended its paragraph when it also ends a sentence, is short, or is
+///    followed by a heading, list item, or indent.
+fn paragraph_break(
+    prev: &LineFacts,
+    curr: &LineFacts,
+    body: &ColumnBody,
+    body_font_size: f32,
+    in_list: Option<ListKind>,
+) -> bool {
+    if curr.marker && !is_marker_column(curr, body) {
+        return true;
+    }
+    let list_continuation = match in_list {
+        Some(ListKind::Indented) => !curr.at_margin,
+        Some(ListKind::Hanging) => curr.at_margin,
+        None => false,
+    };
+    if list_continuation {
+        return false;
+    }
+    if curr.heading && prev.heading {
+        return curr.heading_style != prev.heading_style;
+    }
+    if curr.heading != prev.heading {
+        return true;
+    }
+    // Only an indented list is left by returning to the body margin: a hanging
+    // list's own text already sits there, so its wrapped lines stay in the item.
+    if in_list == Some(ListKind::Indented) && curr.at_margin {
+        return true;
+    }
+    if curr.indented && prev.at_margin && in_list.is_none() {
+        return true;
+    }
+    short_line_breaks_paragraph(prev, curr, body, body_font_size)
+}
+
+/// Rule 4: whether a short line that leaves room for the next line's first word
+/// nonetheless wrapped early, which only a paragraph end explains.
+fn short_line_breaks_paragraph(
+    prev: &LineFacts,
+    curr: &LineFacts,
+    body: &ColumnBody,
+    body_font_size: f32,
+) -> bool {
+    if !body.is_measurable()
+        || is_marker_column(prev, body)
+        || prev.rail_gap > right_rail_limit(body_font_size)
+        || prev.hyphen_wrap
+        || prev.fill >= SHORT_LINE_FILL
+    {
+        return false;
+    }
+    let needed = prev.right
+        + FIRST_WORD_GAP_FACTOR * body_font_size
+        + curr.first_word_chars as f32 * FIRST_WORD_ADVANCE_FACTOR * body_font_size;
+    if needed >= body.right - body_font_size {
+        return false;
+    }
+    // Current-line heading, list, and indent starts are structural breaks the
+    // caller has already decided. This rule adds only the previous line's own
+    // sentence or fill evidence; an arbitrary indented continuation is not a
+    // new first-line indent.
+    prev.terminal_punctuation || prev.fill < SHORT_LINE_FILL_BREAK
+}
+
+/// Whether a line is a standalone marker drawn in its own column to the left of
+/// the body margin (a bullet or number set beside the prose) rather than an
+/// inline list item. Such a line carries no body measure, so it opens no list
+/// and ends no paragraph.
+fn is_marker_column(line: &LineFacts, body: &ColumnBody) -> bool {
+    line.marker && line.marker_only && line.left < body.left - BODY_MARGIN_TOLERANCE_PT
+}
+
+/// The heading style of a short line, or `None` when the line is body text:
+/// larger than the body, in a bold/non-bold transition, or all capitals.
+fn classify_heading(
+    text: &str,
+    font_size: f32,
+    bold: bool,
+    body_bold: bool,
+    body_font_size: f32,
+) -> Option<HeadingStyle> {
+    let larger = font_size >= HEADING_FONT_FACTOR * body_font_size
+        && (font_size - body_font_size).abs() >= HEADING_FONT_DELTA_PT;
+    let all_caps = all_caps(text);
+    let bold_transition = bold != body_bold;
+    (larger || bold_transition || all_caps).then_some(HeadingStyle {
+        bold,
+        all_caps,
+        font_bucket: (font_size / FONT_BUCKET_PT).floor() as i64,
+    })
+}
+
+/// Whether a line is all capitals: at least two cased letters, no lowercase
+/// one, and no closing sentence punctuation (which marks running text).
+fn all_caps(text: &str) -> bool {
+    let mut cased = 0usize;
+    for ch in text.chars() {
+        if ch.is_uppercase() {
+            cased += 1;
+        } else if ch.is_lowercase() {
+            return false;
+        }
+    }
+    cased >= 2 && !matches!(text.trim_end().chars().last(), Some('.' | '!' | '?'))
+}
+
+/// Whether a line opens with a bullet or ordered-list marker.
+fn line_starts_marker(text: &str) -> bool {
+    let Some(token) = text.split_whitespace().next() else {
+        return false;
+    };
+    is_bullet_glyph(token) || is_ordered_marker(token)
+}
+
+/// The indent that starts a paragraph or continues a list item.
+fn paragraph_indent(body_font_size: f32) -> f32 {
+    (PARAGRAPH_INDENT_FACTOR * body_font_size).max(PARAGRAPH_INDENT_MIN_PT)
+}
+
+/// The interior gap above which a line carries a right-aligned rail rather than
+/// one continuous run of text.
+fn right_rail_limit(body_font_size: f32) -> f32 {
+    (RAIL_GAP_BODY_FACTOR * body_font_size).max(RAIL_GAP_MIN_PT)
+}
+
+/// Whether a line's last character is the punctuation that ends a sentence or
+/// closes a quoted or parenthesised one.
+fn is_terminal_punctuation(ch: char) -> bool {
+    matches!(
+        ch,
+        '.' | '!'
+            | '?'
+            | ':'
+            | ';'
+            | ')'
+            | ']'
+            | '}'
+            | '"'
+            | '\''
+            | '\u{201D}'
+            | '\u{2019}'
+            | '\u{00BB}'
+            | '\u{203A}'
+    )
 }
 
 /// The spans no line carries, in engine order: declared artifacts, ink outside
@@ -1906,6 +2460,54 @@ const MAX_SOFT_PITCH_FACTOR: f32 = 3.5;
 
 /// The pitches a column needs before their median describes its line pitch.
 const MIN_PITCH_SAMPLES: usize = 2;
+
+// --- paragraph restoration ----------------------------------------------
+
+/// The body flows a page can have: one single-column flow, or a two-column
+/// page's left and right flows.
+const BODY_COLUMN_COUNT: usize = 3;
+
+/// The longest a line can be and still read as a heading: past this it is
+/// running text whatever its style.
+const HEADING_MAX_CHARS: usize = 80;
+
+/// A heading's font size as a share of the body size, with the absolute point
+/// difference it must also clear so a tiny body size cannot make a one-point
+/// wobble a heading.
+const HEADING_FONT_FACTOR: f32 = 1.15;
+const HEADING_FONT_DELTA_PT: f32 = 0.8;
+
+/// An indent of this share of the body size (with this absolute floor) starts a
+/// paragraph or continues a list item.
+const PARAGRAPH_INDENT_FACTOR: f32 = 1.2;
+const PARAGRAPH_INDENT_MIN_PT: f32 = 10.0;
+
+/// How close a line must sit to its column's modal left edge to be at the body
+/// margin rather than indented from it.
+const BODY_MARGIN_TOLERANCE_PT: f32 = 1.0;
+
+/// The shortest right edge, as a share of the column width, that still includes
+/// the column's right margin rather than one occasional outlier line.
+const BODY_RIGHT_PERCENTILE: usize = 90;
+
+/// The narrowest column whose short-line fit test is evidence.
+const MIN_BODY_WIDTH_PT: f32 = 150.0;
+
+/// A line shorter than this share of its column may have wrapped early for a
+/// reason other than the margin; below [`SHORT_LINE_FILL_BREAK`] the short line
+/// alone is enough evidence of a paragraph end.
+const SHORT_LINE_FILL: f32 = 0.75;
+const SHORT_LINE_FILL_BREAK: f32 = 0.58;
+
+/// The room the next line's first word needs on the previous line, as shares of
+/// the body size: the separating space plus a character advance.
+const FIRST_WORD_GAP_FACTOR: f32 = 0.60;
+const FIRST_WORD_ADVANCE_FACTOR: f32 = 0.55;
+
+/// An interior gap wider than this share of the body size (with this absolute
+/// floor) is a right-aligned rail beside the line, not part of its text.
+const RAIL_GAP_BODY_FACTOR: f32 = 4.0;
+const RAIL_GAP_MIN_PT: f32 = 36.0;
 
 /// Words a page needs before the engine's per-word ratios describe it.
 const MIN_ENGINE_WORDS: usize = 8;
@@ -3615,11 +4217,14 @@ mod tests {
         let spans = vec![bold, run("report", 151.2, 700.0, 100.0)];
         assert_eq!(join_line(&[0, 1], &spans), "quarterly report");
 
-        // Ink that touches stays one word whatever the style.
-        let mut bold = run("Hel", 50.0, 700.0, 100.0);
-        bold.is_bold = true;
-        let spans = vec![bold, sized_run("lo", 150.0, 700.0, 100.0, 14.0)];
-        assert_eq!(join_line(&[0, 1], &spans), "Hello");
+        // Ink that touches stays one word whatever the style. The style-change
+        // ceiling is inclusive at 0.5 pt and separates immediately above it.
+        for (gap, expected) in [(0.0, "Hello"), (0.5, "Hello"), (0.6, "Hel lo")] {
+            let mut bold = run("Hel", 50.0, 700.0, 100.0);
+            bold.is_bold = true;
+            let spans = vec![bold, sized_run("lo", 150.0 + gap, 700.0, 100.0, 14.0)];
+            assert_eq!(join_line(&[0, 1], &spans), expected, "gap {gap}");
+        }
     }
 
     #[test]
@@ -3767,6 +4372,35 @@ mod tests {
     }
 
     #[test]
+    fn vertical_gap_breaks_at_one_and_a_half_times_the_body_pitch() {
+        let at_break: Vec<SpanInput<'static>> =
+            [700.0, 688.0, 676.0, 664.0, 646.0, 634.0, 622.0, 610.0]
+                .into_iter()
+                .map(|y| run(BODY_LINE, 72.0, y, 468.0))
+                .collect();
+        assert_eq!(
+            render_paragraph(&at_break),
+            format!(
+                "{}\n\n{}",
+                [BODY_LINE; 4].join("\n"),
+                [BODY_LINE; 4].join("\n")
+            ),
+            "18 pt is 1.5 times the 12 pt pitch, beyond the 1.45 factor"
+        );
+
+        let below_break: Vec<SpanInput<'static>> =
+            [700.0, 688.0, 676.0, 664.0, 647.0, 635.0, 623.0, 611.0]
+                .into_iter()
+                .map(|y| run(BODY_LINE, 72.0, y, 468.0))
+                .collect();
+        assert_eq!(
+            render_paragraph(&below_break),
+            [BODY_LINE; 8].join("\n"),
+            "17 pt remains below the 17.4 pt break threshold"
+        );
+    }
+
+    #[test]
     fn a_two_column_page_renders_its_banner_and_each_column_as_blocks() {
         let mut spans = two_column_body(6);
         spans.insert(
@@ -3885,5 +4519,585 @@ mod tests {
         };
         assert_eq!(render_visual_page_text(&rotated, &two_column_body(6)), None);
         assert_eq!(render_visual_page_text(&LETTER, &two_column_body(3)), None);
+    }
+
+    // --- paragraph restoration -------------------------------------------
+
+    /// The paragraph rendering of a page the detector verifies as one flow.
+    fn render_paragraph(spans: &[SpanInput<'_>]) -> String {
+        render_paragraph_page_text(&LETTER, spans).expect("a verified single column")
+    }
+
+    /// One upright run with an explicit font size and weight.
+    fn styled_run(
+        text: &'static str,
+        x: f32,
+        y: f32,
+        width: f32,
+        font_size: f32,
+        is_bold: bool,
+    ) -> SpanInput<'static> {
+        SpanInput {
+            font_size,
+            is_bold,
+            ..run(text, x, y, width)
+        }
+    }
+
+    #[test]
+    fn paragraph_mode_keeps_uniform_leading_as_soft_wraps() {
+        let spans = single_column_body(8);
+        assert_eq!(
+            render_paragraph(&spans),
+            [BODY_LINE; 8].join("\n"),
+            "uniform 12 pt leading is one paragraph, not eight"
+        );
+    }
+
+    #[test]
+    fn a_larger_short_line_opens_and_closes_a_heading_block() {
+        let mut spans = vec![styled_run(
+            "quarterly review",
+            72.0,
+            712.0,
+            200.0,
+            14.0,
+            false,
+        )];
+        spans.extend(single_column_body(7));
+        assert_eq!(
+            render_paragraph(&spans),
+            format!("quarterly review\n\n{}", [BODY_LINE; 7].join("\n")),
+            "a larger heading is its own block, and the body follows as one"
+        );
+    }
+
+    #[test]
+    fn a_heading_wrapped_onto_two_lines_stays_one_block() {
+        let mut spans = vec![
+            styled_run(
+                "quarterly engineering review of",
+                72.0,
+                724.0,
+                300.0,
+                14.0,
+                false,
+            ),
+            styled_run("the whole program", 72.0, 712.0, 180.0, 14.0, false),
+        ];
+        spans.extend(single_column_body(6));
+        assert_eq!(
+            render_paragraph(&spans),
+            format!(
+                "quarterly engineering review of\nthe whole program\n\n{}",
+                [BODY_LINE; 6].join("\n")
+            ),
+            "the wrapped rows of one heading stay soft wraps"
+        );
+    }
+
+    #[test]
+    fn consecutive_headings_of_different_styles_open_separate_blocks() {
+        let mut spans = vec![
+            styled_run("quarterly review", 72.0, 724.0, 200.0, 14.0, false),
+            styled_run("SECOND HEADING", 72.0, 712.0, 200.0, 10.0, true),
+        ];
+        spans.extend(single_column_body(6));
+        assert_eq!(
+            render_paragraph(&spans),
+            format!(
+                "quarterly review\n\nSECOND HEADING\n\n{}",
+                [BODY_LINE; 6].join("\n")
+            ),
+            "two headings of different styles are two blocks"
+        );
+    }
+
+    #[test]
+    fn a_bold_line_marks_a_heading_in_a_regular_flow() {
+        // Full measure, so the short-line fit test cannot be what breaks it.
+        let mut spans = vec![styled_run(
+            BODY_LINE,
+            72.0,
+            712.0,
+            468.0,
+            BODY_FONT_PT,
+            true,
+        )];
+        spans.extend(single_column_body(7));
+        assert_eq!(
+            render_paragraph(&spans),
+            format!("{BODY_LINE}\n\n{}", [BODY_LINE; 7].join("\n")),
+            "a bold line in a regular flow is a heading block"
+        );
+    }
+
+    #[test]
+    fn a_nonbold_line_marks_a_heading_in_a_bold_flow() {
+        let mut spans: Vec<SpanInput<'static>> = (0..3)
+            .map(|row| {
+                styled_run(
+                    BODY_LINE,
+                    72.0,
+                    700.0 - 12.0 * row as f32,
+                    468.0,
+                    BODY_FONT_PT,
+                    true,
+                )
+            })
+            .collect();
+        spans.push(styled_run(
+            BODY_LINE,
+            72.0,
+            664.0,
+            468.0,
+            BODY_FONT_PT,
+            false,
+        ));
+        spans.extend((0..4).map(|row| {
+            styled_run(
+                BODY_LINE,
+                72.0,
+                652.0 - 12.0 * row as f32,
+                468.0,
+                BODY_FONT_PT,
+                true,
+            )
+        }));
+        assert_eq!(
+            render_paragraph(&spans),
+            format!(
+                "{}\n\n{BODY_LINE}\n\n{}",
+                [BODY_LINE; 3].join("\n"),
+                [BODY_LINE; 4].join("\n")
+            ),
+            "a non-bold line in an all-bold flow is the same style transition in reverse"
+        );
+    }
+
+    #[test]
+    fn an_all_caps_line_marks_a_heading_in_a_regular_flow() {
+        let mut spans = vec![styled_run(
+            "QUARTERLY ENGINEERING REPORT FOR THE TEAM",
+            72.0,
+            712.0,
+            468.0,
+            BODY_FONT_PT,
+            false,
+        )];
+        spans.extend(single_column_body(7));
+        assert_eq!(
+            render_paragraph(&spans),
+            format!(
+                "QUARTERLY ENGINEERING REPORT FOR THE TEAM\n\n{}",
+                [BODY_LINE; 7].join("\n")
+            ),
+            "an all-capitals line is a heading block"
+        );
+    }
+
+    #[test]
+    fn an_all_caps_line_over_eighty_characters_is_running_text() {
+        // Eighty capitals plus one space: the 81-character line is over the
+        // heading ceiling even though it has only 80 non-whitespace scalars.
+        let mut spans = vec![styled_run(
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            72.0,
+            712.0,
+            468.0,
+            BODY_FONT_PT,
+            false,
+        )];
+        spans.extend(single_column_body(7));
+        assert_eq!(
+            render_paragraph(&spans),
+            format!(
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n{}",
+                [BODY_LINE; 7].join("\n")
+            ),
+            "the heading's 80-character ceiling counts the whole rendered line"
+        );
+    }
+
+    #[test]
+    fn a_bullet_opens_a_block_and_its_indented_continuation_stays_wrapped() {
+        let mut spans = single_column_body(4);
+        spans.push(run("• quarterly engineering report", 72.0, 652.0, 468.0));
+        spans.push(run(BODY_LINE, 90.0, 640.0, 450.0));
+        spans.push(run("1. quarterly engineering report", 72.0, 628.0, 468.0));
+        spans.push(run(BODY_LINE, 90.0, 616.0, 450.0));
+        let prose = [BODY_LINE; 4].join("\n");
+        assert_eq!(
+            render_paragraph(&spans),
+            format!(
+                "{prose}\n\n• quarterly engineering report\n{BODY_LINE}\n\n\
+                 1. quarterly engineering report\n{BODY_LINE}"
+            ),
+            "each item opens a block; its indented continuation wraps inside it"
+        );
+    }
+
+    #[test]
+    fn a_short_list_item_keeps_its_indented_continuation() {
+        let mut spans = single_column_body(4);
+        spans.push(run("• short item", 72.0, 652.0, 200.0));
+        spans.push(run(BODY_LINE, 90.0, 640.0, 450.0));
+        spans.push(run("1. quarterly engineering report", 72.0, 628.0, 468.0));
+        spans.push(run(BODY_LINE, 90.0, 616.0, 450.0));
+        let prose = [BODY_LINE; 4].join("\n");
+        assert_eq!(
+            render_paragraph(&spans),
+            format!(
+                "{prose}\n\n• short item\n{BODY_LINE}\n\n\
+                 1. quarterly engineering report\n{BODY_LINE}"
+            ),
+            "a short first row is still part of its list item, not a paragraph end"
+        );
+    }
+
+    #[test]
+    fn a_styled_list_item_keeps_its_indented_continuation() {
+        let mut spans = single_column_body(4);
+        spans.push(styled_run(
+            "• quarterly engineering report",
+            72.0,
+            652.0,
+            468.0,
+            BODY_FONT_PT,
+            true,
+        ));
+        spans.push(run(BODY_LINE, 90.0, 640.0, 450.0));
+        spans.push(run("1. quarterly engineering report", 72.0, 628.0, 468.0));
+        spans.push(run(BODY_LINE, 90.0, 616.0, 450.0));
+        let prose = [BODY_LINE; 4].join("\n");
+        assert_eq!(
+            render_paragraph(&spans),
+            format!(
+                "{prose}\n\n• quarterly engineering report\n{BODY_LINE}\n\n\
+                 1. quarterly engineering report\n{BODY_LINE}"
+            ),
+            "the continuation belongs to the item even when the first row is bold"
+        );
+    }
+
+    #[test]
+    fn a_dedent_out_of_a_list_opens_a_block() {
+        let mut spans = single_column_body(4);
+        spans.push(run("• quarterly engineering report", 72.0, 652.0, 468.0));
+        spans.push(run(BODY_LINE, 90.0, 640.0, 450.0));
+        spans.push(run(BODY_LINE, 72.0, 628.0, 468.0));
+        spans.push(run(BODY_LINE, 72.0, 616.0, 468.0));
+        let prose = [BODY_LINE; 4].join("\n");
+        assert_eq!(
+            render_paragraph(&spans),
+            format!(
+                "{prose}\n\n• quarterly engineering report\n{BODY_LINE}\n\n{BODY_LINE}\n{BODY_LINE}"
+            ),
+            "the line that returns to the body margin ends the list"
+        );
+    }
+
+    #[test]
+    fn an_indented_first_line_opens_a_paragraph() {
+        let mut spans = single_column_body(4);
+        spans.push(run(BODY_LINE, 90.0, 652.0, 450.0));
+        spans.extend((0..3).map(|row| run(BODY_LINE, 72.0, 640.0 - 12.0 * row as f32, 468.0)));
+        let prose = [BODY_LINE; 4].join("\n");
+        let tail = [BODY_LINE; 3].join("\n");
+        assert_eq!(
+            render_paragraph(&spans),
+            format!("{prose}\n\n{BODY_LINE}\n{tail}"),
+            "an indented first line starts a paragraph after a full-measure line"
+        );
+    }
+
+    #[test]
+    fn consecutive_indented_lines_stay_in_one_paragraph() {
+        let mut spans = single_column_body(4);
+        spans.push(run(BODY_LINE, 90.0, 652.0, 330.0));
+        spans.extend((0..3).map(|row| run(BODY_LINE, 90.0, 640.0 - 12.0 * row as f32, 450.0)));
+        let prose = [BODY_LINE; 4].join("\n");
+        let indented = [BODY_LINE; 4].join("\n");
+        assert_eq!(
+            render_paragraph(&spans),
+            format!("{prose}\n\n{indented}"),
+            "only the first indented row opens a paragraph; later rows remain soft wraps"
+        );
+    }
+
+    #[test]
+    fn a_short_line_ending_a_sentence_opens_a_paragraph() {
+        let mut spans: Vec<SpanInput<'static>> = (0..4)
+            .map(|row| run(BODY_LINE, 72.0, 700.0 - 12.0 * row as f32, 468.0))
+            .collect();
+        spans.push(run("quarterly engineering report.", 72.0, 652.0, 328.0));
+        spans.extend((0..3).map(|row| run(BODY_LINE, 72.0, 640.0 - 12.0 * row as f32, 468.0)));
+        let prose = [BODY_LINE; 4].join("\n");
+        let tail = [BODY_LINE; 3].join("\n");
+        assert_eq!(
+            render_paragraph(&spans),
+            format!("{prose}\nquarterly engineering report.\n\n{tail}"),
+            "a short sentence line ended its paragraph although a word still fit"
+        );
+    }
+
+    #[test]
+    fn a_short_line_without_sentence_punctuation_stays_a_soft_wrap() {
+        let mut spans: Vec<SpanInput<'static>> = (0..4)
+            .map(|row| run(BODY_LINE, 72.0, 700.0 - 12.0 * row as f32, 468.0))
+            .collect();
+        spans.push(run("quarterly engineering report", 72.0, 652.0, 328.0));
+        spans.extend((0..3).map(|row| run(BODY_LINE, 72.0, 640.0 - 12.0 * row as f32, 468.0)));
+        assert_eq!(
+            render_paragraph(&spans),
+            [BODY_LINE; 4]
+                .into_iter()
+                .chain(["quarterly engineering report"])
+                .chain([BODY_LINE; 3])
+                .collect::<Vec<_>>()
+                .join("\n"),
+            "a short line without sentence punctuation and above the short-fill floor keeps wrapping"
+        );
+    }
+
+    #[test]
+    fn a_very_short_line_without_punctuation_opens_a_paragraph() {
+        // Fill is ~0.43, well below SHORT_LINE_FILL_BREAK (0.58), with no
+        // trailing sentence punctuation, so the short-fill threshold opens the
+        // paragraph break on its own.
+        let mut spans: Vec<SpanInput<'static>> = (0..4)
+            .map(|row| run(BODY_LINE, 72.0, 700.0 - 12.0 * row as f32, 468.0))
+            .collect();
+        spans.push(run(BODY_LINE, 72.0, 652.0, 200.0));
+        spans.extend((0..3).map(|row| run(BODY_LINE, 72.0, 640.0 - 12.0 * row as f32, 468.0)));
+        let head = [BODY_LINE; 5].join("\n");
+        let tail = [BODY_LINE; 3].join("\n");
+        assert_eq!(
+            render_paragraph(&spans),
+            format!("{head}\n\n{tail}"),
+            "a line well below the short-fill threshold ends its paragraph without punctuation"
+        );
+    }
+
+    #[test]
+    fn a_narrow_column_below_the_measure_floor_keeps_visual_output() {
+        // The body measure is 140 pt, below MIN_BODY_WIDTH_PT (150 pt). Even
+        // with a short punctuated line that leaves room for the next line's
+        // first word, paragraph mode must match visual mode because the column
+        // is too narrow for short-line fit breaks.
+        let mut spans: Vec<SpanInput<'static>> = (0..4)
+            .map(|row| run(BODY_LINE, 72.0, 700.0 - 12.0 * row as f32, 140.0))
+            .collect();
+        spans.push(run("done.", 72.0, 652.0, 40.0));
+        spans.push(run("next quarterly engineering report", 72.0, 640.0, 140.0));
+        spans.extend((0..2).map(|row| run(BODY_LINE, 72.0, 628.0 - 12.0 * row as f32, 140.0)));
+        let visual = render_visual_page_text(&LETTER, &spans).expect("a verified single column");
+        assert_eq!(
+            render_paragraph(&spans),
+            visual,
+            "a sub-150 pt column must not trigger short-line paragraph breaks"
+        );
+    }
+
+    #[test]
+    fn a_hyphen_wrapped_line_never_opens_a_paragraph() {
+        // The line is short enough that its fill alone would open a block, but
+        // a trailing hyphen means the word continues on the next line.
+        let mut spans: Vec<SpanInput<'static>> = (0..4)
+            .map(|row| run(BODY_LINE, 72.0, 700.0 - 12.0 * row as f32, 468.0))
+            .collect();
+        spans.push(run("quarterly-", 72.0, 652.0, 250.0));
+        spans.extend((0..3).map(|row| run(BODY_LINE, 72.0, 640.0 - 12.0 * row as f32, 468.0)));
+        assert_eq!(
+            render_paragraph(&spans),
+            [BODY_LINE; 4]
+                .into_iter()
+                .chain(["quarterly-"])
+                .chain([BODY_LINE; 3])
+                .collect::<Vec<_>>()
+                .join("\n"),
+            "a hyphen wrap is a soft wrap, not a paragraph end"
+        );
+    }
+
+    #[test]
+    fn unicode_hyphen_wraps_never_open_a_paragraph() {
+        for wrapped in ["quarterly\u{00AD}", "quarterly\u{2011}"] {
+            let mut spans: Vec<SpanInput<'static>> = (0..4)
+                .map(|row| run(BODY_LINE, 72.0, 700.0 - 12.0 * row as f32, 468.0))
+                .collect();
+            spans.push(run(wrapped, 72.0, 652.0, 250.0));
+            spans.extend((0..3).map(|row| run(BODY_LINE, 72.0, 640.0 - 12.0 * row as f32, 468.0)));
+            assert_eq!(
+                render_paragraph(&spans),
+                [BODY_LINE; 4]
+                    .into_iter()
+                    .chain([wrapped])
+                    .chain([BODY_LINE; 3])
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                "a soft or non-breaking hyphen continues the word on the next row"
+            );
+        }
+    }
+
+    #[test]
+    fn a_right_aligned_rail_page_keeps_one_flow_without_paragraph_breaks() {
+        let mut spans: Vec<SpanInput<'static>> = Vec::new();
+        for row in 0..6 {
+            let y = 700.0 - 12.0 * row as f32;
+            spans.push(run("quarterly engineering report.", 50.0, y, 300.0));
+            spans.push(run("12", 560.0, y, 25.0));
+        }
+        assert_eq!(
+            render_paragraph(&spans),
+            ["quarterly engineering report. 12"; 6].join("\n"),
+            "a right-aligned rail is a value on its entry line, not a paragraph end"
+        );
+    }
+
+    #[test]
+    fn a_standalone_marker_column_is_not_a_paragraph_list() {
+        // Markers drawn in their own column to the left of the prose are page
+        // geometry, not inline list markers: paragraph mode keeps the visual
+        // rendering rather than breaking around every marker row.
+        let text_baselines = [
+            700.0f32, 688.0, 676.0, 660.0, 648.0, 636.0, 620.0, 608.0, 596.0,
+        ];
+        let mut spans: Vec<SpanInput<'static>> = text_baselines
+            .iter()
+            .map(|&y| run(BODY_LINE, 200.0, y, 300.0))
+            .collect();
+        for y in [684.0f32, 644.0, 604.0] {
+            spans.push(run("1.", 180.0, y, 6.0));
+        }
+        let visual = render_visual_page_text(&LETTER, &spans).expect("a verified single column");
+        assert_eq!(render_paragraph(&spans), visual);
+    }
+
+    #[test]
+    fn a_standalone_marker_does_not_end_a_short_body_line() {
+        let text_baselines = [
+            700.0f32, 688.0, 676.0, 660.0, 648.0, 636.0, 620.0, 608.0, 596.0,
+        ];
+        let mut spans: Vec<SpanInput<'static>> = text_baselines
+            .iter()
+            .enumerate()
+            .map(|(row, &y)| run(BODY_LINE, 200.0, y, if row == 1 { 200.0 } else { 300.0 }))
+            .collect();
+        for y in [684.0f32, 644.0, 604.0] {
+            spans.push(run("1.", 180.0, y, 6.0));
+        }
+        let visual = render_visual_page_text(&LETTER, &spans).expect("a verified single column");
+        assert_eq!(
+            render_paragraph(&spans),
+            visual,
+            "a marker drawn beside the prose is not the next line of an inline list"
+        );
+    }
+
+    #[test]
+    fn a_hanging_bullet_keeps_its_wrapped_item_text_in_one_block() {
+        // Bullets drawn outdented, with all item text on the body margin: the
+        // line is an inline list item, not a standalone marker column, so each
+        // item opens its own block while its wrapped line stays in it.
+        let mut spans: Vec<SpanInput<'static>> = (0..4)
+            .map(|row| run(BODY_LINE, 72.0, 700.0 - 12.0 * row as f32, 468.0))
+            .collect();
+        for baseline in [652.0f32, 628.0] {
+            spans.push(run("•", 50.0, baseline, 6.0));
+            spans.push(run(BODY_LINE, 72.0, baseline, 468.0));
+            spans.push(run(BODY_LINE, 72.0, baseline - 12.0, 468.0));
+        }
+        let prose = [BODY_LINE; 4].join("\n");
+        assert_eq!(
+            render_paragraph(&spans),
+            format!("{prose}\n\n• {BODY_LINE}\n{BODY_LINE}\n\n• {BODY_LINE}\n{BODY_LINE}"),
+            "a hanging bullet's wrapped item text stays in the item"
+        );
+    }
+
+    #[test]
+    fn different_heading_styles_in_a_crossing_band_open_separate_blocks() {
+        let mut spans = vec![
+            styled_run("annual review heading", 50.0, 740.0, 400.0, 14.0, false),
+            styled_run("quarterly report subtitle", 50.0, 724.0, 400.0, 16.0, false),
+        ];
+        spans.extend(two_column_body(6));
+        let column = [BODY_LINE; 6].join("\n");
+        assert_eq!(
+            render_paragraph_page_text(&LETTER, &spans).expect("a verified two-column page"),
+            format!("annual review heading\n\nquarterly report subtitle\n\n{column}\n\n{column}"),
+            "crossing-band rows follow the same heading-style rule as other lines"
+        );
+    }
+
+    #[test]
+    fn trailing_furniture_keeps_visual_separation() {
+        let mut spans = two_column_body(6);
+        for (text, baseline, font_size) in [
+            ("artifact heading", 600.0, 14.0),
+            ("artifact subtitle", 588.0, 16.0),
+        ] {
+            let mut artifact = styled_run(text, 50.0, baseline, 400.0, font_size, false);
+            artifact.is_artifact = true;
+            spans.push(artifact);
+        }
+        assert_eq!(
+            render_paragraph_page_text(&LETTER, &spans),
+            render_visual_page_text(&LETTER, &spans),
+            "trailing artifacts are not crossing-band headings"
+        );
+    }
+
+    #[test]
+    fn a_two_column_page_keeps_each_columns_paragraphs_in_its_own_flow() {
+        let mut spans = two_column_body(6);
+        // The left column opens with a larger heading on its first row.
+        spans[0] = styled_run("left column heading", 50.0, 700.0, 200.0, 14.0, false);
+        assert_eq!(
+            render_paragraph_page_text(&LETTER, &spans).expect("a verified two-column page"),
+            format!(
+                "left column heading\n\n{}\n\n{}",
+                [BODY_LINE; 5].join("\n"),
+                [BODY_LINE; 6].join("\n")
+            ),
+            "the heading breaks its own column; the other column is untouched"
+        );
+
+        // An indented row in the right column breaks only the right column;
+        // the left column keeps its heading and five wrapped body lines.
+        spans[7] = run(BODY_LINE, 338.0, 664.0, 182.0);
+        assert_eq!(
+            render_paragraph_page_text(&LETTER, &spans).expect("a verified two-column page"),
+            format!(
+                "left column heading\n\n{}\n\n{}\n\n{}",
+                [BODY_LINE; 5].join("\n"),
+                [BODY_LINE; 3].join("\n"),
+                [BODY_LINE; 3].join("\n")
+            ),
+            "an indented row in the right column breaks only the right flow"
+        );
+    }
+
+    #[test]
+    fn paragraph_mode_preserves_every_span_in_visual_order() {
+        let mut spans = single_column_body(6);
+        spans.insert(0, run("• quarterly engineering report", 72.0, 724.0, 468.0));
+        spans.insert(1, run(BODY_LINE, 90.0, 712.0, 450.0));
+        let analysis = analyze_page_spans(&LETTER, &spans).expect("a verified single column");
+        let expected_words: Vec<&str> = analysis
+            .visual_order
+            .iter()
+            .flat_map(|&index| spans[index].text.split_whitespace())
+            .collect();
+        let text = render_paragraph(&spans);
+        assert_eq!(
+            text.split_whitespace().collect::<Vec<_>>(),
+            expected_words,
+            "every word appears exactly once, in the visual order"
+        );
+        assert!(!text.starts_with('\n') && !text.ends_with('\n'));
+        assert!(!text.contains("\n\n\n"));
     }
 }

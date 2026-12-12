@@ -515,7 +515,7 @@ def pdf_extract(
     password: str | None = None,
     backend: Backend | str = Backend.AUTO,
     max_bytes: int | None = None,
-    layout: Literal["raw", "visual"] = "raw",
+    layout: Literal["raw", "visual", "paragraphs"] = "raw",
     max_pages: int | None = None,
 ) -> tuple[list[str], str]:
     """Read a PDF (``path`` or ``data=``) and return
@@ -531,7 +531,10 @@ def pdf_extract(
     text and never touches ``markdown``: ``"raw"`` (the default) is
     pdf_oxide's own assembly; ``"visual"`` reads the page's detected text
     flows one at a time (column, crossing-band, and paragraph-gap
-    boundaries become block breaks), falling back to ``"raw"`` byte for
+    boundaries become block breaks); ``"paragraphs"`` adds canonical
+    paragraph restoration on top of that order (heading blocks, list items
+    and their continuations, indented first lines, and short lines that
+    wrapped early). Both ordered modes fall back to ``"raw"`` byte for
     byte where the page's layout cannot be determined. ``max_pages=`` is a
     pre-extraction ceiling on the document's page count: a document with
     more pages raises ``ValueError`` before any page content is read, and
@@ -645,7 +648,7 @@ def pdf_page_text(
     backend: Backend | str = Backend.AUTO,
     pages: int | list[int] | tuple[int, int] | None = None,
     max_bytes: int | None = None,
-    layout: Literal["raw", "visual"] = "raw",
+    layout: Literal["raw", "visual", "paragraphs"] = "raw",
     max_pages: int | None = None,
 ) -> list[str]:
     """One plain-text string per selected page, from ONE open and one
@@ -669,8 +672,9 @@ def pdf_page_text(
     512 MiB backstop (a memory-safety floor, raised with an explicit
     ``max_bytes=``). ``layout=`` is ``pdf_extract``'s option: ``"raw"``
     (the default) is pdf_oxide's own per-page assembly, ``"visual"`` reads
-    the page's detected text flows one at a time and falls back to
-    ``"raw"`` byte for byte where the page's layout cannot be
+    the page's detected text flows one at a time, and ``"paragraphs"`` adds
+    canonical paragraph restoration on top of that order. Both ordered modes
+    fall back to ``"raw"`` byte for byte where the page's layout cannot be
     determined. ``max_pages=`` is a pre-extraction ceiling on the
     normalized selection's length: an over-limit call raises ``ValueError``
     before any selected page is converted, and it is refused even when the
