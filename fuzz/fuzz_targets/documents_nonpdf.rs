@@ -337,6 +337,32 @@ fn charge_bounded_field(text: &str, label: &str, text_bytes: &mut usize) {
     *text_bytes = text_bytes.saturating_add(text.len());
 }
 
+/// Parse an Excel A1 reference (`"B3"`, `"XFD1048576"`) into 0-based
+/// `(row, col)` coordinates.
+fn parse_a1_ref(reference: &str) -> Option<(usize, usize)> {
+    let bytes = reference.as_bytes();
+    let col_end = bytes
+        .iter()
+        .position(|b| b.is_ascii_digit())
+        .filter(|&p| p > 0)?;
+    let mut col: usize = 0;
+    for &b in &bytes[..col_end] {
+        if !b.is_ascii_uppercase() {
+            return None;
+        }
+        col = col
+            .checked_mul(26)?
+            .checked_add(usize::from(b - b'A') + 1)?;
+    }
+    let row_bytes = &bytes[col_end..];
+    if row_bytes.is_empty() || row_bytes[0] == b'0' || !row_bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let row_one_based: usize = reference[col_end..].parse().ok()?;
+    let row = row_one_based.checked_sub(1)?;
+    Some((row, col - 1))
+}
+
 /// The XLSX structure payload's contract on whatever workbook the bytes happen
 /// to make: a closed cell-kind vocabulary, total admitted entries across
 /// metadata and cells inside `MAX_STRUCTURE_ENTRIES`, every file-controlled
@@ -345,8 +371,9 @@ fn charge_bounded_field(text: &str, label: &str, text_bytes: &mut usize) {
 /// across defined names, chartsheet/unreadable-sheet/unreadable-part names,
 /// sheet headers, merged ranges, hyperlinks, comments, cell values, cell
 /// formulas, and per-cell number formats inside `MAX_XLSX_STRUCTURE_TEXT_BYTES`,
-/// a raw serial only on a numeric temporal cell, and every temporal value strict
-/// ISO-8601.
+/// a raw serial only on a numeric temporal cell, every temporal value strict
+/// ISO-8601, and consistent 0-based cell coordinates, A1 references,
+/// `used_range`, `max_row`, and `max_col`.
 fn assert_xlsx_structure_contract(xlsx: &XlsxStructure) {
     let mut text_bytes = 0usize;
     let mut any_item_truncated = false;
@@ -414,7 +441,73 @@ fn assert_xlsx_structure_contract(xlsx: &XlsxStructure) {
             charge_bounded_field(&comment.text, "comment.text", &mut text_bytes);
             any_item_truncated |= comment.text_truncated;
         }
+        let sheet_bounds = match (sheet.used_range.as_deref(), sheet.max_row, sheet.max_col) {
+            (None, None, None) => {
+                assert!(
+                    sheet.cells.is_empty(),
+                    "sheet with no used_range/bounds emitted {} cells",
+                    sheet.cells.len()
+                );
+                None
+            }
+            (Some(used_range), Some(max_row), Some(max_col)) => {
+                let (start_ref, end_ref) = used_range
+                    .split_once(':')
+                    .expect("used_range must have start:end form");
+                let (min_row, min_col) =
+                    parse_a1_ref(start_ref).expect("used_range start must be a valid A1 reference");
+                let (end_row, end_col) =
+                    parse_a1_ref(end_ref).expect("used_range end must be a valid A1 reference");
+                assert_eq!(
+                    (end_row, end_col),
+                    (max_row, max_col),
+                    "used_range end disagreed with (max_row, max_col): {used_range:?}"
+                );
+                assert!(
+                    min_row <= max_row && min_col <= max_col,
+                    "used_range start exceeded end: {used_range:?}"
+                );
+                Some((min_row, min_col, max_row, max_col))
+            }
+            other => {
+                panic!("used_range, max_row, and max_col must agree on presence: {other:?}")
+            }
+        };
+        let mut emitted_bounds: Option<(usize, usize, usize, usize)> = None;
         for cell in &sheet.cells {
+            assert_eq!(
+                parse_a1_ref(&cell.reference),
+                Some((cell.row, cell.col)),
+                "cell.reference {:?} disagreed with 0-based ({}, {})",
+                cell.reference,
+                cell.row,
+                cell.col
+            );
+            if let Some((min_row, min_col, max_row, max_col)) = sheet_bounds {
+                assert!(
+                    cell.row >= min_row && cell.row <= max_row,
+                    "cell row {} fell outside sheet row bounds {}..={}",
+                    cell.row,
+                    min_row,
+                    max_row
+                );
+                assert!(
+                    cell.col >= min_col && cell.col <= max_col,
+                    "cell col {} fell outside sheet col bounds {}..={}",
+                    cell.col,
+                    min_col,
+                    max_col
+                );
+                emitted_bounds = Some(match emitted_bounds {
+                    Some((er_min, ec_min, er_max, ec_max)) => (
+                        er_min.min(cell.row),
+                        ec_min.min(cell.col),
+                        er_max.max(cell.row),
+                        ec_max.max(cell.col),
+                    ),
+                    None => (cell.row, cell.col, cell.row, cell.col),
+                });
+            }
             assert!(
                 matches!(
                     cell.kind,
@@ -480,6 +573,15 @@ fn assert_xlsx_structure_contract(xlsx: &XlsxStructure) {
                     );
                 }
             }
+        }
+        if !xlsx.entries_truncated
+            && let Some(expected_bounds) = sheet_bounds
+        {
+            assert_eq!(
+                emitted_bounds,
+                Some(expected_bounds),
+                "untruncated sheet bounds disagreed with emitted cells"
+            );
         }
     }
     if any_item_truncated {
