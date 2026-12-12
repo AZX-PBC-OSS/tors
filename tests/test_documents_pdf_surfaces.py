@@ -2,11 +2,12 @@
 the backend and input-budget vocabulary the PDF-only probes share with the
 conversion pair, the in-memory ``data=`` entry and the ``/Annots`` link
 walk, the password door's fail-closed lane, ``pdf_security``'s
-reported-state carve-out, the ``/PageLabels`` numbering tree, and the two new
-option arguments' contracts (``layout=``, ``treat_invisible_text_as_scanned=``)
-with the column evidence they rest on. The reading orders those options select
-are pinned by the PDF-surface suite, which owns ``pdf_extract`` and
-``pdf_page_text`` behaviour.
+reported-state carve-out, the ``/PageLabels`` numbering tree, and the option
+argument contracts (``layout=``, ``treat_invisible_text_as_scanned=``,
+``pages=``, and ``max_pages=``) with the column evidence they rest on. The
+reading orders, page selections, and extraction limits those options control
+are pinned by the PDF-surface suite, which owns ``pdf_extract``,
+``pdf_page_markdown``, ``pdf_page_text``, and ``pdf_classify`` behaviour.
 
 These gates are PDF-specific — the cipher door, the ``/Annots`` walk, and the
 ``/PageLabels`` tree have no counterpart on the other formats — so they sit
@@ -1321,6 +1322,15 @@ class TestPdfClassificationRepr:
         guarded = PdfClassification(_FullListGuard(real._inner))
         assert repr(guarded) == repr(real)
 
+    def test_a_selected_subset_reports_the_total_count_and_the_inspected_kinds(self) -> None:
+        """A ``pages=`` subset is the first shape where ``page_count`` can
+        exceed ``page_kinds``: the repr reports the document's total count and
+        previews only the inspected pages."""
+        assert repr(pdf_classify(data=generate_pdf_mixed(), pages=1)) == (
+            "PdfClassification(page_count=2, page_kinds=[<PageKind.SCANNED: 'scanned'>], "
+            "pages_needing_ocr=[1])"
+        )
+
 
 # --- the reading-order and classification option contracts ---------------------
 
@@ -1502,6 +1512,82 @@ class TestPdfClassifyInvisibleTextFlag:
                 asyncio.run(
                     aio_module.pdf_classify(data=data, treat_invisible_text_as_scanned=None)
                 )
+
+
+class TestPdfPageSelectionAndCeilingArguments:
+    """The two new PDF argument contracts: ``pages=`` on ``pdf_classify``
+    (the family's existing selection vocabulary, unchanged) and ``max_pages=``
+    on the three extractors (a positive page budget validated last, under the
+    GIL, before any read or decryption). The behaviours those arguments select
+    are pinned by the PDF-surface suite, which owns ``pdf_classify`` and the
+    extraction passes."""
+
+    def test_pdf_classify_reuses_the_family_selection_vocabulary(self) -> None:
+        """Every ``pages=`` refusal on ``pdf_classify`` is the same exception
+        type and byte-identical message as ``pdf_page_markdown``'s: one shared
+        selector, no engine prefix."""
+        blob = generate_pdf_mixed()
+        for bad in ([], [99], [-1], 1.5, True, (1, 1)):
+            with pytest.raises((TypeError, ValueError)) as raised:
+                pdf_classify(data=blob, pages=bad)
+            with pytest.raises((TypeError, ValueError)) as reference:
+                pdf_page_markdown(data=blob, pages=bad)
+            assert type(raised.value) is type(reference.value), bad
+            assert str(raised.value) == str(reference.value), bad
+            assert "Invalid PDF" not in str(raised.value), bad
+
+    def test_max_pages_refuses_bad_values_under_the_gil(self) -> None:
+        """A bool or non-int is a ``TypeError`` and a non-positive or
+        oversized int a ``ValueError``, both naming ``max_pages`` and both
+        raised before the bytes are parsed (junk bytes prove no read ran)."""
+        for call in (pdf_extract, pdf_page_markdown, pdf_page_text):
+            for bad in (True, False, 1.5, "2", b"2"):
+                with pytest.raises(TypeError, match="max_pages"):
+                    call(data=b"junk bytes", max_pages=bad)
+            for bad in (0, -1):
+                with pytest.raises(ValueError, match="max_pages must be positive"):
+                    call(data=b"junk bytes", max_pages=bad)
+            with pytest.raises(ValueError, match="max_pages .* is too large"):
+                call(data=b"junk bytes", max_pages=2**70)
+
+    def test_max_pages_is_validated_last_in_the_argument_order(self) -> None:
+        """The trailing argument does not jump ahead of the source, lane,
+        selection, budget, or layout contracts."""
+        blob = generate_pdf_mixed()
+        with pytest.raises(ValueError, match="either path or data"):
+            pdf_extract("also-a-path.pdf", data=b"junk", max_pages=0)
+        with pytest.raises(ValueError, match="cannot serve"):
+            pdf_page_text(data=b"junk", backend="anydoc", max_pages=0)
+        with pytest.raises(ValueError, match="selected no pages"):
+            pdf_page_text(data=blob, pages=[], max_pages=0)
+        with pytest.raises(ValueError, match="max_bytes must be positive"):
+            pdf_page_text(data=blob, max_bytes=0, max_pages=0)
+        with pytest.raises(ValueError, match="layout must be one of"):
+            pdf_page_text(data=b"junk", layout="paragraphs", max_pages=0)
+        with pytest.raises(TypeError, match="treat_invisible_text_as_scanned"):
+            pdf_classify(
+                data=b"junk",
+                treat_invisible_text_as_scanned=None,
+                pages=[],
+            )
+
+    def test_trailing_positional_calls_keep_their_meaning(self) -> None:
+        """Both new parameters are appended: the pre-existing positional
+        spellings still bind the same arguments."""
+        blob = generate_pdf_mixed()
+        assert pdf_extract(None, blob, None, "auto", None, "raw", 2) == pdf_extract(
+            data=blob
+        )
+        assert pdf_page_markdown(None, blob, None, "auto", None, None, 2) == (
+            pdf_page_markdown(data=blob)
+        )
+        assert pdf_page_text(None, blob, None, "auto", None, None, "raw", 2) == (
+            pdf_page_text(data=blob)
+        )
+        assert (
+            pdf_classify(None, blob, None, "auto", None, False, [1]).page_kinds
+            == pdf_classify(data=blob, pages=[1]).page_kinds
+        )
 
 
 class TestPdfColumnEvidence:

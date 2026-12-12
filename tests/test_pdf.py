@@ -50,6 +50,7 @@ byte-identical to the single-threaded answer.
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -1240,6 +1241,127 @@ class TestMalformedPageTreesAndMaxPages:
             with pytest.raises(ValueError, match="max_pages"):
                 fn(data=blob)
 
+        # The 50,000-page document safety cap fires when the page tree is
+        # counted, before any caller ceiling is consulted: neither a smaller
+        # caller budget (1) nor a larger one (100,000) supersedes it.
+        expected_cap_error = (
+            r"Invalid PDF: PDF page count 50001 exceeds the max_pages ceiling of 50000"
+        )
+        for budget in (1, 100_000):
+            for fn in (pdf_extract, pdf_page_markdown, pdf_page_text):
+                with pytest.raises(ValueError, match=expected_cap_error):
+                    fn(data=blob, max_pages=budget)
+
+    def test_max_pages_is_a_pre_extraction_ceiling_on_the_three_extractors(self) -> None:
+        """A page budget at or above the document's count changes nothing;
+        one below it raises the plain ceiling ``ValueError`` naming both
+        counts, never a partial result and never an engine-prefixed error."""
+        import asyncio
+
+        from tors.documents import aio
+
+        blob = generate_pdf_two_page()
+        expected = pdf_extract(data=blob)
+        assert pdf_extract(data=blob, max_pages=2) == expected
+        assert pdf_extract(data=blob, max_pages=3) == expected
+        assert pdf_page_markdown(data=blob, max_pages=2) == pdf_page_markdown(data=blob)
+        assert pdf_page_text(data=blob, max_pages=2) == pdf_page_text(data=blob)
+
+        for call in (
+            lambda: pdf_extract(data=blob, max_pages=1),
+            lambda: pdf_page_markdown(data=blob, max_pages=1),
+            lambda: pdf_page_text(data=blob, max_pages=1),
+            lambda: asyncio.run(aio.pdf_extract(data=blob, max_pages=1)),
+            lambda: asyncio.run(aio.pdf_page_markdown(data=blob, max_pages=1)),
+            lambda: asyncio.run(aio.pdf_page_text(data=blob, max_pages=1)),
+        ):
+            with pytest.raises(ValueError) as raised:
+                call()
+            assert str(raised.value) == (
+                "PDF extraction count 2 exceeds the max_pages ceiling of 1"
+            )
+            assert "Invalid PDF" not in str(raised.value)
+
+    def test_max_pages_counts_the_normalized_selection(self) -> None:
+        """With ``pages=`` the ceiling bounds the normalized selection, not
+        the document: dedup and document order collapse first, and a small
+        selection fits a budget below the page count."""
+        blob = generate_pdf_two_page()
+        whole_text = pdf_page_text(data=blob)
+        whole_markdown = pdf_page_markdown(data=blob)
+
+        assert pdf_page_text(data=blob, pages=[1, 0, 1], max_pages=2) == whole_text
+        assert pdf_page_markdown(data=blob, pages=[1, 0, 1], max_pages=2) == whole_markdown
+        assert pdf_page_text(data=blob, pages=[1], max_pages=1) == [whole_text[1]]
+        assert pdf_page_markdown(data=blob, pages=0, max_pages=1) == [whole_markdown[0]]
+
+        for selection in ([0, 0, 1], (0, 2)):
+            with pytest.raises(ValueError, match="exceeds the max_pages ceiling"):
+                pdf_page_text(data=blob, pages=selection, max_pages=1)
+
+        # Range validation is part of selection resolution, so it precedes the
+        # ceiling even when the normalized selection is also over budget.
+        for call in (pdf_page_markdown, pdf_page_text):
+            with pytest.raises(ValueError) as raised:
+                call(data=blob, pages=[0, 2], max_pages=1)
+            assert str(raised.value) == (
+                "page index 2 is out of range for a 2-page document (pages= is 0-based)"
+            )
+
+    @pytest.mark.parametrize(
+        "call",
+        [pdf_extract, pdf_page_markdown, pdf_page_text],
+        ids=["extract", "markdown", "text"],
+    )
+    def test_max_pages_refuses_before_extracting_damaged_content(
+        self, call: Callable[..., object]
+    ) -> None:
+        """A damaged first page cannot mask the ceiling: the extractor
+        refuses the two-page document at budget 1 before reading page 0,
+        while the same call without a budget reaches that damage."""
+        blob = _objects_pdf(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+                b"null",
+                b"null",
+            ]
+        )
+        # Structural control: the PDF opens cleanly and counts to 2, and
+        # reading page 0 alone within max_pages=1 fails in the engine, proving
+        # the unbudgeted failure below comes from damaged page 0 rather than a
+        # broken header, xref table, or catalog.
+        assert pdf_page_count(data=blob) == 2
+        with pytest.raises(ValueError) as page0_damage:
+            pdf_page_text(data=blob, pages=[0], max_pages=1)
+        assert str(page0_damage.value).startswith("Invalid PDF:")
+
+        with pytest.raises(ValueError) as limited:
+            call(data=blob, max_pages=1)
+        limited_message = str(limited.value)
+        assert limited_message == "PDF extraction count 2 exceeds the max_pages ceiling of 1"
+        assert "max_pages" in limited_message
+        assert not limited_message.startswith("Invalid PDF:")
+
+        with pytest.raises(ValueError) as unbudgeted:
+            call(data=blob)
+        message = str(unbudgeted.value)
+        assert message.startswith("Invalid PDF:")
+        assert "max_pages" not in message
+
+    def test_zero_page_documents_fit_a_positive_page_budget(self) -> None:
+        empty = generate_pdf_zero_pages()
+        for call in (pdf_extract, pdf_page_markdown, pdf_page_text):
+            assert call(data=empty, max_pages=1) == call(data=empty)
+
+    def test_max_pages_accepts_values_above_the_document_hard_cap(self) -> None:
+        """A caller budget above 50,000 is not itself refused: the 50,000-page
+        document safety cap stays the independent limit enforced at open."""
+        blob = generate_pdf_two_page()
+        assert pdf_extract(data=blob, max_pages=100_000) == pdf_extract(data=blob)
+        assert pdf_page_markdown(data=blob, max_pages=100_000) == pdf_page_markdown(data=blob)
+        assert pdf_page_text(data=blob, max_pages=100_000) == pdf_page_text(data=blob)
+
 
 class TestPdfClassifyEvidence:
     """Per-page classification evidence (the upstream signals, the word-shape
@@ -1327,6 +1449,93 @@ class TestPdfClassifyEvidence:
         assert cls.pages_needing_ocr == []
         assert cls.has_text is False
         assert cls.image_only is False
+
+    def test_pages_selection_scopes_classification_and_keeps_the_total_count(self) -> None:
+        """``pages=`` classifies only the selected pages: the routing answers
+        describe the inspected set while ``page_count`` stays the document's
+        total, and the OCR indices are physical, not offsets into the subset."""
+        from tors.documents import PageKind, pdf_classify
+
+        blob = generate_pdf_mixed()
+        whole = pdf_classify(data=blob)
+        assert whole.page_count == 2
+        assert whole.page_kinds == [PageKind.TEXT, PageKind.SCANNED]
+
+        text_only = pdf_classify(data=blob, pages=[0])
+        assert text_only.page_count == 2
+        assert text_only.page_kinds == [PageKind.TEXT]
+        assert [page.page_index for page in text_only.pages] == [0]
+        assert text_only.pages_needing_ocr == []
+        assert text_only.has_text is True
+        assert text_only.image_only is False
+
+        scan_only = pdf_classify(data=blob, pages=1)
+        assert scan_only.page_count == 2
+        assert scan_only.page_kinds == [PageKind.SCANNED]
+        assert [page.page_index for page in scan_only.pages] == [1]
+        assert scan_only.pages_needing_ocr == [1]
+        assert scan_only.has_text is False
+        assert scan_only.image_only is True
+
+        # The selection normalizes into document order, once per page.
+        normalized = pdf_classify(data=blob, pages=[1, 0, 1])
+        assert normalized.page_kinds == whole.page_kinds
+        assert [page.page_index for page in normalized.pages] == [0, 1]
+        ranged = pdf_classify(data=blob, pages=(1, 2))
+        assert ranged.pages == scan_only.pages
+        assert ranged.page_kinds == scan_only.page_kinds
+
+    @pytest.mark.parametrize(
+        "damaged_page",
+        [b"null", b"<< /Type /Page /Parent 2 0 R >>"],
+        ids=["null-page", "missing-media-box"],
+    )
+    def test_pages_selection_never_touches_an_unselected_damaged_page(
+        self, damaged_page: bytes
+    ) -> None:
+        """A damaged page outside the selection cannot poison the call,
+        while the whole-document call still fails closed naming it."""
+        from tors.documents import PageKind, pdf_classify
+
+        c0 = self._stream_obj(b"BT /F1 12 Tf 50 700 Td (Page zero text) Tj ET")
+        blob = _objects_pdf(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> "
+                b"/MediaBox [0 0 612 792] /Contents 5 0 R >>",
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                c0,
+                damaged_page,
+            ]
+        )
+        selected = pdf_classify(data=blob, pages=[0])
+        assert selected.page_count == 2
+        assert selected.page_kinds == [PageKind.TEXT]
+        assert [page.page_index for page in selected.pages] == [0]
+        with pytest.raises(ValueError, match=r"page 1"):
+            pdf_classify(data=blob)
+
+    def test_pages_and_the_positional_spelling_agree_on_both_lanes(self) -> None:
+        """The new parameter is trailing: every pre-existing positional call
+        keeps its meaning, and the awaitable twin carries ``pages=`` through
+        the thread hop."""
+        import asyncio
+
+        from tors.documents import aio
+
+        blob = generate_pdf_mixed()
+        expected = pdf_classify(data=blob, pages=[1])
+        positional = pdf_classify(None, blob, None, "auto", None, False, [1])
+        assert positional.page_kinds == expected.page_kinds
+        assert positional.pages == expected.pages
+        in_thread = asyncio.run(aio.pdf_classify(data=blob, pages=[1]))
+        assert in_thread.page_kinds == expected.page_kinds
+        assert in_thread.pages == expected.pages
+        awaitable_positional = asyncio.run(
+            aio.pdf_classify(None, blob, None, "auto", None, False, [1])
+        )
+        assert awaitable_positional.page_kinds == expected.page_kinds
 
     def test_image_text_hybrid_routing_and_ocr_list(self) -> None:
         from tors.documents import PageKind, pdf_classify

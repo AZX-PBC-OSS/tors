@@ -458,6 +458,7 @@ def pdf_classify(
     backend: Backend | str = Backend.AUTO,
     max_bytes: int | None = None,
     treat_invisible_text_as_scanned: bool = False,
+    pages: int | list[int] | tuple[int, int] | None = None,
 ) -> PdfClassification:
     """The text-vs-image preflight (the full contract is the native
     function's docstring), as the typed view: no content conversion, no OCR,
@@ -474,7 +475,14 @@ def pdf_classify(
     ``to_markdown``/``to_text`` conversion pair); an explicit ``max_bytes=``
     binds before the read, ``None`` reads the pdf lane under the finite
     512 MiB backstop (a memory-safety floor, raised with an explicit
-    ``max_bytes=``). Short, clean, image-free text pages of one to seven words
+    ``max_bytes=``). ``pages=`` (an ``int``, a list, or a half-open
+    ``(start, stop)`` tuple) classifies only the selected 0-based pages, like
+    ``pdf_page_markdown``: the selection is normalized into document order and
+    unselected pages, damaged ones included, are never inspected.
+    ``page_count`` stays the document's total physical page count, while
+    ``pages``, ``page_kinds``, ``pages_needing_ocr``, ``has_text``, and
+    ``image_only`` describe only the selected pages. Short, clean, image-free
+    text pages of one to seven words
     that the engine reports as ``PageKind.SCANNED`` with reason
     ``"glyph_mapping_missing"`` and whose words pass the engine's own quality
     gate are promoted to ``PageKind.TEXT`` with reason
@@ -496,6 +504,7 @@ def pdf_classify(
             backend,
             max_bytes,
             treat_invisible_text_as_scanned,
+            pages,
         )
     )
 
@@ -507,6 +516,7 @@ def pdf_extract(
     backend: Backend | str = Backend.AUTO,
     max_bytes: int | None = None,
     layout: Literal["raw", "visual"] = "raw",
+    max_pages: int | None = None,
 ) -> tuple[list[str], str]:
     """Read a PDF (``path`` or ``data=``) and return
     ``(per_page_plain_text, markdown)``: one GIL-free pass over one open
@@ -522,9 +532,12 @@ def pdf_extract(
     pdf_oxide's own assembly; ``"visual"`` reads the page's detected text
     flows one at a time (column, crossing-band, and paragraph-gap
     boundaries become block breaks), falling back to ``"raw"`` byte for
-    byte where the page's layout cannot be determined."""
+    byte where the page's layout cannot be determined. ``max_pages=`` is a
+    pre-extraction ceiling on the document's page count: a document with
+    more pages raises ``ValueError`` before any page content is read, and
+    it is refused even when the first page itself is damaged."""
     return _native_pdf_extract(
-        _coerce_path(path), data, password, backend, max_bytes, layout
+        _coerce_path(path), data, password, backend, max_bytes, layout, max_pages
     )
 
 
@@ -599,6 +612,7 @@ def pdf_page_markdown(
     backend: Backend | str = Backend.AUTO,
     pages: int | list[int] | tuple[int, int] | None = None,
     max_bytes: int | None = None,
+    max_pages: int | None = None,
 ) -> list[str]:
     """One GFM markdown string per selected page, from ONE open and one
     parse (the full contract is the native function's docstring): the
@@ -615,8 +629,13 @@ def pdf_page_markdown(
     whole-document ``to_markdown``/``to_text`` conversion pair); an
     explicit ``max_bytes=`` binds before the read, ``None`` reads the pdf
     lane under the finite 512 MiB backstop (a memory-safety floor, raised
-    with an explicit ``max_bytes=``)."""
-    return _native_pdf_page_markdown(_coerce_path(path), data, password, backend, pages, max_bytes)
+    with an explicit ``max_bytes=``). ``max_pages=`` is a pre-extraction
+    ceiling on the normalized selection's length: an over-limit call raises
+    ``ValueError`` before any selected page is converted, and it is refused
+    even when the first selected page itself is damaged."""
+    return _native_pdf_page_markdown(
+        _coerce_path(path), data, password, backend, pages, max_bytes, max_pages
+    )
 
 
 def pdf_page_text(
@@ -627,6 +646,7 @@ def pdf_page_text(
     pages: int | list[int] | tuple[int, int] | None = None,
     max_bytes: int | None = None,
     layout: Literal["raw", "visual"] = "raw",
+    max_pages: int | None = None,
 ) -> list[str]:
     """One plain-text string per selected page, from ONE open and one
     parse (the full contract is the native function's docstring): the
@@ -651,9 +671,12 @@ def pdf_page_text(
     (the default) is pdf_oxide's own per-page assembly, ``"visual"`` reads
     the page's detected text flows one at a time and falls back to
     ``"raw"`` byte for byte where the page's layout cannot be
-    determined."""
+    determined. ``max_pages=`` is a pre-extraction ceiling on the
+    normalized selection's length: an over-limit call raises ``ValueError``
+    before any selected page is converted, and it is refused even when the
+    first selected page itself is damaged."""
     return _native_pdf_page_text(
-        _coerce_path(path), data, password, backend, pages, max_bytes, layout
+        _coerce_path(path), data, password, backend, pages, max_bytes, layout, max_pages
     )
 
 
@@ -1075,46 +1098,55 @@ class PdfClassification:
 
     @property
     def page_count(self) -> int:
-        """Pages in the document."""
+        """Pages in the document: the total physical count, independent of any
+        ``pages=`` selection."""
         return self._inner.page_count
 
     @property
     def page_kinds(self) -> list[PageKind]:
-        """Every page's verdict, page order."""
+        """Every inspected page's verdict, in page order. Under a ``pages=``
+        selection this is aligned to ``pages``, not to ``page_count``."""
         return [PageKind(kind) for kind in self._inner.page_kinds]
 
     @property
     def pages_needing_ocr(self) -> list[int]:
-        """The 0-based indices of pages needing OCR (``PageKind.SCANNED``,
-        ``PageKind.IMAGE_TEXT``, and ``PageKind.MIXED``; blank pages are
-        deliberately not listed because they are ``PageKind.EMPTY``)."""
+        """The 0-based physical indices of inspected pages needing OCR
+        (``PageKind.SCANNED``, ``PageKind.IMAGE_TEXT``, and
+        ``PageKind.MIXED``; blank pages are deliberately not listed because
+        they are ``PageKind.EMPTY``). Under a ``pages=`` selection these are
+        the selected pages' physical indices, so they can have gaps."""
         return list(self._inner.pages_needing_ocr)
 
     @property
     def has_text(self) -> bool:
-        """At least one page carries a usable text layer (under the default
-        policy, extraction will yield something; with
+        """At least one inspected page carries a usable text layer (under the
+        default policy, extraction will yield something; with
         ``treat_invisible_text_as_scanned=True``, an invisible OCR sidecar
         reclassified as ``PageKind.SCANNED`` yields ``False`` even though
-        ``pdf_extract`` still returns that sidecar text)."""
+        ``pdf_extract`` still returns that sidecar text). Scoped to the
+        inspected pages."""
         return self._inner.has_text
 
     @property
     def image_only(self) -> bool:
-        """Every page is ``PageKind.SCANNED`` and there is at least one page
-        (under the default policy, nothing local can read this document and it
-        should be routed to an OCR stage; with
+        """Every inspected page is ``PageKind.SCANNED`` and there is at least
+        one inspected page (under the default policy, nothing local can read
+        these pages and they should be routed to an OCR stage; with
         ``treat_invisible_text_as_scanned=True``, an all-sidecar document
         reclassified as ``PageKind.SCANNED`` yields ``True`` even though
-        ``pdf_extract`` still returns that sidecar text)."""
+        ``pdf_extract`` still returns that sidecar text). Scoped to the
+        inspected pages: a ``pages=`` subset of scans is image-only even when
+        the rest of the document has text."""
         return self._inner.image_only
 
     @property
     def pages(self) -> list[PageClassification]:
-        """Per-page classification verdicts and supporting inspection signals
-        in 0-based page order (materialized lazily as a fresh list on each
-        access; bind ``pages = cls.pages`` once before indexed access in a loop
-        to avoid repeated O(N) materialization)."""
+        """The inspected page classification verdicts and supporting
+        inspection signals in 0-based physical page order: every physical page
+        for a whole-document call, or the normalized ``pages=`` selection
+        (materialized lazily as a fresh list on each access; bind
+        ``pages = cls.pages`` once before indexed access in a loop to avoid
+        repeated O(N) materialization)."""
         return self._inner.pages
 
     def __repr__(self) -> str:

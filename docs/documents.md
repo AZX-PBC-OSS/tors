@@ -85,20 +85,22 @@ html_title(path=None, *, data=None, max_bytes=None, max_chars=None) -> str | Non
 html_extract(path=None, *, data=None, exclude_tags=None, max_bytes=None,
              max_title_chars=None) -> HtmlExtractResult
 pdf_extract(path=None, data=None, password=None, backend="auto",
-            max_bytes=None, layout="raw") -> tuple[list[str], str]
+            max_bytes=None, layout="raw", max_pages=None) -> tuple[list[str], str]
 pdf_page_count(path=None, data=None, password=None, backend="auto",
                max_bytes=None) -> int
 pdf_page_labels(path=None, data=None, password=None, backend="auto",
                 max_bytes=None) -> list[str | None]
 pdf_page_markdown(path=None, data=None, password=None, backend="auto",
-                  pages=None, max_bytes=None) -> list[str]
+                  pages=None, max_bytes=None, max_pages=None) -> list[str]
 pdf_page_text(path=None, data=None, password=None, backend="auto",
-              pages=None, max_bytes=None, layout="raw") -> list[str]
+              pages=None, max_bytes=None, layout="raw",
+              max_pages=None) -> list[str]
 pdf_security(path=None, data=None, password=None, backend="auto",
              max_bytes=None) -> PdfSecurity
 pdf_classify(path=None, data=None, password=None, backend="auto",
              max_bytes=None,
-             treat_invisible_text_as_scanned=False) -> PdfClassification
+             treat_invisible_text_as_scanned=False,
+             pages=None) -> PdfClassification
 pdf_link_uris(path=None, data=None, password=None, backend="auto",
               max_bytes=None) -> list[list[str]]
 page_geometry(path=None, data=None, format=None, password=None, backend="auto",
@@ -165,15 +167,23 @@ The rules in brief:
   falls back to `"raw"` byte for byte on a page whose layout the detector
   cannot determine. A string outside `("raw", "visual")` (`"paragraphs"`
   included, which a later release adds) is a `ValueError` naming `layout`,
-  raised under the GIL before anything is read or decrypted.
+  raised under the GIL before anything is read or decrypted. `max_pages=` is
+  a pre-extraction page ceiling: a document with more pages raises a plain
+  `ValueError` (`PDF extraction count N exceeds the max_pages ceiling of M`)
+  after the page tree is counted and strictly before any page content is read,
+  so it wins even when the first page is damaged. On `pdf_page_markdown` and
+  `pdf_page_text`, an explicit `pages=` selection is bounded by its normalized
+  length rather than the document's total. The argument never truncates, values
+  above 50,000 are accepted, and the independent 50,000-page safety cap still
+  applies on all three extractors.
 - `pdf_classify` is the text-vs-image preflight (no content conversion, no OCR,
   no page rasterization; `pdf_oxide`'s `gather_page_signals` inspects embedded
   images to compute coverage): `PdfClassification` carries `.page_count`,
   `.page_kinds` (per page: `"text"`, `"scanned"`, `"image_text"`, `"mixed"`, or
   `"empty"`; a blank page is a different thing from a scan),
-  `.pages_needing_ocr` (the 0-based indices of `"scanned"`, `"image_text"`, and
-  `"mixed"` pages, excluding blanks), `.pages` (lazy per-page
-  `PageClassification` verdicts and best-effort inspection signals: `reason`,
+  `.pages_needing_ocr` (the 0-based physical indices of `"scanned"`,
+  `"image_text"`, and `"mixed"` pages, excluding blanks), `.pages` (lazy
+  per-page `PageClassification` verdicts and best-effort inspection signals: `reason`,
   `text_char_count`, `text_area_ratio`, `image_area_ratio`,
   `invisible_text_ratio`, `garbled_ratio`, `vector_path_count`, returning a
   fresh list on each access; the word-shape evidence `fragmented_word_ratio`,
@@ -203,7 +213,15 @@ The rules in brief:
   (`extract_images(page).unwrap_or_default()` / `extract_images_filtered`) do
   not return an error from `classify_page` and can still classify a damaged
   scanned page as `"empty"` with `image_area_ratio == 0.0`, omitting it from
-  `pages_needing_ocr`.
+  `pages_needing_ocr`. `pages=` (an `int`, a list, or a half-open
+  `(start, stop)` tuple) classifies only the selected 0-based pages, normalized
+  into document order like `pdf_page_markdown`'s selection; unselected pages,
+  damaged ones included, are never inspected. `page_count` stays the total
+  physical page count, while `pages`, `page_kinds`, `pages_needing_ocr`,
+  `has_text`, and `image_only` describe only the selected pages, so a
+  selection of scanned pages is `image_only` even when the document carries
+  text elsewhere, and the OCR indices are physical (with gaps), not offsets
+  into the subset.
 - `pdf_page_labels` returns the page label a reader displays, per page
   (`"i"`, `"A-1"`, `"12"`): the ISO 32000 §12.4.2 numbering tree. `None` means
   the page declares no label (no tree, or before the tree's first range) — the

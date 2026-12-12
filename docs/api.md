@@ -10934,6 +10934,7 @@ def pdf_extract(
     backend: Backend | str = Backend.AUTO,
     max_bytes: int | None = None,
     layout: Literal["raw", "visual"] = "raw",
+    max_pages: int | None = None,
 ) -> tuple[list[str], str]: ...
 ```
 
@@ -10961,6 +10962,17 @@ and no `/Link` action or URI is ever read into the text. A non-`str` is
 a `TypeError` and a string outside `("raw", "visual")` — `"paragraphs"`
 included, which a later release adds — a `ValueError`, both naming `layout`,
 raised under the GIL before any file is read or decrypted.
+
+**`max_pages=`** is a pre-extraction ceiling on the document's page count: a
+positive `int` (a bool or non-int is a `TypeError`, zero or negative a
+`ValueError`, both naming `max_pages`), or `None` (the default) for no caller
+ceiling. A document with more pages raises a plain `ValueError`
+(`PDF extraction count N exceeds the max_pages ceiling of M`) after the page
+tree is counted and strictly before any page content is read: the refusal
+wins even when the first page itself is damaged. Values above 50,000 are
+accepted; the 50,000-page document safety cap still applies independently. The
+argument never truncates: an over-limit
+call refuses instead of returning a partial document.
 
 **The PDF family's engine lanes and input budget**: `backend=` and `max_bytes=`
 on all eight PDF-only functions, the same vocabulary the conversion pair takes.
@@ -11155,6 +11167,7 @@ def pdf_page_markdown(
     backend: Backend | str = Backend.AUTO,
     pages: int | list[int] | tuple[int, int] | None = None,
     max_bytes: int | None = None,
+    max_pages: int | None = None,
 ) -> list[str]: ...
 ```
 
@@ -11198,6 +11211,14 @@ conversion pair), the encrypted door governs unchanged (a locked document
 raises the family's `ValueError`, never empty page strings), and an explicit
 budget binds pre-read. The whole open+parse+convert pass runs GIL-free: one
 `py.detach`, the family's shape.
+
+`max_pages=` is [`pdf_extract`'s pre-extraction
+ceiling](#torsdocumentspdf_extract) applied to the normalized selection's
+length: `pages=None` is bounded by the document's page count, and `pages=` by
+`sorted(set(pages))`'s length. An over-limit call raises the same plain
+`ValueError` after the selection resolves and strictly before the first
+selected page is converted, so it is refused even when that page is damaged.
+It never truncates.
 
 Citing across surfaces: the per-page lists line up only when they describe the
 same bytes. When zipping `pdf_page_markdown` with `pdf_page_labels` or
@@ -11261,6 +11282,7 @@ def pdf_page_text(
     pages: int | list[int] | tuple[int, int] | None = None,
     max_bytes: int | None = None,
     layout: Literal["raw", "visual"] = "raw",
+    max_pages: int | None = None,
 ) -> list[str]: ...
 ```
 
@@ -11313,6 +11335,12 @@ conversion pair), the encrypted door governs unchanged (a locked document
 raises the family's `ValueError`, never empty page strings), and an explicit
 budget binds pre-read. The whole open+parse+extract pass runs GIL-free: one
 `py.detach`, the family's shape.
+
+`max_pages=` is [`pdf_extract`'s pre-extraction
+ceiling](#torsdocumentspdf_extract) applied to the normalized selection's
+length, with the same plain `ValueError` and the same pre-extraction
+precedence described for
+[`pdf_page_markdown`](#torsdocumentspdf_page_markdown). It never truncates.
 
 Citing across surfaces: the per-page lists line up only when they describe the
 same bytes. When zipping `pdf_page_text` with `pdf_page_labels` or
@@ -11506,6 +11534,7 @@ def pdf_classify(
     backend: Backend | str = Backend.AUTO,
     max_bytes: int | None = None,
     treat_invisible_text_as_scanned: bool = False,
+    pages: int | list[int] | tuple[int, int] | None = None,
 ) -> PdfClassification: ...
 ```
 
@@ -11513,8 +11542,9 @@ The text-vs-image preflight over a PDF: no content conversion, no OCR,
 no page rasterization (note that `pdf_oxide`'s `gather_page_signals` inspects
 embedded images to measure image coverage and codec signals). The answer to
 "does this PDF have a text layer, or does it need OCR", as a `PdfClassification`
-(below): every page's `PageKind` verdict, the pages needing OCR, the two derived
-routing booleans, and per-page inspection signals via `.pages`.
+(below): every inspected page's `PageKind` verdict, the inspected pages needing
+OCR, the two derived routing booleans, and per-page inspection signals via
+`.pages`.
 Encrypted documents fail closed on every entry (`ValueError` at open, pdf_oxide's
 security rule: a security state is never masked as "all pages empty" — the one
 carve-out is `pdf_security`, which reports the state instead of raising);
@@ -11540,15 +11570,30 @@ regions), `"mixed"`, or `"empty"`.
 page is neither extractable nor an image to recover (not an error, not OCR work),
 so `pages_needing_ocr` deliberately excludes it while including `"scanned"`,
 `"image_text"`, and `"mixed"` pages. `has_text` is true when at least one
-page is `text`/`image_text`/`mixed` (under the default policy, extraction will
-yield something; with `treat_invisible_text_as_scanned=True`, an invisible OCR
-sidecar reclassified as `scanned` yields `has_text=False` even though
-`pdf_extract` still returns that sidecar text); `image_only` is
-true when every page is `scanned` and there is at least one page (under the
-default policy, nothing local can read the document and it should be routed to
-an OCR stage; with `treat_invisible_text_as_scanned=True`, an all-sidecar
-document reclassified as `scanned` also yields `image_only=True` even though
-`pdf_extract` still returns that sidecar text).
+inspected page is `text`/`image_text`/`mixed` (under the default policy,
+extraction will yield something; with `treat_invisible_text_as_scanned=True`,
+an invisible OCR sidecar reclassified as `scanned` yields `has_text=False`
+even though `pdf_extract` still returns that sidecar text); `image_only` is
+true when every inspected page is `scanned` and there is at least one
+inspected page (under the default policy, nothing local can read those pages
+and they should be routed to an OCR stage; with
+`treat_invisible_text_as_scanned=True`, an all-sidecar document reclassified
+as `scanned` also yields `image_only=True` even though `pdf_extract` still
+returns that sidecar text).
+
+`pages=` (an `int`, a list, or a half-open `(start, stop)` tuple) classifies
+only the selected 0-based pages, normalized into document order exactly as
+[`pdf_page_markdown`'s `pages=`](#torsdocumentspdf_page_markdown) is, with
+the same `TypeError`/`ValueError` refusals. Unselected pages, damaged ones
+included, are never inspected, so they cannot poison the selection; a
+document-level failure at open (malformed bytes, encryption, an invalid page
+tree) still fails the whole call. `page_count` stays the document's total
+physical page count, while `pages`, `page_kinds`, `pages_needing_ocr`,
+`has_text`, and `image_only` describe only the selected pages: a subset of
+scanned pages is `image_only` even when the rest of the document has text,
+and the OCR indices are the selected pages' physical indices (with gaps),
+not offsets into the subset. `pages=[]` raises the selection `ValueError`
+(`pages= selected no pages: pass None for the whole document`).
 
 The indices here are 0-based, like every page number this surface names; see the
 convention note in the [`tors.documents`](#torsdocuments) section above.
@@ -12045,15 +12090,19 @@ The `page_text_chars` classes, exposed directly; `==` is structural.
 The `pdf_classify` result: the preflight's answer with the routing rules derived
 exactly once (the `has_text`/`image_only` rules live in the native getters; the typed
 view adds typing only) and per-page inspection signals exposed lazily via `pages`.
-Attributes: `page_count: int`, `page_kinds: list[PageKind]` (every page's verdict,
-page order), `pages_needing_ocr: list[int]` (the 0-based indices of pages needing OCR:
-`"scanned"`, `"image_text"`, and `"mixed"` pages — empty for a born-digital document,
-every page for a scan, the difference for a mixed one; `"empty"` blank pages are
-excluded), `has_text: bool`, `image_only: bool`, and
-`pages: list[PageClassification]` (per-page verdicts and supporting signals in 0-based
-page order, materialized lazily as a fresh list on each access; bind `pages = cls.pages`
-once before indexed access in a loop to avoid repeated O(N) materialization). The `repr` is the
-construction shape shown above; it previews up to 3 entries per list (`… N more` when truncated).
+Attributes: `page_count: int` (the document's total physical page count,
+independent of `pages=`), `page_kinds: list[PageKind]` (every inspected page's
+verdict, page order), `pages_needing_ocr: list[int]` (the 0-based physical
+indices of inspected pages needing OCR: `"scanned"`, `"image_text"`, and
+`"mixed"` pages — empty for a born-digital selection, every inspected page for
+a scan, the difference for a mixed one; `"empty"` blank pages are excluded),
+`has_text: bool`, `image_only: bool`, and `pages: list[PageClassification]`
+(inspected-page verdicts and supporting signals in 0-based physical page order,
+materialized lazily as a fresh list on each access; bind `pages = cls.pages`
+once before indexed access in a loop to avoid repeated O(N) materialization).
+Under a `pages=` selection, every attribute except `page_count` describes only
+the inspected pages. The `repr` is the construction shape shown above; it
+previews up to 3 entries per list (`… N more` when truncated).
 
 ## `tors.documents.PageClassification`
 
