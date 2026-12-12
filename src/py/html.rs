@@ -1,25 +1,143 @@
 use std::borrow::Cow;
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::PyString;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyByteArray, PyBytes, PyString};
 use pyo3::{Py, PyAny};
 
-use crate::html_impl;
+use crate::html_impl::{self, DropElementSet, IntMaxStrDigits};
+use crate::py::_borrow::{detached_try_transform_surrogate_safe, is_sequence};
+
+/// `tors.strip_html_tags`: delete tags, comments, declarations, and the
+/// subtrees of `drop_elements`, then optionally unescape entities once and
+/// collapse CPython whitespace runs, all in one GIL-released pass.
+///
+/// Not a sanitizer: the tag scan runs before the entity decode, so
+/// `&lt;script&gt;` survives as the literal text `<script>` in the output.
+/// Plain-text extraction with layout belongs to `tors.documents.to_text`.
+///
+/// GIL model: the str-in surrogate-safe shape. `drop_elements` is validated
+/// under the GIL first (a bounded sequence walk that never reads `__len__`),
+/// the integer-string limit is read once when `unescape` is on, and the
+/// strip/unescape/collapse pipeline runs under `py.detach`. The identity
+/// contract is the boundary's: the argument object comes back exactly when
+/// the output is byte-identical and the input was valid UTF-8; a
+/// surrogate-bearing input always returns a fresh valid-UTF-8 string.
+#[pyfunction]
+#[pyo3(signature = (text, *, drop_elements = None, unescape = true, collapse_whitespace = false))]
+pub fn strip_html_tags(
+    py: Python<'_>,
+    text: Bound<'_, PyString>,
+    drop_elements: Option<&Bound<'_, PyAny>>,
+    unescape: bool,
+    collapse_whitespace: bool,
+) -> PyResult<Py<PyAny>> {
+    let drop = parse_drop_elements(drop_elements)?;
+    let limit = if unescape {
+        current_int_max_str_digits(py)?
+    } else {
+        None
+    };
+    detached_try_transform_surrogate_safe(
+        py,
+        text,
+        move |s, _| {
+            html_impl::strip_html_tags_prepared(s, &drop, unescape, collapse_whitespace, limit)
+        },
+        |err| match replay_int_max_str_digits_error(py, &err) {
+            Ok(err) => err,
+            Err(replay_err) => replay_err,
+        },
+    )
+}
+
+/// Validate `drop_elements` under the GIL, before any native work runs:
+/// `None` selects the default set without walking anything, and every other
+/// shape iterates the sequence without ever reading `__len__` (a lying or
+/// unbounded sequence dies at [`html_impl::MAX_DROP_ELEMENTS`] as a catchable
+/// `ValueError`).
+///
+/// House convention: `TypeError` for a wrong Python type (a bare `str`,
+/// `bytes`, or `bytearray`, which are sequences of their own characters; a
+/// non-`Sequence`; a non-`str` entry), `ValueError` for an invalid value (a
+/// malformed name, a lone-surrogate entry, or more than the cap). The name
+/// rule and the cap come from the Rust core, so the two surfaces cannot
+/// disagree.
+fn parse_drop_elements(drop_elements: Option<&Bound<'_, PyAny>>) -> PyResult<DropElementSet> {
+    let Some(items) = drop_elements else {
+        return Ok(DropElementSet::Default);
+    };
+    if items.is_instance_of::<PyString>()
+        || items.is_instance_of::<PyBytes>()
+        || items.is_instance_of::<PyByteArray>()
+    {
+        return Err(PyTypeError::new_err(format!(
+            "strip_html_tags() drop_elements must be a sequence of HTML tag names like \"script\", \
+             not a bare {} (a str is a sequence of its own characters)",
+            items.get_type().name()?
+        )));
+    }
+    if !is_sequence(items) {
+        return Err(PyTypeError::new_err(format!(
+            "strip_html_tags() drop_elements must be a sequence of HTML tag names like \"script\", \
+             not {}",
+            items.get_type().name()?
+        )));
+    }
+    let mut names: Vec<String> = Vec::new();
+    for handle in items.try_iter()? {
+        let handle = handle?;
+        let Ok(name_obj) = handle.cast::<PyString>() else {
+            return Err(PyTypeError::new_err(format!(
+                "strip_html_tags() drop_elements entries must be tag-name strings like \"script\", \
+                 not {}",
+                handle.get_type().name()?
+            )));
+        };
+        let name = name_obj.to_str().map_err(|_| {
+            PyValueError::new_err(
+                "strip_html_tags() drop_elements entries must be valid Unicode HTML tag names, \
+                 not a str carrying lone surrogates",
+            )
+        })?;
+        if !html_impl::is_valid_drop_element_name(name) {
+            return Err(PyValueError::new_err(format!(
+                "strip_html_tags() drop_elements entries must be HTML tag names like \"script\": \
+                 ASCII letters, digits, or '-', starting with a letter, not {name:?}"
+            )));
+        }
+        names.push(name.to_owned());
+        if names.len() > html_impl::MAX_DROP_ELEMENTS {
+            return Err(PyValueError::new_err(format!(
+                "strip_html_tags() drop_elements sequence yielded too many items: refusing an \
+                 unbounded batch past {} tag names",
+                html_impl::MAX_DROP_ELEMENTS
+            )));
+        }
+    }
+    Ok(DropElementSet::custom(names))
+}
 
 /// The running interpreter's integer string conversion limit for decimal
-/// numeric refs, read once per `html_unescape` call under the GIL. A Python
-/// call per ref would be a real cost on entity-dense text; per call it is a
-/// sys-module dict lookup plus one C call (µs-scale). The limit and the
-/// getter exist everywhere from 3.11 on and on 3.10.7+ (the CVE-2020-10735
-/// backport); only 3.10.0–3.10.6 predate the attribute, and
+/// numeric refs, read once per call under the GIL. The `sys` module handle is
+/// cached once in a `PyOnceLock` and `get_int_max_str_digits` is fetched with
+/// an interned attribute name on each call, avoiding repeated module imports
+/// and string allocations while still honoring `sys.set_int_max_str_digits()`
+/// changes and attribute monkeypatching. The limit and the getter exist
+/// everywhere from 3.11 on and on 3.10.7+ (the CVE-2020-10735 backport);
+/// only 3.10.0-3.10.6 predate the attribute, and
 /// `sys.set_int_max_str_digits(0)` disables the limit. The absent attribute
 /// and the disabled limit both spell `None` (no check), matching the running
 /// stdlib's `html.unescape` exactly. Any other failure importing sys or
 /// calling the getter propagates.
 fn current_int_max_str_digits(py: Python<'_>) -> PyResult<Option<usize>> {
-    let sys = PyModule::import(py, "sys")?;
-    let getter = match sys.getattr("get_int_max_str_digits") {
+    static SYS: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
+    let sys = SYS
+        .get_or_try_init(py, || Ok::<_, PyErr>(PyModule::import(py, "sys")?.unbind()))?
+        .bind(py);
+    let getter = match sys.getattr(intern!(py, "get_int_max_str_digits")) {
         Ok(getter) => getter,
         // 3.10: the attribute itself does not exist, so no limit, by design.
         Err(_) => return Ok(None),
@@ -29,6 +147,21 @@ fn current_int_max_str_digits(py: Python<'_>) -> PyResult<Option<usize>> {
         Some(limit as usize)
     } else {
         None // 0 (or somehow negative): the limit is disabled
+    })
+}
+
+/// Raise the running interpreter's own over-limit `ValueError` by replaying
+/// `builtins.int` over the offending digit run. CPython's wording is
+/// version-dependent (3.12+ and late 3.11.x interpolate "the limit (4300
+/// digits)"; 3.10.7–3.11.x "the limit (4300)"), so the explicit fallback in
+/// [`IntMaxStrDigits::message`] is used only when the replay cannot produce a
+/// `ValueError` at all. Shared by `html_unescape` and `strip_html_tags`.
+fn replay_int_max_str_digits_error(py: Python<'_>, err: &IntMaxStrDigits) -> PyResult<PyErr> {
+    let int_callable = PyModule::import(py, "builtins")?.getattr("int")?;
+    Ok(match int_callable.call1((err.digit_run.as_str(),)) {
+        Ok(_) => PyValueError::new_err(err.message()),
+        Err(exc) if exc.is_instance_of::<PyValueError>(py) => exc,
+        Err(_) => PyValueError::new_err(err.message()),
     })
 }
 
@@ -75,25 +208,6 @@ pub fn html_unescape(py: Python<'_>, text: Bound<'_, PyString>) -> PyResult<Py<P
     match outcome {
         Ok(Cow::Borrowed(_)) => Ok(text.into_any().unbind()),
         Ok(Cow::Owned(out)) => Ok(out.into_pyobject(py)?.into_any().unbind()),
-        Err(err) => {
-            // Replay the running interpreter's own `int()` on the offending
-            // digit run and raise the very ValueError it returns. CPython's
-            // wording of the limit error is version-dependent (3.12+ and late
-            // 3.11.x interpolate "the limit (4300 digits)"; 3.10.7–3.11.x
-            // "the limit (4300)"), so formatting a message here would diverge
-            // from the running stdlib on exactly the legs the parity gate
-            // runs on. The replay is exact on every interpreter and costs
-            // only the error path (CPython's own `html.unescape` pays the
-            // same `int()` on the same digit run). If the replay cannot
-            // produce the ValueError (the limit was disabled concurrently
-            // and `int()` unexpectedly succeeds, or something unrelated
-            // raises), the recorded fallback shape is raised instead.
-            let int_callable = PyModule::import(py, "builtins")?.getattr("int")?;
-            match int_callable.call1((err.digit_run.as_str(),)) {
-                Ok(_) => Err(PyValueError::new_err(err.message())),
-                Err(exc) if exc.is_instance_of::<PyValueError>(py) => Err(exc),
-                Err(_) => Err(PyValueError::new_err(err.message())),
-            }
-        }
+        Err(err) => Err(replay_int_max_str_digits_error(py, &err)?),
     }
 }

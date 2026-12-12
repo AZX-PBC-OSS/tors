@@ -47,8 +47,9 @@ the calls that starve a loop un-wrapped), the truncate family
 (`truncate_ellipsis`, `truncate_suffix_to_bounds`, `truncate_to_bounds`), the search/replace family
 (`find_patterns`, `count_matches`, `replace_many`, `replace_many_masked`),
 the code-block family (`extract_code_blocks`, `strip_code_fences`), the
-sanitization and redaction scrubbers (`strip_controls`, `scrub_log_text`,
-`scrub_pii`/`scrub_pii_report`, `scrub_secrets`/`scrub_secrets_report` —
+control stripping, HTML extraction, and redaction scrubbers (`strip_controls`,
+`strip_html_tags`, `scrub_log_text`, `scrub_pii`/`scrub_pii_report`,
+`scrub_secrets`/`scrub_secrets_report` —
 `scrub_log_text` runs its whole chain to a bounded fixed point inside the
 one detached transform, failing closed to `"***"` if the value is still
 changing when the round cap is reached), the evasion-folding pair

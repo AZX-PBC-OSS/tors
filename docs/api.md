@@ -28,9 +28,10 @@ cannot encode. Surfaces that re-encode or hash the text (`normalize`,
 `finalize`, `nfc`/`nfd`/`nfkc`/`nfkd`, ...) refuse such a `str` with
 `UnicodeEncodeError` ("surrogates not allowed").
 
-The folding, control, redaction, scrubbing, key-matching, and multi-pattern
-replace surfaces —
+The folding, control, redaction, scrubbing, key-matching, multi-pattern
+replace, and HTML-extraction surfaces —
 `has_visible_ink`, `strip_invisible`, `fold_with_offsets`, `strip_controls`,
+`strip_html_tags`,
 every `CompiledRedactor` scan method,
 `CompiledKeyMatcher.matching_key`/`is_sensitive`, `scrub_log_text`,
 `scrub_pii`/`scrub_pii_report`, `scrub_secrets`/`scrub_secrets_report`,
@@ -133,7 +134,8 @@ Zero allocation, zero copy, zero marshalling (the same idiom CPython's
 `unicodedata.normalize` fast path uses). An output-equals-input comparison after any
 full pass extends the guarantee beyond provably-clean input: `tors.normalize(s) is s`
 holds exactly whenever `tors.normalize(s) == s`. The same contract applies to
-`tors.nfc` / `nfd` / `nfkc` / `nfkd`, `tors.html_unescape`, and the string element of
+`tors.nfc` / `nfd` / `nfkc` / `nfkd`, `tors.html_unescape`,
+`tors.strip_html_tags`, and the string element of
 `tors.finalize` / `tors.finalize_utf8`.
 
 ### Example
@@ -2022,6 +2024,80 @@ exempt (base 16 is a power of two: the limit applies only to non-power-of-two ba
 tors.html_unescape("Tom &amp; Jerry &#233;")
 # "Tom & Jerry é"
 ```
+
+## `tors.strip_html_tags`
+
+```python
+def strip_html_tags(
+    text: str,
+    *,
+    drop_elements: Sequence[str] | None = None,
+    unescape: bool = True,
+    collapse_whitespace: bool = False,
+) -> str: ...
+```
+
+Plain-text extraction from HTML in one fixed three-stage pass. Tags, comments,
+declarations, and the subtrees of `drop_elements` are deleted; the surviving text is
+then entity-decoded once (when `unescape` is true); and, when `collapse_whitespace`
+is true, every run of CPython whitespace (`str.isspace()`) becomes one ASCII space.
+
+**This is not a sanitizer.** It does not defend against XSS, it does not balance
+malformed markup, and it does not render or preserve layout. Critically, the tag scan
+runs before the entity decode, so entity-encoded markup in the input survives as
+literal text in the output: `tors.strip_html_tags("&lt;script&gt;")` returns
+`"<script>"`. Never hand the result to a browser as HTML. For layout-aware extraction
+of HTML documents (headings, lists, tables, links, and boilerplate removal), use
+`tors.documents.html_extract`, or `tors.documents.to_text` when plain text is what
+you need.
+
+Every recognized deletion is the empty string, so there is no speculative separator:
+`tors.strip_html_tags("<b>Hel</b>lo")` is `"Hello"`, and adjacent block elements
+concatenate (`"<div>a</div><div>b</div>"` becomes `"ab"`). A `<` that starts no tag
+stays text, and an ordinary tag left unterminated at end of input is emitted literally
+(`"a <b"` is unchanged).
+
+`drop_elements`:
+
+- `None` (the default) drops `noscript`, `script`, `style`, `svg`, and `template`.
+- `()` or `[]` disables subtree dropping: tags and comments are still stripped, and
+  the element bodies remain as text.
+- A non-empty sequence replaces (never extends) the default set. Names are ASCII
+  case-insensitive and must match `^[A-Za-z][A-Za-z0-9-]*$`; custom element names
+  (`my-widget`) are accepted. `TypeError` is raised for a bare `str`, `bytes`,
+  `bytearray`, a non-sequence, or a non-`str` entry. `ValueError` is raised for more
+  than 256 names, a lone-surrogate name, or a malformed name. The sequence is walked
+  without reading `__len__`, and a void element (`br`, `img`, `hr`, and the rest)
+  never opens a subtree.
+- An unclosed element named in `drop_elements` consumes the remainder of the input,
+  matching a browser's open element rather than staying literal like an ordinary
+  unterminated tag.
+
+`unescape: bool = True` runs the `html.unescape` pass (see `tors.html_unescape`) over
+the surviving text only. A decimal reference inside a dropped element or an attribute
+therefore never raises, and an over-limit surviving decimal reference raises exactly
+the `ValueError` `html_unescape` raises. With `unescape=False`, that pass and its
+`sys.get_int_max_str_digits()` read are skipped.
+
+`collapse_whitespace: bool = False` collapses every maximal run of `str.isspace()`
+characters to one ASCII `' '` with no implicit trim: `" a  b "` becomes `" a b "`.
+Call `.strip()` yourself if you want the edges trimmed; `tors.normalize` remains the
+trimming, NFC, blank-line pipeline.
+
+On text the three stages leave byte-identical (`"plain prose"`, `"x < y"`, `"a <b"`,
+a non-decoding `&`), the input object itself is returned, exactly like
+`html_unescape`. A lone surrogate is neutralized 1:1 to `U+FFFD` at the argument
+boundary and always returns a fresh valid-UTF-8 string.
+
+```python
+tors.strip_html_tags("<p>Tom &amp; <b>Jerry</b></p>")
+# "Tom & Jerry"
+tors.strip_html_tags("<div>a</div>   <div>b</div>", collapse_whitespace=True)
+# "a b"
+```
+
+**Async**: `await tors.aio.strip_html_tags(...)` runs this under `asyncio.to_thread`
+(see [Async use](async.md)).
 
 ## `tors.grapheme_count`
 

@@ -484,6 +484,36 @@ def nfkd(text: str) -> str: ...
 # changes are honored on the next call. HEX references are exempt (base 16 is
 # a power of two; the limit applies only to non-power-of-two bases).
 def html_unescape(text: str) -> str: ...
+
+# Deletes tags, comments, declarations, and the subtrees of drop_elements
+# (None means the five defaults: noscript, script, style, svg, template); an
+# empty sequence strips tags but keeps every element body; a non-empty
+# sequence replaces the default set. An unclosed element in drop_elements
+# consumes through end of input, unlike an ordinary unterminated tag, which
+# stays literal. Validation: TypeError for a bare str,
+# bytes, bytearray, a non-Sequence, or a non-str entry; ValueError for more
+# than 256 names, a lone-surrogate name, or a name outside
+# ^[A-Za-z][A-Za-z0-9-]*$.
+# Fixed stage order: strip -> unescape once -> collapse whitespace. NOT a
+# sanitizer: the scan runs before the decode, so "&lt;script&gt;" becomes the
+# literal text "<script>". Every deletion is "" (no separator), so
+# "<b>Hel</b>lo" is "Hello"; layout-aware extraction is
+# tors.documents.to_text.
+# unescape=True runs html.unescape's pass over surviving text only (decimal
+# refs inside dropped elements or attributes never raise), and raises the
+# same ValueError as html_unescape for an over-limit surviving decimal ref.
+# collapse_whitespace=True collapses every str.isspace() run to one ASCII
+# space with NO implicit trim (compose .strip() to trim).
+# Identity return: the argument object itself when the output is byte-identical
+# and the input is surrogate-free; a lone surrogate neutralizes 1:1 to U+FFFD
+# and always returns a fresh valid-UTF-8 str.
+def strip_html_tags(
+    text: str,
+    *,
+    drop_elements: Sequence[str] | None = None,
+    unescape: bool = True,
+    collapse_whitespace: bool = False,
+) -> str: ...
 def grapheme_count(text: str) -> int: ...
 def word_bounds(text: str) -> list[tuple[int, int]]: ...
 # Single-thread only: holds a mutable native cursor (the class is not

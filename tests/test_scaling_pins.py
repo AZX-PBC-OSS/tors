@@ -1591,6 +1591,73 @@ class TestKeyMatcherScaling:
         first_clean_ratio(measure, check, samples=3, label="the canonical-group ratio")
 
 
+class TestStripHtmlTagsScaling:
+    """The single-pass tag scanner's complexity pins: each adversarial
+    shape repeats one scanner trap 20,000 and 40,000 times, with fast
+    memchr-dominated cells repeated per timed call so both small and large
+    walls sit in the ~0.5-4ms band (free of microsecond timer jitter while
+    keeping both sizes cache-resident). A correct pass is strictly monotonic
+    (one hop per byte, at most one unterminated-tag EOF break), so the
+    doubling stays near 2x; a rescan per `<` (the quadratic trap) blows
+    through the 3.0x gate."""
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize(
+        ("unit", "expected", "repeats"),
+        [
+            # An unterminated ordinary tag at EOF: the whole input is literal
+            # and returned borrowed, in one pass.
+            ("<tag", None, 16),
+            # The same EOF policy behind a quoted attribute value.
+            ('<a title="', None, 8),
+            # A drop scanner that never finds its end consumes to EOF once.
+            ("<script>", "", 20),
+            # A comment with no terminator.
+            ("<!--", "", 4),
+            # A nestable container whose depth never returns to zero.
+            ("<template>", "", 4),
+            # The foreign CDATA path's container.
+            ("<svg>", "", 6),
+            # Terminated drop-scanner shapes exercising repeated entry/exit
+            # across script double-escaped states, raw-text, and foreign CDATA.
+            ("<script><!--<script></script>--></script>", "", 1),
+            ("<style>a<b</style>", "", 1),
+            ("<svg><![CDATA[</svg>]]></svg>", "", 1),
+        ],
+        ids=[
+            "unterminated-tag",
+            "quoted-value",
+            "script",
+            "comment",
+            "template",
+            "svg",
+            "script-terminated",
+            "raw-text-terminated",
+            "cdata-terminated",
+        ],
+    )
+    def test_adversarial_inputs_stay_linear(
+        self, unit: str, expected: str | None, repeats: int
+    ) -> None:
+        small = unit * 20_000
+        large = unit * 40_000
+        if expected is None:
+            assert tors.strip_html_tags(large) is large
+        else:
+            assert tors.strip_html_tags(large) == expected
+
+        def run(text: str) -> None:
+            for _ in range(repeats):
+                tors.strip_html_tags(text)
+
+        _assert_linear_pair(
+            lambda: run(small),
+            lambda: run(large),
+            factor=2,
+            label=f"strip_html_tags {unit!r} scaling",
+        )
+
+
 class TestDocumentsPdfAnalysisScaling:
     @pytest.mark.timing
     def test_dense_two_column_page_layout_stays_near_linear(self) -> None:

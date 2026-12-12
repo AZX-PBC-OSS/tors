@@ -36,7 +36,8 @@ seconds and minutes on large inputs), the input-scaling text/byte
 pipeline codecs and scrubbers
 (``normalize``/``finalize``, ``decode_utf8``/``finalize_utf8``/
 ``decode_utf16``, ``b64_encode_bytes``/``b64_decode``,
-``truncate_ellipsis``/``truncate_suffix_to_bounds``/``truncate_to_bounds``, ``strip_controls``,
+``truncate_ellipsis``/``truncate_suffix_to_bounds``/``truncate_to_bounds``,
+``strip_controls``, ``strip_html_tags``,
 ``scrub_log_text``, ``scrub_pii``/``scrub_pii_report``,
 ``scrub_secrets``/``scrub_secrets_report``, the bounds reporters
 ``word_bounds``/``sentence_bounds``, the O(n) document-scale counters
@@ -140,9 +141,9 @@ __all__: list[str] = []
 # (quadratic/linear native passes whose docs measure seconds-to-minutes on
 # large inputs), and the input-scaling text/byte pipeline codecs and
 # scrubbers (normalize/finalize, decode_utf8/finalize_utf8/decode_utf16,
-# b64_encode_bytes/b64_decode, all three truncate spellings, strip_controls,
-# scrub_log_text, scrub_pii/scrub_pii_report, scrub_secrets/
-# scrub_secrets_report, word_bounds/sentence_bounds, the O(n) document-scale
+# b64_encode_bytes/b64_decode, all three truncate spellings,
+# strip_controls/strip_html_tags, scrub_log_text, scrub_pii/scrub_pii_report,
+# scrub_secrets/scrub_secrets_report, word_bounds/sentence_bounds, the O(n) document-scale
 # counters and SimHash fingerprinters word_count/sentence_count/
 # grapheme_count/simhash64/simhash128, the search/replace family
 # find_patterns/count_matches/replace_many/replace_many_masked, the
@@ -151,8 +152,11 @@ __all__: list[str] = []
 # call whose cost scales with its input (scrub_log_text: the canonical
 # multi-rule scan chain + splice, repeated over bounded rounds to its fixed
 # point, under one py.detach), the 12 MiB-document shape this module exists
-# for. Microsecond-scale calls over short strings (the normalization
-# forms, html_unescape, quote/unquote, the utf8/utf16 validity booleans and
+# for. The excluded set is the calls that finish in microseconds on their
+# typical input: the normalization forms, html_unescape (an entity pass over
+# a short string; strip_html_tags is wrapped because its typical input is a
+# whole HTML document, whose tag/subtree scan dwarfs the hop), quote/unquote,
+# the utf8/utf16 validity booleans and
 # json_is_valid (whose 1 MiB ceiling scans sub-millisecond, the
 # utf8_is_valid class), detect_encoding's guess, the random generators — a block-buffered
 # syscall plus sampling/formatting at every realistic token/key size) stay
@@ -230,6 +234,7 @@ _WRAPPED = (
     "similarity_ratio",
     "strip_code_fences",
     "strip_controls",
+    "strip_html_tags",
     "strip_invisible",
     "tf_idf",
     "truncate_ellipsis",

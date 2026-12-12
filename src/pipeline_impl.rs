@@ -74,7 +74,7 @@ use rust_stemmers::Stemmer;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::forms_impl::nfd;
-use crate::normalize_impl::is_py_whitespace;
+use crate::normalize_impl::collapse_whitespace_runs_cow;
 use crate::tokenize_impl::strip_accents_from;
 
 /// Is `segment` a "real word" (not entirely whitespace): the same
@@ -108,28 +108,6 @@ fn apply_word_level(
         match lemma_dict.and_then(|dict| dict.get(stemmed.as_ref())) {
             Some(lemma) => out.push_str(lemma),
             None => out.push_str(&stemmed),
-        }
-    }
-    out
-}
-
-/// Collapse every run of `is_py_whitespace` codepoints in `text` to
-/// exactly one ASCII space. Leading/trailing whitespace becomes a single
-/// leading/trailing space too (this flag does not strip: a caller
-/// wanting that composes `.strip()` themselves, matching this crate's
-/// "flat primitive, caller composes" convention).
-fn collapse_whitespace_runs(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_run = false;
-    for c in text.chars() {
-        if is_py_whitespace(c) {
-            if !in_run {
-                out.push(' ');
-                in_run = true;
-            }
-        } else {
-            out.push(c);
-            in_run = false;
         }
     }
     out
@@ -174,10 +152,10 @@ fn transform_one<'a>(
         }
     }
     if collapse_whitespace {
-        let collapsed = collapse_whitespace_runs(&current);
-        if collapsed != current.as_ref() {
-            current = Cow::Owned(collapsed);
-        }
+        current = match collapse_whitespace_runs_cow(&current) {
+            Cow::Borrowed(_) => current,
+            Cow::Owned(collapsed) => Cow::Owned(collapsed),
+        };
     }
     current
 }

@@ -2246,6 +2246,66 @@ def test_html_unescape_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity
     )
 
 
+# The strip cells' corpora: `_html_document` wraps prose in inline markup so
+# the pass deletes tags, decodes entities, and marshals a large surviving
+# string; `_html_drop_document` pairs small surviving `<p>` prose with the
+# default `<script>`, `<style>`, `<svg>`, and `<template>` drop subtrees so
+# the drop scanners are exercised under `py.detach` as well.
+def _html_document(size_bytes: int) -> str:
+    unit = '<p class="note">The <b>quick</b> brown fox &amp; the <i>lazy</i> dog.</p>\n'
+    return unit * (size_bytes // len(unit))
+
+
+def _html_drop_document(size_bytes: int) -> str:
+    unit = (
+        "<p>Summary &amp; status.</p>"
+        '<script>var cfg = {a: 1, b: "x"}; <!-- <script></script> --> '
+        "function f(x) { return x < 10 ? x + 1 : 0; }</script>"
+        "<style>.card > .title { color: #333; margin: 0 12px; }</style>"
+        '<svg viewBox="0 0 10 10"><g><path d="M0 0 L10 10"/>'
+        "<![CDATA[</svg>]]></g></svg>"
+        "<template><div><span>placeholder content</span></div></template>\n"
+    )
+    return unit * (size_bytes // len(unit))
+
+
+# The strip cells' ratio budget: the rendered document's surviving text (about
+# half of the input) is marshalled back under the GIL by design, the same
+# detached-scan-plus-marshalling shape html_unescape pays, so both cells reuse
+# that budget. Corpus sizes are chosen so each op wall clears the 10ms ping
+# floor by ~5x (measured 5 samples each: `document` at 24 MiB ran 52.7-56.1ms
+# with worst gaps 11.9-12.7ms, ratio 0.21-0.24; `drop-heavy` at 48 MiB ran
+# 53.8-61.3ms with worst gaps 11.4-12.9ms, ratio 0.20-0.22). A lost detach
+# holds the whole scan (ratio ~0.8-1.0) and trips this budget in every sample.
+_HTML_STRIP_RATIO_BUDGET = 0.55
+
+
+@pytest.mark.parametrize(
+    ("builder", "size_bytes"),
+    [
+        (_html_document, 24 * _MIB),
+        (_html_drop_document, 48 * _MIB),
+    ],
+    ids=["document", "drop-heavy"],
+)
+def test_strip_html_tags_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
+    builder: Callable[[int], str],
+    size_bytes: int,
+) -> None:
+    """The tag/comment/subtree scan and entity pass run with the GIL released.
+    Output marshalling is the GIL-held residue, the same by-design class
+    html_unescape pays, so both cells carry the same 0.55 ratio budget and
+    100ms ceiling; a scan left under the GIL instead of inside ``py.detach``
+    shows its whole wall as the worst gap."""
+    corpus = builder(size_bytes)
+    asyncio.run(
+        _assert_loop_stays_responsive(
+            lambda: asyncio.to_thread(tors.strip_html_tags, corpus),
+            ratio_budget=_HTML_STRIP_RATIO_BUDGET,
+        )
+    )
+
+
 _B64_DECODE_BAND_GAP_TOP_S = {
     12 * _MIB: 0.0117,
     32 * _MIB: 0.0227,

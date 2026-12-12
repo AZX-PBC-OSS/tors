@@ -146,7 +146,7 @@ actually return.
 
 ## What's inside
 
-137 functions, nine helper classes, and thirteen pinned constants (five
+138 functions, nine helper classes, and thirteen pinned constants (five
 charset alphabets, the key-family tuple, and seven redaction rule presets),
 grouped by what they do; the `documents` extra adds nineteen document-extraction
 functions and its own helper types. Full signatures, argument contracts, and
@@ -154,7 +154,7 @@ edge cases are in the [API reference](docs/api.md).
 
 | family | functions |
 |---|---|
-| Unicode normalization & forms | `normalize`, `finalize`, `nfc`/`nfd`/`nfkc`/`nfkd`, `html_unescape`, `strip_controls` |
+| Unicode normalization & forms | `normalize`, `finalize`, `nfc`/`nfd`/`nfkc`/`nfkd`, `html_unescape`, `strip_html_tags`, `strip_controls` |
 | Evasion-resistant folding | `has_visible_ink`, `strip_invisible`, `fold_with_offsets`, `unfold_spans`, `FoldedText` |
 | Contact, credential & structured-PII scrub | `scrub_pii`(+`_report`), `KEY_FAMILIES`, `PII_RULES_DEFAULT`/`PII_RULES_STRUCTURED`/`PII_RULES_ALL` |
 | Secret-token scrub | `scrub_secrets`(+`_report`), `SECRET_RULES_DEFAULT`/`SECRET_RULES_ALL` |

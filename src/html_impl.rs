@@ -44,15 +44,32 @@
 //! `&acE;` loses its combining U+0333, and WHATWG numeric semantics where
 //! CPython's differ). Neither achieves parity, hence this port.
 //!
-//! Pure Rust, no pyo3 types: the pyo3 wrapper in `lib.rs` adds only the
+//! Pure Rust, no pyo3 types: the pyo3 wrapper in `src/py/html.rs` adds only the
 //! argument borrow, the per-call limit read, and return marshalling (see the
 //! crate GIL model there); the criterion bench drives this path directly.
+//!
+//! The module also carries the shared low-level tag scanner (`scan_tag`,
+//! reused by `documents_impl`) and, under `full`, `tors.strip_html_tags`: a
+//! single-pass plain-text extraction that deletes tags, comments,
+//! declarations, and the subtrees of selected elements, then optionally runs
+//! the entity pass above and collapses whitespace runs. It is not a
+//! sanitizer: the tag scan runs before the entity decode, so an
+//! entity-encoded tag (`&lt;script&gt;`) decodes to literal markup in the
+//! output. The tag scanner is hand-rolled because `html5ever` is optional
+//! under the `documents` feature rather than part of the lean base `full`
+//! feature. Callers that need full HTML5 tree construction and layout-aware
+//! extraction belong on `tors.documents`.
 
 use std::borrow::Cow;
 
 use memchr::memchr;
 
 use crate::html_table::{HTML5_ENTITIES, INVALID_CHARREFS, INVALID_CODEPOINTS};
+
+#[cfg(feature = "full")]
+use memchr::{memchr2, memmem};
+#[cfg(feature = "full")]
+use std::cmp::Ordering;
 
 /// The one error `unescape_checked` can raise: a decimal numeric reference
 /// whose digit run exceeds the integer string conversion limit in force for
@@ -333,6 +350,787 @@ pub fn unescape_checked(
     }
 }
 
+// --- the shared tag scanner -------------------------------------------
+
+/// One tag token's byte geometry: where its name sits and where the tag
+/// ends. Produced by [`scan_tag`] for both the strip scan and
+/// `documents_impl::strip_markup`.
+#[cfg_attr(
+    not(feature = "full"),
+    expect(
+        dead_code,
+        reason = "documents_impl reads only the tag end; the full strip scan reads the name and the self-closing marker"
+    )
+)]
+pub(crate) struct ScannedTag {
+    /// First name byte (just after `<` or `</`).
+    pub(crate) name_start: usize,
+    /// One past the last name byte.
+    pub(crate) name_end: usize,
+    /// One past the closing `>`.
+    pub(crate) end: usize,
+    /// Whether the tokenizer acknowledged a self-closing slash: a `/`
+    /// immediately before the closing `>`, never one inside a quoted or
+    /// unquoted attribute value.
+    pub(crate) self_closing: bool,
+}
+
+/// Scan the tag starting at `lt`'s `<`, honouring quoted attribute values: a
+/// `>` inside `"…"`/`'…'` does not close the tag. Quotes open a value only
+/// immediately after `=` (plus optional whitespace); in a tag or attribute
+/// name, or in an unquoted value, they are parse-error text and do not hide a
+/// later `>`. `None` = EOF before the tag closed (the HTML parser drops the
+/// unterminated tag, so no element follows from it).
+///
+/// Quoted values are skipped with `memchr`, so a long or adversarial
+/// attribute value costs one scan, not one state transition per byte. This is
+/// the state machine `documents_impl` used before the shared lift;
+/// `strip_markup` keeps its own EOF policy on top.
+pub(crate) fn scan_tag(bytes: &[u8], lt: usize) -> Option<ScannedTag> {
+    #[derive(Clone, Copy)]
+    enum State {
+        TagName,
+        BeforeAttributeName,
+        AttributeName,
+        AfterAttributeName,
+        BeforeAttributeValue,
+        UnquotedAttributeValue,
+        AfterQuotedAttributeValue,
+        SelfClosing,
+    }
+
+    // An end tag's opening slash is markup, not a self-closing marker;
+    // start its name scan after that byte so `=` stays in the name.
+    let start = lt + 1 + usize::from(bytes.get(lt + 1) == Some(&b'/'));
+    let mut state = State::TagName;
+    let mut name_end = start;
+    let mut at = start;
+    loop {
+        let byte = *bytes.get(at)?;
+        if byte == b'>' {
+            if matches!(state, State::TagName) {
+                name_end = at;
+            }
+            return Some(ScannedTag {
+                name_start: start,
+                name_end,
+                end: at + 1,
+                self_closing: matches!(state, State::SelfClosing),
+            });
+        }
+        state = match state {
+            State::TagName => match byte {
+                _ if byte.is_ascii_whitespace() => {
+                    name_end = at;
+                    State::BeforeAttributeName
+                }
+                b'/' => {
+                    name_end = at;
+                    State::SelfClosing
+                }
+                _ => State::TagName,
+            },
+            State::BeforeAttributeName => match byte {
+                _ if byte.is_ascii_whitespace() => State::BeforeAttributeName,
+                b'/' => State::SelfClosing,
+                _ => State::AttributeName,
+            },
+            State::AttributeName => match byte {
+                _ if byte.is_ascii_whitespace() => State::AfterAttributeName,
+                b'/' => State::SelfClosing,
+                b'=' => State::BeforeAttributeValue,
+                _ => State::AttributeName,
+            },
+            State::AfterAttributeName => match byte {
+                _ if byte.is_ascii_whitespace() => State::AfterAttributeName,
+                b'/' => State::SelfClosing,
+                b'=' => State::BeforeAttributeValue,
+                _ => State::AttributeName,
+            },
+            State::BeforeAttributeValue => match byte {
+                _ if byte.is_ascii_whitespace() => State::BeforeAttributeValue,
+                b'"' | b'\'' => {
+                    at += 1 + memchr(byte, bytes.get(at + 1..)?)?;
+                    State::AfterQuotedAttributeValue
+                }
+                _ => State::UnquotedAttributeValue,
+            },
+            State::UnquotedAttributeValue => {
+                if byte.is_ascii_whitespace() {
+                    State::BeforeAttributeName
+                } else {
+                    State::UnquotedAttributeValue
+                }
+            }
+            State::AfterQuotedAttributeValue => match byte {
+                _ if byte.is_ascii_whitespace() => State::BeforeAttributeName,
+                b'/' => State::SelfClosing,
+                _ => State::AttributeName,
+            },
+            State::SelfClosing => match byte {
+                _ if byte.is_ascii_whitespace() => State::BeforeAttributeName,
+                b'/' => State::SelfClosing,
+                _ => State::AttributeName,
+            },
+        };
+        at += 1;
+    }
+}
+
+// --- strip_html_tags ---------------------------------------------------
+
+/// The default `drop_elements` set: the elements whose content is script,
+/// styling, or non-prose, so a plain-text extraction deletes the subtree.
+/// Sorted for binary search.
+#[cfg(feature = "full")]
+pub const DEFAULT_DROP_ELEMENTS: [&str; 5] = ["noscript", "script", "style", "svg", "template"];
+
+/// The cap on [`StripHtmlOptions::drop_elements`] entries, the same bound
+/// `tors.documents` puts on `exclude_tags=`.
+#[cfg(feature = "full")]
+pub const MAX_DROP_ELEMENTS: usize = 256;
+
+/// The knobs of [`strip_html_tags_with_options`]. The default is
+/// [`strip_html_tags`]'s shape: drop [`DEFAULT_DROP_ELEMENTS`], unescape once,
+/// keep whitespace as written. Construct it with [`Default`] and override the
+/// fields (the struct is non-exhaustive, so external code cannot build it with
+/// a literal).
+#[cfg(feature = "full")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StripHtmlOptions<'a> {
+    /// `None` drops [`DEFAULT_DROP_ELEMENTS`] without allocating or walking a
+    /// Python sequence; `Some(&[])` strips tags but keeps every element body;
+    /// a non-empty slice replaces (never extends) the default set.
+    pub drop_elements: Option<&'a [&'a str]>,
+    /// Run [`unescape`] once over the surviving text.
+    pub unescape: bool,
+    /// Collapse every run of CPython whitespace to one ASCII space, with no
+    /// implicit trim.
+    pub collapse_whitespace: bool,
+}
+
+#[cfg(feature = "full")]
+impl Default for StripHtmlOptions<'_> {
+    fn default() -> Self {
+        Self {
+            drop_elements: None,
+            unescape: true,
+            collapse_whitespace: false,
+        }
+    }
+}
+
+/// A `drop_elements` slice the strip core refuses: more than
+/// [`MAX_DROP_ELEMENTS`] names, or a name outside the bare HTML tag shape
+/// (`^[A-Za-z][A-Za-z0-9-]*$`).
+#[cfg(feature = "full")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StripHtmlConfigError {
+    /// The slice holds more names than [`MAX_DROP_ELEMENTS`].
+    TooManyDropElements { limit: usize },
+    /// The name at `index` is not a bare ASCII HTML tag name.
+    InvalidDropElement { index: usize },
+}
+
+#[cfg(feature = "full")]
+impl std::fmt::Display for StripHtmlConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooManyDropElements { limit } => {
+                write!(f, "drop_elements holds more than {limit} names")
+            }
+            Self::InvalidDropElement { index } => write!(
+                f,
+                "drop_elements[{index}] is not a bare ASCII HTML tag name"
+            ),
+        }
+    }
+}
+
+#[cfg(feature = "full")]
+impl std::error::Error for StripHtmlConfigError {}
+
+/// Whether `name` is one bare HTML tag name: ASCII letters, digits, or `-`,
+/// starting with a letter. Custom elements (`my-widget`) are included on
+/// purpose; the vocabulary is the document's, not a fixed list.
+#[cfg(feature = "full")]
+pub(crate) fn is_valid_drop_element_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    matches!(bytes.next(), Some(first) if first.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// The validated `drop_elements` shape the scanner consults.
+#[cfg(feature = "full")]
+#[derive(Debug)]
+pub(crate) enum DropElementSet {
+    /// [`DEFAULT_DROP_ELEMENTS`], no allocation.
+    Default,
+    /// No element body is dropped; tags and comments are still stripped.
+    Empty,
+    /// Sorted, deduped, ASCII-lowercased names.
+    Custom(Vec<String>),
+}
+
+#[cfg(feature = "full")]
+impl DropElementSet {
+    /// Validate a public `drop_elements` slice and normalise it.
+    pub(crate) fn from_options(
+        drop_elements: Option<&[&str]>,
+    ) -> Result<Self, StripHtmlConfigError> {
+        let Some(names) = drop_elements else {
+            return Ok(Self::Default);
+        };
+        if names.len() > MAX_DROP_ELEMENTS {
+            return Err(StripHtmlConfigError::TooManyDropElements {
+                limit: MAX_DROP_ELEMENTS,
+            });
+        }
+        for (index, name) in names.iter().enumerate() {
+            if !is_valid_drop_element_name(name) {
+                return Err(StripHtmlConfigError::InvalidDropElement { index });
+            }
+        }
+        Ok(Self::custom(
+            names.iter().map(|name| (*name).to_owned()).collect(),
+        ))
+    }
+
+    /// Normalise already-validated names (the pyo3 boundary validates them
+    /// with its own Python-facing error messages) into the binary-search set.
+    pub(crate) fn custom(names: Vec<String>) -> Self {
+        if names.is_empty() {
+            return Self::Empty;
+        }
+        let mut names: Vec<String> = names
+            .into_iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        Self::Custom(names)
+    }
+
+    /// Whether the source tag name (verbatim bytes) is in the drop set, ASCII
+    /// case-insensitively: at most `log2(256) = 8` comparisons, and no
+    /// per-tag allocation.
+    fn matches(&self, name: &[u8]) -> bool {
+        match self {
+            Self::Default => DEFAULT_DROP_ELEMENTS
+                .binary_search_by(|probe| ascii_case_cmp(probe.as_bytes(), name))
+                .is_ok(),
+            Self::Empty => false,
+            Self::Custom(names) => names
+                .binary_search_by(|probe| ascii_case_cmp(probe.as_bytes(), name))
+                .is_ok(),
+        }
+    }
+}
+
+/// Byte-order ASCII case-insensitive comparison, for the sorted ground-truth
+/// sets; the scanner only ever compares ASCII tag names.
+#[cfg(feature = "full")]
+fn ascii_case_cmp(a: &[u8], b: &[u8]) -> Ordering {
+    a.iter()
+        .map(u8::to_ascii_lowercase)
+        .cmp(b.iter().map(u8::to_ascii_lowercase))
+}
+
+/// The 14 HTML void elements, sorted; a void element never opens a subtree, so
+/// it is stripped as a tag even when named in `drop_elements`.
+#[cfg(feature = "full")]
+const VOID_ELEMENTS: [&[u8]; 14] = [
+    b"area", b"base", b"br", b"col", b"embed", b"hr", b"img", b"input", b"link", b"meta", b"param",
+    b"source", b"track", b"wbr",
+];
+
+/// `strip_html_tags(text)`: delete tags, comments, declarations, and the
+/// subtrees of [`DEFAULT_DROP_ELEMENTS`], then unescape entities once.
+///
+/// Returns a borrow when the transform changes nothing (plain text, literal
+/// `<` prose, an unmatched `<tag` tail at EOF, ampersands that do not decode).
+/// An unclosed element in [`DEFAULT_DROP_ELEMENTS`] consumes the remainder of
+/// the input.
+#[cfg(feature = "full")]
+#[must_use]
+pub fn strip_html_tags(text: &str) -> Cow<'_, str> {
+    strip_html_tags_with_options(text, StripHtmlOptions::default())
+        .expect("the default option set is valid by construction")
+}
+
+/// `strip_html_tags(text, ...)` with explicit options. The error is a
+/// malformed `drop_elements` slice, reported before any scanning starts.
+/// An unclosed element in `drop_elements` consumes the remainder of the input.
+#[cfg(feature = "full")]
+pub fn strip_html_tags_with_options<'a>(
+    text: &'a str,
+    options: StripHtmlOptions<'_>,
+) -> Result<Cow<'a, str>, StripHtmlConfigError> {
+    let drop = DropElementSet::from_options(options.drop_elements)?;
+    Ok(strip_html_tags_core(
+        text,
+        &drop,
+        options.unescape,
+        options.collapse_whitespace,
+        None,
+    )
+    .expect("no decimal limit set: the only error class is unreachable"))
+}
+
+/// The pyo3 layer's spelling: validated drop set plus the running
+/// interpreter's `sys.get_int_max_str_digits()`. Only the entity pass can
+/// fail, and only through the same [`IntMaxStrDigits`] contract
+/// [`unescape_checked`] carries.
+#[cfg(feature = "python")]
+pub(crate) fn strip_html_tags_prepared<'a>(
+    text: &'a str,
+    drop: &DropElementSet,
+    unescape: bool,
+    collapse_whitespace: bool,
+    max_decimal_digits: Option<usize>,
+) -> Result<Cow<'a, str>, IntMaxStrDigits> {
+    strip_html_tags_core(
+        text,
+        drop,
+        unescape,
+        collapse_whitespace,
+        max_decimal_digits,
+    )
+}
+
+/// The fixed three-stage pipeline: strip, optionally unescape, optionally
+/// collapse. Stage 2 preserves stage 1's borrowed/owned state when it borrows;
+/// stage 3 does the same. A final byte-identical comparison restores the
+/// borrow, so `strip_html_tags(s) is s` exactly when the value is unchanged.
+#[cfg(feature = "full")]
+fn strip_html_tags_core<'a>(
+    text: &'a str,
+    drop: &DropElementSet,
+    unescape: bool,
+    collapse_whitespace: bool,
+    max_decimal_digits: Option<usize>,
+) -> Result<Cow<'a, str>, IntMaxStrDigits> {
+    let mut current = strip_tags_only(text, drop);
+    if unescape {
+        current = match unescape_checked(&current, max_decimal_digits)? {
+            Cow::Borrowed(_) => current,
+            Cow::Owned(out) => Cow::Owned(out),
+        };
+    }
+    if collapse_whitespace {
+        current = match crate::normalize_impl::collapse_whitespace_runs_cow(&current) {
+            Cow::Borrowed(_) => current,
+            Cow::Owned(out) => Cow::Owned(out),
+        };
+    }
+    if let Cow::Owned(ref out) = current
+        && out.len() == text.len()
+        && out == text
+    {
+        return Ok(Cow::Borrowed(text));
+    }
+    Ok(current)
+}
+
+/// What one `<` turned out to be.
+#[cfg(feature = "full")]
+enum MarkupAt {
+    /// A deleted span: `[lt..end)`.
+    Tag { end: usize },
+    /// A literal `<`; resume at `lt + 1`.
+    Literal,
+    /// An unterminated tag consuming the rest of the input: emit it literally
+    /// and finish. Rescanning the tail would be both wrong and quadratic.
+    Unterminated,
+}
+
+/// Stage 1: one strictly monotonic pass over `text`, deleting markup and drop
+/// subtrees. No `Vec`, no backtracking, no buffer until the first actual
+/// deletion; the scanner's own state is `O(1)`.
+#[cfg(feature = "full")]
+fn strip_tags_only<'a>(text: &'a str, drop: &DropElementSet) -> Cow<'a, str> {
+    let bytes = text.as_bytes();
+    if memchr(b'<', bytes).is_none() {
+        return Cow::Borrowed(text);
+    }
+    let mut out: Option<String> = None;
+    let mut last_emit = 0usize;
+    let mut pos = 0usize;
+    while let Some(offset) = memchr(b'<', &bytes[pos..]) {
+        let lt = pos + offset;
+        match scan_markup_at(bytes, lt, drop) {
+            MarkupAt::Tag { end } => {
+                let out = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                out.push_str(&text[last_emit..lt]);
+                last_emit = end;
+                pos = end;
+            }
+            MarkupAt::Literal => pos = lt + 1,
+            MarkupAt::Unterminated => {
+                let Some(mut out) = out else {
+                    return Cow::Borrowed(text);
+                };
+                out.push_str(&text[last_emit..]);
+                return Cow::Owned(out);
+            }
+        }
+    }
+    match out {
+        None => Cow::Borrowed(text),
+        Some(mut out) => {
+            out.push_str(&text[last_emit..]);
+            Cow::Owned(out)
+        }
+    }
+}
+
+/// Dispatch on the byte after `<`.
+#[cfg(feature = "full")]
+fn scan_markup_at(bytes: &[u8], lt: usize, drop: &DropElementSet) -> MarkupAt {
+    match bytes.get(lt + 1) {
+        // A trailing `<` at EOF is text.
+        None => MarkupAt::Literal,
+        Some(b'!') => {
+            if starts_with(bytes, lt + 2, b"--") {
+                MarkupAt::Tag {
+                    end: skip_comment(bytes, lt),
+                }
+            } else {
+                MarkupAt::Tag {
+                    end: skip_bogus(bytes, lt),
+                }
+            }
+        }
+        Some(b'?') => MarkupAt::Tag {
+            end: skip_bogus(bytes, lt),
+        },
+        Some(b'/') => match bytes.get(lt + 2) {
+            // A trailing `</` at EOF is text.
+            None => MarkupAt::Literal,
+            Some(b'>') => MarkupAt::Tag { end: lt + 3 },
+            Some(byte) if byte.is_ascii_alphabetic() => scan_markup_at_end_tag(bytes, lt),
+            Some(_) => MarkupAt::Literal,
+        },
+        Some(byte) if byte.is_ascii_alphabetic() => scan_markup_at_start_tag(bytes, lt, drop),
+        Some(_) => MarkupAt::Literal,
+    }
+}
+
+#[cfg(feature = "full")]
+fn scan_markup_at_end_tag(bytes: &[u8], lt: usize) -> MarkupAt {
+    match scan_tag(bytes, lt) {
+        Some(tag) => MarkupAt::Tag { end: tag.end },
+        None => MarkupAt::Unterminated,
+    }
+}
+
+#[cfg(feature = "full")]
+fn scan_markup_at_start_tag(bytes: &[u8], lt: usize, drop: &DropElementSet) -> MarkupAt {
+    let Some(tag) = scan_tag(bytes, lt) else {
+        return MarkupAt::Unterminated;
+    };
+    let name = &bytes[tag.name_start..tag.name_end];
+    let end = if drop.matches(name) && !is_void_element(name) {
+        skip_dropped_element(bytes, tag.end, name, tag.self_closing)
+    } else {
+        tag.end
+    };
+    MarkupAt::Tag { end }
+}
+
+/// The end of a dropped element's subtree: the position just past its closing
+/// tag, or the end of the input when it never closes (fail closed: an
+/// unterminated drop element swallows the rest, exactly like a browser's open
+/// element).
+#[cfg(feature = "full")]
+fn skip_dropped_element(bytes: &[u8], from: usize, name: &[u8], self_closing: bool) -> usize {
+    let foreign = name.eq_ignore_ascii_case(b"svg") || name.eq_ignore_ascii_case(b"math");
+    if foreign && self_closing {
+        return from;
+    }
+    if name.eq_ignore_ascii_case(b"script") {
+        return skip_script_data(bytes, from);
+    }
+    if name.eq_ignore_ascii_case(b"plaintext") {
+        return bytes.len();
+    }
+    if is_raw_text_element(name) {
+        return skip_raw_text(bytes, from, name);
+    }
+    skip_drop_container(bytes, from, name, foreign)
+}
+
+/// `style|noscript|xmp|iframe|noembed|noframes|title|textarea`: non-nesting,
+/// ignores `/>`, ends at `</name` followed by a tag-name boundary.
+#[cfg(feature = "full")]
+fn skip_raw_text(bytes: &[u8], from: usize, name: &[u8]) -> usize {
+    let mut pos = from;
+    while let Some(offset) = memchr(b'<', &bytes[pos..]) {
+        let lt = pos + offset;
+        if is_end_tag_for(bytes, lt, name) {
+            return match scan_tag(bytes, lt) {
+                Some(tag) => tag.end,
+                None => bytes.len(),
+            };
+        }
+        pos = lt + 1;
+    }
+    bytes.len()
+}
+
+/// `script`'s WHATWG script-data states (§13.2.5.17-29), simplified to the
+/// three that decide where `</script>` closes: data, escaped (`<!--`), and
+/// double escaped (a `<script` opener seen while escaped). Non-nesting: a
+/// `<script` opener in plain data is text, and `/>` is ignored.
+#[cfg(feature = "full")]
+fn skip_script_data(bytes: &[u8], from: usize) -> usize {
+    #[derive(Clone, Copy, PartialEq)]
+    enum State {
+        Data,
+        Escaped,
+        DoubleEscaped,
+    }
+
+    let mut state = State::Data;
+    let mut pos = from;
+    while let Some(offset) = memchr2(b'<', b'-', &bytes[pos..]) {
+        let at = pos + offset;
+        match bytes[at] {
+            b'<' => match state {
+                State::Data => {
+                    if is_end_tag_for(bytes, at, b"script") {
+                        return script_end(bytes, at);
+                    }
+                    if starts_with(bytes, at, b"<!--") {
+                        // The escape starts in WHATWG's escaped-dash-dash
+                        // state, so a `>` right after the entry dashes returns
+                        // to plain data: `<!-->` and `<!--->` are immediate
+                        // exits. Longer dash runs are caught by the `-->`
+                        // hop in the Escaped arm.
+                        match (bytes.get(at + 4), bytes.get(at + 5)) {
+                            (Some(b'>'), _) => pos = at + 5,
+                            (Some(b'-'), Some(b'>')) => pos = at + 6,
+                            _ => {
+                                state = State::Escaped;
+                                pos = at + 4;
+                            }
+                        }
+                    } else {
+                        pos = at + 1;
+                    }
+                }
+                State::Escaped => {
+                    if is_end_tag_for(bytes, at, b"script") {
+                        return script_end(bytes, at);
+                    }
+                    if is_start_tag_for(bytes, at, b"script") {
+                        state = State::DoubleEscaped;
+                        pos = at + 1 + b"script".len();
+                    } else {
+                        pos = at + 1;
+                    }
+                }
+                State::DoubleEscaped => {
+                    if is_end_tag_for(bytes, at, b"script") {
+                        state = State::Escaped;
+                        pos = at + 2 + b"script".len();
+                    } else {
+                        pos = at + 1;
+                    }
+                }
+            },
+            _ => {
+                if state != State::Data && starts_with(bytes, at, b"-->") {
+                    state = State::Data;
+                    pos = at + 3;
+                } else {
+                    pos = at + 1;
+                }
+            }
+        }
+    }
+    bytes.len()
+}
+
+#[cfg(feature = "full")]
+fn script_end(bytes: &[u8], lt: usize) -> usize {
+    scan_tag(bytes, lt).map_or(bytes.len(), |tag| tag.end)
+}
+
+/// A nestable container (`svg`, `template`, another non-void custom element):
+/// count matching start tags, nested comments, foreign CDATA, and opaque inner
+/// raw-text/script bodies until the depth returns to zero. `O(1)` space.
+#[cfg(feature = "full")]
+fn skip_drop_container(bytes: &[u8], from: usize, name: &[u8], foreign: bool) -> usize {
+    let mut depth = 1usize;
+    let mut pos = from;
+    while let Some(offset) = memchr(b'<', &bytes[pos..]) {
+        let at = pos + offset;
+        match bytes.get(at + 1) {
+            Some(b'!') => {
+                if starts_with(bytes, at + 2, b"--") {
+                    pos = skip_comment(bytes, at);
+                } else if foreign && starts_with(bytes, at + 1, b"![CDATA[") {
+                    pos = skip_cdata(bytes, at);
+                } else {
+                    pos = skip_bogus(bytes, at);
+                }
+            }
+            Some(b'?') => pos = skip_bogus(bytes, at),
+            Some(byte) if byte.is_ascii_alphabetic() || *byte == b'/' => {
+                let Some(tag) = scan_tag(bytes, at) else {
+                    return bytes.len();
+                };
+                let inner = &bytes[tag.name_start..tag.name_end];
+                if inner.eq_ignore_ascii_case(name) {
+                    if bytes[at + 1] == b'/' {
+                        depth -= 1;
+                        if depth == 0 {
+                            return tag.end;
+                        }
+                    } else if !(foreign && tag.self_closing) {
+                        depth = depth.saturating_add(1);
+                    }
+                } else if !foreign && bytes[at + 1] != b'/' {
+                    // An inner script or raw-text body may contain a literal
+                    // `</outer>`; skip it opaquely so it cannot close us.
+                    if inner.eq_ignore_ascii_case(b"script") {
+                        pos = skip_script_data(bytes, tag.end);
+                        continue;
+                    }
+                    if inner.eq_ignore_ascii_case(b"plaintext") {
+                        return bytes.len();
+                    }
+                    if is_raw_text_element(inner) {
+                        pos = skip_raw_text(bytes, tag.end, inner);
+                        continue;
+                    }
+                }
+                pos = tag.end;
+            }
+            _ => pos = at + 1,
+        }
+    }
+    bytes.len()
+}
+
+/// A WHATWG comment ending at `-->` or `--!>`, with the two abrupt closes
+/// `<!-->` and `<!--->` recognised only immediately after `<!--` (which is
+/// why `<!--!>` and `<!---!>` stay open, as the tokenizer has them). EOF
+/// consumes to the end.
+#[cfg(feature = "full")]
+fn skip_comment(bytes: &[u8], lt: usize) -> usize {
+    let start = lt + 4;
+    match bytes.get(start) {
+        Some(b'>') => return start + 1,
+        Some(b'-') if bytes.get(start + 1) == Some(&b'>') => return start + 2,
+        _ => {}
+    }
+    let mut pos = start;
+    while let Some(offset) = memchr(b'-', &bytes[pos..]) {
+        let at = pos + offset;
+        if starts_with(bytes, at, b"-->") {
+            return at + 3;
+        }
+        if starts_with(bytes, at, b"--!>") {
+            return at + 4;
+        }
+        pos = at + 1;
+    }
+    bytes.len()
+}
+
+/// A bogus comment or declaration (`<!...`, `<?...`) ends at the first `>`,
+/// or at EOF.
+#[cfg(feature = "full")]
+fn skip_bogus(bytes: &[u8], lt: usize) -> usize {
+    match memchr(b'>', &bytes[lt + 2..]) {
+        Some(offset) => lt + 2 + offset + 1,
+        None => bytes.len(),
+    }
+}
+
+/// A foreign element's `<![CDATA[ ... ]]>` section, opaque to tag scanning.
+#[cfg(feature = "full")]
+fn skip_cdata(bytes: &[u8], lt: usize) -> usize {
+    let start = lt + b"<![CDATA[".len();
+    match memmem::find(bytes.get(start..).unwrap_or_default(), b"]]>") {
+        Some(offset) => start + offset + 3,
+        None => bytes.len(),
+    }
+}
+
+/// `<` followed by `/name` and a tag-name boundary (whitespace, `/`, `>`, or
+/// EOF), ASCII case-insensitively.
+#[cfg(feature = "full")]
+fn is_end_tag_for(bytes: &[u8], lt: usize, name: &[u8]) -> bool {
+    if bytes.get(lt) != Some(&b'<') || bytes.get(lt + 1) != Some(&b'/') {
+        return false;
+    }
+    let name_at = lt + 2;
+    let Some(candidate) = bytes.get(name_at..name_at.saturating_add(name.len())) else {
+        return false;
+    };
+    candidate.eq_ignore_ascii_case(name) && is_tag_name_end(bytes, name_at + name.len())
+}
+
+/// `<` followed by `name` and a tag-name boundary (the start-tag twin of
+/// [`is_end_tag_for`]).
+#[cfg(feature = "full")]
+fn is_start_tag_for(bytes: &[u8], lt: usize, name: &[u8]) -> bool {
+    if bytes.get(lt) != Some(&b'<') {
+        return false;
+    }
+    let name_at = lt + 1;
+    let Some(candidate) = bytes.get(name_at..name_at.saturating_add(name.len())) else {
+        return false;
+    };
+    candidate.eq_ignore_ascii_case(name) && is_tag_name_end(bytes, name_at + name.len())
+}
+
+/// Whether the byte at `at` (or EOF) ends a tag name: whitespace, `/`, `>`, or
+/// end of input.
+#[cfg(feature = "full")]
+fn is_tag_name_end(bytes: &[u8], at: usize) -> bool {
+    match bytes.get(at) {
+        None => true,
+        Some(byte) => byte.is_ascii_whitespace() || matches!(byte, b'/' | b'>'),
+    }
+}
+
+#[cfg(feature = "full")]
+fn is_void_element(name: &[u8]) -> bool {
+    VOID_ELEMENTS
+        .binary_search_by(|probe| ascii_case_cmp(probe, name))
+        .is_ok()
+}
+
+#[cfg(feature = "full")]
+fn is_raw_text_element(name: &[u8]) -> bool {
+    const RAW_TEXT: [&[u8]; 8] = [
+        b"style",
+        b"noscript",
+        b"xmp",
+        b"iframe",
+        b"noembed",
+        b"noframes",
+        b"title",
+        b"textarea",
+    ];
+    RAW_TEXT
+        .iter()
+        .any(|probe| name.eq_ignore_ascii_case(probe))
+}
+
+#[cfg(feature = "full")]
+fn starts_with(bytes: &[u8], at: usize, prefix: &[u8]) -> bool {
+    bytes
+        .get(at..at.saturating_add(prefix.len()))
+        .is_some_and(|candidate| candidate == prefix)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -577,5 +1375,314 @@ mod tests {
         let huge = format!("&#{};", "9".repeat(5000));
         assert_eq!(unescape_checked(&huge, None).unwrap().as_ref(), "\u{fffd}");
         assert_eq!(unescape(&huge).as_ref(), "\u{fffd}");
+    }
+
+    // --- strip_html_tags -----------------------------------------------
+
+    #[cfg(feature = "full")]
+    fn strip(text: &str) -> String {
+        strip_html_tags(text).into_owned()
+    }
+
+    #[cfg(feature = "full")]
+    fn strip_with(text: &str, drop: Option<&[&str]>, unescape: bool, collapse: bool) -> String {
+        strip_html_tags_with_options(
+            text,
+            StripHtmlOptions {
+                drop_elements: drop,
+                unescape,
+                collapse_whitespace: collapse,
+            },
+        )
+        .expect("valid options")
+        .into_owned()
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn plain_text_and_literal_angles_borrow() {
+        assert!(matches!(strip_html_tags("plain text"), Cow::Borrowed(_)));
+        assert!(matches!(
+            strip_html_tags("x < y and 2 > 1"),
+            Cow::Borrowed(_)
+        ));
+        // An unterminated tag at EOF is literal, and the whole input borrows.
+        assert!(matches!(strip_html_tags("a <b"), Cow::Borrowed("a <b")));
+        assert!(matches!(
+            strip_html_tags("a <b title=\"x"),
+            Cow::Borrowed(_)
+        ));
+        // An ampersand that composes no reference leaves the text unchanged.
+        assert!(matches!(strip_html_tags("AT&T"), Cow::Borrowed("AT&T")));
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn tags_are_deleted_without_inserting_separators() {
+        assert_eq!(strip("<b>Hel</b>lo"), "Hello");
+        assert_eq!(strip("<div>a</div><div>b</div>"), "ab");
+        assert_eq!(strip("a<br>b"), "ab");
+        // A `>` inside a quoted attribute value does not close the tag.
+        assert_eq!(strip("<a title=\">\">x</a>"), "x");
+        // A quote in a tag name is text, not an opener.
+        assert_eq!(strip("<div\"x>y"), "y");
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn comment_forms_and_their_abrupt_close_guards() {
+        assert_eq!(strip("a<!-- c -->b"), "ab");
+        assert_eq!(strip("<!-->a"), "a");
+        assert_eq!(strip("<!--->a"), "a");
+        assert_eq!(strip("<!---->a"), "a");
+        assert_eq!(strip("a<!-- x --!>b"), "ab");
+        // `<!--!>` and `<!---!>` do not abruptly close: the tokenizer reads
+        // them as comment text, so they consume to EOF.
+        assert_eq!(strip("<!--!>a"), "");
+        assert_eq!(strip("<!---!>a"), "");
+        assert_eq!(strip("a<!-- x -- >b"), "a");
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn declarations_and_bogus_markup() {
+        assert_eq!(strip("<!DOCTYPE html>a"), "a");
+        assert_eq!(strip("<?xml version=\"1.0\"?>a"), "a");
+        assert_eq!(strip("<!foo"), "");
+        assert_eq!(strip("</>a"), "a");
+        // `</` not followed by a tag name is literal text.
+        assert_eq!(strip("</ x>a"), "</ x>a");
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn script_data_states_find_the_real_end_tag() {
+        assert_eq!(strip("<script>var x = 1;</script>after"), "after");
+        assert_eq!(strip("<script>x</SCRIPT>y"), "y");
+        // `</script>` inside a JS string still closes, as in a browser.
+        assert_eq!(strip("<script>var s='</script>';</script>after"), "';after");
+        // The double-escaped state: the inner `</script>` only returns to
+        // escaped, so the later `</script>` is the one that closes.
+        assert_eq!(
+            strip("<script><!--<script></script>--></script>after"),
+            "after"
+        );
+        // Escaped data still closes on a real end tag.
+        assert_eq!(strip("<script><!-- x </script>after"), "after");
+        // `<!-->` and `<!--->` return to plain data immediately, where a
+        // following `<script>` is ordinary text. This is the escaped-dash-dash
+        // exit; the earlier bug treated them as still escaped and swallowed
+        // the rest of the document.
+        assert_eq!(strip("<script><!--><script></script>after"), "after");
+        assert_eq!(strip("<script><!---><script></script>after"), "after");
+        // `<!--!>` is not an exit: it stays escaped, so the inner `<script>`
+        // double-escapes and the document runs to EOF.
+        assert_eq!(strip("<script><!--!><script></script>after"), "");
+        // `/>` is ignored for script, a non-void element.
+        assert_eq!(strip("<script/>still text</script>after"), "after");
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn raw_text_bodies_are_non_nesting() {
+        assert_eq!(
+            strip("<style>a{content:'</style>'}b</style>after"),
+            "'}bafter"
+        );
+        assert_eq!(strip("<title>a<b>c</title>d"), "acd");
+        assert_eq!(strip("<textarea>x</textarea>y"), "xy");
+        assert_eq!(
+            strip_with("<plaintext><b>x</b>", Some(&["plaintext"]), true, false),
+            ""
+        );
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn drop_containers_nest_and_skip_opaque_inner_bodies() {
+        assert_eq!(strip("<template><b>x</b></template>after"), "after");
+        assert_eq!(
+            strip("<template><template>x</template>y</template>after"),
+            "after"
+        );
+        assert_eq!(
+            strip("<template><script>var t='</template>';</script></template>after"),
+            "after"
+        );
+        assert_eq!(
+            strip("<template><!-- </template> --></template>after"),
+            "after"
+        );
+        assert_eq!(
+            strip_with(
+                "a<my-widget><b>x</b></my-widget>b",
+                Some(&["my-widget"]),
+                true,
+                false
+            ),
+            "ab"
+        );
+        // An unterminated container fails closed to EOF.
+        assert_eq!(strip("<template>x"), "");
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn foreign_elements_honour_self_closing_and_cdata() {
+        assert_eq!(strip("<svg><circle/></svg>after"), "after");
+        assert_eq!(strip("<svg/>after"), "after");
+        assert_eq!(strip("<svg><![CDATA[</svg>]]></svg>after"), "after");
+        assert_eq!(strip("<svg><path d=\">\"/></svg>after"), "after");
+        assert_eq!(
+            strip_with("<math><mi>x</mi></math>after", Some(&["math"]), true, false),
+            "after"
+        );
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn drop_element_selection_modes() {
+        assert_eq!(strip("<script>x</script>y"), "y");
+        // An empty set strips tags but keeps every body.
+        assert_eq!(
+            strip_with("<script>x</script>y", Some(&[]), true, false),
+            "xy"
+        );
+        // A custom set replaces, never extends, the defaults.
+        assert_eq!(
+            strip_with(
+                "<div>x</div><script>y</script>",
+                Some(&["div"]),
+                true,
+                false
+            ),
+            "y"
+        );
+        // Tag names are case-insensitive.
+        assert_eq!(strip("<SCRIPT>x</SCRIPT>y"), "y");
+        // A void element never swallows following text, even when named.
+        assert_eq!(strip_with("a<br>b", Some(&["br"]), true, false), "ab");
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn the_pipeline_order_is_strip_then_unescape_then_collapse() {
+        assert_eq!(strip("<b>&amp;</b>"), "&");
+        // The tag scan runs before the decode, so encoded markup survives as
+        // literal text (this is not a sanitizer).
+        assert_eq!(strip("&lt;script&gt;"), "<script>");
+        assert_eq!(
+            strip_with("&lt;script&gt;", None, false, false),
+            "&lt;script&gt;"
+        );
+        // A dropped body is never decoded, so its refs cannot raise.
+        assert_eq!(strip("<script>&amp;</script>"), "");
+        assert_eq!(strip_with(" a  b\t", None, true, true), " a b ");
+        assert_eq!(strip_with("a&nbsp; b", None, true, true), "a b");
+        // Already-collapsed text is a genuine no-op on the collapse stage.
+        assert!(matches!(
+            strip_html_tags_with_options(
+                "a b",
+                StripHtmlOptions {
+                    drop_elements: None,
+                    unescape: true,
+                    collapse_whitespace: true,
+                }
+            )
+            .expect("valid options"),
+            Cow::Borrowed("a b")
+        ));
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn the_over_limit_ref_error_only_reaches_surviving_text() {
+        let over = format!("&#{};", "9".repeat(8));
+        let drop = DropElementSet::Default;
+        assert!(strip_html_tags_core(&over, &drop, true, false, Some(4)).is_err());
+        assert_eq!(
+            strip_html_tags_core(
+                &format!("<script>{over}</script>ok"),
+                &drop,
+                true,
+                false,
+                Some(4)
+            )
+            .expect("the dropped ref never reaches unescape")
+            .as_ref(),
+            "ok"
+        );
+        assert_eq!(
+            strip_html_tags_core(
+                &format!("<a title=\"{over}\">ok</a>"),
+                &drop,
+                true,
+                false,
+                Some(4)
+            )
+            .expect("an attribute ref never reaches unescape")
+            .as_ref(),
+            "ok"
+        );
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn config_errors_are_reported_before_scanning() {
+        assert_eq!(
+            strip_html_tags_with_options(
+                "plain",
+                StripHtmlOptions {
+                    drop_elements: Some(&["div", "not a name"]),
+                    unescape: true,
+                    collapse_whitespace: false,
+                }
+            ),
+            Err(StripHtmlConfigError::InvalidDropElement { index: 1 })
+        );
+        let too_many = vec!["div"; MAX_DROP_ELEMENTS + 1];
+        assert_eq!(
+            strip_html_tags_with_options(
+                "plain",
+                StripHtmlOptions {
+                    drop_elements: Some(&too_many),
+                    unescape: true,
+                    collapse_whitespace: false,
+                }
+            ),
+            Err(StripHtmlConfigError::TooManyDropElements {
+                limit: MAX_DROP_ELEMENTS
+            })
+        );
+        for valid in ["div", "my-widget", "H1"] {
+            assert!(is_valid_drop_element_name(valid), "{valid:?}");
+        }
+        for invalid in ["", "1div", "di v", ".cls", "div>", "d\u{ef}v"] {
+            assert!(!is_valid_drop_element_name(invalid), "{invalid:?}");
+        }
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn scan_tag_reports_name_geometry_and_self_closing() {
+        let tag = scan_tag(b"<div>", 0).expect("closed");
+        assert_eq!((tag.name_start, tag.name_end, tag.end), (1, 4, 5));
+        assert!(!tag.self_closing);
+        let end = scan_tag(b"</div>", 0).expect("closed");
+        assert_eq!((end.name_start, end.name_end, end.end), (2, 5, 6));
+        assert!(scan_tag(b"<a/>", 0).expect("closed").self_closing);
+        assert!(scan_tag(b"<a />", 0).expect("closed").self_closing);
+        // Whitespace after the slash makes it part of an attribute name, not
+        // a self-closing marker.
+        assert!(!scan_tag(b"<a/ >", 0).expect("closed").self_closing);
+        assert!(scan_tag(b"<a", 0).is_none());
+        // A quoted value eats a `>` byte.
+        assert_eq!(scan_tag(b"<a b='>'>", 0).expect("closed").end, 9);
+        // Empty quoted values and quotes at EOF.
+        assert_eq!(scan_tag(b"<a b=\"\">", 0).expect("closed").end, 8);
+        assert!(scan_tag(b"<a b=\"\"", 0).is_none());
+        assert!(scan_tag(b"<a b=\"", 0).is_none());
+        assert!(scan_tag(b"<a b='", 0).is_none());
+        assert!(scan_tag(b"<svg a=\"\"/>", 0).expect("closed").self_closing);
     }
 }

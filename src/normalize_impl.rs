@@ -25,6 +25,52 @@ pub(crate) fn is_py_whitespace(c: char) -> bool {
     )
 }
 
+/// Collapse every maximal run of [`is_py_whitespace`] codepoints in `text` to
+/// exactly one ASCII space, borrowing when nothing changes.
+///
+/// Leading and trailing whitespace becomes a single leading or trailing space
+/// too: this primitive never trims (a caller wanting that composes `.strip()`,
+/// and `tors.normalize` remains the trimming pipeline). `apply_pipeline`'s
+/// `collapse_whitespace` flag and `strip_html_tags`'s `collapse_whitespace=`
+/// both read this one implementation.
+///
+/// Borrowed inputs are exactly those whose every whitespace run is already a
+/// single `' '`: a run longer than one, or a single non-space whitespace
+/// character, is a change.
+pub(crate) fn collapse_whitespace_runs_cow(text: &str) -> Cow<'_, str> {
+    let mut chars = text.char_indices().peekable();
+    let mut split = None;
+    while let Some((index, c)) = chars.next() {
+        if !is_py_whitespace(c) {
+            continue;
+        }
+        let already_collapsed =
+            c == ' ' && !matches!(chars.peek(), Some(&(_, next)) if is_py_whitespace(next));
+        if !already_collapsed {
+            split = Some(index);
+            break;
+        }
+    }
+    let Some(split) = split else {
+        return Cow::Borrowed(text);
+    };
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..split]);
+    let mut in_run = false;
+    for c in text[split..].chars() {
+        if is_py_whitespace(c) {
+            if !in_run {
+                out.push(' ');
+                in_run = true;
+            }
+        } else {
+            out.push(c);
+            in_run = false;
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// Byte bounds of `s` with Python-whitespace stripped from both ends:
 /// `(start, end)`, or `None` when every char is whitespace. Test-only since
 /// v0.4 (production strips inside the scan): the reference-oracle test's
