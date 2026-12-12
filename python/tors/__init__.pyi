@@ -52,7 +52,19 @@ from ._types import (
     PiiRuleName as PiiRuleName,
 )
 from ._types import (
+    RedactorAnchor as RedactorAnchor,
+)
+from ._types import (
+    RedactorBoundaryName as RedactorBoundaryName,
+)
+from ._types import (
+    RedactorCharsetName as RedactorCharsetName,
+)
+from ._types import (
     RedactorMatchMode as RedactorMatchMode,
+)
+from ._types import (
+    RedactorQuoteMode as RedactorQuoteMode,
 )
 from ._types import (
     RedactorReport as RedactorReport,
@@ -62,6 +74,9 @@ from ._types import (
 )
 from ._types import (
     RedactorSpan as RedactorSpan,
+)
+from ._types import (
+    RedactorValidator as RedactorValidator,
 )
 from ._types import (
     RepairAction as RepairAction,
@@ -1050,6 +1065,8 @@ class CompiledKeyMatcher:
     ) -> None: ...
     def matching_key(self, key: str) -> str | None: ...
     def is_sensitive(self, key: str) -> bool: ...
+    def __len__(self) -> int: ...
+    def __repr__(self) -> str: ...
 
 class Seg:
     """Builders for one ``segment``/``context`` value segment (pure data
@@ -1062,7 +1079,7 @@ class Seg:
     ) -> dict[str, Any]: ...
     @staticmethod
     def run(
-        charset: str | dict[str, Any],
+        charset: RedactorCharsetName | dict[str, Any],
         *,
         min: int = 1,
         max: int | None = None,
@@ -1076,7 +1093,7 @@ class Seg:
     @staticmethod
     def delimited(
         delim: str,
-        charset: str | dict[str, Any],
+        charset: RedactorCharsetName | dict[str, Any],
         *,
         min_parts: int = 1,
         max_parts: int | None = None,
@@ -1120,6 +1137,9 @@ class Rule:
         name: str,
         builtin: str,
         *,
+        allow_prefixes: Sequence[str] = (),
+        allow_exact: Sequence[str] = (),
+        allow_case_insensitive: bool = False,
         label: str | None = None,
         priority: int = 0,
         stage: int = 0,
@@ -1133,14 +1153,15 @@ class Rule:
         min_tail: int = 8,
         max_tail: int | None = None,
         maximal: bool = True,
-        tail_charset: str | dict[str, Any] = "token",
+        tail_charset: RedactorCharsetName | dict[str, Any] = "token",
         case_insensitive: bool = False,
-        left_boundary: str | dict[str, Any] = "token",
-        right_boundary: str | dict[str, Any] = "none",
+        left_boundary: RedactorBoundaryName | dict[str, Any] = "token",
+        right_boundary: RedactorBoundaryName | dict[str, Any] = "none",
         escape_carveouts: bool = False,
-        validator: str | None = None,
+        validator: RedactorValidator | None = None,
         allow_prefixes: Sequence[str] = (),
         allow_exact: Sequence[str] = (),
+        allow_case_insensitive: bool = False,
         label: str | None = None,
         priority: int = 0,
         stage: int = 0,
@@ -1152,11 +1173,12 @@ class Rule:
         segments: Sequence[dict[str, Any]],
         *,
         case_insensitive: bool = False,
-        left_boundary: str | dict[str, Any] = "word",
-        right_boundary: str | dict[str, Any] = "word",
-        validator: str | None = None,
+        left_boundary: RedactorBoundaryName | dict[str, Any] = "word",
+        right_boundary: RedactorBoundaryName | dict[str, Any] = "word",
+        validator: RedactorValidator | None = None,
         allow_prefixes: Sequence[str] = (),
         allow_exact: Sequence[str] = (),
+        allow_case_insensitive: bool = False,
         label: str | None = None,
         priority: int = 0,
         stage: int = 0,
@@ -1171,12 +1193,13 @@ class Rule:
         sep_chars: str = " \t:#-.",
         max_sep_bytes: int = 8,
         case_insensitive: bool = True,
-        left_boundary: str | dict[str, Any] = "word",
-        right_boundary: str | dict[str, Any] = "word",
+        left_boundary: RedactorBoundaryName | dict[str, Any] = "word",
+        right_boundary: RedactorBoundaryName | dict[str, Any] = "word",
         redact_target: Literal["value", "full"] = "value",
-        validator: str | None = None,
+        validator: RedactorValidator | None = None,
         allow_prefixes: Sequence[str] = (),
         allow_exact: Sequence[str] = (),
+        allow_case_insensitive: bool = False,
         label: str | None = None,
         priority: int = 0,
         stage: int = 0,
@@ -1189,14 +1212,18 @@ class Rule:
         *,
         key_match: RedactorMatchMode = "exact",
         separators: str = "._-",
-        anchors: Sequence[str] = ("query", "conninfo"),
+        anchors: Sequence[RedactorAnchor] = ("query", "conninfo"),
         allow_spaces: bool = False,
-        quote_modes: Sequence[str] = ("single", "double", "unquoted"),
+        quote_modes: Sequence[RedactorQuoteMode] = ("single", "double", "unquoted"),
         case_insensitive: bool = True,
+        split_camel_case: bool = False,
+        separator_equivalence: bool = False,
+        case_fold: KeyCaseFold = "ascii",
         preserve_key: bool = True,
-        validator: str | None = None,
+        validator: RedactorValidator | None = None,
         allow_prefixes: Sequence[str] = (),
         allow_exact: Sequence[str] = (),
+        allow_case_insensitive: bool = False,
         label: str | None = None,
         priority: int = 0,
         stage: int = 0,

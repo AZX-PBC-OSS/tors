@@ -1329,6 +1329,93 @@ class TestCompiledRedactorScaling:
         )
 
     @pytest.mark.timing
+    def test_kv_suffix_lookup_does_not_rescan_an_impossible_key_window(self) -> None:
+        """A suffix lookup must not canonicalize a longest-key-sized window
+        when no registered key ends with the byte before the delimiter.
+
+        Both the key and the delimiter run double below. The input doubles,
+        while rereading that window at every delimiter quadruples the work.
+        The registered key ends in `b`, which occurs nowhere before the
+        delimiters, so every one of those windows is impossible.
+        """
+
+        def build(length: int) -> tuple[tors.CompiledRedactor, str]:
+            redactor = tors.CompiledRedactor(
+                [
+                    tors.Rule.kv(
+                        "creds",
+                        ["a" * (length - 1) + "b"],
+                        anchors=[],
+                    )
+                ]
+            )
+            return redactor, "a" * length + "=" * length
+
+        small, small_text = build(2_000)
+        large, large_text = build(4_000)
+        assert small.scrub(small_text) == small_text
+        assert large.scrub(large_text) == large_text
+
+        def measure() -> tuple[float, float]:
+            return min_wall_pair_ms(
+                lambda: small.scrub(small_text),
+                lambda: large.scrub(large_text),
+            )
+
+        def check(walls: tuple[float, float]) -> None:
+            small_ms, large_ms = walls
+            assert large_ms < 3.0 * small_ms, (
+                f"2x key/delimiter windows cost {small_ms:.2f}ms -> {large_ms:.2f}ms "
+                f"({large_ms / small_ms:.2f}x): every delimiter rescanned the "
+                "longest-key window"
+            )
+
+        first_clean_ratio(measure, check, samples=3, label="the impossible kv suffix window")
+
+    @pytest.mark.timing
+    def test_kv_substring_matching_does_not_enumerate_nested_key_prefixes(self) -> None:
+        """A `substring` kv lookup is one leftmost-longest automaton search,
+        not an enumeration of every matching registered prefix. Both nested
+        key sets fit the redactor's 64 KiB spec budget; the larger one makes
+        an overlapping search report 61,075 matches for a single 350-byte
+        token, while leftmost-longest reports only its winner."""
+
+        def build(count: int) -> tors.CompiledRedactor:
+            return tors.CompiledRedactor(
+                [
+                    tors.Rule.kv(
+                        "creds",
+                        ["a" * length for length in range(1, count + 1)],
+                        key_match="substring",
+                        anchors=[],
+                    )
+                ]
+            )
+
+        small, large = build(64), build(350)
+        text = "a" * 350 + "=secret"
+        expected = "a" * 350 + "=***"
+        assert small.scrub(text) == expected
+        assert large.scrub(text) == expected
+
+        def calls(redactor: tors.CompiledRedactor) -> None:
+            for _ in range(5):
+                redactor.scrub(text)
+
+        def measure() -> tuple[float, float]:
+            return min_wall_pair_ms(lambda: calls(small), lambda: calls(large))
+
+        def check(walls: tuple[float, float]) -> None:
+            small_ms, large_ms = walls
+            assert large_ms < 4.0 * small_ms, (
+                f"64 nested keys cost {small_ms:.2f}ms and 350 cost "
+                f"{large_ms:.2f}ms ({large_ms / small_ms:.2f}x): the substring "
+                "lookup enumerated the matching prefixes"
+            )
+
+        first_clean_ratio(measure, check, samples=3, label="the nested kv key-count ratio")
+
+    @pytest.mark.timing
     def test_failed_prefix_candidate_flood_stays_linear(self) -> None:
         """A marker at every clean boundary whose tail is always empty: every
         candidate fails, none rescans the suffix. Measured 3.95 -> 8.01 ->

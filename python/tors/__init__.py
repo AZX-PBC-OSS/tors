@@ -206,7 +206,19 @@ from tors._types import (
     PiiRuleName as PiiRuleName,
 )
 from tors._types import (
+    RedactorAnchor as RedactorAnchor,
+)
+from tors._types import (
+    RedactorBoundaryName as RedactorBoundaryName,
+)
+from tors._types import (
+    RedactorCharsetName as RedactorCharsetName,
+)
+from tors._types import (
     RedactorMatchMode as RedactorMatchMode,
+)
+from tors._types import (
+    RedactorQuoteMode as RedactorQuoteMode,
 )
 from tors._types import (
     RedactorReport as RedactorReport,
@@ -216,6 +228,9 @@ from tors._types import (
 )
 from tors._types import (
     RedactorSpan as RedactorSpan,
+)
+from tors._types import (
+    RedactorValidator as RedactorValidator,
 )
 from tors._types import (
     RepairAction as RepairAction,

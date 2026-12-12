@@ -28,7 +28,7 @@
  * no-op, and calls on a released handle fail immediately with `handle_disposed`.
  */
 
-import type { KeyMatchName, ReplaceSpec, RuleSpec } from "./builders.js";
+import type { KeyCaseFold, KeyMatchName, ReplaceSpec, RuleSpec } from "./builders.js";
 import {
   assertBoolean,
   assertString,
@@ -179,7 +179,7 @@ function keyMatcherString(value: unknown, name: string): string | undefined {
 }
 
 /** How a compiled key matcher folds case. */
-export type KeyCaseFold = "ascii" | "unicode";
+export type { KeyCaseFold } from "./builders.js";
 
 /** What a compiled key matcher's spec sets besides its keys. */
 export interface KeyMatcherOptions {

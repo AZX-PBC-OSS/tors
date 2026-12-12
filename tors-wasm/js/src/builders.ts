@@ -95,6 +95,15 @@ export type QuoteModeName = "double" | "json_escaped" | "libpq_single" | "single
 /** What a `context` rule redacts: the value alone, or the phrase and value. */
 export type RedactTargetName = "full" | "value";
 
+/**
+ * How a `kv` rule's key lookup, and a compiled key matcher, fold case.
+ *
+ * It lives here, beside the rule vocabulary, so both the builders module and the
+ * compiled key matcher spell one definition and `@azx-pbc/tors/builders` stays free of
+ * the WASM loader.
+ */
+export type KeyCaseFold = "ascii" | "unicode";
+
 /** A built-in rule the engine already knows. */
 export type BuiltinSpec =
   | `log:${LogRuleName}`
@@ -176,6 +185,24 @@ interface RuleCommon extends RuleBase {
   readonly allow_prefixes?: readonly string[];
   /** Whole values that are not redacted. */
   readonly allow_exact?: readonly string[];
+  /** Whether the allowlists compare under ASCII case folding. */
+  readonly allow_case_insensitive?: boolean;
+}
+
+/**
+ * A rule's exemption lists: values whose matches are not redacted.
+ *
+ * Every rule kind carries them, built-in rules included, because they filter that
+ * rule's own matches. `allowCaseInsensitive` folds the comparison by ASCII case only,
+ * the RFC 9110 auth-scheme vocabulary's rule (`Bearer`, `bAsIc`, `Token`).
+ */
+export interface RuleAllowlistOptions extends RuleBaseOptions {
+  /** Values a match may start with without being redacted. */
+  readonly allowPrefixes?: readonly string[];
+  /** Whole values that are not redacted. */
+  readonly allowExact?: readonly string[];
+  /** Compare the allowlists under ASCII case folding. Absent means `false`. */
+  readonly allowCaseInsensitive?: boolean;
 }
 
 /**
@@ -237,6 +264,22 @@ export interface KvRuleSpec extends RuleCommon {
   readonly allow_spaces?: boolean;
   readonly quote_modes?: readonly QuoteModeName[];
   readonly case_insensitive?: boolean;
+  /**
+   * Treat an ASCII camelCase boundary as a separator while resolving the key.
+   * `"segment"` key matching only. Absent means `false`.
+   */
+  readonly split_camel_case?: boolean;
+  /**
+   * Treat every `separators` byte as the same separator while resolving the key:
+   * `"api_key"` matches `x-api-key`. `"segment"` key matching only, with non-empty
+   * `separators`. Absent means `false`.
+   */
+  readonly separator_equivalence?: boolean;
+  /**
+   * Which case-folding alphabet the key comparison uses. Absent means `"ascii"`;
+   * `"unicode"` with `case_insensitive: false` is refused.
+   */
+  readonly case_fold?: KeyCaseFold;
   readonly preserve_key?: boolean;
 }
 
@@ -431,18 +474,37 @@ export interface RuleBaseOptions {
 }
 
 /** Policy and allowlist options shared by engine-compiled rule builders. */
-export interface RulePolicyOptions extends RuleBaseOptions {
+export interface RulePolicyOptions extends RuleAllowlistOptions {
   readonly validator?: ValidatorName | null;
-  readonly allowPrefixes?: readonly string[];
-  readonly allowExact?: readonly string[];
 }
 
 /** The `replace` and policy fields every engine-compiled rule kind shares. */
 function policy(options: RulePolicyOptions) {
   return {
     validator: options.validator ?? null,
+    ...allowlist(options),
+    ...placement(options),
+  };
+}
+
+/** The exemption and replacement fields a built-in rule shares with the rest, minus the validator it cannot carry. */
+function builtinFields(options: RuleAllowlistOptions) {
+  return { ...allowlist(options), ...placement(options) };
+}
+
+/** The exemption fields every rule kind emits, in the schema's own spelling. */
+function allowlist(options: RuleAllowlistOptions) {
+  return {
     allow_prefixes: sequence(options.allowPrefixes ?? [], "allowPrefixes", "strings"),
     allow_exact: sequence(options.allowExact ?? [], "allowExact", "strings"),
+    allow_case_insensitive:
+      options.allowCaseInsensitive === undefined ? false : options.allowCaseInsensitive,
+  };
+}
+
+/** Where a rule sits in the pipeline, and how it replaces. */
+function placement(options: RuleBaseOptions) {
+  return {
     label: options.label ?? null,
     priority: options.priority ?? 0,
     stage: options.stage ?? 0,
@@ -461,19 +523,17 @@ export const Rule = {
   builtin(
     name: string,
     builtin: BuiltinSpec,
-    options?: RuleBaseOptions | null,
+    options?: RuleAllowlistOptions | null,
   ): BuiltinRuleSpec {
     const opts = optionalOptions(options);
-    // A built-in rule carries no policy of its own: the engine compiles the built-in
-    // rule set, so Python's builder emits only these fields and this one matches it.
+    // A built-in rule carries no validator: the engine compiles the built-in rule set,
+    // so the type does not offer one. Its allowlists still apply, and this shape matches
+    // Python's builder field for field.
     return {
       kind: "builtin",
       name,
       builtin,
-      label: opts.label ?? null,
-      priority: opts.priority ?? 0,
-      stage: opts.stage ?? 0,
-      replace: opts.replace ?? null,
+      ...builtinFields(opts),
     };
   },
 
@@ -579,6 +639,9 @@ export const Rule = {
           readonly allowSpaces?: boolean;
           readonly quoteModes?: readonly QuoteModeName[];
           readonly caseInsensitive?: boolean;
+          readonly splitCamelCase?: boolean;
+          readonly separatorEquivalence?: boolean;
+          readonly caseFold?: KeyCaseFold;
           readonly preserveKey?: boolean;
         })
       | null,
@@ -598,6 +661,9 @@ export const Rule = {
         "quote modes",
       ),
       case_insensitive: opts.caseInsensitive ?? true,
+      split_camel_case: opts.splitCamelCase ?? false,
+      separator_equivalence: opts.separatorEquivalence ?? false,
+      case_fold: opts.caseFold ?? "ascii",
       preserve_key: opts.preserveKey ?? true,
       ...policy(opts),
     };

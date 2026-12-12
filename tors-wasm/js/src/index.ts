@@ -55,6 +55,7 @@ export type {
   CustomCharset,
   DelimitedSegment,
   ExcludeBoundary,
+  KeyCaseFold,
   KeyMatchName,
   KvRuleSpec,
   LiteralSegment,
@@ -63,6 +64,7 @@ export type {
   RedactTargetName,
   RepeatSegment,
   ReplaceSpec,
+  RuleAllowlistOptions,
   RuleBaseOptions,
   RulePolicyOptions,
   RuleSpec,
@@ -75,7 +77,6 @@ export {
   CompiledKeyMatcher,
   CompiledRedactor,
   type FoldedFindSpansOptions,
-  type KeyCaseFold,
   type KeyMatcherOptions,
   type RedactorOptions,
 } from "./redactor.js";

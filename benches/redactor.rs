@@ -59,6 +59,7 @@ fn spec(name: &str, stage: u8, kind: RuleSpecKind) -> RuleSpec {
         validator: None,
         allow_prefixes: Vec::new(),
         allow_exact: Vec::new(),
+        allow_case_insensitive: false,
         replace: None,
         kind,
     }
@@ -159,6 +160,9 @@ fn consumer_specs() -> Vec<RuleSpec> {
                 allow_spaces: false,
                 quote_modes: vec![QuoteMode::Single, QuoteMode::Double, QuoteMode::Unquoted],
                 case_insensitive: true,
+                split_camel_case: false,
+                separator_equivalence: false,
+                case_fold: KeyCaseFold::Ascii,
                 preserve_key: true,
             },
         ),

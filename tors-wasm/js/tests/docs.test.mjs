@@ -70,6 +70,28 @@ test("docs log-text opt-in lanes and their compiled builtins match runtime behav
   }
 });
 
+test("docs rule exemption and kv option examples match runtime behavior", () => {
+  const exempting = CompiledRedactor.fromRules([
+    Rule.kv("creds", ["password"], {
+      allowExact: ["HUNTER2"],
+      allowCaseInsensitive: true,
+    }),
+    Rule.builtin("bearer", "log:bare_bearer", { allowPrefixes: ["trusted-"] }),
+  ]);
+  try {
+    assert.equal(
+      exempting.scrub("password=hunter2&password=other"),
+      "password=hunter2&password=***",
+    );
+    assert.equal(
+      exempting.scrub("Bearer trusted-token-1234567890"),
+      "Bearer trusted-token-1234567890",
+    );
+  } finally {
+    exempting.free();
+  }
+});
+
 test("docs fold-then-detect and stripInvisible examples match runtime behavior", () => {
   const source = "🔐\u200Bkey AKIAIOSFODNN7EXAMPLE";
   const folded = foldWithOffsets(source, "renderless");

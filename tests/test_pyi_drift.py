@@ -320,6 +320,49 @@ def test_stemmer_language_literal_covers_the_runtime_closed_set() -> None:
         )
 
 
+def test_redactor_vocabulary_literals_cover_the_runtime_closed_sets() -> None:
+    """Every advertised `Rule.*`/`Seg.*` `Literal` alias matches the runtime
+    closed set its rule field accepts, and the refusal for an invalid spelling
+    names exactly the advertised set.
+
+    One alias per Rust `NAMES` tuple (`Anchor`, `QuoteMode`, `Validator`,
+    `Boundary`, `Charset`), so a spelling added on one side alone fails here.
+    """
+    from typing import get_args
+
+    def prefix(**fields: object) -> tors.CompiledRedactor:
+        return tors.CompiledRedactor(
+            [tors.Rule.prefix("p", ["sk-"], min_tail=1, **fields)]  # type: ignore[arg-type]
+        )
+
+    def kv(**fields: object) -> tors.CompiledRedactor:
+        return tors.CompiledRedactor(
+            [tors.Rule.kv("k", ["password"], **fields)]  # type: ignore[arg-type]
+        )
+
+    aliases = (
+        ("RedactorCharsetName", lambda name: prefix(tail_charset=name)),
+        ("RedactorBoundaryName", lambda name: prefix(left_boundary=name)),
+        ("RedactorValidator", lambda name: kv(validator=name)),
+        ("RedactorAnchor", lambda name: kv(anchors=[name])),
+        ("RedactorQuoteMode", lambda name: kv(quote_modes=[name])),
+    )
+    for alias_name, build in aliases:
+        published = set(get_args(getattr(tors, alias_name)))
+        assert published, f"{alias_name} advertises no spellings"
+        for spelling in sorted(published):
+            assert isinstance(build(spelling), tors.CompiledRedactor), (
+                f"{alias_name} advertises {spelling!r}, which its rule field refuses"
+            )
+        with pytest.raises(ValueError, match="must be one of") as exc_info:
+            build("__invalid__")
+        reported = _advertised_one_of(str(exc_info.value))
+        assert reported == published, (
+            f"{alias_name} reports {sorted(reported)} while the alias advertises "
+            f"{sorted(published)}: keep the alias and the Rust parser in lockstep"
+        )
+
+
 def test_redactor_match_mode_literal_covers_the_runtime_closed_set() -> None:
     """Every advertised `RedactorMatchMode` compiles through both
     `CompiledKeyMatcher(match_mode=...)` and `Rule.kv(key_match=...)`, and

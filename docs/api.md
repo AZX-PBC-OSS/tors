@@ -3371,8 +3371,9 @@ Every rule takes the same common fields:
 | `priority` | `int` in `-32768..=32767` | `0` | higher wins overlaps |
 | `stage` | `int` in `0..=3` | `0` | stages run sequentially, each over the previous stage's output |
 | `validator` | one of the nine names, or `None` | `None` | the closed predicate filter (refused on `builtin`) |
-| `allow_prefixes` | `Sequence[str]` | `[]` | exempt candidates whose match starts with one of these (for `kv`, the unquoted value; case-sensitive, max 128) |
-| `allow_exact` | `Sequence[str]` | `[]` | exempt candidates whose match equals one of these (for `kv`, the unquoted value; case-sensitive, max 128) |
+| `allow_prefixes` | `Sequence[str]` | `[]` | exempt candidates whose match starts with one of these (for `kv`, the unquoted value; max 128) |
+| `allow_exact` | `Sequence[str]` | `[]` | exempt candidates whose match equals one of these (for `kv`, the unquoted value; max 128) |
+| `allow_case_insensitive` | `bool` | `False` | compare the two allowlists under ASCII case folding (`Bearer`, `bAsIc`, `Token`); `null` is refused, not defaulted |
 | `replace` | descriptor (see [Replacements](#replacements)) | `default_replace` | how a surviving match is rendered |
 
 The nine validators are `luhn`, `iban_mod97`, `ipv4`, `us_ssn`,
@@ -3500,17 +3501,40 @@ any of `"query"`, `"conninfo"`, `"json"`, `"header"`), `allow_spaces`
 `quote_modes` (default `("single", "double", "unquoted")`; any of
 `"single"` (`'…'`), `"double"` (`"…"`), `"json_escaped"` (`"…"`, or the
 repr-escaped `\"…\"` / `\'…\'`), `"libpq_single"` (libpq `'…'` with `''`
-doubling), `"unquoted"`), `case_insensitive` (default `True`), and
-`preserve_key` (default `True`). The scanner walks the delimiters once with
-`memchr2(b'=', b':')`: `exact` and `segment` resolve keys from an index
-bucketed by the key's final byte (longest first within a bucket), while
-`substring` runs a leftmost-longest multi-pattern search across the bounded
-enclosing key token so sensitive stems match at any offset (prefix, middle, or
-suffix, matching `CompiledKeyMatcher(match_mode="substring")`) while staying
-strictly linear in the text however many keys are configured. An anchor judges
-the start of the enclosing ASCII key token — for `segment` the whole path
-joined by `separators`, for `substring` the whole run of key bytes — so
-`?api_key=1` and `?keyspace=1` are anchored at the `?`, not at an inner byte.
+doubling), `"unquoted"`), `case_insensitive` (default `True`),
+`split_camel_case` (default `False`), `separator_equivalence` (default
+`False`), `case_fold` (default `"ascii"`), and `preserve_key` (default
+`True`). The scanner walks the delimiters once with
+`memchr2(b'=', b':')`: `exact` and `segment` resolve the longest registered
+key ending at the delimiter, falling through to a shorter suffix when the
+longer one starts inside a word, while `substring` searches the bounded
+enclosing key token leftmost-longest so sensitive stems match at any offset
+(prefix, middle, or suffix) while staying strictly linear in the text however
+many keys are configured. An anchor judges the start of the enclosing key
+token. For `segment` this is the whole path joined by `separators`. For
+`substring` it is the whole run of ASCII key characters (`[A-Za-z0-9_.-]`)
+plus any non-delimiter characters present in the registered `keys` (under both
+`case_fold="ascii"` and `case_fold="unicode"`), and when `case_fold="unicode"`
+is set it also includes Unicode characters whose simple case fold matches a
+non-delimiter character in `keys`, so `?api_key=1` and `?keyspace=1` are
+anchored at the `?`, not at an inner byte.
+
+The key lookup itself is `CompiledKeyMatcher`'s engine, asked the
+delimiter-shaped question, so `split_camel_case`, `separator_equivalence`, and
+`case_fold` mean exactly what they mean there (`x-api-key` and `x.api.key`
+resolve a registered `api_key` under `separator_equivalence`; `userApiKey`
+resolves it when `split_camel_case` and `separator_equivalence` are both on;
+`paſsword` resolves `password` under `case_fold="unicode"`) and a `kv` rule
+inherits neither the standalone
+matcher's key-count cap nor a second spec-byte charge. `split_camel_case` and
+`separator_equivalence` need `key_match="segment"`, and `case_fold="unicode"`
+needs `case_insensitive=True`; segment matching permits empty `separators`
+only when `split_camel_case` is on. One `kv` rule's keys keep the redactor-wide
+`MAX_SPEC_BYTES` budget. For legacy compatibility, ASCII folding without
+`separator_equivalence` reads the left-boundary `separators` literally:
+`xSkey=1` does not match `key` with `separators="s"`. Unicode folding or
+`separator_equivalence` uses the shared folded separator set instead.
+
 Replacement geometry stays anchored to the matched key span:
 `preserve_key=False` and `Replace::Drop` start at the matched key substring
 (`?api_***`, `?***`).
@@ -3994,7 +4018,16 @@ class CompiledKeyMatcher:
     ) -> None: ...
     def matching_key(self, key: str) -> str | None: ...
     def is_sensitive(self, key: str) -> bool: ...
+    def __len__(self) -> int: ...
+    def __repr__(self) -> str: ...
 ```
+
+`len(matcher)` is the registration count (`keys` plus `exact_keys`,
+duplicates and cross-list spellings included), the same reading every other
+`Compiled*` class answers, and `repr(matcher)` is
+`"CompiledKeyMatcher(N keys)"`: it never names a registered key, because a
+repr is the one string a log line, a traceback, or a REPL echo can carry out of
+a process configured with sensitive vocabulary.
 
 The WFA/Cennan shape: given one metadata key path, is it sensitive — and
 which configured rule matched? Keys (and any ASCII letters in `separators`)
@@ -4178,30 +4211,34 @@ tors.CompiledKeyMatcher(["a"], case_insensitive=False, case_fold="unicode")
 
 class Rule:
     @staticmethod
-    def builtin(name, builtin, *, label=None, priority=0, stage=0, replace=None) -> dict[str, Any]: ...
+    def builtin(name, builtin, *, allow_prefixes=(), allow_exact=(),
+                allow_case_insensitive=False, label=None, priority=0, stage=0,
+                replace=None) -> dict[str, Any]: ...
     @staticmethod
     def prefix(name, prefixes, *, min_tail=8, max_tail=None, maximal=True,
                tail_charset="token", case_insensitive=False, left_boundary="token",
                right_boundary="none", escape_carveouts=False, validator=None,
-               allow_prefixes=(), allow_exact=(), label=None, priority=0, stage=0,
+               allow_prefixes=(), allow_exact=(), allow_case_insensitive=False,
+               label=None, priority=0, stage=0,
                replace=None) -> dict[str, Any]: ...
     @staticmethod
     def segment(name, segments, *, case_insensitive=False, left_boundary="word",
                 right_boundary="word", validator=None, allow_prefixes=(),
-                allow_exact=(), label=None, priority=0, stage=0,
-                replace=None) -> dict[str, Any]: ...
+                allow_exact=(), allow_case_insensitive=False, label=None, priority=0,
+                stage=0, replace=None) -> dict[str, Any]: ...
     @staticmethod
     def context(name, phrases, value_segments, *, sep_chars=" \t:#-.", max_sep_bytes=8,
                 case_insensitive=True, left_boundary="word", right_boundary="word",
                 redact_target="value", validator=None, allow_prefixes=(),
-                allow_exact=(), label=None, priority=0, stage=0,
-                replace=None) -> dict[str, Any]: ...
+                allow_exact=(), allow_case_insensitive=False, label=None, priority=0,
+                stage=0, replace=None) -> dict[str, Any]: ...
     @staticmethod
     def kv(name, keys, *, key_match="exact", separators="._-", anchors=("query", "conninfo"),
            allow_spaces=False, quote_modes=("single", "double", "unquoted"),
-           case_insensitive=True, preserve_key=True, validator=None,
-           allow_prefixes=(), allow_exact=(), label=None, priority=0, stage=0,
-           replace=None) -> dict[str, Any]: ...
+           case_insensitive=True, split_camel_case=False, separator_equivalence=False,
+           case_fold="ascii", preserve_key=True, validator=None, allow_prefixes=(),
+           allow_exact=(), allow_case_insensitive=False, label=None, priority=0,
+           stage=0, replace=None) -> dict[str, Any]: ...
 
 class Seg:
     @staticmethod
@@ -4256,8 +4293,8 @@ Rule.prefix("sk", ["sk-"], min_tail=4)
 #  'max_tail': None, 'maximal': True, 'tail_charset': 'token',
 #  'case_insensitive': False, 'left_boundary': 'token',
 #  'right_boundary': 'none', 'escape_carveouts': False, 'validator': None,
-#  'allow_prefixes': [], 'allow_exact': [], 'label': None, 'priority': 0,
-#  'stage': 0, 'replace': None}
+#  'allow_prefixes': [], 'allow_exact': [], 'allow_case_insensitive': False,
+#  'label': None, 'priority': 0, 'stage': 0, 'replace': None}
 tors.CompiledRedactor([Rule.prefix("sk", ["sk-"], min_tail=4)]).scrub("a sk-abc12345 b")
 # 'a *** b'
 tors.CompiledRedactor([

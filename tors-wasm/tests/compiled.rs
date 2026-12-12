@@ -2159,3 +2159,83 @@ fn key_matcher_matches_the_cross_surface_parity_matrix() {
         );
     }
 }
+
+/// The shared cross-surface rule matrix: one portable rule sequence per case
+/// plus the text it must scrub, consumed unchanged by the Rust core tests, the
+/// Python tests, and the built package's JS tests.
+#[test]
+fn rules_match_the_cross_surface_parity_matrix() {
+    let matrix: Value = serde_json::from_str(include_str!("../../tests/redactor_rule_parity.json"))
+        .expect("the matrix parses");
+    for case in matrix["cases"].as_array().expect("match cases") {
+        let name = case["name"].as_str().expect("a case name");
+        let redactor = Redactor::from_json(&json!({ "rules": case["rules"] }).to_string())
+            .unwrap_or_else(|error| panic!("parity case {name} refused: {error}"));
+        let text = case["text"].as_str().expect("a text");
+        assert_eq!(
+            redactor.scrub(text).expect("the scan runs"),
+            case["scrub"].as_str().expect("an expected output"),
+            "parity case {name}"
+        );
+    }
+    for case in matrix["refusals"].as_array().expect("refusal cases") {
+        let name = case["name"].as_str().expect("a case name");
+        let refused = Redactor::from_json(&json!({ "rules": case["rules"] }).to_string());
+        assert!(
+            matches!(refused, Err(error) if error.code() == ErrorCode::InvalidSpec),
+            "parity refusal {name} was accepted or refused for another reason"
+        );
+    }
+}
+
+#[test]
+fn rule_allowlists_apply_and_refuse_an_explicit_null() {
+    // Every rule kind carries the exemption list, and the flag that folds it
+    // is the one boolean whose `null` is a config error rather than a default.
+    let redactor = compiled(json!({
+        "rules": [
+            {
+                "kind": "kv",
+                "name": "kv",
+                "keys": ["password"],
+                "allow_exact": ["HUNTER2"],
+                "allow_case_insensitive": true,
+            },
+            {
+                "kind": "builtin",
+                "name": "bearer",
+                "builtin": "log:bare_bearer",
+                "allow_prefixes": ["trusted-"],
+            },
+        ]
+    }));
+    assert_eq!(
+        redactor
+            .scrub("password=hunter2&password=other")
+            .expect("the scan runs"),
+        "password=hunter2&password=***"
+    );
+    assert_eq!(
+        redactor
+            .scrub("Bearer trusted-token-1234567890")
+            .expect("the scan runs"),
+        "Bearer trusted-token-1234567890"
+    );
+
+    assert_err(
+        Redactor::from_json(
+            &json!({
+                "rules": [
+                    {
+                        "kind": "kv",
+                        "name": "kv",
+                        "keys": ["password"],
+                        "allow_case_insensitive": null,
+                    }
+                ]
+            })
+            .to_string(),
+        ),
+        ErrorCode::InvalidSpec,
+    );
+}

@@ -10,7 +10,7 @@
 //! make that one answer.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
 
@@ -36,9 +36,14 @@ pub struct CompiledKeyMatcher {
     /// canonically identical spellings share one pattern and retain every
     /// registration for literal-spelling resolution.
     groups: Vec<KeyGroup>,
-    /// One automaton over the canonicalized `keys`; `None` for an
-    /// `exact_keys`-only matcher.
+    /// One ranked-search automaton over the canonicalized `keys`; `None` for
+    /// an `exact_keys`-only matcher and for a KV substring matcher, which uses
+    /// the leftmost-longest automaton below instead.
     automaton: Option<AhoCorasick>,
+    /// The leftmost-longest automaton a `kv` substring lookup searches once.
+    /// The standalone matcher needs every overlapping hit for its documented
+    /// candidate ranking; the delimiter-shaped question needs only the winner.
+    kv_substring_automaton: Option<AhoCorasick>,
     /// Whole-input patterns, matched literally: never camel-split and never
     /// separator-canonicalized. The configured case folding still applies.
     exact_keys: Vec<String>,
@@ -60,6 +65,24 @@ pub struct CompiledKeyMatcher {
     /// camelCase boundary line up with a separator inside a pattern, which is
     /// the one thing the camel-canonicalized second pass exists for.
     has_multi_segment_keys: bool,
+    /// The longest canonical pattern, in bytes: how far back the
+    /// delimiter-shaped suffix query has to look to see every key that could
+    /// end there.
+    max_pattern_bytes: usize,
+    /// The final canonical byte of each pattern. A delimiter whose preceding
+    /// scalar cannot produce any of them needs no suffix-window scan.
+    suffix_final_bytes: HashSet<u8>,
+    /// Characters appearing in registered keys outside the key-continuation
+    /// class (excluding the delimiters `=`/`:`, whitespace, quotes, and
+    /// backslash), so a non-ASCII or punctuated key keeps its own token in the
+    /// `substring` token walk instead of being cut at a byte the ASCII class
+    /// rejects.
+    token_extra_chars: Vec<char>,
+    /// The folded registered vocabulary a Unicode `substring` token walk
+    /// recognizes. A scalar such as `ſ` belongs to the token when its folded
+    /// form (`s`) occurs in a registered key, even if the raw key is ASCII.
+    /// Empty outside Unicode KV substring scans.
+    token_folded_chars: HashSet<char>,
 }
 
 /// [`CompiledKeyMatcher`]'s match modes.
@@ -170,6 +193,47 @@ impl Default for KeyMatcherOptions {
     }
 }
 
+/// Which engine flavor a compilation builds for. Standalone matchers answer
+/// whole-key queries; `kv` rules also build the delimiter-loop indexes.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum KeyMatcherFlavor {
+    Standalone,
+    Kv,
+}
+
+/// Which spec budgets a compilation charges. The standalone matcher owns its
+/// own key-count and byte caps; a `kv` rule's keys are charged by the redactor
+/// spec that carries them, so its engine charges neither.
+#[derive(Clone, Copy)]
+struct SpecBudget {
+    max_keys: Option<usize>,
+    max_bytes: Option<usize>,
+}
+
+impl SpecBudget {
+    fn standalone() -> Self {
+        Self {
+            max_keys: Some(MAX_KEY_MATCHER_KEYS),
+            max_bytes: Some(MAX_KEY_MATCHER_BYTES),
+        }
+    }
+
+    fn kv() -> Self {
+        Self {
+            max_keys: None,
+            max_bytes: None,
+        }
+    }
+}
+
+/// One registered key ending exactly at a delimiter: where it starts in the
+/// input's own bytes, and whether an ASCII camelCase boundary sits there (so a
+/// `kv` key token can end at a virtual separator).
+pub(crate) struct KvSuffixHit {
+    pub start: usize,
+    pub camel_boundary: bool,
+}
+
 impl CompiledKeyMatcher {
     /// Compile the matcher. At least one of `keys`/`exact_keys` must be
     /// non-empty, no entry may be empty, `segment` mode needs non-empty
@@ -208,6 +272,40 @@ impl CompiledKeyMatcher {
         exact_keys: Vec<String>,
         options: KeyMatcherOptions,
     ) -> Result<Self> {
+        Self::compile_with(
+            keys,
+            exact_keys,
+            options,
+            KeyMatcherFlavor::Standalone,
+            SpecBudget::standalone(),
+        )
+    }
+
+    /// Compile the key engine a `kv` rule's delimiter loop asks its questions
+    /// of, from the same vocabulary and with the same canonicalization,
+    /// folding, camelCase, and separator semantics as
+    /// [`Self::compile_with_options`].
+    ///
+    /// A `kv` rule is one field of a redactor spec, so its keys are charged
+    /// against the redactor's own 64 KiB budget and it carries neither the
+    /// standalone key-count cap nor a second byte charge.
+    pub(crate) fn compile_for_kv(keys: Vec<String>, options: KeyMatcherOptions) -> Result<Self> {
+        Self::compile_with(
+            keys,
+            Vec::new(),
+            options,
+            KeyMatcherFlavor::Kv,
+            SpecBudget::kv(),
+        )
+    }
+
+    fn compile_with(
+        keys: Vec<String>,
+        exact_keys: Vec<String>,
+        options: KeyMatcherOptions,
+        flavor: KeyMatcherFlavor,
+        budget: SpecBudget,
+    ) -> Result<Self> {
         let KeyMatcherOptions {
             mode,
             separators,
@@ -232,7 +330,7 @@ impl CompiledKeyMatcher {
             ));
         }
         let total_keys = keys.len().saturating_add(exact_keys.len());
-        if total_keys > MAX_KEY_MATCHER_KEYS {
+        if budget.max_keys.is_some_and(|max| total_keys > max) {
             return Err(RedactorError::new(format!(
                 "too many keys: {total_keys} (maximum {MAX_KEY_MATCHER_KEYS})"
             )));
@@ -243,7 +341,7 @@ impl CompiledKeyMatcher {
                 return Err(RedactorError::new("key entries must be non-empty"));
             }
             total_bytes = total_bytes.saturating_add(key.len());
-            if total_bytes > MAX_KEY_MATCHER_BYTES {
+            if budget.max_bytes.is_some_and(|max| total_bytes > max) {
                 return Err(RedactorError::new(format!(
                     "key matcher spec exceeds the {MAX_KEY_MATCHER_BYTES}-byte budget"
                 )));
@@ -353,7 +451,9 @@ impl CompiledKeyMatcher {
             compare_spellings(&exact_keys[left], &exact_keys[right], case_matching)
                 .then(left.cmp(&right))
         });
-        let automaton = if patterns.is_empty() {
+        let is_kv = flavor == KeyMatcherFlavor::Kv;
+        let kv_substring = is_kv && mode == KeyMode::Substring;
+        let automaton = if patterns.is_empty() || kv_substring {
             None
         } else {
             let automaton = AhoCorasickBuilder::new()
@@ -382,10 +482,50 @@ impl CompiledKeyMatcher {
             );
             Some(automaton)
         };
+        let kv_substring_automaton = if kv_substring {
+            Some(
+                AhoCorasickBuilder::new()
+                    .match_kind(MatchKind::LeftmostLongest)
+                    .ascii_case_insensitive(case_matching != CaseMatching::Sensitive)
+                    .kind(Some(AhoCorasickKind::ContiguousNFA))
+                    .build(&patterns)
+                    .map_err(|err| {
+                        RedactorError::new(format!("could not build the key automaton: {err}"))
+                    })?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
+            max_pattern_bytes: patterns.iter().map(Vec::len).max().unwrap_or(0),
+            suffix_final_bytes: if is_kv && mode != KeyMode::Substring {
+                patterns
+                    .iter()
+                    .filter_map(|pattern| pattern.last())
+                    .copied()
+                    .collect()
+            } else {
+                HashSet::new()
+            },
+            token_extra_chars: if kv_substring {
+                token_extra_chars(&keys)
+            } else {
+                Vec::new()
+            },
+            token_folded_chars: if case_matching == CaseMatching::UnicodeInsensitive && kv_substring
+            {
+                keys.iter()
+                    .flat_map(|key| key.chars())
+                    .map(casefold_table::fold_char)
+                    .filter(|c| !is_kv_token_break(*c))
+                    .collect()
+            } else {
+                HashSet::new()
+            },
             keys,
             groups,
             automaton,
+            kv_substring_automaton,
             exact_keys,
             exact_by_spelling,
             mode,
@@ -395,6 +535,18 @@ impl CompiledKeyMatcher {
             split_camel_case,
             has_multi_segment_keys,
         })
+    }
+
+    /// The number of registered keys (`keys` + `exact_keys`), counting
+    /// duplicates and cross-list entries the way `CompiledPatterns.__len__`
+    /// counts its patterns.
+    pub fn len(&self) -> usize {
+        self.keys.len().saturating_add(self.exact_keys.len())
+    }
+
+    /// Whether no keys were registered.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// The matched pattern in its original registration spelling, or `None`.
@@ -412,11 +564,16 @@ impl CompiledKeyMatcher {
     /// tailoring, while ranking candidates and evaluating camelCase boundaries
     /// in the input's raw byte coordinates.
     pub fn matching_key(&self, key: &str) -> Option<&str> {
-        let raw = key.as_bytes();
         if let Some(index) = self.exact_hit(key) {
             return Some(self.exact_keys[index].as_str());
         }
-        let mut best = None;
+        self.best_hit(key).map(|hit| self.keys[hit.index].as_str())
+    }
+
+    /// The best `keys` candidate, ranked by the documented tie-break.
+    fn best_hit(&self, key: &str) -> Option<KeyHit> {
+        let raw = key.as_bytes();
+        let mut best: Option<KeyHit> = None;
         if self.automaton.is_some() {
             if self.case_matching == CaseMatching::UnicodeInsensitive && !key.is_ascii() {
                 best = self.fold_unicode_scan(key);
@@ -424,7 +581,7 @@ impl CompiledKeyMatcher {
                 let camel = self.camel_boundaries(raw);
                 match self.canonical_separator {
                     Some(separator) => {
-                        let mut scratch = KeyScratch::new();
+                        let mut scratch = KeyScanScratch::new();
                         for &byte in raw {
                             scratch.push(self.canonicalize(byte));
                         }
@@ -447,7 +604,216 @@ impl CompiledKeyMatcher {
                 }
             }
         }
-        best.map(|hit| self.keys[hit.index].as_str())
+        best
+    }
+
+    /// The registered key that ends exactly at `end`, longest first, offered
+    /// to `accept` until one is taken: the delimiter-shaped question a `kv`
+    /// rule asks, answered with this matcher's canonicalization, case
+    /// folding, camelCase boundaries, and separator equivalence.
+    ///
+    /// `floor` bounds the lookup's left edge, so a candidate never reaches
+    /// back into text the caller already exempted or spent. `accept` sees each
+    /// candidate's raw start and whether an ASCII camelCase boundary sits
+    /// there (which is how a `kv` key token ends at a virtual separator).
+    /// `scratch` is the caller's per-scan buffer, so a delimiter loop pays no
+    /// per-delimiter allocation.
+    pub(crate) fn suffix_key(
+        &self,
+        text: &str,
+        end: usize,
+        floor: usize,
+        scratch: &mut KeyScanScratch,
+        accept: &mut impl FnMut(KvSuffixHit) -> bool,
+    ) -> Option<usize> {
+        let raw = text.as_bytes();
+        if self.groups.is_empty() || end > raw.len() || end <= floor {
+            return None;
+        }
+        // A hit ends with the last scalar's canonical bytes in either pass:
+        // camel splitting inserts separators only before a scalar, never after
+        // the last one. Reject an impossible final byte before walking the
+        // longest-key window at every delimiter.
+        let last = text[floor..end]
+            .chars()
+            .next_back()
+            .expect("end is past floor");
+        let mut buffer = [0u8; 4];
+        let len = self.canonical_scalar(last, &mut buffer);
+        if !self.suffix_final_bytes.contains(&buffer[len - 1]) {
+            return None;
+        }
+        // No registered key is longer than this in canonical bytes, so the
+        // window reaches back only as far as the longest one could.
+        scratch.starts.clear();
+        let mut start = end;
+        let mut covered = 0usize;
+        for (offset, c) in text[floor..end].char_indices().rev() {
+            if covered >= self.max_pattern_bytes {
+                break;
+            }
+            let mut buffer = [0u8; 4];
+            covered += self.canonical_scalar(c, &mut buffer);
+            start = floor + offset;
+        }
+        if start == end {
+            return None;
+        }
+        let camel_active =
+            self.split_camel_case && raw[start..end].iter().any(u8::is_ascii_uppercase);
+        self.collect_suffix_starts(text, start, end, None, scratch);
+        if camel_active && self.has_multi_segment_keys {
+            self.collect_suffix_starts(
+                text,
+                start,
+                end,
+                Some(KEY_MATCHER_SEPARATOR_SENTINEL),
+                scratch,
+            );
+        }
+        scratch.starts.sort_unstable();
+        scratch.starts.dedup();
+        for &start_of_key in &scratch.starts {
+            let hit = KvSuffixHit {
+                start: start_of_key,
+                camel_boundary: camel_active
+                    && camel_boundary_at(raw, self.separator_mask, start_of_key),
+            };
+            if accept(hit) {
+                return Some(start_of_key);
+            }
+        }
+        None
+    }
+
+    /// The registered key inside the enclosing key token that ends at `end`,
+    /// with the token's own start: `kv`'s `substring` question. The token walk
+    /// stops at `floor` and never crosses `=` or `:`, so enclosing tokens are
+    /// pairwise disjoint across delimiters (strictly O(n) for the whole scan)
+    /// and always land on a UTF-8 char boundary.
+    pub(crate) fn substring_key(
+        &self,
+        text: &str,
+        end: usize,
+        floor: usize,
+        scratch: &mut KeyScanScratch,
+    ) -> Option<(usize, usize)> {
+        let token_start = self.key_token_start(text, end, floor);
+        if token_start >= end {
+            return None;
+        }
+        let token = &text[token_start..end];
+        let automaton = self.kv_substring_automaton.as_ref()?;
+        let start = if self.case_matching == CaseMatching::UnicodeInsensitive && !token.is_ascii() {
+            scratch.clear();
+            for (raw_start, c) in token.char_indices() {
+                let mut buffer = [0u8; 4];
+                let len = self.canonical_scalar(c, &mut buffer);
+                scratch.push_slice(&buffer[..len]);
+                for _ in 0..len {
+                    scratch.push_origin(raw_start);
+                }
+            }
+            let hit = automaton.find(scratch.as_slice())?;
+            scratch.origins[hit.start()]
+        } else {
+            automaton.find(token.as_bytes())?.start()
+        };
+        Some((token_start + start, token_start))
+    }
+
+    fn key_token_start(&self, text: &str, end: usize, floor: usize) -> usize {
+        let bytes = text.as_bytes();
+        if self.token_extra_chars.is_empty() && self.token_folded_chars.is_empty() {
+            let mut start = end;
+            while start > floor && is_key_continue(bytes[start - 1]) {
+                start -= 1;
+            }
+            return start;
+        }
+        let mut start = end;
+        for (offset, c) in text[floor..end].char_indices().rev() {
+            let part_of_token = (c.is_ascii() && is_key_continue(c as u8))
+                || self.token_extra_chars.contains(&c)
+                || self
+                    .token_folded_chars
+                    .contains(&casefold_table::fold_char(c));
+            if !part_of_token {
+                break;
+            }
+            start = floor + offset;
+        }
+        start
+    }
+
+    /// Fill `scratch` with `text[start..end]` canonicalized, recording the raw
+    /// offset behind each canonical byte, and (when `virtual_separator` is
+    /// set) a virtual separator at every raw camelCase boundary. Then append
+    /// the raw start of every registered key whose canonical form ends exactly
+    /// at `end`.
+    fn collect_suffix_starts(
+        &self,
+        text: &str,
+        start: usize,
+        end: usize,
+        virtual_separator: Option<u8>,
+        scratch: &mut KeyScanScratch,
+    ) {
+        let Some(automaton) = self.automaton.as_ref() else {
+            return;
+        };
+        self.canonicalize_window(text, start, end, virtual_separator, scratch);
+        let canonical_len = scratch.len();
+        let (canonical, origins, starts) = scratch.split_canonical();
+        for hit in automaton.find_overlapping_iter(canonical) {
+            if hit.end() == canonical_len {
+                starts.push(origins[hit.start()]);
+            }
+        }
+    }
+
+    /// Canonicalize `text[start..end]` into `scratch`'s byte buffer, one raw
+    /// origin per canonical byte.
+    fn canonicalize_window(
+        &self,
+        text: &str,
+        start: usize,
+        end: usize,
+        virtual_separator: Option<u8>,
+        scratch: &mut KeyScanScratch,
+    ) {
+        scratch.clear();
+        let raw = text.as_bytes();
+        for (offset, c) in text[start..end].char_indices() {
+            let origin = start + offset;
+            if let Some(separator) = virtual_separator
+                && camel_boundary_at(raw, self.separator_mask, origin)
+            {
+                scratch.push(separator);
+                scratch.push_origin(origin);
+            }
+            let mut buffer = [0u8; 4];
+            let len = self.canonical_scalar(c, &mut buffer);
+            scratch.push_slice(&buffer[..len]);
+            for _ in 0..len {
+                scratch.push_origin(origin);
+            }
+        }
+    }
+
+    /// The canonical bytes of one raw scalar: folded by the configured
+    /// alphabet, then separator-canonicalized, never split.
+    fn canonical_scalar(&self, c: char, out: &mut [u8; 4]) -> usize {
+        let folded = match self.case_matching {
+            CaseMatching::Sensitive => c,
+            CaseMatching::AsciiInsensitive => c.to_ascii_lowercase(),
+            CaseMatching::UnicodeInsensitive => casefold_table::fold_char(c),
+        };
+        let len = folded.encode_utf8(out).len();
+        for byte in &mut out[..len] {
+            *byte = self.canonicalize(*byte);
+        }
+        len
     }
 
     /// Scan a non-ASCII key under Unicode folding: fold the whole haystack
@@ -456,7 +822,7 @@ impl CompiledKeyMatcher {
     /// virtual canonical separator at every raw camelCase boundary.
     fn fold_unicode_scan(&self, key: &str) -> Option<KeyHit> {
         let camel = self.camel_boundaries(key.as_bytes());
-        let mut scratch = KeyScratch::new();
+        let mut scratch = KeyScanScratch::new();
         let mut boundary_to_raw = Vec::with_capacity(key.len() + 1);
         for (raw_start, c) in key.char_indices() {
             self.push_folded(&mut scratch, &mut boundary_to_raw, raw_start, c);
@@ -501,22 +867,16 @@ impl CompiledKeyMatcher {
     /// or shrinks the byte length.
     fn push_folded(
         &self,
-        scratch: &mut KeyScratch,
+        scratch: &mut KeyScanScratch,
         boundary_to_raw: &mut Vec<usize>,
         raw_start: usize,
         c: char,
     ) {
-        match casefold_table::fold_char(c) {
-            folded if folded.is_ascii() => {
-                scratch.push(self.canonicalize(folded as u8));
-                boundary_to_raw.push(raw_start);
-            }
-            folded => {
-                let mut utf8 = [0u8; 4];
-                let bytes = folded.encode_utf8(&mut utf8).as_bytes();
-                scratch.push_slice(bytes);
-                boundary_to_raw.extend(std::iter::repeat_n(raw_start, bytes.len()));
-            }
+        let mut buffer = [0u8; 4];
+        let len = self.canonical_scalar(c, &mut buffer);
+        for &byte in &buffer[..len] {
+            scratch.push(byte);
+            boundary_to_raw.push(raw_start);
         }
     }
 
@@ -528,7 +888,7 @@ impl CompiledKeyMatcher {
         raw: &[u8],
         camel: &CamelBoundaries<'_>,
         separator: u8,
-        scratch: &mut KeyScratch,
+        scratch: &mut KeyScanScratch,
     ) -> Vec<usize> {
         scratch.clear();
         let mut insertions = Vec::new();
@@ -628,8 +988,13 @@ impl CompiledKeyMatcher {
         }
     }
 
+    /// Is `byte` one of this matcher's separators (the sentinel included)?
+    /// The `kv` scan reads its delimiter boundary through this when the
+    /// separator alphabet is folded (`case_fold="unicode"` or
+    /// `separator_equivalence`), where an ASCII letter stands for its other
+    /// cases.
     #[inline]
-    fn is_separator(&self, byte: u8) -> bool {
+    pub(crate) fn is_separator(&self, byte: u8) -> bool {
         byte == KEY_MATCHER_SEPARATOR_SENTINEL || is_separator_byte(self.separator_mask, byte)
     }
 
@@ -754,6 +1119,58 @@ fn is_separator_byte(separator_mask: u128, byte: u8) -> bool {
     byte < 128 && (separator_mask & (1u128 << byte)) != 0
 }
 
+/// The key-continuation class a `kv` key token is made of: a key char or a
+/// separator that is also a word-ish connector.
+pub(crate) fn is_key_continue(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+}
+
+/// The characters registered keys carry outside [`is_key_continue`], which a
+/// `substring` key token therefore has to keep: everything but the `kv`
+/// delimiters, whitespace, quotes, and backslash, so an ordinary ASCII rule
+/// keeps exactly the token boundaries it always had.
+fn token_extra_chars(keys: &[String]) -> Vec<char> {
+    let mut extra_chars = Vec::new();
+    for c in keys.iter().flat_map(|key| key.chars()) {
+        if !(c.is_ascii() && is_key_continue(c as u8))
+            && !is_kv_token_break(c)
+            && !extra_chars.contains(&c)
+        {
+            extra_chars.push(c);
+        }
+    }
+    extra_chars
+}
+
+/// Framing that neither a raw nor a fold-equivalent registered character may
+/// carry into a `kv` key token.
+fn is_kv_token_break(c: char) -> bool {
+    c.is_ascii_whitespace() || matches!(c, '=' | ':' | '"' | '\'' | '\\')
+}
+
+/// Is there an ASCII camelCase boundary between `boundary - 1` and
+/// `boundary`? Read on the input's own bytes (`L -> U`, `D -> U`, `U -> UL`,
+/// none across a separator), in the raw coordinates a fold never shifts.
+fn camel_boundary_at(raw: &[u8], separator_mask: u128, boundary: usize) -> bool {
+    if boundary == 0 || boundary >= raw.len() {
+        return false;
+    }
+    let previous = raw[boundary - 1];
+    let current = raw[boundary];
+    if is_separator_byte(separator_mask, previous)
+        || is_separator_byte(separator_mask, current)
+        || !current.is_ascii_uppercase()
+    {
+        return false;
+    }
+    previous.is_ascii_lowercase()
+        || previous.is_ascii_digit()
+        || (previous.is_ascii_uppercase()
+            && raw.get(boundary + 1).is_some_and(|next| {
+                next.is_ascii_lowercase() && !is_separator_byte(separator_mask, *next)
+            }))
+}
+
 /// The zero-width ASCII camelCase boundaries of one input, evaluated on its
 /// original bytes (`L -> U`, `D -> U`, `U -> UL`, none across a separator).
 struct CamelBoundaries<'a> {
@@ -776,23 +1193,7 @@ impl<'a> CamelBoundaries<'a> {
 
     /// Does a virtual boundary sit between `boundary - 1` and `boundary`?
     fn holds(&self, boundary: usize) -> bool {
-        if !self.active || boundary == 0 || boundary >= self.raw.len() {
-            return false;
-        }
-        let previous = self.raw[boundary - 1];
-        let current = self.raw[boundary];
-        if is_separator_byte(self.separator_mask, previous)
-            || is_separator_byte(self.separator_mask, current)
-            || !current.is_ascii_uppercase()
-        {
-            return false;
-        }
-        previous.is_ascii_lowercase()
-            || previous.is_ascii_digit()
-            || (previous.is_ascii_uppercase()
-                && self.raw.get(boundary + 1).is_some_and(|next| {
-                    next.is_ascii_lowercase() && !is_separator_byte(self.separator_mask, *next)
-                }))
+        self.active && camel_boundary_at(self.raw, self.separator_mask, boundary)
     }
 }
 
@@ -828,7 +1229,8 @@ impl SpanMap<'_> {
 /// camelCase pass adds at most one virtual separator per input byte.
 const KEY_MATCHER_STACK_BYTES: usize = 128;
 
-/// [`CompiledKeyMatcher::matching_key`]'s canonicalized byte buffer: a
+/// [`CompiledKeyMatcher::matching_key`]'s and
+/// [`CompiledKeyMatcher::suffix_key`]'s canonicalized byte buffer: a
 /// metadata-key-sized canonicalized haystack stays on the stack, and a buffer
 /// that outgrows the window spills to the heap in place. (`std` has no
 /// stack-backed byte buffer, and the redaction graph carries no
@@ -840,21 +1242,32 @@ const KEY_MATCHER_STACK_BYTES: usize = 128;
 /// change the byte length and a longer key can outgrow the window, so the
 /// spill is the one growth path: it copies the live prefix and lets the heap
 /// double from there.
-struct KeyScratch {
+///
+/// A `kv` rule reuses one of these for its whole delimiter loop, which is what
+/// keeps resolving a key free of per-delimiter allocation: `origins` holds the
+/// raw offset behind each canonical byte, and `starts` the candidates one
+/// suffix query found.
+pub(crate) struct KeyScanScratch {
     /// The stack window.
     stack: [u8; 2 * KEY_MATCHER_STACK_BYTES],
     /// How many of `stack` are live; unused once `heap` is in play.
     len: usize,
     /// The storage for a buffer that outgrew the stack window.
     heap: Option<Vec<u8>>,
+    /// The raw byte offset behind each live canonical byte.
+    origins: Vec<usize>,
+    /// The raw starts one suffix query found, across its passes.
+    starts: Vec<usize>,
 }
 
-impl KeyScratch {
-    fn new() -> Self {
+impl KeyScanScratch {
+    pub(crate) fn new() -> Self {
         Self {
             stack: [0; 2 * KEY_MATCHER_STACK_BYTES],
             len: 0,
             heap: None,
+            origins: Vec::new(),
+            starts: Vec::new(),
         }
     }
 
@@ -863,6 +1276,7 @@ impl KeyScratch {
             Some(heap) => heap.clear(),
             None => self.len = 0,
         }
+        self.origins.clear();
     }
 
     fn len(&self) -> usize {
@@ -875,7 +1289,9 @@ impl KeyScratch {
     /// Move the live stack bytes into a heap buffer with room for `additional`
     /// more, and return it.
     fn spill(&mut self, additional: usize) -> &mut Vec<u8> {
-        let Self { stack, len, heap } = self;
+        let Self {
+            stack, len, heap, ..
+        } = self;
         heap.get_or_insert_with(|| {
             let capacity = len.saturating_add(additional).max(stack.len() * 2);
             let mut spilled = Vec::with_capacity(capacity);
@@ -906,11 +1322,33 @@ impl KeyScratch {
         }
     }
 
+    fn push_origin(&mut self, origin: usize) {
+        self.origins.push(origin);
+    }
+
     fn as_slice(&self) -> &[u8] {
         match &self.heap {
             Some(heap) => heap,
             None => &self.stack[..self.len],
         }
+    }
+
+    /// The canonical buffer, its per-byte raw origins, and the candidate list
+    /// at once: the suffix scan reads the first two while appending to the
+    /// third.
+    fn split_canonical(&mut self) -> (&[u8], &[usize], &mut Vec<usize>) {
+        let Self {
+            stack,
+            len,
+            heap,
+            origins,
+            starts,
+        } = self;
+        let canonical: &[u8] = match heap {
+            Some(heap) => heap,
+            None => &stack[..*len],
+        };
+        (canonical, origins, starts)
     }
 }
 
@@ -1353,6 +1791,24 @@ mod tests {
         // With no equivalent spelling present, the earliest registration wins.
         let canonical = equivalence_matcher(&["api.key", "api_key"], "._-");
         assert_eq!(canonical.matching_key("x-api-key.v1"), Some("api.key"));
+    }
+
+    #[test]
+    fn key_matcher_counts_every_registration() {
+        // The count is what the caller registered, not what the automaton
+        // compiled: canonically identical spellings share one pattern but each
+        // is its own registration, and `exact_keys` are registrations too.
+        let matcher = matcher_with(
+            &["API", "api", "api", "token"],
+            &["token", "authorization"],
+            segment_options("._-"),
+        );
+        assert_eq!(matcher.len(), 6);
+        assert!(!matcher.is_empty());
+        assert_eq!(
+            matcher_with(&["only"], &[], segment_options("._-")).len(),
+            1
+        );
     }
 
     #[test]
@@ -1831,7 +2287,7 @@ mod tests {
 
     #[test]
     fn key_scratch_spills_from_stack_to_heap_and_reuses_the_heap() {
-        let mut scratch = KeyScratch::new();
+        let mut scratch = KeyScanScratch::new();
         for byte in 0..=255u8 {
             scratch.push(byte);
         }
@@ -1857,7 +2313,7 @@ mod tests {
 
     #[test]
     fn key_scratch_push_slice_spills_in_one_step_and_stays_linear() {
-        let mut scratch = KeyScratch::new();
+        let mut scratch = KeyScanScratch::new();
         scratch.push_slice(&[0x01; 200]);
         assert!(scratch.heap.is_none(), "200 bytes fit the 256-byte window");
         scratch.push_slice(&[0x02; 56]);
@@ -1870,7 +2326,7 @@ mod tests {
         assert!(scratch.as_slice()[200..].iter().all(|&byte| byte == 0x02));
 
         let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
-        let mut big = KeyScratch::new();
+        let mut big = KeyScanScratch::new();
         big.push_slice(&payload);
         assert_eq!(big.as_slice(), payload.as_slice());
         assert!(

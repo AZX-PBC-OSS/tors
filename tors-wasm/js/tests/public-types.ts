@@ -26,7 +26,9 @@ import {
   Replace,
   Rule,
   Seg,
+  type KeyCaseFold as BuildersKeyCaseFold,
   type PrefixRuleSpec,
+  type RuleAllowlistOptions,
   type RuleSpec,
 } from "../src/builders.js";
 
@@ -85,9 +87,38 @@ const rules: readonly RuleSpec[] = [
     keyMatch: "segment",
     anchors: ["query"],
     quoteModes: ["double", "unquoted"],
+    splitCamelCase: true,
+    separatorEquivalence: true,
+    caseFold: "unicode",
+    allowPrefixes: ["vault:"],
+    allowExact: ["public"],
+    allowCaseInsensitive: true,
   }),
 ];
 const prefix: PrefixRuleSpec = Rule.prefix("p", ["p-"]);
+
+// The exemption options are one shared shape on every rule builder, built-in rules
+// included, and the builder subpath publishes the key-fold vocabulary it uses so a
+// spec can be built without loading the compiled module.
+const allowlistOptions: RuleAllowlistOptions = {
+  allowPrefixes: ["/v1/"],
+  allowExact: ["public"],
+  allowCaseInsensitive: true,
+};
+Rule.builtin("bearer", "log:bare_bearer", allowlistOptions);
+Rule.prefix("p", ["p-"], allowlistOptions);
+Rule.segment("s", [Seg.literal("abc")], allowlistOptions);
+Rule.context("c", ["dob"], [Seg.digits(8)], allowlistOptions);
+Rule.kv("k", ["password"], allowlistOptions);
+const builderFold: BuildersKeyCaseFold = "unicode";
+const sharedFold: KeyCaseFold = builderFold;
+void sharedFold;
+// @ts-expect-error -- a built-in rule carries no validator, but it does carry the allowlists.
+Rule.builtin("bearer", "log:bare_bearer", { validator: "luhn" });
+// @ts-expect-error -- ASCII and Unicode are the only key folds a kv rule takes.
+Rule.kv("k", ["password"], { caseFold: "full" });
+// @ts-expect-error -- the allowlist case flag is a boolean, not its string spelling.
+Rule.kv("k", ["password"], { allowCaseInsensitive: "yes" });
 
 /**
  * A `using` block releases both compiled handles on every exit path, which only

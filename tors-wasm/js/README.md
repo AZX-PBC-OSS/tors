@@ -189,6 +189,26 @@ try {
 }
 ```
 
+Every rule kind, the built-in one included, takes an exemption list:
+`allowPrefixes`, `allowExact`, and `allowCaseInsensitive` (the portable
+`allow_prefixes`, `allow_exact`, `allow_case_insensitive`). An exempt match is
+not redacted, and `allowCaseInsensitive` compares the list under ASCII case
+folding. `Rule.kv` also takes the key matcher's three key-matching options:
+`splitCamelCase`, `separatorEquivalence`, and `caseFold`, because a `kv` rule
+asks the same engine which registered key ends at a delimiter.
+
+```ts
+import { Rule } from "@azx-pbc/tors/builders";
+
+Rule.kv("creds", ["api_key"], {
+  keyMatch: "segment",
+  splitCamelCase: true,
+  separatorEquivalence: true,
+  allowPrefixes: ["vault:"],
+  allowCaseInsensitive: true,
+});
+```
+
 `scrubReport` returns counts and UTF-16 spans, `findSpans`/`contains` answer
 the questions short of a full scrub, and `scrubFolded`/`containsFolded` fold
 first: the scrub splices the original, the predicate only answers whether any
