@@ -459,7 +459,7 @@ Every probe-able cell above was verified against the committed fixtures in
 converted byte-identically to their bases and pinned as such). The legacy
 `doc`/`xls`/`ppt` cells are exercised against committed binary OLE fixtures
 in `tests/legacy_corpus/` (`t.doc`, `book3.xls`, `deck3.ppt`), pinned by both
-the crate-side tests (`src/documents_impl.rs`) and the Python suite
+the crate-side tests (`src/documents_impl/tests/geometry.rs`) and the Python suite
 (`tests/test_documents_page_layout.py`). The `.msg` row's conversions and refusals
 run against the suite's deterministic CFB v3 message builder in
 `tests/documents.py`, since no Outlook-authored sample is committed.

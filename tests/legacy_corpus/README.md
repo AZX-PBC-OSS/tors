@@ -16,7 +16,7 @@ have no generator. The pin is the committed bytes themselves; a refresh
 is a deliberate fixture change, re-run through the same pipeline.
 
 Loaded by both ends of the geometry pin: the core
-(`src/documents_impl.rs`'s tests, `include_bytes!`) and the payload
+(`src/documents_impl/tests/fixtures.rs`, `include_bytes!`) and the payload
 suite (`tests/test_documents_page_layout.py`, the legacy-fixture cells).
 `deck3.ppt` is large on disk (~600 KB) because soffice's legacy
 PowerPoint export carries a fixed template payload; it is ~6 KB
