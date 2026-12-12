@@ -397,8 +397,10 @@ export class CompiledRedactor implements Disposable {
    *
    * {@link scrubFolded}'s detection without the splice, taking `mode`, `maxChars` and
    * `foldFullstop` exactly as it does: a rule that fires answers `true` even when its
-   * replacement reproduces the match, while a candidate a validator rejects on the
-   * original text does not fire. `maxChars` is handled the same way — a limit that is negative,
+   * replacement reproduces the match. A validator reads the capture its lane scanned,
+   * so a folded candidate whose rejoined capture passes its validator fires here
+   * exactly as it splices there, while an allowlist still reads the original span.
+   * `maxChars` is handled the same way — a limit that is negative,
    * fractional, non-finite or above `u32::MAX` is `invalid_argument`, while a valid cap
    * folding exceeds is `char_limit_exceeded` under `"throw"` and `true` under `"redact"`
    * (fail-closed: an unscanned text never answers `false`).

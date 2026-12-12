@@ -2539,8 +2539,8 @@ def test_contains_folded_and_scrub_folded_agree_in_every_fold_mode(
 
 
 def test_contains_folded_and_scrub_folded_agree_on_a_validator_rejection() -> None:
-    """A validator that rejects the unfolded original answers ``False`` in
-    every mode, exactly as ``scrub_folded`` leaves the text unspliced."""
+    """A validator that rejects the capture answers ``False`` in every mode,
+    exactly as ``scrub_folded`` leaves the text unspliced."""
     redactor = tors.CompiledRedactor(
         [tors.Rule.prefix("sk", ["sk-"], min_tail=6, validator="has_digit")]
     )
@@ -2646,7 +2646,7 @@ def test_contains_folded_honours_fullstop_resolution() -> None:
     assert redactor.contains_folded(text, mode="nfkc_invisible", fold_fullstop=False) is False
 
 
-def test_contains_folded_validates_the_unfolded_original() -> None:
+def test_contains_folded_validates_the_folded_capture() -> None:
     card = tors.CompiledRedactor(
         [
             tors.Rule.segment(
@@ -2655,22 +2655,170 @@ def test_contains_folded_validates_the_unfolded_original() -> None:
                 left_boundary="none",
                 right_boundary="none",
                 validator="luhn",
+                replace=tors.Replace.drop(),
             )
         ]
     )
-    # Superscript digits fold to a Luhn-valid ASCII run, but the mapped
-    # original span holds no digits: `luhn` rejects it, so nothing fires —
-    # exactly as `scrub_folded` answers.
+    # Superscript digits fold to a Luhn-valid ASCII run. The validator reads
+    # the folded capture, so the rule fires and the ORIGINAL superscript span
+    # is what gets spliced.
     superscript = "\u2074" + "\u00b9" * 15
     folded = tors.fold_with_offsets(superscript).text
     assert folded == "4" + "1" * 15
-    # The rule itself accepts those folded bytes, so the `False` below is the
-    # validator reading the ORIGINAL capture, not a missed match.
-    assert card.contains(folded) is True
-    assert card.scrub_folded(superscript) == superscript
-    assert card.contains_folded(superscript) is False
-    # The control: the same digits as ASCII fire through the same rule.
-    assert card.contains_folded("4111111111111111") is True
+    assert card.scrub_folded(superscript) == ""
+    assert card.contains_folded(superscript) is True
+    (span,) = card.find_spans_folded(superscript)
+    assert (span["start"], span["end"]) == (0, len(superscript))
+
+    # The folded-invalid control: the same 16-digit shape with a wrong check
+    # digit matches the rule but fails the validator on the folded bytes.
+    invalid = "\u2074" + "\u00b9" * 14 + "\u00b2"
+    assert card.scrub_folded(invalid) == invalid
+    assert card.contains_folded(invalid) is False
+
+    # Mode isolation: the table modes keep superscripts as non-ASCII scalars,
+    # so the digit run never forms.
+    for mode in ("minimal", "default_ignorable", "renderless"):
+        assert card.contains_folded(superscript, mode=mode) is False, mode
+
+
+def test_folded_lane_validators_match_a_card_split_by_invisibles() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.prefix(
+                "card",
+                ["ACM-"],
+                min_tail=16,
+                tail_charset="digits",
+                left_boundary="none",
+                right_boundary="none",
+                validator="luhn",
+                replace=tors.Replace.mask_capture(),
+            )
+        ]
+    )
+    # A card split by three internal zero-width spaces and one with an adjacent
+    # deletion gap right after the prefix: the raw lane cannot span the
+    # invisible, the folded lane reads the rejoined card, and `mask_capture`
+    # keeps the frame while masking the whole original tail.
+    for text in (
+        "ACM-4012\u200b8888\u200b8888\u200b1881",
+        "ACM-\u200b4012888888881881",
+    ):
+        assert redactor.scrub(text) == text
+        assert redactor.contains_folded(text, mode="nfkc_default_ignorable") is True
+        assert redactor.scrub_folded(text, mode="nfkc_default_ignorable") == "ACM-***"
+        for resolve_overlaps in (True, False):
+            spans = redactor.find_spans_folded(
+                text,
+                mode="nfkc_default_ignorable",
+                resolve_overlaps=resolve_overlaps,
+            )
+            assert [(span["start"], span["end"]) for span in spans] == [(0, len(text))], (
+                text,
+                resolve_overlaps,
+            )
+
+
+def test_folded_lanes_do_not_share_validator_memoization() -> None:
+    # The raw and folded lanes hold different bytes at the same offsets. A
+    # shared scan would replay the folded verdict for the raw capture and
+    # report a raw span that no rule validated.
+    sk = tors.CompiledRedactor(
+        [
+            tors.Rule.prefix(
+                "sk",
+                ["sk-"],
+                min_tail=1,
+                max_tail=5,
+                tail_charset="non_ws_delim",
+                validator="has_digit",
+            )
+        ]
+    )
+    text = "sk-a\u200ba111"
+    spans = sk.find_spans_folded(text, mode="minimal", resolve_overlaps=False)
+    assert [(span["start"], span["end"]) for span in spans] == [(0, len(text))]
+
+    acm = tors.CompiledRedactor(
+        [
+            tors.Rule.prefix(
+                "acm",
+                ["ACM-"],
+                min_tail=1,
+                max_tail=16,
+                tail_charset="non_ws_delim",
+                left_boundary="token",
+                right_boundary="none",
+                validator="has_digit",
+            )
+        ]
+    )
+    text = "ACM-\uff11\uff12\uff13\uff14abcdefghijkl"
+    spans = acm.find_spans_folded(text, mode="nfkc_invisible", resolve_overlaps=False)
+    assert [(span["start"], span["end"]) for span in spans] == [(0, len(text))]
+
+
+def test_an_allowlisted_region_outranks_a_nested_valid_card() -> None:
+    def card(allow_prefixes: tuple[str, ...]) -> tors.CompiledRedactor:
+        return tors.CompiledRedactor(
+            [
+                tors.Rule.kv(
+                    "card",
+                    ["password"],
+                    key_match="substring",
+                    anchors=[],
+                    quote_modes=["unquoted"],
+                    allow_prefixes=allow_prefixes,
+                    validator="luhn",
+                    replace=tors.Replace.mask_capture(),
+                )
+            ]
+        )
+
+    # A zero-width space hides the key from the raw lane and a fullwidth `=`
+    # hides the nested pair, so only the folded lane sees either.
+    text = "pass\u200bword=vault:password\uff1d378282246310005"
+    exempt = card(("vault:",))
+    assert exempt.contains(text) is False
+    assert exempt.scrub_folded(text, mode="nfkc_default_ignorable") == text
+    assert exempt.contains_folded(text, mode="nfkc_default_ignorable") is False
+    unresolved = exempt.find_spans_folded(
+        text, mode="nfkc_default_ignorable", resolve_overlaps=False
+    )
+    assert unresolved == []
+
+    # Removing the allowlist reveals the nested card.
+    revealed = card(())
+    assert revealed.contains_folded(text, mode="nfkc_default_ignorable") is True
+    assert (
+        revealed.scrub_folded(text, mode="nfkc_default_ignorable")
+        == "pass\u200bword=vault:password\uff1d***"
+    )
+
+
+def test_a_folded_rejection_never_hides_a_raw_survivor() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.prefix(
+                "card",
+                ["ACM-"],
+                min_tail=16,
+                tail_charset="digits",
+                left_boundary="none",
+                right_boundary="none",
+                validator="luhn",
+                replace=tors.Replace.mask_capture(),
+            )
+        ]
+    )
+    # The raw lane accepts the 16 ASCII digits. The folded lane sees the
+    # trailing fullwidth digit as a 17th digit and rejects, and the union must
+    # still redact the raw span.
+    text = "ACM-4111888888881881\uff11"
+    assert redactor.contains(text) is True
+    assert redactor.contains_folded(text, mode="nfkc_invisible") is True
+    assert redactor.scrub_folded(text, mode="nfkc_invisible") == "ACM-***\uff11"
 
 
 @pytest.mark.parametrize(

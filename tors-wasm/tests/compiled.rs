@@ -899,11 +899,10 @@ fn contains_folded_answers_the_fire_predicate_not_a_text_difference() {
 }
 
 #[test]
-fn contains_folded_validates_the_unfolded_original() {
-    // Folding drops the zero-width space, so the folded text holds a Luhn-valid
-    // 16-digit run. The candidate maps back onto the original, where `luhn`
-    // rejects the non-digit bytes, so the rule must not fire — exactly as it
-    // does not splice.
+fn contains_folded_validates_the_folded_capture() {
+    // Folding drops the zero-width space, so the folded text holds a
+    // Luhn-valid 16-digit run. The validator reads that folded capture, so
+    // the rule fires and the original evasive span is what gets spliced.
     let redactor = compiled(json!({"rules": [{
         "kind": "segment",
         "name": "card",
@@ -914,19 +913,226 @@ fn contains_folded_validates_the_unfolded_original() {
         "replace": {"mode": "drop"}
     }]}));
     let evasive = "4111111111111\u{200B}111";
-    assert!(!dropping(&redactor, evasive, Some("ascii_printable")));
+    assert_eq!(redactor.scrub(evasive).expect("a scan"), evasive);
     assert!(
-        !redactor
+        redactor
             .contains_folded(evasive, Some("ascii_printable"), None, None, &[])
             .expect("runs")
     );
-    // The control: the same digits as one ASCII run DO fire through the rule.
-    let ascii = "4111111111111111";
-    assert!(dropping(&redactor, ascii, Some("ascii_printable")));
+    assert_eq!(
+        redactor
+            .scrub_folded(evasive, Some("ascii_printable"), None, None, &[])
+            .expect("runs"),
+        ""
+    );
+    let report = parse_json(
+        &redactor
+            .find_spans_folded_json(evasive, Some("ascii_printable"), None, None, true, &[])
+            .expect("runs"),
+    );
+    assert_eq!(
+        spans(&report),
+        vec![(0, evasive.encode_utf16().count(), "card".to_owned())]
+    );
+
+    // The folded-invalid control: the same shape with a wrong check digit
+    // matches the rule and is rejected on the folded bytes.
+    let invalid = "4111111111111\u{200B}112";
+    assert_eq!(
+        redactor
+            .scrub_folded(invalid, Some("ascii_printable"), None, None, &[])
+            .expect("runs"),
+        invalid
+    );
+
+    // Mode isolation: U+2063 is Default Ignorable but outside the minimal
+    // set, so only the modes that drop it reveal the run.
+    let split = "4111\u{2063}888888881881";
+    assert!(
+        !redactor
+            .contains_folded(split, Some("minimal"), None, None, &[])
+            .expect("runs")
+    );
     assert!(
         redactor
-            .contains_folded(ascii, Some("ascii_printable"), None, None, &[])
+            .contains_folded(split, Some("default_ignorable"), None, None, &[])
             .expect("runs")
+    );
+}
+
+#[test]
+fn folded_lane_validators_match_a_card_split_by_invisibles() {
+    let redactor = compiled(json!({"rules": [{
+        "kind": "prefix",
+        "name": "card",
+        "prefixes": ["ACM-"],
+        "min_tail": 16,
+        "tail_charset": "digits",
+        "left_boundary": "none",
+        "right_boundary": "none",
+        "validator": "luhn",
+        "replace": {"mode": "mask_capture"}
+    }]}));
+    for text in [
+        "ACM-4012\u{200B}8888\u{200B}8888\u{200B}1881",
+        "ACM-\u{200B}4012888888881881",
+    ] {
+        assert_eq!(redactor.scrub(text).expect("a scan"), text);
+        assert!(
+            redactor
+                .contains_folded(text, Some("nfkc_default_ignorable"), None, None, &[])
+                .expect("runs")
+        );
+        assert_eq!(
+            redactor
+                .scrub_folded(text, Some("nfkc_default_ignorable"), None, None, &[])
+                .expect("runs"),
+            "ACM-***",
+            "{text:?}"
+        );
+        for resolve_overlaps in [true, false] {
+            let report = parse_json(
+                &redactor
+                    .find_spans_folded_json(
+                        text,
+                        Some("nfkc_default_ignorable"),
+                        None,
+                        None,
+                        resolve_overlaps,
+                        &[],
+                    )
+                    .expect("runs"),
+            );
+            assert_eq!(
+                spans(&report),
+                vec![(0, text.encode_utf16().count(), "card".to_owned())],
+                "{text:?} resolve={resolve_overlaps}"
+            );
+        }
+    }
+}
+
+#[test]
+fn folded_lanes_do_not_share_validator_memoization() {
+    // The raw and folded lanes hold different bytes at the same offsets. A
+    // shared scan would replay the folded verdict for the raw capture and
+    // report a raw span that no rule validated.
+    let sk = compiled(json!({"rules": [{
+        "kind": "prefix",
+        "name": "sk",
+        "prefixes": ["sk-"],
+        "min_tail": 1,
+        "max_tail": 5,
+        "tail_charset": "non_ws_delim",
+        "validator": "has_digit"
+    }]}));
+    let text = "sk-a\u{200B}a111";
+    let report = parse_json(
+        &sk.find_spans_folded_json(text, Some("minimal"), None, None, false, &[])
+            .expect("runs"),
+    );
+    assert_eq!(
+        spans(&report),
+        vec![(0, text.encode_utf16().count(), "sk".to_owned())]
+    );
+
+    let acm = compiled(json!({"rules": [{
+        "kind": "prefix",
+        "name": "acm",
+        "prefixes": ["ACM-"],
+        "min_tail": 1,
+        "max_tail": 16,
+        "tail_charset": "non_ws_delim",
+        "left_boundary": "token",
+        "right_boundary": "none",
+        "validator": "has_digit"
+    }]}));
+    let text = "ACM-\u{FF11}\u{FF12}\u{FF13}\u{FF14}abcdefghijkl";
+    let report = parse_json(
+        &acm.find_spans_folded_json(text, Some("nfkc_invisible"), None, None, false, &[])
+            .expect("runs"),
+    );
+    assert_eq!(
+        spans(&report),
+        vec![(0, text.encode_utf16().count(), "acm".to_owned())]
+    );
+}
+
+#[test]
+fn an_allowlisted_region_outranks_a_nested_valid_card() {
+    let cv = |allow_prefixes: Value| {
+        compiled(json!({"rules": [{
+            "kind": "kv",
+            "name": "card",
+            "keys": ["password"],
+            "key_match": "substring",
+            "anchors": [],
+            "quote_modes": ["unquoted"],
+            "allow_prefixes": allow_prefixes,
+            "validator": "luhn",
+            "replace": {"mode": "mask_capture"}
+        }]}))
+    };
+    // A zero-width space hides the key from the raw lane and a fullwidth `=`
+    // hides the nested pair, so only the folded lane sees either.
+    let text = "pass\u{200B}word=vault:password\u{FF1D}378282246310005";
+    let exempt = cv(json!(["vault:"]));
+    assert!(!exempt.contains(text).expect("a scan"));
+    assert_eq!(
+        exempt
+            .scrub_folded(text, Some("nfkc_default_ignorable"), None, None, &[])
+            .expect("runs"),
+        text
+    );
+    assert!(
+        !exempt
+            .contains_folded(text, Some("nfkc_default_ignorable"), None, None, &[])
+            .expect("runs")
+    );
+
+    // Removing the allowlist reveals the nested card.
+    let revealed = cv(json!([]));
+    assert!(
+        revealed
+            .contains_folded(text, Some("nfkc_default_ignorable"), None, None, &[])
+            .expect("runs")
+    );
+    assert_eq!(
+        revealed
+            .scrub_folded(text, Some("nfkc_default_ignorable"), None, None, &[])
+            .expect("runs"),
+        "pass\u{200B}word=vault:password\u{FF1D}***"
+    );
+}
+
+#[test]
+fn a_folded_rejection_never_hides_a_raw_survivor() {
+    let redactor = compiled(json!({"rules": [{
+        "kind": "prefix",
+        "name": "card",
+        "prefixes": ["ACM-"],
+        "min_tail": 16,
+        "tail_charset": "digits",
+        "left_boundary": "none",
+        "right_boundary": "none",
+        "validator": "luhn",
+        "replace": {"mode": "mask_capture"}
+    }]}));
+    // The raw lane accepts the 16 ASCII digits. The folded lane sees the
+    // trailing fullwidth digit as a 17th digit and rejects, and the union
+    // must still redact the raw span.
+    let text = "ACM-4111888888881881\u{FF11}";
+    assert!(redactor.contains(text).expect("a scan"));
+    assert!(
+        redactor
+            .contains_folded(text, Some("nfkc_invisible"), None, None, &[])
+            .expect("runs")
+    );
+    assert_eq!(
+        redactor
+            .scrub_folded(text, Some("nfkc_invisible"), None, None, &[])
+            .expect("runs"),
+        "ACM-***\u{FF11}"
     );
 }
 

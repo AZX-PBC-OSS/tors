@@ -802,10 +802,10 @@ impl Redactor {
     /// [`Self::scrub_folded`]'s fire predicate without the splice: the same
     /// `mode`, `fold_fullstop` and `max_chars` apply, so a rule that fires
     /// answers `true` even when its replacement reproduces the match.
-    /// Validators still read the original capture, so a rejected candidate does
-    /// not fire here exactly as it does not splice there. `mask` is
-    /// [`Self::scrub_folded`]'s: the caller's neutralized lone surrogates fold
-    /// as non-printable.
+    /// Validators read the capture each lane scanned, so a candidate whose
+    /// folded capture passes its validator fires here exactly as it splices
+    /// there. `mask` is [`Self::scrub_folded`]'s: the caller's neutralized
+    /// lone surrogates fold as non-printable.
     pub fn contains_folded(
         &self,
         text: &str,

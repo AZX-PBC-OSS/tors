@@ -63,9 +63,11 @@
 //! 1. generate candidates (per rule, ascending rule index);
 //! 2. drop empty spans;
 //! 3. apply `allow_exact` / `allow_prefixes` (to a `kv` candidate's inner
-//!    value, otherwise to the candidate's full text);
+//!    value, otherwise to the candidate's full text), always against the
+//!    original stage text;
 //! 4. apply the rule's validator to the captured sub-span when the rule
-//!    defines one, the full span otherwise;
+//!    defines one, the full span otherwise, reading the bytes of the lane
+//!    the candidate was found in;
 //! 5. resolve overlaps;
 //! 6. splice once.
 //!
@@ -89,12 +91,15 @@
 //! capture frame that no longer describes it.
 //!
 //! `scrub_folded` runs that pipeline per stage: fold the stage input, detect
-//! over the folded text, map candidates back to the stage input's offsets,
-//! and only then filter, resolve and splice — so an evasion fold can reveal a
-//! secret but can never rewrite unrelated output. Detection is the union of
-//! that folded lane and a direct scan of the stage input, because a fold is
-//! lossy: it drops whitespace, controls, and invisible scalars and expands
-//! NFKC sequences, any of which can be the boundary, separator, or
+//! over the folded text, and filter, resolve and splice, mapping each
+//! surviving candidate back to the stage input's offsets before containment
+//! and the splice, so an evasion fold can reveal a secret but can never
+//! rewrite unrelated output. Each lane validates the bytes it scanned: the
+//! folded lane validates the folded capture, and both lanes run the allowlist
+//! against the original stage text. Detection is the
+//! union of that folded lane and a direct scan of the stage input, because a
+//! fold is lossy: it drops whitespace, controls, and invisible scalars and
+//! expands NFKC sequences, any of which can be the boundary, separator, or
 //! validator-clean span the raw text relied on. The folded scans are
 //! therefore monotonic over the raw ones — a fold can reveal a match, never
 //! hide one. An identity fold skips the offset tables and the second lane.
@@ -1745,8 +1750,14 @@ fn valid_ymd(year: u32, month: u32, day: u32) -> bool {
 ///
 /// A validator whose verdict is decided by a bounded window never needs
 /// this: it costs a constant per candidate.
-#[derive(Default)]
-struct ValidatorScan {
+///
+/// A scan is bound to one lane's bytes and never shared: the two lanes of a
+/// folded stage hold different text at the same byte offsets, so a verdict
+/// cached in one would be replayed for different bytes in the other.
+struct ValidatorScan<'a> {
+    /// The lane's text. A validator reads the bytes the rule actually
+    /// matched, which for the folded lane is the folded text.
+    text: &'a str,
     suffixes: Option<SuffixVerdicts>,
     /// The last validation of one scan: `(rule, start, end, verdict)`.
     last: Option<(usize, usize, usize, bool)>,
@@ -1762,17 +1773,18 @@ struct SuffixVerdicts {
     verdicts: Vec<bool>,
 }
 
-impl ValidatorScan {
+impl<'a> ValidatorScan<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            suffixes: None,
+            last: None,
+        }
+    }
+
     /// `validator.validate(capture)`, reusing one reverse pass when the
     /// capture is a suffix of a family already swept.
-    fn validate(
-        &mut self,
-        rule: usize,
-        validator: Validator,
-        text: &str,
-        start: usize,
-        end: usize,
-    ) -> bool {
+    fn validate(&mut self, rule: usize, validator: Validator, start: usize, end: usize) -> bool {
         if let Some((last_rule, last_start, last_end, verdict)) = self.last
             && last_rule == rule
             && last_start == start
@@ -1795,7 +1807,7 @@ impl ValidatorScan {
         {
             return cached.verdicts[start - cached.lo];
         }
-        let capture = &text[start..end];
+        let capture = &self.text[start..end];
         let verdict = if start >= end || !validator.sweeps(capture) {
             // A bounded validator, an empty capture, or a capture a pass
             // cannot answer (a comma-bearing geo value): answer this
@@ -2388,6 +2400,12 @@ struct CompiledRule {
 }
 
 impl CompiledRule {
+    /// Whether this rule declares an allowlist. Allowlist checks need the
+    /// candidate projected back to the original text; validator checks do not.
+    fn has_allowlist(&self) -> bool {
+        !self.allow_exact.is_empty() || !self.allow_prefixes.is_empty()
+    }
+
     fn allows(&self, matched: &str) -> bool {
         self.allow_exact.iter().any(|allowed| allowed == matched)
             || self
@@ -2421,25 +2439,22 @@ struct Candidate {
 }
 
 /// O(1) candidate-boundary mapping after one linear table construction.
-/// The tables are built lazily by the folded lane, only when a candidate exists.
-/// `None` represents an identity fold whose candidates already sit in original
-/// byte coordinates.
+/// The tables are built lazily by the folded lane, only when a candidate
+/// exists on a mutated fold.
 struct FoldedMapper {
-    boundaries: Option<Vec<(usize, usize)>>,
+    boundaries: Vec<(usize, usize)>,
 }
 
 impl FoldedMapper {
-    fn new(original: &str, folded: &fold_impl::Folded<'_>) -> Self {
-        let Some(origins) = folded.origins.as_deref() else {
-            return Self { boundaries: None };
-        };
-        let folded_text = folded.text.as_ref();
+    fn new(original: &str, folded_text: &str, origins: &[usize]) -> Self {
+        let folded_chars = origins.len();
+        debug_assert_eq!(folded_text.chars().count(), folded_chars);
         let mut original_offsets: Vec<usize> =
             original.char_indices().map(|(index, _)| index).collect();
         original_offsets.push(original.len());
         let original_chars = original_offsets.len() - 1;
         let map_start = |index: usize| {
-            if index == folded.chars {
+            if index == folded_chars {
                 return original_offsets[original_chars];
             }
             let current = origins
@@ -2487,34 +2502,36 @@ impl FoldedMapper {
         for (index, (byte, _)) in folded_text.char_indices().enumerate() {
             boundaries[byte] = (map_start(index), map_end(index));
         }
-        boundaries[folded_text.len()] = (map_start(folded.chars), map_end(folded.chars));
-        Self {
-            boundaries: Some(boundaries),
-        }
+        boundaries[folded_text.len()] = (map_start(folded_chars), map_end(folded_chars));
+        Self { boundaries }
     }
 
     fn map(&self, candidate: &Candidate) -> Candidate {
-        let Some(boundaries) = &self.boundaries else {
-            return *candidate;
-        };
         let cap = candidate.cap.map(|(start, end)| {
             if start == end {
                 // An empty capture has no final character of its own. Map
                 // both sides through the preceding character so deletion
                 // folds cannot invert it.
-                let offset = boundaries[start].1;
+                let offset = self.boundaries[start].1;
                 (offset, offset)
             } else {
-                (boundaries[start].0, boundaries[end].1)
+                (self.boundaries[start].0, self.boundaries[end].1)
             }
         });
         Candidate {
-            start: boundaries[candidate.start].0,
-            end: boundaries[candidate.end].1,
+            start: self.boundaries[candidate.start].0,
+            end: self.boundaries[candidate.end].1,
             cap,
             rule: candidate.rule,
         }
     }
+}
+
+/// A mutated fold detached from its input lifetime, carrying the origin map
+/// required to project folded candidates back to stage byte coordinates.
+struct MutatedFold {
+    text: String,
+    origins: Vec<usize>,
 }
 
 /// Carry a [`PrintabilityMask`] across one folded stage's splice: every masked
@@ -2868,15 +2885,18 @@ impl CompiledRedactor {
 
     fn contains_body(&self, text: &str) -> Result<bool> {
         self.check_input_chars(text)?;
-        let mut scan = ValidatorScan::default();
+        let mut scan = ValidatorScan::new(text);
         for stage in 0..=3u8 {
             // `Stop` ends a rule's walk at its first surviving candidate, so
             // an empty return is the only "nothing here" answer and a
             // non-empty one is the answer to the whole predicate.
-            let mut keep = |candidate: &Candidate| match self.filter(candidate, text, &mut scan) {
-                Verdict::Keep => Verdict::Stop,
-                verdict => verdict,
-            };
+            let mut keep =
+                |candidate: &Candidate| match self
+                    .filter(candidate, &mut scan, text, |candidate| *candidate)
+                {
+                    Verdict::Keep => Verdict::Stop,
+                    verdict => verdict,
+                };
             for (index, rule) in self.rules.iter().enumerate() {
                 if rule.stage != stage {
                     continue;
@@ -2903,22 +2923,23 @@ impl CompiledRedactor {
     pub fn find_spans(&self, text: &str, resolve_overlaps: bool) -> Result<Vec<SpanInfo>> {
         self.check_input_chars(text)?;
         if !resolve_overlaps {
-            let mut scan = ValidatorScan::default();
+            let mut scan = ValidatorScan::new(text);
             let mut spans: Vec<InputSpan> = Vec::new();
-            for (index, rule) in self.rules.iter().enumerate() {
-                let mut covered = 0usize;
-                let mut keep = |candidate: &Candidate| {
-                    let verdict = self.filter_uncontained(candidate, text, &mut scan, &mut covered);
-                    if verdict == Verdict::Keep {
+            for index in 0..self.rules.len() {
+                self.collect_lane_survivors(
+                    index,
+                    |candidate| *candidate,
+                    text,
+                    &mut scan,
+                    |candidate| {
                         spans.push(InputSpan {
                             start: candidate.start,
                             end: candidate.end,
                             rule: index,
                         });
-                    }
-                    verdict
-                };
-                let _ = rule_candidates(rule, index, text, &self.salt, &mut keep);
+                        Verdict::Keep
+                    },
+                );
                 self.check_spans(spans.len())?;
             }
             self.check_list(&spans)?;
@@ -3115,37 +3136,49 @@ impl CompiledRedactor {
             return Ok(Vec::new());
         }
         // An identity fold's own bytes are the raw bytes, so only a mutated
-        // fold has a second lane to scan — and only two lanes can project the
-        // same candidate twice.
-        let mutated = folded.origins.is_some();
+        // fold has a second lane to scan, and only two lanes can project the
+        // same candidate twice. `Cow::Borrowed` is the fold's identity signal;
+        // `origins` also encodes whether offsets were requested.
+        let mutated_origins: Option<&[usize]> = if matches!(&folded.text, Cow::Borrowed(_)) {
+            None
+        } else {
+            let origins = folded
+                .origins
+                .as_deref()
+                .expect("mutated fold requested with offsets carries an origin map");
+            debug_assert_eq!(origins.len(), folded.chars);
+            Some(origins)
+        };
         let mut mapper = None;
-        let mut scan = ValidatorScan::default();
-        let mut report = UnresolvedSpans::new(self, mutated);
-        for (index, rule) in self.rules.iter().enumerate() {
-            if mutated {
+        // Each lane keeps its own validator memo: the folded and raw texts
+        // share byte offsets but not bytes, so one lane's cached verdict must
+        // never answer the other's capture.
+        let mut folded_scan = ValidatorScan::new(folded.text.as_ref());
+        let mut raw_scan = ValidatorScan::new(text);
+        let mut report = UnresolvedSpans::new(self, mutated_origins.is_some());
+        for index in 0..self.rules.len() {
+            if let Some(origins) = mutated_origins {
                 let mapper = &mut mapper;
                 self.collect_lane_survivors(
-                    rule,
                     index,
-                    folded.text.as_ref(),
                     |candidate| {
                         mapper
-                            .get_or_insert_with(|| FoldedMapper::new(text, &folded))
+                            .get_or_insert_with(|| {
+                                FoldedMapper::new(text, folded.text.as_ref(), origins)
+                            })
                             .map(candidate)
                     },
                     text,
-                    &mut scan,
+                    &mut folded_scan,
                     |candidate| report.keep(candidate),
                 );
             }
             if report.overflow.is_none() {
                 self.collect_lane_survivors(
-                    rule,
                     index,
-                    text,
                     |candidate| *candidate,
                     text,
-                    &mut scan,
+                    &mut raw_scan,
                     |candidate| report.keep(candidate),
                 );
             }
@@ -3246,7 +3279,7 @@ impl CompiledRedactor {
         &self,
         text: &str,
         stage: u8,
-        folded: Option<&fold_impl::Folded<'_>>,
+        folded: Option<&MutatedFold>,
         mask: PrintabilityMask<'_>,
         fired: &mut usize,
         trail: &mut Option<SpanTrail>,
@@ -3317,14 +3350,15 @@ impl CompiledRedactor {
         &self,
         text: &str,
         stage: u8,
-        folded: Option<&fold_impl::Folded<'_>>,
+        folded: Option<&MutatedFold>,
     ) -> Vec<Candidate> {
-        // Validators read the ORIGINAL capture. Build the offset tables on
-        // the first folded candidate, then map and filter during enumeration
-        // so a rejected segment cannot spend a span that hides a valid
-        // overlap.
+        // Each lane validates against its own bytes. The offset tables are
+        // built on the first folded candidate that needs them, so a rejected
+        // candidate cannot spend a span that hides a valid overlap.
         let mut mapper = None;
-        let mut scan = ValidatorScan::default();
+        let mut folded_scan =
+            ValidatorScan::new(folded.map_or(text, |folded| folded.text.as_str()));
+        let mut raw_scan = ValidatorScan::new(text);
         let mut surviving = Vec::new();
         for (index, rule) in self.rules.iter().enumerate() {
             if rule.stage != stage {
@@ -3333,16 +3367,16 @@ impl CompiledRedactor {
             if let Some(folded) = folded {
                 let mapper = &mut mapper;
                 self.collect_lane_survivors(
-                    rule,
                     index,
-                    folded.text.as_ref(),
                     |candidate| {
                         mapper
-                            .get_or_insert_with(|| FoldedMapper::new(text, folded))
+                            .get_or_insert_with(|| {
+                                FoldedMapper::new(text, &folded.text, &folded.origins)
+                            })
                             .map(candidate)
                     },
                     text,
-                    &mut scan,
+                    &mut folded_scan,
                     |candidate| {
                         surviving.push(candidate);
                         Verdict::Keep
@@ -3354,12 +3388,10 @@ impl CompiledRedactor {
             // vice versa. Exact `(span, rule)` ties between the two lanes are
             // broken by capture width in `beats`, independent of lane order.
             self.collect_lane_survivors(
-                rule,
                 index,
-                text,
                 |candidate| *candidate,
                 text,
-                &mut scan,
+                &mut raw_scan,
                 |candidate| {
                     surviving.push(candidate);
                     Verdict::Keep
@@ -3369,33 +3401,36 @@ impl CompiledRedactor {
         surviving
     }
 
-    /// Collect one rule's survivors from one lane. `source` is the lane's
-    /// text and `map` translates its candidate spans into `text`'s byte
-    /// coordinates, so the allowlist and validator filters read the ORIGINAL
-    /// bytes in either lane — the raw lane's candidates are already in those
-    /// coordinates, which is why its map is the identity. `survivor` decides
-    /// what to do with each filtered candidate, in source order.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper threading borrowed lane text, coordinate map, validator state, and output sink"
-    )]
+    /// Collect one rule's survivors from one lane. Candidates are enumerated
+    /// over `scan.text` (so a validator reads the exact bytes the rule matched)
+    /// and `map` translates them into `text`'s byte coordinates for the
+    /// allowlist, containment, and the caller. The raw lane's candidates are
+    /// already in those coordinates, which is why its map is the identity.
+    /// `survivor` decides what to do with each surviving candidate, in source
+    /// order.
     fn collect_lane_survivors(
         &self,
-        rule: &CompiledRule,
         index: usize,
-        source: &str,
         mut map: impl FnMut(&Candidate) -> Candidate,
         text: &str,
-        scan: &mut ValidatorScan,
+        scan: &mut ValidatorScan<'_>,
         mut survivor: impl FnMut(Candidate) -> Verdict,
     ) {
+        let rule = &self.rules[index];
+        let source = scan.text;
         let mut covered = 0usize;
-        let mut keep = |candidate: &Candidate| {
-            let mapped = map(candidate);
-            match self.filter_uncontained(&mapped, text, scan, &mut covered) {
-                Verdict::Keep => survivor(mapped),
-                verdict => verdict,
+        let mut keep = |candidate: &Candidate| match self.filter(candidate, scan, text, &mut map) {
+            Verdict::Keep => {
+                // Containment is a mapped-original question: a candidate an
+                // earlier survivor of this rule already covered is redundant.
+                let mapped = map(candidate);
+                if mapped.end <= covered {
+                    return Verdict::Drop;
+                }
+                covered = mapped.end;
+                survivor(mapped)
             }
+            verdict => verdict,
         };
         let _ = rule_candidates(rule, index, source, &self.salt, &mut keep);
     }
@@ -3406,13 +3441,13 @@ impl CompiledRedactor {
     ///
     /// The fold runs once for stages `0..=3`: no surviving candidate means no
     /// stage spliced, so every later stage would fold the same bytes. The
-    /// offset map is built on the first folded candidate only, and a
-    /// candidate is mapped back onto the ORIGINAL `text` before its
-    /// allowlist/validator filter runs, so a validator that rejects on the
-    /// original capture answers `false` here exactly as it does in
-    /// `scrub_folded`. An identity fold asks the direct predicate, and a
-    /// mutated fold asks it first: a raw match answers before the folded lane
-    /// runs, and only a clean raw scan pays for the fold-revealed lane.
+    /// candidate projection table is built only when a rule with an allowlist
+    /// produces a candidate, and the allowlist reads the candidate projected
+    /// onto the ORIGINAL `text`; the validator reads the folded capture the rule
+    /// matched, so the two agree with `scrub_folded`. An identity fold asks
+    /// the direct predicate, and a mutated fold asks it first: a raw match
+    /// answers before the folded lane runs, and only a clean raw scan pays
+    /// for the fold-revealed lane.
     pub fn contains_folded(
         &self,
         text: &str,
@@ -3452,10 +3487,22 @@ impl CompiledRedactor {
         // See `folded_pipeline`: the fold arguments win over the input cap.
         fold_impl::check_fold_options(mode, fold_fullstop).map_err(RedactorError::from_fold)?;
         self.check_input_chars(text)?;
-        let folded =
-            fold_impl::fold_with_offsets_masked(text, mode, fold_fullstop, max_chars, true, mask)
-                .map_err(RedactorError::from_fold)?;
-        if folded.origins.is_none() {
+        // Offsets are only needed to project a folded candidate back for an
+        // allowlist, so a redactor with no allowlist keeps the fold
+        // offset-free.
+        let need_offsets = self.rules.iter().any(CompiledRule::has_allowlist);
+        let folded = fold_impl::fold_with_offsets_masked(
+            text,
+            mode,
+            fold_fullstop,
+            max_chars,
+            need_offsets,
+            mask,
+        )
+        .map_err(RedactorError::from_fold)?;
+        // `Cow::Borrowed` is the fold's identity signal. `origins` also
+        // records whether offsets were requested, so it cannot answer this.
+        if matches!(&folded.text, Cow::Borrowed(_)) {
             // The identity fold: folded and original coordinates coincide, so
             // the direct fire predicate answers with no offset tables.
             return self.contains_body(text);
@@ -3466,21 +3513,28 @@ impl CompiledRedactor {
             return Ok(true);
         }
         let folded_text = folded.text.as_ref();
+        let origins = folded.origins.as_deref();
         let mut mapper = None;
-        let mut scan = ValidatorScan::default();
+        let mut scan = ValidatorScan::new(folded_text);
         for stage in 0..=3u8 {
             for (index, rule) in self.rules.iter().enumerate() {
                 if rule.stage != stage {
                     continue;
                 }
-                let mut keep = |candidate: &Candidate| {
-                    let mapped = mapper
-                        .get_or_insert_with(|| FoldedMapper::new(text, &folded))
-                        .map(candidate);
-                    match self.filter(&mapped, text, &mut scan) {
-                        Verdict::Keep => Verdict::Stop,
-                        verdict => verdict,
-                    }
+                let mut keep = |candidate: &Candidate| match self.filter(
+                    candidate,
+                    &mut scan,
+                    text,
+                    |candidate| {
+                        let origins = origins
+                            .expect("allowlist projection requires a mutated fold with offsets");
+                        mapper
+                            .get_or_insert_with(|| FoldedMapper::new(text, folded_text, origins))
+                            .map(candidate)
+                    },
+                ) {
+                    Verdict::Keep => Verdict::Stop,
+                    verdict => verdict,
                 };
                 if !rule_candidates(rule, index, folded_text, &self.salt, &mut keep).is_empty() {
                     return Ok(true);
@@ -3492,58 +3546,61 @@ impl CompiledRedactor {
 
     /// The surviving candidates of one stage, filters applied.
     fn candidates(&self, stage: u8, text: &str) -> Vec<Candidate> {
-        let mut scan = ValidatorScan::default();
+        let mut scan = ValidatorScan::new(text);
         let mut out = Vec::new();
         for (index, rule) in self.rules.iter().enumerate() {
             if rule.stage != stage {
                 continue;
             }
-            let mut covered = 0usize;
-            let mut keep = |candidate: &Candidate| {
-                self.filter_uncontained(candidate, text, &mut scan, &mut covered)
-            };
-            out.extend(rule_candidates(rule, index, text, &self.salt, &mut keep));
+            self.collect_lane_survivors(
+                index,
+                |candidate| *candidate,
+                text,
+                &mut scan,
+                |candidate| {
+                    out.push(candidate);
+                    Verdict::Keep
+                },
+            );
         }
         out
     }
 
-    /// Filter one candidate, suppressing only a match wholly contained by an
-    /// earlier survivor of the same rule. A partial overlap still reaches
-    /// resolution: consuming the earlier match would expose the later tail.
-    fn filter_uncontained(
+    /// The allowlist and validator filters, applied BEFORE overlap
+    /// resolution so an excluded candidate cannot suppress another rule's
+    /// secret. The allowlist reads the candidate projected into `text`'s
+    /// coordinates: an exempt region is a deliberately exempt region of the
+    /// original text, so an invisible or compatibility lookalike cannot spoof
+    /// it. The validator reads the capture in `scan`'s lane, the bytes the
+    /// rule actually matched. The allowlist runs first, so an exempt region
+    /// still consumes its span (`Skip`) instead of being left open by a
+    /// validator rejection (`Drop`).
+    ///
+    /// `map` projects a lane candidate into `text`'s coordinates. The filter
+    /// calls it only for an allowlist check; survivor collection also maps kept
+    /// candidates for containment and output.
+    fn filter(
         &self,
         candidate: &Candidate,
+        scan: &mut ValidatorScan<'_>,
         text: &str,
-        scan: &mut ValidatorScan,
-        covered: &mut usize,
+        mut map: impl FnMut(&Candidate) -> Candidate,
     ) -> Verdict {
-        let verdict = self.filter(candidate, text, scan);
-        if verdict == Verdict::Keep {
-            if candidate.end <= *covered {
-                return Verdict::Drop;
-            }
-            *covered = candidate.end;
-        }
-        verdict
-    }
-
-    /// The allowlist and validator filters — applied BEFORE overlap
-    /// resolution, so an excluded candidate cannot suppress another rule's
-    /// secret. An allowlisted segment or kv match is a deliberately exempt
-    /// region and consumes its span; a validator rejection does not.
-    fn filter(&self, candidate: &Candidate, text: &str, scan: &mut ValidatorScan) -> Verdict {
         if candidate.end <= candidate.start {
             return Verdict::Drop;
         }
         let rule = &self.rules[candidate.rule];
-        if rule.allows(rule.allowlist_subject(candidate, text)) {
-            return Verdict::Skip;
+        if rule.has_allowlist() {
+            let mapped = map(candidate);
+            if rule.allows(rule.allowlist_subject(&mapped, text)) {
+                return Verdict::Skip;
+            }
         }
         let Some(validator) = rule.validator else {
             return Verdict::Keep;
         };
         let (start, end) = candidate.cap.unwrap_or((candidate.start, candidate.end));
-        if scan.validate(candidate.rule, validator, text, start, end) {
+        if scan.validate(candidate.rule, validator, start, end) {
             Verdict::Keep
         } else {
             Verdict::Drop
@@ -3638,12 +3695,18 @@ fn borrowed_if_unchanged<'a>(out: Cow<'a, str>, text: &'a str) -> Cow<'a, str> {
 
 /// Detach a mutated fold from its borrowed input lifetime so a later no-op
 /// stage can reuse it without refolding; identity folds return `None`.
-fn detach_fold(folded: fold_impl::Folded<'_>) -> Option<fold_impl::Folded<'static>> {
-    let origins = folded.origins?;
-    Some(fold_impl::Folded {
-        text: Cow::Owned(folded.text.into_owned()),
-        origins: Some(origins),
-        chars: folded.chars,
+/// Callers must pass a fold produced with `with_offsets = true`.
+fn detach_fold(folded: fold_impl::Folded<'_>) -> Option<MutatedFold> {
+    if matches!(folded.text, Cow::Borrowed(_)) {
+        return None;
+    }
+    let origins = folded
+        .origins
+        .expect("mutated fold requested with offsets carries an origin map");
+    debug_assert_eq!(origins.len(), folded.chars);
+    Some(MutatedFold {
+        text: folded.text.into_owned(),
+        origins,
     })
 }
 
@@ -3880,8 +3943,9 @@ enum Verdict {
 /// beyond it, and spending the span here would hide the tail the fail-closed
 /// union exists to redact (`docs/api.md`, the rule mapping). Every caller
 /// passes the same predicate its own post-pass would apply; the folded lane
-/// maps each candidate back to the original text first so its verdict has the
-/// same meaning.
+/// reads its candidates in folded coordinates, and the predicate validates
+/// the folded capture while it allowlists the candidate projected back onto
+/// the original stage text.
 fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
     rule: &CompiledRule,
     index: usize,
@@ -7696,11 +7760,10 @@ mod tests {
 
     #[test]
     #[cfg(feature = "fold")]
-    fn contains_folded_validates_the_unfolded_original() {
-        // Superscript digits fold to ASCII under NFKC, so the folded text
-        // holds a Luhn-valid 16-digit run. The candidate maps back to the
-        // superscript span, where `luhn` rejects the non-digit bytes, so the
-        // rule must not fire — exactly as in `scrub_folded`.
+    fn contains_folded_validates_the_folded_capture() {
+        // Superscript digits fold to ASCII under NFKC. The validator reads
+        // the folded capture, so the Luhn-valid run fires and the ORIGINAL
+        // superscript span is what gets redacted.
         let mut card = rule(
             "card",
             RuleSpecKind::Segment {
@@ -7713,19 +7776,648 @@ mod tests {
         card.validator = Some(Validator::Luhn);
         card.replace = Some(Replace::Drop);
         let redactor = compile(vec![card]);
-        let text = format!("\u{2074}{}", "\u{b9}".repeat(15));
-        assert!(!dropping(&redactor, &text, fold_impl::Mode::NfkcInvisible));
-        assert!(
-            !redactor
-                .contains_folded(&text, fold_impl::Mode::NfkcInvisible, false, None)
-                .expect("runs")
+        let superscript = format!("\u{2074}{}", "\u{b9}".repeat(15));
+        assert_eq!(
+            redactor
+                .scrub_folded(&superscript, fold_impl::Mode::NfkcInvisible, false, None)
+                .expect("runs"),
+            ""
         );
-        // The control: the same digits as ASCII DO fire through the same rule.
-        let ascii = "4111111111111111";
-        assert!(dropping(&redactor, ascii, fold_impl::Mode::NfkcInvisible));
         assert!(
             redactor
-                .contains_folded(ascii, fold_impl::Mode::NfkcInvisible, false, None)
+                .contains_folded(&superscript, fold_impl::Mode::NfkcInvisible, false, None)
+                .expect("runs")
+        );
+        let spans = redactor
+            .find_spans_folded(
+                &superscript,
+                fold_impl::Mode::NfkcInvisible,
+                false,
+                None,
+                true,
+            )
+            .expect("runs");
+        assert_eq!(geometry(&spans), vec![(0, superscript.chars().count())]);
+
+        // The folded-invalid control: the same 16-digit shape with a wrong
+        // check digit. The rule matches, the validator rejects the folded
+        // bytes, so nothing fires.
+        let invalid = format!("\u{2074}{}\u{b2}", "\u{b9}".repeat(14));
+        assert_eq!(
+            redactor
+                .scrub_folded(&invalid, fold_impl::Mode::NfkcInvisible, false, None)
+                .expect("runs"),
+            invalid
+        );
+        assert!(
+            !redactor
+                .contains_folded(&invalid, fold_impl::Mode::NfkcInvisible, false, None)
+                .expect("runs")
+        );
+
+        // Mode isolation: the table modes keep superscripts as non-ASCII
+        // scalars, so the digit run never forms.
+        for mode in [
+            fold_impl::Mode::Strip(fold_impl::StripMode::Minimal),
+            fold_impl::Mode::Strip(fold_impl::StripMode::DefaultIgnorable),
+            fold_impl::Mode::Strip(fold_impl::StripMode::Renderless),
+        ] {
+            assert!(
+                !redactor
+                    .contains_folded(&superscript, mode, false, None)
+                    .expect("runs"),
+                "{mode:?}"
+            );
+        }
+    }
+
+    /// The valid bytes with an invisible injected in the middle, so the raw
+    /// lane never matches and the folded lane does.
+    #[cfg(feature = "fold")]
+    fn split_by(value: &str, invisible: char) -> String {
+        let mid = value.len() / 2;
+        let mid = (0..=mid)
+            .rev()
+            .find(|index| value.is_char_boundary(*index))
+            .expect("a char boundary");
+        format!("{}{invisible}{}", &value[..mid], &value[mid..])
+    }
+
+    /// A Luhn card behind one prefix, capturing the tail.
+    #[cfg(feature = "fold")]
+    fn masked_card_prefix() -> RuleSpec {
+        let mut card = rule(
+            "card",
+            RuleSpecKind::Prefix {
+                prefixes: vec!["ACM-".to_owned()],
+                min_tail: 16,
+                max_tail: None,
+                maximal: true,
+                tail_charset: Charset::Digits,
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+                escape_carveouts: false,
+            },
+        );
+        card.validator = Some(Validator::Luhn);
+        card.replace = Some(Replace::MaskCapture("***".to_owned()));
+        card
+    }
+
+    #[cfg(feature = "fold")]
+    fn assert_folded_only_match(redactor: &CompiledRedactor, text: &str) {
+        let mode = fold_impl::Mode::NfkcDefaultIgnorable;
+        assert_eq!(scrub(redactor, text), text, "the raw lane must not match");
+        assert!(
+            dropping(redactor, text, mode),
+            "the folded lane must fire on {text:?}"
+        );
+        assert!(
+            redactor
+                .contains_folded(text, mode, false, None)
+                .expect("runs"),
+            "contains_folded must fire on {text:?}"
+        );
+        let whole = (0, text.chars().count());
+        let resolved = redactor
+            .find_spans_folded(text, mode, false, None, true)
+            .expect("runs");
+        assert_eq!(geometry(&resolved), vec![whole], "resolved report");
+        let unresolved = redactor
+            .find_spans_folded(text, mode, false, None, false)
+            .expect("runs");
+        assert_eq!(geometry(&unresolved), vec![whole], "unresolved report");
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn folded_lane_validators_match_a_card_split_by_invisibles() {
+        let redactor = compile(vec![masked_card_prefix()]);
+        // A card split by three internal zero-width spaces, one with an
+        // adjacent deletion gap right after the prefix, and another split
+        // in three places.
+        for text in [
+            "ACM-4012\u{200b}8888\u{200b}8888\u{200b}1881",
+            "ACM-\u{200b}4012888888881881",
+            "ACM-4111\u{200b}8888\u{200b}8888\u{200b}1881",
+        ] {
+            assert_folded_only_match(&redactor, text);
+        }
+        // `mask_capture` keeps the frame and masks the whole original tail,
+        // including a deletion gap adjacent to the frame.
+        for text in [
+            "ACM-4012\u{200b}8888\u{200b}8888\u{200b}1881",
+            "ACM-\u{200b}4012888888881881",
+        ] {
+            assert_eq!(
+                redactor
+                    .scrub_folded(text, fold_impl::Mode::NfkcDefaultIgnorable, false, None)
+                    .expect("runs"),
+                "ACM-***",
+                "{text:?}"
+            );
+        }
+    }
+
+    /// One Luhn rule of each custom kind whose capture is `value`, paired
+    /// with the text that hides the first half from the raw lane.
+    #[cfg(feature = "fold")]
+    fn luhn_rule_for_kind(kind: &str, value: &str) -> (RuleSpec, String) {
+        let split = split_by(value, '\u{200b}');
+        match kind {
+            "prefix" => {
+                let mut rule = rule(
+                    "card",
+                    RuleSpecKind::Prefix {
+                        prefixes: vec!["ACM-".to_owned()],
+                        min_tail: 16,
+                        max_tail: None,
+                        maximal: true,
+                        tail_charset: Charset::Digits,
+                        case_insensitive: false,
+                        left: Boundary::None,
+                        right: Boundary::None,
+                        escape_carveouts: false,
+                    },
+                );
+                rule.validator = Some(Validator::Luhn);
+                rule.replace = Some(Replace::Drop);
+                (rule, format!("ACM-{split}"))
+            }
+            "segment" => {
+                let mut rule = rule(
+                    "card",
+                    RuleSpecKind::Segment {
+                        segments: vec![run(Charset::Digits, 16, Some(16))],
+                        case_insensitive: false,
+                        left: Boundary::None,
+                        right: Boundary::None,
+                    },
+                );
+                rule.validator = Some(Validator::Luhn);
+                rule.replace = Some(Replace::Drop);
+                (rule, split)
+            }
+            "context" => {
+                let mut rule = context("card", &["card"], vec![run(Charset::Digits, 16, Some(16))]);
+                rule.validator = Some(Validator::Luhn);
+                rule.replace = Some(Replace::Drop);
+                (rule, format!("card:{split}"))
+            }
+            "delimited" => {
+                let mut rule = rule(
+                    "card",
+                    RuleSpecKind::Segment {
+                        segments: vec![delimited(
+                            b'-',
+                            Charset::Digits,
+                            4,
+                            Some(4),
+                            4,
+                            Some(4),
+                            false,
+                        )],
+                        case_insensitive: false,
+                        left: Boundary::None,
+                        right: Boundary::None,
+                    },
+                );
+                rule.validator = Some(Validator::Luhn);
+                rule.replace = Some(Replace::Drop);
+                // Four hyphen-separated groups of four digits, with the
+                // invisible inside the last group.
+                let (head, tail) = value[12..].split_at(2);
+                let invisible = '\u{200b}';
+                (
+                    rule,
+                    format!(
+                        "{}-{}-{}-{head}{invisible}{tail}",
+                        &value[0..4],
+                        &value[4..8],
+                        &value[8..12]
+                    ),
+                )
+            }
+            _ => {
+                let mut rule = rule(
+                    "card",
+                    RuleSpecKind::Kv {
+                        keys: vec!["password".to_owned()],
+                        key_match: KeyMatch::Exact,
+                        separators: "._-".to_owned(),
+                        anchors: Vec::new(),
+                        allow_spaces: false,
+                        quote_modes: vec![QuoteMode::Unquoted],
+                        case_insensitive: true,
+                        preserve_key: true,
+                    },
+                );
+                rule.validator = Some(Validator::Luhn);
+                rule.replace = Some(Replace::Drop);
+                (rule, format!("password={split}"))
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn folded_lane_validators_read_the_folded_capture_for_every_rule_kind() {
+        for kind in ["prefix", "segment", "delimited", "context", "kv"] {
+            let (rule, text) = luhn_rule_for_kind(kind, "4111888888881881");
+            let redactor = compile(vec![rule]);
+            let mode = fold_impl::Mode::NfkcDefaultIgnorable;
+            assert_eq!(scrub(&redactor, &text), text, "{kind}: the raw lane");
+            assert!(dropping(&redactor, &text, mode), "{kind}: the folded lane");
+            assert!(
+                redactor
+                    .contains_folded(&text, mode, false, None)
+                    .expect("runs"),
+                "{kind}: contains_folded"
+            );
+            let whole = (0, text.chars().count());
+            let spans = redactor
+                .find_spans_folded(&text, mode, false, None, true)
+                .expect("runs");
+            assert_eq!(geometry(&spans), vec![whole], "{kind}: resolved report");
+
+            let (rejecting_rule, rejected_text) = luhn_rule_for_kind(kind, "4111888888881882");
+            let rejected = compile(vec![rejecting_rule]);
+            assert_eq!(
+                rejected
+                    .scrub_folded(&rejected_text, mode, false, None)
+                    .expect("runs"),
+                rejected_text,
+                "{kind}: a folded-invalid capture must not fire"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn folded_lane_validators_read_the_folded_capture_for_every_validator() {
+        for (validator, valid, invalid) in [
+            (Validator::Luhn, "4111888888881881", "4111888888881882"),
+            (
+                Validator::IbanMod97,
+                "GB82WEST12345698765432",
+                "GB82WEST12345698765433",
+            ),
+            (Validator::Ipv4, "192.168.0.1", "256.0.0.1"),
+            (Validator::UsSsn, "123-45-6789", "666-45-6789"),
+            (Validator::UsAbaRouting, "021000021", "021000022"),
+            (Validator::UsNpiLuhn, "1234567893", "1234567890"),
+            (Validator::HasDigit, "ab1d", "abxd"),
+            (
+                Validator::GeoCoordinates,
+                "37.7749,-122.4194",
+                "95.1234,10.1234",
+            ),
+            (Validator::CalendarDate, "02/29/2024", "02/29/2023"),
+        ] {
+            assert!(
+                validator.validate(valid),
+                "{validator:?} rejects its sample"
+            );
+            assert!(
+                !validator.validate(invalid),
+                "{validator:?} accepts its rejected sample"
+            );
+
+            let mut hull = rule("v", literal_segments(&[valid]));
+            hull.validator = Some(validator);
+            hull.replace = Some(Replace::Drop);
+            let redactor = compile(vec![hull]);
+            let text = split_by(valid, '\u{200b}');
+            let mode = fold_impl::Mode::NfkcDefaultIgnorable;
+            assert_eq!(scrub(&redactor, &text), text, "{validator:?}: raw lane");
+            assert!(
+                dropping(&redactor, &text, mode),
+                "{validator:?}: folded lane"
+            );
+            assert!(
+                redactor
+                    .contains_folded(&text, mode, false, None)
+                    .expect("runs"),
+                "{validator:?}: contains_folded"
+            );
+
+            let mut rejected_hull = rule("v", literal_segments(&[invalid]));
+            rejected_hull.validator = Some(validator);
+            rejected_hull.replace = Some(Replace::Drop);
+            let rejected = compile(vec![rejected_hull]);
+            let text = split_by(invalid, '\u{200b}');
+            assert_eq!(
+                rejected
+                    .scrub_folded(&text, mode, false, None)
+                    .expect("runs"),
+                text,
+                "{validator:?}: a folded-invalid capture must not fire"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn a_folded_lane_validator_fires_exactly_when_the_mode_removes_the_split() {
+        let valid = "4111888888881881";
+        let mut hull = rule("v", literal_segments(&[valid]));
+        hull.validator = Some(Validator::Luhn);
+        hull.replace = Some(Replace::Drop);
+        let redactor = compile(vec![hull]);
+        // U+2063 is Default Ignorable but outside the minimal set, so the
+        // seven modes disagree on whether the literal appears.
+        let text = split_by(valid, '\u{2063}');
+        for mode in fold_modes() {
+            let folded = fold_impl::fold_with_offsets(&text, mode, false, None, false)
+                .expect("folds")
+                .text
+                .into_owned();
+            let fires = folded.contains(valid);
+            assert_eq!(
+                dropping(&redactor, &text, mode),
+                fires,
+                "{mode:?} must fire exactly when its fold removes U+2063"
+            );
+            assert_eq!(
+                redactor
+                    .contains_folded(&text, mode, false, None)
+                    .expect("runs"),
+                fires,
+                "{mode:?} predicate"
+            );
+        }
+        // The mode-isolation pin on the two ends of that split.
+        assert!(!dropping(
+            &redactor,
+            &text,
+            fold_impl::Mode::Strip(fold_impl::StripMode::Minimal)
+        ));
+        assert!(dropping(
+            &redactor,
+            &text,
+            fold_impl::Mode::Strip(fold_impl::StripMode::DefaultIgnorable)
+        ));
+    }
+
+    #[test]
+    fn folded_lanes_do_not_share_validator_memoization() {
+        // The raw and folded lanes hold different bytes at the same offsets.
+        // One scan answering both would replay the folded verdict for the raw
+        // capture and report a raw span that no rule validated.
+        let mut sk = rule(
+            "sk",
+            RuleSpecKind::Prefix {
+                prefixes: vec!["sk-".to_owned()],
+                min_tail: 1,
+                max_tail: Some(5),
+                maximal: true,
+                tail_charset: Charset::NonWsDelim,
+                case_insensitive: false,
+                left: Boundary::Token,
+                right: Boundary::None,
+                escape_carveouts: false,
+            },
+        );
+        sk.validator = Some(Validator::HasDigit);
+        sk.replace = Some(Replace::Drop);
+        let redactor = compile(vec![sk]);
+        // Raw tail bytes 3..8 are `a\u{200b}a` (no digit); the folded tail is
+        // `aa111` (a digit). Only the folded survivor is reported.
+        let text = "sk-a\u{200b}a111";
+        let mode = fold_impl::Mode::Strip(fold_impl::StripMode::Minimal);
+        let spans = redactor
+            .find_spans_folded(text, mode, false, None, false)
+            .expect("runs");
+        assert_eq!(geometry(&spans), vec![(0, text.chars().count())]);
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn nfkc_folded_lanes_do_not_share_validator_memoization() {
+        let mut sk = rule(
+            "sk",
+            RuleSpecKind::Prefix {
+                prefixes: vec!["ACM-".to_owned()],
+                min_tail: 1,
+                max_tail: Some(16),
+                maximal: true,
+                tail_charset: Charset::NonWsDelim,
+                case_insensitive: false,
+                left: Boundary::Token,
+                right: Boundary::None,
+                escape_carveouts: false,
+            },
+        );
+        sk.validator = Some(Validator::HasDigit);
+        sk.replace = Some(Replace::Drop);
+        let redactor = compile(vec![sk]);
+        // The raw capture is four fullwidth digits and `abcd` (no ASCII
+        // digit); the folded capture holds `1234`. Only the folded span is
+        // reported, and it covers the whole original tail.
+        let text = "ACM-\u{ff11}\u{ff12}\u{ff13}\u{ff14}abcdefghijkl";
+        let spans = redactor
+            .find_spans_folded(text, fold_impl::Mode::NfkcInvisible, false, None, false)
+            .expect("runs");
+        assert_eq!(geometry(&spans), vec![(0, text.chars().count())]);
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn an_allowlisted_region_outranks_a_nested_valid_card() {
+        // The allowlist runs on the mapped original text and before the
+        // validator, so an exempt outer value spends its region and the
+        // valid card nested inside it is never reported.
+        let mut card = luhn_kv_card(vec![QuoteMode::Unquoted], vec!["vault:".to_owned()]);
+        card.replace = Some(Replace::MaskCapture("***".to_owned()));
+        let exempt = compile(vec![card]);
+        // A zero-width space hides the key from the raw lane and a fullwidth
+        // `=` hides the nested pair from it too, so only the folded lane sees
+        // either pair.
+        let text = "pass\u{200b}word=vault:password\u{ff1d}378282246310005";
+        let mode = fold_impl::Mode::NfkcDefaultIgnorable;
+        assert!(!exempt.contains(text).expect("runs"));
+        assert_eq!(
+            exempt.scrub_folded(text, mode, false, None).expect("runs"),
+            text
+        );
+        assert!(
+            !exempt
+                .contains_folded(text, mode, false, None)
+                .expect("runs")
+        );
+        assert!(
+            exempt
+                .find_spans_folded(text, mode, false, None, false)
+                .expect("runs")
+                .is_empty()
+        );
+
+        // Removing the allowlist reveals the nested card.
+        let mut revealed = luhn_kv_card(vec![QuoteMode::Unquoted], Vec::new());
+        revealed.replace = Some(Replace::MaskCapture("***".to_owned()));
+        let revealed = compile(vec![revealed]);
+        assert!(
+            revealed
+                .contains_folded(text, mode, false, None)
+                .expect("runs")
+        );
+        assert_eq!(
+            revealed
+                .scrub_folded(text, mode, false, None)
+                .expect("runs"),
+            "pass\u{200b}word=vault:password\u{ff1d}***"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn a_folded_allowlist_lookalike_is_not_exempted() {
+        let mut sk = prefix("sk", &["sk-"], 4);
+        sk.allow_exact = vec!["sk-abc12345".to_owned()];
+        sk.replace = Some(Replace::Drop);
+        let redactor = compile(vec![sk]);
+        // The folded text spells the exempt value; the original span does not,
+        // so the exemption must not apply (fail closed).
+        let text = "ｓｋ－abc12345";
+        assert_eq!(
+            redactor
+                .scrub_folded(text, fold_impl::Mode::NfkcInvisible, false, None)
+                .expect("runs"),
+            ""
+        );
+        assert!(
+            redactor
+                .contains_folded(text, fold_impl::Mode::NfkcInvisible, false, None)
+                .expect("runs")
+        );
+
+        // An allowance for the actual original span still survives the fold.
+        let mut exempt = prefix("sk", &["sk-"], 4);
+        exempt.allow_exact = vec![text.to_owned()];
+        exempt.replace = Some(Replace::Drop);
+        let exempt = compile(vec![exempt]);
+        assert_eq!(
+            exempt
+                .scrub_folded(text, fold_impl::Mode::NfkcInvisible, false, None)
+                .expect("runs"),
+            text
+        );
+        assert!(
+            !exempt
+                .contains_folded(text, fold_impl::Mode::NfkcInvisible, false, None)
+                .expect("runs")
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn a_folded_rejection_never_hides_a_raw_survivor() {
+        // The raw lane accepts the 16 ASCII digits; the folded lane sees the
+        // trailing fullwidth digit as a 17th digit, so Luhn rejects there.
+        // The union must still redact the raw span.
+        let redactor = compile(vec![masked_card_prefix()]);
+        let text = "ACM-4111888888881881\u{ff11}";
+        assert!(redactor.contains(text).expect("runs"));
+        assert_eq!(
+            redactor
+                .scrub_folded(text, fold_impl::Mode::NfkcInvisible, false, None)
+                .expect("runs"),
+            "ACM-***\u{ff11}"
+        );
+        assert!(
+            redactor
+                .contains_folded(text, fold_impl::Mode::NfkcInvisible, false, None)
+                .expect("runs")
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn a_stage_splice_is_refolded_for_a_later_validator() {
+        // Stage 0 writes an invisible-split card; stage 1 refolds that output
+        // and validates the rejoined capture. A cached or unrefolded scan
+        // would leave the card in clear.
+        let mut seed = rule("seed", literal_segments(&["key"]));
+        seed.replace = Some(Replace::Literal("ACM-\u{200b}4111888888881881".to_owned()));
+        let mut card = masked_card_prefix();
+        card.stage = 1;
+        let redactor = compile(vec![seed, card]);
+        assert_eq!(
+            redactor
+                .scrub_folded("key", fold_impl::Mode::NfkcDefaultIgnorable, false, None)
+                .expect("runs"),
+            "ACM-***"
+        );
+    }
+
+    #[test]
+    fn folded_lane_containment_uses_mapped_original_coordinates() {
+        let modes: &[fold_impl::Mode] = &[
+            fold_impl::Mode::Strip(fold_impl::StripMode::Minimal),
+            #[cfg(feature = "fold")]
+            fold_impl::Mode::NfkcDefaultIgnorable,
+        ];
+
+        let digit_x = rule(
+            "digit_x",
+            RuleSpecKind::Segment {
+                segments: vec![
+                    run(Charset::Digits, 1, None),
+                    Seg::Literal {
+                        value: "x".to_owned(),
+                        case_insensitive: false,
+                        capture: false,
+                    },
+                ],
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+            },
+        );
+        let redactor = compile(vec![digit_x]);
+        let text = "4111\u{200b}1111x";
+
+        for &mode in modes {
+            // The folded lane yields one outer span covering the whole input;
+            // later starting offsets inside that folded match share the same
+            // mapped end and must be suppressed instead of inflating into 9
+            // spans. The raw lane independently matches the trailing ASCII run.
+            let unresolved = redactor
+                .find_spans_folded(text, mode, false, None, false)
+                .expect("runs");
+            assert_eq!(
+                geometry(&unresolved),
+                vec![(0, 10), (5, 10)],
+                "unresolved geometry for {mode:?}"
+            );
+            assert_eq!(
+                redactor
+                    .scrub_folded(text, mode, false, None)
+                    .expect("runs"),
+                "***",
+                "scrub_folded union for {mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn an_allowlist_free_mutated_fold_is_not_the_identity() {
+        // No allowlist means the fire predicate folds without offsets. A
+        // mutated fold still owns the second lane, and the validator reads
+        // the folded capture.
+        let redactor = compile(vec![masked_card_prefix()]);
+        let text = "ACM-4111\u{200b}888888881881";
+        assert_eq!(
+            redactor
+                .scrub_folded(text, fold_impl::Mode::NfkcDefaultIgnorable, false, None)
+                .expect("runs"),
+            "ACM-***"
+        );
+        assert!(
+            redactor
+                .contains_folded(text, fold_impl::Mode::NfkcDefaultIgnorable, false, None)
                 .expect("runs")
         );
     }

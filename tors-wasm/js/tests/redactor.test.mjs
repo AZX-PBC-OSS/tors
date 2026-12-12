@@ -545,7 +545,7 @@ test("containsFolded detects through an invisible scalar without splicing", () =
   );
 });
 
-test("containsFolded validates the unfolded original capture", () => {
+test("containsFolded validates the folded capture", () => {
   withHandle(
     CompiledRedactor.fromRules([
       Rule.segment("card", [Seg.digits(16, 16)], {
@@ -556,12 +556,176 @@ test("containsFolded validates the unfolded original capture", () => {
       }),
     ]),
     (redactor) => {
-      // Folding reveals a Luhn-valid digit run, but the original capture contains
-      // U+200B and must fail validation just as it does for scrubFolded.
+      // Folding rejoins the Luhn-valid run, so the validator reads the folded
+      // capture and the original evasive span is what gets spliced.
       const evasive = "4111111111111\u200b111";
-      assert.equal(redactor.scrubFolded(evasive, "ascii_printable"), evasive);
-      assert.equal(redactor.containsFolded(evasive, "ascii_printable"), false);
-      assert.equal(redactor.containsFolded("4111111111111111", "ascii_printable"), true);
+      assert.equal(redactor.scrub(evasive), evasive);
+      assert.equal(redactor.scrubFolded(evasive, "ascii_printable"), "");
+      assert.equal(redactor.containsFolded(evasive, "ascii_printable"), true);
+      const [span] = redactor.findSpansFolded(evasive, { mode: "ascii_printable" });
+      assert.deepEqual([span.start, span.end], [0, evasive.length]);
+
+      // The folded-invalid control: the same shape with a wrong check digit
+      // matches the rule and is rejected on the folded bytes.
+      const invalid = "4111111111111\u200b112";
+      assert.equal(redactor.scrubFolded(invalid, "ascii_printable"), invalid);
+      assert.equal(redactor.containsFolded(invalid, "ascii_printable"), false);
+
+      // Mode isolation: U+2063 is Default Ignorable but outside the minimal
+      // set, so only the modes that drop it reveal the run.
+      const split = "4111\u2063888888881881";
+      assert.equal(redactor.containsFolded(split, "minimal"), false);
+      assert.equal(redactor.containsFolded(split, "default_ignorable"), true);
+    },
+  );
+});
+
+test("folded lane validators match a card split by invisibles", () => {
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.prefix("card", ["ACM-"], {
+        minTail: 16,
+        tailCharset: "digits",
+        leftBoundary: "none",
+        rightBoundary: "none",
+        validator: "luhn",
+        replace: Replace.maskCapture(),
+      }),
+    ]),
+    (redactor) => {
+      for (const text of [
+        "ACM-4012\u200b8888\u200b8888\u200b1881",
+        "ACM-\u200b4012888888881881",
+      ]) {
+        assert.equal(redactor.scrub(text), text, "the raw lane cannot match");
+        assert.equal(redactor.containsFolded(text, "nfkc_default_ignorable"), true, text);
+        assert.equal(redactor.scrubFolded(text, "nfkc_default_ignorable"), "ACM-***", text);
+        for (const resolveOverlaps of [true, false]) {
+          const spans = redactor.findSpansFolded(text, {
+            mode: "nfkc_default_ignorable",
+            resolveOverlaps,
+          });
+          assert.deepEqual(
+            spans.map((span) => [span.start, span.end]),
+            [[0, text.length]],
+            `${JSON.stringify(text)} resolve=${resolveOverlaps}`,
+          );
+        }
+      }
+    },
+  );
+});
+
+test("folded lanes do not share validator memoization", () => {
+  // The raw and folded lanes hold different bytes at the same offsets. A
+  // shared scan would replay the folded verdict for the raw capture and
+  // report a raw span that no rule validated.
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.prefix("sk", ["sk-"], {
+        minTail: 1,
+        maxTail: 5,
+        tailCharset: "non_ws_delim",
+        validator: "has_digit",
+      }),
+    ]),
+    (redactor) => {
+      const text = "sk-a\u200ba111";
+      const spans = redactor.findSpansFolded(text, {
+        mode: "minimal",
+        resolveOverlaps: false,
+      });
+      assert.deepEqual(
+        spans.map((span) => [span.start, span.end]),
+        [[0, text.length]],
+      );
+    },
+  );
+
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.prefix("acm", ["ACM-"], {
+        minTail: 1,
+        maxTail: 16,
+        tailCharset: "non_ws_delim",
+        leftBoundary: "token",
+        rightBoundary: "none",
+        validator: "has_digit",
+      }),
+    ]),
+    (redactor) => {
+      const text = "ACM-\uff11\uff12\uff13\uff14abcdefghijkl";
+      const spans = redactor.findSpansFolded(text, {
+        mode: "nfkc_invisible",
+        resolveOverlaps: false,
+      });
+      assert.deepEqual(
+        spans.map((span) => [span.start, span.end]),
+        [[0, text.length]],
+      );
+    },
+  );
+});
+
+test("an allowlisted region outranks a nested valid card", () => {
+  const card = (allowPrefixes) =>
+    CompiledRedactor.fromRules([
+      Rule.kv("card", ["password"], {
+        keyMatch: "substring",
+        anchors: [],
+        quoteModes: ["unquoted"],
+        allowPrefixes,
+        validator: "luhn",
+        replace: Replace.maskCapture(),
+      }),
+    ]);
+
+  // A zero-width space hides the key from the raw lane and a fullwidth `=`
+  // hides the nested pair, so only the folded lane sees either.
+  const text = "pass\u200bword=vault:password\uff1d378282246310005";
+  withHandle(card(["vault:"]), (exempt) => {
+    assert.equal(exempt.contains(text), false);
+    assert.equal(exempt.scrubFolded(text, "nfkc_default_ignorable"), text);
+    assert.equal(exempt.containsFolded(text, "nfkc_default_ignorable"), false);
+    assert.deepEqual(
+      exempt.findSpansFolded(text, {
+        mode: "nfkc_default_ignorable",
+        resolveOverlaps: false,
+      }),
+      [],
+    );
+  });
+
+  // Removing the allowlist reveals the nested card.
+  withHandle(card([]), (revealed) => {
+    assert.equal(revealed.containsFolded(text, "nfkc_default_ignorable"), true);
+    assert.equal(
+      revealed.scrubFolded(text, "nfkc_default_ignorable"),
+      "pass\u200bword=vault:password\uff1d***",
+    );
+  });
+});
+
+test("a folded rejection never hides a raw survivor", () => {
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.prefix("card", ["ACM-"], {
+        minTail: 16,
+        tailCharset: "digits",
+        leftBoundary: "none",
+        rightBoundary: "none",
+        validator: "luhn",
+        replace: Replace.maskCapture(),
+      }),
+    ]),
+    (redactor) => {
+      // The raw lane accepts the 16 ASCII digits. The folded lane sees the
+      // trailing fullwidth digit as a 17th digit and rejects, and the union
+      // must still redact the raw span.
+      const text = "ACM-4111888888881881\uff11";
+      assert.equal(redactor.contains(text), true);
+      assert.equal(redactor.containsFolded(text, "nfkc_invisible"), true);
+      assert.equal(redactor.scrubFolded(text, "nfkc_invisible"), "ACM-***\uff11");
     },
   );
 });
