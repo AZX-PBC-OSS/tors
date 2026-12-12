@@ -1,0 +1,1993 @@
+//! The sensitive-key matcher behind `tors.CompiledKeyMatcher`, re-exported
+//! through `redactor_impl` so `tors::redactor_impl` stays the sole public
+//! module path.
+//!
+//! One aho-corasick automaton over the registered keys, canonicalized once at
+//! compilation (ASCII or Unicode simple case folding, optional synthetic
+//! separator equivalence), answers "which registered key is sensitive here?"
+//! in the WFA/Cennan metadata-key shape. Candidate ranking, camelCase boundary
+//! splitting, and folded-span mapping live here because they exist only to
+//! make that one answer.
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
+
+use crate::casefold_table;
+use crate::redactor_error::{MAX_SPEC_BYTES, RedactorError, Result};
+
+/// The most keys (`keys` + `exact_keys`) one compiled key matcher may carry.
+pub const MAX_KEY_MATCHER_KEYS: usize = 4096;
+/// The most pattern/separator bytes one compiled key matcher may carry.
+pub const MAX_KEY_MATCHER_BYTES: usize = MAX_SPEC_BYTES;
+
+/// Internal canonical separator: `0xFF` cannot occur in valid UTF-8, so ASCII
+/// case folding cannot confuse a synthetic separator with a literal letter.
+const KEY_MATCHER_SEPARATOR_SENTINEL: u8 = 0xFF;
+
+/// A compiled sensitive-key matcher: the WFA/Cennan shape, where the
+/// question is "is this metadata key sensitive?" over dotted paths.
+pub struct CompiledKeyMatcher {
+    /// The registered `keys` in their original spelling, returned by
+    /// [`Self::matching_key`].
+    keys: Vec<String>,
+    /// The registered `keys` index behind each automaton pattern id:
+    /// canonically identical spellings share one pattern and retain every
+    /// registration for literal-spelling resolution.
+    groups: Vec<KeyGroup>,
+    /// One automaton over the canonicalized `keys`; `None` for an
+    /// `exact_keys`-only matcher.
+    automaton: Option<AhoCorasick>,
+    /// Whole-input patterns, matched literally: never camel-split and never
+    /// separator-canonicalized. The configured case folding still applies.
+    exact_keys: Vec<String>,
+    /// Indices into `exact_keys` ordered by literal spelling under the
+    /// configured case folding, then registration index, for
+    /// allocation-free binary search in `exact_hit`.
+    exact_by_spelling: Vec<usize>,
+    mode: KeyMode,
+    /// Bitmask over ASCII bytes (`0..128`) for O(1) separator lookup; when
+    /// case folding is on, ASCII letters populate both case bits.
+    separator_mask: u128,
+    /// The internal separator sentinel when `separator_equivalence` is on;
+    /// `None` when it is off, so no byte is ever synthesized into a haystack.
+    canonical_separator: Option<u8>,
+    /// How keys and separator letters are case-compared.
+    case_matching: CaseMatching,
+    split_camel_case: bool,
+    /// Does a canonical pattern carry the canonical separator? Only then can a
+    /// camelCase boundary line up with a separator inside a pattern, which is
+    /// the one thing the camel-canonicalized second pass exists for.
+    has_multi_segment_keys: bool,
+}
+
+/// [`CompiledKeyMatcher`]'s match modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyMode {
+    Exact,
+    Segment,
+    Substring,
+}
+
+impl KeyMode {
+    pub const NAMES: [&'static str; 3] = ["exact", "segment", "substring"];
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "exact" => Self::Exact,
+            "segment" => Self::Segment,
+            "substring" => Self::Substring,
+            _ => return None,
+        })
+    }
+}
+
+/// How [`CompiledKeyMatcher`] folds case when `case_insensitive` is enabled.
+///
+/// [`Self::Unicode`] folds every scalar by Unicode 17.0.0 simple case folding
+/// (`CaseFolding.txt` statuses `C` and `S`) plus the `U+0130`/`U+0131` to `i`
+/// tailoring CPython's `re.IGNORECASE` applies: `ſ`/`s`, `K`/`k`, `İ`/`i`,
+/// `ı`/`i`, and every Cyrillic, Greek, and Latin Extended pair match, while
+/// full folding is excluded (`ß` does not match `ss`, `ﬁ` does not match
+/// `fi`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeyCaseFold {
+    /// Fold ASCII `A-Z` to `a-z` only (the default).
+    #[default]
+    Ascii,
+    /// Fold every Unicode scalar by Unicode 17.0.0 simple case folding (`C`
+    /// and `S`) plus CPython `re.IGNORECASE`'s Turkish-I tailoring (`U+0130`
+    /// `İ` and `U+0131` `ı` both fold to `'i'`).
+    Unicode,
+}
+
+impl KeyCaseFold {
+    pub const NAMES: [&'static str; 2] = [Self::Ascii.as_str(), Self::Unicode.as_str()];
+
+    /// This fold's portable name, the spelling the JSON and Python surfaces take.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ascii => "ascii",
+            Self::Unicode => "unicode",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "ascii" => Self::Ascii,
+            "unicode" => Self::Unicode,
+            _ => return None,
+        })
+    }
+}
+
+/// [`CompiledKeyMatcher`]'s closed case-comparison states, derived once at
+/// compilation from `case_insensitive` and `case_fold`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaseMatching {
+    Sensitive,
+    AsciiInsensitive,
+    UnicodeInsensitive,
+}
+
+/// [`CompiledKeyMatcher::compile_with_options`]'s configuration. Start from
+/// [`KeyMatcherOptions::default`] and assign the fields you want to change so
+/// future additive options stay backwards-compatible.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KeyMatcherOptions {
+    /// How a registered key may sit inside a metadata key.
+    pub mode: KeyMode,
+    /// The ASCII bytes that separate segments (a dotted path's `.`, a header
+    /// name's `-`, an environment name's `_`).
+    pub separators: String,
+    /// Compare keys (and any ASCII letters in `separators`)
+    /// case-insensitively.
+    pub case_insensitive: bool,
+    /// Which case-folding alphabet `case_insensitive` uses. [`KeyCaseFold::Unicode`]
+    /// with `case_insensitive: false` is refused at compilation.
+    pub case_fold: KeyCaseFold,
+    /// Treat an ASCII camelCase boundary (`L -> U`, `D -> U`, `U -> UL`) as a
+    /// virtual separator, so `api` matches the middle of `userApiKey`.
+    pub split_camel_case: bool,
+    /// Treat every separator byte as the same separator, so a registered
+    /// `api_key` matches `x-api-key` and `x.api.key`.
+    pub separator_equivalence: bool,
+}
+
+impl Default for KeyMatcherOptions {
+    fn default() -> Self {
+        Self {
+            mode: KeyMode::Segment,
+            separators: "._-".to_owned(),
+            case_insensitive: true,
+            case_fold: KeyCaseFold::Ascii,
+            split_camel_case: false,
+            separator_equivalence: false,
+        }
+    }
+}
+
+impl CompiledKeyMatcher {
+    /// Compile the matcher. At least one of `keys`/`exact_keys` must be
+    /// non-empty, no entry may be empty, `segment` mode needs non-empty
+    /// ASCII separators, and the spec must stay within [`MAX_KEY_MATCHER_KEYS`]
+    /// and [`MAX_KEY_MATCHER_BYTES`].
+    pub fn compile(
+        keys: Vec<String>,
+        exact_keys: Vec<String>,
+        mode: KeyMode,
+        separators: String,
+        case_insensitive: bool,
+    ) -> Result<Self> {
+        Self::compile_with_options(
+            keys,
+            exact_keys,
+            KeyMatcherOptions {
+                mode,
+                separators,
+                case_insensitive,
+                ..KeyMatcherOptions::default()
+            },
+        )
+    }
+
+    /// Compile the matcher, naming every segmentation the engine supports.
+    ///
+    /// `split_camel_case` widens where a `segment` match may start and end;
+    /// `separator_equivalence` also canonicalizes separators inside registered
+    /// keys. Both are refused outside `segment` mode. A `segment` matcher may
+    /// drop its separators entirely when it splits camelCase, and
+    /// `separator_equivalence` needs at least one separator byte to fold the
+    /// others into. `exact_keys` stay whole-input literals either way: neither
+    /// flag camel-splits them or canonicalizes their separators.
+    pub fn compile_with_options(
+        keys: Vec<String>,
+        exact_keys: Vec<String>,
+        options: KeyMatcherOptions,
+    ) -> Result<Self> {
+        let KeyMatcherOptions {
+            mode,
+            separators,
+            case_insensitive,
+            case_fold,
+            split_camel_case,
+            separator_equivalence,
+        } = options;
+        if !case_insensitive && case_fold == KeyCaseFold::Unicode {
+            return Err(RedactorError::new(
+                "case_fold=\"unicode\" requires case_insensitive=true",
+            ));
+        }
+        let case_matching = match (case_insensitive, case_fold) {
+            (false, _) => CaseMatching::Sensitive,
+            (true, KeyCaseFold::Ascii) => CaseMatching::AsciiInsensitive,
+            (true, KeyCaseFold::Unicode) => CaseMatching::UnicodeInsensitive,
+        };
+        if keys.is_empty() && exact_keys.is_empty() {
+            return Err(RedactorError::new(
+                "keys and exact_keys cannot both be empty",
+            ));
+        }
+        let total_keys = keys.len().saturating_add(exact_keys.len());
+        if total_keys > MAX_KEY_MATCHER_KEYS {
+            return Err(RedactorError::new(format!(
+                "too many keys: {total_keys} (maximum {MAX_KEY_MATCHER_KEYS})"
+            )));
+        }
+        let mut total_bytes = separators.len();
+        for key in keys.iter().chain(exact_keys.iter()) {
+            if key.is_empty() {
+                return Err(RedactorError::new("key entries must be non-empty"));
+            }
+            total_bytes = total_bytes.saturating_add(key.len());
+            if total_bytes > MAX_KEY_MATCHER_BYTES {
+                return Err(RedactorError::new(format!(
+                    "key matcher spec exceeds the {MAX_KEY_MATCHER_BYTES}-byte budget"
+                )));
+            }
+        }
+        if !separators.is_ascii() {
+            return Err(RedactorError::new("separators must be ASCII"));
+        }
+        if split_camel_case && mode != KeyMode::Segment {
+            return Err(RedactorError::new(
+                "split_camel_case requires segment matching",
+            ));
+        }
+        if separator_equivalence && mode != KeyMode::Segment {
+            return Err(RedactorError::new(
+                "separator_equivalence requires segment matching",
+            ));
+        }
+        if separator_equivalence && separators.is_empty() {
+            return Err(RedactorError::new(
+                "separator_equivalence requires non-empty separators",
+            ));
+        }
+        if mode == KeyMode::Segment && separators.is_empty() && !split_camel_case {
+            return Err(RedactorError::new(
+                "separators must be non-empty for segment matching",
+            ));
+        }
+        // Separator letters under case folding are one separator: the mask
+        // carries both case bits so both spellings canonicalize the same way.
+        let fold_separators = case_matching != CaseMatching::Sensitive;
+        let separator_mask = separators.bytes().fold(0u128, |mask, byte| {
+            if fold_separators {
+                mask | (1u128 << byte.to_ascii_lowercase()) | (1u128 << byte.to_ascii_uppercase())
+            } else {
+                mask | (1u128 << byte)
+            }
+        });
+        let canonical_separator = separator_equivalence.then_some(KEY_MATCHER_SEPARATOR_SENTINEL);
+        let mut patterns: Vec<Vec<u8>> = Vec::with_capacity(keys.len());
+        let mut groups: Vec<KeyGroup> = Vec::with_capacity(keys.len());
+        let mut pattern_ids: HashMap<Vec<u8>, usize> = HashMap::with_capacity(keys.len());
+        let mut has_multi_segment_keys = false;
+        for (index, key) in keys.iter().enumerate() {
+            // Fold first, then canonicalize separators: a folded scalar can be
+            // a configured separator letter (`ſ` -> `s`, `K` -> `k`), and the
+            // same order applies to the haystack, so registered and queried
+            // spellings meet in one canonical space.
+            let pattern = match case_matching {
+                CaseMatching::Sensitive | CaseMatching::AsciiInsensitive => {
+                    let mut pattern = key.as_bytes().to_vec();
+                    if case_matching == CaseMatching::AsciiInsensitive {
+                        pattern.make_ascii_lowercase();
+                    }
+                    pattern
+                }
+                CaseMatching::UnicodeInsensitive => {
+                    let mut pattern = Vec::with_capacity(key.len());
+                    for folded in key.chars().map(casefold_table::fold_char) {
+                        if folded.is_ascii() {
+                            pattern.push(folded as u8);
+                        } else {
+                            let mut utf8 = [0u8; 4];
+                            pattern.extend_from_slice(folded.encode_utf8(&mut utf8).as_bytes());
+                        }
+                    }
+                    pattern
+                }
+            };
+            let pattern = match canonical_separator {
+                Some(separator) => {
+                    let mut canonical = pattern;
+                    for byte in &mut canonical {
+                        if is_separator_byte(separator_mask, *byte) {
+                            *byte = separator;
+                        }
+                    }
+                    // Only a real separator in the registered spelling may
+                    // consume a synthetic separator in the camel pass.
+                    has_multi_segment_keys |= canonical.contains(&separator);
+                    canonical
+                }
+                None => pattern,
+            };
+            // Canonically identical spellings share one automaton pattern, so
+            // no pattern id has an ambiguous owner and a match resolves to the
+            // spelling actually present (see `resolve`).
+            match pattern_ids.get(&pattern) {
+                Some(&known) => groups[known].by_spelling.push(index),
+                None => {
+                    pattern_ids.insert(pattern.clone(), patterns.len());
+                    patterns.push(pattern);
+                    groups.push(KeyGroup {
+                        by_spelling: vec![index],
+                        first: index,
+                    });
+                }
+            }
+        }
+        for group in &mut groups {
+            group.by_spelling.sort_by(|&left, &right| {
+                compare_spellings(&keys[left], &keys[right], case_matching).then(left.cmp(&right))
+            });
+        }
+        let mut exact_by_spelling: Vec<usize> = (0..exact_keys.len()).collect();
+        exact_by_spelling.sort_by(|&left, &right| {
+            compare_spellings(&exact_keys[left], &exact_keys[right], case_matching)
+                .then(left.cmp(&right))
+        });
+        let automaton = if patterns.is_empty() {
+            None
+        } else {
+            let automaton = AhoCorasickBuilder::new()
+                // Standard semantics report every occurrence, so the
+                // tie-break sees the shorter candidates a leftmost-* engine
+                // would hide.
+                .match_kind(MatchKind::Standard)
+                // Folding already lowercased the patterns; the automaton's
+                // own ASCII insensitivity keeps an ASCII haystack unfolded,
+                // which is what lets a Unicode matcher take the zero-heap
+                // fast path for an ASCII key.
+                .ascii_case_insensitive(case_matching != CaseMatching::Sensitive)
+                // A dense DFA's transition table is sized for every byte in
+                // every state; the contiguous NFA is the lean state machine
+                // for the same language. The default auto-selector picks a
+                // DFA for small pattern sets, so pin the kind explicitly.
+                .kind(Some(AhoCorasickKind::ContiguousNFA))
+                .build(&patterns)
+                .map_err(|err| {
+                    RedactorError::new(format!("could not build the key automaton: {err}"))
+                })?;
+            debug_assert_eq!(
+                automaton.kind(),
+                AhoCorasickKind::ContiguousNFA,
+                "the key automaton is pinned to the contiguous NFA"
+            );
+            Some(automaton)
+        };
+        Ok(Self {
+            keys,
+            groups,
+            automaton,
+            exact_keys,
+            exact_by_spelling,
+            mode,
+            separator_mask,
+            canonical_separator,
+            case_matching,
+            split_camel_case,
+            has_multi_segment_keys,
+        })
+    }
+
+    /// The matched pattern in its original registration spelling, or `None`.
+    /// Whole-input `exact_keys` are checked first, in registration order.
+    ///
+    /// Other candidates rank by earliest start, then longest cover, then a spelling
+    /// literally present in the input over one that only matches after
+    /// canonicalization, then the longer registered pattern, then the earliest
+    /// registration. With both `split_camel_case` and `separator_equivalence`
+    /// on, the input may be scanned twice: once as written (with separators
+    /// canonicalized) and once with a virtual canonical separator at every
+    /// camelCase boundary, so neither spelling can hide the other. A
+    /// [`KeyCaseFold::Unicode`] matcher folds case with Unicode 17.0.0 simple
+    /// case folding plus CPython `re.IGNORECASE`'s `U+0130`/`U+0131` to `'i'`
+    /// tailoring, while ranking candidates and evaluating camelCase boundaries
+    /// in the input's raw byte coordinates.
+    pub fn matching_key(&self, key: &str) -> Option<&str> {
+        let raw = key.as_bytes();
+        if let Some(index) = self.exact_hit(key) {
+            return Some(self.exact_keys[index].as_str());
+        }
+        let mut best = None;
+        if self.automaton.is_some() {
+            if self.case_matching == CaseMatching::UnicodeInsensitive && !key.is_ascii() {
+                best = self.fold_unicode_scan(key);
+            } else {
+                let camel = self.camel_boundaries(raw);
+                match self.canonical_separator {
+                    Some(separator) => {
+                        let mut scratch = KeyScratch::new();
+                        for &byte in raw {
+                            scratch.push(self.canonicalize(byte));
+                        }
+                        best = self.scan(key, scratch.as_slice(), &camel, SpanMap::Identity);
+                        if camel.active && self.has_multi_segment_keys {
+                            let insertions =
+                                self.camel_canonical(raw, &camel, separator, &mut scratch);
+                            best = better(
+                                best,
+                                self.scan(
+                                    key,
+                                    scratch.as_slice(),
+                                    &CamelBoundaries::inactive(),
+                                    SpanMap::Inserted(&insertions),
+                                ),
+                            );
+                        }
+                    }
+                    None => best = self.scan(key, raw, &camel, SpanMap::Identity),
+                }
+            }
+        }
+        best.map(|hit| self.keys[hit.index].as_str())
+    }
+
+    /// Scan a non-ASCII key under Unicode folding: fold the whole haystack
+    /// first (recording each folded byte's raw origin), then run the same two
+    /// passes an ASCII input runs — as written, and (when it can win) with a
+    /// virtual canonical separator at every raw camelCase boundary.
+    fn fold_unicode_scan(&self, key: &str) -> Option<KeyHit> {
+        let camel = self.camel_boundaries(key.as_bytes());
+        let mut scratch = KeyScratch::new();
+        let mut boundary_to_raw = Vec::with_capacity(key.len() + 1);
+        for (raw_start, c) in key.char_indices() {
+            self.push_folded(&mut scratch, &mut boundary_to_raw, raw_start, c);
+        }
+        boundary_to_raw.push(key.len());
+        let mut best = self.scan(
+            key,
+            scratch.as_slice(),
+            &camel,
+            SpanMap::Mapped(&boundary_to_raw),
+        );
+        if let Some(separator) = self.canonical_separator
+            && camel.active
+            && self.has_multi_segment_keys
+        {
+            scratch.clear();
+            boundary_to_raw.clear();
+            for (raw_start, c) in key.char_indices() {
+                if camel.holds(raw_start) {
+                    scratch.push(separator);
+                    boundary_to_raw.push(raw_start);
+                }
+                self.push_folded(&mut scratch, &mut boundary_to_raw, raw_start, c);
+            }
+            boundary_to_raw.push(key.len());
+            best = better(
+                best,
+                self.scan(
+                    key,
+                    scratch.as_slice(),
+                    &CamelBoundaries::inactive(),
+                    SpanMap::Mapped(&boundary_to_raw),
+                ),
+            );
+        }
+        best
+    }
+
+    /// Append `c`'s folded and canonicalized bytes to `scratch`, recording the
+    /// raw byte offset of the scalar behind each emitted byte, so a folded
+    /// span maps back to the raw UTF-8 span it covers even when a fold grows
+    /// or shrinks the byte length.
+    fn push_folded(
+        &self,
+        scratch: &mut KeyScratch,
+        boundary_to_raw: &mut Vec<usize>,
+        raw_start: usize,
+        c: char,
+    ) {
+        match casefold_table::fold_char(c) {
+            folded if folded.is_ascii() => {
+                scratch.push(self.canonicalize(folded as u8));
+                boundary_to_raw.push(raw_start);
+            }
+            folded => {
+                let mut utf8 = [0u8; 4];
+                let bytes = folded.encode_utf8(&mut utf8).as_bytes();
+                scratch.push_slice(bytes);
+                boundary_to_raw.extend(std::iter::repeat_n(raw_start, bytes.len()));
+            }
+        }
+    }
+
+    /// Fill `scratch` with the input canonicalized and a virtual canonical
+    /// separator inserted at every camelCase boundary, and report the canonical
+    /// positions those insertions occupy.
+    fn camel_canonical(
+        &self,
+        raw: &[u8],
+        camel: &CamelBoundaries<'_>,
+        separator: u8,
+        scratch: &mut KeyScratch,
+    ) -> Vec<usize> {
+        scratch.clear();
+        let mut insertions = Vec::new();
+        for (boundary, &byte) in raw.iter().enumerate() {
+            if camel.holds(boundary) {
+                insertions.push(scratch.len());
+                scratch.push(separator);
+            }
+            scratch.push(self.canonicalize(byte));
+        }
+        insertions
+    }
+
+    /// Is `key` sensitive? Exactly `matching_key(key).is_some()`.
+    pub fn is_sensitive(&self, key: &str) -> bool {
+        self.matching_key(key).is_some()
+    }
+
+    /// The earliest `exact_keys` entry equal to the whole input, which is the
+    /// only exact-literal candidate on a fixed input.
+    fn exact_hit(&self, key: &str) -> Option<usize> {
+        let position = self.exact_by_spelling.partition_point(|&index| {
+            compare_spellings(&self.exact_keys[index], key, self.case_matching) == Ordering::Less
+        });
+        let &index = self.exact_by_spelling.get(position)?;
+        (compare_spellings(&self.exact_keys[index], key, self.case_matching) == Ordering::Equal)
+            .then_some(index)
+    }
+
+    /// The best candidate found in `text`, which runs in canonicalized
+    /// coordinates that `map` brings back to the input's own bytes; `key` is
+    /// the input itself, which a candidate's spelling is checked against.
+    fn scan(
+        &self,
+        key: &str,
+        text: &[u8],
+        camel: &CamelBoundaries<'_>,
+        map: SpanMap<'_>,
+    ) -> Option<KeyHit> {
+        let automaton = self.automaton.as_ref()?;
+        let mut best: Option<KeyHit> = None;
+        for hit in automaton.find_overlapping_iter(text) {
+            let (from, to) = (hit.start(), hit.end());
+            let raw_start = map.raw(from);
+            let raw_end = map.raw(to);
+            if !self.holds(text, from, to, raw_start, raw_end, camel) {
+                continue;
+            }
+            let (index, exact_literal) =
+                self.resolve(hit.pattern().as_usize(), &key[raw_start..raw_end]);
+            best = better(
+                best,
+                Some(KeyHit {
+                    start: raw_start,
+                    len: raw_end - raw_start,
+                    exact_literal,
+                    pattern_len: self.keys[index].len(),
+                    index,
+                }),
+            );
+        }
+        best
+    }
+
+    /// The registration a canonical pattern reports on one covered input span:
+    /// the member whose own spelling is literally present (compared under the
+    /// matcher's case folding), else the earliest registration.
+    fn resolve(&self, pattern: usize, covered: &str) -> (usize, bool) {
+        let group = &self.groups[pattern];
+        let position = group.by_spelling.partition_point(|&index| {
+            compare_spellings(&self.keys[index], covered, self.case_matching) == Ordering::Less
+        });
+        if let Some(&index) = group.by_spelling.get(position)
+            && compare_spellings(&self.keys[index], covered, self.case_matching) == Ordering::Equal
+        {
+            return (index, true);
+        }
+        (group.first, false)
+    }
+
+    /// The camelCase boundaries of this input: none at all unless the matcher
+    /// splits camelCase and the input carries an ASCII uppercase byte.
+    fn camel_boundaries<'a>(&self, raw: &'a [u8]) -> CamelBoundaries<'a> {
+        CamelBoundaries {
+            raw,
+            separator_mask: self.separator_mask,
+            active: self.split_camel_case && raw.iter().any(u8::is_ascii_uppercase),
+        }
+    }
+
+    /// The byte a canonicalized haystack carries for `byte`.
+    #[inline]
+    fn canonicalize(&self, byte: u8) -> u8 {
+        match self.canonical_separator {
+            Some(separator) if self.is_separator(byte) => separator,
+            _ => byte,
+        }
+    }
+
+    #[inline]
+    fn is_separator(&self, byte: u8) -> bool {
+        byte == KEY_MATCHER_SEPARATOR_SENTINEL || is_separator_byte(self.separator_mask, byte)
+    }
+
+    /// Does a candidate match sit on the separators the mode requires? The
+    /// separator bytes are checked in canonical/folded coordinates while the
+    /// virtual camelCase boundaries are checked in the input's raw
+    /// coordinates, which a fold that changes UTF-8 length keeps distinct.
+    fn holds(
+        &self,
+        text: &[u8],
+        from: usize,
+        to: usize,
+        raw_start: usize,
+        raw_end: usize,
+        camel: &CamelBoundaries<'_>,
+    ) -> bool {
+        match self.mode {
+            KeyMode::Substring => true,
+            KeyMode::Exact => from == 0 && to == text.len(),
+            KeyMode::Segment => {
+                let left = from == 0 || self.is_separator(text[from - 1]) || camel.holds(raw_start);
+                let right = to == text.len() || self.is_separator(text[to]) || camel.holds(raw_end);
+                left && right
+            }
+        }
+    }
+}
+
+/// The registrations behind one canonical automaton pattern.
+struct KeyGroup {
+    /// Registrations ordered by literal spelling under the configured case
+    /// folding, then registration index, for allocation-free lookup.
+    by_spelling: Vec<usize>,
+    /// The earliest registration, used when no literal spelling is present.
+    first: usize,
+}
+
+/// Compare registered spellings in the same fold order used by
+/// literal-spelling resolution, without allocating a folded query copy.
+fn compare_spellings(left: &str, right: &str, case_matching: CaseMatching) -> Ordering {
+    match case_matching {
+        CaseMatching::Sensitive => left.as_bytes().cmp(right.as_bytes()),
+        CaseMatching::AsciiInsensitive => left
+            .bytes()
+            .map(|byte| byte.to_ascii_lowercase())
+            .cmp(right.bytes().map(|byte| byte.to_ascii_lowercase())),
+        // UTF-8 byte order equals Unicode scalar order, so comparing folded
+        // scalars is a total order consistent with the byte ordering. An ASCII
+        // pair is folded and compared as bytes: folding an ASCII scalar is its
+        // ASCII lowercase, and both sides being ASCII makes that the identical
+        // order without decoding a single scalar. Metadata keys are ASCII far
+        // more often than not, and this comparison runs per candidate hit.
+        CaseMatching::UnicodeInsensitive => {
+            if left.is_ascii() && right.is_ascii() {
+                return left
+                    .bytes()
+                    .map(|byte| byte.to_ascii_lowercase())
+                    .cmp(right.bytes().map(|byte| byte.to_ascii_lowercase()));
+            }
+            left.chars()
+                .map(casefold_table::fold_char)
+                .cmp(right.chars().map(casefold_table::fold_char))
+        }
+    }
+}
+
+/// One candidate match, in the input's own byte coordinates.
+struct KeyHit {
+    start: usize,
+    len: usize,
+    /// Does the registered spelling appear literally in the covered input
+    /// (compared under the matcher's case folding)? A hit that only matches
+    /// after canonicalization ranks after one that does not.
+    exact_literal: bool,
+    /// The registered pattern's byte length (the caller-visible spelling's).
+    pattern_len: usize,
+    /// The registration index within `keys`.
+    index: usize,
+}
+
+impl KeyHit {
+    /// The documented tie-break, lowest first: earliest start, longest cover,
+    /// exact literal before canonicalized match, longer pattern, earliest
+    /// registration.
+    fn rank(
+        &self,
+    ) -> (
+        usize,
+        std::cmp::Reverse<usize>,
+        bool,
+        std::cmp::Reverse<usize>,
+        usize,
+    ) {
+        (
+            self.start,
+            std::cmp::Reverse(self.len),
+            !self.exact_literal,
+            std::cmp::Reverse(self.pattern_len),
+            self.index,
+        )
+    }
+
+    fn outranks(&self, other: &Self) -> bool {
+        self.rank() < other.rank()
+    }
+}
+
+/// The better-ranked of two candidates; the incumbent wins ties, so pass order
+/// only decides between matches the documented tie-break calls equal.
+fn better(current: Option<KeyHit>, candidate: Option<KeyHit>) -> Option<KeyHit> {
+    match candidate {
+        Some(candidate) if current.as_ref().is_none_or(|best| candidate.outranks(best)) => {
+            Some(candidate)
+        }
+        _ => current,
+    }
+}
+
+/// Is `byte` one of the configured ASCII separators?
+#[inline]
+fn is_separator_byte(separator_mask: u128, byte: u8) -> bool {
+    byte < 128 && (separator_mask & (1u128 << byte)) != 0
+}
+
+/// The zero-width ASCII camelCase boundaries of one input, evaluated on its
+/// original bytes (`L -> U`, `D -> U`, `U -> UL`, none across a separator).
+struct CamelBoundaries<'a> {
+    raw: &'a [u8],
+    separator_mask: u128,
+    /// False for an all-lowercase input, whose every boundary query is then a
+    /// single branch, and for haystacks whose boundaries are already
+    /// materialized as separators.
+    active: bool,
+}
+
+impl<'a> CamelBoundaries<'a> {
+    fn inactive() -> Self {
+        Self {
+            raw: &[],
+            separator_mask: 0,
+            active: false,
+        }
+    }
+
+    /// Does a virtual boundary sit between `boundary - 1` and `boundary`?
+    fn holds(&self, boundary: usize) -> bool {
+        if !self.active || boundary == 0 || boundary >= self.raw.len() {
+            return false;
+        }
+        let previous = self.raw[boundary - 1];
+        let current = self.raw[boundary];
+        if is_separator_byte(self.separator_mask, previous)
+            || is_separator_byte(self.separator_mask, current)
+            || !current.is_ascii_uppercase()
+        {
+            return false;
+        }
+        previous.is_ascii_lowercase()
+            || previous.is_ascii_digit()
+            || (previous.is_ascii_uppercase()
+                && self.raw.get(boundary + 1).is_some_and(|next| {
+                    next.is_ascii_lowercase() && !is_separator_byte(self.separator_mask, *next)
+                }))
+    }
+}
+
+/// Maps a span in a canonicalized haystack back to the input's own byte
+/// coordinates. Canonicalization is 1:1 for an ASCII input, shifts by the
+/// virtual separators the camelCase pass inserts, and is byte-length-changing
+/// under Unicode folding; the variants name those three shapes.
+enum SpanMap<'a> {
+    /// Canonical coordinates are the input's own.
+    Identity,
+    /// Ascending canonical positions of the inserted virtual separators.
+    Inserted(&'a [usize]),
+    /// Byte-indexed map from canonical/folded byte offset to raw UTF-8 byte
+    /// offset: `boundary_to_raw[canonical]` for every canonical offset, plus a
+    /// final entry equal to the input's byte length.
+    Mapped(&'a [usize]),
+}
+
+impl SpanMap<'_> {
+    #[inline]
+    fn raw(&self, canonical: usize) -> usize {
+        match *self {
+            Self::Identity => canonical,
+            Self::Inserted(insertions) => {
+                canonical - insertions.partition_point(|&position| position < canonical)
+            }
+            Self::Mapped(boundary_to_raw) => boundary_to_raw[canonical],
+        }
+    }
+}
+
+/// The longest input key whose canonicalized buffers stay on the stack: the
+/// camelCase pass adds at most one virtual separator per input byte.
+const KEY_MATCHER_STACK_BYTES: usize = 128;
+
+/// [`CompiledKeyMatcher::matching_key`]'s canonicalized byte buffer: a
+/// metadata-key-sized canonicalized haystack stays on the stack, and a buffer
+/// that outgrows the window spills to the heap in place. (`std` has no
+/// stack-backed byte buffer, and the redaction graph carries no
+/// `smallvec`-style crate to lend one.)
+///
+/// The window holds the ASCII fast path's worst case - every input byte one
+/// canonicalized byte plus one virtual camelCase separator - so a key no
+/// longer than [`KEY_MATCHER_STACK_BYTES`] never allocates. A Unicode fold can
+/// change the byte length and a longer key can outgrow the window, so the
+/// spill is the one growth path: it copies the live prefix and lets the heap
+/// double from there.
+struct KeyScratch {
+    /// The stack window.
+    stack: [u8; 2 * KEY_MATCHER_STACK_BYTES],
+    /// How many of `stack` are live; unused once `heap` is in play.
+    len: usize,
+    /// The storage for a buffer that outgrew the stack window.
+    heap: Option<Vec<u8>>,
+}
+
+impl KeyScratch {
+    fn new() -> Self {
+        Self {
+            stack: [0; 2 * KEY_MATCHER_STACK_BYTES],
+            len: 0,
+            heap: None,
+        }
+    }
+
+    fn clear(&mut self) {
+        match self.heap.as_mut() {
+            Some(heap) => heap.clear(),
+            None => self.len = 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match &self.heap {
+            Some(heap) => heap.len(),
+            None => self.len,
+        }
+    }
+
+    /// Move the live stack bytes into a heap buffer with room for `additional`
+    /// more, and return it.
+    fn spill(&mut self, additional: usize) -> &mut Vec<u8> {
+        let Self { stack, len, heap } = self;
+        heap.get_or_insert_with(|| {
+            let capacity = len.saturating_add(additional).max(stack.len() * 2);
+            let mut spilled = Vec::with_capacity(capacity);
+            spilled.extend_from_slice(&stack[..*len]);
+            spilled
+        })
+    }
+
+    fn push(&mut self, byte: u8) {
+        if let Some(heap) = self.heap.as_mut() {
+            heap.push(byte);
+        } else if self.len < self.stack.len() {
+            self.stack[self.len] = byte;
+            self.len += 1;
+        } else {
+            self.spill(1).push(byte);
+        }
+    }
+
+    fn push_slice(&mut self, bytes: &[u8]) {
+        if let Some(heap) = self.heap.as_mut() {
+            heap.extend_from_slice(bytes);
+        } else if self.len + bytes.len() <= self.stack.len() {
+            self.stack[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+        } else {
+            self.spill(bytes.len()).extend_from_slice(bytes);
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match &self.heap {
+            Some(heap) => heap,
+            None => &self.stack[..self.len],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::redactor_error::RedactorErrorKind;
+
+    fn matcher_with(
+        keys: &[&str],
+        exact: &[&str],
+        options: KeyMatcherOptions,
+    ) -> CompiledKeyMatcher {
+        CompiledKeyMatcher::compile_with_options(
+            keys.iter().map(|k| (*k).to_owned()).collect(),
+            exact.iter().map(|k| (*k).to_owned()).collect(),
+            options,
+        )
+        .expect("compiles")
+    }
+
+    fn segment_options(separators: &str) -> KeyMatcherOptions {
+        KeyMatcherOptions {
+            separators: separators.to_owned(),
+            ..KeyMatcherOptions::default()
+        }
+    }
+
+    fn matcher(
+        keys: &[&str],
+        exact: &[&str],
+        mode: KeyMode,
+        separators: &str,
+    ) -> CompiledKeyMatcher {
+        matcher_with(
+            keys,
+            exact,
+            KeyMatcherOptions {
+                mode,
+                ..segment_options(separators)
+            },
+        )
+    }
+
+    fn camel_matcher(keys: &[&str]) -> CompiledKeyMatcher {
+        matcher_with(
+            keys,
+            &[],
+            KeyMatcherOptions {
+                split_camel_case: true,
+                ..segment_options("._-")
+            },
+        )
+    }
+
+    fn equivalence_matcher(keys: &[&str], separators: &str) -> CompiledKeyMatcher {
+        matcher_with(
+            keys,
+            &[],
+            KeyMatcherOptions {
+                separator_equivalence: true,
+                ..segment_options(separators)
+            },
+        )
+    }
+
+    #[test]
+    fn key_matcher_matches_the_wfa_contract() {
+        let keys = [
+            "authorization",
+            "cookie",
+            "password",
+            "passwd",
+            "secret",
+            "token",
+            "credential",
+            "credentials",
+            "session",
+            "api.key",
+            "api-key",
+            "api_key",
+            "apikey",
+            "email",
+        ];
+        let compiled = matcher(&keys, &[], KeyMode::Segment, "._-");
+        assert!(compiled.is_sensitive("http.request.header.authorization"));
+        assert!(compiled.is_sensitive("gen_ai.session.id"));
+        assert!(compiled.is_sensitive("user.email"));
+        assert!(!compiled.is_sensitive("tokenizer.version"));
+        assert_eq!(compiled.matching_key("tokenizer.token"), Some("token"));
+        assert_eq!(
+            compiled.matching_key("http.request.header.authorization"),
+            Some("authorization")
+        );
+        assert_eq!(compiled.matching_key("x.api-key.v1"), Some("api-key"));
+        assert_eq!(compiled.matching_key("a.api_key"), Some("api_key"));
+        assert_eq!(compiled.matching_key("nope"), None);
+    }
+
+    #[test]
+    fn key_matcher_compile_keeps_the_new_segmentations_disabled() {
+        let equivalent = matcher(&["api_key"], &[], KeyMode::Segment, "._-");
+        assert_eq!(equivalent.matching_key("x-api-key"), None);
+
+        let camel = matcher(&["api"], &[], KeyMode::Segment, "._-");
+        assert_eq!(camel.matching_key("userApiKey"), None);
+    }
+
+    #[test]
+    fn key_matcher_exact_keys_win_and_tie_breaking_is_deterministic() {
+        let compiled = matcher(&["token"], &["authorization"], KeyMode::Substring, "");
+        assert_eq!(
+            compiled.matching_key("authorization"),
+            Some("authorization")
+        );
+        let later_exact = matcher(&["token"], &["other", "TOKEN"], KeyMode::Substring, "");
+        assert_eq!(later_exact.matching_key("token"), Some("TOKEN"));
+        let duplicate_exact = matcher(
+            &["token"],
+            &["other", "TOKEN", "token"],
+            KeyMode::Substring,
+            "",
+        );
+        assert_eq!(duplicate_exact.matching_key("token"), Some("TOKEN"));
+        assert_eq!(duplicate_exact.matching_key("TOKEN"), Some("TOKEN"));
+        assert_eq!(duplicate_exact.matching_key("other"), Some("other"));
+        let sensitive_exact = matcher_with(
+            &[],
+            &["TOKEN", "token"],
+            KeyMatcherOptions {
+                mode: KeyMode::Exact,
+                separators: String::new(),
+                case_insensitive: false,
+                ..KeyMatcherOptions::default()
+            },
+        );
+        assert_eq!(sensitive_exact.matching_key("TOKEN"), Some("TOKEN"));
+        assert_eq!(sensitive_exact.matching_key("token"), Some("token"));
+        assert_eq!(sensitive_exact.matching_key("Token"), None);
+        // earliest start wins, then the longest pattern, then the earliest index
+        let compiled = matcher(&["key", "api_key"], &[], KeyMode::Substring, "");
+        assert_eq!(compiled.matching_key("api_key"), Some("api_key"));
+        let compiled = matcher(&["abc", "abcd"], &[], KeyMode::Substring, "");
+        assert_eq!(compiled.matching_key("zabcd"), Some("abcd"));
+    }
+
+    #[test]
+    fn key_matcher_validates_its_arguments() {
+        assert!(
+            CompiledKeyMatcher::compile(vec![], vec![], KeyMode::Segment, ".".into(), true)
+                .is_err()
+        );
+        assert!(
+            CompiledKeyMatcher::compile(
+                vec![String::new()],
+                vec![],
+                KeyMode::Exact,
+                String::new(),
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            CompiledKeyMatcher::compile(
+                vec!["a".to_owned()],
+                vec![],
+                KeyMode::Segment,
+                String::new(),
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            CompiledKeyMatcher::compile(
+                vec!["a".to_owned()],
+                vec![],
+                KeyMode::Segment,
+                "é".to_owned(),
+                true
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn key_matcher_case_sensitivity_follows_the_flag() {
+        let insensitive = matcher(&["Token"], &["AuthHeader"], KeyMode::Exact, "");
+        assert_eq!(insensitive.matching_key("TOKEN"), Some("Token"));
+        assert_eq!(insensitive.matching_key("token"), Some("Token"));
+        assert_eq!(insensitive.matching_key("authheader"), Some("AuthHeader"));
+        assert_eq!(insensitive.matching_key("AUTHHEADER"), Some("AuthHeader"));
+        let sensitive = CompiledKeyMatcher::compile(
+            vec!["token".to_owned()],
+            vec![],
+            KeyMode::Exact,
+            String::new(),
+            false,
+        )
+        .expect("compiles");
+        assert!(sensitive.is_sensitive("token"));
+        assert!(!sensitive.is_sensitive("TOKEN"));
+
+        // ASCII letters in `separators` follow `case_insensitive` uniformly
+        // across boundary checks and separator equivalence.
+        for separators in ["z", "Z"] {
+            for separator_equivalence in [false, true] {
+                let folded = matcher_with(
+                    &["a"],
+                    &[],
+                    KeyMatcherOptions {
+                        separators: separators.to_owned(),
+                        case_insensitive: true,
+                        separator_equivalence,
+                        ..KeyMatcherOptions::default()
+                    },
+                );
+                assert_eq!(
+                    folded.matching_key("ZaZ"),
+                    Some("a"),
+                    "insensitive separators={separators:?} equiv={separator_equivalence}"
+                );
+                assert_eq!(
+                    folded.matching_key("zaz"),
+                    Some("a"),
+                    "insensitive separators={separators:?} equiv={separator_equivalence}"
+                );
+
+                let literal = matcher_with(
+                    &["a"],
+                    &[],
+                    KeyMatcherOptions {
+                        separators: separators.to_owned(),
+                        case_insensitive: false,
+                        separator_equivalence,
+                        ..KeyMatcherOptions::default()
+                    },
+                );
+                assert_eq!(
+                    literal.matching_key("ZaZ"),
+                    (separators == "Z").then_some("a"),
+                    "sensitive separators={separators:?} equiv={separator_equivalence}"
+                );
+                assert_eq!(
+                    literal.matching_key("zaz"),
+                    (separators == "z").then_some("a"),
+                    "sensitive separators={separators:?} equiv={separator_equivalence}"
+                );
+            }
+        }
+
+        for case_insensitive in [true, false] {
+            for separator_equivalence in [false, true] {
+                let mixed = matcher_with(
+                    &["api_key"],
+                    &[],
+                    KeyMatcherOptions {
+                        separators: "z_-".to_owned(),
+                        case_insensitive,
+                        separator_equivalence,
+                        ..KeyMatcherOptions::default()
+                    },
+                );
+                assert_eq!(
+                    mixed.matching_key("apiZkey"),
+                    (case_insensitive && separator_equivalence).then_some("api_key"),
+                    "mixed ci={case_insensitive} equiv={separator_equivalence}"
+                );
+                assert_eq!(
+                    mixed.matching_key("apizkey"),
+                    separator_equivalence.then_some("api_key"),
+                    "mixed lowercase sep ci={case_insensitive} equiv={separator_equivalence}"
+                );
+                assert_eq!(
+                    mixed.matching_key("Zapi_keyZ"),
+                    case_insensitive.then_some("api_key"),
+                    "mixed upper boundary ci={case_insensitive} equiv={separator_equivalence}"
+                );
+                assert_eq!(
+                    mixed.matching_key("zapi_keyz"),
+                    Some("api_key"),
+                    "mixed lower boundary ci={case_insensitive} equiv={separator_equivalence}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn key_matcher_enforces_key_count_and_spec_byte_budgets() {
+        let too_many: Vec<String> = (0..=crate::redactor_impl::MAX_KEY_MATCHER_KEYS)
+            .map(|i| format!("k{i}"))
+            .collect();
+        let err =
+            CompiledKeyMatcher::compile(too_many, vec![], KeyMode::Exact, String::new(), true)
+                .err()
+                .expect("must refuse excess key count");
+        assert_eq!(err.kind(), RedactorErrorKind::Refused);
+        assert!(err.message().contains("too many keys"));
+
+        let oversized = vec!["k".repeat(crate::redactor_impl::MAX_KEY_MATCHER_BYTES + 1)];
+        let err =
+            CompiledKeyMatcher::compile(oversized, vec![], KeyMode::Exact, String::new(), true)
+                .err()
+                .expect("must refuse oversized key spec");
+        assert_eq!(err.kind(), RedactorErrorKind::Refused);
+        assert!(err.message().contains("budget"));
+    }
+
+    #[test]
+    fn key_matcher_camel_splitting_segments_on_lowercase_digit_and_acronym_boundaries() {
+        assert_eq!(
+            camel_matcher(&["api"]).matching_key("userApiKey"),
+            Some("api")
+        );
+        assert_eq!(
+            camel_matcher(&["token"]).matching_key("v2Token"),
+            Some("token")
+        );
+        assert_eq!(
+            camel_matcher(&["http"]).matching_key("parseHTTPResponse"),
+            Some("http")
+        );
+        assert_eq!(
+            camel_matcher(&["oauth"]).matching_key("userOAuthToken"),
+            Some("oauth")
+        );
+        assert_eq!(
+            camel_matcher(&["authorization"]).matching_key("HTTPAuthorization"),
+            Some("authorization")
+        );
+        assert_eq!(
+            camel_matcher(&["token"]).matching_key("oauth2Token"),
+            Some("token")
+        );
+    }
+
+    #[test]
+    fn key_matcher_camel_splitting_leaves_the_other_transitions_whole() {
+        assert_eq!(camel_matcher(&["ab"]).matching_key("ab1cd"), None);
+        assert_eq!(camel_matcher(&["ab"]).matching_key("AB1cd"), None);
+        assert_eq!(camel_matcher(&["abc"]).matching_key("123abc"), None);
+        assert_eq!(camel_matcher(&["user"]).matching_key("userÜser"), None);
+    }
+
+    #[test]
+    fn key_matcher_camel_splitting_can_be_the_only_segmentation() {
+        // No separators at all: the virtual camelCase boundaries are the only
+        // ones left, and the matcher still compiles and segments.
+        let camel_only = matcher_with(
+            &["api"],
+            &[],
+            KeyMatcherOptions {
+                split_camel_case: true,
+                ..segment_options("")
+            },
+        );
+        assert_eq!(camel_only.matching_key("userApiKey"), Some("api"));
+        assert_eq!(camel_only.matching_key("user_api_key"), None);
+
+        let case_sensitive = matcher_with(
+            &["Api"],
+            &[],
+            KeyMatcherOptions {
+                case_insensitive: false,
+                split_camel_case: true,
+                ..segment_options("._-")
+            },
+        );
+        assert_eq!(case_sensitive.matching_key("userApiKey"), Some("Api"));
+        assert_eq!(case_sensitive.matching_key("userapiKey"), None);
+    }
+
+    #[test]
+    fn key_matcher_camel_splitting_leaves_exact_keys_and_patterns_literal() {
+        let options = KeyMatcherOptions {
+            split_camel_case: true,
+            separator_equivalence: true,
+            ..segment_options("._-")
+        };
+        let exact = matcher_with(&["other"], &["api", "api_key"], options.clone());
+        assert_eq!(exact.matching_key("userApiKey"), None);
+        assert_eq!(exact.matching_key("x-api-key"), None);
+        assert_eq!(exact.matching_key("api"), Some("api"));
+        assert_eq!(exact.matching_key("api_key"), Some("api_key"));
+
+        // A registered camelCase pattern is a literal, not a segmentation
+        // request: it matches where the input spells it that way.
+        let literal = matcher_with(&["apiKey"], &[], options);
+        assert_eq!(literal.matching_key("my-apiKey-v1"), Some("apiKey"));
+        assert_eq!(literal.matching_key("my-api-key"), None);
+    }
+
+    #[test]
+    fn key_matcher_separator_equivalence_maps_every_separator_spelling_positionally() {
+        let matcher = equivalence_matcher(&["api_key"], "._-");
+        for key in [
+            "x-api-key",
+            "x.api.key",
+            "x_api_key",
+            "x-api.key",
+            "x.api-key",
+        ] {
+            assert_eq!(matcher.matching_key(key), Some("api_key"), "{key}");
+        }
+        // The boundaries themselves are unchanged: a separator still has to
+        // sit where the pattern expects one.
+        assert_eq!(matcher.matching_key("xapi_key"), None);
+        assert_eq!(
+            equivalence_matcher(&["b_c"], "._-").matching_key("xa.b-c"),
+            Some("b_c")
+        );
+    }
+
+    #[test]
+    fn key_matcher_separator_equivalence_never_collapses_empty_segments() {
+        let matcher = equivalence_matcher(&["api_key"], "._-");
+        assert_eq!(matcher.matching_key("apikey"), None);
+        assert_eq!(matcher.matching_key("api__key"), None);
+
+        // A separator-edged or separator-only registration is its own literal
+        // spelling, never a degenerate empty pattern.
+        assert_eq!(
+            equivalence_matcher(&["_api_"], "._-").matching_key("api"),
+            None
+        );
+        assert_eq!(equivalence_matcher(&["."], "._-").matching_key("a.b"), None);
+        let pair = equivalence_matcher(&["a_b"], "._-");
+        assert_eq!(pair.matching_key("a-b"), Some("a_b"));
+        assert_eq!(pair.matching_key("a..b"), None);
+    }
+
+    #[test]
+    fn key_matcher_separator_equivalence_reports_the_spelling_actually_present() {
+        let matcher = equivalence_matcher(&["api_key", "api-key"], "._-");
+        assert_eq!(matcher.matching_key("x.api-key.v1"), Some("api-key"));
+        assert_eq!(matcher.matching_key("x_api_key.v1"), Some("api_key"));
+        // Registration order alone decides nothing while a literal spelling
+        // exists: the same registrations reversed answer the same way.
+        let reversed = equivalence_matcher(&["api-key", "api_key"], "._-");
+        assert_eq!(reversed.matching_key("x_api_key.v1"), Some("api_key"));
+        // With no equivalent spelling present, the earliest registration wins.
+        let canonical = equivalence_matcher(&["api.key", "api_key"], "._-");
+        assert_eq!(canonical.matching_key("x-api-key.v1"), Some("api.key"));
+    }
+
+    #[test]
+    fn key_matcher_ranks_candidates_by_the_documented_tie_break() {
+        let hit =
+            |start: usize, len: usize, exact_literal: bool, pattern_len: usize, index: usize| {
+                KeyHit {
+                    start,
+                    len,
+                    exact_literal,
+                    pattern_len,
+                    index,
+                }
+            };
+        // Earliest start, then longest cover, then a spelling literally
+        // present, then the longer pattern, then the earliest registration.
+        assert!(hit(1, 2, true, 2, 0).outranks(&hit(2, 9, true, 9, 0)));
+        assert!(hit(0, 7, true, 7, 0).outranks(&hit(0, 3, true, 3, 0)));
+        assert!(hit(0, 3, true, 3, 0).outranks(&hit(0, 3, false, 3, 0)));
+        assert!(hit(0, 3, false, 7, 0).outranks(&hit(0, 3, false, 3, 0)));
+        assert!(hit(0, 3, false, 3, 0).outranks(&hit(0, 3, false, 3, 1)));
+    }
+
+    #[test]
+    fn key_matcher_composes_camel_splitting_with_separator_equivalence() {
+        let both = || KeyMatcherOptions {
+            split_camel_case: true,
+            separator_equivalence: true,
+            ..segment_options("._-")
+        };
+        let matcher = matcher_with(&["api_key"], &[], both());
+        for key in [
+            "x_api_key",
+            "x-api-key",
+            "x.api.key",
+            "xApiKey",
+            "apiKey",
+            "x-apiKey",
+        ] {
+            assert_eq!(matcher.matching_key(key), Some("api_key"), "{key}");
+        }
+        assert_eq!(matcher.matching_key("xapikey"), None);
+        assert_eq!(matcher.matching_key("x.api"), None);
+
+        // Single-word patterns keep matching the input as written: the camel
+        // pass adds candidates, it never replaces a first-pass match.
+        let single = matcher_with(&["apikey", "oauth"], &[], both());
+        assert_eq!(single.matching_key("xApiKey"), Some("apikey"));
+        assert_eq!(single.matching_key("userOAuth"), Some("oauth"));
+
+        let uppercase_separator = matcher_with(
+            &["api_key"],
+            &[],
+            KeyMatcherOptions {
+                separators: "Z_".to_owned(),
+                ..both()
+            },
+        );
+        assert_eq!(uppercase_separator.matching_key("xApiKey"), Some("api_key"));
+
+        let literal_letter = matcher_with(
+            &["ApizKey", "Other_Key"],
+            &[],
+            KeyMatcherOptions {
+                separators: "Z_".to_owned(),
+                case_insensitive: false,
+                ..both()
+            },
+        );
+        assert_eq!(literal_letter.matching_key("xOtherKey"), Some("Other_Key"));
+        assert_eq!(literal_letter.matching_key("xApiKey"), None);
+
+        let folded_letter = matcher_with(
+            &["apizkey"],
+            &[],
+            KeyMatcherOptions {
+                separators: "Z_".to_owned(),
+                ..both()
+            },
+        );
+        assert_eq!(folded_letter.matching_key("xApiKey"), Some("apizkey"));
+
+        let non_separator_letter = matcher_with(
+            &["apiqkey"],
+            &[],
+            KeyMatcherOptions {
+                separators: "Z_".to_owned(),
+                ..both()
+            },
+        );
+        assert_eq!(non_separator_letter.matching_key("xApiKey"), None);
+    }
+
+    #[test]
+    fn key_matcher_composition_ranks_competing_raw_and_camel_matches() {
+        let options = || KeyMatcherOptions {
+            split_camel_case: true,
+            separator_equivalence: true,
+            ..segment_options("._-")
+        };
+
+        let literal = matcher_with(&["apikey", "api_key"], &[], options());
+        assert_eq!(literal.matching_key("xApiKey"), Some("apikey"));
+
+        let longer_cover = matcher_with(&["api", "api_key"], &[], options());
+        assert_eq!(longer_cover.matching_key("apiKey"), Some("api_key"));
+    }
+
+    #[test]
+    fn key_matcher_answers_identically_across_the_stack_buffer_boundary() {
+        let matcher = matcher_with(
+            &["api_key"],
+            &[],
+            KeyMatcherOptions {
+                split_camel_case: true,
+                separator_equivalence: true,
+                ..segment_options("._-")
+            },
+        );
+        for total in [
+            KEY_MATCHER_STACK_BYTES - 1,
+            KEY_MATCHER_STACK_BYTES,
+            KEY_MATCHER_STACK_BYTES + 1,
+            KEY_MATCHER_STACK_BYTES * 4,
+        ] {
+            let camel = format!("{}ApiKey", "x".repeat(total - 6));
+            assert_eq!(camel.len(), total);
+            assert_eq!(matcher.matching_key(&camel), Some("api_key"), "{total}");
+            let flat = format!("{}apikey", "x".repeat(total - 6));
+            assert_eq!(flat.len(), total);
+            assert_eq!(matcher.matching_key(&flat), None, "{total}");
+        }
+    }
+
+    #[test]
+    fn key_matcher_refuses_segmentation_options_outside_segment_mode() {
+        for mode in [KeyMode::Exact, KeyMode::Substring] {
+            let split = CompiledKeyMatcher::compile_with_options(
+                vec!["api".to_owned()],
+                vec![],
+                KeyMatcherOptions {
+                    mode,
+                    split_camel_case: true,
+                    ..segment_options("._-")
+                },
+            )
+            .err()
+            .expect("split_camel_case needs segment mode");
+            assert!(split.message().contains("split_camel_case"));
+
+            let equivalent = CompiledKeyMatcher::compile_with_options(
+                vec!["api_key".to_owned()],
+                vec![],
+                KeyMatcherOptions {
+                    mode,
+                    separator_equivalence: true,
+                    ..segment_options("._-")
+                },
+            )
+            .err()
+            .expect("separator_equivalence needs segment mode");
+            assert!(equivalent.message().contains("separator_equivalence"));
+        }
+        let separatorless = CompiledKeyMatcher::compile_with_options(
+            vec!["api_key".to_owned()],
+            vec![],
+            KeyMatcherOptions {
+                separator_equivalence: true,
+                ..segment_options("")
+            },
+        )
+        .err()
+        .expect("separator_equivalence needs a separator to fold into");
+        assert!(separatorless.message().contains("separator_equivalence"));
+    }
+
+    #[test]
+    fn key_matcher_pins_the_contiguous_nfa() {
+        // The default auto-selector builds a dense DFA for a pattern set this
+        // small, which is the memory profile the lean build must not carry.
+        let matcher = matcher(&["api", "key"], &[], KeyMode::Segment, "._-");
+        assert_eq!(
+            matcher.automaton.as_ref().expect("automaton").kind(),
+            AhoCorasickKind::ContiguousNFA
+        );
+    }
+
+    // --- Unicode case folding -----------------------------------------------
+
+    fn unicode_options(separators: &str) -> KeyMatcherOptions {
+        KeyMatcherOptions {
+            case_fold: KeyCaseFold::Unicode,
+            ..segment_options(separators)
+        }
+    }
+
+    fn unicode_matcher(
+        keys: &[&str],
+        exact: &[&str],
+        mode: KeyMode,
+        separators: &str,
+    ) -> CompiledKeyMatcher {
+        matcher_with(
+            keys,
+            exact,
+            KeyMatcherOptions {
+                mode,
+                ..unicode_options(separators)
+            },
+        )
+    }
+
+    #[test]
+    fn key_matcher_unicode_folding_matches_case_equivalents_across_modes() {
+        let segment = unicode_matcher(
+            &["passwd", "api_key", "admin"],
+            &[],
+            KeyMode::Segment,
+            "._-",
+        );
+        for (query, expected) in [
+            ("x.paſswd", Some("passwd")),
+            ("PAſSWD", Some("passwd")),
+            ("api_Key", Some("api_key")),
+            ("x.API_KEY", Some("api_key")),
+            ("admİn", Some("admin")),
+            ("admın", Some("admin")),
+            ("ADMİN", Some("admin")),
+            ("x.paſswd.token", Some("passwd")),
+            ("логін.пароль", None),
+        ] {
+            assert_eq!(segment.matching_key(query), expected, "segment {query:?}");
+        }
+
+        let scripts = unicode_matcher(&["пароль", "κωδικος", "café"], &[], KeyMode::Segment, "._-");
+        for (query, expected) in [
+            ("secret.ПАРОЛЬ", Some("пароль")),
+            ("ΚΩΔΙΚΟΣ", Some("κωδικος")),
+            ("x.CAFÉ", Some("café")),
+        ] {
+            assert_eq!(scripts.matching_key(query), expected, "script {query:?}");
+        }
+
+        let exact = unicode_matcher(&["ſecret"], &[], KeyMode::Exact, "");
+        assert_eq!(exact.matching_key("SECRET"), Some("ſecret"));
+        assert_eq!(exact.matching_key("x.SECRET"), None);
+
+        let exact_literals = unicode_matcher(&[], &["ſecret", "admİn"], KeyMode::Exact, "");
+        assert_eq!(exact_literals.matching_key("SECRET"), Some("ſecret"));
+        assert_eq!(exact_literals.matching_key("ADMIN"), Some("admİn"));
+        assert_eq!(exact_literals.matching_key("x.sſecret"), None);
+
+        let substring = unicode_matcher(&["passwd"], &[], KeyMode::Substring, "");
+        assert_eq!(substring.matching_key("xpaſswd.y"), Some("passwd"));
+    }
+
+    #[test]
+    fn key_matcher_unicode_ascii_queries_match_registrations_folded_to_ascii() {
+        // An ASCII query stays on the raw-haystack fast path even though the
+        // registered spellings need Unicode folding to reach the same patterns.
+        let matcher = unicode_matcher(
+            &["paſswd", "apiKey", "admİn", "admın"],
+            &[],
+            KeyMode::Segment,
+            "._-",
+        );
+        for (query, expected) in [
+            ("x.PASSWD", Some("paſswd")),
+            ("APIKEY", Some("apiKey")),
+            ("x.ADMIN", Some("admİn")),
+        ] {
+            assert_eq!(matcher.matching_key(query), expected, "{query:?}");
+        }
+        assert_eq!(matcher.matching_key("x.ADMINS"), None);
+    }
+
+    #[test]
+    fn key_matcher_unicode_folding_rejects_full_folding_expansions() {
+        // The default ASCII fold sees none of these equivalents.
+        let ascii = matcher(&["ss", "fi", "passwd"], &[], KeyMode::Substring, "");
+        assert_eq!(ascii.matching_key("paſswd"), None);
+        assert_eq!(ascii.matching_key("ẞ"), None);
+
+        // Simple folding keeps `ß` and `ﬁ` one scalar wide: no `ss`, no `fi`.
+        let unicode = unicode_matcher(&["ss", "fi", "passwd"], &[], KeyMode::Substring, "");
+        for query in ["ß", "ẞ", "paßwd", "ﬁ"] {
+            assert_eq!(unicode.matching_key(query), None, "{query:?}");
+        }
+
+        // ...but the two sharp-S spellings are their own case pair.
+        let sharp_s = unicode_matcher(&["ß"], &[], KeyMode::Segment, "_-.");
+        assert_eq!(sharp_s.matching_key("ẞ"), Some("ß"));
+        assert_eq!(sharp_s.matching_key("SS"), None);
+    }
+
+    #[test]
+    fn key_matcher_unicode_folding_and_separators_meet_in_one_canonical_space() {
+        // A folded scalar can be a configured separator letter (`ſ` -> `s`),
+        // so registered and queried spellings both canonicalize to it.
+        let s_separator = matcher_with(
+            &["aſb"],
+            &[],
+            KeyMatcherOptions {
+                separators: "s".to_owned(),
+                separator_equivalence: true,
+                case_fold: KeyCaseFold::Unicode,
+                ..KeyMatcherOptions::default()
+            },
+        );
+        for query in ["asb", "aSb", "aſb"] {
+            assert_eq!(s_separator.matching_key(query), Some("aſb"), "{query:?}");
+        }
+
+        let k_separator = matcher_with(
+            &["a_b"],
+            &[],
+            KeyMatcherOptions {
+                separators: "k_".to_owned(),
+                separator_equivalence: true,
+                case_fold: KeyCaseFold::Unicode,
+                ..KeyMatcherOptions::default()
+            },
+        );
+        for query in ["aKb", "akb", "aKb", "a_b"] {
+            assert_eq!(k_separator.matching_key(query), Some("a_b"), "{query:?}");
+        }
+
+        // Without equivalence, a folded separator letter is still a boundary.
+        let boundary = matcher_with(
+            &["b"],
+            &[],
+            KeyMatcherOptions {
+                separators: "k_".to_owned(),
+                separator_equivalence: false,
+                case_fold: KeyCaseFold::Unicode,
+                ..KeyMatcherOptions::default()
+            },
+        );
+        for query in ["aKb", "akb", "aKb"] {
+            assert_eq!(boundary.matching_key(query), Some("b"), "{query:?}");
+        }
+
+        // No non-ASCII scalar folds to ASCII punctuation, so `K` is a `k`, not
+        // a separator, for the default separator alphabet.
+        let punctuation = matcher_with(
+            &["a_b"],
+            &[],
+            KeyMatcherOptions {
+                separator_equivalence: true,
+                ..unicode_options("._-")
+            },
+        );
+        assert_eq!(punctuation.matching_key("aKb"), None);
+        let literal = unicode_matcher(&["akb"], &[], KeyMode::Segment, "._-");
+        assert_eq!(literal.matching_key("aKb"), Some("akb"));
+    }
+
+    #[test]
+    fn key_matcher_unicode_folding_keeps_camel_boundaries_on_raw_ascii_bytes() {
+        let options = || KeyMatcherOptions {
+            split_camel_case: true,
+            separator_equivalence: true,
+            ..unicode_options("_-.")
+        };
+
+        // Pass 1: a raw boundary still segments a folded haystack.
+        let single = matcher_with(&["passwd"], &[], options());
+        assert_eq!(single.matching_key("xPaſswdKey"), Some("passwd"));
+        // Pass 2: the virtual boundaries are materialized around folded bytes.
+        let multi = matcher_with(&["passwd_key"], &[], options());
+        assert_eq!(multi.matching_key("xPaſswdKey"), Some("passwd_key"));
+        let user_api = matcher_with(&["user_api"], &[], options());
+        assert_eq!(user_api.matching_key("userApı"), Some("user_api"));
+        // Byte growth before the raw boundary must not shift the mapped span.
+        let grown_prefix = matcher_with(&["api_key"], &[], options());
+        assert_eq!(grown_prefix.matching_key("ȺxApiKey"), Some("api_key"));
+
+        // A non-ASCII scalar is never a camel boundary, even when it folds to
+        // ASCII: `K` folds to `k`, not to an uppercase `K`.
+        let no_boundary_at_kelvin = matcher_with(&["apikey"], &[], options());
+        assert_eq!(
+            no_boundary_at_kelvin.matching_key("xApiKey"),
+            Some("apikey")
+        );
+        for keys in [["api_key"], ["key"]] {
+            let split = matcher_with(&keys, &[], options());
+            assert_eq!(split.matching_key("xApiKey"), None, "{keys:?}");
+        }
+        // ...nor is `ı` followed by an ASCII uppercase a boundary.
+        let dotless_i = matcher_with(&["apikey"], &[], options());
+        assert_eq!(dotless_i.matching_key("xApıKey"), Some("apikey"));
+        for keys in [["api"], ["api_key"], ["key"]] {
+            let split = matcher_with(&keys, &[], options());
+            assert_eq!(split.matching_key("xApıKey"), None, "{keys:?}");
+        }
+    }
+
+    #[test]
+    fn key_matcher_unicode_folding_maps_folded_spans_back_to_raw_bytes() {
+        // Growing folds (2 -> 3 UTF-8 bytes) before and inside a match.
+        let grown = unicode_matcher(&["aⱥb", "key"], &[], KeyMode::Substring, "");
+        assert_eq!(grown.matching_key("aȺb"), Some("aⱥb"));
+        assert_eq!(grown.matching_key("xȺkey"), Some("key"));
+
+        // Shrinking folds (3 -> 1 and 2 -> 1 bytes) before, inside, and after.
+        let shrunk = unicode_matcher(&["key", "apikey", "passwd"], &[], KeyMode::Substring, "");
+        assert_eq!(shrunk.matching_key("Key"), Some("key"));
+        assert_eq!(shrunk.matching_key("apiKey"), Some("apikey"));
+        assert_eq!(shrunk.matching_key("paſswd!"), Some("passwd"));
+
+        // The longest cover ranks first across a grow, and the earliest raw
+        // start across a shrink.
+        let covers = unicode_matcher(&["Ⱥb", "Ⱥbcd"], &[], KeyMode::Substring, "");
+        assert_eq!(covers.matching_key("Ⱥbcd"), Some("Ⱥbcd"));
+        let starts = unicode_matcher(&["key", "aKey"], &[], KeyMode::Substring, "");
+        assert_eq!(starts.matching_key("aKey"), Some("aKey"));
+
+        // Literal-spelling resolution also uses the mapped raw cover: the
+        // registered spelling present in the input outranks its canonical peer.
+        let literal = matcher_with(
+            &["passwd_key", "paſswd-key"],
+            &[],
+            KeyMatcherOptions {
+                separator_equivalence: true,
+                ..unicode_options("._-")
+            },
+        );
+        assert_eq!(literal.matching_key("x.PAſSWD-KEY"), Some("paſswd-key"));
+
+        // A growing scalar before the match pushes the folded buffer across
+        // the 256-byte stack window; the answer is the same on either side.
+        // (Each `Ⱥ` is 2 raw bytes and 3 folded ones, so the boundary sits at
+        // 83 of them plus the seven folded bytes of the registered key.)
+        let long = unicode_matcher(&["api_key"], &[], KeyMode::Substring, "_-.");
+        for scalars in [82, 83, 84, 512] {
+            let key = format!("{}api_Key", "Ⱥ".repeat(scalars));
+            assert_eq!(long.matching_key(&key), Some("api_key"), "{scalars}");
+        }
+    }
+
+    #[test]
+    fn key_matcher_refuses_unicode_folding_for_sensitive_matching() {
+        let refused = CompiledKeyMatcher::compile_with_options(
+            vec!["a".to_owned()],
+            vec![],
+            KeyMatcherOptions {
+                case_insensitive: false,
+                ..unicode_options("._-")
+            },
+        )
+        .err()
+        .expect("unicode folding without case insensitivity must be refused");
+        assert_eq!(refused.kind(), RedactorErrorKind::Refused);
+        assert!(refused.message().contains("case_insensitive=true"));
+
+        // Naming the default explicitly is a legal, sensitive matcher.
+        let sensitive = matcher_with(
+            &["Token"],
+            &[],
+            KeyMatcherOptions {
+                case_insensitive: false,
+                case_fold: KeyCaseFold::Ascii,
+                ..segment_options("._-")
+            },
+        );
+        assert_eq!(sensitive.matching_key("Token"), Some("Token"));
+        assert_eq!(sensitive.matching_key("token"), None);
+        assert_eq!(
+            KeyCaseFold::from_name("unicode"),
+            Some(KeyCaseFold::Unicode)
+        );
+        assert_eq!(KeyCaseFold::from_name("ascii"), Some(KeyCaseFold::Ascii));
+        assert_eq!(KeyCaseFold::from_name("full"), None);
+        assert_eq!(KeyCaseFold::NAMES, ["ascii", "unicode"]);
+    }
+
+    #[test]
+    fn key_scratch_spills_from_stack_to_heap_and_reuses_the_heap() {
+        let mut scratch = KeyScratch::new();
+        for byte in 0..=255u8 {
+            scratch.push(byte);
+        }
+        assert!(
+            scratch.heap.is_none(),
+            "the window itself stays on the stack"
+        );
+        assert_eq!(scratch.len(), 2 * KEY_MATCHER_STACK_BYTES);
+        assert_eq!(scratch.as_slice(), (0..=255u8).collect::<Vec<u8>>());
+
+        scratch.push(0xAA);
+        assert_eq!(scratch.len(), 257);
+        assert!(scratch.heap.is_some(), "the 257th byte spills to the heap");
+        assert_eq!(&scratch.as_slice()[..256], (0..=255u8).collect::<Vec<u8>>());
+        assert_eq!(scratch.as_slice()[256], 0xAA);
+
+        // `clear` reuses the spilled buffer rather than dropping back to it.
+        scratch.clear();
+        assert_eq!(scratch.len(), 0);
+        scratch.push_slice(b"after spill");
+        assert_eq!(scratch.as_slice(), b"after spill");
+    }
+
+    #[test]
+    fn key_scratch_push_slice_spills_in_one_step_and_stays_linear() {
+        let mut scratch = KeyScratch::new();
+        scratch.push_slice(&[0x01; 200]);
+        assert!(scratch.heap.is_none(), "200 bytes fit the 256-byte window");
+        scratch.push_slice(&[0x02; 56]);
+        assert_eq!(scratch.len(), 256);
+        assert!(scratch.heap.is_none(), "256 bytes exactly fill the window");
+        scratch.push_slice(&[0x02; 1]);
+        assert_eq!(scratch.len(), 257);
+        assert!(scratch.heap.is_some(), "257 bytes spill in one step");
+        assert!(scratch.as_slice()[..200].iter().all(|&byte| byte == 0x01));
+        assert!(scratch.as_slice()[200..].iter().all(|&byte| byte == 0x02));
+
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let mut big = KeyScratch::new();
+        big.push_slice(&payload);
+        assert_eq!(big.as_slice(), payload.as_slice());
+        assert!(
+            big.heap
+                .as_ref()
+                .is_some_and(|heap| heap.capacity() >= payload.len())
+        );
+    }
+
+    // --- cross-surface parity -----------------------------------------------
+    //
+    // The shared matrix at tests/key_matcher_parity.json is the one document
+    // every surface's hermetic suite consumes: this adapter maps a portable
+    // spec document onto `compile_with_options` (the same defaults the WASM
+    // binding layer applies, mirrored here rather than imported — the core
+    // has no production JSON API), and the assertions pin identical
+    // `is_sensitive` / `matching_key` / refusal outcomes. serde_json is a
+    // `full` dependency, so the lean redaction lane (which shares the file
+    // but not the JSON edge) leaves this cell out.
+    #[cfg(feature = "full")]
+    fn parity_strings(spec: &serde_json::Value, field: &str) -> Vec<String> {
+        match spec.get(field) {
+            Some(value) => value
+                .as_array()
+                .expect("key list must be an array")
+                .iter()
+                .map(|entry| entry.as_str().expect("a string key entry").to_owned())
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    #[cfg(feature = "full")]
+    fn parity_options(spec: &serde_json::Value) -> KeyMatcherOptions {
+        let mut options = KeyMatcherOptions::default();
+        if let Some(value) = spec.get("match_mode") {
+            let name = value.as_str().expect("match_mode must be a string");
+            options.mode = KeyMode::from_name(name).expect("a portable match mode");
+        }
+        if let Some(value) = spec.get("separators") {
+            options.separators = value
+                .as_str()
+                .expect("separators must be a string")
+                .to_owned();
+        }
+        if let Some(value) = spec.get("case_insensitive") {
+            options.case_insensitive = value.as_bool().expect("case_insensitive must be a bool");
+        }
+        if let Some(value) = spec.get("case_fold") {
+            let name = value.as_str().expect("case_fold must be a string");
+            options.case_fold = KeyCaseFold::from_name(name).expect("a portable case fold");
+        }
+        if let Some(value) = spec.get("split_camel_case") {
+            options.split_camel_case = value.as_bool().expect("split_camel_case must be a bool");
+        }
+        if let Some(value) = spec.get("separator_equivalence") {
+            options.separator_equivalence = value
+                .as_bool()
+                .expect("separator_equivalence must be a bool");
+        }
+        options
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn key_matcher_matches_the_cross_surface_parity_matrix() {
+        let matrix: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/key_matcher_parity.json"))
+                .expect("the matrix parses");
+        for case in matrix["matches"].as_array().expect("match cases") {
+            let spec = &case["spec"];
+            let name = case["name"].as_str().expect("a case name");
+            let matcher = CompiledKeyMatcher::compile_with_options(
+                parity_strings(spec, "keys"),
+                parity_strings(spec, "exact_keys"),
+                parity_options(spec),
+            )
+            .unwrap_or_else(|err| panic!("parity case {name} refused: {}", err.message()));
+            for query in case["queries"].as_array().expect("queries") {
+                let key = query["key"].as_str().expect("a query key");
+                // `null` is the fixture's spelling of "no match", so a query
+                // that omits `match` — or carries a non-string one — would
+                // otherwise pass silently as an expectation of no match.
+                let expected = query
+                    .get("match")
+                    .filter(|value| value.is_null() || value.is_string())
+                    .unwrap_or_else(|| {
+                        panic!("parity case {name}: query {key:?} needs a string or null \"match\"")
+                    })
+                    .as_str();
+                assert_eq!(
+                    matcher.matching_key(key),
+                    expected,
+                    "parity case {name}: matching_key({key:?})"
+                );
+                assert_eq!(
+                    matcher.is_sensitive(key),
+                    expected.is_some(),
+                    "parity case {name}: is_sensitive({key:?})"
+                );
+            }
+        }
+        for case in matrix["refusals"].as_array().expect("refusal cases") {
+            let spec = &case["spec"];
+            let err = CompiledKeyMatcher::compile_with_options(
+                parity_strings(spec, "keys"),
+                parity_strings(spec, "exact_keys"),
+                parity_options(spec),
+            )
+            .err()
+            .unwrap_or_else(|| {
+                panic!(
+                    "parity refusal {} was accepted",
+                    case["name"].as_str().expect("a case name")
+                )
+            });
+            assert!(!err.message().is_empty(), "a refusal carried no message");
+        }
+    }
+}
