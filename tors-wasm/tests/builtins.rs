@@ -234,6 +234,49 @@ fn pii_domestic_phone_preserves_canonical_uuids_and_redacts_adjacent_phones() {
 }
 
 #[test]
+fn pii_domestic_phone_needs_a_separator_between_digits() {
+    // A leading structural separator is absorbed into a real match's
+    // span, but it is not a separator BETWEEN digits: the same bare
+    // ten- or eleven-digit run behind `-`, `.`, `(`, or `)` is an id,
+    // and the report is empty.
+    for text in [
+        "order-1234567890",
+        "(1234567890)",
+        "v.1234567890",
+        "order-11234567890",
+    ] {
+        assert_eq!(
+            core::scrub_pii(text, Some(r#"["contact_phone"]"#), Some(""), None)
+                .expect("a valid rule selection"),
+            text,
+            "{text}"
+        );
+        let report = json(
+            &core::scrub_pii_report_json(text, Some(r#"["contact_phone"]"#), Some(""), None)
+                .expect("a valid rule selection"),
+        );
+        assert_eq!(
+            report["spans"].as_array().expect("a span list").len(),
+            0,
+            "{text}"
+        );
+    }
+
+    // A leading-separator spelling with separators between digits still
+    // matches, and the reported UTF-16 span slices the input back to the
+    // match (the non-BMP prefix makes UTF-8 bytes and UTF-16 units differ).
+    let text = "\u{1f510} (415)5551234";
+    let report = json(
+        &core::scrub_pii_report_json(text, Some(r#"["contact_phone"]"#), Some(""), None)
+            .expect("a valid rule selection"),
+    );
+    let (start, end) = span(&report, 0);
+    assert_eq!(report["spans"].as_array().expect("a span list").len(), 1);
+    assert_eq!(report["spans"][0]["type"], "contact_phone");
+    assert_eq!(js_slice(text, start, end), "(415)5551234");
+}
+
+#[test]
 fn pii_credit_card_preserves_commit_shas_and_redacts_clean_boundaries() {
     let commit = "commit 0f9a4111111111111111b2 merged";
     assert_eq!(

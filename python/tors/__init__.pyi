@@ -180,9 +180,11 @@ PII_RULES_ALL: tuple[PiiRuleName, ...]
 # decimal digit script). Two grammars feed it: the `+`-led
 # international one and the domestic NANP shapes (an un-plussed run of
 # exactly ten digits, or eleven with an ASCII leading `1`, carrying a
-# separator): the domestic match's token keeps no digits, the digest
-# alone. Bare digit runs never match (the `+` anchoring is deliberate:
-# order numbers and byte counts must survive). A bounded canonical UUID
+# separator strictly between its first and last digit): the domestic
+# match's token keeps no digits, the digest alone. Bare digit runs never
+# match (the `+` anchoring is deliberate: order numbers and byte counts
+# must survive), including a bare run behind a leading `-`, `.`, `(`, or
+# `)` that the match span absorbs. A bounded canonical UUID
 # (8-4-4-4-12 ASCII hex, either case) is opaque to the domestic grammar:
 # its head digits never scrub and its tail never swallows the phone after
 # it, while a number chained to one by `-`, `.`, `(`, or `)` stays unredacted
@@ -822,7 +824,12 @@ class CompiledRedactor:
     character indices and the folded scans fold it as non-printable).
     Scans run in a single pass without re-scanning replacements; when
     composing built-in ``log:*`` rules and fixed-point convergence is needed,
-    use ``scrub_log_text`` directly.
+    use ``scrub_log_text`` directly. When staging rules across passes, place
+    credential rules (``log:bare_bearer``, ``log:auth_headers``, and
+    ``secret:*`` rules) in the same stage as, or an earlier stage than,
+    ``pii:contact_phone``: ``pii:contact_phone`` includes the ``+``-anchored
+    international matcher, so running it in an earlier stage can split a
+    credential value and leave a trailing suffix unredacted.
 
     ``max_input_chars`` caps the Unicode scalar values one scan accepts
     (lone surrogates and astral scalars each count one), checked before the

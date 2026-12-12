@@ -437,6 +437,14 @@ immediately before or after a match widens the reported span through that gap
 so deleted bytes cannot survive redaction. The compiled `onLimitExceeded`
 policy does not apply: every limit overflow throws.
 
+When staging rules across passes, place credential rules (`log:bare_bearer`,
+`log:auth_headers`, and `secret:*` rules) in the same stage as, or an earlier
+stage than, `pii:contact_phone`. Because `pii:contact_phone` also includes the
+`+`-anchored international matcher (and `+` is a valid `b64token` character),
+running it in an earlier stage can split a credential value and leave a
+trailing suffix unredacted, whereas same-stage overlapping matches merge into
+a fail-closed union covering the whole credential value.
+
 ```ts
 import { CompiledRedactor } from "@azx-pbc/tors";
 import { Rule } from "@azx-pbc/tors/builders";

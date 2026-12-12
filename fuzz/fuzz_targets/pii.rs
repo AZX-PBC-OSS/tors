@@ -1070,11 +1070,12 @@ fn is_non_phone_domestic_shape_chars(candidate: &[char]) -> bool {
 /// following separator run — up to the NEXT digit, or the run's end —
 /// carries a SPACE, or reaches the run's end (the idempotence
 /// contract, the transform's own cut rule — see its doc). The group
-/// carries an internal separator (the bare cut, re-checked on the
-/// space-trimmed span), and the group starts clean (the single-run
-/// clean-boundary rule, digest composition impossible). A cut never
-/// fires mid-spelling: a 4-digit credit-card group's count passes
-/// through 10 only inside a digit run, and a dash-chained id has
+/// carries a separator STRICTLY BETWEEN its first and last digit (the
+/// bare cut, re-checked on the space-trimmed span), and the group
+/// starts clean (the single-run clean-boundary rule, digest
+/// composition impossible). A cut never fires mid-spelling: a 4-digit
+/// credit-card group's count passes through 10 only inside a digit run,
+/// and a dash-chained id has
 /// digits after every completing digit whose separator run holds no
 /// space. Overshoot re-anchors at the first space after a digit since
 /// the group start (discarding only the leading residue token without
@@ -1100,6 +1101,7 @@ fn domestic_group_spans_at(
     }
     let mut count = 0usize;
     let mut first: Option<char> = None;
+    let mut first_digit_end = gs;
     let mut first_space: Option<usize> = None;
     let mut i = gs;
     while i < run_end {
@@ -1109,6 +1111,7 @@ fn domestic_group_spans_at(
             count += 1;
             if first.is_none() {
                 first = Some(c);
+                first_digit_end = i;
             }
             let complete = count == 10 || (count == 11 && first == Some('1'));
             if complete {
@@ -1131,7 +1134,9 @@ fn domestic_group_spans_at(
                     let clean_start = s == 0
                         || !matches!(chars[s - 1], '~' | 'a'..='f')
                         || token_ends_at_chars(chars, s);
-                    if chars[s..i].iter().any(|&c| is_phone_sep_char(c))
+                    if chars[first_digit_end..i]
+                        .iter()
+                        .any(|&c| is_phone_sep_char(c))
                         && clean_start
                         && !is_non_phone_domestic_shape_chars(&chars[s..i])
                     {
@@ -1146,6 +1151,7 @@ fn domestic_group_spans_at(
                     i = j;
                     count = 0;
                     first = None;
+                    first_digit_end = j;
                     first_space = None;
                     continue;
                 }
@@ -1168,6 +1174,7 @@ fn domestic_group_spans_at(
                 i = anchor;
                 count = 0;
                 first = None;
+                first_digit_end = anchor;
                 first_space = None;
             }
         } else if is_phone_sep_char(c) {
@@ -1185,12 +1192,13 @@ fn domestic_group_spans_at(
 /// The full phone match set: the international grammar at every `+`,
 /// and the domestic extension over un-plussed runs — a FULL class run
 /// of exactly ten Nd digits, or eleven with an ASCII leading `1`,
-/// carrying at least one separator inside the match span (the bare-run
-/// cut), never behind a `+` (international territory), leading spaces
-/// skipped — with the transform's token-span semantics transcribed
-/// exactly: the scan steps over `~` + 12-hex token spans (a run never
-/// forms from digest material, so a number following a token keeps its
-/// own clean run and matches), and a match starting exactly at a
+/// carrying at least one separator strictly between its first and last
+/// digit (the bare-run cut), never behind a `+` (international
+/// territory), leading spaces skipped — with the transform's token-span
+/// semantics transcribed exactly: the scan steps over `~` + 12-hex
+/// token spans (a run never forms from digest material, so a number
+/// following a token keeps its own clean run and matches), and a match
+/// starting exactly at a
 /// token's end is clean (the finished token is a word boundary).
 /// Canonical UUIDs are domestic breakers on the same terms as the
 /// transform's: a run opening inside one is UUID material and the scan
@@ -1249,6 +1257,7 @@ fn phone_matches_of(s: &str) -> Vec<(usize, usize)> {
         let mut j = i;
         let mut digits = 0;
         let mut first_digit: Option<char> = None;
+        let mut first_digit_end = run_start;
         let mut last_digit_idx = None;
         let mut seen_non_space = false;
         let mut leading_spaces = 0;
@@ -1263,6 +1272,7 @@ fn phone_matches_of(s: &str) -> Vec<(usize, usize)> {
                 digits += 1;
                 if first_digit.is_none() {
                     first_digit = Some(chars[j]);
+                    first_digit_end = j + 1;
                 }
                 last_digit_idx = Some(j);
             }
@@ -1304,7 +1314,9 @@ fn phone_matches_of(s: &str) -> Vec<(usize, usize)> {
                 || !matches!(chars[start - 1], '~' | 'a'..='f')
                 || token_ends_at_chars(&chars, start);
             if clean
-                && chars[start..end].iter().any(|&c| is_phone_sep_char(c))
+                && chars[first_digit_end..end]
+                    .iter()
+                    .any(|&c| is_phone_sep_char(c))
                 && !is_non_phone_domestic_shape_chars(&chars[start..end])
             {
                 found.push((start, end));

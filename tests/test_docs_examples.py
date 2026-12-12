@@ -752,6 +752,16 @@ class TestCompiledRedactorExamples:
             "https://user:***@host/v1/file.py"
         )
 
+    def test_phone_stage_beside_bare_bearer_example(self) -> None:
+        worker = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin("bearer", "log:bare_bearer", stage=0),
+                tors.Rule.builtin("phone", "pii:contact_phone", stage=0),
+            ]
+        )
+        assert worker.scrub("Bearer opaque-token-1234567890abcdef") == "Bearer ***"
+        assert worker.scrub("Bearer abc+4155552671xyz") == "Bearer ***"
+
     def test_optin_log_builtin_examples(self) -> None:
         # docs/api.md's `log:` builtin examples for the two opt-in lanes.
         worker = tors.CompiledRedactor(

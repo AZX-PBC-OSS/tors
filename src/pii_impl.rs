@@ -55,10 +55,12 @@
 //!     `XXX-XXX-XXXX`, `XXX.XXX.XXXX`, `XXX XXX XXXX`, the 1-prefixed
 //!     variants — with three discipline rules the international
 //!     anchor's rationale demands. First, the match must carry at least
-//!     one separator: a BARE unseparated digit run is an order number
-//!     or id even at exactly ten digits, the same reasoning that
-//!     anchors the international matcher on `+`, and (the structural
-//!     consequence) it is what keeps a token's own digest hex
+//!     one separator STRICTLY BETWEEN its first and last digit: a BARE
+//!     unseparated digit run is an order number or id even at exactly
+//!     ten digits, and a leading structural separator absorbed into the
+//!     span is part of the spelling, not one between digits — the same
+//!     reasoning that anchors the international matcher on `+`, and (the
+//!     structural consequence) it is what keeps a token's own digest hex
 //!     unmatchable from inside, so phone-only stays strictly idempotent
 //!     and scrub-twice convergence cannot be chained adversarially
 //!     through chosen digests. Second, the match must start at a CLEAN
@@ -763,8 +765,11 @@ fn email_pass_impl<'a>(text: &'a str, salt: &str, rec: Option<&mut PassRec>) -> 
 /// `\+\d[\d\-. ()]{6,}\d` needs a digit at the eighth class character
 /// or beyond — the middle `{6,}` counts separators too, so a long
 /// spelling matches on seven digits); `first_digit` is the run's first
-/// digit; `starts_with_digit` whether the run's first char is one (a
-/// digit directly after the `+`); `leading_spaces` the space chars at
+/// digit and `first_digit_end` one past it (the domestic separator
+/// probe's lower bound: only a separator BETWEEN digits counts, never
+/// an absorbed leading one); `starts_with_digit` whether the run's
+/// first char is one (a digit directly after the `+`); `leading_spaces`
+/// the space chars at
 /// the head of the run, before the first non-space class char (a
 /// domestic match skips them: word separation, not spelling);
 /// `stopped_at_uuid` whether the domestic scan CUT the run at a
@@ -775,6 +780,7 @@ struct PhoneRun {
     last_digit_end: usize,
     last_digit_char_idx: usize,
     first_digit: Option<char>,
+    first_digit_end: usize,
     starts_with_digit: bool,
     leading_spaces: usize,
     stopped_at_uuid: bool,
@@ -848,6 +854,7 @@ fn scan_phone_run(text: &str, run_start: usize, plussed: bool, may_hold_uuid: bo
         last_digit_end: run_start,
         last_digit_char_idx: 0,
         first_digit: None,
+        first_digit_end: run_start,
         starts_with_digit: false,
         leading_spaces: 0,
         stopped_at_uuid: false,
@@ -880,6 +887,7 @@ fn scan_phone_run(text: &str, run_start: usize, plussed: bool, may_hold_uuid: bo
             run.digits += 1;
             if run.first_digit.is_none() {
                 run.first_digit = Some(c);
+                run.first_digit_end = i;
             }
             run.last_digit_end = i;
             run.last_digit_char_idx = char_idx;
@@ -904,10 +912,14 @@ fn chained_to_canonical_uuid(text: &str, run: &PhoneRun) -> bool {
         && !text.as_bytes()[run.last_digit_end..run.run_end].contains(&b' ')
 }
 
-/// Whether the match span `[start, end)` carries a phone separator: the
-/// domestic grammar's bare-run cut. Walked only for runs whose digit
-/// count already qualifies, so the amortized cost stays one pass.
-fn has_separator_in(text: &str, start: usize, end: usize) -> bool {
+/// Whether a phone span carries a separator STRICTLY BETWEEN its first
+/// and last digit — the domestic grammar's bare-run cut. `start` is one
+/// past the first Nd digit and `end` one past the last, so an absorbed
+/// leading structural separator (`-`, `.`, `(`, `)`) is outside the
+/// probe: a bare ten- or eleven-digit id behind one stays an id.
+/// Walked only for runs whose digit count already qualifies, so the
+/// amortized cost stays one pass.
+fn has_separator_between_digits(text: &str, start: usize, end: usize) -> bool {
     text[start..end].chars().any(is_phone_separator)
 }
 
@@ -1019,11 +1031,12 @@ fn is_non_phone_domestic_shape(candidate: &str) -> bool {
 /// whose completing digit is followed by `- ` then more digits must
 /// cut in pass 1 because pass 2, seeing the LATER group's token break
 /// the run there, re-anchors the prefix and finds the same
-/// exactly-width suffix (the space arm). A group carries an internal
-/// separator (the bare cut, re-checked on the trimmed span), and the
-/// group starts clean (the same clean-boundary rule as the single-run
-/// match, so digest composition stays impossible; a run's head is
-/// already token-vetted and no `~` can occur inside a run).
+/// exactly-width suffix (the space arm). A group carries a separator
+/// STRICTLY BETWEEN its first and last digit (the bare cut, re-checked
+/// on the trimmed span), and the group starts clean (the same
+/// clean-boundary rule as the single-run match, so digest composition
+/// stays impossible; a run's head is already token-vetted and no `~`
+/// can occur inside a run).
 ///
 /// The completing-digit rule is what keeps the near-miss neighbors
 /// out: a 4-digit credit-card group's count passes through 10 only
@@ -1057,6 +1070,7 @@ fn domestic_group_spans(text: &str, run_start: usize, run: &PhoneRun) -> Vec<(us
     let mut gs = run_start + run.leading_spaces;
     let mut count = 0usize;
     let mut first: Option<char> = None;
+    let mut first_digit_end = gs;
     let mut first_space: Option<usize> = None;
     let mut i = gs;
     while i < run.run_end {
@@ -1068,6 +1082,7 @@ fn domestic_group_spans(text: &str, run_start: usize, run: &PhoneRun) -> Vec<(us
             count += 1;
             if first.is_none() {
                 first = Some(c);
+                first_digit_end = i;
             }
             let complete = count == 10 || (count == 11 && first == Some('1'));
             if complete {
@@ -1092,7 +1107,7 @@ fn domestic_group_spans(text: &str, run_start: usize, run: &PhoneRun) -> Vec<(us
                     let clean_start = s == 0
                         || !matches!(bytes[s - 1], b'~' | b'a'..=b'f')
                         || token_ends_at(text, s);
-                    if has_separator_in(text, s, i)
+                    if has_separator_between_digits(text, first_digit_end, i)
                         && clean_start
                         && !is_non_phone_domestic_shape(&text[s..i])
                     {
@@ -1107,6 +1122,7 @@ fn domestic_group_spans(text: &str, run_start: usize, run: &PhoneRun) -> Vec<(us
                     i = j;
                     count = 0;
                     first = None;
+                    first_digit_end = j;
                     first_space = None;
                     continue;
                 }
@@ -1133,6 +1149,7 @@ fn domestic_group_spans(text: &str, run_start: usize, run: &PhoneRun) -> Vec<(us
                 i = anchor;
                 count = 0;
                 first = None;
+                first_digit_end = anchor;
                 first_space = None;
             }
         } else if is_phone_separator(c) {
@@ -1337,8 +1354,9 @@ fn canonical_uuid_containing(text: &str, off: usize, min_start: usize) -> Option
 /// separators, so a long spelling matches on seven digits; anything
 /// else is a documented non-match, and the domestic grammar never
 /// fires behind a `+`); an un-plussed run of exactly ten digits, or
-/// eleven with an ASCII leading `1`, carrying a separator, is a
-/// domestic match — with token spans (`~` + 12 digest hex, either
+/// eleven with an ASCII leading `1`, carrying a separator strictly
+/// between its first and last digit, is a domestic match — with token
+/// spans (`~` + 12 digest hex, either
 /// rule's token) acting as breakers: a run starting inside a digest
 /// resumes after the token (never a composed digest-plus-number run),
 /// and the byte after a token is a clean boundary. A run the width cut
@@ -1407,8 +1425,10 @@ fn phone_pass_impl<'a>(text: &'a str, salt: &str, rec: Option<&mut PassRec>) -> 
             }
         } else {
             // Domestic: a full un-plussed run of exactly ten digits, or
-            // eleven with an ASCII leading `1`, carrying a separator (a
-            // bare digit run is an id, not a phone), and starting at a
+            // eleven with an ASCII leading `1`, carrying a separator
+            // strictly between its first and last digit (a bare digit
+            // run is an id, not a phone — an absorbed leading separator
+            // does not count), and starting at a
             // CLEAN boundary: the match's first char glued to neither `~`
             // or a lowercase `a`-`f` (hex `a`-`f` + `~`, exactly) — so
             // no run starting inside a token's digest can flow out
@@ -1427,7 +1447,7 @@ fn phone_pass_impl<'a>(text: &'a str, salt: &str, rec: Option<&mut PassRec>) -> 
             if nanp_shape
                 && clean_start
                 && !chained_to_canonical_uuid(text, &run)
-                && has_separator_in(text, match_start, run.last_digit_end)
+                && has_separator_between_digits(text, run.first_digit_end, run.last_digit_end)
                 && !is_non_phone_domestic_shape(&text[match_start..run.last_digit_end])
             {
                 Some((match_start, run.last_digit_end))
@@ -4998,6 +5018,73 @@ mod tests {
             "order 1234567890 closed",
         ] {
             assert_eq!(scrub(text, phone_only(), ""), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn bare_leading_separator_ids_stay_untouched() {
+        // A leading structural separator is absorbed into a real match's
+        // span, but it is not a separator BETWEEN digits: the same bare
+        // ten- or eleven-digit run behind `-`, `.`, `(`, or `)` is still
+        // an id, and the pass returns borrowed identity.
+        for text in [
+            "order-1234567890",
+            "backup-1700000000.tar.gz",
+            "v.1234567890",
+            "(1234567890)",
+            "order-11234567890",
+            "order-1234567890 -9876543210",
+        ] {
+            assert_eq!(scrub(text, phone_only(), ""), text, "{text}");
+            assert!(
+                matches!(scrub_pii(text, phone_only(), ""), Cow::Borrowed(_)),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bare_id_bridged_to_a_real_number_lets_only_the_number_scrub() {
+        // The group re-cut probes each group between its own first and
+        // last digit: the separator-free leading group stays out while
+        // the real number beside it still scrubs, and the output is a
+        // fixed point.
+        let once = scrub("order-1234567890 555-123-4567", phone_only(), "");
+        assert_eq!(
+            once,
+            format!("order-1234567890 ~{}", digest("", "555-123-4567"))
+        );
+        assert!(matches!(
+            scrub_pii(&once, phone_only(), ""),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn absorbed_leading_separators_still_match_around_internal_separators() {
+        // The controls the narrower probe must not disturb: an absorbed
+        // leading separator plus a separator between digits is a phone,
+        // and an unspaced extension still survives past the last digit.
+        for (text, matched) in [
+            ("(415)5551234", "(415)5551234"),
+            ("x -415-555-2671", "-415-555-2671"),
+            ("call 415-555-2671 ok", "415-555-2671"),
+        ] {
+            assert_eq!(
+                scrub(text, phone_only(), ""),
+                text.replace(matched, &format!("~{}", digest("", matched))),
+                "{text}"
+            );
+        }
+        for (text, suffix) in [
+            ("555-123-4567x100", "x100"),
+            ("555-123-4567ext100", "ext100"),
+        ] {
+            assert_eq!(
+                scrub(text, phone_only(), ""),
+                format!("~{}{suffix}", digest("", "555-123-4567")),
+                "{text}"
+            );
         }
     }
 
