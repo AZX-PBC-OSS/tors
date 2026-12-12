@@ -50,7 +50,7 @@ extension is pinned against them exactly (
     )
     _PRESIGNED_SIG_RE = re.compile(
         r"((?a:(?<![A-Za-z0-9_]))(?:x-amz-security-token|x-goog-signature|x-amz-signature"
-        r"|signature|sig)=)([0-9A-Za-z_%\\-]+)",
+        r"|signature|sig)=)(?a:([0-9A-Za-z_%\\-]+))",
         re.IGNORECASE,
     )
 
@@ -224,7 +224,7 @@ QUOTED_PATTERNS: dict[str, str] = {
     "_JWT_RE": r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
     "_PRESIGNED_SIG_RE": (
         r"((?a:(?<![A-Za-z0-9_]))(?:x-amz-security-token|x-goog-signature|x-amz-signature"
-        r"|signature|sig)=)([0-9A-Za-z_%\-]+)"
+        r"|signature|sig)=)(?a:([0-9A-Za-z_%\-]+))"
     ),
 }
 QUOTED_CRED_PARAM_NAMES: tuple[str, ...] = (
@@ -310,19 +310,31 @@ RULE_LANES: list[tuple[str, list[str] | None]] = [
         "uri_query_creds_extended",
         "libpq_conninfo_creds",
     ]),
+    ("conninfo-bare+lookbehind", ["uri_query_creds_bare", "libpq_conninfo_creds"]),
     ("pg+userinfo", ["pg_detail_lines", "uri_userinfo"]),
     ("auth+jwt", ["auth_headers", "jwt_tokens"]),
     ("auth+cookie", ["auth_headers", "cookie_headers"]),
     # Combined auth-header + bare-Bearer pass: independent scans with overlap union.
     ("auth+bare_bearer", ["auth_headers", "bare_bearer"]),
+    (
+        "auth-all-lanes",
+        ["auth_headers", "bare_bearer", "auth_headers_extended"],
+    ),
     ("secret_tokens", ["secret_tokens"]),
     ("pem_key_truncated", ["pem_key_truncated"]),
     ("secret+truncated", ["secret_tokens", "pem_key_truncated"]),
     ("uri_userinfo_full", ["uri_userinfo_full"]),
     ("userinfo+userinfo_full", ["uri_userinfo", "uri_userinfo_full"]),
     ("pg+userinfo_full", ["pg_detail_lines", "uri_userinfo_full"]),
+    (
+        "userinfo+passwordless",
+        ["uri_userinfo", "uri_userinfo_passwordless"],
+    ),
     ("bare_bearer", ["bare_bearer"]),
-    # The published `tors.LOG_RULES_ALL` preset (every name, the three opt-in
+    ("uri_query_creds_bare", ["uri_query_creds_bare"]),
+    ("auth_headers_extended", ["auth_headers_extended"]),
+    ("uri_userinfo_passwordless", ["uri_userinfo_passwordless"]),
+    # The published `tors.LOG_RULES_ALL` preset (every name, the six opt-in
     # lanes included): the selection that ships as `"all"` in both bindings.
     ("all-preset", list(tors.LOG_RULES_ALL)),
 ]
@@ -419,6 +431,9 @@ class TestQuotedPin:
             "pem_key_truncated",
             "uri_userinfo_full",
             "bare_bearer",
+            "uri_query_creds_bare",
+            "auth_headers_extended",
+            "uri_userinfo_passwordless",
         )
 
     def test_the_published_preset_is_the_reference_tuple(self) -> None:
@@ -894,6 +909,21 @@ _CORPUS: list[str] = [
     "Authorization: Token abc",
     "Authorization: Basic dXNlcjpwYXNz",
     "aUTHORIZATION: bEaReR abc",
+    # The extended lane's structural value grammar: parameter lists with
+    # literal and escaped quotes (the flattened-log spelling), an escaped
+    # quote inside a value, an unclosed value (fail closed), a later
+    # escaped parameter after an unquoted one, and a scheme-less opaque run.
+    r'Authorization: Digest username="Mufasa", realm="x"',
+    r'Authorization: Digest username=\"Mufasa\", realm=\"x\"',
+    r'Authorization: Digest algo=MD5, username=\"bob\"',
+    r'Authorization: Digest username=\"a\\\"b\", realm=\"x\"',
+    r'Authorization: Digest username=\"bob',
+    r'Authorization: Digest username=\"abcdef", realm=\"x\"',
+    "Authorization: AWS4-HMAC-SHA256 "
+    "Credential=AKIA/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range",
+    "Proxy-Authorization: Basic dXNlcjpwYXNz",
+    "Authorization: abcdefghijklmnop1234",
+    "Authorization: InvalidSignature",
     '\"Authorization\": \"Bearer abc\"',
     "'Authorization': 'Bearer abc'",
     '\\\"Authorization\\\": \\\"Bearer abc\\\"',
@@ -1499,8 +1529,8 @@ _CORPUS_CASES: list[str] = (
 #: pytest's collected-item count no longer proves that no case was dropped, so
 #: each loop asserts its executed total against the count this file had when
 #: every vector was its own item.
-_CORPUS_CASE_COUNT = 15_128
-_RULE_LANE_COUNT = 26  # 15,128 x 26 = 393,328 (lane, text) pairs
+_CORPUS_CASE_COUNT = 15_138
+_RULE_LANE_COUNT = 32  # 15,138 x 32 = 484,416 (lane, text) pairs
 _SWEEP_TEXT_COUNT = 67_200
 _QUOTE_SWEEP_TEXT_COUNT = 635
 _OAUTH_ESCAPE_SWEEP_TEXT_COUNT = 29_524
@@ -1709,6 +1739,67 @@ _FULL_UNICODE = st.text(
     alphabet=st.characters(max_codepoint=0x10FFFF, exclude_categories=("Cs",)),
     max_size=48,
 )
+_AUTH_EXTENDED_PIECES = st.lists(
+    st.sampled_from(
+        [
+            "Authorization",
+            "Proxy-Authorization",
+            "authorization",
+            "X-Authorization",
+            "WWW-Authenticate",
+            "Proxy-Authenticate",
+            "Authentication-Info",
+            ": ",
+            "=",
+            ' : "',
+            '"',
+            "'",
+            '\\"',
+            " ",
+            "\t",
+            "\n",
+            "Bearer ",
+            "Basic ",
+            "Digest ",
+            "SCRAM-SHA-256 ",
+            "AWS4-HMAC-SHA256 ",
+            "vapid ",
+            "ApiKey ",
+            "Token ",
+            "NTLM ",
+            "Mutual ",
+            "MUTUAL ",
+            "dXNlcjpwYXNz",
+            "abc==",
+            "abcdefghijklmnop1234",
+            "acct:secret123",
+            "username=",
+            "realm=",
+            "Credential=AKIA/20130524/us-east-1/s3/aws4_request",
+            "SignedHeaders=host;range",
+            "Signature=abc",
+            ", ",
+            ";",
+            "/",
+            ")",
+            "]",
+            "}",
+            ">",
+            " \"admin\"",
+            "InvalidSignature",
+            "PermissionDenied",
+            "status=200",
+            "***",
+            "unable to authenticate",
+            "\u017f",
+            "\u212a",
+            "\u00e9",
+            "\u093e",
+        ]
+    ),
+    min_size=0,
+    max_size=12,
+)
 
 
 class TestHypothesisDifferential:
@@ -1720,8 +1811,11 @@ class TestHypothesisDifferential:
             ["pg_detail_lines"],
             ["uri_userinfo"],
             ["uri_userinfo_full"],
+            ["uri_userinfo_passwordless"],
+            ["uri_userinfo", "uri_userinfo_passwordless"],
             ["uri_query_creds"],
             ["uri_query_creds_extended"],
+            ["uri_query_creds_bare"],
         ):
             assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
             _assert_one_round_parity(text, rules)
@@ -1787,6 +1881,28 @@ class TestHypothesisDifferential:
     @given(_FULL_UNICODE)
     @settings(max_examples=200, deadline=None)
     def test_full_unicode_alphabet(self, text: str) -> None:
+        assert tors.scrub_log_text(text) == reference_scrub_log_text(text)
+
+    @given(_AUTH_EXTENDED_PIECES)
+    @settings(max_examples=250, deadline=None)
+    def test_auth_headers_extended_piece_composite_alphabet(
+        self, pieces: list[str]
+    ) -> None:
+        # Pieces, not chars: the extended auth grammar needs a header name, a
+        # separator, a scheme, and a value in sequence, and the divergence
+        # class is the structural verdict at each candidate (parameter list
+        # vs single token vs opaque run, quoted frame vs bare, masked vs
+        # spared), so the inputs are assembled from the real shapes and their
+        # near misses.
+        text = "".join(pieces)
+        for rules in (
+            ["auth_headers_extended"],
+            ["auth_headers", "auth_headers_extended"],
+            ["auth_headers", "bare_bearer", "auth_headers_extended"],
+            ["auth_headers_extended", "jwt_tokens"],
+        ):
+            assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
+            _assert_one_round_parity(text, rules)
         assert tors.scrub_log_text(text) == reference_scrub_log_text(text)
 
 

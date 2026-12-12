@@ -399,6 +399,65 @@ class TestScrubLogTextTracebackScaling:
         )
 
 
+def _extended_credential_corpus(n: int) -> str:
+    rows = []
+    for i in range(n):
+        rows.append(
+            f"key=s3cret{i}&token=t{i} "
+            f"Authorization: Bearer tok{i}abcdef123456 "
+            f"Proxy-Authorization: Basic dXNlcjpwYXNzMTIzNDU2{i} "
+            f"https://token{i}@h{i % 3}.internal/p\n"
+        )
+    return "".join(rows)
+
+
+class TestScrubLogTextExtendedRulesScaling:
+    @pytest.mark.timing
+    def test_the_three_new_grammars_stay_linear_together(self) -> None:
+        """The three opt-in grammars in one pass over 12k -> 48k planted rows
+        (4x): every scanner is a single forward walk with a monotonic cursor,
+        so the pair must stay inside the shared growth gate. A rescan-per-
+        candidate regression in the delimiter-driven auth walk, or an
+        authority scan restarted per `://`, trips it."""
+        small_text = _extended_credential_corpus(12_000)
+        large_text = _extended_credential_corpus(48_000)
+        rules = [
+            "uri_query_creds_bare",
+            "auth_headers_extended",
+            "uri_userinfo_passwordless",
+        ]
+        _assert_linear_pair(
+            lambda: tors.scrub_log_text(small_text, rules),
+            lambda: tors.scrub_log_text(large_text, rules),
+            factor=4,
+            label="the extended-rule corpus pin",
+        )
+        # The full preset runs the same three grammars in the chain's own
+        # slots, so its growth must stay linear too.
+        _assert_linear_pair(
+            lambda: tors.scrub_log_text(small_text, "all"),
+            lambda: tors.scrub_log_text(large_text, "all"),
+            factor=4,
+            label="the extended-rule all-preset pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_rejected_header_prefix_stays_linear(self) -> None:
+        """A header name repeated with no value is the rejection path: every
+        `Authorization:` candidate must cost its own bytes, never a rescan of
+        the rest of the line (a frame scan taken before the cheap accept test
+        turns the delimiter walk quadratic, measured 2ms -> 599ms for 28KB ->
+        448KB before the fix)."""
+        small_text = "Authorization:" * 8_000
+        large_text = "Authorization:" * 32_000
+        _assert_linear_pair(
+            lambda: tors.scrub_log_text(small_text, ["auth_headers_extended"]),
+            lambda: tors.scrub_log_text(large_text, ["auth_headers_extended"]),
+            factor=4,
+            label="the rejected-header-prefix pin",
+        )
+
+
 # --- repair_json: deep + wide schemas ----------------------------------------------
 
 

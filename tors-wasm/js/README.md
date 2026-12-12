@@ -37,19 +37,27 @@ Presets are exported as constants and run without loading WebAssembly:
 import { LOG_RULES_DEFAULT, PII_RULES_STRUCTURED, scrubLogText, scrubPii } from "@azx-pbc/tors";
 
 scrubLogText(line, "default");       // LOG_RULES_DEFAULT
-scrubLogText(line, "all");           // LOG_RULES_ALL, adds the truncated-PEM, full-userinfo, and bare-Bearer lanes
+scrubLogText(line, "all");           // LOG_RULES_ALL, adds the six opt-in lanes
 scrubLogText(line, ["uri_query_creds"]);
 scrubPii(text, PII_RULES_STRUCTURED); // card numbers, IBANs, SSNs, IPv4 — opt-in
 ```
 
-The three opt-in log lanes stay off by default and are selected by name,
-`"all"`, or `LOG_RULES_ALL`:
+The six opt-in log lanes stay off by default and are selected by name,
+`"all"`, or `LOG_RULES_ALL`: `pem_key_truncated`, `uri_userinfo_full`,
+`bare_bearer`, `uri_query_creds_bare`, `auth_headers_extended`, and
+`uri_userinfo_passwordless`.
 
 ```ts
 scrubLogText("connect postgres://worker@db.internal:5432/prod", ["uri_userinfo_full"]);
 // "connect postgres://***@db.internal:5432/prod"
 scrubLogText("retry with Bearer status-secret", ["bare_bearer"]);
 // "retry with Bearer ***"
+scrubLogText("key=x", ["uri_query_creds_bare"]);
+// "key=***"
+scrubLogText("Authorization: Basic abc==", ["auth_headers_extended"]);
+// "Authorization: Basic ***"
+scrubLogText("fetch postgres://worker@db:5432/p", ["uri_userinfo_passwordless"]);
+// "fetch postgres://***@db:5432/p"
 ```
 
 Each scrubber takes a trailing options bag bounding its input, with the compiled

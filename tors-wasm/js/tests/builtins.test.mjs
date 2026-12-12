@@ -150,6 +150,51 @@ test("scrubLogText converges in one call for a single named rule", () => {
       "https://token@h postgres://u:pw@db",
       "https://***@h postgres://***@db",
     ],
+    [
+      ["uri_userinfo", "uri_userinfo_passwordless"],
+      "https://token@h postgres://u:pw@db",
+      "https://***@h postgres://u:***@db",
+    ],
+    [["uri_userinfo_passwordless"], "https://token@host", "https://***@host"],
+    [
+      ["uri_userinfo_passwordless"],
+      "postgres://worker@db.internal:5432/prod",
+      "postgres://***@db.internal:5432/prod",
+    ],
+    [["uri_userinfo_passwordless"], "https://user:pass@host", "https://user:pass@host"],
+    [["uri_query_creds_bare"], "key=x", "key=***"],
+    [["uri_query_creds_bare"], "a=1&token=y", "a=1&token=***"],
+    [["uri_query_creds_bare"], " key=x", " key=x"],
+    [
+      ["auth_headers_extended"],
+      "Proxy-Authorization: Basic dXNlcjpwYXNz",
+      "Proxy-Authorization: Basic ***",
+    ],
+    [
+      ["auth_headers_extended"],
+      'Authorization: Digest username="Mufasa", realm="x"',
+      "Authorization: Digest ***",
+    ],
+    [
+      ["auth_headers_extended"],
+      "Authorization: abcdefghijklmnop1234",
+      "Authorization: ***",
+    ],
+    [
+      ["auth_headers_extended"],
+      "Authorization: InvalidSignature",
+      "Authorization: InvalidSignature",
+    ],
+    [
+      ["auth_headers_extended"],
+      "X-Authorization: Bearer abcdef123456",
+      "X-Authorization: Bearer abcdef123456",
+    ],
+    [
+      ["auth_headers", "bare_bearer", "auth_headers_extended"],
+      'Authorization: Bearer Bearer ab1234',
+      "Authorization: Bearer *** ***",
+    ],
     [["uri_query_creds"], "?pwd='a b'c&x=1", "?pwd=***&x=1"],
   ]) {
     const name = rules.join();
@@ -208,6 +253,9 @@ test("the log preset constants select what the module selects", () => {
     "-----BEGIN RSA PRIVATE KEY-----\nMII",
     "https://token@host",
     "Bearer status-secret",
+    "key=x",
+    "Authorization: abcdefghijklmnop1234",
+    "postgres://worker@db.internal:5432/prod",
   ]) {
     assert.equal(scrubLogText(text, LOG_RULES_DEFAULT), text);
     assert.equal(scrubLogText(text, LOG_RULES_ALL), scrubLogText(text, "all"));
@@ -215,11 +263,11 @@ test("the log preset constants select what the module selects", () => {
   }
 });
 
-test("the all preset composes both opt-in lanes with the default chain", () => {
+test("the all preset composes the opt-in lanes with the default chain", () => {
   // One assembled payload through the package boundary: a passwordless
   // authority, an escaped DETAIL run, a framed Authorization header, a bare
   // short Bearer token, a JWT, query credentials, and a vendor secret. The
-  // default chain spares only the two opt-in shapes.
+  // default chain spares the opt-in shapes.
   const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHc0FK";
   const text = [
     "provision failed: postgres://worker@db.internal:5432/prod",

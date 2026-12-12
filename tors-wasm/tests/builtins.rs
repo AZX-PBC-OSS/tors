@@ -652,6 +652,17 @@ fn every_log_rule_name_selects_the_canonical_rule() {
             "https://***@host",
         ),
         ("bare_bearer", "Bearer status-secret", "Bearer ***"),
+        ("uri_query_creds_bare", "key=x", "key=***"),
+        (
+            "auth_headers_extended",
+            "Proxy-Authorization: Basic dXNlcjpwYXNz",
+            "Proxy-Authorization: Basic ***",
+        ),
+        (
+            "uri_userinfo_passwordless",
+            "postgres://worker@db:5432/prod",
+            "postgres://***@db:5432/prod",
+        ),
     ];
     assert_eq!(
         cases.len(),

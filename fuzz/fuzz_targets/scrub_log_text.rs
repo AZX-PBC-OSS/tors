@@ -10,8 +10,7 @@
 //! invariants, over raw fuzzer strings. The DETAIL shape has both
 //! spellings of the segmenter: the real-newline line template and the
 //! repr-flattened escaped-run template (`\nDETAIL:...`), the two passes
-//! the one rule name routes to. The two opt-in lanes (`uri_userinfo_full`
-//! and `bare_bearer`) are asserted the same way on their own as well as in
+//! the one rule name routes to. The opt-in lanes are asserted the same way on their own as well as in
 //! the chain: each rule must clear its own shapes without a sibling rule's
 //! help.
 
@@ -286,6 +285,28 @@ fuzz_target!(|s: &str| {
             format!("Bearer db.access_token= {secret}"),
             format!("Bearer svc/password= {secret}"),
             format!("Bearer PASSWORD= {secret}"),
+            // The extended auth grammar's arms: a bare token68 value, a
+            // parameter list, and a scheme-less opaque run, under both
+            // header names and a quoted value frame.
+            format!("Authorization: Bearer {secret}"),
+            format!("Proxy-Authorization: Basic {secret}"),
+            format!("Authorization: Digest username=\"{secret}\", realm=\"x\""),
+            // The flattened-log spelling of the same list: escaped quotes in a
+            // BARE value frame, the shape a JSON-embedded header renders as.
+            format!("Authorization: Digest username=\\\"{secret}\\\", realm=\\\"x\\\""),
+            format!("Authorization: Digest algo=MD5, username=\\\"{secret}\\\""),
+            format!("Authorization: Digest username=\\\"abcdef\", realm=\\\"{secret}\\\""),
+            format!(
+                "Authorization: AWS4-HMAC-SHA256 Credential={secret}/20130524/us-east-1/s3/aws4_request, Signature=abc"
+            ),
+            // The opaque arm has a 16-byte floor; the prefix keeps even an
+            // empty fuzz input's planted token eligible for redaction.
+            format!("Authorization: 0123456789{secret}"),
+            format!("\"Authorization\": \"Bearer {secret}\""),
+            // The bare query anchor at byte 0 and its passwordless userinfo
+            // sibling ride the same planted secret into the chain.
+            format!("key={secret}"),
+            format!("https://{secret}@h/p"),
         ],
     );
 
@@ -314,6 +335,38 @@ fuzz_target!(|s: &str| {
             format!("Bearer status-{secret}"),
             format!("Bearer Authorization: Bearer {secret}"),
             format!("Bearer short Bearer {secret}"),
+        ],
+    );
+    assert_secret_absent(
+        &secret,
+        RuleSet::URI_QUERY_CREDS_BARE,
+        &[
+            format!("key={secret}"),
+            format!("token={secret}&auth=y"),
+            format!("?pw={secret}"),
+            format!("a=1&secret={secret}"),
+        ],
+    );
+    assert_secret_absent(
+        &secret,
+        RuleSet::AUTH_HEADERS_EXTENDED,
+        &[
+            format!("Authorization: Bearer {secret}"),
+            format!("Proxy-Authorization: Basic {secret}"),
+            format!("Authorization: SCRAM-SHA-256 {secret}"),
+            format!("Authorization: AWS4-HMAC-SHA256 Credential={secret}"),
+            format!("Authorization: Digest username=\\\"abcdef\", realm=\\\"{secret}\\\""),
+            format!("Authorization: 0123456789{secret}"),
+            format!("\"Authorization\": \"Bearer {secret}\""),
+        ],
+    );
+    assert_secret_absent(
+        &secret,
+        RuleSet::URI_USERINFO_PASSWORDLESS,
+        &[
+            format!("a://{secret}@h"),
+            format!("postgres://{secret}@db:5432/p"),
+            format!("a://{secret}@h\nDETAIL:x@h"),
         ],
     );
 

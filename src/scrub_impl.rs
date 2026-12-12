@@ -4,7 +4,7 @@
 //! tracebacks before any of it reaches a log line, a span, or an
 //! exported attribute.
 //!
-//! Fourteen rules, one name each. Thirteen are pinned to the documented
+//! Seventeen rules, one name each. Sixteen are pinned to the documented
 //! grammar (the reference implementation this module implements lives in
 //! `tests/reference.py` and is differentially enforced by
 //! `tests/test_scrub_log_text_parity.py`); `pem_key_truncated` is the opt-in
@@ -12,8 +12,9 @@
 //! `secret_impl`'s cited vendor grammars and splices each span to `***`.
 //! `RuleSet::DEFAULT` (what `rules=None` / `LOG_RULES_DEFAULT` means) is
 //! the eleven high-precision rules; `RuleSet::ALL` / `LOG_RULES_ALL` adds the
-//! three opt-in lanes, `pem_key_truncated`, `uri_userinfo_full`, and
-//! `bare_bearer`:
+//! six opt-in lanes, `pem_key_truncated`, `uri_userinfo_full`,
+//! `bare_bearer`, `uri_query_creds_bare`, `auth_headers_extended`, and
+//! `uri_userinfo_passwordless`:
 //!
 //! * `uri_userinfo`: `scheme://user:password@host` →
 //!   `scheme://user:***@host`. Scheme and username preserved verbatim,
@@ -50,6 +51,21 @@
 //!   (`https://:@host`), `mailto:a@b`, and an `@` in a path, query, or
 //!   fragment stay untouched too, so `host:port` is never mistaken for
 //!   userinfo.
+//! * `uri_userinfo_passwordless` (opt-in): the authority-token lane
+//!   `uri_userinfo` leaves open: a passwordless `scheme://token@host`
+//!   becomes `scheme://***@host`. One authority scan per `://` anchor
+//!   (shared with the full mask through `scan_authority`) fires iff the last
+//!   `@` sits past the authority start AND no `:` precedes it in the
+//!   authority, which is what keeps every `user:password@host` shape with
+//!   the password rule (`scheme://u:p@ss@host`,
+//!   `scheme://user@contoso.com:pass@host`, and `https://:@host` all carry
+//!   a colon before their last `@`), and `https://@host` has no userinfo
+//!   byte at all. The mask runs to an escaped `DETAIL:` marker when one
+//!   truncates the authority (fail-closed), otherwise to the `@` itself, so
+//!   the `@` and host stay verbatim. Fused with `uri_userinfo` into one
+//!   chain stage when both are selected (independent scans, overlap union,
+//!   one splice), widest mode still winning over both when
+//!   `uri_userinfo_full` joins.
 //! * `pg_detail_lines`: PostgreSQL `DETAIL:` lines quote caller-supplied
 //!   row values, so the whole line is dropped. Two segmenters under one
 //!   name — real-newline lines (`^[ \t|+]*DETAIL:.*$`
@@ -148,6 +164,33 @@
 //!   `bearer of bad news`) and a plain single word (`Bearer secretword`) do
 //!   not — the opt-in surface buys coverage of the token shapes downstream
 //!   telemetry scrubbers see at the price of some prose specificity.
+//! * `auth_headers_extended` (opt-in): `Authorization` and
+//!   `Proxy-Authorization` only (never `WWW-Authenticate`,
+//!   `Proxy-Authenticate`, or `Authentication-Info`), ASCII
+//!   case-insensitively, under the closed eighteen-scheme table (the
+//!   fourteen IANA HTTP Authentication Schemes (RFC 9110 §16.4.1) plus the
+//!   non-IANA de facto `Token`, `ApiKey`, `NTLM`, and `AWS4-HMAC-SHA256`)
+//!   and the structural value grammar of RFC 9110 §11.4 rather than a
+//!   per-scheme parser. Header name and scheme are preserved and only the
+//!   credential becomes `***`. All four value frames are honoured: a plain
+//!   quote, an escaped quote (one streaming unescape level, so an inner
+//!   `\\\"` stays inside the value), the quote that wraps the whole header
+//!   (`curl -H 'Authorization: …'`), and a bare value. A known scheme plus
+//!   horizontal whitespace is followed by either a comma-separated
+//!   `#auth-param` list (`Digest username=…, realm=…`; each parameter value is
+//!   a token or a literal/escaped quoted string; `Basic abc==` is one
+//!   token68 value, never a parameter list) or a single token (`:` is a
+//!   token byte, so `ApiKey acct:secret123` masks whole); a scheme-less
+//!   value masks only when it is one complete `token68` run at a clean
+//!   boundary (and the whole value inside a quoted frame), at least sixteen
+//!   bytes carrying an ASCII letter and a
+//!   credential tell. The quoted whole-value rule spares multi-word prose,
+//!   and the tells spare two-word PascalCase enum names
+//!   (`PermissionDenied`, `InvalidSignature`). The
+//!   lane shares the auth-header slot with `auth_headers` and
+//!   `bare_bearer` (independent scans, overlap union, one splice), and an
+//!   already-masked `***` value is left alone so the pass is a one-round
+//!   value fixed point.
 //! * `cookie_headers`: HTTP `Cookie` and `Set-Cookie` headers — raw,
 //!   JSON/repr quoted, escaped, or wrapper-quoted (`curl -H 'Cookie: …'`,
 //!   `Error('Cookie: …')`). Header name, optional quotes, and `[ \t]*:[ \t]*`
@@ -233,6 +276,20 @@
 //!   `libpq_conninfo_creds`) are selected the conninfo pass still runs
 //!   ONCE, each `=` position matched against the widest list its
 //!   anchor selects.
+//! * `uri_query_creds_bare` (opt-in): the SAME credential pass in its widest
+//!   query mode: the EXTENDED key set, with byte 0 admitted alongside `?`
+//!   and `&`, so the un-anchored leading parameter of a query-shaped log
+//!   field masks too (`key=…`, `token=…`, `auth=…`, `pw=…`, `secret=…` at
+//!   index 0, and the rest of the extended set with them). Nothing else
+//!   widens: an occurrence after whitespace or a newline is not anchored, no
+//!   percent-decoding or HTML `&amp;` handling happens, `;` is not a
+//!   parameter separator, and an empty value is not a mask. The three query
+//!   modes are ordered by width (`BareExtended` > `Extended` > `Shared`), so
+//!   the widest selected one wins the whole pass and enabling the lane can
+//!   never re-expose what a narrower one scrubs. Sources: the OTel semantic
+//!   conventions' stable `url.query` attribute (the whole query string is
+//!   captured verbatim) and RFC 3986 §3 (the query component), on top of the
+//!   CWE-598 class the extended set already names.
 //! * `libpq_conninfo_creds`: the keyword/value anchor of the SAME pass —
 //!   `name=value` where the name is not the tail of a longer word (the
 //!   live chain's `(?<![A-Za-z0-9_])` lookbehind), so libpq conninfo text
@@ -278,12 +335,15 @@
 //!
 //! Canonical order (the chain's own application order, not a caller
 //! choice): the userinfo pass (`uri_userinfo`, or widest-mode-wins
-//! `uri_userinfo_full`), then `pg_detail_lines` (real pass, then escaped
+//! `uri_userinfo_full`; `uri_userinfo` and `uri_userinfo_passwordless` fused
+//! into one stage when both are selected), then `pg_detail_lines` (real
+//! pass, then escaped
 //! pass), then the protocol rules — `auth_headers` (combined with the opt-in
-//! `bare_bearer` scan by overlap union when both are selected), `cookie_headers`,
+//! `bare_bearer` and `auth_headers_extended` scans by overlap union when
+//! selected), `cookie_headers`,
 //! `oauth_tokens`, `jwt_tokens`, `presigned_url_sigs` — then the conninfo
 //! credential pass (its anchor
-//! grammars and key sets under their three names), then the unified secret
+//! grammars and key sets under their four names), then the unified secret
 //! pass (`secret_tokens` plus the opt-in `pem_key_truncated` lane) last
 //! (its
 //! spans ride no other rule's anchors and no established rule sees its
@@ -703,7 +763,7 @@ const WORD_DEMOTE_RANGES: &[(u32, u32)] = &[
 /// (name parsing and validation happen under the GIL); the core only
 /// consults membership.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RuleSet(u16);
+pub struct RuleSet(u32);
 
 impl RuleSet {
     /// The empty selection: `rules=[]`, the identity.
@@ -757,6 +817,19 @@ impl RuleSet {
     /// JSON/repr quoted, escaped, or wrapper-quoted), guarded on a leading
     /// RFC 6265 `<cookie-name>=` token.
     pub const COOKIE_HEADERS: Self = Self(2048);
+    /// Mask the EXTENDED credential-key set at a byte-0, `?`, or `&` anchor
+    /// (opt-in: `uri_query_creds_extended`'s wider anchor, so an index-0
+    /// `key=`, `token=`, `auth=`, `pw=`, or `secret=` masks too).
+    pub const URI_QUERY_CREDS_BARE: Self = Self(1 << 14);
+    /// Mask `Authorization`/`Proxy-Authorization` credentials under the closed
+    /// 18-scheme table and the structural RFC 9110 §11.4 value grammar,
+    /// including scheme-less opaque tokens (opt-in: `auth_headers`' wider
+    /// header, scheme, and value set).
+    pub const AUTH_HEADERS_EXTENDED: Self = Self(1 << 15);
+    /// Mask the userinfo of a passwordless `scheme://token@host` authority
+    /// (opt-in: `uri_userinfo` masks only the password of a `user:password`
+    /// authority).
+    pub const URI_USERINFO_PASSWORDLESS: Self = Self(1 << 16);
     /// `rules=None` / `LOG_RULES_DEFAULT`: the eleven high-precision rules.
     pub const DEFAULT: Self = Self(
         Self::PG_DETAIL_LINES.0
@@ -771,13 +844,17 @@ impl RuleSet {
             | Self::JWT_TOKENS.0
             | Self::PRESIGNED_URL_SIGS.0,
     );
-    /// `LOG_RULES_ALL`: the default plus the three opt-in lanes, the
-    /// truncated-PEM, full-userinfo, and bare-bearer passes.
+    /// `LOG_RULES_ALL`: the default plus the six opt-in lanes (truncated PEM,
+    /// full and passwordless userinfo, bare bearer, bare query credentials,
+    /// and the extended auth-header grammar).
     pub const ALL: Self = Self(
         Self::DEFAULT.0
             | Self::PEM_KEY_TRUNCATED.0
             | Self::URI_USERINFO_FULL.0
-            | Self::BARE_BEARER.0,
+            | Self::BARE_BEARER.0
+            | Self::URI_QUERY_CREDS_BARE.0
+            | Self::AUTH_HEADERS_EXTENDED.0
+            | Self::URI_USERINFO_PASSWORDLESS.0,
     );
 
     fn pg_detail_lines(self) -> bool {
@@ -798,6 +875,18 @@ impl RuleSet {
 
     fn uri_query_creds_extended(self) -> bool {
         self.0 & Self::URI_QUERY_CREDS_EXTENDED.0 != 0
+    }
+
+    fn uri_query_creds_bare(self) -> bool {
+        self.0 & Self::URI_QUERY_CREDS_BARE.0 != 0
+    }
+
+    fn auth_headers_extended(self) -> bool {
+        self.0 & Self::AUTH_HEADERS_EXTENDED.0 != 0
+    }
+
+    fn uri_userinfo_passwordless(self) -> bool {
+        self.0 & Self::URI_USERINFO_PASSWORDLESS.0 != 0
     }
 
     fn libpq_conninfo_creds(self) -> bool {
@@ -865,12 +954,11 @@ pub const LOG_RULES_DEFAULT_NAMES: [&str; 11] = [
     "secret_tokens",
 ];
 
-/// The `LOG_RULES_ALL` tuple: the default rules plus the opt-in
-/// `pem_key_truncated`, `uri_userinfo_full`, and `bare_bearer` lanes,
+/// The `LOG_RULES_ALL` tuple: the default rules plus the six opt-in lanes,
 /// appended after them so
 /// `LOG_RULES_ALL_NAMES[..LOG_RULES_DEFAULT_NAMES.len()]` stays the default
 /// tuple.
-pub const LOG_RULES_ALL_NAMES: [&str; 14] = [
+pub const LOG_RULES_ALL_NAMES: [&str; 17] = [
     "uri_userinfo",
     "pg_detail_lines",
     "auth_headers",
@@ -885,6 +973,9 @@ pub const LOG_RULES_ALL_NAMES: [&str; 14] = [
     "pem_key_truncated",
     "uri_userinfo_full",
     "bare_bearer",
+    "uri_query_creds_bare",
+    "auth_headers_extended",
+    "uri_userinfo_passwordless",
 ];
 
 impl std::ops::BitOrAssign for RuleSet {
@@ -1347,6 +1438,48 @@ fn has_credential_byte(bytes: &[u8], start: usize, end: usize) -> bool {
     bytes[start..end].iter().any(|&b| b != b':')
 }
 
+/// The forward scan of one authority component, from just past `://` to the
+/// first `/`, `?`, `#`, whitespace, or escaped `DETAIL:` marker (or EOF).
+/// Shared by the full-userinfo, passwordless-userinfo, and fused scanners so
+/// the three cannot disagree about where an authority ends or which marker
+/// truncates it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AuthorityScan {
+    authority_start: usize,
+    first_colon: Option<usize>,
+    last_at: Option<usize>,
+    detail_start: Option<usize>,
+}
+
+fn scan_authority(text: &str, bytes: &[u8], authority_start: usize) -> AuthorityScan {
+    let mut first_colon = None;
+    let mut last_at = None;
+    let mut detail_start = None;
+    for (idx, c) in text[authority_start..].char_indices() {
+        if is_python_space(c) || matches!(c, '/' | '?' | '#') {
+            break;
+        }
+        let pos = authority_start + idx;
+        if c == '\\'
+            && let Some(start) = escaped_detail_start(bytes, pos, authority_start)
+        {
+            detail_start = Some(start);
+            break;
+        }
+        match c {
+            '@' => last_at = Some(pos),
+            ':' if first_colon.is_none() => first_colon = Some(pos),
+            _ => {}
+        }
+    }
+    AuthorityScan {
+        authority_start,
+        first_colon,
+        last_at,
+        detail_start,
+    }
+}
+
 /// Mask the WHOLE userinfo of `scheme://userinfo@host` shapes to
 /// `scheme://***@host` — `uri_userinfo`'s widest mode, covering the
 /// passwordless `scheme://token@host` authority `uri_userinfo` leaves alone.
@@ -1385,46 +1518,27 @@ fn mask_uri_userinfo_full_edits(text: &str) -> Vec<(usize, usize)> {
         if anchor < cursor || scheme_start(text, bytes, anchor).is_none() {
             continue;
         }
-        let authority_start = anchor + 3;
-        let mut last_at = None;
-        let mut first_colon = None;
-        let mut detail_start = None;
-        for (idx, c) in text[authority_start..].char_indices() {
-            if is_python_space(c) || matches!(c, '/' | '?' | '#') {
-                break;
-            }
-            let pos = authority_start + idx;
-            if c == '\\'
-                && let Some(start) = escaped_detail_start(bytes, pos, authority_start)
-            {
-                detail_start = Some(start);
-                break;
-            }
-            match c {
-                '@' => last_at = Some(pos),
-                ':' if first_colon.is_none() => first_colon = Some(pos),
-                _ => {}
-            }
-        }
-        let (end, eligible) = match (detail_start, last_at) {
+        let scan = scan_authority(text, bytes, anchor + 3);
+        let (end, eligible) = match (scan.detail_start, scan.last_at) {
             (Some(detail), Some(at)) => (
                 detail,
-                at > authority_start && has_credential_byte(bytes, authority_start, at),
+                at > scan.authority_start && has_credential_byte(bytes, scan.authority_start, at),
             ),
             (Some(detail), None) => (
                 detail,
-                first_colon.is_some() && has_credential_byte(bytes, authority_start, detail),
+                scan.first_colon.is_some()
+                    && has_credential_byte(bytes, scan.authority_start, detail),
             ),
             (None, Some(at)) => (
                 at,
-                at > authority_start && has_credential_byte(bytes, authority_start, at),
+                at > scan.authority_start && has_credential_byte(bytes, scan.authority_start, at),
             ),
             (None, None) => continue,
         };
         if !eligible {
             continue;
         }
-        edits.push((authority_start, end));
+        edits.push((scan.authority_start, end));
         cursor = end;
     }
     edits
@@ -1432,6 +1546,66 @@ fn mask_uri_userinfo_full_edits(text: &str) -> Vec<(usize, usize)> {
 
 fn mask_uri_userinfo_full(text: &str) -> Cow<'_, str> {
     splice_edits(text, &mask_uri_userinfo_full_edits(text), "***")
+}
+
+/// Mask the passwordless `scheme://token@host` authority to
+/// `scheme://***@host`: the opt-in `uri_userinfo_passwordless` lane, which
+/// closes the one hole `uri_userinfo` leaves: a bare token in the authority
+/// carries no `:` for the password rule to anchor on.
+///
+/// One authority scan per `://` anchor (shared with the full mask through
+/// [`scan_authority`]) fires iff the last `@` sits past the authority start
+/// AND no `:` precedes it in the authority. That second condition is what
+/// keeps every `user:password@host` shape out of this lane: `scheme://user:pass@host`,
+/// `scheme://u:p@ss@host`, `scheme://user@contoso.com:pass@host`, and
+/// `https://:@host` all carry a colon before their last `@`, so the password
+/// rule owns them and this one adds nothing. `https://@host` has no userinfo
+/// byte at all. The mask runs to `detail_start` when an escaped `DETAIL:`
+/// marker truncates the authority (the fail-closed direction), otherwise to
+/// the `@` itself, so the `@` and host stay verbatim.
+fn mask_uri_userinfo_passwordless_edits(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut edits: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    for anchor in memmem::find_iter(bytes, b"://") {
+        if anchor < cursor || scheme_start(text, bytes, anchor).is_none() {
+            continue;
+        }
+        let scan = scan_authority(text, bytes, anchor + 3);
+        let Some(at) = scan.last_at else { continue };
+        if at <= scan.authority_start || scan.first_colon.is_some_and(|colon| colon < at) {
+            continue;
+        }
+        let end = scan.detail_start.unwrap_or(at);
+        edits.push((scan.authority_start, end));
+        cursor = end;
+    }
+    edits
+}
+
+fn mask_uri_userinfo_passwordless(text: &str) -> Cow<'_, str> {
+    splice_edits(text, &mask_uri_userinfo_passwordless_edits(text), "***")
+}
+
+/// The fused `uri_userinfo` + `uri_userinfo_passwordless` pass: both scanners
+/// run over the input independently and their spans are unioned before the one
+/// splice, so a selection naming both masks a password and a passwordless
+/// token in one chain stage. The two scanners stay the byte-pinned standalone
+/// contracts (the plain password scanner's username scan deliberately does not
+/// share [`scan_authority`]), which is why this pass unions their spans rather
+/// than deriving both from one scan.
+fn mask_uri_userinfo_with_passwordless(text: &str) -> Cow<'_, str> {
+    let password = mask_uri_userinfo_edits(text);
+    let token = mask_uri_userinfo_passwordless_edits(text);
+    match (password.is_empty(), token.is_empty()) {
+        (true, true) => Cow::Borrowed(text),
+        (false, true) => splice_edits(text, &password, "***"),
+        (true, false) => splice_edits(text, &token, "***"),
+        (false, false) => {
+            let merged = merge_overlapping_spans(&[&password, &token]);
+            splice_edits(text, &merged, "***")
+        }
+    }
 }
 
 // --- the protocol rules ---------------------------------------------------
@@ -1654,10 +1828,6 @@ fn mask_auth_headers_edits(text: &str) -> Vec<(usize, usize)> {
     })
 }
 
-fn mask_auth_headers(text: &str) -> Cow<'_, str> {
-    splice_edits(text, &mask_auth_headers_edits(text), "***")
-}
-
 /// An RFC 6750 §2.1 `b64token` byte other than its trailing `=` padding:
 /// `ALPHA / DIGIT / "-" / "." / "_" / "~" / "+" / "/"`.
 fn is_b64token_byte(b: u8) -> bool {
@@ -1874,69 +2044,548 @@ fn mask_bare_bearer_edits(text: &str) -> Vec<(usize, usize)> {
     value_spans(text, |pos| bare_bearer_value(text, pos))
 }
 
-fn mask_bare_bearer(text: &str) -> Cow<'_, str> {
-    splice_edits(text, &mask_bare_bearer_edits(text), "***")
+/// The closed 18-scheme table the `auth_headers_extended` lane recognizes,
+/// ASCII case-insensitive and longest-first. The first fourteen are the IANA
+/// HTTP Authentication Scheme registry (RFC 9110 §16.4.1); the last four are
+/// non-IANA de facto schemes seen in telemetry (`Token`, `ApiKey`, `NTLM`,
+/// `AWS4-HMAC-SHA256`). There is deliberately no per-scheme parser table: the
+/// value grammar below is structural for every entry (RFC 9110 §11.4).
+const AUTH_EXT_SCHEMES: [&[u8]; 18] = [
+    b"AWS4-HMAC-SHA256",
+    b"SCRAM-SHA-256",
+    b"PrivateToken",
+    b"SCRAM-SHA-1",
+    b"Concealed",
+    b"Negotiate",
+    b"Bearer",
+    b"Digest",
+    b"ApiKey",
+    b"Mutual",
+    b"OAuth",
+    b"Basic",
+    b"Token",
+    b"vapid",
+    b"DPoP",
+    b"GNAP",
+    b"HOBA",
+    b"NTLM",
+];
+
+/// The header names the extended lane matches, lowercased and longest-first so
+/// `proxy-authorization` is tried before the `authorization` it ends with.
+/// Never `WWW-Authenticate`, `Proxy-Authenticate`, or `Authentication-Info`:
+/// those carry a challenge or metadata, not a caller's credential.
+const AUTH_EXT_HEADER_NAMES: [&str; 2] = ["proxy-authorization", "authorization"];
+
+/// The shortest scheme-less opaque token this lane masks. Below it the branch
+/// would mask log-frame words; above it a run that also carries a credential
+/// tell (see [`is_opaque_auth_credential`]) is token-shaped.
+const OPAQUE_AUTH_MIN_BYTES: usize = 16;
+
+/// The value frame a header's value sits in: opened by a plain quote, an
+/// escaped quote, the quote that wraps the whole header before its name, or
+/// nothing at all.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthValueFrame {
+    /// Value opened by a literal `"` or `'` after the separator.
+    Quoted(u8),
+    /// Value opened by an escaped `\"` or `\'` after the separator (the
+    /// repr-escaped JSON spelling).
+    EscapedQuoted(u8),
+    /// Whole header wrapped in `'` or `"` (`curl -H 'Authorization: ...'`).
+    WrapperQuoted(u8),
+    /// Bare header value, bounded by its line or record.
+    Bare,
 }
 
-/// Merge two start-sorted, non-overlapping span slices in O(|left| + |right|),
-/// unioning strictly overlapping spans (`span.0 < last.1`) while keeping
-/// adjacent spans (`span.0 == last.1`) distinct.
-fn merge_overlapping_spans(
-    left: &[(usize, usize)],
-    right: &[(usize, usize)],
-) -> Vec<(usize, usize)> {
-    debug_assert!(
-        left.iter().all(|&(s, e)| s <= e) && left.windows(2).all(|w| w[0].1 <= w[1].0),
-        "left spans must be valid, start-sorted, and non-overlapping"
-    );
-    debug_assert!(
-        right.iter().all(|&(s, e)| s <= e) && right.windows(2).all(|w| w[0].1 <= w[1].0),
-        "right spans must be valid, start-sorted, and non-overlapping"
-    );
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(left.len() + right.len());
-    let mut push = |span: (usize, usize)| {
+/// The quote a value frame is opened by, or `None` for [`AuthValueFrame::Bare`]
+/// (which has no closer).
+fn auth_frame_quote(frame: AuthValueFrame) -> Option<u8> {
+    match frame {
+        AuthValueFrame::Quoted(quote)
+        | AuthValueFrame::EscapedQuoted(quote)
+        | AuthValueFrame::WrapperQuoted(quote) => Some(quote),
+        AuthValueFrame::Bare => None,
+    }
+}
+
+/// The byte length of a frame's closer marker: two for an escaped `\"`/`\'`,
+/// one for a plain `"`/`'`.
+fn auth_frame_closer_len(frame: AuthValueFrame) -> usize {
+    match frame {
+        AuthValueFrame::EscapedQuoted(_) => 2,
+        _ => 1,
+    }
+}
+
+/// Where a quoted value frame starting just past its opening marker closes:
+/// `(closer_position, true)`, or `(line_or_record_end, false)` when the closer
+/// never arrives (the fail-closed answer every caller masks or truncates at).
+///
+/// The escaped frame's closer is a quote reached through exactly one backslash.
+/// Any other backslash run decodes (one streaming unescape level) to content:
+/// `\"` closes the frame while an inner `\\\"` stays inside the value, which
+/// is what keeps a repr-escaped JSON credential whose own content carries an
+/// escaped quote from being cut short. A literal quote is malformed in this
+/// frame and fails closed at the real line boundary rather than becoming a
+/// closer or letting a later parameter's opening quote close the value.
+fn auth_quote_closer(text: &str, start: usize, frame: AuthValueFrame) -> (usize, bool) {
+    let bytes = text.as_bytes();
+    let limit = bytes.len();
+    let Some(quote) = auth_frame_quote(frame) else {
+        return (limit, false);
+    };
+    let escaped = frame == AuthValueFrame::EscapedQuoted(quote);
+    let mut i = start;
+    while i < limit {
+        if matches!(bytes[i], b'\r' | b'\n') {
+            return (i, false);
+        }
+        if !escaped {
+            if bytes[i] == b'\\' && i + 1 < limit && !matches!(bytes[i + 1], b'\r' | b'\n') {
+                i += 2; // an escape pair is value content, never a closer
+                continue;
+            }
+            if bytes[i] == quote {
+                return (i, true);
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] != b'\\' {
+            if bytes[i] == quote {
+                let end = memchr2_iter(b'\r', b'\n', &bytes[i..])
+                    .next()
+                    .map_or(limit, |offset| i + offset);
+                return (end, false);
+            }
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i < limit && bytes[i] == b'\\' {
+            i += 1;
+        }
+        if i < limit && bytes[i] == quote {
+            if i - run_start == 1 {
+                return (run_start, true);
+            }
+            i += 1; // `\\\"` and longer runs: an inner escaped quote
+        }
+    }
+    (limit, false)
+}
+
+/// The exclusive end of the region a QUOTED value frame may mask: the closer,
+/// or the end of the line/record when the closer never arrives (fail closed).
+/// [`AuthValueFrame::Bare`] has no closer and never reaches this walk; its
+/// callers bound themselves with the line and the token classes, so a
+/// rejected candidate costs its own bytes rather than a scan of the line.
+fn auth_quoted_value_end(text: &str, start: usize, frame: AuthValueFrame) -> usize {
+    auth_quote_closer(text, start, frame).0
+}
+
+/// The single-token value class: everything except Python whitespace, the
+/// structural punctuation that ends a header value, quotes, backslashes, and
+/// the closing brackets of a rendered frame. `:` is admitted so
+/// `ApiKey acct:secret123` masks whole.
+fn is_auth_ext_token_byte(c: char) -> bool {
+    !(is_python_space(c) || matches!(c, ',' | ';' | '"' | '\'' | '\\' | ')' | ']' | '}' | '>'))
+}
+
+/// The stop class of an `#auth-param` token value. `;` and `/` are NOT stops:
+/// `SignedHeaders=host;range` and
+/// `Credential=AKIA.../20130524/us-east-1/s3/aws4_request` must stay whole.
+fn is_auth_param_value_stop(c: char) -> bool {
+    is_python_space(c) || matches!(c, ',' | '=' | '"' | '\'' | '\\' | ')' | ']' | '}' | '>')
+}
+
+/// Whether the value starting at `i` opens a structural `#auth-param`
+/// (`token [ \t]* = [ \t]* ( token / quoted-string )`). The byte after the
+/// `=` must be a quote or a value byte that is not `=`, which is what keeps
+/// `Basic abc==` in the single-token branch instead of misreading it as a
+/// parameter list.
+fn looks_like_auth_param(bytes: &[u8], mut i: usize) -> bool {
+    if !bytes.get(i).is_some_and(u8::is_ascii_alphanumeric) {
+        return false;
+    }
+    i += 1;
+    while bytes
+        .get(i)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        i += 1;
+    }
+    while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'=') {
+        return false;
+    }
+    i += 1;
+    while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+        i += 1;
+    }
+    match bytes.get(i) {
+        Some(b'"' | b'\'') => true,
+        Some(b'\\') => matches!(bytes.get(i + 1), Some(b'"' | b'\'')),
+        Some(&b) => b != b'=' && b != b',' && b != b';' && !b.is_ascii_whitespace(),
+        None => false,
+    }
+}
+
+/// The value frame a `#auth-param` value opens with at `i`, and the byte
+/// length of that opening marker: a literal quote (`Quoted`) or an escaped
+/// quote (`EscapedQuoted`), or `None` for an unquoted token value. The escaped
+/// arm is what [`looks_like_auth_param`] already accepts, so the parser and
+/// the detector agree on the shape.
+fn auth_param_quote_frame(bytes: &[u8], i: usize) -> Option<(AuthValueFrame, usize)> {
+    match bytes.get(i) {
+        Some(&quote @ (b'"' | b'\'')) => Some((AuthValueFrame::Quoted(quote), 1)),
+        Some(b'\\') => match bytes.get(i + 1) {
+            Some(&quote @ (b'"' | b'\'')) => Some((AuthValueFrame::EscapedQuoted(quote), 2)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The end of the comma-separated `#auth-param` list starting at `from`, or
+/// `from` when the first parameter does not parse. Quoted parameter values
+/// honour escapes; an unclosed quote, or a real newline reached before the
+/// list ends, fails closed to that line/record boundary. Trailing log fields
+/// that are not comma-introduced (`status=200` after a space) are not part of
+/// the list, so the mask stops before them. Every byte is visited once: the
+/// walk only moves forward, so no candidate can re-read another's bytes.
+fn auth_param_list_end(text: &str, from: usize) -> usize {
+    let bytes = text.as_bytes();
+    let limit = bytes.len();
+    let mut i = from;
+    let mut last_value_end = from;
+    loop {
+        if !bytes.get(i).is_some_and(u8::is_ascii_alphanumeric) {
+            break;
+        }
+        i += 1;
+        while i < limit
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.' | b'-'))
+        {
+            i += 1;
+        }
+        i = skip_hspace(bytes, i);
+        if i >= limit || bytes[i] != b'=' {
+            break;
+        }
+        i = skip_hspace(bytes, i + 1);
+        if i >= limit {
+            break;
+        }
+        // The parameter value: a literal or escaped quoted string, or one
+        // token. The escaped shape must be consumed here, because the
+        // structural detector accepts it: stopping on its backslash would
+        // mask the parameter name and leave the value.
+        match auth_param_quote_frame(bytes, i) {
+            Some((frame, open_len)) => {
+                let (closer, closed) = auth_quote_closer(text, i + open_len, frame);
+                if !closed {
+                    return closer; // unclosed value: fail closed at the line end
+                }
+                i = closer + auth_frame_closer_len(frame);
+            }
+            None => {
+                let value_start = i;
+                while let Some(c) = text[i..].chars().next() {
+                    if is_auth_param_value_stop(c) {
+                        break;
+                    }
+                    i += c.len_utf8();
+                }
+                if i == value_start {
+                    break;
+                }
+            }
+        }
+        last_value_end = i;
+        let after = skip_hspace(bytes, i);
+        if after < limit && bytes[after] == b',' {
+            i = skip_hspace(bytes, after + 1);
+            if i < limit {
+                continue;
+            }
+        }
+        break;
+    }
+    last_value_end
+}
+
+/// Whether a scheme-less token is credential-shaped: it must carry an ASCII
+/// letter and at least one credential tell. The four tells spare ordinary
+/// prose and 2-word PascalCase enum names such as `PermissionDenied` and
+/// `InvalidSignature` (dropping the leading byte leaves only one uppercase
+/// letter in their tail).
+fn is_opaque_auth_credential(token: &[u8]) -> bool {
+    if !token.iter().any(u8::is_ascii_alphabetic) {
+        return false;
+    }
+    let digit = token.iter().any(u8::is_ascii_digit);
+    let punctuation = token
+        .iter()
+        .any(|b| matches!(b, b'_' | b'.' | b'+' | b'/' | b'=' | b'~'));
+    let tail = &token[1..];
+    let mixed_case = tail.iter().filter(|b| b.is_ascii_uppercase()).count() >= 2
+        && tail.iter().filter(|b| b.is_ascii_lowercase()).count() >= 2;
+    let hyphenated = token
+        .windows(3)
+        .any(|w| w[1] == b'-' && w[0].is_ascii_alphanumeric() && w[2].is_ascii_alphanumeric());
+    digit || punctuation || mixed_case || hyphenated
+}
+
+/// The byte end of an ASCII case-insensitive prefix match at `at`, or `None`.
+/// The extended auth-header lane's scheme and header tables are ASCII CI (its
+/// spec's own spelling), so an exotic Unicode fold (`ſ` for `s`, `K` for `k`)
+/// is not a scheme or header letter here, unlike the older lanes'
+/// `starts_with_re_ci` tables.
+fn starts_with_ascii_ci(text: &str, at: usize, needle: &[u8]) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let end = at.checked_add(needle.len())?;
+    (end <= bytes.len() && bytes[at..end].eq_ignore_ascii_case(needle)).then_some(end)
+}
+
+/// The credential span of one `Authorization`/`Proxy-Authorization` value at
+/// `value_start`, or `None`. The structural grammar (RFC 9110 §11.4):
+///
+/// * a closed-table scheme followed by `[ \t]+`: the whole remainder of
+///   a quoted frame masks, while a bare value is either a comma-separated
+///   `#auth-param` list or one single token;
+/// * otherwise one scheme-less `token68` run at a clean boundary (the whole
+///   value inside a quoted frame) that clears [`OPAQUE_AUTH_MIN_BYTES`] plus a
+///   credential tell.
+///
+/// A span that would re-mask the already-masked `***` is refused, so the pass
+/// is a one-round value fixed point.
+fn auth_extended_value(
+    text: &str,
+    value_start: usize,
+    frame: AuthValueFrame,
+) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    // The closed-table scheme plus horizontal whitespace is the cheapest
+    // accept signal, so it is tested before any frame scan happens.
+    if let Some(scheme_end) = AUTH_EXT_SCHEMES
+        .iter()
+        .find_map(|scheme| starts_with_ascii_ci(text, value_start, scheme))
+        && matches!(bytes.get(scheme_end), Some(b' ' | b'\t'))
+    {
+        return known_scheme_credential(text, value_start, scheme_end, frame);
+    }
+    // The opaque branch judges the token run and its credential tells before
+    // it looks at the frame end, so a rejected prefix costs its own bytes and
+    // never a rescan of the rest of the line.
+    let token = opaque_auth_token(bytes, value_start)?;
+    let end = token.1;
+    let whole_value = match frame {
+        AuthValueFrame::Bare => text[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_auth_ext_token_byte(c)),
+        _ => skip_hspace(bytes, end) >= auth_quoted_value_end(text, value_start, frame),
+    };
+    if !whole_value {
+        return None;
+    }
+    checked_auth_span(text, token)
+}
+
+/// The known-scheme arm: the scheme is already matched and followed by
+/// horizontal whitespace at `scheme_end`. A bare value is the comma-separated
+/// `#auth-param` list or one single token; a quoted frame masks whole up to its
+/// closer. A header with no value before the line/record end is not a mask, so
+/// a rejected candidate costs O(1) here rather than a scan of the line.
+fn known_scheme_credential(
+    text: &str,
+    value_start: usize,
+    scheme_end: usize,
+    frame: AuthValueFrame,
+) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let start = skip_hspace(bytes, scheme_end);
+    if start >= bytes.len() || matches!(bytes[start], b'\r' | b'\n') {
+        return None;
+    }
+    let end = match frame {
+        AuthValueFrame::Bare => {
+            // The param-list detector and the list parser must agree. When the
+            // detected prefix does not parse into a list (its first value byte
+            // is one the param value class stops at, such as a `=` right
+            // before a closing bracket in `Basic dXNlcjpwYXNz=)`), the
+            // single-token branch still owns the credential, so a
+            // credential-shaped prefix can never be left whole.
+            let list_end = if looks_like_auth_param(bytes, start) {
+                auth_param_list_end(text, start)
+            } else {
+                start
+            };
+            if list_end > start {
+                list_end
+            } else {
+                value_end(text, start, is_auth_ext_token_byte)?.1
+            }
+        }
+        _ => {
+            let frame_end = auth_quoted_value_end(text, value_start, frame);
+            if start >= frame_end {
+                return None;
+            }
+            frame_end
+        }
+    };
+    checked_auth_span(text, (start, end))
+}
+
+/// Drop a span that is empty or that would re-mask the already-masked `***`,
+/// which is what makes the lane a one-round value fixed point.
+fn checked_auth_span(text: &str, span: (usize, usize)) -> Option<(usize, usize)> {
+    (span.0 < span.1 && &text.as_bytes()[span.0..span.1] != b"***").then_some(span)
+}
+
+/// The scheme-less `token68` run at `value_start`, or `None` when it is absent,
+/// shorter than [`OPAQUE_AUTH_MIN_BYTES`], or carries no credential tell. This
+/// is the cheap half of the opaque branch: it never looks past the run.
+fn opaque_auth_token(bytes: &[u8], value_start: usize) -> Option<(usize, usize)> {
+    let mut i = value_start;
+    while i < bytes.len() && is_b64token_byte(bytes[i]) {
+        i += 1;
+    }
+    if i == value_start {
+        return None;
+    }
+    while i < bytes.len() && bytes[i] == b'=' {
+        i += 1;
+    }
+    let token = &bytes[value_start..i];
+    if token.len() < OPAQUE_AUTH_MIN_BYTES || !is_opaque_auth_credential(token) {
+        return None;
+    }
+    Some((value_start, i))
+}
+
+/// Mask `Authorization` and `Proxy-Authorization` credentials under the closed
+/// 18-scheme table and the structural value grammar (see
+/// [`auth_extended_value`]). Strictly linear: the scan walks the `:` and `=`
+/// delimiters once with a monotonic cursor, a rejected candidate costs one
+/// bounded name match, and an accepted span resumes the scan past its value.
+fn mask_auth_headers_extended_edits(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut edits: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    for delimiter in memchr2_iter(b':', b'=', bytes) {
+        if delimiter < cursor {
+            continue;
+        }
+        let before = skip_hspace_back(bytes, delimiter, cursor);
+        let name_end = skip_quote_frame_back(bytes, before, cursor);
+        let key_had_closing_quote = name_end != before;
+        let Some(name_start) = match_name(&AUTH_EXT_HEADER_NAMES, bytes, name_end, cursor) else {
+            continue;
+        };
+        if !header_left_boundary_ok(bytes, name_start) {
+            continue;
+        }
+        let after = skip_hspace(bytes, delimiter + 1);
+        let (frame, value_start) = match quote_frame_at(bytes, after) {
+            Some((QuoteFrame::Plain(quote), len)) => (AuthValueFrame::Quoted(quote), after + len),
+            Some((QuoteFrame::Escaped(quote), len)) => {
+                (AuthValueFrame::EscapedQuoted(quote), after + len)
+            }
+            None => {
+                let frame = if !key_had_closing_quote
+                    && name_start >= 1
+                    && matches!(bytes[name_start - 1], b'"' | b'\'')
+                    && (name_start == 1 || !is_ascii_word_byte(bytes[name_start - 2]))
+                {
+                    AuthValueFrame::WrapperQuoted(bytes[name_start - 1])
+                } else {
+                    AuthValueFrame::Bare
+                };
+                (frame, after)
+            }
+        };
+        let Some((start, end)) = auth_extended_value(text, value_start, frame) else {
+            continue;
+        };
+        edits.push((start, end));
+        cursor = end;
+    }
+    edits
+}
+
+/// Merge start-sorted, non-overlapping span lists in O(total spans), unioning
+/// strictly overlapping spans (`span.0 < last.1`) while keeping adjacent spans
+/// (`span.0 == last.1`) distinct. A k-way merge (k is the number of selected
+/// scanners, at most three) so a lane combination never folds pairwise.
+fn merge_overlapping_spans(lists: &[&[(usize, usize)]]) -> Vec<(usize, usize)> {
+    for list in lists {
+        debug_assert!(
+            list.iter().all(|&(s, e)| s <= e) && list.windows(2).all(|w| w[0].1 <= w[1].0),
+            "spans must be valid, start-sorted, and non-overlapping"
+        );
+    }
+    let total: usize = lists.iter().map(|list| list.len()).sum();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(total);
+    let mut cursors = vec![0usize; lists.len()];
+    loop {
+        let mut next: Option<(usize, (usize, usize))> = None;
+        for (index, list) in lists.iter().enumerate() {
+            if let Some(&span) = list.get(cursors[index])
+                && next.is_none_or(|best| span.0 < best.1.0)
+            {
+                next = Some((index, span));
+            }
+        }
+        let Some((index, span)) = next else { break };
+        cursors[index] += 1;
         if let Some(last) = merged.last_mut()
             && span.0 < last.1
         {
             last.1 = last.1.max(span.1);
-            return;
+            continue;
         }
         merged.push(span);
-    };
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < left.len() && j < right.len() {
-        if left[i].0 <= right[j].0 {
-            push(left[i]);
-            i += 1;
-        } else {
-            push(right[j]);
-            j += 1;
-        }
-    }
-    for &span in &left[i..] {
-        push(span);
-    }
-    for &span in &right[j..] {
-        push(span);
     }
     merged
 }
 
-/// The combined `auth_headers` + `bare_bearer` pass: both grammars scan the
-/// input independently and overlapping value spans are unioned before splicing,
-/// keeping `auth_headers`' wider span on shared matches while ensuring a
-/// framed header value never hides a following bare-Bearer credential.
-fn mask_auth_bearer(text: &str) -> Cow<'_, str> {
-    let auth = mask_auth_headers_edits(text);
-    let bearer = mask_bare_bearer_edits(text);
-    match (auth.is_empty(), bearer.is_empty()) {
-        (true, true) => Cow::Borrowed(text),
-        (false, true) => splice_edits(text, &auth, "***"),
-        (true, false) => splice_edits(text, &bearer, "***"),
-        (false, false) => {
-            let merged = merge_overlapping_spans(&auth, &bearer);
-            splice_edits(text, &merged, "***")
-        }
+/// The combined auth-header slot: every selected grammar of the family scans
+/// the input independently and the union of their value spans is spliced once.
+/// `auth_headers` keeps its wider span on shared matches, a framed header value
+/// never hides a following bare-Bearer credential, and the extended grammar's
+/// header/scheme set joins both. At most three span lists exist, and a
+/// no-fire pass allocates nothing: each scanner reports an empty `Vec` without
+/// a heap allocation, and only two or more selected lanes need the union.
+fn mask_auth_lanes(
+    text: &str,
+    auth_headers: bool,
+    bare_bearer: bool,
+    auth_headers_extended: bool,
+) -> Cow<'_, str> {
+    let auth = auth_headers.then(|| mask_auth_headers_edits(text));
+    let bearer = bare_bearer.then(|| mask_bare_bearer_edits(text));
+    let extended = auth_headers_extended.then(|| mask_auth_headers_extended_edits(text));
+    let mut lists: [&[(usize, usize)]; 3] = [&[], &[], &[]];
+    let mut selected = 0usize;
+    for spans in [auth.as_deref(), bearer.as_deref(), extended.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        lists[selected] = spans;
+        selected += 1;
+    }
+    match selected {
+        0 => Cow::Borrowed(text),
+        // One scanner's spans are already ordered and non-overlapping, so a
+        // single lane needs no merge pass (and no second buffer).
+        1 => splice_edits(text, lists[0], "***"),
+        _ => splice_edits(text, &merge_overlapping_spans(&lists[..selected]), "***"),
     }
 }
 
@@ -1953,19 +2602,20 @@ fn is_cookie_name_byte(b: u8) -> bool {
 
 /// Whether `pos` is preceded by an odd run of `\` bytes.
 ///
-/// Called only on `:`-anchored header candidates whose non-`\` header-name
+/// Called only on delimiter-anchored header candidates whose non-`\` header-name
 /// bytes strictly separate distinct `pos` values, so the backward `\` runs
 /// are pairwise disjoint and total backward steps stay <= `bytes.len()`.
 fn has_odd_preceding_backslashes(bytes: &[u8], pos: usize) -> bool {
     has_odd_preceding_backslashes_since(bytes, pos, 0)
 }
 
-/// Left boundary for `Set-Cookie` and `Cookie`: rejects ASCII word bytes and
-/// `-` (blocking `my-cookie:`, `X-Cookie:`, `accept_cookie:`, and preventing a
-/// failed `Set-Cookie:` from re-matching `Cookie:`), while recognizing
-/// repr/JSON-escaped line breaks and tabs (`\n`, `\r`, `\t` with odd backslash
-/// parity) as header boundaries in flattened HTTP dumps.
-fn cookie_left_boundary_ok(bytes: &[u8], name_start: usize) -> bool {
+/// Left boundary for a header name in the cookie and extended auth lanes:
+/// rejects ASCII word bytes and `-` (blocking `my-cookie:`, `X-Cookie:`,
+/// `X-Authorization:`, `accept_cookie:`, and preventing a failed
+/// `Set-Cookie:` from re-matching `Cookie:`), while recognizing repr/JSON-escaped
+/// line breaks and tabs (`\n`, `\r`, `\t` with odd backslash parity) as header
+/// boundaries in flattened HTTP dumps.
+fn header_left_boundary_ok(bytes: &[u8], name_start: usize) -> bool {
     if name_start == 0 {
         return true;
     }
@@ -2068,7 +2718,7 @@ fn mask_cookie_headers_edits(text: &str) -> Vec<(usize, usize)> {
         let Some(name_start) = match_name(&COOKIE_HEADER_NAMES, bytes, name_end, cursor) else {
             continue;
         };
-        if !cookie_left_boundary_ok(bytes, name_start) {
+        if !header_left_boundary_ok(bytes, name_start) {
             continue;
         }
         let after_colon = skip_hspace(bytes, colon + 1);
@@ -2514,15 +3164,20 @@ fn is_conninfo_word_byte(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
-/// Which name list the URI-query anchor matches against: `None` (the
-/// rule not selected), `Shared` (`uri_query_creds`, the six shared
-/// credential names), or `Extended` (`uri_query_creds_extended`, the
-/// ops-standard superset).
+/// Which name list and anchor the URI-query arm matches: `None` (the arm not
+/// selected), `Shared` (`uri_query_creds`, the six shared credential names at
+/// a `?`/`&` anchor), `Extended` (`uri_query_creds_extended`, the ops-standard
+/// superset at the same anchor), or `BareExtended` (`uri_query_creds_bare`,
+/// the extended set ALSO at byte 0, the un-anchored leading parameter of a
+/// query-shaped log field such as `key=...`). The modes are ordered by width
+/// and the widest selected one wins for the whole pass, so enabling a wider
+/// lane can never re-expose what a narrower one scrubs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QueryNames {
     None,
     Shared,
     Extended,
+    BareExtended,
 }
 
 /// The longest name in `names` that ends exactly at `name_end`
@@ -2620,14 +3275,14 @@ fn mask_conninfo_creds_edits(
         let name_end = skip_hspace_back(bytes, eq, cursor);
         let mut name_start = None;
         if query != QueryNames::None {
-            let names: &[&str] = if query == QueryNames::Extended {
-                &EXTENDED_PARAM_NAMES
-            } else {
-                &PARAM_NAMES
+            let names: &[&str] = match query {
+                QueryNames::Extended | QueryNames::BareExtended => &EXTENDED_PARAM_NAMES,
+                QueryNames::Shared | QueryNames::None => &PARAM_NAMES,
             };
             name_start = match_name(names, bytes, name_end, cursor);
             if let Some(start) = name_start {
-                let anchored = start > 0 && matches!(&bytes[start - 1], b'?' | b'&');
+                let anchored = (query == QueryNames::BareExtended && start == 0)
+                    || (start > 0 && matches!(&bytes[start - 1], b'?' | b'&'));
                 if !anchored {
                     name_start = None;
                 }
@@ -2878,26 +3533,38 @@ fn scrub_log_text_bounded<'a>(text: &'a str, rules: RuleSet, round_limit: usize)
 /// bounded rounds over this function.
 fn scrub_log_text_once(text: &str, rules: RuleSet) -> Cow<'_, str> {
     let mut owned: Option<String> = None;
-    // One userinfo pass, widest mode winning: the full mask subsumes the
-    // password-only mask, so selecting both cannot mask the same authority
-    // twice and the two modes cannot disagree about which text is userinfo.
+    // One userinfo pass, widest mode winning: the full mask subsumes both
+    // sibling modes, so selecting it cannot mask the same authority twice and
+    // the modes cannot disagree about which text is userinfo. Without it, the
+    // password and passwordless scanners share one fused pass when both are
+    // selected (independent scans, overlap union, one splice).
     if rules.uri_userinfo_full() {
         run_pass(&mut owned, text, mask_uri_userinfo_full);
+    } else if rules.uri_userinfo() && rules.uri_userinfo_passwordless() {
+        run_pass(&mut owned, text, mask_uri_userinfo_with_passwordless);
     } else if rules.uri_userinfo() {
         run_pass(&mut owned, text, mask_uri_userinfo);
+    } else if rules.uri_userinfo_passwordless() {
+        run_pass(&mut owned, text, mask_uri_userinfo_passwordless);
     }
     if rules.pg_detail_lines() {
         run_pass(&mut owned, text, drop_detail_lines);
         run_pass(&mut owned, text, drop_detail_escaped);
     }
-    // One auth-header pass: when both `auth_headers` and the opt-in
-    // `bare_bearer` rule are selected, both grammars scan the input and
-    // overlapping value spans are unioned before splicing.
-    match (rules.auth_headers(), rules.bare_bearer()) {
-        (true, true) => run_pass(&mut owned, text, mask_auth_bearer),
-        (true, false) => run_pass(&mut owned, text, mask_auth_headers),
-        (false, true) => run_pass(&mut owned, text, mask_bare_bearer),
-        (false, false) => {}
+    // One auth-header pass: every selected grammar of the family
+    // (`auth_headers`, the opt-in `bare_bearer`, and the opt-in
+    // `auth_headers_extended`) scans the input independently and overlapping
+    // value spans are unioned before the single splice.
+    if rules.auth_headers() || rules.bare_bearer() || rules.auth_headers_extended() {
+        let src: &str = owned.as_deref().unwrap_or(text);
+        if let Cow::Owned(out) = mask_auth_lanes(
+            src,
+            rules.auth_headers(),
+            rules.bare_bearer(),
+            rules.auth_headers_extended(),
+        ) {
+            owned = Some(out);
+        }
     }
     if rules.cookie_headers() {
         run_pass(&mut owned, text, mask_cookie_headers);
@@ -2911,8 +3578,14 @@ fn scrub_log_text_once(text: &str, rules: RuleSet) -> Cow<'_, str> {
     if rules.presigned_url_sigs() {
         run_pass(&mut owned, text, mask_presigned_url_sigs);
     }
-    if rules.uri_query_creds() || rules.uri_query_creds_extended() || rules.libpq_conninfo_creds() {
-        let query = if rules.uri_query_creds_extended() {
+    if rules.uri_query_creds()
+        || rules.uri_query_creds_extended()
+        || rules.uri_query_creds_bare()
+        || rules.libpq_conninfo_creds()
+    {
+        let query = if rules.uri_query_creds_bare() {
+            QueryNames::BareExtended
+        } else if rules.uri_query_creds_extended() {
             QueryNames::Extended
         } else if rules.uri_query_creds() {
             QueryNames::Shared
@@ -2964,13 +3637,16 @@ pub enum LogRule {
     PemKeyTruncated,
     UriUserinfoFull,
     BareBearer,
+    UriQueryCredsBare,
+    AuthHeadersExtended,
+    UriUserinfoPasswordless,
 }
 
 impl LogRule {
     /// Every rule, in name order: the index-aligned twin of
     /// [`LOG_RULES_ALL_NAMES`], so a name parse cannot drift from the
     /// published tuple.
-    pub const ALL: [LogRule; 14] = [
+    pub const ALL: [LogRule; 17] = [
         LogRule::UriUserinfo,
         LogRule::PgDetailLines,
         LogRule::AuthHeaders,
@@ -2985,6 +3661,9 @@ impl LogRule {
         LogRule::PemKeyTruncated,
         LogRule::UriUserinfoFull,
         LogRule::BareBearer,
+        LogRule::UriQueryCredsBare,
+        LogRule::AuthHeadersExtended,
+        LogRule::UriUserinfoPasswordless,
     ];
 
     /// The rule one of [`LOG_RULES_ALL_NAMES`] names.
@@ -3013,6 +3692,9 @@ impl LogRule {
             Self::SecretTokens => RuleSet::SECRET_TOKENS,
             Self::PemKeyTruncated => RuleSet::PEM_KEY_TRUNCATED,
             Self::BareBearer => RuleSet::BARE_BEARER,
+            Self::UriQueryCredsBare => RuleSet::URI_QUERY_CREDS_BARE,
+            Self::AuthHeadersExtended => RuleSet::AUTH_HEADERS_EXTENDED,
+            Self::UriUserinfoPasswordless => RuleSet::URI_USERINFO_PASSWORDLESS,
         }
     }
 
@@ -3047,7 +3729,9 @@ impl LogRule {
             }
             Self::UriUserinfo => mask_uri_userinfo_edits(text),
             Self::UriUserinfoFull => mask_uri_userinfo_full_edits(text),
+            Self::UriUserinfoPasswordless => mask_uri_userinfo_passwordless_edits(text),
             Self::AuthHeaders => mask_auth_headers_edits(text),
+            Self::AuthHeadersExtended => mask_auth_headers_extended_edits(text),
             Self::BareBearer => mask_bare_bearer_edits(text),
             Self::CookieHeaders => mask_cookie_headers_edits(text),
             Self::OauthTokens => mask_oauth_tokens_edits(text),
@@ -3056,6 +3740,9 @@ impl LogRule {
             Self::UriQueryCreds => mask_conninfo_creds_edits(text, QueryNames::Shared, false),
             Self::UriQueryCredsExtended => {
                 mask_conninfo_creds_edits(text, QueryNames::Extended, false)
+            }
+            Self::UriQueryCredsBare => {
+                mask_conninfo_creds_edits(text, QueryNames::BareExtended, false)
             }
             Self::LibpqConninfoCreds => mask_conninfo_creds_edits(text, QueryNames::None, true),
             Self::SecretTokens => secret_spans(text, crate::secret_impl::SECRET_RULES_DEFAULT),
@@ -3162,12 +3849,14 @@ mod tests {
         // One text every rule fires somewhere in.
         let text = "postgres://u:pw@h/db\nDETAIL: row\n\
                     Authorization: Bearer abcdef123456\n\
+                    Proxy-Authorization: Basic dXNlcjpwYXNz\n\
                     Cookie: sid=abc; theme=dark\n\
                     access_token=abc\n\
                     eyJabcdefghij.eyJabcdefghij.abcdefghij\n\
                     ?X-Amz-Signature=abcdef&password=p1\n\
                     host=h password=p2 AKIAABCDEFGHIJKLMNOP\n\
-                    -----BEGIN PRIVATE KEY-----\nabc";
+                    -----BEGIN PRIVATE KEY-----\nabc\n\
+                    https://token@host key=abc";
         for rule in LogRule::ALL {
             let set = rule.rule_set();
             let fired = scrub_log_text(text, set) != text;
@@ -4444,7 +5133,7 @@ mod tests {
     #[test]
     fn the_rule_presets_select_the_documented_sets() {
         // The default is exactly the eleven high-precision bits; ALL adds the
-        // three opt-in lanes and nothing else.
+        // six opt-in lanes and nothing else.
         let default_bits = RuleSet::URI_USERINFO.0
             | RuleSet::PG_DETAIL_LINES.0
             | RuleSet::AUTH_HEADERS.0
@@ -4463,13 +5152,23 @@ mod tests {
                 | RuleSet::PEM_KEY_TRUNCATED.0
                 | RuleSet::URI_USERINFO_FULL.0
                 | RuleSet::BARE_BEARER.0
+                | RuleSet::URI_QUERY_CREDS_BARE.0
+                | RuleSet::AUTH_HEADERS_EXTENDED.0
+                | RuleSet::URI_USERINFO_PASSWORDLESS.0
         );
         assert_eq!(LOG_RULES_DEFAULT_NAMES.len(), 11);
-        assert_eq!(LOG_RULES_ALL_NAMES.len(), 14);
+        assert_eq!(LOG_RULES_ALL_NAMES.len(), 17);
         assert_eq!(LOG_RULES_ALL_NAMES[..11], LOG_RULES_DEFAULT_NAMES);
         assert_eq!(
             LOG_RULES_ALL_NAMES[11..],
-            ["pem_key_truncated", "uri_userinfo_full", "bare_bearer"],
+            [
+                "pem_key_truncated",
+                "uri_userinfo_full",
+                "bare_bearer",
+                "uri_query_creds_bare",
+                "auth_headers_extended",
+                "uri_userinfo_passwordless",
+            ],
             "the opt-in lanes are appended last"
         );
         for name in LOG_RULES_ALL_NAMES {
@@ -5214,18 +5913,22 @@ mod tests {
             assert_eq!(scrub(text, RuleSet::ALL), want, "{text:?}");
         }
         // `merge_overlapping_spans` unions strict overlaps and keeps adjacent
-        // spans distinct.
+        // spans distinct, over any number of sorted span lists.
         assert_eq!(
-            merge_overlapping_spans(&[(0, 5), (10, 15)], &[(5, 10)]),
+            merge_overlapping_spans(&[&[(0, 5), (10, 15)], &[(5, 10)]]),
             vec![(0, 5), (5, 10), (10, 15)]
         );
         assert_eq!(
-            merge_overlapping_spans(&[(0, 8)], &[(4, 12)]),
+            merge_overlapping_spans(&[&[(0, 8)], &[(4, 12)]]),
             vec![(0, 12)]
         );
         assert_eq!(
-            merge_overlapping_spans(&[(2, 10)], &[(2, 6), (12, 16)]),
+            merge_overlapping_spans(&[&[(2, 10)], &[(2, 6), (12, 16)]]),
             vec![(2, 10), (12, 16)]
+        );
+        assert_eq!(
+            merge_overlapping_spans(&[&[(0, 4)], &[(2, 6)], &[(10, 12), (12, 14)]]),
+            vec![(0, 6), (10, 12), (12, 14)]
         );
     }
 
@@ -5471,5 +6174,277 @@ mod tests {
         );
         // The opt-in bare-hex lane is not part of the log chain's set.
         assert_eq!(scrub(sha, RuleSet::ALL), sha);
+    }
+
+    #[test]
+    fn bare_query_credentials_mask_at_byte_zero_and_nowhere_else() {
+        // The extended key set at a byte-0 anchor: an index-0 parameter of a
+        // query-shaped log field masks, and the `?`/`&` anchors keep working.
+        for (text, want) in [
+            ("key=x", "key=***"),
+            ("token=x&auth=y", "token=***&auth=***"),
+            ("AUTH=x", "AUTH=***"),
+            ("?key=x", "?key=***"),
+            ("a=1&key=x", "a=1&key=***"),
+            // The extended value grammar still applies: `[ \t]*` around the
+            // `=`, quoted and unquoted legs, and `;` is value content, never a
+            // parameter separator.
+            ("key = 'a b'", "key = ***"),
+            ("key=x;token=y", "key=***"),
+            // An HTML-escaped separator is not a `&` anchor: `&amp;token` is
+            // value tail, so only the byte-0 name masks.
+            ("key=x&amp;token=y", "key=***&amp;token=y"),
+        ] {
+            assert_eq!(scrub(text, RuleSet::URI_QUERY_CREDS_BARE), want, "{text:?}");
+        }
+        // Byte 0, `?`, and `&` are the only anchors: never after whitespace or
+        // a newline, no percent-decoding, no `&amp;` or `;` splitting, and an
+        // empty value is not a mask.
+        for text in [" key=x", "\nkey=x", "x=1 key=x", "%6bey=x", "key="] {
+            assert_eq!(scrub(text, RuleSet::URI_QUERY_CREDS_BARE), text, "{text:?}");
+        }
+        // The narrow lanes stay byte-pinned and the bare lane is opt-in; the
+        // widest selected query mode wins the whole pass, so selecting the bare
+        // lane never re-exposes a name a narrower lane scrubs.
+        assert_eq!(scrub("key=x", RuleSet::URI_QUERY_CREDS_EXTENDED), "key=x");
+        assert_eq!(scrub("key=x", RuleSet::DEFAULT), "key=x");
+        assert_eq!(scrub("key=x", RuleSet::ALL), "key=***");
+        assert_eq!(
+            scrub(
+                "key=x",
+                RuleSet::URI_QUERY_CREDS | RuleSet::URI_QUERY_CREDS_BARE
+            ),
+            "key=***"
+        );
+    }
+
+    #[test]
+    fn passwordless_userinfo_masks_only_a_colon_free_authority() {
+        for (text, want) in [
+            ("https://token@host", "https://***@host"),
+            (
+                "postgres://worker@db.internal:5432/prod",
+                "postgres://***@db.internal:5432/prod",
+            ),
+            ("https://token@h/path?x=1", "https://***@h/path?x=1"),
+        ] {
+            assert_eq!(
+                scrub(text, RuleSet::URI_USERINFO_PASSWORDLESS),
+                want,
+                "{text:?}"
+            );
+        }
+        // Every `user:password@host` shape keeps its colon before the last `@`,
+        // so the password rule owns it and this lane adds nothing; an empty
+        // authority has no userinfo byte at all.
+        for text in [
+            "https://user:pass@host",
+            "https://u:p@ss@host",
+            "https://user@contoso.com:pass@host",
+            "https://:@host",
+            "https://@host",
+            "https://example.com:8080/api",
+        ] {
+            assert_eq!(
+                scrub(text, RuleSet::URI_USERINFO_PASSWORDLESS),
+                text,
+                "{text:?}"
+            );
+        }
+        // Opt-in, and fused with the password rule into one chain stage when
+        // both are selected.
+        assert_eq!(
+            scrub("https://token@host", RuleSet::DEFAULT),
+            "https://token@host"
+        );
+        assert_eq!(
+            scrub("https://token@host", RuleSet::ALL),
+            "https://***@host"
+        );
+        assert_eq!(
+            scrub(
+                "https://token@h postgres://u:pw@h",
+                RuleSet::URI_USERINFO | RuleSet::URI_USERINFO_PASSWORDLESS
+            ),
+            "https://***@h postgres://u:***@h"
+        );
+        // Every non-empty selection of the three userinfo modes settles in
+        // one round, including the fused and widest-mode combinations.
+        let password = RuleSet::URI_USERINFO;
+        let full = RuleSet::URI_USERINFO_FULL;
+        let passwordless = RuleSet::URI_USERINFO_PASSWORDLESS;
+        for rules in [
+            password,
+            full,
+            passwordless,
+            password | full,
+            password | passwordless,
+            full | passwordless,
+            password | full | passwordless,
+        ] {
+            for text in [
+                "https://token@h postgres://u:pw@db",
+                "https://u:p@ss@h https://user@contoso.com:pass@h",
+                "https://token@h\\nDETAIL:x@h",
+                "https://user:pass\\nDETAIL:x@h",
+                "https://@h https://:@h https://example.com:8080/api",
+            ] {
+                let once = scrub_log_text_once(text, rules);
+                assert_eq!(scrub_log_text_once(&once, rules), once, "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn auth_headers_extended_parses_the_structural_value_grammar() {
+        // The closed 18-scheme table, both header names, and the structural
+        // `#auth-param` / single-token / opaque value arms.
+        for (text, want) in [
+            (
+                "Authorization: Bearer abcdef123456",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Proxy-Authorization: Basic dXNlcjpwYXNz",
+                "Proxy-Authorization: Basic ***",
+            ),
+            (
+                "Authorization: SCRAM-SHA-256 abcdef123456",
+                "Authorization: SCRAM-SHA-256 ***",
+            ),
+            (
+                "Authorization: vapid abcdef123456",
+                "Authorization: vapid ***",
+            ),
+            (
+                "Authorization: AWS4-HMAC-SHA256 Credential=AKIA/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range, Signature=abc",
+                "Authorization: AWS4-HMAC-SHA256 ***",
+            ),
+            (
+                "Authorization: Digest username=\"Mufasa\", realm=\"x\", response=\"abc\"",
+                "Authorization: Digest ***",
+            ),
+            // The flattened-log spelling: escaped quotes in a BARE parameter
+            // list. The structural detector accepts the escaped opening quote,
+            // so the parser must consume that value or the parameter's content
+            // would survive. The same holds for a later escaped parameter
+            // after an unquoted one, for an inner escaped quote, and for an
+            // unclosed value (which fails closed at the line end).
+            (
+                r#"Authorization: Digest username=\"Mufasa\", realm=\"x\""#,
+                "Authorization: Digest ***",
+            ),
+            (
+                r#"Authorization: Digest algo=MD5, username=\"bob\""#,
+                "Authorization: Digest ***",
+            ),
+            (
+                r#"Authorization: Digest username=\"a\\\"b\", realm=\"x\""#,
+                "Authorization: Digest ***",
+            ),
+            (
+                r#"Authorization: Digest username=\"bob"#,
+                "Authorization: Digest ***",
+            ),
+            (
+                r#"Authorization: Digest username=\"abcdef", realm=\"x\""#,
+                "Authorization: Digest ***",
+            ),
+            (
+                r#"Authorization: Digest username=\"bob\" status=200"#,
+                "Authorization: Digest *** status=200",
+            ),
+            // A token68 run (`abc==`) is never misread as a parameter list.
+            ("Authorization: Basic abc==", "Authorization: Basic ***"),
+            // A credential that ends at a stop byte the param value class
+            // rejects (`dXNlcjpwYXNz=` right before a repr closer) still masks:
+            // the param detector and the param parser disagree here, and the
+            // single-token branch owns the value.
+            (
+                "Authorization: Basic dXNlcjpwYXNz=)",
+                "Authorization: Basic ***)",
+            ),
+            // `:` is admitted in a bare token so an account-scoped key masks.
+            (
+                "Authorization: ApiKey acct:secret123",
+                "Authorization: ApiKey ***",
+            ),
+            // The opaque scheme-less branch needs the whole quoted value.
+            ("Authorization: abcdefghijklmnop1234", "Authorization: ***"),
+            (
+                "Authorization: Bearer abcdef123456 status=200",
+                "Authorization: Bearer *** status=200",
+            ),
+            // All four value frames.
+            (
+                "\"Authorization\": \"Bearer abcdef123456\"",
+                "\"Authorization\": \"Bearer ***\"",
+            ),
+            (
+                "'Authorization': 'Bearer abcdef123456'",
+                "'Authorization': 'Bearer ***'",
+            ),
+            (
+                "\\\"Authorization\\\": \\\"Bearer abcdef123456\\\"",
+                "\\\"Authorization\\\": \\\"Bearer ***\\\"",
+            ),
+            (
+                "curl -H 'Authorization: Bearer abcdef'",
+                "curl -H 'Authorization: Bearer ***'",
+            ),
+            // The one-round fixed point: an already-masked value is left alone.
+            ("Authorization: Bearer ***", "Authorization: Bearer ***"),
+        ] {
+            assert_eq!(
+                scrub(text, RuleSet::AUTH_HEADERS_EXTENDED),
+                want,
+                "{text:?}"
+            );
+        }
+        // Spared: prose, 2-word PascalCase enums, a hyphen-prefixed header
+        // name, and a challenge header whose parameters are not a credential.
+        for text in [
+            "Authorization: unable to authenticate",
+            "Authorization: InvalidSignature",
+            "Authorization: PermissionDenied",
+            "X-Authorization: Bearer abcdef123456",
+            "WWW-Authenticate: Bearer realm=\"admin\"",
+            "Authorization: Bearer",
+        ] {
+            assert_eq!(
+                scrub(text, RuleSet::AUTH_HEADERS_EXTENDED),
+                text,
+                "{text:?}"
+            );
+        }
+        // Opt-in; the standalone `auth_headers` lane keeps its narrower span.
+        assert_eq!(
+            scrub("Authorization: Bearer abcdef123456", RuleSet::DEFAULT),
+            "Authorization: Bearer ***"
+        );
+        assert_eq!(
+            scrub("Authorization: abcdefghijklmnop1234", RuleSet::AUTH_HEADERS),
+            "Authorization: abcdefghijklmnop1234"
+        );
+        assert_eq!(
+            scrub("Authorization: abcdefghijklmnop1234", RuleSet::ALL),
+            "Authorization: ***"
+        );
+        // The three lanes merge by overlap union in one chain stage, and the
+        // extended grammar's quoted value masks whole.
+        assert_eq!(
+            scrub(
+                "Authorization: Bearer Bearer ab1234",
+                RuleSet::AUTH_HEADERS | RuleSet::BARE_BEARER
+            ),
+            "Authorization: Bearer *** ***"
+        );
+        assert_eq!(
+            scrub(
+                "\"Authorization\": \"Bearer Bearer ab1234\"",
+                RuleSet::AUTH_HEADERS | RuleSet::BARE_BEARER | RuleSet::AUTH_HEADERS_EXTENDED
+            ),
+            "\"Authorization\": \"Bearer ***\""
+        );
     }
 }

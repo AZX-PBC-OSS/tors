@@ -387,17 +387,28 @@ def scrub_secrets_report(
 # uri_userinfo_full is selected: the WHOLE userinfo segment masks
 # (scheme://***@host), so passwordless scheme://token@host authorities mask
 # too, and selecting uri_userinfo alongside it changes nothing (widest mode
-# wins). The auth-header pass combines `auth_headers` with the opt-in
+# wins). A passwordless authority's bare token is its own opt-in lane,
+# uri_userinfo_passwordless: it masks scheme://token@host when no `:`
+# precedes the last `@`, and runs fused with uri_userinfo (independent
+# scans, overlap union) when both are selected. The auth-header pass
+# combines `auth_headers` with the opt-in
 # bare_bearer rule (a token-shaped bare Bearer <token> value: RFC 6750
 # b64token run, clean right boundary excluding `:`, assignment-anchor and
-# escaped-quote frame guards, and a strong or hyphenated shape guard): when
-# both are selected, both grammars scan the
-# input and overlapping value spans are unioned before splicing, keeping
+# escaped-quote frame guards, and a strong or hyphenated shape guard) and
+# the opt-in auth_headers_extended rule (Authorization and
+# Proxy-Authorization under the closed 18-scheme table and the structural
+# RFC 9110 #auth-param / opaque-token value grammar, all four value
+# frames): every selected grammar scans the
+# input and the union of their value spans is spliced, keeping
 # `auth_headers`' wider span on shared matches while ensuring a framed header
 # value never hides a following bare-Bearer credential (without touching
-# log:auth_headers' pinned standalone contract). "all" and LOG_RULES_ALL
-# add the opt-in pem_key_truncated, uri_userinfo_full, and bare_bearer
-# lanes. A sequence selects exactly its names; [] is the
+# log:auth_headers' pinned standalone contract). The opt-in
+# uri_query_creds_bare rule widens the same conninfo pass's query anchor to
+# byte 0, so an index-0 key=/token=/auth=/pw=/secret= masks too. "all" and
+# LOG_RULES_ALL add the six opt-in lanes: pem_key_truncated,
+# uri_userinfo_full, bare_bearer, uri_query_creds_bare,
+# auth_headers_extended, and uri_userinfo_passwordless. A sequence selects
+# exactly its names; [] is the
 # identity; duplicates dedupe. An unknown name raises ValueError naming
 # the accepted set; an unknown string preset raises ValueError naming the
 # two presets. SECURITY POLICY: the
@@ -438,7 +449,9 @@ def scrub_log_text(
 # The `scrub_log_text` rule presets, in published name order: the exact
 # membership `rules=None`/`rules="default"` (= LOG_RULES_DEFAULT) and
 # `rules="all"` (= LOG_RULES_ALL, which adds the opt-in
-# `pem_key_truncated` / `uri_userinfo_full` / `bare_bearer` lanes)
+# `pem_key_truncated` / `uri_userinfo_full` / `bare_bearer` /
+# `uri_query_creds_bare` / `auth_headers_extended` /
+# `uri_userinfo_passwordless` lanes)
 # select.
 # Passing a preset tuple back as `rules=` selects the same set.
 LOG_RULES_DEFAULT: tuple[LogRuleName, ...]

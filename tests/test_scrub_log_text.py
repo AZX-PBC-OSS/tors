@@ -30,6 +30,12 @@ What this gate pins, oracle-derived literal by literal:
   ``scheme://token@host`` authorities mask too. Shares ONE pass with
   ``uri_userinfo`` (widest mode wins), and the escaped ``DETAIL:`` marker
   truncates the mask fail-closed only after a real userinfo candidate.
+- uri_userinfo_passwordless (opt-in): a passwordless
+  ``scheme://token@host`` authority masks its token (``scheme://***@host``)
+  iff the last ``@`` sits past the authority start and no ``:`` precedes it
+  in the authority, so every ``user:password@host`` shape stays with
+  ``uri_userinfo``. Fused with ``uri_userinfo`` into one chain stage
+  (independent scans, overlap union) when both are selected.
 - auth_headers / cookie_headers / oauth_tokens / jwt_tokens /
   presigned_url_sigs: the five protocol credential shapes. Each preserves the
   non-secret frame (header name, scheme, key, delimiter) and masks only the
@@ -37,6 +43,18 @@ What this gate pins, oracle-derived literal by literal:
   ``Authorization: Bearer eyJ...`` keeps its frame, and ``cookie_headers``
   masks cookie values whole before ``oauth_tokens``, ``jwt_tokens``, conninfo,
   and ``secret_tokens``.
+- auth_headers_extended (opt-in): ``Authorization`` and
+  ``Proxy-Authorization`` only, under the closed 18-scheme table (the 14 IANA
+  HTTP Authentication Schemes plus ``Token``/``ApiKey``/``NTLM``/
+  ``AWS4-HMAC-SHA256``) and the structural RFC 9110 §11.4 value grammar: a
+  known scheme plus horizontal whitespace, then either a comma-separated
+  ``#auth-param`` list or a single token (``Basic abc==`` is never misread as
+  a parameter list, ``ApiKey acct:secret123`` masks whole), or a scheme-less
+  opaque ``token68`` run of at least 16 bytes at a clean boundary (the whole
+  value inside a quoted frame) that carries a credential tell. All four value
+  frames are honoured, the
+  hyphen-prefixed header names are rejected, and an already-masked ``***``
+  value is left alone.
 - bare_bearer (opt-in): a token-shaped bare ``Bearer <token>`` span masks to
   ``Bearer ***``, covering the short and digit-free credentials
   ``auth_headers``' conservative bare-scheme guard spares. The wider shape is
@@ -63,13 +81,16 @@ What this gate pins, oracle-derived literal by literal:
   tradeoffs: a sentence-initial ``Bearer non-transferable`` masks, while
   lowercase prose (``bearer status-secret``) and a plain single word
   (``Bearer secretword``) do not.
-- uri_query_creds / uri_query_creds_extended / libpq_conninfo_creds: the
+- uri_query_creds / uri_query_creds_extended / uri_query_creds_bare /
+  libpq_conninfo_creds: the
   shared and extended credential connection
-  parameters, ONE pass under three names (the anchor grammars and key sets
+  parameters, ONE pass under four names (the anchor grammars and key sets
   of the live
-  chain's single combined regex): ``[?&]name=value`` and the libpq keyword
-  form ``name[ \\t]*=[ \\t]*value`` (a non-``[A-Za-z0-9_]`` char — or text
-  start — before the name). Names are the six shared credential parameters
+  chain's single combined regex): ``[?&]name=value``, the libpq keyword
+  form ``name[ \\t]*=[ \\t]*value`` (a non-``[A-Za-z0-9_]`` char, or text
+  start, before the name), and, under the opt-in ``uri_query_creds_bare``
+  name, the extended key set at byte 0 too. Names are the six shared
+  credential parameters
   (``aws_secret_access_key``/``password``/``passphrase``/``passwd``/``pwd``/
   ``sslpassword``) matched
   CASE-INSENSITIVELY (0.7.0 matched exact lowercase and shipped every other
@@ -94,7 +115,9 @@ What this gate pins, oracle-derived literal by literal:
   fail-closed escaped-DETAIL boundary so neither a password nor a DETAIL
   payload leaks), duplicates dedupe, caller order is irrelevant.
   ``rules=None`` is ``LOG_RULES_DEFAULT`` (eleven rules); ``LOG_RULES_ALL``
-  adds ``pem_key_truncated``, ``uri_userinfo_full``, and ``bare_bearer``.
+  adds the six opt-in lanes: ``pem_key_truncated``, ``uri_userinfo_full``,
+  ``bare_bearer``, ``uri_query_creds_bare``, ``auth_headers_extended``, and
+  ``uri_userinfo_passwordless``.
 - identity return: ``scrub_log_text(s, rules) is s`` exactly when no rule
   fires in any round — including the ``***`` fixed points, where a rule
   fires but the spliced output equals the input: those return a fresh,
@@ -165,9 +188,12 @@ EXTENDED_RULE_NAMES = (
 PG = ["pg_detail_lines"]
 URI_USER = ["uri_userinfo"]
 URI_USER_FULL = ["uri_userinfo_full"]
+URI_USER_PASSWORDLESS = ["uri_userinfo_passwordless"]
 URI_QUERY = ["uri_query_creds"]
+URI_QUERY_BARE = ["uri_query_creds_bare"]
 LIBPQ = ["libpq_conninfo_creds"]
 AUTH = ["auth_headers"]
+AUTH_EXTENDED = ["auth_headers_extended"]
 BARE_BEARER = ["bare_bearer"]
 COOKIE = ["cookie_headers"]
 OAUTH = ["oauth_tokens"]
@@ -570,6 +596,83 @@ class TestUriUserinfoFull:
         assert scrub_log_text(fail_chain, URI_USER_FULL) is fail_chain
 
 
+class TestUriUserinfoPasswordless:
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("https://token@host", "https://***@host"),
+            (
+                "postgres://worker@db.internal:5432/prod",
+                "postgres://***@db.internal:5432/prod",
+            ),
+            # A bare authority token is a credential wherever it sits in the
+            # URL: the authority, then the path and query, stay verbatim.
+            ("https://token@h/path?x=1#f", "https://***@h/path?x=1#f"),
+            ("https://token@", "https://***@"),
+        ],
+    )
+    def test_a_passwordless_authority_token_masks(
+        self, text: str, expected: str
+    ) -> None:
+        assert scrub_log_text(text, URI_USER_PASSWORDLESS) == expected
+        assert reference_scrub_log_text(text, URI_USER_PASSWORDLESS) == expected
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # A colon before the last `@` belongs to the password rule.
+            "https://user:pass@host",
+            "https://u:p@ss@host",
+            "https://user@contoso.com:pass@host",
+            "https://:@host",
+            # No userinfo byte at all, and a host:port authority is not
+            # passwordless userinfo.
+            "https://@host",
+            "https://example.com:8080/api",
+            # No `://` authority.
+            "mailto:a@b",
+        ],
+    )
+    def test_passworded_and_empty_authorities_are_spared(self, text: str) -> None:
+        assert scrub_log_text(text, URI_USER_PASSWORDLESS) is text
+        assert reference_scrub_log_text(text, URI_USER_PASSWORDLESS) == text
+
+    def test_the_rule_is_opt_in(self) -> None:
+        text = "https://token@host"
+        assert scrub_log_text(text) is text
+        assert scrub_log_text(text, URI_USER) is text
+        assert scrub_log_text(text, URI_USER_FULL) == "https://***@host"
+        assert scrub_log_text(text, URI_USER_PASSWORDLESS) == "https://***@host"
+        assert scrub_log_text(text, LOG_RULES_ALL) == "https://***@host"
+        assert "uri_userinfo_passwordless" not in LOG_RULES_DEFAULT
+        assert "uri_userinfo_passwordless" in LOG_RULES_ALL
+
+    def test_an_escaped_detail_marker_truncates_a_passwordless_authority(self) -> None:
+        text = "https://token@h\\nDETAIL:x@h"
+        expected = "https://***\\nDETAIL:x@h"
+        assert scrub_log_text(text, URI_USER_PASSWORDLESS) == expected
+        assert reference_scrub_log_text(text, URI_USER_PASSWORDLESS) == expected
+        assert scrub_log_text(text, URI_USER_PASSWORDLESS + PG) == "https://***"
+        # Without an authority `@` before the marker, a password-shaped
+        # authority is not an independent passwordless match.
+        passworded = "https://user:pass\\nDETAIL:x@h"
+        assert scrub_log_text(passworded, URI_USER_PASSWORDLESS) is passworded
+
+    def test_the_fused_pass_masks_a_password_and_a_token_in_one_call(self) -> None:
+        text = "https://token@h postgres://u:pw@h and token@host"
+        fused = URI_USER + URI_USER_PASSWORDLESS
+        assert scrub_log_text(text, fused) == (
+            "https://***@h postgres://u:***@h and token@host"
+        )
+        assert reference_scrub_log_text(text, fused) == (
+            "https://***@h postgres://u:***@h and token@host"
+        )
+        # Widest mode wins, so the full lane subsumes both siblings.
+        assert scrub_log_text(text, [*fused, "uri_userinfo_full"]) == (
+            "https://***@h postgres://***@h and token@host"
+        )
+
+
 class TestUriQueryCreds:
     def test_all_four_names_are_masked_name_preserved(self) -> None:
         assert scrub_log_text("?password=x&passphrase=y&passwd=z&pwd=w") == (
@@ -906,6 +1009,67 @@ class TestUriQueryCredsExtended:
             assert scrub_log_text(f"?{name}=s3cretVal99&x=1") == f"?{name}=***&x=1"
 
 
+class TestUriQueryCredsBare:
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("key=x", "key=***"),
+            ("token=x&auth=y", "token=***&auth=***"),
+            ("AUTH=x", "AUTH=***"),
+            ("api_key=x", "api_key=***"),
+            ("password=x", "password=***"),
+            ("?key=x", "?key=***"),
+            ("a=1&key=x", "a=1&key=***"),
+            # The extended value grammar is the same one: `[ \t]*` around the
+            # `=`, quoted and unquoted values, and `;` is value content.
+            ("key = 'a b'", "key = ***"),
+            ("key=x;token=y", "key=***"),
+        ],
+    )
+    def test_the_extended_key_set_masks_at_a_bare_anchor(
+        self, text: str, expected: str
+    ) -> None:
+        assert scrub_log_text(text, URI_QUERY_BARE) == expected
+        assert reference_scrub_log_text(text, URI_QUERY_BARE) == expected
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # Byte 0, `?`, and `&` are the only anchors.
+            " key=x",
+            "\nkey=x",
+            "x=1 key=x",
+            # No percent-decoding, and an empty value is not a mask.
+            "%6bey=x",
+            "key=",
+        ],
+    )
+    def test_a_non_anchored_or_empty_parameter_stays(self, text: str) -> None:
+        assert scrub_log_text(text, URI_QUERY_BARE) is text
+        assert reference_scrub_log_text(text, URI_QUERY_BARE) == text
+
+    def test_the_rule_is_opt_in_and_the_narrow_lanes_stay_pinned(self) -> None:
+        assert scrub_log_text("key=x") == "key=x"
+        assert scrub_log_text("key=x", URI_QUERY) == "key=x"
+        assert scrub_log_text("key=x", ["uri_query_creds_extended"]) == "key=x"
+        assert scrub_log_text("key=x", URI_QUERY_BARE) == "key=***"
+        assert scrub_log_text("key=x", LOG_RULES_ALL) == "key=***"
+        assert "uri_query_creds_bare" not in LOG_RULES_DEFAULT
+        assert "uri_query_creds_bare" in LOG_RULES_ALL
+        # The widest selected query mode wins the whole pass, so naming the
+        # bare lane never re-exposes a name a narrower lane scrubs.
+        both = ["uri_query_creds", "uri_query_creds_bare"]
+        assert scrub_log_text("key=x", both) == "key=***"
+        assert reference_scrub_log_text("key=x", both) == "key=***"
+        with_lookbehind = URI_QUERY_BARE + LIBPQ
+        assert scrub_log_text("key=x password=y", with_lookbehind) == (
+            "key=*** password=***"
+        )
+        assert reference_scrub_log_text("key=x password=y", with_lookbehind) == (
+            "key=*** password=***"
+        )
+
+
 class TestAuthHeaders:
     def test_raw_header_preserves_the_prefix_and_masks_the_value(self) -> None:
         assert scrub_log_text("Authorization: Bearer abc.def-123", AUTH) == (
@@ -1182,12 +1346,13 @@ class TestBareBearer:
         assert scrub_log_text(text, AUTH) == "Authorization: Bearer *** Bearer ab1234"
 
     @pytest.mark.parametrize(
-        ("text", "auth_only", "bearer_only", "combined", "secret"),
+        ("text", "auth_only", "bearer_only", "combined", "all_rules", "secret"),
         [
             (
                 "Authorization: Bearer Bearer ab1234",
                 "Authorization: Bearer *** ab1234",
                 "Authorization: Bearer Bearer ***",
+                "Authorization: Bearer *** ***",
                 "Authorization: Bearer *** ***",
                 "ab1234",
             ),
@@ -1196,12 +1361,14 @@ class TestBareBearer:
                 "Authorization: Token *** status-secret",
                 "Authorization: Token Bearer ***",
                 "Authorization: Token *** ***",
+                "Authorization: Token *** ***",
                 "status-secret",
             ),
             (
                 "Authorization: Basic Bearer ab1234",
                 "Authorization: Basic *** ab1234",
                 "Authorization: Basic Bearer ***",
+                "Authorization: Basic *** ***",
                 "Authorization: Basic *** ***",
                 "ab1234",
             ),
@@ -1210,13 +1377,18 @@ class TestBareBearer:
                 "Authorization: Bearer ***\tab1234",
                 "Authorization: Bearer Bearer\t***",
                 "Authorization: Bearer ***\t***",
+                "Authorization: Bearer ***\t***",
                 "ab1234",
             ),
+            # A quoted value is one credential to the extended grammar, so
+            # `LOG_RULES_ALL` masks the whole frame value rather than the two
+            # separate Bearer tokens the bare lane alone would find.
             (
                 '"Authorization": "Bearer Bearer ab1234"',
                 '"Authorization": "Bearer *** ab1234"',
                 '"Authorization": "Bearer Bearer ***"',
                 '"Authorization": "Bearer *** ***"',
+                '"Authorization": "Bearer ***"',
                 "ab1234",
             ),
             (
@@ -1224,12 +1396,14 @@ class TestBareBearer:
                 "'Authorization': 'Bearer *** status-secret'",
                 "'Authorization': 'Bearer Bearer ***'",
                 "'Authorization': 'Bearer *** ***'",
+                "'Authorization': 'Bearer ***'",
                 "status-secret",
             ),
             (
                 "Authorization: Bearer (Bearer ab1234)",
                 "Authorization: Bearer *** ab1234)",
                 "Authorization: Bearer (Bearer ***)",
+                "Authorization: Bearer *** ***)",
                 "Authorization: Bearer *** ***)",
                 "ab1234",
             ),
@@ -1238,12 +1412,14 @@ class TestBareBearer:
                 "Authorization: Bearer *** Bearer ab1234",
                 "Authorization: Bearer Bearer Bearer ***",
                 "Authorization: Bearer *** Bearer ***",
+                "Authorization: Bearer *** Bearer ***",
                 "ab1234",
             ),
             (
                 "Bearer ab1234)abcdefghijklmnop",
                 "Bearer ***",
                 "Bearer ***)abcdefghijklmnop",
+                "Bearer ***",
                 "Bearer ***",
                 "abcdefghijklmnop",
             ),
@@ -1255,6 +1431,7 @@ class TestBareBearer:
         auth_only: str,
         bearer_only: str,
         combined: str,
+        all_rules: str,
         secret: str,
     ) -> None:
         # Adding `auth_headers` alongside `bare_bearer` (or moving to
@@ -1268,12 +1445,15 @@ class TestBareBearer:
         for rules in (
             ["auth_headers", "bare_bearer"],
             ["bare_bearer", "auth_headers"],
-            LOG_RULES_ALL,
         ):
             out = scrub_log_text(text, rules)
             assert out == combined, (text, rules)
             assert reference_scrub_log_text(text, rules) == combined, (text, rules)
             assert secret not in out, (text, rules)
+        out = scrub_log_text(text, LOG_RULES_ALL)
+        assert out == all_rules, text
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == all_rules, text
+        assert secret not in out, text
 
     @pytest.mark.parametrize(
         ("text", "expected_all"),
@@ -1449,6 +1629,247 @@ class TestBareBearer:
         assert scrub_log_text(text, BARE_BEARER) == "Bearer ***"
         assert "bare_bearer" not in LOG_RULES_DEFAULT
         assert "bare_bearer" in LOG_RULES_ALL
+
+
+class TestAuthHeadersExtended:
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                "Authorization: Bearer abcdef123456",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Proxy-Authorization: Basic dXNlcjpwYXNz",
+                "Proxy-Authorization: Basic ***",
+            ),
+            (
+                "Authorization: SCRAM-SHA-256 abcdef123456",
+                "Authorization: SCRAM-SHA-256 ***",
+            ),
+            (
+                "pRoXy-aUtHoRiZaTiOn: sCrAm-ShA-256 abcdef123456",
+                "pRoXy-aUtHoRiZaTiOn: sCrAm-ShA-256 ***",
+            ),
+            (
+                "Authorization: AWS4-HMAC-SHA256 "
+                "Credential=AKIA/20130524/us-east-1/s3/aws4_request, "
+                "SignedHeaders=host;range, Signature=abc",
+                "Authorization: AWS4-HMAC-SHA256 ***",
+            ),
+            (
+                'Authorization: Digest username="Mufasa", realm="x", response="abc"',
+                "Authorization: Digest ***",
+            ),
+            # The `#auth-param` guard: `abc==` is one token68 value, not a
+            # parameter list; `:` is a bare-token byte; and a value that ends
+            # on a byte the param value class stops at (`dXNlcjpwYXNz=` before
+            # a repr closer) still masks through the single-token branch.
+            ("Authorization: Basic abc==", "Authorization: Basic ***"),
+            (
+                "Authorization: Basic dXNlcjpwYXNz=)",
+                "Authorization: Basic ***)",
+            ),
+            ("Authorization: ApiKey acct:secret123", "Authorization: ApiKey ***"),
+            # The scheme-less opaque branch, and a bare value stopped before a
+            # trailing log field.
+            ("Authorization: abcdefghijklmnop1234", "Authorization: ***"),
+            (
+                "Authorization: Bearer abcdef123456 status=200",
+                "Authorization: Bearer *** status=200",
+            ),
+            # All four value frames.
+            (
+                '"Authorization": "Bearer abcdef123456"',
+                '"Authorization": "Bearer ***"',
+            ),
+            (
+                "'Authorization': 'Bearer abcdef123456'",
+                "'Authorization': 'Bearer ***'",
+            ),
+            (
+                r'\"Authorization\": \"Bearer abcdef123456\"',
+                r'\"Authorization\": \"Bearer ***\"',
+            ),
+            (
+                "curl -H 'Authorization: Bearer abcdef'",
+                "curl -H 'Authorization: Bearer ***'",
+            ),
+            ("Authorization=Bearer abcdef", "Authorization=Bearer ***"),
+        ],
+    )
+    def test_the_structural_value_grammar_masks(
+        self, text: str, expected: str
+    ) -> None:
+        assert scrub_log_text(text, AUTH_EXTENDED) == expected
+        assert reference_scrub_log_text(text, AUTH_EXTENDED) == expected
+
+    @pytest.mark.parametrize(
+        "token",
+        [
+            "a123456789012345",
+            "abcdefgh_ijklmnop",
+            "aBcDeFgHiJkLmNoP",
+            "abcd-efghijklmno",
+        ],
+        ids=["minimum-length", "punctuation", "mixed-case", "hyphen"],
+    )
+    def test_opaque_credential_tells_mask(self, token: str) -> None:
+        text = f"Authorization: {token}"
+        assert scrub_log_text(text, AUTH_EXTENDED) == "Authorization: ***"
+        assert reference_scrub_log_text(text, AUTH_EXTENDED) == "Authorization: ***"
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                "Authorization: abcdefghijklmnop1234 status=200",
+                "Authorization: *** status=200",
+            ),
+            (
+                "Authorization: abcdefghijklmnop1234, status=200",
+                "Authorization: ***, status=200",
+            ),
+            (
+                r"Authorization: abcdefghijklmnop1234\nHost: example",
+                r"Authorization: ***\nHost: example",
+            ),
+        ],
+    )
+    def test_an_opaque_bare_token_stops_at_a_clean_boundary(
+        self, text: str, expected: str
+    ) -> None:
+        assert scrub_log_text(text, AUTH_EXTENDED) == expected
+        assert reference_scrub_log_text(text, AUTH_EXTENDED) == expected
+
+    @pytest.mark.parametrize(
+        "scheme",
+        [
+            "Basic",
+            "Bearer",
+            "Concealed",
+            "Digest",
+            "DPoP",
+            "GNAP",
+            "HOBA",
+            "Mutual",
+            "Negotiate",
+            "OAuth",
+            "PrivateToken",
+            "SCRAM-SHA-1",
+            "SCRAM-SHA-256",
+            "vapid",
+            "Token",
+            "ApiKey",
+            "NTLM",
+            "AWS4-HMAC-SHA256",
+        ],
+    )
+    def test_every_closed_table_scheme_masks(self, scheme: str) -> None:
+        text = f"Authorization: {scheme} credential123"
+        assert scrub_log_text(text, AUTH_EXTENDED) == f"Authorization: {scheme} ***"
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                'Authorization: Digest username="unterminated, status=200\nNext: ok',
+                "Authorization: Digest ***\nNext: ok",
+            ),
+            (
+                "\"Authorization\": \"Bearer abcdef\\\nNext: ok",
+                '"Authorization": "Bearer ***\nNext: ok',
+            ),
+            (
+                'Authorization: Digest username="abcdef\\\nNext: ok',
+                "Authorization: Digest ***\nNext: ok",
+            ),
+            (
+                'Authorization: Digest username=\\"abcdef\\\nNext: ok',
+                "Authorization: Digest ***\nNext: ok",
+            ),
+            (
+                'Authorization: Digest username=\\"abcdef", realm=\\"x\\"\nNext: ok',
+                "Authorization: Digest ***\nNext: ok",
+            ),
+        ],
+        ids=[
+            "unclosed-param",
+            "quoted-frame-backslash",
+            "param-backslash",
+            "escaped-param-backslash",
+            "escaped-param-literal-quote",
+        ],
+    )
+    def test_an_unclosed_auth_value_fails_closed_at_the_real_newline(
+        self, text: str, expected: str
+    ) -> None:
+        assert scrub_log_text(text, AUTH_EXTENDED) == expected
+        assert reference_scrub_log_text(text, AUTH_EXTENDED) == expected
+
+    def test_an_inner_escaped_quote_stays_inside_an_escaped_frame(self) -> None:
+        text = r'\"Authorization\": \"Bearer abc\\\"def\"'
+        expected = r'\"Authorization\": \"Bearer ***\"'
+        assert scrub_log_text(text, AUTH_EXTENDED) == expected
+        assert reference_scrub_log_text(text, AUTH_EXTENDED) == expected
+
+    def test_bare_auth_params_with_escaped_quotes_mask_the_whole_list(self) -> None:
+        text = r'Authorization: Digest username=\"Mufasa\", realm=\"x\"'
+
+        assert scrub_log_text(text, AUTH_EXTENDED) == "Authorization: Digest ***"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # Prose and 2-word PascalCase enum names are spared.
+            "Authorization: unable to authenticate",
+            '"Authorization": "abcdefghijklmnop1234 status=200"',
+            "Authorization: abcdefghijklmnop1234:suffix",
+            "Authorization: a12345678901234",
+            "Authorization: 1234567890123456",
+            "Authorization: InvalidSignature",
+            "Authorization: PermissionDenied",
+            # `header_left_boundary_ok` blocks `[A-Za-z0-9_-]`, so a
+            # hyphen-prefixed header name is not this lane's header.
+            "X-Authorization: Bearer abcdef123456",
+            # Challenge and metadata headers are never credentials.
+            'WWW-Authenticate: Bearer realm="admin"',
+            'Proxy-Authenticate: Basic realm="x"',
+            'Authentication-Info: nextnonce="abc123"',
+            # A scheme with no value is not a mask.
+            "Authorization: Bearer",
+        ],
+    )
+    def test_spared_shapes(self, text: str) -> None:
+        assert scrub_log_text(text, AUTH_EXTENDED) is text
+        assert reference_scrub_log_text(text, AUTH_EXTENDED) == text
+
+    def test_the_rule_is_opt_in_and_is_a_one_round_fixed_point(self) -> None:
+        already = "Authorization: Bearer ***"
+        assert scrub_log_text(already, AUTH_EXTENDED) == already
+        assert reference_scrub_log_text(already, AUTH_EXTENDED) == already
+        # The narrow lane has no scheme-less arm, so it leaves an opaque
+        # value the extended lane masks.
+        opaque = "Authorization: abcdefghijklmnop1234"
+        assert scrub_log_text(opaque, AUTH) == opaque
+        assert scrub_log_text(opaque) == opaque
+        assert scrub_log_text(opaque, LOG_RULES_ALL) == "Authorization: ***"
+        assert "auth_headers_extended" not in LOG_RULES_DEFAULT
+        assert "auth_headers_extended" in LOG_RULES_ALL
+
+    def test_the_three_auth_lanes_merge_by_overlap_union(self) -> None:
+        text = 'Authorization: Bearer Bearer ab1234'
+        assert scrub_log_text(text, ["auth_headers", "bare_bearer"]) == (
+            "Authorization: Bearer *** ***"
+        )
+        assert scrub_log_text(
+            text, ["auth_headers", "bare_bearer", "auth_headers_extended"]
+        ) == ("Authorization: Bearer *** ***")
+        quoted = '"Authorization": "Bearer Bearer ab1234"'
+        assert scrub_log_text(quoted, LOG_RULES_ALL) == '"Authorization": "Bearer ***"'
+        assert reference_scrub_log_text(quoted, LOG_RULES_ALL) == (
+            '"Authorization": "Bearer ***"'
+        )
 
 
 class TestCookieHeaders:
@@ -1978,6 +2399,13 @@ class TestPresignedUrlSigs:
             "?x-amz-signature=***"
         )
 
+    def test_the_value_class_stops_at_a_unicode_case_fold(self) -> None:
+        # The name match folds the CPython `IGNORECASE` variants of ASCII
+        # letters, but the VALUE class is a byte test: the long s (`ſ`, a
+        # `s` to `re` under IGNORECASE) ends the run rather than extending it.
+        text = "Signature=abc\u017f"
+        assert scrub_log_text(text, PRESIGNED) == "Signature=***\u017f"
+
     def test_a_suffix_name_is_not_an_anchor_target(self) -> None:
         for text in ["?signaturex=abc", "?xsig=abc"]:
             assert scrub_log_text(text, PRESIGNED) is text, text
@@ -2044,6 +2472,9 @@ class TestDefaultRuleSet:
             "pem_key_truncated",
             "uri_userinfo_full",
             "bare_bearer",
+            "uri_query_creds_bare",
+            "auth_headers_extended",
+            "uri_userinfo_passwordless",
         )
 
     def test_the_default_chain_runs_every_default_rule(self) -> None:
@@ -2510,7 +2941,7 @@ class TestProtocolAdversarialDifferential:
 
 
 class TestConninfoPassEdgeCases:
-    """Adversarial lanes for the conninfo pass under its three names
+    """Adversarial lanes for the conninfo pass under its four names
     (the extended key set included): near-miss names, the value grammar's
     documented swallow seam, bit algebra, and the identity discipline.
     All green pins: these are the attacks the pass survives."""
@@ -2822,7 +3253,9 @@ class TestRulesParameter:
             "'presigned_url_sigs', 'uri_query_creds', "
             "'uri_query_creds_extended', 'libpq_conninfo_creds', "
             "'secret_tokens', 'pem_key_truncated', "
-            "'uri_userinfo_full', 'bare_bearer'), not \"uri_creds\""
+            "'uri_userinfo_full', 'bare_bearer', 'uri_query_creds_bare', "
+            "'auth_headers_extended', 'uri_userinfo_passwordless'), "
+            'not "uri_creds"'
         )
 
     def test_default_and_all_presets_match_the_exported_tuples(self) -> None:
@@ -3192,6 +3625,26 @@ class TestHypothesisInvariants:
             # With no mask already present, a value-equal result cannot be a
             # fired replacement, so the no-fire path must preserve identity.
             assert once is text
+
+    @given(_ANY_TEXT)
+    @settings(max_examples=300)
+    def test_the_opt_in_rules_are_one_call_fixed_points(self, text: str) -> None:
+        # The three opt-in rule families that do not ride the userinfo fast
+        # path: each one call returns the stable value, so a caller never
+        # reapplies the scrub and never sees an intermediate redaction. The
+        # bare query mode's re-mask, the auth grammar's `***` guard, and the
+        # fused userinfo pass are each what make this hold.
+        for rules in (
+            ["uri_query_creds_bare"],
+            ["auth_headers_extended"],
+            ["auth_headers", "bare_bearer", "auth_headers_extended"],
+            ["uri_userinfo_passwordless"],
+            ["uri_userinfo", "uri_userinfo_passwordless"],
+            ["uri_query_creds_bare", "libpq_conninfo_creds"],
+            LOG_RULES_ALL,
+        ):
+            once = scrub_log_text(text, rules)
+            assert scrub_log_text(once, rules) == once, rules
 
     @given(_ANY_TEXT)
     @settings(max_examples=300)

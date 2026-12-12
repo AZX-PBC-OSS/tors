@@ -52,6 +52,15 @@ test("docs log-text opt-in lanes and their compiled builtins match runtime behav
     scrubLogText("retry with Bearer status-secret", ["bare_bearer"]),
     "retry with Bearer ***",
   );
+  assert.equal(scrubLogText("key=x", ["uri_query_creds_bare"]), "key=***");
+  assert.equal(
+    scrubLogText("Authorization: Basic abc==", ["auth_headers_extended"]),
+    "Authorization: Basic ***",
+  );
+  assert.equal(
+    scrubLogText("fetch postgres://worker@db:5432/p", ["uri_userinfo_passwordless"]),
+    "fetch postgres://***@db:5432/p",
+  );
 
   // Uses `try / finally` rather than `using` so the suite runs on the declared Node 22 floor.
   const worker = CompiledRedactor.fromRules([
