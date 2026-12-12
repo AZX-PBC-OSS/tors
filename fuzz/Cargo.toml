@@ -115,6 +115,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "strip_html_tags"
+path = "fuzz_targets/strip_html_tags.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fence"
 path = "fuzz_targets/fence.rs"
 test = false

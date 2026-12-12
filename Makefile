@@ -416,7 +416,7 @@ gen-html-table:
 # arbitrary bytes go straight into the bounded LZFu/MELA lane. Its tracked
 # seeds (fuzz/seeds/documents_msg/) are what make a short pass reach a valid
 # CFB directory instead of only the refusal paths.
-FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg
+FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg strip_html_tags
 
 # Every fuzz run reads the target's gitignored writable corpus dir first
 # (libFuzzer writes newly discovered units only there) and, when the target

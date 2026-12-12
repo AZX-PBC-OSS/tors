@@ -629,7 +629,7 @@ jobs:
     # <target>`, not something this job runs.
     runs-on: ubuntu-latest
     # Cold nightly toolchain rollovers rebuild all fuzz dependencies (~14m)
-    # plus 55 targets x 15s (~15m) plus cache save (~2m); 30m cut off Post
+    # plus 56 targets x 15s (~15m) plus cache save (~2m); 30m cut off Post
     # Cache cargo and prevented main from populating the new nightly cache.
     timeout-minutes: 45
     steps:
@@ -686,7 +686,7 @@ jobs:
         working-directory: fuzz
         run: |
           set -e
-          for t in decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg; do
+          for t in decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg strip_html_tags; do
             echo "=== $t ==="
             mkdir -p "corpus/$t"
             seeds=()

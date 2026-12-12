@@ -87,7 +87,11 @@
 //! `html_unescape`) pay the v0.1 classes (zero-copy ASCII borrow or the
 //! one-time O(input) UTF-8 materialization; O(output) return marshalling);
 //! `html_unescape`'s zero-`&` fast path returns the input `PyString` itself
-//! (CPython's own `return s`), not a marshalled copy. `b64_decode` is str-in
+//! (CPython's own `return s`), not a marshalled copy. `strip_html_tags` is the
+//! same str-in class: the tag/comment/subtree scan, the entity pass, and the
+//! optional whitespace collapse run in one detached pass, and the input object
+//! comes back whenever the three stages leave it byte-identical (plain prose,
+//! literal-`<` prose, an unmatched `<tag` tail, non-decoding `&`). `b64_decode` is str-in
 //! (ASCII-only, so the borrow of accepted input is always zero-copy; a
 //! non-ASCII input pays the extraction's one-time materialization before
 //! `is_ascii` rejects it, an error-path cost, paid once per object) with an
@@ -834,6 +838,7 @@ fn _tors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(nfkc, m)?)?;
     m.add_function(wrap_pyfunction!(nfkd, m)?)?;
     m.add_function(wrap_pyfunction!(html_unescape, m)?)?;
+    m.add_function(wrap_pyfunction!(strip_html_tags, m)?)?;
     m.add_function(wrap_pyfunction!(grapheme_count, m)?)?;
     m.add_function(wrap_pyfunction!(word_bounds, m)?)?;
     m.add_function(wrap_pyfunction!(word_bounds_iter, m)?)?;

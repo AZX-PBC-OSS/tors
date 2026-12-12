@@ -42,6 +42,13 @@ class TestReadmeExamples:
 
 
 class TestApiReferenceExamples:
+    def test_strip_html_tags_examples(self) -> None:
+        assert tors.strip_html_tags("<p>Tom &amp; <b>Jerry</b></p>") == "Tom & Jerry"
+        assert (
+            tors.strip_html_tags("<div>a</div>   <div>b</div>", collapse_whitespace=True)
+            == "a b"
+        )
+
     def test_truncate_suffix_to_bounds_examples(self) -> None:
         assert tors.truncate_suffix_to_bounds("cats are cute", 9) == "are cute"
         assert (

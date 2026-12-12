@@ -244,6 +244,16 @@ class TestAwaitCorrectness:
             ("strip_controls", ("a\x00b\x7fc",), {}),
             ("strip_controls", ("a\u00a0b\u2028c",), {"mode": "nonprintable"}),
             ("strip_controls", ("a\ud800b",), {"mode": "nonprintable"}),
+            (
+                "strip_html_tags",
+                ("<p>Tom &amp; <b>Jerry</b></p>  <script>x</script>",),
+                {},
+            ),
+            (
+                "strip_html_tags",
+                ("<div>a</div>   <div>b</div>",),
+                {"collapse_whitespace": True, "unescape": False},
+            ),
             ("strip_invisible", ("a\u200bb\u00adc",), {}),
             ("strip_invisible", ("\u00bca\u2060b",), {"mode": "minimal"}),
             ("strip_invisible", ("a\ud800b",), {"mode": "renderless"}),

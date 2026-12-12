@@ -1,10 +1,11 @@
 """Cross-entry-point lone-surrogate totality: every redaction, folding,
-control-scrub, and key-matching Python entry point that takes text is total
-over any ``str``, including one holding lone surrogates.
+control-scrub, key-matching, and HTML-extraction Python entry point that takes
+text is total over any ``str``, including one holding lone surrogates.
 
 A Python ``str`` may hold lone surrogates (``U+D800``-``U+DFFF``), which UTF-8
-cannot encode. The redaction, scrubbing, folding, and key-matching entry
-points share one FFI boundary (``src/py/_borrow.rs``) that neutralizes each
+cannot encode. The redaction, scrubbing, folding, key-matching, and
+HTML-extraction entry points share one FFI boundary (``src/py/_borrow.rs``)
+that neutralizes each
 surrogate to exactly one ``U+FFFD`` at the same character index and remembers
 the position as non-printable. This gate pins the observable consequences
 across that whole surface:
@@ -143,6 +144,7 @@ class TestNeutralization:
             ),
             "strip_invisible": lambda s: tors.strip_invisible(s, mode="minimal"),
             "strip_controls": lambda s: tors.strip_controls(s),
+            "strip_html_tags": lambda s: tors.strip_html_tags(s),
         }
         for name, probe in probes.items():
             out = probe(text)
@@ -161,6 +163,7 @@ class TestNeutralization:
         assert tors.CompiledPatterns([]).replace_many_masked(text, {}) is not text
         assert _redactor().scrub(text) is not text
         assert _redactor().scrub_folded(text) is not text
+        assert tors.strip_html_tags(text) is not text
         # The identity lane still shares the object for valid UTF-8.
         clean = "a b"
         assert tors.scrub_pii(clean, []) is clean
@@ -169,6 +172,7 @@ class TestNeutralization:
         assert tors.CompiledPatterns([]).replace_many(clean, {}) is clean
         assert tors.CompiledPatterns([]).replace_many_masked(clean, {}) is clean
         assert _redactor().scrub(clean) is clean
+        assert tors.strip_html_tags(clean) is clean
 
 
 class TestStrictScanBoundary:

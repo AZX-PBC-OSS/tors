@@ -43,6 +43,12 @@
 //! are linear single-pass cores, so every leg keeps this file's default
 //! sampling.
 //!
+//! The `strip_html_tags` group benches the plain-text extraction pipeline
+//! (tag deletion, entity decode, and the reallocated output) over a marked-up
+//! prose corpus at 1 KiB / 1 MiB / 12 MiB plus a 12 MiB drop-heavy document
+//! exercising the default `<script>`, `<style>`, `<svg>`, and `<template>`
+//! drop scanners.
+//!
 //! The `scrub_log_text` group benches the named-rule scrub chain over the
 //! exception-shaped corpus (the text.rs-local `scrub` recipe, pinned to
 //! `reference.scrub_corpus` by the corpus-parity gate) at the same ladder:
@@ -107,6 +113,16 @@ const ENTITY_SENTENCE: &str = "The quarterly &amp; field &lt;outage&gt; interval
 // per unit, so the scrub cells measure the scan+splice, never the identity fast path.
 const SCRUB_SENTENCE: &str = "Traceback (most recent call last):\n  File 'worker/run.py', line 88, in run\nJobError: duplicate key value violates unique constraint 'jobs_idempotency_key'\nDETAIL:  Key (idempotency_key)=(customer-4417-a3f2) already exists.\nHINT: The SQL statement is unchanged.\nconnect dsn=postgresql://worker:S3cr3t-x9@db.internal:5432/prod?password=fallback\nJobError('duplicate key\\nDETAIL:  Key (idempotency_key)=(customer-4417-a3f2) already exists.')\n";
 
+// A prose paragraph wrapped in real markup: the strip_html_tags corpus, so
+// the pass deletes inline tags, decodes entities, and reallocates the
+// surviving text on every iteration.
+const HTML_DOCUMENT_UNIT: &str = "<p class=\"note\">The <b>quarterly</b> field &amp; &lt;outage&gt; interval was <i>adjusted</i> after &#233; the bushing torque changed.</p>\n";
+
+// A drop-heavy document mixing small surviving prose paragraphs with the
+// default drop subtrees (<script>, <style>, <svg>, <template>) so the
+// drop-scanner paths are benchmarked alongside the inline-tag document cell.
+const HTML_DROP_DOCUMENT_UNIT: &str = "<p>Summary &amp; status.</p><script>var cfg = {a: 1, b: \"x\"}; <!-- <script></script> --> function f(x) { return x < 10 ? x + 1 : 0; }</script><style>.card > .title { color: #333; margin: 0 12px; }</style><svg viewBox=\"0 0 10 10\"><g><path d=\"M0 0 L10 10\"/><![CDATA[</svg>]]></g></svg><template><div><span>placeholder content</span></div></template>\n";
+
 fn repeat_to(target_bytes: usize, unit: &str) -> String {
     unit.repeat((target_bytes / unit.len()).max(1))
 }
@@ -130,6 +146,14 @@ fn scrub(target_bytes: usize) -> String {
         target_bytes,
         &format!("{}{}", SCRUB_SENTENCE.repeat(4), "\n"),
     )
+}
+
+fn html_document(target_bytes: usize) -> String {
+    repeat_to(target_bytes, HTML_DOCUMENT_UNIT)
+}
+
+fn html_drop_document(target_bytes: usize) -> String {
+    repeat_to(target_bytes, HTML_DROP_DOCUMENT_UNIT)
 }
 
 fn bench_html(c: &mut Criterion) {
@@ -160,6 +184,28 @@ fn bench_html(c: &mut Criterion) {
                     .expect("no-'&' corpus carries no refs at all")
             })
         },
+    );
+    group.finish();
+
+    // The full plain-text pipeline over a marked-up document (tag deletion,
+    // entity decode, and output reallocation) plus a 12 MiB drop-heavy
+    // document exercising the default drop scanners.
+    let mut group = c.benchmark_group("strip_html_tags");
+    for target_bytes in [1024, 1024 * 1024, 12 * 1024 * 1024] {
+        let corpus = html_document(target_bytes);
+        group.throughput(Throughput::Bytes(corpus.len() as u64));
+        group.bench_with_input(
+            BenchmarkId::new("document", format!("{}B", corpus.len())),
+            &corpus,
+            |b, text| b.iter(|| html_impl::strip_html_tags(black_box(text))),
+        );
+    }
+    let drop_corpus = html_drop_document(12 * 1024 * 1024);
+    group.throughput(Throughput::Bytes(drop_corpus.len() as u64));
+    group.bench_with_input(
+        BenchmarkId::new("drop-heavy", format!("{}B", drop_corpus.len())),
+        &drop_corpus,
+        |b, text| b.iter(|| html_impl::strip_html_tags(black_box(text))),
     );
     group.finish();
 }
