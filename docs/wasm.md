@@ -364,6 +364,40 @@ try {
 }
 ```
 
+Every rule kind, the built-in one included, also takes an exemption list,
+spelled `allowPrefixes`, `allowExact`, and `allowCaseInsensitive` on the
+builders (`allow_prefixes`, `allow_exact`, `allow_case_insensitive` in the
+portable document). A match on that list is not redacted; for a `kv` rule the
+list reads the unquoted value, for every other kind the whole match.
+`allowCaseInsensitive` compares the list under ASCII case folding, the RFC 9110
+auth-scheme rule, and its `null` is an `invalid_spec` refusal rather than a
+silent default:
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule } from "@azx-pbc/tors/builders";
+
+const exempting = CompiledRedactor.fromRules([
+  Rule.kv("creds", ["password"], {
+    allowExact: ["HUNTER2"],
+    allowCaseInsensitive: true,
+  }),
+  Rule.builtin("bearer", "log:bare_bearer", { allowPrefixes: ["trusted-"] }),
+]);
+
+exempting.scrub("password=hunter2&password=other"); // "password=hunter2&password=***"
+exempting.scrub("Bearer trusted-token-1234567890"); // "Bearer trusted-token-1234567890"
+// then `exempting.free()`
+```
+
+`Rule.kv` also takes the key matcher's three key-matching options,
+`splitCamelCase`, `separatorEquivalence`, and `caseFold`, with the same meaning
+and mode/fold validation as the compiled key matcher documents below: the `kv`
+rule asks the same engine which registered key ends at a delimiter.
+For legacy compatibility, ASCII folding without `separatorEquivalence` reads
+the left-boundary `separators` literally; Unicode folding or separator
+equivalence uses the shared folded separator set.
+
 The report twin returns the redacted text, per-rule counts, and UTF-16 spans;
 `findSpans`, `contains`, `scrubFolded`, `containsFolded`, and `findSpansFolded`
 cover the questions short of a full scrub:

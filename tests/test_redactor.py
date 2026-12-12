@@ -26,8 +26,9 @@ import json
 import re
 import sys
 import unicodedata
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Literal, get_type_hints
+from typing import Any, Literal, get_type_hints
 
 import pytest
 from hypothesis import given, settings
@@ -1217,10 +1218,27 @@ def test_builtin_pg_detail_lines_matches_the_sequential_builtin_chain(text: str)
 def test_direct_builder_closed_value_annotations_match_the_public_contract() -> None:
     assert get_type_hints(tors.Rule.context)["redact_target"] == Literal["value", "full"]
     assert get_type_hints(tors.Rule.kv)["key_match"] == tors.RedactorMatchMode
+    assert get_type_hints(tors.Rule.kv)["anchors"] == Sequence[tors.RedactorAnchor]
+    assert get_type_hints(tors.Rule.kv)["quote_modes"] == Sequence[tors.RedactorQuoteMode]
+    assert get_type_hints(tors.Rule.kv)["case_fold"] == tors.KeyCaseFold
+    assert get_type_hints(tors.Rule.kv)["validator"] == tors.RedactorValidator | None
+    assert get_type_hints(tors.Rule.prefix)["tail_charset"] == (
+        tors.RedactorCharsetName | dict[str, Any]
+    )
+    assert get_type_hints(tors.Rule.prefix)["left_boundary"] == (
+        tors.RedactorBoundaryName | dict[str, Any]
+    )
+    assert get_type_hints(tors.Seg.run)["charset"] == tors.RedactorCharsetName | dict[str, Any]
     parameters = inspect.signature(tors.Rule.kv).parameters
     assert parameters["key_match"].default == "exact"
     assert parameters["anchors"].default == ("query", "conninfo")
     assert parameters["quote_modes"].default == ("single", "double", "unquoted")
+    assert parameters["case_fold"].default == "ascii"
+    assert parameters["split_camel_case"].default is False
+    assert parameters["separator_equivalence"].default is False
+    assert inspect.signature(tors.Rule.builtin).parameters[
+        "allow_case_insensitive"
+    ].default is False
 
 
 def test_builders_produce_the_direct_mapping_schema() -> None:
@@ -1239,11 +1257,27 @@ def test_builders_produce_the_direct_mapping_schema() -> None:
         "validator": None,
         "allow_prefixes": [],
         "allow_exact": [],
+        "allow_case_insensitive": False,
         "label": None,
         "priority": 0,
         "stage": 0,
         "replace": None,
     }
+    assert tors.Rule.builtin("b", "log:jwt_tokens") == {
+        "kind": "builtin",
+        "name": "b",
+        "builtin": "log:jwt_tokens",
+        "allow_prefixes": [],
+        "allow_exact": [],
+        "allow_case_insensitive": False,
+        "label": None,
+        "priority": 0,
+        "stage": 0,
+        "replace": None,
+    }
+    assert tors.Rule.kv("k", ["password"])["case_fold"] == "ascii"
+    assert tors.Rule.kv("k", ["password"])["split_camel_case"] is False
+    assert tors.Rule.kv("k", ["password"])["separator_equivalence"] is False
     assert tors.Seg.digits(4, 8) == {
         "kind": "run",
         "charset": "digits",
@@ -2626,6 +2660,41 @@ def test_contains_folded_allowlists_the_unfolded_original() -> None:
     assert original_allowance.scrub_folded(text) is text
     assert original_allowance.contains_folded(text) is False
 
+    # The case-folding flag composes with that projection: an ASCII-folded
+    # exemption never sees the evasion fold's output, because the allowlist
+    # reads the original span and folds only its ASCII letters. The fullwidth
+    # span is not an ASCII-folded `sk-abc12345`, so it stays redacted.
+    folded_case_allowance = tors.CompiledRedactor(
+        [
+            tors.Rule.prefix(
+                "sk",
+                ["sk-", "ｓｋ－"],
+                min_tail=4,
+                allow_exact=["SK-ABC12345"],
+                allow_case_insensitive=True,
+                replace=tors.Replace.drop(),
+            )
+        ]
+    )
+    assert folded_case_allowance.scrub_folded(text) == ""
+    assert folded_case_allowance.contains_folded(text) is True
+    # ...while the source spelling still exempts the pair with the flag on, so
+    # the projection and the folding are independent, not alternatives.
+    source_case_allowance = tors.CompiledRedactor(
+        [
+            tors.Rule.prefix(
+                "sk",
+                ["sk-", "ｓｋ－"],
+                min_tail=4,
+                allow_exact=[text],
+                allow_case_insensitive=True,
+                replace=tors.Replace.drop(),
+            )
+        ]
+    )
+    assert source_case_allowance.scrub_folded(text) is text
+    assert source_case_allowance.contains_folded(text) is False
+
 
 def test_contains_folded_honours_fullstop_resolution() -> None:
     redactor = tors.CompiledRedactor(
@@ -3711,9 +3780,13 @@ def test_portable_limits_spec_matches_python_observations() -> None:
         # an unknown field (a typo would otherwise be a silently missing rule)
         {"kind": "prefix", "name": "x", "prefixes": ["a"], "min_tail": 1,
          "allow_prefix": ["safe"]},
-        # Rule.kv has its own ASCII-only matcher; the CompiledKeyMatcher-only
-        # case_fold option must not become an accepted, ignored kv field.
-        {"kind": "kv", "name": "x", "keys": ["password"], "case_fold": "unicode"},
+        # `kv` key-matching options outside the mode they belong to
+        {"kind": "kv", "name": "x", "keys": ["password"], "key_match": "exact",
+         "split_camel_case": True},
+        {"kind": "kv", "name": "x", "keys": ["password"], "key_match": "substring",
+         "separator_equivalence": True},
+        {"kind": "kv", "name": "x", "keys": ["password"], "case_fold": "unicode",
+         "case_insensitive": False},
         # neither a prefix nor a tail
         {"kind": "prefix", "name": "x", "prefixes": [], "min_tail": 1},
     ],
@@ -3910,6 +3983,273 @@ def test_builder_sequence_copy_has_the_same_unbounded_batch_backstop() -> None:
     # non-terminating Sequence to make the old path hang.
     with pytest.raises(ValueError, match="prefixes sequence yielded too many items"):
         tors.Rule.prefix("p", ["sk-"] * 100_001)
+
+
+# --- allowlists and kv key-matching options --------------------------------
+
+# The shared cross-surface parity matrix for rule allowlists (`kv` and
+# `builtin` rules) and `kv` key-matching options, plus their spec refusals.
+# One portable document, consumed unchanged by the Rust core tests, the WASM
+# Rust tests, and the built package's JS tests.
+REDACTOR_RULE_PARITY = json.loads(
+    (Path(__file__).parent / "redactor_rule_parity.json").read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize("case", REDACTOR_RULE_PARITY["cases"], ids=lambda case: case["name"])
+def test_rules_match_the_cross_surface_parity_matrix(case: dict) -> None:
+    redactor = tors.CompiledRedactor(case["rules"])
+    assert redactor.scrub(case["text"]) == case["scrub"], case["name"]
+
+
+@pytest.mark.parametrize(
+    "case", REDACTOR_RULE_PARITY["refusals"], ids=lambda case: case["name"]
+)
+def test_rules_refuse_the_cross_surface_parity_matrix(case: dict) -> None:
+    # The matrix pins *that* a surface refuses each document; each surface's
+    # own error class is the one its other spec refusals use. A wrong-typed
+    # field (`null` where a boolean belongs) is the direct mapping schema's
+    # `TypeError`, every content refusal is its `ValueError`.
+    with pytest.raises((TypeError, ValueError)):
+        tors.CompiledRedactor(case["rules"])
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        tors.Rule.builtin("b", "log:jwt_tokens"),
+        tors.Rule.prefix("p", ["sk-"]),
+        tors.Rule.segment("s", [tors.Seg.literal("a")]),
+        tors.Rule.context("c", ["dob"], [tors.Seg.digits(8)]),
+        tors.Rule.kv("k", ["password"]),
+    ],
+    ids=["builtin", "prefix", "segment", "context", "kv"],
+)
+def test_every_rule_builder_emits_the_allowlist_options(rule: dict[str, object]) -> None:
+    """All five rule kinds carry the exemption fields, so a rule that needs
+    one is not confined to four of the five builders."""
+    assert rule["allow_prefixes"] == []
+    assert rule["allow_exact"] == []
+    assert rule["allow_case_insensitive"] is False
+
+
+def test_a_builtin_rule_exempts_its_own_matches() -> None:
+    """The allowlist filters the built-in rule's own spans, and its case
+    folding is the ASCII auth-scheme vocabulary's."""
+
+    def redactor(**options: object) -> tors.CompiledRedactor:
+        return tors.CompiledRedactor(
+            [tors.Rule.builtin("bearer", "log:bare_bearer", **options)]  # type: ignore[arg-type]
+        )
+
+    folded = redactor(allow_exact=["TRUSTED-token-1234567890"], allow_case_insensitive=True)
+    assert (
+        folded.scrub("Bearer trusted-token-1234567890")
+        == "Bearer trusted-token-1234567890"
+    )
+    assert folded.scrub("Bearer other-token-1234567890") == "Bearer ***"
+
+    # Without the flag the comparison is case-sensitive: the exemption is the
+    # spelling the caller wrote, not an approximation of it.
+    literal = redactor(allow_exact=["TRUSTED-token-1234567890"])
+    assert literal.scrub("Bearer trusted-token-1234567890") == "Bearer ***"
+
+
+def test_an_allowlist_folds_ascii_case_only() -> None:
+    """`allow_case_insensitive` follows the RFC 9110 auth-scheme rule: ASCII
+    letters fold, every other scalar compares exactly, so `VÉ` does not exempt
+    `vé`."""
+
+    def token_redactor(allow_prefixes: list[str]) -> tors.CompiledRedactor:
+        return tors.CompiledRedactor(
+            [
+                tors.Rule.prefix(
+                    "sk",
+                    ["sk-"],
+                    min_tail=4,
+                    allow_prefixes=allow_prefixes,
+                    allow_case_insensitive=True,
+                )
+            ]
+        )
+
+    assert token_redactor(["SK-PUB"]).scrub("sk-public") == "sk-public"
+    assert token_redactor(["SK-PUB"]).scrub("sk-private") == "***"
+
+    def value_redactor(allow_exact: list[str]) -> tors.CompiledRedactor:
+        return tors.CompiledRedactor(
+            [
+                tors.Rule.segment(
+                    "seg",
+                    [tors.Seg.literal("vé")],
+                    left_boundary="none",
+                    right_boundary="none",
+                    allow_exact=allow_exact,
+                    allow_case_insensitive=True,
+                )
+            ]
+        )
+
+    assert value_redactor(["vé"]).scrub("vé") == "vé"
+    assert value_redactor(["VÉ"]).scrub("vé") == "***"
+
+
+def test_allow_case_insensitive_is_refused_as_an_explicit_null() -> None:
+    """Omitted means `False`; `None` is a config error, so a mistaken
+    `config.get("flag")` cannot quietly disable an exemption's case folding."""
+    with pytest.raises(TypeError, match="allow_case_insensitive must be a bool"):
+        tors.CompiledRedactor(
+            [
+                {
+                    "kind": "kv",
+                    "name": "x",
+                    "keys": ["password"],
+                    "allow_case_insensitive": None,
+                }
+            ]
+        )
+    omitted = tors.CompiledRedactor(
+        [{"kind": "kv", "name": "x", "keys": ["password"], "allow_exact": ["PUBLIC"]}]
+    )
+    assert omitted.scrub("password=public&password=PUBLIC") == "password=***&password=PUBLIC"
+
+
+def test_kv_key_matching_options_match_the_key_matcher() -> None:
+    """A `kv` rule's key lookup is the shared engine asked a delimiter-shaped
+    question, so each option means what `CompiledKeyMatcher` says it means."""
+    text = "userApiKey=secret&x-api-key=other&x.apikey=third&xapikey=fourth"
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "kv",
+                ["api_key"],
+                key_match="segment",
+                anchors=[],
+                split_camel_case=True,
+                separator_equivalence=True,
+            )
+        ]
+    )
+    assert redactor.scrub(text) == "userApiKey=***&x-api-key=***&x.apikey=third&xapikey=fourth"
+    assert tors.CompiledKeyMatcher(
+        ["api_key"], split_camel_case=True, separator_equivalence=True
+    ).is_sensitive("userApiKey")
+
+    # The Unicode fold reaches the same case equivalents the matcher does.
+    unicode_fold = tors.CompiledRedactor(
+        [tors.Rule.kv("kv", ["password"], case_fold="unicode")]
+    )
+    assert unicode_fold.scrub("paſsword=secret") == "paſsword=***"
+    ascii_fold = tors.CompiledRedactor([tors.Rule.kv("kv", ["password"])])
+    assert ascii_fold.scrub("paſsword=secret") == "paſsword=secret"
+
+
+def test_kv_unicode_substring_matching_admits_fold_equivalent_key_characters() -> None:
+    """Unicode key folding must happen inside the whole enclosing key token.
+
+    A registered ASCII key carries the folded form of ``ſ``, so that scalar
+    belongs to the token just as surely as a non-ASCII spelling registered
+    directly does. Cutting the token first would hide a sensitive substring.
+    """
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "kv",
+                ["password"],
+                key_match="substring",
+                anchors=[],
+                case_fold="unicode",
+            )
+        ]
+    )
+
+    assert redactor.scrub("xpaſswordy=secret") == "xpaſswordy=***"
+    assert redactor.scrub("xpa🔐swordy=secret") == "xpa🔐swordy=secret"
+
+    dropped = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "kv",
+                ["password"],
+                key_match="substring",
+                anchors=[],
+                case_fold="unicode",
+                replace=tors.Replace.drop(),
+            )
+        ]
+    )
+    assert dropped.scrub("xpaſswordy=secret") == "x"
+
+    spaced_registration = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "kv",
+                ["password", "foo bar"],
+                key_match="substring",
+                anchors=[],
+                case_fold="unicode",
+            )
+        ]
+    )
+    assert spaced_registration.scrub("password other=secret") == "password other=secret"
+
+
+def test_the_kv_option_builder_is_the_direct_mapping() -> None:
+    """A `kv` rule built with the three key-matching options and the same rule
+    written as a portable mapping are one document, so either spelling compiles
+    to the same engine."""
+    built = tors.Rule.kv(
+        "kv",
+        ["api_key"],
+        key_match="segment",
+        anchors=[],
+        split_camel_case=True,
+        separator_equivalence=True,
+    )
+    direct = {
+        "kind": "kv",
+        "name": "kv",
+        "keys": ["api_key"],
+        "key_match": "segment",
+        "anchors": [],
+        "split_camel_case": True,
+        "separator_equivalence": True,
+        "allow_prefixes": [],
+        "allow_exact": [],
+        "allow_case_insensitive": False,
+    }
+    assert {field: built[field] for field in direct} == direct
+    text = "userApiKey=secret&x-api-key=other"
+    assert (
+        tors.CompiledRedactor([built]).scrub(text)
+        == tors.CompiledRedactor([direct]).scrub(text)
+        == "userApiKey=***&x-api-key=***"
+    )
+
+
+def test_allowlists_are_charged_before_deduplication() -> None:
+    """`MAX_SPEC_BYTES` weighs the entries as written, before the prefix-free
+    pruning that would otherwise collapse a thousand-byte family to one entry:
+    the pruned list is what a scan uses, not what the budget charges."""
+    base = "sk-" + "x" * 1000
+
+    def redactor(count: int) -> tors.CompiledRedactor:
+        return tors.CompiledRedactor(
+            [
+                tors.Rule.prefix(
+                    "sk",
+                    ["sk-"],
+                    min_tail=4,
+                    allow_prefixes=[base] + [f"{base}{i}" for i in range(count)],
+                )
+            ]
+        )
+
+    # Every entry but the first is a longer spelling of the same prefix, so the
+    # scan keeps one: 40 of them compile, and 70 raw entries refuse.
+    assert redactor(40).scrub(f"{base}zz") == f"{base}zz"
+    with pytest.raises(ValueError, match="budget"):
+        redactor(70)
 
 
 # --- the key matcher -------------------------------------------------------
@@ -4515,34 +4855,6 @@ def test_key_matcher_unicode_fold_matches_cpython_re_ignorecase() -> None:
     # UCD 18.0.0's `U+1DF40` -> `U+1DF41` is not in the table yet.
     ucd_18 = tors.CompiledKeyMatcher(["\U0001df41"], match_mode="exact", case_fold="unicode")
     assert ucd_18.matching_key("\U0001df40") is None
-
-
-# The shared cross-surface parity matrix: one canonical JSON document of
-# portable spec documents, query keys, and expected outcomes, consumed
-# unchanged by the Rust core tests, the WASM Rust tests, and the built
-# package's JS tests. Each suite maps a document onto its own constructor and
-# asserts the same observable answer.
-KEY_MATCHER_PARITY = json.loads(
-    (Path(__file__).parent / "key_matcher_parity.json").read_text(encoding="utf-8")
-)
-
-
-@pytest.mark.parametrize("case", KEY_MATCHER_PARITY["matches"], ids=lambda case: case["name"])
-def test_key_matcher_matches_the_cross_surface_parity_matrix(case: dict) -> None:
-    matcher = tors.CompiledKeyMatcher(**case["spec"])
-    for query in case["queries"]:
-        expected = query["match"]
-        assert matcher.matching_key(query["key"]) == expected, case["name"]
-        sensitive = matcher.is_sensitive(query["key"])
-        assert sensitive is (expected is not None), case["name"]
-
-
-@pytest.mark.parametrize("case", KEY_MATCHER_PARITY["refusals"], ids=lambda case: case["name"])
-def test_key_matcher_refuses_the_cross_surface_parity_matrix(case: dict) -> None:
-    with pytest.raises(ValueError) as exc:
-        tors.CompiledKeyMatcher(**case["spec"])
-    assert getattr(exc.value, "kind", None) == "refused", case["name"]
-
 
 def test_redactor_budgets_and_error_kinds() -> None:
     with pytest.raises(ValueError, match="max_spans") as exc_neg:

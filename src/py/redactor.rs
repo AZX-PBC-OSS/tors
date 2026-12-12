@@ -160,6 +160,24 @@ fn take_bool(fields: &mut Fields<'_>, key: &str, default: bool) -> PyResult<bool
     }
 }
 
+/// A `bool` field that refuses an explicit `None`; an absent field is `false`.
+///
+/// Every other boolean here reads `None` as "use the default", which is the
+/// right shape for an optional flag. `allow_case_insensitive` is the one field
+/// where the spec makes the distinction load-bearing: an omitted flag is the
+/// default `False`, while a `null` that the caller meant as a real value is a
+/// config error rather than a silent fallback, so a mistaken
+/// `allow_case_insensitive: config.get("flag")` cannot quietly disable an
+/// exemption.
+fn take_strict_bool(fields: &mut Fields<'_>, key: &str) -> PyResult<bool> {
+    match take(fields, key) {
+        None => Ok(false),
+        Some(value) => value.extract::<bool>().map_err(|_| {
+            PyTypeError::new_err(format!("{key} must be a bool, not {}", type_name(&value)))
+        }),
+    }
+}
+
 fn take_int(fields: &mut Fields<'_>, key: &str) -> PyResult<Option<i64>> {
     match take(fields, key) {
         None => Ok(None),
@@ -415,6 +433,7 @@ fn parse_rule(obj: &Bound<'_, PyAny>, default_replace: &Replace) -> PyResult<Rul
     };
     let allow_prefixes = take_str_list(&mut fields, "allow_prefixes")?;
     let allow_exact = take_str_list(&mut fields, "allow_exact")?;
+    let allow_case_insensitive = take_strict_bool(&mut fields, "allow_case_insensitive")?;
     let replace = match take(&mut fields, "replace") {
         None => default_replace.clone(),
         Some(value) if value.is_none() => default_replace.clone(),
@@ -566,6 +585,17 @@ fn parse_rule(obj: &Bound<'_, PyAny>, default_replace: &Replace) -> PyResult<Rul
                 allow_spaces: take_bool(&mut fields, "allow_spaces", false)?,
                 quote_modes,
                 case_insensitive: take_bool(&mut fields, "case_insensitive", true)?,
+                split_camel_case: take_bool(&mut fields, "split_camel_case", false)?,
+                separator_equivalence: take_bool(&mut fields, "separator_equivalence", false)?,
+                case_fold: match take_str(&mut fields, "case_fold")? {
+                    None => KeyCaseFold::Ascii,
+                    Some(name) => KeyCaseFold::from_name(&name).ok_or_else(|| {
+                        PyValueError::new_err(format!(
+                            "case_fold must be one of ({}), not {name:?}",
+                            quoted_names(&KeyCaseFold::NAMES)
+                        ))
+                    })?,
+                },
                 preserve_key: take_bool(&mut fields, "preserve_key", true)?,
             }
         }
@@ -584,6 +614,7 @@ fn parse_rule(obj: &Bound<'_, PyAny>, default_replace: &Replace) -> PyResult<Rul
         validator,
         allow_prefixes,
         allow_exact,
+        allow_case_insensitive,
         replace: Some(replace),
         kind,
     })
@@ -1021,6 +1052,19 @@ impl CompiledKeyMatcher {
     fn is_sensitive(&self, py: Python<'_>, key: Bound<'_, PyString>) -> PyResult<bool> {
         let view = borrow_str_surrogate_safe(&key)?;
         Ok(py.detach(|| self.core.is_sensitive(view.text())))
+    }
+
+    /// The registered key count (`keys` plus `exact_keys`, duplicates and
+    /// cross-list entries included), like every other `Compiled*.__len__`.
+    fn __len__(&self) -> usize {
+        self.core.len()
+    }
+
+    /// Never names a registered key: a repr is the one string a log, a
+    /// traceback, or a `sys.displayhook` write can carry out of a process that
+    /// was configured with secrets-adjacent vocabulary.
+    fn __repr__(&self) -> String {
+        format!("CompiledKeyMatcher({} keys)", self.core.len())
     }
 }
 

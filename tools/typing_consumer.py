@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, assert_never
+from typing import TYPE_CHECKING, Any, Literal, assert_never
 
 import tors
 import tors.aio
@@ -697,6 +697,53 @@ unicode_matcher: tors.CompiledKeyMatcher = tors.CompiledKeyMatcher(
 assert unicode_matcher.matching_key("x.pa\u017fswd") == "passwd"
 ascii_matcher: tors.CompiledKeyMatcher = tors.CompiledKeyMatcher(["passwd"], case_fold="ascii")
 assert ascii_matcher.matching_key("x.pa\u017fswd") is None
+assert len(ascii_matcher) == 1
+assert repr(ascii_matcher) == "CompiledKeyMatcher(1 keys)"
+
+# The rule vocabulary the builders spell is closed the same way: one alias per
+# `Rule.*`/`Seg.*` closed set, so each spelling a caller may pass is a name the
+# engine accepts.
+anchor_named: tors.RedactorAnchor = "conninfo"
+quote_mode_named: tors.RedactorQuoteMode = "libpq_single"
+validated: tors.RedactorValidator = "us_npi_luhn"
+boundary_named: tors.RedactorBoundaryName = "word"
+charset_named: tors.RedactorCharsetName = "path_seg"
+typed_rules: list[dict[str, Any]] = [
+    tors.Rule.kv(
+        "creds",
+        ["password", "api_key"],
+        key_match="segment",
+        anchors=[anchor_named],
+        quote_modes=[quote_mode_named],
+        case_fold=case_fold_mode,
+        split_camel_case=True,
+        separator_equivalence=True,
+        validator=validated,
+        allow_prefixes=["vault:"],
+        allow_exact=["public"],
+        allow_case_insensitive=True,
+    ),
+    tors.Rule.prefix(
+        "sk",
+        ["sk-"],
+        min_tail=4,
+        tail_charset=charset_named,
+        left_boundary=boundary_named,
+        allow_prefixes=["sk-pub"],
+        allow_case_insensitive=True,
+    ),
+    tors.Rule.builtin(
+        "bearer", "log:bare_bearer", allow_exact=["trusted"], allow_case_insensitive=True
+    ),
+    tors.Rule.segment(
+        "seg",
+        [tors.Seg.run(charset_named, min=4)],
+        left_boundary=boundary_named,
+        right_boundary=boundary_named,
+    ),
+]
+typed_redactor: tors.CompiledRedactor = tors.CompiledRedactor(typed_rules)
+assert len(typed_redactor) == len(typed_rules)
 
 
 def case_fold_spelling(value: tors.KeyCaseFold) -> str:
@@ -976,7 +1023,18 @@ if TYPE_CHECKING:
     tors.CompiledKeyMatcher(["api"], case_fold="invalid")  # pyright: ignore[reportArgumentType]
     tors.CompiledPatterns(["api"], case_fold="invalid")  # pyright: ignore[reportArgumentType]
     tors.Rule.kv("k", ["api"], key_match="invalid")  # pyright: ignore[reportArgumentType]
+    tors.Rule.kv("k", ["api"], case_fold="invalid")  # pyright: ignore[reportArgumentType]
+    tors.Rule.kv("k", ["api"], anchors=["invalid"])  # pyright: ignore[reportArgumentType]
+    tors.Rule.kv("k", ["api"], quote_modes=["invalid"])  # pyright: ignore[reportArgumentType]
+    tors.Rule.kv("k", ["api"], validator="invalid")  # pyright: ignore[reportArgumentType]
+    tors.Rule.prefix("p", ["sk-"], tail_charset="invalid")  # pyright: ignore[reportArgumentType]
+    tors.Rule.prefix("p", ["sk-"], left_boundary="invalid")  # pyright: ignore[reportArgumentType]
+    tors.Rule.segment("s", [tors.Seg.literal("a")], right_boundary="invalid")  # pyright: ignore[reportArgumentType]
+    tors.Seg.run("invalid")  # pyright: ignore[reportArgumentType]
+    tors.Rule.builtin("b", "log:jwt_tokens", validator="luhn")  # pyright: ignore[reportCallIssue]
+    tors.Rule.kv("k", ["api"], allow_case_insensitive="yes")  # pyright: ignore[reportArgumentType]
     DirectRule.kv("k", ["api"], key_match="invalid")  # pyright: ignore[reportArgumentType]
+    DirectRule.kv("k", ["api"], case_fold="invalid")  # pyright: ignore[reportArgumentType]
 
     tors.mrr([1], {1}, duplicates="invalid")  # pyright: ignore[reportArgumentType]
     tors.recall_at_k([1], {1}, 1, duplicates="invalid")  # pyright: ignore[reportArgumentType]

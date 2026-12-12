@@ -1,0 +1,339 @@
+{
+  "comment": "The canonical cross-surface redaction-rule parity matrix: one shared set of portable rule-sequence specs, input texts, and expected outputs that every surface's hermetic suite consumes unchanged (Rust core tests in src/redactor_impl.rs, Python tests/test_redactor.py, WASM Rust tests tors-wasm/tests/compiled.rs, and the built package's tors-wasm/js/tests/redactor.test.mjs). The documents speak the portable schema exactly (snake_case, absent fields taking the documented defaults), so each suite compiles them through its own constructor and asserts the same scrubbed output. Every case pins an exemption list or a `kv` key-matching option; the refusals are spec-content rejections every surface must refuse with its own error type, including the strict `null` refusal for `allow_case_insensitive`, so a surface that silently defaults it fails here.",
+  "cases": [
+    {
+      "name": "allow-prefixes-exempt-the-kv-value",
+      "rules": [
+        { "kind": "kv", "name": "kv", "keys": ["password"], "allow_prefixes": ["vault:"] }
+      ],
+      "text": "password=vault:abcd&password=abcd",
+      "scrub": "password=vault:abcd&password=***"
+    },
+    {
+      "name": "allow-exact-exempts-the-kv-value",
+      "rules": [
+        { "kind": "kv", "name": "kv", "keys": ["password"], "allow_exact": ["hunter2"] }
+      ],
+      "text": "password=hunter2&password=other",
+      "scrub": "password=hunter2&password=***"
+    },
+    {
+      "name": "allow-case-insensitive-folds-ascii",
+      "rules": [
+        {
+          "kind": "kv",
+          "name": "kv",
+          "keys": ["password"],
+          "allow_exact": ["HUNTER2"],
+          "allow_prefixes": ["Vault:"],
+          "allow_case_insensitive": true
+        }
+      ],
+      "text": "password=hunter2&password=Vault:abcd&password=other",
+      "scrub": "password=hunter2&password=Vault:abcd&password=***"
+    },
+    {
+      "name": "allow-case-insensitive-stays-ascii-only",
+      "rules": [
+        {
+          "kind": "kv",
+          "name": "kv",
+          "keys": ["password"],
+          "allow_exact": ["VÉ"],
+          "allow_case_insensitive": true
+        }
+      ],
+      "text": "password=vé&password=vÉ",
+      "scrub": "password=***&password=vÉ"
+    },
+    {
+      "name": "allow-exact-is-case-sensitive-by-default",
+      "rules": [
+        { "kind": "kv", "name": "kv", "keys": ["password"], "allow_exact": ["HUNTER2"] }
+      ],
+      "text": "password=hunter2&password=HUNTER2",
+      "scrub": "password=***&password=HUNTER2"
+    },
+    {
+      "name": "allow-prefixes-are-prefix-free-union",
+      "rules": [
+        {
+          "kind": "kv",
+          "name": "kv",
+          "keys": ["password"],
+          "allow_prefixes": ["ab", "abc", "abcd", "b"]
+        }
+      ],
+      "text": "password=abcz&password=abd&password=bcd&password=zz",
+      "scrub": "password=abcz&password=abd&password=bcd&password=***"
+    },
+    {
+      "name": "allowlist-reads-the-value-not-the-pair",
+      "rules": [
+        {
+          "kind": "kv",
+          "name": "kv",
+          "keys": ["password"],
+          "allow_prefixes": ["password=vault:"]
+        }
+      ],
+      "text": "password=vault:abcd",
+      "scrub": "password=***"
+    },
+    {
+      "name": "allowlist-on-a-builtin-rule",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "bearer",
+          "builtin": "log:bare_bearer",
+          "allow_prefixes": ["public-"]
+        }
+      ],
+      "text": "Bearer public-token-1234567890 Bearer secret-token-1234567890",
+      "scrub": "Bearer public-token-1234567890 Bearer ***"
+    },
+    {
+      "name": "kv-split-camel-case-with-separator-equivalence",
+      "rules": [
+        {
+          "kind": "kv",
+          "name": "kv",
+          "keys": ["api_key"],
+          "key_match": "segment",
+          "split_camel_case": true,
+          "separator_equivalence": true,
+          "anchors": []
+        }
+      ],
+      "text": "userApiKey=secret&x-api-key=other&xapikey=third",
+      "scrub": "userApiKey=***&x-api-key=***&xapikey=third"
+    },
+    {
+      "name": "kv-split-camel-case-can-be-the-only-segmentation",
+      "rules": [
+        {
+          "kind": "kv",
+          "name": "kv",
+          "keys": ["api"],
+          "key_match": "segment",
+          "separators": "",
+          "split_camel_case": true,
+          "anchors": []
+        }
+      ],
+      "text": "userApi=secret&userapi=other&userApiKey=third",
+      "scrub": "userApi=***&userapi=other&userApiKey=third"
+    },
+    {
+      "name": "kv-separator-equivalence-maps-each-spelling",
+      "rules": [
+        {
+          "kind": "kv",
+          "name": "kv",
+          "keys": ["api_key"],
+          "key_match": "segment",
+          "separator_equivalence": true,
+          "anchors": []
+        }
+      ],
+      "text": "x-api-key=1&x.api.key=2&x_api_key=3&xapikey=4",
+      "scrub": "x-api-key=***&x.api.key=***&x_api_key=***&xapikey=4"
+    },
+    {
+      "name": "kv-unicode-case-fold-admits-a-folded-lookalike",
+      "rules": [
+        { "kind": "kv", "name": "kv", "keys": ["password"], "case_fold": "unicode" }
+      ],
+      "text": "password=secret&paſsword=lookalike",
+      "scrub": "password=***&paſsword=***"
+    },
+    {
+      "name": "kv-unicode-substring-tokenization-uses-the-folded-vocabulary",
+      "rules": [
+        {
+          "kind": "kv",
+          "name": "kv",
+          "keys": ["password"],
+          "key_match": "substring",
+          "anchors": [],
+          "case_fold": "unicode"
+        }
+      ],
+      "text": "xpaſswordy=secret&xpa🔐swordy=other",
+      "scrub": "xpaſswordy=***&xpa🔐swordy=other"
+    },
+    {
+      "name": "kv-default-fold-leaves-a-unicode-lookalike",
+      "rules": [{ "kind": "kv", "name": "kv", "keys": ["password"] }],
+      "text": "password=secret&paſsword=lookalike",
+      "scrub": "password=***&paſsword=lookalike"
+    },
+    {
+      "name": "kv-suffix-geometry-keeps-a-longer-key-whole",
+      "rules": [
+        { "kind": "kv", "name": "kv", "keys": ["password"], "key_match": "segment" }
+      ],
+      "text": "password_v2=secret&password=ok",
+      "scrub": "password_v2=secret&password=***"
+    },
+    {
+      "name": "kv-segment-key-resolves-inside-a-longer-path",
+      "rules": [
+        { "kind": "kv", "name": "kv", "keys": ["key"], "key_match": "segment" }
+      ],
+      "text": "ax-key=1&key=2&keyspace=3",
+      "scrub": "ax-key=***&key=***&keyspace=3"
+    },
+    {
+      "name": "kv-ascii-separator-boundary-stays-literal",
+      "rules": [
+        {
+          "kind": "kv",
+          "name": "kv",
+          "keys": ["key"],
+          "key_match": "segment",
+          "separators": "s",
+          "anchors": []
+        }
+      ],
+      "text": "xskey=1&xSkey=2",
+      "scrub": "xskey=***&xSkey=2"
+    },
+    {
+      "name": "kv-separator-equivalence-folds-the-boundary",
+      "rules": [
+        {
+          "kind": "kv",
+          "name": "kv",
+          "keys": ["key"],
+          "key_match": "segment",
+          "separators": "s",
+          "separator_equivalence": true,
+          "anchors": []
+        }
+      ],
+      "text": "xskey=1&xSkey=2",
+      "scrub": "xskey=***&xSkey=***"
+    },
+    {
+      "name": "kv-exact-key-can-contain-a-space",
+      "rules": [
+        {
+          "kind": "kv",
+          "name": "kv",
+          "keys": ["foo bar"],
+          "anchors": []
+        }
+      ],
+      "text": "foo bar=secret&xfoo bar=other",
+      "scrub": "foo bar=***&xfoo bar=other"
+    },
+    {
+      "name": "kv-unicode-case-fold-can-end-in-a-folded-scalar",
+      "rules": [
+        {
+          "kind": "kv",
+          "name": "kv",
+          "keys": ["aⱥ", "clé"],
+          "case_fold": "unicode"
+        }
+      ],
+      "text": "aȺ=secret&clÉ=other",
+      "scrub": "aȺ=***&clÉ=***"
+    },
+    {
+      "name": "kv-separator-equivalence-can-end-in-a-separator",
+      "rules": [
+        {
+          "kind": "kv",
+          "name": "kv",
+          "keys": ["api_"],
+          "key_match": "segment",
+          "separator_equivalence": true,
+          "anchors": []
+        }
+      ],
+      "text": "api-=secret&api_=other",
+      "scrub": "api-=***&api_=***"
+    }
+  ],
+  "refusals": [
+    {
+      "name": "allow-case-insensitive-refuses-an-explicit-null",
+      "rules": [
+        {
+          "kind": "kv",
+          "name": "kv",
+          "keys": ["password"],
+          "allow_case_insensitive": null
+        }
+      ]
+    },
+    {
+      "name": "allow-entries-must-be-non-empty",
+      "rules": [{ "kind": "kv", "name": "kv", "keys": ["password"], "allow_exact": [""] }]
+    },
+    {
+      "name": "split-camel-case-needs-segment-key-matching",
+      "rules": [
+        {
+          "kind": "kv",
+          "name": "kv",
+          "keys": ["api"],
+          "key_match": "exact",
+          "split_camel_case": true
+        }
+      ]
+    },
+    {
+      "name": "separator-equivalence-needs-segment-key-matching",
+      "rules": [
+        {
+          "kind": "kv",
+          "name": "kv",
+          "keys": ["api_key"],
+          "key_match": "substring",
+          "separator_equivalence": true
+        }
+      ]
+    },
+    {
+      "name": "separator-equivalence-needs-a-separator-to-fold-into",
+      "rules": [
+        {
+          "kind": "kv",
+          "name": "kv",
+          "keys": ["api_key"],
+          "key_match": "segment",
+          "separators": "",
+          "separator_equivalence": true
+        }
+      ]
+    },
+    {
+      "name": "segment-key-matching-needs-separators-or-camel-case",
+      "rules": [
+        {
+          "kind": "kv",
+          "name": "kv",
+          "keys": ["api"],
+          "key_match": "segment",
+          "separators": ""
+        }
+      ]
+    },
+    {
+      "name": "unicode-case-fold-needs-case-insensitive-matching",
+      "rules": [
+        {
+          "kind": "kv",
+          "name": "kv",
+          "keys": ["api"],
+          "case_fold": "unicode",
+          "case_insensitive": false
+        }
+      ]
+    }
+  ]
+}

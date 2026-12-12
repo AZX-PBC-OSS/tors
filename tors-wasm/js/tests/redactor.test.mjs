@@ -93,6 +93,7 @@ test("the builders emit the portable schema's snake_case document", () => {
     validator: null,
     allow_prefixes: [],
     allow_exact: [],
+    allow_case_insensitive: false,
     label: null,
     priority: 0,
     stage: 0,
@@ -120,6 +121,32 @@ test("the builders emit the portable schema's snake_case document", () => {
     kind: "builtin",
     name: "jwt",
     builtin: "log:jwt_tokens",
+    allow_prefixes: [],
+    allow_exact: [],
+    allow_case_insensitive: false,
+    label: null,
+    priority: 0,
+    stage: 0,
+    replace: null,
+  });
+  assert.deepEqual(Rule.kv("k", ["password"], { caseFold: "unicode", splitCamelCase: true }), {
+    kind: "kv",
+    name: "k",
+    keys: ["password"],
+    key_match: "exact",
+    separators: "._-",
+    anchors: ["query", "conninfo"],
+    allow_spaces: false,
+    quote_modes: ["single", "double", "unquoted"],
+    case_insensitive: true,
+    split_camel_case: true,
+    separator_equivalence: false,
+    case_fold: "unicode",
+    preserve_key: true,
+    validator: null,
+    allow_prefixes: [],
+    allow_exact: [],
+    allow_case_insensitive: false,
     label: null,
     priority: 0,
     stage: 0,
@@ -355,15 +382,13 @@ test("null options bags default cleanly and non-object options fail with invalid
 });
 
 test("a built-in rule's allowlist filters its own matches", () => {
-  // `Rule.builtin` matches Python's builder, which offers no allowlists; a portable
-  // document can carry them, and the engine applies them to the built-in rule's own
-  // matches — which is why the spec type declares them for every rule kind.
+  // Every rule kind carries the exemption lists, `builtin` included: they filter the
+  // rule's own matches, and the builder emits them for a built-in rule just as it does
+  // for the four the engine compiles itself.
   withHandle(
-    CompiledRedactor.fromJson(
-      JSON.stringify({
-        rules: [{ kind: "builtin", name: "jwt", builtin: "log:jwt_tokens", allow_exact: [JWT] }],
-      }),
-    ),
+    CompiledRedactor.fromRules([
+      Rule.builtin("jwt", "log:jwt_tokens", { allowExact: [JWT], allowCaseInsensitive: true }),
+    ]),
     (redactor) => {
       assert.equal(
         redactor.scrub(`auth=${JWT}`),
@@ -373,6 +398,41 @@ test("a built-in rule's allowlist filters its own matches", () => {
       assert.equal(redactor.scrub("auth=nope"), "auth=nope");
     },
   );
+  // The portable document spelling of the same rule, and the one flag whose `null`
+  // is a config error rather than a default.
+  withHandle(
+    CompiledRedactor.fromJson(
+      JSON.stringify({ rules: [{ kind: "builtin", name: "jwt", builtin: "log:jwt_tokens" }] }),
+    ),
+    (redactor) => {
+      assert.equal(redactor.scrub(`auth=${JWT}`), "auth=***");
+    },
+  );
+  refused(
+    "invalid_spec",
+    () =>
+      CompiledRedactor.fromJson(
+        JSON.stringify({
+          rules: [
+            { kind: "kv", name: "kv", keys: ["password"], allow_case_insensitive: null },
+          ],
+        }),
+      ),
+  );
+});
+
+test("an explicit null allowCaseInsensitive from a rule builder fails with invalid_spec", () => {
+  const nullFlag = { allowCaseInsensitive: null };
+  for (const rule of [
+    Rule.builtin("b", "log:jwt_tokens", nullFlag),
+    Rule.prefix("p", ["sk-"], nullFlag),
+    Rule.segment("s", [Seg.literal("abc")], nullFlag),
+    Rule.context("c", ["dob"], [Seg.digits(8)], nullFlag),
+    Rule.kv("k", ["password"], nullFlag),
+  ]) {
+    assert.equal(rule.allow_case_insensitive, null);
+    refused("invalid_spec", () => CompiledRedactor.fromRules([rule]));
+  }
 });
 
 // --- policy and replacement ----------------------------------------------
@@ -1971,6 +2031,33 @@ test("the key matcher agrees with the cross-surface parity matrix", () => {
   for (const { name, spec } of PARITY_MATRIX.refusals) {
     try {
       refused("invalid_spec", () => CompiledKeyMatcher.fromJson(JSON.stringify(spec)));
+    } catch (error) {
+      assert.fail(`${name}: ${error.message}`);
+    }
+  }
+});
+
+/**
+ * The shared cross-surface rule matrix: one portable rule sequence per case plus the
+ * text it must scrub, consumed unchanged by the Rust core tests, the Python tests, and
+ * the WASM Rust tests.
+ */
+const RULE_PARITY_MATRIX = JSON.parse(
+  readFileSync(
+    fileURLToPath(new URL("../../../tests/redactor_rule_parity.json", import.meta.url)),
+    "utf8",
+  ),
+);
+
+test("the redactor agrees with the cross-surface rule parity matrix", () => {
+  for (const { name, rules, text, scrub } of RULE_PARITY_MATRIX.cases) {
+    withHandle(CompiledRedactor.fromRules(rules), (redactor) => {
+      assert.equal(redactor.scrub(text), scrub, name);
+    });
+  }
+  for (const { name, rules } of RULE_PARITY_MATRIX.refusals) {
+    try {
+      refused("invalid_spec", () => CompiledRedactor.fromRules(rules));
     } catch (error) {
       assert.fail(`${name}: ${error.message}`);
     }

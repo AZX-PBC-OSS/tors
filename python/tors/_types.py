@@ -298,6 +298,41 @@ RedactorRule = Mapping[str, Any]
 # accept.
 RedactorMatchMode = Literal["exact", "segment", "substring"]
 
+# The closed sets `Rule.*` and `Seg.*` spell their vocabulary with, one alias
+# per Rust `NAMES` tuple: `Anchor::NAMES`, `QuoteMode::NAMES`,
+# `Validator::NAMES`, `Boundary::NAMES`, and `Charset::NAMES`. Two of them
+# accept a mapping instead of a name (`charset` takes `{"chars": ...}` and
+# `boundary` takes `{"exclude": <charset>}`), which is why the builder
+# annotations pair them with `dict[str, Any]`.
+RedactorAnchor = Literal["query", "conninfo", "json", "header"]
+RedactorQuoteMode = Literal[
+    "single", "double", "json_escaped", "libpq_single", "unquoted"
+]
+RedactorValidator = Literal[
+    "calendar_date",
+    "geo_coordinates",
+    "has_digit",
+    "iban_mod97",
+    "ipv4",
+    "luhn",
+    "us_aba_routing",
+    "us_npi_luhn",
+    "us_ssn",
+]
+RedactorBoundaryName = Literal["none", "word", "token"]
+RedactorCharsetName = Literal[
+    "alnum",
+    "alpha",
+    "digits",
+    "hex",
+    "upper_alnum",
+    "token",
+    "token_dot",
+    "base64",
+    "path_seg",
+    "non_ws_delim",
+]
+
 # What a scan past a configured limit does: `"throw"` raises `ValueError`
 # with the corresponding limit `.kind`, while `"redact"` answers fail-closed.
 # For a standalone scrubber's input cap, that answer is `overflow_replacement`

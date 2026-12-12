@@ -115,6 +115,7 @@ fn rule(name: &str, kind: RuleSpecKind) -> RuleSpec {
         validator: None,
         allow_prefixes: Vec::new(),
         allow_exact: Vec::new(),
+        allow_case_insensitive: false,
         replace: None,
         kind,
     }
@@ -137,11 +138,13 @@ struct RuleCase {
     stage: u8,
     validator: u8,
     replace: u8,
+    allow_mode: u8,
+    allow_case_insensitive: bool,
 }
 
 /// The kv arm's key pair: a seeded base key, plus a longer key ending in it
-/// behind a `-`, so the indexed lookup's bucket walk and its longest-first
-/// resolution both have a suffix collision to work on. When the base key
+/// behind a `-`, so the shared suffix lookup's longest-first resolution has a
+/// suffix collision to work on. When the base key
 /// seeds to its fallback it is `password`, which also matches the augmented
 /// lane's fixed `password=secret123` shape. One source of truth: the
 /// augmented lane below plants shapes for the longer key, and a drift
@@ -244,42 +247,54 @@ fn build(case: &RuleCase, index: usize) -> RuleSpec {
                 },
             },
         ),
-        _ => rule(
-            &name,
-            RuleSpecKind::Kv {
-                keys: kv_keys(case),
-                key_match: match case.count % 3 {
-                    0 => KeyMatch::Exact,
-                    1 => KeyMatch::Segment,
-                    _ => KeyMatch::Substring,
+        _ => {
+            let key_match = match case.count % 3 {
+                0 => KeyMatch::Exact,
+                1 => KeyMatch::Segment,
+                _ => KeyMatch::Substring,
+            };
+            rule(
+                &name,
+                RuleSpecKind::Kv {
+                    keys: kv_keys(case),
+                    key_match,
+                    separators: "._-".to_owned(),
+                    anchors: match case.count % 5 {
+                        0 => vec![Anchor::Query],
+                        1 => vec![Anchor::Conninfo],
+                        2 => vec![Anchor::Json],
+                        3 => vec![Anchor::Header],
+                        _ => vec![
+                            Anchor::Query,
+                            Anchor::Conninfo,
+                            Anchor::Json,
+                            Anchor::Header,
+                        ],
+                    },
+                    allow_spaces: case.flag_a,
+                    quote_modes: match case.kind % 3 {
+                        0 => vec![QuoteMode::Single],
+                        1 => vec![QuoteMode::Double, QuoteMode::JsonEscaped],
+                        _ => vec![
+                            QuoteMode::LibpqSingle,
+                            QuoteMode::Double,
+                            QuoteMode::Unquoted,
+                        ],
+                    },
+                    case_insensitive: case.flag_b,
+                    split_camel_case: key_match == KeyMatch::Segment && case.flag_a,
+                    separator_equivalence: key_match == KeyMatch::Segment
+                        && case.flag_a
+                        && case.flag_b,
+                    case_fold: if case.flag_b && case.count.is_multiple_of(5) {
+                        KeyCaseFold::Unicode
+                    } else {
+                        KeyCaseFold::Ascii
+                    },
+                    preserve_key: case.flag_a,
                 },
-                separators: "._-".to_owned(),
-                anchors: match case.count % 5 {
-                    0 => vec![Anchor::Query],
-                    1 => vec![Anchor::Conninfo],
-                    2 => vec![Anchor::Json],
-                    3 => vec![Anchor::Header],
-                    _ => vec![
-                        Anchor::Query,
-                        Anchor::Conninfo,
-                        Anchor::Json,
-                        Anchor::Header,
-                    ],
-                },
-                allow_spaces: case.flag_a,
-                quote_modes: match case.kind % 3 {
-                    0 => vec![QuoteMode::Single],
-                    1 => vec![QuoteMode::Double, QuoteMode::JsonEscaped],
-                    _ => vec![
-                        QuoteMode::LibpqSingle,
-                        QuoteMode::Double,
-                        QuoteMode::Unquoted,
-                    ],
-                },
-                case_insensitive: case.flag_b,
-                preserve_key: case.flag_a,
-            },
-        ),
+            )
+        }
     };
     spec.priority = i16::from(case.priority);
     spec.stage = case.stage % 4;
@@ -302,9 +317,28 @@ fn build(case: &RuleCase, index: usize) -> RuleSpec {
         5 => Some(Replace::Drop),
         _ => Some(Replace::MaskCapture(seed(&case.chars, "***").to_owned())),
     };
-    if case.replace % 11 == 5 {
-        spec.allow_exact = vec![seed(&case.chars, "allowed").to_owned()];
+    let allow_seed = seed(&case.chars, "allowed");
+    match case.allow_mode % 4 {
+        0 => {}
+        1 => {
+            spec.allow_exact = vec![
+                allow_seed.to_owned(),
+                seed(&case.text, "secret123").to_owned(),
+            ];
+        }
+        2 => {
+            spec.allow_prefixes = vec![
+                allow_seed.to_owned(),
+                format!("{allow_seed}-more"),
+                seed(&case.text, "sk-").to_owned(),
+            ];
+        }
+        _ => {
+            spec.allow_exact = vec![allow_seed.to_owned()];
+            spec.allow_prefixes = vec![allow_seed.to_owned(), format!("{allow_seed}-more")];
+        }
     }
+    spec.allow_case_insensitive = case.allow_case_insensitive;
     spec
 }
 
@@ -997,6 +1031,12 @@ fn check_key_matcher(case: &KeyMatcherCase) {
         !(case_fold == KeyCaseFold::Unicode && !case.case_insensitive),
         "case_fold: Unicode without case insensitivity must be refused"
     );
+    assert_eq!(
+        compiled.len(),
+        keys.len() + exact_keys.len(),
+        "the registered key count is every registration, duplicates included"
+    );
+    assert!(!compiled.is_empty(), "a compiled matcher registered keys");
     for registered in keys.iter().chain(exact_keys.iter()) {
         let matched = compiled.matching_key(registered);
         assert!(

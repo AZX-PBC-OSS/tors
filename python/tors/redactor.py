@@ -32,7 +32,15 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
-from tors._types import RedactorMatchMode
+from tors._types import (
+    KeyCaseFold,
+    RedactorAnchor,
+    RedactorBoundaryName,
+    RedactorCharsetName,
+    RedactorMatchMode,
+    RedactorQuoteMode,
+    RedactorValidator,
+)
 
 # The native boundary's config-sequence backstop. Builders copy through the
 # same bound so an unbounded input cannot hang before compilation.
@@ -89,7 +97,7 @@ class Seg:
 
     @staticmethod
     def run(
-        charset: str | dict[str, Any],
+        charset: RedactorCharsetName | dict[str, Any],
         *,
         min: int = 1,
         max: int | None = None,
@@ -125,7 +133,7 @@ class Seg:
     @staticmethod
     def delimited(
         delim: str,
-        charset: str | dict[str, Any],
+        charset: RedactorCharsetName | dict[str, Any],
         *,
         min_parts: int = 1,
         max_parts: int | None = None,
@@ -204,17 +212,30 @@ class Rule:
         name: str,
         builtin: str,
         *,
+        allow_prefixes: Sequence[str] = (),
+        allow_exact: Sequence[str] = (),
+        allow_case_insensitive: bool = False,
         label: str | None = None,
         priority: int = 0,
         stage: int = 0,
         replace: str | Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """One built-in rule atomically: ``log:<rule>``, ``secret:<rule>``
-        or ``pii:<rule>``."""
+        or ``pii:<rule>``.
+
+        The two allowlists and their case folding apply to the built-in rule's
+        own matches. A built-in rule carries no ``validator``: the engine
+        compiles the built-in rule set and refuses a spec that sets one.
+        """
         return {
             "kind": "builtin",
             "name": name,
             "builtin": builtin,
+            **_allowlist(
+                allow_prefixes=allow_prefixes,
+                allow_exact=allow_exact,
+                allow_case_insensitive=allow_case_insensitive,
+            ),
             **_common(label=label, priority=priority, stage=stage, replace=replace),
         }
 
@@ -226,14 +247,15 @@ class Rule:
         min_tail: int = 8,
         max_tail: int | None = None,
         maximal: bool = True,
-        tail_charset: str | dict[str, Any] = "token",
+        tail_charset: RedactorCharsetName | dict[str, Any] = "token",
         case_insensitive: bool = False,
-        left_boundary: str | dict[str, Any] = "token",
-        right_boundary: str | dict[str, Any] = "none",
+        left_boundary: RedactorBoundaryName | dict[str, Any] = "token",
+        right_boundary: RedactorBoundaryName | dict[str, Any] = "none",
         escape_carveouts: bool = False,
-        validator: str | None = None,
+        validator: RedactorValidator | None = None,
         allow_prefixes: Sequence[str] = (),
         allow_exact: Sequence[str] = (),
+        allow_case_insensitive: bool = False,
         label: str | None = None,
         priority: int = 0,
         stage: int = 0,
@@ -256,6 +278,7 @@ class Rule:
                 validator=validator,
                 allow_prefixes=allow_prefixes,
                 allow_exact=allow_exact,
+                allow_case_insensitive=allow_case_insensitive,
                 label=label,
                 priority=priority,
                 stage=stage,
@@ -269,11 +292,12 @@ class Rule:
         segments: Sequence[dict[str, Any]],
         *,
         case_insensitive: bool = False,
-        left_boundary: str | dict[str, Any] = "word",
-        right_boundary: str | dict[str, Any] = "word",
-        validator: str | None = None,
+        left_boundary: RedactorBoundaryName | dict[str, Any] = "word",
+        right_boundary: RedactorBoundaryName | dict[str, Any] = "word",
+        validator: RedactorValidator | None = None,
         allow_prefixes: Sequence[str] = (),
         allow_exact: Sequence[str] = (),
+        allow_case_insensitive: bool = False,
         label: str | None = None,
         priority: int = 0,
         stage: int = 0,
@@ -291,6 +315,7 @@ class Rule:
                 validator=validator,
                 allow_prefixes=allow_prefixes,
                 allow_exact=allow_exact,
+                allow_case_insensitive=allow_case_insensitive,
                 label=label,
                 priority=priority,
                 stage=stage,
@@ -307,12 +332,13 @@ class Rule:
         sep_chars: str = " \t:#-.",
         max_sep_bytes: int = 8,
         case_insensitive: bool = True,
-        left_boundary: str | dict[str, Any] = "word",
-        right_boundary: str | dict[str, Any] = "word",
+        left_boundary: RedactorBoundaryName | dict[str, Any] = "word",
+        right_boundary: RedactorBoundaryName | dict[str, Any] = "word",
         redact_target: Literal["value", "full"] = "value",
-        validator: str | None = None,
+        validator: RedactorValidator | None = None,
         allow_prefixes: Sequence[str] = (),
         allow_exact: Sequence[str] = (),
+        allow_case_insensitive: bool = False,
         label: str | None = None,
         priority: int = 0,
         stage: int = 0,
@@ -334,6 +360,7 @@ class Rule:
                 validator=validator,
                 allow_prefixes=allow_prefixes,
                 allow_exact=allow_exact,
+                allow_case_insensitive=allow_case_insensitive,
                 label=label,
                 priority=priority,
                 stage=stage,
@@ -348,20 +375,31 @@ class Rule:
         *,
         key_match: RedactorMatchMode = "exact",
         separators: str = "._-",
-        anchors: Sequence[str] = ("query", "conninfo"),
+        anchors: Sequence[RedactorAnchor] = ("query", "conninfo"),
         allow_spaces: bool = False,
-        quote_modes: Sequence[str] = ("single", "double", "unquoted"),
+        quote_modes: Sequence[RedactorQuoteMode] = ("single", "double", "unquoted"),
         case_insensitive: bool = True,
+        split_camel_case: bool = False,
+        separator_equivalence: bool = False,
+        case_fold: KeyCaseFold = "ascii",
         preserve_key: bool = True,
-        validator: str | None = None,
+        validator: RedactorValidator | None = None,
         allow_prefixes: Sequence[str] = (),
         allow_exact: Sequence[str] = (),
+        allow_case_insensitive: bool = False,
         label: str | None = None,
         priority: int = 0,
         stage: int = 0,
         replace: str | Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """A ``key = value`` shape over ``=`/``:`` delimiters."""
+        """A ``key = value`` shape over ``=``/``:`` delimiters.
+
+        ``split_camel_case``, ``separator_equivalence``, and ``case_fold`` mean
+        what they mean on ``CompiledKeyMatcher``: the key lookup is the same
+        engine, asked which registered key ends at a delimiter. For legacy
+        compatibility, ASCII folding without ``separator_equivalence`` reads
+        the left-boundary ``separators`` literally.
+        """
         return {
             "kind": "kv",
             "name": name,
@@ -372,11 +410,15 @@ class Rule:
             "allow_spaces": allow_spaces,
             "quote_modes": _sequence(quote_modes, "quote_modes"),
             "case_insensitive": case_insensitive,
+            "split_camel_case": split_camel_case,
+            "separator_equivalence": separator_equivalence,
+            "case_fold": case_fold,
             "preserve_key": preserve_key,
             **_policy(
                 validator=validator,
                 allow_prefixes=allow_prefixes,
                 allow_exact=allow_exact,
+                allow_case_insensitive=allow_case_insensitive,
                 label=label,
                 priority=priority,
                 stage=stage,
@@ -400,11 +442,25 @@ def _common(
     }
 
 
+def _allowlist(
+    *,
+    allow_prefixes: Sequence[str],
+    allow_exact: Sequence[str],
+    allow_case_insensitive: bool,
+) -> dict[str, Any]:
+    return {
+        "allow_prefixes": _sequence(allow_prefixes, "allow_prefixes"),
+        "allow_exact": _sequence(allow_exact, "allow_exact"),
+        "allow_case_insensitive": allow_case_insensitive,
+    }
+
+
 def _policy(
     *,
     validator: str | None,
     allow_prefixes: Sequence[str],
     allow_exact: Sequence[str],
+    allow_case_insensitive: bool,
     label: str | None,
     priority: int,
     stage: int,
@@ -412,7 +468,10 @@ def _policy(
 ) -> dict[str, Any]:
     return {
         "validator": validator,
-        "allow_prefixes": _sequence(allow_prefixes, "allow_prefixes"),
-        "allow_exact": _sequence(allow_exact, "allow_exact"),
+        **_allowlist(
+            allow_prefixes=allow_prefixes,
+            allow_exact=allow_exact,
+            allow_case_insensitive=allow_case_insensitive,
+        ),
         **_common(label=label, priority=priority, stage=stage, replace=replace),
     }

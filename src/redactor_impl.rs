@@ -30,15 +30,18 @@
 //!   horizontal-only separator budget and a value-segment walk (the
 //!   `mrn 12345678`, `DOB: 02/29/2024` shape).
 //! - `kv` is one `memchr2(b'=', b':')` pass that resolves the key at each
-//!   delimiter through a final-byte index (longest first per bucket) and
-//!   the value forwards (the `password=…` shape, with
-//!   `exact`/`segment`/`substring` key matching, four anchors, optional
-//!   spaces around the delimiter and five quote modes).
+//!   delimiter with `CompiledKeyMatcher`'s engine (the same canonicalization,
+//!   folding, camelCase, and separator equivalence the standalone matcher
+//!   uses, asked which registered key ends there) and reads the value
+//!   forwards (the `password=…` shape, with `exact`/`segment`/`substring` key
+//!   matching, four anchors, optional spaces around the delimiter and five
+//!   quote modes).
 //!
 //! Every pass visits each byte a bounded number of times: the
 //! `aho-corasick` walks are linear, `kv`'s delimiter loop is linear in the
-//! delimiters (plus a bounded backward key comparison over that
-//! delimiter's index bucket), and every maximal charset run — a prefix
+//! delimiters (plus a bounded backward canonicalization no longer than the
+//! longest registered key, over one reused scratch buffer), and every maximal
+//! charset run — a prefix
 //! tail, a segment run, a delimited part — goes through one per-scan memo.
 //! A memo slot answers from a constant-size sparse record until the work it
 //! has charged passes a budget proportional to the text, then promotes once
@@ -149,6 +152,7 @@ use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use memchr::memchr2_iter;
 
 use crate::fold_impl::{self, PrintabilityMask};
+use crate::key_matcher_impl::{KeyScanScratch, KvSuffixHit, is_key_continue};
 use crate::limit_impl;
 use crate::pii_impl::{self, PiiRules};
 use crate::redactor_error::Result;
@@ -2013,10 +2017,11 @@ impl KeyMatch {
 }
 
 /// Where a `kv` key may start. An anchor judges the start of the enclosing
-/// ASCII key token — the whole `separators`-joined path under `segment`
-/// (including a non-delimiter separator such as `/`), the whole run of key
-/// bytes under `substring` — not the matched key suffix, while replacement
-/// geometry still targets the suffix.
+/// key token, not the matched key suffix, while replacement geometry still
+/// targets the suffix. This is the whole `separators`-joined path under
+/// `segment` (including a non-delimiter separator such as `/`), and the whole
+/// run of key bytes under `substring`. Tokenization is ASCII by default and
+/// registration-driven under Unicode substring folding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Anchor {
     /// `?`, `&`, `;`, `,`, `{`, `[`, a quote, or start of text.
@@ -2303,17 +2308,30 @@ enum RuleKind {
         right: Boundary,
     },
     /// A `key = value` shape: the key is read backwards from each
-    /// `=`/`:` delimiter, the value forwards. `matcher` encodes the key-match
-    /// mode (`Exact`/`Segment` suffix index, or `Substring` automaton over the
-    /// enclosing key token); `anchors` names the positions a key token may
-    /// start at (an empty list accepts any).
-    Kv {
-        matcher: KvKeyMatcher,
-        anchors: Vec<Anchor>,
-        allow_spaces: bool,
-        quote_modes: Vec<QuoteMode>,
-        case_insensitive: bool,
-    },
+    /// `=`/`:` delimiter, the value forwards. [`KvScan`] carries the compiled
+    /// key engine and the value's quote grammar. Boxed so the largest rule
+    /// variant does not set the size of every compiled rule.
+    Kv(Box<KvScan>),
+}
+
+/// One compiled `kv` rule: the shared key engine, the boundary and anchor
+/// vocabulary the enclosing key token is read with, and the value grammar.
+struct KvScan {
+    /// The shared key-matching engine, compiled for the delimiter-shaped
+    /// question (`CompiledKeyMatcher::compile_for_kv`).
+    matcher: CompiledKeyMatcher,
+    key_match: KeyMatch,
+    /// The configured `separators`, as written: the enclosing-token walk and
+    /// (with `folded_separators` off) the key boundary read these literal
+    /// bytes.
+    separators: String,
+    /// Whether the boundary reads the engine's folded separator mask instead
+    /// of the literal bytes, which is what `case_fold="unicode"` and
+    /// `separator_equivalence` ask for.
+    folded_separators: bool,
+    anchors: Vec<Anchor>,
+    allow_spaces: bool,
+    quote_modes: Vec<QuoteMode>,
 }
 
 /// One rule, before compilation: the shape the Python mapping and the Rust
@@ -2327,6 +2345,9 @@ pub struct RuleSpec {
     pub validator: Option<Validator>,
     pub allow_prefixes: Vec<String>,
     pub allow_exact: Vec<String>,
+    /// Compare `allow_prefixes`/`allow_exact` under ASCII case folding.
+    /// Affects nothing but the allowlists, and is implied by no other field.
+    pub allow_case_insensitive: bool,
     /// The rule's replacement. `None` means the `"***"` literal; the Python
     /// constructor folds its `default_replace` into every spec before
     /// compiling, so this fallback only applies to direct Rust callers.
@@ -2376,7 +2397,11 @@ pub enum RuleSpecKind {
     /// A `key = value` shape: the key is read backwards from each
     /// `=`/`:` delimiter, the value forwards. `key_match` scopes how much
     /// text before the delimiter counts as the key; `anchors` names the
-    /// positions a key may start at (an empty list accepts any).
+    /// positions a key may start at (an empty list accepts any). The key
+    /// lookup itself is `CompiledKeyMatcher`'s engine, so `split_camel_case`,
+    /// `separator_equivalence`, and `case_fold` mean what they mean there.
+    /// The legacy ASCII/non-equivalent left boundary reads `separators`
+    /// literally rather than using the engine's folded separator mask.
     Kv {
         keys: Vec<String>,
         key_match: KeyMatch,
@@ -2385,6 +2410,9 @@ pub enum RuleSpecKind {
         allow_spaces: bool,
         quote_modes: Vec<QuoteMode>,
         case_insensitive: bool,
+        split_camel_case: bool,
+        separator_equivalence: bool,
+        case_fold: KeyCaseFold,
         preserve_key: bool,
     },
 }
@@ -2397,8 +2425,7 @@ struct CompiledRule {
     priority: i16,
     stage: u8,
     validator: Option<Validator>,
-    allow_prefixes: Vec<String>,
-    allow_exact: Vec<String>,
+    allowlist: AllowList,
     replace: Replace,
     /// Whether `replace` targets the capture span for literal/template/token
     /// (`kv`'s `preserve_key`).
@@ -2410,15 +2437,7 @@ impl CompiledRule {
     /// Whether this rule declares an allowlist. Allowlist checks need the
     /// candidate projected back to the original text; validator checks do not.
     fn has_allowlist(&self) -> bool {
-        !self.allow_exact.is_empty() || !self.allow_prefixes.is_empty()
-    }
-
-    fn allows(&self, matched: &str) -> bool {
-        self.allow_exact.iter().any(|allowed| allowed == matched)
-            || self
-                .allow_prefixes
-                .iter()
-                .any(|allowed| matched.starts_with(allowed.as_str()))
+        !self.allowlist.is_empty()
     }
 
     /// The text `allow_exact`/`allow_prefixes` are matched against: a `kv`
@@ -2427,8 +2446,112 @@ impl CompiledRule {
     /// its whole `key=value` span during enumeration.
     fn allowlist_subject<'t>(&self, candidate: &Candidate, text: &'t str) -> &'t str {
         match (&self.kind, candidate.cap) {
-            (RuleKind::Kv { .. }, Some((start, end))) => &text[start..end],
+            (RuleKind::Kv(_), Some((start, end))) => &text[start..end],
             _ => &text[candidate.start..candidate.end],
+        }
+    }
+}
+
+/// One rule's `allow_exact`/`allow_prefixes` lists, in the shape the scan
+/// tests them in: sorted, deduplicated, prefix-free, and folded once at
+/// compilation so a candidate costs no allocation and at most one binary
+/// search per list.
+///
+/// ASCII folding (`allow_case_insensitive`) lowercases `A-Z` only, exactly
+/// like the RFC 9110 auth scheme vocabulary it exists for (`Bearer ***`,
+/// `bAsIc ***`, `Token ***`), and preserves UTF-8 boundaries because an
+/// ASCII byte can never be part of a multi-byte scalar.
+struct AllowList {
+    /// The exempt whole values, sorted and deduplicated.
+    exact: Vec<Box<str>>,
+    /// The exempt value prefixes, sorted and prefix-free: no entry is a
+    /// prefix of another, so only the last entry sorting at or before a
+    /// candidate can be its prefix.
+    prefixes: Vec<Box<str>>,
+    case_insensitive: bool,
+}
+
+impl AllowList {
+    fn new(allow_exact: &[String], allow_prefixes: &[String], case_insensitive: bool) -> Self {
+        let folded = |entries: &[String]| -> Vec<Box<str>> {
+            let mut out: Vec<Box<str>> = entries
+                .iter()
+                .map(|entry| {
+                    if case_insensitive {
+                        entry.to_ascii_lowercase().into_boxed_str()
+                    } else {
+                        Box::from(entry.as_str())
+                    }
+                })
+                .collect();
+            out.sort_unstable();
+            out.dedup();
+            out
+        };
+        let exact = folded(allow_exact);
+        let mut prefixes = folded(allow_prefixes);
+        // Keep only the entries no earlier (shorter, therefore smaller) entry
+        // already covers: `a`, `ab`, `b` keeps `a` and `b`.
+        let mut pruned: Vec<Box<str>> = Vec::with_capacity(prefixes.len());
+        for entry in prefixes.drain(..) {
+            if pruned
+                .last()
+                .is_some_and(|kept| entry.starts_with(kept.as_ref()))
+            {
+                continue;
+            }
+            pruned.push(entry);
+        }
+        Self {
+            exact,
+            prefixes: pruned,
+            case_insensitive,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.exact.is_empty() && self.prefixes.is_empty()
+    }
+
+    /// Is `subject` exempt? One binary search per list, no allocation.
+    fn allows(&self, subject: &str) -> bool {
+        self.exact
+            .binary_search_by(|entry| self.compare(entry, subject))
+            .is_ok()
+            || self.matches_prefix(subject)
+    }
+
+    /// In the prefix-free list, the last entry at or before `subject` is the
+    /// only one that can be a prefix of it (see [`Self::new`]).
+    fn matches_prefix(&self, subject: &str) -> bool {
+        let position = self
+            .prefixes
+            .partition_point(|entry| self.compare(entry, subject) != std::cmp::Ordering::Greater);
+        self.prefixes
+            .get(position.wrapping_sub(1))
+            .is_some_and(|entry| {
+                subject.len() >= entry.len()
+                    && self.equal_span(entry, &subject.as_bytes()[..entry.len()])
+            })
+    }
+
+    /// Sort order for `binary_search_by`/`partition_point`: the stored entries
+    /// are already folded, so only the candidate side is folded here.
+    fn compare(&self, entry: &str, subject: &str) -> std::cmp::Ordering {
+        if self.case_insensitive {
+            entry
+                .bytes()
+                .cmp(subject.bytes().map(|byte| byte.to_ascii_lowercase()))
+        } else {
+            entry.as_bytes().cmp(subject.as_bytes())
+        }
+    }
+
+    fn equal_span(&self, entry: &str, span: &[u8]) -> bool {
+        if self.case_insensitive {
+            span.eq_ignore_ascii_case(entry.as_bytes())
+        } else {
+            span == entry.as_bytes()
         }
     }
 }
@@ -3586,7 +3709,7 @@ impl CompiledRedactor {
         let rule = &self.rules[candidate.rule];
         if rule.has_allowlist() {
             let mapped = map(candidate);
-            if rule.allows(rule.allowlist_subject(&mapped, text)) {
+            if rule.allowlist.allows(rule.allowlist_subject(&mapped, text)) {
                 return Verdict::Skip;
             }
         }
@@ -4140,45 +4263,34 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                 }
             }
         }
-        RuleKind::Kv {
-            matcher,
-            anchors,
-            allow_spaces,
-            quote_modes,
-            case_insensitive,
-        } => {
-            kv_candidates(
-                index,
-                text,
-                matcher,
-                anchors,
-                *allow_spaces,
-                quote_modes,
-                *case_insensitive,
-                &mut out,
-                keep,
-            );
+        RuleKind::Kv(scan) => {
+            kv_candidates(index, text, scan, &mut out, keep);
         }
     }
     out
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "unpacks RuleKind::Kv fields directly for the hot scan loop"
-)]
 fn kv_candidates(
     index: usize,
     text: &str,
-    matcher: &KvKeyMatcher,
-    anchors: &[Anchor],
-    allow_spaces: bool,
-    quote_modes: &[QuoteMode],
-    case_insensitive: bool,
+    scan: &KvScan,
     out: &mut Vec<Candidate>,
     keep: &mut impl FnMut(&Candidate) -> Verdict,
 ) {
+    let KvScan {
+        matcher,
+        key_match,
+        separators,
+        folded_separators,
+        anchors,
+        allow_spaces,
+        quote_modes,
+    } = scan;
+    let (allow_spaces, folded_separators) = (*allow_spaces, *folded_separators);
     let bytes = text.as_bytes();
+    // One reusable buffer for the whole delimiter loop: resolving a key costs
+    // no per-delimiter allocation.
+    let mut scratch = KeyScanScratch::new();
     let mut consumed = 0usize;
     // A rejected candidate does not spend its value, so the delimiters
     // inside it are enumerated too and each asks for the end of the run it
@@ -4213,49 +4325,56 @@ fn kv_candidates(
         if key_end == consumed {
             continue;
         }
-        let (key_start, token_start) = match matcher {
-            KvKeyMatcher::Exact(keys) => {
-                let Some(key_start) =
-                    find_suffix_key(bytes, key_end, consumed, keys, None, case_insensitive)
+        let (key_start, token_start) = match key_match {
+            KeyMatch::Substring => {
+                let Some((key_start, token_start)) =
+                    matcher.substring_key(text, key_end, consumed, &mut scratch)
                 else {
                     continue;
                 };
-                (key_start, key_start)
+                (key_start, token_start)
             }
-            KvKeyMatcher::Segment { keys, separators } => {
-                let Some(key_start) = find_suffix_key(
-                    bytes,
+            KeyMatch::Exact | KeyMatch::Segment => {
+                // The suffix geometry `kv` has always had: the longest
+                // registered key ending at the delimiter whose left boundary
+                // holds, falling through to a shorter suffix when the longer
+                // one starts inside a word. The engine resolves the keys in
+                // canonical space (folding, camelCase, separator equivalence)
+                // and this loop keeps the boundary rule.
+                let segment = *key_match == KeyMatch::Segment;
+                let key_start = matcher.suffix_key(
+                    text,
                     key_end,
                     consumed,
-                    keys,
-                    Some(separators.as_str()),
-                    case_insensitive,
-                ) else {
+                    &mut scratch,
+                    &mut |hit: KvSuffixHit| {
+                        let mut boundary = hit.start == 0 || hit.camel_boundary;
+                        if !boundary {
+                            let previous = bytes[hit.start - 1];
+                            boundary = !is_key_continue(previous);
+                            if !boundary && segment {
+                                boundary = if folded_separators {
+                                    matcher.is_separator(previous)
+                                } else {
+                                    separators.as_bytes().contains(&previous)
+                                };
+                            }
+                        }
+                        boundary
+                    },
+                );
+                let Some(key_start) = key_start else {
                     continue;
                 };
                 // Anchors judge the start of the enclosing key token, not the
                 // matched suffix: `?api_key=1` under `Anchor::Query` is
                 // anchored at the `?` before `api`, not at the `_` before `key`.
-                let token_start = if anchors.is_empty() {
+                let token_start = if anchors.is_empty() || !segment {
                     key_start
                 } else {
                     segment_token_start(bytes, key_start, consumed, separators)
                 };
                 (key_start, token_start)
-            }
-            KvKeyMatcher::Substring {
-                automaton,
-                extra_chars,
-            } => {
-                let token_start =
-                    substring_token_start(text, bytes, key_end, consumed, extra_chars);
-                if token_start == key_end {
-                    continue;
-                }
-                let Some(m) = automaton.find(&bytes[token_start..key_end]) else {
-                    continue;
-                };
-                (token_start + m.start(), token_start)
             }
         };
         // Anchors judge the start of the enclosing key token (`token_start`);
@@ -4317,49 +4436,6 @@ fn kv_candidates(
     }
 }
 
-/// The key-continuation class for `kv` boundaries: a key char or a
-/// separator that is also a word-ish connector.
-fn is_key_continue(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
-}
-
-/// Resolve the longest suffix key ending at `key_end` that satisfies the
-/// `Exact` (`separators == None`) or `Segment` (`separators == Some(_)`)
-/// left boundary.
-fn find_suffix_key(
-    bytes: &[u8],
-    key_end: usize,
-    consumed: usize,
-    keys: &KvKeyIndex,
-    separators: Option<&str>,
-    case_insensitive: bool,
-) -> Option<usize> {
-    for key in keys.candidates(bytes[key_end - 1]) {
-        let Some(key_start) = key_end.checked_sub(key.len()) else {
-            continue;
-        };
-        if key_start < consumed {
-            continue;
-        }
-        let slice = &bytes[key_start..key_end];
-        let matches = if case_insensitive {
-            slice.eq_ignore_ascii_case(key.as_bytes())
-        } else {
-            slice == key.as_bytes()
-        };
-        if !matches {
-            continue;
-        }
-        let boundary = key_start == 0
-            || !is_key_continue(bytes[key_start - 1])
-            || separators.is_some_and(|seps| seps.as_bytes().contains(&bytes[key_start - 1]));
-        if boundary {
-            return Some(key_start);
-        }
-    }
-    None
-}
-
 /// The start of the key token enclosing a `Segment`-matched key suffix, which
 /// is what an anchor judges (`Candidate.start` stays at the suffix).
 ///
@@ -4381,89 +4457,6 @@ fn segment_token_start(bytes: &[u8], key_start: usize, consumed: usize, separato
     start
 }
 
-/// The start of the enclosing key token ending at `key_end` for `Substring`
-/// matching. Walking stops at `consumed` and never crosses `=` or `:`, so
-/// enclosing tokens across delimiters are pairwise disjoint (strictly O(n)
-/// across the whole scan) and always land on a UTF-8 char boundary.
-fn substring_token_start(
-    text: &str,
-    bytes: &[u8],
-    key_end: usize,
-    consumed: usize,
-    extra_chars: &[char],
-) -> usize {
-    if extra_chars.is_empty() {
-        let mut start = key_end;
-        while start > consumed && is_key_continue(bytes[start - 1]) {
-            start -= 1;
-        }
-        return start;
-    }
-    let mut start = key_end;
-    for (idx, c) in text[consumed..key_end].char_indices().rev() {
-        let part_of_token = (c.is_ascii() && is_key_continue(c as u8)) || extra_chars.contains(&c);
-        if !part_of_token {
-            break;
-        }
-        start = consumed + idx;
-    }
-    start
-}
-
-/// Mode-specific key lookup for a `kv` rule: `Exact` and `Segment` resolve
-/// suffixes in O(bucket) from a final-byte index, while `Substring` runs a
-/// leftmost-longest multi-pattern automaton across the bounded enclosing key
-/// token so sensitive stems match at any offset (prefix, middle, or suffix).
-enum KvKeyMatcher {
-    Exact(KvKeyIndex),
-    Segment {
-        keys: KvKeyIndex,
-        separators: String,
-    },
-    Substring {
-        automaton: AhoCorasick,
-        /// Characters appearing in configured keys outside `is_key_continue`
-        /// (excluding KV delimiters, whitespace, quotes, and backslash) so
-        /// non-ASCII or punctuated keys stay inside their enclosing token
-        /// without widening ASCII anchor boundaries for ordinary rules.
-        extra_chars: Vec<char>,
-    },
-}
-
-/// The configured keys of a `kv` rule, indexed by their final byte so a
-/// delimiter only ever scans the keys that could match it. Bucketing folds
-/// ASCII case because a case-insensitive match folds both sides' final
-/// bytes identically, and non-ASCII final bytes compare exactly — so one
-/// bucket per lowered byte serves both case modes. Keys keep the
-/// compile-time longest-first order inside each bucket, which is what makes
-/// the per-bucket scan resolve exactly what a full linear scan over all
-/// keys did.
-struct KvKeyIndex {
-    /// Indexed by ASCII-lowercased final byte; an unused bucket is an
-    /// empty `Vec` and allocates nothing.
-    buckets: Vec<Vec<Box<str>>>,
-}
-
-impl KvKeyIndex {
-    fn build(mut keys: Vec<String>) -> Self {
-        // Longest key first, so a suffix key can never pre-empt the longer
-        // key it is a suffix of at the same delimiter.
-        keys.sort_by_key(|key| std::cmp::Reverse(key.len()));
-        let mut buckets: Vec<_> = (0..256).map(|_| Vec::new()).collect();
-        for key in keys {
-            let bytes = key.as_bytes();
-            let last = bytes[bytes.len() - 1];
-            buckets[usize::from(last.to_ascii_lowercase())].push(key.into_boxed_str());
-        }
-        Self { buckets }
-    }
-
-    /// The keys that can byte-match a key ending in `last`, longest first.
-    fn candidates(&self, last: u8) -> &[Box<str>] {
-        &self.buckets[usize::from(last.to_ascii_lowercase())]
-    }
-}
-
 // --- compilation -----------------------------------------------------------
 
 /// Compile one rule, returning it and its spec-byte weight.
@@ -4476,6 +4469,7 @@ fn compile_rule(spec: RuleSpec, index: usize) -> Result<(CompiledRule, usize)> {
         validator,
         allow_prefixes,
         allow_exact,
+        allow_case_insensitive,
         replace,
         kind,
     } = spec;
@@ -4519,8 +4513,7 @@ fn compile_rule(spec: RuleSpec, index: usize) -> Result<(CompiledRule, usize)> {
             priority,
             stage,
             validator,
-            allow_prefixes,
-            allow_exact,
+            allowlist: AllowList::new(&allow_exact, &allow_prefixes, allow_case_insensitive),
             replace,
             replace_capture,
             kind,
@@ -4711,6 +4704,9 @@ fn compile_kind(
             allow_spaces,
             quote_modes,
             case_insensitive,
+            split_camel_case,
+            separator_equivalence,
+            case_fold,
             preserve_key,
         } => {
             if keys.is_empty() {
@@ -4725,62 +4721,42 @@ fn compile_kind(
             if quote_modes.is_empty() {
                 return Err(RedactorError::new(context("quote_modes must be non-empty")));
             }
-            if key_match == KeyMatch::Segment && separators.is_empty() {
-                return Err(RedactorError::new(context(
-                    "separators must be non-empty for segment key matching",
-                )));
-            }
-            if !separators.is_ascii() {
-                return Err(RedactorError::new(context("separators must be ASCII")));
-            }
             if separators.len() > MAX_SEP_BYTES {
                 return Err(RedactorError::new(context(&format!(
                     "separators is longer than {MAX_SEP_BYTES} bytes"
                 ))));
             }
             *spec_bytes += separators.len();
-            let matcher = match key_match {
-                KeyMatch::Exact => KvKeyMatcher::Exact(KvKeyIndex::build(keys)),
-                KeyMatch::Segment => KvKeyMatcher::Segment {
-                    keys: KvKeyIndex::build(keys),
-                    separators,
+            // The key lookup is the shared engine's, so every option it
+            // shares with `CompiledKeyMatcher` is validated once there; the
+            // rule context is added back here.
+            let folded_separators = separator_equivalence || case_fold == KeyCaseFold::Unicode;
+            let matcher = CompiledKeyMatcher::compile_for_kv(
+                keys,
+                KeyMatcherOptions {
+                    mode: match key_match {
+                        KeyMatch::Exact => KeyMode::Exact,
+                        KeyMatch::Segment => KeyMode::Segment,
+                        KeyMatch::Substring => KeyMode::Substring,
+                    },
+                    separators: separators.clone(),
+                    case_insensitive,
+                    case_fold,
+                    split_camel_case,
+                    separator_equivalence,
                 },
-                KeyMatch::Substring => {
-                    let mut extra_chars = Vec::new();
-                    for key in &keys {
-                        for c in key.chars() {
-                            if !(c.is_ascii() && is_key_continue(c as u8))
-                                && !c.is_ascii_whitespace()
-                                && !matches!(c, '=' | ':' | '"' | '\'' | '\\')
-                                && !extra_chars.contains(&c)
-                            {
-                                extra_chars.push(c);
-                            }
-                        }
-                    }
-                    let automaton = AhoCorasickBuilder::new()
-                        .match_kind(MatchKind::LeftmostLongest)
-                        .ascii_case_insensitive(case_insensitive)
-                        .build(&keys)
-                        .map_err(|err| {
-                            RedactorError::new(context(&format!(
-                                "could not build the key automaton: {err}"
-                            )))
-                        })?;
-                    KvKeyMatcher::Substring {
-                        automaton,
-                        extra_chars,
-                    }
-                }
-            };
+            )
+            .map_err(|err| RedactorError::new(context(err.message())))?;
             Ok((
-                RuleKind::Kv {
+                RuleKind::Kv(Box::new(KvScan {
                     matcher,
+                    key_match,
+                    separators,
+                    folded_separators,
                     anchors,
                     allow_spaces,
                     quote_modes,
-                    case_insensitive,
-                },
+                })),
                 true,
                 preserve_key,
             ))
@@ -5141,6 +5117,7 @@ mod tests {
             validator: None,
             allow_prefixes: Vec::new(),
             allow_exact: Vec::new(),
+            allow_case_insensitive: false,
             replace: None,
             kind,
         }
@@ -5228,6 +5205,34 @@ mod tests {
                 allow_spaces: false,
                 quote_modes: vec![QuoteMode::Unquoted],
                 case_insensitive: true,
+                split_camel_case: false,
+                separator_equivalence: false,
+                case_fold: KeyCaseFold::Ascii,
+                preserve_key: true,
+            },
+        )
+    }
+
+    /// A `kv` rule's key-matching options, set on an existing spec.
+    fn kv_key_options(
+        keys: &[&str],
+        split_camel_case: bool,
+        separator_equivalence: bool,
+        case_fold: KeyCaseFold,
+    ) -> RuleSpec {
+        rule(
+            "kv",
+            RuleSpecKind::Kv {
+                keys: keys.iter().map(|k| (*k).to_owned()).collect(),
+                key_match: KeyMatch::Segment,
+                separators: "._-".to_owned(),
+                anchors: Vec::new(),
+                allow_spaces: false,
+                quote_modes: vec![QuoteMode::Unquoted],
+                case_insensitive: true,
+                split_camel_case,
+                separator_equivalence,
+                case_fold,
                 preserve_key: true,
             },
         )
@@ -5494,6 +5499,9 @@ mod tests {
                 allow_spaces: false,
                 quote_modes: vec![QuoteMode::Unquoted],
                 case_insensitive: true,
+                split_camel_case: false,
+                separator_equivalence: false,
+                case_fold: KeyCaseFold::Ascii,
                 preserve_key: true,
             },
         );
@@ -5510,6 +5518,9 @@ mod tests {
                 allow_spaces: true,
                 quote_modes: vec![QuoteMode::LibpqSingle, QuoteMode::Double],
                 case_insensitive: true,
+                split_camel_case: false,
+                separator_equivalence: false,
+                case_fold: KeyCaseFold::Ascii,
                 preserve_key: true,
             },
         );
@@ -5860,7 +5871,7 @@ mod tests {
         assert_eq!(scrub(&redactor, "?password=hunter2&x=1"), "?&x=1");
     }
 
-    // --- the indexed kv key lookup ------------------------------------------
+    // --- the kv key lookup --------------------------------------------------
 
     /// A `kv` rule over an arbitrary key list: any start position and only
     /// the `unquoted` grammar, so the assertions see pure key resolution.
@@ -5875,6 +5886,9 @@ mod tests {
                 allow_spaces: false,
                 quote_modes: vec![QuoteMode::Unquoted],
                 case_insensitive,
+                split_camel_case: false,
+                separator_equivalence: false,
+                case_fold: KeyCaseFold::Ascii,
                 preserve_key: true,
             },
         )
@@ -5897,30 +5911,7 @@ mod tests {
     }
 
     #[test]
-    fn kv_key_index_buckets_longest_first_and_byte_scoped() {
-        let index = KvKeyIndex::build(vec![
-            "ab".to_owned(),
-            "Ab".to_owned(),
-            "cab".to_owned(),
-            "x!".to_owned(),
-        ]);
-        let names: Vec<&str> = index
-            .candidates(b'b')
-            .iter()
-            .map(|key| key.as_ref())
-            .collect();
-        assert_eq!(names, ["cab", "ab", "Ab"]);
-        // A final byte no key ends in (under either casing) finds nothing.
-        assert!(index.candidates(b'a').is_empty());
-        // A non-ASCII final byte only ever sees its exact keys.
-        let unicode = KvKeyIndex::build(vec!["clé".to_owned()]);
-        let é_last = "clé".as_bytes()["clé".len() - 1];
-        assert_eq!(unicode.candidates(é_last).len(), 1);
-        assert!(unicode.candidates(0x89).is_empty());
-    }
-
-    #[test]
-    fn kv_index_resolves_overlapping_suffix_keys_longest_first() {
+    fn kv_key_lookup_resolves_overlapping_suffix_keys_longest_first() {
         let redactor = compile(vec![kv_lookup_spec(
             vec![
                 "key".to_owned(),
@@ -5943,7 +5934,7 @@ mod tests {
     }
 
     #[test]
-    fn kv_index_falls_through_when_a_longer_key_fails_its_boundary() {
+    fn kv_key_lookup_falls_through_when_a_longer_key_fails_its_boundary() {
         // `x-key` byte-matches at the delimiter but starts inside a word;
         // the shorter suffix `key` begins right after the separator and
         // takes the match. `Drop` replaces the whole pair from the winning
@@ -5961,7 +5952,7 @@ mod tests {
     }
 
     #[test]
-    fn kv_index_substring_prefers_the_longest_matching_suffix() {
+    fn kv_key_lookup_substring_prefers_the_longest_matching_suffix() {
         let mut spec = kv_lookup_spec(
             vec!["x-key".to_owned(), "key".to_owned()],
             KeyMatch::Substring,
@@ -5976,7 +5967,7 @@ mod tests {
     }
 
     #[test]
-    fn kv_index_matches_both_case_modes() {
+    fn kv_key_lookup_matches_both_case_modes() {
         let insensitive = compile(vec![kv_lookup_spec(
             vec!["Api_Key".to_owned(), "clé".to_owned()],
             KeyMatch::Exact,
@@ -5997,7 +5988,7 @@ mod tests {
     }
 
     #[test]
-    fn kv_index_scales_to_large_custom_key_lists() {
+    fn kv_key_lookup_scales_to_large_custom_key_lists() {
         let redactor = compile(vec![kv_lookup_spec(large_kv_keys(), KeyMatch::Exact, true)]);
         assert_eq!(
             scrub(&redactor, "?aws_secret_access_key=x&secret_042=y&ok=1"),
@@ -6010,12 +6001,56 @@ mod tests {
     }
 
     #[test]
-    fn kv_index_skips_a_delimiter_with_no_key_room_before_it() {
+    fn kv_key_lookup_is_not_bounded_by_the_standalone_key_cap() {
+        // A `kv` rule's keys are charged against the redactor's own spec
+        // budget, never against `MAX_KEY_MATCHER_KEYS`: a rule may register
+        // more keys than one standalone matcher could.
+        let keys: Vec<String> = (0..MAX_KEY_MATCHER_KEYS + 1)
+            .map(|i| format!("key_{i}"))
+            .collect();
+        let last = keys.last().expect("a key").clone();
+        let redactor = compile(vec![kv_lookup_spec(keys, KeyMatch::Exact, true)]);
+        assert_eq!(
+            scrub(&redactor, &format!("?{last}=x")),
+            format!("?{last}=***")
+        );
+    }
+
+    #[test]
+    fn kv_key_lookup_keeps_the_legacy_literal_separator_boundary() {
+        // With the ASCII fold and no separator equivalence, the boundary test
+        // reads the `separators` bytes exactly as written, so a separator
+        // letter's other case is an ordinary key byte rather than a boundary.
+        let mut literal = kv_lookup_spec(vec!["key".to_owned()], KeyMatch::Segment, true);
+        if let RuleSpecKind::Kv { separators, .. } = &mut literal.kind {
+            *separators = "s".to_owned();
+        }
+        let literal = compile(vec![literal]);
+        assert_eq!(scrub(&literal, "xskey=1"), "xskey=***");
+        assert_eq!(scrub(&literal, "xSkey=1"), "xSkey=1");
+
+        // Equivalence is what asks for the shared, folded separator mask.
+        let mut equivalent = kv_lookup_spec(vec!["key".to_owned()], KeyMatch::Segment, true);
+        if let RuleSpecKind::Kv {
+            separators,
+            separator_equivalence,
+            ..
+        } = &mut equivalent.kind
+        {
+            *separators = "s".to_owned();
+            *separator_equivalence = true;
+        }
+        let equivalent = compile(vec![equivalent]);
+        assert_eq!(scrub(&equivalent, "xskey=1"), "xskey=***");
+        assert_eq!(scrub(&equivalent, "xSkey=1"), "xSkey=***");
+    }
+
+    #[test]
+    fn kv_key_lookup_skips_a_delimiter_with_no_key_room_before_it() {
         // `key_end` can land exactly on `consumed`: a leading `=`/`:`, a
         // leading quote the key adjustment strips, or leading spaces under
-        // `allow_spaces`. The bucket lookup reads `bytes[key_end - 1]`, so
-        // that delimiter must be skipped rather than indexed behind, and the
-        // empty key region must match nothing.
+        // `allow_spaces`. Nothing can match in an empty key region, and the
+        // empty region must not be read backwards into the text before it.
         let redactor = compile(vec![kv_lookup_spec(
             vec!["password".to_owned()],
             KeyMatch::Exact,
@@ -6048,6 +6083,9 @@ mod tests {
                         separators: separators.to_owned(),
                         anchors,
                         allow_spaces: true,
+                        split_camel_case: false,
+                        separator_equivalence: false,
+                        case_fold: KeyCaseFold::Ascii,
                         quote_modes: vec![
                             QuoteMode::Single,
                             QuoteMode::Double,
@@ -6225,6 +6263,9 @@ mod tests {
                         separators: "._-".to_owned(),
                         anchors,
                         allow_spaces: true,
+                        split_camel_case: false,
+                        separator_equivalence: false,
+                        case_fold: KeyCaseFold::Ascii,
                         quote_modes: vec![
                             QuoteMode::Single,
                             QuoteMode::Double,
@@ -6341,6 +6382,9 @@ mod tests {
                 allow_spaces: false,
                 quote_modes: vec![QuoteMode::Double, QuoteMode::Unquoted],
                 case_insensitive: true,
+                split_camel_case: false,
+                separator_equivalence: false,
+                case_fold: KeyCaseFold::Ascii,
                 preserve_key: true,
             },
         );
@@ -6367,14 +6411,225 @@ mod tests {
     }
 
     #[test]
-    fn kv_rules_keep_their_ascii_only_key_folding() {
-        // `Rule.kv` is deliberately outside `KeyCaseFold`: `RuleSpecKind::Kv`
-        // has no `case_fold` to set, and its keys keep folding ASCII only, so
-        // a Unicode case equivalent is simply a different key.
-        let redactor = compile(vec![kv_rule("password", &["password"])]);
-        assert_eq!(scrub(&redactor, "password=secret"), "password=***");
-        assert_eq!(scrub(&redactor, "PASSWORD=secret"), "PASSWORD=***");
-        assert_eq!(scrub(&redactor, "paſsword=secret"), "paſsword=secret");
+    fn kv_key_matching_options_are_the_key_matchers_own() {
+        // The default fold is ASCII, so a Unicode case equivalent is simply a
+        // different key...
+        let ascii = compile(vec![kv_rule("password", &["password"])]);
+        assert_eq!(scrub(&ascii, "password=secret"), "password=***");
+        assert_eq!(scrub(&ascii, "PASSWORD=secret"), "PASSWORD=***");
+        assert_eq!(scrub(&ascii, "paſsword=secret"), "paſsword=secret");
+
+        // ...while `case_fold: Unicode` asks the shared engine for the same
+        // simple folding `CompiledKeyMatcher` applies.
+        let unicode = compile(vec![kv_key_options(
+            &["password"],
+            false,
+            false,
+            KeyCaseFold::Unicode,
+        )]);
+        assert_eq!(scrub(&unicode, "paſsword=secret"), "paſsword=***");
+        assert_eq!(scrub(&unicode, "PASSWORD=secret"), "PASSWORD=***");
+        assert_eq!(scrub(&unicode, "passwörd=secret"), "passwörd=secret");
+
+        // The two segmentations compose exactly as they do on the standalone
+        // matcher: a camelCase suffix and every separator spelling resolve to
+        // one registered key.
+        let composed = compile(vec![kv_key_options(
+            &["api_key"],
+            true,
+            true,
+            KeyCaseFold::Ascii,
+        )]);
+        for text in [
+            "userApiKey=1",
+            "x-api-key=1",
+            "x.api.key=1",
+            "x_api_key=1",
+            "x-apiKey=1",
+        ] {
+            assert_eq!(scrub(&composed, text), text.replace("=1", "=***"), "{text}");
+        }
+        assert_eq!(scrub(&composed, "xapikey=1"), "xapikey=1");
+        // A camelCase boundary may also start the key, which is what lets a
+        // `segment` rule see `ApiKey` inside `userApiKey`.
+        assert_eq!(scrub(&composed, "user_xApiKey=1"), "user_xApiKey=***");
+    }
+
+    // --- allowlists ---------------------------------------------------------
+
+    #[test]
+    fn an_allowlist_is_sorted_deduplicated_and_prefix_free() {
+        // The stored lists are the scan's whole representation: sorted exact
+        // entries, and prefixes with every longer spelling of an earlier one
+        // dropped, so one binary search answers a candidate.
+        let case_insensitive = AllowList::new(
+            &["Beta".to_owned(), "alpha".to_owned(), "alpha".to_owned()],
+            &[
+                "ab".to_owned(),
+                "abc".to_owned(),
+                "abcd".to_owned(),
+                "b".to_owned(),
+                "ba".to_owned(),
+            ],
+            true,
+        );
+        assert_eq!(
+            case_insensitive
+                .exact
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>(),
+            ["alpha", "beta"]
+        );
+        assert_eq!(
+            case_insensitive
+                .prefixes
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>(),
+            ["ab", "b"]
+        );
+        // Folding reaches every spelling, and only the folded span decides.
+        for (subject, exempt) in [
+            ("ALPHA", true),
+            ("beta", true),
+            ("alph", false),
+            ("AB", true),
+            ("AbCdE", true),
+            ("abc", true),
+            ("bcd", true),
+            ("ba", true),
+            ("c", false),
+            ("", false),
+        ] {
+            assert_eq!(case_insensitive.allows(subject), exempt, "{subject:?}");
+        }
+
+        // The same entries compared exactly: `ALPHA` is a different value.
+        let sensitive = AllowList::new(&["Beta".to_owned()], &["ab".to_owned()], false);
+        assert!(sensitive.allows("Beta"));
+        assert!(!sensitive.allows("beta"));
+        assert!(sensitive.allows("abc"));
+        assert!(!sensitive.allows("AB"));
+
+        assert!(AllowList::new(&[], &[], false).is_empty());
+    }
+
+    #[test]
+    fn every_rule_kind_applies_an_allowlist_to_its_own_matches() {
+        // One exemption per kind, each read on that kind's own candidate: the
+        // whole match for `builtin`, `prefix`, `segment`, and `context`, and
+        // the captured value for `kv`.
+        let mut builtin = rule(
+            "bearer",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::Log(LogRule::BareBearer),
+            },
+        );
+        builtin.allow_prefixes = vec!["trusted-token-".to_owned()];
+        let mut token = prefix("sk", &["sk-"], 4);
+        token.allow_exact = vec!["sk-public".to_owned()];
+        let mut segment = rule(
+            "code",
+            RuleSpecKind::Segment {
+                segments: vec![
+                    Seg::Literal {
+                        value: "id-".to_owned(),
+                        case_insensitive: false,
+                        capture: false,
+                    },
+                    run(Charset::Token, 4, None),
+                ],
+                case_insensitive: false,
+                left: Boundary::Word,
+                right: Boundary::Word,
+            },
+        );
+        segment.allow_exact = vec!["id-public".to_owned()];
+        let mut context = rule(
+            "ctx",
+            RuleSpecKind::Context {
+                phrases: vec!["k".to_owned()],
+                value_segments: vec![run(Charset::NonWsDelim, 1, None)],
+                sep_chars: ":".to_owned(),
+                max_sep_bytes: 1,
+                case_insensitive: false,
+                left: Boundary::Word,
+                right: Boundary::Word,
+                target: RedactTarget::Value,
+            },
+        );
+        context.allow_prefixes = vec!["k:k".to_owned()];
+        let mut secret = rule(
+            "kv",
+            RuleSpecKind::Kv {
+                keys: vec!["password".to_owned()],
+                key_match: KeyMatch::Exact,
+                separators: "._-".to_owned(),
+                anchors: Vec::new(),
+                allow_spaces: false,
+                quote_modes: vec![QuoteMode::Unquoted],
+                case_insensitive: true,
+                split_camel_case: false,
+                separator_equivalence: false,
+                case_fold: KeyCaseFold::Ascii,
+                preserve_key: true,
+            },
+        );
+        secret.allow_exact = vec!["hunter2".to_owned()];
+        let redactor = compile(vec![builtin, token, segment, context, secret]);
+
+        let bearer = "Bearer trusted-token-1234567890";
+        assert_eq!(scrub(&redactor, bearer), bearer);
+        assert_eq!(
+            scrub(&redactor, "Bearer other-token-1234567890"),
+            "Bearer ***"
+        );
+        assert_eq!(scrub(&redactor, "sk-public sk-private"), "sk-public ***");
+        assert_eq!(scrub(&redactor, "id-public id-secret"), "id-public ***");
+        // An exempt outer context candidate skips only that candidate so a
+        // nested candidate still redacts, while a non-exempt outer match
+        // redacts normally.
+        assert_eq!(scrub(&redactor, "k:k:x"), "k:k:***");
+        assert_eq!(scrub(&redactor, "k:k k:secret"), "k:k k:***");
+        assert_eq!(
+            scrub(&redactor, "password=hunter2&password=other"),
+            "password=hunter2&password=***"
+        );
+    }
+
+    #[test]
+    fn an_allowlist_folds_ascii_case_only() {
+        let mut token = prefix("sk", &["sk-"], 4);
+        token.allow_prefixes = vec!["SK-PUB".to_owned()];
+        token.allow_case_insensitive = true;
+        let folded = compile(vec![token]);
+        assert_eq!(scrub(&folded, "sk-public"), "sk-public");
+        assert_eq!(scrub(&folded, "sk-private"), "***");
+
+        // A non-ASCII case pair is a different value: ASCII folding is a
+        // byte-level map, never a Unicode one.
+        let mut accented = rule(
+            "kv",
+            RuleSpecKind::Kv {
+                keys: vec!["password".to_owned()],
+                key_match: KeyMatch::Exact,
+                separators: "._-".to_owned(),
+                anchors: Vec::new(),
+                allow_spaces: false,
+                quote_modes: vec![QuoteMode::Unquoted],
+                case_insensitive: true,
+                split_camel_case: false,
+                separator_equivalence: false,
+                case_fold: KeyCaseFold::Ascii,
+                preserve_key: true,
+            },
+        );
+        accented.allow_exact = vec!["VÉ".to_owned()];
+        accented.allow_case_insensitive = true;
+        let accented = compile(vec![accented]);
+        assert_eq!(scrub(&accented, "password=VÉ"), "password=VÉ");
+        assert_eq!(scrub(&accented, "password=vé"), "password=***");
     }
 
     // --- the security ordering ---------------------------------------------
@@ -6654,6 +6909,9 @@ mod tests {
                 allow_spaces: false,
                 quote_modes,
                 case_insensitive: true,
+                split_camel_case: false,
+                separator_equivalence: false,
+                case_fold: KeyCaseFold::Ascii,
                 preserve_key: true,
             },
         );
@@ -6749,6 +7007,9 @@ mod tests {
                 allow_spaces: true,
                 quote_modes,
                 case_insensitive: true,
+                split_camel_case: false,
+                separator_equivalence: false,
+                case_fold: KeyCaseFold::Ascii,
                 preserve_key: true,
             },
         )
@@ -7995,6 +8256,9 @@ mod tests {
                         allow_spaces: false,
                         quote_modes: vec![QuoteMode::Unquoted],
                         case_insensitive: true,
+                        split_camel_case: false,
+                        separator_equivalence: false,
+                        case_fold: KeyCaseFold::Ascii,
                         preserve_key: true,
                     },
                 );
@@ -8661,6 +8925,9 @@ mod tests {
                 allow_spaces: true,
                 quote_modes: vec![QuoteMode::Unquoted],
                 case_insensitive: true,
+                split_camel_case: false,
+                separator_equivalence: false,
+                case_fold: KeyCaseFold::Ascii,
                 preserve_key: true,
             },
         );
@@ -10870,5 +11137,216 @@ mod tests {
         assert_eq!(scrub(&redactor, "sk-sk-sk-"), "sk-sk-sk-");
         // A valid inner tail is enough: the union still starts leftmost.
         assert_eq!(scrub(&redactor, "sk-sk-9"), "***");
+    }
+
+    // --- cross-surface rule parity -----------------------------------------
+    //
+    // The shared matrix at tests/redactor_rule_parity.json is the one document
+    // every surface's hermetic suite consumes: this adapter maps a portable rule
+    // document onto `RuleSpec` (the same defaults the binding layers apply,
+    // mirrored rather than imported, because the core has no production JSON
+    // API). Every flag is read strictly, so a `null` the surfaces' parsers must
+    // refuse is refused here too. serde_json is a `full` dependency, so the lean
+    // redaction lane (which shares the file but not the JSON edge) leaves this
+    // cell out.
+    #[cfg(feature = "full")]
+    fn parity_opt_strings(value: &serde_json::Value, field: &str) -> Option<Vec<String>> {
+        value.get(field).map(|items| {
+            items
+                .as_array()
+                .unwrap_or_else(|| panic!("{field} must be an array"))
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .unwrap_or_else(|| panic!("{field} entries must be strings"))
+                        .to_owned()
+                })
+                .collect()
+        })
+    }
+
+    #[cfg(feature = "full")]
+    fn parity_strings(value: &serde_json::Value, field: &str) -> Vec<String> {
+        parity_opt_strings(value, field).unwrap_or_default()
+    }
+
+    #[cfg(feature = "full")]
+    fn parity_str(value: &serde_json::Value, field: &str) -> Option<String> {
+        value.get(field).map(|entry| {
+            entry
+                .as_str()
+                .unwrap_or_else(|| panic!("{field} must be a string"))
+                .to_owned()
+        })
+    }
+
+    #[cfg(feature = "full")]
+    fn parity_bool(value: &serde_json::Value, field: &str, default: bool) -> Result<bool> {
+        match value.get(field) {
+            None => Ok(default),
+            Some(entry) => entry
+                .as_bool()
+                .map(Ok)
+                .unwrap_or_else(|| Err(RedactorError::new(format!("{field} must be a bool")))),
+        }
+    }
+
+    #[cfg(feature = "full")]
+    fn parity_named<T>(
+        value: &serde_json::Value,
+        field: &str,
+        names: &[&str],
+        parse: fn(&str) -> Option<T>,
+    ) -> Result<Option<T>> {
+        match parity_str(value, field) {
+            None => Ok(None),
+            Some(name) => parse(&name)
+                .map(Some)
+                .ok_or_else(|| RedactorError::new(format!("{field} must be one of {names:?}"))),
+        }
+    }
+
+    #[cfg(feature = "full")]
+    fn parity_enum<T>(
+        value: &serde_json::Value,
+        field: &str,
+        names: &[&str],
+        parse: fn(&str) -> Option<T>,
+        default: T,
+    ) -> Result<T> {
+        Ok(parity_named(value, field, names, parse)?.unwrap_or(default))
+    }
+
+    #[cfg(feature = "full")]
+    fn parity_rule(value: &serde_json::Value) -> Result<RuleSpec> {
+        let known = [
+            "kind",
+            "name",
+            "allow_prefixes",
+            "allow_exact",
+            "allow_case_insensitive",
+            "builtin",
+            "keys",
+            "key_match",
+            "separators",
+            "anchors",
+            "allow_spaces",
+            "quote_modes",
+            "case_insensitive",
+            "split_camel_case",
+            "separator_equivalence",
+            "case_fold",
+            "preserve_key",
+        ];
+        let fields = value.as_object().expect("a rule must be a mapping");
+        if let Some(unknown) = fields.keys().find(|key| !known.contains(&key.as_str())) {
+            return Err(RedactorError::new(format!("unknown rule field {unknown}")));
+        }
+        let kind_name = parity_str(value, "builtin");
+        let kind = match parity_str(value, "kind").as_deref().expect("a kind") {
+            "builtin" => {
+                let spec = kind_name.expect("a builtin rule names its built-in spec");
+                RuleSpecKind::Builtin {
+                    builtin: BuiltinRule::parse(&spec)
+                        .ok_or_else(|| RedactorError::new(format!("unknown builtin {spec:?}")))?,
+                }
+            }
+            "kv" => RuleSpecKind::Kv {
+                keys: parity_strings(value, "keys"),
+                key_match: parity_enum(
+                    value,
+                    "key_match",
+                    &KeyMatch::NAMES,
+                    KeyMatch::from_name,
+                    KeyMatch::Exact,
+                )?,
+                separators: parity_str(value, "separators").unwrap_or_else(|| "._-".to_owned()),
+                anchors: match parity_opt_strings(value, "anchors") {
+                    None => vec![Anchor::Query, Anchor::Conninfo],
+                    Some(names) => names
+                        .iter()
+                        .map(|name| {
+                            Anchor::from_name(name).ok_or_else(|| {
+                                RedactorError::new(format!("unknown anchor {name:?}"))
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                },
+                allow_spaces: parity_bool(value, "allow_spaces", false)?,
+                quote_modes: match parity_opt_strings(value, "quote_modes") {
+                    None => vec![QuoteMode::Single, QuoteMode::Double, QuoteMode::Unquoted],
+                    Some(names) => names
+                        .iter()
+                        .map(|name| {
+                            QuoteMode::from_name(name).ok_or_else(|| {
+                                RedactorError::new(format!("unknown quote mode {name:?}"))
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                },
+                case_insensitive: parity_bool(value, "case_insensitive", true)?,
+                split_camel_case: parity_bool(value, "split_camel_case", false)?,
+                separator_equivalence: parity_bool(value, "separator_equivalence", false)?,
+                case_fold: parity_enum(
+                    value,
+                    "case_fold",
+                    &KeyCaseFold::NAMES,
+                    KeyCaseFold::from_name,
+                    KeyCaseFold::Ascii,
+                )?,
+                preserve_key: parity_bool(value, "preserve_key", true)?,
+            },
+            other => return Err(RedactorError::new(format!("unknown kind {other:?}"))),
+        };
+        Ok(RuleSpec {
+            name: parity_str(value, "name").expect("a name"),
+            label: None,
+            priority: 0,
+            stage: 0,
+            validator: None,
+            allow_prefixes: parity_strings(value, "allow_prefixes"),
+            allow_exact: parity_strings(value, "allow_exact"),
+            allow_case_insensitive: parity_bool(value, "allow_case_insensitive", false)?,
+            replace: None,
+            kind,
+        })
+    }
+
+    #[cfg(feature = "full")]
+    fn parity_redactor(rules: &serde_json::Value) -> Result<CompiledRedactor> {
+        let specs = rules
+            .as_array()
+            .expect("a rule sequence")
+            .iter()
+            .map(parity_rule)
+            .collect::<Result<Vec<_>>>()?;
+        CompiledRedactor::compile(specs, None, None)
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn rules_match_the_cross_surface_parity_matrix() {
+        let matrix: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/redactor_rule_parity.json"))
+                .expect("the matrix parses");
+        for case in matrix["cases"].as_array().expect("match cases") {
+            let name = case["name"].as_str().expect("a case name");
+            let redactor = parity_redactor(&case["rules"])
+                .unwrap_or_else(|err| panic!("parity case {name} refused: {}", err.message()));
+            let text = case["text"].as_str().expect("a text");
+            let expected = case["scrub"].as_str().expect("an expected output");
+            assert_eq!(
+                redactor.scrub(text).expect("the scan runs").into_owned(),
+                expected,
+                "parity case {name}"
+            );
+        }
+        for case in matrix["refusals"].as_array().expect("refusal cases") {
+            let name = case["name"].as_str().expect("a case name");
+            let err = parity_redactor(&case["rules"])
+                .err()
+                .unwrap_or_else(|| panic!("parity refusal {name} was accepted"));
+            assert!(!err.message().is_empty(), "a refusal carried no message");
+        }
     }
 }

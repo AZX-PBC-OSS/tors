@@ -1102,6 +1102,7 @@ class TestRedactorBuilderExamples:
             "validator": None,
             "allow_prefixes": [],
             "allow_exact": [],
+            "allow_case_insensitive": False,
             "label": None,
             "priority": 0,
             "stage": 0,

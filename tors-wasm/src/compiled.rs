@@ -147,6 +147,22 @@ impl Fields {
         }
     }
 
+    /// A `bool` field that refuses an explicit `null`; an absent field is
+    /// `false`. Every other boolean in the spec reads `null` as "use the
+    /// default"; `allow_case_insensitive` is the one field whose absence is a
+    /// stated default and whose `null` is a config error, so a document cannot
+    /// silently drop an exemption's case folding.
+    fn take_strict_bool(&mut self, key: &str) -> Result<bool, CoreError> {
+        match self.take(key) {
+            None => Ok(false),
+            Some(Value::Bool(flag)) => Ok(flag),
+            Some(other) => Err(CoreError::invalid_spec(format!(
+                "{key} must be a bool, found {}",
+                describe(&other)
+            ))),
+        }
+    }
+
     fn take_int(&mut self, key: &str) -> Result<Option<i64>, CoreError> {
         match self.take(key) {
             None | Some(Value::Null) => Ok(None),
@@ -470,6 +486,7 @@ fn rule(value: Value, default_replace: &Replace) -> Result<RuleSpec, CoreError> 
         .take_names("allow_prefixes", ctx)?
         .unwrap_or_default();
     let allow_exact = fields.take_names("allow_exact", ctx)?.unwrap_or_default();
+    let allow_case_insensitive = fields.take_strict_bool("allow_case_insensitive")?;
     let replace = fields
         .take_opt_with("replace", replace)?
         .unwrap_or_else(|| default_replace.clone());
@@ -579,6 +596,18 @@ fn rule(value: Value, default_replace: &Replace) -> Result<RuleSpec, CoreError> 
                 allow_spaces: fields.take_bool("allow_spaces", false)?,
                 quote_modes,
                 case_insensitive: fields.take_bool("case_insensitive", true)?,
+                split_camel_case: fields.take_bool("split_camel_case", false)?,
+                separator_equivalence: fields.take_bool("separator_equivalence", false)?,
+                case_fold: match fields.take_str("case_fold")? {
+                    None => KeyCaseFold::Ascii,
+                    Some(name) => parse_enum(
+                        "case_fold",
+                        &name,
+                        KeyCaseFold::from_name,
+                        &KeyCaseFold::NAMES,
+                        ErrorCode::InvalidRule,
+                    )?,
+                },
                 preserve_key: fields.take_bool("preserve_key", true)?,
             }
         }
@@ -598,6 +627,7 @@ fn rule(value: Value, default_replace: &Replace) -> Result<RuleSpec, CoreError> 
         validator,
         allow_prefixes,
         allow_exact,
+        allow_case_insensitive,
         replace: Some(replace),
         kind,
     })
