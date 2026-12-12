@@ -465,11 +465,20 @@ def pdf_classify(
     no page rasterization (``pdf_oxide``'s ``gather_page_signals`` inspects
     embedded images to measure image coverage). Encrypted documents and errors
     returned by ``classify_page`` fail closed (``ValueError``, or ``OSError``
-    on I/O errors), while image or
-    content decode failures swallowed inside ``pdf_oxide 0.3.78``'s best-effort
-    ``gather_page_signals`` can still classify a damaged scanned page as
-    ``"empty"`` with ``image_area_ratio == 0.0`` and omit it from
-    ``pages_needing_ocr``. ``path`` or ``data=``; ``password=`` for an
+    on I/O errors), while ``image_area_ratio`` reports only what the decode
+    measured: an undecodable image contributes no area, so the field is ``0.0``
+    when none of the page's rasters can be decoded. A textless page the engine
+    therefore calls ``"empty"`` whose
+    MediaBox-clipped drawn raster boxes, counting only images at least two
+    pixels wide and tall, cover at least a hundredth of the page is reported as
+    the scan it is (``"scanned"`` with reason ``"no_text_layer_present"``) and
+    enters ``pages_needing_ocr``, its measured signals unchanged. Genuine blank
+    pages, unused image resources, sub-threshold or off-page boxes, zero-area
+    matrices, and images with a pixel dimension below two stay ``"empty"``.
+    Errors returned by the handle or MediaBox reads fail closed with page
+    context; the handle API's existing best-effort degradation for
+    content-operator syntax damage and skipped Form XObjects still yields no
+    boxes. ``path`` or ``data=``; ``password=`` for an
     encrypted PDF. ``backend=`` is ``"auto"``/``"oxide"`` (the pdf_oxide lane,
     byte-identical; ``"anydoc"`` is refused: its PDF surface is the
     ``to_markdown``/``to_text`` conversion pair); an explicit ``max_bytes=``
@@ -490,7 +499,8 @@ def pdf_classify(
     ``treat_invisible_text_as_scanned`` and document rollups run, leaving the
     measured signals unchanged. ``treat_invisible_text_as_scanned=True`` reports an
     upstream text-layer page whose image covers at least half the page
-    (``image_area_ratio >= 0.50``) and whose text is at least half invisible
+    (``image_area_ratio >= 0.50``, with the page's drawn image boxes as the
+    fallback when that measurement falls short) and whose text is at least half invisible
     ``3 Tr`` drawing (``invisible_text_ratio >= 0.50``) as ``PageKind.SCANNED``
     with reason ``"text_layer_below_threshold"``, before ``page_kinds``,
     ``pages_needing_ocr``, ``has_text``, and ``image_only`` are derived: the

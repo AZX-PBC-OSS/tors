@@ -171,7 +171,8 @@ pyo3::create_exception!(
 ///
 /// `treat_invisible_text_as_scanned` (a `bool`, default `False`) rewrites
 /// the verdict of a forged scan: an upstream `TextLayer` page whose image
-/// covers at least half the page (`image_area_ratio >= 0.50`) and whose
+/// covers at least half the page (`image_area_ratio >= 0.50`, with the page's
+/// drawn image boxes as the fallback when that measurement falls short) and whose
 /// text is at least half invisible `3 Tr` drawing
 /// (`invisible_text_ratio >= 0.50`) is reported as `Scanned` with reason
 /// `text_layer_below_threshold`, so the OCR-sidecar text OCR itself wrote
@@ -195,12 +196,22 @@ pyo3::create_exception!(
 /// a missing `/MediaBox`, a corrupt/null page object, or a truncated `/Kids`
 /// tree) also fail closed with a `ValueError` (or `OSError` on I/O errors)
 /// naming the 0-based page index
-/// (unlike `classify_document`'s blanket downgrade to `"empty"`). Image or
-/// content decode failures swallowed inside `pdf_oxide 0.3.78`'s best-effort
-/// `gather_page_signals` (`extract_images(page).unwrap_or_default()` /
-/// `extract_images_filtered`) do not return an error and can still classify a
-/// damaged scanned page as `"empty"` with `image_area_ratio == 0.0`, omitting
-/// it from `pages_needing_ocr`. A `path=` naming a FIFO,
+/// (unlike `classify_document`'s blanket downgrade to `"empty"`). `pdf_oxide
+/// 0.3.78`'s best-effort `gather_page_signals` (`extract_images(page)
+/// .unwrap_or_default()` / `extract_images_filtered`) swallows image decode
+/// failures instead of returning an error, so an undecodable image contributes
+/// no measured area and `image_area_ratio` is `0.0` when none of the page's
+/// rasters can be decoded. A textless page the engine therefore calls `"empty"`
+/// whose MediaBox-clipped
+/// drawn raster boxes, counting only images at least two pixels wide and tall,
+/// cover at least a hundredth of the page is reported as the scan it is
+/// (`"scanned"` with reason `"no_text_layer_present"`) and enters
+/// `pages_needing_ocr`, its measured signals unchanged. Genuine blank pages,
+/// unused image resources, sub-threshold or off-page boxes, zero-area matrices,
+/// and images with a pixel dimension below two stay `"empty"`. Errors returned
+/// by the handle or MediaBox reads fail closed with page context; the handle
+/// API's existing best-effort degradation for content-operator syntax damage
+/// and skipped Form XObjects still yields no boxes. A `path=` naming a FIFO,
 /// device, or socket is a `ValueError` naming `path` and the kind (the
 /// shared source spine reads regular files only: open(2) on a no-writer
 /// FIFO blocks forever with the GIL released, and `/dev/zero` reads
@@ -375,9 +386,15 @@ fn column_layout_repr(columns: &tors::pdf_impl::ColumnLayout) -> String {
 /// Signal fields reflect `pdf_oxide`'s best-effort `gather_page_signals`
 /// pass (`text_char_count` is Unicode scalar count `s.text.chars().count()`,
 /// and `gather_page_signals` inspects/decodes embedded images to measure
-/// image coverage; image/content decode failures swallowed inside `pdf_oxide
-/// 0.3.78` can still classify a damaged scanned page as `"empty"` with
-/// `image_area_ratio == 0.0` and omit it from `pages_needing_ocr`).
+/// image coverage). `image_area_ratio` is the decode-based measurement: an
+/// image whose codec or payload cannot be decoded contributes no area, so the
+/// field is `0.0` when none of the page's rasters can be decoded, even though
+/// the page paints them. The verdict and `reason`
+/// therefore also read the page's drawn image boxes: a textless page the
+/// engine called `"empty"` whose MediaBox-clipped drawn raster boxes, counting
+/// only images at least two pixels wide and tall, cover at least a hundredth of
+/// the page is reported as `"scanned"` / `"no_text_layer_present"` while
+/// `image_area_ratio` keeps reporting what the engine measured.
 #[pyclass(module = "_tors_documents")]
 pub struct PageClassification {
     inner: tors::pdf_impl::PageClassification,

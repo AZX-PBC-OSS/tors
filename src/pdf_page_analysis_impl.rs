@@ -100,7 +100,9 @@ pub enum InvisibleTextPolicy {
     UseExisting,
     /// Treat an upstream `TextLayer` page whose text is at least half invisible
     /// over an image covering at least half the page as the scan it is, so the
-    /// caller re-OCRs it instead of trusting the existing sidecar.
+    /// caller re-OCRs it instead of trusting the existing sidecar. Decoded
+    /// coverage is checked first, with the page's drawn image boxes as the
+    /// fallback whenever that measurement falls short.
     Reocr,
 }
 
@@ -137,7 +139,37 @@ pub(crate) fn invisible_text_masks_scanned_page(
 ) -> bool {
     is_text_layer
         && image_area_ratio >= MIN_SCAN_IMAGE_AREA_RATIO
-        && invisible_text_ratio >= INVISIBLE_TEXT_SIDECAR_RATIO
+        && has_invisible_text_sidecar_ratio(invisible_text_ratio)
+}
+
+/// Whether the page's text is hidden far enough to be an OCR sidecar: at least
+/// [`INVISIBLE_TEXT_SIDECAR_RATIO`] of it invisible, so the visible text a
+/// reader actually sees is not worth extracting on its own. A `NaN` ratio fails
+/// the comparison and is never treated as a sidecar.
+pub(crate) fn has_invisible_text_sidecar_ratio(invisible_text_ratio: f32) -> bool {
+    invisible_text_ratio >= INVISIBLE_TEXT_SIDECAR_RATIO
+}
+
+/// Whether a page the engine read as `Empty` is really a scan: no glyphs at
+/// all, yet a raster image covers at least
+/// [`MIN_EMPTY_RECOVERY_IMAGE_AREA_RATIO`] of the MediaBox.
+///
+/// The engine's `page_is_empty` signal treats any decoded image coverage below
+/// `0.01` as empty, and a codec it cannot decode contributes none at all, so a
+/// scanned page whose only raster is JBIG2, JPEG 2000, or a corrupt payload
+/// reaches this rule with `is_empty == true` and a drawn-bbox coverage that
+/// says otherwise. Both guards below are independent: a page with any glyph is
+/// not the silent OCR drop this rule repairs, and a draw too small to matter is
+/// a logo or a sticker, not a scan. A `NaN` coverage fails the comparison and
+/// never recovers a page.
+pub(crate) fn drawn_raster_recovers_empty_page(
+    is_empty: bool,
+    text_char_count: usize,
+    drawn_raster_area_ratio: f32,
+) -> bool {
+    is_empty
+        && text_char_count == 0
+        && drawn_raster_area_ratio >= MIN_EMPTY_RECOVERY_IMAGE_AREA_RATIO
 }
 
 /// Whether the engine's scan verdict is a false positive: a short page whose
@@ -2540,6 +2572,11 @@ const MIN_SCAN_IMAGE_AREA_RATIO: f32 = 0.50;
 /// still has a real, visible text layer worth extracting.
 const INVISIBLE_TEXT_SIDECAR_RATIO: f32 = 0.50;
 
+/// Drawn-raster coverage that turns an engine `Empty` page into a scan: the
+/// same one-percent image floor the engine's `page_is_empty` signal applies, so
+/// the recovery takes over exactly where the measurement stops counting.
+const MIN_EMPTY_RECOVERY_IMAGE_AREA_RATIO: f32 = 0.01;
+
 /// All-ASCII-hex words at least this long are digests and identifiers, not
 /// vocabulary.
 const HEX_CORE_MIN_LEN: usize = 8;
@@ -3280,6 +3317,33 @@ mod tests {
         assert!(!invisible_text_masks_scanned_page(true, 0.99, 0.49));
         // A page the engine already reads as a scan needs no promotion.
         assert!(!invisible_text_masks_scanned_page(false, 0.99, 1.0));
+        // An unmeasurable ratio is never read as a sidecar.
+        assert!(!invisible_text_masks_scanned_page(true, 0.99, f32::NAN));
+    }
+
+    #[test]
+    fn the_sidecar_threshold_is_half_the_pages_text() {
+        assert!(has_invisible_text_sidecar_ratio(0.50));
+        assert!(has_invisible_text_sidecar_ratio(1.0));
+        assert!(!has_invisible_text_sidecar_ratio(0.4999));
+        assert!(!has_invisible_text_sidecar_ratio(0.0));
+        assert!(!has_invisible_text_sidecar_ratio(f32::NAN));
+    }
+
+    #[test]
+    fn a_textless_page_with_drawn_raster_coverage_is_recovered_as_a_scan() {
+        assert!(drawn_raster_recovers_empty_page(true, 0, 0.01));
+        assert!(drawn_raster_recovers_empty_page(true, 0, 0.5));
+        assert!(drawn_raster_recovers_empty_page(true, 0, 1.0));
+        // Anything the engine could not call empty is not this repair's page.
+        assert!(!drawn_raster_recovers_empty_page(false, 0, 1.0));
+        // Glyphs mean the page is not the silent OCR drop the rule repairs.
+        assert!(!drawn_raster_recovers_empty_page(true, 1, 1.0));
+        // Below the engine's own image floor, and unmeasurable coverage, keep
+        // the page empty.
+        assert!(!drawn_raster_recovers_empty_page(true, 0, 0.0099));
+        assert!(!drawn_raster_recovers_empty_page(true, 0, 0.0));
+        assert!(!drawn_raster_recovers_empty_page(true, 0, f32::NAN));
     }
 
     /// The repair's positive baseline: a two-glyph, one-word page the engine

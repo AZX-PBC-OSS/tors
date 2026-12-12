@@ -259,9 +259,15 @@ def _heading_pdf() -> bytes:
     return _objects_pdf(_page_objects(content))
 
 
+def _placed_image(width: int, height: int, x: int, y: int) -> bytes:
+    """The ``cm`` that paints ``/Im0`` at ``(x, y)`` across ``width`` x
+    ``height`` user-space points."""
+    return f"q {width} 0 0 {height} {x} {y} cm /Im0 Do Q".encode("ascii")
+
+
 # The classification fixtures' two shared content streams: a full-page scan
 # draw, and an OCR sidecar's wholly invisible `3 Tr` text layer.
-_FULL_PAGE_SCAN = b"q 612 0 0 792 0 0 cm /Im0 Do Q"
+_FULL_PAGE_SCAN = _placed_image(612, 792, 0, 0)
 _INVISIBLE_SIDECAR_TEXT = (
     b"BT /F1 12 Tf 3 Tr 50 700 Td "
     b"(Searchable invisible OCR text layer over scanned page.) Tj ET"
@@ -1516,6 +1522,38 @@ class TestPdfClassifyEvidence:
             + b"\nendstream"
         )
 
+    @staticmethod
+    def _form_obj(content: bytes, xobject_id: int = 6) -> bytes:
+        """A Form XObject carrying `content` with its own `/Im0` resource."""
+        return (
+            f"<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] "
+            f"/Resources << /XObject << /Im0 {xobject_id} 0 R >> >> "
+            f"/Length {len(content)} >>\nstream\n"
+        ).encode("ascii") + content + b"\nendstream"
+
+    @staticmethod
+    def _jbig2_image_obj(width: int = 612, height: int = 792) -> bytes:
+        """A JBIG2 image XObject whose payload no decoder accepts: the codec
+        the shipped wheel cannot read at all, and one no build can read from
+        these bytes."""
+        payload = b"\x00\x00\x00\x01\x30\x00\x01\x00\x00\x00\x13"
+        return (
+            f"<< /Type /XObject /Subtype /Image /Width {width} /Height {height} "
+            "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode "
+            f"/Length {len(payload)} >>\nstream\n"
+        ).encode("ascii") + payload + b"\nendstream"
+
+    @staticmethod
+    def _jpx_image_obj(width: int = 612, height: int = 792) -> bytes:
+        """The JPEG 2000 twin of `_jbig2_image_obj`: a JP2 signature box with
+        no codestream behind it."""
+        payload = b"\x00\x00\x00\x0cjP  \r\n\x87\n"
+        return (
+            f"<< /Type /XObject /Subtype /Image /Width {width} /Height {height} "
+            "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /JPXDecode "
+            f"/Length {len(payload)} >>\nstream\n"
+        ).encode("ascii") + payload + b"\nendstream"
+
     def test_missing_mediabox_on_second_page_fails_closed_with_page_index(self) -> None:
         from tors.documents import pdf_classify
 
@@ -1832,24 +1870,7 @@ class TestPdfClassifyEvidence:
         from tors.documents import PageKind
 
         short_text = _text_run("a b c d e f")
-
-        jbig2_payload = b"\x00\x00\x00\x01\x30\x00\x01\x00\x00\x00\x13"
-        jbig2_image = (
-            b"<< /Type /XObject /Subtype /Image /Width 612 /Height 792 "
-            b"/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode "
-            + f"/Length {len(jbig2_payload)} >>\nstream\n".encode("ascii")
-            + jbig2_payload
-            + b"\nendstream"
-        )
-        jpx_payload = b"\x00\x00\x00\x0cjP  \r\n\x87\n"
-        jpx_image = (
-            b"<< /Type /XObject /Subtype /Image /Width 612 /Height 792 "
-            b"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /JPXDecode "
-            + f"/Length {len(jpx_payload)} >>\nstream\n".encode("ascii")
-            + jpx_payload
-            + b"\nendstream"
-        )
-        for image in (jbig2_image, jpx_image):
+        for image in (self._jbig2_image_obj(), self._jpx_image_obj()):
             cls = pdf_classify(
                 data=_content_pdf(_FULL_PAGE_SCAN + b"\n" + short_text, image=image)
             )
@@ -1873,6 +1894,300 @@ class TestPdfClassifyEvidence:
         assert inline_cls.pages_needing_ocr == [0]
         assert inline_cls.has_text is False
         assert inline_cls.image_only is True
+
+    def test_textless_pages_whose_scan_codec_cannot_be_decoded_are_recovered_as_scans(
+        self,
+    ) -> None:
+        """A page whose whole raster is a JBIG2 or JPX image is a scan even
+        though the codec cannot be decoded: the engine measures no image
+        coverage and calls the page empty, and `pdf_classify` recovers it from
+        the drawn image boxes while `image_area_ratio` keeps reporting the
+        failed decode."""
+        from tors.documents import PageKind
+
+        for image in (self._jbig2_image_obj(), self._jpx_image_obj()):
+            cls = pdf_classify(data=_content_pdf(_FULL_PAGE_SCAN, image=image))
+            (page,) = cls.pages
+            assert page.kind == PageKind.SCANNED
+            assert page.reason == "no_text_layer_present"
+            assert page.image_area_ratio == 0.0
+            assert cls.page_kinds == [PageKind.SCANNED]
+            assert cls.pages_needing_ocr == [0]
+            assert cls.has_text is False
+            assert cls.image_only is True
+
+    def test_a_two_by_two_undecodable_raster_is_eligible_for_recovery(self) -> None:
+        """The pixel-dimension filter excludes one-pixel fills and gradients,
+        not a genuine 2x2 raster painted across the page."""
+        from tors.documents import PageKind
+
+        cls = pdf_classify(
+            data=_content_pdf(_FULL_PAGE_SCAN, image=self._jbig2_image_obj(2, 2))
+        )
+        (page,) = cls.pages
+        assert page.kind == PageKind.SCANNED
+        assert page.reason == "no_text_layer_present"
+        assert page.image_area_ratio == 0.0
+        assert cls.pages_needing_ocr == [0]
+
+    def test_inline_and_form_wrapped_undecodable_scans_are_recovered(self) -> None:
+        """The drawn boxes are read from every paint operator, so an inline
+        JPX scan and a JBIG2 scan inside a Form XObject are recovered like a
+        page-level image draw."""
+        from tors.documents import PageKind
+
+        inline = _content_pdf(
+            b"q 612 0 0 792 0 0 cm\n"
+            b"BI /W 612 /H 792 /CS /G /BPC 1 /F /JPXDecode ID\n"
+            b"junk-not-a-codestream\nEI\nQ"
+        )
+        inline_cls = pdf_classify(data=inline)
+        assert inline_cls.page_kinds == [PageKind.SCANNED]
+        assert inline_cls.pages[0].image_area_ratio == 0.0
+
+        form = self._form_obj(_FULL_PAGE_SCAN)
+        wrapped = _objects_pdf(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R "
+                b"/Resources << /XObject << /Fm0 5 0 R >> >> "
+                b"/MediaBox [0 0 612 792] /Contents 4 0 R >>",
+                self._stream_obj(b"/Fm0 Do"),
+                form,
+                self._jbig2_image_obj(),
+            ]
+        )
+        wrapped_cls = pdf_classify(data=wrapped)
+        assert wrapped_cls.page_kinds == [PageKind.SCANNED]
+        assert wrapped_cls.pages_needing_ocr == [0]
+
+    def test_a_decoded_logo_stays_empty_alone_and_recovers_beside_a_scan(self) -> None:
+        """A decodable raster covering well under a hundredth of the page is a
+        logo, not a scan, and the page stays empty. The same logo beside a
+        page-filling undecodable scan measures as the scan it is."""
+        from tors.documents import PageKind
+
+        pixels = b"\x00" * (32 * 32)
+        logo = (
+            b"<< /Type /XObject /Subtype /Image /Width 32 /Height 32 "
+            b"/ColorSpace /DeviceGray /BitsPerComponent 8 "
+            + f"/Length {len(pixels)} >>\nstream\n".encode("ascii")
+            + pixels
+            + b"\nendstream"
+        )
+        logo_only = _content_pdf(_placed_image(32, 32, 40, 40), image=logo)
+        cls = pdf_classify(data=logo_only)
+        (page,) = cls.pages
+        assert page.kind == PageKind.EMPTY
+        assert page.reason == "empty"
+        assert 0.0 < page.image_area_ratio < 0.01
+        assert cls.pages_needing_ocr == []
+        assert cls.image_only is False
+
+        # The scan is wrapped in a Form XObject, which the decode-based image
+        # pass does not reach, so the only measured image stays the small logo
+        # and the engine calls the page empty. The drawn boxes see both.
+        form = self._form_obj(_FULL_PAGE_SCAN, xobject_id=5)
+        mixed = _objects_pdf(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R "
+                b"/Resources << /XObject << /Im0 4 0 R /Fm0 6 0 R >> >> "
+                b"/MediaBox [0 0 612 792] /Contents 7 0 R >>",
+                logo,
+                self._jbig2_image_obj(),
+                form,
+                self._stream_obj(_placed_image(32, 32, 40, 40) + b"\n/Fm0 Do"),
+            ]
+        )
+        mixed_cls = pdf_classify(data=mixed)
+        (mixed_page,) = mixed_cls.pages
+        assert mixed_page.kind == PageKind.SCANNED
+        assert mixed_page.reason == "no_text_layer_present"
+        assert mixed_cls.pages_needing_ocr == [0]
+
+    @pytest.mark.parametrize(
+        "width,height,content",
+        [
+            pytest.param(1, 1, _FULL_PAGE_SCAN, id="one-by-one-fill"),
+            pytest.param(1, 792, _FULL_PAGE_SCAN, id="one-pixel-strip"),
+            pytest.param(100, 100, _placed_image(1, 1, 20, 20), id="one-point-tracker"),
+            pytest.param(612, 792, b"q 0 0 0 0 cm /Im0 Do Q", id="zero-ctm"),
+            pytest.param(612, 792, _placed_image(612, 792, 700, 900), id="off-page"),
+        ],
+    )
+    def test_draws_too_small_or_off_the_page_keep_the_page_empty(
+        self, width: int, height: int, content: bytes
+    ) -> None:
+        """A 1x1 stretched fill, a one-pixel strip, a one-point tracker, a
+        zero-CTM draw, and a draw entirely off the MediaBox are not scans: each
+        page keeps the engine's empty verdict and stays out of the OCR list."""
+        from tors.documents import PageKind
+
+        cls = pdf_classify(
+            data=_content_pdf(content, image=self._jbig2_image_obj(width, height))
+        )
+        (page,) = cls.pages
+        assert page.kind == PageKind.EMPTY
+        assert page.reason == "empty"
+        assert cls.pages_needing_ocr == []
+        assert cls.image_only is False
+
+    def test_drawn_raster_recovery_starts_at_one_percent_of_the_mediabox(self) -> None:
+        """The drawn-box measurement, not only the pure predicate, honors the
+        inclusive one-percent boundary and leaves a draw just below it empty."""
+        from tors.documents import PageKind
+
+        image = self._jbig2_image_obj(100, 100)
+        for height, expected in ((0.99, PageKind.EMPTY), (1, PageKind.SCANNED)):
+            content = f"q 100 0 0 {height} 0 0 cm /Im0 Do Q".encode("ascii")
+            blob = _objects_pdf(
+                [
+                    b"<< /Type /Catalog /Pages 2 0 R >>",
+                    b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                    b"<< /Type /Page /Parent 2 0 R "
+                    b"/Resources << /XObject << /Im0 4 0 R >> >> "
+                    b"/MediaBox [0 0 100 100] /Contents 5 0 R >>",
+                    image,
+                    self._stream_obj(content),
+                ]
+            )
+
+            cls = pdf_classify(data=blob)
+
+            assert cls.page_kinds == [expected], f"draw height: {height}"
+            assert cls.pages[0].image_area_ratio == 0.0
+            assert cls.pages_needing_ocr == ([] if expected == PageKind.EMPTY else [0])
+
+    def test_genuine_blanks_and_unused_image_resources_stay_empty(self) -> None:
+        """A page with no content stream, and a page carrying an image it
+        never paints, have nothing to recover."""
+        from tors.documents import PageKind
+
+        assert pdf_classify(data=_blank_pdf()).page_kinds == [PageKind.EMPTY]
+        unused = _content_pdf(b"", image=self._jbig2_image_obj())
+        cls = pdf_classify(data=unused)
+        assert cls.page_kinds == [PageKind.EMPTY]
+        assert cls.pages_needing_ocr == []
+
+    def test_a_corrupt_content_stream_fails_closed_naming_the_page(self) -> None:
+        """A `/Contents` stream that cannot be decoded is reported with page
+        context instead of being guessed to hold no raster, and the selection
+        boundary keeps a healthy page from paying for it."""
+        junk = b"this is not zlib data, not even close"
+        broken = (
+            f"<< /Length {len(junk)} /Filter /FlateDecode >>\nstream\n".encode("ascii")
+            + junk
+            + b"\nendstream"
+        )
+        blob = _objects_pdf(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                b"/Contents 4 0 R >>",
+                broken,
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> "
+                b"/MediaBox [0 0 612 792] /Contents 7 0 R >>",
+                self._stream_obj(_text_run("Healthy page one text")),
+            ]
+        )
+        with pytest.raises(ValueError, match=r"page 0"):
+            pdf_classify(data=blob)
+
+        from tors.documents import PageKind
+
+        selected = pdf_classify(data=blob, pages=[1])
+        assert selected.page_count == 2
+        assert selected.page_kinds == [PageKind.TEXT]
+        assert [page.page_index for page in selected.pages] == [1]
+
+    def test_recovered_scans_join_a_selection_and_the_awaitable_twin(self) -> None:
+        """A document of a text page, an undecodable scan, and a blank page
+        reports the same verdicts through the selection and through
+        `aio.pdf_classify`."""
+        import asyncio
+
+        from tors.documents import PageKind, aio
+
+        blob = _objects_pdf(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [5 0 R 6 0 R 7 0 R] /Count 3 >>",
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                self._jbig2_image_obj(),
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> "
+                b"/MediaBox [0 0 612 792] /Contents 8 0 R >>",
+                b"<< /Type /Page /Parent 2 0 R "
+                b"/Resources << /XObject << /Im0 4 0 R >> >> "
+                b"/MediaBox [0 0 612 792] /Contents 9 0 R >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                b"/Contents 10 0 R >>",
+                self._stream_obj(_text_run("Born digital text page")),
+                self._stream_obj(_FULL_PAGE_SCAN),
+                self._stream_obj(b""),
+            ]
+        )
+        whole = pdf_classify(data=blob)
+        assert whole.page_count == 3
+        assert whole.page_kinds == [PageKind.TEXT, PageKind.SCANNED, PageKind.EMPTY]
+        assert whole.pages_needing_ocr == [1]
+
+        selected = pdf_classify(data=blob, pages=[1])
+        assert selected.page_count == 3
+        assert selected.page_kinds == [PageKind.SCANNED]
+        assert selected.pages_needing_ocr == [1]
+
+        in_thread = asyncio.run(aio.pdf_classify(data=blob, pages=[1]))
+        assert in_thread.page_kinds == selected.page_kinds
+        assert in_thread.pages[0].image_area_ratio == 0.0
+
+    def test_the_invisible_text_flag_re_ocrs_an_undecodable_scan(self) -> None:
+        """An OCR sidecar over a scan whose codec cannot be decoded has no
+        measured image coverage, so the policy measures the drawn boxes
+        instead: `treat_invisible_text_as_scanned` flips the page to a scan and
+        leaves every measured signal untouched."""
+        from tors.documents import PageKind
+
+        for image_obj in (self._jbig2_image_obj(), self._jpx_image_obj()):
+            blob = _content_pdf(
+                _FULL_PAGE_SCAN + b"\n" + _INVISIBLE_SIDECAR_TEXT, image=image_obj
+            )
+
+            kept = pdf_classify(data=blob)
+            promoted = pdf_classify(data=blob, treat_invisible_text_as_scanned=True)
+            assert (kept.page_kinds, kept.pages_needing_ocr) == ([PageKind.TEXT], [])
+            assert (kept.has_text, kept.image_only) == (True, False)
+            assert kept.pages[0].image_area_ratio == 0.0
+            assert kept.pages[0].invisible_text_ratio >= 0.5
+
+            assert (promoted.page_kinds, promoted.pages_needing_ocr) == (
+                [PageKind.SCANNED],
+                [0],
+            )
+            assert (promoted.has_text, promoted.image_only) == (False, True)
+            assert promoted.pages[0].reason == "text_layer_below_threshold"
+            # the policy reinterprets the verdict; the measurements stand
+            assert promoted.pages[0].image_area_ratio == kept.pages[0].image_area_ratio
+            assert promoted.pages[0].invisible_text_ratio == kept.pages[0].invisible_text_ratio
+            assert promoted.pages[0].text_char_count == kept.pages[0].text_char_count
+
+    def test_the_invisible_text_flag_keeps_a_thumbnail_sidecar_a_text_page(self) -> None:
+        """A 60x60 pt image under the sidecar covers well under half the
+        page, so the page keeps its text layer under either policy."""
+        from tors.documents import PageKind
+
+        blob = _content_pdf(
+            _placed_image(60, 60, 0, 0) + b"\n" + _INVISIBLE_SIDECAR_TEXT,
+            image=self._jbig2_image_obj(),
+        )
+        for treat_as_scanned in (False, True):
+            cls = pdf_classify(data=blob, treat_invisible_text_as_scanned=treat_as_scanned)
+            assert cls.page_kinds == [PageKind.TEXT]
+            assert cls.pages_needing_ocr == []
 
     def test_mixed_document_with_promoted_short_text_and_scan_rolls_up_cleanly(self) -> None:
         """A two-page document with a promoted short text page and a full-page
@@ -2571,7 +2886,11 @@ class TestPdfClassifyEvidence:
         assert promoted.pages[0].image_area_ratio >= 0.99
         assert promoted.pages[0].text_char_count == kept.pages[0].text_char_count
 
-    def test_corrupt_flate_image_stream_pins_upstream_best_effort_limit(self) -> None:
+    def test_a_corrupt_flate_scan_is_recovered_from_its_drawn_box(self) -> None:
+        """A corrupt Flate payload makes the decode-based image pass fail, so
+        the engine measures no coverage and calls the page empty. The drawn box
+        is what recovers it, while `image_area_ratio` keeps reporting the
+        failed decode."""
         import zlib
 
         from tors.documents import PageKind, pdf_classify
@@ -2604,16 +2923,17 @@ class TestPdfClassifyEvidence:
         assert healthy_cls.pages[0].reason == "no_text_layer_present"
         assert healthy_cls.pages[0].image_area_ratio >= 0.99
 
-        # Under pdf_oxide 0.3.78's best-effort gather_page_signals
-        # (extract_images(page).unwrap_or_default() / extract_images_filtered),
-        # a corrupt Flate image decode failure is swallowed rather than returned
-        # as an error, so the damaged scanned page currently classifies as empty
-        # with zero image coverage and is omitted from pages_needing_ocr.
+        # The decode failure inside pdf_oxide 0.3.78's best-effort
+        # gather_page_signals (extract_images(page).unwrap_or_default()) is
+        # swallowed rather than returned as an error, so the page reaches the
+        # recovery with zero measured coverage.
         corrupt_cls = pdf_classify(
             data=_make_flate_image_pdf(b"\xff\xfe\xfd\xfcnot-valid-zlib-stream")
         )
-        assert corrupt_cls.page_kinds == [PageKind.EMPTY]
+        assert corrupt_cls.page_kinds == [PageKind.SCANNED]
         assert all(isinstance(kind, PageKind) for kind in corrupt_cls.page_kinds)
-        assert corrupt_cls.pages_needing_ocr == []
-        assert corrupt_cls.pages[0].reason == "empty"
+        assert corrupt_cls.pages_needing_ocr == [0]
+        assert corrupt_cls.pages[0].reason == "no_text_layer_present"
         assert corrupt_cls.pages[0].image_area_ratio == 0.0
+        assert corrupt_cls.has_text is False
+        assert corrupt_cls.image_only is True

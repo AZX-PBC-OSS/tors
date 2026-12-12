@@ -192,8 +192,9 @@ use pdf_oxide::{AnnotationSubtype, LinkAction};
 pub use crate::pdf_page_analysis_impl::{ClassifyOptions, ColumnLayout, InvisibleTextPolicy};
 use crate::pdf_page_analysis_impl::{
     PageAnalysis, PdfPageFrame, SpanInput, TextQualityEvidence, UpstreamWordSignals,
-    analyze_page_spans, invisible_text_masks_scanned_page, render_paragraph_page_text,
-    render_visual_page_text, ungated_fragmentation_falsely_scanned,
+    analyze_page_spans, drawn_raster_recovers_empty_page, has_invisible_text_sidecar_ratio,
+    invisible_text_masks_scanned_page, render_paragraph_page_text, render_visual_page_text,
+    ungated_fragmentation_falsely_scanned,
 };
 
 /// One `pdf_extract` result: the per-page plain text and the whole-document
@@ -419,11 +420,16 @@ impl ClassifyReason {
 ///
 /// Signal values reflect `pdf_oxide`'s best-effort `gather_page_signals` pass
 /// (native text spans, embedded images, content-stream `Tr` operators, and
-/// vector paths). Note that `gather_page_signals` decodes embedded raster
-/// images to measure image coverage and codec signals; image or content decode
-/// failures swallowed inside `pdf_oxide 0.3.78`'s `extract_images` /
-/// `extract_images_filtered` can still yield [`PageKind::Empty`] with
-/// `image_area_ratio == 0.0` instead of returning an error.
+/// vector paths). `gather_page_signals` decodes embedded raster images to
+/// measure `image_area_ratio`: an image whose codec or payload cannot be
+/// decoded contributes no area, so the field is `0.0` when none of the page's
+/// rasters can be decoded, even though the page paints them. The verdict and
+/// `reason` therefore come from the drawn
+/// image boxes as well: a textless page the engine called [`PageKind::Empty`]
+/// whose drawn raster boxes, clipped to the MediaBox and restricted to images
+/// at least two pixels wide and tall, cover at least a hundredth of the page is
+/// reported as the scan it is ([`ClassifyReason::NoTextLayerPresent`]), while
+/// `image_area_ratio` keeps reporting what the engine measured.
 ///
 /// The four word-shape fields come from one `extract_words` pass per page on
 /// top of the signal pass, and degrade to `None` together if that pass fails:
@@ -2249,13 +2255,19 @@ fn contextualize_classify_page_error(page: usize, err: PdfError) -> PdfError {
 /// Fails closed on encrypted documents (`PdfError::EncryptedPdf`) and on every
 /// error returned by `classify_page` (with 0-based page index context) instead
 /// of `pdf_oxide::PdfDocument::classify_document`'s blanket downgrade to
-/// `Empty`. Image or content decode failures swallowed inside `pdf_oxide
-/// 0.3.78`'s best-effort `gather_page_signals` (`extract_images(page)
-/// .unwrap_or_default()` / `extract_images_filtered`) do not return an error
-/// from `classify_page` and can still classify a damaged scanned page as
-/// [`PageKind::Empty`] with `image_area_ratio == 0.0`, omitting it from
-/// `pages_needing_ocr`. Runs under [`with_depth_headroom`], like every entry
-/// point.
+/// `Empty`. `pdf_oxide 0.3.78`'s best-effort `gather_page_signals`
+/// (`extract_images(page).unwrap_or_default()` / `extract_images_filtered`)
+/// swallows image decode failures rather than returning an error, so an
+/// undecodable image contributes no measured area and a damaged scan with no
+/// decodable raster reaches the per-page verdict with `image_area_ratio == 0.0`.
+/// Such a page is recovered as `Scanned`/`NoTextLayerPresent` when it has no
+/// glyphs and its MediaBox-clipped drawn image boxes cover at least a hundredth
+/// of the MediaBox, counting only images at least two pixels wide and tall.
+/// Errors returned by the handle or MediaBox reads fail closed with the page
+/// index; the handle API's existing best-effort degradation for content syntax
+/// damage and skipped Form XObjects still yields no boxes. The measured signals
+/// keep reporting the engine's own numbers. Runs under
+/// [`with_depth_headroom`], like every entry point.
 ///
 /// A page the engine reads as `Scanned`/`GlyphMappingMissing` whose only
 /// defect is the engine's unfenced fragmented-word ratio (a short, clean,
@@ -2278,10 +2290,13 @@ pub fn classify(bytes: Vec<u8>, password: Option<&str>) -> Result<Classification
 ///
 /// The short-clean-text repair above runs first and the options only ever
 /// reinterpret the final verdict: with [`InvisibleTextPolicy::Reocr`] a
-/// `TextLayer` page with an image covering at least half the page whose text is
-/// at least half invisible (`3 Tr`) is reported as the scan it is (`Scanned`,
-/// `TextLayerBelowThreshold`) before `page_kinds` and `pages_needing_ocr` are
-/// derived, so the routing answer stays coherent.
+/// `TextLayer` page whose text is at least half invisible (`3 Tr`) beneath an
+/// image covering at least half the page is reported as the scan it is
+/// (`Scanned`, `TextLayerBelowThreshold`) before `page_kinds` and
+/// `pages_needing_ocr` are derived, so the routing answer stays coherent.
+/// Coverage that the engine measured from decoded images is used first; when
+/// that measurement falls short of the scan floor, the page's drawn image boxes
+/// answer instead.
 /// Every error path and every signal field is exactly [`classify`]'s.
 ///
 /// Equivalent to [`classify_pages`] with the whole document selected.
@@ -2372,8 +2387,9 @@ fn classify_selected(
 }
 
 /// One page's verdict and evidence: the engine's own classification, the
-/// short-clean-text repair, the invisible-text policy, and the additive
-/// word-shape and column evidence.
+/// short-clean-text repair, the drawn-raster recovery of a textless page the
+/// engine called empty, the invisible-text policy, and the additive word-shape
+/// and column evidence.
 ///
 /// Every classification surface classifies a page through this one path, so a
 /// page's verdict cannot depend on which loop reached it.
@@ -2440,15 +2456,44 @@ fn classify_one_page(
         reason = ClassifyReason::NativeTextHighConfidence;
     }
 
-    if options.invisible_text_policy == InvisibleTextPolicy::Reocr
-        && invisible_text_masks_scanned_page(
-            kind == PageKind::TextLayer,
+    // A textless page the engine called empty can still be a scan whose raster
+    // it could not decode: JBIG2, JPEG 2000, or a corrupt payload contributes
+    // no measured image coverage at all. Recover it only from the drawn image
+    // boxes, and only when the page has no glyphs to conflict with that
+    // reading, so a genuine blank page keeps the engine's verdict.
+    if kind == PageKind::Empty && raw.signals.text_glyph_count == 0 {
+        let handle_area_ratio = drawn_raster_area_ratio(doc, page)
+            .map_err(|err| contextualize_classify_page_error(page, err))?;
+        if drawn_raster_recovers_empty_page(true, raw.signals.text_glyph_count, handle_area_ratio) {
+            kind = PageKind::Scanned;
+            reason = ClassifyReason::NoTextLayerPresent;
+        }
+    }
+
+    // The invisible-text policy reinterprets the verdict, never the signals.
+    // The measured coverage answers the common case; only a page whose text is
+    // a sidecar but whose decoded coverage falls short of the scan floor needs
+    // the drawn-bbox measure, the same blind spot the empty-page repair above
+    // covers.
+    if options.invisible_text_policy == InvisibleTextPolicy::Reocr && kind == PageKind::TextLayer {
+        let mut masks_scan = invisible_text_masks_scanned_page(
+            true,
             raw.signals.image_area_ratio,
             raw.signals.invisible_text_ratio,
-        )
-    {
-        kind = PageKind::Scanned;
-        reason = ClassifyReason::TextLayerBelowThreshold;
+        );
+        if !masks_scan && has_invisible_text_sidecar_ratio(raw.signals.invisible_text_ratio) {
+            let handle_area_ratio = drawn_raster_area_ratio(doc, page)
+                .map_err(|err| contextualize_classify_page_error(page, err))?;
+            masks_scan = invisible_text_masks_scanned_page(
+                true,
+                handle_area_ratio,
+                raw.signals.invisible_text_ratio,
+            );
+        }
+        if masks_scan {
+            kind = PageKind::Scanned;
+            reason = ClassifyReason::TextLayerBelowThreshold;
+        }
     }
 
     Ok(PageClassification {
@@ -2476,6 +2521,60 @@ fn classify_one_page(
 fn page_has_drawn_raster(doc: &PdfDocument, page: usize) -> bool {
     doc.page_image_handles(page)
         .map_or(true, |handles| !handles.is_empty())
+}
+
+/// The share of the page's MediaBox that the page's drawn raster images cover,
+/// measured from image dictionaries and paint operators alone.
+///
+/// The engine's own `image_area_ratio` decodes pixels, so it reports nothing
+/// for a codec the build cannot decode and nothing for a corrupt payload. This
+/// measure reads the same handles [`page_has_drawn_raster`] reads and clips
+/// each painted box to the MediaBox, so an undecodable full-page scan still
+/// measures as the page-filling image it is while a zero-area draw contributes
+/// nothing.
+///
+/// Handles below two pixels on either side are skipped: a 1x1 image stretched
+/// across the page is a solid background fill and a 1xN strip is a gradient,
+/// neither of which is scan content. Errors returned by the handle, content, or
+/// MediaBox reads propagate, so a read the API reports as failed never promotes
+/// a page. The API's own best-effort degradation for content syntax damage and
+/// skipped Form XObjects still yields no handles.
+fn drawn_raster_area_ratio(doc: &PdfDocument, page: usize) -> Result<f32, PdfError> {
+    let handles = doc.page_image_handles(page)?;
+    if handles.is_empty() {
+        return Ok(0.0);
+    }
+    let (llx, lly, urx, ury) = doc.get_page_media_box(page)?;
+    let media_box_finite = [llx, lly, urx, ury].iter().all(|value| value.is_finite());
+    if !media_box_finite {
+        return Ok(0.0);
+    }
+    // The same normalized denominator the engine's signal pass uses, and the
+    // box to clip each painted image against. `from_points` normalizes either
+    // diagonal, and a quarter turn only swaps the two sides, so the product is
+    // `/Rotate`-invariant.
+    let page_box = pdf_oxide::geometry::Rect::from_points(llx, lly, urx, ury);
+    let page_area = page_box.area().max(1.0);
+    let mut image_area = 0.0f32;
+    for handle in &handles {
+        if handle.width < 2 || handle.height < 2 {
+            continue;
+        }
+        let bbox = handle.bbox;
+        let bbox_finite = [bbox.x, bbox.y, bbox.width, bbox.height]
+            .iter()
+            .all(|value| value.is_finite());
+        if !bbox_finite || bbox.width <= 0.0 || bbox.height <= 0.0 {
+            continue;
+        }
+        image_area += bbox
+            .intersection(&page_box)
+            .map_or(0.0, |overlap| overlap.area());
+        if image_area >= page_area {
+            return Ok(1.0);
+        }
+    }
+    Ok((image_area / page_area).clamp(0.0, 1.0))
 }
 
 /// Whether the engine's own quality gate calls these words clean.
@@ -6648,7 +6747,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_corrupt_flate_image_stream_pins_upstream_best_effort_limit() {
+    fn classify_recovers_a_corrupt_flate_scan_the_engine_could_not_decode() {
         use std::io::Write as _;
 
         let pixels = vec![0u8; 64 * 64];
@@ -6679,20 +6778,18 @@ mod tests {
         assert_eq!(healthy.pages[0].reason, ClassifyReason::NoTextLayerPresent);
         assert!(healthy.pages[0].image_area_ratio >= 0.99);
 
-        // Corrupt Flate payload on the identical full-page image: under pdf_oxide 0.3.78's
-        // best-effort `gather_page_signals` (`extract_images(page).unwrap_or_default()` /
-        // `extract_images_filtered`), the image decode failure is swallowed rather than
-        // returned as `Err`, so the page currently classifies as `Empty` with zero image
-        // coverage and is omitted from `pages_needing_ocr`. Pin this behavior so any future
-        // upstream tightening makes the contract improvement visible.
-        let corrupt = classify(
-            make_single_image_pdf(b"\xff\xfe\xfd\xfcnot-valid-zlib-stream"),
-            None,
-        )
-        .unwrap();
-        assert_eq!(corrupt.page_kinds, vec![PageKind::Empty]);
-        assert!(corrupt.pages_needing_ocr.is_empty());
-        assert_eq!(corrupt.pages[0].reason, ClassifyReason::Empty);
+        // Corrupt Flate payload on the identical full-page image: the decode
+        // failure inside `pdf_oxide 0.3.78`'s best-effort `gather_page_signals`
+        // (`extract_images(page).unwrap_or_default()`) is swallowed rather than
+        // returned as `Err`, so the engine reaches its verdict with zero
+        // measured coverage. The drawn image box is what recovers the page,
+        // and the measured coverage keeps reporting the failed decode.
+        let corrupt = classify_recovered_scan(make_single_image_pdf(
+            b"\xff\xfe\xfd\xfcnot-valid-zlib-stream",
+        ));
+        assert_eq!(corrupt.page_kinds, vec![PageKind::Scanned]);
+        assert_eq!(corrupt.pages_needing_ocr, vec![0]);
+        assert_eq!(corrupt.pages[0].reason, ClassifyReason::NoTextLayerPresent);
         assert_eq!(corrupt.pages[0].image_area_ratio, 0.0);
     }
 
@@ -14188,16 +14285,15 @@ mod tests {
         // `image_area_ratio == 0.0` and `codec == None`), yet
         // `page_has_drawn_raster` still sees the painted image handle and keeps
         // the page classified as a scan.
-        let jpx_image = stream_object(
-            b"/Type /XObject /Subtype /Image /Width 612 /Height 792 \
-              /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /JPXDecode",
-            &jp2_signature_bytes(),
-        );
         let content = stream_object(
             b"",
-            b"q 612 0 0 792 0 0 cm /Im0 Do Q\nBT /F1 12 Tf 50 400 Td (a b c d e f) Tj ET",
+            format!(
+                "{}\nBT /F1 12 Tf 50 400 Td (a b c d e f) Tj ET",
+                full_page_scan()
+            )
+            .as_bytes(),
         );
-        let bytes = text_and_image_pdf(&[&content], &jpx_image);
+        let bytes = text_and_image_pdf(&[&content], &jpx_image(612, 792));
 
         let doc = PdfDocument::from_bytes(bytes.clone()).expect("the fixture opens");
         let raw = doc
@@ -14214,6 +14310,439 @@ mod tests {
         assert_eq!(page.reason, ClassifyReason::GlyphMappingMissing);
         assert_eq!(classification.page_kinds, vec![PageKind::Scanned]);
         assert_eq!(classification.pages_needing_ocr, vec![0]);
+    }
+
+    // --- drawn-raster recovery of textless pages --------------------------
+
+    /// A JBIG2 payload no decoder accepts: the same bytes the Python suite
+    /// uses, so this fixture exercises the undecodable-codec path in the
+    /// shipped wheel and in this build's unified `pdf_oxide/rendering` graph.
+    const JBIG2_JUNK: &[u8] = b"\x00\x00\x00\x01\x30\x00\x01\x00\x00\x00\x13";
+
+    /// An undecodable JBIG2 image XObject, `width` x `height` pixels.
+    fn jbig2_image(width: u32, height: u32) -> Vec<u8> {
+        stream_object(
+            format!(
+                "/Type /XObject /Subtype /Image /Width {width} /Height {height} \
+                 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode"
+            )
+            .as_bytes(),
+            JBIG2_JUNK,
+        )
+    }
+
+    /// An undecodable JPEG 2000 image XObject, `width` x `height` pixels.
+    fn jpx_image(width: u32, height: u32) -> Vec<u8> {
+        stream_object(
+            format!(
+                "/Type /XObject /Subtype /Image /Width {width} /Height {height} \
+                 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /JPXDecode"
+            )
+            .as_bytes(),
+            &jp2_signature_bytes(),
+        )
+    }
+
+    /// The `cm` that paints `/Im0` at `(x, y)` across `width` x `height`
+    /// user-space points.
+    fn placed_image(width: f32, height: f32, x: f32, y: f32) -> String {
+        format!("q {width} 0 0 {height} {x} {y} cm /Im0 Do Q")
+    }
+
+    /// A full-page scan draw of `/Im0`, the shape a scanned page paints.
+    fn full_page_scan() -> String {
+        placed_image(612.0, 792.0, 0.0, 0.0)
+    }
+
+    /// Classify a one-image fixture, first pinning its upstream precondition:
+    /// the engine reported the page `Empty` with no glyphs and no measured
+    /// image coverage, and yet the page does paint a raster image.
+    fn classify_recovered_scan(bytes: Vec<u8>) -> Classification {
+        let doc = PdfDocument::from_bytes(bytes.clone()).expect("the fixture opens");
+        let raw = doc
+            .classify_page(0)
+            .expect("the engine classifies the fixture");
+        assert_eq!(
+            PageKind::try_from_engine(raw.kind).expect("the engine page kind maps"),
+            PageKind::Empty,
+            "the fixture must reach the recovery from the engine's empty verdict"
+        );
+        assert_eq!(
+            raw.signals.text_glyph_count, 0,
+            "the recovery is only for textless pages"
+        );
+        assert_eq!(
+            raw.signals.image_area_ratio, 0.0,
+            "the engine must have measured no image coverage"
+        );
+        assert!(
+            !doc.page_image_handles(0)
+                .expect("the fixture's image handles read")
+                .is_empty(),
+            "the fixture must paint a raster image the engine could not decode"
+        );
+        classify(bytes, None).expect("the fixture classifies")
+    }
+
+    #[test]
+    fn textless_pages_whose_scan_codec_cannot_be_decoded_are_recovered_as_scans() {
+        for image in [jbig2_image(612, 792), jpx_image(612, 792)] {
+            let content = stream_object(b"", full_page_scan().as_bytes());
+            let classification = classify_recovered_scan(text_and_image_pdf(&[&content], &image));
+            let page = &classification.pages[0];
+            assert_eq!(page.kind, PageKind::Scanned);
+            assert_eq!(page.reason, ClassifyReason::NoTextLayerPresent);
+            // The recovery rewrites the verdict only: the decode-based
+            // measurement stays exactly what the engine reported.
+            assert_eq!(page.image_area_ratio, 0.0);
+            assert_eq!(classification.page_kinds, vec![PageKind::Scanned]);
+            assert_eq!(classification.pages_needing_ocr, vec![0]);
+        }
+    }
+
+    #[test]
+    fn drawn_raster_recovery_accepts_cropped_rotated_and_strip_scans() {
+        let image = jbig2_image(612, 792);
+
+        // Cropped to its content area: a 500x700 scan on the Letter page.
+        let cropped = stream_object(b"", placed_image(500.0, 700.0, 56.0, 46.0).as_bytes());
+        let classification = classify_recovered_scan(text_and_image_pdf(&[&cropped], &image));
+        assert_eq!(classification.pages[0].kind, PageKind::Scanned);
+
+        // Eight short strips, each its own paint of the same image: no single
+        // strip reaches the one-percent floor, so the page is only a scan once
+        // the paints are summed.
+        let strips_content: Vec<String> = (0..8)
+            .map(|strip| placed_image(612.0, 4.0, 0.0, 40.0 * strip as f32))
+            .collect();
+        let strips = stream_object(b"", strips_content.join("\n").as_bytes());
+        let classification = classify_recovered_scan(text_and_image_pdf(&[&strips], &image));
+        assert_eq!(classification.pages[0].kind, PageKind::Scanned);
+
+        // A quarter turn: a rotation only swaps the MediaBox sides, so the
+        // full-page draw still measures as the whole page.
+        let rotated = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im0 4 0 R >> >> \
+              /MediaBox [0 0 612 792] /Rotate 90 /Contents 5 0 R >>",
+            &image,
+            &stream_object(b"", full_page_scan().as_bytes()),
+        ]);
+        assert_eq!(
+            classify_recovered_scan(rotated).pages[0].kind,
+            PageKind::Scanned
+        );
+    }
+
+    #[test]
+    fn drawn_raster_recovery_reads_inline_images_and_form_xobjects() {
+        // An inline image paints through the CTM like any other, so a
+        // full-page inline JPX scan is the same recovery.
+        let inline_content = stream_object(
+            b"",
+            b"q 612 0 0 792 0 0 cm\nBI /W 612 /H 792 /CS /G /BPC 1 /F /JPXDecode ID\n\
+              junk-not-a-codestream\nEI\nQ",
+        );
+        let inline = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>",
+            &inline_content,
+        ]);
+        assert_eq!(
+            classify_recovered_scan(inline).pages[0].kind,
+            PageKind::Scanned
+        );
+
+        // A Form XObject wrapping the JBIG2 scan: the image handle is reached
+        // through the form's own resources and its composed CTM.
+        let form = stream_object(
+            b"/Type /XObject /Subtype /Form /BBox [0 0 612 792] \
+              /Resources << /XObject << /Im0 6 0 R >> >>",
+            full_page_scan().as_bytes(),
+        );
+        let wrapped = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Fm0 5 0 R >> >> \
+              /MediaBox [0 0 612 792] /Contents 4 0 R >>",
+            &stream_object(b"", b"/Fm0 Do"),
+            &form,
+            &jbig2_image(612, 792),
+        ]);
+        assert_eq!(
+            classify_recovered_scan(wrapped).pages[0].kind,
+            PageKind::Scanned
+        );
+    }
+
+    #[test]
+    fn a_decoded_logo_stays_empty_alone_and_recovers_beside_a_scan() {
+        // A decodable 32x32 raster covers 0.17% of the Letter page, under the
+        // engine's one-percent empty-page floor: the page reads `Empty` even
+        // though the engine measured the image and its codec.
+        let logo = stream_object(
+            b"/Type /XObject /Subtype /Image /Width 32 /Height 32 \
+              /ColorSpace /DeviceGray /BitsPerComponent 8",
+            &[0u8; 32 * 32],
+        );
+        let logo_only = stream_object(b"", placed_image(32.0, 32.0, 40.0, 40.0).as_bytes());
+        let classification = classify(text_and_image_pdf(&[&logo_only], &logo), None)
+            .expect("the fixture classifies");
+        let page = &classification.pages[0];
+        assert_eq!(page.kind, PageKind::Empty);
+        assert_eq!(page.reason, ClassifyReason::Empty);
+        assert!(
+            page.image_area_ratio > 0.0 && page.image_area_ratio < 0.01,
+            "a 32x32 logo is measured but under the empty-page floor: got {}",
+            page.image_area_ratio
+        );
+
+        // The same logo beside a full-page JBIG2 scan wrapped in a Form
+        // XObject: the materialised image pass does not reach the form, so the
+        // only measured image is the sub-one-percent logo and the engine calls
+        // the page `Empty`. The recovery sums every drawn box it can read,
+        // through forms as well as page-level draws, so the mixture measures
+        // as the page-filling scan it is.
+        let form = stream_object(
+            b"/Type /XObject /Subtype /Form /BBox [0 0 612 792] \
+              /Resources << /XObject << /Im0 5 0 R >> >>",
+            full_page_scan().as_bytes(),
+        );
+        let mixed_content = stream_object(
+            b"",
+            format!("{}\n/Fm0 Do", placed_image(32.0, 32.0, 40.0, 40.0)).as_bytes(),
+        );
+        let mixed = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R \
+              /Resources << /XObject << /Im0 4 0 R /Fm0 6 0 R >> >> \
+              /MediaBox [0 0 612 792] /Contents 7 0 R >>",
+            &logo,
+            &jbig2_image(612, 792),
+            &form,
+            &mixed_content,
+        ]);
+        let doc = PdfDocument::from_bytes(mixed.clone()).expect("the fixture opens");
+        let raw = doc
+            .classify_page(0)
+            .expect("the engine classifies the fixture");
+        assert_eq!(
+            PageKind::try_from_engine(raw.kind).unwrap(),
+            PageKind::Empty,
+            "the mixture must reach the recovery as an engine empty page"
+        );
+        assert!(raw.signals.image_area_ratio > 0.0);
+        assert_ne!(raw.signals.codec, ImageCodecClass::None);
+        let classification = classify(mixed, None).expect("the fixture classifies");
+        assert_eq!(classification.pages[0].kind, PageKind::Scanned);
+        assert_eq!(
+            classification.pages[0].reason,
+            ClassifyReason::NoTextLayerPresent
+        );
+        assert_eq!(classification.pages_needing_ocr, vec![0]);
+    }
+
+    #[test]
+    fn genuine_blanks_and_sub_threshold_draws_stay_empty() {
+        // No content stream at all: a blank page with nothing to measure.
+        let no_contents = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+        ]);
+        let blank = classify(no_contents, None).expect("the fixture classifies");
+        assert_eq!(blank.pages[0].kind, PageKind::Empty);
+
+        // An image the page carries but never paints.
+        let unused = text_and_image_pdf(&[&stream_object(b"", b"")], &jbig2_image(612, 792));
+        let unused = classify(unused, None).expect("the fixture classifies");
+        assert_eq!(unused.pages[0].kind, PageKind::Empty);
+
+        // Draws the recovery deliberately ignores, each with the page left as
+        // the engine reported it.
+        let controls: [(&str, Vec<u8>, Vec<u8>); 5] = [
+            (
+                "a 1x1 stretched background fill",
+                jbig2_image(1, 1),
+                stream_object(b"", full_page_scan().as_bytes()),
+            ),
+            (
+                "a one-pixel-wide gradient strip",
+                jbig2_image(1, 792),
+                stream_object(b"", full_page_scan().as_bytes()),
+            ),
+            (
+                "a one-point tracker",
+                jbig2_image(100, 100),
+                stream_object(b"", placed_image(1.0, 1.0, 20.0, 20.0).as_bytes()),
+            ),
+            (
+                "a zero-CTM draw",
+                jbig2_image(612, 792),
+                stream_object(b"", b"q 0 0 0 0 cm /Im0 Do Q"),
+            ),
+            (
+                "a draw entirely off the MediaBox",
+                jbig2_image(612, 792),
+                stream_object(b"", placed_image(612.0, 792.0, 700.0, 900.0).as_bytes()),
+            ),
+        ];
+        for (what, image, content) in controls {
+            let classification = classify(text_and_image_pdf(&[&content], &image), None)
+                .expect("the control classifies");
+            let page = &classification.pages[0];
+            assert_eq!(page.kind, PageKind::Empty, "{what} must stay empty");
+            assert_eq!(page.reason, ClassifyReason::Empty, "{what}");
+            assert!(
+                classification.pages_needing_ocr.is_empty(),
+                "{what} must not route to OCR"
+            );
+        }
+    }
+
+    #[test]
+    fn vector_ink_is_not_a_drawn_raster() {
+        let paths =
+            "0 100 m 100 200 l S\n50 100 m 150 200 l S\n0 50 m 100 0 l S\n50 50 m 150 0 l S";
+
+        // Four vector paths and no raster: nothing OCR could read, so the
+        // page has nothing to recover.
+        let vector_only = layout_pdf(paths, "");
+        let classification = classify(vector_only, None).expect("the fixture classifies");
+        assert_eq!(classification.pages[0].kind, PageKind::Empty);
+        assert_eq!(classification.pages[0].vector_path_count, 4);
+
+        // The same ink over a JBIG2 scan: the raster is what recovers it.
+        let bordered = stream_object(b"", format!("{paths}\n{}", full_page_scan()).as_bytes());
+        let classification =
+            classify_recovered_scan(text_and_image_pdf(&[&bordered], &jbig2_image(612, 792)));
+        assert_eq!(classification.pages[0].kind, PageKind::Scanned);
+        assert_eq!(classification.pages[0].vector_path_count, 4);
+    }
+
+    #[test]
+    fn recovered_scans_join_the_rollups_of_a_selected_multi_page_document() {
+        let pages = [
+            stream_object(b"", content_stream("Born digital text page").as_slice()),
+            stream_object(b"", full_page_scan().as_bytes()),
+            stream_object(b"", b""),
+            stream_object(b"", full_page_scan().as_bytes()),
+        ];
+        let page_refs: Vec<&[u8]> = pages.iter().map(Vec::as_slice).collect();
+        let bytes = text_and_image_pdf(&page_refs, &jbig2_image(612, 792));
+
+        let whole = classify(bytes.clone(), None).expect("the fixture classifies");
+        assert_eq!(whole.page_count, 4);
+        assert_eq!(
+            whole.page_kinds,
+            vec![
+                PageKind::TextLayer,
+                PageKind::Scanned,
+                PageKind::Empty,
+                PageKind::Scanned
+            ]
+        );
+        assert_eq!(whole.pages_needing_ocr, vec![1, 3]);
+
+        // A selection reports the recovered pages it inspected, in document
+        // order, against the document's total page count.
+        let scans = classify_pages(
+            bytes.clone(),
+            Some(&[3, 1]),
+            None,
+            ClassifyOptions::new(InvisibleTextPolicy::UseExisting),
+        )
+        .expect("the selection classifies");
+        assert_eq!(scans.page_count, 4);
+        assert_eq!(scans.page_kinds, vec![PageKind::Scanned, PageKind::Scanned]);
+        assert_eq!(scans.pages_needing_ocr, vec![1, 3]);
+
+        let quiet = classify_pages(
+            bytes,
+            Some(&[2, 0]),
+            None,
+            ClassifyOptions::new(InvisibleTextPolicy::UseExisting),
+        )
+        .expect("the selection classifies");
+        assert_eq!(quiet.page_kinds, vec![PageKind::TextLayer, PageKind::Empty]);
+        assert!(quiet.pages_needing_ocr.is_empty());
+    }
+
+    #[test]
+    fn the_invisible_text_policy_measures_undecodable_scans_from_their_drawn_boxes() {
+        const SIDECAR: &str = "BT /F1 12 Tf 3 Tr 50 700 Td \
+                              (Searchable invisible OCR text layer over the scanned page) Tj ET";
+        for image in [jbig2_image(612, 792), jpx_image(612, 792)] {
+            let content = stream_object(b"", format!("{}\n{SIDECAR}", full_page_scan()).as_bytes());
+            let bytes = text_and_image_pdf(&[&content], &image);
+
+            let kept = classify(bytes.clone(), None).expect("the fixture classifies");
+            assert_eq!(kept.pages[0].kind, PageKind::TextLayer);
+            assert_eq!(kept.pages[0].image_area_ratio, 0.0);
+            assert!(kept.pages[0].invisible_text_ratio >= 0.5);
+            assert!(kept.pages_needing_ocr.is_empty());
+
+            let promoted = classify_with_options(
+                bytes,
+                None,
+                ClassifyOptions::new(InvisibleTextPolicy::Reocr),
+            )
+            .expect("the fixture classifies");
+            assert_eq!(promoted.pages[0].kind, PageKind::Scanned);
+            assert_eq!(
+                promoted.pages[0].reason,
+                ClassifyReason::TextLayerBelowThreshold
+            );
+            assert_eq!(promoted.pages_needing_ocr, vec![0]);
+            // The policy reinterprets the verdict; nothing is re-measured.
+            assert_signals_unchanged(&kept.pages[0], &promoted.pages[0]);
+        }
+    }
+
+    #[test]
+    fn the_invisible_text_policy_keeps_sidecars_over_small_images_a_text_layer() {
+        const SIDECAR: &str = "BT /F1 12 Tf 3 Tr 50 700 Td \
+                              (Searchable invisible OCR text layer over the scanned page) Tj ET";
+        let image = jbig2_image(612, 792);
+
+        // A 60x60 pt thumbnail under the sidecar covers 0.7% of the page,
+        // nowhere near the half-page bar, and image-free hidden text has no
+        // scan to re-OCR at all.
+        for draw in [placed_image(60.0, 60.0, 0.0, 0.0), String::new()] {
+            let content = stream_object(b"", format!("{draw}\n{SIDECAR}").as_bytes());
+            let promoted = classify_with_options(
+                text_and_image_pdf(&[&content], &image),
+                None,
+                ClassifyOptions::new(InvisibleTextPolicy::Reocr),
+            )
+            .expect("the fixture classifies");
+            assert_eq!(
+                promoted.pages[0].kind,
+                PageKind::TextLayer,
+                "draw: {draw:?}"
+            );
+            assert!(promoted.pages_needing_ocr.is_empty(), "draw: {draw:?}");
+        }
+
+        // A 500x700 scan cropped to its content area does cross the bar.
+        let cropped = stream_object(
+            b"",
+            format!("{}\n{SIDECAR}", placed_image(500.0, 700.0, 56.0, 46.0)).as_bytes(),
+        );
+        let promoted = classify_with_options(
+            text_and_image_pdf(&[&cropped], &image),
+            None,
+            ClassifyOptions::new(InvisibleTextPolicy::Reocr),
+        )
+        .expect("the fixture classifies");
+        assert_eq!(promoted.pages[0].kind, PageKind::Scanned);
+        assert_eq!(
+            promoted.pages[0].reason,
+            ClassifyReason::TextLayerBelowThreshold
+        );
     }
 
     /// Six pages spanning the invisible-text policy's decision boundary.
@@ -14353,7 +14882,11 @@ mod tests {
     }
 
     #[test]
-    fn classify_tolerates_content_decode_failure_without_inventing_columns() {
+    fn a_corrupt_content_stream_fails_closed_with_the_page_index() {
+        // A single-stream `/Contents` that cannot be decoded is the fail-closed
+        // edge: the recovery re-reads the page's image handles, which re-reads
+        // that stream, so the classification reports it with page context
+        // instead of guessing that the page has no raster.
         let junk = b"this is not zlib data, not even close";
         let broken = format!(
             "<< /Length {} /Filter /FlateDecode >>\nstream\n{}\nendstream",
@@ -14372,10 +14905,61 @@ mod tests {
             doc.extract_spans(0).is_ok_and(|spans| spans.is_empty()),
             "pdf_oxide tolerates this content failure as an empty span parse"
         );
-        let classification =
-            classify(bytes, None).expect("the engine's best-effort classification still succeeds");
-        assert_eq!(classification.pages[0].kind, PageKind::Empty);
-        assert_eq!(classification.pages[0].columns, None);
+        let Err(err) = classify(bytes, None) else {
+            panic!("the damaged content stream must fail closed instead of reporting a verdict");
+        };
+        assert!(
+            err.to_string().contains("page 0"),
+            "the error must name the page: {err}"
+        );
+    }
+
+    #[test]
+    fn a_damaged_page_does_not_poison_a_classification_selection() {
+        // Page 0 is a healthy text page and page 1 carries the undecodable
+        // content stream: the selection boundary keeps the damaged page from
+        // reaching the recovery on page 0's behalf.
+        let broken = stream_object(b"/Filter /FlateDecode", b"this is not zlib data");
+        let bytes = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> \
+              /MediaBox [0 0 612 792] /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &stream_object(b"", content_stream("Page zero text").as_slice()),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 7 0 R >>",
+            &broken,
+        ]);
+
+        let selected = classify_pages(
+            bytes.clone(),
+            Some(&[0]),
+            None,
+            ClassifyOptions::new(InvisibleTextPolicy::UseExisting),
+        )
+        .expect("the healthy selected page classifies");
+        assert_eq!(selected.page_count, 2);
+        assert_eq!(selected.page_kinds, vec![PageKind::TextLayer]);
+
+        // Reaching the damaged page still fails closed, whole or selected.
+        assert!(
+            classify_pages(
+                bytes.clone(),
+                None,
+                None,
+                ClassifyOptions::new(InvisibleTextPolicy::UseExisting)
+            )
+            .is_err()
+        );
+        assert!(
+            classify_pages(
+                bytes,
+                Some(&[1]),
+                None,
+                ClassifyOptions::new(InvisibleTextPolicy::UseExisting)
+            )
+            .is_err()
+        );
     }
 
     #[test]

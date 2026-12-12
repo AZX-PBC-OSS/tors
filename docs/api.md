@@ -11830,12 +11830,22 @@ carve-out is `pdf_security`, which reports the state instead of raising);
 `/MediaBox`, a corrupt/null page object, or a `/Count` exceeding the `/Kids`
 tree) also fail closed with a `ValueError` (or `OSError` on I/O errors) naming
 the 0-based page index
-(unlike `classify_document`'s blanket downgrade to `"empty"`). Image or content
-decode failures swallowed inside `pdf_oxide 0.3.78`'s best-effort
-`gather_page_signals` (`extract_images(page).unwrap_or_default()` /
-`extract_images_filtered`) do not return an error from `classify_page` and can
-still classify a damaged scanned page as `"empty"` with `image_area_ratio == 0.0`,
-omitting it from `pages_needing_ocr`. `backend=`/`max_bytes=` follow the family's shared lane
+(unlike `classify_document`'s blanket downgrade to `"empty"`). `pdf_oxide
+0.3.78`'s best-effort `gather_page_signals` (its `extract_images(page)` call is
+`unwrap_or_default()`d, and `extract_images_filtered` likewise) swallows image
+decode failures instead of returning an error, so an undecodable image contributes
+no measured area and `image_area_ratio` is `0.0` when none of the page's rasters
+can be decoded. A textless page the
+engine therefore calls `"empty"` whose MediaBox-clipped drawn raster boxes,
+counting only images at least two pixels wide and tall, cover at least a
+hundredth of the page is reported as the scan it is (`"scanned"` with reason
+`"no_text_layer_present"`) and enters `pages_needing_ocr`, its measured signals
+unchanged. Genuine blank pages, unused image resources, sub-threshold or
+off-page boxes, zero-area matrices, and images with a pixel dimension below two
+stay `"empty"`. Errors returned by the handle or MediaBox reads fail closed with
+page context; the handle API's existing best-effort degradation for
+content-operator syntax damage and skipped Form XObjects still yields no boxes.
+`backend=`/`max_bytes=` follow the family's shared lane
 note in the [`pdf_extract`](#torsdocumentspdf_extract) section above: auto/oxide
 run pdf_oxide byte-identically, `backend="anydoc"` the capability refusal
 (per-page classification; that engine's only per-page knowledge is the binary
@@ -11888,7 +11898,8 @@ evidence are never re-measured or changed.
 
 **`treat_invisible_text_as_scanned=True`** reports a forged scan as the scan it
 is. An upstream `text` page whose image covers at least half the page
-(`image_area_ratio >= 0.50`) and whose text is at least half invisible `3 Tr`
+(`image_area_ratio >= 0.50`, with the page's drawn image boxes as the fallback
+when that measurement falls short) and whose text is at least half invisible `3 Tr`
 drawing (`invisible_text_ratio >= 0.50`) becomes `scanned` with reason
 `"text_layer_below_threshold"` — the OCR sidecar text OCR itself wrote over a
 scan is not a native text layer a caller can extract. The overlay runs BEFORE
@@ -12390,10 +12401,15 @@ One page's `pdf_classify` verdict and supporting inspection signals
 marshalling under the GIL); `==` is structural across all fourteen fields. Signal values
 reflect `pdf_oxide`'s best-effort `gather_page_signals` pass (`text_char_count` is the
 Unicode scalar count `s.text.chars().count()` of non-artifact native text, and
-`gather_page_signals` inspects embedded images to compute `image_area_ratio`; image or
-content decode failures swallowed inside `pdf_oxide 0.3.78`'s best-effort
-`gather_page_signals` can still classify a damaged scanned page as `"empty"` with
-`image_area_ratio == 0.0` and omit it from `pages_needing_ocr`).
+`gather_page_signals` inspects embedded images to compute `image_area_ratio`). That
+field is the decode-based measurement: an image whose codec or payload cannot be
+decoded contributes no area, so it is `0.0` when none of the page's rasters can be
+decoded, even though the page paints them. The
+verdict and `reason` therefore also read the page's drawn image boxes: a textless page
+the engine called `"empty"` whose MediaBox-clipped drawn raster boxes, counting
+only images at least two pixels wide and tall, cover at least a hundredth of the
+page is reported as `"scanned"` with reason `"no_text_layer_present"` while
+`image_area_ratio` keeps reporting what the engine measured.
 
 Attributes:
 
@@ -12415,7 +12431,12 @@ Attributes:
 - `text_area_ratio: float` — clamped `[0.0, 1.0]` ratio of native text-box area to
   page area.
 - `image_area_ratio: float` — clamped `[0.0, 1.0]` ratio of summed CTM-transformed
-  image area to page area.
+  image area to page area, measured over the images the engine could decode.
+  Undecodable images contribute no area, so a page whose rasters all fail to decode
+  reports `0.0`. A `"scanned"` page reporting
+  `image_area_ratio == 0.0` is a scan recovered from its drawn image boxes rather
+  than from a decode. An `"empty"` page can also report `0.0` when its only draws
+  are ignored or below the recovery floor.
 - `invisible_text_ratio: float` — ratio `[0.0, 1.0]` of text-showing bytes drawn under
   PDF rendering mode `3 Tr` (invisible OCR-sidecar text) to all text-showing bytes.
 - `garbled_ratio: float` — ratio `[0.0, 1.0]` of replacement (`U+FFFD`), control, and
