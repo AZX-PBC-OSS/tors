@@ -976,7 +976,7 @@ MSG_PAYLOAD_MARKER = b"ATTACHMENT-PAYLOAD-MARKER"
 # the non-read proof; this cap bounds overall resident memory headroom.
 MSG_RSS_CAP_KB = 256 * 1024
 
-# The payload stream's [MS-OXMSG] 2.2.2.1 value name for
+# The payload stream's [MS-OXMSG] 2.1.3 value name for
 # ``PidTagAttachDataBinary`` (property id, then type).
 MSG_ATTACHMENT_PAYLOAD_STREAM = "__substg1.0_37010102"
 

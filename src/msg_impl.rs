@@ -59,7 +59,7 @@
 //! attachment sub-storage repeats the stream with an 8-byte header.
 //! Fixed-length values are inline; variable-length values live in
 //! `__substg1.0_<PPPP><TTTT>` streams, the property id then its type
-//! ([MS-OXMSG] 2.2.2.1).
+//! ([MS-OXMSG] 2.1.3).
 //! Strings decode as UTF-16LE (`PtypString`) or through the message/
 //! internet codepage (`PtypString8`), with Windows-1252 as the unknown-
 //! codepage fallback. `PtypTime` is a FILETIME, converted with a checked
@@ -663,16 +663,18 @@ impl Losses {
     }
 }
 
-/// The canonical property tag: property id in the low 16 bits, type in
-/// the high 16.
+/// The canonical [MS-OXCDATA] 2.9 property tag: the property type in the low
+/// 16 bits (wire bytes 0..2) and the property id in the high 16 bits (wire
+/// bytes 2..4).
 const fn property_tag(id: u16, typ: u16) -> u32 {
-    ((typ as u32) << 16) | id as u32
+    ((id as u32) << 16) | typ as u32
 }
 
 /// The `__substg1.0_<PPPP><TTTT>` value-stream name of a property
-/// ([MS-OXMSG] 2.2.2.1): the property id, then its type.
+/// ([MS-OXMSG] 2.1.3): the property id, then its type, which is
+/// [`property_tag`] rendered as eight uppercase hex digits.
 fn substg_stream_name(id: u16, typ: u16) -> String {
-    format!("__substg1.0_{id:04X}{typ:04X}")
+    format!("__substg1.0_{:08X}", property_tag(id, typ))
 }
 
 fn le16(bytes: &[u8], at: usize) -> Option<u16> {
@@ -2351,22 +2353,21 @@ pub(crate) mod fixtures {
 
     use cfb::CompoundFile;
 
+    use super::{property_tag, substg_stream_name};
+
     /// The property flags a readable, writable writer sets.
     pub(crate) const READABLE_WRITABLE: u32 = 0x2 | 0x4;
+
+    /// The property-stream header of an embedded message, shorter than a
+    /// top-level message's 32-byte header because it omits the trailing
+    /// reserved field ([MS-OXMSG] 2.4.1.2).
+    pub(crate) const EMBEDDED_PROPERTY_HEADER_LEN: usize = 24;
 
     /// `PidTagAttachDataObject`: an embedded-message or OLE payload, the
     /// same property id as the by-value payload with the object type
     /// ([MS-OXMSG] 2.2.3.1).
     pub(crate) const PID_TAG_ATTACH_DATA_OBJECT: u16 = super::PID_TAG_ATTACH_DATA_BINARY;
     pub(crate) const PT_OBJECT: u16 = 0x000D;
-
-    fn property_tag(id: u16, typ: u16) -> u32 {
-        ((typ as u32) << 16) | id as u32
-    }
-
-    fn substg_stream_name(id: u16, typ: u16) -> String {
-        super::substg_stream_name(id, typ)
-    }
 
     /// A UTF-16LE stream value with the protocol's terminating NUL.
     pub(crate) fn utf16le_stream(text: &str) -> Vec<u8> {
@@ -2376,10 +2377,11 @@ pub(crate) mod fixtures {
     }
 
     /// An incrementally built [MS-OXMSG] property table and its container.
-    /// [`MsgBuilder::new`] builds a message (the 32-byte root header and its
-    /// value streams); [`MsgBuilder::object`] builds one recipient or
-    /// attachment sub-storage (the 8-byte object header), which a message
-    /// embeds with [`MsgBuilder::recipient`]/[`MsgBuilder::attachment`].
+    /// [`MsgBuilder::new`] builds a top-level message (the 32-byte root
+    /// header), [`MsgBuilder::embedded`] an embedded message (the 24-byte
+    /// header), and [`MsgBuilder::object`] one recipient or attachment
+    /// sub-storage (the 8-byte object header); a message embeds any of them
+    /// with [`MsgBuilder::storage`] or the recipient/attachment helpers.
     #[derive(Default)]
     pub(crate) struct MsgBuilder {
         header_len: usize,
@@ -2390,6 +2392,7 @@ pub(crate) mod fixtures {
         streams: Vec<(String, Vec<u8>)>,
         objects: Vec<(String, MsgBuilder)>,
         write_property_stream: bool,
+        raw_property: Option<Vec<u8>>,
     }
 
     impl MsgBuilder {
@@ -2402,16 +2405,28 @@ pub(crate) mod fixtures {
                 streams: Vec::new(),
                 objects: Vec::new(),
                 write_property_stream: true,
+                raw_property: None,
             }
         }
 
         /// A recipient/attachment sub-storage's property table ([MS-OXMSG]
-        /// 2.5.2): the shorter object header. A depth-0 embedded message is
-        /// [`MsgBuilder::new`] nested in a storage instead (it is a message
-        /// container of its own).
+        /// 2.4.1.3): the shorter object header. A depth-0 embedded message is
+        /// [`MsgBuilder::embedded`] nested in a storage instead (it is a
+        /// message container of its own).
         pub(crate) fn object() -> Self {
             Self {
                 header_len: super::OBJECT_PROPERTY_HEADER_LEN,
+                ..Self::new()
+            }
+        }
+
+        /// An embedded message container: a message of its own whose
+        /// property table carries the 24-byte embedded header
+        /// ([MS-OXMSG] 2.4.1.2). It is nested in an attachment's
+        /// `__substg1.0_3701000D` storage.
+        pub(crate) fn embedded() -> Self {
+            Self {
+                header_len: EMBEDDED_PROPERTY_HEADER_LEN,
                 ..Self::new()
             }
         }
@@ -2431,7 +2446,13 @@ pub(crate) mod fixtures {
 
         fn variable(&mut self, id: u16, typ: u16, value: Vec<u8>, flags: u32) -> &mut Self {
             let tag = property_tag(id, typ);
-            self.entries.push((tag, flags, [0u8; 8]));
+            // A variable-length entry's inline bytes are its Size then
+            // Reserved ([MS-OXMSG] 2.4.2.2); the value lives in the substg
+            // stream, and Size counts the stream's bytes as written,
+            // terminator included.
+            let mut inline = [0u8; 8];
+            inline[..4].copy_from_slice(&(value.len() as u32).to_le_bytes());
+            self.entries.push((tag, flags, inline));
             self.streams.push((substg_stream_name(id, typ), value));
             self
         }
@@ -2496,6 +2517,14 @@ pub(crate) mod fixtures {
             self
         }
 
+        /// Replace the generated property table with caller-supplied bytes,
+        /// so a test can hand-write entries without this builder's tag
+        /// helper.
+        pub(crate) fn raw_property_stream(&mut self, bytes: &[u8]) -> &mut Self {
+            self.raw_property = Some(bytes.to_vec());
+            self
+        }
+
         /// Embed a named sub-storage with its own table — a recipient, an
         /// attachment, or an embedded message's `__substg1.0_3701000D`
         /// storage.
@@ -2521,6 +2550,9 @@ pub(crate) mod fixtures {
         }
 
         fn property_stream(&self) -> Vec<u8> {
+            if let Some(raw) = &self.raw_property {
+                return raw.clone();
+            }
             let mut out = self.property_header[..self.header_len].to_vec();
             for (tag, flags, value) in &self.entries {
                 out.extend_from_slice(&tag.to_le_bytes());
@@ -2656,7 +2688,7 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
+    use std::io::{Read, Write};
 
     use super::fixtures::*;
     use super::*;
@@ -3097,6 +3129,244 @@ mod tests {
         let err = Properties::parse_root(&[0u8; 33]).unwrap_err();
         assert!(matches!(err, MsgError::CorruptProperties(_)), "got {err:?}");
         assert!(err.to_string().contains("partial entry"), "{err}");
+    }
+
+    /// One hand-written 16-byte [MS-OXMSG] 2.4.2.1/2.4.2.2 property entry:
+    /// `tag` is the four tag wire bytes, so the caller states the word order
+    /// literally instead of going through [`property_tag`].
+    fn wire_entry(tag: [u8; 4], flags: u32, inline: [u8; 8]) -> Vec<u8> {
+        let mut entry = tag.to_vec();
+        entry.extend_from_slice(&flags.to_le_bytes());
+        entry.extend_from_slice(&inline);
+        entry
+    }
+
+    /// The inline half of a variable-length entry: Size then Reserved.
+    fn variable_size(size: u32) -> [u8; 8] {
+        let mut inline = [0u8; 8];
+        inline[..4].copy_from_slice(&size.to_le_bytes());
+        inline
+    }
+
+    /// The inline half of a fixed-length `PtypInteger32` entry.
+    fn inline_u32(value: u32) -> [u8; 8] {
+        let mut inline = [0u8; 8];
+        inline[..4].copy_from_slice(&value.to_le_bytes());
+        inline
+    }
+
+    /// The 32-byte root property-stream header with its declared collection
+    /// counts. Every object header in these fixtures is all zeros.
+    fn root_property_header(recipients: u32, attachments: u32) -> Vec<u8> {
+        let mut header = vec![0u8; ROOT_PROPERTY_HEADER_LEN];
+        header[16..20].copy_from_slice(&recipients.to_le_bytes());
+        header[20..24].copy_from_slice(&attachments.to_le_bytes());
+        header
+    }
+
+    /// Read one stream out of a fixture container.
+    fn container_stream(bytes: &[u8], path: &str) -> Vec<u8> {
+        let mut container =
+            cfb::CompoundFile::open(Cursor::new(bytes)).expect("the fixture container opens");
+        let mut stream = container
+            .open_stream(path)
+            .expect("the fixture writes the stream");
+        let mut buffer = Vec::new();
+        stream
+            .read_to_end(&mut buffer)
+            .expect("an in-memory stream reads to the end");
+        buffer
+    }
+
+    #[test]
+    fn raw_type_then_id_wire_bytes_resolve_every_property_in_both_lanes() {
+        // Every tag is a literal [MS-OXCDATA] property tag: the type in
+        // wire bytes 0..2, the property id in bytes 2..4. None of the tag
+        // bytes passes through `property_tag` or the builder's typed
+        // property helpers, so a reader and a fixture cannot share an
+        // inversion and still pass.
+        // Outlook can omit the stream's terminating NUL while Size still
+        // accounts for it.
+        let subject: Vec<u8> = "Raw subject"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let body = b"caf\xc3\xa9 body\0".to_vec();
+        let html = b"<p>caf\xe9</p>".to_vec();
+        let mut table = root_property_header(1, 1);
+        table.extend(wire_entry(
+            [0x1F, 0x00, 0x37, 0x00],
+            READABLE_WRITABLE,
+            variable_size(subject.len() as u32 + 2),
+        ));
+        table.extend(wire_entry(
+            [0x40, 0x00, 0x39, 0x00],
+            READABLE_WRITABLE,
+            134_411_343_950_000_000u64.to_le_bytes(),
+        ));
+        // Distinct codepages make both integer widths observable: the
+        // Integer32 message codepage decodes the UTF-8 plain body, while
+        // the Integer16 internet codepage decodes the CP1252 HTML body.
+        table.extend(wire_entry(
+            [0x03, 0x00, 0xFD, 0x3F],
+            READABLE_WRITABLE,
+            inline_u32(65001),
+        ));
+        // PtypInteger16: the value is the low two bytes, and the reserved
+        // half's arbitrary contents must not leak into it.
+        table.extend(wire_entry(
+            [0x02, 0x00, 0xDE, 0x3F],
+            READABLE_WRITABLE,
+            [0xE4, 0x04, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
+        ));
+        table.extend(wire_entry(
+            [0x1E, 0x00, 0x00, 0x10],
+            READABLE_WRITABLE,
+            variable_size(body.len() as u32),
+        ));
+        table.extend(wire_entry(
+            [0x02, 0x01, 0x13, 0x10],
+            READABLE_WRITABLE,
+            variable_size(html.len() as u32),
+        ));
+
+        let mut recipient_table = vec![0u8; OBJECT_PROPERTY_HEADER_LEN];
+        let display_name = utf16le_stream("Raw recipient");
+        recipient_table.extend(wire_entry(
+            [0x03, 0x00, 0x15, 0x0C],
+            READABLE_WRITABLE,
+            inline_u32(1),
+        ));
+        recipient_table.extend(wire_entry(
+            [0x1F, 0x00, 0x01, 0x30],
+            READABLE_WRITABLE,
+            variable_size(display_name.len() as u32),
+        ));
+        let mut recipient = MsgBuilder::object();
+        recipient
+            .raw_property_stream(&recipient_table)
+            .raw_stream("__substg1.0_3001001F", &display_name);
+
+        let mut attachment_table = vec![0u8; OBJECT_PROPERTY_HEADER_LEN];
+        let filename = utf16le_stream("raw.bin");
+        attachment_table.extend(wire_entry(
+            [0x03, 0x00, 0x05, 0x37],
+            READABLE_WRITABLE,
+            inline_u32(1),
+        ));
+        attachment_table.extend(wire_entry(
+            [0x1F, 0x00, 0x07, 0x37],
+            READABLE_WRITABLE,
+            variable_size(filename.len() as u32),
+        ));
+        let mut attachment = MsgBuilder::object();
+        attachment
+            .raw_property_stream(&attachment_table)
+            .raw_stream("__substg1.0_3707001F", &filename)
+            .raw_stream("__substg1.0_37010102", b"payload");
+
+        let mut builder = MsgBuilder::new();
+        builder
+            .raw_property_stream(&table)
+            .raw_stream("__substg1.0_0037001F", &subject)
+            .raw_stream("__substg1.0_1000001E", &body)
+            .raw_stream("__substg1.0_10130102", &html)
+            .recipient(0, recipient)
+            .attachment(0, attachment);
+        let bytes = builder.build();
+
+        let message = parse(&bytes).expect("the hand-written message converts");
+        assert_eq!(message.header.subject.as_deref(), Some("Raw subject"));
+        assert_eq!(message.header.date.as_deref(), Some("2026-12-07T16:26:35Z"));
+        assert_eq!(message.body, Body::Html("<p>café</p>".into()));
+
+        let structure = structure(&bytes).expect("the hand-written message extracts");
+        assert_eq!(structure.subject.as_deref(), Some("Raw subject"));
+        assert_eq!(structure.sent_at.as_deref(), Some("2026-12-07T16:26:35Z"));
+        assert_eq!(structure.body_format, "html");
+        assert_eq!(structure.body_html.as_deref(), Some("<p>café</p>"));
+        assert_eq!(structure.body_text.as_deref(), Some("café body"));
+        assert_eq!(structure.to.len(), 1);
+        assert_eq!(structure.to[0].name.as_deref(), Some("Raw recipient"));
+        assert_eq!(structure.attachments.len(), 1);
+        assert_eq!(
+            structure.attachments[0].filename.as_deref(),
+            Some("raw.bin")
+        );
+        assert_eq!(structure.attachments[0].method, "by_value");
+        assert_eq!(structure.attachments[0].size_bytes, Some(7));
+        assert!(structure.unreadable_parts.is_empty());
+    }
+
+    #[test]
+    fn inverted_id_then_type_wire_bytes_match_no_property() {
+        // The pre-fix on-disk layout, written literally: the id in wire
+        // bytes 0..2 and the type in bytes 2..4. The value streams exist
+        // under their spec names, so only the tag word order can be what
+        // fails to match them.
+        let mut table = root_property_header(1, 0);
+        table.extend(wire_entry(
+            [0x37, 0x00, 0x1F, 0x00],
+            READABLE_WRITABLE,
+            variable_size(utf16le_stream("inverted").len() as u32),
+        ));
+        let mut recipient_table = vec![0u8; OBJECT_PROPERTY_HEADER_LEN];
+        recipient_table.extend(wire_entry(
+            [0x15, 0x0C, 0x03, 0x00],
+            READABLE_WRITABLE,
+            inline_u32(1),
+        ));
+        let mut recipient = MsgBuilder::object();
+        recipient.raw_property_stream(&recipient_table);
+        let mut builder = MsgBuilder::new();
+        builder
+            .raw_property_stream(&table)
+            .raw_stream("__substg1.0_0037001F", &utf16le_stream("inverted"))
+            .recipient(0, recipient);
+        let bytes = builder.build();
+
+        let message = parse(&bytes).expect("an unmatched property is not an error");
+        assert_eq!(message.header.subject, None);
+        assert_eq!(message.body, Body::None);
+
+        let structure = structure(&bytes).expect("the container is well formed");
+        assert_eq!(structure.subject, None);
+        assert_eq!(structure.body_format, "none");
+        assert!(structure.to.is_empty());
+        assert_eq!(
+            structure.unreadable_parts,
+            vec!["recipient 0 has no usable recipient type".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_fixture_builder_writes_the_type_then_id_wire_layout() {
+        let bytes = MsgBuilder::new().string(PID_TAG_SUBJECT, "subject").build();
+        let table = container_stream(&bytes, PROPERTY_STREAM_NAME);
+        assert_eq!(table.len(), ROOT_PROPERTY_HEADER_LEN + 16);
+        let entry = &table[ROOT_PROPERTY_HEADER_LEN..];
+        // Wire bytes 0..2 are the type and bytes 2..4 the property id.
+        assert_eq!(&entry[..4], &[0x1F, 0x00, 0x37, 0x00]);
+        assert_eq!(&entry[4..8], &READABLE_WRITABLE.to_le_bytes());
+        // A variable entry carries Size then a zero Reserved field.
+        assert_eq!(
+            &entry[8..12],
+            &(utf16le_stream("subject").len() as u32).to_le_bytes()
+        );
+        assert_eq!(&entry[12..16], &[0u8; 4]);
+
+        let mut forwarded = MsgBuilder::embedded();
+        forwarded.string(PID_TAG_SUBJECT, "nested");
+        let mut attachment = MsgBuilder::object();
+        attachment.storage("__substg1.0_3701000D", forwarded);
+        let mut outer = MsgBuilder::new();
+        outer.attachment(0, attachment);
+        let nested = container_stream(
+            &outer.build(),
+            "__attach_version1.0_#00000000/__substg1.0_3701000D/__properties_version1.0",
+        );
+        // The embedded header is 24 bytes, plus the one generated entry.
+        assert_eq!(nested.len(), 24 + 16);
     }
 
     #[test]
@@ -4240,7 +4510,7 @@ mod tests {
         // A depth-0 embedded message: `PidTagAttachDataObject` is a real
         // nested message container, reported as metadata only and never
         // walked (its own subject must not surface on the outer payload).
-        let mut forwarded = MsgBuilder::new();
+        let mut forwarded = MsgBuilder::embedded();
         forwarded
             .string(PID_TAG_SUBJECT, "forwarded subject")
             .string(PID_TAG_BODY, "forwarded body");
@@ -4252,7 +4522,9 @@ mod tests {
                 PID_TAG_ATTACH_DATA_OBJECT,
                 PT_OBJECT,
                 READABLE_WRITABLE,
-                [0; 8],
+                // A storage-valued object reports Size 0xFFFFFFFF and
+                // Reserved 1 ([MS-OXMSG] 2.4.2.2).
+                [0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x00, 0x00, 0x00],
             )
             .storage("__substg1.0_3701000D", forwarded);
         let mut bytes = MsgBuilder::new()
