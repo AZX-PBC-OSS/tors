@@ -2023,30 +2023,46 @@ impl BuiltinRule {
         }
     }
 
-    /// The spans this rule alone redacts, in input byte coordinates.
-    fn spans(self, text: &str, salt: &str, allowlist: &AllowList) -> Vec<(usize, usize)> {
+    /// The spans this rule alone redacts, in input byte coordinates. `allow`
+    /// receives a candidate's span and decides whether its substitution
+    /// applies; callers map that span onto the original lane before answering.
+    fn spans(
+        self,
+        text: &str,
+        salt: &str,
+        has_allowlist: bool,
+        allow: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Vec<(usize, usize)> {
         match self {
-            Self::Log(rule) => rule.spans(text),
-            Self::LogPreset(rules) => {
-                rules.spans_with_allowlist(text, !allowlist.is_empty(), |candidate| {
-                    allowlist.allows(candidate)
-                })
+            Self::Log(rule) => {
+                RuleSet::from_rule(rule).spans_with_allowlist(text, has_allowlist, allow)
             }
-            Self::Secret(rules) => crate::secret_impl::scan_secrets(text, rules)
-                .into_iter()
-                .map(|span| (span.start, span.end))
-                .collect(),
-            // The report's spans are exactly the redactions this selection
-            // performs, in input coordinates; the text it also produces is
-            // discarded here.
+            Self::LogPreset(rules) => rules.spans_with_allowlist(text, has_allowlist, allow),
+            Self::Secret(rules) => {
+                let spans = if has_allowlist {
+                    crate::secret_impl::scan_secrets_with_allowlist(text, rules, allow)
+                } else {
+                    crate::secret_impl::scan_secrets(text, rules)
+                };
+                spans
+                    .into_iter()
+                    .map(|span| (span.start, span.end))
+                    .collect()
+            }
+            // The PII report applies the exemption while assembling its
+            // internal passes, so an exempt candidate cannot consume text a
+            // nested or later candidate needs. Its text is discarded here.
             Self::Pii(rules) => {
-                pii_impl::scrub_pii_report_with_allowlist(text, rules, salt, |candidate| {
-                    allowlist.allows(candidate)
-                })
-                .spans
-                .into_iter()
-                .map(|span| (span.start, span.end))
-                .collect()
+                let report = if has_allowlist {
+                    pii_impl::scrub_pii_report_with_allowlist(text, rules, salt, allow)
+                } else {
+                    pii_impl::scrub_pii_report(text, rules, salt)
+                };
+                report
+                    .spans
+                    .into_iter()
+                    .map(|span| (span.start, span.end))
+                    .collect()
             }
         }
     }
@@ -3108,6 +3124,7 @@ impl CompiledRedactor {
                     text,
                     &self.salt,
                     &mut keep,
+                    None,
                 )
                 .is_empty()
                 {
@@ -3633,6 +3650,27 @@ impl CompiledRedactor {
     ) {
         let rule = &self.rules[index];
         let source = scan.text;
+        // A builtin's internal passes need the same original-text exemption
+        // decision as the outer filter. Compute their spans before `keep`
+        // borrows the mapper for validation, containment, and collection.
+        let precomputed_builtin = match &rule.kind {
+            RuleKind::Builtin(builtin) => {
+                let mut allow = |start, end| {
+                    if !rule.has_allowlist() {
+                        return false;
+                    }
+                    let mapped = map(&Candidate {
+                        start,
+                        end,
+                        cap: None,
+                        rule: index,
+                    });
+                    rule.allowlist.allows(&text[mapped.start..mapped.end])
+                };
+                Some(builtin.spans(source, &self.salt, rule.has_allowlist(), &mut allow))
+            }
+            _ => None,
+        };
         let mut covered = 0usize;
         let mut keep = |candidate: &Candidate| match self.filter(candidate, scan, text, &mut map) {
             Verdict::Keep => {
@@ -3647,7 +3685,15 @@ impl CompiledRedactor {
             }
             verdict => verdict,
         };
-        let _ = rule_candidates(rule, index, walk, source, &self.salt, &mut keep);
+        let _ = rule_candidates(
+            rule,
+            index,
+            walk,
+            source,
+            &self.salt,
+            &mut keep,
+            precomputed_builtin,
+        );
     }
 
     /// Does at least one rule fire after folding? [`Self::scrub_folded`]'s
@@ -3736,6 +3782,38 @@ impl CompiledRedactor {
                 if rule.stage != stage {
                     continue;
                 }
+                // Internal builtin exemptions read the original spelling too.
+                // Finish that mapper borrow before the outer filter needs it.
+                let precomputed_builtin = match &rule.kind {
+                    RuleKind::Builtin(builtin) => {
+                        let mut allow = |start, end| {
+                            if !rule.has_allowlist() {
+                                return false;
+                            }
+                            let origins = origins.expect(
+                                "allowlist projection requires a mutated fold with offsets",
+                            );
+                            let mapped = mapper
+                                .get_or_insert_with(|| {
+                                    FoldedMapper::new(text, folded_text, origins)
+                                })
+                                .map(&Candidate {
+                                    start,
+                                    end,
+                                    cap: None,
+                                    rule: index,
+                                });
+                            rule.allowlist.allows(&text[mapped.start..mapped.end])
+                        };
+                        Some(builtin.spans(
+                            folded_text,
+                            &self.salt,
+                            rule.has_allowlist(),
+                            &mut allow,
+                        ))
+                    }
+                    _ => None,
+                };
                 let mut keep = |candidate: &Candidate| match self.filter(
                     candidate,
                     &mut scan,
@@ -3758,6 +3836,7 @@ impl CompiledRedactor {
                     folded_text,
                     &self.salt,
                     &mut keep,
+                    precomputed_builtin,
                 )
                 .is_empty()
                 {
@@ -4178,7 +4257,9 @@ enum CandidateWalk {
 /// passes the same predicate its own post-pass would apply; the folded lane
 /// reads its candidates in folded coordinates, and the predicate validates
 /// the folded capture while it allowlists the candidate projected back onto
-/// the original stage text.
+/// the original stage text. `precomputed_builtin` carries builtin spans whose
+/// internal exemptions already used that projection; every other kind passes
+/// `None`.
 fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
     rule: &CompiledRule,
     index: usize,
@@ -4186,11 +4267,16 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
     text: &str,
     salt: &str,
     keep: &mut F,
+    precomputed_builtin: Option<Vec<(usize, usize)>>,
 ) -> Vec<Candidate> {
     let mut out = Vec::new();
     match &rule.kind {
         RuleKind::Builtin(builtin) => {
-            for (start, end) in builtin.spans(text, salt, &rule.allowlist) {
+            let spans = precomputed_builtin.unwrap_or_else(|| {
+                let mut allow = |start, end| rule.allowlist.allows(&text[start..end]);
+                builtin.spans(text, salt, rule.has_allowlist(), &mut allow)
+            });
+            for (start, end) in spans {
                 let candidate = Candidate {
                     start,
                     end,

@@ -3768,7 +3768,11 @@ A namespace preset selects a whole rule family as one builtin, in a strict
 (`PII_RULES_STRUCTURED`), and `"pii:all"` (`PII_RULES_ALL`). A preset counts
 as ONE rule against the 256-rule budget, attributes every match to the rule's
 `name` and `label`, and applies the rule's `allow_prefixes` / `allow_exact` /
-`allow_case_insensitive` and `replace` to each match. Invented aliases such as
+`allow_case_insensitive` and `replace` to each match. Each match is judged on
+its own text, so exempting a composite value does not exempt what is nested
+inside it: with `allow_exact=["u:p"]` the `log:all` preset still redacts the
+password in `https://u:p@h`, and a `pii:*` preset whose earlier stage exempts a
+match still redacts the later stage's match inside it. Invented aliases such as
 `"log:none"`, `"secret:structured"`, or the bare `"default"` are refused by
 every surface. A log preset scans the stage input once in the single pass
 described above; it does not run `scrub_log_text`'s ordered chain or its

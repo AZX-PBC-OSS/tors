@@ -426,6 +426,90 @@
       "scrub": "https://u:***@h"
     },
     {
+      "name": "builtin-preset-an-exempt-jwt-does-not-hide-a-legacy-token",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "secret:all",
+          "allow_exact": [
+            "Bearer eyJabcdefghij.0123456789abcdef0123456789abcdef01234567.abcdefghij"
+          ]
+        }
+      ],
+      "text": "Bearer eyJabcdefghij.0123456789abcdef0123456789abcdef01234567.abcdefghij",
+      "scrub": "Bearer eyJabcdefghij.***.abcdefghij",
+      "spans": [
+        { "start": 21, "end": 61, "rule": "family", "label": "family" }
+      ],
+      "report_counts": { "family": 1 },
+      "contains": true
+    },
+    {
+      "name": "builtin-log-secret-tokens-exemption-does-not-hide-a-nested-key",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "log:secret_tokens",
+          "allow_exact": [
+            "Bearer eyJabcdefghij.AKIAABCDEFGHIJKLMNOP.abcdefghij"
+          ]
+        }
+      ],
+      "text": "Bearer eyJabcdefghij.AKIAABCDEFGHIJKLMNOP.abcdefghij",
+      "scrub": "Bearer eyJabcdefghij.***.abcdefghij",
+      "spans": [
+        { "start": 21, "end": 41, "rule": "family", "label": "family" }
+      ],
+      "report_counts": { "family": 1 },
+      "contains": true
+    },
+    {
+      "name": "builtin-preset-folded-secret-allowlist-reads-the-original-jwt",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "secret:all",
+          "allow_exact": [
+            "Bearer eyJabcdefghij.AKIA\u200bABCDEFGHIJKLMNOP.abcdefghij"
+          ]
+        }
+      ],
+      "text": "Bearer eyJabcdefghij.AKIA\u200bABCDEFGHIJKLMNOP.abcdefghij",
+      "scrub": "Bearer eyJabcdefghij.AKIA\u200bABCDEFGHIJKLMNOP.abcdefghij",
+      "spans": [],
+      "report_counts": {},
+      "contains": false,
+      "fold_mode": "nfkc_invisible",
+      "scrub_folded": "Bearer eyJabcdefghij.***.abcdefghij",
+      "spans_folded": [
+        { "start": 21, "end": 42, "rule": "family", "label": "family" }
+      ],
+      "contains_folded": true
+    },
+    {
+      "name": "builtin-preset-an-exempt-pii-jwt-does-not-hide-a-nested-key",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:all",
+          "allow_exact": [
+            "Bearer eyJabcdefghij.AKIAABCDEFGHIJKLMNOP.abcdefghij"
+          ]
+        }
+      ],
+      "text": "Bearer eyJabcdefghij.AKIAABCDEFGHIJKLMNOP.abcdefghij",
+      "scrub": "Bearer eyJabcdefghij.***.abcdefghij",
+      "spans": [
+        { "start": 21, "end": 41, "rule": "family", "label": "family" }
+      ],
+      "report_counts": { "family": 1 },
+      "contains": true
+    },
+    {
       "name": "builtin-preset-an-exempt-key-does-not-hide-an-email",
       "rules": [
         {
@@ -437,6 +521,149 @@
       ],
       "text": "mail AKIAABCDEFGHIJKLMNOP@example.com",
       "scrub": "mail ***"
+    },
+    {
+      "name": "builtin-preset-folded-pii-allowlist-reads-the-original-jwt",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:all",
+          "allow_exact": [
+            "Bearer eyJabcdefghij.AKIA\u200bABCDEFGHIJKLMNOP.abcdefghij"
+          ]
+        }
+      ],
+      "text": "Bearer eyJabcdefghij.AKIA\u200bABCDEFGHIJKLMNOP.abcdefghij",
+      "scrub": "Bearer eyJabcdefghij.AKIA\u200bABCDEFGHIJKLMNOP.abcdefghij",
+      "spans": [],
+      "report_counts": {},
+      "contains": false,
+      "fold_mode": "nfkc_invisible",
+      "scrub_folded": "Bearer eyJabcdefghij.***.abcdefghij",
+      "spans_folded": [
+        { "start": 21, "end": 42, "rule": "family", "label": "family" }
+      ],
+      "contains_folded": true
+    },
+    {
+      "name": "builtin-preset-an-exempt-international-number-does-not-hide-a-domestic-number",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:default",
+          "allow_exact": ["+1 415-555-2671"]
+        }
+      ],
+      "text": "+1 415-555-2671",
+      "scrub": "+1 ***",
+      "spans": [
+        { "start": 3, "end": 15, "rule": "family", "label": "family" }
+      ],
+      "report_counts": { "family": 1 },
+      "contains": true
+    },
+    {
+      "name": "builtin-preset-phone-group-recut-honours-an-exempt-number",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:default",
+          "allow_exact": ["415-555-2671"]
+        }
+      ],
+      "text": "415-555-2671 212-555-0199",
+      "scrub": "415-555-2671 ***",
+      "spans": [
+        { "start": 13, "end": 25, "rule": "family", "label": "family" }
+      ],
+      "report_counts": { "family": 1 },
+      "contains": true
+    },
+    {
+      "name": "builtin-preset-an-exempt-unicode-phone-keeps-valid-utf8-boundaries",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:default",
+          "allow_exact": ["٤١٥ ٥٥٥ ٢٦٧١"]
+        }
+      ],
+      "text": "٤١٥ ٥٥٥ ٢٦٧١",
+      "scrub": "٤١٥ ٥٥٥ ٢٦٧١",
+      "spans": [],
+      "report_counts": {},
+      "contains": false
+    },
+    {
+      "name": "builtin-preset-a-card-containing-an-ssn-redacts-the-composite",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:structured"
+        }
+      ],
+      "text": "4111 123-45-6789 1119",
+      "scrub": "***"
+    },
+    {
+      "name": "builtin-preset-an-exempt-card-does-not-hide-an-ssn",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:structured",
+          "allow_exact": ["4111 123-45-6789 1119"]
+        }
+      ],
+      "text": "4111 123-45-6789 1119",
+      "scrub": "4111 *** 1119",
+      "spans": [
+        { "start": 5, "end": 16, "rule": "family", "label": "family" }
+      ],
+      "report_counts": { "family": 1 },
+      "contains": true
+    },
+    {
+      "name": "builtin-preset-an-exempt-card-does-not-hide-a-prefix-ssn",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:structured",
+          "allow_exact": ["411-11-1111 1119"]
+        }
+      ],
+      "text": "411-11-1111 1119",
+      "scrub": "*** 1119",
+      "spans": [
+        { "start": 0, "end": 11, "rule": "family", "label": "family" }
+      ],
+      "report_counts": { "family": 1 },
+      "contains": true
+    },
+    {
+      "name": "builtin-preset-same-start-exemption-uses-coordinates-before-an-email-substitution",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:all",
+          "allow_exact": ["411-11-1111 1119"]
+        }
+      ],
+      "text": "mail a@b.com 411-11-1111 1119",
+      "scrub": "mail *** *** 1119",
+      "spans": [
+        { "start": 5, "end": 12, "rule": "family", "label": "family" },
+        { "start": 13, "end": 24, "rule": "family", "label": "family" }
+      ],
+      "report_counts": { "family": 2 },
+      "contains": true
     },
     {
       "name": "builtin-preset-an-exempt-email-does-not-hide-a-card",
@@ -463,6 +690,103 @@
       ],
       "text": "415-555-2671@example.com",
       "scrub": "***@example.com"
+    },
+    {
+      "name": "builtin-preset-card-allowlist-uses-coordinates-before-an-email-substitution",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:all",
+          "allow_exact": ["4111111111111111"]
+        }
+      ],
+      "text": "mail a@b.com 4111111111111111",
+      "scrub": "mail *** 4111111111111111",
+      "spans": [
+        { "start": 5, "end": 12, "rule": "family", "label": "family" }
+      ],
+      "report_counts": { "family": 1 },
+      "contains": true
+    },
+    {
+      "name": "builtin-preset-phone-allowlist-uses-coordinates-before-an-email-substitution",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:all",
+          "allow_exact": ["415-555-2671"]
+        }
+      ],
+      "text": "mail a@b.com 415-555-2671",
+      "scrub": "mail *** 415-555-2671",
+      "spans": [
+        { "start": 5, "end": 12, "rule": "family", "label": "family" }
+      ],
+      "report_counts": { "family": 1 },
+      "contains": true
+    },
+    {
+      "name": "builtin-preset-report-coordinates-survive-an-exempt-email",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:all",
+          "allow_exact": ["a@b.com"]
+        }
+      ],
+      "text": "mail a@b.com 4111111111111111 415-555-2671",
+      "scrub": "mail a@b.com *** ***",
+      "spans": [
+        { "start": 13, "end": 29, "rule": "family", "label": "family" },
+        { "start": 30, "end": 42, "rule": "family", "label": "family" }
+      ],
+      "report_counts": { "family": 2 },
+      "contains": true
+    },
+    {
+      "name": "builtin-preset-report-coordinates-survive-an-active-nonmatching-allowlist",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:all",
+          "allow_exact": ["not-present"]
+        }
+      ],
+      "text": "mail a@b.com 4111111111111111 415-555-2671",
+      "scrub": "mail *** *** ***",
+      "spans": [
+        { "start": 5, "end": 12, "rule": "family", "label": "family" },
+        { "start": 13, "end": 29, "rule": "family", "label": "family" },
+        { "start": 30, "end": 42, "rule": "family", "label": "family" }
+      ],
+      "report_counts": { "family": 3 },
+      "contains": true
+    },
+    {
+      "name": "builtin-preset-folded-allowlist-reads-the-original-userinfo",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "log:all",
+          "allow_exact": ["u:\u200bp"]
+        }
+      ],
+      "text": "https://u:\u200bp＠h",
+      "scrub": "https://u:\u200bp＠h",
+      "spans": [],
+      "report_counts": {},
+      "contains": false,
+      "fold_mode": "nfkc_invisible",
+      "scrub_folded": "https://u:***＠h",
+      "spans_folded": [
+        { "start": 10, "end": 12, "rule": "family", "label": "family" }
+      ],
+      "contains_folded": true
     },
     {
       "name": "combined-literals-presets-allowlists-and-stages",

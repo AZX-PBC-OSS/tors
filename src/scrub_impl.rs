@@ -1043,7 +1043,7 @@ impl RuleSet {
     /// the chain masks userinfo first, then deletes the whole remainder and
     /// answers `https://***`.
     pub(crate) fn spans(self, text: &str) -> Vec<(usize, usize)> {
-        self.spans_with_allowlist(text, false, |_| false)
+        self.spans_with_allowlist(text, false, |_, _| false)
     }
 
     /// [`Self::spans`] with the enclosing builtin's exemption predicate.
@@ -1053,7 +1053,7 @@ impl RuleSet {
         self,
         text: &str,
         has_allowlist: bool,
-        allow: impl Fn(&str) -> bool,
+        mut allow: impl FnMut(usize, usize) -> bool,
     ) -> Vec<(usize, usize)> {
         let mut lanes: Vec<Vec<(usize, usize)>> = Vec::new();
         // The full mask contains the password span, so ordinary resolution
@@ -1075,7 +1075,7 @@ impl RuleSet {
                     if let Some(span) = full.get(full_index)
                         && span.0 <= candidate.0
                         && candidate.1 <= span.1
-                        && allow(&text[span.0..span.1])
+                        && allow(span.0, span.1)
                     {
                         nested.push(candidate);
                     }
@@ -1139,7 +1139,18 @@ impl RuleSet {
             if self.pem_key_truncated() {
                 secret_rules |= crate::secret_impl::SecretRules::PEM_KEY_TRUNCATED;
             }
-            lanes.push(secret_spans(text, secret_rules));
+            if has_allowlist {
+                let spans =
+                    crate::secret_impl::scan_secrets_with_allowlist(text, secret_rules, allow);
+                lanes.push(
+                    spans
+                        .into_iter()
+                        .map(|span| (span.start, span.end))
+                        .collect(),
+                );
+            } else {
+                lanes.push(secret_spans(text, secret_rules));
+            }
         }
         merge_lane_spans(lanes)
     }
