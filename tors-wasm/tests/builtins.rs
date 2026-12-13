@@ -1388,26 +1388,32 @@ fn has_visible_ink_answers_for_blank_and_inked_text() {
 
 // --- strip_controls -------------------------------------------------------
 
+/// The default policy at the [core](core::strip_controls) seam: no ANSI
+/// parsing, one space per scrubbed run.
+fn strip_controls(text: &str, mode: Option<&str>, mask: &[usize]) -> Result<String, CoreError> {
+    core::strip_controls(text, mode, false, None, mask)
+}
+
 #[test]
 fn strip_controls_defaults_to_c0_and_takes_the_explicit_name() {
     let text = "a\u{0000}\u{001f}\u{7f}b";
     assert_eq!(
-        core::strip_controls(text, None, &[]).expect("the default mode"),
+        strip_controls(text, None, &[]).expect("the default mode"),
         "a b"
     );
     assert_eq!(
-        core::strip_controls(text, Some("c0"), &[]).expect("the explicit default"),
-        core::strip_controls(text, None, &[]).expect("the absent spelling"),
+        strip_controls(text, Some("c0"), &[]).expect("the explicit default"),
+        strip_controls(text, None, &[]).expect("the absent spelling"),
         "the explicit `c0` name is the absent spelling's mode",
     );
     // C1 is the documented scope cut of the default mode: it passes through.
     assert_eq!(
-        core::strip_controls("a\u{0085}b", None, &[]).expect("the default mode"),
+        strip_controls("a\u{0085}b", None, &[]).expect("the default mode"),
         "a\u{0085}b",
     );
     // A string with nothing to scrub is the identity value at the seam.
     assert_eq!(
-        core::strip_controls("plain café 🔐", None, &[]).expect("the default mode"),
+        strip_controls("plain café 🔐", None, &[]).expect("the default mode"),
         "plain café 🔐",
     );
 }
@@ -1417,7 +1423,7 @@ fn strip_controls_nonprintable_scrubs_every_non_printable_class() {
     // C0, DEL, C1 endpoints, Zl/Zp, Cf bidi/ZWSP, non-ASCII Zs, in one mixed run:
     // one space, and adjacent runs stay separate across clean text.
     assert_eq!(
-        core::strip_controls(
+        strip_controls(
             "a\x00\x7f\u{0080}\u{009f}\u{2028}\u{2029}\u{202e}\u{00a0}b",
             Some("nonprintable"),
             &[],
@@ -1426,22 +1432,57 @@ fn strip_controls_nonprintable_scrubs_every_non_printable_class() {
         "a b",
     );
     assert_eq!(
-        core::strip_controls("a\u{200b}b\u{3000}c", Some("nonprintable"), &[])
-            .expect("the maximal mode"),
+        strip_controls("a\u{200b}b\u{3000}c", Some("nonprintable"), &[]).expect("the maximal mode"),
         "a b c",
     );
     // Printable text, including astral scalars, is the identity.
     assert_eq!(
-        core::strip_controls("plain café 🔐 text", Some("nonprintable"), &[])
-            .expect("the maximal mode"),
+        strip_controls("plain café 🔐 text", Some("nonprintable"), &[]).expect("the maximal mode"),
         "plain café 🔐 text",
     );
 }
 
 #[test]
+fn strip_controls_removes_ansi_sequences_and_takes_the_deletion_policy() {
+    assert_eq!(
+        core::strip_controls("render\x1b[31mred\x1b[0m!", Some("c0"), true, None, &[])
+            .expect("valid options"),
+        "renderred!"
+    );
+    assert_eq!(
+        core::strip_controls("a\u{009b}31mb", None, true, None, &[]).expect("valid options"),
+        "ab"
+    );
+    // The control run around a deleted sequence stays one run.
+    assert_eq!(
+        core::strip_controls("\u{0000}\x1b[31m\u{0000}", None, true, None, &[])
+            .expect("valid options"),
+        " "
+    );
+    assert_eq!(
+        core::strip_controls("a\x00b\x00c", None, false, Some(""), &[]).expect("valid options"),
+        "abc"
+    );
+    // A masked position keeps its mode classification through ANSI parsing.
+    assert_eq!(
+        core::strip_controls("a\u{FFFD}\x1b[31mb", Some("nonprintable"), true, None, &[1])
+            .expect("valid options"),
+        "a b"
+    );
+}
+
+#[test]
+fn strip_controls_refuses_an_invalid_replacement_naming_the_documented_set() {
+    let error = core::strip_controls("x", None, false, Some("  "), &[])
+        .expect_err("a multi-space replacement is not part of the closed policy");
+    assert_eq!(error.code(), ErrorCode::InvalidArgument);
+    assert!(error.message().contains("' '"), "{}", error.message());
+    assert!(error.message().contains("''"), "{}", error.message());
+}
+
+#[test]
 fn strip_controls_refuses_unknown_modes_naming_the_documented_set() {
-    let error =
-        core::strip_controls("x", Some("nonprintable "), &[]).expect_err("a trailing space");
+    let error = strip_controls("x", Some("nonprintable "), &[]).expect_err("a trailing space");
     assert_eq!(error.code(), ErrorCode::InvalidMode);
     assert!(error.message().contains("'c0'"), "{}", error.message());
     assert!(
@@ -1449,10 +1490,7 @@ fn strip_controls_refuses_unknown_modes_naming_the_documented_set() {
         "{}",
         error.message()
     );
-    assert_err(
-        core::strip_controls("x", Some(""), &[]),
-        ErrorCode::InvalidMode,
-    );
+    assert_err(strip_controls("x", Some(""), &[]), ErrorCode::InvalidMode);
 }
 
 // --- lone surrogates ------------------------------------------------------
@@ -1485,11 +1523,11 @@ fn a_masked_position_is_non_printable_in_every_printability_surface() {
     );
 
     assert_eq!(
-        core::strip_controls(text, Some("nonprintable"), &mask).expect("the maximal mode"),
+        strip_controls(text, Some("nonprintable"), &mask).expect("the maximal mode"),
         "a b"
     );
     assert_eq!(
-        core::strip_controls(text, None, &mask).expect("the c0 default"),
+        strip_controls(text, None, &mask).expect("the c0 default"),
         text,
         "a surrogate is not a C0 control"
     );
@@ -1552,7 +1590,7 @@ fn an_empty_mask_leaves_a_literal_replacement_printable_under_table_modes() {
         literal
     );
     assert_eq!(
-        core::strip_controls(literal, Some("nonprintable"), &[]).expect("the maximal mode"),
+        strip_controls(literal, Some("nonprintable"), &[]).expect("the maximal mode"),
         literal
     );
     let folded = json(

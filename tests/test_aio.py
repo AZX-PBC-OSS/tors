@@ -248,6 +248,9 @@ class TestAwaitCorrectness:
             ("strip_controls", ("a\x00b\x7fc",), {}),
             ("strip_controls", ("a\u00a0b\u2028c",), {"mode": "nonprintable"}),
             ("strip_controls", ("a\ud800b",), {"mode": "nonprintable"}),
+            ("strip_controls", ("render\x1b[31mred\x00\x00text",), {"strip_ansi": True}),
+            ("strip_controls", ("a\x00b",), {"replacement": ""}),
+            ("strip_controls", ("a\u00a0b",), {"mode": "nonprintable", "replacement": ""}),
             (
                 "strip_accents",
                 (

@@ -27,6 +27,22 @@ assert normalized == "line one\n\nline two"
 folded_text: str = tors.strip_accents("café")
 assert folded_text == "cafe"
 
+controls_text: str = tors.strip_controls("render\x1b[31mred\x00\x00text", strip_ansi=True)
+assert controls_text == "renderred text"
+deleted_controls: str = tors.strip_controls("a\x00b", replacement="")
+assert deleted_controls == "ab"
+nonprintable_controls: str = tors.strip_controls(
+    "a\u00a0b", mode="nonprintable", strip_ansi=False, replacement=""
+)
+assert nonprintable_controls == "ab"
+
+
+async def scrub_controls_without_blocking_the_loop() -> str:
+    return await tors.aio.strip_controls("a\x00b", strip_ansi=False, replacement="")
+
+
+assert asyncio.run(scrub_controls_without_blocking_the_loop()) == "ab"
+
 spans: list[tuple[int, int]] = tors.chunk_text("cats are cute and cats are fun", 12)
 assert spans == [(0, 8), (8, 17), (17, 26), (26, 30)]
 
@@ -1067,6 +1083,9 @@ assert asyncio.run(_consume_truncate_bytes_aio()) == "cats are"
 # must fail with `reportArgumentType` so `reportUnnecessaryTypeIgnoreComment`
 # in `pyrightconfig.json` fails CI if any stub widens back to `str`.
 if TYPE_CHECKING:
+    tors.strip_controls("text", replacement="x")  # pyright: ignore[reportArgumentType]
+    tors.strip_controls("text", strip_ansi=1)  # pyright: ignore[reportArgumentType]
+    _ = tors.aio.strip_controls("text", replacement="x")  # pyright: ignore[reportArgumentType]
     tors.fold_with_offsets("text", mode="invalid")  # pyright: ignore[reportArgumentType]
     _ = tors.aio.fold_with_offsets("text", mode="invalid")  # pyright: ignore[reportArgumentType]
     tors.truncate_to_bytes("text", 4, boundary="invalid")  # pyright: ignore[reportArgumentType]

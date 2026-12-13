@@ -612,9 +612,10 @@ pub mod fold_impl;
 // `renderless` mode and `has_visible_ink` read.
 #[cfg(feature = "redaction")]
 pub mod fold_table;
-// Control-run scrub (`strip_controls`): needs only `std` and
-// `fold_impl::is_printable`, the printability oracle above, so it rides on
-// `redaction` and the lean WASM-safe graph ships it alongside the fold it
+// Control-run scrub (`strip_controls`): `std` plus `fold_impl::is_printable`,
+// the printability oracle above, `memchr` for the ANSI introducer scan, and
+// `anstyle-parse`'s ECMA-48 transition table for `strip_ansi`. All three ride
+// on `redaction`, so the lean WASM-safe graph ships it alongside the fold it
 // leans on (`full` implies `redaction`, so the full surface keeps it too).
 #[cfg(feature = "redaction")]
 pub mod controls_impl;

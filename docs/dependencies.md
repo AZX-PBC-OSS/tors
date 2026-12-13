@@ -41,7 +41,7 @@ The full transitive closure is machine-checked by the gate; the dev tree
 
 Every base crate below is an optional dependency owned by a cargo feature
 (`Cargo.toml`'s `[features]`, `src/lib.rs`'s "Cargo features" section):
-`redaction` owns memchr/sha2/const-hex/aho-corasick, `fold` owns
+`redaction` owns memchr/anstyle-parse/sha2/const-hex/aho-corasick, `fold` owns
 unicode-normalization, `python` owns pyo3, `documents` owns the four
 third-party engines (plus html5ever, flate2, cfb, crc32fast, encoding_rs,
 chardetng, jiff, memchr, quick-xml, and unicode-properties), and `full` owns the rest of the base set. That split is what
@@ -63,6 +63,7 @@ rows remain non-optional within the host-only test/bench dependency table.
 | hmac | 0.13.0 | MIT OR Apache-2.0 | `hmac_sha256_hex`'s RFC 2104 HMAC construction over the sha2 engine (the request-signing primitive); default-features off; accepts keys of any length (its `KeyInit::new` cannot fail for HMAC, verified against the vendored source), pulling ctutils/cmov (digest 0.11's constant-time utilities, Apache-2.0 OR MIT) — the lock's only additions from the hashing surface, 4 packages total incl. sha1 and hmac themselves |
 | base64 | 0.23.1 | MIT OR Apache-2.0 | RFC 4648 encode/decode core (`b64_encode_bytes`/`b64_decode`'s `STANDARD` engine); no longer in the random family — `random_b64url` char-samples its output since the length-first refactor (see `random_impl.rs`); `default-features = false`, `features = ["std"]` only (`simd-unsafe` is NOT enabled — the `general_purpose` engine never invokes the crate's SIMD kernels, so keeping it off avoids shipping unused upstream `unsafe` code) |
 | memchr | 2.8.4 | Unlicense OR MIT | SIMD sentinel scans |
+| anstyle-parse *(optional, `redaction`)* | 1.0.1 | MIT OR Apache-2.0 | the ECMA-48 (Paul Williams) VT500 transition table behind `strip_controls(strip_ansi=True)`: `src/controls_impl.rs` drives `anstyle_parse::state::state_change` directly and never instantiates the allocating `Parser`, so only the table is linked; `default-features = false` leaves its byte-oriented `utf8parse` decoder out, making it a zero-transitive-dependency leaf in the lean WASM graph |
 | simdutf8 | 0.1.5 | MIT OR Apache-2.0 | SIMD UTF-8 validity scan |
 | similar | 3.2.1 | Apache-2.0 | Myers diff engine for diff_opcodes |
 | aho-corasick | 1.1.5 | Unlicense OR MIT | leftmost-longest multi-pattern search engine |

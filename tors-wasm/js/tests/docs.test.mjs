@@ -120,13 +120,19 @@ test("docs fold-then-detect and stripInvisible examples match runtime behavior",
 test("docs stripControls examples match runtime behavior", () => {
   assert.equal(stripControls("render\u001b[31mred\u0000\u0000text"), "render [31mred text");
   assert.equal(stripControls("line1\nline2\n\nline3"), "line1 line2 line3");
+  assert.equal(stripControls("render\u001b[31mred\u001b[0m", "c0", true), "renderred");
+  assert.equal(stripControls("line one\u0000\u0000line two", "c0", false, ""), "line oneline two");
   assert.equal(
     stripControls("log\u0085\u2028\u202elinewash", "nonprintable"),
     "log linewash",
   );
-  // The README's Scrub-section example, verified against the same runtime.
+  // The README's Scrub-section examples, verified against the same runtime.
+  assert.equal(stripControls("render\u001b[31mred\u0000text"), "render [31mred text");
+  assert.equal(stripControls("render\u001b[31mred", "c0", true), "renderred");
   assert.equal(stripControls("log\u0085\u202e\u00a0wash", "nonprintable"), "log wash");
+  assert.equal(stripControls("a\u0000b\u0000c", "c0", false, ""), "abc");
   refused("invalid_mode", () => stripControls("text", "minimal"));
+  refused("invalid_argument", () => stripControls("text", "c0", false, "x"));
 });
 
 test("docs NFKC fold examples match runtime behavior", () => {

@@ -79,16 +79,20 @@ scrubSecrets("AKIAIOSFODNN7EXAMPLE", null, null, {
 ```
 
 `stripControls` scrubs control runs out of a single-line log field or display
-string: every maximal run of controls becomes one ASCII space. The default
-mode `"c0"` covers C0 and DEL (`\t`, `\n`, `\r` included); `"nonprintable"`
-is the maximal scrub, collapsing C1, line/paragraph separators, bidi and
-format controls, and non-ASCII spaces too:
+string: every maximal run of controls becomes one ASCII space, or nothing when
+`replacement` is `""`. The default mode `"c0"` covers C0 and DEL (`\t`, `\n`,
+`\r` included); `"nonprintable"` is the maximal scrub, collapsing C1,
+line/paragraph separators, bidi and format controls, and non-ASCII spaces too.
+Pass `stripAnsi` to remove ANSI/VT500 escape sequences (CSI, OSC, DCS,
+SOS/PM/APC, two-byte escapes, and their 8-bit C1 forms) in the same pass:
 
 ```ts
 import { stripControls } from "@azx-pbc/tors";
 
 stripControls("render\u001b[31mred\u0000text");   // "render [31mred text"
+stripControls("render\u001b[31mred", "c0", true); // "renderred"
 stripControls("log\u0085\u202e\u00a0wash", "nonprintable"); // "log wash"
+stripControls("a\u0000b\u0000c", "c0", false, ""); // "abc"
 ```
 
 ## Fold, then detect

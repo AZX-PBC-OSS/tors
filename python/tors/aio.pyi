@@ -41,6 +41,8 @@ async def strip_controls(
     text: str,
     *,
     mode: Literal["c0", "nonprintable"] = "c0",
+    strip_ansi: bool = False,
+    replacement: Literal[" ", ""] = " ",
 ) -> str: ...
 async def scrub_pii(
     text: str,

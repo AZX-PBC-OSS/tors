@@ -44,13 +44,22 @@ const noFullstop: FoldedText = foldWithOffsets("end。", "nfkc_invisible", undef
 void diFolded;
 
 // The control-scrub surface: the mode names are a closed pair, the mode argument is
-// optional, and anything else is refused at compile time.
+// optional, and anything else is refused at compile time. The ANSI flag is a boolean and
+// the replacement is the closed `" " | ""` pair.
 const scrubbedC0: string = stripControls("a\u0000b");
 const scrubbedNonprintable: string = stripControls("a\u00a0b", "nonprintable");
 const explicitMode: ControlMode = "c0";
+const scrubbedAnsi: string = stripControls("a\u001b[31mb", "c0", true);
+const scrubbedDeleted: string = stripControls("a\u0000b", "c0", false, "");
 void scrubbedC0;
 void scrubbedNonprintable;
 void explicitMode;
+void scrubbedAnsi;
+void scrubbedDeleted;
+// @ts-expect-error -- the replacement policy is a closed pair, never an arbitrary string.
+stripControls("a", "c0", false, "x");
+// @ts-expect-error -- the ANSI flag is a boolean, not its string spelling.
+stripControls("a", "c0", "true");
 const handBuilt: FoldedText = { text: "ab", utf16Length: 2, origins: [0, 1] };
 unfoldSpans(nfkcFolded, [[0, 2]]);
 unfoldSpans(noFullstop, [[0, 1]]);

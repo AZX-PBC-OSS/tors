@@ -98,6 +98,10 @@ The cuts below are decisions, not oversights:
   would reopen the regex-semantics question this cut closes. New scrubs
   arrive as new named rules with their own pinned contracts
   (`strip_controls` is the family's first member), never as parameters.
+  `strip_controls`' own options are closed sets with fail-closed parsers,
+  so they select a pinned contract rather than widen one: `mode` names two
+  scrub sets, `strip_ansi` turns one fixed VT500 parse on or off, and
+  `replacement` accepts only one space or nothing.
   The scrub family (`strip_controls`,
   `scrub_pii`) follows the same charter from the other direction: each is
   a hand-rolled scanner for one pinned grammar (a ported call-site

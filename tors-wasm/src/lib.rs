@@ -272,11 +272,15 @@ pub fn strip_invisible(
 pub fn strip_controls(
     text: &str,
     mode: Option<String>,
+    strip_ansi: bool,
+    replacement: Option<String>,
     mask: Option<Vec<u32>>,
 ) -> Result<String, String> {
     js(core::strip_controls(
         text,
         mode.as_deref(),
+        strip_ansi,
+        replacement.as_deref(),
         &printability_mask(mask),
     ))
 }

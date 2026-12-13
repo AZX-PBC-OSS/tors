@@ -608,6 +608,54 @@ test("stripControls scrubs control runs under the c0 default and the nonprintabl
   refused("invalid_mode", () => stripControls("a", "C0"));
 });
 
+test("stripControls removes ANSI sequences and deletes scrubbed runs on request", () => {
+  // CSI, OSC with BEL, 8-bit CSI, two-byte escapes and unterminated tails.
+  assert.equal(stripControls("render\u001b[31mred\u001b[0m!", "c0", true), "renderred!");
+  assert.equal(stripControls("a\u001b]0;title\u0007b", "c0", true), "ab");
+  assert.equal(stripControls("a\u009b31mb", "c0", true), "ab");
+  assert.equal(stripControls("a\u001bMb", "c0", true), "ab");
+  assert.equal(stripControls("a\u001b[31", "c0", true), "a");
+  // C0 inside a sequence executes without ending it, and a scrubbed run stays one run
+  // across the deleted sequence.
+  assert.equal(stripControls("foo\u001b\nbar", "c0", true), "foo ar");
+  assert.equal(stripControls("\u0000\u001b[31m\u0000", "c0", true), " ");
+  // Text is classified one scalar at a time: "Ü"'s 0x9C continuation byte is not ST.
+  assert.equal(stripControls("\u001b]0;\u00dctitle\u0007after", "c0", true), "after");
+  assert.equal(stripControls("\u00dc\u001b[31mred", "c0", true), "\u00dcred");
+  // Without the flag the escape bytes are just scrubbed C0 characters.
+  assert.equal(stripControls("render\u001b[31mred"), "render [31mred");
+  // C0 and DEL outside a removed sequence keep the mode's replacement policy.
+  assert.equal(stripControls("a\tb\u007f\u001b[31mc", "c0", true), "a b c");
+
+  // replacement "" deletes the scrubbed characters instead of writing spaces.
+  assert.equal(stripControls("a\u0000b\u0000c", "c0", false, ""), "abc");
+  assert.equal(stripControls("a\u00a0b", "nonprintable", false, ""), "ab");
+  assert.equal(stripControls("a\u0000\u001b[31mb\u0000c", "c0", true, ""), "abc");
+  assert.equal(stripControls("plain café 🔐 text", "c0", true, ""), "plain café 🔐 text");
+  // undefined means the documented defaults.
+  assert.equal(stripControls("a\u0000b", "c0", undefined, undefined), "a b");
+});
+
+test("stripControls refuses a non-boolean stripAnsi and an invalid replacement", () => {
+  for (const invalid of [null, 1, "true", {}, []]) {
+    refused("invalid_argument", () => stripControls("text", "c0", invalid));
+  }
+  for (const invalid of [null, "x", "  ", "_", "\ud800", 1, true]) {
+    refused("invalid_argument", () => stripControls("text", "c0", false, invalid));
+  }
+});
+
+test("stripControls keeps the lone-surrogate mask aligned through ANSI parsing", () => {
+  assert.equal(stripControls("a\ud800\u001b[31mb", "nonprintable", true), "a b");
+  assert.equal(stripControls("a\ud800\u001b[31mb", "c0", true), "a\ufffdb");
+  // The deleted sequence and its astral payload precede the surrogate. A UTF-16
+  // code-unit or output-position cursor would misclassify the surrogate or the `b`.
+  assert.equal(
+    stripControls("a\u001b]0;\u{1f600}\u0007\ud800b", "nonprintable", true),
+    "a b",
+  );
+});
+
 test("stripControls rejects non-string text and mode arguments before the WASM boundary", () => {
   for (const invalid of [null, 1, {}, [], true]) {
     refused("invalid_argument", () => stripControls(invalid));

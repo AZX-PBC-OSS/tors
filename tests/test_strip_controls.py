@@ -1,5 +1,5 @@
-"""Contract gate for ``tors.strip_controls``: every maximal run of scrubbed
-characters becomes a single ASCII space, under either mode.
+"""Contract gate for ``tors.strip_controls``: scrubbed runs become one ASCII
+space by default, or are deleted under ``replacement=""``.
 
 What this gate pins:
 
@@ -227,6 +227,200 @@ class TestEdges:
 
     def test_only_controls_becomes_one_space(self) -> None:
         assert strip_controls("\x00") == " "
+
+
+class TestAnsiStripping:
+    """strip_ansi=True: ANSI/VT500 escape sequences are removed in the same
+    pass that scrubs control runs, and their payload never reaches the output."""
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("render\x1b[31mred\x1b[0m!", "renderred!"),
+            ("a\x1b[1;31;48;5;232mred", "ared"),
+            ("a\x1b[?25lb", "ab"),
+            ("a\x1b]0;title\x07b", "ab"),
+            ("a\x1b]8;;https://example.com\x1b\\link", "alink"),
+            ("a\x1bP1;2|payload\x1b\\b", "ab"),
+            ("a\x1bXpayload\x1b\\b", "ab"),
+            ("a\x1b^payload\x1b\\b", "ab"),
+            ("a\x1b_payload\x1b\\b", "ab"),
+            ("a\x1bMb", "ab"),
+            ("a\x1b7b", "ab"),
+            ("a\u009b31mb", "ab"),
+            ("a\u009b?25lb", "ab"),
+            ("a\u009d0;title\u009cb", "ab"),
+            ("a\u0090payload\u009cb", "ab"),
+            ("a\u0098payload\u009cb", "ab"),
+            ("a\u009epayload\u009cb", "ab"),
+            ("a\u009fpayload\u009cb", "ab"),
+        ],
+    )
+    def test_sequences_are_removed(self, text: str, expected: str) -> None:
+        assert strip_controls(text, strip_ansi=True) == expected
+
+    def test_strip_ansi_off_leaves_the_sequence_payload(self) -> None:
+        assert strip_controls("render\x1b[31mred") == "render [31mred"
+
+    @pytest.mark.parametrize(
+        "text",
+        ["keep\x1b[31", "keep\x1b]0;title", "keep\u009dpayload", "keep\x1b"],
+    )
+    def test_unterminated_sequences_are_dropped(self, text: str) -> None:
+        assert strip_controls(text, strip_ansi=True) == "keep"
+
+    def test_a_control_run_continues_across_a_removed_sequence(self) -> None:
+        assert strip_controls("\x00\x1b[31m\x00", strip_ansi=True) == " "
+        assert strip_controls("\x00\x1b[31m\x00", strip_ansi=True, replacement="") == ""
+        assert strip_controls("\x00\x1b[31m\x00b", strip_ansi=True) == " b"
+
+    def test_a_control_inside_a_sequence_executes_without_ending_it(self) -> None:
+        # The VT500 table executes C0 in every state, so the newline is
+        # scrubbed to a space and the escape keeps consuming its payload.
+        assert strip_controls("foo\x1b\nbar", strip_ansi=True) == "foo ar"
+
+    def test_non_ascii_text_is_classified_one_scalar_at_a_time(self) -> None:
+        # Text around and after sequences survives, and a UTF-8 continuation
+        # byte equal to an 8-bit C1 code never acts as one.
+        assert strip_controls("\u00dc\x1b[31mred", strip_ansi=True) == "\u00dcred"
+        assert strip_controls("\u041b\u0110\x1b[31mtext", strip_ansi=True) == "\u041b\u0110text"
+        assert strip_controls("\u00a9\x1b[31mtext", strip_ansi=True) == "\u00a9text"
+        # A payload scalar is dropped with its sequence, and "Ü"'s 0x9C
+        # continuation byte does not terminate the OSC early: if it did, the
+        # rest of the payload would print.
+        assert strip_controls("\x1b]0;\u00dctitle\x07after", strip_ansi=True) == "after"
+
+    def test_a_sequence_interrupted_by_non_ascii_restarts_in_ground(self) -> None:
+        assert (
+            strip_controls("\u00f6\x1b\U0001f600hello", strip_ansi=True)
+            == "\u00f6\U0001f600hello"
+        )
+        assert strip_controls("\x1b\u009b31mhi", strip_ansi=True) == "hi"
+
+    def test_controls_outside_a_sequence_keep_their_mode_classification(self) -> None:
+        # Sequence bytes are deleted, but the tab, DEL and non-ASCII space
+        # around them still reach the mode predicate.
+        assert strip_controls("a\tb\x7f\x1b[31mc", strip_ansi=True) == "a b c"
+        assert (
+            strip_controls("a\tb\x7f\x1b[31mc", strip_ansi=True, replacement="")
+            == "abc"
+        )
+        assert (
+            strip_controls("a\u00a0\x1b[31mb", mode="nonprintable", strip_ansi=True)
+            == "a b"
+        )
+
+    def test_non_sequence_text_scrubs_as_without_strip_ansi(self) -> None:
+        # The scan that looks for an introducer never changes how a scalar
+        # outside a sequence is classified, whether or not a 0xC2 lead byte
+        # sent it down the sequence-aware lane.
+        for text in ["a\x00b\x7fc", "a\u00a0\u2028b", "caf\u00e9\u00bf"]:
+            for mode in ("c0", "nonprintable"):
+                assert strip_controls(text, mode=mode, strip_ansi=True) == strip_controls(
+                    text, mode=mode
+                )
+
+    def test_default_options_reproduce_the_original_result(self) -> None:
+        for text in [
+            "plain",
+            "a\x00b\x1fc\x7fd",
+            "render\x1b[31mred\x00\x00text",
+            "a\u0085\u00a0b",
+            "\u009cstandalone\u009bnot-a-sequence",
+        ]:
+            for mode in ("c0", "nonprintable"):
+                assert strip_controls(
+                    text, mode=mode, strip_ansi=False, replacement=" "
+                ) == strip_controls(text, mode=mode)
+
+    def test_clean_input_keeps_object_identity(self) -> None:
+        for text in ["", "plain text \U0001f600", "\u00a9\u00bf"]:
+            assert strip_controls(text, strip_ansi=True) is text
+        # A standalone 8-bit ST is C1, which c0 deliberately leaves alone.
+        assert strip_controls("\u009c", strip_ansi=True) == "\u009c"
+
+    def test_output_is_idempotent(self) -> None:
+        for text in [
+            "render\x1b[31mred\x00\x00text",
+            "\x00\x1b[31m\x00",
+            "a\u009b31m\u00dcb",
+            "\x1b]0;title\x07tail",
+            "unterminated\x1b[31",
+        ]:
+            once = strip_controls(text, strip_ansi=True)
+            assert strip_controls(once, strip_ansi=True) is once
+
+    def test_a_lone_surrogate_keeps_its_mode_classification(self) -> None:
+        text = "a\ud800\x1b[31mb"
+        assert strip_controls(text, mode="nonprintable", strip_ansi=True) == "a b"
+        assert strip_controls(text, strip_ansi=True) == "a\ufffdb"
+
+    def test_a_lone_surrogate_after_a_sequence_keeps_its_mask_index(self) -> None:
+        # The deleted sequence and its astral payload precede the surrogate.
+        # Confusing scalar indices with UTF-8 bytes or output positions would
+        # leave the surrogate printable or scrub the following `b` instead.
+        text = "a\x1b]0;\U0001f600\x07\ud800b"
+        assert strip_controls(text, mode="nonprintable", strip_ansi=True) == "a b"
+
+
+class TestReplacementPolicy:
+    """replacement="" deletes every scrubbed character; any other value is
+    refused, so a caller cannot amplify output through the scrub."""
+
+    @pytest.mark.parametrize("mode", ["c0", "nonprintable"])
+    @pytest.mark.parametrize("strip_ansi", [False, True])
+    def test_delete_removes_scrubbed_characters(self, mode: str, strip_ansi: bool) -> None:
+        assert (
+            strip_controls("a\x00b", mode=mode, strip_ansi=strip_ansi, replacement="")
+            == "ab"
+        )
+        assert (
+            strip_controls("\x00abc", mode=mode, strip_ansi=strip_ansi, replacement="")
+            == "abc"
+        )
+        assert strip_controls("\x00", mode=mode, strip_ansi=strip_ansi, replacement="") == ""
+        assert (
+            strip_controls("a\x00b\x00c", mode=mode, strip_ansi=strip_ansi, replacement="")
+            == "abc"
+        )
+        if strip_ansi:
+            assert (
+                strip_controls(
+                    "a\x00\x1b[31mb\x00c", mode=mode, strip_ansi=True, replacement=""
+                )
+                == "abc"
+            )
+
+    def test_delete_covers_the_nonprintable_scrub_set(self) -> None:
+        assert (
+            strip_controls(
+                "a\u0085\u2028\u202e\u00a0b", mode="nonprintable", replacement=""
+            )
+            == "ab"
+        )
+
+    @given(text=_TEXT)
+    @settings(max_examples=200)
+    def test_c0_delete_is_exactly_the_c0_del_filter(self, text: str) -> None:
+        expected = "".join(ch for ch in text if not (ch <= "\x1f" or ch == "\x7f"))
+        assert strip_controls(text, replacement="") == expected
+
+    def test_clean_input_keeps_identity(self) -> None:
+        for text in ["", "plain \U0001f600 text"]:
+            assert strip_controls(text, replacement="") is text
+            assert strip_controls(text, strip_ansi=True, replacement="") is text
+
+    def test_an_invalid_replacement_names_the_accepted_set(self) -> None:
+        for invalid in ["  ", "_", "x", "delete"]:
+            with pytest.raises(
+                ValueError,
+                match=r"replacement must be one of \(' ', ''\), not .*",
+            ):
+                strip_controls("text", replacement=invalid)  # type: ignore[arg-type]
+
+    def test_an_invalid_mode_is_refused_before_an_invalid_replacement(self) -> None:
+        with pytest.raises(ValueError, match=r"mode must be one of"):
+            strip_controls("text", mode="bogus", replacement="x")  # type: ignore[arg-type]
 
 
 class TestLoneSurrogates:

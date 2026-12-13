@@ -531,11 +531,20 @@ class TestApiReferenceExamples:
         # docs/api.md's strip_controls section, one literal per mode,
         # pinned byte-exact: the c0 example's trailing space is the
         # no-edge-strip contract, and the nonprintable example is the
-        # ZWSP + NBSP collapse the mode exists for.
+        # ZWSP + NBSP collapse the mode exists for. The ANSI and deletion
+        # examples pin the two newer policies against the same runtime.
         assert tors.strip_controls("score: 4\x00\x01great\x7f") == "score: 4 great "
         assert (
             tors.strip_controls("score\u200b: 4\u00a0great", mode="nonprintable")
             == "score : 4 great"
+        )
+        assert (
+            tors.strip_controls("render\x1b[31mred\x1b[0m text", strip_ansi=True)
+            == "renderred text"
+        )
+        assert (
+            tors.strip_controls("line one\x00\x00line two", replacement="")
+            == "line oneline two"
         )
 
 

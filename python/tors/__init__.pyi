@@ -119,20 +119,27 @@ def normalize(text: str) -> str: ...
 def finalize(text: str) -> tuple[str, str]: ...
 
 # Replace every maximal run of scrubbed characters with a single ASCII
-# space, under the requested mode. mode="c0" (the default) scrubs C0
-# controls (U+0000-U+001F, tabs and newlines included) and DEL (U+007F):
-# byte-identical to re.compile(r"[\x00-\x1f\x7f]+").sub(" ", text). C1
-# controls (U+0080-U+009F) pass through untouched, deliberately (the
-# adopted call-site regexes do not cover them either; covering them would
-# silently change adopted behavior). mode="nonprintable" scrubs every
-# non-printable scalar (str.isprintable() semantics: C0, DEL, C1,
-# U+2028/U+2029, format/bidi controls, non-ASCII spaces,
-# unassigned/private-use) the same way. No edge strip: a scrubbed run at
-# either end becomes an edge space for the caller to strip.
-# tors.strip_controls(s, mode=m) is s exactly when s is surrogate-free and
-# holds no scrubbed character under m. A lone surrogate is neutralized to
-# U+FFFD at the argument boundary: mode="nonprintable" collapses it with the surrounding
-# non-printable run, mode="c0" keeps the replacement (not a C0 control).
+# space, or delete the run when replacement="", under the requested mode.
+# mode="c0" (the default) scrubs C0 controls (U+0000-U+001F, tabs and
+# newlines included) and DEL (U+007F): with the default replacement,
+# byte-identical to re.compile(r"[\x00-\x1f\x7f]+").sub(" ", text). C1 controls
+# (U+0080-U+009F) pass through untouched, deliberately (the adopted
+# call-site regexes do not cover them either; covering them would silently
+# change adopted behavior). mode="nonprintable" scrubs every non-printable
+# scalar (str.isprintable() semantics: C0, DEL, C1, U+2028/U+2029,
+# format/bidi controls, non-ASCII spaces, unassigned/private-use) the same
+# way. strip_ansi=True first removes ANSI/VT500 escape sequences (CSI, OSC
+# with BEL, ESC backslash, or 8-bit U+009C ST, DCS, SOS/PM/APC, two-byte
+# escapes, and their 8-bit C1 forms), dropping an unterminated sequence at
+# end of input, in the same pass. replacement is the closed policy for a
+# scrubbed run: " " (the default) writes one space, "" deletes it; any other
+# string is ValueError. No edge strip: a scrubbed run at either end becomes
+# an edge space for the caller to strip.
+# tors.strip_controls(s, **options) is s exactly when s is surrogate-free and
+# survives every requested policy unchanged. A lone surrogate is neutralized
+# to U+FFFD at the argument boundary: mode="nonprintable" collapses it with
+# the surrounding non-printable run, mode="c0" keeps the replacement (not a
+# C0 control).
 #
 # GIL note: detached_transform_surrogate_safe's shape, the same as
 # normalize.
@@ -140,6 +147,8 @@ def strip_controls(
     text: str,
     *,
     mode: Literal["c0", "nonprintable"] = "c0",
+    strip_ansi: bool = False,
+    replacement: Literal[" ", ""] = " ",
 ) -> str: ...
 
 # The three `scrub_pii` rule presets, in their published order: the

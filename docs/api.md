@@ -182,18 +182,21 @@ def strip_controls(
     text: str,
     *,
     mode: Literal["c0", "nonprintable"] = "c0",
+    strip_ansi: bool = False,
+    replacement: Literal[" ", ""] = " ",
 ) -> str: ...
 ```
 
-Replace every maximal run of scrubbed characters with a single ASCII space,
-one GIL-released native pass. Two modes, each a pinned contract:
+Replace every maximal run of scrubbed characters with a single ASCII space
+(or delete it), one GIL-released native pass. Two modes, each a pinned
+contract:
 
 - `c0` (the default) — C0 controls (`U+0000`–`U+001F`, tabs and newlines
-  included) and DEL (`U+007F`), byte-identical to
-  `re.compile(r"[\x00-\x1f\x7f]+").sub(" ", text)`. The
-  scrub model-authored display text needs before it is stored or served (a
-  chatty or injected model cannot plant terminal control sequences in a row
-  the UI renders).
+  included) and DEL (`U+007F`), byte-identical with the default replacement
+  to `re.compile(r"[\x00-\x1f\x7f]+").sub(" ", text)`. The shape
+  model-authored display text needs before it is stored or served (a chatty
+  or injected model cannot plant terminal control sequences in a row the UI
+  renders).
 
 - `nonprintable` — every maximal run of non-printable scalars, collapsed to
   one space: C0, DEL, C1 (`U+0080`–`U+009F`), line/paragraph separators
@@ -215,8 +218,24 @@ on multi-line prose you want to keep line-shaped. No edge strip either: a
 scrubbed run at either end becomes an edge space for the caller to
 `.strip()`.
 
-`tors.strip_controls(s, mode=m) is s` exactly when `s` is surrogate-free and
-holds no scrubbed character under `m`.
+`strip_ansi=True` removes ANSI/VT500 escape sequences in the same pass: CSI
+(including private and multi-parameter forms), OSC terminated by BEL, `ESC \`
+or the 8-bit `U+009C` ST, DCS, SOS/PM/APC, two-byte escapes, and their 8-bit
+C1 equivalents. An unterminated sequence at end of input is dropped. A
+scrubbed run interrupted by a removed sequence stays one run, so
+`strip_controls("\x00\x1b[31m\x00", strip_ansi=True) == " "`. Non-ASCII text
+is classified one scalar at a time, so a UTF-8 continuation byte that happens
+to equal `0x9C` never terminates a sequence: `"Ü"` stays text.
+
+`replacement` is the closed policy for a scrubbed run: `" "` (the default)
+writes one space and `""` deletes the run entirely. Any other string raises
+`ValueError` naming the accepted pair, so a caller cannot amplify output by
+substituting a longer marker for every control character. `strip_ansi` and
+`replacement` are independent: the default pair reproduces the original
+`strip_controls(text)` result byte for byte.
+
+`tors.strip_controls(s, **options) is s` exactly when `s` is surrogate-free
+and survives every requested policy unchanged.
 
 A lone surrogate is neutralized to `U+FFFD` at the argument boundary:
 `nonprintable` collapses it with the surrounding non-printable run
@@ -229,6 +248,10 @@ tors.strip_controls("score: 4\x00\x01great\x7f")
 # "score: 4 great "
 tors.strip_controls("score\u200b: 4\u00a0great", mode="nonprintable")
 # "score : 4 great"
+tors.strip_controls("render\x1b[31mred\x1b[0m text", strip_ansi=True)
+# "renderred text"
+tors.strip_controls("line one\x00\x00line two", replacement="")
+# "line oneline two"
 ```
 
 **Async**: `await tors.aio.strip_controls(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
