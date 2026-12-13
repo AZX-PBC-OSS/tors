@@ -233,34 +233,73 @@ test("scrubLogText takes exactly the named rules", () => {
 });
 
 test("the log preset constants select what the module selects", () => {
-  const sample = [
-    `password=hunter2 ${AWS_KEY}`,
-    "Cookie: sid=abc; theme=dark",
-    "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-    "-----BEGIN RSA PRIVATE KEY-----",
-    "https://user:pw@example.com/callback?token=abc",
-  ].join("\n");
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHc0FK";
+  // One synthesized sample per log rule name, with `pem_key_truncated` last
+  // because an unterminated PEM block consumes through EOF.
+  const samplesByRule = [
+    ["uri_userinfo", "postgres://user:hunter2@db.internal/app", "postgres://user:***@db.internal/app"],
+    ["pg_detail_lines", "error\nDETAIL:  Key (email)=(a@b) already exists.", "error\n"],
+    ["auth_headers", "Authorization: Bearer secret123", "Authorization: Bearer ***"],
+    ["cookie_headers", "Cookie: sid=abc; theme=dark", "Cookie: ***"],
+    ["oauth_tokens", '{"access_token": "tok123"}', '{"access_token": "***"}'],
+    ["jwt_tokens", jwt, "***"],
+    [
+      "presigned_url_sigs",
+      "https://s3.example/obj?X-Amz-Signature=deadbeef",
+      "https://s3.example/obj?X-Amz-Signature=***",
+    ],
+    [
+      "uri_query_creds",
+      "https://example.com/cb?password=hunter2",
+      "https://example.com/cb?password=***",
+    ],
+    [
+      "uri_query_creds_extended",
+      "https://example.com/cb?api_key=sekret123",
+      "https://example.com/cb?api_key=***",
+    ],
+    ["libpq_conninfo_creds", "host=db password=hunter2", "host=db password=***"],
+    ["secret_tokens", AWS_KEY, "***"],
+    ["uri_userinfo_full", "https://token@example.com/api", "https://***@example.com/api"],
+    ["bare_bearer", "Bearer status-secret", "Bearer ***"],
+    ["uri_query_creds_bare", "key=sekret123", "key=***"],
+    ["auth_headers_extended", "Authorization: abcdefghijklmnop1234", "Authorization: ***"],
+    [
+      "uri_userinfo_passwordless",
+      "postgres://worker@db.internal:5432/prod",
+      "postgres://***@db.internal:5432/prod",
+    ],
+    ["pem_key_truncated", "-----BEGIN RSA PRIVATE KEY-----\nMII", "***"],
+  ];
 
-  assert.equal(scrubLogText(sample, LOG_RULES_DEFAULT), scrubLogText(sample));
-  assert.equal(scrubLogText(sample, LOG_RULES_ALL), scrubLogText(sample, "all"));
-  assert.notEqual(scrubLogText(sample, LOG_RULES_ALL), scrubLogText(sample, LOG_RULES_DEFAULT));
-  assert.doesNotMatch(scrubLogText(sample, LOG_RULES_DEFAULT), /sid=abc/);
-  assert.doesNotMatch(scrubLogText(sample, LOG_RULES_DEFAULT), /wJalrXUtnFEMI/);
-  // The opt-in lanes are selected by `all` and by the constant, never by default:
-  // an unterminated PEM header, a passwordless authority, and a token-shaped
-  // bare bearer credential the conservative `auth_headers` guard spares.
-  for (const text of [
-    "-----BEGIN RSA PRIVATE KEY-----\nMII",
-    "https://token@host",
-    "Bearer status-secret",
-    "key=x",
-    "Authorization: abcdefghijklmnop1234",
-    "postgres://worker@db.internal:5432/prod",
-  ]) {
-    assert.equal(scrubLogText(text, LOG_RULES_DEFAULT), text);
-    assert.equal(scrubLogText(text, LOG_RULES_ALL), scrubLogText(text, "all"));
-    assert.notEqual(scrubLogText(text, LOG_RULES_ALL), text);
+  // Every rule in LOG_RULES_ALL has a behavioral case, and every case belongs
+  // to LOG_RULES_ALL (catching any drift in the published constant or union).
+  const ruleNames = samplesByRule.map(([rule]) => rule);
+  assert.deepEqual(new Set(ruleNames), new Set(LOG_RULES_ALL));
+  assert.deepEqual(ruleNames.toSorted(), [...LOG_RULES_ALL].toSorted());
+
+  const defaultRules = new Set(LOG_RULES_DEFAULT);
+  for (const [rule, sample, expected] of samplesByRule) {
+    assert.notEqual(expected, sample, `${rule} sample must exercise redaction`);
+    assert.equal(scrubLogText(sample, [rule]), expected, `${rule} must fire on its sample`);
+    assert.equal(scrubLogText(sample, LOG_RULES_DEFAULT), scrubLogText(sample), `${rule} default`);
+    assert.equal(scrubLogText(sample, LOG_RULES_ALL), scrubLogText(sample, "all"), `${rule} all`);
+    if (defaultRules.has(rule)) {
+      assert.notEqual(scrubLogText(sample, LOG_RULES_DEFAULT), sample, `${rule} is default`);
+    } else {
+      assert.equal(scrubLogText(sample, LOG_RULES_DEFAULT), sample, `${rule} is opt-in`);
+      assert.notEqual(scrubLogText(sample, LOG_RULES_ALL), sample, `${rule} fires under all`);
+    }
   }
+
+  const allSamples = samplesByRule.map(([, sample]) => sample).join("\n");
+  assert.equal(scrubLogText(allSamples, LOG_RULES_DEFAULT), scrubLogText(allSamples));
+  assert.equal(scrubLogText(allSamples, LOG_RULES_ALL), scrubLogText(allSamples, "all"));
+  assert.notEqual(
+    scrubLogText(allSamples, LOG_RULES_ALL),
+    scrubLogText(allSamples, LOG_RULES_DEFAULT),
+  );
+  assert.doesNotMatch(scrubLogText(allSamples, LOG_RULES_DEFAULT), /sid=abc/);
 });
 
 test("the all preset composes the opt-in lanes with the default chain", () => {

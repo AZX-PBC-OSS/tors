@@ -104,13 +104,17 @@ What this gate pins, oracle-derived literal by literal:
 - secret_tokens / pem_key_truncated: the high-precision secret grammars
   (``SECRET_RULES_DEFAULT``, no bare 40-hex git SHAs) plus the opt-in
   truncated-PEM lane, spliced to ``***`` in ONE unified scan.
-- canonical order: the rules apply the userinfo pass (in its widest mode
-  when ``uri_userinfo_full`` is selected) -> pg_detail_lines ->
-  auth_headers (combined with the opt-in ``bare_bearer`` scan by overlap
-  union when both are selected) -> cookie_headers -> oauth_tokens ->
+- canonical order: the rules apply the userinfo pass (widest mode when
+  ``uri_userinfo_full`` is selected, or fused ``uri_userinfo`` +
+  ``uri_userinfo_passwordless`` when both are selected) -> pg_detail_lines ->
+  the auth pass (``auth_headers``, ``bare_bearer``, and
+  ``auth_headers_extended`` scanned independently and combined by widest-span
+  overlap union) -> cookie_headers -> oauth_tokens ->
   jwt_tokens -> presigned_url_sigs -> the
-  conninfo pass -> the unified secret pass, each rule a whole pass before
-  the next; the order is a
+  conninfo pass (one pass under ``uri_query_creds``,
+  ``uri_query_creds_extended``, ``uri_query_creds_bare``, and
+  ``libpq_conninfo_creds``) -> the unified secret pass, each rule a whole pass
+  before the next; the order is a
   contract (``uri_userinfo`` runs before ``pg_detail_lines`` with a
   fail-closed escaped-DETAIL boundary so neither a password nor a DETAIL
   payload leaks), duplicates dedupe, caller order is irrelevant.
@@ -1437,7 +1441,8 @@ class TestBareBearer:
         # Adding `auth_headers` alongside `bare_bearer` (or moving to
         # `LOG_RULES_ALL`) must never weaken coverage: doubled-scheme headers
         # mask both the header value and the following bare-Bearer credential,
-        # and shared matches keep `auth_headers`' wider span.
+        # and overlapping matches keep the widest selected span across the
+        # active auth lanes.
         assert scrub_log_text(text, AUTH) == auth_only, text
         assert reference_scrub_log_text(text, AUTH) == auth_only, text
         assert scrub_log_text(text, BARE_BEARER) == bearer_only, text
@@ -1695,6 +1700,20 @@ class TestAuthHeadersExtended:
                 "curl -H 'Authorization: Bearer abcdef'",
                 "curl -H 'Authorization: Bearer ***'",
             ),
+            (
+                r'{"msg": "curl -H \"Authorization: Bearer abcdef\" '
+                r'https://api.example.com/v1", "status": 401}',
+                r'{"msg": "curl -H \"Authorization: Bearer ***\" '
+                r'https://api.example.com/v1", "status": 401}',
+            ),
+            (
+                r'{"msg": "curl -H \'Authorization: Bearer abcdef\' https://api.example.com/v1"}',
+                r'{"msg": "curl -H \'Authorization: Bearer ***\' https://api.example.com/v1"}',
+            ),
+            (
+                r'\\"Authorization: Bearer abcdef" trailing',
+                r'\\"Authorization: Bearer ***" trailing',
+            ),
             ("Authorization=Bearer abcdef", "Authorization=Bearer ***"),
         ],
     )
@@ -1703,6 +1722,21 @@ class TestAuthHeadersExtended:
     ) -> None:
         assert scrub_log_text(text, AUTH_EXTENDED) == expected
         assert reference_scrub_log_text(text, AUTH_EXTENDED) == expected
+
+    def test_escaped_wrapper_quote_preserves_trailing_record_across_presets(
+        self,
+    ) -> None:
+        text = (
+            r'{"msg": "curl -H \"Authorization: Bearer abcdef\" '
+            r'https://api.example.com/v1", "status": 401}'
+        )
+        expected = (
+            r'{"msg": "curl -H \"Authorization: Bearer ***\" '
+            r'https://api.example.com/v1", "status": 401}'
+        )
+        assert scrub_log_text(text) == expected
+        assert scrub_log_text(text, LOG_RULES_ALL) == expected
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
 
     @pytest.mark.parametrize(
         "token",
@@ -1767,7 +1801,9 @@ class TestAuthHeadersExtended:
     )
     def test_every_closed_table_scheme_masks(self, scheme: str) -> None:
         text = f"Authorization: {scheme} credential123"
-        assert scrub_log_text(text, AUTH_EXTENDED) == f"Authorization: {scheme} ***"
+        expected = f"Authorization: {scheme} ***"
+        assert scrub_log_text(text, AUTH_EXTENDED) == expected
+        assert reference_scrub_log_text(text, AUTH_EXTENDED) == expected
 
     @pytest.mark.parametrize(
         ("text", "expected"),
@@ -1817,6 +1853,7 @@ class TestAuthHeadersExtended:
         text = r'Authorization: Digest username=\"Mufasa\", realm=\"x\"'
 
         assert scrub_log_text(text, AUTH_EXTENDED) == "Authorization: Digest ***"
+        assert reference_scrub_log_text(text, AUTH_EXTENDED) == "Authorization: Digest ***"
 
     @pytest.mark.parametrize(
         "text",
@@ -1824,6 +1861,7 @@ class TestAuthHeadersExtended:
             # Prose and 2-word PascalCase enum names are spared.
             "Authorization: unable to authenticate",
             '"Authorization": "abcdefghijklmnop1234 status=200"',
+            r'body="{\"Authorization\": \"tok1234567890123 "',
             "Authorization: abcdefghijklmnop1234:suffix",
             "Authorization: a12345678901234",
             "Authorization: 1234567890123456",
@@ -2405,6 +2443,7 @@ class TestPresignedUrlSigs:
         # `s` to `re` under IGNORECASE) ends the run rather than extending it.
         text = "Signature=abc\u017f"
         assert scrub_log_text(text, PRESIGNED) == "Signature=***\u017f"
+        assert reference_scrub_log_text(text, PRESIGNED) == "Signature=***\u017f"
 
     def test_a_suffix_name_is_not_an_anchor_target(self) -> None:
         for text in ["?signaturex=abc", "?xsig=abc"]:
@@ -2966,6 +3005,31 @@ class TestConninfoPassEdgeCases:
         ):
             text = f"?{name}=v"
             assert scrub_log_text(text, ["uri_query_creds_extended"]) is text, name
+
+    @pytest.mark.parametrize(
+        ("text", "rules"),
+        [
+            ("?pa\u017fsword=secret", ["uri_query_creds"]),
+            ("?pa\u017fsword=secret", ["uri_query_creds_extended"]),
+            ("?pa\u017fsword=secret", ["uri_query_creds_bare"]),
+            ("pa\u017fsword=secret", ["libpq_conninfo_creds"]),
+            ("pa\u017fsword=secret", ["uri_query_creds_bare"]),
+            ("?ap\u0131_key=secret", ["uri_query_creds_extended"]),
+            ("?ap\u0130_key=secret", ["uri_query_creds_extended"]),
+            ("?ap\u0131_key=secret", ["uri_query_creds_bare"]),
+            ("\u212aey=secret", ["uri_query_creds_bare"]),
+            ("?pa\u017fsword=secret", list(LOG_RULES_ALL)),
+            ("pa\u017fsword=secret", list(LOG_RULES_ALL)),
+            ("?ap\u0131_key=secret", list(LOG_RULES_ALL)),
+        ],
+    )
+    def test_unicode_case_folds_do_not_match_conninfo_names(
+        self, text: str, rules: list[str]
+    ) -> None:
+        # Credential parameter names use ASCII-only case folding in both the
+        # live scanner (`eq_ignore_ascii_case`) and the oracle (`(?a:...)`).
+        assert scrub_log_text(text, rules) is text
+        assert reference_scrub_log_text(text, rules) == text
 
     def test_fragment_hash_rides_inside_the_value_span(self) -> None:
         # The unquoted value runs to whitespace/`&` — a `#` is VALUE

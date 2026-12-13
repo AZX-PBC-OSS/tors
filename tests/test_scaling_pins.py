@@ -457,6 +457,42 @@ class TestScrubLogTextExtendedRulesScaling:
             label="the rejected-header-prefix pin",
         )
 
+    @pytest.mark.timing
+    def test_a_rejected_escaped_frame_candidate_stays_linear(self) -> None:
+        """Repeated rejected escaped-frame candidates on one physical line must
+        cost only their own bytes, never a suffix walk to line end. The opaque
+        branch checks the right frame boundary in O(1) instead of scanning the
+        remaining record on every candidate, so 4x input grows linearly (~4x)
+        instead of quadratically (~16x). Measured with thread CPU
+        (`min_thread_cpu_ms`) through `first_clean_ratio` so ambient host load
+        neither flakes a linear run nor excuses a quadratic regression."""
+        unit = 'body="{\\"Authorization\\": \\"tok1234567890123 '
+        small_text = unit * 4_000
+        large_text = unit * 16_000
+
+        for rules, label in (
+            (["auth_headers_extended"], "the rejected escaped-frame lane pin"),
+            ("all", "the rejected escaped-frame all-preset pin"),
+        ):
+            def measure(selected: str | list[str] = rules) -> tuple[float, float]:
+                return (
+                    min_thread_cpu_ms(tors.scrub_log_text, small_text, selected),
+                    min_thread_cpu_ms(tors.scrub_log_text, large_text, selected),
+                )
+
+            def check(cpus: tuple[float, float]) -> None:
+                _assert_linear_per_doubling(
+                    cpus[0], cpus[1], 4, LINEAR_GATE_PER_DOUBLING
+                )
+
+            first_clean_ratio(
+                measure,
+                check,
+                samples=3,
+                label=label,
+                unit="ms CPU",
+            )
+
 
 # --- repair_json: deep + wide schemas ----------------------------------------------
 

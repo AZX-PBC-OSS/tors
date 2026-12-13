@@ -399,10 +399,10 @@ def scrub_secrets_report(
 # Proxy-Authorization under the closed 18-scheme table and the structural
 # RFC 9110 #auth-param / opaque-token value grammar, all four value
 # frames): every selected grammar scans the
-# input and the union of their value spans is spliced, keeping
-# `auth_headers`' wider span on shared matches while ensuring a framed header
-# value never hides a following bare-Bearer credential (without touching
-# log:auth_headers' pinned standalone contract). The opt-in
+# input and the union of their value spans is spliced, keeping the widest
+# selected span across the active lanes on overlapping matches while ensuring
+# a framed header value never hides a following bare-Bearer credential
+# (without touching log:auth_headers' pinned standalone contract). The opt-in
 # uri_query_creds_bare rule widens the same conninfo pass's query anchor to
 # byte 0, so an index-0 key=/token=/auth=/pw=/secret= masks too. "all" and
 # LOG_RULES_ALL add the six opt-in lanes: pem_key_truncated,

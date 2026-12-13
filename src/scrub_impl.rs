@@ -2114,7 +2114,7 @@ fn auth_frame_quote(frame: AuthValueFrame) -> Option<u8> {
 fn auth_frame_closer_len(frame: AuthValueFrame) -> usize {
     match frame {
         AuthValueFrame::EscapedQuoted(_) => 2,
-        _ => 1,
+        AuthValueFrame::Quoted(_) | AuthValueFrame::WrapperQuoted(_) | AuthValueFrame::Bare => 1,
     }
 }
 
@@ -2183,6 +2183,24 @@ fn auth_quote_closer(text: &str, start: usize, frame: AuthValueFrame) -> (usize,
 /// rejected candidate costs its own bytes rather than a scan of the line.
 fn auth_quoted_value_end(text: &str, start: usize, frame: AuthValueFrame) -> usize {
     auth_quote_closer(text, start, frame).0
+}
+
+/// Whether a quoted value frame closes immediately at `pos`: at EOF, a real
+/// newline, a plain quote for `Quoted`/`WrapperQuoted`, or a single-backslash
+/// escaped quote for `EscapedQuoted`. Used by the opaque branch to check in
+/// O(1) that its token fills the entire frame without scanning ahead on
+/// rejected candidates.
+fn auth_frame_closes_at(bytes: &[u8], pos: usize, frame: AuthValueFrame) -> bool {
+    if pos >= bytes.len() || matches!(bytes[pos], b'\r' | b'\n') {
+        return true;
+    }
+    match frame {
+        AuthValueFrame::Quoted(quote) | AuthValueFrame::WrapperQuoted(quote) => bytes[pos] == quote,
+        AuthValueFrame::EscapedQuoted(quote) => {
+            bytes[pos] == b'\\' && bytes.get(pos + 1) == Some(&quote)
+        }
+        AuthValueFrame::Bare => false,
+    }
 }
 
 /// The single-token value class: everything except Python whitespace, the
@@ -2376,11 +2394,11 @@ fn auth_extended_value(
         .find_map(|scheme| starts_with_ascii_ci(text, value_start, scheme))
         && matches!(bytes.get(scheme_end), Some(b' ' | b'\t'))
     {
-        return known_scheme_credential(text, value_start, scheme_end, frame);
+        return known_scheme_credential(text, scheme_end, frame);
     }
-    // The opaque branch judges the token run and its credential tells before
-    // it looks at the frame end, so a rejected prefix costs its own bytes and
-    // never a rescan of the rest of the line.
+    // The opaque branch judges the token run and its credential tells, then
+    // checks the right frame boundary in O(1), so a rejected candidate costs
+    // only its own bytes and never scans the rest of the line.
     let token = opaque_auth_token(bytes, value_start)?;
     let end = token.1;
     let whole_value = match frame {
@@ -2388,7 +2406,11 @@ fn auth_extended_value(
             .chars()
             .next()
             .is_none_or(|c| !is_auth_ext_token_byte(c)),
-        _ => skip_hspace(bytes, end) >= auth_quoted_value_end(text, value_start, frame),
+        AuthValueFrame::Quoted(_)
+        | AuthValueFrame::EscapedQuoted(_)
+        | AuthValueFrame::WrapperQuoted(_) => {
+            auth_frame_closes_at(bytes, skip_hspace(bytes, end), frame)
+        }
     };
     if !whole_value {
         return None;
@@ -2403,7 +2425,6 @@ fn auth_extended_value(
 /// a rejected candidate costs O(1) here rather than a scan of the line.
 fn known_scheme_credential(
     text: &str,
-    value_start: usize,
     scheme_end: usize,
     frame: AuthValueFrame,
 ) -> Option<(usize, usize)> {
@@ -2431,8 +2452,10 @@ fn known_scheme_credential(
                 value_end(text, start, is_auth_ext_token_byte)?.1
             }
         }
-        _ => {
-            let frame_end = auth_quoted_value_end(text, value_start, frame);
+        AuthValueFrame::Quoted(_)
+        | AuthValueFrame::EscapedQuoted(_)
+        | AuthValueFrame::WrapperQuoted(_) => {
+            let frame_end = auth_quoted_value_end(text, start, frame);
             if start >= frame_end {
                 return None;
             }
@@ -2472,8 +2495,9 @@ fn opaque_auth_token(bytes: &[u8], value_start: usize) -> Option<(usize, usize)>
 /// Mask `Authorization` and `Proxy-Authorization` credentials under the closed
 /// 18-scheme table and the structural value grammar (see
 /// [`auth_extended_value`]). Strictly linear: the scan walks the `:` and `=`
-/// delimiters once with a monotonic cursor, a rejected candidate costs one
-/// bounded name match, and an accepted span resumes the scan past its value.
+/// delimiters once with a monotonic cursor, rejected candidates check their
+/// boundaries in O(1) past the local token run without scanning to end of line,
+/// and accepted spans advance `cursor` past the consumed value.
 fn mask_auth_headers_extended_edits(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut edits: Vec<(usize, usize)> = Vec::new();
@@ -2499,11 +2523,13 @@ fn mask_auth_headers_extended_edits(text: &str) -> Vec<(usize, usize)> {
             }
             None => {
                 let frame = if !key_had_closing_quote
-                    && name_start >= 1
-                    && matches!(bytes[name_start - 1], b'"' | b'\'')
-                    && (name_start == 1 || !is_ascii_word_byte(bytes[name_start - 2]))
+                    && let Some((quote_frame, len)) = quote_frame_before(bytes, name_start, 0)
+                    && (name_start == len || !is_ascii_word_byte(bytes[name_start - len - 1]))
                 {
-                    AuthValueFrame::WrapperQuoted(bytes[name_start - 1])
+                    match quote_frame {
+                        QuoteFrame::Plain(quote) => AuthValueFrame::WrapperQuoted(quote),
+                        QuoteFrame::Escaped(quote) => AuthValueFrame::EscapedQuoted(quote),
+                    }
                 } else {
                     AuthValueFrame::Bare
                 };
@@ -2531,6 +2557,9 @@ fn merge_overlapping_spans(lists: &[&[(usize, usize)]]) -> Vec<(usize, usize)> {
         );
     }
     let total: usize = lists.iter().map(|list| list.len()).sum();
+    if total == 0 {
+        return Vec::new();
+    }
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(total);
     let mut cursors = vec![0usize; lists.len()];
     loop {
@@ -2557,11 +2586,13 @@ fn merge_overlapping_spans(lists: &[&[(usize, usize)]]) -> Vec<(usize, usize)> {
 
 /// The combined auth-header slot: every selected grammar of the family scans
 /// the input independently and the union of their value spans is spliced once.
-/// `auth_headers` keeps its wider span on shared matches, a framed header value
-/// never hides a following bare-Bearer credential, and the extended grammar's
-/// header/scheme set joins both. At most three span lists exist, and a
-/// no-fire pass allocates nothing: each scanner reports an empty `Vec` without
-/// a heap allocation, and only two or more selected lanes need the union.
+/// On overlapping matches the union keeps the widest selected span across the
+/// active lanes (for example, `auth_headers` over `bare_bearer`, or
+/// `auth_headers_extended` over `auth_headers` on a quoted header value), and
+/// a framed header value never hides a following bare-Bearer credential. At
+/// most three span lists exist, and a no-fire pass allocates nothing: each
+/// scanner reports an empty `Vec` without a heap allocation, and an empty
+/// merge returns immediately without allocating.
 fn mask_auth_lanes(
     text: &str,
     auth_headers: bool,
@@ -3086,11 +3117,10 @@ fn mask_presigned_url_sigs(text: &str) -> Cow<'_, str> {
 /// the 5th, `password` vs `passwd` at the 6th), so at most one name can
 /// match at any one position and the order among equals is free.
 ///
-/// The one accepted case-folding seam: CPython `re.IGNORECASE` also folds
-/// exotic Unicode variants of ASCII letters (`ſ` U+017F → `s`,
-/// `K` U+212A → `k`); the scanner folds ASCII only (`eq_ignore_ascii_case`)
-/// — the same accepted-seam class as `WORD_DEMOTE_RANGES`, policed by the
-/// hypothesis lanes.
+/// Case folding is ASCII-only (`eq_ignore_ascii_case`), matching the
+/// reference oracle's `(?a:...)`-scoped name alternations: Unicode case
+/// folds such as `ſ` (U+017F), `İ` (U+0130), `ı` (U+0131), and `K`
+/// (U+212A) do not match credential parameter names.
 const PARAM_NAMES: [&str; 6] = [
     "aws_secret_access_key",
     "sslpassword",
@@ -6392,6 +6422,21 @@ mod tests {
                 "curl -H 'Authorization: Bearer abcdef'",
                 "curl -H 'Authorization: Bearer ***'",
             ),
+            // Escaped wrapper quotes classify as `EscapedQuoted` (preserving
+            // trailing record content), while even backslash runs stay plain
+            // `WrapperQuoted`.
+            (
+                r#"{"msg": "curl -H \"Authorization: Bearer abcdef\" https://api.example.com/v1", "status": 401}"#,
+                r#"{"msg": "curl -H \"Authorization: Bearer ***\" https://api.example.com/v1", "status": 401}"#,
+            ),
+            (
+                r#"{"msg": "curl -H \'Authorization: Bearer abcdef\' https://api.example.com/v1"}"#,
+                r#"{"msg": "curl -H \'Authorization: Bearer ***\' https://api.example.com/v1"}"#,
+            ),
+            (
+                r#"\\"Authorization: Bearer abcdef" trailing"#,
+                r#"\\"Authorization: Bearer ***" trailing"#,
+            ),
             // The one-round fixed point: an already-masked value is left alone.
             ("Authorization: Bearer ***", "Authorization: Bearer ***"),
         ] {
@@ -6402,7 +6447,8 @@ mod tests {
             );
         }
         // Spared: prose, 2-word PascalCase enums, a hyphen-prefixed header
-        // name, and a challenge header whose parameters are not a credential.
+        // name, a challenge header whose parameters are not a credential, and
+        // a rejected opaque token in a malformed escaped frame.
         for text in [
             "Authorization: unable to authenticate",
             "Authorization: InvalidSignature",
@@ -6410,6 +6456,7 @@ mod tests {
             "X-Authorization: Bearer abcdef123456",
             "WWW-Authenticate: Bearer realm=\"admin\"",
             "Authorization: Bearer",
+            r#"body="{\"Authorization\": \"tok1234567890123 ""#,
         ] {
             assert_eq!(
                 scrub(text, RuleSet::AUTH_HEADERS_EXTENDED),

@@ -943,10 +943,12 @@ _CRED_PARAM_NAMES_EXTENDED = (
 #: The conninfo credential pass, the live chain's single combined regex:
 #: the value is either a libpq single-quoted string (spaces allowed,
 #: ``\'``/``\\`` escapes honored) or an unquoted token to whitespace/``&``
-#: (deliberately NOT stopping at ``@`` — a password may legally contain an
-#: unencoded ``@``), names are IGNORECASE.
+#: (deliberately NOT stopping at ``@``; a password may legally contain an
+#: unencoded ``@``), and names are ASCII case-insensitive (``(?a:...)`` keeps
+#: CPython from Unicode-folding ``ſ``/``İ``/``ı``/``K`` into ASCII letters
+#: while keeping ``\s`` Unicode-aware in the value class).
 _URI_PARAM_CRED_RE = re.compile(
-    r"((?:[?&]|(?a:(?<![A-Za-z0-9_])))(?:"
+    r"((?:[?&]|(?a:(?<![A-Za-z0-9_])))(?a:"
     + "|".join(_CRED_PARAM_NAMES)
     + r")"
     + _CRED_EQ
@@ -966,11 +968,11 @@ _URI_PARAM_CRED_RE = re.compile(
 #: chain's semantics, and a split pass's ``***`` splice must not become a
 #: new anchor for the next.
 _URI_QUERY_ANCHOR_CRED_RE = re.compile(
-    r"([?&](?:" + "|".join(_CRED_PARAM_NAMES) + r")" + _CRED_EQ + r")(" + _CRED_VALUE + r")",
+    r"([?&](?a:" + "|".join(_CRED_PARAM_NAMES) + r")" + _CRED_EQ + r")(" + _CRED_VALUE + r")",
     re.IGNORECASE,
 )
 _LIBPQ_KEYWORD_ANCHOR_CRED_RE = re.compile(
-    r"((?a:(?<![A-Za-z0-9_]))(?:"
+    r"((?a:(?<![A-Za-z0-9_]))(?a:"
     + "|".join(_CRED_PARAM_NAMES)
     + r")"
     + _CRED_EQ
@@ -983,7 +985,7 @@ _LIBPQ_KEYWORD_ANCHOR_CRED_RE = re.compile(
 #: The extended rule's own anchor split: the SAME ``[?&]`` URI-query
 #: anchor over the extended key set (the shared six included).
 _URI_QUERY_ANCHOR_CRED_EXTENDED_RE = re.compile(
-    r"([?&](?:"
+    r"([?&](?a:"
     + "|".join(_CRED_PARAM_NAMES_EXTENDED)
     + r")"
     + _CRED_EQ
@@ -999,8 +1001,8 @@ _URI_QUERY_ANCHOR_CRED_EXTENDED_RE = re.compile(
 #: query anchor matches the WIDEST selected key set (extended ⊇ shared),
 #: the lookbehind always the shared six.
 _URI_QUERY_AND_LIBPQ_CRED_EXTENDED_RE = re.compile(
-    r"((?:[?&](?:" + "|".join(_CRED_PARAM_NAMES_EXTENDED) + r")"
-    r"|(?a:(?<![A-Za-z0-9_]))(?:" + "|".join(_CRED_PARAM_NAMES) + r"))"
+    r"((?:[?&](?a:" + "|".join(_CRED_PARAM_NAMES_EXTENDED) + r")"
+    r"|(?a:(?<![A-Za-z0-9_]))(?a:" + "|".join(_CRED_PARAM_NAMES) + r"))"
     + _CRED_EQ
     + r")("
     + _CRED_VALUE
@@ -1013,7 +1015,7 @@ _URI_QUERY_AND_LIBPQ_CRED_EXTENDED_RE = re.compile(
 #: ``re.MULTILINE`` anchors at string start only, which is exactly the
 #: scanner's ``start == 0`` condition (a line start is NOT an anchor).
 _URI_QUERY_ANCHOR_CRED_EXTENDED_BARE_RE = re.compile(
-    r"((?:^|[?&])(?:"
+    r"((?:^|[?&])(?a:"
     + "|".join(_CRED_PARAM_NAMES_EXTENDED)
     + r")"
     + _CRED_EQ
@@ -1027,10 +1029,10 @@ _URI_QUERY_ANCHOR_CRED_EXTENDED_BARE_RE = re.compile(
 #: anchor matches the extended set, the lookbehind the shared six, in ONE
 #: leftmost-first scan.
 _URI_BARE_AND_LIBPQ_CRED_EXTENDED_RE = re.compile(
-    r"((?:(?:^|[?&])(?:"
+    r"((?:(?:^|[?&])(?a:"
     + "|".join(_CRED_PARAM_NAMES_EXTENDED)
     + r")"
-    r"|(?a:(?<![A-Za-z0-9_]))(?:"
+    r"|(?a:(?<![A-Za-z0-9_]))(?a:"
     + "|".join(_CRED_PARAM_NAMES)
     + r")"
     + r")"
@@ -1719,6 +1721,21 @@ def _auth_value_frame_end(text: str, start: int, kind: str, quote: str) -> int:
     return _auth_quote_closer(text, start, kind, quote)[0]
 
 
+def _auth_frame_closes_at(text: str, pos: int, kind: str, quote: str) -> bool:
+    """Whether a quoted value frame closes immediately at `pos`: at EOF, a real
+    newline, a plain quote for `quoted`/`wrapper_quoted`, or a single-backslash
+    escaped quote for `escaped_quoted`. Used by the opaque branch to verify in
+    O(1) that its token fills the entire frame without scanning ahead on
+    rejected candidates."""
+    if pos >= len(text) or text[pos] in "\r\n":
+        return True
+    if kind in ("quoted", "wrapper_quoted"):
+        return text[pos] == quote
+    if kind == "escaped_quoted":
+        return text[pos] == "\\" and pos + 1 < len(text) and text[pos + 1] == quote
+    return False
+
+
 def _looks_like_auth_param(text: str, i: int) -> bool:
     """Whether the value starting at `i` opens a structural `#auth-param`
     (`token [ \\t]* = [ \\t]* ( token / quoted-string )`). The byte after the `=`
@@ -1867,7 +1884,7 @@ def _checked_auth_span(text: str, span: tuple[int, int]) -> tuple[int, int] | No
 
 
 def _known_scheme_credential(
-    text: str, value_start: int, scheme_end: int, frame: tuple[str, str]
+    text: str, scheme_end: int, frame: tuple[str, str]
 ) -> tuple[int, int] | None:
     """The known-scheme arm: the scheme is matched and followed by horizontal
     whitespace at `scheme_end`. A bare value is the comma-separated
@@ -1893,7 +1910,7 @@ def _known_scheme_credential(
             ):
                 end += 1
     else:
-        frame_end = _auth_value_frame_end(text, value_start, kind, quote)
+        frame_end = _auth_value_frame_end(text, start, kind, quote)
         if start >= frame_end:
             return None
         end = frame_end
@@ -1916,7 +1933,7 @@ def _auth_extended_value(
             and scheme_end < len(text)
             and text[scheme_end] in " \t"
         ):
-            return _known_scheme_credential(text, value_start, scheme_end, frame)
+            return _known_scheme_credential(text, scheme_end, frame)
     token = _opaque_auth_token(text, value_start)
     if token is None:
         return None
@@ -1925,7 +1942,7 @@ def _auth_extended_value(
     if kind == "bare":
         whole_value = end >= len(text) or text[end].isspace() or text[end] in _AUTH_EXT_TOKEN_STOPS
     else:
-        whole_value = after >= _auth_value_frame_end(text, value_start, kind, quote)
+        whole_value = _auth_frame_closes_at(text, after, kind, quote)
     if not whole_value:
         return None
     return _checked_auth_span(text, token)
@@ -1935,18 +1952,18 @@ def _auth_headers_extended_spans(text: str) -> list[tuple[int, int]]:
     """The `auth_headers_extended` pass's edits: `Authorization` and
     `Proxy-Authorization` credentials under the closed 18-scheme table and the
     structural RFC 9110 §11.4 value grammar. Delimiter-driven with a monotonic
-    cursor, mirroring the live scanner's `:`/`=` walk."""
+    cursor, mirroring the live scanner's `:`/`=` walk in linear time."""
     spans: list[tuple[int, int]] = []
     cursor = 0
-    search = 0
-    while True:
-        colon = text.find(":", search)
-        equals = text.find("=", search)
-        candidates = [i for i in (colon, equals) if i != -1]
-        if not candidates:
-            break
-        delimiter = min(candidates)
-        search = delimiter + 1
+    next_colon = text.find(":")
+    next_equals = text.find("=")
+    while next_colon != -1 or next_equals != -1:
+        if next_equals == -1 or (next_colon != -1 and next_colon < next_equals):
+            delimiter = next_colon
+            next_colon = text.find(":", delimiter + 1)
+        else:
+            delimiter = next_equals
+            next_equals = text.find("=", delimiter + 1)
         if delimiter < cursor:
             continue
         before = delimiter
@@ -1970,16 +1987,19 @@ def _auth_headers_extended_spans(text: str) -> list[tuple[int, int]]:
             (escaped, quote), length = value_frame_at
             frame = ("escaped_quoted" if escaped else "quoted", quote)
             value_start = after + length
-        elif (
-            not key_had_closing_quote
-            and name_start >= 1
-            and text[name_start - 1] in "\"'"
-            and (name_start == 1 or text[name_start - 2] not in _ASCII_WORD_CHARS)
-        ):
-            frame = ("wrapper_quoted", text[name_start - 1])
-            value_start = after
         else:
-            frame = ("bare", "")
+            wrapper_frame = (
+                None if key_had_closing_quote else _quote_frame_before(text, name_start, 0)
+            )
+            if wrapper_frame is not None:
+                (escaped, quote), length = wrapper_frame
+                open_start = name_start - length
+                if open_start == 0 or text[open_start - 1] not in _ASCII_WORD_CHARS:
+                    frame = ("escaped_quoted" if escaped else "wrapper_quoted", quote)
+                else:
+                    frame = ("bare", "")
+            else:
+                frame = ("bare", "")
             value_start = after
         span = _auth_extended_value(text, value_start, frame)
         if span is None:
@@ -2035,10 +2055,10 @@ def _auth_bearer_mask(
     auth_headers_extended: bool = False,
 ) -> str:
     """The combined auth-header pass: every selected grammar scans `text`
-    independently and the union of the value spans is spliced once, keeping
-    `auth_headers`' wider span on shared matches while ensuring a framed header
-    value never hides a following bare-Bearer credential or an extended-grammar
-    header."""
+    independently and the union of their value spans is spliced once, keeping
+    the widest selected span across the active lanes on overlapping matches
+    while ensuring a framed header value never hides a following bare-Bearer
+    credential or an extended-grammar header."""
     lists: list[list[tuple[int, int]]] = []
     if auth_headers:
         lists.append(_auth_bearer_spans(text, _auth_headers_value))

@@ -22,7 +22,7 @@ extension is pinned against them exactly (
     _URI_ESCAPED_DETAIL_RE = re.compile(r"(?:\\\\r)?\\\\n[ \\t|+]*DETAIL:")
     _CRED_VALUE = r"'(?:[^'\\\\]|\\\\.|'')*'|\\"(?:[^\\"\\\\]|\\\\.|\\"\\")*\\"|[^\\s&]+"
     _URI_PARAM_CRED_RE = re.compile(
-        r"((?:[?&]|(?a:(?<![A-Za-z0-9_])))(?:aws_secret_access_key|password|passphrase|passwd|pwd|sslpassword)"
+        r"((?:[?&]|(?a:(?<![A-Za-z0-9_])))(?a:aws_secret_access_key|password|passphrase|passwd|pwd|sslpassword)"
         r"[ \\t]*=[ \\t]*)(" + _CRED_VALUE + r")",
         re.IGNORECASE,
     )
@@ -68,18 +68,19 @@ a cross-rule interaction that arms a later round's anchor is part of the
 public contract, not something the caller reapplies. The chain order of one
 round is
 the canonical pass order ``tors.scrub_log_text`` applies regardless of the
-caller's rule order: the userinfo mask (password mode, or widest-mode-wins
-when ``uri_userinfo_full`` is selected; both carry the fail-closed
-escaped-DETAIL boundary), then DETAIL lines (real
+caller's rule order: the userinfo mask (password mode, fused password plus
+passwordless when ``uri_userinfo`` and ``uri_userinfo_passwordless`` are both
+selected, or widest-mode-wins when ``uri_userinfo_full`` is selected; all
+carry the fail-closed escaped-DETAIL boundary), then DETAIL lines (real
 newlines, ExceptionGroup gutters included) and DETAIL runs (repr-flattened
 ``\\n`` separators, fail-closed at end of line), then
-the protocol rules — ``auth_headers`` (header and scheme preserved, value
+the protocol rules: ``auth_headers`` (header and scheme preserved, value
 masked), ``cookie_headers`` (hand-rolled reference scanner in
 ``tests/reference.py::_cookie_headers_mask``, preserving header frames and
 enclosing single-line JSON/repr records while masking cookie values whole),
-``oauth_tokens``, ``jwt_tokens``, ``presigned_url_sigs`` — then
+``oauth_tokens``, ``jwt_tokens``, ``presigned_url_sigs``, then
 the credential-parameter mask (URI-query and libpq keyword anchors,
-IGNORECASE, ``[ \\t]*`` around the ``=``, single-quoted
+ASCII case-insensitive names, ``[ \\t]*`` around the ``=``, single-quoted
 (``\\'``/``''``) / double-quoted / unquoted values), each a whole pass over
 the current text. ``auth_headers`` runs BEFORE ``cookie_headers`` and
 ``jwt_tokens`` so ``Authorization: Bearer eyJ...`` keeps its frame and masks
@@ -88,22 +89,25 @@ standalone ``Bearer``/``Token``/``Basic`` masks only when the value clears 16
 UTF-8 bytes and carries an ASCII digit, the guard
 ``reference_scrub_log_text_once`` applies in ``_auth_headers_value`` (the same
 pairing discipline ``secret_tokens`` below carries). The opt-in
-``bare_bearer`` name combines with ``auth_headers`` in that same pass: each
-grammar scans the input independently (``bare_bearer`` matching a token-shaped
-``Bearer <token>`` run — RFC 6750 §2.1 ``b64token``, a clean right boundary
-excluding ``:``, the four assignment-anchor/quote-frame guards that keep a
-key or header frame intact, and the strong ``len >= 6`` or uppercase-``B``
-hyphenated ``len >= 8`` shape guard) and overlapping value spans are unioned
-before
-splicing, so ``auth_headers`` keeps its wider span on shared matches while a
-framed header value never hides a following bare-Bearer credential; the
-conninfo pass is ONE pass under THREE names
-(``uri_query_creds`` selects the ``[?&]`` anchor grammar over the six
-shared credential names, ``uri_query_creds_extended`` the SAME anchor over
-the extended ops-standard key set (``sig``, ``api_key``, ``sas_token``,
-...; the shared six included — the superset lane), ``libpq_conninfo_creds``
-the libpq keyword lookbehind over the shared six; any combination —
-``rules=None`` included — runs the combined pattern, never sequential
+``bare_bearer`` and ``auth_headers_extended`` lanes combine with
+``auth_headers`` in that same pass: each selected grammar scans the input
+independently (``bare_bearer`` matching a token-shaped ``Bearer <token>`` run:
+RFC 6750 §2.1 ``b64token``, a clean right boundary excluding ``:``, the four
+assignment-anchor/quote-frame guards that keep a key or header frame intact,
+and the strong ``len >= 6`` or uppercase-``B`` hyphenated ``len >= 8`` shape
+guard; ``auth_headers_extended`` matching ``Authorization`` and
+``Proxy-Authorization`` under the closed 18-scheme table and structural
+``#auth-param`` / opaque-token value grammar across all four frames) and
+overlapping value spans are unioned before splicing, keeping the widest
+selected span across the active lanes while ensuring a framed header value
+never hides a following bare-Bearer credential; the conninfo pass is ONE pass
+under FOUR names (``uri_query_creds`` selects the ``[?&]`` anchor grammar over
+the six shared credential names, ``uri_query_creds_extended`` the SAME anchor
+over the extended ops-standard key set (``sig``, ``api_key``, ``sas_token``,
+...; the shared six included, the superset lane), ``uri_query_creds_bare``
+widens that extended query anchor to byte 0, and ``libpq_conninfo_creds``
+selects the libpq keyword lookbehind over the shared six; any combination,
+``rules=None`` included, runs the combined pattern, never sequential
 substitutions). The last rule, ``secret_tokens``, is not one of the
 consumer's compiled regexes: it is the secret-token redaction grammars
 (``src/secret_impl.rs``'s cited vendor shapes — AWS access keys, Slack
@@ -198,7 +202,7 @@ QUOTED_PATTERNS: dict[str, str] = {
     "_URI_FULL_RE": r"\b[a-zA-Z][a-zA-Z0-9+.-]*://",
     "_URI_ESCAPED_DETAIL_RE": r"(?:\\r)?\\n[ \t|+]*DETAIL:",
     "_URI_PARAM_CRED_RE": (
-        r"((?:[?&]|(?a:(?<![A-Za-z0-9_])))(?:aws_secret_access_key|password|passphrase|passwd|pwd|sslpassword)"
+        r"((?:[?&]|(?a:(?<![A-Za-z0-9_])))(?a:aws_secret_access_key|password|passphrase|passwd|pwd|sslpassword)"
         + _QUOTED_CRED_EQ
         + r")("
         + _QUOTED_CRED_VALUE
@@ -927,6 +931,16 @@ _CORPUS: list[str] = [
     '\"Authorization\": \"Bearer abc\"',
     "'Authorization': 'Bearer abc'",
     '\\\"Authorization\\\": \\\"Bearer abc\\\"',
+    (
+        r'{"msg": "curl -H \"Authorization: Bearer abcdef\" '
+        r'https://api.example.com/v1", "status": 401}'
+    ),
+    r'{"msg": "curl -H \'Authorization: Bearer abcdef\' https://api.example.com/v1"}',
+    r'\\"Authorization: Bearer abcdef" trailing',
+    r'body="{\"Authorization\": \"tok1234567890123 ' * 4,
+    "?pa\u017fsword=secret",
+    "pa\u017fsword=secret",
+    "?ap\u0131_key=secret",
     "sent bearer abc123 ok",
     "Basic information follows",
     "Token revocation is next",
@@ -1529,7 +1543,7 @@ _CORPUS_CASES: list[str] = (
 #: pytest's collected-item count no longer proves that no case was dropped, so
 #: each loop asserts its executed total against the count this file had when
 #: every vector was its own item.
-_CORPUS_CASE_COUNT = 15_138
+_CORPUS_CASE_COUNT = 15_145
 _RULE_LANE_COUNT = 32  # 15,138 x 32 = 484,416 (lane, text) pairs
 _SWEEP_TEXT_COUNT = 67_200
 _QUOTE_SWEEP_TEXT_COUNT = 635
@@ -1755,12 +1769,22 @@ _AUTH_EXTENDED_PIECES = st.lists(
             '"',
             "'",
             '\\"',
+            "\\'",
+            '\\\\"',
             " ",
             "\t",
             "\n",
             "Bearer ",
             "Basic ",
+            "Concealed ",
             "Digest ",
+            "DPoP ",
+            "GNAP ",
+            "HOBA ",
+            "Negotiate ",
+            "OAuth ",
+            "PrivateToken ",
+            "SCRAM-SHA-1 ",
             "SCRAM-SHA-256 ",
             "AWS4-HMAC-SHA256 ",
             "vapid ",
