@@ -966,6 +966,98 @@ fn the_analyzed_layout_spine_keeps_the_plain_surfaces_refusals() {
     );
 }
 
+/// Every caller-budgeted sibling routes both owned and borrowed input through
+/// the same ceiling: geometry charges the total page count, while layout and
+/// analyzed layout charge the normalized selection.
+#[test]
+fn max_pages_siblings_cover_owned_and_borrowed_geometry_and_layout() {
+    fn assert_ceiling(err: DocumentError) {
+        assert!(matches!(err, DocumentError::Pages(_)), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "PDF extraction count 2 exceeds the max_pages ceiling of 1"
+        );
+    }
+
+    macro_rules! assert_geometry_budget {
+        ($entry:ident, $input:expr, $options:expr) => {{
+            let accepted = $entry(
+                $input,
+                Some("a.pdf"),
+                None,
+                Backend::Auto,
+                $options,
+                Some(2),
+            )
+            .unwrap();
+            assert_eq!(accepted.len(), 2);
+            assert_ceiling(
+                $entry(
+                    $input,
+                    Some("a.pdf"),
+                    None,
+                    Backend::Auto,
+                    $options,
+                    Some(1),
+                )
+                .unwrap_err(),
+            );
+        }};
+    }
+    macro_rules! assert_layout_budget {
+        ($entry:ident, $input:expr, $options:expr) => {{
+            let accepted = $entry(
+                $input,
+                Some("a.pdf"),
+                None,
+                Backend::Auto,
+                Some(vec![0, 0, 1]),
+                $options,
+                Some(2),
+            )
+            .unwrap();
+            assert_eq!(accepted.len(), 2);
+            assert_ceiling(
+                $entry(
+                    $input,
+                    Some("a.pdf"),
+                    None,
+                    Backend::Auto,
+                    Some(vec![0, 0, 1]),
+                    $options,
+                    Some(1),
+                )
+                .unwrap_err(),
+            );
+        }};
+    }
+
+    let bytes = two_page_pdf("alpha", "beta");
+    let options = ConvertOptions::default();
+    assert_geometry_budget!(page_geometry_with_max_pages, bytes.clone(), &options);
+    assert_geometry_budget!(
+        page_geometry_with_max_pages_cow,
+        Cow::Borrowed(&bytes),
+        &options
+    );
+    assert_layout_budget!(page_layout_with_max_pages, bytes.clone(), &options);
+    assert_layout_budget!(
+        page_layout_with_max_pages_cow,
+        Cow::Borrowed(&bytes),
+        &options
+    );
+    assert_layout_budget!(
+        page_layout_with_analysis_and_max_pages,
+        bytes.clone(),
+        &options
+    );
+    assert_layout_budget!(
+        page_layout_with_analysis_and_max_pages_cow,
+        Cow::Borrowed(&bytes),
+        &options
+    );
+}
+
 /// The new analysis surface is additive: `page_layout` and
 /// `page_layout_cow` keep their exact signatures.
 #[test]

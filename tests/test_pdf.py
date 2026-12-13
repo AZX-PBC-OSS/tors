@@ -90,6 +90,7 @@ from documents import (
     script_letters,
 )
 from tors.documents import (
+    page_geometry,
     page_layout,
     pdf_classify,
     pdf_extract,
@@ -1412,6 +1413,8 @@ class TestMalformedPageTreesAndMaxPages:
             pdf_classify,
             pdf_page_markdown,
             pdf_page_text,
+            page_layout,
+            page_geometry,
         ):
             with pytest.raises(ValueError, match="max_pages"):
                 fn(data=blob)
@@ -1423,7 +1426,14 @@ class TestMalformedPageTreesAndMaxPages:
             r"Invalid PDF: PDF page count 50001 exceeds the max_pages ceiling of 50000"
         )
         for budget in (1, 100_000):
-            for fn in (pdf_extract, pdf_page_markdown, pdf_page_text):
+            for fn in (
+                pdf_extract,
+                pdf_page_markdown,
+                pdf_page_text,
+                pdf_classify,
+                page_layout,
+                page_geometry,
+            ):
                 with pytest.raises(ValueError, match=expected_cap_error):
                     fn(data=blob, max_pages=budget)
 

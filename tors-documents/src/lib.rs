@@ -243,6 +243,16 @@ pyo3::create_exception!(
 /// `pages_needing_ocr`, `has_text`, and `image_only` describe only the
 /// selected pages.
 ///
+/// `max_pages=` is the family's pre-inspection ceiling, charged against that
+/// normalized selection's length (the page count when `pages=None`): an
+/// over-limit call raises the plain `ValueError` (`PDF extraction count {n}
+/// exceeds the max_pages ceiling of {limit}`) before any selected page is
+/// classified, so it is refused even when the first selected page is damaged.
+/// It is parsed last among the options and before the read, so a `bool` or
+/// non-`int` is a `TypeError`, a value below one a `ValueError`, and an
+/// unrepresentable int `ValueError("max_pages ... is too large")`; values above
+/// the document's own 50,000-page cap are accepted.
+///
 /// GIL model: the source marshalling under the GIL (`parse_source`: the
 /// path type-checked and Unicode-validated, a `data=` call borrowing
 /// the immutable buffer: the one bytes copy runs inside the detach,
@@ -259,6 +269,7 @@ pyo3::create_exception!(
     max_bytes = None,
     treat_invisible_text_as_scanned = None,
     pages = None,
+    max_pages = None,
 ))]
 #[expect(
     clippy::too_many_arguments,
@@ -275,6 +286,7 @@ pub fn pdf_classify(
         &Bound<'_, PyAny>,
     >,
     pages: Option<&Bound<'_, PyAny>>,
+    max_pages: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PdfClassification> {
     let source = parse_source(path, data, "pdf_classify")?;
     let password = parse_password(password)?;
@@ -293,14 +305,16 @@ pub fn pdf_classify(
             tors::pdf_impl::InvisibleTextPolicy::UseExisting
         };
     let pages = parse_pages(pages)?;
+    let max_pages = parse_max_pages(max_pages)?;
     let classification = py
         .detach(move || {
             let bytes = source.into_bytes(max_bytes)?;
-            Ok(tors::pdf_impl::classify_pages(
+            Ok(tors::pdf_impl::classify_pages_with_max_pages(
                 bytes,
                 pages.as_deref(),
                 password.as_deref(),
                 tors::pdf_impl::ClassifyOptions::new(invisible_text_policy),
+                max_pages,
             )?)
         })
         .map_err(pdf_lane_error)?;
@@ -1648,10 +1662,11 @@ fn permissions_repr(permissions: &tors::pdf_impl::PdfPermissions) -> String {
 /// `Backend.AUTO`'s conversion contract). `"anydoc"` is refused on the
 /// formats whose geometry anydoc structurally lacks (pdf and the office
 /// families) — a format-aware capability `ValueError` raised ahead of
-/// every other refusal; the no-geometry row runs no engine at all, so
-/// every backend (anydoc included) gets the same `[None]` (another
-/// documented divergence from conversion routing's unsupported-pair
-/// errors: there is nothing to refuse and nothing is fallen back).
+/// every other refusal; the no-geometry row runs no engine at all, so no
+/// backend is capability-refused and, with otherwise valid arguments, every
+/// backend gets the same `[None]` (another documented divergence from
+/// conversion routing's unsupported-pair errors; the `password=` and
+/// `max_pages=` applicability refusals still run).
 ///
 /// `format` names the format explicitly (extension spelling, no dot,
 /// case-insensitive; `None` sniffs it from the content markers, with the
@@ -1685,14 +1700,27 @@ fn permissions_repr(permissions: &tors::pdf_impl::PdfPermissions) -> String {
 ///
 /// Errors: `OSError` for a missing/unreadable file; `ValueError` for
 /// bytes that resolve to no format, an unknown `format=` name, a bad
-/// backend name, a password on a non-PDF, an over-budget input, a
-/// malformed/encrypted document, or an office container that will not
-/// parse. Refusals run in a fixed order: the format resolves first (the
-/// capability refusal names it, so it cannot precede resolution), then the
-/// capability refusal (name-only under the GIL, or resolved off-GIL by the
-/// content probe, ahead of the option parses), then the
-/// password-kind refusal, then the `max_bytes` refusals (including zero),
-/// then the engine's own encrypted doors.
+/// backend name, a password on a non-PDF, a `max_pages=` on a non-PDF, an
+/// over-budget input, a malformed/encrypted document, or an office container
+/// that will not parse. An input over an explicit nonzero `max_bytes=` budget
+/// is refused at the source gate before the core sequence; zero is threaded
+/// into that sequence. Within the core, refusals run
+/// in a fixed order: the format resolves first (the capability refusal names
+/// it, so it cannot precede resolution), then the capability refusal (name-only
+/// under the GIL, or resolved off-GIL by the content probe, ahead of the option
+/// parses), then the password-kind refusal, then the `max_pages=` PDF-only
+/// refusal, then the zero-`max_bytes` refusal, then the engine's own encrypted
+/// doors. On a PDF, the caller page ceiling follows the open and page-tree
+/// count.
+///
+/// `max_pages=` is the family's pre-inspection ceiling. This surface has no
+/// `pages=` selection (a page index cannot name a section, slide, or
+/// worksheet), so the ceiling is charged against the document's TOTAL page
+/// count, and it is strictly PDF-only: any other row raises `ValueError`
+/// (`max_pages= applies to PDF documents only, not "docx"`) before its engine
+/// runs, including the no-geometry zero-read formats. An over-limit PDF raises
+/// the plain `ValueError` (`PDF extraction count {n} exceeds the max_pages
+/// ceiling of {limit}`) before the first page's box is read.
 ///
 /// GIL model: the argument marshalling under the GIL, plus — on
 /// `backend="anydoc"` only — the name-only capability phase (an explicit
@@ -1712,7 +1740,12 @@ fn permissions_repr(permissions: &tors::pdf_impl::PdfPermissions) -> String {
     password = None,
     backend = None,
     max_bytes = None,
+    max_pages = None,
 ))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pyo3 pyfunction requires flat Rust parameters matching the Python API"
+)]
 pub fn page_geometry(
     py: Python<'_>,
     path: Option<&Bound<'_, PyAny>>,
@@ -1721,6 +1754,7 @@ pub fn page_geometry(
     password: Option<&Bound<'_, PyAny>>,
     backend: Option<&Bound<'_, PyAny>>,
     max_bytes: Option<&Bound<'_, PyAny>>,
+    max_pages: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Vec<Option<PageGeometry>>> {
     let source = parse_source(path, data, "page_geometry")?;
     let format = parse_format(format)?;
@@ -1748,12 +1782,13 @@ pub fn page_geometry(
     // The zero value threads through (see `parse_max_bytes_on`): the
     // core's sequenced check is this surface's zero refusal.
     let max_bytes = parse_max_bytes_on(max_bytes, ZeroRefusal::CoreSide)?;
+    let max_pages = parse_max_pages(max_pages)?;
     let entries = match py.detach(move || {
         let (bytes, hint, resolved) = source
             .into_geometry_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
         let format = core_format_for_zero_budget(max_bytes, resolved, format);
-        documents_impl::page_geometry_cow(
+        documents_impl::page_geometry_with_max_pages_cow(
             bytes,
             hint.as_deref(),
             format,
@@ -1763,6 +1798,7 @@ pub fn page_geometry(
                 max_bytes,
                 exclude_tags: None,
             },
+            max_pages,
         )
     }) {
         Ok(entries) => entries,
@@ -1998,8 +2034,8 @@ impl PageGeometry {
 /// the formats whose geometry anydoc structurally lacks (pdf and the
 /// office families) — the capability table's own refusal, byte-identical
 /// to `page_geometry`'s, raised ahead of every other refusal; the
-/// no-geometry row runs no engine at all, so every backend gets the same
-/// single entry.
+/// no-geometry row runs no engine at all, so no backend is capability-refused
+/// and, with otherwise valid arguments, every backend gets the same single entry.
 ///
 /// `format` names the format explicitly (extension spelling, no dot,
 /// case-insensitive; `None` sniffs it from the content markers, with the
@@ -2047,16 +2083,30 @@ impl PageGeometry {
 /// inspected: retrying healthy pages with `pages=[i]` isolates them, whereas
 /// retrying an over-budget or damaged page alone refuses identically and
 /// skipping that page avoids its refusal), an office
-/// container that will not parse, or a `pages=` selection that names no
-/// page or an out-of-range index. Refusals run in a fixed order: the format
-/// resolves first, then the capability refusal (from the name-only or
-/// detached content probe, ahead of option parsing), then the password-kind
-/// refusal, then the `max_bytes` refusals, then the engine's own encrypted
-/// doors, then the `pages=` range errors
-/// against the real page count (the range check needs `page_count`, which
-/// needs the open, so `pages=[999]` on a locked PDF answers the door error).
-/// Every malformed `pages=`/`max_bytes` refusal reports AFTER the
-/// capability refusal, never before it. Valid degenerate extents
+/// container that will not parse, a `max_pages=` on a non-PDF, or a `pages=`
+/// selection that names no page or an out-of-range index. An input over an
+/// explicit nonzero `max_bytes=` budget is refused at the source gate before
+/// the core sequence; zero is threaded into that sequence. Within the core,
+/// refusals run in a fixed order: the format
+/// resolves first, then the capability refusal (from the name-only or detached
+/// content probe, ahead of option parsing), then the `pages=` PDF-only refusal,
+/// then the password-kind refusal, then the `max_pages=` PDF-only refusal,
+/// then the zero-`max_bytes` refusal, then the engine's own encrypted doors,
+/// then the `pages=` range errors against the real page count (the range check
+/// needs `page_count`, which needs the open, so `pages=[999]` on a locked PDF
+/// answers the door error).
+/// Every malformed `pages=`/`max_pages=`/`max_bytes` refusal reports AFTER the
+/// capability refusal, never before it.
+///
+/// `max_pages=` is the family's pre-inspection ceiling, charged against the
+/// NORMALIZED `pages=` selection's length (the page count when `pages=None`):
+/// an over-limit call raises the plain `ValueError` (`PDF extraction count {n}
+/// exceeds the max_pages ceiling of {limit}`) before any selected page is
+/// read, so it is refused even when the first selected page is damaged. It is
+/// strictly PDF-only, refused on every other row before the engine dispatch
+/// exactly as `pages=` is.
+///
+/// Valid degenerate extents
 /// (`/MediaBox [0 0 0 0]`) short-circuit to `geometry=None` with empty lists
 /// before content reads run, so content corruption on a degenerate-extent
 /// page is not reported. Beyond tors's own Form XObject expansion guard,
@@ -2096,6 +2146,7 @@ impl PageGeometry {
     backend = None,
     pages = None,
     max_bytes = None,
+    max_pages = None,
 ))]
 #[expect(
     clippy::too_many_arguments,
@@ -2110,6 +2161,7 @@ pub fn page_layout(
     backend: Option<&Bound<'_, PyAny>>,
     pages: Option<&Bound<'_, PyAny>>,
     max_bytes: Option<&Bound<'_, PyAny>>,
+    max_pages: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Vec<PageLayout>> {
     let source = parse_source(path, data, "page_layout")?;
     let format = parse_format(format)?;
@@ -2138,12 +2190,13 @@ pub fn page_layout(
     // validation (an index past the page count) runs post-open, after
     // the door. The pdf_impl docstring states the PDF leg alone.
     let pages = parse_pages(pages)?;
+    let max_pages = parse_max_pages(max_pages)?;
     let entries = match py.detach(move || {
         let (bytes, hint, resolved) = source
             .into_geometry_input(max_bytes, format, backend, probed)
             .map_err(input_document_error)?;
         let format = core_format_for_zero_budget(max_bytes, resolved, format);
-        documents_impl::page_layout_with_analysis_cow(
+        documents_impl::page_layout_with_analysis_and_max_pages_cow(
             bytes,
             hint.as_deref(),
             format,
@@ -2154,6 +2207,7 @@ pub fn page_layout(
                 max_bytes,
                 exclude_tags: None,
             },
+            max_pages,
         )
     }) {
         Ok(entries) => entries,
@@ -8471,9 +8525,9 @@ fn parse_max_chars(max_chars: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usiz
     )
 }
 
-/// Marshal the `max_pages=` argument of the PDF extraction surfaces under the
-/// GIL: `None` leaves the document's own cap, otherwise a positive page
-/// budget with the same type-vs-value convention as `max_bytes=` (bool or
+/// Marshal the `max_pages=` argument of the PDF extraction and inspection
+/// surfaces under the GIL: `None` leaves the document's own cap, otherwise a
+/// positive page budget with the same type-vs-value convention as `max_bytes=` (bool or
 /// non-int `TypeError`, zero or negative `ValueError`). Values above the
 /// hard 50,000-page safety cap are accepted here: that cap is the document's,
 /// enforced independently at open, so a caller budget above it is simply not

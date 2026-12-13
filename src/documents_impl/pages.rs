@@ -14,7 +14,7 @@ use super::zip::audit_oxide_container;
 use super::{
     Backend, ConvertOptions, DEFAULT_ANYDOC_INPUT_LIMIT, DocumentError, Engine, Kind, PageGeometry,
     ProvisionalLane, anydoc_capability_refusal, enforce_msg_sniffing_ceiling,
-    has_metered_container_signature, input_ceiling_refusal, pages_error, pdf_error, resolve,
+    has_metered_container_signature, input_ceiling_refusal, pages_error, resolve,
     resolve_provisional_ceiling, resolve_with_authority, resolved_name,
 };
 
@@ -302,10 +302,11 @@ pub fn is_no_geometry_format(name: &str) -> bool {
 /// capability check -> argument validation -> engine dispatch) with a
 /// pinned refusal order: the format resolves first so the capability
 /// refusal can name it, then the capability check runs, then the
-/// password-kind check, then `max_bytes` validation (zero is refused
-/// here rather than pre-empted by the binding layer so it lands after
-/// the capability and password-kind checks; an explicit budget is the
-/// binding layer's pre-read gate and the core's post-read ceiling on
+/// password-kind check, then the `max_pages=` PDF-only applicability check,
+/// then `max_bytes` validation (zero is refused here rather than pre-empted
+/// by the binding layer so it lands after the capability, password-kind, and
+/// `max_pages=` checks; an explicit budget is the binding layer's pre-read
+/// gate and the core's post-read ceiling on
 /// the office leg, while `None` keeps the 32 MiB default there), and
 /// finally each engine leg's encrypted-document checks.
 ///
@@ -313,10 +314,10 @@ pub fn is_no_geometry_format(name: &str) -> bool {
 /// whose own box declaration cannot be read (or whose declared extent is
 /// non-positive/non-finite) is a `None` entry, siblings intact — see
 /// `pdf_impl::page_geometry` for the PDF rule and `office_geometry`'s
-/// per-section alignment for the office one. The no-geometry row is the
-/// backend-independent `[None]`: no engine runs, no refusal fires, and a
-/// `password=` is still refused (a silently-ignored password would claim
-/// a check this surface never ran).
+/// per-section alignment for the office one. With otherwise valid arguments,
+/// the no-geometry row is the backend-independent `[None]`: no engine or
+/// capability refusal runs, while `password=` and `max_pages=` are still
+/// refused (silently ignoring either would claim a check this surface never ran).
 pub fn page_geometry(
     bytes: Vec<u8>,
     name_hint: Option<&str>,
@@ -339,11 +340,85 @@ pub fn page_geometry_cow(
     backend: Backend,
     options: &ConvertOptions,
 ) -> Result<Vec<Option<PageGeometry>>, DocumentError> {
+    page_geometry_spine(bytes, name_hint, format, backend, options, None)
+}
+
+/// [`page_geometry`] with a caller-level page ceiling.
+///
+/// The ceiling is PDF-only: a page index cannot name a section, slide, or
+/// worksheet, so `max_pages` on any other row is the same typed refusal
+/// `pages=` carries on [`page_layout`]. It is charged against the document's
+/// total page count ([`pdf_impl::page_geometry_with_max_pages`]), and the
+/// refusal fires before the engine dispatch on every row, including the
+/// no-geometry zero-read formats, so it never depends on the bytes being read.
+pub fn page_geometry_with_max_pages(
+    bytes: Vec<u8>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    options: &ConvertOptions,
+    max_pages: Option<usize>,
+) -> Result<Vec<Option<PageGeometry>>, DocumentError> {
+    page_geometry_with_max_pages_cow(
+        Cow::Owned(bytes),
+        name_hint,
+        format,
+        backend,
+        options,
+        max_pages,
+    )
+}
+
+/// [`page_geometry_with_max_pages`], borrowing the caller's buffer:
+/// [`page_geometry_cow`]'s copy contract.
+#[doc(hidden)]
+pub fn page_geometry_with_max_pages_cow(
+    bytes: Cow<'_, [u8]>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    options: &ConvertOptions,
+    max_pages: Option<usize>,
+) -> Result<Vec<Option<PageGeometry>>, DocumentError> {
+    page_geometry_spine(bytes, name_hint, format, backend, options, max_pages)
+}
+
+/// The routing spine every `page_geometry` entry point shares, and where the
+/// surface's refusal order lives: resolve the format (so the capability
+/// refusal can name it), the capability check, the password-kind check, the
+/// `max_pages` PDF-only applicability check, then `max_bytes` validation (zero
+/// is refused here rather than pre-empted by the binding layer so it lands
+/// after the capability and password-kind checks; an explicit budget is the
+/// binding layer's pre-read gate and the core's post-read ceiling on the
+/// office leg, while `None` keeps the 32 MiB default there), and finally each
+/// engine leg's encrypted-document checks. `max_pages` rides in as an option
+/// rather than a second copy of the routing: the ceiling changes exactly two
+/// things (the PDF-only applicability refusal and the PDF leg's charge), so
+/// one spine keeps every entry point in lockstep.
+fn page_geometry_spine(
+    bytes: Cow<'_, [u8]>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    options: &ConvertOptions,
+    max_pages: Option<usize>,
+) -> Result<Vec<Option<PageGeometry>>, DocumentError> {
     let kind = resolve(&bytes, name_hint, format)?;
     let lane = geometry_engine(kind, backend, &bytes)?;
     if options.password.is_some() && kind != Kind::Pdf {
         return Err(DocumentError::Convert(format!(
             "password= applies to PDF documents only, not {:?}",
+            kind.name()
+        )));
+    }
+    // `max_pages` counts PAGES, and only the PDF row has them: a section,
+    // slide, or worksheet is not a page. The ceiling is therefore refused
+    // here, after the capability and password-kind checks and before the
+    // engine dispatch, so it fires on every non-PDF row (the no-geometry
+    // zero-read formats included) without consulting the bytes.
+    if max_pages.is_some() && kind != Kind::Pdf {
+        return Err(DocumentError::Pages(format!(
+            "max_pages= applies to PDF documents only, not {:?}",
             kind.name()
         )));
     }
@@ -358,8 +433,12 @@ pub fn page_geometry_cow(
             Ok(vec![None])
         }
         Some(Engine::PdfOxide) => {
-            let entries =
-                pdf_impl::page_geometry(bytes.into_owned(), options.password).map_err(pdf_error)?;
+            let entries = pdf_impl::page_geometry_with_max_pages(
+                bytes.into_owned(),
+                options.password,
+                max_pages,
+            )
+            .map_err(pages_error)?;
             Ok(entries
                 .into_iter()
                 .map(|entry| entry.map(PageGeometry::from_page_box))
@@ -601,10 +680,10 @@ fn docx_section_geometry(
 ///
 /// Refusal order (resolve format -> capability check -> argument
 /// validation -> engine dispatch): a non-PDF `pages=` selection, a
-/// non-PDF `password=`, or a zero `max_bytes` is reported after the
-/// capability refusal, never before it. This matches the sibling page
-/// surfaces and is restated here because both arguments are checked at
-/// this seam.
+/// non-PDF `password=`, a non-PDF `max_pages=`, or a zero `max_bytes` is
+/// reported after the capability refusal, never before it. This matches the
+/// sibling page surfaces and is restated here because these arguments are
+/// checked at this seam.
 pub fn page_layout(
     bytes: Vec<u8>,
     name_hint: Option<&str>,
@@ -634,7 +713,48 @@ pub fn page_layout_cow(
     pages: Option<Vec<usize>>,
     options: &ConvertOptions,
 ) -> Result<Vec<pdf_impl::PageLayoutData>, DocumentError> {
-    page_layout_spine(bytes, name_hint, format, backend, pages, options)
+    page_layout_spine(bytes, name_hint, format, backend, pages, options, None)
+}
+
+/// [`page_layout`] with a caller-level page ceiling, charged against the
+/// normalized `pages=` selection's length (`page_count` when `pages=None`).
+/// The ceiling is PDF-only, and its refusal sits between the password-kind
+/// refusal and the `max_bytes` zero check: a section, slide, or worksheet is
+/// not a page, so `max_pages` on any other row is the same typed refusal
+/// `pages=` carries here, fired before the engine dispatch on every row.
+pub fn page_layout_with_max_pages(
+    bytes: Vec<u8>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    pages: Option<Vec<usize>>,
+    options: &ConvertOptions,
+    max_pages: Option<usize>,
+) -> Result<Vec<pdf_impl::PageLayoutData>, DocumentError> {
+    page_layout_with_max_pages_cow(
+        Cow::Owned(bytes),
+        name_hint,
+        format,
+        backend,
+        pages,
+        options,
+        max_pages,
+    )
+}
+
+/// [`page_layout_with_max_pages`], borrowing the caller's buffer:
+/// [`page_layout_cow`]'s copy contract.
+#[doc(hidden)]
+pub fn page_layout_with_max_pages_cow(
+    bytes: Cow<'_, [u8]>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    pages: Option<Vec<usize>>,
+    options: &ConvertOptions,
+    max_pages: Option<usize>,
+) -> Result<Vec<pdf_impl::PageLayoutData>, DocumentError> {
+    page_layout_spine(bytes, name_hint, format, backend, pages, options, max_pages)
 }
 
 /// [`page_layout`] plus each PDF page's structural column evidence and visual
@@ -676,16 +796,53 @@ pub fn page_layout_with_analysis_cow(
     pages: Option<Vec<usize>>,
     options: &ConvertOptions,
 ) -> Result<Vec<pdf_impl::AnalyzedPageLayout>, DocumentError> {
-    page_layout_spine(bytes, name_hint, format, backend, pages, options)
+    page_layout_spine(bytes, name_hint, format, backend, pages, options, None)
+}
+
+/// [`page_layout_with_analysis`] with a caller-level page ceiling, charged
+/// exactly as [`page_layout_with_max_pages`] charges it.
+pub fn page_layout_with_analysis_and_max_pages(
+    bytes: Vec<u8>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    pages: Option<Vec<usize>>,
+    options: &ConvertOptions,
+    max_pages: Option<usize>,
+) -> Result<Vec<pdf_impl::AnalyzedPageLayout>, DocumentError> {
+    page_layout_with_analysis_and_max_pages_cow(
+        Cow::Owned(bytes),
+        name_hint,
+        format,
+        backend,
+        pages,
+        options,
+        max_pages,
+    )
+}
+
+/// [`page_layout_with_analysis_and_max_pages`], borrowing the caller's
+/// buffer: [`page_layout_with_analysis_cow`]'s copy contract.
+#[doc(hidden)]
+pub fn page_layout_with_analysis_and_max_pages_cow(
+    bytes: Cow<'_, [u8]>,
+    name_hint: Option<&str>,
+    format: Option<&str>,
+    backend: Backend,
+    pages: Option<Vec<usize>>,
+    options: &ConvertOptions,
+    max_pages: Option<usize>,
+) -> Result<Vec<pdf_impl::AnalyzedPageLayout>, DocumentError> {
+    page_layout_spine(bytes, name_hint, format, backend, pages, options, max_pages)
 }
 
 /// The entry type a `page_layout` variant returns: the plain layout entry, or
 /// the layout entry paired with its column analysis.
 ///
 /// The two variants differ in nothing but the analysis, so the whole routing
-/// spine — resolve, capability, `pages=`/password refusals, the engine legs —
-/// lives once in [`page_layout_spine`] and each type names only what is its
-/// own: how a row with no text surface is spelled, and which `pdf_impl` entry
+/// spine — resolve, capability, `pages=`/password/`max_pages` refusals, the
+/// engine legs — lives once in [`page_layout_spine`] and each type names only
+/// what is its own: how a row with no text surface is spelled, and which `pdf_impl` entry
 /// point the PDF lane calls.
 trait LayoutEntry: Sized {
     /// An entry for a row the PDF engine does not analyze: its layout with no
@@ -698,6 +855,7 @@ trait LayoutEntry: Sized {
         pages: Option<&[usize]>,
         password: Option<&str>,
         format: &'static str,
+        max_pages: Option<usize>,
     ) -> Result<Vec<Self>, pdf_impl::PagesError>;
 }
 
@@ -711,8 +869,9 @@ impl LayoutEntry for pdf_impl::PageLayoutData {
         pages: Option<&[usize]>,
         password: Option<&str>,
         format: &'static str,
+        max_pages: Option<usize>,
     ) -> Result<Vec<Self>, pdf_impl::PagesError> {
-        pdf_impl::page_layout(bytes, pages, password, format)
+        pdf_impl::page_layout_with_max_pages(bytes, pages, password, format, max_pages)
     }
 }
 
@@ -730,12 +889,16 @@ impl LayoutEntry for pdf_impl::AnalyzedPageLayout {
         pages: Option<&[usize]>,
         password: Option<&str>,
         format: &'static str,
+        max_pages: Option<usize>,
     ) -> Result<Vec<Self>, pdf_impl::PagesError> {
-        pdf_impl::page_layout_with_analysis(bytes, pages, password, format)
+        pdf_impl::page_layout_with_analysis_and_max_pages(bytes, pages, password, format, max_pages)
     }
 }
 
-/// The routing spine both `page_layout` variants share.
+/// The routing spine both `page_layout` variants share: `max_pages` rides in
+/// as an option rather than a second copy of the routing, since the ceiling
+/// changes exactly two things (the PDF-only applicability refusal and the
+/// charge the PDF leg makes).
 fn page_layout_spine<T: LayoutEntry>(
     bytes: Cow<'_, [u8]>,
     name_hint: Option<&str>,
@@ -743,6 +906,7 @@ fn page_layout_spine<T: LayoutEntry>(
     backend: Backend,
     pages: Option<Vec<usize>>,
     options: &ConvertOptions,
+    max_pages: Option<usize>,
 ) -> Result<Vec<T>, DocumentError> {
     let kind = resolve(&bytes, name_hint, format)?;
     let lane = geometry_engine(kind, backend, &bytes)?;
@@ -776,6 +940,17 @@ fn page_layout_spine<T: LayoutEntry>(
             kind.name()
         )));
     }
+    // `max_pages` counts PAGES, and only the PDF row has them: a section,
+    // slide, or worksheet is not a page. Refused after the capability and
+    // password-kind checks and before the `max_bytes` zero check, so it fires
+    // on every non-PDF row (the no-geometry zero-read formats included)
+    // without consulting the bytes, and the capability refusal still wins.
+    if max_pages.is_some() && kind != Kind::Pdf {
+        return Err(DocumentError::Pages(format!(
+            "max_pages= applies to PDF documents only, not {:?}",
+            kind.name()
+        )));
+    }
     if options.max_bytes.is_some_and(|limit| limit == 0) {
         return Err(DocumentError::Convert("max_bytes must be positive".into()));
     }
@@ -799,6 +974,7 @@ fn page_layout_spine<T: LayoutEntry>(
             pages.as_deref(),
             options.password,
             format_name,
+            max_pages,
         )
         .map_err(pages_error),
         Some(Engine::OfficeOxide) => {

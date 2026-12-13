@@ -149,6 +149,7 @@ async def pdf_classify(
     max_bytes: int | None = ...,
     treat_invisible_text_as_scanned: bool = ...,
     pages: int | list[int] | tuple[int, int] | None = ...,
+    max_pages: int | None = ...,
 ) -> PdfClassification: ...
 async def page_geometry(
     path: str | os.PathLike[str] | None = ...,
@@ -157,6 +158,7 @@ async def page_geometry(
     password: str | None = ...,
     backend: Backend | str = ...,
     max_bytes: int | None = ...,
+    max_pages: int | None = ...,
 ) -> list[PageGeometry | None]: ...
 async def page_layout(
     path: str | os.PathLike[str] | None = ...,
@@ -166,6 +168,7 @@ async def page_layout(
     backend: Backend | str = ...,
     pages: int | list[int] | tuple[int, int] | None = ...,
     max_bytes: int | None = ...,
+    max_pages: int | None = ...,
 ) -> list[PageLayout]: ...
 async def page_tables(
     path: str | os.PathLike[str] | None = ...,
