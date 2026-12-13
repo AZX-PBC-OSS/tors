@@ -274,6 +274,11 @@ class TestAwaitCorrectness:
                 ("<div>a</div>   <div>b</div>",),
                 {"collapse_whitespace": True, "unescape": False},
             ),
+            (
+                "strip_html_tags",
+                ("<p>Hello</p><p>World</p>",),
+                {"tag_separator": "\n"},
+            ),
             ("strip_invisible", ("a\u200bb\u00adc",), {}),
             ("strip_invisible", ("\u00bca\u2060b",), {"mode": "minimal"}),
             ("strip_invisible", ("a\ud800b",), {"mode": "renderless"}),

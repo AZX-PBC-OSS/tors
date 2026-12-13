@@ -79,9 +79,9 @@ as non-printable (a lone surrogate's `str.isprintable()` is `False`, a literal
   character so replacement characters cannot split secrets or identifiers).
 
 Config arguments stay strict: a surrogate in `salt=`, `rules=`, `families=`,
-`mode=`, a compiled rule spec, or `replace_many*`'s keys, values, patterns, or
-`mask` still raises `UnicodeEncodeError` before a single character of text is
-scanned.
+`mode=`, `tag_separator=`, a compiled rule spec, or `replace_many*`'s keys,
+values, patterns, or `mask` still raises `UnicodeEncodeError` before a single
+character of text is scanned.
 
 Output text is always valid UTF-8. A surrogate-bearing input never returns
 the original object (even when the transform is otherwise the identity), and,
@@ -2362,6 +2362,7 @@ def strip_html_tags(
     drop_elements: Sequence[str] | None = None,
     unescape: bool = True,
     collapse_whitespace: bool = False,
+    tag_separator: Literal["", " ", "\n"] = "",
 ) -> str: ...
 ```
 
@@ -2379,11 +2380,20 @@ of HTML documents (headings, lists, tables, links, and boilerplate removal), use
 `tors.documents.html_extract`, or `tors.documents.to_text` when plain text is what
 you need.
 
-Every recognized deletion is the empty string, so there is no speculative separator:
-`tors.strip_html_tags("<b>Hel</b>lo")` is `"Hello"`, and adjacent block elements
-concatenate (`"<div>a</div><div>b</div>"` becomes `"ab"`). A `<` that starts no tag
-stays text, and an ordinary tag left unterminated at end of input is emitted literally
-(`"a <b"` is unchanged).
+Every recognized deletion is the empty string by default: `tors.strip_html_tags("<b>Hel</b>lo")`
+is `"Hello"`, and adjacent block elements concatenate (`"<div>a</div><div>b</div>"` becomes
+`"ab"`). A `<` that starts no tag stays text, and an ordinary tag left unterminated at end of
+input is emitted literally (`"a <b"` is unchanged).
+
+`tag_separator: Literal["", " ", "\n"] = ""` inserts one separator between two surviving
+text spans that a deleted tag, comment, declaration, or dropped subtree separates. It is never
+leading or trailing, adjacent deletions coalesce into one separator, and inline boundaries
+separate too: with `tag_separator=" "`, `"<b>Hel</b>lo"` becomes `"Hel lo"` and
+`"<div>a</div><div>b</div>"` becomes `"a b"`. A `"\n"` separator becomes a space under
+`collapse_whitespace=True`, because the separator is inserted before that stage. Validation:
+`TypeError` for a non-`str`, `UnicodeEncodeError` for a lone surrogate, and `ValueError` for
+any other value. `tag_separator` is validated after `drop_elements`, so a bad `drop_elements`
+wins when both are invalid.
 
 `drop_elements`:
 
@@ -2422,6 +2432,10 @@ tors.strip_html_tags("<p>Tom &amp; <b>Jerry</b></p>")
 # "Tom & Jerry"
 tors.strip_html_tags("<div>a</div>   <div>b</div>", collapse_whitespace=True)
 # "a b"
+tors.strip_html_tags("<p>Hello</p><p>World</p>", tag_separator=" ")
+# "Hello World"
+tors.strip_html_tags("<p>Hello</p><p>World</p>", tag_separator="\n")
+# "Hello\nWorld"
 ```
 
 **Async**: `await tors.aio.strip_html_tags(...)` runs this under `asyncio.to_thread`
