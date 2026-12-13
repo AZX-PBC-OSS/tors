@@ -3936,7 +3936,7 @@ fn iban_match_at(text: &str, bytes: &[u8], start: usize, may_hold_uuid: bool) ->
 /// or a 13–19 digit Luhn-valid suffix after a space/hyphen in
 /// `VISA4102 3782 822463 10005`) still redact their cleanly bounded
 /// group(s). Candidates are evaluated per clean group end with the longest
-/// cleanly bounded candidate winning, so the redaction boundary always
+/// cleanly bounded, non-exempt candidate winning, so the redaction boundary always
 /// falls between printed groups and never inside one: a card followed by
 /// another number (`4111 1111 1111 1111 2025`) still redacts, and a longer
 /// letter-glued 19-digit number (`4111 1111 1111 1111 003a`) redacts its
@@ -3950,6 +3950,7 @@ fn credit_card_match_at(
     bytes: &[u8],
     start: usize,
     may_hold_uuid: bool,
+    allow: &mut Option<&mut dyn FnMut(usize, usize) -> bool>,
 ) -> Option<usize> {
     if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
         return None;
@@ -3963,7 +3964,11 @@ fn credit_card_match_at(
             digits += 1;
             i += 1;
             let group_end = bytes.get(i).is_none_or(|n| !n.is_ascii_alphanumeric());
-            if group_end && digits >= 13 && luhn(text.get(start..i)?) {
+            if group_end
+                && digits >= 13
+                && luhn(text.get(start..i)?)
+                && !candidate_is_exempt(allow, start, i)
+            {
                 best = Some(i);
             }
         } else if matches!(b, b' ' | b'-')
@@ -4047,6 +4052,14 @@ fn ipv4_match_at(text: &str, bytes: &[u8], start: usize) -> Option<usize> {
     ipv4(candidate).then_some(i)
 }
 
+fn candidate_is_exempt(
+    allow: &mut Option<&mut dyn FnMut(usize, usize) -> bool>,
+    start: usize,
+    end: usize,
+) -> bool {
+    allow.as_deref_mut().is_some_and(|allow| allow(start, end))
+}
+
 /// One structured candidate at `start`, in the canonical precedence order
 /// (`iban` → `credit_card` → `us_ssn` → `ipv4`). The heads are disjoint —
 /// an IBAN opens on an uppercase letter, the rest on a digit — so the
@@ -4063,37 +4076,35 @@ fn structured_match_at(
     // exempt candidate does not hide another rule's shorter match at the
     // same position; if every candidate is exempt, the caller advances one
     // byte and keeps looking for a nested start.
-    let mut applied = |rule, end| {
-        (!allow.as_deref_mut().is_some_and(|allow| allow(start, end))).then_some((rule, end))
-    };
     let b = bytes[start];
     if b.is_ascii_uppercase() {
-        return rules
-            .contains(StructuredRule::Iban)
-            .then(|| iban_match_at(text, bytes, start, may_hold_uuid))
-            .flatten()
-            .and_then(|end| applied(StructuredRule::Iban, end));
+        if rules.contains(StructuredRule::Iban)
+            && let Some(end) = iban_match_at(text, bytes, start, may_hold_uuid)
+            && !candidate_is_exempt(allow, start, end)
+        {
+            return Some((StructuredRule::Iban, end));
+        }
+        return None;
     }
     if !b.is_ascii_digit() {
         return None;
     }
     if rules.contains(StructuredRule::CreditCard)
-        && let Some(end) = credit_card_match_at(text, bytes, start, may_hold_uuid)
-        && let Some(found) = applied(StructuredRule::CreditCard, end)
+        && let Some(end) = credit_card_match_at(text, bytes, start, may_hold_uuid, allow)
     {
-        return Some(found);
+        return Some((StructuredRule::CreditCard, end));
     }
     if rules.contains(StructuredRule::UsSsn)
         && let Some(end) = us_ssn_match_at(text, bytes, start)
-        && let Some(found) = applied(StructuredRule::UsSsn, end)
+        && !candidate_is_exempt(allow, start, end)
     {
-        return Some(found);
+        return Some((StructuredRule::UsSsn, end));
     }
     if rules.contains(StructuredRule::Ipv4)
         && let Some(end) = ipv4_match_at(text, bytes, start)
-        && let Some(found) = applied(StructuredRule::Ipv4, end)
+        && !candidate_is_exempt(allow, start, end)
     {
-        return Some(found);
+        return Some((StructuredRule::Ipv4, end));
     }
     None
 }

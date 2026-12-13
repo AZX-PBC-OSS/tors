@@ -1031,6 +1031,19 @@ def test_builtin_preset_allowlists_and_refusals() -> None:
         )
 
 
+def test_an_exempt_longer_card_does_not_hide_a_shorter_valid_card() -> None:
+    text = "4111 1111 1111 1111 003"
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("family", "pii:structured", allow_exact=[text])]
+    )
+
+    assert redactor.scrub(text) == "*** 003"
+    assert redactor.find_spans(text) == [
+        {"start": 0, "end": 19, "rule": "family", "label": "family"}
+    ]
+    assert redactor.contains(text) is True
+
+
 def test_log_preset_scans_once_where_the_chain_iterates() -> None:
     # The preset scans the original text once, so the userinfo mask and the
     # escaped-newline DETAIL deletion are two adjacent spans and each gets its
