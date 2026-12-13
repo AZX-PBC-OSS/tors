@@ -1902,6 +1902,28 @@ class TestStripHtmlTagsScaling:
             label=f"strip_html_tags {unit!r} scaling",
         )
 
+    @pytest.mark.timing
+    def test_separator_insertion_stays_linear(self) -> None:
+        """Interleaved text and tags make every deletion a separator boundary:
+        20,000 -> 40,000 boundaries must still double, so inserting a separator
+        costs O(1) per boundary instead of rescanning or rebuilding the
+        output."""
+        small = "x<p>" * 20_000
+        large = "x<p>" * 40_000
+        separated = tors.strip_html_tags(large, tag_separator=" ", unescape=False)
+        assert separated == " ".join(["x"] * 40_000)
+
+        def run(text: str) -> None:
+            for _ in range(6):
+                tors.strip_html_tags(text, tag_separator=" ", unescape=False)
+
+        _assert_linear_pair(
+            lambda: run(small),
+            lambda: run(large),
+            factor=2,
+            label="strip_html_tags separator scaling",
+        )
+
 
 class TestDocumentsPdfAnalysisScaling:
     @pytest.mark.timing

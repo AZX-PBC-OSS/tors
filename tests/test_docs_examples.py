@@ -48,6 +48,14 @@ class TestApiReferenceExamples:
             tors.strip_html_tags("<div>a</div>   <div>b</div>", collapse_whitespace=True)
             == "a b"
         )
+        assert (
+            tors.strip_html_tags("<p>Hello</p><p>World</p>", tag_separator=" ")
+            == "Hello World"
+        )
+        assert (
+            tors.strip_html_tags("<p>Hello</p><p>World</p>", tag_separator="\n")
+            == "Hello\nWorld"
+        )
 
     def test_strip_accents_examples(self) -> None:
         # docs/api.md's strip_accents section, both output literals pinned

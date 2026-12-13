@@ -27,6 +27,9 @@ assert normalized == "line one\n\nline two"
 folded_text: str = tors.strip_accents("café")
 assert folded_text == "cafe"
 
+stripped_html: str = tors.strip_html_tags("<p>Hello</p><p>World</p>", tag_separator=" ")
+assert stripped_html == "Hello World"
+
 controls_text: str = tors.strip_controls("render\x1b[31mred\x00\x00text", strip_ansi=True)
 assert controls_text == "renderred text"
 deleted_controls: str = tors.strip_controls("a\x00b", replacement="")
@@ -123,6 +126,13 @@ async def scrub_capped_with_exported_preset() -> str:
 
 async def fold_accents_without_blocking_the_loop() -> str:
     return await tors.aio.strip_accents("café")
+
+
+async def strip_html_tags_without_blocking_the_loop() -> str:
+    return await tors.aio.strip_html_tags("<p>Hello</p><p>World</p>", tag_separator="\n")
+
+
+assert asyncio.run(strip_html_tags_without_blocking_the_loop()) == "Hello\nWorld"
 
 
 async def scrub_with_exported_preset() -> str:

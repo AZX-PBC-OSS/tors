@@ -1,7 +1,10 @@
 //! `strip_html_tags` never panics, and its documented invariants hold on
 //! arbitrary text: a borrowed result is byte-identical to the input, tag
 //! deletion and whitespace collapse never grow the text when the entity pass
-//! is off, and a collapsed result holds no run of CPython whitespace.
+//! is off (for every separator variant), a no-separator deletion-only result
+//! is a byte subsequence of the input, surviving text before the first `<`
+//! always leads the output, and a collapsed result holds no run of CPython
+//! whitespace.
 
 #![no_main]
 
@@ -14,6 +17,7 @@ use libfuzzer_sys::fuzz_target;
 struct Input {
     text: String,
     mask: u16,
+    separator: u8,
     unescape: bool,
     collapse_whitespace: bool,
 }
@@ -30,6 +34,12 @@ const CANDIDATES: [&str; 9] = [
     "div",
     "br",
     "plaintext",
+];
+
+const SEPARATORS: [tors::html_impl::TagSeparator; 3] = [
+    tors::html_impl::TagSeparator::None,
+    tors::html_impl::TagSeparator::Space,
+    tors::html_impl::TagSeparator::Newline,
 ];
 
 /// Mirrors `normalize_impl::is_py_whitespace` (CPython `str.isspace()`) for the
@@ -70,9 +80,24 @@ fn is_byte_subsequence(needle: &[u8], haystack: &[u8]) -> bool {
     needle.iter().all(|b| hay.any(|h| h == b))
 }
 
+fn assert_common_invariants(text: &str, leading_text: &str, out: &str, separator_is_none: bool) {
+    assert!(out.len() <= text.len(), "deletion grew the text");
+    assert!(
+        out.starts_with(leading_text),
+        "output dropped text before the first '<'"
+    );
+    if separator_is_none {
+        assert!(
+            is_byte_subsequence(out.as_bytes(), text.as_bytes()),
+            "a no-separator deletion is not a byte subsequence of input"
+        );
+    }
+}
+
 fuzz_target!(|input: Input| {
     let text = input.text.as_str();
     let leading_text = text.split('<').next().unwrap_or("");
+    let separator = SEPARATORS[usize::from(input.separator % SEPARATORS.len() as u8)];
 
     // The public default spelling.
     let default_out = tors::html_impl::strip_html_tags(text);
@@ -91,43 +116,43 @@ fuzz_target!(|input: Input| {
     options.drop_elements = Some(&names);
     options.unescape = input.unescape;
     options.collapse_whitespace = input.collapse_whitespace;
+    options.tag_separator = separator;
     let out = tors::html_impl::strip_html_tags_with_options(text, options)
         .expect("the harness only builds valid drop-element names");
     if let Cow::Borrowed(borrowed) = &out {
         assert_eq!(borrowed.as_bytes(), text.as_bytes());
     }
     if !input.unescape {
-        assert!(out.len() <= text.len(), "deletion grew the text");
         if !input.collapse_whitespace {
-            assert!(
-                is_byte_subsequence(out.as_bytes(), text.as_bytes()),
-                "deletion-only output is not a byte subsequence of input"
+            assert_common_invariants(
+                text,
+                leading_text,
+                out.as_ref(),
+                separator == tors::html_impl::TagSeparator::None,
             );
-            assert!(
-                out.starts_with(leading_text),
-                "deletion-only output dropped text before the first '<'"
-            );
+        } else {
+            assert!(out.len() <= text.len(), "deletion grew the text");
         }
     }
     if input.collapse_whitespace {
         assert_not_collapsible(&out);
     }
 
-    // An empty drop set strips markup only.
-    let mut empty = tors::html_impl::StripHtmlOptions::default();
-    empty.drop_elements = Some(&[]);
-    empty.unescape = false;
-    let stripped =
-        tors::html_impl::strip_html_tags_with_options(text, empty).expect("the empty set is valid");
-    assert!(stripped.len() <= text.len());
-    assert!(
-        is_byte_subsequence(stripped.as_bytes(), text.as_bytes()),
-        "markup-only output is not a byte subsequence of input"
-    );
-    assert!(
-        stripped.starts_with(leading_text),
-        "markup-only output dropped text before the first '<'"
-    );
+    // An empty drop set strips markup only, in every separator mode.
+    for separator in SEPARATORS {
+        let mut empty = tors::html_impl::StripHtmlOptions::default();
+        empty.drop_elements = Some(&[]);
+        empty.unescape = false;
+        empty.tag_separator = separator;
+        let stripped = tors::html_impl::strip_html_tags_with_options(text, empty)
+            .expect("the empty set is valid");
+        assert_common_invariants(
+            text,
+            leading_text,
+            stripped.as_ref(),
+            separator == tors::html_impl::TagSeparator::None,
+        );
+    }
 
     // Invalid names are refused rather than scanned.
     let invalid = ["1div", "bad name", ""];

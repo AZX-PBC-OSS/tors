@@ -605,9 +605,16 @@ def html_unescape(text: str) -> str: ...
 # ^[A-Za-z][A-Za-z0-9-]*$.
 # Fixed stage order: strip -> unescape once -> collapse whitespace. NOT a
 # sanitizer: the scan runs before the decode, so "&lt;script&gt;" becomes the
-# literal text "<script>". Every deletion is "" (no separator), so
-# "<b>Hel</b>lo" is "Hello"; layout-aware extraction is
+# literal text "<script>". By default every deletion is "" (no separator),
+# so "<b>Hel</b>lo" is "Hello"; layout-aware extraction is
 # tors.documents.to_text.
+# tag_separator inserts one separator (" " or "\n") between two surviving
+# text spans that a deleted tag, comment, declaration, or dropped subtree
+# separates; "" (the default) concatenates them. It is never leading or
+# trailing, adjacent deletions coalesce into one separator, and inline
+# boundaries separate too ("<b>Hel</b>lo" is "Hel lo"). Validation: TypeError
+# for a non-str, UnicodeEncodeError for a lone surrogate, ValueError for any
+# other value. "\n" is collapsed to " " by collapse_whitespace=True.
 # unescape=True runs html.unescape's pass over surviving text only (decimal
 # refs inside dropped elements or attributes never raise), and raises the
 # same ValueError as html_unescape for an over-limit surviving decimal ref.
@@ -622,6 +629,7 @@ def strip_html_tags(
     drop_elements: Sequence[str] | None = None,
     unescape: bool = True,
     collapse_whitespace: bool = False,
+    tag_separator: Literal["", " ", "\n"] = "",
 ) -> str: ...
 def grapheme_count(text: str) -> int: ...
 def word_bounds(text: str) -> list[tuple[int, int]]: ...

@@ -7,34 +7,42 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyByteArray, PyBytes, PyString};
 use pyo3::{Py, PyAny};
 
-use crate::html_impl::{self, DropElementSet, IntMaxStrDigits};
+use crate::html_impl::{self, DropElementSet, IntMaxStrDigits, TagSeparator};
 use crate::py::_borrow::{detached_try_transform_surrogate_safe, is_sequence};
 
 /// `tors.strip_html_tags`: delete tags, comments, declarations, and the
-/// subtrees of `drop_elements`, then optionally unescape entities once and
-/// collapse CPython whitespace runs, all in one GIL-released pass.
+/// subtrees of `drop_elements`, join the surviving text spans with an optional
+/// separator, then optionally unescape entities once and collapse CPython
+/// whitespace runs, all in one GIL-released pass.
 ///
 /// Not a sanitizer: the tag scan runs before the entity decode, so
 /// `&lt;script&gt;` survives as the literal text `<script>` in the output.
 /// Plain-text extraction with layout belongs to `tors.documents.to_text`.
 ///
 /// GIL model: the str-in surrogate-safe shape. `drop_elements` is validated
-/// under the GIL first (a bounded sequence walk that never reads `__len__`),
-/// the integer-string limit is read once when `unescape` is on, and the
+/// under the GIL while it is extracted (a bounded sequence walk that never
+/// reads `__len__`), `tag_separator` is narrowed to its closed set in the
+/// body, the integer-string limit is read once when `unescape` is on, and the
 /// strip/unescape/collapse pipeline runs under `py.detach`. The identity
 /// contract is the boundary's: the argument object comes back exactly when
 /// the output is byte-identical and the input was valid UTF-8; a
 /// surrogate-bearing input always returns a fresh valid-UTF-8 string.
+///
+/// The error order is the argument order: a bad `drop_elements` wins over a
+/// bad `tag_separator`, which wins over the integer-limit read, exactly like
+/// every other binding's extraction-order precedence.
 #[pyfunction]
-#[pyo3(signature = (text, *, drop_elements = None, unescape = true, collapse_whitespace = false))]
+#[pyo3(signature = (text, *, drop_elements = None, unescape = true, collapse_whitespace = false, tag_separator = ""))]
 pub fn strip_html_tags(
     py: Python<'_>,
     text: Bound<'_, PyString>,
-    drop_elements: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = parse_drop_elements)] drop_elements: Option<Vec<String>>,
     unescape: bool,
     collapse_whitespace: bool,
+    tag_separator: &str,
 ) -> PyResult<Py<PyAny>> {
-    let drop = parse_drop_elements(drop_elements)?;
+    let drop = drop_elements.map_or(DropElementSet::Default, DropElementSet::custom);
+    let tag_separator = parse_tag_separator(tag_separator)?;
     let limit = if unescape {
         current_int_max_str_digits(py)?
     } else {
@@ -44,7 +52,14 @@ pub fn strip_html_tags(
         py,
         text,
         move |s, _| {
-            html_impl::strip_html_tags_prepared(s, &drop, unescape, collapse_whitespace, limit)
+            html_impl::strip_html_tags_prepared(
+                s,
+                &drop,
+                unescape,
+                collapse_whitespace,
+                tag_separator,
+                limit,
+            )
         },
         |err| match replay_int_max_str_digits_error(py, &err) {
             Ok(err) => err,
@@ -53,11 +68,14 @@ pub fn strip_html_tags(
     )
 }
 
-/// Validate `drop_elements` under the GIL, before any native work runs:
-/// `None` selects the default set without walking anything, and every other
-/// shape iterates the sequence without ever reading `__len__` (a lying or
-/// unbounded sequence dies at [`html_impl::MAX_DROP_ELEMENTS`] as a catchable
-/// `ValueError`).
+/// The `drop_elements` extractor: validate it under the GIL before any native
+/// work runs. `None` (the omitted argument, or an explicit Python `None`)
+/// selects the default set without walking anything, and every other shape
+/// iterates the sequence without ever reading `__len__` (a lying or unbounded
+/// sequence dies at [`html_impl::MAX_DROP_ELEMENTS`] as a catchable
+/// `ValueError`). Extracting (rather than validating in the body) keeps the
+/// Python-visible error precedence in declaration order: this argument's
+/// errors are raised before `tag_separator` is even inspected.
 ///
 /// House convention: `TypeError` for a wrong Python type (a bare `str`,
 /// `bytes`, or `bytearray`, which are sequences of their own characters; a
@@ -65,10 +83,10 @@ pub fn strip_html_tags(
 /// malformed name, a lone-surrogate entry, or more than the cap). The name
 /// rule and the cap come from the Rust core, so the two surfaces cannot
 /// disagree.
-fn parse_drop_elements(drop_elements: Option<&Bound<'_, PyAny>>) -> PyResult<DropElementSet> {
-    let Some(items) = drop_elements else {
-        return Ok(DropElementSet::Default);
-    };
+fn parse_drop_elements(items: &Bound<'_, PyAny>) -> PyResult<Option<Vec<String>>> {
+    if items.is_none() {
+        return Ok(None);
+    }
     if items.is_instance_of::<PyString>()
         || items.is_instance_of::<PyBytes>()
         || items.is_instance_of::<PyByteArray>()
@@ -117,7 +135,23 @@ fn parse_drop_elements(drop_elements: Option<&Bound<'_, PyAny>>) -> PyResult<Dro
             )));
         }
     }
-    Ok(DropElementSet::custom(names))
+    Ok(Some(names))
+}
+
+/// Narrow `tag_separator`'s closed set. pyo3's `&str` extraction has already
+/// raised `TypeError` for a non-`str` and `UnicodeEncodeError` for a lone
+/// surrogate; only an unsupported separator is left. The message is fixed and
+/// does not echo the rejected value, avoiding arbitrary or control-character
+/// interpolation while keeping the accepted-set wording and `\n` escape stable.
+fn parse_tag_separator(tag_separator: &str) -> PyResult<TagSeparator> {
+    match tag_separator {
+        "" => Ok(TagSeparator::None),
+        " " => Ok(TagSeparator::Space),
+        "\n" => Ok(TagSeparator::Newline),
+        _ => Err(PyValueError::new_err(
+            "strip_html_tags() tag_separator must be one of ('', ' ', '\\n')",
+        )),
+    }
 }
 
 /// The running interpreter's integer string conversion limit for decimal

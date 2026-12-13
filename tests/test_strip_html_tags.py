@@ -2,7 +2,8 @@
 in one fixed three-stage pipeline.
 
 Stage 1 deletes tags, comments, declarations, and the subtrees of
-``drop_elements``. Stage 2 runs ``html_unescape``'s pass over the surviving
+``drop_elements``, optionally joining the surviving text spans with
+``tag_separator``. Stage 2 runs ``html_unescape``'s pass over the surviving
 text only, so an entity-encoded tag is never reparsed as markup and a decimal
 reference inside a dropped element or an attribute can never raise. Stage 3
 optionally collapses every run of CPython whitespace to one ASCII space,
@@ -190,6 +191,13 @@ class TestDropElements:
         for element in ("script", "style", "noscript", "svg", "template"):
             assert (
                 tors.strip_html_tags(f"<{element}>dropped</{element}>kept")
+                == "kept"
+            )
+            # The omitted argument and an explicit None are the same default.
+            assert (
+                tors.strip_html_tags(
+                    f"<{element}>dropped</{element}>kept", drop_elements=None
+                )
                 == "kept"
             )
 
@@ -411,6 +419,182 @@ class TestPipelineStages:
             sys.set_int_max_str_digits(original)
 
 
+class TestTagSeparator:
+    """``tag_separator`` joins surviving text spans across deletions.
+
+    Stage 1 inserts the separator once between two non-empty surviving spans
+    that one or more deleted markup spans separate: never leading, never
+    trailing, and a run of adjacent deletions coalescing into one separator.
+    Inline boundaries separate too, so ``"<b>Hel</b>lo"`` is ``"Hel lo"``.
+    """
+
+    def test_the_default_inserts_nothing(self) -> None:
+        assert tors.strip_html_tags("<b>Hel</b>lo") == "Hello"
+        assert tors.strip_html_tags("<b>Hel</b>lo", tag_separator="") == "Hello"
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("<p>Hello</p><p>World</p>", "Hello World"),
+            ("<div>Hello</div>", "Hello"),
+            ("a<br><br>b", "a b"),
+            ("before<script>x()</script>after", "before after"),
+            ("<script>x()</script>after", "after"),
+            ("<p>Hello</p>", "Hello"),
+            ("<p>Hello</p><p></p><p>World</p>", "Hello World"),
+            ("<b></b>", ""),
+            ("<!-- comment -->", ""),
+            ("a <b", "a <b"),
+            ("a<b>c<d", "a c<d"),
+            ("a<b>c<", "a c<"),
+            ("a<b>c<!--", "a c"),
+            ("<b>Hel</b>lo", "Hel lo"),
+            # The separator sits between two non-empty surviving spans, so
+            # trailing source whitespace is a span of its own.
+            ("a<b></b> ", "a  "),
+        ],
+        ids=[
+            "block-elements",
+            "single-block",
+            "adjacent-void-tags",
+            "dropped-subtree",
+            "leading-dropped-subtree",
+            "trailing-tag",
+            "empty-span-between-deletions",
+            "empty-element",
+            "comment-only",
+            "unterminated-tail",
+            "unterminated-tail-after-deletion",
+            "literal-angle-after-deletion",
+            "unterminated-comment-after-deletion",
+            "inline-boundary",
+            "trailing-source-span",
+        ],
+    )
+    def test_a_space_joins_surviving_spans(self, text: str, expected: str) -> None:
+        assert tors.strip_html_tags(text, tag_separator=" ") == expected
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("a<b>c</b>d", "a c d"),
+            ("a<!--x-->b", "a b"),
+            ("a<!DOCTYPE html>b", "a b"),
+            ('a<?xml version="1.0"?>b', "a b"),
+            ("a</>b", "a b"),
+            ("a<template>x</template>b", "a b"),
+            ("a<svg><circle/></svg>b", "a b"),
+        ],
+        ids=[
+            "tags",
+            "comment",
+            "declaration",
+            "bogus-comment",
+            "bare-end-tag",
+            "dropped-subtree",
+            "foreign-subtree",
+        ],
+    )
+    def test_every_deletion_class_separates(self, text: str, expected: str) -> None:
+        assert tors.strip_html_tags(text, tag_separator=" ") == expected
+
+    def test_the_separator_composes_with_custom_drop_elements(self) -> None:
+        text = "before<div>drop</div>after<script>keep</script>"
+        assert (
+            tors.strip_html_tags(text, drop_elements=["div"], tag_separator=" ")
+            == "before after keep"
+        )
+
+    def test_a_newline_stays_verbatim_until_the_collapse_stage(self) -> None:
+        assert (
+            tors.strip_html_tags("<p>Hello</p><p>World</p>", tag_separator="\n")
+            == "Hello\nWorld"
+        )
+        assert (
+            tors.strip_html_tags(
+                "<p>Hello</p><p>World</p>",
+                tag_separator="\n",
+                collapse_whitespace=True,
+            )
+            == "Hello World"
+        )
+
+    def test_source_whitespace_is_not_trimmed(self) -> None:
+        assert tors.strip_html_tags(" a<b>b", tag_separator=" ") == " a b"
+        assert tors.strip_html_tags("a<b></b> ", tag_separator=" ") == "a  "
+        assert tors.strip_html_tags("a<b> b", tag_separator=" ") == "a  b"
+        assert (
+            tors.strip_html_tags("a<b></b> ", tag_separator=" ", collapse_whitespace=True)
+            == "a "
+        )
+
+    def test_the_separator_rides_stage_one_before_the_entity_pass(self) -> None:
+        assert tors.strip_html_tags("a&amp;<b>b</b>", tag_separator=" ") == "a& b"
+        assert (
+            tors.strip_html_tags("a&amp;<b>b</b>", tag_separator=" ", unescape=False)
+            == "a&amp; b"
+        )
+
+    def test_multibyte_spans_join_cleanly(self) -> None:
+        assert (
+            tors.strip_html_tags("<p>caf\u00e9</p><p>\u4e16\u754c</p>", tag_separator=" ")
+            == "caf\u00e9 \u4e16\u754c"
+        )
+
+    def test_unchanged_text_still_returns_the_argument_object(self) -> None:
+        for text in ("plain prose", "x < y", "a <b", "", "   "):
+            assert tors.strip_html_tags(text, tag_separator=" ") is text
+
+    def test_a_separated_output_is_a_fresh_string(self) -> None:
+        text = "<b>Hel</b>lo"
+        out = tors.strip_html_tags(text, tag_separator=" ")
+        assert out == "Hel lo"
+        assert out is not text
+
+    @pytest.mark.parametrize("bad", [None, 1, b" ", [" "]], ids=["none", "int", "bytes", "list"])
+    def test_non_str_separators_are_type_errors(self, bad: object) -> None:
+        with pytest.raises(TypeError):
+            tors.strip_html_tags("x", tag_separator=bad)
+
+    def test_a_lone_surrogate_separator_is_a_unicode_error(self) -> None:
+        with pytest.raises(UnicodeEncodeError):
+            tors.strip_html_tags("x", tag_separator="\ud800")
+
+    @pytest.mark.parametrize("bad", ["\t", "  ", "\n\n", "\r\n", "|"])
+    def test_unsupported_separators_are_value_errors_with_a_fixed_message(
+        self, bad: str
+    ) -> None:
+        with pytest.raises(ValueError) as error:
+            tors.strip_html_tags("x", tag_separator=bad)
+        assert str(error.value) == (
+            "strip_html_tags() tag_separator must be one of ('', ' ', '\\n')"
+        ), "the message is fixed, stable, and never echoes the rejected value"
+
+    @pytest.mark.parametrize(
+        "bad_separator",
+        [None, 1, b" ", "\ud800", "bad"],
+        ids=["none", "int", "bytes", "surrogate", "unsupported"],
+    )
+    def test_drop_elements_errors_precede_separator_errors(
+        self, bad_separator: object
+    ) -> None:
+        with pytest.raises(ValueError, match="drop_elements") as error:
+            tors.strip_html_tags(
+                "x", drop_elements=["bad name"], tag_separator=bad_separator
+            )
+        assert type(error.value) is ValueError
+
+    def test_the_separator_is_validated_before_the_entity_limit_lookup(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def refuse() -> None:
+            raise AssertionError("sys.get_int_max_str_digits must not be read")
+
+        monkeypatch.setattr(sys, "get_int_max_str_digits", refuse)
+        with pytest.raises(ValueError, match="tag_separator"):
+            tors.strip_html_tags("x", tag_separator="bad")
+
+
 class TestIdentityAndSurrogates:
     @pytest.mark.parametrize(
         ("text", "kwargs"),
@@ -453,6 +637,13 @@ _HTML_ALPHABET = st.text(
     max_size=40,
 )
 
+# The same shapes without space or newline characters, so any separator in the
+# output is an inserted one.
+_SEPARATOR_FREE_HTML_ALPHABET = st.text(
+    alphabet=st.sampled_from(list("<>/!-\"'=abcdscripttemplatevgl")),
+    max_size=40,
+)
+
 
 def _is_subsequence(needle: str, haystack: str) -> bool:
     hay = iter(haystack)
@@ -469,10 +660,32 @@ class TestProperties:
     @given(text=_HTML_ALPHABET)
     @settings(max_examples=80, deadline=None)
     def test_deletion_never_grows_the_text_without_unescape(self, text: str) -> None:
-        out = tors.strip_html_tags(text, unescape=False, collapse_whitespace=False)
-        assert len(out) <= len(text)
-        assert _is_subsequence(out, text)
-        assert out.startswith(text.split("<", 1)[0])
+        leading = text.split("<", 1)[0]
+        base = tors.strip_html_tags(text, unescape=False, collapse_whitespace=False)
+        for separator in ("", " ", "\n"):
+            out = tors.strip_html_tags(
+                text, unescape=False, collapse_whitespace=False, tag_separator=separator
+            )
+            assert len(out) <= len(text), f"separator={separator!r}"
+            if separator == "":
+                assert out == base
+                assert _is_subsequence(out, text)
+            assert out.startswith(leading), f"separator={separator!r}"
+
+    @pytest.mark.parametrize("separator", [" ", "\n"], ids=["space", "newline"])
+    @given(text=_SEPARATOR_FREE_HTML_ALPHABET)
+    @settings(max_examples=80, deadline=None)
+    def test_an_inserted_separator_is_single_and_never_at_the_edges(
+        self, separator: str, text: str
+    ) -> None:
+        out = tors.strip_html_tags(text, unescape=False, tag_separator=separator)
+        base = tors.strip_html_tags(text, unescape=False)
+        assert not out.startswith(separator)
+        assert not out.endswith(separator)
+        assert (separator * 2) not in out
+        # Every separator in the output is an inserted one, so deleting
+        # them recovers the no-separator spelling exactly.
+        assert out.replace(separator, "") == base
 
     @given(text=_HTML_ALPHABET)
     @settings(max_examples=80, deadline=None)

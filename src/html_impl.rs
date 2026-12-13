@@ -490,11 +490,41 @@ pub const DEFAULT_DROP_ELEMENTS: [&str; 5] = ["noscript", "script", "style", "sv
 #[cfg(feature = "full")]
 pub const MAX_DROP_ELEMENTS: usize = 256;
 
+/// What to insert between two surviving text spans that a deleted markup span
+/// separates. The default, [`TagSeparator::None`], is the plain concatenation
+/// `strip_html_tags` has always produced.
+#[cfg(feature = "full")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TagSeparator {
+    /// No separator: adjacent surviving spans concatenate.
+    #[default]
+    None,
+    /// One ASCII space between surviving spans.
+    Space,
+    /// One newline between surviving spans.
+    Newline,
+}
+
+#[cfg(feature = "full")]
+impl TagSeparator {
+    /// The bytes to insert (empty for [`TagSeparator::None`]): at most one
+    /// byte, so a deletion of the shortest markup span (two bytes) still
+    /// shrinks the text.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Space => " ",
+            Self::Newline => "\n",
+        }
+    }
+}
+
 /// The knobs of [`strip_html_tags_with_options`]. The default is
 /// [`strip_html_tags`]'s shape: drop [`DEFAULT_DROP_ELEMENTS`], unescape once,
-/// keep whitespace as written. Construct it with [`Default`] and override the
-/// fields (the struct is non-exhaustive, so external code cannot build it with
-/// a literal).
+/// keep whitespace as written, insert no separator. Construct it with
+/// [`Default`] and override the fields (the struct is non-exhaustive, so
+/// external code cannot build it with a literal).
 #[cfg(feature = "full")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -508,6 +538,11 @@ pub struct StripHtmlOptions<'a> {
     /// Collapse every run of CPython whitespace to one ASCII space, with no
     /// implicit trim.
     pub collapse_whitespace: bool,
+    /// Insert this separator once between two surviving text spans that a
+    /// deleted tag, comment, declaration, or dropped subtree separates. Never
+    /// leading or trailing, and adjacent deletions coalesce into one
+    /// separator.
+    pub tag_separator: TagSeparator,
 }
 
 #[cfg(feature = "full")]
@@ -517,6 +552,7 @@ impl Default for StripHtmlOptions<'_> {
             drop_elements: None,
             unescape: true,
             collapse_whitespace: false,
+            tag_separator: TagSeparator::None,
         }
     }
 }
@@ -674,6 +710,7 @@ pub fn strip_html_tags_with_options<'a>(
         &drop,
         options.unescape,
         options.collapse_whitespace,
+        options.tag_separator,
         None,
     )
     .expect("no decimal limit set: the only error class is unreachable"))
@@ -689,6 +726,7 @@ pub(crate) fn strip_html_tags_prepared<'a>(
     drop: &DropElementSet,
     unescape: bool,
     collapse_whitespace: bool,
+    tag_separator: TagSeparator,
     max_decimal_digits: Option<usize>,
 ) -> Result<Cow<'a, str>, IntMaxStrDigits> {
     strip_html_tags_core(
@@ -696,6 +734,7 @@ pub(crate) fn strip_html_tags_prepared<'a>(
         drop,
         unescape,
         collapse_whitespace,
+        tag_separator,
         max_decimal_digits,
     )
 }
@@ -710,9 +749,10 @@ fn strip_html_tags_core<'a>(
     drop: &DropElementSet,
     unescape: bool,
     collapse_whitespace: bool,
+    tag_separator: TagSeparator,
     max_decimal_digits: Option<usize>,
 ) -> Result<Cow<'a, str>, IntMaxStrDigits> {
-    let mut current = strip_tags_only(text, drop);
+    let mut current = strip_tags_only(text, drop, tag_separator);
     if unescape {
         current = match unescape_checked(&current, max_decimal_digits)? {
             Cow::Borrowed(_) => current,
@@ -746,44 +786,104 @@ enum MarkupAt {
     Unterminated,
 }
 
-/// Stage 1: one strictly monotonic pass over `text`, deleting markup and drop
-/// subtrees. No `Vec`, no backtracking, no buffer until the first actual
-/// deletion; the scanner's own state is `O(1)`.
+/// Stage 1's output buffer: the surviving text spans, in order, with the
+/// separator inserted once between two non-empty spans that a deleted markup
+/// span separates. `O(1)` state beyond the output itself, and the buffer is
+/// allocated only once (on the first deletion or surviving span).
 #[cfg(feature = "full")]
-fn strip_tags_only<'a>(text: &'a str, drop: &DropElementSet) -> Cow<'a, str> {
+struct SpanJoiner<'separator> {
+    separator: &'separator str,
+    capacity: usize,
+    out: Option<String>,
+    has_emitted_text: bool,
+    pending_separator: bool,
+}
+
+#[cfg(feature = "full")]
+impl<'separator> SpanJoiner<'separator> {
+    fn new(separator: &'separator str, capacity: usize) -> Self {
+        Self {
+            separator,
+            capacity,
+            out: None,
+            has_emitted_text: false,
+            pending_separator: false,
+        }
+    }
+
+    /// Append one surviving span. An empty span (text between two adjacent
+    /// deletions, or a document that starts with markup) leaves the pending
+    /// flag alone, so a run of deletions coalesces into one separator and a
+    /// deletion before the first surviving span never leads.
+    fn push(&mut self, span: &str) {
+        if span.is_empty() {
+            return;
+        }
+        let out = self
+            .out
+            .get_or_insert_with(|| String::with_capacity(self.capacity));
+        if self.pending_separator {
+            out.push_str(self.separator);
+        }
+        out.push_str(span);
+        self.has_emitted_text = true;
+        self.pending_separator = false;
+    }
+
+    /// Record a deletion after the last surviving span: the next non-empty
+    /// span is separated from it. A deletion with no surviving span yet
+    /// allocates the buffer (the output is no longer a borrow) but leaves no
+    /// pending separator.
+    fn mark_deletion(&mut self) {
+        self.out
+            .get_or_insert_with(|| String::with_capacity(self.capacity));
+        self.pending_separator = self.has_emitted_text;
+    }
+
+    /// Append the final span and return the output: the source borrow when no
+    /// deletion occurred, the rebuilt buffer otherwise.
+    fn into_cow<'text>(mut self, source: &'text str, tail: &'text str) -> Cow<'text, str> {
+        if self.out.is_none() {
+            return Cow::Borrowed(source);
+        }
+        self.push(tail);
+        Cow::Owned(self.out.expect("a deletion allocated the buffer"))
+    }
+}
+
+/// Stage 1: one strictly monotonic pass over `text`, deleting markup and drop
+/// subtrees and joining the surviving spans with `separator`. No `Vec`, no
+/// backtracking, no buffer until the first actual deletion; the scanner's own
+/// state is `O(1)`.
+#[cfg(feature = "full")]
+fn strip_tags_only<'a>(
+    text: &'a str,
+    drop: &DropElementSet,
+    separator: TagSeparator,
+) -> Cow<'a, str> {
     let bytes = text.as_bytes();
     if memchr(b'<', bytes).is_none() {
         return Cow::Borrowed(text);
     }
-    let mut out: Option<String> = None;
+    let mut joiner = SpanJoiner::new(separator.as_str(), text.len());
     let mut last_emit = 0usize;
     let mut pos = 0usize;
     while let Some(offset) = memchr(b'<', &bytes[pos..]) {
         let lt = pos + offset;
         match scan_markup_at(bytes, lt, drop) {
             MarkupAt::Tag { end } => {
-                let out = out.get_or_insert_with(|| String::with_capacity(text.len()));
-                out.push_str(&text[last_emit..lt]);
+                joiner.push(&text[last_emit..lt]);
+                joiner.mark_deletion();
                 last_emit = end;
                 pos = end;
             }
             MarkupAt::Literal => pos = lt + 1,
-            MarkupAt::Unterminated => {
-                let Some(mut out) = out else {
-                    return Cow::Borrowed(text);
-                };
-                out.push_str(&text[last_emit..]);
-                return Cow::Owned(out);
-            }
+            // The unterminated tail is literal text: the final span below
+            // emits it and the pass ends.
+            MarkupAt::Unterminated => break,
         }
     }
-    match out {
-        None => Cow::Borrowed(text),
-        Some(mut out) => {
-            out.push_str(&text[last_emit..]);
-            Cow::Owned(out)
-        }
-    }
+    joiner.into_cow(text, &text[last_emit..])
 }
 
 /// Dispatch on the byte after `<`.
@@ -1392,6 +1492,20 @@ mod tests {
                 drop_elements: drop,
                 unescape,
                 collapse_whitespace: collapse,
+                ..StripHtmlOptions::default()
+            },
+        )
+        .expect("valid options")
+        .into_owned()
+    }
+
+    #[cfg(feature = "full")]
+    fn strip_separated(text: &str, separator: TagSeparator) -> String {
+        strip_html_tags_with_options(
+            text,
+            StripHtmlOptions {
+                tag_separator: separator,
+                ..StripHtmlOptions::default()
             },
         )
         .expect("valid options")
@@ -1566,6 +1680,94 @@ mod tests {
 
     #[cfg(feature = "full")]
     #[test]
+    fn a_separator_joins_surviving_spans_once_per_deletion_run() {
+        let space = TagSeparator::Space;
+        assert_eq!(
+            strip_separated("<p>Hello</p><p>World</p>", space),
+            "Hello World"
+        );
+        assert_eq!(strip_separated("<div>Hello</div>", space), "Hello");
+        // Adjacent deletions and dropped subtrees coalesce into one separator.
+        assert_eq!(strip_separated("a<br><br>b", space), "a b");
+        assert_eq!(
+            strip_separated("before<script>x()</script>after", space),
+            "before after"
+        );
+        assert_eq!(
+            strip_separated("<p>Hello</p><p></p><p>World</p>", space),
+            "Hello World"
+        );
+        // No leading or trailing separator.
+        assert_eq!(strip_separated("<script>x()</script>after", space), "after");
+        assert_eq!(strip_separated("<p>Hello</p>", space), "Hello");
+        assert_eq!(strip_separated("<b></b>", space), "");
+        assert_eq!(strip_separated("<!-- comment -->", space), "");
+        // Every deletion class separates: tags, comments, declarations, bogus
+        // comments, the bare `</>`, and dropped subtrees.
+        assert_eq!(strip_separated("a<b>c</b>d", space), "a c d");
+        assert_eq!(strip_separated("a<!--x-->b", space), "a b");
+        assert_eq!(strip_separated("a<!DOCTYPE html>b", space), "a b");
+        assert_eq!(strip_separated("a<?xml version='1.0'?>b", space), "a b");
+        assert_eq!(strip_separated("a</>b", space), "a b");
+        assert_eq!(strip_separated("a<template>x</template>b", space), "a b");
+        // Literal `<` runs and unterminated tags are text, not boundaries.
+        assert_eq!(strip_separated("a < b", space), "a < b");
+        assert_eq!(strip_separated("a <b", space), "a <b");
+        // The separator is inserted before the entity pass and the collapse.
+        assert_eq!(strip_separated("a&amp;<b>b</b>", space), "a& b");
+        assert_eq!(
+            strip_separated("<p>Hello</p><p>World</p>", TagSeparator::Newline),
+            "Hello\nWorld"
+        );
+        let collapsed = strip_html_tags_with_options(
+            "<p>Hello</p><p>World</p>",
+            StripHtmlOptions {
+                tag_separator: TagSeparator::Newline,
+                collapse_whitespace: true,
+                ..StripHtmlOptions::default()
+            },
+        )
+        .expect("valid options");
+        assert_eq!(collapsed, "Hello World");
+        // The default and the explicit no-separator spelling agree.
+        assert_eq!(strip_separated("<b>Hel</b>lo", TagSeparator::None), "Hello");
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn a_separator_never_breaks_the_borrow_or_the_deletion_only_bound() {
+        // No deletion: the input still borrows, exactly like the default.
+        for separator in [
+            TagSeparator::None,
+            TagSeparator::Space,
+            TagSeparator::Newline,
+        ] {
+            let options = StripHtmlOptions {
+                tag_separator: separator,
+                ..StripHtmlOptions::default()
+            };
+            assert!(matches!(
+                strip_html_tags_with_options("a <b", options).expect("valid options"),
+                Cow::Borrowed("a <b")
+            ));
+        }
+        // The shortest deletable span is two bytes and the longest separator
+        // is one, so a deletion-only pass never grows the text.
+        for separator in [TagSeparator::Space, TagSeparator::Newline] {
+            for text in ["a</>b", "a<></>b", "<p>a</p><p>b</p>", "a<!b"] {
+                let options = StripHtmlOptions {
+                    unescape: false,
+                    tag_separator: separator,
+                    ..StripHtmlOptions::default()
+                };
+                let out = strip_html_tags_with_options(text, options).expect("valid options");
+                assert!(out.len() <= text.len(), "{text:?} grew: {out:?}");
+            }
+        }
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
     fn the_pipeline_order_is_strip_then_unescape_then_collapse() {
         assert_eq!(strip("<b>&amp;</b>"), "&");
         // The tag scan runs before the decode, so encoded markup survives as
@@ -1584,9 +1786,8 @@ mod tests {
             strip_html_tags_with_options(
                 "a b",
                 StripHtmlOptions {
-                    drop_elements: None,
-                    unescape: true,
                     collapse_whitespace: true,
+                    ..StripHtmlOptions::default()
                 }
             )
             .expect("valid options"),
@@ -1599,13 +1800,16 @@ mod tests {
     fn the_over_limit_ref_error_only_reaches_surviving_text() {
         let over = format!("&#{};", "9".repeat(8));
         let drop = DropElementSet::Default;
-        assert!(strip_html_tags_core(&over, &drop, true, false, Some(4)).is_err());
+        assert!(
+            strip_html_tags_core(&over, &drop, true, false, TagSeparator::None, Some(4)).is_err()
+        );
         assert_eq!(
             strip_html_tags_core(
                 &format!("<script>{over}</script>ok"),
                 &drop,
                 true,
                 false,
+                TagSeparator::None,
                 Some(4)
             )
             .expect("the dropped ref never reaches unescape")
@@ -1618,6 +1822,7 @@ mod tests {
                 &drop,
                 true,
                 false,
+                TagSeparator::None,
                 Some(4)
             )
             .expect("an attribute ref never reaches unescape")
@@ -1635,7 +1840,7 @@ mod tests {
                 StripHtmlOptions {
                     drop_elements: Some(&["div", "not a name"]),
                     unescape: true,
-                    collapse_whitespace: false,
+                    ..StripHtmlOptions::default()
                 }
             ),
             Err(StripHtmlConfigError::InvalidDropElement { index: 1 })
@@ -1647,7 +1852,7 @@ mod tests {
                 StripHtmlOptions {
                     drop_elements: Some(&too_many),
                     unescape: true,
-                    collapse_whitespace: false,
+                    ..StripHtmlOptions::default()
                 }
             ),
             Err(StripHtmlConfigError::TooManyDropElements {
