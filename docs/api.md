@@ -2556,19 +2556,37 @@ argument-materialization class at all.
 ## `tors.b64_encode_bytes`
 
 ```python
-def b64_encode_bytes(raw: bytes) -> str: ...
+def b64_encode_bytes(raw: bytes, *, urlsafe: bool = False, padding: bool = True) -> str: ...
 ```
 
 `base64.b64encode(raw).decode("ascii")` (RFC 4648 standard alphabet, padded), for
 content-addressing paths that today hold the GIL for the whole encode. The argument
 contract matches the bytes-in surface (exactly `bytes`).
 
+`urlsafe=True` emits RFC 4648 §5's URL- and filename-safe alphabet
+(`base64.urlsafe_b64encode`'s `-`/`_` in place of `+`/`/`), and `padding=False`
+omits the trailing `=` (`base64.b64encode(raw).decode("ascii").rstrip("=")`). The
+two axes are independent, so all four alphabet/padding combinations are available:
+
+```python
+tors.b64_encode_bytes(b"\xfb\xff\xbf")
+# "+/+/"
+tors.b64_encode_bytes(b"\xfb\xff\xbf", urlsafe=True)
+# "-_-_"
+tors.b64_encode_bytes(b"foob")
+# "Zm9vYg=="
+tors.b64_encode_bytes(b"foob", padding=False)
+# "Zm9vYg"
+```
+
 **Async**: `await tors.aio.b64_encode_bytes(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
 
 ## `tors.b64_decode`
 
 ```python
-def b64_decode(s: str, *, validate: bool = True) -> bytes: ...
+def b64_decode(
+    s: str, *, validate: bool = True, urlsafe: bool = False, padding: bool = True
+) -> bytes: ...
 ```
 
 `base64.b64decode(s, validate=...)` over ASCII strings: same decoded bytes, same
@@ -2585,6 +2603,28 @@ to run under (older CPython patch releases before gh-145264 are documented
 divergences). `validate=True` is the default (decode-side callers want invalid input
 to fail loudly); a non-ASCII `str` (including one holding lone surrogates) raises the
 stdlib's own plain `ValueError`; non-`str` input raises `TypeError`.
+
+`urlsafe=True` reads RFC 4648 §5's alphabet (`-`/`_` accepted; in strict mode `+`/`/`
+raise the same `binascii.Error` as any other non-alphabet character). `padding=False`
+also accepts a wholly unpadded final quad beside the canonical padded spelling:
+
+```python
+tors.b64_decode("Zm9vYg", padding=False)
+# b'foob'
+tors.b64_decode("Zg", padding=False)
+# b'f'
+tors.b64_decode("-_8", urlsafe=True, padding=False)
+# b'\xfb\xff'
+```
+
+Partial padding stays an error in every mode (`'Zg='` → `Incorrect padding`), as does
+a 1-mod-4 length (`'Z'` → the length error), and the default `padding=True` rejects
+an unpadded string exactly as `base64.b64decode` does. The stdlib has no padding
+switch, and its `urlsafe_b64decode` is only a lenient translated-alphabet wrapper,
+so the two decoding axes are pinned by RFC 4648 vectors, round-trip symmetry, and
+cross-alphabet rejection rather than the row-for-row stdlib comparison the default
+spelling has; the four `(urlsafe, padding)` combinations each round-trip their own
+encoder output.
 
 **Async**: `await tors.aio.b64_decode(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
 

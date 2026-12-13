@@ -555,6 +555,19 @@ class TestApiReferenceExamples:
             == "line oneline two"
         )
 
+    def test_b64_codec_examples(self) -> None:
+        # docs/api.md's b64_encode_bytes and b64_decode sections: the four
+        # encode modes' literals and the three decode-mode literals the
+        # sections show, pinned byte-exact. The default-mode literals are
+        # the unchanged stdlib parity spellings.
+        assert tors.b64_encode_bytes(b"foob") == "Zm9vYg=="
+        assert tors.b64_encode_bytes(b"foob", padding=False) == "Zm9vYg"
+        assert tors.b64_encode_bytes(b"\xfb\xff\xbf") == "+/+/"
+        assert tors.b64_encode_bytes(b"\xfb\xff\xbf", urlsafe=True) == "-_-_"
+        assert tors.b64_decode("Zm9vYg", padding=False) == b"foob"
+        assert tors.b64_decode("Zg", padding=False) == b"f"
+        assert tors.b64_decode("-_8", urlsafe=True, padding=False) == b"\xfb\xff"
+
     def test_strip_unstorable_examples(self) -> None:
         # docs/api.md's strip_unstorable section, pinned byte-exact: the
         # storable-and-unchanged literal keeps object identity, and the

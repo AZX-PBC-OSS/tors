@@ -1,4 +1,5 @@
-//! RFC 4648 standard-alphabet base64 of raw bytes: the pure-Rust core of
+//! RFC 4648 base64 of raw bytes (standard and URL-safe alphabets, padded or
+//! unpadded): the pure-Rust core of
 //! `tors.b64_encode_bytes` (an OCR content-addressing path: ~150ms of GIL-held
 //! `base64.b64encode` at a 100MB document cap, the measured motivating case) and
 //! `tors.b64_decode`
@@ -9,6 +10,21 @@
 //! over arbitrary bytes, pinned over hypothesis-binary and an exhaustive
 //! every-byte-value sweep on the Python side (tests/test_b64.py); the RFC 4648
 //! §10 vectors below pin the same semantics crate-side without the stdlib.
+//!
+//! [`encode_with_options`] and [`decode_with_options`] add the two independent
+//! axes RFC 4648 defines on top of that default: the alphabet (§4 standard vs
+//! §5 URL-safe, which differ only in the symbols for 6-bit values 62 and 63) and
+//! padding (encode: emit `=` or not; decode: require canonical padding or also
+//! accept a wholly unpadded final quad). [`EncodeOptions::default`] and
+//! [`DecodeOptions::default`] reproduce [`encode`] and [`decode`] exactly, so
+//! the original pair is a spelling of the defaulted options, not a second
+//! implementation. The stdlib is the encode-side oracle in all four modes
+//! (`base64.b64encode` / `base64.urlsafe_b64encode`, with the trailing `=`
+//! stripped for the unpadded spelling); the stdlib's decode has no padding
+//! switch and its `urlsafe_b64decode` is a lenient translated-alphabet wrapper,
+//! so the decode-side modes are pinned by the RFC 4648 vectors, literal
+//! batteries, cross-alphabet rejection, and four-way round-trip symmetry
+//! (tests/test_b64_decode.py).
 //!
 //! Decode parity contract: `tors.b64_decode(s, validate=...)` is
 //! `base64.b64decode(s, validate=...)` over ASCII strings (results, raised
@@ -67,14 +83,115 @@
 
 use base64::Engine;
 
+/// The base64 alphabet: RFC 4648 §4 (standard) or §5 (URL- and filename-safe).
+///
+/// The two alphabets differ only in the symbols for 6-bit values 62 and 63
+/// (`+`/`/` against `-`/`_`); indices 0..=61 are identical.
+///
+/// `#[non_exhaustive]`: RFC 4648 defines no third alphabet, but a later
+/// addition is additive rather than a SemVer break.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Alphabet {
+    /// `A-Z a-z 0-9 + /`: what `base64.b64encode` emits.
+    #[default]
+    Standard,
+    /// `A-Z a-z 0-9 - _`: what `base64.urlsafe_b64encode` emits, safe to place
+    /// verbatim in a URL path/query or a JWT segment.
+    UrlSafe,
+}
+
+/// Whether a decode requires the canonical `=` padding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DecodePadding {
+    /// Every final quad must be complete: fully padded (`"Zg=="`) or full
+    /// (`"Zm9v"`). An unpadded tail (`"Zg"`, `"Zm9vYg"`) is
+    /// [`DecodeError::IncorrectPadding`], exactly as the stdlib rejects it.
+    #[default]
+    Required,
+    /// Also accept a wholly unpadded final quad (`"Zg"`, `"Zm9vYg"`), beside
+    /// the canonical padded spelling. Partial padding (`"Zg="`) stays
+    /// [`DecodeError::IncorrectPadding`] and a 1-mod-4 length stays
+    /// [`DecodeError::InvalidCharCount`]: only omitted padding is added.
+    Optional,
+}
+
+/// The knobs of [`encode_with_options`].
+///
+/// Construct it with [`Default`] and override the fields: the struct is
+/// non-exhaustive, so other crates cannot build it with a literal (additive
+/// fields stay SemVer-safe).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EncodeOptions {
+    /// Which of RFC 4648's two 64-symbol alphabets to emit.
+    pub alphabet: Alphabet,
+    /// Emit the canonical `=` padding (every output length is a multiple of
+    /// 4), or omit it (RFC 4648 §3.2's unused-bit count becomes implicit).
+    pub padding: bool,
+}
+
+impl Default for EncodeOptions {
+    fn default() -> Self {
+        Self {
+            alphabet: Alphabet::Standard,
+            padding: true,
+        }
+    }
+}
+
+/// The knobs of [`decode_with_options`].
+///
+/// Construct it with [`Default`] and override the fields (non-exhaustive, same
+/// additive-safety rule as [`EncodeOptions`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DecodeOptions {
+    /// Reject any non-alphabet character instead of discarding it, and classify
+    /// structural padding errors: [`decode`]'s `strict` argument.
+    pub strict: bool,
+    /// Which alphabet the symbols are read from.
+    pub alphabet: Alphabet,
+    /// Whether the canonical `=` padding is required.
+    pub padding: DecodePadding,
+}
+
+impl Default for DecodeOptions {
+    fn default() -> Self {
+        Self {
+            strict: true,
+            alphabet: Alphabet::Standard,
+            padding: DecodePadding::Required,
+        }
+    }
+}
+
 /// RFC 4648 standard-alphabet, padded base64 of `raw`, exactly
-/// `base64.b64encode(raw).decode("ascii")`. The base64 crate's preconfigured
-/// `STANDARD` engine is precisely this combination (standard alphabet + `PAD`),
-/// verified in its source for both 0.22 and 0.23 (the 0.23 release notes list no
-/// encode-side changes), so there is nothing of our own to get wrong here: the
-/// parity pins in tests/test_b64.py are the contract's proof.
+/// `base64.b64encode(raw).decode("ascii")`: [`encode_with_options`] under
+/// [`EncodeOptions::default`]. The base64 crate's preconfigured `STANDARD`
+/// engine is precisely this combination (standard alphabet + `PAD`), verified in
+/// its source for both 0.22 and 0.23 (the 0.23 release notes list no encode-side
+/// changes), so there is nothing of our own to get wrong here: the parity pins in
+/// tests/test_b64.py are the contract's proof.
 pub fn encode(raw: &[u8]) -> String {
-    base64::engine::general_purpose::STANDARD.encode(raw)
+    encode_with_options(raw, EncodeOptions::default())
+}
+
+/// `raw` encoded under `options`: one of the base64 crate's four preconfigured
+/// engines (the two alphabets crossed with padding on/off), each of which is
+/// the corresponding stdlib expression (`base64.b64encode`,
+/// `base64.urlsafe_b64encode`, and the same output with the trailing `=`
+/// stripped).
+pub fn encode_with_options(raw: &[u8], options: EncodeOptions) -> String {
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    let engine = match (options.alphabet, options.padding) {
+        (Alphabet::Standard, true) => &STANDARD,
+        (Alphabet::Standard, false) => &STANDARD_NO_PAD,
+        (Alphabet::UrlSafe, true) => &URL_SAFE,
+        (Alphabet::UrlSafe, false) => &URL_SAFE_NO_PAD,
+    };
+    engine.encode(raw)
 }
 
 /// The error shapes of CPython's post-gh-145264 `binascii.a2b_base64`: one
@@ -105,8 +222,10 @@ pub enum DecodeError {
     /// the emitted bytes' complete quads × 4 + 1. Post-fix this is also where
     /// a strict pad at quad position 1 lands (`Z=g=`, `Z==g=`).
     InvalidCharCount(usize),
-    /// End of input with 2 or 3 data chars in the final quad whose pads do
-    /// not complete it (both modes): "Incorrect padding".
+    /// End of input with 2 or 3 data chars in the final quad whose present
+    /// pads do not complete it (both modes): "Incorrect padding". Under
+    /// [`DecodePadding::Optional`] that is a *partially* padded tail only; a
+    /// wholly unpadded tail is accepted.
     IncorrectPadding,
 }
 
@@ -131,11 +250,19 @@ impl DecodeError {
     }
 }
 
-/// The a2b decode table (value 0..=63 for the standard alphabet, 0xFF for
-/// everything else), built as a const fn so the alphabet appears literally
-/// (a hand-written 256-entry table is the classic place to mistype one entry).
-const fn a2b_table() -> [u8; 256] {
-    let alphabet: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+/// RFC 4648 §4: the standard 64-symbol alphabet.
+const STANDARD_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// RFC 4648 §5: the URL- and filename-safe 64-symbol alphabet, identical to
+/// [`STANDARD_ALPHABET`] except for the last two symbols (`-`/`_`).
+const URL_SAFE_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// The a2b decode table (value 0..=63 for `alphabet`, 0xFF for everything
+/// else), built as a const fn so each alphabet appears literally (a hand-written
+/// 256-entry table is the classic place to mistype one entry).
+const fn a2b_table(alphabet: &[u8; 64]) -> [u8; 256] {
     let mut table = [0xFFu8; 256];
     let mut i = 0;
     while i < 64 {
@@ -145,15 +272,35 @@ const fn a2b_table() -> [u8; 256] {
     table
 }
 
-static A2B_TABLE: [u8; 256] = a2b_table();
+static A2B_STANDARD_TABLE: [u8; 256] = a2b_table(STANDARD_ALPHABET);
+static A2B_URLSAFE_TABLE: [u8; 256] = a2b_table(URL_SAFE_ALPHABET);
 
 /// A line-for-line port of the post-gh-145264 `binascii_a2b_base64_impl`
 /// (Modules/binascii.c, CPython 3.13/3.14 branches); see the module docs for
 /// the parity contract and the retarget's security rationale. The caller
 /// guarantees `s` is ASCII (the pyo3 wrapper enforces `base64.b64decode`'s
-/// str contract first), so bytes == chars here.
+/// str contract first), so bytes == chars here. [`decode_with_options`] under
+/// [`DecodeOptions::default`]: standard alphabet, canonical padding required.
 pub fn decode(s: &str, strict: bool) -> Result<Vec<u8>, DecodeError> {
+    decode_with_options(
+        s,
+        DecodeOptions {
+            strict,
+            ..DecodeOptions::default()
+        },
+    )
+}
+
+/// `s` decoded under `options`: the same machine as [`decode`], reading the
+/// alphabet's a2b table and only relaxing the end-of-input padding check when
+/// [`DecodePadding::Optional`] asks for it.
+pub fn decode_with_options(s: &str, options: DecodeOptions) -> Result<Vec<u8>, DecodeError> {
     let ascii = s.as_bytes();
+    let table: &[u8; 256] = match options.alphabet {
+        Alphabet::Standard => &A2B_STANDARD_TABLE,
+        Alphabet::UrlSafe => &A2B_URLSAFE_TABLE,
+    };
+    let strict = options.strict;
     let mut out: Vec<u8> = Vec::with_capacity(ascii.len() / 4 * 3 + 3);
     let mut quad_pos: usize = 0;
     let mut leftchar: u8 = 0;
@@ -188,7 +335,7 @@ pub fn decode(s: &str, strict: bool) -> Result<Vec<u8>, DecodeError> {
             });
         }
 
-        let val = A2B_TABLE[ch as usize];
+        let val = table[ch as usize];
         if val >= 64 {
             if strict {
                 return Err(DecodeError::OnlyBase64Data);
@@ -239,8 +386,14 @@ pub fn decode(s: &str, strict: bool) -> Result<Vec<u8>, DecodeError> {
         return Err(DecodeError::InvalidCharCount(out.len() / 3 * 4 + 1));
     }
     if quad_pos != 0 && quad_pos + pads < 4 {
-        // Quad positions 2/3 whose pads do not complete the quad.
-        return Err(DecodeError::IncorrectPadding);
+        // Quad positions 2/3 whose pads do not complete the quad: an
+        // unpadded tail under `DecodePadding::Optional` is the one accepted
+        // shape (its 2 or 3 symbols already emitted every complete byte), so
+        // only a partial pad keeps this an error. A 1-mod-4 tail was handled
+        // above, in both padding modes.
+        if options.padding == DecodePadding::Required || pads != 0 {
+            return Err(DecodeError::IncorrectPadding);
+        }
     }
     Ok(out)
 }
@@ -507,5 +660,229 @@ mod tests {
             decode(&"=".repeat(300), true),
             Err(DecodeError::LeadingPadding)
         );
+    }
+
+    // --- the two orthogonal option axes: alphabet (§4/§5) and padding ---
+
+    /// The two alphabet-distinguishing 6-bit values: 62 and 63, `+`/`/` in the
+    /// standard alphabet and `-`/`_` in the URL-safe one.
+    const ALPHABET_PROBE: &[u8] = b"\xfb\xff\xbf";
+
+    fn options(urlsafe: bool, padding: bool) -> EncodeOptions {
+        EncodeOptions {
+            alphabet: if urlsafe {
+                Alphabet::UrlSafe
+            } else {
+                Alphabet::Standard
+            },
+            padding,
+        }
+    }
+
+    #[test]
+    fn encode_with_options_selects_the_expected_alphabet_and_padding() {
+        // RFC 4648 §10's shared vectors (identical under both alphabets) plus a
+        // probe that lands on values 62/63, where the alphabets differ.
+        let vectors: &[(&[u8], &str, &str, &str, &str)] = &[
+            (b"", "", "", "", ""),
+            (b"f", "Zg==", "Zg", "Zg==", "Zg"),
+            (b"fo", "Zm8=", "Zm8", "Zm8=", "Zm8"),
+            (b"foo", "Zm9v", "Zm9v", "Zm9v", "Zm9v"),
+            (b"foob", "Zm9vYg==", "Zm9vYg", "Zm9vYg==", "Zm9vYg"),
+        ];
+        // The probe's spellings are written out separately: its point is the
+        // two-symbol difference, which a shared vector row would hide.
+        assert_eq!(
+            encode_with_options(ALPHABET_PROBE, options(false, true)),
+            "+/+/"
+        );
+        assert_eq!(
+            encode_with_options(ALPHABET_PROBE, options(false, false)),
+            "+/+/"
+        );
+        assert_eq!(
+            encode_with_options(ALPHABET_PROBE, options(true, true)),
+            "-_-_"
+        );
+        assert_eq!(
+            encode_with_options(ALPHABET_PROBE, options(true, false)),
+            "-_-_"
+        );
+        for &(raw, standard_pad, standard_no_pad, urlsafe_pad, urlsafe_no_pad) in vectors {
+            assert_eq!(encode_with_options(raw, options(false, true)), standard_pad);
+            assert_eq!(
+                encode_with_options(raw, options(false, false)),
+                standard_no_pad
+            );
+            assert_eq!(encode_with_options(raw, options(true, true)), urlsafe_pad);
+            assert_eq!(
+                encode_with_options(raw, options(true, false)),
+                urlsafe_no_pad
+            );
+        }
+    }
+
+    #[test]
+    fn default_options_reproduce_the_original_pair() {
+        for length in 0..=64u32 {
+            let raw: Vec<u8> = (0..length).map(|i| ((i * 251 + 7) % 256) as u8).collect();
+            let encoded = encode(&raw);
+            assert_eq!(encoded, encode_with_options(&raw, EncodeOptions::default()));
+            assert_eq!(
+                decode(&encoded, true),
+                decode_with_options(&encoded, DecodeOptions::default())
+            );
+        }
+        for s in ["Zm9v!", "Zg", "Zg==Z"] {
+            assert_eq!(
+                decode(s, true),
+                decode_with_options(s, DecodeOptions::default()),
+                "default options changed strict/padding behavior for {s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_reads_each_alphabet_and_rejects_the_other() {
+        // Each alphabet decodes its own symbols; the other alphabet's 62/63
+        // symbols are non-alphabet characters, so strict mode classifies them
+        // and lenient mode discards them (all four are non-alphabet here, so
+        // nothing is left to decode).
+        let urlsafe = DecodeOptions {
+            alphabet: Alphabet::UrlSafe,
+            ..DecodeOptions::default()
+        };
+        assert_eq!(
+            decode_with_options("-_-_", urlsafe),
+            Ok(ALPHABET_PROBE.to_vec())
+        );
+        assert_eq!(
+            decode_with_options("+/+/", urlsafe),
+            Err(DecodeError::OnlyBase64Data)
+        );
+        assert_eq!(decode("-_-_", true), Err(DecodeError::OnlyBase64Data));
+        assert_eq!(decode("+/+/", true), Ok(ALPHABET_PROBE.to_vec()));
+        let lenient_urlsafe = DecodeOptions {
+            strict: false,
+            ..urlsafe
+        };
+        assert_eq!(decode_with_options("+/+/", lenient_urlsafe), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn optional_padding_accepts_a_whole_unpadded_tail() {
+        let optional = DecodeOptions {
+            padding: DecodePadding::Optional,
+            ..DecodeOptions::default()
+        };
+        let cases: &[(&str, &[u8])] = &[
+            ("", b""),
+            ("Zg", b"f"),
+            ("Zm8", b"fo"),
+            ("Zm9vYg", b"foob"),
+            ("Zm9vYmE", b"fooba"),
+            // Non-canonical trailing bits stay accepted, as in `Zh==`.
+            ("Zh", b"f"),
+            // The canonically padded spellings are accepted beside them.
+            ("Zg==", b"f"),
+            ("Zm9vYg==", b"foob"),
+            ("Zm9vYmE=", b"fooba"),
+        ];
+        for &(s, expected) in cases {
+            assert_eq!(
+                decode_with_options(s, optional),
+                Ok(expected.to_vec()),
+                "for {s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn optional_padding_still_rejects_partial_padding_and_one_mod_four() {
+        let optional = DecodeOptions {
+            padding: DecodePadding::Optional,
+            ..DecodeOptions::default()
+        };
+        for &(s, ref expected) in &[
+            ("Zg=", DecodeError::IncorrectPadding),
+            ("Zm9vYg=", DecodeError::IncorrectPadding),
+            ("Z", DecodeError::InvalidCharCount(1)),
+            ("Zm9vY", DecodeError::InvalidCharCount(5)),
+            ("Z==", DecodeError::InvalidCharCount(1)),
+        ] {
+            assert_eq!(
+                decode_with_options(s, optional),
+                Err(expected.clone()),
+                "for {s:?}"
+            );
+        }
+        // Optional padding is not an escape hatch from the structural checks:
+        // every strict padding classification keeps firing in strict mode, and
+        // the lenient mode keeps its own two end-of-input errors.
+        for &(s, ref expected) in &[
+            ("====", DecodeError::LeadingPadding),
+            ("Zm9v=", DecodeError::ExcessPadding),
+            ("Zg===", DecodeError::ExcessPadding),
+            ("Zg=g", DecodeError::DiscontinuousPadding),
+            ("Zg==Z", DecodeError::ExcessDataAfterPadding),
+        ] {
+            assert_eq!(
+                decode_with_options(s, optional),
+                Err(expected.clone()),
+                "for {s:?}"
+            );
+        }
+        let lenient_optional = DecodeOptions {
+            strict: false,
+            ..optional
+        };
+        assert_eq!(
+            decode_with_options("Zg=", lenient_optional),
+            Err(DecodeError::IncorrectPadding)
+        );
+        assert_eq!(
+            decode_with_options("Zm9vY", lenient_optional),
+            Err(DecodeError::InvalidCharCount(5))
+        );
+    }
+
+    #[test]
+    fn every_mode_round_trips_its_own_output() {
+        for length in 0..=64u32 {
+            let raw: Vec<u8> = (0..length).map(|i| ((i * 131 + 29) % 256) as u8).collect();
+            for &urlsafe in &[false, true] {
+                for &padding in &[true, false] {
+                    let encoded = encode_with_options(&raw, options(urlsafe, padding));
+                    let optional = DecodeOptions {
+                        alphabet: if urlsafe {
+                            Alphabet::UrlSafe
+                        } else {
+                            Alphabet::Standard
+                        },
+                        padding: DecodePadding::Optional,
+                        ..DecodeOptions::default()
+                    };
+                    // Optional accepts both spellings, so every encoder output
+                    // round-trips under it; Required is exercised on the
+                    // padded output it demands.
+                    assert_eq!(
+                        decode_with_options(&encoded, optional),
+                        Ok(raw.clone()),
+                        "urlsafe={urlsafe} padding={padding} len={length} optional"
+                    );
+                    if padding {
+                        let required = DecodeOptions {
+                            padding: DecodePadding::Required,
+                            ..optional
+                        };
+                        assert_eq!(
+                            decode_with_options(&encoded, required),
+                            Ok(raw.clone()),
+                            "urlsafe={urlsafe} padding={padding} len={length} required"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

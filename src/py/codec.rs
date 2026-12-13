@@ -114,9 +114,22 @@ pub fn finalize_utf8(py: Python<'_>, raw: &[u8], errors: &str) -> PyResult<(Py<P
 /// the same zero-copy `PyBytes` slice and the only GIL-held residue is the
 /// marshalling of the (4/3-sized, ASCII) output string. See the crate GIL model
 /// above.
-#[pyfunction]
-pub fn b64_encode_bytes(py: Python<'_>, raw: &[u8]) -> String {
-    py.detach(|| b64_impl::encode(raw))
+///
+/// `urlsafe=True` switches to RFC 4648 §5's alphabet (`base64.urlsafe_b64encode`'s
+/// `-`/`_` for values 62/63), and `padding=False` omits the trailing `=`
+/// (`base64.b64encode(raw).decode("ascii").rstrip("=")`). The two axes are
+/// independent; the combinations are pinned against the stdlib in tests/test_b64.py.
+#[pyfunction(signature = (raw, *, urlsafe = false, padding = true))]
+pub fn b64_encode_bytes(py: Python<'_>, raw: &[u8], urlsafe: bool, padding: bool) -> String {
+    let options = b64_impl::EncodeOptions {
+        alphabet: if urlsafe {
+            b64_impl::Alphabet::UrlSafe
+        } else {
+            b64_impl::Alphabet::Standard
+        },
+        padding,
+    };
+    py.detach(|| b64_impl::encode_with_options(raw, options))
 }
 
 /// Raise the real `binascii.Error`, the exact class `base64.b64decode` raises,
@@ -170,8 +183,22 @@ fn binascii_error(py: Python<'_>, message: String) -> PyErr {
 /// mid-conversion, propagates unchanged). `validate=True` is the default,
 /// the v0.3 spec's signature rather than the stdlib's `False`, since decode-side callers
 /// want invalid input to fail loudly.
-#[pyfunction(signature = (s, *, validate = true))]
-pub fn b64_decode(py: Python<'_>, s: Bound<'_, PyString>, validate: bool) -> PyResult<Py<PyAny>> {
+///
+/// `urlsafe=True` reads RFC 4648 §5's alphabet instead of §4's (`-`/`_` accepted,
+/// `+`/`/` rejected as non-alphabet in strict mode), and `padding=False` also
+/// accepts a wholly unpadded final quad (`"Zg"`, `"Zm9vYg"`) while still
+/// rejecting partial padding (`"Zg="`) and a 1-mod-4 length. The stdlib has no
+/// padding switch, so these modes' contract is pinned by RFC 4648 vectors and
+/// four-way round-trip symmetry in tests/test_b64_decode.py. Non-`bool` values
+/// for any of these keywords raise `TypeError` (pyo3's `bool` extraction).
+#[pyfunction(signature = (s, *, validate = true, urlsafe = false, padding = true))]
+pub fn b64_decode(
+    py: Python<'_>,
+    s: Bound<'_, PyString>,
+    validate: bool,
+    urlsafe: bool,
+    padding: bool,
+) -> PyResult<Py<PyAny>> {
     let s = match s.to_str() {
         Ok(s) => s,
         // The only str a UTF-8 borrow rejects is one holding lone surrogates
@@ -192,7 +219,20 @@ pub fn b64_decode(py: Python<'_>, s: Bound<'_, PyString>, validate: bool) -> PyR
             "string argument should contain only ASCII characters",
         ));
     }
-    match py.detach(|| b64_impl::decode(s, validate)) {
+    let options = b64_impl::DecodeOptions {
+        strict: validate,
+        alphabet: if urlsafe {
+            b64_impl::Alphabet::UrlSafe
+        } else {
+            b64_impl::Alphabet::Standard
+        },
+        padding: if padding {
+            b64_impl::DecodePadding::Required
+        } else {
+            b64_impl::DecodePadding::Optional
+        },
+    };
+    match py.detach(|| b64_impl::decode_with_options(s, options)) {
         Ok(bytes) => Ok(PyBytes::new(py, &bytes).into_any().unbind()),
         Err(err) => Err(binascii_error(py, err.message())),
     }

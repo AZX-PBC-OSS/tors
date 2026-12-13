@@ -51,6 +51,15 @@ Documented divergences, named (the parity discipline):
   machine on 3.10 too; the stdlib comparison is recorded, never asserted,
   there.
 
+The URL-safe and unpadded modes (``urlsafe=`` and ``padding=``) are pinned by
+``TestUrlSafeAndUnpaddedDecoding`` instead: ``base64.b64decode`` has no padding
+switch, and ``base64.urlsafe_b64decode`` is a lenient translated-alphabet
+wrapper with no ``validate=``, so neither mode has a row-for-row stdlib oracle.
+Their contract rests on RFC 4648's two alphabets, a literal battery, cross-
+alphabet rejection, and round-trip symmetry with the encoder in the same mode.
+The default spelling (``urlsafe=False, padding=True``) remains the machine this
+whole module differentially pins against the stdlib.
+
 Decisions pinned here (from the spec, unchanged by the retarget):
 - ``validate=True`` is the default (the spec's signature; stdlib's default is
   False; the delta is intentional: decode-side callers want invalid input to
@@ -474,6 +483,205 @@ class TestRoundTrip:
             assert b64_decode(s) == base64.b64decode(s)
 
 
+def _length_error(data_chars: int) -> tuple[str, str]:
+    """The length error's recorded ``(class qualname, message)`` for a count."""
+    return (
+        "Error",
+        f"Invalid base64-encoded string: number of data characters ({data_chars}) "
+        "cannot be 1 more than a multiple of 4",
+    )
+
+
+# The URL-safe and unpadded decode modes' literal battery:
+# (input, urlsafe, padding, validate) -> expected bytes or (qualname, message).
+# These modes have no row-for-row stdlib decode oracle (``base64.b64decode`` has
+# no padding switch; ``urlsafe_b64decode`` is the lenient translated-alphabet
+# wrapper), so each row's expected value is spec'd from RFC 4648 and pinned here.
+_DECODE_MODE_BATTERY: list[tuple[str, bool, bool, bool, bytes | tuple[str, str]]] = [
+    # --- URL-safe alphabet, padded and unpadded ---
+    ("-_8=", True, True, True, b"\xfb\xff"),
+    ("-_8", True, False, True, b"\xfb\xff"),
+    ("-_-_", True, True, True, b"\xfb\xff\xbf"),
+    ("-_-_", True, False, True, b"\xfb\xff\xbf"),
+    # The other alphabet's 62/63 symbols are non-alphabet characters: strict
+    # rejects them with the standard message, lenient discards them.
+    ("-_8=", False, True, True, ("Error", "Only base64 data is allowed")),
+    ("+/8=", True, True, True, ("Error", "Only base64 data is allowed")),
+    ("+/-_8=", True, True, False, b"\xfb\xff"),
+    # --- Optional padding: a wholly unpadded tail or canonical padding ---
+    ("Zg", False, False, True, b"f"),
+    ("Zm8", False, False, True, b"fo"),
+    ("Zm9vYg", False, False, True, b"foob"),
+    ("Zh", False, False, True, b"f"),
+    ("Zg==", False, False, True, b"f"),
+    ("Zm9vYg==", False, False, True, b"foob"),
+    # Partial padding and 1-mod-4 tails stay errors in Optional mode.
+    ("Zg=", False, False, True, ("Error", "Incorrect padding")),
+    ("Zm9vYg=", False, False, True, ("Error", "Incorrect padding")),
+    ("Z", False, False, True, _length_error(1)),
+    ("Z==", False, False, True, _length_error(1)),
+    # Optional lenient keeps its own end-of-input errors.
+    ("Zg=", False, False, False, ("Error", "Incorrect padding")),
+    ("Zm9vY", False, False, False, _length_error(5)),
+    # --- The default padding mode still rejects the unpadded tail ---
+    ("Zg", False, True, True, ("Error", "Incorrect padding")),
+    ("Zm9vYg", False, True, True, ("Error", "Incorrect padding")),
+]
+
+
+def _decode_mode_outcome(
+    s: str, *, validate: bool, urlsafe: bool, padding: bool
+) -> bytes | tuple[str, str]:
+    """``_tors_outcome`` with the mode switches passed explicitly.
+
+    Kept separate so ``_tors_outcome`` keeps calling the extension with the
+    new keywords omitted: that is what makes the defaults-equality test a real
+    comparison against the live signature defaults rather than a tautology.
+    """
+    try:
+        return b64_decode(s, validate=validate, urlsafe=urlsafe, padding=padding)
+    except Exception as exc:  # noqa: BLE001 - the battery's own classification
+        return type(exc).__qualname__, str(exc)
+
+
+def _stdlib_optional_outcome(s: str, *, validate: bool, urlsafe: bool) -> bytes | tuple[str, str]:
+    """The stdlib outcome after completing only a wholly unpadded final quad."""
+    translated = (
+        s.translate(str.maketrans({"-": "+", "_": "/", "+": "!", "/": "!"}))
+        if urlsafe
+        else s
+    )
+    data_positions = [
+        index
+        for index, char in enumerate(translated)
+        if (char.isascii() and char.isalnum()) or char in "+/"
+    ]
+    remainder = len(data_positions) % 4
+    last_data = data_positions[-1] if data_positions else -1
+    if remainder in (2, 3) and "=" not in translated[last_data + 1 :]:
+        translated += "=" * (4 - remainder)
+    return _stdlib_outcome(translated, validate)
+
+
+class TestUrlSafeAndUnpaddedDecoding:
+    """The two independent decode axes: RFC 4648 §5's alphabet and §3.2's
+    optional padding. The stdlib has no padding switch, and
+    ``base64.urlsafe_b64decode`` is a lenient translated-alphabet wrapper
+    (``b64decode(s.translate(...))`` with no ``validate=``), so neither mode has
+    the row-for-row stdlib differential the default spelling has. Their contract
+    is therefore pinned three ways: the literal battery, cross-alphabet
+    rejection, and round-trip symmetry with the encoder in the same mode.
+
+    The default decode path is unchanged: ``urlsafe=False, padding=True`` is
+    exactly the legacy ``decode(s, strict)`` machine, and
+    ``test_the_default_keywords_are_the_legacy_spelling`` pins that equality
+    against the existing battery path."""
+
+    @pytest.mark.parametrize(
+        ("s", "urlsafe", "padding", "validate", "expected"),
+        _DECODE_MODE_BATTERY,
+        ids=[
+            f"{s!a}-{'urlsafe' if u else 'standard'}-"
+            f"{'required' if p else 'optional'}-{'strict' if v else 'lenient'}"
+            for s, u, p, v, _ in _DECODE_MODE_BATTERY
+        ],
+    )
+    def test_each_recorded_row(
+        self,
+        s: str,
+        urlsafe: bool,
+        padding: bool,
+        validate: bool,
+        expected: bytes | tuple[str, str],
+    ) -> None:
+        outcome = _decode_mode_outcome(s, validate=validate, urlsafe=urlsafe, padding=padding)
+        assert outcome == expected
+
+    @given(
+        st.text(
+            alphabet=st.sampled_from("AZaz09+/-_=! \n"),
+            max_size=12,
+        )
+    )
+    @settings(max_examples=300)
+    def test_optional_padding_matches_stdlib_after_completing_only_the_final_quad(
+        self, s: str
+    ) -> None:
+        if not _STDLIB_FIXED:
+            pytest.skip("optional-padding differential requires the post-fix stdlib decoder")
+        for urlsafe in (False, True):
+            for validate in (True, False):
+                assert _decode_mode_outcome(
+                    s, validate=validate, urlsafe=urlsafe, padding=False
+                ) == _stdlib_optional_outcome(s, validate=validate, urlsafe=urlsafe), (
+                    f"{s=!r} {urlsafe=} {validate=}"
+                )
+
+    @pytest.mark.parametrize(
+        ("urlsafe", "padding"),
+        [
+            pytest.param(False, True, id="standard-padded"),
+            pytest.param(False, False, id="standard-unpadded"),
+            pytest.param(True, True, id="urlsafe-padded"),
+            pytest.param(True, False, id="urlsafe-unpadded"),
+        ],
+    )
+    def test_every_mode_round_trips_its_own_encoder_output(
+        self, urlsafe: bool, padding: bool
+    ) -> None:
+        for raw in (b"", b"f", b"fo", b"foo", b"foob", bytes(range(64)), bytes(range(256))):
+            encoded = b64_encode_bytes(raw, urlsafe=urlsafe, padding=padding)
+            assert b64_decode(encoded, urlsafe=urlsafe, padding=padding) == raw
+            # Optional padding also accepts the canonical padded spelling, so
+            # a padded encoder's output decodes under both padding modes.
+            assert b64_decode(encoded, urlsafe=urlsafe, padding=False) == raw
+
+    def test_the_default_keywords_are_the_legacy_spelling(self) -> None:
+        for validate in (True, False):
+            for s in ("Zm9v", "Zg==", "Zg", "Z", "Zm9v!", "Zg==Zg==", "===="):
+                assert _decode_mode_outcome(
+                    s, validate=validate, urlsafe=False, padding=True
+                ) == _tors_outcome(s, validate), f"{s!r} validate={validate}"
+
+    def test_the_stdlib_urlsafe_oracle_decodes_padded_url_safe_output(self) -> None:
+        # An independent alphabet oracle: the stdlib's own §5 translation maps
+        # the encoder's ``-``/``_`` output back to the original bytes.
+        for raw in (b"", b"f", b"fo", b"foo", b"foob", bytes(range(256))):
+            encoded = b64_encode_bytes(raw, urlsafe=True)
+            assert base64.urlsafe_b64decode(encoded) == raw
+
+    @given(st.binary(max_size=48))
+    @settings(max_examples=300)
+    def test_urlsafe_lenient_decode_equals_the_stdlib_oracle(self, raw: bytes) -> None:
+        if not _STDLIB_FIXED:
+            pytest.skip(
+                "running stdlib predates the gh-145264 base64 security fix; "
+                "tors ships the fixed machine, so lenient parity with THIS "
+                "stdlib does not hold"
+            )
+        s = base64.urlsafe_b64encode(raw).decode("ascii")
+        assert b64_decode(s, urlsafe=True, validate=False) == base64.urlsafe_b64decode(s)
+
+    @pytest.mark.parametrize(
+        ("urlsafe", "padding"),
+        [
+            pytest.param(True, True, id="urlsafe-required"),
+            pytest.param(True, False, id="urlsafe-optional"),
+            pytest.param(False, False, id="standard-optional"),
+        ],
+    )
+    def test_argument_boundary_is_checked_before_the_new_modes(
+        self, urlsafe: bool, padding: bool
+    ) -> None:
+        # The ASCII/surrogate boundary runs before any decoding, so it is
+        # independent of the mode switches and keeps the stdlib's plain
+        # ValueError type.
+        for bad in ("\u00f1", "Zg\udcff", "\udcffZg=="):
+            with pytest.raises(ValueError, match="only ASCII") as excinfo:
+                b64_decode(bad, urlsafe=urlsafe, padding=padding)
+            assert type(excinfo.value) is ValueError
+
+
 class TestArgumentContract:
     @pytest.mark.parametrize(
         "not_str",
@@ -486,6 +694,18 @@ class TestArgumentContract:
         bytes-likes; that spelling stays with the stdlib.)"""
         with pytest.raises(TypeError):
             b64_decode(not_str)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("keyword", ["validate", "urlsafe", "padding"])
+    @pytest.mark.parametrize(
+        "value", [1, 0, "true", None, 1.0], ids=["int1", "int0", "str", "none", "float"]
+    )
+    def test_non_bool_keywords_raise_type_error(self, keyword: str, value: object) -> None:
+        """``validate``, ``urlsafe`` and ``padding`` are booleans at the
+        boundary: pyo3's ``bool`` extraction raises ``TypeError`` for any
+        non-``bool`` (ints, strings, ``None``) rather than truth-testing an
+        arbitrary object."""
+        with pytest.raises(TypeError):
+            b64_decode("Zm9v", **{keyword: value})  # type: ignore[arg-type]
 
     @pytest.mark.parametrize("validate", [True, False])
     def test_non_ascii_str_raises_value_error_before_any_decoding(self, validate: bool) -> None:
