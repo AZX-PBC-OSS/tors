@@ -21,8 +21,11 @@ What this gate pins, oracle-derived literal by literal:
   text, never less of the secret.
 - uri_userinfo: ``scheme://user:password@host`` -> ``scheme://user:***@host``
   (empty username handled, password ends at the last ``@`` within the
-  authority component — before ``/``, ``?``, ``#``, whitespace, or EOF, per
-  RFC 3986 §3.2.1 — ``\\b`` word boundary before the scheme — including the
+  authority component, which ends at a hard terminator: ``/``, ``?``, ``#``,
+  whitespace, or one of the unencoded framing characters ``" < > { } [ ]``;
+  a log delimiter (``& ; , ' ( )``) also ends the authority before its first
+  ``:``, which is what leaves a bare URL's following field intact;
+  ``\\b`` word boundary before the scheme, including the
   Unicode cases where CPython's ``\\w`` and a naive Rust alphanumeric check
   disagree).
 - uri_userinfo_full (opt-in): the same pass in its widest mode — the whole
@@ -128,7 +131,7 @@ What this gate pins, oracle-derived literal by literal:
   equal object.
 - one-call fixed point: the call runs bounded whole-chain rounds
   internally, so a param replacement that deletes a ``/`` capping the
-  userinfo user run (``x://u&pwd=a/b&:pw@h`` — pinned literally) is fully
+  userinfo password run (``x://u:p&pwd=a/b&x@h``, pinned literally) is fully
   absorbed before the value is returned; a second call is value-equal. The
   chain is capped at the implementation's round budget and fails closed to
   ``***`` if a value is still changing when the cap is reached, so no
@@ -364,9 +367,9 @@ class TestUriUserinfo:
 
     def test_password_ends_at_the_last_at_in_authority(self) -> None:
         # RFC 3986 §3.2.1: split authority userinfo at the last `@` before
-        # `/`, `?`, `#`, whitespace, or EOF so passwords containing unencoded
-        # `@` (including leading `@`) are redacted whole without crossing into
-        # path, query, or fragment components.
+        # a hard terminator or EOF so passwords containing unencoded `@`
+        # (including leading `@`) are redacted whole without crossing the
+        # authority boundary.
         assert scrub_log_text("a://u:p@ss@h") == "a://u:***@h"
         assert (
             scrub_log_text("postgresql://user:p@ss@host/db")
@@ -478,6 +481,116 @@ class TestUriUserinfo:
     def test_no_at_after_the_password_means_no_mask(self) -> None:
         text = "a://u:pw host"
         assert scrub_log_text(text) is text
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # A bare URL followed by a query, semicolon, or comma field, a
+            # timestamped log line, and the framed JSON and repr spellings all
+            # keep the field's `@` for the contact-email pass. Without a `:`
+            # before the delimiter there is no password to mask.
+            "url=https://example.test&email=ada@example.test",
+            "url=https://example.test;email=ada@example.test",
+            "url=https://example.test,email=ada@example.test",
+            "https://example.test&email=ada@example.test",
+            "url=https://example.test&ts=10:00:00&email=ada@example.test",
+            "url=https://example.test;ts=10:00:00;email=ada@example.test",
+            '{"url":"https://example.test","email":"ada@example.test"}',
+            '{"url":"https://example.test:8080","email":"ada@example.test"}',
+            "{'url':'https://example.test','email':'ada@example.test'}",
+            "https://token&x@host",
+            "a://user&name:pass@host",
+            "a://user;name:pass@host",
+            "a://user,name:pass@host",
+            "a://u(x:y@h",
+        ],
+    )
+    def test_a_log_delimiter_before_the_first_colon_ends_the_authority(
+        self, text: str
+    ) -> None:
+        assert scrub_log_text(text, URI_USER) is text
+        assert reference_scrub_log_text(text, URI_USER) == text
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            # The password scan stops only at a hard terminator, so every RFC
+            # 3986 sub-delimiter and an unencoded `@` redact whole.
+            ("postgres://user:p&ss;w=d@host", "postgres://user:***@host"),
+            ("postgres://user:p@ss&word@host", "postgres://user:***@host"),
+            (
+                "postgresql://user@contoso.com:p&ss@host",
+                "postgresql://user@contoso.com:***@host",
+            ),
+            ("postgres://user:p'q,r(s)t@host", "postgres://user:***@host"),
+            ("http://u:p@[::1]:8080/x", "http://u:***@[::1]:8080/x"),
+            ("http://u:p@[::1]:8080&x=1", "http://u:***@[::1]:8080&x=1"),
+        ],
+    )
+    def test_a_password_keeps_every_sub_delimiter_whole(
+        self, text: str, expected: str
+    ) -> None:
+        assert scrub_log_text(text, URI_USER) == expected
+        assert reference_scrub_log_text(text, URI_USER) == expected
+
+    def test_an_ipv6_host_is_not_mistaken_for_userinfo(self) -> None:
+        # Without an `@` the authority carries no credential, so the escaped
+        # DETAIL run is all that fires and the bracketed host survives.
+        detail = "https://[::1]:8080\\nDETAIL:x"
+        assert scrub_log_text(detail) == "https://[::1]:8080"
+        assert reference_scrub_log_text(detail) == "https://[::1]:8080"
+
+    def test_an_unquoted_colon_bearing_tail_fails_toward_masking_whole(
+        self,
+    ) -> None:
+        # The disclosed boundary: with no hard terminator before the field, the
+        # tail is indistinguishable from a password carrying `@` and `&`, so
+        # the mask runs to the last `@` rather than leaving a partial password.
+        text = "url=https://example.test:8080&email=ada@example.test"
+        expected = "url=https://example.test:***@example.test"
+        assert scrub_log_text(text, URI_USER) == expected
+        assert reference_scrub_log_text(text, URI_USER) == expected
+
+    def test_an_unencoded_framing_character_in_a_password_needs_encoding(
+        self,
+    ) -> None:
+        # The Tier 1 framing characters are RFC 3986-illegal inside userinfo, so
+        # the boundary that keeps an IPv6 host from reading as userinfo has two
+        # visible outcomes: before any `@` (including a JSON-escaped quote) the
+        # password stays unmasked; after an earlier `@` only the prefix before
+        # that `@` masks. Percent-encoding the character restores full masking.
+        for text in (
+            "postgres://user:p[a]ss@host",
+            "postgres://user:p{a}ss@host",
+            'postgres://user:p"q@host',
+            "postgres://user:p<q>ss@host",
+            r'{"dsn":"postgres://svc:Xk9\"m2@db.internal/prod"}',
+        ):
+            assert scrub_log_text(text, URI_USER) is text, text
+            assert scrub_log_text(text, URI_USER_FULL) is text, text
+            assert reference_scrub_log_text(text, URI_USER) == text, text
+            assert reference_scrub_log_text(text, URI_USER_FULL) == text, text
+        partial = "postgres://svc:Xk9@m2[Qz@db.internal/prod"
+        assert (
+            scrub_log_text(partial, URI_USER)
+            == "postgres://svc:***@m2[Qz@db.internal/prod"
+        )
+        assert (
+            reference_scrub_log_text(partial, URI_USER)
+            == "postgres://svc:***@m2[Qz@db.internal/prod"
+        )
+        assert (
+            scrub_log_text(partial, URI_USER_FULL)
+            == "postgres://***@m2[Qz@db.internal/prod"
+        )
+        assert (
+            reference_scrub_log_text(partial, URI_USER_FULL)
+            == "postgres://***@m2[Qz@db.internal/prod"
+        )
+        assert (
+            scrub_log_text("postgres://user:p%5Ba%5Dss@host", URI_USER)
+            == "postgres://user:***@host"
+        )
 
 
 class TestUriUserinfoFull:
@@ -599,6 +712,51 @@ class TestUriUserinfoFull:
         fail_chain = "a://u:" * 2_000 + "p" * 20_000
         assert scrub_log_text(fail_chain, URI_USER_FULL) is fail_chain
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # A bare origin followed by a log field keeps the field's `@`.
+            "url=https://example.test&email=ada@example.test",
+            "url=https://example.test;email=ada@example.test",
+            "url=https://example.test,email=ada@example.test",
+            "https://example.test&email=ada@example.test",
+            "url=https://example.test&ts=10:00:00&email=ada@example.test",
+            "url=https://example.test;ts=10:00:00;email=ada@example.test",
+            '{"url":"https://example.test","email":"ada@example.test"}',
+            '{"url":"https://example.test:8080","email":"ada@example.test"}',
+            "{'url':'https://example.test','email':'ada@example.test'}",
+            "https://[::1]:8080\\nDETAIL:x",
+            "https://token&x@host",
+        ],
+    )
+    def test_a_log_delimiter_before_the_first_colon_stops_the_authority(
+        self, text: str
+    ) -> None:
+        assert scrub_log_text(text, URI_USER_FULL) is text
+        assert reference_scrub_log_text(text, URI_USER_FULL) == text
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("postgres://user:p&ss;w=d@host", "postgres://***@host"),
+            ("postgres://user:p@ss&word@host", "postgres://***@host"),
+            (
+                "https://token@host&email=ada@example.test",
+                "https://***@host&email=ada@example.test",
+            ),
+            (
+                "https://token@host;email=ada@example.test",
+                "https://***@host;email=ada@example.test",
+            ),
+            ("http://u:p@[::1]:8080/x", "http://***@[::1]:8080/x"),
+        ],
+    )
+    def test_the_whole_userinfo_masks_before_a_log_field(
+        self, text: str, expected: str
+    ) -> None:
+        assert scrub_log_text(text, URI_USER_FULL) == expected
+        assert reference_scrub_log_text(text, URI_USER_FULL) == expected
+
 
 class TestUriUserinfoPasswordless:
     @pytest.mark.parametrize(
@@ -675,6 +833,14 @@ class TestUriUserinfoPasswordless:
         assert scrub_log_text(text, [*fused, "uri_userinfo_full"]) == (
             "https://***@h postgres://***@h and token@host"
         )
+
+    def test_a_log_field_after_the_token_is_not_swallowed(self) -> None:
+        text = "https://token@host&email=ada@example.test"
+        expected = "https://***@host&email=ada@example.test"
+        assert scrub_log_text(text, URI_USER_PASSWORDLESS) == expected
+        assert reference_scrub_log_text(text, URI_USER_PASSWORDLESS) == expected
+        bare = "https://example.test&email=ada@example.test"
+        assert scrub_log_text(bare, URI_USER_PASSWORDLESS) is bare
 
 
 class TestUriQueryCreds:
@@ -3700,13 +3866,18 @@ def _legal_credential_payload(s: str) -> str:
     (``str.isspace`` is exactly ``re.``'s ``\\s`` set — pinned by
     ``TestCredentialPayloadEquivalence`` below and exhaustively by
     ``test_space_table_exhaustive`` in test_scrub_log_text_parity.py),
-    no authority terminators (``/``, ``?``, ``#``; ``@`` IS legal inside a
-    password since userinfo splits at the last ``@`` in the authority), and
-    no backslash — a payload carrying ``\\n``-shaped text belongs to the
-    escaped-DETAIL interaction (the fail-closed deletion eats it,
-    differentially pinned), excluded here so the template properties below
-    pin the VALUE classes in isolation."""
-    return "".join(ch for ch in s if not ch.isspace() and ch not in "/?#\\")
+    no authority hard terminators (``/``, ``?``, ``#`` and the unencoded
+    framing characters ``"``, ``<``, ``>``, ``{``, ``}``, ``[``, ``]``;
+    ``@`` and every RFC 3986 sub-delimiter ARE legal inside a password since
+    userinfo splits at the last ``@`` in the authority and the log delimiters
+    end an authority only before its first ``:``), and no backslash (a
+    payload carrying ``\\n``-shaped text belongs to the escaped-DETAIL
+    interaction: the fail-closed deletion eats it, differentially pinned,
+    excluded here so the template properties below pin the VALUE classes in
+    isolation)."""
+    return "".join(
+        ch for ch in s if not ch.isspace() and ch not in '/?#"<>{}[]\\'
+    )
 
 
 def _legal_conninfo_value(s: str) -> str:
@@ -3726,18 +3897,43 @@ class TestCredentialPayloadEquivalence:
         whitespace, the U+001C..U+001F seam, NBSP/U+2028/ZWSP, and the
         credential delimiters, ``ch.isspace()`` agrees with ``re \\s`` and
         the helpers keep a char exactly when the class they model would
-        accept it (userinfo: ``[^\\s/?#]``; conninfo token: ``[^\\s&]``)."""
+        accept it (userinfo password: ``[^\\s/?#\"<>{}\\[\\]]``; conninfo
+        token: ``[^\\s&]``)."""
         pat = re.compile(r"\s")
         edge = [
             chr(cp)
             for cp in list(range(0x00, 0x30))
             + [0x7F, 0xA0, 0x1C, 0x1D, 0x1E, 0x1F, 0x2028, 0x2029, 0x200B, 0x3000, 0x093E, 0x24B6]
         ]
-        edge += ["&", "@", "a", ":", "/", "?", "#", "=", "*", "p", "\\", "'", '"']
+        edge += [
+            "&",
+            "@",
+            "a",
+            ":",
+            "/",
+            "?",
+            "#",
+            "=",
+            "*",
+            "p",
+            "\\",
+            "'",
+            '"',
+            ";",
+            ",",
+            "(",
+            ")",
+            "<",
+            ">",
+            "{",
+            "}",
+            "[",
+            "]",
+        ]
         for ch in edge:
             assert ch.isspace() == (pat.match(ch) is not None), repr(ch)
             assert (ch in _legal_credential_payload(ch)) == (
-                not ch.isspace() and ch not in "/?#\\"
+                not ch.isspace() and ch not in '/?#"<>{}[]\\'
             ), repr(ch)
             assert (ch in _legal_conninfo_value(ch)) == (
                 not ch.isspace() and ch not in "&\\"
@@ -3749,7 +3945,7 @@ class TestCredentialPayloadEquivalence:
         pat = re.compile(r"\s")
         for ch in text:
             assert (ch in _legal_credential_payload(ch)) == (
-                pat.match(ch) is None and ch not in "/?#\\"
+                pat.match(ch) is None and ch not in '/?#"<>{}[]\\'
             ), repr(ch)
             assert (ch in _legal_conninfo_value(ch)) == (
                 pat.match(ch) is None and ch not in "&\\"
@@ -3820,7 +4016,7 @@ def _opt_in_fixed_point_texts(draw: st.DrawFn) -> str:
                     "postgres://worker@db.internal:5432/prod",
                     "postgres://u:pw@db.internal/prod",
                     "https://token@h postgres://u:pw@db",
-                    "x://u&pwd='a'/b&:pw@h",
+                    "x://u:p&pwd='a'/b&x@h",
                     "pg://token@h\\nDETAIL:x@h')",
                 ]
             )
@@ -3970,13 +4166,13 @@ class TestHypothesisInvariants:
     def test_the_param_mask_unblocks_a_userinfo_match_in_the_same_call(self) -> None:
         """Cross-rule multi-pass interaction absorbed by one call: the
         first-pass param value eats the ``/`` that was capping the userinfo
-        user run (``u&pwd=a`` stops at the ``/``), so a later internal pass's
-        user class spans the ``***`` and the ``&`` (``u&pwd=***&``) and the
-        userinfo rule fires. The public value is the fixed point: a second
-        call returns it unchanged, and the oracle agrees."""
-        text = "x://u&pwd=a/b&:pw@h"
+        password run (``p&pwd=a`` stops at the ``/``), so a later internal
+        pass's password run reaches the ``@`` and the userinfo rule fires. The
+        public value is the fixed point: a second call returns it unchanged,
+        and the oracle agrees."""
+        text = "x://u:p&pwd=a/b&x@h"
         once = scrub_log_text(text)
-        assert once == "x://u&pwd=***&:***@h"
+        assert once == "x://u:***@h"
         assert scrub_log_text(once) == once
         assert once == reference_scrub_log_text(text)
 
@@ -3985,9 +4181,9 @@ class TestHypothesisInvariants:
         # alternative consumes, and only then does the userinfo rule fire:
         # three value-changing rounds before the fixed point. Pinned so a
         # future two-round "optimization" cannot ship a partial redaction.
-        text = "x://u&pwd='a'/b&:pw@h"
+        text = "x://u:p&pwd='a'/b&x@h"
         once = scrub_log_text(text)
-        assert once == "x://u&pwd=***&:***@h"
+        assert once == "x://u:***@h"
         assert scrub_log_text(once) == once
         assert once == reference_scrub_log_text(text)
 
@@ -4029,7 +4225,7 @@ class TestHypothesisInvariants:
         # after a two-round budget, so the oracle must not return its partial
         # value or silently iterate beyond the cap.
         monkeypatch.setattr(reference, "MAX_SCRUB_ROUNDS", 2)
-        assert reference_scrub_log_text("x://u&pwd='a'/b&:pw@h") == "***"
+        assert reference_scrub_log_text("x://u:p&pwd='a'/b&x@h") == "***"
 
     @given(_ANY_TEXT)
     @settings(max_examples=300)

@@ -80,16 +80,40 @@ test("scrubLogText returns the one-call fixed point", () => {
   // not the fixed point. The packaged call returns the stable value, and a second call is
   // value-equal, so no caller-side retry loop is needed.
   for (const text of [
-    // The param mask deletes the `/` that capped the userinfo user run.
-    "x://u&pwd=a/b&:pw@h",
+    // The param mask deletes the `/` that capped the userinfo password run.
+    "x://u:p&pwd=a/b&x@h",
     // The quoted conninfo alternative leaves a tail the unquoted one consumes: three
     // value-changing rounds.
-    "x://u&pwd='a'/b&:pw@h",
+    "x://u:p&pwd='a'/b&x@h",
   ]) {
     const once = scrubLogText(text);
-    assert.equal(once, "x://u&pwd=***&:***@h", text);
+    assert.equal(once, "x://u:***@h", text);
     assert.equal(scrubLogText(once), once, `${text} is stable on a second call`);
   }
+});
+
+test("scrubLogText leaves a log field's email for the contact-email pass", () => {
+  // A bare URL followed by a log field stops at the delimiter, so the
+  // package surface never swallows the address into a userinfo span.
+  for (const text of [
+    "url=https://example.test&email=ada@example.test",
+    "url=https://example.test;email=ada@example.test",
+    "url=https://example.test&ts=10:00:00&email=ada@example.test",
+    '{"url":"https://example.test:8080","email":"ada@example.test"}',
+    "{'url':'https://example.test','email':'ada@example.test'}",
+  ]) {
+    assert.equal(scrubLogText(text), text, text);
+  }
+  // A password keeps every RFC 3986 sub-delimiter and an IPv6 host's brackets.
+  assert.equal(
+    scrubLogText("postgres://user:p&ss;w=d@host", ["uri_userinfo"]),
+    "postgres://user:***@host",
+  );
+  assert.equal(scrubLogText("http://u:p@[::1]:8080/x"), "http://u:***@[::1]:8080/x");
+  assert.equal(
+    scrubLogText("https://token@host&email=ada@example.test", "all"),
+    "https://***@host&email=ada@example.test",
+  );
 });
 
 test("scrubLogText converges in one call for named rule selections", () => {

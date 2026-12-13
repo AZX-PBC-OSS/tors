@@ -1230,8 +1230,8 @@ def test_composite_log_builtins_single_pass_diverges_from_ordered_chain() -> Non
     # Documented contract (`docs/api.md` "Single-pass execution (`log:*` rules)"):
     # `CompiledRedactor` scans the original text independently per builtin and
     # splices adjacent/non-overlapping spans in one pass, whereas `scrub_log_text`
-    # runs canonical ordered passes (`uri_userinfo_full` replaces `'` with `***`
-    # first, so `auth_headers` then consumes the whole `https://***@h` token).
+    # runs canonical ordered passes (`uri_userinfo_full` masks `u:p'q` whole, so
+    # `auth_headers` then consumes the whole `https://***@h` token).
     composite_rules = ["uri_userinfo_full", "auth_headers", "bare_bearer"]
     composite_redactor = tors.CompiledRedactor(
         [
@@ -1240,15 +1240,76 @@ def test_composite_log_builtins_single_pass_diverges_from_ordered_chain() -> Non
             tors.Rule.builtin("bearer", "log:bare_bearer"),
         ]
     )
-    divergent = "Authorization: Bearer https://'@h"
+    divergent = "Authorization: Bearer https://u:p'q@h"
     redactor_out = composite_redactor.scrub(divergent)
     chain_out = tors.scrub_log_text(divergent, composite_rules)
-    assert redactor_out == "Authorization: Bearer ******@h"
+    # Single pass: the userinfo span `u:p'q` and the auth value `https://u:p`
+    # overlap, so the union masks `https://u:p'q` and leaves `@h`.
+    assert redactor_out == "Authorization: Bearer ***@h"
     assert chain_out == "Authorization: Bearer ***"
-    # Single-pass `CompiledRedactor` only collapses `******@h` on a second pass,
+    # Single-pass `CompiledRedactor` only collapses `***@h` on a second pass,
     # whereas `scrub_log_text` reaches the fixed point in one call.
     assert composite_redactor.scrub(redactor_out) == chain_out
     assert tors.scrub_log_text(chain_out, composite_rules) == chain_out
+
+
+def test_a_staged_userinfo_then_contact_email_pipeline_redacts_a_log_fields_email() -> None:
+    # The reason the userinfo grammar stops at a log delimiter: stage 0's
+    # `log:uri_userinfo_full` leaves a field's address intact, so stage 1's
+    # `pii:contact_email` can redact it whole instead of receiving only a
+    # domain after a swallowed userinfo span.
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("userinfo_full", "log:uri_userinfo_full", stage=0),
+            tors.Rule.builtin(
+                "email", "pii:contact_email", stage=1, replace="[REDACTED]"
+            ),
+        ]
+    )
+    email_marker = tors.scrub_pii("ada@example.test")
+    assert email_marker.startswith("@example.test~")
+    assert "ada" not in email_marker
+    for text, expected in (
+        (
+            "url=https://example.test&email=ada@example.test",
+            "url=https://example.test&email=[REDACTED]",
+        ),
+        (
+            "url=https://example.test;email=ada@example.test",
+            "url=https://example.test;email=[REDACTED]",
+        ),
+        (
+            "url=https://example.test&ts=10:00:00&email=ada@example.test",
+            "url=https://example.test&ts=10:00:00&email=[REDACTED]",
+        ),
+        (
+            '{"url":"https://example.test:8080","email":"ada@example.test"}',
+            '{"url":"https://example.test:8080","email":"[REDACTED]"}',
+        ),
+        (
+            "{'url':'https://example.test','email':'ada@example.test'}",
+            "{'url':'https://example.test','email':'[REDACTED]'}",
+        ),
+    ):
+        assert redactor.scrub(text) == expected, text
+        # The sequential public calls agree: the log scrub leaves the origin and
+        # email intact, and the contact-email pass redacts the address while
+        # preserving the URL origin verbatim.
+        assert tors.scrub_log_text(text) is text
+        sequential = tors.scrub_pii(tors.scrub_log_text(text))
+        assert "ada@example.test" not in sequential
+        assert sequential == expected.replace("[REDACTED]", email_marker)
+
+    # Firing stage-0 hand-off: stage 0 (`log:uri_userinfo_full`) masks the
+    # passwordless authority token while stopping at `&`, so stage 1
+    # (`pii:contact_email`) still redacts the trailing email field.
+    firing = "url=https://token@host&email=ada@example.test"
+    assert redactor.scrub(firing) == "url=https://***@host&email=[REDACTED]"
+    log_scrubbed = tors.scrub_log_text(firing, rules=["uri_userinfo_full"])
+    assert log_scrubbed == "url=https://***@host&email=ada@example.test"
+    sequential_firing = tors.scrub_pii(log_scrubbed)
+    assert "ada@example.test" not in sequential_firing
+    assert sequential_firing == f"url=https://***@host&email={email_marker}"
 
 
 def test_builtin_cookie_headers_redacts_cookie_values_and_preserves_prose() -> None:
