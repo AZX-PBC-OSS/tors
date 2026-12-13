@@ -1,8 +1,9 @@
 //! Document inspection surfaces (`html_title`, `html_extract`,
 //! `document_structure`, `page_geometry`, `page_layout`, `page_tables`,
-//! `page_images`, `page_text_chars`, `pdf_impl::page_labels`,
-//! `pdf_impl::security`) never panic on arbitrary bytes. Errors are expected on
-//! hostile or unrecognized payloads; only a panic or crash is a bug.
+//! `page_images`, `page_text_chars`, `pdf_impl::classify`,
+//! `pdf_impl::page_labels`, `pdf_impl::security`) never panic on arbitrary
+//! bytes. Errors are expected on hostile or unrecognized payloads; only a
+//! panic or crash is a bug.
 
 #![no_main]
 
@@ -11,7 +12,9 @@ use tors::documents_impl::{
     Backend, ConvertOptions, StructureOptions, document_structure, html_extract, html_title,
     page_geometry, page_images, page_layout, page_tables, page_text_chars,
 };
-use tors::pdf_impl::{ImageDecode, page_labels as pdf_page_labels, security as pdf_security};
+use tors::pdf_impl::{
+    ImageDecode, classify as pdf_classify, page_labels as pdf_page_labels, security as pdf_security,
+};
 
 const MAX_INPUT_BYTES: usize = 16 * 1024;
 
@@ -39,6 +42,7 @@ fuzz_target!(|data: &[u8]| {
         Some(1024 * 1024),
     );
     let _ = page_text_chars(data.to_vec(), None, None, Backend::Auto, None, &opts);
+    let _ = pdf_classify(data.to_vec(), None);
     let _ = pdf_page_labels(data.to_vec(), None);
     let _ = pdf_security(data.to_vec(), None);
 });
