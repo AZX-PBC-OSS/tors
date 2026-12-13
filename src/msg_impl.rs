@@ -1224,7 +1224,8 @@ impl<'a> MessageReader<'a> {
             .property_value(fields, PID_TAG_HTML, HTML_SPELLINGS, MAX_BODY_STREAM_BYTES)?
             .map(|(typ, bytes)| match typ {
                 PT_STRING => decode_utf16le(&bytes),
-                _ => decode_html(&bytes, html_codepage),
+                PT_BINARY | PT_STRING8 => decode_html(&bytes, html_codepage),
+                other => unreachable!("property_value returned non-HTML spelling {other:#06X}"),
             }))
     }
 
@@ -3256,19 +3257,43 @@ mod tests {
 
     #[test]
     fn a_utf16_html_body_decodes_once_and_keeps_meta_charset_literal() {
-        // The Unicode spelling is UTF-16LE by definition, so an in-band
-        // <meta charset> is content, not a decoding instruction.
-        let bytes = MsgBuilder::new()
-            .string(
-                PID_TAG_HTML,
-                "\u{FEFF}<meta charset=windows-1252><p>café 日本</p>",
-            )
-            .build();
+        // The Unicode spelling is UTF-16LE by definition, so explicit
+        // codepages and an in-band <meta charset> do not steer decoding, and
+        // <meta charset> survives as literal content.
         let expected = "<meta charset=windows-1252><p>café 日本</p>";
-        assert_eq!(parse(&bytes).unwrap().body, Body::Html(expected.into()));
-        let parsed = structure(&bytes).unwrap();
-        assert_eq!(parsed.body_html.as_deref(), Some(expected));
-        assert!(parsed.unreadable_parts.is_empty());
+        for codepages in [
+            &[][..],
+            &[(PID_TAG_INTERNET_CODEPAGE, 1252)][..],
+            &[(PID_TAG_INTERNET_CODEPAGE, 932)][..],
+            &[(PID_TAG_INTERNET_CODEPAGE, 1251)][..],
+            &[(PID_TAG_MESSAGE_CODEPAGE, 1252)][..],
+        ] {
+            let mut builder = MsgBuilder::new();
+            for &(prop_id, codepage) in codepages {
+                builder.integer(prop_id, codepage);
+            }
+            let bytes = builder
+                .string(
+                    PID_TAG_HTML,
+                    "\u{FEFF}<meta charset=windows-1252><p>café 日本</p>",
+                )
+                .build();
+            assert_eq!(
+                parse(&bytes).unwrap().body,
+                Body::Html(expected.into()),
+                "codepages {codepages:?}"
+            );
+            let parsed = structure(&bytes).unwrap();
+            assert_eq!(
+                parsed.body_html.as_deref(),
+                Some(expected),
+                "codepages {codepages:?}"
+            );
+            assert!(
+                parsed.unreadable_parts.is_empty(),
+                "codepages {codepages:?}"
+            );
+        }
     }
 
     #[test]

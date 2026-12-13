@@ -12954,6 +12954,14 @@ or a declared collection count above the storages found — capped at 32), and
 (true when the 2,048-recipient, 2,048-attachment, or 32-part cap was
 exceeded; never set for a resource-safety refusal, which fails the call).
 
+Migration note: earlier releases ignored string-typed `PR_HTML`
+(`0x1013001F` / `0x1013001E`), so a damaged or missing string-typed HTML
+stream fell back to RTF or plain text during conversion. Those spellings are
+now recognized and own `PR_HTML` when present: a damaged string-typed
+`PR_HTML` now fails conversion (`to_markdown` / `to_text`) with `ValueError`,
+while `MsgStructure` records one `unreadable_parts` entry and degrades to the
+remaining body parts.
+
 ## `tors.documents.MsgPerson`
 
 One message address; `==` is structural (all three fields). Attributes:

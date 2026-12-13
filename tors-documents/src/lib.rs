@@ -6236,11 +6236,14 @@ impl MsgStructure {
         self.inner.body_text.as_deref()
     }
 
-    /// The raw decoded `PR_HTML` — UNTRUSTED raw email HTML, so sanitize
-    /// it before rendering in a browser or webview. `None` for an
-    /// MS-OXRTFEX `\fromhtml1` message: V1 does not de-encapsulate the
-    /// HTML, and the payload says so rather than handing back markup it
-    /// did not extract.
+    /// The raw decoded `PR_HTML`: UNTRUSTED raw email HTML, so sanitize
+    /// it before rendering in a browser or webview. Read from the first
+    /// present `PtypBinary`, `PtypString`, or `PtypString8` spelling
+    /// (`PtypString` decodes as UTF-16LE; `PtypBinary` and `PtypString8`
+    /// decode through `PidTagInternetCodepage`, `PidTagMessageCodepage`,
+    /// or HTML encoding detection). `None` for an MS-OXRTFEX `\fromhtml1`
+    /// message: V1 does not de-encapsulate the HTML, and the payload says
+    /// so rather than handing back markup it did not extract.
     #[getter]
     fn body_html(&self) -> Option<&str> {
         self.inner.body_html.as_deref()

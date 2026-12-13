@@ -351,15 +351,37 @@ class TestMsgConversion:
         )
         assert "café & more" in to_markdown(data=raw)[1]
 
-    def test_a_utf16_html_body_renders_through_every_surface(self) -> None:
+    @pytest.mark.parametrize(
+        "codepages",
+        [
+            {},
+            {0x3FDE: 1252},
+            {0x3FDE: 932},
+            {0x3FDE: 1251},
+            {0x3FFD: 1252},
+        ],
+        ids=[
+            "no-codepage",
+            "internet-1252",
+            "internet-932",
+            "internet-1251",
+            "message-1252",
+        ],
+    )
+    def test_a_utf16_html_body_renders_through_every_surface(
+        self, codepages: dict[int, int]
+    ) -> None:
         """The ``PtypString`` spelling (``0x1013001F``) is decoded as
-        UTF-16LE, takes the HTML slot ahead of RTF and plain text, and keeps
-        an in-band ``<meta charset>`` as content rather than decoding the
+        UTF-16LE regardless of explicit codepage properties, takes the HTML
+        slot ahead of RTF and plain text, and keeps an in-band
+        ``<meta charset>`` as content rather than decoding the
         already-decoded text a second time."""
         html = '<meta charset="windows-1252"><p>café 日本語 &amp; more</p>'
+        builder = MsgBuilder()
+        for prop_id, codepage in codepages.items():
+            builder.integer(prop_id, codepage)
         raw = (
-            MsgBuilder()
-            .string(0x1013, html)
+            builder.string(0x1013, html)
             .binary(0x1009, _mela(b"{\\rtf1 rtf body}"))
             .string(0x1000, "plain body")
             .build()
@@ -373,6 +395,7 @@ class TestMsgConversion:
             html,
             "plain body",
         )
+        assert payload.unreadable_parts == []
 
     @pytest.mark.parametrize(
         ("codepages", "html_bytes", "expected_html", "expected_losses"),
@@ -454,7 +477,9 @@ class TestMsgConversion:
         for convert in (to_markdown, to_text, document_structure):
             with pytest.raises(ValueError) as caught:
                 convert(data=raw)
-            assert f"over its {ceiling}-byte ceiling" in str(caught.value), caught.value
+            assert f"{ceiling + 2} bytes, over its {ceiling}-byte ceiling" in str(caught.value), (
+                caught.value
+            )
 
     @pytest.mark.parametrize(
         ("codepage", "encoding", "html", "expected_text"),
