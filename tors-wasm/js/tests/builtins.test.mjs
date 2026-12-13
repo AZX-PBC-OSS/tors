@@ -698,6 +698,42 @@ test("stripUnstorable rejects a non-string text before the WASM boundary", () =>
   }
 });
 
+test("stripControls and stripUnstorable compose on a payload carrying every dirty class", () => {
+  // One payload with NUL, lone UTF-16 surrogates on both ends, a literal
+  // U+FFFD, SGR, OSC-BEL, and 8-bit C1 ANSI sequences, C0 and non-printable
+  // controls, a decomposed Latin accent, Hangul syllables, and an
+  // unterminated CSI tail. The store pipeline is display sanitize first
+  // (ANSI removed, non-printables collapsed), storage deletion last.
+  const payload =
+    "\u0000report\u001b[31mFAIL\u001b[0m\u0000"
+    + "\ud800\ufffd\u001b]0;title\u0007\u009b31m\t\u0085\u202e"
+    + "cafe\u0301 \ud55c\uae00\udc00\u001b[31";
+
+  const display = stripControls(payload, "nonprintable", true);
+  assert.equal(display, " reportFAIL \ufffd cafe\u0301 \ud55c\uae00 ");
+  // The Hangul syllables and the caller's literal U+FFFD survive. The
+  // combining acute survives too: the accent fold has no WASM twin (it
+  // stays a Python-side stage), so storage deletion here has nothing to
+  // add on top of the display pass.
+  const stored = stripUnstorable(display);
+  assert.equal(stored, display);
+
+  // The deletion lane composes the same way: ANSI sequences removed, every
+  // scrubbed character deleted, lone surrogates neutralized to U+FFFD by
+  // the c0 mask (C1 controls pass through, as always in that mode), and
+  // the storage deletion then has nothing left to do.
+  const deleted = stripControls(payload, "c0", true, "");
+  assert.equal(
+    deleted,
+    "reportFAIL\ufffd\ufffd\u0085\u202ecafe\u0301 \ud55c\uae00\ufffd",
+  );
+  assert.equal(stripUnstorable(deleted), deleted);
+
+  // The composed output is a fixed point of both functions.
+  assert.equal(stripControls(stored, "nonprintable", true), stored);
+  assert.equal(stripUnstorable(stored), stored);
+});
+
 test("stripControls feeds printable, valid text to the scrubbers", () => {
   // The display-sanitize-then-redact pipeline: one run of C1, a bidi override,
   // non-ASCII spaces, and a lone surrogate collapse to a single space, so the

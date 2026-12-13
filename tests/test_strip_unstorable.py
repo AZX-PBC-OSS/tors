@@ -22,7 +22,13 @@ What this gate pins:
   ``U+FFFD``, ``\\n``, ``\\t``, or ``\\x01``, and the second call on any
   result is the same object (idempotence);
 - the boundary: a non-``str`` argument raises ``TypeError`` (pyo3's own
-  message), never a silent coercion.
+  message), never a silent coercion;
+- composition: as the last stage of the display-sanitize-then-store
+  pipeline (``strip_controls`` then ``strip_accents`` then this), a
+  payload carrying every dirty class at once comes out printable,
+  accent-free, and storable, with Hangul syllables and a literal
+  ``U+FFFD`` preserved, and the pipeline's output is a fixed point of
+  all three sanitizers.
 """
 
 from __future__ import annotations
@@ -33,7 +39,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from tors import strip_unstorable
+from tors import strip_accents, strip_controls, strip_unstorable
 
 _HIGH = "\ud800"
 _LOW = "\udc00"
@@ -172,6 +178,80 @@ class TestPropertyParity:
     @settings(max_examples=200)
     def test_the_output_is_always_storable(self, text: str) -> None:
         assert _storable(strip_unstorable(text))
+
+
+class TestComposesWithTheOtherSanitizers:
+    """The store pipeline the three sanitizers assemble into: display
+    sanitize first (``strip_controls``), fold accents second
+    (``strip_accents``), guarantee storage safety last. One payload
+    carrying every dirty class at once must come out the other end
+    printable, accent-free, and storable, with the legitimate text
+    (Hangul syllables, a literal ``U+FFFD``) intact.
+
+    The order is not cosmetic: ``strip_accents`` demands strict UTF-8, so
+    a lone surrogate has to meet a surrogate-total stage before it can.
+    The storage deletion is that stage's last line of defense."""
+
+    # NUL, a lone high surrogate, a literal U+FFFD, OSC and 8-bit C1 ANSI
+    # sequences, tab, C1, a bidi override, NFD ``cafe``, Hangul, a lone low
+    # surrogate, and an unterminated CSI tail.
+    PAYLOAD = (
+        "\x00report\x1b[31mFAIL\x1b[0m\x00"
+        "\ud800\ufffd\x1b]0;title\x07\u009b31m\t\x85\u202e"
+        "cafe\u0301 \ud55c\uae00\udc00\x1b[31"
+    )
+
+    def test_the_display_accent_and_store_pipeline_lands_storable(self) -> None:
+        display = strip_controls(self.PAYLOAD, mode="nonprintable", strip_ansi=True)
+        assert display == " reportFAIL \ufffd cafe\u0301 \ud55c\uae00 "
+        assert display.encode("utf-8").decode("utf-8") == display
+
+        accented = strip_accents(display)
+        assert accented == " reportFAIL \ufffd cafe \ud55c\uae00 "
+        # The Hangul syllables and the caller's literal U+FFFD survive the
+        # accent fold; only the combining acute goes.
+        assert "\ud55c\uae00" in accented
+        assert "\ufffd" in accented
+
+        stored = strip_unstorable(accented)
+        assert stored == " reportFAIL \ufffd cafe \ud55c\uae00 "
+        assert _storable(stored), "the pipeline result is still unstorable"
+
+    def test_the_pipeline_composes_with_control_deletion(self) -> None:
+        display = strip_controls(
+            self.PAYLOAD,
+            mode="nonprintable",
+            strip_ansi=True,
+            replacement="",
+        )
+        assert display == "reportFAIL\ufffdcafe\u0301 \ud55c\uae00"
+
+        accented = strip_accents(display)
+        assert accented == "reportFAIL\ufffdcafe \ud55c\uae00"
+
+        stored = strip_unstorable(accented)
+        assert stored is accented
+        assert _storable(stored)
+
+    def test_the_pipeline_output_is_a_fixed_point_of_all_three_sanitizers(self) -> None:
+        stored = strip_unstorable(
+            strip_accents(strip_controls(self.PAYLOAD, mode="nonprintable", strip_ansi=True))
+        )
+        assert strip_controls(stored, mode="nonprintable", strip_ansi=True) is stored
+        assert strip_accents(stored) is stored
+        assert strip_unstorable(stored) is stored
+
+    def test_strip_accents_needs_a_surrogate_total_stage_before_it(self) -> None:
+        # The accent fold is the strict-UTF-8 stage: aimed at the raw dirty
+        # payload it raises instead of silently losing the surrogate, and the
+        # surrogate-total stages are what make it applicable.
+        with pytest.raises(UnicodeEncodeError, match="surrogates not allowed"):
+            strip_accents(self.PAYLOAD)
+
+        unstored = strip_unstorable(self.PAYLOAD)
+        assert _storable(unstored)
+        accented = strip_accents(unstored)
+        assert accented.encode("utf-8").decode("utf-8") == accented
 
 
 class TestArgumentBoundary:

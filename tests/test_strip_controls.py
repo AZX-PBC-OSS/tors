@@ -32,6 +32,13 @@ What this gate pins:
 - the mode boundary: unknown modes raise ``ValueError`` naming
   ``('c0', 'nonprintable')``; a non-``str`` is the TypeError (pyo3's own
   message), never a silent coercion.
+- composition: the scrub is transparent to legitimate multibyte text (a
+  decomposed ``cafe`` and Hangul syllables pass through every mode and
+  ANSI lane unchanged), so the ``strip_accents`` fold and the
+  ``strip_unstorable`` deletion compose cleanly behind it; on a payload
+  carrying every dirty class at once the three sanitizers together land
+  printable, accent-free, and storable text (pinned in full in
+  ``test_strip_unstorable.py``).
 - composition: ``mode="nonprintable"`` feeds the log, secret, and PII
   scrubbers printable, valid-UTF-8 text on inputs carrying C1 controls,
   bidi format characters, non-ASCII spaces, and lone surrogates, and the
@@ -47,7 +54,14 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from tors import scrub_log_text, scrub_pii, scrub_secrets, strip_controls
+from tors import (
+    scrub_log_text,
+    scrub_pii,
+    scrub_secrets,
+    strip_accents,
+    strip_controls,
+    strip_unstorable,
+)
 
 _ORACLE = re.compile(r"[\x00-\x1f\x7f]+")
 
@@ -543,6 +557,38 @@ class TestComposesWithScrubbers:
         # The correlation token keeps the domain and drops the local part.
         assert scrubbed.startswith("reach @example.com~")
         assert scrubbed.endswith(" or call ")
+
+
+class TestComposesWithTheSiblingSanitizers:
+    """The scrub sits ahead of the accent fold and the storage deletion in
+    the sanitize-then-store pipeline. That only works because it is
+    transparent to the text those stages exist for: combining marks and
+    Hangul syllables are printable and pass through every mode and ANSI
+    lane, and the scrub's output is always strict UTF-8."""
+
+    def test_decomposed_accents_and_hangul_survive_every_mode_and_ansi_lane(self) -> None:
+        text = "cafe\u0301 \ud55c\uae00\x00\x1b[31m"
+        for kwargs in (
+            {},
+            {"mode": "nonprintable"},
+            {"strip_ansi": True},
+            {"mode": "nonprintable", "strip_ansi": True},
+        ):
+            display = strip_controls(text, **kwargs)
+            assert "cafe\u0301 \ud55c\uae00" in display, (kwargs, display)
+            # ... so the accent fold downstream still sees them, and does
+            # its work on the marks while leaving the Hangul alone.
+            folded = strip_accents(display)
+            assert folded.startswith("cafe \ud55c\uae00"), (kwargs, folded)
+
+    def test_the_scrubbed_output_needs_no_further_storage_repair_here(self) -> None:
+        # The scrub never emits an unstorable scalar: no NUL is written and
+        # a lone surrogate collapses with its run (or neutralizes in place
+        # under c0), so the storage deletion behind it is a no-op on this
+        # lane's output.
+        for kwargs in ({}, {"strip_ansi": True}, {"mode": "nonprintable", "strip_ansi": True}):
+            display = strip_controls("a\x00\ud800b\x1b[31m", **kwargs)
+            assert strip_unstorable(display) is display, (kwargs, display)
 
 
 class TestArgumentBoundary:

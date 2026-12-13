@@ -547,3 +547,45 @@ class TestSanitizeThenScrubTwins:
         assert pii == tors.scrub_pii(sync_display, ["contact_email"], salt="")
         assert "AKIAIOSFODNN7EXAMPLE" not in log
         assert "me@example.com" not in pii
+
+
+class TestSanitizerCompositionTwins:
+    """The three-sanitizer store pipeline crosses the async facade: display
+    sanitize (``strip_controls``), accent fold (``strip_accents``), storage
+    deletion (``strip_unstorable``), each awaited in turn on one payload
+    carrying every dirty class at once. The twins must land exactly where
+    the synchronous pipeline does, valid UTF-8 end to end across the
+    worker-thread hops."""
+
+    # NUL, lone surrogates, a literal U+FFFD, OSC/8-bit C1/SGR ANSI
+    # sequences, C0 and non-printable controls, NFD ``cafe``, Hangul, and
+    # an unterminated CSI tail.
+    PAYLOAD = (
+        "\x00report\x1b[31mFAIL\x1b[0m\x00"
+        "\ud800\ufffd\x1b]0;title\x07\u009b31m\t\x85\u202e"
+        "cafe\u0301 \ud55c\uae00\udc00\x1b[31"
+    )
+
+    def test_the_display_accent_store_pipeline_crosses_every_twin(self) -> None:
+        async def run() -> tuple[str, str, str]:
+            display = await tors.aio.strip_controls(
+                self.PAYLOAD, mode="nonprintable", strip_ansi=True
+            )
+            accented = await tors.aio.strip_accents(display)
+            return display, accented, await tors.aio.strip_unstorable(accented)
+
+        display, accented, stored = asyncio.run(run())
+        assert display == " reportFAIL \ufffd cafe\u0301 \ud55c\uae00 "
+        assert accented == " reportFAIL \ufffd cafe \ud55c\uae00 "
+        assert stored == " reportFAIL \ufffd cafe \ud55c\uae00 "
+
+        # Same landing spot as the synchronous pipeline, and storable.
+        assert stored == tors.strip_unstorable(
+            tors.strip_accents(
+                tors.strip_controls(self.PAYLOAD, mode="nonprintable", strip_ansi=True)
+            )
+        )
+        for stage in (display, accented, stored):
+            assert stage.encode("utf-8").decode("utf-8") == stage
+        assert "\ud55c\uae00" in stored
+        assert "\ufffd" in stored
