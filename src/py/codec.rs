@@ -187,9 +187,12 @@ fn binascii_error(py: Python<'_>, message: String) -> PyErr {
 /// `urlsafe=True` reads RFC 4648 §5's alphabet instead of §4's (`-`/`_` accepted,
 /// `+`/`/` rejected as non-alphabet in strict mode), and `padding=False` also
 /// accepts a wholly unpadded final quad (`"Zg"`, `"Zm9vYg"`) while still
-/// rejecting partial padding (`"Zg="`) and a 1-mod-4 length. The stdlib has no
-/// padding switch, so these modes' contract is pinned by RFC 4648 vectors and
-/// four-way round-trip symmetry in tests/test_b64_decode.py. Non-`bool` values
+/// rejecting partial padding (`"Zg="`) and a 1-mod-4 length. Python 3.12-3.14
+/// has no padding switch on `base64.b64decode`, and Python 3.15's
+/// `base64.b64decode(..., padded=False)` forbids padding altogether (raising on
+/// `"Zg=="`), whereas tors's `padding=False` accepts both canonical padded and
+/// wholly unpadded tails, so these modes' contract is pinned by RFC 4648 vectors
+/// and four-way round-trip symmetry in tests/test_b64_decode.py. Non-`bool` values
 /// for any of these keywords raise `TypeError` (pyo3's `bool` extraction).
 #[pyfunction(signature = (s, *, validate = true, urlsafe = false, padding = true))]
 pub fn b64_decode(

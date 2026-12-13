@@ -52,13 +52,16 @@ Documented divergences, named (the parity discipline):
   there.
 
 The URL-safe and unpadded modes (``urlsafe=`` and ``padding=``) are pinned by
-``TestUrlSafeAndUnpaddedDecoding`` instead: ``base64.b64decode`` has no padding
-switch, and ``base64.urlsafe_b64decode`` is a lenient translated-alphabet
-wrapper with no ``validate=``, so neither mode has a row-for-row stdlib oracle.
-Their contract rests on RFC 4648's two alphabets, a literal battery, cross-
-alphabet rejection, and round-trip symmetry with the encoder in the same mode.
-The default spelling (``urlsafe=False, padding=True``) remains the machine this
-whole module differentially pins against the stdlib.
+``TestUrlSafeAndUnpaddedDecoding`` instead: Python 3.12-3.14 has no padding
+switch on ``base64.b64decode``, Python 3.15's
+``base64.b64decode(..., padded=False)`` forbids padding altogether (raising on
+``"Zg=="``) whereas tors's ``padding=False`` accepts both canonical padded and
+wholly unpadded tails, and ``base64.urlsafe_b64decode`` is a lenient
+translated-alphabet wrapper with no ``validate=``, so neither mode has a
+row-for-row stdlib oracle. Their contract rests on RFC 4648's two alphabets, a
+literal battery, cross-alphabet rejection, and round-trip symmetry with the
+encoder in the same mode. The default spelling (``urlsafe=False, padding=True``)
+remains the machine this whole module differentially pins against the stdlib.
 
 Decisions pinned here (from the spec, unchanged by the retarget):
 - ``validate=True`` is the default (the spec's signature; stdlib's default is
@@ -494,9 +497,13 @@ def _length_error(data_chars: int) -> tuple[str, str]:
 
 # The URL-safe and unpadded decode modes' literal battery:
 # (input, urlsafe, padding, validate) -> expected bytes or (qualname, message).
-# These modes have no row-for-row stdlib decode oracle (``base64.b64decode`` has
-# no padding switch; ``urlsafe_b64decode`` is the lenient translated-alphabet
-# wrapper), so each row's expected value is spec'd from RFC 4648 and pinned here.
+# These modes have no row-for-row stdlib decode oracle (Python 3.12-3.14 has no
+# padding switch on ``base64.b64decode``, Python 3.15's
+# ``base64.b64decode(..., padded=False)`` forbids padding altogether by raising
+# on ``"Zg=="`` whereas tors's ``padding=False`` accepts both canonical padded
+# and wholly unpadded tails, and ``urlsafe_b64decode`` is the lenient
+# translated-alphabet wrapper), so each row's expected value is spec'd from
+# RFC 4648 and pinned here.
 _DECODE_MODE_BATTERY: list[tuple[str, bool, bool, bool, bytes | tuple[str, str]]] = [
     # --- URL-safe alphabet, padded and unpadded ---
     ("-_8=", True, True, True, b"\xfb\xff"),
@@ -565,8 +572,11 @@ def _stdlib_optional_outcome(s: str, *, validate: bool, urlsafe: bool) -> bytes 
 
 class TestUrlSafeAndUnpaddedDecoding:
     """The two independent decode axes: RFC 4648 §5's alphabet and §3.2's
-    optional padding. The stdlib has no padding switch, and
-    ``base64.urlsafe_b64decode`` is a lenient translated-alphabet wrapper
+    optional padding. Python 3.12-3.14 has no padding switch on
+    ``base64.b64decode``, Python 3.15's ``base64.b64decode(..., padded=False)``
+    forbids padding altogether (raising on ``"Zg=="``) whereas tors's
+    ``padding=False`` accepts both canonical padded and wholly unpadded tails,
+    and ``base64.urlsafe_b64decode`` is a lenient translated-alphabet wrapper
     (``b64decode(s.translate(...))`` with no ``validate=``), so neither mode has
     the row-for-row stdlib differential the default spelling has. Their contract
     is therefore pinned three ways: the literal battery, cross-alphabet
@@ -653,12 +663,6 @@ class TestUrlSafeAndUnpaddedDecoding:
     @given(st.binary(max_size=48))
     @settings(max_examples=300)
     def test_urlsafe_lenient_decode_equals_the_stdlib_oracle(self, raw: bytes) -> None:
-        if not _STDLIB_FIXED:
-            pytest.skip(
-                "running stdlib predates the gh-145264 base64 security fix; "
-                "tors ships the fixed machine, so lenient parity with THIS "
-                "stdlib does not hold"
-            )
         s = base64.urlsafe_b64encode(raw).decode("ascii")
         assert b64_decode(s, urlsafe=True, validate=False) == base64.urlsafe_b64decode(s)
 

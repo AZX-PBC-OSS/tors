@@ -2619,9 +2619,12 @@ tors.b64_decode("-_8", urlsafe=True, padding=False)
 
 Partial padding stays an error in every mode (`'Zg='` → `Incorrect padding`), as does
 a 1-mod-4 length (`'Z'` → the length error), and the default `padding=True` rejects
-an unpadded string exactly as `base64.b64decode` does. The stdlib has no padding
-switch, and its `urlsafe_b64decode` is only a lenient translated-alphabet wrapper,
-so the two decoding axes are pinned by RFC 4648 vectors, round-trip symmetry, and
+an unpadded 2- or 3-character tail exactly as `base64.b64decode` does. Python 3.12-3.14
+has no padding switch on `base64.b64decode`, Python 3.15's
+`base64.b64decode(..., padded=False)` forbids padding altogether (raising on `"Zg=="`)
+whereas tors's `padding=False` accepts both canonical padded and wholly unpadded tails,
+and the stdlib's `urlsafe_b64decode` is only a lenient translated-alphabet wrapper.
+The two decoding axes are therefore pinned by RFC 4648 vectors, round-trip symmetry, and
 cross-alphabet rejection rather than the row-for-row stdlib comparison the default
 spelling has; the four `(urlsafe, padding)` combinations each round-trip their own
 encoder output.

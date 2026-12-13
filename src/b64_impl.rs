@@ -20,11 +20,14 @@
 //! the original pair is a spelling of the defaulted options, not a second
 //! implementation. The stdlib is the encode-side oracle in all four modes
 //! (`base64.b64encode` / `base64.urlsafe_b64encode`, with the trailing `=`
-//! stripped for the unpadded spelling); the stdlib's decode has no padding
-//! switch and its `urlsafe_b64decode` is a lenient translated-alphabet wrapper,
-//! so the decode-side modes are pinned by the RFC 4648 vectors, literal
-//! batteries, cross-alphabet rejection, and four-way round-trip symmetry
-//! (tests/test_b64_decode.py).
+//! stripped for the unpadded spelling); on the decode side, Python 3.12-3.14
+//! has no padding switch on `base64.b64decode`, Python 3.15's
+//! `base64.b64decode(..., padded=False)` forbids padding altogether (raising
+//! on `"Zg=="`) whereas tors's `padding=False` accepts both canonical padded
+//! and wholly unpadded tails, and `urlsafe_b64decode` is a lenient
+//! translated-alphabet wrapper, so the decode-side modes are pinned by the RFC
+//! 4648 vectors, literal batteries, cross-alphabet rejection, and four-way
+//! round-trip symmetry (tests/test_b64_decode.py).
 //!
 //! Decode parity contract: `tors.b64_decode(s, validate=...)` is
 //! `base64.b64decode(s, validate=...)` over ASCII strings (results, raised
@@ -391,7 +394,11 @@ pub fn decode_with_options(s: &str, options: DecodeOptions) -> Result<Vec<u8>, D
         // shape (its 2 or 3 symbols already emitted every complete byte), so
         // only a partial pad keeps this an error. A 1-mod-4 tail was handled
         // above, in both padding modes.
-        if options.padding == DecodePadding::Required || pads != 0 {
+        let reject_incomplete = match options.padding {
+            DecodePadding::Required => true,
+            DecodePadding::Optional => pads != 0,
+        };
+        if reject_incomplete {
             return Err(DecodeError::IncorrectPadding);
         }
     }
