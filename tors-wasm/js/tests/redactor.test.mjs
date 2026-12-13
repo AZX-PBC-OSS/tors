@@ -14,7 +14,9 @@
  */
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { CompiledKeyMatcher, CompiledRedactor, scrubLogText } from "@azx-pbc/tors";
@@ -32,6 +34,9 @@ import { refused, test, withHandle } from "./support.mjs";
 const PARITY_MATRIX = JSON.parse(
   readFileSync(fileURLToPath(new URL("../../../tests/key_matcher_parity.json", import.meta.url)), "utf8"),
 );
+
+/** The package root this suite belongs to. */
+const PACKAGE = join(import.meta.dirname, "..");
 
 /** One portable spec and its pinned observations, shared with the Python and
  * tors-wasm suites so all three real entry points answer the same. */
@@ -1125,6 +1130,43 @@ test("maxInputChars short-circuits oversized text before any WASM copy", () => {
   });
 });
 
+/**
+ * The external-memory and RSS growth of one uncapped scrub larger than the 32 MiB
+ * probe, measured in a fresh process.
+ *
+ * The probe that observes the WASM copy has to be shown capable of seeing it. In this
+ * process the compiled module is a single linear-memory instance whose earlier scans
+ * leave grown pages reusable, so the same copy can report a smaller delta depending on
+ * what ran before it. A fresh process starts at the initial heap, which makes the
+ * measurement deterministic, and the copy is larger than the probe so the measured
+ * growth keeps headroom above the assertion even if a build leaves some initial free
+ * heap.
+ */
+function freshProcessCopyGrowth() {
+  const script = `
+    import { CompiledRedactor } from "@azx-pbc/tors";
+    const huge = "a".repeat(48 * 1024 * 1024);
+    const redactor = CompiledRedactor.fromRules([]);
+    const before = process.memoryUsage();
+    const out = redactor.scrub(huge);
+    const after = process.memoryUsage();
+    redactor.free();
+    console.log(JSON.stringify({
+      external: after.external - before.external,
+      rss: after.rss - before.rss,
+      length: out.length,
+    }));
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    cwd: PACKAGE,
+    encoding: "utf8",
+    timeout: 60_000,
+  });
+  assert.equal(run.error, undefined, `the memory control did not finish: ${run.error?.message}`);
+  assert.equal(run.status, 0, run.stderr);
+  return JSON.parse(run.stdout);
+}
+
 test("maxInputChars refuses oversized text without growing WASM linear memory", () => {
   const huge = "a".repeat(32 * 1024 * 1024);
   const MiB = 1024 * 1024;
@@ -1134,61 +1176,62 @@ test("maxInputChars refuses oversized text without growing WASM linear memory", 
       withHandle(
         CompiledRedactor.fromRules([], { maxInputChars: 8, onLimitExceeded: "redact" }),
         (redactRedactor) => {
-          withHandle(CompiledRedactor.fromRules([]), (uncapped) => {
-            const before = process.memoryUsage();
+          const before = process.memoryUsage();
 
-            for (const call of [
-              () => throwRedactor.scrub(huge),
-              () => throwRedactor.contains(huge),
-              () => throwRedactor.findSpans(huge),
-              () => throwRedactor.scrubReport(huge),
-              () => throwRedactor.scrubFolded(huge),
-              () => throwRedactor.containsFolded(huge),
-              () => throwRedactor.findSpansFolded(huge),
-            ]) {
-              refused("input_limit_exceeded", call);
-            }
+          for (const call of [
+            () => throwRedactor.scrub(huge),
+            () => throwRedactor.contains(huge),
+            () => throwRedactor.findSpans(huge),
+            () => throwRedactor.scrubReport(huge),
+            () => throwRedactor.scrubFolded(huge),
+            () => throwRedactor.containsFolded(huge),
+            () => throwRedactor.findSpansFolded(huge),
+          ]) {
+            refused("input_limit_exceeded", call);
+          }
 
-            assert.equal(redactRedactor.scrub(huge), "***");
-            assert.equal(redactRedactor.scrubFolded(huge), "***");
-            assert.equal(redactRedactor.contains(huge), true);
-            assert.equal(redactRedactor.containsFolded(huge), true);
-            for (const call of [
-              () => redactRedactor.findSpans(huge),
-              () => redactRedactor.scrubReport(huge),
-              () => redactRedactor.findSpansFolded(huge),
-            ]) {
-              refused("input_limit_exceeded", call);
-            }
+          assert.equal(redactRedactor.scrub(huge), "***");
+          assert.equal(redactRedactor.scrubFolded(huge), "***");
+          assert.equal(redactRedactor.contains(huge), true);
+          assert.equal(redactRedactor.containsFolded(huge), true);
+          for (const call of [
+            () => redactRedactor.findSpans(huge),
+            () => redactRedactor.scrubReport(huge),
+            () => redactRedactor.findSpansFolded(huge),
+          ]) {
+            refused("input_limit_exceeded", call);
+          }
 
-            const afterShortCircuit = process.memoryUsage();
-            const shortCircuitExternal = afterShortCircuit.external - before.external;
-            const shortCircuitRss = afterShortCircuit.rss - before.rss;
-            assert.ok(
-              shortCircuitExternal < 8 * MiB,
-              `pre-WASM short-circuit grew external memory by ${(shortCircuitExternal / MiB).toFixed(1)} MiB`,
-            );
-            assert.ok(
-              shortCircuitRss < 16 * MiB,
-              `pre-WASM short-circuit grew RSS by ${(shortCircuitRss / MiB).toFixed(1)} MiB`,
-            );
+          const afterShortCircuit = process.memoryUsage();
+          const shortCircuitExternal = afterShortCircuit.external - before.external;
+          const shortCircuitRss = afterShortCircuit.rss - before.rss;
+          assert.ok(
+            shortCircuitExternal < 8 * MiB,
+            `pre-WASM short-circuit grew external memory by ${(shortCircuitExternal / MiB).toFixed(1)} MiB`,
+          );
+          assert.ok(
+            shortCircuitRss < 16 * MiB,
+            `pre-WASM short-circuit grew RSS by ${(shortCircuitRss / MiB).toFixed(1)} MiB`,
+          );
 
-            // Positive control: crossing into WASM with the same 32 MiB string
-            // grows external memory and RSS by at least 32 MiB.
-            const controlBefore = process.memoryUsage();
-            assert.equal(uncapped.scrub(huge).length, huge.length);
-            const controlAfter = process.memoryUsage();
-            const controlExternal = controlAfter.external - controlBefore.external;
-            const controlRss = controlAfter.rss - controlBefore.rss;
-            assert.ok(
-              controlExternal >= 32 * MiB,
-              `expected WASM copy to grow external memory by >= 32 MiB, got ${(controlExternal / MiB).toFixed(1)} MiB`,
-            );
-            assert.ok(
-              controlRss >= 32 * MiB,
-              `expected WASM copy to grow RSS by >= 32 MiB, got ${(controlRss / MiB).toFixed(1)} MiB`,
-            );
-          });
+          // Positive control: crossing into WASM with a copy larger than this probe
+          // grows external memory and RSS by at least 32 MiB. It runs in a fresh
+          // process, because the compiled module is one linear-memory instance: pages
+          // earlier scans left grown and reusable shrink this delta depending on what
+          // ran before, which makes the same measurement flaky here.
+          const control = freshProcessCopyGrowth();
+          assert.ok(
+            control.length >= huge.length,
+            "the control redacted fewer bytes than this probe",
+          );
+          assert.ok(
+            control.external >= 32 * MiB,
+            `expected a fresh-process WASM copy to grow external memory by >= 32 MiB, got ${(control.external / MiB).toFixed(1)} MiB`,
+          );
+          assert.ok(
+            control.rss >= 32 * MiB,
+            `expected a fresh-process WASM copy to grow RSS by >= 32 MiB, got ${(control.rss / MiB).toFixed(1)} MiB`,
+          );
         },
       );
     },
@@ -2066,8 +2109,9 @@ test("the key matcher agrees with the cross-surface parity matrix", () => {
 
 /**
  * The shared cross-surface rule matrix: one portable rule sequence per case plus the
- * text it must scrub, consumed unchanged by the Rust core tests, the Python tests, and
- * the WASM Rust tests.
+ * text it must scrub, and, for a combined pipeline, the wider scan expectations
+ * (`spans`, `report_counts`, `contains`, and the folded set). Consumed unchanged by the
+ * Rust core tests, the Python tests, and the WASM Rust tests.
  */
 const RULE_PARITY_MATRIX = JSON.parse(
   readFileSync(
@@ -2077,9 +2121,34 @@ const RULE_PARITY_MATRIX = JSON.parse(
 );
 
 test("the redactor agrees with the cross-surface rule parity matrix", () => {
-  for (const { name, rules, text, scrub } of RULE_PARITY_MATRIX.cases) {
+  for (const entry of RULE_PARITY_MATRIX.cases) {
+    const { name, rules, text, scrub } = entry;
     withHandle(CompiledRedactor.fromRules(rules), (redactor) => {
       assert.equal(redactor.scrub(text), scrub, name);
+      // A combined case carries the wider scan expectations; each one is asserted
+      // when present, so a surface that wires only the plain scrub cannot pass.
+      if ("contains" in entry) {
+        assert.equal(redactor.contains(text), entry.contains, name);
+      }
+      if ("spans" in entry) {
+        assert.deepEqual(redactor.findSpans(text), entry.spans, name);
+      }
+      if ("report_counts" in entry) {
+        const report = redactor.scrubReport(text);
+        assert.equal(report.text, scrub, name);
+        assert.deepEqual(report.counts, entry.report_counts, name);
+        assert.deepEqual(report.spans, entry.spans, name);
+      }
+      if ("scrub_folded" in entry) {
+        const mode = entry.fold_mode;
+        assert.equal(redactor.scrubFolded(text, mode), entry.scrub_folded, name);
+        assert.equal(redactor.containsFolded(text, mode), entry.contains_folded, name);
+        assert.deepEqual(
+          redactor.findSpansFolded(text, { mode }),
+          entry.spans_folded,
+          name,
+        );
+      }
     });
   }
   for (const { name, rules, refusal_code } of RULE_PARITY_MATRIX.refusals) {

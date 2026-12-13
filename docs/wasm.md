@@ -529,8 +529,8 @@ the fold reveals. Each lane validates the bytes it scanned, so a rule behind a
 checksum fires on the rejoined folded capture, while an allowlist is still
 judged on the original span. The folded allowlist exemption is per lane: for
 `segment` and `kv` rules an exempt region skips what is nested inside it within
-the folded lane, while for `prefix` and `context` rules an allowlist match skips
-only that candidate and leaves nested candidates of the same rule enumerable. A
+the folded lane, while for `prefix`, `context`, and `literals` rules an allowlist
+match skips only that candidate and leaves nested candidates of the same rule enumerable. A
 folded exemption never suppresses a match the raw scan found on its own. `containsFolded(text,
 mode?, maxChars?, foldFullstop?)` is the same detection without the splice: it
 folds once and answers `true` as soon as one candidate survives, so it saves

@@ -4531,12 +4531,14 @@ def test_builder_sequence_copy_has_the_same_unbounded_batch_backstop() -> None:
         tors.Rule.prefix("p", ["sk-"] * 100_001)
 
 
-# --- allowlists and kv key-matching options --------------------------------
+# --- allowlists, kv key-matching options, and the parity matrix ------------
 
 # The shared cross-surface parity matrix for rule allowlists (`kv` and
-# `builtin` rules) and `kv` key-matching options, plus their spec refusals.
-# One portable document, consumed unchanged by the Rust core tests, the WASM
-# Rust tests, and the built package's JS tests.
+# `builtin` rules), `kv` key-matching options, `literals` sets, namespace
+# preset builtins, and the wider scan expectations a combined pipeline
+# carries, plus their spec refusals. One portable document, consumed unchanged
+# by the Rust core tests, the WASM Rust tests, and the built package's JS
+# tests.
 REDACTOR_RULE_PARITY = json.loads(
     (Path(__file__).parent / "redactor_rule_parity.json").read_text(encoding="utf-8")
 )
@@ -4545,7 +4547,28 @@ REDACTOR_RULE_PARITY = json.loads(
 @pytest.mark.parametrize("case", REDACTOR_RULE_PARITY["cases"], ids=lambda case: case["name"])
 def test_rules_match_the_cross_surface_parity_matrix(case: dict) -> None:
     redactor = tors.CompiledRedactor(case["rules"])
-    assert redactor.scrub(case["text"]) == case["scrub"], case["name"]
+    text = case["text"]
+    scrubbed = redactor.scrub(text)
+    assert scrubbed == case["scrub"], case["name"]
+    # A combined case carries the wider scan expectations; each one is asserted
+    # when present, so a surface that wires only the plain scrub cannot pass
+    # the document.
+    if "contains" in case:
+        assert redactor.contains(text) is case["contains"], case["name"]
+    if "spans" in case:
+        assert redactor.find_spans(text) == case["spans"], case["name"]
+    if "report_counts" in case:
+        report = redactor.scrub_report(text)
+        assert report["text"] == scrubbed, case["name"]
+        assert report["counts"] == case["report_counts"], case["name"]
+        assert report["spans"] == case["spans"], case["name"]
+    if "scrub_folded" in case:
+        mode = case["fold_mode"]
+        folded = redactor.scrub_folded(text, mode=mode)
+        assert folded == case["scrub_folded"], case["name"]
+        assert redactor.contains_folded(text, mode=mode) is case["contains_folded"], case["name"]
+        folded_spans = redactor.find_spans_folded(text, mode=mode)
+        assert folded_spans == case["spans_folded"], case["name"]
 
 
 @pytest.mark.parametrize(

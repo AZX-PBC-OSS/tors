@@ -12127,10 +12127,25 @@ mod tests {
     }
 
     #[cfg(feature = "full")]
+    fn parity_stage(value: &serde_json::Value) -> Result<u8> {
+        match value.get("stage") {
+            None => Ok(0),
+            Some(entry) => entry
+                .as_u64()
+                .filter(|stage| *stage <= 3)
+                .map(|stage| stage as u8)
+                .ok_or_else(|| RedactorError::new("stage must be in 0..=3")),
+        }
+    }
+
+    #[cfg(feature = "full")]
     fn parity_rule(value: &serde_json::Value) -> Result<RuleSpec> {
         let known = [
             "kind",
             "name",
+            "label",
+            "priority",
+            "stage",
             "allow_prefixes",
             "allow_exact",
             "allow_case_insensitive",
@@ -12230,9 +12245,17 @@ mod tests {
         };
         Ok(RuleSpec {
             name: parity_str(value, "name").expect("a name"),
-            label: None,
-            priority: 0,
-            stage: 0,
+            label: parity_str(value, "label"),
+            priority: value
+                .get("priority")
+                .map(|entry| {
+                    entry
+                        .as_i64()
+                        .and_then(|priority| i16::try_from(priority).ok())
+                        .expect("priority must be in -32768..=32767")
+                })
+                .unwrap_or(0),
+            stage: parity_stage(value)?,
             validator: None,
             allow_prefixes: parity_strings(value, "allow_prefixes"),
             allow_exact: parity_strings(value, "allow_exact"),
@@ -12253,6 +12276,33 @@ mod tests {
         CompiledRedactor::compile(specs, None, None)
     }
 
+    /// A case's expected span list as `(start, end, rule, label)`, the shape
+    /// every surface's span report carries.
+    #[cfg(feature = "full")]
+    fn parity_expected_spans(value: &serde_json::Value) -> Vec<(usize, usize, String, String)> {
+        value
+            .as_array()
+            .expect("a span list")
+            .iter()
+            .map(|span| {
+                (
+                    span["start"].as_u64().expect("a span start") as usize,
+                    span["end"].as_u64().expect("a span end") as usize,
+                    span["rule"].as_str().expect("a span rule").to_owned(),
+                    span["label"].as_str().expect("a span label").to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "full")]
+    fn parity_spans(spans: &[SpanInfo]) -> Vec<(usize, usize, String, String)> {
+        spans
+            .iter()
+            .map(|span| (span.start, span.end, span.rule.clone(), span.label.clone()))
+            .collect()
+    }
+
     #[cfg(feature = "full")]
     #[test]
     fn rules_match_the_cross_surface_parity_matrix() {
@@ -12270,6 +12320,80 @@ mod tests {
                 expected,
                 "parity case {name}"
             );
+            // A combined case carries the wider scan expectations; each one is
+            // asserted when present, so a surface that wires only the plain
+            // scrub cannot pass the document.
+            if let Some(expected) = case.get("contains") {
+                assert_eq!(
+                    redactor.contains(text).expect("the scan runs"),
+                    expected.as_bool().expect("a contains flag"),
+                    "parity case {name}: contains"
+                );
+            }
+            let expected_spans = case.get("spans").map(parity_expected_spans);
+            if let Some(expected_spans) = &expected_spans {
+                assert_eq!(
+                    parity_spans(&redactor.find_spans(text, true).expect("the scan runs")),
+                    *expected_spans,
+                    "parity case {name}: find_spans"
+                );
+            }
+            if let Some(counts) = case.get("report_counts") {
+                let expected_spans = expected_spans
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("parity case {name}: report_counts needs spans"));
+                let report = redactor.scrub_report(text).expect("the scan runs");
+                assert_eq!(report.text, expected, "parity case {name}: report text");
+                assert_eq!(
+                    parity_spans(&report.spans),
+                    *expected_spans,
+                    "parity case {name}: report spans"
+                );
+                let reported: BTreeMap<&str, usize> = report
+                    .counts
+                    .iter()
+                    .map(|(rule, count)| (rule.as_str(), *count))
+                    .collect();
+                let declared: BTreeMap<&str, usize> = counts
+                    .as_object()
+                    .expect("a count map")
+                    .iter()
+                    .map(|(rule, count)| (rule.as_str(), count.as_u64().expect("a count") as usize))
+                    .collect();
+                assert_eq!(reported, declared, "parity case {name}: report counts");
+            }
+            if let Some(expected) = case.get("scrub_folded") {
+                let mode_name = case["fold_mode"].as_str().expect("a fold mode");
+                let mode = fold_impl::Mode::from_name(mode_name)
+                    .unwrap_or_else(|| panic!("parity case {name}: unknown fold mode"));
+                let fullstop = mode.folds_fullstop();
+                assert_eq!(
+                    redactor
+                        .scrub_folded(text, mode, fullstop, None)
+                        .expect("the scan runs")
+                        .into_owned(),
+                    expected.as_str().expect("an expected output"),
+                    "parity case {name}: scrub_folded"
+                );
+                assert_eq!(
+                    redactor
+                        .contains_folded(text, mode, fullstop, None)
+                        .expect("the scan runs"),
+                    case["contains_folded"]
+                        .as_bool()
+                        .expect("a contains_folded flag"),
+                    "parity case {name}: contains_folded"
+                );
+                assert_eq!(
+                    parity_spans(
+                        &redactor
+                            .find_spans_folded(text, mode, fullstop, None, true)
+                            .expect("the scan runs"),
+                    ),
+                    parity_expected_spans(&case["spans_folded"]),
+                    "parity case {name}: find_spans_folded"
+                );
+            }
         }
         for case in matrix["refusals"].as_array().expect("refusal cases") {
             let name = case["name"].as_str().expect("a case name");

@@ -46,12 +46,14 @@
 //!   resolves specifically to a spelling in `exact_keys` (exact-key
 //!   precedence).
 //!
-//! Fixed cells run each iteration as well: the **non-retriggering idempotence**
-//! lane, the checked `max_spans` budget (the exact count succeeds, one below it
-//! errors — never a silent truncation), the key-matcher agreement above, and
-//! the **input-cap** lane (the exact scalar count accepts, one fewer refuses
-//! under both policies, `LimitPolicy::Redact` answers only the bounded-work
-//! limits, and every span report refuses). The idempotence lane is
+//! Fixed cells run each iteration as well: the **assembled preset pipeline**
+//! (one literal rule beside all seven namespace presets in one redactor), the
+//! **non-retriggering idempotence** lane, the checked `max_spans` budget (the
+//! exact count succeeds, one below it errors — never a silent truncation), the
+//! key-matcher agreement above, and the **input-cap** lane (the exact scalar
+//! count accepts, one fewer refuses under both policies,
+//! `LimitPolicy::Redact` answers only the bounded-work limits, and every span
+//! report refuses). The idempotence lane is
 //! deliberately scoped: a built-in rule replacing with `***` and a literal
 //! placeholder that cannot contain its own marker are fixed points, while an
 //! arbitrary custom `Literal` replacement is not — `a -> aa` is a legal rule
@@ -908,6 +910,37 @@ fn check_idempotence() {
     assert_idempotent(&placeholder, "a sk-abc12345 b");
 }
 
+/// The assembled pipeline: one literal rule beside all seven namespace presets
+/// in a single compiled redactor, over text carrying a shape from every family.
+/// The generated pairs exercise the kinds one at a time; this cell runs the
+/// fused log lanes, the preset selections, and the literal scanner together
+/// through every scan entry point [`check_one`] covers.
+fn check_combined_presets() {
+    let mut specs = vec![rule(
+        "tenant",
+        RuleSpecKind::Literals {
+            literals: vec!["tenant-secret".to_owned(), "secret-01".to_owned()],
+            case_insensitive: false,
+            left: Boundary::None,
+            right: Boundary::None,
+        },
+    )];
+    for (index, preset) in BuiltinRule::PRESET_SPECS.iter().enumerate() {
+        specs.push(rule(
+            &format!("preset{index}"),
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse(preset).expect("a listed preset parses"),
+            },
+        ));
+    }
+    check_one(
+        "tenant-secret-01 Bearer status-secret \
+         commit 0123456789abcdef0123456789abcdef01234567 \
+         mail a@b.co card 4111111111111111",
+        specs,
+    );
+}
+
 /// `CompiledKeyMatcher` under fuzzed option combinations: every registered key
 /// matches itself, `exact_keys` take precedence over `keys`, any returned key
 /// is a registered spelling, and with both segmentation flags off (and the
@@ -1201,6 +1234,7 @@ fuzz_target!(|case: Case| {
 
     check_max_spans();
     check_idempotence();
+    check_combined_presets();
     check_key_matcher(&case.keys);
     check_input_limits(case.text.as_str(), || vec![build(&case.first, 0)]);
 });

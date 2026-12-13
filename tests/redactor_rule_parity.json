@@ -1,5 +1,5 @@
 {
-  "comment": "The canonical cross-surface redaction-rule parity matrix: one shared set of portable rule-sequence specs, input texts, and expected outputs that every surface's hermetic suite consumes unchanged (Rust core tests in src/redactor_impl.rs, Python tests/test_redactor.py, WASM Rust tests tors-wasm/tests/compiled.rs, and the built package's tors-wasm/js/tests/redactor.test.mjs). The documents speak the portable schema exactly (snake_case, absent fields taking the documented defaults), so each suite compiles them through its own constructor and asserts the same scrubbed output. Every case pins an exemption list, a `kv` key-matching option, a `literals` set with its boundaries, case folding, and containment order, or a namespace preset builtin with its allowlist; the refusals are rejections every surface must refuse with its own error type, including the strict `null` refusals for `allow_case_insensitive` and a `literals` set's `case_insensitive` and `literals`, so a surface that silently defaults one fails here. A refusal's optional `refusal_code` names the wire code the coded WASM surfaces must answer (`invalid_spec` when absent, `invalid_rule` for unknown vocabulary such as an invented builtin alias), while the uncoded Rust core and Python surfaces only require a refusal.",
+  "comment": "The canonical cross-surface redaction-rule parity matrix: one shared set of portable rule-sequence specs, input texts, and expected outputs that every surface's hermetic suite consumes unchanged (Rust core tests in src/redactor_impl.rs, Python tests/test_redactor.py, WASM Rust tests tors-wasm/tests/compiled.rs, and the built package's tors-wasm/js/tests/redactor.test.mjs). The documents speak the portable schema exactly (snake_case, absent fields taking the documented defaults), so each suite compiles them through its own constructor and asserts the same scrubbed output. Every case pins an exemption list, a `kv` key-matching option, a `literals` set with its boundaries, case folding, and containment order, or a namespace preset builtin with its allowlist; the refusals are rejections every surface must refuse with its own error type, including the strict `null` refusals for `allow_case_insensitive` and a `literals` set's `case_insensitive` and `literals`, so a surface that silently defaults one fails here. A case may carry the wider scan expectations of a combined pipeline: `spans` (the resolved `find_spans` report, each span naming its rule and label), `report_counts` (the per-rule `scrub_report` counts, whose text and spans must equal `scrub` and `spans`), `contains`, and, under `fold_mode`, `scrub_folded`, `spans_folded`, and `contains_folded`. Each suite asserts every expectation a case carries, so a surface that wires only the plain scrub fails the combined cases. A refusal's optional `refusal_code` names the wire code the coded WASM surfaces must answer (`invalid_spec` when absent, `invalid_rule` for unknown vocabulary such as an invented builtin alias), while the uncoded Rust core and Python surfaces only require a refusal.",
   "cases": [
     {
       "name": "allow-prefixes-exempt-the-kv-value",
@@ -411,6 +411,109 @@
       ],
       "text": "Bearer trusted-token-1234567890 Bearer secret-token-1234567890",
       "scrub": "Bearer trusted-token-1234567890 Bearer ***"
+    },
+    {
+      "name": "combined-literals-presets-allowlists-and-stages",
+      "rules": [
+        {
+          "kind": "literals",
+          "name": "tenant",
+          "literals": ["acme-console", "console-token"]
+        },
+        { "kind": "builtin", "name": "log", "builtin": "log:all" },
+        {
+          "kind": "builtin",
+          "name": "secrets",
+          "builtin": "secret:all",
+          "label": "secrets label"
+        },
+        { "kind": "builtin", "name": "pii", "builtin": "pii:all", "stage": 1 },
+        {
+          "kind": "kv",
+          "name": "kv",
+          "keys": ["recovery_code"],
+          "allow_exact": ["trusted-code"],
+          "stage": 1
+        }
+      ],
+      "text": "tenant acme-console-token-01 sees Bearer status-secret commit 0123456789abcdef0123456789abcdef01234567 card 4111111111111111 mail ops@acme.example recovery_code=trusted-code recovery_code=other-code",
+      "scrub": "tenant ***-01 sees Bearer *** commit *** card *** mail *** recovery_code=trusted-code recovery_code=***",
+      "spans": [
+        { "start": 7, "end": 25, "rule": "tenant", "label": "tenant" },
+        { "start": 41, "end": 54, "rule": "log", "label": "log" },
+        { "start": 62, "end": 102, "rule": "secrets", "label": "secrets label" },
+        { "start": 108, "end": 124, "rule": "pii", "label": "pii" },
+        { "start": 130, "end": 146, "rule": "pii", "label": "pii" },
+        { "start": 174, "end": 198, "rule": "kv", "label": "kv" }
+      ],
+      "report_counts": { "tenant": 1, "log": 1, "secrets": 1, "pii": 2, "kv": 1 },
+      "contains": true,
+      "fold_mode": "nfkc_invisible",
+      "scrub_folded": "tenant ***-01 sees Bearer *** commit *** card *** mail *** recovery_code=trusted-code recovery_code=***",
+      "spans_folded": [
+        { "start": 7, "end": 25, "rule": "tenant", "label": "tenant" },
+        { "start": 41, "end": 54, "rule": "log", "label": "log" },
+        { "start": 62, "end": 102, "rule": "secrets", "label": "secrets label" },
+        { "start": 108, "end": 124, "rule": "pii", "label": "pii" },
+        { "start": 130, "end": 146, "rule": "pii", "label": "pii" },
+        { "start": 174, "end": 198, "rule": "kv", "label": "kv" }
+      ],
+      "contains_folded": true
+    },
+    {
+      "name": "combined-literals-and-presets-detect-only-under-folding",
+      "rules": [
+        {
+          "kind": "literals",
+          "name": "tenant",
+          "literals": ["acme-console-token"]
+        },
+        { "kind": "builtin", "name": "pii", "builtin": "pii:all" }
+      ],
+      "text": "tenant acme-c\uFF4Fnsole-token mail ops\uFF20acme.example",
+      "scrub": "tenant acme-c\uFF4Fnsole-token mail ops\uFF20acme.example",
+      "spans": [],
+      "report_counts": {},
+      "contains": false,
+      "fold_mode": "nfkc_invisible",
+      "scrub_folded": "tenant *** mail ***",
+      "spans_folded": [
+        { "start": 7, "end": 25, "rule": "tenant", "label": "tenant" },
+        { "start": 31, "end": 47, "rule": "pii", "label": "pii" }
+      ],
+      "contains_folded": true
+    },
+    {
+      "name": "combined-partial-overlap-and-preset-containment",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "log",
+          "builtin": "log:all",
+          "allow_prefixes": ["public-"]
+        },
+        {
+          "kind": "literals",
+          "name": "tenant",
+          "literals": ["acme-secret", "secret-key", "acme-internal"],
+          "priority": 1
+        }
+      ],
+      "text": "tenant acme-secret-key Bearer acme-internal-token Bearer public-token-1234567890",
+      "scrub": "tenant *** Bearer *** Bearer public-token-1234567890",
+      "spans": [
+        { "start": 7, "end": 22, "rule": "tenant", "label": "tenant" },
+        { "start": 30, "end": 49, "rule": "tenant", "label": "tenant" }
+      ],
+      "report_counts": { "tenant": 2 },
+      "contains": true,
+      "fold_mode": "nfkc_invisible",
+      "scrub_folded": "tenant *** Bearer *** Bearer public-token-1234567890",
+      "spans_folded": [
+        { "start": 7, "end": 22, "rule": "tenant", "label": "tenant" },
+        { "start": 30, "end": 49, "rule": "tenant", "label": "tenant" }
+      ],
+      "contains_folded": true
     }
   ],
   "refusals": [

@@ -2252,8 +2252,10 @@ fn key_matcher_matches_the_cross_surface_parity_matrix() {
 }
 
 /// The shared cross-surface rule matrix: one portable rule sequence per case
-/// plus the text it must scrub, consumed unchanged by the Rust core tests, the
-/// Python tests, and the built package's JS tests.
+/// plus the text it must scrub, and, for a combined pipeline, the wider scan
+/// expectations (`spans`, `report_counts`, `contains`, and the folded set).
+/// Consumed unchanged by the Rust core tests, the Python tests, and the built
+/// package's JS tests.
 #[test]
 fn rules_match_the_cross_surface_parity_matrix() {
     let matrix: Value = serde_json::from_str(include_str!("../../tests/redactor_rule_parity.json"))
@@ -2268,6 +2270,66 @@ fn rules_match_the_cross_surface_parity_matrix() {
             case["scrub"].as_str().expect("an expected output"),
             "parity case {name}"
         );
+        // A combined case carries the wider scan expectations; each one is
+        // asserted when present, so a surface that wires only the plain scrub
+        // cannot pass the document.
+        if let Some(expected) = case.get("contains") {
+            assert_eq!(
+                redactor.contains(text).expect("the scan runs"),
+                expected.as_bool().expect("a contains flag"),
+                "parity case {name}: contains"
+            );
+        }
+        if let Some(expected) = case.get("spans") {
+            assert_eq!(
+                &parse_json(&redactor.find_spans_json(text, true).expect("the scan runs")),
+                expected,
+                "parity case {name}: find_spans"
+            );
+        }
+        if let Some(counts) = case.get("report_counts") {
+            let report = parse_json(&redactor.scrub_report_json(text).expect("the scan runs"));
+            assert_eq!(
+                report["text"], case["scrub"],
+                "parity case {name}: report text"
+            );
+            assert_eq!(
+                report["spans"], case["spans"],
+                "parity case {name}: report spans"
+            );
+            assert_eq!(
+                &report["counts"], counts,
+                "parity case {name}: report counts"
+            );
+        }
+        if let Some(expected) = case.get("scrub_folded") {
+            let mode = case["fold_mode"].as_str().expect("a fold mode");
+            assert_eq!(
+                redactor
+                    .scrub_folded(text, Some(mode), None, None, &[])
+                    .expect("the scan runs"),
+                expected.as_str().expect("an expected output"),
+                "parity case {name}: scrub_folded"
+            );
+            assert_eq!(
+                redactor
+                    .contains_folded(text, Some(mode), None, None, &[])
+                    .expect("the scan runs"),
+                case["contains_folded"]
+                    .as_bool()
+                    .expect("a contains_folded flag"),
+                "parity case {name}: contains_folded"
+            );
+            assert_eq!(
+                &parse_json(
+                    &redactor
+                        .find_spans_folded_json(text, Some(mode), None, None, true, &[])
+                        .expect("the scan runs")
+                ),
+                &case["spans_folded"],
+                "parity case {name}: find_spans_folded"
+            );
+        }
     }
     for case in matrix["refusals"].as_array().expect("refusal cases") {
         let name = case["name"].as_str().expect("a case name");
