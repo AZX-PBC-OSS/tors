@@ -32,6 +32,7 @@ without starving the test runner.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import subprocess
@@ -275,15 +276,23 @@ for label, call in (
         """Directories deliberately keep the pinned environment-failure shape
         (OSError: IsADirectoryError on Linux), and a missing path stays
         FileNotFoundError; the kind refusal must not eat either."""
-        with pytest.raises(OSError):
-            to_markdown(str(tmp_path))
-        with pytest.raises(OSError):
-            to_markdown(str(tmp_path / "nope.pdf"))
-        if sys.platform == "linux":
-            with pytest.raises(IsADirectoryError):
-                to_markdown(str(tmp_path))
+        from tors_documents import aio as payload_aio
+
+        calls: tuple[Callable[[str], Any], ...] = (
+            to_markdown,
+            pdf_page_count,
+            has_macros,
+            lambda p: sniff(path=p),
+            lambda p: asyncio.run(payload_aio.has_macros(p)),
+            lambda p: asyncio.run(payload_aio.sniff(path=p)),
+        )
+        for call in calls:
+            with pytest.raises(OSError) as dir_exc:
+                call(str(tmp_path))
+            if sys.platform == "linux":
+                assert isinstance(dir_exc.value, IsADirectoryError)
             with pytest.raises(FileNotFoundError):
-                pdf_page_count(str(tmp_path / "nope.pdf"))
+                call(str(tmp_path / "nope.pdf"))
 
     def test_a_directory_with_a_tiny_explicit_budget_keeps_the_eisdir(self, tmp_path: Path) -> None:
         """The budget gate shares the directory doctrine the kind gate has:
@@ -546,6 +555,8 @@ class TestPathCoercionNamesTheArgument:
             to_text,
             html_title,
             html_extract,
+            has_macros,
+            pytest.param(lambda p: sniff(path=p), id="sniff"),
             page_geometry,
             page_layout,
             page_tables,
@@ -567,6 +578,19 @@ class TestPathCoercionNamesTheArgument:
         message = str(raised.value)
         assert "path" in message, message
         assert "123" in message, message
+
+    def test_aio_sniff_and_has_macros_int_path_is_a_type_error_naming_path(self) -> None:
+        from tors_documents import aio as payload_aio
+
+        for coro_fn in (
+            lambda p: payload_aio.has_macros(p),
+            lambda p: payload_aio.sniff(path=p),
+        ):
+            with pytest.raises(TypeError) as raised:
+                asyncio.run(coro_fn(123))
+            message = str(raised.value)
+            assert "path" in message, message
+            assert "123" in message, message
 
     def test_pathlike_inputs_still_convert_identically(self, tmp_path: Path) -> None:
         """The coercion fix must not narrow the accepted shapes: a

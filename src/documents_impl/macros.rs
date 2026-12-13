@@ -53,15 +53,18 @@ use super::DocumentError::Convert;
 const CONTENT_TYPES_CAP: usize = 2 * 1024 * 1024;
 
 /// The most one package-level relationship part (`_rels/.rels`) may occupy,
-/// and the most package metadata entries (`[Content_Types].xml` plus
-/// `_rels/.rels`, duplicates included) one container may hand the scan. An
-/// OPC package has exactly one of each, so a container carrying more is shaped
-/// to hide evidence past the scan's reach, which is what a fail-closed answer
-/// refuses. A package's per-part relationship files are deliberately not read:
-/// a deck or a workbook has one per slide or sheet, and the macro parts they
-/// would point at are already named by the central directory.
+/// the most package metadata entries (`[Content_Types].xml` plus
+/// `_rels/.rels`, duplicates included) one container may hand the scan, and
+/// the cumulative inflated-byte ceiling across all of them. An OPC package has
+/// exactly one of each, so a container carrying more parts or more total
+/// inflated metadata bytes is shaped to hide evidence or amplify XML scan work,
+/// which is what a fail-closed answer refuses. A package's per-part
+/// relationship files are deliberately not read: a deck or a workbook has one
+/// per slide or sheet, and the macro parts they would point at are already
+/// named by the central directory.
 const RELS_CAP: usize = 512 * 1024;
 const METADATA_PART_LIMIT: usize = 64;
+const METADATA_TOTAL_BYTE_CAP: usize = 4 * 1024 * 1024;
 
 /// How much of a Word `WordDocument` stream the FIB check reads: the fixed
 /// FibBase plus the counted field groups up to the Word 6.0/95 `ccpMcr` slot.
@@ -175,13 +178,20 @@ pub fn has_macros_reader<R: Read + Seek>(reader: &mut R, len: u64) -> Result<boo
     let mut head = [0u8; 8];
     let read = read_prefix(reader, &mut head, len).map_err(MacroError::into_document)?;
     if read.starts_with(&ZIP_LOCAL_HEADER_SIG) {
-        return ooxml_has_macros(reader, len).map_err(MacroError::into_document);
+        return ooxml_has_macros(reader, len, true).map_err(MacroError::into_document);
     }
     if read.starts_with(&OLE_MAGIC) {
         return ole_has_macros(reader, len).map_err(MacroError::into_document);
     }
-    // Not an office container: a plain PDF, HTML page, CSV, or arbitrary
-    // bytes carries no VBA project and has nothing to fail closed about.
+    // A ZIP package can carry arbitrary prefix bytes (such as leading framing
+    // or a self-extracting stub) and still resolve from its trailing
+    // end-of-central-directory record. Inspect any resolvable or over-cap ZIP
+    // tail rather than concluding from the first eight bytes alone; plain
+    // non-ZIP inputs without a ZIP directory answer false.
+    if len >= zip_audit::ZIP_EOCD_MIN_LEN as u64 {
+        return ooxml_has_macros(reader, len, false).map_err(MacroError::into_document);
+    }
+    // Too short to hold an office container header or an EOCD record.
     Ok(false)
 }
 
@@ -246,21 +256,35 @@ fn read_prefix<R: Read + Seek>(
 
 /// The ZIP package lane: positive central-directory evidence first, then the
 /// package's own metadata parts.
-fn ooxml_has_macros<R: Read + Seek>(reader: &mut R, len: u64) -> Result<bool, MacroError> {
+///
+/// When `has_zip_header` is true the input explicitly opens with a ZIP local
+/// header, so missing or unresolvable end-of-directory records fail closed.
+/// When `has_zip_header` is false this is a tail check for a prefixed ZIP
+/// package: a resolvable directory is inspected fail-closed (and a plausible
+/// over-cap candidate also fails closed), while inputs with no EOCD or only
+/// stray non-ZIP signatures answer `Ok(false)`.
+fn ooxml_has_macros<R: Read + Seek>(
+    reader: &mut R,
+    len: u64,
+    has_zip_header: bool,
+) -> Result<bool, MacroError> {
     let walked = zip_audit::inspect_seekable_zip_fail_closed(
         reader,
         len,
-        |reader, parts| ooxml_evidence(reader, parts),
+        |reader, parts| ooxml_evidence(reader, len, parts),
         |err| matches!(err, MacroError::Io(_)),
     );
     match walked {
         Ok(Some(Ok(found))) => Ok(found),
         Ok(Some(Err(err))) => Err(err),
-        Ok(None) => Err(refused(
+        Ok(None) if has_zip_header => Err(refused(
             "the container opens with a zip local header but carries no end-of-directory record",
         )),
+        Ok(None) => Ok(false),
         Err(ZipSeekError::Io(err)) => Err(MacroError::Io(err)),
-        Err(ZipSeekError::Unresolved(why)) => Err(refused(why)),
+        Err(ZipSeekError::OverCap(why)) => Err(refused(why)),
+        Err(ZipSeekError::Unresolved(why)) if has_zip_header => Err(refused(why)),
+        Err(ZipSeekError::Unresolved(_)) => Ok(false),
     }
 }
 
@@ -268,6 +292,7 @@ fn ooxml_has_macros<R: Read + Seek>(reader: &mut R, len: u64) -> Result<bool, Ma
 /// this lane could not inspect, which fails the whole answer closed.
 fn ooxml_evidence<R: Read + Seek>(
     reader: &mut R,
+    len: u64,
     parts: &[ZipPart<'_>],
 ) -> Result<bool, MacroError> {
     // Positive evidence first: a part name is readable without touching the
@@ -275,25 +300,37 @@ fn ooxml_evidence<R: Read + Seek>(
     if parts.iter().any(|part| is_macro_part_path(part.name)) {
         return Ok(true);
     }
-    let mut parts_read = 0usize;
+    let metadata_parts = parts
+        .iter()
+        .filter(|part| {
+            part.name.eq_ignore_ascii_case(b"[Content_Types].xml")
+                || path_equals(part.name, b"_rels/.rels")
+        })
+        .count();
+    if metadata_parts > METADATA_PART_LIMIT {
+        return Err(refused(format!(
+            "the container carries more than {METADATA_PART_LIMIT} package metadata parts, \
+             so its macro evidence cannot be inspected"
+        )));
+    }
+    let mut metadata_bytes_read = 0usize;
     for part in parts {
         let is_content_types = part.name.eq_ignore_ascii_case(b"[Content_Types].xml");
         let is_package_rels = path_equals(part.name, b"_rels/.rels");
         if !is_content_types && !is_package_rels {
             continue;
         }
-        if parts_read == METADATA_PART_LIMIT {
-            return Err(refused(format!(
-                "the container carries more than {METADATA_PART_LIMIT} package metadata parts, \
-                 so its macro evidence cannot be inspected"
-            )));
-        }
-        parts_read += 1;
+        let part_cap = if is_content_types {
+            CONTENT_TYPES_CAP
+        } else {
+            RELS_CAP
+        };
+        let remaining = METADATA_TOTAL_BYTE_CAP.saturating_sub(metadata_bytes_read);
+        let xml = read_metadata_part(reader, len, part, part_cap, remaining)?;
+        metadata_bytes_read = metadata_bytes_read.saturating_add(xml.len());
         let declares = if is_content_types {
-            let xml = read_metadata_part(reader, part, CONTENT_TYPES_CAP)?;
             content_types_declare_macros(&xml)?
         } else {
-            let xml = read_metadata_part(reader, part, RELS_CAP)?;
             rels_declare_macros(&xml)?
         };
         if declares {
@@ -352,8 +389,10 @@ fn path_segment_matches(name: &[u8], wanted: &[u8]) -> bool {
 /// bytes say nothing about what it holds.
 fn read_metadata_part<R: Read + Seek>(
     reader: &mut R,
+    len: u64,
     part: &ZipPart<'_>,
-    cap: usize,
+    part_cap: usize,
+    remaining_budget: usize,
 ) -> Result<Vec<u8>, MacroError> {
     if part.encrypted {
         return Err(refused(format!(
@@ -361,12 +400,22 @@ fn read_metadata_part<R: Read + Seek>(
             String::from_utf8_lossy(part.name)
         )));
     }
-    match read_zip_part_from_seekable(reader, part, cap) {
+    let effective_cap = part_cap.min(remaining_budget);
+    match read_zip_part_from_seekable(reader, len, part, effective_cap) {
         BoundedPart::Ok(data) => Ok(data),
-        BoundedPart::ExceedsCap => Err(refused(format!(
-            "part '{}' exceeds the {cap}-byte bound this lane reads it under",
-            String::from_utf8_lossy(part.name)
-        ))),
+        BoundedPart::ExceedsCap => {
+            if effective_cap < part_cap {
+                Err(refused(format!(
+                    "the container's package metadata parts exceed the \
+                     {METADATA_TOTAL_BYTE_CAP}-byte cumulative bound this lane reads them under"
+                )))
+            } else {
+                Err(refused(format!(
+                    "part '{}' exceeds the {part_cap}-byte bound this lane reads it under",
+                    String::from_utf8_lossy(part.name)
+                )))
+            }
+        }
         BoundedPart::Unreadable => Err(refused(format!(
             "part '{}' could not be read",
             String::from_utf8_lossy(part.name)
@@ -378,28 +427,52 @@ fn read_metadata_part<R: Read + Seek>(
 /// Whether an OPC content-type part declares a macro content type, over either
 /// an `Override` or a `Default` element.
 fn content_types_declare_macros(xml: &[u8]) -> Result<bool, MacroError> {
-    scan_elements(xml, |local, attributes| {
-        (local == "Override" || local == "Default")
-            && attribute(attributes, "contenttype")
-                .is_some_and(|value| matches_any(&value, &MACRO_CONTENT_TYPES))
+    scan_elements(xml, |local, element| {
+        if local != "Override" && local != "Default" {
+            return Ok(false);
+        }
+        element_has_matching_attribute(element, "contenttype", &MACRO_CONTENT_TYPES)
     })
 }
 
 /// Whether a relationship part declares a macro relationship type.
 fn rels_declare_macros(xml: &[u8]) -> Result<bool, MacroError> {
-    scan_elements(xml, |local, attributes| {
-        local == "Relationship"
-            && attribute(attributes, "type")
-                .is_some_and(|value| matches_any(&value, &MACRO_RELATIONSHIP_TYPES))
+    scan_elements(xml, |local, element| {
+        if local != "Relationship" {
+            return Ok(false);
+        }
+        element_has_matching_attribute(element, "type", &MACRO_RELATIONSHIP_TYPES)
     })
 }
 
-/// The value of the first attribute with the given lowercased local name.
-fn attribute(attributes: &[(String, String)], wanted: &str) -> Option<String> {
-    attributes
-        .iter()
-        .find(|(name, _)| name == wanted)
-        .map(|(_, value)| value.clone())
+/// Whether `element` carries an attribute whose local name equals `wanted`
+/// (ASCII case-insensitively) and whose unescaped value matches any entry of
+/// `vocabulary`. Only the matching attribute is unescaped; all other
+/// attributes on the element skip unescaping and allocation.
+fn element_has_matching_attribute(
+    element: &BytesStart<'_>,
+    wanted: &str,
+    vocabulary: &[&str],
+) -> Result<bool, MacroError> {
+    for attribute in element.attributes() {
+        let attribute =
+            attribute.map_err(|err| refused(format!("an attribute did not parse: {err}")))?;
+        if !attribute
+            .key
+            .local_name()
+            .as_ref()
+            .eq_ignore_ascii_case(wanted)
+        {
+            continue;
+        }
+        let value = attribute
+            .normalized_value(XmlVersion::Implicit1_0)
+            .map_err(|err| refused(format!("an attribute value did not unescape: {err}")))?;
+        if matches_any(&value, vocabulary) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether `value` equals any entry of `vocabulary`, case-insensitively (a
@@ -411,7 +484,7 @@ fn matches_any(value: &str, vocabulary: &[&str]) -> bool {
 }
 
 /// Walk one metadata part's elements, handing each element's local name and
-/// unescaped attributes to `visit`, and answer whether it matched.
+/// start tag to `visit`, and answer whether it matched.
 ///
 /// A document type declaration, or an entity reference only a DTD could
 /// resolve, is a refusal: entity expansion is exactly how an attacker would
@@ -419,15 +492,15 @@ fn matches_any(value: &str, vocabulary: &[&str]) -> bool {
 /// Character references and XML's five predefined entities are ordinary text
 /// and resolve through the library's own unescaping. This is a streaming walk
 /// over a bounded part, not a DOM: nothing proportional to the part's
-/// structure is allocated.
+/// structure is allocated, and attributes are inspected only on the elements
+/// `visit` cares about.
 fn scan_elements(
     xml: &[u8],
-    mut visit: impl FnMut(&str, &[(String, String)]) -> bool,
+    mut visit: impl FnMut(&str, &BytesStart<'_>) -> Result<bool, MacroError>,
 ) -> Result<bool, MacroError> {
     let xml = xml.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(xml);
     let mut reader = Reader::from_reader(xml);
     reader.config_mut().enable_all_checks(true);
-    let mut attributes: Vec<(String, String)> = Vec::new();
     let mut open_elements = 0usize;
     let mut root_seen = false;
     loop {
@@ -440,9 +513,7 @@ fn scan_elements(
                     root_seen = true;
                 }
                 open_elements += 1;
-                attributes.clear();
-                collect_attributes(&element, &mut attributes)?;
-                if visit(element.name().local_name().as_ref(), &attributes) {
+                if visit(element.name().local_name().as_ref(), &element)? {
                     return Ok(true);
                 }
             }
@@ -453,9 +524,7 @@ fn scan_elements(
                     }
                     root_seen = true;
                 }
-                attributes.clear();
-                collect_attributes(&element, &mut attributes)?;
-                if visit(element.name().local_name().as_ref(), &attributes) {
+                if visit(element.name().local_name().as_ref(), &element)? {
                     return Ok(true);
                 }
             }
@@ -501,24 +570,6 @@ fn scan_elements(
             Err(err) => return Err(refused(format!("its XML did not parse: {err}"))),
         }
     }
-}
-
-/// Collect one element's attributes with their local names lowercased and
-/// their values unescaped.
-fn collect_attributes(
-    element: &BytesStart<'_>,
-    out: &mut Vec<(String, String)>,
-) -> Result<(), MacroError> {
-    for attribute in element.attributes() {
-        let attribute =
-            attribute.map_err(|err| refused(format!("an attribute did not parse: {err}")))?;
-        let name = attribute.key.local_name().as_ref().to_ascii_lowercase();
-        let value = attribute
-            .normalized_value(XmlVersion::Implicit1_0)
-            .map_err(|err| refused(format!("an attribute value did not unescape: {err}")))?;
-        out.push((name, value.into_owned()));
-    }
-    Ok(())
 }
 
 /// Whether a general entity reference resolves without a DTD: a character

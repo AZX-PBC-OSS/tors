@@ -370,6 +370,22 @@ class TestOoxmlEvidence:
                 )
             assert has_macros(data=package) is True
 
+    def test_a_prefixed_zip_package_is_inspected_on_both_lanes(
+        self, tmp_path: Path
+    ) -> None:
+        prefix = b"P" * 512
+        macro_data = prefix + _package({"word/vbaProject.bin": b"project"})
+        macro_path = tmp_path / "prefixed.docm"
+        macro_path.write_bytes(macro_data)
+        assert has_macros(data=macro_data) is True
+        assert has_macros(macro_path) is True
+
+        clean_data = prefix + _package({})
+        clean_path = tmp_path / "prefixed.docx"
+        clean_path.write_bytes(clean_data)
+        assert has_macros(data=clean_data) is False
+        assert has_macros(clean_path) is False
+
 
 class TestFailClosedRefusals:
     def test_a_truncated_package_is_refused_not_reported_clean(self) -> None:
@@ -454,6 +470,36 @@ class TestFailClosedRefusals:
         assert has_macros(data=data) is True
         assert has_macros(path) is True
 
+    def test_duplicate_metadata_parts_exceeding_cumulative_budget_are_refused(
+        self, tmp_path: Path
+    ) -> None:
+        import io
+
+        unit = b'<Extra a="1" b="2"/>'
+        repeats = (1_600_000 // len(unit)) + 1
+        xml = (
+            b'<?xml version="1.0"?>'
+            b'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            + unit * repeats
+            + b"</Types>"
+        )
+        assert len(xml) < 2 * 1024 * 1024
+        assert len(xml) * 3 > 4 * 1024 * 1024
+
+        buf = io.BytesIO()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                for _ in range(3):
+                    archive.writestr("[Content_Types].xml", xml)
+        data = buf.getvalue()
+        path = tmp_path / "duplicate_metadata.docx"
+        path.write_bytes(data)
+        with pytest.raises(ValueError, match="cumulative bound"):
+            has_macros(data=data)
+        with pytest.raises(ValueError, match="cumulative bound"):
+            has_macros(path)
+
 
 class TestOleEvidence:
     def test_a_macro_storage_answers_true(self, tmp_path: Path) -> None:
@@ -504,23 +550,30 @@ class TestNonOfficeInput:
 
 class TestArgumentContract:
     def test_bare_bytes_in_the_path_position_is_a_type_error(self) -> None:
-        for value in (b"PK\x03\x04", bytearray(b"PK\x03\x04"), memoryview(b"PK\x03\x04")):
-            with pytest.raises(TypeError) as raised:
-                has_macros(value)
-            assert str(raised.value) == (
+        ascii_path = os.fsencode(ENGINES_DIR / "engines_report.docx")
+        doc_bytes = (ENGINES_DIR / "engines_report.docx").read_bytes()
+        values: tuple[object, ...] = (
+            b"PK\x03\x04",
+            bytearray(b"PK\x03\x04"),
+            memoryview(b"PK\x03\x04"),
+            ascii_path,
+            b"%PDF-1.4\n",
+            doc_bytes,
+        )
+        for value in values:
+            expected = (
                 f"path must be a str or os.PathLike, not {type(value).__name__} "
                 "(pass data=... for raw bytes)"
             )
+            with pytest.raises(TypeError) as raised_macros:
+                has_macros(value)  # type: ignore[arg-type]  # runtime boundary test
+            assert str(raised_macros.value) == expected
 
-    def test_sniff_path_with_document_bytes_produces_a_bounded_value_error(self) -> None:
-        doc_bytes = (ENGINES_DIR / "engines_report.docx").read_bytes()
-        assert len(doc_bytes) > 1000
-        with pytest.raises(ValueError) as raised:
-            sniff(path=doc_bytes)  # type: ignore[arg-type]  # runtime boundary test
-        message = str(raised.value)
-        assert "path" in message
-        assert "data=" in message
-        assert len(message) < 512, f"unbounded path diagnostic ({len(message)} chars)"
+            with pytest.raises(TypeError) as raised_sniff:
+                sniff(path=value)  # type: ignore[arg-type]  # runtime boundary test
+            message = str(raised_sniff.value)
+            assert message == expected
+            assert len(message) < 512, f"unbounded path diagnostic ({len(message)} chars)"
 
     def test_a_bytes_fspath_keeps_working(self, tmp_path: Path) -> None:
         path = tmp_path / "clean.docx"
@@ -531,6 +584,7 @@ class TestArgumentContract:
                 return os.fsencode(path)
 
         assert has_macros(BytesPath()) is False
+        assert sniff(path=BytesPath()) is Format.DOCX
 
     def test_both_sources_and_neither_source_are_refused(self, tmp_path: Path) -> None:
         path = tmp_path / "clean.docx"
@@ -604,6 +658,107 @@ class TestSeekableSniff:
         path.write_bytes(package)
         assert sniff(path=path) is Format.XLSX
         assert sniff(data=package) is Format.XLSX
+
+    def test_seek_directory_region_cap_divergence_between_data_and_path(
+        self, tmp_path: Path
+    ) -> None:
+        """A central directory exceeding the 17 MiB seek cap still resolves in
+        memory (``sniff(data=...)``), while ``sniff(path=...)`` stops at the
+        bounded seek cap and returns ``None``."""
+        target_region_len = 17 * 1024 * 1024 + 1
+        base_entries: list[tuple[bytes, bytes]] = [
+            (b"[Content_Types].xml", _content_types()),
+            (b"word/document.xml", b"<w:document/>"),
+        ]
+        out = bytearray()
+        local_offsets: list[int] = []
+        for name, body in base_entries:
+            local_offsets.append(len(out))
+            out += struct.pack(
+                "<4s5H3I2H", b"PK\x03\x04", 20, 0, 0, 0, 0, 0, len(body), len(body), len(name), 0
+            )
+            out += name + body
+
+        base_cd_size = sum(46 + len(name) for name, _ in base_entries)
+        remaining = target_region_len - (22 + base_cd_size)
+        filler_fixed = 46 + 5
+        filler_comments: list[int] = []
+        while remaining > filler_fixed + 0xFFFF:
+            filler_comments.append(0xFFFF)
+            remaining -= filler_fixed + 0xFFFF
+        if remaining < filler_fixed:
+            borrow = filler_fixed - remaining
+            filler_comments[-1] -= borrow
+            remaining += borrow
+        filler_comments.append(remaining - filler_fixed)
+
+        filler_names: list[bytes] = []
+        filler_offsets: list[int] = []
+        for idx in range(len(filler_comments)):
+            name = f"f{idx:04d}".encode()
+            filler_offsets.append(len(out))
+            out += struct.pack("<4s5H3I2H", b"PK\x03\x04", 20, 0, 0, 0, 0, 0, 0, 0, len(name), 0)
+            out += name
+            filler_names.append(name)
+
+        cd_start = len(out)
+        for (name, body), offset in zip(base_entries, local_offsets, strict=True):
+            out += struct.pack(
+                "<4s6H3I5H2I",
+                b"PK\x01\x02",
+                20,
+                20,
+                0,
+                0,
+                0,
+                0,
+                0,
+                len(body),
+                len(body),
+                len(name),
+                0,
+                0,
+                0,
+                0,
+                0,
+                offset,
+            )
+            out += name
+        comment_buf = b"c" * 0xFFFF
+        for name, comment_len, offset in zip(
+            filler_names, filler_comments, filler_offsets, strict=True
+        ):
+            out += struct.pack(
+                "<4s6H3I5H2I",
+                b"PK\x01\x02",
+                20,
+                20,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                len(name),
+                0,
+                comment_len,
+                0,
+                0,
+                0,
+                offset,
+            )
+            out += name + comment_buf[:comment_len]
+        cd_size = len(out) - cd_start
+        total = len(base_entries) + len(filler_names)
+        out += struct.pack("<4s4H2IH", b"PK\x05\x06", 0, 0, total, total, cd_size, cd_start, 0)
+        assert len(out) - cd_start == target_region_len
+
+        over_cap = bytes(out)
+        path = tmp_path / "over_cap.docx"
+        path.write_bytes(over_cap)
+        assert sniff(data=over_cap) is Format.DOCX
+        assert sniff(path=path) is None
 
 
 class TestAsyncParity:

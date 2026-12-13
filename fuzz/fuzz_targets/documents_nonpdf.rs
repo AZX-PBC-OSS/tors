@@ -15,8 +15,9 @@ use libfuzzer_sys::fuzz_target;
 use tors::documents_impl::{
     Backend, ConvertOptions, DEFAULT_XLSX_CELL_CHARS, Kind, MAX_STRUCTURE_ENTRIES,
     MAX_XLSX_NUMBER_FORMAT_CHARS, MAX_XLSX_STRUCTURE_TEXT_BYTES, StructureOptions,
-    StructurePayload, XlsxScalar, XlsxStructure, document_structure, html_extract, html_title,
-    probe_structure_capability, read_bounded_into, sniff, to_markdown_with, to_text_with,
+    StructurePayload, XlsxScalar, XlsxStructure, document_structure, has_macros, html_extract,
+    html_title, probe_structure_capability, read_bounded_into, sniff, to_markdown_with,
+    to_text_with,
 };
 
 #[path = "temporal_iso.rs"]
@@ -203,11 +204,12 @@ fn fuzz_one(input: Input<'_>) {
     }
     let data = input.data;
 
-    // 1. Sniffing never panics and is deterministic. We never feed sniff's
-    //    result (or `format = None`) into conversion so PDF bytes never reach
-    //    `pdf_oxide`.
+    // 1. Sniffing and macro detection never panic and stay deterministic. We
+    //    never feed sniff's result (or `format = None`) into conversion so PDF
+    //    bytes never reach `pdf_oxide`.
     let sniffed = sniff(data);
     assert_eq!(sniffed, sniff(data), "sniff must be deterministic");
+    let _ = has_macros(data);
 
     // 2. HTML title scanning and fused HTML extraction never panic, and any
     //    returned title respects the caller's codepoint budget with no ASCII

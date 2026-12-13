@@ -755,9 +755,65 @@ fn sniff_reader_matches_sniff_behind_an_eocd_comment_decoy() {
 }
 
 #[test]
+fn sniff_and_sniff_reader_agree_behind_an_over_cap_zip64_decoy() {
+    // A real docx whose central directory sits inside the 1 MiB tail window,
+    // followed by a forged ZIP64 EOCD declaring more than
+    // `SNIFF_MAX_ZIP_ENTRIES` entries. Both lanes must skip the over-cap
+    // decoy and agree on `Some("docx")`.
+    let payload = vec![0u8; 4_600_100];
+    let package = zip_of(&[
+        ("media/blob.bin", payload.as_slice()),
+        ("word/document.xml", b"<w:document/>"),
+    ]);
+
+    // Control: without the decoy both lanes name the package.
+    assert_eq!(sniff(&package), Some("docx"), "control, data lane");
+    let control_len = package.len() as u64;
+    assert_eq!(
+        sniff_reader(&mut std::io::Cursor::new(package.clone()), control_len).unwrap(),
+        Some("docx"),
+        "control, path lane"
+    );
+
+    let count = crate::zip_audit::SNIFF_MAX_ZIP_ENTRIES + 1;
+    let mut decoyed = package;
+    let record_pos = decoyed.len() as u64;
+    assert!(record_pos >= count * 46);
+    decoyed.extend_from_slice(&ZIP64_EOCD_SIG);
+    decoyed.extend_from_slice(&44u64.to_le_bytes());
+    decoyed.extend_from_slice(&45u16.to_le_bytes());
+    decoyed.extend_from_slice(&45u16.to_le_bytes());
+    decoyed.extend_from_slice(&0u32.to_le_bytes());
+    decoyed.extend_from_slice(&0u32.to_le_bytes());
+    decoyed.extend_from_slice(&count.to_le_bytes());
+    decoyed.extend_from_slice(&count.to_le_bytes());
+    decoyed.extend_from_slice(&0u64.to_le_bytes());
+    decoyed.extend_from_slice(&0u64.to_le_bytes());
+    decoyed.extend_from_slice(&ZIP64_LOCATOR_SIG);
+    decoyed.extend_from_slice(&0u32.to_le_bytes());
+    decoyed.extend_from_slice(&record_pos.to_le_bytes());
+    decoyed.extend_from_slice(&1u32.to_le_bytes());
+    decoyed.extend_from_slice(&ZIP_EOCD_SIG);
+    decoyed.extend_from_slice(&0u16.to_le_bytes());
+    decoyed.extend_from_slice(&0u16.to_le_bytes());
+    decoyed.extend_from_slice(&u16::MAX.to_le_bytes());
+    decoyed.extend_from_slice(&u16::MAX.to_le_bytes());
+    decoyed.extend_from_slice(&u32::MAX.to_le_bytes());
+    decoyed.extend_from_slice(&u32::MAX.to_le_bytes());
+    decoyed.extend_from_slice(&0u16.to_le_bytes());
+
+    let decoyed_len = decoyed.len() as u64;
+    let data_answer = sniff(&decoyed);
+    let path_answer = sniff_reader(&mut std::io::Cursor::new(decoyed), decoyed_len).unwrap();
+    assert_eq!(data_answer, Some("docx"));
+    assert_eq!(path_answer, Some("docx"));
+}
+
+#[test]
 fn sniff_reader_seek_directory_region_cap_boundary_is_exact() {
     let at_cap = zip_with_exact_region_len(crate::zip_audit::SEEK_DIRECTORY_REGION_CAP, false);
     let at_len = at_cap.len() as u64;
+    assert_eq!(sniff(&at_cap), Some("docx"));
     assert_eq!(
         sniff_reader(&mut std::io::Cursor::new(at_cap), at_len).unwrap(),
         Some("docx")
@@ -765,6 +821,9 @@ fn sniff_reader_seek_directory_region_cap_boundary_is_exact() {
     let over_cap =
         zip_with_exact_region_len(crate::zip_audit::SEEK_DIRECTORY_REGION_CAP + 1, false);
     let over_len = over_cap.len() as u64;
+    // The in-memory lane walks the whole buffer without the 17 MiB seek cap,
+    // while the seekable reader stops at `SEEK_DIRECTORY_REGION_CAP`.
+    assert_eq!(sniff(&over_cap), Some("docx"));
     assert_eq!(
         sniff_reader(&mut std::io::Cursor::new(over_cap), over_len).unwrap(),
         None
@@ -784,6 +843,45 @@ fn sniff_reader_surfaces_short_reads_on_prefix_zip_and_ole() {
     let err = sniff_reader(&mut std::io::Cursor::new(docx), inflated)
         .expect_err("short ZIP tail must error");
     assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+    // ZIP metadata part short read (file shrank after prefix + tail reads).
+    struct ShrinkAfter {
+        inner: std::io::Cursor<Vec<u8>>,
+        reads_left: usize,
+    }
+    impl std::io::Read for ShrinkAfter {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.reads_left == 0 {
+                return Ok(0);
+            }
+            self.reads_left -= 1;
+            self.inner.read(buf)
+        }
+    }
+    impl std::io::Seek for ShrinkAfter {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+    let deflated_docx = zip_container(&[
+        (
+            "[Content_Types].xml",
+            8,
+            b"<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>",
+            None,
+        ),
+        ("word/document.xml", 8, b"<w:document/>", None),
+    ]);
+    let docx_len = deflated_docx.len() as u64;
+    for reads_left in [2usize, 3] {
+        let mut shrunk = ShrinkAfter {
+            inner: std::io::Cursor::new(deflated_docx.clone()),
+            reads_left,
+        };
+        let err = sniff_reader(&mut shrunk, docx_len)
+            .expect_err("shrink during ZIP metadata part read must error");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
 
     // OLE container shrank below opened length after prefix read (> 64 KiB).
     let mut big_ole = LEGACY_DOC.to_vec();

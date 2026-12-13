@@ -215,7 +215,7 @@ fn read_late_zip_container(file: &mut std::fs::File, len: u64) -> std::io::Resul
         return Ok(None);
     };
     sniff_zip_parts(&parts, |part, cap| {
-        read_zip_part_from_seekable(&mut *file, part, cap)
+        read_zip_part_from_seekable(&mut *file, len, part, cap)
     })
 }
 

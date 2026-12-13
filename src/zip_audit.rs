@@ -17,6 +17,7 @@ use crate::bounded_io::read_bounded_into;
 pub(crate) const ZIP_LOCAL_HEADER_SIG: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
 pub(crate) const ZIP_CENTRAL_SIG: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
 pub(crate) const ZIP_EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
+pub(crate) const ZIP_EOCD_MIN_LEN: usize = 22;
 pub(crate) const ZIP64_LOCATOR_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x07];
 pub(crate) const ZIP64_EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x06];
 
@@ -403,7 +404,10 @@ pub(crate) fn first_eocd_zip_parts_with_index<'a>(
             return Some(Vec::new());
         }
         if records > SNIFF_MAX_ZIP_ENTRIES {
-            return None;
+            // Skip an over-cap candidate and keep scanning earlier EOCD
+            // signatures, matching the seekable walker's FirstResolving policy
+            // so a forged trailing ZIP64 decoy cannot hide a real directory.
+            continue;
         }
         let Some(base) = usize::try_from(base).ok() else {
             continue;
@@ -464,13 +468,17 @@ pub(crate) const SEEK_ZIP64_RECORD_CAP: usize = 1024 * 1024;
 pub(crate) const SEEK_DIRECTORY_REGION_CAP: usize = 17 * 1024 * 1024;
 
 /// Why a seekable container's directory could not be walked. Callers that owe
-/// a fail-closed answer map `Unresolved` to a typed refusal; the document
-/// sniffer maps it to `None`. Reader failures (including short reads when a
-/// file shrinks after being opened) stay `Io` on both surfaces.
+/// a fail-closed answer map `OverCap` and `Unresolved` to typed refusals; the
+/// document sniffer maps both to `None`. Reader failures (including short reads
+/// when a file shrinks after being opened) stay `Io` on both surfaces.
 #[derive(Debug)]
 pub(crate) enum ZipSeekError {
     Io(std::io::Error),
-    /// The bounded windows did not carry the answer, for the stated reason.
+    /// A candidate or the scan itself exceeded a bounded seek, entry, or
+    /// directory-audit cap.
+    OverCap(&'static str),
+    /// An end-of-directory signature appeared, but no candidate resolved to a
+    /// valid central directory within the bounded windows.
     Unresolved(&'static str),
 }
 
@@ -511,9 +519,13 @@ enum SeekableStep<'a> {
     /// [`SEEK_DIRECTORY_REGION_CAP`]). Expand the buffer to cover this offset
     /// and re-evaluate this exact candidate before considering earlier ones.
     NeedRegion(u64),
-    /// The candidate cannot be resolved within the seek, entry, or record-walk
-    /// caps.
+    /// This candidate cannot be resolved within the seek or entry caps;
+    /// earlier candidates may still be tried.
     OverCap(&'static str),
+    /// The scan's cumulative signature-index or record-walk budget is
+    /// exhausted, so scanning stops immediately (matching
+    /// [`first_eocd_zip_parts_with_index`]).
+    BudgetExhausted(&'static str),
 }
 
 /// How [`walk_seekable_zip_parts`] handles a resolving candidate that follows
@@ -654,6 +666,9 @@ where
                         over_cap_reason.get_or_insert(reason);
                         probe_abs = win_base + hit as u64;
                     }
+                    SeekableStep::BudgetExhausted(reason) => {
+                        return Err(ZipSeekError::OverCap(reason));
+                    }
                     SeekableStep::Resolved(parts) => match &mut dispatch {
                         SeekableDispatch::FirstResolving(inspect) => {
                             return Ok(Some(inspect(reader, &parts)));
@@ -663,7 +678,7 @@ where
                             if over_cap_reason.is_none() || is_positive_or_io(&outcome) {
                                 return Ok(Some(outcome));
                             }
-                            return Err(ZipSeekError::Unresolved(
+                            return Err(ZipSeekError::OverCap(
                                 over_cap_reason.expect("checked above"),
                             ));
                         }
@@ -695,7 +710,7 @@ where
         return Ok(None);
     }
     if let Some(reason) = over_cap_reason {
-        return Err(ZipSeekError::Unresolved(reason));
+        return Err(ZipSeekError::OverCap(reason));
     }
     Err(ZipSeekError::Unresolved(
         "the container's zip central directory did not resolve within its bounded region",
@@ -772,7 +787,7 @@ fn evaluate_seekable_candidate<'a>(
                     Ok(Some(base)) => base,
                     Ok(None) => return SeekableStep::Rejected,
                     Err(_) => {
-                        return SeekableStep::OverCap(
+                        return SeekableStep::BudgetExhausted(
                             "end-of-directory candidates exceed this lane's signature-index budget",
                         );
                     }
@@ -812,7 +827,7 @@ fn evaluate_seekable_candidate<'a>(
                     return SeekableStep::Rejected;
                 }
                 Err(_) => {
-                    return SeekableStep::OverCap(
+                    return SeekableStep::BudgetExhausted(
                         "end-of-directory candidates exceed this lane's signature-index budget",
                     );
                 }
@@ -876,7 +891,7 @@ fn evaluate_seekable_candidate<'a>(
     for idx in 0..records {
         *walked_records = walked_records.saturating_add(1);
         if *walked_records > max_total_records {
-            return SeekableStep::OverCap(
+            return SeekableStep::BudgetExhausted(
                 "end-of-directory candidates exceed this lane's central-directory audit budget",
             );
         }
@@ -1878,17 +1893,26 @@ pub(crate) fn read_zip_part_bounded(bytes: &[u8], part: &ZipPart<'_>, cap: usize
 /// through its LOCAL header (whose name/extra lengths can differ from the
 /// central record's, exactly as [`part_compressed_span`] reads them) by seeking
 /// the reader the directory came from, into memory up to `cap` bytes and never
-/// trusting a declared size. Every unreadable header, encrypted part,
-/// truncated stored span, or unsupported method is `Unreadable`, the sniff's
-/// "this part cannot help" answer. An environmental reader failure is `Io`,
-/// never an unreadable part.
+/// trusting a declared size.
+///
+/// `len` is the container's opened length so genuinely truncated archive spans
+/// (extending past `len`) stay `Unreadable`, while a short read inside
+/// `0..len` (the file shrank after open) stays `Io(UnexpectedEof)`.
 pub(crate) fn read_zip_part_from_seekable<R: std::io::Read + std::io::Seek>(
     reader: &mut R,
+    len: u64,
     part: &ZipPart<'_>,
     cap: usize,
 ) -> BoundedPart {
-    use std::io::{Read as _, SeekFrom};
+    use std::io::{Error, ErrorKind, Read as _, SeekFrom};
     if part.encrypted {
+        return BoundedPart::Unreadable;
+    }
+    if part
+        .header_start
+        .checked_add(30)
+        .is_none_or(|end| end > len)
+    {
         return BoundedPart::Unreadable;
     }
     if let Err(err) = reader.seek(SeekFrom::Start(part.header_start)) {
@@ -1896,11 +1920,9 @@ pub(crate) fn read_zip_part_from_seekable<R: std::io::Read + std::io::Seek>(
     }
     let mut fixed = [0u8; 30];
     if let Err(err) = reader.read_exact(&mut fixed) {
-        return if err.kind() == std::io::ErrorKind::UnexpectedEof {
-            BoundedPart::Unreadable
-        } else {
-            BoundedPart::Io(err)
-        };
+        // The 30-byte header lay inside `0..len` at open time, so even
+        // `UnexpectedEof` here means the file shrank under the read.
+        return BoundedPart::Io(err);
     }
     let Some(offset) = local_header_data_offset(&fixed) else {
         return BoundedPart::Unreadable;
@@ -1908,30 +1930,92 @@ pub(crate) fn read_zip_part_from_seekable<R: std::io::Read + std::io::Seek>(
     let Some(data_start) = part.header_start.checked_add(offset as u64) else {
         return BoundedPart::Unreadable;
     };
-    if let Err(err) = reader.seek(SeekFrom::Start(data_start)) {
-        return BoundedPart::Io(err);
+    if data_start > len {
+        return BoundedPart::Unreadable;
     }
     match part.method {
         0 => {
             // Stored: the inflated bytes are the compressed span, read
             // through the +1 sentinel that tells an over-cap part apart
-            // from one that merely fills the cap exactly. A shorter read than
-            // the declared span is truncated/unreadable, never a valid part.
+            // from one that merely fills the cap exactly. A declared span that
+            // extends past `len` is genuinely truncated (`Unreadable`), while a
+            // short read inside `0..len` means the file shrank (`Io`).
             let span = part.compressed_size.min((cap as u64).saturating_add(1));
+            if data_start.checked_add(span).is_none_or(|end| end > len) {
+                return BoundedPart::Unreadable;
+            }
+            if let Err(err) = reader.seek(SeekFrom::Start(data_start)) {
+                return BoundedPart::Io(err);
+            }
             let mut out = Vec::new();
             if let Err(err) = reader.by_ref().take(span).read_to_end(&mut out) {
                 return BoundedPart::Io(err);
             }
+            if (out.len() as u64) < span {
+                return BoundedPart::Io(Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "the container is shorter than the length it was opened with",
+                ));
+            }
             if out.len() > cap {
                 BoundedPart::ExceedsCap
-            } else if (out.len() as u64) < span {
-                BoundedPart::Unreadable
             } else {
                 BoundedPart::Ok(out)
             }
         }
-        8 => inflate_bounded(reader.by_ref().take(part.compressed_size), cap),
+        8 => {
+            if let Err(err) = reader.seek(SeekFrom::Start(data_start)) {
+                return BoundedPart::Io(err);
+            }
+            // Only the bytes inside `data_start..len` existed at open time.
+            // `ExpectedSpanReader` turns a premature EOF before that count into
+            // an environmental `Io(UnexpectedEof)` while delivering a clean
+            // `Ok(0)` at the end of the span so a genuinely truncated deflate
+            // payload inside an intact file remains `Unreadable`.
+            let expected = part.compressed_size.min(len - data_start);
+            let span = ExpectedSpanReader {
+                inner: reader.by_ref(),
+                remaining: expected,
+            };
+            inflate_bounded(span, cap)
+        }
         _ => BoundedPart::Unreadable,
+    }
+}
+
+/// Bounded reader over a byte range verified to exist within the file's opened
+/// length: returns `Ok(0)` once `remaining` bytes have been delivered, and
+/// surfaces an environmental `UnexpectedEof` if the underlying reader hits EOF
+/// earlier (meaning the file shrank after open).
+struct ExpectedSpanReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: std::io::Read> std::io::Read for ExpectedSpanReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let limit = usize::try_from(self.remaining)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        loop {
+            match self.inner.read(&mut buf[..limit]) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "the container is shorter than the length it was opened with",
+                    ));
+                }
+                Ok(n) => {
+                    self.remaining -= n as u64;
+                    return Ok(n);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
     }
 }
 

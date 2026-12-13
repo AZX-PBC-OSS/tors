@@ -339,9 +339,10 @@ unicode-properties = { version = "0.1.5", default-features = false, features = [
 # event reader, which rejects a DTD or an entity only a DTD could resolve
 # instead of expanding it. Already locked in every documents lockfile through
 # office_oxide 0.1.17 and pdf_oxide (both on 0.42.0), so this direct edge adds
-# no package; default-features = false keeps the crate's serialization helpers
-# out of the build (the event reader needs none of them). MIT OR Apache-2.0,
-# inside `deny.toml`'s allowlist unchanged.
+# no package; `default-features = false` requests only the event reader on this
+# edge (Cargo feature unification with `office_oxide` and `pdf_oxide` still
+# enables `default`, `serialize`, and `serde` in the `documents` graph). MIT OR
+# Apache-2.0, inside `deny.toml`'s allowlist unchanged.
 quick-xml = { version = "0.42", default-features = false, optional = true }
 
 [features]

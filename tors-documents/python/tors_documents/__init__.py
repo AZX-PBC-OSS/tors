@@ -273,25 +273,24 @@ HTML_BOILERPLATE_TAGS: tuple[str, ...] = (
 
 def _coerce_path(path: str | os.PathLike[str] | None) -> str | None:
     """os.fspath with the surface's own refusal convention: a ``path`` that
-    is neither str nor PathLike is a TypeError naming ``path`` (and
-    repr'ing the value); os.fspath's own bare ``expected str, bytes or
-    os.PathLike object, not int`` names neither the argument nor the
-    function, against the every-message-names-the-argument convention the
-    native layer holds. A PathLike whose ``__fspath__`` returns bytes is
-    decoded (``os.fsdecode``) rather than refused: ``open()`` accepts bytes
-    paths, so decoding preserves filesystem path compatibility (including
-    surrogate-escaped names)."""
+    is neither str nor PathLike (including bare ``bytes``/``bytearray``/
+    ``memoryview``) is a TypeError naming ``path``. A PathLike whose
+    ``__fspath__`` returns bytes is decoded (``os.fsdecode``) rather than
+    refused: ``open()`` accepts bytes paths, so decoding preserves filesystem
+    path compatibility (including surrogate-escaped names)."""
     if path is None:
         return None
+    if isinstance(path, (bytes, bytearray, memoryview)):
+        raise TypeError(
+            f"path must be a str or os.PathLike, not {type(path).__name__} "
+            "(pass data=... for raw bytes)"
+        )
     try:
         return os.fsdecode(os.fspath(path))
     except TypeError:
-        if isinstance(path, (bytes, bytearray, memoryview)):
-            preview = type(path).__name__
-        else:
-            preview = repr(path)
-            if len(preview) > 120:
-                preview = f"{preview[:117]}..."
+        preview = repr(path)
+        if len(preview) > 120:
+            preview = f"{preview[:117]}..."
         raise TypeError(f"path must be a str or os.PathLike, not {preview}") from None
 
 
@@ -472,11 +471,6 @@ def has_macros(
     container's directory and the records the evidence lives in are accessed
     by seek, and no large payload, slide, or worksheet is read whole. Runs
     GIL-free."""
-    if isinstance(path, (bytes, bytearray, memoryview)):
-        raise TypeError(
-            f"path must be a str or os.PathLike, not {type(path).__name__} "
-            "(pass data=... for raw bytes)"
-        )
     return _native_has_macros(_coerce_path(path), data=data)
 
 

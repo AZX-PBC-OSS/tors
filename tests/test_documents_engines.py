@@ -1523,7 +1523,11 @@ class TestPayloadAdversarialSurface:
         mapping raises IsADirectoryError/FileNotFoundError where the
         pre-fix wheel raised a plain OSError with the errno buried in
         the message."""
-        from tors_documents import pdf_link_uris
+        import asyncio
+        import sys
+
+        from tors_documents import aio as payload_aio
+        from tors_documents import has_macros, pdf_link_uris
 
         for convert in (
             to_markdown,
@@ -1534,17 +1538,21 @@ class TestPayloadAdversarialSurface:
             pdf_page_markdown,
             pdf_page_text,
             pdf_link_uris,
+            has_macros,
+            lambda p: sniff(path=p),
+            lambda p: asyncio.run(payload_aio.has_macros(p)),
+            lambda p: asyncio.run(payload_aio.sniff(path=p)),
         ):
             with pytest.raises(OSError):
                 convert(str(tmp_path))
-            with pytest.raises(OSError):
+            with pytest.raises(FileNotFoundError):
                 convert(str(tmp_path / "nope.pdf"))
-        import sys
 
-        with pytest.raises(OSError) as excinfo:
-            to_markdown(str(tmp_path))
-        if sys.platform == "linux":  # EISDIR: the matched OSError subclass (probed)
-            assert isinstance(excinfo.value, IsADirectoryError)
+        for call in (to_markdown, has_macros, lambda p: sniff(path=p)):
+            with pytest.raises(OSError) as excinfo:
+                call(str(tmp_path))
+            if sys.platform == "linux":  # EISDIR: the matched OSError subclass (probed)
+                assert isinstance(excinfo.value, IsADirectoryError)
 
     def test_lone_surrogate_path_is_a_value_error_naming_path(self) -> None:
         """A path with a lone surrogate (a filename that escaped a

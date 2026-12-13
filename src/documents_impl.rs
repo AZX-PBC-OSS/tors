@@ -547,12 +547,15 @@ fn sniff_zip_reader<R: std::io::Read + std::io::Seek>(
 ) -> std::io::Result<Option<&'static str>> {
     let walked = crate::zip_audit::with_seekable_zip_parts(reader, len, |reader, parts| {
         sniff_zip_parts(parts, |part, cap| {
-            crate::zip_audit::read_zip_part_from_seekable(reader, part, cap)
+            crate::zip_audit::read_zip_part_from_seekable(reader, len, part, cap)
         })
     });
     let kind = match walked {
         Ok(Some(Ok(Some(kind)))) => kind,
-        Ok(Some(Ok(None))) | Ok(None) | Err(crate::zip_audit::ZipSeekError::Unresolved(_)) => {
+        Ok(Some(Ok(None)))
+        | Ok(None)
+        | Err(crate::zip_audit::ZipSeekError::OverCap(_))
+        | Err(crate::zip_audit::ZipSeekError::Unresolved(_)) => {
             return Ok(None);
         }
         Ok(Some(Err(err))) | Err(crate::zip_audit::ZipSeekError::Io(err)) => return Err(err),

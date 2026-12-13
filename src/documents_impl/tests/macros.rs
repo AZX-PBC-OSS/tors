@@ -184,13 +184,89 @@ fn a_package_with_many_per_part_relationships_answers_false() {
 #[test]
 fn a_container_with_too_many_package_metadata_entries_is_refused() {
     // Duplicate content-type entries past the scan's reach: the package may be
-    // shaped to hide its evidence, so the answer is a refusal.
+    // shaped to hide its evidence, so the answer is a refusal, decided from
+    // the central directory without inflating every duplicate first.
     let duplicates: Vec<(&str, &[u8])> = (0..80)
         .map(|_| ("[Content_Types].xml", DOCX_CONTENT_TYPES))
         .collect();
     let package = zip_of(&duplicates);
     let message = refusal(&package);
     assert!(message.contains("package metadata parts"), "{message}");
+}
+
+#[test]
+fn duplicate_metadata_parts_exceeding_cumulative_byte_budget_are_refused() {
+    // Three deflated [Content_Types].xml entries of ~1.6 MiB each: every
+    // individual part sits under the 2 MiB per-part cap and 3 sits well under
+    // the 64-part count limit, yet their cumulative inflated size exceeds the
+    // 4 MiB cumulative metadata budget and must fail closed.
+    let mut xml = String::from(
+        "<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">",
+    );
+    let unit = "<Extra a=\"1\" b=\"2\"/>";
+    let repeats = (1_600_000 / unit.len()) + 1;
+    xml.reserve(repeats * unit.len() + 16);
+    for _ in 0..repeats {
+        xml.push_str(unit);
+    }
+    xml.push_str("</Types>");
+    let xml_bytes = xml.as_bytes();
+    assert!(xml_bytes.len() < 2 * 1024 * 1024);
+    assert!(xml_bytes.len() * 3 > 4 * 1024 * 1024);
+
+    let package = zip_container(&[
+        ("[Content_Types].xml", 8, xml_bytes, None),
+        ("[Content_Types].xml", 8, xml_bytes, None),
+        ("[Content_Types].xml", 8, xml_bytes, None),
+    ]);
+    let message = refusal(&package);
+    assert!(message.contains("cumulative bound"), "{message}");
+}
+
+#[test]
+fn a_prefixed_zip_package_is_inspected_for_macros() {
+    let prefix = vec![b'P'; 512];
+
+    // A prefixed macro-bearing package must answer true on both lanes.
+    let macro_pkg = docx_with(&[("word/vbaProject.bin", b"project")]);
+    let prefixed_macro = [prefix.as_slice(), &macro_pkg].concat();
+    assert!(has_macros(&prefixed_macro).unwrap());
+    let len = prefixed_macro.len() as u64;
+    assert!(has_macros_reader(&mut std::io::Cursor::new(prefixed_macro), len).unwrap());
+
+    // A prefixed package whose evidence lives in [Content_Types].xml exercises
+    // local-header rebasing across the prefix.
+    let ct_macro = zip_of(&[
+        (
+            "[Content_Types].xml",
+            &content_types_with(&[(
+                "/word/vbaProject.bin",
+                "application/vnd.ms-office.vbaProject",
+            )]),
+        ),
+        ("word/document.xml", b"<w:document/>"),
+    ]);
+    let prefixed_ct_macro = [prefix.as_slice(), &ct_macro].concat();
+    assert!(has_macros(&prefixed_ct_macro).unwrap());
+
+    // A prefixed clean package must still answer false on both lanes.
+    let clean_pkg = docx_with(&[]);
+    let prefixed_clean = [prefix.as_slice(), &clean_pkg].concat();
+    assert!(!has_macros(&prefixed_clean).unwrap());
+    let len = prefixed_clean.len() as u64;
+    assert!(!has_macros_reader(&mut std::io::Cursor::new(prefixed_clean), len).unwrap());
+
+    // A prefixed package with damaged metadata fails closed.
+    let damaged = zip_of(&[("[Content_Types].xml", b"<Types><Override")]);
+    let prefixed_damaged = [prefix.as_slice(), &damaged].concat();
+    assert!(has_macros(&prefixed_damaged).is_err());
+
+    // Plain non-ZIP bytes that happen to contain a stray EOCD signature with
+    // no valid central directory still answer false.
+    let mut stray = vec![b'x'; 64];
+    stray.extend_from_slice(&ZIP_EOCD_SIG);
+    stray.extend_from_slice(&[0u8; 4]);
+    assert!(!has_macros(&stray).unwrap());
 }
 
 #[test]
@@ -1213,6 +1289,28 @@ fn cumulative_ppt_persist_directory_bytes_past_the_budget_are_refused() {
 
 #[test]
 fn macro_reader_surfaces_short_reads_as_io_errors() {
+    /// Serves the first `reads_left` reads faithfully, then behaves like a
+    /// file truncated under the scan (returning 0 bytes at EOF while the
+    /// caller still holds the opened length).
+    struct ShrinkAfter {
+        inner: std::io::Cursor<Vec<u8>>,
+        reads_left: usize,
+    }
+    impl std::io::Read for ShrinkAfter {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.reads_left == 0 {
+                return Ok(0);
+            }
+            self.reads_left -= 1;
+            self.inner.read(buf)
+        }
+    }
+    impl std::io::Seek for ShrinkAfter {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
     // Prefix short read (file shrank below opened length).
     let mut short_prefix = std::io::Cursor::new(Vec::new());
     match has_macros_reader(&mut short_prefix, 64) {
@@ -1226,6 +1324,55 @@ fn macro_reader_surfaces_short_reads_as_io_errors() {
     match has_macros_reader(&mut short_zip, inflated_len) {
         Err(DocumentError::Io(err)) => assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof),
         other => panic!("short ZIP tail surfaced as {other:?}"),
+    }
+    // ZIP metadata part local-header short read (file shrank after tail read).
+    // Read 1 is the 8-byte prefix, read 2 is the tail window, so read 3 lands
+    // on `[Content_Types].xml`'s local header.
+    let deflated_docx = zip_container(&[
+        ("[Content_Types].xml", 8, DOCX_CONTENT_TYPES, None),
+        ("word/document.xml", 8, b"<w:document/>", None),
+    ]);
+    let len = deflated_docx.len() as u64;
+    let mut shrunk_header = ShrinkAfter {
+        inner: std::io::Cursor::new(deflated_docx.clone()),
+        reads_left: 2,
+    };
+    match has_macros_reader(&mut shrunk_header, len) {
+        Err(DocumentError::Io(err)) => assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof),
+        other => panic!("shrink during metadata header surfaced as {other:?}"),
+    }
+    // ZIP deflated metadata body short read (header succeeds on read 3, body
+    // hits EOF on read 4).
+    let mut shrunk_body = ShrinkAfter {
+        inner: std::io::Cursor::new(deflated_docx),
+        reads_left: 3,
+    };
+    match has_macros_reader(&mut shrunk_body, len) {
+        Err(DocumentError::Io(err)) => assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof),
+        other => panic!("shrink during deflated metadata body surfaced as {other:?}"),
+    }
+    // Control: a genuinely truncated deflate stream inside an intact file
+    // stays a typed Convert refusal, not an environmental Io error.
+    let truncated_deflate = {
+        use std::io::Write as _;
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(DOCX_CONTENT_TYPES).unwrap();
+        let mut compressed = encoder.finish().unwrap();
+        compressed.truncate(compressed.len() / 2);
+        let mut raw = zip_of(&[("[Content_Types].xml", &compressed)]);
+        // Flip method from stored (0) to deflated (8) in both local and central headers.
+        raw[8..10].copy_from_slice(&8u16.to_le_bytes());
+        let cd = raw
+            .windows(4)
+            .position(|window| window == ZIP_CENTRAL_SIG)
+            .expect("central record");
+        raw[cd + 10..cd + 12].copy_from_slice(&8u16.to_le_bytes());
+        raw
+    };
+    match has_macros(&truncated_deflate) {
+        Err(DocumentError::Convert(msg)) => assert!(msg.contains("could not be read"), "{msg}"),
+        other => panic!("truncated deflate stream surfaced as {other:?}"),
     }
     // OLE container short read (file shrank after fstat).
     let inflated_ole = LEGACY_DOC.len() as u64 + 4096;
