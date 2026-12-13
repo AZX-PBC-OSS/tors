@@ -4989,6 +4989,54 @@ mod tests {
     }
 
     #[test]
+    fn keys_substitution_shifts_email_pass_coordinates_without_breaking_allowlist() {
+        let text = "key=AKIAABCDEFGHIJKLMNOP then a@b.co and c@d.co";
+        let key_start = text.find("AKIAABCDEFGHIJKLMNOP").expect("key present");
+        let key_end = key_start + "AKIAABCDEFGHIJKLMNOP".len();
+        let exempt_start = text.find("a@b.co").expect("exempt email present");
+        let exempt_end = exempt_start + "a@b.co".len();
+        let other_start = text.find("c@d.co").expect("second email present");
+        let other_end = other_start + "c@d.co".len();
+
+        let rules = PiiRules {
+            email: true,
+            phone: false,
+            keys: true,
+            key_families: KEY_FAMILY_MASK_ALL,
+            structured: StructuredRules::NONE,
+        };
+        let report = scrub_pii_report_with_allowlist(text, rules, "", |start, end| {
+            (start, end) == (exempt_start, exempt_end)
+        });
+
+        let key_token = format!("AKIA~{}", digest("", "AKIAABCDEFGHIJKLMNOP"));
+        let email_token = format!("@d.co~{}", digest("", "c@d.co"));
+        assert_ne!(
+            key_token.len(),
+            key_end - key_start,
+            "keys substitution must shift subsequent pass-local coordinates"
+        );
+        assert_eq!(report.spans.len(), 2);
+        assert_eq!(
+            (report.spans[0].start, report.spans[0].end),
+            (key_start, key_end)
+        );
+        assert_eq!(
+            (report.spans[1].start, report.spans[1].end),
+            (other_start, other_end)
+        );
+        assert_eq!(
+            report.text,
+            format!("key={key_token} then a@b.co and {email_token}")
+        );
+        assert_eq!(report.key_counts[KeyFamily::Aws as usize], 1);
+        assert_eq!(report.key_counts.iter().sum::<usize>(), 1);
+        assert_eq!(report.email_count, 1);
+        assert_eq!(report.phone_count, 0);
+        assert_eq!(report.structured_counts, [0; STRUCTURED_RULE_COUNT]);
+    }
+
+    #[test]
     fn the_group_recut_near_miss_neighbors_stay_out() {
         // The re-scan's false-positive guards: a 4-digit credit-card
         // group's count passes through ten only INSIDE a digit run, a

@@ -4235,8 +4235,9 @@ validator runs against the capture in the lane the candidate was found in
 (the folded capture for a folded-lane match, the raw capture for a raw-lane
 match), so a join the fold makes cannot defeat a checksum. Both run during
 enumeration, with the same consumption rules as a direct scan: an exempt
-`segment` or `kv` region is skipped whole, an allowlist hit on a `prefix` or
-`context` rule skips only that candidate so nested candidates of the same rule
+`segment` or `kv` region is skipped whole, an allowlist hit on a `builtin`,
+`prefix`, `context`, or `literals` rule skips only that candidate so nested
+candidates of the same rule
 remain enumerable, and a validator-rejected match does not hide a valid
 overlapping match. The exemption is **per lane**: an exempt folded `segment`
 or `kv` region skips what is nested inside it within the folded lane, but it

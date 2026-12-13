@@ -3627,10 +3627,13 @@ impl CompiledRedactor {
     /// Collect one rule's survivors from one lane. Candidates are enumerated
     /// over `scan.text` (so a validator reads the exact bytes the rule matched)
     /// and `map` translates them into `text`'s byte coordinates for the
-    /// allowlist, containment, and the caller. The raw lane's candidates are
-    /// already in those coordinates, which is why its map is the identity.
-    /// `walk` is what the caller needs from the enumeration, and `survivor`
-    /// decides what to do with each surviving candidate, in source order.
+    /// allowlist, containment, and `CandidateWalk::All` survivors (while
+    /// `CandidateWalk::FirstSurvivor` passes the raw lane candidate to
+    /// `survivor` so fire predicates without an allowlist skip projection).
+    /// The raw lane's candidates are already in those coordinates, which is why
+    /// its map is the identity. `walk` is what the caller needs from the
+    /// enumeration, and `survivor` decides what to do with each surviving
+    /// candidate, in source order.
     fn collect_lane_survivors(
         &self,
         index: usize,
@@ -5570,38 +5573,41 @@ mod tests {
 
     // --- builtin + staged pipeline -----------------------------------------
 
+    fn fold_secret(names: &[&str]) -> SecretRules {
+        names.iter().fold(SecretRules::EMPTY, |acc, name| {
+            acc | SecretRules::from_name(name).expect("secret name parses")
+        })
+    }
+
+    fn fold_pii(names: &[&str]) -> PiiRules {
+        let mut acc = PiiRules {
+            email: false,
+            phone: false,
+            keys: false,
+            key_families: 0,
+            structured: pii_impl::StructuredRules::NONE,
+        };
+        for name in names {
+            let one = pii_impl::rules_from_name(name).expect("pii name parses");
+            acc.email |= one.email;
+            acc.phone |= one.phone;
+            acc.keys |= one.keys;
+            acc.key_families |= one.key_families;
+            for sr in pii_impl::StructuredRule::ALL {
+                if one.structured.contains(sr) {
+                    acc.structured = acc.structured.with(sr);
+                }
+            }
+        }
+        acc
+    }
+
     #[test]
     fn every_builtin_preset_parses_to_its_exported_selection() {
         let fold_log = |names: &[&str]| {
             names.iter().fold(RuleSet::EMPTY, |acc, name| {
                 acc | RuleSet::from_rule(LogRule::from_name(name).expect("log name parses"))
             })
-        };
-        let fold_secret = |names: &[&str]| {
-            names.iter().fold(SecretRules::EMPTY, |acc, name| {
-                acc | SecretRules::from_name(name).expect("secret name parses")
-            })
-        };
-        let fold_pii = |names: &[&str]| {
-            let mut acc = PiiRules {
-                email: false,
-                phone: false,
-                keys: false,
-                key_families: pii_impl::KEY_FAMILY_MASK_ALL,
-                structured: pii_impl::StructuredRules::NONE,
-            };
-            for name in names {
-                let one = pii_impl::rules_from_name(name).expect("pii name parses");
-                acc.email |= one.email;
-                acc.phone |= one.phone;
-                acc.keys |= one.keys;
-                for sr in pii_impl::StructuredRule::ALL {
-                    if one.structured.contains(sr) {
-                        acc.structured = acc.structured.with(sr);
-                    }
-                }
-            }
-            acc
         };
 
         assert_eq!(
@@ -5681,33 +5687,6 @@ mod tests {
 
     #[test]
     fn secret_and_pii_presets_match_exported_constant_selections_on_multi_rule_fixtures() {
-        let fold_secret = |names: &[&str]| {
-            names.iter().fold(SecretRules::EMPTY, |acc, name| {
-                acc | SecretRules::from_name(name).expect("secret name parses")
-            })
-        };
-        let fold_pii = |names: &[&str]| {
-            let mut acc = PiiRules {
-                email: false,
-                phone: false,
-                keys: false,
-                key_families: pii_impl::KEY_FAMILY_MASK_ALL,
-                structured: pii_impl::StructuredRules::NONE,
-            };
-            for name in names {
-                let one = pii_impl::rules_from_name(name).expect("pii name parses");
-                acc.email |= one.email;
-                acc.phone |= one.phone;
-                acc.keys |= one.keys;
-                for sr in pii_impl::StructuredRule::ALL {
-                    if one.structured.contains(sr) {
-                        acc.structured = acc.structured.with(sr);
-                    }
-                }
-            }
-            acc
-        };
-
         // Hits both default secret rules (AWS key, GitHub PAT) and opt-in rules
         // (`hex_secret_40`, `pem_key_truncated`).
         let secret_fixture = "aws=AKIAABCDEFGHIJKLMNOP \
@@ -9637,6 +9616,87 @@ mod tests {
             !exempt
                 .contains_folded(text, fold_impl::Mode::NfkcInvisible, false, None)
                 .expect("runs")
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "fold")]
+    fn a_builtin_folded_allowlist_judges_original_text_and_rejects_lookalikes() {
+        let mode = fold_impl::Mode::NfkcDefaultIgnorable;
+        let mut pii = rule(
+            "pii",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse("pii:default").expect("known preset"),
+            },
+        );
+        pii.allow_exact = vec!["a@b.co".to_owned()];
+        let redactor = compile(vec![pii]);
+
+        // Folded lookalike spells the exempt ASCII email after dropping the
+        // zero-width space, but the original span does not match the allowlist.
+        let lookalike = "mail a\u{200b}@b.co";
+        assert!(
+            redactor
+                .contains_folded(lookalike, mode, false, None)
+                .expect("runs")
+        );
+        assert_eq!(
+            redactor
+                .scrub_folded(lookalike, mode, false, None)
+                .expect("runs"),
+            "mail ***"
+        );
+
+        // Original-spelling exemption still holds under a mutated fold when an
+        // earlier invisible shifts folded byte offsets.
+        let shifted_exempt = "note\u{200b}: a@b.co";
+        assert!(
+            !redactor
+                .contains_folded(shifted_exempt, mode, false, None)
+                .expect("runs")
+        );
+        assert_eq!(
+            redactor
+                .scrub_folded(shifted_exempt, mode, false, None)
+                .expect("runs"),
+            shifted_exempt
+        );
+
+        // Exempt original spelling stays intact while a folded lookalike in
+        // the same mutated input is redacted.
+        let mixed = "note\u{200b}: a@b.co and c\u{200b}@d.co";
+        assert!(
+            redactor
+                .contains_folded(mixed, mode, false, None)
+                .expect("runs")
+        );
+        assert_eq!(
+            redactor
+                .scrub_folded(mixed, mode, false, None)
+                .expect("runs"),
+            "note\u{200b}: a@b.co and ***"
+        );
+
+        // Allowlisting the exact original lookalike spelling exempts it across
+        // both contains_folded and scrub_folded.
+        let mut exempt_lookalike = rule(
+            "pii",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse("pii:default").expect("known preset"),
+            },
+        );
+        exempt_lookalike.allow_exact = vec!["a\u{200b}@b.co".to_owned()];
+        let exempt_lookalike = compile(vec![exempt_lookalike]);
+        assert!(
+            !exempt_lookalike
+                .contains_folded(lookalike, mode, false, None)
+                .expect("runs")
+        );
+        assert_eq!(
+            exempt_lookalike
+                .scrub_folded(lookalike, mode, false, None)
+                .expect("runs"),
+            lookalike
         );
     }
 
