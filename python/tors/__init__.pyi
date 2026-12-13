@@ -973,6 +973,7 @@ class CompiledRedactor:
         overflow_replacement: str | None = None,
     ) -> None: ...
     def __len__(self) -> int: ...
+    def __repr__(self) -> str: ...
     def scrub(self, text: str) -> str: ...
     def contains(self, text: str) -> bool: ...
     def find_spans(
@@ -1241,7 +1242,19 @@ class Rule:
         priority: int = 0,
         stage: int = 0,
         replace: str | Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]: ...
+    ) -> dict[str, Any]:
+        """A ``key = value`` shape over ``=``/``:`` delimiters.
+
+        An exempt ``kv`` match skips its entire value span, and an unquoted
+        value runs until ASCII whitespace (space, ``\\t``, ``\\n``, ``\\r``),
+        ``&``, ``;``, ``,``, ``"``, or ``'`` (not ``:`` or ``=``), so
+        ``allow_prefixes=["vault:"]`` on ``password=vault:x:api_key=secret``
+        exempts the entire run without re-examining the nested
+        ``api_key=secret`` pair inside that rule. Prefer ``allow_exact`` or
+        separate rules when untrusted ``:``/``=``-adjacent text can follow an
+        allowlisted prefix.
+        """
+        ...
 
 # GIL note: the grapheme_count precedent for the word segmenter: a single
 # int return (no marshalling class), the whole scan GIL-released, and O(1)
@@ -1469,6 +1482,8 @@ class JsonRepairer:
         """Drop all state: a fresh repairer for the next document (also
         the recovery from a nesting-cap ``ValueError``)."""
         ...
+
+    def __repr__(self) -> str: ...
 
 
 # Truncate to at most max_chars codepoints, cutting at the last word (or,
@@ -2657,6 +2672,7 @@ class CompiledLemmaDict:
 
     def __init__(self, mapping: dict[str, str]) -> None: ...
     def __len__(self) -> int: ...
+    def __repr__(self) -> str: ...
 
 def tf_idf(
     corpus: list[str],

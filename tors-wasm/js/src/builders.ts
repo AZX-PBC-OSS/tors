@@ -627,7 +627,17 @@ export const Rule = {
     };
   },
 
-  /** A `key = value` shape over `=`/`:` delimiters. */
+  /**
+   * A `key = value` shape over `=`/`:` delimiters.
+   *
+   * An exempt `kv` match skips its entire value span, and an unquoted value
+   * runs until ASCII whitespace (space, `\t`, `\n`, `\r`), `&`, `;`, `,`, `"`,
+   * or `'` (not `:` or `=`), so `allowPrefixes: ["vault:"]` on
+   * `password=vault:x:api_key=secret` exempts the entire run without
+   * re-examining the nested `api_key=secret` pair inside that rule. Prefer
+   * `allowExact` or separate rules when untrusted `:`/`=`-adjacent text can
+   * follow an allowlisted prefix.
+   */
   kv(
     name: string,
     keys: readonly string[],

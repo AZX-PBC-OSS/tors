@@ -146,9 +146,9 @@ actually return.
 
 ## What's inside
 
-138 functions, nine helper classes, and thirteen pinned constants (five
+139 functions, nine helper classes, and thirteen pinned constants (five
 charset alphabets, the key-family tuple, and seven redaction rule presets),
-grouped by what they do; the `documents` extra adds nineteen document-extraction
+grouped by what they do; the `documents` extra adds twenty document-extraction
 functions and its own helper types. Full signatures, argument contracts, and
 edge cases are in the [API reference](docs/api.md). The three scrubbers
 (`scrub_log_text`, `scrub_pii`, `scrub_secrets`) and the two `_report` twins

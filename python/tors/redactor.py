@@ -399,6 +399,15 @@ class Rule:
         engine, asked which registered key ends at a delimiter. For legacy
         compatibility, ASCII folding without ``separator_equivalence`` reads
         the left-boundary ``separators`` literally.
+
+        An exempt ``kv`` match skips its entire value span, and an unquoted
+        value runs until ASCII whitespace (space, ``\\t``, ``\\n``, ``\\r``),
+        ``&``, ``;``, ``,``, ``"``, or ``'`` (not ``:`` or ``=``), so
+        ``allow_prefixes=["vault:"]`` on ``password=vault:x:api_key=secret``
+        exempts the entire run without re-examining the nested
+        ``api_key=secret`` pair inside that rule. Prefer ``allow_exact`` or
+        separate rules when untrusted ``:``/``=``-adjacent text can follow an
+        allowlisted prefix.
         """
         return {
             "kind": "kv",

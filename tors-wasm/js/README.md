@@ -217,6 +217,14 @@ Rule.kv("creds", ["api_key"], {
 });
 ```
 
+> **Warning**: an exempt `kv` match skips its entire value span, and an
+> unquoted value runs until ASCII whitespace (space, `\t`, `\n`, `\r`), `&`,
+> `;`, `,`, `"`, or `'` (not `:` or `=`). With `allowPrefixes: ["vault:"]`,
+> `password=vault:x:api_key=secret` exempts the entire run without re-examining
+> the nested `api_key=secret` pair inside that rule. Prefer `allowExact` or
+> separate rules when untrusted `:`/`=`-adjacent text can follow an allowlisted
+> prefix.
+
 `scrubReport` returns counts and UTF-16 spans, `findSpans`/`contains` answer
 the questions short of a full scrub, and `scrubFolded`/`containsFolded` fold
 first: the scrub splices the original, the predicate only answers whether any

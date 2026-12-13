@@ -134,14 +134,14 @@ def _typed_dict_names(tree: ast.Module) -> set[str]:
     return names
 
 
-def _stub_constants() -> dict[str, ast.AnnAssign]:
-    """The pyi's top-level annotated assignments — the published module
-    constants (``CHARSET_B62: str`` and kin) — by name. Value-less by
+def _stub_constants(source: str | None = None) -> dict[str, ast.AnnAssign]:
+    """The pyi's top-level annotated assignments (the published module
+    constants such as ``CHARSET_B62: str``) by name. Value-less by
     assertion: a stub constant carries its type only, never its content
     (the live module is the single spelling of a 62-character alphabet; a
     stub value would be a second place to typo it, and the byte-exact
     pins live in tests/test_first_invalid_charset.py)."""
-    tree = ast.parse(_PYI.read_text(encoding="utf-8"))
+    tree = ast.parse(source if source is not None else _PYI.read_text(encoding="utf-8"))
     constants: dict[str, ast.AnnAssign] = {}
     for node in tree.body:
         if not isinstance(node, ast.AnnAssign):
@@ -173,12 +173,23 @@ def _stub_params(fn: ast.FunctionDef) -> list[tuple[str, str, Any]]:
     def literal(expr: ast.expr | None, param: str) -> Any:
         if expr is None:
             return _NO_DEFAULT
-        assert isinstance(expr, ast.Constant), (
+        if isinstance(expr, ast.Constant):
+            return expr.value
+        if isinstance(expr, ast.Tuple):
+            values: list[Any] = []
+            for elt in expr.elts:
+                assert isinstance(elt, ast.Constant), (
+                    f"{fn.name}: a non-literal tuple default for {param} "
+                    f"({ast.unparse(expr)}): the guard compares literal values only; "
+                    "teach it the shape first"
+                )
+                values.append(elt.value)
+            return tuple(values)
+        raise AssertionError(
             f"{fn.name}: a non-literal default for {param} "
             f"({ast.unparse(expr)}): the guard compares literal values only; "
             "teach it the shape first"
         )
-        return expr.value
 
     positional = [*a.posonlyargs, *a.args]
     # a.defaults aligns with the tail of the combined positional list.
@@ -219,13 +230,8 @@ def _live_params(fn: Callable[..., Any]) -> list[tuple[str, str, Any]]:
     return out
 
 
-def test_every_dunder_all_name_and_no_others_has_a_pyi_entry() -> None:
-    """``tors.__all__`` is the runtime truth (what the package re-exports);
-    the stub must carry exactly that set — functions and classes as
-    top-level ``def``s, published constants as annotated constant entries:
-    no missing entries (a new function or constant that ships untyped), no
-    extra ones (a stub entry for a name that no longer exists)."""
-    stubbed = set(_stub_defs()) | set(_stub_constants())
+def _check_stub_dunder_all(source: str | None = None) -> None:
+    stubbed = set(_stub_defs(source)) | set(_stub_constants(source))
     exported = set(tors.__all__)
     assert stubbed == exported, (
         "python/tors/__init__.pyi drifted from tors.__all__: missing from the "
@@ -233,6 +239,15 @@ def test_every_dunder_all_name_and_no_others_has_a_pyi_entry() -> None:
         f"{sorted(stubbed - exported)}: keep the typed surface in lockstep "
         "with the exported one"
     )
+
+
+def test_every_dunder_all_name_and_no_others_has_a_pyi_entry() -> None:
+    """``tors.__all__`` is the runtime truth (what the package re-exports);
+    the stub must carry exactly that set: functions and classes as
+    top-level ``def``s, published constants as annotated constant entries,
+    with no missing entries (a new function or constant that ships untyped)
+    and no extra ones (a stub entry for a name that no longer exists)."""
+    _check_stub_dunder_all()
 
 
 def test_literal_aliases_cover_the_runtime_closed_sets() -> None:
@@ -543,24 +558,26 @@ def test_fold_mode_literal_covers_the_runtime_closed_set() -> None:
         )
 
 
-def test_no_stub_name_is_both_a_def_and_a_constant() -> None:
-    """The partition pin: a stub name is a ``def`` (function or class) or
-    an annotated constant, never both. A name spelled both ways is the
-    shadowing defect, and it slips past both other pins: the name-set
-    test unions defs ∪ constants (the name appears either way, so the
-    duplicate is invisible), and the signature test's constants
-    continue-path exempts the same-named ``def`` from signature checking
-    — a drifted shadowed ``def`` would ship untyped-pinned and
-    undetected. The stub's grammar has no dual form; neither may the
-    guard tolerate one."""
-    shadowed = set(_stub_defs()) & set(_stub_constants())
+def _check_stub_partition(source: str | None = None) -> None:
+    shadowed = set(_stub_defs(source)) & set(_stub_constants(source))
     assert not shadowed, (
         "python/tors/__init__.pyi name shadowing: "
         f"{sorted(shadowed)} is spelled as both a def and an annotated "
         "constant; the def would escape the signature pin via the "
-        "constants path — a published name is one or the other, never "
+        "constants path; a published name is one or the other, never "
         "both: delete one of the two entries"
     )
+
+
+def test_no_stub_name_is_both_a_def_and_a_constant() -> None:
+    """The partition pin: a stub name is a ``def`` (function or class) or
+    an annotated constant, never both. A name spelled both ways is the
+    shadowing defect, and it slips past both other pins: the name-set
+    test unions defs and constants (the name appears either way, so the
+    duplicate is invisible), and the signature test's constants
+    continue-path exempts the same-named ``def`` from signature checking.
+    The stub's grammar has no dual form; neither may the guard tolerate one."""
+    _check_stub_partition()
 
 
 def _constant_shape(annotation: ast.expr, name: str) -> str:
@@ -606,6 +623,58 @@ def _check_constant(name: str, annotation: ast.expr, live: Any) -> None:
         )
 
 
+# Runtime-only implementation attributes on Python and PyO3 classes that are
+# not part of the typed method surface (`__init__` is verified separately via
+# `_stub_defs` and `_check_stub_signatures`).
+_RUNTIME_ONLY_DUNDERS = frozenset({
+    "__dict__",
+    "__doc__",
+    "__firstlineno__",
+    "__init__",
+    "__module__",
+    "__new__",
+    "__static_attributes__",
+    "__weakref__",
+})
+
+
+def _assert_signature_matches(
+    label: str,
+    stub_fn: ast.FunctionDef,
+    live_params: list[tuple[str, str, Any]],
+) -> None:
+    """Assert a normalized stub ``FunctionDef`` matches ``live_params`` on
+    parameter names, kinds, defaults, and full parameter/return annotations."""
+    stub_params = _stub_params(stub_fn)
+    assert [p[:2] for p in stub_params] == [p[:2] for p in live_params], (
+        f"{label}: the stub's parameters (names in order, keyword-only "
+        f"markers) drifted from the live callable: stub "
+        f"{[p[:2] for p in stub_params]} vs live "
+        f"{[p[:2] for p in live_params]}"
+    )
+    for (stub_name, _, stub_default), (_, _, live_default) in zip(
+        stub_params, live_params, strict=True
+    ):
+        assert stub_default == live_default, (
+            f"{label}: default for {stub_name} drifted: stub "
+            f"{stub_default!r} vs live {live_default!r}"
+        )
+    _assert_fully_annotated(label, stub_fn)
+
+
+def _check_stub_signatures(source: str | None = None) -> None:
+    stubs = _stub_defs(source)
+    constants = _stub_constants(source)
+    for name in tors.__all__:
+        assert name in stubs or name in constants, (
+            f"{name}: missing from the stub (the name-set test)"
+        )
+        if name in constants:
+            _check_constant(name, constants[name].annotation, getattr(tors, name))
+            continue
+        _assert_signature_matches(name, stubs[name], _live_params(getattr(tors, name)))
+
+
 def test_every_stub_signature_matches_the_live_function() -> None:
     """The full-signature pin: for every exported function, the stub's
     parameter names in order, keyword-only markers, and literal defaults must
@@ -615,151 +684,289 @@ def test_every_stub_signature_matches_the_live_function() -> None:
     fails naming the function and the axis. Published constants have no
     signature: their pin is presence (the name-set test) plus the
     shape-matched live value (``str`` lexical data, the declared name-tuple
-    types) — a future constant of another type must teach this
-    guard its shape first, the same doctrine as the non-literal-default
-    refusal."""
-    stubs = _stub_defs()
-    constants = _stub_constants()
-    for name in tors.__all__:
-        assert name in stubs or name in constants, (
-            f"{name}: missing from the stub (the name-set test)"
-        )
-        if name in constants:
-            _check_constant(name, constants[name].annotation, getattr(tors, name))
+    types); a future constant of another type must teach this guard its shape
+    first, the same doctrine as the non-literal-default refusal."""
+    _check_stub_signatures()
+
+
+def _strip_first_arg(fn: ast.FunctionDef, expected: str, label: str) -> ast.FunctionDef:
+    """Return a copy of ``fn`` with its leading ``self``/``cls`` parameter removed."""
+    posonly = list(fn.args.posonlyargs)
+    regular = list(fn.args.args)
+    if posonly:
+        first = posonly.pop(0)
+    elif regular:
+        first = regular.pop(0)
+    else:
+        raise AssertionError(f"{label}: expected leading {expected!r} parameter")
+    assert first.arg == expected, f"{label}: expected leading {expected!r}, got {first.arg!r}"
+    return ast.FunctionDef(
+        name=fn.name,
+        args=ast.arguments(
+            posonlyargs=posonly,
+            args=regular,
+            vararg=fn.args.vararg,
+            kwonlyargs=fn.args.kwonlyargs,
+            kw_defaults=fn.args.kw_defaults,
+            kwarg=fn.args.kwarg,
+            defaults=fn.args.defaults,
+        ),
+        body=fn.body,
+        decorator_list=[],
+        returns=fn.returns,
+    )
+
+
+def _assert_fully_annotated(label: str, fn: ast.FunctionDef) -> None:
+    unannotated = [
+        arg.arg
+        for arg in [*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs]
+        if arg.annotation is None
+    ] + (["*args"] if fn.args.vararg and fn.args.vararg.annotation is None else [])
+    unannotated += ["**kwargs"] if fn.args.kwarg and fn.args.kwarg.annotation is None else []
+    assert not unannotated, (
+        f"{label}: the stub ships untyped parameters {unannotated}: "
+        "the typed surface must be fully annotated"
+    )
+    assert fn.returns is not None, (
+        f"{label}: the stub has no return annotation: the typed surface must be fully annotated"
+    )
+
+
+def _check_stub_class_members(source: str | None = None) -> None:
+    """Verify every non-TypedDict/non-Protocol stub class's members against its live class."""
+    tree = ast.parse(source if source is not None else _PYI.read_text(encoding="utf-8"))
+    type_only = _typed_dict_names(tree)
+    checked_classes = 0
+
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef) or node.name in type_only:
             continue
-        stub_fn = stubs[name]
-        stub_params = _stub_params(stub_fn)
-        live_params = _live_params(getattr(tors, name))
-        assert [p[:2] for p in stub_params] == [p[:2] for p in live_params], (
-            f"{name}: the stub's parameters (names in order, keyword-only "
-            f"markers) drifted from the live function: stub "
-            f"{[p[:2] for p in stub_params]} vs live "
-            f"{[p[:2] for p in live_params]}"
-        )
-        for (stub_name, _, stub_default), (_, _, live_default) in zip(
-            stub_params, live_params, strict=True
-        ):
-            assert stub_default == live_default, (
-                f"{name}: default for {stub_name} drifted: stub "
-                f"{stub_default!r} vs live {live_default!r}"
+        checked_classes += 1
+        live_cls = getattr(tors, node.name)
+        live_vars = vars(live_cls)
+
+        stub_members: dict[str, ast.FunctionDef] = {}
+        for item in node.body:
+            if isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant):
+                continue
+            if isinstance(item, ast.Pass):
+                continue
+            assert isinstance(item, ast.FunctionDef), (
+                f"{node.name}: unsupported stub class body item {type(item).__name__}: "
+                "teach _check_stub_class_members how to verify it"
             )
-        unannotated = [
-            arg.arg
-            for arg in [
-                *stub_fn.args.posonlyargs,
-                *stub_fn.args.args,
-                *stub_fn.args.kwonlyargs,
-            ]
-            if arg.annotation is None
-        ] + (["*args"] if stub_fn.args.vararg and stub_fn.args.vararg.annotation is None else [])
-        unannotated += (
-            ["**kwargs"] if stub_fn.args.kwarg and stub_fn.args.kwarg.annotation is None else []
+            assert item.name not in stub_members, (
+                f"{node.name}.{item.name}: duplicate stub member definition"
+            )
+            stub_members[item.name] = item
+
+        stub_public = {name for name in stub_members if not name.startswith("_")}
+        live_public = {name for name in live_vars if not name.startswith("_")}
+        assert stub_public == live_public, (
+            f"{node.name}: stub public members drifted from live class: "
+            f"missing from stub: {sorted(live_public - stub_public)}; "
+            f"stale in stub: {sorted(stub_public - live_public)}"
         )
-        assert not unannotated, (
-            f"{name}: the stub ships untyped parameters {unannotated}: the "
-            "typed surface must be fully annotated"
+
+        stub_dunders = {
+            name
+            for name in stub_members
+            if name.startswith("__") and name.endswith("__") and name not in _RUNTIME_ONLY_DUNDERS
+        }
+        live_dunders = {
+            name
+            for name in live_vars
+            if name.startswith("__") and name.endswith("__") and name not in _RUNTIME_ONLY_DUNDERS
+        }
+        assert stub_dunders == live_dunders, (
+            f"{node.name}: stub dunders drifted from live class: "
+            f"missing from stub: {sorted(live_dunders - stub_dunders)}; "
+            f"stale in stub: {sorted(stub_dunders - live_dunders)}"
         )
-        assert stub_fn.returns is not None, (
-            f"{name}: the stub has no return annotation: the typed surface must be fully annotated"
-        )
+
+        for member_name, fn in stub_members.items():
+            if member_name == "__init__":
+                continue
+            label = f"{node.name}.{member_name}"
+            assert member_name in live_vars, (
+                f"{label}: stub member does not exist on live class {node.name}"
+            )
+            raw = live_vars[member_name]
+            decorators: set[str] = set()
+            for dec in fn.decorator_list:
+                assert isinstance(dec, ast.Name) and dec.id in {
+                    "property",
+                    "staticmethod",
+                    "classmethod",
+                }, f"{label}: unsupported decorator {ast.unparse(dec)}"
+                decorators.add(dec.id)
+
+            if "property" in decorators:
+                assert isinstance(raw, property) or inspect.isgetsetdescriptor(raw), (
+                    f"{label}: stub declares @property, but live member is {type(raw).__name__}"
+                )
+                stripped = _strip_first_arg(fn, "self", label)
+                assert not _stub_params(stripped), f"{label}: @property must take only self"
+                assert fn.returns is not None, f"{label}: @property has no return annotation"
+                continue
+
+            if "staticmethod" in decorators:
+                assert isinstance(raw, staticmethod), (
+                    f"{label}: stub declares @staticmethod, but live member is {type(raw).__name__}"
+                )
+                normalized_fn = fn
+                live_params = _live_params(raw.__func__)
+            elif "classmethod" in decorators:
+                assert isinstance(raw, classmethod), (
+                    f"{label}: stub declares @classmethod, but live member is {type(raw).__name__}"
+                )
+                normalized_fn = _strip_first_arg(fn, "cls", label)
+                live_params = _live_params(raw.__func__)
+                if live_params and live_params[0][0] in {"cls", "$cls"}:
+                    live_params = live_params[1:]
+            else:
+                assert not isinstance(raw, (property, staticmethod, classmethod)) and not (
+                    inspect.isgetsetdescriptor(raw)
+                ), (
+                    f"{label}: stub declares instance method, "
+                    f"but live member is {type(raw).__name__}"
+                )
+                normalized_fn = _strip_first_arg(fn, "self", label)
+                live_params = _live_params(raw)
+                if live_params and live_params[0][0] in {"self", "$self"}:
+                    live_params = live_params[1:]
+
+            _assert_signature_matches(label, normalized_fn, live_params)
+
+    assert checked_classes > 0, "no stub classes verified: the class-member guard is broken"
+
+
+def test_every_stub_class_member_matches_the_live_class() -> None:
+    """Every non-TypedDict/non-Protocol class in ``python/tors/__init__.pyi``
+    must match its live class across public member names, property/static/
+    classmethod/instance decorators, non-exempt dunders, parameter names/kinds/
+    defaults, and full annotations."""
+    _check_stub_class_members()
 
 
 def test_the_guard_itself_catches_each_drift_axis() -> None:
     """The guard's teeth, proven: mutating a copy of the pyi text on each
-    axis (a missing keyword argument, a changed default, a lost keyword-only
-    marker, a dropped annotation, a vanished constant entry, a def shadowing
-    a constant entry) must make the relevant comparison disagree; a drift
-    guard that cannot fail is decoration. Runs against an in-memory mutated
-    parse; the shipped pyi is untouched."""
-
-    def signature_of(source: str, name: str) -> list[tuple[str, str, Any]]:
-        tree = ast.parse(source)
-        fn = one_def(tree, name)
-        return _stub_params(fn)
-
-    def one_def(tree: ast.Module, name: str) -> ast.FunctionDef:
-        (fn,) = (
-            node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name
-        )
-        return fn
-
-    def constant_names(source: str) -> set[str]:
-        return {
-            node.target.id
-            for node in ast.parse(source).body
-            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
-        }
-
-    def def_names(source: str) -> set[str]:
-        return {
-            node.name
-            for node in ast.parse(source).body
-            if isinstance(node, (ast.FunctionDef, ast.ClassDef))
-        }
-
+    axis (missing keyword argument, changed default, lost keyword-only marker,
+    dropped parameter or return annotation, vanished constant entry, def
+    shadowing a constant entry, mistyped tuple constant, dropped class method,
+    mutated class tuple default, deleted dunder, dropped class annotation)
+    must make the real guard helper raise ``AssertionError``. Runs against an
+    in-memory mutated parse; the shipped pyi is untouched."""
     base = _PYI.read_text(encoding="utf-8")
-    live_b64 = _live_params(tors.b64_decode)
+
     # Axis 1: the keyword argument vanishes from the stub.
     missing_kwarg = base.replace(
         "def b64_decode(s: str, *, validate: bool = True) -> bytes: ...",
         "def b64_decode(s: str) -> bytes: ...",
     )
     assert missing_kwarg != base, "the mutation did not apply: fix the guard test"
-    assert signature_of(missing_kwarg, "b64_decode") != live_b64
+    with pytest.raises(AssertionError, match="b64_decode"):
+        _check_stub_signatures(missing_kwarg)
+
     # Axis 2: the default changes on the stub side.
     changed_default = base.replace(
         "def b64_decode(s: str, *, validate: bool = True) -> bytes: ...",
         "def b64_decode(s: str, *, validate: bool = False) -> bytes: ...",
     )
-    stub_params = signature_of(changed_default, "b64_decode")
-    assert [p[:2] for p in stub_params] == [p[:2] for p in live_b64]
-    assert stub_params != live_b64  # the default is the delta
+    assert changed_default != base, "the mutation did not apply: fix the guard test"
+    with pytest.raises(AssertionError, match="default for validate drifted"):
+        _check_stub_signatures(changed_default)
+
     # Axis 3: the parameter loses its keyword-only marker.
     lost_marker = base.replace(
         "def b64_decode(s: str, *, validate: bool = True) -> bytes: ...",
         "def b64_decode(s: str, validate: bool = True) -> bytes: ...",
     )
-    assert [p[:2] for p in signature_of(lost_marker, "b64_decode")] != [p[:2] for p in live_b64]
-    # Axis 4: an annotation is dropped (the structural completeness pin).
-    unannotated = base.replace(
+    assert lost_marker != base, "the mutation did not apply: fix the guard test"
+    with pytest.raises(AssertionError, match="b64_decode"):
+        _check_stub_signatures(lost_marker)
+
+    # Axis 4: a parameter or return annotation is dropped.
+    unannotated_param = base.replace(
         "def b64_decode(s: str, *, validate: bool = True) -> bytes: ...",
         "def b64_decode(s, *, validate: bool = True) -> bytes: ...",
     )
-    tree = ast.parse(unannotated)
-    assert one_def(tree, "b64_decode").args.args[0].annotation is None  # the mutation applied
-    # Axis 5: a published constant's stub entry vanishes (the name-set pin
-    # over the constants half of the guard).
+    assert unannotated_param != base, "the mutation did not apply: fix the guard test"
+    with pytest.raises(AssertionError, match="untyped parameters"):
+        _check_stub_signatures(unannotated_param)
+
+    unannotated_return = base.replace(
+        "def b64_decode(s: str, *, validate: bool = True) -> bytes: ...",
+        "def b64_decode(s: str, *, validate: bool = True): ...",
+    )
+    assert unannotated_return != base, "the mutation did not apply: fix the guard test"
+    with pytest.raises(AssertionError, match="no return annotation"):
+        _check_stub_signatures(unannotated_return)
+
+    # Axis 5: a published constant's stub entry vanishes.
     missing_constant = base.replace("CHARSET_B62: str\n", "", 1)
     assert missing_constant != base, "the mutation did not apply: fix the guard test"
-    assert "CHARSET_B62" not in constant_names(missing_constant)
-    assert "CHARSET_B62" in constant_names(base)
-    # Axis 6: a def shadows a published constant's entry (the partition
-    # pin): the name-set union is blind to the duplicate, and the
-    # signature test's constants continue-path would exempt the def from
-    # signature checking.
+    with pytest.raises(AssertionError, match="CHARSET_B62"):
+        _check_stub_dunder_all(missing_constant)
+
+    # Axis 6: a def shadows a published constant's entry.
     shadowed_constant = base + "\ndef CHARSET_B62(x: int) -> int: ...\n"
     assert shadowed_constant != base, "the mutation did not apply: fix the guard test"
-    assert def_names(shadowed_constant) & constant_names(shadowed_constant) == {"CHARSET_B62"}
-    assert not (def_names(base) & constant_names(base))
-    # Axis 7: a name tuple's annotation mistyped as str (the shape pin):
-    # the guard must reject the mismatch rather than treating every
-    # constant as lexical data.
+    with pytest.raises(AssertionError, match="CHARSET_B62"):
+        _check_stub_partition(shadowed_constant)
+
+    # Axis 7: a name tuple's annotation is mistyped as str.
     mistyped_tuple = base.replace("KEY_FAMILIES: tuple[str, ...]\n", "KEY_FAMILIES: str\n", 1)
     assert mistyped_tuple != base, "the mutation did not apply: fix the guard test"
-    (mistyped_node,) = [
-        node
-        for node in ast.parse(mistyped_tuple).body
-        if isinstance(node, ast.AnnAssign) and node.target.id == "KEY_FAMILIES"
-    ]
-    assert _constant_shape(mistyped_node.annotation, "KEY_FAMILIES") == "str"
-    try:
-        _check_constant("KEY_FAMILIES", mistyped_node.annotation, tors.KEY_FAMILIES)
-    except AssertionError:
-        pass
-    else:
-        raise AssertionError(
-            "the mistyped tuple constant did not fail the pin: the guard is decoration"
-        )
+    with pytest.raises(AssertionError, match="KEY_FAMILIES"):
+        _check_stub_signatures(mistyped_tuple)
+
+    # Axis 8: a public class method vanishes from the stub.
+    dropped_method = base.replace("    def is_sensitive(self, key: str) -> bool: ...\n", "", 1)
+    assert dropped_method != base, "the mutation did not apply: fix the guard test"
+    with pytest.raises(AssertionError, match="is_sensitive"):
+        _check_stub_class_members(dropped_method)
+
+    # Axis 9: a class method's default mutates on the stub side (including
+    # tuple defaults on Rule.kv).
+    mutated_class_default = base.replace(
+        'anchors: Sequence[RedactorAnchor] = ("query", "conninfo"),',
+        'anchors: Sequence[RedactorAnchor] = ("query",),',
+        1,
+    )
+    assert mutated_class_default != base, "the mutation did not apply: fix the guard test"
+    with pytest.raises(AssertionError, match="anchors"):
+        _check_stub_class_members(mutated_class_default)
+
+    # Axis 10: a non-exempt dunder vanishes from a stub class.
+    dropped_len = base.replace(
+        "    def __len__(self) -> int: ...\n    def __repr__(self) -> str: ...\n    def scrub(",
+        "    def __repr__(self) -> str: ...\n    def scrub(",
+        1,
+    )
+    assert dropped_len != base, "the mutation did not apply: fix the guard test"
+    with pytest.raises(AssertionError, match="__len__"):
+        _check_stub_class_members(dropped_len)
+
+    dropped_repr = base.replace(
+        "    def __len__(self) -> int: ...\n    def __repr__(self) -> str: ...\n\nclass Seg:",
+        "    def __len__(self) -> int: ...\n\nclass Seg:",
+        1,
+    )
+    assert dropped_repr != base, "the mutation did not apply: fix the guard test"
+    with pytest.raises(AssertionError, match="__repr__"):
+        _check_stub_class_members(dropped_repr)
+
+    # Axis 11: a class method's parameter annotation is dropped.
+    unannotated_method = base.replace(
+        "    def is_sensitive(self, key: str) -> bool: ...\n",
+        "    def is_sensitive(self, key) -> bool: ...\n",
+        1,
+    )
+    assert unannotated_method != base, "the mutation did not apply: fix the guard test"
+    with pytest.raises(AssertionError, match="untyped parameters"):
+        _check_stub_class_members(unannotated_method)
 
 
 def test_folded_text_stub_attributes_are_read_only() -> None:

@@ -3616,15 +3616,17 @@ const FAIL_CLOSED_SCRUB: &str = "***";
 /// its replacement is value-equal, so a `***` fixed point returns a fresh,
 /// equal string.
 pub fn scrub_log_text(text: &str, rules: RuleSet) -> Cow<'_, str> {
-    // The userinfo pass alone (either mode, or both together since the widest
-    // mode subsumes the password-only mode) is a proven one-round value fixed
-    // point: the password mask re-matches its own `***` password to itself,
-    // and the full-userinfo mask re-matches the `***` userinfo it splices (its
-    // `scheme_start`/authority scan removes no `://` anchor and arms no new
-    // one, and the `***` carries no `@`, `:`, or escaped `DETAIL:` marker to
-    // change the scan's verdict). No other single rule qualifies: the
-    // conninfo value grammar's quoted alternative can leave a tail that the
-    // unquoted alternative consumes on the next round.
+    // `URI_USERINFO` and `URI_USERINFO_FULL` alone (or together, since the
+    // widest mode subsumes the password-only mode) are proven one-round value
+    // fixed points: the password mask re-matches its own `***` password to
+    // itself, and the full-userinfo mask re-matches the `***` userinfo it
+    // splices (its `scheme_start`/authority scan removes no `://` anchor and
+    // arms no new one, and the `***` carries no `@`, `:`, or escaped `DETAIL:`
+    // marker to change the scan's verdict). The fast path is intentionally
+    // limited to those two modes; `URI_USERINFO_PASSWORDLESS` and every other
+    // single rule stay on the bounded loop (for example, the conninfo value
+    // grammar's quoted alternative can leave a tail that the unquoted
+    // alternative consumes on the next round).
     const URI_USERINFO_BOTH: RuleSet =
         RuleSet(RuleSet::URI_USERINFO.0 | RuleSet::URI_USERINFO_FULL.0);
     if matches!(
@@ -5543,24 +5545,10 @@ mod tests {
 
     #[test]
     fn the_fail_closed_value_is_a_fixed_point_under_every_lane() {
-        for rules in [
-            RuleSet::ALL,
-            RuleSet::DEFAULT,
-            RuleSet::PG_DETAIL_LINES,
-            RuleSet::URI_USERINFO,
-            RuleSet::URI_USERINFO_FULL,
-            RuleSet::AUTH_HEADERS,
-            RuleSet::COOKIE_HEADERS,
-            RuleSet::OAUTH_TOKENS,
-            RuleSet::JWT_TOKENS,
-            RuleSet::PRESIGNED_URL_SIGS,
-            RuleSet::URI_QUERY_CREDS,
-            RuleSet::URI_QUERY_CREDS_EXTENDED,
-            RuleSet::LIBPQ_CONNINFO_CREDS,
-            RuleSet::SECRET_TOKENS,
-            RuleSet::PEM_KEY_TRUNCATED,
-            RuleSet::BARE_BEARER,
-        ] {
+        for rules in [RuleSet::ALL, RuleSet::DEFAULT]
+            .into_iter()
+            .chain(LogRule::ALL.into_iter().map(LogRule::rule_set))
+        {
             assert_eq!(scrub_log_text(FAIL_CLOSED_SCRUB, rules), FAIL_CLOSED_SCRUB);
         }
     }

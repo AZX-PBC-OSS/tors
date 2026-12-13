@@ -1131,3 +1131,277 @@ fn a_tail_window_walks_the_same_directory_a_whole_input_walk_does() {
         );
     }
 }
+
+#[test]
+fn all_three_cd_walkers_reject_a_mid_walk_failing_trailing_eocd_and_agree_on_the_earlier_directory()
+{
+    let mut bytes = Vec::new();
+    let off_a = bytes.len() as u32;
+    write_stored_local(&mut bytes, b"alpha.txt", b"hello");
+    let off_b = bytes.len() as u32;
+    write_stored_local(&mut bytes, b"beta.txt", b"world!");
+
+    // Valid central directory + EOCD #1.
+    let cd1_start = bytes.len();
+    write_stored_cd(&mut bytes, b"alpha.txt", b"hello", off_a, &[]);
+    write_stored_cd(&mut bytes, b"beta.txt", b"world!", off_b, &[]);
+    let cd1_size = (bytes.len() - cd1_start) as u32;
+    write_eocd(&mut bytes, 2, 2, cd1_size, cd1_start as u32, &[]);
+
+    // Trailing central directory #2 whose first record is valid and whose
+    // second record has a corrupted signature mid-walk, followed by EOCD #2.
+    let cd2_start = bytes.len();
+    write_stored_cd(&mut bytes, b"decoy.txt", b"hello", off_a, &[]);
+    let bad_record_start = bytes.len();
+    write_stored_cd(&mut bytes, b"broken.txt", b"world!", off_b, &[]);
+    bytes[bad_record_start..bad_record_start + 4].copy_from_slice(b"NOPE");
+    let cd2_size = (bytes.len() - cd2_start) as u32;
+    write_eocd(&mut bytes, 2, 2, cd2_size, cd2_start as u32, &[]);
+
+    let expected: Vec<Vec<u8>> = vec![b"alpha.txt".to_vec(), b"beta.txt".to_vec()];
+
+    let union_names: Vec<Vec<u8>> = zip_parts(&bytes)
+        .expect("zip_parts resolves earlier valid directory")
+        .expect("bytes carry EOCD signatures")
+        .into_iter()
+        .map(|part| part.name.to_vec())
+        .collect();
+    assert_eq!(union_names, expected);
+
+    let first_names: Vec<Vec<u8>> = first_eocd_zip_parts(ZipWindow::whole(&bytes))
+        .expect("first_eocd_zip_parts falls back to earlier valid directory")
+        .into_iter()
+        .map(|part| part.name.to_vec())
+        .collect();
+    assert_eq!(first_names, expected);
+
+    let mut cursor = std::io::Cursor::new(bytes.as_slice());
+    let seekable_names: Vec<Vec<u8>> =
+        with_seekable_zip_parts(&mut cursor, bytes.len() as u64, |_, parts| {
+            parts.iter().map(|part| part.name.to_vec()).collect()
+        })
+        .expect("with_seekable_zip_parts resolves earlier valid directory")
+        .expect("bytes carry EOCD signatures");
+    assert_eq!(seekable_names, expected);
+
+    // Under FailClosed dispatch, a negative inspect outcome succeeds cleanly
+    // only when the corrupted trailing candidate returned Rejected (not OverCap).
+    let mut cursor = std::io::Cursor::new(bytes.as_slice());
+    let fail_closed = inspect_seekable_zip_fail_closed(
+        &mut cursor,
+        bytes.len() as u64,
+        |_, parts| -> Result<bool, ()> {
+            let names: Vec<Vec<u8>> = parts.iter().map(|part| part.name.to_vec()).collect();
+            assert_eq!(names, expected);
+            Ok(false)
+        },
+        |_| false,
+    );
+    assert!(
+        matches!(fail_closed, Ok(Some(Ok(false)))),
+        "mid-walk failure must map to Rejected rather than OverCap, got {fail_closed:?}"
+    );
+}
+
+#[test]
+fn all_three_cd_walkers_share_one_based_failure_memo_across_same_base_record_counts() {
+    // Direct check that DirState::record_failure retains the smallest failure index.
+    let mut state = DirState::default();
+    state.record_failure(5);
+    state.record_failure(3);
+    state.record_failure(7);
+    assert_eq!(state.failed_at, Some(3));
+
+    const VALID_COUNT: usize = 60;
+    const EXTRA_DECOYS: usize = 40;
+
+    let mut bytes = Vec::new();
+    let local_offset = bytes.len() as u32;
+    write_stored_local(&mut bytes, b"f.txt", b"x");
+
+    let cd_base = bytes.len();
+    let mut expected = Vec::with_capacity(VALID_COUNT);
+    for idx in 0..VALID_COUNT {
+        let name = format!("p{idx:02}.txt");
+        write_stored_cd(&mut bytes, name.as_bytes(), b"x", local_offset, &[]);
+        expected.push(name.into_bytes());
+    }
+    let valid_cd_size = (bytes.len() - cd_base) as u32;
+
+    // Record index 60 fails mid-walk (1-based failure index 61).
+    let bad_record_start = bytes.len();
+    write_stored_cd(&mut bytes, b"bad.txt", b"x", local_offset, &[]);
+    bytes[bad_record_start..bad_record_start + 4].copy_from_slice(b"NOPE");
+
+    // Pad with enough trailing records so candidates declaring up to 101 records
+    // from cd_base pass the physical-size precheck (records * 46 <= remaining).
+    for idx in 0..EXTRA_DECOYS {
+        let name = format!("t{idx:02}.txt");
+        write_stored_cd(&mut bytes, name.as_bytes(), b"x", local_offset, &[]);
+    }
+    let full_cd_size = (bytes.len() - cd_base) as u32;
+
+    // EOCDs are scanned backwards from EOF:
+    // 1. Trailing candidate asks for 61 records at cd_base, fails at idx 60 -> FailedAt(61).
+    // 2. 40 middle candidates ask for 62..=101 records at the same (cd_base, delta=0);
+    //    the memo must skip all 40 at zero budget cost (walking them would spend
+    //    40 * 61 = 2,440 > 1,024 steps and exhaust the audit budget).
+    // 3. Earliest candidate asks for 60 records at the same (cd_base, delta=0);
+    //    because FailedAt is 1-based (60 < 61), it must NOT be suppressed.
+    write_eocd(
+        &mut bytes,
+        VALID_COUNT as u16,
+        VALID_COUNT as u16,
+        valid_cd_size,
+        cd_base as u32,
+        &[],
+    );
+    for extra in 2..=(EXTRA_DECOYS + 1) {
+        let count = (VALID_COUNT + extra) as u16;
+        write_eocd(&mut bytes, count, count, full_cd_size, cd_base as u32, &[]);
+    }
+    let fail_count = (VALID_COUNT + 1) as u16;
+    write_eocd(
+        &mut bytes,
+        fail_count,
+        fail_count,
+        full_cd_size,
+        cd_base as u32,
+        &[],
+    );
+
+    let union_names: Vec<Vec<u8>> = zip_parts(&bytes)
+        .expect("zip_parts must resolve valid 60-record candidate after same-base failure at 61")
+        .expect("bytes carry EOCD signatures")
+        .into_iter()
+        .map(|part| part.name.to_vec())
+        .collect();
+    assert_eq!(union_names, expected);
+
+    let first_names: Vec<Vec<u8>> = first_eocd_zip_parts(ZipWindow::whole(&bytes))
+        .expect(
+            "first_eocd_zip_parts must resolve valid 60-record candidate after same-base failure at 61",
+        )
+        .into_iter()
+        .map(|part| part.name.to_vec())
+        .collect();
+    assert_eq!(first_names, expected);
+
+    let mut cursor = std::io::Cursor::new(bytes.as_slice());
+    let seekable_names: Vec<Vec<u8>> =
+        with_seekable_zip_parts(&mut cursor, bytes.len() as u64, |_, parts| {
+            parts.iter().map(|part| part.name.to_vec()).collect()
+        })
+        .expect(
+            "with_seekable_zip_parts must resolve valid 60-record candidate after same-base failure at 61",
+        )
+        .expect("bytes carry EOCD signatures");
+    assert_eq!(seekable_names, expected);
+}
+
+#[test]
+fn all_three_cd_walkers_fail_closed_on_cd_record_budget_exhaustion() {
+    fn build_archive(decoy_eocds: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let local_offset = bytes.len() as u32;
+        write_stored_local(&mut bytes, b"ok.txt", b"ok");
+
+        // Earlier valid directory + EOCD #0 so resolution succeeds whenever
+        // the trailing decoys stay within the cumulative CD record budget.
+        let cd0_start = bytes.len();
+        write_stored_cd(&mut bytes, b"ok.txt", b"ok", local_offset, &[]);
+        let cd0_size = (bytes.len() - cd0_start) as u32;
+        write_eocd(&mut bytes, 1, 1, cd0_size, cd0_start as u32, &[]);
+
+        // 60 valid records of equal width followed by 1 corrupted record.
+        // Pointing each trailing EOCD at a distinct record start gives every
+        // candidate a distinct (base, delta) key so the failure memo cannot
+        // collapse them and each walks until the corrupted record.
+        let mut record_starts = Vec::with_capacity(60);
+        for _ in 0..60 {
+            record_starts.push(bytes.len());
+            write_stored_cd(&mut bytes, b"a", b"ok", local_offset, &[]);
+        }
+        let bad_record_start = bytes.len();
+        write_stored_cd(&mut bytes, b"b", b"ok", local_offset, &[]);
+        bytes[bad_record_start..bad_record_start + 4].copy_from_slice(b"NOPE");
+        let run_end = bytes.len();
+
+        for (i, &start) in record_starts.iter().take(decoy_eocds).enumerate() {
+            let count = (60 - i + 1) as u16;
+            let size = (run_end - start) as u32;
+            write_eocd(&mut bytes, count, count, size, start as u32, &[]);
+        }
+        bytes
+    }
+
+    // Positive control: 10 decoys walk 565 <= 1,024 records and fall back to ok.txt.
+    let under_budget = build_archive(10);
+    let expected = vec![b"ok.txt".to_vec()];
+    let union_ok: Vec<Vec<u8>> = zip_parts(&under_budget)
+        .expect("under-budget zip_parts resolves")
+        .expect("EOCD present")
+        .into_iter()
+        .map(|part| part.name.to_vec())
+        .collect();
+    assert_eq!(union_ok, expected);
+    let first_ok: Vec<Vec<u8>> = first_eocd_zip_parts(ZipWindow::whole(&under_budget))
+        .expect("under-budget first_eocd_zip_parts resolves")
+        .into_iter()
+        .map(|part| part.name.to_vec())
+        .collect();
+    assert_eq!(first_ok, expected);
+    let mut ok_cursor = std::io::Cursor::new(under_budget.as_slice());
+    let seekable_ok: Vec<Vec<u8>> =
+        with_seekable_zip_parts(&mut ok_cursor, under_budget.len() as u64, |_, parts| {
+            parts.iter().map(|part| part.name.to_vec()).collect()
+        })
+        .expect("under-budget seekable walker resolves")
+        .expect("EOCD present");
+    assert_eq!(seekable_ok, expected);
+
+    // Exhausted budget: 25 decoys walk 1,225 > 1,024 records in a ~3.5 KiB buffer,
+    // stopping all three walkers before reaching the valid earlier directory.
+    let over_budget = build_archive(25);
+    match zip_parts(&over_budget) {
+        Err(ZipAuditError::DirectoryUnparsed { why }) => {
+            assert!(
+                why.contains("central-directory audit budget"),
+                "unexpected zip_parts error: {why}"
+            );
+        }
+        Err(other) => panic!("expected DirectoryUnparsed budget refusal, got {other:?}"),
+        Ok(_) => panic!("expected zip_parts budget refusal, got Ok"),
+    }
+    assert!(
+        first_eocd_zip_parts(ZipWindow::whole(&over_budget)).is_none(),
+        "first_eocd_zip_parts must return None on CD budget exhaustion"
+    );
+    let mut cursor = std::io::Cursor::new(over_budget.as_slice());
+    match with_seekable_zip_parts(&mut cursor, over_budget.len() as u64, |_, _| ()) {
+        Err(ZipSeekError::OverCap(why)) => {
+            assert!(
+                why.contains("central-directory audit budget"),
+                "unexpected seekable error: {why}"
+            );
+        }
+        other => panic!("expected ZipSeekError::OverCap on budget exhaustion, got {other:?}"),
+    }
+    let mut cursor = std::io::Cursor::new(over_budget.as_slice());
+    match inspect_seekable_zip_fail_closed(
+        &mut cursor,
+        over_budget.len() as u64,
+        |_, _| -> Result<bool, ()> { Ok(false) },
+        |_| false,
+    ) {
+        Err(ZipSeekError::OverCap(why)) => {
+            assert!(
+                why.contains("central-directory audit budget"),
+                "unexpected fail-closed seekable error: {why}"
+            );
+        }
+        other => {
+            panic!("expected fail-closed ZipSeekError::OverCap on budget exhaustion, got {other:?}")
+        }
+    }
+}

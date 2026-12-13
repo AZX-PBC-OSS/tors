@@ -87,6 +87,7 @@ from documents import (
     generate_pdf_pages,
     generate_xlsx_inline_text,
     generate_xlsx_shared_text,
+    pdf_from_objects,
 )
 
 
@@ -561,27 +562,9 @@ class TestPositiveControls:
 # --- declared-size / untrusted-count allocation guards -----------------------
 
 
-def _pdf_from_objects(objects: list[bytes]) -> bytes:
-    """Byte-deterministic minimal PDF builder with exact xref offsets."""
-    out = bytearray(b"%PDF-1.4\n")
-    offsets = [0]
-    for number, body in enumerate(objects, start=1):
-        offsets.append(len(out))
-        out += f"{number} 0 obj\n".encode("ascii") + body + b"\nendobj\n"
-    xref_at = len(out)
-    out += f"xref\n0 {len(objects) + 1}\n".encode("ascii")
-    out += b"0000000000 65535 f \n"
-    for offset in offsets[1:]:
-        out += f"{offset:010d} 00000 n \n".encode("ascii")
-    out += (
-        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n"
-    ).encode("ascii")
-    return bytes(out)
-
-
 def _pdf_with_declared_count(count: int) -> bytes:
     """A 3-object PDF with one real page and an attacker-chosen ``/Count``."""
-    return _pdf_from_objects(
+    return pdf_from_objects(
         [
             b"<< /Type /Catalog /Pages 2 0 R >>",
             f"<< /Type /Pages /Kids [3 0 R] /Count {count} >>".encode("ascii"),

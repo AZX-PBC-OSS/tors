@@ -53,7 +53,7 @@ import zlib
 
 import pytest
 
-from documents import _pdf_from_objects
+from documents import pdf_from_objects
 from tors.documents import (
     page_geometry,
     page_images,
@@ -353,10 +353,10 @@ class TestTheScanBounds:
     def test_the_nesting_ceiling_is_exact(self) -> None:
         """Exactly the ceiling passes (and the document converts), one level
         more refuses with the nesting message."""
-        at_ceiling = _pdf_from_objects([_CATALOG, _EMPTY_PAGES, b"[" * 100 + b"]" * 100])
+        at_ceiling = pdf_from_objects([_CATALOG, _EMPTY_PAGES, b"[" * 100 + b"]" * 100])
         assert pdf_page_count(data=at_ceiling) == 0
 
-        over_ceiling = _pdf_from_objects([_CATALOG, _EMPTY_PAGES, b"[" * 101 + b"]" * 101])
+        over_ceiling = pdf_from_objects([_CATALOG, _EMPTY_PAGES, b"[" * 101 + b"]" * 101])
         with pytest.raises(ValueError, match="nests arrays/dictionaries"):
             pdf_page_count(data=over_ceiling)
 
@@ -364,7 +364,7 @@ class TestTheScanBounds:
         """``<<]`` decrements only array nesting, never the dictionary open:
         past the ceiling the document is refused rather than letting opens grow
         without bound while a shared depth counter stays flat."""
-        blob = _pdf_from_objects([_CATALOG, _EMPTY_PAGES, b"<<]" * 101])
+        blob = pdf_from_objects([_CATALOG, _EMPTY_PAGES, b"<<]" * 101])
         with pytest.raises(ValueError, match="nests arrays/dictionaries"):
             pdf_page_count(data=blob)
 
@@ -372,7 +372,7 @@ class TestTheScanBounds:
         """Nested dictionaries have overlapping byte ranges, so closing each
         with ``>>stream`` re-scans their shared prefixes; past twice the
         document's size the refusal lands instead of the repeated work."""
-        blob = _pdf_from_objects(
+        blob = pdf_from_objects(
             [_CATALOG, _EMPTY_PAGES, b"<<]" * 100 + b">>streamendstream" * 100]
         )
         with pytest.raises(ValueError, match="cumulative dictionary bytes"):

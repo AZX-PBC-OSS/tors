@@ -43,6 +43,7 @@ from documents import (
     generate_pdf_scanned_pages,
     generate_pdf_zero_pages,
     materialize_engine,
+    pdf_from_objects,
 )
 
 try:  # the payload wheel (tors[documents])
@@ -776,7 +777,6 @@ def _malformed_encrypt_pdf(encrypt_body: bytes) -> bytes:
     the handler-refused shape the conflation cells need (the door check
     cannot initialize the handler, so it reports fail-closed on both
     sides; pdf_security reports the same with or without a password)."""
-    out = bytearray(b"%PDF-1.4\n")
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
@@ -784,22 +784,14 @@ def _malformed_encrypt_pdf(encrypt_body: bytes) -> bytes:
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
         encrypt_body,
     ]
-    offsets = [0]
-    for number, body in enumerate(objects, start=1):
-        offsets.append(len(out))
-        out += f"{number} 0 obj\n".encode() + body + b"\nendobj\n"
-    xref_at = len(out)
-    out += f"xref\n0 {len(objects) + 1}\n".encode()
-    out += b"0000000000 65535 f \n"
-    for offset in offsets[1:]:
-        out += f"{offset:010d} 00000 n \n".encode()
-    out += (
-        b"trailer\n<< /Size 6 /Root 1 0 R /Encrypt 5 0 R "
-        b"/ID [<00112233445566778899aabbccddeeff> "
-        b"<00112233445566778899aabbccddeeff>] >>\n"
+    return pdf_from_objects(
+        objects,
+        trailer_extra=(
+            b" /Encrypt 5 0 R "
+            b"/ID [<00112233445566778899aabbccddeeff> "
+            b"<00112233445566778899aabbccddeeff>]"
+        ),
     )
-    out += f"startxref\n{xref_at}\n%%EOF\n".encode()
-    return bytes(out)
 
 
 class TestPdfSecurity:

@@ -2093,7 +2093,17 @@ def generate_html_nodes(count: int) -> bytes:
 # --- byte-deterministic writer pattern as generate_pdf) ----------------------
 
 
-def _pdf_from_objects(objects: list[bytes]) -> bytes:
+def pdf_from_objects(
+    objects: list[bytes],
+    *,
+    trailer_extra: bytes = b"",
+) -> bytes:
+    """Byte-deterministic minimal PDF builder with exact xref offsets.
+
+    ``trailer_extra`` appends extra entries inside the trailer dictionary
+    (for example ``b" /Encrypt 5 0 R /ID [...]"``) without changing the
+    default trailer bytes.
+    """
     out = bytearray(b"%PDF-1.4\n")
     offsets = [0]
     for number, body in enumerate(objects, start=1):
@@ -2105,42 +2115,62 @@ def _pdf_from_objects(objects: list[bytes]) -> bytes:
     for offset in offsets[1:]:
         out += f"{offset:010d} 00000 n \n".encode("ascii")
     out += (
-        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n"
-    ).encode("ascii")
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R".encode("ascii")
+        + trailer_extra
+        + f" >>\nstartxref\n{xref_at}\n%%EOF\n".encode("ascii")
+    )
     return bytes(out)
 
 
-def _pdf_page_objects(
+def pdf_page_objects(
     content: bytes,
     *,
     annots: bool = False,
     mediabox: str = "[0 0 612 792]",
     rotate: int | None = None,
     cropbox: str | None = None,
+    image: bytes | None = None,
 ) -> list[bytes]:
-    """One page's objects, with the page-box fragments the geometry
-    fixtures need: ``mediabox``/``rotate``/``cropbox`` spell the page
-    dict's /MediaBox, /Rotate, and /CropBox. The defaults are the
-    historical bytes exactly (``[0 0 612 792]``, no /Rotate, no /CropBox),
-    so every committed fixture the pinned corpora carry builds
-    byte-identically through this function."""
+    """One page's objects, with the page-box, annotation, and XObject
+    fragments the geometry and inspection fixtures need.
+
+    ``mediabox``, ``rotate``, and ``cropbox`` set the page dictionary's
+    ``/MediaBox``, ``/Rotate``, and ``/CropBox``. ``image`` appends an
+    ``/Im0`` XObject as object 6 and adds ``/XObject << /Im0 6 0 R >>`` to
+    ``/Resources``. When ``annots=True``, the page dictionary carries
+    ``/Annots [<id> 0 R]`` pointing at the caller's first appended annotation
+    object: object 6 when ``image`` is ``None``, or object 7 when ``image`` is
+    provided. Callers setting ``annots=True`` must append that annotation
+    object to the returned list before calling :func:`pdf_from_objects`.
+
+    The defaults produce the historical bytes exactly (``[0 0 612 792]``,
+    no ``/Rotate``, no ``/CropBox``, no ``/XObject``, no ``/Annots``), so
+    every committed fixture the pinned corpora carry builds byte-identically
+    through this function.
+    """
     extras = ""
     if rotate is not None:
         extras += f" /Rotate {rotate}"
     if cropbox is not None:
         extras += f" /CropBox {cropbox}"
-    annot_entry = b" /Annots [6 0 R]" if annots else b""
+    xobject_entry = b" /XObject << /Im0 6 0 R >>" if image is not None else b""
+    annot_obj_id = 7 if image is not None else 6
+    annot_entry = f" /Annots [{annot_obj_id} 0 R]".encode("ascii") if annots else b""
     page_dict = (
-        "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >>"
-        f" /MediaBox {mediabox}{extras} /Contents 5 0 R"
-    ).encode("ascii")
-    return [
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >>"
+        + xobject_entry
+        + f" >> /MediaBox {mediabox}{extras} /Contents 5 0 R".encode("ascii")
+    )
+    objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
         page_dict + annot_entry + b" >>",
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
         f"<< /Length {len(content)} >>\nstream\n".encode("ascii") + content + b"\nendstream",
     ]
+    if image is not None:
+        objects.append(image)
+    return objects
 
 
 PDF_LINK_URL = "https://handbook.example.com/guide"
@@ -2156,7 +2186,7 @@ def generate_pdf_link() -> bytes:
         b" /A << /Type /Action /S /URI /URI (https://handbook.example.com/guide) >>"
         b" /Border [0 0 1] >>"
     )
-    return _pdf_from_objects(_pdf_page_objects(content, annots=True) + [annot])
+    return pdf_from_objects(pdf_page_objects(content, annots=True) + [annot])
 
 
 def generate_pdf_twocol() -> bytes:
@@ -2170,7 +2200,7 @@ def generate_pdf_twocol() -> bytes:
         b"BT /F1 12 Tf 350 700 Td (RIGHT-B first line) Tj 0 -14 Td (RIGHT-B second)"
         b" Tj 0 -14 Td (RIGHT-B third) Tj ET"
     )
-    return _pdf_from_objects(_pdf_page_objects(content))
+    return pdf_from_objects(pdf_page_objects(content))
 
 
 def generate_pdf_heading() -> bytes:
@@ -2179,7 +2209,7 @@ def generate_pdf_heading() -> bytes:
         f"BT /F1 24 Tf 50 700 Td ({RICH_H1}) Tj ET\n".encode("ascii")
         + b"BT /F1 12 Tf 50 660 Td (Revenue grew twelve percent.) Tj ET"
     )
-    return _pdf_from_objects(_pdf_page_objects(content))
+    return pdf_from_objects(pdf_page_objects(content))
 
 
 def generate_pdf_blank() -> bytes:
@@ -2187,7 +2217,7 @@ def generate_pdf_blank() -> bytes:
     pdf_oxide's classify says ``"empty"`` (neither extract nor OCR), the
     anydoc backend says NeedsOcr. The gate pins the divergence as a
     documented fact, never a crash, never fabricated content."""
-    return _pdf_from_objects(
+    return pdf_from_objects(
         [
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -2225,7 +2255,7 @@ def generate_pdf_scanned() -> bytes:
         + image
         + b"\nendstream",
     ]
-    return _pdf_from_objects(objects)
+    return pdf_from_objects(objects)
 
 
 def generate_pdf_scanned_pages(count: int) -> bytes:
@@ -2256,7 +2286,7 @@ def generate_pdf_scanned_pages(count: int) -> bytes:
             _scanned_image_samples(),
         )
     )
-    return _pdf_from_objects(objects)
+    return pdf_from_objects(objects)
 
 
 def generate_pdf_invisible_sidecar() -> bytes:
@@ -2269,7 +2299,7 @@ def generate_pdf_invisible_sidecar() -> bytes:
         b"BT /F1 12 Tf 3 Tr 50 700 Td "
         b"(Searchable invisible OCR text layer over scanned page.) Tj ET"
     )
-    return _pdf_from_objects(
+    return pdf_from_objects(
         [
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -2312,7 +2342,7 @@ def generate_pdf_mixed() -> bytes:
         + b"\nendstream",
         b"<< /Length 27 >>\nstream\nq 612 0 0 792 0 0 cm /Im0 Do Q\nendstream",
     ]
-    return _pdf_from_objects(objects)
+    return pdf_from_objects(objects)
 
 
 def generate_pdf_two_page() -> bytes:
@@ -2331,7 +2361,7 @@ def generate_pdf_two_page() -> bytes:
         b" /MediaBox [0 0 612 792] /Contents 7 0 R >>",
         f"<< /Length {len(c2)} >>\nstream\n".encode("ascii") + c2 + b"\nendstream",
     ]
-    return _pdf_from_objects(objects)
+    return pdf_from_objects(objects)
 
 
 def generate_pdf_big(lines: int = 6000) -> bytes:
@@ -2345,7 +2375,7 @@ def generate_pdf_big(lines: int = 6000) -> bytes:
         moves.append("0 -12 Td")
     moves.append("ET")
     content = "\n".join(moves).encode("ascii")
-    return _pdf_from_objects(_pdf_page_objects(content))
+    return pdf_from_objects(pdf_page_objects(content))
 
 
 # --- the page-geometry fixtures (standalone, on demand: the
@@ -2359,8 +2389,8 @@ def generate_pdf_crop() -> bytes:
     [0 0 612 792]): the geometry probe's crop-subset golden — the render
     extent 400×600, crop provenance Some((100, 100, 500, 700))."""
     content = b"BT /F1 12 Tf 150 600 Td (cropped page line) Tj ET"
-    return _pdf_from_objects(
-        _pdf_page_objects(content, cropbox="[100 100 500 700]")
+    return pdf_from_objects(
+        pdf_page_objects(content, cropbox="[100 100 500 700]")
     )
 
 
@@ -2369,7 +2399,7 @@ def generate_pdf_rotate(angle: int) -> bytes:
     (90/270 → 792×612; 180 → 612×792) and, for a non-right angle, the
     engine-normalization pin (rotation 0, unrotated frame)."""
     content = b"BT /F1 12 Tf 72 700 Td (rotated page line) Tj ET"
-    return _pdf_from_objects(_pdf_page_objects(content, rotate=angle))
+    return pdf_from_objects(pdf_page_objects(content, rotate=angle))
 
 
 def generate_pdf_media_origin() -> bytes:
@@ -2377,15 +2407,15 @@ def generate_pdf_media_origin() -> bytes:
     box's width/height (612×792), never the corners; with a CropBox the
     declared corners survive verbatim."""
     content = b"BT /F1 12 Tf 100 700 Td (offset origin line) Tj ET"
-    return _pdf_from_objects(
-        _pdf_page_objects(content, mediabox="[50 50 662 842]", cropbox="[100 100 500 700]")
+    return pdf_from_objects(
+        pdf_page_objects(content, mediabox="[50 50 662 842]", cropbox="[100 100 500 700]")
     )
 
 
 def generate_pdf_zero_pages() -> bytes:
     """A page tree with /Count 0 and no kids: the zero-page shape whose
     geometry answer is the empty list ([] is a count, not an error)."""
-    return _pdf_from_objects(
+    return pdf_from_objects(
         [
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [] /Count 0 >>",
@@ -2409,7 +2439,7 @@ def generate_pdf_pages(count: int) -> bytes:
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>"
         for _ in range(count)
     )
-    return _pdf_from_objects(objects)
+    return pdf_from_objects(objects)
 
 
 def generate_pdf_crop_partial() -> bytes:
@@ -2420,8 +2450,8 @@ def generate_pdf_crop_partial() -> bytes:
     500x600. The crop wording ("the declared CropBox reduced to the
     MediaBox — the effective crop") is this fixture's shape."""
     content = b"BT /F1 12 Tf 350 650 Td (partially cropped page line) Tj ET"
-    return _pdf_from_objects(
-        _pdf_page_objects(content, cropbox="[300 300 800 900]")
+    return pdf_from_objects(
+        pdf_page_objects(content, cropbox="[300 300 800 900]")
     )
 
 
@@ -2435,7 +2465,7 @@ def generate_pdf_page_labels() -> bytes:
     rendered goldens pin the covering rule end to end (never a
     fabricated ordinal)."""
     kids = " ".join(f"{3 + page} 0 R" for page in range(6))
-    return _pdf_from_objects(
+    return pdf_from_objects(
         [
             b"<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums "
             b"[0 << /S /r /St 3 >> 3 << /S /D /P (A-) >> 5 << /P (cover) >>] >> >>",
@@ -2522,7 +2552,7 @@ def generate_pdf_unicode_text(*lines: str) -> bytes:
         )
         for row, line in enumerate(lines)
     ).encode("ascii")
-    return _pdf_from_objects(
+    return pdf_from_objects(
         [
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -2588,7 +2618,7 @@ def generate_pdf_page_labels_nums(
     pages: the document is still valid, and a raw pre-scan still walks
     them (the combined-hostility fixtures' injection point)."""
     kids = " ".join(f"{3 + page} 0 R" for page in range(count))
-    return _pdf_from_objects(
+    return pdf_from_objects(
         [
             (
                 f"<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums "
@@ -2623,7 +2653,7 @@ def generate_pdf_page_labels_shared_prefix(count: int, prefix: str, references: 
     label_object = 3 + count
     kids = " ".join(f"{3 + page} 0 R" for page in range(count))
     nums = " ".join(f"{start} {label_object} 0 R" for start in range(references))
-    return _pdf_from_objects(
+    return pdf_from_objects(
         [
             (f"<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [{nums}] >> >>").encode("ascii"),
             f"<< /Type /Pages /Kids [{kids}] /Count {count} >>".encode("ascii"),
@@ -2699,7 +2729,7 @@ def generate_pdf_layout(
         images = [LAYOUT_RED_1X1]
     for image in images or []:
         objects.append(image)
-    return _pdf_from_objects(objects)
+    return pdf_from_objects(objects)
 
 
 def generate_pdf_layout_baseline() -> bytes:
@@ -2728,6 +2758,41 @@ def generate_pdf_layout_columns(*, right_x: int = 230) -> bytes:
             f"BT /F1 10 Tf {right_x} {y} Td (right column text line number {suffix}) Tj ET"
         )
     return generate_pdf_layout("\n".join(rows).encode("ascii"))
+
+
+def generate_pdf_layout_article() -> bytes:
+    """A realistic two-column article page: one full-width 14 pt heading above
+    two 10 pt prose columns (seven visual rows and two wrapped multi-sentence
+    paragraphs per column, separated by a short closing sentence and an
+    indented first line at uniform 12 pt leading). The content stream emits
+    rows in visual baseline order across a ~10.4 pt print gutter so ``raw``
+    interleaves the two columns, ``visual`` reads the banner then the complete
+    left column then the complete right column, and ``paragraphs`` inserts
+    paragraph blank lines after the heading and between prose paragraphs."""
+    heading = "Quarterly Transformer Reliability and Fleet Maintenance Review"
+    left_rows = (
+        (700, 50, "Field teams inspected forty stations"),
+        (688, 50, "across the northern grid during this"),
+        (676, 50, "quarter to measure bushing wear and"),
+        (664, 50, "track gas trends."),
+        (652, 68, "Thermal imaging confirmed stable"),
+        (640, 50, "oil temperatures under peak summer"),
+        (628, 50, "load with zero feeder outages."),
+    )
+    right_rows = (
+        (700, 229, "Maintenance crews replaced twelve worn"),
+        (688, 229, "gaskets and recalibrated relays before"),
+        (676, 229, "the autumn storm season arrived at"),
+        (664, 229, "coastal stations."),
+        (652, 247, "Updated torque schedules now apply"),
+        (640, 229, "to every high voltage unit and weekly"),
+        (628, 229, "sample logs remain within target limits."),
+    )
+    ops = [f"BT /F1 14 Tf 50 712 Td ({heading}) Tj ET"]
+    for (y, lx, left_text), (_, rx, right_text) in zip(left_rows, right_rows, strict=True):
+        ops.append(f"BT /F1 10 Tf {lx} {y} Td ({left_text}) Tj ET")
+        ops.append(f"BT /F1 10 Tf {rx} {y} Td ({right_text}) Tj ET")
+    return generate_pdf_layout("\n".join(ops).encode("ascii"))
 
 
 def generate_pdf_layout_rail() -> bytes:
@@ -2928,7 +2993,7 @@ def generate_pdf_layout_link() -> bytes:
         b" /A << /Type /Action /S /URI /URI (https://handbook.example.com/report) >>"
         b" /Border [0 0 1] >>"
     )
-    return _pdf_from_objects(_pdf_page_objects(content, annots=True) + [annot])
+    return pdf_from_objects(pdf_page_objects(content, annots=True) + [annot])
 
 
 def generate_pdf_layout_rotated(angle: int) -> bytes:
@@ -3209,7 +3274,7 @@ def generate_pdf_layout_filter_chain(filter_name: str = "ASCIIHexDecode") -> byt
         f" /Filter [/{filter_name} /{filter_name} /{filter_name} /{filter_name}]",
         stage,
     )
-    return _pdf_from_objects(
+    return pdf_from_objects(
         [
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -3482,7 +3547,7 @@ def generate_pdf_layout_pages(count: int, lines: int = 1) -> bytes:
         objects.append(
             f"<< /Length {len(body)} >>\nstream\n".encode("ascii") + body + b"\nendstream"
         )
-    return _pdf_from_objects(objects)
+    return pdf_from_objects(objects)
 
 
 def generate_pdf_layout_wmode1() -> bytes:
@@ -3517,7 +3582,7 @@ def generate_pdf_layout_wmode1() -> bytes:
         "end"
     ).encode("ascii")
     content = b"BT /F1 24 Tf 300 700 Td <00410042> Tj ET"
-    return _pdf_from_objects(
+    return pdf_from_objects(
         [
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -3550,7 +3615,7 @@ def generate_pdf_layout_broken_flate() -> bytes:
     ``page_images``, and ``page_text_chars`` keep their empty-list
     handling."""
     junk = b"this is not zlib data, not even close"
-    return _pdf_from_objects(
+    return pdf_from_objects(
         [
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -3584,7 +3649,7 @@ def generate_pdf_layout_dangling_contents() -> bytes:
     object absent from the file (99 0 R). Per ISO 32000-1 §7.3.9,
     ``pdf_oxide`` resolves undefined indirect references to ``null``
     (optional ``/Contents`` -> blank page), matching ``pdf_extract``."""
-    return _pdf_from_objects(
+    return pdf_from_objects(
         [
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -3596,7 +3661,7 @@ def generate_pdf_layout_dangling_contents() -> bytes:
 def generate_pdf_layout_non_stream_contents() -> bytes:
     """Corrupt ``/Contents`` target: points to an integer object instead of
     a stream or stream array."""
-    return _pdf_from_objects(
+    return pdf_from_objects(
         [
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -3612,7 +3677,7 @@ def generate_pdf_layout_corrupt_xobject() -> bytes:
     enumeration fails closed."""
     stream = b"BT /F1 12 Tf 50 700 Td (Valid text) Tj ET"
     raw = bytearray(
-        _pdf_from_objects(
+        pdf_from_objects(
             [
                 b"<< /Type /Catalog /Pages 2 0 R >>",
                 b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -3646,7 +3711,7 @@ def generate_pdf_layout_drawn_image_xobject(*, corrupt_target: bool = False) -> 
 def generate_pdf_layout_null_second_page() -> bytes:
     """Two-page PDF where page 0 is valid text and page 1 resolves to ``null``."""
     stream = b"BT /F1 12 Tf 50 700 Td (Page zero succeeds) Tj ET"
-    return _pdf_from_objects(
+    return pdf_from_objects(
         [
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
@@ -3662,7 +3727,7 @@ def generate_pdf_layout_null_second_page() -> bytes:
 def generate_pdf_layout_count_exceeds_kids() -> bytes:
     """Page tree declaring ``/Count 2`` while ``/Kids`` carries only page 0."""
     stream = b"BT /F1 12 Tf 50 700 Td (Page zero succeeds) Tj ET"
-    return _pdf_from_objects(
+    return pdf_from_objects(
         [
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 2 >>",
@@ -3676,7 +3741,7 @@ def generate_pdf_layout_count_exceeds_kids() -> bytes:
 
 def generate_pdf_layout_missing_mediabox() -> bytes:
     """One-page PDF whose page dictionary omits ``/MediaBox``."""
-    return _pdf_from_objects(
+    return pdf_from_objects(
         [
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -3687,7 +3752,7 @@ def generate_pdf_layout_missing_mediabox() -> bytes:
 
 def generate_pdf_layout_dangling_mediabox() -> bytes:
     """One-page PDF whose ``/MediaBox`` points to an undefined object ``9 0 R``."""
-    return _pdf_from_objects(
+    return pdf_from_objects(
         [
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -3701,7 +3766,7 @@ def generate_pdf_layout_partial_contents_array() -> bytes:
     is a broken ``/FlateDecode`` stream: pins ``pdf_oxide 0.3.78``'s
     array-member skip tolerance in ``cached_page_content``."""
     first = b"BT /F1 12 Tf 50 700 Td (First part) Tj ET"
-    return _pdf_from_objects(
+    return pdf_from_objects(
         [
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -3719,7 +3784,7 @@ def generate_pdf_layout_mediabox_dangling_element() -> bytes:
     page: pins ``pdf_oxide 0.3.78``'s element-level coercion to ``0.0``, which
     collapses the extent to degenerate ``geometry=None``."""
     text = b"BT /F1 12 Tf 50 700 Td (Present content) Tj ET"
-    return _pdf_from_objects(
+    return pdf_from_objects(
         [
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -3745,7 +3810,7 @@ def generate_pdf_layout_dangling_resources() -> bytes:
     """Text-bearing page with ``/Resources 99 0 R`` pointing to an undefined
     object: pins ``pdf_oxide 0.3.78``'s fallback to default font metrics."""
     text = b"BT /F1 12 Tf 50 700 Td (Valid text) Tj ET"
-    return _pdf_from_objects(
+    return pdf_from_objects(
         [
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -4131,7 +4196,7 @@ def generate_pdf_table_pages(count: int) -> bytes:
         objects.append(
             f"<< /Length {len(body)} >>\nstream\n".encode("ascii") + body + b"\nendstream"
         )
-    return _pdf_from_objects(objects)
+    return pdf_from_objects(objects)
 
 
 # --- the office geometry fixtures (standalone, on demand: the same
