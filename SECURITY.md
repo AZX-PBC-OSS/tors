@@ -125,8 +125,9 @@ When reporting, include:
    `doc.classify_page`, with Pass B/C handle reads hitting its guarded-page set
    in O(1)), `page_layout`, and `page_images` (`to_markdown` uses
    `ConversionOptions::default()` with `include_images = false`, so it does not
-   invoke `extract_images`). Pages declaring no Form XObjects take an O(1) fast
-   path without touching content streams. On unencrypted documents with Form
+   invoke `extract_images`). Pages declaring no Form XObjects skip
+   content-stream parsing and Form recursion after checking declared XObject
+   subtypes (linear in declared XObjects). On unencrypted documents with Form
    XObjects, `DocumentFormGuard` caches compact parsed `FormSummary` metadata
    across pages (dropping raw decoded bytes immediately) and counts exact Form
    expansion via memoized DFS keyed by `(form_ref, effective_res_owner)`:
@@ -138,16 +139,18 @@ When reporting, include:
    XObject visits and 16,384 image handles (on Form-bearing pages); per-call
    cumulative caps across all inspected pages are 262,144 Form XObject visits,
    65,536 distinct `(form_ref, effective_res_owner)` evaluations, and 32 MiB of
-   decoded Form stream bytes. Exceeding any cap fails closed with `InvalidPdf`
-   (`ValueError`) naming the 0-based page index on `pdf_classify`,
-   `page_layout`, and `page_images`. On encrypted documents (where `pdf_oxide`
-   does not expose Form stream decryption publicly), the guard never calls
+   decoded Form stream bytes. On unencrypted PDFs, exceeding any of these
+   per-page or cumulative caps fails closed with `InvalidPdf` (`ValueError`)
+   naming the 0-based page index on `pdf_classify`, `page_layout`, and
+   `page_images`. On encrypted PDFs (where `pdf_oxide` does not expose Form
+   stream decryption publicly), the guard never calls
    `Object::decode_stream_data()` on Form streams; it inspects the decrypted
-   page content stream against the page-level Form `Do` visit cap (32,768 per
-   page, 262,144 per call) and direct image handle cap (16,384 per page).
-   Nested Form-to-Form fan-out inside encrypted Form streams remains an
-   upstream `pdf_oxide` residual until upstream adds an internal expansion
-   budget.
+   page content stream and bounds only page-level Form `Do` visits (32,768 per
+   page, 262,144 per call) and direct inline or XObject image handles (16,384
+   per page), failing closed with `InvalidPdf` (`ValueError`) when those
+   page-level caps are exceeded. Nested Form-to-Form fan-out inside encrypted
+   Form streams remains an upstream `pdf_oxide` residual until upstream adds an
+   internal expansion budget.
    The `documents_markdown`
    fuzz target is built, committed, and type-checked on every PR as the
    repro/differential harness (its PDF conversions are checked against

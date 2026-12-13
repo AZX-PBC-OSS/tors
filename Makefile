@@ -378,8 +378,8 @@ gen-html-table:
 # alternation). documents_inspect covers the inspection surfaces
 # (html_title, html_extract, document_structure, page_geometry,
 # page_layout, page_tables, page_images, page_text_chars,
-# pdf_page_labels, pdf_security), seven of which parse PDF bytes through
-# that same uncapped pdf_oxide parser (document_structure refuses PDF
+# pdf_page_labels, pdf_security, pdf_classify), eight of which parse PDF bytes
+# through that same uncapped pdf_oxide parser (document_structure refuses PDF
 # outright and is parked alongside the rest). Both targets stay built
 # and committed as repro harnesses (documents_markdown also
 # differential-checks the per-page markdown join against the

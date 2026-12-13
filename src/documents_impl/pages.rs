@@ -560,9 +560,12 @@ fn docx_section_geometry(
 /// example, truncated or `null` page objects, `/Count > /Kids`, missing or
 /// dangling `/MediaBox` targets, unreadable indirect `/XObject` dictionary
 /// targets, or surfaced single-stream `/Contents` errors such as broken
-/// `/FlateDecode` or non-stream targets). Pages or multi-page calls that
-/// exceed the call-scoped Form XObject expansion or image-handle ceilings
-/// also fail closed with `DocumentError::Convert` carrying 0-based
+/// `/FlateDecode` or non-stream targets). Unencrypted pages or multi-page calls
+/// that exceed the call-scoped nested Form XObject expansion or image-handle
+/// ceilings (and encrypted PDFs whose page-level Form `Do` or direct inline or
+/// XObject image counts exceed those ceilings; nested encrypted Form-to-Form
+/// fan-out is not decrypted by the guard and remains an upstream `pdf_oxide`
+/// residual) also fail closed with `DocumentError::Convert` carrying 0-based
 /// page-index and `(images)` stage context. Stage labels (e.g. `(media box)`,
 /// `(images)`) identify the failing read call rather than the damaged
 /// object (a broken `/Contents` stream or over-budget Form XObject expansion

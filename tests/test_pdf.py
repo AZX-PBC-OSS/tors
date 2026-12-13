@@ -2343,6 +2343,36 @@ class TestPdfClassifyEvidence:
             assert cls.page_kinds == [PageKind.TEXT]
             assert cls.pages_needing_ocr == []
 
+    def test_stamped_undecodable_scan_stays_text_layer(self) -> None:
+        """Drawn-raster recovery applies only to textless empty pages, so a
+        full-page undecodable JBIG2 scan stamped with clean native text (such
+        as a page number) keeps the engine's text verdict and empty OCR list."""
+        from tors.documents import PageKind, pdf_extract
+
+        image = self._jbig2_image_obj()
+
+        unstamped = pdf_classify(data=_content_pdf(_FULL_PAGE_SCAN, image=image))
+        assert unstamped.page_kinds == [PageKind.SCANNED]
+        assert unstamped.pages_needing_ocr == [0]
+        assert unstamped.pages[0].image_area_ratio == 0.0
+
+        stamped_pdf = _content_pdf(
+            _FULL_PAGE_SCAN + b"\n" + _text_run("Page 3 of 10"),
+            image=image,
+        )
+        classified = pdf_classify(data=stamped_pdf)
+        (page,) = classified.pages
+        assert page.kind == PageKind.TEXT
+        assert page.reason == "native_text_high_confidence"
+        assert page.text_char_count == 12
+        assert page.image_area_ratio == 0.0
+        assert classified.pages_needing_ocr == []
+        assert classified.has_text is True
+        assert classified.image_only is False
+
+        pages, _markdown = pdf_extract(data=stamped_pdf)
+        assert pages == ["Page 3 of 10"]
+
     def test_mixed_document_with_promoted_short_text_and_scan_rolls_up_cleanly(self) -> None:
         """A two-page document with a promoted short text page and a full-page
         raster scan reports mixed document rollups from the final per-page

@@ -1627,13 +1627,14 @@ struct FormEvalOutcome {
 /// Document-scoped Form XObject expansion guard shared across pages within one
 /// `classify`, `page_layout`, or `page_images` call.
 ///
-/// Takes an O(1) fast path without touching content streams when a page
-/// declares no Form XObjects in its resolved (including inherited) `/Resources`
-/// `/XObject` dictionary. Otherwise, on unencrypted PDFs it caches compact
-/// parsed [`FormSummary`] metadata (dropping raw decoded bytes immediately) and
-/// memoizes `(form_ref, effective_res_owner)` expansion counts across pages so
-/// shared Forms are decoded at most once per call. Because a Form without its
-/// own `/Resources` inherits its caller's resource dictionary, the same Form
+/// Skips content-stream parsing and Form recursion (scanning declared XObject
+/// subtypes linearly) when a page declares no Form XObjects in its resolved
+/// (including inherited) `/Resources` `/XObject` dictionary. Otherwise, on
+/// unencrypted PDFs it caches compact parsed [`FormSummary`] metadata
+/// (dropping raw decoded bytes immediately) and memoizes
+/// `(form_ref, effective_res_owner)` expansion counts across pages so shared
+/// Forms are decoded at most once per call. Because a Form without its own
+/// `/Resources` inherits its caller's resource dictionary, the same Form
 /// object can expand differently under different effective resource owners:
 /// Form-owned scopes (`Some(owner_ref)`) persist across pages in `memo`, while
 /// page-inherited scopes (`None`) stay scoped to the current page so one page's
@@ -1643,10 +1644,13 @@ struct FormEvalOutcome {
 /// Across a document call, work is bounded by [`MAX_DOC_FORM_DECODE_BYTES`],
 /// [`MAX_DOC_FORM_NODE_EVALS`], and [`MAX_DOC_FORM_VISITS`], alongside the
 /// per-page [`MAX_FORM_XOBJECT_VISITS`] and [`MAX_PAGE_IMAGE_HANDLES`] limits.
-/// On encrypted PDFs, where `pdf_oxide` does not expose Form stream decryption
+/// Nested Form-to-Form expansion bounds apply to unencrypted PDFs; on
+/// encrypted PDFs, where `pdf_oxide` does not expose Form stream decryption
 /// publicly, the guard never calls `Object::decode_stream_data()` on Form
-/// streams and instead bounds page-level Form `Do` calls and direct image
-/// handles from the decrypted page content stream.
+/// streams and instead bounds only page-level Form `Do` calls and direct
+/// inline or XObject image handles from the decrypted page content stream
+/// (nested encrypted Form-to-Form fan-out remains an upstream `pdf_oxide`
+/// residual).
 struct DocumentFormGuard {
     xobject_cache: HashMap<ObjectRef, CachedXObject>,
     memo: HashMap<(ObjectRef, Option<ObjectRef>), FormSummaryOutcome>,
@@ -2007,7 +2011,7 @@ impl DocumentFormGuard {
                         Some(CachedXObject::Image) => {
                             page_handles = page_handles.saturating_add(1);
                         }
-                        Some(CachedXObject::EncryptedForm | CachedXObject::Form(_)) => {
+                        Some(CachedXObject::EncryptedForm) => {
                             page_form_dos = page_form_dos.saturating_add(1);
                             self.doc_visits = self.doc_visits.saturating_add(1);
                             if page_form_dos > MAX_FORM_XOBJECT_VISITS {
@@ -2017,7 +2021,7 @@ impl DocumentFormGuard {
                                 return Err(doc_form_visits_refusal(page));
                             }
                         }
-                        Some(CachedXObject::Other) | None => {}
+                        Some(CachedXObject::Form(_) | CachedXObject::Other) | None => {}
                     }
                 }
                 _ => {}
@@ -2885,30 +2889,37 @@ fn contextualize_classify_page_error(page: usize, err: PdfError) -> PdfError {
 /// `run_together_ratio`), and best-effort `RenderFrame::read` +
 /// `extract_spans(page)` for structural column layout (`columns`).
 ///
-/// Fails closed on encrypted documents (`PdfError::EncryptedPdf`), on pages or
-/// multi-page calls that exceed the Form XObject expansion ceilings
-/// (`PdfError::InvalidPdf` naming the 0-based page index, enforced before
-/// `classify_page` extracts images), and on every error returned by
-/// `classify_page` (with 0-based page index context) instead of
-/// `pdf_oxide::PdfDocument::classify_document`'s blanket downgrade to
-/// `Empty`. `pdf_oxide 0.3.78`'s best-effort `gather_page_signals`
-/// (`extract_images(page).unwrap_or_default()` / `extract_images_filtered`)
-/// swallows image decode failures rather than returning an error, so an
-/// undecodable image contributes no measured area and a damaged scan with no
-/// decodable raster reaches the per-page verdict with `image_area_ratio == 0.0`.
-/// Such a page is recovered as `Scanned`/`NoTextLayerPresent` when it has no
-/// glyphs and its MediaBox-clipped drawn image box areas, summed over paints
-/// (including overlaps) and counting only images at least two pixels wide and
-/// tall, cover at least a hundredth of the MediaBox. Errors returned by the
-/// handle or MediaBox reads also fail closed with the page index; the handle
-/// API's existing best-effort degradation for skipped `/Contents` array
-/// members, content-operator syntax damage, and non-budget skipped Form
-/// XObjects still yields no boxes. The measured signals keep reporting the
-/// engine's own numbers. Unselected pages outside `pages=` are never
-/// inspected: retrying healthy pages with `pages=[i]` isolates them, whereas
-/// retrying an over-budget page alone refuses identically (skipping or dropping
-/// that page avoids its refusal). Runs under [`with_depth_headroom`], like
-/// every entry point.
+/// Fails closed on encrypted documents (`PdfError::EncryptedPdf`), on
+/// unencrypted pages or multi-page calls that exceed the nested Form XObject
+/// expansion or image-handle ceilings (and on unlocked encrypted PDFs when
+/// page-level Form `Do` or direct image counts exceed those ceilings; nested
+/// encrypted Form-to-Form fan-out is not decrypted by the guard and remains an
+/// upstream `pdf_oxide` residual) with `PdfError::InvalidPdf` naming the
+/// 0-based page index (enforced before `classify_page` extracts images), and
+/// on every error returned by `classify_page` (with 0-based page index
+/// context) instead of `pdf_oxide::PdfDocument::classify_document`'s blanket
+/// downgrade to `Empty`. `pdf_oxide 0.3.78`'s best-effort
+/// `gather_page_signals` (`extract_images(page).unwrap_or_default()` /
+/// `extract_images_filtered`) swallows image decode failures rather than
+/// returning an error, so an undecodable image contributes no measured area
+/// and a damaged scan with no decodable raster reaches the per-page verdict
+/// with `image_area_ratio == 0.0`. Such a page is recovered as
+/// `Scanned`/`NoTextLayerPresent` when it has no glyphs and its
+/// MediaBox-clipped drawn image box areas, summed over paints (including
+/// overlaps) and counting only images at least two pixels wide and tall, cover
+/// at least a hundredth of the MediaBox. Drawn-raster recovery applies only to
+/// textless `Empty` pages, so an undecodable JBIG2 or JPX scan stamped with
+/// clean native text (such as a page number or header) still classifies as
+/// `TextLayer` under the engine's decode-blind short-text heuristic. Errors
+/// returned by the handle or MediaBox reads also fail closed with the page
+/// index; the handle API's existing best-effort degradation for skipped
+/// `/Contents` array members, content-operator syntax damage, and non-budget
+/// skipped Form XObjects still yields no boxes. The measured signals keep
+/// reporting the engine's own numbers. Unselected pages outside `pages=` are
+/// never inspected: retrying healthy pages with `pages=[i]` isolates them,
+/// whereas retrying an over-budget page alone refuses identically (skipping or
+/// dropping that page avoids its refusal). Runs under [`with_depth_headroom`],
+/// like every entry point.
 ///
 /// A page the engine reads as `Scanned`/`GlyphMappingMissing` whose only
 /// defect is the engine's unfenced fragmented-word ratio (a short, clean,
@@ -3969,13 +3980,16 @@ fn analyze_spans(
 /// surfaces across its selected-page frame (`get_page_media_box`,
 /// `get_page_visible_box`, `get_page_rotation`), text (`extract_spans`,
 /// `extract_text_lines`), and image-handle (`page_image_handles`) reads, and
-/// also fails closed when a selected page or document call exceeds the Form
-/// XObject expansion or image-handle ceilings, returning
-/// `Err(PagesError::Pdf(_))` with 0-based page-index and read-stage context
-/// instead of discarding errors into blank entries (for example, truncated or
-/// `null` page objects, `/Count > /Kids`, missing or dangling `/MediaBox`
-/// targets, unreadable indirect `/XObject` dictionary targets, surfaced
-/// single-stream `/Contents` errors such as broken `/FlateDecode` or
+/// also fails closed when an unencrypted selected page or document call
+/// exceeds the nested Form XObject expansion or image-handle ceilings (on
+/// encrypted PDFs, the guard bounds only page-level Form `Do` and direct
+/// inline or XObject image counts without decrypting Form streams; nested
+/// encrypted Form-to-Form fan-out remains an upstream `pdf_oxide` residual),
+/// returning `Err(PagesError::Pdf(_))` with 0-based page-index and read-stage
+/// context instead of discarding errors into blank entries (for example,
+/// truncated or `null` page objects, `/Count > /Kids`, missing or dangling
+/// `/MediaBox` targets, unreadable indirect `/XObject` dictionary targets,
+/// surfaced single-stream `/Contents` errors such as broken `/FlateDecode` or
 /// non-stream targets, or over-budget Form XObject expansion). Stage labels
 /// (e.g. `(media box)`, `(images)`) identify the failing read call rather than
 /// pinpointing the damaged object (a broken `/Contents` stream or over-budget
@@ -5453,9 +5467,13 @@ fn image_bytes_for(
 /// (bytes must not drop for a frame reason), its entries' `bbox` `None`;
 /// a page whose content stream fails to parse or returns an ordinary
 /// engine error degrades to `images: []`, geometry intact (the engine's
-/// empty-on-error law, document.rs:23771); a page or multi-page call that
-/// exceeds the call-scoped Form XObject expansion or image-handle ceilings
-/// fails closed with `Err(PagesError::Pdf(PdfError::InvalidPdf(_)))` naming
+/// empty-on-error law, document.rs:23771); an unencrypted page or multi-page
+/// call that exceeds the call-scoped nested Form XObject expansion or
+/// image-handle ceilings (or an encrypted PDF whose page-level Form `Do` or
+/// direct inline or XObject image counts exceed those ceilings; nested
+/// encrypted Form-to-Form fan-out is not decrypted by the guard and remains an
+/// upstream `pdf_oxide` residual) fails closed with
+/// `Err(PagesError::Pdf(PdfError::InvalidPdf(_)))` naming
 /// the 0-based page index, aborting the whole call (unselected pages outside
 /// `pages=` are never inspected: retrying healthy pages with `pages=[i]`
 /// isolates them, whereas retrying an over-budget page alone refuses
@@ -15944,9 +15962,9 @@ mod tests {
     }
 
     #[test]
-    fn benign_repeated_form_paints_above_legacy_limit_succeed() {
-        // 5,000 repeated paints of a non-image Form XObject (above the old
-        // 4,096 visit limit) succeed cleanly across all guarded surfaces.
+    fn benign_repeated_form_paints_within_ceiling_succeed() {
+        // 5,000 repeated paints of a non-image Form XObject stay well within
+        // the per-page visit ceiling across all guarded surfaces.
         let five_k_dos = ["/F0 Do"; 5_000].join("\n");
         let non_image_form = form_xobject(None, b"");
         let non_image_pdf =
@@ -16100,11 +16118,12 @@ mod tests {
 
     #[test]
     fn document_form_guard_caches_shared_form_and_bounds_multi_page_visits() {
-        // 20 pages sharing a 16 KiB Form XObject decode that Form once across
-        // the document call rather than once per page.
+        // 20 pages sharing a 16 KiB Form XObject with its own `/Resources`
+        // decode and evaluate that Form once across the document call, hitting
+        // the cross-page memo on pages 1..20.
         let padding = " ".repeat(16 * 1024);
         let form_body = format!("{padding}\n");
-        let shared_form = form_xobject(None, form_body.as_bytes());
+        let shared_form = form_xobject(Some(""), form_body.as_bytes());
         let page_count = 20usize;
         let first_page_id = 3usize;
         let form_id = first_page_id + page_count;
@@ -16141,8 +16160,9 @@ mod tests {
         }
         assert_eq!(guard.decoded_bytes, form_body.len());
         assert_eq!(guard.doc_visits, page_count);
+        assert_eq!(guard.node_evals, 1);
         assert_eq!(
-            classify(shared_pdf.clone(), None)
+            classify(shared_pdf, None)
                 .expect("20-page shared Form classifies")
                 .pages
                 .len(),
@@ -16194,55 +16214,157 @@ mod tests {
             "visit ceiling",
         );
 
-        // Cumulative document-call visit ceiling: 9 pages each invoking a
-        // depth-14 DAG (32,767 visits per page <= MAX_FORM_XOBJECT_VISITS).
-        // 8 pages sum to 262,136 <= MAX_DOC_FORM_VISITS (262,144) and succeed;
-        // 9 pages sum to 294,903 > MAX_DOC_FORM_VISITS and refuse on page 8.
-        let nine_page_dag = shared_form_dag_pdf_pages(9, 14, b"", None, false, b"/F0 Do");
-        let first_eight = [0, 1, 2, 3, 4, 5, 6, 7];
-        assert_eq!(
-            classify_pages(
-                nine_page_dag.clone(),
-                Some(&first_eight),
-                None,
-                ClassifyOptions::new(InvisibleTextPolicy::UseExisting),
+        // Exact cumulative document-call visit ceiling:
+        // Depth-14 DAG `/F0` = 2^15 - 1 = 32,767 visits, plus `/Leaf` = 1 visit
+        // -> 32,768 visits per page. Eight pages hit `MAX_DOC_FORM_VISITS`
+        // (262,144) exactly and succeed; a ninth page adding one `/Leaf Do`
+        // hits 262,145 and refuses naming page 8.
+        assert_eq!(8 * MAX_FORM_XOBJECT_VISITS, MAX_DOC_FORM_VISITS);
+        let depth = 14usize;
+        let total_pages = 9usize;
+        let first_p_id = 3usize;
+        let first_f_id = first_p_id + total_pages;
+        let leaf_f_id = first_f_id + depth;
+        let full_page_content_id = leaf_f_id + 1;
+        let one_visit_content_id = leaf_f_id + 2;
+        let xobj_entries = format!("/F0 {first_f_id} 0 R /Leaf {leaf_f_id} 0 R");
+        let page_kids: String = (0..total_pages)
+            .map(|i| format!("{} 0 R", first_p_id + i))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut cap_objs: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            format!(
+                "<< /Type /Pages /Kids [{page_kids}] /Count {total_pages} \
+                 /Resources << /XObject << {xobj_entries} >> >> >>"
             )
-            .expect("8 pages stay within document visit ceiling")
-            .pages
-            .len(),
-            8
-        );
-        assert_eq!(
-            page_layout(nine_page_dag.clone(), Some(&first_eight), None, "pdf")
-                .expect("8 pages stay within document visit ceiling in page_layout")
-                .len(),
-            8
-        );
-        assert_eq!(
-            page_images(
-                nine_page_dag.clone(),
-                Some(&first_eight),
-                None,
-                "pdf",
-                ImageDecode::None,
-                None,
-            )
-            .expect("8 pages stay within document visit ceiling in page_images")
-            .len(),
-            8
-        );
+            .into_bytes(),
+        ];
+        for page_idx in 0..total_pages {
+            let cid = if page_idx < 8 {
+                full_page_content_id
+            } else {
+                one_visit_content_id
+            };
+            cap_objs.push(
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {cid} 0 R >>"
+                )
+                .into_bytes(),
+            );
+        }
+        for level in 0..depth {
+            let next_id = first_f_id + level + 1;
+            cap_objs.push(form_xobject(
+                Some(&format!("/Next {next_id} 0 R")),
+                b"/Next Do\n/Next Do",
+            ));
+        }
+        cap_objs.push(form_xobject(Some(""), b""));
+        cap_objs.push(stream_object(b"", b"/F0 Do\n/Leaf Do"));
+        cap_objs.push(stream_object(b"", b"/Leaf Do"));
+        let cap_refs: Vec<&[u8]> = cap_objs.iter().map(Vec::as_slice).collect();
+        let cap_pdf = objects_pdf(&cap_refs);
 
-        assert_form_guard_refusal_across_surfaces(
-            "9-page cumulative document visit ceiling",
-            nine_page_dag,
-            None,
-            8,
-            "document Form XObject expansion visit ceiling",
+        let cap_doc = PdfDocument::from_bytes(cap_pdf).expect("cumulative visit PDF opens");
+        let mut cap_guard = DocumentFormGuard::new();
+        for page in 0..8 {
+            cap_guard
+                .guard_page(&cap_doc, page)
+                .expect("8 pages hit exact MAX_DOC_FORM_VISITS and succeed");
+        }
+        assert_eq!(cap_guard.doc_visits, MAX_DOC_FORM_VISITS);
+
+        let err = cap_guard
+            .guard_page(&cap_doc, 8)
+            .expect_err("262,145th cumulative visit refuses on page 8");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("page 8") && msg.contains("document Form XObject expansion visit ceiling"),
+            "unexpected cumulative visit refusal: {msg}"
         );
     }
 
     #[test]
-    fn document_form_decode_budget_fails_closed() {
+    fn document_form_node_eval_ceiling_accepts_at_limit_and_refuses_one_past() {
+        // 256 resource-less Forms invoked across 256 pages perform 256 * 256 =
+        // 65,536 distinct evaluations (`MAX_DOC_FORM_NODE_EVALS`) while staying
+        // well below `MAX_DOC_FORM_VISITS` (262,144) and `MAX_DOC_FORM_DECODE_BYTES`.
+        // Page 256 invoking `/F0 Do` triggers the 65,537th evaluation and refuses.
+        const FORMS_PER_PAGE: usize = 256;
+        const AT_LIMIT_PAGES: usize = 256;
+        assert_eq!(FORMS_PER_PAGE * AT_LIMIT_PAGES, MAX_DOC_FORM_NODE_EVALS);
+
+        let total_pages = AT_LIMIT_PAGES + 1;
+        let first_page_id = 3usize;
+        let first_form_id = first_page_id + total_pages;
+        let full_content_id = first_form_id + FORMS_PER_PAGE;
+        let single_content_id = full_content_id + 1;
+
+        let kids: String = (0..total_pages)
+            .map(|i| format!("{} 0 R", first_page_id + i))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let xobj_entries: String = (0..FORMS_PER_PAGE)
+            .map(|i| format!("/F{i} {} 0 R", first_form_id + i))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let full_page_content: String = (0..FORMS_PER_PAGE)
+            .map(|i| format!("/F{i} Do"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let mut objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            format!(
+                "<< /Type /Pages /Kids [{kids}] /Count {total_pages} \
+                 /Resources << /XObject << {xobj_entries} >> >> >>"
+            )
+            .into_bytes(),
+        ];
+        for page_idx in 0..total_pages {
+            let cid = if page_idx < AT_LIMIT_PAGES {
+                full_content_id
+            } else {
+                single_content_id
+            };
+            objects.push(
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {cid} 0 R >>"
+                )
+                .into_bytes(),
+            );
+        }
+        for _ in 0..FORMS_PER_PAGE {
+            objects.push(form_xobject(None, b""));
+        }
+        objects.push(stream_object(b"", full_page_content.as_bytes()));
+        objects.push(stream_object(b"", b"/F0 Do"));
+
+        let refs: Vec<&[u8]> = objects.iter().map(Vec::as_slice).collect();
+        let pdf = objects_pdf(&refs);
+        let doc = PdfDocument::from_bytes(pdf).expect("node-eval boundary PDF opens");
+        let mut guard = DocumentFormGuard::new();
+        for page in 0..AT_LIMIT_PAGES {
+            guard
+                .guard_page(&doc, page)
+                .expect("65,536 cumulative node evaluations succeed");
+        }
+        assert_eq!(guard.node_evals, MAX_DOC_FORM_NODE_EVALS);
+        assert_eq!(guard.doc_visits, MAX_DOC_FORM_NODE_EVALS);
+
+        let err = guard
+            .guard_page(&doc, AT_LIMIT_PAGES)
+            .expect_err("65,537th node evaluation refuses on page 256");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("page 256") && msg.contains("evaluation ceiling"),
+            "unexpected node-eval refusal: {msg}"
+        );
+    }
+
+    #[test]
+    fn document_form_decode_budget_accepts_at_limit_and_fails_closed_over_limit() {
         use std::io::Write as _;
 
         let mut encoder =
@@ -16256,21 +16378,41 @@ mod tests {
             &compressed,
         );
 
-        // 17 distinct Form objects each inflating to 2 MiB exceed the 32 MiB
-        // per-call decoded Form stream budget (`MAX_DOC_FORM_DECODE_BYTES`).
-        let count = 17usize;
-        let xobj_entries = (0..count)
-            .map(|i| format!("/F{i} {} 0 R", 5 + i))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let page_content = (0..count)
-            .map(|i| format!("/F{i} Do"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let forms: Vec<Vec<u8>> = (0..count).map(|_| form.clone()).collect();
-        let form_refs: Vec<&[u8]> = forms.iter().map(Vec::as_slice).collect();
-        let over_decode =
-            single_page_xobject_pdf(Some(&xobj_entries), page_content.as_bytes(), &form_refs);
+        let build_pdf = |count: usize| -> Vec<u8> {
+            let xobj_entries = (0..count)
+                .map(|i| format!("/F{i} {} 0 R", 5 + i))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let page_content = (0..count)
+                .map(|i| format!("/F{i} Do"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let forms: Vec<Vec<u8>> = (0..count).map(|_| form.clone()).collect();
+            let form_refs: Vec<&[u8]> = forms.iter().map(Vec::as_slice).collect();
+            single_page_xobject_pdf(Some(&xobj_entries), page_content.as_bytes(), &form_refs)
+        };
+
+        // 16 distinct Form objects inflating to 2 MiB each land exactly on the
+        // 32 MiB per-call decoded Form stream budget (`MAX_DOC_FORM_DECODE_BYTES`).
+        assert_eq!(16 * 2 * 1024 * 1024, MAX_DOC_FORM_DECODE_BYTES);
+        let at_limit = build_pdf(16);
+        let at_limit_doc = PdfDocument::from_bytes(at_limit).expect("exact decode-cap PDF opens");
+        let mut guard = DocumentFormGuard::new();
+        guard
+            .guard_page(&at_limit_doc, 0)
+            .expect("exact 32 MiB decoded Form stream budget succeeds");
+        assert_eq!(guard.decoded_bytes, MAX_DOC_FORM_DECODE_BYTES);
+
+        // 17 distinct Form objects (34 MiB) exceed the 32 MiB ceiling and fail
+        // closed across all three guarded surfaces before upstream expands them.
+        let over_decode = build_pdf(17);
+        let over_doc =
+            PdfDocument::from_bytes(over_decode.clone()).expect("over decode-cap PDF opens");
+        let mut over_guard = DocumentFormGuard::new();
+        let err = over_guard
+            .guard_page(&over_doc, 0)
+            .expect_err("34 MiB decoded Form stream budget refuses");
+        assert!(err.to_string().contains("decoded stream budget"), "{err}");
 
         assert_form_guard_refusal_across_surfaces(
             "cumulative Form decoded stream budget",
@@ -16303,11 +16445,43 @@ mod tests {
         .expect("depth-10 encrypted Form chain succeeds in page_images");
         assert!(images[0].images.is_empty());
 
-        // An encrypted page exceeding the page-level Form `Do` visit ceiling
-        // fails closed naming page 0 across classify, page_layout, and
+        // Exact encrypted page-level Form `Do` ceiling (32,768) is accepted.
+        let at_limit_dos = vec!["/F0 Do"; MAX_FORM_XOBJECT_VISITS].join("\n");
+        let at_limit = encrypted_form_chain_pdf(1, at_limit_dos.as_bytes());
+        let at_limit_doc =
+            PdfDocument::from_bytes(at_limit).expect("encrypted exact-limit PDF opens");
+        assert!(
+            at_limit_doc
+                .authenticate(b"user")
+                .expect("encrypted exact-limit authenticate")
+        );
+        let mut guard = DocumentFormGuard::new();
+        let summary = guard
+            .guard_page_counts(&at_limit_doc, 0)
+            .expect("exact encrypted page-level Do ceiling succeeds");
+        assert_eq!(summary.visits, MAX_FORM_XOBJECT_VISITS);
+        assert_eq!(guard.doc_visits, MAX_FORM_XOBJECT_VISITS);
+
+        // One past the page-level Form `Do` ceiling (32,769) fails closed
+        // naming page 0 in the guard and across classify, page_layout, and
         // page_images.
         let over_dos = vec!["/F0 Do"; MAX_FORM_XOBJECT_VISITS + 1].join("\n");
         let over_budget = encrypted_form_chain_pdf(1, over_dos.as_bytes());
+        let over_doc =
+            PdfDocument::from_bytes(over_budget.clone()).expect("encrypted over-limit PDF opens");
+        assert!(
+            over_doc
+                .authenticate(b"user")
+                .expect("encrypted over-limit authenticate")
+        );
+        let mut over_guard = DocumentFormGuard::new();
+        let err = over_guard
+            .guard_page(&over_doc, 0)
+            .expect_err("encrypted page-level Do ceiling + 1 refuses");
+        assert!(
+            err.to_string().contains("page 0") && err.to_string().contains("visit ceiling"),
+            "unexpected encrypted visit refusal: {err}"
+        );
         assert_form_guard_refusal_across_surfaces(
             "encrypted over-budget Form Do calls",
             over_budget,

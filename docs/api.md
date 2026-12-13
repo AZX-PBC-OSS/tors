@@ -11842,13 +11842,20 @@ pixels wide and tall, cover at least a hundredth of the page is reported as the
 scan it is (`"scanned"` with reason `"no_text_layer_present"`) and enters
 `pages_needing_ocr`, its measured signals unchanged. Genuine blank pages, unused
 image resources, sub-threshold or off-page boxes, zero-area matrices, and images
-with a pixel dimension below two stay `"empty"`. Each selected page is checked
-against the call-scoped Form XObject expansion guard before `classify_page`
-runs, so pages or multi-page calls exceeding the per-page or per-call Form
-XObject expansion or image-handle ceilings fail closed with `ValueError` naming
-the 0-based page index before image extraction runs. Errors returned by the
-handle or MediaBox reads also fail closed with page context; the handle API's
-existing best-effort degradation for skipped `/Contents` array members,
+with a pixel dimension below two stay `"empty"`. Drawn-raster recovery applies
+only to textless `"empty"` pages, so an undecodable JBIG2 or JPX scan stamped
+with clean native text (such as a page number or header) still classifies as
+`"text"` under the engine's decode-blind short-text heuristic. Each selected
+page is checked against the call-scoped Form XObject expansion guard before
+`classify_page` runs: on unencrypted PDFs, pages or multi-page calls exceeding
+the per-page or per-call nested Form XObject expansion or image-handle ceilings
+fail closed with `ValueError` naming the 0-based page index before image
+extraction runs (on encrypted PDFs, the guard bounds only page-level Form `Do`
+and direct inline or XObject image counts without decrypting Form streams;
+nested encrypted Form-to-Form fan-out remains an upstream `pdf_oxide` residual).
+Errors returned by the handle or MediaBox reads also fail closed with page
+context; the handle API's existing best-effort degradation for skipped
+`/Contents` array members,
 content-operator syntax damage, and non-budget skipped Form XObjects still
 yields no boxes. Unselected pages outside `pages=` are never inspected:
 retrying healthy pages with `pages=[i]` isolates them, whereas retrying an
@@ -12074,8 +12081,11 @@ as for tors's call-scoped Form XObject expansion guard: errors returned by
 `pdf_oxide` (for example, truncated or `null` page objects, `/Count > /Kids`,
 missing or dangling `/MediaBox` targets, unreadable indirect `/XObject`
 dictionary targets, or surfaced single-stream `/Contents` errors such as broken
-`/FlateDecode` or non-stream targets) and pages or multi-page calls exceeding the
-Form XObject expansion or image-handle ceilings raise `ValueError` (or `OSError`
+`/FlateDecode` or non-stream targets) and unencrypted pages or multi-page calls
+exceeding the nested Form XObject expansion or image-handle ceilings (or
+encrypted PDFs exceeding page-level Form `Do` or direct inline or XObject image
+counts without decrypting Form streams; nested encrypted Form-to-Form fan-out
+remains an upstream `pdf_oxide` residual) raise `ValueError` (or `OSError`
 on I/O errors) carrying 0-based page-index and read-stage context instead of
 discarding them into blank entries. Stage labels (e.g. `(media box)`,
 `(images)`) identify the failing read call rather than the damaged object, so a
@@ -12267,9 +12277,12 @@ missing or non-positive `/Width`·`/Height` yields NO handle at all (this surfac
 cannot see it); a missing/unparseable `/ColorSpace` reports `DeviceRGB` with
 `color_space_declared == False`; a non-budget Form-subtree error is dropped by
 the engine itself. Ordinary content-stream parse or read errors still degrade
-to `images: []` with geometry intact, whereas a page or multi-page call that
-exceeds the call-scoped Form XObject expansion or image-handle ceilings fails
-closed with `ValueError` naming the 0-based page index and aborts the call
+to `images: []` with geometry intact, whereas an unencrypted page or multi-page
+call that exceeds the call-scoped nested Form XObject expansion or image-handle
+ceilings (or an encrypted PDF whose page-level Form `Do` or direct inline or
+XObject image counts exceed those ceilings without decrypting Form streams;
+nested encrypted Form-to-Form fan-out remains an upstream `pdf_oxide` residual)
+fails closed with `ValueError` naming the 0-based page index and aborts the call
 (unselected pages outside `pages=` are never inspected: retrying healthy pages
 with `pages=[i]` isolates them, whereas retrying an over-budget page alone
 refuses identically and skipping that page avoids its refusal). A caller who
