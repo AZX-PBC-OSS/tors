@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.25.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.24.0...v0.25.0) (2026-12-13)
+
+
+### ⚠ BREAKING CHANGES
+
+* **scrub:** URI userinfo scanners now stop at RFC-illegal framing characters (" < > { } [ ]) unconditionally and treat unencoded log sub-delimiters (& ; , ' ( )) before the first colon as authority boundaries. Bare URLs followed by query, semicolon, JSON, or repr fields (including timestamped logs) are no longer swallowed into a later email's @, leaving downstream contact-email redaction intact. Passwords after : continue to mask all RFC sub-delims and unencoded @ whole; pre-colon delimiters in usernames must be percent-encoded, and unquoted colon-bearing log tails retain existing fail-closed behavior.
+* **documents:** tors.documents path-taking functions now reject bare bytes, bytearray, and memoryview values in the path= parameter with TypeError (directing callers to pass data=... for raw bytes), matching sniff(path=...) and has_macros(path=...) uniformly. os.PathLike objects returning bytes continue to be accepted.
+* **documents:** page_images, page_layout, and pdf_classify now fail closed with ValueError (PdfError::InvalidPdf) when an unencrypted PDF page or multi-page call exceeds Form XObject expansion or image-handle ceilings (or when an encrypted page exceeds the page-level Form Do or direct image-handle ceiling), rather than silently returning images: [] on page_images or expanding unbounded Form XObject DAGs. Callers processing multi-page PDFs can isolate healthy pages using pages=[i] and skip over-budget pages.
+* **scrub:** LogRule adds UriQueryCredsBare, AuthHeadersExtended, and UriUserinfoPasswordless; RuleSet widens to u32; LOG_RULES_ALL expands from 14 to 17 rules across Python, Rust, and TypeScript (@azx-pbc/tors). Callers passing rules="all" or LOG_RULES_ALL activate the three new rules, and Rust callers exhaustively matching LogRule must handle the new variants. LOG_RULES_DEFAULT and rules="default" are unchanged.
+* **documents:** Corrupt or missing streams on selected string-typed PR_HTML (0x1013001F or 0x1013001E) now fail document conversion with ValueError instead of silently falling back to RTF or plain text. Callers needing partial degradation can inspect MsgStructure.
+* **redactor:** Pre-1.0 Rust struct and enum additions: RuleSpec adds `pub allow_case_insensitive: bool`, and `RuleSpecKind::Kv` adds `split_camel_case: bool`, `separator_equivalence: bool`, and `case_fold: KeyCaseFold`. Rust callers constructing or exhaustively matching these types must include the new fields. Existing Python, JSON, and JS callers using defaults have no behavioral change.
+
+### Features
+
+* **documents:** add layout=paragraphs paragraph restoration to pdf text extraction ([#427](https://github.com/AZX-PBC-OSS/tors/issues/427)) ([448416d](https://github.com/AZX-PBC-OSS/tors/commit/448416d4eb99fcd884716790f203f62bda780dc9)), closes [#368](https://github.com/AZX-PBC-OSS/tors/issues/368)
+* **documents:** add max_pages ceiling to pdf extractors and pages= selection to pdf_classify ([#421](https://github.com/AZX-PBC-OSS/tors/issues/421)) ([43772c5](https://github.com/AZX-PBC-OSS/tors/commit/43772c5a59d551c1fe1417cd37734f7f00597c13)), closes [#388](https://github.com/AZX-PBC-OSS/tors/issues/388) [#391](https://github.com/AZX-PBC-OSS/tors/issues/391)
+* **documents:** add pdf column layout analysis and ocr quality signals ([#405](https://github.com/AZX-PBC-OSS/tors/issues/405)) ([2ee268d](https://github.com/AZX-PBC-OSS/tors/commit/2ee268db3731f14cfbde23cfaa97641f69c091c4))
+* **documents:** add seekable sniff(path=...) and fail-closed has_macros ([#378](https://github.com/AZX-PBC-OSS/tors/issues/378)) ([#441](https://github.com/AZX-PBC-OSS/tors/issues/441)) ([778ff2e](https://github.com/AZX-PBC-OSS/tors/commit/778ff2e631b8157d434442b7c80562f27975a921))
+* **html:** add strip_html_tags to base tors and tors.aio ([#418](https://github.com/AZX-PBC-OSS/tors/issues/418)) ([84efbc0](https://github.com/AZX-PBC-OSS/tors/commit/84efbc0a40177ed3084fd2bc3a608add2fc41319)), closes [#392](https://github.com/AZX-PBC-OSS/tors/issues/392)
+* **redactor:** add rule allowlists, kv key-matching parity, Literal aliases, and key matcher len/repr ([#426](https://github.com/AZX-PBC-OSS/tors/issues/426)) ([57b988c](https://github.com/AZX-PBC-OSS/tors/commit/57b988c3643f90ca54922223020db2d160d1b9fd)), closes [#381](https://github.com/AZX-PBC-OSS/tors/issues/381) [#382](https://github.com/AZX-PBC-OSS/tors/issues/382) [#400](https://github.com/AZX-PBC-OSS/tors/issues/400) [#401](https://github.com/AZX-PBC-OSS/tors/issues/401)
+* **scrub:** add max_input_chars limits to the standalone scrubbers ([#422](https://github.com/AZX-PBC-OSS/tors/issues/422)) ([08b9446](https://github.com/AZX-PBC-OSS/tors/commit/08b944626f442c7a2b28a31f1e842ffa73d5dc77)), closes [#385](https://github.com/AZX-PBC-OSS/tors/issues/385)
+* **scrub:** add uri_query_creds_bare, auth_headers_extended, and uri_userinfo_passwordless ([#384](https://github.com/AZX-PBC-OSS/tors/issues/384), [#386](https://github.com/AZX-PBC-OSS/tors/issues/386), [#395](https://github.com/AZX-PBC-OSS/tors/issues/395)) ([#439](https://github.com/AZX-PBC-OSS/tors/issues/439)) ([351f125](https://github.com/AZX-PBC-OSS/tors/commit/351f125369b3010bb21eb6d2a0cff3a75f016928))
+* **search:** add CompiledPatterns case-folding, word boundaries, contains, and find_overlapping ([#403](https://github.com/AZX-PBC-OSS/tors/issues/403)) ([f90299f](https://github.com/AZX-PBC-OSS/tors/commit/f90299f6b2298b44522417bd7fba5771da5094ce))
+* **truncate:** add truncate_to_bytes for byte-budget truncation ([#424](https://github.com/AZX-PBC-OSS/tors/issues/424)) ([c8b8254](https://github.com/AZX-PBC-OSS/tors/commit/c8b8254269bb9c7f510961eded1586ee8b21d0af)), closes [#339](https://github.com/AZX-PBC-OSS/tors/issues/339)
+
+
+### Bug Fixes
+
+* **documents:** normalize implicit xlsx cell rows to 0-based coordinates ([#419](https://github.com/AZX-PBC-OSS/tors/issues/419)) ([abcb5ed](https://github.com/AZX-PBC-OSS/tors/commit/abcb5edb494047c124dfffde389b8cff619675cd)), closes [#407](https://github.com/AZX-PBC-OSS/tors/issues/407)
+* **documents:** read spec-ordered property tags in Outlook .msg reader ([#442](https://github.com/AZX-PBC-OSS/tors/issues/442)) ([96bb516](https://github.com/AZX-PBC-OSS/tors/commit/96bb516902d9795476ee2f552c6ebae83c7063f4))
+* **documents:** read string-typed PidTagBodyHtml in Outlook .msg reader ([#434](https://github.com/AZX-PBC-OSS/tors/issues/434)) ([#438](https://github.com/AZX-PBC-OSS/tors/issues/438)) ([4df7351](https://github.com/AZX-PBC-OSS/tors/commit/4df73516e7ad2be9370e78095422ffdee2c2368c))
+* **documents:** recover textless empty pages via drawn raster boxes and guard Form XObject expansion ([#428](https://github.com/AZX-PBC-OSS/tors/issues/428), [#436](https://github.com/AZX-PBC-OSS/tors/issues/436)) ([#440](https://github.com/AZX-PBC-OSS/tors/issues/440)) ([1c5ee5a](https://github.com/AZX-PBC-OSS/tors/commit/1c5ee5a0a84734a8c5eb60e3ac259810dbce764f))
+* **pdf:** promote short clean text pages misclassified as scans ([#412](https://github.com/AZX-PBC-OSS/tors/issues/412)) ([e101f60](https://github.com/AZX-PBC-OSS/tors/commit/e101f602a34ee0b884aedc06bc5e968357009b00)), closes [#396](https://github.com/AZX-PBC-OSS/tors/issues/396)
+* **pii:** require domestic contact_phone separator strictly between digits ([#406](https://github.com/AZX-PBC-OSS/tors/issues/406)) ([d7e84a5](https://github.com/AZX-PBC-OSS/tors/commit/d7e84a505b2f394c23ea32b460c2437e9703dbc1))
+* **redaction:** validate folded-lane candidates on their folded capture ([#420](https://github.com/AZX-PBC-OSS/tors/issues/420)) ([9744712](https://github.com/AZX-PBC-OSS/tors/commit/9744712057291822e9f46332427dfc941e1b4408)), closes [#411](https://github.com/AZX-PBC-OSS/tors/issues/411)
+* **redactor:** make kv suffix matching linear and address pre-release audit findings ([#445](https://github.com/AZX-PBC-OSS/tors/issues/445)) ([fb2b6f9](https://github.com/AZX-PBC-OSS/tors/commit/fb2b6f93758a1f0b699bb65403eec5686831550b))
+* **scrub:** preserve assignment anchors in bare_bearer and add scrub_log_text string presets ([#408](https://github.com/AZX-PBC-OSS/tors/issues/408)) ([7a40297](https://github.com/AZX-PBC-OSS/tors/commit/7a4029751094ed71dce0f6946a7d7c0552af784d))
+* **scrub:** prevent uri userinfo scanners from swallowing log delimiters into email domains ([#429](https://github.com/AZX-PBC-OSS/tors/issues/429)) ([#443](https://github.com/AZX-PBC-OSS/tors/issues/443)) ([2583cf9](https://github.com/AZX-PBC-OSS/tors/commit/2583cf9716988a01ed5bbc2e56722a3e25f3979d))
+
 ## [0.24.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.23.4...v0.24.0) (2026-12-11)
 
 
