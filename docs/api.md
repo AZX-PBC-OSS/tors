@@ -10656,7 +10656,7 @@ gates).
 | exception | raised when |
 |---|---|
 | `OSError` | the file is missing or unreadable (IO): a missing path is `FileNotFoundError`, a directory `IsADirectoryError` on Linux (the matched subclass, errno text in the message) |
-| `TypeError` | neither `path` nor `data=` was passed; a non-str `path=` (`to_markdown(123)` names `path`, never os.fspath's bare error); a non-bytes `data=` (the refusal names the type only, never the value's content or a heap address, the `password=` doctrine); a wrong-typed `pages=` entry (a bool, float, or str where a 0-based int belongs); a non-str `backend=` (a bool, int, float, or bytes: `b"anydoc"` is a str-shaped value of the wrong type, not a lane name); a non-int `max_bytes=` (a bool, str, or float; a bool would launder through an int extraction as 1, so the type is refused first); a non-str `password=`; argument-contract failures are raised under the GIL, with option errors on capability-probing surfaces following the bounded detached probe |
+| `TypeError` | neither `path` nor `data=` was passed; a non-str `path=` (`to_markdown(123)` names `path`, never os.fspath's bare error); a bare `bytes`/`bytearray`/`memoryview` passed in `path=` (`path must be a str or os.PathLike, not <type> (pass data=... for raw bytes)` across every path-taking function, while an `os.PathLike` whose `__fspath__` returns `bytes` keeps working); a non-bytes `data=` (the refusal names the type only, never the value's content or a heap address, the `password=` doctrine); a wrong-typed `pages=` entry (a bool, float, or str where a 0-based int belongs); a non-str `backend=` (a bool, int, float, or bytes: `b"anydoc"` is a str-shaped value of the wrong type, not a lane name); a non-int `max_bytes=` (a bool, str, or float; a bool would launder through an int extraction as 1, so the type is refused first); a non-str `password=`; argument-contract failures are raised under the GIL, with option errors on capability-probing surfaces following the bounded detached probe |
 | `ValueError` | an unknown `format=` name; content and extension both fail to name a format; a `backend=`+format pair the forced engine cannot read; on the PDF-only family, and on `page_geometry`/`page_layout`/`page_tables`/`page_images`/`page_text_chars` for pdf and the office families, `backend="anydoc"`: a capability refusal (not a format one: PDF+anydoc converts) naming the per-page surface the call needs and the `to_markdown`/`to_text` pair that is anydoc's whole PDF surface, raised ahead of option parsing and the authoritative read when the format probe resolves the row; an unresolved late ZIP defers that capability decision to the full read; on `page_layout`/`page_tables`/`page_images`/`page_text_chars`, a `pages=` selection on a non-PDF (PDF-only: a page index cannot name a section); an invalid `pages=` selection; a malformed document; an encrypted PDF without its `password=` (every entry fails closed: the door check raises at open — the one documented carve-out is `pdf_security`, which REPORTS the locked state instead of raising, per its own section below); an input over `max_bytes=` (an explicit budget binds every lane, the PDF-only family included, checked before the authoritative read or copy (after the bounded probe on capability-probing surfaces); under the default the metered anydoc, office_oxide, HTML, and msg lanes refuse during the read at the 32 MiB ceiling, and the pdf lane reads under the 512 MiB backstop); a non-regular `path=`: a FIFO, device, or socket is a typed refusal naming `path` and the kind, before open(2) can block (directories keep their `OSError` above); a NUL byte inside `path=` (CPython's own `open("a\0b")` convention, naming `path`) |
 | `NeedsOcrError` (a `ValueError` subclass) | the anydoc backend hit a PDF with scanned/image-only pages: route the document to an OCR stage |
 
@@ -11123,23 +11123,44 @@ bounded (a document-sized field is previewed, never serialized).
 ## `tors.documents.sniff`
 
 ```python
-def sniff(data: bytes) -> Format | None: ...
+def sniff(
+    data: bytes | None = None,
+    *,
+    path: str | os.PathLike[str] | None = None,
+) -> Format | None: ...
 ```
 
 The standalone content-marker format detector: what a content-sniffed
 `to_markdown`/`to_text` call (without an explicit `format=` override) would
-resolve these bytes to from content alone, with no path and no extension: the
-PDF header, the RTF open group, OLE stream names, the ZIP package mimetype,
-the HTML document marker, and the CSV delimiter-agreement heuristic (over the
-first 64 KiB UTF-8 prefix). `sniff` inspects ZIP packages via a bounded
-metadata-only preflight (reading the central directory and capped package
-metadata streams without inflating full document payloads) and walks OLE
-container directory/FAT chains behind a pre-open 50,000-entry directory guard
-before opening the container (an OLE container that fails that guard returns
-`None` from `sniff` and is refused by the same guard on `anydoc` and `msg`
-conversion). It has no async twin: it is a single short, bounded native pass
-where a thread hop would cost more than the work itself, so the sync call is
-the surface.
+resolve these bytes to from content alone, with no extension fallback and no
+name hint: the PDF header, the RTF open group, OLE stream names, the ZIP
+package metadata, the HTML document marker, and the CSV delimiter-agreement
+heuristic (over the first 64 KiB UTF-8 prefix). `sniff` inspects ZIP packages
+via a bounded metadata-only preflight (reading the central directory and
+capped package metadata streams without inflating full document payloads) and
+walks OLE container directory/FAT chains behind a pre-open 50,000-entry
+directory guard before opening the container (an OLE container that fails that
+guard returns `None` from `sniff` and is refused by the same guard on `anydoc`
+and `msg` conversion).
+
+`data` is the bytes (positional, the original spelling) or `path` names a
+regular file. The `path` lane reads metadata only: the 64 KiB prefix and, for
+a ZIP package, a bounded tail window plus, past it, the bounded
+central-directory region and the small package metadata parts. Because both
+lanes answer from content alone, a garbage file named `evil.pdf` answers
+`None` either way, and `sniff(path=...)` equals `sniff(data=...)` on the same
+bytes within the 64 KiB HTML marker window. One other boundary is deliberate:
+a package whose central directory region exceeds the path lane's 17 MiB seek
+cap (16 MiB of directory records plus the 1 MiB tail window) answers `None`
+there, where an in-memory call can still walk it. A `path` that cannot be
+opened raises the read lane's `OSError`, and a FIFO, device, or socket is
+refused with `ValueError` before `open(2)`.
+
+`sniff` has an awaitable twin in `tors.documents.aio`: on `path=` it opens a
+file and seeks through container metadata, while on `data=` it runs a bounded
+in-memory pass wrapped for surface symmetry (on small in-memory payloads the
+`asyncio.to_thread` hop can exceed the native pass, so call `sniff` directly
+in tight in-memory loops).
 
 `None` is not an error: it covers unrecognized content (prose or single-column
 text whose extension or explicit `format=` is needed, a declined shape such
@@ -11191,6 +11212,130 @@ conversion would report: an OLE workbook sniffs `Format.XLS`, a ZIP-based one
 bytes are (an explicit `format=` overrides sniffing, while malformed or
 over-cap OLE containers are refused identically by the shared pre-open OLE
 directory guard).
+
+## `tors.documents.has_macros`
+
+```python
+def has_macros(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    data: bytes | None = None,
+) -> bool: ...
+```
+
+The fail-closed macro detector for OOXML packages, ODF packages, and OLE2
+compound files, path-first like the rest of the surface with `data=` as the
+in-memory spelling. `True` means the container carries macro evidence:
+
+- **OOXML**: a `vbaProject.bin` part at any path, Word's `word/vbaData.xml`
+  ([MS-OFFMACRO2] is Word-only, so the Excel and PowerPoint spellings of that
+  path are not evidence, and neither is a standalone
+  `vbaProjectSignature.bin`), an `xl/macrosheets/*` or
+  `xl/intlmacrosheets/*` part, a macro content type in `[Content_Types].xml`,
+  or a macro relationship type in `_rels/.rels` or the three fixed main-part
+  relationship files (`word/_rels/document.xml.rels`,
+  `xl/_rels/workbook.xml.rels`, `ppt/_rels/presentation.xml.rels`).
+- **ODF**: in an archive identified as ODF (by `META-INF/manifest.xml` or an
+  `application/vnd.oasis.opendocument.*` `mimetype` entry), any central-
+  directory entry under `Basic/` or `Scripts/`, or any `<manifest:file-entry>`
+  in `META-INF/manifest.xml` with a `Basic/` or `Scripts/` `full-path` or a
+  StarBasic/script `media-type`. Non-ODF ZIP archives (such as Python wheels or
+  source archives that happen to contain a `Scripts/` folder) do not trigger
+  ODF rules.
+- **OLE2**: a root `Macros`, `_VBA_PROJECT_CUR`, or `_VBA_PROJECT` storage, a
+  corroborated `PROJECT` + `VBA/_VBA_PROJECT` + `VBA/dir` project, a Word
+  6.0/95 FIB whose macro-text count is non-zero, an Excel `ObProj` record or a
+  `BoundSheet8` naming a macro sheet or VBA module, or a PowerPoint
+  `VBAInfoAtom` that names a project and sets `fHasMacros`.
+
+`False` means non-ZIP/non-OLE input (plain text, PDF, HTML, etc.), a valid
+generic ZIP or CFB container with no macro evidence (such as a plain ZIP, JAR,
+EPUB, or non-office compound file), or an inspected office container with none
+(including a macro-enabled `*.docm`/`.xlsm`/`.pptm` or `...macroEnabled.main+xml`
+package with no macro part, and a clean ODF document). Inspection is
+non-recursive: embedded documents and attachments (for example, an OOXML
+package stored inside an `.msg` attachment stream or an embedded OLE object)
+are not opened or scanned.
+
+**It fails closed.** A corrupt, truncated, over-cap, encrypted-uninspectable,
+or otherwise unreadable ZIP or OLE2 container raises `ValueError`, never
+`False`, so a damaged or over-cap archive can never be read as clean (including
+a truncated ZIP-shaped input or a generic ZIP exceeding the 17 MiB / 100,000-
+entry central-directory cap). An encrypted OOXML package (`EncryptedPackage`),
+an `fEncrypted` Word document, a `FilePass` Excel workbook, a header-token-
+encrypted PowerPoint deck, and an ODF package with a corrupt, DTD-bearing,
+over-cap, or encrypted `META-INF/manifest.xml` are all refusals unless positive
+evidence names their project first. Positive evidence is evaluated first and
+short-circuits, so a container that declares its macro part cannot hide it
+behind a damaged or encrypted auxiliary part, and every duplicate central-
+directory entry of a metadata part is read and unioned rather than trusting
+whichever one a reader happens to pick. A document type declaration or a
+DTD-only entity in a metadata part is refused rather than expanded.
+
+A bare `bytes`/`bytearray`/`memoryview` passed as `path` is a `TypeError`
+telling the caller to pass `data=` (`path must be a str or os.PathLike, not
+<type> (pass data=... for raw bytes)`); an `os.PathLike` whose `__fspath__`
+returns bytes keeps working.
+
+**Cost**: one bounded metadata pass, GIL-free. A package's 1 MiB tail window
+and, past it, its bounded central-directory region (17 MiB total: 16 MiB of
+directory records plus the 1 MiB tail, and 100,000 entries) plus the small
+metadata parts are read; an OLE2 container's directory and the specific
+streams and records the evidence lives in are accessed by seek. No large part,
+slide, worksheet, or presentation stream is materialized, so a 500 MiB file
+costs metadata-sized reads. It has an awaitable twin in `tors.documents.aio`
+(on `path=` it offloads file I/O and metadata seeks; on `data=` it is wrapped
+for surface symmetry, and on small in-memory payloads the thread hop can
+exceed the native pass).
+
+```python
+import io
+import zipfile
+import tors.documents
+
+def _zip_bytes(entries: list[tuple[str, bytes]]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for name, body in entries:
+            archive.writestr(name, body)
+    return buf.getvalue()
+
+# A clean package: inspected, no evidence.
+tors.documents.has_macros("tests/engines_corpus/engines_report.docx")
+# False
+
+# A macro-enabled package with no macro part (the alias container).
+empty_docm = _zip_bytes([
+    (
+        "[Content_Types].xml",
+        b'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        b'<Override PartName="/word/document.xml" ContentType='
+        b'"application/vnd.ms-word.document.macroEnabled.main+xml"/></Types>',
+    ),
+    ("word/document.xml", b"<w:document/>"),
+])
+tors.documents.has_macros(data=empty_docm)
+# False
+
+# A package carrying a VBA project part.
+macro_docm = _zip_bytes([
+    ("word/document.xml", b"<w:document/>"),
+    ("word/vbaProject.bin", b"project"),
+])
+tors.documents.has_macros(data=macro_docm)
+# True
+
+# A damaged or encrypted container is never reported clean.
+try:
+    tors.documents.has_macros(data=empty_docm[: len(empty_docm) // 2])
+except ValueError as exc:
+    print(exc)
+# has_macros: the container opens with a zip local header but carries no end-of-directory record
+
+# An encrypted BIFF workbook without a readable ObProj record fails closed too:
+# has_macros: the Workbook stream: the workbook is encrypted (it carries a
+# FilePass record) and holds no readable macro project record
+```
 
 ## `tors.documents.pdf_extract`
 
@@ -13342,21 +13487,25 @@ never disagree.
 
 ## `tors.documents.aio`
 
-The awaitable spellings of the eighteen path functions (`to_markdown`, `to_text`,
-`html_extract`, `html_title`, `pdf_classify`, `pdf_extract`, `pdf_page_count`,
-`pdf_page_labels`, `pdf_page_markdown`, `pdf_page_text`, `pdf_security`,
-`pdf_link_uris`, `page_geometry`,
+The awaitable spellings of the twenty input-scaling functions (`to_markdown`,
+`to_text`, `sniff`, `has_macros`, `html_extract`, `html_title`, `pdf_classify`,
+`pdf_extract`, `pdf_page_count`, `pdf_page_labels`, `pdf_page_markdown`,
+`pdf_page_text`, `pdf_security`, `pdf_link_uris`, `page_geometry`,
 `page_layout`, `page_tables`, `page_images`, `page_text_chars`,
-`document_structure`), each an
-unconditional `asyncio.to_thread` dispatch, signatures identical to the sync
-spellings, `path`/`data=` flowing through unchanged (pinned by the suite).
+`document_structure`), each an unconditional `asyncio.to_thread` dispatch,
+signatures identical to the sync spellings (`sniff` takes `data` positionally
+and `sniff(path=...)` for files; the other nineteen take `path` positionally
+with `data=` for bytes; pinned by the suite).
 The same doctrine as `tors.aio`: every one of these calls is a native
 operation whose cost scales with the document (a small one is milliseconds, a large
-one hundreds), the exact class a thread hop pays for. `sniff` stays sync-only: its
-cost is a container parse (see its section above), but it remains a single short
-native pass a sync caller runs directly; no awaitable spelling ships. There is
-no size-based branching inside any wrapper, and the choice between the sync spelling
-and `tors.documents.aio` is the caller's, made once at the call site.
+one hundreds), the exact class a thread hop pays for. `sniff` and `has_macros`
+are wrapped like the rest: on `path=` both open a file and seek through
+container metadata, while on `data=` both run a bounded in-memory pass wrapped
+for surface symmetry (on small in-memory payloads the thread hop can exceed
+the native pass, so call the sync spellings directly in tight in-memory loops).
+There is no size-based branching inside any wrapper, and the choice between
+the sync spelling and `tors.documents.aio` is the caller's, made once at the
+call site.
 
 **Cancellation semantics**: `asyncio.to_thread` cannot cancel the native work, and a
 caller can be hurt by that. `wait_for`/`timeout()` on one of

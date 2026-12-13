@@ -351,6 +351,84 @@ impl std::fmt::Display for MsgError {
     }
 }
 
+/// Outcome of [`open_guarded_seekable`]: separates an environmental reader
+/// failure (including a file that shrank below the length it was opened with)
+/// from malformed or over-cap CFB bytes.
+#[derive(Debug)]
+pub(crate) enum OpenGuardedError {
+    Io(std::io::Error),
+    Malformed(MsgError),
+}
+
+/// Reader wrapper used by [`open_guarded_seekable`] to tell an underlying I/O
+/// failure or premature EOF (file shrank below its opened length) apart from
+/// `cfb` seeking past EOF due to malformed container headers.
+pub(crate) struct TrackedSeekReader<R> {
+    inner: R,
+    expected_len: u64,
+    pos: u64,
+    reader_err: std::rc::Rc<std::cell::Cell<bool>>,
+    short_read: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl<R> TrackedSeekReader<R> {
+    fn new(
+        inner: R,
+        expected_len: u64,
+        reader_err: std::rc::Rc<std::cell::Cell<bool>>,
+        short_read: std::rc::Rc<std::cell::Cell<bool>>,
+    ) -> Self {
+        Self {
+            inner,
+            expected_len,
+            pos: 0,
+            reader_err,
+            short_read,
+        }
+    }
+}
+
+impl<R: Read> Read for TrackedSeekReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        match self.inner.read(buf) {
+            Ok(0) => {
+                if self.pos < self.expected_len {
+                    self.short_read.set(true);
+                }
+                Ok(0)
+            }
+            Ok(n) => {
+                self.pos = self.pos.saturating_add(n as u64);
+                Ok(n)
+            }
+            Err(err) => {
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    self.reader_err.set(true);
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+impl<R: Seek> Seek for TrackedSeekReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        match self.inner.seek(pos) {
+            Ok(new_pos) => {
+                self.pos = new_pos;
+                Ok(new_pos)
+            }
+            Err(err) => {
+                self.reader_err.set(true);
+                Err(err)
+            }
+        }
+    }
+}
+
 impl std::error::Error for MsgError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -660,6 +738,11 @@ fn read_fat_sector_ids<R: Read + Seek>(
                 "the header's DIFAT has a free slot before its FAT sectors",
             ));
         }
+        if id > CFB_MAX_REGULAR_SECTOR || u64::from(id) >= total_sectors {
+            return Err(malformed(
+                "the header's DIFAT names a FAT sector past the end of the file",
+            ));
+        }
         ids.push(id);
     }
 
@@ -682,7 +765,10 @@ fn read_fat_sector_ids<R: Read + Seek>(
                 break;
             }
             let id = le32(&sector, slot * 4).ok_or_else(|| malformed("truncated DIFAT entry"))?;
-            if id == CFB_FREE_SECTOR || id > CFB_MAX_REGULAR_SECTOR {
+            if id == CFB_FREE_SECTOR
+                || id > CFB_MAX_REGULAR_SECTOR
+                || u64::from(id) >= total_sectors
+            {
                 return Err(malformed("the DIFAT chain has an invalid FAT sector id"));
             }
             ids.push(id);
@@ -858,9 +944,13 @@ pub(crate) fn format_ole_guard_error(err: &MsgError) -> String {
 }
 
 /// Open a CFB container behind the directory guard, with a small stream
-/// buffer. Every `.msg` open — sniffing, conversion, and later structure
-/// extraction — goes through here.
-fn open_guarded<R: Read + Seek>(mut reader: R) -> Result<cfb::CompoundFile<R>, MsgError> {
+/// buffer. Every `.msg` open (sniffing, conversion, and later structure
+/// extraction) goes through here. The documents lane's fail-closed macro
+/// inspection uses it too: it needs the same guarded container over a
+/// seekable reader rather than a byte slice.
+pub(crate) fn open_guarded<R: Read + Seek>(
+    mut reader: R,
+) -> Result<cfb::CompoundFile<R>, MsgError> {
     check_directory_entries(&mut reader)?;
     reader
         .seek(SeekFrom::Start(0))
@@ -871,6 +961,62 @@ fn open_guarded<R: Read + Seek>(mut reader: R) -> Result<cfb::CompoundFile<R>, M
         .map_err(MsgError::Container)
 }
 
+/// Seekable sibling of [`open_guarded`] anchored to the length `expected_len`
+/// the caller opened the file with. Separates genuine reader I/O failures (and
+/// files that shrank below `expected_len`) from malformed container bytes
+/// without guessing from `ErrorKind`.
+pub(crate) fn open_guarded_seekable<R: Read + Seek>(
+    reader: R,
+    expected_len: u64,
+) -> Result<cfb::CompoundFile<TrackedSeekReader<R>>, OpenGuardedError> {
+    let reader_err = std::rc::Rc::new(std::cell::Cell::new(false));
+    let short_read = std::rc::Rc::new(std::cell::Cell::new(false));
+    let mut tracked = TrackedSeekReader::new(
+        reader,
+        expected_len,
+        std::rc::Rc::clone(&reader_err),
+        std::rc::Rc::clone(&short_read),
+    );
+    let actual_len = tracked
+        .seek(SeekFrom::End(0))
+        .map_err(OpenGuardedError::Io)?;
+    if actual_len < expected_len {
+        return Err(OpenGuardedError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "the container is shorter than the length it was opened with",
+        )));
+    }
+    if let Err(err) = check_directory_entries(&mut tracked) {
+        return Err(classify_cfb_error(err, &reader_err, &short_read));
+    }
+    tracked
+        .seek(SeekFrom::Start(0))
+        .map_err(OpenGuardedError::Io)?;
+    cfb::OpenOptions::new()
+        .max_buffer_size(STREAM_BUFFER_MAX)
+        .open_with(tracked)
+        .map_err(|err| classify_cfb_error(MsgError::Container(err), &reader_err, &short_read))
+}
+
+fn classify_cfb_error(
+    err: MsgError,
+    reader_err: &std::cell::Cell<bool>,
+    short_read: &std::cell::Cell<bool>,
+) -> OpenGuardedError {
+    if reader_err.get() || short_read.get() {
+        let io = match err {
+            MsgError::Container(io) => io,
+            _ => std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "the container is shorter than the length it was opened with",
+            ),
+        };
+        OpenGuardedError::Io(io)
+    } else {
+        OpenGuardedError::Malformed(err)
+    }
+}
+
 /// Whether these bytes are an Outlook `.msg` container: a well-formed
 /// [MS-CFB] file whose root carries a `__properties_version1.0` stream of
 /// at least the 32-byte header. This is the corroborating check that keeps
@@ -878,9 +1024,16 @@ fn open_guarded<R: Read + Seek>(mut reader: R) -> Result<cfb::CompoundFile<R>, M
 /// `Kind::Msg` row; the stream name and its minimum length are the
 /// [MS-OXMSG] 2.4.1.1 top-level property-table requirement.
 pub(crate) fn is_msg_ole(bytes: &[u8]) -> bool {
-    let Ok(container) = open_guarded(Cursor::new(bytes)) else {
-        return false;
-    };
+    match open_guarded(Cursor::new(bytes)) {
+        Ok(container) => is_msg_container(&container),
+        Err(_) => false,
+    }
+}
+
+/// [`is_msg_ole`]'s twin for a container the caller has already opened through
+/// [`open_guarded`]: the same property-table check without a second container
+/// parse.
+pub(crate) fn is_msg_container<R: Read + Seek>(container: &cfb::CompoundFile<R>) -> bool {
     // The sniff reads the directory entry, not the stream: a message whose
     // property chain is corrupt is still a message, and claiming one should
     // cost the container parse rather than a property-table read.
@@ -2615,6 +2768,97 @@ mod tests {
         check_ole_directory(&bytes).unwrap();
         open_guarded(Cursor::new(&bytes)).unwrap();
         assert_eq!(crate::documents_impl::sniff(&bytes), Some("doc"));
+    }
+
+    #[test]
+    fn header_difat_rejects_fat_sector_id_out_of_range_and_accepts_last_sector() {
+        const SECTOR: usize = 512;
+        // Build a 2-sector CFB where sector 0 is the directory and sector 1
+        // (exact boundary total_sectors - 1) is the sole FAT sector.
+        let mut bytes = vec![0u8; SECTOR * 3];
+        bytes[..8].copy_from_slice(&CFB_MAGIC);
+        bytes[24..26].copy_from_slice(&0x003Eu16.to_le_bytes());
+        bytes[26..28].copy_from_slice(&3u16.to_le_bytes());
+        bytes[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes());
+        bytes[30..32].copy_from_slice(&9u16.to_le_bytes());
+        bytes[32..34].copy_from_slice(&6u16.to_le_bytes());
+        bytes[44..48].copy_from_slice(&1u32.to_le_bytes()); // num_fat_sectors = 1
+        bytes[48..52].copy_from_slice(&0u32.to_le_bytes()); // first_dir_sector = 0
+        bytes[56..60].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[60..64].copy_from_slice(&CFB_END_OF_CHAIN.to_le_bytes());
+        bytes[68..72].copy_from_slice(&CFB_END_OF_CHAIN.to_le_bytes());
+        bytes[72..76].copy_from_slice(&0u32.to_le_bytes());
+        for slot in 0..HEADER_DIFAT_ENTRIES {
+            let value = if slot == 0 { 1u32 } else { CFB_FREE_SECTOR };
+            let at = HEADER_DIFAT + 4 * slot;
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        // Sector 0 (offset 512): root directory entry.
+        write_directory_entry(&mut bytes[SECTOR..], "Root Entry", 5, u32::MAX);
+        // Sector 1 (offset 1024, id == total_sectors - 1 == 1): FAT.
+        let fat_at = SECTOR * 2;
+        for entry in 0..(SECTOR / 4) {
+            let value = match entry {
+                0 => CFB_END_OF_CHAIN,
+                1 => 0xFFFF_FFFD,
+                _ => CFB_FREE_SECTOR,
+            };
+            bytes[fat_at + entry * 4..fat_at + entry * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        // Exact valid boundary: FAT sector id == total_sectors - 1 (1 == 2 - 1).
+        check_ole_directory(&bytes).unwrap();
+        open_guarded(Cursor::new(&bytes)).unwrap();
+
+        // One byte shorter drops total_sectors from 2 to 1, making id == total_sectors.
+        let mut truncated = bytes.clone();
+        truncated.pop();
+        let err = check_ole_directory(&truncated).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the header's DIFAT names a FAT sector past the end of the file"),
+            "{err}"
+        );
+
+        // Explicit out-of-range ids (== total_sectors and > CFB_MAX_REGULAR_SECTOR).
+        let total_sectors = (bytes.len() / SECTOR - 1) as u32;
+        for bad_id in [total_sectors, CFB_END_OF_CHAIN, CFB_MAX_REGULAR_SECTOR + 1] {
+            let mut bad = bytes.clone();
+            bad[HEADER_DIFAT..HEADER_DIFAT + 4].copy_from_slice(&bad_id.to_le_bytes());
+            let err = check_ole_directory(&bad).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("the header's DIFAT names a FAT sector past the end of the file"),
+                "bad_id={bad_id:#x}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn difat_chain_rejects_invalid_and_out_of_range_fat_sector_ids() {
+        const SECTOR: usize = 512;
+        let base = directory_chain_fixture_with_gap(1, 14_000);
+        let fat_sectors = le32(&base, HEADER_NUM_FAT_SECTORS).unwrap() as usize;
+        assert!(fat_sectors > HEADER_DIFAT_ENTRIES);
+        let first_difat = le32(&base, HEADER_FIRST_DIFAT_SECTOR).unwrap() as usize;
+        let first_slot_at = SECTOR * (first_difat + 1);
+        let total_sectors = (base.len() / SECTOR - 1) as u32;
+
+        for bad_id in [
+            CFB_FREE_SECTOR,
+            CFB_END_OF_CHAIN,
+            CFB_MAX_REGULAR_SECTOR + 1,
+            total_sectors,
+        ] {
+            let mut bad = base.clone();
+            bad[first_slot_at..first_slot_at + 4].copy_from_slice(&bad_id.to_le_bytes());
+            let err = check_ole_directory(&bad).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("the DIFAT chain has an invalid FAT sector id"),
+                "bad_id={bad_id:#x}: {err}"
+            );
+        }
     }
 
     #[test]

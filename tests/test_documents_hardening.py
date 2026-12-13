@@ -32,6 +32,7 @@ without starving the test runner.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import subprocess
@@ -44,6 +45,7 @@ from typing import Any
 import pytest
 from tors_documents import (
     document_structure,
+    has_macros,
     html_extract,
     html_title,
     page_geometry,
@@ -59,6 +61,7 @@ from tors_documents import (
     pdf_page_markdown,
     pdf_page_text,
     pdf_security,
+    sniff,
     to_markdown,
     to_text,
 )
@@ -164,7 +167,8 @@ class TestNonRegularPathsAreTypedRefusals:
     def test_dev_null_is_the_in_process_refusal_pin(self) -> None:
         """/dev/null EOFs immediately (no hang either way), so the message
         is pinnable in-process; and the PDF-only lane shares the spine,
-        so its refusal is the same message."""
+        so its refusal is the same message. The metadata-only entries
+        (``sniff``, ``has_macros``) open the path through the same gate."""
         for call in (
             to_markdown,
             to_text,
@@ -182,10 +186,17 @@ class TestNonRegularPathsAreTypedRefusals:
             pdf_page_text,
             pdf_security,
             pdf_link_uris,
+            has_macros,
         ):
             with pytest.raises(ValueError, match="path must name a regular file") as raised:
                 call("/dev/null")
             assert "character device" in str(raised.value)
+        # ``sniff`` takes its path keyword-only (``data`` keeps the first
+        # positional slot for backwards compatibility), so it is pinned by
+        # the same call spelled the way the surface spells it.
+        with pytest.raises(ValueError, match="path must name a regular file") as raised:
+            sniff(path="/dev/null")
+        assert "character device" in str(raised.value)
 
     @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO")
     def test_a_fifo_with_no_writer_is_a_refusal_not_a_forever_block(self, tmp_path: Path) -> None:
@@ -208,6 +219,31 @@ except BaseException as exc:
         assert report.startswith("ValueError"), f"the FIFO was not a typed refusal: {report!r}"
         assert "path must name a regular file" in report, report
         assert "FIFO" in report, report
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO")
+    def test_the_metadata_entries_refuse_a_fifo_before_open(self, tmp_path: Path) -> None:
+        """A no-writer FIFO is the kind ValueError on ``sniff`` and
+        ``has_macros`` too, before open(2) can block: both run their path
+        lane through the shared stat-first gate."""
+        fifo = tmp_path / "feed.docx"
+        os.mkfifo(fifo)
+        code = r"""
+import sys
+from tors_documents import has_macros, sniff
+for label, call in (
+    ("sniff", lambda: sniff(path=sys.argv[1])),
+    ("has_macros", lambda: has_macros(sys.argv[1])),
+):
+    try:
+        call()
+        print(f"{label}:ANSWERED")
+    except BaseException as exc:
+        print(f"{label}:{type(exc).__name__}: {exc}")
+"""
+        report = _run_or_fail(code, str(fifo), timeout=20)
+        assert "sniff:ValueError: path must name a regular file" in report, report
+        assert "has_macros:ValueError: path must name a regular file" in report, report
+        assert report.count("FIFO") == 2, report
 
     @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO")
     def test_capability_checks_refuse_a_fifo_before_open(self, tmp_path: Path) -> None:
@@ -240,15 +276,23 @@ for label, call in (
         """Directories deliberately keep the pinned environment-failure shape
         (OSError: IsADirectoryError on Linux), and a missing path stays
         FileNotFoundError; the kind refusal must not eat either."""
-        with pytest.raises(OSError):
-            to_markdown(str(tmp_path))
-        with pytest.raises(OSError):
-            to_markdown(str(tmp_path / "nope.pdf"))
-        if sys.platform == "linux":
-            with pytest.raises(IsADirectoryError):
-                to_markdown(str(tmp_path))
+        from tors_documents import aio as payload_aio
+
+        calls: tuple[Callable[[str], Any], ...] = (
+            to_markdown,
+            pdf_page_count,
+            has_macros,
+            lambda p: sniff(path=p),
+            lambda p: asyncio.run(payload_aio.has_macros(p)),
+            lambda p: asyncio.run(payload_aio.sniff(path=p)),
+        )
+        for call in calls:
+            with pytest.raises(OSError) as dir_exc:
+                call(str(tmp_path))
+            if sys.platform == "linux":
+                assert isinstance(dir_exc.value, IsADirectoryError)
             with pytest.raises(FileNotFoundError):
-                pdf_page_count(str(tmp_path / "nope.pdf"))
+                call(str(tmp_path / "nope.pdf"))
 
     def test_a_directory_with_a_tiny_explicit_budget_keeps_the_eisdir(self, tmp_path: Path) -> None:
         """The budget gate shares the directory doctrine the kind gate has:
@@ -511,6 +555,8 @@ class TestPathCoercionNamesTheArgument:
             to_text,
             html_title,
             html_extract,
+            has_macros,
+            pytest.param(lambda p: sniff(path=p), id="sniff"),
             page_geometry,
             page_layout,
             page_tables,
@@ -532,6 +578,19 @@ class TestPathCoercionNamesTheArgument:
         message = str(raised.value)
         assert "path" in message, message
         assert "123" in message, message
+
+    def test_aio_sniff_and_has_macros_int_path_is_a_type_error_naming_path(self) -> None:
+        from tors_documents import aio as payload_aio
+
+        for coro_fn in (
+            lambda p: payload_aio.has_macros(p),
+            lambda p: payload_aio.sniff(path=p),
+        ):
+            with pytest.raises(TypeError) as raised:
+                asyncio.run(coro_fn(123))
+            message = str(raised.value)
+            assert "path" in message, message
+            assert "123" in message, message
 
     def test_pathlike_inputs_still_convert_identically(self, tmp_path: Path) -> None:
         """The coercion fix must not narrow the accepted shapes: a

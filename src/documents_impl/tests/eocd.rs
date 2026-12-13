@@ -121,14 +121,17 @@ fn zip64_layout(
 /// directly before its locator, the record's own directory size and
 /// offset, and an all-sentinel zip32 end record.
 fn zip64_of(parts: &[(&str, &[u8])]) -> Vec<u8> {
-    let zip32 = zip_of(parts);
+    zip64_from_zip32(zip_of(parts), parts.len())
+}
+
+fn zip64_from_zip32(zip32: Vec<u8>, count: usize) -> Vec<u8> {
     let body = &zip32[..zip32.len() - 22];
     let cd_offset = body
         .windows(4)
         .position(|window| window == ZIP_CENTRAL_SIG)
         .expect("zip_of writes a central directory");
     let record_at = body.len();
-    let count = parts.len() as u64;
+    let count = count as u64;
     let mut out = body.to_vec();
     out.extend(
         Zip64Record {
@@ -145,6 +148,50 @@ fn zip64_of(parts: &[(&str, &[u8])]) -> Vec<u8> {
     out.extend(zip64_locator(0, record_at as u64, 1));
     out.extend(sentinel_zip32_end_record());
     out
+}
+
+/// A prepended ZIP64 archive whose declared record and directory offsets lie
+/// behind the seekable tail window. The total-entries field alone carries the
+/// ZIP64 sentinel; the other ZIP32 fields are deliberately not authoritative.
+fn large_prepended_zip64(with_later_decoy: bool) -> Vec<u8> {
+    let payload = vec![b'x'; 16 * 1024 * 1024];
+    let zip32 = zip_container(&[
+        ("payload.bin", 0, &payload, None),
+        ("word/document.xml", 0, b"<w/>", None),
+    ]);
+    let mut archive = zip64_from_zip32(zip32, 2);
+    let eocd = archive.len() - 22;
+    archive[eocd + 8..eocd + 10].copy_from_slice(&2u16.to_le_bytes());
+    archive[eocd + 12..eocd + 16].copy_from_slice(&0u32.to_le_bytes());
+    archive[eocd + 16..eocd + 20].copy_from_slice(&0u32.to_le_bytes());
+    if with_later_decoy {
+        let record_at = archive.len() - 98;
+        // The real record's extensible tail now includes the decoy. Both
+        // records end at the same locator, and the reader takes the first.
+        archive[record_at + 4..record_at + 12].copy_from_slice(&100u64.to_le_bytes());
+        let decoy = Zip64Record {
+            cd_offset: 0,
+            ..Zip64Record::honest(2)
+        }
+        .encode();
+        drop(archive.splice(record_at + 56..record_at + 56, decoy));
+    }
+    let mut prepended = vec![b'p'; 2 * 1024 * 1024];
+    prepended.extend(archive);
+    prepended
+}
+
+fn seekable_part_names(bytes: Vec<u8>) -> Vec<Vec<u8>> {
+    let len = bytes.len() as u64;
+    let mut reader = std::io::Cursor::new(bytes);
+    with_seekable_zip_parts(&mut reader, len, |_, parts| {
+        parts
+            .iter()
+            .map(|part| part.name.to_vec())
+            .collect::<Vec<_>>()
+    })
+    .expect("the bounded directory region resolves")
+    .expect("the ZIP64 directory is present")
 }
 
 /// The pre-index resolver, kept verbatim as the differential oracle for
@@ -997,6 +1044,22 @@ fn forced_index_windowed_walk_matches_direct_walk_with_nonzero_base() {
             "{label}: forced-index walk must reject a directory starting before window base"
         );
     }
+}
+
+#[test]
+fn a_seekable_zip64_fallback_honours_the_total_entries_sentinel() {
+    assert_eq!(
+        seekable_part_names(large_prepended_zip64(false)),
+        [b"payload.bin".to_vec(), b"word/document.xml".to_vec()]
+    );
+}
+
+#[test]
+fn a_seekable_zip64_fallback_uses_the_first_record_matching_the_locator() {
+    assert_eq!(
+        seekable_part_names(large_prepended_zip64(true)),
+        [b"payload.bin".to_vec(), b"word/document.xml".to_vec()]
+    );
 }
 
 #[test]

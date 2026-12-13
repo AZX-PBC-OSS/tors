@@ -128,6 +128,20 @@ detached-transform input class this module exists for. A thread hop would
 cost more than the call at every realistic size; call them directly from a
 coroutine.
 
+The documents payload is the other module with an async surface of its own:
+`tors.documents.aio` wraps that surface's twenty functions (the conversion
+pair, the PDF family, the page and structure probes, `html_title`/
+`html_extract`, and the two metadata entries `sniff` and `has_macros`), each
+an unconditional `asyncio.to_thread` over the typed wrapper in
+`tors_documents`. The conversion and probe entries scale with document size;
+for `sniff` and `has_macros`, the `path=` lane opens a file and seeks through
+container metadata while the `data=` lane is a bounded in-memory pass wrapped
+for surface symmetry (on small in-memory payloads the thread hop can exceed
+the native pass, so call the sync spellings directly in tight in-memory
+loops). See
+[`tors.documents.aio`](api.md#torsdocumentsaio) for the cancellation
+semantics, which are this module's and stated there in full.
+
 The fold family's other two members stay sync for the mirror-image reason:
 `has_visible_ink` normally answers on the first visible scalar and allocates
 nothing, and `unfold_spans` is O(spans) index arithmetic over a span list the

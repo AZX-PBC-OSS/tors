@@ -9,12 +9,15 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::bounded_io::read_bounded_into;
+
 /// The zip record signatures the audit walks: local file header, central
 /// directory record, the two end-of-directory records (zip32 and the
 /// zip64 locator/record pair).
 pub(crate) const ZIP_LOCAL_HEADER_SIG: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
 pub(crate) const ZIP_CENTRAL_SIG: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
 pub(crate) const ZIP_EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
+pub(crate) const ZIP_EOCD_MIN_LEN: usize = 22;
 pub(crate) const ZIP64_LOCATOR_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x07];
 pub(crate) const ZIP64_EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x06];
 
@@ -360,6 +363,10 @@ impl<'a> ZipWindow<'a> {
     }
 }
 
+/// The maximum number of central-directory entries the bounded sniffer and
+/// seekable directory walk materialize.
+pub(crate) const SNIFF_MAX_ZIP_ENTRIES: u64 = 100_000;
+
 /// Match `zip::ZipArchive`'s first-accepting EOCD resolution under strict
 /// entry-count and record-walk bounds so sniffing never materializes an
 /// unbounded directory table.
@@ -370,7 +377,6 @@ pub(crate) fn first_eocd_zip_parts(window: ZipWindow<'_>) -> Option<Vec<ZipPart<
 pub(crate) fn first_eocd_zip_parts_with_index<'a>(
     mut index: EocdScanIndex<'a>,
 ) -> Option<Vec<ZipPart<'a>>> {
-    const SNIFF_MAX_ZIP_ENTRIES: u64 = 100_000;
     let bytes = index.bytes;
     let max_total_records = max_audited_cd_records(bytes.len());
     let mut walked_records: u64 = 0;
@@ -398,7 +404,10 @@ pub(crate) fn first_eocd_zip_parts_with_index<'a>(
             return Some(Vec::new());
         }
         if records > SNIFF_MAX_ZIP_ENTRIES {
-            return None;
+            // Skip an over-cap candidate and keep scanning earlier EOCD
+            // signatures, matching the seekable walker's FirstResolving policy
+            // so a forged trailing ZIP64 decoy cannot hide a real directory.
+            continue;
         }
         let Some(base) = usize::try_from(base).ok() else {
             continue;
@@ -439,6 +448,470 @@ pub(crate) fn first_eocd_zip_parts_with_index<'a>(
         return Some(scratch);
     }
     None
+}
+
+/// The bounded tail window a seekable reader materializes first: room for the
+/// end-of-directory record (22 bytes plus its 64 KiB comment bound) and a
+/// central directory naming roughly twenty thousand entries at 46 fixed bytes
+/// each. The fast path for any container whose directory fits here reads
+/// exactly this much.
+pub(crate) const SEEK_TAIL_WINDOW_BYTES: usize = 1024 * 1024;
+
+/// The most a seekable reader searches before a zip64 locator when locating a
+/// zip64 end-of-directory record outside the tail window.
+pub(crate) const SEEK_ZIP64_RECORD_CAP: usize = 1024 * 1024;
+
+/// The most a seekable reader materializes for a container's central
+/// directory when it does not fit the tail window: 16 MiB of directory
+/// records plus the 1 MiB tail the zip64 record, locator, and end record live
+/// in (17 MiB total).
+pub(crate) const SEEK_DIRECTORY_REGION_CAP: usize = 17 * 1024 * 1024;
+
+/// Why a seekable container's directory could not be walked. Callers that owe
+/// a fail-closed answer map `OverCap` and `Unresolved` to typed refusals; the
+/// document sniffer maps both to `None`. Reader failures (including short reads
+/// when a file shrinks after being opened) stay `Io` on both surfaces.
+#[derive(Debug)]
+pub(crate) enum ZipSeekError {
+    Io(std::io::Error),
+    /// A candidate or the scan itself exceeded a bounded seek, entry, or
+    /// directory-audit cap.
+    OverCap(&'static str),
+    /// An end-of-directory signature appeared, but no candidate resolved to a
+    /// valid central directory within the bounded windows.
+    Unresolved(&'static str),
+}
+
+/// Read exactly `span` bytes starting at `offset` (caller-anchored within the
+/// opened length). A short read means the underlying input shrank under the
+/// read and surfaces as an environmental `UnexpectedEof` I/O error rather than
+/// an unresolvable ZIP.
+fn read_exact_at<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    offset: u64,
+    span: usize,
+) -> Result<Vec<u8>, ZipSeekError> {
+    use std::io::{Error, ErrorKind, Read as _, SeekFrom};
+    reader
+        .seek(SeekFrom::Start(offset))
+        .map_err(ZipSeekError::Io)?;
+    let (buf, _) = read_bounded_into(reader.by_ref().take(span as u64), Vec::new(), span)
+        .map_err(ZipSeekError::Io)?;
+    if buf.len() != span {
+        return Err(ZipSeekError::Io(Error::new(
+            ErrorKind::UnexpectedEof,
+            "the container is shorter than the length it was opened with",
+        )));
+    }
+    Ok(buf)
+}
+
+/// Outcome of evaluating one EOCD candidate inside the currently materialized
+/// tail/region buffer of [`walk_seekable_zip_parts`].
+enum SeekableStep<'a> {
+    /// All central-directory records for this candidate parsed cleanly.
+    Resolved(Vec<ZipPart<'a>>),
+    /// The ZIP reader's own acceptance rules reject this candidate; continue
+    /// scanning earlier EOCD signatures.
+    Rejected,
+    /// The candidate is valid so far, but its central directory or zip64
+    /// record starts before the currently materialized buffer (still within
+    /// [`SEEK_DIRECTORY_REGION_CAP`]). Expand the buffer to cover this offset
+    /// and re-evaluate this exact candidate before considering earlier ones.
+    NeedRegion(u64),
+    /// This candidate cannot be resolved within the seek or entry caps;
+    /// earlier candidates may still be tried.
+    OverCap(&'static str),
+    /// The scan's cumulative signature-index or record-walk budget is
+    /// exhausted, so scanning stops immediately (matching
+    /// [`first_eocd_zip_parts_with_index`]).
+    BudgetExhausted(&'static str),
+}
+
+/// How [`walk_seekable_zip_parts`] handles a resolving candidate that follows
+/// an earlier-in-backward-order over-cap candidate.
+enum SeekableDispatch<F> {
+    /// Format sniffing: accept the first (closest to EOF) resolving candidate.
+    FirstResolving(F),
+    /// Fail-closed security inspection: if a closer-to-EOF candidate hit a
+    /// cap, only positive evidence (`Ok(true)`) or an environmental I/O error
+    /// may conclude the call; a negative answer still fails closed.
+    FailClosed(F),
+}
+
+/// Read a seekable container's central directory within bounded windows and
+/// hand its records to `inspect` while the buffer they borrow from is alive.
+///
+/// Candidates are evaluated strictly in backward order from EOF through the
+/// same acceptance ladder as [`resolve_eocd`]. The common shape reads one
+/// [`SEEK_TAIL_WINDOW_BYTES`] tail window. When a valid candidate's declared
+/// directory or zip64 record starts before the current buffer (and within
+/// [`SEEK_DIRECTORY_REGION_CAP`]), the missing prefix is read once and
+/// prepended so that candidate is resolved before any earlier EOCD in the
+/// tail can hijack the result. At most two expansions run per call, bounding
+/// total I/O and memory to [`SEEK_DIRECTORY_REGION_CAP`].
+///
+/// `Ok(None)` means the windows carry no end-of-directory signature at all.
+/// `Err(ZipSeekError::Unresolved)` means a ZIP signature was present but no
+/// candidate resolved within the bounds.
+pub(crate) fn with_seekable_zip_parts<R, T>(
+    reader: &mut R,
+    len: u64,
+    inspect: impl FnOnce(&mut R, &[ZipPart<'_>]) -> T,
+) -> Result<Option<T>, ZipSeekError>
+where
+    R: std::io::Read + std::io::Seek,
+{
+    let mut inspect = Some(inspect);
+    walk_seekable_zip_parts(
+        reader,
+        len,
+        SeekableDispatch::FirstResolving(|r: &mut R, parts: &[ZipPart<'_>]| {
+            inspect.take().expect("FirstResolving runs once")(r, parts)
+        }),
+        |_| false,
+    )
+}
+
+/// Fail-closed sibling of [`with_seekable_zip_parts`] for security callers
+/// (`has_macros`). If a closer-to-EOF EOCD candidate exceeded the seek or entry
+/// cap, an earlier resolving candidate is still checked for positive short-
+/// circuit evidence (`Ok(true)`), while a negative answer fails closed with
+/// the cap refusal rather than returning `Ok(false)`.
+pub(crate) fn inspect_seekable_zip_fail_closed<R, E>(
+    reader: &mut R,
+    len: u64,
+    inspect: impl FnMut(&mut R, &[ZipPart<'_>]) -> Result<bool, E>,
+    is_environmental_io: impl Fn(&E) -> bool,
+) -> Result<Option<Result<bool, E>>, ZipSeekError>
+where
+    R: std::io::Read + std::io::Seek,
+{
+    walk_seekable_zip_parts(
+        reader,
+        len,
+        SeekableDispatch::FailClosed(inspect),
+        |outcome| match outcome {
+            Ok(true) => true,
+            Ok(false) => false,
+            Err(err) => is_environmental_io(err),
+        },
+    )
+}
+
+fn walk_seekable_zip_parts<R, T, F>(
+    reader: &mut R,
+    len: u64,
+    mut dispatch: SeekableDispatch<F>,
+    is_positive_or_io: impl Fn(&T) -> bool,
+) -> Result<Option<T>, ZipSeekError>
+where
+    R: std::io::Read + std::io::Seek,
+    F: FnMut(&mut R, &[ZipPart<'_>]) -> T,
+{
+    let min_allowed_start = len.saturating_sub(SEEK_DIRECTORY_REGION_CAP as u64);
+    // The cast is lossless: `min` bounds the length by the window constant.
+    let tail_len = len.min(SEEK_TAIL_WINDOW_BYTES as u64) as usize;
+    let mut win_base = len - tail_len as u64;
+    let mut buf = read_exact_at(reader, win_base, tail_len)?;
+    let mut expansions: u8 = 0;
+
+    let max_region_len = len.min(SEEK_DIRECTORY_REGION_CAP as u64) as usize;
+    let max_total_records = max_audited_cd_records(max_region_len);
+    let mut walked_records: u64 = 0;
+    let mut seen_dirs: HashMap<(u64, u64), DirState> = HashMap::new();
+    let mut probe_abs = len;
+    let mut saw_signature = false;
+    let mut over_cap_reason: Option<&'static str> = None;
+
+    loop {
+        let mut need_region: Option<u64> = None;
+        {
+            let mut index = EocdScanIndex::new(&buf, win_base);
+            while probe_abs > win_base {
+                let probe = (probe_abs - win_base) as usize;
+                let Some(hit) = memchr::memrchr(0x06, &buf[..probe]) else {
+                    break;
+                };
+                let Some(pos) = hit.checked_sub(3) else {
+                    break;
+                };
+                if !buf[pos..=hit].starts_with(&ZIP_EOCD_SIG) {
+                    probe_abs = win_base + hit as u64;
+                    continue;
+                }
+                saw_signature = true;
+                let step = evaluate_seekable_candidate(
+                    &mut index,
+                    pos,
+                    len,
+                    min_allowed_start,
+                    max_total_records,
+                    &mut walked_records,
+                    &mut seen_dirs,
+                );
+                match step {
+                    SeekableStep::NeedRegion(target) => {
+                        // Anchor `probe_abs` right after this signature's last
+                        // byte so the next outer pass re-evaluates this exact
+                        // candidate first after expanding the buffer.
+                        probe_abs = win_base + hit as u64 + 1;
+                        need_region = Some(target);
+                        break;
+                    }
+                    SeekableStep::Rejected => {
+                        probe_abs = win_base + hit as u64;
+                    }
+                    SeekableStep::OverCap(reason) => {
+                        over_cap_reason.get_or_insert(reason);
+                        probe_abs = win_base + hit as u64;
+                    }
+                    SeekableStep::BudgetExhausted(reason) => {
+                        return Err(ZipSeekError::OverCap(reason));
+                    }
+                    SeekableStep::Resolved(parts) => match &mut dispatch {
+                        SeekableDispatch::FirstResolving(inspect) => {
+                            return Ok(Some(inspect(reader, &parts)));
+                        }
+                        SeekableDispatch::FailClosed(inspect) => {
+                            let outcome = inspect(reader, &parts);
+                            if over_cap_reason.is_none() || is_positive_or_io(&outcome) {
+                                return Ok(Some(outcome));
+                            }
+                            return Err(ZipSeekError::OverCap(
+                                over_cap_reason.expect("checked above"),
+                            ));
+                        }
+                    },
+                }
+            }
+        }
+        let Some(target) = need_region else {
+            break;
+        };
+        // First expansion reads only down to the candidate's declared start; a
+        // second expansion (only reachable on hostile multi-EOCD inputs) jumps
+        // straight to `min_allowed_start` so total I/O stays <= 17 MiB and at
+        // most two buffer copies ever run.
+        let next_base = if expansions == 0 {
+            target
+        } else {
+            min_allowed_start
+        };
+        let missing = (win_base - next_base) as usize;
+        let mut prefix = read_exact_at(reader, next_base, missing)?;
+        prefix.extend_from_slice(&buf);
+        buf = prefix;
+        win_base = next_base;
+        expansions += 1;
+    }
+
+    if !saw_signature {
+        return Ok(None);
+    }
+    if let Some(reason) = over_cap_reason {
+        return Err(ZipSeekError::OverCap(reason));
+    }
+    Err(ZipSeekError::Unresolved(
+        "the container's zip central directory did not resolve within its bounded region",
+    ))
+}
+
+/// Evaluate one EOCD candidate at `pos` inside `index.bytes` (sitting at
+/// `index.base` in a `len`-byte input) under the exact [`resolve_eocd`] rules.
+fn evaluate_seekable_candidate<'a>(
+    index: &mut EocdScanIndex<'a>,
+    pos: usize,
+    len: u64,
+    min_allowed_start: u64,
+    max_total_records: u64,
+    walked_records: &mut u64,
+    seen_dirs: &mut HashMap<(u64, u64), DirState>,
+) -> SeekableStep<'a> {
+    let win_base = index.base;
+    let abs_pos = win_base + pos as u64;
+    let Some(raw) = parse_eocd_raw(index.bytes, pos) else {
+        return SeekableStep::Rejected;
+    };
+    let (records, cd_buf_pos, delta) = match raw {
+        RawEocd::Zip32 {
+            on_this_disk,
+            total,
+            cd_offset,
+        } => {
+            if total == 0 {
+                if on_this_disk == 0 {
+                    return SeekableStep::Resolved(Vec::new());
+                }
+                if cd_offset <= abs_pos {
+                    return SeekableStep::Rejected;
+                }
+                if on_this_disk > SNIFF_MAX_ZIP_ENTRIES {
+                    return SeekableStep::OverCap(
+                        "the container's zip central directory exceeds the 100,000-entry seek cap",
+                    );
+                }
+                if on_this_disk.saturating_mul(46) > len.saturating_sub(cd_offset) {
+                    return SeekableStep::Rejected;
+                }
+                let Some(cd_buf_pos) = cd_offset
+                    .checked_sub(win_base)
+                    .and_then(|v| usize::try_from(v).ok())
+                else {
+                    return SeekableStep::Rejected;
+                };
+                (on_this_disk, cd_buf_pos, 0)
+            } else {
+                if cd_offset >= abs_pos {
+                    return SeekableStep::Rejected;
+                }
+                let records = on_this_disk.max(total);
+                if records > SNIFF_MAX_ZIP_ENTRIES {
+                    return SeekableStep::OverCap(
+                        "the container's zip central directory exceeds the 100,000-entry seek cap",
+                    );
+                }
+                if records.saturating_mul(46) > len.saturating_sub(cd_offset) {
+                    return SeekableStep::Rejected;
+                }
+                if cd_offset < win_base {
+                    if cd_offset < min_allowed_start {
+                        return SeekableStep::OverCap(
+                            "the container's zip central directory lies past the 17 MiB seek cap",
+                        );
+                    }
+                    return SeekableStep::NeedRegion(cd_offset);
+                }
+                let stated = (cd_offset - win_base) as usize;
+                let base = match index.locate_cd_base(stated, pos) {
+                    Ok(Some(base)) => base,
+                    Ok(None) => return SeekableStep::Rejected,
+                    Err(_) => {
+                        return SeekableStep::BudgetExhausted(
+                            "end-of-directory candidates exceed this lane's signature-index budget",
+                        );
+                    }
+                };
+                let delta = base as u64 - stated as u64;
+                (records, base, delta)
+            }
+        }
+        RawEocd::Zip64 {
+            locator,
+            locator_disk,
+            declared_record,
+        } => {
+            let abs_locator = win_base + locator as u64;
+            if declared_record >= abs_locator {
+                return SeekableStep::Rejected;
+            }
+            let search_start =
+                declared_record.max(abs_locator.saturating_sub(SEEK_ZIP64_RECORD_CAP as u64));
+            if search_start < win_base {
+                if search_start < min_allowed_start {
+                    return SeekableStep::OverCap(
+                        "the container's zip central directory lies past the 17 MiB seek cap",
+                    );
+                }
+                return SeekableStep::NeedRegion(search_start);
+            }
+            let search_pos = (search_start - win_base) as usize;
+            let record = match index.first_zip64_record(locator, search_pos, locator_disk) {
+                Ok(Some(record)) => record,
+                Ok(None) => {
+                    if declared_record < search_start {
+                        return SeekableStep::OverCap(
+                            "the container's zip64 end-of-directory record lies past the 1 MiB seek cap",
+                        );
+                    }
+                    return SeekableStep::Rejected;
+                }
+                Err(_) => {
+                    return SeekableStep::BudgetExhausted(
+                        "end-of-directory candidates exceed this lane's signature-index budget",
+                    );
+                }
+            };
+            let bytes = index.bytes;
+            let (Some(disk), Some(disk_with), Some(on_this_disk), Some(count), Some(cd_offset)) = (
+                le32(bytes, record + 16),
+                le32(bytes, record + 20),
+                le64(bytes, record + 24),
+                le64(bytes, record + 32),
+                le64(bytes, record + 48),
+            ) else {
+                return SeekableStep::Rejected;
+            };
+            if disk != disk_with || on_this_disk > count {
+                return SeekableStep::Rejected;
+            }
+            if count == 0 {
+                return SeekableStep::Resolved(Vec::new());
+            }
+            if count > SNIFF_MAX_ZIP_ENTRIES {
+                return SeekableStep::OverCap(
+                    "the container's zip central directory exceeds the 100,000-entry seek cap",
+                );
+            }
+            let abs_record = win_base + record as u64;
+            let delta = abs_record - declared_record;
+            let Some(actual_cd_start) = cd_offset.checked_add(delta) else {
+                return SeekableStep::Rejected;
+            };
+            if count.saturating_mul(46) > len.saturating_sub(actual_cd_start) {
+                return SeekableStep::Rejected;
+            }
+            if actual_cd_start < win_base {
+                if actual_cd_start < min_allowed_start {
+                    return SeekableStep::OverCap(
+                        "the container's zip central directory lies past the 17 MiB seek cap",
+                    );
+                }
+                return SeekableStep::NeedRegion(actual_cd_start);
+            }
+            let cd_buf_pos = (actual_cd_start - win_base) as usize;
+            (count, cd_buf_pos, delta)
+        }
+    };
+
+    let bytes = index.bytes;
+    if records.saturating_mul(46) > bytes.len().saturating_sub(cd_buf_pos) as u64 {
+        return SeekableStep::Rejected;
+    }
+    let abs_cd_base = win_base + cd_buf_pos as u64;
+    if seen_dirs
+        .get(&(abs_cd_base, delta))
+        .is_some_and(|state| state.failed_at.is_some_and(|at| records >= at))
+    {
+        return SeekableStep::Rejected;
+    }
+    let mut parts = Vec::new();
+    let mut at = cd_buf_pos;
+    let mut failed_at: Option<u64> = None;
+    for idx in 0..records {
+        *walked_records = walked_records.saturating_add(1);
+        if *walked_records > max_total_records {
+            return SeekableStep::BudgetExhausted(
+                "end-of-directory candidates exceed this lane's central-directory audit budget",
+            );
+        }
+        match parse_cd_record(bytes, at, bytes.len(), delta) {
+            Some((next, part)) => {
+                parts.push(part);
+                at = next;
+            }
+            None => {
+                failed_at = Some(idx + 1);
+                break;
+            }
+        }
+    }
+    if let Some(at_idx) = failed_at {
+        let state = seen_dirs.entry((abs_cd_base, delta)).or_default();
+        state.failed_at = Some(state.failed_at.map_or(at_idx, |prev| prev.min(at_idx)));
+        return SeekableStep::Rejected;
+    }
+    SeekableStep::Resolved(parts)
 }
 
 /// One end-of-directory candidate, resolved the way the reader resolves
@@ -706,15 +1179,30 @@ impl<'a> EocdScanIndex<'a> {
             let Some(eocd_pos) = expected_locator.checked_add(20) else {
                 continue;
             };
-            let Some(ParsedEocd::Zip64 {
+            let Some(RawEocd::Zip64 {
                 locator,
                 locator_disk,
-                declared_start,
-            }) = parse_eocd_candidate(bytes, base, eocd_pos)
+                declared_record,
+            }) = parse_eocd_raw(bytes, eocd_pos)
             else {
                 continue;
             };
             debug_assert_eq!(locator, expected_locator);
+            let abs_locator = base.saturating_add(locator as u64);
+            if declared_record >= abs_locator {
+                continue;
+            }
+            let search_start = if base == 0 {
+                declared_record
+            } else {
+                declared_record.max(abs_locator.saturating_sub(SEEK_ZIP64_RECORD_CAP as u64))
+            };
+            let Some(declared_start) = search_start
+                .checked_sub(base)
+                .and_then(|v| usize::try_from(v).ok())
+            else {
+                continue;
+            };
             if record < declared_start {
                 continue;
             }
@@ -791,6 +1279,21 @@ fn zip64_record_matches_locator(
     (record as u64).saturating_add(base) >= count.saturating_mul(46).saturating_add(cd_offset)
 }
 
+/// Window-independent outcome of [`parse_eocd_raw`]: fixed EOCD fields and
+/// locator checks without translating input-absolute offsets into a window.
+enum RawEocd {
+    Zip32 {
+        on_this_disk: u64,
+        total: u64,
+        cd_offset: u64,
+    },
+    Zip64 {
+        locator: usize,
+        locator_disk: u32,
+        declared_record: u64,
+    },
+}
+
 /// Dispatch outcome of [`parse_eocd_candidate`]: either the zip32 ladder or the
 /// hard zip64 ladder with its locator already validated in buffer coordinates.
 enum ParsedEocd {
@@ -806,16 +1309,10 @@ enum ParsedEocd {
     },
 }
 
-/// Parse the fixed EOCD candidate at `eocd_pos` and apply the shared
-/// candidate- and locator-level acceptance checks in window coordinates
-/// (`base`).
-///
-/// Both [`resolve_eocd`] and [`EocdScanIndex::build_zip64_first_match`] call
-/// this helper so the direct and indexed paths share one acceptance gate.
-/// A zip64-capped candidate whose parseable locator fails `disks <= 1` or
-/// `declared_start < locator` returns `None` (hard rejection, no zip32
-/// fallback), matching the reader's ladder.
-fn parse_eocd_candidate(bytes: &[u8], base: u64, eocd_pos: usize) -> Option<ParsedEocd> {
+/// Parse the fixed EOCD candidate at `eocd_pos` and apply the window-
+/// independent acceptance checks shared by [`parse_eocd_candidate`],
+/// [`evaluate_seekable_candidate`], and [`EocdScanIndex::build_zip64_first_match`].
+fn parse_eocd_raw(bytes: &[u8], eocd_pos: usize) -> Option<RawEocd> {
     if !bytes
         .get(eocd_pos..eocd_pos.checked_add(ZIP_EOCD_SIG.len())?)?
         .starts_with(&ZIP_EOCD_SIG)
@@ -849,21 +1346,49 @@ fn parse_eocd_candidate(bytes: &[u8], base: u64, eocd_pos: usize) -> Option<Pars
         if disks > 1 {
             return None;
         }
-        let declared_start = usize::try_from(declared_record.checked_sub(base)?).ok()?;
-        if declared_start >= locator {
-            return None;
-        }
-        return Some(ParsedEocd::Zip64 {
+        return Some(RawEocd::Zip64 {
             locator,
             locator_disk,
-            declared_start,
+            declared_record,
         });
     }
-    Some(ParsedEocd::Zip32 {
+    Some(RawEocd::Zip32 {
         on_this_disk,
         total,
         cd_offset,
     })
+}
+
+/// Parse the fixed EOCD candidate at `eocd_pos` and apply the shared
+/// candidate- and locator-level acceptance checks in window coordinates
+/// (`base`).
+fn parse_eocd_candidate(bytes: &[u8], base: u64, eocd_pos: usize) -> Option<ParsedEocd> {
+    match parse_eocd_raw(bytes, eocd_pos)? {
+        RawEocd::Zip32 {
+            on_this_disk,
+            total,
+            cd_offset,
+        } => Some(ParsedEocd::Zip32 {
+            on_this_disk,
+            total,
+            cd_offset,
+        }),
+        RawEocd::Zip64 {
+            locator,
+            locator_disk,
+            declared_record,
+        } => {
+            let declared_start = usize::try_from(declared_record.checked_sub(base)?).ok()?;
+            if declared_start >= locator {
+                return None;
+            }
+            Some(ParsedEocd::Zip64 {
+                locator,
+                locator_disk,
+                declared_start,
+            })
+        }
+    }
 }
 
 /// Resolve one end-of-directory candidate at `pos` under the reader's own
@@ -1337,6 +1862,9 @@ pub(crate) enum BoundedPart {
     Ok(Vec<u8>),
     ExceedsCap,
     Unreadable,
+    /// The seekable reader itself failed, rather than the part proving
+    /// unreadable as ZIP bytes.
+    Io(std::io::Error),
 }
 
 /// Read one stored or deflated ZIP part into memory up to `cap` bytes,
@@ -1347,39 +1875,54 @@ pub(crate) fn read_zip_part_bounded(bytes: &[u8], part: &ZipPart<'_>, cap: usize
     };
     match part.method {
         0 => {
+            let want = part.compressed_size.min((cap as u64).saturating_add(1));
             if span.len() > cap {
                 BoundedPart::ExceedsCap
+            } else if (span.len() as u64) < want {
+                BoundedPart::Unreadable
             } else {
                 BoundedPart::Ok(span.to_vec())
             }
         }
-        8 => inflate_bounded(flate2::read::DeflateDecoder::new(span), cap),
+        8 => inflate_bounded(span, cap),
         _ => BoundedPart::Unreadable,
     }
 }
 
-/// [`read_zip_part_bounded`]'s file twin: read one stored or deflated part
+/// [`read_zip_part_bounded`]'s seekable twin: read one stored or deflated part
 /// through its LOCAL header (whose name/extra lengths can differ from the
 /// central record's, exactly as [`part_compressed_span`] reads them) by seeking
-/// the file the directory came from, into memory up to `cap` bytes and never
-/// trusting a declared size. Every unreadable header, encrypted part, or
-/// unsupported method is `Unreadable`, the sniff's "this part cannot help"
-/// answer.
-pub(crate) fn read_zip_part_from_file(
-    file: &mut std::fs::File,
+/// the reader the directory came from, into memory up to `cap` bytes and never
+/// trusting a declared size.
+///
+/// `len` is the container's opened length so genuinely truncated archive spans
+/// (extending past `len`) stay `Unreadable`, while a short read inside
+/// `0..len` (the file shrank after open) stays `Io(UnexpectedEof)`.
+pub(crate) fn read_zip_part_from_seekable<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    len: u64,
     part: &ZipPart<'_>,
     cap: usize,
 ) -> BoundedPart {
-    use std::io::{Read as _, Seek, SeekFrom};
+    use std::io::{Error, ErrorKind, Read as _, SeekFrom};
     if part.encrypted {
         return BoundedPart::Unreadable;
     }
-    if file.seek(SeekFrom::Start(part.header_start)).is_err() {
+    if part
+        .header_start
+        .checked_add(30)
+        .is_none_or(|end| end > len)
+    {
         return BoundedPart::Unreadable;
     }
+    if let Err(err) = reader.seek(SeekFrom::Start(part.header_start)) {
+        return BoundedPart::Io(err);
+    }
     let mut fixed = [0u8; 30];
-    if file.read_exact(&mut fixed).is_err() {
-        return BoundedPart::Unreadable;
+    if let Err(err) = reader.read_exact(&mut fixed) {
+        // The 30-byte header lay inside `0..len` at open time, so even
+        // `UnexpectedEof` here means the file shrank under the read.
+        return BoundedPart::Io(err);
     }
     let Some(offset) = local_header_data_offset(&fixed) else {
         return BoundedPart::Unreadable;
@@ -1387,18 +1930,32 @@ pub(crate) fn read_zip_part_from_file(
     let Some(data_start) = part.header_start.checked_add(offset as u64) else {
         return BoundedPart::Unreadable;
     };
-    if file.seek(SeekFrom::Start(data_start)).is_err() {
+    if data_start > len {
         return BoundedPart::Unreadable;
     }
     match part.method {
         0 => {
             // Stored: the inflated bytes are the compressed span, read
             // through the +1 sentinel that tells an over-cap part apart
-            // from one that merely fills the cap exactly.
-            let span = part.compressed_size.min(cap as u64 + 1);
-            let mut out = Vec::new();
-            if file.by_ref().take(span).read_to_end(&mut out).is_err() {
+            // from one that merely fills the cap exactly. A declared span that
+            // extends past `len` is genuinely truncated (`Unreadable`), while a
+            // short read inside `0..len` means the file shrank (`Io`).
+            let span = part.compressed_size.min((cap as u64).saturating_add(1));
+            if data_start.checked_add(span).is_none_or(|end| end > len) {
                 return BoundedPart::Unreadable;
+            }
+            if let Err(err) = reader.seek(SeekFrom::Start(data_start)) {
+                return BoundedPart::Io(err);
+            }
+            let mut out = Vec::new();
+            if let Err(err) = reader.by_ref().take(span).read_to_end(&mut out) {
+                return BoundedPart::Io(err);
+            }
+            if (out.len() as u64) < span {
+                return BoundedPart::Io(Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "the container is shorter than the length it was opened with",
+                ));
             }
             if out.len() > cap {
                 BoundedPart::ExceedsCap
@@ -1406,11 +1963,59 @@ pub(crate) fn read_zip_part_from_file(
                 BoundedPart::Ok(out)
             }
         }
-        8 => inflate_bounded(
-            flate2::read::DeflateDecoder::new(file.by_ref().take(part.compressed_size)),
-            cap,
-        ),
+        8 => {
+            if let Err(err) = reader.seek(SeekFrom::Start(data_start)) {
+                return BoundedPart::Io(err);
+            }
+            // Only the bytes inside `data_start..len` existed at open time.
+            // `ExpectedSpanReader` turns a premature EOF before that count into
+            // an environmental `Io(UnexpectedEof)` while delivering a clean
+            // `Ok(0)` at the end of the span so a genuinely truncated deflate
+            // payload inside an intact file remains `Unreadable`.
+            let expected = part.compressed_size.min(len - data_start);
+            let span = ExpectedSpanReader {
+                inner: reader.by_ref(),
+                remaining: expected,
+            };
+            inflate_bounded(span, cap)
+        }
         _ => BoundedPart::Unreadable,
+    }
+}
+
+/// Bounded reader over a byte range verified to exist within the file's opened
+/// length: returns `Ok(0)` once `remaining` bytes have been delivered, and
+/// surfaces an environmental `UnexpectedEof` if the underlying reader hits EOF
+/// earlier (meaning the file shrank after open).
+struct ExpectedSpanReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: std::io::Read> std::io::Read for ExpectedSpanReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let limit = usize::try_from(self.remaining)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        loop {
+            match self.inner.read(&mut buf[..limit]) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "the container is shorter than the length it was opened with",
+                    ));
+                }
+                Ok(n) => {
+                    self.remaining -= n as u64;
+                    return Ok(n);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
     }
 }
 
@@ -1418,8 +2023,36 @@ pub(crate) fn read_zip_part_from_file(
 /// `cap + 1` without trusting declared sizes. `compressed` is the part's
 /// compressed stream: a sliced span in memory, a bounded file read otherwise.
 fn inflate_bounded<R: std::io::Read>(compressed: R, cap: usize) -> BoundedPart {
+    use std::cell::Cell;
     use std::io::Read as _;
-    let mut capped = compressed.take((cap as u64).saturating_add(1));
+    use std::rc::Rc;
+
+    // flate2 uses overlapping error kinds for malformed deflate and for an
+    // underlying reader. Record which side failed instead of guessing from
+    // ErrorKind, so a reader's `Other` or `InvalidInput` stays an I/O error.
+    struct TrackReader<R> {
+        inner: R,
+        failed: Rc<Cell<bool>>,
+    }
+    impl<R: std::io::Read> std::io::Read for TrackReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.inner.read(buf) {
+                Err(err) if err.kind() != std::io::ErrorKind::Interrupted => {
+                    self.failed.set(true);
+                    Err(err)
+                }
+                result => result,
+            }
+        }
+    }
+
+    let failed = Rc::new(Cell::new(false));
+    let tracked = TrackReader {
+        inner: compressed,
+        failed: Rc::clone(&failed),
+    };
+    let decoder = flate2::read::DeflateDecoder::new(tracked);
+    let mut capped = decoder.take((cap as u64).saturating_add(1));
     let mut out = Vec::new();
     let mut scratch = [0u8; 8 * 1024];
     loop {
@@ -1432,6 +2065,7 @@ fn inflate_bounded<R: std::io::Read>(compressed: R, cap: usize) -> BoundedPart {
                 out.extend_from_slice(&scratch[..n]);
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if failed.get() => return BoundedPart::Io(e),
             Err(_) => return BoundedPart::Unreadable,
         }
     }

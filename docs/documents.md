@@ -2,7 +2,10 @@
 
 `tors.documents` converts document formats to GitHub-Flavored Markdown or plain
 text: PDF, the office and text formats (doc/docx, xls/xlsx, ppt/pptx, rtf,
-odt/ods/odp, epub, csv/tsv), Outlook `.msg` messages, and HTML. The whole
+odt/ods/odp, epub, csv/tsv), Outlook `.msg` messages, and HTML. It also answers
+two metadata questions over the same containers without converting them: which
+format these bytes are (`sniff`) and whether an office container carries macro
+evidence (`has_macros`, fail-closed). The whole
 read + sniff + convert pass runs inside `py.detach` — the capability-probing
 surfaces split it into two, the pre-read probe and the authoritative read,
 never holding the GIL for either — so the GIL stays free
@@ -80,7 +83,8 @@ to_markdown(path=None, data=None, format=None, backend="auto", pages=None,
             password=None, max_bytes=None, exclude_tags=None) -> tuple[Format, str]
 to_text(path=None, data=None, format=None, backend="auto", pages=None,
         password=None, max_bytes=None, exclude_tags=None) -> tuple[Format, str]
-sniff(data: bytes) -> Format | None
+sniff(data=None, *, path=None) -> Format | None
+has_macros(path=None, *, data=None) -> bool
 html_title(path=None, *, data=None, max_bytes=None, max_chars=None) -> str | None
 html_extract(path=None, *, data=None, exclude_tags=None, max_bytes=None,
              max_title_chars=None) -> HtmlExtractResult
@@ -147,8 +151,12 @@ The rules in brief:
   `Format` is what the conversion actually used, and the Excel family reports
   its container honestly: `"xls"` for OLE bytes, `"xlsx"` for a ZIP package,
   regardless of what the explicit name said.
-- `sniff(data)` answers the same content question standalone, over bytes alone
-  with no path: the mislabeled-download answer. It inspects ZIP packages via
+- `sniff(data=None, *, path=None)` answers the same content question
+  standalone: the mislabeled-download answer. Its `data` keeps the first
+  positional slot (the original spelling) and `path=` names a regular file
+  whose metadata is read instead of being loaded whole; neither consults an
+  extension or a name, so `sniff(path="evil.pdf")` on garbage bytes answers
+  `None` exactly as `sniff(data=raw)` does. It inspects ZIP packages via
   a bounded metadata-only preflight (central directory plus capped package
   metadata streams, never inflating full document payloads) and walks OLE
   container directory/FAT chains behind the pre-open 50,000-entry directory
@@ -156,6 +164,23 @@ The rules in brief:
   unrecognized content (including signature-less text such as non-CSV prose or
   JSON-lines), ZIP packages whose metadata exceeds the sniff caps, and OLE
   containers rejected by the pre-open directory guard.
+- `has_macros(path=None, *, data=None)` answers the security question: whether
+  an OOXML package, ODF package, or OLE2 compound file carries macro evidence.
+  `True` for a `vbaProject.bin` part, Word's `vbaData` part, an XLM macro
+  sheet, a macro content type in `[Content_Types].xml`, a macro relationship
+  type in `_rels/.rels` or the three fixed OOXML main-part relationship files,
+  an ODF `Basic/` or `Scripts/` entry or script/StarBasic declaration in
+  `META-INF/manifest.xml`, an OLE2 `Macros`/`_VBA_PROJECT_CUR` storage, a
+  corroborated `PROJECT`+`VBA` project, a Word 6.0/95 macro-text count, an
+  Excel `ObProj` record or macro/VBA-module sheet, or a PowerPoint
+  `VBAInfoAtom` naming a project. `False` for non-ZIP/non-OLE input, a valid
+  generic ZIP or CFB container without macro evidence, or an inspected office
+  container with none (including an empty `.docm`/`.xlsm`/`.pptm` or clean ODF
+  document). It fails closed: a corrupt, truncated, over-cap, or
+  encrypted-uninspectable ZIP or OLE2 container raises `ValueError`, never
+  `False`, and positive evidence is read first so a damaged auxiliary part
+  cannot hide a declared project. It reads metadata only, so a 500 MiB file
+  costs metadata-sized reads.
 - `pdf_extract` returns `(per_page_plain_text, whole_document_markdown)` from
   one pass over one open document; the parse is paid once for both outputs.
   An image-only page is an empty string, not an error; routing is the
@@ -1368,16 +1393,18 @@ loop's turn.
 
 ## Async and the GIL
 
-`tors.documents.aio` gives the eighteen input-scaling functions (`to_markdown`,
-`to_text`, `html_extract`, `html_title`, `pdf_extract`, `pdf_page_count`,
-`pdf_page_labels`, `pdf_page_markdown`, `pdf_page_text`, `pdf_security`,
-`pdf_classify`, `pdf_link_uris`,
+`tors.documents.aio` gives the twenty input-scaling functions (`to_markdown`,
+`to_text`, `sniff`, `has_macros`, `html_extract`, `html_title`, `pdf_extract`,
+`pdf_page_count`, `pdf_page_labels`, `pdf_page_markdown`, `pdf_page_text`,
+`pdf_security`, `pdf_classify`, `pdf_link_uris`,
 `page_geometry`, `page_layout`, `page_tables`, `page_images`,
 `page_text_chars`, `document_structure`)
 their `asyncio.to_thread` twins: same signatures, same discipline as
 [`tors.aio`](async.md) (an unconditional thread hop, never a size-based
-branch). `sniff` stays sync-only: its cost is a container parse, but it
-remains a single short native pass a sync caller runs directly.
+branch). `sniff` and `has_macros` are wrapped like the rest: on `path=` both
+open a file and seek through container metadata, while on `data=` both run a
+bounded in-memory pass wrapped for surface symmetry (on small in-memory
+payloads the thread hop can exceed the native pass).
 
 Every function runs its whole native pass (file read, format sniff, engine
 conversion, and `to_text`'s strip) inside `py.detach` (the capability-probing

@@ -54,7 +54,7 @@ resolves this wheel; the matching versions install side by side.
   surface is, the engine table, and why the split into two wheels
 - [The full API reference](https://azx-pbc-oss.github.io/tors/api/#torsdocuments):
   the conversion pair (`to_markdown`/`to_text`), format sniffing (`sniff`),
-  and the HTML lane (`html_title`/`html_extract`), the PDF-only
+  macro detection (`has_macros`), and the HTML lane (`html_title`/`html_extract`), the PDF-only
   probes
   (`pdf_extract`/`pdf_page_count`/`pdf_page_labels`/`pdf_page_markdown`/`pdf_page_text`/`pdf_security`/`pdf_classify`/`pdf_link_uris`),
   the geometry probes

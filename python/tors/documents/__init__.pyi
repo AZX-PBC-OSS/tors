@@ -1098,19 +1098,48 @@ def html_title(
     before the read or copy; a ``path=`` read under ``None`` is bounded
     by the HTML lane's 32 MiB default ceiling. Runs GIL-free."""
 
-def sniff(data: bytes) -> Format | None:
-    """The content-marker format detector over bytes alone: what a
-    content-sniffed ``to_markdown`` call (without an explicit ``format=``
-    override) would resolve ``data`` to with no path and no extension
-    (including UTF-8, UTF-16LE, and UTF-16BE BOM-prefixed HTML documents,
-    where UTF-16 marker detection inspects the first 2,048 bytes / 1,024
-    code units after the BOM while preserving the no-fragment rule).
-    ZIP packages are inspected via a bounded metadata-only preflight and
-    OLE containers walk their directory/FAT chain behind a pre-open
+def has_macros(
+    path: str | os.PathLike[str] | None = ...,
+    *,
+    data: bytes | None = ...,
+) -> bool:
+    """The fail-closed macro detector for OOXML, ODF, and OLE2 containers:
+    ``True`` for OOXML's ``vbaProject.bin``, Word's ``vbaData`` part, XLM
+    macro sheets, a macro content type in ``[Content_Types].xml`` or macro
+    relationship type in ``_rels/.rels`` or the three fixed main-part
+    relationship files; for ODF's ``Basic/`` or ``Scripts/`` entries or
+    script/StarBasic declarations in ``META-INF/manifest.xml``; and for
+    OLE2's macro storages, a corroborated project, a Word 6.0/95 macro-text
+    count, an Excel ``ObProj``/macro sheet, or a PowerPoint ``VBAInfoAtom``
+    naming a project. ``False`` for non-ZIP/non-OLE input, a valid generic
+    ZIP or CFB container without macro evidence, or an inspected office
+    container with none (including an empty ``.docm``/``.xlsm``/``.pptm``
+    or clean ODF document). A corrupt, truncated, over-cap, or
+    encrypted-uninspectable ZIP or OLE2 container raises ``ValueError``,
+    never ``False``; inspection is non-recursive (embedded documents and
+    attachments are not opened); a bare ``bytes``/``bytearray``/
+    ``memoryview`` path is a ``TypeError`` naming ``data=``. Reads metadata
+    only. Runs GIL-free."""
+
+def sniff(
+    data: bytes | None = ...,
+    *,
+    path: str | os.PathLike[str] | None = ...,
+) -> Format | None:
+    """The content-marker format detector: what a content-sniffed
+    ``to_markdown`` call (without an explicit ``format=`` override) would
+    resolve these bytes to from content alone, never from a name or an
+    extension (including UTF-8, UTF-16LE, and UTF-16BE BOM-prefixed HTML
+    documents, where UTF-16 marker detection inspects the first 2,048 bytes
+    / 1,024 code units after the BOM while preserving the no-fragment
+    rule). ZIP packages are inspected via a bounded metadata-only preflight
+    and OLE containers walk their directory/FAT chain behind a pre-open
     50,000-entry directory guard before opening. ``None`` covers
     unrecognized content (including declined shapes such as JSON-lines),
     ZIP packages whose metadata exceeds the sniff caps, and OLE containers
-    rejected by the pre-open directory guard. Runs GIL-free."""
+    rejected by the pre-open directory guard. ``data`` is the bytes, or
+    ``path`` names a regular file whose metadata is read instead of being
+    loaded whole. Runs GIL-free."""
 
 def pdf_classify(
     path: str | os.PathLike[str] | None = None,

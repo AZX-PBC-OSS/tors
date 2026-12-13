@@ -27,9 +27,11 @@ pins:
   payload from ``tors_documents``: the one line that is the two-wheel
   split). Everything else (classes, enum members, signatures, every
   inner docstring) must be identical.
-- The sync-only rule, stub side: ``sniff`` present in both package stubs,
-  absent from both aio stubs (the runtime side of the same rule is pinned
-  by the engines suite's aio gate).
+- ``sniff`` and ``has_macros`` are part of the surface on both lanes: both
+  package stubs declare them and both aio stubs carry their awaitable
+  twins, because a ``sniff(path=...)`` call opens a file and seeks through a
+  container's metadata exactly like every other wrapped entry (the runtime
+  side of the same rule is pinned by the engines suite's aio gate).
 
 Skipped loudly when the payload wheel is not built: this guard compares
 the payload's stubs against the payload's live surface, so without the
@@ -365,25 +367,22 @@ def test_the_shim_stubs_mirror_the_payload_stubs_modulo_the_documented_deltas(
         )
 
 
-def test_sniff_is_package_only_in_the_stubs_as_it_is_at_runtime() -> None:
-    """The sync-only rule, stub side: sniff's marker scan is
-    microsecond-scale, so neither aio stub carries it; and both package
-    stubs must (it is the surface's cheapest entry point and the bytes
-    pipeline's first step). The runtime side of the same rule is pinned by
-    the engines suite's aio gate (``"sniff" not in aio.__all__`` on both
-    modules)."""
-    for stub in (_PAYLOAD_STUB, _SHIM_STUB):
-        assert "sniff" in _stub_functions(stub), f"{stub}: sniff missing from the package stub"
-    for stub in (_PAYLOAD_AIO_STUB, _SHIM_AIO_STUB):
-        assert "sniff" not in _stub_functions(stub), f"{stub}: sniff must stay sync-only"
+def test_sniff_appears_in_both_package_and_both_aio_stubs() -> None:
+    """``sniff`` is part of the surface on both lanes: both package stubs
+    declare it, and both aio stubs carry its awaitable twin, because a
+    ``sniff(path=...)`` call opens a file and seeks through a container's
+    metadata exactly like every other wrapped entry. The runtime side of the
+    same rule is pinned by the engines suite's aio gate."""
+    for stub in (_PAYLOAD_STUB, _SHIM_STUB, _PAYLOAD_AIO_STUB, _SHIM_AIO_STUB):
+        assert "sniff" in _stub_functions(stub), f"{stub}: sniff missing"
 
 
-def test_every_non_sniff_sync_function_has_an_aio_twin() -> None:
+def test_every_sync_function_has_an_aio_twin() -> None:
     """Derive the required async surface directly from the live sync
     exports rather than trusting ``aio.__all__`` to stay in sync by hand:
-    every public function in ``tors_documents.__all__`` except the
-    microsecond-scale ``sniff`` must appear as a coroutine twin in both
-    ``tors_documents.aio.__all__`` and ``tors.documents.aio.__all__``."""
+    every public function in ``tors_documents.__all__`` must appear as a
+    coroutine twin in both ``tors_documents.aio.__all__`` and
+    ``tors.documents.aio.__all__``."""
     from tors.documents import aio as shim_aio
 
     sync_functions = {
@@ -391,8 +390,8 @@ def test_every_non_sniff_sync_function_has_an_aio_twin() -> None:
         for name in tors_documents.__all__
         if inspect.isfunction(getattr(tors_documents, name))
     }
-    expected_aio = sync_functions - {"sniff"}
-    assert expected_aio, "expected live sync functions on tors_documents"
+    assert sync_functions, "expected live sync functions on tors_documents"
+    expected_aio = sync_functions
     assert set(payload_aio.__all__) == expected_aio, (
         f"tors_documents.aio.__all__ drifted from sync functions: "
         f"missing {sorted(expected_aio - set(payload_aio.__all__))}; "

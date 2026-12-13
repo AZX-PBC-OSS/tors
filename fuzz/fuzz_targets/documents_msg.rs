@@ -30,8 +30,9 @@
 
 use libfuzzer_sys::fuzz_target;
 use tors::documents_impl::{
-    Backend, ConvertOptions, StructureOptions, StructurePayload, document_structure, page_geometry,
-    page_images, page_layout, page_tables, page_text_chars, sniff, to_markdown_with, to_text_with,
+    Backend, ConvertOptions, StructureOptions, StructurePayload, document_structure, has_macros,
+    page_geometry, page_images, page_layout, page_tables, page_text_chars, sniff, to_markdown_with,
+    to_text_with,
 };
 use tors::msg_impl::{self, MsgStructure};
 use tors::pdf_impl::ImageDecode;
@@ -59,9 +60,10 @@ fuzz_target!(|data: &[u8]| {
 /// Sniffing, both conversions, the structure payload, and the geometry probes
 /// over arbitrary bytes.
 fn check_container_surfaces(data: &[u8]) {
-    // Sniffing is the one surface that sees bytes of every format; exercise it
-    // on every mutant to ensure it never panics.
+    // Sniffing and macro detection see bytes of every format; exercise both
+    // on every mutant to ensure neither panics.
     let _ = sniff(data);
+    let _ = has_macros(data);
 
     let markdown = to_markdown_with(
         data.to_vec(),

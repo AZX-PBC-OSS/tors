@@ -36,7 +36,7 @@ What this gate pins:
   lanes and from an explicit ``format="msg"``.
 - the async twins: ``tors.documents.aio`` and ``tors_documents.aio``
   carry every msg surface through the existing thread hop with the same
-  answers as the sync spellings, and ``sniff`` stays sync-only.
+  answers as the sync spellings; ``sniff`` and ``has_macros`` have twins too.
 - GIL release: a 10 ms asyncio heartbeat stays responsive while a
   substantial message converts (``to_markdown``) and while a
   structure-dense message is extracted (``document_structure``) in a
@@ -1138,12 +1138,16 @@ class TestMsgAsyncParity:
         assert answers["chars"] == page_text_chars(data=raw)
         assert shim_aio.page_geometry is payload_aio.page_geometry
 
-    def test_sniff_stays_sync_only(self) -> None:
-        """A single short native pass does not earn the thread hop: neither
-        aio module carries ``sniff``."""
-        assert not hasattr(payload_aio, "sniff")
-        assert not hasattr(shim_aio, "sniff")
+    def test_sniff_and_has_macros_have_awaitable_twins(self) -> None:
+        """Both metadata entries take a ``path=`` and open a file, the same
+        input-scaling work every wrapped entry pays for: both lanes carry
+        their awaitable twins, and the sync names are the payload's."""
+        for name in ("sniff", "has_macros"):
+            assert hasattr(payload_aio, name), name
+            assert hasattr(shim_aio, name), name
+            assert getattr(payload_aio, name) is getattr(shim_aio, name), name
         assert documents.sniff is tors_documents.sniff
+        assert documents.has_macros is tors_documents.has_macros
 
 
 # --- the fixture builder's large-container shape -----------------------------

@@ -35,7 +35,9 @@ from __future__ import annotations
 import asyncio
 import random
 import threading
+import time
 import zipfile
+from collections.abc import Callable
 from enum import StrEnum
 from pathlib import Path
 
@@ -88,6 +90,7 @@ else:
     from tors_documents import (
         NeedsOcrError,
         document_structure,
+        has_macros,
         page_geometry,
         pdf_classify,
         pdf_extract,
@@ -1302,6 +1305,86 @@ def test_to_text_on_a_big_csv_keeps_the_event_loop_at_heartbeat_granularity(
     asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
 
 
+def _calibrate_gil_batch_reps(call: Callable[[], object], target_s: float = 0.25) -> int:
+    """Size a path-probe batch well above the 10ms asyncio heartbeat floor so a
+    clean py.detach call is not mathematically forced over the 30% ratio budget
+    on fast runners while a lost detach still blocks the full ~250ms wall."""
+    # Warm the OS page cache before measuring per-call time so calibration does
+    # not underestimate reps on cold-cache runs.
+    call()
+    probe_reps = 10
+    start = time.perf_counter()
+    for _ in range(probe_reps):
+        call()
+    per_call = max((time.perf_counter() - start) / probe_reps, 1e-4)
+    return min(2_000, max(30, int(target_s / per_call)))
+
+
+@pytest.mark.timing
+def test_sniff_path_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
+    tmp_path: Path,
+) -> None:
+    """The path-lane GIL-release claim for sniff(path=...): the regular-file
+    gate, bounded central-directory region read, and metadata part reads run
+    under py.detach, so a batch of path sniffs over a multi-megabyte central
+    directory keeps the 10ms heartbeat alive."""
+    from test_gil_release import _assert_loop_stays_responsive
+
+    path = tmp_path / "many_entries.docx"
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as archive:
+        archive.writestr(
+            "[Content_Types].xml",
+            b'<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/'
+            b'package/2006/content-types"><Override PartName="/word/document.xml" '
+            b'ContentType="application/vnd.openxmlformats-officedocument.'
+            b'wordprocessingml.document.main+xml"/></Types>',
+        )
+        archive.writestr("word/document.xml", b"<w:document/>")
+        for index in range(25_000):
+            archive.writestr(f"filler/entry_{index:05d}.txt", b"")
+    assert sniff(path=path) == "docx"
+
+    reps = _calibrate_gil_batch_reps(lambda: sniff(path=path))
+
+    def op() -> None:
+        for _ in range(reps):
+            sniff(path=path)
+
+    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
+
+
+@pytest.mark.timing
+def test_has_macros_path_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
+    tmp_path: Path,
+) -> None:
+    """The path-lane GIL-release claim for has_macros(path=...): the regular-file
+    gate, bounded directory walk, and metadata XML inspection run under
+    py.detach, so a batch of path inspections keeps the 10ms heartbeat alive."""
+    from test_gil_release import _assert_loop_stays_responsive
+
+    path = tmp_path / "many_entries_clean.docx"
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as archive:
+        archive.writestr(
+            "[Content_Types].xml",
+            b'<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/'
+            b'package/2006/content-types"><Override PartName="/word/document.xml" '
+            b'ContentType="application/vnd.openxmlformats-officedocument.'
+            b'wordprocessingml.document.main+xml"/></Types>',
+        )
+        archive.writestr("word/document.xml", b"<w:document/>")
+        for index in range(25_000):
+            archive.writestr(f"filler/entry_{index:05d}.txt", b"")
+    assert has_macros(path) is False
+
+    reps = _calibrate_gil_batch_reps(lambda: has_macros(path))
+
+    def op() -> None:
+        for _ in range(reps):
+            has_macros(path)
+
+    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
+
+
 @pytest.mark.parametrize("kind", ("pdf_two_page", "docx_rich", "html_rich"), ids=lambda kind: kind)
 def test_concurrent_text_conversions_are_identical(tmp_path: Path, kind: str) -> None:
     """8 threads, one to_text each over the same file: with the GIL
@@ -1445,10 +1528,9 @@ class TestPayloadAdversarialSurface:
             to_markdown(path, backend="")
 
     def test_sniff_refuses_str_and_answers_none_for_unmarked_bytes(self) -> None:
-        """sniff's input contract is bytes: a str is a TypeError (the
-        pyo3 extraction's own refusal: acceptable because there is only
-        one bytes-ish argument to blame), and empty or BOM-only bytes are
-        not errors but None (the content names no format)."""
+        """sniff's positional data argument expects bytes: a str is refused by
+        shared source validation with a TypeError naming bytes, and empty or
+        BOM-only bytes are not errors but None (the content names no format)."""
         with pytest.raises(TypeError, match="bytes"):
             sniff("string")
         assert sniff(b"") is None
@@ -1462,7 +1544,11 @@ class TestPayloadAdversarialSurface:
         mapping raises IsADirectoryError/FileNotFoundError where the
         pre-fix wheel raised a plain OSError with the errno buried in
         the message."""
-        from tors_documents import pdf_link_uris
+        import asyncio
+        import sys
+
+        from tors_documents import aio as payload_aio
+        from tors_documents import has_macros, pdf_link_uris
 
         for convert in (
             to_markdown,
@@ -1473,17 +1559,21 @@ class TestPayloadAdversarialSurface:
             pdf_page_markdown,
             pdf_page_text,
             pdf_link_uris,
+            has_macros,
+            lambda p: sniff(path=p),
+            lambda p: asyncio.run(payload_aio.has_macros(p)),
+            lambda p: asyncio.run(payload_aio.sniff(path=p)),
         ):
             with pytest.raises(OSError):
                 convert(str(tmp_path))
-            with pytest.raises(OSError):
+            with pytest.raises(FileNotFoundError):
                 convert(str(tmp_path / "nope.pdf"))
-        import sys
 
-        with pytest.raises(OSError) as excinfo:
-            to_markdown(str(tmp_path))
-        if sys.platform == "linux":  # EISDIR: the matched OSError subclass (probed)
-            assert isinstance(excinfo.value, IsADirectoryError)
+        for call in (to_markdown, has_macros, lambda p: sniff(path=p)):
+            with pytest.raises(OSError) as excinfo:
+                call(str(tmp_path))
+            if sys.platform == "linux":  # EISDIR: the matched OSError subclass (probed)
+                assert isinstance(excinfo.value, IsADirectoryError)
 
     def test_lone_surrogate_path_is_a_value_error_naming_path(self) -> None:
         """A path with a lone surrogate (a filename that escaped a
@@ -1564,18 +1654,17 @@ class TestPayloadAdversarialSurface:
             assert member == member.value
             assert cls(member.value) is member
 
-    def test_aio_returns_the_typed_surface_and_sniff_stays_sync_only(self, tmp_path: Path) -> None:
+    def test_aio_returns_the_typed_surface_and_wraps_every_function(self, tmp_path: Path) -> None:
         """aio parity: the async spellings wrap the typed wrappers, so
         asyncio.run(aio.to_markdown(...)) resolves a Format member too;
         the kwargs forward through the thread hop unchanged: pages=
         selects the same page subset the sync call selects,
         byte-identical (the forwarding pin beyond the path/data/password
-        trio the other aio gates cover); and sniff has no async twin in
-        either the payload's aio or the base shim's re-export, per the
-        house rule that the thread hop must pay for itself (sniff is a
-        single short, bounded native pass—metadata-only ZIP preflight
-        and pre-open OLE directory guard—so it stays sync-only: no
-        awaitable spelling ships)."""
+        trio the other aio gates cover). The metadata entries (
+        ``sniff`` and ``has_macros``) carry awaitable twins as well:
+        both take a ``path=`` and open a file, the same input-scaling
+        work every wrapped entry pays for, and each twin answers exactly
+        what its sync call answers."""
         from tors_documents import Format
         from tors_documents import aio as payload_aio
 
@@ -1583,13 +1672,19 @@ class TestPayloadAdversarialSurface:
 
         path = materialize_engine(tmp_path, "pdf_two_page")
         expected_page = to_markdown(path, pages=[1])
+        document = materialize_engine(tmp_path, "docx_rich")
         for aio_module in (payload_aio, shim_aio):
             resolved, markdown = asyncio.run(aio_module.to_markdown(path))
             assert resolved is Format.PDF
             assert "first page line" in markdown
             assert asyncio.run(aio_module.to_markdown(path, pages=[1])) == expected_page
-            assert "sniff" not in aio_module.__all__
-            assert not hasattr(aio_module, "sniff")
+            assert "sniff" in aio_module.__all__
+            assert "has_macros" in aio_module.__all__
+            assert asyncio.run(aio_module.sniff(path=document)) is Format.DOCX
+            assert asyncio.run(aio_module.sniff(data=Path(document).read_bytes())) == sniff(
+                data=Path(document).read_bytes()
+            )
+            assert asyncio.run(aio_module.has_macros(document)) is has_macros(document)
 
     def test_payload_version_matches_the_installed_wheel(self) -> None:
         """tors_documents.__version__ is baked from the crate's
