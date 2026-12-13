@@ -71,6 +71,7 @@ class TestCoverage:
         ``truncate_ellipsis`` sibling already is. Each must be an awaitable
         twin here, not a documented exclusion."""
         heavy = (
+            "decode_auto",
             "get_close_matches",
             "is_grounded",
             "jaro",
@@ -120,7 +121,10 @@ class TestStubFreshness:
         source = (
             Path(__file__).resolve().parent.parent / "python" / "tors" / "__init__.pyi"
         ).read_text(encoding="utf-8")
-        expected, _count = gen_aio_stub._translate(source, frozenset(tors.aio._WRAPPED))  # noqa: SLF001
+        expected, count = gen_aio_stub._translate(source, frozenset(tors.aio._WRAPPED))  # noqa: SLF001
+        assert count == len(tors.aio._WRAPPED), (
+            "an overload set is one wrapped function, not one function per @overload def"
+        )
         assert _PYI.read_text(encoding="utf-8") == expected, (
             "python/tors/aio.pyi is stale: run "
             "`uv run --no-sync python tools/gen_aio_stub.py` and commit it with "
@@ -220,6 +224,9 @@ class TestAwaitCorrectness:
             ("normalize", ("line one  \n\n\nline two\r\n",), {}),
             ("finalize", ("line one  \n\n\nline two\r\n",), {}),
             ("decode_utf8", ("Café".encode(),), {}),
+            ("decode_auto", (b"Caf\xc3\xa9",), {}),
+            ("decode_auto", (b"\xff\xfeh\x00i\x00",), {"return_encoding": True}),
+            ("decode_auto", (b"hello \x81",), {"errors": "replace"}),
             ("finalize_utf8", (b"line one  \n\n",), {}),
             ("decode_utf16", ("hi".encode("utf-16"),), {}),
             ("b64_encode_bytes", (b"hello world",), {}),
@@ -311,6 +318,13 @@ class TestAwaitCorrectness:
         async def run() -> None:
             with pytest.raises(UnicodeEncodeError, match="surrogates not allowed"):
                 await tors.aio.strip_accents("a\ud800b")
+
+        asyncio.run(run())
+
+    def test_awaiting_decode_auto_propagates_the_strict_unicode_decode_error(self) -> None:
+        async def run() -> None:
+            with pytest.raises(UnicodeDecodeError, match="truncated data"):
+                await tors.aio.decode_auto(b"\xff\xfe\x00\x00A\x00\x00\x00B")
 
         asyncio.run(run())
 

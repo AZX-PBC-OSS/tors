@@ -9,7 +9,7 @@ and checked against the sync stub by ``tests/test_aio.py``.
 """
 
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
-from typing import Any, Literal
+from typing import Any, Literal, overload
 
 from tors import (
     CandidatePairs,
@@ -112,6 +112,22 @@ async def strip_html_tags(
 async def grapheme_count(text: str) -> int: ...
 async def word_bounds(text: str) -> list[tuple[int, int]]: ...
 async def sentence_bounds(text: str) -> list[tuple[int, int]]: ...
+@overload
+async def decode_auto(
+    raw: bytes,
+    *,
+    errors: Literal["strict", "replace"] = "strict",
+    tld: str | None = None,
+    return_encoding: Literal[False] = False,
+) -> str: ...
+@overload
+async def decode_auto(
+    raw: bytes,
+    *,
+    errors: Literal["strict", "replace"] = "strict",
+    tld: str | None = None,
+    return_encoding: Literal[True],
+) -> tuple[str, str]: ...
 async def decode_utf8(raw: bytes, *, errors: Literal["strict", "replace"] = "strict") -> str: ...
 async def finalize_utf8(
     raw: bytes, *, errors: Literal["strict", "replace"] = "strict"

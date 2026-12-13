@@ -7,16 +7,17 @@ use pyo3::{Py, PyAny};
 
 use crate::{b64_impl, decode_impl, finalize_impl, utf8_impl, utf16_impl};
 
-/// The `errors=` parameter's two accepted spellings, shared by `decode_utf8` and
-/// `finalize_utf8`. Anything else is a `ValueError`, following the
+/// The `errors=` parameter's two accepted spellings, shared by the byte-codec
+/// family (`decode_utf8`, `finalize_utf8`, `decode_utf16`, and
+/// `encoding::decode_auto`). Anything else is a `ValueError`, following the
 /// closed-set-of-strings convention of `unicodedata.normalize` ("invalid
 /// normalization form"), pinned in tests/test_decode_utf8.py::TestErrorsParameterContract.
-enum ErrorsMode {
+pub(crate) enum ErrorsMode {
     Strict,
     Replace,
 }
 
-fn parse_errors_mode(errors: &str) -> PyResult<ErrorsMode> {
+pub(crate) fn parse_errors_mode(errors: &str) -> PyResult<ErrorsMode> {
     match errors {
         "strict" => Ok(ErrorsMode::Strict),
         "replace" => Ok(ErrorsMode::Replace),

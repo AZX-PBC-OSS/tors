@@ -2812,6 +2812,8 @@ there is no ground truth here: this is a heuristic guesser, not a validator, and
 always returns some codec name rather than raising for well-formedness reasons. The
 intended pipeline: call `utf8_is_valid` first, and only reach for `detect_encoding`
 on the bytes that already failed that check, then decode with the returned name.
+`tors.decode_auto` ships that whole ladder (BOM, then UTF-8, then this guess) as one
+call when all you need is the text.
 
 The returned name is a Python `bytes.decode()`-usable codec name: mostly the WHATWG
 Encoding Standard label `chardetng` reports (`"windows-1252"`, `"Shift_JIS"`,
@@ -2831,6 +2833,86 @@ shouldn't crash over a hint spelled the normal way).
 tors.detect_encoding("Café".encode("windows-1252"))
 # "windows-1252"
 ```
+
+## `tors.decode_auto`
+
+```python
+@overload
+def decode_auto(
+    raw: bytes,
+    *,
+    errors: Literal["strict", "replace"] = "strict",
+    tld: str | None = None,
+    return_encoding: Literal[False] = False,
+) -> str: ...
+@overload
+def decode_auto(
+    raw: bytes,
+    *,
+    errors: Literal["strict", "replace"] = "strict",
+    tld: str | None = None,
+    return_encoding: Literal[True],
+) -> tuple[str, str]: ...
+```
+
+Decode bytes whose encoding is not known up front: the `utf8_is_valid` →
+`detect_encoding` → `bytes.decode` pipeline as one GIL-released call, over a
+precedence ladder rather than a guess on every input.
+
+1. A leading BOM wins and is stripped. Four-byte markers first (`FF FE 00 00`
+little-endian, `00 00 FE FF` big-endian UTF-32), then `EF BB BF` (UTF-8), then
+`FF FE`/`FE FF` (UTF-16). The four-byte markers have to be checked first because
+`FF FE 00 00` also starts with the UTF-16LE marker.
+2. Otherwise valid UTF-8 decodes zero-copy as `"UTF-8"`. Pure 7-bit ISO-2022-JP
+lands here as ASCII/UTF-8: escape sequences only mean anything after a codec has
+been chosen, and unambiguous bytes are never second-guessed.
+3. Otherwise `chardetng` guesses over a bounded 64 KiB window and `encoding_rs`
+decodes as the guessed codec. The detector's guess is bounded; decoding and
+materializing the full input remain linear in its size.
+
+`return_encoding=True` answers `(text, encoding)`, where `encoding` is the same
+canonical label `detect_encoding` reports (`"UTF-8"`, `"UTF-16LE"`,
+`"UTF-16BE"`, `"UTF-32LE"`, `"UTF-32BE"`, or a WHATWG label such as
+`"windows-1252"` / `"Shift_JIS"`), always a valid `bytes.decode()` codec name.
+The default answers just the text. `tld` is the same optional language hint
+`detect_encoding` takes, applied only on the heuristic tier. A BOM is always
+stripped from the output; there is no flag to keep it.
+
+Strict mode (the default) raises a real `UnicodeDecodeError`: `.encoding` is the
+label the chosen tier reports, `.object` equals the bytes you passed (pyo3
+stores a copy of them, the same value CPython's own decoder sets), and
+`.start`/`.end` are the failing span in your coordinates, a stripped BOM
+included. The BOM tiers carry CPython's exact reason strings
+(`"truncated data"`, `"unexpected end of data"`, `"illegal UTF-16 surrogate"`,
+`"illegal encoding"`, `"code point in surrogate code point range(0xd800, 0xe000)"`,
+`"code point not in range(0x110000)"`, and the UTF-8 shapes); the heuristic tier
+reports `"invalid byte sequence"`, because CPython has no single reason for "the
+guessed codec rejected these bytes" and the exact span is the information that
+matters. `errors="replace"` emits U+FFFD and keeps decoding; an `errors` value
+outside `{"strict", "replace"}` raises `ValueError`.
+
+Tier 3 follows WHATWG's `encoding_rs` mappings, not CPython's per-codec
+malformed-byte tables. For example, `decode_auto(b"hello \x81")` returns
+`"hello \x81"` with the label `"windows-1252"`, whereas
+`b"hello \x81".decode("windows-1252")` raises `UnicodeDecodeError` for that
+undefined byte. The returned label is always registry-valid, but replaying it
+through the stdlib is not guaranteed to reproduce tier-3 text or error
+behaviour on such bytes.
+
+The argument contract matches the bytes-in surface (exactly `bytes`;
+`bytearray`/`memoryview`/`str` raise `TypeError`), and `return_encoding` is a
+strict `bool`.
+
+```python
+tors.decode_auto(b"\xff\xfeh\x00i\x00")
+# "hi"
+tors.decode_auto(b"\xff\xfe\x00\x00" + "A".encode("utf-32-le"), return_encoding=True)
+# ('A', 'UTF-32LE')
+tors.decode_auto("naïve café €".encode("windows-1252"))
+# "naïve café €"
+```
+
+**Async**: `await tors.aio.decode_auto(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
 
 ## `tors.diff_opcodes`
 

@@ -1,5 +1,5 @@
 //! `detect_encoding` never panics on arbitrary bytes and never disagrees
-//! with the crate's own UTF-8 soundness relationship: a `utf-8` verdict on
+//! with the crate's own UTF-8 soundness relationship: a `"UTF-8"` verdict on
 //! input that `decode_strict` rejects is the one impossible answer (the
 //! detector claims the bytes ARE utf-8; the decoder is the authority on
 //! that same question). The verdict space is closed (the detector returns
@@ -21,7 +21,7 @@ fuzz_target!(|data: &[u8]| {
     let utf8_is_valid = tors::utf8_impl::is_valid(data);
     for tld in TLDS {
         let verdict = tors::encoding_impl::detect(data, tld);
-        if verdict == "utf-8" {
+        if verdict == "UTF-8" {
             assert!(
                 utf8_is_valid,
                 "detect_encoding claimed utf-8 on invalid UTF-8: tld={tld:?} data={data:?}"

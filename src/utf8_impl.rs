@@ -5,18 +5,26 @@
 //! the std implementation in its own test suite; the crate-side parity test
 //! below re-pins it over every ill-formed class this repo's decoder contract
 //! names). It uses a SIMD scan instead of the std decoder's byte-at-a-time
-//! loop, and returns a `bool`: no error classification, no exception
-//! construction. The caller asked a yes/no question and pays for exactly that.
+//! loop. `as_str` keeps its borrowed `&str` answer for zero-copy decoding,
+//! while `is_valid` exposes only the boolean: neither path performs error
+//! classification or exception construction.
 //!
 //! Pure Rust, no pyo3 types: the criterion bench (benches/utf8.rs) drives this
-//! path directly; the pyo3 wrapper in `lib.rs` adds only the zero-copy
-//! `PyBytes` argument borrow (see the crate GIL model there).
+//! path directly; the pyo3 wrapper in `src/py/codec.rs` adds only the
+//! zero-copy `PyBytes` argument borrow (see the crate GIL model in `lib.rs`).
+
+/// `raw` as a `&str` when it is well-formed UTF-8: one SIMD scan, no error
+/// classification and no allocation. This is the zero-copy view
+/// `decode_auto`'s fast path borrows and the question `is_valid` answers.
+pub fn as_str(raw: &[u8]) -> Option<&str> {
+    simdutf8::basic::from_utf8(raw).ok()
+}
 
 /// Is `raw` well-formed UTF-8: the boolean the stdlib has no primitive for
 /// (its only spelling is decode-and-catch, which materializes the decoded
 /// `str` on the yes path and pays exception flow on the no path).
 pub fn is_valid(raw: &[u8]) -> bool {
-    simdutf8::basic::from_utf8(raw).is_ok()
+    as_str(raw).is_some()
 }
 
 #[cfg(test)]

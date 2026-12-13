@@ -164,6 +164,24 @@ async def decodes_url_safe_without_blocking_the_loop() -> bytes:
 
 assert asyncio.run(decodes_url_safe_without_blocking_the_loop()) == b"\xfb\xff\xbf"
 
+# decode_auto's two overload shapes: the flag selects str or (str, str), and
+# the omitted/false spelling must stay a plain str.
+auto_text: str = tors.decode_auto(b"hello")
+assert auto_text == "hello"
+auto_plain: str = tors.decode_auto("hi".encode("utf-16"), errors="replace", tld=None)
+assert auto_plain == "hi"
+auto_pair: tuple[str, str] = tors.decode_auto(
+    "hi".encode("utf-16"), return_encoding=True
+)
+assert auto_pair == ("hi", "UTF-16LE")
+
+
+async def decode_auto_without_blocking_the_loop() -> tuple[str, str]:
+    return await tors.aio.decode_auto(b"hello", return_encoding=True)
+
+
+assert asyncio.run(decode_auto_without_blocking_the_loop()) == ("hello", "UTF-8")
+
 report = tors.scrub_pii_report("email a@b.com")
 redacted: dict[str, int] = report["redacted"]
 span_type: str = report["spans"][0]["type"]

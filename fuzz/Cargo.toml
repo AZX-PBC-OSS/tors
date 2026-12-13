@@ -157,6 +157,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "decode-auto"
+path = "fuzz_targets/decode_auto.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "chunk-text"
 path = "fuzz_targets/chunk_text.rs"
 test = false

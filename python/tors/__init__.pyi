@@ -1,5 +1,5 @@
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
-from typing import Any, Literal, NoReturn, Protocol, SupportsIndex
+from typing import Any, Literal, NoReturn, Protocol, SupportsIndex, overload
 
 # Public typing aliases and TypedDicts live once in `tors._types` and are
 # re-exported explicitly here (PEP 484) and in `tors/__init__.py` (runtime).
@@ -648,6 +648,31 @@ def word_bounds_iter(text: str) -> Iterator[tuple[int, int]]: ...
 # for spaceless scripts (Thai/Khmer/Burmese/Japanese); see docs/api.md.
 def sentence_bounds(text: str) -> list[tuple[int, int]]: ...
 def sentence_bounds_iter(text: str) -> Iterator[tuple[int, int]]: ...
+
+# Decode bytes whose encoding is not known up front, one GIL-released pass
+# over a precedence ladder: a leading BOM wins (four-byte UTF-32 markers
+# before two-byte UTF-16 ones, since FF FE 00 00 is both) and is stripped;
+# otherwise valid UTF-8 decodes zero-copy; otherwise a bounded chardetng
+# guess (tld is its optional top-level-domain hint, in any natural spelling)
+# decoded with encoding_rs. errors is the closed set decode_utf8 takes.
+# return_encoding=True answers (text, encoding), where encoding is the same
+# canonical label detect_encoding reports; the default answers just the text.
+@overload
+def decode_auto(
+    raw: bytes,
+    *,
+    errors: Literal["strict", "replace"] = "strict",
+    tld: str | None = None,
+    return_encoding: Literal[False] = False,
+) -> str: ...
+@overload
+def decode_auto(
+    raw: bytes,
+    *,
+    errors: Literal["strict", "replace"] = "strict",
+    tld: str | None = None,
+    return_encoding: Literal[True],
+) -> tuple[str, str]: ...
 def decode_utf8(raw: bytes, *, errors: Literal["strict", "replace"] = "strict") -> str: ...
 def finalize_utf8(
     raw: bytes, *, errors: Literal["strict", "replace"] = "strict"
@@ -696,7 +721,9 @@ def json_is_valid(data: bytes | str) -> bool: ...
 # Always returns some codec name (WHATWG Encoding Standard labels, e.g.
 # "windows-1252" / "Shift_JIS" / "UTF-8": case-insensitively valid for
 # bytes.decode()), never raises for well-formedness reasons. tld is an
-# ASCII top-level domain without the leading dot ("jp", not ".jp").
+# ASCII top-level-domain hint, accepted in any natural spelling ("jp",
+# ".jp", "JP"); one that still trips the detector's precondition degrades
+# to no hint.
 def detect_encoding(raw: bytes, *, tld: str | None = None) -> str: ...
 
 # GIL note (the word_bounds list-shape precedent): the diff itself runs with

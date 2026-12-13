@@ -2614,6 +2614,32 @@ def test_utf8_is_valid_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity
     )
 
 
+@pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
+def test_decode_auto_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
+    size_bytes: int,
+) -> None:
+    """The auto-decode claim: the whole tier ladder runs under ``py.detach``,
+    so the tier selected here (valid UTF-8, the common upload shape, is one
+    SIMD validity scan plus the argument borrow and the returned string's
+    marshalling) never holds the loop. Ceiling-only by the b64/utf8_is_valid
+    12 MiB precedent: the wall sits far under the 10ms ping floor, so any
+    gap/wall ratio is the suite's documented sub-ping artifact and the 100ms
+    ceiling is the assertion; a lost detach still fails it at ratio ~1.0.
+
+    Measured on the dev box (ambient load 1.6, 3 samples): worst gaps
+    10.5-12.4ms against walls of 1.3-2.3ms for a 12 MiB corpus, i.e. the ping
+    floor plus the to_thread dispatch and the output string's marshalling; the
+    5-8x gap/wall ratios are the sub-ping artifact, not a hold. A lost detach
+    would show a whole-wall hold at ratio ~1.0, which fails the ceiling."""
+    corpus = corpus_utf8("prose", size_bytes)
+    asyncio.run(
+        _assert_loop_stays_responsive(
+            lambda: asyncio.to_thread(tors.decode_auto, corpus),
+            ratio_budget=None,
+        )
+    )
+
+
 @pytest.mark.parametrize(
     ("corpus_kind", "size_bytes", "ratio_budget"),
     [

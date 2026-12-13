@@ -66,6 +66,14 @@
 //! `tests/test_gil_release.py` pin this band, including the decomposed corpus
 //! whose str-in twin pays the first-call materialization.
 //!
+//! `decode_auto` is in the same bytes-in class: the whole tier ladder (BOM
+//! sniff, SIMD UTF-8 scan, bounded heuristic guess plus its decode) runs under
+//! one `py.detach`, and the call's GIL-held residue is the return marshalling
+//! (one `PyString`, or a 2-tuple when `return_encoding=True`) plus the
+//! `UnicodeDecodeError` construction on the strict error path, after the
+//! detached pass has already failed. A strict failure is the only path that
+//! copies the input into the exception's `.object`.
+//!
 //! `utf8_is_valid` (the v0.5 bytes-in addition) is that family's extreme
 //! point: the return is a single `bool`, so there is no marshalling class at
 //! all, and no exception path either (the boolean is the answer; nothing
@@ -710,6 +718,8 @@ pub mod url_impl;
 #[cfg(feature = "utf16")]
 pub mod utf16_impl;
 #[cfg(feature = "full")]
+pub mod utf32_impl;
+#[cfg(feature = "full")]
 pub mod utf8_impl;
 #[cfg(feature = "full")]
 pub mod uuid_impl;
@@ -874,6 +884,7 @@ fn _tors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(utf8_byte_len, m)?)?;
     m.add_function(wrap_pyfunction!(utf16_byte_len, m)?)?;
     m.add_function(wrap_pyfunction!(detect_encoding, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_auto, m)?)?;
     m.add_function(wrap_pyfunction!(diff_opcodes, m)?)?;
     m.add_function(wrap_pyfunction!(diff_opcodes_lines, m)?)?;
     m.add_function(wrap_pyfunction!(find_patterns, m)?)?;
