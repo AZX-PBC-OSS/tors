@@ -208,12 +208,15 @@ pyo3::create_exception!(
 /// (`"scanned"` with reason `"no_text_layer_present"`) and enters
 /// `pages_needing_ocr`, its measured signals unchanged. Genuine blank pages,
 /// unused image resources, sub-threshold or off-page boxes, zero-area matrices,
-/// and images with a pixel dimension below two stay `"empty"`. Errors returned
-/// by the handle or MediaBox reads, including pages that exceed the Form
-/// XObject expansion ceiling, fail closed with page context; the handle API's
-/// existing best-effort degradation for skipped `/Contents` array members,
-/// content-operator syntax damage, and skipped Form XObjects still yields no
-/// boxes. A `path=` naming a FIFO,
+/// and images with a pixel dimension below two stay `"empty"`. Each selected
+/// page is checked against the call-scoped Form XObject expansion guard before
+/// `classify_page` runs, so pages or multi-page calls exceeding the per-page
+/// or per-call Form XObject expansion or image-handle ceilings fail closed
+/// with `ValueError` naming the 0-based page index before image extraction
+/// runs. Errors returned by the handle or MediaBox reads also fail closed with
+/// page context; the handle API's existing best-effort degradation for skipped
+/// `/Contents` array members, content-operator syntax damage, and non-budget
+/// skipped Form XObjects still yields no boxes. A `path=` naming a FIFO,
 /// device, or socket is a `ValueError` naming `path` and the kind (the
 /// shared source spine reads regular files only: open(2) on a no-writer
 /// FIFO blocks forever with the GIL released, and `/dev/zero` reads
@@ -223,7 +226,10 @@ pyo3::create_exception!(
 /// `pages=` (an `int`, a list, or a half-open `(start, stop)` tuple, the
 /// `pdf_page_markdown` vocabulary) classifies only the selected 0-based
 /// pages: the selection is normalized into document order and unselected
-/// pages, damaged ones included, are never inspected. `page_count` stays the
+/// pages, damaged or over-budget ones included, are never inspected (retrying
+/// healthy pages with `pages=[i]` isolates them, whereas retrying an
+/// over-budget page alone refuses identically and skipping it avoids its
+/// refusal). `page_count` stays the
 /// document's total physical page count while `pages`, `page_kinds`,
 /// `pages_needing_ocr`, `has_text`, and `image_only` describe only the
 /// selected pages.
@@ -2014,18 +2020,21 @@ impl PageGeometry {
 /// backend name, a `pages=` selection on a non-PDF (PDF-only, above), a
 /// password on a non-PDF, an over-budget input, a
 /// malformed/encrypted document, any frame, text, or image-handle error
-/// that `pdf_oxide` surfaces on any selected PDF page (for example,
-/// truncated/null page objects, `/Count > /Kids`, missing or dangling
-/// `/MediaBox` targets, unreadable indirect `/XObject` dictionary targets,
-/// or surfaced single-stream `/Contents` errors such as broken
-/// `/FlateDecode` or non-stream targets — propagating with 0-based
-/// page-index and read-stage context as `ValueError`, or `OSError` on I/O
-/// errors, instead of discarding them into blank entries; stage labels such
-/// as `(media box)` or `(images)` name the failing read call, so a broken
-/// `/Contents` stream may surface under `images`; failure is all-or-nothing
+/// that `pdf_oxide` surfaces on any selected PDF page, or any selected PDF
+/// page or multi-page call exceeding the call-scoped Form XObject expansion
+/// or image-handle ceilings (for example, truncated/null page objects,
+/// `/Count > /Kids`, missing or dangling `/MediaBox` targets, unreadable
+/// indirect `/XObject` dictionary targets, surfaced single-stream `/Contents`
+/// errors such as broken `/FlateDecode` or non-stream targets, or over-budget
+/// Form XObject expansion, propagating with 0-based page-index and read-stage
+/// context as `ValueError`, or `OSError` on I/O errors, instead of discarding
+/// them into blank entries; stage labels such as `(media box)` or `(images)`
+/// name the failing read call, so a broken `/Contents` stream or over-budget
+/// Form XObject expansion surfaces under `images`; failure is all-or-nothing
 /// across the selection while unselected pages outside `pages=` are not
-/// inspected, so bulk callers needing healthy pages from a partially damaged
-/// PDF can retry per page with `pages=[i]`), an office
+/// inspected: retrying healthy pages with `pages=[i]` isolates them, whereas
+/// retrying an over-budget or damaged page alone refuses identically and
+/// skipping that page avoids its refusal), an office
 /// container that will not parse, or a `pages=` selection that names no
 /// page or an out-of-range index. Refusals run in a fixed order: the format
 /// resolves first, then the capability refusal (from the name-only or
@@ -2033,22 +2042,22 @@ impl PageGeometry {
 /// refusal, then the `max_bytes` refusals, then the engine's own encrypted
 /// doors, then the `pages=` range errors
 /// against the real page count (the range check needs `page_count`, which
-/// needs the open — `pages=[999]` on a locked PDF answers the door error).
+/// needs the open, so `pages=[999]` on a locked PDF answers the door error).
 /// Every malformed `pages=`/`max_bytes` refusal reports AFTER the
 /// capability refusal, never before it. Valid degenerate extents
 /// (`/MediaBox [0 0 0 0]`) short-circuit to `geometry=None` with empty lists
 /// before content reads run, so content corruption on a degenerate-extent
-/// page is not reported. `page_layout` can only fail closed on errors
-/// `pdf_oxide` returns: failures that `pdf_oxide` silently tolerates
-/// internally (for example, individual broken `/Contents` array members,
-/// element-level `/MediaBox` coercion, unreadable `/CropBox` fallback to
-/// `/MediaBox`, dangling or non-dictionary `/Resources`/`/Font` entries
-/// falling back to defaults or empty spans, or individual `Operator::Do`
-/// XObject misses) are not surfaced by the engine and still return partial
-/// or default results. Valid blank pages, scanned pages, undefined
-/// `/Contents` indirect refs (resolved to `null` by `pdf_oxide` per
-/// ISO 32000-1 §7.3.9), and decoded content streams carrying unparseable
-/// tokens succeed with geometry intact and empty lists.
+/// page is not reported. Beyond tors's own Form XObject expansion guard,
+/// `page_layout` propagates only errors that `pdf_oxide` returns: failures
+/// that `pdf_oxide` silently tolerates internally (for example, individual
+/// broken `/Contents` array members, element-level `/MediaBox` coercion,
+/// unreadable `/CropBox` fallback to `/MediaBox`, dangling or non-dictionary
+/// `/Resources`/`/Font` entries falling back to defaults or empty spans, or
+/// non-budget individual `Operator::Do` XObject misses) are not surfaced by
+/// the engine and still return partial or default results. Valid blank pages,
+/// scanned pages, undefined `/Contents` indirect refs (resolved to `null` by
+/// `pdf_oxide` per ISO 32000-1 §7.3.9), and decoded content streams carrying
+/// unparseable tokens succeed with geometry intact and empty lists.
 ///
 /// Deliberate deviation from the `PdfClassification` wrapper precedent,
 /// the same one `page_geometry` states: these six classes are exposed
@@ -3087,15 +3096,21 @@ impl PageTables {
 /// over-ceiling refusal moves into the engine's own error.
 ///
 /// Engine limitations: an image XObject with a missing or non-positive
-/// /Width·/Height yields no handle at all; a Form-XObject subtree's error
-/// is dropped by the engine; a missing or unparseable /ColorSpace reports
-/// `DeviceRGB` with `color_space_declared: false`. A caller who needs
-/// certainty about the paint count must compare `len(images)` with the
-/// render's. A decode failure is a visible typed entry
-/// (`data.kind == "error"`), siblings intact; a content-stream failure is
-/// `images: []` with geometry intact; a DOCX's images are not served
-/// (`images: []` with `format` provenance); no-geometry formats return one
-/// `geometry=None` entry.
+/// /Width·/Height yields no handle at all; a non-budget Form-XObject
+/// subtree's error is dropped by the engine; a missing or unparseable
+/// /ColorSpace reports `DeviceRGB` with `color_space_declared: false`. A
+/// caller who needs certainty about the paint count must compare
+/// `len(images)` with the render's. A decode failure is a visible typed entry
+/// (`data.kind == "error"`), siblings intact; an ordinary content-stream
+/// parse or read failure degrades to `images: []` with geometry intact,
+/// whereas a page or multi-page call exceeding the call-scoped Form XObject
+/// expansion or image-handle ceilings fails closed with `ValueError` naming
+/// the 0-based page index and aborts the call (unselected pages outside
+/// `pages=` are never inspected: retrying healthy pages with `pages=[i]`
+/// isolates them, whereas retrying an over-budget page alone refuses
+/// identically and skipping that page avoids its refusal); a DOCX's images
+/// are not served (`images: []` with `format` provenance); no-geometry
+/// formats return one `geometry=None` entry.
 ///
 /// The identity key `(page_index, paint_order)` pairs with `page_layout`'s
 /// `images` list — the two surfaces are separate opens over the bytes

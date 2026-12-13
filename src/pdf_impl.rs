@@ -575,16 +575,23 @@ const MAX_PAGE_TREE_DEPTH: usize = 50;
 
 /// Maximum Form XObject expansion visits allowed on a single page before
 /// refusing the page as a resource-exhaustion hazard.
-const MAX_FORM_XOBJECT_VISITS: usize = 4_096;
+const MAX_FORM_XOBJECT_VISITS: usize = 32_768;
 
 /// Maximum image handles allowed on a single page when Form XObjects are
 /// expanded before refusing the page as a resource-exhaustion hazard.
 const MAX_PAGE_IMAGE_HANDLES: usize = 16_384;
 
-/// Maximum Form XObject resource-graph nesting depth allowed on an encrypted
-/// page, where Form XObject streams cannot be decrypted through pdf_oxide's
-/// public API.
-const MAX_ENCRYPTED_FORM_DEPTH: usize = 8;
+/// Maximum cumulative decoded Form XObject stream bytes allowed across one
+/// document call before refusing the call as a resource-exhaustion hazard.
+const MAX_DOC_FORM_DECODE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum distinct `(form_ref, effective_res_owner)` Form XObject evaluations
+/// allowed across one document call, decoupled from the per-page visit ceiling.
+const MAX_DOC_FORM_NODE_EVALS: usize = 65_536;
+
+/// Maximum cumulative Form XObject expansion visits allowed across all pages
+/// inspected in a single document call.
+const MAX_DOC_FORM_VISITS: usize = 262_144;
 
 /// Upstream `pdf_oxide 0.3.78` cycle-stack depth cap inside
 /// `collect_image_handles_from_form_xobject`.
@@ -1540,15 +1547,27 @@ fn form_visits_refusal(page: usize) -> PdfError {
     ))
 }
 
-fn page_image_handles_refusal(page: usize) -> PdfError {
+fn doc_form_visits_refusal(page: usize) -> PdfError {
     PdfError::InvalidPdf(format!(
-        "PDF page {page} exceeds page image handle ceiling ({MAX_PAGE_IMAGE_HANDLES})"
+        "PDF page {page} exceeds document Form XObject expansion visit ceiling ({MAX_DOC_FORM_VISITS})"
     ))
 }
 
-fn encrypted_form_depth_refusal(page: usize) -> PdfError {
+fn doc_form_node_evals_refusal(page: usize) -> PdfError {
     PdfError::InvalidPdf(format!(
-        "PDF page {page} exceeds encrypted Form XObject nesting depth ceiling ({MAX_ENCRYPTED_FORM_DEPTH})"
+        "PDF page {page} exceeds document Form XObject evaluation ceiling ({MAX_DOC_FORM_NODE_EVALS})"
+    ))
+}
+
+fn doc_form_decode_bytes_refusal(page: usize) -> PdfError {
+    PdfError::InvalidPdf(format!(
+        "PDF page {page} exceeds document Form XObject decoded stream budget ({MAX_DOC_FORM_DECODE_BYTES} bytes)"
+    ))
+}
+
+fn page_image_handles_refusal(page: usize) -> PdfError {
+    PdfError::InvalidPdf(format!(
+        "PDF page {page} exceeds page image handle ceiling ({MAX_PAGE_IMAGE_HANDLES})"
     ))
 }
 
@@ -1589,7 +1608,14 @@ struct FormSummary {
 enum CachedXObject {
     Image,
     Form(Rc<FormSummary>),
+    EncryptedForm,
     Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FormSummaryOutcome {
+    visits: usize,
+    handles: usize,
 }
 
 struct FormEvalOutcome {
@@ -1598,45 +1624,81 @@ struct FormEvalOutcome {
     hit_cycle: bool,
 }
 
-struct UnencryptedFormGuard<'a> {
-    doc: &'a PdfDocument,
-    page: usize,
+/// Document-scoped Form XObject expansion guard shared across pages within one
+/// `classify`, `page_layout`, or `page_images` call.
+///
+/// Takes an O(1) fast path without touching content streams when a page
+/// declares no Form XObjects in its resolved (including inherited) `/Resources`
+/// `/XObject` dictionary. Otherwise, on unencrypted PDFs it caches compact
+/// parsed [`FormSummary`] metadata (dropping raw decoded bytes immediately) and
+/// memoizes `(form_ref, effective_res_owner)` expansion counts across pages so
+/// shared Forms are decoded at most once per call. Because a Form without its
+/// own `/Resources` inherits its caller's resource dictionary, the same Form
+/// object can expand differently under different effective resource owners:
+/// Form-owned scopes (`Some(owner_ref)`) persist across pages in `memo`, while
+/// page-inherited scopes (`None`) stay scoped to the current page so one page's
+/// `/Resources` bindings can never leak into another page. Cycle-truncated and
+/// recursion-capped subtrees are never memoized.
+///
+/// Across a document call, work is bounded by [`MAX_DOC_FORM_DECODE_BYTES`],
+/// [`MAX_DOC_FORM_NODE_EVALS`], and [`MAX_DOC_FORM_VISITS`], alongside the
+/// per-page [`MAX_FORM_XOBJECT_VISITS`] and [`MAX_PAGE_IMAGE_HANDLES`] limits.
+/// On encrypted PDFs, where `pdf_oxide` does not expose Form stream decryption
+/// publicly, the guard never calls `Object::decode_stream_data()` on Form
+/// streams and instead bounds page-level Form `Do` calls and direct image
+/// handles from the decrypted page content stream.
+struct DocumentFormGuard {
     xobject_cache: HashMap<ObjectRef, CachedXObject>,
-    active_stack: Vec<ObjectRef>,
-    memo: HashMap<(ObjectRef, Option<ObjectRef>), (usize, usize)>,
+    memo: HashMap<(ObjectRef, Option<ObjectRef>), FormSummaryOutcome>,
+    guarded_pages: HashSet<usize>,
+    decoded_bytes: usize,
     node_evals: usize,
+    doc_visits: usize,
 }
 
-impl<'a> UnencryptedFormGuard<'a> {
-    fn new(doc: &'a PdfDocument, page: usize) -> Self {
+impl DocumentFormGuard {
+    fn new() -> Self {
         Self {
-            doc,
-            page,
             xobject_cache: HashMap::new(),
-            active_stack: Vec::new(),
             memo: HashMap::new(),
+            guarded_pages: HashSet::new(),
+            decoded_bytes: 0,
             node_evals: 0,
+            doc_visits: 0,
         }
     }
 
-    fn ensure_loaded(&mut self, obj_ref: ObjectRef) {
-        if self.xobject_cache.contains_key(&obj_ref) {
-            return;
+    fn is_form_xobject(&self, doc: &PdfDocument, obj_ref: ObjectRef) -> bool {
+        match self.xobject_cache.get(&obj_ref) {
+            Some(CachedXObject::Form(_) | CachedXObject::EncryptedForm) => true,
+            Some(CachedXObject::Image | CachedXObject::Other) => false,
+            None => doc.is_form_xobject(obj_ref),
         }
-        let Ok(obj) = self.doc.load_object(obj_ref) else {
+    }
+
+    fn ensure_loaded_unencrypted(
+        &mut self,
+        doc: &PdfDocument,
+        page: usize,
+        obj_ref: ObjectRef,
+    ) -> Result<(), PdfError> {
+        if self.xobject_cache.contains_key(&obj_ref) {
+            return Ok(());
+        }
+        let Ok(obj) = doc.load_object(obj_ref) else {
             self.xobject_cache.insert(obj_ref, CachedXObject::Other);
-            return;
+            return Ok(());
         };
         let Some(dict) = obj.as_dict() else {
             self.xobject_cache.insert(obj_ref, CachedXObject::Other);
-            return;
+            return Ok(());
         };
         let kind = match dict.get("Subtype").and_then(Object::as_name) {
             Some("Image") => CachedXObject::Image,
             Some("Form") => {
                 let has_own_resources = dict.contains_key("Resources");
                 let own_xobjects = if let Some(form_res) = dict.get("Resources") {
-                    let Ok(resolved_res) = self.doc.resolve_object(form_res) else {
+                    let Ok(resolved_res) = doc.resolve_object(form_res) else {
                         self.xobject_cache.insert(
                             obj_ref,
                             CachedXObject::Form(Rc::new(FormSummary {
@@ -1646,9 +1708,9 @@ impl<'a> UnencryptedFormGuard<'a> {
                                 inline_images: 0,
                             })),
                         );
-                        return;
+                        return Ok(());
                     };
-                    let Ok(xobjs) = resolve_xobject_dict(self.doc, &resolved_res) else {
+                    let Ok(xobjs) = resolve_xobject_dict(doc, &resolved_res) else {
                         self.xobject_cache.insert(
                             obj_ref,
                             CachedXObject::Form(Rc::new(FormSummary {
@@ -1658,7 +1720,7 @@ impl<'a> UnencryptedFormGuard<'a> {
                                 inline_images: 0,
                             })),
                         );
-                        return;
+                        return Ok(());
                     };
                     xobjs
                 } else {
@@ -1667,16 +1729,20 @@ impl<'a> UnencryptedFormGuard<'a> {
 
                 let mut do_names = Vec::new();
                 let mut inline_images = 0usize;
-                if let Ok(stream_data) = obj.decode_stream_data()
-                    && let Ok(ops) = parse_content_stream_images_only(&stream_data)
-                {
-                    for op in ops {
-                        match op {
-                            Operator::Do { name } => do_names.push(name),
-                            Operator::InlineImage { .. } => {
-                                inline_images = inline_images.saturating_add(1);
+                if let Ok(stream_data) = obj.decode_stream_data() {
+                    self.decoded_bytes = self.decoded_bytes.saturating_add(stream_data.len());
+                    if self.decoded_bytes > MAX_DOC_FORM_DECODE_BYTES {
+                        return Err(doc_form_decode_bytes_refusal(page));
+                    }
+                    if let Ok(ops) = parse_content_stream_images_only(&stream_data) {
+                        for op in ops {
+                            match op {
+                                Operator::Do { name } => do_names.push(name),
+                                Operator::InlineImage { .. } => {
+                                    inline_images = inline_images.saturating_add(1);
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
                 }
@@ -1690,17 +1756,47 @@ impl<'a> UnencryptedFormGuard<'a> {
             _ => CachedXObject::Other,
         };
         self.xobject_cache.insert(obj_ref, kind);
+        Ok(())
     }
 
+    /// Inspect only the unencrypted object dictionary subtype; never decode
+    /// Form streams on encrypted documents.
+    fn ensure_loaded_encrypted(&mut self, doc: &PdfDocument, obj_ref: ObjectRef) {
+        if self.xobject_cache.contains_key(&obj_ref) {
+            return;
+        }
+        let kind = doc
+            .load_object(obj_ref)
+            .ok()
+            .and_then(|obj| {
+                obj.as_dict()
+                    .and_then(|dict| dict.get("Subtype"))
+                    .and_then(Object::as_name)
+                    .map(|subtype| match subtype {
+                        "Image" => CachedXObject::Image,
+                        "Form" => CachedXObject::EncryptedForm,
+                        _ => CachedXObject::Other,
+                    })
+            })
+            .unwrap_or(CachedXObject::Other);
+        self.xobject_cache.insert(obj_ref, kind);
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "recursive Form DFS threads document, page, resource scope, active stack, and page-scoped memo explicitly"
+    )]
     fn eval_form(
         &mut self,
+        doc: &PdfDocument,
+        page: usize,
         form_ref: ObjectRef,
         inherited_res_owner: Option<ObjectRef>,
         inherited_xobjects: Option<&HashMap<String, Object>>,
+        active_stack: &mut Vec<ObjectRef>,
+        page_memo: &mut HashMap<ObjectRef, FormSummaryOutcome>,
     ) -> Result<FormEvalOutcome, PdfError> {
-        if self.active_stack.contains(&form_ref)
-            || self.active_stack.len() >= ENGINE_FORM_RECURSION_CAP
-        {
+        if active_stack.contains(&form_ref) || active_stack.len() >= ENGINE_FORM_RECURSION_CAP {
             return Ok(FormEvalOutcome {
                 visits: 0,
                 handles: 0,
@@ -1708,7 +1804,7 @@ impl<'a> UnencryptedFormGuard<'a> {
             });
         }
 
-        self.ensure_loaded(form_ref);
+        self.ensure_loaded_unencrypted(doc, page, form_ref)?;
         let summary = match self.xobject_cache.get(&form_ref) {
             Some(CachedXObject::Form(summary)) => Rc::clone(summary),
             _ => {
@@ -1725,29 +1821,37 @@ impl<'a> UnencryptedFormGuard<'a> {
         } else {
             inherited_res_owner
         };
-        let memo_key = (form_ref, effective_res_owner);
-        if let Some(&(visits, handles)) = self.memo.get(&memo_key) {
+        let cached = if effective_res_owner.is_some() {
+            self.memo.get(&(form_ref, effective_res_owner)).copied()
+        } else {
+            page_memo.get(&form_ref).copied()
+        };
+        if let Some(outcome) = cached {
             return Ok(FormEvalOutcome {
-                visits,
-                handles,
+                visits: outcome.visits,
+                handles: outcome.handles,
                 hit_cycle: false,
             });
         }
 
         self.node_evals = self.node_evals.saturating_add(1);
-        if self.node_evals > MAX_FORM_XOBJECT_VISITS {
-            return Err(form_visits_refusal(self.page));
+        if self.node_evals > MAX_DOC_FORM_NODE_EVALS {
+            return Err(doc_form_node_evals_refusal(page));
         }
 
-        self.active_stack.push(form_ref);
+        active_stack.push(form_ref);
 
         let mut visits = 1usize;
         let mut handles = summary.inline_images;
         let mut subtree_hit_cycle = false;
 
+        if self.doc_visits.saturating_add(visits) > MAX_DOC_FORM_VISITS {
+            active_stack.pop();
+            return Err(doc_form_visits_refusal(page));
+        }
         if handles > MAX_PAGE_IMAGE_HANDLES {
-            self.active_stack.pop();
-            return Err(page_image_handles_refusal(self.page));
+            active_stack.pop();
+            return Err(page_image_handles_refusal(page));
         }
 
         let active_xobjects = if summary.has_own_resources {
@@ -1761,35 +1865,51 @@ impl<'a> UnencryptedFormGuard<'a> {
                 let Some(child_ref) = xobj_dict.get(name).and_then(Object::as_reference) else {
                     continue;
                 };
-                self.ensure_loaded(child_ref);
+                self.ensure_loaded_unencrypted(doc, page, child_ref)?;
                 match self.xobject_cache.get(&child_ref) {
                     Some(CachedXObject::Image) => {
                         handles = handles.saturating_add(1);
                     }
                     Some(CachedXObject::Form(_)) => {
-                        let child =
-                            self.eval_form(child_ref, effective_res_owner, Some(xobj_dict))?;
+                        let child = self.eval_form(
+                            doc,
+                            page,
+                            child_ref,
+                            effective_res_owner,
+                            Some(xobj_dict),
+                            active_stack,
+                            page_memo,
+                        )?;
                         visits = visits.saturating_add(child.visits);
                         handles = handles.saturating_add(child.handles);
                         subtree_hit_cycle |= child.hit_cycle;
                     }
-                    Some(CachedXObject::Other) | None => {}
+                    Some(CachedXObject::EncryptedForm | CachedXObject::Other) | None => {}
                 }
                 if visits > MAX_FORM_XOBJECT_VISITS {
-                    self.active_stack.pop();
-                    return Err(form_visits_refusal(self.page));
+                    active_stack.pop();
+                    return Err(form_visits_refusal(page));
+                }
+                if self.doc_visits.saturating_add(visits) > MAX_DOC_FORM_VISITS {
+                    active_stack.pop();
+                    return Err(doc_form_visits_refusal(page));
                 }
                 if handles > MAX_PAGE_IMAGE_HANDLES {
-                    self.active_stack.pop();
-                    return Err(page_image_handles_refusal(self.page));
+                    active_stack.pop();
+                    return Err(page_image_handles_refusal(page));
                 }
             }
         }
 
-        self.active_stack.pop();
+        active_stack.pop();
 
         if !subtree_hit_cycle {
-            self.memo.insert(memo_key, (visits, handles));
+            let outcome = FormSummaryOutcome { visits, handles };
+            if effective_res_owner.is_some() {
+                self.memo.insert((form_ref, effective_res_owner), outcome);
+            } else {
+                page_memo.insert(form_ref, outcome);
+            }
         }
 
         Ok(FormEvalOutcome {
@@ -1798,313 +1918,208 @@ impl<'a> UnencryptedFormGuard<'a> {
             hit_cycle: subtree_hit_cycle,
         })
     }
-}
 
-fn guard_unencrypted_page_form_xobjects(
-    doc: &PdfDocument,
-    page: usize,
-    page_xobjects: &HashMap<String, Object>,
-    page_ops: &[Operator],
-) -> Result<(), PdfError> {
-    let mut state = UnencryptedFormGuard::new(doc, page);
-    let mut total_visits = 0usize;
-    let mut total_handles = 0usize;
-
-    for op in page_ops {
-        match op {
-            Operator::InlineImage { .. } => {
-                total_handles = total_handles.saturating_add(1);
-            }
-            Operator::Do { name } => {
-                let Some(obj_ref) = page_xobjects.get(name).and_then(Object::as_reference) else {
-                    continue;
-                };
-                state.ensure_loaded(obj_ref);
-                match state.xobject_cache.get(&obj_ref) {
-                    Some(CachedXObject::Image) => {
-                        total_handles = total_handles.saturating_add(1);
-                    }
-                    Some(CachedXObject::Form(_)) => {
-                        let outcome = state.eval_form(obj_ref, None, Some(page_xobjects))?;
-                        total_visits = total_visits.saturating_add(outcome.visits);
-                        total_handles = total_handles.saturating_add(outcome.handles);
-                    }
-                    Some(CachedXObject::Other) | None => {}
-                }
-            }
-            _ => {}
-        }
-        if total_visits > MAX_FORM_XOBJECT_VISITS {
-            return Err(form_visits_refusal(page));
-        }
-        if total_handles > MAX_PAGE_IMAGE_HANDLES {
-            return Err(page_image_handles_refusal(page));
-        }
-    }
-
-    Ok(())
-}
-
-struct EncryptedFormMeta {
-    has_own_resources: bool,
-    own_xobjects: Option<HashMap<String, Object>>,
-}
-
-enum EncryptedXObjectKind {
-    Image,
-    Form(Rc<EncryptedFormMeta>),
-    Other,
-}
-
-struct EncryptedFormGuard<'a> {
-    doc: &'a PdfDocument,
-    page: usize,
-    cache: HashMap<ObjectRef, EncryptedXObjectKind>,
-    active_stack: Vec<ObjectRef>,
-    memo_depth: HashMap<(ObjectRef, Option<ObjectRef>), usize>,
-    node_evals: usize,
-}
-
-impl<'a> EncryptedFormGuard<'a> {
-    fn new(doc: &'a PdfDocument, page: usize) -> Self {
-        Self {
-            doc,
-            page,
-            cache: HashMap::new(),
-            active_stack: Vec::new(),
-            memo_depth: HashMap::new(),
-            node_evals: 0,
-        }
-    }
-
-    /// Inspect only unencrypted object dictionaries; never decode Form streams
-    /// on encrypted documents.
-    fn ensure_loaded(&mut self, obj_ref: ObjectRef) {
-        if self.cache.contains_key(&obj_ref) {
-            return;
-        }
-        let Ok(obj) = self.doc.load_object(obj_ref) else {
-            self.cache.insert(obj_ref, EncryptedXObjectKind::Other);
-            return;
-        };
-        let Some(dict) = obj.as_dict() else {
-            self.cache.insert(obj_ref, EncryptedXObjectKind::Other);
-            return;
-        };
-        let kind = match dict.get("Subtype").and_then(Object::as_name) {
-            Some("Image") => EncryptedXObjectKind::Image,
-            Some("Form") => {
-                let has_own_resources = dict.contains_key("Resources");
-                let own_xobjects = if let Some(form_res) = dict.get("Resources") {
-                    self.doc
-                        .resolve_object(form_res)
-                        .ok()
-                        .and_then(|res| resolve_xobject_dict(self.doc, &res).ok().flatten())
-                } else {
-                    None
-                };
-                EncryptedXObjectKind::Form(Rc::new(EncryptedFormMeta {
-                    has_own_resources,
-                    own_xobjects,
-                }))
-            }
-            _ => EncryptedXObjectKind::Other,
-        };
-        self.cache.insert(obj_ref, kind);
-    }
-
-    fn eval_depth(
+    fn guard_unencrypted_page(
         &mut self,
-        form_ref: ObjectRef,
-        depth: usize,
-        inherited_res_owner: Option<ObjectRef>,
-        inherited_xobjects: Option<&HashMap<String, Object>>,
-    ) -> Result<(usize, bool), PdfError> {
-        if self.active_stack.contains(&form_ref) {
-            return Ok((0, true));
-        }
-        if depth > MAX_ENCRYPTED_FORM_DEPTH {
-            return Err(encrypted_form_depth_refusal(self.page));
-        }
+        doc: &PdfDocument,
+        page: usize,
+        page_xobjects: &HashMap<String, Object>,
+        page_ops: &[Operator],
+    ) -> Result<FormSummaryOutcome, PdfError> {
+        let mut active_stack = Vec::new();
+        let mut page_memo = HashMap::new();
+        let mut total_visits = 0usize;
+        let mut total_handles = 0usize;
 
-        self.ensure_loaded(form_ref);
-        let meta = match self.cache.get(&form_ref) {
-            Some(EncryptedXObjectKind::Form(meta)) => Rc::clone(meta),
-            _ => return Ok((0, false)),
-        };
-
-        let effective_res_owner = if meta.has_own_resources {
-            Some(form_ref)
-        } else {
-            inherited_res_owner
-        };
-        let memo_key = (form_ref, effective_res_owner);
-        if let Some(&subtree_depth) = self.memo_depth.get(&memo_key) {
-            if depth.saturating_sub(1).saturating_add(subtree_depth) > MAX_ENCRYPTED_FORM_DEPTH {
-                return Err(encrypted_form_depth_refusal(self.page));
-            }
-            return Ok((subtree_depth, false));
-        }
-
-        self.node_evals = self.node_evals.saturating_add(1);
-        if self.node_evals > MAX_FORM_XOBJECT_VISITS {
-            return Err(form_visits_refusal(self.page));
-        }
-
-        self.active_stack.push(form_ref);
-
-        let active_xobjects = if meta.has_own_resources {
-            meta.own_xobjects.as_ref()
-        } else {
-            inherited_xobjects
-        };
-
-        let mut max_child_depth = 0usize;
-        let mut hit_cycle = false;
-
-        if let Some(xobj_dict) = active_xobjects {
-            let mut child_refs: Vec<ObjectRef> = xobj_dict
-                .values()
-                .filter_map(Object::as_reference)
-                .collect();
-            child_refs.sort_unstable_by_key(|r| (r.id, r.r#gen));
-            child_refs.dedup();
-
-            for child_ref in child_refs {
-                self.ensure_loaded(child_ref);
-                if matches!(
-                    self.cache.get(&child_ref),
-                    Some(EncryptedXObjectKind::Form(_))
-                ) {
-                    let (child_depth, child_cycle) = self.eval_depth(
-                        child_ref,
-                        depth.saturating_add(1),
-                        effective_res_owner,
-                        Some(xobj_dict),
-                    )?;
-                    max_child_depth = max_child_depth.max(child_depth);
-                    hit_cycle |= child_cycle;
+        for op in page_ops {
+            match op {
+                Operator::InlineImage { .. } => {
+                    total_handles = total_handles.saturating_add(1);
                 }
-            }
-        }
-
-        self.active_stack.pop();
-
-        let subtree_depth = 1usize.saturating_add(max_child_depth);
-        if !hit_cycle {
-            self.memo_depth.insert(memo_key, subtree_depth);
-        }
-        Ok((subtree_depth, hit_cycle))
-    }
-}
-
-fn guard_encrypted_page_form_xobjects(
-    doc: &PdfDocument,
-    page: usize,
-    page_xobjects: &HashMap<String, Object>,
-    page_ops: &[Operator],
-) -> Result<(), PdfError> {
-    let mut state = EncryptedFormGuard::new(doc, page);
-    let mut page_form_dos = 0usize;
-    let mut page_handles = 0usize;
-    let mut seen_roots = HashSet::new();
-    let mut invoked_roots = Vec::new();
-
-    for op in page_ops {
-        match op {
-            Operator::InlineImage { .. } => {
-                page_handles = page_handles.saturating_add(1);
-            }
-            Operator::Do { name } => {
-                let Some(obj_ref) = page_xobjects.get(name).and_then(Object::as_reference) else {
-                    continue;
-                };
-                state.ensure_loaded(obj_ref);
-                match state.cache.get(&obj_ref) {
-                    Some(EncryptedXObjectKind::Image) => {
-                        page_handles = page_handles.saturating_add(1);
-                    }
-                    Some(EncryptedXObjectKind::Form(_)) => {
-                        page_form_dos = page_form_dos.saturating_add(1);
-                        if page_form_dos > MAX_FORM_XOBJECT_VISITS {
-                            return Err(form_visits_refusal(page));
+                Operator::Do { name } => {
+                    let Some(obj_ref) = page_xobjects.get(name).and_then(Object::as_reference)
+                    else {
+                        continue;
+                    };
+                    self.ensure_loaded_unencrypted(doc, page, obj_ref)?;
+                    match self.xobject_cache.get(&obj_ref) {
+                        Some(CachedXObject::Image) => {
+                            total_handles = total_handles.saturating_add(1);
                         }
-                        if seen_roots.insert(obj_ref) {
-                            invoked_roots.push(obj_ref);
+                        Some(CachedXObject::Form(_)) => {
+                            let outcome = self.eval_form(
+                                doc,
+                                page,
+                                obj_ref,
+                                None,
+                                Some(page_xobjects),
+                                &mut active_stack,
+                                &mut page_memo,
+                            )?;
+                            total_visits = total_visits.saturating_add(outcome.visits);
+                            total_handles = total_handles.saturating_add(outcome.handles);
+                            self.doc_visits = self.doc_visits.saturating_add(outcome.visits);
                         }
+                        Some(CachedXObject::EncryptedForm | CachedXObject::Other) | None => {}
                     }
-                    Some(EncryptedXObjectKind::Other) | None => {}
                 }
+                _ => {}
             }
-            _ => {}
+            if total_visits > MAX_FORM_XOBJECT_VISITS {
+                return Err(form_visits_refusal(page));
+            }
+            if self.doc_visits > MAX_DOC_FORM_VISITS {
+                return Err(doc_form_visits_refusal(page));
+            }
+            if total_handles > MAX_PAGE_IMAGE_HANDLES {
+                return Err(page_image_handles_refusal(page));
+            }
         }
-        if page_handles > MAX_PAGE_IMAGE_HANDLES {
-            return Err(page_image_handles_refusal(page));
+
+        Ok(FormSummaryOutcome {
+            visits: total_visits,
+            handles: total_handles,
+        })
+    }
+
+    fn guard_encrypted_page(
+        &mut self,
+        doc: &PdfDocument,
+        page: usize,
+        page_xobjects: &HashMap<String, Object>,
+        page_ops: &[Operator],
+    ) -> Result<FormSummaryOutcome, PdfError> {
+        let mut page_form_dos = 0usize;
+        let mut page_handles = 0usize;
+
+        for op in page_ops {
+            match op {
+                Operator::InlineImage { .. } => {
+                    page_handles = page_handles.saturating_add(1);
+                }
+                Operator::Do { name } => {
+                    let Some(obj_ref) = page_xobjects.get(name).and_then(Object::as_reference)
+                    else {
+                        continue;
+                    };
+                    self.ensure_loaded_encrypted(doc, obj_ref);
+                    match self.xobject_cache.get(&obj_ref) {
+                        Some(CachedXObject::Image) => {
+                            page_handles = page_handles.saturating_add(1);
+                        }
+                        Some(CachedXObject::EncryptedForm | CachedXObject::Form(_)) => {
+                            page_form_dos = page_form_dos.saturating_add(1);
+                            self.doc_visits = self.doc_visits.saturating_add(1);
+                            if page_form_dos > MAX_FORM_XOBJECT_VISITS {
+                                return Err(form_visits_refusal(page));
+                            }
+                            if self.doc_visits > MAX_DOC_FORM_VISITS {
+                                return Err(doc_form_visits_refusal(page));
+                            }
+                        }
+                        Some(CachedXObject::Other) | None => {}
+                    }
+                }
+                _ => {}
+            }
+            if page_handles > MAX_PAGE_IMAGE_HANDLES {
+                return Err(page_image_handles_refusal(page));
+            }
+        }
+
+        Ok(FormSummaryOutcome {
+            visits: page_form_dos,
+            handles: page_handles,
+        })
+    }
+
+    /// Evaluate a page against the Form XObject expansion ceilings and return
+    /// its counted `(visits, handles)` summary (zero on the zero-Form fast path
+    /// or when content read/parse errors delegate to the engine).
+    fn guard_page_counts(
+        &mut self,
+        doc: &PdfDocument,
+        page: usize,
+    ) -> Result<FormSummaryOutcome, PdfError> {
+        let Some(page_xobjects) = resolve_page_xobjects(doc, page) else {
+            return Ok(FormSummaryOutcome {
+                visits: 0,
+                handles: 0,
+            });
+        };
+        let has_form_xobject = page_xobjects.values().any(|entry| {
+            entry
+                .as_reference()
+                .is_some_and(|obj_ref| self.is_form_xobject(doc, obj_ref))
+        });
+        if !has_form_xobject {
+            return Ok(FormSummaryOutcome {
+                visits: 0,
+                handles: 0,
+            });
+        }
+
+        // Upstream `page_image_handles` propagates `get_page_content_data`
+        // errors and returns an empty vector on `parse_content_stream_images_only`
+        // failures, so returning early here delegates both failure policies
+        // without widening the engine's walk.
+        let Ok(content_data) = doc.get_page_content_data(page) else {
+            return Ok(FormSummaryOutcome {
+                visits: 0,
+                handles: 0,
+            });
+        };
+        let Ok(page_ops) = parse_content_stream_images_only(&content_data) else {
+            return Ok(FormSummaryOutcome {
+                visits: 0,
+                handles: 0,
+            });
+        };
+
+        if doc.is_encrypted() {
+            self.guard_encrypted_page(doc, page, &page_xobjects, &page_ops)
+        } else {
+            self.guard_unencrypted_page(doc, page, &page_xobjects, &page_ops)
         }
     }
 
-    for root_ref in invoked_roots {
-        state.eval_depth(root_ref, 1, None, Some(page_xobjects))?;
+    /// Guard `page` against Form XObject expansion hazards once per call.
+    /// Subsequent calls for the same `page` within this document pass return
+    /// immediately without re-walking or double-charging cumulative budgets.
+    fn guard_page(&mut self, doc: &PdfDocument, page: usize) -> Result<(), PdfError> {
+        if self.guarded_pages.contains(&page) {
+            return Ok(());
+        }
+        let _ = self.guard_page_counts(doc, page)?;
+        self.guarded_pages.insert(page);
+        Ok(())
     }
 
-    Ok(())
-}
-
-/// Guard `PdfDocument::page_image_handles` against exponential shared-Form
-/// XObject DAG expansion.
-///
-/// Takes an O(1) fast path without touching content streams when the page
-/// declares no Form XObjects in its resolved (including inherited) `/Resources`
-/// `/XObject` dictionary. Otherwise computes the exact unencrypted Form XObject
-/// expansion in O(V + E) time (or bounds page-level Form `Do` count and Form
-/// resource-graph depth on encrypted PDFs without decoding encrypted Form
-/// streams) and fails closed before `page_image_handles` can recurse.
-fn guard_page_form_xobjects(doc: &PdfDocument, page: usize) -> Result<(), PdfError> {
-    let Some(page_xobjects) = resolve_page_xobjects(doc, page) else {
-        return Ok(());
-    };
-    let has_form_xobject = page_xobjects.values().any(|entry| {
-        entry
-            .as_reference()
-            .is_some_and(|obj_ref| doc.is_form_xobject(obj_ref))
-    });
-    if !has_form_xobject {
-        return Ok(());
+    /// Read a page's image handles through the document-scoped Form XObject
+    /// guard, distinguishing budget refusals from engine errors so callers that
+    /// degrade ordinary content-stream failures still fail closed on Form DAG
+    /// bombs.
+    fn page_image_handles_checked<'a>(
+        &mut self,
+        doc: &'a PdfDocument,
+        page: usize,
+    ) -> Result<Vec<PdfImageHandle<'a>>, BoundedImageHandlesError> {
+        self.guard_page(doc, page)
+            .map_err(BoundedImageHandlesError::BudgetExceeded)?;
+        doc.page_image_handles(page)
+            .map_err(BoundedImageHandlesError::Engine)
     }
 
-    let Ok(content_data) = doc.get_page_content_data(page) else {
-        return Ok(());
-    };
-    let Ok(page_ops) = parse_content_stream_images_only(&content_data) else {
-        return Ok(());
-    };
-
-    if doc.is_encrypted() {
-        guard_encrypted_page_form_xobjects(doc, page, &page_xobjects, &page_ops)
-    } else {
-        guard_unencrypted_page_form_xobjects(doc, page, &page_xobjects, &page_ops)
+    /// Read a page's image handles after verifying its Form XObject expansion
+    /// stays within the per-page and per-call ceilings.
+    fn page_image_handles<'a>(
+        &mut self,
+        doc: &'a PdfDocument,
+        page: usize,
+    ) -> Result<Vec<PdfImageHandle<'a>>, PdfError> {
+        self.page_image_handles_checked(doc, page)
+            .map_err(BoundedImageHandlesError::into_pdf_error)
     }
-}
-
-/// Read a page's image handles through the Form XObject expansion guard,
-/// distinguishing budget refusals from engine errors so callers that degrade
-/// ordinary content-stream failures still fail closed on Form DAG bombs.
-fn bounded_page_image_handles_checked(
-    doc: &PdfDocument,
-    page: usize,
-) -> Result<Vec<PdfImageHandle<'_>>, BoundedImageHandlesError> {
-    guard_page_form_xobjects(doc, page).map_err(BoundedImageHandlesError::BudgetExceeded)?;
-    doc.page_image_handles(page)
-        .map_err(BoundedImageHandlesError::Engine)
-}
-
-/// Read a page's image handles after verifying its Form XObject expansion stays
-/// within [`MAX_FORM_XOBJECT_VISITS`] and [`MAX_PAGE_IMAGE_HANDLES`].
-fn bounded_page_image_handles(
-    doc: &PdfDocument,
-    page: usize,
-) -> Result<Vec<PdfImageHandle<'_>>, PdfError> {
-    bounded_page_image_handles_checked(doc, page).map_err(BoundedImageHandlesError::into_pdf_error)
 }
 
 /// The parser containment layer: run one entry point's whole native pass on
@@ -2839,8 +2854,10 @@ fn render_alpha(mut n: u64, uppercase: bool) -> String {
 
 /// Attach 0-based page-index context to a per-page classification failure
 /// while preserving `PdfError::Io`, `PdfError::EncryptedPdf`, and
-/// `PdfError::Unsupported` variants cleanly.
+/// `PdfError::Unsupported` variants cleanly without duplicating page or error
+/// prefixes when `err` already carries `PDF page {page}` context.
 fn contextualize_classify_page_error(page: usize, err: PdfError) -> PdfError {
+    let page_prefix = format!("PDF page {page} ");
     match err {
         PdfError::Io(io) => PdfError::Io(std::io::Error::new(
             io.kind(),
@@ -2850,22 +2867,30 @@ fn contextualize_classify_page_error(page: usize, err: PdfError) -> PdfError {
         PdfError::Unsupported(msg) => {
             PdfError::Unsupported(format!("PDF page {page} classification failed: {msg}"))
         }
+        PdfError::InvalidPdf(msg) if msg.starts_with(&page_prefix) => PdfError::InvalidPdf(msg),
+        PdfError::InvalidPdf(msg) => {
+            PdfError::InvalidPdf(format!("PDF page {page} classification failed: {msg}"))
+        }
         other => PdfError::InvalidPdf(format!("PDF page {page} classification failed: {other}")),
     }
 }
 
 /// The text-vs-image preflight: page count, per-page verdicts, OCR routing
 /// list (`Scanned`, `ImageText`, or `Mixed`), and per-page inspection signals
-/// from one explicit `for page in 0..page_count` pass that runs
+/// from one explicit `for page in 0..page_count` pass that runs the
+/// call-scoped Form XObject expansion guard before `classify_page(page)`, then
 /// `classify_page(page)` for the verdict, diagnostic reason, and core signals,
 /// best-effort `extract_words(page)` for word-shape evidence
 /// (`fragmented_word_ratio`, `consecutive_repeat_ratio`, `mean_word_length`,
 /// `run_together_ratio`), and best-effort `RenderFrame::read` +
 /// `extract_spans(page)` for structural column layout (`columns`).
 ///
-/// Fails closed on encrypted documents (`PdfError::EncryptedPdf`) and on every
-/// error returned by `classify_page` (with 0-based page index context) instead
-/// of `pdf_oxide::PdfDocument::classify_document`'s blanket downgrade to
+/// Fails closed on encrypted documents (`PdfError::EncryptedPdf`), on pages or
+/// multi-page calls that exceed the Form XObject expansion ceilings
+/// (`PdfError::InvalidPdf` naming the 0-based page index, enforced before
+/// `classify_page` extracts images), and on every error returned by
+/// `classify_page` (with 0-based page index context) instead of
+/// `pdf_oxide::PdfDocument::classify_document`'s blanket downgrade to
 /// `Empty`. `pdf_oxide 0.3.78`'s best-effort `gather_page_signals`
 /// (`extract_images(page).unwrap_or_default()` / `extract_images_filtered`)
 /// swallows image decode failures rather than returning an error, so an
@@ -2875,12 +2900,15 @@ fn contextualize_classify_page_error(page: usize, err: PdfError) -> PdfError {
 /// glyphs and its MediaBox-clipped drawn image box areas, summed over paints
 /// (including overlaps) and counting only images at least two pixels wide and
 /// tall, cover at least a hundredth of the MediaBox. Errors returned by the
-/// handle or MediaBox reads, including pages that exceed the Form XObject
-/// expansion ceiling, fail closed with the page index; the handle API's
-/// existing best-effort degradation for skipped `/Contents` array members,
-/// content-operator syntax damage, and skipped Form XObjects still yields no
-/// boxes. The measured signals keep reporting the engine's own numbers. Runs
-/// under [`with_depth_headroom`], like every entry point.
+/// handle or MediaBox reads also fail closed with the page index; the handle
+/// API's existing best-effort degradation for skipped `/Contents` array
+/// members, content-operator syntax damage, and non-budget skipped Form
+/// XObjects still yields no boxes. The measured signals keep reporting the
+/// engine's own numbers. Unselected pages outside `pages=` are never
+/// inspected: retrying healthy pages with `pages=[i]` isolates them, whereas
+/// retrying an over-budget page alone refuses identically (skipping or dropping
+/// that page avoids its refusal). Runs under [`with_depth_headroom`], like
+/// every entry point.
 ///
 /// A page the engine reads as `Scanned`/`GlyphMappingMissing` whose only
 /// defect is the engine's unfenced fragmented-word ratio (a short, clean,
@@ -2979,8 +3007,9 @@ fn classify_selected(
     // whole-document path keeps its single up-front allocation and a subset
     // allocates only for the pages it actually inspects.
     let mut pages = Vec::with_capacity(selected.size_hint().0);
+    let mut form_guard = DocumentFormGuard::new();
     for page in selected {
-        pages.push(classify_one_page(doc, page, options)?);
+        pages.push(classify_one_page(doc, page, options, &mut form_guard)?);
     }
     // Every rollup comes from the final per-page verdicts, after the repair
     // and the invisible-text policy have both had their say, so no derived
@@ -2999,10 +3028,10 @@ fn classify_selected(
     })
 }
 
-/// One page's verdict and evidence: the engine's own classification, the
-/// short-clean-text repair, the drawn-raster recovery of a textless page the
-/// engine called empty, the invisible-text policy, and the additive word-shape
-/// and column evidence.
+/// One page's verdict and evidence: the pre-classification Form XObject guard,
+/// the engine's own classification, the short-clean-text repair, the
+/// drawn-raster recovery of a textless page the engine called empty, the
+/// invisible-text policy, and the additive word-shape and column evidence.
 ///
 /// Every classification surface classifies a page through this one path, so a
 /// page's verdict cannot depend on which loop reached it.
@@ -3010,7 +3039,16 @@ fn classify_one_page(
     doc: &PdfDocument,
     page: usize,
     options: ClassifyOptions,
+    form_guard: &mut DocumentFormGuard,
 ) -> Result<PageClassification, PdfError> {
+    // Enforce the Form XObject expansion budget before `doc.classify_page`
+    // invokes `gather_page_signals` -> `extract_images`, which expands Form
+    // XObject DAGs unboundedly when leaves decode. Subsequent Pass B/C handle
+    // reads for `page` hit `form_guard`'s guarded-page set in O(1).
+    form_guard
+        .guard_page(doc, page)
+        .map_err(|err| contextualize_classify_page_error(page, err))?;
+
     let raw = doc
         .classify_page(page)
         .map_err(|err| contextualize_classify_page_error(page, err))?;
@@ -3064,7 +3102,7 @@ fn classify_one_page(
     if falsely_scanned(has_measured_raster, true)
         && falsely_scanned(false, upstream_quality_gate_clean(&word_texts))
     {
-        let has_drawn_raster = page_has_drawn_raster(doc, page)
+        let has_drawn_raster = page_has_drawn_raster(doc, page, form_guard)
             .map_err(|err| contextualize_classify_page_error(page, err))?;
         if falsely_scanned(has_drawn_raster, true) {
             kind = PageKind::TextLayer;
@@ -3078,7 +3116,7 @@ fn classify_one_page(
     // boxes, and only when the page has no glyphs to conflict with that
     // reading, so a genuine blank page keeps the engine's verdict.
     if kind == PageKind::Empty && raw.signals.text_glyph_count == 0 {
-        let handle_area_ratio = drawn_raster_area_ratio(doc, page)
+        let handle_area_ratio = drawn_raster_area_ratio(doc, page, form_guard)
             .map_err(|err| contextualize_classify_page_error(page, err))?;
         if drawn_raster_recovers_empty_page(true, raw.signals.text_glyph_count, handle_area_ratio) {
             kind = PageKind::Scanned;
@@ -3098,7 +3136,7 @@ fn classify_one_page(
             raw.signals.invisible_text_ratio,
         );
         if !masks_scan && has_invisible_text_sidecar_ratio(raw.signals.invisible_text_ratio) {
-            let handle_area_ratio = drawn_raster_area_ratio(doc, page)
+            let handle_area_ratio = drawn_raster_area_ratio(doc, page, form_guard)
                 .map_err(|err| contextualize_classify_page_error(page, err))?;
             masks_scan = invisible_text_masks_scanned_page(
                 true,
@@ -3135,8 +3173,12 @@ fn classify_one_page(
 /// images, and images inside Form XObjects. Fails closed on engine read errors
 /// (returning `Ok(true)` so an unreadable page is never promoted) and
 /// propagates Form XObject expansion budget refusals as `Err`.
-fn page_has_drawn_raster(doc: &PdfDocument, page: usize) -> Result<bool, PdfError> {
-    match bounded_page_image_handles_checked(doc, page) {
+fn page_has_drawn_raster(
+    doc: &PdfDocument,
+    page: usize,
+    form_guard: &mut DocumentFormGuard,
+) -> Result<bool, PdfError> {
+    match form_guard.page_image_handles_checked(doc, page) {
         Ok(handles) => Ok(!handles.is_empty()),
         Err(BoundedImageHandlesError::Engine(_)) => Ok(true),
         Err(BoundedImageHandlesError::BudgetExceeded(err)) => Err(err),
@@ -3160,10 +3202,14 @@ fn page_has_drawn_raster(doc: &PdfDocument, page: usize) -> Result<bool, PdfErro
 /// MediaBox reads (including pages that exceed the Form XObject expansion
 /// ceiling) propagate, so a read the API reports as failed never promotes a
 /// page. The API's own best-effort degradation for skipped `/Contents` array
-/// members, content-operator syntax damage, and skipped Form XObjects still
-/// yields no handles.
-fn drawn_raster_area_ratio(doc: &PdfDocument, page: usize) -> Result<f32, PdfError> {
-    let handles = bounded_page_image_handles(doc, page)?;
+/// members, content-operator syntax damage, and non-budget skipped Form
+/// XObjects still yields no handles.
+fn drawn_raster_area_ratio(
+    doc: &PdfDocument,
+    page: usize,
+    form_guard: &mut DocumentFormGuard,
+) -> Result<f32, PdfError> {
+    let handles = form_guard.page_image_handles(doc, page)?;
     if handles.is_empty() {
         return Ok(0.0);
     }
@@ -3911,43 +3957,51 @@ fn analyze_spans(
 /// with `markdown_pages`' exact rule and error strings
 /// ([`normalize_selection`] / [`validate_selection_range`]), and the
 /// output is parallel to the NORMALIZED selection, every entry carrying
-/// its `page_index`. One open, six per-page engine reads
+/// its `page_index`. One open, per-page frame, text, and image-handle reads
 /// (`get_page_media_box`, `get_page_visible_box`, `get_page_rotation`,
-/// `extract_spans`, `extract_text_lines`, `page_image_handles`;
-/// `extract_spans`/`extract_text_lines` share the cached span parse).
+/// `extract_spans`, `extract_text_lines`, and `page_image_handles` behind the
+/// call-scoped Form XObject expansion guard; `extract_spans`/
+/// `extract_text_lines` share the cached span parse, and the guard caches
+/// decoded Form summaries across pages while skipping content reads on pages
+/// without Form XObjects).
 ///
 /// Failure semantics: `page_layout` propagates every error `pdf_oxide`
 /// surfaces across its selected-page frame (`get_page_media_box`,
 /// `get_page_visible_box`, `get_page_rotation`), text (`extract_spans`,
-/// `extract_text_lines`), and image-handle (`page_image_handles`) reads —
-/// returning `Err(PagesError::Pdf(_))` with 0-based page-index and
-/// read-stage context instead of discarding errors into blank entries (for
-/// example, truncated or `null` page objects, `/Count > /Kids`, missing or
-/// dangling `/MediaBox` targets, unreadable indirect `/XObject` dictionary
-/// targets, or surfaced single-stream `/Contents` errors such as broken
-/// `/FlateDecode` or non-stream targets). Stage labels (e.g. `(media box)`,
-/// `(images)`) identify the failing read call rather than pinpointing the
-/// damaged object (a broken `/Contents` stream may surface under `images`).
-/// Failure is all-or-nothing across the requested selection, while unselected
-/// pages outside `pages=` are never inspected — bulk callers needing healthy
-/// pages from a partially damaged PDF can retry per page with `pages=[i]`.
-/// Valid degenerate extents (`/MediaBox [0 0 0 0]`, non-positive or
-/// non-finite) short-circuit to `Ok` with `geometry: None` and empty
-/// `spans`/`lines`/`images` before content reads run (no frame to transform
-/// into), so content corruption on a degenerate-extent page is not reported.
-/// `page_layout` can only fail closed on errors `pdf_oxide` returns:
-/// failures that `pdf_oxide` silently tolerates internally (for example,
-/// individual broken `/Contents` array members, element-level `/MediaBox`
-/// coercion, unreadable `/CropBox` fallback to `/MediaBox`, dangling or
-/// non-dictionary `/Resources`/`/Font` entries falling back to defaults or
-/// empty spans, or individual `Operator::Do` XObject misses) are not
-/// surfaced by the engine and still return partial or default results.
-/// Honest empty outputs remain `Ok`: valid blank pages, scanned/image-only
-/// pages, undefined `/Contents` indirect references (which `pdf_oxide`
-/// resolves to `null` per ISO 32000-1 §7.3.9, matching [`extract`]), and
-/// content streams whose bytes decode cleanly but carry unparseable tokens
-/// return the page's geometry with empty `spans`/`lines` (and `images` as
-/// present). Encrypted documents fail closed at the [`open`] door check.
+/// `extract_text_lines`), and image-handle (`page_image_handles`) reads, and
+/// also fails closed when a selected page or document call exceeds the Form
+/// XObject expansion or image-handle ceilings, returning
+/// `Err(PagesError::Pdf(_))` with 0-based page-index and read-stage context
+/// instead of discarding errors into blank entries (for example, truncated or
+/// `null` page objects, `/Count > /Kids`, missing or dangling `/MediaBox`
+/// targets, unreadable indirect `/XObject` dictionary targets, surfaced
+/// single-stream `/Contents` errors such as broken `/FlateDecode` or
+/// non-stream targets, or over-budget Form XObject expansion). Stage labels
+/// (e.g. `(media box)`, `(images)`) identify the failing read call rather than
+/// pinpointing the damaged object (a broken `/Contents` stream or over-budget
+/// Form XObject expansion surfaces under `images`). Failure is all-or-nothing
+/// across the requested selection, while unselected pages outside `pages=` are
+/// never inspected: retrying healthy pages with `pages=[i]` isolates them,
+/// whereas retrying an over-budget or damaged page alone refuses identically
+/// (skipping or dropping that page avoids its refusal). Valid degenerate
+/// extents (`/MediaBox [0 0 0 0]`, non-positive or non-finite) short-circuit
+/// to `Ok` with `geometry: None` and empty `spans`/`lines`/`images` before
+/// content reads run (no frame to transform into), so content corruption on a
+/// degenerate-extent page is not reported. Beyond tors's own Form XObject
+/// expansion guard, `page_layout` propagates only errors that `pdf_oxide`
+/// returns: failures that `pdf_oxide` silently tolerates internally (for
+/// example, individual broken `/Contents` array members, element-level
+/// `/MediaBox` coercion, unreadable `/CropBox` fallback to `/MediaBox`,
+/// dangling or non-dictionary `/Resources`/`/Font` entries falling back to
+/// defaults or empty spans, or non-budget individual `Operator::Do` XObject
+/// misses) are not surfaced by the engine and still return partial or default
+/// results. Honest empty outputs remain `Ok`: valid blank pages,
+/// scanned/image-only pages, undefined `/Contents` indirect references (which
+/// `pdf_oxide` resolves to `null` per ISO 32000-1 §7.3.9, matching
+/// [`extract`]), and content streams whose bytes decode cleanly but carry
+/// unparseable tokens return the page's geometry with empty `spans`/`lines`
+/// (and `images` as present). Encrypted documents fail closed at the [`open`]
+/// door check.
 ///
 /// Vertical-writing limitation (against pdf_oxide 0.3.78; `rotation_degrees`
 /// does NOT cover vertical writing): a WMode-1 run — a Type0 font whose
@@ -4027,8 +4081,8 @@ fn page_layout_pass(
     password: Option<&str>,
     format: &'static str,
 ) -> Result<Vec<PageLayoutData>, PagesError> {
-    page_layout_fold(bytes, pages, password, |doc, page| {
-        page_layout_one(doc, page, format)
+    page_layout_fold(bytes, pages, password, |doc, page, form_guard| {
+        page_layout_one(doc, page, format, form_guard)
     })
 }
 
@@ -4039,27 +4093,28 @@ fn page_layout_analysis_pass(
     password: Option<&str>,
     format: &'static str,
 ) -> Result<Vec<AnalyzedPageLayout>, PagesError> {
-    page_layout_fold(bytes, pages, password, |doc, page| {
-        analyzed_page_layout_one(doc, page, format)
+    page_layout_fold(bytes, pages, password, |doc, page, form_guard| {
+        analyzed_page_layout_one(doc, page, format, form_guard)
     })
 }
 
 /// The spine both `page_layout` variants share: one open, the selection
 /// normalization shared with `markdown_pages` (so the error strings are
-/// byte-identical), and the per-page reader folded over it. Keeping the two
-/// variants on one spine is what stops their `pages=` rule and error framing
-/// from drifting apart.
+/// byte-identical), one document-scoped [`DocumentFormGuard`], and the per-page
+/// reader folded over it. Keeping the two variants on one spine is what stops
+/// their `pages=` rule and error framing from drifting apart.
 fn page_layout_fold<T>(
     bytes: Vec<u8>,
     pages: Option<&[usize]>,
     password: Option<&str>,
-    one_page: impl Fn(&PdfDocument, usize) -> Result<T, PdfError>,
+    one_page: impl Fn(&PdfDocument, usize, &mut DocumentFormGuard) -> Result<T, PdfError>,
 ) -> Result<Vec<T>, PagesError> {
     let doc = open(bytes, password).map_err(PagesError::Pdf)?;
     let selected = counted_selection(&doc, pages)?;
+    let mut form_guard = DocumentFormGuard::new();
     selected
         .iter()
-        .map(|&page| one_page(&doc, page))
+        .map(|&page| one_page(&doc, page, &mut form_guard))
         .collect::<Result<Vec<_>, _>>()
         .map_err(PagesError::Pdf)
 }
@@ -4081,12 +4136,16 @@ fn empty_entry(page: usize, format: &str) -> PageLayoutData {
 
 /// Attach 0-based page-index and stage context to a per-page `page_layout`
 /// error while preserving `Io`, `EncryptedPdf`, and `Decode`/`InvalidPdf`
-/// without duplicating variant display prefixes.
+/// without duplicating variant display or `PDF page {page}` prefixes.
 fn page_layout_error(page: usize, stage: &str, err: PdfError) -> PdfError {
+    let page_prefix = format!("PDF page {page} ");
     match err {
         PdfError::Io(io) => PdfError::Io(io),
         PdfError::EncryptedPdf => PdfError::EncryptedPdf,
-        PdfError::InvalidPdf(msg) => PdfError::InvalidPdf(format!("page {page} ({stage}): {msg}")),
+        PdfError::InvalidPdf(msg) => {
+            let detail = msg.strip_prefix(&page_prefix).unwrap_or(msg.as_str());
+            PdfError::InvalidPdf(format!("page {page} ({stage}): {detail}"))
+        }
         PdfError::Decode(msg) => PdfError::Decode(format!("page {page} ({stage}): {msg}")),
         other => PdfError::InvalidPdf(format!("page {page} ({stage}): {other}")),
     }
@@ -4118,6 +4177,7 @@ fn read_page_layout(
     doc: &PdfDocument,
     page: usize,
     format: &str,
+    form_guard: &mut DocumentFormGuard,
 ) -> Result<PageLayoutRead, PdfError> {
     let Some(frame) = RenderFrame::read(doc, page)? else {
         // A valid page declaring a non-positive/non-finite extent:
@@ -4189,10 +4249,12 @@ fn read_page_layout(
     // Images: handles ONLY (never extract_images), ALWAYS raw user space (the
     // engine never /Rotate-maps them), so the forward rule applies directly.
     // Errors returned by `page_image_handles` (including unreadable indirect
-    // `/XObject` dictionary targets and surfaced content-stream reads)
-    // propagate; `pdf_oxide` still tolerates individual `Operator::Do` target
-    // misses and unparseable tokens.
-    let images = bounded_page_image_handles(doc, page)
+    // `/XObject` dictionary targets, surfaced content-stream reads, and
+    // over-budget Form XObject expansion) propagate; `pdf_oxide` still
+    // tolerates non-budget individual `Operator::Do` target misses and
+    // unparseable tokens.
+    let images = form_guard
+        .page_image_handles(doc, page)
         .map_err(|err| page_layout_error(page, "images", err))?
         .iter()
         .map(|handle| LayoutImage {
@@ -4232,8 +4294,9 @@ fn page_layout_one(
     doc: &PdfDocument,
     page: usize,
     format: &str,
+    form_guard: &mut DocumentFormGuard,
 ) -> Result<PageLayoutData, PdfError> {
-    Ok(read_page_layout(doc, page, format)?.data)
+    Ok(read_page_layout(doc, page, format, form_guard)?.data)
 }
 
 /// One page's layout with its column analysis
@@ -4244,8 +4307,9 @@ fn analyzed_page_layout_one(
     doc: &PdfDocument,
     page: usize,
     format: &str,
+    form_guard: &mut DocumentFormGuard,
 ) -> Result<AnalyzedPageLayout, PdfError> {
-    let read = read_page_layout(doc, page, format)?;
+    let read = read_page_layout(doc, page, format, form_guard)?;
     let analysis = read
         .frame
         .and_then(|frame| analyze_spans(&frame, &read.spans));
@@ -5340,11 +5404,11 @@ fn image_bytes_for(
 }
 
 /// The image-bytes query: one open, and per requested page the page's
-/// image handles ([`page_image_handles`] — the unfiltered walk:
-/// no 8×8 gate, no max-pixels filter, paint order; NEVER
-/// `extract_images`, which silently drops sub-8×8 images and swallows
+/// image handles (`PdfDocument::page_image_handles`, the unfiltered walk:
+/// no 8x8 gate, no max-pixels filter, paint order; NEVER
+/// `extract_images`, which silently drops sub-8x8 images and swallows
 /// per-image decode errors) with each image's evidence, in the page's
-/// declared render space, plus — under `decode` — the bytes behind the
+/// declared render space, plus (under `decode`) the bytes behind the
 /// handles ([`PageImageEntry::data`]).
 ///
 /// `decode`: [`ImageDecode::None`] decodes nothing (metadata-only);
@@ -5377,22 +5441,29 @@ fn image_bytes_for(
 ///
 /// Honesty laws, stated where the engine leaves them: an image
 /// XObject with a missing or non-positive /Width·/Height yields NO
-/// handle at all (0 handles — the surface cannot see it); a
+/// handle at all (0 handles; the surface cannot see it); a non-budget
 /// Form-XObject subtree's error is dropped by the engine's own
 /// `if let Ok` (document.rs:23828); a missing or unparseable
 /// /ColorSpace reports `DeviceRGB` with `color_space_declared: false`.
 /// A caller who needs certainty about the paint count must compare
-/// `images.len()` with the render's — this surface cannot prove
+/// `images.len()` with the render's; this surface cannot prove
 /// completeness beyond the three gaps above.
 ///
 /// Failure semantics: a page whose box read fails still enumerates
 /// (bytes must not drop for a frame reason), its entries' `bbox` `None`;
-/// a page whose CONTENT stream fails to parse is `images: []`, geometry
-/// intact (the engine's empty-on-error law, document.rs:23771); a decode
-/// failure is a VISIBLE TYPED ENTRY (`Error(…)`), siblings intact;
-/// `pages=` is `page_layout`'s exact rule and error strings; encrypted
-/// documents fail closed at the [`open`] door check. The identity key
-/// `(page_index, paint_order)` pairs with `page_layout`'s `images` list —
+/// a page whose content stream fails to parse or returns an ordinary
+/// engine error degrades to `images: []`, geometry intact (the engine's
+/// empty-on-error law, document.rs:23771); a page or multi-page call that
+/// exceeds the call-scoped Form XObject expansion or image-handle ceilings
+/// fails closed with `Err(PagesError::Pdf(PdfError::InvalidPdf(_)))` naming
+/// the 0-based page index, aborting the whole call (unselected pages outside
+/// `pages=` are never inspected: retrying healthy pages with `pages=[i]`
+/// isolates them, whereas retrying an over-budget page alone refuses
+/// identically and skipping that page avoids its refusal); a decode failure
+/// is a visible typed entry (`Error(...)`), siblings intact; `pages=` is
+/// `page_layout`'s exact rule and error strings; encrypted documents fail
+/// closed at the [`open`] door check. The identity key
+/// `(page_index, paint_order)` pairs with `page_layout`'s `images` list:
 /// the two surfaces are separate opens over the bytes, so a changed file
 /// between the calls breaks the pairing (nothing is cached across opens).
 ///
@@ -5422,10 +5493,11 @@ pub fn page_images(
     )
 }
 
-/// The pass [`page_images`] runs under [`with_depth_headroom`] — the
+/// The pass [`page_images`] runs under [`with_depth_headroom`]: the
 /// selection normalization shared with [`page_layout_pass`] (so the error
-/// strings are byte-identical), the per-page fold, and the single
-/// cumulative 512 MiB actual-bytes budget threaded through it.
+/// strings are byte-identical), one document-scoped [`DocumentFormGuard`],
+/// the per-page fold, and the single cumulative 512 MiB actual-bytes budget
+/// threaded through it.
 fn page_images_pass(
     bytes: Vec<u8>,
     pages: Option<&[usize]>,
@@ -5438,17 +5510,26 @@ fn page_images_pass(
     let selected = counted_selection(&doc, pages)?;
     let max_image_bytes = max_image_bytes.unwrap_or(DEFAULT_MAX_IMAGE_BYTES);
     let mut spent: u64 = 0;
+    let mut form_guard = DocumentFormGuard::new();
     selected
         .iter()
         .map(|&page| {
-            page_images_one(&doc, page, format, decode, max_image_bytes, &mut spent)
-                .map_err(PagesError::Pdf)
+            page_images_one(
+                &doc,
+                page,
+                format,
+                decode,
+                max_image_bytes,
+                &mut spent,
+                &mut form_guard,
+            )
+            .map_err(PagesError::Pdf)
         })
         .collect()
 }
 
 /// One page's images ([`page_images_pass`]'s per-page step). The frame
-/// reads feed the `PageBox` build and the transform — and NEVER gate the
+/// reads feed the `PageBox` build and the transform, and never gate the
 /// enumeration: a failed read leaves `geometry: None`/`bbox: None` and
 /// the handles still listed.
 fn page_images_one(
@@ -5458,6 +5539,7 @@ fn page_images_one(
     decode: ImageDecode,
     max_image_bytes: u64,
     spent: &mut u64,
+    form_guard: &mut DocumentFormGuard,
 ) -> Result<PageImagesData, PdfError> {
     // The frame: any error here (the page's own get_page walk included)
     // yields `None` — and the enumeration continues, with the entries'
@@ -5478,11 +5560,11 @@ fn page_images_one(
         _ => None,
     };
 
-    // The handles: the engine's unfiltered walk through the Form XObject
-    // expansion guard. Ordinary content-stream failures keep the engine's
-    // empty-on-error law (`images: []`, geometry intact), while Form XObject
-    // expansion budget refusals fail closed.
-    let handles = match bounded_page_image_handles_checked(doc, page) {
+    // The handles: the engine's unfiltered walk through the call-scoped Form
+    // XObject expansion guard. Ordinary content-stream failures keep the
+    // engine's empty-on-error law (`images: []`, geometry intact), while Form
+    // XObject expansion budget refusals fail closed.
+    let handles = match form_guard.page_image_handles_checked(doc, page) {
         Ok(handles) => handles,
         Err(BoundedImageHandlesError::Engine(_)) => Vec::new(),
         Err(BoundedImageHandlesError::BudgetExceeded(err)) => return Err(err),
@@ -6353,6 +6435,10 @@ mod tests {
     /// pattern as the Python suite's fixtures): correct offsets, xref,
     /// trailer.
     fn objects_pdf(objects: &[&[u8]]) -> Vec<u8> {
+        objects_pdf_with_trailer(objects, "")
+    }
+
+    fn objects_pdf_with_trailer(objects: &[&[u8]], trailer_extra: &str) -> Vec<u8> {
         let mut out = bytearray_header();
         let mut offsets = vec![0usize];
         for (number, body) in objects.iter().enumerate() {
@@ -6367,9 +6453,14 @@ mod tests {
         for offset in &offsets[1..] {
             out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
         }
+        let extra = if trailer_extra.is_empty() {
+            String::new()
+        } else {
+            format!(" {trailer_extra}")
+        };
         out.extend_from_slice(
             format!(
-                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF",
+                "trailer\n<< /Size {} /Root 1 0 R{extra} >>\nstartxref\n{xref_at}\n%%EOF",
                 objects.len() + 1
             )
             .as_bytes(),
@@ -7374,6 +7465,21 @@ mod tests {
             }
             other => panic!("expected PdfError::InvalidPdf, got {other:?}"),
         }
+
+        let guard_err = contextualize_classify_page_error(0, form_visits_refusal(0));
+        assert_eq!(
+            guard_err.to_string(),
+            format!(
+                "Invalid PDF: PDF page 0 exceeds Form XObject expansion visit ceiling ({MAX_FORM_XOBJECT_VISITS})"
+            )
+        );
+        let layout_guard_err = page_layout_error(0, "images", form_visits_refusal(0));
+        assert_eq!(
+            layout_guard_err.to_string(),
+            format!(
+                "Invalid PDF: page 0 (images): exceeds Form XObject expansion visit ceiling ({MAX_FORM_XOBJECT_VISITS})"
+            )
+        );
     }
 
     #[test]
@@ -9683,8 +9789,9 @@ mod tests {
     /// the tests already built (the probe takes bytes; the oracle needs
     /// the doc twice — render + layout — over the SAME open).
     fn page_layout_bytes(doc: PdfDocument) -> Vec<PageLayoutData> {
+        let mut form_guard = DocumentFormGuard::new();
         (0..doc.page_count().unwrap())
-            .map(|page| page_layout_one(&doc, page, "pdf").unwrap())
+            .map(|page| page_layout_one(&doc, page, "pdf", &mut form_guard).unwrap())
             .collect()
     }
 
@@ -12566,6 +12673,17 @@ mod tests {
     /// undoes (`decode()` returns plaintext `ff d8 ff e0` where
     /// `raw_compressed_bytes` returns ciphertext). Object numbering:
     /// catalog 1, pages 2, page 3, image 4, content 5, /Encrypt 6.
+    fn encrypt_r2_stream(file_key: &[u8], obj_num: u32, data: &[u8]) -> Vec<u8> {
+        use md5::Digest;
+        let mut hasher = md5::Md5::new();
+        let mut mixing = [0u8; 5];
+        mixing[..3].copy_from_slice(&obj_num.to_le_bytes()[..3]);
+        hasher.update(file_key);
+        hasher.update(mixing);
+        let key_len = (file_key.len() + 5).min(16);
+        rc4(&hasher.finalize()[..key_len], data)
+    }
+
     fn encrypted_image_pdf(
         user_pw: &str,
         owner_pw: &str,
@@ -12576,28 +12694,16 @@ mod tests {
         let owner_value = r2_owner_value(owner_pw.as_bytes());
         let user_value = r2_user_value(user_pw.as_bytes(), &owner_value, -4, &ID0);
         let file_key = r2_file_key(user_pw.as_bytes(), &owner_value, -4, &ID0);
-        let object_key = |obj: u32| -> Vec<u8> {
-            use md5::Digest;
-            let mut hasher = md5::Md5::new();
-            let mut mixing = [0u8; 5];
-            mixing[..3].copy_from_slice(&obj.to_le_bytes()[..3]);
-            hasher.update(&file_key);
-            hasher.update(mixing);
-            hasher.finalize()[..10].to_vec()
-        };
         let content = b"q 100 0 0 100 50 600 cm /Im1 Do Q";
-        let encrypted_content = rc4(&object_key(5), content);
-        let encrypted_image = rc4(&object_key(4), image_data);
+        let encrypted_content = encrypt_r2_stream(&file_key, 5, content);
+        let encrypted_image = encrypt_r2_stream(&file_key, 4, image_data);
         let encrypt_dict = format!(
             "<< /Filter /Standard /V 1 /R 2 /O <{}> /U <{}> /P -4 >>",
             hex(&owner_value),
             hex(&user_value)
         );
         let image_object = image_xobject(image_dict, &encrypted_image);
-        let mut content_object =
-            format!("<< /Length {} >>\nstream\n", encrypted_content.len()).into_bytes();
-        content_object.extend_from_slice(&encrypted_content);
-        content_object.extend_from_slice(b"\nendstream");
+        let content_object = stream_object(b"", &encrypted_content);
         let objects: Vec<Vec<u8>> = vec![
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
@@ -12608,31 +12714,11 @@ mod tests {
             content_object,
             encrypt_dict.into_bytes(),
         ];
-        let mut out = b"%PDF-1.4\n".to_vec();
-        let mut offsets = vec![0usize];
-        for (number, body) in objects.iter().enumerate() {
-            offsets.push(out.len());
-            out.extend_from_slice(format!("{} 0 obj\n", number + 1).as_bytes());
-            out.extend_from_slice(body);
-            out.extend_from_slice(b"\nendobj\n");
-        }
-        let xref_at = out.len();
-        out.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
-        out.extend_from_slice(b"0000000000 65535 f \n");
-        for offset in &offsets[1..] {
-            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
-        }
-        out.extend_from_slice(
-            format!(
-                "trailer\n<< /Size {} /Root 1 0 R /Encrypt 6 0 R /ID [<{}> <{}>] >>\n\
-                 startxref\n{xref_at}\n%%EOF",
-                objects.len() + 1,
-                hex(&ID0),
-                hex(&ID0)
-            )
-            .as_bytes(),
-        );
-        out
+        let refs: Vec<&[u8]> = objects.iter().map(Vec::as_slice).collect();
+        objects_pdf_with_trailer(
+            &refs,
+            &format!("/Encrypt 6 0 R /ID [<{}> <{}>]", hex(&ID0), hex(&ID0)),
+        )
     }
 
     /// The one-image fixtures' accessor: the first (only) image entry.
@@ -14931,7 +15017,10 @@ mod tests {
             .expect("the engine classifies the fixture");
         assert_eq!(raw.signals.image_area_ratio, 0.0);
         assert_eq!(raw.signals.codec, ImageCodecClass::None);
-        assert!(page_has_drawn_raster(&doc, 0).expect("the fixture's image handles read"));
+        assert!(
+            page_has_drawn_raster(&doc, 0, &mut DocumentFormGuard::new())
+                .expect("the fixture's image handles read")
+        );
 
         let classification = classify(bytes, None).expect("the fixture classifies");
         let page = &classification.pages[0];
@@ -15065,21 +15154,60 @@ mod tests {
         );
     }
 
+    fn form_xobject(xobjects: Option<&str>, content: &[u8]) -> Vec<u8> {
+        let header = match xobjects {
+            Some(entries) => format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 612 792] \
+                 /Resources << /XObject << {entries} >> >>"
+            ),
+            None => "/Type /XObject /Subtype /Form /BBox [0 0 612 792]".to_string(),
+        };
+        stream_object(header.as_bytes(), content)
+    }
+
+    /// Build a one-page Letter PDF where object 4 is the page content stream
+    /// and `extra_objects` begin at object 5.
+    fn single_page_xobject_pdf(
+        page_xobjects: Option<&str>,
+        page_content: &[u8],
+        extra_objects: &[&[u8]],
+    ) -> Vec<u8> {
+        let resources = page_xobjects
+            .map(|entries| format!(" /Resources << /XObject << {entries} >> >>"))
+            .unwrap_or_default();
+        let page_dict = format!(
+            "<< /Type /Page /Parent 2 0 R{resources} /MediaBox [0 0 612 792] /Contents 4 0 R >>"
+        );
+        let content_obj = stream_object(b"", page_content);
+        let mut refs: Vec<&[u8]> = Vec::with_capacity(4 + extra_objects.len());
+        refs.push(b"<< /Type /Catalog /Pages 2 0 R >>");
+        refs.push(b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        refs.push(page_dict.as_bytes());
+        refs.push(&content_obj);
+        refs.extend_from_slice(extra_objects);
+        objects_pdf(&refs)
+    }
+
+    /// Decodable 8x8 DeviceRGB image at the engine's 8x8 extraction floor so
+    /// `extract_images` keeps one image per expansion visit.
+    fn tiny_decodable_rgb_image() -> Vec<u8> {
+        stream_object(
+            b"/Type /XObject /Subtype /Image /Width 8 /Height 8 \
+              /ColorSpace /DeviceRGB /BitsPerComponent 8",
+            &[0u8; 8 * 8 * 3],
+        )
+    }
+
     #[test]
     fn drawn_raster_recovery_reads_inline_images_and_form_xobjects() {
         // An inline image paints through the CTM like any other, so a
         // full-page inline JPX scan is the same recovery.
-        let inline_content = stream_object(
-            b"",
+        let inline = single_page_xobject_pdf(
+            None,
             b"q 612 0 0 792 0 0 cm\nBI /W 612 /H 792 /CS /G /BPC 1 /F /JPXDecode ID\n\
               junk-not-a-codestream\nEI\nQ",
+            &[],
         );
-        let inline = objects_pdf(&[
-            b"<< /Type /Catalog /Pages 2 0 R >>",
-            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>",
-            &inline_content,
-        ]);
         assert_eq!(
             classify_recovered_scan(inline).pages[0].kind,
             PageKind::Scanned
@@ -15087,20 +15215,10 @@ mod tests {
 
         // A Form XObject wrapping the JBIG2 scan: the image handle is reached
         // through the form's own resources and its composed CTM.
-        let form = stream_object(
-            b"/Type /XObject /Subtype /Form /BBox [0 0 612 792] \
-              /Resources << /XObject << /Im0 6 0 R >> >>",
-            full_page_scan().as_bytes(),
-        );
-        let wrapped = objects_pdf(&[
-            b"<< /Type /Catalog /Pages 2 0 R >>",
-            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-            b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Fm0 5 0 R >> >> \
-              /MediaBox [0 0 612 792] /Contents 4 0 R >>",
-            &stream_object(b"", b"/Fm0 Do"),
-            &form,
-            &jbig2_image(612, 792),
-        ]);
+        let form = form_xobject(Some("/Im0 6 0 R"), full_page_scan().as_bytes());
+        let scan_image = jbig2_image(612, 792);
+        let wrapped =
+            single_page_xobject_pdf(Some("/Fm0 5 0 R"), b"/Fm0 Do", &[&form, &scan_image]);
         assert_eq!(
             classify_recovered_scan(wrapped).pages[0].kind,
             PageKind::Scanned
@@ -15135,26 +15253,14 @@ mod tests {
         // the page `Empty`. The recovery sums every drawn box it can read,
         // through forms as well as page-level draws, so the mixture measures
         // as the page-filling scan it is.
-        let form = stream_object(
-            b"/Type /XObject /Subtype /Form /BBox [0 0 612 792] \
-              /Resources << /XObject << /Im0 5 0 R >> >>",
-            full_page_scan().as_bytes(),
+        let scan_image = jbig2_image(612, 792);
+        let form = form_xobject(Some("/Im0 6 0 R"), full_page_scan().as_bytes());
+        let mixed_content = format!("{}\n/Fm0 Do", placed_image(32.0, 32.0, 40.0, 40.0));
+        let mixed = single_page_xobject_pdf(
+            Some("/Im0 5 0 R /Fm0 7 0 R"),
+            mixed_content.as_bytes(),
+            &[&logo, &scan_image, &form],
         );
-        let mixed_content = stream_object(
-            b"",
-            format!("{}\n/Fm0 Do", placed_image(32.0, 32.0, 40.0, 40.0)).as_bytes(),
-        );
-        let mixed = objects_pdf(&[
-            b"<< /Type /Catalog /Pages 2 0 R >>",
-            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-            b"<< /Type /Page /Parent 2 0 R \
-              /Resources << /XObject << /Im0 4 0 R /Fm0 6 0 R >> >> \
-              /MediaBox [0 0 612 792] /Contents 7 0 R >>",
-            &logo,
-            &jbig2_image(612, 792),
-            &form,
-            &mixed_content,
-        ]);
         let doc = PdfDocument::from_bytes(mixed.clone()).expect("the fixture opens");
         let raw = doc
             .classify_page(0)
@@ -15592,24 +15698,32 @@ mod tests {
         );
     }
 
-    /// Build a one-page PDF containing a binary shared-Form XObject DAG of
-    /// `depth` levels (`2^(depth + 1) - 1` Form visits). When
-    /// `inherit_resources` is true, `/Resources` is placed on the parent
-    /// `/Pages` node rather than on the `/Page` dictionary itself.
-    fn shared_form_dag_pdf(
+    /// Build a PDF containing `page_count` pages that share a binary Form
+    /// XObject DAG of `depth` levels (`2^(depth + 1) - 1` visits per `/F0 Do`).
+    /// Page resources declare both `/F0` (DAG root) and `/Leaf` (DAG leaf).
+    /// When `inherit_resources` is true, `/Resources` lives on `/Pages`.
+    fn shared_form_dag_pdf_pages(
+        page_count: usize,
         depth: usize,
         leaf_content: &[u8],
         leaf_image: Option<Vec<u8>>,
         inherit_resources: bool,
+        page_content: &[u8],
     ) -> Vec<u8> {
         let mut objects: Vec<Vec<u8>> = Vec::new();
-        let first_form_id = 4usize;
+        let first_page_id = 3usize;
+        let first_form_id = first_page_id + page_count;
         let leaf_form_id = first_form_id + depth;
         let (page_content_id, leaf_image_id) = if leaf_image.is_some() {
             (leaf_form_id + 2, Some(leaf_form_id + 1))
         } else {
             (leaf_form_id + 1, None)
         };
+        let xobj_entries = format!("/F0 {first_form_id} 0 R /Leaf {leaf_form_id} 0 R");
+        let kids: String = (0..page_count)
+            .map(|i| format!("{} 0 R", first_page_id + i))
+            .collect::<Vec<_>>()
+            .join(" ");
 
         // 1: Catalog
         objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
@@ -15617,61 +15731,173 @@ mod tests {
         if inherit_resources {
             objects.push(
                 format!(
-                    "<< /Type /Pages /Kids [3 0 R] /Count 1 \
-                     /Resources << /XObject << /F0 {first_form_id} 0 R >> >> >>"
-                )
-                .into_bytes(),
-            );
-            // 3: Page (inherits /Resources from /Pages)
-            objects.push(
-                format!(
-                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
-                     /Contents {page_content_id} 0 R >>"
+                    "<< /Type /Pages /Kids [{kids}] /Count {page_count} \
+                     /Resources << /XObject << {xobj_entries} >> >> >>"
                 )
                 .into_bytes(),
             );
         } else {
-            objects.push(b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec());
-            // 3: Page
             objects.push(
-                format!(
-                    "<< /Type /Page /Parent 2 0 R \
-                     /Resources << /XObject << /F0 {first_form_id} 0 R >> >> \
-                     /MediaBox [0 0 612 792] /Contents {page_content_id} 0 R >>"
-                )
-                .into_bytes(),
+                format!("<< /Type /Pages /Kids [{kids}] /Count {page_count} >>").into_bytes(),
             );
         }
 
-        // 4 .. 4 + depth: intermediate Forms, each invoking the next Form twice
+        // 3 .. 3 + page_count: Page dictionaries
+        for _ in 0..page_count {
+            if inherit_resources {
+                objects.push(
+                    format!(
+                        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+                         /Contents {page_content_id} 0 R >>"
+                    )
+                    .into_bytes(),
+                );
+            } else {
+                objects.push(
+                    format!(
+                        "<< /Type /Page /Parent 2 0 R \
+                         /Resources << /XObject << {xobj_entries} >> >> \
+                         /MediaBox [0 0 612 792] /Contents {page_content_id} 0 R >>"
+                    )
+                    .into_bytes(),
+                );
+            }
+        }
+
+        // Intermediate Forms, each invoking the next Form twice
         for level in 0..depth {
             let next_id = first_form_id + level + 1;
-            let header = format!(
-                "/Type /XObject /Subtype /Form /BBox [0 0 612 792] \
-                 /Resources << /XObject << /Next {next_id} 0 R >> >>"
-            );
-            objects.push(stream_object(header.as_bytes(), b"/Next Do\n/Next Do"));
+            objects.push(form_xobject(
+                Some(&format!("/Next {next_id} 0 R")),
+                b"/Next Do\n/Next Do",
+            ));
         }
 
-        // 4 + depth: leaf Form
-        let leaf_header = if let Some(img_id) = leaf_image_id {
-            format!(
-                "/Type /XObject /Subtype /Form /BBox [0 0 612 792] \
-                 /Resources << /XObject << /Im0 {img_id} 0 R >> >>"
-            )
-        } else {
-            "/Type /XObject /Subtype /Form /BBox [0 0 612 792]".to_string()
-        };
-        objects.push(stream_object(leaf_header.as_bytes(), leaf_content));
+        // Leaf Form
+        let leaf_xobjs = leaf_image_id.map(|img_id| format!("/Im0 {img_id} 0 R"));
+        objects.push(form_xobject(leaf_xobjs.as_deref(), leaf_content));
 
         if let Some(img_obj) = leaf_image {
             objects.push(img_obj);
         }
 
-        objects.push(stream_object(b"", b"/F0 Do"));
+        objects.push(stream_object(b"", page_content));
 
         let refs: Vec<&[u8]> = objects.iter().map(Vec::as_slice).collect();
         objects_pdf(&refs)
+    }
+
+    fn shared_form_dag_pdf(
+        depth: usize,
+        leaf_content: &[u8],
+        leaf_image: Option<Vec<u8>>,
+        inherit_resources: bool,
+    ) -> Vec<u8> {
+        shared_form_dag_pdf_pages(
+            1,
+            depth,
+            leaf_content,
+            leaf_image,
+            inherit_resources,
+            b"/F0 Do",
+        )
+    }
+
+    /// Build a one-page RC4-40 encrypted PDF (`user` / `owner` passwords) with
+    /// a Form XObject chain of `depth` levels rooted at `/F0` and arbitrary
+    /// page content.
+    fn encrypted_form_chain_pdf(depth: usize, page_content: &[u8]) -> Vec<u8> {
+        const ID0: [u8; 16] = [0x42; 16];
+        let owner_value = r2_owner_value(b"owner");
+        let file_key = r2_file_key(b"user", &owner_value, -4, &ID0);
+        let user_value = r2_user_value(b"user", &owner_value, -4, &ID0);
+        let encrypt_dict = format!(
+            "<< /Filter /Standard /V 1 /R 2 /O <{}> /U <{}> /P -4 >>",
+            hex(&owner_value),
+            hex(&user_value)
+        );
+
+        // 1: Catalog, 2: Pages, 3: Page, 4: Encrypt, 5..=5+depth-1: Forms,
+        // 5+depth: page Contents.
+        let first_form_id = 5usize;
+        let content_id = first_form_id + depth;
+        let mut objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R \
+                 /Resources << /XObject << /F0 {first_form_id} 0 R >> >> \
+                 /MediaBox [0 0 612 792] /Contents {content_id} 0 R >>"
+            )
+            .into_bytes(),
+            encrypt_dict.into_bytes(),
+        ];
+
+        for level in 0..depth {
+            let obj_num = (first_form_id + level) as u32;
+            let (xobjs, body): (Option<String>, &[u8]) = if level + 1 < depth {
+                let next_id = first_form_id + level + 1;
+                (Some(format!("/Next {next_id} 0 R")), b"/Next Do")
+            } else {
+                (None, b"")
+            };
+            let enc = encrypt_r2_stream(&file_key, obj_num, body);
+            objects.push(form_xobject(xobjs.as_deref(), &enc));
+        }
+
+        let enc_page = encrypt_r2_stream(&file_key, content_id as u32, page_content);
+        objects.push(stream_object(b"", &enc_page));
+
+        let refs: Vec<&[u8]> = objects.iter().map(Vec::as_slice).collect();
+        objects_pdf_with_trailer(
+            &refs,
+            &format!("/Encrypt 4 0 R /ID [<{}> <{}>]", hex(&ID0), hex(&ID0)),
+        )
+    }
+
+    fn assert_form_guard_refusal_across_surfaces(
+        label: &str,
+        bytes: Vec<u8>,
+        password: Option<&str>,
+        expected_page: usize,
+        expected_reason: &str,
+    ) {
+        let page_marker = format!("page {expected_page}");
+
+        let err = classify(bytes.clone(), password)
+            .err()
+            .unwrap_or_else(|| panic!("{label}: classify must fail closed"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&page_marker) && msg.contains(expected_reason),
+            "{label}: classify error must name {page_marker} and {expected_reason}: {msg}"
+        );
+        assert!(
+            !msg.contains("classification failed: Invalid PDF:"),
+            "{label}: classify error must not duplicate Invalid PDF prefix: {msg}"
+        );
+
+        let layout_err = page_layout(bytes.clone(), None, password, "pdf")
+            .err()
+            .unwrap_or_else(|| panic!("{label}: page_layout must fail closed"));
+        let layout_msg = layout_err.to_string();
+        assert!(
+            layout_msg.contains(&page_marker) && layout_msg.contains(expected_reason),
+            "{label}: page_layout error must name {page_marker} and {expected_reason}: {layout_msg}"
+        );
+        assert!(
+            !layout_msg.contains(&format!("{page_marker} (images): PDF {page_marker}")),
+            "{label}: page_layout error must not duplicate page prefix: {layout_msg}"
+        );
+
+        let images_err = page_images(bytes, None, password, "pdf", ImageDecode::None, None)
+            .err()
+            .unwrap_or_else(|| panic!("{label}: page_images must fail closed"));
+        let images_msg = images_err.to_string();
+        assert!(
+            images_msg.contains(&page_marker) && images_msg.contains(expected_reason),
+            "{label}: page_images error must name {page_marker} and {expected_reason}: {images_msg}"
+        );
     }
 
     #[test]
@@ -15690,160 +15916,479 @@ mod tests {
             ("2x2 zero-area image leaf", zero_area_leaf),
             ("inherited /Resources DAG", inherited_resources_dag),
         ] {
-            let err = classify(bytes.clone(), None)
-                .err()
-                .unwrap_or_else(|| panic!("{label}: classify must fail closed"));
-            assert!(
-                err.to_string().contains("page 0"),
-                "{label}: classify error must name page 0: {err}"
-            );
-
-            let layout_err = page_layout(bytes.clone(), None, None, "pdf")
-                .err()
-                .unwrap_or_else(|| panic!("{label}: page_layout must fail closed"));
-            assert!(
-                layout_err.to_string().contains("page 0"),
-                "{label}: page_layout error must name page 0: {layout_err}"
-            );
-
-            let images_err = page_images(bytes, None, None, "pdf", ImageDecode::None, None)
-                .err()
-                .unwrap_or_else(|| panic!("{label}: page_images must fail closed"));
-            assert!(
-                images_err.to_string().contains("page 0"),
-                "{label}: page_images error must name page 0: {images_err}"
-            );
+            assert_form_guard_refusal_across_surfaces(label, bytes, None, 0, "visit ceiling");
         }
     }
 
     #[test]
-    fn encrypted_form_xobject_depth_cap_fails_closed() {
-        fn encrypt_stream(file_key: &[u8], obj_num: u32, data: &[u8]) -> Vec<u8> {
-            use md5::{Digest, Md5};
-            let mut hasher = Md5::new();
-            hasher.update(file_key);
-            hasher.update(&obj_num.to_le_bytes()[..3]);
-            hasher.update([0u8, 0u8]);
-            let obj_key = hasher.finalize();
-            rc4(&obj_key[..file_key.len() + 5], data)
+    fn shared_form_dag_with_decodable_leaf_refuses_before_classify_page() {
+        // Depth 20 expands 2,097,151 Form visits. With a decodable 8x8 RGB
+        // leaf, upstream `classify_page` -> `extract_images` would materialize
+        // millions of images and even lift coverage past the empty-page floor
+        // if the guard did not run before `classify_page`.
+        let full_size_leaf =
+            shared_form_dag_pdf(20, b"/Im0 Do", Some(tiny_decodable_rgb_image()), false);
+        let sub_threshold_leaf = shared_form_dag_pdf(
+            20,
+            b"q 0.0001 0 0 0.0001 0 0 cm /Im0 Do Q",
+            Some(tiny_decodable_rgb_image()),
+            false,
+        );
+
+        for (label, bytes) in [
+            ("decodable full-size leaf", full_size_leaf),
+            ("decodable sub-threshold leaf", sub_threshold_leaf),
+        ] {
+            assert_form_guard_refusal_across_surfaces(label, bytes, None, 0, "visit ceiling");
         }
+    }
 
-        fn build_encrypted_form_chain(depth: usize) -> Vec<u8> {
-            const ID0: [u8; 16] = [0x42; 16];
-            let owner_value = r2_owner_value(b"owner");
-            let file_key = r2_file_key(b"user", &owner_value, -4, &ID0);
-            let user_value = r2_user_value(b"user", &owner_value, -4, &ID0);
-            let encrypt_dict = format!(
-                "<< /Filter /Standard /V 1 /R 2 /O <{}> /U <{}> /P -4 >>",
-                hex(&owner_value),
-                hex(&user_value)
-            );
+    #[test]
+    fn benign_repeated_form_paints_above_legacy_limit_succeed() {
+        // 5,000 repeated paints of a non-image Form XObject (above the old
+        // 4,096 visit limit) succeed cleanly across all guarded surfaces.
+        let five_k_dos = ["/F0 Do"; 5_000].join("\n");
+        let non_image_form = form_xobject(None, b"");
+        let non_image_pdf =
+            single_page_xobject_pdf(Some("/F0 5 0 R"), five_k_dos.as_bytes(), &[&non_image_form]);
+        assert_eq!(
+            classify(non_image_pdf.clone(), None)
+                .expect("5,000 non-image Form paints classify")
+                .pages[0]
+                .kind,
+            PageKind::Empty
+        );
+        assert!(
+            page_layout(non_image_pdf.clone(), None, None, "pdf")
+                .expect("5,000 non-image Form paints layout")[0]
+                .images
+                .is_empty()
+        );
+        assert!(
+            page_images(non_image_pdf, None, None, "pdf", ImageDecode::None, None)
+                .expect("5,000 non-image Form paints page_images")[0]
+                .images
+                .is_empty()
+        );
 
-            // 1: Catalog, 2: Pages, 3: Page, 4: Encrypt, 5..=5+depth-1: Forms,
-            // 5+depth: page Contents.
-            let first_form_id = 5usize;
-            let content_id = first_form_id + depth;
-            let mut objects: Vec<Vec<u8>> = vec![
-                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        // 4,500 repeated paints of an image Form XObject stay within both the
+        // per-page visit ceiling and image-handle ceiling.
+        let image_dos = ["/F0 Do"; 4_500].join("\n");
+        let image_form = form_xobject(Some("/Im0 6 0 R"), full_page_scan().as_bytes());
+        let scan = jbig2_image(612, 792);
+        let image_pdf = single_page_xobject_pdf(
+            Some("/F0 5 0 R"),
+            image_dos.as_bytes(),
+            &[&image_form, &scan],
+        );
+        assert_eq!(
+            classify(image_pdf.clone(), None)
+                .expect("4,500 image Form paints classify")
+                .pages[0]
+                .kind,
+            PageKind::Scanned
+        );
+        assert_eq!(
+            page_layout(image_pdf.clone(), None, None, "pdf")
+                .expect("4,500 image Form paints layout")[0]
+                .images
+                .len(),
+            4_500
+        );
+        assert_eq!(
+            page_images(image_pdf, None, None, "pdf", ImageDecode::None, None)
+                .expect("4,500 image Form paints page_images")[0]
+                .images
+                .len(),
+            4_500
+        );
+    }
+
+    #[test]
+    fn form_xobject_visit_ceiling_accepts_at_limit_and_refuses_one_past() {
+        // Depth 14 binary DAG = 2^15 - 1 = 32,767 visits. Adding one `/Leaf Do`
+        // hits `MAX_FORM_XOBJECT_VISITS` (32,768) exactly; adding two hits
+        // 32,769 (ceiling + 1).
+        assert_eq!((1usize << 15) - 1 + 1, MAX_FORM_XOBJECT_VISITS);
+
+        let at_limit = shared_form_dag_pdf_pages(1, 14, b"", None, false, b"/F0 Do\n/Leaf Do");
+        assert_eq!(
+            classify(at_limit.clone(), None)
+                .expect("exact visit ceiling classifies")
+                .pages[0]
+                .kind,
+            PageKind::Empty
+        );
+        assert!(
+            page_layout(at_limit.clone(), None, None, "pdf")
+                .expect("exact visit ceiling page_layout")[0]
+                .images
+                .is_empty()
+        );
+        assert!(
+            page_images(at_limit, None, None, "pdf", ImageDecode::None, None)
+                .expect("exact visit ceiling page_images")[0]
+                .images
+                .is_empty()
+        );
+
+        let over_limit =
+            shared_form_dag_pdf_pages(1, 14, b"", None, false, b"/F0 Do\n/Leaf Do\n/Leaf Do");
+        assert_form_guard_refusal_across_surfaces(
+            "visit ceiling + 1",
+            over_limit,
+            None,
+            0,
+            "visit ceiling",
+        );
+    }
+
+    #[test]
+    fn page_image_handle_ceiling_accepts_at_limit_and_refuses_one_past() {
+        // A Form XObject painting `/Im0 Do` 128 times invoked 128 times gives
+        // 128 Form visits (well under `MAX_FORM_XOBJECT_VISITS`) and exactly
+        // 16,384 image handles (`MAX_PAGE_IMAGE_HANDLES`), while bypassing the
+        // zero-Form fast path.
+        assert_eq!(128 * 128, MAX_PAGE_IMAGE_HANDLES);
+
+        let form_body = ["q 612 0 0 792 0 0 cm /Im0 Do Q"; 128].join("\n");
+        let form = form_xobject(Some("/Im0 6 0 R"), form_body.as_bytes());
+        let scan = jbig2_image(612, 792);
+        let at_limit_content = ["/F0 Do"; 128].join("\n");
+        let at_limit = single_page_xobject_pdf(
+            Some("/F0 5 0 R /Im0 6 0 R"),
+            at_limit_content.as_bytes(),
+            &[&form, &scan],
+        );
+
+        assert_eq!(
+            classify(at_limit.clone(), None)
+                .expect("exact handle ceiling classifies")
+                .pages[0]
+                .kind,
+            PageKind::Scanned
+        );
+        assert_eq!(
+            page_layout(at_limit.clone(), None, None, "pdf")
+                .expect("exact handle ceiling page_layout")[0]
+                .images
+                .len(),
+            MAX_PAGE_IMAGE_HANDLES
+        );
+        assert_eq!(
+            page_images(at_limit, None, None, "pdf", ImageDecode::None, None)
+                .expect("exact handle ceiling page_images")[0]
+                .images
+                .len(),
+            MAX_PAGE_IMAGE_HANDLES
+        );
+
+        let over_limit_content = format!("{at_limit_content}\n/Im0 Do");
+        let over_limit = single_page_xobject_pdf(
+            Some("/F0 5 0 R /Im0 6 0 R"),
+            over_limit_content.as_bytes(),
+            &[&form, &scan],
+        );
+        assert_form_guard_refusal_across_surfaces(
+            "handle ceiling + 1",
+            over_limit,
+            None,
+            0,
+            "image handle ceiling",
+        );
+    }
+
+    #[test]
+    fn document_form_guard_caches_shared_form_and_bounds_multi_page_visits() {
+        // 20 pages sharing a 16 KiB Form XObject decode that Form once across
+        // the document call rather than once per page.
+        let padding = " ".repeat(16 * 1024);
+        let form_body = format!("{padding}\n");
+        let shared_form = form_xobject(None, form_body.as_bytes());
+        let page_count = 20usize;
+        let first_page_id = 3usize;
+        let form_id = first_page_id + page_count;
+        let content_id = form_id + 1;
+        let kids: String = (0..page_count)
+            .map(|i| format!("{} 0 R", first_page_id + i))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            format!("<< /Type /Pages /Kids [{kids}] /Count {page_count} >>").into_bytes(),
+        ];
+        for _ in 0..page_count {
+            objects.push(
                 format!(
                     "<< /Type /Page /Parent 2 0 R \
-                     /Resources << /XObject << /F0 {first_form_id} 0 R >> >> \
+                     /Resources << /XObject << /Bg {form_id} 0 R >> >> \
                      /MediaBox [0 0 612 792] /Contents {content_id} 0 R >>"
                 )
                 .into_bytes(),
-                encrypt_dict.into_bytes(),
-            ];
-
-            for level in 0..depth {
-                let obj_num = (first_form_id + level) as u32;
-                let (header, body): (String, &[u8]) = if level + 1 < depth {
-                    let next_id = first_form_id + level + 1;
-                    (
-                        format!(
-                            "/Type /XObject /Subtype /Form /BBox [0 0 612 792] \
-                             /Resources << /XObject << /Next {next_id} 0 R >> >>"
-                        ),
-                        b"/Next Do",
-                    )
-                } else {
-                    (
-                        "/Type /XObject /Subtype /Form /BBox [0 0 612 792]".to_string(),
-                        b"",
-                    )
-                };
-                let enc = encrypt_stream(&file_key, obj_num, body);
-                objects.push(stream_object(header.as_bytes(), &enc));
-            }
-
-            let enc_page = encrypt_stream(&file_key, content_id as u32, b"/F0 Do");
-            objects.push(stream_object(b"", &enc_page));
-
-            let mut out = b"%PDF-1.4\n".to_vec();
-            let mut offsets = vec![0usize];
-            for (index, body) in objects.iter().enumerate() {
-                offsets.push(out.len());
-                out.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
-                out.extend_from_slice(body);
-                out.extend_from_slice(b"\nendobj\n");
-            }
-            let xref_at = out.len();
-            out.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
-            out.extend_from_slice(b"0000000000 65535 f \n");
-            for offset in &offsets[1..] {
-                out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
-            }
-            out.extend_from_slice(
-                format!(
-                    "trailer\n<< /Size {} /Root 1 0 R /Encrypt 4 0 R /ID [<{}> <{}>] >>\n\
-                     startxref\n{xref_at}\n%%EOF",
-                    objects.len() + 1,
-                    hex(&ID0),
-                    hex(&ID0)
-                )
-                .as_bytes(),
             );
-            out
         }
+        objects.push(shared_form);
+        objects.push(stream_object(b"", b"/Bg Do"));
+        let refs: Vec<&[u8]> = objects.iter().map(Vec::as_slice).collect();
+        let shared_pdf = objects_pdf(&refs);
 
-        let shallow = build_encrypted_form_chain(MAX_ENCRYPTED_FORM_DEPTH);
-        let ok = classify(shallow, Some("user"))
-            .expect("encrypted Form nesting at the depth ceiling classifies");
-        assert_eq!(ok.pages[0].kind, PageKind::Empty);
+        let doc = PdfDocument::from_bytes(shared_pdf.clone()).expect("shared Form PDF opens");
+        let mut guard = DocumentFormGuard::new();
+        for page in 0..page_count {
+            guard
+                .guard_page(&doc, page)
+                .expect("shared Form page passes");
+        }
+        assert_eq!(guard.decoded_bytes, form_body.len());
+        assert_eq!(guard.doc_visits, page_count);
+        assert_eq!(
+            classify(shared_pdf.clone(), None)
+                .expect("20-page shared Form classifies")
+                .pages
+                .len(),
+            page_count
+        );
 
-        let too_deep = build_encrypted_form_chain(MAX_ENCRYPTED_FORM_DEPTH + 1);
-        let err = classify(too_deep.clone(), Some("user"))
-            .err()
-            .expect("encrypted Form nesting past the depth ceiling must fail closed");
-        assert!(
-            err.to_string().contains("page 0"),
-            "encrypted Form refusal must name page 0: {err}"
+        // Cross-page resource isolation: a Form without its own `/Resources`
+        // inherits each page's `/Resources`, so page 0's benign `/X` binding
+        // must never mask page 1's over-budget DAG bound to `/X`.
+        let dag_depth = 16usize;
+        // 1: Catalog, 2: Pages, 3: Page 0, 4: Page 1, 5: resource-less Form,
+        // 6: benign image, 7..=7+dag_depth: DAG Forms, last: page content.
+        let first_dag_id = 7usize;
+        let content_obj_id = first_dag_id + dag_depth + 1;
+        let mut iso_objs: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R \
+                 /Resources << /XObject << /Wrap 5 0 R /X 6 0 R >> >> \
+                 /MediaBox [0 0 612 792] /Contents {content_obj_id} 0 R >>"
+            )
+            .into_bytes(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R \
+                 /Resources << /XObject << /Wrap 5 0 R /X {first_dag_id} 0 R >> >> \
+                 /MediaBox [0 0 612 792] /Contents {content_obj_id} 0 R >>"
+            )
+            .into_bytes(),
+            form_xobject(None, b"/X Do"),
+            jbig2_image(612, 792),
+        ];
+        for level in 0..dag_depth {
+            let next_id = first_dag_id + level + 1;
+            iso_objs.push(form_xobject(
+                Some(&format!("/Next {next_id} 0 R")),
+                b"/Next Do\n/Next Do",
+            ));
+        }
+        iso_objs.push(form_xobject(None, b""));
+        iso_objs.push(stream_object(b"", b"/Wrap Do"));
+        let iso_refs: Vec<&[u8]> = iso_objs.iter().map(Vec::as_slice).collect();
+        let iso_pdf = objects_pdf(&iso_refs);
+        assert_form_guard_refusal_across_surfaces(
+            "cross-page inherited-resource DAG",
+            iso_pdf,
+            None,
+            1,
+            "visit ceiling",
         );
-        let layout_err = page_layout(too_deep, None, Some("user"), "pdf")
-            .expect_err("page_layout must also refuse over-deep encrypted Form nesting");
-        assert!(
-            layout_err.to_string().contains("page 0"),
-            "page_layout encrypted Form refusal must name page 0: {layout_err}"
+
+        // Cumulative document-call visit ceiling: 9 pages each invoking a
+        // depth-14 DAG (32,767 visits per page <= MAX_FORM_XOBJECT_VISITS).
+        // 8 pages sum to 262,136 <= MAX_DOC_FORM_VISITS (262,144) and succeed;
+        // 9 pages sum to 294,903 > MAX_DOC_FORM_VISITS and refuse on page 8.
+        let nine_page_dag = shared_form_dag_pdf_pages(9, 14, b"", None, false, b"/F0 Do");
+        let first_eight = [0, 1, 2, 3, 4, 5, 6, 7];
+        assert_eq!(
+            classify_pages(
+                nine_page_dag.clone(),
+                Some(&first_eight),
+                None,
+                ClassifyOptions::new(InvisibleTextPolicy::UseExisting),
+            )
+            .expect("8 pages stay within document visit ceiling")
+            .pages
+            .len(),
+            8
         );
+        assert_eq!(
+            page_layout(nine_page_dag.clone(), Some(&first_eight), None, "pdf")
+                .expect("8 pages stay within document visit ceiling in page_layout")
+                .len(),
+            8
+        );
+        assert_eq!(
+            page_images(
+                nine_page_dag.clone(),
+                Some(&first_eight),
+                None,
+                "pdf",
+                ImageDecode::None,
+                None,
+            )
+            .expect("8 pages stay within document visit ceiling in page_images")
+            .len(),
+            8
+        );
+
+        assert_form_guard_refusal_across_surfaces(
+            "9-page cumulative document visit ceiling",
+            nine_page_dag,
+            None,
+            8,
+            "document Form XObject expansion visit ceiling",
+        );
+    }
+
+    #[test]
+    fn document_form_decode_budget_fails_closed() {
+        use std::io::Write as _;
+
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder
+            .write_all(&vec![b' '; 2 * 1024 * 1024])
+            .expect("zlib write");
+        let compressed = encoder.finish().expect("zlib finish");
+        let form = stream_object(
+            b"/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Filter /FlateDecode",
+            &compressed,
+        );
+
+        // 17 distinct Form objects each inflating to 2 MiB exceed the 32 MiB
+        // per-call decoded Form stream budget (`MAX_DOC_FORM_DECODE_BYTES`).
+        let count = 17usize;
+        let xobj_entries = (0..count)
+            .map(|i| format!("/F{i} {} 0 R", 5 + i))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let page_content = (0..count)
+            .map(|i| format!("/F{i} Do"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let forms: Vec<Vec<u8>> = (0..count).map(|_| form.clone()).collect();
+        let form_refs: Vec<&[u8]> = forms.iter().map(Vec::as_slice).collect();
+        let over_decode =
+            single_page_xobject_pdf(Some(&xobj_entries), page_content.as_bytes(), &form_refs);
+
+        assert_form_guard_refusal_across_surfaces(
+            "cumulative Form decoded stream budget",
+            over_decode,
+            None,
+            0,
+            "decoded stream budget",
+        );
+    }
+
+    #[test]
+    fn encrypted_form_xobjects_allow_deep_chains_and_enforce_do_visit_ceiling() {
+        // Legal depth-10 encrypted Form chain must succeed across all three
+        // guarded surfaces without false refusal.
+        let deep_chain = encrypted_form_chain_pdf(10, b"/F0 Do");
+        let cls = classify(deep_chain.clone(), Some("user"))
+            .expect("depth-10 encrypted Form chain classifies");
+        assert_eq!(cls.pages[0].kind, PageKind::Empty);
+        let layout = page_layout(deep_chain.clone(), None, Some("user"), "pdf")
+            .expect("depth-10 encrypted Form chain succeeds in page_layout");
+        assert!(layout[0].images.is_empty());
+        let images = page_images(
+            deep_chain,
+            None,
+            Some("user"),
+            "pdf",
+            ImageDecode::None,
+            None,
+        )
+        .expect("depth-10 encrypted Form chain succeeds in page_images");
+        assert!(images[0].images.is_empty());
+
+        // An encrypted page exceeding the page-level Form `Do` visit ceiling
+        // fails closed naming page 0 across classify, page_layout, and
+        // page_images.
+        let over_dos = vec!["/F0 Do"; MAX_FORM_XOBJECT_VISITS + 1].join("\n");
+        let over_budget = encrypted_form_chain_pdf(1, over_dos.as_bytes());
+        assert_form_guard_refusal_across_surfaces(
+            "encrypted over-budget Form Do calls",
+            over_budget,
+            Some("user"),
+            0,
+            "visit ceiling",
+        );
+    }
+
+    #[test]
+    fn cyclic_form_xobjects_terminate_and_preserve_image_handles() {
+        // Form A (obj 5) paints a full-page JBIG2 scan (obj 7) and calls Form B
+        // (obj 6); Form B calls Form A back (A -> B -> A).
+        let form_a = form_xobject(
+            Some("/Im0 7 0 R /B 6 0 R"),
+            format!("{}\n/B Do", full_page_scan()).as_bytes(),
+        );
+        let form_b = form_xobject(Some("/A 5 0 R"), b"/A Do");
+        let scan = jbig2_image(612, 792);
+        let cyclic =
+            single_page_xobject_pdf(Some("/A 5 0 R"), b"/A Do", &[&form_a, &form_b, &scan]);
+
+        let cls = classify(cyclic.clone(), None).expect("cyclic Forms terminate in classify");
+        assert_eq!(cls.pages[0].kind, PageKind::Scanned);
+        assert_eq!(cls.pages[0].reason, ClassifyReason::NoTextLayerPresent);
+
+        let layout = page_layout(cyclic.clone(), None, None, "pdf")
+            .expect("cyclic Forms terminate in page_layout");
+        assert_eq!(layout[0].images.len(), 1);
+
+        let images = page_images(cyclic, None, None, "pdf", ImageDecode::None, None)
+            .expect("cyclic Forms terminate in page_images");
+        assert_eq!(images[0].images.len(), 1);
+    }
+
+    #[test]
+    fn form_guard_handle_count_matches_engine_page_image_handles() {
+        // Below-ceiling DAG + repeated paints + inherited-resource Form +
+        // inline image inside a Form: verify the guard's counted handles match
+        // `PdfDocument::page_image_handles(0).len()` exactly.
+        // 5: root Form (own /Resources: /Mid 6, /Inherit 8)
+        // 6: mid Form (own /Resources: /Leaf 7) calling /Leaf twice
+        // 7: leaf Form (own /Resources: /Im0 9) painting /Im0 + 1 inline image
+        // 8: resource-less Form painting /Im0 (inherits from root Form? No,
+        //    called directly from page -> inherits page /Resources /Im0 9)
+        // 9: 8x8 decodable RGB image
+        let root_form = form_xobject(Some("/Mid 6 0 R"), b"/Mid Do\n/Mid Do");
+        let mid_form = form_xobject(Some("/Leaf 7 0 R"), b"/Leaf Do\n/Leaf Do");
+        let leaf_form = form_xobject(
+            Some("/Im0 9 0 R"),
+            b"/Im0 Do\nBI /W 8 /H 8 /CS /G /BPC 8 ID\n\
+              0000000000000000000000000000000000000000000000000000000000000000\nEI",
+        );
+        let inherit_form = form_xobject(None, b"/Im0 Do\n/Im0 Do");
+        let img = tiny_decodable_rgb_image();
+        let bytes = single_page_xobject_pdf(
+            Some("/Root 5 0 R /Inherit 8 0 R /Im0 9 0 R"),
+            b"/Root Do\n/Root Do\n/Inherit Do\n/Im0 Do",
+            &[&root_form, &mid_form, &leaf_form, &inherit_form, &img],
+        );
+
+        let doc = PdfDocument::from_bytes(bytes).expect("parity fixture opens");
+        let mut guard = DocumentFormGuard::new();
+        let summary = guard
+            .guard_page_counts(&doc, 0)
+            .expect("below-ceiling parity fixture passes guard");
+        let engine_handles = doc
+            .page_image_handles(0)
+            .expect("engine reads parity fixture handles");
+        assert_eq!(summary.handles, engine_handles.len());
+        // 2 * (2 * 2 * (1 + 1)) + 2 + 1 = 19 handles.
+        assert_eq!(summary.handles, 19);
     }
 
     #[test]
     fn repeated_form_xobject_paints_within_budget_recover_as_scanned() {
         let repeated_dos = ["/F0 Do"; 20].join("\n");
-        let form = stream_object(
-            b"/Type /XObject /Subtype /Form /BBox [0 0 612 792] \
-              /Resources << /XObject << /Im0 5 0 R >> >>",
-            full_page_scan().as_bytes(),
-        );
-        let bytes = objects_pdf(&[
-            b"<< /Type /Catalog /Pages 2 0 R >>",
-            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-            b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /F0 4 0 R >> >> \
-              /MediaBox [0 0 612 792] /Contents 6 0 R >>",
-            &form,
-            &jbig2_image(612, 792),
-            &stream_object(b"", repeated_dos.as_bytes()),
-        ]);
+        let form = form_xobject(Some("/Im0 6 0 R"), full_page_scan().as_bytes());
+        let scan = jbig2_image(612, 792);
+        let bytes =
+            single_page_xobject_pdf(Some("/F0 5 0 R"), repeated_dos.as_bytes(), &[&form, &scan]);
 
         let classification = classify(bytes.clone(), None).expect("20 form paints stay in budget");
         assert_eq!(classification.pages[0].kind, PageKind::Scanned);

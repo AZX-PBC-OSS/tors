@@ -223,15 +223,21 @@ The rules in brief:
   the scan it is (`"scanned"` with reason `"no_text_layer_present"`) and enters
   `pages_needing_ocr`, its measured signals unchanged. Genuine blank pages,
   unused image resources, sub-threshold or off-page boxes, zero-area matrices,
-  and images with a pixel dimension below two stay `"empty"`. Errors returned
-  by the handle or MediaBox reads, including pages that exceed the Form XObject
-  expansion ceiling, fail closed with page context; the handle API's existing
-  best-effort degradation for skipped `/Contents` array members,
-  content-operator syntax damage, and skipped Form XObjects still yields no
-  boxes. `pages=` (an `int`, a list, or a half-open
-  `(start, stop)` tuple) classifies only the selected 0-based pages, normalized
-  into document order like `pdf_page_markdown`'s selection; unselected pages,
-  damaged ones included, are never inspected. `page_count` stays the total
+  and images with a pixel dimension below two stay `"empty"`. Each selected
+  page is checked against the call-scoped Form XObject expansion guard before
+  `classify_page` runs, so pages or multi-page calls exceeding the per-page or
+  per-call Form XObject expansion or image-handle ceilings fail closed with
+  `ValueError` naming the 0-based page index before image extraction runs.
+  Errors returned by the handle or MediaBox reads also fail closed with page
+  context; the handle API's existing best-effort degradation for skipped
+  `/Contents` array members, content-operator syntax damage, and non-budget
+  skipped Form XObjects still yields no boxes. `pages=` (an `int`, a list, or
+  a half-open `(start, stop)` tuple) classifies only the selected 0-based
+  pages, normalized into document order like `pdf_page_markdown`'s selection;
+  unselected pages, damaged or over-budget ones included, are never inspected
+  (retrying healthy pages with `pages=[i]` isolates them, whereas retrying an
+  over-budget page alone refuses identically and skipping it avoids its
+  refusal). `page_count` stays the total
   physical page count, while `pages`, `page_kinds`, `pages_needing_ocr`,
   `has_text`, and `image_only` describe only the selected pages, so a
   selection of scanned pages is `image_only` even when the document carries
@@ -725,30 +731,35 @@ Failure semantics differ intentionally between `page_geometry` and
 `page_layout` on PDF pages: `page_geometry` keeps its best-effort per-entry
 `None` on an unreadable page box, whereas `page_layout` propagates every
 error `pdf_oxide` surfaces across its selected-page frame, text, and
-image-handle reads — raising `ValueError` (or `OSError` on I/O errors)
-carrying 0-based page-index and read-stage context instead of discarding them
-into blank entries (for example, truncated or `null` page objects,
-`/Count > /Kids`, missing or dangling `/MediaBox` targets, unreadable indirect
-`/XObject` dictionary targets, or surfaced single-stream `/Contents` errors
-such as broken `/FlateDecode` or non-stream targets). Stage labels (e.g.
-`(media box)`, `(images)`) identify the failing read call rather than the
-damaged object, so a broken `/Contents` stream may surface under `images`.
-Failure is all-or-nothing across the selection while unselected `pages=` are
-never inspected, so bulk callers needing healthy pages from a partially
-damaged PDF can retry per page with `pages=[i]`. Valid degenerate extents
-(`/MediaBox [0 0 0 0]`) short-circuit to `geometry=None` with empty
-`spans`/`lines`/`images` before content reads run, so content corruption on a
-degenerate-extent page is not reported. `page_layout` can only fail closed on
-errors `pdf_oxide` returns: failures that `pdf_oxide` silently tolerates
+image-handle reads and also enforces tors's call-scoped Form XObject expansion
+guard, raising `ValueError` (or `OSError` on I/O errors) carrying 0-based
+page-index and read-stage context instead of discarding them into blank
+entries (for example, truncated or `null` page objects, `/Count > /Kids`,
+missing or dangling `/MediaBox` targets, unreadable indirect `/XObject`
+dictionary targets, surfaced single-stream `/Contents` errors such as broken
+`/FlateDecode` or non-stream targets, or pages/calls exceeding the Form
+XObject expansion or image-handle ceilings). Stage labels (e.g. `(media box)`,
+`(images)`) identify the failing read call rather than the damaged object, so
+a broken `/Contents` stream or over-budget Form XObject expansion surfaces
+under `images`. Failure is all-or-nothing across the selection while
+unselected `pages=` are never inspected: retrying healthy pages with
+`pages=[i]` isolates them, whereas retrying an over-budget or damaged page
+alone refuses identically (skipping or dropping that page avoids its refusal).
+Valid degenerate extents (`/MediaBox [0 0 0 0]`) short-circuit to
+`geometry=None` with empty `spans`/`lines`/`images` before content reads run,
+so content corruption on a degenerate-extent page is not reported. Beyond
+tors's own Form XObject expansion guard, `page_layout` propagates only errors
+that `pdf_oxide` returns: failures that `pdf_oxide` silently tolerates
 internally (for example, individual broken `/Contents` array members,
 element-level `/MediaBox` coercion, unreadable `/CropBox` fallback to
 `/MediaBox`, dangling or non-dictionary `/Resources`/`/Font` entries falling
-back to defaults or empty spans, or individual `Operator::Do` XObject misses)
-are not surfaced by the engine and still return partial or default results.
-Valid blank pages, scanned/image-only pages, undefined `/Contents` indirect
-references (which `pdf_oxide` resolves to `null` per ISO 32000-1 §7.3.9), and
-decoded content streams carrying unparseable tokens still succeed with
-geometry intact and empty `spans`/`lines` (and `images` as present).
+back to defaults or empty spans, or non-budget individual `Operator::Do`
+XObject misses) are not surfaced by the engine and still return partial or
+default results. Valid blank pages, scanned/image-only pages, undefined
+`/Contents` indirect references (which `pdf_oxide` resolves to `null` per
+ISO 32000-1 §7.3.9), and decoded content streams carrying unparseable tokens
+still succeed with geometry intact and empty `spans`/`lines` (and `images` as
+present).
 
 ### Per-cell table boxes
 
@@ -866,14 +877,21 @@ decoded at all; ICC profiles are named, not carried).
 Three residual gaps the engine leaves, stated so a consumer never mistakes
 a shape for completeness: an image XObject with a missing or non-positive
 `/Width`·`/Height` yields NO handle at all (this surface cannot see it); a
-Form-XObject subtree's error is dropped by the engine's own `if let Ok`; a
-missing/unparseable `/ColorSpace` reports `DeviceRGB` with
-`color_space_declared: false`. A caller who needs certainty about the paint
-count must compare `len(images)` with the render's. Identity:
-`(page_index, paint_order)` pairs with `page_layout`'s `images` — the two
-surfaces are separate opens over the bytes (nothing cached across them), so
-a changed file between the calls breaks the pairing; and bytes decode EVERY
-selected image of every selected page (no per-image selection in v1).
+non-budget Form-XObject subtree's error is dropped by the engine's own
+`if let Ok`; a missing/unparseable `/ColorSpace` reports `DeviceRGB` with
+`color_space_declared: false`. Ordinary content-stream parse or read errors
+still degrade to `images: []` with geometry intact, whereas a page or
+multi-page call that exceeds the call-scoped Form XObject expansion or
+image-handle ceilings fails closed with `ValueError` naming the 0-based page
+index and aborts the call (unselected pages outside `pages=` are never
+inspected: retrying healthy pages with `pages=[i]` isolates them, whereas
+retrying an over-budget page alone refuses identically and skipping that page
+avoids its refusal). A caller who needs certainty about the paint count must
+compare `len(images)` with the render's. Identity: `(page_index, paint_order)`
+pairs with `page_layout`'s `images`: the two surfaces are separate opens over
+the bytes (nothing cached across them), so a changed file between the calls
+breaks the pairing; and bytes decode EVERY selected image of every selected
+page (no per-image selection in v1).
 
 Two recipes the seam exists for:
 

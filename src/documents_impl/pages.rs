@@ -560,26 +560,32 @@ fn docx_section_geometry(
 /// example, truncated or `null` page objects, `/Count > /Kids`, missing or
 /// dangling `/MediaBox` targets, unreadable indirect `/XObject` dictionary
 /// targets, or surfaced single-stream `/Contents` errors such as broken
-/// `/FlateDecode` or non-stream targets). Stage labels (e.g. `(media box)`,
+/// `/FlateDecode` or non-stream targets). Pages or multi-page calls that
+/// exceed the call-scoped Form XObject expansion or image-handle ceilings
+/// also fail closed with `DocumentError::Convert` carrying 0-based
+/// page-index and `(images)` stage context. Stage labels (e.g. `(media box)`,
 /// `(images)`) identify the failing read call rather than the damaged
-/// object (a broken `/Contents` stream may surface under `images`). Failure
-/// is all-or-nothing across the selection while unselected pages outside
-/// `pages=` are never inspected, so bulk callers needing healthy pages from
-/// a partially damaged PDF can retry per page with `pages=[i]`. Valid
-/// degenerate extents (`/MediaBox [0 0 0 0]`) short-circuit to
-/// `geometry: None` + empty lists before content reads run, so content
-/// corruption on a degenerate-extent page is not reported. `page_layout`
-/// can only fail closed on errors `pdf_oxide` returns: failures that
-/// `pdf_oxide` silently tolerates internally (for example, individual broken
-/// `/Contents` array members, element-level `/MediaBox` coercion, unreadable
-/// `/CropBox` fallback to `/MediaBox`, dangling or non-dictionary
+/// object (a broken `/Contents` stream or over-budget Form XObject expansion
+/// surfaces under `images`). Failure is all-or-nothing across the selection
+/// while unselected pages outside `pages=` are never inspected: retrying
+/// healthy pages with `pages=[i]` isolates them, whereas retrying an
+/// over-budget or damaged page alone refuses identically (skipping or
+/// dropping that page avoids its refusal). Valid degenerate extents
+/// (`/MediaBox [0 0 0 0]`) short-circuit to `geometry: None` + empty lists
+/// before content reads run, so content corruption on a degenerate-extent
+/// page is not reported. Beyond tors's own Form XObject expansion guard,
+/// `page_layout` propagates only errors that `pdf_oxide` returns: failures
+/// that `pdf_oxide` silently tolerates internally (for example, individual
+/// broken `/Contents` array members, element-level `/MediaBox` coercion,
+/// unreadable `/CropBox` fallback to `/MediaBox`, dangling or non-dictionary
 /// `/Resources`/`/Font` entries falling back to defaults or empty spans, or
-/// individual `Operator::Do` XObject misses) are not surfaced by the engine
-/// and still return partial or default results. Valid blank pages, scanned
-/// pages, undefined `/Contents` indirect references (`pdf_oxide` resolves
-/// missing indirect refs to `null` per ISO 32000-1 §7.3.9), and decoded
-/// content streams containing unparseable tokens succeed with geometry
-/// intact and empty lists; encrypted doors fail closed.
+/// non-budget individual `Operator::Do` XObject misses) are not surfaced by
+/// the engine and still return partial or default results. Valid blank
+/// pages, scanned pages, undefined `/Contents` indirect references
+/// (`pdf_oxide` resolves missing indirect refs to `null` per ISO 32000-1
+/// §7.3.9), and decoded content streams containing unparseable tokens
+/// succeed with geometry intact and empty lists; encrypted doors fail
+/// closed.
 /// Image boxes are never visibility-filtered (the engine's 2 pt drop law
 /// is the TEXT walk's): a wholly-outside-the-crop image is returned with
 /// out-of-range coordinates — the consumer clips to the page box.

@@ -115,22 +115,39 @@ When reporting, include:
    Deployments parsing untrusted PDFs should isolate PDF parsing in a
    dedicated worker process or sandbox alongside these seam protections.
    A second upstream `pdf_oxide 0.3.78` resource-exhaustion class is guarded at
-   the same seam: `PdfDocument::page_image_handles` recurses into Form XObjects
-   with a per-path cycle stack (depth 100) and no total visit or handle budget,
-   so a shared-Form DAG can expand exponentially in visit count and allocated
-   image handles. Every production caller in `src/pdf_impl.rs`
-   (`drawn_raster_area_ratio`, `page_has_drawn_raster`, `read_page_layout`, and
-   `page_images_one`) routes through `bounded_page_image_handles`, which takes
-   an O(1) fast path when a page declares no Form XObjects and otherwise counts
-   the exact Form XObject expansion in O(V + E) time via memoized DFS, failing
-   closed with `InvalidPdf` (`ValueError`) once a page exceeds 4,096 Form
-   XObject visits or 16,384 image handles. On encrypted documents (where
-   `pdf_oxide` does not expose Form stream decryption publicly), the guard
-   inspects the unencrypted `/Resources -> /XObject` graph alongside the
-   decrypted page content stream and bounds page-level Form `Do` calls to 4,096
-   and Form resource-graph nesting depth to 8; a shallow encrypted Form graph
-   with high fan-out inside encrypted Form streams remains a residual until
-   upstream `pdf_oxide` adds an internal expansion budget.
+   the same seam: both `PdfDocument::extract_images` (reached from
+   `PdfDocument::classify_page` -> `gather_page_signals`) and
+   `PdfDocument::page_image_handles` recurse into Form XObjects with a per-path
+   cycle stack (depth 100) and no total visit or handle budget, so a
+   shared-Form DAG can expand exponentially in visit count and allocated image
+   data or handles. A document-scoped `DocumentFormGuard` is allocated once per
+   call across `pdf_classify` (running at the top of `classify_one_page` before
+   `doc.classify_page`, with Pass B/C handle reads hitting its guarded-page set
+   in O(1)), `page_layout`, and `page_images` (`to_markdown` uses
+   `ConversionOptions::default()` with `include_images = false`, so it does not
+   invoke `extract_images`). Pages declaring no Form XObjects take an O(1) fast
+   path without touching content streams. On unencrypted documents with Form
+   XObjects, `DocumentFormGuard` caches compact parsed `FormSummary` metadata
+   across pages (dropping raw decoded bytes immediately) and counts exact Form
+   expansion via memoized DFS keyed by `(form_ref, effective_res_owner)`:
+   because a Form without its own `/Resources` inherits its caller's resource
+   dictionary, the same Form object can expand differently under different
+   effective resource owners, so Form-owned scopes persist across pages while
+   page-inherited scopes stay local to the current page and cycle-truncated or
+   recursion-capped subtrees are never memoized. Per-page caps are 32,768 Form
+   XObject visits and 16,384 image handles (on Form-bearing pages); per-call
+   cumulative caps across all inspected pages are 262,144 Form XObject visits,
+   65,536 distinct `(form_ref, effective_res_owner)` evaluations, and 32 MiB of
+   decoded Form stream bytes. Exceeding any cap fails closed with `InvalidPdf`
+   (`ValueError`) naming the 0-based page index on `pdf_classify`,
+   `page_layout`, and `page_images`. On encrypted documents (where `pdf_oxide`
+   does not expose Form stream decryption publicly), the guard never calls
+   `Object::decode_stream_data()` on Form streams; it inspects the decrypted
+   page content stream against the page-level Form `Do` visit cap (32,768 per
+   page, 262,144 per call) and direct image handle cap (16,384 per page).
+   Nested Form-to-Form fan-out inside encrypted Form streams remains an
+   upstream `pdf_oxide` residual until upstream adds an internal expansion
+   budget.
    The `documents_markdown`
    fuzz target is built, committed, and type-checked on every PR as the
    repro/differential harness (its PDF conversions are checked against
