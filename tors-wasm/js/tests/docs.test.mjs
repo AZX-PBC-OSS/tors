@@ -20,6 +20,7 @@ import {
   scrubSecretsReport,
   stripControls,
   stripInvisible,
+  stripUnstorable,
   unfoldSpans,
 } from "@azx-pbc/tors";
 import { Replace, Rule, Seg } from "@azx-pbc/tors/builders";
@@ -133,6 +134,15 @@ test("docs stripControls examples match runtime behavior", () => {
   assert.equal(stripControls("a\u0000b\u0000c", "c0", false, ""), "abc");
   refused("invalid_mode", () => stripControls("text", "minimal"));
   refused("invalid_argument", () => stripControls("text", "c0", false, "x"));
+});
+
+test("docs stripUnstorable examples match runtime behavior", () => {
+  assert.equal(stripUnstorable("line one\u0000line two"), "line oneline two");
+  assert.equal(stripUnstorable("keep \t\r\n and \ufffd"), "keep \t\r\n and \ufffd");
+  assert.equal(stripUnstorable("a\ud800b"), "ab");
+  // A valid high+low pair is one astral scalar and survives the deletion.
+  assert.equal(stripUnstorable("a\ud800\udc00b"), "a\ud800\udc00b");
+  refused("invalid_argument", () => stripUnstorable(1));
 });
 
 test("docs NFKC fold examples match runtime behavior", () => {

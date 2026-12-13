@@ -38,7 +38,7 @@ pipeline codecs and scrubbers
 ``decode_utf16``, ``b64_encode_bytes``/``b64_decode``,
 ``truncate_ellipsis``/``truncate_suffix_to_bounds``/``truncate_to_bounds``/
 ``truncate_to_bytes``,
-``strip_accents``, ``strip_controls``, ``strip_html_tags``,
+``strip_accents``, ``strip_controls``, ``strip_unstorable``, ``strip_html_tags``,
 ``scrub_log_text``, ``scrub_pii``/``scrub_pii_report``,
 ``scrub_secrets``/``scrub_secrets_report``, the bounds reporters
 ``word_bounds``/``sentence_bounds``, the O(n) document-scale counters
@@ -143,7 +143,7 @@ __all__: list[str] = []
 # large inputs), and the input-scaling text/byte pipeline codecs and
 # scrubbers (normalize/finalize, decode_utf8/finalize_utf8/decode_utf16,
 # b64_encode_bytes/b64_decode, all four truncate spellings,
-# strip_accents/strip_controls/strip_html_tags, scrub_log_text,
+# strip_accents/strip_controls/strip_unstorable/strip_html_tags, scrub_log_text,
 # scrub_pii/scrub_pii_report,
 # scrub_secrets/scrub_secrets_report, word_bounds/sentence_bounds, the O(n) document-scale
 # counters and SimHash fingerprinters word_count/sentence_count/
@@ -239,6 +239,7 @@ _WRAPPED = (
     "strip_controls",
     "strip_html_tags",
     "strip_invisible",
+    "strip_unstorable",
     "tf_idf",
     "truncate_ellipsis",
     "truncate_suffix_to_bounds",

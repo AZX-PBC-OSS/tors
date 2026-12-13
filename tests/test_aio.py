@@ -251,6 +251,8 @@ class TestAwaitCorrectness:
             ("strip_controls", ("render\x1b[31mred\x00\x00text",), {"strip_ansi": True}),
             ("strip_controls", ("a\x00b",), {"replacement": ""}),
             ("strip_controls", ("a\u00a0b",), {"mode": "nonprintable", "replacement": ""}),
+            ("strip_unstorable", ("a\x00b\ud800c\td",), {}),
+            ("strip_unstorable", ("plain ascii \u4e16\u754c",), {}),
             (
                 "strip_accents",
                 (
@@ -466,15 +468,17 @@ class TestSurrogateTwins:
     def test_surrogate_bearing_text_crosses_every_surrogate_safe_twin(self) -> None:
         text = "a\ud800b"
 
-        async def run() -> tuple[str, str, object]:
+        async def run() -> tuple[str, str, str, object]:
             return (
                 await tors.aio.strip_invisible(text, mode="renderless"),
+                await tors.aio.strip_unstorable(text),
                 await tors.aio.strip_controls(text, mode="nonprintable"),
                 await tors.aio.fold_with_offsets(text, mode="renderless"),
             )
 
-        stripped, scrubbed, folded = asyncio.run(run())
+        stripped, unstored, scrubbed, folded = asyncio.run(run())
         assert stripped == "ab"
+        assert unstored == "ab"
         assert scrubbed == "a b"
         assert folded.text == "ab"
         assert folded.origins == [0, 2]

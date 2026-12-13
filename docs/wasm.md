@@ -210,6 +210,27 @@ Both modes are total over any string, including one holding a lone surrogate
 (see [Lone surrogates in UTF-16 strings](#lone-surrogates-in-utf-16-strings)), and an unknown
 mode name is `invalid_mode`, never silently ignored.
 
+### Storage-safe deletion
+
+`stripUnstorable(text)` deletes only the two scalar classes a PostgreSQL
+`text`/`varchar` value or a `jsonb` string value cannot hold: `U+0000` and lone
+UTF-16 surrogates. Everything else, including `\n`, `\t`, the remaining C0 and
+C1 controls, a literal `U+FFFD`, and astral emoji, comes back verbatim. Use
+`stripControls` when control runs must become spaces or disappear; this one is
+for text bound for storage, and it is not a JSON escaper.
+
+```ts
+import { stripUnstorable } from "@azx-pbc/tors";
+
+stripUnstorable("line one\u0000line two");  // "line oneline two"
+stripUnstorable("keep \t\r\n and \ufffd");  // unchanged
+stripUnstorable("a\ud800b");                // "ab": deleted, not substituted
+```
+
+A valid high+low pair (`"\ud800\udc00"`, `"🔐"`) is one astral scalar, not a
+lone surrogate, and survives; only an unpaired code unit is deleted. A
+non-string argument is `invalid_argument`.
+
 ### The seven fold modes
 
 | Mode | What it does |
@@ -281,13 +302,14 @@ A JavaScript string is a sequence of UTF-16 code units, so it may legally hold
 an unpaired surrogate (`"\uD800"`), which has no UTF-8 spelling. Every text
 argument is total over them. Each lone surrogate crosses into the compiled
 module as exactly one `U+FFFD`, so **every UTF-16 offset stays the caller's**,
-and the printability-sensitive functions (`hasVisibleInk`, `stripInvisible`,
-`stripControls`, `foldWithOffsets`, and `CompiledRedactor`'s
-`scrubFolded`/`containsFolded`) also receive the surrogate's position, which is
-what classifies it as non-printable:
+and the functions that need that distinction (`hasVisibleInk`, `stripInvisible`,
+`stripControls`, `stripUnstorable`, `foldWithOffsets`, and `CompiledRedactor`'s
+`scrubFolded`/`containsFolded`) also receive the surrogate's position: the
+printability-sensitive ones classify it as non-printable, while `stripUnstorable`
+deletes it:
 
 ```ts
-import { foldWithOffsets, hasVisibleInk, stripControls, stripInvisible } from "@azx-pbc/tors";
+import { foldWithOffsets, hasVisibleInk, stripControls, stripInvisible, stripUnstorable } from "@azx-pbc/tors";
 
 hasVisibleInk("\ud800");                          // false: a surrogate renders nothing
 hasVisibleInk("\ufffd");                          // true: a literal replacement is printable
@@ -295,6 +317,7 @@ stripInvisible("a\ud800b", "renderless");         // "ab": dropped with the othe
 stripInvisible("a\ud800b", "minimal");            // "a\ufffdb": kept as the replacement
 stripControls("a\ud800b", "nonprintable");        // "a b": collapsed as a non-printable run
 stripControls("a\ud800b", "c0");                  // "a\ufffdb": not a C0 control
+stripUnstorable("a\ud800b");                      // "ab": unstorable, so deleted
 
 const folded = foldWithOffsets("a\ud800b", "renderless");
 folded.text;    // "ab"

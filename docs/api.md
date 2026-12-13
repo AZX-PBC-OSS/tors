@@ -31,7 +31,7 @@ cannot encode. Surfaces that re-encode or hash the text (`normalize`,
 The folding, control, redaction, scrubbing, key-matching, multi-pattern
 replace, and HTML-extraction surfaces —
 `has_visible_ink`, `strip_invisible`, `fold_with_offsets`, `strip_controls`,
-`strip_html_tags`,
+`strip_unstorable`, `strip_html_tags`,
 every `CompiledRedactor` scan method,
 `CompiledKeyMatcher.matching_key`/`is_sensitive`, `scrub_log_text`,
 `scrub_pii`/`scrub_pii_report`, `scrub_secrets`/`scrub_secrets_report`,
@@ -51,6 +51,9 @@ as non-printable (a lone surrogate's `str.isprintable()` is `False`, a literal
 - `strip_controls(mode="nonprintable")` collapses it into its non-printable
   run, while `mode="c0"` keeps the replacement (a surrogate is not a C0
   control);
+- `strip_unstorable` deletes it outright, with every `U+0000`: a surrogate has
+  no UTF-8 spelling and a NUL is rejected by PostgreSQL, so neither belongs in
+  a string bound for storage;
 - a raw scan sees the replacement as an ordinary printable `U+FFFD`
   character: a class wide enough to contain it (a `non_ws_delim` run, the log
   scrub's userinfo password run) redacts it with the rest of its run, while a
@@ -255,6 +258,44 @@ tors.strip_controls("line one\x00\x00line two", replacement="")
 ```
 
 **Async**: `await tors.aio.strip_controls(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
+
+## `tors.strip_unstorable`
+
+```python
+def strip_unstorable(text: str) -> str: ...
+```
+
+Delete every scalar a PostgreSQL string value cannot hold, one GIL-released
+native pass: `U+0000` and every lone UTF-16 surrogate. Nothing else is
+touched. `\n`, `\r`, `\t`, the remaining C0 controls and DEL, C1 controls, a
+literal `U+FFFD`, and all ordinary Unicode, astral scalars included, survive
+verbatim.
+
+This is the primitive for text bound for a `text`/`varchar` column or a
+`jsonb` string value: PostgreSQL rejects `U+0000` outright, and a lone
+surrogate has no UTF-8 spelling. It is deliberately narrower than
+[`strip_controls`](#torsstrip_controls): it deletes rather than replaces, and
+it keeps control characters that are storable but not display-friendly. Reach
+for `strip_controls` when a control run must become one space or disappear.
+
+It is **not** a raw JSON escaper. It does not quote, backslash-escape, or
+validate JSON syntax, and it leaves every JSON-significant character in place:
+the result is a storable string, not a serialized JSON document.
+
+`tors.strip_unstorable(s) is s` exactly when `s` holds no NUL and no lone
+surrogate. A surrogate-bearing argument never comes back as the original
+object: each surrogate is deleted, so the output is always valid UTF-8.
+
+```python
+tors.strip_unstorable("line one\x00line two")
+# "line oneline two"
+tors.strip_unstorable("keep \t\r\n and \ufffd")
+# "keep \t\r\n and \ufffd": unchanged, and the same object
+tors.strip_unstorable("a\ud800b")
+# "ab": the lone surrogate is deleted, not replaced
+```
+
+**Async**: `await tors.aio.strip_unstorable(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
 
 ## Input limits on the scrubbers
 

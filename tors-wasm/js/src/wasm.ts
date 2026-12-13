@@ -121,6 +121,7 @@ interface WasmModule {
   has_visible_ink(text: string, mask?: Uint32Array): boolean;
   strip_invisible(text: string, mode?: string | null, mask?: Uint32Array): string;
   strip_controls(text: string, mode?: string | null, stripAnsi?: boolean, replacement?: string | null, mask?: Uint32Array): string;
+  strip_unstorable(text: string, mask?: Uint32Array): string;
   fold_with_offsets_json(
     text: string,
     mode?: string | null,
@@ -154,6 +155,7 @@ const EXPORTS = [
   "has_visible_ink",
   "strip_invisible",
   "strip_controls",
+  "strip_unstorable",
   "fold_with_offsets_json",
   "unfold_spans_json",
   "validate_fold_options",

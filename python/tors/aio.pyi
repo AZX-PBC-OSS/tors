@@ -44,6 +44,7 @@ async def strip_controls(
     strip_ansi: bool = False,
     replacement: Literal[" ", ""] = " ",
 ) -> str: ...
+async def strip_unstorable(text: str) -> str: ...
 async def scrub_pii(
     text: str,
     rules: Sequence[PiiRuleName] | None = None,

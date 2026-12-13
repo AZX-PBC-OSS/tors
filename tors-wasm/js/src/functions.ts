@@ -441,6 +441,25 @@ export function stripControls(
 }
 
 /**
+ * Delete every scalar a PostgreSQL text/varchar/jsonb string value cannot hold:
+ * `U+0000` and lone UTF-16 surrogates.
+ *
+ * Nothing else is touched: newlines, tabs, the remaining C0 controls and DEL, C1
+ * controls, a literal `U+FFFD`, and all ordinary Unicode including astral scalars
+ * survive verbatim. Reach for {@link stripControls} when control runs must become
+ * spaces or disappear. This makes a value safe to store in a `text`/`varchar`
+ * column or a `jsonb` string value; it is not a JSON escaper.
+ *
+ * A lone surrogate is deleted, never substituted: `stripUnstorable("a\ud800b")` is
+ * `"ab"`, while a valid high+low pair is one astral scalar and stays.
+ */
+export function stripUnstorable(text: string): string {
+  assertString(text, "text");
+  const mask = loneSurrogateScalarIndices(text);
+  return translated(() => wasmModule().strip_unstorable(text, mask));
+}
+
+/**
  * Fold the text under `mode` — absent means `"ascii_printable"` — and report how to
  * map a span back to the source.
  *

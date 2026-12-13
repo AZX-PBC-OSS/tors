@@ -716,6 +716,15 @@ pub fn strip_controls(
     Ok(controls_impl::strip_controls_with_options_masked(text, options, mask).into_owned())
 }
 
+/// Delete every scalar a PostgreSQL `text`/`varchar`/`jsonb` string value
+/// cannot hold: `U+0000` and the masked lone-surrogate positions, and nothing
+/// else. `mask` marks the neutralized surrogate positions, whose `U+FFFD`
+/// replacement goes with them; every other scalar, a literal `U+FFFD`
+/// included, is kept verbatim.
+pub fn strip_unstorable(text: &str, mask: fold_impl::PrintabilityMask<'_>) -> String {
+    controls_impl::strip_unstorable_masked(text, mask).into_owned()
+}
+
 /// Return whether `text` contains any non-whitespace visible scalar. `mask`
 /// marks the neutralized lone-surrogate positions, which carry no ink.
 #[must_use]

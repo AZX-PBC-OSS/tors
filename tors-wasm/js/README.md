@@ -95,6 +95,25 @@ stripControls("log\u0085\u202e\u00a0wash", "nonprintable"); // "log wash"
 stripControls("a\u0000b\u0000c", "c0", false, ""); // "abc"
 ```
 
+`stripUnstorable` deletes only what a PostgreSQL `text`/`varchar` column or a
+`jsonb` string value cannot hold: `U+0000` and lone UTF-16 surrogates.
+Everything else stays verbatim, `\n`, `\t`, the remaining C0 and C1 controls, a
+literal `U+FFFD`, and astral emoji included. Use `stripControls` when control
+runs must become spaces or disappear; this one is for text bound for storage,
+and it is not a JSON escaper.
+
+```ts
+import { stripUnstorable } from "@azx-pbc/tors";
+
+stripUnstorable("line one\u0000line two");  // "line oneline two"
+stripUnstorable("keep \t\r\n and \ufffd");  // unchanged
+stripUnstorable("a\ud800b");                // "ab": deleted, not substituted
+```
+
+A valid high+low pair (`"\ud800\udc00"`, `"🔐"`) is one astral scalar and
+survives; only an unpaired code unit is deleted. A non-string argument raises
+`TorsError("invalid_argument")`.
+
 ## Fold, then detect
 
 An attacker hides a credential behind invisible characters so a pattern match misses it.

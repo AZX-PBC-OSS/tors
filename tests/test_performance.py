@@ -676,6 +676,21 @@ def test_scrub_log_text_beats_the_regex_chain_on_exception_text(size_bytes: int)
     )
 
 
+def test_strip_unstorable_grows_linearly_with_the_input() -> None:
+    """NUL-dense input forces deletion and output allocation throughout the
+    pass. A 4x input may cost at most 2.5x per doubling, measured in calling
+    thread CPU time so runner descheduling cannot imitate extra work."""
+    small = "a\x00" * ((3 * _MIB) // 2)
+    large = "a\x00" * ((12 * _MIB) // 2)
+    small_ms = min_thread_cpu_ms(tors.strip_unstorable, small, samples=2)
+    large_ms = min_thread_cpu_ms(tors.strip_unstorable, large, samples=2)
+
+    assert large_ms < 6.25 * small_ms, (
+        f"strip_unstorable grew {small_ms:.2f} -> {large_ms:.2f} ms of CPU over "
+        f"a 4x input ({large_ms / small_ms:.2f}x): the deletion pass is superlinear"
+    )
+
+
 # The grapheme scan's growth contract: one flat CPU cost per MiB, so 4x the
 # input (3 MiB -> 12 MiB, reusing the replaced absolute band's 12 MiB
 # corpus) may cost at most 2.5x per doubling -- 6.25x over this span. See the

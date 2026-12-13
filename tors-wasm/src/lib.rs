@@ -285,6 +285,13 @@ pub fn strip_controls(
     ))
 }
 
+/// Forward to [`core::strip_unstorable`]; `mask` marks the neutralized
+/// lone-surrogate positions (see `printability_mask`).
+#[wasm_bindgen]
+pub fn strip_unstorable(text: &str, mask: Option<Vec<u32>>) -> String {
+    core::strip_unstorable(text, &printability_mask(mask))
+}
+
 /// Forward to [`core::fold_with_offsets_json`], validating `max_chars` as a raw
 /// JS number and `fold_fullstop` as a raw JS boolean.
 #[wasm_bindgen]

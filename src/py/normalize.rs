@@ -138,3 +138,33 @@ pub fn strip_controls(
         controls_impl::strip_controls_with_options_masked(s, options, nonprintable)
     })
 }
+
+/// `tors.strip_unstorable(text)`: delete every scalar a PostgreSQL
+/// `text`/`varchar`/`jsonb` string value cannot hold, one GIL-released
+/// native pass.
+///
+/// Exactly two scalar classes are deleted: `U+0000`, and every lone UTF-16
+/// surrogate the argument boundary neutralized to `U+FFFD` (the mask marks
+/// those positions, so a literal `U+FFFD` is kept). Everything else
+/// survives verbatim: `\n`, `\r`, `\t`, the remaining C0 controls and DEL,
+/// C1 controls, literal `U+FFFD`, and all ordinary Unicode including astral
+/// scalars. Reach for `strip_controls` when control runs must become spaces
+/// rather than be kept.
+///
+/// This makes a value safe to store in a PostgreSQL text column or a `jsonb`
+/// string value; it is not a JSON escaper, and it does not quote,
+/// backslash-escape, or otherwise validate JSON.
+///
+/// Identity-return contract: `tors.strip_unstorable(s) is s` exactly when
+/// `s` holds no NUL and no lone surrogate. A surrogate-bearing argument
+/// never comes back as the original object: its surrogates are deleted, so
+/// the result is valid UTF-8.
+///
+/// GIL model: `detached_transform_surrogate_safe`'s shape, the same as
+/// `normalize`.
+#[pyfunction]
+pub fn strip_unstorable(py: Python<'_>, text: Bound<'_, PyString>) -> PyResult<Py<PyAny>> {
+    detached_transform_surrogate_safe(py, text, |s, mask| {
+        controls_impl::strip_unstorable_masked(s, mask)
+    })
+}

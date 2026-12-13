@@ -151,6 +151,22 @@ def strip_controls(
     replacement: Literal[" ", ""] = " ",
 ) -> str: ...
 
+# Delete every scalar a PostgreSQL text/varchar/jsonb string value cannot
+# hold: U+0000 and every lone UTF-16 surrogate. Nothing else is touched:
+# \n, \r, \t, the remaining C0 controls and DEL, C1 controls, a literal
+# U+FFFD, and all ordinary Unicode including astral scalars survive
+# verbatim. Reach for strip_controls when control runs must become spaces
+# instead of being kept. This makes a value safe to store in a text column
+# or a jsonb string value; it is not a JSON escaper (it never quotes,
+# backslash-escapes, or validates JSON).
+# tors.strip_unstorable(s) is s exactly when s holds no NUL and no lone
+# surrogate; a surrogate-bearing argument never returns the original
+# object, because its surrogates are deleted and the result is valid UTF-8.
+#
+# GIL note: detached_transform_surrogate_safe's shape, the same as
+# strip_controls.
+def strip_unstorable(text: str) -> str: ...
+
 # The three `scrub_pii` rule presets, in their published order: the
 # default `rules=None` selects (contacts, then keys), the opt-in
 # structured set alone (canonical precedence order), and the full set in

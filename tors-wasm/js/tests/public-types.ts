@@ -8,6 +8,7 @@ import {
   scrubSecrets,
   scrubSecretsReport,
   stripControls,
+  stripUnstorable,
   unfoldSpans,
   type CompiledSpan,
   type ControlMode,
@@ -58,6 +59,13 @@ void scrubbedAnsi;
 void scrubbedDeleted;
 // @ts-expect-error -- the replacement policy is a closed pair, never an arbitrary string.
 stripControls("a", "c0", false, "x");
+
+// The storage-safety deletion takes exactly one text argument.
+const storable: string = stripUnstorable("a\u0000b\ud800c");
+void storable;
+// @ts-expect-error -- text is a string, never a number.
+stripUnstorable(1);
+
 // @ts-expect-error -- the ANSI flag is a boolean, not its string spelling.
 stripControls("a", "c0", "true");
 const handBuilt: FoldedText = { text: "ab", utf16Length: 2, origins: [0, 1] };

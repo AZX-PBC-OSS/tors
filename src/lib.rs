@@ -895,6 +895,7 @@ fn _tors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(truncate_suffix_to_bounds, m)?)?;
     m.add_function(wrap_pyfunction!(truncate_ellipsis, m)?)?;
     m.add_function(wrap_pyfunction!(strip_controls, m)?)?;
+    m.add_function(wrap_pyfunction!(strip_unstorable, m)?)?;
     m.add_function(wrap_pyfunction!(scrub_log_text, m)?)?;
     m.add_function(wrap_pyfunction!(scrub_pii, m)?)?;
     m.add_function(wrap_pyfunction!(scrub_pii_report, m)?)?;

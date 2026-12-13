@@ -43,6 +43,16 @@ async def scrub_controls_without_blocking_the_loop() -> str:
 
 assert asyncio.run(scrub_controls_without_blocking_the_loop()) == "ab"
 
+storable_text: str = tors.strip_unstorable("a\x00b\nc\td")
+assert storable_text == "ab\nc\td"
+
+
+async def strip_unstorable_without_blocking_the_loop() -> str:
+    return await tors.aio.strip_unstorable("a\x00b")
+
+
+assert asyncio.run(strip_unstorable_without_blocking_the_loop()) == "ab"
+
 spans: list[tuple[int, int]] = tors.chunk_text("cats are cute and cats are fun", 12)
 assert spans == [(0, 8), (8, 17), (17, 26), (26, 30)]
 

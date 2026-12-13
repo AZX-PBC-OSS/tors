@@ -47,11 +47,20 @@
 //! One forward pass over `chars`, O(n), allocating only when the input
 //! actually changes (the crate's `Cow` identity convention: `tors.strip_controls(s)
 //! is s` exactly when `s` survives the requested scrub unchanged).
+//!
+//! The same module owns [`strip_unstorable`], the narrower deletion policy a
+//! storage boundary needs: it removes only `U+0000` and masked lone UTF-16
+//! surrogates, the two scalar classes a PostgreSQL `text`/`varchar`/`jsonb`
+//! string value cannot hold, and keeps every other scalar (newlines, tabs,
+//! the remaining C0/C1 controls, literal `U+FFFD`, all ordinary Unicode)
+//! verbatim. It is deliberately not a scrub: nothing is replaced, and the
+//! printability table is not consulted, because valid text may be
+//! non-printable and still storable.
 
 use std::borrow::Cow;
 
 use anstyle_parse::state::{Action, State, state_change};
-use memchr::memchr2;
+use memchr::{memchr, memchr2};
 
 use crate::fold_impl::{MaskCursor, PrintabilityMask, is_printable_with};
 
@@ -154,32 +163,26 @@ pub struct ControlScrubOptions {
     pub strip_ansi: bool,
 }
 
-/// The pending output of one scrub walk.
+/// The output of one walk, which stays the input borrow until the walk's
+/// first change.
 ///
 /// The buffer is allocated lazily, at the first character the walk actually
 /// changes: everything before that point is still the untouched input prefix,
 /// so a walk that changes nothing never allocates and returns a borrow.
-struct ScrubSink<'a> {
+struct LazyOutput<'a> {
     text: &'a str,
     out: Option<String>,
-    in_run: bool,
-    replacement: ControlReplacement,
 }
 
-impl<'a> ScrubSink<'a> {
-    fn new(text: &'a str, replacement: ControlReplacement) -> Self {
-        Self {
-            text,
-            out: None,
-            in_run: false,
-            replacement,
-        }
+impl<'a> LazyOutput<'a> {
+    fn new(text: &'a str) -> Self {
+        Self { text, out: None }
     }
 
-    /// Copy the still-untouched prefix up to `byte` and start the output.
-    /// `byte` is a char boundary by construction (it comes from
-    /// `char_indices`).
-    fn begin(&mut self, byte: usize) {
+    /// Drop one scalar: copy the still-untouched prefix up to `byte` and
+    /// start the output. `byte` is a char boundary by construction (it comes
+    /// from `char_indices`).
+    fn drop_scalar(&mut self, byte: usize) {
         if self.out.is_none() {
             let mut out = String::with_capacity(self.text.len());
             out.push_str(&self.text[..byte]);
@@ -187,11 +190,42 @@ impl<'a> ScrubSink<'a> {
         }
     }
 
-    /// Keep one scalar.
+    /// Keep one scalar: appended once the output has started, a no-op before
+    /// that (the scalar is still part of the borrowed prefix).
     fn keep(&mut self, c: char) {
         if let Some(out) = &mut self.out {
             out.push(c);
         }
+    }
+
+    fn finish(self) -> Cow<'a, str> {
+        match self.out {
+            Some(out) => Cow::Owned(out),
+            None => Cow::Borrowed(self.text),
+        }
+    }
+}
+
+/// One scrub walk: the lazy output plus the run and replacement state that
+/// turns a maximal scrubbed run into one replacement.
+struct ScrubSink<'a> {
+    out: LazyOutput<'a>,
+    in_run: bool,
+    replacement: ControlReplacement,
+}
+
+impl<'a> ScrubSink<'a> {
+    fn new(text: &'a str, replacement: ControlReplacement) -> Self {
+        Self {
+            out: LazyOutput::new(text),
+            in_run: false,
+            replacement,
+        }
+    }
+
+    /// Keep one scalar.
+    fn keep(&mut self, c: char) {
+        self.out.keep(c);
         self.in_run = false;
     }
 
@@ -200,11 +234,9 @@ impl<'a> ScrubSink<'a> {
         if self.in_run {
             return;
         }
-        self.begin(byte);
-        if self.replacement == ControlReplacement::Space
-            && let Some(out) = &mut self.out
-        {
-            out.push(' ');
+        self.out.drop_scalar(byte);
+        if self.replacement == ControlReplacement::Space {
+            self.out.keep(' ');
         }
         self.in_run = true;
     }
@@ -213,14 +245,11 @@ impl<'a> ScrubSink<'a> {
     /// state is deliberately untouched: a control run continues across a
     /// deleted sequence.
     fn discard(&mut self, byte: usize) {
-        self.begin(byte);
+        self.out.drop_scalar(byte);
     }
 
     fn finish(self) -> Cow<'a, str> {
-        match self.out {
-            Some(out) => Cow::Owned(out),
-            None => Cow::Borrowed(self.text),
-        }
+        self.out.finish()
     }
 }
 
@@ -450,6 +479,44 @@ fn strip_ansi_masked<'a>(
 /// the adopted `ControlMode::C0` contract, unchanged.
 pub fn strip_controls(text: &str) -> Cow<'_, str> {
     strip_controls_mode(text, ControlMode::C0)
+}
+
+/// Delete every scalar a PostgreSQL `text`/`varchar`/`jsonb` string value
+/// cannot hold: `U+0000` and the [`PrintabilityMask`] positions (lone UTF-16
+/// surrogates the FFI boundary neutralized to `U+FFFD`).
+///
+/// Every other scalar is kept verbatim: `\n`, `\r`, `\t`, the rest of C0
+/// (`U+0001`–`U+001F`) and DEL, C1 controls, a literal `U+FFFD`, and all
+/// ordinary Unicode, astral scalars included. This is the storage-safety
+/// primitive, not a display scrub: nothing is replaced, and the printability
+/// oracle is not consulted, because non-printable text can still be storable.
+/// Reach for [`strip_controls`] when control runs must become spaces.
+///
+/// Text with neither a NUL nor a masked position comes back as
+/// `Cow::Borrowed`, which the bindings turn into the argument object itself.
+pub fn strip_unstorable(text: &str) -> Cow<'_, str> {
+    strip_unstorable_masked(text, &[])
+}
+
+/// [`strip_unstorable`] over text carrying a [`PrintabilityMask`].
+///
+/// Only an actual deletion starts the output buffer, so a mask that points
+/// past the text (or a text with no NUL) still returns the input borrow.
+pub fn strip_unstorable_masked<'a>(text: &'a str, mask: PrintabilityMask<'_>) -> Cow<'a, str> {
+    if mask.is_empty() && memchr(0, text.as_bytes()).is_none() {
+        return Cow::Borrowed(text);
+    }
+    let mut cursor = MaskCursor::new(mask);
+    let mut out = LazyOutput::new(text);
+    for (index, (byte, c)) in text.char_indices().enumerate() {
+        let masked = cursor.masked(index);
+        if c == '\0' || masked {
+            out.drop_scalar(byte);
+        } else {
+            out.keep(c);
+        }
+    }
+    out.finish()
 }
 
 #[cfg(test)]
@@ -1008,5 +1075,97 @@ mod tests {
         assert_eq!(options.mode, ControlMode::C0);
         assert_eq!(options.replacement, ControlReplacement::Space);
         assert!(!options.strip_ansi);
+    }
+
+    // --- Storage-safety deletion (strip_unstorable) ---
+
+    fn unstorable(text: &str) -> String {
+        strip_unstorable(text).into_owned()
+    }
+
+    #[test]
+    fn unstorable_deletes_every_nul() {
+        assert_eq!(unstorable("\0"), "");
+        assert_eq!(unstorable("a\0b"), "ab");
+        assert_eq!(unstorable("\0ab"), "ab");
+        assert_eq!(unstorable("ab\0"), "ab");
+        assert_eq!(unstorable("a\0\0b"), "ab");
+    }
+
+    #[test]
+    fn unstorable_keeps_every_other_scalar_verbatim() {
+        // Newlines, tabs, CR, the rest of C0, DEL, C1, a literal U+FFFD, and
+        // ordinary BMP/astral text are all storable: none is touched.
+        let text = concat!(
+            "line\none\ttwo\rthree\x01\x1f\x7f",
+            "\u{0085}\u{fffd}caf\u{e9}\u{1f600}\u{4e16}"
+        );
+        assert_eq!(unstorable(text), text);
+        assert!(matches!(strip_unstorable(text), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn unstorable_clean_input_is_a_borrowed_identity() {
+        for text in ["", "plain text \u{1f600}", "a\nb\tc\x01d\x7fe\u{fffd}"] {
+            assert!(
+                matches!(strip_unstorable(text), Cow::Borrowed(_)),
+                "{text:?}"
+            );
+        }
+        // A non-empty mask over a text it does not point into still borrows:
+        // only a real deletion starts the output buffer.
+        assert!(matches!(
+            strip_unstorable_masked("plain", &[99]),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn unstorable_deletes_masked_positions() {
+        assert_eq!(strip_unstorable_masked("a\u{fffd}b", &[1]), "ab");
+        assert_eq!(strip_unstorable_masked("\u{fffd}\u{fffd}", &[0, 1]), "");
+        assert_eq!(
+            strip_unstorable_masked("a\u{fffd}b\u{fffd}c", &[1, 3]),
+            "abc"
+        );
+    }
+
+    #[test]
+    fn unstorable_mask_stays_aligned_across_deletions() {
+        // `a \0 b U+FFFD c \0 d U+FFFD e`: the mask names input character
+        // indices 3 and 7, which are still the two replacements after the
+        // earlier NULs are deleted.
+        assert_eq!(
+            strip_unstorable_masked("a\0b\u{fffd}c\0d\u{fffd}e", &[3, 7]),
+            "abcde"
+        );
+    }
+
+    #[test]
+    fn unstorable_combines_nul_and_masked_positions() {
+        assert_eq!(strip_unstorable_masked("\0a\u{fffd}b\0", &[2]), "ab");
+    }
+
+    #[test]
+    fn unstorable_mask_counts_scalars_across_multibyte_text() {
+        // The masked replacement follows a two-byte scalar and a four-byte
+        // astral scalar. Byte or UTF-16 coordinates would delete the wrong
+        // position; the mask names scalar index 2.
+        assert_eq!(strip_unstorable_masked("é😀\u{fffd}x\0", &[2]), "é😀x");
+    }
+
+    #[test]
+    fn unstorable_is_idempotent() {
+        let once = strip_unstorable_masked("\0a\u{fffd}b\0c", &[2]).into_owned();
+        assert_eq!(once, "abc");
+        assert!(matches!(strip_unstorable(&once), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn unstorable_and_the_display_scrub_answer_different_questions() {
+        // Deletion keeps a storable newline and tab; the display scrub folds
+        // the whole control run into one space.
+        assert_eq!(unstorable("a\0\n\tb"), "a\n\tb");
+        assert_eq!(owned("a\0\n\tb"), "a b");
     }
 }

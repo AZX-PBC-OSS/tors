@@ -547,6 +547,15 @@ class TestApiReferenceExamples:
             == "line oneline two"
         )
 
+    def test_strip_unstorable_examples(self) -> None:
+        # docs/api.md's strip_unstorable section, pinned byte-exact: the
+        # storable-and-unchanged literal keeps object identity, and the
+        # surrogate is deleted rather than replaced by U+FFFD.
+        assert tors.strip_unstorable("line one\x00line two") == "line oneline two"
+        unchanged = "keep \t\r\n and \ufffd"
+        assert tors.strip_unstorable(unchanged) is unchanged
+        assert tors.strip_unstorable("a\ud800b") == "ab"
+
 
 class TestHashingExamples:
     """docs/api.md's hashing-section examples, pinned the same way: the

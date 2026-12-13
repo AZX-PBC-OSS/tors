@@ -32,6 +32,7 @@ import {
   scrubSecretsReport,
   stripControls,
   stripInvisible,
+  stripUnstorable,
   unfoldSpans,
 } from "@azx-pbc/tors";
 
@@ -660,6 +661,40 @@ test("stripControls rejects non-string text and mode arguments before the WASM b
   for (const invalid of [null, 1, {}, [], true]) {
     refused("invalid_argument", () => stripControls(invalid));
     refused("invalid_argument", () => stripControls("text", invalid));
+  }
+});
+
+test("stripUnstorable deletes only U+0000 and lone UTF-16 surrogates", () => {
+  // Every NUL goes; newline, tab, CR, the remaining C0 controls and DEL, C1,
+  // and a literal U+FFFD stay verbatim.
+  assert.equal(stripUnstorable("\u0000"), "");
+  assert.equal(stripUnstorable("a\u0000b"), "ab");
+  assert.equal(
+    stripUnstorable("line\none\ttwo\rthree\u0001\u001f\u007f\u0085\ufffd"),
+    "line\none\ttwo\rthree\u0001\u001f\u007f\u0085\ufffd",
+  );
+  // Lone surrogates are deleted, while an astral scalar beside one survives.
+  assert.equal(stripUnstorable("a\ud800b"), "ab");
+  assert.equal(stripUnstorable("a\udc00b"), "ab");
+  assert.equal(stripUnstorable("a\ud800\u{1f600}b"), "a\u{1f600}b");
+  assert.equal(stripUnstorable("a\ufffd\ud800b"), "a\ufffdb");
+  // Mask positions count scalars, so astral text before a lone surrogate cannot
+  // shift the deletion onto a neighbour.
+  assert.equal(
+    stripUnstorable("\u{1f600}a\ud800\u{1f600}b\udc00\u{1f600}"),
+    "\u{1f600}a\u{1f600}b\u{1f600}",
+  );
+  // A valid high+low pair is one astral scalar, not a lone surrogate: it stays.
+  assert.equal(stripUnstorable("a\ud800\udc00b"), "a\ud800\udc00b");
+  // Idempotent, and nothing unstorable survives the first pass.
+  const once = stripUnstorable("\u0000a\ud800b\u0000");
+  assert.equal(once, "ab");
+  assert.equal(stripUnstorable(once), once);
+});
+
+test("stripUnstorable rejects a non-string text before the WASM boundary", () => {
+  for (const invalid of [null, undefined, 1, {}, [], true]) {
+    refused("invalid_argument", () => stripUnstorable(invalid));
   }
 });
 
