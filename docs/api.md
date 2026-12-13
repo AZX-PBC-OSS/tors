@@ -25,8 +25,8 @@ defined in `python/tors/_types.py` and re-exported by both `tors` and
 
 A Python `str` may hold lone surrogates (`U+D800`–`U+DFFF`), which UTF-8
 cannot encode. Surfaces that re-encode or hash the text (`normalize`,
-`finalize`, `nfc`/`nfd`/`nfkc`/`nfkd`, ...) refuse such a `str` with
-`UnicodeEncodeError` ("surrogates not allowed").
+`finalize`, `nfc`/`nfd`/`nfkc`/`nfkd`, `strip_accents`, ...) refuse such a
+`str` with `UnicodeEncodeError` ("surrogates not allowed").
 
 The folding, control, redaction, scrubbing, key-matching, multi-pattern
 replace, and HTML-extraction surfaces —
@@ -134,7 +134,7 @@ Zero allocation, zero copy, zero marshalling (the same idiom CPython's
 `unicodedata.normalize` fast path uses). An output-equals-input comparison after any
 full pass extends the guarantee beyond provably-clean input: `tors.normalize(s) is s`
 holds exactly whenever `tors.normalize(s) == s`. The same contract applies to
-`tors.nfc` / `nfd` / `nfkc` / `nfkd`, `tors.html_unescape`,
+`tors.nfc` / `nfd` / `nfkc` / `nfkd`, `tors.strip_accents`, `tors.html_unescape`,
 `tors.strip_html_tags`, and the string element of
 `tors.finalize` / `tors.finalize_utf8`.
 
@@ -2214,6 +2214,50 @@ every supported Python: on older interpreters (including CPython 3.14 at UCD
 16.0.0) the only divergences from that interpreter's own `unicodedata` are on
 codepoints it leaves unassigned; no assigned codepoint diverges in any form
 (pinned exhaustively per interpreter by `tests/test_parity.py`).
+
+## `tors.strip_accents`
+
+```python
+def strip_accents(text: str) -> str: ...
+```
+
+Accent folding: the canonical decomposition with every combining mark removed,
+recomposed. `"café"` and `"cafe"` fold to the same `"cafe"`, and an input
+that already arrives decomposed (`"e"` + `U+0301`) folds the same way.
+
+- Every mark category is dropped: `Mn` non-spacing marks (Latin and Greek
+  accents), `Mc` spacing marks (Indic vowel signs), and `Me` enclosing marks (a
+  keycap's `U+20E3`).
+- Canonical decomposition only (NFD, not NFKD), so compatibility mappings stay
+  put: `"ﬁ"` stays `"ﬁ"` and a fullwidth digit stays fullwidth. Folding accents
+  is not visual folding.
+- The result is recomposed to NFC, so Hangul syllables survive as syllables:
+  `"한글 café"` becomes `"한글 cafe"`, never jamo.
+- Strict UTF-8, like the four forms: a `str` holding a lone surrogate raises
+  `UnicodeEncodeError`.
+
+A string made only of combining marks folds to `""`.
+
+One GIL-released pass, with the identity contract the forms share: when the
+fold changes nothing the original `str` comes back (`tors.strip_accents(s) is
+s`), which covers ASCII, already-composed mark-free Latin, CJK, and Hangul
+syllables.
+
+The same core is what `tf_idf` / `bm25_rank`'s `strip_accents=True` and the
+`apply_pipeline` step of the same name run, so a token folds here exactly the
+way it folds in their vocabularies.
+
+**Async**: `await tors.aio.strip_accents(...)` runs this under
+`asyncio.to_thread` (see [Async use](async.md); the facade is a submodule, so
+`import tors.aio` once rather than reaching for an attribute of `import tors`).
+
+```python
+tors.strip_accents("한글 café")
+# '한글 cafe'
+
+tors.strip_accents("e" + chr(0x0301))
+# 'e'
+```
 
 ## `tors.html_unescape`
 
@@ -9086,17 +9130,18 @@ or a non-`str` entry raises `TypeError`; a lone surrogate raises
 `UnicodeEncodeError` at the argument boundary, the same str-in convention
 every other function here documents.
 
-**`strip_accents=True`** NFD-decomposes each token (`tors.nfd`'s own
-algorithm) and drops every combining-mark codepoint before scoring:
+**`strip_accents=True`** folds each token with `tors.strip_accents`' own core
+(canonical decomposition, every combining mark dropped, recomposed), so
 `"café"` and `"cafe"` become the same term. This is unconditional: it does
 NOT replicate a real bug in scikit-learn's own `strip_accents_unicode`
 (gh-15087), which short-circuits and silently skips stripping when a token
 arrives already NFD-decomposed (e.g. `"e"` + a combining accent rather than
-precomposed `"é"`), tors always strips regardless of whether decomposition
-itself was a no-op. NFD, not NFKD: NFKD's extra compatibility decomposition
-would also touch ligatures/width variants (`"ﬁ"` → `"fi"`), which
-accent-folding shouldn't. Default `False`: accents are preserved unless
-asked to fold them.
+precomposed `"é"`); tors always strips regardless of whether decomposition
+itself was a no-op. The decomposition is canonical only, so NFKD's extra
+compatibility mappings (ligatures, width variants) never fire, and the
+recomposition keeps Hangul syllables as syllables rather than leaving them
+decomposed to jamo. Default `False`: accents are preserved unless asked to
+fold them.
 
 A token made entirely of combining marks (a bare accent with no base
 letter, e.g. from already-decomposed input) strips down to the empty
@@ -9771,7 +9816,9 @@ for a general pipeline object: nothing else in `apply_pipeline` gets one.
 entirely when its flag is off/`None`. `nfd`/`lowercase`/`strip_accents`
 are codepoint-level transforms: they don't care about word boundaries,
 so they run over the whole text directly (reusing `tors.nfd`'s and
-`tf_idf`'s own accent-folding algorithm verbatim). `stemmer`/`lemma_dict`
+`tors.strip_accents`' own implementations verbatim). With both `nfd=True`
+and `strip_accents=True` the fold keeps the decomposition `nfd` asked for,
+so an explicit `nfd=True` is never silently recomposed. `stemmer`/`lemma_dict`
 are word-level: the already-transformed text is walked segment-by-segment
 (the same UAX #29 `split_word_bounds` walk `tf_idf`/`bm25_rank` tokenize
 with), transforming only real-word segments and preserving every other

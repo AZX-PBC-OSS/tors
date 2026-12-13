@@ -24,6 +24,9 @@ from tors.redactor import Rule as DirectRule
 normalized: str = tors.normalize("line one  \n\n\n\nline two\r\n")
 assert normalized == "line one\n\nline two"
 
+folded_text: str = tors.strip_accents("café")
+assert folded_text == "cafe"
+
 spans: list[tuple[int, int]] = tors.chunk_text("cats are cute and cats are fun", 12)
 assert spans == [(0, 8), (8, 17), (17, 26), (26, 30)]
 
@@ -90,6 +93,10 @@ async def scrub_capped_with_exported_preset() -> str:
     return await tors.aio.scrub_log_text(
         "plain", "all", max_input_chars=64, on_limit_exceeded="redact"
     )
+
+
+async def fold_accents_without_blocking_the_loop() -> str:
+    return await tors.aio.strip_accents("café")
 
 
 async def scrub_with_exported_preset() -> str:

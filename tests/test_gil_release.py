@@ -2133,6 +2133,16 @@ def test_standalone_forms_full_pass_on_the_compat_corpus_keep_the_loop_at_heartb
     asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(form, corpus)))
 
 
+def test_strip_accents_full_pass_in_a_thread_keeps_the_loop_at_heartbeat_granularity() -> None:
+    """Accent folding runs its decomposition, mark filter, and recomposition
+    with the GIL released. Decomposed prose forces the full transforming pass
+    rather than either borrowed-input fast path."""
+    corpus = decomposed(12 * _MIB)
+    asyncio.run(
+        _assert_loop_stays_responsive(lambda: asyncio.to_thread(tors.strip_accents, corpus))
+    )
+
+
 @pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
 def test_d_form_fast_path_on_the_decomposed_corpus_is_ceiling_only(
     size_bytes: int,

@@ -19,6 +19,12 @@ results, the strip stage confounds raw NFC parity there. The standalone forms
 have no strip stage, so the confound does not exist for them; that is pinned
 explicitly in tests/test_parity.py (raw equality, whitespace preserved) rather
 than silently assumed.
+
+The fifth member of the family, ``tors.strip_accents``, is the accent-fold
+sanitizer built on the same tables: NFC of the canonical decomposition minus
+every combining mark. It is a transform rather than a form (a changed input
+comes back composed), so it has its own contract class below with
+``unicodedata`` as the oracle.
 """
 
 from __future__ import annotations
@@ -39,6 +45,43 @@ _LIGATURE_FI = chr(0xFB01)
 _HW_BEGIN = chr(0xFF61)  # halfwidth ideographic full stop, a compat-only mapping
 _FORMS = ("NFC", "NFD", "NFKC", "NFKD")
 _TORS_FORMS = {"NFC": tors.nfc, "NFD": tors.nfd, "NFKC": tors.nfkc, "NFKD": tors.nfkd}
+
+# The accent-folding contract's fixed vocabulary: one piece per behaviour that
+# matters (a base letter, a precomposed and a decomposed accent, each mark
+# category, a compatibility-only mapping, composed Hangul and its jamo, CJK).
+# Every codepoint here is classified identically by all supported
+# interpreters' UCD, so the ``unicodedata`` oracle below is exact on every CI
+# leg rather than approximation that the crate's newer tables could trip.
+_HANGUL_SYLLABLES = chr(0xD55C) + chr(0xAE00)
+_HANGUL_JAMO = "".join(chr(cp) for cp in (0x1112, 0x1161, 0x11AB, 0x1100, 0x1173, 0x11AF))
+_DEVANAGARI_KA = chr(0x0915)
+_DEVANAGARI_VOWEL_SIGN_I = chr(0x093F)  # Mc, a spacing mark
+_ENCLOSING_KEYCAP = chr(0x20E3)  # Me, an enclosing mark
+_EMOJI_VARIATION_SELECTOR = chr(0xFE0F)  # Mn
+_COMBINING_DIAERESIS = chr(0x0308)
+_COMBINING_DOT_BELOW = chr(0x0323)  # ccc 220, reorders before the acute's 230
+_A_RING_ACUTE = chr(0x01FB)  # one precomposed scalar, three decomposed scalars
+_MARK_CATEGORIES = ("Mn", "Mc", "Me")
+_STRIP_PIECES = (
+    "a",
+    "1",
+    " ",
+    _E_ACUTE_PRECOMPOSED,
+    _COMBINING_ACUTE,
+    _COMBINING_DIAERESIS,
+    _COMBINING_DOT_BELOW,
+    _A_RING_ACUTE,
+    _LIGATURE_FI,
+    chr(0xFF01),
+    _HANGUL_SYLLABLES,
+    _HANGUL_JAMO,
+    _DEVANAGARI_KA,
+    _DEVANAGARI_VOWEL_SIGN_I,
+    _ENCLOSING_KEYCAP,
+    _EMOJI_VARIATION_SELECTOR,
+    chr(0x65E5) + chr(0x672C) + chr(0x8A9E),
+)
+_STRIP_TEXTS = st.lists(st.sampled_from(_STRIP_PIECES), max_size=12).map("".join)
 
 
 class TestHypothesisParity:
@@ -254,3 +297,136 @@ class TestIdentityReturnContract:
             result = _TORS_FORMS[form](text)
             if result == text:
                 assert result is text, form
+
+
+class TestStripAccents:
+    """``tors.strip_accents``: ``NFC(NFD(text) minus General_Category=Mark)``.
+
+    The contract has four observable parts: Latin diacritics fold, every
+    mark category is dropped, other scripts survive (Hangul recomposes to the
+    syllables the caller wrote rather than staying as jamo), and the answer is
+    the NFC form of a mark-free decomposition. ``unicodedata`` is the oracle;
+    the fixed vocabulary above keeps that oracle exact on every supported
+    interpreter. The sample-level pins come first so a failure names the
+    behaviour, the property comes last so it covers the combinations a hand
+    written case would miss.
+    """
+
+    def test_folds_latin_diacritics_and_preserves_hangul_syllables(self) -> None:
+        text = _HANGUL_SYLLABLES + " caf" + _E_ACUTE_PRECOMPOSED
+        assert tors.strip_accents(text) == _HANGUL_SYLLABLES + " cafe"
+
+    def test_strips_marks_from_precomposed_and_decomposed_input(self) -> None:
+        # Both spellings of the same word fold to the same term; the
+        # decomposed one is the case a decomposition-is-a-no-op short circuit
+        # gets wrong.
+        assert tors.strip_accents("caf" + _E_ACUTE_PRECOMPOSED) == "cafe"
+        assert tors.strip_accents("cafe" + _COMBINING_ACUTE) == "cafe"
+        assert tors.strip_accents("e" + _COMBINING_ACUTE) == "e"
+
+    def test_drops_every_mark_category(self) -> None:
+        # Mn: the acute accent above. Mc: a Devanagari spacing vowel sign.
+        # Me: an enclosing keycap (with its Mn variation selector).
+        assert tors.strip_accents(_DEVANAGARI_KA + _DEVANAGARI_VOWEL_SIGN_I) == _DEVANAGARI_KA
+        assert tors.strip_accents("1" + _EMOJI_VARIATION_SELECTOR + _ENCLOSING_KEYCAP) == "1"
+
+    def test_leaves_compatibility_mappings_alone(self) -> None:
+        # Canonical decomposition only: the ligature and the fullwidth
+        # exclamation mark are the K-forms' business, not accent folding's.
+        assert tors.strip_accents(_LIGATURE_FI) == _LIGATURE_FI
+        assert tors.strip_accents(chr(0xFF01)) == chr(0xFF01)
+
+    def test_recomposes_hangul_jamo_into_syllables(self) -> None:
+        assert tors.strip_accents(_HANGUL_JAMO) == _HANGUL_SYLLABLES
+
+    def test_a_mark_only_string_folds_to_the_empty_string(self) -> None:
+        assert tors.strip_accents(_COMBINING_ACUTE) == ""
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "",
+            "plain ascii text",
+            _HANGUL_SYLLABLES,
+            _HANGUL_JAMO,
+            chr(0x65E5) + chr(0x672C) + chr(0x8A9E),
+            "caf" + _E_ACUTE_PRECOMPOSED,
+            "a" + _COMBINING_DOT_BELOW + _COMBINING_ACUTE,
+            _A_RING_ACUTE,
+        ],
+        ids=[
+            "empty",
+            "ascii",
+            "hangul-syllables",
+            "hangul-jamo",
+            "cjk",
+            "precomposed-accent",
+            "out-of-order-marks",
+            "multi-mark-precomposed",
+        ],
+    )
+    def test_output_is_nfc_and_mark_free_in_its_decomposition(self, text: str) -> None:
+        result = tors.strip_accents(text)
+        assert unicodedata.is_normalized("NFC", result)
+        decomposed = unicodedata.normalize("NFD", result)
+        assert not [ch for ch in decomposed if unicodedata.category(ch) in _MARK_CATEGORIES]
+
+    @given(_STRIP_TEXTS)
+    @settings(max_examples=400)
+    def test_matches_the_unicodedata_oracle(self, text: str) -> None:
+        decomposed = unicodedata.normalize("NFD", text)
+        without_marks = "".join(
+            ch for ch in decomposed if unicodedata.category(ch) not in _MARK_CATEGORIES
+        )
+        result = tors.strip_accents(text)
+        assert result == unicodedata.normalize("NFC", without_marks), text
+        # Value identity implies object identity, the family's contract.
+        if result == text:
+            assert result is text, text
+
+    @pytest.mark.parametrize(
+        "not_str",
+        [b"abc", bytearray(b"abc"), 123, None],
+        ids=["bytes", "bytearray", "int", "none"],
+    )
+    def test_non_str_arguments_raise_type_error(self, not_str: object) -> None:
+        with pytest.raises(TypeError):
+            tors.strip_accents(not_str)  # type: ignore[arg-type]
+
+    def test_lone_surrogates_are_refused_at_the_argument_boundary(self) -> None:
+        # Strict UTF-8, the same str-in boundary the four forms pin in
+        # ``TestArgumentContract``: this sanitizer is not surrogate-total.
+        with pytest.raises(UnicodeEncodeError, match="surrogates not allowed"):
+            tors.strip_accents("a\ud800b")
+
+
+class TestStripAccentsIdentityReturn:
+    """The identity-return contract for the fold: unchanged input comes back
+    as the caller's own object, so ``tors.strip_accents(s) is s`` holds
+    exactly when the fold changes nothing."""
+
+    @pytest.mark.parametrize(
+        "clean",
+        [
+            "",
+            "plain ascii text",
+            _HANGUL_SYLLABLES,
+            chr(0x65E5) + chr(0x672C) + chr(0x8A9E),
+        ],
+        ids=["empty", "ascii", "hangul-syllables", "cjk"],
+    )
+    def test_unchanged_inputs_return_the_same_object(self, clean: str) -> None:
+        assert tors.strip_accents(clean) is clean
+
+    def test_a_maybe_quick_check_input_it_leaves_alone_returns_the_same_object(self) -> None:
+        # A lone Hangul vowel jamo quick-checks Maybe (it could compose with a
+        # preceding consonant) yet carries no mark, so the fold leaves it
+        # alone and only the value comparison can see that.
+        lone_vowel = chr(0x1161)
+        assert tors.strip_accents(lone_vowel) is lone_vowel
+
+    def test_mark_bearing_input_returns_a_new_object(self) -> None:
+        dirty = "caf" + _E_ACUTE_PRECOMPOSED
+        result = tors.strip_accents(dirty)
+        assert result == "cafe"
+        assert result is not dirty

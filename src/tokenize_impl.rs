@@ -17,37 +17,27 @@
 //!
 //! # Accent folding
 //!
-//! `strip_accents`: NFD-decompose the token (`forms_impl::nfd`, already
-//! shipped as `tors.nfd`, no new normalization logic), then drop every
-//! codepoint `unicode_normalization::char::is_combining_mark` reports
-//! (General_Category=Mark: Mn+Mc+Me) from the decomposed sequence. This is
-//! the standard technique (`scikit-learn`'s `strip_accents='unicode'` does
-//! the same decompose-then-drop). Order: lowercase first, then decompose
-//! and strip, matching `pipeline_impl`'s documented `lowercase` ->
-//! `strip_accents` step order exactly, so the two normalization surfaces
-//! stay in lockstep. Case mapping and accent-stripping commute for every
-//! script this crate has been checked against (case affects only a
-//! codepoint's identity, not whether it is a combining mark), so this
-//! ordering choice is about keeping one documented order across the crate,
-//! not about avoiding a correctness hazard the other order would have.
+//! `strip_accents`: the shared `forms_impl::strip_accents` core
+//! (`NFC(NFD(token) minus General_Category=Mark)`, the same function
+//! `tors.strip_accents` exposes), applied per token. Folding here rather
+//! than in the caller keeps `tf_idf`/`bm25_rank`'s vocabulary and the
+//! standalone sanitizer on one code path, so a token folds exactly the way
+//! `tors.strip_accents` would fold it. Order: lowercase first, then fold,
+//! matching `pipeline_impl`'s documented `lowercase` -> `strip_accents`
+//! step order exactly, so the two normalization surfaces stay in lockstep.
+//! Case mapping and accent-stripping commute for every script this crate
+//! has been checked against (case affects only a codepoint's identity, not
+//! whether it is a combining mark), so this ordering choice is about
+//! keeping one documented order across the crate, not about avoiding a
+//! correctness hazard the other order would have.
 //!
-//! **Correctness note, not replicated here**: scikit-learn's
-//! `strip_accents_unicode` (per its own issue tracker, gh-15087) has a
-//! real bug: it short-circuits with `if NFKD(s) == s: return s` before
-//! stripping, so a token that arrives already decomposed (e.g. `"e"` +
-//! U+0301 rather than precomposed `"é"`, plausible input from another
-//! normalization stage) silently keeps its combining mark: decomposing an
-//! already-decomposed string is a no-op, so the equality check is true and
-//! the whole strip is skipped. The fix here is structural, not a special
-//! case: stripping always runs over `nfd()`'s result regardless of whether
-//! `nfd()` itself detected a no-op and returned the input borrowed.
-//! Decomposition being idempotent must never imply stripping is skippable
-//! too. Pinned by `already_decomposed_input_still_strips` below.
-//!
-//! NFD, not NFKD: NFKD's extra compatibility decomposition also affects
-//! things accent-folding shouldn't touch (ligatures, width/font variants,
-//! `"ﬁ"` -> `"fi"`). NFD's purely canonical decomposition is the
-//! conservative, correct choice for "strip accents, change nothing else".
+//! **Ownership of the decompose-then-strip rule**: the core in
+//! `forms_impl` documents why stripping always runs over the decomposition
+//! (a decomposition that is a no-op must never imply stripping is
+//! skippable), why every mark category is dropped, and why the result is
+//! recomposed. `already_decomposed_input_still_strips` below and
+//! `strip_accents_keeps_hangul_syllables_composed` pin the two token-level
+//! consequences.
 //!
 //! # Stemming
 //!
@@ -57,11 +47,9 @@
 //! expects already-lowercased input). `None` (the default) applies no
 //! stemming.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
-use unicode_normalization::char::is_combining_mark;
 
-use crate::forms_impl::nfd;
+use crate::forms_impl;
 use crate::segmentation_impl::real_word_segments;
 pub use rust_stemmers::{Algorithm, Stemmer};
 
@@ -122,28 +110,6 @@ pub fn parse_stemmer_algorithm(name: &str) -> Result<Algorithm, String> {
         }
     };
     Ok(algorithm)
-}
-
-/// NFD-decompose `token`, then drop every combining-mark codepoint.
-/// Structurally unconditional (runs over `nfd()`'s result regardless of
-/// whether it borrowed or owned), the fix for the sklearn short-circuit
-/// bug documented in the module doc.
-pub(crate) fn strip_accents_from(token: &str) -> Cow<'_, str> {
-    let decomposed = nfd(token);
-    if !decomposed.chars().any(is_combining_mark) {
-        // Nothing to strip; still correct to return `decomposed` as-is
-        // (which may itself be `token` borrowed, if `nfd` was a no-op),
-        // not a special case: this is just the ordinary "no marks found"
-        // answer of the same filter below, short-circuited only to avoid
-        // an always-un-needed allocation on the (common) accent-free path.
-        return decomposed;
-    }
-    Cow::Owned(
-        decomposed
-            .chars()
-            .filter(|c| !is_combining_mark(*c))
-            .collect(),
-    )
 }
 
 /// The richer, opt-in-normalizing sibling of
@@ -211,7 +177,7 @@ pub(crate) fn normalized_word_tokens(
         .filter_map(|segment| {
             let lowered = segment.to_lowercase();
             let folded: String = if strip_accents {
-                strip_accents_from(&lowered).into_owned()
+                forms_impl::strip_accents(&lowered).into_owned()
             } else {
                 lowered
             };
@@ -305,6 +271,21 @@ mod tests {
         assert_eq!(
             normalized_word_tokens("Москва", true, None, None),
             vec!["москва".to_string()],
+        );
+    }
+
+    #[test]
+    fn strip_accents_keeps_hangul_syllables_composed() {
+        // Decomposing Hangul yields jamo; folding must recompose, so the
+        // term a caller indexes is the syllable they wrote, not its jamo.
+        let hangul = "\u{d55c}\u{ae00}";
+        assert_eq!(
+            normalized_word_tokens(hangul, true, None, None),
+            vec![hangul.to_string()],
+        );
+        assert_eq!(
+            normalized_word_tokens(hangul, true, None, None),
+            normalized_word_tokens(hangul, false, None, None),
         );
     }
 

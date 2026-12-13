@@ -249,6 +249,17 @@ class TestAwaitCorrectness:
             ("strip_controls", ("a\u00a0b\u2028c",), {"mode": "nonprintable"}),
             ("strip_controls", ("a\ud800b",), {"mode": "nonprintable"}),
             (
+                "strip_accents",
+                (
+                    "cafe\u0301 "
+                    + chr(0xD55C)
+                    + chr(0xAE00)
+                    + " \u0915\u093f 1\ufe0f\u20e3",
+                ),
+                {},
+            ),
+            ("strip_accents", ("plain ascii",), {}),
+            (
                 "strip_html_tags",
                 ("<p>Tom &amp; <b>Jerry</b></p>  <script>x</script>",),
                 {},
@@ -283,6 +294,13 @@ class TestAwaitCorrectness:
 
         expected = getattr(tors, name)(*args, **kwargs)
         assert asyncio.run(run()) == expected
+
+    def test_awaiting_strip_accents_propagates_strict_utf8_errors(self) -> None:
+        async def run() -> None:
+            with pytest.raises(UnicodeEncodeError, match="surrogates not allowed"):
+                await tors.aio.strip_accents("a\ud800b")
+
+        asyncio.run(run())
 
     def test_keyword_only_parameters_pass_through(self) -> None:
         async def run() -> object:

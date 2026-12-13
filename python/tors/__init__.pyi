@@ -549,6 +549,15 @@ def nfc(text: str) -> str: ...
 def nfd(text: str) -> str: ...
 def nfkc(text: str) -> str: ...
 def nfkd(text: str) -> str: ...
+# Accent folding: NFC(NFD(text) minus General_Category=Mark), so "café" and
+# "cafe" both fold to "cafe". Every mark category is dropped (Mn non-spacing
+# marks, Mc spacing marks such as Indic vowel signs, Me enclosing marks such
+# as a keycap's U+20E3); the decomposition is canonical only, so compatibility
+# mappings (ligatures, width variants) are left alone. The fold recomposes,
+# so Hangul syllables stay syllables rather than decomposing to jamo. Strict
+# UTF-8: a lone surrogate raises UnicodeEncodeError. Identity return:
+# tors.strip_accents(s) is s whenever the fold changes nothing.
+def strip_accents(text: str) -> str: ...
 
 # Raises ValueError when a decimal numeric reference's digit run exceeds
 # sys.get_int_max_str_digits() (default 4300): the stdlib's own int-parse
@@ -2646,9 +2655,11 @@ def lsh_threshold(*, bands: int, rows: int) -> float: ...
 # terms, never a vocabulary-size-by-corpus-size dense structure. Empty
 # corpus -> []; an empty-string document -> [] at its position (the
 # output always has exactly len(corpus) entries). strip_accents=True
-# NFD-decomposes each token and drops combining marks ("café" -> "cafe")
-# before scoring, unconditionally (not the short-circuit-on-already-
-# decomposed-input bug scikit-learn's own strip_accents_unicode has).
+# folds each token with tors.strip_accents' core: canonical decomposition,
+# every combining mark dropped, recomposed ("café" -> "cafe", and an
+# already-decomposed token folds too: not the short-circuit bug
+# scikit-learn's own strip_accents_unicode has). The recomposition keeps
+# Hangul syllables as syllables rather than leaving them as jamo.
 # stemmer names a Snowball algorithm applied after lowercasing/accent-
 # folding; an unrecognized name raises ValueError naming every valid
 # choice. lemma_dict is a caller-supplied word -> lemma map applied last
@@ -2925,6 +2936,8 @@ def score_fuse[T: Hashable](
 # nfd -> lowercase -> strip_accents -> (stemmer / lemma_dict) ->
 # collapse_whitespace, each skipped when its flag is off/None. nfd/
 # lowercase/strip_accents are codepoint-level (run over the whole text);
+# strip_accents uses tors.strip_accents' core, and with nfd=True together
+# it keeps the decomposition nfd asked for instead of recomposing.
 # stemmer/lemma_dict are word-level (walk UAX #29 word-boundary segments,
 # transforming only real-word segments, preserving every other segment
 # (punctuation, whitespace) verbatim, so the output stays readable prose).

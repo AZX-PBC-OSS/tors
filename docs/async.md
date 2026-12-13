@@ -48,8 +48,9 @@ the calls that starve a loop un-wrapped), the truncate family
 `truncate_to_bytes`), the search/replace family
 (`find_patterns`, `count_matches`, `replace_many`, `replace_many_masked`),
 the code-block family (`extract_code_blocks`, `strip_code_fences`), the
-control stripping, HTML extraction, and redaction scrubbers (`strip_controls`,
-`strip_html_tags`, `scrub_log_text`, `scrub_pii`/`scrub_pii_report`,
+control stripping, accent folding, HTML extraction, and redaction scrubbers
+(`strip_controls`, `strip_accents`, `strip_html_tags`, `scrub_log_text`,
+`scrub_pii`/`scrub_pii_report`,
 `scrub_secrets`/`scrub_secrets_report` —
 `scrub_log_text` runs its whole chain to a bounded fixed point inside the
 one detached transform, failing closed to `"***"` if the value is still

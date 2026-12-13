@@ -28,10 +28,12 @@ use crate::tokenize_impl::parse_stemmer_algorithm;
 /// always has exactly `len(corpus)` entries, position-matched to the
 /// input). A non-`list` argument or a non-`str` entry raises `TypeError`.
 ///
-/// `strip_accents=True` NFD-decomposes each token and drops combining
-/// marks (`"café"` -> `"cafe"`) before scoring. See `src/tokenize_impl.rs`
-/// for why this is unconditional (a real bug in scikit-learn's own
-/// `strip_accents_unicode`, not replicated here). `stemmer` names a
+/// `strip_accents=True` folds each token with `forms_impl::strip_accents`'
+/// core (canonical decomposition, every combining mark dropped, recomposed)
+/// before scoring: `"café"` -> `"cafe"`, and Hangul syllables stay syllables.
+/// See `src/forms_impl.rs` and `src/tokenize_impl.rs` for why this is
+/// unconditional (a real bug in scikit-learn's own `strip_accents_unicode`,
+/// not replicated here). `stemmer` names a
 /// Snowball algorithm (`"english"`, `"french"`, ...; see
 /// `tokenize_impl::STEMMER_LANGUAGES` for the full list; an unrecognized
 /// name raises `ValueError` naming every valid choice) applied after

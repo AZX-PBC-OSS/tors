@@ -4,6 +4,14 @@
 //! is the original GIL-held whole-text C call this class of work exists for;
 //! these are that call's four spellings as one detached pass each.
 //!
+//! The module also owns the accent-folding sanitizer built on those tables,
+//! `strip_accents`: the canonical decomposition with every combining mark
+//! dropped, recomposed. It is a transform rather than a form (its output is
+//! always the NFC form of a changed string), but it is the same table read,
+//! the same fused-iterator shape, and the same identity-return contract, and
+//! it is the one core `tors.strip_accents`, `tf_idf`, `bm25_rank`, and
+//! `apply_pipeline` all share.
+//!
 //! Same tables as the pipeline (the `unicode-normalization` crate), so the
 //! cross-interpreter determinism guarantee carries over unchanged: same input
 //! -> same output on every supported Python. Parity with each interpreter's
@@ -37,6 +45,7 @@
 
 use std::borrow::Cow;
 
+use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::{
     IsNormalized, UnicodeNormalization, is_nfc_quick, is_nfd_quick, is_nfkc_quick, is_nfkd_quick,
 };
@@ -95,6 +104,73 @@ pub fn nfkd(text: &str) -> Cow<'_, str> {
     } else {
         Cow::Owned(decomposed)
     }
+}
+
+/// Accent folding: `NFC(NFD(text) minus General_Category=Mark)`.
+///
+/// The canonical decomposition is filtered of every combining mark and then
+/// recomposed, so `"caf\u{e9}"` becomes `"cafe"` and `"cafe\u{301}"` becomes
+/// `"cafe"` whether or not the caller's input was precomposed. The mark
+/// filter covers all three mark categories: non-spacing (`Mn`, the Latin and
+/// Greek accents), spacing (`Mc`, Indic vowel signs), and enclosing (`Me`, a
+/// keycap's `U+20E3`).
+///
+/// The recomposition is not decoration. Decomposing Hangul syllables yields
+/// jamo, so an NFD-only answer would silently leave `"\u{d55c}\u{ae00}"` split
+/// into six jamo scalars; composing again returns the caller's syllables
+/// unchanged, which is what a caller folding Latin diacritics expects of
+/// unrelated scripts.
+///
+/// NFD, not NFKD: the compatibility decomposition would also fold ligatures
+/// and width variants (`"\u{fb01}"` to `"fi"`), which is normalization, not
+/// accent folding.
+///
+/// One fused iterator, no intermediate `String` between the decomposition and
+/// the composition. Text that is already ASCII or already the answer is
+/// returned borrowed, so the pyo3 wrapper hands the caller's original
+/// `PyString` back (`tors.strip_accents(s) is s` whenever nothing changed).
+pub fn strip_accents(text: &str) -> Cow<'_, str> {
+    // The cheapest lane first: ASCII carries no marks and is already NFC.
+    if text.is_ascii() {
+        return Cow::Borrowed(text);
+    }
+    // An NFC quick-check Yes only proves the recomposition round trip; the
+    // decomposition still has to be mark-free for the answer to be the input
+    // itself (a precomposed "\u{e9}" is NFC but its decomposition holds
+    // U+0301, which must be stripped).
+    if is_nfc_quick(text.chars()) == IsNormalized::Yes && !text.nfd().any(is_combining_mark) {
+        return Cow::Borrowed(text);
+    }
+    let stripped: String = text
+        .nfd()
+        .filter(|ch| !is_combining_mark(*ch))
+        .nfc()
+        .collect();
+    if stripped == text {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(stripped)
+    }
+}
+
+/// Accent folding that keeps the decomposition: `NFD(text)` minus every
+/// combining mark, left in NFD.
+///
+/// This is [`strip_accents`]'s sibling for callers that asked for NFD output
+/// explicitly (`apply_pipeline(nfd=True, strip_accents=True)`): composing here
+/// would silently undo the step the caller asked for first. Already-NFD
+/// mark-free text is returned borrowed by [`nfd`]'s own quick check.
+pub(crate) fn strip_accents_nfd(text: &str) -> Cow<'_, str> {
+    let decomposed = nfd(text);
+    if !decomposed.chars().any(is_combining_mark) {
+        return decomposed;
+    }
+    Cow::Owned(
+        decomposed
+            .chars()
+            .filter(|ch| !is_combining_mark(*ch))
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -272,5 +348,145 @@ mod tests {
             IsNormalized::Maybe
         );
         assert!(matches!(nfc(text), Cow::Borrowed(s) if s == text));
+    }
+
+    // --- strip_accents: the accent-folding sanitizer -------------------------
+
+    const HANGUL_SYLLABLES: &str = "\u{d55c}\u{ae00}";
+    const HANGUL_JAMO: &str = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}";
+
+    #[test]
+    fn strip_accents_folds_latin_marks_and_preserves_hangul_syllables() {
+        assert_eq!(
+            strip_accents("\u{d55c}\u{ae00} caf\u{e9}"),
+            "\u{d55c}\u{ae00} cafe"
+        );
+    }
+
+    #[test]
+    fn strip_accents_strips_marks_from_precomposed_and_decomposed_input() {
+        // Both spellings of the same word fold to the same term. The second
+        // case is the one a decomposition-is-a-no-op short circuit gets wrong.
+        assert_eq!(strip_accents("caf\u{e9}"), "cafe");
+        assert_eq!(strip_accents("cafe\u{301}"), "cafe");
+        assert_eq!(strip_accents("e\u{301}"), "e");
+    }
+
+    #[test]
+    fn strip_accents_drops_spacing_and_enclosing_marks_too() {
+        // Mc: DEVANAGARI VOWEL SIGN I after its base consonant. Me: the
+        // enclosing keycap and the emoji variation selector after a digit.
+        assert_eq!(strip_accents("\u{915}\u{93f}"), "\u{915}");
+        assert_eq!(strip_accents("1\u{fe0f}\u{20e3}"), "1");
+    }
+
+    #[test]
+    fn strip_accents_leaves_compatibility_mappings_alone() {
+        // Canonical decomposition only: the ligature and the fullwidth
+        // exclamation mark are NFKC/NFKD's business, not accent folding's.
+        assert_eq!(strip_accents("\u{fb01}"), "\u{fb01}");
+        assert_eq!(strip_accents("\u{ff01}"), "\u{ff01}");
+    }
+
+    #[test]
+    fn strip_accents_output_is_nfc_and_mark_free_in_decomposition() {
+        for text in [
+            "e\u{301}",
+            "caf\u{e9}",
+            "\u{1fb}",
+            "\u{915}\u{93f}",
+            HANGUL_SYLLABLES,
+            HANGUL_JAMO,
+        ] {
+            let stripped = strip_accents(text);
+            assert_eq!(
+                unicode_normalization::is_nfc_quick(stripped.chars()),
+                IsNormalized::Yes,
+                "{text:?}"
+            );
+            assert!(!stripped.chars().nfd().any(is_combining_mark), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn strip_accents_borrows_when_it_changes_nothing() {
+        for text in [
+            "",
+            "plain text",
+            HANGUL_SYLLABLES,
+            "\u{65e5}\u{672c}\u{8a9e}",
+        ] {
+            assert!(
+                matches!(strip_accents(text), Cow::Borrowed(s) if s == text),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn strip_accents_borrows_a_maybe_quick_check_input_it_leaves_alone() {
+        // A lone Hangul vowel jamo quick-checks Maybe (it could compose with a
+        // preceding consonant) but has no mark, so the fold leaves it
+        // unchanged and only the output==input comparison can see that.
+        let text = "\u{1161}";
+        assert_eq!(
+            unicode_normalization::is_nfc_quick(text.chars()),
+            IsNormalized::Maybe
+        );
+        assert_eq!(strip_accents(text), text);
+        assert!(matches!(strip_accents(text), Cow::Borrowed(s) if s == text));
+    }
+
+    #[test]
+    fn strip_accents_is_idempotent_and_borrows_its_own_output() {
+        for text in [
+            "caf\u{e9} naive",
+            "e\u{301}",
+            "\u{d55c}\u{ae00} caf\u{e9}",
+            "\u{1fb}",
+            HANGUL_JAMO,
+        ] {
+            let once = strip_accents(text);
+            let twice = strip_accents(once.as_ref());
+            assert_eq!(once, twice, "{text:?}");
+            assert!(matches!(twice, Cow::Borrowed(_)), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn strip_accents_depends_only_on_the_nfc_equivalence_class() {
+        // Canonical equivalents fold identically: the composed spelling, the
+        // decomposed one, and the jamo form of the same syllables.
+        for text in [
+            "caf\u{e9}",
+            "cafe\u{301}",
+            "\u{1fb}",
+            "a\u{30a}\u{301}",
+            "\u{d55c}\u{ae00}",
+            HANGUL_JAMO,
+        ] {
+            assert_eq!(strip_accents(&nfc(text)), strip_accents(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn strip_accents_nfd_keeps_the_decomposition() {
+        // The sibling explicit `nfd=True` asks for: Hangul stays jamo, the
+        // Latin marks are gone.
+        assert_eq!(
+            strip_accents_nfd("\u{d55c}\u{ae00} caf\u{e9}"),
+            format!("{HANGUL_JAMO} cafe")
+        );
+        assert_eq!(strip_accents_nfd("cafe\u{301}"), "cafe");
+    }
+
+    #[test]
+    fn strip_accents_nfd_borrows_already_decomposed_mark_free_input() {
+        for text in ["", "plain text", "\u{65e5}\u{672c}\u{8a9e}"] {
+            assert!(
+                matches!(strip_accents_nfd(text), Cow::Borrowed(s) if s == text),
+                "{text:?}"
+            );
+        }
     }
 }

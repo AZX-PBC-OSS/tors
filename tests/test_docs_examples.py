@@ -49,6 +49,13 @@ class TestApiReferenceExamples:
             == "a b"
         )
 
+    def test_strip_accents_examples(self) -> None:
+        # docs/api.md's strip_accents section, both output literals pinned
+        # byte-exact: the Hangul syllables survive, the Latin accent folds,
+        # and an already-decomposed accent folds the same way.
+        assert tors.strip_accents("한글 café") == "한글 cafe"
+        assert tors.strip_accents("e" + chr(0x0301)) == "e"
+
     def test_truncate_suffix_to_bounds_examples(self) -> None:
         assert tors.truncate_suffix_to_bounds("cats are cute", 9) == "are cute"
         assert (

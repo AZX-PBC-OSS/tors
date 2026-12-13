@@ -167,6 +167,15 @@ class TestNormalizationKnobs:
         terms = {t for t, _ in result[0]}
         assert terms == {"москва"}
 
+    def test_strip_accents_keeps_hangul_syllables_composed(self) -> None:
+        # Folding decomposes Hangul into jamo internally, so the term a
+        # caller indexes has to come back as the syllables they wrote.
+        hangul = chr(0xD55C) + chr(0xAE00)
+        assert tf_idf([hangul], strip_accents=True) == tf_idf([hangul])
+        result = tf_idf([hangul + " café"], strip_accents=True)
+        terms = {t for t, _ in result[0]}
+        assert terms == {hangul, "cafe"}
+
 
 class TestLemmaDict:
     """``lemma_dict``: a caller-supplied word -> lemma map, applied last
