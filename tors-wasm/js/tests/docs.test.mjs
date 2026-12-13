@@ -44,6 +44,31 @@ test("docs built-in scrubbers return their documented outputs", () => {
   );
 });
 
+test("docs builtin namespace presets select a whole family as one rule", () => {
+  const family = CompiledRedactor.fromRules([
+    Rule.builtin("log", "log:all"),
+    Rule.builtin("secrets", "secret:all"),
+    Rule.builtin("pii", "pii:all", { allowExact: ["public@example.com"] }),
+  ]);
+  try {
+    assert.equal(
+      family.scrub("Bearer status-secret card 4111111111111111"),
+      "Bearer *** card ***",
+    );
+  } finally {
+    family.free();
+  }
+
+  const preset = CompiledRedactor.fromRules([Rule.builtin("family", "log:all")]);
+  try {
+    const divergent = "Authorization: Bearer https://'@h";
+    assert.equal(preset.scrub(divergent), "Authorization: Bearer ******@h");
+    assert.equal(scrubLogText(divergent, "all"), "Authorization: Bearer ***");
+  } finally {
+    preset.free();
+  }
+});
+
 test("docs log-text opt-in lanes and their compiled builtins match runtime behavior", () => {
   assert.equal(
     scrubLogText("connect postgres://worker@db.internal:5432/prod", ["uri_userinfo_full"]),

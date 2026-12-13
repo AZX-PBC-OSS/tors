@@ -445,7 +445,8 @@ fn parse_rule(obj: &Bound<'_, PyAny>, default_replace: &Replace) -> PyResult<Rul
             let spec = required_str(&mut fields, "builtin", "a builtin rule")?;
             let builtin = BuiltinRule::parse(&spec).ok_or_else(|| {
                 PyValueError::new_err(format!(
-                    "builtin must be 'log:<rule>', 'secret:<rule>' or 'pii:<rule>' naming a known rule, not {spec:?}"
+                    "builtin must name a known rule ('log:<rule>', 'secret:<rule>' or 'pii:<rule>') or one of ({}), not {spec:?}",
+                    BuiltinRule::preset_specs_quoted()
                 ))
             })?;
             RuleSpecKind::Builtin { builtin }

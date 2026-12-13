@@ -4134,8 +4134,8 @@ fn structured_pass_impl<'a>(
 /// public bit arithmetic); it is meaningless when `keys` is false, and
 /// with `keys` true a zero mask selects nothing (the identity — the
 /// Python binding refuses that spelling outright). `structured` selects
-/// the opt-in checksum-validated rules ([`StructuredRules`]); the
-/// `rules=None` default is [`StructuredRules::NONE`].
+/// the opt-in structured rules ([`StructuredRules`]); the `rules=None`
+/// default is [`StructuredRules::NONE`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PiiRules {
     pub email: bool,
@@ -4161,6 +4161,37 @@ impl PiiRules {
         key_families: KEY_FAMILY_MASK_ALL,
         structured: StructuredRules::NONE,
     };
+
+    /// The `PII_RULES_STRUCTURED` preset: the four opt-in structured rules
+    /// and nothing else ([`PII_RULES_STRUCTURED_NAMES`]'s selection).
+    pub const STRUCTURED: PiiRules = PiiRules {
+        email: false,
+        phone: false,
+        keys: false,
+        key_families: KEY_FAMILY_MASK_ALL,
+        structured: StructuredRules::ALL,
+    };
+
+    /// The `PII_RULES_ALL` preset: every contact, key, and structured rule
+    /// ([`PII_RULES_ALL_NAMES`]'s selection).
+    pub const ALL: PiiRules = PiiRules {
+        structured: StructuredRules::ALL,
+        ..Self::BOTH
+    };
+
+    /// The preset one of the namespace-preset names (`"default"`,
+    /// `"structured"`, `"all"`) this namespace publishes, `None` for an
+    /// unknown spelling: the `pii:` builtin preset string's closed set.
+    /// [`BuiltinRule::PRESET_SPECS`](crate::redactor_impl::BuiltinRule::PRESET_SPECS)
+    /// is the namespaced list the bindings' refusal messages read.
+    pub fn from_preset(name: &str) -> Option<Self> {
+        match name {
+            "default" => Some(Self::BOTH),
+            "structured" => Some(Self::STRUCTURED),
+            "all" => Some(Self::ALL),
+            _ => None,
+        }
+    }
 }
 
 /// The `PII_RULES_DEFAULT` preset — what `rules=None` selects — as the
@@ -4247,8 +4278,8 @@ where
 /// dash-separated domestic phone run and a whole key an email local
 /// part, so the credential must be eaten before the contact passes
 /// scan), then the email substitution over its result, then the single
-/// structured pass over that (the opt-in checksum-validated rules, in
-/// their own `iban` → `credit_card` → `us_ssn` → `ipv4` precedence),
+/// structured pass over that (the opt-in structured rules, in their
+/// own `iban` → `credit_card` → `us_ssn` → `ipv4` precedence),
 /// then the phone substitution last — each exactly once, no cascade —
 /// or whichever subset `rules` selects (the keys rule over whichever
 /// subset `rules.key_families` selects). The structured pass runs

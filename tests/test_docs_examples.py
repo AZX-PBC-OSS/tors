@@ -856,6 +856,28 @@ class TestCompiledRedactorExamples:
             "connect postgres://worker@db.internal:5432/prod with Bearer status-secret"
         ) == "connect postgres://***@db.internal:5432/prod with Bearer ***"
 
+    def test_builtin_namespace_preset_examples(self) -> None:
+        # docs/api.md's builtin preset example and its single-pass divergence
+        # note for `log:all`.
+        family = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin("log", "log:all"),
+                tors.Rule.builtin("secrets", "secret:all"),
+                tors.Rule.builtin(
+                    "pii", "pii:all", allow_exact=["public@example.com"]
+                ),
+            ]
+        )
+        assert family.scrub("Bearer status-secret card 4111111111111111") == (
+            "Bearer *** card ***"
+        )
+        preset = tors.CompiledRedactor([tors.Rule.builtin("family", "log:all")])
+        divergent = "Authorization: Bearer https://'@h"
+        assert preset.scrub(divergent) == "Authorization: Bearer ******@h"
+        assert tors.scrub_log_text(divergent, rules="all") == (
+            "Authorization: Bearer ***"
+        )
+
     def test_token_salt_goldens(self) -> None:
         def build(salt: str | None) -> str:
             return tors.CompiledRedactor(

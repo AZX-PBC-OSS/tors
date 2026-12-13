@@ -17,7 +17,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import { CompiledKeyMatcher, CompiledRedactor } from "@azx-pbc/tors";
+import { CompiledKeyMatcher, CompiledRedactor, scrubLogText } from "@azx-pbc/tors";
 import { Replace, Rule, Seg } from "@azx-pbc/tors/builders";
 
 import { refused, test, withHandle } from "./support.mjs";
@@ -2082,13 +2082,90 @@ test("the redactor agrees with the cross-surface rule parity matrix", () => {
       assert.equal(redactor.scrub(text), scrub, name);
     });
   }
-  for (const { name, rules } of RULE_PARITY_MATRIX.refusals) {
+  for (const { name, rules, refusal_code } of RULE_PARITY_MATRIX.refusals) {
     try {
-      refused("invalid_spec", () => CompiledRedactor.fromRules(rules));
+      refused(refusal_code ?? "invalid_spec", () => CompiledRedactor.fromRules(rules));
     } catch (error) {
       assert.fail(`${name}: ${error.message}`);
     }
   }
+});
+
+test("builtin presets select a whole family as one rule", () => {
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("family", "log:all", { label: "family label" }),
+    ]),
+    (redactor) => {
+      assert.equal(redactor.scrub("Bearer status-secret"), "Bearer ***");
+      assert.deepEqual(redactor.findSpans("Bearer status-secret"), [
+        { rule: "family", label: "family label", start: 7, end: 20 },
+      ]);
+      assert.deepEqual(redactor.scrubReport("Bearer status-secret").counts, {
+        family: 1,
+      });
+    },
+  );
+  withHandle(
+    CompiledRedactor.fromRules([Rule.builtin("secrets", "secret:all")]),
+    (redactor) => {
+      assert.equal(
+        redactor.scrub("commit 0123456789abcdef0123456789abcdef01234567"),
+        "commit ***",
+      );
+    },
+  );
+  withHandle(
+    CompiledRedactor.fromRules([Rule.builtin("pii", "pii:all")]),
+    (redactor) => {
+      assert.equal(
+        redactor.scrub("mail a@b.co card 4111111111111111"),
+        "mail *** card ***",
+      );
+    },
+  );
+  // The single-stage preset keeps two adjacent spans where the ordered chain
+  // consumes the whole token, as the docs record.
+  withHandle(
+    CompiledRedactor.fromRules([Rule.builtin("family", "log:all")]),
+    (redactor) => {
+      const divergent = "Authorization: Bearer https://'@h";
+      assert.equal(redactor.scrub(divergent), "Authorization: Bearer ******@h");
+      assert.equal(scrubLogText(divergent, "all"), "Authorization: Bearer ***");
+    },
+  );
+  // The refusal names the accepted preset set, and an invented alias is never
+  // silently mapped onto a real selection.
+  const error = refused("invalid_rule", () =>
+    CompiledRedactor.fromRules([Rule.builtin("x", "log:none")]),
+  );
+  for (const preset of [
+    "log:default",
+    "log:all",
+    "secret:default",
+    "secret:all",
+    "pii:default",
+    "pii:structured",
+    "pii:all",
+  ]) {
+    assert.ok(error.message.includes(preset), `${preset}: ${error.message}`);
+  }
+  // A preset is one rule, so 256 selected families exactly fill the budget.
+  withHandle(
+    CompiledRedactor.fromRules(
+      Array.from({ length: 256 }, (_, index) =>
+        Rule.builtin(`r${index}`, "log:default"),
+      ),
+    ),
+    (redactor) => assert.equal(redactor.scrub("clean text"), "clean text"),
+  );
+  refused("invalid_spec", () =>
+    CompiledRedactor.fromRules(
+      Array.from({ length: 257 }, (_, index) =>
+        Rule.builtin(`r${index}`, "log:default"),
+      ),
+    ),
+  );
 });
 
 test("literals rules order each start longest first and refuse invalid sets", () => {

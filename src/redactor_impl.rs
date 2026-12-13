@@ -16,10 +16,10 @@
 //! walker, keeps the pipeline's precedence rules the engine's, not each
 //! caller's, and its scans free of regex backtracking.
 //!
-//! - `builtin` invokes one built-in rule atomically (`log:<rule>`,
-//!   `secret:<rule>`, `pii:<rule>`): the same scanner the free function
-//!   runs, asked for the byte spans it would redact rather than for the
-//!   rewritten text.
+//! - `builtin` invokes one built-in rule or namespace preset atomically
+//!   (`log:<rule>`, `secret:<rule>`, `pii:<rule>`, or a family spelling such
+//!   as `log:all`): the same span scanners the free functions use, asked for
+//!   the byte spans they would redact rather than for the rewritten text.
 //! - `prefix` is one aho-corasick automaton over the rule's prefixes plus
 //!   a charset-bounded tail walk (the `sk-…`, `SG.…`, `pat…` shape).
 //! - `segment` is a bounded sequence of literal/run/delimited/repeat
@@ -163,7 +163,7 @@ use crate::key_matcher_impl::{KeyScanScratch, KvSuffixHit, is_key_continue};
 use crate::limit_impl;
 use crate::pii_impl::{self, PiiRules};
 use crate::redactor_error::Result;
-use crate::scrub_impl::{LogRule, is_python_space};
+use crate::scrub_impl::{LogRule, RuleSet, is_python_space};
 use crate::secret_impl::SecretRules;
 
 pub use crate::key_matcher_impl::{
@@ -1964,21 +1964,61 @@ impl Replace {
 // --- rule specs -----------------------------------------------------------
 
 /// One built-in rule, by namespace: the atomic unit a `builtin` rule names.
+///
+/// A namespace preset string such as `"log:all"` selects a whole rule family
+/// as ONE builtin, so it counts as one rule against [`MAX_RULES`], attributes
+/// every match to the caller's `name`/`label`, and honours the same allowlists
+/// and replacement as an individual builtin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuiltinRule {
     Log(LogRule),
+    /// A whole log rule preset: `"log:default"` or `"log:all"`.
+    LogPreset(RuleSet),
     Secret(SecretRules),
     Pii(PiiRules),
 }
 
 impl BuiltinRule {
-    /// Parse `"log:<rule>"`, `"secret:<rule>"` or `"pii:<rule>"`.
+    /// Every preset spec [`Self::parse`] accepts, for the bindings' refusal
+    /// messages: one list so Python, JSON, and WASM/TS name the same closed
+    /// set.
+    pub const PRESET_SPECS: [&'static str; 7] = [
+        "log:default",
+        "log:all",
+        "secret:default",
+        "secret:all",
+        "pii:default",
+        "pii:structured",
+        "pii:all",
+    ];
+
+    /// The preset spellings as a refusal message's quoted list, e.g.
+    /// `'log:default', 'log:all', ...`, so every binding names the same
+    /// closed set.
+    pub fn preset_specs_quoted() -> String {
+        Self::PRESET_SPECS
+            .iter()
+            .map(|spec| format!("'{spec}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Parse `"log:<rule>"`, `"secret:<rule>"` or `"pii:<rule>"`, or one of
+    /// the namespace presets (`"log:default"`, `"log:all"`, `"secret:default"`,
+    /// `"secret:all"`, `"pii:default"`, `"pii:structured"`, `"pii:all"`).
+    /// Invented aliases such as `"log:none"` or `"pii:rules"` are refused.
     pub fn parse(spec: &str) -> Option<Self> {
         let (namespace, name) = spec.split_once(':')?;
         match namespace {
-            "log" => LogRule::from_name(name).map(Self::Log),
-            "secret" => SecretRules::from_name(name).map(Self::Secret),
-            "pii" => pii_impl::rules_from_name(name).map(Self::Pii),
+            "log" => LogRule::from_name(name)
+                .map(Self::Log)
+                .or_else(|| RuleSet::from_preset(name).map(Self::LogPreset)),
+            "secret" => SecretRules::from_name(name)
+                .map(Self::Secret)
+                .or_else(|| SecretRules::from_preset(name).map(Self::Secret)),
+            "pii" => pii_impl::rules_from_name(name)
+                .map(Self::Pii)
+                .or_else(|| PiiRules::from_preset(name).map(Self::Pii)),
             _ => None,
         }
     }
@@ -1987,6 +2027,7 @@ impl BuiltinRule {
     fn spans(self, text: &str, salt: &str) -> Vec<(usize, usize)> {
         match self {
             Self::Log(rule) => rule.spans(text),
+            Self::LogPreset(rules) => rules.spans(text),
             Self::Secret(rules) => crate::secret_impl::scan_secrets(text, rules)
                 .into_iter()
                 .map(|span| (span.start, span.end))
@@ -5532,6 +5573,337 @@ mod tests {
     }
 
     // --- builtin + staged pipeline -----------------------------------------
+
+    #[test]
+    fn every_builtin_preset_parses_to_its_exported_selection() {
+        assert_eq!(
+            BuiltinRule::parse("log:default"),
+            Some(BuiltinRule::LogPreset(RuleSet::DEFAULT))
+        );
+        assert_eq!(
+            BuiltinRule::parse("log:all"),
+            Some(BuiltinRule::LogPreset(RuleSet::ALL))
+        );
+        assert_eq!(
+            BuiltinRule::parse("secret:default"),
+            Some(BuiltinRule::Secret(
+                crate::secret_impl::SECRET_RULES_DEFAULT
+            ))
+        );
+        assert_eq!(
+            BuiltinRule::parse("secret:all"),
+            Some(BuiltinRule::Secret(crate::secret_impl::SECRET_RULES_ALL))
+        );
+        assert_eq!(
+            BuiltinRule::parse("pii:default"),
+            Some(BuiltinRule::Pii(PiiRules::BOTH))
+        );
+        assert_eq!(
+            BuiltinRule::parse("pii:structured"),
+            Some(BuiltinRule::Pii(PiiRules::STRUCTURED))
+        );
+        assert_eq!(
+            BuiltinRule::parse("pii:all"),
+            Some(BuiltinRule::Pii(PiiRules::ALL))
+        );
+        assert_eq!(BuiltinRule::PRESET_SPECS.len(), 7);
+        for spec in BuiltinRule::PRESET_SPECS {
+            assert!(BuiltinRule::parse(spec).is_some(), "{spec}");
+        }
+        // No rule name collides with a preset name, so the rule-first parse
+        // cannot shadow a preset.
+        for name in ["default", "structured", "all"] {
+            assert_eq!(LogRule::from_name(name), None, "{name}");
+            assert_eq!(SecretRules::from_name(name), None, "{name}");
+            assert_eq!(pii_impl::rules_from_name(name), None, "{name}");
+        }
+        // Invented aliases stay refused fail-closed.
+        for alias in [
+            "log:none",
+            "secret:none",
+            "pii:none",
+            "default",
+            "all",
+            "log:structured",
+            "secret:structured",
+            "pii:rules",
+            "log:",
+        ] {
+            assert_eq!(BuiltinRule::parse(alias), None, "{alias}");
+        }
+    }
+
+    #[test]
+    fn builtin_presets_redact_their_whole_family_as_one_rule() {
+        let cases = [
+            (
+                "log:default",
+                "https://u:pw@h?token=x",
+                "https://u:***@h?token=***",
+            ),
+            ("log:all", "Bearer status-secret", "Bearer ***"),
+            ("secret:default", "key AKIAABCDEFGHIJKLMNOP", "key ***"),
+            (
+                "secret:all",
+                "commit 0123456789abcdef0123456789abcdef01234567",
+                "commit ***",
+            ),
+            ("pii:default", "mail a@b.co now", "mail *** now"),
+            ("pii:structured", "card 4111111111111111", "card ***"),
+            (
+                "pii:all",
+                "mail a@b.co card 4111111111111111",
+                "mail *** card ***",
+            ),
+        ];
+        for (spec, text, expected) in cases {
+            let mut built = rule(
+                "family",
+                RuleSpecKind::Builtin {
+                    builtin: BuiltinRule::parse(spec).expect("a known preset"),
+                },
+            );
+            built.label = Some("family label".to_owned());
+            let redactor = compile(vec![built]);
+            // A preset is ONE rule against MAX_RULES, with the caller's
+            // identity on every match.
+            assert_eq!(redactor.len(), 1, "{spec}");
+            let report = redactor.scrub_report(text).expect("scan runs");
+            assert_eq!(report.text, expected, "{spec}");
+            // Every match attributes to the one caller-named rule.
+            assert_eq!(report.counts.len(), 1, "{spec}");
+            assert_eq!(report.counts[0].1, report.spans.len(), "{spec}");
+            assert!(
+                report
+                    .spans
+                    .iter()
+                    .all(|span| span.rule == "family" && span.label == "family label"),
+                "{spec}: {:?}",
+                report.spans
+            );
+        }
+    }
+
+    #[test]
+    fn pii_builtin_presets_have_the_exported_membership() {
+        let redactors = [
+            (
+                "pii:default",
+                compile(vec![rule(
+                    "pii",
+                    RuleSpecKind::Builtin {
+                        builtin: BuiltinRule::Pii(PiiRules::BOTH),
+                    },
+                )]),
+            ),
+            (
+                "pii:structured",
+                compile(vec![rule(
+                    "pii",
+                    RuleSpecKind::Builtin {
+                        builtin: BuiltinRule::Pii(PiiRules::STRUCTURED),
+                    },
+                )]),
+            ),
+            (
+                "pii:all",
+                compile(vec![rule(
+                    "pii",
+                    RuleSpecKind::Builtin {
+                        builtin: BuiltinRule::Pii(PiiRules::ALL),
+                    },
+                )]),
+            ),
+        ];
+        for (text, default, structured, all) in [
+            ("mail a@b.co", true, false, true),
+            ("call 415-555-2671", true, false, true),
+            ("key AKIAABCDEFGHIJKLMNOP", true, false, true),
+            ("card 4111111111111111", false, true, true),
+            ("ssn 123-45-6789", false, true, true),
+            ("iban DE89370400440532013000", false, true, true),
+            ("ip 192.168.0.1", false, true, true),
+        ] {
+            for ((spec, redactor), expected) in redactors.iter().zip([default, structured, all]) {
+                assert_eq!(
+                    redactor.contains(text).expect("scan runs"),
+                    expected,
+                    "{spec} selected the wrong PII family on {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_builtin_preset_honours_the_shared_allowlists() {
+        let mut exempting = rule(
+            "bearer",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse("log:all").expect("a known preset"),
+            },
+        );
+        exempting.allow_prefixes = vec!["public-".to_owned()];
+        let redactor = compile(vec![exempting]);
+        assert_eq!(
+            scrub(
+                &redactor,
+                "Bearer public-token-1234567890 Bearer secret-token-1234567890"
+            ),
+            "Bearer public-token-1234567890 Bearer ***"
+        );
+        let mut exact = rule(
+            "bearer",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse("log:all").expect("a known preset"),
+            },
+        );
+        exact.allow_exact = vec!["TRUSTED-token-1234567890".to_owned()];
+        exact.allow_case_insensitive = true;
+        let redactor = compile(vec![exact]);
+        assert_eq!(
+            scrub(&redactor, "Bearer trusted-token-1234567890"),
+            "Bearer trusted-token-1234567890"
+        );
+    }
+
+    #[test]
+    fn a_builtin_preset_refuses_a_validator_and_mask_capture() {
+        let mut validated = rule(
+            "family",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse("secret:all").expect("a known preset"),
+            },
+        );
+        validated.validator = Some(Validator::HasDigit);
+        let error = CompiledRedactor::compile(vec![validated], None, None)
+            .err()
+            .expect("a validator on a builtin is refused");
+        assert!(error.message().contains("validator"), "{}", error.message());
+
+        let mut masked = rule(
+            "family",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse("log:all").expect("a known preset"),
+            },
+        );
+        masked.replace = Some(Replace::MaskCapture("***".to_owned()));
+        let error = CompiledRedactor::compile(vec![masked], None, None)
+            .err()
+            .expect("mask_capture on a builtin is refused");
+        assert!(
+            error.message().contains("mask_capture"),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[test]
+    fn a_builtin_preset_counts_once_against_the_rule_budget() {
+        let presets = |count: usize| {
+            (0..count)
+                .map(|index| {
+                    rule(
+                        &format!("r{index}"),
+                        RuleSpecKind::Builtin {
+                            builtin: BuiltinRule::LogPreset(RuleSet::ALL),
+                        },
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let redactor = compile(presets(MAX_RULES));
+        assert_eq!(redactor.len(), MAX_RULES);
+        let error = CompiledRedactor::compile(presets(MAX_RULES + 1), None, None)
+            .err()
+            .expect("one rule over the budget");
+        assert!(
+            error.message().contains("too many rules"),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[test]
+    fn a_log_preset_keeps_the_documented_single_stage_semantics() {
+        // The preset scans the original text once; `scrub_log_text` masks the
+        // passwordless userinfo first and then lets `auth_headers` consume the
+        // masked token. The two adjacent preset spans splice to `******@h`,
+        // while the chain reaches `***`. `docs/api.md` and `docs/wasm.md`
+        // document the divergence; this pins it.
+        let redactor = compile(vec![rule(
+            "family",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::LogPreset(RuleSet::ALL),
+            },
+        )]);
+        let divergent = "Authorization: Bearer https://'@h";
+        assert_eq!(
+            scrub(&redactor, divergent),
+            "Authorization: Bearer ******@h"
+        );
+        assert_eq!(
+            crate::scrub_impl::scrub_log_text(divergent, RuleSet::ALL),
+            "Authorization: Bearer ***"
+        );
+        // A second single-stage pass collapses the adjacency, exactly as the
+        // chain's first round does.
+        assert_eq!(
+            redactor.scrub(&scrub(&redactor, divergent)).unwrap(),
+            "Authorization: Bearer ***"
+        );
+    }
+
+    #[test]
+    fn log_presets_match_their_expanded_builtin_rules() {
+        let cases = [
+            "postgres://u:pw@h/db?password=p1&access_token=t2",
+            "Authorization: Bearer https://'@h",
+            "Proxy-Authorization: Basic dXNlcjpwYXNz",
+            "Authorization: Digest username=\"u\", response=\"abc123\"",
+            "curl -H 'Cookie: sid=abc; theme=dark' -H 'Bearer status-secret'",
+            "https://token@host/?X-Amz-Signature=abcdef&password=p1",
+            "key=abc host=h password=p2 AKIAABCDEFGHIJKLMNOP",
+            "E('msg\\nDETAIL: secret') https://u:p@ss\\nDETAIL:x@h",
+            "Bearer eyJabcdefghij.eyJabcdefghij.abcdefghij",
+            "-----BEGIN PRIVATE KEY-----\nabc",
+        ];
+        for (preset, names) in [
+            (
+                "log:default",
+                &crate::scrub_impl::LOG_RULES_DEFAULT_NAMES[..],
+            ),
+            ("log:all", &crate::scrub_impl::LOG_RULES_ALL_NAMES[..]),
+        ] {
+            let family = compile(vec![rule(
+                "family",
+                RuleSpecKind::Builtin {
+                    builtin: BuiltinRule::parse(preset).expect("a known preset"),
+                },
+            )]);
+            let expanded = compile(
+                names
+                    .iter()
+                    .map(|name| {
+                        rule(
+                            name,
+                            RuleSpecKind::Builtin {
+                                builtin: BuiltinRule::Log(
+                                    LogRule::from_name(name).expect("a known log rule"),
+                                ),
+                            },
+                        )
+                    })
+                    .collect(),
+            );
+            for text in cases {
+                assert_eq!(
+                    scrub(&family, text),
+                    scrub(&expanded, text),
+                    "{preset} disagreed with its individual rules on {text:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn warden_fs_path_is_staged_after_uri_userinfo() {

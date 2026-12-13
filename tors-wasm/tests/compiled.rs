@@ -188,11 +188,76 @@ fn every_rule_kind_compiles_and_scrubs() {
     );
     assert_eq!(
         spans(&parse_json(
-            &literals.find_spans_json("cg-secret-one", true).expect("a scan")
+            &literals
+                .find_spans_json("cg-secret-one", true)
+                .expect("a scan")
         )),
         vec![(0, 13, "known".to_owned())]
     );
     assert!(literals.contains("cg-secret-one").expect("a scan"));
+}
+
+#[test]
+fn builtin_presets_select_a_whole_family_as_one_rule() {
+    let log_all = compiled(json!({"rules": [
+        {
+            "kind": "builtin", "name": "family", "builtin": "log:all",
+            "label": "family label"
+        }
+    ]}));
+    assert_eq!(
+        log_all.scrub("Bearer status-secret").expect("a scan"),
+        "Bearer ***"
+    );
+    let report = parse_json(
+        &log_all
+            .find_spans_json("Bearer status-secret", true)
+            .expect("a scan"),
+    );
+    assert_eq!(spans(&report), vec![(7, 20, "family".to_owned())]);
+    assert_eq!(report[0]["label"], "family label");
+
+    let secrets = compiled(json!({"rules": [
+        {"kind": "builtin", "name": "secrets", "builtin": "secret:all"}
+    ]}));
+    assert_eq!(
+        secrets
+            .scrub("commit 0123456789abcdef0123456789abcdef01234567")
+            .expect("a scan"),
+        "commit ***"
+    );
+
+    let pii = compiled(json!({"rules": [
+        {"kind": "builtin", "name": "pii", "builtin": "pii:all"}
+    ]}));
+    assert_eq!(
+        pii.scrub("mail a@b.co card 4111111111111111")
+            .expect("a scan"),
+        "mail *** card ***"
+    );
+
+    // An invented alias is refused, and the message names every accepted
+    // preset so a caller can correct the spelling.
+    let error = Redactor::from_json(
+        &json!({"rules": [
+            {"kind": "builtin", "name": "x", "builtin": "log:none"}
+        ]})
+        .to_string(),
+    )
+    .err()
+    .expect("an invented preset alias is refused");
+    assert_eq!(error.code(), ErrorCode::InvalidRule);
+    for preset in [
+        "log:default",
+        "log:all",
+        "secret:default",
+        "secret:all",
+        "pii:default",
+        "pii:structured",
+        "pii:all",
+    ] {
+        assert!(error.message().contains(preset), "{}", error.message());
+    }
 }
 
 #[test]
@@ -2206,9 +2271,14 @@ fn rules_match_the_cross_surface_parity_matrix() {
     }
     for case in matrix["refusals"].as_array().expect("refusal cases") {
         let name = case["name"].as_str().expect("a case name");
+        let code = match case["refusal_code"].as_str() {
+            Some("invalid_rule") => ErrorCode::InvalidRule,
+            Some("invalid_spec") | None => ErrorCode::InvalidSpec,
+            Some(other) => panic!("parity refusal {name}: unknown refusal_code {other:?}"),
+        };
         let refused = Redactor::from_json(&json!({ "rules": case["rules"] }).to_string());
         assert!(
-            matches!(refused, Err(error) if error.code() == ErrorCode::InvalidSpec),
+            matches!(refused, Err(error) if error.code() == code),
             "parity refusal {name} was accepted or refused for another reason"
         );
     }

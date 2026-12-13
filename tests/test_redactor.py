@@ -919,6 +919,130 @@ def test_builtin_rule_invokes_each_namespace_atomically() -> None:
         tors.CompiledRedactor([{"kind": "builtin", "name": "x", "builtin": "nope:x"}])
 
 
+@pytest.mark.parametrize(
+    ("spec", "text", "expected"),
+    [
+        ("log:default", "https://u:pw@h?token=x", "https://u:***@h?token=***"),
+        ("log:all", "Bearer status-secret", "Bearer ***"),
+        ("secret:default", "key AKIAABCDEFGHIJKLMNOP", "key ***"),
+        (
+            "secret:all",
+            "commit 0123456789abcdef0123456789abcdef01234567",
+            "commit ***",
+        ),
+        ("pii:default", "mail a@b.co now", "mail *** now"),
+        ("pii:structured", "card 4111111111111111", "card ***"),
+        ("pii:all", "mail a@b.co card 4111111111111111", "mail *** card ***"),
+    ],
+)
+def test_builtin_presets_redact_their_family_as_one_rule(
+    spec: str, text: str, expected: str
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("family", spec, label="family label")]
+    )
+    # A preset is ONE rule against the rule budget, and every match carries its
+    # caller-supplied identity.
+    assert len(redactor) == 1
+    report = redactor.scrub_report(text)
+    assert report["text"] == expected
+    assert report["counts"] == {"family": len(report["spans"])}
+    assert all(
+        span["rule"] == "family" and span["label"] == "family label"
+        for span in report["spans"]
+    )
+
+
+def test_a_builtin_preset_counts_once_against_the_rule_budget() -> None:
+    # A preset is one rule, so the 256-rule budget is measured in selected
+    # families, not in the rules each family expands to.
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin(f"r{index}", "log:default") for index in range(256)]
+    )
+    assert len(redactor) == 256
+    with pytest.raises(ValueError, match="at most 256"):
+        tors.CompiledRedactor(
+            [tors.Rule.builtin(f"r{index}", "log:default") for index in range(257)]
+        )
+
+
+def test_builtin_preset_allowlists_and_refusals() -> None:
+    exempting = tors.CompiledRedactor(
+        [tors.Rule.builtin("bearer", "log:all", allow_prefixes=["public-"])]
+    )
+    assert (
+        exempting.scrub(
+            "Bearer public-token-1234567890 Bearer secret-token-1234567890"
+        )
+        == "Bearer public-token-1234567890 Bearer ***"
+    )
+    folded = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "bearer",
+                "log:all",
+                allow_exact=["TRUSTED-token-1234567890"],
+                allow_case_insensitive=True,
+            )
+        ]
+    )
+    assert (
+        folded.scrub("Bearer trusted-token-1234567890")
+        == "Bearer trusted-token-1234567890"
+    )
+    # Every invented alias is refused, and the message names the accepted set.
+    for alias in (
+        "log:none",
+        "secret:none",
+        "pii:none",
+        "default",
+        "all",
+        "log:structured",
+        "secret:structured",
+    ):
+        with pytest.raises(ValueError) as exc_info:
+            tors.CompiledRedactor([tors.Rule.builtin("x", alias)])
+        message = str(exc_info.value)
+        for preset in (
+            "log:default",
+            "log:all",
+            "secret:default",
+            "secret:all",
+            "pii:default",
+            "pii:structured",
+            "pii:all",
+        ):
+            assert preset in message, (alias, preset, message)
+    # A builtin still refuses a validator and a capture-only replacement.
+    with pytest.raises(ValueError, match="validator"):
+        tors.CompiledRedactor(
+            [
+                {
+                    "kind": "builtin",
+                    "name": "x",
+                    "builtin": "log:all",
+                    "validator": "has_digit",
+                }
+            ]
+        )
+    with pytest.raises(ValueError, match="mask_capture"):
+        tors.CompiledRedactor(
+            [tors.Rule.builtin("x", "log:all", replace=tors.Replace.mask_capture())]
+        )
+
+
+def test_log_preset_keeps_the_documented_single_stage_semantics() -> None:
+    # The preset scans the original text once, so the userinfo and auth-header
+    # lanes report adjacent spans that splice to `******@h`; `scrub_log_text`
+    # applies its passes in order and consumes the whole token. `docs/api.md`
+    # documents the divergence.
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("family", "log:all")])
+    divergent = "Authorization: Bearer https://'@h"
+    assert redactor.scrub(divergent) == "Authorization: Bearer ******@h"
+    assert tors.scrub_log_text(divergent, rules="all") == "Authorization: Bearer ***"
+    assert redactor.scrub("Authorization: Bearer ******@h") == "Authorization: Bearer ***"
+
+
 def test_builtin_auth_headers_applies_the_guarded_bare_scheme_contract() -> None:
     redactor = tors.CompiledRedactor(
         [{"kind": "builtin", "name": "auth", "builtin": "log:auth_headers"}]

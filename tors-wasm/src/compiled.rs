@@ -496,7 +496,8 @@ fn rule(value: Value, default_replace: &Replace) -> Result<RuleSpec, CoreError> 
             let spec = fields.required_str("builtin", "a builtin rule")?;
             let builtin = BuiltinRule::parse(&spec).ok_or_else(|| {
                 CoreError::invalid_rule(format!(
-                    "builtin must be 'log:<rule>', 'secret:<rule>' or 'pii:<rule>' naming a known rule, not {spec:?}"
+                    "builtin must name a known rule ('log:<rule>', 'secret:<rule>' or 'pii:<rule>') or one of ({}), not {spec:?}",
+                    BuiltinRule::preset_specs_quoted()
                 ))
             })?;
             RuleSpecKind::Builtin { builtin }

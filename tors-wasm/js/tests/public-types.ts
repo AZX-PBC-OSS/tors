@@ -93,6 +93,14 @@ const rules: readonly RuleSpec[] = [
   Rule.builtin("jwt", "log:jwt_tokens", { stage: 2 }),
   Rule.builtin("userinfo_full", "log:uri_userinfo_full"),
   Rule.builtin("bearer", "log:bare_bearer"),
+  // Every namespace preset is one built-in rule spelling.
+  Rule.builtin("log_default", "log:default"),
+  Rule.builtin("log_all", "log:all"),
+  Rule.builtin("secret_default", "secret:default"),
+  Rule.builtin("secret_all", "secret:all"),
+  Rule.builtin("pii_default", "pii:default"),
+  Rule.builtin("pii_structured", "pii:structured"),
+  Rule.builtin("pii_all", "pii:all"),
   Rule.prefix("sk", ["sk-"], { minTail: 4, replace: Replace.maskCapture() }),
   Rule.segment("marker", [Seg.literal("abc"), Seg.run("hex", { min: 8 })]),
   Rule.context(
@@ -148,6 +156,14 @@ const sharedFold: KeyCaseFold = builderFold;
 void sharedFold;
 // @ts-expect-error -- a built-in rule carries no validator, but it does carry the allowlists.
 Rule.builtin("bearer", "log:bare_bearer", { validator: "luhn" });
+// @ts-expect-error -- an invented preset alias is not a built-in spelling.
+Rule.builtin("log", "log:none");
+// @ts-expect-error -- a preset is always namespaced.
+Rule.builtin("log", "default");
+// @ts-expect-error -- the log namespace has no structured preset.
+Rule.builtin("log", "log:structured");
+// @ts-expect-error -- the secret namespace has no structured preset.
+Rule.builtin("secret", "secret:structured");
 // @ts-expect-error -- ASCII and Unicode are the only key folds a kv rule takes.
 Rule.kv("k", ["password"], { caseFold: "full" });
 // @ts-expect-error -- the allowlist case flag is a boolean, not its string spelling.

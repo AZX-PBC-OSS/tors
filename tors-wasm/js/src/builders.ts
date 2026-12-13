@@ -104,11 +104,26 @@ export type RedactTargetName = "full" | "value";
  */
 export type KeyCaseFold = "ascii" | "unicode";
 
-/** A built-in rule the engine already knows. */
+/**
+ * A log rule preset name: the whole `LOG_RULES_DEFAULT` or `LOG_RULES_ALL`
+ * family selected as ONE built-in rule.
+ */
+export type LogRulePreset = "default" | "all";
+
+/** A secret rule preset name: `SECRET_RULES_DEFAULT` or `SECRET_RULES_ALL`. */
+export type SecretRulePreset = "default" | "all";
+
+/** A PII rule preset name: `PII_RULES_DEFAULT`, `PII_RULES_STRUCTURED`, or `PII_RULES_ALL`. */
+export type PiiRulePreset = "default" | "structured" | "all";
+
+/**
+ * A built-in rule the engine already knows: one named rule, or a namespace
+ * preset that selects a whole rule family as one built-in rule.
+ */
 export type BuiltinSpec =
-  | `log:${LogRuleName}`
-  | `secret:${SecretRuleName}`
-  | `pii:${PiiRuleName}`;
+  | `log:${LogRuleName | LogRulePreset}`
+  | `secret:${SecretRuleName | SecretRulePreset}`
+  | `pii:${PiiRuleName | PiiRulePreset}`;
 
 /** A rule's replacement: a literal string, or a descriptor. */
 export type ReplaceSpec =
@@ -207,7 +222,14 @@ export interface RuleAllowlistOptions extends RuleBaseOptions {
 
 /**
  * One built-in rule, compiled atomically as `log:<rule>`, `secret:<rule>` or
- * `pii:<rule>`.
+ * `pii:<rule>`, or as a namespace preset (`log:default`, `log:all`,
+ * `secret:default`, `secret:all`, `pii:default`, `pii:structured`,
+ * `pii:all`).
+ *
+ * A preset selects a whole rule family as ONE rule: it counts once against the
+ * rule budget, names every match with this rule's `name`/`label`, and applies
+ * this rule's allowlists and replacement to each match. An invented alias is
+ * an `invalid_rule` refusal.
  *
  * A built-in rule carries no `validator`: the engine compiles the built-in rule set and
  * refuses a spec that sets one, so the type does not offer it. Its allowlists still
@@ -530,7 +552,11 @@ function placement(options: RuleBaseOptions) {
  * and the identical literal mapping compile to the same engine.
  */
 export const Rule = {
-  /** One built-in rule atomically: `log:<rule>`, `secret:<rule>` or `pii:<rule>`. */
+  /**
+   * One built-in rule atomically: `log:<rule>`, `secret:<rule>` or `pii:<rule>`,
+   * or a namespace preset such as `log:all` that selects a whole family as one
+   * rule.
+   */
   builtin(
     name: string,
     builtin: BuiltinSpec,

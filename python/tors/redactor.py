@@ -221,7 +221,16 @@ class Rule:
         replace: str | Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """One built-in rule atomically: ``log:<rule>``, ``secret:<rule>``
-        or ``pii:<rule>``.
+        or ``pii:<rule>``, or one of the namespace presets ``"log:default"``,
+        ``"log:all"``, ``"secret:default"``, ``"secret:all"``,
+        ``"pii:default"``, ``"pii:structured"``, and ``"pii:all"``.
+
+        A preset selects a whole rule family (the exported
+        ``LOG_RULES_*``/``SECRET_RULES_*``/``PII_RULES_*`` set) as ONE rule, so
+        it counts once against the 256-rule budget, names every match with this
+        rule's ``name`` and ``label``, and applies this rule's allowlists and
+        replacement to each match. Invented aliases such as ``"log:none"`` or
+        the bare ``"default"`` are refused with ``ValueError``.
 
         The two allowlists and their case folding apply to the built-in rule's
         own matches. A built-in rule carries no ``validator``: the engine

@@ -52,7 +52,7 @@
 //! the **input-cap** lane (the exact scalar count accepts, one fewer refuses
 //! under both policies, `LimitPolicy::Redact` answers only the bounded-work
 //! limits, and every span report refuses). The idempotence lane is
-//! deliberately scoped: a built-in log rule replacing with `***` and a literal
+//! deliberately scoped: a built-in rule replacing with `***` and a literal
 //! placeholder that cannot contain its own marker are fixed points, while an
 //! arbitrary custom `Literal` replacement is not — `a -> aa` is a legal rule
 //! whose output legitimately matches again (the reference Python `re.sub`
@@ -161,7 +161,7 @@ fn build(case: &RuleCase, index: usize) -> RuleSpec {
     let name = format!("r{index}");
     let mut spec = match case.kind % 6 {
         0 => {
-            let builtins = [
+            let mut builtins = vec![
                 "log:uri_userinfo",
                 "log:uri_userinfo_full",
                 "log:bare_bearer",
@@ -172,6 +172,9 @@ fn build(case: &RuleCase, index: usize) -> RuleSpec {
                 "pii:contact_email",
                 "pii:credit_card",
             ];
+            // Every namespace preset rides alongside the individual builtins,
+            // from the engine's own list so the two cannot drift.
+            builtins.extend_from_slice(&BuiltinRule::PRESET_SPECS);
             let builtin = builtins[case.count as usize % builtins.len()];
             rule(
                 &name,
@@ -847,8 +850,8 @@ fn assert_idempotent(redactor: &CompiledRedactor, text: &str) {
     );
 }
 
-/// Non-retriggering configurations are fixed points: a built-in log rule
-/// masked to `***` and one literal placeholder that cannot contain its own
+/// Non-retriggering configurations are fixed points: a built-in rule masked
+/// to `***` and one literal placeholder that cannot contain its own
 /// marker. The widest userinfo mode re-matches the `***` userinfo it spliced
 /// (its span is still a candidate) but splices back to the same text, which
 /// [`CompiledRedactor::scrub`] normalizes to the borrow.
@@ -886,11 +889,17 @@ fn check_idempotence() {
             "log:bare_bearer",
             "curl -H 'Bearer status-secret' https://example.com",
         ),
+        ("log:all", "Bearer status-secret"),
+        (
+            "secret:all",
+            "commit 0123456789abcdef0123456789abcdef01234567",
+        ),
+        ("pii:all", "mail a@b.co card 4111111111111111"),
     ] {
         let spec = rule(
             "log",
             RuleSpecKind::Builtin {
-                builtin: BuiltinRule::parse(builtin).expect("a known log rule"),
+                builtin: BuiltinRule::parse(builtin).expect("a known builtin"),
             },
         );
         let redactor = CompiledRedactor::compile(vec![spec], None, None).expect("compiles");

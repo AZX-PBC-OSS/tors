@@ -409,6 +409,37 @@ try {
 }
 ```
 
+A namespace preset selects a whole rule family as one builtin: `log:default`,
+`log:all`, `secret:default`, `secret:all`, `pii:default`, `pii:structured`,
+and `pii:all`. A preset counts as ONE rule against the rule budget, reports
+every match under its own `name` and `label`, and applies its allowlists and
+`replace` to each match. An invented alias (`log:none`, `secret:structured`,
+or the bare `default`) is an `invalid_rule` refusal whose message names the
+accepted set. A preset scans the stage input once in `CompiledRedactor`'s
+single pass; it does not run `scrubLogText`'s ordered chain or its
+fixed-point rounds, so on `Authorization: Bearer https://'@h` the `log:all`
+preset answers `Authorization: Bearer ******@h` where
+`scrubLogText(text, "all")` answers
+`Authorization: Bearer ***`.
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule } from "@azx-pbc/tors/builders";
+
+const family = CompiledRedactor.fromRules([
+  Rule.builtin("log", "log:all"),
+  Rule.builtin("secrets", "secret:all"),
+  Rule.builtin("pii", "pii:all", { allowExact: ["public@example.com"] }),
+]);
+
+try {
+  family.scrub("Bearer status-secret card 4111111111111111");
+  // "Bearer *** card ***"
+} finally {
+  family.free();
+}
+```
+
 Every rule kind, the built-in one included, also takes an exemption list,
 spelled `allowPrefixes`, `allowExact`, and `allowCaseInsensitive` on the
 builders (`allow_prefixes`, `allow_exact`, `allow_case_insensitive` in the

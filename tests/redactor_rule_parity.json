@@ -1,5 +1,5 @@
 {
-  "comment": "The canonical cross-surface redaction-rule parity matrix: one shared set of portable rule-sequence specs, input texts, and expected outputs that every surface's hermetic suite consumes unchanged (Rust core tests in src/redactor_impl.rs, Python tests/test_redactor.py, WASM Rust tests tors-wasm/tests/compiled.rs, and the built package's tors-wasm/js/tests/redactor.test.mjs). The documents speak the portable schema exactly (snake_case, absent fields taking the documented defaults), so each suite compiles them through its own constructor and asserts the same scrubbed output. Every case pins an exemption list, a `kv` key-matching option, or a `literals` set with its boundaries, case folding, and containment order; the refusals are spec-content rejections every surface must refuse with its own error type, including the strict `null` refusals for `allow_case_insensitive` and a `literals` set's `case_insensitive` and `literals`, so a surface that silently defaults one fails here.",
+  "comment": "The canonical cross-surface redaction-rule parity matrix: one shared set of portable rule-sequence specs, input texts, and expected outputs that every surface's hermetic suite consumes unchanged (Rust core tests in src/redactor_impl.rs, Python tests/test_redactor.py, WASM Rust tests tors-wasm/tests/compiled.rs, and the built package's tors-wasm/js/tests/redactor.test.mjs). The documents speak the portable schema exactly (snake_case, absent fields taking the documented defaults), so each suite compiles them through its own constructor and asserts the same scrubbed output. Every case pins an exemption list, a `kv` key-matching option, a `literals` set with its boundaries, case folding, and containment order, or a namespace preset builtin with its allowlist; the refusals are rejections every surface must refuse with its own error type, including the strict `null` refusals for `allow_case_insensitive` and a `literals` set's `case_insensitive` and `literals`, so a surface that silently defaults one fails here. A refusal's optional `refusal_code` names the wire code the coded WASM surfaces must answer (`invalid_spec` when absent, `invalid_rule` for unknown vocabulary such as an invented builtin alias), while the uncoded Rust core and Python surfaces only require a refusal.",
   "cases": [
     {
       "name": "allow-prefixes-exempt-the-kv-value",
@@ -328,6 +328,89 @@
       ],
       "text": "test TEST vé VÉ",
       "scrub": "*** *** vé ***"
+    },
+    {
+      "name": "builtin-log-default-preset",
+      "rules": [
+        { "kind": "builtin", "name": "default", "builtin": "log:default" }
+      ],
+      "text": "https://u:pw@h?token=x",
+      "scrub": "https://u:***@h?token=***"
+    },
+    {
+      "name": "builtin-log-all-preset",
+      "rules": [
+        { "kind": "builtin", "name": "family", "builtin": "log:all" }
+      ],
+      "text": "Bearer status-secret",
+      "scrub": "Bearer ***"
+    },
+    {
+      "name": "builtin-secret-default-preset",
+      "rules": [
+        { "kind": "builtin", "name": "secrets", "builtin": "secret:default" }
+      ],
+      "text": "key AKIAABCDEFGHIJKLMNOP",
+      "scrub": "key ***"
+    },
+    {
+      "name": "builtin-secret-all-preset",
+      "rules": [
+        { "kind": "builtin", "name": "secrets", "builtin": "secret:all" }
+      ],
+      "text": "commit 0123456789abcdef0123456789abcdef01234567",
+      "scrub": "commit ***"
+    },
+    {
+      "name": "builtin-pii-default-preset",
+      "rules": [
+        { "kind": "builtin", "name": "pii", "builtin": "pii:default" }
+      ],
+      "text": "mail a@b.co now",
+      "scrub": "mail *** now"
+    },
+    {
+      "name": "builtin-pii-structured-preset",
+      "rules": [
+        { "kind": "builtin", "name": "pii", "builtin": "pii:structured" }
+      ],
+      "text": "card 4111111111111111",
+      "scrub": "card ***"
+    },
+    {
+      "name": "builtin-pii-all-preset",
+      "rules": [
+        { "kind": "builtin", "name": "pii", "builtin": "pii:all" }
+      ],
+      "text": "mail a@b.co card 4111111111111111",
+      "scrub": "mail *** card ***"
+    },
+    {
+      "name": "builtin-preset-honours-allow-prefixes",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "bearer",
+          "builtin": "log:all",
+          "allow_prefixes": ["public-"]
+        }
+      ],
+      "text": "Bearer public-token-1234567890 Bearer secret-token-1234567890",
+      "scrub": "Bearer public-token-1234567890 Bearer ***"
+    },
+    {
+      "name": "builtin-preset-honours-case-insensitive-exact-allowlist",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "bearer",
+          "builtin": "log:all",
+          "allow_exact": ["TRUSTED-token-1234567890"],
+          "allow_case_insensitive": true
+        }
+      ],
+      "text": "Bearer trusted-token-1234567890 Bearer secret-token-1234567890",
+      "scrub": "Bearer trusted-token-1234567890 Bearer ***"
     }
   ],
   "refusals": [
@@ -428,6 +511,43 @@
           "literals": ["a"],
           "case_insensitive": null
         }
+      ]
+    },
+    {
+      "name": "builtin-refuses-log-none-alias",
+      "refusal_code": "invalid_rule",
+      "rules": [{ "kind": "builtin", "name": "x", "builtin": "log:none" }]
+    },
+    {
+      "name": "builtin-refuses-secret-none-alias",
+      "refusal_code": "invalid_rule",
+      "rules": [{ "kind": "builtin", "name": "x", "builtin": "secret:none" }]
+    },
+    {
+      "name": "builtin-refuses-pii-none-alias",
+      "refusal_code": "invalid_rule",
+      "rules": [{ "kind": "builtin", "name": "x", "builtin": "pii:none" }]
+    },
+    {
+      "name": "builtin-refuses-an-unqualified-default",
+      "refusal_code": "invalid_rule",
+      "rules": [{ "kind": "builtin", "name": "x", "builtin": "default" }]
+    },
+    {
+      "name": "builtin-refuses-an-unqualified-all",
+      "refusal_code": "invalid_rule",
+      "rules": [{ "kind": "builtin", "name": "x", "builtin": "all" }]
+    },
+    {
+      "name": "builtin-refuses-log-structured-alias",
+      "refusal_code": "invalid_rule",
+      "rules": [{ "kind": "builtin", "name": "x", "builtin": "log:structured" }]
+    },
+    {
+      "name": "builtin-refuses-secret-structured-alias",
+      "refusal_code": "invalid_rule",
+      "rules": [
+        { "kind": "builtin", "name": "x", "builtin": "secret:structured" }
       ]
     }
   ]

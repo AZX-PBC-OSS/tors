@@ -743,6 +743,23 @@ log_worker_text: str = log_worker.scrub(
 assert log_worker_text == (
     "connect postgres://***@db.internal:5432/prod with Bearer ***"
 )
+
+# The namespace presets are `builtin` spellings like any rule name: each
+# selects a whole family as ONE rule, so it counts once against the 256-rule
+# budget and reports every match under the caller's own name.
+presets: tors.CompiledRedactor = tors.CompiledRedactor(
+    [
+        tors.Rule.builtin("log", "log:all"),
+        tors.Rule.builtin("secrets", "secret:default"),
+        tors.Rule.builtin("pii", "pii:structured"),
+    ]
+)
+presets_text: str = presets.scrub("Bearer status-secret card 4111111111111111")
+assert presets_text == "Bearer *** card ***"
+presets_report: tors.RedactorReport = presets.scrub_report(
+    "Bearer status-secret card 4111111111111111"
+)
+assert {span["rule"] for span in presets_report["spans"]} == {"log", "pii"}
 report_span: tors.RedactorSpan = redactor_report["spans"][0]
 assert (report_span["rule"], report_span["label"]) == ("hold_token", "hold_token")
 folded_scrub: str = redactor.scrub_folded(

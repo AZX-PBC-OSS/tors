@@ -1198,6 +1198,12 @@ class Rule:
     constructors for the direct mapping schema; the engine validates)."""
 
     def __init__(self) -> None: ...
+    # ``builtin`` is ``<namespace>:<rule>`` or one of the seven preset spellings
+    # ``"log:default"``, ``"log:all"``, ``"secret:default"``,
+    # ``"secret:all"``, ``"pii:default"``, ``"pii:structured"``, and
+    # ``"pii:all"``. A preset is ONE rule, counts once against the 256-rule
+    # budget, and names every match with ``name``/``label``. The engine refuses any
+    # other spelling with ``ValueError`` naming the accepted set.
     @staticmethod
     def builtin(
         name: str,

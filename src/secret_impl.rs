@@ -587,6 +587,19 @@ impl SecretRules {
             .position(|known| *known == name)
             .map(|index| Self(1u32 << index))
     }
+
+    /// The preset one of the namespace-preset names (`"default"`, `"all"`)
+    /// this namespace publishes, `None` for an unknown spelling: the
+    /// `secret:` builtin preset string's closed set.
+    /// [`BuiltinRule::PRESET_SPECS`](crate::redactor_impl::BuiltinRule::PRESET_SPECS)
+    /// is the namespaced list the bindings' refusal messages read.
+    pub fn from_preset(name: &str) -> Option<Self> {
+        match name {
+            "default" => Some(Self::DEFAULT),
+            "all" => Some(Self::ALL),
+            _ => None,
+        }
+    }
 }
 
 /// The canonical rule-name tuple, in `SecretRules` bit order: the single

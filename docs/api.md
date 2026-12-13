@@ -3621,7 +3621,22 @@ every scan method releases the GIL for its whole native pass.
 `scrub` keeps the family's identity contract:
 `redactor.scrub(s) is s` when nothing fired, and also when the fired replacements happened to reproduce the input exactly; `contains(s)` still answers `True` in the latter case.
 
-**Single-pass execution (`log:*` rules).** `CompiledRedactor` runs a single scan pass and splices all resolved spans once; it does not re-scan its own output. Each `log:*` builtin scans the original input independently and `CompiledRedactor` unions overlapping spans in one pass, whereas `scrub_log_text` applies rules in canonical ordered passes over each pass's output (so multi-rule interactions such as overlapping `uri_userinfo_full` and `auth_headers` can resolve differently across the two surfaces). When composing built-in `log:*` rules (`LOG_RULES_DEFAULT`) where one redaction can expose another match (for example, a credential inside a URI query string adjacent to userinfo), use `scrub_log_text` directly — it iterates to a fixed point in one call.
+**Single-pass execution (`log:*` rules and presets).** `CompiledRedactor`
+runs a single scan pass and splices all resolved spans once; it does not
+re-scan its own output. Each `log:*` builtin scans the original input
+independently and `CompiledRedactor` unions overlapping spans in one pass, and
+a `log:`/`secret:`/`pii:` preset does the same for its whole family as ONE
+rule. `scrub_log_text` applies rules in canonical ordered passes over each
+pass's output instead, so multi-rule interactions can resolve differently
+across the two surfaces. For example, on `Authorization: Bearer https://'@h`
+the `log:all` preset reports the adjacent `https://` and `'` spans and splices
+them to `Authorization: Bearer ******@h`, while
+`scrub_log_text(..., rules="all")` masks the userinfo first and then lets
+`auth_headers` consume the whole token, answering
+`Authorization: Bearer ***`. When composing built-in `log:*` rules or the
+`log:` presets where one redaction can expose another match (for example, a
+credential inside a URI query string adjacent to userinfo), use
+`scrub_log_text` directly: it iterates to a fixed point in one call.
 
 ### The rule mapping
 
@@ -3744,6 +3759,33 @@ worker = tors.CompiledRedactor([
 ])
 worker.scrub("connect postgres://worker@db.internal:5432/prod with Bearer status-secret")
 # 'connect postgres://***@db.internal:5432/prod with Bearer ***'
+```
+
+A namespace preset selects a whole rule family as one builtin, in a strict
+1:1 bijection with the exported constants: `"log:default"`
+(`LOG_RULES_DEFAULT`), `"log:all"` (`LOG_RULES_ALL`), `"secret:default"`
+(`SECRET_RULES_DEFAULT`), `"secret:all"` (`SECRET_RULES_ALL`),
+`"pii:default"` (`PII_RULES_DEFAULT`), `"pii:structured"`
+(`PII_RULES_STRUCTURED`), and `"pii:all"` (`PII_RULES_ALL`). A preset counts
+as ONE rule against the 256-rule budget, attributes every match to the rule's
+`name` and `label`, and applies the rule's `allow_prefixes` / `allow_exact` /
+`allow_case_insensitive` and `replace` to each match. Invented aliases such as
+`"log:none"`, `"secret:structured"`, or the bare `"default"` are refused by
+every surface. A preset scans the stage input once in the single pass
+described above; it does not run `scrub_log_text`'s ordered chain or its
+fixed-point rounds.
+
+```python
+import tors
+from tors import Rule
+
+family = tors.CompiledRedactor([
+    Rule.builtin("log", "log:all"),
+    Rule.builtin("secrets", "secret:all"),
+    Rule.builtin("pii", "pii:all", allow_exact=["public@example.com"]),
+])
+family.scrub("Bearer status-secret card 4111111111111111")
+# 'Bearer *** card ***'
 ```
 
 **Kind `prefix`** — a marker set plus a charset-bounded tail:

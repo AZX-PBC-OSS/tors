@@ -336,6 +336,56 @@ class TestRedactionSpans:
         assert text[span["start"] : span["end"]] == _KEY
         assert report["text"] == tors.scrub_secrets(text)
 
+    @pytest.mark.parametrize(
+        ("spec", "body", "expected"),
+        [
+            ("log:default", "https://u:pw@h?token=x", "https://u:***@h?token=***"),
+            ("log:all", "Bearer status-secret", "Bearer ***"),
+            ("secret:default", "key AKIAABCDEFGHIJKLMNOP", "key ***"),
+            (
+                "secret:all",
+                "commit 0123456789abcdef0123456789abcdef01234567",
+                "commit ***",
+            ),
+            ("pii:default", "mail a@b.co now", "mail *** now"),
+            ("pii:structured", "card 4111111111111111", "card ***"),
+            (
+                "pii:all",
+                "mail a@b.co card 4111111111111111",
+                "mail *** card ***",
+            ),
+        ],
+    )
+    def test_builtin_presets_report_argument_indices_after_a_pair(
+        self, spec: str, body: str, expected: str
+    ) -> None:
+        # A preset is a `builtin` like any rule, so its fused span report
+        # survives the boundary's 1:1 neutralization: the indices still slice
+        # the ARGUMENT, never the neutralized copy.
+        redactor = tors.CompiledRedactor([tors.Rule.builtin("family", spec)])
+        text = _PAIR + " " + body
+        prefix = _neutralize(_PAIR + " ")
+        assert redactor.scrub(text) == prefix + expected
+        spans = redactor.find_spans(text)
+        body_spans = redactor.find_spans(body)
+        offset = len(_PAIR) + 1
+        expected_spans = [
+            {
+                **span,
+                "start": span["start"] + offset,
+                "end": span["end"] + offset,
+            }
+            for span in body_spans
+        ]
+        assert spans == expected_spans
+        for span, body_span in zip(spans, body_spans, strict=True):
+            assert text[span["start"] : span["end"]] == body[
+                body_span["start"] : body_span["end"]
+            ]
+        report = redactor.scrub_report(text)
+        assert report["text"] == prefix + expected
+        assert report["spans"] == spans
+
 
 class TestFoldedRedaction:
     """``scrub_folded``/``contains_folded`` fold a neutralized surrogate as
