@@ -39,12 +39,11 @@ in the matrix legs, the dedicated timing step runs it).
 from __future__ import annotations
 
 from collections.abc import Callable
-from time import monotonic
 
 import pytest
 
 import tors
-from loop_harness import first_clean_ratio, min_wall_pair_ms
+from loop_harness import first_clean_ratio, min_thread_cpu_ms, min_wall_pair_ms
 
 pytestmark = pytest.mark.timing
 
@@ -53,6 +52,7 @@ _REAL_NEAR = "the bushing torqxe specifications changed"  # 1 typo, r = 0.976
 _SUB_CHARS = ("Z", "Y", "X")
 _SAMPLES = 5
 _KIB = 1024
+_FLOOR_REPEATS = 32
 
 
 def _decoy(i: int) -> str:
@@ -69,22 +69,17 @@ def _decoy(i: int) -> str:
     )
 
 
-def _min_wall_us(fn: Callable[..., object], *args: object) -> float:
-    fn(*args)  # warmup: extension init
-    best = float("inf")
-    for _ in range(_SAMPLES):
-        started = monotonic()
-        fn(*args)
-        best = min(best, monotonic() - started)
-    return best * 1e6
-
-
 def _fuzzy(claim: str, source: str) -> bool:
     return tors.is_grounded(claim, source, fuzzy=True)
 
 
 def _contains(claim: str, source: str) -> bool:
     return claim in source
+
+
+def _repeat(fn: Callable[[], object], count: int) -> None:
+    for _ in range(count):
+        fn()
 
 
 def _flood(n_decoys: int) -> str:
@@ -111,15 +106,25 @@ def test_early_exit_costs_little_more_than_the_floor_contains() -> None:
     left is the floor's `contains`. The pre-refinement implementation
     collected the whole source into a Vec<char> before windowing and
     measured ~6x this factor at 256 KiB."""
-    source = ("q" * 20) + _REAL_NEAR + ("q" * (256 * _KIB))
+    source = ("q" * 20) + _REAL_NEAR + ("q" * (1024 * _KIB))
     assert tors.is_grounded(_CLAIM, source, fuzzy=True) is True  # in-cell verdict
-    fuzzy_us = _min_wall_us(_fuzzy, _CLAIM, source)
-    contains_us = _min_wall_us(_contains, _CLAIM, source)
-    assert fuzzy_us < 3.0 * contains_us, (
-        f"early-exit fuzzy {fuzzy_us:.1f}us vs bare contains {contains_us:.1f}us"
-        f" (ratio {fuzzy_us / contains_us:.2f}x): O(source) work crept back"
-        " ahead of the windowed scan's exit"
-    )
+
+    def measure() -> tuple[float, float]:
+        return min_wall_pair_ms(
+            lambda: _repeat(lambda: _contains(_CLAIM, source), _FLOOR_REPEATS),
+            lambda: _repeat(lambda: _fuzzy(_CLAIM, source), _FLOOR_REPEATS),
+            samples=_SAMPLES,
+        )
+
+    def check(walls: tuple[float, float]) -> None:
+        contains_ms, fuzzy_ms = walls
+        assert fuzzy_ms < 3.0 * contains_ms, (
+            f"early-exit fuzzy {fuzzy_ms:.3f}ms vs bare contains {contains_ms:.3f}ms"
+            f" (ratio {fuzzy_ms / contains_ms:.2f}x): O(source) work crept back"
+            " ahead of the windowed scan's exit"
+        )
+
+    first_clean_ratio(measure, check, samples=3, label="the early-exit floor ratio")
 
 
 @pytest.mark.parametrize(
@@ -162,18 +167,29 @@ def test_linear_shapes_stay_linear(name: str, build: Callable[[int], str], claim
 
 def test_the_floor_is_one_contains_pass() -> None:
     """A verbatim claim returns at the exact-containment floor before any
-    windowing: the fuzzy call must track a bare `claim in source` (the
-    pyo3 boundary is the only difference). If windowing ever creeps ahead
-    of the floor, this ratio blows up."""
-    source = ("q" * 128) + _CLAIM + ("q" * (256 * _KIB))
+    windowing: placing the claim at the end of a 1 MiB source forces both
+    the fuzzy floor and bare `claim in source` to scan the same megabyte
+    so the scan dominates PyO3 call overhead. If windowing ever creeps
+    ahead of the floor, this ratio blows up by orders of magnitude."""
+    source = ("q" * (1024 * _KIB)) + _CLAIM
     assert tors.is_grounded(_CLAIM, source, fuzzy=True) is True  # in-cell verdict
-    fuzzy_us = _min_wall_us(_fuzzy, _CLAIM, source)
-    contains_us = _min_wall_us(_contains, _CLAIM, source)
-    assert fuzzy_us < 3.0 * contains_us, (
-        f"floor fuzzy {fuzzy_us:.2f}us vs bare contains {contains_us:.2f}us"
-        f" (ratio {fuzzy_us / contains_us:.2f}x): work is running ahead of"
-        " the exact-containment floor"
-    )
+
+    def measure() -> tuple[float, float]:
+        return min_wall_pair_ms(
+            lambda: _repeat(lambda: _contains(_CLAIM, source), _FLOOR_REPEATS),
+            lambda: _repeat(lambda: _fuzzy(_CLAIM, source), _FLOOR_REPEATS),
+            samples=_SAMPLES,
+        )
+
+    def check(walls: tuple[float, float]) -> None:
+        contains_ms, fuzzy_ms = walls
+        assert fuzzy_ms < 3.0 * contains_ms, (
+            f"floor fuzzy {fuzzy_ms:.3f}ms vs bare contains {contains_ms:.3f}ms"
+            f" (ratio {fuzzy_ms / contains_ms:.2f}x): work is running ahead of"
+            " the exact-containment floor"
+        )
+
+    first_clean_ratio(measure, check, samples=3, label="the exact-containment floor ratio")
 
 
 class TestGroundingCoverageWall:
@@ -187,9 +203,6 @@ class TestGroundingCoverageWall:
     operand) is linear; the two-sided axis is the documented product,
     pinned at its 4x-per-doubling band so an accidental cubic formulation
     (per-cell reallocation, an n*m matrix) blows through the gate."""
-
-    def _wall(self, *args: str) -> float:
-        return _min_wall_us(tors.grounding_coverage, *args) / 1e6  # -> seconds
 
     def test_one_sided_doubling_stays_linear(self) -> None:
         # Match the scaling pin's wider span: the old one-doubling shape
@@ -237,5 +250,10 @@ class TestGroundingCoverageWall:
         # accidental n*m matrix allocation). The ceiling rides over the
         # dev-profile build the local suite runs (a release wheel scores
         # the same shape an order of magnitude under it).
-        wall = self._wall("word " * 4_000, "word " * 300)
-        assert wall < 0.5, f"4k-token context vs 300-word response took {wall * 1e3:.1f}ms"
+        context = "word " * 4_000
+        response = "word " * 300
+        cpu_ms = min_thread_cpu_ms(
+            lambda: tors.grounding_coverage(context, response),
+            samples=_SAMPLES,
+        )
+        assert cpu_ms < 500.0, f"4k-token context vs 300-word response took {cpu_ms:.1f}ms CPU"
