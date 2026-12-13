@@ -135,22 +135,22 @@ pub fn parse_stemmer_algorithm(name: &str) -> Result<Algorithm, String> {
 /// unusual in practice but well-defined, not an error: the dict is
 /// consulted on the already-stemmed form (a caller wanting lemma-only
 /// normalization simply omits `stemmer`).
-/// Note on empty terms: `strip_accents` can reduce a segment to nothing
-/// (a token made entirely of combining marks, e.g. a bare combining
-/// accent with no base letter, NFD-decomposes to itself and every
-/// codepoint in it is a mark, so stripping marks removes the whole
-/// thing). Such a segment is dropped rather than yielding a `""` term:
-/// the same structural exclusion `scikit-learn`'s `TfidfVectorizer`
-/// achieves via its default `token_pattern` (`r"(?u)\b\w\w+\b"`, which
-/// can never match zero characters), applied here downstream instead of
-/// upstream because tors's tokenizer walks real-word segments rather than
-/// a regex over the raw text. An empty term would otherwise inflate
-/// `tf_idf`/`bm25_rank`'s vocabulary with a meaningless all-documents-
-/// tied entry. The filter runs on the final folded form (after
-/// `strip_accents`/`stemmer`/`lemma_dict`, whichever ran), since any of
-/// those could in principle be the step that empties a token; it never
-/// fires on the `strip_accents = false` default path (nothing upstream of
-/// it can produce `""` from a non-empty real-word segment).
+/// Note on empty and whitespace-only terms: `strip_accents` can reduce a
+/// segment to nothing (a bare combining mark with no base letter) or to
+/// whitespace alone (for example `" \u{0301}"`, where UAX #29 WB4 attaches
+/// the combining mark to the preceding space so `real_word_segments` yields
+/// one segment, and dropping marks leaves `" "`). Such a segment is dropped
+/// immediately after `strip_accents` — before `stemmer` or `lemma_dict` can
+/// inspect or resurrect it — and the same `!term.chars().all(char::is_whitespace)`
+/// guard runs on the final emit so neither a stemmer nor a `lemma_dict`
+/// mapping to `""` or whitespace can introduce a blank term into
+/// `tf_idf`/`bm25_rank`'s vocabulary. This is the same structural exclusion
+/// `scikit-learn`'s `TfidfVectorizer` achieves via its default
+/// `token_pattern` (`r"(?u)\b\w\w+\b"`, which can never match empty or
+/// whitespace-only tokens), applied here downstream because tors's tokenizer
+/// walks real-word segments rather than a regex over the raw text. The check
+/// never fires on the all-defaults path (nothing upstream of it can produce
+/// an empty or whitespace-only token from a non-whitespace segment).
 /// The no-knob token stream (`strip_accents = false`, no stemmer, no
 /// lemma dict: the path `minhash_impl` and every default caller ride) as a
 /// lazy iterator: `real_word_segments`, lowercased, empty terms dropped.
@@ -177,7 +177,11 @@ pub(crate) fn normalized_word_tokens(
         .filter_map(|segment| {
             let lowered = segment.to_lowercase();
             let folded: String = if strip_accents {
-                forms_impl::strip_accents(&lowered).into_owned()
+                let stripped = forms_impl::strip_accents(&lowered);
+                if stripped.chars().all(char::is_whitespace) {
+                    return None;
+                }
+                stripped.into_owned()
             } else {
                 lowered
             };
@@ -189,7 +193,7 @@ pub(crate) fn normalized_word_tokens(
                 Some(lemma) => lemma.clone(),
                 None => stemmed,
             };
-            (!term.is_empty()).then_some(term)
+            (!term.chars().all(char::is_whitespace)).then_some(term)
         })
         .collect()
 }
@@ -258,6 +262,36 @@ mod tests {
             "a combining-marks-only segment must be filtered out, not yield an empty term"
         );
         assert!(tokens.iter().all(|t| !t.is_empty()));
+    }
+
+    #[test]
+    fn strip_accents_drops_tokens_that_collapse_to_whitespace_before_lemma_lookup() {
+        // UAX #29 WB4 attaches a combining mark to a preceding space, so
+        // " \u{0301}" arrives as one non-whitespace segment and collapses to
+        // " " after stripping marks. It must be dropped immediately rather
+        // than emitted as a blank term or matched against lemma_dict.
+        let mut dict = HashMap::new();
+        dict.insert(" ".to_string(), "resurrected".to_string());
+        dict.insert("".to_string(), "resurrected_empty".to_string());
+        let tokens = normalized_word_tokens(
+            " \u{0301}caf\u{00e9}\t\u{0301}\u{00a0}\u{0301}",
+            true,
+            None,
+            Some(&dict),
+        );
+        assert_eq!(tokens, vec!["cafe".to_string()]);
+    }
+
+    #[test]
+    fn lemma_dict_blank_or_empty_mapping_is_dropped_at_final_emit() {
+        let mut dict = HashMap::new();
+        dict.insert("blank".to_string(), "   ".to_string());
+        dict.insert("empty".to_string(), "".to_string());
+        dict.insert("nbsp".to_string(), "\u{00a0}\t".to_string());
+        assert_eq!(
+            normalized_word_tokens("keep blank empty nbsp word", false, None, Some(&dict)),
+            vec!["keep".to_string(), "word".to_string()]
+        );
     }
 
     #[test]

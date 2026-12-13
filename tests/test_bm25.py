@@ -254,6 +254,26 @@ class TestNormalizationKnobs:
         # composed document) leaves the ranking untouched.
         assert bm25_rank(syl, corpus, strip_accents=True) == bm25_rank(syl, corpus)
 
+    def test_strip_accents_drops_whitespace_only_folded_tokens(self) -> None:
+        # A space plus combining mark folds to " " and must be dropped from
+        # both query and documents: it cannot match across docs and cannot
+        # inflate document length.
+        dirty_corpus = [" \u0301café\t\u0301", " \u0301tea\u00a0\u0301"]
+        clean_corpus = ["cafe", "tea"]
+        assert bm25_rank(" \u0301", dirty_corpus, strip_accents=True) == [(0, 0.0), (1, 0.0)]
+        assert bm25_rank(
+            "cafe", dirty_corpus, strip_accents=True, lemma_dict={" ": "blank"}
+        ) == bm25_rank("cafe", clean_corpus, strip_accents=True)
+
+    def test_lemma_dict_blank_mappings_do_not_match_or_inflate_length(self) -> None:
+        dirty_corpus = ["cafe noise empty", "tea"]
+        clean_corpus = ["cafe", "tea"]
+        mapping = {"noise": "   ", "empty": ""}
+        assert bm25_rank("noise", dirty_corpus, lemma_dict=mapping) == [(0, 0.0), (1, 0.0)]
+        assert bm25_rank("cafe", dirty_corpus, lemma_dict=mapping) == bm25_rank(
+            "cafe", clean_corpus
+        )
+
     def test_stemmer_matches_query_against_inflected_corpus(self) -> None:
         corpus = ["the runner runs fast", "a cat sat"]
         # Without stemming, "running" (query) misses "runner"/"runs".

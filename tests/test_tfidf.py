@@ -176,6 +176,26 @@ class TestNormalizationKnobs:
         terms = {t for t, _ in result[0]}
         assert terms == {hangul, "cafe"}
 
+    def test_strip_accents_drops_whitespace_only_folded_tokens(self) -> None:
+        # UAX #29 attaches a combining mark to a preceding space, so " \u0301"
+        # enters normalization as a non-whitespace segment and folds to " ".
+        # It must be dropped rather than emitted as a blank term or matched
+        # by lemma_dict.
+        result = tf_idf(
+            [" \u0301café\t\u0301\u00a0\u0301", " \u0301"],
+            strip_accents=True,
+            lemma_dict={" ": "blank", "": "empty"},
+        )
+        assert [t for t, _ in result[0]] == ["cafe"]
+        assert result[1] == []
+
+    def test_lemma_dict_blank_mappings_are_dropped(self) -> None:
+        result = tf_idf(
+            ["keep noise empty nbsp"],
+            lemma_dict={"noise": "   ", "empty": "", "nbsp": "\u00a0\t"},
+        )
+        assert [t for t, _ in result[0]] == ["keep"]
+
 
 class TestLemmaDict:
     """``lemma_dict``: a caller-supplied word -> lemma map, applied last

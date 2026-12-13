@@ -221,11 +221,13 @@ on multi-line prose you want to keep line-shaped. No edge strip either: a
 scrubbed run at either end becomes an edge space for the caller to
 `.strip()`.
 
-`strip_ansi=True` removes ANSI/VT500 escape sequences in the same pass: CSI
-(including private and multi-parameter forms), OSC terminated by BEL, `ESC \`
-or the 8-bit `U+009C` ST, DCS, SOS/PM/APC, two-byte escapes, and their 8-bit
-C1 equivalents. An unterminated sequence at end of input is dropped. A
-scrubbed run interrupted by a removed sequence stays one run, so
+`strip_ansi=True` removes ANSI/VT500 escape sequences in the same pass: 7-bit
+`ESC`-prefixed CSI (including private and multi-parameter forms), OSC
+(terminated by BEL, 7-bit `ESC \`, or 8-bit `U+009C` ST), DCS, SOS/PM/APC,
+and two-byte or intermediate-byte `ESC` sequences, together with their 8-bit
+C1 equivalents (`U+0090`, `U+0098`, `U+009B`, `U+009D`, `U+009E`, `U+009F`).
+An unterminated sequence at end of input is dropped. A scrubbed run interrupted
+by a removed sequence stays one run, so
 `strip_controls("\x00\x1b[31m\x00", strip_ansi=True) == " "`. Non-ASCII text
 is classified one scalar at a time, so a UTF-8 continuation byte that happens
 to equal `0x9C` never terminates a sequence: `"Ü"` stays text.
@@ -9207,13 +9209,15 @@ recomposition keeps Hangul syllables as syllables rather than leaving them
 decomposed to jamo. Default `False`: accents are preserved unless asked to
 fold them.
 
-A token made entirely of combining marks (a bare accent with no base
-letter, e.g. from already-decomposed input) strips down to the empty
-string; such tokens are dropped, never counted as a `""` term. This is
-the same structural exclusion `scikit-learn`'s default `token_pattern`
-(`r"(?u)\b\w\w+\b"`, which can never match zero characters) achieves for
-`TfidfVectorizer`, applied here after folding rather than via a regex over
-the raw text.
+A token that folds down to nothing or whitespace only (for example a bare
+combining mark with no base letter, a space followed by a combining mark such
+as `" \u0301"` that UAX #29 groups into one segment and `strip_accents=True`
+reduces to `" "`, or a `lemma_dict` entry mapping a token to `""` or
+whitespace) is dropped rather than emitted as a blank term. This is the same
+structural exclusion `scikit-learn`'s default `token_pattern`
+(`r"(?u)\b\w\w+\b"`, which can never match zero characters or whitespace)
+achieves for `TfidfVectorizer`, applied here after folding rather than via a
+regex over the raw text.
 
 **`stemmer`** names a Snowball algorithm (`"english"`, `"french"`,
 `"german"`, ... 18 languages via the `rust-stemmers` crate: an
