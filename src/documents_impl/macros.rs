@@ -1,8 +1,10 @@
-//! Fail-closed macro detection for the two office container families: ZIP
-//! packages (OOXML's `vbaProject.bin`, `word/vbaData.xml`, and XLM macro
-//! sheets) and OLE2 compound files (Word's macro storage and FIB, Excel's
-//! `ObProj` and macro sheets, PowerPoint's `VBAInfoAtom`, and the root storage
-//! names of any CFB container).
+//! Fail-closed macro detection for office container families: ZIP packages
+//! (OOXML's `vbaProject.bin`, `word/vbaData.xml`, XLM macro sheets, and macro
+//! content/relationship types; ODF's `Basic/`, `Scripts/`, and
+//! `META-INF/manifest.xml` declarations) and OLE2 compound files (Word's macro
+//! storage and FIB, Excel's `ObProj` and macro sheets, PowerPoint's
+//! `VBAInfoAtom`, and the root storage names or corroborated VBA project tree
+//! of any CFB container).
 //!
 //! # Why every unreadable container is an error, never `false`
 //!
@@ -16,11 +18,12 @@
 //! Positive evidence is evaluated first and short-circuits: the central
 //! directory's part names in a ZIP and the root storage names in a CFB are
 //! readable without touching the streams they name, so a package that declares
-//! `word/vbaProject.bin` or a `Macros` storage answers `Ok(true)` even when
-//! the metadata XML or an auxiliary stream behind it is damaged or encrypted.
-//! Only when no positive evidence exists does the lane read the small metadata
-//! parts (`[Content_Types].xml` and `_rels/.rels`) and the format-specific
-//! records.
+//! `word/vbaProject.bin`, ODF `Basic/` or `Scripts/`, or a `Macros` storage
+//! answers `Ok(true)` even when the metadata XML or an auxiliary stream behind
+//! it is damaged or encrypted. Only when no positive evidence exists does the
+//! lane read the small metadata parts (`[Content_Types].xml`, `_rels/.rels`,
+//! the three fixed OOXML main-part relationship files, and ODF's
+//! `META-INF/manifest.xml`) and the format-specific records.
 //!
 //! # One reader, two entry points
 //!
@@ -47,21 +50,36 @@ use crate::zip_audit::{
 use super::DocumentError;
 use super::DocumentError::Convert;
 
-/// The most one `[Content_Types].xml` part may occupy. The OPC content-type
-/// table of a huge package is a few hundred kilobytes; 2 MiB is the ceiling
-/// the format sniffer reads the same part under.
+/// The most one `[Content_Types].xml` or ODF `META-INF/manifest.xml` part may
+/// occupy. Even a large office package's content-type or manifest table stays
+/// well under 2 MiB.
 const CONTENT_TYPES_CAP: usize = 2 * 1024 * 1024;
+const ODF_MANIFEST_CAP: usize = 2 * 1024 * 1024;
 
-/// The most one package-level relationship part (`_rels/.rels`) may occupy,
-/// the most package metadata entries (`[Content_Types].xml` plus
-/// `_rels/.rels`, duplicates included) one container may hand the scan, and
-/// the cumulative inflated-byte ceiling across all of them. An OPC package has
-/// exactly one of each, so a container carrying more parts or more total
-/// inflated metadata bytes is shaped to hide evidence or amplify XML scan work,
-/// which is what a fail-closed answer refuses. A package's per-part
-/// relationship files are deliberately not read: a deck or a workbook has one
-/// per slide or sheet, and the macro parts they would point at are already
-/// named by the central directory.
+/// The most an ODF `mimetype` entry may occupy when checked to identify an ODF
+/// container without `META-INF/manifest.xml`. Every OASIS OpenDocument media
+/// type is well under 100 bytes.
+const ODF_MIMETYPE_CAP: usize = 256;
+const ODF_MIMETYPE_PREFIX: &[u8] = b"application/vnd.oasis.opendocument.";
+
+/// The fixed OOXML relationship files inspected for macro relationship types:
+/// package-level `_rels/.rels` plus the three fixed main-part relationship
+/// files where Word, Excel, and PowerPoint bind VBA projects and XLM macro
+/// sheets. Per-slide and per-sheet relationship files are deliberately not
+/// read: a deck or workbook can carry hundreds of them.
+const OOXML_RELS_PATHS: [&[u8]; 4] = [
+    b"_rels/.rels",
+    b"word/_rels/document.xml.rels",
+    b"xl/_rels/workbook.xml.rels",
+    b"ppt/_rels/presentation.xml.rels",
+];
+
+/// The most one inspected OOXML relationship part may occupy, the most
+/// inspected package metadata entries (duplicates included) one container may
+/// hand the scan, and the cumulative inflated-byte ceiling across all of them.
+/// A container carrying more metadata parts or more total inflated metadata
+/// bytes is shaped to hide evidence or amplify XML scan work, which is what a
+/// fail-closed answer refuses.
 const RELS_CAP: usize = 512 * 1024;
 const METADATA_PART_LIMIT: usize = 64;
 const METADATA_TOTAL_BYTE_CAP: usize = 4 * 1024 * 1024;
@@ -178,7 +196,7 @@ pub fn has_macros_reader<R: Read + Seek>(reader: &mut R, len: u64) -> Result<boo
     let mut head = [0u8; 8];
     let read = read_prefix(reader, &mut head, len).map_err(MacroError::into_document)?;
     if read.starts_with(&ZIP_LOCAL_HEADER_SIG) {
-        return ooxml_has_macros(reader, len, true).map_err(MacroError::into_document);
+        return zip_office_has_macros(reader, len, true).map_err(MacroError::into_document);
     }
     if read.starts_with(&OLE_MAGIC) {
         return ole_has_macros(reader, len).map_err(MacroError::into_document);
@@ -187,9 +205,12 @@ pub fn has_macros_reader<R: Read + Seek>(reader: &mut R, len: u64) -> Result<boo
     // or a self-extracting stub) and still resolve from its trailing
     // end-of-central-directory record. Inspect any resolvable or over-cap ZIP
     // tail rather than concluding from the first eight bytes alone; plain
-    // non-ZIP inputs without a ZIP directory answer false.
+    // non-ZIP inputs without a ZIP directory answer false. Note that
+    // `has_macros` intentionally inspects prefixed ZIPs for security even
+    // though `sniff`/`sniff_reader` require a leading `PK\x03\x04` signature
+    // and return `None` for prefixed ZIPs.
     if len >= zip_audit::ZIP_EOCD_MIN_LEN as u64 {
-        return ooxml_has_macros(reader, len, false).map_err(MacroError::into_document);
+        return zip_office_has_macros(reader, len, false).map_err(MacroError::into_document);
     }
     // Too short to hold an office container header or an EOCD record.
     Ok(false)
@@ -252,10 +273,12 @@ fn read_prefix<R: Read + Seek>(
     Ok(out[..filled].to_vec())
 }
 
-// --- OOXML (ZIP) ------------------------------------------------------------
+// --- OOXML / ODF (ZIP) ------------------------------------------------------
 
 /// The ZIP package lane: positive central-directory evidence first, then the
-/// package's own metadata parts.
+/// package's own metadata parts (OOXML content types and fixed main-part
+/// relationships, plus ODF `META-INF/manifest.xml` when the archive is an ODF
+/// container).
 ///
 /// When `has_zip_header` is true the input explicitly opens with a ZIP local
 /// header, so missing or unresolvable end-of-directory records fail closed.
@@ -263,7 +286,7 @@ fn read_prefix<R: Read + Seek>(
 /// package: a resolvable directory is inspected fail-closed (and a plausible
 /// over-cap candidate also fails closed), while inputs with no EOCD or only
 /// stray non-ZIP signatures answer `Ok(false)`.
-fn ooxml_has_macros<R: Read + Seek>(
+fn zip_office_has_macros<R: Read + Seek>(
     reader: &mut R,
     len: u64,
     has_zip_header: bool,
@@ -271,7 +294,7 @@ fn ooxml_has_macros<R: Read + Seek>(
     let walked = zip_audit::inspect_seekable_zip_fail_closed(
         reader,
         len,
-        |reader, parts| ooxml_evidence(reader, len, parts),
+        |reader, parts| zip_office_evidence(reader, len, parts),
         |err| matches!(err, MacroError::Io(_)),
     );
     match walked {
@@ -290,7 +313,7 @@ fn ooxml_has_macros<R: Read + Seek>(
 
 /// The evidence decision over one walked central directory. `Err` is a part
 /// this lane could not inspect, which fails the whole answer closed.
-fn ooxml_evidence<R: Read + Seek>(
+fn zip_office_evidence<R: Read + Seek>(
     reader: &mut R,
     len: u64,
     parts: &[ZipPart<'_>],
@@ -300,11 +323,25 @@ fn ooxml_evidence<R: Read + Seek>(
     if parts.iter().any(|part| is_macro_part_path(part.name)) {
         return Ok(true);
     }
+
+    // Only apply ODF macro rules (`Basic/`, `Scripts/`, `META-INF/manifest.xml`)
+    // when the archive identifies itself as an ODF container so generic ZIPs
+    // (such as Python wheels or source archives with a `Scripts/` folder) do
+    // not false-positive.
+    let has_odf_manifest = parts
+        .iter()
+        .any(|part| path_equals(part.name, b"meta-inf/manifest.xml"));
+    let is_odf = has_odf_manifest || has_odf_mimetype(reader, len, parts)?;
+    if is_odf && parts.iter().any(|part| is_odf_macro_part_path(part.name)) {
+        return Ok(true);
+    }
+
     let metadata_parts = parts
         .iter()
         .filter(|part| {
             part.name.eq_ignore_ascii_case(b"[Content_Types].xml")
-                || path_equals(part.name, b"_rels/.rels")
+                || is_ooxml_rels_path(part.name)
+                || (is_odf && path_equals(part.name, b"meta-inf/manifest.xml"))
         })
         .count();
     if metadata_parts > METADATA_PART_LIMIT {
@@ -316,12 +353,15 @@ fn ooxml_evidence<R: Read + Seek>(
     let mut metadata_bytes_read = 0usize;
     for part in parts {
         let is_content_types = part.name.eq_ignore_ascii_case(b"[Content_Types].xml");
-        let is_package_rels = path_equals(part.name, b"_rels/.rels");
-        if !is_content_types && !is_package_rels {
+        let is_ooxml_rels = is_ooxml_rels_path(part.name);
+        let is_odf_manifest = is_odf && path_equals(part.name, b"meta-inf/manifest.xml");
+        if !is_content_types && !is_ooxml_rels && !is_odf_manifest {
             continue;
         }
         let part_cap = if is_content_types {
             CONTENT_TYPES_CAP
+        } else if is_odf_manifest {
+            ODF_MANIFEST_CAP
         } else {
             RELS_CAP
         };
@@ -330,6 +370,8 @@ fn ooxml_evidence<R: Read + Seek>(
         metadata_bytes_read = metadata_bytes_read.saturating_add(xml.len());
         let declares = if is_content_types {
             content_types_declare_macros(&xml)?
+        } else if is_odf_manifest {
+            odf_manifest_declares_macros(&xml)?
         } else {
             rels_declare_macros(&xml)?
         };
@@ -340,6 +382,134 @@ fn ooxml_evidence<R: Read + Seek>(
         }
     }
     Ok(false)
+}
+
+/// Whether `name` is one of the fixed OOXML relationship files inspected for
+/// macro relationship declarations.
+fn is_ooxml_rels_path(name: &[u8]) -> bool {
+    OOXML_RELS_PATHS
+        .iter()
+        .any(|wanted| path_equals(name, wanted))
+}
+
+/// Whether any `mimetype` entry in `parts` starts with the OASIS OpenDocument
+/// media-type prefix (`application/vnd.oasis.opendocument.`), read under a
+/// tight 256-byte cap.
+fn has_odf_mimetype<R: Read + Seek>(
+    reader: &mut R,
+    len: u64,
+    parts: &[ZipPart<'_>],
+) -> Result<bool, MacroError> {
+    let mimetype_parts = parts
+        .iter()
+        .filter(|part| path_equals(part.name, b"mimetype"))
+        .count();
+    if mimetype_parts == 0 {
+        return Ok(false);
+    }
+    if mimetype_parts > METADATA_PART_LIMIT {
+        return Err(refused(format!(
+            "the container carries more than {METADATA_PART_LIMIT} mimetype entries, \
+             so its container type cannot be inspected"
+        )));
+    }
+    for part in parts {
+        if !path_equals(part.name, b"mimetype") {
+            continue;
+        }
+        if part.encrypted {
+            return Err(refused(
+                "part 'mimetype' is encrypted, so its container type cannot be inspected",
+            ));
+        }
+        match read_zip_part_from_seekable(reader, len, part, ODF_MIMETYPE_CAP) {
+            BoundedPart::Ok(data) => {
+                let trimmed = data.trim_ascii();
+                if trimmed.len() >= ODF_MIMETYPE_PREFIX.len()
+                    && trimmed[..ODF_MIMETYPE_PREFIX.len()]
+                        .eq_ignore_ascii_case(ODF_MIMETYPE_PREFIX)
+                {
+                    return Ok(true);
+                }
+            }
+            // Every OASIS OpenDocument media type is well under 256 bytes, so
+            // an oversized `mimetype` entry belongs to a non-ODF archive.
+            BoundedPart::ExceedsCap => {}
+            BoundedPart::Unreadable => {
+                return Err(refused("part 'mimetype' could not be read"));
+            }
+            BoundedPart::Io(err) => return Err(MacroError::Io(err)),
+        }
+    }
+    Ok(false)
+}
+
+/// Whether an ODF central-directory entry or manifest `full-path` names a
+/// `Basic/` or `Scripts/` macro/script path (ASCII case-insensitive, `/` or
+/// `\`, ignoring any leading path separators).
+fn is_odf_macro_part_path(name: &[u8]) -> bool {
+    let trimmed = trim_leading_path_separators(name);
+    path_starts_with(trimmed, b"basic/")
+        || path_starts_with(trimmed, b"scripts/")
+        || path_equals(trimmed, b"basic")
+        || path_equals(trimmed, b"scripts")
+}
+
+fn trim_leading_path_separators(mut name: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = name.split_first() {
+        if *first == b'/' || *first == b'\\' {
+            name = rest;
+        } else {
+            break;
+        }
+    }
+    name
+}
+
+/// Whether an ODF `manifest:media-type` names a StarBasic or script payload.
+/// `application/postscript` is excluded because it names an EPS image/print
+/// payload rather than executable document macros.
+fn is_odf_macro_media_type(media_type: &str) -> bool {
+    let lower = media_type.trim().to_ascii_lowercase();
+    if lower == "application/postscript" {
+        return false;
+    }
+    lower.contains("starbasic") || lower.contains("vnd.sun.star.basic") || lower.contains("script")
+}
+
+/// Whether an ODF `META-INF/manifest.xml` declares a macro or script entry.
+fn odf_manifest_declares_macros(xml: &[u8]) -> Result<bool, MacroError> {
+    scan_elements(xml, |local, element| {
+        if !local.eq_ignore_ascii_case("file-entry") {
+            return Ok(false);
+        }
+        for attribute in element.attributes() {
+            let attribute =
+                attribute.map_err(|err| refused(format!("an attribute did not parse: {err}")))?;
+            let attr_name = attribute.key.local_name();
+            let attr_name = attr_name.as_ref();
+            if attr_name.eq_ignore_ascii_case("full-path") {
+                let value = attribute
+                    .normalized_value(XmlVersion::Implicit1_0)
+                    .map_err(|err| {
+                        refused(format!("an attribute value did not unescape: {err}"))
+                    })?;
+                if is_odf_macro_part_path(value.trim().as_bytes()) {
+                    return Ok(true);
+                }
+            } else if attr_name.eq_ignore_ascii_case("media-type") {
+                let value = attribute
+                    .normalized_value(XmlVersion::Implicit1_0)
+                    .map_err(|err| {
+                        refused(format!("an attribute value did not unescape: {err}"))
+                    })?;
+                if is_odf_macro_media_type(&value) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    })
 }
 
 /// Whether a central-directory entry names a macro part: any `vbaProject.bin`,
@@ -589,7 +759,7 @@ fn ole_has_macros<R: Read + Seek>(reader: &mut R, len: u64) -> Result<bool, Macr
         msg_impl::open_guarded_seekable(&mut *reader, len).map_err(|err| match err {
             msg_impl::OpenGuardedError::Io(err) => MacroError::Io(err),
             msg_impl::OpenGuardedError::Malformed(err) => {
-                refused(format!("the OLE container did not open: {err}"))
+                refused(msg_impl::format_ole_guard_error(&err))
             }
         })?;
     let mut storages: Vec<String> = Vec::new();
@@ -610,13 +780,10 @@ fn ole_has_macros<R: Read + Seek>(reader: &mut R, len: u64) -> Result<bool, Macr
     }
     // A project stored under a name none of the formats mandates: the
     // [MS-OVBA] 2.2.1 shape of `PROJECT` plus `VBA/_VBA_PROJECT` plus
-    // `VBA/dir`, at the root or under any nested storage.
-    for entry in container.walk() {
-        if entry.name().eq_ignore_ascii_case("PROJECT")
-            && corroborated_vba_project(&container, entry.path())
-        {
-            return Ok(true);
-        }
+    // `VBA/dir`, at the root or under any nested storage, resolved in one
+    // linear walk with zero per-entry lookups.
+    if has_corroborated_vba_project(&container) {
+        return Ok(true);
     }
     let has_stream = |name: &str| streams.iter().any(|known| known.eq_ignore_ascii_case(name));
     // A generic CFB can carry more than one office stream. A clean stream must
@@ -659,18 +826,62 @@ fn ole_has_macros<R: Read + Seek>(reader: &mut R, len: u64) -> Result<bool, Macr
     Ok(false)
 }
 
-/// Whether `project` names a `PROJECT` stream beside a `VBA` storage with
-/// `dir` and `_VBA_PROJECT`, the corroborated [MS-OVBA] 2.2.1 project shape.
-fn corroborated_vba_project<R: Read + Seek>(
-    container: &cfb::CompoundFile<R>,
-    project: &std::path::Path,
-) -> bool {
-    let Some(scope) = project.parent() else {
-        return false;
-    };
-    container.is_stream(project)
-        && container.is_stream(scope.join("VBA/_VBA_PROJECT"))
-        && container.is_stream(scope.join("VBA/dir"))
+/// Whether any storage scope in `container` carries the corroborated
+/// [MS-OVBA] 2.2.1 project shape: a `PROJECT` stream beside a `VBA` storage
+/// holding both `_VBA_PROJECT` and `dir` streams.
+///
+/// Resolved in a single linear `container.walk()` pass with zero per-entry
+/// path lookups: `cfb` searches sibling trees without enforcing tree balance,
+/// so calling `container.is_stream(...)` per candidate degrades to quadratic
+/// work on an unbalanced sibling spine.
+fn has_corroborated_vba_project<R: Read + Seek>(container: &cfb::CompoundFile<R>) -> bool {
+    const HAS_PROJECT: u8 = 0b001;
+    const HAS_VBA_PROJECT: u8 = 0b010;
+    const HAS_VBA_DIR: u8 = 0b100;
+    const FULL_PROJECT: u8 = HAS_PROJECT | HAS_VBA_PROJECT | HAS_VBA_DIR;
+
+    let mut scopes: HashMap<String, u8> = HashMap::new();
+    for entry in container.walk() {
+        if !entry.is_stream() {
+            continue;
+        }
+        let name = entry.name();
+        let (scope, bit) = if name.eq_ignore_ascii_case("PROJECT") {
+            let Some(parent) = entry.path().parent() else {
+                continue;
+            };
+            (parent, HAS_PROJECT)
+        } else if name.eq_ignore_ascii_case("_VBA_PROJECT") || name.eq_ignore_ascii_case("dir") {
+            let Some(vba_dir) = entry.path().parent() else {
+                continue;
+            };
+            let is_vba_storage = vba_dir
+                .file_name()
+                .and_then(|segment| segment.to_str())
+                .is_some_and(|segment| segment.eq_ignore_ascii_case("VBA"));
+            if !is_vba_storage {
+                continue;
+            }
+            let Some(parent) = vba_dir.parent() else {
+                continue;
+            };
+            let bit = if name.eq_ignore_ascii_case("dir") {
+                HAS_VBA_DIR
+            } else {
+                HAS_VBA_PROJECT
+            };
+            (parent, bit)
+        } else {
+            continue;
+        };
+        let key = scope.to_string_lossy().to_ascii_lowercase();
+        let flags = scopes.entry(key).or_insert(0);
+        *flags |= bit;
+        if *flags == FULL_PROJECT {
+            return true;
+        }
+    }
+    false
 }
 
 /// The Word lane: a bounded FIB prefix from the `WordDocument` stream.
@@ -1171,7 +1382,11 @@ fn ppt_scan_container<F: Read + Seek>(
                     "a VBAInfoAtom is truncated before the fields this check reads",
                 ));
             };
-            return Ok(persist_id_ref != 0 && has_macros == 1);
+            if persist_id_ref != 0 && has_macros == 1 {
+                return Ok(true);
+            }
+            cursor = next;
+            continue;
         }
         if header.is_container && ppt_scan_container(document, &header, depth + 1)? {
             return Ok(true);

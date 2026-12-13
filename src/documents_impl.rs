@@ -123,7 +123,7 @@
 //! private submodule whose public items are re-exported here, so every path
 //! stays `documents_impl::*`: `types` holds the shared vocabulary, `zip` the
 //! container classification and the oxide decompression audit, `macros` the
-//! fail-closed OOXML/OLE2 macro inspection, `html` the
+//! fail-closed OOXML/ODF/OLE2 macro inspection, `html` the
 //! markdown lane and the title scan, `pages` the geometry/layout/table/image
 //! surfaces, `structure` the structure table and entry points, and `docx` and
 //! `xlsx` their structure builders. The byte-level leaves (`bounded_io`,
@@ -493,13 +493,17 @@ pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
 /// The pass reads only what it needs: the 64 KiB prefix ([`SNIFF_PREFIX_BYTES`])
 /// for the PDF/RTF signatures, the HTML document marker, and the CSV delimiter
 /// heuristic; for a ZIP package the bounded tail window and, past it, the
-/// bounded central-directory region (see
+/// bounded central-directory region (capped at 17 MiB via
+/// `SEEK_DIRECTORY_REGION_CAP` and 100,000 entries; see
 /// [`crate::zip_audit::with_seekable_zip_parts`]) plus the same capped metadata
 /// parts the byte-slice sniffer reads; for a compound file the guarded directory
 /// and its root storage names. A container whose metadata does not resolve
-/// within those bounds answers `None`, exactly as [`sniff`] answers for the same
-/// bytes. I/O failures surface as `io::Error` rather than being folded into
-/// `None`, so a caller can tell an unreadable file from an unnamed format.
+/// within those seek bounds answers `None`: this deliberately diverges from
+/// in-memory [`sniff`] when a valid ZIP carries a central directory larger than
+/// the 17 MiB seek region cap, since [`sniff`] already holds the whole buffer
+/// while `sniff_reader` caps directory reads strictly. I/O failures surface as
+/// `io::Error` rather than being folded into `None`, so a caller can tell an
+/// unreadable file from an unnamed format.
 pub fn sniff_reader<R: std::io::Read + std::io::Seek>(
     reader: &mut R,
     len: u64,
@@ -538,9 +542,10 @@ pub fn sniff_reader<R: std::io::Read + std::io::Seek>(
 }
 
 /// [`sniff_reader`]'s ZIP lane: the bounded seekable directory walk, classified
-/// by the same rule the byte-slice sniffer uses. An unresolvable directory
-/// answers `None`, the byte-slice sniffer's own answer for a package whose
-/// metadata lies past its caps. An I/O failure stays an error.
+/// by the same metadata rule the byte-slice sniffer uses. An unresolvable or
+/// over-cap directory (including a valid directory larger than the 17 MiB
+/// `SEEK_DIRECTORY_REGION_CAP`, which in-memory [`sniff`] still resolves)
+/// answers `None`. An I/O failure stays an error.
 fn sniff_zip_reader<R: std::io::Read + std::io::Seek>(
     reader: &mut R,
     len: u64,

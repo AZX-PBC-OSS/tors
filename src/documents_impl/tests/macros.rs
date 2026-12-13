@@ -159,6 +159,156 @@ fn a_macro_relationship_type_is_macro_evidence() {
 }
 
 #[test]
+fn main_part_relationships_declare_macros_for_renamed_parts() {
+    let macro_rel = "http://schemas.microsoft.com/office/2006/relationships/vbaProject";
+    for rels_path in [
+        "word/_rels/document.xml.rels",
+        "xl/_rels/workbook.xml.rels",
+        "ppt/_rels/presentation.xml.rels",
+        "WORD\\_RELS\\DOCUMENT.XML.RELS",
+    ] {
+        let package = docx_with(&[
+            ("word/renamedProject.bin", b"opaque"),
+            (rels_path, &rels_with(&[macro_rel])),
+        ]);
+        assert!(
+            has_macros(&package).unwrap(),
+            "{rels_path} should declare macro evidence"
+        );
+    }
+
+    // Malformed XML in a main-part relationship file fails closed.
+    let damaged = docx_with(&[(
+        "word/_rels/document.xml.rels",
+        b"<Relationships><Relationship",
+    )]);
+    assert!(refusal(&damaged).contains("did not parse"));
+}
+
+// --- ODF (ZIP) --------------------------------------------------------------
+
+const ODF_CLEAN_MANIFEST: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<manifest:manifest xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\" manifest:version=\"1.2\">\
+<manifest:file-entry manifest:full-path=\"/\" manifest:media-type=\"application/vnd.oasis.opendocument.text\"/>\
+<manifest:file-entry manifest:full-path=\"content.xml\" manifest:media-type=\"text/xml\"/>\
+<manifest:file-entry manifest:full-path=\"Pictures/diagram.eps\" manifest:media-type=\"application/postscript\"/>\
+</manifest:manifest>";
+
+#[test]
+fn odf_macro_parts_and_manifest_declarations_answer_true() {
+    // Central-directory Basic/ and Scripts/ entries in an ODT package.
+    for entry in [
+        "Basic/Standard/Module1.xml",
+        "basic\\standard\\module1.xml",
+        "Scripts/python/run.py",
+    ] {
+        let odt = zip_of(&[
+            ("mimetype", b"application/vnd.oasis.opendocument.text"),
+            ("META-INF/manifest.xml", ODF_CLEAN_MANIFEST),
+            ("content.xml", b"<office:document-content/>"),
+            (entry, b"<script:module/>"),
+        ]);
+        assert!(has_macros(&odt).unwrap(), "{entry} should answer true");
+        let len = odt.len() as u64;
+        assert!(has_macros_reader(&mut std::io::Cursor::new(odt), len).unwrap());
+    }
+
+    // Minimal ODF container without META-INF/manifest.xml, identified by mimetype.
+    let minimal_odt = zip_of(&[
+        ("mimetype", b"application/vnd.oasis.opendocument.text"),
+        ("content.xml", b"<office:document-content/>"),
+        ("Basic/Standard/Module1.xml", b"<script:module/>"),
+    ]);
+    assert!(has_macros(&minimal_odt).unwrap());
+
+    // Macro declared only inside META-INF/manifest.xml (by full-path or media-type).
+    for manifest in [
+        b"<?xml version=\"1.0\"?><manifest:manifest xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\"><manifest:file-entry manifest:full-path=\"Basic/Standard/Module1.xml\" manifest:media-type=\"text/xml\"/></manifest:manifest>".as_slice(),
+        b"<?xml version=\"1.0\"?><manifest:manifest xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\"><manifest:file-entry manifest:full-path=\"Scripts/js/run.js\" manifest:media-type=\"text/plain\"/></manifest:manifest>".as_slice(),
+        b"<?xml version=\"1.0\"?><manifest:manifest xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\"><manifest:file-entry manifest:full-path=\"custom/code.bin\" manifest:media-type=\"application/vnd.sun.star.basic\"/></manifest:manifest>".as_slice(),
+        b"<?xml version=\"1.0\"?><manifest:manifest xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\"><manifest:file-entry manifest:full-path=\"custom/code.txt\" manifest:media-type=\"application/x-starbasic\"/></manifest:manifest>".as_slice(),
+        b"<?xml version=\"1.0\"?><manifest:manifest xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\"><manifest:file-entry manifest:full-path=\"custom/run.js\" manifest:media-type=\"text/javascript\"/></manifest:manifest>".as_slice(),
+    ] {
+        let odt = zip_of(&[
+            ("mimetype", b"application/vnd.oasis.opendocument.text"),
+            ("META-INF/manifest.xml", manifest),
+            ("content.xml", b"<office:document-content/>"),
+        ]);
+        assert!(has_macros(&odt).unwrap());
+    }
+
+    // Positive ODF central-directory evidence short-circuits over corrupt manifest.xml.
+    let positive_over_corrupt = zip_of(&[
+        ("mimetype", b"application/vnd.oasis.opendocument.text"),
+        ("META-INF/manifest.xml", b"<manifest:manifest><broken"),
+        ("Basic/Standard/Module1.xml", b"<script:module/>"),
+    ]);
+    assert!(has_macros(&positive_over_corrupt).unwrap());
+}
+
+#[test]
+fn clean_odf_and_generic_zips_with_scripts_folder_answer_false() {
+    let clean_odt = zip_of(&[
+        ("mimetype", b"application/vnd.oasis.opendocument.text"),
+        ("META-INF/manifest.xml", ODF_CLEAN_MANIFEST),
+        ("content.xml", b"<office:document-content/>"),
+    ]);
+    assert!(!has_macros(&clean_odt).unwrap());
+
+    // Generic non-ODF ZIP (e.g. a Python wheel or repo archive) carrying
+    // Scripts/ and Basic/ entries has neither META-INF/manifest.xml nor an ODF
+    // mimetype and must answer false.
+    let generic_zip = zip_of(&[
+        ("README.md", b"# Archive"),
+        ("Scripts/tool.py", b"print('ok')"),
+        ("Basic/notes.txt", b"plain notes"),
+    ]);
+    assert!(!has_macros(&generic_zip).unwrap());
+
+    // An EPUB with an unrelated mimetype and a Scripts/ asset is not ODF.
+    let epub = zip_of(&[
+        ("mimetype", b"application/epub+zip"),
+        ("META-INF/container.xml", b"<container/>"),
+        ("Scripts/helper.js", b"console.log(1);"),
+    ]);
+    assert!(!has_macros(&epub).unwrap());
+}
+
+#[test]
+fn corrupt_or_unreadable_odf_manifest_fails_closed() {
+    let malformed = zip_of(&[
+        ("mimetype", b"application/vnd.oasis.opendocument.text"),
+        ("META-INF/manifest.xml", b"<manifest:manifest><unclosed"),
+    ]);
+    assert!(refusal(&malformed).contains("did not parse"));
+
+    let with_dtd = zip_of(&[
+        ("mimetype", b"application/vnd.oasis.opendocument.text"),
+        (
+            "META-INF/manifest.xml",
+            b"<?xml version=\"1.0\"?><!DOCTYPE manifest><manifest:manifest/>",
+        ),
+    ]);
+    assert!(refusal(&with_dtd).contains("document type definition"));
+
+    let encrypted_manifest = zip_of_with_flags(&[
+        ("mimetype", b"application/vnd.oasis.opendocument.text", 0),
+        ("META-INF/manifest.xml", ODF_CLEAN_MANIFEST, 1),
+    ]);
+    assert!(refusal(&encrypted_manifest).contains("is encrypted"));
+}
+
+#[test]
+fn generic_zip_clean_and_corrupt_boundaries() {
+    let plain_zip = zip_of(&[("hello.txt", b"hello world")]);
+    assert!(!has_macros(&plain_zip).unwrap());
+
+    let mut truncated_zip = plain_zip.clone();
+    truncated_zip.truncate(truncated_zip.len() - 22);
+    assert!(refusal(&truncated_zip).contains("end-of-directory"));
+}
+
+#[test]
 fn a_package_with_many_per_part_relationships_answers_false() {
     // A deck or a workbook carries one relationship part per slide or sheet.
     // Those are not package metadata, so their count cannot make this lane
@@ -886,6 +1036,14 @@ fn a_vba_info_atom_without_the_macro_flag_answers_false() {
 }
 
 #[test]
+fn a_clean_vba_info_atom_does_not_mask_a_later_positive_atom() {
+    let mut children = ppt_vba_info(5, 0);
+    children.extend(ppt_vba_info(6, 1));
+    let package = ppt_container_file(ppt_document(&children));
+    assert!(has_macros(&package).unwrap());
+}
+
+#[test]
 fn a_vba_atom_beyond_the_current_document_extent_is_refused() {
     let mut atom = 5u32.to_le_bytes().to_vec();
     atom.extend(1u32.to_le_bytes());
@@ -1392,4 +1550,215 @@ fn the_legacy_corpus_carries_no_macro_evidence() {
     assert!(!has_macros(LEGACY_DOC).unwrap(), "t.doc");
     assert!(!has_macros(LEGACY_XLS).unwrap(), "book3.xls");
     assert!(!has_macros(LEGACY_PPT).unwrap(), "deck3.ppt");
+}
+
+#[test]
+fn corrupt_ole_header_uses_lane_neutral_guard_refusal() {
+    // Starts with the 8-byte CFB magic, followed by an invalid major version
+    // (0x0000) so the pre-open guard rejects it as MsgError::NotMsg. The
+    // surfaced refusal must stay lane-neutral rather than claiming an Outlook
+    // .msg / MAPI property table failure.
+    let mut corrupt = vec![0u8; 512];
+    corrupt[..8].copy_from_slice(&crate::zip_audit::OLE_MAGIC);
+    let message = refusal(&corrupt);
+    assert_eq!(
+        message,
+        "has_macros: OLE pre-open guard: invalid or truncated OLE/CFB header or sector layout"
+    );
+    assert!(!message.contains("Outlook"), "{message}");
+    assert!(!message.contains("MAPI"), "{message}");
+}
+
+/// Build a valid CFB v3 container whose root storage holds `storage_count`
+/// sub-storages (`s00000` .. `sNNNNN`) linked as a right-leaning degenerate
+/// sibling spine, each containing a `PROJECT` stream. When `with_trailing_vba`
+/// is true, the final storage at the bottom of the spine also holds a `VBA`
+/// storage with `_VBA_PROJECT` and `dir` streams.
+fn degenerate_spine_cfb(storage_count: usize, with_trailing_vba: bool) -> Vec<u8> {
+    const SECTOR: usize = 512;
+    const FAT_ENTRIES: usize = SECTOR / 4;
+    const HEADER_DIFAT_ENTRIES: usize = 109;
+    const NO_STREAM: u32 = 0xFFFF_FFFF;
+    const END_OF_CHAIN: u32 = 0xFFFF_FFFE;
+    const FAT_SECTOR: u32 = 0xFFFF_FFFD;
+    const FREE_SECTOR: u32 = 0xFFFF_FFFF;
+
+    fn write_dir_entry(
+        slot: &mut [u8],
+        name: &str,
+        obj_type: u8,
+        left: u32,
+        right: u32,
+        child: u32,
+    ) {
+        let utf16: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        for (i, unit) in utf16.iter().enumerate() {
+            slot[i * 2..i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        slot[64..66].copy_from_slice(&((utf16.len() * 2) as u16).to_le_bytes());
+        slot[66] = obj_type;
+        slot[67] = 1; // black node
+        slot[68..72].copy_from_slice(&left.to_le_bytes());
+        slot[72..76].copy_from_slice(&right.to_le_bytes());
+        slot[76..80].copy_from_slice(&child.to_le_bytes());
+        slot[116..120].copy_from_slice(&END_OF_CHAIN.to_le_bytes());
+        slot[120..128].copy_from_slice(&0u64.to_le_bytes());
+    }
+
+    let extra_entries = if with_trailing_vba { 3 } else { 0 };
+    let total_entries = 1 + storage_count * 2 + extra_entries;
+    let dir_sectors = total_entries.div_ceil(4);
+    let mut fat_sectors = 1usize;
+    loop {
+        let total_sectors = fat_sectors + dir_sectors;
+        let needed = total_sectors.div_ceil(FAT_ENTRIES);
+        if needed == fat_sectors {
+            break;
+        }
+        fat_sectors = needed;
+    }
+    assert!(
+        fat_sectors <= HEADER_DIFAT_ENTRIES,
+        "test fixture fits inside header DIFAT"
+    );
+
+    let total_sectors = fat_sectors + dir_sectors;
+    let first_dir = fat_sectors;
+    let mut out = vec![0u8; SECTOR * (total_sectors + 1)];
+
+    // Header
+    out[..8].copy_from_slice(&crate::zip_audit::OLE_MAGIC);
+    out[24..26].copy_from_slice(&0x003Eu16.to_le_bytes());
+    out[26..28].copy_from_slice(&3u16.to_le_bytes());
+    out[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes());
+    out[30..32].copy_from_slice(&9u16.to_le_bytes());
+    out[32..34].copy_from_slice(&6u16.to_le_bytes());
+    out[44..48].copy_from_slice(&(fat_sectors as u32).to_le_bytes());
+    out[48..52].copy_from_slice(&(first_dir as u32).to_le_bytes());
+    out[56..60].copy_from_slice(&0x1000u32.to_le_bytes());
+    out[60..64].copy_from_slice(&END_OF_CHAIN.to_le_bytes());
+    out[68..72].copy_from_slice(&END_OF_CHAIN.to_le_bytes());
+    out[72..76].copy_from_slice(&0u32.to_le_bytes());
+    for slot in 0..HEADER_DIFAT_ENTRIES {
+        let value = if slot < fat_sectors {
+            slot as u32
+        } else {
+            FREE_SECTOR
+        };
+        let at = 76 + slot * 4;
+        out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    // FAT
+    let mut fat = vec![FREE_SECTOR; fat_sectors * FAT_ENTRIES];
+    for entry in fat.iter_mut().take(fat_sectors) {
+        *entry = FAT_SECTOR;
+    }
+    for i in 0..dir_sectors {
+        let sector = first_dir + i;
+        fat[sector] = if i + 1 == dir_sectors {
+            END_OF_CHAIN
+        } else {
+            (sector + 1) as u32
+        };
+    }
+    for (i, entry) in fat.iter().enumerate() {
+        let at = SECTOR + i * 4;
+        out[at..at + 4].copy_from_slice(&entry.to_le_bytes());
+    }
+
+    // Directory entries
+    let dir_base = SECTOR * (first_dir + 1);
+    fn entry_slice(buf: &mut [u8], dir_base: usize, idx: usize) -> &mut [u8] {
+        let start = dir_base + idx * 128;
+        &mut buf[start..start + 128]
+    }
+
+    write_dir_entry(
+        entry_slice(&mut out, dir_base, 0),
+        "Root Entry",
+        5,
+        NO_STREAM,
+        NO_STREAM,
+        if storage_count > 0 { 1 } else { NO_STREAM },
+    );
+
+    let vba_idx = (1 + storage_count * 2) as u32;
+    for i in 0..storage_count {
+        let storage_idx = 1 + i * 2;
+        let project_idx = storage_idx + 1;
+        let right = if i + 1 < storage_count {
+            (1 + (i + 1) * 2) as u32
+        } else {
+            NO_STREAM
+        };
+        let name = format!("s{i:05}");
+        write_dir_entry(
+            entry_slice(&mut out, dir_base, storage_idx),
+            &name,
+            1,
+            NO_STREAM,
+            right,
+            project_idx as u32,
+        );
+        // "VBA" (len 3) < "PROJECT" (len 7) in CFB ordering, so VBA sits on
+        // PROJECT's left sibling when attached to the final storage.
+        let project_left = if with_trailing_vba && i + 1 == storage_count {
+            vba_idx
+        } else {
+            NO_STREAM
+        };
+        write_dir_entry(
+            entry_slice(&mut out, dir_base, project_idx),
+            "PROJECT",
+            2,
+            project_left,
+            NO_STREAM,
+            NO_STREAM,
+        );
+    }
+
+    if with_trailing_vba {
+        let dir_stream_idx = vba_idx + 1;
+        let vba_proj_idx = vba_idx + 2;
+        // "dir" (len 3) < "_VBA_PROJECT" (len 12) in CFB ordering.
+        write_dir_entry(
+            entry_slice(&mut out, dir_base, vba_idx as usize),
+            "VBA",
+            1,
+            NO_STREAM,
+            NO_STREAM,
+            dir_stream_idx,
+        );
+        write_dir_entry(
+            entry_slice(&mut out, dir_base, dir_stream_idx as usize),
+            "dir",
+            2,
+            NO_STREAM,
+            vba_proj_idx,
+            NO_STREAM,
+        );
+        write_dir_entry(
+            entry_slice(&mut out, dir_base, vba_proj_idx as usize),
+            "_VBA_PROJECT",
+            2,
+            NO_STREAM,
+            NO_STREAM,
+            NO_STREAM,
+        );
+    }
+
+    out
+}
+
+#[test]
+fn degenerate_spine_cfb_resolves_corroborated_projects_in_linear_pass() {
+    // 8,000 storages in a right-leaning sibling spine (16,001 directory entries
+    // total), each holding a PROJECT stream: linear resolution avoids the
+    // quadratic per-entry tree search and returns exact false/true answers.
+    let clean_spine = degenerate_spine_cfb(8_000, false);
+    assert!(!has_macros(&clean_spine).unwrap());
+
+    let macro_spine = degenerate_spine_cfb(8_000, true);
+    assert!(has_macros(&macro_spine).unwrap());
 }

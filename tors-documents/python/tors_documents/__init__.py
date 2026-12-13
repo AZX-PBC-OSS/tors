@@ -28,6 +28,7 @@ as a ``Format`` member, ``sniff`` returns ``Format | None``, and
 from __future__ import annotations
 
 import os
+import reprlib
 from collections.abc import Sequence
 from enum import StrEnum
 from typing import Literal
@@ -271,6 +272,18 @@ HTML_BOILERPLATE_TAGS: tuple[str, ...] = (
 # Generic-iterable acceptance is a proposed extension, not a current fact.
 
 
+_BOUNDED_REPR = reprlib.Repr()
+_BOUNDED_REPR.maxstring = 80
+_BOUNDED_REPR.maxother = 80
+_BOUNDED_REPR.maxlist = 4
+_BOUNDED_REPR.maxtuple = 4
+_BOUNDED_REPR.maxdict = 4
+_BOUNDED_REPR.maxset = 4
+_BOUNDED_REPR.maxfrozenset = 4
+_BOUNDED_REPR.maxdeque = 4
+_BOUNDED_REPR.maxarray = 4
+
+
 def _coerce_path(path: str | os.PathLike[str] | None) -> str | None:
     """os.fspath with the surface's own refusal convention: a ``path`` that
     is neither str nor PathLike (including bare ``bytes``/``bytearray``/
@@ -288,7 +301,7 @@ def _coerce_path(path: str | os.PathLike[str] | None) -> str | None:
     try:
         return os.fsdecode(os.fspath(path))
     except TypeError:
-        preview = repr(path)
+        preview = _BOUNDED_REPR.repr(path)
         if len(preview) > 120:
             preview = f"{preview[:117]}..."
         raise TypeError(f"path must be a str or os.PathLike, not {preview}") from None
@@ -446,21 +459,25 @@ def has_macros(
     *,
     data: bytes | None = None,
 ) -> bool:
-    """Whether an OOXML package or OLE2 compound file carries macro evidence
-    (the full contract is the native function's docstring). ``True`` for
-    OOXML's ``vbaProject.bin``, Word's ``vbaData`` part, XLM macro sheets, a
-    macro content type or relationship type, and for OLE2's
-    ``Macros``/``_VBA_PROJECT_CUR`` storages, a corroborated
+    """Whether an OOXML package, ODF package, or OLE2 compound file carries
+    macro evidence (the full contract is the native function's docstring).
+    ``True`` for OOXML's ``vbaProject.bin``, Word's ``vbaData`` part, XLM
+    macro sheets, a macro content type in ``[Content_Types].xml`` or macro
+    relationship type in ``_rels/.rels`` or the three fixed main-part
+    relationship files; for ODF's ``Basic/`` or ``Scripts/`` entries or
+    script/StarBasic declarations in ``META-INF/manifest.xml``; and for
+    OLE2's ``Macros``/``_VBA_PROJECT_CUR`` storages, a corroborated
     ``PROJECT``+``VBA`` project, a Word 6.0/95 macro-text count, an Excel
     ``ObProj`` record or macro/VBA-module sheet, or a PowerPoint
-    ``VBAInfoAtom`` naming a project. ``False`` for a container that was
-    inspected and carries none (a macro-enabled ``.docm``/``.xlsm``/
-    ``.pptm`` with no macro part included) and for any non-office input.
+    ``VBAInfoAtom`` naming a project. ``False`` for non-ZIP/non-OLE input, a
+    valid generic ZIP or CFB container without macro evidence, or an
+    inspected office container with none (including an empty
+    ``.docm``/``.xlsm``/``.pptm`` or clean ODF document).
 
     Exactly one of ``path`` (a regular file: FIFOs, devices, and sockets are
     refused before the read) or ``data`` (the container's bytes). The answer
     fails closed: a corrupt, truncated, over-cap, encrypted-uninspectable,
-    or otherwise unreadable container raises ``ValueError``, never
+    or otherwise unreadable ZIP or OLE2 container raises ``ValueError``, never
     ``False``. Inspection is non-recursive: embedded documents and attachments
     (such as an OOXML package inside an ``.msg`` attachment stream) are not
     opened or scanned. ``path`` that is ``bytes``/``bytearray``/``memoryview``

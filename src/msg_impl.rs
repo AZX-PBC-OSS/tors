@@ -2771,6 +2771,97 @@ mod tests {
     }
 
     #[test]
+    fn header_difat_rejects_fat_sector_id_out_of_range_and_accepts_last_sector() {
+        const SECTOR: usize = 512;
+        // Build a 2-sector CFB where sector 0 is the directory and sector 1
+        // (exact boundary total_sectors - 1) is the sole FAT sector.
+        let mut bytes = vec![0u8; SECTOR * 3];
+        bytes[..8].copy_from_slice(&CFB_MAGIC);
+        bytes[24..26].copy_from_slice(&0x003Eu16.to_le_bytes());
+        bytes[26..28].copy_from_slice(&3u16.to_le_bytes());
+        bytes[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes());
+        bytes[30..32].copy_from_slice(&9u16.to_le_bytes());
+        bytes[32..34].copy_from_slice(&6u16.to_le_bytes());
+        bytes[44..48].copy_from_slice(&1u32.to_le_bytes()); // num_fat_sectors = 1
+        bytes[48..52].copy_from_slice(&0u32.to_le_bytes()); // first_dir_sector = 0
+        bytes[56..60].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[60..64].copy_from_slice(&CFB_END_OF_CHAIN.to_le_bytes());
+        bytes[68..72].copy_from_slice(&CFB_END_OF_CHAIN.to_le_bytes());
+        bytes[72..76].copy_from_slice(&0u32.to_le_bytes());
+        for slot in 0..HEADER_DIFAT_ENTRIES {
+            let value = if slot == 0 { 1u32 } else { CFB_FREE_SECTOR };
+            let at = HEADER_DIFAT + 4 * slot;
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        // Sector 0 (offset 512): root directory entry.
+        write_directory_entry(&mut bytes[SECTOR..], "Root Entry", 5, u32::MAX);
+        // Sector 1 (offset 1024, id == total_sectors - 1 == 1): FAT.
+        let fat_at = SECTOR * 2;
+        for entry in 0..(SECTOR / 4) {
+            let value = match entry {
+                0 => CFB_END_OF_CHAIN,
+                1 => 0xFFFF_FFFD,
+                _ => CFB_FREE_SECTOR,
+            };
+            bytes[fat_at + entry * 4..fat_at + entry * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        // Exact valid boundary: FAT sector id == total_sectors - 1 (1 == 2 - 1).
+        check_ole_directory(&bytes).unwrap();
+        open_guarded(Cursor::new(&bytes)).unwrap();
+
+        // One byte shorter drops total_sectors from 2 to 1, making id == total_sectors.
+        let mut truncated = bytes.clone();
+        truncated.pop();
+        let err = check_ole_directory(&truncated).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the header's DIFAT names a FAT sector past the end of the file"),
+            "{err}"
+        );
+
+        // Explicit out-of-range ids (== total_sectors and > CFB_MAX_REGULAR_SECTOR).
+        let total_sectors = (bytes.len() / SECTOR - 1) as u32;
+        for bad_id in [total_sectors, CFB_END_OF_CHAIN, CFB_MAX_REGULAR_SECTOR + 1] {
+            let mut bad = bytes.clone();
+            bad[HEADER_DIFAT..HEADER_DIFAT + 4].copy_from_slice(&bad_id.to_le_bytes());
+            let err = check_ole_directory(&bad).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("the header's DIFAT names a FAT sector past the end of the file"),
+                "bad_id={bad_id:#x}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn difat_chain_rejects_invalid_and_out_of_range_fat_sector_ids() {
+        const SECTOR: usize = 512;
+        let base = directory_chain_fixture_with_gap(1, 14_000);
+        let fat_sectors = le32(&base, HEADER_NUM_FAT_SECTORS).unwrap() as usize;
+        assert!(fat_sectors > HEADER_DIFAT_ENTRIES);
+        let first_difat = le32(&base, HEADER_FIRST_DIFAT_SECTOR).unwrap() as usize;
+        let first_slot_at = SECTOR * (first_difat + 1);
+        let total_sectors = (base.len() / SECTOR - 1) as u32;
+
+        for bad_id in [
+            CFB_FREE_SECTOR,
+            CFB_END_OF_CHAIN,
+            CFB_MAX_REGULAR_SECTOR + 1,
+            total_sectors,
+        ] {
+            let mut bad = base.clone();
+            bad[first_slot_at..first_slot_at + 4].copy_from_slice(&bad_id.to_le_bytes());
+            let err = check_ole_directory(&bad).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("the DIFAT chain has an invalid FAT sector id"),
+                "bad_id={bad_id:#x}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn the_read_budget_is_scaled_to_the_input_and_capped() {
         assert_eq!(ReadBudget::for_input(0).remaining, MIN_READ_BUDGET);
         assert_eq!(

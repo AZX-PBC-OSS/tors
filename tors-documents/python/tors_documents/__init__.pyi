@@ -1091,17 +1091,23 @@ def has_macros(
     *,
     data: bytes | None = ...,
 ) -> bool:
-    """The fail-closed macro detector: ``True`` for OOXML's
-    ``vbaProject.bin``, Word's ``vbaData`` part, XLM macro sheets, a macro
-    content or relationship type, and for OLE2's macro storages, a
-    corroborated project, a Word 6.0/95 macro-text count, an Excel
-    ``ObProj``/macro sheet, or a PowerPoint ``VBAInfoAtom`` naming a
-    project. ``False`` for an inspected container with no evidence (an
-    empty ``.docm``/``.xlsm``/``.pptm`` included) and for non-office input.
-    A corrupt, truncated, over-cap, or encrypted-uninspectable container
-    raises ``ValueError``, never ``False``; inspection is non-recursive
-    (embedded documents and attachments are not opened); a ``bytes`` path is
-    a ``TypeError`` naming ``data=``. Reads metadata only. Runs GIL-free."""
+    """The fail-closed macro detector for OOXML, ODF, and OLE2 containers:
+    ``True`` for OOXML's ``vbaProject.bin``, Word's ``vbaData`` part, XLM
+    macro sheets, a macro content type in ``[Content_Types].xml`` or macro
+    relationship type in ``_rels/.rels`` or the three fixed main-part
+    relationship files; for ODF's ``Basic/`` or ``Scripts/`` entries or
+    script/StarBasic declarations in ``META-INF/manifest.xml``; and for
+    OLE2's macro storages, a corroborated project, a Word 6.0/95 macro-text
+    count, an Excel ``ObProj``/macro sheet, or a PowerPoint ``VBAInfoAtom``
+    naming a project. ``False`` for non-ZIP/non-OLE input, a valid generic
+    ZIP or CFB container without macro evidence, or an inspected office
+    container with none (including an empty ``.docm``/``.xlsm``/``.pptm``
+    or clean ODF document). A corrupt, truncated, over-cap, or
+    encrypted-uninspectable ZIP or OLE2 container raises ``ValueError``,
+    never ``False``; inspection is non-recursive (embedded documents and
+    attachments are not opened); a bare ``bytes``/``bytearray``/
+    ``memoryview`` path is a ``TypeError`` naming ``data=``. Reads metadata
+    only. Runs GIL-free."""
 
 def sniff(
     data: bytes | None = ...,

@@ -74,7 +74,7 @@ use std::sync::Arc;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBool, PyByteArray, PyBytes, PyInt, PyList, PySequence, PySlice, PyString, PyTuple,
+    PyBool, PyByteArray, PyBytes, PyFloat, PyInt, PyList, PySequence, PySlice, PyString, PyTuple,
 };
 use tors::documents_impl::{self, Backend, Converted, DocumentError};
 
@@ -7208,22 +7208,27 @@ fn sniff_source(source: Source<'_>) -> Result<Option<&'static str>, DocumentErro
 }
 
 /// `tors.documents.has_macros(path=None, *, data=None) -> bool`: the
-/// fail-closed VBA/XLM macro detector for OOXML packages and OLE2 compound
-/// files. Path-first like the other `path=` surfaces, with `data=` as the
-/// in-memory spelling.
+/// fail-closed macro detector for OOXML packages, ODF packages, and OLE2
+/// compound files. Path-first like the other `path=` surfaces, with `data=` as
+/// the in-memory spelling.
 ///
 /// `True` means the container carries macro evidence: OOXML's
 /// `vbaProject.bin`, Word's `vbaData` part, XLM macro sheets, a macro content
-/// type or relationship type, or an OLE2 `Macros`/`_VBA_PROJECT_CUR` storage,
-/// a corroborated `PROJECT`+`VBA` project, a Word 6.0/95 macro-text count, an
+/// type in `[Content_Types].xml` or macro relationship type in `_rels/.rels`
+/// or the three fixed main-part relationship files (`word/_rels/document.xml.rels`,
+/// `xl/_rels/workbook.xml.rels`, `ppt/_rels/presentation.xml.rels`); ODF's
+/// `Basic/` or `Scripts/` entries or script/StarBasic declarations in
+/// `META-INF/manifest.xml`; or an OLE2 `Macros`/`_VBA_PROJECT_CUR` storage, a
+/// corroborated `PROJECT`+`VBA` project, a Word 6.0/95 macro-text count, an
 /// Excel `ObProj` record or macro/VBA-module sheet, or a PowerPoint
-/// `VBAInfoAtom` naming a project. `False` means the container was inspected
-/// and carries none, including a macro-enabled package (`*.docm`/`.xlsm`/
-/// `.pptm`, or any `...macroEnabled.main+xml` content type) with no macro
-/// part, and any non-office input.
+/// `VBAInfoAtom` naming a project. `False` means non-ZIP/non-OLE input (plain
+/// text, PDF, HTML, etc.), a valid generic ZIP or CFB container without macro
+/// evidence, or an inspected office container with none (including a
+/// macro-enabled `*.docm`/`.xlsm`/`.pptm` with no macro part, or a clean ODF
+/// document).
 ///
 /// The answer fails closed: a corrupt, truncated, over-cap, encrypted-
-/// uninspectable, or otherwise unreadable ZIP/OLE2 container raises
+/// uninspectable, or otherwise unreadable ZIP or OLE2 container raises
 /// `ValueError`, never `False`, so a damaged package can never be read as a
 /// clean one. Positive evidence is evaluated first and short-circuits, so a
 /// container that declares its macro part cannot hide it behind damaged or
@@ -8608,6 +8613,10 @@ fn parse_backend(backend: Option<&Bound<'_, PyAny>>) -> PyResult<Backend> {
         "auto" => Ok(Backend::Auto),
         "oxide" => Ok(Backend::Oxide),
         "anydoc" => Ok(Backend::Anydoc),
+        other if other.len() > REPR_PREVIEW_ITEMS => Err(PyValueError::new_err(format!(
+            "backend must be one of ('auto', 'oxide', 'anydoc'), not {}",
+            py_repr(backend)
+        ))),
         other => Err(PyValueError::new_err(format!(
             "backend must be one of ('auto', 'oxide', 'anydoc'), not {other:?}"
         ))),
@@ -8908,47 +8917,91 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-/// Bounded repr() for argument-validation errors: shows the value and its type
-/// (`123` vs `'123'` vs `1.5`), slices long `str`/`bytes`/`bytearray` values
-/// before calling `repr()` so a multi-megabyte blob passed to `path=` never
-/// allocates a multi-hundred-megabyte exception message, and falls back to a
-/// placeholder on a hostile `__repr__`.
+/// Bounded repr() for argument-validation errors: shows scalar values directly
+/// (`None`, `True`, `123`, `1.5`), slices long `str`/`bytes`/`bytearray` values
+/// before calling `repr()` so a multi-megabyte blob never allocates a huge
+/// exception message, and formats containers or generic objects by type name
+/// (`<list>`, `<dict>`, etc.) without calling `.repr()`.
 fn py_repr(value: &Bound<'_, PyAny>) -> String {
     let py = value.py();
-    if value.is_instance_of::<PyString>()
-        && let Ok(total) = value.len()
-        && total > REPR_PREVIEW_ITEMS
-        && let Ok(slice) = value.get_item(PySlice::new(py, 0, REPR_PREVIEW_ITEMS as isize, 1))
-        && let Ok(repr) = slice.repr()
-        && let Ok(text) = repr.to_str()
-    {
-        return format!(
-            "{}... ({total} chars)",
-            truncate_utf8(text, REPR_PREVIEW_MAX_BYTES)
-        );
+    if value.is_none() {
+        return "None".to_string();
     }
-    if (value.is_instance_of::<PyBytes>() || value.is_instance_of::<PyByteArray>())
-        && let Ok(total) = value.len()
-        && total > REPR_PREVIEW_ITEMS
-        && let Ok(slice) = value.get_item(PySlice::new(py, 0, REPR_PREVIEW_ITEMS as isize, 1))
-        && let Ok(repr) = slice.repr()
-        && let Ok(text) = repr.to_str()
-    {
-        return format!(
-            "{}... ({total} bytes)",
-            truncate_utf8(text, REPR_PREVIEW_MAX_BYTES)
-        );
-    }
-    match value
-        .repr()
-        .and_then(|repr| repr.to_str().map(str::to_string))
-    {
-        Ok(text) if text.len() > REPR_PREVIEW_MAX_BYTES => {
-            format!("{}...", truncate_utf8(&text, REPR_PREVIEW_MAX_BYTES))
+    if value.is_instance_of::<PyBool>() {
+        return if value.is_truthy().unwrap_or(false) {
+            "True"
+        } else {
+            "False"
         }
-        Ok(text) => text,
-        Err(_) => "<unrepresentable value>".to_string(),
+        .to_string();
     }
+    if value.is_instance_of::<PyInt>() {
+        return match value.extract::<i128>() {
+            Ok(n) => n.to_string(),
+            Err(_) => format!("<{}>", type_name(value)),
+        };
+    }
+    if value.is_instance_of::<PyFloat>() {
+        return value
+            .repr()
+            .and_then(|repr| repr.to_str().map(str::to_string))
+            .unwrap_or_else(|_| format!("<{}>", type_name(value)));
+    }
+    if value.is_instance_of::<PyString>() {
+        if let Ok(total) = value.len() {
+            if total > REPR_PREVIEW_ITEMS {
+                if let Ok(slice) =
+                    value.get_item(PySlice::new(py, 0, REPR_PREVIEW_ITEMS as isize, 1))
+                    && let Ok(repr) = slice.repr()
+                    && let Ok(text) = repr.to_str()
+                {
+                    return format!(
+                        "{}... ({total} chars)",
+                        truncate_utf8(text, REPR_PREVIEW_MAX_BYTES)
+                    );
+                }
+                return format!("<str ({total} chars)>");
+            }
+            if let Ok(repr) = value.repr()
+                && let Ok(text) = repr.to_str()
+            {
+                return if text.len() > REPR_PREVIEW_MAX_BYTES {
+                    format!("{}...", truncate_utf8(text, REPR_PREVIEW_MAX_BYTES))
+                } else {
+                    text.to_string()
+                };
+            }
+        }
+        return format!("<{}>", type_name(value));
+    }
+    if value.is_instance_of::<PyBytes>() || value.is_instance_of::<PyByteArray>() {
+        if let Ok(total) = value.len() {
+            if total > REPR_PREVIEW_ITEMS {
+                if let Ok(slice) =
+                    value.get_item(PySlice::new(py, 0, REPR_PREVIEW_ITEMS as isize, 1))
+                    && let Ok(repr) = slice.repr()
+                    && let Ok(text) = repr.to_str()
+                {
+                    return format!(
+                        "{}... ({total} bytes)",
+                        truncate_utf8(text, REPR_PREVIEW_MAX_BYTES)
+                    );
+                }
+                return format!("<{} ({total} bytes)>", type_name(value));
+            }
+            if let Ok(repr) = value.repr()
+                && let Ok(text) = repr.to_str()
+            {
+                return if text.len() > REPR_PREVIEW_MAX_BYTES {
+                    format!("{}...", truncate_utf8(text, REPR_PREVIEW_MAX_BYTES))
+                } else {
+                    text.to_string()
+                };
+            }
+        }
+        return format!("<{}>", type_name(value));
+    }
+    format!("<{}>", type_name(value))
 }
 
 /// pdf_oxide's error to the Python side, `pdf_extract`/`pdf_page_count`/

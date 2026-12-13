@@ -29,7 +29,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
-from tors_documents import Format, has_macros, sniff
+from tors_documents import Format, has_macros, sniff, to_markdown
 
 from documents import (
     ENGINES_DIR,
@@ -386,6 +386,96 @@ class TestOoxmlEvidence:
         assert has_macros(data=clean_data) is False
         assert has_macros(clean_path) is False
 
+    def test_main_part_relationship_with_renamed_macro_part_answers_true(self) -> None:
+        rels = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            b'<Relationship Id="rId1" '
+            b'Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" '
+            b'Target="renamedProject.bin"/>'
+            b"</Relationships>"
+        )
+        package = _package(
+            {
+                "word/renamedProject.bin": b"project",
+                "word/_rels/document.xml.rels": rels,
+            }
+        )
+        assert has_macros(data=package) is True
+
+
+class TestOdfEvidence:
+    _ODT_MIMETYPE = b"application/vnd.oasis.opendocument.text"
+    _CLEAN_MANIFEST = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0">'
+        b'<manifest:file-entry manifest:full-path="/" '
+        b'manifest:media-type="application/vnd.oasis.opendocument.text"/>'
+        b'<manifest:file-entry manifest:full-path="content.xml" '
+        b'manifest:media-type="text/xml"/>'
+        b"</manifest:manifest>"
+    )
+    _MACRO_MANIFEST = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0">'
+        b'<manifest:file-entry manifest:full-path="/" '
+        b'manifest:media-type="application/vnd.oasis.opendocument.text"/>'
+        b'<manifest:file-entry manifest:full-path="Basic/Standard/Module1.xml" '
+        b'manifest:media-type="text/xml"/>'
+        b"</manifest:manifest>"
+    )
+
+    def test_macro_bearing_odt_answers_true_on_both_lanes(self, tmp_path: Path) -> None:
+        odt = _zip_bytes(
+            [
+                ("mimetype", self._ODT_MIMETYPE),
+                ("META-INF/manifest.xml", self._MACRO_MANIFEST),
+                ("content.xml", b"<office:document-content/>"),
+                ("Basic/Standard/Module1.xml", b"<script:module/>"),
+            ]
+        )
+        path = tmp_path / "macro.odt"
+        path.write_bytes(odt)
+        assert has_macros(data=odt) is True
+        assert has_macros(path=path) is True
+
+    def test_clean_odt_and_corpus_odf_answer_false(self, tmp_path: Path) -> None:
+        clean = _zip_bytes(
+            [
+                ("mimetype", self._ODT_MIMETYPE),
+                ("META-INF/manifest.xml", self._CLEAN_MANIFEST),
+                ("content.xml", b"<office:document-content/>"),
+            ]
+        )
+        path = tmp_path / "clean.odt"
+        path.write_bytes(clean)
+        assert has_macros(data=clean) is False
+        assert has_macros(path=path) is False
+        for corpus_name in ("engines_manual.odt", "engines_units.ods", "engines_review.odp"):
+            corpus_path = ENGINES_DIR / corpus_name
+            assert has_macros(corpus_path) is False
+            assert has_macros(data=corpus_path.read_bytes()) is False
+
+    def test_corrupt_odf_manifest_fails_closed(self) -> None:
+        corrupt = _zip_bytes(
+            [
+                ("mimetype", self._ODT_MIMETYPE),
+                ("META-INF/manifest.xml", b"<manifest:manifest><broken"),
+                ("content.xml", b"<office:document-content/>"),
+            ]
+        )
+        with pytest.raises(ValueError, match="did not parse"):
+            has_macros(data=corrupt)
+
+    def test_generic_non_odf_zip_with_scripts_folder_answers_false(self) -> None:
+        generic = _zip_bytes(
+            [
+                ("README.md", b"# Tool"),
+                ("Scripts/tool.py", b"print('hello')"),
+            ]
+        )
+        assert has_macros(data=generic) is False
+
 
 class TestFailClosedRefusals:
     def test_a_truncated_package_is_refused_not_reported_clean(self) -> None:
@@ -500,6 +590,57 @@ class TestFailClosedRefusals:
         with pytest.raises(ValueError, match="cumulative bound"):
             has_macros(path)
 
+    def test_corrupt_ole_header_raises_lane_neutral_guard_refusal(self) -> None:
+        corrupt_ole = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + bytes(504)
+        with pytest.raises(ValueError) as raised:
+            has_macros(data=corrupt_ole)
+        message = str(raised.value)
+        assert message == (
+            "has_macros: OLE pre-open guard: invalid or truncated OLE/CFB header or sector layout"
+        )
+        assert "Outlook" not in message
+        assert "MAPI" not in message
+
+    def test_corrupt_and_over_cap_generic_zips_fail_closed(self) -> None:
+        plain = _zip_bytes([("notes.txt", b"plain text")])
+        assert has_macros(data=plain) is False
+
+        with pytest.raises(ValueError, match="end-of-directory"):
+            has_macros(data=plain[:-22])
+
+        # A valid non-office ZIP exceeding the 100,000-entry seek cap fails closed.
+        entry_count = 100_001
+        local_header = struct.pack("<4s5H3I2H", b"PK\x03\x04", 20, 0, 0, 0, 0, 0, 0, 0, 1, 0) + b"a"
+        cd_record = (
+            struct.pack(
+                "<4s6H3I5H2I", b"PK\x01\x02", 20, 20, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0
+            )
+            + b"a"
+        )
+        cd_offset = len(local_header)
+        cd_size = len(cd_record) * entry_count
+        zip64_eocd_offset = cd_offset + cd_size
+        zip64_eocd = struct.pack(
+            "<4sQ2H2I4Q",
+            b"PK\x06\x06",
+            44,
+            45,
+            45,
+            0,
+            0,
+            entry_count,
+            entry_count,
+            cd_size,
+            cd_offset,
+        )
+        zip64_locator = struct.pack("<4sIQI", b"PK\x06\x07", 0, zip64_eocd_offset, 1)
+        eocd = struct.pack(
+            "<4s4H2IH", b"PK\x05\x06", 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0
+        )
+        over_cap_zip = local_header + cd_record * entry_count + zip64_eocd + zip64_locator + eocd
+        with pytest.raises(ValueError, match="100,000-entry"):
+            has_macros(data=over_cap_zip)
+
 
 class TestOleEvidence:
     def test_a_macro_storage_answers_true(self, tmp_path: Path) -> None:
@@ -574,6 +715,64 @@ class TestArgumentContract:
             message = str(raised_sniff.value)
             assert message == expected
             assert len(message) < 512, f"unbounded path diagnostic ({len(message)} chars)"
+
+    def test_bare_bytes_path_is_refused_on_preexisting_surface(self) -> None:
+        for value in (b"foo.pdf", bytearray(b"foo.pdf"), memoryview(b"foo.pdf")):
+            with pytest.raises(TypeError) as raised:
+                to_markdown(path=value)  # type: ignore[arg-type]  # runtime boundary test
+            assert str(raised.value) == (
+                f"path must be a str or os.PathLike, not {type(value).__name__} "
+                "(pass data=... for raw bytes)"
+            )
+
+    def test_long_string_and_large_container_diagnostics_stay_bounded(self) -> None:
+        long_nul_path = "a" * 20_000 + "\0"
+        with pytest.raises(ValueError) as raised_path:
+            has_macros(long_nul_path)
+        path_msg = str(raised_path.value)
+        assert "embedded null byte" in path_msg
+        assert len(path_msg) < 512, f"unbounded long-string path diagnostic ({len(path_msg)} chars)"
+
+        with pytest.raises(TypeError) as raised_max_bytes:
+            to_markdown(
+                data=b"hello",
+                max_bytes="x" * 20_000,  # type: ignore[arg-type]  # runtime boundary test
+            )
+        max_bytes_msg = str(raised_max_bytes.value)
+        assert "max_bytes" in max_bytes_msg
+        assert "20000 chars" in max_bytes_msg
+        assert len(max_bytes_msg) < 512, (
+            f"unbounded long-string max_bytes diagnostic ({len(max_bytes_msg)} chars)"
+        )
+
+        with pytest.raises(ValueError) as raised_backend:
+            to_markdown(data=b"hello", backend="x" * 20_000)
+        backend_msg = str(raised_backend.value)
+        assert "backend" in backend_msg
+        assert len(backend_msg) < 512, (
+            f"unbounded long-string backend diagnostic ({len(backend_msg)} chars)"
+        )
+
+        large_list = list(range(200_000))
+        with pytest.raises(TypeError) as raised_py_container:
+            to_markdown(path=large_list)  # type: ignore[arg-type]  # runtime boundary test
+        py_container_msg = str(raised_py_container.value)
+        assert "path must be a str or os.PathLike" in py_container_msg
+        assert len(py_container_msg) < 512, (
+            f"unbounded Python container diagnostic ({len(py_container_msg)} chars)"
+        )
+
+        with pytest.raises(TypeError) as raised_rust_container:
+            to_markdown(
+                data=b"hello",
+                backend=large_list,  # type: ignore[arg-type]  # runtime boundary test
+            )
+        rust_container_msg = str(raised_rust_container.value)
+        assert "backend" in rust_container_msg
+        assert "<list>" in rust_container_msg
+        assert len(rust_container_msg) < 512, (
+            f"unbounded Rust container diagnostic ({len(rust_container_msg)} chars)"
+        )
 
     def test_a_bytes_fspath_keeps_working(self, tmp_path: Path) -> None:
         path = tmp_path / "clean.docx"

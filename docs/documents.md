@@ -165,17 +165,22 @@ The rules in brief:
   JSON-lines), ZIP packages whose metadata exceeds the sniff caps, and OLE
   containers rejected by the pre-open directory guard.
 - `has_macros(path=None, *, data=None)` answers the security question: whether
-  an OOXML package or OLE2 compound file carries macro evidence. `True` for a
-  `vbaProject.bin` part, Word's `vbaData` part, an XLM macro sheet, a macro
-  content or relationship type, an OLE2 `Macros`/`_VBA_PROJECT_CUR` storage, a
+  an OOXML package, ODF package, or OLE2 compound file carries macro evidence.
+  `True` for a `vbaProject.bin` part, Word's `vbaData` part, an XLM macro
+  sheet, a macro content type in `[Content_Types].xml`, a macro relationship
+  type in `_rels/.rels` or the three fixed OOXML main-part relationship files,
+  an ODF `Basic/` or `Scripts/` entry or script/StarBasic declaration in
+  `META-INF/manifest.xml`, an OLE2 `Macros`/`_VBA_PROJECT_CUR` storage, a
   corroborated `PROJECT`+`VBA` project, a Word 6.0/95 macro-text count, an
   Excel `ObProj` record or macro/VBA-module sheet, or a PowerPoint
-  `VBAInfoAtom` naming a project. `False` for an inspected container with none
-  (an empty `.docm`/`.xlsm`/`.pptm` included) and for any non-office input.
-  It fails closed: a corrupt, truncated, over-cap, or encrypted-uninspectable
-  container raises `ValueError`, never `False`, and positive evidence is read
-  first so a damaged auxiliary part cannot hide a declared project. It reads
-  metadata only, so a 500 MiB file costs metadata-sized reads.
+  `VBAInfoAtom` naming a project. `False` for non-ZIP/non-OLE input, a valid
+  generic ZIP or CFB container without macro evidence, or an inspected office
+  container with none (including an empty `.docm`/`.xlsm`/`.pptm` or clean ODF
+  document). It fails closed: a corrupt, truncated, over-cap, or
+  encrypted-uninspectable ZIP or OLE2 container raises `ValueError`, never
+  `False`, and positive evidence is read first so a damaged auxiliary part
+  cannot hide a declared project. It reads metadata only, so a 500 MiB file
+  costs metadata-sized reads.
 - `pdf_extract` returns `(per_page_plain_text, whole_document_markdown)` from
   one pass over one open document; the parse is paid once for both outputs.
   An image-only page is an empty string, not an error; routing is the
