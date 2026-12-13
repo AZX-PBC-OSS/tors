@@ -145,6 +145,14 @@ class TestNeutralization:
             "CompiledPatterns.replace_many_masked (word boundaries)": lambda s: (
                 bounded_patterns.replace_many_masked(s, {"__never_matches__": ""})
             ),
+            "CompiledPatterns.replace_all": lambda s: compiled_patterns.replace_all(s, "*"),
+            "CompiledPatterns.replace_all (empty)": lambda s: empty_patterns.replace_all(s, "*"),
+            "CompiledPatterns.replace_all (unicode fold)": lambda s: (
+                unicode_patterns.replace_all(s, "*")
+            ),
+            "CompiledPatterns.replace_all (word boundaries)": lambda s: (
+                bounded_patterns.replace_all(s, "*")
+            ),
             "strip_invisible": lambda s: tors.strip_invisible(s, mode="minimal"),
             "strip_controls": lambda s: tors.strip_controls(s),
             "strip_html_tags": lambda s: tors.strip_html_tags(s),
@@ -185,6 +193,7 @@ class TestNeutralization:
         assert tors.replace_many_masked(text, {}) is not text
         assert tors.CompiledPatterns([]).replace_many(text, {}) is not text
         assert tors.CompiledPatterns([]).replace_many_masked(text, {}) is not text
+        assert tors.CompiledPatterns([]).replace_all(text, "*") is not text
         assert _redactor().scrub(text) is not text
         assert _redactor().scrub_folded(text) is not text
         assert tors.strip_html_tags(text) is not text
@@ -196,6 +205,7 @@ class TestNeutralization:
         assert tors.replace_many_masked(clean, {}) is clean
         assert tors.CompiledPatterns([]).replace_many(clean, {}) is clean
         assert tors.CompiledPatterns([]).replace_many_masked(clean, {}) is clean
+        assert tors.CompiledPatterns([]).replace_all(clean, "*") is clean
         assert _redactor().scrub(clean) is clean
         assert tors.strip_html_tags(clean) is clean
         assert tors.strip_unstorable(clean) is clean
@@ -246,6 +256,16 @@ class TestStrictScanBoundary:
         empty = tors.CompiledPatterns([])
         assert empty.replace_many(text, {}) == _neutralize(text)
         assert empty.replace_many_masked(text, {}) == _neutralize(text)
+        assert empty.replace_all(text, "*") == _neutralize(text)
+        # A match in the neutralized text still splices the uniform
+        # replacement at the original character offsets.
+        assert (
+            tors.CompiledPatterns(["b"]).replace_all(text, "X") == _neutralize(text)[:-1] + "X"
+        )
+        # The replacement argument stays strict UTF-8, like dict values.
+        for cp in (empty, tors.CompiledPatterns(["a"])):
+            with pytest.raises(UnicodeEncodeError):
+                cp.replace_all(text, "\ud800")
 
 
 class TestRedactionSpans:

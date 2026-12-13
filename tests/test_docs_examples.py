@@ -1108,6 +1108,7 @@ class TestCompiledPatternsExamples:
             compiled.replace_many("the cat sat", {"cat": "dog", "catalogue": "library"})
             == "the dog sat"
         )
+        assert compiled.replace_all("the cat sat", "[REDACTED]") == "the [REDACTED] sat"
 
         overlapping = tors.CompiledPatterns(["aa", "aba"])
         assert overlapping.find("aaba") == [(0, 2, 0)]

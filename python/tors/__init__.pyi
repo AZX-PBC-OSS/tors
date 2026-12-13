@@ -915,10 +915,14 @@ def utf16_byte_len(s: str) -> int: ...
 # and then accepts only the empty dict. Argument contracts otherwise match
 # the free functions' exactly (list-of-str patterns at construction, the
 # empty-pattern-string ValueError, lone surrogates neutralized 1:1 to
-# U+FFFD in `replace_many`/`replace_many_masked`'s `text` while patterns,
-# keys, values, `mask`, and `contains`/`find`/`find_iter`/`find_overlapping`/`count`
+# U+FFFD in `replace_many`/`replace_many_masked`/`replace_all`'s `text` while
+# patterns, keys, values, `mask`, `replacement`, and
+# `contains`/`find`/`find_iter`/`find_overlapping`/`count`
 # stay strict UTF-8,
-# and the one-character mask rule on the masked spelling).
+# and the one-character mask rule on the masked spelling). `replace_all`
+# takes no dict at all: one replacement for every compiled pattern, spliced
+# with the same options and identity contract, so it pays none of the
+# key-validation work.
 class CompiledPatterns:
     """A pattern list compiled once: the `re.compile()` answer to the free
     search spellings' per-call automaton build. Build once, reuse across
@@ -942,7 +946,12 @@ class CompiledPatterns:
     the matches, while ``find_overlapping(text)``
     reports every occurrence of every pattern, the overlapping ones included,
     ascending by ``(start, end, pattern_index)`` — ``find`` reports only the
-    non-overlapping leftmost-longest subset."""
+    non-overlapping leftmost-longest subset.
+
+    ``replace_all(text, replacement)`` is the uniform replacement spelling:
+    ``replace_many`` with one value for every compiled pattern, so it takes
+    no dict and pays no per-call key validation while keeping the same
+    configured options and identity contract."""
 
     def __init__(
         self,
@@ -960,6 +969,7 @@ class CompiledPatterns:
     def find_overlapping(self, text: str) -> list[tuple[int, int, int]]: ...
     def count(self, text: str) -> int: ...
     def replace_many(self, text: str, replacements: dict[str, str]) -> str: ...
+    def replace_all(self, text: str, replacement: str) -> str: ...
     def replace_many_masked(
         self, text: str, replacements: dict[str, str], mask: str = "*"
     ) -> str: ...

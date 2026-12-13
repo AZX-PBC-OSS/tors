@@ -35,7 +35,8 @@ replace, and HTML-extraction surfaces —
 every `CompiledRedactor` scan method,
 `CompiledKeyMatcher.matching_key`/`is_sensitive`, `scrub_log_text`,
 `scrub_pii`/`scrub_pii_report`, `scrub_secrets`/`scrub_secrets_report`,
-`replace_many`, `replace_many_masked`, `CompiledPatterns.replace_many`, and
+`replace_many`, `replace_many_masked`, `CompiledPatterns.replace_many`,
+`CompiledPatterns.replace_all`, and
 `CompiledPatterns.replace_many_masked` —
 are total over every Python `str` `text` argument. They neutralize each lone
 surrogate to
@@ -65,11 +66,12 @@ as non-printable (a lone surrogate's `str.isprintable()` is `False`, a literal
 - a key query is the same story: the surrogate becomes one `U+FFFD` before
   matching, and it is never a separator, so it cannot close a `token`
   segment;
-- `replace_many`, `replace_many_masked`, `CompiledPatterns.replace_many`, and
-  `CompiledPatterns.replace_many_masked` neutralize each lone surrogate in
+- `replace_many`, `replace_many_masked`, `CompiledPatterns.replace_many`,
+  `CompiledPatterns.replace_all`, and `CompiledPatterns.replace_many_masked`
+  neutralize each lone surrogate in
   `text` 1:1 to `U+FFFD` (matching the redaction entry points), while
-  replacement keys, replacement values, compiled patterns, and `mask` stay
-  strict UTF-8;
+  replacement keys, replacement values, compiled patterns, `mask`, and
+  `replacement` stay strict UTF-8;
 - `scrub_folded` / `contains_folded` fold it as non-printable, exactly as
   `fold_with_offsets` does, so a secret split by a lone surrogate is revealed
   under `renderless` / `nfkc_renderless` / `ascii_printable` — while a literal
@@ -3397,6 +3399,7 @@ class CompiledPatterns:
     def find_overlapping(self, text: str) -> list[tuple[int, int, int]]: ...
     def count(self, text: str) -> int: ...
     def replace_many(self, text: str, replacements: dict[str, str]) -> str: ...
+    def replace_all(self, text: str, replacement: str) -> str: ...
     def replace_many_masked(
         self, text: str, replacements: dict[str, str], mask: str = "*"
     ) -> str: ...
@@ -3449,7 +3452,7 @@ large corpus answers a correspondingly large list.
 
 `contains`, `find`, `find_iter`, `find_overlapping`, and `count` take the crate-wide
 strict `str` boundary (a lone surrogate raises `UnicodeEncodeError`, even on a zero-pattern
-fixture), while the two replace spellings stay total via the 1:1 `U+FFFD` neutralization
+fixture), while the three replace spellings stay total via the 1:1 `U+FFFD` neutralization
 described in [Lone surrogates](#lone-surrogates).
 
 The two `replace_many*` methods validate
@@ -3458,6 +3461,17 @@ set is fixed at construction): it must key exactly the compiled pattern set, eve
 compiled pattern paired with a value and no extra keys, or `ValueError` names the
 unknown and missing keys. `len(cp)` is the number of patterns passed to the
 constructor (duplicates and case-equivalent spellings included).
+`replace_all(text, replacement)` is the uniform replacement spelling: the same scan
+and splice with one replacement for every compiled pattern, so there is no
+`replacements` dict to walk or validate and no value table to build. It applies the
+configured options exactly as `replace_many` does and shares its identity contract
+(`cp.replace_all(s, r) is s` exactly when `s` is surrogate-free and the answer equals
+`s`), its 32 MiB output ceiling (`ValueError` before allocation), and its total
+handling of lone surrogates in `text`; a lone surrogate in `replacement` raises
+`UnicodeEncodeError`, the replacement values' contract. A refused sub-ceiling output
+reservation raises `MemoryError` (the fallible-reservation convention
+`find_overlapping` shares, while `replace_many` and `replace_many_masked` keep mapping
+every replace refusal to `ValueError`).
 Construction takes the same argument contract as `find_patterns`' pattern list
 (`list[str]`, non-empty
 entries); the empty pattern list compiles successfully (every scan finds nothing) and
@@ -3495,6 +3509,8 @@ for doc in corpus:
 cp.contains("no animals here")  # False
 cp.replace_many("the cat sat", {"cat": "dog", "catalogue": "library"})
 # 'the dog sat'
+cp.replace_all("the cat sat", "[REDACTED]")
+# 'the [REDACTED] sat'
 
 overlapping = tors.CompiledPatterns(["aa", "aba"])
 overlapping.find("aaba")  # [(0, 2, 0)]: leftmost-longest, non-overlapping

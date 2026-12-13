@@ -918,6 +918,8 @@ assert list(compiled_words.find_iter("a budget workshop")) == [(2, 17, 1)]
 assert compiled_words.replace_many(
     "budget workshopper", {"budget": "B", "budget workshop": "BW"}
 ) == "B workshopper"
+assert compiled_words.replace_all("budget workshopper", "REDACTED") == "REDACTED workshopper"
+assert compiled_ascii.replace_all("Cat and catalogue", "[X]") == "[X] and [X]"
 assert compiled_words.replace_many_masked(
     "budget workshopper", {"budget": "B", "budget workshop": "BW"}
 ) == "B***** workshopper"

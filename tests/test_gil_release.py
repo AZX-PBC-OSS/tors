@@ -3560,6 +3560,7 @@ def test_compiled_patterns_unicode_operations_release_the_gil() -> None:
             "replace_many_masked",
             lambda: compiled.replace_many_masked(text, replacements),
         ),
+        ("replace_all", lambda: compiled.replace_all(text, "x")),
         ("find (word boundaries)", lambda: bounded.find(bounded_text)),
         ("contains (word boundaries)", lambda: bounded.contains(bounded_text)),
         (
@@ -3569,6 +3570,10 @@ def test_compiled_patterns_unicode_operations_release_the_gil() -> None:
         (
             "replace_many (word boundaries)",
             lambda: bounded.replace_many(bounded_text, bounded_replacements),
+        ),
+        (
+            "replace_all (word boundaries)",
+            lambda: bounded.replace_all(bounded_text, "x"),
         ),
     )
     _assert_operations_release_gil(operations, repetitions=16)
