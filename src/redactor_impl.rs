@@ -2024,10 +2024,14 @@ impl BuiltinRule {
     }
 
     /// The spans this rule alone redacts, in input byte coordinates.
-    fn spans(self, text: &str, salt: &str) -> Vec<(usize, usize)> {
+    fn spans(self, text: &str, salt: &str, allowlist: &AllowList) -> Vec<(usize, usize)> {
         match self {
             Self::Log(rule) => rule.spans(text),
-            Self::LogPreset(rules) => rules.spans(text),
+            Self::LogPreset(rules) => {
+                rules.spans_with_allowlist(text, !allowlist.is_empty(), |candidate| {
+                    allowlist.allows(candidate)
+                })
+            }
             Self::Secret(rules) => crate::secret_impl::scan_secrets(text, rules)
                 .into_iter()
                 .map(|span| (span.start, span.end))
@@ -2035,11 +2039,15 @@ impl BuiltinRule {
             // The report's spans are exactly the redactions this selection
             // performs, in input coordinates; the text it also produces is
             // discarded here.
-            Self::Pii(rules) => pii_impl::scrub_pii_report(text, rules, salt)
+            Self::Pii(rules) => {
+                pii_impl::scrub_pii_report_with_allowlist(text, rules, salt, |candidate| {
+                    allowlist.allows(candidate)
+                })
                 .spans
                 .into_iter()
                 .map(|span| (span.start, span.end))
-                .collect(),
+                .collect()
+            }
         }
     }
 }
@@ -4182,7 +4190,7 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
     let mut out = Vec::new();
     match &rule.kind {
         RuleKind::Builtin(builtin) => {
-            for (start, end) in builtin.spans(text, salt) {
+            for (start, end) in builtin.spans(text, salt, &rule.allowlist) {
                 let candidate = Candidate {
                     start,
                     end,
@@ -5824,32 +5832,24 @@ mod tests {
     }
 
     #[test]
-    fn a_log_preset_keeps_the_documented_single_stage_semantics() {
-        // The preset scans the original text once; `scrub_log_text` masks the
-        // passwordless userinfo first and then lets `auth_headers` consume the
-        // masked token. The two adjacent preset spans splice to `******@h`,
-        // while the chain reaches `***`. `docs/api.md` and `docs/wasm.md`
-        // document the divergence; this pins it.
+    fn a_log_preset_scans_once_where_the_chain_iterates() {
+        // A preset scans the stage input once, so the userinfo mask and the
+        // escaped-newline DETAIL deletion are two adjacent spans and each
+        // gets its own replacement. `scrub_log_text` masks the userinfo
+        // first and its next round deletes the whole remainder, answering
+        // one `***`. `docs/api.md` and `docs/wasm.md` document the
+        // divergence; this pins it.
         let redactor = compile(vec![rule(
             "family",
             RuleSpecKind::Builtin {
                 builtin: BuiltinRule::LogPreset(RuleSet::ALL),
             },
         )]);
-        let divergent = "Authorization: Bearer https://'@h";
-        assert_eq!(
-            scrub(&redactor, divergent),
-            "Authorization: Bearer ******@h"
-        );
+        let divergent = "https://u:p@h\\nDETAIL:secret";
+        assert_eq!(scrub(&redactor, divergent), "https://******");
         assert_eq!(
             crate::scrub_impl::scrub_log_text(divergent, RuleSet::ALL),
-            "Authorization: Bearer ***"
-        );
-        // A second single-stage pass collapses the adjacency, exactly as the
-        // chain's first round does.
-        assert_eq!(
-            redactor.scrub(&scrub(&redactor, divergent)).unwrap(),
-            "Authorization: Bearer ***"
+            "https://***"
         );
     }
 
@@ -12139,6 +12139,40 @@ mod tests {
     }
 
     #[cfg(feature = "full")]
+    fn parity_usize(value: &serde_json::Value, field: &str, default: usize) -> Result<usize> {
+        match value.get(field) {
+            None => Ok(default),
+            Some(entry) => entry
+                .as_u64()
+                .map(|entry| entry as usize)
+                .ok_or_else(|| RedactorError::new(format!("{field} must be an integer"))),
+        }
+    }
+
+    #[cfg(feature = "full")]
+    fn parity_segments(value: &serde_json::Value, field: &str) -> Result<Vec<Seg>> {
+        value
+            .get(field)
+            .and_then(|entry| entry.as_array())
+            .into_iter()
+            .flatten()
+            .map(|segment| {
+                let kind = parity_str(segment, "kind").expect("a segment kind");
+                if kind != "literal" {
+                    return Err(RedactorError::new(format!(
+                        "parity adapter does not support segment kind {kind:?}"
+                    )));
+                }
+                Ok(Seg::Literal {
+                    value: parity_str(segment, "value").expect("a literal value"),
+                    case_insensitive: parity_bool(segment, "case_insensitive", false)?,
+                    capture: parity_bool(segment, "capture", false)?,
+                })
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "full")]
     fn parity_rule(value: &serde_json::Value) -> Result<RuleSpec> {
         let known = [
             "kind",
@@ -12162,6 +12196,18 @@ mod tests {
             "case_fold",
             "preserve_key",
             "literals",
+            "prefixes",
+            "min_tail",
+            "max_tail",
+            "maximal",
+            "tail_charset",
+            "escape_carveouts",
+            "segments",
+            "phrases",
+            "value_segments",
+            "sep_chars",
+            "max_sep_bytes",
+            "redact_target",
             "left_boundary",
             "right_boundary",
         ];
@@ -12222,6 +12268,84 @@ mod tests {
                     KeyCaseFold::Ascii,
                 )?,
                 preserve_key: parity_bool(value, "preserve_key", true)?,
+            },
+            "prefix" => RuleSpecKind::Prefix {
+                prefixes: parity_strings(value, "prefixes"),
+                min_tail: parity_usize(value, "min_tail", 8)?,
+                max_tail: value
+                    .get("max_tail")
+                    .and_then(|entry| entry.as_u64())
+                    .map(|entry| entry as usize),
+                maximal: parity_bool(value, "maximal", true)?,
+                tail_charset: parity_enum(
+                    value,
+                    "tail_charset",
+                    &Charset::NAMES,
+                    Charset::from_name,
+                    Charset::Token,
+                )?,
+                case_insensitive: parity_bool(value, "case_insensitive", false)?,
+                left: parity_enum(
+                    value,
+                    "left_boundary",
+                    &Boundary::NAMES,
+                    Boundary::from_name,
+                    Boundary::Token,
+                )?,
+                right: parity_enum(
+                    value,
+                    "right_boundary",
+                    &Boundary::NAMES,
+                    Boundary::from_name,
+                    Boundary::None,
+                )?,
+                escape_carveouts: parity_bool(value, "escape_carveouts", false)?,
+            },
+            "segment" => RuleSpecKind::Segment {
+                segments: parity_segments(value, "segments")?,
+                case_insensitive: parity_bool(value, "case_insensitive", false)?,
+                left: parity_enum(
+                    value,
+                    "left_boundary",
+                    &Boundary::NAMES,
+                    Boundary::from_name,
+                    Boundary::Word,
+                )?,
+                right: parity_enum(
+                    value,
+                    "right_boundary",
+                    &Boundary::NAMES,
+                    Boundary::from_name,
+                    Boundary::Word,
+                )?,
+            },
+            "context" => RuleSpecKind::Context {
+                phrases: parity_strings(value, "phrases"),
+                value_segments: parity_segments(value, "value_segments")?,
+                sep_chars: parity_str(value, "sep_chars").unwrap_or_else(|| " \t:#-.".to_owned()),
+                max_sep_bytes: parity_usize(value, "max_sep_bytes", 8)?,
+                case_insensitive: parity_bool(value, "case_insensitive", true)?,
+                left: parity_enum(
+                    value,
+                    "left_boundary",
+                    &Boundary::NAMES,
+                    Boundary::from_name,
+                    Boundary::Word,
+                )?,
+                right: parity_enum(
+                    value,
+                    "right_boundary",
+                    &Boundary::NAMES,
+                    Boundary::from_name,
+                    Boundary::Word,
+                )?,
+                target: parity_enum(
+                    value,
+                    "redact_target",
+                    &RedactTarget::NAMES,
+                    RedactTarget::from_name,
+                    RedactTarget::Value,
+                )?,
             },
             "literals" => RuleSpecKind::Literals {
                 literals: parity_strings(value, "literals"),

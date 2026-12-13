@@ -316,7 +316,7 @@ def test_replace_parity_over_the_tiny_alphabet_sweep() -> None:
     dict over the keys ``{"a", "ab", "b"}`` with values from
     ``{"X", "", "ba"}`` (64 dicts including the empty one) crossed with
     every text over ``{"a", "b"}`` up to length 5 (63 texts), each key set
-    compiled once, both replace spellings against their free twins, no
+    compiled once, the map-based replace spellings against their free twins, no
     sampling at all."""
     keys = ["a", "ab", "b"]
     values = ["X", "", "ba"]

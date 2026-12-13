@@ -975,8 +975,8 @@ class CompiledPatterns:
     ) -> str: ...
 
 class CompiledRedactor:
-    """A declarative redaction spec compiled once: zero regex, strictly
-    linear scanning, immutable and shareable across threads. The rules are
+    """A declarative redaction spec compiled once: zero regex, input-linear
+    automaton walks, immutable and shareable across threads. The rules are
     the direct mapping schema (``Rule``/``Seg``/``Replace`` are typed
     builders for it), and every scan method releases the GIL.
 

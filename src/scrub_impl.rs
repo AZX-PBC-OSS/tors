@@ -1027,7 +1027,8 @@ impl RuleSet {
     ///
     /// The lanes are the fused spellings [`scrub_log_text_once`] runs, not the
     /// individual [`LogRule`] scanners: the userinfo family is one lane in its
-    /// widest selected mode (or the fused password + passwordless union), the
+    /// widest selected mode (or the fused password + passwordless union), plus
+    /// the narrower password candidate an exempt full span must leave visible, the
     /// conninfo family is one pass over the widest selected query key set plus
     /// the libpq lookbehind, and the secret family is one scan over the union
     /// of the selected secret rules. This is the single source of truth for a
@@ -1036,18 +1037,54 @@ impl RuleSet {
     ///
     /// This is deliberately NOT [`scrub_log_text`]: the preset scans the
     /// original stage text once, while the chain applies its passes in
-    /// canonical order to each pass's output and repeats to a fixed point, so
-    /// an input such as `Authorization: Bearer https://'@h` reports adjacent
-    /// spans (and splices to `******@h`) here where the chain consumes the
-    /// whole token (and splices to `***`).
+    /// canonical order to each pass's output and repeats to a fixed point. On
+    /// `https://u:p@h\nDETAIL:secret` (an escaped newline), the userinfo mask
+    /// and DETAIL deletion stay adjacent here and splice to `https://******`;
+    /// the chain masks userinfo first, then deletes the whole remainder and
+    /// answers `https://***`.
     pub(crate) fn spans(self, text: &str) -> Vec<(usize, usize)> {
+        self.spans_with_allowlist(text, false, |_| false)
+    }
+
+    /// [`Self::spans`] with the enclosing builtin's exemption predicate.
+    /// `has_allowlist` keeps the no-exemption path on the widest lane alone.
+    /// An exempt full span must leave its narrower password candidate enumerable.
+    pub(crate) fn spans_with_allowlist(
+        self,
+        text: &str,
+        has_allowlist: bool,
+        allow: impl Fn(&str) -> bool,
+    ) -> Vec<(usize, usize)> {
         let mut lanes: Vec<Vec<(usize, usize)>> = Vec::new();
-        // The userinfo family's widest selected mode wins: the full mask
-        // subsumes both sibling modes, and the password and passwordless
-        // scanners otherwise fuse into two lanes whose spans the merge unions
-        // at splice time.
+        // The full mask contains the password span, so ordinary resolution
+        // suppresses the narrower duplicate. Retain that duplicate only under
+        // an exempt full span. The passwordless lane shares the full span and
+        // needs no duplicate.
         if self.uri_userinfo_full() {
-            lanes.push(mask_uri_userinfo_full_edits(text));
+            let full = mask_uri_userinfo_full_edits(text);
+            if has_allowlist && self.uri_userinfo() {
+                let mut nested = Vec::new();
+                let mut full_index = 0;
+                for candidate in mask_uri_userinfo_edits(text) {
+                    while full
+                        .get(full_index)
+                        .is_some_and(|span| span.1 < candidate.1)
+                    {
+                        full_index += 1;
+                    }
+                    if let Some(span) = full.get(full_index)
+                        && span.0 <= candidate.0
+                        && candidate.1 <= span.1
+                        && allow(&text[span.0..span.1])
+                    {
+                        nested.push(candidate);
+                    }
+                }
+                if !nested.is_empty() {
+                    lanes.push(nested);
+                }
+            }
+            lanes.push(full);
         } else if self.uri_userinfo() && self.uri_userinfo_passwordless() {
             lanes.push(mask_uri_userinfo_edits(text));
             lanes.push(mask_uri_userinfo_passwordless_edits(text));
@@ -4199,12 +4236,13 @@ mod tests {
                 );
             }
         }
-        // Adjacent lanes stay distinct: the userinfo and auth-header
-        // scanners both touch `https://` and its trailing userinfo byte.
-        let divergent = "Authorization: Bearer https://'@h";
+        // Adjacent lanes stay distinct: the userinfo mask ends where the
+        // escaped-newline DETAIL deletion starts, so one splice emits two
+        // replacement runs.
+        let divergent = "https://u:p@h\\nDETAIL:secret";
         assert_eq!(
             RuleSet::ALL.spans(divergent),
-            vec![(22, 30), (30, 31)],
+            vec![(8, 13), (13, 28)],
             "the single-stage report keeps adjacent spans separate"
         );
         // Both auth grammars report the same value span on this header, and
@@ -5754,7 +5792,7 @@ mod tests {
     fn the_fail_closed_value_is_a_fixed_point_under_every_lane() {
         for rules in [RuleSet::ALL, RuleSet::DEFAULT]
             .into_iter()
-            .chain(LogRule::ALL.into_iter().map(LogRule::rule_set))
+            .chain(LogRule::ALL.into_iter().map(RuleSet::from_rule))
         {
             assert_eq!(scrub_log_text(FAIL_CLOSED_SCRUB, rules), FAIL_CLOSED_SCRUB);
         }

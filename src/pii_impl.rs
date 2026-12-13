@@ -4472,6 +4472,209 @@ fn merge_report_passes(spans: Vec<ReportSpan>, lengths: [usize; 4]) -> Vec<Repor
     out
 }
 
+/// One recorded pass in [`scrub_pii_report_filtered`]: every candidate
+/// mapped to the original input, and only the substitutions whose candidate
+/// was not exempt. Later passes scan the output of those applied edits.
+#[derive(Default)]
+struct FilteredPass {
+    spans: Vec<ReportSpan>,
+    applied: Vec<PassEdit>,
+    skipped: [usize; KEY_FAMILY_COUNT],
+}
+
+/// Splice a recorded pass's applied edits into its own input.
+fn splice_applied_edits(text: &str, edits: &[PassEdit]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut emitted = 0;
+    for edit in edits {
+        out.push_str(&text[emitted..edit.start]);
+        out.push_str(&edit.token);
+        emitted = edit.end;
+    }
+    out.push_str(&text[emitted..]);
+    out
+}
+
+/// Filter one recorded pass and return its candidate count before exemptions.
+fn filter_recorded_pass<M, A>(
+    rec: PassRec,
+    original: &str,
+    mut map: M,
+    allow: &A,
+) -> (FilteredPass, usize)
+where
+    M: FnMut(usize, usize) -> (usize, usize),
+    A: Fn(&str) -> bool,
+{
+    let edit_count = rec.edits.len();
+    let mut filtered = FilteredPass {
+        skipped: rec.skipped,
+        ..FilteredPass::default()
+    };
+    for (edit, kind) in rec.edits.into_iter().zip(rec.kinds) {
+        let (start, end) = map(edit.start, edit.end);
+        filtered.spans.push(ReportSpan { kind, start, end });
+        if !allow(&original[start..end]) {
+            filtered.applied.push(edit);
+        }
+    }
+    (filtered, edit_count)
+}
+
+/// Run one PII pass, mapping each candidate to the original input before
+/// deciding whether it is exempt. An exempt candidate is still reported but
+/// its substitution is not applied, so it cannot hide a later pass's match.
+fn filtered_report_pass<'a, P, M, A>(
+    mid: Cow<'a, str>,
+    active: bool,
+    mut pass: P,
+    salt: &str,
+    original: &str,
+    map: M,
+    allow: &A,
+) -> (Cow<'a, str>, FilteredPass)
+where
+    P: for<'x, 'y> FnMut(&'x str, &'y str, Option<&mut PassRec>) -> Cow<'x, str>,
+    M: FnMut(usize, usize) -> (usize, usize),
+    A: Fn(&str) -> bool,
+{
+    if !active {
+        return (mid, FilteredPass::default());
+    }
+    match mid {
+        Cow::Borrowed(text) => {
+            let mut rec = PassRec::default();
+            let produced = pass(text, salt, Some(&mut rec));
+            let (filtered, edit_count) = filter_recorded_pass(rec, original, map, allow);
+            if filtered.applied.len() == edit_count {
+                return (produced, filtered);
+            }
+            let out = if filtered.applied.is_empty() {
+                Cow::Borrowed(text)
+            } else {
+                Cow::Owned(splice_applied_edits(text, &filtered.applied))
+            };
+            (out, filtered)
+        }
+        Cow::Owned(text) => {
+            let mut rec = PassRec::default();
+            let produced = pass(&text, salt, Some(&mut rec));
+            let (filtered, edit_count) = filter_recorded_pass(rec, original, map, allow);
+            if filtered.applied.len() == edit_count {
+                return match produced {
+                    Cow::Borrowed(_) => (Cow::Owned(text), filtered),
+                    Cow::Owned(out) => (Cow::Owned(out), filtered),
+                };
+            }
+            let out = if filtered.applied.is_empty() {
+                Cow::Owned(text)
+            } else {
+                Cow::Owned(splice_applied_edits(&text, &filtered.applied))
+            };
+            (out, filtered)
+        }
+    }
+}
+
+/// The shared report pipeline. `allow` reads each candidate in ORIGINAL
+/// input coordinates. The standalone report exempts nothing; a compiled
+/// redactor supplies its rule's allowlist so an exempt earlier pass cannot
+/// consume text a later, non-exempt rule needs.
+fn scrub_pii_report_filtered(
+    text: &str,
+    rules: PiiRules,
+    salt: &str,
+    allow: impl Fn(&str) -> bool,
+) -> ScrubReport {
+    let mask = rules.key_families;
+    let structured = rules.structured;
+    let (after_keys, krec) = filtered_report_pass(
+        Cow::Borrowed(text),
+        rules.keys,
+        |t, s, rec| keys_pass_impl(t, s, mask, rec),
+        salt,
+        text,
+        |start, end| (start, end),
+        &allow,
+    );
+    let mut kmap = BackMap::new(&krec.applied);
+    let (after_email, erec) = filtered_report_pass(
+        after_keys,
+        rules.email,
+        email_pass_impl,
+        salt,
+        text,
+        |start, end| (kmap.map(start), kmap.map(end)),
+        &allow,
+    );
+    let mut emap_s = BackMap::new(&erec.applied);
+    let mut kmap_s = BackMap::new(&krec.applied);
+    let (after_structured, srec) = filtered_report_pass(
+        after_email,
+        !structured.is_empty(),
+        |t, s, rec| structured_pass_impl(t, s, structured, rec),
+        salt,
+        text,
+        |start, end| {
+            let start = kmap_s.map(emap_s.map(start));
+            let end = kmap_s.map(emap_s.map(end));
+            (start, end)
+        },
+        &allow,
+    );
+    let mut smap = BackMap::new(&srec.applied);
+    let mut emap = BackMap::new(&erec.applied);
+    let mut kmap2 = BackMap::new(&krec.applied);
+    let (final_text, prec) = filtered_report_pass(
+        after_structured,
+        rules.phone,
+        phone_pass_impl,
+        salt,
+        text,
+        |start, end| {
+            let start = kmap2.map(emap.map(smap.map(start)));
+            let end = kmap2.map(emap.map(smap.map(end)));
+            (start, end)
+        },
+        &allow,
+    );
+    let final_text = final_text.into_owned();
+
+    let mut key_counts = [0usize; KEY_FAMILY_COUNT];
+    for span in &krec.spans {
+        if let SpanKind::Key(f) = span.kind {
+            key_counts[f as usize] += 1;
+        }
+    }
+    let mut structured_counts = [0usize; STRUCTURED_RULE_COUNT];
+    for span in &srec.spans {
+        if let SpanKind::Structured(r) = span.kind {
+            structured_counts[r as usize] += 1;
+        }
+    }
+    let lengths = [
+        krec.spans.len(),
+        erec.spans.len(),
+        srec.spans.len(),
+        prec.spans.len(),
+    ];
+    let mut spans = Vec::with_capacity(lengths.iter().sum());
+    spans.extend(krec.spans);
+    spans.extend(erec.spans);
+    spans.extend(srec.spans);
+    spans.extend(prec.spans);
+    let spans = merge_report_passes(spans, lengths);
+    ScrubReport {
+        text: final_text,
+        email_count: lengths[1],
+        phone_count: lengths[3],
+        key_counts,
+        structured_counts,
+        skipped_counts: krec.skipped,
+        spans,
+    }
+}
+
 /// Scrub `text` exactly as `scrub_pii` would for the same arguments,
 /// and account for every redaction: the keys substitution over the
 /// input (its spans are already input coordinates), then the email
@@ -4482,117 +4685,17 @@ fn merge_report_passes(spans: Vec<ReportSpan>, lengths: [usize; 4]) -> Vec<Repor
 /// and spans cover only ACTIVE rules; a skipped (unselected but
 /// matching) family counts in `skipped_counts` and leaves no span.
 pub fn scrub_pii_report(text: &str, rules: PiiRules, salt: &str) -> ScrubReport {
-    // The same Cow fold as `scrub_pii` (one owned string out, zero
-    // transient copies on clean input), each stage recorded.
-    let mask = rules.key_families;
-    let structured = rules.structured;
-    let mut krec = PassRec::default();
-    let mut erec = PassRec::default();
-    let mut srec = PassRec::default();
-    let mut prec = PassRec::default();
-    let after_keys = fold_stage(
-        Cow::Borrowed(text),
-        rules.keys,
-        |t, s| keys_pass_impl(t, s, mask, Some(&mut krec)),
-        salt,
-    );
-    let after_email = fold_stage(
-        after_keys,
-        rules.email,
-        |t, s| email_pass_impl(t, s, Some(&mut erec)),
-        salt,
-    );
-    let after_structured = fold_stage(
-        after_email,
-        !structured.is_empty(),
-        |t, s| structured_pass_impl(t, s, structured, Some(&mut srec)),
-        salt,
-    );
-    let final_text = fold_stage(
-        after_structured,
-        rules.phone,
-        |t, s| phone_pass_impl(t, s, Some(&mut prec)),
-        salt,
-    )
-    .into_owned();
-    let mut key_counts = [0usize; KEY_FAMILY_COUNT];
-    for kind in &krec.kinds {
-        if let SpanKind::Key(f) = kind {
-            key_counts[*f as usize] += 1;
-        }
-    }
-    let mut structured_counts = [0usize; STRUCTURED_RULE_COUNT];
-    for kind in &srec.kinds {
-        if let SpanKind::Structured(r) = kind {
-            structured_counts[*r as usize] += 1;
-        }
-    }
-    let mut spans: Vec<ReportSpan> = Vec::with_capacity(
-        krec.edits.len() + erec.edits.len() + srec.edits.len() + prec.edits.len(),
-    );
-    for (e, kind) in krec.edits.iter().zip(krec.kinds.iter()) {
-        spans.push(ReportSpan {
-            kind: *kind,
-            start: e.start,
-            end: e.end,
-        });
-    }
-    // One sweep per pass: every span stream is left-to-right, every map
-    // monotone — O(edits + spans), never O(edits × spans).
-    let mut kmap = BackMap::new(&krec.edits);
-    for e in &erec.edits {
-        spans.push(ReportSpan {
-            kind: SpanKind::Email,
-            start: kmap.map(e.start),
-            end: kmap.map(e.end),
-        });
-    }
-    // The structured pass runs on the email pass's output: its spans map
-    // back through email, then through keys — the same two-hop shape the
-    // phone pass has always needed, one stage earlier.
-    let mut emap_s = BackMap::new(&erec.edits);
-    let mut kmap_s = BackMap::new(&krec.edits);
-    for (e, kind) in srec.edits.iter().zip(srec.kinds.iter()) {
-        let s1 = emap_s.map(e.start);
-        let e1 = emap_s.map(e.end);
-        spans.push(ReportSpan {
-            kind: *kind,
-            start: kmap_s.map(s1),
-            end: kmap_s.map(e1),
-        });
-    }
-    let mut smap = BackMap::new(&srec.edits);
-    let mut emap = BackMap::new(&erec.edits);
-    let mut kmap2 = BackMap::new(&krec.edits);
-    for e in &prec.edits {
-        let s3 = smap.map(e.start);
-        let e3 = smap.map(e.end);
-        let s2 = emap.map(s3);
-        let e2 = emap.map(e3);
-        spans.push(ReportSpan {
-            kind: SpanKind::Phone,
-            start: kmap2.map(s2),
-            end: kmap2.map(e2),
-        });
-    }
-    let spans = merge_report_passes(
-        spans,
-        [
-            krec.edits.len(),
-            erec.edits.len(),
-            srec.edits.len(),
-            prec.edits.len(),
-        ],
-    );
-    ScrubReport {
-        text: final_text,
-        email_count: erec.edits.len(),
-        phone_count: prec.edits.len(),
-        key_counts,
-        structured_counts,
-        skipped_counts: krec.skipped,
-        spans,
-    }
+    scrub_pii_report_filtered(text, rules, salt, |_| false)
+}
+
+/// [`scrub_pii_report`] with a compiled redactor's exemption predicate.
+pub(crate) fn scrub_pii_report_with_allowlist(
+    text: &str,
+    rules: PiiRules,
+    salt: &str,
+    allow: impl Fn(&str) -> bool,
+) -> ScrubReport {
+    scrub_pii_report_filtered(text, rules, salt, allow)
 }
 
 /// Scrub `text` exactly as [`scrub_pii`] would for the same arguments,

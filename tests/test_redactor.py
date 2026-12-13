@@ -1031,16 +1031,15 @@ def test_builtin_preset_allowlists_and_refusals() -> None:
         )
 
 
-def test_log_preset_keeps_the_documented_single_stage_semantics() -> None:
-    # The preset scans the original text once, so the userinfo and auth-header
-    # lanes report adjacent spans that splice to `******@h`; `scrub_log_text`
-    # applies its passes in order and consumes the whole token. `docs/api.md`
-    # documents the divergence.
+def test_log_preset_scans_once_where_the_chain_iterates() -> None:
+    # The preset scans the original text once, so the userinfo mask and the
+    # escaped-newline DETAIL deletion are two adjacent spans and each gets its
+    # own replacement; `scrub_log_text` masks the userinfo first and its next
+    # round deletes the remainder. `docs/api.md` documents the divergence.
     redactor = tors.CompiledRedactor([tors.Rule.builtin("family", "log:all")])
-    divergent = "Authorization: Bearer https://'@h"
-    assert redactor.scrub(divergent) == "Authorization: Bearer ******@h"
-    assert tors.scrub_log_text(divergent, rules="all") == "Authorization: Bearer ***"
-    assert redactor.scrub("Authorization: Bearer ******@h") == "Authorization: Bearer ***"
+    divergent = "https://u:p@h\\nDETAIL:secret"
+    assert redactor.scrub(divergent) == "https://******"
+    assert tors.scrub_log_text(divergent, rules="all") == "https://***"
 
 
 def test_builtin_auth_headers_applies_the_guarded_bare_scheme_contract() -> None:
@@ -1348,6 +1347,36 @@ def test_log_builtins_match_the_scrub_chain_on_composite_text(
                 composite_spans,
                 text,
             )
+
+
+@pytest.mark.parametrize(
+    "allow_exact",
+    [(), ("status-secret", "ab1234")],
+    ids=["unfiltered", "with-exemptions"],
+)
+@given(pieces=_COMPOSITE_LOG_TEXT)
+@settings(max_examples=100, deadline=None)
+def test_log_all_preset_matches_its_expanded_builtin_rules(
+    pieces: list[str], allow_exact: tuple[str, ...]
+) -> None:
+    """The fused preset and its individual rules resolve the same spans."""
+    text = "".join(pieces)
+    preset = tors.CompiledRedactor(
+        [tors.Rule.builtin("family", "log:all", allow_exact=allow_exact)]
+    )
+    expanded = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(name, f"log:{name}", allow_exact=allow_exact)
+            for name in tors.LOG_RULES_ALL
+        ]
+    )
+
+    assert preset.scrub(text) == expanded.scrub(text), text
+    preset_spans = preset.find_spans(text)
+    expanded_spans = expanded.find_spans(text)
+    assert [(s["start"], s["end"]) for s in preset_spans] == [
+        (s["start"], s["end"]) for s in expanded_spans
+    ], text
 
 
 def test_composite_log_builtins_single_pass_diverges_from_ordered_chain() -> None:

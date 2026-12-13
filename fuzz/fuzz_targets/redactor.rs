@@ -49,7 +49,7 @@
 //! Fixed cells run each iteration as well: the **assembled preset pipeline**
 //! (one literal rule beside all seven namespace presets in one redactor), the
 //! **non-retriggering idempotence** lane, the checked `max_spans` budget (the
-//! exact count succeeds, one below it errors — never a silent truncation), the
+//! exact count succeeds, one below it errors; never a silent truncation), the
 //! key-matcher agreement above, and the **input-cap** lane (the exact scalar
 //! count accepts, one fewer refuses under both policies,
 //! `LimitPolicy::Redact` answers only the bounded-work limits, and every span

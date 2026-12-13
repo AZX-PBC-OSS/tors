@@ -3628,15 +3628,14 @@ independently and `CompiledRedactor` unions overlapping spans in one pass, and
 a `log:`/`secret:`/`pii:` preset does the same for its whole family as ONE
 rule. `scrub_log_text` applies rules in canonical ordered passes over each
 pass's output instead, so multi-rule interactions can resolve differently
-across the two surfaces. For example, on `Authorization: Bearer https://'@h`
-the `log:all` preset reports the adjacent `https://` and `'` spans and splices
-them to `Authorization: Bearer ******@h`, while
-`scrub_log_text(..., rules="all")` masks the userinfo first and then lets
-`auth_headers` consume the whole token, answering
-`Authorization: Bearer ***`. When composing built-in `log:*` rules or the
-`log:` presets where one redaction can expose another match (for example, a
-credential inside a URI query string adjacent to userinfo), use
-`scrub_log_text` directly: it iterates to a fixed point in one call.
+across the two surfaces. For example, on `https://u:p@h\nDETAIL:secret`
+(an escaped newline) the `log:all` preset reports the userinfo mask and the
+DETAIL deletion as two adjacent spans and splices both, answering
+`https://******`, while `scrub_log_text(..., rules="all")` masks the
+userinfo first and its next round deletes the whole remainder, answering
+`https://***`. When composing built-in `log:*` rules or the `log:` presets
+where one redaction can expose another match, use `scrub_log_text` directly:
+it iterates to a fixed point in one call.
 
 ### The rule mapping
 
@@ -3771,9 +3770,10 @@ as ONE rule against the 256-rule budget, attributes every match to the rule's
 `name` and `label`, and applies the rule's `allow_prefixes` / `allow_exact` /
 `allow_case_insensitive` and `replace` to each match. Invented aliases such as
 `"log:none"`, `"secret:structured"`, or the bare `"default"` are refused by
-every surface. A preset scans the stage input once in the single pass
+every surface. A log preset scans the stage input once in the single pass
 described above; it does not run `scrub_log_text`'s ordered chain or its
-fixed-point rounds.
+fixed-point rounds. The PII presets retain the PII pipeline's own internal
+pass ordering.
 
 ```python
 import tors

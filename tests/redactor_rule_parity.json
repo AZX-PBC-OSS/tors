@@ -413,12 +413,81 @@
       "scrub": "Bearer trusted-token-1234567890 Bearer ***"
     },
     {
+      "name": "builtin-preset-an-exempt-full-userinfo-does-not-hide-its-password",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "log:all",
+          "allow_exact": ["u:p"]
+        }
+      ],
+      "text": "https://u:p@h",
+      "scrub": "https://u:***@h"
+    },
+    {
+      "name": "builtin-preset-an-exempt-key-does-not-hide-an-email",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:default",
+          "allow_exact": ["AKIAABCDEFGHIJKLMNOP"]
+        }
+      ],
+      "text": "mail AKIAABCDEFGHIJKLMNOP@example.com",
+      "scrub": "mail ***"
+    },
+    {
+      "name": "builtin-preset-an-exempt-email-does-not-hide-a-card",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:all",
+          "allow_exact": ["4111111111111111@example.com"]
+        }
+      ],
+      "text": "4111111111111111@example.com",
+      "scrub": "***@example.com"
+    },
+    {
+      "name": "builtin-preset-an-exempt-email-does-not-hide-a-phone-number",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:all",
+          "allow_exact": ["415-555-2671@example.com"]
+        }
+      ],
+      "text": "415-555-2671@example.com",
+      "scrub": "***@example.com"
+    },
+    {
       "name": "combined-literals-presets-allowlists-and-stages",
       "rules": [
         {
           "kind": "literals",
           "name": "tenant",
           "literals": ["acme-console", "console-token"]
+        },
+        {
+          "kind": "prefix",
+          "name": "prefix",
+          "prefixes": ["ops-"],
+          "min_tail": 4
+        },
+        {
+          "kind": "segment",
+          "name": "segment",
+          "segments": [{ "kind": "literal", "value": "segment-secret" }]
+        },
+        {
+          "kind": "context",
+          "name": "context",
+          "phrases": ["employee"],
+          "value_segments": [{ "kind": "literal", "value": "context-secret" }]
         },
         { "kind": "builtin", "name": "log", "builtin": "log:all" },
         {
@@ -436,27 +505,33 @@
           "stage": 1
         }
       ],
-      "text": "tenant acme-console-token-01 sees Bearer status-secret commit 0123456789abcdef0123456789abcdef01234567 card 4111111111111111 mail ops@acme.example recovery_code=trusted-code recovery_code=other-code",
-      "scrub": "tenant ***-01 sees Bearer *** commit *** card *** mail *** recovery_code=trusted-code recovery_code=***",
+      "text": "tenant acme-console-token-01 sees Bearer status-secret commit 0123456789abcdef0123456789abcdef01234567 card 4111111111111111 mail ops@acme.example recovery_code=trusted-code recovery_code=other-code ops-abcdef segment-secret employee: context-secret",
+      "scrub": "tenant ***-01 sees Bearer *** commit *** card *** mail *** recovery_code=trusted-code recovery_code=*** *** *** employee: ***",
       "spans": [
         { "start": 7, "end": 25, "rule": "tenant", "label": "tenant" },
         { "start": 41, "end": 54, "rule": "log", "label": "log" },
         { "start": 62, "end": 102, "rule": "secrets", "label": "secrets label" },
         { "start": 108, "end": 124, "rule": "pii", "label": "pii" },
         { "start": 130, "end": 146, "rule": "pii", "label": "pii" },
-        { "start": 174, "end": 198, "rule": "kv", "label": "kv" }
+        { "start": 174, "end": 198, "rule": "kv", "label": "kv" },
+        { "start": 199, "end": 209, "rule": "prefix", "label": "prefix" },
+        { "start": 210, "end": 224, "rule": "segment", "label": "segment" },
+        { "start": 225, "end": 249, "rule": "context", "label": "context" }
       ],
-      "report_counts": { "tenant": 1, "log": 1, "secrets": 1, "pii": 2, "kv": 1 },
+      "report_counts": { "tenant": 1, "prefix": 1, "segment": 1, "context": 1, "log": 1, "secrets": 1, "pii": 2, "kv": 1 },
       "contains": true,
       "fold_mode": "nfkc_invisible",
-      "scrub_folded": "tenant ***-01 sees Bearer *** commit *** card *** mail *** recovery_code=trusted-code recovery_code=***",
+      "scrub_folded": "tenant ***-01 sees Bearer *** commit *** card *** mail *** recovery_code=trusted-code recovery_code=*** *** *** employee: ***",
       "spans_folded": [
         { "start": 7, "end": 25, "rule": "tenant", "label": "tenant" },
         { "start": 41, "end": 54, "rule": "log", "label": "log" },
         { "start": 62, "end": 102, "rule": "secrets", "label": "secrets label" },
         { "start": 108, "end": 124, "rule": "pii", "label": "pii" },
         { "start": 130, "end": 146, "rule": "pii", "label": "pii" },
-        { "start": 174, "end": 198, "rule": "kv", "label": "kv" }
+        { "start": 174, "end": 198, "rule": "kv", "label": "kv" },
+        { "start": 199, "end": 209, "rule": "prefix", "label": "prefix" },
+        { "start": 210, "end": 224, "rule": "segment", "label": "segment" },
+        { "start": 225, "end": 249, "rule": "context", "label": "context" }
       ],
       "contains_folded": true
     },

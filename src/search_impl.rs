@@ -4621,7 +4621,7 @@ mod tests {
 
     /// The test-side splice of a match list: gaps verbatim, each span replaced
     /// by its pattern's value — or, with `mask`, by the pinned mask rule, so
-    /// both replace spellings' answers can be re-derived from the oracle's
+    /// the map-based replace spellings' answers can be re-derived from the oracle's
     /// spans.
     fn splice_spans(
         text: &str,

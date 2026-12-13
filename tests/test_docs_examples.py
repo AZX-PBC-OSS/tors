@@ -872,11 +872,9 @@ class TestCompiledRedactorExamples:
             "Bearer *** card ***"
         )
         preset = tors.CompiledRedactor([tors.Rule.builtin("family", "log:all")])
-        divergent = "Authorization: Bearer https://'@h"
-        assert preset.scrub(divergent) == "Authorization: Bearer ******@h"
-        assert tors.scrub_log_text(divergent, rules="all") == (
-            "Authorization: Bearer ***"
-        )
+        divergent = "https://u:p@h\\nDETAIL:secret"
+        assert preset.scrub(divergent) == "https://******"
+        assert tors.scrub_log_text(divergent, rules="all") == "https://***"
 
     def test_token_salt_goldens(self) -> None:
         def build(salt: str | None) -> str:

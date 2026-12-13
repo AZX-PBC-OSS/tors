@@ -61,9 +61,9 @@ test("docs builtin namespace presets select a whole family as one rule", () => {
 
   const preset = CompiledRedactor.fromRules([Rule.builtin("family", "log:all")]);
   try {
-    const divergent = "Authorization: Bearer https://'@h";
-    assert.equal(preset.scrub(divergent), "Authorization: Bearer ******@h");
-    assert.equal(scrubLogText(divergent, "all"), "Authorization: Bearer ***");
+    const divergent = "https://u:p@h\\nDETAIL:secret";
+    assert.equal(preset.scrub(divergent), "https://******");
+    assert.equal(scrubLogText(divergent, "all"), "https://***");
   } finally {
     preset.free();
   }

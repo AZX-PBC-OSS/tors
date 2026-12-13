@@ -227,12 +227,12 @@ and `pii:all`. A preset counts as ONE rule against the rule budget, reports
 every match under its own `name` and `label`, and applies its allowlists and
 `replace` to each match. An invented alias (`log:none`, `secret:structured`,
 or the bare `default`) is an `invalid_rule` refusal whose message names the
-accepted set. A preset scans the stage input once in `CompiledRedactor`'s
+accepted set. A log preset scans the stage input once in `CompiledRedactor`'s
 single pass; it does not run `scrubLogText`'s ordered chain or its
-fixed-point rounds, so on `Authorization: Bearer https://'@h` the `log:all`
-preset answers `Authorization: Bearer ******@h` where
-`scrubLogText(text, "all")` answers
-`Authorization: Bearer ***`.
+fixed-point rounds, so on `https://u:p@h\nDETAIL:secret` (an escaped
+newline) the `log:all` preset splices the adjacent userinfo and DETAIL spans
+and answers `https://******`, where `scrubLogText(text, "all")` masks the
+userinfo first and then deletes the remainder, answering `https://***`.
 
 ```ts
 import { CompiledRedactor } from "@azx-pbc/tors";

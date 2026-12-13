@@ -1131,16 +1131,13 @@ test("maxInputChars short-circuits oversized text before any WASM copy", () => {
 });
 
 /**
- * The external-memory and RSS growth of one uncapped scrub larger than the 32 MiB
- * probe, measured in a fresh process.
+ * The external-memory and RSS growth of one uncapped 48 MiB scrub in a fresh process.
  *
- * The probe that observes the WASM copy has to be shown capable of seeing it. In this
- * process the compiled module is a single linear-memory instance whose earlier scans
- * leave grown pages reusable, so the same copy can report a smaller delta depending on
- * what ran before it. A fresh process starts at the initial heap, which makes the
- * measurement deterministic, and the copy is larger than the probe so the measured
- * growth keeps headroom above the assertion even if a build leaves some initial free
- * heap.
+ * This process's compiled module is a single linear-memory instance whose earlier
+ * scans leave grown pages reusable, so an in-process control can report a smaller
+ * delta depending on what ran before it. A fresh process starts at the initial heap,
+ * and the larger copy keeps headroom above the 32 MiB assertion even if a build
+ * leaves some initial free heap.
  */
 function freshProcessCopyGrowth() {
   const script = `
@@ -1214,15 +1211,15 @@ test("maxInputChars refuses oversized text without growing WASM linear memory", 
             `pre-WASM short-circuit grew RSS by ${(shortCircuitRss / MiB).toFixed(1)} MiB`,
           );
 
-          // Positive control: crossing into WASM with a copy larger than this probe
-          // grows external memory and RSS by at least 32 MiB. It runs in a fresh
+          // Positive control: crossing into WASM with a larger copy grows external
+          // memory and RSS by at least 32 MiB. It runs in a fresh
           // process, because the compiled module is one linear-memory instance: pages
           // earlier scans left grown and reusable shrink this delta depending on what
           // ran before, which makes the same measurement flaky here.
           const control = freshProcessCopyGrowth();
           assert.ok(
             control.length >= huge.length,
-            "the control redacted fewer bytes than this probe",
+            "the control copied less text than the oversized input",
           );
           assert.ok(
             control.external >= 32 * MiB,
@@ -2193,14 +2190,15 @@ test("builtin presets select a whole family as one rule", () => {
       );
     },
   );
-  // The single-stage preset keeps two adjacent spans where the ordered chain
-  // consumes the whole token, as the docs record.
+  // The single-stage preset splices two adjacent spans where the ordered
+  // chain masks the userinfo first and deletes the remainder, as the docs
+  // record.
   withHandle(
     CompiledRedactor.fromRules([Rule.builtin("family", "log:all")]),
     (redactor) => {
-      const divergent = "Authorization: Bearer https://'@h";
-      assert.equal(redactor.scrub(divergent), "Authorization: Bearer ******@h");
-      assert.equal(scrubLogText(divergent, "all"), "Authorization: Bearer ***");
+      const divergent = "https://u:p@h\\nDETAIL:secret";
+      assert.equal(redactor.scrub(divergent), "https://******");
+      assert.equal(scrubLogText(divergent, "all"), "https://***");
     },
   );
   // The refusal names the accepted preset set, and an invented alias is never
