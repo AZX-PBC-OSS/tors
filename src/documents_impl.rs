@@ -165,9 +165,12 @@ use self::zip::{audit_oxide_container, sniff_zip_bounded, sniff_zip_parts};
 pub use self::html::{html_extract, html_extract_cow, html_title};
 pub use self::macros::{has_macros, has_macros_reader};
 pub use self::pages::{
-    is_no_geometry_format, page_geometry, page_geometry_cow, page_images, page_images_cow,
-    page_layout, page_layout_cow, page_layout_with_analysis, page_layout_with_analysis_cow,
-    page_tables, page_tables_cow, page_text_chars, page_text_chars_cow, probe_geometry_capability,
+    is_no_geometry_format, page_geometry, page_geometry_cow, page_geometry_with_max_pages,
+    page_geometry_with_max_pages_cow, page_images, page_images_cow, page_layout, page_layout_cow,
+    page_layout_with_analysis, page_layout_with_analysis_and_max_pages,
+    page_layout_with_analysis_and_max_pages_cow, page_layout_with_analysis_cow,
+    page_layout_with_max_pages, page_layout_with_max_pages_cow, page_tables, page_tables_cow,
+    page_text_chars, page_text_chars_cow, probe_geometry_capability,
     probe_geometry_capability_with_container, provisional_geometry_read_ceiling,
     provisional_geometry_read_ceiling_with_container,
 };

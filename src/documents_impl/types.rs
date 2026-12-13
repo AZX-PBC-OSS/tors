@@ -176,9 +176,9 @@ pub enum DocumentError {
         format: &'static str,
         backend: &'static str,
     },
-    /// The `pages=` selection is invalid for this conversion: a non-PDF
-    /// format, the `anydoc` PDF lane, or (from `pdf_impl`) an out-of-range
-    /// or empty selection.
+    /// The `pages=` selection or `max_pages=` ceiling is invalid for this
+    /// conversion: a non-PDF format, the `anydoc` PDF lane, an over-limit
+    /// page count, or (from `pdf_impl`) an out-of-range or empty selection.
     Pages(String),
     /// `exclude_tags=` was given for a non-HTML conversion. The HTML lane
     /// is the only one with an element tree to exclude from, so on any

@@ -1598,6 +1598,266 @@ class TestPdfPageSelectionAndCeilingArguments:
         )
 
 
+class TestPdfInspectionPageCeilings:
+    """The pre-inspection ``max_pages=`` ceiling on the three inspection
+    surfaces: ``pdf_classify`` and ``page_layout`` charge the NORMALIZED
+    ``pages=`` selection, ``page_geometry`` has no ``pages=`` at all and
+    charges the document's total page count. All three refuse over-limit
+    documents with the extraction family's byte-pinned plain ``ValueError``,
+    and the argument itself is validated last, under the GIL. The
+    damaged-first-page check below proves pre-read refusal behaviourally for
+    ``pdf_classify`` and ``page_layout``; ``page_geometry`` deliberately
+    converts per-page read errors to ``None``, so its pre-read placement is a
+    code invariant in ``page_geometry_with_max_pages``."""
+
+    @staticmethod
+    def _inspection_surfaces() -> tuple[typing.Callable[..., object], ...]:
+        return (pdf_classify, page_layout, page_geometry)
+
+    def test_the_ceiling_admits_at_and_above_the_count_and_refuses_below(self) -> None:
+        """A budget at or above the count changes nothing (50,000 and 100,000
+        included: the document's own cap stays the independent limit); one
+        below it raises the shared message with no engine prefix."""
+        blob = generate_pdf_mixed()
+        classified = pdf_classify(data=blob)
+        laid_out = page_layout(data=blob)
+        geometry = page_geometry(data=blob)
+        assert len(classified.page_kinds) == 2, "the fixture must be two pages"
+        for budget in (2, 3, 50_000, 100_000):
+            assert pdf_classify(data=blob, max_pages=budget).page_kinds == (
+                classified.page_kinds
+            )
+            assert page_layout(data=blob, max_pages=budget) == laid_out
+            assert page_geometry(data=blob, max_pages=budget) == geometry
+
+        for call in self._inspection_surfaces():
+            with pytest.raises(ValueError) as raised:
+                call(data=blob, max_pages=1)
+            assert str(raised.value) == (
+                "PDF extraction count 2 exceeds the max_pages ceiling of 1"
+            )
+            assert "Invalid PDF" not in str(raised.value)
+
+    def test_the_selection_surfaces_charge_the_normalized_selection(self) -> None:
+        """Repeats and caller order collapse before the charge, so
+        ``pages=[0, 0, 1]`` is two pages against a budget of two, and one
+        page fits a budget of one inside a two-page document."""
+        blob = generate_pdf_mixed()
+        classified = pdf_classify(data=blob, pages=[0, 0, 1], max_pages=2).pages
+        assert [page.page_index for page in classified] == [0, 1]
+        laid_out = page_layout(data=blob, pages=[0, 0, 1], max_pages=2)
+        assert [entry.page_index for entry in laid_out] == [0, 1]
+        classified_one = pdf_classify(data=blob, pages=1, max_pages=1).pages
+        assert [page.page_index for page in classified_one] == [1]
+        laid_out_one = page_layout(data=blob, pages=1, max_pages=1)
+        assert [entry.page_index for entry in laid_out_one] == [1]
+
+        for call in (pdf_classify, page_layout):
+            with pytest.raises(ValueError) as raised:
+                call(data=blob, pages=[0, 0, 1], max_pages=1)
+            assert str(raised.value) == (
+                "PDF extraction count 2 exceeds the max_pages ceiling of 1"
+            )
+
+    def test_a_small_selection_on_a_large_document_charges_only_the_selection(self) -> None:
+        """The selection budget stays independent of the physical page count
+        on a large document; geometry, which has no selection, still charges
+        that total count."""
+        blob = generate_pdf_pages(1_000)
+        assert pdf_page_count(data=blob) == 1_000
+
+        classified = pdf_classify(data=blob, pages=[999], max_pages=1)
+        assert classified.page_count == 1_000
+        assert [page.page_index for page in classified.pages] == [999]
+        laid_out = page_layout(data=blob, pages=[999], max_pages=1)
+        assert [entry.page_index for entry in laid_out] == [999]
+
+        with pytest.raises(ValueError) as raised:
+            page_geometry(data=blob, max_pages=999)
+        assert str(raised.value) == (
+            "PDF extraction count 1000 exceeds the max_pages ceiling of 999"
+        )
+
+    def test_the_selection_refusals_precede_the_ceiling(self) -> None:
+        """The ceiling is charged after the selection resolves, so an empty
+        selection and an out-of-range index keep their byte-pinned messages
+        rather than reporting the budget."""
+        blob = generate_pdf_mixed()
+        for call in (pdf_classify, page_layout):
+            with pytest.raises(ValueError) as raised:
+                call(data=blob, pages=[], max_pages=1)
+            assert str(raised.value) == (
+                "pages= selected no pages: pass None for the whole document"
+            )
+            with pytest.raises(ValueError) as raised:
+                call(data=blob, pages=[0, 2], max_pages=1)
+            assert str(raised.value) == (
+                "page index 2 is out of range for a 2-page document (pages= is 0-based)"
+            )
+
+    def test_classify_and_layout_refuse_before_the_first_page_is_read(self) -> None:
+        """On ``pdf_classify`` and ``page_layout``, a damaged first page
+        cannot mask the ceiling: the budgeted call reports the budget while
+        the unbudgeted control reaches the damage, proving refusal runs
+        before page reads.
+
+        ``page_geometry`` deliberately converts per-page read errors to
+        ``None`` rather than raising, so the same damaged fixture confirms
+        its over-limit refusal and unbudgeted ``[None, None]`` output while
+        pre-read placement itself remains a code invariant in
+        ``page_geometry_with_max_pages``."""
+        blob = pdf_from_objects(
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+                b"null",
+                b"null",
+            ]
+        )
+        assert pdf_page_count(data=blob) == 2
+
+        for call in (pdf_classify, page_layout):
+            with pytest.raises(ValueError) as raised:
+                call(data=blob, max_pages=1)
+            assert str(raised.value) == (
+                "PDF extraction count 2 exceeds the max_pages ceiling of 1"
+            )
+            with pytest.raises(ValueError) as raised:
+                call(data=blob)
+            assert str(raised.value).startswith("Invalid PDF:"), (
+                f"the unbudgeted control must reach the damage: {raised.value}"
+            )
+
+        with pytest.raises(ValueError) as raised:
+            page_geometry(data=blob, max_pages=1)
+        assert str(raised.value) == (
+            "PDF extraction count 2 exceeds the max_pages ceiling of 1"
+        )
+        assert page_geometry(data=blob) == [None, None]
+
+    def test_a_zero_page_document_fits_every_positive_budget(self) -> None:
+        empty = generate_pdf_zero_pages()
+        assert pdf_classify(data=empty, max_pages=1).page_kinds == []
+        assert page_layout(data=empty, max_pages=1) == []
+        assert page_geometry(data=empty, max_pages=1) == []
+
+    def test_max_pages_refuses_bad_values_under_the_gil(self) -> None:
+        """A bool or non-int is a ``TypeError`` and a non-positive or
+        oversized int a ``ValueError``, both naming ``max_pages`` and both
+        raised before the bytes are parsed (junk bytes prove no read ran)."""
+        for call in self._inspection_surfaces():
+            for bad in (True, False, 1.5, "2", b"2"):
+                with pytest.raises(TypeError, match="max_pages"):
+                    call(data=b"junk bytes", max_pages=bad)
+            for bad in (0, -1):
+                with pytest.raises(ValueError, match="max_pages must be positive"):
+                    call(data=b"junk bytes", max_pages=bad)
+            with pytest.raises(ValueError, match="max_pages .* is too large"):
+                call(data=b"junk bytes", max_pages=2**70)
+
+    def test_max_pages_is_validated_after_the_other_options(self) -> None:
+        """The trailing option cannot jump ahead of source, lane, flag,
+        selection, or byte-budget refusals. A valid but over-limit ceiling
+        also cannot mask the PDF lane's sequenced zero-byte-budget refusal."""
+        blob = generate_pdf_mixed()
+        for call in self._inspection_surfaces():
+            with pytest.raises(ValueError, match="either path or data"):
+                call("also-a-path.pdf", data=blob, max_pages=0)
+            with pytest.raises(ValueError, match="cannot serve"):
+                call(data=blob, backend="anydoc", max_pages=0)
+            with pytest.raises(ValueError, match="max_bytes must be positive"):
+                call(data=blob, max_bytes=0, max_pages=1)
+
+        # The PDF-only family refuses a zero byte budget at the binding,
+        # ahead of max_pages. The geometry surfaces defer that zero value to
+        # the core, so an independently invalid max_pages reports first.
+        with pytest.raises(ValueError, match="max_bytes must be positive"):
+            pdf_classify(data=blob, max_bytes=0, max_pages=0)
+        for call in (page_layout, page_geometry):
+            with pytest.raises(ValueError, match="max_pages must be positive"):
+                call(data=blob, max_bytes=0, max_pages=0)
+
+        with pytest.raises(TypeError, match="treat_invisible_text_as_scanned"):
+            pdf_classify(
+                data=blob,
+                treat_invisible_text_as_scanned=None,
+                max_pages=0,
+            )
+        with pytest.raises(ValueError, match="selected no pages"):
+            page_layout(data=blob, pages=[], max_pages=0)
+
+    def test_the_encrypted_door_precedes_the_page_ceiling(self) -> None:
+        """Opening and authenticating the PDF precedes counting its pages:
+        an over-limit budget must not reveal the count of a locked document
+        or replace the wrong-password error."""
+        import io
+
+        from pypdf import PdfWriter
+
+        writer = PdfWriter()
+        writer.append(io.BytesIO(generate_pdf_mixed()))
+        writer.encrypt(user_password="torque", algorithm="RC4-128")
+        locked = io.BytesIO()
+        writer.write(locked)
+        blob = locked.getvalue()
+        assert pdf_page_count(data=blob, password="torque") == 2
+
+        for call in self._inspection_surfaces():
+            with pytest.raises(ValueError, match="encrypted and requires a password"):
+                call(data=blob, max_pages=1)
+            with pytest.raises(ValueError, match="did not unlock"):
+                call(data=blob, password="not-the-password", max_pages=1)
+
+    def test_trailing_positional_calls_keep_their_meaning(self) -> None:
+        """``max_pages=`` is appended on all three surfaces, so every
+        pre-existing positional spelling keeps binding the same arguments, and
+        the appended slot binds ``max_pages``."""
+        blob = generate_pdf_mixed()
+        expected_kinds = pdf_classify(data=blob, pages=[1]).page_kinds
+        assert (
+            pdf_classify(None, blob, None, "auto", None, False, [1]).page_kinds
+            == expected_kinds
+        )
+        assert (
+            pdf_classify(None, blob, None, "auto", None, False, [1], 1).page_kinds
+            == expected_kinds
+        )
+        expected_layout = page_layout(data=blob, pages=[1])
+        assert page_layout(None, blob, None, None, "auto", [1], None) == expected_layout
+        assert page_layout(None, blob, None, None, "auto", [1], None, 1) == expected_layout
+        expected_geometry = page_geometry(data=blob)
+        assert page_geometry(None, blob, None, None, "auto", None) == expected_geometry
+        assert page_geometry(None, blob, None, None, "auto", None, 2) == expected_geometry
+
+    def test_aio_carries_the_ceiling_through_the_thread_hop(self) -> None:
+        """Both aio modules forward ``max_pages=`` unchanged: the budgeted
+        answer equals the sync one, and the over-limit refusal survives the
+        thread hop as the same plain ``ValueError``."""
+        from tors_documents import aio as payload_aio
+
+        from tors.documents import aio as shim_aio
+
+        blob = generate_pdf_mixed()
+        expected_kinds = pdf_classify(data=blob).page_kinds
+        for aio_module in (payload_aio, shim_aio):
+            assert (
+                asyncio.run(aio_module.pdf_classify(data=blob, max_pages=2)).page_kinds
+                == expected_kinds
+            )
+            assert len(asyncio.run(aio_module.page_layout(data=blob, max_pages=2))) == 2
+            assert len(asyncio.run(aio_module.page_geometry(data=blob, max_pages=2))) == 2
+            for call in (
+                aio_module.pdf_classify,
+                aio_module.page_layout,
+                aio_module.page_geometry,
+            ):
+                with pytest.raises(ValueError) as raised:
+                    asyncio.run(call(data=blob, max_pages=1))
+                assert str(raised.value) == (
+                    "PDF extraction count 2 exceeds the max_pages ceiling of 1"
+                )
+
+
 class TestPdfColumnEvidence:
     """The column evidence as a Python value: `ColumnLayout` equality and
     repr, `PageClassification.columns` agreeing with `PageLayout.columns` for

@@ -808,6 +808,73 @@ class TestPageGeometry:
         assert sorted(map(repr, results)) == sorted(map(repr, expected))
 
 
+# --- the pre-inspection page ceiling on the geometry lane -----------------------
+
+
+class TestPageInspectionCeilingIsPdfOnly:
+    """``max_pages=`` on ``page_geometry``/``page_layout`` is strictly
+    PDF-only: a page index cannot name a section, slide, or worksheet, so any
+    other row refuses the ceiling with the same typed ``ValueError`` that
+    ``pages=`` carries. The refusal sits after the capability and
+    password-kind refusals and before the ``max_bytes`` zero check and the
+    engine dispatch, so it fires on every row without the bytes being read.
+    Both probes share the spine, so one class covers them."""
+
+    @staticmethod
+    def _probes() -> tuple[Callable[..., object], ...]:
+        return (page_geometry, page_layout)
+
+    def test_max_pages_is_pdf_only_refused_on_every_non_pdf_row(self) -> None:
+        for kind in ("docx_rich", "pptx_rich", "xlsx", "html_rich"):
+            expected = f'max_pages= applies to PDF documents only, not "{kind.split("_")[0]}"'
+            for probe in self._probes():
+                with pytest.raises(ValueError) as raised:
+                    probe(data=ENGINES_CORPUS[kind], max_pages=1)
+                assert str(raised.value) == expected, kind
+
+    def test_the_no_geometry_zero_read_rows_refuse_without_reading(self) -> None:
+        """An explicit ``format=`` on the no-geometry row answers ``[None]``
+        without touching the bytes; the ceiling refusal still fires there, so
+        a row whose contents are never read cannot slip past it."""
+        for name in ("html", "csv", "rtf", "epub", "odt", "ods", "odp", "msg"):
+            expected = f'max_pages= applies to PDF documents only, not "{name}"'
+            for probe in self._probes():
+                with pytest.raises(ValueError) as raised:
+                    probe(data=b"", format=name, max_pages=1)
+                assert str(raised.value) == expected, name
+        # the same rows with no budget still take the zero-read door
+        assert page_geometry(data=b"", format="html") == [None]
+        assert len(page_layout(data=b"", format="msg")) == 1
+
+    def test_the_capability_and_password_refusals_keep_precedence(self) -> None:
+        """Invalid ``max_pages`` values fail under the GIL before PDF-only
+        applicability; a valid ceiling reports after the lane's capability
+        refusal and the password-kind refusal, and before the ``max_bytes``
+        zero check."""
+        docx = ENGINES_CORPUS["docx_rich"]
+        with pytest.raises(ValueError) as raised:
+            page_layout(data=docx, pages=[0], password="secret", max_pages=1)
+        assert str(raised.value) == 'pages= applies to PDF documents only, not "docx"'
+        for probe in self._probes():
+            with pytest.raises(ValueError, match="max_pages must be positive"):
+                probe(data=docx, max_pages=0)
+            with pytest.raises(ValueError, match="cannot serve page geometry"):
+                probe(data=docx, backend="anydoc", max_pages=1)
+            with pytest.raises(ValueError) as raised:
+                probe(data=docx, password="secret", max_pages=1)
+            assert str(raised.value) == (
+                'password= applies to PDF documents only, not "docx"'
+            )
+            with pytest.raises(ValueError) as raised:
+                probe(data=docx, max_pages=1, max_bytes=0)
+            assert str(raised.value) == (
+                'max_pages= applies to PDF documents only, not "docx"'
+            )
+            with pytest.raises(ValueError) as raised:
+                probe(data=docx, max_bytes=0)
+            assert str(raised.value) == "max_bytes must be positive"
+
+
 class TestPageLayout:
     """``page_layout`` contract (spec §5, ruling D1–D4/D6): every box in
     the page's declared render space (bottom-left origin, y-up, /Rotate

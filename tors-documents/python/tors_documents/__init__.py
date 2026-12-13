@@ -200,9 +200,10 @@ class Backend(StrEnum):
     additionally identical for every format (the geometry lane is a
     property of the format, not a choice), and the no-geometry formats
     (html/csv/rtf/epub/odt/ods/odp/msg) answer the same single entry on every
-    backend — ``ANYDOC`` included: no engine runs there, so nothing is
-    refused and nothing is fallen back (documented divergences from this
-    enum's conversion contract)."""
+    backend — ``ANYDOC`` included, with otherwise valid arguments: no
+    engine runs there, so no backend is capability-refused and nothing is
+    fallen back. The ``password=`` and ``max_pages=`` applicability refusals
+    still run (documented divergences from this enum's conversion contract)."""
 
     AUTO = "auto"
     OXIDE = "oxide"
@@ -525,6 +526,7 @@ def pdf_classify(
     max_bytes: int | None = None,
     treat_invisible_text_as_scanned: bool = False,
     pages: int | list[int] | tuple[int, int] | None = None,
+    max_pages: int | None = None,
 ) -> PdfClassification:
     """The text-vs-image preflight (the full contract is the native
     function's docstring), as the typed view: no content conversion, no OCR,
@@ -569,7 +571,11 @@ def pdf_classify(
     unselected pages, damaged or over-budget ones included, are never
     inspected (retrying healthy pages with ``pages=[i]`` isolates them,
     whereas retrying an over-budget page alone refuses identically and
-    skipping it avoids its refusal).
+    skipping it avoids its refusal). ``max_pages=`` is a pre-inspection
+    ceiling on the NORMALIZED ``pages=`` selection (the whole document when
+    ``pages=None``): a selection with more pages raises ``ValueError``
+    before any page is classified, and it is refused even when the first
+    selected page itself is damaged.
     ``page_count`` stays the document's total physical page count, while
     ``pages``, ``page_kinds``, ``pages_needing_ocr``, ``has_text``, and
     ``image_only`` describe only the selected pages. Short, clean, image-free
@@ -597,6 +603,7 @@ def pdf_classify(
             max_bytes,
             treat_invisible_text_as_scanned,
             pages,
+            max_pages,
         )
     )
 
@@ -807,6 +814,7 @@ def page_geometry(
     password: str | None = None,
     backend: Backend | str = Backend.AUTO,
     max_bytes: int | None = None,
+    max_pages: int | None = None,
 ) -> list[PageGeometry | None]:
     """The declared-box geometry probe (the full contract is the native
     function's docstring): one entry per unit of the resolved format —
@@ -826,7 +834,11 @@ def page_geometry(
     ``max_bytes=`` binds before the read, ``None`` keeps the 32 MiB
     default ceiling on the office leg and msg under ``format=None`` (explicit
     ``format="msg"`` skips the read) while the pdf lane reads under the
-    finite 512 MiB backstop. The whole
+    finite 512 MiB backstop. ``max_pages=`` is a pre-inspection ceiling on
+    the document's page count. This surface has no ``pages=`` selection (a
+    page index cannot name a section, slide, or worksheet), so the ceiling
+    is charged against the TOTAL count and it is PDF-only: any other format
+    raises ``ValueError`` before its engine runs. The whole
     read+resolve+geometry pass runs GIL-free."""
     return _native_page_geometry(
         _coerce_path(path),
@@ -835,6 +847,7 @@ def page_geometry(
         password,
         backend,
         max_bytes,
+        max_pages,
     )
 
 
@@ -846,6 +859,7 @@ def page_layout(
     backend: Backend | str = Backend.AUTO,
     pages: int | list[int] | tuple[int, int] | None = None,
     max_bytes: int | None = None,
+    max_pages: int | None = None,
 ) -> list[PageLayout]:
     """The layout probe (the full contract is the native function's
     docstring): per unit of the resolved format's geometry lane, the
@@ -878,7 +892,7 @@ def page_layout(
     as the conversion pair's (sort + dedup; empty selection and
     out-of-range indices raise the same byte-pinned errors) and the
     output is parallel to the NORMALIZED selection, every entry carrying
-    ``page_index`` — and every malformed ``pages=``/``max_bytes`` refusal
+    ``page_index`` — and every malformed ``pages=``/``max_pages=``/``max_bytes`` refusal
     reports after the capability refusal. Office rows serve their
     declared geometry with empty layout lists (no office engine exposes
     text/image boxes — PDF-only for layout; the entry's ``format`` field
@@ -926,6 +940,10 @@ def page_layout(
     read, ``None`` keeps the 32 MiB default ceiling on the office leg
     and msg under ``format=None`` (explicit ``format="msg"`` skips the
     read) while the pdf lane reads under the finite 512 MiB backstop.
+    ``max_pages=`` is a pre-inspection ceiling on the NORMALIZED ``pages=``
+    selection (the whole document when ``pages=None``): an over-limit
+    selection raises ``ValueError`` before any page is read, and it is
+    PDF-only, so any other format refuses it before its engine runs.
     The whole read+resolve+layout pass runs GIL-free."""
     return _native_page_layout(
         _coerce_path(path),
@@ -935,6 +953,7 @@ def page_layout(
         backend,
         pages,
         max_bytes,
+        max_pages,
     )
 
 

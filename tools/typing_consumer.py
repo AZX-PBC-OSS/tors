@@ -422,6 +422,22 @@ if visual_order is not None:
     assert sorted(visual_order) == list(range(len(lay_out[0].spans)))
 assert (layout_columns is None) == (visual_order is None)
 
+# The pre-inspection page ceiling on the three page-inspection surfaces: the
+# one-page fixture fits a budget of 1, so every budgeted answer equals its
+# unbudgeted one, sync and async.
+classified_budgeted: tors.documents.PdfClassification = tors.documents.pdf_classify(
+    data=pdf_page, pages=0, max_pages=1
+)
+assert classified_budgeted.pages == classified_pages_only.pages
+layout_budgeted: list[tors.documents.PageLayout] = tors.documents.page_layout(
+    data=pdf_page, pages=0, max_pages=1
+)
+assert layout_budgeted == lay_out
+geometry_budgeted: list[tors.documents.PageGeometry | None] = (
+    tors.documents.page_geometry(data=pdf_page, max_pages=1)
+)
+assert geometry_budgeted == tors.documents.page_geometry(data=pdf_page)
+
 # The word-shape evidence: four optional ratios on every page.
 classified_fragmented: float | None = first_classified.fragmented_word_ratio
 classified_repeated: float | None = first_classified.consecutive_repeat_ratio
@@ -593,6 +609,21 @@ async def _consume_aio() -> None:
         data=pdf_page, layout="visual", max_pages=1
     )
     assert aio_page_text_budgeted == extracted_visual[0]
+
+    # The three page-inspection surfaces carry the same ceiling through the
+    # aio twins.
+    aio_classified_budgeted: tors.documents.PdfClassification = (
+        await tors.documents.aio.pdf_classify(data=pdf_page, pages=0, max_pages=1)
+    )
+    assert aio_classified_budgeted.pages == classified_pages_only.pages
+    aio_layout_budgeted: list[tors.documents.PageLayout] = (
+        await tors.documents.aio.page_layout(data=pdf_page, pages=0, max_pages=1)
+    )
+    assert aio_layout_budgeted == lay_out
+    aio_geometry_budgeted: list[tors.documents.PageGeometry | None] = (
+        await tors.documents.aio.page_geometry(data=pdf_page, max_pages=1)
+    )
+    assert aio_geometry_budgeted == geometry_budgeted
 
 asyncio.run(_consume_aio())
 

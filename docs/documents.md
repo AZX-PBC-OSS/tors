@@ -104,13 +104,15 @@ pdf_security(path=None, data=None, password=None, backend="auto",
 pdf_classify(path=None, data=None, password=None, backend="auto",
              max_bytes=None,
              treat_invisible_text_as_scanned=False,
-             pages=None) -> PdfClassification
+             pages=None, max_pages=None) -> PdfClassification
 pdf_link_uris(path=None, data=None, password=None, backend="auto",
               max_bytes=None) -> list[list[str]]
 page_geometry(path=None, data=None, format=None, password=None, backend="auto",
-              max_bytes=None) -> list[PageGeometry | None]
+              max_bytes=None,
+              max_pages=None) -> list[PageGeometry | None]
 page_layout(path=None, data=None, format=None, password=None, backend="auto",
-            pages=None, max_bytes=None) -> list[PageLayout]
+            pages=None, max_bytes=None,
+            max_pages=None) -> list[PageLayout]
 page_tables(path=None, data=None, format=None, password=None, backend="auto",
             pages=None, max_bytes=None) -> list[PageTables]
 page_images(path=None, data=None, format=None, password=None, backend="auto",
@@ -274,7 +276,10 @@ The rules in brief:
   `has_text`, and `image_only` describe only the selected pages, so a
   selection of scanned pages is `image_only` even when the document carries
   text elsewhere, and the OCR indices are physical (with gaps), not offsets
-  into the subset.
+  into the subset. `max_pages=` is a pre-inspection ceiling on that normalized
+  selection's length (the page count when `pages=None`): an over-limit call
+  raises the plain `ValueError` before any page is classified, so it is
+  refused even when the first selected page is damaged.
 - `pdf_page_labels` returns the page label a reader displays, per page
   (`"i"`, `"A-1"`, `"12"`): the ISO 32000 §12.4.2 numbering tree. `None` means
   the page declares no label (no tree, or before the tree's first range) — the
@@ -418,7 +423,7 @@ headroom mitigates that shape by pushing the stack-exhaustion kill point to
 ~341k levels rather than mathematically eliminating it. After opening, every
 PDF entry point also validates the `/Pages` tree iteratively—refusing cyclic
 or duplicate `/Kids` node references, page-tree nesting past 50 levels, and
-documents exceeding the 50,000-page `max_pages` ceiling before allocating
+documents exceeding the 50,000-page document safety cap before allocating
 per-page vectors—so malformed page trees fail consistently with `ValueError`
 across all sibling surfaces (`pdf_security` still reports locked encrypted
 documents without traversing their encrypted page trees). All detected
@@ -634,13 +639,27 @@ boxes, PDF pages only — see [below](#per-cell-table-boxes); and the two
 content probes [`page_images`](#page-image-bytes) and
 [`page_text_chars`](#char-level-boxes) ride the same lane: the bytes behind
 the image handles, and per-character boxes from the cached span parse.) The
-same
-source spine, refusal order, and `format=`/`password=/
-`max_bytes=` contracts as the probes above; `auto` and `oxide` are identical
+same source spine, refusal order, and `format=`/`password=`/`max_bytes=`
+contracts as the probes above; `auto` and `oxide` are identical
 on these surfaces for every format (the geometry lane is a property of the
 format, not a choice), and `pages=` is PDF-only — a page index cannot name a
 section, so a non-`None` selection on any other format raises the conversion
 lane's own `ValueError`, never a silent whole-document answer.
+
+`max_pages=` is the pre-inspection ceiling, and it is PDF-only on the same
+grounds as `pages=`: a page index cannot name a section, slide, or
+worksheet, so any other format raises
+`max_pages= applies to PDF documents only, not "docx"` before its engine
+runs (the no-geometry zero-read formats included). On a PDF the ceiling is
+checked after the page tree is counted and before the first page is read, so
+it is refused even when the first page is damaged, and it never truncates:
+an over-limit call raises the plain
+`ValueError` (`PDF extraction count N exceeds the max_pages ceiling of M`).
+`page_layout` charges the NORMALIZED `pages=` selection's length (the
+document's page count when `pages=None`), while `page_geometry` has no
+`pages=` selection at all and charges the document's total page count. The
+separate 50,000-page document cap still applies, and a caller budget above
+it is simply not the binding limit.
 
 Geometry routing is its own table, next to the conversion matrix above —
 conversion answers "who converts best"; geometry answers "who can declare
@@ -653,7 +672,7 @@ geometry at all", and the two deliberately disagree:
 | pptx | slide | slide count | office_oxide (raw layer) | `ValueError` |
 | xlsx | worksheet | worksheet count | office_oxide (count only) | `ValueError` |
 | doc / xls / ppt | section | section count | office_oxide (IR count) | `ValueError` |
-| html / csv / tsv / rtf / epub / odt / ods / odp / msg | document | exactly 1 (`[None]`) | no engine runs | the same `[None]` — nothing to refuse |
+| html / csv / tsv / rtf / epub / odt / ods / odp / msg | document | exactly 1 (`[None]`) | no engine runs | the same `[None]` with otherwise valid arguments; no capability refusal |
 
 The worksheet count is the raw layer's kind-filtered WORKSHEETS
 (`SheetKind::Worksheet | Macro`): a chartsheet or dialog tab is not a
@@ -669,10 +688,12 @@ undeclared), xlsx all-`None` (a worksheet is an unbounded grid, not a page),
 legacy doc/xls/ppt all-`None` at the converter's section count. `ppsx` is
 disclosed as its typed refusal here too: the alias resolves onto the pptx
 kind and office_oxide's content-type check refuses the slideshow package
-(the same `ValueError` the conversion lane raises). The no-geometry row runs
-no engine and answers the same `[None]` on every backend, `anydoc` included
-— nothing is silently fallen back, so nothing is refused; office units
-always report `rotation = 0` and no crop. `msg` under `format=None` is the
+(the same `ValueError` the conversion lane raises). With otherwise valid
+arguments, the no-geometry row runs no engine and answers the same `[None]`
+on every backend, `anydoc` included — nothing is silently fallen back, so
+there is no capability refusal. The `password=` and `max_pages=` applicability
+refusals above still apply. Office units always report `rotation = 0` and no
+crop. `msg` under `format=None` is the
 row's metering exception: its OLE sniff is bounded at 32 MiB by default on
 both input lanes, while explicit `format="msg"` needs no bytes and takes the
 zero-read door.

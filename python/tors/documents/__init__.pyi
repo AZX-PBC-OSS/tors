@@ -44,9 +44,11 @@ class Backend(StrEnum):
     and ``OXIDE`` are additionally identical for every format (the
     geometry lane is a property of the format, not a choice), and the
     no-geometry formats (html/csv/rtf/epub/odt/ods/odp/msg) answer the same
-    single entry on every backend — ``ANYDOC`` included: no engine runs
-    there, so nothing is refused and nothing is fallen back (documented
-    divergences from this enum's conversion contract)."""
+    single entry on every backend — ``ANYDOC`` included, with otherwise
+    valid arguments: no engine runs there, so no backend is capability-refused
+    and nothing is fallen back. The ``password=`` and ``max_pages=``
+    applicability refusals still run (documented divergences from this enum's
+    conversion contract)."""
 
     AUTO = "auto"
     OXIDE = "oxide"
@@ -1149,6 +1151,7 @@ def pdf_classify(
     max_bytes: int | None = None,
     treat_invisible_text_as_scanned: bool = False,
     pages: int | list[int] | tuple[int, int] | None = None,
+    max_pages: int | None = None,
 ) -> PdfClassification:
     """The text-vs-image preflight over an open PDF: no content conversion,
     no OCR, no page rasterization (``pdf_oxide``'s ``gather_page_signals``
@@ -1209,7 +1212,11 @@ def pdf_classify(
     refusal). ``page_count`` stays the
     document's total physical page count while ``pages``, ``page_kinds``,
     ``pages_needing_ocr``, ``has_text``, and ``image_only`` describe only the
-    selected pages.
+    selected pages. ``max_pages=`` is a pre-inspection ceiling on the
+    normalized ``pages=`` selection (the whole document when ``pages=None``):
+    an over-limit selection raises ``ValueError`` before any page is
+    classified, and it is refused even when the first selected page itself is
+    damaged.
     Runs GIL-free."""
 
 def pdf_extract(
@@ -1406,6 +1413,7 @@ def page_geometry(
     password: str | None = None,
     backend: Backend | str = ...,
     max_bytes: int | None = None,
+    max_pages: int | None = None,
 ) -> list[PageGeometry | None]:
     """The declared-box geometry probe: one entry per unit of the
     resolved format — PDF pages (the visible box's render extent, axes
@@ -1428,6 +1436,11 @@ def page_geometry(
     typed ``ValueError``); an explicit ``max_bytes=`` binds before the
     read, ``None`` keeps the 32 MiB default ceiling on the office leg and
     msg under ``format=None``. Explicit ``format="msg"`` takes the zero-read door.
+    ``max_pages=`` is a pre-inspection ceiling on the document's page count.
+    This surface has no ``pages=`` selection (a page index cannot name a
+    section, slide, or worksheet), so the ceiling is charged against the TOTAL
+    count and it is PDF-only: any other format raises ``ValueError`` before
+    its engine runs.
     Runs GIL-free."""
 
 def page_layout(
@@ -1438,6 +1451,7 @@ def page_layout(
     backend: Backend | str = ...,
     pages: int | list[int] | tuple[int, int] | None = ...,
     max_bytes: int | None = None,
+    max_pages: int | None = None,
 ) -> list[PageLayout]:
     """The layout probe: per unit of the resolved format's geometry lane,
     the unit's geometry plus — PDF pages only — the page's text spans,
@@ -1464,7 +1478,7 @@ def page_layout(
     normalizes exactly as the conversion pair's (sort + dedup; the
     byte-pinned empty-selection and out-of-range errors) and the output
     is parallel to the NORMALIZED selection, every entry carrying
-    ``page_index`` — and every malformed ``pages=``/``max_bytes``
+    ``page_index`` — and every malformed ``pages=``/``max_pages=``/``max_bytes``
     refusal reports after the capability refusal. On PDF pages,
     ``page_layout`` propagates every error ``pdf_oxide`` surfaces across
     its selected-page frame, text, and image-handle reads and enforces tors's
@@ -1509,7 +1523,11 @@ def page_layout(
     package: a typed ``ValueError``); an explicit ``max_bytes=`` binds
     before the read, ``None`` keeps the 32 MiB default ceiling on the
     office leg and msg under ``format=None`` (explicit ``format="msg"`` skips
-    the read). Runs GIL-free."""
+    the read). ``max_pages=`` is a pre-inspection ceiling on the normalized
+    ``pages=`` selection (the whole document when ``pages=None``): an over-limit
+    selection raises ``ValueError`` before any page is read, and it is
+    PDF-only, so any other format refuses it before its engine runs.
+    Runs GIL-free."""
 
 def page_tables(
     path: str | os.PathLike[str] | None = None,

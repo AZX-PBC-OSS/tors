@@ -2990,12 +2990,32 @@ pub fn classify_pages(
     password: Option<&str>,
     options: ClassifyOptions,
 ) -> Result<Classification, PagesError> {
+    classify_pages_with_max_pages(bytes, pages, password, options, None)
+}
+
+/// [`classify_pages`] with a caller-level page ceiling.
+///
+/// The ceiling is compared against the normalized selection's length after
+/// the selection resolves and strictly before the first selected page is
+/// classified, so an over-limit call reports the ceiling even when the first
+/// selected page is damaged. The refusal precedence is otherwise
+/// [`classify_pages`]'s: the selection shape is validated before the page
+/// tree is counted, the byte-pinned order the markdown and text surfaces
+/// share. `None` is [`classify_pages`] exactly.
+pub fn classify_pages_with_max_pages(
+    bytes: Vec<u8>,
+    pages: Option<&[usize]>,
+    password: Option<&str>,
+    options: ClassifyOptions,
+    max_pages: Option<usize>,
+) -> Result<Classification, PagesError> {
     let selected = pages.map(<[usize]>::to_vec);
     let password = password.map(str::to_string);
     with_depth_headroom(
         move || {
             let doc = open(bytes, password.as_deref()).map_err(PagesError::Pdf)?;
             let (page_count, selected) = resolve_selection_with_count(&doc, selected.as_deref())?;
+            enforce_extraction_count(selected.len(), max_pages)?;
             classify_selected(&doc, page_count, selected.iter().copied(), options)
                 .map_err(PagesError::Pdf)
         },
@@ -3570,14 +3590,51 @@ pub fn page_geometry(
         move || {
             let doc = open(bytes, password.as_deref())?;
             let count = checked_page_count(&doc, MAX_PAGES)?;
-            let mut out = Vec::with_capacity(count);
-            for page in 0..count {
-                out.push(page_box(&doc, page).unwrap_or(None));
-            }
-            Ok(out)
+            Ok(page_boxes(&doc, count))
         },
         pdf_error_identity,
     )
+}
+
+/// [`page_geometry`] with a caller-level page ceiling.
+///
+/// This surface has no `pages=` selection: a page index cannot name a
+/// section, slide, or worksheet, so the ceiling is charged against the
+/// document's TOTAL page count ([`enforce_extraction_count`]), not against a
+/// selected subset. The check runs after the page tree is counted and before
+/// the first page's box is read, so an over-limit call never pays for a page
+/// it will refuse.
+///
+/// Returns `PagesError`, not the [`PdfError`] its selection-free sibling
+/// returns, so the caller ceiling reaches Python as a plain `ValueError` with
+/// the shared message rather than through pdf_oxide's `"Invalid PDF: "`
+/// framing. `None` is [`page_geometry`] exactly.
+pub fn page_geometry_with_max_pages(
+    bytes: Vec<u8>,
+    password: Option<&str>,
+    max_pages: Option<usize>,
+) -> Result<Vec<Option<PageBox>>, PagesError> {
+    let password = password.map(str::to_string);
+    with_depth_headroom(
+        move || {
+            let doc = open(bytes, password.as_deref()).map_err(PagesError::Pdf)?;
+            let count = checked_page_count(&doc, MAX_PAGES).map_err(PagesError::Pdf)?;
+            enforce_extraction_count(count, max_pages)?;
+            Ok(page_boxes(&doc, count))
+        },
+        PagesError::Pdf,
+    )
+}
+
+/// Every physical page's box, both geometry entry points' shared walk: the
+/// caller has already opened and counted the document (and enforced its own
+/// ceiling), so the per-page read is all that is left.
+fn page_boxes(doc: &PdfDocument, count: usize) -> Vec<Option<PageBox>> {
+    let mut out = Vec::with_capacity(count);
+    for page in 0..count {
+        out.push(page_box(doc, page).unwrap_or(None));
+    }
+    out
 }
 
 /// One page's box read ([`page_geometry`]'s per-page step): the media box
@@ -4056,10 +4113,34 @@ pub fn page_layout(
     password: Option<&str>,
     format: &'static str,
 ) -> Result<Vec<PageLayoutData>, PagesError> {
+    page_layout_with_max_pages(bytes, pages, password, format, None)
+}
+
+/// [`page_layout`] with a caller-level page ceiling.
+///
+/// The ceiling is compared against the normalized selection's length after
+/// the selection resolves and strictly before the first selected page is
+/// read, so an over-limit call reports the ceiling even when the first
+/// selected page is damaged. `None` is [`page_layout`] exactly.
+pub fn page_layout_with_max_pages(
+    bytes: Vec<u8>,
+    pages: Option<&[usize]>,
+    password: Option<&str>,
+    format: &'static str,
+    max_pages: Option<usize>,
+) -> Result<Vec<PageLayoutData>, PagesError> {
     let selected = pages.map(<[usize]>::to_vec);
     let password = password.map(str::to_string);
     with_depth_headroom(
-        move || page_layout_pass(bytes, selected.as_deref(), password.as_deref(), format),
+        move || {
+            page_layout_pass(
+                bytes,
+                selected.as_deref(),
+                password.as_deref(),
+                format,
+                max_pages,
+            )
+        },
         PagesError::Pdf,
     )
 }
@@ -4080,10 +4161,31 @@ pub fn page_layout_with_analysis(
     password: Option<&str>,
     format: &'static str,
 ) -> Result<Vec<AnalyzedPageLayout>, PagesError> {
+    page_layout_with_analysis_and_max_pages(bytes, pages, password, format, None)
+}
+
+/// [`page_layout_with_analysis`] with a caller-level page ceiling, charged
+/// exactly as [`page_layout_with_max_pages`] charges it: the two variants
+/// answer the same pages over the same budget ceiling.
+pub fn page_layout_with_analysis_and_max_pages(
+    bytes: Vec<u8>,
+    pages: Option<&[usize]>,
+    password: Option<&str>,
+    format: &'static str,
+    max_pages: Option<usize>,
+) -> Result<Vec<AnalyzedPageLayout>, PagesError> {
     let selected = pages.map(<[usize]>::to_vec);
     let password = password.map(str::to_string);
     with_depth_headroom(
-        move || page_layout_analysis_pass(bytes, selected.as_deref(), password.as_deref(), format),
+        move || {
+            page_layout_analysis_pass(
+                bytes,
+                selected.as_deref(),
+                password.as_deref(),
+                format,
+                max_pages,
+            )
+        },
         PagesError::Pdf,
     )
 }
@@ -4094,10 +4196,15 @@ fn page_layout_pass(
     pages: Option<&[usize]>,
     password: Option<&str>,
     format: &'static str,
+    max_pages: Option<usize>,
 ) -> Result<Vec<PageLayoutData>, PagesError> {
-    page_layout_fold(bytes, pages, password, |doc, page, form_guard| {
-        page_layout_one(doc, page, format, form_guard)
-    })
+    page_layout_fold(
+        bytes,
+        pages,
+        password,
+        max_pages,
+        |doc, page, form_guard| page_layout_one(doc, page, format, form_guard),
+    )
 }
 
 /// The pass [`page_layout_with_analysis`] runs under [`with_depth_headroom`].
@@ -4106,25 +4213,35 @@ fn page_layout_analysis_pass(
     pages: Option<&[usize]>,
     password: Option<&str>,
     format: &'static str,
+    max_pages: Option<usize>,
 ) -> Result<Vec<AnalyzedPageLayout>, PagesError> {
-    page_layout_fold(bytes, pages, password, |doc, page, form_guard| {
-        analyzed_page_layout_one(doc, page, format, form_guard)
-    })
+    page_layout_fold(
+        bytes,
+        pages,
+        password,
+        max_pages,
+        |doc, page, form_guard| analyzed_page_layout_one(doc, page, format, form_guard),
+    )
 }
 
 /// The spine both `page_layout` variants share: one open, the selection
 /// normalization shared with `markdown_pages` (so the error strings are
-/// byte-identical), one document-scoped [`DocumentFormGuard`], and the per-page
-/// reader folded over it. Keeping the two variants on one spine is what stops
-/// their `pages=` rule and error framing from drifting apart.
+/// byte-identical), the caller-level ceiling, one document-scoped
+/// [`DocumentFormGuard`], and the per-page reader folded over it. Keeping the
+/// two variants on one spine is what stops their `pages=` rule, their ceiling,
+/// and their error framing from drifting apart.
 fn page_layout_fold<T>(
     bytes: Vec<u8>,
     pages: Option<&[usize]>,
     password: Option<&str>,
+    max_pages: Option<usize>,
     one_page: impl Fn(&PdfDocument, usize, &mut DocumentFormGuard) -> Result<T, PdfError>,
 ) -> Result<Vec<T>, PagesError> {
     let doc = open(bytes, password).map_err(PagesError::Pdf)?;
     let selected = counted_selection(&doc, pages)?;
+    // Before the first page is read, so an over-limit call never pays for
+    // content it will refuse.
+    enforce_extraction_count(selected.len(), max_pages)?;
     let mut form_guard = DocumentFormGuard::new();
     selected
         .iter()
@@ -5986,7 +6103,7 @@ pub fn link_uris(bytes: Vec<u8>, password: Option<&str>) -> Result<Vec<Vec<Strin
 
 /// Every `pages=`-taking probe's error (classify_pages, markdown_pages,
 /// page_markdown, page_text, and the per-page layout/tables/images/chars probes),
-/// plus the caller-level extraction ceiling:
+/// plus the caller-level extraction and inspection ceiling:
 /// pdf_oxide's own parse/conversion failures, or the `pages=` selection validation (an
 /// out-of-range index, an empty selection). The binding layer maps both to
 /// the Python side's taxonomy (`Pages` is a `ValueError`, `Pdf` follows
@@ -6104,13 +6221,15 @@ fn selected_pages<'a>(
     Ok(resolve_selection_with_count(doc, Some(pages))?.1)
 }
 
-/// The caller-level page ceiling for the extraction surfaces: compared
-/// against the effective page count (the document's page count in
-/// [`extract_with_options_and_max_pages`], or the normalized selection's
-/// length in [`per_page_pass`]) before any page content is extracted, so an
-/// over-limit call never pays for page 0 and never reports a per-page failure
-/// instead. `None` leaves the document's own 50,000-page cap ([`MAX_PAGES`])
-/// as the only limit. The message is byte-pinned by the Python suite (plain
+/// The caller-level page ceiling for the extraction and inspection surfaces:
+/// compared against the effective page count (the document's total for
+/// [`extract_with_options_and_max_pages`] and
+/// [`page_geometry_with_max_pages`], or the normalized selection's length in
+/// [`per_page_pass`], [`classify_pages_with_max_pages`], and
+/// [`page_layout_fold`]) before any selected page is read, so an over-limit
+/// call never pays for page 0 and never reports a per-page failure instead.
+/// `None` leaves the document's own 50,000-page cap ([`MAX_PAGES`]) as the
+/// only limit. The message is byte-pinned by the Python suite (plain
 /// `ValueError`, no engine prefix).
 fn enforce_extraction_count(
     effective_count: usize,
@@ -6966,6 +7085,103 @@ mod tests {
             extract_with_options_and_max_pages(zero, None, PdfTextOptions::default(), Some(1))
                 .unwrap()
                 .pages
+                .is_empty()
+        );
+    }
+
+    /// The three inspection surfaces carry the extraction family's caller
+    /// ceiling: charged against the normalized selection for classify and
+    /// layout (so `[0, 0, 1]` is two pages), against the document's total
+    /// count for geometry (which has no `pages=` at all), and always before
+    /// the first page is read. The geometry sibling reports it as
+    /// [`PagesError::Pages`], not the `PdfError` its selection-free sibling
+    /// returns, so the binding can raise the shared plain message.
+    #[test]
+    fn max_pages_ceiling_covers_the_inspection_surfaces() {
+        let bytes = two_page_pdf("Alpha", "Beta");
+        let options = ClassifyOptions::new(InvisibleTextPolicy::UseExisting);
+
+        assert_eq!(
+            classify_pages_with_max_pages(bytes.clone(), Some(&[0, 0, 1]), None, options, Some(2))
+                .unwrap()
+                .page_kinds
+                .len(),
+            2
+        );
+        assert_eq!(
+            page_layout_with_max_pages(bytes.clone(), Some(&[0, 0, 1]), None, "pdf", Some(2))
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            page_layout_with_analysis_and_max_pages(
+                bytes.clone(),
+                Some(&[1]),
+                None,
+                "pdf",
+                Some(1),
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        assert_eq!(
+            page_geometry_with_max_pages(bytes.clone(), None, Some(2))
+                .unwrap()
+                .len(),
+            2
+        );
+
+        for refusal in [
+            classify_pages_with_max_pages(bytes.clone(), Some(&[0, 0, 1]), None, options, Some(1))
+                .err(),
+            page_layout_with_max_pages(bytes.clone(), Some(&[0, 0, 1]), None, "pdf", Some(1)).err(),
+            page_layout_with_analysis_and_max_pages(bytes.clone(), None, None, "pdf", Some(1))
+                .err(),
+            page_geometry_with_max_pages(bytes.clone(), None, Some(1)).err(),
+        ] {
+            let refusal = refusal.expect("an over-limit call must refuse");
+            assert_eq!(
+                refusal.to_string(),
+                "PDF extraction count 2 exceeds the max_pages ceiling of 1"
+            );
+            assert!(matches!(refusal, PagesError::Pages(_)), "{refusal:?}");
+        }
+
+        // `None` is exactly the unbudgeted sibling.
+        assert_eq!(
+            classify_pages_with_max_pages(bytes.clone(), Some(&[0]), None, options, None)
+                .unwrap()
+                .page_kinds,
+            classify_pages(bytes.clone(), Some(&[0]), None, options)
+                .unwrap()
+                .page_kinds
+        );
+        assert_eq!(
+            page_geometry_with_max_pages(bytes.clone(), None, None).unwrap(),
+            page_geometry(bytes, None).unwrap()
+        );
+
+        // A zero-page document sits inside every positive budget.
+        let zero = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [] /Count 0 >>",
+        ]);
+        assert!(
+            classify_pages_with_max_pages(zero.clone(), None, None, options, Some(1))
+                .unwrap()
+                .page_kinds
+                .is_empty()
+        );
+        assert!(
+            page_layout_with_max_pages(zero.clone(), None, None, "pdf", Some(1))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            page_geometry_with_max_pages(zero, None, Some(1))
+                .unwrap()
                 .is_empty()
         );
     }
