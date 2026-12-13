@@ -490,9 +490,12 @@ frontmatter, no attachments prose block). The body is the highest-priority part
 present: `PR_HTML` through the HTML engine; else compressed RTF through the
 bounded MS-OXRTFCP decompressor and anydoc's RTF reader; else the plain
 `PR_BODY` literally (a plain body is already text, so Markdown punctuation in
-it is not stripped). `PR_HTML` decodes through an explicit
-`PidTagInternetCodepage` when present, else an explicit
-`PidTagMessageCodepage`, else the HTML lane's
+it is not stripped). `PR_HTML` is read under any of its MS-OXMSG spellings: the
+`PtypBinary` value first, then the `PtypString` (UTF-16LE) value, then the
+`PtypString8` value, and the first present spelling owns the property. The
+`PtypString` value decodes as UTF-16LE; the binary and `PtypString8` values
+decode through an explicit `PidTagInternetCodepage` when present, else an
+explicit `PidTagMessageCodepage`, else the HTML lane's
 BOM/`<meta charset>`/UTF-8/`chardetng` decoder. A message with no body part renders the header block alone.
 `to_text` renders the same header as plain text and keeps its values literal,
 so `&amp;` and backslashes in an untrusted subject or display name survive
@@ -543,7 +546,13 @@ guidance, are summarized in SECURITY.md. Conversion fails closed on a corrupt
 selected body, an unreadable header or timestamp property, or a bound
 violation with `ValueError`, never a partial document; the structure lane
 reports independent metadata losses in `unreadable_parts` instead (see
-[Document structure](#document-structure)).
+[Document structure](#document-structure)). Migration note: earlier releases
+only read `PtypBinary` `PR_HTML` (`0x10130102`), so a damaged or missing
+string-typed `PR_HTML` (`0x1013001F` or `0x1013001E`) was ignored and
+conversion fell back to RTF or plain text. Because string-typed `PR_HTML` is
+now recognized and owns the property when present, such a message now fails
+conversion with `ValueError`, while `document_structure` records one
+`unreadable_parts` entry and degrades to the remaining body parts.
 On the geometry surfaces a message is a single flow with no declared geometry:
 `page_geometry` answers `[None]` and the four sibling probes answer one empty
 unit (see the geometry table below). `format=None` bounds the OLE sniff at the

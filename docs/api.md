@@ -10817,9 +10817,10 @@ consume.
 
 **Outlook messages (`.msg`)** render as a concise GFM header block — `# Subject`,
 `**From:**`, `**To:**`, `**Cc:**`, `**Date:**`, a `---` rule — over the
-highest-priority body part present: `PR_HTML`, else compressed RTF (through the
-crate's bounded LZFu decompressor and anydoc's RTF reader), else plain
-`PR_BODY`. Only present fields appear, and the header values are the message's
+highest-priority body part present: `PR_HTML` (under any of its `PtypBinary`,
+`PtypString`, or `PtypString8` spellings; the first present wins), else
+compressed RTF (through the crate's bounded LZFu decompressor and anydoc's RTF
+reader), else plain `PR_BODY`. Only present fields appear, and the header values are the message's
 own literal text (`to_text` never unescapes or Markdown-strips them); a message
 with no body part renders the header alone. V1 does
 not de-encapsulate MS-OXRTFEX `\fromhtml1`, so an HTML-in-RTF message renders
@@ -12938,8 +12939,11 @@ str | None`, `message_class: str | None`, `sent_at: str | None`
 selects), `body_text: str | None` (the raw `PR_BODY`), `body_html: str |
 None` (the raw decoded `PR_HTML` — untrusted email HTML, sanitize before
 rendering in a browser or webview; `None` for an MS-OXRTFEX `\fromhtml1`
-message, whose HTML v1 does not de-encapsulate; `PR_HTML` decodes through an
-explicit `PidTagInternetCodepage`, else an explicit `PidTagMessageCodepage`,
+message, whose HTML v1 does not de-encapsulate; `PR_HTML` may be a
+`PtypBinary`, `PtypString`, or `PtypString8` value, and the first present
+spelling wins. The UTF-16LE `PtypString` value decodes as UTF-16LE; the other
+two decode through an explicit `PidTagInternetCodepage`, else an explicit
+`PidTagMessageCodepage`,
 else the HTML lane's BOM/`<meta charset>`/UTF-8/`chardetng` decoder), `has_rtf: bool`,
 `attachments: list[MsgAttachment]` (metadata only), `unreadable_parts:
 list[str]` (independent metadata losses — an unassigned codepage, an
@@ -12949,6 +12953,14 @@ or a declared collection count above the storages found — capped at 32), and
 `entries_truncated: bool`
 (true when the 2,048-recipient, 2,048-attachment, or 32-part cap was
 exceeded; never set for a resource-safety refusal, which fails the call).
+
+Migration note: earlier releases ignored string-typed `PR_HTML`
+(`0x1013001F` / `0x1013001E`), so a damaged or missing string-typed HTML
+stream fell back to RTF or plain text during conversion. Those spellings are
+now recognized and own `PR_HTML` when present: a damaged string-typed
+`PR_HTML` now fails conversion (`to_markdown` / `to_text`) with `ValueError`,
+while `MsgStructure` records one `unreadable_parts` entry and degrades to the
+remaining body parts.
 
 ## `tors.documents.MsgPerson`
 

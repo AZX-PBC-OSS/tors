@@ -66,10 +66,15 @@
 //! 1601→1970 tick subtraction into `jiff::Timestamp` and rendered as
 //! RFC 3339 UTC.
 //!
-//! Body priority is `PR_HTML` → `PR_RTF_COMPRESSED` → `PR_BODY`. The RTF
-//! lane is the bounded MS-OXRTFCP decompressor ([`decompress_rtf`]): the
-//! 207-byte initial dictionary in a 4096-byte ring buffer, big-endian
-//! dictionary references, an incremental `try_reserve` growth cap, and
+//! Body priority is `PR_HTML`, then `PR_RTF_COMPRESSED`, then
+//! `PR_BODY`. `PR_HTML` is read under any of its three MS-OXMSG spellings:
+//! `PtypBinary` first, then the `PtypString` (UTF-16LE) value, then the
+//! `PtypString8` (codepage) value; the first present spelling owns the
+//! property, so a broken one is reported rather than skipped in favour of a
+//! lower spelling. The RTF lane is the bounded MS-OXRTFCP decompressor
+//! ([`decompress_rtf`]): the 207-byte initial dictionary in a 4096-byte ring
+//! buffer, big-endian dictionary references, an incremental `try_reserve`
+//! growth cap, and
 //! the format's raw reflected CRC-32 (initial state zero, no final XOR).
 //! Decompressed RTF is handed to the markdown lane's anydoc RTF reader,
 //! which keeps prose, lists, tables, and hyperlink fields; V1 deliberately
@@ -244,6 +249,10 @@ const PT_STRING: u16 = 0x001F;
 const PT_TIME: u16 = 0x0040;
 const PT_BINARY: u16 = 0x0102;
 
+/// The `PR_HTML` spellings in precedence order: the binary value Outlook
+/// writes most often, then the Unicode string, then the codepage string.
+const HTML_SPELLINGS: &[u16] = &[PT_BINARY, PT_STRING, PT_STRING8];
+
 /// `PROPATTR_READABLE`: a property without it MUST NOT be read.
 const PROPATTR_READABLE: u32 = 0x0000_0002;
 
@@ -351,12 +360,13 @@ impl std::error::Error for MsgError {
     }
 }
 
-/// The decoded body of a message. `Html` carries decoded UTF-8 HTML
-/// (`PR_HTML` decoded through explicit `PidTagInternetCodepage`, else
-/// explicit `PidTagMessageCodepage`, else the HTML lane's
-/// BOM/`<meta>`/UTF-8/`chardetng` decoder) for the string-level HTML
-/// converter; `Rtf` carries decompressed RTF for anydoc's RTF reader;
-/// `Plain` is the decoded `PR_BODY` text.
+/// The decoded body of a message. `Html` carries decoded UTF-8 HTML from
+/// whichever `PR_HTML` spelling the message carries: the `PtypString` value
+/// is UTF-16LE, while the `PtypBinary` and `PtypString8` values decode
+/// through explicit `PidTagInternetCodepage`, else explicit
+/// `PidTagMessageCodepage`, else the HTML lane's BOM/`<meta>`/UTF-8/
+/// `chardetng` decoder. `Rtf` carries decompressed RTF for anydoc's RTF
+/// reader; `Plain` is the decoded `PR_BODY` text.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Body {
     Html(String),
@@ -488,8 +498,10 @@ pub struct MsgStructure {
     /// The raw decoded `PR_HTML`, `None` when the message carries none
     /// (V1 does not de-encapsulate MS-OXRTFEX `\fromhtml1`, so an
     /// HTML-in-RTF message honestly reports `body_format == "rtf"` here).
-    /// This is untrusted raw email HTML: sanitize it before rendering in a
-    /// browser or webview.
+    /// Any of `PR_HTML`'s spellings (`PtypBinary`, `PtypString`, or
+    /// `PtypString8`) is decoded here, the first present spelling owning the
+    /// property. This is untrusted raw email HTML: sanitize it before
+    /// rendering in a browser or webview.
     pub body_html: Option<String>,
     /// Whether an RTF body property is present.
     pub has_rtf: bool,
@@ -1139,6 +1151,34 @@ impl<'a> MessageReader<'a> {
         Ok(Some(bytes))
     }
 
+    /// Read the first present value stream among a property id's `spellings`,
+    /// in precedence order. The first present tag is the sole owner: an
+    /// unreadable entry or a missing value stream is a loss and no lower
+    /// spelling is tried. `None` means no tag was present, or the owning tag
+    /// was lost under the structure lane's degradation policy.
+    fn property_value(
+        &mut self,
+        fields: &Fields,
+        id: u16,
+        spellings: &[u16],
+        ceiling: usize,
+    ) -> Result<Option<(u16, Vec<u8>)>, MsgError> {
+        for &typ in spellings {
+            let Some(entry) = fields.properties.get(property_tag(id, typ)) else {
+                continue;
+            };
+            if !entry.readable() {
+                return self.lost(format!("property {id:#06X} is marked unreadable"));
+            }
+            let path = fields.stream_path(substg_stream_name(id, typ));
+            let Some(bytes) = self.read_stream(&path, ceiling)? else {
+                return self.lost(format!("property {id:#06X} has no value stream"));
+            };
+            return Ok(Some((typ, bytes)));
+        }
+        Ok(None)
+    }
+
     /// Read a `PtypString`/`PtypString8` property: Unicode first, then the
     /// codepage-encoded spelling. `None` means neither tag is present; a
     /// present tag whose value stream is missing is a loss (see
@@ -1151,21 +1191,9 @@ impl<'a> MessageReader<'a> {
         codepage: u32,
         ceiling: usize,
     ) -> Result<Option<String>, MsgError> {
-        for typ in [PT_STRING, PT_STRING8] {
-            let tag = property_tag(id, typ);
-            let Some(entry) = fields.properties.get(tag) else {
-                continue;
-            };
-            if !entry.readable() {
-                return self.lost(format!("property {id:#06X} is marked unreadable"));
-            }
-            let path = fields.stream_path(substg_stream_name(id, typ));
-            let Some(bytes) = self.read_stream(&path, ceiling)? else {
-                return self.lost(format!("property {id:#06X} has no value stream"));
-            };
-            return Ok(Some(decode_string(&bytes, typ, codepage)));
-        }
-        Ok(None)
+        Ok(self
+            .property_value(fields, id, &[PT_STRING, PT_STRING8], ceiling)?
+            .map(|(typ, bytes)| decode_string(&bytes, typ, codepage)))
     }
 
     /// Read a `PtypBinary` property. `None` means the tag is absent; a
@@ -1176,18 +1204,29 @@ impl<'a> MessageReader<'a> {
         id: u16,
         ceiling: usize,
     ) -> Result<Option<Vec<u8>>, MsgError> {
-        let tag = property_tag(id, PT_BINARY);
-        let Some(entry) = fields.properties.get(tag) else {
-            return Ok(None);
-        };
-        if !entry.readable() {
-            return self.lost(format!("property {id:#06X} is marked unreadable"));
-        }
-        let path = fields.stream_path(substg_stream_name(id, PT_BINARY));
-        let Some(bytes) = self.read_stream(&path, ceiling)? else {
-            return self.lost(format!("property {id:#06X} has no value stream"));
-        };
-        Ok(Some(bytes))
+        Ok(self
+            .property_value(fields, id, &[PT_BINARY], ceiling)?
+            .map(|(_, bytes)| bytes))
+    }
+
+    /// Read `PR_HTML` under its three spellings. The decoded value is the
+    /// body the conversion lane renders and the structure lane reports; it is
+    /// decoded exactly once here, so a downstream HTML engine receives text.
+    /// An empty or NUL-only stream is `Some("")`: the message carries an HTML
+    /// body that happens to be empty, and it still selects HTML over RTF and
+    /// plain text.
+    fn html_body(
+        &mut self,
+        fields: &Fields,
+        html_codepage: Option<u32>,
+    ) -> Result<Option<String>, MsgError> {
+        Ok(self
+            .property_value(fields, PID_TAG_HTML, HTML_SPELLINGS, MAX_BODY_STREAM_BYTES)?
+            .map(|(typ, bytes)| match typ {
+                PT_STRING => decode_utf16le(&bytes),
+                PT_BINARY | PT_STRING8 => decode_html(&bytes, html_codepage),
+                other => unreachable!("property_value returned non-HTML spelling {other:#06X}"),
+            }))
     }
 
     /// The first present, non-empty text property among `ids`, in
@@ -1295,14 +1334,19 @@ impl Fields {
 /// trailing NULs are the stream terminator, not text.
 fn decode_string(bytes: &[u8], typ: u16, codepage: u32) -> String {
     if typ == PT_STRING {
-        // A trailing odd byte is not a UTF-16 code unit; drop it rather
-        // than turning half a code unit into U+FFFD.
-        let even = bytes.len() - bytes.len() % 2;
-        let (text, _, _) = encoding_rs::UTF_16LE.decode(&bytes[..even]);
-        trim_nul(text.into_owned())
+        decode_utf16le(bytes)
     } else {
         decode_codepage(bytes, codepage)
     }
+}
+
+/// Decode a UTF-16LE value: drop a trailing odd byte (half a code unit is not
+/// text), then decode lossily and strip the stream's NUL terminator and any
+/// leading BOM.
+fn decode_utf16le(bytes: &[u8]) -> String {
+    let even = bytes.len() - bytes.len() % 2;
+    let (text, _, _) = encoding_rs::UTF_16LE.decode(&bytes[..even]);
+    trim_nul(text.into_owned())
 }
 
 /// Decode `bytes` through `codepage`, falling back to Windows-1252 for an
@@ -1642,26 +1686,22 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Message, MsgError> {
         )?,
     };
 
-    let body =
-        if let Some(html) = reader.binary_property(&fields, PID_TAG_HTML, MAX_BODY_STREAM_BYTES)? {
-            // Decode PR_HTML once into a String: honor an explicit internet or
-            // message codepage when present, otherwise sniff via html_text so
-            // the HTML converter receives decoded UTF-8 without re-decoding.
-            Body::Html(decode_html(&html, html_codepage))
-        } else if let Some(rtf) =
-            reader.binary_property(&fields, PID_TAG_RTF_COMPRESSED, MAX_BODY_STREAM_BYTES)?
-        {
-            Body::Rtf(decompress_rtf(&rtf)?)
-        } else if let Some(text) = reader.string_property(
-            &fields,
-            PID_TAG_BODY,
-            message_codepage,
-            MAX_BODY_STREAM_BYTES,
-        )? {
-            Body::Plain(text)
-        } else {
-            Body::None
-        };
+    let body = if let Some(html) = reader.html_body(&fields, html_codepage)? {
+        Body::Html(html)
+    } else if let Some(rtf) =
+        reader.binary_property(&fields, PID_TAG_RTF_COMPRESSED, MAX_BODY_STREAM_BYTES)?
+    {
+        Body::Rtf(decompress_rtf(&rtf)?)
+    } else if let Some(text) = reader.string_property(
+        &fields,
+        PID_TAG_BODY,
+        message_codepage,
+        MAX_BODY_STREAM_BYTES,
+    )? {
+        Body::Plain(text)
+    } else {
+        Body::None
+    };
 
     Ok(Message {
         header: Header {
@@ -1745,9 +1785,7 @@ pub(crate) fn structure(bytes: &[u8]) -> Result<MsgStructure, MsgError> {
         message_codepage,
         MAX_BODY_STREAM_BYTES,
     )?;
-    let body_html = reader
-        .binary_property(&fields, PID_TAG_HTML, MAX_BODY_STREAM_BYTES)?
-        .map(|html| decode_html(&html, html_codepage));
+    let body_html = reader.html_body(&fields, html_codepage)?;
     let has_rtf = reader.rtf_body_present(&fields)?;
     let body_format = if body_html.is_some() {
         "html"
@@ -3069,6 +3107,407 @@ mod tests {
         let parsed = structure(&bytes).unwrap();
         assert_eq!(parsed.body_html.as_deref(), Some(expected));
         assert!(parsed.unreadable_parts.is_empty());
+    }
+
+    #[test]
+    fn the_html_body_precedence_is_binary_then_unicode_then_string8() {
+        let all = MsgBuilder::new()
+            .binary(PID_TAG_HTML, b"<p>binary</p>")
+            .string(PID_TAG_HTML, "<p>unicode</p>")
+            .string8(PID_TAG_HTML, b"<p>string8</p>")
+            .build();
+        assert_eq!(
+            parse(&all).unwrap().body,
+            Body::Html("<p>binary</p>".into())
+        );
+        assert_eq!(
+            structure(&all).unwrap().body_html.as_deref(),
+            Some("<p>binary</p>")
+        );
+
+        let strings = MsgBuilder::new()
+            .string(PID_TAG_HTML, "<p>unicode</p>")
+            .string8(PID_TAG_HTML, b"<p>string8</p>")
+            .build();
+        assert_eq!(
+            parse(&strings).unwrap().body,
+            Body::Html("<p>unicode</p>".into())
+        );
+        assert_eq!(
+            structure(&strings).unwrap().body_html.as_deref(),
+            Some("<p>unicode</p>")
+        );
+
+        let string8 = MsgBuilder::new()
+            .string8(PID_TAG_HTML, b"<p>string8</p>")
+            .build();
+        assert_eq!(
+            parse(&string8).unwrap().body,
+            Body::Html("<p>string8</p>".into())
+        );
+        assert_eq!(
+            structure(&string8).unwrap().body_html.as_deref(),
+            Some("<p>string8</p>")
+        );
+    }
+
+    #[test]
+    fn a_valid_html_spelling_does_not_read_broken_lower_spellings() {
+        // The binary value is readable, so the two lower entries with no
+        // value stream are never consulted and cost no loss record.
+        let bytes = MsgBuilder::new()
+            .binary(PID_TAG_HTML, b"<p>binary</p>")
+            .raw_entry(PID_TAG_HTML, PT_STRING, READABLE_WRITABLE, [0u8; 8])
+            .raw_entry(PID_TAG_HTML, PT_STRING8, READABLE_WRITABLE, [0u8; 8])
+            .build();
+        assert_eq!(
+            parse(&bytes).unwrap().body,
+            Body::Html("<p>binary</p>".into())
+        );
+        let parsed = structure(&bytes).unwrap();
+        assert_eq!(parsed.body_html.as_deref(), Some("<p>binary</p>"));
+        assert!(
+            parsed.unreadable_parts.is_empty(),
+            "{:?}",
+            parsed.unreadable_parts
+        );
+
+        // The Unicode value likewise owns the property without consulting a
+        // damaged String8 entry below it.
+        let bytes = MsgBuilder::new()
+            .string(PID_TAG_HTML, "<p>unicode</p>")
+            .raw_entry(PID_TAG_HTML, PT_STRING8, READABLE_WRITABLE, [0u8; 8])
+            .build();
+        assert_eq!(
+            parse(&bytes).unwrap().body,
+            Body::Html("<p>unicode</p>".into())
+        );
+        let parsed = structure(&bytes).unwrap();
+        assert_eq!(parsed.body_html.as_deref(), Some("<p>unicode</p>"));
+        assert!(parsed.unreadable_parts.is_empty());
+    }
+
+    #[test]
+    fn a_present_html_spelling_with_no_stream_is_the_sole_owner() {
+        for typ in HTML_SPELLINGS {
+            let mut builder = MsgBuilder::new();
+            builder.raw_entry(PID_TAG_HTML, *typ, READABLE_WRITABLE, [0u8; 8]);
+            match *typ {
+                PT_BINARY => {
+                    builder.string(PID_TAG_HTML, "<p>unicode</p>");
+                    builder.string8(PID_TAG_HTML, b"<p>string8</p>");
+                }
+                PT_STRING => {
+                    builder.string8(PID_TAG_HTML, b"<p>string8</p>");
+                }
+                _ => {}
+            }
+            builder.string(PID_TAG_BODY, "plain body");
+            let bytes = builder.build();
+
+            let err = parse(&bytes).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("property 0x1013 has no value stream"),
+                "spelling {typ:#06X}: {err}"
+            );
+            let parsed = structure(&bytes).unwrap();
+            assert_eq!(parsed.body_html, None, "spelling {typ:#06X}");
+            assert_eq!(parsed.body_format, "plain", "spelling {typ:#06X}");
+            assert_eq!(
+                parsed.unreadable_parts,
+                vec!["property 0x1013 has no value stream".to_string()],
+                "spelling {typ:#06X}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_html_spelling_owns_the_property_rather_than_a_lower_one() {
+        for typ in HTML_SPELLINGS {
+            let mut builder = MsgBuilder::new();
+            builder.raw_entry(PID_TAG_HTML, *typ, 0x4, [0u8; 8]);
+            match *typ {
+                PT_BINARY => {
+                    builder.string(PID_TAG_HTML, "<p>unicode</p>");
+                    builder.string8(PID_TAG_HTML, b"<p>string8</p>");
+                }
+                PT_STRING => {
+                    builder.string8(PID_TAG_HTML, b"<p>string8</p>");
+                }
+                _ => {}
+            }
+            builder.string(PID_TAG_BODY, "plain body");
+            let bytes = builder.build();
+
+            let err = parse(&bytes).unwrap_err();
+            assert!(matches!(err, MsgError::Corrupt(_)), "got {err:?}");
+            assert!(err.to_string().contains("unreadable"), "{err}");
+
+            let parsed = structure(&bytes).unwrap();
+            assert_eq!(parsed.body_html, None, "spelling {typ:#06X}");
+            assert_eq!(parsed.body_format, "plain", "spelling {typ:#06X}");
+            assert_eq!(
+                parsed.unreadable_parts,
+                vec!["property 0x1013 is marked unreadable".to_string()],
+                "spelling {typ:#06X}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_utf16_html_body_decodes_once_and_keeps_meta_charset_literal() {
+        // The Unicode spelling is UTF-16LE by definition, so explicit
+        // codepages and an in-band <meta charset> do not steer decoding, and
+        // <meta charset> survives as literal content.
+        let expected = "<meta charset=windows-1252><p>café 日本</p>";
+        for codepages in [
+            &[][..],
+            &[(PID_TAG_INTERNET_CODEPAGE, 1252)][..],
+            &[(PID_TAG_INTERNET_CODEPAGE, 932)][..],
+            &[(PID_TAG_INTERNET_CODEPAGE, 1251)][..],
+            &[(PID_TAG_MESSAGE_CODEPAGE, 1252)][..],
+        ] {
+            let mut builder = MsgBuilder::new();
+            for &(prop_id, codepage) in codepages {
+                builder.integer(prop_id, codepage);
+            }
+            let bytes = builder
+                .string(
+                    PID_TAG_HTML,
+                    "\u{FEFF}<meta charset=windows-1252><p>café 日本</p>",
+                )
+                .build();
+            assert_eq!(
+                parse(&bytes).unwrap().body,
+                Body::Html(expected.into()),
+                "codepages {codepages:?}"
+            );
+            let parsed = structure(&bytes).unwrap();
+            assert_eq!(
+                parsed.body_html.as_deref(),
+                Some(expected),
+                "codepages {codepages:?}"
+            );
+            assert!(
+                parsed.unreadable_parts.is_empty(),
+                "codepages {codepages:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_utf16_html_body_drops_an_odd_trailing_byte() {
+        let mut stream = utf16le_stream("<p>café</p>");
+        stream.push(0x41);
+        let bytes = MsgBuilder::new()
+            .raw_entry(PID_TAG_HTML, PT_STRING, READABLE_WRITABLE, [0u8; 8])
+            .raw_stream(&substg_stream_name(PID_TAG_HTML, PT_STRING), &stream)
+            .build();
+        assert_eq!(
+            parse(&bytes).unwrap().body,
+            Body::Html("<p>café</p>".into())
+        );
+        assert_eq!(
+            structure(&bytes).unwrap().body_html.as_deref(),
+            Some("<p>café</p>")
+        );
+    }
+
+    #[test]
+    fn an_html_string8_body_decodes_through_each_codepage_mode() {
+        let html = b"<p>caf\xe9</p>";
+        let expected = "<p>café</p>";
+
+        // An explicit internet codepage wins over a differing message one.
+        let internet = MsgBuilder::new()
+            .integer(PID_TAG_INTERNET_CODEPAGE, 1252)
+            .integer(PID_TAG_MESSAGE_CODEPAGE, 65001)
+            .string8(PID_TAG_HTML, html)
+            .build();
+        assert_eq!(parse(&internet).unwrap().body, Body::Html(expected.into()));
+        assert_eq!(
+            structure(&internet).unwrap().body_html.as_deref(),
+            Some(expected)
+        );
+
+        // The message codepage is next.
+        let message = MsgBuilder::new()
+            .integer(PID_TAG_MESSAGE_CODEPAGE, 1252)
+            .string8(PID_TAG_HTML, html)
+            .build();
+        assert_eq!(parse(&message).unwrap().body, Body::Html(expected.into()));
+        assert_eq!(
+            structure(&message).unwrap().body_html.as_deref(),
+            Some(expected)
+        );
+
+        // With neither codepage, every HTML sniffing tier applies in both
+        // lanes: meta prescan, valid UTF-8, BOM, and legacy-byte detection.
+        for (bytes, expected) in [
+            (
+                &b"<meta charset=windows-1252><p>caf\xe9</p>"[..],
+                "<meta charset=windows-1252><p>café</p>",
+            ),
+            (&b"<p>caf\xc3\xa9</p>"[..], "<p>café</p>"),
+            (
+                &b"\xef\xbb\xbf<meta charset=windows-1252><p>caf\xc3\xa9</p>"[..],
+                "<meta charset=windows-1252><p>café</p>",
+            ),
+            (&b"<p>caf\xe9</p>"[..], "<p>café</p>"),
+        ] {
+            let sniffed = MsgBuilder::new().string8(PID_TAG_HTML, bytes).build();
+            assert_eq!(parse(&sniffed).unwrap().body, Body::Html(expected.into()));
+            let parsed = structure(&sniffed).unwrap();
+            assert_eq!(parsed.body_html.as_deref(), Some(expected));
+            assert!(parsed.unreadable_parts.is_empty());
+        }
+
+        // An unassigned explicit codepage decodes as Windows-1252 and is
+        // noted once.
+        let unassigned = MsgBuilder::new()
+            .integer(PID_TAG_MESSAGE_CODEPAGE, 0xDEAD)
+            .string8(PID_TAG_HTML, html)
+            .build();
+        assert_eq!(
+            parse(&unassigned).unwrap().body,
+            Body::Html(expected.into())
+        );
+        let parsed = structure(&unassigned).unwrap();
+        assert_eq!(parsed.body_html.as_deref(), Some(expected));
+        assert_eq!(
+            parsed.unreadable_parts,
+            vec!["codepage 57005 is unassigned; text decoded as windows-1252".to_string()]
+        );
+    }
+
+    #[test]
+    fn html_bodies_over_their_stream_ceiling_are_refused_under_every_spelling() {
+        for typ in HTML_SPELLINGS {
+            let mut builder = MsgBuilder::new();
+            match *typ {
+                PT_BINARY => {
+                    builder.binary(PID_TAG_HTML, b"<p>binary</p>");
+                }
+                PT_STRING => {
+                    builder.string(PID_TAG_HTML, "<p>unicode</p>");
+                }
+                _ => {
+                    builder.string8(PID_TAG_HTML, b"<p>string8</p>");
+                }
+            }
+            let mut bytes = builder.build();
+            let name = substg_stream_name(PID_TAG_HTML, *typ);
+            assert!(
+                patch_stream_declared_size(&mut bytes, &name, (MAX_BODY_STREAM_BYTES + 1) as u64,),
+                "the fixture carries the {name} stream"
+            );
+            for (lane, result) in [
+                ("parse", parse(&bytes).map(|_| ())),
+                ("structure", structure(&bytes).map(|_| ())),
+            ] {
+                match result {
+                    Err(MsgError::StreamTooLarge { ceiling, .. }) => {
+                        assert_eq!(ceiling, MAX_BODY_STREAM_BYTES, "{lane} {typ:#06X}")
+                    }
+                    other => panic!("{lane} {typ:#06X}: expected StreamTooLarge, got {other:?}"),
+                }
+            }
+        }
+
+        // A resource refusal outranks a valid lower spelling: an
+        // over-ceiling binary value is not skipped for a readable Unicode
+        // one.
+        let mut bytes = MsgBuilder::new()
+            .binary(PID_TAG_HTML, b"<p>binary</p>")
+            .string(PID_TAG_HTML, "<p>unicode</p>")
+            .build();
+        let name = substg_stream_name(PID_TAG_HTML, PT_BINARY);
+        assert!(patch_stream_declared_size(
+            &mut bytes,
+            &name,
+            (MAX_BODY_STREAM_BYTES + 1) as u64,
+        ));
+        assert!(matches!(
+            parse(&bytes),
+            Err(MsgError::StreamTooLarge { .. })
+        ));
+        assert!(matches!(
+            structure(&bytes),
+            Err(MsgError::StreamTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn html_body_resource_failures_propagate_in_both_lane_modes() {
+        let bytes = MsgBuilder::new()
+            .string(PID_TAG_HTML, "<p>unicode</p>")
+            .build();
+        for reporting_losses in [false, true] {
+            let mut reader = if reporting_losses {
+                MessageReader::open_reporting_losses(&bytes).unwrap()
+            } else {
+                MessageReader::open(&bytes).unwrap()
+            };
+            let properties = reader
+                .read_stream(PROPERTY_STREAM_NAME, MAX_PROPERTIES_STREAM_BYTES)
+                .unwrap()
+                .unwrap();
+            let fields = Fields::root(Properties::parse_root(&properties).unwrap());
+            reader.budget.remaining = 0;
+
+            assert!(matches!(
+                reader.html_body(&fields, None),
+                Err(MsgError::ReadBudgetExceeded {
+                    remaining: 0,
+                    requested: 1,
+                })
+            ));
+        }
+
+        // A declared length whose chain cannot supply it is container
+        // corruption, not an independent property loss to degrade.
+        for typ in [PT_STRING, PT_STRING8] {
+            let marker = b"HTML-STREAM-CONTENT-MARKER";
+            let mut payload = marker.to_vec();
+            payload.resize(8192, 0xAB);
+            let mut bytes = MsgBuilder::new()
+                .raw_entry(PID_TAG_HTML, typ, READABLE_WRITABLE, [0u8; 8])
+                .raw_stream(&substg_stream_name(PID_TAG_HTML, typ), &payload)
+                .build();
+            assert!(sever_stream_chain(&mut bytes, marker));
+            assert!(matches!(parse(&bytes), Err(MsgError::Container(_))));
+            assert!(matches!(structure(&bytes), Err(MsgError::Container(_))));
+        }
+    }
+
+    #[test]
+    fn an_empty_html_body_still_selects_html_over_rtf_and_plain() {
+        for typ in HTML_SPELLINGS {
+            for value in [&b""[..], &b"\0"[..], &b"\0\0"[..]] {
+                let mut builder = MsgBuilder::new();
+                builder
+                    .raw_entry(PID_TAG_HTML, *typ, READABLE_WRITABLE, [0u8; 8])
+                    .raw_stream(&substg_stream_name(PID_TAG_HTML, *typ), value)
+                    .binary(PID_TAG_RTF_COMPRESSED, MS_OXRTFCP_EXAMPLE_1)
+                    .string(PID_TAG_BODY, "plain body");
+                let bytes = builder.build();
+
+                assert_eq!(
+                    parse(&bytes).unwrap().body,
+                    Body::Html(String::new()),
+                    "{typ:#06X} {value:?}"
+                );
+                let parsed = structure(&bytes).unwrap();
+                assert_eq!(
+                    parsed.body_html.as_deref(),
+                    Some(""),
+                    "{typ:#06X} {value:?}"
+                );
+                assert_eq!(parsed.body_format, "html", "{typ:#06X} {value:?}");
+                assert_eq!(parsed.body_text.as_deref(), Some("plain body"));
+            }
+        }
     }
 
     #[test]

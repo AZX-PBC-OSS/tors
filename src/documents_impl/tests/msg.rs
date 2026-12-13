@@ -177,6 +177,70 @@ fn html_msg_bodies_with_legacy_meta_charset_decode_once_without_mojibake() {
 }
 
 #[test]
+fn string_typed_html_bodies_render_like_the_binary_spelling() {
+    // MS-OXMSG allows PR_HTML as PtypBinary, PtypString (UTF-16LE), or
+    // PtypString8; each spelling reaches the HTML engine as decoded text.
+    let utf16 = MsgBuilder::new()
+        .string(0x1013, "<p>café 日本語 &amp; more</p>")
+        .build();
+    let markdown = to_markdown(utf16.clone(), None, None, Backend::Auto, None).unwrap();
+    assert!(
+        markdown.output.contains("café 日本語 & more"),
+        "{}",
+        markdown.output
+    );
+    let text = to_text(utf16.clone(), None, None, Backend::Auto, None).unwrap();
+    assert!(
+        text.output.contains("café 日本語 & more"),
+        "{}",
+        text.output
+    );
+    let report = document_structure(
+        utf16,
+        None,
+        None,
+        Backend::Auto,
+        &StructureOptions::default(),
+    )
+    .unwrap();
+    let StructurePayload::Msg(message) = report.payload else {
+        panic!("expected MsgStructure");
+    };
+    assert_eq!(message.body_format, "html");
+    assert_eq!(
+        message.body_html.as_deref(),
+        Some("<p>café 日本語 &amp; more</p>")
+    );
+
+    let (string8_bytes, _, had_unmapped) = encoding_rs::WINDOWS_1252.encode("<p>café naïve</p>");
+    assert!(!had_unmapped);
+    let string8 = MsgBuilder::new()
+        .integer(0x3FDE, 1252)
+        .string8(0x1013, &string8_bytes)
+        .build();
+    let markdown = to_markdown(string8.clone(), None, None, Backend::Auto, None).unwrap();
+    assert!(
+        markdown.output.contains("café naïve"),
+        "{}",
+        markdown.output
+    );
+    let text = to_text(string8.clone(), None, None, Backend::Auto, None).unwrap();
+    assert!(text.output.contains("café naïve"), "{}", text.output);
+    let report = document_structure(
+        string8,
+        None,
+        None,
+        Backend::Auto,
+        &StructureOptions::default(),
+    )
+    .unwrap();
+    let StructurePayload::Msg(message) = report.payload else {
+        panic!("expected MsgStructure");
+    };
+    assert_eq!(message.body_html.as_deref(), Some("<p>café naïve</p>"));
+}
+
+#[test]
 fn cp1252_and_shift_jis_bodies_convert_end_to_end() {
     let cp1252 = MsgBuilder::new()
         .integer(0x3FFD, 1252)

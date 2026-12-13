@@ -12,10 +12,11 @@ What this gate pins:
   RTF, the MS-OXRTFEX ``\fromhtml1`` shape V1 routes through the RTF
   reader (prose, list, table, and HYPERLINK preserved; the encapsulating
   HTML destinations dropped), and plain bodies through UTF-16, CP1252,
-  and Shift-JIS. The header block carries the message's own literals
-  (``&amp;``, ``\\``) untouched in both modes, while only the anydoc-authored
-  RTF body takes the entity/escape and hard-break stripping pass in
-  ``to_text``.
+  and Shift-JIS. ``PR_HTML`` is read under its binary, UTF-16LE, and
+  ``PtypString8`` spellings. The header block carries the message's own
+  literals (``&amp;``, ``\\``) untouched in both modes, while only the
+  anydoc-authored RTF body takes the entity/escape and hard-break
+  stripping pass in ``to_text``.
 - the refusals: forced ``backend=``, the PDF-only ``pages=``/
   ``password=``, a non-empty ``exclude_tags=``, an explicit ``max_bytes=``
   smaller than the input, a declared recipient/attachment count over its
@@ -351,6 +352,136 @@ class TestMsgConversion:
         assert "café & more" in to_markdown(data=raw)[1]
 
     @pytest.mark.parametrize(
+        "codepages",
+        [
+            {},
+            {0x3FDE: 1252},
+            {0x3FDE: 932},
+            {0x3FDE: 1251},
+            {0x3FFD: 1252},
+        ],
+        ids=[
+            "no-codepage",
+            "internet-1252",
+            "internet-932",
+            "internet-1251",
+            "message-1252",
+        ],
+    )
+    def test_a_utf16_html_body_renders_through_every_surface(
+        self, codepages: dict[int, int]
+    ) -> None:
+        """The ``PtypString`` spelling (``0x1013001F``) is decoded as
+        UTF-16LE regardless of explicit codepage properties, takes the HTML
+        slot ahead of RTF and plain text, and keeps an in-band
+        ``<meta charset>`` as content rather than decoding the
+        already-decoded text a second time."""
+        html = '<meta charset="windows-1252"><p>café 日本語 &amp; more</p>'
+        builder = MsgBuilder()
+        for prop_id, codepage in codepages.items():
+            builder.integer(prop_id, codepage)
+        raw = (
+            builder.string(0x1013, html)
+            .binary(0x1009, _mela(b"{\\rtf1 rtf body}"))
+            .string(0x1000, "plain body")
+            .build()
+        )
+
+        assert "café 日本語 & more" in to_markdown(data=raw)[1]
+        assert "café 日本語 & more" in to_text(data=raw)[1]
+        payload = document_structure(data=raw).payload
+        assert (payload.body_format, payload.body_html, payload.body_text) == (
+            "html",
+            html,
+            "plain body",
+        )
+        assert payload.unreadable_parts == []
+
+    @pytest.mark.parametrize(
+        ("codepages", "html_bytes", "expected_html", "expected_losses"),
+        [
+            (
+                {0x3FDE: 1252, 0x3FFD: 65001},
+                b"<p>caf\xe9</p>",
+                "<p>café</p>",
+                [],
+            ),
+            ({0x3FFD: 1252}, b"<p>caf\xe9</p>", "<p>café</p>", []),
+            (
+                {},
+                b'<meta charset="windows-1252"><p>caf\xe9</p>',
+                '<meta charset="windows-1252"><p>café</p>',
+                [],
+            ),
+            ({}, b"<p>caf\xc3\xa9</p>", "<p>café</p>", []),
+            (
+                {},
+                b'\xef\xbb\xbf<meta charset="windows-1252"><p>caf\xc3\xa9</p>',
+                '<meta charset="windows-1252"><p>café</p>',
+                [],
+            ),
+            ({}, b"<p>caf\xe9</p>", "<p>café</p>", []),
+            (
+                {0x3FFD: 0xDEAD},
+                b"<p>caf\xe9</p>",
+                "<p>café</p>",
+                ["codepage 57005 is unassigned; text decoded as windows-1252"],
+            ),
+        ],
+        ids=[
+            "internet-codepage",
+            "message-codepage",
+            "meta-charset-sniff",
+            "utf8-sniff",
+            "utf8-bom-overrides-meta",
+            "legacy-byte-sniff",
+            "unassigned-codepage",
+        ],
+    )
+    def test_an_html_string8_body_decodes_through_its_codepage_mode(
+        self,
+        codepages: dict[int, int],
+        html_bytes: bytes,
+        expected_html: str,
+        expected_losses: list[str],
+    ) -> None:
+        """The ``PtypString8`` spelling (``0x1013001E``) decodes through an
+        explicit internet codepage first, then an explicit message codepage,
+        then the HTML lane's sniffing, and an unassigned id falls back to
+        Windows-1252 with one loss note."""
+        builder = MsgBuilder()
+        for prop_id, codepage in codepages.items():
+            builder.integer(prop_id, codepage)
+        raw = (
+            builder.string8(0x1013, html_bytes)
+            .binary(0x1009, _mela(b"{\\rtf1 rtf body}"))
+            .string(0x1000, "plain body")
+            .build()
+        )
+
+        assert "café" in to_markdown(data=raw)[1]
+        assert "café" in to_text(data=raw)[1]
+        payload = document_structure(data=raw).payload
+        assert payload.body_format == "html"
+        assert payload.body_html == expected_html
+        assert payload.body_text == "plain body"
+        assert payload.has_rtf is True
+        assert payload.unreadable_parts == expected_losses
+
+    def test_a_string_typed_html_body_over_its_ceiling_fails_by_declared_size(self) -> None:
+        """The UTF-16 spelling's value stream carries the same 16 MiB body
+        ceiling as the binary one, refused on the declaration before a byte
+        is read in conversion and structured extraction alike."""
+        ceiling = 16 * 1024 * 1024
+        raw = MsgBuilder().string(0x1013, "x" * (ceiling // 2)).build()
+        for convert in (to_markdown, to_text, document_structure):
+            with pytest.raises(ValueError) as caught:
+                convert(data=raw)
+            assert f"{ceiling + 2} bytes, over its {ceiling}-byte ceiling" in str(caught.value), (
+                caught.value
+            )
+
+    @pytest.mark.parametrize(
         ("codepage", "encoding", "html", "expected_text"),
         [
             (
@@ -430,11 +561,49 @@ class TestMsgConversion:
         assert "Cc: Carol <carol@example.com>" in text
         assert "Body text." in text
 
-    def test_a_corrupted_selected_body_fails_closed(self) -> None:
+    def test_a_valid_html_spelling_does_not_read_missing_lower_streams(self) -> None:
+        """A readable primary short-circuits the spelling precedence, so a
+        lower property entry with no value stream causes neither a refusal
+        nor a structure-lane loss."""
+        cases = (
+            (
+                "binary",
+                "<p>binary</p>",
+                "binary",
+                MsgBuilder()
+                .binary(0x1013, b"<p>binary</p>")
+                .raw_entry(0x1013, 0x001F)
+                .raw_entry(0x1013, 0x001E)
+                .build(),
+            ),
+            (
+                "utf16",
+                "<p>unicode</p>",
+                "unicode",
+                MsgBuilder()
+                .string(0x1013, "<p>unicode</p>")
+                .raw_entry(0x1013, 0x001E)
+                .build(),
+            ),
+        )
+        for case, html, text, raw in cases:
+            assert text in to_markdown(data=raw)[1], case
+            assert text in to_text(data=raw)[1], case
+            payload = document_structure(data=raw).payload
+            assert payload.body_html == html, case
+            assert payload.unreadable_parts == [], case
+
+    @pytest.mark.parametrize(
+        "prop_type",
+        [0x0102, 0x001F, 0x001E],
+        ids=["binary", "utf16", "string8"],
+    )
+    def test_a_corrupted_selected_body_fails_closed(self, prop_type: int) -> None:
         """A body property whose value stream is missing is a refusal, not a
         silently empty document: the caller asked for the body and the
-        container lies about it."""
-        raw = MsgBuilder().raw_entry(0x1013, 0x0102).string(0x1000, "plain fallback").build()
+        container lies about it. The rule is the same for every ``PR_HTML``
+        spelling."""
+        raw = MsgBuilder().raw_entry(0x1013, prop_type).string(0x1000, "plain fallback").build()
         for convert in (to_markdown, to_text):
             with pytest.raises(ValueError, match="property 0x1013 has no value stream"):
                 convert(data=raw)
@@ -613,6 +782,77 @@ class TestMsgStructure:
             None,
             False,
         )
+
+    @pytest.mark.parametrize(
+        "prop_type",
+        [0x0102, 0x001F, 0x001E],
+        ids=["binary", "utf16", "string8"],
+    )
+    @pytest.mark.parametrize(
+        ("flags", "loss"),
+        [
+            (0x2 | 0x4, "property 0x1013 has no value stream"),
+            (0x4, "property 0x1013 is marked unreadable"),
+        ],
+        ids=["missing-stream", "unreadable-entry"],
+    )
+    def test_a_damaged_html_spelling_owns_the_property_in_both_lanes(
+        self, prop_type: int, flags: int, loss: str
+    ) -> None:
+        """A damaged primary is not skipped for a valid lower HTML spelling:
+        conversion refuses, while structure records one loss and selects the
+        readable RTF part ahead of plain text."""
+        builder = MsgBuilder().raw_entry(0x1013, prop_type, flags=flags)
+        if prop_type == 0x0102:
+            builder.string(0x1013, "<p>lower unicode</p>")
+            builder.string8(0x1013, b"<p>lower string8</p>")
+        elif prop_type == 0x001F:
+            builder.string8(0x1013, b"<p>lower string8</p>")
+        raw = (
+            builder.binary(0x1009, _mela(b"{\\rtf1 rtf body}"))
+            .string(0x1000, "plain body")
+            .build()
+        )
+
+        for convert in (to_markdown, to_text):
+            with pytest.raises(ValueError, match=loss):
+                convert(data=raw)
+        payload = document_structure(data=raw).payload
+        assert (payload.body_format, payload.body_html, payload.body_text) == (
+            "rtf",
+            None,
+            "plain body",
+        )
+        assert payload.has_rtf is True
+        assert payload.unreadable_parts == [loss]
+
+    @pytest.mark.parametrize(
+        "prop_type",
+        [0x0102, 0x001F, 0x001E],
+        ids=["binary", "utf16", "string8"],
+    )
+    @pytest.mark.parametrize("value", [b"", b"\0", b"\0\0"], ids=["empty", "nul", "two-nuls"])
+    def test_an_empty_html_body_still_selects_html(self, prop_type: int, value: bytes) -> None:
+        """Empty and NUL-only values are present HTML bodies, not a reason
+        to fall through to the RTF or plain parts."""
+        raw = (
+            MsgBuilder()
+            .raw_entry(0x1013, prop_type)
+            .raw_stream(f"__substg1.0_1013{prop_type:04X}", value)
+            .binary(0x1009, _mela(b"{\\rtf1 rtf body}"))
+            .string(0x1000, "plain body")
+            .build()
+        )
+
+        payload = document_structure(data=raw).payload
+
+        assert (payload.body_format, payload.body_html, payload.body_text) == (
+            "html",
+            "",
+            "plain body",
+        )
+        assert payload.has_rtf is True
+        assert payload.unreadable_parts == []
 
     def test_metadata_losses_are_reported_without_failing(self) -> None:
         """The bounded-degradation contract through the public API: a
@@ -858,6 +1098,10 @@ class TestMsgAsyncParity:
         structure = document_structure(str(path))
         assert structure.format == "msg"
         assert isinstance(structure.payload, MsgStructure)
+        string_html = MsgBuilder().string(0x1013, "<p>café 日本語</p>").build()
+        string8_html = (
+            MsgBuilder().integer(0x3FDE, 1252).string8(0x1013, b"<p>caf\xe9</p>").build()
+        )
 
         async def collect() -> dict[str, object]:
             return {
@@ -869,12 +1113,24 @@ class TestMsgAsyncParity:
                 "tables": await payload_aio.page_tables(data=raw),
                 "images": await payload_aio.page_images(str(path)),
                 "chars": await payload_aio.page_text_chars(data=raw),
+                "string_markdown": await payload_aio.to_markdown(data=string_html),
+                "string_text": await payload_aio.to_text(data=string_html),
+                "string_structure": await payload_aio.document_structure(data=string_html),
+                "string8_markdown": await payload_aio.to_markdown(data=string8_html),
+                "string8_text": await payload_aio.to_text(data=string8_html),
+                "string8_structure": await payload_aio.document_structure(data=string8_html),
             }
 
         answers = asyncio.run(collect())
         assert answers["markdown"] == to_markdown(str(path))
         assert answers["text"] == to_text(data=raw)
         assert answers["structure"] == structure
+        assert answers["string_markdown"] == to_markdown(data=string_html)
+        assert answers["string_text"] == to_text(data=string_html)
+        assert answers["string_structure"] == document_structure(data=string_html)
+        assert answers["string8_markdown"] == to_markdown(data=string8_html)
+        assert answers["string8_text"] == to_text(data=string8_html)
+        assert answers["string8_structure"] == document_structure(data=string8_html)
         assert answers["geometry"] == [None]
         assert answers["layout"] == page_layout(str(path))
         assert answers["tables"] == page_tables(data=raw)

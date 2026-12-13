@@ -18,10 +18,11 @@
 //! Errors are the expected answer for malformed or unrecognized input; only
 //! panics, unbounded growth, and contract violations are bugs. The tracked
 //! seed corpus (`fuzz/seeds/documents_msg/`) carries the protocol's two
-//! published `LZFu` examples, an uncompressed `MELA` stream, and two messages
+//! published `LZFu` examples, an uncompressed `MELA` stream, and three messages
 //! from the Python fixture builder in `tests/documents.py`: its
 //! `generate_msg_structure` fixture (recipients, attachments, both body
-//! parts) and a minimal subject/body/recipient message. Random bytes
+//! parts), a minimal subject/body/recipient message, and a message carrying
+//! a UTF-16LE (`PtypString`) `PR_HTML` body. Random bytes
 //! effectively never spell a valid CFB directory, so without them a short
 //! pass would only ever reach the refusal paths.
 
