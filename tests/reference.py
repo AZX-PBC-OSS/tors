@@ -1078,9 +1078,8 @@ _OPT_IN_RULES: tuple[str, ...] = (
     "uri_userinfo_passwordless",
 )
 
-#: The `LOG_RULES_DEFAULT` preset: every high-precision rule (no
-#: truncated-PEM, full-userinfo, or bare-bearer lane). `rules=None` selects
-#: exactly this set.
+#: The `LOG_RULES_DEFAULT` preset: every high-precision rule (excluding the
+#: opt-in rules in `_OPT_IN_RULES`). `rules=None` selects exactly this set.
 LOG_RULES_DEFAULT: tuple[str, ...] = tuple(
     name for name in SCRUB_RULES if name not in _OPT_IN_RULES
 )
@@ -1736,37 +1735,61 @@ def _auth_frame_closes_at(text: str, pos: int, kind: str, quote: str) -> bool:
     return False
 
 
-def _looks_like_auth_param(text: str, i: int) -> bool:
-    """Whether the value starting at `i` opens a structural `#auth-param`
-    (`token [ \\t]* = [ \\t]* ( token / quoted-string )`). The byte after the `=`
-    must be a quote or a value byte that is not `=`, which keeps `Basic abc==`
-    in the single-token branch."""
+def _auth_bare_fail_closed_end(text: str, start: int) -> int:
+    """The fail-closed end of a bare header value from `start`: stops at the
+    next real `\\r`/`\\n`, an unescaped literal `\\r`/`\\n` separator, or EOF."""
+    n = len(text)
+    i = start
+    while i < n:
+        ch = text[i]
+        if ch in "\r\n":
+            return i
+        if ch == "\\":
+            if i + 1 < n and text[i + 1] in "nr":
+                return i
+            if i + 1 < n and text[i + 1] == "\\":
+                i += 2
+                continue
+        i += 1
+    return n
+
+
+def _classify_auth_param_start(text: str, i: int) -> tuple[str, int]:
+    """Classify whether a bare value starting at `i` opens a structural
+    `#auth-param` (`token [ \\t]* = [ \\t]* ( token / quoted-string )`), a
+    malformed `#auth-param` whose value is missing or invalid, or a single
+    token. Uses the exact same quote-frame and `_AUTH_PARAM_VALUE_STOPS` /
+    `isspace` classification as `_auth_param_list_end` so detector and parser
+    never disagree, while keeping `token68` padding shapes (`Basic abc==`,
+    `Basic dXNlcjpwYXNz=)`) in the single-token branch."""
     n = len(text)
     if i >= n or not _is_ascii_alnum(text[i]):
-        return False
+        return ("not_param", i)
     i += 1
     while i < n and (_is_ascii_alnum(text[i]) or text[i] in "_.-"):
         i += 1
     i = _skip_hspace(text, i)
     if i >= n or text[i] != "=":
-        return False
+        return ("not_param", i)
     i = _skip_hspace(text, i + 1)
+    if _auth_param_quote_frame(text, i) is not None:
+        return ("valid", i)
     if i >= n:
-        return False
+        return ("not_param", i)
     ch = text[i]
-    if ch in "\"'":
-        return True
-    if ch == "\\":
-        return i + 1 < n and text[i + 1] in "\"'"
-    return ch not in "=,;" and not ch.isspace()
+    if not ch.isspace() and ch not in _AUTH_PARAM_VALUE_STOPS and ch != ";":
+        return ("valid", i)
+    if ch in "=;)]}>\r\n":
+        return ("not_param", i)
+    return ("malformed", i)
 
 
 def _auth_param_quote_frame(text: str, i: int) -> tuple[tuple[str, str], int] | None:
     """The value frame a `#auth-param` value opens with at `i`, and the length
     of that opening marker: a literal quote (`quoted`) or an escaped quote
-    (`escaped_quoted`), or `None` for an unquoted token value. The escaped arm
-    is what `_looks_like_auth_param` already accepts, so the parser and the
-    detector agree on the shape."""
+    (`escaped_quoted`), or `None` for an unquoted token value. Shared by
+    `_classify_auth_param_start` and `_auth_param_list_end` so detector and
+    parser agree on the shape."""
     if i >= len(text):
         return None
     if text[i] in "\"'":
@@ -1777,30 +1800,32 @@ def _auth_param_quote_frame(text: str, i: int) -> tuple[tuple[str, str], int] | 
 
 
 def _auth_param_list_end(text: str, start: int) -> int:
-    """The end of the comma-separated `#auth-param` list at `start`, or `start`
-    when the first parameter does not parse. Quoted parameter values (literal
-    or escaped) honour escapes; an unclosed quote, or a real newline reached
-    before the list ends, fails closed to that line/record boundary. Trailing
-    non-comma log fields (`status=200`) are not part of the list. Every
-    character is visited once."""
+    """The end of the comma-separated `#auth-param` list at `start`. Quoted
+    parameter values (literal or escaped) honour escapes; an unclosed quote, a
+    malformed or empty parameter introduced after `,`, or an unquoted value
+    colliding with `=` fails closed to the bare line/record boundary instead
+    of leaving trailing parameters exposed. Trailing non-comma log fields
+    (`status=200` or `; next=ok`) are not part of the list. Every character
+    is visited once."""
     n = len(text)
     i = start
     last_value_end = start
+    after_comma = False
     while True:
         if i >= n or not _is_ascii_alnum(text[i]):
-            break
+            return _auth_bare_fail_closed_end(text, i) if after_comma else last_value_end
         i += 1
         while i < n and (_is_ascii_alnum(text[i]) or text[i] in "_.-"):
             i += 1
         while i < n and text[i] in " \t":
             i += 1
         if i >= n or text[i] != "=":
-            break
+            return _auth_bare_fail_closed_end(text, i) if after_comma else last_value_end
         i += 1
         while i < n and text[i] in " \t":
             i += 1
         if i >= n:
-            break
+            return _auth_bare_fail_closed_end(text, i) if after_comma else last_value_end
         # The value frame must be consumed here, because the structural
         # detector accepts the escaped shape too: stopping on its backslash
         # would mask the parameter name and leave the value.
@@ -1817,8 +1842,8 @@ def _auth_param_list_end(text: str, start: int) -> int:
                 not text[i].isspace() and text[i] not in _AUTH_PARAM_VALUE_STOPS
             ):
                 i += 1
-            if i == value_start:
-                break
+            if i == value_start or (i < n and text[i] == "="):
+                return _auth_bare_fail_closed_end(text, i)
         last_value_end = i
         after = i
         while after < n and text[after] in " \t":
@@ -1827,8 +1852,9 @@ def _auth_param_list_end(text: str, start: int) -> int:
             after += 1
             while after < n and text[after] in " \t":
                 after += 1
-            if after < n:
+            if after < n and text[after] not in "\r\n":
                 i = after
+                after_comma = True
                 continue
         break
     return last_value_end
@@ -1895,14 +1921,11 @@ def _known_scheme_credential(
     if start >= len(text) or text[start] in "\r\n":
         return None
     if kind == "bare":
-        # The param-list detector and the list parser must agree: when the
-        # detected prefix does not parse into a list, the single-token branch
-        # still owns the credential (see the Rust scanner).
-        list_end = start
-        if _looks_like_auth_param(text, start):
-            list_end = _auth_param_list_end(text, start)
-        if list_end > start:
-            end = list_end
+        param_kind, param_pos = _classify_auth_param_start(text, start)
+        if param_kind == "valid":
+            end = _auth_param_list_end(text, start)
+        elif param_kind == "malformed":
+            end = _auth_bare_fail_closed_end(text, param_pos)
         else:
             end = start
             while end < len(text) and (
@@ -2142,14 +2165,17 @@ def _cookie_headers_mask(text: str) -> str:
             value_start = after_colon + quote_len
         else:
             value_start = after_colon
-            if (
-                not key_had_closing_quote
-                and name_start >= 1
-                and text[name_start - 1] in ('"', "'")
-                and (name_start == 1 or text[name_start - 2] not in _ASCII_WORD_CHARS)
-            ):
-                frame_kind = "wrapper"
-                frame_quote = text[name_start - 1]
+            wrapper_frame = (
+                None if key_had_closing_quote else _quote_frame_before(text, name_start, 0)
+            )
+            if wrapper_frame is not None:
+                (is_escaped, quote), length = wrapper_frame
+                open_start = name_start - length
+                if open_start == 0 or text[open_start - 1] not in _ASCII_WORD_CHARS:
+                    frame_kind = "escaped" if is_escaped else "wrapper"
+                    frame_quote = quote
+                else:
+                    frame_kind = "bare"
             else:
                 frame_kind = "bare"
 

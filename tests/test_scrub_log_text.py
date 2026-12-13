@@ -1856,6 +1856,94 @@ class TestAuthHeadersExtended:
         assert reference_scrub_log_text(text, AUTH_EXTENDED) == "Authorization: Digest ***"
 
     @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            # Mid-list malformed or empty parameters fail closed rather than
+            # exposing trailing Digest responses or SigV4 signatures.
+            (
+                'Authorization: Digest realm="x", username=, response="deadbeef"',
+                "Authorization: Digest ***",
+            ),
+            (
+                "Authorization: AWS4-HMAC-SHA256 "
+                "Credential=AKIA1234567890/aws4_request, SignedHeaders=, "
+                "Signature=fe5f1024",
+                "Authorization: AWS4-HMAC-SHA256 ***",
+            ),
+            (
+                'Authorization: Digest realm="x", username=, response="deadbeef"\nNext: ok',
+                "Authorization: Digest ***\nNext: ok",
+            ),
+            (
+                r'Authorization: Digest realm="x", username=, response="deadbeef"\nNext: ok',
+                r"Authorization: Digest ***\nNext: ok",
+            ),
+            (
+                'Authorization: Digest realm="x", , response="deadbeef"',
+                "Authorization: Digest ***",
+            ),
+            (
+                'Authorization: Digest realm="x", broken, response="deadbeef"',
+                "Authorization: Digest ***",
+            ),
+            # First-list malformed parameters and unquoted values colliding with `=`.
+            (
+                'Authorization: Digest username=, response="deadbeef"',
+                "Authorization: Digest ***",
+            ),
+            (
+                'Authorization: Digest nonce=YWJj=, response="deadbeef"',
+                "Authorization: Digest ***",
+            ),
+            # Unicode whitespace (U+00A0 NBSP) right after `=` fails closed
+            # cleanly with detector and parser agreeing on the stop class.
+            (
+                "Authorization: Digest realm=\u00a0secret123456",
+                "Authorization: Digest ***",
+            ),
+            (
+                "Authorization: Digest realm=\u00a0secret123456\nNext: ok",
+                "Authorization: Digest ***\nNext: ok",
+            ),
+            (
+                'Authorization: Digest realm="x", username=\u00a0secret123456',
+                "Authorization: Digest ***",
+            ),
+            # Valid comma-less trailing log fields stay preserved.
+            (
+                'Authorization: Digest realm="x", response="abc" status=401',
+                "Authorization: Digest *** status=401",
+            ),
+            (
+                'Authorization: Digest realm="x", response="abc"; next=ok',
+                "Authorization: Digest ***; next=ok",
+            ),
+        ],
+        ids=[
+            "mid-list-empty-digest",
+            "mid-list-empty-sigv4",
+            "mid-list-empty-real-newline",
+            "mid-list-empty-escaped-newline",
+            "mid-list-empty-element",
+            "mid-list-missing-equals",
+            "first-list-empty",
+            "unquoted-equals-collision",
+            "first-param-nbsp",
+            "first-param-nbsp-newline",
+            "mid-list-nbsp",
+            "valid-trailing-space-field",
+            "valid-trailing-semicolon-field",
+        ],
+    )
+    def test_malformed_auth_param_lists_fail_closed_without_over_consuming_valid_tails(
+        self, text: str, expected: str
+    ) -> None:
+        assert scrub_log_text(text, AUTH_EXTENDED) == expected
+        assert scrub_log_text(text, "all") == expected
+        assert reference_scrub_log_text(text, AUTH_EXTENDED) == expected
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
+
+    @pytest.mark.parametrize(
         "text",
         [
             # Prose and 2-word PascalCase enum names are spared.
@@ -2142,6 +2230,22 @@ class TestCookieHeaders:
                 "{'msg': 'req Cookie: sid=abc', 'level': 'INFO'}",
                 "{'msg': 'req Cookie: ***', 'level': 'INFO'}",
             ),
+            (
+                r'{"msg": "curl -H \"Cookie: sid=abc\" https://api.example.com/v1", "status": 401}',
+                r'{"msg": "curl -H \"Cookie: ***\" https://api.example.com/v1", "status": 401}',
+            ),
+            (
+                r'{"msg": "curl -H \'Cookie: sid=abc\' https://api.example.com/v1"}',
+                r'{"msg": "curl -H \'Cookie: ***\' https://api.example.com/v1"}',
+            ),
+            (
+                r'\\"Cookie: sid=abc" trailing',
+                r'\\"Cookie: ***" trailing',
+            ),
+            (
+                r'{\"msg\":\"Cookie: sid=abc\",\"level\":\"INFO\"}',
+                r'{\"msg\":\"Cookie: ***\",\"level\":\"INFO\"}',
+            ),
             ('Cookie: sid="abc"; theme=dark', "Cookie: ***"),
             ('Cookie: sid=abc; raw="unterminated', "Cookie: ***"),
             (r"Cookie: sid=abc\rNext: ok", r"Cookie: ***\rNext: ok"),
@@ -2149,8 +2253,8 @@ class TestCookieHeaders:
             # double-escaped strings or mid-field space-separated logfmt
             # consume through EOL/EOF rather than guessing a delimiter.
             (
-                r'{\"msg\":\"Cookie: sid=abc\",\"level\":\"INFO\"}',
-                r'{\"msg\":\"Cookie: ***',
+                r'{\"msg\":\"hdr Cookie: sid=abc\",\"level\":\"INFO\"}',
+                r'{\"msg\":\"hdr Cookie: ***',
             ),
             (
                 'level=info msg="hdr Cookie: sid=abc" request_id=r1',
@@ -2159,6 +2263,7 @@ class TestCookieHeaders:
         ]:
             assert scrub_log_text(text, COOKIE) == expected, text
             assert scrub_log_text(text) == expected, text
+            assert scrub_log_text(text, LOG_RULES_ALL) == expected, text
             assert reference_scrub_log_text(text, COOKIE) == expected, text
 
 
@@ -2543,11 +2648,11 @@ class TestDefaultRuleSet:
         assert scrub_log_text(text) is text
         assert scrub_log_text(text, LOG_RULES_ALL) == "***"
 
-    def test_the_all_preset_composes_both_optin_lanes_with_the_default_chain(self) -> None:
+    def test_the_all_preset_composes_optin_lanes_with_the_default_chain(self) -> None:
         # One assembled payload through the real entry point: a passwordless
         # authority, an escaped DETAIL run, a framed Authorization header, a
         # bare short Bearer token, a JWT, query credentials, and a vendor
-        # secret. The default chain spares only the two opt-in shapes.
+        # secret. The default chain spares the opt-in shapes.
         text = (
             "provision failed: postgres://worker@db.internal:5432/prod\n"
             "JobError('duplicate key\\nDETAIL:  Key (email)=(a@b) exists.')\n"
@@ -3651,6 +3756,122 @@ class TestCredentialPayloadEquivalence:
             ), repr(ch)
 
 
+@st.composite
+def _opt_in_fixed_point_texts(draw: st.DrawFn) -> str:
+    """Mix planted credential templates for every opt-in lane with arbitrary
+    surrounding text so fixed-point checks reliably exercise acting inputs
+    rather than no-op Unicode strings."""
+    kind = draw(
+        st.sampled_from(
+            [
+                "bare_query",
+                "auth_extended",
+                "userinfo",
+                "bare_bearer",
+                "truncated_pem",
+                "combined",
+                "arbitrary",
+            ]
+        )
+    )
+    if kind == "arbitrary":
+        return draw(_ANY_TEXT)
+
+    prefix = draw(st.sampled_from(["", "msg=", "req ", '{"m": "', "\n"]))
+    suffix = draw(st.sampled_from(["", " status=200", '"}', "\nNext: ok", " &x=1"]))
+
+    def draw_bare_query() -> str:
+        key = draw(st.sampled_from(["key", "token", "secret", "password", "api_key", "pwd"]))
+        val = draw(
+            st.sampled_from(
+                [
+                    "s3cret",
+                    "'a b'c",
+                    '"quoted"',
+                    "a/b&:pw@h",
+                    "***",
+                ]
+            )
+        )
+        extra = draw(st.sampled_from(["", "&token=t2", "&password='x y'z", " host=db password=p2"]))
+        return f"{key}={val}{extra}"
+
+    def draw_auth_extended() -> str:
+        return draw(
+            st.sampled_from(
+                [
+                    "Authorization: Bearer abcdef123456",
+                    "Proxy-Authorization: Basic dXNlcjpwYXNz",
+                    'Authorization: Digest username="Mufasa", realm="x", response="abc"',
+                    'Authorization: Digest realm="x", username=, response="deadbeef"',
+                    "Authorization: Digest realm=\u00a0secret123456",
+                    "Authorization: abcdefghijklmnop1234",
+                    "Authorization: Bearer Bearer ab1234",
+                    r'{"msg": "curl -H \"Authorization: Bearer abcdef\" https://api.example.com/v1"}',
+                ]
+            )
+        )
+
+    def draw_userinfo() -> str:
+        return draw(
+            st.sampled_from(
+                [
+                    "https://token@host/api",
+                    "postgres://worker@db.internal:5432/prod",
+                    "postgres://u:pw@db.internal/prod",
+                    "https://token@h postgres://u:pw@db",
+                    "x://u&pwd='a'/b&:pw@h",
+                    "pg://token@h\\nDETAIL:x@h')",
+                ]
+            )
+        )
+
+    def draw_bare_bearer() -> str:
+        return draw(
+            st.sampled_from(
+                [
+                    "Bearer status-secret",
+                    "Bearer ab1234",
+                    '\\"Bearer dG9rZW4=\\"',
+                    "Authorization: Bearer short Bearer ab1234",
+                ]
+            )
+        )
+
+    def draw_truncated_pem() -> str:
+        return draw(
+            st.sampled_from(
+                [
+                    "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA",
+                    "-----BEGIN PRIVATE KEY-----\nMIIB",
+                ]
+            )
+        )
+
+    if kind == "bare_query":
+        lead = draw(st.sampled_from(["", "?", "&", prefix]))
+        return f"{lead}{draw_bare_query()}{suffix}"
+    if kind == "auth_extended":
+        return f"{prefix}{draw_auth_extended()}{suffix}"
+    if kind == "userinfo":
+        return f"{prefix}{draw_userinfo()}{suffix}"
+    if kind == "bare_bearer":
+        return f"{prefix}{draw_bare_bearer()}{suffix}"
+    if kind == "truncated_pem":
+        return f"{prefix}{draw_truncated_pem()}{suffix}"
+
+    # Combined: assemble multiple opt-in credential shapes in one payload.
+    parts = [
+        draw_bare_query(),
+        draw_auth_extended(),
+        draw_userinfo(),
+        draw_bare_bearer(),
+    ]
+    if draw(st.booleans()):
+        parts.append(draw_truncated_pem())
+    return "\n".join(parts) + suffix
+
+
 class TestHypothesisInvariants:
     @given(_ANY_TEXT)
     @settings(max_examples=300)
@@ -3690,20 +3911,35 @@ class TestHypothesisInvariants:
             # fired replacement, so the no-fire path must preserve identity.
             assert once is text
 
-    @given(_ANY_TEXT)
+    @example(text="key='a b'c&token=tok123")
+    @example(text='Authorization: Digest realm="x", username=, response="deadbeef"')
+    @example(text="Authorization: Bearer Bearer ab1234")
+    @example(text="https://token@h postgres://u:pw@db")
+    @example(text="Bearer status-secret")
+    @example(text="-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA")
+    @example(
+        text=(
+            "key=s3cret&token=t1\n"
+            "Authorization: abcdefghijklmnop1234\n"
+            "https://token@host\n"
+            "Bearer status-secret"
+        )
+    )
+    @given(_opt_in_fixed_point_texts())
     @settings(max_examples=300)
     def test_the_opt_in_rules_are_one_call_fixed_points(self, text: str) -> None:
-        # The three opt-in rule families that do not ride the userinfo fast
-        # path: each one call returns the stable value, so a caller never
-        # reapplies the scrub and never sees an intermediate redaction. The
-        # bare query mode's re-mask, the auth grammar's `***` guard, and the
-        # fused userinfo pass are each what make this hold.
+        # Every opt-in rule and fused opt-in combination reaches its value
+        # fixed point in one public call, so a caller never reapplies the
+        # scrub and never sees an intermediate redaction.
         for rules in (
             ["uri_query_creds_bare"],
             ["auth_headers_extended"],
             ["auth_headers", "bare_bearer", "auth_headers_extended"],
             ["uri_userinfo_passwordless"],
             ["uri_userinfo", "uri_userinfo_passwordless"],
+            ["uri_userinfo_full"],
+            ["bare_bearer"],
+            ["pem_key_truncated"],
             ["uri_query_creds_bare", "libpq_conninfo_creds"],
             LOG_RULES_ALL,
         ):

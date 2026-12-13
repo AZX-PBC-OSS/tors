@@ -1440,9 +1440,10 @@ fn has_credential_byte(bytes: &[u8], start: usize, end: usize) -> bool {
 
 /// The forward scan of one authority component, from just past `://` to the
 /// first `/`, `?`, `#`, whitespace, or escaped `DETAIL:` marker (or EOF).
-/// Shared by the full-userinfo, passwordless-userinfo, and fused scanners so
-/// the three cannot disagree about where an authority ends or which marker
-/// truncates it.
+/// Shared by the full-userinfo and passwordless-userinfo scanners so they
+/// cannot disagree about where an authority ends or which marker truncates it.
+/// The plain password scanner keeps its own username walk, and the fused
+/// password + passwordless stage unions the plain and passwordless spans.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AuthorityScan {
     authority_start: usize,
@@ -2218,14 +2219,49 @@ fn is_auth_param_value_stop(c: char) -> bool {
     is_python_space(c) || matches!(c, ',' | '=' | '"' | '\'' | '\\' | ')' | ']' | '}' | '>')
 }
 
-/// Whether the value starting at `i` opens a structural `#auth-param`
-/// (`token [ \t]* = [ \t]* ( token / quoted-string )`). The byte after the
-/// `=` must be a quote or a value byte that is not `=`, which is what keeps
-/// `Basic abc==` in the single-token branch instead of misreading it as a
-/// parameter list.
-fn looks_like_auth_param(bytes: &[u8], mut i: usize) -> bool {
+/// Classification of a bare value start after a known auth scheme.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthParamStart {
+    /// Does not open an `#auth-param` list; handle as a single bare token.
+    NotParam,
+    /// Opens a well-formed `#auth-param` (`name = value`).
+    Valid,
+    /// Opens a malformed `#auth-param` (empty or invalid value after `=`,
+    /// such as `username=, response=...` or Unicode whitespace after `=`),
+    /// which must fail closed from the given byte offset.
+    Malformed(usize),
+}
+
+/// The fail-closed end of a bare header value from `from`: stops at the next
+/// real `\r`/`\n`, an unescaped literal `\r`/`\n` header separator, or EOF.
+fn auth_bare_fail_closed_end(bytes: &[u8], from: usize) -> usize {
+    let limit = bytes.len();
+    let mut i = from;
+    while i < limit {
+        match bytes[i] {
+            b'\r' | b'\n' => return i,
+            b'\\' => match bytes.get(i + 1) {
+                Some(b'n' | b'r') => return i,
+                Some(b'\\') => i += 2,
+                _ => i += 1,
+            },
+            _ => i += 1,
+        }
+    }
+    limit
+}
+
+/// Classify whether a bare value starting at `i` opens a structural
+/// `#auth-param` (`token [ \t]* = [ \t]* ( token / quoted-string )`), a
+/// malformed `#auth-param` whose value is missing or invalid, or a single
+/// token. Uses the exact same quote-frame and `is_auth_param_value_stop`
+/// classification as [`auth_param_list_end`] so the detector and parser never
+/// disagree, while keeping `token68` padding shapes such as `Basic abc==` and
+/// `Basic dXNlcjpwYXNz=)` in the single-token branch.
+fn classify_auth_param_start(text: &str, mut i: usize) -> AuthParamStart {
+    let bytes = text.as_bytes();
     if !bytes.get(i).is_some_and(u8::is_ascii_alphanumeric) {
-        return false;
+        return AuthParamStart::NotParam;
     }
     i += 1;
     while bytes
@@ -2234,29 +2270,34 @@ fn looks_like_auth_param(bytes: &[u8], mut i: usize) -> bool {
     {
         i += 1;
     }
-    while matches!(bytes.get(i), Some(b' ' | b'\t')) {
-        i += 1;
-    }
+    i = skip_hspace(bytes, i);
     if bytes.get(i) != Some(&b'=') {
-        return false;
+        return AuthParamStart::NotParam;
     }
-    i += 1;
-    while matches!(bytes.get(i), Some(b' ' | b'\t')) {
-        i += 1;
+    i = skip_hspace(bytes, i + 1);
+    if auth_param_quote_frame(bytes, i).is_some() {
+        return AuthParamStart::Valid;
     }
-    match bytes.get(i) {
-        Some(b'"' | b'\'') => true,
-        Some(b'\\') => matches!(bytes.get(i + 1), Some(b'"' | b'\'')),
-        Some(&b) => b != b'=' && b != b',' && b != b';' && !b.is_ascii_whitespace(),
-        None => false,
+    let Some(c) = text[i..].chars().next() else {
+        return AuthParamStart::NotParam;
+    };
+    if !is_auth_param_value_stop(c) && c != ';' {
+        return AuthParamStart::Valid;
     }
+    // `=` followed by another `=`, a closing frame delimiter, `;`, or a real
+    // line break is a single `token68` ending in padding (e.g. `Basic abc==`
+    // or `Basic dXNlcjpwYXNz=)`), not a malformed parameter list.
+    if matches!(c, '=' | ';' | ')' | ']' | '}' | '>' | '\r' | '\n') {
+        return AuthParamStart::NotParam;
+    }
+    AuthParamStart::Malformed(i)
 }
 
 /// The value frame a `#auth-param` value opens with at `i`, and the byte
 /// length of that opening marker: a literal quote (`Quoted`) or an escaped
-/// quote (`EscapedQuoted`), or `None` for an unquoted token value. The escaped
-/// arm is what [`looks_like_auth_param`] already accepts, so the parser and
-/// the detector agree on the shape.
+/// quote (`EscapedQuoted`), or `None` for an unquoted token value. Shared by
+/// [`classify_auth_param_start`] and [`auth_param_list_end`] so the detector
+/// and the parser agree on the shape.
 fn auth_param_quote_frame(bytes: &[u8], i: usize) -> Option<(AuthValueFrame, usize)> {
     match bytes.get(i) {
         Some(&quote @ (b'"' | b'\'')) => Some((AuthValueFrame::Quoted(quote), 1)),
@@ -2268,21 +2309,27 @@ fn auth_param_quote_frame(bytes: &[u8], i: usize) -> Option<(AuthValueFrame, usi
     }
 }
 
-/// The end of the comma-separated `#auth-param` list starting at `from`, or
-/// `from` when the first parameter does not parse. Quoted parameter values
-/// honour escapes; an unclosed quote, or a real newline reached before the
-/// list ends, fails closed to that line/record boundary. Trailing log fields
-/// that are not comma-introduced (`status=200` after a space) are not part of
-/// the list, so the mask stops before them. Every byte is visited once: the
+/// The end of the comma-separated `#auth-param` list starting at `from`.
+/// Quoted parameter values honour escapes; an unclosed quote, a malformed or
+/// empty parameter introduced after `,`, or an unquoted value colliding with
+/// `=` fails closed to the bare line/record boundary instead of leaving
+/// trailing parameters exposed. Trailing log fields that are not
+/// comma-introduced (`status=200` after a space or `; next=ok`) are not part
+/// of the list, so the mask stops before them. Every byte is visited once: the
 /// walk only moves forward, so no candidate can re-read another's bytes.
 fn auth_param_list_end(text: &str, from: usize) -> usize {
     let bytes = text.as_bytes();
     let limit = bytes.len();
     let mut i = from;
     let mut last_value_end = from;
+    let mut after_comma = false;
     loop {
         if !bytes.get(i).is_some_and(u8::is_ascii_alphanumeric) {
-            break;
+            return if after_comma {
+                auth_bare_fail_closed_end(bytes, i)
+            } else {
+                last_value_end
+            };
         }
         i += 1;
         while i < limit
@@ -2292,11 +2339,19 @@ fn auth_param_list_end(text: &str, from: usize) -> usize {
         }
         i = skip_hspace(bytes, i);
         if i >= limit || bytes[i] != b'=' {
-            break;
+            return if after_comma {
+                auth_bare_fail_closed_end(bytes, i)
+            } else {
+                last_value_end
+            };
         }
         i = skip_hspace(bytes, i + 1);
         if i >= limit {
-            break;
+            return if after_comma {
+                auth_bare_fail_closed_end(bytes, i)
+            } else {
+                last_value_end
+            };
         }
         // The parameter value: a literal or escaped quoted string, or one
         // token. The escaped shape must be consumed here, because the
@@ -2318,8 +2373,8 @@ fn auth_param_list_end(text: &str, from: usize) -> usize {
                     }
                     i += c.len_utf8();
                 }
-                if i == value_start {
-                    break;
+                if i == value_start || bytes.get(i) == Some(&b'=') {
+                    return auth_bare_fail_closed_end(bytes, i);
                 }
             }
         }
@@ -2327,7 +2382,8 @@ fn auth_param_list_end(text: &str, from: usize) -> usize {
         let after = skip_hspace(bytes, i);
         if after < limit && bytes[after] == b',' {
             i = skip_hspace(bytes, after + 1);
-            if i < limit {
+            if i < limit && !matches!(bytes[i], b'\r' | b'\n') {
+                after_comma = true;
                 continue;
             }
         }
@@ -2434,24 +2490,17 @@ fn known_scheme_credential(
         return None;
     }
     let end = match frame {
-        AuthValueFrame::Bare => {
-            // The param-list detector and the list parser must agree. When the
-            // detected prefix does not parse into a list (its first value byte
-            // is one the param value class stops at, such as a `=` right
-            // before a closing bracket in `Basic dXNlcjpwYXNz=)`), the
-            // single-token branch still owns the credential, so a
-            // credential-shaped prefix can never be left whole.
-            let list_end = if looks_like_auth_param(bytes, start) {
-                auth_param_list_end(text, start)
-            } else {
-                start
-            };
-            if list_end > start {
-                list_end
-            } else {
-                value_end(text, start, is_auth_ext_token_byte)?.1
-            }
-        }
+        AuthValueFrame::Bare => match classify_auth_param_start(text, start) {
+            // Detector and parser share the same value-stop and quote-frame
+            // classification: a valid start always parses at least its first
+            // parameter and fails closed on any mid-list malformed parameter,
+            // while a malformed first parameter fails closed to the bare
+            // line/record end rather than masking only `name=` and exposing
+            // the remaining credential material.
+            AuthParamStart::Valid => auth_param_list_end(text, start),
+            AuthParamStart::Malformed(pos) => auth_bare_fail_closed_end(bytes, pos),
+            AuthParamStart::NotParam => value_end(text, start, is_auth_ext_token_byte)?.1,
+        },
         AuthValueFrame::Quoted(_)
         | AuthValueFrame::EscapedQuoted(_)
         | AuthValueFrame::WrapperQuoted(_) => {
@@ -2762,11 +2811,13 @@ fn mask_cookie_headers_edits(text: &str) -> Vec<(usize, usize)> {
             }
             None => {
                 let frame = if !key_had_closing_quote
-                    && name_start >= 1
-                    && matches!(bytes[name_start - 1], b'"' | b'\'')
-                    && (name_start == 1 || !is_ascii_word_byte(bytes[name_start - 2]))
+                    && let Some((quote_frame, len)) = quote_frame_before(bytes, name_start, 0)
+                    && (name_start == len || !is_ascii_word_byte(bytes[name_start - len - 1]))
                 {
-                    CookieValueFrame::WrapperQuoted(bytes[name_start - 1])
+                    match quote_frame {
+                        QuoteFrame::Plain(quote) => CookieValueFrame::WrapperQuoted(quote),
+                        QuoteFrame::Escaped(quote) => CookieValueFrame::EscapedQuoted(quote),
+                    }
                 } else {
                     CookieValueFrame::Bare
                 };
@@ -3543,20 +3594,20 @@ fn scrub_log_text_bounded<'a>(text: &'a str, rules: RuleSet, round_limit: usize)
 
 /// One whole-chain round, in canonical order (caller selection order is
 /// irrelevant): the userinfo mask (`uri_userinfo_full`'s widest mode when
-/// selected, since it subsumes `uri_userinfo`), the DETAIL rule's two
-/// passes, then the protocol rules (`auth_headers` before `jwt_tokens`, so an
-/// `Authorization: Bearer <jwt>` keeps its header and scheme and masks
-/// whole, combined with the opt-in `bare_bearer` scan by overlap union when
-/// both are selected; `oauth_tokens`
-/// before the conninfo/signature passes, whose anchors it would otherwise
-/// compete with), the signature rule, the
-/// combined conninfo pass, and LAST the unified secret-token pass (the
-/// `secret_impl` high-precision grammars plus, when selected, the fused
-/// truncated-PEM lane — one scan over the union). Each pass runs over the
-/// current text and no pass rescans another's output. A pass that fires
-/// moves the chain onto its owned output; a pass that does not fire
-/// returns the borrow, and the chain stays where it was. The result is
-/// borrowed — the identity lane — exactly when no rule fired in this round.
+/// selected, since it subsumes `uri_userinfo` and `uri_userinfo_passwordless`,
+/// or the fused `uri_userinfo` + `uri_userinfo_passwordless` union when both
+/// are selected), the DETAIL rule's two passes, then the protocol rules
+/// (`auth_headers`, `bare_bearer`, and `auth_headers_extended` combined by
+/// overlap union before `jwt_tokens`, so an `Authorization: Bearer <jwt>`
+/// keeps its header and scheme and masks whole; `oauth_tokens` before the
+/// conninfo/signature passes, whose anchors it would otherwise compete with),
+/// the signature rule, the combined conninfo pass, and LAST the unified
+/// secret-token pass (the `secret_impl` high-precision grammars plus, when
+/// selected, the fused truncated-PEM lane in one scan over the union). Each
+/// pass runs over the current text and no pass rescans another's output. A
+/// pass that fires moves the chain onto its owned output; a pass that does
+/// not fire returns the borrow, and the chain stays where it was. The result
+/// is borrowed (the identity lane) exactly when no rule fired in this round.
 ///
 /// One round is not a value fixed point: a round's replacements can arm a
 /// later round's anchor, which is why the public [`scrub_log_text`] runs
@@ -5211,11 +5262,11 @@ mod tests {
     }
 
     #[test]
-    fn the_all_preset_composes_both_optin_lanes_with_the_default_chain() {
+    fn the_all_preset_composes_optin_lanes_with_the_default_chain() {
         // One assembled payload through the real entry point: a passwordless
         // authority, an escaped DETAIL run, a framed Authorization header, a
         // bare short Bearer token, a JWT, query credentials, and a vendor
-        // secret. The default chain spares only the two opt-in shapes.
+        // secret. The default chain spares the opt-in shapes.
         let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHc0FK";
         let text = format!(
             "provision failed: postgres://worker@db.internal:5432/prod\n\
@@ -5338,15 +5389,31 @@ mod tests {
                 "{'msg': 'req Cookie: sid=abc', 'level': 'INFO'}",
                 "{'msg': 'req Cookie: ***', 'level': 'INFO'}",
             ),
-            // Raw HTTP headers, double-escaped embedded strings, mid-field
-            // space-separated logfmt, and genuinely unterminated bare headers
-            // fail closed to EOL/EOF.
+            (
+                r#"{"msg": "curl -H \"Cookie: sid=abc\" https://api.example.com/v1", "status": 401}"#,
+                r#"{"msg": "curl -H \"Cookie: ***\" https://api.example.com/v1", "status": 401}"#,
+            ),
+            (
+                r#"{"msg": "curl -H \'Cookie: sid=abc\' https://api.example.com/v1"}"#,
+                r#"{"msg": "curl -H \'Cookie: ***\' https://api.example.com/v1"}"#,
+            ),
+            (
+                r#"\\"Cookie: sid=abc" trailing"#,
+                r#"\\"Cookie: ***" trailing"#,
+            ),
+            (
+                r#"{\"msg\":\"Cookie: sid=abc\",\"level\":\"INFO\"}"#,
+                r#"{\"msg\":\"Cookie: ***\",\"level\":\"INFO\"}"#,
+            ),
+            // Raw HTTP headers, bare headers inside double-escaped strings,
+            // mid-field space-separated logfmt, and genuinely unterminated bare
+            // headers fail closed to EOL/EOF.
             ("Cookie: sid=\"abc\"; theme=dark", "Cookie: ***"),
             ("Cookie: sid=abc; raw=\"unterminated", "Cookie: ***"),
             (r"Cookie: sid=abc\rNext: ok", r"Cookie: ***\rNext: ok"),
             (
-                r#"{\"msg\":\"Cookie: sid=abc\",\"level\":\"INFO\"}"#,
-                r#"{\"msg\":\"Cookie: ***"#,
+                r#"{\"msg\":\"hdr Cookie: sid=abc\",\"level\":\"INFO\"}"#,
+                r#"{\"msg\":\"hdr Cookie: ***"#,
             ),
             (
                 r#"level=info msg="hdr Cookie: sid=abc" request_id=r1"#,
@@ -6384,15 +6451,40 @@ mod tests {
                 r#"Authorization: Digest username=\"bob\" status=200"#,
                 "Authorization: Digest *** status=200",
             ),
-            // A token68 run (`abc==`) is never misread as a parameter list.
+            // A token68 run (`abc==`) or padding before a closing frame
+            // delimiter (`dXNlcjpwYXNz=)`) stays in the single-token branch.
             ("Authorization: Basic abc==", "Authorization: Basic ***"),
-            // A credential that ends at a stop byte the param value class
-            // rejects (`dXNlcjpwYXNz=` right before a repr closer) still masks:
-            // the param detector and the param parser disagree here, and the
-            // single-token branch owns the value.
             (
                 "Authorization: Basic dXNlcjpwYXNz=)",
                 "Authorization: Basic ***)",
+            ),
+            // Malformed or empty `#auth-param` values (first-list, mid-list,
+            // Unicode whitespace after `=`, or unquoted `=` collision) fail
+            // closed to the bare line/record boundary without over-consuming
+            // valid comma-less trailing fields.
+            (
+                "Authorization: Digest realm=\"x\", username=, response=\"deadbeef\"",
+                "Authorization: Digest ***",
+            ),
+            (
+                "Authorization: AWS4-HMAC-SHA256 Credential=AKIA1234567890/aws4_request, SignedHeaders=, Signature=fe5f1024",
+                "Authorization: AWS4-HMAC-SHA256 ***",
+            ),
+            (
+                "Authorization: Digest username=, response=\"deadbeef\"",
+                "Authorization: Digest ***",
+            ),
+            (
+                "Authorization: Digest realm=\u{00a0}secret123456",
+                "Authorization: Digest ***",
+            ),
+            (
+                "Authorization: Digest realm=\"x\", response=\"abc\" status=401",
+                "Authorization: Digest *** status=401",
+            ),
+            (
+                "Authorization: Digest realm=\"x\", response=\"abc\"; next=ok",
+                "Authorization: Digest ***; next=ok",
             ),
             // `:` is admitted in a bare token so an account-scoped key masks.
             (

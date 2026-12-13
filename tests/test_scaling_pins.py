@@ -6,7 +6,7 @@ two-size core: each cell times a small size n and a large one (2n or
 4n) and asserts the growth ratio stays below the complexity class's
 bound with a generous margin — a linear path doubles ~2.0-2.3x per
 doubling on a quiet box, so the 3.0x-per-doubling gate (the parity
-suite's own C1 wording: "doubling ... less than triples") sits ~1.3x
+suite's "doubling less than triples" band) sits ~1.3x
 above the measured band while any quadratic (4x per doubling) blows
 straight through it. Ratios are wall-clock only, never absolute times,
 and both sides are measured over the SAME wall (``_assert_linear_pair``:
@@ -20,8 +20,9 @@ cells were recalibrated out of).
 Every shape below targets a known superlinear risk class: PEM-flood
 and escape-dense scrub_pii inputs, separator-heavy chunk_hierarchical
 hierarchies, traceback-shaped scrub_log_text corpora (the parity
-suite's C1 pin covers the userinfo fail-chain; this adds the
-DETAIL/traceback shape), deep and wide repair_json schemas,
+suite's ``test_scrub_userinfo_fail_chain_wall_stays_linear`` covers
+the userinfo fail-chain; this adds the DETAIL/traceback shape), deep
+and wide repair_json schemas,
 match-dense replace_many inputs, deeply-nested and backtick-heavy
 documents HTML, and the retrieval trio at their documented cost
 ceilings.
@@ -364,9 +365,10 @@ class TestKeyHyphenLeftBoundaryScaling:
 
 # --- scrub_log_text: traceback-shaped corpora --------------------------------------
 #
-# The parity suite's C1 pin covers the userinfo fail-chain; this cell
-# pins the OTHER corpus shape the chain's DETAIL rule walks: repr-flattened
-# traceback frames, one DSN-bearing exception per unit.
+# The parity suite's `test_scrub_userinfo_fail_chain_wall_stays_linear`
+# covers the userinfo fail-chain; this cell pins the OTHER corpus shape the
+# chain's DETAIL rule walks: repr-flattened traceback frames, one
+# DSN-bearing exception per unit.
 
 
 def _traceback_corpus(n: int) -> str:

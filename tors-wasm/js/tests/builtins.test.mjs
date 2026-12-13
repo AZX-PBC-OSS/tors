@@ -92,11 +92,11 @@ test("scrubLogText returns the one-call fixed point", () => {
   }
 });
 
-test("scrubLogText converges in one call for a single named rule", () => {
-  // The package parses the names into the rule set, so both a one-round lane and a lane
-  // that needs the loop are observable: the userinfo lanes (`uri_userinfo` and the
-  // opt-in widest mode `uri_userinfo_full`) are one-round fixed points, while a quoted
-  // conninfo value leaves a tail the unquoted one consumes next round.
+test("scrubLogText converges in one call for named rule selections", () => {
+  // The package parses single-rule and multi-rule selections into the rule set,
+  // so both one-round lanes (including fused multi-rule stages) and lanes that
+  // need the loop (such as a quoted conninfo value whose tail is consumed next
+  // round) converge in a single call.
   for (const [rules, text, expected] of [
     [["uri_userinfo"], "postgres://u:pw@h", "postgres://u:***@h"],
     [
