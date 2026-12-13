@@ -675,7 +675,12 @@ pub(crate) fn token_digest(salt: &str, matched: &str) -> String {
 /// run length after each candidate dot — the exact backtracking order
 /// of the regex (longest middle first), without its quadratic rescan.
 /// `Cow::Borrowed` when nothing matches.
-fn email_pass_impl<'a>(text: &'a str, salt: &str, rec: Option<&mut PassRec>) -> Cow<'a, str> {
+fn email_pass_impl<'a>(
+    text: &'a str,
+    salt: &str,
+    rec: Option<&mut PassRec>,
+    mut allow: Option<&mut dyn FnMut(usize, usize) -> bool>,
+) -> Cow<'a, str> {
     let bytes = text.as_bytes();
     let mut pos = 0; // where the search for the next `@` resumes
     let mut emitted = 0; // the prefix of `text` already pushed to `out`
@@ -728,6 +733,13 @@ fn email_pass_impl<'a>(text: &'a str, salt: &str, rec: Option<&mut PassRec>) -> 
             pos = at + 1;
             continue; // no valid split at this `@`: a documented non-match
         };
+        if candidate_is_exempt(&mut allow, local_start, end) {
+            // Do not advance `emitted`: an exempt match leaves `Cow::Borrowed`
+            // intact when nothing else fires, and `@` is not a local-part byte
+            // so the next `@` still has a strictly larger `local_start`.
+            pos = at + 1;
+            continue;
+        }
         // Emit: the untouched span up to the match, then the token. The
         // domain field is the match's own domain portion, verbatim.
         let matched = &text[local_start..end];
@@ -4388,7 +4400,7 @@ pub fn scrub_pii<'a>(text: &'a str, rules: PiiRules, salt: &str) -> Cow<'a, str>
     let after_email = fold_stage(
         after_keys,
         rules.email,
-        |t, s| email_pass_impl(t, s, None),
+        |t, s| email_pass_impl(t, s, None, None),
         salt,
     );
     let after_structured = fold_stage(
@@ -4440,16 +4452,21 @@ pub fn scrub_pii_with_limit<'a>(
 /// shape), and a match that ran into a token's verbatim head maps back
 /// onto the producing span (the input bytes fed two tokens; both spans
 /// are recorded).
-/// The offset-map cursor: a monotone sweep over one pass's edits for
-/// a NON-DECREASING position stream. Each pass emits its spans
-/// left-to-right, and every map is monotone, so every mapping stream
-/// in the report qualifies — one sweep per pass, O(edits + spans)
-/// total instead of O(edits × spans). Private to the report assembly;
-/// callers must feed non-decreasing positions.
+/// The offset-map cursor: a monotone sweep over one pass's edits for a stream
+/// of spans with NON-DECREASING start positions. Each pass emits its spans
+/// left-to-right, and every map is monotone, so every mapping stream in the
+/// report qualifies — one sweep per pass, O(edits + spans) total instead of
+/// O(edits × spans). [`Self::map_span`] advances the cursor only to `start`
+/// and maps `end` through a `Copy`, so same-start multi-end probes (such as
+/// credit-card length checks) remain exact even when an earlier pass edited
+/// bytes between `start` and `end`.
+#[derive(Clone, Copy)]
 struct BackMap<'e> {
     edits: &'e [PassEdit],
     idx: usize,
     delta: isize,
+    #[cfg(debug_assertions)]
+    last_start: usize,
 }
 
 impl<'e> BackMap<'e> {
@@ -4458,6 +4475,8 @@ impl<'e> BackMap<'e> {
             edits,
             idx: 0,
             delta: 0,
+            #[cfg(debug_assertions)]
+            last_start: 0,
         }
     }
 
@@ -4481,6 +4500,52 @@ impl<'e> BackMap<'e> {
             self.idx += 1;
         }
         (pos as isize - self.delta) as usize
+    }
+
+    /// Map a `(start, end)` span in a non-decreasing-start stream.
+    ///
+    /// Advances `self` only up to `start` and maps `end` on a cursor copy so
+    /// repeated probes at the same `start` never see a cursor already past an
+    /// intervening edit.
+    fn map_span(&mut self, start: usize, end: usize) -> (usize, usize) {
+        debug_assert!(start <= end);
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(start >= self.last_start);
+            self.last_start = start;
+        }
+        let mapped_start = self.map(start);
+        let mut end_map = *self;
+        let mapped_end = end_map.map(end);
+        (mapped_start, mapped_end)
+    }
+}
+
+/// Up to three preceding passes' [`BackMap`] cursors, ordered newest to oldest.
+#[derive(Clone, Copy)]
+struct BackMapChain<'e> {
+    maps: [BackMap<'e>; 3],
+    len: usize,
+}
+
+impl<'e> BackMapChain<'e> {
+    fn new(passes_newest_first: &[&'e [PassEdit]]) -> Self {
+        debug_assert!(passes_newest_first.len() <= 3);
+        let mut maps = [BackMap::new(&[]); 3];
+        for (slot, edits) in maps.iter_mut().zip(passes_newest_first.iter()) {
+            *slot = BackMap::new(edits);
+        }
+        Self {
+            maps,
+            len: passes_newest_first.len(),
+        }
+    }
+
+    fn map_span(&mut self, mut start: usize, mut end: usize) -> (usize, usize) {
+        for map in &mut self.maps[..self.len] {
+            (start, end) = map.map_span(start, end);
+        }
+        (start, end)
     }
 }
 
@@ -4567,60 +4632,34 @@ struct FilteredPass {
     skipped: [usize; KEY_FAMILY_COUNT],
 }
 
-/// Splice a recorded pass's applied edits into its own input.
-fn splice_applied_edits(text: &str, edits: &[PassEdit]) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut emitted = 0;
-    for edit in edits {
-        out.push_str(&text[emitted..edit.start]);
-        out.push_str(&edit.token);
-        emitted = edit.end;
+/// Map one recorded pass's applied edits back to original input coordinates.
+fn filter_recorded_pass(rec: PassRec, mut map: BackMapChain<'_>) -> FilteredPass {
+    let mut spans = Vec::with_capacity(rec.edits.len());
+    for (edit, kind) in rec.edits.iter().zip(rec.kinds) {
+        let (start, end) = map.map_span(edit.start, edit.end);
+        spans.push(ReportSpan { kind, start, end });
     }
-    out.push_str(&text[emitted..]);
-    out
-}
-
-/// The independent mapping and exemption state for one recorded pass.
-struct PassExemption<PM, RM, A, R> {
-    pass_map: PM,
-    record_map: RM,
-    pass_allow: A,
-    record_allow: R,
-}
-
-/// Filter one recorded pass and return its edit count.
-fn filter_recorded_pass<M, A>(rec: PassRec, mut map: M, mut allow: A) -> (FilteredPass, usize)
-where
-    M: FnMut(usize, usize) -> (usize, usize),
-    A: FnMut(usize, usize) -> bool,
-{
-    let edit_count = rec.edits.len();
-    let mut filtered = FilteredPass {
+    FilteredPass {
+        spans,
+        applied: rec.edits,
         skipped: rec.skipped,
-        ..FilteredPass::default()
-    };
-    for (edit, kind) in rec.edits.into_iter().zip(rec.kinds) {
-        let (start, end) = map(edit.start, edit.end);
-        if !allow(start, end) {
-            filtered.spans.push(ReportSpan { kind, start, end });
-            filtered.applied.push(edit);
-        }
     }
-    (filtered, edit_count)
 }
 
 /// Run one PII pass, mapping each candidate to the original input before
-/// deciding whether it is exempt. The pass and report maps are independent
-/// cursors: an internal exemption check must not advance the report's sweep.
-/// The standalone report disables `exempt_during_pass`, preserving the
-/// original unfiltered scanners and their single report mapping.
-fn filtered_report_pass<'a, P, PM, RM, A, R>(
+/// deciding whether it is exempt. The pass and report sweeps start from
+/// independent copies of `prior_map`: an internal exemption check must not
+/// advance the report's sweep. The standalone report disables
+/// `exempt_during_pass`, preserving the original unfiltered scanners and
+/// their single report mapping.
+fn filtered_report_pass<'a, P, A>(
     mid: Cow<'a, str>,
     active: bool,
     exempt_during_pass: bool,
     mut pass: P,
     salt: &str,
-    exemption: PassExemption<PM, RM, A, R>,
+    prior_map: BackMapChain<'_>,
+    pass_allow: &mut A,
 ) -> (Cow<'a, str>, FilteredPass)
 where
     P: for<'x, 'y> FnMut(
@@ -4629,69 +4668,34 @@ where
         Option<&mut PassRec>,
         Option<&mut dyn FnMut(usize, usize) -> bool>,
     ) -> Cow<'x, str>,
-    PM: FnMut(usize, usize) -> (usize, usize),
-    RM: FnMut(usize, usize) -> (usize, usize),
     A: FnMut(usize, usize) -> bool,
-    R: FnMut(usize, usize) -> bool,
 {
     if !active {
         return (mid, FilteredPass::default());
     }
-    let PassExemption {
-        mut pass_map,
-        record_map,
-        mut pass_allow,
-        record_allow,
-    } = exemption;
-    match mid {
-        Cow::Borrowed(text) => {
-            let mut rec = PassRec::default();
-            let produced = if exempt_during_pass {
-                let mut mapped_allow = |start, end| {
-                    let (start, end) = pass_map(start, end);
-                    pass_allow(start, end)
-                };
-                pass(text, salt, Some(&mut rec), Some(&mut mapped_allow))
-            } else {
-                pass(text, salt, Some(&mut rec), None)
+    let mut rec = PassRec::default();
+    let owned_out = {
+        let text = mid.as_ref();
+        let produced = if exempt_during_pass {
+            let mut pass_map = prior_map;
+            let mut mapped_allow = |start, end| {
+                let (start, end) = pass_map.map_span(start, end);
+                pass_allow(start, end)
             };
-            let (filtered, edit_count) = filter_recorded_pass(rec, record_map, record_allow);
-            if filtered.applied.len() == edit_count {
-                return (produced, filtered);
-            }
-            let out = if filtered.applied.is_empty() {
-                Cow::Borrowed(text)
-            } else {
-                Cow::Owned(splice_applied_edits(text, &filtered.applied))
-            };
-            (out, filtered)
+            pass(text, salt, Some(&mut rec), Some(&mut mapped_allow))
+        } else {
+            pass(text, salt, Some(&mut rec), None)
+        };
+        match produced {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(out) => Some(out),
         }
-        Cow::Owned(text) => {
-            let mut rec = PassRec::default();
-            let produced = if exempt_during_pass {
-                let mut mapped_allow = |start, end| {
-                    let (start, end) = pass_map(start, end);
-                    pass_allow(start, end)
-                };
-                pass(&text, salt, Some(&mut rec), Some(&mut mapped_allow))
-            } else {
-                pass(&text, salt, Some(&mut rec), None)
-            };
-            let (filtered, edit_count) = filter_recorded_pass(rec, record_map, record_allow);
-            if filtered.applied.len() == edit_count {
-                return match produced {
-                    Cow::Borrowed(_) => (Cow::Owned(text), filtered),
-                    Cow::Owned(out) => (Cow::Owned(out), filtered),
-                };
-            }
-            let out = if filtered.applied.is_empty() {
-                Cow::Owned(text)
-            } else {
-                Cow::Owned(splice_applied_edits(&text, &filtered.applied))
-            };
-            (out, filtered)
-        }
-    }
+    };
+    let out = match owned_out {
+        Some(out) => Cow::Owned(out),
+        None => mid,
+    };
+    (out, filter_recorded_pass(rec, prior_map))
 }
 
 /// The shared report pipeline. `allow` reads each candidate in ORIGINAL
@@ -4708,87 +4712,41 @@ fn scrub_pii_report_filtered(
 ) -> ScrubReport {
     let mask = rules.key_families;
     let structured = rules.structured;
-    // Keys, structured, and phone apply the predicate while enumerating, so
-    // their recorded candidates all apply. Email uses the outer filter below.
-    let mut apply_all = |_, _| false;
     let (after_keys, krec) = filtered_report_pass(
         Cow::Borrowed(text),
         rules.keys,
         exempt_during_pass,
         |t, s, rec, allow| keys_pass_filtered(t, s, mask, rec, allow),
         salt,
-        PassExemption {
-            pass_map: |start, end| (start, end),
-            record_map: |start, end| (start, end),
-            pass_allow: &mut allow,
-            record_allow: &mut apply_all,
-        },
+        BackMapChain::new(&[]),
+        &mut allow,
     );
-    let mut kmap = BackMap::new(&krec.applied);
     let (after_email, erec) = filtered_report_pass(
         after_keys,
         rules.email,
-        false,
-        |t, s, rec, _allow| email_pass_impl(t, s, rec),
+        exempt_during_pass,
+        |t, s, rec, allow| email_pass_impl(t, s, rec, allow),
         salt,
-        PassExemption {
-            pass_map: |start, end| (start, end),
-            record_map: |start, end| (kmap.map(start), kmap.map(end)),
-            pass_allow: &mut apply_all,
-            record_allow: &mut allow,
-        },
+        BackMapChain::new(&[&krec.applied]),
+        &mut allow,
     );
-    let mut emap_pass_s = BackMap::new(&erec.applied);
-    let mut kmap_pass_s = BackMap::new(&krec.applied);
-    let mut emap_s = BackMap::new(&erec.applied);
-    let mut kmap_s = BackMap::new(&krec.applied);
     let (after_structured, srec) = filtered_report_pass(
         after_email,
         !structured.is_empty(),
         exempt_during_pass,
         |t, s, rec, allow| structured_pass_filtered(t, s, structured, rec, allow),
         salt,
-        PassExemption {
-            pass_map: |start, end| {
-                let start = kmap_pass_s.map(emap_pass_s.map(start));
-                let end = kmap_pass_s.map(emap_pass_s.map(end));
-                (start, end)
-            },
-            record_map: |start, end| {
-                let start = kmap_s.map(emap_s.map(start));
-                let end = kmap_s.map(emap_s.map(end));
-                (start, end)
-            },
-            pass_allow: &mut allow,
-            record_allow: &mut apply_all,
-        },
+        BackMapChain::new(&[&erec.applied, &krec.applied]),
+        &mut allow,
     );
-    let mut smap_pass = BackMap::new(&srec.applied);
-    let mut emap_pass = BackMap::new(&erec.applied);
-    let mut kmap_pass = BackMap::new(&krec.applied);
-    let mut smap = BackMap::new(&srec.applied);
-    let mut emap = BackMap::new(&erec.applied);
-    let mut kmap2 = BackMap::new(&krec.applied);
     let (final_text, prec) = filtered_report_pass(
         after_structured,
         rules.phone,
         exempt_during_pass,
         |t, s, rec, allow| phone_pass_filtered(t, s, rec, allow),
         salt,
-        PassExemption {
-            pass_map: |start, end| {
-                let start = kmap_pass.map(emap_pass.map(smap_pass.map(start)));
-                let end = kmap_pass.map(emap_pass.map(smap_pass.map(end)));
-                (start, end)
-            },
-            record_map: |start, end| {
-                let start = kmap2.map(emap.map(smap.map(start)));
-                let end = kmap2.map(emap.map(smap.map(end)));
-                (start, end)
-            },
-            pass_allow: &mut allow,
-            record_allow: &mut apply_all,
-        },
+        BackMapChain::new(&[&srec.applied, &erec.applied, &krec.applied]),
+        &mut allow,
     );
     let final_text = final_text.into_owned();
 
@@ -6985,6 +6943,63 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
         assert_eq!(map_back(&edits, 16), 51); // token end: the replaced end
         assert_eq!(map_back(&edits, 17), 52); // past the token: delta -35
         assert_eq!(map_back(&edits, 30), 65);
+    }
+
+    #[test]
+    fn back_map_span_handles_same_start_queries_across_an_intervening_edit() {
+        // An earlier pass replaced original [5..10) (5 bytes) with a 13-byte
+        // token (delta = +8), so in the pass output bytes [0..5) map 1:1,
+        // [5..18) are the token, and [18..) shift by -8 back to [10..).
+        let edits = vec![PassEdit {
+            start: 5,
+            end: 10,
+            token: "tok~012345678".to_owned(),
+            verbatim_src: 5,
+            verbatim_len: 0,
+        }];
+        let mut cursor = BackMap::new(&edits);
+        // Same-start multi-end queries spanning across the edit must keep the
+        // cursor at `start = 2`, never advancing it past the edit on `end1`.
+        assert_eq!(cursor.map_span(2, 20), (2, 12));
+        assert_eq!(cursor.map_span(2, 25), (2, 17));
+        // A later start past the edit advances normally.
+        assert_eq!(cursor.map_span(22, 28), (14, 20));
+
+        // Same contract through a two-pass `BackMapChain` (newest-to-oldest):
+        // pass 2 shrank [20..26) (6 bytes) to 3 bytes (delta = -3), so pass-2
+        // output positions 20..23 are the token and 23.. map to pass-1 26..
+        // (and original 18..).
+        let pass2_edits = vec![PassEdit {
+            start: 20,
+            end: 26,
+            token: "x~0".to_owned(),
+            verbatim_src: 20,
+            verbatim_len: 0,
+        }];
+        let mut chain = BackMapChain::new(&[&pass2_edits, &edits]);
+        assert_eq!(chain.map_span(2, 23), (2, 18));
+        assert_eq!(chain.map_span(2, 27), (2, 22));
+        assert_eq!(chain.map_span(23, 27), (18, 22));
+    }
+
+    #[test]
+    fn email_pass_in_pass_exemption_preserves_borrowed_output_and_nested_emails() {
+        let text = "alice@example.com";
+        let mut allow = |start, end| &text[start..end] == "alice@example.com";
+        let out = email_pass_impl(text, "", None, Some(&mut allow));
+        assert!(matches!(out, Cow::Borrowed(_)));
+        assert_eq!(out, text);
+
+        // Exempting the first email advances past `@` without consuming the
+        // tail, so an email formed from the domain and a following `@` stays
+        // visible and monotonic.
+        let chained = "alice@example.com@other.org";
+        let mut rec = PassRec::default();
+        let mut allow_first = |start, end| &chained[start..end] == "alice@example.com";
+        let out = email_pass_impl(chained, "", Some(&mut rec), Some(&mut allow_first));
+        assert!(out.starts_with("alice@@other.org~"), "{out}");
+        assert_eq!(rec.edits.len(), 1);
+        assert_eq!((rec.edits[0].start, rec.edits[0].end), (6, chained.len()));
     }
 
     #[test]

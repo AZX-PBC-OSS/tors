@@ -3103,31 +3103,23 @@ impl CompiledRedactor {
         self.check_input_chars(text)?;
         let mut scan = ValidatorScan::new(text);
         for stage in 0..=3u8 {
-            // `Stop` ends a rule's walk at its first surviving candidate, so
-            // an empty return is the only "nothing here" answer and a
-            // non-empty one is the answer to the whole predicate.
-            let mut keep =
-                |candidate: &Candidate| match self
-                    .filter(candidate, &mut scan, text, |candidate| *candidate)
-                {
-                    Verdict::Keep => Verdict::Stop,
-                    verdict => verdict,
-                };
             for (index, rule) in self.rules.iter().enumerate() {
                 if rule.stage != stage {
                     continue;
                 }
-                if !rule_candidates(
-                    rule,
+                let mut fired = false;
+                self.collect_lane_survivors(
                     index,
                     CandidateWalk::FirstSurvivor,
+                    |candidate| *candidate,
                     text,
-                    &self.salt,
-                    &mut keep,
-                    None,
-                )
-                .is_empty()
-                {
+                    &mut scan,
+                    |_| {
+                        fired = true;
+                        Verdict::Stop
+                    },
+                );
+                if fired {
                     return Ok(true);
                 }
             }
@@ -3653,7 +3645,7 @@ impl CompiledRedactor {
         // A builtin's internal passes need the same original-text exemption
         // decision as the outer filter. Compute their spans before `keep`
         // borrows the mapper for validation, containment, and collection.
-        let precomputed_builtin = match &rule.kind {
+        let builtin_spans = match &rule.kind {
             RuleKind::Builtin(builtin) => {
                 let mut allow = |start, end| {
                     if !rule.has_allowlist() {
@@ -3667,13 +3659,18 @@ impl CompiledRedactor {
                     });
                     rule.allowlist.allows(&text[mapped.start..mapped.end])
                 };
-                Some(builtin.spans(source, &self.salt, rule.has_allowlist(), &mut allow))
+                builtin.spans(source, &self.salt, rule.has_allowlist(), &mut allow)
             }
-            _ => None,
+            _ => Vec::new(),
         };
         let mut covered = 0usize;
         let mut keep = |candidate: &Candidate| match self.filter(candidate, scan, text, &mut map) {
             Verdict::Keep => {
+                if walk == CandidateWalk::FirstSurvivor {
+                    // The fire predicate stops at the first survivor and does
+                    // not project spans when no rule carries an allowlist.
+                    return survivor(*candidate);
+                }
                 // Containment is a mapped-original question: a candidate an
                 // earlier survivor of this rule already covered is redundant.
                 let mapped = map(candidate);
@@ -3685,15 +3682,7 @@ impl CompiledRedactor {
             }
             verdict => verdict,
         };
-        let _ = rule_candidates(
-            rule,
-            index,
-            walk,
-            source,
-            &self.salt,
-            &mut keep,
-            precomputed_builtin,
-        );
+        rule_candidates(rule, index, walk, source, &mut keep, &builtin_spans);
     }
 
     /// Does at least one rule fire after folding? [`Self::scrub_folded`]'s
@@ -3782,42 +3771,10 @@ impl CompiledRedactor {
                 if rule.stage != stage {
                     continue;
                 }
-                // Internal builtin exemptions read the original spelling too.
-                // Finish that mapper borrow before the outer filter needs it.
-                let precomputed_builtin = match &rule.kind {
-                    RuleKind::Builtin(builtin) => {
-                        let mut allow = |start, end| {
-                            if !rule.has_allowlist() {
-                                return false;
-                            }
-                            let origins = origins.expect(
-                                "allowlist projection requires a mutated fold with offsets",
-                            );
-                            let mapped = mapper
-                                .get_or_insert_with(|| {
-                                    FoldedMapper::new(text, folded_text, origins)
-                                })
-                                .map(&Candidate {
-                                    start,
-                                    end,
-                                    cap: None,
-                                    rule: index,
-                                });
-                            rule.allowlist.allows(&text[mapped.start..mapped.end])
-                        };
-                        Some(builtin.spans(
-                            folded_text,
-                            &self.salt,
-                            rule.has_allowlist(),
-                            &mut allow,
-                        ))
-                    }
-                    _ => None,
-                };
-                let mut keep = |candidate: &Candidate| match self.filter(
-                    candidate,
-                    &mut scan,
-                    text,
+                let mut fired = false;
+                self.collect_lane_survivors(
+                    index,
+                    CandidateWalk::FirstSurvivor,
                     |candidate| {
                         let origins = origins
                             .expect("allowlist projection requires a mutated fold with offsets");
@@ -3825,21 +3782,14 @@ impl CompiledRedactor {
                             .get_or_insert_with(|| FoldedMapper::new(text, folded_text, origins))
                             .map(candidate)
                     },
-                ) {
-                    Verdict::Keep => Verdict::Stop,
-                    verdict => verdict,
-                };
-                if !rule_candidates(
-                    rule,
-                    index,
-                    CandidateWalk::FirstSurvivor,
-                    folded_text,
-                    &self.salt,
-                    &mut keep,
-                    precomputed_builtin,
-                )
-                .is_empty()
-                {
+                    text,
+                    &mut scan,
+                    |_| {
+                        fired = true;
+                        Verdict::Stop
+                    },
+                );
+                if fired {
                     return Ok(true);
                 }
             }
@@ -4257,39 +4207,28 @@ enum CandidateWalk {
 /// passes the same predicate its own post-pass would apply; the folded lane
 /// reads its candidates in folded coordinates, and the predicate validates
 /// the folded capture while it allowlists the candidate projected back onto
-/// the original stage text. `precomputed_builtin` carries builtin spans whose
+/// the original stage text. `builtin_spans` carries builtin spans whose
 /// internal exemptions already used that projection; every other kind passes
-/// `None`.
+/// `&[]`.
 fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
     rule: &CompiledRule,
     index: usize,
     walk: CandidateWalk,
     text: &str,
-    salt: &str,
     keep: &mut F,
-    precomputed_builtin: Option<Vec<(usize, usize)>>,
-) -> Vec<Candidate> {
-    let mut out = Vec::new();
+    builtin_spans: &[(usize, usize)],
+) {
     match &rule.kind {
-        RuleKind::Builtin(builtin) => {
-            let spans = precomputed_builtin.unwrap_or_else(|| {
-                let mut allow = |start, end| rule.allowlist.allows(&text[start..end]);
-                builtin.spans(text, salt, rule.has_allowlist(), &mut allow)
-            });
-            for (start, end) in spans {
+        RuleKind::Builtin(_) => {
+            for &(start, end) in builtin_spans {
                 let candidate = Candidate {
                     start,
                     end,
                     cap: None,
                     rule: index,
                 };
-                match keep(&candidate) {
-                    Verdict::Keep => out.push(candidate),
-                    Verdict::Drop | Verdict::Skip => {}
-                    Verdict::Stop => {
-                        out.push(candidate);
-                        break;
-                    }
+                if matches!(keep(&candidate), Verdict::Stop) {
+                    break;
                 }
             }
         }
@@ -4354,13 +4293,8 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                     cap: Some((tail_start, end)),
                     rule: index,
                 };
-                match keep(&candidate) {
-                    Verdict::Keep => out.push(candidate),
-                    Verdict::Drop | Verdict::Skip => {}
-                    Verdict::Stop => {
-                        out.push(candidate);
-                        break;
-                    }
+                if matches!(keep(&candidate), Verdict::Stop) {
+                    break;
                 }
             }
         }
@@ -4393,16 +4327,12 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                     // spends its span. One attempt per position plus the run
                     // memo keep that linear.
                     match keep(&candidate) {
-                        Verdict::Keep => out.push(candidate),
-                        Verdict::Drop => {}
+                        Verdict::Keep | Verdict::Drop => {}
                         Verdict::Skip => {
                             pos = end;
                             continue;
                         }
-                        Verdict::Stop => {
-                            out.push(candidate);
-                            break;
-                        }
+                        Verdict::Stop => break,
                     }
                 }
                 pos += next_char(text, pos).map_or(1, char::len_utf8);
@@ -4465,18 +4395,13 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                     cap: Some((value_start, value_end)),
                     rule: index,
                 };
-                match keep(&candidate) {
-                    Verdict::Keep => out.push(candidate),
-                    Verdict::Drop | Verdict::Skip => {}
-                    Verdict::Stop => {
-                        out.push(candidate);
-                        break;
-                    }
+                if matches!(keep(&candidate), Verdict::Stop) {
+                    break;
                 }
             }
         }
         RuleKind::Kv(scan) => {
-            kv_candidates(index, text, scan, &mut out, keep);
+            kv_candidates(index, text, scan, keep);
         }
         RuleKind::Literals(scan) => {
             literal_candidates(
@@ -4484,12 +4409,10 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                 text,
                 index,
                 walk == CandidateWalk::FirstSurvivor,
-                &mut out,
                 keep,
             );
         }
     }
-    out
 }
 
 /// One `literals` rule's candidate spans.
@@ -4520,8 +4443,18 @@ fn literal_candidates<F: FnMut(&Candidate) -> Verdict>(
     text: &str,
     index: usize,
     first_survivor: bool,
-    out: &mut Vec<Candidate>,
     keep: &mut F,
+) {
+    literal_candidates_with_pending_hook(scan, text, index, first_survivor, keep, |_| {});
+}
+
+fn literal_candidates_with_pending_hook<F: FnMut(&Candidate) -> Verdict>(
+    scan: &LiteralScan,
+    text: &str,
+    index: usize,
+    first_survivor: bool,
+    keep: &mut F,
+    mut on_pending: impl FnMut(usize),
 ) {
     let bounded = |hit: &aho_corasick::Match| {
         scan.left.holds_before(text, hit.start()) && scan.right.holds_after(text, hit.end())
@@ -4537,7 +4470,7 @@ fn literal_candidates<F: FnMut(&Candidate) -> Verdict>(
                 cap: None,
                 rule: index,
             };
-            if keep_candidate(candidate, out, keep) {
+            if matches!(keep(&candidate), Verdict::Stop) {
                 return;
             }
         }
@@ -4549,6 +4482,7 @@ fn literal_candidates<F: FnMut(&Candidate) -> Verdict>(
             continue;
         }
         pending.entry(hit.start()).or_default().push(hit.end());
+        on_pending(pending.len());
         while let Some((&start, _)) = pending.first_key_value() {
             // Every match starting at `start` has ended by
             // `start + max_literal_bytes`; once this hit ends past that, the
@@ -4557,25 +4491,26 @@ fn literal_candidates<F: FnMut(&Candidate) -> Verdict>(
                 break;
             }
             let ends = pending.remove(&start).expect("the first key is present");
-            if drain_literal_start(ends, start, index, out, keep) {
+            if drain_literal_start(ends, start, index, keep) {
                 return;
             }
         }
     }
     for (start, ends) in pending {
-        if drain_literal_start(ends, start, index, out, keep) {
+        if drain_literal_start(ends, start, index, keep) {
             return;
         }
     }
 }
 
 /// Present one start's literal ends longest first, and report whether the
-/// caller asked the walk to stop.
+/// caller asked the walk to stop. A literal match is one literal, never a
+/// region, so its exemptions and rejections spend nothing (`Skip` is
+/// non-consuming, matching `builtin`/`prefix`/`context`).
 fn drain_literal_start<F: FnMut(&Candidate) -> Verdict>(
     mut ends: Vec<usize>,
     start: usize,
     index: usize,
-    out: &mut Vec<Candidate>,
     keep: &mut F,
 ) -> bool {
     ends.sort_unstable_by(|a, b| b.cmp(a));
@@ -4587,40 +4522,17 @@ fn drain_literal_start<F: FnMut(&Candidate) -> Verdict>(
             cap: None,
             rule: index,
         };
-        if keep_candidate(candidate, out, keep) {
+        if matches!(keep(&candidate), Verdict::Stop) {
             return true;
         }
     }
     false
 }
 
-/// Hand one candidate to the caller's verdict: `Keep`/`Stop` append it and
-/// `Stop` also ends the walk. A literal match is one literal, never a region,
-/// so its exemptions and rejections spend nothing (`Skip` is non-consuming,
-/// matching `builtin`/`prefix`/`context`).
-fn keep_candidate<F: FnMut(&Candidate) -> Verdict>(
-    candidate: Candidate,
-    out: &mut Vec<Candidate>,
-    keep: &mut F,
-) -> bool {
-    match keep(&candidate) {
-        Verdict::Keep => {
-            out.push(candidate);
-            false
-        }
-        Verdict::Drop | Verdict::Skip => false,
-        Verdict::Stop => {
-            out.push(candidate);
-            true
-        }
-    }
-}
-
 fn kv_candidates(
     index: usize,
     text: &str,
     scan: &KvScan,
-    out: &mut Vec<Candidate>,
     keep: &mut impl FnMut(&Candidate) -> Verdict,
 ) {
     let KvScan {
@@ -4771,13 +4683,9 @@ fn kv_candidates(
         // survivor would hide that tail. The caller suppresses contained
         // survivors; resolution unions the partial overlaps.
         match keep(&candidate) {
-            Verdict::Keep => out.push(candidate),
-            Verdict::Drop => {}
+            Verdict::Keep | Verdict::Drop => {}
             Verdict::Skip => consumed = value.end,
-            Verdict::Stop => {
-                out.push(candidate);
-                return;
-            }
+            Verdict::Stop => return,
         }
     }
 }
@@ -5245,10 +5153,9 @@ fn build_automaton(
 /// identifiers), so its entropy and its size are both caller-controlled. The
 /// engine's auto-selector would build a dense DFA for a small set, whose
 /// transition table is sized for every byte in every state; the contiguous NFA
-/// is the lean representation of the same language, so the kind is pinned. If
-/// the contiguous representation cannot hold the state set (its state-id
-/// limit), construction falls through to the noncontiguous NFA, the engine's
-/// own last-resort representation.
+/// is the lean representation of the same language, so the kind is pinned.
+/// `MAX_SPEC_BYTES` keeps every legal literal set well below the contiguous
+/// NFA's state-id ceiling.
 fn build_literals_automaton(
     literals: &[String],
     case_insensitive: bool,
@@ -5256,15 +5163,10 @@ fn build_literals_automaton(
     let mut builder = AhoCorasickBuilder::new();
     builder
         .match_kind(MatchKind::Standard)
-        .ascii_case_insensitive(case_insensitive);
+        .ascii_case_insensitive(case_insensitive)
+        .kind(Some(AhoCorasickKind::ContiguousNFA));
     builder
-        .kind(Some(AhoCorasickKind::ContiguousNFA))
         .build(literals)
-        .or_else(|_| {
-            builder
-                .kind(Some(AhoCorasickKind::NoncontiguousNFA))
-                .build(literals)
-        })
         .map_err(|err| format!("could not build the literal automaton: {err}"))
 }
 
@@ -5670,39 +5572,99 @@ mod tests {
 
     #[test]
     fn every_builtin_preset_parses_to_its_exported_selection() {
+        let fold_log = |names: &[&str]| {
+            names.iter().fold(RuleSet::EMPTY, |acc, name| {
+                acc | RuleSet::from_rule(LogRule::from_name(name).expect("log name parses"))
+            })
+        };
+        let fold_secret = |names: &[&str]| {
+            names.iter().fold(SecretRules::EMPTY, |acc, name| {
+                acc | SecretRules::from_name(name).expect("secret name parses")
+            })
+        };
+        let fold_pii = |names: &[&str]| {
+            let mut acc = PiiRules {
+                email: false,
+                phone: false,
+                keys: false,
+                key_families: pii_impl::KEY_FAMILY_MASK_ALL,
+                structured: pii_impl::StructuredRules::NONE,
+            };
+            for name in names {
+                let one = pii_impl::rules_from_name(name).expect("pii name parses");
+                acc.email |= one.email;
+                acc.phone |= one.phone;
+                acc.keys |= one.keys;
+                for sr in pii_impl::StructuredRule::ALL {
+                    if one.structured.contains(sr) {
+                        acc.structured = acc.structured.with(sr);
+                    }
+                }
+            }
+            acc
+        };
+
         assert_eq!(
             BuiltinRule::parse("log:default"),
-            Some(BuiltinRule::LogPreset(RuleSet::DEFAULT))
+            Some(BuiltinRule::LogPreset(fold_log(
+                &crate::scrub_impl::LOG_RULES_DEFAULT_NAMES
+            )))
         );
         assert_eq!(
             BuiltinRule::parse("log:all"),
-            Some(BuiltinRule::LogPreset(RuleSet::ALL))
+            Some(BuiltinRule::LogPreset(fold_log(
+                &crate::scrub_impl::LOG_RULES_ALL_NAMES
+            )))
         );
         assert_eq!(
             BuiltinRule::parse("secret:default"),
-            Some(BuiltinRule::Secret(
-                crate::secret_impl::SECRET_RULES_DEFAULT
-            ))
+            Some(BuiltinRule::Secret(fold_secret(
+                &crate::secret_impl::SECRET_RULES_DEFAULT_NAMES
+            )))
         );
         assert_eq!(
             BuiltinRule::parse("secret:all"),
-            Some(BuiltinRule::Secret(crate::secret_impl::SECRET_RULES_ALL))
+            Some(BuiltinRule::Secret(fold_secret(
+                &crate::secret_impl::SECRET_RULE_NAMES
+            )))
         );
         assert_eq!(
             BuiltinRule::parse("pii:default"),
-            Some(BuiltinRule::Pii(PiiRules::BOTH))
+            Some(BuiltinRule::Pii(fold_pii(
+                &pii_impl::PII_RULES_DEFAULT_NAMES
+            )))
         );
         assert_eq!(
             BuiltinRule::parse("pii:structured"),
-            Some(BuiltinRule::Pii(PiiRules::STRUCTURED))
+            Some(BuiltinRule::Pii(fold_pii(
+                &pii_impl::PII_RULES_STRUCTURED_NAMES
+            )))
         );
         assert_eq!(
             BuiltinRule::parse("pii:all"),
-            Some(BuiltinRule::Pii(PiiRules::ALL))
+            Some(BuiltinRule::Pii(fold_pii(&pii_impl::PII_RULES_ALL_NAMES)))
         );
         assert_eq!(BuiltinRule::PRESET_SPECS.len(), 7);
-        for spec in BuiltinRule::PRESET_SPECS {
-            assert!(BuiltinRule::parse(spec).is_some(), "{spec}");
+
+        // Pin the exact closed set across the namespace × preset cross-product:
+        // any parser arm omitted from `PRESET_SPECS` (or vice versa) fails here.
+        for ns in ["log", "secret", "pii"] {
+            for suffix in [
+                "default",
+                "structured",
+                "all",
+                "none",
+                "basic",
+                "extended",
+                "rules",
+            ] {
+                let spec = format!("{ns}:{suffix}");
+                assert_eq!(
+                    BuiltinRule::parse(&spec).is_some(),
+                    BuiltinRule::PRESET_SPECS.contains(&spec.as_str()),
+                    "preset bijection mismatch for {spec}"
+                );
+            }
         }
         // No rule name collides with a preset name, so the rule-first parse
         // cannot shadow a preset.
@@ -5711,19 +5673,111 @@ mod tests {
             assert_eq!(SecretRules::from_name(name), None, "{name}");
             assert_eq!(pii_impl::rules_from_name(name), None, "{name}");
         }
-        // Invented aliases stay refused fail-closed.
-        for alias in [
-            "log:none",
-            "secret:none",
-            "pii:none",
-            "default",
-            "all",
-            "log:structured",
-            "secret:structured",
-            "pii:rules",
-            "log:",
-        ] {
+        // Bare names and empty suffixes stay refused fail-closed.
+        for alias in ["default", "all", "structured", "log:", "secret:", "pii:"] {
             assert_eq!(BuiltinRule::parse(alias), None, "{alias}");
+        }
+    }
+
+    #[test]
+    fn secret_and_pii_presets_match_exported_constant_selections_on_multi_rule_fixtures() {
+        let fold_secret = |names: &[&str]| {
+            names.iter().fold(SecretRules::EMPTY, |acc, name| {
+                acc | SecretRules::from_name(name).expect("secret name parses")
+            })
+        };
+        let fold_pii = |names: &[&str]| {
+            let mut acc = PiiRules {
+                email: false,
+                phone: false,
+                keys: false,
+                key_families: pii_impl::KEY_FAMILY_MASK_ALL,
+                structured: pii_impl::StructuredRules::NONE,
+            };
+            for name in names {
+                let one = pii_impl::rules_from_name(name).expect("pii name parses");
+                acc.email |= one.email;
+                acc.phone |= one.phone;
+                acc.keys |= one.keys;
+                for sr in pii_impl::StructuredRule::ALL {
+                    if one.structured.contains(sr) {
+                        acc.structured = acc.structured.with(sr);
+                    }
+                }
+            }
+            acc
+        };
+
+        // Hits both default secret rules (AWS key, GitHub PAT) and opt-in rules
+        // (`hex_secret_40`, `pem_key_truncated`).
+        let secret_fixture = "aws=AKIAABCDEFGHIJKLMNOP \
+                              gh=ghp_0123456789abcdef0123456789abcdef0123 \
+                              commit 0123456789abcdef0123456789abcdef01234567 \
+                              -----BEGIN PRIVATE KEY-----\nabc";
+        for (spec, names) in [
+            (
+                "secret:default",
+                crate::secret_impl::SECRET_RULES_DEFAULT_NAMES.as_slice(),
+            ),
+            (
+                "secret:all",
+                crate::secret_impl::SECRET_RULE_NAMES.as_slice(),
+            ),
+        ] {
+            let redactor = compile(vec![rule(
+                "secrets",
+                RuleSpecKind::Builtin {
+                    builtin: BuiltinRule::parse(spec).expect("known preset"),
+                },
+            )]);
+            let got: Vec<(usize, usize)> = redactor
+                .find_spans(secret_fixture, false)
+                .expect("runs")
+                .into_iter()
+                .map(|span| (span.start, span.end))
+                .collect();
+            let want: Vec<(usize, usize)> =
+                crate::secret_impl::scan_secrets(secret_fixture, fold_secret(names))
+                    .into_iter()
+                    .map(|span| (span.start, span.end))
+                    .collect();
+            assert!(!got.is_empty(), "{spec}");
+            assert_eq!(got, want, "{spec}");
+        }
+
+        // Hits every PII default rule (email, phone, api_keys) and every
+        // structured rule (iban, credit_card, us_ssn, ipv4).
+        let pii_fixture = "mail a@b.co call 415-555-2671 key AKIAABCDEFGHIJKLMNOP \
+                           iban DE89370400440532013000 card 4111111111111111 \
+                           ssn 123-45-6789 ip 192.168.0.1";
+        for (spec, names) in [
+            ("pii:default", pii_impl::PII_RULES_DEFAULT_NAMES.as_slice()),
+            (
+                "pii:structured",
+                pii_impl::PII_RULES_STRUCTURED_NAMES.as_slice(),
+            ),
+            ("pii:all", pii_impl::PII_RULES_ALL_NAMES.as_slice()),
+        ] {
+            let redactor = compile(vec![rule(
+                "pii",
+                RuleSpecKind::Builtin {
+                    builtin: BuiltinRule::parse(spec).expect("known preset"),
+                },
+            )]);
+            let got: Vec<(usize, usize)> = redactor
+                .find_spans(pii_fixture, false)
+                .expect("runs")
+                .into_iter()
+                .map(|span| (span.start, span.end))
+                .collect();
+            let want: Vec<(usize, usize)> =
+                pii_impl::scrub_pii_report(pii_fixture, fold_pii(names), REDACTOR_DEFAULT_SALT)
+                    .spans
+                    .into_iter()
+                    .map(|span| (span.start, span.end))
+                    .collect();
+            assert!(!got.is_empty(), "{spec}");
+            assert_eq!(got, want, "{spec}");
         }
     }
 
@@ -7254,8 +7308,8 @@ mod tests {
             }]
         );
         assert_eq!(scrub(&redactor, "foo_bar foo"), "*** ***");
-        // A start is drained at the horizon, not only at end of scan: a match
-        // far behind the current hit is still reported.
+        // Widely separated matches are still reported when the horizon drains
+        // the earlier start before the later hit arrives.
         let spread = format!("foo{}foo_bar", "x".repeat(40));
         assert_eq!(
             scrub(&redactor, &spread),
@@ -7266,6 +7320,44 @@ mod tests {
         // span.
         let overlapping = compile(vec![literals("known", &["foo", "o_bar"])]);
         assert_eq!(scrub(&overlapping, "foo_bar"), "***");
+    }
+
+    #[test]
+    fn literal_horizon_bounds_pending_starts_on_match_dense_input() {
+        let nested = ["a", "aa", "aaa", "aaaa", "aaaaa", "aaaaaa", "aaaaaaa"];
+        let redactor = compile(vec![literals("known", &nested)]);
+        let RuleKind::Literals(scan) = &redactor.rules[0].kind else {
+            panic!("expected literal scan");
+        };
+        assert_eq!(scan.max_literal_bytes, 7);
+
+        let text = "a".repeat(10_000);
+        let mut peak_pending = 0usize;
+        let mut emitted = 0usize;
+        let mut last_start = 0usize;
+        literal_candidates_with_pending_hook(
+            scan,
+            &text,
+            0,
+            false,
+            &mut |candidate| {
+                assert!(candidate.start >= last_start);
+                last_start = candidate.start;
+                emitted += 1;
+                Verdict::Keep
+            },
+            |pending_len| {
+                peak_pending = peak_pending.max(pending_len);
+            },
+        );
+        // Deleting or inverting the mid-scan horizon drain lets `pending` grow
+        // to all 10,000 starts instead of staying inside the active window.
+        assert!(
+            peak_pending <= scan.max_literal_bytes + 1,
+            "peak pending starts {peak_pending} exceeded horizon bound {}",
+            scan.max_literal_bytes + 1
+        );
+        assert_eq!(emitted, 10_000 * 7 - 21);
     }
 
     #[test]

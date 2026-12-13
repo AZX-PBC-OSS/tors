@@ -19,7 +19,20 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { CompiledKeyMatcher, CompiledRedactor, scrubLogText } from "@azx-pbc/tors";
+import {
+  CompiledKeyMatcher,
+  CompiledRedactor,
+  LOG_RULES_ALL,
+  LOG_RULES_DEFAULT,
+  PII_RULES_ALL,
+  PII_RULES_DEFAULT,
+  PII_RULES_STRUCTURED,
+  SECRET_RULES_ALL,
+  SECRET_RULES_DEFAULT,
+  scrubLogText,
+  scrubPiiReport,
+  scrubSecretsReport,
+} from "@azx-pbc/tors";
 import { Replace, Rule, Seg } from "@azx-pbc/tors/builders";
 
 import { refused, test, withHandle } from "./support.mjs";
@@ -2158,6 +2171,73 @@ test("the redactor agrees with the cross-surface rule parity matrix", () => {
 });
 
 test("builtin presets select a whole family as one rule", () => {
+  const logFixture =
+    "postgres://u:pw@h/db?password=p1 Authorization: Bearer tok123456 Bearer status-secret https://token@host";
+  for (const [spec, constant] of [
+    ["log:default", LOG_RULES_DEFAULT],
+    ["log:all", LOG_RULES_ALL],
+  ]) {
+    withHandle(
+      CompiledRedactor.fromRules([
+        Rule.builtin("family", spec, { label: "family label" }),
+      ]),
+      (redactor) => {
+        assert.equal(redactor.scrub(logFixture), scrubLogText(logFixture, constant), spec);
+        const spans = redactor.findSpans(logFixture);
+        assert.ok(spans.length > 0, spec);
+        for (const span of spans) {
+          assert.equal(span.rule, "family", spec);
+          assert.equal(span.label, "family label", spec);
+        }
+        assert.deepEqual(redactor.scrubReport(logFixture).counts, {
+          family: spans.length,
+        });
+      },
+    );
+  }
+
+  const secretFixture =
+    "aws=AKIAABCDEFGHIJKLMNOP commit 0123456789abcdef0123456789abcdef01234567";
+  for (const [spec, constant] of [
+    ["secret:default", SECRET_RULES_DEFAULT],
+    ["secret:all", SECRET_RULES_ALL],
+  ]) {
+    withHandle(
+      CompiledRedactor.fromRules([Rule.builtin("secrets", spec)]),
+      (redactor) => {
+        const got = redactor.findSpans(secretFixture, false).map(({ start, end }) => [start, end]);
+        const want = scrubSecretsReport(secretFixture, constant).spans.map(({ start, end }) => [
+          start,
+          end,
+        ]);
+        assert.ok(got.length > 0, spec);
+        assert.deepEqual(got, want, spec);
+      },
+    );
+  }
+
+  const piiFixture =
+    "mail a@b.co call 415-555-2671 key AKIAABCDEFGHIJKLMNOP " +
+    "iban DE89370400440532013000 card 4111111111111111 ssn 123-45-6789 ip 192.168.0.1";
+  for (const [spec, constant] of [
+    ["pii:default", PII_RULES_DEFAULT],
+    ["pii:structured", PII_RULES_STRUCTURED],
+    ["pii:all", PII_RULES_ALL],
+  ]) {
+    withHandle(
+      CompiledRedactor.fromRules([Rule.builtin("pii", spec)]),
+      (redactor) => {
+        const got = redactor.findSpans(piiFixture, false).map(({ start, end }) => [start, end]);
+        const want = scrubPiiReport(piiFixture, constant).spans.map(({ start, end }) => [
+          start,
+          end,
+        ]);
+        assert.ok(got.length > 0, spec);
+        assert.deepEqual(got, want, spec);
+      },
+    );
+  }
+
   withHandle(
     CompiledRedactor.fromRules([
       Rule.builtin("family", "log:all", { label: "family label" }),
@@ -2170,24 +2250,6 @@ test("builtin presets select a whole family as one rule", () => {
       assert.deepEqual(redactor.scrubReport("Bearer status-secret").counts, {
         family: 1,
       });
-    },
-  );
-  withHandle(
-    CompiledRedactor.fromRules([Rule.builtin("secrets", "secret:all")]),
-    (redactor) => {
-      assert.equal(
-        redactor.scrub("commit 0123456789abcdef0123456789abcdef01234567"),
-        "commit ***",
-      );
-    },
-  );
-  withHandle(
-    CompiledRedactor.fromRules([Rule.builtin("pii", "pii:all")]),
-    (redactor) => {
-      assert.equal(
-        redactor.scrub("mail a@b.co card 4111111111111111"),
-        "mail *** card ***",
-      );
     },
   );
   // The single-stage preset splices two adjacent spans where the ordered

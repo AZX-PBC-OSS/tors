@@ -1,5 +1,5 @@
 {
   "artifact": "dist/pkg/tors_wasm_bg.wasm",
-  "baselineBytes": 690965,
-  "budgetBytes": 737280
+  "baselineBytes": 729556,
+  "budgetBytes": 770048
 }

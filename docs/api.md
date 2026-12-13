@@ -3630,7 +3630,8 @@ rule. `scrub_log_text` applies rules in canonical ordered passes over each
 pass's output instead, so multi-rule interactions can resolve differently
 across the two surfaces. For example, on `https://u:p@h\nDETAIL:secret`
 (an escaped newline) the `log:all` preset reports the userinfo mask and the
-DETAIL deletion as two adjacent spans and splices both, answering
+DETAIL deletion as two adjacent spans, each receiving the rule's replacement,
+and splices both, answering
 `https://******`, while `scrub_log_text(..., rules="all")` masks the
 userinfo first and its next round deletes the whole remainder, answering
 `https://***`. When composing built-in `log:*` rules or the `log:` presets
@@ -3697,9 +3698,9 @@ Inside one rule the two filters mean different things, and the difference is
 deliberate. For `segment` and `kv` rules, an **exempt** match declares a
 *region* safe, so its whole span is skipped and nothing nested inside it is
 re-examined: `allow_prefixes=["/v1/"]` on a path rule exempts `/v1/file.py`
-entirely rather than redacting the `/file.py` inside it. For `prefix`,
+entirely rather than redacting the `/file.py` inside it. For `builtin`, `prefix`,
 `context`, and `literals` rules, an allowlist match skips only that candidate,
-so nested candidates of the same rule remain enumerable. A match its
+so nested candidates of the same rule remain independently judged and enumerable. A match its
 **validator**
 rejects is always a per-candidate verdict ("this is not the number"): it is
 dropped without spending its span, so an overlapping match starting inside it
@@ -3739,7 +3740,7 @@ rule's value):
 - `{"kind": "repeat", "item": Seg, "min": int, "max": int (<= 16), "sep"?: str | None, "capture"?: bool}` — an explicit bounded-state repetition (`123 Main Street`'s word run), never a backtracking quantifier.
 
 **Kind `builtin`** — `{"kind": "builtin", "builtin": "log:<rule>" |
-"secret:<rule>" | "pii:<rule>"}`: one of the built-in named rules of
+"secret:<rule>" | "pii:<rule>" | "<namespace>:<preset>"}`: one of the built-in named rules (or family presets below) of
 `scrub_log_text` / `scrub_secrets` / `scrub_pii`, invoked atomically (its
 own pass order preserved). A `log:<rule>` builtin applies that rule's
 single-round span scanner; it does not run `scrub_log_text`'s outer
@@ -3868,7 +3869,8 @@ parse the same start, the longest full value wins (so `libpq_single`'s
 candidate, so `{"password": ""}` stays byte-identical.
 
 **Kind `literals`**: `literals` (non-empty, and every entry non-empty),
-`case_insensitive` (default `False`; ASCII letters only), and
+`case_insensitive` (default `False`; ASCII letters only; explicit `None`/`null`
+is refused rather than defaulted), and
 `left_boundary`/`right_boundary` (default `"none"`). This is the rule for a
 dynamic runtime set of literal strings (known secrets, hostnames, customer
 identifiers), compiled into one `aho-corasick` automaton pinned to the
@@ -3985,7 +3987,7 @@ Compile enforces: at most 256 rules, at most 64 KiB of total rule-spec
 text (counting `overflow_replacement`),
 at most 16 segments per rule including nested `repeat` items (and at most 16 `repeat` repetitions),
 at most 32 separator bytes, at most 128 allowlist entries per field, and
-non-empty names, prefixes, phrases, keys, and allowlist entries. Every
+non-empty names, prefixes, phrases, keys, literal entries, and allowlist entries. Every
 str-sequence argument is extracted with the bounded walk (a bare `str`
 is refused: it is structurally a sequence, and splitting it into
 characters is never what the caller meant). Runtime enforces

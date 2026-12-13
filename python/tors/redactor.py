@@ -399,7 +399,8 @@ class Rule:
         The literal set is matched as written, with the same boundaries,
         allowlists, validator, staging, and replacement semantics as every
         other rule kind. ``case_insensitive`` folds ASCII letters only, like
-        the allowlists' flag.
+        the allowlists' flag; explicit ``None`` is refused rather than
+        defaulted.
         """
         return {
             "kind": "literals",
