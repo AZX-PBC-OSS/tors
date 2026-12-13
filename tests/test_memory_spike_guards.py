@@ -118,31 +118,37 @@ def _assert_alive(kind: str, message: str, done) -> None:
 # while any ceiling-respecting behavior passes.
 
 
+def _assert_replace_output_refusal(call: str, text: str, value: str) -> None:
+    """Run one amplified replace in a disposable child and assert the
+    documented refusal arrived before the output was built: a catchable
+    ValueError, with the peak tied to the input bytes rather than to the
+    ~9,000x amplification factor."""
+    input_bytes = len(text) + len(value) + 8
+    ceiling_kib = (100 * input_bytes) // 1024 + 64 * 1024  # + 64 MiB baseline slack
+    kind, message, peak_kib, source, done = _run_child(call, timeout=60.0)
+    _assert_alive(kind, message, done)
+    assert kind == "ValueError", (
+        f"expected the documented ceiling refusal, got {kind}: {message}"
+    )
+    peak_rss.skip_unmeasurable_peak(source)
+    assert peak_kib < ceiling_kib, (
+        f"peak {peak_kib / 1024:.0f} MiB exceeds the input-tied ceiling "
+        f"{ceiling_kib / 1024:.0f} MiB: the refusal arrived after the allocation"
+    )
+    # Units: peak_kib is KiB, input_bytes is bytes, so compare in bytes
+    # (an earlier spelling divided by _MIB and compared against KiB, off by
+    # 1024).
+    assert peak_kib * 1024 < 9000 * input_bytes, (
+        "the peak scaled with the amplification factor, not the input"
+    )
+
+
 class TestReplaceManyOutputPeakBounded:
     def test_short_key_huge_value_peak_is_tied_to_input_not_amplification(self) -> None:
         text = "a" * 10_000
         value = "y" * 100_000
-        input_bytes = len(text) + len(value) + 8
-        ceiling_kib = (100 * input_bytes) // 1024 + 64 * 1024  # + 64 MiB baseline slack
-        kind, message, peak_kib, source, done = _run_child(
-            f"output = tors.replace_many({text!r}, {{'a': {value!r}}})",
-            timeout=60.0,
-        )
-        _assert_alive(kind, message, done)
-        assert kind == "ValueError", (
-            f"expected the documented ceiling refusal, got {kind}: {message}"
-        )
-        peak_rss.skip_unmeasurable_peak(source)
-        assert peak_kib < ceiling_kib, (
-            f"peak {peak_kib / 1024:.0f} MiB exceeds the input-tied ceiling "
-            f"{ceiling_kib / 1024:.0f} MiB: the refusal arrived after the allocation"
-        )
-        # The amplification bound: ~9000x the input would be the
-        # unbounded output's size. Units: peak_kib is KiB, input_bytes is
-        # bytes — compare in bytes (the former spelling divided by _MIB
-        # and compared against KiB, off by 1024).
-        assert peak_kib * 1024 < 9000 * input_bytes, (
-            "the peak scaled with the amplification factor, not the input"
+        _assert_replace_output_refusal(
+            f"output = tors.replace_many({text!r}, {{'a': {value!r}}})", text, value
         )
 
     def test_compiled_patterns_twin_shares_the_ceiling(self) -> None:
@@ -156,6 +162,18 @@ class TestReplaceManyOutputPeakBounded:
         )
         _assert_alive(kind, message, done)
         assert kind == "ValueError", message
+
+    def test_compiled_patterns_replace_all_refuses_before_allocating(self) -> None:
+        """The uniform compiled spelling shares the ceiling and the peak
+        bound: 10,000 matches x a 100KB replacement is ~1GB of output from
+        ~110KB of input, refused before the amplified buffer is built."""
+        text = "a" * 10_000
+        value = "y" * 100_000
+        _assert_replace_output_refusal(
+            f"output = tors.CompiledPatterns(['a']).replace_all({text!r}, {value!r})",
+            text,
+            value,
+        )
 
 
 # --- repair_json's shared-ref schema walk -------------------------------------------

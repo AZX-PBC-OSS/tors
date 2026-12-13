@@ -14,10 +14,25 @@
  */
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { CompiledKeyMatcher, CompiledRedactor } from "@azx-pbc/tors";
+import {
+  CompiledKeyMatcher,
+  CompiledRedactor,
+  LOG_RULES_ALL,
+  LOG_RULES_DEFAULT,
+  PII_RULES_ALL,
+  PII_RULES_DEFAULT,
+  PII_RULES_STRUCTURED,
+  SECRET_RULES_ALL,
+  SECRET_RULES_DEFAULT,
+  scrubLogText,
+  scrubPiiReport,
+  scrubSecretsReport,
+} from "@azx-pbc/tors";
 import { Replace, Rule, Seg } from "@azx-pbc/tors/builders";
 
 import { refused, test, withHandle } from "./support.mjs";
@@ -32,6 +47,9 @@ import { refused, test, withHandle } from "./support.mjs";
 const PARITY_MATRIX = JSON.parse(
   readFileSync(fileURLToPath(new URL("../../../tests/key_matcher_parity.json", import.meta.url)), "utf8"),
 );
+
+/** The package root this suite belongs to. */
+const PACKAGE = join(import.meta.dirname, "..");
 
 /** One portable spec and its pinned observations, shared with the Python and
  * tors-wasm suites so all three real entry points answer the same. */
@@ -117,6 +135,22 @@ test("the builders emit the portable schema's snake_case document", () => {
   });
   assert.deepEqual(Replace.maskCapture(), { mode: "mask_capture", mask: "***" });
   assert.deepEqual(Replace.token(), { mode: "token", prefix: null });
+  assert.deepEqual(Rule.literals("known", ["cg-secret-one"]), {
+    kind: "literals",
+    name: "known",
+    literals: ["cg-secret-one"],
+    case_insensitive: false,
+    left_boundary: "none",
+    right_boundary: "none",
+    validator: null,
+    allow_prefixes: [],
+    allow_exact: [],
+    allow_case_insensitive: false,
+    label: null,
+    priority: 0,
+    stage: 0,
+    replace: null,
+  });
   assert.deepEqual(Rule.builtin("jwt", "log:jwt_tokens"), {
     kind: "builtin",
     name: "jwt",
@@ -164,6 +198,8 @@ test("a bare string is refused rather than becoming single-character entries", (
     () => Rule.context("c", "dob", [Seg.literal("x")]),
     () => Rule.context("c", ["dob"], "digits"),
     () => Rule.kv("k", "password"),
+    () => Rule.literals("l", "cg-secret-one"),
+    () => Rule.literals("l", 4),
     () => Rule.prefix("p", ["sk-"], { allowPrefixes: "sk-" }),
     () => Rule.kv("k", ["password"], { anchors: "query" }),
     () => Rule.kv("k", ["password"], { quoteModes: "double" }),
@@ -195,6 +231,7 @@ test("every rule kind compiles and redacts what it declares", () => {
         { sepChars: " \t:#-./" },
       ),
       Rule.kv("password", ["password"]),
+      Rule.literals("known", ["cg-secret-one"]),
     ]),
     (redactor) => {
       assert.equal(redactor.scrub(`auth=${JWT}`), "auth=<jwt>");
@@ -211,6 +248,7 @@ test("every rule kind compiles and redacts what it declares", () => {
         "the trigger phrase and its separator are kept; only the value is redacted",
       );
       assert.equal(redactor.scrub("?password=hunter2&x=1"), "?password=***&x=1");
+      assert.equal(redactor.scrub("cg-secret-one here"), "*** here");
       assert.equal(
         redactor.scrub('password="hunter2"'),
         'password="***"',
@@ -427,12 +465,19 @@ test("an explicit null allowCaseInsensitive from a rule builder fails with inval
     Rule.builtin("b", "log:jwt_tokens", nullFlag),
     Rule.prefix("p", ["sk-"], nullFlag),
     Rule.segment("s", [Seg.literal("abc")], nullFlag),
+    Rule.literals("l", ["abc"], nullFlag),
     Rule.context("c", ["dob"], [Seg.digits(8)], nullFlag),
     Rule.kv("k", ["password"], nullFlag),
   ]) {
     assert.equal(rule.allow_case_insensitive, null);
     refused("invalid_spec", () => CompiledRedactor.fromRules([rule]));
   }
+
+  // A literals rule's own case flag is strict the same way: an explicit null
+  // is refused rather than read as `false`.
+  const nullCase = Rule.literals("l", ["abc"], { caseInsensitive: null });
+  assert.equal(nullCase.case_insensitive, null);
+  refused("invalid_spec", () => CompiledRedactor.fromRules([nullCase]));
 });
 
 // --- policy and replacement ----------------------------------------------
@@ -1098,6 +1143,40 @@ test("maxInputChars short-circuits oversized text before any WASM copy", () => {
   });
 });
 
+/**
+ * The external-memory and RSS growth of one uncapped 48 MiB scrub in a fresh process.
+ *
+ * This process's compiled module is a single linear-memory instance whose earlier
+ * scans leave grown pages reusable, so an in-process control can report a smaller
+ * delta depending on what ran before it. A fresh process starts at the initial heap,
+ * and the larger copy keeps headroom above the 32 MiB assertion even if a build
+ * leaves some initial free heap.
+ */
+function freshProcessCopyGrowth() {
+  const script = `
+    import { CompiledRedactor } from "@azx-pbc/tors";
+    const huge = "a".repeat(48 * 1024 * 1024);
+    const redactor = CompiledRedactor.fromRules([]);
+    const before = process.memoryUsage();
+    const out = redactor.scrub(huge);
+    const after = process.memoryUsage();
+    redactor.free();
+    console.log(JSON.stringify({
+      external: after.external - before.external,
+      rss: after.rss - before.rss,
+      length: out.length,
+    }));
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    cwd: PACKAGE,
+    encoding: "utf8",
+    timeout: 60_000,
+  });
+  assert.equal(run.error, undefined, `the memory control did not finish: ${run.error?.message}`);
+  assert.equal(run.status, 0, run.stderr);
+  return JSON.parse(run.stdout);
+}
+
 test("maxInputChars refuses oversized text without growing WASM linear memory", () => {
   const huge = "a".repeat(32 * 1024 * 1024);
   const MiB = 1024 * 1024;
@@ -1107,61 +1186,62 @@ test("maxInputChars refuses oversized text without growing WASM linear memory", 
       withHandle(
         CompiledRedactor.fromRules([], { maxInputChars: 8, onLimitExceeded: "redact" }),
         (redactRedactor) => {
-          withHandle(CompiledRedactor.fromRules([]), (uncapped) => {
-            const before = process.memoryUsage();
+          const before = process.memoryUsage();
 
-            for (const call of [
-              () => throwRedactor.scrub(huge),
-              () => throwRedactor.contains(huge),
-              () => throwRedactor.findSpans(huge),
-              () => throwRedactor.scrubReport(huge),
-              () => throwRedactor.scrubFolded(huge),
-              () => throwRedactor.containsFolded(huge),
-              () => throwRedactor.findSpansFolded(huge),
-            ]) {
-              refused("input_limit_exceeded", call);
-            }
+          for (const call of [
+            () => throwRedactor.scrub(huge),
+            () => throwRedactor.contains(huge),
+            () => throwRedactor.findSpans(huge),
+            () => throwRedactor.scrubReport(huge),
+            () => throwRedactor.scrubFolded(huge),
+            () => throwRedactor.containsFolded(huge),
+            () => throwRedactor.findSpansFolded(huge),
+          ]) {
+            refused("input_limit_exceeded", call);
+          }
 
-            assert.equal(redactRedactor.scrub(huge), "***");
-            assert.equal(redactRedactor.scrubFolded(huge), "***");
-            assert.equal(redactRedactor.contains(huge), true);
-            assert.equal(redactRedactor.containsFolded(huge), true);
-            for (const call of [
-              () => redactRedactor.findSpans(huge),
-              () => redactRedactor.scrubReport(huge),
-              () => redactRedactor.findSpansFolded(huge),
-            ]) {
-              refused("input_limit_exceeded", call);
-            }
+          assert.equal(redactRedactor.scrub(huge), "***");
+          assert.equal(redactRedactor.scrubFolded(huge), "***");
+          assert.equal(redactRedactor.contains(huge), true);
+          assert.equal(redactRedactor.containsFolded(huge), true);
+          for (const call of [
+            () => redactRedactor.findSpans(huge),
+            () => redactRedactor.scrubReport(huge),
+            () => redactRedactor.findSpansFolded(huge),
+          ]) {
+            refused("input_limit_exceeded", call);
+          }
 
-            const afterShortCircuit = process.memoryUsage();
-            const shortCircuitExternal = afterShortCircuit.external - before.external;
-            const shortCircuitRss = afterShortCircuit.rss - before.rss;
-            assert.ok(
-              shortCircuitExternal < 8 * MiB,
-              `pre-WASM short-circuit grew external memory by ${(shortCircuitExternal / MiB).toFixed(1)} MiB`,
-            );
-            assert.ok(
-              shortCircuitRss < 16 * MiB,
-              `pre-WASM short-circuit grew RSS by ${(shortCircuitRss / MiB).toFixed(1)} MiB`,
-            );
+          const afterShortCircuit = process.memoryUsage();
+          const shortCircuitExternal = afterShortCircuit.external - before.external;
+          const shortCircuitRss = afterShortCircuit.rss - before.rss;
+          assert.ok(
+            shortCircuitExternal < 8 * MiB,
+            `pre-WASM short-circuit grew external memory by ${(shortCircuitExternal / MiB).toFixed(1)} MiB`,
+          );
+          assert.ok(
+            shortCircuitRss < 16 * MiB,
+            `pre-WASM short-circuit grew RSS by ${(shortCircuitRss / MiB).toFixed(1)} MiB`,
+          );
 
-            // Positive control: crossing into WASM with the same 32 MiB string
-            // grows external memory and RSS by at least 32 MiB.
-            const controlBefore = process.memoryUsage();
-            assert.equal(uncapped.scrub(huge).length, huge.length);
-            const controlAfter = process.memoryUsage();
-            const controlExternal = controlAfter.external - controlBefore.external;
-            const controlRss = controlAfter.rss - controlBefore.rss;
-            assert.ok(
-              controlExternal >= 32 * MiB,
-              `expected WASM copy to grow external memory by >= 32 MiB, got ${(controlExternal / MiB).toFixed(1)} MiB`,
-            );
-            assert.ok(
-              controlRss >= 32 * MiB,
-              `expected WASM copy to grow RSS by >= 32 MiB, got ${(controlRss / MiB).toFixed(1)} MiB`,
-            );
-          });
+          // Positive control: crossing into WASM with a larger copy grows external
+          // memory and RSS by at least 32 MiB. It runs in a fresh
+          // process, because the compiled module is one linear-memory instance: pages
+          // earlier scans left grown and reusable shrink this delta depending on what
+          // ran before, which makes the same measurement flaky here.
+          const control = freshProcessCopyGrowth();
+          assert.ok(
+            control.length >= huge.length,
+            "the control copied less text than the oversized input",
+          );
+          assert.ok(
+            control.external >= 32 * MiB,
+            `expected a fresh-process WASM copy to grow external memory by >= 32 MiB, got ${(control.external / MiB).toFixed(1)} MiB`,
+          );
+          assert.ok(
+            control.rss >= 32 * MiB,
+            `expected a fresh-process WASM copy to grow RSS by >= 32 MiB, got ${(control.rss / MiB).toFixed(1)} MiB`,
+          );
         },
       );
     },
@@ -2039,8 +2119,9 @@ test("the key matcher agrees with the cross-surface parity matrix", () => {
 
 /**
  * The shared cross-surface rule matrix: one portable rule sequence per case plus the
- * text it must scrub, consumed unchanged by the Rust core tests, the Python tests, and
- * the WASM Rust tests.
+ * text it must scrub, and, for a combined pipeline, the wider scan expectations
+ * (`spans`, `report_counts`, `contains`, and the folded set). Consumed unchanged by the
+ * Rust core tests, the Python tests, and the WASM Rust tests.
  */
 const RULE_PARITY_MATRIX = JSON.parse(
   readFileSync(
@@ -2050,18 +2131,232 @@ const RULE_PARITY_MATRIX = JSON.parse(
 );
 
 test("the redactor agrees with the cross-surface rule parity matrix", () => {
-  for (const { name, rules, text, scrub } of RULE_PARITY_MATRIX.cases) {
+  for (const entry of RULE_PARITY_MATRIX.cases) {
+    const { name, rules, text, scrub } = entry;
     withHandle(CompiledRedactor.fromRules(rules), (redactor) => {
       assert.equal(redactor.scrub(text), scrub, name);
+      // A combined case carries the wider scan expectations; each one is asserted
+      // when present, so a surface that wires only the plain scrub cannot pass.
+      if ("contains" in entry) {
+        assert.equal(redactor.contains(text), entry.contains, name);
+      }
+      if ("spans" in entry) {
+        assert.deepEqual(redactor.findSpans(text), entry.spans, name);
+      }
+      if ("report_counts" in entry) {
+        const report = redactor.scrubReport(text);
+        assert.equal(report.text, scrub, name);
+        assert.deepEqual(report.counts, entry.report_counts, name);
+        assert.deepEqual(report.spans, entry.spans, name);
+      }
+      if ("scrub_folded" in entry) {
+        const mode = entry.fold_mode;
+        assert.equal(redactor.scrubFolded(text, mode), entry.scrub_folded, name);
+        assert.equal(redactor.containsFolded(text, mode), entry.contains_folded, name);
+        assert.deepEqual(
+          redactor.findSpansFolded(text, { mode }),
+          entry.spans_folded,
+          name,
+        );
+      }
     });
   }
-  for (const { name, rules } of RULE_PARITY_MATRIX.refusals) {
+  for (const { name, rules, refusal_code } of RULE_PARITY_MATRIX.refusals) {
     try {
-      refused("invalid_spec", () => CompiledRedactor.fromRules(rules));
+      refused(refusal_code ?? "invalid_spec", () => CompiledRedactor.fromRules(rules));
     } catch (error) {
       assert.fail(`${name}: ${error.message}`);
     }
   }
+});
+
+test("builtin presets select a whole family as one rule", () => {
+  const logFixture =
+    "postgres://u:pw@h/db?password=p1 Authorization: Bearer tok123456 Bearer status-secret https://token@host";
+  for (const [spec, constant] of [
+    ["log:default", LOG_RULES_DEFAULT],
+    ["log:all", LOG_RULES_ALL],
+  ]) {
+    withHandle(
+      CompiledRedactor.fromRules([
+        Rule.builtin("family", spec, { label: "family label" }),
+      ]),
+      (redactor) => {
+        assert.equal(redactor.scrub(logFixture), scrubLogText(logFixture, constant), spec);
+        const spans = redactor.findSpans(logFixture);
+        assert.ok(spans.length > 0, spec);
+        for (const span of spans) {
+          assert.equal(span.rule, "family", spec);
+          assert.equal(span.label, "family label", spec);
+        }
+        assert.deepEqual(redactor.scrubReport(logFixture).counts, {
+          family: spans.length,
+        });
+      },
+    );
+  }
+
+  const secretFixture =
+    "aws=AKIAABCDEFGHIJKLMNOP commit 0123456789abcdef0123456789abcdef01234567";
+  for (const [spec, constant] of [
+    ["secret:default", SECRET_RULES_DEFAULT],
+    ["secret:all", SECRET_RULES_ALL],
+  ]) {
+    withHandle(
+      CompiledRedactor.fromRules([Rule.builtin("secrets", spec)]),
+      (redactor) => {
+        const got = redactor.findSpans(secretFixture, false).map(({ start, end }) => [start, end]);
+        const want = scrubSecretsReport(secretFixture, constant).spans.map(({ start, end }) => [
+          start,
+          end,
+        ]);
+        assert.ok(got.length > 0, spec);
+        assert.deepEqual(got, want, spec);
+      },
+    );
+  }
+
+  const piiFixture =
+    "mail a@b.co call 415-555-2671 key AKIAABCDEFGHIJKLMNOP " +
+    "iban DE89370400440532013000 card 4111111111111111 ssn 123-45-6789 ip 192.168.0.1";
+  for (const [spec, constant] of [
+    ["pii:default", PII_RULES_DEFAULT],
+    ["pii:structured", PII_RULES_STRUCTURED],
+    ["pii:all", PII_RULES_ALL],
+  ]) {
+    withHandle(
+      CompiledRedactor.fromRules([Rule.builtin("pii", spec)]),
+      (redactor) => {
+        const got = redactor.findSpans(piiFixture, false).map(({ start, end }) => [start, end]);
+        const want = scrubPiiReport(piiFixture, constant).spans.map(({ start, end }) => [
+          start,
+          end,
+        ]);
+        assert.ok(got.length > 0, spec);
+        assert.deepEqual(got, want, spec);
+      },
+    );
+  }
+
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("family", "log:all", { label: "family label" }),
+    ]),
+    (redactor) => {
+      assert.equal(redactor.scrub("Bearer status-secret"), "Bearer ***");
+      assert.deepEqual(redactor.findSpans("Bearer status-secret"), [
+        { rule: "family", label: "family label", start: 7, end: 20 },
+      ]);
+      assert.deepEqual(redactor.scrubReport("Bearer status-secret").counts, {
+        family: 1,
+      });
+    },
+  );
+  // The single-stage preset splices two adjacent spans where the ordered
+  // chain masks the userinfo first and deletes the remainder, as the docs
+  // record.
+  withHandle(
+    CompiledRedactor.fromRules([Rule.builtin("family", "log:all")]),
+    (redactor) => {
+      const divergent = "https://u:p@h\\nDETAIL:secret";
+      assert.equal(redactor.scrub(divergent), "https://******");
+      assert.equal(scrubLogText(divergent, "all"), "https://***");
+    },
+  );
+  // The refusal names the accepted preset set, and an invented alias is never
+  // silently mapped onto a real selection.
+  const error = refused("invalid_rule", () =>
+    CompiledRedactor.fromRules([Rule.builtin("x", "log:none")]),
+  );
+  for (const preset of [
+    "log:default",
+    "log:all",
+    "secret:default",
+    "secret:all",
+    "pii:default",
+    "pii:structured",
+    "pii:all",
+  ]) {
+    assert.ok(error.message.includes(preset), `${preset}: ${error.message}`);
+  }
+  // A preset is one rule, so 256 selected families exactly fill the budget.
+  withHandle(
+    CompiledRedactor.fromRules(
+      Array.from({ length: 256 }, (_, index) =>
+        Rule.builtin(`r${index}`, "log:default"),
+      ),
+    ),
+    (redactor) => assert.equal(redactor.scrub("clean text"), "clean text"),
+  );
+  refused("invalid_spec", () =>
+    CompiledRedactor.fromRules(
+      Array.from({ length: 257 }, (_, index) =>
+        Rule.builtin(`r${index}`, "log:default"),
+      ),
+    ),
+  );
+});
+
+test("literals rules order each start longest first and refuse invalid sets", () => {
+  withHandle(
+    CompiledRedactor.fromRules([Rule.literals("known", ["foo", "foo_bar"])]),
+    (nested) => {
+      // The nested shorter literal is suppressed at the same start.
+      assert.deepEqual(nested.findSpans("foo_bar", false), [
+        { rule: "known", label: "known", start: 0, end: 7 },
+      ]);
+      assert.equal(nested.scrub("foo_bar"), "***");
+    },
+  );
+  withHandle(
+    CompiledRedactor.fromRules([Rule.literals("known", ["foo_bar", "bar_baz"])]),
+    (overlapping) => {
+      // A partially overlapping pair unions fail closed.
+      assert.equal(overlapping.scrub("foo_bar_baz"), "***");
+    },
+  );
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.literals("exempt", ["bar", "bar_baz"], { allowExact: ["bar_baz"] }),
+    ]),
+    (exempt) => {
+      // An allowlisted longer literal does not hide the shorter one inside it.
+      assert.equal(exempt.scrub("bar_baz"), "***_baz");
+    },
+  );
+  withHandle(
+    CompiledRedactor.fromRules([Rule.literals("folded", ["TeSt"], { caseInsensitive: true })]),
+    (folded) => {
+      assert.equal(folded.scrub("test TEST"), "*** ***");
+      assert.equal(folded.contains("TeSt"), true);
+      assert.equal(folded.contains("nothing here"), false);
+    },
+  );
+
+  // The strict `null` refusals: an explicit null for the case flag is a spec
+  // error, never a silent `false`; a null set is refused rather than defaulted.
+  refused("invalid_spec", () =>
+    CompiledRedactor.fromJson(
+      JSON.stringify({ rules: [{ kind: "literals", name: "k", literals: ["a"], case_insensitive: null }] }),
+    ),
+  );
+  refused("invalid_spec", () =>
+    CompiledRedactor.fromJson(
+      JSON.stringify({ rules: [{ kind: "literals", name: "k", literals: null }] }),
+    ),
+  );
+  refused("invalid_spec", () =>
+    CompiledRedactor.fromRules([Rule.literals("empty", [])]),
+  );
+  refused("invalid_spec", () =>
+    CompiledRedactor.fromRules([Rule.literals("blank", ["a", ""])]),
+  );
+  // No capture, so a capture-preserving replacement is refused.
+  refused("invalid_spec", () =>
+    CompiledRedactor.fromRules([
+      Rule.literals("masked", ["a"], { replace: Replace.maskCapture() }),
+    ]),
+  );
 });
 
 test("exactKeys case-insensitivity and multi-builtin redactor composition", () => {

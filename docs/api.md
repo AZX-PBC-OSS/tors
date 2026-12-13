@@ -35,7 +35,8 @@ replace, and HTML-extraction surfaces —
 every `CompiledRedactor` scan method,
 `CompiledKeyMatcher.matching_key`/`is_sensitive`, `scrub_log_text`,
 `scrub_pii`/`scrub_pii_report`, `scrub_secrets`/`scrub_secrets_report`,
-`replace_many`, `replace_many_masked`, `CompiledPatterns.replace_many`, and
+`replace_many`, `replace_many_masked`, `CompiledPatterns.replace_many`,
+`CompiledPatterns.replace_all`, and
 `CompiledPatterns.replace_many_masked` —
 are total over every Python `str` `text` argument. They neutralize each lone
 surrogate to
@@ -65,11 +66,12 @@ as non-printable (a lone surrogate's `str.isprintable()` is `False`, a literal
 - a key query is the same story: the surrogate becomes one `U+FFFD` before
   matching, and it is never a separator, so it cannot close a `token`
   segment;
-- `replace_many`, `replace_many_masked`, `CompiledPatterns.replace_many`, and
-  `CompiledPatterns.replace_many_masked` neutralize each lone surrogate in
+- `replace_many`, `replace_many_masked`, `CompiledPatterns.replace_many`,
+  `CompiledPatterns.replace_all`, and `CompiledPatterns.replace_many_masked`
+  neutralize each lone surrogate in
   `text` 1:1 to `U+FFFD` (matching the redaction entry points), while
-  replacement keys, replacement values, compiled patterns, and `mask` stay
-  strict UTF-8;
+  replacement keys, replacement values, compiled patterns, `mask`, and
+  `replacement` stay strict UTF-8;
 - `scrub_folded` / `contains_folded` fold it as non-printable, exactly as
   `fold_with_offsets` does, so a secret split by a lone surrogate is revealed
   under `renderless` / `nfkc_renderless` / `ascii_printable` — while a literal
@@ -3397,6 +3399,7 @@ class CompiledPatterns:
     def find_overlapping(self, text: str) -> list[tuple[int, int, int]]: ...
     def count(self, text: str) -> int: ...
     def replace_many(self, text: str, replacements: dict[str, str]) -> str: ...
+    def replace_all(self, text: str, replacement: str) -> str: ...
     def replace_many_masked(
         self, text: str, replacements: dict[str, str], mask: str = "*"
     ) -> str: ...
@@ -3449,7 +3452,7 @@ large corpus answers a correspondingly large list.
 
 `contains`, `find`, `find_iter`, `find_overlapping`, and `count` take the crate-wide
 strict `str` boundary (a lone surrogate raises `UnicodeEncodeError`, even on a zero-pattern
-fixture), while the two replace spellings stay total via the 1:1 `U+FFFD` neutralization
+fixture), while the three replace spellings stay total via the 1:1 `U+FFFD` neutralization
 described in [Lone surrogates](#lone-surrogates).
 
 The two `replace_many*` methods validate
@@ -3458,6 +3461,17 @@ set is fixed at construction): it must key exactly the compiled pattern set, eve
 compiled pattern paired with a value and no extra keys, or `ValueError` names the
 unknown and missing keys. `len(cp)` is the number of patterns passed to the
 constructor (duplicates and case-equivalent spellings included).
+`replace_all(text, replacement)` is the uniform replacement spelling: the same scan
+and splice with one replacement for every compiled pattern, so there is no
+`replacements` dict to walk or validate and no value table to build. It applies the
+configured options exactly as `replace_many` does and shares its identity contract
+(`cp.replace_all(s, r) is s` exactly when `s` is surrogate-free and the answer equals
+`s`), its 32 MiB output ceiling (`ValueError` before allocation), and its total
+handling of lone surrogates in `text`; a lone surrogate in `replacement` raises
+`UnicodeEncodeError`, the replacement values' contract. A refused sub-ceiling output
+reservation raises `MemoryError` (the fallible-reservation convention
+`find_overlapping` shares, while `replace_many` and `replace_many_masked` keep mapping
+every replace refusal to `ValueError`).
 Construction takes the same argument contract as `find_patterns`' pattern list
 (`list[str]`, non-empty
 entries); the empty pattern list compiles successfully (every scan finds nothing) and
@@ -3495,6 +3509,8 @@ for doc in corpus:
 cp.contains("no animals here")  # False
 cp.replace_many("the cat sat", {"cat": "dog", "catalogue": "library"})
 # 'the dog sat'
+cp.replace_all("the cat sat", "[REDACTED]")
+# 'the [REDACTED] sat'
 
 overlapping = tors.CompiledPatterns(["aa", "aba"])
 overlapping.find("aaba")  # [(0, 2, 0)]: leftmost-longest, non-overlapping
@@ -3551,19 +3567,19 @@ class CompiledRedactor:
     ) -> list[RedactorSpan]: ...
 ```
 
-A declarative redaction spec compiled once, scanned in strict O(n). This
-is the surface for the redaction *a consumer writes themselves* — an
-application-specific token format, a path allowlist, a structured field
-with a checksum, a metadata key path — where the built-in rule families
-(`scrub_log_text`, `scrub_secrets`, `scrub_pii`) do not cover the shape.
+A declarative redaction spec compiled once, scanned with input-linear
+automaton walks. This is the surface for the redaction *a consumer writes
+themselves*: an application-specific token format, a path allowlist, a
+structured field with a checksum, a metadata key path, where the built-in
+rule families (`scrub_log_text`, `scrub_secrets`, `scrub_pii`) do not cover the shape.
 The rules are plain mappings (the portable, JSON-shaped spec a config
 file or database row can carry; `tors.Rule`, `tors.Seg`, and
 `tors.Replace` are typed builders for the same mappings).
 
 The engine is a **closed declarative vocabulary, not a pattern
-language**: five rule kinds compiled to finite-state walkers over
+language**: six rule kinds compiled to finite-state walkers over
 `aho-corasick` + `memchr`, with no user regex, no callbacks, and no
-backtracking — so scan time is linear in the input for every compiled
+backtracking. Automaton walks are linear in the input for every compiled
 spec, and an adversarial near-miss flood cannot make a rule quadratic.
 Nine closed pure-Rust validators replace predicate callbacks; a shape
 the vocabulary cannot express is a new rule kind with its own pinned
@@ -3605,7 +3621,22 @@ every scan method releases the GIL for its whole native pass.
 `scrub` keeps the family's identity contract:
 `redactor.scrub(s) is s` when nothing fired, and also when the fired replacements happened to reproduce the input exactly; `contains(s)` still answers `True` in the latter case.
 
-**Single-pass execution (`log:*` rules).** `CompiledRedactor` runs a single scan pass and splices all resolved spans once; it does not re-scan its own output. Each `log:*` builtin scans the original input independently and `CompiledRedactor` unions overlapping spans in one pass, whereas `scrub_log_text` applies rules in canonical ordered passes over each pass's output (so multi-rule interactions such as overlapping `uri_userinfo_full` and `auth_headers` can resolve differently across the two surfaces). When composing built-in `log:*` rules (`LOG_RULES_DEFAULT`) where one redaction can expose another match (for example, a credential inside a URI query string adjacent to userinfo), use `scrub_log_text` directly — it iterates to a fixed point in one call.
+**Single-pass execution (`log:*` rules and presets).** `CompiledRedactor`
+runs a single scan pass and splices all resolved spans once; it does not
+re-scan its own output. Each `log:*` builtin scans the original input
+independently and `CompiledRedactor` unions overlapping spans in one pass, and
+a `log:`/`secret:`/`pii:` preset does the same for its whole family as ONE
+rule. `scrub_log_text` applies rules in canonical ordered passes over each
+pass's output instead, so multi-rule interactions can resolve differently
+across the two surfaces. For example, on `https://u:p@h\nDETAIL:secret`
+(an escaped newline) the `log:all` preset reports the userinfo mask and the
+DETAIL deletion as two adjacent spans, each receiving the rule's replacement,
+and splices both, answering
+`https://******`, while `scrub_log_text(..., rules="all")` masks the
+userinfo first and its next round deletes the whole remainder, answering
+`https://***`. When composing built-in `log:*` rules or the `log:` presets
+where one redaction can expose another match, use `scrub_log_text` directly:
+it iterates to a fixed point in one call.
 
 ### The rule mapping
 
@@ -3613,7 +3644,7 @@ Every rule takes the same common fields:
 
 | field | type | default | meaning |
 | --- | --- | --- | --- |
-| `kind` | `"builtin" \| "prefix" \| "segment" \| "context" \| "kv"` | required | which compiler |
+| `kind` | `"builtin" \| "prefix" \| "segment" \| "context" \| "kv" \| "literals"` | required | which compiler |
 | `name` | `str` (non-empty) | required | the rule's identity in `counts`/`spans` and the `{rule}` template |
 | `label` | `str \| None` | `name` | the human label in `spans` and the `{label}` template |
 | `priority` | `int` in `-32768..=32767` | `0` | higher wins overlaps |
@@ -3667,9 +3698,10 @@ Inside one rule the two filters mean different things, and the difference is
 deliberate. For `segment` and `kv` rules, an **exempt** match declares a
 *region* safe, so its whole span is skipped and nothing nested inside it is
 re-examined: `allow_prefixes=["/v1/"]` on a path rule exempts `/v1/file.py`
-entirely rather than redacting the `/file.py` inside it. For `prefix` and
-`context` rules, an allowlist match skips only that candidate, so nested
-candidates of the same rule remain enumerable. A match its **validator**
+entirely rather than redacting the `/file.py` inside it. For `builtin`, `prefix`,
+`context`, and `literals` rules, an allowlist match skips only that candidate,
+so nested candidates of the same rule remain independently judged and enumerable. A match its
+**validator**
 rejects is always a per-candidate verdict ("this is not the number"): it is
 dropped without spending its span, so an overlapping match starting inside it
 (such as a 15-digit run whose 16-digit outer match fails Luhn) is still
@@ -3708,7 +3740,7 @@ rule's value):
 - `{"kind": "repeat", "item": Seg, "min": int, "max": int (<= 16), "sep"?: str | None, "capture"?: bool}` — an explicit bounded-state repetition (`123 Main Street`'s word run), never a backtracking quantifier.
 
 **Kind `builtin`** — `{"kind": "builtin", "builtin": "log:<rule>" |
-"secret:<rule>" | "pii:<rule>"}`: one of the built-in named rules of
+"secret:<rule>" | "pii:<rule>" | "<namespace>:<preset>"}`: one of the built-in named rules (or family presets below) of
 `scrub_log_text` / `scrub_secrets` / `scrub_pii`, invoked atomically (its
 own pass order preserved). A `log:<rule>` builtin applies that rule's
 single-round span scanner; it does not run `scrub_log_text`'s outer
@@ -3727,6 +3759,38 @@ worker = tors.CompiledRedactor([
 ])
 worker.scrub("connect postgres://worker@db.internal:5432/prod with Bearer status-secret")
 # 'connect postgres://***@db.internal:5432/prod with Bearer ***'
+```
+
+A namespace preset selects a whole rule family as one builtin, in a strict
+1:1 bijection with the exported constants: `"log:default"`
+(`LOG_RULES_DEFAULT`), `"log:all"` (`LOG_RULES_ALL`), `"secret:default"`
+(`SECRET_RULES_DEFAULT`), `"secret:all"` (`SECRET_RULES_ALL`),
+`"pii:default"` (`PII_RULES_DEFAULT`), `"pii:structured"`
+(`PII_RULES_STRUCTURED`), and `"pii:all"` (`PII_RULES_ALL`). A preset counts
+as ONE rule against the 256-rule budget, attributes every match to the rule's
+`name` and `label`, and applies the rule's `allow_prefixes` / `allow_exact` /
+`allow_case_insensitive` and `replace` to each match. Each match is judged on
+its own text, so exempting a composite value does not exempt what is nested
+inside it: with `allow_exact=["u:p"]` the `log:all` preset still redacts the
+password in `https://u:p@h`, and a `pii:*` preset whose earlier stage exempts a
+match still redacts the later stage's match inside it. Invented aliases such as
+`"log:none"`, `"secret:structured"`, or the bare `"default"` are refused by
+every surface. A log preset scans the stage input once in the single pass
+described above; it does not run `scrub_log_text`'s ordered chain or its
+fixed-point rounds. The PII presets retain the PII pipeline's own internal
+pass ordering.
+
+```python
+import tors
+from tors import Rule
+
+family = tors.CompiledRedactor([
+    Rule.builtin("log", "log:all"),
+    Rule.builtin("secrets", "secret:all"),
+    Rule.builtin("pii", "pii:all", allow_exact=["public@example.com"]),
+])
+family.scrub("Bearer status-secret card 4111111111111111")
+# 'Bearer *** card ***'
 ```
 
 **Kind `prefix`** — a marker set plus a charset-bounded tail:
@@ -3804,6 +3868,31 @@ parse the same start, the longest full value wins (so `libpq_single`'s
 `'my''pass'` is not cut short by `single`). An empty quoted value is never a
 candidate, so `{"password": ""}` stays byte-identical.
 
+**Kind `literals`**: `literals` (non-empty, and every entry non-empty),
+`case_insensitive` (default `False`; ASCII letters only; explicit `None`/`null`
+is refused rather than defaulted), and
+`left_boundary`/`right_boundary` (default `"none"`). This is the rule for a
+dynamic runtime set of literal strings (known secrets, hostnames, customer
+identifiers), compiled into one `aho-corasick` automaton pinned to the
+contiguous NFA. One rule covers the whole set: raising a set to 400 spellings
+is 400 literals, not 400 rules against the 256-rule cap. The set is charged
+against `MAX_SPEC_BYTES` exactly as written, before duplicates are removed,
+so a config that only fits after deduplication is still refused.
+
+A literal rule defines no capture, so `replace.mask_capture` is refused on it
+like on a `builtin`. The allowlist and validator read the literal's whole
+match, and both are non-consuming: a rejected or exempted longer literal
+leaves a shorter literal nested inside it enumerable, so exempting `foo_bar`
+does not exempt the `foo` inside it. At one start position the scan presents
+the longest literal first, so a shorter literal nested inside a longer one is
+suppressed rather than reported beside it: with `"foo"` and `"foo_bar"`
+configured, `"foo_bar"` reports one span. Only the active window of starts is
+buffered, bounded by the longest literal. Candidate enumeration is
+output-sensitive: a heavily nested set can report many literals at one
+position, increasing per-position work even though the horizon bounds buffered
+starts. Two literals that partially overlap, say `"foo_bar"` and `"bar_baz"`
+on `"foo_bar_baz"`, resolve as a fail-closed union like any other rule's spans.
+
 ### The pipeline
 
 Every scan runs the stages `0`, `1`, `2`, `3` in order, each over the
@@ -3846,7 +3935,8 @@ that is what `mask_capture` preserves a frame around:
   (two marked segments are refused at compile time). A nested `repeat` item
   may not carry the flag; mark the `repeat` itself instead;
 - `builtin` — no capture at all, so `mask_capture` on a `builtin` rule
-  is refused at compile time.
+  is refused at compile time;
+- `literals`: no capture at all, so `mask_capture` is refused there too.
 
 ### Replacements
 
@@ -3897,7 +3987,7 @@ Compile enforces: at most 256 rules, at most 64 KiB of total rule-spec
 text (counting `overflow_replacement`),
 at most 16 segments per rule including nested `repeat` items (and at most 16 `repeat` repetitions),
 at most 32 separator bytes, at most 128 allowlist entries per field, and
-non-empty names, prefixes, phrases, keys, and allowlist entries. Every
+non-empty names, prefixes, phrases, keys, literal entries, and allowlist entries. Every
 str-sequence argument is extracted with the bounded walk (a bare `str`
 is refused: it is structurally a sequence, and splitting it into
 characters is never what the caller meant). Runtime enforces
@@ -4145,8 +4235,9 @@ validator runs against the capture in the lane the candidate was found in
 (the folded capture for a folded-lane match, the raw capture for a raw-lane
 match), so a join the fold makes cannot defeat a checksum. Both run during
 enumeration, with the same consumption rules as a direct scan: an exempt
-`segment` or `kv` region is skipped whole, an allowlist hit on a `prefix` or
-`context` rule skips only that candidate so nested candidates of the same rule
+`segment` or `kv` region is skipped whole, an allowlist hit on a `builtin`,
+`prefix`, `context`, or `literals` rule skips only that candidate so nested
+candidates of the same rule
 remain enumerable, and a validator-rejected match does not hide a valid
 overlapping match. The exemption is **per lane**: an exempt folded `segment`
 or `kv` region skips what is nested inside it within the folded lane, but it
@@ -4489,6 +4580,11 @@ class Rule:
                 allow_exact=(), allow_case_insensitive=False, label=None, priority=0,
                 stage=0, replace=None) -> dict[str, Any]: ...
     @staticmethod
+    def literals(name, literals, *, case_insensitive=False, left_boundary="none",
+                 right_boundary="none", validator=None, allow_prefixes=(),
+                 allow_exact=(), allow_case_insensitive=False, label=None, priority=0,
+                 stage=0, replace=None) -> dict[str, Any]: ...
+    @staticmethod
     def kv(name, keys, *, key_match="exact", separators="._-", anchors=("query", "conninfo"),
            allow_spaces=False, quote_modes=("single", "double", "unquoted"),
            case_insensitive=True, split_camel_case=False, separator_equivalence=False,
@@ -4585,6 +4681,14 @@ tors.CompiledRedactor([Rule.kv("password", ["password"], preserve_key=False)]).s
     "password=hunter2"
 )
 # '***'
+tors.CompiledRedactor([
+    Rule.literals("known", ["cg-secret-one", "cg-secret-two"], case_insensitive=True)
+]).scrub("CG-SECRET-ONE and cg-secret-two")
+# '*** and ***'
+tors.CompiledRedactor([
+    Rule.literals("known", ["foo", "foo_bar"])
+]).scrub("foo_bar")
+# '***'   (the longest literal at a start wins; the nested 'foo' is suppressed)
 ```
 
 ## `tors.extract_code_blocks`

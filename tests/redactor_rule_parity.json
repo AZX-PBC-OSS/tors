@@ -1,5 +1,5 @@
 {
-  "comment": "The canonical cross-surface redaction-rule parity matrix: one shared set of portable rule-sequence specs, input texts, and expected outputs that every surface's hermetic suite consumes unchanged (Rust core tests in src/redactor_impl.rs, Python tests/test_redactor.py, WASM Rust tests tors-wasm/tests/compiled.rs, and the built package's tors-wasm/js/tests/redactor.test.mjs). The documents speak the portable schema exactly (snake_case, absent fields taking the documented defaults), so each suite compiles them through its own constructor and asserts the same scrubbed output. Every case pins an exemption list or a `kv` key-matching option; the refusals are spec-content rejections every surface must refuse with its own error type, including the strict `null` refusal for `allow_case_insensitive`, so a surface that silently defaults it fails here.",
+  "comment": "The canonical cross-surface redaction-rule parity matrix: one shared set of portable rule-sequence specs, input texts, and expected outputs that every surface's hermetic suite consumes unchanged (Rust core tests in src/redactor_impl.rs, Python tests/test_redactor.py, WASM Rust tests tors-wasm/tests/compiled.rs, and the built package's tors-wasm/js/tests/redactor.test.mjs). The documents speak the portable schema exactly (snake_case, absent fields taking the documented defaults), so each suite compiles them through its own constructor and asserts the same scrubbed output. Every case pins an exemption list, a `kv` key-matching option, a `literals` set with its boundaries, case folding, and containment order, or a namespace preset builtin with its allowlist; the refusals are rejections every surface must refuse with its own error type, including the strict `null` refusals for `allow_case_insensitive` and a `literals` set's `case_insensitive` and `literals`, so a surface that silently defaults one fails here. A case may carry the wider scan expectations of a combined pipeline: `spans` (the resolved `find_spans` report, each span naming its rule and label), `report_counts` (the per-rule `scrub_report` counts, whose text and spans must equal `scrub` and `spans`), `contains`, and, under `fold_mode`, `scrub_folded`, `spans_folded`, and `contains_folded`. Each suite asserts every expectation a case carries, so a surface that wires only the plain scrub fails the combined cases. A refusal's optional `refusal_code` names the wire code the coded WASM surfaces must answer (`invalid_spec` when absent, `invalid_rule` for unknown vocabulary such as an invented builtin alias), while the uncoded Rust core and Python surfaces only require a refusal.",
   "cases": [
     {
       "name": "allow-prefixes-exempt-the-kv-value",
@@ -256,6 +256,663 @@
       ],
       "text": "api-=secret&api_=other",
       "scrub": "api-=***&api_=***"
+    },
+    {
+      "name": "literals-match-a-runtime-set",
+      "rules": [
+        {
+          "kind": "literals",
+          "name": "known",
+          "literals": ["alpha-secret", "beta-secret"]
+        }
+      ],
+      "text": "x alpha-secret y beta-secret z",
+      "scrub": "x *** y *** z"
+    },
+    {
+      "name": "literals-present-each-start-longest-first",
+      "rules": [
+        { "kind": "literals", "name": "known", "literals": ["foo", "foo_bar"] }
+      ],
+      "text": "foo_bar and foo",
+      "scrub": "*** and ***"
+    },
+    {
+      "name": "literals-an-allowlisted-longer-literal-does-not-hide-a-shorter-one",
+      "rules": [
+        {
+          "kind": "literals",
+          "name": "known",
+          "literals": ["foo", "foo_bar"],
+          "allow_exact": ["foo_bar"]
+        }
+      ],
+      "text": "foo_bar",
+      "scrub": "***_bar"
+    },
+    {
+      "name": "literals-partial-overlaps-union",
+      "rules": [
+        {
+          "kind": "literals",
+          "name": "known",
+          "literals": ["foo_bar", "bar_baz"]
+        }
+      ],
+      "text": "foo_bar_baz",
+      "scrub": "***"
+    },
+    {
+      "name": "literals-boundaries-anchor-each-occurrence",
+      "rules": [
+        {
+          "kind": "literals",
+          "name": "known",
+          "literals": ["secret"],
+          "left_boundary": "token",
+          "right_boundary": "token"
+        }
+      ],
+      "text": "secret secretive xsecret secret-suffix",
+      "scrub": "*** secretive xsecret secret-suffix"
+    },
+    {
+      "name": "literals-case-insensitive-folds-ascii-only",
+      "rules": [
+        {
+          "kind": "literals",
+          "name": "known",
+          "literals": ["TeSt", "vÉ"],
+          "case_insensitive": true
+        }
+      ],
+      "text": "test TEST vé VÉ",
+      "scrub": "*** *** vé ***"
+    },
+    {
+      "name": "builtin-log-default-preset",
+      "rules": [
+        { "kind": "builtin", "name": "default", "builtin": "log:default" }
+      ],
+      "text": "https://u:pw@h?token=x",
+      "scrub": "https://u:***@h?token=***"
+    },
+    {
+      "name": "builtin-log-all-preset",
+      "rules": [
+        { "kind": "builtin", "name": "family", "builtin": "log:all" }
+      ],
+      "text": "Bearer status-secret",
+      "scrub": "Bearer ***"
+    },
+    {
+      "name": "builtin-secret-default-preset",
+      "rules": [
+        { "kind": "builtin", "name": "secrets", "builtin": "secret:default" }
+      ],
+      "text": "key AKIAABCDEFGHIJKLMNOP",
+      "scrub": "key ***"
+    },
+    {
+      "name": "builtin-secret-all-preset",
+      "rules": [
+        { "kind": "builtin", "name": "secrets", "builtin": "secret:all" }
+      ],
+      "text": "commit 0123456789abcdef0123456789abcdef01234567",
+      "scrub": "commit ***"
+    },
+    {
+      "name": "builtin-pii-default-preset",
+      "rules": [
+        { "kind": "builtin", "name": "pii", "builtin": "pii:default" }
+      ],
+      "text": "mail a@b.co now",
+      "scrub": "mail *** now"
+    },
+    {
+      "name": "builtin-pii-structured-preset",
+      "rules": [
+        { "kind": "builtin", "name": "pii", "builtin": "pii:structured" }
+      ],
+      "text": "card 4111111111111111",
+      "scrub": "card ***"
+    },
+    {
+      "name": "builtin-pii-all-preset",
+      "rules": [
+        { "kind": "builtin", "name": "pii", "builtin": "pii:all" }
+      ],
+      "text": "mail a@b.co card 4111111111111111",
+      "scrub": "mail *** card ***"
+    },
+    {
+      "name": "builtin-preset-honours-allow-prefixes",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "bearer",
+          "builtin": "log:all",
+          "allow_prefixes": ["public-"]
+        }
+      ],
+      "text": "Bearer public-token-1234567890 Bearer secret-token-1234567890",
+      "scrub": "Bearer public-token-1234567890 Bearer ***"
+    },
+    {
+      "name": "builtin-preset-honours-case-insensitive-exact-allowlist",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "bearer",
+          "builtin": "log:all",
+          "allow_exact": ["TRUSTED-token-1234567890"],
+          "allow_case_insensitive": true
+        }
+      ],
+      "text": "Bearer trusted-token-1234567890 Bearer secret-token-1234567890",
+      "scrub": "Bearer trusted-token-1234567890 Bearer ***"
+    },
+    {
+      "name": "builtin-preset-an-exempt-full-userinfo-does-not-hide-its-password",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "log:all",
+          "allow_exact": ["u:p"]
+        }
+      ],
+      "text": "https://u:p@h",
+      "scrub": "https://u:***@h"
+    },
+    {
+      "name": "builtin-preset-an-exempt-jwt-does-not-hide-a-legacy-token",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "secret:all",
+          "allow_exact": [
+            "Bearer eyJabcdefghij.0123456789abcdef0123456789abcdef01234567.abcdefghij"
+          ]
+        }
+      ],
+      "text": "Bearer eyJabcdefghij.0123456789abcdef0123456789abcdef01234567.abcdefghij",
+      "scrub": "Bearer eyJabcdefghij.***.abcdefghij",
+      "spans": [
+        { "start": 21, "end": 61, "rule": "family", "label": "family" }
+      ],
+      "report_counts": { "family": 1 },
+      "contains": true
+    },
+    {
+      "name": "builtin-log-secret-tokens-exemption-does-not-hide-a-nested-key",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "log:secret_tokens",
+          "allow_exact": [
+            "Bearer eyJabcdefghij.AKIAABCDEFGHIJKLMNOP.abcdefghij"
+          ]
+        }
+      ],
+      "text": "Bearer eyJabcdefghij.AKIAABCDEFGHIJKLMNOP.abcdefghij",
+      "scrub": "Bearer eyJabcdefghij.***.abcdefghij",
+      "spans": [
+        { "start": 21, "end": 41, "rule": "family", "label": "family" }
+      ],
+      "report_counts": { "family": 1 },
+      "contains": true
+    },
+    {
+      "name": "builtin-preset-folded-secret-allowlist-reads-the-original-jwt",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "secret:all",
+          "allow_exact": [
+            "Bearer eyJabcdefghij.AKIA\u200bABCDEFGHIJKLMNOP.abcdefghij"
+          ]
+        }
+      ],
+      "text": "Bearer eyJabcdefghij.AKIA\u200bABCDEFGHIJKLMNOP.abcdefghij",
+      "scrub": "Bearer eyJabcdefghij.AKIA\u200bABCDEFGHIJKLMNOP.abcdefghij",
+      "spans": [],
+      "report_counts": {},
+      "contains": false,
+      "fold_mode": "nfkc_invisible",
+      "scrub_folded": "Bearer eyJabcdefghij.***.abcdefghij",
+      "spans_folded": [
+        { "start": 21, "end": 42, "rule": "family", "label": "family" }
+      ],
+      "contains_folded": true
+    },
+    {
+      "name": "builtin-preset-an-exempt-pii-jwt-does-not-hide-a-nested-key",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:all",
+          "allow_exact": [
+            "Bearer eyJabcdefghij.AKIAABCDEFGHIJKLMNOP.abcdefghij"
+          ]
+        }
+      ],
+      "text": "Bearer eyJabcdefghij.AKIAABCDEFGHIJKLMNOP.abcdefghij",
+      "scrub": "Bearer eyJabcdefghij.***.abcdefghij",
+      "spans": [
+        { "start": 21, "end": 41, "rule": "family", "label": "family" }
+      ],
+      "report_counts": { "family": 1 },
+      "contains": true
+    },
+    {
+      "name": "builtin-preset-an-exempt-key-does-not-hide-an-email",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:default",
+          "allow_exact": ["AKIAABCDEFGHIJKLMNOP"]
+        }
+      ],
+      "text": "mail AKIAABCDEFGHIJKLMNOP@example.com",
+      "scrub": "mail ***"
+    },
+    {
+      "name": "builtin-preset-folded-pii-allowlist-reads-the-original-jwt",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:all",
+          "allow_exact": [
+            "Bearer eyJabcdefghij.AKIA\u200bABCDEFGHIJKLMNOP.abcdefghij"
+          ]
+        }
+      ],
+      "text": "Bearer eyJabcdefghij.AKIA\u200bABCDEFGHIJKLMNOP.abcdefghij",
+      "scrub": "Bearer eyJabcdefghij.AKIA\u200bABCDEFGHIJKLMNOP.abcdefghij",
+      "spans": [],
+      "report_counts": {},
+      "contains": false,
+      "fold_mode": "nfkc_invisible",
+      "scrub_folded": "Bearer eyJabcdefghij.***.abcdefghij",
+      "spans_folded": [
+        { "start": 21, "end": 42, "rule": "family", "label": "family" }
+      ],
+      "contains_folded": true
+    },
+    {
+      "name": "builtin-preset-an-exempt-international-number-does-not-hide-a-domestic-number",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:default",
+          "allow_exact": ["+1 415-555-2671"]
+        }
+      ],
+      "text": "+1 415-555-2671",
+      "scrub": "+1 ***",
+      "spans": [
+        { "start": 3, "end": 15, "rule": "family", "label": "family" }
+      ],
+      "report_counts": { "family": 1 },
+      "contains": true
+    },
+    {
+      "name": "builtin-preset-phone-group-recut-honours-an-exempt-number",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:default",
+          "allow_exact": ["415-555-2671"]
+        }
+      ],
+      "text": "415-555-2671 212-555-0199",
+      "scrub": "415-555-2671 ***",
+      "spans": [
+        { "start": 13, "end": 25, "rule": "family", "label": "family" }
+      ],
+      "report_counts": { "family": 1 },
+      "contains": true
+    },
+    {
+      "name": "builtin-preset-an-exempt-unicode-phone-keeps-valid-utf8-boundaries",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:default",
+          "allow_exact": ["٤١٥ ٥٥٥ ٢٦٧١"]
+        }
+      ],
+      "text": "٤١٥ ٥٥٥ ٢٦٧١",
+      "scrub": "٤١٥ ٥٥٥ ٢٦٧١",
+      "spans": [],
+      "report_counts": {},
+      "contains": false
+    },
+    {
+      "name": "builtin-preset-a-card-containing-an-ssn-redacts-the-composite",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:structured"
+        }
+      ],
+      "text": "4111 123-45-6789 1119",
+      "scrub": "***"
+    },
+    {
+      "name": "builtin-preset-an-exempt-card-does-not-hide-an-ssn",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:structured",
+          "allow_exact": ["4111 123-45-6789 1119"]
+        }
+      ],
+      "text": "4111 123-45-6789 1119",
+      "scrub": "4111 *** 1119",
+      "spans": [
+        { "start": 5, "end": 16, "rule": "family", "label": "family" }
+      ],
+      "report_counts": { "family": 1 },
+      "contains": true
+    },
+    {
+      "name": "builtin-preset-an-exempt-card-does-not-hide-a-prefix-ssn",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:structured",
+          "allow_exact": ["411-11-1111 1119"]
+        }
+      ],
+      "text": "411-11-1111 1119",
+      "scrub": "*** 1119",
+      "spans": [
+        { "start": 0, "end": 11, "rule": "family", "label": "family" }
+      ],
+      "report_counts": { "family": 1 },
+      "contains": true
+    },
+    {
+      "name": "builtin-preset-same-start-exemption-uses-coordinates-before-an-email-substitution",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:all",
+          "allow_exact": ["411-11-1111 1119"]
+        }
+      ],
+      "text": "mail a@b.com 411-11-1111 1119",
+      "scrub": "mail *** *** 1119",
+      "spans": [
+        { "start": 5, "end": 12, "rule": "family", "label": "family" },
+        { "start": 13, "end": 24, "rule": "family", "label": "family" }
+      ],
+      "report_counts": { "family": 2 },
+      "contains": true
+    },
+    {
+      "name": "builtin-preset-an-exempt-email-does-not-hide-a-card",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:all",
+          "allow_exact": ["4111111111111111@example.com"]
+        }
+      ],
+      "text": "4111111111111111@example.com",
+      "scrub": "***@example.com"
+    },
+    {
+      "name": "builtin-preset-an-exempt-email-does-not-hide-a-phone-number",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:all",
+          "allow_exact": ["415-555-2671@example.com"]
+        }
+      ],
+      "text": "415-555-2671@example.com",
+      "scrub": "***@example.com"
+    },
+    {
+      "name": "builtin-preset-card-allowlist-uses-coordinates-before-an-email-substitution",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:all",
+          "allow_exact": ["4111111111111111"]
+        }
+      ],
+      "text": "mail a@b.com 4111111111111111",
+      "scrub": "mail *** 4111111111111111",
+      "spans": [
+        { "start": 5, "end": 12, "rule": "family", "label": "family" }
+      ],
+      "report_counts": { "family": 1 },
+      "contains": true
+    },
+    {
+      "name": "builtin-preset-phone-allowlist-uses-coordinates-before-an-email-substitution",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:all",
+          "allow_exact": ["415-555-2671"]
+        }
+      ],
+      "text": "mail a@b.com 415-555-2671",
+      "scrub": "mail *** 415-555-2671",
+      "spans": [
+        { "start": 5, "end": 12, "rule": "family", "label": "family" }
+      ],
+      "report_counts": { "family": 1 },
+      "contains": true
+    },
+    {
+      "name": "builtin-preset-report-coordinates-survive-an-exempt-email",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:all",
+          "allow_exact": ["a@b.com"]
+        }
+      ],
+      "text": "mail a@b.com 4111111111111111 415-555-2671",
+      "scrub": "mail a@b.com *** ***",
+      "spans": [
+        { "start": 13, "end": 29, "rule": "family", "label": "family" },
+        { "start": 30, "end": 42, "rule": "family", "label": "family" }
+      ],
+      "report_counts": { "family": 2 },
+      "contains": true
+    },
+    {
+      "name": "builtin-preset-report-coordinates-survive-an-active-nonmatching-allowlist",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "pii:all",
+          "allow_exact": ["not-present"]
+        }
+      ],
+      "text": "mail a@b.com 4111111111111111 415-555-2671",
+      "scrub": "mail *** *** ***",
+      "spans": [
+        { "start": 5, "end": 12, "rule": "family", "label": "family" },
+        { "start": 13, "end": 29, "rule": "family", "label": "family" },
+        { "start": 30, "end": 42, "rule": "family", "label": "family" }
+      ],
+      "report_counts": { "family": 3 },
+      "contains": true
+    },
+    {
+      "name": "builtin-preset-folded-allowlist-reads-the-original-userinfo",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "family",
+          "builtin": "log:all",
+          "allow_exact": ["u:\u200bp"]
+        }
+      ],
+      "text": "https://u:\u200bp＠h",
+      "scrub": "https://u:\u200bp＠h",
+      "spans": [],
+      "report_counts": {},
+      "contains": false,
+      "fold_mode": "nfkc_invisible",
+      "scrub_folded": "https://u:***＠h",
+      "spans_folded": [
+        { "start": 10, "end": 12, "rule": "family", "label": "family" }
+      ],
+      "contains_folded": true
+    },
+    {
+      "name": "combined-literals-presets-allowlists-and-stages",
+      "rules": [
+        {
+          "kind": "literals",
+          "name": "tenant",
+          "literals": ["acme-console", "console-token"]
+        },
+        {
+          "kind": "prefix",
+          "name": "prefix",
+          "prefixes": ["ops-"],
+          "min_tail": 4
+        },
+        {
+          "kind": "segment",
+          "name": "segment",
+          "segments": [{ "kind": "literal", "value": "segment-secret" }]
+        },
+        {
+          "kind": "context",
+          "name": "context",
+          "phrases": ["employee"],
+          "value_segments": [{ "kind": "literal", "value": "context-secret" }]
+        },
+        { "kind": "builtin", "name": "log", "builtin": "log:all" },
+        {
+          "kind": "builtin",
+          "name": "secrets",
+          "builtin": "secret:all",
+          "label": "secrets label"
+        },
+        { "kind": "builtin", "name": "pii", "builtin": "pii:all", "stage": 1 },
+        {
+          "kind": "kv",
+          "name": "kv",
+          "keys": ["recovery_code"],
+          "allow_exact": ["trusted-code"],
+          "stage": 1
+        }
+      ],
+      "text": "tenant acme-console-token-01 sees Bearer status-secret commit 0123456789abcdef0123456789abcdef01234567 card 4111111111111111 mail ops@acme.example recovery_code=trusted-code recovery_code=other-code ops-abcdef segment-secret employee: context-secret",
+      "scrub": "tenant ***-01 sees Bearer *** commit *** card *** mail *** recovery_code=trusted-code recovery_code=*** *** *** employee: ***",
+      "spans": [
+        { "start": 7, "end": 25, "rule": "tenant", "label": "tenant" },
+        { "start": 41, "end": 54, "rule": "log", "label": "log" },
+        { "start": 62, "end": 102, "rule": "secrets", "label": "secrets label" },
+        { "start": 108, "end": 124, "rule": "pii", "label": "pii" },
+        { "start": 130, "end": 146, "rule": "pii", "label": "pii" },
+        { "start": 174, "end": 198, "rule": "kv", "label": "kv" },
+        { "start": 199, "end": 209, "rule": "prefix", "label": "prefix" },
+        { "start": 210, "end": 224, "rule": "segment", "label": "segment" },
+        { "start": 225, "end": 249, "rule": "context", "label": "context" }
+      ],
+      "report_counts": { "tenant": 1, "prefix": 1, "segment": 1, "context": 1, "log": 1, "secrets": 1, "pii": 2, "kv": 1 },
+      "contains": true,
+      "fold_mode": "nfkc_invisible",
+      "scrub_folded": "tenant ***-01 sees Bearer *** commit *** card *** mail *** recovery_code=trusted-code recovery_code=*** *** *** employee: ***",
+      "spans_folded": [
+        { "start": 7, "end": 25, "rule": "tenant", "label": "tenant" },
+        { "start": 41, "end": 54, "rule": "log", "label": "log" },
+        { "start": 62, "end": 102, "rule": "secrets", "label": "secrets label" },
+        { "start": 108, "end": 124, "rule": "pii", "label": "pii" },
+        { "start": 130, "end": 146, "rule": "pii", "label": "pii" },
+        { "start": 174, "end": 198, "rule": "kv", "label": "kv" },
+        { "start": 199, "end": 209, "rule": "prefix", "label": "prefix" },
+        { "start": 210, "end": 224, "rule": "segment", "label": "segment" },
+        { "start": 225, "end": 249, "rule": "context", "label": "context" }
+      ],
+      "contains_folded": true
+    },
+    {
+      "name": "combined-literals-and-presets-detect-only-under-folding",
+      "rules": [
+        {
+          "kind": "literals",
+          "name": "tenant",
+          "literals": ["acme-console-token"]
+        },
+        { "kind": "builtin", "name": "pii", "builtin": "pii:all" }
+      ],
+      "text": "tenant acme-c\uFF4Fnsole-token mail ops\uFF20acme.example",
+      "scrub": "tenant acme-c\uFF4Fnsole-token mail ops\uFF20acme.example",
+      "spans": [],
+      "report_counts": {},
+      "contains": false,
+      "fold_mode": "nfkc_invisible",
+      "scrub_folded": "tenant *** mail ***",
+      "spans_folded": [
+        { "start": 7, "end": 25, "rule": "tenant", "label": "tenant" },
+        { "start": 31, "end": 47, "rule": "pii", "label": "pii" }
+      ],
+      "contains_folded": true
+    },
+    {
+      "name": "combined-partial-overlap-and-preset-containment",
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "log",
+          "builtin": "log:all",
+          "allow_prefixes": ["public-"]
+        },
+        {
+          "kind": "literals",
+          "name": "tenant",
+          "literals": ["acme-secret", "secret-key", "acme-internal"],
+          "priority": 1
+        }
+      ],
+      "text": "tenant acme-secret-key Bearer acme-internal-token Bearer public-token-1234567890",
+      "scrub": "tenant *** Bearer *** Bearer public-token-1234567890",
+      "spans": [
+        { "start": 7, "end": 22, "rule": "tenant", "label": "tenant" },
+        { "start": 30, "end": 49, "rule": "tenant", "label": "tenant" }
+      ],
+      "report_counts": { "tenant": 2 },
+      "contains": true,
+      "fold_mode": "nfkc_invisible",
+      "scrub_folded": "tenant *** Bearer *** Bearer public-token-1234567890",
+      "spans_folded": [
+        { "start": 7, "end": 22, "rule": "tenant", "label": "tenant" },
+        { "start": 30, "end": 49, "rule": "tenant", "label": "tenant" }
+      ],
+      "contains_folded": true
     }
   ],
   "refusals": [
@@ -333,6 +990,66 @@
           "case_fold": "unicode",
           "case_insensitive": false
         }
+      ]
+    },
+    {
+      "name": "literals-refuse-an-empty-set",
+      "rules": [{ "kind": "literals", "name": "known", "literals": [] }]
+    },
+    {
+      "name": "literals-refuse-an-empty-entry",
+      "rules": [{ "kind": "literals", "name": "known", "literals": ["a", ""] }]
+    },
+    {
+      "name": "literals-refuse-a-null-set",
+      "rules": [{ "kind": "literals", "name": "known", "literals": null }]
+    },
+    {
+      "name": "literals-refuse-a-null-case-flag",
+      "rules": [
+        {
+          "kind": "literals",
+          "name": "known",
+          "literals": ["a"],
+          "case_insensitive": null
+        }
+      ]
+    },
+    {
+      "name": "builtin-refuses-log-none-alias",
+      "refusal_code": "invalid_rule",
+      "rules": [{ "kind": "builtin", "name": "x", "builtin": "log:none" }]
+    },
+    {
+      "name": "builtin-refuses-secret-none-alias",
+      "refusal_code": "invalid_rule",
+      "rules": [{ "kind": "builtin", "name": "x", "builtin": "secret:none" }]
+    },
+    {
+      "name": "builtin-refuses-pii-none-alias",
+      "refusal_code": "invalid_rule",
+      "rules": [{ "kind": "builtin", "name": "x", "builtin": "pii:none" }]
+    },
+    {
+      "name": "builtin-refuses-an-unqualified-default",
+      "refusal_code": "invalid_rule",
+      "rules": [{ "kind": "builtin", "name": "x", "builtin": "default" }]
+    },
+    {
+      "name": "builtin-refuses-an-unqualified-all",
+      "refusal_code": "invalid_rule",
+      "rules": [{ "kind": "builtin", "name": "x", "builtin": "all" }]
+    },
+    {
+      "name": "builtin-refuses-log-structured-alias",
+      "refusal_code": "invalid_rule",
+      "rules": [{ "kind": "builtin", "name": "x", "builtin": "log:structured" }]
+    },
+    {
+      "name": "builtin-refuses-secret-structured-alias",
+      "refusal_code": "invalid_rule",
+      "rules": [
+        { "kind": "builtin", "name": "x", "builtin": "secret:structured" }
       ]
     }
   ]

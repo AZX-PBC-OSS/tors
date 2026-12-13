@@ -692,6 +692,18 @@ redactor: tors.CompiledRedactor = tors.CompiledRedactor(
             replace=tors.Replace.mask_capture(),
         ),
         tors.Rule.kv("password", ["password"], label="credential"),
+        tors.Rule.literals(
+            "known_secret",
+            ["cg-secret-one", "cg-secret-two"],
+            case_insensitive=True,
+            left_boundary="token",
+            validator="has_digit",
+            allow_exact=["public-secret-1"],
+            allow_case_insensitive=True,
+            label="known",
+            priority=1,
+            replace=tors.Replace.literal("[known]"),
+        ),
         tors.Rule.builtin("pem", "secret:pem_key_truncated", stage=1),
         tors.Rule.segment(
             "fs_path",
@@ -731,6 +743,23 @@ log_worker_text: str = log_worker.scrub(
 assert log_worker_text == (
     "connect postgres://***@db.internal:5432/prod with Bearer ***"
 )
+
+# The namespace presets are `builtin` spellings like any rule name: each
+# selects a whole family as ONE rule, so it counts once against the 256-rule
+# budget and reports every match under the caller's own name.
+presets: tors.CompiledRedactor = tors.CompiledRedactor(
+    [
+        tors.Rule.builtin("log", "log:all"),
+        tors.Rule.builtin("secrets", "secret:default"),
+        tors.Rule.builtin("pii", "pii:structured"),
+    ]
+)
+presets_text: str = presets.scrub("Bearer status-secret card 4111111111111111")
+assert presets_text == "Bearer *** card ***"
+presets_report: tors.RedactorReport = presets.scrub_report(
+    "Bearer status-secret card 4111111111111111"
+)
+assert {span["rule"] for span in presets_report["spans"]} == {"log", "pii"}
 report_span: tors.RedactorSpan = redactor_report["spans"][0]
 assert (report_span["rule"], report_span["label"]) == ("hold_token", "hold_token")
 folded_scrub: str = redactor.scrub_folded(
@@ -868,6 +897,17 @@ typed_rules: list[dict[str, Any]] = [
         left_boundary=boundary_named,
         right_boundary=boundary_named,
     ),
+    tors.Rule.literals(
+        "known",
+        ["cg-secret-one"],
+        case_insensitive=True,
+        left_boundary=boundary_named,
+        right_boundary="none",
+        validator=validated,
+        allow_prefixes=["vault:"],
+        allow_exact=["public"],
+        allow_case_insensitive=True,
+    ),
 ]
 typed_redactor: tors.CompiledRedactor = tors.CompiledRedactor(typed_rules)
 assert len(typed_redactor) == len(typed_rules)
@@ -918,6 +958,8 @@ assert list(compiled_words.find_iter("a budget workshop")) == [(2, 17, 1)]
 assert compiled_words.replace_many(
     "budget workshopper", {"budget": "B", "budget workshop": "BW"}
 ) == "B workshopper"
+assert compiled_words.replace_all("budget workshopper", "REDACTED") == "REDACTED workshopper"
+assert compiled_ascii.replace_all("Cat and catalogue", "[X]") == "[X] and [X]"
 assert compiled_words.replace_many_masked(
     "budget workshopper", {"budget": "B", "budget workshop": "BW"}
 ) == "B***** workshopper"
@@ -1160,6 +1202,8 @@ if TYPE_CHECKING:
     tors.Rule.prefix("p", ["sk-"], tail_charset="invalid")  # pyright: ignore[reportArgumentType]
     tors.Rule.prefix("p", ["sk-"], left_boundary="invalid")  # pyright: ignore[reportArgumentType]
     tors.Rule.segment("s", [tors.Seg.literal("a")], right_boundary="invalid")  # pyright: ignore[reportArgumentType]
+    tors.Rule.literals("l", ["a"], left_boundary="invalid")  # pyright: ignore[reportArgumentType]
+    tors.Rule.literals("l", ["a"], case_insensitive="yes")  # pyright: ignore[reportArgumentType]
     tors.Seg.run("invalid")  # pyright: ignore[reportArgumentType]
     tors.Rule.builtin("b", "log:jwt_tokens", validator="luhn")  # pyright: ignore[reportCallIssue]
     tors.Rule.kv("k", ["api"], allow_case_insensitive="yes")  # pyright: ignore[reportArgumentType]

@@ -1615,6 +1615,45 @@ class TestCompiledRedactorScaling:
         )
         _assert_linear_sweep(lambda size: _sized(unit, size), redactor.scrub)
 
+    @pytest.mark.timing
+    def test_literals_nested_matches_stay_linear(self) -> None:
+        """A nested literal set (`foo`, `foo_bar`, `foo_bar_baz`, `bar_baz`)
+        over a match-dense haystack exercises the bounded horizon buffer and
+        longest-first per-start drain on every hit."""
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.literals(
+                    "known",
+                    ["foo", "foo_bar", "foo_bar_baz", "bar_baz", "baz_qux"],
+                )
+            ]
+        )
+        unit = "foo_bar_baz_qux foo_bar foo bar_baz plain-text "
+        assert redactor.scrub(unit) == "*** *** *** *** plain-text "
+        _assert_linear_sweep(
+            lambda size: _sized(unit, size),
+            redactor.scrub,
+            sizes=(0.25, 0.5, 1, 2),
+        )
+
+    @pytest.mark.timing
+    def test_log_all_preset_stays_linear(self) -> None:
+        """The fused `log:all` preset runs every log lane once and k-way merges
+        their start-ordered span streams before splicing."""
+        redactor = tors.CompiledRedactor([tors.Rule.builtin("log", "log:all")])
+        unit = (
+            "INFO postgres://user:pass@db.internal:5432/app?api_key=kk1234&password=p1\n"
+            "INFO Authorization: Bearer tok1234567890abcdef Cookie: sid=abc; theme=dark\n"
+            "INFO Bearer status-secret https://token@host host=db password=p2\n"
+            "INFO health ok latency=12ms status=200\n"
+        )
+        assert "***" in redactor.scrub(unit)
+        _assert_linear_sweep(
+            lambda size: _sized(unit, size),
+            redactor.scrub,
+            sizes=(0.25, 0.5, 1, 2),
+        )
+
 
 class TestFoldScaling:
     @pytest.mark.timing

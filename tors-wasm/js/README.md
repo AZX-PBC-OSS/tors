@@ -195,7 +195,8 @@ try {
 }
 ```
 
-The five rule kinds are `builtin`, `prefix`, `segment`, `context`, and `kv`.
+The six rule kinds are `builtin`, `prefix`, `segment`, `context`, `kv`, and
+`literals`.
 `JSON.parse(JSON.stringify(rule))` is the exact mapping Python's
 `tors.CompiledRedactor` accepts in its rules list, so a spec is portable between
 the two unchanged; `CompiledRedactor.fromJson` compiles the raw JSON document, and
@@ -217,6 +218,37 @@ try {
   // "connect postgres://***@db.internal:5432/prod with Bearer ***"
 } finally {
   worker.free();
+}
+```
+
+A namespace preset selects a whole rule family as one builtin: `log:default`,
+`log:all`, `secret:default`, `secret:all`, `pii:default`, `pii:structured`,
+and `pii:all`. A preset counts as ONE rule against the rule budget, reports
+every match under its own `name` and `label`, and applies its allowlists and
+`replace` to each match. An invented alias (`log:none`, `secret:structured`,
+or the bare `default`) is an `invalid_rule` refusal whose message names the
+accepted set. A log preset scans the stage input once in `CompiledRedactor`'s
+single pass; it does not run `scrubLogText`'s ordered chain or its
+fixed-point rounds, so on `https://u:p@h\nDETAIL:secret` (an escaped
+newline) the `log:all` preset splices the adjacent userinfo and DETAIL spans
+and answers `https://******`, where `scrubLogText(text, "all")` masks the
+userinfo first and then deletes the remainder, answering `https://***`.
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule } from "@azx-pbc/tors/builders";
+
+const family = CompiledRedactor.fromRules([
+  Rule.builtin("log", "log:all"),
+  Rule.builtin("secrets", "secret:all"),
+  Rule.builtin("pii", "pii:all", { allowExact: ["public@example.com"] }),
+]);
+
+try {
+  family.scrub("Bearer status-secret card 4111111111111111");
+  // "Bearer *** card ***"
+} finally {
+  family.free();
 }
 ```
 
@@ -253,6 +285,31 @@ the questions short of a full scrub, and `scrubFolded`/`containsFolded` fold
 first: the scrub splices the original, the predicate only answers whether any
 rule fires. Both take the same seven fold modes and `foldFullstop` as
 `foldWithOffsets`.
+
+`Rule.literals` compiles a runtime set of literal strings into one automaton,
+so a set of known secrets or hostnames is one rule rather than one rule per
+spelling. Each entry must be non-empty, the set is charged against the 64 KiB
+spec budget as written, and a literal rule defines no capture (so
+`Replace.maskCapture()` is refused on it). `caseInsensitive` folds ASCII
+letters only, and its explicit `null` is an `invalid_spec` refusal. A shorter
+literal nested inside a longer one is suppressed at the same start, and an
+allowlisted or validator-rejected longer literal never hides it:
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule } from "@azx-pbc/tors/builders";
+
+const known = CompiledRedactor.fromRules([
+  Rule.literals("known", ["cg-secret-one", "cg-secret-two"], { caseInsensitive: true }),
+  Rule.literals("nested", ["foo", "foo_bar"], { allowExact: ["foo_bar"] }),
+]);
+try {
+  known.scrub("CG-SECRET-ONE and cg-secret-two"); // "*** and ***"
+  known.scrub("foo_bar");                          // "***_bar"
+} finally {
+  known.free();
+}
+```
 
 A compiled handle holds memory on the WebAssembly heap the garbage collector
 cannot reclaim, so release it explicitly: `free()` in a `finally` (above), which

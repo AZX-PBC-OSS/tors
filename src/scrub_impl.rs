@@ -978,8 +978,263 @@ impl RuleSet {
     /// the same table as `LogRule::from_name`, and a new rule is one entry
     /// there.
     pub fn from_name(name: &str) -> Option<Self> {
-        LogRule::from_name(name).map(LogRule::rule_set)
+        LogRule::from_name(name).map(Self::from_rule)
     }
+
+    /// The single-rule selection one [`LogRule`] names: the per-rule view of
+    /// the bit set the bindings' `rules=` parsers read.
+    pub(crate) fn from_rule(rule: LogRule) -> Self {
+        match rule {
+            LogRule::UriUserinfo => Self::URI_USERINFO,
+            LogRule::UriUserinfoFull => Self::URI_USERINFO_FULL,
+            LogRule::PgDetailLines => Self::PG_DETAIL_LINES,
+            LogRule::AuthHeaders => Self::AUTH_HEADERS,
+            LogRule::CookieHeaders => Self::COOKIE_HEADERS,
+            LogRule::OauthTokens => Self::OAUTH_TOKENS,
+            LogRule::JwtTokens => Self::JWT_TOKENS,
+            LogRule::PresignedUrlSigs => Self::PRESIGNED_URL_SIGS,
+            LogRule::UriQueryCreds => Self::URI_QUERY_CREDS,
+            LogRule::UriQueryCredsExtended => Self::URI_QUERY_CREDS_EXTENDED,
+            LogRule::LibpqConninfoCreds => Self::LIBPQ_CONNINFO_CREDS,
+            LogRule::SecretTokens => Self::SECRET_TOKENS,
+            LogRule::PemKeyTruncated => Self::PEM_KEY_TRUNCATED,
+            LogRule::BareBearer => Self::BARE_BEARER,
+            LogRule::UriQueryCredsBare => Self::URI_QUERY_CREDS_BARE,
+            LogRule::AuthHeadersExtended => Self::AUTH_HEADERS_EXTENDED,
+            LogRule::UriUserinfoPasswordless => Self::URI_USERINFO_PASSWORDLESS,
+        }
+    }
+
+    /// The preset one of the namespace-preset names (`"default"`, `"all"`)
+    /// this namespace publishes, `None` for an unknown spelling: the `log:`
+    /// builtin preset string's closed set.
+    /// [`BuiltinRule::PRESET_SPECS`](crate::redactor_impl::BuiltinRule::PRESET_SPECS)
+    /// is the namespaced list the bindings' refusal messages read.
+    pub fn from_preset(name: &str) -> Option<Self> {
+        match name {
+            "default" => Some(Self::DEFAULT),
+            "all" => Some(Self::ALL),
+            _ => None,
+        }
+    }
+
+    /// The input byte spans this selection redacts, as ONE fused single-pass
+    /// scan: every active lane scans `text` once, and the start-ordered lane
+    /// streams are merged by `(start asc, end desc, lane asc)` with exact
+    /// duplicate spans dropped. Overlapping spans stay separate here; the
+    /// redactor unions them when it splices, exactly as it does for any other
+    /// rule.
+    ///
+    /// The lanes are the fused spellings [`scrub_log_text_once`] runs, not the
+    /// individual [`LogRule`] scanners: the userinfo family is one lane in its
+    /// widest selected mode (or the fused password + passwordless union), plus
+    /// the narrower password candidate an exempt full span must leave visible, the
+    /// conninfo family is one pass over the widest selected query key set plus
+    /// the libpq lookbehind, and the secret family is one scan over the union
+    /// of the selected secret rules. This is the single source of truth for a
+    /// `log:<rule>` builtin too: [`LogRule::spans`] delegates here with the
+    /// rule's one-rule selection.
+    ///
+    /// This is deliberately NOT [`scrub_log_text`]: the preset scans the
+    /// original stage text once, while the chain applies its passes in
+    /// canonical order to each pass's output and repeats to a fixed point. On
+    /// `https://u:p@h\nDETAIL:secret` (an escaped newline), the userinfo mask
+    /// and DETAIL deletion stay adjacent here and splice to `https://******`;
+    /// the chain masks userinfo first, then deletes the whole remainder and
+    /// answers `https://***`.
+    pub(crate) fn spans(self, text: &str) -> Vec<(usize, usize)> {
+        self.spans_with_allowlist(text, false, |_, _| false)
+    }
+
+    /// Resolve this rule selection into the single fused lane plan shared by
+    /// both [`Self::spans_with_allowlist`] and [`scrub_log_text_once`].
+    fn fused_lanes(self) -> FusedLanes {
+        let userinfo = if self.uri_userinfo_full() {
+            UserinfoLane::Full {
+                retain_nested_password: self.uri_userinfo(),
+            }
+        } else if self.uri_userinfo() && self.uri_userinfo_passwordless() {
+            UserinfoLane::PasswordAndPasswordless
+        } else if self.uri_userinfo() {
+            UserinfoLane::PasswordOnly
+        } else if self.uri_userinfo_passwordless() {
+            UserinfoLane::PasswordlessOnly
+        } else {
+            UserinfoLane::None
+        };
+        let query = if self.uri_query_creds_bare() {
+            QueryNames::BareExtended
+        } else if self.uri_query_creds_extended() {
+            QueryNames::Extended
+        } else if self.uri_query_creds() {
+            QueryNames::Shared
+        } else {
+            QueryNames::None
+        };
+        let mut secret_rules = crate::secret_impl::SecretRules::EMPTY;
+        if self.secret_tokens() {
+            secret_rules |= crate::secret_impl::SECRET_RULES_DEFAULT;
+        }
+        if self.pem_key_truncated() {
+            secret_rules |= crate::secret_impl::SecretRules::PEM_KEY_TRUNCATED;
+        }
+        FusedLanes {
+            userinfo,
+            pg_detail_lines: self.pg_detail_lines(),
+            auth_headers: self.auth_headers(),
+            bare_bearer: self.bare_bearer(),
+            auth_headers_extended: self.auth_headers_extended(),
+            cookie_headers: self.cookie_headers(),
+            oauth_tokens: self.oauth_tokens(),
+            jwt_tokens: self.jwt_tokens(),
+            presigned_url_sigs: self.presigned_url_sigs(),
+            query,
+            libpq_conninfo_creds: self.libpq_conninfo_creds(),
+            secret_rules,
+        }
+    }
+
+    /// [`Self::spans`] with the enclosing builtin's exemption predicate.
+    /// `has_allowlist` keeps the no-exemption path on the widest lane alone.
+    /// An exempt full span must leave its narrower password candidate enumerable.
+    pub(crate) fn spans_with_allowlist(
+        self,
+        text: &str,
+        has_allowlist: bool,
+        mut allow: impl FnMut(usize, usize) -> bool,
+    ) -> Vec<(usize, usize)> {
+        let FusedLanes {
+            userinfo,
+            pg_detail_lines,
+            auth_headers,
+            bare_bearer,
+            auth_headers_extended,
+            cookie_headers,
+            oauth_tokens,
+            jwt_tokens,
+            presigned_url_sigs,
+            query,
+            libpq_conninfo_creds,
+            secret_rules,
+        } = self.fused_lanes();
+        let mut lanes: Vec<Vec<(usize, usize)>> = Vec::new();
+        // The full mask contains the password span, so ordinary resolution
+        // suppresses the narrower duplicate. Retain that duplicate only under
+        // an exempt full span. The passwordless lane shares the full span and
+        // needs no duplicate.
+        match userinfo {
+            UserinfoLane::Full {
+                retain_nested_password,
+            } => {
+                let full = mask_uri_userinfo_full_edits(text);
+                if has_allowlist && retain_nested_password {
+                    let mut nested = Vec::new();
+                    let mut full_index = 0;
+                    for candidate in mask_uri_userinfo_edits(text) {
+                        while full
+                            .get(full_index)
+                            .is_some_and(|span| span.1 < candidate.1)
+                        {
+                            full_index += 1;
+                        }
+                        if let Some(span) = full.get(full_index)
+                            && span.0 <= candidate.0
+                            && candidate.1 <= span.1
+                            && allow(span.0, span.1)
+                        {
+                            nested.push(candidate);
+                        }
+                    }
+                    if !nested.is_empty() {
+                        lanes.push(nested);
+                    }
+                }
+                lanes.push(full);
+            }
+            UserinfoLane::PasswordAndPasswordless => {
+                lanes.push(mask_uri_userinfo_edits(text));
+                lanes.push(mask_uri_userinfo_passwordless_edits(text));
+            }
+            UserinfoLane::PasswordOnly => {
+                lanes.push(mask_uri_userinfo_edits(text));
+            }
+            UserinfoLane::PasswordlessOnly => {
+                lanes.push(mask_uri_userinfo_passwordless_edits(text));
+            }
+            UserinfoLane::None => {}
+        }
+        if pg_detail_lines {
+            lanes.push(drop_detail_lines_edits(text));
+            lanes.push(drop_detail_escaped_edits(text));
+        }
+        if auth_headers {
+            lanes.push(mask_auth_headers_edits(text));
+        }
+        if bare_bearer {
+            lanes.push(mask_bare_bearer_edits(text));
+        }
+        if auth_headers_extended {
+            lanes.push(mask_auth_headers_extended_edits(text));
+        }
+        if cookie_headers {
+            lanes.push(mask_cookie_headers_edits(text));
+        }
+        if oauth_tokens {
+            lanes.push(mask_oauth_tokens_edits(text));
+        }
+        if jwt_tokens {
+            lanes.push(mask_jwt_tokens_edits(text));
+        }
+        if presigned_url_sigs {
+            lanes.push(mask_presigned_url_sigs_edits(text));
+        }
+        if query != QueryNames::None || libpq_conninfo_creds {
+            lanes.push(mask_conninfo_creds_edits(text, query, libpq_conninfo_creds));
+        }
+        if secret_rules != crate::secret_impl::SecretRules::EMPTY {
+            if has_allowlist {
+                let spans =
+                    crate::secret_impl::scan_secrets_with_allowlist(text, secret_rules, allow);
+                lanes.push(
+                    spans
+                        .into_iter()
+                        .map(|span| (span.start, span.end))
+                        .collect(),
+                );
+            } else {
+                lanes.push(secret_spans(text, secret_rules));
+            }
+        }
+        merge_lane_spans(lanes)
+    }
+}
+
+/// The resolved userinfo lane for a [`RuleSet`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UserinfoLane {
+    None,
+    Full { retain_nested_password: bool },
+    PasswordAndPasswordless,
+    PasswordOnly,
+    PasswordlessOnly,
+}
+
+/// Single-source-of-truth lane selection shared between
+/// [`RuleSet::spans_with_allowlist`] and [`scrub_log_text_once`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FusedLanes {
+    userinfo: UserinfoLane,
+    pg_detail_lines: bool,
+    auth_headers: bool,
+    bare_bearer: bool,
+    auth_headers_extended: bool,
+    cookie_headers: bool,
+    oauth_tokens: bool,
+    jwt_tokens: bool,
+    presigned_url_sigs: bool,
+    query: QueryNames,
+    libpq_conninfo_creds: bool,
+    secret_rules: crate::secret_impl::SecretRules,
 }
 
 /// The `LOG_RULES_DEFAULT` tuple: the eleven high-precision rules, in
@@ -2687,6 +2942,57 @@ fn mask_auth_headers_extended_edits(text: &str) -> Vec<(usize, usize)> {
     edits
 }
 
+/// Merge start-ordered lane span streams for [`RuleSet::spans`]: each output
+/// position is the lane head with the smallest `(start asc, end desc, lane
+/// asc)` key, so the result is start-ordered, longest-first at a shared
+/// start, and deterministic on a tie. Exact duplicate spans across lanes are
+/// emitted once (a single lane is one scanner's own non-overlapping output).
+/// Overlapping spans stay separate: a consumer resolving overlaps unions them,
+/// and an adjacency such as `https://` beside `'` is two distinct redactions.
+///
+/// Each lane is start-ordered; the linear scan for the smallest head is
+/// O(active lanes) per emitted span and the lane count is bounded by the
+/// seventeen log rules, so the merge is linear in the buffered spans. A
+/// selection that leaves at most one non-empty lane returns that lane's own
+/// buffer (an empty buffer for none), so the common single-rule builtin path
+/// pays no merge copy.
+fn merge_lane_spans(mut lanes: Vec<Vec<(usize, usize)>>) -> Vec<(usize, usize)> {
+    for lane in &lanes {
+        debug_assert!(
+            lane.iter().all(|&(start, end)| start <= end)
+                && lane.windows(2).all(|pair| pair[0].0 <= pair[1].0),
+            "lane spans must be valid and start-ordered"
+        );
+    }
+    lanes.retain(|lane| !lane.is_empty());
+    if lanes.len() <= 1 {
+        return lanes.pop().unwrap_or_default();
+    }
+    let total: usize = lanes.iter().map(Vec::len).sum();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(total);
+    let mut cursors = vec![0usize; lanes.len()];
+    loop {
+        let mut next: Option<(usize, (usize, usize))> = None;
+        for (lane, spans) in lanes.iter().enumerate() {
+            let Some(&span) = spans.get(cursors[lane]) else {
+                continue;
+            };
+            let better = next.is_none_or(|(_, (start, end))| {
+                span.0 < start || (span.0 == start && span.1 > end)
+            });
+            if better {
+                next = Some((lane, span));
+            }
+        }
+        let Some((lane, span)) = next else { break };
+        cursors[lane] += 1;
+        if merged.last() != Some(&span) {
+            merged.push(span);
+        }
+    }
+    merged
+}
+
 /// Merge start-sorted, non-overlapping span lists in O(total spans), unioning
 /// strictly overlapping spans (`span.0 < last.1`) while keeping adjacent spans
 /// (`span.0 == last.1`) distinct. A k-way merge (k is the number of selected
@@ -3708,22 +4014,38 @@ fn scrub_log_text_bounded<'a>(text: &'a str, rules: RuleSet, round_limit: usize)
 /// later round's anchor, which is why the public [`scrub_log_text`] runs
 /// bounded rounds over this function.
 fn scrub_log_text_once(text: &str, rules: RuleSet) -> Cow<'_, str> {
+    let FusedLanes {
+        userinfo,
+        pg_detail_lines,
+        auth_headers,
+        bare_bearer,
+        auth_headers_extended,
+        cookie_headers,
+        oauth_tokens,
+        jwt_tokens,
+        presigned_url_sigs,
+        query,
+        libpq_conninfo_creds,
+        secret_rules,
+    } = rules.fused_lanes();
     let mut owned: Option<String> = None;
     // One userinfo pass, widest mode winning: the full mask subsumes both
     // sibling modes, so selecting it cannot mask the same authority twice and
     // the modes cannot disagree about which text is userinfo. Without it, the
     // password and passwordless scanners share one fused pass when both are
     // selected (independent scans, overlap union, one splice).
-    if rules.uri_userinfo_full() {
-        run_pass(&mut owned, text, mask_uri_userinfo_full);
-    } else if rules.uri_userinfo() && rules.uri_userinfo_passwordless() {
-        run_pass(&mut owned, text, mask_uri_userinfo_with_passwordless);
-    } else if rules.uri_userinfo() {
-        run_pass(&mut owned, text, mask_uri_userinfo);
-    } else if rules.uri_userinfo_passwordless() {
-        run_pass(&mut owned, text, mask_uri_userinfo_passwordless);
+    match userinfo {
+        UserinfoLane::Full { .. } => run_pass(&mut owned, text, mask_uri_userinfo_full),
+        UserinfoLane::PasswordAndPasswordless => {
+            run_pass(&mut owned, text, mask_uri_userinfo_with_passwordless);
+        }
+        UserinfoLane::PasswordOnly => run_pass(&mut owned, text, mask_uri_userinfo),
+        UserinfoLane::PasswordlessOnly => {
+            run_pass(&mut owned, text, mask_uri_userinfo_passwordless);
+        }
+        UserinfoLane::None => {}
     }
-    if rules.pg_detail_lines() {
+    if pg_detail_lines {
         run_pass(&mut owned, text, drop_detail_lines);
         run_pass(&mut owned, text, drop_detail_escaped);
     }
@@ -3731,58 +4053,35 @@ fn scrub_log_text_once(text: &str, rules: RuleSet) -> Cow<'_, str> {
     // (`auth_headers`, the opt-in `bare_bearer`, and the opt-in
     // `auth_headers_extended`) scans the input independently and overlapping
     // value spans are unioned before the single splice.
-    if rules.auth_headers() || rules.bare_bearer() || rules.auth_headers_extended() {
+    if auth_headers || bare_bearer || auth_headers_extended {
         let src: &str = owned.as_deref().unwrap_or(text);
-        if let Cow::Owned(out) = mask_auth_lanes(
-            src,
-            rules.auth_headers(),
-            rules.bare_bearer(),
-            rules.auth_headers_extended(),
-        ) {
+        if let Cow::Owned(out) =
+            mask_auth_lanes(src, auth_headers, bare_bearer, auth_headers_extended)
+        {
             owned = Some(out);
         }
     }
-    if rules.cookie_headers() {
+    if cookie_headers {
         run_pass(&mut owned, text, mask_cookie_headers);
     }
-    if rules.oauth_tokens() {
+    if oauth_tokens {
         run_pass(&mut owned, text, mask_oauth_tokens);
     }
-    if rules.jwt_tokens() {
+    if jwt_tokens {
         run_pass(&mut owned, text, mask_jwt_tokens);
     }
-    if rules.presigned_url_sigs() {
+    if presigned_url_sigs {
         run_pass(&mut owned, text, mask_presigned_url_sigs);
     }
-    if rules.uri_query_creds()
-        || rules.uri_query_creds_extended()
-        || rules.uri_query_creds_bare()
-        || rules.libpq_conninfo_creds()
-    {
-        let query = if rules.uri_query_creds_bare() {
-            QueryNames::BareExtended
-        } else if rules.uri_query_creds_extended() {
-            QueryNames::Extended
-        } else if rules.uri_query_creds() {
-            QueryNames::Shared
-        } else {
-            QueryNames::None
-        };
+    if query != QueryNames::None || libpq_conninfo_creds {
         let src: &str = owned.as_deref().unwrap_or(text);
-        if let Cow::Owned(out) = mask_conninfo_creds(src, query, rules.libpq_conninfo_creds()) {
+        if let Cow::Owned(out) = mask_conninfo_creds(src, query, libpq_conninfo_creds) {
             owned = Some(out);
         }
     }
-    if rules.secret_tokens() || rules.pem_key_truncated() {
+    if secret_rules != crate::secret_impl::SecretRules::EMPTY {
         // ONE scan over the union, so a `secret_tokens` + `pem_key_truncated`
         // selection cannot re-walk the text twice.
-        let mut secret_rules = crate::secret_impl::SecretRules::EMPTY;
-        if rules.secret_tokens() {
-            secret_rules |= crate::secret_impl::SECRET_RULES_DEFAULT;
-        }
-        if rules.pem_key_truncated() {
-            secret_rules |= crate::secret_impl::SecretRules::PEM_KEY_TRUNCATED;
-        }
         let src: &str = owned.as_deref().unwrap_or(text);
         if let Cow::Owned(out) = crate::secret_impl::mask_secret_tokens(src, secret_rules) {
             owned = Some(out);
@@ -3850,82 +4149,14 @@ impl LogRule {
             .map(|index| Self::ALL[index])
     }
 
-    /// The [`RuleSet`] bit this rule selects on its own: the mapping behind
-    /// [`RuleSet::from_name`], which both bindings' `rules=` parsers read.
-    fn rule_set(self) -> RuleSet {
-        match self {
-            Self::UriUserinfo => RuleSet::URI_USERINFO,
-            Self::UriUserinfoFull => RuleSet::URI_USERINFO_FULL,
-            Self::PgDetailLines => RuleSet::PG_DETAIL_LINES,
-            Self::AuthHeaders => RuleSet::AUTH_HEADERS,
-            Self::CookieHeaders => RuleSet::COOKIE_HEADERS,
-            Self::OauthTokens => RuleSet::OAUTH_TOKENS,
-            Self::JwtTokens => RuleSet::JWT_TOKENS,
-            Self::PresignedUrlSigs => RuleSet::PRESIGNED_URL_SIGS,
-            Self::UriQueryCreds => RuleSet::URI_QUERY_CREDS,
-            Self::UriQueryCredsExtended => RuleSet::URI_QUERY_CREDS_EXTENDED,
-            Self::LibpqConninfoCreds => RuleSet::LIBPQ_CONNINFO_CREDS,
-            Self::SecretTokens => RuleSet::SECRET_TOKENS,
-            Self::PemKeyTruncated => RuleSet::PEM_KEY_TRUNCATED,
-            Self::BareBearer => RuleSet::BARE_BEARER,
-            Self::UriQueryCredsBare => RuleSet::URI_QUERY_CREDS_BARE,
-            Self::AuthHeadersExtended => RuleSet::AUTH_HEADERS_EXTENDED,
-            Self::UriUserinfoPasswordless => RuleSet::URI_USERINFO_PASSWORDLESS,
-        }
-    }
-
-    /// The input byte spans this rule alone redacts, ordered by start.
-    /// `pg_detail_lines` reports both of its segmenters' deletions against
-    /// the input (the chain applies them sequentially, so the escaped
-    /// pass's report can name bytes the plain pass already deleted; a
-    /// caller resolving overlaps unions them). Every other rule reports
-    /// the one pass's replacements.
+    /// The input byte spans this rule alone redacts, ordered by start. One
+    /// rule's selection is one [`RuleSet`], so the single-rule and preset
+    /// span paths share the fused scanner in `RuleSet::spans`.
+    /// `pg_detail_lines` still reports both of its segmenters' deletions
+    /// against the input; the fused merge keeps them start-ordered and drops
+    /// exact duplicates, and a caller resolving overlaps unions what remains.
     pub fn spans(self, text: &str) -> Vec<(usize, usize)> {
-        match self {
-            Self::PgDetailLines => {
-                let plain = drop_detail_lines_edits(text);
-                let escaped = drop_detail_escaped_edits(text);
-                // Both scanners emit start-ordered spans. Merge those
-                // streams directly instead of comparison-sorting their
-                // concatenation on dense detail-line input.
-                let mut spans = Vec::with_capacity(plain.len() + escaped.len());
-                let (mut left, mut right) = (0usize, 0usize);
-                while left < plain.len() && right < escaped.len() {
-                    if plain[left] <= escaped[right] {
-                        spans.push(plain[left]);
-                        left += 1;
-                    } else {
-                        spans.push(escaped[right]);
-                        right += 1;
-                    }
-                }
-                spans.extend_from_slice(&plain[left..]);
-                spans.extend_from_slice(&escaped[right..]);
-                spans
-            }
-            Self::UriUserinfo => mask_uri_userinfo_edits(text),
-            Self::UriUserinfoFull => mask_uri_userinfo_full_edits(text),
-            Self::UriUserinfoPasswordless => mask_uri_userinfo_passwordless_edits(text),
-            Self::AuthHeaders => mask_auth_headers_edits(text),
-            Self::AuthHeadersExtended => mask_auth_headers_extended_edits(text),
-            Self::BareBearer => mask_bare_bearer_edits(text),
-            Self::CookieHeaders => mask_cookie_headers_edits(text),
-            Self::OauthTokens => mask_oauth_tokens_edits(text),
-            Self::JwtTokens => mask_jwt_tokens_edits(text),
-            Self::PresignedUrlSigs => mask_presigned_url_sigs_edits(text),
-            Self::UriQueryCreds => mask_conninfo_creds_edits(text, QueryNames::Shared, false),
-            Self::UriQueryCredsExtended => {
-                mask_conninfo_creds_edits(text, QueryNames::Extended, false)
-            }
-            Self::UriQueryCredsBare => {
-                mask_conninfo_creds_edits(text, QueryNames::BareExtended, false)
-            }
-            Self::LibpqConninfoCreds => mask_conninfo_creds_edits(text, QueryNames::None, true),
-            Self::SecretTokens => secret_spans(text, crate::secret_impl::SECRET_RULES_DEFAULT),
-            Self::PemKeyTruncated => {
-                secret_spans(text, crate::secret_impl::SecretRules::PEM_KEY_TRUNCATED)
-            }
-        }
+        RuleSet::from_rule(self).spans(text)
     }
 }
 
@@ -4012,6 +4243,181 @@ mod tests {
     }
 
     #[test]
+    fn log_presets_name_the_union_of_their_rule_bits() {
+        assert_eq!(RuleSet::from_preset("default"), Some(RuleSet::DEFAULT));
+        assert_eq!(RuleSet::from_preset("all"), Some(RuleSet::ALL));
+        // A preset is a selection, never a rule name, so the two spellings
+        // cannot silently shadow each other.
+        for preset in ["default", "all"] {
+            assert_eq!(RuleSet::from_name(preset), None, "{preset}");
+        }
+        for alias in ["none", "structured", "rules", ""] {
+            assert_eq!(RuleSet::from_preset(alias), None, "{alias}");
+        }
+        let union = |rules: &[LogRule]| {
+            rules
+                .iter()
+                .fold(RuleSet::EMPTY, |set, rule| set | RuleSet::from_rule(*rule))
+        };
+        assert_eq!(union(&LogRule::ALL[..11]), RuleSet::DEFAULT);
+        assert_eq!(union(&LogRule::ALL), RuleSet::ALL);
+    }
+
+    #[test]
+    fn lane_spans_merge_start_end_lane_order_and_drop_exact_duplicates() {
+        assert_eq!(
+            merge_lane_spans(vec![
+                vec![(0, 3), (4, 6)],
+                vec![(0, 5), (4, 6)],
+                vec![(1, 2)]
+            ]),
+            vec![(0, 5), (0, 3), (1, 2), (4, 6)]
+        );
+        assert_eq!(
+            merge_lane_spans(Vec::<Vec<(usize, usize)>>::new()),
+            Vec::<(usize, usize)>::new()
+        );
+        // A single non-empty lane is returned from its own buffer.
+        let single = vec![(1, 3), (5, 8)];
+        let expected = single.clone();
+        assert_eq!(merge_lane_spans(vec![Vec::new(), single]), expected);
+    }
+
+    #[test]
+    fn preset_spans_fuse_each_lane_once_and_contain_the_single_rule_spans() {
+        // A text every family fires somewhere in.
+        let text = "postgres://u:pw@h/db\nDETAIL: row\n\
+                    Authorization: Bearer abcdef123456\n\
+                    Proxy-Authorization: Basic dXNlcjpwYXNz\n\
+                    Cookie: sid=abc; theme=dark\n\
+                    access_token=abc\n\
+                    eyJabcdefghij.eyJabcdefghij.abcdefghij\n\
+                    ?X-Amz-Signature=abcdef&password=p1\n\
+                    host=h password=p2 AKIAABCDEFGHIJKLMNOP\n\
+                    -----BEGIN PRIVATE KEY-----\nabc\n\
+                    https://token@host key=abc";
+        let spans = RuleSet::ALL.spans(text);
+        assert!(!spans.is_empty());
+        assert!(spans.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+        assert!(
+            spans.windows(2).all(|pair| pair[0] != pair[1]),
+            "exact duplicates are reported once: {spans:?}"
+        );
+        assert!(
+            spans
+                .iter()
+                .all(|&(start, end)| start <= end && end <= text.len())
+        );
+        // The fused lanes are the same scanners the single rules run, so every
+        // single-rule span survives inside (or as) a preset span. The widest
+        // userinfo mode and the combined conninfo pass can only widen.
+        for rule in LogRule::ALL {
+            for (start, end) in RuleSet::from_rule(rule).spans(text) {
+                assert!(
+                    spans.iter().any(|&(outer_start, outer_end)| {
+                        outer_start <= start && end <= outer_end
+                    }),
+                    "{rule:?}: ({start}, {end}) not covered by {spans:?}"
+                );
+            }
+        }
+        // Adjacent lanes stay distinct: the userinfo mask ends where the
+        // escaped-newline DETAIL deletion starts, so one splice emits two
+        // replacement runs.
+        let divergent = "https://u:p@h\\nDETAIL:secret";
+        assert_eq!(
+            RuleSet::ALL.spans(divergent),
+            vec![(8, 13), (13, 28)],
+            "the single-stage report keeps adjacent spans separate"
+        );
+        // Both auth grammars report the same value span on this header, and
+        // the merge emits it once.
+        let shared = "Proxy-Authorization: Basic dXNlcjpwYXNz";
+        let auth = RuleSet::AUTH_HEADERS | RuleSet::AUTH_HEADERS_EXTENDED;
+        assert_eq!(
+            RuleSet::from_rule(LogRule::AuthHeaders).spans(shared),
+            RuleSet::from_rule(LogRule::AuthHeadersExtended).spans(shared)
+        );
+        assert_eq!(auth.spans(shared), vec![(27, 39)]);
+    }
+
+    #[test]
+    fn log_default_and_all_preset_spans_match_scrub_log_text_and_per_family_lanes() {
+        fn splice_unioned(text: &str, spans: &[(usize, usize)]) -> String {
+            let mut merged: Vec<(usize, usize)> = Vec::new();
+            for &(start, end) in spans {
+                if let Some(last) = merged.last_mut()
+                    && start < last.1
+                {
+                    last.1 = last.1.max(end);
+                } else {
+                    merged.push((start, end));
+                }
+            }
+            let mut out = String::with_capacity(text.len());
+            let mut emitted = 0;
+            for (start, end) in merged {
+                out.push_str(&text[emitted..start]);
+                out.push_str("***");
+                emitted = end;
+            }
+            out.push_str(&text[emitted..]);
+            out
+        }
+
+        // Representative multi-family fixtures (excluding DETAIL deletion,
+        // whose replacement is empty in `scrub_log_text`), plus nested-anchor
+        // interactions between auth, userinfo, query, and secret lanes.
+        let fixtures = [
+            "postgres://u:pw@h/db?api_key=s1&password=p1",
+            "Authorization: Bearer abcdef123456 Cookie: sid=abc; theme=dark",
+            "Proxy-Authorization: Basic dXNlcjpwYXNz access_token=tok1",
+            "eyJabcdefghij.eyJabcdefghij.abcdefghij ?X-Amz-Signature=abcdef",
+            "host=h password=p2 AKIAABCDEFGHIJKLMNOP",
+            "Bearer status-secret https://token@host key=bare-secret",
+            "Authorization: SCRAM-SHA-256 secret123 -----BEGIN PRIVATE KEY-----\nabc",
+            "Authorization: Bearer https://'@h",
+            "https://u:p@h/path?token=t1&secret=s2",
+        ];
+
+        let presets: [(&str, RuleSet, &[&str]); 2] = [
+            ("log:default", RuleSet::DEFAULT, &LOG_RULES_DEFAULT_NAMES),
+            ("log:all", RuleSet::ALL, &LOG_RULES_ALL_NAMES),
+        ];
+
+        for (label, rules, names) in presets {
+            let active_rules: Vec<LogRule> = names
+                .iter()
+                .map(|name| LogRule::from_name(name).expect("exported name parses"))
+                .collect();
+            for text in fixtures {
+                let spans = rules.spans(text);
+                // Splicing the preset's unioned spans with `***` matches
+                // `scrub_log_text` on every non-DETAIL, single-round fixture.
+                assert_eq!(
+                    splice_unioned(text, &spans),
+                    scrub_log_text(text, rules).as_ref(),
+                    "{label} vs scrub_log_text on {text:?}"
+                );
+                // Every individual rule in the preset's exported tuple is
+                // covered by the preset's fused spans.
+                for &rule in &active_rules {
+                    for (start, end) in RuleSet::from_rule(rule).spans(text) {
+                        assert!(
+                            spans.iter().any(|&(os, oe)| os <= start && end <= oe),
+                            "{label} missing {rule:?} span ({start}, {end}) on {text:?}: {spans:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // Opt-in lanes fire under `log:all` and stay untouched under `log:default`.
+        let opt_in = "key=bare-secret Bearer status-secret https://token@host";
+        assert!(RuleSet::DEFAULT.spans(opt_in).is_empty());
+        assert_eq!(RuleSet::ALL.spans(opt_in).len(), 3);
+    }
+
+    #[test]
     fn every_log_rule_reports_the_spans_the_chain_splices() {
         assert_eq!(LogRule::ALL.len(), LOG_RULES_ALL_NAMES.len());
         for (index, name) in LOG_RULES_ALL_NAMES.iter().enumerate() {
@@ -4034,7 +4440,7 @@ mod tests {
                     -----BEGIN PRIVATE KEY-----\nabc\n\
                     https://token@host key=abc";
         for rule in LogRule::ALL {
-            let set = rule.rule_set();
+            let set = RuleSet::from_rule(rule);
             let fired = scrub_log_text(text, set) != text;
             let spans = rule.spans(text);
             assert!(fired, "{rule:?} should fire on the fixture");
@@ -5547,7 +5953,7 @@ mod tests {
     fn the_fail_closed_value_is_a_fixed_point_under_every_lane() {
         for rules in [RuleSet::ALL, RuleSet::DEFAULT]
             .into_iter()
-            .chain(LogRule::ALL.into_iter().map(LogRule::rule_set))
+            .chain(LogRule::ALL.into_iter().map(RuleSet::from_rule))
         {
             assert_eq!(scrub_log_text(FAIL_CLOSED_SCRUB, rules), FAIL_CLOSED_SCRUB);
         }
@@ -5629,7 +6035,7 @@ mod tests {
         for name in LOG_RULES_ALL_NAMES {
             assert_eq!(
                 RuleSet::from_name(name),
-                LogRule::from_name(name).map(LogRule::rule_set)
+                LogRule::from_name(name).map(RuleSet::from_rule)
             );
         }
         assert_eq!(RuleSet::from_name("not_a_rule"), None);

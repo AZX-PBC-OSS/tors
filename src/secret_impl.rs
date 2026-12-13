@@ -587,6 +587,19 @@ impl SecretRules {
             .position(|known| *known == name)
             .map(|index| Self(1u32 << index))
     }
+
+    /// The preset one of the namespace-preset names (`"default"`, `"all"`)
+    /// this namespace publishes, `None` for an unknown spelling: the
+    /// `secret:` builtin preset string's closed set.
+    /// [`BuiltinRule::PRESET_SPECS`](crate::redactor_impl::BuiltinRule::PRESET_SPECS)
+    /// is the namespaced list the bindings' refusal messages read.
+    pub fn from_preset(name: &str) -> Option<Self> {
+        match name {
+            "default" => Some(Self::DEFAULT),
+            "all" => Some(Self::ALL),
+            _ => None,
+        }
+    }
 }
 
 /// The canonical rule-name tuple, in `SecretRules` bit order: the single
@@ -849,6 +862,25 @@ fn github_legacy_match_at(bytes: &[u8], pos: usize) -> Option<usize> {
 /// (a match's span is consumed whole; the scan resumes at its end).
 /// Linear in the input, the linearity invariant in the module doc.
 pub fn scan_secrets(text: &str, rules: SecretRules) -> Vec<SecretSpan> {
+    scan_secrets_filtered(text, rules, None)
+}
+
+/// [`scan_secrets`] with a compiled redactor's exemption predicate. An exempt
+/// candidate is omitted without consuming its span, so a nested, non-exempt
+/// candidate stays visible. Returned spans remain non-overlapping.
+pub(crate) fn scan_secrets_with_allowlist(
+    text: &str,
+    rules: SecretRules,
+    mut allow: impl FnMut(usize, usize) -> bool,
+) -> Vec<SecretSpan> {
+    scan_secrets_filtered(text, rules, Some(&mut allow))
+}
+
+fn scan_secrets_filtered(
+    text: &str,
+    rules: SecretRules,
+    mut allow: Option<&mut dyn FnMut(usize, usize) -> bool>,
+) -> Vec<SecretSpan> {
     let bytes = text.as_bytes();
     let mut spans: Vec<SecretSpan> = Vec::new();
     let mut pem_ends: Option<PemEndIndex> = None;
@@ -956,6 +988,14 @@ pub fn scan_secrets(text: &str, rules: SecretRules) -> Vec<SecretSpan> {
             pos += 1;
             continue;
         };
+        // An exemption decides not to apply this candidate's substitution; it
+        // does not declare nested candidates safe. Leave those enumerable for
+        // the redactor's per-candidate filter. Every match starts with ASCII,
+        // so one byte is a valid, strictly advancing step.
+        if allow.as_deref_mut().is_some_and(|allow| allow(pos, end)) {
+            pos += 1;
+            continue;
+        }
         spans.push(SecretSpan {
             start: pos,
             end,

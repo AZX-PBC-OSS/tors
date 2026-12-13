@@ -19,7 +19,7 @@
 //! `Arc`, and every call afterwards is the free function's scan classes
 //! minus the build: the scans are the free functions' own
 //! (`search_impl::scan_matches` / the count scan /
-//! `scan_replace` / `scan_replace_masked`), driven over the held
+//! `scan_replace_with` / `scan_replace_masked`), driven over the held
 //! automaton, so parity is by construction and is pinned by
 //! tests/test_compiled_patterns.py re-running the free functions' own
 //! batteries through a compiled fixture.
@@ -56,7 +56,9 @@
 //! itself, the identity lane). Under a case-insensitive mode keys are
 //! compared through their canonical form, so two spellings of one
 //! pattern are one key; supplying both spellings is refused rather than
-//! choosing between them by dict order.
+//! choosing between them by dict order. `replace_all` is the same splice
+//! with one replacement for every compiled pattern, so it takes no dict
+//! at all and pays none of that validation.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -68,7 +70,8 @@ use pyo3::{Py, PyAny};
 
 use crate::EagerIter;
 use crate::py::_borrow::{
-    EmptyPolicy, borrow_dict_pairs, borrow_str_list, borrow_str_surrogate_safe, quoted_names,
+    EmptyPolicy, borrow_dict_pairs, borrow_str_list, borrow_str_surrogate_safe,
+    detached_try_transform_surrogate_safe, quoted_names,
 };
 use crate::py::eager_iter_class;
 use crate::search_impl;
@@ -87,6 +90,24 @@ fn overlap_into_pyerr(err: search_impl::OverlapError) -> PyErr {
     match err {
         search_impl::OverlapError::Build(_) => PyValueError::new_err(message),
         search_impl::OverlapError::ReservationRefused => PyMemoryError::new_err(message),
+    }
+}
+
+/// `ReplaceError`'s Python face on `replace_all`: the output ceiling is a
+/// `ValueError` (the replace family's mapping) and a refused output
+/// reservation a catchable `MemoryError`, matching
+/// `CompiledPatterns.find_overlapping`'s reservation mapping. The legacy
+/// `replace_many*` spellings keep mapping every `ReplaceError` to
+/// `ValueError`; only the uniform spelling adopts the crate's
+/// fallible-reservation convention.
+fn replace_all_into_pyerr(err: search_impl::ReplaceError) -> PyErr {
+    let message = err.to_string();
+    match err {
+        search_impl::ReplaceError::ReservationRefused { .. } => PyMemoryError::new_err(message),
+        search_impl::ReplaceError::Build(_)
+        | search_impl::ReplaceError::OutputOverCeiling { .. }
+        | search_impl::ReplaceError::MissingValue { .. }
+        | search_impl::ReplaceError::Collision { .. } => PyValueError::new_err(message),
     }
 }
 
@@ -370,6 +391,43 @@ impl CompiledPatterns {
             Cow::Borrowed(_) => Ok(view.into_owned().into_pyobject(py)?.into_any().unbind()),
             Cow::Owned(out) => Ok(out.into_pyobject(py)?.into_any().unbind()),
         }
+    }
+
+    /// `cp.replace_all(text, replacement)`: the uniform replacement
+    /// spelling, `replace_many` with one value for every compiled pattern.
+    /// It applies the configured options (case matching, word boundaries)
+    /// to the same leftmost-longest, non-overlapping, never-rescanned splice,
+    /// and needs none of the per-call replacements-dict work: no walk, no key
+    /// validation, no value table, just the one borrowed replacement for
+    /// every automaton id.
+    ///
+    /// Argument contract: `text` is `replace_many`'s (exactly `str`, lone
+    /// surrogates neutralized 1:1 to `U+FFFD`), and `replacement` is a strict
+    /// `str` (a lone surrogate raises `UnicodeEncodeError`, the replacement
+    /// values' contract). The identity contract is `replace_many`'s:
+    /// `cp.replace_all(s, r) is s` exactly when `s` is surrogate-free and the
+    /// answer equals `s`. Failure mapping: `ValueError` past the output
+    /// ceiling, and `MemoryError` for a refused sub-ceiling output
+    /// reservation (the fallible-reservation convention `find_overlapping`
+    /// shares; the legacy `replace_many*` spellings keep their `ValueError`
+    /// mapping).
+    ///
+    /// GIL model: `replace_many`'s minus the dict walk: one `Arc`-clone, the
+    /// whole scan under one `py.detach`, then either the identity return
+    /// (zero marshalling) or the O(output) string marshalling.
+    fn replace_all(
+        &self,
+        py: Python<'_>,
+        text: Bound<'_, PyString>,
+        replacement: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let core = self.core.clone();
+        detached_try_transform_surrogate_safe(
+            py,
+            text,
+            move |s, _nonprintable| core.replace_all(s, replacement),
+            replace_all_into_pyerr,
+        )
     }
 
     /// `cp.replace_many_masked(text, replacements, mask="*")`: the

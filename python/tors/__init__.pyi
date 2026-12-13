@@ -915,10 +915,14 @@ def utf16_byte_len(s: str) -> int: ...
 # and then accepts only the empty dict. Argument contracts otherwise match
 # the free functions' exactly (list-of-str patterns at construction, the
 # empty-pattern-string ValueError, lone surrogates neutralized 1:1 to
-# U+FFFD in `replace_many`/`replace_many_masked`'s `text` while patterns,
-# keys, values, `mask`, and `contains`/`find`/`find_iter`/`find_overlapping`/`count`
+# U+FFFD in `replace_many`/`replace_many_masked`/`replace_all`'s `text` while
+# patterns, keys, values, `mask`, `replacement`, and
+# `contains`/`find`/`find_iter`/`find_overlapping`/`count`
 # stay strict UTF-8,
-# and the one-character mask rule on the masked spelling).
+# and the one-character mask rule on the masked spelling). `replace_all`
+# takes no dict at all: one replacement for every compiled pattern, spliced
+# with the same options and identity contract, so it pays none of the
+# key-validation work.
 class CompiledPatterns:
     """A pattern list compiled once: the `re.compile()` answer to the free
     search spellings' per-call automaton build. Build once, reuse across
@@ -942,7 +946,12 @@ class CompiledPatterns:
     the matches, while ``find_overlapping(text)``
     reports every occurrence of every pattern, the overlapping ones included,
     ascending by ``(start, end, pattern_index)`` — ``find`` reports only the
-    non-overlapping leftmost-longest subset."""
+    non-overlapping leftmost-longest subset.
+
+    ``replace_all(text, replacement)`` is the uniform replacement spelling:
+    ``replace_many`` with one value for every compiled pattern, so it takes
+    no dict and pays no per-call key validation while keeping the same
+    configured options and identity contract."""
 
     def __init__(
         self,
@@ -960,13 +969,14 @@ class CompiledPatterns:
     def find_overlapping(self, text: str) -> list[tuple[int, int, int]]: ...
     def count(self, text: str) -> int: ...
     def replace_many(self, text: str, replacements: dict[str, str]) -> str: ...
+    def replace_all(self, text: str, replacement: str) -> str: ...
     def replace_many_masked(
         self, text: str, replacements: dict[str, str], mask: str = "*"
     ) -> str: ...
 
 class CompiledRedactor:
-    """A declarative redaction spec compiled once: zero regex, strictly
-    linear scanning, immutable and shareable across threads. The rules are
+    """A declarative redaction spec compiled once: zero regex, input-linear
+    automaton walks, immutable and shareable across threads. The rules are
     the direct mapping schema (``Rule``/``Seg``/``Replace`` are typed
     builders for it), and every scan method releases the GIL.
 
@@ -1188,6 +1198,12 @@ class Rule:
     constructors for the direct mapping schema; the engine validates)."""
 
     def __init__(self) -> None: ...
+    # ``builtin`` is ``<namespace>:<rule>`` or one of the seven preset spellings
+    # ``"log:default"``, ``"log:all"``, ``"secret:default"``,
+    # ``"secret:all"``, ``"pii:default"``, ``"pii:structured"``, and
+    # ``"pii:all"``. A preset is ONE rule, counts once against the 256-rule
+    # budget, and names every match with ``name``/``label``. The engine refuses any
+    # other spelling with ``ValueError`` naming the accepted set.
     @staticmethod
     def builtin(
         name: str,
@@ -1252,6 +1268,23 @@ class Rule:
         left_boundary: RedactorBoundaryName | dict[str, Any] = "word",
         right_boundary: RedactorBoundaryName | dict[str, Any] = "word",
         redact_target: Literal["value", "full"] = "value",
+        validator: RedactorValidator | None = None,
+        allow_prefixes: Sequence[str] = (),
+        allow_exact: Sequence[str] = (),
+        allow_case_insensitive: bool = False,
+        label: str | None = None,
+        priority: int = 0,
+        stage: int = 0,
+        replace: str | Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+    @staticmethod
+    def literals(
+        name: str,
+        literals: Sequence[str],
+        *,
+        case_insensitive: bool = False,
+        left_boundary: RedactorBoundaryName | dict[str, Any] = "none",
+        right_boundary: RedactorBoundaryName | dict[str, Any] = "none",
         validator: RedactorValidator | None = None,
         allow_prefixes: Sequence[str] = (),
         allow_exact: Sequence[str] = (),

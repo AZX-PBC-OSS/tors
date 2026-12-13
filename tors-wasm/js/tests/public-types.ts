@@ -28,6 +28,7 @@ import {
   Rule,
   Seg,
   type KeyCaseFold as BuildersKeyCaseFold,
+  type LiteralsRuleSpec,
   type PrefixRuleSpec,
   type RuleAllowlistOptions,
   type RuleSpec,
@@ -92,6 +93,14 @@ const rules: readonly RuleSpec[] = [
   Rule.builtin("jwt", "log:jwt_tokens", { stage: 2 }),
   Rule.builtin("userinfo_full", "log:uri_userinfo_full"),
   Rule.builtin("bearer", "log:bare_bearer"),
+  // Every namespace preset is one built-in rule spelling.
+  Rule.builtin("log_default", "log:default"),
+  Rule.builtin("log_all", "log:all"),
+  Rule.builtin("secret_default", "secret:default"),
+  Rule.builtin("secret_all", "secret:all"),
+  Rule.builtin("pii_default", "pii:default"),
+  Rule.builtin("pii_structured", "pii:structured"),
+  Rule.builtin("pii_all", "pii:all"),
   Rule.prefix("sk", ["sk-"], { minTail: 4, replace: Replace.maskCapture() }),
   Rule.segment("marker", [Seg.literal("abc"), Seg.run("hex", { min: 8 })]),
   Rule.context(
@@ -111,8 +120,22 @@ const rules: readonly RuleSpec[] = [
     allowExact: ["public"],
     allowCaseInsensitive: true,
   }),
+  Rule.literals("known_secret", ["cg-secret-one", "cg-secret-two"], {
+    caseInsensitive: true,
+    leftBoundary: "token",
+    rightBoundary: "none",
+    validator: "has_digit",
+    allowExact: ["public"],
+    allowCaseInsensitive: true,
+    label: "known",
+    priority: 1,
+    stage: 0,
+    replace: Replace.literal("[known]"),
+  }),
 ];
 const prefix: PrefixRuleSpec = Rule.prefix("p", ["p-"]);
+const literals: LiteralsRuleSpec = Rule.literals("l", ["l-"], { caseInsensitive: true });
+void literals;
 
 // The exemption options are one shared shape on every rule builder, built-in rules
 // included, and the builder subpath publishes the key-fold vocabulary it uses so a
@@ -127,15 +150,28 @@ Rule.prefix("p", ["p-"], allowlistOptions);
 Rule.segment("s", [Seg.literal("abc")], allowlistOptions);
 Rule.context("c", ["dob"], [Seg.digits(8)], allowlistOptions);
 Rule.kv("k", ["password"], allowlistOptions);
+Rule.literals("l", ["l-"], allowlistOptions);
 const builderFold: BuildersKeyCaseFold = "unicode";
 const sharedFold: KeyCaseFold = builderFold;
 void sharedFold;
 // @ts-expect-error -- a built-in rule carries no validator, but it does carry the allowlists.
 Rule.builtin("bearer", "log:bare_bearer", { validator: "luhn" });
+// @ts-expect-error -- an invented preset alias is not a built-in spelling.
+Rule.builtin("log", "log:none");
+// @ts-expect-error -- a preset is always namespaced.
+Rule.builtin("log", "default");
+// @ts-expect-error -- the log namespace has no structured preset.
+Rule.builtin("log", "log:structured");
+// @ts-expect-error -- the secret namespace has no structured preset.
+Rule.builtin("secret", "secret:structured");
 // @ts-expect-error -- ASCII and Unicode are the only key folds a kv rule takes.
 Rule.kv("k", ["password"], { caseFold: "full" });
 // @ts-expect-error -- the allowlist case flag is a boolean, not its string spelling.
 Rule.kv("k", ["password"], { allowCaseInsensitive: "yes" });
+// @ts-expect-error -- a literals rule's case flag is a boolean, not its string spelling.
+Rule.literals("l", ["l-"], { caseInsensitive: "yes" });
+// @ts-expect-error -- a literals rule's boundaries use the shared boundary vocabulary.
+Rule.literals("l", ["l-"], { leftBoundary: "sideways" });
 
 /**
  * A `using` block releases both compiled handles on every exit path, which only

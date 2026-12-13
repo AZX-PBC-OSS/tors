@@ -145,6 +145,14 @@ class TestNeutralization:
             "CompiledPatterns.replace_many_masked (word boundaries)": lambda s: (
                 bounded_patterns.replace_many_masked(s, {"__never_matches__": ""})
             ),
+            "CompiledPatterns.replace_all": lambda s: compiled_patterns.replace_all(s, "*"),
+            "CompiledPatterns.replace_all (empty)": lambda s: empty_patterns.replace_all(s, "*"),
+            "CompiledPatterns.replace_all (unicode fold)": lambda s: (
+                unicode_patterns.replace_all(s, "*")
+            ),
+            "CompiledPatterns.replace_all (word boundaries)": lambda s: (
+                bounded_patterns.replace_all(s, "*")
+            ),
             "strip_invisible": lambda s: tors.strip_invisible(s, mode="minimal"),
             "strip_controls": lambda s: tors.strip_controls(s),
             "strip_html_tags": lambda s: tors.strip_html_tags(s),
@@ -185,6 +193,7 @@ class TestNeutralization:
         assert tors.replace_many_masked(text, {}) is not text
         assert tors.CompiledPatterns([]).replace_many(text, {}) is not text
         assert tors.CompiledPatterns([]).replace_many_masked(text, {}) is not text
+        assert tors.CompiledPatterns([]).replace_all(text, "*") is not text
         assert _redactor().scrub(text) is not text
         assert _redactor().scrub_folded(text) is not text
         assert tors.strip_html_tags(text) is not text
@@ -196,6 +205,7 @@ class TestNeutralization:
         assert tors.replace_many_masked(clean, {}) is clean
         assert tors.CompiledPatterns([]).replace_many(clean, {}) is clean
         assert tors.CompiledPatterns([]).replace_many_masked(clean, {}) is clean
+        assert tors.CompiledPatterns([]).replace_all(clean, "*") is clean
         assert _redactor().scrub(clean) is clean
         assert tors.strip_html_tags(clean) is clean
         assert tors.strip_unstorable(clean) is clean
@@ -246,6 +256,16 @@ class TestStrictScanBoundary:
         empty = tors.CompiledPatterns([])
         assert empty.replace_many(text, {}) == _neutralize(text)
         assert empty.replace_many_masked(text, {}) == _neutralize(text)
+        assert empty.replace_all(text, "*") == _neutralize(text)
+        # A match in the neutralized text still splices the uniform
+        # replacement at the original character offsets.
+        assert (
+            tors.CompiledPatterns(["b"]).replace_all(text, "X") == _neutralize(text)[:-1] + "X"
+        )
+        # The replacement argument stays strict UTF-8, like dict values.
+        for cp in (empty, tors.CompiledPatterns(["a"])):
+            with pytest.raises(UnicodeEncodeError):
+                cp.replace_all(text, "\ud800")
 
 
 class TestRedactionSpans:
@@ -316,10 +336,78 @@ class TestRedactionSpans:
         assert text[span["start"] : span["end"]] == _KEY
         assert report["text"] == tors.scrub_secrets(text)
 
+    @pytest.mark.parametrize(
+        ("spec", "body", "expected"),
+        [
+            ("log:default", "https://u:pw@h?token=x", "https://u:***@h?token=***"),
+            ("log:all", "Bearer status-secret", "Bearer ***"),
+            ("secret:default", "key AKIAABCDEFGHIJKLMNOP", "key ***"),
+            (
+                "secret:all",
+                "commit 0123456789abcdef0123456789abcdef01234567",
+                "commit ***",
+            ),
+            ("pii:default", "mail a@b.co now", "mail *** now"),
+            ("pii:structured", "card 4111111111111111", "card ***"),
+            (
+                "pii:all",
+                "mail a@b.co card 4111111111111111",
+                "mail *** card ***",
+            ),
+        ],
+    )
+    def test_builtin_presets_report_argument_indices_after_a_pair(
+        self, spec: str, body: str, expected: str
+    ) -> None:
+        # A preset is a `builtin` like any rule, so its fused span report
+        # survives the boundary's 1:1 neutralization: the indices still slice
+        # the ARGUMENT, never the neutralized copy.
+        redactor = tors.CompiledRedactor([tors.Rule.builtin("family", spec)])
+        text = _PAIR + " " + body
+        prefix = _neutralize(_PAIR + " ")
+        assert redactor.scrub(text) == prefix + expected
+        spans = redactor.find_spans(text)
+        body_spans = redactor.find_spans(body)
+        offset = len(_PAIR) + 1
+        expected_spans = [
+            {
+                **span,
+                "start": span["start"] + offset,
+                "end": span["end"] + offset,
+            }
+            for span in body_spans
+        ]
+        assert spans == expected_spans
+        for span, body_span in zip(spans, body_spans, strict=True):
+            assert text[span["start"] : span["end"]] == body[
+                body_span["start"] : body_span["end"]
+            ]
+        report = redactor.scrub_report(text)
+        assert report["text"] == prefix + expected
+        assert report["spans"] == spans
+
 
 class TestFoldedRedaction:
     """``scrub_folded``/``contains_folded`` fold a neutralized surrogate as
     non-printable, so the evasion they exist for cannot hide behind one."""
+
+    @pytest.mark.parametrize("mode", _MODES)
+    @pytest.mark.parametrize("surrogate", [_HIGH, _LOW, _PAIR], ids=["high", "low", "pair"])
+    def test_a_literal_set_match_split_by_a_surrogate_is_revealed(
+        self, mode: str, surrogate: str
+    ) -> None:
+        # A literal set is one automaton over raw bytes, so a neutralized
+        # surrogate inside the literal's spelling is invisible to the raw lane;
+        # the fold is what rejoins it.
+        redactor = tors.CompiledRedactor(
+            [tors.Rule.literals("known", ["AKIAIOSFODNN7EXAMPLE"])]
+        )
+        text = "AKIA" + surrogate + "IOSFODNN7EXAMPLE"
+        assert redactor.contains(text) is False
+        assert redactor.contains_folded(text, mode=mode) is True
+        assert redactor.scrub_folded(text, mode=mode) == "***"
+        (span,) = redactor.find_spans_folded(text, mode=mode)
+        assert text[span["start"] : span["end"]] == text
 
     @pytest.mark.parametrize("mode", _MODES)
     @pytest.mark.parametrize("surrogate", [_HIGH, _LOW, _PAIR], ids=["high", "low", "pair"])

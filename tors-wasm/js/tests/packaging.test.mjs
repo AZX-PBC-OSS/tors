@@ -122,6 +122,10 @@ test("the builders entry point builds specs without a compiled module", async ()
     const spec = {
       rules: [
         builders.Rule.builtin("jwt", "log:jwt_tokens"),
+        builders.Rule.builtin("family", "log:all", { label: "family label" }),
+        builders.Rule.literals("tenant", ["acme-console", "console-token"], {
+          caseInsensitive: true,
+        }),
         builders.Rule.prefix("sk", ["sk-"], { minTail: 4 }),
         builders.Rule.segment("marker", [builders.Seg.literal("abc")]),
         builders.Rule.context("dob", ["dob"], [builders.Seg.digits(8)]),
@@ -133,7 +137,7 @@ test("the builders entry point builds specs without a compiled module", async ()
     assert.deepEqual(JSON.parse(JSON.stringify(spec)), spec);
     assert.deepEqual(
       spec.rules.map((rule) => rule.kind),
-      ["builtin", "prefix", "segment", "context", "kv"],
+      ["builtin", "builtin", "literals", "prefix", "segment", "context", "kv"],
     );
 
     // Resolve the package's own `./builders` export in a fresh process with `pkg/`
@@ -144,7 +148,9 @@ test("the builders entry point builds specs without a compiled module", async ()
     writeFileSync(
       entry,
       'import { Rule, VERSION } from "@azx-pbc/tors/builders";\n' +
-        'console.log(JSON.stringify({ prefixes: Rule.prefix("sk", ["sk-"], { minTail: 4 }).prefixes, version: VERSION }));\n',
+        'const literals = Rule.literals("tenant", ["acme-console"], { caseInsensitive: true });\n' +
+        'const preset = Rule.builtin("family", "log:all");\n' +
+        'console.log(JSON.stringify({ literals, preset, version: VERSION }));\n',
     );
     const run = spawnSync(process.execPath, [entry], {
       cwd: root,
@@ -153,7 +159,11 @@ test("the builders entry point builds specs without a compiled module", async ()
     });
     assert.equal(run.error, undefined, `the builders import did not finish: ${run.error?.message}`);
     assert.equal(run.status, 0, run.stderr);
-    assert.deepEqual(JSON.parse(run.stdout), { prefixes: ["sk-"], version: VERSION });
+    const built = JSON.parse(run.stdout);
+    assert.deepEqual(built.literals.literals, ["acme-console"]);
+    assert.equal(built.literals.case_insensitive, true);
+    assert.equal(built.preset.builtin, "log:all");
+    assert.equal(built.version, VERSION);
   });
 });
 

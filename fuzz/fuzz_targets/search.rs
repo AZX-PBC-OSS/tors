@@ -1,4 +1,5 @@
-//! `find_patterns`/`replace_many`/`replace_many_masked` never panic on
+//! `find_patterns`/`replace_many`/`replace_many_masked`/
+//! `CompiledPatterns::replace_all` never panic on
 //! arbitrary non-empty pattern lists and arbitrary text; every reported
 //! match really holds its pattern at its reported codepoint span, matches
 //! never overlap or regress, and the masked spelling preserves the char
@@ -7,13 +8,33 @@
 
 #![no_main]
 
+use std::borrow::Cow;
+
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
+use tors::search_impl::{
+    CompiledPatterns, CompiledPatternsOptions, PatternCaseMatching, PatternMatch,
+};
 
 #[derive(Arbitrary, Debug)]
 struct Input {
     text: String,
     patterns: Vec<String>,
+}
+
+/// The independent splice reference: replace each `find` span with `value`.
+/// `replace_all` must be exactly this, under every compiled option set.
+fn splice_spans(text: &str, matches: &[PatternMatch], value: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut last = 0usize;
+    for m in matches {
+        out.extend(&chars[last..m.start]);
+        out.push_str(value);
+        last = m.end;
+    }
+    out.extend(&chars[last..]);
+    out
 }
 
 fuzz_target!(|input: Input| {
@@ -74,4 +95,65 @@ fuzz_target!(|input: Input| {
         input.text.chars().count(),
         "masked replace changed the char count"
     );
+
+    // The uniform compiled spelling: one replacement for the whole
+    // vocabulary. With the default options it is `replace_many` with a
+    // uniform value map; under every topology it is the independent splice
+    // of the compiled `find` spans, so the scan and the splice cannot
+    // disagree about which spans exist.
+    let uniform: &str = patterns[0];
+    let uniform_pairs: Vec<(&str, &str)> =
+        patterns.iter().map(|pattern| (*pattern, uniform)).collect();
+    let default =
+        CompiledPatterns::build_with_options(&patterns, CompiledPatternsOptions::default())
+            .expect("engine limits are unreachable at fuzz sizes");
+    let all = default
+        .replace_all(&input.text, uniform)
+        .expect("uniform splice must not panic");
+    let many = tors::search_impl::replace_many(&input.text, &uniform_pairs)
+        .expect("engine limits are unreachable at fuzz sizes");
+    assert_eq!(
+        all, many,
+        "replace_all disagrees with a uniform replace_many: {input:?}"
+    );
+    assert_eq!(
+        matches!(&all, Cow::Borrowed(_)),
+        all.as_ref() == input.text.as_str(),
+        "replace_all Cow identity disagrees with output equality: {input:?}"
+    );
+
+    let mut ascii_insensitive = CompiledPatternsOptions::default();
+    ascii_insensitive.case_matching = PatternCaseMatching::AsciiInsensitive;
+    let mut unicode_insensitive = CompiledPatternsOptions::default();
+    unicode_insensitive.case_matching = PatternCaseMatching::UnicodeInsensitive;
+    let mut word_boundaries = CompiledPatternsOptions::default();
+    word_boundaries.word_boundaries = true;
+    let configured_option_sets = [ascii_insensitive, unicode_insensitive, word_boundaries];
+    // These topologies cost three more automaton builds, so keep them to the
+    // small inputs where the fuzzer spends its executions (the same size gate
+    // the span-content check above uses).
+    if input.text.len() < 4096
+        && patterns
+            .iter()
+            .fold(0usize, |total, pattern| total.saturating_add(pattern.len()))
+            < 4096
+    {
+        for options in configured_option_sets {
+            let compiled = CompiledPatterns::build_with_options(&patterns, options)
+                .expect("engine limits are unreachable at fuzz sizes");
+            let out = compiled
+                .replace_all(&input.text, uniform)
+                .expect("uniform splice must not panic");
+            let expected = splice_spans(&input.text, &compiled.find(&input.text), uniform);
+            assert_eq!(
+                out, expected,
+                "replace_all does not splice find's spans: {options:?} over {input:?}"
+            );
+            assert_eq!(
+                matches!(&out, Cow::Borrowed(_)),
+                out.as_ref() == input.text.as_str(),
+                "replace_all Cow identity disagrees with output equality: {options:?} over {input:?}"
+            );
+        }
+    }
 });

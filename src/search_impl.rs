@@ -174,7 +174,9 @@
 //! simultaneous-replace primitive that is to `str.replace` what
 //! `find_patterns` is to `str.find`. Its full contract, including why it
 //! needs no byte→char pass of its own, and the `Cow` identity contract on its
-//! answer, is documented on the function.
+//! answer, is documented on the function. [`CompiledPatterns::replace_all`]
+//! is the same splice with one value for every pattern, so a caller that
+//! wants a uniform replacement never builds or validates a value table.
 //!
 //! # The compiled spelling
 //!
@@ -1054,16 +1056,20 @@ pub fn replace_many<'a>(
     let engine = ScanEngine::leftmost_longest(build_leftmost(&keys)?);
     let first_id = first_id_remap(&keys);
     let values = first_values_by_id(replacements, &first_id);
-    scan_replace(
+    scan_replace_with(
         &engine,
-        &values,
+        |pattern| values[pattern],
         text,
         &Haystack::new(text, PatternCaseMatching::Sensitive),
     )
 }
 
 /// The replace family's failure set, mapped by the pyo3 wrappers to a
-/// catchable `ValueError` (each variant's `Display` is the message):
+/// catchable `ValueError` (each variant's `Display` is the message), except
+/// [`CompiledPatterns::replace_all`], which maps the reservation refusal to
+/// `MemoryError` (the crate's fallible-reservation convention, shared with
+/// `find_overlapping`). Every `Display` is operation-neutral, so the same
+/// refusal reads correctly for every replace spelling:
 ///
 /// * [`ReplaceError::Build`]: the automaton build hit an engine limit
 ///   (the pre-ceiling failure, unchanged).
@@ -1075,8 +1081,10 @@ pub fn replace_many<'a>(
 /// * [`ReplaceError::ReservationRefused`]: the allocator refused a
 ///   SUB-ceiling reservation (`try_reserve`, not `with_capacity`, so the
 ///   refusal is this catchable error, never an abort).
-/// * [`ReplaceError::MissingValue`]: a caller invoked a compiled replace
-///   method with a `values` map missing an entry for a compiled pattern key.
+/// * [`ReplaceError::MissingValue`]: a caller invoked
+///   [`CompiledPatterns::replace_many`] or
+///   [`CompiledPatterns::replace_many_masked`] with a `values` map missing an
+///   entry for a compiled pattern key.
 /// * [`ReplaceError::Collision`]: a case-insensitive compiled replace call
 ///   supplied two distinct keys for the same canonical pattern (they fold
 ///   together), so no value could be chosen without silently dropping the
@@ -1106,14 +1114,14 @@ impl std::fmt::Display for ReplaceError {
             ReplaceError::Build(err) => write!(f, "{err}"),
             ReplaceError::OutputOverCeiling { requested } => write!(
                 f,
-                "replace_many output would be {requested} bytes: refusing an output \
+                "replace output would be {requested} bytes: refusing an output \
                  above the {}-byte ceiling (docs/api.md); split the call or shorten \
-                 the replacement values",
+                 the replacement",
                 MAX_OUTPUT_BYTES
             ),
             ReplaceError::ReservationRefused { requested } => write!(
                 f,
-                "replace_many could not reserve {requested} bytes for the output \
+                "could not reserve {requested} bytes for the replace output \
                  (the allocator refused a reservation under the ceiling)"
             ),
             ReplaceError::MissingValue { pattern } => {
@@ -1155,7 +1163,8 @@ impl From<BuildError> for ReplaceError {
 }
 
 /// The replace output's byte ceiling: both the single-key fast path
-/// (`scan_replace_single`) and the multi-key automaton path (`scan_replace`)
+/// (`scan_replace_single`) and the multi-key automaton path
+/// (`scan_replace_with`)
 /// compute the spliced output's byte size first and route through
 /// `splice_bounded`, refusing over this ceiling with a catchable `ValueError`
 /// ([`ReplaceError::OutputOverCeiling`]) and bounding short-key-huge-value
@@ -1236,11 +1245,13 @@ fn scan_replace_single<'a>(
     })
 }
 
-/// The shared multi-pattern splice: [`replace_many`]'s scan over a built
-/// automaton, its canonical first-index remap, and the dense `Vec` value
-/// table indexed through that remap. Driven identically by the free spelling
-/// and the compiled one, with first-pair-wins duplicates and the
-/// identity-return contract (the `Cow` convention) intact on both lanes.
+/// The shared multi-pattern splice: the scan over a built automaton with
+/// `value_for(pattern_id)` supplying each match's replacement. Driven
+/// identically by the free spelling (a dense `Vec` from its canonical remap),
+/// the compiled value-table spelling, and
+/// [`CompiledPatterns::replace_all`] (one value for every id), with
+/// first-pair-wins duplicates and the identity-return contract (the `Cow`
+/// convention) intact on every lane.
 ///
 /// Bounded output: Pass 1 computes the output's byte size with saturating
 /// arithmetic (gap bytes plus value bytes plus the tail), returning borrowed
@@ -1249,23 +1260,23 @@ fn scan_replace_single<'a>(
 /// `out == text` identity check to [`splice_bounded`]. An output OVER the
 /// ceiling raises even when its net effect would be the identity — the
 /// documented price of the ceiling (docs/api.md).
-fn scan_replace<'a>(
+fn scan_replace_with<'a, 'v>(
     engine: &ScanEngine,
-    values: &[&str],
+    value_for: impl Fn(usize) -> &'v str,
     text: &'a str,
     haystack: &Haystack<'_>,
 ) -> Result<Cow<'a, str>, ReplaceError> {
     // Pass 1: the output size, saturating — a match count times a value
     // length cannot be allowed to wrap. Spans are the caller's raw byte
-    // offsets, mapped back from the automaton's haystack; `values` is indexed
-    // by automaton pattern id.
+    // offsets, mapped back from the automaton's haystack; `value_for` resolves
+    // the automaton's pattern id to the replacement text.
     let mut out_len: usize = 0;
     let mut last = 0usize;
     let mut matched = false;
     visit_resolved_matches(engine, haystack, &mut |start, end, pattern| {
         matched = true;
         out_len = out_len.saturating_add(start - last);
-        out_len = out_len.saturating_add(values[pattern].len());
+        out_len = out_len.saturating_add(value_for(pattern).len());
         last = end;
     });
     if !matched {
@@ -1277,7 +1288,7 @@ fn scan_replace<'a>(
         let mut last = 0usize;
         visit_resolved_matches(engine, haystack, &mut |start, end, pattern| {
             out.push_str(&text[last..start]);
-            out.push_str(values[pattern]);
+            out.push_str(value_for(pattern));
             last = end;
         });
         out.push_str(&text[last..]);
@@ -1550,7 +1561,7 @@ impl ReplacePairError {
 /// discipline plus that one-time initialization's own synchronization).
 ///
 /// The scans are the free functions' own (`scan_matches`,
-/// `scan_replace`, `scan_replace_masked`, and the resolved count scan), driven
+/// `scan_replace_with`, `scan_replace_masked`, and the resolved count scan), driven
 /// over the held automaton and an option-aware `Haystack`: a compiled call is
 /// the free call's scan classes minus the build, by construction rather than
 /// by reimplementation, which is what the parity gates in this module and in
@@ -1840,7 +1851,8 @@ impl CompiledPatterns {
 
     /// The replace spelling: a single distinct case-sensitive pattern with no
     /// boundary filter takes the `str::match_indices` fast path
-    /// (`scan_replace_single`) and everything else goes through `scan_replace`
+    /// (`scan_replace_single`) and everything else goes through
+    /// `scan_replace_with`
     /// over the held engine and a dense per-call `Vec<&str>` value table indexed
     /// by canonical id. Returns [`ReplaceError::MissingValue`] if `values`
     /// omits any compiled pattern, [`ReplaceError::Collision`] if two distinct
@@ -1858,6 +1870,34 @@ impl CompiledPatterns {
         }
         let by_id = self.values_by_id(values)?;
         self.scan_replace_values(text, &by_id)
+    }
+
+    /// The uniform replacement spelling: every match of every compiled
+    /// pattern is replaced by `replacement`, with exactly
+    /// [`CompiledPatterns::replace_many`]'s splice semantics under a values
+    /// map that pairs each compiled pattern with that one string: the same
+    /// configured options (case matching and word boundaries),
+    /// leftmost-longest non-overlapping spans that never rescan the output,
+    /// and the same `Cow::Borrowed(text)` answer when the output equals the
+    /// input.
+    ///
+    /// A caller with one replacement for the whole vocabulary therefore walks
+    /// no dict and builds no value table: the replacement is one borrowed
+    /// string for every automaton id, validated against no keys. The output
+    /// ceiling ([`MAX_OUTPUT_BYTES`] via
+    /// [`ReplaceError::OutputOverCeiling`]) and the fallible reservation
+    /// ([`ReplaceError::ReservationRefused`]) are
+    /// [`CompiledPatterns::replace_many`]'s. An empty compiled list answers
+    /// the input borrowed without scanning.
+    pub fn replace_all<'a>(
+        &self,
+        text: &'a str,
+        replacement: &str,
+    ) -> Result<Cow<'a, str>, ReplaceError> {
+        if self.canonical.is_empty() {
+            return Ok(Cow::Borrowed(text));
+        }
+        self.scan_replace_by_id(text, |_| replacement)
     }
 
     /// The masked replace spelling: [`replace_many_masked`]'s scan over the
@@ -1915,30 +1955,40 @@ impl CompiledPatterns {
         Ok(self.scan_replace_masked_values(text, &by_id, mask))
     }
 
-    /// The scan the replace spellings share once values are routed into
-    /// canonical-id space: the single-distinct-key case-sensitive fast path
-    /// (`str::match_indices` compares byte-exactly and finds only
-    /// non-overlapping occurrences, so it is sound only when sensitive, and it
-    /// ignores the boundary filter the sweep provides), else the automaton
-    /// splice over an option-aware haystack.
+    /// The scan the un-masked replace spellings share once their replacements
+    /// are addressable by canonical id: the single-distinct-key
+    /// case-sensitive fast path (`str::match_indices` compares byte-exactly
+    /// and finds only non-overlapping occurrences, so it is sound only when
+    /// sensitive, and it ignores the boundary filter the sweep provides),
+    /// else the automaton splice over an option-aware haystack.
+    /// [`CompiledPatterns::replace_many`] passes its routed value table,
+    /// [`CompiledPatterns::replace_all`] one constant for every id.
+    fn scan_replace_by_id<'a, 'v>(
+        &self,
+        text: &'a str,
+        value_for: impl Fn(usize) -> &'v str,
+    ) -> Result<Cow<'a, str>, ReplaceError> {
+        if self.case_matching == PatternCaseMatching::Sensitive
+            && !self.word_boundaries()
+            && self.canonical.len() == 1
+        {
+            return scan_replace_single(text, self.canonical[0].as_str(), value_for(0));
+        }
+        scan_replace_with(
+            &self.engine,
+            value_for,
+            text,
+            &Haystack::new(text, self.case_matching),
+        )
+    }
+
     fn scan_replace_values<'a>(
         &self,
         text: &'a str,
         by_id: &[&str],
     ) -> Result<Cow<'a, str>, ReplaceError> {
         debug_assert_eq!(by_id.len(), self.canonical.len());
-        if self.case_matching == PatternCaseMatching::Sensitive
-            && !self.word_boundaries()
-            && self.canonical.len() == 1
-        {
-            return scan_replace_single(text, self.canonical[0].as_str(), by_id[0]);
-        }
-        scan_replace(
-            &self.engine,
-            by_id,
-            text,
-            &Haystack::new(text, self.case_matching),
-        )
+        self.scan_replace_by_id(text, |id| by_id[id])
     }
 
     /// The masked twin of [`CompiledPatterns::scan_replace_values`].
@@ -2156,6 +2206,25 @@ mod tests {
             .source()
             .is_none()
         );
+    }
+
+    #[test]
+    fn replace_refusal_messages_are_operation_neutral() {
+        for err in [
+            ReplaceError::OutputOverCeiling { requested: 4096 },
+            ReplaceError::ReservationRefused { requested: 4096 },
+        ] {
+            let message = err.to_string();
+            assert!(message.contains("4096"), "missing refused size: {message}");
+            assert!(
+                message.contains("replace output"),
+                "missing output context: {message}"
+            );
+            assert!(
+                !message.contains("replace_many") && !message.contains("replace_all"),
+                "refusal names one operation: {message}"
+            );
+        }
     }
 
     fn find(patterns: &[&str], text: &str) -> Vec<(usize, usize, usize)> {
@@ -3333,6 +3402,112 @@ mod tests {
         }
     }
 
+    // --- the uniform replacement spelling ---------------------------------
+    //
+    // `replace_all` is `replace_many` with one value for every compiled
+    // pattern, so it is pinned against that exact map under every option set
+    // (the compiled map spelling is the oracle; the free spelling's own
+    // battery pins that side), plus the semantic crux rows and the identity
+    // and ceiling contracts.
+
+    #[test]
+    fn replace_all_matches_a_uniform_replacement_map_across_options() {
+        let option_sets = [
+            CompiledPatternsOptions::default(),
+            CompiledPatternsOptions {
+                case_matching: PatternCaseMatching::AsciiInsensitive,
+                ..CompiledPatternsOptions::default()
+            },
+            CompiledPatternsOptions {
+                case_matching: PatternCaseMatching::UnicodeInsensitive,
+                ..CompiledPatternsOptions::default()
+            },
+            CompiledPatternsOptions {
+                word_boundaries: true,
+                ..CompiledPatternsOptions::default()
+            },
+            CompiledPatternsOptions {
+                case_matching: PatternCaseMatching::AsciiInsensitive,
+                word_boundaries: true,
+                ..CompiledPatternsOptions::default()
+            },
+            CompiledPatternsOptions {
+                case_matching: PatternCaseMatching::UnicodeInsensitive,
+                word_boundaries: true,
+                ..CompiledPatternsOptions::default()
+            },
+        ];
+        let patterns = ["cat", "catalogue", "É", "東京"];
+        let texts = [
+            "the catalogue sat",
+            "CAT CATALOGUE",
+            "a cat, a concatenate, a catalogue",
+            "É and é and 東京",
+            "",
+            "no vocabulary here",
+        ];
+        let replacement = "[REDACTED]";
+        for options in option_sets {
+            let cp = CompiledPatterns::build_with_options(&patterns, options)
+                .expect("the fixed vocabulary builds");
+            let pairs: Vec<(&str, &str)> = patterns.iter().map(|p| (*p, replacement)).collect();
+            let values = cp
+                .replace_values(&pairs)
+                .expect("the fixed vocabulary is collision-free");
+            for text in texts {
+                let all = cp
+                    .replace_all(text, replacement)
+                    .unwrap_or_else(|err| panic!("replace_all refused on {text:?}: {err}"));
+                let many = cp
+                    .replace_many(text, &values)
+                    .unwrap_or_else(|err| panic!("replace_many refused on {text:?}: {err}"));
+                assert_eq!(all, many, "options {options:?} over {text:?}");
+                assert_eq!(
+                    matches!(all, Cow::Borrowed(_)),
+                    matches!(many, Cow::Borrowed(_)),
+                    "Cow identity disagrees: options {options:?} over {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn replace_all_pins_the_splice_semantics() {
+        // The rows the replace contract exists for: longest-at-a-start,
+        // resume-at-match-end, deletion, the untouched gap, and no cascade
+        // into the emitted replacement.
+        let cp = compiled(&["cat", "catalogue", "an"]);
+        assert_eq!(
+            cp.replace_all("the catalogue sat", "X").unwrap(),
+            "the X sat"
+        );
+        assert_eq!(cp.replace_all("banana", "").unwrap(), "ba");
+        assert_eq!(
+            cp.replace_all("a cat and an ant", "[X]").unwrap(),
+            "a [X] [X]d [X] [X]t"
+        );
+        assert_eq!(cp.replace_all("nothing", "X").unwrap(), "nothing");
+        // The single-distinct-key fast path, multibyte key included.
+        let single = compiled(&["🦀"]);
+        assert_eq!(single.replace_all("a🦀b🦀", "X").unwrap(), "aXbX");
+    }
+
+    #[test]
+    fn replace_all_returns_the_input_borrowed_when_nothing_changes() {
+        let cp = compiled(&["cat", "catalogue"]);
+        let text = "nothing to see here";
+        let out = cp.replace_all(text, "X").expect("no-match splice");
+        assert!(matches!(out, Cow::Borrowed(s) if s == text));
+        let text = "the cat sat";
+        let out = cp.replace_all(text, "cat").expect("net-identity splice");
+        assert!(matches!(out, Cow::Borrowed(s) if s == text));
+        let empty = compiled(&[]);
+        let out = empty.replace_all(text, "X").expect("empty splice");
+        assert!(matches!(out, Cow::Borrowed(s) if s == text));
+        let out = cp.replace_all(text, "dog").expect("real splice");
+        assert!(matches!(out, Cow::Owned(_)));
+    }
+
     // --- the output ceiling ---------------------------------------------
     //
     // The splice's size is computed before anything is allocated and
@@ -3356,6 +3531,14 @@ mod tests {
             matches!(err, ReplaceError::OutputOverCeiling { requested } if requested == MAX_OUTPUT_BYTES + 1),
             "ceiling+1 must name the refused size: {err}"
         );
+        // The uniform compiled spelling shares the ceiling exactly.
+        let cp = compiled(&["a"]);
+        let all_err = cp.replace_all(&text, "b").unwrap_err();
+        assert!(
+            matches!(all_err, ReplaceError::OutputOverCeiling { requested } if requested == MAX_OUTPUT_BYTES + 1),
+            "replace_all ceiling+1 must name the refused size: {all_err}"
+        );
+        assert_eq!(err.to_string(), all_err.to_string());
     }
 
     #[test]
@@ -3559,7 +3742,7 @@ mod tests {
     #[test]
     fn multi_key_replace_enforces_the_output_ceiling() {
         // Two distinct keys force the general Aho-Corasick splice lane
-        // (`scan_replace`), exercising its size pass, ceiling refusal,
+        // (`scan_replace_with`), exercising its size pass, ceiling refusal,
         // and `try_reserve` splice on both free and compiled entry points.
         let text = "ab".repeat(500);
         let big = "x".repeat(40_000);
@@ -3581,6 +3764,19 @@ mod tests {
             "unexpected compiled error: {compiled_err}"
         );
         assert_eq!(err.to_string(), compiled_err.to_string());
+        let all_err = cp.replace_all(&text, big.as_str()).unwrap_err();
+        assert!(
+            matches!(all_err, ReplaceError::OutputOverCeiling { requested } if requested == expected_requested),
+            "unexpected replace_all error: {all_err}"
+        );
+        // The refusal is operation-neutral: one message for every replace
+        // spelling, naming neither operation.
+        assert_eq!(err.to_string(), all_err.to_string());
+        assert!(
+            !all_err.to_string().contains("replace_many")
+                && !all_err.to_string().contains("replace_all"),
+            "the ceiling message names an operation: {all_err}"
+        );
 
         // Sub-ceiling multi-key splice exercises `try_reserve` and output assembly.
         let small = "z".repeat(64);
@@ -3591,7 +3787,7 @@ mod tests {
 
     #[test]
     fn multi_key_replace_is_exact_at_the_output_ceiling_boundary() {
-        // Two distinct active keys force `scan_replace` (the Aho-Corasick lane)
+        // Two distinct active keys force `scan_replace_with` (the Aho-Corasick lane)
         // at both exact boundary points: `== MAX_OUTPUT_BYTES` succeeds and
         // `== MAX_OUTPUT_BYTES + 1` is refused on both free and compiled entry
         // points.
@@ -4425,7 +4621,7 @@ mod tests {
 
     /// The test-side splice of a match list: gaps verbatim, each span replaced
     /// by its pattern's value — or, with `mask`, by the pinned mask rule, so
-    /// both replace spellings' answers can be re-derived from the oracle's
+    /// the map-based replace spellings' answers can be re-derived from the oracle's
     /// spans.
     fn splice_spans(
         text: &str,

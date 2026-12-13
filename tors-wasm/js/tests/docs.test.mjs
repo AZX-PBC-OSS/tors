@@ -44,6 +44,31 @@ test("docs built-in scrubbers return their documented outputs", () => {
   );
 });
 
+test("docs builtin namespace presets select a whole family as one rule", () => {
+  const family = CompiledRedactor.fromRules([
+    Rule.builtin("log", "log:all"),
+    Rule.builtin("secrets", "secret:all"),
+    Rule.builtin("pii", "pii:all", { allowExact: ["public@example.com"] }),
+  ]);
+  try {
+    assert.equal(
+      family.scrub("Bearer status-secret card 4111111111111111"),
+      "Bearer *** card ***",
+    );
+  } finally {
+    family.free();
+  }
+
+  const preset = CompiledRedactor.fromRules([Rule.builtin("family", "log:all")]);
+  try {
+    const divergent = "https://u:p@h\\nDETAIL:secret";
+    assert.equal(preset.scrub(divergent), "https://******");
+    assert.equal(scrubLogText(divergent, "all"), "https://***");
+  } finally {
+    preset.free();
+  }
+});
+
 test("docs log-text opt-in lanes and their compiled builtins match runtime behavior", () => {
   assert.equal(
     scrubLogText("connect postgres://worker@db.internal:5432/prod", ["uri_userinfo_full"]),
@@ -99,6 +124,20 @@ test("docs rule exemption and kv option examples match runtime behavior", () => 
     );
   } finally {
     exempting.free();
+  }
+});
+
+test("docs literals rule examples match runtime behavior", () => {
+  const known = CompiledRedactor.fromRules([
+    Rule.literals("known", ["cg-secret-one", "cg-secret-two"], { caseInsensitive: true }),
+    Rule.literals("nested", ["foo", "foo_bar"], { allowExact: ["foo_bar"] }),
+  ]);
+  try {
+    assert.equal(known.scrub("CG-SECRET-ONE and cg-secret-two"), "*** and ***");
+    assert.equal(known.scrub("foo_bar"), "***_bar");
+    assert.equal(known.scrub("nothing here"), "nothing here");
+  } finally {
+    known.free();
   }
 });
 

@@ -75,7 +75,7 @@ use crate::error::{CoreError, ErrorCode};
 use crate::offsets;
 
 /// The rule kinds, in documentation order.
-const RULE_KIND_NAMES: &[&str] = &["builtin", "prefix", "segment", "context", "kv"];
+const RULE_KIND_NAMES: &[&str] = &["builtin", "prefix", "segment", "context", "kv", "literals"];
 /// The segment kinds, in documentation order.
 const SEGMENT_KIND_NAMES: &[&str] = &["literal", "run", "delimited", "repeat"];
 /// The replacement modes, in documentation order.
@@ -149,9 +149,10 @@ impl Fields {
 
     /// A `bool` field that refuses an explicit `null`; an absent field is
     /// `false`. Every other boolean in the spec reads `null` as "use the
-    /// default"; `allow_case_insensitive` is the one field whose absence is a
-    /// stated default and whose `null` is a config error, so a document cannot
-    /// silently drop an exemption's case folding.
+    /// default"; `allow_case_insensitive` and a `literals` rule's
+    /// `case_insensitive` are the fields whose absence is a stated default and
+    /// whose `null` is a config error, so a document cannot silently drop an
+    /// exemption's case folding or a literal's.
     fn take_strict_bool(&mut self, key: &str) -> Result<bool, CoreError> {
         match self.take(key) {
             None => Ok(false),
@@ -495,7 +496,8 @@ fn rule(value: Value, default_replace: &Replace) -> Result<RuleSpec, CoreError> 
             let spec = fields.required_str("builtin", "a builtin rule")?;
             let builtin = BuiltinRule::parse(&spec).ok_or_else(|| {
                 CoreError::invalid_rule(format!(
-                    "builtin must be 'log:<rule>', 'secret:<rule>' or 'pii:<rule>' naming a known rule, not {spec:?}"
+                    "builtin must name a known rule ('log:<rule>', 'secret:<rule>' or 'pii:<rule>') or one of ({}), not {spec:?}",
+                    BuiltinRule::preset_specs_quoted()
                 ))
             })?;
             RuleSpecKind::Builtin { builtin }
@@ -611,6 +613,18 @@ fn rule(value: Value, default_replace: &Replace) -> Result<RuleSpec, CoreError> 
                 preserve_key: fields.take_bool("preserve_key", true)?,
             }
         }
+        "literals" => RuleSpecKind::Literals {
+            literals: fields.take_names("literals", ctx)?.unwrap_or_default(),
+            // `null` here is a config error, not a default: silently reading
+            // it as `false` would stop matching a differently-cased literal.
+            case_insensitive: fields.take_strict_bool("case_insensitive")?,
+            left: fields
+                .take_opt_with("left_boundary", boundary)?
+                .unwrap_or(Boundary::None),
+            right: fields
+                .take_opt_with("right_boundary", boundary)?
+                .unwrap_or(Boundary::None),
+        },
         other => {
             return Err(CoreError::invalid_rule(format!(
                 "kind must be one of ({}), not {other:?}",

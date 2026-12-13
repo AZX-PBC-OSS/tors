@@ -919,6 +919,142 @@ def test_builtin_rule_invokes_each_namespace_atomically() -> None:
         tors.CompiledRedactor([{"kind": "builtin", "name": "x", "builtin": "nope:x"}])
 
 
+@pytest.mark.parametrize(
+    ("spec", "text", "expected"),
+    [
+        ("log:default", "https://u:pw@h?token=x", "https://u:***@h?token=***"),
+        ("log:all", "Bearer status-secret", "Bearer ***"),
+        ("secret:default", "key AKIAABCDEFGHIJKLMNOP", "key ***"),
+        (
+            "secret:all",
+            "commit 0123456789abcdef0123456789abcdef01234567",
+            "commit ***",
+        ),
+        ("pii:default", "mail a@b.co now", "mail *** now"),
+        ("pii:structured", "card 4111111111111111", "card ***"),
+        ("pii:all", "mail a@b.co card 4111111111111111", "mail *** card ***"),
+    ],
+)
+def test_builtin_presets_redact_their_family_as_one_rule(
+    spec: str, text: str, expected: str
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("family", spec, label="family label")]
+    )
+    # A preset is ONE rule against the rule budget, and every match carries its
+    # caller-supplied identity.
+    assert len(redactor) == 1
+    report = redactor.scrub_report(text)
+    assert report["text"] == expected
+    assert report["counts"] == {"family": len(report["spans"])}
+    assert all(
+        span["rule"] == "family" and span["label"] == "family label"
+        for span in report["spans"]
+    )
+
+
+def test_a_builtin_preset_counts_once_against_the_rule_budget() -> None:
+    # A preset is one rule, so the 256-rule budget is measured in selected
+    # families, not in the rules each family expands to.
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin(f"r{index}", "log:default") for index in range(256)]
+    )
+    assert len(redactor) == 256
+    with pytest.raises(ValueError, match="at most 256"):
+        tors.CompiledRedactor(
+            [tors.Rule.builtin(f"r{index}", "log:default") for index in range(257)]
+        )
+
+
+def test_builtin_preset_allowlists_and_refusals() -> None:
+    exempting = tors.CompiledRedactor(
+        [tors.Rule.builtin("bearer", "log:all", allow_prefixes=["public-"])]
+    )
+    assert (
+        exempting.scrub(
+            "Bearer public-token-1234567890 Bearer secret-token-1234567890"
+        )
+        == "Bearer public-token-1234567890 Bearer ***"
+    )
+    folded = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "bearer",
+                "log:all",
+                allow_exact=["TRUSTED-token-1234567890"],
+                allow_case_insensitive=True,
+            )
+        ]
+    )
+    assert (
+        folded.scrub("Bearer trusted-token-1234567890")
+        == "Bearer trusted-token-1234567890"
+    )
+    # Every invented alias is refused, and the message names the accepted set.
+    for alias in (
+        "log:none",
+        "secret:none",
+        "pii:none",
+        "default",
+        "all",
+        "log:structured",
+        "secret:structured",
+    ):
+        with pytest.raises(ValueError) as exc_info:
+            tors.CompiledRedactor([tors.Rule.builtin("x", alias)])
+        message = str(exc_info.value)
+        for preset in (
+            "log:default",
+            "log:all",
+            "secret:default",
+            "secret:all",
+            "pii:default",
+            "pii:structured",
+            "pii:all",
+        ):
+            assert preset in message, (alias, preset, message)
+    # A builtin still refuses a validator and a capture-only replacement.
+    with pytest.raises(ValueError, match="validator"):
+        tors.CompiledRedactor(
+            [
+                {
+                    "kind": "builtin",
+                    "name": "x",
+                    "builtin": "log:all",
+                    "validator": "has_digit",
+                }
+            ]
+        )
+    with pytest.raises(ValueError, match="mask_capture"):
+        tors.CompiledRedactor(
+            [tors.Rule.builtin("x", "log:all", replace=tors.Replace.mask_capture())]
+        )
+
+
+def test_an_exempt_longer_card_does_not_hide_a_shorter_valid_card() -> None:
+    text = "4111 1111 1111 1111 003"
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("family", "pii:structured", allow_exact=[text])]
+    )
+
+    assert redactor.scrub(text) == "*** 003"
+    assert redactor.find_spans(text) == [
+        {"start": 0, "end": 19, "rule": "family", "label": "family"}
+    ]
+    assert redactor.contains(text) is True
+
+
+def test_log_preset_scans_once_where_the_chain_iterates() -> None:
+    # The preset scans the original text once, so the userinfo mask and the
+    # escaped-newline DETAIL deletion are two adjacent spans and each gets its
+    # own replacement; `scrub_log_text` masks the userinfo first and its next
+    # round deletes the remainder. `docs/api.md` documents the divergence.
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("family", "log:all")])
+    divergent = "https://u:p@h\\nDETAIL:secret"
+    assert redactor.scrub(divergent) == "https://******"
+    assert tors.scrub_log_text(divergent, rules="all") == "https://***"
+
+
 def test_builtin_auth_headers_applies_the_guarded_bare_scheme_contract() -> None:
     redactor = tors.CompiledRedactor(
         [{"kind": "builtin", "name": "auth", "builtin": "log:auth_headers"}]
@@ -1226,6 +1362,36 @@ def test_log_builtins_match_the_scrub_chain_on_composite_text(
             )
 
 
+@pytest.mark.parametrize(
+    "allow_exact",
+    [(), ("status-secret", "ab1234")],
+    ids=["unfiltered", "with-exemptions"],
+)
+@given(pieces=_COMPOSITE_LOG_TEXT)
+@settings(max_examples=100, deadline=None)
+def test_log_all_preset_matches_its_expanded_builtin_rules(
+    pieces: list[str], allow_exact: tuple[str, ...]
+) -> None:
+    """The fused preset and its individual rules resolve the same spans."""
+    text = "".join(pieces)
+    preset = tors.CompiledRedactor(
+        [tors.Rule.builtin("family", "log:all", allow_exact=allow_exact)]
+    )
+    expanded = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(name, f"log:{name}", allow_exact=allow_exact)
+            for name in tors.LOG_RULES_ALL
+        ]
+    )
+
+    assert preset.scrub(text) == expanded.scrub(text), text
+    preset_spans = preset.find_spans(text)
+    expanded_spans = expanded.find_spans(text)
+    assert [(s["start"], s["end"]) for s in preset_spans] == [
+        (s["start"], s["end"]) for s in expanded_spans
+    ], text
+
+
 def test_composite_log_builtins_single_pass_diverges_from_ordered_chain() -> None:
     # Documented contract (`docs/api.md` "Single-pass execution (`log:*` rules)"):
     # `CompiledRedactor` scans the original text independently per builtin and
@@ -1338,6 +1504,204 @@ def test_builtin_cookie_headers_redacts_cookie_values_and_preserves_prose() -> N
         assert redactor.scrub(text) is text, text
 
 
+# --- the literals rule -----------------------------------------------------
+
+
+def test_literals_rule_matches_a_runtime_set_of_strings() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.literals("known", ["alpha-secret", "beta-secret"])]
+    )
+    text = "x alpha-secret y beta-secret z"
+    assert redactor.scrub(text) == "x *** y *** z"
+    spans = [
+        {"start": 2, "end": 14, "rule": "known", "label": "known"},
+        {"start": 17, "end": 28, "rule": "known", "label": "known"},
+    ]
+    assert redactor.find_spans(text) == spans
+    assert redactor.scrub_report(text) == {
+        "text": "x *** y *** z",
+        "counts": {"known": 2},
+        "spans": spans,
+    }
+    assert redactor.contains(text) is True
+    assert redactor.contains("nothing here") is False
+    # A literal set is one rule, not one rule per spelling, so a set well past
+    # MAX_RULES still compiles and shares one automaton.
+    wide = tors.CompiledRedactor(
+        [tors.Rule.literals("known", [f"customer-{index}" for index in range(400)])]
+    )
+    assert wide.scrub("customer-399 customer-0") == "*** ***"
+
+
+def test_literals_present_each_start_longest_first() -> None:
+    """A literal nested inside a longer one is suppressed, not reported beside
+    it: each start is drained longest first, so the contained spelling never
+    becomes its own span."""
+    redactor = tors.CompiledRedactor([tors.Rule.literals("known", ["foo", "foo_bar"])])
+    assert redactor.find_spans("foo_bar", resolve_overlaps=False) == [
+        {"start": 0, "end": 7, "rule": "known", "label": "known"}
+    ]
+    assert redactor.scrub("foo_bar foo") == "*** ***"
+
+
+def test_a_rejected_longer_literal_does_not_hide_a_shorter_one() -> None:
+    allowed = tors.CompiledRedactor(
+        [tors.Rule.literals("known", ["foo", "foo_bar"], allow_exact=["foo_bar"])]
+    )
+    assert allowed.scrub("foo_bar") == "***_bar"
+    assert allowed.contains("foo_bar") is True
+    suffix_allowed = tors.CompiledRedactor(
+        [tors.Rule.literals("known", ["foo_bar", "bar"], allow_exact=["foo_bar"])]
+    )
+    assert suffix_allowed.scrub("foo_bar") == "foo_***"
+    assert suffix_allowed.contains("foo_bar") is True
+    validated = tors.CompiledRedactor(
+        [tors.Rule.literals("known", ["AB12", "ABCD"], validator="has_digit")]
+    )
+    assert validated.scrub("ABCD AB12") == "ABCD ***"
+    assert validated.contains("ABCD AB12") is True
+    assert validated.contains("ABCD") is False
+
+
+def test_literals_allow_prefixes_fold_independently_of_matching() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.literals(
+                "known",
+                ["PublicSecret", "other"],
+                case_insensitive=True,
+                allow_prefixes=["public"],
+                allow_case_insensitive=True,
+            )
+        ]
+    )
+    assert redactor.scrub("publicsecret other") == "publicsecret ***"
+    assert redactor.contains("publicsecret") is False
+
+
+def test_literals_partial_overlaps_union_into_one_fail_closed_span() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.literals("known", ["foo_bar", "bar_baz"])]
+    )
+    assert redactor.scrub("foo_bar_baz") == "***"
+    assert redactor.find_spans("foo_bar_baz") == [
+        {"start": 0, "end": 11, "rule": "known", "label": "known"}
+    ]
+
+
+@given(
+    literals=st.lists(
+        st.sampled_from(["a", "aa", "aaa", "ab", "aba", "ba", "bab", "b", "_"]),
+        min_size=1,
+        max_size=5,
+        unique=True,
+    ),
+    text=st.text(alphabet=st.sampled_from(["a", "b", "_"]), max_size=12),
+)
+@settings(max_examples=200, deadline=None)
+def test_literals_match_a_naive_overlapping_reference(
+    literals: list[str], text: str
+) -> None:
+    candidates: list[tuple[int, int]] = []
+    for literal in literals:
+        start = text.find(literal)
+        while start >= 0:
+            candidates.append((start, start + len(literal)))
+            start = text.find(literal, start + 1)
+
+    survivors: list[tuple[int, int]] = []
+    covered = 0
+    for start, end in sorted(candidates, key=lambda span: (span[0], -span[1])):
+        if end > covered:
+            survivors.append((start, end))
+            covered = end
+
+    resolved: list[tuple[int, int]] = []
+    for start, end in survivors:
+        if resolved and start < resolved[-1][1]:
+            resolved[-1] = (resolved[-1][0], max(resolved[-1][1], end))
+        else:
+            resolved.append((start, end))
+    expected = text
+    for start, end in reversed(resolved):
+        expected = expected[:start] + "***" + expected[end:]
+
+    redactor = tors.CompiledRedactor([tors.Rule.literals("known", literals)])
+    assert redactor.find_spans(text, resolve_overlaps=False) == [
+        {"start": start, "end": end, "rule": "known", "label": "known"}
+        for start, end in survivors
+    ]
+    assert redactor.scrub(text) == expected
+    assert redactor.contains(text) is bool(survivors)
+
+
+def test_literals_boundaries_and_ascii_case_folding() -> None:
+    token = tors.CompiledRedactor(
+        [
+            tors.Rule.literals(
+                "known", ["secret"], left_boundary="token", right_boundary="token"
+            )
+        ]
+    )
+    assert token.scrub("secret secretive xsecret secret-suffix") == (
+        "*** secretive xsecret secret-suffix"
+    )
+    excluded = tors.CompiledRedactor(
+        [
+            tors.Rule.literals(
+                "known", ["42"], left_boundary={"exclude": {"chars": "0123456789x"}}
+            )
+        ]
+    )
+    assert excluded.scrub("142 42 x42") == "142 *** x42"
+    nested_boundary = tors.CompiledRedactor(
+        [tors.Rule.literals("known", ["foo", "foo-bar"], right_boundary="word")]
+    )
+    assert nested_boundary.scrub("foo-barx") == "***-barx"
+    folded = tors.CompiledRedactor(
+        [tors.Rule.literals("known", ["TeSt", "vÉ"], case_insensitive=True)]
+    )
+    assert folded.scrub("test TEST vé VÉ") == "*** *** vé ***"
+
+
+def test_literals_rule_honours_label_replacement_and_staging() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.literals(
+                "known",
+                ["alpha-secret"],
+                label="known secret",
+                replace=tors.Replace.literal("[known]"),
+            )
+        ]
+    )
+    assert redactor.scrub("alpha-secret") == "[known]"
+    assert redactor.scrub_report("alpha-secret") == {
+        "text": "[known]",
+        "counts": {"known": 1},
+        "spans": [{"start": 0, "end": 12, "rule": "known", "label": "known secret"}],
+    }
+    # A staged literal rule scans the previous stage's output like any rule.
+    staged = tors.CompiledRedactor(
+        [
+            tors.Rule.kv("kv", ["password"], replace="<token>"),
+            tors.Rule.literals("known", ["<token>"], replace="[known]", stage=1),
+        ]
+    )
+    assert staged.scrub("password=x") == "password=[known]"
+
+
+def test_literals_are_detected_through_an_evasion_fold() -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.literals("known", ["alphasecret"])])
+    text = "alpha\u200bsecret"
+    assert redactor.scrub(text) == text
+    assert redactor.scrub_folded(text, mode="ascii_printable") == "***"
+    assert redactor.contains_folded(text, mode="ascii_printable") is True
+    assert redactor.find_spans_folded(text, mode="ascii_printable") == [
+        {"start": 0, "end": 12, "rule": "known", "label": "known"}
+    ]
+
+
 # --- the builders ----------------------------------------------------------
 
 
@@ -1434,6 +1798,22 @@ def test_builders_produce_the_direct_mapping_schema() -> None:
     assert tors.Rule.kv("k", ["password"])["case_fold"] == "ascii"
     assert tors.Rule.kv("k", ["password"])["split_camel_case"] is False
     assert tors.Rule.kv("k", ["password"])["separator_equivalence"] is False
+    assert tors.Rule.literals("l", ["alpha-secret"]) == {
+        "kind": "literals",
+        "name": "l",
+        "literals": ["alpha-secret"],
+        "case_insensitive": False,
+        "left_boundary": "none",
+        "right_boundary": "none",
+        "validator": None,
+        "allow_prefixes": [],
+        "allow_exact": [],
+        "allow_case_insensitive": False,
+        "label": None,
+        "priority": 0,
+        "stage": 0,
+        "replace": None,
+    }
     assert tors.Seg.digits(4, 8) == {
         "kind": "run",
         "charset": "digits",
@@ -1484,6 +1864,15 @@ def test_builders_produce_the_direct_mapping_schema() -> None:
             tors.Rule.builtin("b", "log:jwt_tokens", stage=2),
             {"kind": "builtin", "name": "b", "builtin": "log:jwt_tokens", "stage": 2},
         ),
+        (
+            tors.Rule.literals("l", ["alpha-secret"], left_boundary="token"),
+            {
+                "kind": "literals",
+                "name": "l",
+                "literals": ["alpha-secret"],
+                "left_boundary": "token",
+            },
+        ),
     ],
 )
 def test_builder_and_direct_spec_are_interchangeable(
@@ -1502,6 +1891,7 @@ def test_builder_and_direct_spec_are_interchangeable(
     ("build", "param"),
     [
         (lambda value: tors.Rule.prefix("p", value), "prefixes"),
+        (lambda value: tors.Rule.literals("l", value), "literals"),
         (lambda value: tors.Rule.segment("s", value), "segments"),
         (lambda value: tors.Rule.context("c", value, [tors.Seg.digits(4)]), "phrases"),
         (lambda value: tors.Rule.context("c", ["dob"], value), "value_segments"),
@@ -3998,6 +4388,7 @@ def test_surrogates_in_config_specs_are_still_refused() -> None:
         {"kind": "prefix", "name": "x", "prefixes": [surrogate], "min_tail": 4},
         {"kind": "prefix", "name": "x", "prefixes": ["sk-"], "min_tail": 4, "validator": surrogate},
         {"kind": "segment", "name": "x", "segments": [{"kind": "literal", "value": surrogate}]},
+        {"kind": "literals", "name": "x", "literals": [surrogate]},
         {"kind": "prefix", "name": "x", "prefixes": ["sk-"], "min_tail": 4, "replace": surrogate},
         {
             "kind": "prefix",
@@ -4027,6 +4418,47 @@ def test_surrogates_in_config_specs_are_still_refused() -> None:
         tors.CompiledRedactor(
             [{"kind": "prefix", "name": "x", "prefixes": ["sk-"], surrogate: "x"}]
         )
+
+
+def test_literals_specs_fail_closed() -> None:
+    for spec in [
+        {"kind": "literals", "name": "known", "literals": []},
+        {"kind": "literals", "name": "known", "literals": ["a", ""]},
+        {"kind": "literals", "name": "known", "literals": None},
+    ]:
+        with pytest.raises(ValueError):
+            tors.CompiledRedactor([spec])
+    # An explicit null for the case flag is a config error, not a default:
+    # silently reading it as False would stop matching a differently-cased
+    # literal.
+    with pytest.raises(TypeError, match="case_insensitive must be a bool"):
+        tors.CompiledRedactor(
+            [{"kind": "literals", "name": "known", "literals": ["a"], "case_insensitive": None}]
+        )
+    # The set is not a bare string: `list("abc")` would be three one-letter
+    # literals.
+    with pytest.raises(TypeError):
+        tors.CompiledRedactor([{"kind": "literals", "name": "known", "literals": "abc"}])
+    # No capture, so a capture-preserving replacement is refused.
+    with pytest.raises(ValueError, match="mask_capture"):
+        tors.CompiledRedactor(
+            [
+                {
+                    "kind": "literals",
+                    "name": "known",
+                    "literals": ["a"],
+                    "replace": {"mode": "mask_capture"},
+                }
+            ]
+        )
+
+
+def test_literals_are_charged_before_deduplication() -> None:
+    long = "a" * 40_000
+    with pytest.raises(ValueError, match="budget"):
+        tors.CompiledRedactor([tors.Rule.literals("known", [long, long])])
+    single = tors.CompiledRedactor([tors.Rule.literals("known", [long])])
+    assert single.scrub(long) == "***"
 
 
 def test_compile_budgets_are_enforced() -> None:
@@ -4141,12 +4573,14 @@ def test_builder_sequence_copy_has_the_same_unbounded_batch_backstop() -> None:
         tors.Rule.prefix("p", ["sk-"] * 100_001)
 
 
-# --- allowlists and kv key-matching options --------------------------------
+# --- allowlists, kv key-matching options, and the parity matrix ------------
 
 # The shared cross-surface parity matrix for rule allowlists (`kv` and
-# `builtin` rules) and `kv` key-matching options, plus their spec refusals.
-# One portable document, consumed unchanged by the Rust core tests, the WASM
-# Rust tests, and the built package's JS tests.
+# `builtin` rules), `kv` key-matching options, `literals` sets, namespace
+# preset builtins, and the wider scan expectations a combined pipeline
+# carries, plus their spec refusals. One portable document, consumed unchanged
+# by the Rust core tests, the WASM Rust tests, and the built package's JS
+# tests.
 REDACTOR_RULE_PARITY = json.loads(
     (Path(__file__).parent / "redactor_rule_parity.json").read_text(encoding="utf-8")
 )
@@ -4155,7 +4589,28 @@ REDACTOR_RULE_PARITY = json.loads(
 @pytest.mark.parametrize("case", REDACTOR_RULE_PARITY["cases"], ids=lambda case: case["name"])
 def test_rules_match_the_cross_surface_parity_matrix(case: dict) -> None:
     redactor = tors.CompiledRedactor(case["rules"])
-    assert redactor.scrub(case["text"]) == case["scrub"], case["name"]
+    text = case["text"]
+    scrubbed = redactor.scrub(text)
+    assert scrubbed == case["scrub"], case["name"]
+    # A combined case carries the wider scan expectations; each one is asserted
+    # when present, so a surface that wires only the plain scrub cannot pass
+    # the document.
+    if "contains" in case:
+        assert redactor.contains(text) is case["contains"], case["name"]
+    if "spans" in case:
+        assert redactor.find_spans(text) == case["spans"], case["name"]
+    if "report_counts" in case:
+        report = redactor.scrub_report(text)
+        assert report["text"] == scrubbed, case["name"]
+        assert report["counts"] == case["report_counts"], case["name"]
+        assert report["spans"] == case["spans"], case["name"]
+    if "scrub_folded" in case:
+        mode = case["fold_mode"]
+        folded = redactor.scrub_folded(text, mode=mode)
+        assert folded == case["scrub_folded"], case["name"]
+        assert redactor.contains_folded(text, mode=mode) is case["contains_folded"], case["name"]
+        folded_spans = redactor.find_spans_folded(text, mode=mode)
+        assert folded_spans == case["spans_folded"], case["name"]
 
 
 @pytest.mark.parametrize(
@@ -4175,15 +4630,16 @@ def test_rules_refuse_the_cross_surface_parity_matrix(case: dict) -> None:
     [
         tors.Rule.builtin("b", "log:jwt_tokens"),
         tors.Rule.prefix("p", ["sk-"]),
+        tors.Rule.literals("l", ["alpha-secret"]),
         tors.Rule.segment("s", [tors.Seg.literal("a")]),
         tors.Rule.context("c", ["dob"], [tors.Seg.digits(8)]),
         tors.Rule.kv("k", ["password"]),
     ],
-    ids=["builtin", "prefix", "segment", "context", "kv"],
+    ids=["builtin", "prefix", "literals", "segment", "context", "kv"],
 )
 def test_every_rule_builder_emits_the_allowlist_options(rule: dict[str, object]) -> None:
-    """All five rule kinds carry the exemption fields, so a rule that needs
-    one is not confined to four of the five builders."""
+    """Every rule kind carries the exemption fields, so a rule that needs one
+    is not confined to a subset of the builders."""
     assert rule["allow_prefixes"] == []
     assert rule["allow_exact"] == []
     assert rule["allow_case_insensitive"] is False

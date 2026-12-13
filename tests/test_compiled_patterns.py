@@ -27,7 +27,10 @@ pattern set, every pattern paired with a value and no others, because a
 key the automaton cannot match could never be honored and a pattern with
 no value could never be spliced; in the default case-sensitive mode the
 exact set is what makes ``cp.replace_many(text, m) ==
-tors.replace_many(text, m)`` hold by construction.
+tors.replace_many(text, m)`` hold by construction. ``replace_all`` takes
+no dict: it is pinned against ``replace_many`` with one uniform value for
+every pattern, across the whole option matrix and the free spelling's own
+semantic crux rows.
 
 ``word_boundaries`` has no free-function twin to diff against, so that
 section brings its own brute-force oracle: a leftmost-longest scan over the
@@ -313,7 +316,7 @@ def test_replace_parity_over_the_tiny_alphabet_sweep() -> None:
     dict over the keys ``{"a", "ab", "b"}`` with values from
     ``{"X", "", "ba"}`` (64 dicts including the empty one) crossed with
     every text over ``{"a", "b"}`` up to length 5 (63 texts), each key set
-    compiled once, both replace spellings against their free twins, no
+    compiled once, the map-based replace spellings against their free twins, no
     sampling at all."""
     keys = ["a", "ab", "b"]
     values = ["X", "", "ba"]
@@ -332,6 +335,149 @@ def test_replace_parity_over_the_tiny_alphabet_sweep() -> None:
             assert cp.replace_many_masked(text, replacements) == replace_many_masked(
                 text, replacements
             )
+
+
+# --- The uniform replacement spelling ------------------------------------------------
+
+
+class TestReplaceAll:
+    """``replace_all`` is ``replace_many`` with one value for every compiled
+    pattern: the same scan, options, splice, never-rescan rule, and identity
+    contract without a per-call replacements dict. A uniform map is therefore
+    its oracle (the option matrix included), with the splice's semantic crux
+    pinned from the free spelling's own rows."""
+
+    @pytest.mark.parametrize(
+        ("patterns", "text", "replacement", "expected"),
+        [
+            (["cat", "catalogue"], "the catalogue sat", "[X]", "the [X] sat"),
+            (["aa"], "aaaa", "b", "bb"),
+            (["an"], "banana", "", "ba"),
+            (["cat"], "a cat sat", "X", "a X sat"),
+            (["a"], "a", "ba", "ba"),
+            (["京都", "東京"], "京都東京京都", "T", "TTT"),
+            (["xyz"], "nothing here", "X", "nothing here"),
+            ([], "anything at all", "X", "anything at all"),
+        ],
+        ids=[
+            "longest-at-same-start",
+            "resume-at-match-end",
+            "deletion",
+            "single-pattern",
+            "no-rescan-of-output",
+            "cjk-two-keys",
+            "no-matches",
+            "empty-fixture",
+        ],
+    )
+    def test_the_splice_semantics_are_pinned(
+        self, patterns: list[str], text: str, replacement: str, expected: str
+    ) -> None:
+        cp = CompiledPatterns(patterns)
+        assert cp.replace_all(text, replacement) == expected
+        # The default-option free twin over a uniform map answers the same,
+        # so the pinned rows and the two implementations agree.
+        assert cp.replace_all(text, replacement) == replace_many(
+            text, dict.fromkeys(patterns, replacement)
+        )
+
+    @pytest.mark.parametrize(
+        "options",
+        _OPTION_COMBINATIONS,
+        ids=[
+            "case-sensitive",
+            "ascii-insensitive",
+            "unicode-insensitive",
+            "word-boundaries",
+            "ascii-insensitive+word-boundaries",
+            "unicode-insensitive+word-boundaries",
+        ],
+    )
+    def test_parity_with_a_uniform_replacement_map_across_options(
+        self, options: _PatternOptions
+    ) -> None:
+        cases = [
+            (["cat", "catalogue"], "the CATALOGUE catalogue cat"),
+            (["İstanbul", "Ⱥ"], "İSTANBUL xȺy İstanbul"),
+            (["budget", "budget workshop"], "budget workshopper a budget workshop"),
+            (["C++"], "C++17 use C++ here"),
+            (["a"], ""),
+        ]
+        replacement = "[X]"
+        for patterns, text in cases:
+            cp = CompiledPatterns(patterns, **options)
+            context = f"options {options!r}, patterns {patterns!r} over {text!r}"
+            uniform = dict.fromkeys(patterns, replacement)
+            assert cp.replace_all(text, replacement) == cp.replace_many(text, uniform), context
+            if not options:
+                assert cp.replace_all(text, replacement) == replace_many(text, uniform), context
+
+    def test_duplicate_and_case_equivalent_patterns_share_the_uniform_replacement(self) -> None:
+        assert CompiledPatterns(["cat", "cat"]).replace_all("cat cat", "X") == "X X"
+        folded = CompiledPatterns(["Cat", "cat"], case_insensitive=True)
+        assert folded.replace_all("CAT cat", "X") == "X X"
+
+    def test_identity_lanes_return_the_input_object(self) -> None:
+        cp = CompiledPatterns(["cat", "catalogue"])
+        text = "nothing to see here"
+        assert cp.replace_all(text, "X") is text
+        net_identity = "the cat sat"
+        assert cp.replace_all(net_identity, "cat") is net_identity
+        empty = CompiledPatterns([])
+        assert empty.replace_all(net_identity, "X") is net_identity
+        changed = cp.replace_all(net_identity, "dog")
+        assert changed == "the dog sat"
+        assert changed is not net_identity
+
+        # Identity compares the raw output, not a canonical folded pattern.
+        ascii_folded = "CAT"
+        assert CompiledPatterns(["Cat"], case_insensitive=True).replace_all(
+            ascii_folded, ascii_folded
+        ) is ascii_folded
+        unicode_folded = "İ"
+        assert CompiledPatterns(
+            ["İ"], case_insensitive=True, case_fold="unicode"
+        ).replace_all(unicode_folded, unicode_folded) is unicode_folded
+        bounded_text = "cat"
+        assert CompiledPatterns(["cat"], word_boundaries=True).replace_all(
+            bounded_text, bounded_text
+        ) is bounded_text
+
+    def test_the_options_apply_exactly_as_replace_many(self) -> None:
+        # The boundary hides a longer candidate that the boundary-valid
+        # shorter one replaces, and both folding modes match through their
+        # canonical form.
+        bounded = CompiledPatterns(["budget", "budget workshop"], word_boundaries=True)
+        assert bounded.replace_all("budget workshopper", "B") == "B workshopper"
+        ascii_folded = CompiledPatterns(["Cat"], case_insensitive=True)
+        assert ascii_folded.replace_all("a CAT and a Cat", "X") == "a X and a X"
+        unicode_folded = CompiledPatterns(
+            ["İstanbul"], case_insensitive=True, case_fold="unicode"
+        )
+        assert unicode_folded.replace_all("iSTANBUL then İstanbul", "X") == "X then X"
+
+    @pytest.mark.parametrize(
+        "replacement",
+        [b"x", bytearray(b"x"), 123, None],
+        ids=["bytes", "bytearray", "int", "none"],
+    )
+    def test_non_str_replacement_raises_type_error(self, replacement: object) -> None:
+        cp = CompiledPatterns(["a"])
+        with pytest.raises(TypeError):
+            cp.replace_all("a", replacement)  # type: ignore[arg-type]
+
+    def test_the_output_ceiling_refuses_with_an_operation_neutral_message(self) -> None:
+        # 10,000 matches x a 100KB replacement is ~1GB of output from ~110KB
+        # of input: refused past the documented 32 MiB ceiling. The
+        # peak-memory half lives in tests/test_memory_spike_guards.py.
+        single = CompiledPatterns(["a"])
+        with pytest.raises(ValueError, match="ceiling") as excinfo:
+            single.replace_all("a" * 10_000, "y" * 100_000)
+        assert "replace_many" not in str(excinfo.value)
+        # The multi-key automaton lane shares the ceiling.
+        multi = CompiledPatterns(["a", "b"])
+        with pytest.raises(ValueError, match="ceiling"):
+            multi.replace_all("ab" * 500, "x" * 40_000)
 
 
 # --- The identity-return contract -----------------------------------------------------
@@ -551,8 +697,10 @@ class TestArgumentContract:
             with pytest.raises(UnicodeEncodeError):
                 list(empty.find_iter("abc\ud800"))
             assert cp.replace_many("x\ud800abc", {"abc": "***"}) == "x\ufffd***"
+            assert cp.replace_all("x\ud800abc", "***") == "x\ufffd***"
             assert cp.replace_many_masked("x\ud800abc", {"abc": ""}, "*") == "x\ufffd***"
             assert cp.replace_many("x\ud800y", {"abc": "***"}) == "x\ufffdy"
+            assert cp.replace_all("x\ud800y", "***") == "x\ufffdy"
         with pytest.raises(UnicodeEncodeError):
             CompiledPatterns(["abc\ud800"], case_insensitive=True)
 
@@ -577,6 +725,8 @@ class TestArgumentContract:
             cp.replace_many(not_str, {"ok": "x"})  # type: ignore[arg-type]
         with pytest.raises(TypeError):
             cp.replace_many_masked(not_str, {"ok": "x"})  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            cp.replace_all(not_str, "x")  # type: ignore[arg-type]
 
     @pytest.mark.parametrize(
         "not_dict",
@@ -900,7 +1050,7 @@ def test_unicode_case_insensitive_matches_the_folded_oracle(
 ) -> None:
     """The differential property: across an alphabet whose simple folds
     shrink, grow, and mix, every case-insensitive spelling agrees with the
-    independent folded oracle (find, count, iterator, both replace lanes)."""
+    independent folded oracle (find, count, iterator, all replace lanes)."""
     cp = CompiledPatterns(patterns, case_insensitive=True, case_fold="unicode")
     expected = _folded_reference_find(patterns, text)
     assert cp.find(text) == expected
@@ -908,6 +1058,8 @@ def test_unicode_case_insensitive_matches_the_folded_oracle(
     assert list(cp.find_iter(text)) == expected
     replacements = _canonical_replacements(patterns)
     assert cp.replace_many(text, replacements) == _folded_reference_replace(text, replacements)
+    uniform = {_simple_fold(pattern): "[X]" for pattern in patterns}
+    assert cp.replace_all(text, "[X]") == _folded_reference_replace(text, uniform)
     masked = cp.replace_many_masked(text, replacements, mask="#")
     assert masked == _folded_reference_replace(text, replacements, mask="#")
     assert len(masked) == len(text)
@@ -997,7 +1149,7 @@ def _splice_boundary_spans(
 ) -> str:
     """The test-side splice of a match list: gaps verbatim, each span replaced
     by its pattern's value — or, with ``mask``, by the pinned mask rule — so
-    both replace spellings' answers can be re-derived from the oracle's spans."""
+    every replace spelling's answer can be re-derived from the oracle's spans."""
     out: list[str] = []
     last = 0
     for start, end, pattern in matches:
@@ -1213,7 +1365,7 @@ class TestWordBoundaries:
     def test_the_deterministic_boundary_sweep_matches_the_oracle(self) -> None:
         """A fixed pseudo-random sweep over the boundary alphabet, crossed with
         pattern lists drawn from each text's own scalars: find, count, the
-        iterator, and both replace spellings against the brute-force oracle in
+        iterator, and all replace spellings against the brute-force oracle in
         all three folding modes."""
         _run_boundary_sweep(_identity_fold)
         _run_boundary_sweep(_ascii_lower, case_insensitive=True)
@@ -1268,6 +1420,9 @@ def _run_boundary_sweep(
         values = [replacements[fold(pattern)] for pattern in patterns]
         assert cp.replace_many(text, replacements) == _splice_boundary_spans(
             text, expected, values
+        ), context
+        assert cp.replace_all(text, "[X]") == _splice_boundary_spans(
+            text, expected, ["[X]"] * len(patterns)
         ), context
         masked = cp.replace_many_masked(text, replacements)
         assert masked == _splice_boundary_spans(text, expected, values, mask="*"), context
@@ -1532,6 +1687,9 @@ class TestOverlappingMatches:
             values = [replacements[fold(pattern)] for pattern in patterns]
             assert cp.replace_many(text, replacements) == _splice_boundary_spans(
                 text, expected, values
+            ), context
+            assert cp.replace_all(text, "[X]") == _splice_boundary_spans(
+                text, expected, ["[X]"] * len(patterns)
             ), context
             masked = cp.replace_many_masked(text, replacements)
             assert masked == _splice_boundary_spans(

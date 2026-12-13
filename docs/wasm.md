@@ -382,7 +382,8 @@ redactor.scrub("dob 02/29/2024");      // "dob ***"
 // the handle stays live for the calls below; release it as Disposal shows
 ```
 
-The five rule kinds are `builtin`, `prefix`, `segment`, `context`, and `kv`.
+The six rule kinds are `builtin`, `prefix`, `segment`, `context`, `kv`, and
+`literals`.
 The engine validates the spec at compile time — an unknown field, a value it
 cannot accept, or a mistyped enum is a `TorsError` before any text is scanned,
 never silently ignored. `fromJson` compiles the raw JSON document, the shape a
@@ -405,6 +406,37 @@ try {
   // "connect postgres://***@db.internal:5432/prod with Bearer ***"
 } finally {
   worker.free();
+}
+```
+
+A namespace preset selects a whole rule family as one builtin: `log:default`,
+`log:all`, `secret:default`, `secret:all`, `pii:default`, `pii:structured`,
+and `pii:all`. A preset counts as ONE rule against the rule budget, reports
+every match under its own `name` and `label`, and applies its allowlists and
+`replace` to each match. An invented alias (`log:none`, `secret:structured`,
+or the bare `default`) is an `invalid_rule` refusal whose message names the
+accepted set. A log preset scans the stage input once in `CompiledRedactor`'s
+single pass; it does not run `scrubLogText`'s ordered chain or its
+fixed-point rounds, so on `https://u:p@h\nDETAIL:secret` (an escaped
+newline) the `log:all` preset splices the adjacent userinfo and DETAIL spans
+and answers `https://******`, where `scrubLogText(text, "all")` masks the
+userinfo first and then deletes the remainder, answering `https://***`.
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule } from "@azx-pbc/tors/builders";
+
+const family = CompiledRedactor.fromRules([
+  Rule.builtin("log", "log:all"),
+  Rule.builtin("secrets", "secret:all"),
+  Rule.builtin("pii", "pii:all", { allowExact: ["public@example.com"] }),
+]);
+
+try {
+  family.scrub("Bearer status-secret card 4111111111111111");
+  // "Bearer *** card ***"
+} finally {
+  family.free();
 }
 ```
 
@@ -450,6 +482,31 @@ For legacy compatibility, ASCII folding without `separatorEquivalence` reads
 the left-boundary `separators` literally; Unicode folding or separator
 equivalence uses the shared folded separator set.
 
+`Rule.literals` compiles a runtime set of literal strings into one automaton,
+so a set of known secrets or hostnames is one rule rather than one rule per
+spelling. Each entry must be non-empty, the set is charged against the 64 KiB
+spec budget as written, and a literal rule defines no capture (so
+`Replace.maskCapture()` is refused on it). `caseInsensitive` folds ASCII
+letters only, and its explicit `null` is an `invalid_spec` refusal. A shorter
+literal nested inside a longer one is suppressed at the same start, and an
+allowlisted or validator-rejected longer literal never hides it:
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule } from "@azx-pbc/tors/builders";
+
+const known = CompiledRedactor.fromRules([
+  Rule.literals("known", ["cg-secret-one", "cg-secret-two"], { caseInsensitive: true }),
+  Rule.literals("nested", ["foo", "foo_bar"], { allowExact: ["foo_bar"] }),
+]);
+try {
+  known.scrub("CG-SECRET-ONE and cg-secret-two"); // "*** and ***"
+  known.scrub("foo_bar");                          // "***_bar"
+} finally {
+  known.free();
+}
+```
+
 The report twin returns the redacted text, per-rule counts, and UTF-16 spans;
 `findSpans`, `contains`, `scrubFolded`, `containsFolded`, and `findSpansFolded`
 cover the questions short of a full scrub:
@@ -472,8 +529,8 @@ the fold reveals. Each lane validates the bytes it scanned, so a rule behind a
 checksum fires on the rejoined folded capture, while an allowlist is still
 judged on the original span. The folded allowlist exemption is per lane: for
 `segment` and `kv` rules an exempt region skips what is nested inside it within
-the folded lane, while for `prefix` and `context` rules an allowlist match skips
-only that candidate and leaves nested candidates of the same rule enumerable. A
+the folded lane, while for `builtin`, `prefix`, `context`, and `literals` rules an allowlist
+match skips only that candidate and leaves nested candidates of the same rule independently judged and enumerable. A
 folded exemption never suppresses a match the raw scan found on its own. `containsFolded(text,
 mode?, maxChars?, foldFullstop?)` is the same detection without the splice: it
 folds once and answers `true` as soon as one candidate survives, so it saves

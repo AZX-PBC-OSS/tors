@@ -2,7 +2,7 @@
 //! engine's public output contract on arbitrary text.
 //!
 //! The spec is generated from the fuzzer's bytes into the real `RuleSpec`
-//! vocabulary (all five kinds, the validator set, the replacement modes, both
+//! vocabulary (every rule kind, the validator set, the replacement modes, both
 //! boundary shapes, the key/quotation modes), so the compiler's validation
 //! surface is exercised too: a refusal must be a `RedactorError` carrying a
 //! message, never a panic.
@@ -46,13 +46,15 @@
 //!   resolves specifically to a spelling in `exact_keys` (exact-key
 //!   precedence).
 //!
-//! Fixed cells run each iteration as well: the **non-retriggering idempotence**
-//! lane, the checked `max_spans` budget (the exact count succeeds, one below it
-//! errors — never a silent truncation), the key-matcher agreement above, and
-//! the **input-cap** lane (the exact scalar count accepts, one fewer refuses
-//! under both policies, `LimitPolicy::Redact` answers only the bounded-work
-//! limits, and every span report refuses). The idempotence lane is
-//! deliberately scoped: a built-in log rule replacing with `***` and a literal
+//! Fixed cells run each iteration as well: the **assembled preset pipeline**
+//! (one literal rule beside all seven namespace presets in one redactor), the
+//! **non-retriggering idempotence** lane, the checked `max_spans` budget (the
+//! exact count succeeds, one below it errors; never a silent truncation), the
+//! key-matcher agreement above, and the **input-cap** lane (the exact scalar
+//! count accepts, one fewer refuses under both policies,
+//! `LimitPolicy::Redact` answers only the bounded-work limits, and every span
+//! report refuses). The idempotence lane is
+//! deliberately scoped: a built-in rule replacing with `***` and a literal
 //! placeholder that cannot contain its own marker are fixed points, while an
 //! arbitrary custom `Literal` replacement is not — `a -> aa` is a legal rule
 //! whose output legitimately matches again (the reference Python `re.sub`
@@ -159,9 +161,9 @@ fn kv_keys(case: &RuleCase) -> Vec<String> {
 
 fn build(case: &RuleCase, index: usize) -> RuleSpec {
     let name = format!("r{index}");
-    let mut spec = match case.kind % 5 {
+    let mut spec = match case.kind % 6 {
         0 => {
-            let builtins = [
+            let mut builtins = vec![
                 "log:uri_userinfo",
                 "log:uri_userinfo_full",
                 "log:bare_bearer",
@@ -172,6 +174,9 @@ fn build(case: &RuleCase, index: usize) -> RuleSpec {
                 "pii:contact_email",
                 "pii:credit_card",
             ];
+            // Every namespace preset rides alongside the individual builtins,
+            // from the engine's own list so the two cannot drift.
+            builtins.extend_from_slice(&BuiltinRule::PRESET_SPECS);
             let builtin = builtins[case.count as usize % builtins.len()];
             rule(
                 &name,
@@ -245,6 +250,25 @@ fn build(case: &RuleCase, index: usize) -> RuleSpec {
                 } else {
                     RedactTarget::Value
                 },
+            },
+        ),
+        4 => rule(
+            &name,
+            RuleSpecKind::Literals {
+                // A short literal that is also a suffix of the longer one, so
+                // the start-ordered longest-first enumeration and its
+                // containment suppression both run.
+                literals: vec![
+                    seed(&case.text, "secret123").to_owned(),
+                    format!(
+                        "{}-{}",
+                        seed(&case.chars, "sk-"),
+                        seed(&case.text, "secret123")
+                    ),
+                ],
+                case_insensitive: case.flag_b,
+                left: boundary(&case.chars, case.kind),
+                right: boundary(&case.chars, case.count),
             },
         ),
         _ => {
@@ -828,8 +852,8 @@ fn assert_idempotent(redactor: &CompiledRedactor, text: &str) {
     );
 }
 
-/// Non-retriggering configurations are fixed points: a built-in log rule
-/// masked to `***` and one literal placeholder that cannot contain its own
+/// Non-retriggering configurations are fixed points: a built-in rule masked
+/// to `***` and one literal placeholder that cannot contain its own
 /// marker. The widest userinfo mode re-matches the `***` userinfo it spliced
 /// (its span is still a candidate) but splices back to the same text, which
 /// [`CompiledRedactor::scrub`] normalizes to the borrow.
@@ -867,17 +891,54 @@ fn check_idempotence() {
             "log:bare_bearer",
             "curl -H 'Bearer status-secret' https://example.com",
         ),
+        ("log:all", "Bearer status-secret"),
+        (
+            "secret:all",
+            "commit 0123456789abcdef0123456789abcdef01234567",
+        ),
+        ("pii:all", "mail a@b.co card 4111111111111111"),
     ] {
         let spec = rule(
             "log",
             RuleSpecKind::Builtin {
-                builtin: BuiltinRule::parse(builtin).expect("a known log rule"),
+                builtin: BuiltinRule::parse(builtin).expect("a known builtin"),
             },
         );
         let redactor = CompiledRedactor::compile(vec![spec], None, None).expect("compiles");
         assert_idempotent(&redactor, text);
     }
     assert_idempotent(&placeholder, "a sk-abc12345 b");
+}
+
+/// The assembled pipeline: one literal rule beside all seven namespace presets
+/// in a single compiled redactor, over text carrying a shape from every family.
+/// The generated pairs exercise the kinds one at a time; this cell runs the
+/// fused log lanes, the preset selections, and the literal scanner together
+/// through every scan entry point [`check_one`] covers.
+fn check_combined_presets() {
+    let mut specs = vec![rule(
+        "tenant",
+        RuleSpecKind::Literals {
+            literals: vec!["tenant-secret".to_owned(), "secret-01".to_owned()],
+            case_insensitive: false,
+            left: Boundary::None,
+            right: Boundary::None,
+        },
+    )];
+    for (index, preset) in BuiltinRule::PRESET_SPECS.iter().enumerate() {
+        specs.push(rule(
+            &format!("preset{index}"),
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse(preset).expect("a listed preset parses"),
+            },
+        ));
+    }
+    check_one(
+        "tenant-secret-01 Bearer status-secret \
+         commit 0123456789abcdef0123456789abcdef01234567 \
+         mail a@b.co card 4111111111111111",
+        specs,
+    );
 }
 
 /// `CompiledKeyMatcher` under fuzzed option combinations: every registered key
@@ -1147,12 +1208,21 @@ fuzz_target!(|case: Case| {
     let first_keys = kv_keys(&case.first);
     let first_long_key = &first_keys[1];
     let first_long_shapes = format!("{first_long_key}=secret123 x{first_long_key}=secret123");
+    let first_literal_shapes = format!(
+        "{} {}-{} {}-{}",
+        seed(&case.first.text, "secret123"),
+        seed(&case.first.chars, "sk-"),
+        seed(&case.first.text, "secret123"),
+        seed(&case.second.chars, "sk-"),
+        seed(&case.second.text, "secret123"),
+    );
     let augmented = format!(
-        "{} {} {} {} sk-abcdefgh password=secret123 https://user:pass@host/p/a https://token@b/pa Bearer status-secret dob 42 \\\"password\\\": \\\"\\\" password=''",
+        "{} {} {} {} {} sk-abcdefgh password=secret123 https://user:pass@host/p/a https://token@b/pa Bearer status-secret dob 42 \\\"password\\\": \\\"\\\" password=''",
         case.text,
         seed(&case.first.text, "sk-"),
         seed(&case.second.text, "password"),
         first_long_shapes,
+        first_literal_shapes,
     );
 
     // `RuleSpec` is consumed by compile, so each text gets freshly built specs.
@@ -1164,6 +1234,7 @@ fuzz_target!(|case: Case| {
 
     check_max_spans();
     check_idempotence();
+    check_combined_presets();
     check_key_matcher(&case.keys);
     check_input_limits(case.text.as_str(), || vec![build(&case.first, 0)]);
 });

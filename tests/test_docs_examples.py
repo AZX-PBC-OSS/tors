@@ -856,6 +856,26 @@ class TestCompiledRedactorExamples:
             "connect postgres://worker@db.internal:5432/prod with Bearer status-secret"
         ) == "connect postgres://***@db.internal:5432/prod with Bearer ***"
 
+    def test_builtin_namespace_preset_examples(self) -> None:
+        # docs/api.md's builtin preset example and its single-pass divergence
+        # note for `log:all`.
+        family = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin("log", "log:all"),
+                tors.Rule.builtin("secrets", "secret:all"),
+                tors.Rule.builtin(
+                    "pii", "pii:all", allow_exact=["public@example.com"]
+                ),
+            ]
+        )
+        assert family.scrub("Bearer status-secret card 4111111111111111") == (
+            "Bearer *** card ***"
+        )
+        preset = tors.CompiledRedactor([tors.Rule.builtin("family", "log:all")])
+        divergent = "https://u:p@h\\nDETAIL:secret"
+        assert preset.scrub(divergent) == "https://******"
+        assert tors.scrub_log_text(divergent, rules="all") == "https://***"
+
     def test_token_salt_goldens(self) -> None:
         def build(salt: str | None) -> str:
             return tors.CompiledRedactor(
@@ -1108,6 +1128,7 @@ class TestCompiledPatternsExamples:
             compiled.replace_many("the cat sat", {"cat": "dog", "catalogue": "library"})
             == "the dog sat"
         )
+        assert compiled.replace_all("the cat sat", "[REDACTED]") == "the [REDACTED] sat"
 
         overlapping = tors.CompiledPatterns(["aa", "aba"])
         assert overlapping.find("aaba") == [(0, 2, 0)]
@@ -1209,6 +1230,22 @@ class TestRedactorBuilderExamples:
             tors.CompiledRedactor(
                 [tors.Rule.kv("password", ["password"], preserve_key=False)]
             ).scrub("password=hunter2")
+            == "***"
+        )
+        assert (
+            tors.CompiledRedactor(
+                [
+                    tors.Rule.literals(
+                        "known", ["cg-secret-one", "cg-secret-two"], case_insensitive=True
+                    )
+                ]
+            ).scrub("CG-SECRET-ONE and cg-secret-two")
+            == "*** and ***"
+        )
+        assert (
+            tors.CompiledRedactor([tors.Rule.literals("known", ["foo", "foo_bar"])]).scrub(
+                "foo_bar"
+            )
             == "***"
         )
 
