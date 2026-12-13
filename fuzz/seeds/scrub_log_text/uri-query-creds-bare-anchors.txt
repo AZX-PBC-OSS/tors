@@ -1,0 +1,14 @@
+key=x
+token=x&auth=y
+AUTH=x&TOKEN=y
+?key=x&token=y
+a=1&key=x
+key = 'a b'
+key=
+key=x;token=y
+key=x&amp;token=y
+ key=x
+x=1 key=x
+%6bey=x
+secret=x&password=y
+pw=x&passkey=y

@@ -2182,6 +2182,91 @@ test("a log:bare_bearer builtin masks token-shaped values with UTF-16 spans", ()
   );
 });
 
+test("a log:uri_query_creds_bare builtin masks bare query pairs with UTF-16 spans", () => {
+  withHandle(
+    CompiledRedactor.fromRules([Rule.builtin("query_bare", "log:uri_query_creds_bare")]),
+    (redactor) => {
+      assert.equal(redactor.scrub("key=sekret123"), "key=***");
+      assert.equal(redactor.scrub("a=1&token=tok123"), "a=1&token=***");
+      for (const untouched of [" key=sekret123", "xkey=sekret123"]) {
+        assert.equal(redactor.scrub(untouched), untouched);
+        assert.deepEqual(redactor.findSpans(untouched), []);
+      }
+
+      const text = "🔐&token=tok123";
+      const report = redactor.scrubReport(text);
+      assert.equal(report.text, "🔐&token=***");
+      assert.equal(report.spans.length, 1);
+      const [span] = report.spans;
+      assert.equal(text.slice(span.start, span.end), "tok123");
+      assert.deepEqual(redactor.findSpans(text), report.spans);
+    },
+  );
+});
+
+test("a log:auth_headers_extended builtin masks extended auth shapes with UTF-16 spans", () => {
+  withHandle(
+    CompiledRedactor.fromRules([Rule.builtin("auth_ext", "log:auth_headers_extended")]),
+    (redactor) => {
+      assert.equal(
+        redactor.scrub("Proxy-Authorization: Basic dXNlcjpwYXNz"),
+        "Proxy-Authorization: Basic ***",
+      );
+      assert.equal(
+        redactor.scrub('Authorization: Digest realm="x", username=, response="deadbeef"'),
+        "Authorization: Digest ***",
+      );
+      assert.equal(redactor.scrub("Authorization: abcdefghijklmnop1234"), "Authorization: ***");
+      for (const untouched of [
+        "Authorization: InvalidSignature",
+        "X-Authorization: Bearer abcdef123456",
+      ]) {
+        assert.equal(redactor.scrub(untouched), untouched);
+        assert.deepEqual(redactor.findSpans(untouched), []);
+      }
+
+      const text = "🔐 Proxy-Authorization: Basic dXNlcjpwYXNz";
+      const report = redactor.scrubReport(text);
+      assert.equal(report.text, "🔐 Proxy-Authorization: Basic ***");
+      assert.equal(report.spans.length, 1);
+      const [span] = report.spans;
+      assert.equal(text.slice(span.start, span.end), "dXNlcjpwYXNz");
+      assert.deepEqual(redactor.findSpans(text), report.spans);
+    },
+  );
+});
+
+test("a log:uri_userinfo_passwordless builtin masks passwordless authorities with UTF-16 spans", () => {
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("userinfo_passwordless", "log:uri_userinfo_passwordless"),
+    ]),
+    (redactor) => {
+      assert.equal(redactor.scrub("https://token@host"), "https://***@host");
+      assert.equal(
+        redactor.scrub("postgres://worker@db.internal:5432/prod"),
+        "postgres://***@db.internal:5432/prod",
+      );
+      for (const untouched of [
+        "https://user:pass@host",
+        "https://@host",
+        "https://example.com:8080/api",
+      ]) {
+        assert.equal(redactor.scrub(untouched), untouched);
+        assert.deepEqual(redactor.findSpans(untouched), []);
+      }
+
+      const text = "🔐 https://token@host";
+      const report = redactor.scrubReport(text);
+      assert.equal(report.text, "🔐 https://***@host");
+      assert.equal(report.spans.length, 1);
+      const [span] = report.spans;
+      assert.equal(text.slice(span.start, span.end), "token");
+      assert.deepEqual(redactor.findSpans(text), report.spans);
+    },
+  );
+});
+
 // --- the handle lifetime --------------------------------------------------
 
 test("a compiled redactor releases its handle once, and every later call refuses", () => {

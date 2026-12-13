@@ -6,7 +6,7 @@ two-size core: each cell times a small size n and a large one (2n or
 4n) and asserts the growth ratio stays below the complexity class's
 bound with a generous margin — a linear path doubles ~2.0-2.3x per
 doubling on a quiet box, so the 3.0x-per-doubling gate (the parity
-suite's own C1 wording: "doubling ... less than triples") sits ~1.3x
+suite's "doubling less than triples" band) sits ~1.3x
 above the measured band while any quadratic (4x per doubling) blows
 straight through it. Ratios are wall-clock only, never absolute times,
 and both sides are measured over the SAME wall (``_assert_linear_pair``:
@@ -20,8 +20,9 @@ cells were recalibrated out of).
 Every shape below targets a known superlinear risk class: PEM-flood
 and escape-dense scrub_pii inputs, separator-heavy chunk_hierarchical
 hierarchies, traceback-shaped scrub_log_text corpora (the parity
-suite's C1 pin covers the userinfo fail-chain; this adds the
-DETAIL/traceback shape), deep and wide repair_json schemas,
+suite's ``test_scrub_userinfo_fail_chain_wall_stays_linear`` covers
+the userinfo fail-chain; this adds the DETAIL/traceback shape), deep
+and wide repair_json schemas,
 match-dense replace_many inputs, deeply-nested and backtick-heavy
 documents HTML, and the retrieval trio at their documented cost
 ceilings.
@@ -364,9 +365,10 @@ class TestKeyHyphenLeftBoundaryScaling:
 
 # --- scrub_log_text: traceback-shaped corpora --------------------------------------
 #
-# The parity suite's C1 pin covers the userinfo fail-chain; this cell
-# pins the OTHER corpus shape the chain's DETAIL rule walks: repr-flattened
-# traceback frames, one DSN-bearing exception per unit.
+# The parity suite's `test_scrub_userinfo_fail_chain_wall_stays_linear`
+# covers the userinfo fail-chain; this cell pins the OTHER corpus shape the
+# chain's DETAIL rule walks: repr-flattened traceback frames, one
+# DSN-bearing exception per unit.
 
 
 def _traceback_corpus(n: int) -> str:
@@ -397,6 +399,101 @@ class TestScrubLogTextTracebackScaling:
             gate=2.5,
             label="the traceback-shaped corpus pin",
         )
+
+
+def _extended_credential_corpus(n: int) -> str:
+    rows = []
+    for i in range(n):
+        rows.append(
+            f"key=s3cret{i}&token=t{i} "
+            f"Authorization: Bearer tok{i}abcdef123456 "
+            f"Proxy-Authorization: Basic dXNlcjpwYXNzMTIzNDU2{i} "
+            f"https://token{i}@h{i % 3}.internal/p\n"
+        )
+    return "".join(rows)
+
+
+class TestScrubLogTextExtendedRulesScaling:
+    @pytest.mark.timing
+    def test_the_three_new_grammars_stay_linear_together(self) -> None:
+        """The three opt-in grammars in one pass over 12k -> 48k planted rows
+        (4x): every scanner is a single forward walk with a monotonic cursor,
+        so the pair must stay inside the shared growth gate. A rescan-per-
+        candidate regression in the delimiter-driven auth walk, or an
+        authority scan restarted per `://`, trips it."""
+        small_text = _extended_credential_corpus(12_000)
+        large_text = _extended_credential_corpus(48_000)
+        rules = [
+            "uri_query_creds_bare",
+            "auth_headers_extended",
+            "uri_userinfo_passwordless",
+        ]
+        _assert_linear_pair(
+            lambda: tors.scrub_log_text(small_text, rules),
+            lambda: tors.scrub_log_text(large_text, rules),
+            factor=4,
+            label="the extended-rule corpus pin",
+        )
+        # The full preset runs the same three grammars in the chain's own
+        # slots, so its growth must stay linear too.
+        _assert_linear_pair(
+            lambda: tors.scrub_log_text(small_text, "all"),
+            lambda: tors.scrub_log_text(large_text, "all"),
+            factor=4,
+            label="the extended-rule all-preset pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_rejected_header_prefix_stays_linear(self) -> None:
+        """A header name repeated with no value is the rejection path: every
+        `Authorization:` candidate must cost its own bytes, never a rescan of
+        the rest of the line (a frame scan taken before the cheap accept test
+        turns the delimiter walk quadratic, measured 2ms -> 599ms for 28KB ->
+        448KB before the fix)."""
+        small_text = "Authorization:" * 8_000
+        large_text = "Authorization:" * 32_000
+        _assert_linear_pair(
+            lambda: tors.scrub_log_text(small_text, ["auth_headers_extended"]),
+            lambda: tors.scrub_log_text(large_text, ["auth_headers_extended"]),
+            factor=4,
+            label="the rejected-header-prefix pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_rejected_escaped_frame_candidate_stays_linear(self) -> None:
+        """Repeated rejected escaped-frame candidates on one physical line must
+        cost only their own bytes, never a suffix walk to line end. The opaque
+        branch checks the right frame boundary in O(1) instead of scanning the
+        remaining record on every candidate, so 4x input grows linearly (~4x)
+        instead of quadratically (~16x). Measured with thread CPU
+        (`min_thread_cpu_ms`) through `first_clean_ratio` so ambient host load
+        neither flakes a linear run nor excuses a quadratic regression."""
+        unit = 'body="{\\"Authorization\\": \\"tok1234567890123 '
+        small_text = unit * 4_000
+        large_text = unit * 16_000
+
+        for rules, label in (
+            (["auth_headers_extended"], "the rejected escaped-frame lane pin"),
+            ("all", "the rejected escaped-frame all-preset pin"),
+        ):
+            def measure(selected: str | list[str] = rules) -> tuple[float, float]:
+                return (
+                    min_thread_cpu_ms(tors.scrub_log_text, small_text, selected),
+                    min_thread_cpu_ms(tors.scrub_log_text, large_text, selected),
+                )
+
+            def check(cpus: tuple[float, float]) -> None:
+                _assert_linear_per_doubling(
+                    cpus[0], cpus[1], 4, LINEAR_GATE_PER_DOUBLING
+                )
+
+            first_clean_ratio(
+                measure,
+                check,
+                samples=3,
+                label=label,
+                unit="ms CPU",
+            )
 
 
 # --- repair_json: deep + wide schemas ----------------------------------------------

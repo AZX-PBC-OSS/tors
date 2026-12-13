@@ -164,6 +164,9 @@ export function scrubWithHandles(): readonly string[] {
   void scrubLogText("text", "all");
   void scrubLogText("text", ["uri_userinfo_full"]);
   void scrubLogText("text", ["bare_bearer"]);
+  void scrubLogText("text", ["uri_query_creds_bare"]);
+  void scrubLogText("text", ["auth_headers_extended"]);
+  void scrubLogText("text", ["uri_userinfo_passwordless"]);
   void scrubSecrets("text", null, null);
   void scrubSecretsReport("text", null, null);
   void scrubPii("text", null, null, null);

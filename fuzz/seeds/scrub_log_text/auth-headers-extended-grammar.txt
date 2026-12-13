@@ -1,0 +1,29 @@
+Authorization: Bearer abcdef123456
+Proxy-Authorization: Basic dXNlcjpwYXNz
+Authorization: SCRAM-SHA-256 abcdefghij123456
+Authorization: AWS4-HMAC-SHA256 Credential=AKIA/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range, Signature=abc
+Authorization: Digest username="Mufasa", realm="x", response="abc"
+Authorization: Digest username=\"Mufasa\", realm=\"x\"
+Authorization: Digest algo=MD5, username=\"bob\"
+Authorization: Digest username=\"a\\\"b\", realm=\"x\"
+Authorization: Digest username=\"unclosed
+Authorization: Digest username=\"abcdef", realm=\"x\"
+Authorization: Basic abc==
+Authorization: Basic dXNlcjpwYXNzMTIz=)
+Authorization: Bearer tok=]
+Authorization: ApiKey acct:secret123
+Authorization: abcdefghijklmnop1234
+Authorization: Bearer abcdef123456 status=200
+"Authorization": "Bearer abcdef123456"
+'Authorization': 'Bearer abcdef123456'
+\"Authorization\": \"Bearer abcdef123456\"
+\"Authorization\": \"Digest username=\\\"bob\\\", realm=\\\"x\\\"\"
+curl -H 'Authorization: Bearer abcdef'
+Authorization=Bearer abcdef
+Authorization: Bearer ***
+Authorization: InvalidSignature
+Authorization: PermissionDenied
+Authorization: unable to authenticate
+X-Authorization: Bearer abcdef123456
+WWW-Authenticate: Bearer realm="admin"
+Authorization: Bearer

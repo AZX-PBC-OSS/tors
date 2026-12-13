@@ -1041,6 +1041,9 @@ def scrub_log_text(
             "pem_key_truncated",
             "uri_userinfo_full",
             "bare_bearer",
+            "uri_query_creds_bare",
+            "auth_headers_extended",
+            "uri_userinfo_passwordless",
         ]
     ]
     | None = None,
@@ -1053,8 +1056,9 @@ def scrub_log_text(
 #: The `rules=None` default: the eleven high-precision rules, in canonical
 #: pass order.
 tors.LOG_RULES_DEFAULT: tuple[str, ...]
-#: The default plus the three opt-in lanes: `pem_key_truncated`,
-#: `uri_userinfo_full`, and `bare_bearer`.
+#: The default plus the six opt-in lanes: `pem_key_truncated`,
+#: `uri_userinfo_full`, `bare_bearer`, `uri_query_creds_bare`,
+#: `auth_headers_extended`, and `uri_userinfo_passwordless`.
 tors.LOG_RULES_ALL: tuple[str, ...]
 ```
 
@@ -1068,7 +1072,7 @@ harness that races tors against that reference (see
 [Design and scope](design.md) for why this is a *named-rule* surface
 rather than a pattern parameter).
 
-Fourteen names, one closed set:
+Seventeen names, one closed set:
 
 - `uri_userinfo` — `scheme://user:password@host` becomes
   `scheme://user:***@host`: scheme and username preserved verbatim (including
@@ -1109,6 +1113,19 @@ Fourteen names, one closed set:
   `host:port` — `https://example.com:8080\\nDETAIL:connection refused` returns
   `https://***\\nDETAIL:connection refused`. Part of `LOG_RULES_ALL`, never
   the default.
+- `uri_userinfo_passwordless`: the opt-in authority-token lane.
+  A passwordless `scheme://token@host` becomes `scheme://***@host`. The
+  authority scan is the userinfo pass's own, and the lane fires only when
+  the last `@` sits past the authority start AND no `:` precedes it in the
+  authority, so `scheme://user:pass@host`, `scheme://u:p@ss@host`,
+  `scheme://user@contoso.com:pass@host`, and `https://:@host` all stay with
+  `uri_userinfo` (a colon before the last `@` means a password to mask),
+  while `https://@host` has no userinfo byte at all. A `host:port`
+  authority with no `@` is never mistaken for userinfo. Selecting it
+  alongside `uri_userinfo` runs BOTH scanners over the input and unions
+  their spans before one splice, so one pass masks a password and a bare
+  authority token; `uri_userinfo_full` still wins over both when it joins.
+  Part of `LOG_RULES_ALL`, never the default.
 - `pg_detail_lines` — PostgreSQL `DETAIL:` lines quote caller-supplied row
   values, so the whole line is dropped. Both separator spellings: real
   newlines (line content deleted, the newline kept — a blank line is left
@@ -1173,10 +1190,11 @@ Fourteen names, one closed set:
   [`CompiledRedactor`](#torscompiledredactor) with `Rule.kv` when you need
   colon-delimited key/value redaction for arbitrary field names.
 
-  The shared value grammar, all three names: the credential names
+  The shared value grammar, all four names: the credential names
   (`uri_query_creds`/`libpq_conninfo_creds` match the six shared
   parameters `aws_secret_access_key`, `password`, `passphrase`, `passwd`,
-  `pwd`, `sslpassword`; `uri_query_creds_extended` the extended superset)
+  `pwd`, `sslpassword`; `uri_query_creds_extended` and its bare-anchor
+  sibling `uri_query_creds_bare` the extended superset)
   matched CASE-INSENSITIVELY (libpq names are case-insensitive and
   operators' DSNs and env dumps echo back whatever casing was written).
   `[ \t]*` may surround the `=` (PostgreSQL's own conninfo grammar tolerates
@@ -1189,6 +1207,24 @@ Fourteen names, one closed set:
   the tail riding after the `***`). Name, delimiter and spacing are
   preserved: `?password=a@b` → `?password=***`, `pwd = 'my''pass'` →
   `pwd = ***`, `AWS_SECRET_ACCESS_KEY=wJalr...` → `AWS_SECRET_ACCESS_KEY=***`.
+- `uri_query_creds_bare`: the opt-in bare query anchor of the SAME pass.
+  It uses the extended key set with byte 0 admitted alongside `?` and `&`, so an
+  un-anchored leading parameter of a query-shaped log field masks too
+  (`key=…`, `token=…`, `auth=…`, `pw=…`, `secret=…` at index 0, and the
+  rest of the extended set with them). The anchor set is byte 0, `?`, and
+  `&` ONLY: an occurrence after whitespace or a newline is not anchored, a
+  leading `?` is tolerated and preserved, and nothing is percent-decoded,
+  HTML-unescaped (`&amp;` is value tail, not a separator), or split on `;`.
+  An empty value is not a mask. The query modes are ordered by width
+  (`uri_query_creds_bare` > `uri_query_creds_extended` > `uri_query_creds`),
+  so the widest selected one wins the whole pass and enabling this lane can
+  never re-expose what a narrower one scrubs. The evidence class is the
+  query string as telemetry captures it (the OTel semantic conventions'
+  stable `url.query` attribute records the whole query string verbatim, and
+  RFC 3986 §3 makes the query component the part of a URI that carries
+  unencoded parameter data), on top of the CWE-598 credential-in-URL class
+  the extended set already names. Part of `LOG_RULES_ALL`, never the
+  default.
 - `auth_headers` — `Authorization` credentials, raw
   (`Authorization: Bearer x`), JSON/repr quoted
   (`"Authorization": "Bearer x"`, `'Authorization': 'Bearer x'`) and
@@ -1260,6 +1296,37 @@ Fourteen names, one closed set:
   > not. The lane buys coverage of the guarded short and digit-free token
   > shapes downstream telemetry sees, at the price of some prose specificity on
   > single words and on hyphenated words after a capitalized `Bearer`.
+- `auth_headers_extended`: the opt-in wider auth-header lane.
+  It matches `Authorization` and `Proxy-Authorization` only (never `WWW-Authenticate`,
+  `Proxy-Authenticate`, or `Authentication-Info`; a hyphen-prefixed name
+  such as `X-Authorization` is not this lane's header), matched ASCII
+  case-insensitively, across the same raw, JSON/repr quoted, escaped, and
+  wrapper-quoted framings. The scheme table is the closed set of fourteen
+  IANA HTTP Authentication Schemes (RFC 9110 §16.4.1: `Basic`, `Bearer`,
+  `Concealed`, `Digest`, `DPoP`, `GNAP`, `HOBA`, `Mutual`, `Negotiate`,
+  `OAuth`, `PrivateToken`, `SCRAM-SHA-1`, `SCRAM-SHA-256`, `vapid`) plus
+  four non-IANA de facto schemes (`Token`, `ApiKey`, `NTLM`,
+  `AWS4-HMAC-SHA256`). The value grammar is structural rather than
+  per-scheme: a known scheme followed by horizontal whitespace takes either
+  a comma-separated `#auth-param` list (`Digest username="Mufasa",
+  realm="x"`; each parameter value is a token or a literal/escaped quoted
+  string, so the flattened `username=\"Mufasa\"` spelling masks whole;
+  `AWS4-HMAC-SHA256 Credential=…, SignedHeaders=host;range,
+  Signature=…`) or a single token (`:` is a token byte, so
+  `ApiKey acct:secret123` masks whole), and a token68 value is never misread
+  as a parameter list (`Basic abc==`). A scheme-less value masks only when it
+  is one complete `token68` run of at least sixteen bytes carrying an ASCII
+  letter and a credential tell (a digit, non-hyphen token punctuation,
+  internal mixed case, or an alphanumeric-flanked hyphen). The quoted
+  whole-value rule spares multi-word prose, and the tells spare two-word
+  PascalCase enum names such as `PermissionDenied` and `InvalidSignature`.
+  In a quoted frame the whole
+  remainder of the value masks; in a bare frame a trailing non-comma log
+  field (`status=200`) stays. Header name and scheme are preserved and only
+  the credential becomes `***`; an already-masked `***` value is left alone.
+  When the lane is selected alongside `auth_headers` and/or `bare_bearer`,
+  all selected grammars scan the input independently and the union of their
+  value spans is spliced once. Part of `LOG_RULES_ALL`, never the default.
 - `cookie_headers` — HTTP `Cookie` and `Set-Cookie` headers (ASCII
   case-insensitive, bounded away from identifier words and `-` so
   `my-cookie:`, `X-Cookie:`, and `accept_cookie:` stay untouched), across
@@ -1331,8 +1398,10 @@ Fourteen names, one closed set:
 `rules=None` (the default) and `rules="default"` both run
 `tors.LOG_RULES_DEFAULT` in canonical
 order: `uri_userinfo` (the widest mode `uri_userinfo_full` when that opt-in
-lane is selected) → `pg_detail_lines` → `auth_headers` (combined with the
-opt-in `bare_bearer` scan by overlap union when both are selected) →
+lane is selected; `uri_userinfo` and `uri_userinfo_passwordless` fused into
+one stage when both are selected) → `pg_detail_lines` → `auth_headers`
+(combined with the opt-in `bare_bearer` and `auth_headers_extended` scans by
+overlap union when selected) →
 `cookie_headers` → `oauth_tokens` → `jwt_tokens` → `presigned_url_sigs` →
 the conninfo credential pass → the unified secret pass, each
 rule a whole pass over the current text before the next begins (`uri_userinfo`
@@ -1369,15 +1438,18 @@ terminator and is not masked by the authority-inline boundary:
 And `auth_headers` runs before `jwt_tokens` so
 `Authorization: Bearer eyJ…` keeps its frame — rule interaction is
 why the order is a contract, not a caller choice). The conninfo pass
-answers to THREE names (`uri_query_creds` the `[?&]` anchor over the
+answers to FOUR names (`uri_query_creds` the `[?&]` anchor over the
 shared six, `uri_query_creds_extended` the same anchor over the extended
-set, `libpq_conninfo_creds` the libpq/env keyword lookbehind over the shared
+set, `uri_query_creds_bare` that extended set with byte 0 admitted as an
+anchor, `libpq_conninfo_creds` the libpq/env keyword lookbehind over the shared
 six); any selection of them — including the default chain — runs the
 combined pass ONCE, each `=` matched against the widest key set its
 anchor selects, never two sequential substitutions. `tors.LOG_RULES_ALL`
-and its string spelling `rules="all"` add the three opt-in lanes —
-`pem_key_truncated`, `uri_userinfo_full`, and
-`bare_bearer`; `rules=[]` applies no rules (the original object for
+and its string spelling `rules="all"` add the six opt-in lanes:
+`pem_key_truncated`, `uri_userinfo_full`, `bare_bearer`,
+`uri_query_creds_bare`, `auth_headers_extended`, and
+`uri_userinfo_passwordless`; `rules=[]` applies no rules (the original
+object for
 surrogate-free input).
 
 > [!NOTE]

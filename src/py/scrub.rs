@@ -15,8 +15,10 @@ use crate::scrub_impl::{self, RuleSet};
 /// The `rules=` parameter's accepted spellings, the same closed-set-of-strings
 /// convention as `scrub_secrets`' (anything else is a `ValueError` naming the
 /// accepted set). `None` and `"default"` both select the high-precision
-/// `LOG_RULES_DEFAULT`; `"all"` adds the opt-in `pem_key_truncated`,
-/// `uri_userinfo_full`, and `bare_bearer` lanes; a sequence selects exactly the
+/// `LOG_RULES_DEFAULT`; `"all"` adds the six opt-in lanes
+/// (`pem_key_truncated`, `uri_userinfo_full`, `bare_bearer`,
+/// `uri_query_creds_bare`, `auth_headers_extended`, and
+/// `uri_userinfo_passwordless`); a sequence selects exactly the
 /// rule names it lists. Duplicates dedupe and caller order is irrelevant, so
 /// the parse folds the names straight into the rule bits.
 fn parse_log_rules(rules: Option<&Bound<'_, PyAny>>) -> PyResult<RuleSet> {
@@ -57,11 +59,16 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// lines (real-newline, ExceptionGroup gutters included, and
 /// repr()-flattened, fail-closed), mask `scheme://user:password@host`
 /// userinfo passwords (or, under the opt-in `uri_userinfo_full`, the whole
-/// userinfo segment), mask `Authorization` credentials and guarded
+/// userinfo segment, or, under the opt-in `uri_userinfo_passwordless`, the
+/// token of a passwordless `scheme://token@host` authority; the password and
+/// passwordless scanners run fused when both are selected), mask
+/// `Authorization` credentials and guarded
 /// standalone `Bearer`/`Token`/`Basic` credentials (combined with the
 /// opt-in `bare_bearer` rule via independent scans and overlap union, which
 /// masks token-shaped bare `Bearer <token>` spans the conservative
-/// bare-scheme guard spares),
+/// bare-scheme guard spares, and with the opt-in `auth_headers_extended`
+/// rule, which masks `Authorization`/`Proxy-Authorization` under the closed
+/// 18-scheme table and the structural RFC 9110 value grammar),
 /// `Cookie`/`Set-Cookie`
 /// header values, OAuth token parameters, bare JWTs and presigned-URL
 /// signatures, mask credential parameters in both spellings (URI query
@@ -70,17 +77,20 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// values), and mask secret-token material (the `secret_impl` high-precision
 /// grammars) — byte-identical to the bounded fixed point of the reference
 /// grammar (pinned by `tests/test_scrub_log_text_parity.py`). The conninfo
-/// pass answers to three names: `uri_query_creds` selects the `[?&]` anchor
+/// pass answers to four names: `uri_query_creds` selects the `[?&]` anchor
 /// over the six shared credential names, `uri_query_creds_extended` the SAME
 /// anchor over the extended ops-standard key set (`sig`, `api_key`,
 /// `sas_token`, ...; the shared six included — a superset lane),
-/// `libpq_conninfo_creds` the libpq keyword lookbehind over the shared six;
-/// any combination runs the pass ONCE.
+/// `uri_query_creds_bare` that extended set with byte 0 admitted as an
+/// anchor, and `libpq_conninfo_creds` the libpq keyword lookbehind over the
+/// shared six; any combination runs the pass ONCE.
 ///
 /// `rules=None` and `"default"` BOTH run `LOG_RULES_DEFAULT`, the eleven
 /// high-precision rules in canonical order; `"all"` and `LOG_RULES_ALL` add
-/// the opt-in `pem_key_truncated`, `uri_userinfo_full`, and `bare_bearer`
-/// lanes; a sequence selects exactly the rule names it lists; `rules=[]` is
+/// the six opt-in lanes (`pem_key_truncated`, `uri_userinfo_full`,
+/// `bare_bearer`, `uri_query_creds_bare`, `auth_headers_extended`, and
+/// `uri_userinfo_passwordless`); a sequence selects exactly the rule names it
+/// lists; `rules=[]` is
 /// the identity; duplicates dedupe and caller order is irrelevant (rule
 /// interaction is why order is a contract, not a choice).
 ///

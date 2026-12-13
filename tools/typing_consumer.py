@@ -46,8 +46,20 @@ all_log_preset: str = tors.scrub_log_text("plain", "all")
 log_preset: tors.LogRulePreset = "all"
 all_log_preset_via_alias: str = tors.scrub_log_text("plain", log_preset)
 all_log_rules: tuple[tors.LogRuleName, ...] = tors.LOG_RULES_ALL
-assert {"uri_userinfo_full", "bare_bearer"} <= set(all_log_rules)
-optin_log_rules: tuple[tors.LogRuleName, ...] = ("uri_userinfo_full", "bare_bearer")
+assert {
+    "uri_userinfo_full",
+    "bare_bearer",
+    "uri_query_creds_bare",
+    "auth_headers_extended",
+    "uri_userinfo_passwordless",
+} <= set(all_log_rules)
+optin_log_rules: tuple[tors.LogRuleName, ...] = (
+    "uri_userinfo_full",
+    "bare_bearer",
+    "uri_query_creds_bare",
+    "auth_headers_extended",
+    "uri_userinfo_passwordless",
+)
 assert_together: str = tors.scrub_log_text(
     "connect postgres://worker@db.internal:5432/prod with Bearer status-secret",
     optin_log_rules,

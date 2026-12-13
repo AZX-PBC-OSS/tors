@@ -1023,6 +1023,101 @@ def test_builtin_bare_bearer_masks_token_shaped_values_with_redactor_spans() -> 
     assert narrow.scrub(mixed) == "Authorization: Bearer *** Bearer ab1234"
 
 
+def test_builtin_uri_query_creds_bare_masks_index_zero_parameters() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("bare_query", "log:uri_query_creds_bare")]
+    )
+
+    text = "key=x&token=y"
+    assert redactor.scrub(text) == "key=***&token=***"
+    assert redactor.scrub(text) == tors.scrub_log_text(text, ["uri_query_creds_bare"])
+    report = redactor.scrub_report(text)
+    assert report["text"] == "key=***&token=***"
+    assert [(span["start"], span["end"]) for span in report["spans"]] == [
+        (4, 5),
+        (12, 13),
+    ]
+    # Only a byte-0, `?`, or `&` anchor arms the lane, and the narrow rule
+    # keeps its pinned verdict on the same text.
+    for untouched in [" key=x", "x=1 key=x", "%6bey=x", "key="]:
+        assert redactor.scrub(untouched) is untouched, untouched
+        assert redactor.find_spans(untouched) == [], untouched
+    narrow = tors.CompiledRedactor(
+        [tors.Rule.builtin("query", "log:uri_query_creds_extended")]
+    )
+    assert narrow.scrub("key=x") == "key=x"
+
+
+def test_builtin_auth_headers_extended_masks_the_structural_grammar() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("auth_ext", "log:auth_headers_extended")]
+    )
+
+    text = "Proxy-Authorization: Basic dXNlcjpwYXNz"
+    assert redactor.scrub(text) == "Proxy-Authorization: Basic ***"
+    assert redactor.scrub(text) == tors.scrub_log_text(text, ["auth_headers_extended"])
+    report = redactor.scrub_report(text)
+    assert [(span["start"], span["end"]) for span in report["spans"]] == [(27, 39)]
+    # The opaque scheme-less branch, an `#auth-param` list, and a swallowed
+    # trailing field each report the value span the chain splices.
+    for case, expected in (
+        ("Authorization: abcdefghijklmnop1234", "Authorization: ***"),
+        (
+            'Authorization: Digest username="Mufasa", realm="x"',
+            "Authorization: Digest ***",
+        ),
+        (
+            "Authorization: Bearer abcdef123456 status=200",
+            "Authorization: Bearer *** status=200",
+        ),
+        ("Authorization: Bearer ***", "Authorization: Bearer ***"),
+    ):
+        assert redactor.scrub(case) == expected, case
+        assert redactor.scrub(case) == tors.scrub_log_text(
+            case, ["auth_headers_extended"]
+        ), case
+    # Prose, 2-word PascalCase enums, challenge headers, and hyphen-prefixed
+    # header names are spared.
+    for untouched in [
+        "Authorization: InvalidSignature",
+        "Authorization: unable to authenticate",
+        'WWW-Authenticate: Bearer realm="admin"',
+        "X-Authorization: Bearer abcdef123456",
+    ]:
+        assert redactor.scrub(untouched) is untouched, untouched
+        assert redactor.find_spans(untouched) == [], untouched
+
+
+def test_builtin_uri_userinfo_passwordless_masks_a_colon_free_authority() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("passwordless", "log:uri_userinfo_passwordless")]
+    )
+
+    text = "https://token@h postgres://worker@db:5432/p"
+    masked = "https://***@h postgres://***@db:5432/p"
+    assert redactor.scrub(text) == masked
+    assert redactor.scrub(text) == tors.scrub_log_text(
+        text, ["uri_userinfo_passwordless"]
+    )
+    report = redactor.scrub_report(text)
+    assert [(span["start"], span["end"]) for span in report["spans"]] == [
+        (8, 13),
+        (27, 33),
+    ]
+    # The password rule owns every colon-bearing authority, and the full lane
+    # keeps its wider verdict on the same text.
+    for untouched in [
+        "https://user:pass@host",
+        "https://u:p@ss@host",
+        "https://@host",
+        "https://example.com:8080/api",
+    ]:
+        assert redactor.scrub(untouched) is untouched, untouched
+        assert redactor.find_spans(untouched) == [], untouched
+    narrow = tors.CompiledRedactor([tors.Rule.builtin("userinfo", "log:uri_userinfo")])
+    assert narrow.scrub("https://token@host") == "https://token@host"
+
+
 _COMPOSITE_LOG_TEXT = st.lists(
     st.sampled_from(
         [

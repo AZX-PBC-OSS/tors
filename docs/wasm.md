@@ -77,22 +77,30 @@ selection skipped. `scrubLogText` and `scrubSecrets` take the preset words
 import { PII_RULES_STRUCTURED, scrubLogText, scrubPii } from "@azx-pbc/tors";
 
 scrubLogText(line, "default");        // the default preset
-scrubLogText(line, "all");            // adds the truncated-PEM, full-userinfo, and bare-Bearer lanes
+scrubLogText(line, "all");            // adds the six opt-in lanes (truncated PEM, full and
+                                     // passwordless userinfo, bare Bearer, bare query creds,
+                                     // extended auth headers)
 scrubLogText(line, ["uri_query_creds"]);
 scrubPii(text, PII_RULES_STRUCTURED); // card numbers, IBANs, SSNs, IPv4
 ```
 
-The three opt-in log lanes stay off by default and are selected by name,
+The six opt-in log lanes stay off by default and are selected by name,
 `"all"`, or `LOG_RULES_ALL`. `uri_userinfo_full` masks the whole userinfo
-segment, passwordless authorities included; `bare_bearer` masks a
+segment, passwordless authorities included; `uri_userinfo_passwordless`
+masks only a bare authority token, leaving the password rule's own cases
+alone; `bare_bearer` masks a
 token-shaped standalone `Bearer <token>` that `auth_headers`' conservative
-bare-scheme guard spares:
+bare-scheme guard spares; `auth_headers_extended` widens the auth-header
+scheme set and value grammar; and `uri_query_creds_bare` admits a byte-0
+query anchor:
 
 ```ts
 scrubLogText("connect postgres://worker@db.internal:5432/prod", ["uri_userinfo_full"]);
 // "connect postgres://***@db.internal:5432/prod"
 scrubLogText("retry with Bearer status-secret", ["bare_bearer"]);
 // "retry with Bearer ***"
+scrubLogText("key=x", ["uri_query_creds_bare"]);
+// "key=***"
 ```
 
 The constants (`LOG_RULES_DEFAULT`, `LOG_RULES_ALL`, `SECRET_RULES_DEFAULT`,
