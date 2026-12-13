@@ -61,6 +61,7 @@ from documents import (
     generate_pdf,
     generate_pdf_encrypted_dct,
     generate_pdf_invisible_sidecar,
+    generate_pdf_layout_article,
     generate_pdf_layout_baseline,
     generate_pdf_layout_bullets,
     generate_pdf_layout_columns,
@@ -84,6 +85,8 @@ from documents import (
     generate_pdf_two_page,
     generate_pdf_unicode_text,
     generate_pdf_zero_pages,
+    pdf_from_objects,
+    pdf_page_objects,
     script_letters,
 )
 from tors.documents import (
@@ -99,52 +102,6 @@ from tors.documents import (
 )
 
 
-def _objects_pdf(objects: list[bytes]) -> bytes:
-    """The shared byte-deterministic writer: correct offsets, xref, trailer."""
-    out = bytearray(b"%PDF-1.4\n")
-    offsets = [0]
-    for number, body in enumerate(objects, start=1):
-        offsets.append(len(out))
-        out += f"{number} 0 obj\n".encode("ascii") + body + b"\nendobj\n"
-    xref_at = len(out)
-    out += f"xref\n0 {len(objects) + 1}\n".encode("ascii")
-    out += b"0000000000 65535 f \n"
-    for offset in offsets[1:]:
-        out += f"{offset:010d} 00000 n \n".encode("ascii")
-    out += (
-        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n"
-    ).encode("ascii")
-    return bytes(out)
-
-
-def _page_objects(
-    content: bytes,
-    *,
-    annots: bytes | None = None,
-    image: bytes | None = None,
-) -> list[bytes]:
-    """Catalog/pages/page/font/contents: one page, arbitrary content stream."""
-    xobject_entry = b" /XObject << /Im0 6 0 R >>" if image is not None else b""
-    annot_obj_id = 7 if image is not None else 6
-    annot_entry = (
-        f" /Annots [{annot_obj_id} 0 R]".encode("ascii") if annots is not None else b""
-    )
-    objects = [
-        b"<< /Type /Catalog /Pages 2 0 R >>",
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >>"
-        + xobject_entry
-        + b" >> /MediaBox [0 0 612 792] /Contents 5 0 R"
-        + annot_entry
-        + b" >>",
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-        f"<< /Length {len(content)} >>\nstream\n".encode("ascii") + content + b"\nendstream",
-    ]
-    if image is not None:
-        objects.append(image)
-    return objects
-
-
 def _write(tmp_path: Path, name: str, blob: bytes) -> str:
     path = tmp_path / name
     path.write_bytes(blob)
@@ -153,7 +110,7 @@ def _write(tmp_path: Path, name: str, blob: bytes) -> str:
 
 def _digital_pdf(text: str, *, font_size: int = 12) -> bytes:
     content = f"BT /F1 {font_size} Tf 50 700 Td ({text}) Tj ET".encode("ascii")
-    return _objects_pdf(_page_objects(content))
+    return pdf_from_objects(pdf_page_objects(content))
 
 
 def _text_run(text: str, *, y: int = 400, rendering: int = 0) -> bytes:
@@ -166,11 +123,11 @@ def _text_run(text: str, *, y: int = 400, rendering: int = 0) -> bytes:
 def _content_pdf(content: bytes, *, image: bytes | None = None) -> bytes:
     """One page carrying ``content``: the font is always ``/F1``, and ``image``
     (when given) is the page's ``/Im0`` XObject."""
-    return _objects_pdf(_page_objects(content, image=image))
+    return pdf_from_objects(pdf_page_objects(content, image=image))
 
 
 def _blank_pdf() -> bytes:
-    return _objects_pdf(
+    return pdf_from_objects(
         [
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -204,7 +161,7 @@ def _multi_page_pdf(page_count: int) -> bytes:
     objects[1] = (
         b"<< /Type /Pages /Kids [" + b" ".join(kids) + f"] /Count {page_count} >>".encode("ascii")
     )
-    return _objects_pdf(objects)
+    return pdf_from_objects(objects)
 
 
 def _two_page_pdf(first: str, second: str) -> bytes:
@@ -222,7 +179,7 @@ def _two_page_pdf(first: str, second: str) -> bytes:
         b" /MediaBox [0 0 612 792] /Contents 7 0 R >>",
         f"<< /Length {len(c2)} >>\nstream\n".encode("ascii") + c2 + b"\nendstream",
     ]
-    return _objects_pdf(objects)
+    return pdf_from_objects(objects)
 
 
 def _two_column_pdf() -> bytes:
@@ -235,7 +192,7 @@ def _two_column_pdf() -> bytes:
         b"BT /F1 12 Tf 350 700 Td (RIGHT-B first line) Tj 0 -14 Td (RIGHT-B second)"
         b" Tj 0 -14 Td (RIGHT-B third) Tj ET"
     )
-    return _objects_pdf(_page_objects(content))
+    return pdf_from_objects(pdf_page_objects(content))
 
 
 def _link_pdf() -> bytes:
@@ -247,7 +204,7 @@ def _link_pdf() -> bytes:
         b" /A << /Type /Action /S /URI /URI (https://handbook.example.com/guide) >>"
         b" /Border [0 0 1] >>"
     )
-    return _objects_pdf(_page_objects(content, annots=annot) + [annot])
+    return pdf_from_objects(pdf_page_objects(content, annots=True) + [annot])
 
 
 def _heading_pdf() -> bytes:
@@ -256,7 +213,7 @@ def _heading_pdf() -> bytes:
         b"BT /F1 24 Tf 50 700 Td (Quarterly Report) Tj ET\n"
         b"BT /F1 12 Tf 50 660 Td (Revenue grew twelve percent.) Tj ET"
     )
-    return _objects_pdf(_page_objects(content))
+    return pdf_from_objects(pdf_page_objects(content))
 
 
 def _placed_image(width: int, height: int, x: int, y: int) -> bytes:
@@ -284,7 +241,7 @@ def _big_pdf(lines: int) -> bytes:
         moves.append("0 -12 Td")
     moves.append("ET")
     content = "\n".join(moves).encode("ascii")
-    return _objects_pdf(_page_objects(content))
+    return pdf_from_objects(pdf_page_objects(content))
 
 
 def _rich_multi_page_pdf() -> bytes:
@@ -424,6 +381,34 @@ class TestStructurePreservation:
         # label only, never the URI.
         assert "handbook.example.com" not in pages[0]
         assert "Visit the handbook" in pages[0]
+
+    def test_markdown_renders_link_annotation_alongside_page_image(self, tmp_path: Path) -> None:
+        """Combining ``image=...`` (object 6) with ``annots=True`` (object 7)
+        keeps both the XObject and the appended ``/Link`` annotation valid."""
+        image = (
+            b"<< /Type /XObject /Subtype /Image /Width 2 /Height 2 "
+            b"/ColorSpace /DeviceGray /BitsPerComponent 8 /Length 4 >>\n"
+            b"stream\n\x00\x00\x00\x00\nendstream"
+        )
+        content = (
+            _placed_image(100, 100, 72, 500)
+            + b"\nBT /F1 12 Tf 72 700 Td (Visit the handbook) Tj ET"
+        )
+        annot = (
+            b"<< /Type /Annot /Subtype /Link /Rect [72 695 200 715]"
+            b" /A << /Type /Action /S /URI /URI (https://handbook.example.com/guide) >>"
+            b" /Border [0 0 1] >>"
+        )
+        blob = pdf_from_objects(pdf_page_objects(content, image=image, annots=True) + [annot])
+        path = _write(tmp_path, "image_and_link.pdf", blob)
+        pages, markdown = pdf_extract(path)
+        assert "[Visit the handbook](https://handbook.example.com/guide)" in markdown
+        assert "Visit the handbook" in pages[0]
+        from tors.documents import page_images
+
+        (page,) = page_images(path)
+        assert len(page.images) == 1
+        assert (page.images[0].width_px, page.images[0].height_px) == (2, 2)
 
     def test_markdown_keeps_columns_as_separate_blocks(self, tmp_path: Path) -> None:
         """The measured failure mode this pins: whole-document plain text joins a
@@ -682,19 +667,20 @@ class TestPdfPageText:
         assert "Visit the handbook" in pages[0]
         assert "handbook.example.com" not in pages[0]
 
+    @pytest.mark.parametrize("layout", ["raw", "visual", "paragraphs"])
     @pytest.mark.parametrize(
         "path",
         sorted((Path(__file__).parent / "engines_corpus").glob("*.pdf")),
         ids=lambda path: path.name,
     )
     def test_committed_pdfs_preserve_page_alignment_and_the_extracted_text(
-        self, path: Path
+        self, path: Path, layout: str
     ) -> None:
         raw = path.read_bytes()
-        pages = pdf_page_text(data=raw)
+        pages = pdf_page_text(data=raw, layout=layout)
 
         assert len(pages) == pdf_page_count(data=raw)
-        assert pages == pdf_extract(data=raw)[0]
+        assert pages == pdf_extract(data=raw, layout=layout)[0]
 
     def test_selections_normalize_into_document_order(self, tmp_path: Path) -> None:
         path = _write(tmp_path, "rich.pdf", _rich_multi_page_pdf())
@@ -1003,6 +989,59 @@ class TestPdfTextLayout:
         # positional-or-keyword, after max_bytes, like every neighbour
         assert pdf_page_text(None, data, None, "auto", None, None, "visual") == [expected]
         assert pdf_extract(None, data, None, "auto", None, "visual")[0] == [expected]
+
+    def test_realistic_two_column_article_distinguishes_raw_visual_and_paragraphs(self) -> None:
+        """A full-width 14 pt heading above two 10 pt wrapped prose columns:
+        ``raw`` interleaves the two columns across the narrow print gutter,
+        ``visual`` reads banner then left column then right column without
+        interleaving, and ``paragraphs`` restores blank lines after the heading
+        and between prose paragraphs inside each column."""
+        data = generate_pdf_layout_article()
+        (page,) = page_layout(data=data)
+        assert page.columns is not None
+        assert page.columns.column_count == 2
+
+        raw = pdf_page_text(data=data, layout="raw")[0]
+        visual = pdf_page_text(data=data, layout="visual")[0]
+        paragraphs = pdf_page_text(data=data, layout="paragraphs")[0]
+
+        assert raw != visual
+        assert visual != paragraphs
+        assert raw != paragraphs
+
+        heading = "Quarterly Transformer Reliability and Fleet Maintenance Review"
+        left_p1 = (
+            "Field teams inspected forty stations\n"
+            "across the northern grid during this\n"
+            "quarter to measure bushing wear and\n"
+            "track gas trends."
+        )
+        left_p2 = (
+            "Thermal imaging confirmed stable\n"
+            "oil temperatures under peak summer\n"
+            "load with zero feeder outages."
+        )
+        right_p1 = (
+            "Maintenance crews replaced twelve worn\n"
+            "gaskets and recalibrated relays before\n"
+            "the autumn storm season arrived at\n"
+            "coastal stations."
+        )
+        right_p2 = (
+            "Updated torque schedules now apply\n"
+            "to every high voltage unit and weekly\n"
+            "sample logs remain within target limits."
+        )
+        assert "forty stations Maintenance crews" in raw
+        assert visual == f"{heading}\n\n{left_p1}\n{left_p2}\n\n{right_p1}\n{right_p2}"
+        assert paragraphs == f"{heading}\n\n{left_p1}\n\n{left_p2}\n\n{right_p1}\n\n{right_p2}"
+
+        for layout, expected_text in (
+            ("raw", raw),
+            ("visual", visual),
+            ("paragraphs", paragraphs),
+        ):
+            assert pdf_extract(data=data, layout=layout)[0] == [expected_text]
 
     @pytest.mark.parametrize(
         ("right_x", "min_gutter", "max_gutter"),
@@ -1324,13 +1363,13 @@ class TestMalformedPageTreesAndMaxPages:
         )
 
     def test_cyclic_page_tree_is_refused_consistently_across_all_surfaces(self) -> None:
-        cyclic_self = _objects_pdf(
+        cyclic_self = pdf_from_objects(
             [
                 b"<< /Type /Catalog /Pages 2 0 R >>",
                 b"<< /Type /Pages /Kids [2 0 R] /Count 1 >>",
             ]
         )
-        cyclic_two_hop = _objects_pdf(
+        cyclic_two_hop = pdf_from_objects(
             [
                 b"<< /Type /Catalog /Pages 2 0 R >>",
                 b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -1344,7 +1383,7 @@ class TestMalformedPageTreesAndMaxPages:
 
     def test_duplicate_kids_page_tree_is_refused_consistently_across_all_surfaces(self) -> None:
         kids = b" ".join([b"3 0 R"] * 2_000)
-        blob = _objects_pdf(
+        blob = pdf_from_objects(
             [
                 b"<< /Type /Catalog /Pages 2 0 R >>",
                 b"<< /Type /Pages /Kids [" + kids + b"] /Count 2000 >>",
@@ -1365,7 +1404,7 @@ class TestMalformedPageTreesAndMaxPages:
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
         ]
         objects.extend([b"null"] * (over_cap - 2))
-        blob = _objects_pdf(objects)
+        blob = pdf_from_objects(objects)
 
         for fn in (
             pdf_page_count,
@@ -1455,7 +1494,7 @@ class TestMalformedPageTreesAndMaxPages:
         """A damaged first page cannot mask the ceiling: the extractor
         refuses the two-page document at budget 1 before reading page 0,
         while the same call without a budget reaches that damage."""
-        blob = _objects_pdf(
+        blob = pdf_from_objects(
             [
                 b"<< /Type /Catalog /Pages 2 0 R >>",
                 b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
@@ -1558,7 +1597,7 @@ class TestPdfClassifyEvidence:
         from tors.documents import pdf_classify
 
         c0 = self._stream_obj(b"BT /F1 12 Tf 50 700 Td (Page zero text) Tj ET")
-        blob = _objects_pdf(
+        blob = pdf_from_objects(
             [
                 b"<< /Type /Catalog /Pages 2 0 R >>",
                 b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
@@ -1576,7 +1615,7 @@ class TestPdfClassifyEvidence:
         from tors.documents import pdf_classify
 
         c0 = self._stream_obj(b"BT /F1 12 Tf 50 700 Td (Page zero text) Tj ET")
-        blob = _objects_pdf(
+        blob = pdf_from_objects(
             [
                 b"<< /Type /Catalog /Pages 2 0 R >>",
                 b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
@@ -1594,7 +1633,7 @@ class TestPdfClassifyEvidence:
         from tors.documents import pdf_classify
 
         c0 = self._stream_obj(b"BT /F1 12 Tf 50 700 Td (Page zero text) Tj ET")
-        blob = _objects_pdf(
+        blob = pdf_from_objects(
             [
                 b"<< /Type /Catalog /Pages 2 0 R >>",
                 b"<< /Type /Pages /Kids [3 0 R] /Count 3 >>",
@@ -1666,7 +1705,7 @@ class TestPdfClassifyEvidence:
         from tors.documents import PageKind, pdf_classify
 
         c0 = self._stream_obj(b"BT /F1 12 Tf 50 700 Td (Page zero text) Tj ET")
-        blob = _objects_pdf(
+        blob = pdf_from_objects(
             [
                 b"<< /Type /Catalog /Pages 2 0 R >>",
                 b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
@@ -1713,7 +1752,7 @@ class TestPdfClassifyEvidence:
             b"BT /F1 12 Tf 50 700 Td "
             b"(Quarterly financial report with embedded chart figure.) Tj ET"
         )
-        blob = _objects_pdf(
+        blob = pdf_from_objects(
             [
                 b"<< /Type /Catalog /Pages 2 0 R >>",
                 b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -1946,7 +1985,7 @@ class TestPdfClassifyEvidence:
         assert inline_cls.pages[0].image_area_ratio == 0.0
 
         form = self._form_obj(_FULL_PAGE_SCAN)
-        wrapped = _objects_pdf(
+        wrapped = pdf_from_objects(
             [
                 b"<< /Type /Catalog /Pages 2 0 R >>",
                 b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -1989,7 +2028,7 @@ class TestPdfClassifyEvidence:
         # pass does not reach, so the only measured image stays the small logo
         # and the engine calls the page empty. The drawn boxes see both.
         form = self._form_obj(_FULL_PAGE_SCAN, xobject_id=5)
-        mixed = _objects_pdf(
+        mixed = pdf_from_objects(
             [
                 b"<< /Type /Catalog /Pages 2 0 R >>",
                 b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -2043,7 +2082,7 @@ class TestPdfClassifyEvidence:
         image = self._jbig2_image_obj(100, 100)
         for height, expected in ((0.99, PageKind.EMPTY), (1, PageKind.SCANNED)):
             content = f"q 100 0 0 {height} 0 0 cm /Im0 Do Q".encode("ascii")
-            blob = _objects_pdf(
+            blob = pdf_from_objects(
                 [
                     b"<< /Type /Catalog /Pages 2 0 R >>",
                     b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -2082,7 +2121,7 @@ class TestPdfClassifyEvidence:
             + junk
             + b"\nendstream"
         )
-        blob = _objects_pdf(
+        blob = pdf_from_objects(
             [
                 b"<< /Type /Catalog /Pages 2 0 R >>",
                 b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
@@ -2154,7 +2193,7 @@ class TestPdfClassifyEvidence:
         if leaf_image is not None:
             objects.append(leaf_image)
         objects.append(cls._stream_obj(b"/F0 Do"))
-        return _objects_pdf(objects)
+        return pdf_from_objects(objects)
 
     def test_shared_form_xobject_dag_fails_closed_across_classify_and_layout(self) -> None:
         """A depth-24 binary shared-Form DAG fails closed deterministically
@@ -2181,7 +2220,7 @@ class TestPdfClassifyEvidence:
         still recover an undecodable raster scan cleanly."""
         from tors.documents import PageKind
 
-        blob = _objects_pdf(
+        blob = pdf_from_objects(
             [
                 b"<< /Type /Catalog /Pages 2 0 R >>",
                 b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -2210,7 +2249,7 @@ class TestPdfClassifyEvidence:
             + junk
             + b"\nendstream"
         )
-        empty_sibling = _objects_pdf(
+        empty_sibling = pdf_from_objects(
             [
                 b"<< /Type /Catalog /Pages 2 0 R >>",
                 b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -2224,7 +2263,7 @@ class TestPdfClassifyEvidence:
         assert empty_cls.page_kinds == [PageKind.EMPTY]
         assert empty_cls.pages_needing_ocr == []
 
-        scan_sibling = _objects_pdf(
+        scan_sibling = pdf_from_objects(
             [
                 b"<< /Type /Catalog /Pages 2 0 R >>",
                 b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -2267,7 +2306,7 @@ class TestPdfClassifyEvidence:
 
         from tors.documents import PageKind, aio
 
-        blob = _objects_pdf(
+        blob = pdf_from_objects(
             [
                 b"<< /Type /Catalog /Pages 2 0 R >>",
                 b"<< /Type /Pages /Kids [5 0 R 6 0 R 7 0 R] /Count 3 >>",
@@ -2379,7 +2418,7 @@ class TestPdfClassifyEvidence:
         verdicts."""
         from tors.documents import PageKind
 
-        blob = _objects_pdf(
+        blob = pdf_from_objects(
             [
                 b"<< /Type /Catalog /Pages 2 0 R >>",
                 b"<< /Type /Pages /Kids [5 0 R 6 0 R] /Count 2 >>",
@@ -2694,7 +2733,7 @@ class TestPdfClassifyEvidence:
         )
         vector_stream = self._stream_obj(b"50 50 200 100 re S\n100 200 m 300 400 l S")
 
-        blob = _objects_pdf(
+        blob = pdf_from_objects(
             [
                 b"<< /Type /Catalog /Pages 2 0 R >>",
                 b"<< /Type /Pages /Kids [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R] /Count 5 >>",
@@ -2818,7 +2857,7 @@ class TestPdfClassifyEvidence:
         assert p_text == cls_again.pages[0]
         assert p_text != p_scan
         assert p_text != "not a PageClassification"
-        text_a_blob = _objects_pdf(
+        text_a_blob = pdf_from_objects(
             [
                 b"<< /Type /Catalog /Pages 2 0 R >>",
                 b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -2831,7 +2870,7 @@ class TestPdfClassifyEvidence:
                 ),
             ]
         )
-        text_b_blob = _objects_pdf(
+        text_b_blob = pdf_from_objects(
             [
                 b"<< /Type /Catalog /Pages 2 0 R >>",
                 b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -2894,7 +2933,7 @@ class TestPdfClassifyEvidence:
         sidecar_stream = self._stream_obj(
             _FULL_PAGE_SCAN + b"\n" + _INVISIBLE_SIDECAR_TEXT
         )
-        blob = _objects_pdf(
+        blob = pdf_from_objects(
             [
                 b"<< /Type /Catalog /Pages 2 0 R >>",
                 b"<< /Type /Pages /Kids [5 0 R 6 0 R 7 0 R] /Count 3 >>",
@@ -2974,7 +3013,7 @@ class TestPdfClassifyEvidence:
         page, invisible text under a thumbnail-sized image, and image-free
         hidden text."""
         stream = self._stream_obj
-        return _objects_pdf(
+        return pdf_from_objects(
             [
                 b"<< /Type /Catalog /Pages 2 0 R >>",
                 b"<< /Type /Pages /Kids [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R] /Count 5 >>",
@@ -3088,7 +3127,7 @@ class TestPdfClassifyEvidence:
                 + b"\nendstream"
             )
             scan_stream = self._stream_obj(_FULL_PAGE_SCAN)
-            return _objects_pdf(
+            return pdf_from_objects(
                 [
                     b"<< /Type /Catalog /Pages 2 0 R >>",
                     b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",

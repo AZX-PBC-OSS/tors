@@ -1513,6 +1513,44 @@ class TestCompiledRedactorScaling:
         first_clean_ratio(measure, check, samples=3, label="the nested kv key-count ratio")
 
     @pytest.mark.timing
+    @pytest.mark.parametrize("key_match", ["exact", "segment"])
+    def test_kv_suffix_matching_does_not_enumerate_nested_key_prefixes(
+        self, key_match: str
+    ) -> None:
+        """A `kv` suffix lookup (`exact` or `segment`) walks a reversed prefix
+        trie directly in O(K) per delimiter instead of running an overlapping
+        automaton search that pays O(K^2) on nested `"a"*k` key chains. Growing
+        both the nested key chain and the key run 4x (80 -> 320, well inside the
+        64 KiB spec budget) stays linear (~4x, under 9x at 3x per doubling)
+        while an overlapping scan quadruples per doubling (~16x)."""
+
+        def build(count: int) -> tuple[tors.CompiledRedactor, str]:
+            redactor = tors.CompiledRedactor(
+                [
+                    tors.Rule.kv(
+                        "creds",
+                        ["a" * length for length in range(1, count + 1)],
+                        key_match=key_match,  # type: ignore[arg-type]
+                        anchors=[],
+                    )
+                ]
+            )
+            unit = "a" * count + "=secret "
+            return redactor, unit * 128
+
+        small, small_text = build(80)
+        large, large_text = build(320)
+        assert small.scrub(small_text) == ("a" * 80 + "=*** ") * 128
+        assert large.scrub(large_text) == ("a" * 320 + "=*** ") * 128
+
+        _assert_linear_pair(
+            lambda: small.scrub(small_text),
+            lambda: large.scrub(large_text),
+            factor=4,
+            label=f"the nested kv {key_match} suffix chain",
+        )
+
+    @pytest.mark.timing
     def test_failed_prefix_candidate_flood_stays_linear(self) -> None:
         """A marker at every clean boundary whose tail is always empty: every
         candidate fails, none rescans the suffix. Measured 3.95 -> 8.01 ->

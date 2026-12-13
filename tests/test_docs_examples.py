@@ -21,7 +21,7 @@ import uuid as stdlib_uuid
 import pytest
 
 import tors
-from documents import ENGINES_DIR
+from documents import ENGINES_DIR, pdf_from_objects, pdf_page_objects
 
 
 class TestReadmeExamples:
@@ -2027,27 +2027,8 @@ class TestIndexExamples:
         import tempfile
 
         content = b"BT /F1 18 Tf 50 700 Td (Quarterly Review Q3 2026) Tj ET"
-        objects = [
-            b"<< /Type /Catalog /Pages 2 0 R >>",
-            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> "
-            b"/MediaBox [0 0 612 792] /Contents 5 0 R >>",
-            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-            f"<< /Length {len(content)} >>\nstream\n".encode() + content + b"\nendstream",
-        ]
-        out = bytearray(b"%PDF-1.4\n")
-        offsets = [0]
-        for idx, obj in enumerate(objects, start=1):
-            offsets.append(len(out))
-            out += f"{idx} 0 obj\n".encode() + obj + b"\nendobj\n"
-        xref = len(out)
-        n = len(objects) + 1
-        out += f"xref\n0 {n}\n".encode() + b"0000000000 65535 f \n"
-        for off in offsets[1:]:
-            out += f"{off:010d} 00000 n \n".encode()
-        out += f"trailer\n<< /Size {n} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF".encode()
         path = pathlib.Path(tempfile.mkdtemp()) / "incoming.pdf"
-        path.write_bytes(bytes(out))
+        path.write_bytes(pdf_from_objects(pdf_page_objects(content)))
 
         import tors.documents
 

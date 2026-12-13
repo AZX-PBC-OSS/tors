@@ -2059,7 +2059,7 @@ Seven modes, each a fixed table or transformation, no configuration:
 - `nfkc_default_ignorable` — drop the 17 Unicode 16.0.0
   `Default_Ignorable_Code_Point` ranges (and any default-ignorable scalar an
   expansion produces), then apply per-scalar NFKC and (with `fold_fullstop`)
-  map `U+3002` to `.`. ASCII whitespace (` `, `\t`, `\n`, `\r`), other C0/C1
+  map `U+3002` to `.`. ASCII whitespace (space, `\t`, `\n`, `\r`), other C0/C1
   controls, literal `U+FFFD`, neutralized lone surrogates, non-DI fillers
   (`U+2800`), and Turkish `İ`/`ı` stay intact, so multiline documents keep
   their whitespace boundaries while hidden format characters (`U+2063`,
@@ -3531,6 +3531,14 @@ keep the captured-subspan targeting described above. So
 `allow_prefixes=["password=vault:"]` does not exempt that pair — the full
 `key=value` text is not the allowlist subject.
 
+> **Warning**: an exempt `kv` match skips its entire value span, and an
+> unquoted value runs until ASCII whitespace (space, `\t`, `\n`, `\r`), `&`, `;`,
+> `,`, `"`, or `'` (not `:` or `=`). Because of that,
+> `allow_prefixes=["vault:"]` on `password=vault:x:api_key=secret` exempts the
+> entire run without re-examining the nested `api_key=secret` pair inside that
+> rule. Prefer `allow_exact` or separate rules when untrusted `:`/`=`-adjacent
+> text can follow an allowlisted prefix.
+
 Inside one rule the two filters mean different things, and the difference is
 deliberate. For `segment` and `kv` rules, an **exempt** match declares a
 *region* safe, so its whole span is skipped and nothing nested inside it is
@@ -3562,7 +3570,7 @@ byte budgets. A maximal cap that lands inside a multibyte scalar backs off to
 the previous boundary; a fixed-width run that would split a scalar does not
 match. No reported or spliced span can cut through UTF-8.
 
-**`Boundary`**:},{ `"none"`, `"word"` (ASCII `[A-Za-z0-9_]`), `"token"`
+**`Boundary`**: `"none"`, `"word"` (ASCII `[A-Za-z0-9_]`), `"token"`
 (`[A-Za-z0-9_-]`), or `{"exclude": CharsetSpec}` — the charset a
 character *may not* be for the edge to count as a boundary (the Warden
 path rule's shape: no `:` or digit or `/` before the slash).
@@ -11283,7 +11291,7 @@ in-memory spelling. `True` means the container carries macro evidence:
   ([MS-OFFMACRO2] is Word-only, so the Excel and PowerPoint spellings of that
   path are not evidence, and neither is a standalone
   `vbaProjectSignature.bin`), an `xl/macrosheets/*` or
-  `xl/intlmacrosheets/*` part, a macro content type in `[Content_Types].xml`,
+  `xl/intlmacrosheets/*` part, a macro part content type in `[Content_Types].xml`,
   or a macro relationship type in `_rels/.rels` or the three fixed main-part
   relationship files (`word/_rels/document.xml.rels`,
   `xl/_rels/workbook.xml.rels`, `ppt/_rels/presentation.xml.rels`).

@@ -180,9 +180,55 @@ pub(crate) struct ZipPart<'a> {
 /// record index where parsing failed (so identical failing candidates skip in
 /// O(1)).
 #[derive(Default)]
-struct DirState {
+pub(crate) struct DirState {
     parsed_max: u64,
-    failed_at: Option<u64>,
+    pub(crate) failed_at: Option<u64>,
+}
+
+impl DirState {
+    pub(crate) fn record_failure(&mut self, at: u64) {
+        self.failed_at = Some(self.failed_at.map_or(at, |prev| prev.min(at)));
+    }
+}
+
+/// Outcome of walking `records` central-directory entries from a candidate base.
+enum CdWalkOutcome {
+    Complete,
+    /// 1-based record count at which parsing failed (`idx + 1`), so a later
+    /// candidate with `records >= at` for the same `(base, delta)` fails at or
+    /// before its end while any shorter candidate (`records < at`) may still
+    /// complete cleanly.
+    FailedAt(u64),
+    BudgetExhausted,
+}
+
+/// Walk `records` sequential central-directory entries starting at `base` in
+/// `bytes`, charging each step against `walked_records <= max_total_records`
+/// and handing each parsed `(record_offset, part)` to `on_part`.
+fn walk_cd_records<'a>(
+    bytes: &'a [u8],
+    base: usize,
+    records: u64,
+    delta: u64,
+    max_total_records: u64,
+    walked_records: &mut u64,
+    mut on_part: impl FnMut(usize, ZipPart<'a>),
+) -> CdWalkOutcome {
+    let mut at = base;
+    for idx in 0..records {
+        *walked_records = walked_records.saturating_add(1);
+        if *walked_records > max_total_records {
+            return CdWalkOutcome::BudgetExhausted;
+        }
+        match parse_cd_record(bytes, at, bytes.len(), delta) {
+            Some((next, part)) => {
+                on_part(at, part);
+                at = next;
+            }
+            None => return CdWalkOutcome::FailedAt(idx + 1),
+        }
+    }
+    CdWalkOutcome::Complete
 }
 
 /// Cumulative central-directory record walk ceiling across distinct EOCD
@@ -291,35 +337,34 @@ pub(crate) fn zip_parts_with_index<'a>(
             }
         }
         scratch.clear();
-        let mut at = base;
-        let mut failed_at: Option<u64> = None;
-        for idx in 0..records {
-            walked_records = walked_records.saturating_add(1);
-            if walked_records > max_total_records {
+        match walk_cd_records(
+            bytes,
+            base,
+            records,
+            delta,
+            max_total_records,
+            &mut walked_records,
+            |record_offset, part| scratch.push((record_offset, part)),
+        ) {
+            CdWalkOutcome::BudgetExhausted => {
                 return Err(unauditable(
                     "end-of-directory candidates exceed this lane's central-directory audit budget",
                 ));
             }
-            match parse_cd_record(bytes, at, bytes.len(), delta) {
-                Some((next, part)) => {
-                    scratch.push((at, part));
-                    at = next;
-                }
-                None => {
-                    failed_at = Some(idx + 1);
-                    break;
-                }
+            CdWalkOutcome::FailedAt(at_idx) => {
+                seen_dirs
+                    .entry((base, delta))
+                    .or_default()
+                    .record_failure(at_idx);
+                continue;
             }
-        }
-        let state = seen_dirs.entry((base, delta)).or_default();
-        if let Some(at_idx) = failed_at {
-            state.failed_at = Some(state.failed_at.map_or(at_idx, |prev| prev.min(at_idx)));
-            continue;
+            CdWalkOutcome::Complete => {}
         }
         // Only a candidate whose records fully parse counts as resolved:
         // one whose walk dies mid-record is a candidate the reader's own
         // walk rejects the same way, so neither side ever reads a partial
         // take.
+        let state = seen_dirs.entry((base, delta)).or_default();
         state.parsed_max = state.parsed_max.max(records);
         resolved_any = true;
         for (record_offset, part) in scratch.drain(..) {
@@ -422,30 +467,25 @@ pub(crate) fn first_eocd_zip_parts_with_index<'a>(
             continue;
         }
         scratch.clear();
-        let mut at = base;
-        let mut failed_at: Option<u64> = None;
-        for idx in 0..records {
-            walked_records = walked_records.saturating_add(1);
-            if walked_records > max_total_records {
-                return None;
+        match walk_cd_records(
+            bytes,
+            base,
+            records,
+            delta,
+            max_total_records,
+            &mut walked_records,
+            |_, part| scratch.push(part),
+        ) {
+            CdWalkOutcome::BudgetExhausted => return None,
+            CdWalkOutcome::FailedAt(at_idx) => {
+                seen_dirs
+                    .entry((base, delta))
+                    .or_default()
+                    .record_failure(at_idx);
+                continue;
             }
-            match parse_cd_record(bytes, at, bytes.len(), delta) {
-                Some((next, part)) => {
-                    scratch.push(part);
-                    at = next;
-                }
-                None => {
-                    failed_at = Some(idx + 1);
-                    break;
-                }
-            }
+            CdWalkOutcome::Complete => return Some(scratch),
         }
-        if let Some(at_idx) = failed_at {
-            let state = seen_dirs.entry((base, delta)).or_default();
-            state.failed_at = Some(state.failed_at.map_or(at_idx, |prev| prev.min(at_idx)));
-            continue;
-        }
-        return Some(scratch);
     }
     None
 }
@@ -886,32 +926,27 @@ fn evaluate_seekable_candidate<'a>(
         return SeekableStep::Rejected;
     }
     let mut parts = Vec::new();
-    let mut at = cd_buf_pos;
-    let mut failed_at: Option<u64> = None;
-    for idx in 0..records {
-        *walked_records = walked_records.saturating_add(1);
-        if *walked_records > max_total_records {
-            return SeekableStep::BudgetExhausted(
-                "end-of-directory candidates exceed this lane's central-directory audit budget",
-            );
+    match walk_cd_records(
+        bytes,
+        cd_buf_pos,
+        records,
+        delta,
+        max_total_records,
+        walked_records,
+        |_, part| parts.push(part),
+    ) {
+        CdWalkOutcome::BudgetExhausted => SeekableStep::BudgetExhausted(
+            "end-of-directory candidates exceed this lane's central-directory audit budget",
+        ),
+        CdWalkOutcome::FailedAt(at_idx) => {
+            seen_dirs
+                .entry((abs_cd_base, delta))
+                .or_default()
+                .record_failure(at_idx);
+            SeekableStep::Rejected
         }
-        match parse_cd_record(bytes, at, bytes.len(), delta) {
-            Some((next, part)) => {
-                parts.push(part);
-                at = next;
-            }
-            None => {
-                failed_at = Some(idx + 1);
-                break;
-            }
-        }
+        CdWalkOutcome::Complete => SeekableStep::Resolved(parts),
     }
-    if let Some(at_idx) = failed_at {
-        let state = seen_dirs.entry((abs_cd_base, delta)).or_default();
-        state.failed_at = Some(state.failed_at.map_or(at_idx, |prev| prev.min(at_idx)));
-        return SeekableStep::Rejected;
-    }
-    SeekableStep::Resolved(parts)
 }
 
 /// One end-of-directory candidate, resolved the way the reader resolves

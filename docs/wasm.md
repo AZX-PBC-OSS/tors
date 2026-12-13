@@ -398,6 +398,14 @@ exempting.scrub("Bearer trusted-token-1234567890"); // "Bearer trusted-token-123
 // then `exempting.free()`
 ```
 
+> **Warning**: an exempt `kv` match skips its entire value span, and an
+> unquoted value runs until ASCII whitespace (space, `\t`, `\n`, `\r`), `&`,
+> `;`, `,`, `"`, or `'` (not `:` or `=`). With `allowPrefixes: ["vault:"]`,
+> `password=vault:x:api_key=secret` exempts the entire run without re-examining
+> the nested `api_key=secret` pair inside that rule. Prefer `allowExact` or
+> separate rules when untrusted `:`/`=`-adjacent text can follow an allowlisted
+> prefix.
+
 `Rule.kv` also takes the key matcher's three key-matching options,
 `splitCamelCase`, `separatorEquivalence`, and `caseFold`, with the same meaning
 and mode/fold validation as the compiled key matcher documents below: the `kv`

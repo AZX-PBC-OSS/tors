@@ -520,7 +520,7 @@ pub(super) fn zip_with_eocd_comment_decoy(
     out
 }
 
-fn write_stored_local(out: &mut Vec<u8>, name: &[u8], data: &[u8]) {
+pub(super) fn write_stored_local(out: &mut Vec<u8>, name: &[u8], data: &[u8]) {
     let len = data.len() as u32;
     out.extend_from_slice(&ZIP_LOCAL_HEADER_SIG);
     out.extend_from_slice(&20u16.to_le_bytes());
@@ -537,7 +537,13 @@ fn write_stored_local(out: &mut Vec<u8>, name: &[u8], data: &[u8]) {
     out.extend_from_slice(data);
 }
 
-fn write_stored_cd(out: &mut Vec<u8>, name: &[u8], data: &[u8], local_offset: u32, comment: &[u8]) {
+pub(super) fn write_stored_cd(
+    out: &mut Vec<u8>,
+    name: &[u8],
+    data: &[u8],
+    local_offset: u32,
+    comment: &[u8],
+) {
     let len = data.len() as u32;
     out.extend_from_slice(&ZIP_CENTRAL_SIG);
     out.extend_from_slice(&20u16.to_le_bytes());
@@ -560,7 +566,7 @@ fn write_stored_cd(out: &mut Vec<u8>, name: &[u8], data: &[u8], local_offset: u3
     out.extend_from_slice(comment);
 }
 
-fn write_eocd(
+pub(super) fn write_eocd(
     out: &mut Vec<u8>,
     on_disk: u16,
     total: u16,

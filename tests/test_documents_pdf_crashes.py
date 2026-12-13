@@ -53,7 +53,7 @@ from typing import Any
 
 import pytest
 
-from documents import ENGINES_CORPUS
+from documents import ENGINES_CORPUS, pdf_from_objects, pdf_page_objects
 from tors.documents import (
     page_geometry,
     page_images,
@@ -550,30 +550,6 @@ class TestPrescanParityClosesBypassShapes:
             + b"\n10 0 obj\n<< /Type /ObjStm /Filter /ASCIIHexDecode /Length 4 >>\n"
             + b"stream\nAAAA\nendstream\n"
         )
-        objects = [
-            b"<< /Type /Catalog /Pages 2 0 R >>",
-            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >>"
-            b" /MediaBox [0 0 612 792] /Contents 5 0 R >>",
-            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-            f"<< /Length {len(payload)} >>\nstream\n".encode("ascii")
-            + payload
-            + b"\nendstream",
-        ]
-        out = bytearray(b"%PDF-1.4\n")
-        offsets = [0]
-        for number, body in enumerate(objects, start=1):
-            offsets.append(len(out))
-            out += f"{number} 0 obj\n".encode("ascii") + body + b"\nendobj\n"
-        xref_at = len(out)
-        out += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("ascii")
-        for offset in offsets[1:]:
-            out += f"{offset:010d} 00000 n \n".encode("ascii")
-        out += (
-            f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
-            f"startxref\n{xref_at}\n%%EOF\n"
-        ).encode("ascii")
-
-        pages, markdown = pdf_extract(data=bytes(out))
+        pages, markdown = pdf_extract(data=pdf_from_objects(pdf_page_objects(payload)))
         assert pages == ["Hello world"]
         assert "Hello world" in markdown

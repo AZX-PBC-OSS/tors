@@ -36,14 +36,18 @@ pub struct CompiledKeyMatcher {
     /// canonically identical spellings share one pattern and retain every
     /// registration for literal-spelling resolution.
     groups: Vec<KeyGroup>,
-    /// One ranked-search automaton over the canonicalized `keys`; `None` for
-    /// an `exact_keys`-only matcher and for a KV substring matcher, which uses
-    /// the leftmost-longest automaton below instead.
+    /// One ranked-search automaton over the canonicalized `keys`, built only
+    /// for standalone matchers; `None` for an `exact_keys`-only matcher and
+    /// for `kv` rules, which use `kv_substring_automaton` or `kv_suffix_trie`.
     automaton: Option<AhoCorasick>,
     /// The leftmost-longest automaton a `kv` substring lookup searches once.
     /// The standalone matcher needs every overlapping hit for its documented
     /// candidate ranking; the delimiter-shaped question needs only the winner.
     kv_substring_automaton: Option<AhoCorasick>,
+    /// Flat CSR reversed byte trie for `kv` exact/segment suffix lookups.
+    /// Walking backwards from a delimiter visits at most the matched suffix
+    /// depth in O(K) instead of enumerating nested prefixes in O(K^2).
+    kv_suffix_trie: Option<SuffixTrie>,
     /// Whole-input patterns, matched literally: never camel-split and never
     /// separator-canonicalized. The configured case folding still applies.
     exact_keys: Vec<String>,
@@ -51,6 +55,8 @@ pub struct CompiledKeyMatcher {
     /// configured case folding, then registration index, for
     /// allocation-free binary search in `exact_hit`.
     exact_by_spelling: Vec<usize>,
+    /// Which engine flavor built this matcher (`Standalone` vs `Kv`).
+    flavor: KeyMatcherFlavor,
     mode: KeyMode,
     /// Bitmask over ASCII bytes (`0..128`) for O(1) separator lookup; when
     /// case folding is on, ASCII letters populate both case bits.
@@ -65,13 +71,6 @@ pub struct CompiledKeyMatcher {
     /// camelCase boundary line up with a separator inside a pattern, which is
     /// the one thing the camel-canonicalized second pass exists for.
     has_multi_segment_keys: bool,
-    /// The longest canonical pattern, in bytes: how far back the
-    /// delimiter-shaped suffix query has to look to see every key that could
-    /// end there.
-    max_pattern_bytes: usize,
-    /// The final canonical byte of each pattern. A delimiter whose preceding
-    /// scalar cannot produce any of them needs no suffix-window scan.
-    suffix_final_bytes: HashSet<u8>,
     /// Characters appearing in registered keys outside the key-continuation
     /// class (excluding the delimiters `=`/`:`, whitespace, quotes, and
     /// backslash), so a non-ASCII or punctuated key keeps its own token in the
@@ -193,9 +192,11 @@ impl Default for KeyMatcherOptions {
     }
 }
 
-/// Which engine flavor a compilation builds for. Standalone matchers answer
-/// whole-key queries; `kv` rules also build the delimiter-loop indexes.
-#[derive(Clone, Copy, Eq, PartialEq)]
+/// Which engine flavor a compilation builds for. `Standalone` builds the
+/// whole-key `automaton`; `Kv` builds only the delimiter-loop indexes
+/// (`kv_suffix_trie` for exact/segment matching, `kv_substring_automaton` for
+/// substring matching).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum KeyMatcherFlavor {
     Standalone,
     Kv,
@@ -453,7 +454,8 @@ impl CompiledKeyMatcher {
         });
         let is_kv = flavor == KeyMatcherFlavor::Kv;
         let kv_substring = is_kv && mode == KeyMode::Substring;
-        let automaton = if patterns.is_empty() || kv_substring {
+        let kv_suffix = is_kv && mode != KeyMode::Substring;
+        let automaton = if patterns.is_empty() || is_kv {
             None
         } else {
             let automaton = AhoCorasickBuilder::new()
@@ -496,17 +498,12 @@ impl CompiledKeyMatcher {
         } else {
             None
         };
+        let kv_suffix_trie = if kv_suffix {
+            Some(SuffixTrie::build(&patterns)?)
+        } else {
+            None
+        };
         Ok(Self {
-            max_pattern_bytes: patterns.iter().map(Vec::len).max().unwrap_or(0),
-            suffix_final_bytes: if is_kv && mode != KeyMode::Substring {
-                patterns
-                    .iter()
-                    .filter_map(|pattern| pattern.last())
-                    .copied()
-                    .collect()
-            } else {
-                HashSet::new()
-            },
             token_extra_chars: if kv_substring {
                 token_extra_chars(&keys)
             } else {
@@ -526,8 +523,10 @@ impl CompiledKeyMatcher {
             groups,
             automaton,
             kv_substring_automaton,
+            kv_suffix_trie,
             exact_keys,
             exact_by_spelling,
+            flavor,
             mode,
             separator_mask,
             canonical_separator,
@@ -572,6 +571,11 @@ impl CompiledKeyMatcher {
 
     /// The best `keys` candidate, ranked by the documented tie-break.
     fn best_hit(&self, key: &str) -> Option<KeyHit> {
+        debug_assert_eq!(
+            self.flavor,
+            KeyMatcherFlavor::Standalone,
+            "whole-key queries require KeyMatcherFlavor::Standalone"
+        );
         let raw = key.as_bytes();
         let mut best: Option<KeyHit> = None;
         if self.automaton.is_some() {
@@ -630,53 +634,32 @@ impl CompiledKeyMatcher {
         if self.groups.is_empty() || end > raw.len() || end <= floor {
             return None;
         }
-        // A hit ends with the last scalar's canonical bytes in either pass:
-        // camel splitting inserts separators only before a scalar, never after
-        // the last one. Reject an impossible final byte before walking the
-        // longest-key window at every delimiter.
-        let last = text[floor..end]
-            .chars()
-            .next_back()
-            .expect("end is past floor");
-        let mut buffer = [0u8; 4];
-        let len = self.canonical_scalar(last, &mut buffer);
-        if !self.suffix_final_bytes.contains(&buffer[len - 1]) {
-            return None;
-        }
-        // No registered key is longer than this in canonical bytes, so the
-        // window reaches back only as far as the longest one could.
+        let trie = self.kv_suffix_trie.as_ref()?;
         scratch.starts.clear();
-        let mut start = end;
-        let mut covered = 0usize;
-        for (offset, c) in text[floor..end].char_indices().rev() {
-            if covered >= self.max_pattern_bytes {
-                break;
-            }
-            let mut buffer = [0u8; 4];
-            covered += self.canonical_scalar(c, &mut buffer);
-            start = floor + offset;
-        }
-        if start == end {
+        if !self.collect_suffix_starts(trie, text, floor, end, None, scratch) {
             return None;
         }
-        let camel_active =
-            self.split_camel_case && raw[start..end].iter().any(u8::is_ascii_uppercase);
-        self.collect_suffix_starts(text, start, end, None, scratch);
-        if camel_active && self.has_multi_segment_keys {
+        if self.split_camel_case && self.has_multi_segment_keys {
             self.collect_suffix_starts(
+                trie,
                 text,
-                start,
+                floor,
                 end,
                 Some(KEY_MATCHER_SEPARATOR_SENTINEL),
                 scratch,
             );
+            scratch.starts.sort_unstable();
+            scratch.starts.dedup();
+        } else {
+            // Pass 1 walks strictly decreasing raw starts without duplicates,
+            // so reversing yields ascending starts (longest suffix first) in O(K).
+            scratch.starts.reverse();
+            debug_assert!(scratch.starts.windows(2).all(|pair| pair[0] < pair[1]));
         }
-        scratch.starts.sort_unstable();
-        scratch.starts.dedup();
         for &start_of_key in &scratch.starts {
             let hit = KvSuffixHit {
                 start: start_of_key,
-                camel_boundary: camel_active
+                camel_boundary: self.split_camel_case
                     && camel_boundary_at(raw, self.separator_mask, start_of_key),
             };
             if accept(hit) {
@@ -746,59 +729,49 @@ impl CompiledKeyMatcher {
         start
     }
 
-    /// Fill `scratch` with `text[start..end]` canonicalized, recording the raw
-    /// offset behind each canonical byte, and (when `virtual_separator` is
-    /// set) a virtual separator at every raw camelCase boundary. Then append
-    /// the raw start of every registered key whose canonical form ends exactly
-    /// at `end`.
+    /// Walk `text[floor..end]` backwards through `trie`, canonicalizing one
+    /// scalar at a time and appending the raw start of every registered key
+    /// ending at `end`. Returns `false` if the final scalar before `end`
+    /// cannot match any pattern ending (so neither pass can match).
     fn collect_suffix_starts(
         &self,
+        trie: &SuffixTrie,
         text: &str,
-        start: usize,
+        floor: usize,
         end: usize,
         virtual_separator: Option<u8>,
         scratch: &mut KeyScanScratch,
-    ) {
-        let Some(automaton) = self.automaton.as_ref() else {
-            return;
-        };
-        self.canonicalize_window(text, start, end, virtual_separator, scratch);
-        let canonical_len = scratch.len();
-        let (canonical, origins, starts) = scratch.split_canonical();
-        for hit in automaton.find_overlapping_iter(canonical) {
-            if hit.end() == canonical_len {
-                starts.push(origins[hit.start()]);
-            }
-        }
-    }
-
-    /// Canonicalize `text[start..end]` into `scratch`'s byte buffer, one raw
-    /// origin per canonical byte.
-    fn canonicalize_window(
-        &self,
-        text: &str,
-        start: usize,
-        end: usize,
-        virtual_separator: Option<u8>,
-        scratch: &mut KeyScanScratch,
-    ) {
-        scratch.clear();
+    ) -> bool {
         let raw = text.as_bytes();
-        for (offset, c) in text[start..end].char_indices() {
-            let origin = start + offset;
+        let mut node = 0u32;
+        let mut first_scalar = true;
+        for (offset, c) in text[floor..end].char_indices().rev() {
+            let origin = floor + offset;
+            let mut buffer = [0u8; 4];
+            let len = self.canonical_scalar(c, &mut buffer);
+            for &byte in buffer[..len].iter().rev() {
+                let Some(next) = trie.step(node, byte) else {
+                    return !first_scalar;
+                };
+                node = next;
+            }
+            first_scalar = false;
+            if trie.is_terminal(node) {
+                scratch.starts.push(origin);
+            }
             if let Some(separator) = virtual_separator
                 && camel_boundary_at(raw, self.separator_mask, origin)
             {
-                scratch.push(separator);
-                scratch.push_origin(origin);
-            }
-            let mut buffer = [0u8; 4];
-            let len = self.canonical_scalar(c, &mut buffer);
-            scratch.push_slice(&buffer[..len]);
-            for _ in 0..len {
-                scratch.push_origin(origin);
+                let Some(next) = trie.step(node, separator) else {
+                    break;
+                };
+                node = next;
+                if trie.is_terminal(node) {
+                    scratch.starts.push(origin);
+                }
             }
         }
+        true
     }
 
     /// The canonical bytes of one raw scalar: folded by the configured
@@ -1230,7 +1203,8 @@ impl SpanMap<'_> {
 const KEY_MATCHER_STACK_BYTES: usize = 128;
 
 /// [`CompiledKeyMatcher::matching_key`]'s and
-/// [`CompiledKeyMatcher::suffix_key`]'s canonicalized byte buffer: a
+/// [`CompiledKeyMatcher::substring_key`]'s canonicalized byte buffer, plus
+/// [`CompiledKeyMatcher::suffix_key`]'s reusable candidate list: a
 /// metadata-key-sized canonicalized haystack stays on the stack, and a buffer
 /// that outgrows the window spills to the heap in place. (`std` has no
 /// stack-backed byte buffer, and the redaction graph carries no
@@ -1245,8 +1219,8 @@ const KEY_MATCHER_STACK_BYTES: usize = 128;
 ///
 /// A `kv` rule reuses one of these for its whole delimiter loop, which is what
 /// keeps resolving a key free of per-delimiter allocation: `origins` holds the
-/// raw offset behind each canonical byte, and `starts` the candidates one
-/// suffix query found.
+/// raw offset behind each canonical byte for `substring_key`, and `starts`
+/// holds the candidate raw starts one `suffix_key` query found.
 pub(crate) struct KeyScanScratch {
     /// The stack window.
     stack: [u8; 2 * KEY_MATCHER_STACK_BYTES],
@@ -1332,23 +1306,127 @@ impl KeyScanScratch {
             None => &self.stack[..self.len],
         }
     }
+}
 
-    /// The canonical buffer, its per-byte raw origins, and the candidate list
-    /// at once: the suffix scan reads the first two while appending to the
-    /// third.
-    fn split_canonical(&mut self) -> (&[u8], &[usize], &mut Vec<usize>) {
-        let Self {
-            stack,
-            len,
-            heap,
-            origins,
-            starts,
-        } = self;
-        let canonical: &[u8] = match heap {
-            Some(heap) => heap,
-            None => &stack[..*len],
-        };
-        (canonical, origins, starts)
+/// One node in [`SuffixTrie`], storing a contiguous slice of sorted outgoing
+/// byte edges in the trie's flat CSR arrays.
+struct SuffixNode {
+    edge_start: u32,
+    edge_len: u16,
+    terminal: bool,
+}
+
+/// Flat CSR reversed byte trie over canonicalized `kv` key patterns.
+///
+/// Patterns are inserted from last byte to first, so a single backward walk
+/// from a delimiter finds every registered key ending there in O(K) steps with
+/// zero per-node heap allocations.
+struct SuffixTrie {
+    nodes: Vec<SuffixNode>,
+    edge_bytes: Vec<u8>,
+    edge_targets: Vec<u32>,
+}
+
+impl SuffixTrie {
+    fn build(patterns: &[Vec<u8>]) -> Result<Self> {
+        const NONE: u32 = u32::MAX;
+
+        fn checked_u32(value: usize) -> Result<u32> {
+            u32::try_from(value)
+                .ok()
+                .filter(|&v| v < NONE)
+                .ok_or_else(|| RedactorError::new("key suffix trie exceeds index capacity"))
+        }
+
+        let mut head: Vec<u32> = vec![NONE];
+        let mut terminal: Vec<bool> = vec![false];
+        let mut edge_count: Vec<u16> = vec![0];
+        let mut link_byte: Vec<u8> = Vec::new();
+        let mut link_target: Vec<u32> = Vec::new();
+        let mut link_next: Vec<u32> = Vec::new();
+
+        for pattern in patterns {
+            let mut node = 0usize;
+            for &byte in pattern.iter().rev() {
+                let mut cur = head[node];
+                let mut found = None;
+                while cur != NONE {
+                    let idx = cur as usize;
+                    if link_byte[idx] == byte {
+                        found = Some(link_target[idx] as usize);
+                        break;
+                    }
+                    cur = link_next[idx];
+                }
+                node = match found {
+                    Some(next) => next,
+                    None => {
+                        let next_node = checked_u32(head.len())?;
+                        let edge_id = checked_u32(link_byte.len())?;
+                        head.push(NONE);
+                        terminal.push(false);
+                        edge_count.push(0);
+                        link_byte.push(byte);
+                        link_target.push(next_node);
+                        link_next.push(head[node]);
+                        head[node] = edge_id;
+                        edge_count[node] += 1;
+                        next_node as usize
+                    }
+                };
+            }
+            terminal[node] = true;
+        }
+
+        let node_count = head.len();
+        let total_edges = link_byte.len();
+        let mut nodes = Vec::with_capacity(node_count);
+        let mut edge_bytes = Vec::with_capacity(total_edges);
+        let mut edge_targets = Vec::with_capacity(total_edges);
+        let mut scratch_edges: Vec<(u8, u32)> = Vec::new();
+
+        for node in 0..node_count {
+            let edge_start = checked_u32(edge_bytes.len())?;
+            let edge_len = edge_count[node];
+            scratch_edges.clear();
+            let mut cur = head[node];
+            while cur != NONE {
+                let idx = cur as usize;
+                scratch_edges.push((link_byte[idx], link_target[idx]));
+                cur = link_next[idx];
+            }
+            debug_assert_eq!(scratch_edges.len(), usize::from(edge_len));
+            scratch_edges.sort_unstable_by_key(|&(byte, _)| byte);
+            for &(byte, target) in &scratch_edges {
+                edge_bytes.push(byte);
+                edge_targets.push(target);
+            }
+            nodes.push(SuffixNode {
+                edge_start,
+                edge_len,
+                terminal: terminal[node],
+            });
+        }
+
+        Ok(Self {
+            nodes,
+            edge_bytes,
+            edge_targets,
+        })
+    }
+
+    #[inline]
+    fn step(&self, node: u32, byte: u8) -> Option<u32> {
+        let entry = &self.nodes[node as usize];
+        let start = entry.edge_start as usize;
+        let end = start + usize::from(entry.edge_len);
+        let idx = self.edge_bytes[start..end].binary_search(&byte).ok()?;
+        Some(self.edge_targets[start + idx])
+    }
+
+    #[inline]
+    fn is_terminal(&self, node: u32) -> bool {
+        self.nodes[node as usize].terminal
     }
 }
 
@@ -2445,5 +2523,178 @@ mod tests {
             });
             assert!(!err.message().is_empty(), "a refusal carried no message");
         }
+    }
+
+    // --- kv suffix trie -----------------------------------------------------
+
+    fn kv_matcher(keys: &[&str], options: KeyMatcherOptions) -> CompiledKeyMatcher {
+        CompiledKeyMatcher::compile_for_kv(keys.iter().map(|k| (*k).to_owned()).collect(), options)
+            .expect("kv matcher compiles")
+    }
+
+    #[test]
+    fn kv_suffix_trie_is_built_only_for_kv_exact_and_segment_flavors() {
+        let standalone = matcher(&["api_key"], &[], KeyMode::Segment, "._-");
+        assert!(standalone.automaton.is_some());
+        assert!(standalone.kv_suffix_trie.is_none());
+        assert!(standalone.kv_substring_automaton.is_none());
+
+        for mode in [KeyMode::Exact, KeyMode::Segment] {
+            let kv = kv_matcher(
+                &["api_key"],
+                KeyMatcherOptions {
+                    mode,
+                    ..segment_options("._-")
+                },
+            );
+            assert!(kv.automaton.is_none());
+            assert!(kv.kv_suffix_trie.is_some());
+            assert!(kv.kv_substring_automaton.is_none());
+        }
+
+        let kv_sub = kv_matcher(
+            &["api_key"],
+            KeyMatcherOptions {
+                mode: KeyMode::Substring,
+                ..segment_options("._-")
+            },
+        );
+        assert!(kv_sub.automaton.is_none());
+        assert!(kv_sub.kv_suffix_trie.is_none());
+        assert!(kv_sub.kv_substring_automaton.is_some());
+    }
+
+    #[test]
+    fn kv_suffix_key_offers_nested_prefixes_longest_first_with_boundary_fallthrough() {
+        let keys: Vec<String> = (1..=64).map(|n| "a".repeat(n)).collect();
+        let compiled = CompiledKeyMatcher::compile_for_kv(
+            keys,
+            KeyMatcherOptions {
+                mode: KeyMode::Exact,
+                ..segment_options("._-")
+            },
+        )
+        .expect("compiles");
+        let text = format!("x{}=secret", "a".repeat(64));
+        let end = text.find('=').expect("delimiter");
+        let mut scratch = KeyScanScratch::new();
+        let mut offered = Vec::new();
+        let picked = compiled.suffix_key(&text, end, 0, &mut scratch, &mut |hit| {
+            offered.push(hit.start);
+            // Reject the longest 3 suffixes; accept the 4th (start == 4).
+            hit.start == 4
+        });
+        assert_eq!(picked, Some(4));
+        assert_eq!(offered, vec![1, 2, 3, 4]);
+
+        // Floor bounds the lookup's left edge: starts before floor are unseen.
+        offered.clear();
+        let bounded = compiled.suffix_key(&text, end, 60, &mut scratch, &mut |hit| {
+            offered.push(hit.start);
+            true
+        });
+        assert_eq!(bounded, Some(60));
+        assert_eq!(offered, vec![60]);
+
+        // Impossible final byte returns None without offering any candidate.
+        offered.clear();
+        let miss = compiled.suffix_key("zzzz=1", 4, 0, &mut scratch, &mut |hit| {
+            offered.push(hit.start);
+            true
+        });
+        assert_eq!(miss, None);
+        assert!(offered.is_empty());
+    }
+
+    #[test]
+    fn kv_suffix_key_handles_unicode_length_changing_folds() {
+        // Growing fold (Ⱥ 2 bytes -> ⱥ 3 bytes) and shrinking folds
+        // (K 3 bytes -> k 1 byte, ſ 2 bytes -> s 1 byte, İ/ı 2 bytes -> i 1 byte).
+        let compiled = kv_matcher(
+            &["aⱥb", "api_key", "passwd", "admin"],
+            KeyMatcherOptions {
+                mode: KeyMode::Segment,
+                case_fold: KeyCaseFold::Unicode,
+                ..segment_options("._-")
+            },
+        );
+        let mut scratch = KeyScanScratch::new();
+        for (input, expected_key) in [
+            ("x.aȺb=1", "aȺb"),
+            ("x.API_KEY=1", "API_KEY"),
+            ("x.PAſSWD=1", "PAſSWD"),
+            ("x.ADMİN=1", "ADMİN"),
+            ("x.admın=1", "admın"),
+        ] {
+            let end = input.find('=').expect("delimiter");
+            let start = compiled.suffix_key(input, end, 0, &mut scratch, &mut |hit| {
+                hit.start == 0 || compiled.is_separator(input.as_bytes()[hit.start - 1])
+            });
+            let expected_start = input.find(expected_key).expect("expected key");
+            assert_eq!(start, Some(expected_start), "input={input:?}");
+            assert_eq!(&input[start.unwrap()..end], expected_key);
+        }
+    }
+
+    #[test]
+    fn kv_suffix_key_composes_camel_splitting_with_separator_equivalence_and_leading_separator() {
+        let compiled = kv_matcher(
+            &["api_key", "_key", "key"],
+            KeyMatcherOptions {
+                mode: KeyMode::Segment,
+                split_camel_case: true,
+                separator_equivalence: true,
+                ..segment_options("._-")
+            },
+        );
+        let mut scratch = KeyScanScratch::new();
+
+        // `xApiKey`: longest suffix is `ApiKey` at offset 1 (via virtual
+        // separator for `api_key`), with `camel_boundary == true`.
+        let mut seen = Vec::new();
+        let hit = compiled.suffix_key("xApiKey=1", 7, 0, &mut scratch, &mut |candidate| {
+            seen.push((candidate.start, candidate.camel_boundary));
+            candidate.camel_boundary
+        });
+        assert_eq!(hit, Some(1));
+        assert_eq!(seen, vec![(1, true)]);
+
+        // Leading-separator `_key` on `userKey`: virtual camel separator at
+        // offset 4 matches `_key` with raw start 4 and `camel_boundary == true`.
+        let leading_only = kv_matcher(
+            &["_key"],
+            KeyMatcherOptions {
+                mode: KeyMode::Segment,
+                split_camel_case: true,
+                separator_equivalence: true,
+                ..segment_options("._-")
+            },
+        );
+        let mut leading_seen = Vec::new();
+        let hit = leading_only.suffix_key("userKey=1", 7, 0, &mut scratch, &mut |candidate| {
+            leading_seen.push((candidate.start, candidate.camel_boundary));
+            true
+        });
+        assert_eq!(hit, Some(4));
+        assert_eq!(leading_seen, vec![(4, true)]);
+
+        // Boundary fallthrough when the longer camel suffix is rejected:
+        // `xApiKey` offers start 1 (`ApiKey`) first, then falls through to
+        // start 4 (`Key`).
+        seen.clear();
+        let fallback = compiled.suffix_key("xApiKey=1", 7, 0, &mut scratch, &mut |candidate| {
+            seen.push((candidate.start, candidate.camel_boundary));
+            candidate.start == 4
+        });
+        assert_eq!(fallback, Some(4));
+        assert_eq!(seen, vec![(1, true), (4, true)]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "KeyMatcherFlavor::Standalone")]
+    fn kv_flavored_matcher_rejects_whole_key_queries_in_debug_builds() {
+        let kv = kv_matcher(&["api_key"], segment_options("._-"));
+        let _ = kv.matching_key("api_key");
     }
 }
