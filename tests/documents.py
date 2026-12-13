@@ -60,6 +60,7 @@ from xml.etree import ElementTree
 _E_ACUTE = chr(0xE9)  # é, precomposed
 _TOKYO = chr(0x6771)  # 東
 _KYOTO = chr(0x4EAC)  # 京
+_JAPANESE = chr(0x65E5) + chr(0x672C) + chr(0x8A9E)  # 日本語
 _WOMAN = chr(0x1F469)
 _ZWJ = chr(0x200D)
 _MICROSCOPE = chr(0x1F52C)
@@ -4331,6 +4332,7 @@ _MSG_PT_BINARY = 0x0102
 _MSG_PT_OBJECT = 0x000D
 _MSG_ROOT_HEADER_LEN = 32
 _MSG_OBJECT_HEADER_LEN = 8
+_MSG_EMBEDDED_HEADER_LEN = 24
 
 
 class _ShortChainStream:
@@ -4596,17 +4598,22 @@ def _cfb_container(tree: dict[str, object]) -> bytes:
 
 
 def _msg_property_tag(prop_id: int, prop_type: int) -> int:
-    return (prop_type << 16) | prop_id
+    """The [MS-OXCDATA] 2.9 property tag: the property type in the low 16
+    bits and the property id in the high 16, so a little-endian write puts
+    the type on the wire first."""
+    return (prop_id << 16) | prop_type
 
 
 def _msg_substg_name(prop_id: int, prop_type: int) -> str:
-    """The value stream's name ([MS-OXMSG] 2.2.2.1): property id, then type."""
-    return f"__substg1.0_{prop_id:04X}{prop_type:04X}"
+    """The value stream's name ([MS-OXMSG] 2.1.3): the property tag's eight
+    hex digits, the property id then its type."""
+    return f"__substg1.0_{_msg_property_tag(prop_id, prop_type):08X}"
 
 
 class MsgBuilder:
     """A deterministic `.msg` container: one MS-OXMSG property table (the
-    32-byte root header, or the 8-byte object header via :meth:`object`),
+    32-byte root header, the 24-byte embedded-message header via
+    :meth:`embedded`, or the 8-byte object header via :meth:`object`),
     its ``__substg1.0_<PPPP><TTTT>`` value streams, and any recipient,
     attachment, or raw sub-storage. Chaining is fluent; :meth:`build`
     returns the CFB v3 bytes with every timestamp pinned to zero."""
@@ -4622,6 +4629,12 @@ class MsgBuilder:
     def object(cls) -> MsgBuilder:
         """A recipient/attachment sub-storage's property table."""
         return cls(header_len=_MSG_OBJECT_HEADER_LEN)
+
+    @classmethod
+    def embedded(cls) -> MsgBuilder:
+        """An embedded message container's property table: the 24-byte
+        embedded header ([MS-OXMSG] 2.4.1.2)."""
+        return cls(header_len=_MSG_EMBEDDED_HEADER_LEN)
 
     def declared_counts(self, recipients: int, attachments: int) -> MsgBuilder:
         struct.pack_into("<II", self._header, 16, recipients, attachments)
@@ -4702,7 +4715,11 @@ class MsgBuilder:
         self, prop_id: int, prop_type: int, data: bytes | _ShortChainStream
     ) -> MsgBuilder:
         tag = _msg_property_tag(prop_id, prop_type)
-        self._entries.append((tag, _MSG_READABLE_WRITABLE, b"\0" * 8))
+        # A variable-length entry's inline bytes are its Size then Reserved
+        # ([MS-OXMSG] 2.4.2.2); Size counts the stream's bytes as written,
+        # terminator included.
+        size = len(data.data) if isinstance(data, _ShortChainStream) else len(data)
+        self._entries.append((tag, _MSG_READABLE_WRITABLE, struct.pack("<II", size, 0)))
         self._streams[_msg_substg_name(prop_id, prop_type)] = data
         return self
 
@@ -4741,11 +4758,12 @@ def generate_msg_structure() -> bytes:
     attached.integer(0x3705, 1)
     attached.string(0x3707, "quarterly.txt").string(0x370E, "text/plain")
     attached.string(0x3712, "part-1").binary(0x3701, b"attached payload")
-    forwarded = MsgBuilder()
+    forwarded = MsgBuilder.embedded()
     forwarded.string(0x0037, "Forwarded subject").string(0x1000, "Forwarded body text.")
     embedded = MsgBuilder.object()
     embedded.integer(0x3705, 5).string(0x3707, "forwarded.msg")
-    embedded.raw_entry(0x3701, _MSG_PT_OBJECT).storage("__substg1.0_3701000D", forwarded)
+    embedded.raw_entry(0x3701, _MSG_PT_OBJECT, struct.pack("<II", 0xFFFFFFFF, 1))
+    embedded.storage("__substg1.0_3701000D", forwarded)
     return (
         MsgBuilder()
         .declared_counts(3, 2)
@@ -4764,6 +4782,36 @@ def generate_msg_structure() -> bytes:
         .recipient(2, bcc)
         .attachment(0, attached)
         .attachment(1, embedded)
+        .build()
+    )
+
+
+def generate_msg_minimal() -> bytes:
+    """The minimal `.msg` fuzz seed: subject, message class, message id,
+    and a plain body, plus one recipient carrying a display name and an
+    SMTP address."""
+    recipient = MsgBuilder.object()
+    recipient.integer(0x0C15, 1).string(0x3001, "Bob").string(0x39FE, "bob@example.com")
+    return (
+        MsgBuilder()
+        .declared_counts(1, 0)
+        .string(0x0037, "Quarterly numbers")
+        .string(0x001A, "IPM.Note")
+        .string(0x1035, "<quarterly@example.com>")
+        .string(0x1000, "Plain body text.")
+        .recipient(0, recipient)
+        .build()
+    )
+
+
+def generate_msg_html_string() -> bytes:
+    """The UTF-16LE `PR_HTML` fuzz seed: a subject, an explicit internet
+    codepage, and a string-typed HTML body carrying non-ASCII text."""
+    return (
+        MsgBuilder()
+        .string(0x0037, "HTML string body")
+        .integer(0x3FDE, 1252)
+        .string(0x1013, f"<p>caf{_E_ACUTE} {_JAPANESE}</p>")
         .build()
     )
 

@@ -31,6 +31,10 @@ What this gate pins:
   ``unreadable_parts`` with the 32-entry cap, the 2,048 list caps'
   ``entries_truncated`` marker, structural equality, read-only
   immutability, and the ``path=``/``data=`` lanes agreeing.
+- the property tag's wire word order: hand-written [MS-OXCDATA] literal
+  entry bytes, independent of the fixture builder, resolve the subject,
+  time, integer, string, and binary properties through both lanes, while
+  the old inverted order matches nothing.
 - geometry: all five surfaces answer exactly one unit of nothing for the
   single-flow format (``[None]`` / the empty single entry), from both
   lanes and from an explicit ``format="msg"``.
@@ -51,6 +55,7 @@ from __future__ import annotations
 import asyncio
 import re
 import struct
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -89,7 +94,10 @@ else:
 
 from documents import (
     MsgBuilder,
+    _cfb_container,
     generate_encrypted_office_package,
+    generate_msg_html_string,
+    generate_msg_minimal,
     generate_msg_structure,
     generate_msg_with_attachment,
 )
@@ -636,6 +644,140 @@ class TestMsgConversion:
             )
 
 
+# --- the property tag's wire word order --------------------------------------
+
+
+def _wire_entry(tag: bytes, value: bytes = b"") -> bytes:
+    """One hand-written 16-byte [MS-OXMSG] 2.4.2.1/2.4.2.2 property entry from
+    its four literal tag bytes, the property type on the wire first and then the
+    property id. Nothing here goes through ``_msg_property_tag`` or
+    ``MsgBuilder``."""
+    assert len(tag) == 4
+    return tag + struct.pack("<I", 0x2 | 0x4) + value + b"\0" * (8 - len(value))
+
+
+def _wire_variable(size: int) -> bytes:
+    """A variable-length entry's inline bytes: Size then Reserved."""
+    return struct.pack("<II", size, 0)
+
+
+def _raw_msg(
+    table: bytes, streams: dict[str, bytes], objects: dict[str, dict[str, bytes]]
+) -> bytes:
+    """A CFB container assembled from a hand-written property table."""
+    tree: dict[str, object] = {"__properties_version1.0": table}
+    tree.update(streams)
+    tree.update(objects)
+    return _cfb_container(tree)
+
+
+class TestMsgPropertyTagWireOrder:
+    def test_type_then_id_wire_bytes_resolve_every_property(self) -> None:
+        """The [MS-OXCDATA] wire layout end to end: every property entry is
+        written from its literal tag bytes, so the reader cannot share an
+        inversion with the fixture builder that would keep a tautological
+        suite green. Both extraction and structure inspection resolve the
+        subject, the submission time, an integer codepage, a
+        ``PtypInteger16`` with non-zero reserved bytes, a ``PtypString8``
+        body, a binary HTML part, and a recipient and attachment table."""
+        # Outlook can omit the stream's terminating NUL while Size still
+        # accounts for it.
+        subject = "Raw subject".encode("utf-16-le")
+        body = b"caf\xc3\xa9 body\0"
+        html = b"<p>caf\xe9</p>"
+        display_name = "Raw recipient\0".encode("utf-16-le")
+        filename = "raw.bin\0".encode("utf-16-le")
+        table = (
+            b"\0" * 16
+            + struct.pack("<II", 1, 1)
+            + b"\0" * 8
+            + _wire_entry(b"\x1f\x00\x37\x00", _wire_variable(len(subject) + 2))
+            + _wire_entry(b"\x40\x00\x39\x00", struct.pack("<Q", 134_411_343_950_000_000))
+            # Distinct codepages make both integer widths observable: the
+            # Integer32 message codepage decodes the UTF-8 plain body, while
+            # the Integer16 internet codepage decodes the CP1252 HTML body.
+            + _wire_entry(b"\x03\x00\xfd\x3f", struct.pack("<I", 65001))
+            + _wire_entry(b"\x02\x00\xde\x3f", b"\xe4\x04\xaa\xbb\xcc\xdd\xee\xff")
+            + _wire_entry(b"\x1e\x00\x00\x10", _wire_variable(len(body)))
+            + _wire_entry(b"\x02\x01\x13\x10", _wire_variable(len(html)))
+        )
+        recipient_table = (
+            b"\0" * 8
+            + _wire_entry(b"\x03\x00\x15\x0c", struct.pack("<I", 1))
+            + _wire_entry(b"\x1f\x00\x01\x30", _wire_variable(len(display_name)))
+        )
+        attachment_table = (
+            b"\0" * 8
+            + _wire_entry(b"\x03\x00\x05\x37", struct.pack("<I", 1))
+            + _wire_entry(b"\x1f\x00\x07\x37", _wire_variable(len(filename)))
+        )
+        raw = _raw_msg(
+            table,
+            {
+                "__substg1.0_0037001F": subject,
+                "__substg1.0_1000001E": body,
+                "__substg1.0_10130102": html,
+            },
+            {
+                "__recip_version1.0_#00000000": {
+                    "__properties_version1.0": recipient_table,
+                    "__substg1.0_3001001F": display_name,
+                },
+                "__attach_version1.0_#00000000": {
+                    "__properties_version1.0": attachment_table,
+                    "__substg1.0_3707001F": filename,
+                    "__substg1.0_37010102": b"payload",
+                },
+            },
+        )
+
+        for rendered in (to_markdown(data=raw)[1], to_text(data=raw)[1]):
+            assert "Raw subject" in rendered
+            assert "2026-12-07T16:26:35Z" in rendered
+            assert "caf\u00e9" in rendered
+            assert "caf\u00e9 body" not in rendered
+
+        message = document_structure(data=raw).payload
+        assert message.subject == "Raw subject"
+        assert message.sent_at == "2026-12-07T16:26:35Z"
+        assert (message.body_format, message.body_text, message.body_html) == (
+            "html",
+            "caf\u00e9 body",
+            "<p>caf\u00e9</p>",
+        )
+        assert [person.name for person in message.to] == ["Raw recipient"]
+        assert [(a.filename, a.method, a.size_bytes) for a in message.attachments] == [
+            ("raw.bin", "by_value", len(b"payload"))
+        ]
+        assert message.unreadable_parts == []
+
+    def test_inverted_id_then_type_wire_bytes_match_no_property(self) -> None:
+        """The pre-fix on-disk layout, written literally: the property id in
+        wire bytes 0..2 and the type in bytes 2..4. The value streams exist
+        under their spec names, so only the tag word order can be what fails
+        to match them."""
+        subject = "Inverted\0".encode("utf-16-le")
+        table = (
+            b"\0" * 16
+            + struct.pack("<II", 1, 0)
+            + b"\0" * 8
+            + _wire_entry(b"\x37\x00\x1f\x00", _wire_variable(len(subject)))
+        )
+        recipient_table = b"\0" * 8 + _wire_entry(b"\x15\x0c\x03\x00", struct.pack("<I", 1))
+        raw = _raw_msg(
+            table,
+            {"__substg1.0_0037001F": subject},
+            {"__recip_version1.0_#00000000": {"__properties_version1.0": recipient_table}},
+        )
+
+        assert "Inverted" not in to_markdown(data=raw)[1]
+        message = document_structure(data=raw).payload
+        assert message.subject is None
+        assert message.body_format == "none"
+        assert message.to == []
+        assert message.unreadable_parts == ["recipient 0 has no usable recipient type"]
+
+
 @pytest.mark.parametrize("convert", [to_markdown, to_text], ids=["to_markdown", "to_text"])
 class TestMsgArgumentRefusals:
     def test_forced_backends_are_the_capability_refusal(self, convert) -> None:
@@ -1180,18 +1322,64 @@ class TestMsgFixtureContainerShape:
             (len(payload), "by_value")
         ]
 
-    def test_structure_fuzz_seed_matches_fixture_generator_byte_for_byte(self) -> None:
-        """The tracked fuzz seed stays byte-for-byte identical to the Python
-        fixture builder so generator updates do not silently diverge from the
-        seed corpus."""
+    @pytest.mark.parametrize(
+        ("seed_name", "generate", "subject", "body_format", "recipients", "attachments"),
+        [
+            (
+                "structure-message.msg",
+                generate_msg_structure,
+                "Quarterly & <numbers> " + chr(0xE9),
+                "html",
+                3,
+                2,
+            ),
+            (
+                "minimal-message.msg",
+                generate_msg_minimal,
+                "Quarterly numbers",
+                "plain",
+                1,
+                0,
+            ),
+            (
+                "html-string-message.msg",
+                generate_msg_html_string,
+                "HTML string body",
+                "html",
+                0,
+                0,
+            ),
+        ],
+        ids=["structure", "minimal", "html-string"],
+    )
+    def test_msg_fuzz_seed_matches_fixture_generator_byte_for_byte(
+        self,
+        seed_name: str,
+        generate: Callable[[], bytes],
+        subject: str,
+        body_format: str,
+        recipients: int,
+        attachments: int,
+    ) -> None:
+        """Each tracked `.msg` fuzz seed stays byte-for-byte identical to the
+        Python fixture builder that produces it, and the seed's own fields
+        parse back: a generator update cannot silently diverge from the seed
+        corpus, and a contaminated seed cannot sit unread in the corpus."""
         seed = (
             Path(__file__).resolve().parent.parent
             / "fuzz"
             / "seeds"
             / "documents_msg"
-            / "structure-message.msg"
+            / seed_name
         )
-        assert seed.read_bytes() == generate_msg_structure()
+        raw = seed.read_bytes()
+        assert raw == generate()
+        message = document_structure(data=raw).payload
+        assert message.subject == subject
+        assert message.body_format == body_format
+        assert len(message.to) + len(message.cc) + len(message.bcc) == recipients
+        assert len(message.attachments) == attachments
+        assert message.unreadable_parts == []
 
 
 # --- GIL release -------------------------------------------------------------
