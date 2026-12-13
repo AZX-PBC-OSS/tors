@@ -13,6 +13,9 @@ across that whole surface:
 - totality: no entry point raises ``UnicodeEncodeError`` for a lone high
   surrogate, a lone low surrogate, or an adjacent high+low pair (a pair stays
   two Python characters, never one astral scalar);
+- storage deletion: ``strip_unstorable`` is total as well, and it deletes each
+  surrogate rather than keeping a replacement for it, so a text bound for a
+  PostgreSQL string value comes out valid UTF-8 with no NUL;
 - 1:1 neutralization: where the probe's rules cannot match, the output is the
   input with each surrogate replaced by one ``U+FFFD`` — same length, same
   indices, and always valid UTF-8;
@@ -185,6 +188,7 @@ class TestNeutralization:
         assert _redactor().scrub(text) is not text
         assert _redactor().scrub_folded(text) is not text
         assert tors.strip_html_tags(text) is not text
+        assert tors.strip_unstorable(text) is not text
         # The identity lane still shares the object for valid UTF-8.
         clean = "a b"
         assert tors.scrub_pii(clean, []) is clean
@@ -194,6 +198,20 @@ class TestNeutralization:
         assert tors.CompiledPatterns([]).replace_many_masked(clean, {}) is clean
         assert _redactor().scrub(clean) is clean
         assert tors.strip_html_tags(clean) is clean
+        assert tors.strip_unstorable(clean) is clean
+
+    @pytest.mark.parametrize("surrogate", [_HIGH, _LOW, _PAIR], ids=["high", "low", "pair"])
+    @pytest.mark.parametrize("position", ["start", "middle", "end"])
+    def test_strip_unstorable_deletes_the_surrogate_positions(
+        self, surrogate: str, position: str
+    ) -> None:
+        # The storage-safety surface is total too, and its answer to a lone
+        # surrogate is deletion rather than the neutralized replacement every
+        # other surface keeps.
+        text = _surrogate_at(position, surrogate)
+        out = tors.strip_unstorable(text)
+        assert out == text.replace(surrogate, "")
+        assert not _refuses_utf8(out)
 
 
 class TestStrictScanBoundary:

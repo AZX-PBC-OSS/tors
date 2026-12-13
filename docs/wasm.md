@@ -169,20 +169,22 @@ which is a fold mode alone.
 
 ### Control scrubbing
 
-`stripControls` replaces every maximal run of control characters with one
-ASCII space — the scrub a single-line log field or display string needs
-before it is stored or served:
+`stripControls(text, mode?, stripAnsi?, replacement?)` replaces every maximal
+run of control characters with one ASCII space, or deletes it, the scrub a
+single-line log field or display string needs before it is stored or served:
 
 ```ts
 import { stripControls } from "@azx-pbc/tors";
 
 stripControls("render\u001b[31mred\u0000\u0000text"); // "render [31mred text"
 stripControls("line1\nline2\n\nline3");              // "line1 line2 line3"
+stripControls("render\u001b[31mred\u001b[0m", "c0", true); // "renderred"
+stripControls("line one\u0000\u0000line two", "c0", false, ""); // "line oneline two"
 ```
 
-`"c0"` (the default) scrubs exactly the C0 controls and DEL — `\t`, `\n` and
+`"c0"` (the default) scrubs exactly the C0 controls and DEL, `\t`, `\n` and
 `\r` included, so do not reach for it on multi-line prose you want to keep
-line-shaped — and leaves C1 (`U+0080`–`U+009F`) alone. `"nonprintable"` is
+line-shaped, and leaves C1 (`U+0080`–`U+009F`) alone. `"nonprintable"` is
 the maximal scrub: every non-printable scalar (C0, DEL, C1, line and
 paragraph separators, bidi and format controls, non-ASCII spaces) collapses
 to one space:
@@ -193,9 +195,41 @@ import { stripControls } from "@azx-pbc/tors";
 stripControls("log\u0085\u2028\u202elinewash", "nonprintable"); // "log linewash"
 ```
 
+`stripAnsi` removes ANSI/VT500 escape sequences in the same pass: CSI, OSC
+(terminated by BEL, `ESC \` or the 8-bit `U+009C` ST), DCS, SOS/PM/APC,
+two-byte escapes, and their 8-bit C1 forms. An unterminated sequence at end of
+input is dropped, and a scrubbed run interrupted by a removed sequence stays
+one run. Text is classified one scalar at a time, so a UTF-8 continuation byte
+that happens to equal `0x9C` never terminates a sequence.
+
+`replacement` is the closed policy for a scrubbed run: `" "` (the default)
+writes one space and `""` deletes it. A non-boolean `stripAnsi` or any other
+replacement (including `null`) is `invalid_argument`, never silently coerced.
+
 Both modes are total over any string, including one holding a lone surrogate
 (see [Lone surrogates in UTF-16 strings](#lone-surrogates-in-utf-16-strings)), and an unknown
 mode name is `invalid_mode`, never silently ignored.
+
+### Storage-safe deletion
+
+`stripUnstorable(text)` deletes only the two scalar classes a PostgreSQL
+`text`/`varchar` value or a `jsonb` string value cannot hold: `U+0000` and lone
+UTF-16 surrogates. Everything else, including `\n`, `\t`, the remaining C0 and
+C1 controls, a literal `U+FFFD`, and astral emoji, comes back verbatim. Use
+`stripControls` when control runs must become spaces or disappear; this one is
+for text bound for storage, and it is not a JSON escaper.
+
+```ts
+import { stripUnstorable } from "@azx-pbc/tors";
+
+stripUnstorable("line one\u0000line two");  // "line oneline two"
+stripUnstorable("keep \t\r\n and \ufffd");  // unchanged
+stripUnstorable("a\ud800b");                // "ab": deleted, not substituted
+```
+
+A valid high+low pair (`"\ud800\udc00"`, `"🔐"`) is one astral scalar, not a
+lone surrogate, and survives; only an unpaired code unit is deleted. A
+non-string argument is `invalid_argument`.
 
 ### The seven fold modes
 
@@ -268,13 +302,14 @@ A JavaScript string is a sequence of UTF-16 code units, so it may legally hold
 an unpaired surrogate (`"\uD800"`), which has no UTF-8 spelling. Every text
 argument is total over them. Each lone surrogate crosses into the compiled
 module as exactly one `U+FFFD`, so **every UTF-16 offset stays the caller's**,
-and the printability-sensitive functions (`hasVisibleInk`, `stripInvisible`,
-`stripControls`, `foldWithOffsets`, and `CompiledRedactor`'s
-`scrubFolded`/`containsFolded`) also receive the surrogate's position, which is
-what classifies it as non-printable:
+and the functions that need that distinction (`hasVisibleInk`, `stripInvisible`,
+`stripControls`, `stripUnstorable`, `foldWithOffsets`, and `CompiledRedactor`'s
+`scrubFolded`/`containsFolded`) also receive the surrogate's position: the
+printability-sensitive ones classify it as non-printable, while `stripUnstorable`
+deletes it:
 
 ```ts
-import { foldWithOffsets, hasVisibleInk, stripControls, stripInvisible } from "@azx-pbc/tors";
+import { foldWithOffsets, hasVisibleInk, stripControls, stripInvisible, stripUnstorable } from "@azx-pbc/tors";
 
 hasVisibleInk("\ud800");                          // false: a surrogate renders nothing
 hasVisibleInk("\ufffd");                          // true: a literal replacement is printable
@@ -282,6 +317,7 @@ stripInvisible("a\ud800b", "renderless");         // "ab": dropped with the othe
 stripInvisible("a\ud800b", "minimal");            // "a\ufffdb": kept as the replacement
 stripControls("a\ud800b", "nonprintable");        // "a b": collapsed as a non-printable run
 stripControls("a\ud800b", "c0");                  // "a\ufffdb": not a C0 control
+stripUnstorable("a\ud800b");                      // "ab": unstorable, so deleted
 
 const folded = foldWithOffsets("a\ud800b", "renderless");
 folded.text;    // "ab"

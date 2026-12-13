@@ -240,6 +240,40 @@ class TestNormalizationKnobs:
         folded = dict(bm25_rank("cafe", corpus, strip_accents=True))
         assert folded[0] > 0.0
 
+    def test_strip_accents_composes_hangul_jamo_to_the_syllables(self) -> None:
+        # Folding answers in NFC, so a query written as jamo matches a
+        # document written with composed syllables (and vice versa). Without
+        # folding the two spellings are different terms and the score is 0.
+        syl = chr(0xD55C) + chr(0xAE00)
+        jamo = "".join(chr(cp) for cp in (0x1112, 0x1161, 0x11AB, 0x1100, 0x1173, 0x11AF))
+        corpus = [syl + " text", "totally unrelated text"]
+        assert bm25_rank(jamo, corpus)[0][1] == 0.0
+        folded = dict(bm25_rank(jamo, corpus, strip_accents=True))
+        assert folded[0] > 0.0
+        # A fold that changes nothing on either side (composed query,
+        # composed document) leaves the ranking untouched.
+        assert bm25_rank(syl, corpus, strip_accents=True) == bm25_rank(syl, corpus)
+
+    def test_strip_accents_drops_whitespace_only_folded_tokens(self) -> None:
+        # A space plus combining mark folds to " " and must be dropped from
+        # both query and documents: it cannot match across docs and cannot
+        # inflate document length.
+        dirty_corpus = [" \u0301café\t\u0301", " \u0301tea\u00a0\u0301"]
+        clean_corpus = ["cafe", "tea"]
+        assert bm25_rank(" \u0301", dirty_corpus, strip_accents=True) == [(0, 0.0), (1, 0.0)]
+        assert bm25_rank(
+            "cafe", dirty_corpus, strip_accents=True, lemma_dict={" ": "blank"}
+        ) == bm25_rank("cafe", clean_corpus, strip_accents=True)
+
+    def test_lemma_dict_blank_mappings_do_not_match_or_inflate_length(self) -> None:
+        dirty_corpus = ["cafe noise empty", "tea"]
+        clean_corpus = ["cafe", "tea"]
+        mapping = {"noise": "   ", "empty": ""}
+        assert bm25_rank("noise", dirty_corpus, lemma_dict=mapping) == [(0, 0.0), (1, 0.0)]
+        assert bm25_rank("cafe", dirty_corpus, lemma_dict=mapping) == bm25_rank(
+            "cafe", clean_corpus
+        )
+
     def test_stemmer_matches_query_against_inflected_corpus(self) -> None:
         corpus = ["the runner runs fast", "a cat sat"]
         # Without stemming, "running" (query) misses "runner"/"runs".

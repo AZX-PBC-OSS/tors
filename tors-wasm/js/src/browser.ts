@@ -46,6 +46,7 @@ export {
   unsupported as scrubSecretsReport,
   unsupported as stripControls,
   unsupported as stripInvisible,
+  unsupported as stripUnstorable,
   unsupported as unfoldSpans,
   unsupported as version,
 };

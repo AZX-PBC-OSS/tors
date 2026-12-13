@@ -48,16 +48,18 @@ the calls that starve a loop un-wrapped), the truncate family
 `truncate_to_bytes`), the search/replace family
 (`find_patterns`, `count_matches`, `replace_many`, `replace_many_masked`),
 the code-block family (`extract_code_blocks`, `strip_code_fences`), the
-control stripping, HTML extraction, and redaction scrubbers (`strip_controls`,
-`strip_html_tags`, `scrub_log_text`, `scrub_pii`/`scrub_pii_report`,
-`scrub_secrets`/`scrub_secrets_report` —
-`scrub_log_text` runs its whole chain to a bounded fixed point inside the
-one detached transform, failing closed to `"***"` if the value is still
-changing when the round cap is reached; all five take `max_input_chars`, and
-the three scrubbers also take `on_limit_exceeded`/`overflow_replacement`,
-exactly as their sync spellings do. An oversized call still runs in the worker
-thread, but it is refused or answered fail-closed before the text is borrowed
-or copied into Rust: the cap comes from the `str`'s own length), the
+text sanitizers and HTML extraction (`strip_controls`, `strip_accents`,
+`strip_unstorable`, `strip_html_tags`), the five redaction scrubbers
+(`scrub_log_text`, `scrub_pii`, `scrub_secrets`, `scrub_pii_report`,
+`scrub_secrets_report` — `scrub_log_text` runs its whole chain to a bounded
+fixed point inside the one detached transform, failing closed to `"***"` if
+the value is still changing when the round cap is reached; all five take
+`max_input_chars`, with `scrub_log_text`, `scrub_pii`, and `scrub_secrets`
+also taking `on_limit_exceeded`/`overflow_replacement` and the two `_report`
+twins taking `max_input_chars` alone, exactly as their sync spellings do. An
+oversized call still runs in the worker thread, but it is refused or answered
+fail-closed before the text is borrowed or copied into Rust: the cap comes
+from the `str`'s own length), the
 evasion-folding pair
 `strip_invisible`/`fold_with_offsets` (one detached pass that can allocate
 the whole folded output, plus the O(text) offset vector beside it), the
@@ -81,6 +83,13 @@ under the hop cost. Larger exception texts can be millisecond-scale, so
 choose its `aio` twin whenever the sync call would materially block the loop,
 including large tracebacks and batched aggregates; at MB scale the hop is
 noise next to the pass.
+
+`strip_unstorable` is wrapped for the same input-scaling reason: it deletes
+`U+0000` and lone UTF-16 surrogates in one pass, which makes a value safe for a
+PostgreSQL `text`/`varchar` column or a `jsonb` string value. It is not a JSON
+escaper; [the API reference](api.md#torsstrip_unstorable) has the contract in
+full.
+
 Wrapping every export would make the small, common calls slower
 through this module than through the plain sync spelling, for no benefit, so
 the rest of `tors` keeps exactly one spelling: call it directly from a

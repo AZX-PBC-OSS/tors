@@ -44,3 +44,17 @@ pub fn nfkc(py: Python<'_>, text: Bound<'_, PyString>) -> PyResult<Py<PyAny>> {
 pub fn nfkd(py: Python<'_>, text: Bound<'_, PyString>) -> PyResult<Py<PyAny>> {
     detached_transform(py, text, forms_impl::nfkd)
 }
+
+/// `tors.strip_accents`: accent folding, `NFC(NFD(text) minus every
+/// combining mark)`, in one GIL-released pass (`src/forms_impl.rs` carries the
+/// exact contract, including why the result is recomposed). Strict UTF-8: a
+/// lone surrogate is refused at the argument boundary with
+/// `UnicodeEncodeError`, the same str-in convention as the four forms. Whole
+/// body under `py.detach`; the argument borrow and the O(output) return
+/// marshalling are the only GIL-held work. Identity return: when the fold
+/// changes nothing the original object comes back (`tors.strip_accents(s) is
+/// s`), the same v0.4 contract the forms give.
+#[pyfunction]
+pub fn strip_accents(py: Python<'_>, text: Bound<'_, PyString>) -> PyResult<Py<PyAny>> {
+    detached_transform(py, text, forms_impl::strip_accents)
+}

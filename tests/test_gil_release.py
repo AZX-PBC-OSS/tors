@@ -2133,6 +2133,29 @@ def test_standalone_forms_full_pass_on_the_compat_corpus_keep_the_loop_at_heartb
     asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(form, corpus)))
 
 
+def test_strip_accents_full_pass_in_a_thread_keeps_the_loop_at_heartbeat_granularity() -> None:
+    """Accent folding runs its decomposition, mark filter, and recomposition
+    with the GIL released. Decomposed prose forces the full transforming pass
+    rather than either borrowed-input fast path."""
+    corpus = decomposed(12 * _MIB)
+    asyncio.run(
+        _assert_loop_stays_responsive(lambda: asyncio.to_thread(tors.strip_accents, corpus))
+    )
+
+
+def test_strip_unstorable_full_pass_in_a_thread_keeps_the_loop_at_heartbeat_granularity() -> None:
+    """NUL-dense text forces deletion and allocation across the whole native
+    pass. The 32 MiB input keeps the wall above the heartbeat floor, so a lost
+    detach would block the loop rather than hide inside one ping interval."""
+    corpus = "a\x00" * (16 * _MIB)
+    expected = "a" * (16 * _MIB)
+
+    async def strip() -> None:
+        assert await asyncio.to_thread(tors.strip_unstorable, corpus) == expected
+
+    asyncio.run(_assert_loop_stays_responsive(strip))
+
+
 @pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
 def test_d_form_fast_path_on_the_decomposed_corpus_is_ceiling_only(
     size_bytes: int,

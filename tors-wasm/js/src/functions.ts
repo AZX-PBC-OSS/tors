@@ -14,6 +14,7 @@
  */
 
 import {
+  assertBoolean,
   assertObject,
   assertString,
   assertValidOptionalUtf16,
@@ -395,20 +396,67 @@ export function stripInvisible(text: string, mode?: StripMode): string {
 }
 
 /**
- * Replace every maximal run of control characters in `text` with one ASCII space.
+ * Replace every maximal run of control characters in `text` with one ASCII space, or
+ * delete it when `replacement` is `""`.
  *
- * `"c0"` (the default) scrubs the C0 controls and DEL — `\t`, `\n` and `\r` included —
+ * `"c0"` (the default) scrubs the C0 controls and DEL, `\t`, `\n` and `\r` included,
  * the shape single-line display text needs before it is stored or served. `"nonprintable"`
  * is the maximal scrub: every non-printable scalar (C0, DEL, C1, line and paragraph
  * separators, bidi and format controls, non-ASCII spaces) collapses to one space. A lone
  * surrogate is non-printable, so `"nonprintable"` collapses it while `"c0"` keeps it as
  * the `U+FFFD` the boundary substituted.
+ *
+ * `stripAnsi` first removes ANSI/VT500 escape sequences (CSI, OSC with every accepted
+ * terminator, DCS, SOS/PM/APC, and two-byte escapes, 8-bit C1 forms included) in the same
+ * pass, dropping an unterminated sequence at end of input. `replacement` is the closed
+ * policy for a scrubbed run: `" "` (the default) writes one space, `""` deletes it. Any
+ * other value is `invalid_argument`, so a caller cannot amplify output through the scrub.
  */
-export function stripControls(text: string, mode?: ControlMode): string {
+export function stripControls(
+  text: string,
+  mode?: ControlMode,
+  stripAnsi?: boolean,
+  replacement?: " " | "",
+): string {
   assertString(text, "text");
   assertValidOptionalUtf16(mode, "mode");
+  if (stripAnsi !== undefined) {
+    assertBoolean(stripAnsi, "stripAnsi");
+  }
+  if (replacement !== undefined && replacement !== " " && replacement !== "") {
+    const shown =
+      typeof replacement === "string" ? JSON.stringify(replacement) : kindOf(replacement);
+    throw rejection("invalid_argument", `replacement must be " " or "", not ${shown}`);
+  }
   const mask = loneSurrogateScalarIndices(text);
-  return translated(() => wasmModule().strip_controls(text, mode ?? null, mask));
+  return translated(() =>
+    wasmModule().strip_controls(
+      text,
+      mode ?? null,
+      stripAnsi ?? false,
+      replacement ?? null,
+      mask,
+    ),
+  );
+}
+
+/**
+ * Delete every scalar a PostgreSQL text/varchar/jsonb string value cannot hold:
+ * `U+0000` and lone UTF-16 surrogates.
+ *
+ * Nothing else is touched: newlines, tabs, the remaining C0 controls and DEL, C1
+ * controls, a literal `U+FFFD`, and all ordinary Unicode including astral scalars
+ * survive verbatim. Reach for {@link stripControls} when control runs must become
+ * spaces or disappear. This makes a value safe to store in a `text`/`varchar`
+ * column or a `jsonb` string value; it is not a JSON escaper.
+ *
+ * A lone surrogate is deleted, never substituted: `stripUnstorable("a\ud800b")` is
+ * `"ab"`, while a valid high+low pair is one astral scalar and stays.
+ */
+export function stripUnstorable(text: string): string {
+  assertString(text, "text");
+  const mask = loneSurrogateScalarIndices(text);
+  return translated(() => wasmModule().strip_unstorable(text, mask));
 }
 
 /**

@@ -32,6 +32,7 @@ export {
   scrubSecretsReport,
   stripControls,
   stripInvisible,
+  stripUnstorable,
   unfoldSpans,
   version,
   type ControlMode,

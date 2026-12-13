@@ -76,6 +76,16 @@ const-hex = { version = "1.19", optional = true }
 base64 = { version = "0.23.1", default-features = false, features = ["std"], optional = true }
 unicode-segmentation = { version = "1.13.3", optional = true }
 memchr = { version = "2.8.3", optional = true }
+# The ANSI/VT500 transition table behind `strip_controls(strip_ansi=True)`:
+# the ECMA-48 state machine (Paul Williams' table, the one the Rust CLI
+# ecosystem shares) maintained by the rust-cli team. `redaction` owns it
+# because every VT500 consumer in this crate is a control scrub, and the lean
+# WASM graph must ship the same table. default-features = false leaves
+# `utf8parse` (the crate's byte-oriented decoder) out: tors feeds the table
+# one already-decoded scalar at a time, so the optional dependency is a
+# zero-transitive-dependency leaf, and this crate never instantiates
+# `Parser` (the allocating parameter buffer) at all.
+anstyle-parse = { version = "1", default-features = false, optional = true }
 # utf8_is_valid's SIMD validity scan: "0.1" is the caret floor
 # (>= 0.1.0, < 0.2), so a hypothetical 0.2 with new semantics cannot arrive
 # through a plain `cargo update`. Maintenance (the spec's
@@ -374,7 +384,13 @@ extension-module = ["python", "pyo3/extension-module"]
 # with `utf16` it is the whole lean library graph
 # (`cargo tree --no-default-features --features redaction,utf16`), which
 # `make lint`/ci.yml pin to zero forbidden crates.
-redaction = ["dep:memchr", "dep:sha2", "dep:const-hex", "dep:aho-corasick"]
+redaction = [
+    "dep:memchr",
+    "dep:anstyle-parse",
+    "dep:sha2",
+    "dep:const-hex",
+    "dep:aho-corasick",
+]
 # The unicode-normalization half of the evasion-resistant folding surface
 # (`fold_impl`, whose NFKC mode is its only consumer). Declared on its own so
 # the lean redaction build never pulls the UCD tables; `full` enables it.

@@ -49,6 +49,13 @@ class TestApiReferenceExamples:
             == "a b"
         )
 
+    def test_strip_accents_examples(self) -> None:
+        # docs/api.md's strip_accents section, both output literals pinned
+        # byte-exact: the Hangul syllables survive, the Latin accent folds,
+        # and an already-decomposed accent folds the same way.
+        assert tors.strip_accents("한글 café") == "한글 cafe"
+        assert tors.strip_accents("e" + chr(0x0301)) == "e"
+
     def test_truncate_suffix_to_bounds_examples(self) -> None:
         assert tors.truncate_suffix_to_bounds("cats are cute", 9) == "are cute"
         assert (
@@ -524,12 +531,30 @@ class TestApiReferenceExamples:
         # docs/api.md's strip_controls section, one literal per mode,
         # pinned byte-exact: the c0 example's trailing space is the
         # no-edge-strip contract, and the nonprintable example is the
-        # ZWSP + NBSP collapse the mode exists for.
+        # ZWSP + NBSP collapse the mode exists for. The ANSI and deletion
+        # examples pin the two newer policies against the same runtime.
         assert tors.strip_controls("score: 4\x00\x01great\x7f") == "score: 4 great "
         assert (
             tors.strip_controls("score\u200b: 4\u00a0great", mode="nonprintable")
             == "score : 4 great"
         )
+        assert (
+            tors.strip_controls("render\x1b[31mred\x1b[0m text", strip_ansi=True)
+            == "renderred text"
+        )
+        assert (
+            tors.strip_controls("line one\x00\x00line two", replacement="")
+            == "line oneline two"
+        )
+
+    def test_strip_unstorable_examples(self) -> None:
+        # docs/api.md's strip_unstorable section, pinned byte-exact: the
+        # storable-and-unchanged literal keeps object identity, and the
+        # surrogate is deleted rather than replaced by U+FFFD.
+        assert tors.strip_unstorable("line one\x00line two") == "line oneline two"
+        unchanged = "keep \t\r\n and \ufffd"
+        assert tors.strip_unstorable(unchanged) is unchanged
+        assert tors.strip_unstorable("a\ud800b") == "ab"
 
 
 class TestHashingExamples:

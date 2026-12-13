@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use tors::controls_impl::{self, ControlMode};
+use tors::controls_impl::{self, ControlMode, ControlReplacement, ControlScrubOptions};
 use tors::fold_impl::{self, FoldError, Mode, StripMode};
 use tors::pii_impl::{self, KeyFamily, PiiRules, SpanKind, StructuredRule};
 use tors::redactor_impl::{LimitPolicy, RedactorError, RedactorErrorKind};
@@ -263,6 +263,17 @@ fn parse_controls_mode(mode: Option<&str>) -> Result<ControlMode, CoreError> {
         ControlMode::from_name,
         controls_impl::CONTROL_MODE_NAMES,
         ErrorCode::InvalidMode,
+    )
+}
+
+/// Parse a control-scrub replacement (default: `" "`).
+fn parse_controls_replacement(replacement: Option<&str>) -> Result<ControlReplacement, CoreError> {
+    parse_enum(
+        "replacement",
+        replacement.unwrap_or(" "),
+        ControlReplacement::from_name,
+        controls_impl::CONTROL_REPLACEMENT_NAMES,
+        ErrorCode::InvalidArgument,
     )
 }
 
@@ -681,18 +692,37 @@ pub fn strip_invisible(
     Ok(fold_impl::strip_invisible_masked(text, mode, mask).into_owned())
 }
 
-/// Replace every maximal control run in `text` with one ASCII space under
-/// `mode` (default: `"c0"` for the C0/DEL contract; `"nonprintable"` scrubs
-/// every non-printable scalar the crate's printability oracle marks).
+/// Replace every maximal control run in `text` with one ASCII space (or delete
+/// it) under `mode` (default: `"c0"` for the C0/DEL contract; `"nonprintable"`
+/// scrubs every non-printable scalar the crate's printability oracle marks).
+/// `strip_ansi` first removes ANSI/VT500 escape sequences in the same pass;
+/// `replacement` is the closed `" "` / `""` policy for a scrubbed run, and any
+/// other value is `invalid_argument`.
 /// `mask` makes the neutralized lone-surrogate positions non-printable, so
 /// `"nonprintable"` collapses them like any other control.
 pub fn strip_controls(
     text: &str,
     mode: Option<&str>,
+    strip_ansi: bool,
+    replacement: Option<&str>,
     mask: fold_impl::PrintabilityMask<'_>,
 ) -> Result<String, CoreError> {
-    let mode = parse_controls_mode(mode)?;
-    Ok(controls_impl::strip_controls_mode_masked(text, mode, mask).into_owned())
+    // `ControlScrubOptions` is non-exhaustive outside the engine's own crate,
+    // so the option set is built from its defaults field by field.
+    let mut options = ControlScrubOptions::default();
+    options.mode = parse_controls_mode(mode)?;
+    options.replacement = parse_controls_replacement(replacement)?;
+    options.strip_ansi = strip_ansi;
+    Ok(controls_impl::strip_controls_with_options_masked(text, options, mask).into_owned())
+}
+
+/// Delete every scalar a PostgreSQL `text`/`varchar`/`jsonb` string value
+/// cannot hold: `U+0000` and the masked lone-surrogate positions, and nothing
+/// else. `mask` marks the neutralized surrogate positions, whose `U+FFFD`
+/// replacement goes with them; every other scalar, a literal `U+FFFD`
+/// included, is kept verbatim.
+pub fn strip_unstorable(text: &str, mask: fold_impl::PrintabilityMask<'_>) -> String {
+    controls_impl::strip_unstorable_masked(text, mask).into_owned()
 }
 
 /// Return whether `text` contains any non-whitespace visible scalar. `mask`

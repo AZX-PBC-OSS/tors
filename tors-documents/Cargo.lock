@@ -2454,6 +2454,7 @@ name = "tors-core"
 version = "0.25.0"
 dependencies = [
  "aho-corasick",
+ "anstyle-parse",
  "anydoc",
  "base64",
  "cfb",

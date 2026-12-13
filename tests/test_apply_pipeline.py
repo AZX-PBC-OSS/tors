@@ -63,6 +63,23 @@ class TestIndividualSteps:
     def test_strip_accents_folds_latin_diacritics(self) -> None:
         assert apply_pipeline(["café"], strip_accents=True) == ["cafe"]
 
+    def test_strip_accents_preserves_hangul_syllables(self) -> None:
+        # The fold answers in NFC, so a caller's Hangul stays the syllables
+        # they wrote instead of decomposing to jamo.
+        hangul = chr(0xD55C) + chr(0xAE00)
+        assert apply_pipeline([hangul + " café"], strip_accents=True) == [hangul + " cafe"]
+
+    def test_nfd_true_and_strip_accents_keeps_the_explicit_decomposition(self) -> None:
+        # With nfd=True requested first, the fold must not silently recompose
+        # the Hangul it just decomposed, while still dropping the marks.
+        hangul = chr(0xD55C) + chr(0xAE00)
+        text = hangul + " café"
+        out = apply_pipeline([text], nfd=True, strip_accents=True)
+        assert out == [unicodedata.normalize("NFD", hangul) + " cafe"]
+        assert unicodedata.is_normalized("NFD", out[0])
+        # The same input without the explicit nfd step comes back composed.
+        assert apply_pipeline([text], strip_accents=True) == [hangul + " cafe"]
+
     def test_strip_accents_already_decomposed_input_still_strips(self) -> None:
         already_decomposed = "éclair"
         assert apply_pipeline([already_decomposed], strip_accents=True) == ["eclair"]

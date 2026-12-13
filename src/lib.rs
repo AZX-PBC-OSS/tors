@@ -84,8 +84,9 @@
 //! borrow. (The html `&` sentinel scan does not belong on this list: the
 //! `detached_transform` restructure moved the memchr bail inside the
 //! detach.) The str-in functions (`nfc`/`nfd`/`nfkc`/`nfkd`,
-//! `html_unescape`) pay the v0.1 classes (zero-copy ASCII borrow or the
-//! one-time O(input) UTF-8 materialization; O(output) return marshalling);
+//! `strip_accents`, `html_unescape`) pay the v0.1 classes (zero-copy ASCII
+//! borrow or the one-time O(input) UTF-8 materialization; O(output) return
+//! marshalling);
 //! `html_unescape`'s zero-`&` fast path returns the input `PyString` itself
 //! (CPython's own `return s`), not a marshalled copy. `strip_html_tags` is the
 //! same str-in class: the tag/comment/subtree scan, the entity pass, and the
@@ -611,9 +612,10 @@ pub mod fold_impl;
 // `renderless` mode and `has_visible_ink` read.
 #[cfg(feature = "redaction")]
 pub mod fold_table;
-// Control-run scrub (`strip_controls`): needs only `std` and
-// `fold_impl::is_printable`, the printability oracle above, so it rides on
-// `redaction` and the lean WASM-safe graph ships it alongside the fold it
+// Control-run scrub (`strip_controls`): `std` plus `fold_impl::is_printable`,
+// the printability oracle above, `memchr` for the ANSI introducer scan, and
+// `anstyle-parse`'s ECMA-48 transition table for `strip_ansi`. All three ride
+// on `redaction`, so the lean WASM-safe graph ships it alongside the fold it
 // leans on (`full` implies `redaction`, so the full surface keeps it too).
 #[cfg(feature = "redaction")]
 pub mod controls_impl;
@@ -725,7 +727,8 @@ use pyo3::types::PyString;
 use pyo3::{Py, PyAny};
 
 /// The str-in identity-return wrapper shape shared by `tors.normalize`, the
-/// four standalone forms, and `tors.html_unescape` (v0.4): borrow the
+/// four standalone forms, `tors.strip_accents`, and `tors.html_unescape`
+/// (v0.4): borrow the
 /// argument's UTF-8 under the GIL (`to_str`: a zero-copy alias for
 /// ASCII/cached inputs, the one-time O(input) materialization on the first
 /// non-ASCII call), run the transform detached, and on the identity path
@@ -852,6 +855,7 @@ fn _tors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(nfd, m)?)?;
     m.add_function(wrap_pyfunction!(nfkc, m)?)?;
     m.add_function(wrap_pyfunction!(nfkd, m)?)?;
+    m.add_function(wrap_pyfunction!(strip_accents, m)?)?;
     m.add_function(wrap_pyfunction!(html_unescape, m)?)?;
     m.add_function(wrap_pyfunction!(strip_html_tags, m)?)?;
     m.add_function(wrap_pyfunction!(grapheme_count, m)?)?;
@@ -891,6 +895,7 @@ fn _tors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(truncate_suffix_to_bounds, m)?)?;
     m.add_function(wrap_pyfunction!(truncate_ellipsis, m)?)?;
     m.add_function(wrap_pyfunction!(strip_controls, m)?)?;
+    m.add_function(wrap_pyfunction!(strip_unstorable, m)?)?;
     m.add_function(wrap_pyfunction!(scrub_log_text, m)?)?;
     m.add_function(wrap_pyfunction!(scrub_pii, m)?)?;
     m.add_function(wrap_pyfunction!(scrub_pii_report, m)?)?;

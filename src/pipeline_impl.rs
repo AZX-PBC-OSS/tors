@@ -23,7 +23,10 @@
 //! off/`None`. `nfd`/`lowercase`/`strip_accents` are codepoint-level
 //! transforms: they don't care about word boundaries, so they run over
 //! the whole text directly, reusing `forms_impl::nfd` and
-//! `tokenize_impl::strip_accents_from` verbatim (no reimplementation).
+//! `forms_impl::strip_accents` verbatim (no reimplementation). The one
+//! exception is `nfd` and `strip_accents` both requested: the fold then runs
+//! `forms_impl::strip_accents_nfd`, so the explicit `nfd` step is never
+//! silently recomposed by the fold that follows it.
 //! `stemmer`/`lemma_dict` are word-level: only individual tokens can be
 //! meaningfully stemmed or looked up, so when either is requested the
 //! (already codepoint-transformed) text is walked segment-by-segment via
@@ -73,9 +76,8 @@ use std::collections::HashMap;
 use rust_stemmers::Stemmer;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::forms_impl::nfd;
+use crate::forms_impl::{self, nfd, strip_accents_nfd};
 use crate::normalize_impl::collapse_whitespace_runs_cow;
-use crate::tokenize_impl::strip_accents_from;
 
 /// Is `segment` a "real word" (not entirely whitespace): the same
 /// predicate `segmentation_impl::real_word_segments` filters on, applied
@@ -140,7 +142,12 @@ fn transform_one<'a>(
         }
     }
     if strip_accents {
-        current = match strip_accents_from(&current) {
+        let folded = if do_nfd {
+            strip_accents_nfd(&current)
+        } else {
+            forms_impl::strip_accents(&current)
+        };
+        current = match folded {
             Cow::Borrowed(_) => current,
             Cow::Owned(s) => Cow::Owned(s),
         };
@@ -260,6 +267,42 @@ mod tests {
         assert_eq!(
             run(&["café"], false, false, true, None, None, false),
             vec!["cafe".to_string()]
+        );
+    }
+
+    #[test]
+    fn strip_accents_preserves_hangul_syllables() {
+        // Without an explicit `nfd` request the fold answers in NFC, so the
+        // syllables the caller wrote survive instead of becoming jamo.
+        assert_eq!(
+            run(
+                &["\u{d55c}\u{ae00} caf\u{e9}"],
+                false,
+                false,
+                true,
+                None,
+                None,
+                false
+            ),
+            vec!["\u{d55c}\u{ae00} cafe".to_string()]
+        );
+    }
+
+    #[test]
+    fn nfd_true_keeps_the_decomposition_while_strip_accents_drops_marks() {
+        // Both flags on: the fold must not recompose what `nfd` just
+        // decomposed, so Hangul stays jamo and only the marks go.
+        assert_eq!(
+            run(
+                &["\u{d55c}\u{ae00} caf\u{e9}"],
+                true,
+                false,
+                true,
+                None,
+                None,
+                false
+            ),
+            vec!["\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af} cafe".to_string()]
         );
     }
 

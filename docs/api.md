@@ -25,13 +25,13 @@ defined in `python/tors/_types.py` and re-exported by both `tors` and
 
 A Python `str` may hold lone surrogates (`U+D800`–`U+DFFF`), which UTF-8
 cannot encode. Surfaces that re-encode or hash the text (`normalize`,
-`finalize`, `nfc`/`nfd`/`nfkc`/`nfkd`, ...) refuse such a `str` with
-`UnicodeEncodeError` ("surrogates not allowed").
+`finalize`, `nfc`/`nfd`/`nfkc`/`nfkd`, `strip_accents`, ...) refuse such a
+`str` with `UnicodeEncodeError` ("surrogates not allowed").
 
 The folding, control, redaction, scrubbing, key-matching, multi-pattern
 replace, and HTML-extraction surfaces —
 `has_visible_ink`, `strip_invisible`, `fold_with_offsets`, `strip_controls`,
-`strip_html_tags`,
+`strip_unstorable`, `strip_html_tags`,
 every `CompiledRedactor` scan method,
 `CompiledKeyMatcher.matching_key`/`is_sensitive`, `scrub_log_text`,
 `scrub_pii`/`scrub_pii_report`, `scrub_secrets`/`scrub_secrets_report`,
@@ -51,6 +51,9 @@ as non-printable (a lone surrogate's `str.isprintable()` is `False`, a literal
 - `strip_controls(mode="nonprintable")` collapses it into its non-printable
   run, while `mode="c0"` keeps the replacement (a surrogate is not a C0
   control);
+- `strip_unstorable` deletes it outright, with every `U+0000`: a surrogate has
+  no UTF-8 spelling and a NUL is rejected by PostgreSQL, so neither belongs in
+  a string bound for storage;
 - a raw scan sees the replacement as an ordinary printable `U+FFFD`
   character: a class wide enough to contain it (a `non_ws_delim` run, the log
   scrub's userinfo password run) redacts it with the rest of its run, while a
@@ -134,7 +137,7 @@ Zero allocation, zero copy, zero marshalling (the same idiom CPython's
 `unicodedata.normalize` fast path uses). An output-equals-input comparison after any
 full pass extends the guarantee beyond provably-clean input: `tors.normalize(s) is s`
 holds exactly whenever `tors.normalize(s) == s`. The same contract applies to
-`tors.nfc` / `nfd` / `nfkc` / `nfkd`, `tors.html_unescape`,
+`tors.nfc` / `nfd` / `nfkc` / `nfkd`, `tors.strip_accents`, `tors.html_unescape`,
 `tors.strip_html_tags`, and the string element of
 `tors.finalize` / `tors.finalize_utf8`.
 
@@ -182,18 +185,21 @@ def strip_controls(
     text: str,
     *,
     mode: Literal["c0", "nonprintable"] = "c0",
+    strip_ansi: bool = False,
+    replacement: Literal[" ", ""] = " ",
 ) -> str: ...
 ```
 
-Replace every maximal run of scrubbed characters with a single ASCII space,
-one GIL-released native pass. Two modes, each a pinned contract:
+Replace every maximal run of scrubbed characters with a single ASCII space
+(or delete it), one GIL-released native pass. Two modes, each a pinned
+contract:
 
 - `c0` (the default) — C0 controls (`U+0000`–`U+001F`, tabs and newlines
-  included) and DEL (`U+007F`), byte-identical to
-  `re.compile(r"[\x00-\x1f\x7f]+").sub(" ", text)`. The
-  scrub model-authored display text needs before it is stored or served (a
-  chatty or injected model cannot plant terminal control sequences in a row
-  the UI renders).
+  included) and DEL (`U+007F`), byte-identical with the default replacement
+  to `re.compile(r"[\x00-\x1f\x7f]+").sub(" ", text)`. The shape
+  model-authored display text needs before it is stored or served (a chatty
+  or injected model cannot plant terminal control sequences in a row the UI
+  renders).
 
 - `nonprintable` — every maximal run of non-printable scalars, collapsed to
   one space: C0, DEL, C1 (`U+0080`–`U+009F`), line/paragraph separators
@@ -215,8 +221,26 @@ on multi-line prose you want to keep line-shaped. No edge strip either: a
 scrubbed run at either end becomes an edge space for the caller to
 `.strip()`.
 
-`tors.strip_controls(s, mode=m) is s` exactly when `s` is surrogate-free and
-holds no scrubbed character under `m`.
+`strip_ansi=True` removes ANSI/VT500 escape sequences in the same pass: 7-bit
+`ESC`-prefixed CSI (including private and multi-parameter forms), OSC
+(terminated by BEL, 7-bit `ESC \`, or 8-bit `U+009C` ST), DCS, SOS/PM/APC,
+and two-byte or intermediate-byte `ESC` sequences, together with their 8-bit
+C1 equivalents (`U+0090`, `U+0098`, `U+009B`, `U+009D`, `U+009E`, `U+009F`).
+An unterminated sequence at end of input is dropped. A scrubbed run interrupted
+by a removed sequence stays one run, so
+`strip_controls("\x00\x1b[31m\x00", strip_ansi=True) == " "`. Non-ASCII text
+is classified one scalar at a time, so a UTF-8 continuation byte that happens
+to equal `0x9C` never terminates a sequence: `"Ü"` stays text.
+
+`replacement` is the closed policy for a scrubbed run: `" "` (the default)
+writes one space and `""` deletes the run entirely. Any other string raises
+`ValueError` naming the accepted pair, so a caller cannot amplify output by
+substituting a longer marker for every control character. `strip_ansi` and
+`replacement` are independent: the default pair reproduces the original
+`strip_controls(text)` result byte for byte.
+
+`tors.strip_controls(s, **options) is s` exactly when `s` is surrogate-free
+and survives every requested policy unchanged.
 
 A lone surrogate is neutralized to `U+FFFD` at the argument boundary:
 `nonprintable` collapses it with the surrounding non-printable run
@@ -229,9 +253,51 @@ tors.strip_controls("score: 4\x00\x01great\x7f")
 # "score: 4 great "
 tors.strip_controls("score\u200b: 4\u00a0great", mode="nonprintable")
 # "score : 4 great"
+tors.strip_controls("render\x1b[31mred\x1b[0m text", strip_ansi=True)
+# "renderred text"
+tors.strip_controls("line one\x00\x00line two", replacement="")
+# "line oneline two"
 ```
 
 **Async**: `await tors.aio.strip_controls(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
+
+## `tors.strip_unstorable`
+
+```python
+def strip_unstorable(text: str) -> str: ...
+```
+
+Delete every scalar a PostgreSQL string value cannot hold, one GIL-released
+native pass: `U+0000` and every lone UTF-16 surrogate. Nothing else is
+touched. `\n`, `\r`, `\t`, the remaining C0 controls and DEL, C1 controls, a
+literal `U+FFFD`, and all ordinary Unicode, astral scalars included, survive
+verbatim.
+
+This is the primitive for text bound for a `text`/`varchar` column or a
+`jsonb` string value: PostgreSQL rejects `U+0000` outright, and a lone
+surrogate has no UTF-8 spelling. It is deliberately narrower than
+[`strip_controls`](#torsstrip_controls): it deletes rather than replaces, and
+it keeps control characters that are storable but not display-friendly. Reach
+for `strip_controls` when a control run must become one space or disappear.
+
+It is **not** a raw JSON escaper. It does not quote, backslash-escape, or
+validate JSON syntax, and it leaves every JSON-significant character in place:
+the result is a storable string, not a serialized JSON document.
+
+`tors.strip_unstorable(s) is s` exactly when `s` holds no NUL and no lone
+surrogate. A surrogate-bearing argument never comes back as the original
+object: each surrogate is deleted, so the output is always valid UTF-8.
+
+```python
+tors.strip_unstorable("line one\x00line two")
+# "line oneline two"
+tors.strip_unstorable("keep \t\r\n and \ufffd")
+# "keep \t\r\n and \ufffd": unchanged, and the same object
+tors.strip_unstorable("a\ud800b")
+# "ab": the lone surrogate is deleted, not replaced
+```
+
+**Async**: `await tors.aio.strip_unstorable(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
 
 ## Input limits on the scrubbers
 
@@ -2214,6 +2280,50 @@ every supported Python: on older interpreters (including CPython 3.14 at UCD
 16.0.0) the only divergences from that interpreter's own `unicodedata` are on
 codepoints it leaves unassigned; no assigned codepoint diverges in any form
 (pinned exhaustively per interpreter by `tests/test_parity.py`).
+
+## `tors.strip_accents`
+
+```python
+def strip_accents(text: str) -> str: ...
+```
+
+Accent folding: the canonical decomposition with every combining mark removed,
+recomposed. `"café"` and `"cafe"` fold to the same `"cafe"`, and an input
+that already arrives decomposed (`"e"` + `U+0301`) folds the same way.
+
+- Every mark category is dropped: `Mn` non-spacing marks (Latin and Greek
+  accents), `Mc` spacing marks (Indic vowel signs), and `Me` enclosing marks (a
+  keycap's `U+20E3`).
+- Canonical decomposition only (NFD, not NFKD), so compatibility mappings stay
+  put: `"ﬁ"` stays `"ﬁ"` and a fullwidth digit stays fullwidth. Folding accents
+  is not visual folding.
+- The result is recomposed to NFC, so Hangul syllables survive as syllables:
+  `"한글 café"` becomes `"한글 cafe"`, never jamo.
+- Strict UTF-8, like the four forms: a `str` holding a lone surrogate raises
+  `UnicodeEncodeError`.
+
+A string made only of combining marks folds to `""`.
+
+One GIL-released pass, with the identity contract the forms share: when the
+fold changes nothing the original `str` comes back (`tors.strip_accents(s) is
+s`), which covers ASCII, already-composed mark-free Latin, CJK, and Hangul
+syllables.
+
+The same core is what `tf_idf` / `bm25_rank`'s `strip_accents=True` and the
+`apply_pipeline` step of the same name run, so a token folds here exactly the
+way it folds in their vocabularies.
+
+**Async**: `await tors.aio.strip_accents(...)` runs this under
+`asyncio.to_thread` (see [Async use](async.md); the facade is a submodule, so
+`import tors.aio` once rather than reaching for an attribute of `import tors`).
+
+```python
+tors.strip_accents("한글 café")
+# '한글 cafe'
+
+tors.strip_accents("e" + chr(0x0301))
+# 'e'
+```
 
 ## `tors.html_unescape`
 
@@ -9086,25 +9196,28 @@ or a non-`str` entry raises `TypeError`; a lone surrogate raises
 `UnicodeEncodeError` at the argument boundary, the same str-in convention
 every other function here documents.
 
-**`strip_accents=True`** NFD-decomposes each token (`tors.nfd`'s own
-algorithm) and drops every combining-mark codepoint before scoring:
+**`strip_accents=True`** folds each token with `tors.strip_accents`' own core
+(canonical decomposition, every combining mark dropped, recomposed), so
 `"café"` and `"cafe"` become the same term. This is unconditional: it does
 NOT replicate a real bug in scikit-learn's own `strip_accents_unicode`
 (gh-15087), which short-circuits and silently skips stripping when a token
 arrives already NFD-decomposed (e.g. `"e"` + a combining accent rather than
-precomposed `"é"`), tors always strips regardless of whether decomposition
-itself was a no-op. NFD, not NFKD: NFKD's extra compatibility decomposition
-would also touch ligatures/width variants (`"ﬁ"` → `"fi"`), which
-accent-folding shouldn't. Default `False`: accents are preserved unless
-asked to fold them.
+precomposed `"é"`); tors always strips regardless of whether decomposition
+itself was a no-op. The decomposition is canonical only, so NFKD's extra
+compatibility mappings (ligatures, width variants) never fire, and the
+recomposition keeps Hangul syllables as syllables rather than leaving them
+decomposed to jamo. Default `False`: accents are preserved unless asked to
+fold them.
 
-A token made entirely of combining marks (a bare accent with no base
-letter, e.g. from already-decomposed input) strips down to the empty
-string; such tokens are dropped, never counted as a `""` term. This is
-the same structural exclusion `scikit-learn`'s default `token_pattern`
-(`r"(?u)\b\w\w+\b"`, which can never match zero characters) achieves for
-`TfidfVectorizer`, applied here after folding rather than via a regex over
-the raw text.
+A token that folds down to nothing or whitespace only (for example a bare
+combining mark with no base letter, a space followed by a combining mark such
+as `" \u0301"` that UAX #29 groups into one segment and `strip_accents=True`
+reduces to `" "`, or a `lemma_dict` entry mapping a token to `""` or
+whitespace) is dropped rather than emitted as a blank term. This is the same
+structural exclusion `scikit-learn`'s default `token_pattern`
+(`r"(?u)\b\w\w+\b"`, which can never match zero characters or whitespace)
+achieves for `TfidfVectorizer`, applied here after folding rather than via a
+regex over the raw text.
 
 **`stemmer`** names a Snowball algorithm (`"english"`, `"french"`,
 `"german"`, ... 18 languages via the `rust-stemmers` crate: an
@@ -9771,7 +9884,9 @@ for a general pipeline object: nothing else in `apply_pipeline` gets one.
 entirely when its flag is off/`None`. `nfd`/`lowercase`/`strip_accents`
 are codepoint-level transforms: they don't care about word boundaries,
 so they run over the whole text directly (reusing `tors.nfd`'s and
-`tf_idf`'s own accent-folding algorithm verbatim). `stemmer`/`lemma_dict`
+`tors.strip_accents`' own implementations verbatim). With both `nfd=True`
+and `strip_accents=True` the fold keeps the decomposition `nfd` asked for,
+so an explicit `nfd=True` is never silently recomposed. `stemmer`/`lemma_dict`
 are word-level: the already-transformed text is walked segment-by-segment
 (the same UAX #29 `split_word_bounds` walk `tf_idf`/`bm25_rank` tokenize
 with), transforming only real-word segments and preserving every other

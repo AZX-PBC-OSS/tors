@@ -119,20 +119,27 @@ def normalize(text: str) -> str: ...
 def finalize(text: str) -> tuple[str, str]: ...
 
 # Replace every maximal run of scrubbed characters with a single ASCII
-# space, under the requested mode. mode="c0" (the default) scrubs C0
-# controls (U+0000-U+001F, tabs and newlines included) and DEL (U+007F):
-# byte-identical to re.compile(r"[\x00-\x1f\x7f]+").sub(" ", text). C1
-# controls (U+0080-U+009F) pass through untouched, deliberately (the
-# adopted call-site regexes do not cover them either; covering them would
-# silently change adopted behavior). mode="nonprintable" scrubs every
-# non-printable scalar (str.isprintable() semantics: C0, DEL, C1,
-# U+2028/U+2029, format/bidi controls, non-ASCII spaces,
-# unassigned/private-use) the same way. No edge strip: a scrubbed run at
-# either end becomes an edge space for the caller to strip.
-# tors.strip_controls(s, mode=m) is s exactly when s is surrogate-free and
-# holds no scrubbed character under m. A lone surrogate is neutralized to
-# U+FFFD at the argument boundary: mode="nonprintable" collapses it with the surrounding
-# non-printable run, mode="c0" keeps the replacement (not a C0 control).
+# space, or delete the run when replacement="", under the requested mode.
+# mode="c0" (the default) scrubs C0 controls (U+0000-U+001F, tabs and
+# newlines included) and DEL (U+007F): with the default replacement,
+# byte-identical to re.compile(r"[\x00-\x1f\x7f]+").sub(" ", text). C1 controls
+# (U+0080-U+009F) pass through untouched, deliberately (the adopted
+# call-site regexes do not cover them either; covering them would silently
+# change adopted behavior). mode="nonprintable" scrubs every non-printable
+# scalar (str.isprintable() semantics: C0, DEL, C1, U+2028/U+2029,
+# format/bidi controls, non-ASCII spaces, unassigned/private-use) the same
+# way. strip_ansi=True first removes ANSI/VT500 escape sequences (CSI, OSC
+# with BEL, ESC backslash, or 8-bit U+009C ST, DCS, SOS/PM/APC, two-byte
+# escapes, and their 8-bit C1 forms), dropping an unterminated sequence at
+# end of input, in the same pass. replacement is the closed policy for a
+# scrubbed run: " " (the default) writes one space, "" deletes it; any other
+# string is ValueError. No edge strip: a scrubbed run at either end becomes
+# an edge space for the caller to strip.
+# tors.strip_controls(s, **options) is s exactly when s is surrogate-free and
+# survives every requested policy unchanged. A lone surrogate is neutralized
+# to U+FFFD at the argument boundary: mode="nonprintable" collapses it with
+# the surrounding non-printable run, mode="c0" keeps the replacement (not a
+# C0 control).
 #
 # GIL note: detached_transform_surrogate_safe's shape, the same as
 # normalize.
@@ -140,7 +147,25 @@ def strip_controls(
     text: str,
     *,
     mode: Literal["c0", "nonprintable"] = "c0",
+    strip_ansi: bool = False,
+    replacement: Literal[" ", ""] = " ",
 ) -> str: ...
+
+# Delete every scalar a PostgreSQL text/varchar/jsonb string value cannot
+# hold: U+0000 and every lone UTF-16 surrogate. Nothing else is touched:
+# \n, \r, \t, the remaining C0 controls and DEL, C1 controls, a literal
+# U+FFFD, and all ordinary Unicode including astral scalars survive
+# verbatim. Reach for strip_controls when control runs must become spaces
+# instead of being kept. This makes a value safe to store in a text column
+# or a jsonb string value; it is not a JSON escaper (it never quotes,
+# backslash-escapes, or validates JSON).
+# tors.strip_unstorable(s) is s exactly when s holds no NUL and no lone
+# surrogate; a surrogate-bearing argument never returns the original
+# object, because its surrogates are deleted and the result is valid UTF-8.
+#
+# GIL note: detached_transform_surrogate_safe's shape, the same as
+# strip_controls.
+def strip_unstorable(text: str) -> str: ...
 
 # The three `scrub_pii` rule presets, in their published order: the
 # default `rules=None` selects (contacts, then keys), the opt-in
@@ -549,6 +574,15 @@ def nfc(text: str) -> str: ...
 def nfd(text: str) -> str: ...
 def nfkc(text: str) -> str: ...
 def nfkd(text: str) -> str: ...
+# Accent folding: NFC(NFD(text) minus General_Category=Mark), so "café" and
+# "cafe" both fold to "cafe". Every mark category is dropped (Mn non-spacing
+# marks, Mc spacing marks such as Indic vowel signs, Me enclosing marks such
+# as a keycap's U+20E3); the decomposition is canonical only, so compatibility
+# mappings (ligatures, width variants) are left alone. The fold recomposes,
+# so Hangul syllables stay syllables rather than decomposing to jamo. Strict
+# UTF-8: a lone surrogate raises UnicodeEncodeError. Identity return:
+# tors.strip_accents(s) is s whenever the fold changes nothing.
+def strip_accents(text: str) -> str: ...
 
 # Raises ValueError when a decimal numeric reference's digit run exceeds
 # sys.get_int_max_str_digits() (default 4300): the stdlib's own int-parse
@@ -2646,9 +2680,11 @@ def lsh_threshold(*, bands: int, rows: int) -> float: ...
 # terms, never a vocabulary-size-by-corpus-size dense structure. Empty
 # corpus -> []; an empty-string document -> [] at its position (the
 # output always has exactly len(corpus) entries). strip_accents=True
-# NFD-decomposes each token and drops combining marks ("café" -> "cafe")
-# before scoring, unconditionally (not the short-circuit-on-already-
-# decomposed-input bug scikit-learn's own strip_accents_unicode has).
+# folds each token with tors.strip_accents' core: canonical decomposition,
+# every combining mark dropped, recomposed ("café" -> "cafe", and an
+# already-decomposed token folds too: not the short-circuit bug
+# scikit-learn's own strip_accents_unicode has). The recomposition keeps
+# Hangul syllables as syllables rather than leaving them as jamo.
 # stemmer names a Snowball algorithm applied after lowercasing/accent-
 # folding; an unrecognized name raises ValueError naming every valid
 # choice. lemma_dict is a caller-supplied word -> lemma map applied last
@@ -2925,6 +2961,8 @@ def score_fuse[T: Hashable](
 # nfd -> lowercase -> strip_accents -> (stemmer / lemma_dict) ->
 # collapse_whitespace, each skipped when its flag is off/None. nfd/
 # lowercase/strip_accents are codepoint-level (run over the whole text);
+# strip_accents uses tors.strip_accents' core, and with nfd=True together
+# it keeps the decomposition nfd asked for instead of recomposing.
 # stemmer/lemma_dict are word-level (walk UAX #29 word-boundary segments,
 # transforming only real-word segments, preserving every other segment
 # (punctuation, whitespace) verbatim, so the output stays readable prose).

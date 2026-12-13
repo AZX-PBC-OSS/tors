@@ -32,6 +32,7 @@ import {
   scrubSecretsReport,
   stripControls,
   stripInvisible,
+  stripUnstorable,
   unfoldSpans,
 } from "@azx-pbc/tors";
 
@@ -608,11 +609,129 @@ test("stripControls scrubs control runs under the c0 default and the nonprintabl
   refused("invalid_mode", () => stripControls("a", "C0"));
 });
 
+test("stripControls removes ANSI sequences and deletes scrubbed runs on request", () => {
+  // CSI, OSC with BEL, 8-bit CSI, two-byte escapes and unterminated tails.
+  assert.equal(stripControls("render\u001b[31mred\u001b[0m!", "c0", true), "renderred!");
+  assert.equal(stripControls("a\u001b]0;title\u0007b", "c0", true), "ab");
+  assert.equal(stripControls("a\u009b31mb", "c0", true), "ab");
+  assert.equal(stripControls("a\u001bMb", "c0", true), "ab");
+  assert.equal(stripControls("a\u001b[31", "c0", true), "a");
+  // C0 inside a sequence executes without ending it, and a scrubbed run stays one run
+  // across the deleted sequence.
+  assert.equal(stripControls("foo\u001b\nbar", "c0", true), "foo ar");
+  assert.equal(stripControls("\u0000\u001b[31m\u0000", "c0", true), " ");
+  // Text is classified one scalar at a time: "Ü"'s 0x9C continuation byte is not ST.
+  assert.equal(stripControls("\u001b]0;\u00dctitle\u0007after", "c0", true), "after");
+  assert.equal(stripControls("\u00dc\u001b[31mred", "c0", true), "\u00dcred");
+  // Without the flag the escape bytes are just scrubbed C0 characters.
+  assert.equal(stripControls("render\u001b[31mred"), "render [31mred");
+  // C0 and DEL outside a removed sequence keep the mode's replacement policy.
+  assert.equal(stripControls("a\tb\u007f\u001b[31mc", "c0", true), "a b c");
+
+  // replacement "" deletes the scrubbed characters instead of writing spaces.
+  assert.equal(stripControls("a\u0000b\u0000c", "c0", false, ""), "abc");
+  assert.equal(stripControls("a\u00a0b", "nonprintable", false, ""), "ab");
+  assert.equal(stripControls("a\u0000\u001b[31mb\u0000c", "c0", true, ""), "abc");
+  assert.equal(stripControls("plain café 🔐 text", "c0", true, ""), "plain café 🔐 text");
+  // undefined means the documented defaults.
+  assert.equal(stripControls("a\u0000b", "c0", undefined, undefined), "a b");
+});
+
+test("stripControls refuses a non-boolean stripAnsi and an invalid replacement", () => {
+  for (const invalid of [null, 1, "true", {}, []]) {
+    refused("invalid_argument", () => stripControls("text", "c0", invalid));
+  }
+  for (const invalid of [null, "x", "  ", "_", "\ud800", 1, true]) {
+    refused("invalid_argument", () => stripControls("text", "c0", false, invalid));
+  }
+});
+
+test("stripControls keeps the lone-surrogate mask aligned through ANSI parsing", () => {
+  assert.equal(stripControls("a\ud800\u001b[31mb", "nonprintable", true), "a b");
+  assert.equal(stripControls("a\ud800\u001b[31mb", "c0", true), "a\ufffdb");
+  // The deleted sequence and its astral payload precede the surrogate. A UTF-16
+  // code-unit or output-position cursor would misclassify the surrogate or the `b`.
+  assert.equal(
+    stripControls("a\u001b]0;\u{1f600}\u0007\ud800b", "nonprintable", true),
+    "a b",
+  );
+});
+
 test("stripControls rejects non-string text and mode arguments before the WASM boundary", () => {
   for (const invalid of [null, 1, {}, [], true]) {
     refused("invalid_argument", () => stripControls(invalid));
     refused("invalid_argument", () => stripControls("text", invalid));
   }
+});
+
+test("stripUnstorable deletes only U+0000 and lone UTF-16 surrogates", () => {
+  // Every NUL goes; newline, tab, CR, the remaining C0 controls and DEL, C1,
+  // and a literal U+FFFD stay verbatim.
+  assert.equal(stripUnstorable("\u0000"), "");
+  assert.equal(stripUnstorable("a\u0000b"), "ab");
+  assert.equal(
+    stripUnstorable("line\none\ttwo\rthree\u0001\u001f\u007f\u0085\ufffd"),
+    "line\none\ttwo\rthree\u0001\u001f\u007f\u0085\ufffd",
+  );
+  // Lone surrogates are deleted, while an astral scalar beside one survives.
+  assert.equal(stripUnstorable("a\ud800b"), "ab");
+  assert.equal(stripUnstorable("a\udc00b"), "ab");
+  assert.equal(stripUnstorable("a\ud800\u{1f600}b"), "a\u{1f600}b");
+  assert.equal(stripUnstorable("a\ufffd\ud800b"), "a\ufffdb");
+  // Mask positions count scalars, so astral text before a lone surrogate cannot
+  // shift the deletion onto a neighbour.
+  assert.equal(
+    stripUnstorable("\u{1f600}a\ud800\u{1f600}b\udc00\u{1f600}"),
+    "\u{1f600}a\u{1f600}b\u{1f600}",
+  );
+  // A valid high+low pair is one astral scalar, not a lone surrogate: it stays.
+  assert.equal(stripUnstorable("a\ud800\udc00b"), "a\ud800\udc00b");
+  // Idempotent, and nothing unstorable survives the first pass.
+  const once = stripUnstorable("\u0000a\ud800b\u0000");
+  assert.equal(once, "ab");
+  assert.equal(stripUnstorable(once), once);
+});
+
+test("stripUnstorable rejects a non-string text before the WASM boundary", () => {
+  for (const invalid of [null, undefined, 1, {}, [], true]) {
+    refused("invalid_argument", () => stripUnstorable(invalid));
+  }
+});
+
+test("stripControls and stripUnstorable compose on a payload carrying every dirty class", () => {
+  // One payload with NUL, lone UTF-16 surrogates on both ends, a literal
+  // U+FFFD, SGR, OSC-BEL, and 8-bit C1 ANSI sequences, C0 and non-printable
+  // controls, a decomposed Latin accent, Hangul syllables, and an
+  // unterminated CSI tail. The store pipeline is display sanitize first
+  // (ANSI removed, non-printables collapsed), storage deletion last.
+  const payload =
+    "\u0000report\u001b[31mFAIL\u001b[0m\u0000"
+    + "\ud800\ufffd\u001b]0;title\u0007\u009b31m\t\u0085\u202e"
+    + "cafe\u0301 \ud55c\uae00\udc00\u001b[31";
+
+  const display = stripControls(payload, "nonprintable", true);
+  assert.equal(display, " reportFAIL \ufffd cafe\u0301 \ud55c\uae00 ");
+  // The Hangul syllables and the caller's literal U+FFFD survive. The
+  // combining acute survives too: the accent fold has no WASM twin (it
+  // stays a Python-side stage), so storage deletion here has nothing to
+  // add on top of the display pass.
+  const stored = stripUnstorable(display);
+  assert.equal(stored, display);
+
+  // The deletion lane composes the same way: ANSI sequences removed, every
+  // scrubbed character deleted, lone surrogates neutralized to U+FFFD by
+  // the c0 mask (C1 controls pass through, as always in that mode), and
+  // the storage deletion then has nothing left to do.
+  const deleted = stripControls(payload, "c0", true, "");
+  assert.equal(
+    deleted,
+    "reportFAIL\ufffd\ufffd\u0085\u202ecafe\u0301 \ud55c\uae00\ufffd",
+  );
+  assert.equal(stripUnstorable(deleted), deleted);
+
+  // The composed output is a fixed point of both functions.
+  assert.equal(stripControls(stored, "nonprintable", true), stored);
+  assert.equal(stripUnstorable(stored), stored);
 });
 
 test("stripControls feeds printable, valid text to the scrubbers", () => {
