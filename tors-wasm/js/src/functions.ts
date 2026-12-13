@@ -219,8 +219,8 @@ export type ControlMode = "c0" | "nonprintable";
  * One call returns the stable, fully redacted value: the core repeats the whole
  * rule chain until a round leaves the text unchanged (at most 32 rounds), failing
  * closed to `"***"` when the value is still changing at the cap. A cross-rule
- * interaction (`scrubLogText("x://u&pwd=a/b&:pw@h")` returns
- * `"x://u&pwd=***&:***@h"`) therefore arrives fully redacted, and the result never
+ * interaction (`scrubLogText("x://u:p&pwd=a/b&x@h")` returns
+ * `"x://u:***@h"`) therefore arrives fully redacted, and the result never
  * needs reapplying.
  *
  * `limits.maxInputChars` bounds the input without copying an oversized text into the

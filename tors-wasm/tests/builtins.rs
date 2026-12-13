@@ -407,18 +407,56 @@ fn log_scrub_returns_the_one_call_fixed_point() {
     // first round is not the fixed point: the binding must return the stable
     // value in one call, and a second call must be value-equal.
     for text in [
-        // The param mask deletes the `/` that capped the userinfo user run.
-        "x://u&pwd=a/b&:pw@h",
+        // The param mask deletes the `/` that capped the userinfo password run.
+        "x://u:p&pwd=a/b&x@h",
         // The quoted conninfo alternative leaves a tail the unquoted one
         // consumes: three value-changing rounds.
-        "x://u&pwd='a'/b&:pw@h",
+        "x://u:p&pwd='a'/b&x@h",
     ] {
         let once = core::scrub_log_text(text, None).expect("the default set");
-        assert_eq!(once, "x://u&pwd=***&:***@h", "{text:?}");
+        assert_eq!(once, "x://u:***@h", "{text:?}");
         assert_eq!(
             core::scrub_log_text(&once, None).expect("the default set"),
             once,
             "{text:?} is stable on a second call"
+        );
+    }
+}
+
+#[test]
+fn log_scrub_stops_a_bare_authority_at_a_log_delimiter() {
+    // The two-tier grammar at the package boundary: a bare URL followed by a
+    // log field leaves the field's address for the contact-email pass, while a
+    // password keeps its RFC 3986 sub-delimiters and an IPv6 host's brackets.
+    for text in [
+        "url=https://example.test&email=ada@example.test",
+        "url=https://example.test;email=ada@example.test",
+        "url=https://example.test&ts=10:00:00&email=ada@example.test",
+        "{'url':'https://example.test','email':'ada@example.test'}",
+    ] {
+        assert_eq!(
+            core::scrub_log_text(text, None).expect("the default set"),
+            text,
+            "{text:?}"
+        );
+    }
+    for (rules, text, want) in [
+        (
+            Some(r#"["uri_userinfo"]"#),
+            "postgres://user:p&ss;w=d@host",
+            "postgres://user:***@host",
+        ),
+        (
+            Some(r#"["uri_userinfo_full"]"#),
+            "https://token@host&email=ada@example.test",
+            "https://***@host&email=ada@example.test",
+        ),
+        (None, "http://u:p@[::1]:8080/x", "http://u:***@[::1]:8080/x"),
+    ] {
+        assert_eq!(
+            core::scrub_log_text(text, rules).expect("a valid selection"),
+            want,
+            "{text:?}"
         );
     }
 }

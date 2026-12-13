@@ -17,7 +17,6 @@ extension is pinned against them exactly (
         r"(?=(?:\\\\r)?\\\\n|['\\"][)\\]]*\\s*$|$)",
         re.MULTILINE,
     )
-    _URI_CRED_RE = re.compile(r"(\\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\\s:/?#]*):([^\\s/?#]+)")
     _URI_FULL_RE = re.compile(r"\\b[a-zA-Z][a-zA-Z0-9+.-]*://")
     _URI_ESCAPED_DETAIL_RE = re.compile(r"(?:\\\\r)?\\\\n[ \\t|+]*DETAIL:")
     _CRED_VALUE = r"'(?:[^'\\\\]|\\\\.|'')*'|\\"(?:[^\\"\\\\]|\\\\.|\\"\\")*\\"|[^\\s&]+"
@@ -172,7 +171,6 @@ from reference import (
     _PG_DETAIL_ESCAPED_RE,
     _PG_DETAIL_RE,
     _PRESIGNED_SIG_RE,
-    _URI_CRED_RE,
     _URI_ESCAPED_DETAIL_RE,
     _URI_FULL_RE,
     _URI_PARAM_CRED_RE,
@@ -198,7 +196,6 @@ QUOTED_PATTERNS: dict[str, str] = {
     "_PG_DETAIL_ESCAPED_RE": (
         r"(?:\\r)?\\n[ \t|+]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)"
     ),
-    "_URI_CRED_RE": r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/?#]*):([^\s/?#]+)",
     "_URI_FULL_RE": r"\b[a-zA-Z][a-zA-Z0-9+.-]*://",
     "_URI_ESCAPED_DETAIL_RE": r"(?:\\r)?\\n[ \t|+]*DETAIL:",
     "_URI_PARAM_CRED_RE": (
@@ -278,7 +275,6 @@ QUOTED_CRED_PARAM_NAMES_EXTENDED: tuple[str, ...] = (
 _COMPILED_PATTERNS: dict[str, re.Pattern[str]] = {
     "_PG_DETAIL_RE": _PG_DETAIL_RE,
     "_PG_DETAIL_ESCAPED_RE": _PG_DETAIL_ESCAPED_RE,
-    "_URI_CRED_RE": _URI_CRED_RE,
     "_URI_FULL_RE": _URI_FULL_RE,
     "_URI_ESCAPED_DETAIL_RE": _URI_ESCAPED_DETAIL_RE,
     "_URI_PARAM_CRED_RE": _URI_PARAM_CRED_RE,
@@ -1083,12 +1079,15 @@ _CORPUS: list[str] = [
     "https://u:pw@h/p?access_token=a1&X-Amz-Signature=s1&password=p1",
     # Cross-rule round interactions, i.e. inputs the public call's bounded
     # fixed-point loop exists for: a param mask deletes the `/` capping the
-    # userinfo user run (two value-changing rounds), and the conninfo quoted
-    # alternative leaves a tail the unquoted alternative consumes (three).
+    # userinfo password run (two value-changing rounds), and the conninfo
+    # quoted alternative leaves a tail the unquoted alternative consumes
+    # (three).
+    "x://u:p&pwd=a/b&x@h",
+    "x://u:p&pwd='a'/b&x@h",
+    # A `?` before any `:` is a hard authority terminator, so the same param
+    # mask never arms the userinfo rule behind it.
     "x://u?pwd=a/b&:pw@h",
     "x://u?pwd='a'/b&:pw@h",
-    "x://u&pwd=a/b&:pw@h",
-    "x://u&pwd='a'/b&:pw@h",
     "postgresql://user@contoso.com:pass@host/db",
     "postgresql://user@tenant:p@ss@host/db",
     "postgresql://user:p@ss:word@host",
@@ -1205,6 +1204,94 @@ def _userinfo_full_grid() -> list[str]:
             "pg://u:pw@db:5432/app\\nDETAIL:  Key (email)=(a@b)')",
         ]
     )
+    return out
+
+
+# The two authority delimiter tiers, as a table: a bare URL followed by a log
+# field (`&`, `;`, `,`), a timestamped log line, the framed JSON and repr
+# spellings, and the shapes a password's sub-delimiters must stay inside. Each
+# row is a real log-line neighbourhood the grammar decides differently from the
+# pre-tier grammar, so a drift in either the scanner placement or the oracle's
+# mirror fails here before it can swallow a field's email `@`.
+_AUTHORITY_DELIMITER_FIELDS = ["&", ";", ","]
+
+
+def _authority_delimiter_grid() -> list[str]:
+    out = [
+        # The framed spellings: double-quoted JSON with and without a port, and
+        # the Python repr with single quotes (its ported variant is the
+        # fail-closed case below, since a single quote is a log delimiter once
+        # the first `:` is seen).
+        '{"url":"https://example.test","email":"ada@example.test"}',
+        '{"url":"https://example.test:8080","email":"ada@example.test"}',
+        "{'url':'https://example.test','email':'ada@example.test'}",
+        "{'url':'https://example.test:8080','email':'ada@example.test'}",
+        # A password keeps every RFC 3986 sub-delimiter and an unencoded `@`:
+        # the whole password masks, never a partial one.
+        "postgres://user:p&ss;w=d@host",
+        "postgres://user:p@ss&word@host",
+        "postgresql://user@contoso.com:p&ss@host",
+        "postgres://user:p'q,r(s)t@host",
+        # An unencoded framing character is RFC 3986-illegal inside userinfo:
+        # before any `@` (including a JSON-escaped quote) the credential stays
+        # unmasked unless percent-encoded; after an earlier `@`, only the
+        # prefix before that earlier `@` masks. Each Tier 1 framing character
+        # also appears unpaired so removing any single member is caught.
+        "postgres://user:p[a]ss@host",
+        "postgres://user:p%5Ba%5Dss@host",
+        "postgres://user:p{q}ss@host",
+        'postgres://user:p"q@host',
+        "postgres://user:p[qss@host",
+        "postgres://user:p]qss@host",
+        "postgres://user:p{qss@host",
+        "postgres://user:p}qss@host",
+        "postgres://user:p<qss@host",
+        "postgres://user:p>qss@host",
+        'postgres://user:p"qss@host',
+        "postgres://svc:Xk9@m2[Qz@db.internal/prod",
+        r'{"dsn":"postgres://svc:Xk9\"m2@db.internal/prod"}',
+        # A framed credential: the closing frame's hard terminator bounds the
+        # password, and the field after it stays intact. The single-quoted
+        # repr is the same fail-closed shape as the ported repr above.
+        '{"dsn":"postgres://u:pw@db","email":"ada@example.test"}',
+        "<https://u:pw@h> <mailto:ada@example.test>",
+        "{'dsn':'postgres://u:pw@db','email':'ada@example.test'}",
+        # A bare authority token ends at the first log delimiter before `:`,
+        # so the field after it keeps its `@` for the contact-email pass.
+        "https://token@host&email=ada@example.test",
+        "https://token@host;email=ada@example.test",
+        "https://token@host:8080&email=ada@example.test",
+        # IPv6 hosts: the `[`/`]` framing characters are hard terminators after
+        # the `@`, so a bracketed host and its port stay intact.
+        "http://u:p@[::1]:8080/x",
+        "http://u:p@[::1]:8080&x=1",
+        "https://[::1]:8080\\nDETAIL:x",
+        # The disclosed lexical boundary: an unquoted colon-bearing tail with
+        # no hard terminator is indistinguishable from a password carrying `@`
+        # and `&`, so it fails toward masking the credential whole.
+        "url=https://example.test:8080&email=ada@example.test",
+        "dsn=postgres://user:pass@db.internal&email=ada@example.test",
+        # An unencoded log delimiter in a username reads as a field boundary.
+        # Every member of Tier 2 (`& ; , ' ( )`) appears alone pre-colon.
+        "a://user&name:pass@host",
+        "a://user;name:pass@host",
+        "a://user,name:pass@host",
+        "https://token&x@host",
+        "a://u'x:y@h",
+        "a://u(x:y@h",
+        "a://u)x:y@h",
+        # Pre-colon vs post-colon log delimiter before an escaped `DETAIL:`
+        # marker: pre-colon stops the authority before the marker is reached,
+        # whereas post-colon stays inside the password and hits the boundary.
+        r"pg://u&x:hunter2\nDETAIL:y@h",
+        r"pg://u:hunter2&x\nDETAIL:y@h",
+    ]
+    for field, scheme in itertools.product(_AUTHORITY_DELIMITER_FIELDS, ["https", "a"]):
+        out.append(f"url={scheme}://example.test{field}email=ada@example.test")
+        out.append(f"{scheme}://example.test{field}email=ada@example.test")
+        out.append(
+            f"url={scheme}://example.test{field}ts=10:00:00{field}email=ada@example.test"
+        )
     return out
 
 
@@ -1513,11 +1600,11 @@ def _needle_chain_cases() -> list[str]:
 
 # --- the userinfo fail-chain lane: K anchors sharing one tail -----------------------
 #
-# Each authority scan stops at the next `/` (authority terminator), so repeated
-# `a://u:` anchors tile the input linearly instead of re-walking the shared
-# tail (O(K*M) if the scan crossed `/`, versus <1ms linear here). Small-K
-# shapes below join the per-PR differential corpus (parity); the full-K wall
-# cell is timing-lane (nightly/3.12 leg), not per-PR.
+# In the repeated `a://u:` fail-chain, each authority scan stops at the next
+# anchor's `/` (a hard terminator), so repeated anchors tile the input linearly
+# instead of re-walking the shared tail (O(K*M) if the scan crossed `/`, versus
+# <1ms linear here). Small-K shapes below join the per-PR differential corpus
+# (parity); the full-K wall cell is timing-lane (nightly/3.12 leg), not per-PR.
 _USERINFO_FAIL_UNIT = "a://u:"
 
 
@@ -1537,6 +1624,11 @@ def _userinfo_fail_cases() -> list[str]:
         # Adversarial `@` flood inside one authority component.
         "a://u:" + "@" * 256 + "host/db",
         "a://u:" + "@a" * 128 + "/db",
+        # Repeated bare origins sharing one trailing email field: `&` stops
+        # each bare-origin authority before the next field so the trailing
+        # email `@` is never swallowed, while the `/` inside each `://`
+        # bounds repeated scans linearly.
+        "url=https://x&" * 64 + "email=ada@example.test",
     ]
 
 
@@ -1544,6 +1636,7 @@ _CORPUS_CASES: list[str] = (
     _CORPUS
     + _userinfo_grid()
     + _userinfo_full_grid()
+    + _authority_delimiter_grid()
     + _escaped_grid()
     + _param_grid()
     + _bare_auth_grid()
@@ -1558,8 +1651,8 @@ _CORPUS_CASES: list[str] = (
 #: pytest's collected-item count no longer proves that no case was dropped, so
 #: each loop asserts its executed total against the count this file had when
 #: every vector was its own item.
-_CORPUS_CASE_COUNT = 15_154
-_RULE_LANE_COUNT = 32  # 15,154 x 32 = 484,928 (lane, text) pairs
+_CORPUS_CASE_COUNT = 15_214
+_RULE_LANE_COUNT = 32  # 15,214 x 32 = 486,848 (lane, text) pairs
 _SWEEP_TEXT_COUNT = 67_200
 _QUOTE_SWEEP_TEXT_COUNT = 635
 _OAUTH_ESCAPE_SWEEP_TEXT_COUNT = 29_524
@@ -1646,7 +1739,7 @@ class TestCorpusDifferential:
 # --- hypothesis lanes: four alphabets, each hunting its own divergence class ----------
 
 _ASCII_ALPHABET = st.text(
-    alphabet="ab:?&@/=.-+'\"x \t\r\n\\",
+    alphabet="ab:?&@/=.-+'\"x \t\r\n\\<>{}(),;[]",
     max_size=48,
 )
 _UNICODE_EDGE_ALPHABET = st.text(

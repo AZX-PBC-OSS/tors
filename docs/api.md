@@ -1077,24 +1077,70 @@ Seventeen names, one closed set:
 - `uri_userinfo` — `scheme://user:password@host` becomes
   `scheme://user:***@host`: scheme and username preserved verbatim (including
   empty usernames and email-shaped usernames such as
-  `postgresql://user@contoso.com:pass@host/db`), stopping the username scan at
-  `/`, `?`, `#`, or whitespace so query/fragment `:`/`@` cannot be misread as
-  userinfo, and splitting userinfo at the last `@` within the authority
-  component (before `/`, `?`, `#`, whitespace, or end of text) so passwords
-  containing unencoded `@` are redacted whole without crossing into the path,
-  query, or fragment. The authority scan ends at `/`, `?`, `#`, or whitespace;
-  when an authority-inline repr-escaped PostgreSQL `DETAIL:` marker
+  `postgresql://user@contoso.com:pass@host/db`), and userinfo split at the
+  last `@` within the authority component so passwords containing unencoded
+  `@` are redacted whole without crossing into the path, query, or fragment.
+  Two delimiter tiers end an authority. The hard terminators are
+  unconditional: `/`, `?`, `#`, whitespace, and the unencoded framing
+  characters `"`, `<`, `>`, `{`, `}`, `[`, `]`. The log delimiters (`&`,
+  `;`, `,`, `'`, `(`, `)`) end it only before the first `:`. The username
+  scan stops at either tier, so a bare URL followed by a log field
+  (`url=https://example.test&email=ada@example.test`,
+  `url=https://example.test;ts=10:00:00;email=ada@example.test`, and the JSON
+  and repr spellings of the same line) no longer swallows the field's `@`,
+  and the contact-email rule receives the whole address. The password scan
+  stops only at a hard terminator, so every RFC 3986 sub-delimiter and an
+  unencoded `@` stay inside a password:
+  `postgres://user:p&ss;w=d@host` and
+  `postgresql://user@contoso.com:p&ss@host` mask their whole password. The
+  framing characters are RFC 3986-illegal in userinfo, so that boundary has
+  two visible outcomes when one appears unencoded in a password. When no `@`
+  precedes the framing character (for example `postgres://user:p[a]ss@host`,
+  or a JSON-escaped quote in
+  `{"dsn":"postgres://svc:Xk9\"m2@db.internal/prod"}` where JSON escaping
+  does not percent-encode `"` for the URI scanner), the authority ends at
+  that character before any `@` and stays unmasked. When an unencoded `@`
+  precedes the framing character (`postgres://svc:Xk9@m2[Qz@db.internal/prod`),
+  the authority still ends at the framing character, so only the prefix
+  before that earlier `@` masks (`postgres://svc:***@m2[Qz@db.internal/prod`)
+  and the remainder stays exposed. Percent-encoding the framing character
+  (`p%5Ba%5Dss`, `%22`, and so on) restores full masking in both cases, as
+  for a pre-colon delimiter. An
+  IPv6 host is untouched because its `[`/`]` sit after the `@`
+  (`http://u:p@[::1]:8080/x` becomes `http://u:***@[::1]:8080/x`), and
+  `https://[::1]:8080\nDETAIL:x` no longer false-positives as a masked
+  password under the default chain. Two further lexical
+  boundaries are disclosed rather than silently guessed. An unencoded log
+  delimiter in a username or bare authority token
+  (`postgres://user&name:pass@host`, `https://token&x@host`) reads as a field boundary,
+  so a real credential carrying one before the `:` must percent-encode it
+  (`%26`, `%3B`, and so on). An unquoted colon-bearing tail with no hard
+  terminator (`url=https://example.test:8080&email=ada@example.test`) is
+  lexically indistinguishable from a password carrying `@` and `&`
+  (`postgres://user:p@ss&word@host`), so it fails toward masking the
+  credential whole rather than risking a partial password. A double-quoted
+  JSON, bracket, or angle field carries a hard terminator before the field
+  and stops cleanly; a single-quoted Python repr of a ported URL does not,
+  because its quote and commas are log delimiters once the first `:` is seen,
+  and it fails the same way.
+  When an authority-inline repr-escaped PostgreSQL `DETAIL:` marker
   (`(?:\\r)?\\n[ \t|+]*DETAIL:`) starts before the authority ends, its start
   acts as an unconditional fail-closed boundary: the span from `:` up to the
   marker masks to `***`, leaving the escaped `DETAIL:` run intact for
-  `pg_detail_lines` to drop.
+  `pg_detail_lines` to drop. Both hard terminators and pre-colon log
+  delimiters (`&`, `;`, `,`, `'`, `(`, `)`) stop the authority scan before a
+  later escaped `DETAIL:` marker is reached (so `pg://u&x:hunter2\nDETAIL:y@h`
+  leaves the authority unmasked while `pg_detail_lines` still drops
+  `\nDETAIL:y@h`), whereas post-colon log delimiters do not preempt that
+  boundary (`pg://u:hunter2&x\nDETAIL:y@h` masks to `pg://u:***\nDETAIL:y@h`
+  under `uri_userinfo` and `pg://u:***` under the default chain).
 - `uri_userinfo_full` — the opt-in widest mode of the SAME userinfo pass: the
   WHOLE userinfo segment masks, so `scheme://user:password@host` and the
   passwordless `scheme://token@host` both become `scheme://***@host`. Opting
   in is how a caller says a bare authority token is a credential and an
   authentication username is personal data, rather than stopping at the
   password. The scanner is `uri_userinfo`'s (the shared scheme anchor, the
-  authority scan ending at `/`, `?`, `#`, or whitespace, and the same
+  shared two-tier authority scan, and the same
   authority-inline repr-escaped `DETAIL:` boundary), sharing ONE pass with
   `uri_userinfo` whenever both are named, widest mode winning,
   so a selection naming both can never mask twice or disagree. The escaped
@@ -1418,8 +1464,10 @@ one line:
 `host:port` or `@host` glued directly to an escaped `DETAIL:` marker
 over-redacts to `***` —
 `scrub("https://example.com:8080\\nDETAIL:connection refused')")` returns
-`"https://example.com:***')"`. Authority terminators (`/`, `?`, `#`, and
-whitespace) end the authority scan before any later escaped `DETAIL:` marker,
+`"https://example.com:***')"`. Authority hard terminators (`/`, `?`, `#`,
+whitespace, and the unencoded framing characters) and pre-colon log
+delimiters (`&`, `;`, `,`, `'`, `(`, `)`) end the authority scan before any
+later escaped `DETAIL:` marker is reached,
 so masking before a terminator still requires a genuine `@` before that
 terminator (preserving host and port):
 `scrub("pg://u:pw@db:5432/app\\nDETAIL:  Key (email)=(a@b)')")` returns
@@ -1427,14 +1475,18 @@ terminator (preserving host and port):
 `scrub("pg://u:pw@db?x=1\\nDETAIL:x@h')")` returns `"pg://u:***@db?x=1')"`,
 `scrub("pg://u:pw@db#f\\nDETAIL:x@h')")` returns `"pg://u:***@db#f')"`, and
 `scrub("pg://u:pw@h \\nDETAIL:x@h')")` returns `"pg://u:***@h ')"`. Without
-an `@` before `/`, `?`, `#`, or whitespace, the authority ends at that
-terminator and is not masked by the authority-inline boundary:
+an `@` before a hard terminator or pre-colon log delimiter, the authority
+ends there and is not masked by the authority-inline boundary:
 `scrub("https://example.com:8080/api\\nDETAIL:connection refused')")` returns
 `"https://example.com:8080/api')"`,
 `scrub("pg://u:pw/app\\nDETAIL:x@h')")` returns `"pg://u:pw/app')"`,
 `scrub("pg://u:pw?x=1\\nDETAIL:x@h')")` returns `"pg://u:pw?x=1')"`,
-`scrub("pg://u:pw#f\\nDETAIL:x@h')")` returns `"pg://u:pw#f')"`, and
-`scrub("pg://u:s3cret \\nDETAIL:x@h')")` returns `"pg://u:s3cret ')"`.
+`scrub("pg://u:pw#f\\nDETAIL:x@h')")` returns `"pg://u:pw#f')"`,
+`scrub("pg://u:s3cret \\nDETAIL:x@h')")` returns `"pg://u:s3cret ')"`, and
+`scrub("pg://u&x:hunter2\\nDETAIL:y@h")` returns `"pg://u&x:hunter2"`.
+Post-colon log delimiters stay inside the password scan and do not preempt
+the escaped `DETAIL:` boundary: `scrub("pg://u:hunter2&x\\nDETAIL:y@h")`
+returns `"pg://u:***"`.
 And `auth_headers` runs before `jwt_tokens` so
 `Authorization: Bearer eyJ…` keeps its frame — rule interaction is
 why the order is a contract, not a caller choice). The conninfo pass
@@ -1481,10 +1533,10 @@ the printable character it is, and the output is always valid UTF-8 (see
 
 One call returns the stable, fully redacted value: the chain's rounds can arm
 one another (a password-param replacement can delete a `/` that was capping
-a userinfo user run), so the call repeats the whole chain until a round
+a userinfo password run), so the call repeats the whole chain until a round
 leaves the value unchanged. The bounded iteration is internal to the same
 single detached transform — no binding-side loop, no caller-side loop. The corner
-`x://u&pwd=a/b&:pw@h` comes back as `x://u&pwd=***&:***@h` on the first
+`x://u:p&pwd=a/b&x@h` comes back as `x://u:***@h` on the first
 call, and scrubbing that result again returns it unchanged. The round count
 is capped (32 whole chains); a value still changing at the cap fails closed
 to `"***"` rather than returning an unstable, partly redacted string.
@@ -1526,8 +1578,8 @@ tors.scrub_log_text("Cookie: sid=abc; theme=dark")
 # "Cookie: ***"
 tors.scrub_log_text("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
 # "AWS_SECRET_ACCESS_KEY=***"
-tors.scrub_log_text("x://u&pwd=a/b&:pw@h")
-# "x://u&pwd=***&:***@h"  (one call: the internal rounds claim the password too)
+tors.scrub_log_text("x://u:p&pwd=a/b&x@h")
+# "x://u:***@h"  (one call: the internal rounds claim the password too)
 tors.scrub_log_text(
     "connect postgres://worker@db.internal:5432/prod",
     ["uri_userinfo_full"],

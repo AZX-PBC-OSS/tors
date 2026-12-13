@@ -765,7 +765,25 @@ _PG_DETAIL_ESCAPED_RE = re.compile(
     _PG_DETAIL_ESCAPED_PREFIX + r".*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)",
     re.MULTILINE,
 )
-_URI_CRED_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/?#]*):([^\s/?#]+)")
+#: The two authority delimiter tiers the live `is_authority_hard_terminator`
+#: and `is_authority_log_delimiter` spell: the unconditional hard terminators
+#: (RFC 3986 §3.2 plus the unencoded framing characters; Python whitespace is
+#: tested separately) and the log delimiters, which end an authority only before
+#: its first `:`. `_URI_CRED_RE` below derives its character classes directly
+#: from these frozensets so the oracle keeps one source of truth.
+_AUTHORITY_HARD_TERMINATORS = frozenset('/?#"<>{}[]')
+_AUTHORITY_LOG_DELIMITERS = frozenset("&;,'()")
+_AUTHORITY_HARD_CLASS = "".join(
+    re.escape(c) for c in sorted(_AUTHORITY_HARD_TERMINATORS)
+)
+_AUTHORITY_USER_STOP_CLASS = "".join(
+    re.escape(c)
+    for c in sorted(_AUTHORITY_HARD_TERMINATORS | _AUTHORITY_LOG_DELIMITERS)
+)
+_URI_CRED_RE = re.compile(
+    rf"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:{_AUTHORITY_USER_STOP_CLASS}]*)"
+    rf":([^\s{_AUTHORITY_HARD_CLASS}]+)"
+)
 _URI_ESCAPED_DETAIL_RE = re.compile(_PG_DETAIL_ESCAPED_PREFIX)
 #: The `uri_userinfo_full` anchor: a scheme run behind a Python `\b` word
 #: boundary, ending at `://`. Same scheme grammar as `_URI_CRED_RE`, with no
@@ -1093,7 +1111,8 @@ def _uri_userinfo_spans(text: str) -> list[tuple[int, int]]:
     repr-escaped PostgreSQL `DETAIL:` marker (sharing
     `_PG_DETAIL_ESCAPED_PREFIX` with `pg_detail_lines`) as an unconditional
     fail-closed boundary, or otherwise split at the last `@` within the
-    authority component (before `/`, `?`, `#`, whitespace, or EOF)."""
+    authority component (before a hard terminator or EOF). The username stops
+    at either delimiter tier; the password stops only at a hard terminator."""
     spans: list[tuple[int, int]] = []
     pos = 0
     n = len(text)
@@ -1160,9 +1179,10 @@ def _scan_authority(
     text: str, authority_start: int
 ) -> tuple[int | None, int | None, int | None]:
     """The forward scan of one authority component (the live `scan_authority`):
-    `(first_colon, last_at, detail_start)`, stopping at the first `/`, `?`,
-    `#`, whitespace, or escaped `DETAIL:` marker (or EOF). Shared by the full
-    and passwordless masks so the two agree on where an authority ends."""
+    `(first_colon, last_at, detail_start)`, stopping at the first hard
+    terminator, the first log delimiter before the first `:`, or an escaped
+    `DETAIL:` marker (or EOF). Shared by the full and passwordless masks so the
+    two agree on where an authority ends."""
     last_at: int | None = None
     first_colon: int | None = None
     detail_start: int | None = None
@@ -1170,7 +1190,9 @@ def _scan_authority(
     n = len(text)
     while i < n:
         ch = text[i]
-        if ch.isspace() or ch in "/?#":
+        if ch.isspace() or ch in _AUTHORITY_HARD_TERMINATORS:
+            break
+        if first_colon is None and ch in _AUTHORITY_LOG_DELIMITERS:
             break
         if ch == "\\" and _escaped_detail_starts_at(text, i, authority_start):
             detail_start = i
@@ -1187,9 +1209,10 @@ def _uri_userinfo_full_spans(text: str) -> list[tuple[int, int]]:
     """The `uri_userinfo_full` pass's edits: mask the WHOLE userinfo segment -
     `scheme://***@host` for both `user:password` and passwordless `token`
     userinfo. One authority scan per `://` anchor tracks the last `@` (RFC
-    3986 §3.2.1: the userinfo ends at the last `@` before `/`, `?`, `#`,
-    whitespace, or EOF), the first `:`, and the earliest authority-inline
-    repr-escaped `DETAIL:` marker.
+    3986 §3.2.1: the userinfo ends at the last `@` before a hard terminator
+    or EOF), the first `:`, and the earliest authority-inline repr-escaped
+    `DETAIL:` marker. A log delimiter also ends the authority before its
+    first `:`.
 
     `detail_start` is never an independent match anchor: it truncates the
     mask there only after a real candidate - an `@` with a non-empty
@@ -2245,7 +2268,7 @@ def reference_scrub_log_text(text: str, rules: Sequence[str] | None = None) -> s
 
     One round is ``reference_scrub_log_text_once``. A round's replacements
     can arm a later round's anchor (a param mask deleting the ``/`` that
-    capped a userinfo user run; the conninfo quoted alternative leaving a
+    capped a userinfo password run; the conninfo quoted alternative leaving a
     tail the unquoted alternative consumes), so this runs whole-chain rounds
     until a round leaves the value unchanged, at most ``MAX_SCRUB_ROUNDS``
     of them, then fails closed to ``FAIL_CLOSED_SCRUB``. The live

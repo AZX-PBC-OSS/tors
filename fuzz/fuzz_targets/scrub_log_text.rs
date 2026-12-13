@@ -315,11 +315,24 @@ fuzz_target!(|s: &str| {
     // chain cannot pass.
     assert_secret_absent(
         &secret,
+        RuleSet::URI_USERINFO,
+        &[
+            // A password keeps every RFC 3986 sub-delimiter and an unencoded
+            // `@`, so a delimited or `@`-bearing tail never rides after `***`.
+            format!("postgresql://user@contoso.com:{secret}&tail@h"),
+            format!("postgresql://u:{secret}@ss&tail@h"),
+            format!("postgres://u:{secret};w=d@h"),
+            format!("https://u:{secret},w=d@h"),
+        ],
+    );
+    assert_secret_absent(
+        &secret,
         RuleSet::URI_USERINFO_FULL,
         &[
             format!("a://{secret}@h"),
             format!("a://u:{secret}@h"),
             format!("a://u@contoso.com:{secret}@h"),
+            format!("https://{secret}@host&email=ada@example.test"),
             format!("pg://u:{secret}\\nDETAIL:x@h')"),
             format!("pg://{secret}@h\\nDETAIL:x@h')"),
             format!("a://u:{secret}\\n    +   | DETAIL:x@h')"),
@@ -372,16 +385,16 @@ fuzz_target!(|s: &str| {
 
     // Fixed convergence regression cases (input-independent):
     // both convergence corners the scrub chain must absorb in ONE call: a
-    // param mask that deletes the `/` capping the userinfo authority run
+    // param mask that deletes the `/` capping the userinfo password run
     // (two value-changing rounds; the widest mode then masks the whole
     // authority), and the quoted conninfo alternative whose tail the
     // unquoted alternative then consumes (three).
     assert_eq!(
-        scrub_log_text("x://u&pwd=a/b&:pw@h", RuleSet::ALL).as_ref(),
+        scrub_log_text("x://u:p&pwd=a/b&x@h", RuleSet::ALL).as_ref(),
         "x://***@h"
     );
     assert_eq!(
-        scrub_log_text("x://u&pwd='a'/b&:pw@h", RuleSet::ALL).as_ref(),
+        scrub_log_text("x://u:p&pwd='a'/b&x@h", RuleSet::ALL).as_ref(),
         "x://***@h"
     );
     // Multi-`@` userinfo: the last `@` before the authority terminator ends
