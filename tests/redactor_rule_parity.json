@@ -1,5 +1,5 @@
 {
-  "comment": "The canonical cross-surface redaction-rule parity matrix: one shared set of portable rule-sequence specs, input texts, and expected outputs that every surface's hermetic suite consumes unchanged (Rust core tests in src/redactor_impl.rs, Python tests/test_redactor.py, WASM Rust tests tors-wasm/tests/compiled.rs, and the built package's tors-wasm/js/tests/redactor.test.mjs). The documents speak the portable schema exactly (snake_case, absent fields taking the documented defaults), so each suite compiles them through its own constructor and asserts the same scrubbed output. Every case pins an exemption list or a `kv` key-matching option; the refusals are spec-content rejections every surface must refuse with its own error type, including the strict `null` refusal for `allow_case_insensitive`, so a surface that silently defaults it fails here.",
+  "comment": "The canonical cross-surface redaction-rule parity matrix: one shared set of portable rule-sequence specs, input texts, and expected outputs that every surface's hermetic suite consumes unchanged (Rust core tests in src/redactor_impl.rs, Python tests/test_redactor.py, WASM Rust tests tors-wasm/tests/compiled.rs, and the built package's tors-wasm/js/tests/redactor.test.mjs). The documents speak the portable schema exactly (snake_case, absent fields taking the documented defaults), so each suite compiles them through its own constructor and asserts the same scrubbed output. Every case pins an exemption list, a `kv` key-matching option, or a `literals` set with its boundaries, case folding, and containment order; the refusals are spec-content rejections every surface must refuse with its own error type, including the strict `null` refusals for `allow_case_insensitive` and a `literals` set's `case_insensitive` and `literals`, so a surface that silently defaults one fails here.",
   "cases": [
     {
       "name": "allow-prefixes-exempt-the-kv-value",
@@ -256,6 +256,78 @@
       ],
       "text": "api-=secret&api_=other",
       "scrub": "api-=***&api_=***"
+    },
+    {
+      "name": "literals-match-a-runtime-set",
+      "rules": [
+        {
+          "kind": "literals",
+          "name": "known",
+          "literals": ["alpha-secret", "beta-secret"]
+        }
+      ],
+      "text": "x alpha-secret y beta-secret z",
+      "scrub": "x *** y *** z"
+    },
+    {
+      "name": "literals-present-each-start-longest-first",
+      "rules": [
+        { "kind": "literals", "name": "known", "literals": ["foo", "foo_bar"] }
+      ],
+      "text": "foo_bar and foo",
+      "scrub": "*** and ***"
+    },
+    {
+      "name": "literals-an-allowlisted-longer-literal-does-not-hide-a-shorter-one",
+      "rules": [
+        {
+          "kind": "literals",
+          "name": "known",
+          "literals": ["foo", "foo_bar"],
+          "allow_exact": ["foo_bar"]
+        }
+      ],
+      "text": "foo_bar",
+      "scrub": "***_bar"
+    },
+    {
+      "name": "literals-partial-overlaps-union",
+      "rules": [
+        {
+          "kind": "literals",
+          "name": "known",
+          "literals": ["foo_bar", "bar_baz"]
+        }
+      ],
+      "text": "foo_bar_baz",
+      "scrub": "***"
+    },
+    {
+      "name": "literals-boundaries-anchor-each-occurrence",
+      "rules": [
+        {
+          "kind": "literals",
+          "name": "known",
+          "literals": ["secret"],
+          "left_boundary": "token",
+          "right_boundary": "token"
+        }
+      ],
+      "text": "secret secretive xsecret secret-suffix",
+      "scrub": "*** secretive xsecret secret-suffix"
+    },
+    {
+      "name": "literals-case-insensitive-folds-ascii-only",
+      "rules": [
+        {
+          "kind": "literals",
+          "name": "known",
+          "literals": ["TeSt", "vÉ"],
+          "case_insensitive": true
+        }
+      ],
+      "text": "test TEST vé VÉ",
+      "scrub": "*** *** vé ***"
     }
   ],
   "refusals": [
@@ -332,6 +404,29 @@
           "keys": ["api"],
           "case_fold": "unicode",
           "case_insensitive": false
+        }
+      ]
+    },
+    {
+      "name": "literals-refuse-an-empty-set",
+      "rules": [{ "kind": "literals", "name": "known", "literals": [] }]
+    },
+    {
+      "name": "literals-refuse-an-empty-entry",
+      "rules": [{ "kind": "literals", "name": "known", "literals": ["a", ""] }]
+    },
+    {
+      "name": "literals-refuse-a-null-set",
+      "rules": [{ "kind": "literals", "name": "known", "literals": null }]
+    },
+    {
+      "name": "literals-refuse-a-null-case-flag",
+      "rules": [
+        {
+          "kind": "literals",
+          "name": "known",
+          "literals": ["a"],
+          "case_insensitive": null
         }
       ]
     }

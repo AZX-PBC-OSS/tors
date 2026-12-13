@@ -1272,6 +1272,23 @@ class Rule:
         replace: str | Mapping[str, Any] | None = None,
     ) -> dict[str, Any]: ...
     @staticmethod
+    def literals(
+        name: str,
+        literals: Sequence[str],
+        *,
+        case_insensitive: bool = False,
+        left_boundary: RedactorBoundaryName | dict[str, Any] = "none",
+        right_boundary: RedactorBoundaryName | dict[str, Any] = "none",
+        validator: RedactorValidator | None = None,
+        allow_prefixes: Sequence[str] = (),
+        allow_exact: Sequence[str] = (),
+        allow_case_insensitive: bool = False,
+        label: str | None = None,
+        priority: int = 0,
+        stage: int = 0,
+        replace: str | Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+    @staticmethod
     def kv(
         name: str,
         keys: Sequence[str],

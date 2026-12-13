@@ -102,6 +102,20 @@ test("docs rule exemption and kv option examples match runtime behavior", () => 
   }
 });
 
+test("docs literals rule examples match runtime behavior", () => {
+  const known = CompiledRedactor.fromRules([
+    Rule.literals("known", ["cg-secret-one", "cg-secret-two"], { caseInsensitive: true }),
+    Rule.literals("nested", ["foo", "foo_bar"], { allowExact: ["foo_bar"] }),
+  ]);
+  try {
+    assert.equal(known.scrub("CG-SECRET-ONE and cg-secret-two"), "*** and ***");
+    assert.equal(known.scrub("foo_bar"), "***_bar");
+    assert.equal(known.scrub("nothing here"), "nothing here");
+  } finally {
+    known.free();
+  }
+});
+
 test("docs fold-then-detect and stripInvisible examples match runtime behavior", () => {
   const source = "🔐\u200Bkey AKIAIOSFODNN7EXAMPLE";
   const folded = foldWithOffsets(source, "renderless");

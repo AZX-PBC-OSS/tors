@@ -1338,6 +1338,204 @@ def test_builtin_cookie_headers_redacts_cookie_values_and_preserves_prose() -> N
         assert redactor.scrub(text) is text, text
 
 
+# --- the literals rule -----------------------------------------------------
+
+
+def test_literals_rule_matches_a_runtime_set_of_strings() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.literals("known", ["alpha-secret", "beta-secret"])]
+    )
+    text = "x alpha-secret y beta-secret z"
+    assert redactor.scrub(text) == "x *** y *** z"
+    spans = [
+        {"start": 2, "end": 14, "rule": "known", "label": "known"},
+        {"start": 17, "end": 28, "rule": "known", "label": "known"},
+    ]
+    assert redactor.find_spans(text) == spans
+    assert redactor.scrub_report(text) == {
+        "text": "x *** y *** z",
+        "counts": {"known": 2},
+        "spans": spans,
+    }
+    assert redactor.contains(text) is True
+    assert redactor.contains("nothing here") is False
+    # A literal set is one rule, not one rule per spelling, so a set well past
+    # MAX_RULES still compiles and shares one automaton.
+    wide = tors.CompiledRedactor(
+        [tors.Rule.literals("known", [f"customer-{index}" for index in range(400)])]
+    )
+    assert wide.scrub("customer-399 customer-0") == "*** ***"
+
+
+def test_literals_present_each_start_longest_first() -> None:
+    """A literal nested inside a longer one is suppressed, not reported beside
+    it: each start is drained longest first, so the contained spelling never
+    becomes its own span."""
+    redactor = tors.CompiledRedactor([tors.Rule.literals("known", ["foo", "foo_bar"])])
+    assert redactor.find_spans("foo_bar", resolve_overlaps=False) == [
+        {"start": 0, "end": 7, "rule": "known", "label": "known"}
+    ]
+    assert redactor.scrub("foo_bar foo") == "*** ***"
+
+
+def test_a_rejected_longer_literal_does_not_hide_a_shorter_one() -> None:
+    allowed = tors.CompiledRedactor(
+        [tors.Rule.literals("known", ["foo", "foo_bar"], allow_exact=["foo_bar"])]
+    )
+    assert allowed.scrub("foo_bar") == "***_bar"
+    assert allowed.contains("foo_bar") is True
+    suffix_allowed = tors.CompiledRedactor(
+        [tors.Rule.literals("known", ["foo_bar", "bar"], allow_exact=["foo_bar"])]
+    )
+    assert suffix_allowed.scrub("foo_bar") == "foo_***"
+    assert suffix_allowed.contains("foo_bar") is True
+    validated = tors.CompiledRedactor(
+        [tors.Rule.literals("known", ["AB12", "ABCD"], validator="has_digit")]
+    )
+    assert validated.scrub("ABCD AB12") == "ABCD ***"
+    assert validated.contains("ABCD AB12") is True
+    assert validated.contains("ABCD") is False
+
+
+def test_literals_allow_prefixes_fold_independently_of_matching() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.literals(
+                "known",
+                ["PublicSecret", "other"],
+                case_insensitive=True,
+                allow_prefixes=["public"],
+                allow_case_insensitive=True,
+            )
+        ]
+    )
+    assert redactor.scrub("publicsecret other") == "publicsecret ***"
+    assert redactor.contains("publicsecret") is False
+
+
+def test_literals_partial_overlaps_union_into_one_fail_closed_span() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.literals("known", ["foo_bar", "bar_baz"])]
+    )
+    assert redactor.scrub("foo_bar_baz") == "***"
+    assert redactor.find_spans("foo_bar_baz") == [
+        {"start": 0, "end": 11, "rule": "known", "label": "known"}
+    ]
+
+
+@given(
+    literals=st.lists(
+        st.sampled_from(["a", "aa", "aaa", "ab", "aba", "ba", "bab", "b", "_"]),
+        min_size=1,
+        max_size=5,
+        unique=True,
+    ),
+    text=st.text(alphabet=st.sampled_from(["a", "b", "_"]), max_size=12),
+)
+@settings(max_examples=200, deadline=None)
+def test_literals_match_a_naive_overlapping_reference(
+    literals: list[str], text: str
+) -> None:
+    candidates: list[tuple[int, int]] = []
+    for literal in literals:
+        start = text.find(literal)
+        while start >= 0:
+            candidates.append((start, start + len(literal)))
+            start = text.find(literal, start + 1)
+
+    survivors: list[tuple[int, int]] = []
+    covered = 0
+    for start, end in sorted(candidates, key=lambda span: (span[0], -span[1])):
+        if end > covered:
+            survivors.append((start, end))
+            covered = end
+
+    resolved: list[tuple[int, int]] = []
+    for start, end in survivors:
+        if resolved and start < resolved[-1][1]:
+            resolved[-1] = (resolved[-1][0], max(resolved[-1][1], end))
+        else:
+            resolved.append((start, end))
+    expected = text
+    for start, end in reversed(resolved):
+        expected = expected[:start] + "***" + expected[end:]
+
+    redactor = tors.CompiledRedactor([tors.Rule.literals("known", literals)])
+    assert redactor.find_spans(text, resolve_overlaps=False) == [
+        {"start": start, "end": end, "rule": "known", "label": "known"}
+        for start, end in survivors
+    ]
+    assert redactor.scrub(text) == expected
+    assert redactor.contains(text) is bool(survivors)
+
+
+def test_literals_boundaries_and_ascii_case_folding() -> None:
+    token = tors.CompiledRedactor(
+        [
+            tors.Rule.literals(
+                "known", ["secret"], left_boundary="token", right_boundary="token"
+            )
+        ]
+    )
+    assert token.scrub("secret secretive xsecret secret-suffix") == (
+        "*** secretive xsecret secret-suffix"
+    )
+    excluded = tors.CompiledRedactor(
+        [
+            tors.Rule.literals(
+                "known", ["42"], left_boundary={"exclude": {"chars": "0123456789x"}}
+            )
+        ]
+    )
+    assert excluded.scrub("142 42 x42") == "142 *** x42"
+    nested_boundary = tors.CompiledRedactor(
+        [tors.Rule.literals("known", ["foo", "foo-bar"], right_boundary="word")]
+    )
+    assert nested_boundary.scrub("foo-barx") == "***-barx"
+    folded = tors.CompiledRedactor(
+        [tors.Rule.literals("known", ["TeSt", "vÉ"], case_insensitive=True)]
+    )
+    assert folded.scrub("test TEST vé VÉ") == "*** *** vé ***"
+
+
+def test_literals_rule_honours_label_replacement_and_staging() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.literals(
+                "known",
+                ["alpha-secret"],
+                label="known secret",
+                replace=tors.Replace.literal("[known]"),
+            )
+        ]
+    )
+    assert redactor.scrub("alpha-secret") == "[known]"
+    assert redactor.scrub_report("alpha-secret") == {
+        "text": "[known]",
+        "counts": {"known": 1},
+        "spans": [{"start": 0, "end": 12, "rule": "known", "label": "known secret"}],
+    }
+    # A staged literal rule scans the previous stage's output like any rule.
+    staged = tors.CompiledRedactor(
+        [
+            tors.Rule.kv("kv", ["password"], replace="<token>"),
+            tors.Rule.literals("known", ["<token>"], replace="[known]", stage=1),
+        ]
+    )
+    assert staged.scrub("password=x") == "password=[known]"
+
+
+def test_literals_are_detected_through_an_evasion_fold() -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.literals("known", ["alphasecret"])])
+    text = "alpha\u200bsecret"
+    assert redactor.scrub(text) == text
+    assert redactor.scrub_folded(text, mode="ascii_printable") == "***"
+    assert redactor.contains_folded(text, mode="ascii_printable") is True
+    assert redactor.find_spans_folded(text, mode="ascii_printable") == [
+        {"start": 0, "end": 12, "rule": "known", "label": "known"}
+    ]
+
+
 # --- the builders ----------------------------------------------------------
 
 
@@ -1434,6 +1632,22 @@ def test_builders_produce_the_direct_mapping_schema() -> None:
     assert tors.Rule.kv("k", ["password"])["case_fold"] == "ascii"
     assert tors.Rule.kv("k", ["password"])["split_camel_case"] is False
     assert tors.Rule.kv("k", ["password"])["separator_equivalence"] is False
+    assert tors.Rule.literals("l", ["alpha-secret"]) == {
+        "kind": "literals",
+        "name": "l",
+        "literals": ["alpha-secret"],
+        "case_insensitive": False,
+        "left_boundary": "none",
+        "right_boundary": "none",
+        "validator": None,
+        "allow_prefixes": [],
+        "allow_exact": [],
+        "allow_case_insensitive": False,
+        "label": None,
+        "priority": 0,
+        "stage": 0,
+        "replace": None,
+    }
     assert tors.Seg.digits(4, 8) == {
         "kind": "run",
         "charset": "digits",
@@ -1484,6 +1698,15 @@ def test_builders_produce_the_direct_mapping_schema() -> None:
             tors.Rule.builtin("b", "log:jwt_tokens", stage=2),
             {"kind": "builtin", "name": "b", "builtin": "log:jwt_tokens", "stage": 2},
         ),
+        (
+            tors.Rule.literals("l", ["alpha-secret"], left_boundary="token"),
+            {
+                "kind": "literals",
+                "name": "l",
+                "literals": ["alpha-secret"],
+                "left_boundary": "token",
+            },
+        ),
     ],
 )
 def test_builder_and_direct_spec_are_interchangeable(
@@ -1502,6 +1725,7 @@ def test_builder_and_direct_spec_are_interchangeable(
     ("build", "param"),
     [
         (lambda value: tors.Rule.prefix("p", value), "prefixes"),
+        (lambda value: tors.Rule.literals("l", value), "literals"),
         (lambda value: tors.Rule.segment("s", value), "segments"),
         (lambda value: tors.Rule.context("c", value, [tors.Seg.digits(4)]), "phrases"),
         (lambda value: tors.Rule.context("c", ["dob"], value), "value_segments"),
@@ -3998,6 +4222,7 @@ def test_surrogates_in_config_specs_are_still_refused() -> None:
         {"kind": "prefix", "name": "x", "prefixes": [surrogate], "min_tail": 4},
         {"kind": "prefix", "name": "x", "prefixes": ["sk-"], "min_tail": 4, "validator": surrogate},
         {"kind": "segment", "name": "x", "segments": [{"kind": "literal", "value": surrogate}]},
+        {"kind": "literals", "name": "x", "literals": [surrogate]},
         {"kind": "prefix", "name": "x", "prefixes": ["sk-"], "min_tail": 4, "replace": surrogate},
         {
             "kind": "prefix",
@@ -4027,6 +4252,47 @@ def test_surrogates_in_config_specs_are_still_refused() -> None:
         tors.CompiledRedactor(
             [{"kind": "prefix", "name": "x", "prefixes": ["sk-"], surrogate: "x"}]
         )
+
+
+def test_literals_specs_fail_closed() -> None:
+    for spec in [
+        {"kind": "literals", "name": "known", "literals": []},
+        {"kind": "literals", "name": "known", "literals": ["a", ""]},
+        {"kind": "literals", "name": "known", "literals": None},
+    ]:
+        with pytest.raises(ValueError):
+            tors.CompiledRedactor([spec])
+    # An explicit null for the case flag is a config error, not a default:
+    # silently reading it as False would stop matching a differently-cased
+    # literal.
+    with pytest.raises(TypeError, match="case_insensitive must be a bool"):
+        tors.CompiledRedactor(
+            [{"kind": "literals", "name": "known", "literals": ["a"], "case_insensitive": None}]
+        )
+    # The set is not a bare string: `list("abc")` would be three one-letter
+    # literals.
+    with pytest.raises(TypeError):
+        tors.CompiledRedactor([{"kind": "literals", "name": "known", "literals": "abc"}])
+    # No capture, so a capture-preserving replacement is refused.
+    with pytest.raises(ValueError, match="mask_capture"):
+        tors.CompiledRedactor(
+            [
+                {
+                    "kind": "literals",
+                    "name": "known",
+                    "literals": ["a"],
+                    "replace": {"mode": "mask_capture"},
+                }
+            ]
+        )
+
+
+def test_literals_are_charged_before_deduplication() -> None:
+    long = "a" * 40_000
+    with pytest.raises(ValueError, match="budget"):
+        tors.CompiledRedactor([tors.Rule.literals("known", [long, long])])
+    single = tors.CompiledRedactor([tors.Rule.literals("known", [long])])
+    assert single.scrub(long) == "***"
 
 
 def test_compile_budgets_are_enforced() -> None:
@@ -4175,15 +4441,16 @@ def test_rules_refuse_the_cross_surface_parity_matrix(case: dict) -> None:
     [
         tors.Rule.builtin("b", "log:jwt_tokens"),
         tors.Rule.prefix("p", ["sk-"]),
+        tors.Rule.literals("l", ["alpha-secret"]),
         tors.Rule.segment("s", [tors.Seg.literal("a")]),
         tors.Rule.context("c", ["dob"], [tors.Seg.digits(8)]),
         tors.Rule.kv("k", ["password"]),
     ],
-    ids=["builtin", "prefix", "segment", "context", "kv"],
+    ids=["builtin", "prefix", "literals", "segment", "context", "kv"],
 )
 def test_every_rule_builder_emits_the_allowlist_options(rule: dict[str, object]) -> None:
-    """All five rule kinds carry the exemption fields, so a rule that needs
-    one is not confined to four of the five builders."""
+    """Every rule kind carries the exemption fields, so a rule that needs one
+    is not confined to a subset of the builders."""
     assert rule["allow_prefixes"] == []
     assert rule["allow_exact"] == []
     assert rule["allow_case_insensitive"] is False

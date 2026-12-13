@@ -1,4 +1,4 @@
-//! The declarative, zero-regex, strictly linear redaction engine behind
+//! The declarative, zero-regex, backtracking-free redaction engine behind
 //! `tors.CompiledRedactor`: application-specific redaction patterns compiled
 //! once from a closed rule vocabulary, scanned in one detached pass per rule,
 //! and replayed as fail-closed spans. This module also re-exports
@@ -11,10 +11,10 @@
 //! a chain of Python `re` substitutions. Every one of those chains is a
 //! GIL hold and a backtracking surface, and their overlap/allowlist
 //! handling differs per site — the direction of failure nobody can audit.
-//! A closed vocabulary of five rule kinds (`builtin`, `prefix`, `segment`,
-//! `context`, `kv`), each compiled to an explicit finite-state walker,
-//! makes the scan provably O(n) and makes the pipeline's precedence rules
-//! the engine's, not each caller's.
+//! A closed vocabulary of six rule kinds (`builtin`, `prefix`, `segment`,
+//! `context`, `kv`, `literals`), each compiled to an explicit finite-state
+//! walker, keeps the pipeline's precedence rules the engine's, not each
+//! caller's, and its scans free of regex backtracking.
 //!
 //! - `builtin` invokes one built-in rule atomically (`log:<rule>`,
 //!   `secret:<rule>`, `pii:<rule>`): the same scanner the free function
@@ -36,6 +36,10 @@
 //!   forwards (the `password=…` shape, with `exact`/`segment`/`substring` key
 //!   matching, four anchors, optional spaces around the delimiter and five
 //!   quote modes).
+//! - `literals` is one Aho-Corasick automaton over a runtime set of literal
+//!   strings (known secrets, hostnames, customer identifiers), read
+//!   start-ordered and longest-first at each start so a literal nested inside
+//!   a longer one is suppressed rather than reported beside it.
 //!
 //! Every pass visits each byte a bounded number of times: the
 //! `aho-corasick` walks are linear, `kv`'s delimiter loop is linear in the
@@ -49,7 +53,10 @@
 //! walked a bounded number of times and a chain of parts is walked a bounded
 //! number of times for the whole scan, whatever order candidates ask in, and a
 //! scan that only probes a few positions pays no O(n) table at all.
-//! A rule scan is therefore O(n) and a stage O(n · rules).
+//! A rule scan is therefore O(n) and a stage O(n · rules) for a fixed
+//! compiled spec. A `literals` rule also does work per reported candidate, so
+//! heavily nested spellings increase per-position work even though the horizon
+//! bounds buffered starts.
 //!
 //! No host callback, no regex engine, no new dependency: `aho-corasick`
 //! and `memchr` are already direct dependencies of the redaction family,
@@ -128,7 +135,7 @@
 //! promotes at most once per rule scan to a transient dense table (`~4N` bytes
 //! per promoted charset `RunTable`, `~4N` per promoted `OverlapSuffix`, and up
 //! to `~12N` per promoted `DisjointSuffix` for inputs `< 4 GiB`, dropped as
-//! soon as that rule finishes) to preserve guaranteed O(N) DoS immunity.
+//! soon as that rule finishes) to keep run resolution O(N).
 //! Operators bounding worst-case transient memory on untrusted multi-MiB
 //! inputs should set `max_input_chars` (default `None`).
 //!
@@ -146,9 +153,9 @@
 //! `tors::redactor_impl::LimitPolicy` the one public path.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
 use memchr::memchr2_iter;
 
 use crate::fold_impl::{self, PrintabilityMask};
@@ -1555,7 +1562,9 @@ impl Validator {
     /// of a quote run, so the delimiters inside it do not re-validate the
     /// run: a scan reads the quoted captures' bytes a constant number of
     /// times, total O(n). An unquoted capture is comma-free, and nested ones
-    /// are answered by one suffix pass.
+    /// are answered by one suffix pass. A `literals` capture is one configured
+    /// literal, so its length is a compile-time constant and a scan of it is
+    /// bounded by construction.
     fn capture_needs_a_bound(self, kind: &RuleKind) -> Option<&'static str> {
         if self != Self::GeoCoordinates {
             return None;
@@ -1565,7 +1574,7 @@ impl Validator {
                 tail_charset,
                 max_tail,
                 ..
-            } if max_tail.is_none() && tail_charset.contains(b',') => Some(
+            } => (max_tail.is_none() && tail_charset.contains(b',')).then_some(
                 "geo_coordinates needs a bounded or comma-free capture: the tail charset can \
                  contain ',', so set max_tail",
             ),
@@ -1599,7 +1608,10 @@ impl Validator {
                  segment can contain ',' and has an unbounded run; give every run a max",
                 )
             }
-            _ => None,
+            // No nestable capture: a built-in rule's spans are its own, a `kv`
+            // capture is bounded by its quote run (see above), and a
+            // `literals` capture is one configured literal.
+            RuleKind::Builtin(_) | RuleKind::Kv(_) | RuleKind::Literals(_) => None,
         }
     }
 }
@@ -2312,6 +2324,18 @@ enum RuleKind {
     /// key engine and the value's quote grammar. Boxed so the largest rule
     /// variant does not set the size of every compiled rule.
     Kv(Box<KvScan>),
+    /// A runtime set of literal strings matched by one automaton.
+    Literals(LiteralScan),
+}
+
+/// One compiled `literals` rule: the shared literal automaton, the longest
+/// literal (which bounds how far a start's matches can lag behind the scan,
+/// see [`literal_candidates`]), and the two anchors each occurrence holds.
+struct LiteralScan {
+    automaton: AhoCorasick,
+    max_literal_bytes: usize,
+    left: Boundary,
+    right: Boundary,
 }
 
 /// One compiled `kv` rule: the shared key engine, the boundary and anchor
@@ -2414,6 +2438,16 @@ pub enum RuleSpecKind {
         separator_equivalence: bool,
         case_fold: KeyCaseFold,
         preserve_key: bool,
+    },
+    /// A runtime set of literal strings, matched by one automaton. Every
+    /// entry must be non-empty; the set as written is charged against
+    /// [`MAX_SPEC_BYTES`] before duplicates are removed. `left`/`right`
+    /// anchor each occurrence like any other rule's match.
+    Literals {
+        literals: Vec<String>,
+        case_insensitive: bool,
+        left: Boundary,
+        right: Boundary,
     },
 }
 
@@ -3018,7 +3052,16 @@ impl CompiledRedactor {
                 if rule.stage != stage {
                     continue;
                 }
-                if !rule_candidates(rule, index, text, &self.salt, &mut keep).is_empty() {
+                if !rule_candidates(
+                    rule,
+                    index,
+                    CandidateWalk::FirstSurvivor,
+                    text,
+                    &self.salt,
+                    &mut keep,
+                )
+                .is_empty()
+                {
                     return Ok(true);
                 }
             }
@@ -3045,6 +3088,7 @@ impl CompiledRedactor {
             for index in 0..self.rules.len() {
                 self.collect_lane_survivors(
                     index,
+                    CandidateWalk::All,
                     |candidate| *candidate,
                     text,
                     &mut scan,
@@ -3278,6 +3322,7 @@ impl CompiledRedactor {
                 let mapper = &mut mapper;
                 self.collect_lane_survivors(
                     index,
+                    CandidateWalk::All,
                     |candidate| {
                         mapper
                             .get_or_insert_with(|| {
@@ -3293,6 +3338,7 @@ impl CompiledRedactor {
             if report.overflow.is_none() {
                 self.collect_lane_survivors(
                     index,
+                    CandidateWalk::All,
                     |candidate| *candidate,
                     text,
                     &mut raw_scan,
@@ -3485,6 +3531,7 @@ impl CompiledRedactor {
                 let mapper = &mut mapper;
                 self.collect_lane_survivors(
                     index,
+                    CandidateWalk::All,
                     |candidate| {
                         mapper
                             .get_or_insert_with(|| {
@@ -3506,6 +3553,7 @@ impl CompiledRedactor {
             // broken by capture width in `beats`, independent of lane order.
             self.collect_lane_survivors(
                 index,
+                CandidateWalk::All,
                 |candidate| *candidate,
                 text,
                 &mut raw_scan,
@@ -3523,11 +3571,12 @@ impl CompiledRedactor {
     /// and `map` translates them into `text`'s byte coordinates for the
     /// allowlist, containment, and the caller. The raw lane's candidates are
     /// already in those coordinates, which is why its map is the identity.
-    /// `survivor` decides what to do with each surviving candidate, in source
-    /// order.
+    /// `walk` is what the caller needs from the enumeration, and `survivor`
+    /// decides what to do with each surviving candidate, in source order.
     fn collect_lane_survivors(
         &self,
         index: usize,
+        walk: CandidateWalk,
         mut map: impl FnMut(&Candidate) -> Candidate,
         text: &str,
         scan: &mut ValidatorScan<'_>,
@@ -3549,7 +3598,7 @@ impl CompiledRedactor {
             }
             verdict => verdict,
         };
-        let _ = rule_candidates(rule, index, source, &self.salt, &mut keep);
+        let _ = rule_candidates(rule, index, walk, source, &self.salt, &mut keep);
     }
 
     /// Does at least one rule fire after folding? [`Self::scrub_folded`]'s
@@ -3653,7 +3702,16 @@ impl CompiledRedactor {
                     Verdict::Keep => Verdict::Stop,
                     verdict => verdict,
                 };
-                if !rule_candidates(rule, index, folded_text, &self.salt, &mut keep).is_empty() {
+                if !rule_candidates(
+                    rule,
+                    index,
+                    CandidateWalk::FirstSurvivor,
+                    folded_text,
+                    &self.salt,
+                    &mut keep,
+                )
+                .is_empty()
+                {
                     return Ok(true);
                 }
             }
@@ -3671,6 +3729,7 @@ impl CompiledRedactor {
             }
             self.collect_lane_survivors(
                 index,
+                CandidateWalk::All,
                 |candidate| *candidate,
                 text,
                 &mut scan,
@@ -3689,9 +3748,10 @@ impl CompiledRedactor {
     /// coordinates: an exempt region is a deliberately exempt region of the
     /// original text, so an invisible or compatibility lookalike cannot spoof
     /// it. The validator reads the capture in `scan`'s lane, the bytes the
-    /// rule actually matched. The allowlist runs first, so an exempt region
-    /// still consumes its span (`Skip`) instead of being left open by a
-    /// validator rejection (`Drop`).
+    /// rule actually matched. The allowlist runs first, so an exempt match is
+    /// reported as `Skip` rather than left open by a validator rejection
+    /// (`Drop`); the enumeration then decides whether `Skip` spends a region
+    /// (`segment`/`kv`) or only that candidate (`prefix`/`context`/`literals`).
     ///
     /// `map` projects a lane candidate into `text`'s coordinates. The filter
     /// calls it only for an allowlist check; survivor collection also maps kept
@@ -4037,10 +4097,26 @@ enum Verdict {
     /// licence to spend the span.
     Drop,
     /// Do not emit it, but spend the span of a segment/kv match: the operator
-    /// declared this region exempt, including anything nested inside it.
+    /// declared this region exempt, including anything nested inside it. For
+    /// `prefix`/`context`/`builtin`/`literals` a `Skip` is non-consuming, so
+    /// only that candidate is dropped and a nested one stays enumerable.
     Skip,
     /// Emit it and end the walk; nothing later can change the answer.
     Stop,
+}
+
+/// What a lane walk needs from its candidates.
+///
+/// Every collect-style caller wants the full survivor list in source order.
+/// The fire predicate (`contains*`) answers at its first surviving candidate
+/// and its closure returns [`Verdict::Stop`], so a rule whose enumeration has
+/// to order candidates may skip that ordering for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CandidateWalk {
+    /// Every surviving candidate, in the rule's enumeration order.
+    All,
+    /// The first surviving candidate is the whole answer.
+    FirstSurvivor,
 }
 
 /// One rule's candidate enumeration for `text`.
@@ -4057,6 +4133,7 @@ enum Verdict {
 fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
     rule: &CompiledRule,
     index: usize,
+    walk: CandidateWalk,
     text: &str,
     salt: &str,
     keep: &mut F,
@@ -4266,8 +4343,142 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
         RuleKind::Kv(scan) => {
             kv_candidates(index, text, scan, &mut out, keep);
         }
+        RuleKind::Literals(scan) => {
+            literal_candidates(
+                scan,
+                text,
+                index,
+                walk == CandidateWalk::FirstSurvivor,
+                &mut out,
+                keep,
+            );
+        }
     }
     out
+}
+
+/// One `literals` rule's candidate spans.
+///
+/// Aho-Corasick reports matches in ascending END order. For nested literals
+/// that can present a shorter spelling before the longer one that contains it
+/// (`foo` before `foo_bar` in `foo_bar`), so an unresolved span report would
+/// list the nested spelling beside the longer literal and overlap resolution
+/// would see a redundant candidate. This walk groups matches by START and
+/// presents each start longest first, which makes the caller's containment
+/// suppression deterministic: the longest literal at a start wins, and only a
+/// match that extends past it survives. A match the allowlist or validator
+/// rejects does not spend its span, so a shorter literal nested inside a
+/// rejected longer one is still enumerated.
+///
+/// Grouping costs a bounded buffer. A match starting at `s` ends no later than
+/// `s + max_literal_bytes`, and the spec budget bounds that at
+/// [`MAX_SPEC_BYTES`], so a start has reported every match it has once a hit
+/// ends past `s + max_literal_bytes`. Starts are drained at that horizon and
+/// the rest at end of input, so only the active window is buffered whatever
+/// the literal set's shape.
+///
+/// `first_survivor` is the fire predicate's walk: order is irrelevant to it,
+/// so it scans the automaton directly and stops at the first candidate the
+/// caller keeps, with no buffer at all.
+fn literal_candidates<F: FnMut(&Candidate) -> Verdict>(
+    scan: &LiteralScan,
+    text: &str,
+    index: usize,
+    first_survivor: bool,
+    out: &mut Vec<Candidate>,
+    keep: &mut F,
+) {
+    let bounded = |hit: &aho_corasick::Match| {
+        scan.left.holds_before(text, hit.start()) && scan.right.holds_after(text, hit.end())
+    };
+    if first_survivor {
+        for hit in scan.automaton.find_overlapping_iter(text) {
+            if !bounded(&hit) {
+                continue;
+            }
+            let candidate = Candidate {
+                start: hit.start(),
+                end: hit.end(),
+                cap: None,
+                rule: index,
+            };
+            if keep_candidate(candidate, out, keep) {
+                return;
+            }
+        }
+        return;
+    }
+    let mut pending: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for hit in scan.automaton.find_overlapping_iter(text) {
+        if !bounded(&hit) {
+            continue;
+        }
+        pending.entry(hit.start()).or_default().push(hit.end());
+        while let Some((&start, _)) = pending.first_key_value() {
+            // Every match starting at `start` has ended by
+            // `start + max_literal_bytes`; once this hit ends past that, the
+            // start is complete.
+            if start.saturating_add(scan.max_literal_bytes) >= hit.end() {
+                break;
+            }
+            let ends = pending.remove(&start).expect("the first key is present");
+            if drain_literal_start(ends, start, index, out, keep) {
+                return;
+            }
+        }
+    }
+    for (start, ends) in pending {
+        if drain_literal_start(ends, start, index, out, keep) {
+            return;
+        }
+    }
+}
+
+/// Present one start's literal ends longest first, and report whether the
+/// caller asked the walk to stop.
+fn drain_literal_start<F: FnMut(&Candidate) -> Verdict>(
+    mut ends: Vec<usize>,
+    start: usize,
+    index: usize,
+    out: &mut Vec<Candidate>,
+    keep: &mut F,
+) -> bool {
+    ends.sort_unstable_by(|a, b| b.cmp(a));
+    ends.dedup();
+    for end in ends {
+        let candidate = Candidate {
+            start,
+            end,
+            cap: None,
+            rule: index,
+        };
+        if keep_candidate(candidate, out, keep) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Hand one candidate to the caller's verdict: `Keep`/`Stop` append it and
+/// `Stop` also ends the walk. A literal match is one literal, never a region,
+/// so its exemptions and rejections spend nothing (`Skip` is non-consuming,
+/// matching `builtin`/`prefix`/`context`).
+fn keep_candidate<F: FnMut(&Candidate) -> Verdict>(
+    candidate: Candidate,
+    out: &mut Vec<Candidate>,
+    keep: &mut F,
+) -> bool {
+    match keep(&candidate) {
+        Verdict::Keep => {
+            out.push(candidate);
+            false
+        }
+        Verdict::Drop | Verdict::Skip => false,
+        Verdict::Stop => {
+            out.push(candidate);
+            true
+        }
+    }
 }
 
 fn kv_candidates(
@@ -4761,6 +4972,44 @@ fn compile_kind(
                 preserve_key,
             ))
         }
+        RuleSpecKind::Literals {
+            literals,
+            case_insensitive,
+            left,
+            right,
+        } => {
+            if literals.is_empty() {
+                return Err(RedactorError::new(context("literals must be non-empty")));
+            }
+            for literal in &literals {
+                if literal.is_empty() {
+                    return Err(RedactorError::new(context(
+                        "literal entries must be non-empty",
+                    )));
+                }
+                // Charge every spelling as written, before deduplication:
+                // the budget bounds what the caller configured, not what
+                // survived the union.
+                *spec_bytes += literal.len();
+            }
+            *spec_bytes += left.spec_bytes() + right.spec_bytes();
+            let mut literals = literals;
+            literals.sort_unstable();
+            literals.dedup();
+            let max_literal_bytes = literals.iter().map(String::len).max().unwrap_or(0);
+            let automaton = build_literals_automaton(&literals, case_insensitive)
+                .map_err(|err| RedactorError::new(context(&err)))?;
+            Ok((
+                RuleKind::Literals(LiteralScan {
+                    automaton,
+                    max_literal_bytes,
+                    left,
+                    right,
+                }),
+                false,
+                false,
+            ))
+        }
     }
 }
 
@@ -4853,6 +5102,35 @@ fn build_automaton(
         .ascii_case_insensitive(case_insensitive)
         .build(patterns)
         .map_err(|err| format!("could not build the pattern automaton: {err}"))
+}
+
+/// The one automaton a `literals` rule drives.
+///
+/// A literal set is runtime data (known secrets, hostnames, customer
+/// identifiers), so its entropy and its size are both caller-controlled. The
+/// engine's auto-selector would build a dense DFA for a small set, whose
+/// transition table is sized for every byte in every state; the contiguous NFA
+/// is the lean representation of the same language, so the kind is pinned. If
+/// the contiguous representation cannot hold the state set (its state-id
+/// limit), construction falls through to the noncontiguous NFA, the engine's
+/// own last-resort representation.
+fn build_literals_automaton(
+    literals: &[String],
+    case_insensitive: bool,
+) -> std::result::Result<AhoCorasick, String> {
+    let mut builder = AhoCorasickBuilder::new();
+    builder
+        .match_kind(MatchKind::Standard)
+        .ascii_case_insensitive(case_insensitive);
+    builder
+        .kind(Some(AhoCorasickKind::ContiguousNFA))
+        .build(literals)
+        .or_else(|_| {
+            builder
+                .kind(Some(AhoCorasickKind::NoncontiguousNFA))
+                .build(literals)
+        })
+        .map_err(|err| format!("could not build the literal automaton: {err}"))
 }
 
 // --- offset mapping --------------------------------------------------------
@@ -5234,6 +5512,21 @@ mod tests {
                 separator_equivalence,
                 case_fold,
                 preserve_key: true,
+            },
+        )
+    }
+
+    fn literals(name: &str, literals: &[&str]) -> RuleSpec {
+        rule(
+            name,
+            RuleSpecKind::Literals {
+                literals: literals
+                    .iter()
+                    .map(|literal| (*literal).to_owned())
+                    .collect(),
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
             },
         )
     }
@@ -6453,6 +6746,244 @@ mod tests {
         // A camelCase boundary may also start the key, which is what lets a
         // `segment` rule see `ApiKey` inside `userApiKey`.
         assert_eq!(scrub(&composed, "user_xApiKey=1"), "user_xApiKey=***");
+    }
+
+    // --- literals -----------------------------------------------------------
+
+    #[test]
+    fn literals_match_a_runtime_set_and_report_each_occurrence() {
+        let redactor = compile(vec![literals("known", &["alpha-secret", "beta-secret"])]);
+        let text = "x alpha-secret y beta-secret z";
+        assert_eq!(scrub(&redactor, text), "x *** y *** z");
+        assert_eq!(
+            redactor.find_spans(text, true).expect("runs"),
+            vec![
+                SpanInfo {
+                    start: 2,
+                    end: 14,
+                    rule: "known".to_owned(),
+                    label: "known".to_owned(),
+                },
+                SpanInfo {
+                    start: 17,
+                    end: 28,
+                    rule: "known".to_owned(),
+                    label: "known".to_owned(),
+                },
+            ]
+        );
+        let report = redactor.scrub_report(text).expect("runs");
+        assert_eq!(report.text, "x *** y *** z");
+        assert_eq!(report.counts, vec![("known".to_owned(), 2)]);
+        assert!(redactor.contains(text).expect("runs"));
+        assert!(!redactor.contains("nothing here").expect("runs"));
+    }
+
+    #[test]
+    fn literals_present_each_start_longest_first() {
+        // Aho-Corasick reports matches by ascending end, which would present
+        // `foo` (ending at 3) before `foo_bar` (ending at 7) and leave both as
+        // survivors. Each start is presented longest first instead, so the
+        // contained spelling is suppressed rather than reported beside it.
+        let redactor = compile(vec![literals("known", &["foo", "foo_bar"])]);
+        assert_eq!(
+            redactor.find_spans("foo_bar", false).expect("runs"),
+            vec![SpanInfo {
+                start: 0,
+                end: 7,
+                rule: "known".to_owned(),
+                label: "known".to_owned(),
+            }]
+        );
+        assert_eq!(scrub(&redactor, "foo_bar foo"), "*** ***");
+        // A start is drained at the horizon, not only at end of scan: a match
+        // far behind the current hit is still reported.
+        let spread = format!("foo{}foo_bar", "x".repeat(40));
+        assert_eq!(
+            scrub(&redactor, &spread),
+            format!("***{}***", "x".repeat(40))
+        );
+        // A match that starts inside another but extends past it is a partial
+        // overlap, not a containment: it survives and the union is the whole
+        // span.
+        let overlapping = compile(vec![literals("known", &["foo", "o_bar"])]);
+        assert_eq!(scrub(&overlapping, "foo_bar"), "***");
+    }
+
+    #[test]
+    fn literals_a_rejected_longer_literal_never_hides_a_shorter_one() {
+        // The exemption declares `foo_bar` safe, not the `foo` inside it: a
+        // non-consuming rejection leaves the shorter literal enumerable.
+        let mut allowed = literals("known", &["foo", "foo_bar"]);
+        allowed.allow_exact = vec!["foo_bar".to_owned()];
+        assert_eq!(scrub(&compile(vec![allowed]), "foo_bar"), "***_bar");
+
+        let mut validated = literals("known", &["AB12", "ABCD"]);
+        validated.validator = Some(Validator::HasDigit);
+        assert_eq!(scrub(&compile(vec![validated]), "ABCD AB12"), "ABCD ***");
+    }
+
+    #[test]
+    fn literals_can_carry_a_comma_with_the_geo_validator() {
+        // The one validator with a linearity constraint refuses an unbounded
+        // comma-bearing capture on prefix/context/segment; a literal capture
+        // is a compile-time constant, so it compiles and validates as written.
+        let mut spec = literals("geo", &["1,2", "91,0"]);
+        spec.validator = Some(Validator::GeoCoordinates);
+        let redactor = compile(vec![spec]);
+        assert_eq!(scrub(&redactor, "at 1,2 and 91,0"), "at *** and 91,0");
+    }
+
+    #[test]
+    fn literals_partial_overlaps_union_into_one_fail_closed_span() {
+        let redactor = compile(vec![literals("known", &["foo_bar", "bar_baz"])]);
+        assert_eq!(scrub(&redactor, "foo_bar_baz"), "***");
+        assert_eq!(
+            redactor.find_spans("foo_bar_baz", true).expect("runs"),
+            vec![SpanInfo {
+                start: 0,
+                end: 11,
+                rule: "known".to_owned(),
+                label: "known".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn literals_boundaries_anchor_each_occurrence() {
+        let mut redactor = literals("known", &["secret"]);
+        if let RuleSpecKind::Literals { left, right, .. } = &mut redactor.kind {
+            *left = Boundary::Token;
+            *right = Boundary::Token;
+        }
+        let redactor = compile(vec![redactor]);
+        assert_eq!(
+            scrub(&redactor, "secret secretive xsecret secret-suffix"),
+            "*** secretive xsecret secret-suffix"
+        );
+
+        // The `exclude` boundary refuses a literal glued to any class member.
+        let mut excluded = literals("digits", &["42"]);
+        if let RuleSpecKind::Literals { left, .. } = &mut excluded.kind {
+            *left = Boundary::Exclude(custom("0123456789x"));
+        }
+        assert_eq!(scrub(&compile(vec![excluded]), "142 42 x42"), "142 *** x42");
+    }
+
+    #[test]
+    fn literals_case_insensitive_folds_ascii_only() {
+        let mut folded = literals("known", &["TeSt", "vÉ"]);
+        if let RuleSpecKind::Literals {
+            case_insensitive, ..
+        } = &mut folded.kind
+        {
+            *case_insensitive = true;
+        }
+        let redactor = compile(vec![folded]);
+        assert_eq!(scrub(&redactor, "test TEST vé VÉ"), "*** *** vé ***");
+    }
+
+    #[test]
+    fn literals_automaton_is_a_contiguous_nfa() {
+        // The automaton kind is a memory contract, not an implementation
+        // detail: a dense DFA's table is sized for every byte in every state,
+        // which a runtime literal set must not be allowed to allocate.
+        let redactor = compile(vec![literals("known", &["alpha-secret", "beta-secret"])]);
+        match &redactor.rules[0].kind {
+            RuleKind::Literals(scan) => {
+                assert_eq!(scan.automaton.kind(), AhoCorasickKind::ContiguousNFA);
+                assert_eq!(scan.max_literal_bytes, "alpha-secret".len());
+            }
+            other => panic!(
+                "a literals rule compiled as {}",
+                std::any::type_name_of_val(other)
+            ),
+        }
+    }
+
+    #[test]
+    fn literals_refuse_an_empty_set_and_empty_entries() {
+        let empty = CompiledRedactor::compile(vec![literals("known", &[])], None, None)
+            .err()
+            .expect("an empty set is refused");
+        assert!(empty.message().contains("literals must be non-empty"));
+        let blank = CompiledRedactor::compile(vec![literals("known", &["a", ""])], None, None)
+            .err()
+            .expect("an empty entry is refused");
+        assert!(
+            blank
+                .message()
+                .contains("literal entries must be non-empty")
+        );
+    }
+
+    #[test]
+    fn literals_charge_the_spec_budget_before_deduplication() {
+        // Two 40 KiB spellings deduplicate to one, but the budget weighs the
+        // configured set as written: 80 KiB is past `MAX_SPEC_BYTES`.
+        let long = "a".repeat(40_000);
+        let doubled = CompiledRedactor::compile(
+            vec![literals("known", &[long.as_str(), long.as_str()])],
+            None,
+            None,
+        )
+        .err()
+        .expect("a doubled literal set is over budget");
+        assert!(doubled.message().contains("budget"));
+        // One spelling of the same size compiles, and deduplication keeps a
+        // repeated set a single pattern.
+        let single = compile(vec![literals("known", &[long.as_str()])]);
+        assert_eq!(single.find_spans("x", false).expect("runs"), Vec::new());
+        let repeated = compile(vec![literals("known", &["ab", "ab", "abc"])]);
+        assert_eq!(scrub(&repeated, "abc ab"), "*** ***");
+    }
+
+    #[test]
+    fn literals_define_no_capture_so_mask_capture_is_refused() {
+        let mut spec = literals("known", &["foo"]);
+        spec.replace = Some(Replace::MaskCapture("***".to_owned()));
+        let error = CompiledRedactor::compile(vec![spec], None, None)
+            .err()
+            .expect("mask_capture needs a capture");
+        assert!(error.message().contains("mask_capture"));
+    }
+
+    #[test]
+    fn literals_are_detected_through_an_evasion_fold() {
+        let redactor = compile(vec![literals("known", &["alphasecret"])]);
+        let text = "alpha\u{200b}secret";
+        assert_eq!(scrub(&redactor, text), text);
+        let folded = redactor
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect("runs");
+        assert_eq!(folded, "***");
+        assert!(
+            redactor
+                .contains_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("runs")
+        );
+    }
+
+    #[test]
+    fn literals_allowlists_read_the_original_lane_in_a_folded_scan() {
+        // The fold reveals the literal; the exemption reads the candidate
+        // projected back onto the original text, so the invisible-joined
+        // spelling is the one an operator can exempt.
+        let mut spec = literals("known", &["abc"]);
+        spec.allow_exact = vec!["a\u{200b}bc".to_owned()];
+        let redactor = compile(vec![spec]);
+        let text = "a\u{200b}bc";
+        assert_eq!(
+            redactor
+                .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("runs"),
+            text
+        );
+        assert!(
+            !redactor
+                .contains_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect("runs")
+        );
     }
 
     // --- allowlists ---------------------------------------------------------
@@ -11152,6 +11683,12 @@ mod tests {
     #[cfg(feature = "full")]
     fn parity_opt_strings(value: &serde_json::Value, field: &str) -> Option<Vec<String>> {
         value.get(field).map(|items| {
+            // `null` is the binding layers' explicit empty list (`anchors`
+            // already reads it that way); a required list that cannot be
+            // empty is then refused by the compiler, exactly as there.
+            if items.is_null() {
+                return Vec::new();
+            }
             items
                 .as_array()
                 .unwrap_or_else(|| panic!("{field} must be an array"))
@@ -11237,6 +11774,9 @@ mod tests {
             "separator_equivalence",
             "case_fold",
             "preserve_key",
+            "literals",
+            "left_boundary",
+            "right_boundary",
         ];
         let fields = value.as_object().expect("a rule must be a mapping");
         if let Some(unknown) = fields.keys().find(|key| !known.contains(&key.as_str())) {
@@ -11295,6 +11835,24 @@ mod tests {
                     KeyCaseFold::Ascii,
                 )?,
                 preserve_key: parity_bool(value, "preserve_key", true)?,
+            },
+            "literals" => RuleSpecKind::Literals {
+                literals: parity_strings(value, "literals"),
+                case_insensitive: parity_bool(value, "case_insensitive", false)?,
+                left: parity_enum(
+                    value,
+                    "left_boundary",
+                    &Boundary::NAMES,
+                    Boundary::from_name,
+                    Boundary::None,
+                )?,
+                right: parity_enum(
+                    value,
+                    "right_boundary",
+                    &Boundary::NAMES,
+                    Boundary::from_name,
+                    Boundary::None,
+                )?,
             },
             other => return Err(RedactorError::new(format!("unknown kind {other:?}"))),
         };

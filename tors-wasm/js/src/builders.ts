@@ -241,6 +241,16 @@ export interface SegmentRuleSpec extends RuleCommon {
   readonly right_boundary?: BoundarySpec;
 }
 
+/** A runtime set of literal strings, matched by one automaton. */
+export interface LiteralsRuleSpec extends RuleCommon {
+  readonly kind: "literals";
+  readonly literals: readonly string[];
+  /** Fold ASCII letters only while matching. Absent means `false`. */
+  readonly case_insensitive?: boolean;
+  readonly left_boundary?: BoundarySpec;
+  readonly right_boundary?: BoundarySpec;
+}
+
 /** A trigger phrase, a horizontal separator, and a value. */
 export interface ContextRuleSpec extends RuleCommon {
   readonly kind: "context";
@@ -288,6 +298,7 @@ export type RuleSpec =
   | BuiltinRuleSpec
   | PrefixRuleSpec
   | SegmentRuleSpec
+  | LiteralsRuleSpec
   | ContextRuleSpec
   | KvRuleSpec;
 
@@ -623,6 +634,33 @@ export const Rule = {
       left_boundary: opts.leftBoundary ?? "word",
       right_boundary: opts.rightBoundary ?? "word",
       redact_target: opts.redactTarget ?? "value",
+      ...policy(opts),
+    };
+  },
+
+  /** A runtime set of literal strings, matched by one automaton. */
+  literals(
+    name: string,
+    literals: readonly string[],
+    options?:
+      | (RulePolicyOptions & {
+          /** Fold ASCII letters only while matching. Absent means `false`. */
+          readonly caseInsensitive?: boolean;
+          readonly leftBoundary?: BoundarySpec;
+          readonly rightBoundary?: BoundarySpec;
+        })
+      | null,
+  ): LiteralsRuleSpec {
+    const opts = optionalOptions(options);
+    return {
+      kind: "literals",
+      name,
+      literals: sequence(literals, "literals", "strings"),
+      // An explicit `null` reaches the engine and is refused there, matching
+      // the allowlist flag's spelling: only an omitted option is the default.
+      case_insensitive: opts.caseInsensitive === undefined ? false : opts.caseInsensitive,
+      left_boundary: opts.leftBoundary ?? "none",
+      right_boundary: opts.rightBoundary ?? "none",
       ...policy(opts),
     };
   },

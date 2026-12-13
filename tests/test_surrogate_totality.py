@@ -343,6 +343,24 @@ class TestFoldedRedaction:
 
     @pytest.mark.parametrize("mode", _MODES)
     @pytest.mark.parametrize("surrogate", [_HIGH, _LOW, _PAIR], ids=["high", "low", "pair"])
+    def test_a_literal_set_match_split_by_a_surrogate_is_revealed(
+        self, mode: str, surrogate: str
+    ) -> None:
+        # A literal set is one automaton over raw bytes, so a neutralized
+        # surrogate inside the literal's spelling is invisible to the raw lane;
+        # the fold is what rejoins it.
+        redactor = tors.CompiledRedactor(
+            [tors.Rule.literals("known", ["AKIAIOSFODNN7EXAMPLE"])]
+        )
+        text = "AKIA" + surrogate + "IOSFODNN7EXAMPLE"
+        assert redactor.contains(text) is False
+        assert redactor.contains_folded(text, mode=mode) is True
+        assert redactor.scrub_folded(text, mode=mode) == "***"
+        (span,) = redactor.find_spans_folded(text, mode=mode)
+        assert text[span["start"] : span["end"]] == text
+
+    @pytest.mark.parametrize("mode", _MODES)
+    @pytest.mark.parametrize("surrogate", [_HIGH, _LOW, _PAIR], ids=["high", "low", "pair"])
     def test_a_secret_split_by_a_surrogate_is_revealed(self, mode: str, surrogate: str) -> None:
         redactor = _redactor()
         text = "AKIA" + surrogate + "IOSFODNN7EXAMPLE"

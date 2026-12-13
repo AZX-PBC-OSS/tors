@@ -195,7 +195,8 @@ try {
 }
 ```
 
-The five rule kinds are `builtin`, `prefix`, `segment`, `context`, and `kv`.
+The six rule kinds are `builtin`, `prefix`, `segment`, `context`, `kv`, and
+`literals`.
 `JSON.parse(JSON.stringify(rule))` is the exact mapping Python's
 `tors.CompiledRedactor` accepts in its rules list, so a spec is portable between
 the two unchanged; `CompiledRedactor.fromJson` compiles the raw JSON document, and
@@ -253,6 +254,31 @@ the questions short of a full scrub, and `scrubFolded`/`containsFolded` fold
 first: the scrub splices the original, the predicate only answers whether any
 rule fires. Both take the same seven fold modes and `foldFullstop` as
 `foldWithOffsets`.
+
+`Rule.literals` compiles a runtime set of literal strings into one automaton,
+so a set of known secrets or hostnames is one rule rather than one rule per
+spelling. Each entry must be non-empty, the set is charged against the 64 KiB
+spec budget as written, and a literal rule defines no capture (so
+`Replace.maskCapture()` is refused on it). `caseInsensitive` folds ASCII
+letters only, and its explicit `null` is an `invalid_spec` refusal. A shorter
+literal nested inside a longer one is suppressed at the same start, and an
+allowlisted or validator-rejected longer literal never hides it:
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule } from "@azx-pbc/tors/builders";
+
+const known = CompiledRedactor.fromRules([
+  Rule.literals("known", ["cg-secret-one", "cg-secret-two"], { caseInsensitive: true }),
+  Rule.literals("nested", ["foo", "foo_bar"], { allowExact: ["foo_bar"] }),
+]);
+try {
+  known.scrub("CG-SECRET-ONE and cg-secret-two"); // "*** and ***"
+  known.scrub("foo_bar");                          // "***_bar"
+} finally {
+  known.free();
+}
+```
 
 A compiled handle holds memory on the WebAssembly heap the garbage collector
 cannot reclaim, so release it explicitly: `free()` in a `finally` (above), which

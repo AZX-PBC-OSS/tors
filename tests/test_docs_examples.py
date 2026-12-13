@@ -1212,6 +1212,22 @@ class TestRedactorBuilderExamples:
             ).scrub("password=hunter2")
             == "***"
         )
+        assert (
+            tors.CompiledRedactor(
+                [
+                    tors.Rule.literals(
+                        "known", ["cg-secret-one", "cg-secret-two"], case_insensitive=True
+                    )
+                ]
+            ).scrub("CG-SECRET-ONE and cg-secret-two")
+            == "*** and ***"
+        )
+        assert (
+            tors.CompiledRedactor([tors.Rule.literals("known", ["foo", "foo_bar"])]).scrub(
+                "foo_bar"
+            )
+            == "***"
+        )
 
 
 class TestTranscriptRecipeExamples:

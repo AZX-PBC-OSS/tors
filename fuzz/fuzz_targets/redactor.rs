@@ -2,7 +2,7 @@
 //! engine's public output contract on arbitrary text.
 //!
 //! The spec is generated from the fuzzer's bytes into the real `RuleSpec`
-//! vocabulary (all five kinds, the validator set, the replacement modes, both
+//! vocabulary (every rule kind, the validator set, the replacement modes, both
 //! boundary shapes, the key/quotation modes), so the compiler's validation
 //! surface is exercised too: a refusal must be a `RedactorError` carrying a
 //! message, never a panic.
@@ -159,7 +159,7 @@ fn kv_keys(case: &RuleCase) -> Vec<String> {
 
 fn build(case: &RuleCase, index: usize) -> RuleSpec {
     let name = format!("r{index}");
-    let mut spec = match case.kind % 5 {
+    let mut spec = match case.kind % 6 {
         0 => {
             let builtins = [
                 "log:uri_userinfo",
@@ -245,6 +245,25 @@ fn build(case: &RuleCase, index: usize) -> RuleSpec {
                 } else {
                     RedactTarget::Value
                 },
+            },
+        ),
+        4 => rule(
+            &name,
+            RuleSpecKind::Literals {
+                // A short literal that is also a suffix of the longer one, so
+                // the start-ordered longest-first enumeration and its
+                // containment suppression both run.
+                literals: vec![
+                    seed(&case.text, "secret123").to_owned(),
+                    format!(
+                        "{}-{}",
+                        seed(&case.chars, "sk-"),
+                        seed(&case.text, "secret123")
+                    ),
+                ],
+                case_insensitive: case.flag_b,
+                left: boundary(&case.chars, case.kind),
+                right: boundary(&case.chars, case.count),
             },
         ),
         _ => {
@@ -1147,12 +1166,21 @@ fuzz_target!(|case: Case| {
     let first_keys = kv_keys(&case.first);
     let first_long_key = &first_keys[1];
     let first_long_shapes = format!("{first_long_key}=secret123 x{first_long_key}=secret123");
+    let first_literal_shapes = format!(
+        "{} {}-{} {}-{}",
+        seed(&case.first.text, "secret123"),
+        seed(&case.first.chars, "sk-"),
+        seed(&case.first.text, "secret123"),
+        seed(&case.second.chars, "sk-"),
+        seed(&case.second.text, "secret123"),
+    );
     let augmented = format!(
-        "{} {} {} {} sk-abcdefgh password=secret123 https://user:pass@host/p/a https://token@b/pa Bearer status-secret dob 42 \\\"password\\\": \\\"\\\" password=''",
+        "{} {} {} {} {} sk-abcdefgh password=secret123 https://user:pass@host/p/a https://token@b/pa Bearer status-secret dob 42 \\\"password\\\": \\\"\\\" password=''",
         case.text,
         seed(&case.first.text, "sk-"),
         seed(&case.second.text, "password"),
         first_long_shapes,
+        first_literal_shapes,
     );
 
     // `RuleSpec` is consumed by compile, so each text gets freshly built specs.

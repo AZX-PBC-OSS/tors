@@ -3567,19 +3567,19 @@ class CompiledRedactor:
     ) -> list[RedactorSpan]: ...
 ```
 
-A declarative redaction spec compiled once, scanned in strict O(n). This
-is the surface for the redaction *a consumer writes themselves* — an
-application-specific token format, a path allowlist, a structured field
-with a checksum, a metadata key path — where the built-in rule families
-(`scrub_log_text`, `scrub_secrets`, `scrub_pii`) do not cover the shape.
+A declarative redaction spec compiled once, scanned with input-linear
+automaton walks. This is the surface for the redaction *a consumer writes
+themselves*: an application-specific token format, a path allowlist, a
+structured field with a checksum, a metadata key path, where the built-in
+rule families (`scrub_log_text`, `scrub_secrets`, `scrub_pii`) do not cover the shape.
 The rules are plain mappings (the portable, JSON-shaped spec a config
 file or database row can carry; `tors.Rule`, `tors.Seg`, and
 `tors.Replace` are typed builders for the same mappings).
 
 The engine is a **closed declarative vocabulary, not a pattern
-language**: five rule kinds compiled to finite-state walkers over
+language**: six rule kinds compiled to finite-state walkers over
 `aho-corasick` + `memchr`, with no user regex, no callbacks, and no
-backtracking — so scan time is linear in the input for every compiled
+backtracking. Automaton walks are linear in the input for every compiled
 spec, and an adversarial near-miss flood cannot make a rule quadratic.
 Nine closed pure-Rust validators replace predicate callbacks; a shape
 the vocabulary cannot express is a new rule kind with its own pinned
@@ -3629,7 +3629,7 @@ Every rule takes the same common fields:
 
 | field | type | default | meaning |
 | --- | --- | --- | --- |
-| `kind` | `"builtin" \| "prefix" \| "segment" \| "context" \| "kv"` | required | which compiler |
+| `kind` | `"builtin" \| "prefix" \| "segment" \| "context" \| "kv" \| "literals"` | required | which compiler |
 | `name` | `str` (non-empty) | required | the rule's identity in `counts`/`spans` and the `{rule}` template |
 | `label` | `str \| None` | `name` | the human label in `spans` and the `{label}` template |
 | `priority` | `int` in `-32768..=32767` | `0` | higher wins overlaps |
@@ -3683,9 +3683,10 @@ Inside one rule the two filters mean different things, and the difference is
 deliberate. For `segment` and `kv` rules, an **exempt** match declares a
 *region* safe, so its whole span is skipped and nothing nested inside it is
 re-examined: `allow_prefixes=["/v1/"]` on a path rule exempts `/v1/file.py`
-entirely rather than redacting the `/file.py` inside it. For `prefix` and
-`context` rules, an allowlist match skips only that candidate, so nested
-candidates of the same rule remain enumerable. A match its **validator**
+entirely rather than redacting the `/file.py` inside it. For `prefix`,
+`context`, and `literals` rules, an allowlist match skips only that candidate,
+so nested candidates of the same rule remain enumerable. A match its
+**validator**
 rejects is always a per-candidate verdict ("this is not the number"): it is
 dropped without spending its span, so an overlapping match starting inside it
 (such as a 15-digit run whose 16-digit outer match fails Luhn) is still
@@ -3820,6 +3821,30 @@ parse the same start, the longest full value wins (so `libpq_single`'s
 `'my''pass'` is not cut short by `single`). An empty quoted value is never a
 candidate, so `{"password": ""}` stays byte-identical.
 
+**Kind `literals`**: `literals` (non-empty, and every entry non-empty),
+`case_insensitive` (default `False`; ASCII letters only), and
+`left_boundary`/`right_boundary` (default `"none"`). This is the rule for a
+dynamic runtime set of literal strings (known secrets, hostnames, customer
+identifiers), compiled into one `aho-corasick` automaton pinned to the
+contiguous NFA. One rule covers the whole set: raising a set to 400 spellings
+is 400 literals, not 400 rules against the 256-rule cap. The set is charged
+against `MAX_SPEC_BYTES` exactly as written, before duplicates are removed,
+so a config that only fits after deduplication is still refused.
+
+A literal rule defines no capture, so `replace.mask_capture` is refused on it
+like on a `builtin`. The allowlist and validator read the literal's whole
+match, and both are non-consuming: a rejected or exempted longer literal
+leaves a shorter literal nested inside it enumerable, so exempting `foo_bar`
+does not exempt the `foo` inside it. At one start position the scan presents
+the longest literal first, so a shorter literal nested inside a longer one is
+suppressed rather than reported beside it: with `"foo"` and `"foo_bar"`
+configured, `"foo_bar"` reports one span. Only the active window of starts is
+buffered, bounded by the longest literal. Candidate enumeration is
+output-sensitive: a heavily nested set can report many literals at one
+position, increasing per-position work even though the horizon bounds buffered
+starts. Two literals that partially overlap, say `"foo_bar"` and `"bar_baz"`
+on `"foo_bar_baz"`, resolve as a fail-closed union like any other rule's spans.
+
 ### The pipeline
 
 Every scan runs the stages `0`, `1`, `2`, `3` in order, each over the
@@ -3862,7 +3887,8 @@ that is what `mask_capture` preserves a frame around:
   (two marked segments are refused at compile time). A nested `repeat` item
   may not carry the flag; mark the `repeat` itself instead;
 - `builtin` — no capture at all, so `mask_capture` on a `builtin` rule
-  is refused at compile time.
+  is refused at compile time;
+- `literals`: no capture at all, so `mask_capture` is refused there too.
 
 ### Replacements
 
@@ -4505,6 +4531,11 @@ class Rule:
                 allow_exact=(), allow_case_insensitive=False, label=None, priority=0,
                 stage=0, replace=None) -> dict[str, Any]: ...
     @staticmethod
+    def literals(name, literals, *, case_insensitive=False, left_boundary="none",
+                 right_boundary="none", validator=None, allow_prefixes=(),
+                 allow_exact=(), allow_case_insensitive=False, label=None, priority=0,
+                 stage=0, replace=None) -> dict[str, Any]: ...
+    @staticmethod
     def kv(name, keys, *, key_match="exact", separators="._-", anchors=("query", "conninfo"),
            allow_spaces=False, quote_modes=("single", "double", "unquoted"),
            case_insensitive=True, split_camel_case=False, separator_equivalence=False,
@@ -4601,6 +4632,14 @@ tors.CompiledRedactor([Rule.kv("password", ["password"], preserve_key=False)]).s
     "password=hunter2"
 )
 # '***'
+tors.CompiledRedactor([
+    Rule.literals("known", ["cg-secret-one", "cg-secret-two"], case_insensitive=True)
+]).scrub("CG-SECRET-ONE and cg-secret-two")
+# '*** and ***'
+tors.CompiledRedactor([
+    Rule.literals("known", ["foo", "foo_bar"])
+]).scrub("foo_bar")
+# '***'   (the longest literal at a start wins; the nested 'foo' is suppressed)
 ```
 
 ## `tors.extract_code_blocks`

@@ -382,7 +382,8 @@ redactor.scrub("dob 02/29/2024");      // "dob ***"
 // the handle stays live for the calls below; release it as Disposal shows
 ```
 
-The five rule kinds are `builtin`, `prefix`, `segment`, `context`, and `kv`.
+The six rule kinds are `builtin`, `prefix`, `segment`, `context`, `kv`, and
+`literals`.
 The engine validates the spec at compile time — an unknown field, a value it
 cannot accept, or a mistyped enum is a `TorsError` before any text is scanned,
 never silently ignored. `fromJson` compiles the raw JSON document, the shape a
@@ -449,6 +450,31 @@ rule asks the same engine which registered key ends at a delimiter.
 For legacy compatibility, ASCII folding without `separatorEquivalence` reads
 the left-boundary `separators` literally; Unicode folding or separator
 equivalence uses the shared folded separator set.
+
+`Rule.literals` compiles a runtime set of literal strings into one automaton,
+so a set of known secrets or hostnames is one rule rather than one rule per
+spelling. Each entry must be non-empty, the set is charged against the 64 KiB
+spec budget as written, and a literal rule defines no capture (so
+`Replace.maskCapture()` is refused on it). `caseInsensitive` folds ASCII
+letters only, and its explicit `null` is an `invalid_spec` refusal. A shorter
+literal nested inside a longer one is suppressed at the same start, and an
+allowlisted or validator-rejected longer literal never hides it:
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule } from "@azx-pbc/tors/builders";
+
+const known = CompiledRedactor.fromRules([
+  Rule.literals("known", ["cg-secret-one", "cg-secret-two"], { caseInsensitive: true }),
+  Rule.literals("nested", ["foo", "foo_bar"], { allowExact: ["foo_bar"] }),
+]);
+try {
+  known.scrub("CG-SECRET-ONE and cg-secret-two"); // "*** and ***"
+  known.scrub("foo_bar");                          // "***_bar"
+} finally {
+  known.free();
+}
+```
 
 The report twin returns the redacted text, per-rule counts, and UTF-16 spans;
 `findSpans`, `contains`, `scrubFolded`, `containsFolded`, and `findSpansFolded`

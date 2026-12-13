@@ -163,12 +163,13 @@ fn take_bool(fields: &mut Fields<'_>, key: &str, default: bool) -> PyResult<bool
 /// A `bool` field that refuses an explicit `None`; an absent field is `false`.
 ///
 /// Every other boolean here reads `None` as "use the default", which is the
-/// right shape for an optional flag. `allow_case_insensitive` is the one field
-/// where the spec makes the distinction load-bearing: an omitted flag is the
-/// default `False`, while a `null` that the caller meant as a real value is a
-/// config error rather than a silent fallback, so a mistaken
+/// right shape for an optional flag. Two fields make the distinction
+/// load-bearing: `allow_case_insensitive`, where an omitted flag is the
+/// default `False` but a `null` the caller meant as a real value is a config
+/// error rather than a silent fallback (so a mistaken
 /// `allow_case_insensitive: config.get("flag")` cannot quietly disable an
-/// exemption.
+/// exemption), and a `literals` rule's `case_insensitive`, where the same
+/// silent fallback would stop matching a differently-cased literal.
 fn take_strict_bool(fields: &mut Fields<'_>, key: &str) -> PyResult<bool> {
     match take(fields, key) {
         None => Ok(false),
@@ -599,9 +600,25 @@ fn parse_rule(obj: &Bound<'_, PyAny>, default_replace: &Replace) -> PyResult<Rul
                 preserve_key: take_bool(&mut fields, "preserve_key", true)?,
             }
         }
+        "literals" => RuleSpecKind::Literals {
+            literals: take_str_list(&mut fields, "literals")?,
+            // `null` here is a config error, not a default: silently reading
+            // it as `false` would stop matching a differently-cased literal.
+            case_insensitive: take_strict_bool(&mut fields, "case_insensitive")?,
+            left: match take(&mut fields, "left_boundary") {
+                None => Boundary::None,
+                Some(value) if value.is_none() => Boundary::None,
+                Some(value) => parse_boundary(&value)?,
+            },
+            right: match take(&mut fields, "right_boundary") {
+                None => Boundary::None,
+                Some(value) if value.is_none() => Boundary::None,
+                Some(value) => parse_boundary(&value)?,
+            },
+        },
         other => {
             return Err(PyValueError::new_err(format!(
-                "kind must be one of ('builtin', 'prefix', 'segment', 'context', 'kv'), not {other:?}"
+                "kind must be one of ('builtin', 'prefix', 'segment', 'context', 'kv', 'literals'), not {other:?}"
             )));
         }
     };

@@ -60,6 +60,7 @@ export type {
   KeyMatchName,
   KvRuleSpec,
   LiteralSegment,
+  LiteralsRuleSpec,
   PrefixRuleSpec,
   QuoteModeName,
   RedactTargetName,

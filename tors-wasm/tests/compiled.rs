@@ -39,7 +39,7 @@ fn spans(document: &Value) -> Vec<(usize, usize, String)> {
         .collect()
 }
 
-// --- the five rule kinds --------------------------------------------------
+// --- the rule kinds -------------------------------------------------------
 
 #[test]
 fn every_rule_kind_compiles_and_scrubs() {
@@ -167,6 +167,32 @@ fn every_rule_kind_compiles_and_scrubs() {
         kv_sub.scrub("auth foo=SuperSecretPw").expect("a scan"),
         "auth foo=SuperSecretPw"
     );
+
+    let literals = compiled(json!({"rules": [{
+        "kind": "literals",
+        "name": "known",
+        "literals": ["cg-secret-one", "cg-secret-two"],
+        "case_insensitive": true,
+        "left_boundary": "token"
+    }]}));
+    assert_eq!(
+        literals
+            .scrub("CG-SECRET-ONE and cg-secret-two")
+            .expect("a scan"),
+        "*** and ***"
+    );
+    assert_eq!(
+        literals.scrub("xcg-secret-one").expect("a scan"),
+        "xcg-secret-one",
+        "the token left boundary keeps a literal glued to word bytes"
+    );
+    assert_eq!(
+        spans(&parse_json(
+            &literals.find_spans_json("cg-secret-one", true).expect("a scan")
+        )),
+        vec![(0, 13, "known".to_owned())]
+    );
+    assert!(literals.contains("cg-secret-one").expect("a scan"));
 }
 
 #[test]

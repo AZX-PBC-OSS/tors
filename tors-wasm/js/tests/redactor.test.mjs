@@ -117,6 +117,22 @@ test("the builders emit the portable schema's snake_case document", () => {
   });
   assert.deepEqual(Replace.maskCapture(), { mode: "mask_capture", mask: "***" });
   assert.deepEqual(Replace.token(), { mode: "token", prefix: null });
+  assert.deepEqual(Rule.literals("known", ["cg-secret-one"]), {
+    kind: "literals",
+    name: "known",
+    literals: ["cg-secret-one"],
+    case_insensitive: false,
+    left_boundary: "none",
+    right_boundary: "none",
+    validator: null,
+    allow_prefixes: [],
+    allow_exact: [],
+    allow_case_insensitive: false,
+    label: null,
+    priority: 0,
+    stage: 0,
+    replace: null,
+  });
   assert.deepEqual(Rule.builtin("jwt", "log:jwt_tokens"), {
     kind: "builtin",
     name: "jwt",
@@ -164,6 +180,8 @@ test("a bare string is refused rather than becoming single-character entries", (
     () => Rule.context("c", "dob", [Seg.literal("x")]),
     () => Rule.context("c", ["dob"], "digits"),
     () => Rule.kv("k", "password"),
+    () => Rule.literals("l", "cg-secret-one"),
+    () => Rule.literals("l", 4),
     () => Rule.prefix("p", ["sk-"], { allowPrefixes: "sk-" }),
     () => Rule.kv("k", ["password"], { anchors: "query" }),
     () => Rule.kv("k", ["password"], { quoteModes: "double" }),
@@ -195,6 +213,7 @@ test("every rule kind compiles and redacts what it declares", () => {
         { sepChars: " \t:#-./" },
       ),
       Rule.kv("password", ["password"]),
+      Rule.literals("known", ["cg-secret-one"]),
     ]),
     (redactor) => {
       assert.equal(redactor.scrub(`auth=${JWT}`), "auth=<jwt>");
@@ -211,6 +230,7 @@ test("every rule kind compiles and redacts what it declares", () => {
         "the trigger phrase and its separator are kept; only the value is redacted",
       );
       assert.equal(redactor.scrub("?password=hunter2&x=1"), "?password=***&x=1");
+      assert.equal(redactor.scrub("cg-secret-one here"), "*** here");
       assert.equal(
         redactor.scrub('password="hunter2"'),
         'password="***"',
@@ -427,12 +447,19 @@ test("an explicit null allowCaseInsensitive from a rule builder fails with inval
     Rule.builtin("b", "log:jwt_tokens", nullFlag),
     Rule.prefix("p", ["sk-"], nullFlag),
     Rule.segment("s", [Seg.literal("abc")], nullFlag),
+    Rule.literals("l", ["abc"], nullFlag),
     Rule.context("c", ["dob"], [Seg.digits(8)], nullFlag),
     Rule.kv("k", ["password"], nullFlag),
   ]) {
     assert.equal(rule.allow_case_insensitive, null);
     refused("invalid_spec", () => CompiledRedactor.fromRules([rule]));
   }
+
+  // A literals rule's own case flag is strict the same way: an explicit null
+  // is refused rather than read as `false`.
+  const nullCase = Rule.literals("l", ["abc"], { caseInsensitive: null });
+  assert.equal(nullCase.case_insensitive, null);
+  refused("invalid_spec", () => CompiledRedactor.fromRules([nullCase]));
 });
 
 // --- policy and replacement ----------------------------------------------
@@ -2062,6 +2089,68 @@ test("the redactor agrees with the cross-surface rule parity matrix", () => {
       assert.fail(`${name}: ${error.message}`);
     }
   }
+});
+
+test("literals rules order each start longest first and refuse invalid sets", () => {
+  withHandle(
+    CompiledRedactor.fromRules([Rule.literals("known", ["foo", "foo_bar"])]),
+    (nested) => {
+      // The nested shorter literal is suppressed at the same start.
+      assert.deepEqual(nested.findSpans("foo_bar", false), [
+        { rule: "known", label: "known", start: 0, end: 7 },
+      ]);
+      assert.equal(nested.scrub("foo_bar"), "***");
+    },
+  );
+  withHandle(
+    CompiledRedactor.fromRules([Rule.literals("known", ["foo_bar", "bar_baz"])]),
+    (overlapping) => {
+      // A partially overlapping pair unions fail closed.
+      assert.equal(overlapping.scrub("foo_bar_baz"), "***");
+    },
+  );
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.literals("exempt", ["bar", "bar_baz"], { allowExact: ["bar_baz"] }),
+    ]),
+    (exempt) => {
+      // An allowlisted longer literal does not hide the shorter one inside it.
+      assert.equal(exempt.scrub("bar_baz"), "***_baz");
+    },
+  );
+  withHandle(
+    CompiledRedactor.fromRules([Rule.literals("folded", ["TeSt"], { caseInsensitive: true })]),
+    (folded) => {
+      assert.equal(folded.scrub("test TEST"), "*** ***");
+      assert.equal(folded.contains("TeSt"), true);
+      assert.equal(folded.contains("nothing here"), false);
+    },
+  );
+
+  // The strict `null` refusals: an explicit null for the case flag is a spec
+  // error, never a silent `false`; a null set is refused rather than defaulted.
+  refused("invalid_spec", () =>
+    CompiledRedactor.fromJson(
+      JSON.stringify({ rules: [{ kind: "literals", name: "k", literals: ["a"], case_insensitive: null }] }),
+    ),
+  );
+  refused("invalid_spec", () =>
+    CompiledRedactor.fromJson(
+      JSON.stringify({ rules: [{ kind: "literals", name: "k", literals: null }] }),
+    ),
+  );
+  refused("invalid_spec", () =>
+    CompiledRedactor.fromRules([Rule.literals("empty", [])]),
+  );
+  refused("invalid_spec", () =>
+    CompiledRedactor.fromRules([Rule.literals("blank", ["a", ""])]),
+  );
+  // No capture, so a capture-preserving replacement is refused.
+  refused("invalid_spec", () =>
+    CompiledRedactor.fromRules([
+      Rule.literals("masked", ["a"], { replace: Replace.maskCapture() }),
+    ]),
+  );
 });
 
 test("exactKeys case-insensitivity and multi-builtin redactor composition", () => {
