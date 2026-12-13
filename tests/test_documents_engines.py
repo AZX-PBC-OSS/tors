@@ -35,7 +35,9 @@ from __future__ import annotations
 import asyncio
 import random
 import threading
+import time
 import zipfile
+from collections.abc import Callable
 from enum import StrEnum
 from pathlib import Path
 
@@ -1303,6 +1305,21 @@ def test_to_text_on_a_big_csv_keeps_the_event_loop_at_heartbeat_granularity(
     asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
 
 
+def _calibrate_gil_batch_reps(call: Callable[[], object], target_s: float = 0.25) -> int:
+    """Size a path-probe batch well above the 10ms asyncio heartbeat floor so a
+    clean py.detach call is not mathematically forced over the 30% ratio budget
+    on fast runners while a lost detach still blocks the full ~250ms wall."""
+    # Warm the OS page cache before measuring per-call time so calibration does
+    # not underestimate reps on cold-cache runs.
+    call()
+    probe_reps = 10
+    start = time.perf_counter()
+    for _ in range(probe_reps):
+        call()
+    per_call = max((time.perf_counter() - start) / probe_reps, 1e-4)
+    return min(2_000, max(30, int(target_s / per_call)))
+
+
 @pytest.mark.timing
 def test_sniff_path_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     tmp_path: Path,
@@ -1327,8 +1344,10 @@ def test_sniff_path_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
             archive.writestr(f"filler/entry_{index:05d}.txt", b"")
     assert sniff(path=path) == "docx"
 
+    reps = _calibrate_gil_batch_reps(lambda: sniff(path=path))
+
     def op() -> None:
-        for _ in range(30):
+        for _ in range(reps):
             sniff(path=path)
 
     asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
@@ -1357,8 +1376,10 @@ def test_has_macros_path_in_a_thread_keeps_the_event_loop_at_heartbeat_granulari
             archive.writestr(f"filler/entry_{index:05d}.txt", b"")
     assert has_macros(path) is False
 
+    reps = _calibrate_gil_batch_reps(lambda: has_macros(path))
+
     def op() -> None:
-        for _ in range(30):
+        for _ in range(reps):
             has_macros(path)
 
     asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(op)))
