@@ -18,7 +18,7 @@ from tors import (
     DedupResult,
     DuplicatePolicy,
     FoldedText,
-    FoldMode,
+    FoldWithOffsetsMode,
     GroundingReport,
     GroundingResult,
     JsonSchemaModel,
@@ -94,11 +94,14 @@ async def strip_invisible(
 ) -> str: ...
 async def fold_with_offsets(
     text: str,
+    mode: FoldWithOffsetsMode = "nfkc_invisible",
     *,
-    mode: FoldMode = "nfkc_invisible",
     fold_fullstop: bool | None = None,
     max_chars: int | None = None,
     with_offsets: bool = True,
+    casefold: bool = False,
+    collapse_whitespace: bool = False,
+    fold_typographic: bool = False,
 ) -> FoldedText: ...
 async def strip_accents(text: str) -> str: ...
 async def strip_html_tags(

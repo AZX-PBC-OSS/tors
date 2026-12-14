@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use tors::controls_impl::{self, ControlMode, ControlReplacement, ControlScrubOptions};
-use tors::fold_impl::{self, FoldError, Mode, StripMode};
+use tors::fold_impl::{self, FoldError, FoldMode, FoldOptions, FoldOptionsError, Mode, StripMode};
 use tors::pii_impl::{self, KeyFamily, PiiRules, SpanKind, StructuredRule};
 use tors::redactor_impl::{KeyMatcherLimitPolicy, LimitPolicy, RedactorError, RedactorErrorKind};
 use tors::scrub_impl::{self, RuleSet};
@@ -192,6 +192,20 @@ fn parse_key_families(families_json: Option<&str>) -> Result<u32, CoreError> {
         mask |= 1u32 << family;
     }
     Ok(mask)
+}
+
+/// Parse a `fold_with_offsets` mode (default: `"ascii_printable"`).
+///
+/// The fold surface additionally accepts `compact_alnum`, which the redactor's
+/// folded lanes have no meaning for and therefore do not advertise.
+fn parse_fold_with_offsets_mode(mode: Option<&str>) -> Result<FoldMode, CoreError> {
+    parse_enum(
+        "mode",
+        mode.unwrap_or("ascii_printable"),
+        FoldMode::from_name,
+        fold_impl::FOLD_MODE_NAMES,
+        ErrorCode::InvalidMode,
+    )
 }
 
 /// Parse a fold mode (default: `"ascii_printable"`).
@@ -624,9 +638,9 @@ fn span_kind_name(kind: SpanKind) -> String {
 /// an explicit `null` for an identity fold (required on the wire so dropping a
 /// map cannot silently turn into an identity mapping). `origin_ends` carries
 /// one past the source scalar's last code unit for the same units, and is
-/// present only when a kept source scalar is astral: with every kept scalar one
-/// code unit wide, `origins[k] + 1` is already the source end. Extra fields are
-/// refused.
+/// present only when an entry's source end is not already `origins[k] + 1`:
+/// a kept astral source scalar (two code units), or a whitespace run collapsed
+/// across several source scalars. Extra fields are refused.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FoldedWire {
@@ -649,30 +663,55 @@ where
 /// Fold `text` under `mode` and return a [`FoldedWire`] document.
 ///
 /// `fold_fullstop` turns `U+3002` into `.`; absent means the mode's default
-/// (`true` for the NFKC modes, `false` for the table modes). `max_chars` caps
-/// the folded scalar count; exceeding it returns `char_limit_exceeded`.
+/// (`true` for the NFKC modes, `false` for the table modes). The three optional
+/// stages run after the mode's own filtering and normalization, in the core's
+/// fixed order: `fold_typographic`, `casefold`, then `collapse_whitespace`.
+/// `max_chars` caps the final folded scalar count; exceeding it returns
+/// `char_limit_exceeded`.
 ///
 /// `mask` carries the scalar indices of the lone surrogates the caller's
 /// boundary neutralized to `U+FFFD` (see [`crate::core`]'s module docs); the
 /// folded output always holds valid UTF-8 and the origin map unfolds to the
 /// caller's exact UTF-16 offsets.
+// The wasm-bindgen entry this mirrors has no named arguments, so each option
+// stays a positional parameter here rather than growing a second shape for the
+// same call.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "it mirrors the position-only wasm-bindgen entry it serves"
+)]
 pub fn fold_with_offsets_json(
     text: &str,
     mode: Option<&str>,
     fold_fullstop: Option<bool>,
     max_chars: Option<usize>,
+    casefold: bool,
+    collapse_whitespace: bool,
+    fold_typographic: bool,
     mask: fold_impl::PrintabilityMask<'_>,
 ) -> Result<String, CoreError> {
-    let mode = parse_fold_mode(mode)?;
-    let fold_fullstop = resolve_fold_fullstop(mode, fold_fullstop)?;
-    let folded =
-        fold_impl::fold_with_offsets_masked(text, mode, fold_fullstop, max_chars, true, mask)
-            .map_err(fold_error)?;
+    let mode = parse_fold_with_offsets_mode(mode)?;
+    let mut options = FoldOptions::new()
+        .with_casefold(casefold)
+        .with_collapse_whitespace(collapse_whitespace)
+        .with_fold_typographic(fold_typographic)
+        .with_max_chars(max_chars)
+        .with_offsets(true);
+    if let Some(fold_fullstop) = fold_fullstop {
+        options = options.with_fold_fullstop(fold_fullstop);
+    }
+    let folded = fold_impl::fold_with_options_masked(text, mode, &options, mask)
+        .map_err(fold_options_error)?;
     let utf16_length = offsets::utf16_len(&folded.text);
     let (origins, origin_ends) = match folded.origins.as_deref() {
         None => (None, None),
         Some(per_scalar) => {
-            let map = offsets::fold_origins_to_utf16(text, &folded.text, per_scalar);
+            let map = offsets::fold_origins_to_utf16(
+                text,
+                &folded.text,
+                per_scalar,
+                folded.origin_ends.as_deref(),
+            );
             (Some(map.starts), map.ends)
         }
     };
@@ -685,14 +724,21 @@ pub fn fold_with_offsets_json(
 }
 
 /// Map a folding refusal onto the shared code set.
-fn fold_error(error: FoldError) -> CoreError {
+fn fold_options_error(error: FoldOptionsError) -> CoreError {
     match error {
-        FoldError::MaxCharsExceeded { max } => {
+        FoldOptionsError::Legacy(FoldError::MaxCharsExceeded { max }) => {
             CoreError::char_limit_exceeded(format!("folded output exceeds max_chars ({max})"))
         }
-        // `resolve_fold_fullstop` refuses this combination before the fold, so
-        // no tier reaches this arm; mapping it keeps the fold panic-free.
-        FoldError::FullstopRequiresNfkc => CoreError::invalid_argument(error.to_string()),
+        // Every other refusal is an option or mode the fold will not carry, and
+        // `fold_with_offsets_json` has no caller-side pre-check for it, so this
+        // arm is reachable and reports itself as `invalid_argument`.
+        FoldOptionsError::Legacy(error) => CoreError::invalid_argument(error.to_string()),
+        FoldOptionsError::IncompatibleOption { .. } => {
+            CoreError::invalid_argument(error.to_string())
+        }
+        // `FoldOptionsError` is `#[non_exhaustive]`: a refusal a future version adds
+        // must still reach the caller as a refusal, never as a panic.
+        _ => CoreError::invalid_argument(error.to_string()),
     }
 }
 

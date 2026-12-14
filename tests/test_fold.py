@@ -27,7 +27,19 @@ What this gate pins:
 - the offset map: each output character's source index, expansions collapsing
   back to their one source character, and ``unfold_spans`` mapping tuples and
   dicts (extra keys preserved) back to the original string, refusing empty and
-  out-of-bounds spans, and passing through when the fold is the identity.
+  out-of-bounds spans (and ``bool`` coordinates), refusing a changed fold made
+  with ``with_offsets=False``, and passing through only when the fold is the
+  identity.
+- the search/canonical options: ``compact_alnum`` pinned differentially
+  against ``str.isalpha() or str.isdecimal()``, ``casefold=True`` as Unicode
+  default full case folding (``ß`` -> ``ss``, ``İ`` -> ``i`` plus a combining
+  dot, no CPython Turkic tailoring), ``fold_typographic=True`` mapping exactly
+  the 15 unambiguous dashes and quotes, and ``collapse_whitespace=True``
+  matching ``apply_pipeline``'s untrimmed collapse with ``origin_ends``
+  recording a collapsed run's source end.
+- the ``.kind`` contract on both the sync and ``tors.aio`` twins:
+  ``char_limit_exceeded`` for a ``max_chars`` overflow and ``refused`` for an
+  invalid mode, a negative cap, and every incompatible or legacy option.
 - the expansion-bomb defence: ``max_chars`` refuses at the cap before the
   pure-ASCII fast path returns and inside the per-scalar NFKC expansion loop.
 - the boundary contracts: mode validation, ``fold_fullstop`` defaulting and
@@ -93,11 +105,12 @@ STRIPPED_BEYOND_PRINTABILITY = frozenset(
     + NON_DI_JOINERS
 )
 
-# The UCD of `src/fold_table.rs`'s pinned printable-scalar table (tors's own
-# Unicode 16.0.0 table, matching CPython 3.14's `str.isprintable()` — distinct
-# from `unicode-normalization` 0.1.25, whose NFKC tables are UCD 17.0.0 and
-# pinned by the Rust test `normalization_tables_are_pinned_at_ucd_17_0_0`).
+# The UCD of `src/fold_table.rs`'s pinned printable-scalar and alnum tables
+# (tors's own Unicode 16.0.0 tables, matching CPython 3.14's `str.isprintable()`
+# and `str.isalpha() or str.isdecimal()` — distinct from `unicode-normalization`
+# 0.1.25 and `src/casefold_table.rs`, which are pinned at UCD 17.0.0).
 TORS_UCD = (16, 0)
+TORS_CASEFOLD_UCD = (17, 0)
 
 
 def interpreter_ucd() -> tuple[int, ...]:
@@ -625,20 +638,322 @@ class TestFoldOffsets:
         assert folded.text == "ab"
         assert folded.origins is None
 
-    def test_unfold_passes_through_when_offsets_were_not_requested(self) -> None:
-        # The public contract assigns pass-through semantics to every
-        # origins=None fold, not only identity folds. Callers that need
-        # source coordinates must therefore leave with_offsets enabled.
+    def test_unfold_refuses_a_changed_fold_made_without_offsets(self) -> None:
+        # A fold that changed the text and skipped the map cannot answer a
+        # source-coordinate question: passing the folded span through would
+        # silently point at different source characters. It refuses instead.
         folded = tors.fold_with_offsets("a\u200bSK", mode="minimal", with_offsets=False)
         assert folded.text == "aSK"
         assert folded.origins is None
-        assert tors.unfold_spans(folded, [(1, 3)]) == [(1, 3)]
+        with pytest.raises(ValueError, match="needs an origin map") as exc_info:
+            tors.unfold_spans(folded, [(1, 3)])
+        assert exc_info.value.kind == "refused"
+
+    def test_unfold_refuses_before_iterating_spans_without_a_map(self) -> None:
+        class MustNotIterate:
+            def __iter__(self) -> None:
+                raise AssertionError("an unmappable fold must not consume the span input")
+
+        folded = tors.fold_with_offsets("a\u200bb", mode="minimal", with_offsets=False)
+        with pytest.raises(ValueError, match="needs an origin map") as exc_info:
+            tors.unfold_spans(folded, MustNotIterate())  # type: ignore[arg-type]
+        assert exc_info.value.kind == "refused"
+
+    def test_unfold_passes_through_an_identity_fold_made_without_offsets(self) -> None:
+        # An identity fold's folded indices are source indices, so there is
+        # nothing to map and nothing to refuse.
+        folded = tors.fold_with_offsets("plain text", mode="minimal", with_offsets=False)
+        assert folded.text == "plain text"
+        assert folded.origins is None
+        assert tors.unfold_spans(folded, [(0, 5)]) == [(0, 5)]
 
     def test_identity_folds_report_no_map(self) -> None:
         text = "caf\u00e9"
         folded = tors.fold_with_offsets(text, mode="minimal")
         assert folded.text is text
         assert folded.origins is None
+        assert folded.origin_ends is None
+
+
+class TestCompactAlnumMode:
+    """`compact_alnum` keeps exactly the letters and decimal digits."""
+
+    def test_keeps_letters_and_decimal_digits_in_order(self) -> None:
+        # Space, zero-width space, ASCII punctuation, a combining mark, the
+        # `Nl` Roman numeral twelve, the `No` vulgar half, an emoji, and the
+        # Hebrew point all go; every letter (any script) and decimal digit
+        # (any script) stays, in input order.
+        text = " sk-\u200b_1\u0301\u216b\u00bd\U0001f6009\u0661\u0410 "
+        folded = tors.fold_with_offsets(text, mode="compact_alnum")
+        assert folded.text == "sk19\u0661\u0410"
+        assert folded.origins == [1, 2, 6, 11, 12, 13]
+
+    def test_offsets_map_each_kept_scalar_to_its_source(self) -> None:
+        text = "a-b\u200bc d"
+        folded = tors.fold_with_offsets(text, mode="compact_alnum")
+        assert folded.text == "abcd"
+        assert folded.origins == [0, 2, 4, 6]
+
+    def test_casefold_runs_before_the_letter_filter(self) -> None:
+        # `İ` is a letter and survives on its own; full case folding expands it
+        # to `i` plus a combining dot, and the dot is not a letter, so the
+        # combining dot the filter would otherwise leak never appears.
+        assert tors.fold_with_offsets("adm\u0130n", mode="compact_alnum").text == "adm\u0130n"
+        assert (
+            tors.fold_with_offsets("adm\u0130n", mode="compact_alnum", casefold=True).text
+            == "admin"
+        )
+        assert (
+            tors.fold_with_offsets("Stra\u00dfe!", mode="compact_alnum", casefold=True).text
+            == "strasse"
+        )
+
+    def test_it_is_differentially_pinned_to_cpython_letters_and_digits(self) -> None:
+        # The table's kept set is exactly `str.isalpha() or str.isdecimal()`. One
+        # batched fold compares the whole sampled universe: the BMP (minus the
+        # surrogate range, whose Python-string behaviour ``TestLoneSurrogates``
+        # owns) plus a strided astral sweep.
+        samples = [cp for cp in range(0x10000) if not 0xD800 <= cp <= 0xDFFF]
+        samples += list(range(0x10000, 0x110000, 32))
+        text = "".join(chr(cp) for cp in samples)
+        kept = tors.fold_with_offsets(text, mode="compact_alnum", with_offsets=False).text
+        expected = "".join(ch for ch in text if ch.isalpha() or ch.isdecimal())
+        if interpreter_ucd()[:2] == TORS_UCD:
+            assert kept == expected
+            return
+        # A newer interpreter must recognize every scalar the pinned table
+        # keeps; an older interpreter's known scalars must all survive it.
+        if interpreter_ucd()[:2] > TORS_UCD:
+            assert set(kept) <= set(expected), (
+                "the pinned alnum table keeps scalars this newer interpreter "
+                "does not consider letters or digits"
+            )
+        else:
+            assert set(expected) <= set(kept), (
+                "the pinned alnum table dropped a scalar this older interpreter "
+                "considers a letter or digit"
+            )
+
+
+class TestCasefoldOption:
+    """`casefold=True` applies Unicode default full case folding."""
+
+    def test_full_default_case_folding_of_the_pinned_set(self) -> None:
+        for text, expected in [
+            ("Stra\u00dfe", "strasse"),
+            ("\u1e9e", "ss"),
+            ("\ufb01le", "file"),
+            ("\u0130", "i\u0307"),
+            ("ABC", "abc"),
+            # Default full case folding is not CPython's `re.IGNORECASE`: the
+            # dotless i folds to itself and the Turkic tailoring is absent.
+            ("\u0131", "\u0131"),
+            ("\u01c5", "\u01c6"),
+        ]:
+            folded = tors.fold_with_offsets(text, mode="minimal", casefold=True)
+            assert folded.text == expected, repr(text)
+
+    def test_casefold_composes_with_every_mode(self) -> None:
+        from typing import get_args
+
+        for mode in get_args(tors.FoldWithOffsetsMode):
+            if mode == "compact_alnum":
+                continue
+            assert tors.fold_with_offsets("A", mode=mode, casefold=True).text == "a", mode
+
+    def test_an_expansion_maps_back_to_its_one_source_scalar(self) -> None:
+        folded = tors.fold_with_offsets("\u00dfx", mode="minimal", casefold=True)
+        assert folded.text == "ssx"
+        assert folded.origins == [0, 0, 1]
+        assert tors.unfold_spans(folded, [(2, 3)]) == [(1, 2)]
+
+    def test_nfkc_runs_before_casefold(self) -> None:
+        # Per-scalar NFKC first, then the full fold: a fullwidth capital folds
+        # through both stages to the ASCII lowercase letter.
+        folded = tors.fold_with_offsets("\uff21", mode="nfkc_invisible", casefold=True)
+        assert folded.text == "a"
+
+    def test_already_folded_text_stays_the_identity(self) -> None:
+        text = "already folded"
+        folded = tors.fold_with_offsets(text, mode="minimal", casefold=True)
+        assert folded.text is text
+        assert folded.origins is None
+
+    def test_it_is_differentially_pinned_to_cpython_casefold(self) -> None:
+        # Pin all 104 `F` rows and every `C` row in `src/casefold_table.rs`
+        # (Unicode 17.0.0 default full case folding) against `str.casefold()`
+        # across the full non-surrogate Unicode scalar space in one batched fold.
+        # `mode="minimal"` drops only the eight `MINIMAL` codepoints, none of
+        # which case-fold, and applies no other transformation.
+        minimal_cps = frozenset(ord(ch) for ch in MINIMAL)
+        assert all(ch.casefold() == ch for ch in MINIMAL)
+
+        ucd = interpreter_ucd()[:2]
+        if ucd == TORS_CASEFOLD_UCD:
+            text = "".join(
+                chr(cp)
+                for cp in range(0x110000)
+                if not 0xD800 <= cp <= 0xDFFF and cp not in minimal_cps
+            )
+            folded = tors.fold_with_offsets(
+                text, mode="minimal", casefold=True, with_offsets=False
+            ).text
+            assert folded == text.casefold()
+            return
+
+        if ucd < TORS_CASEFOLD_UCD:
+            # On an older interpreter (for example CPython 3.14 on UCD 16.0.0),
+            # skip scalars the interpreter classifies as unassigned (`Cn`),
+            # which UCD 17.0.0 may have assigned with new case-fold mappings.
+            # Every assigned scalar must agree byte for byte with `str.casefold()`.
+            text = "".join(
+                ch
+                for cp in range(0x110000)
+                if not 0xD800 <= cp <= 0xDFFF
+                and cp not in minimal_cps
+                and unicodedata.category(ch := chr(cp)) != "Cn"
+            )
+            folded = tors.fold_with_offsets(
+                text, mode="minimal", casefold=True, with_offsets=False
+            ).text
+            assert folded == text.casefold()
+            return
+
+        # A newer interpreter may assign scalars that were unassigned in
+        # Unicode 17.0.0: every mapping our pinned table emits must still match
+        # `str.casefold()` exactly, and all 104 pinned length-changing `F` rows
+        # must remain present.
+        chars = [
+            chr(cp)
+            for cp in range(1, 0x110000)
+            if not 0xD800 <= cp <= 0xDFFF and cp not in minimal_cps
+        ]
+        folded_parts = tors.fold_with_offsets(
+            "\x00".join(chars), mode="minimal", casefold=True, with_offsets=False
+        ).text.split("\x00")
+        assert len(folded_parts) == len(chars)
+        multi_count = 0
+        for ch, got in zip(chars, folded_parts, strict=True):
+            if got != ch:
+                assert got == ch.casefold(), f"U+{ord(ch):04X}: {got!r} != {ch.casefold()!r}"
+                if len(got) > 1:
+                    multi_count += 1
+        assert multi_count == 104
+
+
+class TestFoldTypographicOption:
+    """`fold_typographic=True` maps the unambiguous dashes and quotes."""
+
+    def test_maps_the_pinned_dashes_and_quotes(self) -> None:
+        dashes = "\u2010\u2011\u2012\u2013\u2014\u2015\u2212"
+        singular = "\u2018\u2019\u201a\u201b"
+        double = "\u201c\u201d\u201e\u201f"
+        folded = tors.fold_with_offsets(
+            f"{dashes}{singular}{double}", mode="minimal", fold_typographic=True
+        )
+        assert folded.text == "-------''''\"\"\"\""
+        assert folded.origins == list(range(15))
+
+    def test_primes_are_left_alone(self) -> None:
+        for text in ("\u2032", "\u2033"):
+            folded = tors.fold_with_offsets(text, mode="minimal", fold_typographic=True)
+            assert folded.text == text
+
+    def test_it_composes_with_casefold(self) -> None:
+        folded = tors.fold_with_offsets(
+            "\u201cStra\u00dfe\u201d",
+            mode="minimal",
+            fold_typographic=True,
+            casefold=True,
+        )
+        assert folded.text == '"strasse"'
+
+    def test_identity_when_nothing_typographic_is_present(self) -> None:
+        text = "plain - text"
+        folded = tors.fold_with_offsets(text, mode="minimal", fold_typographic=True)
+        assert folded.text is text
+
+
+class TestCollapseWhitespaceOption:
+    """`collapse_whitespace=True` is `apply_pipeline`'s collapse, without trim."""
+
+    def test_collapses_every_run_to_one_space_without_trimming(self) -> None:
+        text = "  a\t\tb \u3000\u00a0 c  "
+        folded = tors.fold_with_offsets(text, mode="minimal", collapse_whitespace=True)
+        assert folded.text == " a b c "
+        assert tors.apply_pipeline([text], collapse_whitespace=True) == [folded.text]
+
+    def test_a_single_non_space_whitespace_becomes_one_space(self) -> None:
+        for whitespace in ("\t", "\n", "\r\n", "\u2028", "\u001c"):
+            folded = tors.fold_with_offsets(whitespace, mode="minimal", collapse_whitespace=True)
+            assert folded.text == " ", repr(whitespace)
+
+    def test_already_collapsed_text_is_the_identity(self) -> None:
+        text = "a b"
+        folded = tors.fold_with_offsets(text, mode="minimal", collapse_whitespace=True)
+        assert folded.text is text
+        assert folded.origins is None
+        assert folded.origin_ends is None
+
+    def test_origin_ends_records_the_collapsed_run(self) -> None:
+        folded = tors.fold_with_offsets("a  b", mode="minimal", collapse_whitespace=True)
+        assert folded.text == "a b"
+        assert folded.origins == [0, 1, 3]
+        assert folded.origin_ends == [1, 3, 4]
+        # The retained space covers both source spaces; `b` covers only itself.
+        assert tors.unfold_spans(folded, [(1, 2)]) == [(1, 3)]
+        assert tors.unfold_spans(folded, [(2, 3)]) == [(3, 4)]
+        assert tors.unfold_spans(folded, [(0, 3)]) == [(0, 4)]
+
+    def test_origin_ends_is_none_when_no_run_spans_several_scalars(self) -> None:
+        folded = tors.fold_with_offsets("a b\tc", mode="minimal", collapse_whitespace=True)
+        assert folded.text == "a b c"
+        assert folded.origin_ends is None
+
+    def test_origin_ends_is_omitted_without_offsets(self) -> None:
+        folded = tors.fold_with_offsets(
+            "a  b", mode="minimal", collapse_whitespace=True, with_offsets=False
+        )
+        assert folded.text == "a b"
+        assert folded.origins is None
+        assert folded.origin_ends is None
+
+    def test_a_dropped_scalar_between_spaces_joins_the_run(self) -> None:
+        # The zero-width space is dropped first; the two spaces are then
+        # adjacent in the folded text and collapse into one that covers the
+        # whole source span.
+        folded = tors.fold_with_offsets(
+            " \u200b ", mode="minimal", collapse_whitespace=True
+        )
+        assert folded.text == " "
+        assert folded.origins == [0]
+        assert folded.origin_ends == [3]
+
+    def test_it_composes_with_a_mode_that_drops_scalars(self) -> None:
+        folded = tors.fold_with_offsets(
+            "a\u200b \u200b b", mode="renderless", collapse_whitespace=True
+        )
+        assert folded.text == "a b"
+        assert folded.origins == [0, 2, 5]
+        assert folded.origin_ends == [1, 5, 6]
+
+    def test_origin_ends_backfills_an_expansion_before_a_collapsed_run(self) -> None:
+        folded = tors.fold_with_offsets(
+            "\u00df  x", mode="minimal", casefold=True, collapse_whitespace=True
+        )
+        assert folded.text == "ss x"
+        assert folded.origins == [0, 0, 1, 3]
+        assert folded.origin_ends == [1, 1, 3, 4]
+        assert tors.unfold_spans(folded, [(2, 3)]) == [(1, 3)]
+
+    def test_origin_ends_is_a_fresh_list_and_read_only_property(self) -> None:
+        folded = tors.fold_with_offsets("a  b", mode="minimal", collapse_whitespace=True)
+        first = folded.origin_ends
+        assert first is not None
+        first.append(99)
+        assert folded.origin_ends == [1, 3, 4]
+        with pytest.raises(AttributeError):
+            folded.origin_ends = None  # type: ignore[misc]
 
 
 class TestUnfoldSpans:
@@ -796,6 +1111,66 @@ class TestArgumentContracts:
         for expected in ("nfkc_invisible", "nfkc_default_ignorable", "nfkc_renderless"):
             with pytest.raises(ValueError, match=expected):
                 tors.fold_with_offsets("a", mode="nope")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="compact_alnum"):
+            tors.fold_with_offsets("a", mode="nope")  # type: ignore[arg-type]
+
+    def test_mode_is_positional_or_keyword(self) -> None:
+        assert tors.fold_with_offsets("a\u200bb", "minimal").text == "ab"
+
+    def test_option_refusals_carry_the_refused_kind(self) -> None:
+        for call in (
+            lambda: tors.fold_with_offsets("a", mode="nope"),  # type: ignore[arg-type]
+            lambda: tors.fold_with_offsets("a", mode="minimal", fold_fullstop=True),
+            lambda: tors.fold_with_offsets("a", max_chars=-1),
+            lambda: tors.fold_with_offsets("a", max_chars=2**100),
+            lambda: tors.fold_with_offsets("a", mode="compact_alnum", fold_fullstop=True),
+            lambda: tors.fold_with_offsets(
+                "a", mode="compact_alnum", collapse_whitespace=True
+            ),
+            lambda: tors.fold_with_offsets(
+                "a", mode="compact_alnum", fold_typographic=True
+            ),
+            lambda: tors.fold_with_offsets(
+                "a", mode="ascii_printable", fold_typographic=True
+            ),
+        ):
+            with pytest.raises(ValueError) as exc_info:
+                call()
+            assert getattr(exc_info.value, "kind", None) == "refused"
+
+    def test_max_chars_overflow_carries_the_char_limit_kind(self) -> None:
+        with pytest.raises(ValueError) as exc_info:
+            tors.fold_with_offsets("\ufdfa", mode="nfkc_invisible", max_chars=17)
+        assert exc_info.value.kind == "char_limit_exceeded"
+        with pytest.raises(ValueError) as exc_info:
+            tors.fold_with_offsets("\u00df", mode="minimal", casefold=True, max_chars=1)
+        assert exc_info.value.kind == "char_limit_exceeded"
+
+    def test_incompatible_options_are_refused_with_a_naming_message(self) -> None:
+        for mode, field in (
+            ("compact_alnum", "fold_fullstop"),
+            ("compact_alnum", "collapse_whitespace"),
+            ("compact_alnum", "fold_typographic"),
+            ("ascii_printable", "fold_typographic"),
+        ):
+            with pytest.raises(
+                ValueError, match=rf"{field}=true is not supported with mode=\"{mode}\""
+            ):
+                tors.fold_with_offsets("a", mode=mode, **{field: True})  # type: ignore[arg-type]
+
+    def test_compact_alnum_allows_casefold(self) -> None:
+        assert (
+            tors.fold_with_offsets("A-", mode="compact_alnum", casefold=True).text == "a"
+        )
+
+    def test_unfold_spans_rejects_bool_coordinates(self) -> None:
+        folded = tors.fold_with_offsets("a\u200bb", mode="minimal")
+        with pytest.raises(TypeError, match="bool"):
+            tors.unfold_spans(folded, [(True, 2)])
+        with pytest.raises(TypeError, match="bool"):
+            tors.unfold_spans(folded, [(0, False)])
+        with pytest.raises(TypeError, match="bool"):
+            tors.unfold_spans(folded, [{"start": 0, "end": True, "rule": "x"}])
 
     def test_fold_fullstop_true_is_refused_on_the_non_nfkc_modes(self) -> None:
         for mode in ["renderless", "default_ignorable", "minimal", "ascii_printable"]:
@@ -1037,6 +1412,15 @@ class TestLoneSurrogates:
         folded = tors.fold_with_offsets(f"a{_HIGH_SURROGATE}b", mode="minimal", with_offsets=False)
         assert folded.text == "a\ufffdb"
         assert folded.origins is None
+        # Neutralization is 1:1, so the unchanged fold still has exact indices.
+        assert tors.unfold_spans(folded, [(1, 3)]) == [(1, 3)]
+
+    def test_compact_alnum_neutralizes_and_filters_a_surrogate_before_casefolding(self) -> None:
+        text = f"A{_HIGH_SURROGATE}-\u00df1"
+        folded = tors.fold_with_offsets(text, mode="compact_alnum", casefold=True)
+        assert folded.text == "ass1"
+        assert folded.origins == [0, 3, 3, 4]
+        assert tors.unfold_spans(folded, [(1, 3)]) == [(3, 4)]
 
     def test_surrogate_bearing_input_is_never_returned_as_the_original_object(self) -> None:
         text = f"{_LOW_SURROGATE}abc"

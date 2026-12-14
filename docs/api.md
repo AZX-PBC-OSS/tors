@@ -2227,19 +2227,25 @@ class FoldedText:
     def text(self) -> str: ...
     @property
     def origins(self) -> list[int] | None: ...
+    @property
+    def origin_ends(self) -> list[int] | None: ...
 
 def fold_with_offsets(
     text: str,
+    mode: FoldWithOffsetsMode = "nfkc_invisible",
     *,
-    mode: FoldMode = "nfkc_invisible",
     fold_fullstop: bool | None = None,
     max_chars: int | None = None,
     with_offsets: bool = True,
+    casefold: bool = False,
+    collapse_whitespace: bool = False,
+    fold_typographic: bool = False,
 ) -> FoldedText: ...
 # FoldMode = Literal[
 #     "nfkc_invisible", "nfkc_default_ignorable", "nfkc_renderless",
 #     "renderless", "default_ignorable", "minimal", "ascii_printable",
 # ]
+# FoldWithOffsetsMode = FoldMode plus "compact_alnum"
 ```
 
 Fold text so a detector sees what a reader sees, and report *where* every
@@ -2252,7 +2258,8 @@ expected. A detector that scans the raw bytes is defeated by one
 no longer knows which original span to mask). `fold_with_offsets` answers
 both, and `unfold_spans` walks a folded hit back to the original.
 
-Seven modes, each a fixed table or transformation, no configuration:
+Seven modes, each a fixed table or transformation, plus one search-only
+mode, no configuration:
 
 - `nfkc_invisible` (the default) — drop the `minimal` set, then apply
   per-scalar Unicode 17.0.0 NFKC (the `unicode-normalization` crate's
@@ -2270,8 +2277,8 @@ Seven modes, each a fixed table or transformation, no configuration:
   (`U+2800`), and Turkish `İ`/`ı` stay intact, so multiline documents keep
   their whitespace boundaries while hidden format characters (`U+2063`,
   `U+034F`, `U+3164`, `U+FFA0`, Unicode Tags) and compatibility lookalikes
-  fold away. Pure-ASCII text (including newlines, tabs, and controls) takes
-  the zero-allocation fast path.
+  fold away. Pure-ASCII text (including newlines, tabs, and controls) folds to
+  itself: the argument is borrowed, with no text allocation.
 - `nfkc_renderless` — the combined evasion fold: drop everything that renders
   nothing (`renderless`'s set) **and literal `U+FFFD`** (so replacement
   characters injected by attackers or lossy upstream decoders cannot split
@@ -2292,12 +2299,50 @@ Seven modes, each a fixed table or transformation, no configuration:
   non-ASCII scalar and every ASCII control character. The skeleton mode
   for identifiers wrapped in decoration (the Cennan PAT shape: one
   zero-width or en-dash separator inside the token).
+- `compact_alnum` — keep only Unicode letters (`Lu`, `Ll`, `Lt`, `Lm`, `Lo`)
+  and decimal digits (`Nd`) in input order, dropping every mark, separator,
+  punctuation character, and other number. This is a separate, non-normalizing
+  search mode: it performs no NFKC or other base-mode normalization (so
+  fullwidth letters like `ＡＢＣ` stay fullwidth and `Nl` Roman numerals like
+  `Ⅰ` are dropped rather than normalized), and it compacts punctuation-spliced
+  tokens (`ABC-12\u200b34` becomes `ABC1234`). Because deleting whitespace and
+  punctuation is meaningless for the redactor's folded lanes, it is advertised
+  by `FoldWithOffsetsMode` and not by `FoldMode`.
+
+Three optional stage flags run after a base mode's own filtering and (for the
+NFKC modes) normalization, in this fixed order:
+
+1. `fold_typographic=True` maps the 15 unambiguous typographic scalars to
+   their ASCII spelling: `U+2010..=U+2015` and `U+2212` to `-`,
+   `U+2018..=U+201B` to `'`, and `U+201C..=U+201F` to `"`. The primes
+   `U+2032`/`U+2033` are deliberately left alone: they carry measurement
+   meaning, and NFKC expands `U+2033` to two primes.
+2. `casefold=True` applies Unicode 17.0.0 default full case folding (`C + F`
+   rows, no Turkic rows): `Straße` becomes `strasse` and `İ` becomes `i`
+   followed by `U+0307`, while the dotless `ı` folds to itself. This is not
+   the CPython `re.IGNORECASE` tailoring the key matcher uses.
+3. `collapse_whitespace=True` collapses each maximal run of Python
+   whitespace (`str.isspace()`) to one ASCII space, without trimming the
+   ends — the same stage `apply_pipeline` runs.
+
+`compact_alnum` is a separate non-normalizing search mode rather than a fourth
+composable stage, so it does not combine with the NFKC modes (it does not
+NFKC-normalize fullwidth `ＡＢＣ` or Roman numerals like `Ⅰ`). It allows
+`casefold=True`, and runs its letter-and-digit filter *after* `casefold` on
+purpose: folding `İ` first and then dropping the combining dot yields `i`,
+never `i` followed by a stray dot.
+
+An option the mode cannot carry is `ValueError` with `.kind == "refused"`,
+checked before any text is folded: `compact_alnum` refuses `fold_fullstop`,
+`collapse_whitespace`, and `fold_typographic` (it allows `casefold`), and
+`ascii_printable` refuses `fold_typographic`.
 
 The fold is the identity when nothing changes, and there the same object is
 returned with `origins is None`: folded indices *are* original indices, so
 the O(text) index vector would carry no information. A pure-ASCII text the
 mode drops nothing from therefore costs one borrow, no text allocation, and
-no offset vector — the fast path is taken after `max_chars` is checked.
+no offset vector; the fold stops diverging at the first scalar that does not
+fold to itself, and `max_chars` is checked as each output scalar is emitted.
 
 A lone surrogate is neutralized 1:1 to `U+FFFD` before the fold and its
 position classified non-printable: `renderless`, `nfkc_renderless`, and
@@ -2312,6 +2357,13 @@ high+low pair stays two indices) — see
 `text[i]`; the vector is non-decreasing because the fold is a stable
 left-to-right rewrite.
 
+`origin_ends` is the collapse companion of `origins`: one entry per folded
+character, one past the last original character it covers. It is `None`
+whenever every entry is already `origins[i] + 1` (every fold without
+`collapse_whitespace`, and every collapsed fold whose whitespace runs were
+single scalars), so it only ever carries what a collapsed run adds: the
+retained space's entry covers the whole source run.
+
 `fold_fullstop=None` resolves to `True` for the NFKC modes
 (`nfkc_invisible`, `nfkc_default_ignorable`, `nfkc_renderless`) and `False`
 for every other mode; passing `True` explicitly with a non-NFKC mode is a
@@ -2319,11 +2371,23 @@ for every other mode; passing `True` explicitly with a non-NFKC mode is a
 
 `max_chars` bounds the folded output's length and raises `ValueError` at
 the cap instead of materializing past it: NFKC is not length-preserving
-(`U+FDFA` expands to 18 scalars), so the cap is checked inside the
-per-scalar expansion loop. An expansion bomb therefore aborts at the cap,
-not at the bomb's full size. `max_chars` accepts `None` or an `__index__`
-int-like, rejects `bool` with `TypeError`, and raises `ValueError` for
-negative or out-of-range values.
+(`U+FDFA` expands to 18 scalars), so the cap is checked before every
+emitted scalar, inside the per-scalar expansion loop. An expansion bomb
+therefore aborts at the cap, not at the bomb's full size. The cap counts the
+final output, after the optional stages: `compact_alnum` can bring an
+over-long input under it, and `casefold` can push a short one over it.
+`max_chars` accepts `None` or an `__index__` int-like, rejects `bool` with
+`TypeError`, and raises `ValueError` for negative or out-of-range values.
+
+The fold's own argument and output refusals carry the shared `.kind` attribute
+on `ValueError` (wrong Python argument types remain `TypeError`):
+
+- `char_limit_exceeded` — the folded output would exceed `max_chars`.
+- `refused` — an unknown mode, a negative or out-of-range `max_chars`, a
+  `fold_fullstop` the mode does not own, or an option the mode cannot carry.
+
+`tors.aio.fold_with_offsets` raises the same kinds: the coroutine only moves
+the same call to a thread.
 
 ```python
 import tors
@@ -2347,6 +2411,15 @@ tors.fold_with_offsets("\ufdfa" * 100, max_chars=1024)
 # ValueError: folded output exceeds max_chars (1024)
 tors.fold_with_offsets("x", mode="ascii_printable", fold_fullstop=True)
 # ValueError: fold_fullstop=True requires mode='nfkc_invisible', mode='nfkc_default_ignorable', or mode='nfkc_renderless'
+tors.fold_with_offsets(
+    "ref Straße‐1234", mode="minimal", fold_typographic=True, casefold=True
+).text
+# 'ref strasse-1234'
+tors.fold_with_offsets("admİn", mode="compact_alnum", casefold=True).text
+# 'admin'   (the combining dot İ folds into is not a letter)
+short = tors.fold_with_offsets("a  b", mode="minimal", collapse_whitespace=True)
+short.text, short.origins, short.origin_ends
+# ('a b', [0, 1, 3], [1, 3, 4])   (the retained space covers both spaces)
 ```
 
 `FoldedText` is frozen and not constructible from Python: the only
@@ -2357,6 +2430,9 @@ the argument object (`.text is .original`, so folded indices *are* source
 indices) *or* `with_offsets=False` was requested — so a source-coordinate
 caller must ask for offsets. With offsets requested, a surrogate-bearing input
 carries the 1:1 map because its text is a fresh string and not the argument.
+`.origin_ends` is likewise a fresh list on each access, and the property is
+read-only; it is `None` unless a collapsed whitespace run spanned several
+scalars.
 
 **Async**: `await tors.aio.fold_with_offsets(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
 
@@ -2368,17 +2444,25 @@ def unfold_spans(folded: FoldedText, spans: Sequence[Any]) -> list[Any]: ...
 ```
 
 Map spans found in `folded.text` back to spans in `folded.original`:
-`(start, end)` becomes `(origins[start], origins[end - 1] + 1)`. Input
+`(start, end)` becomes
+`(origins[start], origin_ends[end - 1] if origin_ends else origins[end - 1] + 1)`.
+Input
 spans may be `(start, end)` tuples or `{"start": int, "end": int, ...}`
 dicts; a dict's extra keys (`type`, `rule`, `label`) are preserved, so a
 detector's own span records round-trip untouched. Every span must be
-non-empty (`start < end`) and inside the folded text, else `ValueError`;
+non-empty (`start < end`) and inside the folded text, with integer
+coordinates (`bool` is a `TypeError`, since Python's `True` is an `int` and
+would silently become offset 1), else `ValueError`;
 anything else in the sequence is a `TypeError`. Input batches are capped at
 2,000,000 spans (`ValueError` past the ceiling, refusing unbounded iterators
-catchably). When `folded.origins` is
-`None` the spans pass through unchanged. That is exact for an identity fold;
-after a non-identity fold with `with_offsets=False` it is deliberately an
-unmapped pass-through, so source-coordinate callers must request offsets.
+catchably).
+
+Spans pass through unchanged when the fold is the identity (or a 1:1
+neutralized-surrogate copy that kept every scalar unchanged). A fold made
+with `with_offsets=False` that changed the text has no map, so this raises
+`ValueError` with `.kind == "refused"` rather than returning coordinates that
+silently point at the wrong source text; source-coordinate callers must
+request offsets.
 
 ```python
 import tors

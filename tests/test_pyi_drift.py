@@ -563,47 +563,81 @@ def test_key_matcher_limit_exceeded_action_literal_covers_the_runtime_closed_set
     )
 
 
-def test_fold_mode_literal_covers_the_runtime_closed_set() -> None:
-    """Every advertised `FoldMode` folds through `fold_with_offsets` (sync
-    and `tors.aio` twin), `CompiledRedactor.scrub_folded`,
+def test_fold_mode_literals_cover_their_runtime_closed_sets() -> None:
+    """Every advertised `FoldWithOffsetsMode` folds through
+    `fold_with_offsets` (sync and `tors.aio` twin), every advertised `FoldMode`
+    folds through `CompiledRedactor.scrub_folded`,
     `CompiledRedactor.contains_folded`, `CompiledRedactor.find_spans_folded`,
     and `CompiledRedactor.matched_labels_folded`, and each entry point's
-    invalid-mode error reports exactly the advertised set."""
+    invalid-mode error reports exactly the set its own alias advertises.
+
+    The fold's set is the redactor's plus the search-only `compact_alnum`, which
+    deletes punctuation and whitespace and therefore has no meaning for the
+    redactor's folded lanes."""
     from typing import get_args
 
-    published = set(get_args(tors.FoldMode))
-    assert published, "FoldMode advertises no modes"
+    fold_published = set(get_args(tors.FoldWithOffsetsMode))
+    redactor_published = set(get_args(tors.FoldMode))
+    assert fold_published, "FoldWithOffsetsMode advertises no modes"
+    assert redactor_published, "FoldMode advertises no modes"
+    assert redactor_published < fold_published, (
+        "every redactor fold mode must also be a fold mode: "
+        f"{sorted(redactor_published - fold_published)}"
+    )
+    assert fold_published - redactor_published == {"compact_alnum"}, (
+        "the fold's extra mode is exactly the search-only compact_alnum, not "
+        f"{sorted(fold_published - redactor_published)}"
+    )
 
     text = "sk-abcdef"
     redactor = tors.CompiledRedactor([tors.Rule.prefix("token", ["sk-"], min_tail=4)])
-    for mode in published:
+    for mode in fold_published:
         assert isinstance(tors.fold_with_offsets(text, mode=mode), tors.FoldedText)
         assert isinstance(asyncio.run(tors.aio.fold_with_offsets(text, mode=mode)), tors.FoldedText)
+    for mode in redactor_published:
         assert isinstance(redactor.scrub_folded(text, mode=mode), str)
         assert redactor.contains_folded(text, mode=mode) is True
         assert isinstance(redactor.find_spans_folded(text, mode=mode), list)
         assert isinstance(redactor.matched_labels_folded(text, mode=mode), list)
 
     folded_entry_points = (
-        ("fold_with_offsets", lambda: tors.fold_with_offsets(text, mode="__invalid__")),
+        (
+            "fold_with_offsets",
+            fold_published,
+            lambda: tors.fold_with_offsets(text, mode="__invalid__"),
+        ),
         (
             "aio.fold_with_offsets",
+            fold_published,
             lambda: asyncio.run(tors.aio.fold_with_offsets(text, mode="__invalid__")),
         ),
-        ("scrub_folded", lambda: redactor.scrub_folded(text, mode="__invalid__")),
-        ("contains_folded", lambda: redactor.contains_folded(text, mode="__invalid__")),
-        ("find_spans_folded", lambda: redactor.find_spans_folded(text, mode="__invalid__")),
+        (
+            "scrub_folded",
+            redactor_published,
+            lambda: redactor.scrub_folded(text, mode="__invalid__"),
+        ),
+        (
+            "contains_folded",
+            redactor_published,
+            lambda: redactor.contains_folded(text, mode="__invalid__"),
+        ),
+        (
+            "find_spans_folded",
+            redactor_published,
+            lambda: redactor.find_spans_folded(text, mode="__invalid__"),
+        ),
         (
             "matched_labels_folded",
+            redactor_published,
             lambda: redactor.matched_labels_folded(text, mode="__invalid__"),
         ),
     )
-    for name, call in folded_entry_points:
+    for name, published, call in folded_entry_points:
         with pytest.raises(ValueError, match="must be one of") as exc_info:
             call()
         reported = _advertised_one_of(str(exc_info.value))
         assert reported == published, (
-            f"{name} reports {sorted(reported)} while FoldMode advertises "
+            f"{name} reports {sorted(reported)} while its mode alias advertises "
             f"{sorted(published)}: keep the alias and the Rust parser in lockstep"
         )
 
@@ -1150,7 +1184,7 @@ def test_folded_text_stub_attributes_are_read_only() -> None:
         for node in tree.body
         if isinstance(node, ast.ClassDef) and node.name == "FoldedText"
     )
-    for name in ("original", "text", "origins"):
+    for name in ("original", "text", "origins", "origin_ends"):
         attributes = [
             node
             for node in folded.body

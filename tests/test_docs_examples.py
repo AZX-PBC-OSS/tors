@@ -845,6 +845,16 @@ class TestFoldExamples:
             ),
         ):
             tors.fold_with_offsets("x", mode="ascii_printable", fold_fullstop=True)
+        assert (
+            tors.fold_with_offsets(
+                "ref Straße‐1234", mode="minimal", fold_typographic=True, casefold=True
+            ).text
+            == "ref strasse-1234"
+        )
+        assert tors.fold_with_offsets("admİn", mode="compact_alnum", casefold=True).text == "admin"
+        short = tors.fold_with_offsets("a  b", mode="minimal", collapse_whitespace=True)
+        assert (short.text, short.origins, short.origin_ends) == ("a b", [0, 1, 3], [1, 3, 4])
+        assert tors.unfold_spans(short, [(1, 2)]) == [(1, 3)]
 
     def test_unfold_spans_example(self) -> None:
         folded = tors.fold_with_offsets("Ｆｕｌｌ\u200bwidth。")

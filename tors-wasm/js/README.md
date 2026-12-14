@@ -140,9 +140,25 @@ source.slice(span.start, span.end);                   // "AKIAIOSFODNN7EXAMPLE"
 Every offset is a **UTF-16 code-unit** offset — what a JavaScript string indexes with — so
 `slice` is exact for ASCII, BMP multibyte and astral text alike. Pass the object
 `foldWithOffsets` returned straight to `unfoldSpans`: it carries the folded length an
-identity fold has no origin map to derive. `foldWithOffsets(text, mode?, maxChars?,
-foldFullstop?)` bounds the folded output; `hasVisibleInk` and `stripInvisible` cover the
+identity fold has no origin map to derive. `hasVisibleInk` and `stripInvisible` cover the
 "is this line worth shipping" question.
+
+`foldWithOffsets` has two disjoint forms. The positional form
+`foldWithOffsets(text, mode?, maxChars?, foldFullstop?)` bounds the folded output. The
+options form `foldWithOffsets(text, options?)` takes a `FoldWithOffsetsOptions` object
+whose closed key set is `mode`, `maxChars`, `foldFullstop`, `casefold`,
+`collapseWhitespace`, and `foldTypographic` (an unknown key is `invalid_argument`); the
+three stage flags run after the mode's own filtering, and `collapseWhitespace` reports
+any collapsed source run through `originEnds`:
+
+```ts
+import { foldWithOffsets } from "@azx-pbc/tors";
+
+foldWithOffsets("“Straße‐1234”", { mode: "minimal", foldTypographic: true, casefold: true }).text;
+// '"strasse-1234"'
+foldWithOffsets("a  b", { mode: "minimal", collapseWhitespace: true }).originEnds;
+// [1, 3, 4]
+```
 
 The seven modes are `"ascii_printable"` (the default), `"renderless"`,
 `"default_ignorable"`, `"minimal"`, and the three NFKC modes that defeat
@@ -152,6 +168,9 @@ lookalike evasions — `"nfkc_invisible"` (fullwidth ASCII, ligatures, Kelvin
 `U+FFA0`, and Unicode Tags while preserving ASCII whitespace and controls), and
 `"nfkc_renderless"` (the same plus Turkish dotted/dotless I, every renderless
 scalar, and literal `U+FFFD` so replacement characters cannot split tokens).
+The fold surface adds one more, the search-only `"compact_alnum"`, which keeps
+only letters and decimal digits; it is part of `FoldWithOffsetsMode` and not of
+the redactor's `FoldMode`.
 A fold re-shapes scalars in both directions, so `unfoldSpans` maps a span onto
 the whole source scalar and never onto a lone surrogate:
 

@@ -360,9 +360,8 @@ KeyMatcherLimitExceededAction = Literal["throw", "match"]
 # applies; full folding is excluded (`ß` does not match `ss`).
 KeyCaseFold = Literal["ascii", "unicode"]
 
-# The closed set of modes `fold_with_offsets` (and its `tors.aio` twin),
-# `CompiledRedactor.scrub_folded`, `CompiledRedactor.contains_folded`,
-# `CompiledRedactor.find_spans_folded`, and
+# The closed set of modes `CompiledRedactor.scrub_folded`,
+# `CompiledRedactor.contains_folded`, `CompiledRedactor.find_spans_folded`, and
 # `CompiledRedactor.matched_labels_folded` accept.
 FoldMode = Literal[
     "nfkc_invisible",
@@ -372,6 +371,22 @@ FoldMode = Literal[
     "default_ignorable",
     "minimal",
     "ascii_printable",
+]
+
+# The closed set of modes `fold_with_offsets` (and its `tors.aio` twin) accept:
+# the redactor's `FoldMode` plus `"compact_alnum"`, which keeps only letters
+# and decimal digits and therefore has no meaning for the redactor's folded
+# lanes. `FoldMode` is a strict subset, so an annotation written against it
+# still satisfies this one.
+FoldWithOffsetsMode = Literal[
+    "nfkc_invisible",
+    "nfkc_default_ignorable",
+    "nfkc_renderless",
+    "renderless",
+    "default_ignorable",
+    "minimal",
+    "ascii_printable",
+    "compact_alnum",
 ]
 
 

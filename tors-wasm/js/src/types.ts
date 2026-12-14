@@ -114,12 +114,12 @@ export interface FoldedText {
    */
   readonly origins: readonly number[] | null;
   /**
-   * One past the source scalar's last UTF-16 code unit for each folded code unit, or
-   * `null` (or absent) when every kept source scalar is one code unit wide and
-   * `origins[k] + 1` is already exact.
+   * One past the last source UTF-16 code unit each folded code unit covers, or `null`
+   * (or absent) when `origins[k] + 1` is already exact for every entry.
    *
-   * Present only for folds that kept an astral source scalar: there, the origin map
-   * alone would end an unfolded span one unit too early and slice a lone surrogate.
+   * Present when a kept astral source scalar spans two code units, or when a collapsed
+   * whitespace run covers several source scalars. Both cases need the end map to unfold
+   * onto the whole source range rather than a fragment of it.
    */
   readonly originEnds?: readonly number[] | null;
 }

@@ -879,6 +879,22 @@ di_folded: tors.FoldedText = tors.fold_with_offsets("sk-\u206312345678\n", mode=
 assert di_folded.text == "sk-12345678\n"
 assert redactor.scrub_folded("sk-\u206312345678", mode=di_mode) == "***"
 assert redactor.contains_folded("sk-\u206312345678", mode=di_mode) is True
+search_mode: tors.FoldWithOffsetsMode = "compact_alnum"
+search_folded: tors.FoldedText = tors.fold_with_offsets(
+    "Stra\u00dfe! 12",
+    search_mode,
+    casefold=True,
+    collapse_whitespace=False,
+    fold_typographic=False,
+)
+assert search_folded.text == "strasse12"
+search_ends: list[int] | None = search_folded.origin_ends
+assert search_ends is None
+collapsed_folded: tors.FoldedText = tors.fold_with_offsets(
+    "a  b", mode="minimal", collapse_whitespace=True
+)
+collapsed_ends: list[int] | None = collapsed_folded.origin_ends
+assert collapsed_ends == [1, 3, 4]
 folded_spans: list[tors.RedactorSpan] = redactor.find_spans_folded(
     "sk-123\u200b45678", mode="ascii_printable", fold_fullstop=None, max_chars=None
 )

@@ -7,23 +7,11 @@ use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 /// Matches CPython's `str.isspace()` character set (Unicode `White_Space` plus the four
 /// ASCII separator controls 0x1c-0x1f that Python treats as space but Unicode's formal
 /// `White_Space` property excludes), so `.strip()` here drops exactly what Python's would.
-pub(crate) fn is_py_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\u{09}'..='\u{0d}'
-            | '\u{1c}'..='\u{1f}'
-            | ' '
-            | '\u{85}'
-            | '\u{a0}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200a}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202f}'
-            | '\u{205f}'
-            | '\u{3000}'
-    )
-}
+///
+/// Re-exported from the folding core so this module's
+/// `collapse_whitespace_runs_cow` and the folding core's
+/// `collapse_whitespace` option cannot drift apart.
+pub(crate) use crate::fold_impl::is_py_whitespace;
 
 /// Collapse every maximal run of [`is_py_whitespace`] codepoints in `text` to
 /// exactly one ASCII space, borrowing when nothing changes.

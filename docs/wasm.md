@@ -183,13 +183,40 @@ const [span] = unfoldSpans(folded, report.spans);
 source.slice(span.start, span.end); // "AKIAIOSFODNN7EXAMPLE"
 ```
 
-`foldWithOffsets(text, mode?, maxChars?, foldFullstop?)` returns `{ text,
-utf16Length, origins, originEnds }`; pass the whole object to `unfoldSpans`,
-because an identity fold has no origin map to derive a folded length from.
+`foldWithOffsets` has two disjoint forms. The positional form
+`foldWithOffsets(text, mode?, maxChars?, foldFullstop?)` takes no optional stage;
+the options form `foldWithOffsets(text, options?)` takes a
+`FoldWithOffsetsOptions` object whose closed key set is `mode`, `maxChars`,
+`foldFullstop`, `casefold`, `collapseWhitespace`, and `foldTypographic` (an
+unknown key is `invalid_argument`, not a silently applied default). Either form
+returns `{ text, utf16Length, origins, originEnds }`; pass the whole object to
+`unfoldSpans`, because an identity fold has no origin map to derive a folded
+length from.
+
 `hasVisibleInk` answers the "is this line worth shipping" question, and
 `stripInvisible` deletes under the table modes: it takes `"renderless"` (its
 default), `"default_ignorable"`, or `"minimal"` — not `"ascii_printable"`,
 which is a fold mode alone.
+
+```ts
+import { foldWithOffsets } from "@azx-pbc/tors";
+
+foldWithOffsets("“Straße‐1234”", {
+  mode: "minimal",
+  foldTypographic: true,
+  casefold: true,
+}).text; // '"strasse-1234"' — quotes, sharp s, and dash fold to ASCII
+
+foldWithOffsets("admİn!", { mode: "compact_alnum", casefold: true }).text;
+// "admin" — the combining dot `İ` folds into is not a letter
+
+const collapsed = foldWithOffsets("a  b", {
+  mode: "minimal",
+  collapseWhitespace: true,
+});
+collapsed.text;        // "a b" — no trimming at the ends
+collapsed.originEnds;  // [1, 3, 4] — the retained space covers both spaces
+```
 
 ### Control scrubbing
 
@@ -255,7 +282,7 @@ A valid high+low pair (`"\ud800\udc00"`, `"🔐"`) is one astral scalar, not a
 lone surrogate, and survives; only an unpaired code unit is deleted. A
 non-string argument is `invalid_argument`.
 
-### The seven fold modes
+### The fold modes
 
 | Mode | What it does |
 | --- | --- |
@@ -266,6 +293,23 @@ non-string argument is `invalid_argument`.
 | `"nfkc_invisible"` | `"minimal"`, then NFKC per scalar: fullwidth ASCII, ligatures (`ﬁ`), Kelvin `K`, long-s `ſ` and other compatibility forms fold to their NFKC spellings. |
 | `"nfkc_default_ignorable"` | `"default_ignorable"`, then NFKC per scalar (preserving ASCII whitespace, controls, literal `U+FFFD`, non-DI fillers, and Turkish `İ`/`ı`): defeats hidden format characters (`U+2063`, `U+034F`, `U+3164`, `U+FFA0`, Unicode Tags) and compatibility lookalikes without gluing tokens across newlines or tabs. |
 | `"nfkc_renderless"` | `"renderless"` plus literal `U+FFFD` (so replacement characters cannot split tokens), then NFKC per scalar, also folding the Turkish dotted/dotless I (`İ`, `ı`) to `i`. |
+| `"compact_alnum"` | Non-normalizing search mode that keeps only Unicode letters (`Lu`, `Ll`, `Lt`, `Lm`, `Lo`) and decimal digits (`Nd`), dropping punctuation, whitespace, marks, and other numbers: `ABC-12\u200b34` compacts to `ABC1234`. Performs no NFKC normalization (fullwidth `ＡＢＣ` stays fullwidth and `Nl` Roman numerals like `Ⅰ` are dropped rather than normalized). Advertised by `FoldWithOffsetsMode` only — the redactor's folded lanes use `FoldMode` and do not accept it. |
+
+Three optional stage flags run after a base `FoldMode`'s filtering and (for the
+NFKC modes) normalization, in this fixed order: `foldTypographic` (the 15
+unambiguous dashes and quotes; the primes `U+2032`/`U+2033` stay), `casefold`
+(Unicode default full case folding: `ß` to `ss`, `İ` to `i` plus `U+0307`), and
+`collapseWhitespace` (collapses each maximal run of Unicode/ASCII whitespace to
+one ASCII space without trimming leading or trailing whitespace).
+
+`compact_alnum` is a separate non-normalizing search mode rather than a fourth
+composable stage, so it does not combine with the NFKC modes (it does not
+NFKC-normalize fullwidth `ＡＢＣ` or Roman numerals like `Ⅰ`). It allows
+`casefold`, and runs its letter-and-digit filter after `casefold` so `İ`'s
+combining dot is dropped rather than leaked into the compacted text.
+`compact_alnum` refuses `foldFullstop`, `foldTypographic`, and
+`collapseWhitespace`, and `ascii_printable` refuses `foldTypographic`; an
+incompatible option is `invalid_argument`.
 
 The three NFKC modes are what defeat lookalike evasions the table modes cannot
 see:
@@ -298,8 +342,11 @@ scalar it came from, never onto a fragment or a lone surrogate:
 const astral = foldWithOffsets("𝐀", "nfkc_invisible");
 unfoldSpans(astral, [[0, 1]]); // [[0, 2]] — both source code units, not [0, 1]
 ```
-`originEnds` carries those source ends; the module omits it when every kept
-source scalar is one code unit wide, where `origins[k] + 1` is already exact.
+`originEnds` carries those source ends; the module omits it when every entry's
+end is already `origins[k] + 1`, which is every fold whose kept source scalars
+are one code unit wide and that collapsed no whitespace run. A collapsed
+whitespace run reports its whole source range the same way, so a span over the
+retained space unfolds onto every source scalar it replaced.
 
 The mirror-image guarantee: a config argument is never scanned as text. A
 string that cannot be spelled in UTF-8 (a lone surrogate) has no place in a
@@ -604,8 +651,8 @@ identity fold runs only the raw scan, and a raw match answers before the
 folded lane runs, though a clean input the fold does mutate pays both scans.
 It answers `true` for any rule that fires, even one whose replacement
 reproduces the match, and takes `mode`, `maxChars` and `foldFullstop` exactly
-as `scrubFolded` does. Both take the seven fold modes above; absent means
-`"ascii_printable"`.
+as `scrubFolded` does. Both take the seven modes the redactor's `FoldMode`
+advertises, not `compact_alnum`; absent means `"ascii_printable"`.
 
 ### Limits and overflow
 

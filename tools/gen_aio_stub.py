@@ -197,6 +197,7 @@ def _translate(source: str, wrapped: frozenset[str]) -> tuple[str, int]:
             "RepairAction",
             "DedupResult",
             "FoldMode",
+            "FoldWithOffsetsMode",
             "FoldedText",
             "GroundingResult",
             "SentenceGrounding",

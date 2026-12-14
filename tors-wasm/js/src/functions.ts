@@ -15,6 +15,7 @@
 
 import {
   assertBoolean,
+  assertKnownOptionKeys,
   assertObject,
   assertString,
   assertValidOptionalUtf16,
@@ -204,6 +205,55 @@ export type FoldMode =
   | "default_ignorable"
   | "minimal"
   | "renderless";
+
+/**
+ * The modes {@link foldWithOffsets} accepts: {@link FoldMode} plus `compact_alnum`.
+ *
+ * `compact_alnum` is a separate non-normalizing search mode that keeps only Unicode
+ * letters and decimal digits, dropping punctuation, whitespace, marks, and other numbers.
+ * It performs no NFKC normalization (fullwidth `ＡＢＣ` stays fullwidth and `Nl` Roman
+ * numerals like `Ⅰ` are dropped rather than normalized). Because deleting punctuation has
+ * no meaning for the redactor's folded lanes, it is not part of {@link FoldMode}. Every
+ * `FoldMode` value is a valid `FoldWithOffsetsMode`.
+ */
+export type FoldWithOffsetsMode = FoldMode | "compact_alnum";
+
+/**
+ * The options form of {@link foldWithOffsets}.
+ *
+ * `maxChars` and `foldFullstop` mean what they mean in the positional form. On the seven
+ * base {@link FoldMode}s, the three optional stage flags run after the mode's own
+ * filtering and (for the NFKC modes) normalization, in this fixed order:
+ * `foldTypographic` maps the 15 unambiguous typographic dashes and quotes to ASCII;
+ * `casefold` applies Unicode default full case folding (`ß` to `ss`, `İ` to `i` plus a
+ * combining dot); and `collapseWhitespace` collapses each maximal run of whitespace to
+ * one ASCII space without trimming leading or trailing whitespace.
+ *
+ * `compact_alnum` is a separate non-normalizing search mode rather than a composable
+ * stage: it performs no NFKC normalization (fullwidth `ＡＢＣ` stays fullwidth and Roman
+ * numerals like `Ⅰ` are dropped), allows `casefold` (running its letter/digit filter
+ * after `casefold` so `İ`'s combining dot is dropped), and refuses `foldFullstop`,
+ * `foldTypographic`, and `collapseWhitespace`. An option the mode cannot carry is
+ * `invalid_argument`.
+ */
+export interface FoldWithOffsetsOptions {
+  readonly mode?: FoldWithOffsetsMode;
+  readonly maxChars?: number;
+  readonly foldFullstop?: boolean;
+  readonly casefold?: boolean;
+  readonly collapseWhitespace?: boolean;
+  readonly foldTypographic?: boolean;
+}
+
+/** Closed set of option keys accepted by the {@link FoldWithOffsetsOptions} overload. */
+const FOLD_WITH_OFFSETS_OPTION_KEYS: Readonly<Record<keyof FoldWithOffsetsOptions, true>> = {
+  mode: true,
+  maxChars: true,
+  foldFullstop: true,
+  casefold: true,
+  collapseWhitespace: true,
+  foldTypographic: true,
+};
 
 /** A table mode `stripInvisible` deletes under. */
 export type StripMode = "default_ignorable" | "minimal" | "renderless";
@@ -461,7 +511,7 @@ export function stripUnstorable(text: string): string {
 }
 
 /**
- * Fold the text under `mode` — absent means `"ascii_printable"` — and report how to
+ * Fold the text under a mode — absent means `"ascii_printable"` — and report how to
  * map a span back to the source.
  *
  * Folding is what defeats an attacker's evasion via invisible characters: detection
@@ -472,27 +522,61 @@ export function stripUnstorable(text: string): string {
  * `.`; absent means `true` for the NFKC modes and `false` for the table modes, and
  * `true` with a table mode is `invalid_argument` rather than a silently ignored argument.
  *
+ * Two disjoint forms, never mixed: the positional form takes `(text, mode?, maxChars?,
+ * foldFullstop?)`, and the options form takes a {@link FoldWithOffsetsOptions} object as
+ * the second argument, whose closed key set adds `casefold`, `collapseWhitespace`, and
+ * `foldTypographic`. An unknown key is `invalid_argument` rather than a silently applied
+ * default.
+ *
  * The origin map keeps exact source UTF-16 offsets even when the text holds a lone
  * surrogate: `renderless`, `nfkc_renderless`, and `ascii_printable` drop it like any other
  * non-printable, while `minimal`, `default_ignorable`, `nfkc_invisible`, and
  * `nfkc_default_ignorable` keep the `U+FFFD` the boundary substituted; either way a fold
- * that reshapes a scalar still unfolds onto that scalar's whole range.
+ * that reshapes a scalar still unfolds onto that scalar's whole range. A whitespace run
+ * collapsed across several source scalars reports its whole range through `originEnds`.
  */
 export function foldWithOffsets(
   text: string,
-  mode?: FoldMode,
+  mode?: FoldWithOffsetsMode,
+  maxChars?: number,
+  foldFullstop?: boolean,
+): FoldedText;
+export function foldWithOffsets(text: string, options?: FoldWithOffsetsOptions | null): FoldedText;
+export function foldWithOffsets(
+  text: string,
+  modeOrOptions?: FoldWithOffsetsMode | FoldWithOffsetsOptions | null,
   maxChars?: number,
   foldFullstop?: boolean,
 ): FoldedText {
   assertString(text, "text");
-  assertValidOptionalUtf16(mode, "mode");
+  const optionsForm = typeof modeOrOptions === "object" && modeOrOptions !== null;
+  if (optionsForm && (maxChars !== undefined || foldFullstop !== undefined)) {
+    throw rejection(
+      "invalid_argument",
+      "foldWithOffsets options cannot be combined with positional maxChars or foldFullstop",
+    );
+  }
+  const options = optionsForm
+    ? resolveFoldWithOffsetsOptions(modeOrOptions)
+    : {
+          mode: modeOrOptions ?? undefined,
+          maxChars,
+          foldFullstop,
+          casefold: false,
+          collapseWhitespace: false,
+          foldTypographic: false,
+        };
+  assertValidOptionalUtf16(options.mode, "mode");
   const mask = loneSurrogateScalarIndices(text);
   const answer = translated(() =>
     wasmModule().fold_with_offsets_json(
       text,
-      mode ?? null,
-      maxChars ?? null,
-      foldFullstop,
+      options.mode ?? null,
+      options.maxChars ?? null,
+      options.foldFullstop,
+      options.casefold,
+      options.collapseWhitespace,
+      options.foldTypographic,
       mask,
     ),
   );
@@ -503,6 +587,40 @@ export function foldWithOffsets(
     utf16Length: integerOf(folded, "utf16_length", operation),
     origins: originsOf(folded, operation),
     originEnds: originEndsOf(folded, operation),
+  };
+}
+
+/** The options overload's normalised, validated argument set. */
+function resolveFoldWithOffsetsOptions(options: FoldWithOffsetsOptions): {
+  mode: FoldWithOffsetsMode | undefined;
+  maxChars: number | undefined;
+  foldFullstop: boolean | undefined;
+  casefold: boolean;
+  collapseWhitespace: boolean;
+  foldTypographic: boolean;
+} {
+  assertObject(options, "options");
+  assertKnownOptionKeys(options, FOLD_WITH_OFFSETS_OPTION_KEYS, "foldWithOffsets", "invalid_argument");
+  if (options.mode !== undefined && typeof options.mode !== "string") {
+    throw rejection("invalid_argument", `mode must be a string, not ${kindOf(options.mode)}`);
+  }
+  for (const [field, value] of [
+    ["foldFullstop", options.foldFullstop],
+    ["casefold", options.casefold],
+    ["collapseWhitespace", options.collapseWhitespace],
+    ["foldTypographic", options.foldTypographic],
+  ] as const) {
+    if (value !== undefined) {
+      assertBoolean(value, field);
+    }
+  }
+  return {
+    mode: options.mode,
+    maxChars: options.maxChars,
+    foldFullstop: options.foldFullstop,
+    casefold: options.casefold ?? false,
+    collapseWhitespace: options.collapseWhitespace ?? false,
+    foldTypographic: options.foldTypographic ?? false,
   };
 }
 

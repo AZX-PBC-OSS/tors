@@ -50,7 +50,7 @@ family ``find_patterns``/``count_matches``/``replace_many``/
 ``extract_code_blocks``/``strip_code_fences``, and the evasion-folding
 pair ``strip_invisible``/``fold_with_offsets``: one detached pass over
 the whole text that can allocate an output string, and for
-``fold_with_offsets`` an O(text) offset vector beside it); each a native
+``fold_with_offsets`` O(text) offset maps beside it); each a native
 call whose cost scales with its input (``scrub_log_text``: the canonical
 multi-rule scan chain + splice, repeated over bounded rounds to its fixed
 point, under one ``py.detach``), e.g.

@@ -17,11 +17,13 @@ import { createRequire } from "node:module";
 
 import {
   AUTH_HEADER_SCHEMES,
+  CompiledRedactor,
   LOG_RULES_ALL,
   LOG_RULES_DEFAULT,
   PII_RULES_ALL,
   PII_RULES_DEFAULT,
   PII_RULES_STRUCTURED,
+  Rule,
   SECRET_RULES_ALL,
   SECRET_RULES_DEFAULT,
   foldWithOffsets,
@@ -37,7 +39,7 @@ import {
   unfoldSpans,
 } from "@azx-pbc/tors";
 
-import { refused, test } from "./support.mjs";
+import { refused, test, withHandle } from "./support.mjs";
 
 /** A well-formed AWS access key: the shape the secret rules match. */
 const AWS_KEY = "AKIAIOSFODNN7EXAMPLE";
@@ -948,6 +950,88 @@ test("foldWithOffsets rejects non-boolean foldFullstop, including explicit null"
   }
 });
 
+test("the options overload applies the search stages in the core's fixed order", () => {
+  const folded = foldWithOffsets("“Straße‐1234”", {
+    mode: "minimal",
+    foldTypographic: true,
+    casefold: true,
+  });
+  assert.equal(folded.text, '"strasse-1234"');
+  assert.equal(folded.origins?.length, folded.text.length);
+
+  // `compact_alnum` keeps letters and digits. Case folding runs first, so the
+  // combining dot `İ` folds into never reaches the compacted output.
+  assert.equal(foldWithOffsets("admİn!", { mode: "compact_alnum" }).text, "admİn");
+  assert.equal(
+    foldWithOffsets("admİn!", { mode: "compact_alnum", casefold: true }).text,
+    "admin",
+  );
+});
+
+test("the positional form still means no optional stage", () => {
+  assert.equal(foldWithOffsets("Straße", "minimal").text, "Straße");
+  assert.equal(foldWithOffsets("a  b", "minimal").text, "a  b");
+  assert.equal(foldWithOffsets("a-b", "compact_alnum").text, "ab");
+});
+
+test("a collapsed whitespace run reports its whole source through originEnds", () => {
+  const source = "a  b";
+  const folded = foldWithOffsets(source, { mode: "minimal", collapseWhitespace: true });
+  assert.equal(folded.text, "a b");
+  assert.deepEqual(folded.origins, [0, 1, 3]);
+  assert.deepEqual(folded.originEnds, [1, 3, 4]);
+  assert.deepEqual(unfoldSpans(folded, [[1, 2]]), [[1, 3]]);
+  assert.equal(source.slice(1, 3), "  ", "the mapped span is the whole source run");
+});
+
+test("a collapsed run never overwrites an astral scalar's own end", () => {
+  // "🔐  b" folds to "🔐 b": the emoji keeps its two-code-unit end and the
+  // retained space covers both source spaces.
+  const source = "🔐  b";
+  const folded = foldWithOffsets(source, { mode: "minimal", collapseWhitespace: true });
+  assert.equal(folded.text, "🔐 b");
+  assert.deepEqual(folded.origins, [0, 0, 2, 4]);
+  assert.deepEqual(folded.originEnds, [2, 2, 4, 5]);
+  assert.deepEqual(unfoldSpans(folded, [[2, 3]]), [[2, 4]]);
+  assert.equal(source.slice(2, 4), "  ", "the mapped span is the whole source run");
+});
+
+test("the options overload refuses unknown keys and non-boolean stages", () => {
+  refused("invalid_argument", () => foldWithOffsets("a", { mode: "minimal", caseFold: true }));
+  for (const invalid of [null, "yes", 1, 0]) {
+    for (const field of ["foldFullstop", "casefold", "collapseWhitespace", "foldTypographic"]) {
+      refused("invalid_argument", () => foldWithOffsets("a", { [field]: invalid }));
+    }
+  }
+  refused("invalid_argument", () => foldWithOffsets("a", { mode: 42 }));
+});
+
+test("the options overload refuses a non-object options argument", () => {
+  refused("invalid_argument", () => foldWithOffsets("abc", []));
+});
+
+test("the options overload cannot be mixed with positional arguments", () => {
+  refused("invalid_argument", () => foldWithOffsets("ab", { mode: "minimal" }, 1));
+  refused("invalid_argument", () =>
+    foldWithOffsets("ab", { mode: "minimal" }, undefined, true),
+  );
+});
+
+test("the options overload keeps the cap and the incompatible-option refusals", () => {
+  refused("char_limit_exceeded", () =>
+    foldWithOffsets("ab", { mode: "compact_alnum", maxChars: 1 }),
+  );
+  refused("invalid_argument", () =>
+    foldWithOffsets("a", { mode: "compact_alnum", collapseWhitespace: true }),
+  );
+  refused("invalid_argument", () =>
+    foldWithOffsets("a", { mode: "ascii_printable", foldTypographic: true }),
+  );
+  refused("invalid_argument", () =>
+    foldWithOffsets("a", { mode: "compact_alnum", foldFullstop: true }),
+  );
+});
+
 test("an NFKC expansion bomb aborts at maxChars", () => {
   const bomb = "\u{FDFA}"; // folds to 18 scalars
   assert.equal(foldWithOffsets(bomb, "nfkc_invisible", 18).utf16Length, 18);
@@ -1272,6 +1356,48 @@ test("lone surrogates in rule and family selections are refused before serializa
   ]) {
     refused("argument_not_utf8", call);
   }
+});
+
+test("foldWithOffsets and CompiledRedactor advertise the exact closed mode sets", () => {
+  const EXPECTED_REDACTOR_MODES = [
+    "nfkc_invisible",
+    "nfkc_default_ignorable",
+    "nfkc_renderless",
+    "renderless",
+    "default_ignorable",
+    "minimal",
+    "ascii_printable",
+  ];
+  const EXPECTED_FOLD_WITH_OFFSETS_MODES = [...EXPECTED_REDACTOR_MODES, "compact_alnum"];
+
+  const parseAdvertisedModes = (error) => {
+    const match = error.message.match(/mode must be one of \(([^)]+)\)/);
+    assert.ok(match, `expected advertised mode list in error message: ${error.message}`);
+    return [...match[1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
+  };
+
+  const foldModes = parseAdvertisedModes(
+    refused("invalid_mode", () => foldWithOffsets("x", "__not_a_mode__")),
+  );
+  assert.deepEqual(foldModes, EXPECTED_FOLD_WITH_OFFSETS_MODES);
+  for (const mode of foldModes) {
+    assert.equal(foldWithOffsets("a", mode).text, "a", `foldWithOffsets accepts ${mode}`);
+  }
+
+  withHandle(CompiledRedactor.fromRules([Rule.prefix("p", ["p-"])]), (redactor) => {
+    const redactorModes = parseAdvertisedModes(
+      refused("invalid_mode", () => redactor.containsFolded("x", "__not_a_mode__")),
+    );
+    assert.deepEqual(redactorModes, EXPECTED_REDACTOR_MODES);
+    for (const mode of redactorModes) {
+      assert.equal(redactor.containsFolded("a", mode), false, `redactor accepts ${mode}`);
+    }
+    const extraInFold = foldModes.filter((mode) => !redactorModes.includes(mode));
+    const extraInRedactor = redactorModes.filter((mode) => !foldModes.includes(mode));
+    assert.deepEqual(extraInFold, ["compact_alnum"]);
+    assert.deepEqual(extraInRedactor, []);
+    refused("invalid_mode", () => redactor.containsFolded("a", "compact_alnum"));
+  });
 });
 
 test("an unknown rule, mode or empty family selection is refused by name", () => {
