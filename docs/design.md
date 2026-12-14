@@ -9,8 +9,9 @@ think about, no stale cache.
 
 `CompiledLemmaDict` is one narrow exception; `CompiledPatterns` (a fixed
 pattern list compiled once), the redaction pair `CompiledRedactor` /
-`CompiledKeyMatcher` (a declarative rule spec compiled once), and
-`JsonRepairer` (a single-stream incremental JSON repairer) are the others. `tf_idf`, `bm25_rank`, and `apply_pipeline` accept an optional
+`CompiledKeyMatcher` (a declarative rule spec compiled once),
+`JsonRepairer` (a single-stream incremental JSON repairer), and the documents
+extra's `PdfDocument` are the others. `tf_idf`, `bm25_rank`, and `apply_pipeline` accept an optional
 caller-supplied `lemma_dict`: a
 `word -> lemma` map. A raw `dict[str, str]` is re-materialized into a Rust
 `HashMap` on every call, and for a realistic multi-thousand-entry lemma table
@@ -54,6 +55,13 @@ repairer for LLM token streams. Unlike the three compiled handles above,
 for one measured algorithmic cost: feeding a token stream chunk-by-chunk
 into whole-text `repair_json` is O(n²), whereas an incremental state machine
 keeps every `push` O(chunk) and total work linear across the stream.
+
+The fifth exception is the documents extra's `PdfDocument`. It keeps one
+parsed, validated, and unlocked PDF open so a multi-operation pipeline does
+not repeat that prologue for every read. The cached state is the document,
+its page count, and its security snapshot; extraction and inspection guards
+remain per call. Explicit `close()` and context-manager cleanup bound the
+handle's lifetime, and `tors.documents.aio` carries the awaitable twin.
 
 The random-generation family is the doctrine's strongest case, not an
 exception: even its entropy source is stateless. The unseeded spelling draws

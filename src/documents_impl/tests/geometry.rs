@@ -821,8 +821,8 @@ fn the_layout_spine_routes_and_refuses_like_the_geometry_spine() {
         "{err:?}"
     );
     // the pdf lane's malformed document is the typed whole-call
-    // refusal (the encrypted DOOR is pdf_impl::open's, shared by every
-    // probe, pinned on the geometry probe in pdf_impl's tests and on
+    // refusal (the encrypted DOOR is PdfDocumentHandle::open's, shared by
+    // every probe, pinned on the geometry probe in pdf_impl's tests and on
     // page_layout at the binding layer's encrypted-entries tuple)
     let err = page_layout(
         b"%PDF-1.4 garbage".to_vec(),

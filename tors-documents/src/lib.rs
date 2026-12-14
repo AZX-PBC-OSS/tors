@@ -69,7 +69,7 @@
 
 use std::borrow::Cow;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -8305,6 +8305,12 @@ impl From<tors::pdf_impl::PagesError> for PdfLaneError {
     }
 }
 
+impl From<tors::pdf_impl::PdfError> for PdfLaneError {
+    fn from(err: tors::pdf_impl::PdfError) -> Self {
+        PdfLaneError::Pdf(err)
+    }
+}
+
 /// [`PdfLaneError`] to the Python side: the engine arm keeps
 /// `pdf_error`'s mapping (`Io` → the matched `OSError` subclass,
 /// everything else "not a readable PDF" → `ValueError`), the selection arm
@@ -9117,6 +9123,439 @@ fn document_error(py: Python<'_>, err: DocumentError) -> PyResult<PyErr> {
     }
 }
 
+/// `tors.documents.PdfDocument`: a PDF opened once and read many times.
+///
+/// `PdfDocument.open(path=..., ...)` runs the standalone family's source,
+/// password, backend, and `max_bytes` validation plus the core's scans, parse,
+/// fail-closed encryption door, page-tree walk, and checked page count once.
+/// The fifteen read operations then run over that one open document: cached
+/// `page_count` and `security`, and the thirteen engine-backed calls
+/// (`classify`, `extract`, `link_uris`, `page_labels`, `page_markdown`,
+/// `page_text`, `to_markdown`, `to_text`, `page_geometry`, `page_layout`,
+/// `page_tables`, `page_images`, `page_text_chars`). Each engine-backed call
+/// releases the GIL and runs on the core's parser stack, exactly as its
+/// standalone twin does, and both paths share the core's per-page passes so
+/// their answers cannot drift.
+///
+/// Lifecycle: `closed` is safe after `close()`, `close()` is idempotent, and
+/// every read after close raises `ValueError("PdfDocument is closed")`. The
+/// class is a context manager (`with PdfDocument.open(...) as doc:`) whose
+/// `__exit__` closes and returns `None`.
+///
+/// Concurrency: the class holds the handle behind a `Mutex<Option<Arc<...>>>`.
+/// Readers briefly clone the `Arc` and never hold the lock across a read;
+/// `close()` takes the `Arc` out of the lock and drops it in a detached
+/// region, and the native `Drop` releases it off the GIL too, so a large
+/// document's final deallocation does not stall the interpreter.
+#[pyclass(frozen, module = "_tors_documents")]
+pub struct PdfDocument {
+    state: Mutex<Option<Arc<tors::pdf_impl::PdfDocumentHandle>>>,
+}
+
+/// The exact post-close refusal every read raises.
+fn closed_pdf_document() -> PyErr {
+    PyValueError::new_err("PdfDocument is closed")
+}
+
+/// Run one engine-backed handle method under the GIL release, moving the
+/// handle `Arc` into the detached job. Parser-stack containment is owned by
+/// `PdfDocumentHandle` itself.
+fn detached_pages<T>(
+    py: Python<'_>,
+    handle: Arc<tors::pdf_impl::PdfDocumentHandle>,
+    job: impl FnOnce(&tors::pdf_impl::PdfDocumentHandle) -> Result<T, tors::pdf_impl::PagesError> + Send,
+) -> PyResult<T>
+where
+    T: Send,
+{
+    py.detach(move || job(&handle))
+        .map_err(|err| pdf_lane_error(err.into()))
+}
+
+/// [`detached_pages`] for the two `PdfError`-returning reads.
+fn detached_pdf<T>(
+    py: Python<'_>,
+    handle: Arc<tors::pdf_impl::PdfDocumentHandle>,
+    job: impl FnOnce(&tors::pdf_impl::PdfDocumentHandle) -> Result<T, tors::pdf_impl::PdfError> + Send,
+) -> PyResult<T>
+where
+    T: Send,
+{
+    py.detach(move || job(&handle)).map_err(pdf_error)
+}
+
+impl PdfDocument {
+    /// The live handle, cloned out of the lock. The clone is the only work
+    /// under the lock; no engine call runs while it is held.
+    fn handle(&self) -> PyResult<Arc<tors::pdf_impl::PdfDocumentHandle>> {
+        self.state().clone().ok_or_else(closed_pdf_document)
+    }
+
+    /// The state lock, recovering a poisoned lock. The critical sections only
+    /// clone or take the `Option<Arc<...>>` and never panic, so a poisoned
+    /// lock still holds a consistent value; panicking on it would turn a
+    /// closed document into a confusing runtime error far from its cause.
+    fn state(&self) -> std::sync::MutexGuard<'_, Option<Arc<tors::pdf_impl::PdfDocumentHandle>>> {
+        match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+}
+
+impl Drop for PdfDocument {
+    fn drop(&mut self) {
+        let state = match self.state.get_mut() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(handle) = state.take() else {
+            return;
+        };
+        // Release the engine document off the GIL when the interpreter can be
+        // attached. `try_attach` returns `None` during GC traversal (where the
+        // GIL is held), interpreter shutdown, or on non-Python threads; in
+        // those cases the closure drops `handle` in place on the current thread.
+        let _ = Python::try_attach(|py| py.detach(move || drop(handle)));
+    }
+}
+
+#[pymethods]
+impl PdfDocument {
+    /// Open a PDF once for repeated reads.
+    ///
+    /// `open(path=None, data=None, password=None, backend="auto",
+    /// max_bytes=None) -> PdfDocument` (or `PdfDocument.open(data=...)`).
+    /// Exactly one of `path`/`data` is required, with the standalone family's
+    /// exact validation and its fail-closed door: a locked PDF raises here
+    /// (`ValueError`) unless `password` unlocks it, while `pdf_security`
+    /// remains the non-raising locked-state probe. `backend="anydoc"` is
+    /// refused before any work runs (this surface needs the per-page engine
+    /// anydoc's PDF lane does not expose).
+    #[staticmethod]
+    #[pyo3(signature = (
+        path = None,
+        data = None,
+        password = None,
+        backend = None,
+        max_bytes = None,
+    ))]
+    fn open(
+        py: Python<'_>,
+        path: Option<&Bound<'_, PyAny>>,
+        data: Option<&Bound<'_, PyAny>>,
+        password: Option<&Bound<'_, PyAny>>,
+        backend: Option<&Bound<'_, PyAny>>,
+        max_bytes: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let source = parse_source(path, data, "PdfDocument.open")?;
+        let password = parse_password(password)?;
+        let backend = parse_backend(backend)?;
+        if backend == Backend::Anydoc {
+            return Err(refuse_anydoc(
+                "the reusable PDF handle (its reader exposes whole-document markdown only)",
+            ));
+        }
+        let max_bytes = parse_max_bytes(max_bytes)?;
+        let handle = py
+            .detach(move || {
+                let bytes = source.into_bytes(max_bytes)?;
+                Ok(tors::pdf_impl::PdfDocumentHandle::open(
+                    bytes,
+                    password.as_deref(),
+                )?)
+            })
+            .map_err(pdf_lane_error)?;
+        Ok(Self {
+            state: Mutex::new(Some(Arc::new(handle))),
+        })
+    }
+
+    /// Whether the document has been closed. Safe to read after close.
+    #[getter]
+    fn closed(&self) -> bool {
+        self.state().is_none()
+    }
+
+    /// The document's physical page count, cached at open. `O(1)`, no parser
+    /// thread. Raises `ValueError("PdfDocument is closed")` after close.
+    #[getter]
+    fn page_count(&self) -> PyResult<usize> {
+        Ok(self.handle()?.page_count())
+    }
+
+    /// The security snapshot captured at open: the same four fields
+    /// `pdf_security` reports, with the empty-password result read before any
+    /// supplied attempt. `O(1)`, no parser thread; raises
+    /// `ValueError("PdfDocument is closed")` after close.
+    fn security(&self) -> PyResult<PdfSecurity> {
+        Ok(pdf_security_inner(self.handle()?.security()))
+    }
+
+    /// Close the document. Idempotent: a second call is a no-op. The engine
+    /// document is released off the GIL, never while the state lock is held.
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        let taken = { self.state().take() };
+        if let Some(handle) = taken {
+            py.detach(move || drop(handle));
+        }
+        Ok(())
+    }
+
+    /// Enter the context manager. Raises `ValueError("PdfDocument is
+    /// closed")` on a closed document; returns the document itself.
+    fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
+        if slf.closed() {
+            return Err(closed_pdf_document());
+        }
+        Ok(slf)
+    }
+
+    /// Leave the context manager: closes the document and returns `None`
+    /// (never suppresses an exception).
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_value: Option<&Bound<'_, PyAny>>,
+        _traceback: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        self.close(py)
+    }
+
+    /// A bounded repr: the page count while open, `closed=True` after close.
+    fn __repr__(&self) -> String {
+        let page_count = self.state().as_ref().map(|handle| handle.page_count());
+        match page_count {
+            Some(count) => format!("PdfDocument(page_count={count}, closed=False)"),
+            None => "PdfDocument(closed=True)".to_string(),
+        }
+    }
+
+    /// The text-vs-image preflight over the whole document or a `pages=`
+    /// selection. Same options and answer as `pdf_classify`.
+    #[pyo3(signature = (
+        treat_invisible_text_as_scanned = None,
+        pages = None,
+        max_pages = None,
+    ))]
+    fn classify(
+        &self,
+        py: Python<'_>,
+        #[pyo3(from_py_with = preserve_explicit_none)] treat_invisible_text_as_scanned: Option<
+            &Bound<'_, PyAny>,
+        >,
+        pages: Option<&Bound<'_, PyAny>>,
+        max_pages: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PdfClassification> {
+        let handle = self.handle()?;
+        let invisible_text_policy =
+            if parse_treat_invisible_text_as_scanned(treat_invisible_text_as_scanned)? {
+                tors::pdf_impl::InvisibleTextPolicy::Reocr
+            } else {
+                tors::pdf_impl::InvisibleTextPolicy::UseExisting
+            };
+        let pages = parse_pages(pages)?;
+        let max_pages = parse_max_pages(max_pages)?;
+        let classification = detached_pages(py, handle, move |handle| {
+            handle.classify(
+                pages.as_deref(),
+                tors::pdf_impl::ClassifyOptions::new(invisible_text_policy),
+                max_pages,
+            )
+        })?;
+        Ok(PdfClassification {
+            page_count: classification.page_count,
+            pages_needing_ocr: classification.pages_needing_ocr,
+            pages: classification.pages,
+        })
+    }
+
+    /// Per-page plain text plus the whole-document markdown. Same options and
+    /// answer as `pdf_extract`.
+    #[pyo3(signature = (layout = None, max_pages = None))]
+    fn extract(
+        &self,
+        py: Python<'_>,
+        #[pyo3(from_py_with = preserve_explicit_none)] layout: Option<&Bound<'_, PyAny>>,
+        max_pages: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Vec<String>, String)> {
+        let handle = self.handle()?;
+        let options = tors::pdf_impl::PdfTextOptions::new(parse_text_layout(layout)?);
+        let max_pages = parse_max_pages(max_pages)?;
+        let extracted =
+            detached_pages(py, handle, move |handle| handle.extract(options, max_pages))?;
+        Ok((extracted.pages, extracted.markdown))
+    }
+
+    /// The `/Link` URI actions, one list per page. Same answer as
+    /// `pdf_link_uris`.
+    fn link_uris(&self, py: Python<'_>) -> PyResult<Vec<Vec<String>>> {
+        detached_pdf(py, self.handle()?, |handle| handle.link_uris())
+    }
+
+    /// The display label a reader shows per page. Same answer as
+    /// `pdf_page_labels`.
+    fn page_labels(&self, py: Python<'_>) -> PyResult<Vec<Option<String>>> {
+        detached_pdf(py, self.handle()?, |handle| handle.page_labels())
+    }
+
+    /// One GFM markdown string per selected page (`pdf_page_markdown`'s
+    /// answer).
+    #[pyo3(signature = (pages = None, max_pages = None))]
+    fn page_markdown(
+        &self,
+        py: Python<'_>,
+        pages: Option<&Bound<'_, PyAny>>,
+        max_pages: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<String>> {
+        let handle = self.handle()?;
+        let pages = parse_pages(pages)?;
+        let max_pages = parse_max_pages(max_pages)?;
+        detached_pages(py, handle, move |handle| {
+            handle.page_markdown(pages.as_deref(), max_pages)
+        })
+    }
+
+    /// One plain-text string per selected page (`pdf_page_text`'s answer).
+    #[pyo3(signature = (pages = None, layout = None, max_pages = None))]
+    fn page_text(
+        &self,
+        py: Python<'_>,
+        pages: Option<&Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = preserve_explicit_none)] layout: Option<&Bound<'_, PyAny>>,
+        max_pages: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<String>> {
+        let handle = self.handle()?;
+        let pages = parse_pages(pages)?;
+        let options = tors::pdf_impl::PdfTextOptions::new(parse_text_layout(layout)?);
+        let max_pages = parse_max_pages(max_pages)?;
+        detached_pages(py, handle, move |handle| {
+            handle.page_text(pages.as_deref(), options, max_pages)
+        })
+    }
+
+    /// The selected pages' markdown joined with the document separator
+    /// (`to_markdown`'s PDF answer).
+    #[pyo3(signature = (pages = None))]
+    fn to_markdown(&self, py: Python<'_>, pages: Option<&Bound<'_, PyAny>>) -> PyResult<String> {
+        let handle = self.handle()?;
+        let pages = parse_pages(pages)?;
+        detached_pages(py, handle, move |handle| {
+            handle.to_markdown(pages.as_deref())
+        })
+    }
+
+    /// The same markdown normalized to plain text (`to_text`'s PDF answer).
+    #[pyo3(signature = (pages = None))]
+    fn to_text(&self, py: Python<'_>, pages: Option<&Bound<'_, PyAny>>) -> PyResult<String> {
+        let handle = self.handle()?;
+        let pages = parse_pages(pages)?;
+        detached_pages(py, handle, move |handle| handle.to_text(pages.as_deref()))
+    }
+
+    /// Every page's declared render box (`page_geometry`'s PDF answer).
+    #[pyo3(signature = (max_pages = None))]
+    fn page_geometry(
+        &self,
+        py: Python<'_>,
+        max_pages: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<Option<PageGeometry>>> {
+        let handle = self.handle()?;
+        let max_pages = parse_max_pages(max_pages)?;
+        let entries = detached_pages(py, handle, move |handle| handle.page_geometry(max_pages))?;
+        Ok(entries
+            .into_iter()
+            .map(|entry| {
+                entry.map(|box_| PageGeometry {
+                    inner: documents_impl::PageGeometry::from_page_box(box_),
+                })
+            })
+            .collect())
+    }
+
+    /// Every selected page's layout with its column analysis
+    /// (`page_layout`'s PDF answer).
+    #[pyo3(signature = (pages = None, max_pages = None))]
+    fn page_layout(
+        &self,
+        py: Python<'_>,
+        pages: Option<&Bound<'_, PyAny>>,
+        max_pages: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<PageLayout>> {
+        let handle = self.handle()?;
+        let pages = parse_pages(pages)?;
+        let max_pages = parse_max_pages(max_pages)?;
+        let entries = detached_pages(py, handle, move |handle| {
+            handle.page_layout_with_analysis(pages.as_deref(), "pdf", max_pages)
+        })?;
+        Ok(entries
+            .into_iter()
+            .map(|inner| PageLayout { inner })
+            .collect())
+    }
+
+    /// Every selected page's table boxes (`page_tables`' PDF answer).
+    #[pyo3(signature = (pages = None))]
+    fn page_tables(
+        &self,
+        py: Python<'_>,
+        pages: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<PageTables>> {
+        let handle = self.handle()?;
+        let pages = parse_pages(pages)?;
+        let entries = detached_pages(py, handle, move |handle| {
+            handle.page_tables(pages.as_deref(), "pdf")
+        })?;
+        Ok(entries
+            .into_iter()
+            .map(|inner| PageTables { inner })
+            .collect())
+    }
+
+    /// Every selected page's image entries (`page_images`' PDF answer).
+    #[pyo3(signature = (pages = None, decode = None, max_image_bytes = None))]
+    fn page_images(
+        &self,
+        py: Python<'_>,
+        pages: Option<&Bound<'_, PyAny>>,
+        decode: Option<&Bound<'_, PyAny>>,
+        max_image_bytes: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<PageImagesData>> {
+        let handle = self.handle()?;
+        let pages = parse_pages(pages)?;
+        let decode = parse_image_decode(decode)?;
+        let max_image_bytes = parse_max_image_bytes(max_image_bytes)?;
+        let entries = detached_pages(py, handle, move |handle| {
+            handle.page_images(pages.as_deref(), "pdf", decode, max_image_bytes)
+        })?;
+        Ok(entries
+            .into_iter()
+            .map(|entry| PageImagesData {
+                inner: Arc::new(SharedPageImages::from(entry)),
+            })
+            .collect())
+    }
+
+    /// Every selected page's character boxes (`page_text_chars`' PDF answer).
+    #[pyo3(signature = (pages = None))]
+    fn page_text_chars(
+        &self,
+        py: Python<'_>,
+        pages: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<PageCharsData>> {
+        let handle = self.handle()?;
+        let pages = parse_pages(pages)?;
+        let entries = detached_pages(py, handle, move |handle| {
+            handle.page_text_chars(pages.as_deref(), "pdf")
+        })?;
+        Ok(entries
+            .into_iter()
+            .map(|inner| PageCharsData { inner })
+            .collect())
+    }
+}
+
 #[pymodule]
 fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // The wheel's version, baked from this crate's Cargo.toml at build
@@ -9149,6 +9588,7 @@ fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TextChar>()?;
     m.add_class::<PdfSecurity>()?;
     m.add_class::<PdfPermissions>()?;
+    m.add_class::<PdfDocument>()?;
     m.add_class::<DocumentStructure>()?;
     m.add_class::<DocxStructure>()?;
     m.add_class::<DocxBlock>()?;

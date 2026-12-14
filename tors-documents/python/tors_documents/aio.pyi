@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
+from contextlib import AbstractAsyncContextManager
 from typing import Literal
 
 from tors_documents import (
@@ -207,3 +208,86 @@ async def document_structure(
     max_bytes: int | None = ...,
     max_cell_chars: int | None = ...,
 ) -> DocumentStructure: ...
+
+class AsyncPdfDocument:
+    """A ``PdfDocument`` with awaitable reads.
+
+    ``closed`` and ``page_count`` are synchronous ``O(1)`` properties;
+    ``security()`` is async for parity but never hops to a thread; ``open``,
+    ``aclose``, and the thirteen engine-backed reads run in
+    ``asyncio.to_thread`` (``to_markdown`` and ``to_text`` return ``str``
+    directly rather than ``(Format, str)`` because the handle is already a
+    PDF). ``aclose()`` is cancellation-safe (it awaits the thread hop rather
+    than closing on the loop thread), and early close (including via
+    ``open_pdf``'s ``finally``) is safe because abandoned in-flight reads
+    retain their own handle reference and finish cleanly."""
+
+    @classmethod
+    async def open(
+        cls,
+        path: str | os.PathLike[str] | None = ...,
+        data: bytes | None = ...,
+        password: str | None = ...,
+        backend: Backend | str = ...,
+        max_bytes: int | None = ...,
+    ) -> AsyncPdfDocument: ...
+    @property
+    def closed(self) -> bool: ...
+    @property
+    def page_count(self) -> int: ...
+    async def security(self) -> PdfSecurity: ...
+    async def aclose(self) -> None: ...
+    async def classify(
+        self,
+        treat_invisible_text_as_scanned: bool = ...,
+        pages: int | list[int] | tuple[int, int] | None = ...,
+        max_pages: int | None = ...,
+    ) -> PdfClassification: ...
+    async def extract(
+        self,
+        layout: Literal["raw", "visual", "paragraphs"] = ...,
+        max_pages: int | None = ...,
+    ) -> tuple[list[str], str]: ...
+    async def link_uris(self) -> list[list[str]]: ...
+    async def page_labels(self) -> list[str | None]: ...
+    async def page_markdown(
+        self,
+        pages: int | list[int] | tuple[int, int] | None = ...,
+        max_pages: int | None = ...,
+    ) -> list[str]: ...
+    async def page_text(
+        self,
+        pages: int | list[int] | tuple[int, int] | None = ...,
+        layout: Literal["raw", "visual", "paragraphs"] = ...,
+        max_pages: int | None = ...,
+    ) -> list[str]: ...
+    async def to_markdown(
+        self, pages: int | list[int] | tuple[int, int] | None = ...
+    ) -> str: ...
+    async def to_text(self, pages: int | list[int] | tuple[int, int] | None = ...) -> str: ...
+    async def page_geometry(self, max_pages: int | None = ...) -> list[PageGeometry | None]: ...
+    async def page_layout(
+        self,
+        pages: int | list[int] | tuple[int, int] | None = ...,
+        max_pages: int | None = ...,
+    ) -> list[PageLayout]: ...
+    async def page_tables(
+        self, pages: int | list[int] | tuple[int, int] | None = ...
+    ) -> list[PageTables]: ...
+    async def page_images(
+        self,
+        pages: int | list[int] | tuple[int, int] | None = ...,
+        decode: Literal["container", "pixels"] | None = ...,
+        max_image_bytes: int | None = ...,
+    ) -> list[PageImagesData]: ...
+    async def page_text_chars(
+        self, pages: int | list[int] | tuple[int, int] | None = ...
+    ) -> list[PageCharsData]: ...
+
+def open_pdf(
+    path: str | os.PathLike[str] | None = ...,
+    data: bytes | None = ...,
+    password: str | None = ...,
+    backend: Backend | str = ...,
+    max_bytes: int | None = ...,
+) -> AbstractAsyncContextManager[AsyncPdfDocument]: ...

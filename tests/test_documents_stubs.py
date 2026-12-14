@@ -297,6 +297,58 @@ def test_the_payload_stub_enums_carry_the_live_members() -> None:
         )
 
 
+def _stub_classes(path: Path) -> dict[str, ast.ClassDef]:
+    """The pyi's top-level class defs, by name."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    return {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+
+
+def _assert_stub_signature_matches_live(
+    qualname: str,
+    stub_fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    live_fn: Callable[..., Any],
+) -> None:
+    """Assert parameter names/kinds/defaults/annotations, return annotation,
+    and coroutine-ness agree between a stub def and its live Python callable."""
+    stub_params = _stub_params(stub_fn)
+    live_params, live_return = _live_signature(live_fn)
+    assert [p[:2] for p in stub_params] == [p[:2] for p in live_params], (
+        f"{qualname}: the stub's parameters (names in order, kinds) drifted from "
+        f"the live function: stub {[p[:2] for p in stub_params]} vs live "
+        f"{[p[:2] for p in live_params]}"
+    )
+    for stub_p, live_p in zip(stub_params, live_params, strict=True):
+        assert _default_agrees(stub_p[2], live_p[2]), (
+            f"{qualname}: default for {stub_p[0]} drifted: stub {stub_p[2]!r} vs live {live_p[2]!r}"
+        )
+        assert stub_p[3] == live_p[3], (
+            f"{qualname}: annotation for {stub_p[0]} drifted: stub {stub_p[3]!r} "
+            f"vs live {live_p[3]!r}"
+        )
+    assert _annotation(stub_fn.returns) == live_return, (
+        f"{qualname}: return annotation drifted: stub {_annotation(stub_fn.returns)!r} "
+        f"vs live {live_return!r}"
+    )
+    stub_async = isinstance(stub_fn, ast.AsyncFunctionDef)
+    live_async = inspect.iscoroutinefunction(live_fn)
+    assert stub_async == live_async, (
+        f"{qualname}: coroutine-ness drifted: stub async={stub_async} vs live async={live_async}"
+    )
+
+
+def _stub_member_kind(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    """Classify a stub class method/property by its decorator."""
+    decorators = [ast.unparse(dec) for dec in node.decorator_list]
+    if "staticmethod" in decorators:
+        return "staticmethod"
+    if "classmethod" in decorators:
+        return "classmethod"
+    if "property" in decorators:
+        return "property"
+    assert not decorators, f"{node.name}: unsupported stub decorators {decorators!r}"
+    return "method"
+
+
 @pytest.mark.parametrize(
     ("stub", "module"),
     [(_PAYLOAD_STUB, tors_documents), (_PAYLOAD_AIO_STUB, payload_aio)],
@@ -316,25 +368,69 @@ def test_every_payload_stub_signature_matches_the_live_typed_function(
     for name, stub_fn in _stub_functions(stub).items():
         live_fn = getattr(module, name, None)
         assert live_fn is not None, f"{name}: stubbed but absent from the live {module.__name__}"
-        stub_params = _stub_params(stub_fn)
-        live_params, live_return = _live_signature(live_fn)
-        assert [p[:2] for p in stub_params] == [p[:2] for p in live_params], (
-            f"{name}: the stub's parameters (names in order, kinds) drifted from "
-            f"the live function: stub {[p[:2] for p in stub_params]} vs live "
-            f"{[p[:2] for p in live_params]}"
+        _assert_stub_signature_matches_live(name, stub_fn, live_fn)
+
+
+@pytest.mark.parametrize(
+    ("stub", "module", "class_name"),
+    [
+        (_PAYLOAD_STUB, tors_documents, "PdfDocument"),
+        (_PAYLOAD_AIO_STUB, payload_aio, "AsyncPdfDocument"),
+    ],
+    ids=["PdfDocument", "AsyncPdfDocument"],
+)
+def test_every_stubbed_python_class_matches_its_live_methods_and_properties(
+    stub: Path, module: ModuleType, class_name: str
+) -> None:
+    """Pure-Python wrapper classes in the payload stubs must match their live
+    methods, properties, descriptors, coroutine-ness, and annotations on every
+    axis, and no public non-dunder attribute on the live class may be missing
+    from the stub."""
+    stub_cls = _stub_classes(stub)[class_name]
+    live_cls = getattr(module, class_name)
+
+    stub_members: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {
+        stmt.name: stmt
+        for stmt in stub_cls.body
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    assert stub_members, f"{class_name}: no stubbed members parsed"
+
+    live_public = {
+        name for name in live_cls.__dict__ if not name.startswith("_")
+    }
+    stub_public = {name for name in stub_members if not name.startswith("_")}
+    assert stub_public == live_public, (
+        f"{class_name}: public class surface drifted from stub: "
+        f"missing from stub {sorted(live_public - stub_public)}; "
+        f"stale in stub {sorted(stub_public - live_public)}"
+    )
+
+    for name, stub_fn in stub_members.items():
+        qualname = f"{class_name}.{name}"
+        assert name in live_cls.__dict__, (
+            f"{qualname}: stubbed but absent from live {class_name}.__dict__"
         )
-        for stub_p, live_p in zip(stub_params, live_params, strict=True):
-            assert _default_agrees(stub_p[2], live_p[2]), (
-                f"{name}: default for {stub_p[0]} drifted: stub {stub_p[2]!r} vs live {live_p[2]!r}"
+        raw = live_cls.__dict__[name]
+        expected_kind = _stub_member_kind(stub_fn)
+        if expected_kind == "staticmethod":
+            assert isinstance(raw, staticmethod), (
+                f"{qualname}: expected staticmethod, got {type(raw)!r}"
             )
-            assert stub_p[3] == live_p[3], (
-                f"{name}: annotation for {stub_p[0]} drifted: stub {stub_p[3]!r} "
-                f"vs live {live_p[3]!r}"
+            live_fn = raw.__func__
+        elif expected_kind == "classmethod":
+            assert isinstance(raw, classmethod), (
+                f"{qualname}: expected classmethod, got {type(raw)!r}"
             )
-        assert _annotation(stub_fn.returns) == live_return, (
-            f"{name}: return annotation drifted: stub {_annotation(stub_fn.returns)!r} "
-            f"vs live {live_return!r}"
-        )
+            live_fn = raw.__func__
+        elif expected_kind == "property":
+            assert isinstance(raw, property), f"{qualname}: expected property, got {type(raw)!r}"
+            assert raw.fget is not None, f"{qualname}: property has no getter"
+            live_fn = raw.fget
+        else:
+            assert inspect.isfunction(raw), f"{qualname}: expected plain method, got {type(raw)!r}"
+            live_fn = raw
+        _assert_stub_signature_matches_live(qualname, stub_fn, live_fn)
 
 
 # --- the shim stubs vs the payload stubs (the mirror) ----------------------------
@@ -377,12 +473,19 @@ def test_sniff_appears_in_both_package_and_both_aio_stubs() -> None:
         assert "sniff" in _stub_functions(stub), f"{stub}: sniff missing"
 
 
+# The aio module carries the sync functions' awaitable twins plus the
+# async-only handle surface: the class itself and the open_pdf context
+# manager (a context manager is not a coroutine function).
+_ASYNC_ONLY_AIO_SURFACE = {"AsyncPdfDocument", "open_pdf"}
+
+
 def test_every_sync_function_has_an_aio_twin() -> None:
     """Derive the required async surface directly from the live sync
     exports rather than trusting ``aio.__all__`` to stay in sync by hand:
     every public function in ``tors_documents.__all__`` must appear as a
     coroutine twin in both ``tors_documents.aio.__all__`` and
-    ``tors.documents.aio.__all__``."""
+    ``tors.documents.aio.__all__``, alongside the async-only handle
+    surface's two names."""
     from tors.documents import aio as shim_aio
 
     sync_functions = {
@@ -391,22 +494,28 @@ def test_every_sync_function_has_an_aio_twin() -> None:
         if inspect.isfunction(getattr(tors_documents, name))
     }
     assert sync_functions, "expected live sync functions on tors_documents"
-    expected_aio = sync_functions
+    expected_aio = sync_functions | _ASYNC_ONLY_AIO_SURFACE
     assert set(payload_aio.__all__) == expected_aio, (
-        f"tors_documents.aio.__all__ drifted from sync functions: "
+        f"tors_documents.aio.__all__ drifted from the expected async surface: "
         f"missing {sorted(expected_aio - set(payload_aio.__all__))}; "
         f"extra {sorted(set(payload_aio.__all__) - expected_aio)}"
     )
     assert set(shim_aio.__all__) == expected_aio, (
-        f"tors.documents.aio.__all__ drifted from sync functions: "
+        f"tors.documents.aio.__all__ drifted from the expected async surface: "
         f"missing {sorted(expected_aio - set(shim_aio.__all__))}; "
         f"extra {sorted(set(shim_aio.__all__) - expected_aio)}"
     )
     for mod in (payload_aio, shim_aio):
-        for name in expected_aio:
+        for name in sync_functions:
             assert inspect.iscoroutinefunction(getattr(mod, name)), (
                 f"{mod.__name__}.{name} must be an async coroutine function"
             )
+        assert inspect.isclass(mod.AsyncPdfDocument), (
+            f"{mod.__name__}.AsyncPdfDocument must be a class"
+        )
+        assert callable(mod.open_pdf), (
+            f"{mod.__name__}.open_pdf must be the async context manager"
+        )
 
 
 # --- the PageGeometry getter pin --------------------------------------------------

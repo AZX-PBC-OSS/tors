@@ -147,7 +147,11 @@ for `sniff` and `has_macros`, the `path=` lane opens a file and seeks through
 container metadata while the `data=` lane is a bounded in-memory pass wrapped
 for surface symmetry (on small in-memory payloads the thread hop can exceed
 the native pass, so call the sync spellings directly in tight in-memory
-loops). See
+loops). It also carries the reusable PDF handle's awaitable form:
+`AsyncPdfDocument`, whose `open` and thirteen engine-backed reads hop to a
+thread while `closed` and `page_count` stay synchronous `O(1)` properties and
+`security()` is the cached snapshot, plus `open_pdf(...)` as its async context
+manager. See
 [`tors.documents.aio`](api.md#torsdocumentsaio) for the cancellation
 semantics, which are this module's and stated there in full.
 
