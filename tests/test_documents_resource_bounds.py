@@ -85,6 +85,7 @@ from documents import (
     generate_msg_with_attachment,
     generate_pdf_layout_gradient_images,
     generate_pdf_pages,
+    generate_pptx_shared_leaves,
     generate_xlsx_inline_text,
     generate_xlsx_shared_text,
     pdf_from_objects,
@@ -441,8 +442,8 @@ def _assert_refused_or_bounded(done: subprocess.CompletedProcess[str], detail: s
         peak = _hwm_kb(done.stdout)
         assert peak < _BOMB_RSS_CAP_KB, (
             f"the oxide lane converted the zip bomb ({detail}) at {peak} kB peak "
-            f"RSS (measured pre-fix: ~2.1e6 kB, ~3,600x the input); the total "
-            f"decompressed across parts must be capped: refuse with a ValueError "
+            f"RSS (measured pre-fix: ~2.1e6 kB, ~3,600x the input); the "
+            f"decompressed bytes across parts must be capped: refuse with a ValueError "
             f"naming the ceiling/max_bytes, or bound the conversion:\n{report}"
         )
     else:
@@ -456,28 +457,28 @@ def _assert_refused_or_bounded(done: subprocess.CompletedProcess[str], detail: s
 
 
 class TestOxideLaneBoundsTotalDecompression:
-    """Bounded total decompression and typed refusal on the oxide lane: a
+    """Bounded decompression and typed refusal on the oxide lane: a
     sub-MiB OOXML archive must not expand into gigabytes of resident memory.
-    office_oxide 0.1.17's own package-wide cap is 2 GiB, and the 32 MiB
-    input ceiling checks only compressed bytes, so the oxide seam applies a
-    stricter 512 MiB ceiling across all parts (pre-inflation on declared
-    sizes and streamed during inflation when declared sizes lie). Each case
-    must either raise a catchable ValueError naming the ceiling/max_bytes or
-    finish under the
+    The seam audits every container before the engine parses it, under one
+    policy: 100,000 entries, 128 MiB for one part, 512 MiB across all parts,
+    and a 1,000x inflate ratio above a 16 MiB floor (pre-inflation on
+    declared sizes, then streamed during inflation when declared sizes lie).
+    Each case must either raise a catchable ValueError naming the
+    ceiling/max_bytes or finish under the
     400 MiB RSS cap, never dying by signal (SIGABRT/SIGKILL). The anydoc
-    control refuses the same bomb pre-decompression via its 128 MiB per-entry
-    cap."""
+    control is refused by the seam on the same numbers, in that engine's own
+    `resource limit exceeded` wording."""
 
     def test_two_part_bomb_is_refused_or_bounded(self, tmp_path: Path) -> None:
-        """600 MiB total across two honest 300 MiB parts (each far under
-        the 512 MiB per-part cap, so that cap cannot fire): the total is
-        what must be refused or bounded."""
+        """600 MiB total across two honest 300 MiB parts: each part is past
+        the 128 MiB per-part ceiling, so the seam refuses the container on
+        the declared sizes before a byte inflates."""
         path = tmp_path / "bomb_2x300h.docx"
         _zip_bomb_docx(path, [("word/document.xml", 300), ("word/header1.xml", 300)])
         assert path.stat().st_size < 1024 * 1024, "the fixture lost the bomb shape"
         done = _run_subprocess(_OXIDE_BOMB_CHILD, str(path), "oxide", timeout=60.0)
         _assert_refused_or_bounded(
-            done, "two honest 300 MiB parts, 600 MiB total, each under the 512 MiB per-part cap"
+            done, "two honest 300 MiB parts, 600 MiB total, each past the 128 MiB per-part ceiling"
         )
 
     def test_declared_size_lies_are_not_trusted(self, tmp_path: Path) -> None:
@@ -505,12 +506,12 @@ class TestOxideLaneBoundsTotalDecompression:
             "sums cannot see this bomb",
         )
 
-    def test_the_anydoc_lane_stays_the_bounded_control(self, tmp_path: Path) -> None:
+    def test_the_anydoc_lane_refuses_the_same_bomb_at_the_seam(self, tmp_path: Path) -> None:
         """The control that must not regress: the same bomb on the auto
-        lane (docx -> anydoc) is refused pre-decompression by the engine's
-        128 MiB per-entry cap (instant, ~20 MiB RSS on this tree, naming
-        the cap). If
-        this ever converts, the anydoc lane lost its own caps."""
+        lane (docx -> anydoc) is refused by the seam's audit before anydoc
+        opens it, in that engine's pinned vocabulary (its per-entry limit
+        name). If
+        this ever converts, the anydoc lane lost its guard."""
         path = tmp_path / "bomb_control.docx"
         _zip_bomb_docx(path, [("word/document.xml", 300), ("word/header1.xml", 300)])
         done = _run_subprocess(_OXIDE_BOMB_CHILD, str(path), "auto", timeout=60.0)
@@ -547,7 +548,7 @@ class TestPositiveControls:
             f"(measured ~21,000 kB on this tree, only ~1-2 MB over the "
             f"child's import baseline, so the 150,000 kB gate is ~7x "
             f"above it: room for box-to-box baseline variance, still "
-            f"catches any fix that buffers at the 512 MiB ceiling's "
+            f"catches any fix that buffers at the decompression ceiling's "
             f"scale); the cap machinery is taxing legit input:\n{report}"
         )
 
@@ -1602,7 +1603,7 @@ class TestHtmlTitleTranscodeStaysBounded:
 
 # --- shared getter access and retained-leaf lifetimes ------------------------
 
-# Every entry of the four payload fixtures below owns `_SHARED_VIEW_TEXT`
+# Every entry of the five payload fixtures below owns `_SHARED_VIEW_TEXT`
 # (~8 KiB), so one payload is ~8 MiB and the docx's is ~24 MiB (its paragraph
 # repeats the links' text in its own block text): a getter that copies the
 # payload per access costs one payload per read, which is what the access bound
@@ -1629,6 +1630,7 @@ _SHARED_VIEW_FIXTURES = {
     ),
     "xlsx": lambda: generate_xlsx_inline_text(_SHARED_VIEW_TEXT, _SHARED_VIEW_ENTRIES),
     "docx": lambda: generate_docx_shared_leaves(_SHARED_VIEW_ENTRIES, _SHARED_VIEW_TEXT),
+    "pptx": lambda: generate_pptx_shared_leaves(_SHARED_VIEW_ENTRIES, _SHARED_VIEW_TEXT),
     "html": lambda: generate_html_shared_leaves(_SHARED_VIEW_ENTRIES, _SHARED_VIEW_TEXT),
 }
 
@@ -1641,6 +1643,8 @@ _RETAINED_LEAF_FAMILIES = {
     "docx-cell": "docx",
     "docx-link": "docx",
     "docx-image": "docx",
+    "pptx-paragraph": "pptx",
+    "pptx-cell": "pptx",
     "html-grid-cell": "html",
     "html-annotation": "html",
 }
@@ -1663,6 +1667,9 @@ elif family == "xlsx":
 elif family == "docx":
     payload = document_structure(data=data).payload
     read = lambda: payload.blocks
+elif family == "pptx":
+    payload = document_structure(data=data).payload
+    read = lambda: payload.slides
 elif family == "html":
     payload = document_structure(data=data).payload
     read = lambda: payload.nodes
@@ -1720,6 +1727,18 @@ def extract_leaf():
         leaf = block.images[0]
         assert (leaf.relationship_id, leaf.file_ext) == ("rId9", "png")
         return leaf
+    if family == "pptx-paragraph":
+        shape = next(shape for shape in payload.slides[0].shapes if shape.paragraphs)
+        leaf = shape.paragraphs[0]
+        assert leaf.text.startswith(marker)
+        return leaf
+    if family == "pptx-cell":
+        shape = next(
+            shape for shape in payload.slides[0].shapes if shape.table is not None
+        )
+        leaf = shape.table.cells[0]
+        assert leaf.text.startswith(marker)
+        return leaf
     if family == "html-grid-cell":
         node = next(node for node in payload.nodes if node.grid is not None)
         leaf = node.grid.cells[0]
@@ -1768,8 +1787,14 @@ class TestSharedViewsDoNotCopyPayloads:
 
     @pytest.mark.parametrize(
         ("family", "units"),
-        [("page-images", _SHARED_VIEW_IMAGE_COUNT), ("xlsx", 1), ("docx", 2), ("html", 2)],
-        ids=["page-images", "xlsx-sheets", "docx-blocks", "html-nodes"],
+        [
+            ("page-images", _SHARED_VIEW_IMAGE_COUNT),
+            ("xlsx", 1),
+            ("docx", 2),
+            ("pptx", 1),
+            ("html", 2),
+        ],
+        ids=["page-images", "xlsx-sheets", "docx-blocks", "pptx-slides", "html-nodes"],
     )
     def test_repeated_getter_access_stays_bounded(
         self, family: str, units: int, tmp_path: Path
@@ -1853,12 +1878,27 @@ class TestReprStaysBounded:
         assert sys.getsizeof(rendered) < 1_000, sys.getsizeof(rendered)
 
     def test_large_structure_reprs_allocate_only_the_preview(self) -> None:
-        """A 2,000-block docx and a 2,000-node html tree repr in a few hundred
-        bytes each, with exact remainder counts."""
+        """A 2,000-block docx, a 2,000-node html tree, and a 2,000-shape pptx
+        slide repr in bounded space with exact remainder counts, and a long
+        pptx paragraph reprs as a bounded preview."""
         docx = document_structure(data=generate_docx_blocks(2000)).payload
         html = document_structure(data=generate_html_nodes(2000)).payload
+        pptx = document_structure(data=generate_pptx_shared_leaves(1999, "brief")).payload
         assert len(docx.blocks) == 2000 and len(html.nodes) == 2000
+        assert len(pptx.slides) == 1 and len(pptx.slides[0].shapes) == 2000
         for payload in (docx, html):
             rendered = repr(payload)
             assert ", … 1997 more]" in rendered, rendered
             assert sys.getsizeof(rendered) < 20_000, sys.getsizeof(rendered)
+        pptx_rendered = repr(pptx)
+        assert ", … 1997 more]" in pptx_rendered, pptx_rendered
+        assert sys.getsizeof(pptx_rendered) < 20_000, sys.getsizeof(pptx_rendered)
+
+        long_pptx = document_structure(
+            data=generate_pptx_shared_leaves(1, "x" * 100_000)
+        ).payload
+        long_paragraph = long_pptx.slides[0].shapes[1].paragraphs[0]
+        assert len(long_paragraph.text) == 100_000
+        for obj in (long_pptx, long_pptx.slides[0], long_paragraph):
+            rendered = repr(obj)
+            assert sys.getsizeof(rendered) < 20_000, (type(obj).__name__, sys.getsizeof(rendered))

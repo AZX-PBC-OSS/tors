@@ -8,9 +8,10 @@ use std::sync::Arc;
 
 use crate::xlsx_temporal;
 
+use super::budget::{Admission, StructureBudget, cap_text};
 use super::{
-    DEFAULT_XLSX_CELL_CHARS, MAX_STRUCTURE_ENTRIES, MAX_XLSX_STRUCTURE_TEXT_BYTES, XlsxCell,
-    XlsxComment, XlsxDefinedName, XlsxHyperlink, XlsxScalar, XlsxSheet, XlsxStructure,
+    DEFAULT_XLSX_CELL_CHARS, XlsxCell, XlsxComment, XlsxDefinedName, XlsxHyperlink, XlsxScalar,
+    XlsxSheet, XlsxStructure,
 };
 
 /// Maximum empty columns in an XLSX worksheet left uncompacted on
@@ -147,7 +148,7 @@ pub(super) fn structure_xlsx(
         unreadable_sheets.push(capped_name);
     }
     if raw.unreadable_sheets_omitted > 0 {
-        walk.entries_truncated = true;
+        walk.budget.note_entries_truncated();
     }
 
     let mut unreadable_parts = Vec::new();
@@ -159,7 +160,7 @@ pub(super) fn structure_xlsx(
         unreadable_parts.push(capped_name);
     }
     if raw.unreadable_parts_omitted > 0 {
-        walk.entries_truncated = true;
+        walk.budget.note_entries_truncated();
     }
 
     let mut worksheets: Vec<(&office_oxide::xlsx::Worksheet, XlsxSheet)> = Vec::new();
@@ -189,16 +190,15 @@ pub(super) fn structure_xlsx(
         date1904: raw.workbook.date1904,
         unreadable_sheets,
         unreadable_parts,
-        entries_truncated: walk.entries_truncated,
-        text_truncated: walk.text_truncated,
+        entries_truncated: walk.budget.entries_truncated(),
+        text_truncated: walk.budget.text_truncated(),
         number_format_omitted: walk.styles.number_format_omitted,
     }
 }
 
-/// The xlsx walk's budget and text state, shared across every sheet: the
-/// per-field character cap, the unified entry cap, the shared-string memo,
-/// the cumulative emitted-text budget, and the payload-level truncation
-/// flags.
+/// The xlsx walk's state, shared across every sheet: the per-field character
+/// cap, the shared [`StructureBudget`], the shared-string memo, and the
+/// cell-emission latch.
 ///
 /// The memo is the fan-out bound: a string repeated across thousands of
 /// cells is capped ONCE per SST index and the resulting `Arc<str>` is
@@ -213,36 +213,20 @@ pub(super) fn structure_xlsx(
 struct XlsxTextWalk<'a> {
     raw: &'a office_oxide::xlsx::XlsxDocument,
     max_cell_chars: usize,
-    /// Unified remaining entry budget ([`MAX_STRUCTURE_ENTRIES`]), charged by
-    /// every admitted metadata entry (defined name, chartsheet, unreadable
-    /// sheet, unreadable part, worksheet header, merged cell, hyperlink,
-    /// comment) and every admitted cell.
-    remaining_entries: usize,
-    remaining_text_bytes: usize,
+    /// The unified entry and emitted-text budget ([`MAX_STRUCTURE_ENTRIES`],
+    /// [`super::MAX_STRUCTURE_TEXT_BYTES`]), charged by every admitted
+    /// metadata entry (defined name, chartsheet, unreadable sheet, unreadable
+    /// part, worksheet header, merged cell, hyperlink, comment) and every
+    /// admitted cell.
+    budget: StructureBudget,
     shared: HashMap<u32, (Arc<str>, bool)>,
     /// The workbook style table, compiled at most once per distinct
     /// `cellXfs` index (format strings are bounded per style and shared via
     /// `Arc<str>`, while each emitted cell charges its `number_format` UTF-8
-    /// bytes against `remaining_text_bytes`).
+    /// bytes against the text budget).
     styles: xlsx_temporal::StyleCompiler<'a>,
     /// True once the cumulative text budget stopped cell emission.
     budget_exhausted: bool,
-    /// True when emission stopped at [`MAX_STRUCTURE_ENTRIES`] or when
-    /// [`MAX_XLSX_STRUCTURE_TEXT_BYTES`] omitted any entry.
-    entries_truncated: bool,
-    /// True when any covered text field was capped, or the cumulative budget
-    /// omitted an entry (`XlsxStructure::text_truncated`).
-    text_truncated: bool,
-}
-
-/// Result of attempting to admit one XLSX structure entry against the unified
-/// entry cap and cumulative text budget.
-#[must_use]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AdmissionOutcome {
-    Admitted,
-    EntryCapReached,
-    TextBudgetReached,
 }
 
 impl<'a> XlsxTextWalk<'a> {
@@ -250,13 +234,10 @@ impl<'a> XlsxTextWalk<'a> {
         Self {
             raw,
             max_cell_chars,
-            remaining_entries: MAX_STRUCTURE_ENTRIES,
-            remaining_text_bytes: MAX_XLSX_STRUCTURE_TEXT_BYTES,
+            budget: StructureBudget::new(),
             shared: HashMap::new(),
             styles: xlsx_temporal::StyleCompiler::new(raw.styles.as_ref()),
             budget_exhausted: false,
-            entries_truncated: false,
-            text_truncated: false,
         }
     }
 
@@ -273,7 +254,7 @@ impl<'a> XlsxTextWalk<'a> {
             return hit.clone();
         }
         let text = self.raw.shared_strings.get(index).unwrap_or("");
-        let (bounded, truncated) = cap_cell_text(text, self.max_cell_chars);
+        let (bounded, truncated) = cap_text(text, self.max_cell_chars);
         let interned = (Arc::<str>::from(bounded), truncated);
         self.shared.insert(index, interned.clone());
         interned
@@ -283,13 +264,13 @@ impl<'a> XlsxTextWalk<'a> {
     /// limit and copied into the cell's own `Arc` (the raw layer keeps
     /// ownership, so the payload cannot share it).
     fn borrowed_text(&self, text: &str) -> (Arc<str>, bool) {
-        let (bounded, truncated) = cap_cell_text(text, self.max_cell_chars);
+        let (bounded, truncated) = cap_text(text, self.max_cell_chars);
         (Arc::<str>::from(bounded), truncated)
     }
 
     /// Cap an owned string field at the per-field character limit.
     fn cap_owned(&self, text: &str) -> (String, bool) {
-        let (bounded, truncated) = cap_cell_text(text, self.max_cell_chars);
+        let (bounded, truncated) = cap_text(text, self.max_cell_chars);
         (bounded.to_string(), truncated)
     }
 
@@ -297,7 +278,7 @@ impl<'a> XlsxTextWalk<'a> {
     fn cap_opt(&self, text: Option<&str>) -> (Option<String>, bool) {
         match text {
             Some(s) => {
-                let (bounded, truncated) = cap_cell_text(s, self.max_cell_chars);
+                let (bounded, truncated) = cap_text(s, self.max_cell_chars);
                 (Some(bounded.to_string()), truncated)
             }
             None => (None, false),
@@ -305,40 +286,23 @@ impl<'a> XlsxTextWalk<'a> {
     }
 
     /// Admit one XLSX entry against the unified entry cap and cumulative text
-    /// budget, propagating shared truncation flags centrally. Entry-cap refusal
-    /// sets only `entries_truncated`; text-budget refusal sets both
-    /// `entries_truncated` and `text_truncated`.
-    fn admit_entry(&mut self, bytes: usize, item_truncated: bool) -> AdmissionOutcome {
-        if self.remaining_entries == 0 {
-            self.entries_truncated = true;
-            return AdmissionOutcome::EntryCapReached;
-        }
-        if bytes > self.remaining_text_bytes {
-            self.entries_truncated = true;
-            self.text_truncated = true;
-            return AdmissionOutcome::TextBudgetReached;
-        }
-        self.remaining_entries -= 1;
-        self.remaining_text_bytes -= bytes;
-        self.text_truncated |= item_truncated;
-        AdmissionOutcome::Admitted
+    /// budget, propagating shared truncation flags centrally.
+    fn admit_entry(&mut self, bytes: usize, item_truncated: bool) -> Admission {
+        self.budget.admit(bytes, item_truncated)
     }
 
     /// Admit one metadata entry (or worksheet header) against the unified
     /// entry cap and cumulative text budget.
     fn admit_metadata_entry(&mut self, bytes: usize, item_truncated: bool) -> bool {
-        matches!(
-            self.admit_entry(bytes, item_truncated),
-            AdmissionOutcome::Admitted
-        )
+        matches!(self.admit_entry(bytes, item_truncated), Admission::Admitted)
     }
 
     /// Check whether another cell may be considered before inspecting it:
     /// refuses once either the entry cap or the cumulative text budget has
     /// already stopped cell emission.
     fn has_cell_capacity(&mut self) -> bool {
-        if self.remaining_entries == 0 || self.budget_exhausted {
-            self.entries_truncated = true;
+        if !self.budget.has_entries() || self.budget_exhausted {
+            self.budget.note_entries_truncated();
             return false;
         }
         true
@@ -349,28 +313,13 @@ impl<'a> XlsxTextWalk<'a> {
     /// cells short-circuit before formatting.
     fn admit_cell_entry(&mut self, bytes: usize, item_truncated: bool) -> bool {
         match self.admit_entry(bytes, item_truncated) {
-            AdmissionOutcome::Admitted => true,
-            AdmissionOutcome::EntryCapReached => false,
-            AdmissionOutcome::TextBudgetReached => {
+            Admission::Admitted => true,
+            Admission::EntryCapReached => false,
+            Admission::TextBudgetReached => {
                 self.budget_exhausted = true;
                 false
             }
         }
-    }
-}
-
-/// Bound `text` to `limit` Unicode scalar values: the borrowed prefix and
-/// whether anything was cut. UTF-8 codepoint-boundary safe and no
-/// ellipsis. The `len() <= limit` fast path is O(1) and exact (a byte
-/// count is never below the scalar count), so short strings are never
-/// scanned.
-fn cap_cell_text(text: &str, limit: usize) -> (&str, bool) {
-    if text.len() <= limit {
-        return (text, false);
-    }
-    match text.char_indices().nth(limit) {
-        Some((cut, _)) => (&text[..cut], true),
-        None => (text, false),
     }
 }
 

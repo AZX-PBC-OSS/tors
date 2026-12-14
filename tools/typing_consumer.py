@@ -583,6 +583,60 @@ if isinstance(structure.payload, tors.documents.XlsxStructure):
             assert serial is None and format_id is None and format_code is None
             assert cell.value_truncated
             assert not cell.formula_truncated
+if isinstance(structure.payload, tors.documents.PptxStructure):
+    pptx_payload: tors.documents.PptxStructure = structure.payload
+    pptx_slides: list[tors.documents.PptxSlide] = pptx_payload.slides
+    assert pptx_slides == [] and not pptx_payload.has_macros
+    assert pptx_payload.unreadable_parts == []
+    assert not pptx_payload.entries_truncated and not pptx_payload.text_truncated
+    for slide in pptx_slides:
+        slide_index: int = slide.index
+        slide_name: str | None = slide.name
+        slide_hidden: bool = slide.hidden
+        slide_damage: str | None = slide.damage
+        assert slide_index >= 0 and slide_hidden is False and slide_damage is None
+        assert slide_name is None or isinstance(slide_name, str)
+        for shape in slide.shapes:
+            shape_kind: str = shape.kind
+            assert shape_kind in {
+                "shape",
+                "picture",
+                "group",
+                "table",
+                "graphic",
+                "connector",
+                "ole_object",
+            }
+            shape_parent: int | None = shape.parent
+            assert shape_parent is None or shape_parent < shape.index
+            for paragraph in shape.paragraphs:
+                paragraph_kind: str = paragraph.kind
+                assert paragraph_kind in {"paragraph", "list_item"}
+                assert paragraph.list_format in {None, "char", "auto_num", "picture"}
+                for run_link in paragraph.links:
+                    assert run_link.href is None or isinstance(run_link.href, str)
+            if shape.table is not None:
+                pptx_table: tors.documents.PptxTable = shape.table
+                assert pptx_table.rows >= 0 and pptx_table.cols >= 0
+                for pptx_cell in pptx_table.cells:
+                    cell_text: str = pptx_cell.text
+                    assert pptx_cell.row_span >= 1 and pptx_cell.col_span >= 1
+                    assert cell_text == "" or isinstance(cell_text, str)
+                    for cell_link in pptx_cell.links:
+                        assert cell_link.anchor is None or isinstance(cell_link.anchor, str)
+            if shape.image is not None:
+                pptx_image: tors.documents.PptxImage = shape.image
+                image_ext: str | None = pptx_image.file_ext
+                assert image_ext is None or isinstance(image_ext, str)
+            if shape.link is not None:
+                shape_link: tors.documents.PptxLink = shape.link
+                assert shape_link.tooltip is None or isinstance(shape_link.tooltip, str)
+        for slide_comment in slide.comments:
+            pptx_comment: tors.documents.PptxComment = slide_comment
+            assert pptx_comment.author is None or isinstance(pptx_comment.author, str)
+        for note in slide.notes:
+            note_text: str = note.text
+            assert isinstance(note_text, str)
 
 
 async def _consume_aio() -> None:
@@ -749,6 +803,7 @@ msg_report: tors.documents.DocumentStructure = tors.documents.document_structure
 msg_payload: (
     tors.documents.DocxStructure
     | tors.documents.XlsxStructure
+    | tors.documents.PptxStructure
     | tors.documents.HtmlStructure
     | tors.documents.MsgStructure
 ) = msg_report.payload

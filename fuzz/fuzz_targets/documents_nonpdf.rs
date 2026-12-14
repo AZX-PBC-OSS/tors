@@ -13,11 +13,11 @@ use std::io::Cursor;
 use arbitrary::{Arbitrary, Unstructured};
 use libfuzzer_sys::fuzz_target;
 use tors::documents_impl::{
-    Backend, ConvertOptions, DEFAULT_XLSX_CELL_CHARS, Kind, MAX_STRUCTURE_ENTRIES,
-    MAX_XLSX_NUMBER_FORMAT_CHARS, MAX_XLSX_STRUCTURE_TEXT_BYTES, StructureOptions,
-    StructurePayload, XlsxScalar, XlsxStructure, document_structure, has_macros, html_extract,
-    html_title, probe_structure_capability, read_bounded_into, sniff, to_markdown_with,
-    to_text_with,
+    Backend, ConvertOptions, DEFAULT_STRUCTURE_FIELD_CHARS, DEFAULT_XLSX_CELL_CHARS, Kind,
+    MAX_STRUCTURE_ENTRIES, MAX_STRUCTURE_TEXT_BYTES, MAX_XLSX_NUMBER_FORMAT_CHARS,
+    MAX_XLSX_STRUCTURE_TEXT_BYTES, PptxStructure, StructureOptions, StructurePayload, XlsxScalar,
+    XlsxStructure, document_structure, has_macros, html_extract, html_title,
+    probe_structure_capability, read_bounded_into, sniff, to_markdown_with, to_text_with,
 };
 
 #[path = "temporal_iso.rs"]
@@ -31,6 +31,10 @@ const READ_CHUNK_BYTES: usize = 64 * 1024;
 /// its leading bytes (`0x04034b50`) decode as variant 0 (`NonPdfFormat::Html`),
 /// silently bypassing the XLSX lane. Validated once at startup by `verify_xlsx_seed`.
 const XLSX_SEED: &[u8] = include_bytes!("../seeds/documents_nonpdf/xlsx_temporal_structure");
+/// Committed PPTX seed, framed the same 6 bytes: selector 7
+/// (`NonPdfFormat::Pptx`), the payload length, then the raw ZIP. Validated once
+/// at startup by `verify_pptx_seed`.
+const PPTX_SEED: &[u8] = include_bytes!("../seeds/documents_nonpdf/pptx_structure");
 
 #[derive(Arbitrary, Clone, Copy, Debug)]
 enum NonPdfFormat {
@@ -97,11 +101,10 @@ impl NonPdfFormat {
 /// forces an explicit structure-capability decision here.
 const fn kind_supports_structure(kind: Kind) -> bool {
     match kind {
-        Kind::Html | Kind::Docx | Kind::Excel | Kind::Msg => true,
+        Kind::Html | Kind::Docx | Kind::Excel | Kind::Pptx | Kind::Msg => true,
         Kind::Pdf
         | Kind::Doc
         | Kind::Ppt
-        | Kind::Pptx
         | Kind::Rtf
         | Kind::Odt
         | Kind::Ods
@@ -122,7 +125,11 @@ struct Input<'a> {
     data: &'a [u8],
 }
 
-fuzz_target!(init: verify_xlsx_seed(), |input: Input<'_>| {
+fuzz_target!(init: {
+    verify_xlsx_seed();
+    verify_pptx_seed();
+    verify_pptx_entry_accounting()
+}, |input: Input<'_>| {
     fuzz_one(input);
 });
 
@@ -277,9 +284,12 @@ fn fuzz_one(input: Input<'_>) {
         let opts = StructureOptions::default();
         if let Ok(report) =
             document_structure(data.to_vec(), None, Some(fmt_name), Backend::Auto, &opts)
-            && let StructurePayload::Xlsx(xlsx) = report.payload
         {
-            assert_xlsx_structure_contract(&xlsx);
+            match report.payload {
+                StructurePayload::Xlsx(xlsx) => assert_xlsx_structure_contract(&xlsx),
+                StructurePayload::Pptx(pptx) => assert_pptx_structure_contract(&pptx),
+                _ => {}
+            }
         }
     }
 
@@ -600,4 +610,268 @@ fn assert_xlsx_structure_contract(xlsx: &XlsxStructure) {
         text_bytes <= MAX_XLSX_STRUCTURE_TEXT_BYTES,
         "emitted text exceeded the cumulative byte budget: {text_bytes}"
     );
+}
+
+/// The entry invariant at a boundary a small seed cannot reach: one slide plus
+/// 100,000 shapes is inside the 200,000-entry cap. This catches charging the
+/// slide's shape list once at the slide and then again at each shape.
+fn verify_pptx_entry_accounting() {
+    let mut slide = tors::documents_impl::PptxSlide::default();
+    slide.shapes = (0..100_000)
+        .map(|index| {
+            let mut shape = tors::documents_impl::PptxShape::default();
+            shape.index = index;
+            shape.kind = "shape";
+            shape
+        })
+        .collect();
+    let mut deck = PptxStructure::default();
+    deck.slides = vec![slide];
+    assert_pptx_structure_contract(&deck);
+}
+
+/// Verify once at fuzzer startup that the committed PPTX seed decodes through
+/// `Arbitrary` into `NonPdfFormat::Pptx` with its contiguous raw ZIP payload,
+/// reaches `document_structure`, exercises the payload's shape and table
+/// classes, and satisfies the full PPTX structure contract.
+fn verify_pptx_seed() {
+    let seed_input = Input::arbitrary_take_rest(Unstructured::new(PPTX_SEED))
+        .expect("committed PPTX seed must decode via Arbitrary");
+    assert!(
+        matches!(seed_input.format, NonPdfFormat::Pptx),
+        "committed PPTX seed must select NonPdfFormat::Pptx, got {:?}",
+        seed_input.format
+    );
+    assert_eq!(
+        seed_input.data,
+        &PPTX_SEED[6..],
+        "committed PPTX seed must borrow the contiguous ZIP payload after the 6-byte header"
+    );
+    assert_eq!(
+        usize::from(seed_input.ceiling),
+        seed_input.data.len(),
+        "committed PPTX seed ceiling must match payload length"
+    );
+    let report = document_structure(
+        seed_input.data.to_vec(),
+        None,
+        Some(seed_input.format.as_str()),
+        Backend::Auto,
+        &StructureOptions::default(),
+    )
+    .expect("committed PPTX seed must parse through document_structure");
+    let StructurePayload::Pptx(pptx) = report.payload else {
+        panic!("committed PPTX seed did not return a Pptx payload");
+    };
+    let paragraphs: Vec<&str> = pptx
+        .slides
+        .iter()
+        .flat_map(|slide| slide.shapes.iter())
+        .flat_map(|shape| shape.paragraphs.iter())
+        .map(|paragraph| paragraph.text.as_str())
+        .collect();
+    assert!(
+        paragraphs.contains(&"Seed Deck"),
+        "committed PPTX seed must exercise paragraph marshalling: {paragraphs:?}"
+    );
+    assert!(
+        pptx.slides.iter().any(
+            |slide| slide.shapes.iter().any(|shape| shape.kind == "table"
+                && shape
+                    .table
+                    .as_ref()
+                    .is_some_and(|table| table.cells.iter().any(|cell| cell.text == "cell")))
+        ),
+        "committed PPTX seed must exercise table-cell marshalling"
+    );
+    assert_pptx_structure_contract(&pptx);
+}
+
+/// Assert a bounded metadata field respects the shared 32,768-scalar-value cap
+/// and charge its UTF-8 byte length against the cumulative payload budget.
+fn charge_metadata_field(text: &str, label: &str, text_bytes: &mut usize) {
+    assert!(
+        text.chars().count() <= DEFAULT_STRUCTURE_FIELD_CHARS,
+        "{label} exceeded the per-field cap: {} scalars",
+        text.chars().count()
+    );
+    *text_bytes = text_bytes.saturating_add(text.len());
+}
+
+/// The PPTX structure payload's contract on whatever deck the bytes happen to
+/// make: the closed shape/paragraph/list vocabularies, a flattened preorder
+/// whose `parent` always precedes the shape, slide indices in presentation
+/// order, table cells inside their grid, every bounded metadata field inside
+/// the shared per-field cap, total admitted entries inside
+/// `MAX_STRUCTURE_ENTRIES`, and cumulative emitted text inside
+/// `MAX_STRUCTURE_TEXT_BYTES`.
+fn assert_pptx_structure_contract(pptx: &PptxStructure) {
+    let mut text_bytes = 0usize;
+    let mut total_entries = pptx.unreadable_parts.len();
+    for part in &pptx.unreadable_parts {
+        charge_metadata_field(part, "pptx.unreadable_parts", &mut text_bytes);
+    }
+    for (slide_index, slide) in pptx.slides.iter().enumerate() {
+        assert_eq!(
+            slide.index, slide_index,
+            "slide indices must be presentation order"
+        );
+        total_entries = total_entries.saturating_add(1);
+        if let Some(name) = &slide.name {
+            charge_metadata_field(name, "pptx slide.name", &mut text_bytes);
+        }
+        if let Some(damage) = &slide.damage {
+            charge_metadata_field(damage, "pptx slide.damage", &mut text_bytes);
+        }
+        for (shape_index, shape) in slide.shapes.iter().enumerate() {
+            assert_eq!(
+                shape.index, shape_index,
+                "shape indices must be the flattened preorder"
+            );
+            assert!(
+                shape.parent.is_none_or(|parent| parent < shape_index),
+                "a shape's parent must precede it (shape {shape_index}, parent {:?})",
+                shape.parent
+            );
+            assert!(
+                matches!(
+                    shape.kind,
+                    "shape"
+                        | "picture"
+                        | "group"
+                        | "table"
+                        | "graphic"
+                        | "connector"
+                        | "ole_object"
+                ),
+                "pptx shape kind escaped the vocabulary: {:?}",
+                shape.kind
+            );
+            total_entries = total_entries.saturating_add(1);
+            for text in [&shape.name, &shape.alt_text, &shape.placeholder]
+                .into_iter()
+                .flatten()
+            {
+                charge_metadata_field(text, "pptx shape metadata", &mut text_bytes);
+            }
+            if let Some(link) = &shape.link {
+                assert_pptx_link_contract(link, &mut text_bytes);
+                total_entries = total_entries.saturating_add(1);
+            }
+            if let Some(image) = &shape.image {
+                total_entries = total_entries.saturating_add(1);
+                for text in [&image.relationship_id, &image.file_ext, &image.link_target]
+                    .into_iter()
+                    .flatten()
+                {
+                    charge_metadata_field(text, "pptx image metadata", &mut text_bytes);
+                }
+            }
+            for paragraph in &shape.paragraphs {
+                assert_pptx_paragraph_contract(paragraph, &mut text_bytes, &mut total_entries);
+            }
+            if let Some(table) = &shape.table {
+                assert_eq!(
+                    shape.kind, "table",
+                    "only a table shape carries a table payload"
+                );
+                total_entries = total_entries.saturating_add(1 + table.cells.len());
+                for cell in &table.cells {
+                    assert!(
+                        cell.row < table.rows && cell.col < table.cols,
+                        "pptx cell ({}, {}) fell outside its {}x{} grid",
+                        cell.row,
+                        cell.col,
+                        table.rows,
+                        table.cols
+                    );
+                    assert!(
+                        cell.row_span >= 1
+                            && cell.col_span >= 1
+                            && cell.col.saturating_add(cell.col_span) <= table.cols,
+                        "pptx cell span escaped its grid: {} + {} of {}",
+                        cell.col,
+                        cell.col_span,
+                        table.cols
+                    );
+                    text_bytes = text_bytes.saturating_add(cell.text.len());
+                    for link in &cell.links {
+                        assert_pptx_link_contract(link, &mut text_bytes);
+                        total_entries = total_entries.saturating_add(1);
+                    }
+                }
+            }
+        }
+        for note in &slide.notes {
+            assert_pptx_paragraph_contract(note, &mut text_bytes, &mut total_entries);
+        }
+        for comment in &slide.comments {
+            total_entries = total_entries.saturating_add(1);
+            if let Some(author) = &comment.author {
+                charge_metadata_field(author, "pptx comment.author", &mut text_bytes);
+            }
+            // A comment body is user-visible text: the cumulative budget
+            // bounds it, never the metadata field cap.
+            text_bytes = text_bytes.saturating_add(comment.text.len());
+        }
+    }
+    assert!(
+        total_entries <= MAX_STRUCTURE_ENTRIES,
+        "emitted PPTX entries exceeded MAX_STRUCTURE_ENTRIES ({MAX_STRUCTURE_ENTRIES}): \
+         {total_entries}"
+    );
+    assert!(
+        text_bytes <= MAX_STRUCTURE_TEXT_BYTES,
+        "emitted PPTX text exceeded the cumulative byte budget: {text_bytes}"
+    );
+}
+
+fn assert_pptx_paragraph_contract(
+    paragraph: &tors::documents_impl::PptxParagraph,
+    text_bytes: &mut usize,
+    total_entries: &mut usize,
+) {
+    assert!(
+        matches!(paragraph.kind, "paragraph" | "list_item"),
+        "pptx paragraph kind escaped the vocabulary: {:?}",
+        paragraph.kind
+    );
+    assert!(
+        matches!(
+            paragraph.list_format,
+            None | Some("char" | "auto_num" | "picture")
+        ),
+        "pptx list_format escaped the vocabulary: {:?}",
+        paragraph.list_format
+    );
+    *total_entries = total_entries.saturating_add(1 + paragraph.links.len());
+    *text_bytes = text_bytes.saturating_add(paragraph.text.len());
+    if let Some(marker) = &paragraph.marker {
+        charge_metadata_field(marker, "pptx paragraph.marker", text_bytes);
+    }
+    for link in &paragraph.links {
+        assert_pptx_link_contract(link, text_bytes);
+    }
+}
+
+fn assert_pptx_link_contract(link: &tors::documents_impl::PptxLink, text_bytes: &mut usize) {
+    assert!(
+        link.href.is_some() != link.anchor.is_some(),
+        "a pptx link names exactly one target (href {:?}, anchor {:?})",
+        link.href,
+        link.anchor
+    );
+    // A link's text is prose (the runs carrying it), bounded by the cumulative
+    // budget alone; its target fields are metadata and take the field cap.
+    *text_bytes = text_bytes.saturating_add(link.text.len());
+    for text in [
+        link.href.as_ref(),
+        link.anchor.as_ref(),
+        link.tooltip.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        charge_metadata_field(text, "pptx link metadata", text_bytes);
+    }
 }

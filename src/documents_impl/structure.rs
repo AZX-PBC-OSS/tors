@@ -1,7 +1,7 @@
 //! The document-structure surface: the capability table that says which lane
 //! serves each format, the refusals it raises, the uniform entry points, and the
-//! HTML structure builder the HTML lane answers through. The DOCX and XLSX
-//! builders live in their own submodules.
+//! HTML structure builder the HTML lane answers through. The DOCX, XLSX, and
+//! PPTX builders live in their own submodules.
 
 use std::borrow::Cow;
 use std::io::Cursor;
@@ -14,6 +14,7 @@ use super::DocumentError::Convert;
 use super::docx::structure_docx;
 use super::html::html_prepared;
 use super::pages::probe_resolved_kind;
+use super::pptx::structure_pptx;
 use super::xlsx::structure_xlsx;
 use super::zip::audit_oxide_container;
 use super::{
@@ -22,6 +23,7 @@ use super::{
     StructurePayload, StructureReport, backend_name, input_ceiling_refusal, resolve, resolved_name,
     validate_structure_cell_cap,
 };
+use crate::zip_audit::ZipAuditLimits;
 
 /// Which engine lane a structure surface runs on. Derived, never stored:
 /// the third routing table's one served answer per row.
@@ -29,6 +31,7 @@ use super::{
 pub(super) enum StructureLane {
     Docx,
     Xlsx,
+    Pptx,
     Html,
     Msg,
 }
@@ -59,13 +62,6 @@ const PDF_STRUCTURE_WHY: &str = "pdf has no structure surface here — page_layo
 const LEGACY_STRUCTURE_WHY: &str = "office_oxide reads {format} only through its \
      converter-internal IR (no raw layer) — the converter's structure is a rendering \
      choice, not the document's";
-
-/// The pptx row: the raw layer IS reachable (`as_pptx()`), so the message
-/// must never claim impossibility — the surface is simply not built yet
-/// (refused with an honest message until it ships; the single `payload`
-/// getter makes a fourth variant additive later).
-const PPTX_STRUCTURE_WHY: &str = "pptx's raw layer is reachable but its structure \
-     surface is not built yet (slides/shapes/notes)";
 
 /// The ODF/rtf/epub/csv row: these formats convert fine (anydoc's
 /// whole-document markdown), but nothing exposes a parse tree: no raw
@@ -123,7 +119,8 @@ fn structure_anydoc_refusal(format: &str) -> DocumentError {
 /// engine hands over a raw layer (or, for html, whose collector IS the
 /// parse path):
 ///
-/// - docx, xlsx (ZIP): office_oxide's raw layers (`as_docx`/`as_xlsx`).
+/// - docx, xlsx, pptx (ZIP): office_oxide's raw layers
+///   (`as_docx`/`as_xlsx`/`as_pptx`).
 /// - html: html-to-markdown-rs's structure collector (a runtime option on
 ///   the conversion lane's own parse — no second parser, no second
 ///   opinion).
@@ -133,12 +130,11 @@ fn structure_anydoc_refusal(format: &str) -> DocumentError {
 /// fired for EVERY backend (anydoc included, before the backend check —
 /// the `(pdf, anydoc)` precedence pin): pdf (its answer is geometry +
 /// tables, already two surfaces), the legacy trio (no raw layer; the IR
-/// is converter-internal), pptx (raw layer reachable, surface not built),
-/// and the anydoc-only families (no structure surface; the format
-/// converts fine). html's forced backends keep conversion's own
-/// [`DocumentError::UnsupportedBackend`] row byte-identical. The served
-/// office rows refuse `backend="anydoc"` with the capability refusal
-/// ([`structure_anydoc_refusal`]).
+/// is converter-internal), and the anydoc-only families (no structure
+/// surface; the format converts fine). html's forced backends keep
+/// conversion's own [`DocumentError::UnsupportedBackend`] row
+/// byte-identical. The served office rows refuse `backend="anydoc"` with
+/// the capability refusal ([`structure_anydoc_refusal`]).
 ///
 /// `bytes` is the (prefix of the) document, so the Excel kind's one
 /// container-aware case can decide: an OLE signature under the Excel kind
@@ -164,7 +160,6 @@ pub(super) fn structure_engine(
             let why = LEGACY_STRUCTURE_WHY.replace("{format}", format_name);
             Err(structure_refusal(format_name, &why))
         }
-        (Kind::Pptx, _) => Err(structure_refusal(format_name, PPTX_STRUCTURE_WHY)),
         (Kind::Rtf | Kind::Odt | Kind::Ods | Kind::Odp | Kind::Epub | Kind::Csv, _) => {
             let why = no_structure_surface_why(format_name);
             Err(structure_refusal(format_name, &why))
@@ -184,7 +179,10 @@ pub(super) fn structure_engine(
             format: "msg",
             backend: backend_name(backend),
         }),
-        (Kind::Docx | Kind::Excel, Backend::Anydoc) => Err(structure_anydoc_refusal(format_name)),
+        (Kind::Docx | Kind::Excel | Kind::Pptx, Backend::Anydoc) => {
+            Err(structure_anydoc_refusal(format_name))
+        }
+        (Kind::Pptx, _) => Ok(StructureLane::Pptx),
         (Kind::Docx, _) => Ok(StructureLane::Docx),
         (Kind::Excel, _) => Ok(StructureLane::Xlsx),
     }
@@ -244,10 +242,11 @@ pub fn probe_structure_capability_with_container(
 }
 
 /// The multi-format `document_structure` probe: one report whose resolved `format` discriminates and whose
-/// `payload` is exactly one of the four per-format structures — the
+/// `payload` is exactly one of the five per-format structures — the
 /// docx heading/list/table/link surface from the office_oxide RAW layer,
-/// the xlsx sheets/cells/types surface from the same, the html
-/// heading/link/image/table surface from the conversion lane's own
+/// the xlsx sheets/cells/types surface from the same, the pptx
+/// slides/shapes/paragraphs/tables/notes/comments surface from the same,
+/// the html heading/link/image/table surface from the conversion lane's own
 /// structure collector (one parse, no second opinion), and the msg
 /// MAPI metadata surface (sender, recipients, attachments, raw body parts)
 /// from the crate's own MS-OXMSG reader.
@@ -263,13 +262,13 @@ pub fn probe_structure_capability_with_container(
 ///    `sniff()`. The one container-dependent name is the Excel OLE case
 ///    (`resolved_name`).
 /// 2. `structure_engine` — the format-level refusals (every refused kind
-///    on every backend: pdf, the legacy trio, pptx, the anydoc-only
+///    on every backend: pdf, the legacy trio, the anydoc-only
 ///    families, the Excel-OLE union), then html's forced-backend
 ///    `UnsupportedBackend`, then the served office rows' anydoc
 ///    capability refusal.
 /// 3. `max_bytes == 0` → `"max_bytes must be positive"`.
 /// 4. `max_cell_chars == 0` → `"max_cell_chars must be positive"`, and a
-///    `Some` cell cap on the docx, html, or msg rows → a refusal naming the
+///    `Some` cell cap on the docx, pptx, html, or msg rows → a refusal naming the
 ///    xlsx-only knob (never silently ignored).
 /// 5. the engine doors — the office legs' audit + input ceiling (the
 ///    same 32 MiB default, the same message shape, as
@@ -282,12 +281,12 @@ pub fn probe_structure_capability_with_container(
 /// accepts one, so the Rust seam cannot be handed one at all.
 ///
 /// Per-format payload laws live on the payload structs
-/// ([`crate::documents_impl::DocxStructure`]/[`crate::documents_impl::XlsxStructure`]/[`HtmlStructure`]/[`msg_impl::MsgStructure`])
+/// ([`crate::documents_impl::DocxStructure`]/[`crate::documents_impl::XlsxStructure`]/[`crate::documents_impl::PptxStructure`]/[`HtmlStructure`]/[`msg_impl::MsgStructure`])
 /// and their entries; the surface-wide laws: entries carry container anchors,
 /// never boxes (no coordinates anywhere); loss is reported
 /// (`unreadable_parts`/`unreadable_sheets`), never skipped silently; and
 /// the marshalling caps ([`MAX_STRUCTURE_ENTRIES`],
-/// [`crate::documents_impl::MAX_XLSX_STRUCTURE_TEXT_BYTES`], and msg's per-list caps) truncate
+/// [`crate::documents_impl::MAX_STRUCTURE_TEXT_BYTES`], and msg's per-list caps) truncate
 /// with a marker rather than refusing.
 pub fn document_structure(
     bytes: Vec<u8>,
@@ -301,8 +300,8 @@ pub fn document_structure(
 
 /// [`document_structure`], borrowing the caller's buffer: the structure
 /// surface's binding entry, with [`to_markdown_with_cow`]'s copy contract.
-/// Only the office leg (`Docx`/`Xlsx`) needs an owned container; the HTML
-/// and `.msg` legs read the caller's bytes in place.
+/// Only the office legs need an owned container; the HTML and `.msg` legs
+/// read the caller's bytes in place.
 #[doc(hidden)]
 pub fn document_structure_cow(
     bytes: Cow<'_, [u8]>,
@@ -322,7 +321,7 @@ pub fn document_structure_cow(
     // xls/xlsx spelling included.
     let format_name = resolved_name(kind, &bytes);
     let payload = match lane {
-        StructureLane::Docx | StructureLane::Xlsx => {
+        StructureLane::Docx | StructureLane::Xlsx | StructureLane::Pptx => {
             // The office leg parses the container into resident memory
             // (the same amplification class the conversion lane meters):
             // the same input ceiling, explicit budget over the 32 MiB
@@ -342,14 +341,14 @@ pub fn document_structure_cow(
                 // The Excel kind's OLE container was refused in
                 // structure_engine; a ZIP package is xlsx.
                 Kind::Excel => office_oxide::DocumentFormat::Xlsx,
+                Kind::Pptx => office_oxide::DocumentFormat::Pptx,
                 _ => {
                     return Err(DocumentError::Convert(
                         "office_oxide: unreachable kind".into(),
                     ));
                 }
             };
-            let doc = office_oxide::Document::from_reader(Cursor::new(bytes.into_owned()), format)
-                .map_err(|e| Convert(format!("office_oxide: {e}")))?;
+            let doc = open_office_document(bytes.into_owned(), format)?;
             match kind {
                 Kind::Docx => {
                     let raw = doc.as_docx().ok_or_else(|| {
@@ -362,6 +361,12 @@ pub fn document_structure_cow(
                         Convert("office_oxide: the xlsx parse lost its raw layer".into())
                     })?;
                     StructurePayload::Xlsx(structure_xlsx(raw, options.max_cell_chars))
+                }
+                Kind::Pptx => {
+                    let raw = doc.as_pptx().ok_or_else(|| {
+                        Convert("office_oxide: the pptx parse lost its raw layer".into())
+                    })?;
+                    StructurePayload::Pptx(structure_pptx(raw))
                 }
                 // structure_engine's table is total: nothing else routes here.
                 _ => {
@@ -403,6 +408,36 @@ pub fn document_structure_cow(
         format: format_name,
         payload,
     })
+}
+
+/// Open one office package for the structure lane under the seam's own
+/// bounds: the same entry count, per-part, and package ceilings the container
+/// audit enforces ([`ZipAuditLimits::DEFAULT`]), so the engine and the seam
+/// cannot disagree about what a bounded package is, plus lazy pictures (the
+/// structure payload reports a picture's rid and format, never its bytes, so
+/// the ordinary path never pays the second eager inflation and retention of
+/// every image part) and [`office_oxide::options::OnIncomplete::Report`] (a
+/// partial read is reported through the payload's own unreadable-part lists,
+/// never refused here).
+///
+/// Honest limit of `lazy_pictures: true`: it avoids the eager inflate-and-hold
+/// of deflated pictures on this path. It does not claim the package is never
+/// read for images at all.
+fn open_office_document(
+    bytes: Vec<u8>,
+    format: office_oxide::DocumentFormat,
+) -> Result<office_oxide::Document, DocumentError> {
+    use office_oxide::options::{OnIncomplete, ParseOptions};
+    let mut limits = office_oxide::limits::Limits::default();
+    limits.package_entries = ZipAuditLimits::DEFAULT.max_entries;
+    limits.part_bytes = ZipAuditLimits::DEFAULT.max_part_bytes;
+    limits.package_bytes = ZipAuditLimits::DEFAULT.max_total_bytes;
+    let mut options = ParseOptions::default();
+    options.limits = limits;
+    options.lazy_pictures = true;
+    options.on_incomplete = OnIncomplete::Report;
+    office_oxide::Document::from_reader_with(Cursor::new(bytes), format, &options)
+        .map_err(|e| Convert(format!("office_oxide: {e}")))
 }
 
 /// The HTML structure leg: the conversion lane's own parse, run once with

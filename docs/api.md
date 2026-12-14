@@ -11612,7 +11612,7 @@ ppt/pptx, rtf, odt/ods/odp, epub, csv/tsv), Outlook `.msg` messages, and HTML, c
 to GitHub-Flavored Markdown or plain text, with native work GIL-released on every call,
 the same discipline as every function above. Beyond conversion, the [`document_structure`](#torsdocumentsdocument_structure)
 probe serves the office/html/msg families' parse trees — the structure surface for
-docx/xlsx/html/msg; PDF's structure answer is `page_geometry`/`page_layout`/`page_tables`,
+docx/xlsx/pptx/html/msg; PDF's structure answer is `page_geometry`/`page_layout`/`page_tables`,
 and its per-page content surfaces are
 [`pdf_page_markdown`](#torsdocumentspdf_page_markdown),
 [`pdf_page_text`](#torsdocumentspdf_page_text),
@@ -11652,7 +11652,7 @@ reads MS-OXMSG). The comparison and its fixtures are documented in the
 | HTML | html-to-markdown-rs 3.19.1 | drops `<script>`/`<style>` by construction (the disqualifying failure of the alternatives, which leak CSS/JS text into the body); padded GFM tables, indented nested lists, clean code fences |
 | office + text (doc/docx, xls/xlsx, ppt/pptx, rtf, odt/ods/odp, epub, csv/tsv) | anydoc 0.2.5 | renders style-based docx headings and list markers that office_oxide drops entirely; covers rtf/odt/epub/csv, which office_oxide cannot read at all |
 | Outlook `.msg` | the crate's own MS-OXMSG reader | no engine in the tree reads MS-OXMSG, and the format shares the OLE magic with the legacy office containers: the bounded CFB/MAPI reader (codepage/UTF-16LE decoding, bounded LZFu/MELA decompression) is the lane `auto` routes, and the forced third-party backends are capability refusals |
-| `backend="oxide"` (caller-selectable) | office_oxide 0.1.17 | the alternative reader for the OOXML + legacy office formats: exact entity text (no `&`-escaping), against the heading/list losses above; a documented lane for diffing the two engines on your own corpus, never the default (decompression posture: seam decompression audit refusing containers whose parts inflate past 512 MiB in total — declared sizes summed, then parts re-inflated under a hard remaining-budget bound — with office_oxide's own 512 MiB per-part cap underneath; details in the `max_bytes=` paragraph below) |
+| `backend="oxide"` (caller-selectable) | office_oxide 0.1.17 | the alternative reader for the OOXML + legacy office formats: exact entity text (no `&`-escaping), against the heading/list losses above; a documented lane for diffing the two engines on your own corpus, never the default (decompression posture: the seam's container audit, shared with the anydoc lane, refusing more than 100,000 entries, any part past 128 MiB, parts summing past 512 MiB, and a part inflating past 1,000x its consumed compressed bytes above a 16 MiB floor — declared sizes first, then the parts re-inflated under a hard remaining-budget bound; details in the `max_bytes=` paragraph below) |
 
 **The input is `path` OR `data`**: every path-taking function also accepts the
 document as `data=` bytes, the in-memory caller's entry, so an upload already held
@@ -11844,21 +11844,33 @@ ceiling: ~146x of 100 MiB is ~14 GiB of RSS headroom on the converting worker
 benign one).
 
 The opt-in `backend="oxide"` lane's decompression posture (office_oxide
-0.1.17, locked): the seam runs a decompression audit before office_oxide
-parses anything, refusing any container whose parts inflate past 512 MiB in
-total (declared sizes summed first, then the parts themselves re-inflated
-under a hard bound of one byte past what the earlier parts left of that
-512 MiB, so a lying header cannot bypass it and no part inflates a second
-ceiling's worth) with `ValueError` naming the ceiling. Underneath that
-seam audit stand office_oxide's own 512 MiB per-part caps (declared and
-actual), a 2 GiB package-wide decompressed-byte account, a 1,000×
-inflate-ratio cap past a 64 MiB floor, embedded-OOXML recursion bounds,
-and an XML nesting cap of 100 on a 16 MiB parse stack. Its per-document
-text budget (256 Mi-character ceiling, scaled down for small inputs)
-truncates with an explicit notice; tors adds no further general
-output-size cap. anydoc caps decompression engine-side as well:
-128 MiB per entry, 512 MiB total; a zip-bomb fixture lane in the suite pins
-both engines' caps firing.
+0.1.17, locked): the seam runs a container audit before any engine parses
+anything, and both office lanes share it. One policy (`ZipAuditLimits`):
+100,000 entries; 128 MiB for any one part; 512 MiB across all parts; and a
+1,000× inflate ratio above a 16 MiB floor. The declared pass checks the
+entry count, every part's declared size against the per-part ceiling, their
+sum against the total ceiling, the declared ratio, and that each part's
+local file header agrees with its central-directory record on the file
+name, the compression method, and the encryption flag (the local/central
+smuggling shapes), refusing a declared span that runs past the end of the
+input. The actual pass does not trust declared sizes: the parts themselves
+are re-inflated under a hard bound of one byte past what the earlier parts
+left of the total, through one reused 64 KiB buffer, measuring the
+compressed bytes actually consumed for the ratio. Every refusal is a
+`ValueError` naming the ceiling. Underneath that seam audit stand
+office_oxide's own caps (a 2 GiB package-wide decompressed-byte account, a
+1,000× inflate-ratio cap past a 64 MiB floor, embedded-OOXML recursion
+bounds, and an XML nesting cap of 100 on a 16 MiB parse stack); the
+structure lane opens the package under the seam's own numbers on those
+three ceilings, with lazy pictures, so the two cannot disagree on them. Its
+per-document text budget
+(256 Mi-character ceiling, scaled down for small inputs) truncates with an
+explicit notice; tors adds no further general output-size cap. anydoc caps
+decompression engine-side with the same entry/part/total numbers; the seam's
+audit runs on the anydoc lane too, keeping that engine's
+`resource limit exceeded (max_entry_count | max_entry_bytes |
+max_total_bytes)` wording. A zip-bomb fixture lane in the suite pins both
+engines' caps firing.
 
 `exclude_tags=` is the HTML element-tree filter, `to_markdown`/`to_text` and
 [`html_extract`](#torsdocumentshtml_extract) only: each entry must be one tag
@@ -13970,6 +13982,7 @@ The structure surface: one report whose resolved
 `format` discriminates and whose `payload` is exactly one of
 [`DocxStructure`](#torsdocumentsdocxstructure) /
 [`XlsxStructure`](#torsdocumentsxlsxstructure) /
+[`PptxStructure`](#torsdocumentspptxstructure) /
 [`HtmlStructure`](#torsdocumentshtmlstructure) /
 [`MsgStructure`](#torsdocumentsmsgstructure) — narrow with
 `isinstance(report.payload, ...)`. The full routing table, refusal
@@ -13985,8 +13998,8 @@ section](documents.md#document-structure) of
   block-text walk (hidden runs, breaks/tabs, text-box prose), table grids
   with gridSpan/vMerge spans and `tblCaption`, hyperlinks (href/anchor
   split), real pictures (rid + extension + declared extents in points),
-  the section partition (`sections = section_breaks + 1`), note counts,
-  `unreadable_parts`.
+  the section partition (`sections = len(section_breaks) + 1` over the admitted
+  break prefix), note counts, `unreadable_parts`.
 - **xlsx**: the worksheets (hidden and macro sheets served, each carrying
   its own name and state; chart/dialog tabs named in `chartsheets`), the
   used range COMPUTED from the parsed cells (styled-empty cells included;
@@ -13997,6 +14010,19 @@ section](documents.md#document-structure) of
   strict ISO-8601 with `raw_serial` and `number_format_id` /
   `number_format` provenance, formulas text+cache both labeled, merged
   ranges, sheet hyperlinks, comments, defined names.
+- **pptx**: the deck's slides from the office_oxide RAW layer — each
+  slide's index, name, `hidden` flag, and `damage`; its shapes flattened
+  iteratively in preorder (`parent` is always `< index`; the closed `kind`
+  vocabulary `shape | picture | group | table | graphic | connector |
+  ole_object`), each with its text-body paragraphs (`kind`, `level`,
+  `text`, declared bullet as `list_format`/`start_number`/`marker`, and
+  the runs' hyperlinks), alt text, placeholder role and index, its
+  click-action link, its table (rows/cols, header flags, cells with spans
+  and merge flags), and its picture metadata (relationship id, format, and
+  a linked picture's target — never bytes); speaker notes as paragraphs;
+  slide comments with their resolved author; `has_macros`;
+  `unreadable_parts`. A `ppsx` slideshow package resolves as `pptx` and is
+  served identically on both lanes (`anydoc` and `office_oxide`).
 - **html**: the conversion lane's own parse run once with the structure
   collector on — the flat node array (the NINE reachable kinds, parents
   precede children), heading `id` attributes, link annotations with byte
@@ -14014,7 +14040,7 @@ section](documents.md#document-structure) of
 
 Entries carry container anchors, never boxes — no coordinates anywhere
 (the coordinate surfaces are `page_geometry`/`page_tables`/`page_layout`).
-Every refused format (pdf, doc/xls/ppt, pptx, rtf/odt/ods/odp/epub/csv)
+Every refused format (pdf, doc/xls/ppt, rtf/odt/ods/odp/epub/csv)
 refuses on EVERY backend with a format-level `ValueError` fired before
 the authoritative whole-document read (a ZIP whose outer directory lies past the prefix resolves that tail
 directory first, and only one that will not defers the refusal to
@@ -14026,10 +14052,13 @@ with the legacy-xls-or-encrypted-xlsx union message. There is NO
 `password=` parameter: no served format accepts one. An explicit
 `max_bytes=` binds pre-read; `None` keeps the 32 MiB default ceiling on
 every served row; the 200,000-entry payload cap is one running budget
-over every materialized entry OBJECT (docx blocks and their table cells,
-xlsx metadata entries — worksheets, chartsheets, unreadable sheets,
-unreadable parts, defined names, merged cells, hyperlinks, comments —
-and cells, html nodes and their grid cells) that truncates with
+over every materialized entry OBJECT (docx blocks, their nested tables,
+links, images, section breaks, and reported footnote/endnote/comment
+counts; xlsx metadata entries — worksheets,
+chartsheets, unreadable sheets, unreadable parts, defined names, merged
+cells, hyperlinks, comments — and cells; pptx slides, shapes, paragraphs,
+tables, cells, links, images, comments, notes, and unreadable parts; html
+nodes and their grid cells) that truncates with
 `entries_truncated` (the kept prefix keeps the reading-order invariants;
 on xlsx, metadata is marshalled in Phase 1 before cells in Phase 2 so
 normal-sized metadata survives cell-count truncation while hostile
@@ -14055,9 +14084,16 @@ flag (`value_truncated`, `formula_truncated`, or `text_truncated`), any cap
 or budget stop sets `text_truncated` on the payload (and omitting sheets,
 cells, or metadata entries sets `entries_truncated`, plus
 `XlsxSheet.comments_truncated` if a sheet's comment list stopped early),
-and a non-`None` cap on a docx, html, or msg row is a `ValueError` (never
-silently ignored). A number-format code past 255 scalar values is omitted
+and a non-`None` cap on a docx, pptx, html, or msg row is a `ValueError`
+(never silently ignored). A number-format code past 255 scalar values is
+omitted
 and reported on `number_format_omitted`, never truncated mid-token.
+Every DOCX, XLSX, and PPTX payload additionally keeps its emitted text inside
+the same shared 64 MiB cumulative budget and its bounded metadata fields (names, style
+ids, hrefs, anchors, tooltips, alt text, markers, unreadable-part names,
+damage notices) inside a 32,768-scalar-value per-field cap; prose is never
+shortened — an entry whose text does not fit is omitted whole and both
+truncation flags are set.
 `format=` is trusted and never re-sniffed — the fix-it is
 [`sniff`](#torsdocumentssniff).
 
@@ -14142,24 +14178,35 @@ is structural (both fields). The structure payload classes and their nested
 entries are read-only native classes: attributes have getters only.
 Attributes: `format: str` (the resolved
 format's vocabulary name — the same spelling the refusals use, provenance
-only) and `payload: DocxStructure | XlsxStructure | HtmlStructure |
-MsgStructure` (a fresh native object per access, structurally equal to
+only) and `payload: DocxStructure | XlsxStructure | PptxStructure |
+HtmlStructure | MsgStructure` (a fresh native object per access,
+structurally equal to
 its siblings; `isinstance` is the narrowing — a `format` string cannot
 narrow it statically).
 
 ## `tors.documents.DocxStructure`
 
-The docx payload; `==` is structural (all eight fields). Attributes:
+The docx payload; `==` is structural (all ten fields). Attributes:
 `blocks: list[DocxBlock]` (the body's blocks, body order), `sections: int`
-(THE PARTITION LAW: `section_breaks`' length + 1 — not the declared
-`SectionProperties` count; a document with no body-level sectPr is ONE
-section), `section_breaks: list[int]` (verbatim; section i covers body
-elements `[prev_break, section_breaks[i])`), `footnotes`/`endnotes`/
+(THE PARTITION LAW: `section_breaks`' length + 1 over the admitted break
+prefix — not the declared `SectionProperties` count; a document with no
+body-level sectPr is ONE section; check `entries_truncated` when the entry
+budget cut raw breaks), `section_breaks: list[int]` (the admitted prefix of
+`body.section_breaks`, check `entries_truncated` when raw breaks were cut;
+section i covers body elements `[prev_break, section_breaks[i])`),
+`footnotes`/`endnotes`/
 `comments: int` (body counts; v1 keeps note BODIES out),
 `unreadable_parts: list[str]` (the raw layer's cannot-parse records,
-verbatim — the report-the-loss law), and `entries_truncated: bool`
-(the running entry budget counts blocks AND their table cells — a cell
-is an entry object).
+capped and bounded — the report-the-loss law), `entries_truncated: bool` (the
+running entry budget counts blocks, nested tables, cells, links, images,
+section breaks, and reported footnote/endnote/comment counts, plus the raw
+layer's own omitted unreadable parts past its report cap), `text_truncated: bool` (the
+cumulative 64 MiB text budget omitted an entry, whose text went with it, or
+a bounded metadata field was capped at 32,768 scalar values; prose is never
+shortened — a paragraph that does not fit is omitted whole), and
+`has_macros: bool` (the document part's `vbaProject` relationship signal: a
+cheap hint, never a security decision — the standalone fail-closed
+`has_macros()` check is the authority).
 
 ## `tors.documents.DocxBlock`
 
@@ -14195,7 +14242,9 @@ int` (`w:gridSpan`, clamped 1..=1000).
 ## `tors.documents.DocxLink`
 
 One docx hyperlink; `==` is structural (all five fields). Attributes:
-`text: str` (the runs' text), `href: str | None` (the rels-resolved
+`text: str` (the runs' text, bounded by the cumulative 64 MiB text budget
+like the paragraph's own prose, never chopped at a scalar count), `href:
+str | None` (the rels-resolved
 external URL), `anchor: str | None` (the internal bookmark name —
 exactly one of `href`/`anchor` is set), `fragment: str | None` (a
 fragment an external link ALSO declares), `tooltip: str | None`.
@@ -14209,6 +14258,107 @@ map), `description: str | None` (the alt text), `width_pt: float | None` /
 `height_pt: float | None` (the declared extent, EMU ÷ 12700.0; `None`
 when not positive — an undeclared extent is 0), `inline: bool`,
 `decorative: bool`.
+
+## `tors.documents.PptxStructure`
+
+The pptx payload; `==` is structural (all five fields). Attributes:
+`slides: list[PptxSlide]` (presentation order, hidden slides included),
+`has_macros: bool` (the presentation part's `vbaProject` relationship
+signal: a cheap hint, never a security decision — the standalone
+fail-closed `has_macros()` check is the authority),
+`unreadable_parts: list[str]` (the raw layer's `(part, reason)` pairs
+rendered `part: reason`, capped at 100 entries and at 32,768 scalar values
+per entry), `entries_truncated: bool` (the running entry budget counts
+slides, shapes, paragraphs, tables, cells, links, images, comments, notes,
+and unreadable parts — each is an entry object — and the raw layer's own
+omitted unreadable parts past its report cap), and `text_truncated: bool`
+(the cumulative 64 MiB text budget omitted an entry, or a bounded metadata
+field was capped at 32,768 scalar values). Shape geometry is deliberately
+absent: a caller wanting boxes is on `page_geometry`.
+
+## `tors.documents.PptxSlide`
+
+One slide; `==` is structural (all seven fields). Attributes: `index: int`
+(0-based presentation order — the container anchor), `name: str | None`
+(the `<p:cSld name>`), `hidden: bool` (`<p:sld show="0">`: the author hid
+the slide from the show; its content is still reported), `shapes:
+list[PptxShape]` (the flattened preorder list), `notes:
+list[PptxParagraph]` (the speaker notes' paragraphs; `[]` when the slide
+has no notes part), `comments: list[PptxComment]`, and `damage: str |
+None` (why the slide's part could not be read; the slide keeps its place
+so a renderer can show the damage where it was).
+
+## `tors.documents.PptxShape`
+
+One flattened shape; `==` is structural (all twelve fields). `parent` is
+always `< index`, so the tree is recoverable from the flat list alone.
+Attributes: `index: int`, `parent: int | None` (the containing group's
+index), `id: int` (the `cNvPr` id, file-controlled, an anchor only),
+`kind: str` (`"shape" | "picture" | "group" | "table" | "graphic" |
+"connector" | "ole_object"`; `"graphic"` covers a graphic frame whose
+content is flattened text — a chart, a SmartArt diagram, or inline text —
+and `"table"` a graphic frame holding a DrawingML table), `name: str |
+None`, `paragraphs: list[PptxParagraph]`, `alt_text: str | None`,
+`placeholder: str | None` (`p:ph type`), `placeholder_index: int | None`
+(`p:ph idx`), `table: PptxTable | None`, `image: PptxImage | None`, and
+`link: PptxLink | None` (the shape's own click action, separate from the
+hyperlinks on the runs inside it; its `text` is empty).
+
+## `tors.documents.PptxParagraph`
+
+One text-body paragraph; `==` is structural (all seven fields). Attributes:
+`kind: str` (`"paragraph" | "list_item"` — a list item when the file
+declares a bullet or auto-number on it; a paragraph that inherits its
+bullet from the placeholder reports `"paragraph"`, since the raw layer
+does not resolve inheritance), `level: int` (`a:pPr lvl`), `text: str`
+(runs and field display text joined, each `a:br` a newline),
+`list_format: str | None` (`"char" | "auto_num" | "picture"` when the
+file declares a bullet), `start_number: int | None` (`auto_num` only: the
+declared `startAt` when it is not 1), `marker: str | None` (`char` only:
+the literal marker character; numbering schemes are described by
+`list_format`/`start_number`, not by a rendered marker), and `links:
+list[PptxLink]` (the hyperlinks of the runs inside it).
+
+## `tors.documents.PptxTable`
+
+One DrawingML table; `==` is structural (all five fields). Attributes:
+`rows: int`, `cols: int` (the widest row's cell span sum),
+`first_row_header: bool` (`<a:tblPr firstRow="1">`; a table declaring no
+header reports `False`), `last_row_header: bool`, and `cells:
+list[PptxCell]` (row-major, merge-continuation cells included).
+
+## `tors.documents.PptxCell`
+
+One table cell; `==` is structural (all eight fields). Attributes: `row:
+int`, `col: int` (0-based; the gridSpan-accumulated start column), `text:
+str` (its paragraphs joined, one per line), `row_span: int` / `col_span:
+int` (the declared `rowSpan`/`gridSpan`, clamped; 1 when undeclared),
+`h_merge: bool` / `v_merge: bool` (merge-continuation cells are real cells
+the file carries: reported, never hidden), and `links: list[PptxLink]`.
+
+## `tors.documents.PptxLink`
+
+One hyperlink; `==` is structural (all four fields). Attributes: `text:
+str` (the hyperlinked runs' text, bounded by the cumulative 64 MiB text
+budget like `PptxParagraph.text`; empty for a shape-level click action),
+`href: str | None` (the external URL), `anchor: str | None` (the internal
+target, `ppaction://...` included; both target fields are capped at 32,768
+scalar values), and `tooltip: str | None`.
+
+## `tors.documents.PptxImage`
+
+One picture's metadata — bytes never cross this surface; `==` is
+structural (all three fields). Attributes: `relationship_id: str | None`
+(`a:blip r:embed`), `file_ext: str | None` (the image part's format,
+`"png"`, `"jpeg"`, …), and `link_target: str | None` (a linked picture's
+external target: the image lives outside the package).
+
+## `tors.documents.PptxComment`
+
+One slide comment; `==` is structural (both fields). Attributes: `author:
+str | None` (when the deck's author list resolves the comment's id; capped
+at 32,768 scalar values) and `text: str` (the comment body, bounded by the
+cumulative 64 MiB text budget like prose).
 
 ## `tors.documents.XlsxStructure`
 

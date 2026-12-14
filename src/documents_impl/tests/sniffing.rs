@@ -538,6 +538,23 @@ fn sniff_reader_agrees_with_sniff_on_every_container() {
     assert_eq!(sniff_reader(&mut empty, 0).unwrap(), None);
 }
 
+#[test]
+fn sniffers_apply_the_same_local_header_name_check() {
+    // The central directory says `mimetype`; the local header says `Mimetype`.
+    // Both sniffers must reject the smuggled metadata part identically rather
+    // than letting the seekable lane classify bytes the in-memory lane refused.
+    let mut package = zip_of(&[(
+        "mimetype",
+        b"application/vnd.oasis.opendocument.text".as_slice(),
+    )]);
+    package[30] = b'M';
+    let expected = sniff(&package);
+    assert_eq!(expected, None);
+    let len = package.len() as u64;
+    let mut reader = std::io::Cursor::new(package);
+    assert_eq!(sniff_reader(&mut reader, len).unwrap(), expected);
+}
+
 /// A container whose package metadata sits past the 64 KiB sniff prefix and
 /// whose classification cannot be satisfied by `CONVENTIONAL_PATHS` presence:
 /// the prefix alone names nothing, and only reading the late `[Content_Types].xml`

@@ -309,10 +309,12 @@ impl PageGeometry {
 /// floor, XML nesting depth 100 on its own 16 MB parse stack, and a
 /// per-document text budget (256 Mi-character ceiling, scaled down for
 /// small inputs) that truncates with an explicit notice. The seam adds a
-/// stricter 512 MiB total-across-parts audit before the engine parses the
-/// container (see [`OXIDE_MAX_TOTAL_DECOMPRESSED`] and
-/// `audit_oxide_container`), so this input-side bound composes with a
-/// decompression-side one instead of standing alone against it. At the
+/// stricter container audit before either office engine parses anything
+/// (100,000 entries, 128 MiB for any one part, 512 MiB across all parts,
+/// and a 1,000x inflate ratio above a 16 MiB floor; see
+/// [`OXIDE_MAX_TOTAL_DECOMPRESSED`] and `audit_oxide_container`), so this
+/// input-side bound composes with a decompression-side one instead of
+/// standing alone against it. At the
 /// measured ~146×, the 32
 /// MiB default ceiling's honest worst case on the anydoc lane is ~4.6
 /// GiB: not a survivable spike on a small ingestion worker; callers
@@ -332,15 +334,19 @@ impl PageGeometry {
 /// (and the binding's `max_bytes=` binds it pre-read).
 pub const DEFAULT_ANYDOC_INPUT_LIMIT: usize = 32 * 1024 * 1024;
 
-/// The oxide lane's total-decompression ceiling: 512 MiB, the most one
-/// container's parts may inflate to IN SUM on `backend="oxide"`, the same
-/// number anydoc's package limit carries and office_oxide's per-part cap
-/// names. office_oxide 0.1.17's own package-wide account is 2 GiB; this
-/// seam's 512 MiB ceiling is deliberately stricter. Declared sizes are
+/// The total-decompression ceiling: 512 MiB, the most one container's
+/// parts may inflate to IN SUM on either office lane, the same number
+/// anydoc's package limit carries and office_oxide's per-part cap names.
+/// office_oxide 0.1.17's own package-wide account is 2 GiB; this seam's
+/// 512 MiB ceiling is deliberately stricter. Declared sizes are
 /// attacker-controlled, so the seam checks both their sum and the actual
-/// inflated bytes before the engine parses anything: see
-/// `audit_oxide_container`.
-pub const OXIDE_MAX_TOTAL_DECOMPRESSED: u64 = 512 * 1024 * 1024;
+/// inflated bytes before either engine parses anything: see
+/// `audit_oxide_container`. Sums are not the whole policy: the same audit
+/// also refuses any ONE part past 128 MiB (`ZipAuditLimits::DEFAULT`),
+/// which is tighter than the 512 MiB per-part cap office_oxide applies
+/// underneath it.
+pub const OXIDE_MAX_TOTAL_DECOMPRESSED: u64 =
+    crate::zip_audit::ZipAuditLimits::DEFAULT.max_total_bytes;
 
 /// The caller-tuned conversion knobs beyond the routing arguments: one
 /// struct so later knobs (an HTML title mode, positioned-output shape,
@@ -374,11 +380,12 @@ pub struct ConvertOptions<'a> {
     /// ~4.6 GiB, so tighter is often right. The honest limits of what it
     /// bounds: the bytes handed in, never the bytes they inflate to. The
     /// inflated side is bounded one lane deep: anydoc caps decompression
-    /// engine-side (its package limits), the oxide lane caps what a
-    /// container's parts inflate to in total at the seam
-    /// ([`OXIDE_MAX_TOTAL_DECOMPRESSED`], 512 MiB across all parts, on
-    /// top of office_oxide's 512 MiB per-part cap), and msg caps
-    /// decompressed RTF at [`msg_impl::MAX_RTF_DECOMPRESSED_BYTES`]. Other
+    /// engine-side (its package limits), the seam audits every ZIP-backed
+    /// container on both office lanes before either engine parses it
+    /// ([`OXIDE_MAX_TOTAL_DECOMPRESSED`], 512 MiB across all parts, plus
+    /// 128 MiB for any one part and a 1,000x inflate ratio above a 16 MiB
+    /// floor), and msg caps decompressed RTF at
+    /// [`msg_impl::MAX_RTF_DECOMPRESSED_BYTES`]. Other
     /// lanes have no general output-size cap. The pdf_oxide lane is unmetered by
     /// this knob: its own limits govern.
     pub max_bytes: Option<usize>,
@@ -398,37 +405,31 @@ pub struct ConvertOptions<'a> {
 }
 
 /// The most entries one structure payload materializes: 200,000, applied
-/// in document order to ALL THREE entry lists as ONE RUNNING BUDGET —
-/// the cap counts every materialized entry object: docx BLOCKS and the
-/// TABLE CELLS inside a table block (a cell is an entry object: 1M cells
-/// rode inside ONE block pre-fix — blocks=1, marker false, 1M cell
-/// objects in the payload), xlsx CELLS, html NODES and the GRID CELLS
-/// inside a table node (300k cells rode inside ONE node pre-fix). The
-/// walk stops building at zero remaining (xlsx's sheet walk has always
-/// enforced the running budget; docx and html do now — the pre-fix
-/// truncate-after-build let the cell lists through whole). The honest
-/// statement of what this bounds: PAYLOAD CONSTRUCTION, not the parse —
-/// office_oxide has already materialized every Cell and every docx block
-/// by the time the seam sees them, so nothing here can un-spend the
-/// parse, and the html collector has already built the node array. A
-/// marshalling bound with a marker (`entries_truncated`), never a
-/// refusal: per-object Python overhead (>> string bytes) is what a big
-/// document costs past this point. Every format spends from the same
-/// 200,000-entry running budget: DOCX blocks and table cells, HTML nodes
-/// and grid cells, and XLSX metadata entries (worksheets, chartsheets,
-/// unreadable sheets, unreadable parts, defined names, merged cells,
-/// hyperlinks, comments) plus cells. XLSX marshals metadata in Phase 1
-/// before cells in Phase 2, so normal-sized metadata survives cell-count
-/// truncation while hostile metadata counts stay bounded. Truncate-with-
-/// marker, never refuse — and never `page_tables`' `tables_refused` shape,
-/// which is an engine-cost bail-out with per-page semantics, not a
-/// truncation precedent. The stopped prefix keeps the reading-order
-/// invariants: a docx table cut mid-cells keeps its grid metadata
-/// (rows/cols/widths), its kept cells row-major; an html walk stopped at
-/// the budget keeps parents-before-children (a parent is always earlier,
-/// so the kept prefix is closed under `parent`), and cells inside a
-/// stopped table drop WITH the table (a kept node's grid cells are its
-/// own, below its own budget spend).
+/// in document order to ALL entry lists as ONE RUNNING BUDGET.
+/// Every materialized entry object spends from this budget, and the walk stops
+/// building at zero remaining. The honest statement of what this bounds:
+/// PAYLOAD CONSTRUCTION, not the parse — office_oxide has already materialized
+/// every raw document object by the time the seam sees it, so nothing here can
+/// un-spend the parse, and the html collector has already built the node array.
+/// A marshalling bound with a marker (`entries_truncated`), never a refusal:
+/// per-object Python overhead (>> string bytes) is what a big document costs
+/// past this point. Every format spends from the same 200,000-entry running
+/// budget: DOCX blocks, nested tables and cells, links, images, section breaks,
+/// unreadable parts, and reported footnote/endnote/comment counts; PPTX slides,
+/// shapes, paragraphs, tables and cells, links, images, notes, comments, and
+/// unreadable parts; HTML nodes and grid cells; and XLSX metadata entries
+/// (worksheets, chartsheets, unreadable sheets, unreadable parts, defined names,
+/// merged cells, hyperlinks, comments) plus cells. XLSX marshals metadata in
+/// Phase 1 before cells in Phase 2, so normal-sized metadata survives cell-count
+/// truncation while hostile metadata counts stay bounded. Truncate-with-marker,
+/// never refuse — and never `page_tables`' `tables_refused` shape, which is an
+/// engine-cost bail-out with per-page semantics, not a truncation precedent.
+/// The stopped prefix keeps the reading-order invariants: a docx table cut
+/// mid-cells keeps its grid metadata (rows/cols/widths), its kept cells
+/// row-major; an html walk stopped at the budget keeps parents-before-children
+/// (a parent is always earlier, so the kept prefix is closed under `parent`),
+/// and cells inside a stopped table drop WITH the table (a kept node's grid
+/// cells are its own, below its own budget spend).
 pub const MAX_STRUCTURE_ENTRIES: usize = 200_000;
 
 /// The default per-field cap on emitted XLSX text, in Unicode scalar
@@ -440,26 +441,39 @@ pub const MAX_STRUCTURE_ENTRIES: usize = 200_000;
 /// the total.
 pub const DEFAULT_XLSX_CELL_CHARS: usize = 32_768;
 
-/// The cumulative UTF-8 text budget across one XLSX structure payload
-/// (64 MiB — twice the default 32 MiB input ceiling). All file-controlled
-/// variable-length text in the payload — workbook defined names, chartsheet,
-/// unreadable-sheet, and unreadable-part names, worksheet names, declared
-/// dimensions, worksheet damage notices (`XlsxSheet::damage`), merged cell
-/// ranges, hyperlink refs/hrefs/anchors/tooltips,
-/// comment refs/authors/text, cell string/error/temporal values, cell
-/// formulas, and per-cell `number_format` strings — charges its emitted
-/// UTF-8 byte length against this budget (metadata first in Phase 1, then
-/// cells in document order in Phase 2). Generated or static fields whose
-/// width is bounded by construction (`XlsxCell::reference`, computed
-/// `XlsxSheet::used_range`, `XlsxCell::kind`, `XlsxSheet::state`) do not
-/// charge it. This is a logical emitted-text budget rather than an exact
-/// process-RSS bound: interned shared strings and memoized `number_format`
-/// `Arc<str>`s are charged per referencing cell because PyO3 getters
-/// materialize a fresh Python `str` on each access. When a charge would
-/// exceed the remaining budget, emission of that list (or worksheet header)
-/// stops and `entries_truncated` + `text_truncated` are set (plus
-/// `XlsxSheet::comments_truncated` if a sheet's comment list stopped early).
-pub const MAX_XLSX_STRUCTURE_TEXT_BYTES: usize = 64 * 1024 * 1024;
+/// The cumulative UTF-8 text ceiling one structure payload may emit (64 MiB,
+/// twice the default 32 MiB input ceiling): the DOCX/XLSX/PPTX builders charge
+/// the text they emit against it in document order, and exhaustion stops emission with
+/// `text_truncated` (and `entries_truncated` where the omitted object went with
+/// its text) rather than shortening a field. Prose (`DocxBlock.text`,
+/// `DocxCell.text`, `DocxLink.text`, `PptxParagraph.text`, `PptxCell.text`,
+/// `PptxLink.text`, `PptxComment.text`) is bounded by this budget alone, so a
+/// legitimate long paragraph is never chopped; bounded metadata fields (names,
+/// style ids, hrefs, anchors, tooltips, alt text, markers, unreadable-part
+/// names, damage notices) additionally pass through a 32,768-scalar-value
+/// per-field cap.
+pub const MAX_STRUCTURE_TEXT_BYTES: usize = 64 * 1024 * 1024;
+
+/// The xlsx name for [`MAX_STRUCTURE_TEXT_BYTES`], kept because it is the
+/// spelling the workbook payload's contract was published under: all
+/// file-controlled variable-length XLSX text (workbook defined names,
+/// chartsheet, unreadable-sheet, and unreadable-part names, worksheet names,
+/// declared dimensions, worksheet damage notices (`XlsxSheet::damage`), merged
+/// cell ranges, hyperlink refs/hrefs/anchors/tooltips, comment
+/// refs/authors/text, cell string/error/temporal values, cell formulas, and
+/// per-cell `number_format` strings) charges its emitted UTF-8 byte length
+/// against this budget (metadata first in Phase 1, then cells in document order
+/// in Phase 2). Generated or static fields whose width is bounded by
+/// construction (`XlsxCell::reference`, computed `XlsxSheet::used_range`,
+/// `XlsxCell::kind`, `XlsxSheet::state`) do not charge it. This is a logical
+/// emitted-text budget rather than an exact process-RSS bound: interned shared
+/// strings and memoized `number_format` `Arc<str>`s are charged per referencing
+/// cell because PyO3 getters materialize a fresh Python `str` on each access.
+/// When a charge would exceed the remaining budget, emission of that list (or
+/// worksheet header) stops and `entries_truncated` + `text_truncated` are set
+/// (plus `XlsxSheet::comments_truncated` if a sheet's comment list stopped
+/// early).
+pub const MAX_XLSX_STRUCTURE_TEXT_BYTES: usize = MAX_STRUCTURE_TEXT_BYTES;
 
 /// The structure surface's caller-tuned knobs beyond the routing
 /// arguments, deliberately separate from [`ConvertOptions`]: no
@@ -483,7 +497,7 @@ pub struct StructureOptions {
     /// name/value/sheet-name fields, hyperlink
     /// cell_ref/href/anchor/tooltip fields, comment cell_ref/author/text
     /// fields, cell string/error values, and cell formulas. Serves the
-    /// xlsx row only: a `Some` value on the docx, html, or msg rows is a
+    /// xlsx row only: a `Some` value on the docx, pptx, html, or msg rows is a
     /// `Convert` refusal, never a silently-ignored knob. Decoded ISO-8601
     /// temporal values are bounded by construction and are never cut (they
     /// still charge [`MAX_XLSX_STRUCTURE_TEXT_BYTES`]); number-format codes
@@ -568,6 +582,9 @@ pub enum StructurePayload {
     /// keeps every `StructurePayload` small and lets the Python payload
     /// getter share the immutable value instead of copying its body strings.
     Msg(Arc<msg_impl::MsgStructure>),
+    /// The PPTX presentation: slides in presentation order, each with its
+    /// flattened shapes, notes, and comments from the office_oxide raw layer.
+    Pptx(PptxStructure),
 }
 
 /// The DOCX structure payload: the body's blocks in document
@@ -587,15 +604,18 @@ pub struct DocxStructure {
     /// BODIES are not body blocks and are not here (the parity claim's
     /// documented exclusions); their counts ride alongside.
     pub blocks: Vec<DocxBlock>,
-    /// PINNED: `body.section_breaks.len() + 1` — the body partition law
-    /// `DocxBlock.section` derives from. NOT `doc.sections.len()`: a
-    /// document with no body-level sectPr declares zero
-    /// `SectionProperties` yet is one section. Declared sizes belong to
-    /// `page_geometry`, not here.
+    /// PINNED: `section_breaks.len() + 1` over the admitted break prefix —
+    /// the body partition law `DocxBlock.section` derives from. NOT
+    /// `doc.sections.len()`: a document with no body-level sectPr declares
+    /// zero `SectionProperties` yet is one section. When the entry budget cuts
+    /// raw breaks, `entries_truncated` is `true` and this count reflects the
+    /// admitted prefix. Declared sizes belong to `page_geometry`, not here.
     pub sections: usize,
-    /// `body.section_breaks` verbatim: section i covers body elements
-    /// `[prev_break, section_breaks[i])`; the final section runs to the
-    /// end. Anchor math for `DocxBlock.section`.
+    /// The admitted prefix of `body.section_breaks` (all breaks on non-truncated
+    /// documents; check `entries_truncated` when the entry budget stopped raw
+    /// break emission): section i covers body elements
+    /// `[prev_break, section_breaks[i])`; the final section runs to the end.
+    /// Anchor math for `DocxBlock.section`.
     pub section_breaks: Vec<usize>,
     /// Footnote/endnote/comment BODY counts (v1 keeps note bodies out;
     /// the counts are the cheap part of the answer).
@@ -604,18 +624,32 @@ pub struct DocxStructure {
     pub endnotes: usize,
     /// Comment body count.
     pub comments: usize,
-    /// The raw layer's `unreadable_parts` verbatim (header/footer/note
+    /// The raw layer's `unreadable_parts`, bounded and capped (header/footer/note
     /// parts that exist but could not be read or parsed): mirrors
     /// [`XlsxStructure::unreadable_parts`] so partial-read loss is always on
-    /// record rather than skipped silently.
+    /// record rather than skipped silently. Each name is capped at the shared
+    /// 32,768-scalar-value field ceiling and the list at 100 entries (both
+    /// set `entries_truncated`/`text_truncated` when they bite).
     pub unreadable_parts: Vec<String>,
     /// True when the budget stopped the build at
-    /// [`MAX_STRUCTURE_ENTRIES`] — blocks OR the table cells inside a
-    /// table block (a cell is an entry object; the pre-fix
-    /// truncate-after-build let 1M cells ride inside one block) — the
-    /// marshalling bound; sheet/section metadata above stays complete —
-    /// never a refusal.
+    /// [`MAX_STRUCTURE_ENTRIES`] — blocks, the table objects and cells inside a
+    /// table block, links, images, section breaks, and reported
+    /// footnote/endnote/comment counts all spend it — or when the raw layer itself omitted unreadable parts
+    /// past its own report cap (`DocxDocument::unreadable_parts_omitted`): the
+    /// marshalling bound, never a refusal.
     pub entries_truncated: bool,
+    /// True when [`MAX_STRUCTURE_TEXT_BYTES`] omitted an entry (its text went
+    /// with it), or when any bounded metadata field was capped at 32,768
+    /// scalar values. Prose (`DocxBlock::text`, `DocxCell::text`) is never
+    /// shortened: a paragraph that does not fit is omitted whole and both
+    /// flags are set.
+    pub text_truncated: bool,
+    /// The presentation/document part's own relationship signal: a `vbaProject`
+    /// entry among its relationships. A cheap macro-presence HINT, never a
+    /// security decision: the standalone fail-closed [`crate::documents_impl::has_macros`]
+    /// check is the authority, and it is the one that reads the package
+    /// itself.
+    pub has_macros: bool,
 }
 
 /// One DOCX body block. `kind` discriminates; `level`/`outline_level`
@@ -788,6 +822,238 @@ pub struct DocxImage {
     /// (alt-less placeholder), assistive technology skips it. Carried,
     /// never dropped: it is the honest "why is there no alt text".
     pub decorative: bool,
+}
+
+/// The PPTX structure payload: the deck's slides in presentation order, from
+/// office_oxide's raw PresentationML layer. Metadata only: no shape geometry
+/// (a caller wanting boxes is on `page_geometry`) and never image bytes.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct PptxStructure {
+    /// The slides, presentation order, hidden slides included (`hidden`
+    /// says so).
+    pub slides: Vec<PptxSlide>,
+    /// The presentation part's `vbaProject` relationship signal: a cheap
+    /// macro-presence HINT, never a security decision (the standalone
+    /// fail-closed [`crate::documents_impl::has_macros`] is the authority).
+    pub has_macros: bool,
+    /// Parts that could not be used, as the raw layer's `(part, reason)`
+    /// pairs rendered `part: reason`, each capped at the shared field
+    /// ceiling and the list at 100 entries (both set
+    /// `entries_truncated`/`text_truncated` when they bite).
+    pub unreadable_parts: Vec<String>,
+    /// True when the budget stopped the build at [`MAX_STRUCTURE_ENTRIES`]
+    /// (slides, shapes, paragraphs, tables, cells, links, images, comments,
+    /// notes, and unreadable parts all spend it) or when the raw layer itself
+    /// omitted unreadable parts past its own report cap.
+    pub entries_truncated: bool,
+    /// True when [`MAX_STRUCTURE_TEXT_BYTES`] omitted an entry, or when any
+    /// bounded metadata field was capped at 32,768 scalar values.
+    pub text_truncated: bool,
+}
+
+/// One slide. `index` is the 0-based presentation position (the container
+/// anchor every nested entry is reached through).
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct PptxSlide {
+    /// 0-based presentation order.
+    pub index: usize,
+    /// The `<p:cSld name="…">` name, `None` when the slide declares none.
+    pub name: Option<String>,
+    /// `<p:sld show="0">`: the author hid the slide from the show. Its
+    /// content is still reported.
+    pub hidden: bool,
+    /// The slide's shapes, flattened iteratively in preorder: a group's
+    /// children follow it with `parent` pointing back at the group.
+    pub shapes: Vec<PptxShape>,
+    /// The speaker notes' paragraphs, `[]` when the slide has no notes part.
+    pub notes: Vec<PptxParagraph>,
+    /// The slide's comments, part order then comment order.
+    pub comments: Vec<PptxComment>,
+    /// Why the slide's part could not be read, when it could not (`None` for
+    /// a sound slide). The slide keeps its place so a renderer can show the
+    /// damage where it was.
+    pub damage: Option<String>,
+}
+
+/// One shape, flattened. `index` is the shape's position in the slide's
+/// preorder list and `parent` the containing group's, so the tree is
+/// recoverable from the flat array alone (`parent` is always `< index`).
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct PptxShape {
+    /// Position in the slide's flattened shape list.
+    pub index: usize,
+    /// The containing group's `index`, `None` for a top-level shape.
+    pub parent: Option<usize>,
+    /// The shape's `cNvPr` id, verbatim (file-controlled, an anchor only).
+    pub id: u32,
+    /// `"shape" | "picture" | "group" | "table" | "graphic" | "connector"
+    /// | "ole_object"`. The closed vocabulary: `"graphic"` covers a graphic
+    /// frame whose content is flattened text (a chart, a SmartArt diagram, or
+    /// inline text) or an unrecognised graphic, and `"table"` a graphic frame
+    /// holding a DrawingML table.
+    pub kind: &'static str,
+    /// The shape's name from `cNvPr`, `None` when it declares none.
+    pub name: Option<String>,
+    /// The shape's text body paragraphs (`[]` for a shape with no text, such
+    /// as a connector or a picture).
+    pub paragraphs: Vec<PptxParagraph>,
+    /// The accessibility description (`cNvPr descr`).
+    pub alt_text: Option<String>,
+    /// The placeholder role (`p:ph type`), `None` for a non-placeholder.
+    pub placeholder: Option<String>,
+    /// The placeholder index (`p:ph idx`), alongside `placeholder`.
+    pub placeholder_index: Option<u32>,
+    /// `kind == "table"`: the grid.
+    pub table: Option<PptxTable>,
+    /// A picture shape's metadata: rid, extension, and a linked picture's
+    /// external target. Never the image bytes.
+    pub image: Option<PptxImage>,
+    /// The shape's own click-action link (`a:hlinkClick`), separate from the
+    /// hyperlinks on the runs inside it (`PptxParagraph::links`). Its
+    /// `text` is empty: a shape-level action has no text of its own.
+    pub link: Option<PptxLink>,
+}
+
+/// One paragraph of a text body (a shape's, a notes part's, or a flattened
+/// graphic's text lines).
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct PptxParagraph {
+    /// `"paragraph" | "list_item"`. A paragraph is a list item when the file
+    /// declares a bullet or an auto-number on it; a paragraph that inherits
+    /// its bullet from the placeholder reports `"paragraph"` (the raw layer
+    /// does not resolve inheritance, and guessing it would be an opinion).
+    pub kind: &'static str,
+    /// Outline level (`a:pPr lvl`), 0-based.
+    pub level: u32,
+    /// The paragraph's visible text: runs and field display text joined,
+    /// each `a:br` a newline.
+    pub text: String,
+    /// The declared bullet's kind: `"char"` (`buChar`), `"auto_num"`
+    /// (`buAutoNum`), `"picture"` (`buBlip`), `None` when the file declares
+    /// none.
+    pub list_format: Option<&'static str>,
+    /// `auto_num` only: the declared `startAt`, when it is not 1.
+    pub start_number: Option<u32>,
+    /// `char` only: the literal marker character. Numbering schemes are
+    /// described by `list_format`/`start_number`, not by a rendered marker.
+    pub marker: Option<String>,
+    /// The hyperlinks of the runs inside this paragraph, run order.
+    pub links: Vec<PptxLink>,
+}
+
+/// One DrawingML table inside a graphic frame.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct PptxTable {
+    /// Row count.
+    pub rows: usize,
+    /// Column count: the widest row's cell span sum.
+    pub cols: usize,
+    /// `<a:tblPr firstRow="1">`: the first row is a header row. A table that
+    /// declares no header reports `false`, which is not the same as the first
+    /// row being one.
+    pub first_row_header: bool,
+    /// `<a:tblPr lastRow="1">`: the last row is a totals row.
+    pub last_row_header: bool,
+    /// The cells in row-major order, merge-continuation cells included.
+    pub cells: Vec<PptxCell>,
+}
+
+/// One table cell. `row`/`col` are 0-based grid positions (the column
+/// accumulated through each row's `gridSpan`s).
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct PptxCell {
+    /// 0-based row.
+    pub row: usize,
+    /// 0-based starting column.
+    pub col: usize,
+    /// The cell's text: its paragraphs joined, each separated by a newline.
+    pub text: String,
+    /// The declared `rowSpan` (1 when undeclared).
+    pub row_span: usize,
+    /// The declared `gridSpan` (1 when undeclared).
+    pub col_span: usize,
+    /// True when this cell is a horizontal merge continuation (a real cell
+    /// the file carries; reported, never hidden).
+    pub h_merge: bool,
+    /// True when this cell is a vertical merge continuation.
+    pub v_merge: bool,
+    /// The hyperlinks of the runs inside this cell, in reading order.
+    pub links: Vec<PptxLink>,
+}
+
+/// One hyperlink: the joined text of the runs that carry it and its target,
+/// split the way [`DocxLink`] splits one.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct PptxLink {
+    /// The hyperlinked runs' text (empty for a shape-level click action),
+    /// bounded by the cumulative text budget like `PptxParagraph::text`.
+    pub text: String,
+    /// The external URL, `None` for an internal target.
+    pub href: Option<String>,
+    /// The internal target (a slide or anchor reference, `ppaction://…`
+    /// included), `None` for an external one.
+    pub anchor: Option<String>,
+    /// The hover tooltip, when declared.
+    pub tooltip: Option<String>,
+}
+
+/// One picture shape's metadata. Bytes never cross this surface.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct PptxImage {
+    /// The relationship id the picture embeds (`a:blip r:embed`).
+    pub relationship_id: Option<String>,
+    /// The image part's format from the raw layer ("png", "jpeg", …), `None`
+    /// when it could not be inferred.
+    pub file_ext: Option<String>,
+    /// A linked picture's external target (`a:blip r:link`): the image lives
+    /// outside the package.
+    pub link_target: Option<String>,
+}
+
+/// One slide comment.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct PptxComment {
+    /// The author name when the deck's author list resolves it.
+    pub author: Option<String>,
+    /// The comment body text, bounded by the cumulative text budget (user
+    /// visible text, never chopped at a scalar count).
+    pub text: String,
 }
 
 /// The XLSX structure payload.

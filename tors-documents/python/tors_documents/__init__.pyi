@@ -1674,8 +1674,10 @@ class DocumentStructure:
         spelling, the container-aware ``xls``/``xlsx`` case included):
         provenance, and the same spelling the refusals use."""
     @property
-    def payload(self) -> DocxStructure | XlsxStructure | HtmlStructure | MsgStructure:
-        """The per-format structure: exactly one of the four payload
+    def payload(
+        self,
+    ) -> DocxStructure | XlsxStructure | PptxStructure | HtmlStructure | MsgStructure:
+        """The per-format structure: exactly one of the five payload
         classes by construction. A fresh native object per access,
         structurally equal to its siblings."""
 
@@ -1684,22 +1686,24 @@ class DocxStructure:
     office_oxide RAW layer (headings via the ladder, effective-property
     list state, block text, tables, links, real pictures), the section
     partition, the note counts, and the unreadable parts. Entries carry
-    container anchors, never boxes. ``==`` is structural (all eight
+    container anchors, never boxes. ``==`` is structural (all ten
     fields)."""
     @property
     def blocks(self) -> list[DocxBlock]:
         """The body's blocks, body order, one entry per body element."""
     @property
     def sections(self) -> int:
-        """The body partition law: ``section_breaks``' length + 1 — NOT
-        the declared SectionProperties count (a document with no
-        body-level sectPr is ONE section; declared sizes belong to
-        ``page_geometry``)."""
+        """The body partition law over the admitted break prefix:
+        ``section_breaks``' length + 1 — NOT the declared SectionProperties
+        count (a document with no body-level sectPr is ONE section; check
+        ``entries_truncated`` when raw breaks were cut; declared sizes belong
+        to ``page_geometry``)."""
     @property
     def section_breaks(self) -> list[int]:
-        """``body.section_breaks`` verbatim: section i covers body
-        elements ``[prev_break, section_breaks[i])`` — anchor math for
-        ``block.section``."""
+        """The admitted prefix of ``body.section_breaks`` (check
+        ``entries_truncated`` when the entry budget cut raw breaks): section i
+        covers body elements ``[prev_break, section_breaks[i])`` — anchor math
+        for ``block.section``."""
     @property
     def footnotes(self) -> int:
         """Footnote body count (v1 keeps note BODIES out; the counts are
@@ -1713,13 +1717,27 @@ class DocxStructure:
     @property
     def unreadable_parts(self) -> list[str]:
         """Header/footer/note parts that exist but could not be read or
-        parsed, verbatim (the report-the-loss law — content IS partial
-        here, the loss on record)."""
+        parsed, capped at 32,768 scalar values per entry and 100 entries
+        (the report-the-loss law — content IS partial, the loss on record)."""
     @property
     def entries_truncated(self) -> bool:
-        """True when the blocks stopped at ``MAX_STRUCTURE_ENTRIES``
-        (the 200,000-entry marshalling bound — never a refusal; the
-        metadata above stays complete)."""
+        """True when the entry budget stopped the build (blocks, nested
+        tables, cells, links, images, section breaks, and reported
+        footnote/endnote/comment counts all spend the 200,000-entry
+        marshalling bound — never a refusal) or the raw layer omitted
+        unreadable parts past its own report cap."""
+    @property
+    def text_truncated(self) -> bool:
+        """True when the cumulative 64 MiB text budget omitted an entry
+        (its text went with it), or a bounded metadata field was capped
+        at 32,768 scalar values. Prose is never shortened: a paragraph
+        that does not fit is omitted whole."""
+    @property
+    def has_macros(self) -> bool:
+        """The document part's ``vbaProject`` relationship signal: a
+        cheap macro-presence HINT, never a security decision (the
+        standalone fail-closed ``has_macros()`` check is the
+        authority)."""
 
 class DocxBlock:
     """One docx body block; ``==`` is structural (all fourteen fields)."""
@@ -1878,6 +1896,236 @@ class DocxImage:
     def decorative(self) -> bool:
         """The ``adec:decorative`` flag (the alt-less placeholder
         pictures assistive technology skips)."""
+
+class PptxStructure:
+    """The pptx payload: the deck's slides in presentation order from the
+    office_oxide RAW layer, each with its flattened shapes, notes, and
+    comments. Entries carry container anchors, never boxes, and picture
+    bytes never cross this surface. ``==`` is structural (all five
+    fields)."""
+    @property
+    def slides(self) -> list[PptxSlide]:
+        """The slides, presentation order, hidden slides included
+        (``hidden`` says so)."""
+    @property
+    def has_macros(self) -> bool:
+        """The presentation part's ``vbaProject`` relationship signal: a
+        cheap macro-presence HINT, never a security decision (the
+        standalone fail-closed ``has_macros()`` check is the
+        authority)."""
+    @property
+    def unreadable_parts(self) -> list[str]:
+        """Parts that could not be used, rendered ``part: reason`` (the
+        report-the-loss law)."""
+    @property
+    def entries_truncated(self) -> bool:
+        """True when the entry budget stopped the build (slides, shapes,
+        paragraphs, tables, cells, links, images, comments, notes, and
+        unreadable parts all spend it) or the raw layer omitted
+        unreadable parts past its own report cap."""
+    @property
+    def text_truncated(self) -> bool:
+        """True when the cumulative 64 MiB text budget omitted an entry,
+        or a bounded metadata field was capped at 32,768 scalar
+        values."""
+
+class PptxSlide:
+    """One pptx slide; ``==`` is structural (all seven fields)."""
+    @property
+    def index(self) -> int:
+        """0-based presentation order (the container anchor)."""
+    @property
+    def name(self) -> str | None:
+        """The slide's ``<p:cSld name>``; ``None`` when it declares
+        none."""
+    @property
+    def hidden(self) -> bool:
+        """``<p:sld show="0">``: the author hid the slide from the
+        show. Its content is still reported."""
+    @property
+    def shapes(self) -> list[PptxShape]:
+        """The slide's shapes, flattened iteratively in preorder (a
+        group's children follow it, ``parent`` pointing back)."""
+    @property
+    def notes(self) -> list[PptxParagraph]:
+        """The speaker notes' paragraphs; ``[]`` when the slide has no
+        notes part."""
+    @property
+    def comments(self) -> list[PptxComment]:
+        """The slide's comments, part order then comment order."""
+    @property
+    def damage(self) -> str | None:
+        """Why the slide's part could not be read, when it could not
+        (the slide keeps its place so a renderer can show the damage
+        where it was)."""
+
+class PptxShape:
+    """One pptx shape (flattened; ``parent`` is always ``< index``);
+    ``==`` is structural (all twelve fields)."""
+    @property
+    def index(self) -> int:
+        """Position in the slide's flattened shape list."""
+    @property
+    def parent(self) -> int | None:
+        """The containing group's ``index``; ``None`` for a top-level
+        shape."""
+    @property
+    def id(self) -> int:
+        """The shape's ``cNvPr`` id, verbatim (file-controlled, an
+        anchor only)."""
+    @property
+    def kind(self) -> str:
+        """``"shape" | "picture" | "group" | "table" | "graphic" |
+        "connector" | "ole_object"``."""
+    @property
+    def name(self) -> str | None:
+        """The shape's name from ``cNvPr``."""
+    @property
+    def paragraphs(self) -> list[PptxParagraph]:
+        """The shape's text body paragraphs (``[]`` for a shape with no
+        text)."""
+    @property
+    def alt_text(self) -> str | None:
+        """The accessibility description (``cNvPr descr``)."""
+    @property
+    def placeholder(self) -> str | None:
+        """The placeholder role (``p:ph type``)."""
+    @property
+    def placeholder_index(self) -> int | None:
+        """The placeholder index (``p:ph idx``)."""
+    @property
+    def table(self) -> PptxTable | None:
+        """``kind == "table"`` only: the grid."""
+    @property
+    def image(self) -> PptxImage | None:
+        """A picture shape's metadata (never its bytes)."""
+    @property
+    def link(self) -> PptxLink | None:
+        """The shape's own click-action link, separate from the
+        hyperlinks on the runs inside it (``text`` is empty: a
+        shape-level action has no text)."""
+
+class PptxParagraph:
+    """One pptx text-body paragraph; ``==`` is structural (all seven
+    fields)."""
+    @property
+    def kind(self) -> str:
+        """``"paragraph" | "list_item"`` (a list item when the file
+        declares a bullet or auto-number on it)."""
+    @property
+    def level(self) -> int:
+        """Outline level (``a:pPr lvl``), 0-based."""
+    @property
+    def text(self) -> str:
+        """The paragraph's visible text: runs and field display text
+        joined, each ``a:br`` a newline."""
+    @property
+    def list_format(self) -> str | None:
+        """The declared bullet's kind: ``"char"`` | ``"auto_num"`` |
+        ``"picture"``; ``None`` when the file declares none."""
+    @property
+    def start_number(self) -> int | None:
+        """``auto_num`` only: the declared ``startAt``, when it is not
+        1."""
+    @property
+    def marker(self) -> str | None:
+        """``char`` only: the literal marker character (numbering
+        schemes are described by ``list_format``/``start_number``, not
+        by a rendered marker)."""
+    @property
+    def links(self) -> list[PptxLink]:
+        """The hyperlinks of the runs inside this paragraph, run
+        order."""
+
+class PptxTable:
+    """One pptx table; ``==`` is structural (all five fields)."""
+    @property
+    def rows(self) -> int:
+        """Row count."""
+    @property
+    def cols(self) -> int:
+        """Column count: the widest row's cell span sum."""
+    @property
+    def first_row_header(self) -> bool:
+        """``<a:tblPr firstRow="1">``: the first row is a header row (a
+        table declaring no header reports ``False``)."""
+    @property
+    def last_row_header(self) -> bool:
+        """``<a:tblPr lastRow="1">``: the last row is a totals row."""
+    @property
+    def cells(self) -> list[PptxCell]:
+        """The cells, row-major, merge-continuation cells included."""
+
+class PptxCell:
+    """One pptx table cell; ``==`` is structural (all eight fields)."""
+    @property
+    def row(self) -> int:
+        """0-based row."""
+    @property
+    def col(self) -> int:
+        """0-based starting column (gridSpan accumulation)."""
+    @property
+    def text(self) -> str:
+        """The cell's text: its paragraphs joined, one per line."""
+    @property
+    def row_span(self) -> int:
+        """The declared ``rowSpan`` (1 when undeclared)."""
+    @property
+    def col_span(self) -> int:
+        """The declared ``gridSpan`` (1 when undeclared)."""
+    @property
+    def h_merge(self) -> bool:
+        """True when this cell is a horizontal merge continuation (a
+        real cell the file carries; reported, never hidden)."""
+    @property
+    def v_merge(self) -> bool:
+        """True when this cell is a vertical merge continuation."""
+    @property
+    def links(self) -> list[PptxLink]:
+        """The hyperlinks of the runs inside this cell, reading
+        order."""
+
+class PptxLink:
+    """One pptx hyperlink; ``==`` is structural (all four fields)."""
+    @property
+    def text(self) -> str:
+        """The hyperlinked runs' text (empty for a shape-level click
+        action)."""
+    @property
+    def href(self) -> str | None:
+        """The external URL; ``None`` for an internal target."""
+    @property
+    def anchor(self) -> str | None:
+        """The internal target (a slide or anchor reference,
+        ``ppaction://...`` included); ``None`` for an external one."""
+    @property
+    def tooltip(self) -> str | None:
+        """The hover tooltip, when declared."""
+
+class PptxImage:
+    """One pptx picture's metadata (bytes never cross this surface);
+    ``==`` is structural (all three fields)."""
+    @property
+    def relationship_id(self) -> str | None:
+        """The relationship id the picture embeds
+        (``a:blip r:embed``)."""
+    @property
+    def file_ext(self) -> str | None:
+        """The image part's format ("png", "jpeg", ...); ``None`` when
+        it could not be inferred."""
+    @property
+    def link_target(self) -> str | None:
+        """A linked picture's external target (``a:blip r:link``): the
+        image lives outside the package."""
+
+class PptxComment:
+    """One pptx slide comment; ``==`` is structural (both fields)."""
+    @property
+    def author(self) -> str | None:
+        """The author name when the deck's author list resolves it."""
+    @property
+    def text(self) -> str:
+        """The comment body text."""
 
 class XlsxStructure:
     """The xlsx payload: the worksheets (kind-filtered from the raw
@@ -2393,28 +2641,33 @@ def document_structure(
 ) -> DocumentStructure:
     """The structure surface: one report whose
     ``format`` discriminates and whose ``payload`` is exactly one of
-    :class:`DocxStructure` / :class:`XlsxStructure` / :class:`HtmlStructure`
-    / :class:`MsgStructure`
+    :class:`DocxStructure` / :class:`XlsxStructure` / :class:`PptxStructure`
+    / :class:`HtmlStructure` / :class:`MsgStructure`
     (isinstance narrowing). docx: the raw layer's blocks (headings via the
     ladder — ``level`` clamped 1..=6 plus the raw ``outline_level`` —
     effective-property list state, block text, table grids with
     gridSpan/vMerge spans, links, real pictures, the section partition,
-    note counts, unreadable_parts); xlsx: the worksheets (hidden/macro
-    served, chart/dialog tabs named), the used range COMPUTED from the
-    parsed cells, values as the file states them (``type``-discriminated,
-    shared strings dereferenced and bounded at the per-field text cap,
-    numeric date/datetime/time/duration number formats decoded to strict
-    ISO-8601 with ``raw_serial`` and format provenance), formulas
-    text+cache both labeled, merges, hyperlinks, comments, defined names,
-    unreadable_sheets, unreadable_parts; html: the conversion lane's own
-    parse with the structure collector on (the nine reachable node kinds,
-    heading id attributes, link annotations with byte ranges, table grids with
-    spans/header flags) — the conversion output discarded; msg: the
-    crate's own MS-OXMSG reader (sender, To/Cc/Bcc with SMTP over X.500
-    spellings, envelope fields, sent/received kept apart, every body part
-    raw, metadata-only attachments, ``unreadable_parts``). Entries carry
-    container anchors, never boxes. Every refused format (pdf,
-    doc/xls/ppt, pptx, rtf/odt/ods/odp/epub/csv) refuses on EVERY backend
+    note counts, unreadable_parts, ``has_macros``); xlsx: the worksheets
+    (hidden/macro served, chart/dialog tabs named), the used range COMPUTED
+    from the parsed cells, values as the file states them
+    (``type``-discriminated, shared strings dereferenced and bounded at the
+    per-field text cap, numeric date/datetime/time/duration number formats
+    decoded to strict ISO-8601 with ``raw_serial`` and format provenance),
+    formulas text+cache both labeled, merges, hyperlinks, comments, defined
+    names, unreadable_sheets, unreadable_parts; pptx: the raw layer's slides
+    (index, name, hidden, damage), iteratively flattened shapes in preorder
+    (``shape | picture | group | table | graphic | connector | ole_object``),
+    paragraphs with declared bullets and joined hyperlinks, tables with spans
+    and merge flags, metadata-only pictures, speaker notes, comments with
+    resolved authors, ``has_macros``, and ``unreadable_parts``; html: the
+    conversion lane's own parse with the structure collector on (the nine
+    reachable node kinds, heading id attributes, link annotations with byte
+    ranges, table grids with spans/header flags) — the conversion output
+    discarded; msg: the crate's own MS-OXMSG reader (sender, To/Cc/Bcc with
+    SMTP over X.500 spellings, envelope fields, sent/received kept apart,
+    every body part raw, metadata-only attachments, ``unreadable_parts``).
+    Entries carry container anchors, never boxes. Every refused format (pdf,
+    doc/xls/ppt, rtf/odt/ods/odp/epub/csv) refuses on EVERY backend
     with a format-level ValueError fired before the authoritative
     whole-document read (pdf's answer is already page_layout/page_tables;
     a ZIP whose outer directory lies past the prefix resolves that bounded
@@ -2429,20 +2682,24 @@ def document_structure(
     fix-it). There is NO ``password=``: no served format accepts one. An
     explicit ``max_bytes=`` binds before the read; ``None`` keeps the
     32 MiB default ceiling on every served row; the office/html 200,000-entry
-    payload cap (shared across metadata entries and cells on xlsx, just as across
-    blocks/cells on docx and nodes/grid-cells on html) truncates with
-    ``entries_truncated``, never refusing; msg has its own caps of 2,048
-    recipients, 2,048 attachments, and 32 unreadable-part records.
+    payload cap (shared across metadata entries and cells on xlsx, across
+    blocks/tables/cells/links/images/breaks/notes/unreadable parts on docx,
+    across slides/shapes/paragraphs/tables/cells/links/images/notes/comments/unreadable
+    parts on pptx, and across nodes/grid-cells on html) and the 64 MiB
+    cumulative emitted-text budget on docx/xlsx/pptx truncate with
+    ``entries_truncated`` / ``text_truncated``, never refusing; msg has its
+    own caps of 2,048 recipients, 2,048 attachments, and 32 unreadable-part
+    records.
     ``max_cell_chars=`` bounds each emitted file-controlled variable-length
     xlsx text field (worksheet names, declared dimensions, worksheet damage
     notices, merged-cell ranges, chartsheet, unreadable-sheet, and
     unreadable-part names, defined names, hyperlinks, comments, cell values,
     and formulas) in Unicode scalar values (``None`` applies the 32,768
     default), and all file-controlled variable-length text across the payload
-    (including per-cell ``number_format`` strings) also stays inside a 64 MiB
+    (including per-cell ``number_format`` strings) also stays inside the 64 MiB
     cumulative emitted-text budget; capped items report their truncation
     flag and either bound sets ``text_truncated`` on the payload. A
-    non-``None`` cap on docx/html/msg is a ``ValueError``. A number-format
+    non-``None`` cap on docx/pptx/html/msg is a ``ValueError``. A number-format
     code past 255 scalar values is omitted, reported on
     ``number_format_omitted``. The whole read+resolve+structure pass runs
     GIL-free."""

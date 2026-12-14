@@ -66,6 +66,15 @@ from tors_documents._tors_documents import (
     PageTables,
     PdfPermissions,
     PdfSecurity,
+    PptxCell,
+    PptxComment,
+    PptxImage,
+    PptxLink,
+    PptxParagraph,
+    PptxShape,
+    PptxSlide,
+    PptxStructure,
+    PptxTable,
     Row,
     Table,
     TextChar,
@@ -155,6 +164,15 @@ __all__ = [
     "PdfDocument",
     "PdfPermissions",
     "PdfSecurity",
+    "PptxCell",
+    "PptxComment",
+    "PptxImage",
+    "PptxLink",
+    "PptxParagraph",
+    "PptxShape",
+    "PptxSlide",
+    "PptxStructure",
+    "PptxTable",
     "Row",
     "Table",
     "TextChar",
@@ -1152,13 +1170,15 @@ def document_structure(
     """Extract structured document content (the full contract is in the
     native function's docstring): one report whose ``format``
     discriminates and whose ``payload`` is exactly one of
-    :class:`DocxStructure` / :class:`XlsxStructure` / :class:`HtmlStructure` /
+    :class:`DocxStructure` / :class:`XlsxStructure` /
+    :class:`PptxStructure` / :class:`HtmlStructure` /
     :class:`MsgStructure` — narrow with ``isinstance(report.payload, ...)``.
     docx: the body's
     blocks (headings with ``level`` clamped 1..=6 plus the raw
     ``outline_level``, effective-property list state, block text, tables
     with gridSpan/vMerge spans and ``tblCaption``, links, real pictures,
-    the section partition, note counts, ``unreadable_parts``); xlsx: the
+    the section partition, note counts, ``unreadable_parts``,
+    ``has_macros``); xlsx: the
     worksheets (hidden/macro served, chart/dialog tabs named), the used
     range COMPUTED from the parsed cells, values as the file states them
     (``type``-discriminated, shared strings dereferenced and bounded at
@@ -1166,6 +1186,13 @@ def document_structure(
     formats decoded to strict ISO-8601 with ``raw_serial`` and format
     provenance), formulas text+cache both labeled, merges, hyperlinks,
     comments, defined names, ``unreadable_sheets``, ``unreadable_parts``;
+    pptx: the slides in presentation order (index, name, ``hidden`` flag,
+    ``damage``), each with its shapes flattened in preorder (``parent``
+    always ``< index``; kinds ``shape``/``picture``/``group``/``table``/
+    ``graphic``/``connector``/``ole_object``), their paragraphs (kind,
+    level, text, declared bullet state, run hyperlinks), alt text,
+    placeholders, tables with spans and merge flags, picture metadata
+    (never bytes), speaker notes, slide comments, and ``has_macros``;
     html: the conversion
     lane's own parse with the structure collector on (the nine reachable
     node kinds, heading ``id`` attributes, link annotations with byte
@@ -1174,7 +1201,7 @@ def document_structure(
     To/Cc/Bcc recipients, envelope fields, raw body parts, and metadata-only
     attachments). Entries carry container anchors, never boxes. ``backend=``
     is ``"auto"``/``"oxide"`` (identical on the served office rows); every
-    refused format (pdf, doc/xls/ppt, pptx, rtf/odt/ods/odp/epub/csv) refuses
+    refused format (pdf, doc/xls/ppt, rtf/odt/ods/odp/epub/csv) refuses
     on every backend with a format-level ``ValueError`` fired before the
     authoritative whole-document read (``pdf``'s answer is already
     ``page_layout``/``page_tables``); a ZIP whose outer directory lies past
@@ -1190,7 +1217,10 @@ def document_structure(
     explicit ``max_bytes=`` binds before the read; ``None`` keeps the
     32 MiB default ceiling on every served row; the office/html 200,000-entry
     payload cap (shared across metadata entries and cells on xlsx, just as across
-    blocks/cells on docx and nodes/grid-cells on html) truncates with
+    blocks/nested tables/cells/links/images/section breaks and reported
+    footnote/endnote/comment counts on docx,
+    slides/shapes/paragraphs/tables/cells/links/images/comments/notes on pptx,
+    and nodes/grid-cells on html) truncates with
     ``entries_truncated``, never refusing; msg separately caps recipients and
     attachments at 2,048 each and ``unreadable_parts`` at 32. ``max_cell_chars=``
     bounds each emitted file-controlled variable-length xlsx text field
@@ -1198,11 +1228,13 @@ def document_structure(
     merged-cell ranges, chartsheet, unreadable-sheet, and unreadable-part
     names, defined names, hyperlinks, comments, cell values, and formulas) in
     Unicode scalar values (``None`` applies the 32,768 default), and all
-    file-controlled variable-length text across the payload (including
-    per-cell ``number_format`` strings) also stays inside a 64 MiB
-    cumulative emitted-text budget; capped items report their truncation
+    file-controlled variable-length text across docx/xlsx/pptx (including
+    per-cell ``number_format`` strings) also stays inside a shared 64 MiB
+    cumulative emitted-text budget, with bounded metadata fields capped at
+    32,768 scalar values each (prose is never shortened: an entry whose
+    text does not fit is omitted whole); capped items report their truncation
     flag and either bound sets ``text_truncated`` on the payload. A
-    non-``None`` cap on docx/html/msg is a ``ValueError``. A number-format
+    non-``None`` cap on docx/pptx/html/msg is a ``ValueError``. A number-format
     code past 255 scalar values is omitted, reported on
     ``number_format_omitted``. The whole read+resolve+structure pass runs
     GIL-free."""

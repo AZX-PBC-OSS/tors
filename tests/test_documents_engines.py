@@ -143,8 +143,8 @@ def test_auto_backend_converts_every_format_and_aligns(tmp_path: Path, kind: str
 
 @pytest.mark.parametrize(
     "kind",
-    ["docx_rich", "docm_rich", "xlsx", "xlsm", "pptx_rich"],
-    ids=["docx-rich", "docm-rich", "xlsx", "xlsm", "pptx-rich"],
+    ["docx_rich", "docm_rich", "xlsx", "xlsm", "pptx_rich", "ppsx_rich"],
+    ids=["docx-rich", "docm-rich", "xlsx", "xlsm", "pptx-rich", "ppsx-rich"],
 )
 def test_the_oxide_forced_backend_converts_the_ooxml_family_and_aligns(
     tmp_path: Path, kind: str
@@ -156,10 +156,8 @@ def test_the_oxide_forced_backend_converts_the_ooxml_family_and_aligns(
     gate as the auto lane's matrix (every oracle line survives) plus the
     resolved name; the structural gates stay on the auto lane (lean by
     design: the overlap is content parity, not a second structure
-    contract). The macro-enabled aliases (docm_rich/xlsm) are part of the
-    working overlap (office_oxide reads the macroEnabled main+xml content
-    type); ppsx_rich is deliberately absent: office_oxide refuses the
-    slideshow content type, a divergence the alias class below pins."""
+    contract). All three OOXML aliases (docm_rich/xlsm/ppsx_rich) are part
+    of the working overlap."""
     path = materialize_engine(tmp_path, kind)
     resolved, markdown = to_markdown(path, backend="oxide")
     assert resolved == engine_resolved_name(kind)
@@ -896,9 +894,9 @@ class TestOoxmlAliasContainers:
     """The alias contract: the conversion is the base format's:
     byte-identical output, the base kind's resolved name, reachable by the
     alias extension (the routing caller's file naming) and the alias name
-    (the format= vocabulary): plus the honest lane divergence (oxide
-    refuses ppsx's slideshow content type) and the xlsb disclosure (the
-    name routes the Excel kind; genuine BIFF12 content is refused)."""
+    (the format= vocabulary) on both anydoc and oxide lanes, plus the xlsb
+    disclosure (the name routes the Excel kind; genuine BIFF12 content is
+    refused)."""
 
     @pytest.mark.parametrize(
         ("kind", "base"),
@@ -930,18 +928,14 @@ class TestOoxmlAliasContainers:
             assert resolved == engine_resolved_name(kind)
             assert markdown == sniffed[1], f"{kind}: the alias NAME changed the conversion"
 
-    def test_the_oxide_lane_refuses_ppsx_cleanly(self, tmp_path: Path) -> None:
-        """The honest lane divergence: office_oxide checks the presentation
-        content type and refuses the slide-show variant: a typed
-        ValueError naming what the package holds and what was expected,
-        never a silent fallback and never a crash. (docm/xlsm are in the
-        oxide lane's working overlap: the forced-oxide matrix above.)"""
-        path = materialize_engine(tmp_path, "ppsx_rich")
-        with pytest.raises(ValueError, match="format mismatch") as raised:
-            to_markdown(path, backend="oxide")
-        message = str(raised.value)
-        assert "slideshow.macroEnabled.main+xml" in message, message
-        assert "expected a PresentationML presentation" in message, message
+    def test_the_oxide_lane_converts_ppsx_as_pptx(self, tmp_path: Path) -> None:
+        """A genuine .ppsx slideshow package converts cleanly on the oxide lane
+        as pptx, matching the base pptx fixture byte-identically."""
+        ppsx_path = materialize_engine(tmp_path, "ppsx_rich")
+        pptx_path = materialize_engine(tmp_path, "pptx_rich")
+        resolved, markdown = to_markdown(ppsx_path, backend="oxide")
+        assert resolved == "pptx"
+        assert (resolved, markdown) == to_markdown(pptx_path, backend="oxide")
 
     def test_genuine_xlsb_content_is_refused_not_mangled(self, tmp_path: Path) -> None:
         """The xlsb disclosure, pinned: "xlsb" is a name in the format
@@ -1907,6 +1901,13 @@ def _zip_bomb_docx(path: Path, inflated_mib: int) -> None:
     run (a real zip bomb's shape: hundreds of MiB inside a few hundred
     KiB of stored zip) streamed in 1 MiB chunks, wrapped in enough XML to
     be the part it claims."""
+    _zip_bomb_docx_parts(path, [("word/document.xml", inflated_mib)])
+
+
+def _zip_bomb_docx_parts(path: Path, parts: list[tuple[str, int]]) -> None:
+    """A valid docx whose named parts each declare and inflate to their MiB
+    count (the same streamed, compressible shape as `_zip_bomb_docx`)."""
+    main = parts[0][0]
     content_types = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
         '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
@@ -1922,39 +1923,40 @@ def _zip_bomb_docx(path: Path, inflated_mib: int) -> None:
         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
         '<Relationship Id="rId1" Type='
         '"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"'
-        ' Target="word/document.xml"/></Relationships>\n'
+        f' Target="{main}"/></Relationships>\n'
     )
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("[Content_Types].xml", content_types)
         archive.writestr("_rels/.rels", rels)
-        with archive.open("word/document.xml", "w") as part:
-            prefix = (
-                b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
-                b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-                b"<w:body><w:p><w:r><w:t xml:space=\"preserve\">"
-            )
-            suffix = b"</w:t></w:r></w:p></w:body></w:document>"
-            part.write(prefix)
-            written = len(prefix)
-            target = inflated_mib * _MIB - len(suffix)
-            chunk = b"x" * _MIB
-            while written < target:
-                part.write(chunk[: min(len(chunk), target - written)])
-                written += min(len(chunk), target - written)
-            part.write(suffix)
+        for name, inflated_mib in parts:
+            with archive.open(name, "w") as part:
+                prefix = (
+                    b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                    b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                    b'<w:body><w:p><w:r><w:t xml:space="preserve">'
+                )
+                suffix = b"</w:t></w:r></w:p></w:body></w:document>"
+                part.write(prefix)
+                written = len(prefix)
+                target = inflated_mib * _MIB - len(suffix)
+                chunk = b"x" * _MIB
+                while written < target:
+                    part.write(chunk[: min(len(chunk), target - written)])
+                    written += min(len(chunk), target - written)
+                part.write(suffix)
 
 
 class TestZipBombRefusals:
-    """The two decompression caps a zip-bombed OOXML container must hit,
-    each pinned as the typed refusal it is (the caps' existence is the
-    pin: an RSS bound would flake on memory accounting, so none is
-    asserted). Measured on this tree: the anydoc lane refuses
-    a 400 MiB part on its declared size at the zip directory, before an
-    inflate; the oxide lane refuses a 600 MiB declared part
-    pre-decompression in ~0.03s at ~20 MiB RSS (asserted here only as a
-    typed refusal plus a sub-second wall: the speed is the
-    pre-decompression proof: an inflated refusal would take seconds and
-    gigabytes)."""
+    """The decompression caps a zip-bombed OOXML container must hit, each
+    pinned as the typed refusal it is (the caps' existence is the pin: an
+    RSS bound would flake on memory accounting, so none is asserted).
+    Measured on this tree: the anydoc lane refuses a 400 MiB part on its
+    declared size at the zip directory, before an inflate; the oxide lane
+    refuses a 600 MiB declared part pre-decompression in ~0.03s at ~20 MiB
+    RSS (asserted here only as a typed refusal plus a sub-second wall: the
+    speed is the pre-decompression proof: an inflated refusal would take
+    seconds and gigabytes). The seam enforces both ceilings on both lanes:
+    128 MiB for any one part, 512 MiB across all of them."""
 
     def test_the_anydoc_lane_refuses_a_400_mib_part_bomb(self, tmp_path: Path) -> None:
         """anydoc's engine-side package caps (128 MiB per entry, 512 MiB
@@ -1980,10 +1982,10 @@ class TestZipBombRefusals:
     def test_the_oxide_lane_refuses_a_600_mib_declared_part_pre_decompression(
         self, tmp_path: Path
     ) -> None:
-        """office_oxide 0.1.17's per-part cap (512 MiB, declared and
-        actual): the refusal fires on the declared size in the zip
+        """The seam's per-part ceiling (128 MiB, declared and actual): a
+        part declaring 600 MiB is refused on the declared size in the zip
         directory, before a single byte is inflated: pinned as the typed
-        refusal naming the part and the cap's own number, plus a
+        refusal naming the part and the ceiling's own number, plus a
         sub-second wall (measured 0.03s on this box; an inflated refusal
         would cost the time and memory this guard exists to avoid, so the
         wall band is the pre-decompression proof that cannot flake)."""
@@ -1996,13 +1998,30 @@ class TestZipBombRefusals:
                 to_markdown(str(path), backend="oxide")
             message = str(raised.value)
             assert "word/document.xml" in message, message
-            assert "536870912" in message, message  # 512 MiB: the cap's own number, verbatim
+            assert "134217728" in message, message  # 128 MiB: the ceiling's own number
 
         # Load-robust spelling (tests/loop_harness.py): min-of-3
         # pass-on-first-clean over the ~0.03s refusal (a ~66x margin) — one
         # scheduler hit retries, a regressed (inflating) refusal dirties
         # every sample.
         assert_bounded(fire, 2.0, samples=3, label="the oxide-lane zip-bomb refusal")
+
+    def test_the_oxide_lane_refuses_the_total_ceiling_across_parts(
+        self, tmp_path: Path
+    ) -> None:
+        """Thirty-three parts of exactly 16 MiB (528 MiB total): each part sits
+        exactly at the ratio heuristic's floor, so it is ratio-exempt and inside
+        the 128 MiB per-part ceiling, and only the 512 MiB across-parts ceiling
+        can catch the container. It does so on the declared sizes before
+        inflating anything, naming that ceiling's own number."""
+        path = tmp_path / "bomb_total.docx"
+        _zip_bomb_docx_parts(path, [(f"word/part{index}.xml", 16) for index in range(33)])
+        assert path.stat().st_size < _MIB, "the fixture lost the bomb shape (stored > 1 MiB)"
+        with pytest.raises(ValueError, match="decompression limit exceeded") as raised:
+            to_markdown(str(path), backend="oxide")
+        message = str(raised.value)
+        assert "536870912" in message, message  # 512 MiB: the ceiling's own number
+        assert "across all parts" in message, message
 
 
 # --- JSON-lines is not csv (the sniffer's record-shape guard) ---------------------

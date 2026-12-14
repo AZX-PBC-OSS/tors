@@ -35,6 +35,7 @@ use self::msg::message_with_plain_body;
 use self::structure::{structure_of, structure_xlsx_fixture};
 use self::zip::zip_container;
 
+use super::budget::StructureBudget;
 use super::docx::docx_prose;
 use super::html::*;
 use super::pages::*;

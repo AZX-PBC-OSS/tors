@@ -318,7 +318,7 @@ _CT_XLSM_MAIN = (
 _CT_PPSX_MAIN = (
     '<Override PartName="/ppt/presentation.xml" ContentType='
     '"application/vnd.openxmlformats-officedocument.presentationml'
-    '.slideshow.macroEnabled.main+xml"/>'
+    '.slideshow.main+xml"/>'
 )
 
 
@@ -865,8 +865,152 @@ def generate_pptx_rich() -> bytes:
     )
 
 
-# --- the OOXML alias containers (docm / xlsm / ppsx) -----------------------------
-#
+# --- the pptx structure fixture: every payload pin in one deck -------------
+
+def generate_pptx_structure() -> bytes:
+    """A deck carrying every ``PptxStructure`` pin: a named first slide with
+    a title placeholder (alt text), a body with a bulleted, an auto-numbered,
+    and a hyperlinked paragraph, a group holding a picture (rid + format),
+    and a table with a gridSpan/hMerge cell and a rowSpan/vMerge cell; a
+    hidden second slide; speaker notes and a comment (with its author); and
+    a referenced third slide whose part is malformed (the damage and
+    unreadable-part shape)."""
+    title = (
+        '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1" descr="title alt"/>'
+        '<p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/>'
+        '<p:txBody><a:bodyPr/><a:p><a:r><a:t>Program Review</a:t></a:r></a:p></p:txBody></p:sp>'
+    )
+    body = (
+        '<p:sp><p:nvSpPr><p:cNvPr id="3" name="Body 1"/>'
+        '<p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/>'
+        '<p:txBody><a:bodyPr/>'
+        '<a:p><a:pPr lvl="1"><a:buChar char="\u2022"/></a:pPr>'
+        '<a:r><a:t>first point</a:t></a:r></a:p>'
+        '<a:p><a:pPr><a:buAutoNum type="arabicPeriod" startAt="3"/></a:pPr>'
+        '<a:r><a:t>third</a:t></a:r></a:p>'
+        '<a:p>'
+        '<a:r><a:rPr><a:hlinkClick r:id="rId1" tooltip="the guide"/></a:rPr>'
+        '<a:t>hand</a:t></a:r>'
+        '<a:r><a:rPr><a:hlinkClick r:id="rId1" tooltip="the guide"/></a:rPr>'
+        '<a:t>book</a:t></a:r>'
+        '</a:p>'
+        '<a:p><a:pPr><a:buAutoNum type="arabicPeriod" startAt="1"/></a:pPr>'
+        '<a:r><a:t>first default</a:t></a:r></a:p>'
+        '</p:txBody></p:sp>'
+    )
+    group = (
+        '<p:grpSp><p:nvGrpSpPr><p:cNvPr id="4" name="Group 1"/><p:cNvGrpSpPr/>'
+        '<p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>'
+        '<p:pic><p:nvPicPr><p:cNvPr id="5" name="Picture 1" descr="torque chart"/>'
+        '<p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId2"/>'
+        '</p:blipFill></p:pic></p:grpSp>'
+    )
+    table = (
+        '<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="6" name="Table 1"/>'
+        '<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>'
+        '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">'
+        '<a:tbl><a:tblPr firstRow="1" lastRow="0"/>'
+        '<a:tblGrid><a:gridCol w="100"/><a:gridCol w="100"/></a:tblGrid>'
+        '<a:tr><a:tc gridSpan="2" hMerge="1"><a:txBody><a:bodyPr/>'
+        '<a:p><a:r><a:t>wide</a:t></a:r></a:p></a:txBody></a:tc></a:tr>'
+        '<a:tr><a:tc rowSpan="2"><a:txBody><a:bodyPr/>'
+        '<a:p><a:r><a:t>span</a:t></a:r></a:p></a:txBody></a:tc>'
+        '<a:tc vMerge="1"><a:txBody><a:bodyPr/>'
+        '<a:p><a:r><a:t>continued</a:t></a:r></a:p></a:txBody></a:tc></a:tr>'
+        '</a:tbl></a:graphicData></a:graphic></p:graphicFrame>'
+    )
+    connector = (
+        '<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="7" name="Connector 1"/>'
+        '<p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr><p:spPr/></p:cxnSp>'
+    )
+    ole_object = (
+        '<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="8" name="Embedded Sheet"/>'
+        '<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>'
+        '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/presentationml/2006/ole">'
+        '<p:oleObj name="Workbook" progId="Excel.Sheet.12"/>'
+        '</a:graphicData></a:graphic></p:graphicFrame>'
+    )
+    graphic = (
+        '<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="9" name="Diagram 1"/>'
+        '<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>'
+        '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/lockedCanvas">'
+        '<a:p><a:r><a:t>Node Alpha</a:t></a:r></a:p>'
+        '<a:p><a:r><a:t>Node Beta</a:t></a:r></a:p>'
+        '</a:graphicData></a:graphic></p:graphicFrame>'
+    )
+    slide1 = _XML_DECL + (
+        f'<p:sld xmlns:p="{_P_NS}" xmlns:a="{_A_NS}"'
+        f' xmlns:r="{_DOC_NS}"><p:cSld name="Intro"><p:spTree>'
+        f'<p:nvGrpSpPr/><p:grpSpPr/>{title}{body}{group}{table}{connector}{ole_object}{graphic}'
+        '</p:spTree></p:cSld></p:sld>'
+    )
+    slide2 = _pptx_part("sld", _pptx_shape("title", "", [(0, "Closing")])).replace(
+        "<p:sld ", '<p:sld show="0" ', 1
+    )
+    notes = _pptx_part("notes", _pptx_shape("body", ' idx="1"', [(0, "speaker cue")]))
+    presentation = _XML_DECL + (
+        f'<p:presentation xmlns:p="{_P_NS}" xmlns:r="{_DOC_NS}">'
+        '<p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/>'
+        '<p:sldId id="258" r:id="rId3"/></p:sldIdLst></p:presentation>'
+    )
+    pres_rels = _XML_DECL + (
+        f'<Relationships xmlns="{_REL_NS}">'
+        f'<Relationship Id="rId1" Type="{_DOC_NS}/slide" Target="slides/slide1.xml"/>'
+        f'<Relationship Id="rId2" Type="{_DOC_NS}/slide" Target="slides/slide2.xml"/>'
+        f'<Relationship Id="rId3" Type="{_DOC_NS}/slide" Target="slides/slide3.xml"/>'
+        f'<Relationship Id="rId10" Type="{_DOC_NS}/commentAuthors"'
+        ' Target="commentAuthors.xml"/>'
+        "</Relationships>"
+    )
+    slide1_rels = _XML_DECL + (
+        f'<Relationships xmlns="{_REL_NS}">'
+        f'<Relationship Id="rId1" Type="{_DOC_NS}/hyperlink"'
+        ' Target="https://handbook.example.com/torque" TargetMode="External"/>'
+        f'<Relationship Id="rId2" Type="{_DOC_NS}/image" Target="../media/image1.png"/>'
+        f'<Relationship Id="rId3" Type="{_DOC_NS}/notesSlide"'
+        ' Target="../notesSlides/notesSlide1.xml"/>'
+        f'<Relationship Id="rId4" Type="{_DOC_NS}/comments"'
+        ' Target="../comments/comment1.xml"/>'
+        "</Relationships>"
+    )
+    comments = _XML_DECL + (
+        f'<p:cmLst xmlns:p="{_P_NS}"><p:cm authorId="0"><p:text>first remark</p:text>'
+        "</p:cm></p:cmLst>"
+    )
+    authors = _XML_DECL + (
+        f'<p:cmAuthorLst xmlns:p="{_P_NS}"><p:cmAuthor id="0" name="Alice"/>'
+        "</p:cmAuthorLst>"
+    )
+    content_types = _XML_DECL + (
+        f'<Types xmlns="{_CT_NS}">'
+        + _CT_RELS
+        + _CT_XML
+        + '<Default Extension="png" ContentType="image/png"/>'
+        + _CT_PPTX_MAIN
+        + "</Types>"
+    )
+    root_rels = _root_rels("ppt/presentation.xml")
+    return _zip_bytes(
+        [
+            ("[Content_Types].xml", content_types.encode("utf-8")),
+            ("_rels/.rels", root_rels.encode("utf-8")),
+            ("ppt/presentation.xml", presentation.encode("utf-8")),
+            ("ppt/_rels/presentation.xml.rels", pres_rels.encode("utf-8")),
+            ("ppt/slides/slide1.xml", slide1.encode("utf-8")),
+            ("ppt/slides/slide2.xml", slide2.encode("utf-8")),
+            ("ppt/slides/_rels/slide1.xml.rels", slide1_rels.encode("utf-8")),
+            # the referenced part is malformed: the slide keeps its place
+            # with damage set and the part is reported unreadable
+            ("ppt/slides/slide3.xml", b"<p:sld"),
+            ("ppt/notesSlides/notesSlide1.xml", notes.encode("utf-8")),
+            ("ppt/comments/comment1.xml", comments.encode("utf-8")),
+            ("ppt/commentAuthors.xml", authors.encode("utf-8")),
+            ("ppt/media/image1.png", b"png-bytes"),
+        ]
+    )
+
+
+# --- the OOXML alias containers (docm / xlsm / ppsx) -----------------------------#
 # The genuine aliases as [Content_Types].xml rewrites of the base generators
 # above: the macro-enabled (docm/xlsm) and slide-show (ppsx) variants are
 # the same packages with the one main-document override respelled: the
@@ -904,9 +1048,7 @@ def generate_xlsm() -> bytes:
 
 def generate_ppsx_rich() -> bytes:
     """generate_pptx_rich's package as a ppsx: the slide-show alias the
-    auto/anydoc lane converts as pptx (office_oxide refuses the slideshow
-    content type: an honest clean-refusal divergence the engines suite
-    pins, never a silent fallback)."""
+    engines convert as pptx on both lanes (anydoc and office_oxide)."""
     return _ooxml_alias_container(generate_pptx_rich(), _CT_PPTX_MAIN, _CT_PPSX_MAIN)
 
 
@@ -2000,6 +2142,55 @@ def generate_docx_shared_leaves(count: int, text: str) -> bytes:
             ("word/document.xml", document.encode("utf-8")),
             ("word/_rels/document.xml.rels", rels.encode("utf-8")),
             ("word/media/image9.png", b"png-bytes"),
+        ]
+    )
+
+
+def generate_pptx_shared_leaves(count: int, text: str) -> bytes:
+    """One pptx whose first slide carries `count` shapes, every paragraph's
+    text `text`, plus a one-cell table: the shared-view fixtures' bulk payload.
+    Each leaf's parent owns its text, so a leaf that retains its parent (or a
+    getter that deep-clones the slide list) allocates `count` x `text`."""
+    escaped = _xml_escape(text)
+    shapes = "".join(
+        f'<p:sp><p:nvSpPr><p:cNvPr id="{index + 2}" name="Body {index}"/>'
+        '<p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/>'
+        f'<a:p><a:r><a:t>{escaped}</a:t></a:r></a:p></p:txBody></p:sp>'
+        for index in range(count)
+    )
+    table = (
+        '<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="1" name="Table 1"/>'
+        '<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>'
+        '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">'
+        '<a:tbl><a:tblPr/><a:tblGrid><a:gridCol w="100"/></a:tblGrid>'
+        '<a:tr><a:tc><a:txBody><a:bodyPr/>'
+        f'<a:p><a:r><a:t>{escaped}</a:t></a:r></a:p></a:txBody></a:tc></a:tr>'
+        '</a:tbl></a:graphicData></a:graphic></p:graphicFrame>'
+    )
+    slide1 = _XML_DECL + (
+        f'<p:sld xmlns:p="{_P_NS}" xmlns:a="{_A_NS}"><p:cSld><p:spTree>'
+        f'<p:nvGrpSpPr/><p:grpSpPr/>{table}{shapes}</p:spTree></p:cSld></p:sld>'
+    )
+    presentation = _XML_DECL + (
+        f'<p:presentation xmlns:p="{_P_NS}" xmlns:r="{_DOC_NS}">'
+        '<p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>'
+        "</p:presentation>"
+    )
+    pres_rels = _XML_DECL + (
+        f'<Relationships xmlns="{_REL_NS}">'
+        f'<Relationship Id="rId1" Type="{_DOC_NS}/slide" Target="slides/slide1.xml"/>'
+        "</Relationships>"
+    )
+    content_types = _XML_DECL + (
+        f'<Types xmlns="{_CT_NS}">' + _CT_RELS + _CT_XML + _CT_PPTX_MAIN + "</Types>"
+    )
+    return _zip_bytes(
+        [
+            ("[Content_Types].xml", content_types.encode("utf-8")),
+            ("_rels/.rels", _root_rels("ppt/presentation.xml").encode("utf-8")),
+            ("ppt/presentation.xml", presentation.encode("utf-8")),
+            ("ppt/_rels/presentation.xml.rels", pres_rels.encode("utf-8")),
+            ("ppt/slides/slide1.xml", slide1.encode("utf-8")),
         ]
     )
 

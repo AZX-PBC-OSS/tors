@@ -197,7 +197,7 @@ cares.
 
 ## 8. Office and HTML: structure without coordinates
 
-DOCX, XLSX, and HTML have no per-block page geometry, and none is invented:
+DOCX, XLSX, PPTX, and HTML have no per-block page geometry, and none is invented:
 
 ```python
 from tors.documents import DocxStructure, XlsxStructure, document_structure
@@ -216,9 +216,10 @@ The heading levels follow `outlineLvl` and the style chain (clamped 1-6, raw
 outline level alongside); list membership comes from the effective
 properties; XLSX cells carry typed values plus formula text and cached value
 when both exist; HTML returns the heading/link/image/table structure its
-parser collects. Refused formats (PDF, PPTX, RTF, ODF, EPUB, CSV) refuse for
-every backend — PDF points back at `page_layout`/`page_tables`, PPTX's raw
-layer is reachable but not built yet.
+parser collects; PPTX returns its slides, flattened shapes, paragraphs,
+tables, notes, comments, and picture metadata. Refused formats (PDF, RTF,
+ODF, EPUB, CSV) refuse for
+every backend — PDF points back at `page_layout`/`page_tables`.
 
 ## The rules, in one place
 

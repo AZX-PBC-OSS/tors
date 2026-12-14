@@ -288,19 +288,11 @@ UNIT_COUNTS = {
     "ppsx_rich": 2,
     **{kind: 1 for kind in SINGLE_FLOW_KINDS},
 }
-# The one alias the geometry lane cannot read: ppsx_rich resolves as the
-# pptx kind, whose §6 lane is office_oxide — and office_oxide refuses the
-# slideshow content type (the conversion lane's auto route answers with
-# anydoc, a lane geometry has no answer on; never a silent fallback). The
-# refusal is the typed ValueError, pinned by the alias test.
-REFUSES_ON_THE_GEOMETRY_LANE = {"ppsx_rich"}
 # The format provenance marker's expected value per corpus kind: the
 # RESOLVED format's vocabulary name (the to_markdown spelling), not the
 # file extension — derived from engine_resolved_name so alias resolution
-# (docm → docx, xlsm → xlsx, ppsx → pptx) has one owner. (ppsx_rich is
-# excluded: its geometry-lane answer is the refusal above.)
+# (docm → docx, xlsm → xlsx, ppsx → pptx) has one owner.
 FORMAT_NAMES = {
     kind: engine_resolved_name(kind)
     for kind in ENGINES_CORPUS
-    if kind not in REFUSES_ON_THE_GEOMETRY_LANE
 }

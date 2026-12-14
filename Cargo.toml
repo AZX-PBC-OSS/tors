@@ -509,6 +509,11 @@ pdf_oxide = { version = "0.3.78", features = ["rendering"] }
 # test/bench builds: the published crate's uuid stays the zero-feature
 # builder set the library path uses.
 uuid = { version = "1", features = ["v4"] }
+# Differential oracle for the ZIP container audit (`src/documents_impl/tests/zip.rs`):
+# compares `zip_parts` and `local_header` field-for-field against `zip::ZipArchive`,
+# the reader both office engines open packages with. Already locked at 9.9.0 via
+# `anydoc` and `office_oxide`, so this host-only dev edge adds zero new packages.
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # Every bench drives modules the lean graphs leave out, so each target
 # declares `required-features = ["full"]`: `--all-targets` check/clippy then
