@@ -2421,9 +2421,9 @@ struct KvScan {
     /// (with `folded_separators` off) the key boundary read these literal
     /// bytes.
     separators: String,
-    /// Whether the boundary reads the engine's folded separator mask instead
-    /// of the literal bytes, which is what `case_fold="unicode"` and
-    /// `separator_equivalence` ask for.
+    /// In `segment` matching, whether the boundary reads the engine's folded
+    /// separator mask instead of the literal bytes, which is what
+    /// `case_fold="unicode"` and `separator_equivalence` ask for.
     folded_separators: bool,
     anchors: Vec<Anchor>,
     allow_spaces: bool,
@@ -2496,8 +2496,8 @@ pub enum RuleSpecKind {
     /// positions a key may start at (an empty list accepts any). The key
     /// lookup itself is `CompiledKeyMatcher`'s engine, so `split_camel_case`,
     /// `separator_equivalence`, and `case_fold` mean what they mean there.
-    /// The legacy ASCII/non-equivalent left boundary reads `separators`
-    /// literally rather than using the engine's folded separator mask.
+    /// The legacy `segment` ASCII/non-equivalent left boundary reads
+    /// `separators` literally rather than using the engine's folded separator mask.
     Kv {
         keys: Vec<String>,
         key_match: KeyMatch,
@@ -7101,6 +7101,134 @@ mod tests {
         let equivalent = compile(vec![equivalent]);
         assert_eq!(scrub(&equivalent, "xskey=1"), "xskey=***");
         assert_eq!(scrub(&equivalent, "xSkey=1"), "xSkey=***");
+    }
+
+    #[test]
+    fn kv_exact_key_match_honours_separator_equivalence() {
+        // `exact` key matching accepts any configured separator spelling of
+        // the whole key token, so one registration covers the dash and the
+        // underscore a caller's metadata actually carries.
+        let mut spec = kv_lookup_spec(
+            vec![
+                "set-cookie".to_owned(),
+                "x-csrf-token".to_owned(),
+                "cookie".to_owned(),
+            ],
+            KeyMatch::Exact,
+            true,
+        );
+        if let RuleSpecKind::Kv {
+            separators,
+            separator_equivalence,
+            ..
+        } = &mut spec.kind
+        {
+            *separators = "._-".to_owned();
+            *separator_equivalence = true;
+        }
+        let redactor = compile(vec![spec]);
+        assert_eq!(
+            scrub(
+                &redactor,
+                "set-cookie=1&set_cookie=2&x_csrf_token=3&cookie=4"
+            ),
+            "set-cookie=***&set_cookie=***&x_csrf_token=***&cookie=***"
+        );
+        // The key token is still the whole key: a registration glued into a
+        // longer token stays untouched, whatever the separator spelling.
+        assert_eq!(
+            scrub(
+                &redactor,
+                "cookie_banner=5&cookie_consent=6&mycookie=7&x-set-cookie=8"
+            ),
+            "cookie_banner=5&cookie_consent=6&mycookie=7&x-set-cookie=8"
+        );
+    }
+
+    #[test]
+    fn kv_exact_key_match_folds_unicode_before_separator_equivalence() {
+        let mut spec = kv_lookup_spec(vec!["a_b".to_owned()], KeyMatch::Exact, true);
+        if let RuleSpecKind::Kv {
+            separators,
+            separator_equivalence,
+            case_fold,
+            ..
+        } = &mut spec.kind
+        {
+            *separators = "k_".to_owned();
+            *separator_equivalence = true;
+            *case_fold = KeyCaseFold::Unicode;
+        }
+        let redactor = compile(vec![spec]);
+        // The Kelvin sign folds to the configured `k` separator before the
+        // suffix trie canonicalizes it, including its raw-byte width change.
+        assert_eq!(
+            scrub(&redactor, "aKb=1&akb=2&aKb=3&a_b=4&a-b=5"),
+            "aKb=***&akb=***&aKb=***&a_b=***&a-b=5"
+        );
+    }
+
+    #[test]
+    fn kv_exact_key_match_and_separator_equivalence_keep_each_anchors_geometry() {
+        // An `exact` key match resolves the whole key token, so the anchor
+        // judges the matched key's own start and a separator spelling never
+        // moves it.
+        let make = |anchors: Vec<Anchor>| {
+            let mut spec = kv_lookup_spec(
+                vec!["set-cookie".to_owned(), "x-csrf-token".to_owned()],
+                KeyMatch::Exact,
+                true,
+            );
+            if let RuleSpecKind::Kv {
+                separators,
+                separator_equivalence,
+                anchors: spec_anchors,
+                allow_spaces,
+                quote_modes,
+                ..
+            } = &mut spec.kind
+            {
+                *separators = "._-".to_owned();
+                *separator_equivalence = true;
+                *spec_anchors = anchors;
+                *allow_spaces = true;
+                *quote_modes = vec![QuoteMode::Single, QuoteMode::Double, QuoteMode::Unquoted];
+            }
+            compile(vec![spec])
+        };
+
+        let query = make(vec![Anchor::Query]);
+        assert_eq!(scrub(&query, "?set_cookie=1"), "?set_cookie=***");
+        assert_eq!(scrub(&query, "&x_csrf_token=2"), "&x_csrf_token=***");
+        // The key resolves, but the byte before it is not a query anchor.
+        assert_eq!(scrub(&query, "x/set_cookie=3"), "x/set_cookie=3");
+
+        let conninfo = make(vec![Anchor::Conninfo]);
+        assert_eq!(scrub(&conninfo, "set_cookie=1"), "set_cookie=***");
+        assert_eq!(
+            scrub(&conninfo, "host=db x_csrf_token=2"),
+            "host=db x_csrf_token=***"
+        );
+        assert_eq!(scrub(&conninfo, "?set_cookie=3"), "?set_cookie=3");
+
+        let header = make(vec![Anchor::Header]);
+        assert_eq!(scrub(&header, "set_cookie=1"), "set_cookie=***");
+        assert_eq!(
+            scrub(&header, "Host: a\nSet_Cookie: 2"),
+            "Host: a\nSet_Cookie: ***"
+        );
+        assert_eq!(scrub(&header, "?set_cookie=3"), "?set_cookie=3");
+
+        let json = make(vec![Anchor::Json]);
+        assert_eq!(
+            scrub(&json, "{\"set_cookie\": \"4\"}"),
+            "{\"set_cookie\": \"***\"}"
+        );
+        assert_eq!(
+            scrub(&json, "{'x_csrf_token': '5'}"),
+            "{'x_csrf_token': '***'}"
+        );
+        assert_eq!(scrub(&json, "set_cookie=6"), "set_cookie=6");
     }
 
     #[test]

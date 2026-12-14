@@ -4297,7 +4297,8 @@ rule, and would match `mrnabc` as readily as `mrn abc`).
 
 **Kind `kv`** — `keys` (non-empty), `key_match` (`"exact"` default, or
 `"segment"`/`"substring"`), `separators` (default `"._-"`, used by
-`segment` key matching), `anchors` (default `("query", "conninfo")`;
+`segment` key matching and, under `separator_equivalence`, by `exact` key
+matching), `anchors` (default `("query", "conninfo")`;
 any of `"query"`, `"conninfo"`, `"json"`, `"header"`), `allow_spaces`
 (default `False`; optional horizontal bytes around `=`/`:`),
 `quote_modes` (default `("single", "double", "unquoted")`; any of
@@ -4323,18 +4324,23 @@ anchored at the `?`, not at an inner byte.
 
 The key lookup itself is `CompiledKeyMatcher`'s engine, asked the
 delimiter-shaped question, so `split_camel_case`, `separator_equivalence`, and
-`case_fold` mean exactly what they mean there (`x-api-key` and `x.api.key`
-resolve a registered `api_key` under `separator_equivalence`; `userApiKey`
-resolves it when `split_camel_case` and `separator_equivalence` are both on;
-`paſsword` resolves `password` under `case_fold="unicode"`) and a `kv` rule
-inherits neither the standalone
-matcher's key-count cap nor a second spec-byte charge. `split_camel_case` and
-`separator_equivalence` need `key_match="segment"`, and `case_fold="unicode"`
-needs `case_insensitive=True`; segment matching permits empty `separators`
-only when `split_camel_case` is on. One `kv` rule's keys keep the redactor-wide
-`MAX_SPEC_BYTES` budget. For legacy compatibility, ASCII folding without
-`separator_equivalence` reads the left-boundary `separators` literally:
-`xSkey=1` does not match `key` with `separators="s"`. Unicode folding or
+`case_fold` follow its validation and canonicalization rules: under
+`separator_equivalence`, a registered `api_key` resolves whole-key spellings
+`api-key` and `api.key` in `key_match="exact"`, while prefixed spellings such
+as `x-api-key` and `x.api.key` require `key_match="segment"` (in `exact` mode,
+a preceding `.`, `_`, or `-` byte remains part of the key word rather than
+opening a left boundary); `userApiKey` resolves it in `key_match="segment"`
+when `split_camel_case` and `separator_equivalence` are both on; and
+`paſsword` resolves `password` under `case_fold="unicode"`. A `kv` rule
+inherits neither the standalone matcher's key-count cap nor a second spec-byte
+charge. `split_camel_case` needs `key_match="segment"`,
+`separator_equivalence` needs `key_match="exact"` or `key_match="segment"`,
+and `case_fold="unicode"` needs `case_insensitive=True`; segment matching
+permits empty `separators` only when `split_camel_case` is on. One `kv` rule's
+keys keep the redactor-wide `MAX_SPEC_BYTES` budget. For legacy compatibility,
+`segment` matching with ASCII folding and no `separator_equivalence` reads the
+left-boundary `separators` literally: `xSkey=1` does not match `key` with
+`separators="s"`. In `segment` matching, Unicode folding or
 `separator_equivalence` uses the shared folded separator set instead.
 
 Replacement geometry stays anchored to the matched key span:
@@ -4949,7 +4955,8 @@ are matched ASCII-case-insensitively by default, in one of three modes:
   `tokenizer.version` stay insensitive;
 - `"substring"` — an entry occurs at any offset.
 
-Two opt-in segmentations widen what a `segment` match may cover.
+Two opt-in segmentations widen what a key match may cover: `split_camel_case`
+in `segment` mode, and `separator_equivalence` in `exact` and `segment` mode.
 `split_camel_case` (default `False`) treats an ASCII camelCase boundary as a
 virtual separator, so `"api"` matches the middle of `userApiKey`, `"token"`
 the middle of `v2Token`, and `"http"` the middle of `parseHTTPResponse`.
@@ -4962,16 +4969,20 @@ upper-to-digit, digit-to-lower, and non-ASCII transitions never do. With
 where `separators=""` alone stays refused.
 
 `separator_equivalence` (default `False`) treats every `separators` byte as
-the first one, so a registered `api_key` matches `x-api-key`, `x.api.key`,
-`x_api_key`, and mixed spellings such as `x.api-key` and `x-api.key`. It is a
-positional 1-to-1
-fold, never a collapse: `apikey` and `api__key` still miss, a
-separator-edged entry such as `_api_` does not match `api`, and an empty
-segment (`a..b`) does not satisfy `a_b`. Both flags are refused outside
-`segment` mode, and `separator_equivalence` also needs non-empty
-`separators`, raising `ValueError`.
+the first one: in `segment` mode, a registered `api_key` matches `x-api-key`,
+`x.api.key`, `x_api_key`, and mixed spellings such as `x.api-key` and
+`x-api.key`; in `exact` mode, the whole key must still equal a registration,
+so `api_key` matches `api-key` and `api.key` (and `set-cookie` matches
+`set_cookie`), while prefixed or extended forms such as `x-api-key` or
+`cookie_banner` (for `cookie`) do not match. It is a positional 1-to-1 fold,
+never a collapse: `apikey` and `api__key` still miss, a separator-edged entry
+such as `_api_` does not match `api`, and an empty segment (`a..b`) does not
+satisfy `a_b`. `split_camel_case` is refused outside `segment` mode and
+`separator_equivalence` outside `exact` and `segment` mode, and
+`separator_equivalence` also needs non-empty `separators`, raising
+`ValueError`.
 
-With both flags on, the key may be scanned twice — once as written and once
+With both flags on (in `segment` mode), the key may be scanned twice — once as written and once
 with a virtual separator at every camelCase boundary — so registering `api_key`
 matches `x_api_key`, `x-api-key`, `x.api.key`, `xApiKey`, `apiKey`, and
 `x-apiKey` in one call, while a single-word entry such as `apikey` or
@@ -5092,8 +5103,15 @@ composed = tors.CompiledKeyMatcher(
 )
 composed.matching_key("xApiKey"), composed.matching_key("x-api-key.v1")
 # ('api_key', 'api_key')
-tors.CompiledKeyMatcher(["api_key"], match_mode="exact", separator_equivalence=True)
-# ValueError: separator_equivalence requires segment matching
+exact = tors.CompiledKeyMatcher(
+    ["api_key"], match_mode="exact", separator_equivalence=True
+)
+exact.matching_key("api-key"), exact.matching_key("api.key")
+# ('api_key', 'api_key')
+exact.matching_key("x-api-key")
+# None  (exact still covers the whole key)
+tors.CompiledKeyMatcher(["api_key"], match_mode="substring", separator_equivalence=True)
+# ValueError: separator_equivalence requires exact or segment matching
 ```
 
 Unicode case folding, and the fold-first interaction with the two opt-in
@@ -5275,6 +5293,10 @@ tors.CompiledRedactor([Rule.kv("password", ["password"], preserve_key=False)]).s
     "password=hunter2"
 )
 # '***'
+tors.CompiledRedactor([
+    Rule.kv("api_key", ["api_key"], separator_equivalence=True)
+]).scrub("api-key=secret1&api.key=secret2&x-api-key=keep")
+# 'api-key=***&api.key=***&x-api-key=keep'   (exact mode folds whole keys; prefixed forms need key_match='segment')
 tors.CompiledRedactor([
     Rule.literals("known", ["cg-secret-one", "cg-secret-two"], case_insensitive=True)
 ]).scrub("CG-SECRET-ONE and cg-secret-two")

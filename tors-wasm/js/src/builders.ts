@@ -303,8 +303,11 @@ export interface KvRuleSpec extends RuleCommon {
   readonly split_camel_case?: boolean;
   /**
    * Treat every `separators` byte as the same separator while resolving the key:
-   * `"api_key"` matches `x-api-key`. `"segment"` key matching only, with non-empty
-   * `separators`. Absent means `false`.
+   * in `"exact"` mode (the default) `"api_key"` matches whole-key spellings such
+   * as `api-key` and `api.key`, while prefix-separated spellings such as
+   * `x-api-key` or `x.api.key` require `key_match: "segment"` (a preceding
+   * `.`, `_`, or `-` byte stays inside the exact-mode key word). `"exact"` and
+   * `"segment"` key matching, with non-empty `separators`. Absent means `false`.
    */
   readonly separator_equivalence?: boolean;
   /**
@@ -714,6 +717,14 @@ export const Rule = {
           readonly quoteModes?: readonly QuoteModeName[];
           readonly caseInsensitive?: boolean;
           readonly splitCamelCase?: boolean;
+          /**
+           * Treat every `separators` byte as the same separator while resolving the
+           * key: in `"exact"` mode (the default) `"api_key"` matches whole-key
+           * spellings (`api-key`, `api.key`), while prefix-separated spellings
+           * (`x-api-key`, `x.api.key`) require `keyMatch: "segment"` (a preceding
+           * `.`, `_`, or `-` byte stays inside the exact-mode key word). Valid in
+           * `"exact"` and `"segment"` mode with non-empty `separators`.
+           */
           readonly separatorEquivalence?: boolean;
           readonly caseFold?: KeyCaseFold;
           readonly preserveKey?: boolean;

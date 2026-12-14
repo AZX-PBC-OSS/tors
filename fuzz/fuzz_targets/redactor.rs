@@ -307,7 +307,9 @@ fn build(case: &RuleCase, index: usize) -> RuleSpec {
                     },
                     case_insensitive: case.flag_b,
                     split_camel_case: key_match == KeyMatch::Segment && case.flag_a,
-                    separator_equivalence: key_match == KeyMatch::Segment
+                    // `separator_equivalence` is legal in exact mode too, so
+                    // the whole-key canonicalization lane gets fuzzed.
+                    separator_equivalence: matches!(key_match, KeyMatch::Exact | KeyMatch::Segment)
                         && case.flag_a
                         && case.flag_b,
                     case_fold: if case.flag_b && case.count.is_multiple_of(5) {

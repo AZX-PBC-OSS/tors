@@ -141,6 +141,21 @@
       "scrub": "x-api-key=***&x.api.key=***&x_api_key=***&xapikey=4"
     },
     {
+      "name": "kv-exact-key-match-honours-separator-equivalence",
+      "rules": [
+        {
+          "kind": "kv",
+          "name": "kv",
+          "keys": ["set-cookie", "x-csrf-token", "cookie"],
+          "key_match": "exact",
+          "separator_equivalence": true,
+          "anchors": []
+        }
+      ],
+      "text": "set-cookie=1&set_cookie=2&x_csrf_token=3&cookie=4&cookie_banner=5&mycookie=6",
+      "scrub": "set-cookie=***&set_cookie=***&x_csrf_token=***&cookie=***&cookie_banner=5&mycookie=6"
+    },
+    {
       "name": "kv-unicode-case-fold-admits-a-folded-lookalike",
       "rules": [
         { "kind": "kv", "name": "kv", "keys": ["password"], "case_fold": "unicode" }
@@ -1014,7 +1029,7 @@
       ]
     },
     {
-      "name": "separator-equivalence-needs-segment-key-matching",
+      "name": "separator-equivalence-needs-exact-or-segment-key-matching",
       "rules": [
         {
           "kind": "kv",

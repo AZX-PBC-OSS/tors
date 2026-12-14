@@ -533,12 +533,18 @@ exempting.scrub("Bearer trusted-token-1234567890"); // "Bearer trusted-token-123
 > prefix.
 
 `Rule.kv` also takes the key matcher's three key-matching options,
-`splitCamelCase`, `separatorEquivalence`, and `caseFold`, with the same meaning
-and mode/fold validation as the compiled key matcher documents below: the `kv`
-rule asks the same engine which registered key ends at a delimiter.
-For legacy compatibility, ASCII folding without `separatorEquivalence` reads
-the left-boundary `separators` literally; Unicode folding or separator
-equivalence uses the shared folded separator set.
+`splitCamelCase`, `separatorEquivalence`, and `caseFold`, with the same
+mode/fold validation and canonicalization as the compiled key matcher documents
+below: the `kv` rule asks the same engine which registered key ends at a
+delimiter. Because `Rule.kv` defaults to `keyMatch: "exact"`,
+`separatorEquivalence: true` matches whole-key separator substitutions
+(`api-key` and `api.key` for a registered `"api_key"`), whereas a preceding
+`.`, `_`, or `-` byte stays inside the exact-mode key word so prefix-separated
+spellings such as `x-api-key` and `x.api.key` require `keyMatch: "segment"`.
+For legacy compatibility, `segment` matching with ASCII folding and no
+`separatorEquivalence` reads the left-boundary `separators` literally. In
+`segment` matching, Unicode folding or separator equivalence uses the shared
+folded separator set instead.
 
 `Rule.literals` compiles a runtime set of literal strings into one automaton,
 so a set of known secrets or hostnames is one rule rather than one rule per
@@ -738,8 +744,9 @@ matcher.matchingKey("http.request.header.token"); // "token" — the entry it ma
 // then `matcher.free()`, or `using`, exactly as in Disposal
 ```
 
-Two opt-in segmentations widen what a `segment` match may cover. On
-`fromKeys` they are `splitCamelCase` and `separatorEquivalence`; their
+Two opt-in segmentations widen what a key match may cover: `splitCamelCase`
+in `segment` mode, and `separatorEquivalence` in `exact` and `segment` mode.
+On `fromKeys` they are `splitCamelCase` and `separatorEquivalence`; their
 portable JSON keys are `split_camel_case` and `separator_equivalence` — the
 same names and `false` defaults as Python's `CompiledKeyMatcher` keywords, with
 the same meaning, so these option fields carry over to Python unchanged.
@@ -749,12 +756,16 @@ the same meaning, so these option fields carry over to Python unchanged.
   key as written, before case folding. With it on, a `segment` matcher may
   compile with `separators: ""` — the camelCase boundaries are then the only
   segmentation, where `separators: ""` alone stays refused.
-- `separatorEquivalence` treats every `separators` byte as the first one, so a
-  registered `"api_key"` matches `x-api-key` and `x.api.key`. It is a
+- `separatorEquivalence` treats every `separators` byte as the first one: in
+  `segment` mode a registered `"api_key"` matches `x-api-key` and `x.api.key`,
+  while in `exact` mode the whole key must still equal a registration, so
+  `"api_key"` matches `api-key` and `api.key` (and not `x-api-key`). It is a
   positional 1-to-1 fold, never a collapse: `apikey` and `api__key` still miss.
 
-Both are `invalid_spec` outside `"segment"` mode, and `separatorEquivalence`
-also needs non-empty `separators`. With both on, the key may be scanned twice —
+`splitCamelCase` is `invalid_spec` outside `"segment"` mode, and
+`separatorEquivalence` is `invalid_spec` outside `"exact"` and `"segment"`
+mode; `separatorEquivalence` also needs non-empty `separators`. With both on,
+the key may be scanned twice —
 as written, and with a virtual separator at every camelCase boundary — so one
 registration covers every spelling in one call:
 
@@ -766,6 +777,12 @@ const composed = CompiledKeyMatcher.fromKeys(["api_key"], {
 composed.matchingKey("xApiKey");   // "api_key"
 composed.matchingKey("x-api-key"); // "api_key"
 composed.matchingKey("x.apikey");  // undefined — equivalence never collapses a segment
+const exact = CompiledKeyMatcher.fromKeys(["api_key"], {
+  matchMode: "exact",
+  separatorEquivalence: true,
+});
+exact.matchingKey("api-key");   // "api_key"
+exact.matchingKey("x-api-key"); // undefined — exact still covers the whole key
 ```
 
 `CompiledKeyMatcher.fromJson` reads a spec document with the same snake_case

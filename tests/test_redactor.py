@@ -5022,6 +5022,57 @@ def test_kv_key_matching_options_match_the_key_matcher() -> None:
     assert ascii_fold.scrub("paſsword=secret") == "paſsword=secret"
 
 
+def test_kv_exact_key_match_honours_separator_equivalence() -> None:
+    """A `kv` rule's `exact` key lookup accepts every configured separator
+    spelling of the key token, exactly as the standalone matcher does."""
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "kv",
+                ["set-cookie", "x-csrf-token", "cookie"],
+                key_match="exact",
+                anchors=[],
+                separator_equivalence=True,
+            )
+        ]
+    )
+    assert (
+        redactor.scrub("set-cookie=1&set_cookie=2&x_csrf_token=3&cookie=4")
+        == "set-cookie=***&set_cookie=***&x_csrf_token=***&cookie=***"
+    )
+    # A registration glued into a longer token stays untouched.
+    assert (
+        redactor.scrub("cookie_banner=5&cookie_consent=6&mycookie=7&x-set-cookie=8")
+        == "cookie_banner=5&cookie_consent=6&mycookie=7&x-set-cookie=8"
+    )
+
+    # The anchors that judge a key's own start still hold in exact mode.
+    query = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "kv",
+                ["set_cookie"],
+                key_match="exact",
+                anchors=["query"],
+                separator_equivalence=True,
+            )
+        ]
+    )
+    assert query.scrub("?set_cookie=1") == "?set_cookie=***"
+    header = tors.CompiledRedactor(
+        [
+            tors.Rule.kv(
+                "kv",
+                ["set-cookie"],
+                key_match="exact",
+                anchors=["header"],
+                separator_equivalence=True,
+            )
+        ]
+    )
+    assert header.scrub("Set_Cookie:2") == "Set_Cookie:***"
+
+
 def test_kv_unicode_substring_matching_admits_fold_equivalent_key_characters() -> None:
     """Unicode key folding must happen inside the whole enclosing key token.
 
@@ -5374,6 +5425,42 @@ def test_key_matcher_separator_equivalence_reports_the_spelling_present() -> Non
     assert sensitive.matching_key("x-api-key.v1") == "api-key"
     assert sensitive.matching_key("x_api_key.v1") == "api_key"
     assert sensitive.matching_key("x-API-KEY.v1") is None
+
+
+def test_key_matcher_separator_equivalence_covers_exact_matches() -> None:
+    """``exact`` matching accepts any configured separator spelling of the
+    whole key, and still means the whole key."""
+    matcher = tors.CompiledKeyMatcher(
+        ["set-cookie", "x-csrf-token", "cookie"],
+        match_mode="exact",
+        separator_equivalence=True,
+    )
+    for key in ["set-cookie", "set_cookie", "set.cookie", "x_csrf_token", "cookie"]:
+        assert matcher.matching_key(key) is not None, key
+        assert matcher.is_sensitive(key) is True, key
+    for key in ["cookie_banner", "cookie_consent", "mycookie", "x-set-cookie"]:
+        assert matcher.matching_key(key) is None, key
+
+    # A positional 1-to-1 fold never drops or doubles a segment, and only the
+    # configured separator bytes fold.
+    assert (
+        tors.CompiledKeyMatcher(
+            ["api_key"], match_mode="exact", separator_equivalence=True
+        ).matching_key("apikey")
+        is None
+    )
+    narrow = tors.CompiledKeyMatcher(
+        ["a_b"], match_mode="exact", separators="z_", separator_equivalence=True
+    )
+    assert narrow.matching_key("a_b") == "a_b"
+    assert narrow.matching_key("a-b") is None
+
+    # `exact_keys` stay literal whatever the mode.
+    literal = tors.CompiledKeyMatcher(
+        ["other"], exact_keys=["api_key"], match_mode="exact", separator_equivalence=True
+    )
+    assert literal.matching_key("api_key") == "api_key"
+    assert literal.matching_key("api-key") is None
 
 
 def test_key_matcher_composes_camel_and_separator_equivalence() -> None:

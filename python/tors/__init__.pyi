@@ -1274,15 +1274,21 @@ class CompiledKeyMatcher:
     refused, and an unknown spelling raises ``ValueError`` carrying
     ``.kind == "refused"``.
 
-    Two opt-in segmentations widen what a ``segment`` match may cover, and
-    both are refused outside ``segment`` mode: ``split_camel_case`` treats an
-    ASCII camelCase boundary (``L -> U``, ``D -> U``, ``U -> UL``) as a
-    virtual separator, so ``api`` matches inside ``userApiKey``, and it alone
-    lifts the non-empty ``separators`` requirement (``separators=""`` then
-    leaves the camelCase boundaries as the only segmentation);
-    ``separator_equivalence`` treats every ``separators`` byte as the first
-    one, so ``api_key`` matches ``x-api-key`` and ``x.api.key``. With both on,
-    a registered ``api_key`` also matches ``xApiKey``. ``exact_keys`` stay
+    Two opt-in segmentations widen what a key match may cover.
+    ``split_camel_case`` acts in ``segment`` mode, the only mode it accepts:
+    it treats an ASCII camelCase boundary (``L -> U``, ``D -> U``,
+    ``U -> UL``) as a virtual separator, so ``api`` matches inside
+    ``userApiKey``, and it alone lifts the non-empty ``separators``
+    requirement (``separators=""`` then leaves the camelCase boundaries as
+    the only segmentation). ``separator_equivalence`` acts in ``exact`` and
+    ``segment`` mode: it treats every ``separators`` byte as the first one, so
+    a registered ``api_key`` matches ``api-key`` and ``api.key`` in ``exact``
+    mode (and ``x-api-key`` and ``x.api.key`` in ``segment`` mode, where
+    prefixed segments match; in ``exact`` mode the whole key must still equal
+    a registration, so ``x-api-key`` misses). In ``substring`` mode it is
+    refused, because every offset matches there and a separator spelling
+    carries no boundary meaning. With both on in ``segment`` mode, a
+    registered ``api_key`` also matches ``xApiKey``. ``exact_keys`` stay
     whole-key literals either way.
 
     Compilation enforces budgets of at most 4,096 total keys across ``keys``

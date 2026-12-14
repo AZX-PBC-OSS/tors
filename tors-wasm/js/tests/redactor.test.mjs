@@ -181,28 +181,50 @@ test("the builders emit the portable schema's snake_case document", () => {
     stage: 0,
     replace: null,
   });
-  assert.deepEqual(Rule.kv("k", ["password"], { caseFold: "unicode", splitCamelCase: true }), {
-    kind: "kv",
-    name: "k",
-    keys: ["password"],
-    key_match: "exact",
-    separators: "._-",
-    anchors: ["query", "conninfo"],
-    allow_spaces: false,
-    quote_modes: ["single", "double", "unquoted"],
-    case_insensitive: true,
-    split_camel_case: true,
-    separator_equivalence: false,
-    case_fold: "unicode",
-    preserve_key: true,
-    validator: null,
-    allow_prefixes: [],
-    allow_exact: [],
-    allow_case_insensitive: false,
-    label: null,
-    priority: 0,
-    stage: 0,
-    replace: null,
+  assert.deepEqual(
+    Rule.kv("k", ["password"], { keyMatch: "segment", caseFold: "unicode", splitCamelCase: true }),
+    {
+      kind: "kv",
+      name: "k",
+      keys: ["password"],
+      key_match: "segment",
+      separators: "._-",
+      anchors: ["query", "conninfo"],
+      allow_spaces: false,
+      quote_modes: ["single", "double", "unquoted"],
+      case_insensitive: true,
+      split_camel_case: true,
+      separator_equivalence: false,
+      case_fold: "unicode",
+      preserve_key: true,
+      validator: null,
+      allow_prefixes: [],
+      allow_exact: [],
+      allow_case_insensitive: false,
+      label: null,
+      priority: 0,
+      stage: 0,
+      replace: null,
+    },
+  );
+});
+
+test("Rule.kv carries separatorEquivalence into exact-mode redaction", () => {
+  const rule = Rule.kv("k", ["api_key"], { separatorEquivalence: true });
+  assert.equal(rule.key_match, "exact");
+  assert.equal(rule.separator_equivalence, true);
+
+  withHandle(CompiledRedactor.fromRules([rule]), (redactor) => {
+    assert.equal(
+      redactor.scrub("api-key=secret1&api.key=secret2&api_key=secret3"),
+      "api-key=***&api.key=***&api_key=***",
+      "exact-mode separatorEquivalence covers every separator spelling of the whole key",
+    );
+    assert.equal(
+      redactor.scrub("x-api-key=keep&x.api.key=keep&api_key_v2=keep"),
+      "x-api-key=keep&x.api.key=keep&api_key_v2=keep",
+      "exact mode still rejects prefixed and extended keys",
+    );
   });
 });
 
@@ -2241,16 +2263,31 @@ test("a portable key matcher spec carries both segmentations and fails closed", 
     refused("invalid_spec", () => CompiledKeyMatcher.fromKeys(["token"], options));
   }
 
-  // Both flags widen `segment` matches only, and equivalence needs separators
-  // to fold every spelling onto.
+  // `splitCamelCase` widens `segment` matches only; `separatorEquivalence`
+  // reaches `exact` mode too, and needs separators to fold every spelling
+  // onto.
   for (const options of [
     { matchMode: "exact", splitCamelCase: true },
-    { matchMode: "exact", separatorEquivalence: true },
     { matchMode: "substring", separatorEquivalence: true },
     { separators: "", separatorEquivalence: true },
   ]) {
     refused("invalid_spec", () => CompiledKeyMatcher.fromKeys(["api_key"], options));
   }
+
+  // The documented exact-mode reach: any separator spelling of the whole key,
+  // and nothing more than the whole key.
+  withHandle(
+    CompiledKeyMatcher.fromKeys(["set-cookie", "cookie"], {
+      matchMode: "exact",
+      separatorEquivalence: true,
+    }),
+    (exact) => {
+      assert.equal(exact.matchingKey("set_cookie"), "set-cookie");
+      assert.equal(exact.matchingKey("cookie"), "cookie");
+      assert.equal(exact.matchingKey("cookie_banner"), undefined);
+      assert.equal(exact.matchingKey("x.set_cookie"), undefined);
+    },
+  );
 });
 
 test("the key matcher agrees with the cross-surface parity matrix", () => {

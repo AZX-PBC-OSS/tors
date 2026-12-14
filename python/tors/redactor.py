@@ -447,11 +447,17 @@ class Rule:
     ) -> dict[str, Any]:
         """A ``key = value`` shape over ``=``/``:`` delimiters.
 
-        ``split_camel_case``, ``separator_equivalence``, and ``case_fold`` mean
-        what they mean on ``CompiledKeyMatcher``: the key lookup is the same
-        engine, asked which registered key ends at a delimiter. For legacy
-        compatibility, ASCII folding without ``separator_equivalence`` reads
-        the left-boundary ``separators`` literally.
+        ``split_camel_case``, ``separator_equivalence``, and ``case_fold`` use
+        ``CompiledKeyMatcher``'s validation and canonicalization rules, asked
+        which registered key ends at a delimiter. Because ``key_match``
+        defaults to ``"exact"``, ``separator_equivalence=True`` matches
+        whole-key separator substitutions (``api-key``, ``api.key`` for a
+        registered ``api_key``); a preceding ``.``, ``_``, or ``-`` byte stays
+        inside the exact-mode key word, so prefix-separated spellings such as
+        ``x-api-key`` or ``x.api.key`` require ``key_match="segment"``. For
+        legacy compatibility, ``segment`` matching with ASCII folding and no
+        ``separator_equivalence`` reads the left-boundary ``separators``
+        literally.
 
         An exempt ``kv`` match skips its entire value span, and an unquoted
         value runs until ASCII whitespace (space, ``\\t``, ``\\n``, ``\\r``),

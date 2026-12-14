@@ -175,8 +175,12 @@ pub struct KeyMatcherOptions {
     /// Treat an ASCII camelCase boundary (`L -> U`, `D -> U`, `U -> UL`) as a
     /// virtual separator, so `api` matches the middle of `userApiKey`.
     pub split_camel_case: bool,
-    /// Treat every separator byte as the same separator, so a registered
-    /// `api_key` matches `x-api-key` and `x.api.key`.
+    /// Treat every separator byte as the same separator: in `exact` mode a
+    /// registered `api_key` matches whole-key spellings `api-key` and
+    /// `api.key`, while in `segment` mode it also matches prefixed spellings
+    /// such as `x-api-key` and `x.api.key`. Applies to `exact` and `segment`
+    /// matching; `substring` matches at any offset, where a separator spelling
+    /// carries no boundary meaning, so it is refused there.
     pub separator_equivalence: bool,
 }
 
@@ -312,10 +316,14 @@ impl CompiledKeyMatcher {
 
     /// Compile the matcher, naming every segmentation the engine supports.
     ///
-    /// `split_camel_case` widens where a `segment` match may start and end;
-    /// `separator_equivalence` also canonicalizes separators inside registered
-    /// keys. Both are refused outside `segment` mode. A `segment` matcher may
-    /// drop its separators entirely when it splits camelCase, and
+    /// `split_camel_case` widens where a `segment` match may start and end and
+    /// is refused outside `segment` mode. `separator_equivalence`
+    /// canonicalizes separators inside registered keys and in the query, so an
+    /// `exact` match accepts any configured separator spelling of the whole
+    /// input; it applies to `exact` and `segment` matching and is refused in
+    /// `substring`, which matches at any offset and so gives a separator
+    /// spelling no boundary meaning. A `segment` matcher may drop its
+    /// separators entirely when it splits camelCase, and
     /// `separator_equivalence` needs at least one separator byte to fold the
     /// others into. `exact_keys` stay whole-input literals either way: neither
     /// flag camel-splits them or canonicalizes their separators.
@@ -407,9 +415,9 @@ impl CompiledKeyMatcher {
                 "split_camel_case requires segment matching",
             ));
         }
-        if separator_equivalence && mode != KeyMode::Segment {
+        if separator_equivalence && !matches!(mode, KeyMode::Exact | KeyMode::Segment) {
             return Err(RedactorError::new(
-                "separator_equivalence requires segment matching",
+                "separator_equivalence requires exact or segment matching",
             ));
         }
         if separator_equivalence && separators.is_empty() {
@@ -2003,6 +2011,144 @@ mod tests {
         // With no equivalent spelling present, the earliest registration wins.
         let canonical = equivalence_matcher(&["api.key", "api_key"], "._-");
         assert_eq!(canonical.matching_key("x-api-key.v1"), Some("api.key"));
+
+        let exact = matcher_with(
+            &["api_key", "api-key"],
+            &[],
+            KeyMatcherOptions {
+                mode: KeyMode::Exact,
+                separator_equivalence: true,
+                ..segment_options("._-")
+            },
+        );
+        assert_eq!(exact.matching_key("api-key"), Some("api-key"));
+        assert_eq!(exact.matching_key("api_key"), Some("api_key"));
+        assert_eq!(exact.matching_key("api.key"), Some("api_key"));
+    }
+
+    #[test]
+    fn key_matcher_separator_equivalence_spans_the_whole_input_in_exact_mode() {
+        let matcher = matcher_with(
+            &["set-cookie", "x-csrf-token", "cookie"],
+            &[],
+            KeyMatcherOptions {
+                mode: KeyMode::Exact,
+                separator_equivalence: true,
+                ..segment_options("._-")
+            },
+        );
+        for key in [
+            "set-cookie",
+            "set_cookie",
+            "set.cookie",
+            "x-csrf-token",
+            "x_csrf_token",
+            "x.csrf.token",
+            "cookie",
+            "COOKIE",
+        ] {
+            assert!(matcher.is_sensitive(key), "{key}");
+        }
+        // `exact` still means the whole input: equivalence changes which
+        // bytes count as a separator, never how much of the input a match
+        // covers.
+        for key in [
+            "cookie_banner",
+            "cookie_consent",
+            "mycookie",
+            "x-set-cookie",
+        ] {
+            assert_eq!(matcher.matching_key(key), None, "{key}");
+        }
+    }
+
+    #[test]
+    fn key_matcher_separator_equivalence_stays_positional_in_exact_mode() {
+        let matcher = matcher_with(
+            &["api_key"],
+            &[],
+            KeyMatcherOptions {
+                mode: KeyMode::Exact,
+                separator_equivalence: true,
+                ..segment_options("._-")
+            },
+        );
+        assert_eq!(matcher.matching_key("api_key"), Some("api_key"));
+        assert_eq!(matcher.matching_key("api-key"), Some("api_key"));
+        // A positional 1-to-1 fold never drops or doubles a segment.
+        assert_eq!(matcher.matching_key("apikey"), None);
+        assert_eq!(matcher.matching_key("api__key"), None);
+
+        // Leading, trailing, repeated, and separator-only registrations keep
+        // their exact shape: every position must still hold one separator.
+        for (registered, equivalent, missing_separator) in [
+            ("_api", "-api", "api"),
+            ("api_", "api-", "api"),
+            ("a__b", "a.-b", "a_b"),
+            (".", "-", ""),
+        ] {
+            let edged = matcher_with(
+                &[registered],
+                &[],
+                KeyMatcherOptions {
+                    mode: KeyMode::Exact,
+                    separator_equivalence: true,
+                    ..segment_options("._-")
+                },
+            );
+            assert_eq!(edged.matching_key(registered), Some(registered));
+            assert_eq!(edged.matching_key(equivalent), Some(registered));
+            assert_eq!(edged.matching_key(missing_separator), None);
+        }
+
+        // Only the configured separator bytes fold.
+        let narrow = matcher_with(
+            &["a_b"],
+            &[],
+            KeyMatcherOptions {
+                mode: KeyMode::Exact,
+                separators: "z_".to_owned(),
+                separator_equivalence: true,
+                ..segment_options("")
+            },
+        );
+        assert_eq!(narrow.matching_key("a_b"), Some("a_b"));
+        assert_eq!(narrow.matching_key("a-b"), None);
+        assert_eq!(narrow.matching_key("aXb"), None);
+    }
+
+    #[test]
+    fn key_matcher_exact_mode_equivalence_keeps_exact_keys_literal() {
+        // `exact_keys` are whole-input literals whatever the mode, so
+        // equivalence never widens them.
+        let literal = matcher_with(
+            &["other"],
+            &["api_key"],
+            KeyMatcherOptions {
+                mode: KeyMode::Exact,
+                separator_equivalence: true,
+                ..segment_options("._-")
+            },
+        );
+        assert_eq!(literal.matching_key("api_key"), Some("api_key"));
+        assert_eq!(literal.matching_key("API_KEY"), Some("api_key"));
+        assert_eq!(literal.matching_key("api-key"), None);
+    }
+
+    #[test]
+    fn key_matcher_exact_mode_equivalence_keeps_case_sensitivity() {
+        let sensitive = matcher_with(
+            &["api_key"],
+            &[],
+            KeyMatcherOptions {
+                mode: KeyMode::Exact,
+                case_insensitive: false,
+                separator_equivalence: true,
+                ..segment_options("._-")
+            },
+        );
+        assert_eq!(sensitive.matching_key("api-key"), Some("api_key"));
+        assert_eq!(sensitive.matching_key("API-KEY"), None);
     }
 
     #[test]
@@ -2156,7 +2302,7 @@ mod tests {
     }
 
     #[test]
-    fn key_matcher_refuses_segmentation_options_outside_segment_mode() {
+    fn key_matcher_refuses_camel_splitting_outside_segment_mode() {
         for mode in [KeyMode::Exact, KeyMode::Substring] {
             let split = CompiledKeyMatcher::compile_with_options(
                 vec!["api".to_owned()],
@@ -2170,31 +2316,38 @@ mod tests {
             .err()
             .expect("split_camel_case needs segment mode");
             assert!(split.message().contains("split_camel_case"));
+        }
+    }
 
-            let equivalent = CompiledKeyMatcher::compile_with_options(
+    #[test]
+    fn key_matcher_refuses_invalid_separator_equivalence_options() {
+        let substring = CompiledKeyMatcher::compile_with_options(
+            vec!["api_key".to_owned()],
+            vec![],
+            KeyMatcherOptions {
+                mode: KeyMode::Substring,
+                separator_equivalence: true,
+                ..segment_options("._-")
+            },
+        )
+        .err()
+        .expect("separator_equivalence needs exact or segment matching");
+        assert!(substring.message().contains("separator_equivalence"));
+
+        for mode in [KeyMode::Exact, KeyMode::Segment] {
+            let separatorless = CompiledKeyMatcher::compile_with_options(
                 vec!["api_key".to_owned()],
                 vec![],
                 KeyMatcherOptions {
                     mode,
                     separator_equivalence: true,
-                    ..segment_options("._-")
+                    ..segment_options("")
                 },
             )
             .err()
-            .expect("separator_equivalence needs segment mode");
-            assert!(equivalent.message().contains("separator_equivalence"));
+            .expect("separator_equivalence needs a separator to fold into");
+            assert!(separatorless.message().contains("separator_equivalence"));
         }
-        let separatorless = CompiledKeyMatcher::compile_with_options(
-            vec!["api_key".to_owned()],
-            vec![],
-            KeyMatcherOptions {
-                separator_equivalence: true,
-                ..segment_options("")
-            },
-        )
-        .err()
-        .expect("separator_equivalence needs a separator to fold into");
-        assert!(separatorless.message().contains("separator_equivalence"));
     }
 
     #[test]
@@ -2376,6 +2529,36 @@ mod tests {
         assert_eq!(punctuation.matching_key("aKb"), None);
         let literal = unicode_matcher(&["akb"], &[], KeyMode::Segment, "._-");
         assert_eq!(literal.matching_key("aKb"), Some("akb"));
+
+        // The same fold-first order holds when `exact` covers the whole
+        // input, and a scalar that folds to a non-separator letter is that
+        // letter rather than a separator.
+        let exact_default = matcher_with(
+            &["api_key"],
+            &[],
+            KeyMatcherOptions {
+                mode: KeyMode::Exact,
+                separator_equivalence: true,
+                case_fold: KeyCaseFold::Unicode,
+                ..KeyMatcherOptions::default()
+            },
+        );
+        assert_eq!(exact_default.matching_key("api_key"), Some("api_key"));
+        assert_eq!(exact_default.matching_key("api-key"), Some("api_key"));
+        assert_eq!(exact_default.matching_key("apiKey"), None);
+
+        let exact_k = matcher_with(
+            &["a_b"],
+            &[],
+            KeyMatcherOptions {
+                mode: KeyMode::Exact,
+                separators: "k_".to_owned(),
+                separator_equivalence: true,
+                case_fold: KeyCaseFold::Unicode,
+                ..KeyMatcherOptions::default()
+            },
+        );
+        assert_eq!(exact_k.matching_key("aKb"), Some("a_b"));
     }
 
     #[test]

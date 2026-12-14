@@ -2365,7 +2365,7 @@ fn key_matcher_specs_fail_closed() {
             ErrorCode::InvalidSpec,
         ),
         (
-            // Both segmentations widen `segment` matches only.
+            // Camel splitting still refuses exact matching.
             json!({"keys": ["a"], "match_mode": "exact", "split_camel_case": true}),
             ErrorCode::InvalidSpec,
         ),
