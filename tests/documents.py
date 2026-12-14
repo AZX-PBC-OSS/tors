@@ -3054,10 +3054,12 @@ def generate_pdf_layout_artifact() -> bytes:
 
 def generate_pdf_layout_artifact_bmc() -> bytes:
     """The T11 limitation's fixture: the BARE `/Artifact BMC` form (no
-    properties dictionary) over a body run. The engine's BMC handler sets
-    its internal inside-artifact bit but deliberately leaves the artifact
-    type unset (extractors/text.rs:6487-6489), and the span carries no
-    other artifact bit — so the furniture span is NOT flagged, and
+    properties dictionary) over a body run on a single page. The engine's BMC
+    handler sets its internal inside-artifact bit but deliberately leaves the
+    artifact type unset (extractors/text.rs:6487-6489), and this single-page
+    fixture earns no heuristic stamp because `page_count < 2` (running-artifact
+    detection is inactive) and the text is non-numeric (no standalone
+    page-number stamp), so the furniture span is NOT flagged and
     `is_artifact == false` is NOT evidence of body text. Pinned False so
     the limitation cannot be silently "fixed" without a spec re-read."""
     content = (
@@ -3515,6 +3517,31 @@ def generate_pdf_encrypted_jpx() -> bytes:
     )
 
 
+def _pdf_page_stream_objects(page_contents: list[bytes]) -> list[bytes]:
+    """One Helvetica-font PDF whose pages carry ``page_contents[i]``'s content
+    stream, in order. Object numbering: catalog 1, pages 2, font 3, then per
+    page a page dict (``4 + 2i``) and its stream (``5 + 2i``)."""
+    kids = " ".join(f"{4 + page * 2} 0 R" for page in range(len(page_contents)))
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Pages /Kids [{kids}] /Count {len(page_contents)} >>".encode("ascii"),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    for page, content in enumerate(page_contents):
+        objects.append(
+            (
+                "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >>"
+                f" /MediaBox [0 0 612 792] /Contents {5 + page * 2} 0 R >>"
+            ).encode("ascii")
+        )
+        objects.append(
+            f"<< /Length {len(content)} >>\nstream\n".encode("ascii")
+            + content
+            + b"\nendstream"
+        )
+    return objects
+
+
 def generate_pdf_layout_pages(count: int, lines: int = 1) -> bytes:
     """`count` pages, each carrying `lines` real text spans (12 lines per
     page makes the native span walk dominate the call's wall — the GIL
@@ -3524,30 +3551,53 @@ def generate_pdf_layout_pages(count: int, lines: int = 1) -> bytes:
     nested Python-object construction post-detach, so the fixture needs
     spans, which generate_pdf_pages's MediaBox-only pages lack). Not
     committed to the corpus; built on demand."""
-    # Object layout: catalog 1, pages 2, font 3, then per page a page dict
-    # (4 + 2i) and its content stream (5 + 2i).
-    kids = " ".join(f"{4 + page * 2} 0 R" for page in range(count))
-    objects = [
-        b"<< /Type /Catalog /Pages 2 0 R >>",
-        f"<< /Type /Pages /Kids [{kids}] /Count {count} >>".encode("ascii"),
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-    ]
     body = "\n".join(
         f"BT /F1 12 Tf 50 {720 - line * 20} Td (page line {line} of the layout heartbeat"
         " fixture) Tj ET"
         for line in range(lines)
     ).encode("ascii")
-    for page in range(count):
-        objects.append(
+    return pdf_from_objects(_pdf_page_stream_objects([body] * count))
 
-                "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >>"
-                f" /MediaBox [0 0 612 792] /Contents {5 + page * 2} 0 R >>".encode("ascii")
 
-        )
-        objects.append(
-            f"<< /Length {len(body)} >>\nstream\n".encode("ascii") + body + b"\nendstream"
-        )
-    return pdf_from_objects(objects)
+def generate_pdf_layout_paragraph_flow(pages: int) -> bytes:
+    """`pages` pages of a single-column paragraph flow: three paragraphs of six
+    lines a page, 13 pt leading from a 760 pt first baseline with an 8 pt gap
+    between paragraphs. All 18 rows differ only in their numerals, so they
+    collapse to one shared digit-collapsed signature; the first paragraph sits
+    inside the page's top margin band, where positional clustering stamps rows
+    4-6 of paragraph 1 on every page after the first.
+    :func:`pdf_paragraph_flow_lines` is the page text in document order."""
+    page_contents = []
+    for page in range(pages):
+        rows = []
+        baseline = 760
+        for paragraph in pdf_paragraph_flow_lines(page):
+            rows.extend(
+                f"BT /F1 10 Tf 72 {baseline - 13 * index} Td ({line}) Tj ET"
+                for index, line in enumerate(paragraph)
+            )
+            baseline -= 13 * len(paragraph) + 8
+        page_contents.append("\n".join(rows).encode("ascii"))
+    return pdf_from_objects(_pdf_page_stream_objects(page_contents))
+
+
+def pdf_paragraph_flow_lines(page: int) -> list[list[str]]:
+    """The paragraph flow's three paragraphs of six lines for one page, in
+    document order: the source of truth both the fixture stream and the
+    expected rendering read."""
+    return [
+        [
+            f"page {page} paragraph {paragraph} line {line} of the quarterly report"
+            for line in range(1, 7)
+        ]
+        for paragraph in range(1, 4)
+    ]
+
+
+def pdf_paragraph_flow_page_text(page: int) -> str:
+    """The paragraph flow's text for one page in document order: one line per
+    body row, a blank line between paragraphs."""
+    return "\n\n".join("\n".join(lines) for lines in pdf_paragraph_flow_lines(page))
 
 
 def generate_pdf_layout_wmode1() -> bytes:

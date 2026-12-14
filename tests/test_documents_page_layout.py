@@ -66,6 +66,7 @@ from documents import (
     generate_pdf_layout_non_stream_contents,
     generate_pdf_layout_null_second_page,
     generate_pdf_layout_pages,
+    generate_pdf_layout_paragraph_flow,
     generate_pdf_layout_partial_contents_array,
     generate_pdf_layout_rotated,
     generate_pdf_layout_rotated_run,
@@ -79,6 +80,7 @@ from documents import (
     generate_pptx_sldsz,
     generate_xlsx_chart,
     materialize_engine,
+    pdf_paragraph_flow_lines,
 )
 
 try:  # the payload wheel (tors[documents])
@@ -1134,13 +1136,16 @@ class TestPageLayout:
 
     def test_the_bmc_artifact_form_is_not_flagged(self) -> None:
         """T11's limitation pin (deliberately, not as a bug to fix
-        silently): a bare ``/Artifact BMC`` — no properties dictionary —
-        reports ``is_artifact=False`` on this surface (the engine's BMC
-        handler leaves the artifact type unset, and the span carries no
-        other artifact bit), exactly like the body run beside it. The
-        consumer law that follows: ``is_artifact == false`` is NOT
-        evidence of body text. An engine bump that starts classifying BMC
-        form fails here and must re-open the spec caveat."""
+        silently): this single-page bare ``/Artifact BMC`` header (no
+        properties dictionary) reports ``is_artifact=False`` on this surface
+        (the engine's BMC handler leaves the declared artifact type unset,
+        and this single-page fixture earns no heuristic stamp because
+        ``page_count < 2`` leaves running-artifact detection inactive and the
+        text is non-numeric so no standalone page-number stamp applies),
+        exactly like the body run beside it. The consumer law that follows:
+        ``is_artifact == false`` is NOT evidence of body text. An engine bump
+        that starts classifying BMC form fails here and must re-open the spec
+        caveat."""
         (page,) = page_layout(data=generate_pdf_layout_artifact_bmc())
         assert len(page.spans) == 2
         header = next(span for span in page.spans if span.text == "Header")
@@ -1149,6 +1154,40 @@ class TestPageLayout:
             "the BMC form's limitation pin: not flagged on this surface"
         )
         assert not body.is_artifact
+
+    def test_a_multi_page_flow_keeps_later_page_visual_order(self) -> None:
+        """The engine's running-chrome heuristic stamps rows 4-6 of paragraph 1
+        on each later page as pagination chrome, and ``is_artifact`` still
+        reports that raw stamp here (the documented divergence). The reading
+        order does not treat it as furniture: every body row keeps its
+        geometric place, so later pages read in document order, including a
+        selected-page read."""
+        for page_count in (2, 3):
+            data = generate_pdf_layout_paragraph_flow(page_count)
+            pages = page_layout(data=data)
+            second = pages[1]
+
+            for page in pages:
+                assert page.columns is not None
+                assert page.columns.column_count == 1
+            for index, page in enumerate(pages):
+                if index > 0:
+                    stamped = [span.text for span in page.spans if span.is_artifact]
+                    assert any(
+                        text.startswith(f"page {index} paragraph 1 ") for text in stamped
+                    ), (
+                        f"page {index} must reproduce the engine's running-chrome stamp, "
+                        f"got {stamped!r}"
+                    )
+                assert page.visual_order is not None
+                assert [page.spans[i].text for i in page.visual_order] == [
+                    line
+                    for paragraph in pdf_paragraph_flow_lines(index)
+                    for line in paragraph
+                ], f"page {index} reads top to bottom"
+
+            (selected,) = page_layout(data=data, pages=[1], max_pages=1)
+            assert selected == second
 
     def test_pages_is_pdf_only_refused_on_every_non_pdf_row(self) -> None:
         """F1's law (pages= is PDF-only — a page index cannot name a

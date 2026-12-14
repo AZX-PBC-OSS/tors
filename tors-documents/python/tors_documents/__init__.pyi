@@ -439,14 +439,17 @@ class TextSpan:
         validated by this flag alone."""
     @property
     def is_artifact(self) -> bool:
-        """Declared ``/Artifact`` marked content — TYPED-FORM-ONLY: true
-        only for a typed ``/Artifact <<…>> BDC`` whose ``/Type`` or
-        ``/Subtype`` the engine recognizes (Pagination/Header/Footer/
-        Watermark/PageNumber, Layout, Page, Background); false for a
-        bare ``/Artifact BMC`` (the engine sets no artifact type for it)
-        and unrecognized types. So ``is_artifact == false`` is NOT
-        evidence of body text: header/footer detection must not rely on
-        this flag alone."""
+        """The engine's artifact stamp: true for marked content the PDF
+        declares with a typed ``/Artifact <<…>> BDC`` whose ``/Type`` or
+        ``/Subtype`` the engine recognizes, and for spans its
+        running-artifact heuristics mark as pagination chrome
+        (``Pagination(Other)``) or standalone page numbers
+        (``Pagination(PageNumber)``). A bare ``/Artifact BMC`` and unrecognized
+        types contribute no declared stamp, but their spans can still carry a
+        heuristic stamp. So ``is_artifact == false`` is NOT evidence of body text, and
+        ``is_artifact == true`` is not proof of furniture: the
+        ``visual``/``paragraphs`` text layouts keep ``Pagination(Other)``
+        in geometric order and read every other stamped run last."""
 
 class Word:
     """One word inside a ``TextLine`` (``page_layout``

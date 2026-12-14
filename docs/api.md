@@ -12128,7 +12128,12 @@ line breaks while gaining blank-line-separated paragraph blocks: a heading
 block (a short line set
 larger than the body, in a bold transition, or in all capitals), a list item,
 an indented first line, and a short line that wrapped early although the next
-line's first word still fit each open a block. A page whose layout cannot be
+line's first word still fit each open a block. Both ordered modes read classified
+page furniture last (declared headers, footers, watermarks, page numbers,
+layout and background chrome, and standalone margin page numbers) and keep a
+run the engine's running header/footer heuristic
+only guesses at (`Pagination(Other)`) in its geometric place. A page whose
+layout cannot be
 determined (rotated, vertical-writing, degenerate, below the evidence floor,
 sub-floor or ambiguous gutters, or blank/scanned) declines (`columns is None`)
 and falls back to `"raw"` byte for byte rather than interleaving two columns
@@ -12479,8 +12484,14 @@ detected text flows one at a time (block breaks at column, crossing-band, and
 vertical-gap boundaries), and `"paragraphs"` adds canonical paragraph
 restoration on top of that order (heading blocks, list items and their
 continuations, indented first lines, and short lines that wrapped early). Both
-ordered modes fall back to `"raw"` byte for byte where the page's layout cannot
-be determined. A non-`str` is a `TypeError` and a string
+ordered modes read a page's classified furniture last (a typed `/Artifact`
+header, footer, watermark, page number, or layout/background chrome, or a
+standalone margin page number) and keep a run the engine's running
+header/footer heuristic only guesses at
+(`Pagination(Other)`) in its geometric place, because that stamp also lands on
+ordinary body lines that repeat a digit-collapsed shape near the top or bottom
+of consecutive pages. They fall back to `"raw"` byte for byte where the page's
+layout cannot be determined. A non-`str` is a `TypeError` and a string
 outside `("raw", "visual", "paragraphs")` a `ValueError`, both naming `layout`,
 raised under the GIL before any file is read or decrypted.
 
@@ -13057,8 +13068,11 @@ The three honesty laws a highlight/evidence consumer must read first (full
 statements in [documents.md](documents.md#page-geometry-and-layout)):
 `rotation_degrees != 0` means the box is the engine's flattened
 approximation and MUST NOT be used as a highlight box (wrong at every
-non-zero content rotation, on any page); `is_artifact` is typed-BDC-only —
-`is_artifact == false` is NOT evidence of body text; and image boxes are
+non-zero content rotation, on any page); `is_artifact` reports the engine's
+artifact stamp from either provenance (a declared `/Artifact`, or its running
+header/footer heuristic), so `is_artifact == false` is NOT evidence of body
+text and `is_artifact == true` is not proof of furniture (see the ordered
+layouts' own rule below); and image boxes are
 never visibility-filtered — an image wholly outside the visible box is
 still returned with out-of-range coordinates, so the consumer clips.
 Verified edge: the `rotation_degrees` flag does NOT cover
@@ -14175,7 +14189,12 @@ reports for the same page), and `visual_order: list[int] | None` (a full
 permutation of `0..len(spans)` in visual reading order, `None` exactly when
 `columns` is `None`; every index appears exactly once, so
 `pdf_page_text(layout="visual")` reads page `p` as `spans[i]` for `i` in its
-`visual_order`). `spans` and `lines` stay in the engine's own order,
+`visual_order`). Classified page furniture keeps its words but reads last, after
+the page's body; a run the engine's running header/footer heuristic only
+guesses at (`Pagination(Other)`) keeps its geometric place instead, since that
+stamp also lands on ordinary body lines that repeat a digit-collapsed shape
+near the top or bottom of consecutive pages. `spans` and `lines` stay in the
+engine's own order,
 untouched: `TextChar.span_index` keeps indexing `spans` exactly as
 [`page_text_chars`](#torsdocumentspage_text_chars) reports it, and
 `visual_order` is how a consumer re-reads that list in reading order.
@@ -14215,10 +14234,17 @@ evidence, `==` structural (the eight fields). Attributes:
   a column at `(300, 652, 24, 72)`; the line surface reports the reversed
   text). A highlight box for text that may be vertical writing cannot be
   validated by this flag alone.
-- `is_artifact: bool` — declared `/Artifact` marked content, TYPED-FORM-ONLY:
-  true only for a typed `/Artifact <<…>> BDC` whose `/Type` or `/Subtype`
-  the engine recognizes; false for a bare `/Artifact BMC` and unrecognized
-  types. **`is_artifact == false` is NOT evidence of body text.**
+- `is_artifact: bool`: the engine's artifact stamp: true for marked content
+  the PDF declares with a typed `/Artifact <<…>> BDC` whose `/Type` or
+  `/Subtype` the engine recognizes, and for spans its running-artifact
+  heuristics mark as pagination chrome (`Pagination(Other)`, where an
+  unsubtyped `/Artifact << /Type /Pagination >>` also lands) or as standalone
+  page numbers (`Pagination(PageNumber)`). A bare `/Artifact BMC` and
+  unrecognized types contribute no declared stamp, but their spans can still
+  carry a heuristic stamp. **`is_artifact == false`
+  is NOT evidence of body text, and `is_artifact == true` is not proof of
+  furniture:** the ordered text layouts keep `Pagination(Other)` in geometric
+  order and read every other stamped run last.
 
 ## `tors.documents.TextLine`
 
