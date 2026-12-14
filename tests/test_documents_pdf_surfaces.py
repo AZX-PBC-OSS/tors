@@ -4,10 +4,13 @@ conversion pair, the in-memory ``data=`` entry and the ``/Annots`` link
 walk, the password door's fail-closed lane, ``pdf_security``'s
 reported-state carve-out, the ``/PageLabels`` numbering tree, and the option
 argument contracts (``layout=``, ``treat_invisible_text_as_scanned=``,
-``pages=``, and ``max_pages=``) with the column evidence they rest on. The
-reading orders, page selections, and extraction limits those options control
-are pinned by the PDF-surface suite, which owns ``pdf_extract``,
-``pdf_page_markdown``, ``pdf_page_text``, and ``pdf_classify`` behaviour.
+``pages=``, and ``max_pages=``) with the column evidence they rest on. It also
+owns the reusable ``PdfDocument`` handle (sync and ``aio``): every read's
+parity with its standalone twin, the lifecycle and closed refusals, the
+context manager, and the locked-document door. The reading orders, page
+selections, and extraction limits those options control are pinned by the
+PDF-surface suite, which owns ``pdf_extract``, ``pdf_page_markdown``,
+``pdf_page_text``, and ``pdf_classify`` behaviour.
 
 These gates are PDF-specific — the cipher door, the ``/Annots`` walk, and the
 ``/PageLabels`` tree have no counterpart on the other formats — so they sit
@@ -21,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import typing
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -41,6 +45,8 @@ from documents import (
     generate_pdf_mixed,
     generate_pdf_pages,
     generate_pdf_scanned_pages,
+    generate_pdf_table_ruled,
+    generate_pdf_two_page,
     generate_pdf_zero_pages,
     materialize_engine,
     pdf_from_objects,
@@ -59,6 +65,7 @@ except ModuleNotFoundError as exc:
     raise
 else:
     from tors_documents import (
+        PdfDocument,
         page_geometry,
         page_images,
         page_layout,
@@ -66,6 +73,7 @@ else:
         page_text_chars,
         pdf_classify,
         pdf_extract,
+        pdf_link_uris,
         pdf_page_count,
         pdf_page_labels,
         pdf_page_markdown,
@@ -1913,3 +1921,510 @@ class TestPdfColumnEvidence:
         assert office.format == "docx"
         assert office.columns is None
         assert office.visual_order is None
+
+
+# --- the reusable PdfDocument handle (sync and aio) -------------------------------
+
+
+def _handle_option_parity_cases() -> tuple[
+    tuple[str, dict[str, object], typing.Callable[..., object]], ...
+]:
+    """Non-default options whose handle and standalone answers must agree."""
+    return (
+        ("extract", {"layout": "paragraphs", "max_pages": 2}, pdf_extract),
+        ("page_markdown", {"pages": (0, 2), "max_pages": 2}, pdf_page_markdown),
+        (
+            "page_text",
+            {"pages": [1], "layout": "visual", "max_pages": 1},
+            pdf_page_text,
+        ),
+        ("to_markdown", {"pages": 1}, to_markdown),
+        ("to_text", {"pages": 1}, to_text),
+        ("page_geometry", {"max_pages": 2}, page_geometry),
+        ("page_layout", {"pages": 1, "max_pages": 1}, page_layout),
+        ("page_tables", {"pages": 1}, page_tables),
+        ("page_text_chars", {"pages": 1}, page_text_chars),
+    )
+
+
+def _handle_page_budget_refusal_cases() -> tuple[
+    tuple[str, dict[str, object], typing.Callable[..., object]], ...
+]:
+    """A two-page document must exceed each handle method's one-page budget."""
+    return (
+        ("classify", {"max_pages": 1}, pdf_classify),
+        ("extract", {"max_pages": 1}, pdf_extract),
+        ("page_markdown", {"max_pages": 1}, pdf_page_markdown),
+        ("page_text", {"max_pages": 1}, pdf_page_text),
+        ("page_geometry", {"max_pages": 1}, page_geometry),
+        ("page_layout", {"max_pages": 1}, page_layout),
+    )
+
+
+class TestPdfDocumentHandle:
+    """The reusable handle's contract: one open serves every read, each read
+    is byte-identical to its standalone twin, close is idempotent and every
+    post-close read raises the exact message, and the source/password/backend
+    validation is the standalone family's."""
+
+    def test_every_read_matches_its_standalone_twin(self) -> None:
+        """One open, then every read: the cached count and security snapshot
+        plus all thirteen engine-backed answers equal the standalone calls on
+        the same bytes, so the handle cannot drift from the one-shot
+        surfaces."""
+        raw = generate_pdf_two_page()
+        with PdfDocument.open(data=raw) as doc:
+            assert doc.closed is False
+            assert doc.page_count == pdf_page_count(data=raw) == 2
+            assert doc.security() == pdf_security(data=raw)
+            assert doc.extract() == pdf_extract(data=raw)
+            assert doc.link_uris() == pdf_link_uris(data=raw)
+            assert doc.page_labels() == pdf_page_labels(data=raw)
+            assert doc.page_markdown() == pdf_page_markdown(data=raw)
+            assert doc.page_text() == pdf_page_text(data=raw)
+            assert doc.to_markdown() == to_markdown(data=raw)[1]
+            assert doc.to_text() == to_text(data=raw)[1]
+            assert doc.page_geometry() == page_geometry(data=raw)
+            assert doc.page_layout() == page_layout(data=raw)
+            assert doc.page_tables() == page_tables(data=raw)
+            assert doc.page_images() == page_images(data=raw)
+            assert doc.page_text_chars() == page_text_chars(data=raw)
+
+            classification = doc.classify()
+            standalone = pdf_classify(data=raw)
+            assert classification.page_count == standalone.page_count
+            assert classification.page_kinds == standalone.page_kinds
+            assert classification.pages_needing_ocr == standalone.pages_needing_ocr
+            assert classification.pages == standalone.pages
+
+    def test_unlocked_handle_serves_every_read_from_the_open_security_state(self) -> None:
+        """Every operation on a password-opened handle matches its standalone
+        call with the same password, so no read loses the unlocked state."""
+        locked = encrypted_pdf()
+        credentials = {"data": locked, "password": "torque"}
+        with PdfDocument.open(**credentials) as doc:
+            calls = (
+                (doc.extract, lambda: pdf_extract(**credentials)),
+                (doc.link_uris, lambda: pdf_link_uris(**credentials)),
+                (doc.page_labels, lambda: pdf_page_labels(**credentials)),
+                (doc.page_markdown, lambda: pdf_page_markdown(**credentials)),
+                (doc.page_text, lambda: pdf_page_text(**credentials)),
+                (doc.to_markdown, lambda: to_markdown(**credentials)[1]),
+                (doc.to_text, lambda: to_text(**credentials)[1]),
+                (doc.page_geometry, lambda: page_geometry(**credentials)),
+                (doc.page_layout, lambda: page_layout(**credentials)),
+                (doc.page_tables, lambda: page_tables(**credentials)),
+                (doc.page_images, lambda: page_images(**credentials)),
+                (doc.page_text_chars, lambda: page_text_chars(**credentials)),
+            )
+            for actual, expected in calls:
+                assert actual() == expected()
+
+            classified = doc.classify()
+            expected_classification = pdf_classify(**credentials)
+            assert classified.pages == expected_classification.pages
+            assert classified.page_kinds == expected_classification.page_kinds
+            assert classified.pages_needing_ocr == expected_classification.pages_needing_ocr
+
+    def test_every_handle_option_reaches_its_standalone_counterpart(self) -> None:
+        """The complete option surface, including the flags and budgets absent
+        from the default parity sweep, is forwarded without being dropped or
+        reordered."""
+        raw = generate_pdf_two_page()
+        with PdfDocument.open(data=raw, backend="oxide") as doc:
+            for method, options, standalone in _handle_option_parity_cases():
+                expected = standalone(data=raw, **options)
+                if method in ("to_markdown", "to_text"):
+                    expected = expected[1]
+                assert getattr(doc, method)(**options) == expected
+
+        sidecar = generate_pdf_invisible_sidecar()
+        with PdfDocument.open(data=sidecar) as doc:
+            classified = doc.classify(
+                treat_invisible_text_as_scanned=True, pages=0, max_pages=1
+            )
+            expected = pdf_classify(
+                data=sidecar,
+                treat_invisible_text_as_scanned=True,
+                pages=0,
+                max_pages=1,
+            )
+            assert classified.pages == expected.pages
+            assert classified.page_kinds != pdf_classify(data=sidecar).page_kinds
+
+        scanned = generate_pdf_scanned_pages(1)
+        with PdfDocument.open(data=scanned) as doc:
+            images = doc.page_images(pages=0, decode="pixels", max_image_bytes=4096)
+            assert images == page_images(
+                data=scanned, pages=0, decode="pixels", max_image_bytes=4096
+            )
+            assert images[0].images[0].data.kind == "raw"
+
+            limited = doc.page_images(pages=0, decode="pixels", max_image_bytes=1)
+            assert limited == page_images(
+                data=scanned, pages=0, decode="pixels", max_image_bytes=1
+            )
+            assert limited[0].images[0].data.kind == "error"
+            assert limited[0].images[0].data.error_kind == "size_cap"
+
+    def test_one_handle_serves_concurrent_engine_reads(self) -> None:
+        """Independent callers can share the frozen handle: concurrent text,
+        layout, and image reads over the same engine document return the same
+        values as sequential reads, with per-call form state kept isolated."""
+        raw = generate_pdf_mixed()
+        with PdfDocument.open(data=raw) as doc:
+            calls = {
+                "page_text": doc.page_text,
+                "page_markdown": doc.page_markdown,
+                "page_layout": doc.page_layout,
+                "page_images": lambda: doc.page_images(decode="pixels"),
+            }
+            expected = {name: call() for name, call in calls.items()}
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                pending = [
+                    (name, pool.submit(call))
+                    for name, call in calls.items()
+                    for _ in range(4)
+                ]
+                for name, future in pending:
+                    assert future.result() == expected[name]
+
+    def test_the_handle_applies_the_standalone_option_contract(self) -> None:
+        """``pages=`` normalizes into document order and ``max_pages=``
+        refuses before the first page, exactly as the standalone lanes do."""
+        raw = generate_pdf_two_page()
+        with PdfDocument.open(data=raw) as doc:
+            assert doc.page_markdown(pages=[1, 0, 1]) == pdf_page_markdown(
+                data=raw, pages=[1, 0, 1]
+            )
+            assert doc.page_text(layout="visual") == pdf_page_text(
+                data=raw, layout="visual"
+            )
+            assert doc.page_layout(pages=[1]) == page_layout(data=raw, pages=[1])
+            for method, options, standalone in _handle_page_budget_refusal_cases():
+                with pytest.raises(ValueError) as raised:
+                    getattr(doc, method)(**options)
+                with pytest.raises(ValueError) as expected:
+                    standalone(data=raw, **options)
+                assert str(raised.value) == str(expected.value) == (
+                    "PDF extraction count 2 exceeds the max_pages ceiling of 1"
+                ), method
+            with pytest.raises(ValueError) as out_of_range:
+                doc.page_text(pages=[2])
+            assert str(out_of_range.value) == (
+                "page index 2 is out of range for a 2-page document (pages= is 0-based)"
+            )
+
+    def test_layout_char_and_table_reads_match_the_standalone_entries(self) -> None:
+        """The layout, char, and table reads on a content-bearing fixture are
+        the standalone calls' entries, not empty stand-ins: the two-column
+        evidence and the ruled tables come back through the handle."""
+        columns = generate_pdf_layout_columns()
+        with PdfDocument.open(data=columns) as doc:
+            layout = doc.page_layout()
+            assert layout == page_layout(data=columns)
+            assert layout[0].columns is not None
+            assert doc.page_text_chars() == page_text_chars(data=columns)
+
+        ruled = generate_pdf_table_ruled()
+        with PdfDocument.open(data=ruled) as doc:
+            tables = doc.page_tables()
+            assert tables == page_tables(data=ruled)
+            assert tables[0].tables
+
+    def test_close_is_idempotent_and_every_read_refuses_after_it(self) -> None:
+        """``closed`` stays readable, ``close`` is a no-op the second time,
+        and every cached or engine-backed read raises the exact message."""
+        doc = PdfDocument.open(data=generate_pdf_two_page())
+        assert doc.closed is False
+        doc.close()
+        assert doc.closed is True
+        doc.close()
+        assert doc.closed is True
+
+        for read in (
+            "classify",
+            "extract",
+            "link_uris",
+            "page_labels",
+            "page_markdown",
+            "page_text",
+            "to_markdown",
+            "to_text",
+            "page_geometry",
+            "page_layout",
+            "page_tables",
+            "page_images",
+            "page_text_chars",
+            "security",
+        ):
+            with pytest.raises(ValueError) as raised:
+                getattr(doc, read)()
+            assert str(raised.value) == "PdfDocument is closed", read
+
+        with pytest.raises(ValueError) as cached:
+            _ = doc.page_count
+        assert str(cached.value) == "PdfDocument is closed"
+
+        with pytest.raises(ValueError) as entered:
+            doc.__enter__()
+        assert str(entered.value) == "PdfDocument is closed"
+
+    def test_the_context_manager_returns_the_document_and_closes_on_exit(self) -> None:
+        """``__exit__`` closes and returns ``None``; the body sees the same
+        object ``open`` returned and an open document."""
+        doc = PdfDocument.open(data=generate_pdf_two_page())
+        with doc as entered:
+            assert entered is doc
+            assert doc.closed is False
+            assert doc.page_count == 2
+        assert doc.closed is True
+        assert doc.__exit__(None, None, None) is None
+
+    def test_the_context_manager_closes_and_propagates_a_body_exception(self) -> None:
+        """``__exit__`` returns ``None``, so a body exception still propagates,
+        and the document is closed on that path too."""
+        doc = PdfDocument.open(data=generate_pdf_two_page())
+        with pytest.raises(RuntimeError, match="body failed"):
+            with doc:
+                raise RuntimeError("body failed")
+        assert doc.closed is True
+
+    def test_the_owner_password_only_shape_reports_the_open_snapshot(self) -> None:
+        """The empty user password opens an owner-password-only document, and
+        the handle's captured snapshot reports the same four fields as the
+        standalone probe: encrypted, readable, and owner-password-only."""
+        owner_only = encrypted_pdf(user_password="", owner_password="owner")
+        with PdfDocument.open(data=owner_only) as doc:
+            snapshot = doc.security()
+            assert snapshot == pdf_security(data=owner_only)
+            assert snapshot.encrypted is True
+            assert snapshot.owner_password_only is True
+            assert snapshot.unlocked_with_supplied_password is True
+            assert doc.page_count == 1
+
+    def test_open_validates_the_source_like_the_standalone_family(self) -> None:
+        """Both ``path`` and ``data`` is a ``ValueError``; neither is a
+        ``TypeError``; a non-bytes ``data`` names the type; ``anydoc`` is the
+        capability refusal; and the class has no public constructor."""
+        raw = generate_pdf_two_page()
+        with pytest.raises(ValueError, match="pass either path or data, not both"):
+            PdfDocument.open(path="a.pdf", data=raw)
+        with pytest.raises(TypeError, match="missing required argument"):
+            PdfDocument.open()
+        with pytest.raises(TypeError, match="data must be bytes"):
+            PdfDocument.open(data="not bytes")
+        with pytest.raises(ValueError, match="anydoc"):
+            PdfDocument.open(data=raw, backend="anydoc")
+        with pytest.raises(TypeError):
+            PdfDocument()
+
+    def test_open_reads_a_path_and_enforces_max_bytes(self, tmp_path: Path) -> None:
+        """The ``path=`` entry reads the file and an explicit ``max_bytes``
+        refuses an over-budget input before the parse, as the standalone PDF
+        lane does."""
+        raw = generate_pdf_two_page()
+        path = tmp_path / "two-page.pdf"
+        path.write_bytes(raw)
+        with PdfDocument.open(path=path) as doc:
+            assert doc.page_count == pdf_page_count(path=path) == 2
+            assert doc.page_markdown() == pdf_page_markdown(path=path)
+        with pytest.raises(ValueError, match="max_bytes"):
+            PdfDocument.open(path=path, max_bytes=len(raw) - 1)
+
+    def test_a_locked_pdf_is_rejected_at_open_while_pdf_security_reports_it(self) -> None:
+        """The handle keeps the fail-closed door: a locked PDF raises at
+        ``open`` unless the password unlocks it, while ``pdf_security`` remains
+        the non-raising report. A wrong password is the door's named
+        failure."""
+        locked = encrypted_pdf()
+        with pytest.raises(ValueError) as raised:
+            PdfDocument.open(data=locked)
+        assert "encrypt" in str(raised.value).lower()
+        with pytest.raises(ValueError, match="did not unlock"):
+            PdfDocument.open(data=locked, password="wrong")
+
+        reported = pdf_security(data=locked)
+        assert reported.encrypted is True
+        assert reported.unlocked_with_supplied_password is False
+
+        with PdfDocument.open(data=locked, password="torque") as doc:
+            assert doc.page_count == pdf_page_count(data=locked, password="torque")
+            assert doc.security() == pdf_security(data=locked, password="torque")
+            assert doc.security().unlocked_with_supplied_password is True
+
+    def test_repr_is_bounded_and_tracks_the_lifecycle(self) -> None:
+        """The repr states the page count while open and only ``closed``
+        after close; it never dumps document content."""
+        doc = PdfDocument.open(data=generate_pdf_two_page())
+        assert repr(doc) == "PdfDocument(page_count=2, closed=False)"
+        doc.close()
+        assert repr(doc) == "PdfDocument(closed=True)"
+
+
+class TestAsyncPdfDocument:
+    """The awaitable twin: ``open_pdf`` is an async context manager, the
+    O(1) properties stay synchronous, every engine-backed read matches the
+    sync handle, and ``aclose`` closes idempotently."""
+
+    def test_open_pdf_yields_a_matching_handle_and_closes_on_exit(self) -> None:
+        from tors_documents import aio
+
+        raw = generate_pdf_two_page()
+
+        async def scenario() -> None:
+            async with aio.open_pdf(data=raw) as doc:
+                assert isinstance(doc, aio.AsyncPdfDocument)
+                assert doc.closed is False
+                assert doc.page_count == 2
+                assert await doc.page_markdown() == pdf_page_markdown(data=raw)
+                assert await doc.to_text() == to_text(data=raw)[1]
+                assert await doc.security() == pdf_security(data=raw)
+            assert doc.closed is True
+
+        asyncio.run(scenario())
+
+    def test_open_pdf_closes_when_the_body_raises(self) -> None:
+        """The async context manager closes on its ``finally`` path and lets
+        the body's exception propagate, the same contract as the sync
+        ``__exit__``."""
+        from tors_documents import aio
+
+        raw = generate_pdf_two_page()
+
+        async def scenario() -> None:
+            closed_document: aio.AsyncPdfDocument | None = None
+            with pytest.raises(RuntimeError, match="body failed"):
+                async with aio.open_pdf(data=raw) as doc:
+                    closed_document = doc
+                    raise RuntimeError("body failed")
+            assert closed_document is not None
+            assert closed_document.closed is True
+
+        asyncio.run(scenario())
+
+    def test_async_handle_option_parity_and_idempotent_aclose(self) -> None:
+        from tors_documents import aio
+
+        raw = generate_pdf_two_page()
+
+        async def scenario() -> None:
+            doc = await aio.AsyncPdfDocument.open(data=raw)
+            classification = await doc.classify()
+            assert classification.page_kinds == pdf_classify(data=raw).page_kinds
+            assert await doc.extract(layout="visual") == pdf_extract(
+                data=raw, layout="visual"
+            )
+            assert await doc.link_uris() == pdf_link_uris(data=raw)
+            assert await doc.page_labels() == pdf_page_labels(data=raw)
+            assert await doc.page_markdown() == pdf_page_markdown(data=raw)
+            assert await doc.page_text(pages=[1]) == pdf_page_text(data=raw, pages=[1])
+            assert await doc.to_markdown() == to_markdown(data=raw)[1]
+            assert await doc.to_text() == to_text(data=raw)[1]
+            assert await doc.page_geometry() == page_geometry(data=raw)
+            assert await doc.page_layout(pages=[1]) == page_layout(data=raw, pages=[1])
+            assert await doc.page_tables() == page_tables(data=raw)
+            assert await doc.page_images() == page_images(data=raw)
+            assert await doc.page_text_chars() == page_text_chars(data=raw)
+            await doc.aclose()
+            assert doc.closed is True
+            await doc.aclose()
+            for read in (
+                "classify",
+                "extract",
+                "link_uris",
+                "page_labels",
+                "page_markdown",
+                "page_text",
+                "to_markdown",
+                "to_text",
+                "page_geometry",
+                "page_layout",
+                "page_tables",
+                "page_images",
+                "page_text_chars",
+                "security",
+            ):
+                with pytest.raises(ValueError) as raised:
+                    await getattr(doc, read)()
+                assert str(raised.value) == "PdfDocument is closed", read
+            with pytest.raises(ValueError) as cached:
+                _ = doc.page_count
+            assert str(cached.value) == "PdfDocument is closed"
+
+        asyncio.run(scenario())
+
+    def test_async_handle_forwards_every_option(self) -> None:
+        from tors_documents import aio
+
+        raw = generate_pdf_two_page()
+
+        async def scenario() -> None:
+            async with aio.open_pdf(data=raw, backend="oxide") as doc:
+                for method, options, standalone in _handle_option_parity_cases():
+                    expected = standalone(data=raw, **options)
+                    if method in ("to_markdown", "to_text"):
+                        expected = expected[1]
+                    assert await getattr(doc, method)(**options) == expected
+
+                for method, options, standalone in _handle_page_budget_refusal_cases():
+                    with pytest.raises(ValueError) as raised:
+                        await getattr(doc, method)(**options)
+                    with pytest.raises(ValueError) as expected:
+                        standalone(data=raw, **options)
+                    assert str(raised.value) == str(expected.value) == (
+                        "PDF extraction count 2 exceeds the max_pages ceiling of 1"
+                    ), method
+
+            sidecar = generate_pdf_invisible_sidecar()
+            async with aio.open_pdf(data=sidecar) as doc:
+                classified = await doc.classify(
+                    treat_invisible_text_as_scanned=True, pages=0, max_pages=1
+                )
+                expected = pdf_classify(
+                    data=sidecar,
+                    treat_invisible_text_as_scanned=True,
+                    pages=0,
+                    max_pages=1,
+                )
+                assert classified.pages == expected.pages
+
+            scanned = generate_pdf_scanned_pages(1)
+            async with aio.open_pdf(data=scanned) as doc:
+                images = await doc.page_images(
+                    pages=0, decode="pixels", max_image_bytes=4096
+                )
+                assert images == page_images(
+                    data=scanned, pages=0, decode="pixels", max_image_bytes=4096
+                )
+                assert images[0].images[0].data.kind == "raw"
+
+                limited = await doc.page_images(
+                    pages=0, decode="pixels", max_image_bytes=1
+                )
+                assert limited == page_images(
+                    data=scanned, pages=0, decode="pixels", max_image_bytes=1
+                )
+                assert limited[0].images[0].data.kind == "error"
+                assert limited[0].images[0].data.error_kind == "size_cap"
+
+        asyncio.run(scenario())
+
+    def test_open_pdf_closes_when_the_body_is_cancelled(self) -> None:
+        from tors_documents import aio
+
+        raw = generate_pdf_two_page()
+
+        async def scenario() -> None:
+            document: aio.AsyncPdfDocument | None = None
+            with pytest.raises(asyncio.CancelledError):
+                async with aio.open_pdf(data=raw) as doc:
+                    document = doc
+                    task = asyncio.current_task()
+                    assert task is not None
+                    task.cancel()
+                    await asyncio.sleep(0)
+            assert document is not None
+            assert document.closed is True
+
+        asyncio.run(scenario())

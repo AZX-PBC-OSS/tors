@@ -12443,6 +12443,81 @@ report.unlocked_with_supplied_password, report.owner_password_only
 **Async**: `await tors.documents.aio.pdf_security(...)` runs this under
 `asyncio.to_thread` so the event loop stays responsive across the call.
 
+## `tors.documents.PdfDocument`
+
+```python
+class PdfDocument:
+    @staticmethod
+    def open(path: str | os.PathLike[str] | None = None, data: bytes | None = None,
+             password: str | None = None, backend: Backend | str = Backend.AUTO,
+             max_bytes: int | None = None) -> PdfDocument
+    @property
+    def closed(self) -> bool
+    @property
+    def page_count(self) -> int
+    def security(self) -> PdfSecurity
+    def close(self) -> None
+    def __enter__(self) -> PdfDocument
+    def __exit__(self, exc_type, exc, tb) -> None
+    def classify(self, treat_invisible_text_as_scanned: bool = False,
+                 pages=None, max_pages: int | None = None) -> PdfClassification
+    def extract(self, layout: Literal["raw", "visual", "paragraphs"] = "raw",
+                max_pages: int | None = None) -> tuple[list[str], str]
+    def link_uris(self) -> list[list[str]]
+    def page_labels(self) -> list[str | None]
+    def page_markdown(self, pages=None, max_pages: int | None = None) -> list[str]
+    def page_text(self, pages=None, layout: Literal["raw", "visual", "paragraphs"] = "raw",
+                  max_pages: int | None = None) -> list[str]
+    def to_markdown(self, pages=None) -> str
+    def to_text(self, pages=None) -> str
+    def page_geometry(self, max_pages: int | None = None) -> list[PageGeometry | None]
+    def page_layout(self, pages=None, max_pages: int | None = None) -> list[PageLayout]
+    def page_tables(self, pages=None) -> list[PageTables]
+    def page_images(self, pages=None, decode: str | None = None,
+                    max_image_bytes: int | None = None) -> list[PageImagesData]
+    def page_text_chars(self, pages=None) -> list[PageCharsData]
+```
+
+A PDF opened once and read many times. `PdfDocument.open` runs the standalone
+family's source, password, backend, and `max_bytes` validation plus the native
+depth scans, parse, fail-closed encryption door, page-tree walk, and checked
+page count once. A locked PDF raises at `open` unless `password=` unlocks it;
+[`pdf_security`](#torsdocumentspdf_security) remains the non-raising
+locked-state probe. `backend="anydoc"` is refused before any work runs (this
+surface needs the per-page engine anydoc's PDF lane does not expose).
+
+The reads share the standalone calls' per-page implementations, so their
+answers cannot drift: `page_count` and `security()` are the cached `O(1)`
+reads captured at open, and the thirteen engine-backed methods
+(`classify`, `extract`, `link_uris`, `page_labels`, `page_markdown`,
+`page_text`, `to_markdown`, `to_text`, `page_geometry`, `page_layout`,
+`page_tables`, `page_images`, `page_text_chars`) take the same options and
+return the same values as their standalone twins ([`pdf_classify`](#torsdocumentspdf_classify),
+[`pdf_extract`](#torsdocumentspdf_extract), and the sections below). Each one
+releases the GIL and runs on the native parser stack exactly as the standalone
+call does.
+
+Lifecycle: `closed` is safe to read after `close()`, `close()` is idempotent,
+and every read after close raises `ValueError("PdfDocument is closed")`. The
+class is a context manager whose `__exit__` closes and returns `None`. The
+native class keeps the document behind a mutex holding an `Arc`: readers clone
+the `Arc` briefly and never hold the lock across a read, `close()` releases the
+document off the GIL, and the final deallocation also runs off the GIL.
+
+```python
+import tors.documents
+from documents import ENGINES_CORPUS  # tests/documents.py; run from the repo root
+
+with tors.documents.PdfDocument.open(data=ENGINES_CORPUS["pdf_two_page"]) as doc:
+    doc.page_count           # 2, cached at open
+    doc.page_markdown()      # the same two strings as pdf_page_markdown
+    doc.to_text()            # the same text as to_text
+# closed here; doc.page_count now raises ValueError("PdfDocument is closed")
+```
+
+**Async**: [`tors.documents.aio.AsyncPdfDocument`](#torsdocumentsaio) is the
+awaitable twin, with `open_pdf(...)` as its async context manager.
+
 ## `tors.documents.pdf_link_uris`
 
 ```python
@@ -14089,6 +14164,17 @@ There is no size-based branching inside any wrapper, and the choice between
 the sync spelling and `tors.documents.aio` is the caller's, made once at the
 call site.
 
+The module also carries the awaitable handle:
+[`AsyncPdfDocument`](#torsdocumentspdfdocument) wraps a sync
+`PdfDocument` with `await AsyncPdfDocument.open(...)`, synchronous `closed`
+and `page_count` properties, an `async security()` that is the cached snapshot
+(no thread hop), `await aclose()`, and `asyncio.to_thread` twins of the
+thirteen engine-backed reads. `open_pdf(path=..., ...)` is its async context
+manager (`async with open_pdf(...) as doc:`), closing the document on every
+exit path, including when the body raises. `aclose()` is cancellation-safe: it
+always awaits the thread hop rather than closing synchronously on the event
+loop.
+
 **Cancellation semantics**: `asyncio.to_thread` cannot cancel the native work, and a
 caller can be hurt by that. `wait_for`/`timeout()` on one of
 these awaitables cancels the future (the `asyncio` wrapper returns control at the
@@ -14104,4 +14190,11 @@ import tors.documents.aio
 
 fmt, text = await tors.documents.aio.to_text("report.docx")
 # same conversion, same (Format, text) return, off the event loop's turn
+
+import tors.documents.aio
+
+async with tors.documents.aio.open_pdf(path="report.pdf") as doc:
+    pages = await doc.page_markdown()
+    text = await doc.to_text()
+# closed on exit, including when the body raises
 ```

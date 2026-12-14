@@ -2438,3 +2438,115 @@ def document_structure(
     code past 255 scalar values is omitted, reported on
     ``number_format_omitted``. The whole read+resolve+structure pass runs
     GIL-free."""
+
+class PdfDocument:
+    """A PDF opened once and read many times (a typed view over the native class).
+
+    ``PdfDocument.open(...)`` runs the source, password, backend, and
+    ``max_bytes`` validation plus the core's parse, fail-closed encryption
+    door, page-tree walk, and page count once. ``page_count`` and
+    ``security()`` are cached ``O(1)`` reads; the thirteen engine-backed
+    reads release the GIL and match their standalone ``pdf_*``/``page_*``
+    twins. ``closed`` is safe after ``close()``, and every read after close
+    raises ``ValueError("PdfDocument is closed")``. Use it as a context
+    manager for scoped cleanup; ``tors_documents.aio`` carries the awaitable
+    twin."""
+
+    @staticmethod
+    def open(
+        path: str | os.PathLike[str] | None = ...,
+        data: bytes | None = ...,
+        password: str | None = ...,
+        backend: Backend | str = ...,
+        max_bytes: int | None = ...,
+    ) -> PdfDocument:
+        """Open a PDF once for repeated reads (exactly one of path/data)."""
+
+    @property
+    def closed(self) -> bool:
+        """Whether the document has been closed (safe after close)."""
+
+    @property
+    def page_count(self) -> int:
+        """The physical page count cached at open."""
+
+    def security(self) -> PdfSecurity:
+        """The security snapshot captured at open."""
+
+    def close(self) -> None:
+        """Close the document (idempotent)."""
+
+    def __enter__(self) -> PdfDocument: ...
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None: ...
+
+    def classify(
+        self,
+        treat_invisible_text_as_scanned: bool = ...,
+        pages: int | list[int] | tuple[int, int] | None = ...,
+        max_pages: int | None = ...,
+    ) -> PdfClassification:
+        """The text-vs-image preflight (``pdf_classify``'s answer)."""
+
+    def extract(
+        self,
+        layout: Literal["raw", "visual", "paragraphs"] = ...,
+        max_pages: int | None = ...,
+    ) -> tuple[list[str], str]:
+        """Per-page text plus the whole-document markdown."""
+
+    def link_uris(self) -> list[list[str]]:
+        """The ``/Link`` URI actions, one list per page."""
+
+    def page_labels(self) -> list[str | None]:
+        """The display label a reader shows per page."""
+
+    def page_markdown(
+        self,
+        pages: int | list[int] | tuple[int, int] | None = ...,
+        max_pages: int | None = ...,
+    ) -> list[str]:
+        """One GFM markdown string per selected page."""
+
+    def page_text(
+        self,
+        pages: int | list[int] | tuple[int, int] | None = ...,
+        layout: Literal["raw", "visual", "paragraphs"] = ...,
+        max_pages: int | None = ...,
+    ) -> list[str]:
+        """One plain-text string per selected page."""
+
+    def to_markdown(
+        self, pages: int | list[int] | tuple[int, int] | None = ...
+    ) -> str:
+        """The selected pages' markdown joined with the document separator."""
+
+    def to_text(self, pages: int | list[int] | tuple[int, int] | None = ...) -> str:
+        """The same markdown normalized to plain text."""
+
+    def page_geometry(self, max_pages: int | None = ...) -> list[PageGeometry | None]:
+        """Every page's declared render box."""
+
+    def page_layout(
+        self,
+        pages: int | list[int] | tuple[int, int] | None = ...,
+        max_pages: int | None = ...,
+    ) -> list[PageLayout]:
+        """Every selected page's layout with its column analysis."""
+
+    def page_tables(
+        self, pages: int | list[int] | tuple[int, int] | None = ...
+    ) -> list[PageTables]:
+        """Every selected page's table boxes."""
+
+    def page_images(
+        self,
+        pages: int | list[int] | tuple[int, int] | None = ...,
+        decode: Literal["container", "pixels"] | None = ...,
+        max_image_bytes: int | None = ...,
+    ) -> list[PageImagesData]:
+        """Every selected page's image entries."""
+
+    def page_text_chars(
+        self, pages: int | list[int] | tuple[int, int] | None = ...
+    ) -> list[PageCharsData]:
+        """Every selected page's character boxes."""

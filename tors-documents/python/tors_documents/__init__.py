@@ -78,6 +78,7 @@ from tors_documents._tors_documents import (
     XlsxStructure,
 )
 from tors_documents._tors_documents import PdfClassification as _NativePdfClassification
+from tors_documents._tors_documents import PdfDocument as _NativePdfDocument
 
 # The wheel's version, baked from the crate's Cargo.toml at build time
 # (release-please bumps Cargo.toml and pyproject.toml together, one
@@ -149,6 +150,7 @@ __all__ = [
     "PageLayout",
     "PageTables",
     "PdfClassification",
+    "PdfDocument",
     "PdfPermissions",
     "PdfSecurity",
     "Row",
@@ -1289,3 +1291,175 @@ class PdfClassification:
             f"page_kinds={page_kinds}, "
             f"pages_needing_ocr={_bounded_repr_list(ocr, ocr_more)})"
         )
+
+
+class PdfDocument:
+    """A PDF opened once and read many times.
+
+    ``PdfDocument.open(...)`` runs the standalone PDF family's source,
+    password, backend, and ``max_bytes`` validation plus the native scans,
+    parse, fail-closed encryption door, page-tree walk, and page count once.
+    ``page_count`` and ``security()`` are cached ``O(1)`` reads; the thirteen
+    engine-backed reads release the GIL and match their standalone
+    ``pdf_*``/``page_*`` twins. ``closed`` is safe after ``close()``, and every
+    read after close raises ``ValueError("PdfDocument is closed")``. It is a
+    context manager for scoped cleanup; ``tors_documents.aio`` carries the
+    awaitable twin.
+
+    This view adds only the typed boundary the rest of this package has: the
+    ``os.PathLike`` ``path`` coercion and the ``Backend.AUTO`` default live
+    here, while the native class owns the reads and the lifecycle."""
+
+    __slots__ = ("_inner",)
+
+    def __init__(self, inner: _NativePdfDocument) -> None:
+        self._inner = inner
+
+    @staticmethod
+    def open(
+        path: str | os.PathLike[str] | None = None,
+        data: bytes | None = None,
+        password: str | None = None,
+        backend: Backend | str = Backend.AUTO,
+        max_bytes: int | None = None,
+    ) -> PdfDocument:
+        """Open a PDF once for repeated reads: ``path`` or ``data=``, never
+        both. A locked PDF raises here unless ``password=`` unlocks it (the
+        standalone ``pdf_security`` is the non-raising state probe), and
+        ``backend="anydoc"`` is refused before any work runs. ``max_bytes=``
+        binds the read exactly as it binds the standalone PDF family."""
+        return PdfDocument(
+            _NativePdfDocument.open(
+                path=_coerce_path(path),
+                data=data,
+                password=password,
+                backend=backend,
+                max_bytes=max_bytes,
+            )
+        )
+
+    @property
+    def closed(self) -> bool:
+        """Whether the document has been closed (safe after close)."""
+        return self._inner.closed
+
+    @property
+    def page_count(self) -> int:
+        """The physical page count cached at open."""
+        return self._inner.page_count
+
+    def security(self) -> PdfSecurity:
+        """The security snapshot captured at open."""
+        return self._inner.security()
+
+    def close(self) -> None:
+        """Close the document (idempotent)."""
+        self._inner.close()
+
+    def __enter__(self) -> PdfDocument:
+        self._inner.__enter__()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: object,
+        exc: object,
+        tb: object,
+    ) -> None:
+        self._inner.__exit__(exc_type, exc, tb)
+
+    def __repr__(self) -> str:
+        return repr(self._inner)
+
+    def classify(
+        self,
+        treat_invisible_text_as_scanned: bool = False,
+        pages: int | list[int] | tuple[int, int] | None = None,
+        max_pages: int | None = None,
+    ) -> PdfClassification:
+        """The text-vs-image preflight (``pdf_classify``'s answer)."""
+        return PdfClassification(
+            self._inner.classify(
+                treat_invisible_text_as_scanned=treat_invisible_text_as_scanned,
+                pages=pages,
+                max_pages=max_pages,
+            )
+        )
+
+    def extract(
+        self,
+        layout: Literal["raw", "visual", "paragraphs"] = "raw",
+        max_pages: int | None = None,
+    ) -> tuple[list[str], str]:
+        """Per-page text plus the whole-document markdown."""
+        return self._inner.extract(layout=layout, max_pages=max_pages)
+
+    def link_uris(self) -> list[list[str]]:
+        """The ``/Link`` URI actions, one list per page."""
+        return self._inner.link_uris()
+
+    def page_labels(self) -> list[str | None]:
+        """The display label a reader shows per page."""
+        return self._inner.page_labels()
+
+    def page_markdown(
+        self,
+        pages: int | list[int] | tuple[int, int] | None = None,
+        max_pages: int | None = None,
+    ) -> list[str]:
+        """One GFM markdown string per selected page."""
+        return self._inner.page_markdown(pages=pages, max_pages=max_pages)
+
+    def page_text(
+        self,
+        pages: int | list[int] | tuple[int, int] | None = None,
+        layout: Literal["raw", "visual", "paragraphs"] = "raw",
+        max_pages: int | None = None,
+    ) -> list[str]:
+        """One plain-text string per selected page."""
+        return self._inner.page_text(pages=pages, layout=layout, max_pages=max_pages)
+
+    def to_markdown(
+        self, pages: int | list[int] | tuple[int, int] | None = None
+    ) -> str:
+        """The selected pages' markdown joined with the document separator."""
+        return self._inner.to_markdown(pages=pages)
+
+    def to_text(self, pages: int | list[int] | tuple[int, int] | None = None) -> str:
+        """The same markdown normalized to plain text."""
+        return self._inner.to_text(pages=pages)
+
+    def page_geometry(self, max_pages: int | None = None) -> list[PageGeometry | None]:
+        """Every page's declared render box."""
+        return self._inner.page_geometry(max_pages=max_pages)
+
+    def page_layout(
+        self,
+        pages: int | list[int] | tuple[int, int] | None = None,
+        max_pages: int | None = None,
+    ) -> list[PageLayout]:
+        """Every selected page's layout with its column analysis."""
+        return self._inner.page_layout(pages=pages, max_pages=max_pages)
+
+    def page_tables(
+        self, pages: int | list[int] | tuple[int, int] | None = None
+    ) -> list[PageTables]:
+        """Every selected page's table boxes."""
+        return self._inner.page_tables(pages=pages)
+
+    def page_images(
+        self,
+        pages: int | list[int] | tuple[int, int] | None = None,
+        decode: str | None = None,
+        max_image_bytes: int | None = None,
+    ) -> list[PageImagesData]:
+        """Every selected page's image entries."""
+        return self._inner.page_images(
+            pages=pages, decode=decode, max_image_bytes=max_image_bytes
+        )
+
+    def page_text_chars(
+        self, pages: int | list[int] | tuple[int, int] | None = None
+    ) -> list[PageCharsData]:
+        """Every selected page's character boxes."""
+        return self._inner.page_text_chars(pages=pages)

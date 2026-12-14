@@ -23,6 +23,9 @@ for the full statement.
 from __future__ import annotations
 
 from tors_documents.aio import (
+    AsyncPdfDocument as AsyncPdfDocument,
+)
+from tors_documents.aio import (
     document_structure as document_structure,
 )
 from tors_documents.aio import (
@@ -33,6 +36,9 @@ from tors_documents.aio import (
 )
 from tors_documents.aio import (
     html_title as html_title,
+)
+from tors_documents.aio import (
+    open_pdf as open_pdf,
 )
 from tors_documents.aio import (
     page_geometry as page_geometry,
@@ -84,10 +90,12 @@ from tors_documents.aio import (
 )
 
 __all__ = [
+    "AsyncPdfDocument",
     "document_structure",
     "has_macros",
     "html_extract",
     "html_title",
+    "open_pdf",
     "page_geometry",
     "page_images",
     "page_layout",

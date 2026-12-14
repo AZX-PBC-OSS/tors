@@ -122,14 +122,27 @@ page_text_chars(path=None, data=None, format=None, password=None,
                 backend="auto", pages=None, max_bytes=None) -> list[PageCharsData]
 document_structure(path=None, data=None, format=None, backend="auto",
                    max_bytes=None, max_cell_chars=None) -> DocumentStructure
+PdfDocument.open(path=None, data=None, password=None, backend="auto",
+                 max_bytes=None) -> PdfDocument
 ```
 
 The full per-function contract (signatures, the `pages=` and
 format-resolution rules, the error taxonomy, the enums, `PdfClassification`,
 `NeedsOcrError`, `tors.documents.aio`) is the documents section of the
-[API reference](api.md#torsdocuments). The native docstrings live in
-`tors-documents/src/lib.rs`, held by the documents suites under `tests/`
-(`test_documents_*.py`, `test_pdf.py`).
+[API reference](api.md#torsdocuments).
+
+The native docstrings live in `tors-documents/src/lib.rs`, held by the
+documents suites under `tests/` (`test_documents_*.py`, `test_pdf.py`).
+
+`PdfDocument` is the reusable handle for a pipeline that reads one PDF more
+than once: `open` pays the scans, parse, unlock, page-tree walk, and page
+count once, then `page_count` and `security()` are cached `O(1)` reads and the
+thirteen engine-backed reads match the standalone functions above. A locked
+PDF still raises at `open`, `closed` is safe after `close()`, every read
+after close raises `ValueError("PdfDocument is closed")`, and the class is a
+context manager. `tors.documents.aio.AsyncPdfDocument` and
+`tors.documents.aio.open_pdf` are the awaitable twin and its async context
+manager.
 
 The rules in brief:
 
@@ -1453,3 +1466,12 @@ too): a `wait_for` timeout returns control while the thread runs the
 conversion to completion, and repeated timeouts pin the default executor's
 threads. See [`tors.documents.aio`](api.md#torsdocumentsaio) in
 the API reference.
+
+`tors.documents.aio` also carries the reusable handle's awaitable form:
+`AsyncPdfDocument` and its async context manager `open_pdf(...)`
+(`async with open_pdf(path=...) as doc:`). `closed` and `page_count` stay
+synchronous `O(1)` properties, `security()` is async but immediate (the
+snapshot was captured at open), and `open`, `aclose`, and the thirteen
+engine-backed reads run in `asyncio.to_thread`. `aclose()` is
+cancellation-safe: it awaits the thread hop instead of closing synchronously
+on the event-loop thread.

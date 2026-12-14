@@ -489,6 +489,35 @@ assert classified_repeated is None or 0.0 <= classified_repeated <= 1.0
 assert classified_run_together is None or 0.0 <= classified_run_together <= 1.0
 assert classified_mean_length is None or classified_mean_length >= 0.0
 
+# The reusable handle (sync and async): one open, the cached count and security
+# snapshot, and the thirteen engine-backed reads typed through the same stubs.
+with tors.documents.PdfDocument.open(data=pdf_page) as handle:
+    handle_count: int = handle.page_count
+    handle_closed: bool = handle.closed
+    handle_security: tors.documents.PdfSecurity = handle.security()
+    handle_texts: list[str] = handle.page_text(pages=0, layout="visual", max_pages=1)
+    handle_markdown: str = handle.to_markdown(pages=0)
+    handle_layout: list[tors.documents.PageLayout] = handle.page_layout(pages=0, max_pages=1)
+    handle_geometry: list[tors.documents.PageGeometry | None] = handle.page_geometry(max_pages=1)
+    assert handle_count == 1 and handle_closed is False
+    assert handle_texts == page_text_visual
+    assert handle_layout == lay_out
+    assert handle_geometry == geometry_budgeted
+    assert handle_security.encrypted is False
+    assert isinstance(handle_markdown, str)
+
+
+async def _consume_handle_aio() -> None:
+    async with tors.documents.aio.open_pdf(data=pdf_page) as handle:
+        count: int = handle.page_count
+        security: tors.documents.PdfSecurity = await handle.security()
+        texts: list[str] = await handle.page_text(pages=0)
+        assert count == 1 and texts == page_texts and security.encrypted is False
+    assert handle.closed is True
+
+
+asyncio.run(_consume_handle_aio())
+
 # The structure surface's xlsx cell-text knobs and markers, typed through
 # the shim's stubs: the per-cell cap rides the call and the flags narrow
 # through the same isinstance one-of. This call's own payload is html, so
