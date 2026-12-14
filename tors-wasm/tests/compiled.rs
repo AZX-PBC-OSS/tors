@@ -494,6 +494,87 @@ fn credential_same_or_earlier_stage_protects_plus_led_phone_tokens() {
 }
 
 #[test]
+fn an_extended_auth_header_stage_protects_plus_led_phone_tokens() {
+    // The extended lane only frames a header name, so its staged pairing is
+    // pinned on header-framed credentials: `+` is a valid value byte and
+    // anchors `pii:contact_phone`'s international matcher, so the credential
+    // rule must run in the same stage as, or earlier than, the phone rule.
+    for (text, value_start) in [
+        ("Proxy-Authorization: Bearer abc+4155552671xyz", 28),
+        ("Authorization: ApiKey abc+4155552671xyz", 22),
+        ("proxy_authorization: Token abc+4155552671xyz", 27),
+    ] {
+        for (cred_stage, phone_stage) in [(0, 0), (0, 1)] {
+            let redactor = compiled(json!({"rules": [
+                {"kind": "builtin", "name": "cred", "builtin": "log:auth_headers_extended", "stage": cred_stage},
+                {"kind": "builtin", "name": "phone", "builtin": "pii:contact_phone", "stage": phone_stage}
+            ]}));
+            let expected = format!("{}***", &text[..value_start]);
+            assert_eq!(
+                redactor.scrub(text).expect("a scan"),
+                expected,
+                "{text:?} stage {cred_stage} / phone stage {phone_stage}"
+            );
+            let report = parse_json(&redactor.find_spans_json(text, true).expect("a scan"));
+            assert_eq!(
+                spans(&report),
+                vec![(value_start, text.len(), "cred".to_owned())],
+                "{text:?} stage {cred_stage} / phone stage {phone_stage}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_extended_auth_header_stage_protects_schemeless_opaque_tokens_with_phone_runs() {
+    // Running `pii:contact_phone` in an earlier stage breaks
+    // `log:auth_headers_extended`'s scheme-less opaque-token recognition and
+    // leaves the credential body exposed; placing `log:auth_headers_extended`
+    // in the same or an earlier stage masks the whole credential.
+    for (text, value_start, phone_first_expected) in [
+        (
+            "authorization=abcdefghijkl+4155552671",
+            14,
+            "authorization=abcdefghijkl***",
+        ),
+        (
+            "Authorization: opaque-token-415-555-2671abcdef",
+            15,
+            "Authorization: opaque-token***abcdef",
+        ),
+    ] {
+        let phone_first = compiled(json!({"rules": [
+            {"kind": "builtin", "name": "phone", "builtin": "pii:contact_phone", "stage": 0},
+            {"kind": "builtin", "name": "cred", "builtin": "log:auth_headers_extended", "stage": 1}
+        ]}));
+        assert_eq!(
+            phone_first.scrub(text).expect("a scan"),
+            phone_first_expected,
+            "{text:?} phone-first"
+        );
+
+        for (cred_stage, phone_stage) in [(0, 0), (0, 1)] {
+            let redactor = compiled(json!({"rules": [
+                {"kind": "builtin", "name": "cred", "builtin": "log:auth_headers_extended", "stage": cred_stage},
+                {"kind": "builtin", "name": "phone", "builtin": "pii:contact_phone", "stage": phone_stage}
+            ]}));
+            let expected = format!("{}***", &text[..value_start]);
+            assert_eq!(
+                redactor.scrub(text).expect("a scan"),
+                expected,
+                "{text:?} stage {cred_stage} / phone stage {phone_stage}"
+            );
+            let report = parse_json(&redactor.find_spans_json(text, true).expect("a scan"));
+            assert_eq!(
+                spans(&report),
+                vec![(value_start, text.len(), "cred".to_owned())],
+                "{text:?} stage {cred_stage} / phone stage {phone_stage}"
+            );
+        }
+    }
+}
+
+#[test]
 fn allow_lists_and_validators_filter_candidates_before_redaction() {
     let text = "sk-abc12345";
     let eventually_allowed = |key: &str, value: &str| {

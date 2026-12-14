@@ -840,6 +840,43 @@ def test_identity_return_contract() -> None:
 # --- the scrub_log_text composition ------------------------------------
 
 
+#: Credentials covering every vendor family whose head `scrub_secrets` emits,
+#: so the composition lane exercises a representative of the whole token
+#: surface. The head set itself is pinned exhaustively against the grammar
+#: table in `src/secret_impl.rs`'s unit tests; here the point is the two
+#: public calls composing end to end.
+_CORRELATION_TOKEN_CREDENTIALS: tuple[str, ...] = (
+    _AMAZON_EXAMPLE,
+    "ASIA" + _AWS_TAIL,
+    "xox" "b-123456789012-1234567890123-abcdefghijklmnop",
+    "xox" "\u017f-1-abcdef",
+    "sk_live_" + _STRIPE_TAIL24,
+    "sk_test_" + _STRIPE_TEST_TAIL25,
+    "ghp_" + _GH_BODY36,
+    "github_pat_" + "aB3xY9kL2mN5pQ7rS4tU8v",
+    _LEGACY40,
+    "pat" + "aB3xY9kL2mN5pQ" + "." + "0123456789abcdef" * 4,
+    "SG." + "aB3xY9kL2mN5pQ7rS4tU8v" + "." + "aB3xY9kL2mN5pQ7rS4tU8vW1xY6zA0bC3dEFaB3xY9kL2mN5p",
+    "whsec_" + "aB3xY9kL2mN5pQ7rS4tU8vW1",
+    "hf_" + "aB3xY9kL2mN5pQ7rS4tU",
+    "gsk_" + "aB3xY9kL2mN5pQ7rS4tU",
+    "npm_" + "aB3xY9kL2mN5pQ7rS4tU8vW1xY6zA0bC3dEF",
+    "pypi-AgE" + "a" * 50,
+    "sk-proj-" + "a" * 40,
+    "sk-ant-" + "a" * 40,
+    "AIza" + "a" * 40,
+    "xai-" + "a" * 40,
+    "ya29." + "a" * 40,
+    "AccountKey=" + "a" * 40,
+    "glpat-" + "a" * 40,
+    "azxdev_" + "a" * 40,
+    "fw_" + "a" * 40,
+    "_gitlab_session=" + "a" * 40,
+    "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdefghij",
+    "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----",
+)
+
+
 class TestScrubLogTextComposition:
     def test_secret_tokens_is_one_name_in_the_closed_set(self) -> None:
         token = "xox" "b-123456789012-1234567890123-abcdefghijklmnop"
@@ -872,6 +909,57 @@ class TestScrubLogTextComposition:
         assert tors.scrub_log_text(sha, ["secret_tokens"]) == sha
         token = f"token ghp_{_GH_BODY36} end"
         assert tors.scrub_log_text(token, ["secret_tokens"]) == "token *** end"
+
+    def test_a_scrubbed_token_survives_every_log_rule(self) -> None:
+        # Composition: a correlation token is already the redacted form, so
+        # `scrub_log_text` leaves it verbatim instead of masking it again.
+        # Every rule is checked alone so the failure names the lane that
+        # claims the token.
+        for credential in _CORRELATION_TOKEN_CREDENTIALS:
+            token = tors.scrub_secrets(credential, "all", salt="")
+            assert "~" in token and token != credential, credential
+            text = f"creds {token} end"
+            for rule in tors.LOG_RULES_ALL:
+                assert tors.scrub_log_text(text, [rule]) == text, (credential, rule)
+            assert tors.scrub_log_text(text, tors.LOG_RULES_ALL) == text, credential
+
+    def test_a_pii_only_token_is_not_a_secret_correlation_token(self) -> None:
+        # The seven AWS resource-ID heads belong to the keys rule, never to
+        # the secret surface, so a token for them is not preserved: the log
+        # chain still masks the value it sits in.
+        for head in ("AGPA", "AIDA", "AIPA", "ANPA", "ANVA", "AROA", "A3T"):
+            # `A3T` is the one resource-ID row on the 17-char tail that keeps
+            # every AWS row's total width 20.
+            tail = _AWS_TAIL + ("X" if head == "A3T" else "")
+            resource_id = head + tail
+            pii_token = tors.scrub_pii(resource_id, ["api_keys"], salt="")
+            assert pii_token.startswith(head + "~"), resource_id
+            assert (
+                tors.scrub_log_text(
+                    f"access_token={pii_token}", ["uri_query_creds_bare"]
+                )
+                == "access_token=***"
+            ), head
+
+    def test_a_wrong_digest_or_glued_suffix_is_not_preserved(self) -> None:
+        # The token grammar is exact: uppercase hex, the wrong digest width,
+        # and a glued suffix all fail closed and are masked as ordinary text.
+        for value in (
+            "AKIA~0123456789AB",
+            "AKIA~0123456789a",
+            "AKIA~0123456789abc",
+            "AKIAx~0123456789ab",
+        ):
+            assert (
+                tors.scrub_log_text(f"access_token={value}", ["uri_query_creds_bare"])
+                == "access_token=***"
+            ), value
+        assert (
+            tors.scrub_log_text(
+                "access_token=AKIA~0123456789absecret", ["uri_query_creds_bare"]
+            )
+            == "access_token=***"
+        )
 
 
 # --- grammar-edge boundary pins ------------------------------------------

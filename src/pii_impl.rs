@@ -1182,9 +1182,11 @@ fn domestic_group_spans(text: &str, run_start: usize, run: &PhoneRun) -> Vec<(us
 /// Whether `b` is a token-digest hex char: lowercase `[0-9a-f]`, exactly
 /// the alphabet `const_hex::encode` emits. Uppercase `A`-`F` never opens
 /// a token span (tokens are lowercase-only), so natural text holding one
-/// keeps the pre-breaker behavior.
+/// keeps the pre-breaker behavior. Also the digest half of the
+/// `scrub_secrets` correlation-token grammar (`secret_impl`), which is
+/// the same alphabet by construction.
 #[inline]
-fn is_token_hex(b: u8) -> bool {
+pub(crate) fn is_token_hex(b: u8) -> bool {
     matches!(b, b'0'..=b'9' | b'a'..=b'f')
 }
 
@@ -2905,19 +2907,11 @@ pub(crate) fn ends_with_re_ci(text: &str, end: usize, needle: &[u8]) -> Option<u
 /// the match END on success (a Unicode case fold can widen the head).
 pub(crate) fn slack_match_at(text: &str, pos: usize) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
-    let mut head_end = starts_with_re_ci(text, pos, b"xox")?;
-    let family = text[head_end..].chars().next()?;
-    if !matches!(
-        family,
-        'a' | 'A' | 'b' | 'B' | 'p' | 'P' | 'r' | 'R' | 's' | 'S' | '\u{017f}' | 'o' | 'O'
-    ) {
-        return None;
-    }
-    head_end += family.len_utf8();
+    let head_len = slack_head_len(text, pos)?;
+    let head_end = pos + head_len;
     if bytes.get(head_end) != Some(&b'-') {
         return None;
     }
-    let head_len = head_end - pos;
     let mut i = head_end + 1;
     let mut sections = 0;
     loop {
@@ -2951,6 +2945,24 @@ pub(crate) fn slack_match_at(text: &str, pos: usize) -> Option<(usize, usize)> {
         i += 1;
     }
     (i > final_start).then_some((head_len, i))
+}
+
+/// The Slack token head's byte length at `pos`: ASCII case-insensitive
+/// `xox` plus one `[abprso]` family letter under the cited IGNORECASE
+/// rule's simple folds, which also admit `ſ` (U+017F) for `s` and so make
+/// a 5-byte head. The dash that must follow the head, and the section
+/// grammar after it, belong to [`slack_match_at`]; the head alone is also
+/// what `scrub_secrets` keeps verbatim in the token it emits.
+pub(crate) fn slack_head_len(text: &str, pos: usize) -> Option<usize> {
+    let head_end = starts_with_re_ci(text, pos, b"xox")?;
+    let family = text[head_end..].chars().next()?;
+    if !matches!(
+        family,
+        'a' | 'A' | 'b' | 'B' | 'p' | 'P' | 'r' | 'R' | 's' | 'S' | '\u{017f}' | 'o' | 'O'
+    ) {
+        return None;
+    }
+    Some(head_end + family.len_utf8() - pos)
 }
 
 /// The PEM label word class: `[A-Za-z0-9]`, ASCII only, so the marker

@@ -244,8 +244,9 @@ use std::borrow::Cow;
 
 use crate::limit_impl::{self, LimitPolicy};
 use crate::pii_impl::{
-    KeyFamily, KeyGrammar, KeyLeftBoundary, PemEndIndex, grammar_match_at, grammars_for_anchor,
-    jwt_match_at, key_left_boundary, pem_match_at, slack_match_at, token_digest,
+    KeyFamily, KeyGrammar, KeyLeftBoundary, PemEndIndex, TOKEN_HEX, grammar_match_at,
+    grammars_for_anchor, is_token_hex, jwt_match_at, key_left_boundary, pem_match_at,
+    slack_head_len, slack_match_at, token_digest,
 };
 use crate::redactor_error::RedactorError;
 
@@ -1013,6 +1014,81 @@ fn scan_secrets_filtered(
 /// the keys rule's own PEM precedent).
 fn span_head<'a>(text: &'a str, span: &SecretSpan) -> &'a str {
     span.head.render(text, span.start)
+}
+
+/// The widest head [`scrub_secrets`] can emit, in bytes: the shared table's
+/// `_gitlab_session=` row. A correlation-token parse reads at most this many
+/// head bytes, so the `~` search never looks further than one token's worth.
+const MAX_CORRELATION_HEAD: usize = 16;
+
+/// The narrowest head [`scrub_secrets`] can emit: the table's `w-` row.
+const MIN_CORRELATION_HEAD: usize = 2;
+
+/// The end offset of a `scrub_secrets` correlation token opening at `start`,
+/// or `None`: exactly `<head>~<12 lowercase hex>`. O(1) in the input and
+/// allocation-free: the parse reads at most [`MAX_CORRELATION_HEAD`] bytes
+/// plus the digest.
+///
+/// The head set is the exact bijective image of [`scrub_secrets`]'s emitted
+/// form, derived from the scanners that produce it rather than listed a
+/// second time (`KEY_GRAMMARS` filtered by [`secret_grammar_for`], the two
+/// constant labels, the JWT lane's verbatim scheme, and the Slack family
+/// head). A caller can therefore read a match as "already redacted, leave it
+/// alone" and any non-match as ordinary text that still needs masking.
+pub(crate) fn secret_correlation_token_end_at(text: &str, start: usize) -> Option<usize> {
+    // `get` rather than indexing: a start offset inside a multi-byte char is
+    // not a value start, so it cannot open a token.
+    let tail = text.get(start..)?;
+    let window = &tail.as_bytes()[..tail.len().min(MAX_CORRELATION_HEAD + 1)];
+    let tilde = memchr::memchr(b'~', window)?;
+    if !(MIN_CORRELATION_HEAD..=MAX_CORRELATION_HEAD).contains(&tilde) {
+        return None;
+    }
+    if !is_correlation_head(&tail[..tilde]) {
+        return None;
+    }
+    let digest_start = start + tilde + 1;
+    let digest = text
+        .as_bytes()
+        .get(digest_start..digest_start + TOKEN_HEX)?;
+    digest
+        .iter()
+        .all(|&b| is_token_hex(b))
+        .then_some(digest_start + TOKEN_HEX)
+}
+
+/// Whether `value` is exactly one composed [`scrub_secrets`] correlation
+/// token (`<head>~<12 lowercase hex>`), i.e. already redacted.
+pub(crate) fn is_secret_correlation_token(value: &str) -> bool {
+    secret_correlation_token_end_at(value, 0) == Some(value.len())
+}
+
+/// Whether `head` is one of the heads [`scrub_secrets`] emits verbatim.
+fn is_correlation_head(head: &str) -> bool {
+    // The two constant labels: the prefixless 40-hex GitHub class and the
+    // whole PEM block carry no vendor prefix of their own.
+    if matches!(head, "github" | "PEM") {
+        return true;
+    }
+    // The JWT family's head is the `Bearer` scheme it matched, verbatim, so
+    // every ASCII case spelling of the scheme is an emitted head.
+    if head.len() == b"Bearer".len() && head.as_bytes().eq_ignore_ascii_case(b"Bearer") {
+        return true;
+    }
+    // The Slack family head: `xox` plus the IGNORECASE family letter.
+    if slack_head_len(head, 0) == Some(head.len()) {
+        return true;
+    }
+    // Every table row the secret surface selects. `secret_grammar_for` is the
+    // scanner's own selector, so the keys-rule-only AWS resource-ID heads and
+    // the marker families that live outside the table are excluded here
+    // exactly as they are excluded from `scan_secrets`.
+    let Some(&first) = head.as_bytes().first() else {
+        return false;
+    };
+    grammars_for_anchor(first).iter().any(|grammar| {
+        grammar.head == head.as_bytes() && secret_grammar_for(grammar, SecretRules::ALL).is_some()
+    })
 }
 
 /// Scrub `text` of the selected secret-token grammars: each span
@@ -2346,6 +2422,104 @@ mod tests {
             scanned,
             crate::pii_impl::KEY_GRAMMARS.len() - 7,
             "secret-surface row count"
+        );
+    }
+
+    #[test]
+    fn every_selected_table_head_is_a_correlation_head_and_a_secret_fixed_point() {
+        // The composed-token head set is the bijective image of this scanner's
+        // output, so it is derived from the same selector the scan uses. The
+        // unselected rows are the keys-rule-only AWS resource IDs: a
+        // `scrub_pii` token for them is not a `scrub_secrets` token, and the
+        // log chain must not preserve it as one. A selected head's composed
+        // form must also be a fixed point of this scanner, which is what makes
+        // preserving it safe: no grammar's tail class admits `~`, so the
+        // shape a caller composes can neither be re-redacted here nor share
+        // its bytes with a plaintext credential.
+        for grammar in crate::pii_impl::KEY_GRAMMARS {
+            let head = std::str::from_utf8(grammar.head).expect("table heads are ASCII");
+            let token = format!("{head}~0123456789ab");
+            let selected = secret_grammar_for(grammar, SecretRules::ALL).is_some();
+            assert_eq!(
+                is_secret_correlation_token(&token),
+                selected,
+                "head {head:?} (family {:?})",
+                grammar.family
+            );
+            if selected {
+                assert!(
+                    matches!(
+                        scrub_secrets(&token, SecretRules::ALL, ""),
+                        Cow::Borrowed(_)
+                    ),
+                    "the composed form of {head:?} is not a scanner fixed point"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_constant_and_case_folded_heads_are_correlation_heads() {
+        // The two constant labels, every ASCII case spelling of the JWT
+        // scheme, and the Slack family head (whose IGNORECASE fold widens it).
+        for head in [
+            "github",
+            "PEM",
+            "Bearer",
+            "BEARER",
+            "bearer",
+            "bEaReR",
+            "xoxb",
+            "xoxp",
+            "xoxr",
+            "xoxs",
+            "xoxa",
+            "xoxo",
+            "xox\u{17f}",
+            "XOXB",
+            "_gitlab_session=",
+            "w-",
+        ] {
+            let token = format!("{head}~0123456789ab");
+            assert!(is_secret_correlation_token(&token), "head {head:?}");
+        }
+    }
+
+    #[test]
+    fn a_token_is_exactly_an_emitted_head_and_twelve_lowercase_hex() {
+        for value in [
+            "AKI~0123456789ab",
+            "AKIAX~0123456789ab",
+            "AGPA~0123456789ab",
+            "AIDA~0123456789ab",
+            "AKIA~0123456789AB",
+            "AKIA~0123456789a",
+            "AKIA~0123456789abc",
+            "AKIA~0123456789ag",
+            "AKIA0123456789ab",
+            "xoxq~0123456789ab",
+            "GITHUB~0123456789ab",
+            "AKIA~0123456789ab secret",
+            "AKIA~0123456789absecret",
+            "",
+            "~0123456789ab",
+        ] {
+            assert!(!is_secret_correlation_token(value), "{value:?}");
+        }
+        // The end-offset probe stops at the token; a caller decides whether the
+        // text after it is a clean boundary.
+        assert_eq!(
+            secret_correlation_token_end_at("AKIA~0123456789ab secret", 0),
+            Some(17)
+        );
+        assert_eq!(
+            secret_correlation_token_end_at("AKIA~0123456789ab", 1),
+            None
+        );
+        // A start offset inside a multi-byte character is not a value start.
+        assert_eq!(
+            secret_correlation_token_end_at("\u{17f}xoxb~0123456789ab", 1),
+            None
         );
     }
 }

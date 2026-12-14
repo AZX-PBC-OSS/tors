@@ -334,6 +334,41 @@ class TestApiReferenceExamples:
         for text in ["bearer of bad news", "Basic dXNlcjpwYXNz"]:
             assert tors.scrub_log_text(text, ["auth_headers"]) is text, text
 
+    def test_scrub_log_text_auth_header_name_and_separator_examples(self) -> None:
+        # docs/api.md's auth_headers bullet on the proxy spellings and the
+        # flattened `key=value` separator.
+        assert (
+            tors.scrub_log_text("proxy_authorization: Bearer x", ["auth_headers"])
+            == "proxy_authorization: Bearer ***"
+        )
+        assert (
+            tors.scrub_log_text("proxy_authorization=Bearer x", ["auth_headers"])
+            == "proxy_authorization=Bearer ***"
+        )
+        assert (
+            tors.scrub_log_text("authorization=Bearer abc&next=1", ["auth_headers"])
+            == "authorization=Bearer ***&next=1"
+        )
+        for text in ["my_proxy_authorization: Bearer x", "my_authorization=Bearer x"]:
+            assert tors.scrub_log_text(text, ["auth_headers"]) is text, text
+
+    def test_scrub_log_text_composed_value_examples(self) -> None:
+        # docs/api.md's fixed-point and composed-value examples: an
+        # already-masked value keeps the canonical punctuation after it, and a
+        # value that is already one `scrub_secrets` correlation token is left
+        # alone rather than masked again.
+        assert tors.scrub_log_text("dict(password='secret')") == "dict(password=***)"
+        assert (
+            tors.scrub_log_text("access_token=***, next=1", ["uri_query_creds_bare"])
+            == "access_token=***, next=1"
+        )
+        for text in (
+            "?sig=AKIA~d46f248e6407&next=1",
+            "password='AKIA~d46f248e6407'",
+            "Authorization: Bearer~72035ff4e252",
+        ):
+            assert tors.scrub_log_text(text) == text, text
+
     def test_scrub_log_text_cookie_headers_and_aws_secret_examples(self) -> None:
         assert tors.scrub_log_text("Cookie: sid=abc; theme=dark") == "Cookie: ***"
         assert (

@@ -33,6 +33,15 @@ test("docs built-in scrubbers return their documented outputs", () => {
   assert.equal(scrubLogText("x://u:p&pwd=a/b&x@h"), "x://u:***@h");
   assert.equal(scrubSecrets("AKIAIOSFODNN7EXAMPLE"), "AKIA~d46f248e6407");
   assert.equal(scrubPii("george@example.com"), "@example.com~3efaacf93a33");
+  const token = scrubSecrets("AKIAIOSFODNN7EXAMPLE");
+  assert.equal(
+    scrubLogText(`Authorization: Bearer ${token}`, "all"),
+    `Authorization: Bearer ${token}`,
+  );
+  assert.equal(
+    scrubLogText(`Authorization: Bearer ${token}extra`, "all"),
+    "Authorization: Bearer ***",
+  );
 
   const report = scrubSecretsReport("🔐 AKIAIOSFODNN7EXAMPLE");
   assert.equal(report.text, "🔐 AKIA~d46f248e6407");

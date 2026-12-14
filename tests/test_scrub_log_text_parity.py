@@ -1,61 +1,13 @@
 """Behavioral differentials for ``tors.scrub_log_text``.
 
 The oracle is this repo's own pure-Python reference
-(``tests/reference.py::reference_scrub_log_text``): the compiled regexes
-quoted below define the regex-backed rules (paired with
-``_auth_bearer_mask``'s independent-scan/overlap-union bare-scheme guards), while ``cookie_headers``
-(``_cookie_headers_mask``) and ``secret_tokens`` / ``pem_key_truncated``
-(``_secret_tokens_mask``) are
-hand-rolled pure-Python reference scanners in ``tests/reference.py`` — the
-extension is pinned against them exactly (
-
-.. code-block:: python
-
-    _PG_DETAIL_RE = re.compile(r"^[ \\t|+]*DETAIL:.*$", re.MULTILINE)
-    _PG_DETAIL_ESCAPED_RE = re.compile(
-        r"(?:\\\\r)?\\\\n[ \\t|+]*DETAIL:.*?"
-        r"(?=(?:\\\\r)?\\\\n|['\\"][)\\]]*\\s*$|$)",
-        re.MULTILINE,
-    )
-    _URI_FULL_RE = re.compile(r"\\b[a-zA-Z][a-zA-Z0-9+.-]*://")
-    _URI_ESCAPED_DETAIL_RE = re.compile(r"(?:\\\\r)?\\\\n[ \\t|+]*DETAIL:")
-    _CRED_VALUE = r"'(?:[^'\\\\]|\\\\.|'')*'|\\"(?:[^\\"\\\\]|\\\\.|\\"\\")*\\"|[^\\s&]+"
-    _URI_PARAM_CRED_RE = re.compile(
-        r"((?:[?&]|(?a:(?<![A-Za-z0-9_])))(?a:aws_secret_access_key|password|passphrase|passwd|pwd|sslpassword)"
-        r"[ \\t]*=[ \\t]*)(" + _CRED_VALUE + r")",
-        re.IGNORECASE,
-    )
-    _AUTH_HEADER_RE = re.compile(
-        r"(?a:(?<![A-Za-z0-9_]))"
-        r"(?:(?P<framed>(?:\\\\?[\\"'])?Authorization(?:\\\\?[\\"'])?"
-        r"[ \\t]*:[ \\t]*(?:\\\\?[\\"'])?(?:Bearer|Token|Basic)[ \\t]+)"
-        r"|(?P<bare>(?:Bearer|Token|Basic)[ \\t]+))"
-        r"(?P<value>[^\\s,;\\"'\\\\]+)",
-        re.IGNORECASE,
-    )
-    _OAUTH_TOKEN_RE = re.compile(
-        r"((?a:(?<![A-Za-z0-9_]))(?:client_assertion|clientAssertion|refresh_token"
-        r"|client_secret|refreshToken|access_token|clientSecret|accessToken"
-        r"|id_token|idToken)[ \\t]*(?:\\\\?[\\"'])?[ \\t]*[=:][ \\t]*"
-        r"(?:(?P<quoted>[\\"'])|(?P<escaped>\\\\[\\"']))?)"
-        r"((?(quoted)(?:[^\\s,;&\\"'\\\\]|\\\\[\\s\\S])+|(?(escaped)"
-        r"(?:[^\\s,;&\\"'\\\\]|\\\\[^\\"']|\\\\[\\"'](?![\\s,;&}\\])\\"']|$)"
-        r"|\\\\[\\"'](?=[}\\])])(?=(?:[^\\s,;&\\"'\\\\]|\\\\[^\\"'])*\\\\[\\"']))+|"
-        r"(?:[^\\s,;&\\"'\\\\]|\\\\[^\\"'])+)))",
-        re.IGNORECASE,
-    )
-    _JWT_RE = re.compile(
-        r"\\beyJ[A-Za-z0-9_-]{10,}\\.eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\b"
-    )
-    _PRESIGNED_SIG_RE = re.compile(
-        r"((?a:(?<![A-Za-z0-9_]))(?:x-amz-security-token|x-goog-signature|x-amz-signature"
-        r"|signature|sig)=)(?a:([0-9A-Za-z_%\\-]+))",
-        re.IGNORECASE,
-    )
-
-(the ``\\``-doubling is this docstring's; ``tests/reference.py`` carries the
-machine-checked single-escaped spellings, and ``TestQuotedPin`` below fails
-if they ever differ from what this header means). Two layers are pinned here
+(``tests/reference.py::reference_scrub_log_text``): the regex-backed rules
+(paired with ``_auth_bearer_mask``'s independent-scan/overlap-union bare-scheme
+guards) and the hand-rolled pure-Python reference scanners
+(``_cookie_headers_mask`` for ``cookie_headers`` and ``_secret_tokens_mask``
+for ``secret_tokens`` / ``pem_key_truncated``) live there as the single
+reference source, and the extension is pinned against them directly. Two
+layers are pinned here
 and must not be conflated: the per-ROUND grammar (the chain's canonical pass
 order and each rule's exact spans, exercised as each rule's ``log:<rule>``
 builtin one shot against ``reference_scrub_log_text_once``, so a drift a
@@ -74,7 +26,10 @@ carry the fail-closed escaped-DETAIL boundary), then DETAIL lines (real
 newlines, ExceptionGroup gutters included) and DETAIL runs (repr-flattened
 ``\\n`` separators, fail-closed at end of line), then
 the protocol rules: ``auth_headers`` (header and scheme preserved, value
-masked), ``cookie_headers`` (hand-rolled reference scanner in
+masked; the header-name frame also admits ``Proxy-Authorization`` and
+``Authorization`` behind ``=`` and the flattened dump's
+``proxy_authorization`` behind either delimiter, and a ``=``-delimited value
+stops at ``&``), ``cookie_headers`` (hand-rolled reference scanner in
 ``tests/reference.py::_cookie_headers_mask``, preserving header frames and
 enclosing single-line JSON/repr records while masking cookie values whole),
 ``oauth_tokens``, ``jwt_tokens``, ``presigned_url_sigs``, then
@@ -119,10 +74,9 @@ opt-in lane that joins that one unified scan. The oracle side is the
 hand-rolled pure-Python transcription in
 ``tests/reference.py`` (``_secret_tokens_mask``), and the grammar's own
 vectors live in ``tests/test_secret_grammars.py``.
-A change to any
-pattern or to the order is a deliberate grammar change: it lands here and
-in ``tests/reference.py`` together, visibly, never as a silent tors
-behavior change.
+A change to any rule grammar or to the order is a deliberate grammar change
+in ``tests/reference.py`` and the Rust scanners together, visibly, never as a
+silent tors behavior change.
 
 Two deliberate behavior changes are part of this grammar
 security-policy calls documented where the old contract was stated
@@ -131,6 +85,20 @@ final bare ``$`` leg is FAIL-CLOSED — an unterminated repr scrubs through
 end of line, inverting 0.7.0's pinned "unterminated run is left alone" —
 and the conninfo value class no longer stops at ``@`` (a password may
 legally carry one; 0.7.0 left the tail riding after the ``***``).
+
+Two grammar additions compose with ``scrub_secrets``. An already-masked
+conninfo value keeps only the canonical punctuation after it (a ``,``/``;``,
+or a repr's ``)``/``]``/``}`` closers with an optional trailing ``,``/``;``), so
+re-scrubbing a mask never eats it. And a value that is
+exactly one ``scrub_secrets`` correlation token (``<head>~<12 lowercase
+hex>``) is preserved verbatim by every value-masking lane, because that value
+is already the redacted form; a value holding a token AND other material
+(userinfo with a username, a multi-pair cookie) is never exempt. Both sides
+implement the one rule: the Python side filters the lane span lists
+(``_except_correlation_tokens``) and gives the regex-driven lanes a
+replacement function (``_mask_cred_value``, ``_mask_oauth_value``,
+``_mask_presigned_value``) because a substitution cannot leave a value
+unwritten.
 
 Why the failure mode needs this file: silent under-redaction. A port bug
 that leaves a row value or a password in the output crashes nothing and
@@ -163,17 +131,8 @@ from hypothesis import strategies as st
 
 import tors
 from reference import (
-    _AUTH_HEADER_RE,
     _CRED_PARAM_NAMES,
     _CRED_PARAM_NAMES_EXTENDED,
-    _JWT_RE,
-    _OAUTH_TOKEN_RE,
-    _PG_DETAIL_ESCAPED_RE,
-    _PG_DETAIL_RE,
-    _PRESIGNED_SIG_RE,
-    _URI_ESCAPED_DETAIL_RE,
-    _URI_FULL_RE,
-    _URI_PARAM_CRED_RE,
     LOG_RULES_ALL,
     LOG_RULES_DEFAULT,
     SCRUB_RULES,
@@ -181,108 +140,6 @@ from reference import (
     reference_scrub_log_text_once,
     scrub_corpus,
 )
-
-# The quoted pin, mechanically enforced against reference.py's compiled
-# patterns (TestQuotedPin): these are the grammar's exact pattern
-# strings, byte for byte, and both copies must stay that way. The conninfo
-# name list is quoted separately (the reference spells it as a tuple the
-# pattern is built from; the assembled patterns must equal these strings
-# exactly).
-_QUOTED_CRED_EQ = r"[ \t]*=[ \t]*"
-_QUOTED_CRED_VALUE = r"'(?:[^'\\]|\\.|'')*'|\"(?:[^\"\\]|\\.|\"\")*\"|[^\s&]+"
-
-QUOTED_PATTERNS: dict[str, str] = {
-    "_PG_DETAIL_RE": r"^[ \t|+]*DETAIL:.*$",
-    "_PG_DETAIL_ESCAPED_RE": (
-        r"(?:\\r)?\\n[ \t|+]*DETAIL:.*?(?=(?:\\r)?\\n|['\"][)\]]*\s*$|$)"
-    ),
-    "_URI_FULL_RE": r"\b[a-zA-Z][a-zA-Z0-9+.-]*://",
-    "_URI_ESCAPED_DETAIL_RE": r"(?:\\r)?\\n[ \t|+]*DETAIL:",
-    "_URI_PARAM_CRED_RE": (
-        r"((?:[?&]|(?a:(?<![A-Za-z0-9_])))(?a:aws_secret_access_key|password|passphrase|passwd|pwd|sslpassword)"
-        + _QUOTED_CRED_EQ
-        + r")("
-        + _QUOTED_CRED_VALUE
-        + r")"
-    ),
-    "_AUTH_HEADER_RE": (
-        r"(?a:(?<![A-Za-z0-9_]))"
-        r"(?:(?P<framed>(?:\\?[\"'])?Authorization(?:\\?[\"'])?"
-        r"[ \t]*:[ \t]*(?:\\?[\"'])?(?:Bearer|Token|Basic)[ \t]+)"
-        r"|(?P<bare>(?:Bearer|Token|Basic)[ \t]+))"
-        r"(?P<value>[^\s,;\"'\\]+)"
-    ),
-    "_OAUTH_TOKEN_RE": (
-        r"((?a:(?<![A-Za-z0-9_]))(?:client_assertion|clientAssertion|refresh_token"
-        r"|client_secret|refreshToken|access_token|clientSecret|accessToken"
-        r"|id_token|idToken)[ \t]*(?:\\?[\"'])?[ \t]*[=:][ \t]*"
-        r"(?:(?P<quoted>[\"'])|(?P<escaped>\\[\"']))?)"
-        r"((?(quoted)(?:[^\s,;&\"'\\]|\\[\s\S])+|(?(escaped)"
-        r"(?:[^\s,;&\"'\\]|\\[^\"']|\\[\"'](?![\s,;&}\])\"']|$)"
-        r"|\\[\"'](?=[}\])])(?=(?:[^\s,;&\"'\\]|\\[^\"'])*\\[\"']))+|"
-        r"(?:[^\s,;&\"'\\]|\\[^\"'])+)))"
-    ),
-    "_JWT_RE": r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
-    "_PRESIGNED_SIG_RE": (
-        r"((?a:(?<![A-Za-z0-9_]))(?:x-amz-security-token|x-goog-signature|x-amz-signature"
-        r"|signature|sig)=)(?a:([0-9A-Za-z_%\-]+))"
-    ),
-}
-QUOTED_CRED_PARAM_NAMES: tuple[str, ...] = (
-    "aws_secret_access_key",
-    "password",
-    "passphrase",
-    "passwd",
-    "pwd",
-    "sslpassword",
-)
-# The extended rule's key set, pinned against reference.py's tuple.
-QUOTED_CRED_PARAM_NAMES_EXTENDED: tuple[str, ...] = (
-    "aws_secret_access_key",
-    "aws_session_token",
-    "secret_access_key",
-    "client_assertion",
-    "signing_secret",
-    "webhook_secret",
-    "client_secret",
-    "session_token",
-    "refresh_token",
-    "access_token",
-    "bearer_token",
-    "oauth_token",
-    "private_key",
-    "account_key",
-    "sslpassword",
-    "passphrase",
-    "access_key",
-    "secret_key",
-    "shared_key",
-    "auth_token",
-    "sas_token",
-    "password",
-    "api_key",
-    "passkey",
-    "apikey",
-    "secret",
-    "passwd",
-    "token",
-    "auth",
-    "key",
-    "sig",
-    "pwd",
-    "pw",
-)
-_COMPILED_PATTERNS: dict[str, re.Pattern[str]] = {
-    "_PG_DETAIL_RE": _PG_DETAIL_RE,
-    "_PG_DETAIL_ESCAPED_RE": _PG_DETAIL_ESCAPED_RE,
-    "_URI_FULL_RE": _URI_FULL_RE,
-    "_URI_ESCAPED_DETAIL_RE": _URI_ESCAPED_DETAIL_RE,
-    "_URI_PARAM_CRED_RE": _URI_PARAM_CRED_RE,
-    "_AUTH_HEADER_RE": _AUTH_HEADER_RE,
-    "_OAUTH_TOKEN_RE": _OAUTH_TOKEN_RE,
-    "_JWT_RE": _JWT_RE,
-    "_PRESIGNED_SIG_RE": _PRESIGNED_SIG_RE,
-}
 
 # The rule lanes every corpus case runs under: the full chain, each rule
 # alone, and the interaction pairs (pg+userinfo, the pair whose interaction
@@ -384,31 +241,16 @@ def _assert_one_round_parity(text: str, rules: list[str] | None) -> None:
     )
 
 
-class TestQuotedPin:
-    @pytest.mark.parametrize("name", sorted(QUOTED_PATTERNS))
-    def test_reference_patterns_are_the_quoted_pin(self, name: str) -> None:
-        # Pins the pure-Python reference oracle's compiled regexes against the
-        # quoted pin table above (behavioral parity against Rust's hand-rolled
-        # byte scanners is enforced by the corpus and Hypothesis lanes below).
-        assert _COMPILED_PATTERNS[name].pattern == QUOTED_PATTERNS[name], (
-            f"reference.py's {name} drifted from the quoted pin in this "
-            "file's header: a deliberate grammar re-sync or a bug; either way "
-            "the two spellings must not diverge silently"
-        )
-
-    def test_the_cred_param_names_are_the_quoted_pin(self) -> None:
-        # The live module derives its pattern from this tuple; reference.py
-        # derives its own patterns from the same tuple, so the pin is on
-        # the tuple, not the interpolation.
-        assert _CRED_PARAM_NAMES == QUOTED_CRED_PARAM_NAMES
-
-    def test_the_extended_cred_param_names_are_the_quoted_pin(self) -> None:
-        # The extended key set's twin pin: reference.py's tuple, the
-        # quoted order (longest first), and the superset relationship the
-        # combined-pattern selection relies on.
-        assert _CRED_PARAM_NAMES_EXTENDED == QUOTED_CRED_PARAM_NAMES_EXTENDED
-        assert set(QUOTED_CRED_PARAM_NAMES) < set(QUOTED_CRED_PARAM_NAMES_EXTENDED)
-        lengths = [len(n) for n in QUOTED_CRED_PARAM_NAMES_EXTENDED]
+class TestReferenceInvariants:
+    def test_the_extended_cred_param_names_are_a_longest_first_superset(self) -> None:
+        # The combined-pattern selection relies on the extended key set being a
+        # strict superset of the shared key set ordered longest first without
+        # duplicate entries.
+        assert _CRED_PARAM_NAMES
+        assert len(set(_CRED_PARAM_NAMES)) == len(_CRED_PARAM_NAMES)
+        assert len(set(_CRED_PARAM_NAMES_EXTENDED)) == len(_CRED_PARAM_NAMES_EXTENDED)
+        assert set(_CRED_PARAM_NAMES) < set(_CRED_PARAM_NAMES_EXTENDED)
+        lengths = [len(n) for n in _CRED_PARAM_NAMES_EXTENDED]
         assert lengths == sorted(lengths, reverse=True)
 
     def test_the_canonical_rule_name_order_is_pinned(self) -> None:
