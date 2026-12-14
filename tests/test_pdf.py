@@ -1413,6 +1413,7 @@ class TestMalformedPageTreesAndMaxPages:
             pdf_classify,
             pdf_page_markdown,
             pdf_page_text,
+            pdf_link_uris,
             page_layout,
             page_geometry,
         ):
@@ -1431,6 +1432,7 @@ class TestMalformedPageTreesAndMaxPages:
                 pdf_page_markdown,
                 pdf_page_text,
                 pdf_classify,
+                pdf_link_uris,
                 page_layout,
                 page_geometry,
             ):

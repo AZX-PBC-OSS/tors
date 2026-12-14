@@ -106,7 +106,7 @@ pdf_classify(path=None, data=None, password=None, backend="auto",
              treat_invisible_text_as_scanned=False,
              pages=None, max_pages=None) -> PdfClassification
 pdf_link_uris(path=None, data=None, password=None, backend="auto",
-              max_bytes=None) -> list[list[str]]
+              max_bytes=None, max_pages=None) -> list[list[str]]
 page_geometry(path=None, data=None, format=None, password=None, backend="auto",
               max_bytes=None,
               max_pages=None) -> list[PageGeometry | None]

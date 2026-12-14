@@ -1610,20 +1610,21 @@ class TestPdfPageSelectionAndCeilingArguments:
 
 
 class TestPdfInspectionPageCeilings:
-    """The pre-inspection ``max_pages=`` ceiling on the three inspection
+    """The pre-inspection ``max_pages=`` ceiling on the inspection
     surfaces: ``pdf_classify`` and ``page_layout`` charge the NORMALIZED
-    ``pages=`` selection, ``page_geometry`` has no ``pages=`` at all and
-    charges the document's total page count. All three refuse over-limit
-    documents with the extraction family's byte-pinned plain ``ValueError``,
-    and the argument itself is validated last, under the GIL. The
-    damaged-first-page check below proves pre-read refusal behaviourally for
-    ``pdf_classify`` and ``page_layout``; ``page_geometry`` deliberately
-    converts per-page read errors to ``None``, so its pre-read placement is a
-    code invariant in ``page_geometry_with_max_pages``."""
+    ``pages=`` selection, while ``page_geometry`` and ``pdf_link_uris`` have
+    no ``pages=`` at all and charge the document's total page count. All four
+    refuse over-limit documents with the extraction family's byte-pinned
+    plain ``ValueError``, and the argument itself is validated last, under
+    the GIL. The damaged-first-page check below proves pre-read refusal
+    behaviourally for ``pdf_classify``, ``page_layout``, and
+    ``pdf_link_uris``; ``page_geometry`` deliberately converts per-page read
+    errors to ``None``, so its pre-read placement is a code invariant in
+    ``page_geometry_with_max_pages``."""
 
     @staticmethod
     def _inspection_surfaces() -> tuple[typing.Callable[..., object], ...]:
-        return (pdf_classify, page_layout, page_geometry)
+        return (pdf_classify, page_layout, page_geometry, pdf_link_uris)
 
     def test_the_ceiling_admits_at_and_above_the_count_and_refuses_below(self) -> None:
         """A budget at or above the count changes nothing (50,000 and 100,000
@@ -1633,6 +1634,7 @@ class TestPdfInspectionPageCeilings:
         classified = pdf_classify(data=blob)
         laid_out = page_layout(data=blob)
         geometry = page_geometry(data=blob)
+        links = pdf_link_uris(data=blob)
         assert len(classified.page_kinds) == 2, "the fixture must be two pages"
         for budget in (2, 3, 50_000, 100_000):
             assert pdf_classify(data=blob, max_pages=budget).page_kinds == (
@@ -1640,6 +1642,7 @@ class TestPdfInspectionPageCeilings:
             )
             assert page_layout(data=blob, max_pages=budget) == laid_out
             assert page_geometry(data=blob, max_pages=budget) == geometry
+            assert pdf_link_uris(data=blob, max_pages=budget) == links
 
         for call in self._inspection_surfaces():
             with pytest.raises(ValueError) as raised:
@@ -1706,11 +1709,13 @@ class TestPdfInspectionPageCeilings:
                 "page index 2 is out of range for a 2-page document (pages= is 0-based)"
             )
 
-    def test_classify_and_layout_refuse_before_the_first_page_is_read(self) -> None:
-        """On ``pdf_classify`` and ``page_layout``, a damaged first page
-        cannot mask the ceiling: the budgeted call reports the budget while
-        the unbudgeted control reaches the damage, proving refusal runs
-        before page reads.
+    def test_classify_layout_and_the_link_walk_refuse_before_the_first_page_is_read(
+        self,
+    ) -> None:
+        """On ``pdf_classify``, ``page_layout``, and ``pdf_link_uris``, a
+        damaged first page cannot mask the ceiling: the budgeted call reports
+        the budget while the unbudgeted control reaches the damage, proving
+        refusal runs before page reads.
 
         ``page_geometry`` deliberately converts per-page read errors to
         ``None`` rather than raising, so the same damaged fixture confirms
@@ -1727,7 +1732,7 @@ class TestPdfInspectionPageCeilings:
         )
         assert pdf_page_count(data=blob) == 2
 
-        for call in (pdf_classify, page_layout):
+        for call in (pdf_classify, page_layout, pdf_link_uris):
             with pytest.raises(ValueError) as raised:
                 call(data=blob, max_pages=1)
             assert str(raised.value) == (
@@ -1746,13 +1751,23 @@ class TestPdfInspectionPageCeilings:
         )
         assert page_geometry(data=blob) == [None, None]
 
+    def test_the_ceiling_never_masks_a_document_that_does_not_parse(self) -> None:
+        """The ceiling is charged after the open, so bytes that are not a PDF
+        still fail closed on the parse: a caller budget never reports a page
+        count the unreadable document never declared."""
+        for call in (pdf_classify, pdf_link_uris):
+            with pytest.raises(ValueError) as raised:
+                call(data=ENGINES_CORPUS["docx"], max_pages=1)
+            assert "max_pages ceiling" not in str(raised.value), raised.value
+
     def test_a_zero_page_document_fits_every_positive_budget(self) -> None:
         empty = generate_pdf_zero_pages()
         assert pdf_classify(data=empty, max_pages=1).page_kinds == []
         assert page_layout(data=empty, max_pages=1) == []
         assert page_geometry(data=empty, max_pages=1) == []
+        assert pdf_link_uris(data=empty, max_pages=1) == []
 
-    def test_max_pages_refuses_bad_values_under_the_gil(self) -> None:
+    def test_max_pages_refuses_bad_values_under_the_gil(self, tmp_path: Path) -> None:
         """A bool or non-int is a ``TypeError`` and a non-positive or
         oversized int a ``ValueError``, both naming ``max_pages`` and both
         raised before the bytes are parsed (junk bytes prove no read ran)."""
@@ -1765,6 +1780,13 @@ class TestPdfInspectionPageCeilings:
                     call(data=b"junk bytes", max_pages=bad)
             with pytest.raises(ValueError, match="max_pages .* is too large"):
                 call(data=b"junk bytes", max_pages=2**70)
+
+        # The argument contract is checked under the GIL, ahead of the read a
+        # missing path would fail: an unreadable path never masks a bad budget.
+        missing = str(tmp_path / "not-there.pdf")
+        for call in self._inspection_surfaces():
+            with pytest.raises(ValueError, match="max_pages must be positive"):
+                call(path=missing, max_pages=0)
 
     def test_max_pages_is_validated_after_the_other_options(self) -> None:
         """The trailing option cannot jump ahead of source, lane, flag,
@@ -1782,8 +1804,9 @@ class TestPdfInspectionPageCeilings:
         # The PDF-only family refuses a zero byte budget at the binding,
         # ahead of max_pages. The geometry surfaces defer that zero value to
         # the core, so an independently invalid max_pages reports first.
-        with pytest.raises(ValueError, match="max_bytes must be positive"):
-            pdf_classify(data=blob, max_bytes=0, max_pages=0)
+        for call in (pdf_classify, pdf_link_uris):
+            with pytest.raises(ValueError, match="max_bytes must be positive"):
+                call(data=blob, max_bytes=0, max_pages=0)
         for call in (page_layout, page_geometry):
             with pytest.raises(ValueError, match="max_pages must be positive"):
                 call(data=blob, max_bytes=0, max_pages=0)
@@ -1820,7 +1843,7 @@ class TestPdfInspectionPageCeilings:
                 call(data=blob, password="not-the-password", max_pages=1)
 
     def test_trailing_positional_calls_keep_their_meaning(self) -> None:
-        """``max_pages=`` is appended on all three surfaces, so every
+        """``max_pages=`` is appended on all four surfaces, so every
         pre-existing positional spelling keeps binding the same arguments, and
         the appended slot binds ``max_pages``."""
         blob = generate_pdf_mixed()
@@ -1839,6 +1862,9 @@ class TestPdfInspectionPageCeilings:
         expected_geometry = page_geometry(data=blob)
         assert page_geometry(None, blob, None, None, "auto", None) == expected_geometry
         assert page_geometry(None, blob, None, None, "auto", None, 2) == expected_geometry
+        expected_links = pdf_link_uris(data=blob)
+        assert pdf_link_uris(None, blob, None, "auto", None) == expected_links
+        assert pdf_link_uris(None, blob, None, "auto", None, 2) == expected_links
 
     def test_aio_carries_the_ceiling_through_the_thread_hop(self) -> None:
         """Both aio modules forward ``max_pages=`` unchanged: the budgeted
@@ -1850,6 +1876,7 @@ class TestPdfInspectionPageCeilings:
 
         blob = generate_pdf_mixed()
         expected_kinds = pdf_classify(data=blob).page_kinds
+        expected_links = pdf_link_uris(data=blob)
         for aio_module in (payload_aio, shim_aio):
             assert (
                 asyncio.run(aio_module.pdf_classify(data=blob, max_pages=2)).page_kinds
@@ -1857,10 +1884,14 @@ class TestPdfInspectionPageCeilings:
             )
             assert len(asyncio.run(aio_module.page_layout(data=blob, max_pages=2))) == 2
             assert len(asyncio.run(aio_module.page_geometry(data=blob, max_pages=2))) == 2
+            assert (
+                asyncio.run(aio_module.pdf_link_uris(data=blob, max_pages=2)) == expected_links
+            )
             for call in (
                 aio_module.pdf_classify,
                 aio_module.page_layout,
                 aio_module.page_geometry,
+                aio_module.pdf_link_uris,
             ):
                 with pytest.raises(ValueError) as raised:
                     asyncio.run(call(data=blob, max_pages=1))
@@ -1947,6 +1978,7 @@ def _handle_option_parity_cases() -> tuple[
         ("page_layout", {"pages": 1, "max_pages": 1}, page_layout),
         ("page_tables", {"pages": 1}, page_tables),
         ("page_text_chars", {"pages": 1}, page_text_chars),
+        ("link_uris", {"max_pages": 2}, pdf_link_uris),
     )
 
 
@@ -1961,6 +1993,7 @@ def _handle_page_budget_refusal_cases() -> tuple[
         ("page_text", {"max_pages": 1}, pdf_page_text),
         ("page_geometry", {"max_pages": 1}, page_geometry),
         ("page_layout", {"max_pages": 1}, page_layout),
+        ("link_uris", {"max_pages": 1}, pdf_link_uris),
     )
 
 

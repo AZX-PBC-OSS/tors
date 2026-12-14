@@ -1922,9 +1922,10 @@ class TestChunkQualityExamples:
 class TestDocumentsGeometryExamples:
     """docs/api.md's page_geometry / page_layout / page_tables examples, the
     class sections' repr literals, and the PDF-only family's page_labels /
-    page_markdown / page_text / security examples, pinned the same way every
-    other docs example here is: re-derived against the built extension, byte-exact
-    (the native classes' reprs included, the F9 Python-shape pins)."""
+    page_markdown / page_text / security / link walk examples, pinned the same
+    way every other docs example here is: re-derived against the built
+    extension, byte-exact (the native classes' reprs and Python-shape pins
+    included)."""
 
     def test_page_geometry_examples(self) -> None:
         import tors.documents
@@ -2159,13 +2160,38 @@ class TestDocumentsGeometryExamples:
             report.owner_password_only,
         ) == (True, False)
 
-        # the class sections' repr literals (the F9 Python-shape pins)
+        # the class sections' repr literals (Python-shape pins)
         assert repr(report).startswith(
             "PdfSecurity(encrypted=True, unlocked_with_supplied_password=True"
         )
         permissions = report.permissions
         assert permissions is not None and permissions.raw_p == -4
         assert repr(permissions).startswith("PdfPermissions(print_low_res=True")
+
+    def test_pdf_link_uris_examples(self) -> None:
+        """docs/api.md's pdf_link_uris examples: the annotated fixture's one
+        URI, the empty walk over a document with no link annotations, and the
+        pre-inspection ceiling's fitting and over-limit answers."""
+        import tors.documents
+
+        assert tors.documents.pdf_link_uris(ENGINES_DIR / "engines_link.pdf") == [
+            ["https://handbook.example.com/guide"]
+        ]
+        assert tors.documents.pdf_link_uris(ENGINES_DIR / "engines_two_page.pdf") == [
+            [],
+            [],
+        ]
+        assert tors.documents.pdf_link_uris(
+            ENGINES_DIR / "engines_link.pdf", max_pages=1
+        ) == [["https://handbook.example.com/guide"]]
+        with pytest.raises(ValueError) as raised:
+            tors.documents.pdf_link_uris(
+                ENGINES_DIR / "engines_two_page.pdf", max_pages=1
+            )
+        assert (
+            str(raised.value)
+            == "PDF extraction count 2 exceeds the max_pages ceiling of 1"
+        )
 
     def test_pdf_document_examples(self) -> None:
         """docs/api.md's PdfDocument section example, re-derived against the

@@ -2325,11 +2325,12 @@ impl PdfDocumentHandle {
         )
     }
 
-    /// Every page's `/Link` URI actions (`link_uris_pass`).
-    pub fn link_uris(&self) -> Result<Vec<Vec<String>>, PdfError> {
+    /// Every page's `/Link` URI actions with a caller-level page ceiling
+    /// (`link_uris_pass`).
+    pub fn link_uris(&self, max_pages: Option<usize>) -> Result<Vec<Vec<String>>, PagesError> {
         with_depth_headroom(
-            || link_uris_pass(&self.doc, self.page_count),
-            pdf_error_identity,
+            || link_uris_pass(&self.doc, self.page_count, max_pages),
+            PagesError::Pdf,
         )
     }
 
@@ -6501,20 +6502,56 @@ pub fn link_uris(bytes: Vec<u8>, password: Option<&str>) -> Result<Vec<Vec<Strin
     with_depth_headroom(
         move || {
             let (doc, page_count) = ValidatedPdfDocument::open(bytes, password)?.into_counted()?;
-            link_uris_pass(&doc, page_count)
+            link_uris_pass(&doc, page_count, None).map_err(pages_into_pdf)
         },
         pdf_error_identity,
     )
 }
 
-/// Shared open-document pass for [`link_uris`] and
-/// [`PdfDocumentHandle::link_uris`]: walks `/Link` URI annotations across
-/// `0..page_count`.
-fn link_uris_pass(doc: &PdfDocument, page_count: usize) -> Result<Vec<Vec<String>>, PdfError> {
+/// [`link_uris`] with a caller-level page ceiling.
+///
+/// Like [`page_geometry_with_max_pages`], this surface has no `pages=`
+/// selection, so the ceiling is charged against the document's TOTAL page
+/// count ([`enforce_extraction_count`]), not a selected subset. The check
+/// runs after the page tree is counted and before the output vector is
+/// sized or the first page's annotations are read, so an over-limit call
+/// never pays for a page it will refuse.
+///
+/// Returns `PagesError`, not the [`PdfError`] its selection-free sibling
+/// returns, so the caller ceiling reaches Python as a plain `ValueError`
+/// with the shared message rather than through pdf_oxide's
+/// `"Invalid PDF: "` framing. `None` is [`link_uris`] exactly.
+pub fn link_uris_with_max_pages(
+    bytes: Vec<u8>,
+    password: Option<&str>,
+    max_pages: Option<usize>,
+) -> Result<Vec<Vec<String>>, PagesError> {
+    with_depth_headroom(
+        move || {
+            let (doc, page_count) = ValidatedPdfDocument::open(bytes, password)
+                .map_err(PagesError::Pdf)?
+                .into_counted()
+                .map_err(PagesError::Pdf)?;
+            link_uris_pass(&doc, page_count, max_pages)
+        },
+        PagesError::Pdf,
+    )
+}
+
+/// Shared open-document pass for [`link_uris`],
+/// [`link_uris_with_max_pages`], and [`PdfDocumentHandle::link_uris`]:
+/// enforces `max_pages` against the already checked `page_count`, then
+/// walks `/Link` URI annotations across `0..page_count`.
+fn link_uris_pass(
+    doc: &PdfDocument,
+    page_count: usize,
+    max_pages: Option<usize>,
+) -> Result<Vec<Vec<String>>, PagesError> {
+    enforce_extraction_count(page_count, max_pages)?;
     let mut out = Vec::with_capacity(page_count);
     for page in 0..page_count {
         let mut uris = Vec::new();
-        for annotation in doc.get_annotations(page)? {
+        for annotation in doc.get_annotations(page).map_err(PagesError::Pdf)? {
             if annotation.subtype_enum != AnnotationSubtype::Link {
                 continue;
             }
@@ -6637,8 +6674,9 @@ fn resolve_selection_for_count<'a>(
 
 /// The caller-level page ceiling for the extraction and inspection surfaces:
 /// compared against the effective page count (the document's total for
-/// [`extract_with_options_and_max_pages`] and
-/// [`page_geometry_with_max_pages`], or the normalized selection's length in
+/// [`extract_with_options_and_max_pages`],
+/// [`page_geometry_with_max_pages`], and [`link_uris_with_max_pages`], or the
+/// normalized selection's length in
 /// [`per_page_pass`], [`classify_pages_with_max_pages`], and
 /// [`page_layout_fold`]) before any selected page is read, so an over-limit
 /// call never pays for page 0 and never reports a per-page failure instead.
@@ -7582,13 +7620,17 @@ mod tests {
         );
     }
 
-    /// The three inspection surfaces carry the extraction family's caller
-    /// ceiling: charged against the normalized selection for classify and
-    /// layout (so `[0, 0, 1]` is two pages), against the document's total
-    /// count for geometry (which has no `pages=` at all), and always before
-    /// the first page is read. The geometry sibling reports it as
-    /// [`PagesError::Pages`], not the `PdfError` its selection-free sibling
-    /// returns, so the binding can raise the shared plain message.
+    /// The selection-taking inspection surfaces and the geometry sibling
+    /// carry the extraction family's caller ceiling: charged against the
+    /// normalized selection for classify and layout (so `[0, 0, 1]` is two
+    /// pages), against the document's total count for geometry (which has no
+    /// `pages=` at all), and always before the first page is read. The
+    /// geometry sibling reports it as [`PagesError::Pages`], not the
+    /// [`PdfError`] its selection-free sibling returns, so the binding can
+    /// raise the shared plain message. The link walk's own ceiling is pinned
+    /// by
+    /// [`link_uris_charges_the_document_page_count_before_reading_annotations`]
+    /// below.
     #[test]
     fn max_pages_ceiling_covers_the_inspection_surfaces() {
         let bytes = two_page_pdf("Alpha", "Beta");
@@ -8610,6 +8652,91 @@ mod tests {
             link_uris(plain, None).unwrap(),
             vec![Vec::<String>::new(), Vec::<String>::new()]
         );
+    }
+
+    /// The link walk's caller ceiling: charged against the document's total
+    /// page count (the surface has no `pages=` selection), `None` is exactly
+    /// the unbudgeted walk, and the refusal runs before the output vector is
+    /// sized and before the first annotation is read: on a two-page document
+    /// whose page 0 the annotation walk would trip over, the over-limit call
+    /// reports the ceiling while the unbudgeted call reaches the damage.
+    #[test]
+    fn link_uris_charges_the_document_page_count_before_reading_annotations() {
+        let bytes = two_page_pdf("Alpha", "Beta");
+        let unbudgeted = link_uris(bytes.clone(), None).unwrap();
+        for budget in [2, 3, 50_000, 100_000] {
+            assert_eq!(
+                link_uris_with_max_pages(bytes.clone(), None, Some(budget)).unwrap(),
+                unbudgeted,
+                "a budget at or above the count changes nothing"
+            );
+        }
+        assert_eq!(
+            link_uris_with_max_pages(bytes.clone(), None, None).unwrap(),
+            unbudgeted,
+            "`None` is the unbudgeted sibling"
+        );
+        let refusal = link_uris_with_max_pages(bytes, None, Some(1)).unwrap_err();
+        assert_eq!(
+            refusal.to_string(),
+            "PDF extraction count 2 exceeds the max_pages ceiling of 1"
+        );
+        assert!(matches!(refusal, PagesError::Pages(_)), "{refusal:?}");
+
+        // A zero-page document sits inside every positive budget.
+        let zero = objects_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [] /Count 0 >>",
+        ]);
+        assert!(
+            link_uris_with_max_pages(zero, None, Some(1))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Pre-read proof: the page tree counts cleanly to 2 while page 0 is
+        // unrecoverable, so the budgeted refusal must have run before it.
+        let damaged = damaged_first_page_pdf();
+        assert_eq!(page_count(damaged.clone(), None).unwrap(), 2);
+        let damage = link_uris(damaged.clone(), None).unwrap_err();
+        assert!(matches!(damage, PdfError::InvalidPdf(_)), "{damage:?}");
+        let refusal = link_uris_with_max_pages(damaged, None, Some(1)).unwrap_err();
+        assert_eq!(
+            refusal.to_string(),
+            "PDF extraction count 2 exceeds the max_pages ceiling of 1"
+        );
+        assert!(matches!(refusal, PagesError::Pages(_)), "{refusal:?}");
+    }
+
+    /// The reusable handle applies the same ceiling without reopening the
+    /// document: exact and roomy budgets preserve the unbudgeted answer, an
+    /// over-limit call refuses before a damaged page can mask the ceiling.
+    #[test]
+    fn pdf_document_handle_link_uris_enforces_the_page_ceiling_before_reading() {
+        let handle = PdfDocumentHandle::open(two_page_pdf("Alpha", "Beta"), None).unwrap();
+        let unbudgeted = handle.link_uris(None).unwrap();
+        for budget in [2, 3, 50_000, 100_000] {
+            assert_eq!(handle.link_uris(Some(budget)).unwrap(), unbudgeted);
+        }
+        let refusal = handle.link_uris(Some(1)).unwrap_err();
+        assert_eq!(
+            refusal.to_string(),
+            "PDF extraction count 2 exceeds the max_pages ceiling of 1"
+        );
+        assert!(matches!(refusal, PagesError::Pages(_)), "{refusal:?}");
+
+        let damaged = PdfDocumentHandle::open(damaged_first_page_pdf(), None).unwrap();
+        let damage = damaged.link_uris(None).unwrap_err();
+        assert!(
+            matches!(damage, PagesError::Pdf(PdfError::InvalidPdf(_))),
+            "{damage:?}"
+        );
+        let refusal = damaged.link_uris(Some(1)).unwrap_err();
+        assert_eq!(
+            refusal.to_string(),
+            "PDF extraction count 2 exceeds the max_pages ceiling of 1"
+        );
+        assert!(matches!(refusal, PagesError::Pages(_)), "{refusal:?}");
     }
 
     // --- the depth pre-scan: raw walk, then compressed-object scan ----------

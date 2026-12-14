@@ -1399,6 +1399,7 @@ def pdf_link_uris(
     password: str | None = None,
     backend: Backend | str = ...,
     max_bytes: int | None = None,
+    max_pages: int | None = None,
 ) -> list[list[str]]:
     """The ``/Annots`` link walk: for every page, the URIs of its link
     annotations, in annotation order: the raw navigation surface no text
@@ -1407,7 +1408,11 @@ def pdf_link_uris(
     ``"anydoc"`` is a capability refusal: it has no annotation surface;
     its PDF surface is the ``to_markdown``/``to_text`` conversion pair);
     an explicit ``max_bytes=`` binds before the read, ``None`` retains the
-    finite 512 MiB read backstop."""
+    finite 512 MiB read backstop. ``max_pages=`` is a pre-inspection
+    ceiling on the document's page count (this walk has no ``pages=``
+    selection): an over-limit call raises ``ValueError`` before any page's
+    annotations are read, and it is refused even when the first page itself
+    is damaged."""
 
 def page_geometry(
     path: str | os.PathLike[str] | None = None,
@@ -2513,7 +2518,7 @@ class PdfDocument:
     ) -> tuple[list[str], str]:
         """Per-page text plus the whole-document markdown."""
 
-    def link_uris(self) -> list[list[str]]:
+    def link_uris(self, max_pages: int | None = ...) -> list[list[str]]:
         """The ``/Link`` URI actions, one list per page."""
 
     def page_labels(self) -> list[str | None]:

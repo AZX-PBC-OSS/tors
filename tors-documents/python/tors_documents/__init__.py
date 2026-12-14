@@ -653,6 +653,7 @@ def pdf_link_uris(
     password: str | None = None,
     backend: Backend | str = Backend.AUTO,
     max_bytes: int | None = None,
+    max_pages: int | None = None,
 ) -> list[list[str]]:
     """The ``/Annots`` link walk (``path`` or ``data=``): for every page,
     the URIs of its link annotations, in annotation order: the raw
@@ -663,8 +664,14 @@ def pdf_link_uris(
     surface; its PDF surface is the ``to_markdown``/``to_text``
     conversion pair); an explicit ``max_bytes=`` binds before the read,
     ``None`` reads the pdf lane under the finite 512 MiB backstop (a
-    memory-safety floor, raised with an explicit ``max_bytes=``)."""
-    return _native_pdf_link_uris(_coerce_path(path), data, password, backend, max_bytes)
+    memory-safety floor, raised with an explicit ``max_bytes=``).
+    ``max_pages=`` is a pre-inspection ceiling on the document's page count
+    (this walk has no ``pages=`` selection): a document with more pages
+    raises ``ValueError`` before any page's annotations are read, so it is
+    refused even when the first page itself is damaged."""
+    return _native_pdf_link_uris(
+        _coerce_path(path), data, password, backend, max_bytes, max_pages
+    )
 
 
 def pdf_page_count(
@@ -1404,9 +1411,9 @@ class PdfDocument:
         """Per-page text plus the whole-document markdown."""
         return self._inner.extract(layout=layout, max_pages=max_pages)
 
-    def link_uris(self) -> list[list[str]]:
+    def link_uris(self, max_pages: int | None = None) -> list[list[str]]:
         """The ``/Link`` URI actions, one list per page."""
-        return self._inner.link_uris()
+        return self._inner.link_uris(max_pages=max_pages)
 
     def page_labels(self) -> list[str | None]:
         """The display label a reader shows per page."""
