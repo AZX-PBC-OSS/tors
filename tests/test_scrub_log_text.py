@@ -3812,6 +3812,26 @@ class TestProtocolComposition:
         ]:
             assert scrub_log_text(untouched, ["secret_tokens"]) is untouched
 
+    def test_minted_gateway_tokens_mask_and_their_composed_forms_survive(self) -> None:
+        # The composition contract: the secret lane masks a raw guarded token,
+        # and the already-redacted `<head>~<12 lowercase hex>` form (whatever
+        # lane emitted it) passes every value lane verbatim.
+        for head in ("w-", "wa-"):
+            raw = head + "aA1z" * 8
+            assert scrub_log_text(raw, ["secret_tokens"]) == "***"
+            token = f"{head}~0123456789ab"
+            assert scrub_log_text(token, ["secret_tokens"]) is token
+            assert scrub_log_text(token) is token
+            composed = f"password={token}"
+            assert scrub_log_text(composed) == composed
+        for slug in (
+            "wa-north-west-energy-rfp-2026-annual",
+            "wa-State-Department-Of-Ecology-2026",
+            "wa-WashingtonStateDeptOfEcologyWaAb",
+            "w-0123456789abcdef0123456789abcdef",
+        ):
+            assert scrub_log_text(slug, ["secret_tokens"]) is slug
+
 
 @st.composite
 def _cookie_framing_texts(draw: st.DrawFn) -> str:

@@ -6168,6 +6168,30 @@ mod tests {
     }
 
     #[test]
+    fn the_secret_preset_redacts_the_guarded_gateway_bands_and_spares_slugs() {
+        // The compiled-redactor surface rides the same `scan_secrets` table:
+        // the new `w-`/`wa-` bands redact whole, while the guard's slug
+        // negatives stay visible.
+        let redactor = compile(vec![rule(
+            "secrets",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse("secret:all").expect("a known preset"),
+            },
+        )]);
+        for head in ["w-", "wa-"] {
+            let token = format!("{head}{}", "aA1z".repeat(8));
+            assert_eq!(scrub(&redactor, &token), "***", "{head}");
+        }
+        for slug in [
+            "wa-north-west-energy-rfp-2026-annual",
+            "wa-WashingtonStateDeptOfEcologyWaAb",
+            "w-0123456789abcdef0123456789abcdef",
+        ] {
+            assert_eq!(scrub(&redactor, slug), slug, "{slug}");
+        }
+    }
+
+    #[test]
     fn a_builtin_preset_refuses_a_validator_and_mask_capture() {
         let mut validated = rule(
             "family",

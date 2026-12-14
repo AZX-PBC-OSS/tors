@@ -552,7 +552,7 @@ The seven rules, a closed set (anything else is a `ValueError` naming it):
   | Modal | `ak-` / `wk-` + tail{20,} | verbatim |
   | GitHub | `ghp_` / `gho_` / `ghu_` / `ghs_` / `ghr_` + tail{36,}; `github_pat_` + tail{22,} | verbatim |
   | GitLab | `glpat-` / `glagent-` / `glsoat-` / `glrtr-` / `glcbt-` / `glptt-` / `glimt-` / `gloas-` / `glft-` / `gldt-` / `glrt-` / `glwt-` / `glffct-` + tail{20,} and `_gitlab_session=` + `[A-Za-z0-9+/=]{40,}` (the token-prefix set of GitLab's documented token overview, the session-cookie marker included) | verbatim |
-  | Minted | `azxdev_` + tail{20,}; `wd-` / `w-` + tail{43,}; `cn-` + the first-party Cennan segmented grammar `[A-Za-z0-9_-]{12}` `.` `[A-Za-z0-9_-]{43,}`, alongside the legacy `cn-` + tail{20,} (the Cennan pair is FROZEN) | verbatim |
+  | Minted | `azxdev_` + tail{20,}; `wd-` + tail{43,}; `w-` + the legacy unconditional tail{43,} plus a urlsafe-guarded tail{32,42}; `wa-` + a urlsafe-guarded tail{32,}; `cn-` + the first-party Cennan segmented grammar `[A-Za-z0-9_-]{12}` `.` `[A-Za-z0-9_-]{43,}`, alongside the legacy `cn-` + tail{20,} (the Cennan pair is FROZEN) | verbatim |
   | JWT | `Bearer eyJ` + three base64url segments, single-dot separated | `Bearer` |
   | AWS | `AKIA` / `ASIA` + `[0-9A-Z]{16,}`; `A3T` + `[0-9A-Z]{17,}`; `AGPA` / `AIDA` / `AIPA` / `ANPA` / `ANVA` / `AROA` + `[0-9A-Z]{16,}` (the access-key-ID regex's full prefix set — the legacy and resource-ID siblings the same regex carries, every row 20 chars total) | the matched head verbatim |
   | XAI | `xai-` + tail{20,} | `xai-` |
@@ -576,6 +576,20 @@ The seven rules, a closed set (anything else is a `ValueError` naming it):
   grammars with deliberate recall-broadening floors rather than
   published specs (`src/pii_impl.rs`'s `KeyGrammar` doc carries the
   locators and each broadening).
+
+  The minted `w-`/`wa-` gateway bands are the one shape whose length rule
+  carries an extra predicate: a 32..=42-byte `w-` tail and every `wa-` tail from 32
+  bytes count only when the run looks like a random urlsafe credential
+  rather than a human-authored identifier. Splitting the tail on `-` and `_`
+  into segments (including the whole tail as one segment when neither
+  separator appears), the guard admits a run that is not all ASCII hex, is
+  not a canonical `8-4-4-4-12` UUID, has at least one segment carrying
+  both a lowercase letter (at any position in that segment) and an
+  uppercase letter past that segment's first byte (index > 0), and carries
+  either a digit or an adjacent uppercase pair. A 43+-byte `w-` tail stays
+  unconditional (the released behaviour), so legacy `w-` credentials keep
+  matching whatever they spell; the same 43+-byte kebab slug under `wa-`
+  stays visible.
 
   AWS `AKIA`/`ASIA` access-key IDs are INCLUDED, evidence-backed
   (the table's `aws` row), and so are the Slack `xox…` and Stripe
@@ -629,7 +643,7 @@ The seven rules, a closed set (anything else is a `ValueError` naming it):
   `azxdev_`, and Slack `xox[abprso]-`) so hyphen-joined labels and flags
   (`-AKIA…`, `build-hf_…`) scrub cleanly with the span starting after
   the hyphen; short 1–3 lowercase hyphenated heads (`sk-`, `xai-`,
-  `ak-`, `wk-`, `fw-`, `cn-`, `wd-`, `w-`) and `Bearer` JWTs still
+  `ak-`, `wk-`, `fw-`, `cn-`, `wd-`, `w-`, `wa-`) and `Bearer` JWTs still
   require a non-hyphen clean boundary so ordinary kebab-case identifiers
   never false-positive. The escape sequence must be COMPLETE and
   DIRECTLY before the head: a doubled backslash escapes itself (the
@@ -1901,7 +1915,7 @@ and `_gitlab_session=`, `sk-proj-`, `sk-svcacct-`, `sk-ant-`, `fw_`,
 `azxdev_`, and Slack `xox[abprso]-`), so hyphen-joined credentials
 (`-AKIA…`, `build-hf_…`) redact cleanly with the span starting after the
 hyphen. Short 1–3 lowercase hyphenated heads (`sk-`, `xai-`, `ak-`,
-`wk-`, `fw-`, `cn-`, `wd-`, `w-`), `Bearer` JWTs, and bare 40-hex
+`wk-`, `fw-`, `cn-`, `wd-`, `w-`, `wa-`), `Bearer` JWTs, and bare 40-hex
 legacy tokens still require a non-hyphen clean boundary so kebab-case
 identifiers and `-<commit-sha>` runs stay untouched. The prefixed
 grammars consume their tails
@@ -2007,7 +2021,9 @@ identifier).
   `[A-Za-z0-9_-]{20,}` and `_gitlab_session=` + `[A-Za-z0-9+/=]{40,}`.
 - `modal_token` — `ak-`/`wk-` + `[A-Za-z0-9_-]{20,}`.
 - `fireworks_key` — `fw-`/`fw_` + `[A-Za-z0-9_-]{20,}`.
-- `minted_token` — `azxdev_`/`wd-`/`w-`/`cn-` vendor token grammars.
+- `minted_token` — `azxdev_`/`wd-`/`w-`/`wa-`/`cn-` vendor token grammars
+  (`w-` `32..=42` and `wa-` `32+` urlsafe-guarded; legacy `w-` `43+`
+  unconditional).
 - `jwt_token` — marker-scoped case-insensitive `Bearer` + ASCII
   whitespace (`[ \t\r\n]+`) + `eyJ` three-segment JWT.
 - `pem_key_truncated` — the fused superset lane of `pem_key`: a

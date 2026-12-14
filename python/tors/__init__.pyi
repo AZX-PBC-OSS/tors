@@ -343,7 +343,8 @@ def scrub_pii_report(
 # gcp_oauth_token (ya29. + 20+), azure_account_key (AccountKey= + 40+),
 # gitlab_token (glpat-/glagent-/... + 20+ and _gitlab_session= + 40+),
 # modal_token (ak-/wk- + 20+), fireworks_key (fw-/fw_ + 20+),
-# minted_token (azxdev_/wd-/w-/cn- vendor tokens), and jwt_token
+# minted_token (azxdev_/wd-/w-/wa-/cn- vendor tokens: w- 32..=42 and
+# wa- 32+ urlsafe-guarded, legacy w- 43+ unconditional), and jwt_token
 # (marker-scoped Bearer + eyJ three-segment JWT). The two opt-in lanes:
 # github_legacy_token (bare 40-hex only -- indistinguishable from a git
 # SHA, so never in the default set) and pem_key_truncated (fused superset

@@ -59,6 +59,7 @@ from __future__ import annotations
 
 import collections.abc
 import hashlib
+import random
 import re
 import string
 
@@ -1747,6 +1748,9 @@ class TestMultiRuleComposition:
             ("modal_token", "ak-" + _alnum(40), "ak-"),
             ("fireworks_key", "fw-" + _alnum(40), "fw-"),
             ("minted_token", "w-" + _alnum(43), "w-"),
+            ("minted_token", "w-" + _alnum(32), "w-"),
+            ("minted_token", "wa-" + _alnum(32), "wa-"),
+            ("minted_token", "wa-" + _alnum(43), "wa-"),
             ("jwt_token", "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc", "Bearer"),
             ("jwt_token", "bearer\teyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc", "bearer"),
         ],
@@ -1912,6 +1916,105 @@ def _token_head_len(head_len: int, matched: str) -> int:
         if matched.startswith(head):
             return len(head)
     raise AssertionError(f"no head in {matched!r}")
+
+
+class TestMintedGatewayBands:
+    """The `w-`/`wa-` urlsafe bands on the shared table: the guard admits
+    random-shaped gateway tokens at the guarded widths and leaves slug-shaped
+    identifiers, hex digests, UUIDs, and shorter tails alone in both scanners."""
+
+    @pytest.mark.parametrize(
+        ("token", "head"),
+        [
+            ("w-" + _alnum(32), "w-"),
+            ("w-" + _alnum(42), "w-"),
+            ("w-AbCdEf0123456789_GhIjKlMnOpQrStUv", "w-"),
+            ("w-Xq7rT2pL9vB4nM8kZ1sD6fG3hJ5cW0aE", "w-"),
+            # All lowercase and all hex at exactly 43: this would fail the
+            # guard, so it pins the legacy unconditional floor exactly.
+            ("w-" + "a" * 43, "w-"),
+            ("w-north-west-energy-rfp-2026-annual-report-final", "w-"),
+            ("wa-" + _alnum(32), "wa-"),
+            ("wa-" + _alnum(43), "wa-"),
+            ("wa-AbCdEf0123456789_GhIjKlMnOpQrStUv", "wa-"),
+        ],
+    )
+    def test_gateway_tokens_fire_in_both_scanners(self, token: str, head: str) -> None:
+        expected = f"{head}~{_digest('', token)}"
+        assert tors.scrub_secrets(token, "all", salt="") == expected
+        assert tors.scrub_pii(token, ["api_keys"], families=["minted"], salt="") == expected
+        secret_rep = tors.scrub_secrets_report(token, "all", salt="")
+        pii_rep = tors.scrub_pii_report(token, ["api_keys"], salt="")
+        assert secret_rep["text"] == expected
+        assert [(s["start"], s["end"]) for s in secret_rep["spans"]] == [
+            (s["start"], s["end"]) for s in pii_rep["spans"]
+        ]
+        assert tors.scrub_secrets(expected, "all", salt="") is expected
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "wa-north-west-energy-rfp-2026-annual",
+            "w-2026-annual-report",
+            "wa-state-department-of-ecology-2026",
+            "wa-State-Department-Of-Ecology-2026",
+            "w-Project-Alpha-Deployment-Cfg-001",
+            "wa-WashingtonStateDeptOfEcologyWaAb",
+            "wa-north-west-energy-rfp-2026-annual-report-final",
+            "w-2026-12-13T10-20-30Z-utc-stamp-1",
+            "wa-550E8400-e29B-41D4-A716-446655440000",
+            "w-0123456789abcdef0123456789abcdef",
+            "w-" + _alnum(31),
+            "wa-" + _alnum(31),
+            "foo-wa-AbCdEf0123456789_GhIjKlMnOpQrStUv",
+        ],
+    )
+    def test_slugs_digests_uuids_and_shorter_tails_stay_identical(
+        self, text: str
+    ) -> None:
+        assert tors.scrub_secrets(text, "all", salt="") is text
+        assert tors.scrub_pii(text, ["api_keys"], families=["minted"], salt="") == text
+
+    def test_a_seeded_corpus_of_token_urlsafe_shaped_tails_fires(self) -> None:
+        # A deterministic sample of 32-char base64url tails. The `aB1` opening
+        # guarantees the case mix and digit a real `secrets.token_urlsafe(24)`
+        # almost always has, so the corpus does not depend on the guard's
+        # documented ~1e-5 miss on a uniform draw; the 29 random chars keep the
+        # breadth, and the fixed seed makes a recall regression a red case.
+        rng = random.Random(2026_0501)
+        alphabet = string.ascii_letters + string.digits + "-_"
+        tails = [
+            "aB1" + "".join(rng.choice(alphabet) for _ in range(29))
+            for _ in range(500)
+        ]
+        for head in ("w-", "wa-"):
+            for tail in tails:
+                token = head + tail
+                assert (
+                    tors.scrub_secrets(token, "all", salt="")
+                    == f"{head}~{_digest('', token)}"
+                ), token
+
+    def test_a_seeded_kebab_slug_corpus_stays_identical(self) -> None:
+        # Lowercase and Title-Case kebab identifiers at the guarded widths.
+        rng = random.Random(2026_0502)
+        words = ["north", "west", "energy", "report", "annual", "deployment", "ecology"]
+        slugs: list[str] = []
+        for _ in range(300):
+            picked: list[str] = []
+            width = 0
+            while width < 32:
+                word = rng.choice(words)
+                width += len(word) + (1 if picked else 0)
+                picked.append(word)
+            lower = "-".join(picked)
+            assert 32 <= len(lower) <= 42, lower
+            slugs.append(lower)
+            slugs.append("-".join(w[0].upper() + w[1:] for w in picked))
+        for slug in slugs:
+            for head in ("w-", "wa-"):
+                text = head + slug
+                assert tors.scrub_secrets(text, "all", salt="") is text, text
 
 
 class TestHyphenLeftBoundary:

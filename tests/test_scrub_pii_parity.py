@@ -549,12 +549,19 @@ def _both_lane_has_domestic_shape(text: str, salt: str | None) -> bool:
 # tried at every non-blocked position, which is behaviorally identical and
 # one less thing to drift. Each row is `(head, tail, allows_hyphen_left)`
 # where `tail` is the
-# table's two shapes: `_R(min, charset)` is one maximal run,
+# table's tail shapes: `_R(min, charset)` is one maximal run,
 # `_S(width, delim, min, charset)` is an exact-width run, one delimiter
-# byte, then a minimum-width run. The row set is
+# byte, then a minimum-width run, and `_G(min, unconditional_min, charset)`
+# is one maximal run carrying the urlsafe guard (`unconditional_min` is the
+# legacy width past which the guard does not apply; `None` guards every
+# width). The row set is
 # `pii_impl::KEY_GRAMMARS`.
 def _R(min_tail: int, charset: frozenset[str]) -> tuple:
     return ("run", min_tail, charset)
+
+
+def _G(min_tail: int, unconditional_min: int | None, charset: frozenset[str]) -> tuple:
+    return ("guarded", min_tail, unconditional_min, charset)
 
 
 def _S(
@@ -630,7 +637,8 @@ _KEY_FAMILIES: tuple[tuple[str, tuple, bool], ...] = (
     ("ak-", _R(20, _KEY_TAIL), False),
     ("wk-", _R(20, _KEY_TAIL), False),
     ("wd-", _R(43, _KEY_TAIL), False),
-    ("w-", _R(43, _KEY_TAIL), False),
+    ("w-", _G(32, 43, _KEY_TAIL), False),
+    ("wa-", _G(32, None, _KEY_TAIL), False),
     ("whsec_", _R(24, _KEY_TAIL_WHSEC), True),
     ("whsk_", _R(24, _KEY_TAIL_AZURE), True),
     ("cn-", _S(12, ".", 43, _KEY_TAIL, _KEY_TAIL), False),
@@ -650,6 +658,9 @@ _PEM_WORD_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 )
 _ASCII_HEX = frozenset("0123456789abcdefABCDEF")
+_ASCII_DIGITS = frozenset("0123456789")
+_ASCII_UPPER = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+_ASCII_LOWER = frozenset("abcdefghijklmnopqrstuvwxyz")
 _ASCII_OCTAL = frozenset("01234567")
 _BEARER_MARKER = "Bearer eyJ"
 
@@ -668,6 +679,55 @@ def _tail_run_end(text: str, at: int, charset: frozenset[str]) -> int:
     return j
 
 
+def _is_canonical_uuid_tail(tail: str) -> bool:
+    """A bare canonical `8-4-4-4-12` ASCII-hex UUID, case-insensitive: the
+    tail's own end bounds it on both sides, so `_canonical_uuid_end_at`'s
+    edge test passes by construction."""
+    return _canonical_uuid_end_at(tail, 0) == len(tail)
+
+
+def _is_urlsafe_token_tail(tail: str) -> bool:
+    """The urlsafe guard on a maximal key-charset tail, the twin of
+    `pii_impl::is_urlsafe_token_tail`: not all hex, not a canonical UUID, one
+    segment carrying both a lowercase and a segment-internal uppercase
+    letter, and either a digit or an adjacent uppercase pair. The UUID shape
+    check is fixed-width; the other conditions read one pass."""
+    all_hex = True
+    has_digit = False
+    has_upper_pair = False
+    prev_upper = False
+    seg_lower = False
+    seg_inner_upper = False
+    seg_first = True
+    mixed_segment = False
+    for ch in tail:
+        if ch in "-_":
+            mixed_segment = mixed_segment or (seg_lower and seg_inner_upper)
+            seg_lower = False
+            seg_inner_upper = False
+            seg_first = True
+            prev_upper = False
+            all_hex = False
+            continue
+        all_hex = all_hex and ch in _ASCII_HEX
+        has_digit = has_digit or ch in _ASCII_DIGITS
+        upper = ch in _ASCII_UPPER
+        has_upper_pair = has_upper_pair or (prev_upper and upper)
+        prev_upper = upper
+        if ch in _ASCII_LOWER:
+            seg_lower = True
+        elif upper and not seg_first:
+            seg_inner_upper = True
+        seg_first = False
+    mixed_segment = mixed_segment or (seg_lower and seg_inner_upper)
+    return (
+        not all_hex
+        and not _is_canonical_uuid_tail(tail)
+        and mixed_segment
+        and (has_digit or has_upper_pair)
+    )
+
+
 def _tail_end(text: str, at: int, tail: tuple) -> int | None:
     """The end offset of one table row's tail at `at`, or None: the
     char-space twin of the shared table's tail matcher."""
@@ -675,6 +735,15 @@ def _tail_end(text: str, at: int, tail: tuple) -> int | None:
         _, min_tail, charset = tail
         j = _tail_run_end(text, at, charset)
         return j if j - at >= min_tail else None
+    if tail[0] == "guarded":
+        _, min_tail, unconditional_min, charset = tail
+        j = _tail_run_end(text, at, charset)
+        width = j - at
+        if width < min_tail:
+            return None
+        if unconditional_min is not None and width >= unconditional_min:
+            return j
+        return j if _is_urlsafe_token_tail(text[at:j]) else None
     _, width, delim, min_tail, first, second = tail
     j = _tail_run_end(text, at, first)
     if j - at != width or j >= len(text) or text[j] != delim:
@@ -1661,6 +1730,8 @@ _KEYS_TABLE: tuple[tuple[str, str, int, str], ...] = (
     ("azxdev_", "azxdev_", 20, "std"),
     ("wd-", "wd-", 43, "std"),
     ("w-", "w-", 43, "std"),
+    ("w-", "w-", 32, "std"),
+    ("wa-", "wa-", 32, "std"),
     ("cn-", "cn-", 20, "std"),
     ("AKIA", "AKIA", 16, "aws"),
     ("ASIA", "ASIA", 16, "aws"),
@@ -1805,7 +1876,23 @@ _KEYS_NON_MATCHES: list[str] = [
     "github_pat_" + _key_tail(21),
     "azxdev_" + _key_tail(19),
     "wd-" + _key_tail(42),
-    "w-" + _key_tail(42),
+    "w-" + _key_tail(31),
+    "wa-" + _key_tail(31),
+    # The urlsafe guard's negatives: the same 32..=42 band and every `wa-`
+    # width stay identity for kebab slugs, Title-Case headings, CamelCase
+    # identifiers, ISO timestamps, mixed-case UUIDs, hex digests, and a
+    # left-hyphenated head.
+    "wa-north-west-energy-rfp-2026-annual",
+    "w-2026-annual-report",
+    "wa-state-department-of-ecology-2026",
+    "wa-State-Department-Of-Ecology-2026",
+    "w-Project-Alpha-Deployment-Cfg-001",
+    "wa-WashingtonStateDeptOfEcologyWaAb",
+    "wa-north-west-energy-rfp-2026-annual-report-final",
+    "w-2026-12-13T10-20-30Z-utc-stamp-1",
+    "wa-550E8400-e29B-41D4-A716-446655440000",
+    "w-0123456789abcdef0123456789abcdef",
+    "foo-wa-AbCdEf0123456789_GhIjKlMnOpQrStUv",
     "cn-" + _key_tail(19),
     "fw-" + _key_tail(19),
     "ak-" + _key_tail(19),
@@ -2031,6 +2118,7 @@ _KEY_TOKEN_FAMILY: dict[str, str] = {
     "azxdev_": "minted",
     "wd-": "minted",
     "w-": "minted",
+    "wa-": "minted",
     "cn-": "minted",
     "Bearer": "jwt",
     "AKIA": "aws",

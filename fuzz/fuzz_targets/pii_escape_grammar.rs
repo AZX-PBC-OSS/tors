@@ -186,6 +186,72 @@ fn tail_run_end(chars: &[char], at: usize, class: TailClass) -> usize {
     })
 }
 
+/// Whether `tail` is exactly a canonical `8-4-4-4-12` ASCII-hex UUID,
+/// case-insensitive: the twin of `pii_impl::is_canonical_uuid`.
+fn is_canonical_uuid_tail(tail: &[char]) -> bool {
+    tail.len() == 36
+        && [8, 13, 18, 23].iter().all(|&i| tail[i] == '-')
+        && tail
+            .iter()
+            .enumerate()
+            .all(|(i, &c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
+/// The urlsafe guard on a maximal key-charset tail, the twin of
+/// `pii_impl::is_urlsafe_token_tail`: not all hex, not a canonical UUID, a
+/// segment carrying both a lowercase and a segment-internal uppercase
+/// letter, and either a digit or an adjacent uppercase pair. Linear; the UUID
+/// shape check is fixed-width.
+fn is_urlsafe_token_tail(tail: &[char]) -> bool {
+    let mut all_hex = true;
+    let mut has_digit = false;
+    let mut has_upper_pair = false;
+    let mut prev_upper = false;
+    let mut seg_lower = false;
+    let mut seg_inner_upper = false;
+    let mut seg_first = true;
+    let mut mixed_segment = false;
+    for &c in tail {
+        if matches!(c, '-' | '_') {
+            mixed_segment = mixed_segment || (seg_lower && seg_inner_upper);
+            seg_lower = false;
+            seg_inner_upper = false;
+            seg_first = true;
+            prev_upper = false;
+            all_hex = false;
+            continue;
+        }
+        all_hex = all_hex && c.is_ascii_hexdigit();
+        has_digit = has_digit || c.is_ascii_digit();
+        let upper = c.is_ascii_uppercase();
+        has_upper_pair = has_upper_pair || (prev_upper && upper);
+        prev_upper = upper;
+        if c.is_ascii_lowercase() {
+            seg_lower = true;
+        } else if upper && !seg_first {
+            seg_inner_upper = true;
+        }
+        seg_first = false;
+    }
+    mixed_segment = mixed_segment || (seg_lower && seg_inner_upper);
+    !all_hex && !is_canonical_uuid_tail(tail) && mixed_segment && (has_digit || has_upper_pair)
+}
+
+/// Whether a row's maximal tail is the shape: at least `min_tail` chars,
+/// plus the urlsafe guard for the two minted gateway heads (`w-` is
+/// unconditional from 43 up, the legacy band; `wa-` is guarded at every
+/// width).
+fn tail_accepted(prefix: &str, tail: &[char], min_tail: usize) -> bool {
+    if tail.len() < min_tail {
+        return false;
+    }
+    match prefix {
+        "w-" if tail.len() >= 43 => true,
+        "w-" | "wa-" => is_urlsafe_token_tail(tail),
+        _ => true,
+    }
+}
+
 /// A maximal run of `keep` chars at `at`, cut at a PEM BEGIN head
 /// (`PEM_BEGIN_HEAD`): no non-PEM tail may consume one, or the block's
 /// header never anchors and its body is emitted verbatim.
@@ -367,7 +433,8 @@ const KEY_FAMILIES: &[(&str, usize, usize, TailClass, bool)] = &[
     ("ak-", 20, FAM_MODAL, TailClass::Key, false),
     ("wk-", 20, FAM_MODAL, TailClass::Key, false),
     ("wd-", 43, FAM_MINTED, TailClass::Key, false),
-    ("w-", 43, FAM_MINTED, TailClass::Key, false),
+    ("w-", 32, FAM_MINTED, TailClass::Key, false),
+    ("wa-", 32, FAM_MINTED, TailClass::Key, false),
     ("cn-", 20, FAM_MINTED, TailClass::Key, false),
     ("sk_live_", 24, FAM_STRIPE, TailClass::Alnum, true),
     ("sk_test_", 24, FAM_STRIPE, TailClass::Alnum, true),
@@ -526,7 +593,7 @@ fn key_matches_of(s: &str, mask: u32) -> Vec<KeyHit> {
                 }
                 let tail_start = i + prefix.chars().count();
                 let tail_end = tail_run_end(&chars, tail_start, class);
-                if tail_end - tail_start >= min_tail {
+                if tail_accepted(prefix, &chars[tail_start..tail_end], min_tail) {
                     hit = Some((tail_end, prefix.chars().count(), fam));
                     break;
                 }

@@ -153,7 +153,7 @@
 //!   plus the modern `gh?_` and Slack lanes) so hyphen-joined labels and
 //!   flags (`-AKIA…`, `build-hf_…`, `prefix-xoxb-…`) scrub cleanly, while
 //!   short 1–3 lowercase hyphenated heads (`sk-`, `xai-`, `ak-`, `wk-`,
-//!   `fw-`, `cn-`, `wd-`, `w-`), `Bearer` JWTs, and bare 40-hex legacy
+//!   `fw-`, `cn-`, `wd-`, `w-`, `wa-`), `Bearer` JWTs, and bare 40-hex legacy
 //!   tokens require `Clean`.
 //! * `Blocked`: word byte (`[A-Za-z0-9_]`) without escape/CSI/PEM
 //!   carve-out — mid-token for every grammar (`XAKIA…`, `my_AKIA…`,
@@ -176,7 +176,12 @@
 //! `min - 1` bytes (`O(1)`), and a matching run advances `pos = end`
 //! without rescanning its interior; every `KeyTail::Split` bounds its
 //! exact-width first segment to `first_width + 1` bytes (`O(1)`) and
-//! fails its second segment only below `second_min` (`O(1)`); Slack
+//! fails its second segment only below `second_min` (`O(1)`); a
+//! `KeyTail::GuardedRun` makes at most two linear walks over its maximal
+//! run (the run walk plus the guard pass over an in-band candidate), and
+//! only from a run start (a position inside the run is `Blocked`, and a
+//! `Hyphen` boundary skips its hyphen-denied head, while an escape/CSI
+//! carve-out implies a non-tail byte and so opens a fresh run); Slack
 //! walks only digit-dash runs disjoint from any later `xox?` head; and
 //! `jwt_match_at` plus `github_legacy_match_at` require `Clean` so failed
 //! JWT segment walks and 40-hex scans cannot re-anchor on hyphens inside
@@ -438,7 +443,7 @@ impl SecretRules {
     pub const MODAL_TOKEN: Self = Self(1u32 << 22);
     /// `fw-`/`fw_` + 20+ key chars.
     pub const FIREWORKS_KEY: Self = Self(1u32 << 23);
-    /// `azxdev_`/`wd-`/`w-`/`cn-` vendor tokens.
+    /// `azxdev_`/`wd-`/`w-`/`wa-`/`cn-` vendor token grammars.
     pub const MINTED_TOKEN: Self = Self(1u32 << 24);
     /// Marker-scoped `Bearer <jwt>` (case-insensitive scheme + whitespace + `eyJ` triple).
     pub const JWT_TOKEN: Self = Self(1u32 << 25);
@@ -1901,6 +1906,17 @@ mod tests {
                 "wd-",
             ),
             (SecretRules::MINTED_TOKEN, format!("w-{}", alnum(43)), "w-"),
+            (SecretRules::MINTED_TOKEN, format!("w-{}", alnum(32)), "w-"),
+            (
+                SecretRules::MINTED_TOKEN,
+                format!("wa-{}", alnum(32)),
+                "wa-",
+            ),
+            (
+                SecretRules::MINTED_TOKEN,
+                format!("wa-{}", alnum(43)),
+                "wa-",
+            ),
             (
                 SecretRules::MINTED_TOKEN,
                 format!("cn-{}.{}", alnum(12), alnum(43)),
@@ -2309,6 +2325,18 @@ mod tests {
             "locale-sk-slovakia-translations-bundle".to_owned(),
             format!("prefix-wd-{}", alnum(43)),
             format!("prefix-w-{}", alnum(43)),
+            format!("prefix-wa-{}", alnum(43)),
+            // The urlsafe guard's negatives through the secret surface: the
+            // same kebab slug is invisible at the 32..=42 `w-` band and at
+            // every `wa-` width.
+            "wa-north-west-energy-rfp-2026-annual".to_owned(),
+            "w-2026-annual-report".to_owned(),
+            "wa-State-Department-Of-Ecology-2026".to_owned(),
+            "wa-WashingtonStateDeptOfEcologyWaAb".to_owned(),
+            "wa-north-west-energy-rfp-2026-annual-report-final".to_owned(),
+            "wa-550E8400-e29B-41D4-A716-446655440000".to_owned(),
+            format!("w-{}", alnum(31)),
+            format!("wa-{}", alnum(31)),
             format!("prefix-cn-{}.{}", alnum(12), alnum(43)),
             "-Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc".to_owned(),
             format!("-{legacy40}"),

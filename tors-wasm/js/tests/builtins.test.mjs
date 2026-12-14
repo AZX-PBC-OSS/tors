@@ -390,6 +390,27 @@ test("scrubSecrets replaces a vendor secret with a stable token that keeps its h
   );
 });
 
+test("the guarded gateway bands match random tails and leave slugs and digests alone", () => {
+  for (const head of ["w-", "wa-"]) {
+    const token = head + "aA1z".repeat(8);
+    const scrubbed = scrubSecrets(token);
+    assert.match(scrubbed, new RegExp(`^${head}~[0-9a-f]{12}$`));
+    assert.equal(scrubbed, scrubSecrets(token), "a stable token");
+    const report = scrubSecretsReport(token);
+    assert.equal(report.spans.length, 1, `${head} is one span`);
+    assert.equal(report.spans[0].type, "minted_token");
+  }
+  for (const slug of [
+    "wa-north-west-energy-rfp-2026-annual",
+    "wa-State-Department-Of-Ecology-2026",
+    "wa-WashingtonStateDeptOfEcologyWaAb",
+    "wa-550E8400-e29B-41D4-A716-446655440000",
+    "w-0123456789abcdef0123456789abcdef",
+  ]) {
+    assert.equal(scrubSecrets(slug), slug, slug);
+  }
+});
+
 test("the secret preset constants select what the module selects across every rule family", () => {
   // One synthesized sample per secret rule family, with `pem_key_truncated` last
   // because an unterminated PEM block consumes through EOF.
