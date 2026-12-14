@@ -1,22 +1,31 @@
 """Regenerate ``src/fold_table.rs`` from the running interpreter's Unicode database.
 
-The emitted table is the Unicode 16.0.0 printable-scalar range list: a scalar is
-printable unless its ``General_Category`` is one of ``Cc``, ``Cf``, ``Cs``,
-``Co``, ``Cn``, ``Zs``, ``Zl``, ``Zp`` (the "Other" and "Separator" categories,
-where ``Cn`` is "unassigned"), with ASCII space (U+0020) the one separator kept
-— the definition CPython's ``str.isprintable()`` implements, and the one the
-folding core's ``renderless`` mode builds on.
+The emitted module holds the two Unicode 16.0.0 range tables the folding core
+builds on, both derived from ``General_Category``:
+
+* ``PRINTABLE_RANGES`` — the printable-scalar set: a scalar is printable unless
+  its category is one of ``Cc``, ``Cf``, ``Cs``, ``Co``, ``Cn``, ``Zs``, ``Zl``,
+  ``Zp`` (the "Other" and "Separator" categories, where ``Cn`` is "unassigned"),
+  with ASCII space (U+0020) the one separator kept. That is the definition
+  CPython's ``str.isprintable()`` implements, and the one the folding core's
+  ``renderless`` mode builds on.
+* ``ALNUM_RANGES`` — the letters-and-decimal-digits set: ``Lu``, ``Ll``, ``Lt``,
+  ``Lm``, ``Lo`` and ``Nd``. That is exactly ``c.isalpha() or c.isdecimal()``;
+  it excludes ``Nl``/``No`` (no letter case, no digit value in the decimal
+  sense) and every combining mark, which is what the folding core's
+  ``compact_alnum`` mode keeps.
 
 Run via ``python3.14 tools/gen_fold_table.py``: the generator refuses an
 interpreter whose ``unicodedata.unidata_version`` is not exactly ``16.0.0``
-rather than silently regenerating the table from other data, because the
-table is pinned at Unicode 16.0.0 (matching CPython 3.14's
-``str.isprintable()``) — ``tors``'s own pin, distinct from the
-``unicode-normalization`` crate's Unicode 17.0.0 NFKC tables (0.1.25, held
-by ``tors`` in every lockfile). The generator cross-checks its category predicate
-against ``str.isprintable()`` for every codepoint before writing, so the two
-views of the interpreter's database must agree exactly — the same data
-``tests/test_fold.py`` differentially pins the emitted table against.
+rather than silently regenerating the tables from other data, because both are
+pinned at Unicode 16.0.0 (matching CPython 3.14) — ``tors``'s own pin, distinct
+from the ``unicode-normalization`` crate's Unicode 17.0.0 NFKC tables (0.1.25,
+held by ``tors`` in every lockfile) and from the Unicode 17.0.0 case-folding
+table in ``src/casefold_table.rs``. The generator cross-checks each category
+predicate against the interpreter's own ``str.isprintable()``/``str.isalpha()``
+/``str.isdecimal()`` for every scalar before writing, so the two views of the
+interpreter's database must agree exactly — the same data ``tests/test_fold.py``
+differentially pins the emitted tables against.
 
 Deterministic: same interpreter tables -> byte-identical file (one range per
 line, sorted, stable formatting, ASCII-only output).
@@ -36,6 +45,10 @@ EXPECTED_UCD = "16.0.0"
 # Separator (Zs/Zl/Zp), with U+0020 special-cased below.
 NONPRINTABLE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zs", "Zl", "Zp"})
 
+# The "letter or decimal digit" General_Category set: the five letter
+# categories plus decimal digits. No marks, no other numbers.
+ALNUM_CATEGORIES = frozenset({"Lu", "Ll", "Lt", "Lm", "Lo", "Nd"})
+
 LAST_CODEPOINT = 0x10FFFF
 
 
@@ -43,11 +56,15 @@ def is_printable(cp: int) -> bool:
     return cp == 0x20 or unicodedata.category(chr(cp)) not in NONPRINTABLE_CATEGORIES
 
 
-def printable_ranges() -> list[tuple[int, int]]:
+def is_alnum(cp: int) -> bool:
+    return unicodedata.category(chr(cp)) in ALNUM_CATEGORIES
+
+
+def ranges_of(keep) -> list[tuple[int, int]]:
     ranges: list[tuple[int, int]] = []
     start: int | None = None
     for cp in range(LAST_CODEPOINT + 1):
-        if is_printable(cp):
+        if keep(cp):
             if start is None:
                 start = cp
         elif start is not None:
@@ -58,48 +75,81 @@ def printable_ranges() -> list[tuple[int, int]]:
     return ranges
 
 
+def mismatches(name: str, predicate, oracle) -> list[int]:
+    return [cp for cp in range(LAST_CODEPOINT + 1) if oracle(chr(cp)) != predicate(cp)]
+
+
 def main() -> None:
     if unicodedata.unidata_version != EXPECTED_UCD:
         raise SystemExit(
             f"this interpreter reports UCD {unicodedata.unidata_version}; the folding "
             f"tables are pinned at {EXPECTED_UCD} (run under CPython 3.14)"
         )
-    # The category predicate and str.isprintable() must agree on every scalar;
-    # a disagreement means this interpreter's two views of its database differ
-    # and neither can be trusted as the table's source.
-    mismatched = [
-        cp for cp in range(LAST_CODEPOINT + 1) if chr(cp).isprintable() != is_printable(cp)
-    ]
-    if mismatched:
-        raise SystemExit(
-            f"category predicate disagrees with str.isprintable() at {len(mismatched)} "
-            f"scalars, first {mismatched[0]:#06x}"
-        )
+    # Each category predicate and the interpreter's own derived view must agree
+    # on every scalar; a disagreement means this interpreter's views of its
+    # database differ and neither can be trusted as the table's source.
+    for name, predicate, oracle in (
+        ("printable", is_printable, str.isprintable),
+        ("alnum", is_alnum, lambda c: c.isalpha() or c.isdecimal()),
+    ):
+        disagreed = mismatches(name, predicate, oracle)
+        if disagreed:
+            raise SystemExit(
+                f"{name} category predicate disagrees with the interpreter at "
+                f"{len(disagreed)} scalars, first {disagreed[0]:#06x}"
+            )
 
-    ranges = printable_ranges()
+    printable = ranges_of(is_printable)
+    alnum = ranges_of(is_alnum)
     lines = [
-        "//! The Unicode 16.0.0 printable-scalar range table: generated, not hand-written.",
+        "//! The Unicode 16.0.0 range tables the folding core builds on: generated, not",
+        "//! hand-written.",
         "//!",
         "//! Provenance: generated by `tools/gen_fold_table.py` from CPython 3.14's",
-        "//! `unicodedata` (UCD 16.0.0, this table's pin, matching CPython 3.14's)",
-        "//! `str.isprintable()`, and independently verified byte-identical against the",
-        "//! general categories in Unicode 16.0.0 `UnicodeData.txt`: a scalar is",
-        "//! printable unless its General_Category is one of Cc, Cf, Cs, Co, Cn, Zs,",
-        "//! Zl, Zp, with ASCII space (U+0020) the one separator kept. That is the set",
-        "//! CPython's `str.isprintable()` answers, which `tests/test_fold.py`",
-        "//! differentially pins this table against across the BMP and astral",
-        "//! samples. (Distinct from the `unicode-normalization` crate's Unicode",
-        "//! 17.0.0 NFKC tables, `0.1.25`.)",
+        "//! `unicodedata` (UCD 16.0.0, these tables' pin, matching CPython 3.14), and",
+        "//! independently verified byte-identical against the general categories in",
+        "//! Unicode 16.0.0 `UnicodeData.txt`.",
         "//!",
-        f"//! {len(ranges)} inclusive ranges, sorted and disjoint.",
+        "//! `PRINTABLE_RANGES`: a scalar is printable unless its General_Category is",
+        "//! one of Cc, Cf, Cs, Co, Cn, Zs, Zl, Zp, with ASCII space (U+0020) the one",
+        "//! separator kept. That is the set CPython's `str.isprintable()` answers,",
+        "//! which `tests/test_fold.py` differentially pins this table against across",
+        "//! the BMP and astral samples.",
+        "//!",
+        "//! `ALNUM_RANGES`: the letters and decimal digits (`Lu`, `Ll`, `Lt`, `Lm`,",
+        "//! `Lo`, `Nd`): exactly `c.isalpha() or c.isdecimal()`, which excludes",
+        "//! `Nl`/`No` and every combining mark. The `compact_alnum` mode keeps this",
+        "//! set and nothing else.",
+        "//!",
+        "//! (Distinct from the `unicode-normalization` crate's Unicode 17.0.0 NFKC",
+        "//! tables, `0.1.25`, and from the Unicode 17.0.0 case-folding table in",
+        "//! `casefold_table`.)",
+        "//!",
+        f"//! {len(printable)} printable ranges and {len(alnum)} alnum ranges, each",
+        "//! sorted and disjoint.",
         "",
+        "/// The `str.isprintable()` set: no Other or Separator category, ASCII space",
+        "/// excepted.",
         "pub(crate) static PRINTABLE_RANGES: &[(u32, u32)] = &[",
     ]
-    for start, end in ranges:
+    for start, end in printable:
+        lines.append(f"    (0x{start:04X}, 0x{end:04X}),")
+    lines.extend(
+        [
+            "];",
+            "",
+            "/// The letters-and-decimal-digits set: `Lu`, `Ll`, `Lt`, `Lm`, `Lo`, `Nd`.",
+            "pub(crate) static ALNUM_RANGES: &[(u32, u32)] = &[",
+        ]
+    )
+    for start, end in alnum:
         lines.append(f"    (0x{start:04X}, 0x{end:04X}),")
     lines.append("];")
     TARGET.write_text("\n".join(lines) + "\n", encoding="ascii")
-    print(f"wrote {TARGET} ({len(ranges)} ranges, UCD {EXPECTED_UCD})")
+    print(
+        f"wrote {TARGET} ({len(printable)} printable ranges, "
+        f"{len(alnum)} alnum ranges, UCD {EXPECTED_UCD})"
+    )
 
 
 if __name__ == "__main__":

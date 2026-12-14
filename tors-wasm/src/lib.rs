@@ -59,6 +59,15 @@ fn parse_fold_fullstop(value: &JsValue) -> Result<Option<bool>, CoreError> {
         .ok_or_else(|| CoreError::invalid_argument("fold_fullstop must be a boolean"))
 }
 
+/// A required raw JS boolean option: the package passes `false` for every stage
+/// it did not ask for, and wasm-bindgen's coercion of any other value is
+/// refused rather than accepted as truthy.
+fn parse_flag(value: &JsValue, name: &str) -> Result<bool, CoreError> {
+    value
+        .as_bool()
+        .ok_or_else(|| CoreError::invalid_argument(format!("{name} must be a boolean")))
+}
+
 /// The core's printability mask from the JS boundary's scalar indices.
 ///
 /// The package passes the scalar indices of the lone surrogates it neutralized
@@ -313,22 +322,38 @@ pub fn strip_unstorable(text: &str, mask: Option<Vec<u32>>) -> String {
 }
 
 /// Forward to [`core::fold_with_offsets_json`], validating `max_chars` as a raw
-/// JS number and `fold_fullstop` as a raw JS boolean.
+/// JS number, `fold_fullstop` as a raw JS boolean, and the three optional
+/// stages as raw JS booleans (`wasm-bindgen` would coerce a non-boolean).
+// wasm-bindgen exposes only positional parameters, so the package's named
+// option object is flattened here; the TypeScript wrapper owns the names.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "wasm-bindgen exposes only positional parameters"
+)]
 #[wasm_bindgen]
 pub fn fold_with_offsets_json(
     text: &str,
     mode: Option<String>,
     max_chars: Option<JsValue>,
     fold_fullstop: JsValue,
+    casefold: JsValue,
+    collapse_whitespace: JsValue,
+    fold_typographic: JsValue,
     mask: Option<Vec<u32>>,
 ) -> Result<String, String> {
     let max_chars = js(parse_max_chars(max_chars.as_ref()))?;
     let fold_fullstop = js(parse_fold_fullstop(&fold_fullstop))?;
+    let casefold = js(parse_flag(&casefold, "casefold"))?;
+    let collapse_whitespace = js(parse_flag(&collapse_whitespace, "collapseWhitespace"))?;
+    let fold_typographic = js(parse_flag(&fold_typographic, "foldTypographic"))?;
     js(core::fold_with_offsets_json(
         text,
         mode.as_deref(),
         fold_fullstop,
         max_chars,
+        casefold,
+        collapse_whitespace,
+        fold_typographic,
         &printability_mask(mask),
     ))
 }

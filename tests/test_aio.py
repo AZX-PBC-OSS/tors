@@ -493,6 +493,44 @@ class TestFoldTwins:
         assert folded.origins == [0, 3]
         assert folded.original == text
 
+    def test_every_option_crosses_the_async_twin(self) -> None:
+        text = "\u201cStra\u00dfe\u201d\u200b  \u0661"
+
+        async def run() -> object:
+            return await tors.aio.fold_with_offsets(
+                text,
+                mode="compact_alnum",
+                casefold=True,
+            )
+
+        folded = asyncio.run(run())
+        assert folded.text == "strasse\u0661"
+        assert folded.origins is not None
+
+    def test_the_async_twin_tags_refusals_with_the_same_kinds(self) -> None:
+        async def refused(**kwargs: object) -> object:
+            return await tors.aio.fold_with_offsets("a", **kwargs)  # type: ignore[arg-type]
+
+        for kwargs, kind in (
+            ({"mode": "nope"}, "refused"),
+            ({"mode": "compact_alnum", "fold_typographic": True}, "refused"),
+            ({"max_chars": -1}, "refused"),
+            ({"mode": "nfkc_invisible", "max_chars": 0}, "char_limit_exceeded"),
+        ):
+            with pytest.raises(ValueError) as exc_info:
+                asyncio.run(refused(**kwargs))
+            assert getattr(exc_info.value, "kind", None) == kind, kwargs
+
+    def test_origin_ends_crosses_the_async_twin(self) -> None:
+        async def run() -> object:
+            return await tors.aio.fold_with_offsets(
+                "a  b", mode="minimal", collapse_whitespace=True
+            )
+
+        folded = asyncio.run(run())
+        assert folded.text == "a b"
+        assert folded.origin_ends == [1, 3, 4]
+
 
 class TestSurrogateTwins:
     def test_surrogate_bearing_text_crosses_every_surrogate_safe_twin(self) -> None:

@@ -31,6 +31,7 @@
 import type { KeyCaseFold, KeyMatchName, ReplaceSpec, RuleSpec } from "./builders.js";
 import {
   assertBoolean,
+  assertKnownOptionKeys,
   assertString,
   assertValidOptionalUtf16,
   assertValidUtf16,
@@ -277,26 +278,6 @@ const KEY_MATCHER_OPTION_KEYS: Readonly<Record<keyof KeyMatcherOptions, true>> =
   onLimitExceeded: true,
 };
 
-/**
- * Refuse any own enumerable key outside the closed option set so a misspelled
- * option (such as `maxInputChar` instead of `maxInputChars`) fails closed as
- * `invalid_spec` instead of silently disabling a limit or applying a default.
- */
-function assertKnownOptionKeys<T extends object>(
-  options: Partial<T>,
-  allowed: Readonly<Record<keyof T, true>>,
-  operation: string,
-): void {
-  for (const key of Object.keys(options)) {
-    if (!Object.hasOwn(allowed, key)) {
-      throw rejection(
-        "invalid_spec",
-        `${operation} options must hold only ${Object.keys(allowed).join(", ")}, not ${key}`,
-      );
-    }
-  }
-}
-
 /** A compiled redaction rule set, parsed once from the portable JSON spec. */
 export class CompiledRedactor implements Disposable {
   readonly #managed: ManagedHandle<WasmRedactorHandle>;
@@ -343,7 +324,7 @@ export class CompiledRedactor implements Disposable {
     options?: RedactorOptions | null,
   ): CompiledRedactor {
     const resolved = optionalOptions(options);
-    assertKnownOptionKeys(resolved, REDACTOR_OPTION_KEYS, "CompiledRedactor.fromRules");
+    assertKnownOptionKeys(resolved, REDACTOR_OPTION_KEYS, "CompiledRedactor.fromRules", "invalid_spec");
     assertValidOptionalUtf16(resolved.salt ?? undefined, "salt");
     assertValidOptionalUtf16(resolved.onLimitExceeded, "onLimitExceeded");
     assertValidOptionalUtf16(resolved.overflowReplacement ?? undefined, "overflowReplacement");
@@ -740,7 +721,7 @@ export class CompiledKeyMatcher implements Disposable {
     options?: KeyMatcherOptions | null,
   ): CompiledKeyMatcher {
     const resolved = optionalOptions(options);
-    assertKnownOptionKeys(resolved, KEY_MATCHER_OPTION_KEYS, "CompiledKeyMatcher.fromKeys");
+    assertKnownOptionKeys(resolved, KEY_MATCHER_OPTION_KEYS, "CompiledKeyMatcher.fromKeys", "invalid_spec");
     const caseInsensitive = keyMatcherFlag(resolved.caseInsensitive, "caseInsensitive");
     const caseFold = keyMatcherString(resolved.caseFold, "caseFold");
     const splitCamelCase = keyMatcherFlag(resolved.splitCamelCase, "splitCamelCase");

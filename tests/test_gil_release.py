@@ -3408,7 +3408,7 @@ def test_fold_with_offsets_in_a_thread_keeps_the_event_loop_at_heartbeat_granula
 ) -> None:
     """The fold claim on the shape it exists for: the whole fold (every
     scalar's table lookup or NFKC rewrite, the output string, and the
-    per-character offset vector) under one ``py.detach``, returning a
+    per-character offset maps) under one ``py.detach``, returning a
     ``FoldedText`` whose text is ONE marshalled string plus a retained native
     index vector. The GIL-held residue is therefore the argument borrow and
     that one string -- the no-list-shape class -- plus each ``.origins`` read,

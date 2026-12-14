@@ -62,7 +62,7 @@ fail-closed before the text is borrowed or copied into Rust: the cap comes
 from the `str`'s own length), the
 evasion-folding pair
 `strip_invisible`/`fold_with_offsets` (one detached pass that can allocate
-the whole folded output, plus the O(text) offset vector beside it), the
+the whole folded output, plus the O(text) offset maps beside it), the
 bounds reporters `word_bounds`/`sentence_bounds` (their marshalling band at
 whole-file sizes is the list shape's own; see performance.md), and the O(n)
 document-scale counters and SimHash fingerprinters (`word_count`,

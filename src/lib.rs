@@ -515,7 +515,7 @@
 //!   Python build.
 //! - `redaction` + `utf16` — the lean WASM-safe graph: every module gated on
 //!   `redaction` below (the redaction family, the folding core and its
-//!   printable-scalar table, the control-run scrub, the declarative redaction
+//!   range tables, the control-run scrub, the declarative redaction
 //!   engine) plus the UTF-16 interop cores, on
 //!   `memchr`/`sha2`/`const-hex`/`aho-corasick` and `std`. It pulls
 //!   no `pyo3`, no OS randomness, no regex engine, no `unicode-normalization`,
@@ -618,8 +618,8 @@ pub mod pii_impl;
 // tables and are compiled only under `fold`.
 #[cfg(feature = "redaction")]
 pub mod fold_impl;
-// The generated Unicode 16.0.0 printable-scalar table the folding core's
-// `renderless` mode and `has_visible_ink` read.
+// The generated Unicode 16.0.0 printable-scalar and letters-and-digits tables
+// the folding core reads.
 #[cfg(feature = "redaction")]
 pub mod fold_table;
 // Control-run scrub (`strip_controls`): `std` plus `fold_impl::is_printable`,
@@ -670,9 +670,9 @@ pub mod rank_fusion_impl;
 mod xlsx_temporal;
 #[cfg(feature = "documents")]
 pub(crate) mod zip_audit;
-// The generated Unicode 17.0.0 simple case-folding table shared by
-// `key_matcher_impl` and `search_impl`: pure data and one lookup, so it rides
-// on `redaction`, which `full` includes.
+// The generated Unicode 17.0.0 simple and full case-folding tables shared by
+// `fold_impl`, `key_matcher_impl`, and `search_impl`: pure data and lookups, so
+// they ride on `redaction`, which `full` includes.
 #[cfg(feature = "redaction")]
 mod casefold_table;
 // The refusal type the redaction engine and its key matcher both return,

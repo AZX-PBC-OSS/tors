@@ -39,6 +39,8 @@ export {
   version,
   type ControlMode,
   type FoldMode,
+  type FoldWithOffsetsMode,
+  type FoldWithOffsetsOptions,
   type LogRules,
   type ScrubLimitOptions,
   type ScrubReportLimitOptions,

@@ -16,7 +16,7 @@
 //! * the NFKC-non-ASCII corpus: fullwidth letters, which expand/rewrite per
 //!   scalar and are the input class the NFKC modes exist for, on
 //!   `nfkc_invisible` and on `nfkc_renderless` — the dearest of the three
-//!   NFKC lanes, which all share the `fold_nfkc` walker (a 736-range
+//!   NFKC lanes, which all share the `fold_pipeline` walker (a 736-range
 //!   printability lookup per scalar against `nfkc_default_ignorable`'s
 //!   17-range one), so its cell bounds the lane this file does not bench
 //!   separately.

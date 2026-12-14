@@ -137,9 +137,12 @@ interface WasmModule {
   strip_unstorable(text: string, mask?: Uint32Array): string;
   fold_with_offsets_json(
     text: string,
-    mode?: string | null,
-    maxChars?: number | null,
-    foldFullstop?: boolean,
+    mode: string | null | undefined,
+    maxChars: number | null | undefined,
+    foldFullstop: boolean | undefined,
+    casefold: boolean,
+    collapseWhitespace: boolean,
+    foldTypographic: boolean,
     mask?: Uint32Array,
   ): string;
   unfold_spans_json(foldedJson: string, spansJson: string): string;

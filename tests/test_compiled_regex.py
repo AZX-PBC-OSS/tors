@@ -476,3 +476,53 @@ class TestFoldComposition:
         spans = tors.CompiledRegex(r"[A-Z]{3}-\d{4}").find_spans(folded.text)
         assert tors.unfold_spans(folded, spans) == spans
         assert source[spans[0][0] : spans[0][1]] == "ABC-1234"
+
+    def test_a_canonical_fold_then_find_then_unfold_reports_the_source_span(
+        self,
+    ) -> None:
+        # Canonical text the detector's plain pattern would miss: a typographic
+        # dash and a sharp s. Typographic folding and full case folding make
+        # the ASCII spelling appear, the compiled scan finds it, and
+        # `unfold_spans` maps it back onto the whole original spelling.
+        pattern = r"strasse-\d{4}"
+        source = "ref Stra\u00dfe\u20131234 end"
+        assert re.search(pattern, source) is None
+
+        folded = tors.fold_with_offsets(
+            source, mode="minimal", fold_typographic=True, casefold=True
+        )
+        assert folded.text == "ref strasse-1234 end"
+        folded_spans = tors.CompiledRegex(pattern).find_spans(folded.text)
+        assert [folded.text[start:end] for start, end in folded_spans] == ["strasse-1234"]
+
+        source_spans = tors.unfold_spans(folded, folded_spans)
+        assert source_spans == [(4, 15)]
+        (start, end), = source_spans
+        assert source[start:end] == "Stra\u00dfe\u20131234"
+
+    def test_a_collapsed_whitespace_run_unfolds_to_its_whole_source(self) -> None:
+        # The folded scan sees one space; the source holds a run of them, and
+        # `origin_ends` is what lets the mapped span cover all of it.
+        pattern = r"ACME\s+Corp"
+        source = "at ACME \t\u00a0  Corp today"
+
+        folded = tors.fold_with_offsets(source, mode="minimal", collapse_whitespace=True)
+        assert folded.text == "at ACME Corp today"
+        assert folded.origin_ends is not None
+        folded_spans = tors.CompiledRegex(pattern).find_spans(folded.text)
+        assert len(folded_spans) == 1
+
+        (start, end), = tors.unfold_spans(folded, folded_spans)
+        assert source[start:end] == "ACME \t\u00a0  Corp"
+
+    def test_compact_alnum_finds_a_punctuation_spliced_token(self) -> None:
+        # An attacker splices punctuation inside the token; the compact fold
+        # keeps only letters and digits, the scan finds the id, and the mapped
+        # span covers the punctured original.
+        source = "ref ABC-12\u200b34 end"
+        folded = tors.fold_with_offsets(source, mode="compact_alnum")
+        assert folded.text == "refABC1234end"
+        spans = tors.CompiledRegex(r"ABC1234").find_spans(folded.text)
+        assert len(spans) == 1
+        (start, end), = tors.unfold_spans(folded, spans)
+        assert source[start:end] == "ABC-12\u200b34"

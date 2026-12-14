@@ -178,6 +178,9 @@ from tors._types import (
     FoldMode as FoldMode,
 )
 from tors._types import (
+    FoldWithOffsetsMode as FoldWithOffsetsMode,
+)
+from tors._types import (
     GroundingReport as GroundingReport,
 )
 from tors._types import (

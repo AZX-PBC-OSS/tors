@@ -152,6 +152,30 @@ export function assertBoolean(value: unknown, argument: string): void {
   }
 }
 
+/**
+ * Refuse any own enumerable key outside a closed option set.
+ *
+ * A misspelled option (such as `maxInputChar` instead of `maxInputChars`) must fail
+ * closed instead of silently disabling a limit or applying a default. `code` is the
+ * caller's refusal code: a spec builder reports `invalid_spec`, a call whose argument is
+ * the option object reports `invalid_argument`.
+ */
+export function assertKnownOptionKeys<T extends object>(
+  options: Partial<T>,
+  allowed: Readonly<Record<keyof T, true>>,
+  operation: string,
+  code: TorsErrorCode,
+): void {
+  for (const key of Object.keys(options)) {
+    if (!Object.hasOwn(allowed, key)) {
+      throw rejection(
+        code,
+        `${operation} options must hold only ${Object.keys(allowed).join(", ")}, not ${key}`,
+      );
+    }
+  }
+}
+
 /** Human-readable runtime kind for refusal diagnostics. */
 export function kindOf(value: unknown): string {
   if (value === null) {

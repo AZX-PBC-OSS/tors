@@ -17,6 +17,8 @@ import {
   type FoldedFindSpansOptions,
   type FoldMode,
   type FoldOptions,
+  type FoldWithOffsetsMode,
+  type FoldWithOffsetsOptions,
   type FoldedText,
   type KeyCaseFold,
   type KeyMatcherLimitExceededAction,
@@ -48,6 +50,67 @@ const diMode: FoldMode = "nfkc_default_ignorable";
 const diFolded: FoldedText = foldWithOffsets("4111\u20631111\n", diMode, 64, true);
 const noFullstop: FoldedText = foldWithOffsets("end。", "nfkc_invisible", undefined, false);
 void diFolded;
+
+// Pin the exact closed mode unions and their exact `{"compact_alnum"}` difference:
+// adding or removing a member on either side without updating this contract fails tsc.
+type AssertExact<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never;
+const _foldModeExact: AssertExact<
+  FoldMode,
+  | "nfkc_invisible"
+  | "nfkc_default_ignorable"
+  | "nfkc_renderless"
+  | "renderless"
+  | "default_ignorable"
+  | "minimal"
+  | "ascii_printable"
+> = true;
+const _foldWithOffsetsModeExact: AssertExact<
+  FoldWithOffsetsMode,
+  | "nfkc_invisible"
+  | "nfkc_default_ignorable"
+  | "nfkc_renderless"
+  | "renderless"
+  | "default_ignorable"
+  | "minimal"
+  | "ascii_printable"
+  | "compact_alnum"
+> = true;
+const _foldModeExtraExact: AssertExact<
+  Exclude<FoldWithOffsetsMode, FoldMode>,
+  "compact_alnum"
+> = true;
+const _redactorModesSubsetExact: AssertExact<
+  Exclude<FoldMode, FoldWithOffsetsMode>,
+  never
+> = true;
+// @ts-expect-error -- `compact_alnum` is search-only and not a redactor `FoldMode`.
+const notRedactorMode: FoldMode = "compact_alnum";
+void _foldModeExact;
+void _foldWithOffsetsModeExact;
+void _foldModeExtraExact;
+void _redactorModesSubsetExact;
+void notRedactorMode;
+
+// The search-only mode and the stage flags ride the options overload; every legacy
+// `FoldMode` value is still a valid `FoldWithOffsetsMode`.
+const searchMode: FoldWithOffsetsMode = "compact_alnum";
+const legacyAsSearch: FoldWithOffsetsMode = "minimal";
+const searchOptions: FoldWithOffsetsOptions = {
+  mode: searchMode,
+  maxChars: 64,
+  foldFullstop: false,
+  casefold: true,
+  collapseWhitespace: false,
+  foldTypographic: false,
+};
+const searchFolded: FoldedText = foldWithOffsets("ｓｋ－", searchOptions);
+const legacyOptionsFolded: FoldedText = foldWithOffsets("ｓｋ－", {
+  mode: legacyAsSearch,
+});
+void searchFolded;
+void legacyOptionsFolded;
+void nfkcFolded;
+void noFullstop;
 
 // The control-scrub surface: the mode names are a closed pair, the mode argument is
 // optional, and anything else is refused at compile time. The ANSI flag is a boolean and

@@ -110,12 +110,25 @@ pub fn remap_codepoint_spans<T>(
 #[derive(Debug, PartialEq, Eq)]
 pub struct FoldedOrigins {
     /// Per folded UTF-16 code unit, the first UTF-16 code unit of the source
-    /// scalar that produced it. Non-decreasing.
+    /// range that produced it. Non-decreasing.
     pub starts: Vec<usize>,
     /// Per folded UTF-16 code unit, one past the last UTF-16 code unit of that
-    /// source scalar; `None` when every kept source scalar is one code unit
-    /// wide, where `starts[k] + 1` is already exact and the map adds nothing.
+    /// source range; `None` when `starts[k] + 1` is already exact for every
+    /// entry (no astral source scalar or collapsed whitespace run).
     pub ends: Option<Vec<usize>>,
+}
+
+/// The UTF-16 offset of every scalar boundary in `text`: entry `i` is where
+/// scalar `i` starts, and the last entry is the text's UTF-16 length.
+fn scalar_utf16_offsets(text: &str) -> Vec<usize> {
+    let mut offsets = Vec::with_capacity(text.chars().count() + 1);
+    let mut utf16 = 0usize;
+    offsets.push(0);
+    for ch in text.chars() {
+        utf16 += ch.len_utf16();
+        offsets.push(utf16);
+    }
+    offsets
 }
 
 /// Expand per-scalar fold origins into per-UTF-16-code-unit origins.
@@ -129,20 +142,34 @@ pub struct FoldedOrigins {
 /// ends inside a folded scalar must unfold to the whole source scalar rather
 /// than to a lone surrogate or a fragment of it.
 ///
+/// `origin_ends` is the collapse companion of `origins` (`fold_impl`'s
+/// `origin_ends`): when present, entry `k` names the source scalar just past
+/// the range folded scalar `k` covers, so a whitespace run collapsed across
+/// several source scalars unfolds onto the whole run.
+///
 /// # Panics
 ///
 /// Debug builds assert the `fold_impl` invariants `origins.len()` ==
-/// `folded.chars().count()` and that `origins` is non-decreasing. The
-/// production caller obtains `source`, `folded`, and `origins` from the same
-/// core result; caller-supplied wire documents are validated separately by
+/// `folded.chars().count()`, that `origins` is non-decreasing, and that
+/// `origin_ends` (when present) has the same length. The production caller
+/// obtains `source`, `folded`, and the maps from the same core result;
+/// caller-supplied wire documents are validated separately by
 /// [`crate::core::unfold_spans_json`].
 #[must_use]
-pub fn fold_origins_to_utf16(source: &str, folded: &str, origins: &[usize]) -> FoldedOrigins {
+pub fn fold_origins_to_utf16(
+    source: &str,
+    folded: &str,
+    origins: &[usize],
+    origin_ends: Option<&[usize]>,
+) -> FoldedOrigins {
     debug_assert_eq!(
         origins.len(),
         folded.chars().count(),
         "one origin per folded scalar"
     );
+    if let Some(ends) = origin_ends {
+        return fold_origins_and_ends_to_utf16(source, folded, origins, ends);
+    }
     if source.is_ascii() && folded.is_ascii() {
         let len = source.len();
         return FoldedOrigins {
@@ -191,6 +218,76 @@ pub fn fold_origins_to_utf16(source: &str, folded: &str, origins: &[usize]) -> F
         }
     }
     FoldedOrigins { starts, ends }
+}
+
+/// The collapsed-run lane of [`fold_origins_to_utf16`]: both maps present, so
+/// each folded code unit's source *range* comes from the two scalar indexes
+/// translated into UTF-16 space. Pure-ASCII sources translate without building
+/// a prefix table because scalar and UTF-16 indices coincide; non-ASCII
+/// sources build one prefix vector over the source scalars to answer every
+/// lookup in O(1).
+#[must_use]
+fn fold_origins_and_ends_to_utf16(
+    source: &str,
+    folded: &str,
+    origins: &[usize],
+    origin_ends: &[usize],
+) -> FoldedOrigins {
+    debug_assert_eq!(
+        origin_ends.len(),
+        origins.len(),
+        "one collapsed-run end per folded scalar"
+    );
+    if source.is_ascii() {
+        let len = source.len();
+        if folded.is_ascii() {
+            return FoldedOrigins {
+                starts: origins
+                    .iter()
+                    .take(folded.len())
+                    .map(|&origin| origin.min(len))
+                    .collect(),
+                ends: Some(
+                    origin_ends
+                        .iter()
+                        .take(folded.len())
+                        .map(|&end| end.min(len))
+                        .collect(),
+                ),
+            };
+        }
+        let folded_units = utf16_len(folded);
+        let mut starts = Vec::with_capacity(folded_units);
+        let mut ends = Vec::with_capacity(folded_units);
+        for ((&start, &end), folded_char) in origins.iter().zip(origin_ends).zip(folded.chars()) {
+            let (start, end) = (start.min(len), end.min(len));
+            for _ in 0..folded_char.len_utf16() {
+                starts.push(start);
+                ends.push(end);
+            }
+        }
+        return FoldedOrigins {
+            starts,
+            ends: Some(ends),
+        };
+    }
+    let prefix = scalar_utf16_offsets(source);
+    let total = prefix[prefix.len() - 1];
+    let unit = |scalar: usize| prefix.get(scalar).copied().unwrap_or(total);
+    let folded_units = utf16_len(folded);
+    let mut starts = Vec::with_capacity(folded_units);
+    let mut ends = Vec::with_capacity(folded_units);
+    for ((&start, &end), folded_char) in origins.iter().zip(origin_ends).zip(folded.chars()) {
+        let (start, end) = (unit(start), unit(end));
+        for _ in 0..folded_char.len_utf16() {
+            starts.push(start);
+            ends.push(end);
+        }
+    }
+    FoldedOrigins {
+        starts,
+        ends: Some(ends),
+    }
 }
 
 /// Which coordinate space the requested offsets are expressed in.
@@ -365,7 +462,7 @@ mod tests {
         // scalar's whole range, so the emoji's two units share start 0.
         let source = "🔐\u{200B}secret";
         let folded = "🔐secret";
-        let origins = fold_origins_to_utf16(source, folded, &[0, 2, 3, 4, 5, 6, 7]);
+        let origins = fold_origins_to_utf16(source, folded, &[0, 2, 3, 4, 5, 6, 7], None);
         assert_eq!(origins.starts, vec![0, 0, 3, 4, 5, 6, 7, 8]);
         assert_eq!(origins.ends, Some(vec![2, 2, 4, 5, 6, 7, 8, 9]));
         assert_eq!(origins.starts.len(), utf16_len(folded));
@@ -376,7 +473,7 @@ mod tests {
     fn fold_origins_skip_the_dropped_scalar_in_source_units() {
         let source = "a\u{200B}b";
         let folded = "ab";
-        let origins = fold_origins_to_utf16(source, folded, &[0, 2]);
+        let origins = fold_origins_to_utf16(source, folded, &[0, 2], None);
         assert_eq!(origins.starts, vec![0, 2]);
         // Every kept source scalar is one code unit, so `start + 1` is exact.
         assert_eq!(origins.ends, None);
@@ -387,30 +484,45 @@ mod tests {
         // NFKC maps astral U+1D400 to the BMP `A`: one folded code unit, but the
         // source scalar is two, so the end map is what keeps a span off a lone
         // surrogate.
-        let origins = fold_origins_to_utf16("𝐀", "A", &[0]);
+        let origins = fold_origins_to_utf16("𝐀", "A", &[0], None);
         assert_eq!(origins.starts, vec![0]);
         assert_eq!(origins.ends, Some(vec![2]));
 
         // NFKC expands `ﬁ` to `fi`: two folded code units, one BMP source.
-        let origins = fold_origins_to_utf16("ﬁ", "fi", &[0, 0]);
+        let origins = fold_origins_to_utf16("ﬁ", "fi", &[0, 0], None);
         assert_eq!(origins.starts, vec![0, 0]);
         assert_eq!(origins.ends, None);
 
         // An astral source scalar after BMP ones backfills their ends before
         // carrying the astral range.
-        let origins = fold_origins_to_utf16("x𝐀", "xA", &[0, 1]);
+        let origins = fold_origins_to_utf16("x𝐀", "xA", &[0, 1], None);
         assert_eq!(origins.starts, vec![0, 1]);
         assert_eq!(origins.ends, Some(vec![1, 3]));
 
         // ASCII fast path, including past-end clamping.
         assert_eq!(
-            fold_origins_to_utf16("a\tb", "ab", &[0, 2]).starts,
+            fold_origins_to_utf16("a\tb", "ab", &[0, 2], None).starts,
             vec![0, 2]
         );
         assert_eq!(
-            fold_origins_to_utf16("ab", "ab", &[0, 5]).starts,
+            fold_origins_to_utf16("ab", "ab", &[0, 5], None).starts,
             vec![0, 2]
         );
+    }
+
+    #[test]
+    fn a_collapsed_run_maps_to_its_whole_source_in_utf16() {
+        // `a  b` folded with `collapse_whitespace` is `a b`: the retained space
+        // covers source scalars 1..3, so its folded code unit ends at 3.
+        let origins = fold_origins_to_utf16("a  b", "a b", &[0, 1, 3], Some(&[1, 3, 4]));
+        assert_eq!(origins.starts, vec![0, 1, 3]);
+        assert_eq!(origins.ends, Some(vec![1, 3, 4]));
+
+        // With an astral scalar before the run, every entry moves into UTF-16
+        // space: the emoji is two code units, so the run starts after them.
+        let origins = fold_origins_to_utf16("🔐  b", "🔐 b", &[0, 1, 3], Some(&[1, 3, 4]));
+        assert_eq!(origins.starts, vec![0, 0, 2, 4]);
+        assert_eq!(origins.ends, Some(vec![2, 2, 4, 5]));
     }
 
     #[test]

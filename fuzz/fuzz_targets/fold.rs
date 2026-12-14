@@ -27,6 +27,14 @@
 //!   one below it is `MaxCharsExceeded`, never a silently truncated string —
 //!   including on the NFKC expansion lane (`U+FDFA` and friends), which is the
 //!   bomb the cap exists for.
+//! * `fold_with_options` obeys the same map invariants, adds `origin_ends`
+//!   (present only when a whitespace run collapsed: same length as `origins`,
+//!   non-decreasing, and `origins[k] < origin_ends[k] <= original chars`), and
+//!   maps a span with `(origins[start], origin_ends[end - 1] or
+//!   origins[end - 1] + 1)` onto a non-empty, in-bounds, forward source span.
+//!   `compact_alnum` output holds only letters and decimal digits, `casefold`
+//!   is idempotent on its own output, and an option a mode cannot carry is
+//!   `IncompatibleOption` rather than a silently ignored flag.
 //!
 //! The decorated lane splices invisible, fullwidth, and NFKC-expanding scalars
 //! into the fuzzer's text so the non-identity paths are reached at a
@@ -38,7 +46,8 @@
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use tors::fold_impl::{
-    FoldError, Folded, Mode, StripMode, fold_with_offsets, has_visible_ink, strip_invisible,
+    FoldError, FoldMode, FoldOptions, FoldOptionsError, Folded, FoldedWithEnds, Mode, StripMode,
+    fold_with_offsets, fold_with_options, has_visible_ink, strip_invisible,
 };
 
 /// The scalars the decorated lane splices in: the invisible classes, controls,
@@ -274,8 +283,211 @@ struct FoldCase {
     decoration: Vec<u8>,
 }
 
+/// The `fold_with_options` lanes: the search-only mode, then every base mode
+/// with each compatible optional stage alone and the compatible stages together.
+fn option_lanes() -> Vec<(FoldMode, FoldOptions)> {
+    let modes: Vec<FoldMode> = all_modes().into_iter().map(FoldMode::Base).collect();
+    let stages = [
+        FoldOptions::new().with_casefold(true),
+        FoldOptions::new().with_fold_typographic(true),
+        FoldOptions::new().with_collapse_whitespace(true),
+        FoldOptions::new()
+            .with_casefold(true)
+            .with_fold_typographic(true)
+            .with_collapse_whitespace(true),
+    ];
+    let mut lanes = vec![(FoldMode::CompactAlnum, FoldOptions::new())];
+    lanes.push((
+        FoldMode::CompactAlnum,
+        FoldOptions::new().with_casefold(true),
+    ));
+    for mode in modes {
+        lanes.push((mode, FoldOptions::new()));
+        for options in stages {
+            // ascii_printable refuses the typographic stage: non-ASCII
+            // scalars are already gone before that stage could rewrite them.
+            if mode != FoldMode::Base(Mode::AsciiPrintable) || !options.fold_typographic {
+                lanes.push((mode, options));
+            }
+        }
+        if mode == FoldMode::Base(Mode::AsciiPrintable) {
+            lanes.push((
+                mode,
+                FoldOptions::new()
+                    .with_casefold(true)
+                    .with_collapse_whitespace(true),
+            ));
+        }
+    }
+    lanes
+}
+
+fn check_options_lane<'a>(
+    text: &'a str,
+    mode: FoldMode,
+    options: &FoldOptions,
+) -> FoldedWithEnds<'a> {
+    let Ok(folded) = fold_with_options(text, mode, options) else {
+        panic!("{mode:?} with {options:?} refused a legal call on {text:?}");
+    };
+    let original_chars = text.chars().count();
+    assert_eq!(
+        folded.chars,
+        folded.text.chars().count(),
+        "chars disagrees with the folded text"
+    );
+    if mode == FoldMode::CompactAlnum {
+        for c in folded.text.chars() {
+            // Every ASCII letter and digit is in the kept set, so a surviving
+            // ASCII scalar that is neither is a real leak; whitespace is never
+            // a letter or decimal digit.
+            assert!(
+                !c.is_ascii() || c.is_ascii_alphanumeric(),
+                "compact_alnum kept the ASCII non-alphanumeric {c:?}"
+            );
+            assert!(!c.is_whitespace(), "compact_alnum kept whitespace {c:?}");
+        }
+    }
+    match (&folded.origins, &folded.origin_ends) {
+        (None, _) => {
+            assert_eq!(
+                folded.text.as_ref(),
+                text,
+                "an offset-free fold returned a different text without a map"
+            );
+            assert!(
+                folded.origin_ends.is_none(),
+                "origin_ends needs an origins map"
+            );
+        }
+        (Some(origins), ends) => {
+            assert_eq!(
+                origins.len(),
+                folded.chars,
+                "origins must have one entry per folded character"
+            );
+            let mut previous = 0usize;
+            for (position, &origin) in origins.iter().enumerate() {
+                assert!(
+                    origin < original_chars,
+                    "origins[{position}] = {origin} is out of the original text"
+                );
+                assert!(
+                    position == 0 || origin >= previous,
+                    "origins is not non-decreasing at {position}: {origin} < {previous}"
+                );
+                previous = origin;
+            }
+            if let Some(ends) = ends {
+                assert_eq!(
+                    ends.len(),
+                    folded.chars,
+                    "origin_ends must have one entry per folded character"
+                );
+                let mut previous_end = 0usize;
+                for (position, (&origin, &end)) in origins.iter().zip(ends).enumerate() {
+                    assert!(
+                        origin < end,
+                        "origin_ends[{position}] = {end} does not end after {origin}"
+                    );
+                    assert!(
+                        end <= original_chars,
+                        "origin_ends[{position}] = {end} is out of the original text"
+                    );
+                    assert!(
+                        position == 0 || end >= previous_end,
+                        "origin_ends is not non-decreasing at {position}"
+                    );
+                    previous_end = end;
+                }
+            }
+        }
+    }
+    folded
+}
+
+/// The `unfold_spans` arithmetic over the option lane's two maps: every
+/// non-empty folded span maps to a non-empty, in-bounds, forward source span.
+fn check_options_unfold(folded: &FoldedWithEnds<'_>, text: &str) {
+    let Some(origins) = folded.origins.as_deref() else {
+        return;
+    };
+    let chars = folded.chars;
+    let original_chars = text.chars().count();
+    let mut previous_start = 0usize;
+    for start in 0..chars {
+        for end in [start + 1, chars] {
+            let source_end = folded
+                .origin_ends
+                .as_deref()
+                .map_or(origins[end - 1] + 1, |ends| ends[end - 1]);
+            let mapped = (origins[start], source_end);
+            assert!(
+                mapped.0 < mapped.1,
+                "folded span ({start}, {end}) unfolded to an empty span {mapped:?}"
+            );
+            assert!(
+                mapped.1 <= original_chars,
+                "folded span ({start}, {end}) unfolded past the original text: {mapped:?}"
+            );
+            assert!(
+                mapped.0 >= previous_start,
+                "unfolded starts are not non-decreasing at ({start}, {end})"
+            );
+        }
+        previous_start = origins[start];
+    }
+}
+
+fn run_options(text: &str) {
+    for (mode, options) in option_lanes() {
+        let folded = check_options_lane(text, mode, &options);
+        check_options_unfold(&folded, text);
+        // `max_chars` is exact over the final output, which is what the
+        // optional stages can grow or shrink.
+        let chars = folded.chars;
+        assert!(
+            fold_with_options(text, mode, &options.with_max_chars(Some(chars))).is_ok(),
+            "max_chars equal to the folded length refused on {text:?}"
+        );
+        if chars > 0 {
+            assert!(
+                matches!(
+                    fold_with_options(text, mode, &options.with_max_chars(Some(chars - 1))),
+                    Err(FoldOptionsError::Legacy(FoldError::MaxCharsExceeded { .. }))
+                ),
+                "a cap below the folded length did not refuse on {text:?}"
+            );
+        }
+    }
+    // An option the mode cannot carry is refused, never silently ignored.
+    for options in [
+        FoldOptions::new().with_fold_typographic(true),
+        FoldOptions::new().with_collapse_whitespace(true),
+        FoldOptions::new().with_fold_fullstop(true),
+    ] {
+        assert!(
+            matches!(
+                fold_with_options(text, FoldMode::CompactAlnum, &options),
+                Err(FoldOptionsError::IncompatibleOption { .. })
+            ),
+            "compact_alnum accepted an incompatible option on {text:?}"
+        );
+    }
+    assert!(matches!(
+        fold_with_options(
+            text,
+            FoldMode::Base(Mode::AsciiPrintable),
+            &FoldOptions::new().with_fold_typographic(true)
+        ),
+        Err(FoldOptionsError::IncompatibleOption { .. })
+    ));
+}
+
 fuzz_target!(|case: FoldCase| {
     run_all(&case.text);
+    run_options(&case.text);
     let decorated = decorate(&case.text, &case.decoration);
     run_all(&decorated);
+    run_options(&decorated);
 });

@@ -250,8 +250,8 @@ export function originsOf(document: JsonObject, operation: string): readonly num
 
 /**
  * The fold-end map `document` holds at `origin_ends`, or `null` when the module omitted
- * it (every kept source scalar is one UTF-16 code unit wide, so `origins[k] + 1` is the
- * end).
+ * it because `origins[k] + 1` is exact for every entry. Astral source scalars and
+ * collapsed multi-scalar whitespace runs are the two cases that need the end map.
  */
 export function originEndsOf(document: JsonObject, operation: string): readonly number[] | null {
   const value = document["origin_ends"];

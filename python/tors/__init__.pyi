@@ -19,6 +19,9 @@ from ._types import (
     FoldMode as FoldMode,
 )
 from ._types import (
+    FoldWithOffsetsMode as FoldWithOffsetsMode,
+)
+from ._types import (
     GroundingReport as GroundingReport,
 )
 from ._types import (
@@ -540,8 +543,14 @@ LOG_RULES_ALL: tuple[LogRuleName, ...]
 #                            (dropping renderless expansions), folds the
 #                            Turkish dotted/dotless I (U+0130/U+0131) to "i",
 #                            and folds U+3002 like "nfkc_invisible".
+#   "compact_alnum"          (FoldWithOffsetsMode only, not redactor FoldMode)
+#                            separate non-normalizing search mode keeping only
+#                            Unicode letters (Lu|Ll|Lt|Lm|Lo) and decimal
+#                            digits (Nd) in input order; performs no NFKC
+#                            normalization (fullwidth ＡＢＣ stays fullwidth
+#                            and Nl Roman numerals like Ⅰ are dropped).
 class FoldedText:
-    """A folded text plus its offset map back to the source string.
+    """A folded text plus its offset maps back to the source string.
 
     Produced by ``fold_with_offsets``; frozen and not constructible.
     ``origins`` is a fresh list on each access (built in GIL-yielding chunks
@@ -550,6 +559,10 @@ class FoldedText:
     source indices) or when ``with_offsets=False`` was requested. A
     surrogate-bearing input carries the 1:1 map when offsets are requested:
     its text is a fresh string, never the argument.
+    ``origin_ends`` is the whitespace-collapse companion: a fresh list, entry
+    for entry with ``origins``, or ``None`` when every output character covers
+    exactly its ``origins`` entry (nothing collapsed across several scalars)
+    or when ``with_offsets=False`` was requested.
     """
 
     @property
@@ -558,6 +571,8 @@ class FoldedText:
     def text(self) -> str: ...
     @property
     def origins(self) -> list[int] | None: ...
+    @property
+    def origin_ends(self) -> list[int] | None: ...
     def __init__(self) -> NoReturn: ...
 
 # True iff the text holds a scalar that renders as something other than
@@ -579,29 +594,50 @@ def strip_invisible(
 # character's source index in .origins. fold_fullstop=None resolves to
 # True for the NFKC modes ("nfkc_invisible", "nfkc_default_ignorable",
 # "nfkc_renderless") and False for every other mode; passing True explicitly
-# with a non-NFKC mode raises ValueError. max_chars bounds the folded output's
-# character count and raises ValueError at the cap (checked inside the
-# per-scalar NFKC expansion loop, so an 18x U+FDFA expansion aborts instead of
-# being materialized). Pure-ASCII input that the mode drops nothing from reuses
+# with a mode that does not own it raises ValueError.
+# Three optional stage flags run after a base mode's filtering and (for the
+# NFKC modes) normalization, in order: fold_typographic (unambiguous dashes
+# and quotes), casefold (Unicode default full case folding), and
+# collapse_whitespace (Python-whitespace runs to one ASCII space, without
+# trimming). compact_alnum is a separate non-normalizing search mode rather
+# than a composable stage: it does not NFKC-normalize fullwidth letters or
+# Roman numerals, allows casefold (filtering letters and decimal digits after
+# casefold so İ's combining dot is dropped), and refuses fold_fullstop,
+# fold_typographic, and collapse_whitespace. An option the mode cannot carry
+# raises ValueError with .kind == "refused".
+# max_chars bounds the folded output's character count and raises ValueError
+# with .kind == "char_limit_exceeded" at the cap (checked before every emitted
+# scalar, including inside the per-scalar NFKC expansion loop, so an 18x
+# U+FDFA expansion aborts instead of being materialized). Pure-ASCII input that
+# the mode drops nothing from reuses
 # the argument as .text (.text is text, .origins is None). A lone surrogate is
 # neutralized 1:1 to U+FFFD and classified non-printable: the renderless/ascii
 # modes drop it, the remaining modes keep the replacement, .text is never the
 # surrogate-bearing argument, and requested origins carry the exact 1:1 map.
+# A collapsed whitespace run spanning several scalars extends its output
+# character's entry in .origin_ends, which unfold_spans reads to map the run's
+# span onto the whole source run.
 def fold_with_offsets(
     text: str,
+    mode: FoldWithOffsetsMode = "nfkc_invisible",
     *,
-    mode: FoldMode = "nfkc_invisible",
     fold_fullstop: bool | None = None,
     max_chars: int | None = None,
     with_offsets: bool = True,
+    casefold: bool = False,
+    collapse_whitespace: bool = False,
+    fold_typographic: bool = False,
 ) -> FoldedText: ...
 # Maps spans found in folded.text back to spans in folded.original,
 # accepting (start, end) tuples and {"start": int, "end": int, ...}
 # dicts (extra keys preserved). Spans must be non-empty (start < end) and
-# inside the folded text; batches are capped at 2,000,000 spans
-# (ValueError past the ceiling). Spans pass through unchanged whenever
-# .origins is None (identity or with_offsets=False), so source-coordinate
-# callers must request offsets. Anything else in the sequence is a
+# inside the folded text, with integer coordinates (bool is a TypeError);
+# batches are capped at 2,000,000 spans (ValueError past the ceiling).
+# Spans pass through unchanged for an identity fold (or a 1:1
+# neutralized-surrogate copy that kept every scalar unchanged): a fold made
+# with with_offsets=False that changed the text has no map, so this raises
+# ValueError with .kind == "refused" rather than returning coordinates that
+# point at the wrong source text. Anything else in the sequence is a
 # TypeError. Mapping runs detached under py.detach, with GIL-yielding
 # chunks across large input/output batches.
 def unfold_spans(folded: FoldedText, spans: Sequence[Any]) -> list[Any]: ...
