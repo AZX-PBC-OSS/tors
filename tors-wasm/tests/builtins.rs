@@ -112,6 +112,32 @@ fn secret_hyphen_left_boundary_reports_spans_after_the_hyphen_and_blocks_undersc
 }
 
 #[test]
+fn secret_guarded_gateway_bands_match_random_tails_and_leave_slugs_alone() {
+    for head in ["w-", "wa-"] {
+        let token = format!("{head}{}", "aA1z".repeat(8));
+        let scrubbed = core::scrub_secrets(&token, None, Some("")).expect("default rules");
+        assert!(scrubbed.starts_with(&format!("{head}~")), "{scrubbed}");
+        let report =
+            json(&core::scrub_secrets_report_json(&token, None, Some("")).expect("default rules"));
+        assert_eq!(report["spans"].as_array().expect("spans").len(), 1);
+        assert_eq!(report["spans"][0]["type"], "minted_token");
+        assert_eq!(report["text"], scrubbed);
+    }
+    for slug in [
+        "wa-north-west-energy-rfp-2026-annual",
+        "wa-State-Department-Of-Ecology-2026",
+        "wa-WashingtonStateDeptOfEcologyWaAb",
+        "wa-550E8400-e29B-41D4-A716-446655440000",
+        "w-0123456789abcdef0123456789abcdef",
+    ] {
+        assert_eq!(
+            core::scrub_secrets(slug, None, Some("")).expect("default rules"),
+            slug
+        );
+    }
+}
+
+#[test]
 fn secret_rule_errors_are_coded() {
     for (rules, expected) in [
         (r#"["no_such_rule"]"#, ErrorCode::InvalidRule),

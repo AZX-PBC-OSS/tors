@@ -3054,7 +3054,9 @@ def reference_scrub_log_text_once(
 # The vendor rows are one table, the same shape the Rust scanners consume
 # from `pii_impl::KeyGrammar`: a head plus a tail spec (`run` = a maximal
 # class run with a minimum, `split` = an exact-width part, a delimiter,
-# then a maximal part with a minimum). The bespoke arms below the table are
+# then a maximal part with a minimum, `guarded` = a maximal run with a
+# minimum plus the urlsafe guard below, and an optional legacy width past
+# which the guard does not apply). The bespoke arms below the table are
 # the grammars that need their own shape (Slack's section grammar, the
 # `gh?_` base62 lanes, the opt-in bare 40-hex class, and the fused PEM
 # span).
@@ -3097,7 +3099,8 @@ _SECRET_VENDOR_ROWS: tuple[tuple[str, tuple[object, ...], bool], ...] = (
     ("whsk_", ("run", "whsk", 24), True),
     ("wk-", ("run", "key", 20), False),
     ("wd-", ("run", "key", 43), False),
-    ("w-", ("run", "key", 43), False),
+    ("w-", ("guarded", "key", 32, 43), False),
+    ("wa-", ("guarded", "key", 32, None), False),
     ("cn-", ("split", 12, ".", 43, "key", "key"), False),
     ("cn-", ("run", "key", 20), False),
     ("xai-", ("run", "key", 20), False),
@@ -3142,12 +3145,73 @@ def _secret_run_end(s: str, at: int, alphabet: frozenset[str]) -> int:
     return end
 
 
+def _secret_is_canonical_uuid(tail: str) -> bool:
+    """A canonical `8-4-4-4-12` ASCII-hex UUID of its own, case-insensitive:
+    the shape `pii_impl::is_canonical_uuid` accepts on a bare tail."""
+    if len(tail) != 36:
+        return False
+    return all(
+        ch == "-" if i in (8, 13, 18, 23) else ch in _SECRET_HEX
+        for i, ch in enumerate(tail)
+    )
+
+
+def _secret_is_urlsafe_token_tail(tail: str) -> bool:
+    """The urlsafe guard on a maximal key-charset tail, the twin of
+    `pii_impl::is_urlsafe_token_tail`: a random-bearing credential, not a
+    slug, hex digest, UUID, Title-Case heading, or CamelCase name. The UUID
+    shape check is fixed-width; the other conditions read one pass."""
+    all_hex = True
+    has_digit = False
+    has_upper_pair = False
+    prev_upper = False
+    seg_lower = False
+    seg_inner_upper = False
+    seg_first = True
+    mixed_segment = False
+    for ch in tail:
+        if ch in "-_":
+            mixed_segment = mixed_segment or (seg_lower and seg_inner_upper)
+            seg_lower = False
+            seg_inner_upper = False
+            seg_first = True
+            prev_upper = False
+            all_hex = False
+            continue
+        all_hex = all_hex and ch in _SECRET_HEX
+        has_digit = has_digit or ch in _SECRET_DIGITS
+        upper = ch in _SECRET_UPPER
+        has_upper_pair = has_upper_pair or (prev_upper and upper)
+        prev_upper = upper
+        if ch in _SECRET_LOWER:
+            seg_lower = True
+        elif upper and not seg_first:
+            seg_inner_upper = True
+        seg_first = False
+    mixed_segment = mixed_segment or (seg_lower and seg_inner_upper)
+    return (
+        not all_hex
+        and not _secret_is_canonical_uuid(tail)
+        and mixed_segment
+        and (has_digit or has_upper_pair)
+    )
+
+
 def _secret_row_match_end(s: str, at: int, spec: tuple[object, ...]) -> int | None:
     """One vendor row's tail end at ``at``, or None."""
     if spec[0] == "run":
         _, cls, minimum = spec
         end = _secret_run_end(s, at, _secret_class(cls))  # type: ignore[arg-type]
         return end if end - at >= minimum else None  # type: ignore[operator]
+    if spec[0] == "guarded":
+        _, cls, minimum, unconditional = spec
+        end = _secret_run_end(s, at, _secret_class(cls))  # type: ignore[arg-type]
+        width = end - at
+        if width < minimum:  # type: ignore[operator]
+            return None
+        if unconditional is not None and width >= unconditional:  # type: ignore[operator]
+            return end
+        return end if _secret_is_urlsafe_token_tail(s[at:end]) else None
     _, width, delim, minimum, first, second = spec
     j = _secret_run_end(s, at, _secret_class(first))  # type: ignore[arg-type]
     if j - at != width or j >= len(s) or s[j] != delim:
@@ -3315,6 +3379,9 @@ def _secret_tokens_mask(
 
 _SECRET_GITHUB_PREFIXES = ("ghp_", "gho_", "ghu_", "ghs_", "ghr_")
 _SECRET_HEX = frozenset("0123456789abcdefABCDEF")
+_SECRET_DIGITS = frozenset("0123456789")
+_SECRET_UPPER = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+_SECRET_LOWER = frozenset("abcdefghijklmnopqrstuvwxyz")
 _SECRET_OCTAL = frozenset("01234567")
 _SECRET_B62 = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"

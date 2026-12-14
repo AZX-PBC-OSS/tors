@@ -748,6 +748,21 @@ _CORPUS: list[str] = [
     f"-wk-{'a' * 20}",
     f"-wd-{'a' * 43}",
     f"-w-{'a' * 43}",
+    # The guarded minted gateway bands: a random-shaped 32-char tail fires
+    # at both heads on a clean boundary, its slug-shaped counterparts stay
+    # identity, and the hyphen boundary keeps both heads out.
+    "w-" + "aA1z" * 8,
+    "wa-" + "aA1z" * 8,
+    "w-AbCdEf0123456789_GhIjKlMnOpQrStUv",
+    "wa-AbCdEf0123456789_GhIjKlMnOpQrStUv",
+    "w-north-west-energy-rfp-2026-annual-report-final",
+    "wa-north-west-energy-rfp-2026-annual",
+    "wa-State-Department-Of-Ecology-2026",
+    "wa-WashingtonStateDeptOfEcologyWaAb",
+    "wa-550E8400-e29B-41D4-A716-446655440000",
+    "w-0123456789abcdef0123456789abcdef",
+    "-w-AbCdEf0123456789_GhIjKlMnOpQrStUv",
+    "-wa-AbCdEf0123456789_GhIjKlMnOpQrStUv",
     f"-xai-{'a' * 20}",
     f"-cn-{'a' * 12}.{'a' * 43}",
     f"my_{_AWS_ID}",  # underscore stays blocked
@@ -1531,8 +1546,8 @@ _CORPUS_CASES: list[str] = (
 #: pytest's collected-item count no longer proves that no case was dropped, so
 #: each loop asserts its executed total against the count this file had when
 #: every vector was its own item.
-_CORPUS_CASE_COUNT = 15_214
-_RULE_LANE_COUNT = 39  # 15,214 x 39 = 593,346 (lane, text) pairs
+_CORPUS_CASE_COUNT = 15_226
+_RULE_LANE_COUNT = 39  # 15,226 x 39 = 593,814 (lane, text) pairs
 _SWEEP_TEXT_COUNT = 67_200
 _QUOTE_SWEEP_TEXT_COUNT = 635
 _OAUTH_ESCAPE_SWEEP_TEXT_COUNT = 29_524

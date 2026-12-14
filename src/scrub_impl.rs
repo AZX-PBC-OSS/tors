@@ -8530,6 +8530,33 @@ mod tests {
     }
 
     #[test]
+    fn the_minted_gateway_tokens_compose_and_survive_the_log_secret_lane() {
+        // The composition contract for the guarded `w-`/`wa-` bands: a
+        // `scrub_secrets` match becomes `<head>~<12 lowercase hex>`, and that
+        // already-redacted form passes the log secret lane verbatim, while a
+        // value lane keeps it rather than masking it again.
+        for head in ["w-", "wa-"] {
+            let raw = format!("{head}{}", "aA1z".repeat(8));
+            let token =
+                crate::secret_impl::scrub_secrets(&raw, crate::secret_impl::SecretRules::ALL, "")
+                    .into_owned();
+            assert!(
+                token.starts_with(head) && token.len() == head.len() + 1 + 12,
+                "{token}"
+            );
+            assert!(crate::secret_impl::is_secret_correlation_token(&token));
+            // The log lane masks the raw value and leaves the composed form.
+            assert_eq!(scrub(&raw, RuleSet::SECRET_TOKENS), "***");
+            assert_eq!(scrub(&token, RuleSet::SECRET_TOKENS), token);
+            assert_eq!(scrub(&token, RuleSet::ALL), token);
+            // A value lane preserves it too: the composing caller keeps its
+            // correlation id across both chains.
+            let composed = format!("password={token}");
+            assert_eq!(scrub(&composed, RuleSet::ALL), composed);
+        }
+    }
+
+    #[test]
     fn a_mask_that_is_already_a_composed_token_is_preserved_by_every_value_lane() {
         // The composition contract: a value that is exactly one
         // `scrub_secrets` token is already redacted, so no value-masking rule

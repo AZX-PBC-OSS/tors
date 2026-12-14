@@ -48,7 +48,8 @@ telemetry-safety module, pinned byte-identical to it at ``salt=""``):
   GitLab's documented token-prefix set (``glpat-``/``glagent-``/
   ``glsoat-``/``glrtr-``/``glcbt-``/``glptt-``/``glimt-``/``gloas-``/
   ``glft-``/``gldt-``/``glrt-``), the minted ``azxdev_``/``wd-``/``w-``/
-  ``cn-`` shapes (the Cennan segmented ``cn-<12>.<43+>`` pair included),
+  ``wa-`` shapes (the ``w-``/``wa-`` bands urlsafe-guarded, and the
+  Cennan segmented ``cn-<12>.<43+>`` pair included),
   the major-service vendor grammars (Airtable ``pat<14>.<64+ hex>``,
   SendGrid ``SG.<22>.<43+>``, Standard Webhooks/Stripe
   ``whsec_``/``whsk_``, Hugging Face ``hf_``, Groq ``gsk_``, npm
@@ -273,6 +274,7 @@ _PREFIX_FAMILY = {
     "azxdev_": "minted",
     "wd-": "minted",
     "w-": "minted",
+    "wa-": "minted",
     "cn-": "minted",
     "pat": "airtable",
     "SG.": "sendgrid",
@@ -309,8 +311,9 @@ _JWT = (
 # The family table as the contract states it: (whole synthetic key, the
 # token's verbatim family prefix). Lengths at each family's own minimum
 # or a realistic multiple: ghp_ at exactly 36, AIza at exactly 35, the
-# minted shapes at their exact tails (azxdev_ 20, wd- 43, w- 43, cn- 20),
-# github_pat_ at its 22 floor, the sk- families at 20-plus.
+# minted shapes at their exact tails (azxdev_ 20, wd- 43, w- 32 and 43,
+# wa- 32 and 43, cn- 20), github_pat_ at its 22 floor, the sk- families at
+# 20-plus.
 _OPENAI = "sk-" + _key_tail(48)
 _KEY_VECTORS: tuple[tuple[str, str], ...] = (
     (_OPENAI, "sk-"),
@@ -345,6 +348,15 @@ _KEY_VECTORS: tuple[tuple[str, str], ...] = (
     ("azxdev_" + _key_tail(20), "azxdev_"),
     ("wd-" + _key_tail(43), "wd-"),
     ("w-" + _key_tail(43), "w-"),
+    # The minted gateway bands: the guarded 32..=42 `w-` band and every
+    # `wa-` width, including the 33-char issued-token example and a
+    # realistic 32-char `secrets.token_urlsafe(24)`.
+    ("w-" + _key_tail(32), "w-"),
+    ("wa-" + _key_tail(32), "wa-"),
+    ("w-AbCdEf0123456789_GhIjKlMnOpQrStUv", "w-"),
+    ("wa-AbCdEf0123456789_GhIjKlMnOpQrStUv", "wa-"),
+    ("wa-" + _key_tail(43), "wa-"),
+    ("w-Xq7rT2pL9vB4nM8kZ1sD6fG3hJ5cW0aE", "w-"),
     ("cn-" + _key_tail(20), "cn-"),
     (_JWT, "Bearer"),
     (_AKIA, "AKIA"),
@@ -393,7 +405,22 @@ _KEY_NON_MATCHES: tuple[tuple[str, str], ...] = (
     ("github-pat-one-under", "github_pat_" + _key_tail(21)),
     ("azxdev-one-under", "azxdev_" + _key_tail(19)),
     ("wd-one-under", "wd-" + _key_tail(42)),
-    ("w-one-under", "w-" + _key_tail(42)),
+    ("w-one-under", "w-" + _key_tail(31)),
+    ("wa-one-under", "wa-" + _key_tail(31)),
+    # The urlsafe guard's negatives at the newly guarded widths: kebab
+    # slugs (lowercase and Title-Case), a CamelCase identifier, an ISO
+    # timestamp, a mixed-case UUID, a 32-hex digest, a 43+ `wa-` slug, and
+    # a left-hyphenated head all stay identity.
+    ("wa-lowercase-kebab", "wa-north-west-energy-rfp-2026-annual"),
+    ("w-short-lowercase-kebab", "w-2026-annual-report"),
+    ("wa-titlecase-kebab", "wa-State-Department-Of-Ecology-2026"),
+    ("w-titlecase-kebab", "w-Project-Alpha-Deployment-Cfg-001"),
+    ("wa-camelcase", "wa-WashingtonStateDeptOfEcologyWaAb"),
+    ("wa-legacy-width-kebab", "wa-north-west-energy-rfp-2026-annual-report-final"),
+    ("w-iso-timestamp", "w-2026-12-13T10-20-30Z-utc-stamp-1"),
+    ("wa-mixed-case-uuid", "wa-550E8400-e29B-41D4-A716-446655440000"),
+    ("w-hex-digest", "w-0123456789abcdef0123456789abcdef"),
+    ("wa-left-hyphenated", "foo-wa-AbCdEf0123456789_GhIjKlMnOpQrStUv"),
     ("cn-one-under", "cn-" + _key_tail(19)),
     ("fw-one-under", "fw-" + _key_tail(19)),
     ("ak-one-under", "ak-" + _key_tail(19)),
@@ -2518,7 +2545,7 @@ def _family_token_prefix(family: str, matched: str) -> str:
             "glffct-",
             "_gitlab_session=",
         ),
-        "minted": ("azxdev_", "wd-", "w-", "cn-"),
+        "minted": ("azxdev_", "wd-", "w-", "wa-", "cn-"),
         "jwt": ("Bearer",),
         "aws": (),
         "xai": ("xai-",),

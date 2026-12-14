@@ -107,7 +107,9 @@
 //!   of GitLab's documented token overview plus the `_gitlab_session=`
 //!   cookie marker (20+; the cookie on the Azure alphabet), the minted
 //!   shapes
-//!   `azxdev_` (20+), `wd-` (43+), `w-` (43+),
+//!   `azxdev_` (20+), `wd-` (43+), `w-` (the legacy unconditional 43+
+//!   run plus a 32..=42 urlsafe-guarded band), `wa-` (32+, urlsafe-guarded
+//!   at every width),
 //!   `cn-` (the legacy 20+ run and the first-party Cennan segmented
 //!   `cn-<12>.<43+>` grammar; `KeyFamily::Minted` is frozen at that
 //!   pair), MARKER-SCOPED JWTs — `Bearer eyJ` plus three maximal
@@ -171,11 +173,11 @@
 //!   unambiguous vendor prefixes (`allows_hyphen_left: true`) and Slack,
 //!   so hyphen-joined labels and flags (`-AKIA…`, `build-hf_…`) scrub
 //!   cleanly, while short 1–3 lowercase hyphenated heads (`sk-`, `xai-`,
-//!   `ak-`, `wk-`, `fw-`, `cn-`, `wd-`, `w-`) and `Bearer` JWTs require a
-//!   non-hyphen clean boundary so ordinary kebab-case identifiers never
-//!   false-positive; and the tail run is MAXIMAL, so a key glued to
-//!   further charset material is one long key, over-redaction in the safe
-//!   direction.
+//!   `ak-`, `wk-`, `fw-`, `cn-`, `wd-`, `w-`, `wa-`) and `Bearer` JWTs
+//!   require a non-hyphen clean boundary so ordinary kebab-case
+//!   identifiers never false-positive; and the tail run is MAXIMAL, so a
+//!   key glued to further charset material is one long key, over-redaction
+//!   in the safe direction.
 //! * **Pass order** — the keys substitution over the whole string FIRST,
 //!   then the email substitution over its result, then the ONE opt-in
 //!   structured pass (`iban` → `credit_card` → `us_ssn` → `ipv4`, skip when
@@ -1282,23 +1284,40 @@ fn canonical_uuid_end_at(text: &str, start: usize) -> Option<usize> {
     if bytes.get(end).is_some_and(u8::is_ascii_alphanumeric) {
         return None;
     }
+    is_canonical_uuid(&bytes[start..end]).then_some(end)
+}
+
+/// Whether `tail` is exactly one canonical UUID spelling: [`UUID_LEN`]
+/// bytes, ASCII hyphens at the four fixed group boundaries, ASCII hex
+/// everywhere else, in either case. [`canonical_uuid_end_at`] on a bounded
+/// window and the urlsafe token guard ([`is_urlsafe_token_tail`]) on a bare
+/// tail share [`is_canonical_uuid_byte`], so the two cannot disagree about
+/// the shape.
+fn is_canonical_uuid(tail: &[u8]) -> bool {
+    if tail.len() != UUID_LEN {
+        return false;
+    }
     // The four fixed hyphen positions reject almost every candidate in
     // 1-4 byte loads, before the 36-byte group walk: when the pass-wide guard
     // finds possible UUID material, this can run on every Nd digit of an
     // un-plussed run, so the ordinary digit-group case must not pay for the
     // full spelling.
-    if bytes[start + 8] != b'-'
-        || bytes[start + 13] != b'-'
-        || bytes[start + 18] != b'-'
-        || bytes[start + 23] != b'-'
-    {
-        return None;
+    if tail[8] != b'-' || tail[13] != b'-' || tail[18] != b'-' || tail[23] != b'-' {
+        return false;
     }
-    bytes[start..end]
-        .iter()
+    tail.iter()
         .enumerate()
-        .all(|(i, &b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
-        .then_some(end)
+        .all(|(i, &b)| is_canonical_uuid_byte(i, b))
+}
+
+/// Whether byte `b` at `index` belongs in a canonical UUID's fixed shape.
+#[inline]
+fn is_canonical_uuid_byte(index: usize, b: u8) -> bool {
+    if matches!(index, 8 | 13 | 18 | 23) {
+        b == b'-'
+    } else {
+        b.is_ascii_hexdigit()
+    }
 }
 
 /// The end offset of a canonical UUID covering `off` whose own start is
@@ -1875,13 +1894,24 @@ fn tail_predicate(class: KeyTailClass) -> fn(u8) -> bool {
 }
 
 /// The tail shape one grammar scans after its literal head. Every vendor
-/// grammar is one of these two shapes; nothing else is expressible, so a
+/// grammar is one of these shapes; nothing else is expressible, so a
 /// new family cannot smuggle in a backtracking pattern.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum KeyTail {
     /// One maximal run over `class`, at least `min` bytes wide (a shorter
     /// run is the near-miss refusal).
     Run { class: KeyTailClass, min: usize },
+    /// One maximal run over `class`, at least `min` bytes wide, accepted
+    /// only when [`is_urlsafe_token_tail`] admits it — except at
+    /// `unconditional_min` bytes and wider, where the run is trusted
+    /// outright. That exception is the legacy `w-` band: a 43+-byte run
+    /// matched before the guard existed and must keep matching whatever
+    /// it spells. `None` guards every width (the `wa-` band).
+    GuardedRun {
+        class: KeyTailClass,
+        min: usize,
+        unconditional_min: Option<usize>,
+    },
     /// Two maximal runs joined by exactly one `delim` byte: the first is
     /// EXACTLY `first_width` wide (the vendor pins that segment's width),
     /// the second at least `second_min`.
@@ -1942,6 +1972,68 @@ fn tail_run(bytes: &[u8], at: usize, class: KeyTailClass) -> usize {
     tail_run_bounded(bytes, at, class, usize::MAX)
 }
 
+/// Whether a maximal key-charset tail is a random-bearing urlsafe
+/// credential rather than a human-authored identifier. The guard keeps a
+/// 32..=42-byte `w-` tail and every `wa-` tail from eating kebab-case
+/// slugs, hex digests, UUIDs, Title-Case headings, and CamelCase names.
+/// One pass, no allocation, O(tail.len()), and all four conditions read
+/// the same walk:
+///
+/// 1. not all ASCII hex (an MD5/SHA digest);
+/// 2. not a canonical `8-4-4-4-12` UUID ([`is_canonical_uuid`]);
+/// 3. splitting the tail on `-`/`_` into segments (including the whole
+///    tail as one segment when neither separator appears), some segment
+///    carries BOTH a lowercase letter (at any position in that segment)
+///    and an uppercase letter past index zero within that segment (every
+///    lowercase, uppercase, and Title-Case kebab slug lacks one, and so
+///    does an ISO timestamp);
+/// 4. some ASCII digit anywhere, or an adjacent uppercase pair (a pure
+///    CamelCase identifier has neither).
+///
+/// The `> 0` reading of condition 3 is what separates a random token's
+/// interior capitals from a Title-Case word's leading one.
+#[inline]
+fn is_urlsafe_token_tail(tail: &[u8]) -> bool {
+    let mut all_hex = true;
+    let mut has_digit = false;
+    let mut has_upper_pair = false;
+    let mut prev_upper = false;
+    // The segment in progress: a lowercase letter, an uppercase letter
+    // past the segment's first byte, and whether the next byte opens it.
+    let mut seg_lower = false;
+    let mut seg_inner_upper = false;
+    let mut seg_first = true;
+    let mut mixed_segment = false;
+    // Track condition 2 in the same walk. Once length or a byte rules out
+    // the UUID shape, the short-circuit removes its per-byte work too.
+    let mut canonical_uuid = tail.len() == UUID_LEN;
+    for (i, &b) in tail.iter().enumerate() {
+        canonical_uuid = canonical_uuid && is_canonical_uuid_byte(i, b);
+        if matches!(b, b'-' | b'_') {
+            mixed_segment |= seg_lower && seg_inner_upper;
+            seg_lower = false;
+            seg_inner_upper = false;
+            seg_first = true;
+            prev_upper = false;
+            all_hex = false;
+            continue;
+        }
+        all_hex &= b.is_ascii_hexdigit();
+        has_digit |= b.is_ascii_digit();
+        let upper = b.is_ascii_uppercase();
+        has_upper_pair |= prev_upper && upper;
+        prev_upper = upper;
+        if b.is_ascii_lowercase() {
+            seg_lower = true;
+        } else if upper && !seg_first {
+            seg_inner_upper = true;
+        }
+        seg_first = false;
+    }
+    mixed_segment |= seg_lower && seg_inner_upper;
+    !all_hex && !canonical_uuid && mixed_segment && (has_digit || has_upper_pair)
+}
+
 /// The end offset of the tail this grammar pins at `at`, or `None` when
 /// the candidate is not the shape.
 #[inline]
@@ -1950,6 +2042,24 @@ fn tail_end(bytes: &[u8], at: usize, tail: KeyTail) -> Option<usize> {
         KeyTail::Run { class, min } => {
             let end = tail_run(bytes, at, class);
             (end - at >= min).then_some(end)
+        }
+        KeyTail::GuardedRun {
+            class,
+            min,
+            unconditional_min,
+        } => {
+            // The maximal run is resolved before the band decision: a
+            // candidate's length is its run's. `w-` pays for the guard walk
+            // only at 32..=42 bytes; `wa-` has no unconditional floor.
+            let end = tail_run(bytes, at, class);
+            let width = end - at;
+            if width < min {
+                return None;
+            }
+            if unconditional_min.is_some_and(|floor| width >= floor) {
+                return Some(end);
+            }
+            is_urlsafe_token_tail(&bytes[at..end]).then_some(end)
         }
         KeyTail::Split {
             first,
@@ -2043,7 +2153,8 @@ pub(crate) struct KeyGrammar {
     /// Whether this grammar may fire when preceded by a literal ASCII `'-'`
     /// ([`KeyLeftBoundary::Hyphen`]). True for unambiguous vendor prefixes;
     /// false for short 1–3 lowercase hyphenated heads (`sk-`, `xai-`, `ak-`,
-    /// `wk-`, `fw-`, `cn-`, `wd-`, `w-`) that collide with kebab-case prose.
+    /// `wk-`, `fw-`, `cn-`, `wd-`, `w-`, `wa-`) that collide with kebab-case
+    /// prose.
     pub allows_hyphen_left: bool,
 }
 
@@ -2544,12 +2655,30 @@ pub(crate) const KEY_GRAMMARS: &[KeyGrammar] = &[
         },
         allows_hyphen_left: false,
     },
+    // `w`/`wa`: the minted gateway tokens. `w-` keeps its legacy
+    // unconditional 43+ run and additionally admits the guarded
+    // 32..=42 band; `wa-` is guarded at every width from 32 up, so a
+    // 43+ Washington State kebab slug stays visible. Both deny a hyphen
+    // on the left (their heads collide with kebab-case prose), which is
+    // also what keeps the guard walk off every position inside a run:
+    // only a clean run start ever reaches it.
     KeyGrammar {
         head: b"w-",
         family: KeyFamily::Minted,
-        tail: KeyTail::Run {
+        tail: KeyTail::GuardedRun {
             class: KeyTailClass::Shared,
-            min: 43,
+            min: 32,
+            unconditional_min: Some(43),
+        },
+        allows_hyphen_left: false,
+    },
+    KeyGrammar {
+        head: b"wa-",
+        family: KeyFamily::Minted,
+        tail: KeyTail::GuardedRun {
+            class: KeyTailClass::Shared,
+            min: 32,
+            unconditional_min: None,
         },
         allows_hyphen_left: false,
     },
@@ -3271,8 +3400,9 @@ impl KeyLeftBoundary {
 /// Keeping `b'-'` inside [`TAIL_CLASS`] preserves maximal tails and JWT
 /// base64url segments while allowing unambiguous vendor prefixes (and Slack)
 /// to match immediately after a literal hyphen. Short 1–3 lowercase hyphenated
-/// heads (`sk-`, `xai-`, `ak-`, `wk-`, `fw-`, `cn-`, `wd-`, `w-`), `Bearer`
-/// JWTs, and bare 40-hex legacy tokens still require [`KeyLeftBoundary::Clean`].
+/// heads (`sk-`, `xai-`, `ak-`, `wk-`, `fw-`, `cn-`, `wd-`, `w-`, `wa-`),
+/// `Bearer` JWTs, and bare 40-hex legacy tokens still require
+/// [`KeyLeftBoundary::Clean`].
 #[inline]
 pub(crate) fn key_left_boundary(bytes: &[u8], pos: usize) -> KeyLeftBoundary {
     if pos == 0 {
@@ -3383,7 +3513,12 @@ fn keys_pass_filtered<'a>(
         //   fire; short lowercase hyphenated heads and `Bearer` JWTs stay out.
         // - `Blocked` (`[A-Za-z0-9_]` without carve-out): mid-token for all.
         // Linearity holds even with `Hyphen`: failed `KeyTail::Run` walks are
-        // strictly shorter than `min` (O(1)), `KeyTail::Split` bounds its
+        // strictly shorter than `min` (O(1)), a `KeyTail::GuardedRun` makes at
+        // most two linear walks over its maximal run (the run walk plus the
+        // guard pass over an in-band candidate) and only from a run start
+        // (positions inside the run are `Blocked`, and a `Hyphen` boundary
+        // skips its hyphen-denied head; an escape/CSI carve-out implies a
+        // non-tail byte, so it opens a fresh run), `KeyTail::Split` bounds its
         // first segment to `first_width + 1` bytes (O(1)), `slack_match_at`
         // only skips digit-dash runs disjoint from any later `xox?` head, and
         // `jwt_match_at` stays `Clean`-only.
@@ -4847,19 +4982,22 @@ pub fn scrub_pii_report_with_limit(
 /// rather than quietly agreeing with the table they exist to pin.
 #[cfg(test)]
 pub(crate) const HYPHEN_DENIED_HEADS: &[&[u8]] = &[
-    b"sk-", b"ak-", b"fw-", b"wk-", b"wd-", b"w-", b"cn-", b"xai-",
+    b"sk-", b"ak-", b"fw-", b"wk-", b"wd-", b"w-", b"wa-", b"cn-", b"xai-",
 ];
 
 /// A minimal valid token for `grammar`: its literal head plus `'A'` bytes
 /// (members of every [`KeyTailClass`]) at exactly the pinned width. A
 /// [`KeyTail::Split`] row gets its exact-width first segment, the
 /// delimiter and the second minimum, which keeps the two `cn-` rows
-/// (segmented vs shared-class run) mutually distinguishable.
+/// (segmented vs shared-class run) mutually distinguishable. A
+/// [`KeyTail::GuardedRun`] row gets a tail the guard accepts: all `'A'`
+/// is ASCII hex, which the guard's first condition refuses.
 #[cfg(test)]
 pub(crate) fn minimal_key_token(grammar: &KeyGrammar) -> String {
     let head = std::str::from_utf8(grammar.head).expect("table heads are ASCII");
     let tail = match grammar.tail {
         KeyTail::Run { min, .. } => "A".repeat(min),
+        KeyTail::GuardedRun { min, .. } => guarded_tail(min),
         KeyTail::Split {
             first_width,
             delim,
@@ -4873,6 +5011,17 @@ pub(crate) fn minimal_key_token(grammar: &KeyGrammar) -> String {
         ),
     };
     format!("{head}{tail}")
+}
+
+/// A tail of exactly `width` bytes the urlsafe guard accepts: a lowercase
+/// letter, a segment-internal uppercase letter, a digit, and a non-hex
+/// letter, cycling. The `'z'` is what keeps the tail off the all-hex
+/// refusal; the `'A'` past index zero is the internal uppercase; the `'1'`
+/// satisfies the digit arm.
+#[cfg(test)]
+fn guarded_tail(width: usize) -> String {
+    const CYCLE: &[u8] = b"aA1z";
+    (0..width).map(|i| CYCLE[i % CYCLE.len()] as char).collect()
 }
 
 #[cfg(test)]
@@ -5927,7 +6076,17 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
             (format!("github_pat_{}", key_tail(22)), "github_pat_"),
             (format!("azxdev_{}", key_tail(20)), "azxdev_"),
             (format!("wd-{}", key_tail(43)), "wd-"),
+            // The minted gateway bands: the legacy unconditional 43+ `w-`
+            // run, the guarded 32..=42 `w-` band, and every `wa-` width.
             (format!("w-{}", key_tail(43)), "w-"),
+            (format!("w-{}", key_tail(32)), "w-"),
+            ("w-AbCdEf0123456789_GhIjKlMnOpQrStUv".to_string(), "w-"),
+            (format!("wa-{}", key_tail(32)), "wa-"),
+            ("wa-AbCdEf0123456789_GhIjKlMnOpQrStUv".to_string(), "wa-"),
+            (format!("wa-{}", key_tail(43)), "wa-"),
+            // A realistic `secrets.token_urlsafe(24)`: exactly 32 chars,
+            // mixed case, digits, no separators.
+            ("w-Xq7rT2pL9vB4nM8kZ1sD6fG3hJ5cW0aE".to_string(), "w-"),
             (format!("cn-{}", key_tail(20)), "cn-"),
             // The Cennan segmented PAT: exactly 12 + `.` + 43+.
             (format!("cn-{}.{}", key_tail(12), key_tail(43)), "cn-"),
@@ -6012,7 +6171,23 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
             format!("github_pat_{}", key_tail(21)),
             format!("azxdev_{}", key_tail(19)),
             format!("wd-{}", key_tail(42)),
-            format!("w-{}", key_tail(42)),
+            format!("w-{}", key_tail(31)),
+            format!("wa-{}", key_tail(31)),
+            // The urlsafe guard's own negatives: kebab slugs at the 32..=42
+            // `w-` band and at every `wa-` width, a Title-Case slug, a
+            // CamelCase identifier, an ISO timestamp, a mixed-case UUID, a
+            // 32-hex digest, and a left-hyphenated head.
+            "wa-north-west-energy-rfp-2026-annual".to_string(),
+            "w-2026-annual-report".to_string(),
+            "wa-state-department-of-ecology-2026".to_string(),
+            "wa-State-Department-Of-Ecology-2026".to_string(),
+            "w-Project-Alpha-Deployment-Cfg-001".to_string(),
+            "wa-WashingtonStateDeptOfEcologyWaAb".to_string(),
+            "wa-north-west-energy-rfp-2026-annual-report-final".to_string(),
+            "w-2026-12-13T10-20-30Z-utc-stamp-1".to_string(),
+            "wa-550E8400-e29B-41D4-A716-446655440000".to_string(),
+            "w-0123456789abcdef0123456789abcdef".to_string(),
+            "foo-wa-AbCdEf0123456789_GhIjKlMnOpQrStUv".to_string(),
             format!("cn-{}", key_tail(19)),
             // The segmented Cennan grammar's own near misses: 11 and 13
             // leading chars, a 42-char secret.
@@ -6102,6 +6277,149 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
                 matches!(scrub_pii(&text, PiiRules::BOTH, ""), Cow::Borrowed(_)),
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn the_w_and_wa_bands_apply_the_guard_at_the_documented_edges() {
+        // The band is the tail's maximal-run width, and the guard is what
+        // separates a random token from a slug at that width.
+        let slug42 = "a-".repeat(21); // 42 bytes, all lowercase segments
+        assert_eq!(slug42.len(), 42);
+        for (head, tail) in [("w-", slug42.as_str()), ("wa-", slug42.as_str())] {
+            let text = format!("{head}{tail}");
+            assert!(
+                matches!(scrub_pii(&text, keys_only(), ""), Cow::Borrowed(_)),
+                "{text}"
+            );
+        }
+        // The same 42-byte width carrying a random-looking tail matches in
+        // both bands (the former `w-` 42-char negative is now a positive).
+        for head in ["w-", "wa-"] {
+            for width in [32, 42, 43] {
+                let key = format!("{head}{}", key_tail(width));
+                assert_eq!(
+                    scrub(&key, keys_only(), ""),
+                    format!("{head}~{}", digest("", &key)),
+                    "{head} at {width}"
+                );
+            }
+        }
+        // Legacy backward compatibility: a 43+ `w-` tail stays unconditional
+        // whatever it spells, while `wa-` guards that same slug away. The
+        // all-lowercase, all-hex 43-byte floor would fail the guard, so it
+        // pins the exact unconditional boundary rather than passing through it.
+        let legacy_floor = format!("w-{}", "a".repeat(43));
+        assert_eq!(
+            scrub(&legacy_floor, keys_only(), ""),
+            format!("w-~{}", digest("", &legacy_floor))
+        );
+        let legacy_slug = "north-west-energy-rfp-2026-annual-report-final";
+        let legacy = format!("w-{legacy_slug}");
+        assert_eq!(
+            scrub(&legacy, keys_only(), ""),
+            format!("w-~{}", digest("", &legacy))
+        );
+        let guarded = format!("wa-{legacy_slug}");
+        assert!(matches!(
+            scrub_pii(&guarded, keys_only(), ""),
+            Cow::Borrowed(_)
+        ));
+        // The guarded run inherits the PEM carve-out: an armor head right
+        // after a guarded tail still anchors, so the block redacts whole
+        // instead of being swallowed by the tail.
+        let pem = pem_block("RSA");
+        let with_pem = format!("wa-{}{pem}", "aA1z".repeat(8));
+        let scrubbed = scrub(&with_pem, keys_only(), "");
+        assert!(scrubbed.contains("PEM~"), "{scrubbed}");
+        assert!(!scrubbed.contains("MIIEpAIBAAKCAQEA7b"), "{scrubbed}");
+    }
+
+    /// A reproducible xorshift64 for the seeded corpus test: no randomness
+    /// crate is a dependency, and one fixed seed makes every case replayable.
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    #[test]
+    fn a_seeded_corpus_of_urlsafe_tokens_matches_and_slug_corpora_do_not() {
+        // Simulated `secrets.token_urlsafe(24)` output: exactly 32 base64url
+        // chars. The `aB1` opening guarantees the case mix and digit a real
+        // token almost always has, so the corpus does not depend on the
+        // guard's documented ~1e-5 miss on a uniform draw; the 29 random
+        // chars keep the breadth. The seed is fixed, so a recall regression
+        // turns this red rather than a rare sample turning it flaky.
+        const BASE64URL: &[u8] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..600 {
+            for head in ["w-", "wa-"] {
+                let mut tail = String::from("aB1");
+                tail.extend((0..29).map(|_| {
+                    BASE64URL[(xorshift(&mut state) % BASE64URL.len() as u64) as usize] as char
+                }));
+                let key = format!("{head}{tail}");
+                assert_eq!(
+                    scrub(&key, keys_only(), ""),
+                    format!("{head}~{}", digest("", &key)),
+                    "{key}"
+                );
+            }
+        }
+        // The slug battery: lowercase and Title-Case kebab identifiers at the
+        // guarded widths. Neither carries a segment-internal uppercase beside
+        // a lowercase letter, so neither matches.
+        const WORDS: &[&str] = &[
+            "north",
+            "west",
+            "energy",
+            "report",
+            "annual",
+            "deployment",
+            "ecology",
+        ];
+        let mut state = 0x0123_4567_89AB_CDEFu64;
+        for _ in 0..400 {
+            let mut words = Vec::new();
+            let mut width = 0usize;
+            while width < 32 {
+                let word = WORDS[(xorshift(&mut state) % WORDS.len() as u64) as usize];
+                width += word.len() + usize::from(!words.is_empty());
+                words.push(word);
+            }
+            let lower = words.join("-");
+            assert!(
+                (32..=42).contains(&lower.len()),
+                "seeded slug width {} falls outside w-'s guarded band: {lower}",
+                lower.len()
+            );
+            let title = words
+                .iter()
+                .map(|w| {
+                    let mut chars = w.chars();
+                    chars
+                        .next()
+                        .map(|f| f.to_ascii_uppercase())
+                        .into_iter()
+                        .chain(chars)
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("-");
+            for slug in [&lower, &title] {
+                for head in ["w-", "wa-"] {
+                    let text = format!("{head}{slug}");
+                    assert!(
+                        matches!(scrub_pii(&text, keys_only(), ""), Cow::Borrowed(_)),
+                        "{text}"
+                    );
+                }
+            }
         }
     }
 
@@ -6610,6 +6928,40 @@ dozjgNryP4J3jVmNHc0FKW3YtV9zZ2YwXqR8uT1aB5cDe";
         // here only if the grouping is spelled wrong.
         assert!(grammars_for_anchor(b'-').is_empty());
         assert!(grammars_for_anchor(b'B').is_empty());
+    }
+
+    #[test]
+    fn guarded_run_rows_use_shared_class_and_strict_unconditional_floor() {
+        // `is_urlsafe_token_tail` requires both lowercase and uppercase
+        // letters and rejects all-hex runs, so a non-`Shared` class (such as
+        // `Hex` or `Aws`) would make the guard unsatisfiable. Likewise an
+        // `unconditional_min <= min` would empty the guarded interval and
+        // bypass the guard for every accepted run.
+        let mut guarded_rows = 0usize;
+        for grammar in KEY_GRAMMARS {
+            if let KeyTail::GuardedRun {
+                class,
+                min,
+                unconditional_min,
+            } = grammar.tail
+            {
+                guarded_rows += 1;
+                assert_eq!(
+                    class,
+                    KeyTailClass::Shared,
+                    "guarded row {:?} must use KeyTailClass::Shared",
+                    grammar.head
+                );
+                if let Some(floor) = unconditional_min {
+                    assert!(
+                        floor > min,
+                        "guarded row {:?} has unconditional_min ({floor}) <= min ({min})",
+                        grammar.head
+                    );
+                }
+            }
+        }
+        assert!(guarded_rows > 0, "expected at least one GuardedRun row");
     }
 
     #[test]

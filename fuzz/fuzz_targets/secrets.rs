@@ -226,11 +226,13 @@ fn vclass_alphabet(class: VClass) -> &'static [u8] {
 }
 
 /// The tail shape of a canonical vendor row: one maximal run with a
-/// minimum width, or an exact-width run, one delimiter, then a second
-/// minimum-width run.
+/// minimum width, one maximal run carrying the urlsafe guard (with the
+/// legacy width past which the guard does not apply), or an exact-width
+/// run, one delimiter, then a second minimum-width run.
 #[derive(Clone, Copy)]
 enum VTail {
     Run(usize, VClass),
+    GuardedRun(usize, VClass, Option<usize>),
     Split(usize, char, usize, VClass, VClass),
 }
 
@@ -456,7 +458,12 @@ const VENDOR_ROWS: &[VRow] = &[
     },
     VRow {
         head: "w-",
-        tail: VTail::Run(43, VClass::Key),
+        tail: VTail::GuardedRun(32, VClass::Key, Some(43)),
+        allows_hyphen_left: false,
+    },
+    VRow {
+        head: "wa-",
+        tail: VTail::GuardedRun(32, VClass::Key, None),
         allows_hyphen_left: false,
     },
     VRow {
@@ -518,6 +525,17 @@ fn row_tail_end(chars: &[char], at: usize, tail: VTail) -> Option<usize> {
             let j = run_end(chars, at, class);
             (j - at >= min).then_some(j)
         }
+        VTail::GuardedRun(min, class, unconditional) => {
+            let j = run_end(chars, at, class);
+            let width = j - at;
+            if width < min {
+                return None;
+            }
+            if unconditional.is_some_and(|floor| width >= floor) {
+                return Some(j);
+            }
+            is_urlsafe_token_tail(&chars[at..j]).then_some(j)
+        }
         VTail::Split(width, delim, min, first, second) => {
             let j = run_end(chars, at, first);
             if j - at != width || chars.get(j) != Some(&delim) {
@@ -528,6 +546,57 @@ fn row_tail_end(chars: &[char], at: usize, tail: VTail) -> Option<usize> {
             (k - start >= min).then_some(k)
         }
     }
+}
+
+/// Whether `tail` is exactly a canonical `8-4-4-4-12` ASCII-hex UUID,
+/// case-insensitive: the twin of `pii_impl::is_canonical_uuid`.
+fn is_canonical_uuid_tail(tail: &[char]) -> bool {
+    tail.len() == 36
+        && [8, 13, 18, 23].iter().all(|&i| tail[i] == '-')
+        && tail
+            .iter()
+            .enumerate()
+            .all(|(i, &c)| matches!(i, 8 | 13 | 18 | 23) || is_hex(c))
+}
+
+/// The urlsafe guard on a maximal key-charset tail, the twin of
+/// `pii_impl::is_urlsafe_token_tail`: not all hex, not a canonical UUID, a
+/// segment carrying both a lowercase and a segment-internal uppercase
+/// letter, and either a digit or an adjacent uppercase pair. Linear; the UUID
+/// shape check is fixed-width.
+fn is_urlsafe_token_tail(tail: &[char]) -> bool {
+    let mut all_hex = true;
+    let mut has_digit = false;
+    let mut has_upper_pair = false;
+    let mut prev_upper = false;
+    let mut seg_lower = false;
+    let mut seg_inner_upper = false;
+    let mut seg_first = true;
+    let mut mixed_segment = false;
+    for &c in tail {
+        if matches!(c, '-' | '_') {
+            mixed_segment = mixed_segment || (seg_lower && seg_inner_upper);
+            seg_lower = false;
+            seg_inner_upper = false;
+            seg_first = true;
+            prev_upper = false;
+            all_hex = false;
+            continue;
+        }
+        all_hex = all_hex && is_hex(c);
+        has_digit = has_digit || c.is_ascii_digit();
+        let upper = c.is_ascii_uppercase();
+        has_upper_pair = has_upper_pair || (prev_upper && upper);
+        prev_upper = upper;
+        if c.is_ascii_lowercase() {
+            seg_lower = true;
+        } else if upper && !seg_first {
+            seg_inner_upper = true;
+        }
+        seg_first = false;
+    }
+    mixed_segment = mixed_segment || (seg_lower && seg_inner_upper);
+    !all_hex && !is_canonical_uuid_tail(tail) && mixed_segment && (has_digit || has_upper_pair)
 }
 
 /// A maximal run of one class at `at`, cut at a PEM BEGIN head
@@ -574,7 +643,7 @@ fn secret_kind_for(head: &str, rules: SecretRules) -> Option<SecretKind> {
         }
         "ak-" | "wk-" => (SecretKind::ModalToken, rules.modal_token()),
         "fw-" | "fw_" => (SecretKind::FireworksKey, rules.fireworks_key()),
-        "azxdev_" | "wd-" | "w-" | "cn-" => (SecretKind::MintedToken, rules.minted_token()),
+        "azxdev_" | "wd-" | "w-" | "wa-" | "cn-" => (SecretKind::MintedToken, rules.minted_token()),
         _ => return None,
     };
     selected.then_some(kind)
@@ -1052,6 +1121,23 @@ impl TokenCase {
                     // minimum: both the near-miss refusal and the match fire.
                     VTail::Run(min, class) => {
                         let width = min.saturating_sub(1) + (self.width % 3) as usize;
+                        token.push_str(&spell(&mut ent, vclass_alphabet(class), width));
+                    }
+                    VTail::GuardedRun(min, class, unconditional) => {
+                        // Exercise both the guarded minimum (`min - 1 / min /
+                        // min + 1`) and the upper band: `floor - 1 / floor /
+                        // floor + 1` when an unconditional floor exists (`w-`
+                        // at 42/43/44), or a 43+ band (43/44/45) when every
+                        // width stays guarded (`wa-`). Both scanners apply the
+                        // guard, so the differential stays exact either way.
+                        let slot = (self.width % 6) as usize;
+                        let width = if slot < 3 {
+                            min.saturating_sub(1) + slot
+                        } else if let Some(floor) = unconditional {
+                            floor.saturating_sub(1) + (slot - 3)
+                        } else {
+                            min.max(43) + (slot - 3)
+                        };
                         token.push_str(&spell(&mut ent, vclass_alphabet(class), width));
                     }
                     VTail::Split(width, delim, min, first, second) => {
