@@ -2564,6 +2564,17 @@ def _invalid_utf8_corpus(size_bytes: int) -> bytes:
     return raw[:-1] + b"\xff"
 
 
+def _legacy_windows_1252_corpus(size_bytes: int) -> bytes:
+    """A windows-1252 corpus of at least ``size_bytes``: repeated French prose
+    units, invalid as UTF-8 (bare 0x80-0xBF cp1252 bytes are never valid UTF-8)
+    and BOM-less, so ``decode_auto``'s ladder always falls through to the
+    tier-3 chardetng guess and the full-input legacy decode the legacy-tier
+    GIL cell pins."""
+    unit = "Café société — déjà vu ".encode("cp1252")
+    repeats = -(-size_bytes // len(unit))
+    return unit * repeats
+
+
 @pytest.mark.parametrize(
     ("corpus_kind", "size_bytes", "ratio_budget"),
     [
@@ -2610,6 +2621,96 @@ def test_utf8_is_valid_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity
         _assert_loop_stays_responsive(
             lambda: asyncio.to_thread(tors.utf8_is_valid, corpus),
             ratio_budget=ratio_budget,
+        )
+    )
+
+
+# decode_auto's own ratio budget; see the legacy-tier cell's docstring for why
+# it is not the shared 0.30 and follows the _B64_RATIO_BUDGET derivation
+# instead: the legacy decode is fast (~2ns/byte), so the O(output) PyUnicode
+# marshalling is a structurally large share of the wall and the quiet ratio
+# plateaus at ~0.40-0.50 at every size (0.68 under ambient stretch). 0.80 sits
+# ~1.2x above the worst measured ratio and ~20% below the ~1.0 a GIL-held pass
+# shows in every sample; the budget's advisory class arms the magnitude gate
+# (the cell's own band inputs below) so a lost detach still raises there.
+_DECODE_AUTO_RATIO_BUDGET = 0.80
+
+# The legacy-tier cell's advisory-band magnitude gate inputs (the
+# ``_strikes_within_band`` shape): the green runs' worst gap at this size
+# (96 MiB windows-1252, 75-86ms) and the worst measured ratio top across the
+# decode_auto corpora sampled on this box (0.45 quiet at 96 MiB; 0.68 from an
+# ambient-stretched 32 MiB Shift_JIS sample, kept as the conservative band
+# top). The gate's bound: 4x the band top on the gap axis, max(0.80, 1.15 x
+# ratio top) = 0.80 binding on the ratio axis either way -- a whole-wall hold
+# (ratio ~1.0) strikes past the ratio bound in every sample.
+_DECODE_AUTO_BAND_GAP_TOP_S = 0.086
+_DECODE_AUTO_BAND_RATIO_TOP = 0.68
+
+
+@pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
+def test_decode_auto_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
+    size_bytes: int,
+) -> None:
+    """The auto-decode claim, UTF-8 tier: the whole tier ladder runs under
+    ``py.detach``, so the tier selected here (valid UTF-8, the common upload
+    shape, is one SIMD validity scan plus the argument borrow and the returned
+    string's marshalling) never holds the loop. Ceiling-only by the
+    b64/utf8_is_valid 12 MiB precedent: the wall sits far under the 10ms ping
+    floor, so ``ratio_budget=None`` gives the cell no ratio to hold (any
+    gap/wall ratio is the suite's documented sub-ping artifact) and the 100ms
+    ceiling is the only assertion. At these walls this cell alone would NOT
+    catch a lost detach -- a whole-wall hold of 1.3-2.3ms passes the ceiling
+    comfortably; the tier-3 legacy cell below is what carries the ratio teeth
+    for the same ladder.
+
+    Measured on the dev box (ambient load 1.6, 3 samples): worst gaps
+    10.5-12.4ms against walls of 1.3-2.3ms for a 12 MiB corpus, i.e. the ping
+    floor plus the to_thread dispatch and the output string's marshalling; the
+    5-8x gap/wall ratios are the sub-ping artifact, not a hold."""
+    corpus = corpus_utf8("prose", size_bytes)
+    asyncio.run(
+        _assert_loop_stays_responsive(
+            lambda: asyncio.to_thread(tors.decode_auto, corpus),
+            ratio_budget=None,
+        )
+    )
+
+
+@pytest.mark.parametrize("size_bytes", [96 * _MIB], ids=["96MiB"])
+def test_decode_auto_legacy_tier_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
+    size_bytes: int,
+) -> None:
+    """The auto-decode claim, tier-3 (legacy chardetng guess + encoding_rs
+    decode): the same ladder as the UTF-8 cell above, on a corpus whose shape
+    makes the ladder's slow tier the selected one -- repeated French prose
+    units in windows-1252, invalid as UTF-8 (bare 0x80-0xBF cp1252 bytes are
+    never valid UTF-8) and BOM-less, so the ladder falls through BOM and UTF-8
+    tiers into the bounded 64 KiB guess and the full-input legacy decode. The
+    wall at this size sits well above both the 10ms ping floor and the 100ms
+    ceiling, so a real ratio budget has teeth: a lost ``py.detach`` reads as a
+    whole-wall hold (ratio ~1.0, past the ceiling too) instead of the
+    sub-ping artifact the UTF-8 cell's walls produce.
+
+    Own budget, not the shared 0.30, by the b64 precedent (see
+    ``_DECODE_AUTO_RATIO_BUDGET``): the legacy decode is fast, so the O(output)
+    marshalling is a structurally large share of the wall and the quiet ratio
+    plateaus at ~0.40-0.50 at every size, worse samples 0.68 under ambient
+    stretch. At 0.80 the budget is advisory-class, so the cell states its own
+    by-design band (``_DECODE_AUTO_BAND_GAP_TOP_S``/``_DECODE_AUTO_BAND_RATIO_TOP``)
+    and the magnitude gate keeps the teeth: a whole-wall hold reads ratio ~1.0,
+    past the 0.80 ratio bound no environment has produced.
+
+    Measured on the dev box (4 samples): worst gaps 75-86ms against walls of
+    187-191ms for a 96 MiB windows-1252 corpus (ratios 0.40-0.45), i.e. the
+    ping floor plus the to_thread dispatch and the ~100 MB output string's
+    marshalling."""
+    corpus = _legacy_windows_1252_corpus(size_bytes)
+    asyncio.run(
+        _assert_loop_stays_responsive(
+            lambda: asyncio.to_thread(tors.decode_auto, corpus),
+            ratio_budget=_DECODE_AUTO_RATIO_BUDGET,
+            band_top_s=_DECODE_AUTO_BAND_GAP_TOP_S,
+            band_ratio_top=_DECODE_AUTO_BAND_RATIO_TOP,
         )
     )
 

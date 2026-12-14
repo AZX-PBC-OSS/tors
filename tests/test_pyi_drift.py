@@ -16,6 +16,16 @@ against the lie. The name-set pin alone (the original guard) catches only the
 first two; this module's signature pin catches the third by diffing each stub
 ``def`` against the live function via ``inspect``.
 
+An overloaded function is several same-named stub ``def``s for one live
+callable. The first overload is the one that has to spell the runtime
+signature in full (names, kinds, and defaults); every later one may narrow a
+parameter by giving it a ``Literal`` type, and only then may it drop that
+parameter's runtime default (``decode_auto``'s
+``return_encoding: Literal[True]`` is the shape: passing it is what selects
+the tuple return). A narrowing overload with a drifted parameter, a changed
+default, or a dropped default whose ``Literal`` does not exclude it fails
+here.
+
 What ``inspect`` can and cannot see (pyo3's ``text_signature`` carries
 names, kinds, and defaults (the pyo3 ``#[pyfunction(signature = ...)]``
 declarations in ``src/lib.rs``), but not annotations): names, keyword-only
@@ -65,7 +75,7 @@ _TYPES_PY = Path(__file__).resolve().parent.parent / "python" / "tors" / "_types
 _NO_DEFAULT = object()
 
 
-def _stub_defs(source: str | None = None) -> dict[str, ast.FunctionDef]:
+def _stub_defs(source: str | None = None) -> dict[str, list[ast.FunctionDef]]:
     """The pyi's top-level ``def`` nodes, by name, plus every top-level
     ``class``'s ``__init__``, keyed by the class's name (not
     ``"__init__"``); ``inspect.signature`` on a class already resolves to
@@ -73,9 +83,18 @@ def _stub_defs(source: str | None = None) -> dict[str, ast.FunctionDef]:
     compared the exact same way a function is: this just has to find the
     right ast node and strip ``self`` to match that shape. ``source``
     defaults to the shipped pyi; the guard test passes mutated copies of
-    the same text."""
+    the same text.
+
+    A name maps to a *list* because an overloaded function is several
+    same-named defs: the list keeps the source order, and the first entry is
+    the one carrying the runtime signature's defaults (a narrowing overload
+    omits a default it makes required, exactly as ``decode_auto``'s
+    ``return_encoding: Literal[True]`` does)."""
     tree = ast.parse(source if source is not None else _PYI.read_text(encoding="utf-8"))
-    defs = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    defs: dict[str, list[ast.FunctionDef]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            defs.setdefault(node.name, []).append(node)
     typed_dicts = _typed_dict_names(tree)
     for node in tree.body:
         if not isinstance(node, ast.ClassDef):
@@ -105,7 +124,7 @@ def _stub_defs(source: str | None = None) -> dict[str, ast.FunctionDef]:
             decorator_list=[],
             returns=init.returns,  # __init__'s own `-> None` annotation, carried through as-is
         )
-        defs[node.name] = stripped
+        defs[node.name] = [stripped]
     assert defs, "no top-level defs parsed from the pyi: the guard is broken"
     return defs
 
@@ -662,6 +681,70 @@ def _assert_signature_matches(
     _assert_fully_annotated(label, stub_fn)
 
 
+def _literal_values(annotation: ast.expr | None) -> set[Any] | None:
+    """The constants a ``Literal[...]`` annotation spells, or ``None`` for any
+    other annotation (the guard refuses a non-constant member rather than
+    guessing at it)."""
+    if (
+        isinstance(annotation, ast.Subscript)
+        and isinstance(annotation.value, ast.Name)
+        and annotation.value.id == "Literal"
+    ):
+        members = (
+            annotation.slice.elts if isinstance(annotation.slice, ast.Tuple) else [annotation.slice]
+        )
+        values: set[Any] = set()
+        for member in members:
+            assert isinstance(member, ast.Constant), (
+                f"Literal member {ast.unparse(member)} is not a constant: teach the guard the shape"
+            )
+            values.add(member.value)
+        return values
+    return None
+
+
+def _assert_overload_narrows(
+    label: str,
+    stub_fn: ast.FunctionDef,
+    live_params: list[tuple[str, str, Any]],
+) -> None:
+    """Assert one narrowing overload of an overloaded function is legal
+    against the live callable: the same parameter names, kinds, and
+    keyword-only markers; every default it spells equal to the runtime's; and
+    a default it drops only on a parameter whose ``Literal`` annotation
+    excludes that runtime default, the one way making a defaulted parameter
+    required is truthful. The first overload carries the runtime signature in
+    full and is checked by ``_assert_signature_matches``."""
+    stub_params = _stub_params(stub_fn)
+    assert [p[:2] for p in stub_params] == [p[:2] for p in live_params], (
+        f"{label}: an overload's parameters (names in order, keyword-only "
+        f"markers) drifted from the live callable: stub "
+        f"{[p[:2] for p in stub_params]} vs live {[p[:2] for p in live_params]}"
+    )
+    annotations = {
+        arg.arg: arg.annotation
+        for arg in [*stub_fn.args.posonlyargs, *stub_fn.args.args, *stub_fn.args.kwonlyargs]
+    }
+    for (param, _, stub_default), (_, _, live_default) in zip(
+        stub_params, live_params, strict=True
+    ):
+        if stub_default is not _NO_DEFAULT:
+            assert stub_default == live_default, (
+                f"{label}: default for {param} drifted: stub {stub_default!r} "
+                f"vs live {live_default!r}"
+            )
+            continue
+        if live_default is _NO_DEFAULT:
+            continue
+        literal = _literal_values(annotations.get(param))
+        assert literal is not None and live_default not in literal, (
+            f"{label}: parameter {param} drops the runtime default {live_default!r} "
+            "without a Literal annotation that excludes it: an overload may only make "
+            "a defaulted parameter required by narrowing its type"
+        )
+    _assert_fully_annotated(label, stub_fn)
+
+
 def _check_stub_signatures(source: str | None = None) -> None:
     stubs = _stub_defs(source)
     constants = _stub_constants(source)
@@ -672,7 +755,11 @@ def _check_stub_signatures(source: str | None = None) -> None:
         if name in constants:
             _check_constant(name, constants[name].annotation, getattr(tors, name))
             continue
-        _assert_signature_matches(name, stubs[name], _live_params(getattr(tors, name)))
+        live_params = _live_params(getattr(tors, name))
+        overloads = stubs[name]
+        _assert_signature_matches(name, overloads[0], live_params)
+        for index, narrowing in enumerate(overloads[1:], start=2):
+            _assert_overload_narrows(f"{name} overload {index}", narrowing, live_params)
 
 
 def test_every_stub_signature_matches_the_live_function() -> None:
@@ -680,9 +767,12 @@ def test_every_stub_signature_matches_the_live_function() -> None:
     parameter names in order, keyword-only markers, and literal defaults must
     equal the live function's (``inspect`` over the pyo3 text signature; the
     ``#[pyfunction]`` declaration in ``src/lib.rs``), and the stub must be
-    fully annotated (every parameter, plus the return). A drift on any axis
-    fails naming the function and the axis. Published constants have no
-    signature: their pin is presence (the name-set test) plus the
+    fully annotated (every parameter, plus the return). An overloaded
+    function's first overload carries that full runtime signature; its later
+    overloads must spell the same parameters and may only narrow a parameter
+    into a ``Literal`` that excludes the runtime default it drops. A drift on
+    any axis fails naming the function and the axis. Published constants have
+    no signature: their pin is presence (the name-set test) plus the
     shape-matched live value (``str`` lexical data, the declared name-tuple
     types); a future constant of another type must teach this guard its shape
     first, the same doctrine as the non-literal-default refusal."""
@@ -987,6 +1077,38 @@ def test_the_guard_itself_catches_each_drift_axis() -> None:
     assert unannotated_method != base, "the mutation did not apply: fix the guard test"
     with pytest.raises(AssertionError, match="untyped parameters"):
         _check_stub_class_members(unannotated_method)
+
+    # Axis 12: a narrowing overload's parameter drifts from the live callable.
+    drifted_overload_param = base.replace(
+        "    return_encoding: Literal[True],\n",
+        "    return_encoding2: Literal[True],\n",
+        1,
+    )
+    assert drifted_overload_param != base, "the mutation did not apply: fix the guard test"
+    with pytest.raises(AssertionError, match="decode_auto overload 2"):
+        _check_stub_signatures(drifted_overload_param)
+
+    # Axis 13: a narrowing overload drops a runtime default its Literal does
+    # not exclude (the overload is only allowed to require a parameter whose
+    # annotation rules the default out).
+    second_overload = (
+        "@overload\ndef decode_auto(\n"
+        "    raw: bytes,\n"
+        "    *,\n"
+        '    errors: Literal["strict", "replace"] = "strict",\n'
+        "    tld: str | None = None,\n"
+        "    return_encoding: Literal[True],\n"
+        ") -> tuple[str, str]: ..."
+    )
+    assert base.count(second_overload) == 1, "the mutation anchor moved: fix the guard test"
+    dropped_default = base.replace(
+        second_overload,
+        second_overload.replace(' = "strict",\n    tld', ',\n    tld', 1),
+        1,
+    )
+    assert dropped_default != base, "the mutation did not apply: fix the guard test"
+    with pytest.raises(AssertionError, match="drops the runtime default"):
+        _check_stub_signatures(dropped_default)
 
 
 def test_folded_text_stub_attributes_are_read_only() -> None:

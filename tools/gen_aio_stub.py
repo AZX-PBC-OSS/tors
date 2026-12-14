@@ -13,10 +13,15 @@ Only the curated large-input functions named in ``tors.aio._WRAPPED``
 are translated (see ``tors/aio.py``'s module docstring for why the rest
 of ``tors`` intentionally has no async twin: most functions are cheap
 enough that a thread hop would cost more than the call itself). Only the
-signatures travel: the extraction is each function's ``def`` lines
-(``lines[node.lineno - 1 : node.end_lineno]``), so the sync stub's
+signatures travel: the extraction is each function's decorators plus its
+``def`` lines (``lines[first_line - 1 : node.end_lineno]``, where
+``first_line`` is the earliest decorator line), so the sync stub's
 comments stay in the sync stub and the generated ``aio.pyi`` carries no
-comments at all.
+comments at all. A decorator has to travel with its ``def``: dropping
+``@overload`` would turn an overload set into two same-named ``async def``
+declarations, which is a redefinition, not an overload (ruff's F811 and
+pyright both reject it). The count this module reports is distinct
+function names, not ``def`` nodes, so one overload set counts once.
 
 The translated text is piped through ``ruff format`` (the repo's
 formatter, a dev-group dependency, invoked as ``python -m ruff``)
@@ -122,6 +127,22 @@ def _spells_any(node: ast.FunctionDef) -> bool:
     return _spells_name(node, "Any")
 
 
+def _is_overload(node: ast.FunctionDef) -> bool:
+    """Whether one sync stub def is a ``@overload`` declaration (bare name or
+    ``typing.overload``): its decorator line has to travel with the ``def``."""
+    return any(
+        (isinstance(decorator, ast.Name) and decorator.id == "overload")
+        or (isinstance(decorator, ast.Attribute) and decorator.attr == "overload")
+        for decorator in node.decorator_list
+    )
+
+
+def _first_source_line(node: ast.FunctionDef) -> int:
+    """The ``def`` line, or the earliest decorator line when the def is
+    decorated (``ast`` reports ``lineno`` at the ``def`` itself)."""
+    return min([node.lineno, *(decorator.lineno for decorator in node.decorator_list)])
+
+
 def _translate(source: str, wrapped: frozenset[str]) -> tuple[str, int]:
     tree = ast.parse(source)
     lines = source.split("\n")
@@ -131,24 +152,27 @@ def _translate(source: str, wrapped: frozenset[str]) -> tuple[str, int]:
     # annotations); an unused import in the stub is as stale as a missing
     # one, and ruff's F401/F821 gates read this file.
     body: list[str] = []
-    translated = 0
+    translated_names: set[str] = set()
     needs_any = False
     needs_hashable = False
+    needs_overload = False
     used_type_names: set[str] = set()
 
     for node in tree.body:
         if not isinstance(node, ast.FunctionDef) or node.name not in wrapped:
             continue
-        chunk = "\n".join(lines[node.lineno - 1 : node.end_lineno]).rstrip()
+        first_line = _first_source_line(node)
+        chunk = "\n".join(lines[first_line - 1 : node.end_lineno]).rstrip()
         chunk = re.sub(
-            rf"^def {re.escape(node.name)}\b", f"async def {node.name}", chunk, count=1
+            rf"(?m)^def {re.escape(node.name)}\b", f"async def {node.name}", chunk, count=1
         )
         body.append(chunk)
         body.append("")
         body.append("")
-        translated += 1
+        translated_names.add(node.name)
         needs_any = needs_any or _spells_any(node)
         needs_hashable = needs_hashable or _spells_name(node, "Hashable")
+        needs_overload = needs_overload or _is_overload(node)
         # The sync stub's type-layer names (the public aliases, TypedDicts,
         # and protocols re-exported by ``__init__.pyi``): a translated
         # signature that spells one must import it — the generated stub is a
@@ -185,6 +209,9 @@ def _translate(source: str, wrapped: frozenset[str]) -> tuple[str, int]:
     # spells them (the same freshness rule as Any below: an unused
     # import in the stub is as stale as a missing one); the scan runs
     # inline in the header build below.
+    typing_names = (["Any"] if needs_any else []) + ["Literal"]
+    if needs_overload:
+        typing_names.append("overload")
     header = [
         '"""The awaitable spellings of tors\'s large-input functions (see',
         "``tors/aio.py`` for which functions and why only these). Signatures",
@@ -210,7 +237,7 @@ def _translate(source: str, wrapped: frozenset[str]) -> tuple[str, int]:
                 }
             )
         ),
-        f"from typing import {('Any, ' if needs_any else '')}Literal",
+        f"from typing import {', '.join(typing_names)}",
         "",
         "from tors import CompiledLemmaDict, StemmerLanguage",
     ]
@@ -225,7 +252,7 @@ def _translate(source: str, wrapped: frozenset[str]) -> tuple[str, int]:
     out: list[str] = header
     out.extend(body)
     raw = "\n".join(out).rstrip("\n") + "\n"
-    return _ruff_format(raw), translated
+    return _ruff_format(raw), len(translated_names)
 
 
 def main() -> None:

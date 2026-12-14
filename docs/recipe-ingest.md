@@ -8,49 +8,72 @@ this page shows the pipeline shape and the real return value at each stage.
 
 ## 1. Establish the encoding
 
-Bytes from an upload or a scrape carry no reliable encoding metadata. Check
-UTF-8 validity first (the common case, and the cheap check) and only reach
-for a heuristic guesser on the bytes that fail it:
+Bytes from an upload or a scrape carry no reliable encoding metadata.
+`tors.decode_auto` is the one-call answer: a leading BOM wins (four-byte UTF-32
+markers before the two-byte UTF-16 ones), otherwise valid UTF-8 decodes
+zero-copy (the common case, and never second-guessed), and only bytes that
+fail both fall through to a bounded `chardetng` guess decoded with
+`encoding_rs`:
 
 ```python
 import tors
 
 raw = "Café société — déjà vu".encode("windows-1252")
 
-if tors.utf8_is_valid(raw):
-    text = tors.decode_utf8(raw)
-else:
-    codec = tors.detect_encoding(raw)
-    text = raw.decode(codec)
-
-text
+tors.decode_auto(raw)
 # "Café société — déjà vu"
 ```
 
-`tors.utf8_is_valid` costs nothing but the SIMD scan: no exception flow, no
-throwaway `str`. `tors.detect_encoding` is a heuristic guesser (`chardetng`,
-the detector Firefox ships), not a validator: it always returns some codec
-name, so it only belongs after `utf8_is_valid` has already ruled out the
-common case. The returned name is a real `bytes.decode()` codec name
-(`"windows-1252"` above), so the final decode is a plain stdlib call, not a
-`tors` function: the general text-encoding helpers (`detect_encoding` + stdlib
-decode) deliberately do not ship a decoder for guessed encodings, so a wrong
-guess surfaces as a normal `UnicodeDecodeError` from the stdlib instead of a
-silently-successful call. (By contrast, the HTML document ingestion lane in
-`tors.documents` decodes raw HTML bytes automatically at the boundary — BOM,
-WHATWG `<meta>` prescan, valid UTF-8, and a bounded lossy `chardetng` fallback
-— because HTML carries in-band charset metadata and browser-style recovery rules;
-see [HTML ingestion](documents.md#html-ingestion).)
+Pass `return_encoding=True` when the pipeline needs the codec name too, for a
+provenance record or to replay the decode under a different policy. It shares
+`tors.detect_encoding`'s canonical label vocabulary and is a real
+`bytes.decode()` name — but the two are not value-equal: `decode_auto`'s BOM
+tiers report `UTF-16LE`/`UTF-16BE`/`UTF-32LE`/`UTF-32BE` labels
+`tors.detect_encoding` never emits, and its heuristic tier guesses from a
+bounded 64 KiB sample of the input where `tors.detect_encoding` feeds the whole
+buffer:
+
+```python
+text, codec = tors.decode_auto(raw, return_encoding=True)
+text, codec
+# ("Café société — déjà vu", "windows-1252")
+```
+
+`errors="strict"` (the default) raises a real `UnicodeDecodeError` whose
+`.object` equals the bytes you passed and whose `.start`/`.end` are in your
+coordinates, any stripped BOM included; `errors="replace"` substitutes U+FFFD
+and keeps going. On the heuristic tier, decoding follows WHATWG's
+`encoding_rs` mappings rather than CPython's codec tables, so replaying the
+returned label through `bytes.decode` can differ on bytes CPython leaves
+undefined. The label also reproduces the codec choice only, not BOM stripping:
+`decode_auto` always strips a recognized BOM, while `raw.decode(label)`
+preserves the leading U+FEFF (the stdlib only strips one in its BOM-aware
+codecs) — replay with `"utf-8-sig"`/`"utf-16"`/`"utf-32"` or drop one leading
+U+FEFF yourself. See
+[the API reference](api.md#torsdecode_auto). `tld=` passes the
+same optional language hint (`"jp"`, `".jp"`, `"JP"`) that `detect_encoding`
+takes, and it only matters on the heuristic tier. (The HTML document ingestion lane in `tors.documents` decodes
+raw HTML bytes automatically too — BOM, WHATWG `<meta>` prescan, valid UTF-8,
+and a bounded lossy `chardetng` fallback — because HTML carries in-band
+charset metadata and browser-style recovery rules; see
+[HTML ingestion](documents.md#html-ingestion).)
+
+The pieces are still there when the pipeline wants to branch itself:
+`tors.utf8_is_valid` is the SIMD validity scan (no exception flow, no throwaway
+`str`), `tors.detect_encoding` returns just the heuristic guess, and the final
+decode can be a plain stdlib `raw.decode(codec)`. Reach for those to inspect
+the tier or apply a policy of your own; use `decode_auto` when you just need
+the text.
 
 If the source is already known-UTF-16 (a Windows-authored `.txt`, some SDK
-exports), `tors.decode_utf16(raw, byteorder=...)` is the equivalent entry
+exports), `tors.decode_utf16(raw, byteorder=...)` is the direct entry
 point and takes the same `errors="strict"`/`"replace"` choice as
 `decode_utf8`. There's no `detect_encoding` step for UTF-16: the BOM (or an
 explicit `byteorder=`) is the only signal, and `tors.utf16_is_valid` answers
 the validity question the same way `utf8_is_valid` does for UTF-8.
 
 For a source that's reliably UTF-8 (an API response, a database column),
-skip the branch entirely and call `tors.decode_utf8` directly. The
+skip the ladder entirely and call `tors.decode_utf8` directly. The
 `errors="strict"` default raises the same `UnicodeDecodeError` the stdlib
 would on malformed bytes, so nothing is silently swallowed.
 
@@ -170,10 +193,7 @@ import tors
 
 
 def ingest(raw: bytes, *, markdown: bool = False) -> list[str]:
-    if tors.utf8_is_valid(raw):
-        text = tors.decode_utf8(raw)
-    else:
-        text = raw.decode(tors.detect_encoding(raw))
+    text = tors.decode_auto(raw)
 
     text = tors.normalize(text)
 

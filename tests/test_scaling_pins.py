@@ -155,6 +155,27 @@ def test_linear_sweep_judges_each_pair_within_its_own_measurement(monkeypatch) -
         _assert_linear_sweep(lambda size: size, lambda _text: None)
 
 
+# --- decode_auto: bounded detection plus a whole-input legacy decode ---------------
+
+
+class TestDecodeAutoScaling:
+    @pytest.mark.timing
+    def test_legacy_decode_stays_linear(self) -> None:
+        """The heuristic sample is bounded, but decoding still walks and
+        materializes the whole input. A repeated Windows-1252 corpus keeps
+        that full tier-3 path linear rather than merely timing the UTF-8
+        fast path."""
+        unit = "Café société — déjà vu. ".encode("windows-1252")
+        small = unit * (3 * _MIB // len(unit))
+        large = small * 4
+        _assert_linear_pair(
+            lambda: tors.decode_auto(small),
+            lambda: tors.decode_auto(large),
+            factor=4,
+            label="the legacy auto-decode pin",
+        )
+
+
 # --- chunk_hierarchical: separator-heavy custom hierarchies ------------------------
 #
 # The LangChain-pattern surface takes ANY caller literal list; a list of

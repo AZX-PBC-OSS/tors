@@ -324,8 +324,13 @@ pub(crate) fn html_decoding(bytes: &[u8]) -> HtmlDecoding<'_> {
     // WHATWG browser-oriented policy: deny ISO-2022-JP so ESC sequences in
     // HTML never trigger stateful shift decoding (unlike `encoding_impl::detect`,
     // which uses `Allow` for general-purpose text files).
+    // `last` is only true when the window reaches the real end of the input:
+    // chardetng finalizes a `last = true` feed as EOF, and a window truncated
+    // at the cap would flush a dangling multi-byte lead byte as malformed,
+    // disqualifying the true codec (see chardetng's `feed` contract).
+    let last = end == bytes.len();
     let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
-    detector.feed(&bytes[start..end], true);
+    detector.feed(&bytes[start..end], last);
     let guessed = detector.guess(None, Utf8Detection::Allow);
     decoding_for(guessed, bytes)
 }

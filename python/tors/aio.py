@@ -34,8 +34,9 @@ MinHash/LSH, and JSON-repair families
 quadratic and linear native passes whose documented measurements reach
 seconds and minutes on large inputs), the input-scaling text/byte
 pipeline codecs and scrubbers
-(``normalize``/``finalize``, ``decode_utf8``/``finalize_utf8``/
-``decode_utf16``, ``b64_encode_bytes``/``b64_decode``,
+(``normalize``/``finalize``,
+``decode_auto``/``decode_utf8``/``finalize_utf8``/``decode_utf16``,
+``b64_encode_bytes``/``b64_decode``,
 ``truncate_ellipsis``/``truncate_suffix_to_bounds``/``truncate_to_bounds``/
 ``truncate_to_bytes``,
 ``strip_accents``, ``strip_controls``, ``strip_unstorable``, ``strip_html_tags``,
@@ -141,8 +142,8 @@ __all__: list[str] = []
 # weighted_minhash_signature, lsh_candidates), the JSON-repair family
 # (quadratic/linear native passes whose docs measure seconds-to-minutes on
 # large inputs), and the input-scaling text/byte pipeline codecs and
-# scrubbers (normalize/finalize, decode_utf8/finalize_utf8/decode_utf16,
-# b64_encode_bytes/b64_decode, all four truncate spellings,
+# scrubbers (normalize/finalize, decode_auto/decode_utf8/finalize_utf8/
+# decode_utf16, b64_encode_bytes/b64_decode, all four truncate spellings,
 # strip_accents/strip_controls/strip_unstorable/strip_html_tags, scrub_log_text,
 # scrub_pii/scrub_pii_report,
 # scrub_secrets/scrub_secrets_report, word_bounds/sentence_bounds, the O(n) document-scale
@@ -188,6 +189,7 @@ _WRAPPED = (
     "chunk_to_budget",
     "chunk_to_offsets",
     "count_matches",
+    "decode_auto",
     "decode_utf16",
     "decode_utf8",
     "dedup_near_dup",

@@ -42,6 +42,13 @@ class TestReadmeExamples:
 
 
 class TestApiReferenceExamples:
+    def test_decode_auto_examples(self) -> None:
+        assert tors.decode_auto(b"\xff\xfeh\x00i\x00") == "hi"
+        assert tors.decode_auto(
+            b"\xff\xfe\x00\x00" + "A".encode("utf-32-le"), return_encoding=True
+        ) == ("A", "UTF-32LE")
+        assert tors.decode_auto("naïve café €".encode("windows-1252")) == "naïve café €"
+
     def test_strip_html_tags_examples(self) -> None:
         assert tors.strip_html_tags("<p>Tom &amp; <b>Jerry</b></p>") == "Tom & Jerry"
         assert (
@@ -1481,19 +1488,15 @@ class TestRankFusionExamples:
 
 
 class TestRecipeIngestExamples:
-    """docs/recipe-ingest.md's examples: the decode-or-detect gate, the
+    """docs/recipe-ingest.md's examples: the decode-auto gate, the
     normalize cleanup, the code-block tooling, and the custom-hierarchy
     chunking, exactly as the recipe shows them."""
 
-    def test_decode_or_detect_gate(self) -> None:
+    def test_decode_auto_establishes_the_encoding(self) -> None:
         raw = "Café société — déjà vu".encode("windows-1252")
-        assert not tors.utf8_is_valid(raw)
-        if tors.utf8_is_valid(raw):
-            text = tors.decode_utf8(raw)
-        else:
-            codec = tors.detect_encoding(raw)
-            text = raw.decode(codec)
-        assert text == "Café société — déjà vu"
+        assert tors.decode_auto(raw) == "Café société — déjà vu"
+        text, codec = tors.decode_auto(raw, return_encoding=True)
+        assert (text, codec) == ("Café société — déjà vu", "windows-1252")
 
     def test_normalize_messy_markdown_spacing(self) -> None:
         messy = "Line one   \n\n\n\nLine two\r\nLine three  "

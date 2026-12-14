@@ -35,8 +35,8 @@ thread-hop territory), the grounding pair `ground_sentences`/
 home input), the chunk-quality metrics `chunk_quality` (linear in the text;
 `chunk_overlap_cost` is deliberately absent, pure float arithmetic, the
 random-generators' exclusion class), the `normalize`/`finalize` pipeline
-pair, the `decode_utf8`/`finalize_utf8`/`decode_utf16`/`b64_encode_bytes`/
-`b64_decode` byte codecs, the fuzzy-matching, near-duplicate, and
+pair, the `decode_auto`/`decode_utf8`/`finalize_utf8`/`decode_utf16`/
+`b64_encode_bytes`/`b64_decode` byte codecs, the fuzzy-matching, near-duplicate, and
 JSON-repair families (`levenshtein`/`jaro`/`jaro_winkler`,
 `similarity_ratio`/`get_close_matches`, `is_grounded`, `shingle_jaccard`/
 `shingle_dice`/`dedup_near_dup` — the O(n²)-worst-case pair sweep the
