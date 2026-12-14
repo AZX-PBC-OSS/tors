@@ -52,6 +52,15 @@
 //! nothing, so a failed probe costs no transient `Value` tree and a
 //! `strict=True` probe never builds one at all; both accept exactly
 //! `loads_strict("{" + body)`.
+//!
+//! Every entry point also has a `_with_deadline` sibling that runs the same
+//! scanner with the caller's clock attached: the repair flow's whole-input
+//! fast path ([`loads_strict_with_deadline`]) and its suffix probe
+//! ([`validate_raw_decode_with_deadline`] /
+//! [`raw_decode_with_deadline`]) are part of the work `deadline_ms` bounds,
+//! so they cannot be the one unbounded stage. The deadline is an `Option`
+//! on the scanner, so the unmetered spellings compile the same loops without
+//! a clock read.
 
 use super::{DEADLINE_FORCE_SCAN_CHARS, DeadlineMeter, MAX_NESTING, ObjectBuilder, Value};
 
@@ -59,7 +68,7 @@ use super::{DEADLINE_FORCE_SCAN_CHARS, DeadlineMeter, MAX_NESTING, ObjectBuilder
 /// (callers fall through to the repair parser); `DeadlineExceeded` carries
 /// the shared meter's sticky payload and must propagate as `TimeoutError`
 /// rather than being mistaken for "repair the input normally".
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum StrictError {
     Invalid,
     DeadlineExceeded(String),
@@ -76,13 +85,29 @@ pub(crate) enum StrictError {
     reason = "callers treat any strict parse failure uniformly as fall-through to repair"
 )]
 pub fn loads_strict(s: &str) -> Result<Value, ()> {
-    let mut sc = Scanner::<true>::new(s, None);
-    sc.skip_ws().map_err(|_| ())?;
-    let v = sc.parse_value().map_err(|_| ())?;
-    sc.skip_ws().map_err(|_| ())?;
+    loads_strict_metered(s, None).map_err(|_| ())
+}
+
+/// [`loads_strict`] sampling `deadline` as it scans: the repair flow's
+/// whole-input fast path runs under the caller's budget, so a multi-MB
+/// document whose strict parse is the expensive part cannot run unmetered.
+/// The grammar and every acceptance rule are shared with the unmetered
+/// entry point; only the clock checks differ.
+pub(crate) fn loads_strict_with_deadline(
+    s: &str,
+    deadline: Option<&DeadlineMeter>,
+) -> Result<Value, StrictError> {
+    loads_strict_metered(s, deadline)
+}
+
+fn loads_strict_metered(s: &str, deadline: Option<&DeadlineMeter>) -> Result<Value, StrictError> {
+    let mut sc = Scanner::<true>::new(s, deadline);
+    sc.skip_ws()?;
+    let v = sc.parse_value()?;
+    sc.skip_ws()?;
     if sc.i != sc.s.len() {
         // CPython's "Extra data": anything but whitespace after the value.
-        return Err(());
+        return Err(StrictError::Invalid);
     }
     Ok(v)
 }
@@ -105,34 +130,54 @@ pub fn loads_strict(s: &str) -> Result<Value, ()> {
     reason = "callers treat any raw_decode failure uniformly as non-JSON prefix"
 )]
 pub fn raw_decode(s: &str, char_start: usize) -> Result<(Value, usize), ()> {
-    raw_decode_impl::<true>(s, char_start).map_err(|_| ())
+    raw_decode_impl::<true>(s, char_start, None).map_err(|_| ())
 }
 
-/// Validation-only [`raw_decode`]: checks the same prefix grammar without
+/// [`raw_decode`] sampling `deadline` as it scans: the repair parser's
+/// suffix probe runs under the caller's budget.
+pub(crate) fn raw_decode_with_deadline(
+    s: &str,
+    char_start: usize,
+    deadline: Option<&DeadlineMeter>,
+) -> Result<(Value, usize), StrictError> {
+    raw_decode_impl::<true>(s, char_start, deadline)
+}
+
+/// Validation-only [`raw_decode_with_deadline`]: the same sampler without
 /// allocating a transient `Value` tree or scanning for a codepoint offset
 /// on a late syntax failure.
-pub(crate) fn validate_raw_decode(s: &str, char_start: usize) -> Result<(), ()> {
-    raw_decode_impl::<false>(s, char_start)
-        .map(|_| ())
-        .map_err(|_| ())
+pub(crate) fn validate_raw_decode_with_deadline(
+    s: &str,
+    char_start: usize,
+    deadline: Option<&DeadlineMeter>,
+) -> Result<(), StrictError> {
+    raw_decode_impl::<false>(s, char_start, deadline).map(|_| ())
 }
 
 fn raw_decode_impl<const BUILD: bool>(
     s: &str,
     char_start: usize,
+    deadline: Option<&DeadlineMeter>,
 ) -> Result<(Value, usize), StrictError> {
     // `s[char_start..]` is a codepoint slice in Python; find the byte
     // offset of that codepoint (past the end behaves like Python's
     // clamping slice: an empty suffix).
     let byte_start = s.char_indices().nth(char_start).map_or(s.len(), |(b, _)| b);
     let t = &s[byte_start..];
-    let mut sc = Scanner::<BUILD>::new(t, None);
+    let mut sc = Scanner::<BUILD>::new(t, deadline);
     sc.skip_ws()?;
     let v = sc.parse_value()?;
     // The end index is in codepoints relative to the slice start (the
     // unit of upstream's parser.index), whitespace included. Skip the
     // linear char count in validation-only mode where callers discard it.
     let end = if BUILD { t[..sc.i].chars().count() } else { 0 };
+    if BUILD {
+        // The codepoint-offset pass is another O(n) unit after the metered
+        // grammar scan. Do not let expiry during that pass masquerade as a
+        // successfully completed decode merely because no scanner loop is
+        // left to poll the clock.
+        sc.check_deadline_now()?;
+    }
     Ok((v, end))
 }
 
@@ -982,6 +1027,85 @@ mod tests {
     }
 
     #[test]
+    fn whole_input_loads_aborts_mid_scan_when_deadline_expires() {
+        // The repair flow's fast path scans the whole document before the
+        // repair parser exists, so it must sample the same clock. The budget
+        // is live on entry and expired at the first actual clock read, so
+        // each case proves its own scan chunk notices (an already-expired
+        // clock would abort before the scan and stay green if the chunk
+        // checks were deleted).
+        let live_at_entry = || {
+            let meter = DeadlineMeter::default();
+            meter.set(std::time::Instant::now(), 0.0);
+            meter
+        };
+        let cases = [
+            format!("[{}0]", "0,".repeat(200_000)),
+            format!("\"{}\"", "x".repeat(200_000)),
+            format!("\"{}\"", "\\n".repeat(200_000)),
+            format!("   {}0", " ".repeat(200_000)),
+            "1".repeat(200_000),
+            format!("{{\"a\": 1}}{}", " ".repeat(200_000)),
+        ];
+        for raw in cases {
+            let meter = live_at_entry();
+            assert!(
+                matches!(
+                    loads_strict_with_deadline(&raw, Some(&meter)),
+                    Err(StrictError::DeadlineExceeded(_))
+                ),
+                "an expired budget must abort the whole-input scan of {:.24}...",
+                raw
+            );
+        }
+    }
+
+    #[test]
+    fn metered_loads_strict_accepts_exactly_what_the_unmetered_one_does() {
+        // The metered entry point is the same grammar with a clock: a live
+        // budget changes nothing about the answer.
+        let meter = DeadlineMeter::default();
+        meter.set(std::time::Instant::now(), 60_000.0);
+        for raw in [
+            "{}",
+            "[1, 2.5, true, null]",
+            "\"hi\"",
+            "9223372036854775808",
+            "  7  ",
+            "[1,]",
+            "",
+        ] {
+            assert_eq!(
+                loads_strict_with_deadline(raw, Some(&meter)),
+                loads_strict(raw).map_err(|_| StrictError::Invalid)
+            );
+            assert_eq!(
+                loads_strict_with_deadline(raw, None),
+                loads_strict(raw).map_err(|_| StrictError::Invalid)
+            );
+        }
+    }
+
+    #[test]
+    fn metered_raw_decode_checks_after_counting_codepoint_offsets() {
+        // 80 short strings produce 240 sampled scanner checks (array item,
+        // string content, closing quote), so none reads the already-expired
+        // clock before the final O(n) codepoint count.
+        // That count is part of the metered decode too: without a clock read
+        // after it, the function returns Ok after its budget has expired.
+        let raw = format!("[{}]", vec!["\"éééééééééé\""; 80].join(","));
+        let meter = DeadlineMeter::default();
+        meter.set(std::time::Instant::now(), 0.0);
+        assert!(
+            matches!(
+                raw_decode_with_deadline(&raw, 0, Some(&meter)),
+                Err(StrictError::DeadlineExceeded(_))
+            ),
+            "the codepoint-offset pass must not return past an expired budget"
+        );
+    }
+
+    #[test]
     fn raw_decode_offsets() {
         // The end index is in codepoints relative to char_start and
         // includes the leading whitespace the skip consumed.
@@ -1015,10 +1139,22 @@ mod tests {
         assert_eq!(raw_decode("[1]   ", 3), Err(()));
         assert_eq!(raw_decode("[1]", 99), Err(()));
         // The validation-only prefix check shares acceptance without building a tree.
-        assert_eq!(validate_raw_decode("junk{\"a\":1}", 4), Ok(()));
-        assert_eq!(validate_raw_decode("  42 rest", 0), Ok(()));
-        assert_eq!(validate_raw_decode("[1,]", 0), Err(()));
-        assert_eq!(validate_raw_decode("[1]", 99), Err(()));
+        assert_eq!(
+            validate_raw_decode_with_deadline("junk{\"a\":1}", 4, None),
+            Ok(())
+        );
+        assert_eq!(
+            validate_raw_decode_with_deadline("  42 rest", 0, None),
+            Ok(())
+        );
+        assert_eq!(
+            validate_raw_decode_with_deadline("[1,]", 0, None),
+            Err(StrictError::Invalid)
+        );
+        assert_eq!(
+            validate_raw_decode_with_deadline("[1]", 99, None),
+            Err(StrictError::Invalid)
+        );
     }
 
     #[test]

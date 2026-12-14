@@ -5135,17 +5135,22 @@ It requires a schema: `salvage=True` without one raises
 **`deadline_ms`** (default `None` = unbounded) bounds the whole repair the
 way `diff_opcodes`' `deadline_ms` does: a positive-finite-or-`None` budget
 validated up front, `TimeoutError` on expiry. The clock starts at the top of
-the call: the fence pre-pass and the `json.loads` fast-path attempt burn
-the budget too, and a fast path that *completes* past the budget still
-returns its answer (the deadline stops further work; it does not nullify
-done work). The parser-internal missing-opening-object-brace probe is
-metered too: it checks the clock when it starts and then samples it across
-wide containers and long strings, whitespace, and digit runs, so an expired
+the call, so the fence pre-pass consumes the budget even though that one pass
+is not interruptible. The `json.loads` fast-path attempt, the repair parser
+(its dispatch loop, its number and comment runs, its whitespace runs, its
+buffer edits, and its lookahead scans), the missing-opening-object-brace
+probe (it checks the clock when it starts and then samples it across wide
+containers and long strings, whitespace, and digit runs, so an expired
 budget raises `TimeoutError` in both `strict` and non-strict modes instead
-of finishing the whole-document probe first. It is a DoS backstop for the
-pathological O(n²) parser shapes
-`tors` shares with upstream `json_repair` (duplicate-key-in-array splices,
-empty-object splices, and a backslash-run string scan): a bounded *abort*,
+of finishing the whole-document probe first), and the schema alignment
+layer all sample it. Work that finishes before a check observes expiry
+returns normally; a stage that observes expiry part-way through raises
+`TimeoutError` rather than finishing and returning a plausible-looking
+answer. It is a DoS backstop for the pathological O(n²) empty-object span
+classifier `tors` shares with upstream `json_repair` (the duplicate-key and
+escaped-object buffer edits are linear, since the parser's buffer is a gap
+buffer whose edits cost their own distance rather than the buffer length):
+a bounded *abort*,
 not a speed-up, since a completing parse is
 byte-identical whether or not a deadline is set, and a benign large document
 does not trip a generous budget (the deadline discriminates pathological
@@ -5170,7 +5175,7 @@ same shape as `diff_opcodes`, including the message:
 `"<spelling> deadline exceeded: elapsed 101.2ms > deadline_ms 100.0ms"`.
 
 Two limits. The bound is *soft*: the tight loops sample the clock
-1-in-256, but every O(n) unit (a buffer splice, a long scan, a wide span
+1-in-256, but every O(n) unit (a buffer edit, a long scan, a wide span
 build, one validation pass — the validator crate's error-carrying
 `validate` is the most expensive opaque unit, so the validity gate rides
 its boolean API and `validate()` always reads the clock before it) forces
@@ -5285,6 +5290,10 @@ differential suite pins everything else to json-repair==0.64.2:
   recursion depth.")` at 200 nested containers, where upstream raises an
   uncaught `RecursionError` at roughly its own recursion limit: the same
   failure normalized into the error catalog at a lower, pinned threshold.
+  Nested empty or set-like objects that trigger an empty-object retry (for
+  example `{{... 'x' ...}}`) spend one depth unit on `{` entry and one on the
+  retry descent, so 100 nested retried objects are accepted and 101 raise the
+  same `ValueError`.
 - **Shared-reference schemas**: the schema walk visits every path, so a
   schema built from shared references (48 nested shared lists, depth 48)
   would expand exponentially; the walk caps container visits at the canon
@@ -5342,6 +5351,21 @@ tors.repair_json_loads("{'users': [{'name': 'Ada',}]}")
 ```
 
 **Async**: `await tors.aio.repair_json_loads(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)). It is `tors.repair_json`'s exact pass with the decoded object marshalled out, so the same story holds: the hop is noise next to a multi-MB repair, real overhead next to a microsecond-scale KiB snippet; prefer the sync spelling on snippets, `tors.aio` on documents.
+
+The two decoded spellings are total over surrogate-free input and agree with
+the string spelling by construction: for any such `s` whose repair completes,
+the value returned here equals `json.loads(tors.repair_json(s))` (the
+empty-string sentinel counting as `""` on both sides). Raw lone surrogates
+and deadline expiry keep their documented exceptions. When `json.loads`
+refuses an oversized integer, both
+decoded spellings raise that same `ValueError` while `repair_json` emits
+the exact digits, as described above. Diagnostics applies the same guard
+to oversized integers in action `from`/`to` payloads, so it can also refuse
+when the repaired value itself no longer contains the integer. Shared
+repair refusals carry the same `ValueError`, and neither decoded spelling
+ever surfaces a `json.JSONDecodeError` or a `RecursionError`. Marshalling
+a repaired tree is an iterative walk, so a deeply repaired document cannot
+overflow the native stack on the way to Python objects.
 
 ## `tors.repair_json_diagnostics`
 

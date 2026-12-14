@@ -315,7 +315,7 @@ impl Parser<'_> {
         let repairer_active = repairer.is_some();
 
         while self.cur().unwrap_or('}') != '}' {
-            self.skip_whitespaces();
+            self.skip_whitespaces()?;
 
             if self.cur() == Some(':') {
                 // Upstream logs a ':' before any key and ignores it.
@@ -341,12 +341,12 @@ impl Parser<'_> {
                 // the duplicate-key overwrite behavior.
             }
 
-            self.skip_whitespaces();
+            self.skip_whitespaces()?;
             if self.cur().unwrap_or('}') == '}' {
                 continue;
             }
 
-            self.skip_whitespaces();
+            self.skip_whitespaces()?;
             if self.cur() != Some(':') && self.strict {
                 // Upstream logs the missing ':' in strict mode before
                 // raising.
@@ -421,7 +421,7 @@ impl Parser<'_> {
                 self.index -= 1;
                 break;
             }
-            self.skip_whitespaces();
+            self.skip_whitespaces()?;
         }
 
         self.index += 1;
@@ -491,8 +491,10 @@ impl Parser<'_> {
                 Value::Str(text) => text,
                 _ => String::new(),
             };
-            if key.is_empty() {
-                self.skip_whitespaces();
+            if key.is_empty()
+                && let Err(err) = self.skip_whitespaces()
+            {
+                break Err(err);
             }
             if !key.is_empty() || matches!(self.cur(), Some(':') | Some('}')) {
                 if key.is_empty() && self.strict {
@@ -624,11 +626,11 @@ impl Parser<'_> {
             }
         }
 
-        self.skip_whitespaces();
+        self.skip_whitespaces()?;
         if self.cur() == Some(',') {
             self.index += 1;
         }
-        self.skip_whitespaces();
+        self.skip_whitespaces()?;
         Ok(true)
     }
 
@@ -659,14 +661,10 @@ impl Parser<'_> {
     fn split_object_on_duplicate_key(&mut self, rollback_index: usize) {
         self.index = rollback_index - 1;
         // Python's json_str[:index+1] + "{" + json_str[index+1:]: an insert
-        // at index + 1.
-        self.s.insert(self.index + 1, '{');
-        // An O(n) buffer splice: the next deadline check must read the
-        // clock, keeping the splice-rescan bound tight. It also shifts
-        // every absolute position at/after it and breaks the `raw == s`
-        // invariant, so every buffer-keyed memo is dropped.
-        self.force_deadline_check();
-        self.invalidate_buffer_caches();
+        // at index + 1. The edit costs its own distance (the gap buffer) and
+        // invalidates every buffer-keyed memo, shifts every absolute
+        // position at/after it, and breaks the `raw == s` invariant.
+        self.insert_char(self.index + 1, '{');
     }
 
     /// parse_object.py's `_resolve_object_property_schema`: pick the schema
@@ -730,7 +728,10 @@ impl Parser<'_> {
         key_path: &str,
     ) -> Result<Value, String> {
         self.ctx_push(Ctx::ObjectValue);
-        self.skip_whitespaces();
+        if let Err(err) = self.skip_whitespaces() {
+            self.ctx_pop();
+            return Err(err);
+        }
         let ch = self.cur();
         let result: Result<Value, String> = if matches!(ch, Some(',') | Some('}')) {
             // Upstream logs the stray separator standing in for a value.
@@ -793,20 +794,26 @@ impl Parser<'_> {
             // The splice: replace the attempted span (the '{' at
             // start_index - 1 through the cursor) with the normalized
             // object text; Python's slice assignment clamps its end, and so
-            // does the min() here (the cursor may sit past the end).
+            // does the min() here (the cursor may sit past the end). It is a
+            // buffer edit, so it costs its own distance, drops every
+            // buffer-keyed memo, and stops the zero-copy
+            // missing-opening-brace probe from reading `raw`.
             let end_index = (self.index + 1).min(self.s.len());
-            self.s
-                .splice(start_index - 1..end_index, normalized_object.chars());
-            // An O(n) buffer splice: the next deadline check must read the
-            // clock, keeping the reparse bound tight. It also rewrites the
-            // buffer in place, so every buffer-keyed memo is dropped and the
-            // zero-copy missing-opening-brace probe stops reading `raw`.
-            self.force_deadline_check();
-            self.invalidate_buffer_caches();
+            self.splice_range(start_index - 1, end_index, &normalized_object);
             self.index = start_index;
+            // Charge every empty-object retry against the shared recursion
+            // budget: parse_array_items -> parse_object is deliberately
+            // unguarded (see array.rs), so guarding these retries breaks the
+            // parse_array_items -> parse_object -> repair_empty_object_result
+            // -> parse_array cycle and caps native stack depth at MAX_NESTING.
+            // Nested empty/set-like objects spend one unit for `{` and one for
+            // the retry, giving an exact 100-level admitted boundary (101
+            // raises).
+            self.enter_depth()?;
             self.ctx_push(Ctx::ObjectKey);
             let repaired = self.parse_object(schema, path);
             self.ctx_pop();
+            self.leave_depth();
             let repaired_value = repaired?;
             self.deferred_contexts.push(Ctx::ObjectKey);
             return Ok((true, Some(repaired_value)));
@@ -816,9 +823,11 @@ impl Parser<'_> {
             // members as object keys (null-valued when they are all
             // non-empty strings).
             self.index = start_index;
+            self.enter_depth()?;
             self.ctx_push(Ctx::ObjectKey);
             let set_items = self.parse_array(None, "$", ']');
             self.ctx_pop();
+            self.leave_depth();
             let set_items = set_items?;
             self.deferred_contexts.push(Ctx::ObjectKey);
             if let Value::Array(items) = &set_items {
@@ -846,9 +855,11 @@ impl Parser<'_> {
         if empty_object_repair == EmptyObjectRepair::Array {
             // Upstream logs the empty object and retries it as an array.
             self.index = start_index;
+            self.enter_depth()?;
             self.ctx_push(Ctx::ObjectKey);
             let repaired_array = self.parse_array(None, "$", ']');
             self.ctx_pop();
+            self.leave_depth();
             let repaired_array = repaired_array?;
             self.deferred_contexts.push(Ctx::ObjectKey);
             return Ok((true, Some(repaired_array)));
@@ -873,10 +884,7 @@ impl Parser<'_> {
         // A span this wide is O(remaining) work per empty-object exit (the
         // empty-object quadratic's other half): force the next check.
         self.note_scan_distance(end - (start_index - 1));
-        let attempted_object: String = self
-            .s
-            .get(start_index - 1..end)
-            .map_or_else(String::new, |chars| chars.iter().collect());
+        let attempted_object: String = self.s.substring(start_index - 1, end);
         let mut body: String = attempted_object.chars().skip(1).collect();
         if body.ends_with('}') {
             // body.removesuffix("}")
@@ -960,10 +968,10 @@ impl Parser<'_> {
             return Ok(obj.finish());
         }
 
-        self.skip_whitespaces();
+        self.skip_whitespaces()?;
         if self.cur() == Some(',') {
             self.index += 1;
-            self.skip_whitespaces();
+            self.skip_whitespaces()?;
             if self.cur().is_some_and(|c| STRING_DELIMITERS.contains(&c)) && !self.strict {
                 // Upstream logs the comma + string delimiter after the
                 // closing brace and checks for additional key-value pairs.

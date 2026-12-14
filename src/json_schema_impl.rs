@@ -88,8 +88,9 @@ use std::sync::{Arc, LazyLock};
 
 use crate::fuzzy_impl::jaro_winkler;
 use crate::json_repair::{
-    DEADLINE_TAG, DeadlineMeter, Diagnostic, LINEAR_OBJECT_MAX, NumericLocale, RepairConfig, Value,
-    dumps, exact_decimal_of_float, loads_strict, normalize_big_int_text, py_float_repr, repair,
+    DEADLINE_TAG, DeadlineMeter, Diagnostic, LINEAR_OBJECT_MAX, NumericLocale, RepairConfig,
+    StrictError, Value, dumps, exact_decimal_of_float, loads_strict_with_deadline,
+    normalize_big_int_text, py_float_repr, repair,
 };
 
 /// The schema-nesting cap, matching the parser side's `MAX_NESTING` shape:
@@ -1648,11 +1649,10 @@ impl SchemaRepairer {
     /// (strictly) to the expected container type is unwrapped in both modes;
     /// salvage additionally re-repairs a malformed string through the plain
     /// repair flow and takes the result when it lands the right shape.
-    /// `Err` carries only a deadline abort: the nested `repair()` inherits
-    /// this call's clock, and its expiry must stop the outer repair too
-    /// (a swallowed abort would let the salvage unwrap run past the budget —
-    /// every other failure keeps the original string, the unwrapped value
-    /// merely unhelpful, never wrong).
+    /// `Err` carries only a deadline abort: both the strict parse and the
+    /// nested salvage `repair()` sample/inherit this call's clock, and their
+    /// expiry stops the outer repair too (every other failure keeps the
+    /// original string).
     fn load_json_string_container(
         &self,
         value: Value,
@@ -1664,21 +1664,26 @@ impl SchemaRepairer {
         let Value::Str(text) = &value else {
             return Ok(value);
         };
-        if let Ok(parsed) = loads_strict(text)
-            && matches!(
-                (expected, &parsed),
-                ('[', Value::Array(_)) | ('{', Value::Object(_))
-            )
-        {
-            self.record(
-                "unwrap_string",
-                path,
-                unwrap_detail,
-                Some(value),
-                Some(parsed.clone()),
-                None,
-            );
-            return Ok(parsed);
+        let meter = self.deadline.is_armed().then_some(&self.deadline);
+        match loads_strict_with_deadline(text, meter) {
+            Ok(parsed)
+                if matches!(
+                    (expected, &parsed),
+                    ('[', Value::Array(_)) | ('{', Value::Object(_))
+                ) =>
+            {
+                self.record(
+                    "unwrap_string",
+                    path,
+                    unwrap_detail,
+                    Some(value),
+                    Some(parsed.clone()),
+                    None,
+                );
+                return Ok(parsed);
+            }
+            Ok(_) | Err(StrictError::Invalid) => {}
+            Err(StrictError::DeadlineExceeded(payload)) => return Err(payload),
         }
         if self.salvage {
             // The nested repair shares this call's clock (deadline_clock):
@@ -6193,5 +6198,68 @@ mod tests {
         );
         let r = SchemaRepairer::new(strict.clone(), false, false, NumericLocale::Auto).unwrap();
         assert_eq!(r.repair_value(disjoint, &strict, "$").unwrap(), obj(vec![]));
+    }
+
+    #[test]
+    fn load_json_string_container_honors_the_deadline_and_preserves_invalid_fallthrough() {
+        let expired = std::time::Instant::now() - std::time::Duration::from_millis(10);
+
+        // Valid double-serialized array: must abort via loads_strict_with_deadline
+        // when the repairer's deadline is expired (salvage=false).
+        let arr_schema = obj(vec![("type", Value::Str("array".into()))]);
+        let mut arr_rep =
+            SchemaRepairer::new(arr_schema.clone(), false, false, NumericLocale::Auto).unwrap();
+        arr_rep.set_deadline(expired, 1.0);
+        let arr_text = format!("[{}0]", "0,".repeat(1024));
+        let err = arr_rep
+            .repair_value(Value::Str(arr_text.clone()), &arr_schema, "$")
+            .expect_err("expired deadline must abort strict double-serialized array unwrap");
+        assert!(
+            err.starts_with(DEADLINE_TAG),
+            "expected deadline abort for double-serialized array, got: {err:?}"
+        );
+
+        // Valid double-serialized object: same metered strict unwrap.
+        let obj_schema = obj(vec![("type", Value::Str("object".into()))]);
+        let mut obj_rep =
+            SchemaRepairer::new(obj_schema.clone(), false, false, NumericLocale::Auto).unwrap();
+        obj_rep.set_deadline(expired, 1.0);
+        let mut obj_text = String::from("{");
+        for i in 0..1024 {
+            if i > 0 {
+                obj_text.push(',');
+            }
+            obj_text.push_str(&format!("\"k{i}\":{i}"));
+        }
+        obj_text.push('}');
+        let err = obj_rep
+            .repair_value(Value::Str(obj_text), &obj_schema, "$")
+            .expect_err("expired deadline must abort strict double-serialized object unwrap");
+        assert!(
+            err.starts_with(DEADLINE_TAG),
+            "expected deadline abort for double-serialized object, got: {err:?}"
+        );
+
+        // Ordinary invalid JSON string under a live budget falls through cleanly
+        // (not recolored as a timeout).
+        let mut live_rep =
+            SchemaRepairer::new(obj_schema.clone(), false, false, NumericLocale::Auto).unwrap();
+        live_rep.set_deadline(std::time::Instant::now(), 60_000.0);
+        let invalid_err = live_rep
+            .repair_value(Value::Str("not json".into()), &obj_schema, "$")
+            .expect_err("non-container string under object schema still raises schema error");
+        assert!(
+            !invalid_err.starts_with(DEADLINE_TAG),
+            "invalid JSON fall-through must not surface as a deadline error: {invalid_err:?}"
+        );
+
+        // Generous budget unwraps the valid array container identically to unbounded.
+        let mut gen_rep =
+            SchemaRepairer::new(arr_schema.clone(), false, false, NumericLocale::Auto).unwrap();
+        gen_rep.set_deadline(std::time::Instant::now(), 60_000.0);
+        let unwrapped = gen_rep
+            .repair_value(Value::Str(arr_text), &arr_schema, "$")
+            .expect("generous deadline must unwrap valid double-serialized array");
+        assert!(matches!(unwrapped, Value::Array(items) if items.len() == 1025));
     }
 }

@@ -264,7 +264,7 @@ impl Parser<'_> {
     fn parenthesized_starts_like_literal(&self, inner_start: usize) -> bool {
         let mut prefix = ['\0'; 5];
         let mut len = 0usize;
-        'fold: for ch in self.s[inner_start..].iter().copied().take(5) {
+        'fold: for ch in self.s.iter_range(inner_start, inner_start + 5) {
             #[cfg(test)]
             fold_seam::bump();
             for lower in ch.to_lowercase() {

@@ -199,12 +199,30 @@ fn normalize_int_text(text: &str) -> String {
 }
 
 /// The int class for values past i64: pyo3 has no arbitrary-precision
-/// constructor, so the decimal text goes through the int builtin itself
-/// (`int(text, 10)`: exact, no float detour).
+/// constructor, so the decimal text goes through the int type itself
+/// (`int(text, 10)`: exact, no float detour). `PyInt` is the type object,
+/// not a `builtins` attribute lookup, so rebinding `builtins.int` cannot
+/// redirect it (and CPython's `sys.get_int_max_str_digits()` refusal for
+/// oversized literals is the interpreter's, not a wrapper's, so it still
+/// raises the identical `ValueError`).
 fn bigint_to_py(py: Python<'_>, text: &str) -> PyResult<Py<PyAny>> {
-    let builtins = PyModule::import(py, "builtins")?;
-    let constructor = builtins.getattr("int")?;
-    Ok(constructor.call1((text, 10))?.unbind())
+    Ok(py.get_type::<PyInt>().call1((text, 10))?.unbind())
+}
+
+/// One open container in [`value_to_py`]'s walk: the children still to
+/// build and the Python container they are going into.
+enum OpenContainer<'a, 'py> {
+    Array {
+        remaining: std::slice::Iter<'a, Value>,
+        list: Bound<'py, PyList>,
+    },
+    Object {
+        remaining: std::slice::Iter<'a, (String, Value)>,
+        dict: Bound<'py, PyDict>,
+        /// The key whose value is being built right now: an object frame is
+        /// only ever open while it has one.
+        key: &'a str,
+    },
 }
 
 /// [`Value`] -> Python object tree (the loads/diagnostics return): `dict`
@@ -213,31 +231,110 @@ fn bigint_to_py(py: Python<'_>, text: &str) -> PyResult<Py<PyAny>> {
 /// never lets the MISSING_VALUE sentinel escape (the schema layer
 /// normalizes it), so a defensive `""` render (its normalized form)
 /// stands in for the unreachable case rather than a panic.
-fn value_to_py(py: Python<'_>, value: &Value) -> PyResult<Py<PyAny>> {
-    match value {
-        Value::Null => Ok(py.None()),
-        Value::Bool(flag) => Ok(PyBool::new(py, *flag).to_owned().into_any().unbind()),
-        Value::Int(number) => Ok(number.into_pyobject(py)?.into_any().unbind()),
-        Value::BigInt(text) => bigint_to_py(py, text),
-        Value::Float(number) => Ok(number.into_pyobject(py)?.into_any().unbind()),
-        Value::Str(text) => Ok(text.into_pyobject(py)?.into_any().unbind()),
-        Value::Array(items) => {
-            let list = PyList::empty(py);
-            for item in items {
-                list.append(value_to_py(py, item)?)?;
+///
+/// The walk keeps its own explicit frame stack rather than recursing: the
+/// depth it descends is the repaired document's, which is caller-influenced,
+/// and a deep tree must not be able to overflow this thread's native stack
+/// inside the FFI boundary. Nothing recurses here, so nothing can overflow,
+/// and the frames cost one entry per *open* container (one per level of
+/// depth), not one per node.
+///
+/// There is deliberately no fixed depth ceiling on top of that: the
+/// parser's nesting cap bounds its own recursion depth, not the depth of the
+/// tree it returns, and the two differ by construction. A continuation chain
+/// of N fragments (`{"a":[0],` + `["b":[0],` repeated N times) parses at
+/// N levels of parser recursion but yields a `{"b": [ ... ]}` value nested
+/// N levels of object plus N levels of array deep: the parser admits 198
+/// fragments (see `tests/test_json_repair_native.py`'s exact-cap pin), so a
+/// `MAX_NESTING` ceiling here would refuse a value the parser is required to
+/// produce.
+fn value_to_py<'py>(py: Python<'py>, value: &Value) -> PyResult<Py<PyAny>> {
+    let mut open: Vec<OpenContainer<'_, 'py>> = Vec::new();
+    let mut node: &Value = value;
+    'descend: loop {
+        // Convert this node; a container opens a frame and the walk descends
+        // into its first child instead of building it here.
+        let mut produced: Py<PyAny> = match node {
+            Value::Array(items) => {
+                let list = PyList::empty(py);
+                let mut remaining = items.iter();
+                match remaining.next() {
+                    Some(child) => {
+                        open.push(OpenContainer::Array { remaining, list });
+                        node = child;
+                        continue 'descend;
+                    }
+                    None => list.into_any().unbind(),
+                }
             }
-            Ok(list.into_any().unbind())
-        }
-        Value::Object(entries) => {
-            let dict = PyDict::new(py);
-            for (key, item) in entries {
-                dict.set_item(key, value_to_py(py, item)?)?;
+            Value::Object(entries) => {
+                let dict = PyDict::new(py);
+                let mut remaining = entries.iter();
+                match remaining.next() {
+                    Some((key, child)) => {
+                        open.push(OpenContainer::Object {
+                            remaining,
+                            dict,
+                            key,
+                        });
+                        node = child;
+                        continue 'descend;
+                    }
+                    None => dict.into_any().unbind(),
+                }
             }
-            Ok(dict.into_any().unbind())
+            Value::Null => py.None(),
+            Value::Bool(flag) => PyBool::new(py, *flag).to_owned().into_any().unbind(),
+            Value::Int(number) => number.into_pyobject(py)?.into_any().unbind(),
+            Value::BigInt(text) => bigint_to_py(py, text)?,
+            Value::Float(number) => number.into_pyobject(py)?.into_any().unbind(),
+            Value::Str(text) => text.into_pyobject(py)?.into_any().unbind(),
+            // Unreachable through repair() (the schema layer normalizes it);
+            // its normalized form is the empty string.
+            Value::Missing => "".into_pyobject(py)?.into_any().unbind(),
+        };
+        // `produced` is complete: attach it to the innermost open container
+        // and carry on with that container's next child, closing every
+        // container that just ran out of children on the way out.
+        loop {
+            let Some(frame) = open.last_mut() else {
+                return Ok(produced);
+            };
+            let next_child = match frame {
+                OpenContainer::Array { remaining, list } => {
+                    list.append(&produced)?;
+                    remaining.next()
+                }
+                OpenContainer::Object {
+                    remaining,
+                    dict,
+                    key,
+                } => {
+                    dict.set_item(*key, &produced)?;
+                    match remaining.next() {
+                        Some((next_key, child)) => {
+                            *key = next_key;
+                            Some(child)
+                        }
+                        None => None,
+                    }
+                }
+            };
+            match next_child {
+                Some(child) => {
+                    node = child;
+                    continue 'descend;
+                }
+                // The closed container is now the produced value for its own
+                // parent (`last_mut` just saw this frame, so the pop is Some:
+                // kept total rather than unwrapped).
+                None => match open.pop() {
+                    Some(OpenContainer::Array { list, .. }) => produced = list.into_any().unbind(),
+                    Some(OpenContainer::Object { dict, .. }) => produced = dict.into_any().unbind(),
+                    None => return Ok(produced),
+                },
+            }
         }
-        // Unreachable through repair() (the schema layer normalizes it);
-        // its normalized form is the empty string.
-        Value::Missing => Ok("".into_pyobject(py)?.into_any().unbind()),
     }
 }
 

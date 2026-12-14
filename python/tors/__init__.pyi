@@ -1463,28 +1463,27 @@ def dedent(text: str) -> str: ...
 # diff_opcodes' deadline_ms does: a positive-finite-or-None budget validated
 # up front, TimeoutError on expiry ("<spelling> deadline exceeded: elapsed
 # Xms > deadline_ms Yms"). The clock starts at the top of the call: the
-# fence pre-pass and the json.loads fast-path attempt burn the budget too
-# (a fast path that completes past the budget still returns its answer).
-# The parser-internal missing-opening-object-brace probe is metered as well:
-# it checks the clock when it starts and samples it across wide containers
-# and long strings/whitespace/digit runs, so both strict and non-strict
-# probes raise TimeoutError on expiry.
-# It is a DoS backstop for the quadratic parser shapes shared with upstream
-# json_repair (splice rescans and the backslash-run string scan); when a
-# schema is passed it also bounds the schema alignment layer (key-remap
-# ladder, union/type-union retries, coercion, fill, validation, same soft
-# bound, including the salvage unwrap's nested repair which inherits the
-# caller's budget).
-# A
-# bounded abort, not a speed-up; a completing parse is byte-identical
-# whether or not a deadline is set. The bound is soft (the tight loops
-# sample the clock 1-in-256, re-tightened after every O(n) splice/scan)
-# and bounds CPU time, not native stack growth (runaway continuation
-# recursions are depth-guarded separately). With no deadline, the valid-JSON
-# fast path performs no clock reads (only predictable no-meter branches);
-# the repair parser pays one predicted branch per dispatch turn
-# (~+6% worst-case on a multi-MB skip_json_loads parse); set adds ≤2%.
-# Applies to all three spellings.
+# fence pre-pass consumes the budget, and the json.loads fast-path attempt,
+# the repair parser (dispatch loop, number/comment/whitespace runs, buffer
+# edits, lookahead scans), the missing-opening-object-brace probe (in both
+# strict and non-strict modes), and the schema alignment layer all sample
+# it. Work that finishes before a check observes expiry returns normally; a
+# stage that observes expiry raises TimeoutError rather than finishing.
+# It is a DoS backstop for the quadratic empty-object span classifier shared
+# with upstream json_repair (the duplicate-key and escaped-object buffer
+# edits and the backslash-run string scan are linear); when a schema is
+# passed it also bounds the schema alignment layer (key-remap ladder,
+# union/type-union retries, coercion, fill, validation, and string-container
+# unwrapping, including the salvage unwrap's nested repair which inherits
+# the caller's budget). A bounded abort, not a speed-up; a completing parse
+# is byte-identical whether or not a deadline is set. The bound is soft (the
+# tight loops sample the clock 1-in-256, re-tightened after every O(n)
+# splice/scan) and bounds CPU time, not native stack growth (runaway
+# continuation, retry, and fenced-block recursions are depth-guarded
+# separately). With no deadline, the valid-JSON fast path performs no clock
+# reads (only predictable no-meter branches); the repair parser pays one
+# predicted branch per dispatch turn (~+6% worst-case on a multi-MB
+# skip_json_loads parse); set adds <=2%. Applies to all three spellings.
 def repair_json(
     s: str,
     *,
