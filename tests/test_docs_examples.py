@@ -1193,6 +1193,23 @@ class TestCompiledKeyMatcherExamples:
         with pytest.raises(ValueError, match='case_fold="unicode" requires case_insensitive=true'):
             tors.CompiledKeyMatcher(["a"], case_insensitive=False, case_fold="unicode")
 
+    def test_limit_examples(self) -> None:
+        capped = tors.CompiledKeyMatcher(["token"], max_input_chars=8)
+        assert capped.is_sensitive("x.token") is True
+        with pytest.raises(
+            ValueError, match="max_input_chars exceeded: more than 8 characters"
+        ):
+            capped.matching_key("http.request.header.token")
+
+        closed = tors.CompiledKeyMatcher(
+            ["token"], max_input_chars=8, on_limit_exceeded="match"
+        )
+        assert closed.is_sensitive("http.request.header.token") is True
+        with pytest.raises(
+            ValueError, match="max_input_chars exceeded: more than 8 characters"
+        ):
+            closed.matching_key("http.request.header.token")
+
 
 class TestCompiledPatternsExamples:
     """docs/api.md's ``tors.CompiledPatterns`` membership and overlap

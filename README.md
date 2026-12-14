@@ -155,6 +155,10 @@ edge cases are in the [API reference](docs/api.md). The three scrubbers
 take the same `max_input_chars` cap as `CompiledRedactor`, and the three scrubs
 take the same `on_limit_exceeded`/`overflow_replacement` policy, so a bounded call
 refuses or answers fail-closed without ever reading an oversized text.
+`CompiledKeyMatcher` takes the same `max_input_chars` cap with its own
+`on_limit_exceeded` words (`"throw"` refuses, `"match"` fails closed for
+`is_sensitive` only), so an oversized key is answered without scanning or
+borrowing it.
 
 | family | functions |
 |---|---|

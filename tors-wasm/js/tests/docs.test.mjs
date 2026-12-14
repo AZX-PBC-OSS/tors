@@ -322,6 +322,25 @@ test("docs key-matcher case-fold examples match runtime behavior", () => {
   );
 });
 
+test("docs key-matcher limit examples match runtime behavior", () => {
+  // `docs/wasm.md` and the README's capped examples, through the built package.
+  withHandle(CompiledKeyMatcher.fromKeys(["token"], { maxInputChars: 8 }), (capped) => {
+    assert.equal(capped.isSensitive("x.token"), true);
+    refused("input_limit_exceeded", () =>
+      capped.matchingKey("http.request.header.token"),
+    );
+  });
+  withHandle(
+    CompiledKeyMatcher.fromKeys(["token"], { maxInputChars: 8, onLimitExceeded: "match" }),
+    (closed) => {
+      assert.equal(closed.isSensitive("http.request.header.token"), true);
+      refused("input_limit_exceeded", () =>
+        closed.matchingKey("http.request.header.token"),
+      );
+    },
+  );
+});
+
 test("docs lone-surrogate examples match runtime behavior", () => {
   assert.equal(hasVisibleInk("\ud800"), false);
   assert.equal(hasVisibleInk("\ufffd"), true);

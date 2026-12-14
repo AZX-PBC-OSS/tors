@@ -25,7 +25,7 @@ use serde_json::Value;
 use tors::controls_impl::{self, ControlMode, ControlReplacement, ControlScrubOptions};
 use tors::fold_impl::{self, FoldError, Mode, StripMode};
 use tors::pii_impl::{self, KeyFamily, PiiRules, SpanKind, StructuredRule};
-use tors::redactor_impl::{LimitPolicy, RedactorError, RedactorErrorKind};
+use tors::redactor_impl::{KeyMatcherLimitPolicy, LimitPolicy, RedactorError, RedactorErrorKind};
 use tors::scrub_impl::{self, RuleSet};
 use tors::secret_impl::{self, SecretKind, SecretRules};
 
@@ -342,6 +342,22 @@ pub(crate) fn parse_limit_policy(
             format!("on_limit_exceeded must be one of (\"throw\", \"redact\"), not {other:?}"),
         )),
     }
+}
+
+/// The key matcher's `on_limit_exceeded` as the core's policy. Its vocabulary
+/// is `"throw"`/`"match"` with no replacement half, so this is one closed-set
+/// lookup rather than [`parse_limit_policy`]'s pair rule.
+pub(crate) fn parse_key_limit_policy(
+    on_limit_exceeded: Option<&str>,
+    code: ErrorCode,
+) -> Result<KeyMatcherLimitPolicy, CoreError> {
+    parse_enum(
+        "on_limit_exceeded",
+        on_limit_exceeded.unwrap_or("throw"),
+        KeyMatcherLimitPolicy::from_name,
+        &KeyMatcherLimitPolicy::NAMES,
+        code,
+    )
 }
 
 /// Classify a scan refusal for the WASM boundary. `refused` is what a bad

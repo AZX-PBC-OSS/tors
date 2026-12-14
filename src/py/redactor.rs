@@ -49,14 +49,14 @@ use crate::py::_borrow::{
     extract_optional_usize, quoted_names,
 };
 use crate::py::_limit::{
-    extract_max_input_chars, over_input_cap, parse_limit_policy, refuse_input_limit,
-    refuse_report_limit_pre_borrow, value_error, with_refused_kind,
+    extract_max_input_chars, over_input_cap, parse_key_limit_policy, parse_limit_policy,
+    refuse_input_limit, refuse_report_limit_pre_borrow, value_error, with_refused_kind,
 };
 use crate::redactor_impl::{
     self, Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher as CoreKeyMatcher,
     CompiledRedactor as CoreRedactor, CompiledRedactorOptions, KeyCaseFold, KeyMatch,
-    KeyMatcherOptions, KeyMode, MAX_RULES, MAX_SEGMENTS, QuoteMode, RedactTarget, Replace,
-    RuleSpec, RuleSpecKind, Seg, Validator,
+    KeyMatcherOptions, KeyMode, LimitedKeyMatcher, MAX_RULES, MAX_SEGMENTS, QuoteMode,
+    RedactTarget, Replace, RuleSpec, RuleSpecKind, Seg, Validator,
 };
 
 fn extract_i64(value: &Bound<'_, PyAny>, key: &str, what: Option<&str>) -> PyResult<i64> {
@@ -1044,7 +1044,7 @@ fn render_span(py: Python<'_>, span: redactor_impl::SpanInfo) -> PyResult<Py<PyA
 /// A compiled sensitive-key matcher over metadata key paths.
 #[pyclass(name = "CompiledKeyMatcher", frozen)]
 pub struct CompiledKeyMatcher {
-    core: CoreKeyMatcher,
+    core: LimitedKeyMatcher,
 }
 
 #[pymethods]
@@ -1052,10 +1052,16 @@ impl CompiledKeyMatcher {
     /// `tors.CompiledKeyMatcher(keys, *, match_mode="segment",
     /// separators="._-", exact_keys=None, case_insensitive=True,
     /// split_camel_case=False, separator_equivalence=False,
-    /// case_fold="ascii")`. `case_fold="unicode"` selects Unicode simple
-    /// case folding and is refused with `case_insensitive=False`.
+    /// case_fold="ascii", max_input_chars=None, on_limit_exceeded="throw")`.
+    /// `case_fold="unicode"` selects Unicode simple case folding and is
+    /// refused with `case_insensitive=False`. `max_input_chars` caps the
+    /// Unicode scalar values one query may hold, measured on the argument's
+    /// own code-point count; `on_limit_exceeded` selects what a query past it
+    /// answers: `"throw"` refuses, while `"match"` fails closed for
+    /// `is_sensitive` (answers `True`) and still refuses `matching_key`,
+    /// because a key name cannot be fabricated from a text nobody scanned.
     #[new]
-    #[pyo3(signature = (keys, *, match_mode = "segment", separators = "._-", exact_keys = None, case_insensitive = true, split_camel_case = false, separator_equivalence = false, case_fold = "ascii"))]
+    #[pyo3(signature = (keys, *, match_mode = "segment", separators = "._-", exact_keys = None, case_insensitive = true, split_camel_case = false, separator_equivalence = false, case_fold = "ascii", max_input_chars = None, on_limit_exceeded = "throw"))]
     #[expect(
         clippy::too_many_arguments,
         reason = "pyo3 constructor requires flat Rust parameters matching the Python signature"
@@ -1070,6 +1076,8 @@ impl CompiledKeyMatcher {
         split_camel_case: bool,
         separator_equivalence: bool,
         case_fold: &str,
+        max_input_chars: Option<Bound<'_, PyAny>>,
+        on_limit_exceeded: &str,
     ) -> PyResult<Self> {
         let mode = KeyMode::from_name(match_mode).ok_or_else(|| {
             with_refused_kind(
@@ -1089,6 +1097,8 @@ impl CompiledKeyMatcher {
                 )),
             )
         })?;
+        let max_input_chars = extract_max_input_chars(py, max_input_chars)?;
+        let limit_policy = parse_key_limit_policy(py, on_limit_exceeded)?;
         let keys = str_sequence("CompiledKeyMatcher", "keys", keys)
             .map_err(|err| with_refused_kind(py, err))?;
         let exact_keys = match exact_keys {
@@ -1104,25 +1114,49 @@ impl CompiledKeyMatcher {
             split_camel_case,
             separator_equivalence,
         };
-        let core = py
+        let compiled = py
             .detach(|| CoreKeyMatcher::compile_with_options(keys, exact_keys, options))
             .map_err(|err| value_error(py, err))?;
-        Ok(Self { core })
+        Ok(Self {
+            core: LimitedKeyMatcher::new(compiled, max_input_chars, limit_policy),
+        })
     }
 
     /// The matched configured pattern in its original registration
     /// spelling, or `None`. A lone surrogate in `key` is neutralized 1:1, so
     /// the query is total; a configured pattern never holds one (config
     /// arguments stay strict).
+    ///
+    /// A `key` past `max_input_chars` always raises, whatever
+    /// `on_limit_exceeded`: a matched key name can never be fabricated from a
+    /// text that was not scanned.
     fn matching_key(&self, py: Python<'_>, key: Bound<'_, PyString>) -> PyResult<Option<String>> {
+        if let Some(max) = over_input_cap(&key, self.core.max_input_chars())? {
+            return Err(refuse_input_limit(py, max));
+        }
         let view = borrow_str_surrogate_safe(&key)?;
-        Ok(py.detach(|| self.core.matching_key(view.text()).map(str::to_owned)))
+        py.detach(|| {
+            self.core
+                .matching_key(view.text())
+                .map(|hit| hit.map(str::to_owned))
+        })
+        .map_err(|err| value_error(py, err))
     }
 
-    /// Is `key` sensitive? Exactly `matching_key(key) is not None`.
+    /// Is `key` sensitive? Exactly `matching_key(key) is not None`, except
+    /// past `max_input_chars`: then `on_limit_exceeded="throw"` raises, while
+    /// `"match"` answers `True` without scanning the key.
     fn is_sensitive(&self, py: Python<'_>, key: Bound<'_, PyString>) -> PyResult<bool> {
+        if let Some(max) = over_input_cap(&key, self.core.max_input_chars())? {
+            return self
+                .core
+                .limit_policy()
+                .overflow_is_sensitive(max)
+                .map_err(|err| value_error(py, err));
+        }
         let view = borrow_str_surrogate_safe(&key)?;
-        Ok(py.detach(|| self.core.is_sensitive(view.text())))
+        py.detach(|| self.core.is_sensitive(view.text()))
+            .map_err(|err| value_error(py, err))
     }
 
     /// The registered key count (`keys` plus `exact_keys`, duplicates and

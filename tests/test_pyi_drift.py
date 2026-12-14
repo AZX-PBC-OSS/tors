@@ -538,6 +538,31 @@ def test_limit_exceeded_action_literal_covers_the_runtime_closed_set() -> None:
         )
 
 
+def test_key_matcher_limit_exceeded_action_literal_covers_the_runtime_closed_set() -> None:
+    """Every advertised `KeyMatcherLimitExceededAction` spelling is accepted by
+    `CompiledKeyMatcher`, and its invalid-action refusal reports exactly the
+    advertised set: the alias, the stub, and the native parser share one closed
+    vocabulary, and it is distinct from the redactor's `LimitExceededAction`."""
+    from typing import get_args
+
+    published = set(get_args(tors.KeyMatcherLimitExceededAction))
+    assert published == {"throw", "match"}
+    for spelling in sorted(published):
+        assert len(tors.CompiledKeyMatcher(["token"], on_limit_exceeded=spelling)) == 1
+
+    with pytest.raises(ValueError, match="must be one of") as exc_info:
+        tors.CompiledKeyMatcher(
+            ["token"], on_limit_exceeded="__invalid__"  # type: ignore[arg-type]
+        )
+    assert getattr(exc_info.value, "kind", None) == "refused"
+    reported = _advertised_one_of(str(exc_info.value))
+    assert reported == published, (
+        f"CompiledKeyMatcher reports {sorted(reported)} while "
+        f"KeyMatcherLimitExceededAction advertises {sorted(published)}: keep the "
+        "alias and the Rust parser in lockstep"
+    )
+
+
 def test_fold_mode_literal_covers_the_runtime_closed_set() -> None:
     """Every advertised `FoldMode` folds through `fold_with_offsets` (sync
     and `tors.aio` twin), `CompiledRedactor.scrub_folded`,

@@ -2,8 +2,9 @@
 //! `tors.CompiledRedactor`: application-specific redaction patterns compiled
 //! once from a closed rule vocabulary, scanned in one detached pass per rule,
 //! and replayed as fail-closed spans. This module also re-exports
-//! [`CompiledKeyMatcher`] (with its option, mode, case-fold, and budget
-//! definitions) alongside [`RedactorError`] and [`RedactorErrorKind`].
+//! [`CompiledKeyMatcher`] and [`LimitedKeyMatcher`] (with their option, mode,
+//! case-fold, limit-policy, and budget definitions) alongside [`RedactorError`]
+//! and [`RedactorErrorKind`].
 //!
 //! # Why a vocabulary instead of regexes
 //!
@@ -173,8 +174,8 @@ use crate::scrub_impl::{LogRule, RuleSet, is_python_space};
 use crate::secret_impl::SecretRules;
 
 pub use crate::key_matcher_impl::{
-    CompiledKeyMatcher, KeyCaseFold, KeyMatcherOptions, KeyMode, MAX_KEY_MATCHER_BYTES,
-    MAX_KEY_MATCHER_KEYS,
+    CompiledKeyMatcher, KeyCaseFold, KeyMatcherLimitPolicy, KeyMatcherOptions, KeyMode,
+    LimitedKeyMatcher, MAX_KEY_MATCHER_BYTES, MAX_KEY_MATCHER_KEYS,
 };
 pub use crate::limit_impl::LimitPolicy;
 pub use crate::redactor_error::{MAX_SPEC_BYTES, RedactorError, RedactorErrorKind};

@@ -4764,6 +4764,8 @@ class CompiledKeyMatcher:
         split_camel_case: bool = False,
         separator_equivalence: bool = False,
         case_fold: Literal["ascii", "unicode"] = "ascii",
+        max_input_chars: int | None = None,
+        on_limit_exceeded: Literal["throw", "match"] = "throw",
     ) -> None: ...
     def matching_key(self, key: str) -> str | None: ...
     def is_sensitive(self, key: str) -> bool: ...
@@ -4854,8 +4856,23 @@ at most 4,096 total keys across `keys` and `exact_keys`
 (`MAX_KEY_MATCHER_KEYS`) and at most 65,536 UTF-8 bytes across `keys`,
 `exact_keys`, and `separators` (`MAX_KEY_MATCHER_BYTES`) — raising
 `ValueError` when either budget is exceeded. Every `ValueError` raised by
-`CompiledKeyMatcher` carries a `.kind` attribute set to `"refused"` (the
-configuration/validation kind in the taxonomy shared with `CompiledRedactor`).
+`CompiledKeyMatcher` carries a `.kind` attribute: `"refused"` for the
+configuration and validation errors above (the kind shared with
+`CompiledRedactor`), and `"input_limit_exceeded"` for a query past
+`max_input_chars`.
+
+`max_input_chars` caps the Unicode scalar values one queried key may hold,
+counted as a Python character count: an astral character and a lone surrogate
+each count one. The count is read from the argument's own code-point length,
+before any UTF-8 copy of it is built, so an oversized key is answered for its
+length alone (a `str` subclass overriding `__len__` cannot defeat it).
+`on_limit_exceeded` selects the answer past the cap: `"throw"` (the default)
+raises `ValueError` carrying `.kind == "input_limit_exceeded"`, while
+`"match"` fails closed for `is_sensitive`, answering `True` without scanning
+the key. `matching_key` raises under both policies, because a matched key
+name can never be fabricated from a text that was never examined. The
+defaults leave a matcher unbounded and throwing, so a matcher that does not
+ask for a limit behaves exactly as before.
 
 `matching_key(key)` returns the matched entry **in its original
 registration spelling** (`"api_key"` comes back as `"api_key"`, not the
@@ -4866,9 +4883,10 @@ longest cover, then a spelling literally present in the key over one that
 only matches after canonicalization, then the longest registered entry in
 bytes, then the earliest registration index. So with `api-key`
 and `api_key` both registered, `x.api-key.v1` reports `api-key`.
-`is_sensitive(key)` is exactly `matching_key(key) is not None`. A lone
-surrogate in `key` is neutralized 1:1 to `U+FFFD` before matching, and it is
-never a separator, so it cannot close a `token` segment (see
+Within the input cap, `is_sensitive(key)` is exactly `matching_key(key) is not
+None`; past it, the overflow policy above applies. A lone surrogate in `key`
+is neutralized 1:1 to `U+FFFD` before matching, and it is never a separator,
+so it cannot close a `token` segment (see
 [Lone surrogates](#lone-surrogates)).
 
 ```python
@@ -4952,6 +4970,22 @@ tors.CompiledKeyMatcher(
 # None  (K never creates a camelCase boundary)
 tors.CompiledKeyMatcher(["a"], case_insensitive=False, case_fold="unicode")
 # ValueError: case_fold="unicode" requires case_insensitive=true
+```
+
+An input cap and its overflow policy, the same `max_input_chars` every other
+entry point takes:
+
+```python
+capped = tors.CompiledKeyMatcher(["token"], max_input_chars=8)
+capped.is_sensitive("x.token")
+# True
+capped.matching_key("http.request.header.token")
+# ValueError: max_input_chars exceeded: more than 8 characters
+closed = tors.CompiledKeyMatcher(["token"], max_input_chars=8, on_limit_exceeded="match")
+closed.is_sensitive("http.request.header.token")
+# True  (fail-closed: the key was never scanned)
+closed.matching_key("http.request.header.token")
+# ValueError: max_input_chars exceeded: more than 8 characters
 ```
 
 ## `tors.Rule` / `tors.Seg` / `tors.Replace`

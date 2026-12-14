@@ -486,12 +486,22 @@ impl WasmKeyMatcher {
     }
 
     /// Forward to [`compiled::KeyMatcher::is_sensitive`].
-    pub fn is_sensitive(&self, key: &str) -> bool {
-        self.inner.is_sensitive(key)
+    pub fn is_sensitive(&self, key: &str) -> Result<bool, String> {
+        js(self.inner.is_sensitive(key))
     }
 
     /// Forward to [`compiled::KeyMatcher::matching_key`].
-    pub fn matching_key(&self, key: &str) -> Option<String> {
-        self.inner.matching_key(key)
+    pub fn matching_key(&self, key: &str) -> Result<Option<String>, String> {
+        js(self.inner.matching_key(key))
+    }
+
+    /// Forward to [`compiled::KeyMatcher::max_input_chars`].
+    pub fn max_input_chars(&self) -> Option<u32> {
+        self.inner.max_input_chars()
+    }
+
+    /// Forward to [`compiled::KeyMatcher::on_limit_exceeded`].
+    pub fn on_limit_exceeded(&self) -> String {
+        self.inner.on_limit_exceeded().to_owned()
     }
 }

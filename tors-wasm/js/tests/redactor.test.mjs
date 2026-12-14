@@ -48,6 +48,24 @@ const PARITY_MATRIX = JSON.parse(
   readFileSync(fileURLToPath(new URL("../../../tests/key_matcher_parity.json", import.meta.url)), "utf8"),
 );
 
+/**
+ * Assert one limit-parity expectation: a value, `null`, or `{ refused: code }`.
+ * The same document drives every surface, so the refusal code is pinned here too;
+ * `matchingKey` answers `undefined` for "no match", which the document spells `null`.
+ */
+function assertExpectation(matcher, method, key, expected, name) {
+  if (expected !== null && typeof expected === "object") {
+    refused(expected.refused, () => matcher[method](key));
+    return;
+  }
+  const actual = matcher[method](key);
+  assert.equal(
+    method === "matchingKey" ? (actual ?? null) : actual,
+    expected,
+    `${name}: ${method}(${key})`,
+  );
+}
+
 /** The package root this suite belongs to. */
 const PACKAGE = join(import.meta.dirname, "..");
 
@@ -1748,6 +1766,32 @@ test("a spec is validated fail-closed before any text is scanned", () => {
   );
 });
 
+test("fromRules and fromKeys refuse unknown option keys fail-closed", () => {
+  for (const options of [
+    { maxInputChar: 5, onLimitExceeded: "redact" },
+    { max_input_chars: 5 },
+    { extra: true },
+    { toString: "x" },
+  ]) {
+    refused("invalid_spec", () => CompiledRedactor.fromRules([], options));
+  }
+  withHandle(CompiledRedactor.fromRules([], null), (redactor) => {
+    assert.equal(redactor.scrub("ok"), "ok");
+  });
+
+  for (const options of [
+    { maxInputChar: 5, onLimitExceeded: "match" },
+    { max_input_chars: 5 },
+    { extra: true },
+    { toString: "x" },
+  ]) {
+    refused("invalid_spec", () => CompiledKeyMatcher.fromKeys(["token"], options));
+  }
+  withHandle(CompiledKeyMatcher.fromKeys(["token"], null), (matcher) => {
+    assert.equal(matcher.isSensitive("x.token"), true);
+  });
+});
+
 test("compiled-handle text arguments are total, while spec and mode arguments stay strict", () => {
   withHandle(CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 4 })]), (redactor) =>
     withHandle(CompiledKeyMatcher.fromKeys(["token"]), (matcher) => {
@@ -2218,6 +2262,14 @@ test("the key matcher agrees with the cross-surface parity matrix", () => {
       }
     });
   }
+  for (const { name, spec, queries } of PARITY_MATRIX.limits) {
+    withHandle(CompiledKeyMatcher.fromJson(JSON.stringify(spec)), (matcher) => {
+      for (const query of queries) {
+        assertExpectation(matcher, "matchingKey", query.key, query.matching_key, name);
+        assertExpectation(matcher, "isSensitive", query.key, query.is_sensitive, name);
+      }
+    });
+  }
   for (const { name, spec } of PARITY_MATRIX.refusals) {
     try {
       refused("invalid_spec", () => CompiledKeyMatcher.fromJson(JSON.stringify(spec)));
@@ -2225,6 +2277,109 @@ test("the key matcher agrees with the cross-surface parity matrix", () => {
       assert.fail(`${name}: ${error.message}`);
     }
   }
+});
+
+test("a compiled key matcher caps its queries and fails closed under match", () => {
+  withHandle(CompiledKeyMatcher.fromKeys(["token"], { maxInputChars: 5 }), (throwing) => {
+    assert.equal(throwing.isSensitive("token"), true);
+    assert.equal(throwing.matchingKey("token"), "token");
+    refused("input_limit_exceeded", () => throwing.isSensitive("x.token"));
+    refused("input_limit_exceeded", () => throwing.matchingKey("x.token"));
+
+    // The cap counts Unicode scalars: two astral scalars and two lone surrogates
+    // each fit a two-scalar cap, where their UTF-16 widths do not.
+    withHandle(CompiledKeyMatcher.fromKeys(["token"], { maxInputChars: 2 }), (two) => {
+      assert.equal(two.isSensitive("\u{1f389}\u{1f389}"), false);
+      assert.equal(two.isSensitive("\ud800\ud800"), false);
+      refused("input_limit_exceeded", () => two.isSensitive("ab\u{1f389}"));
+      refused("input_limit_exceeded", () => two.isSensitive("\ud800\ud800\ud800"));
+    });
+  });
+
+  // `"match"` fails closed for the fire predicate only: a key name is never
+  // fabricated, so `matchingKey` still refuses under both policies.
+  withHandle(
+    CompiledKeyMatcher.fromKeys(["token"], { maxInputChars: 5, onLimitExceeded: "match" }),
+    (matching) => {
+      assert.equal(matching.isSensitive("x.token"), true);
+      refused("input_limit_exceeded", () => matching.matchingKey("x.token"));
+      assert.equal(matching.isSensitive("\ud800\ud800\ud800\ud800\ud800\ud800"), true);
+      refused("input_limit_exceeded", () =>
+        matching.matchingKey("\ud800\ud800\ud800\ud800\ud800\ud800"),
+      );
+      assert.equal(matching.matchingKey("token"), "token");
+      assert.equal(matching.isSensitive("nope"), false);
+    },
+  );
+});
+
+test("a portable key matcher spec carries the input cap and its policy", () => {
+  withHandle(
+    CompiledKeyMatcher.fromJson(
+      JSON.stringify({ keys: ["token"], max_input_chars: 3, on_limit_exceeded: "match" }),
+    ),
+    (ported) => {
+      assert.equal(ported.isSensitive("x.token"), true);
+      refused("input_limit_exceeded", () => ported.matchingKey("x.token"));
+    },
+  );
+
+  // `null` is unbounded for both fields; a wrong spelling or type is `invalid_spec`.
+  withHandle(
+    CompiledKeyMatcher.fromJson(
+      JSON.stringify({ keys: ["token"], max_input_chars: null, on_limit_exceeded: null }),
+    ),
+    (unbounded) => {
+      assert.equal(unbounded.isSensitive("x.token"), true);
+    },
+  );
+  withHandle(
+    CompiledKeyMatcher.fromKeys(["token"], { maxInputChars: 2 ** 32 - 1 }),
+    (largest) => {
+      assert.equal(largest.isSensitive("token"), true);
+    },
+  );
+  for (const spec of [
+    { keys: ["token"], on_limit_exceeded: "redact" },
+    { keys: ["token"], max_input_chars: -1 },
+    { keys: ["token"], max_input_chars: 1.5 },
+    { keys: ["token"], max_input_chars: 2 ** 32 },
+    { keys: ["token"], max_input_chars: "5" },
+    { keys: ["token"], on_limit_exceeded: 1 },
+  ]) {
+    refused("invalid_spec", () => CompiledKeyMatcher.fromJson(JSON.stringify(spec)));
+  }
+  for (const options of [
+    { onLimitExceeded: "redact" },
+    { onLimitExceeded: null },
+    { maxInputChars: null },
+    { maxInputChars: "5" },
+    { maxInputChars: () => 5 },
+    { maxInputChars: 1n },
+    { maxInputChars: 2 ** 32 },
+    { maxInputChars: Number.POSITIVE_INFINITY },
+  ]) {
+    refused("invalid_spec", () => CompiledKeyMatcher.fromKeys(["token"], options));
+  }
+  refused("argument_not_utf8", () =>
+    CompiledKeyMatcher.fromKeys(["token"], { onLimitExceeded: "\ud800" }),
+  );
+});
+
+test("key matcher limits preserve argument and disposal error precedence", () => {
+  withHandle(
+    CompiledKeyMatcher.fromKeys(["token"], { maxInputChars: 0, onLimitExceeded: "match" }),
+    (matcher) => {
+      refused("invalid_argument", () => matcher.isSensitive(null));
+      refused("invalid_argument", () => matcher.matchingKey(7));
+
+      matcher.free();
+      // Disposal is checked first even where the key would overflow and the policy
+      // would otherwise answer fail-closed.
+      refused("handle_disposed", () => matcher.isSensitive("x"));
+      refused("handle_disposed", () => matcher.matchingKey("x"));
+    },
+  );
 });
 
 /**

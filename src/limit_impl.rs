@@ -1,6 +1,7 @@
-//! The input-limit machinery the declarative redaction engine and the
-//! standalone scrubbers share: the overflow policy, the scalar-count input
-//! cap, and the replacement budget a fail-closed answer may carry.
+//! The input-limit machinery the declarative redaction engine, its limited
+//! key matcher, and the standalone scrubbers share: the overflow policy, the
+//! scalar-count input cap, and the replacement budget a fail-closed answer may
+//! carry.
 //!
 //! [`LimitPolicy`] is re-exported through `redactor_impl`, so
 //! `tors::redactor_impl::LimitPolicy` stays the one public path.
@@ -71,9 +72,10 @@ pub(crate) fn over_input_chars(text: &str, max: usize) -> bool {
 
 /// Refuse `text` past `max_input_chars`, whatever the policy.
 ///
-/// The report path's guard: a report assembled from a text no scan examined
-/// would describe redactions that never happened, so it can never be answered
-/// fail-closed the way a scrub can.
+/// The guard for reports and matched-key lookups: a report or registered key
+/// name assembled from a text no scan examined would describe work that never
+/// happened, so neither can be answered fail-closed the way a scrub or fire
+/// predicate can.
 pub(crate) fn refuse_input_over_limit(text: &str, max_input_chars: Option<usize>) -> Result<()> {
     match max_input_chars {
         Some(max) if over_input_chars(text, max) => Err(RedactorError::input_limit_exceeded(max)),

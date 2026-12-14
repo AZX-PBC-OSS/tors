@@ -1,5 +1,5 @@
 {
-  "comment": "The canonical cross-surface key-matcher parity matrix: one shared set of portable JSON spec documents, query keys, and expected outcomes that every surface's hermetic suite consumes unchanged (Rust core tests in src/key_matcher_impl.rs, Python tests/test_redactor.py, WASM Rust tests tors-wasm/tests/compiled.rs, and the built package's tors-wasm/js/tests/redactor.test.mjs). The spec documents speak the portable schema exactly (snake_case, absent fields taking the documented defaults), so each suite maps a document onto its own constructor and asserts the same is_sensitive / matching_key / refusal outcome. Refusals are spec-content rejections every surface must refuse with its own error type; per-surface error classes and non-boolean/null flag handling stay in each suite's own tests.",
+  "comment": "The canonical cross-surface key-matcher parity matrix: one shared set of portable JSON spec documents, query keys, and expected outcomes that every surface's hermetic suite consumes unchanged (Rust core tests in src/key_matcher_impl.rs, Python tests/test_key_matcher.py, WASM Rust tests tors-wasm/tests/compiled.rs, and the built package's tors-wasm/js/tests/redactor.test.mjs). The spec documents speak the portable schema exactly (snake_case, absent fields taking the documented defaults), so each suite maps a document onto its own constructor and asserts the same is_sensitive / matching_key / refusal outcome. A `limits` case adds the input cap and overflow policy, with each query's expectation a value, null, or {\"refused\": <kind>} so the refusal kind is pinned across every surface too. Refusals are spec-content rejections every surface must refuse with its own error type; per-surface error classes and non-boolean/null flag handling stay in each suite's own tests.",
   "matches": [
     {
       "name": "default-segment-options",
@@ -590,6 +590,88 @@
       },
       "queries": [
         { "key": "\ud837\udf40", "match": null }
+      ]
+    }
+  ],
+  "limits": [
+    {
+      "name": "throw-policy-at-and-past-the-cap",
+      "spec": {
+        "keys": ["token"],
+        "max_input_chars": 5,
+        "on_limit_exceeded": "throw"
+      },
+      "queries": [
+        { "key": "", "matching_key": null, "is_sensitive": false },
+        { "key": "token", "matching_key": "token", "is_sensitive": true },
+        {
+          "key": "x.token",
+          "matching_key": { "refused": "input_limit_exceeded" },
+          "is_sensitive": { "refused": "input_limit_exceeded" }
+        }
+      ]
+    },
+    {
+      "name": "match-policy-fails-closed-for-is-sensitive-only",
+      "spec": {
+        "keys": ["token"],
+        "max_input_chars": 5,
+        "on_limit_exceeded": "match"
+      },
+      "queries": [
+        { "key": "tok", "matching_key": null, "is_sensitive": false },
+        {
+          "key": "x.token",
+          "matching_key": { "refused": "input_limit_exceeded" },
+          "is_sensitive": true
+        }
+      ]
+    },
+    {
+      "name": "the-default-policy-is-throw",
+      "spec": {
+        "keys": ["tok"],
+        "max_input_chars": 3
+      },
+      "queries": [
+        { "key": "tok", "matching_key": "tok", "is_sensitive": true },
+        {
+          "key": "toke",
+          "matching_key": { "refused": "input_limit_exceeded" },
+          "is_sensitive": { "refused": "input_limit_exceeded" }
+        }
+      ]
+    },
+    {
+      "name": "the-cap-counts-scalars-so-an-astral-pair-is-one",
+      "spec": {
+        "keys": ["token"],
+        "max_input_chars": 2,
+        "on_limit_exceeded": "throw"
+      },
+      "queries": [
+        { "key": "\ud83c\udf89\ud83c\udf89", "matching_key": null, "is_sensitive": false },
+        { "key": "a\ud83c\udf89", "matching_key": null, "is_sensitive": false },
+        {
+          "key": "ab\ud83c\udf89",
+          "matching_key": { "refused": "input_limit_exceeded" },
+          "is_sensitive": { "refused": "input_limit_exceeded" }
+        }
+      ]
+    },
+    {
+      "name": "a-zero-cap-admits-only-the-empty-key",
+      "spec": {
+        "keys": ["token"],
+        "max_input_chars": 0
+      },
+      "queries": [
+        { "key": "", "matching_key": null, "is_sensitive": false },
+        {
+          "key": "a",
+          "matching_key": { "refused": "input_limit_exceeded" },
+          "is_sensitive": { "refused": "input_limit_exceeded" }
+        }
       ]
     }
   ],

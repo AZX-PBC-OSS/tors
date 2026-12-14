@@ -930,6 +930,16 @@ assert ascii_matcher.matching_key("x.pa\u017fswd") is None
 assert len(ascii_matcher) == 1
 assert repr(ascii_matcher) == "CompiledKeyMatcher(1 keys)"
 
+# The matcher's input cap takes its own closed action vocabulary: `"match"`
+# fails closed for `is_sensitive` only, so the alias is one spelling narrower
+# than the redactor's `LimitExceededAction`.
+key_limit_action: tors.KeyMatcherLimitExceededAction = "match"
+capped_matcher: tors.CompiledKeyMatcher = tors.CompiledKeyMatcher(
+    ["token"], max_input_chars=64, on_limit_exceeded=key_limit_action
+)
+assert capped_matcher.is_sensitive("x.token") is True
+assert capped_matcher.matching_key("token") == "token"
+
 # The rule vocabulary the builders spell is closed the same way: one alias per
 # `Rule.*`/`Seg.*` closed set, so each spelling a caller may pass is a name the
 # engine accepts.
@@ -1001,6 +1011,21 @@ def case_fold_spelling(value: tors.KeyCaseFold) -> str:
 
 
 assert case_fold_spelling(case_fold_mode) == "unicode"
+
+
+def key_limit_action_spelling(value: tors.KeyMatcherLimitExceededAction) -> str:
+    """Exhaustive over the matcher's closed action alias, so a spelling added
+    on one side alone cannot type-check here."""
+    match value:
+        case "throw":
+            return "throw"
+        case "match":
+            return "match"
+        case _:
+            assert_never(value)
+
+
+assert key_limit_action_spelling(key_limit_action) == "match"
 
 # CompiledPatterns carries the same closed `case_fold` alias and derives its
 # repr from the configured options; the original list length survives the
