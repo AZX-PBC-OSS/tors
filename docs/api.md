@@ -2813,7 +2813,11 @@ always returns some codec name rather than raising for well-formedness reasons. 
 intended pipeline: call `utf8_is_valid` first, and only reach for `detect_encoding`
 on the bytes that already failed that check, then decode with the returned name.
 `tors.decode_auto` ships that whole ladder (BOM, then UTF-8, then this guess) as one
-call when all you need is the text.
+call when all you need is the text. The two are not value-equal: `decode_auto`'s BOM
+tiers report `UTF-16LE`/`UTF-16BE`/`UTF-32LE`/`UTF-32BE` labels this full-buffer guess
+never produces (a BOM wins before any guessing runs), and its heuristic tier guesses
+from a bounded 64 KiB sample of the input where `detect_encoding` feeds the whole
+buffer.
 
 The returned name is a Python `bytes.decode()`-usable codec name: mostly the WHATWG
 Encoding Standard label `chardetng` reports (`"windows-1252"`, `"Shift_JIS"`,
@@ -2855,9 +2859,11 @@ def decode_auto(
 ) -> tuple[str, str]: ...
 ```
 
-Decode bytes whose encoding is not known up front: the `utf8_is_valid` →
-`detect_encoding` → `bytes.decode` pipeline as one GIL-released call, over a
-precedence ladder rather than a guess on every input.
+Decode bytes whose encoding is not known up front: one GIL-released call over the same
+tier ladder the manual `utf8_is_valid` → `detect_encoding` → `bytes.decode` pipeline
+assembles (BOM, then UTF-8, then the guess) — sharing `detect_encoding`'s canonical
+label vocabulary, but not value-equal to that manual full-buffer pipeline; the label
+and replay notes below spell out exactly where the two diverge.
 
 1. A leading BOM wins and is stripped. Four-byte markers first (`FF FE 00 00`
 little-endian, `00 00 FE FF` big-endian UTF-32), then `EF BB BF` (UTF-8), then
@@ -2870,13 +2876,16 @@ been chosen, and unambiguous bytes are never second-guessed.
 decodes as the guessed codec. The detector's guess is bounded; decoding and
 materializing the full input remain linear in its size.
 
-`return_encoding=True` answers `(text, encoding)`, where `encoding` is the same
-canonical label `detect_encoding` reports (`"UTF-8"`, `"UTF-16LE"`,
-`"UTF-16BE"`, `"UTF-32LE"`, `"UTF-32BE"`, or a WHATWG label such as
-`"windows-1252"` / `"Shift_JIS"`), always a valid `bytes.decode()` codec name.
-The default answers just the text. `tld` is the same optional language hint
-`detect_encoding` takes, applied only on the heuristic tier. A BOM is always
-stripped from the output; there is no flag to keep it.
+`return_encoding=True` answers `(text, encoding)`, where `encoding` shares
+`detect_encoding`'s canonical label vocabulary (`"UTF-8"`, or a WHATWG label such as
+`"windows-1252"` / `"Shift_JIS"`) plus the BOM-tier labels `"UTF-16LE"`,
+`"UTF-16BE"`, `"UTF-32LE"`, `"UTF-32BE"` that `detect_encoding` itself never
+reports (it feeds the whole buffer to the detector, which has no BOM tier) —
+always a valid `bytes.decode()` codec name. The two functions are otherwise not
+value-equal: on tier 3 `decode_auto` guesses from a bounded 64 KiB window where
+`detect_encoding` reads the entire buffer. The default answers just the text.
+`tld` is the same optional language hint `detect_encoding` takes, applied only on
+the heuristic tier.
 
 Strict mode (the default) raises a real `UnicodeDecodeError`: `.encoding` is the
 label the chosen tier reports, `.object` equals the bytes you passed (pyo3
@@ -2890,6 +2899,14 @@ reports `"invalid byte sequence"`, because CPython has no single reason for "the
 guessed codec rejected these bytes" and the exact span is the information that
 matters. `errors="replace"` emits U+FFFD and keeps decoding; an `errors` value
 outside `{"strict", "replace"}` raises `ValueError`.
+
+The label reproduces the codec choice only, not BOM stripping: a BOM is always
+stripped from the output (there is no flag to keep it), while the stdlib's
+`raw.decode(label)` preserves the leading U+FEFF for every label here (`"UTF-8"`,
+`"UTF-16LE"`, …) because its decoders only strip a BOM in their `-sig`/BOM-aware
+forms. To replay `decode_auto`'s text through the stdlib, decode with the
+BOM-aware codecs (`"utf-8-sig"`, `"utf-16"`, `"utf-32"`) or drop one leading
+U+FEFF yourself.
 
 Tier 3 follows WHATWG's `encoding_rs` mappings, not CPython's per-codec
 malformed-byte tables. For example, `decode_auto(b"hello \x81")` returns

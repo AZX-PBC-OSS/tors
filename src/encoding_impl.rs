@@ -116,11 +116,16 @@ fn guess(detector: &EncodingDetector, tld: Option<&str>) -> &'static Encoding {
 /// just before the first non-ASCII byte (the detector's own advice) and bounded
 /// to [`CHARDET_SAMPLE_BYTES`], so the detector's guess cannot scale with a
 /// large input's size. Decoding the selected encoding still walks the full input.
-fn chardet_sample(raw: &[u8]) -> &[u8] {
+/// Also answers whether the window reached the real end of `raw`: the `feed`
+/// contract only permits `last = true` when the slice IS the whole stream —
+/// finalizing a truncated prefix as EOF flushes a dangling multi-byte lead
+/// byte as malformed, which disqualifies the true codec and silently falls
+/// back to a mis-aligned guess decoding to mojibake.
+fn chardet_sample(raw: &[u8]) -> (&[u8], bool) {
     let first_non_ascii = raw.iter().position(|&b| b >= 0x80).unwrap_or(0);
     let start = first_non_ascii.saturating_sub(2);
     let end = raw.len().min(start.saturating_add(CHARDET_SAMPLE_BYTES));
-    &raw[start..end]
+    (&raw[start..end], end == raw.len())
 }
 
 /// Best-guess encoding name for `raw`, as a Python `bytes.decode`-usable
@@ -239,8 +244,9 @@ fn plan<'a>(raw: &'a [u8], tld: Option<&str>) -> Plan<'a> {
             source: Source::Utf8(text),
         }
     } else {
+        let (sample, last) = chardet_sample(raw);
         let mut detector = EncodingDetector::new(Iso2022JpDetection::Allow);
-        detector.feed(chardet_sample(raw), true);
+        detector.feed(sample, last);
         let encoding = guess(&detector, tld);
         Plan {
             label: python_codec_name(encoding.name()),
@@ -709,13 +715,20 @@ mod tests {
     fn the_heuristic_sample_is_bounded_and_starts_before_the_first_non_ascii_byte() {
         let mut raw = vec![b'a'; 200 * 1024];
         raw[100 * 1024] = 0x80;
-        let sample = chardet_sample(&raw);
+        let (sample, last) = chardet_sample(&raw);
         assert_eq!(sample.len(), CHARDET_SAMPLE_BYTES);
         assert_eq!(sample[0], b'a');
         assert_eq!(sample.as_ptr(), raw[100 * 1024 - 2..].as_ptr());
+        // Truncated at the cap: `last` is false, so chardetng does not
+        // finalize the prefix as EOF.
+        assert!(!last);
 
-        // Short input: the whole buffer, unchanged.
-        assert_eq!(chardet_sample(b"abc"), b"abc");
-        assert_eq!(chardet_sample(b""), b"");
+        // Truncation exactly at the end of the input is not a truncation.
+        let exact = vec![0x80; CHARDET_SAMPLE_BYTES];
+        assert_eq!(chardet_sample(&exact), (&exact[..], true));
+
+        // Short input: the whole buffer, unchanged, and genuinely last.
+        assert_eq!(chardet_sample(b"abc"), (&b"abc"[..], true));
+        assert_eq!(chardet_sample(b""), (&b""[..], true));
     }
 }

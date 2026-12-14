@@ -1130,6 +1130,54 @@ fn html_auto_encoding_utf8_fast_path_and_bounded_chardetng_fallback() {
 }
 
 #[test]
+fn html_auto_encoding_truncated_chardetng_sample_preserves_multibyte_encoding() {
+    // When unlabeled multi-byte HTML exceeds the 64 KiB fallback window, the
+    // arithmetic cap can land inside a 2-byte character (triggered here by a
+    // single ASCII byte inside the body after `<p>`). Passing `last = true`
+    // for a truncated prefix disqualifies the true codec at the dangling lead
+    // byte and silently produces mojibake.
+    let fixtures: &[(&'static encoding_rs::Encoding, &str)] = &[
+        (encoding_rs::SHIFT_JIS, "日本語のテキストです。"),
+        (encoding_rs::GBK, "中文文本测试内容。"),
+    ];
+    for &(encoding, unit) in fixtures {
+        let (unit_bytes, _, had_errors) = encoding.encode(unit);
+        assert!(!had_errors);
+        let repeats = (64 * 1024 / unit_bytes.len()) + 8;
+        for mid_ascii in [&b""[..], &b"x"[..]] {
+            let mut raw = b"<html><body><p>".to_vec();
+            raw.extend_from_slice(&unit_bytes);
+            raw.extend_from_slice(mid_ascii);
+            for _ in 0..repeats {
+                raw.extend_from_slice(&unit_bytes);
+            }
+            raw.extend_from_slice(b"</p></body></html>");
+            let expected_body = format!(
+                "{unit}{}{}",
+                std::str::from_utf8(mid_ascii).unwrap(),
+                unit.repeat(repeats)
+            );
+
+            let decoded = html_text(&raw);
+            assert_eq!(
+                decoded,
+                format!("<html><body><p>{expected_body}</p></body></html>"),
+                "{} (mid_ascii={:?}) was corrupted by truncated sample",
+                encoding.name(),
+                mid_ascii
+            );
+            let ext = html_extract(raw, None, ConvertOptions::default()).unwrap();
+            assert!(
+                ext.markdown.contains(&expected_body),
+                "{} (mid_ascii={:?}) html_extract lost or corrupted text",
+                encoding.name(),
+                mid_ascii
+            );
+        }
+    }
+}
+
+#[test]
 fn html_auto_encoding_preserves_binary_refusal_and_max_bytes() {
     // Binary DOCX bytes forced as HTML still hit the binary-input refusal.
     let docx = write_docx_bytes();

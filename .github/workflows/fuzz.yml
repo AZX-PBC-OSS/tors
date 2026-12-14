@@ -26,7 +26,7 @@ env:
 jobs:
   fuzz:
     runs-on: ubuntu-latest
-    # Cold nightly rebuild (~14m) plus 56 targets x 30s (~29m with startup
+    # Cold nightly rebuild (~14m) plus 57 targets x 30s (~29m with startup
     # overhead) plus cache save and optional artifact upload.
     timeout-minutes: 90
     steps:

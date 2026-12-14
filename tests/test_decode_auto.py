@@ -40,7 +40,9 @@ _UTF32BE_BOM = b"\x00\x00\xfe\xff"
 _WINDOWS_1252_TEXT = "naïve café € ’ smart quotes"
 _SHIFT_JIS_TEXT = "日本語のテキストです。"
 _GBK_TEXT = "中文文本测试内容。"
+_BIG5_TEXT = "繁體中文測試內容。"
 _EUC_KR_TEXT = "한국어 텍스트입니다."
+_CHARDET_SAMPLE_BYTES = 64 * 1024
 
 
 def _decoded(raw: bytes, **kwargs: object) -> tuple[str, str]:
@@ -290,6 +292,68 @@ class TestHeuristicTier:
         assert not _is_valid_utf8(raw), "the fixture must not be valid UTF-8"
         assert _decoded(raw) == (text, label)
         assert decode_auto(raw) == text
+
+    @pytest.mark.parametrize(
+        ("unit", "encoding", "label"),
+        [
+            (_SHIFT_JIS_TEXT, "shift_jis", "Shift_JIS"),
+            (_GBK_TEXT, "gbk", "GBK"),
+            (_SHIFT_JIS_TEXT, "euc-jp", "EUC-JP"),
+            (_BIG5_TEXT, "big5", "Big5"),
+        ],
+        ids=["shift_jis", "gbk", "euc_jp", "big5"],
+    )
+    @pytest.mark.parametrize("prefix", ["", "a"], ids=["aligned", "mid_char_boundary"])
+    def test_truncated_sample_window_preserves_multibyte_legacy_encoding(
+        self, unit: str, encoding: str, label: str, prefix: str
+    ) -> None:
+        """A legacy document larger than the 64 KiB detector sample must
+        decode cleanly regardless of whether the sample cap lands on or inside
+        a multi-byte character. A 1-byte ASCII prefix shifts every 2-byte unit
+        so byte 65,535 is a dangling lead byte; finalizing the truncated prefix
+        as EOF would disqualify the true codec and silently fall back to
+        mojibake."""
+        unit_bytes = unit.encode(encoding)
+        repeats = (_CHARDET_SAMPLE_BYTES // len(unit_bytes)) + 8
+        expected = prefix + unit * repeats
+        raw = expected.encode(encoding)
+        assert len(raw) > _CHARDET_SAMPLE_BYTES
+        assert _decoded(raw, errors="strict") == (expected, label)
+        assert _decoded(raw, errors="replace") == (expected, label)
+
+    def test_truncated_sample_window_preserves_the_utf8_candidate(self) -> None:
+        """A mostly UTF-8 document with one bad byte after the detector window
+        must still select UTF-8 when the cap splits a three-byte character.
+        Finalizing that prefix as EOF would disqualify UTF-8 and silently decode
+        the whole document as a legacy codec instead of reporting the real bad
+        byte."""
+        unit = _SHIFT_JIS_TEXT
+        repeats = (_CHARDET_SAMPLE_BYTES // len(unit.encode())) + 8
+        expected = unit * repeats
+        raw = expected.encode() + b"\xff"
+        assert len(raw) > _CHARDET_SAMPLE_BYTES
+        assert raw[_CHARDET_SAMPLE_BYTES - 1] == 0xE3
+
+        with pytest.raises(UnicodeDecodeError) as info:
+            decode_auto(raw)
+        exc = info.value
+        assert (exc.encoding, exc.start, exc.end) == ("UTF-8", len(raw) - 1, len(raw))
+        assert exc.object == raw
+        assert _decoded(raw, errors="replace") == (expected + "\ufffd", "UTF-8")
+
+    def test_truncated_sample_window_preserves_euc_kr_with_interleaved_ascii(self) -> None:
+        """EUC-KR prose mixes two-byte characters with ASCII spaces and
+        punctuation, so an ordinary document can put a dangling lead byte at
+        the cap without any artificial prefix."""
+        unit = _EUC_KR_TEXT
+        repeats = (_CHARDET_SAMPLE_BYTES // len(unit.encode("euc-kr"))) + 8
+        expected = unit * repeats
+        raw = expected.encode("euc-kr")
+        assert len(raw) > _CHARDET_SAMPLE_BYTES
+        assert raw[_CHARDET_SAMPLE_BYTES - 1] == 0xB4
+
+        assert _decoded(raw, errors="strict") == (expected, "EUC-KR")
+        assert _decoded(raw, errors="replace") == (expected, "EUC-KR")
 
     def test_a_tld_hint_is_accepted_in_every_natural_spelling(self) -> None:
         raw = _SHIFT_JIS_TEXT.encode("shift_jis")

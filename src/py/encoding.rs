@@ -62,10 +62,13 @@ fn decode_auto_error_into_pyerr(
 /// `chardetng` guess (`tld` is its optional top-level-domain hint, accepted in
 /// any natural spelling and degrading to no hint) decoded with `encoding_rs`.
 ///
-/// `return_encoding=True` answers `(text, encoding)`, where `encoding` is the
-/// same canonical label `detect_encoding` reports (`"UTF-8"`, `"UTF-16LE"`,
-/// `"UTF-16BE"`, `"UTF-32LE"`, `"UTF-32BE"`, or a WHATWG label); the default
-/// answers just the text.
+/// `return_encoding=True` answers `(text, encoding)`, where `encoding` shares
+/// `detect_encoding`'s canonical label vocabulary (`"UTF-8"` or a WHATWG
+/// label) plus the BOM-tier labels `"UTF-16LE"`, `"UTF-16BE"`, `"UTF-32LE"`,
+/// `"UTF-32BE"` that the full-buffer `detect_encoding` never reports; the two
+/// are otherwise not value-equal (tier 3 guesses from a bounded 64 KiB sample
+/// where `detect_encoding` feeds the whole buffer). The default answers just
+/// the text.
 ///
 /// Strict mode raises the stdlib's own `UnicodeDecodeError`: the tier's
 /// encoding as `.encoding`, a copy of the input bytes as `.object`, and the

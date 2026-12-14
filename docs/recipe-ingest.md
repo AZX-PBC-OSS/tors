@@ -25,9 +25,13 @@ tors.decode_auto(raw)
 ```
 
 Pass `return_encoding=True` when the pipeline needs the codec name too, for a
-provenance record or to replay the decode under a different policy. It is the
-same canonical label `tors.detect_encoding` reports, and a real
-`bytes.decode()` name:
+provenance record or to replay the decode under a different policy. It shares
+`tors.detect_encoding`'s canonical label vocabulary and is a real
+`bytes.decode()` name — but the two are not value-equal: `decode_auto`'s BOM
+tiers report `UTF-16LE`/`UTF-16BE`/`UTF-32LE`/`UTF-32BE` labels
+`tors.detect_encoding` never emits, and its heuristic tier guesses from a
+bounded 64 KiB sample of the input where `tors.detect_encoding` feeds the whole
+buffer:
 
 ```python
 text, codec = tors.decode_auto(raw, return_encoding=True)
@@ -41,7 +45,12 @@ coordinates, any stripped BOM included; `errors="replace"` substitutes U+FFFD
 and keeps going. On the heuristic tier, decoding follows WHATWG's
 `encoding_rs` mappings rather than CPython's codec tables, so replaying the
 returned label through `bytes.decode` can differ on bytes CPython leaves
-undefined; see [the API reference](api.md#torsdecode_auto). `tld=` passes the
+undefined. The label also reproduces the codec choice only, not BOM stripping:
+`decode_auto` always strips a recognized BOM, while `raw.decode(label)`
+preserves the leading U+FEFF (the stdlib only strips one in its BOM-aware
+codecs) — replay with `"utf-8-sig"`/`"utf-16"`/`"utf-32"` or drop one leading
+U+FEFF yourself. See
+[the API reference](api.md#torsdecode_auto). `tld=` passes the
 same optional language hint (`"jp"`, `".jp"`, `"JP"`) that `detect_encoding`
 takes, and it only matters on the heuristic tier. (The HTML document ingestion lane in `tors.documents` decodes
 raw HTML bytes automatically too — BOM, WHATWG `<meta>` prescan, valid UTF-8,

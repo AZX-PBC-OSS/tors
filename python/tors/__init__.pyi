@@ -655,8 +655,12 @@ def sentence_bounds_iter(text: str) -> Iterator[tuple[int, int]]: ...
 # otherwise valid UTF-8 decodes zero-copy; otherwise a bounded chardetng
 # guess (tld is its optional top-level-domain hint, in any natural spelling)
 # decoded with encoding_rs. errors is the closed set decode_utf8 takes.
-# return_encoding=True answers (text, encoding), where encoding is the same
-# canonical label detect_encoding reports; the default answers just the text.
+# return_encoding=True answers (text, encoding), where encoding shares
+# detect_encoding's canonical label vocabulary plus the BOM-tier labels
+# (UTF-16LE/UTF-16BE/UTF-32LE/UTF-32BE) that the full-buffer detect_encoding
+# never reports; the heuristic tier guesses from a bounded 64 KiB sample where
+# detect_encoding feeds the whole buffer, so the two are not value-equal. The
+# default answers just the text.
 @overload
 def decode_auto(
     raw: bytes,

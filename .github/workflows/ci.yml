@@ -630,7 +630,7 @@ jobs:
     # <target>`, not something this job runs.
     runs-on: ubuntu-latest
     # Cold nightly toolchain rollovers rebuild all fuzz dependencies (~14m)
-    # plus 56 targets x 15s (~15m) plus cache save (~2m); 30m cut off Post
+    # plus 57 targets x 15s (~15m) plus cache save (~2m); 30m cut off Post
     # Cache cargo and prevented main from populating the new nightly cache.
     timeout-minutes: 45
     steps:
