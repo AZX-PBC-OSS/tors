@@ -215,6 +215,13 @@ JWT_TOKEN = (
     ".dozjgNryP4J3jVmNHc0FKW3YtV9"
 )
 
+# The composed correlation tokens `scrub_secrets` emits (`<head>~<12 lowercase
+# hex>`), taken from the shapes the docs pin. A composed value is already the
+# redacted form, so every value-masking rule must leave it alone.
+AWS_TOKEN = "AKIA~d46f248e6407"
+BEARER_TOKEN = "Bearer~72035ff4e252"
+SLACK_TOKEN = "xoxb~10708077e3b8"
+
 
 class TestPgDetailLines:
     def test_detail_line_is_deleted_and_a_blank_line_is_left(self) -> None:
@@ -244,6 +251,9 @@ class TestPgDetailLines:
 
     def test_the_whole_line_to_EOL_goes_not_just_the_word(self) -> None:
         assert scrub_log_text("pre\nDETAIL: v and everything to EOL\nHINT: h") == "pre\n\nHINT: h"
+
+    def test_a_correlation_token_does_not_exempt_a_detail_line(self) -> None:
+        assert scrub_log_text(f"pre\nDETAIL: {AWS_TOKEN}\nnext", PG) == "pre\n\nnext"
 
     def test_detail_line_at_start_of_text(self) -> None:
         assert scrub_log_text("DETAIL: x\ny") == "\ny"
@@ -592,6 +602,13 @@ class TestUriUserinfo:
             == "postgres://user:***@host"
         )
 
+    def test_a_password_that_is_one_correlation_token_is_preserved(self) -> None:
+        text = f"https://u:{AWS_TOKEN}@h"
+        assert scrub_log_text(text, URI_USER) is text
+        # A composite userinfo is never exempt: the username is material too.
+        composite = f"https://u:real{AWS_TOKEN}@h"
+        assert scrub_log_text(composite, URI_USER) == "https://u:***@h"
+
 
 class TestUriUserinfoFull:
     """The opt-in widest mode: the whole userinfo segment masks, so a
@@ -757,6 +774,17 @@ class TestUriUserinfoFull:
         assert scrub_log_text(text, URI_USER_FULL) == expected
         assert reference_scrub_log_text(text, URI_USER_FULL) == expected
 
+    def test_a_whole_userinfo_that_is_one_correlation_token_is_preserved(self) -> None:
+        text = f"https://{AWS_TOKEN}@h"
+        assert scrub_log_text(text, URI_USER_FULL) is text
+        # The composite `user:<token>` form is never exempt: the username is
+        # material too, so the widest mode still masks it whole.
+        for composite, expected in [
+            (f"https://u:{AWS_TOKEN}@h", "https://***@h"),
+            (f"https://u:{AWS_TOKEN}@h/x", "https://***@h/x"),
+        ]:
+            assert scrub_log_text(composite, URI_USER_FULL) == expected, composite
+
 
 class TestUriUserinfoPasswordless:
     @pytest.mark.parametrize(
@@ -841,6 +869,10 @@ class TestUriUserinfoPasswordless:
         assert reference_scrub_log_text(text, URI_USER_PASSWORDLESS) == expected
         bare = "https://example.test&email=ada@example.test"
         assert scrub_log_text(bare, URI_USER_PASSWORDLESS) is bare
+
+    def test_a_token_that_is_one_correlation_token_is_preserved(self) -> None:
+        text = f"https://{AWS_TOKEN}@h"
+        assert scrub_log_text(text, URI_USER_PASSWORDLESS) is text
 
 
 class TestUriQueryCreds:
@@ -1384,6 +1416,109 @@ class TestAuthHeaders:
         assert scrub_log_text(text, AUTH) == expected
         assert reference_scrub_log_text(text, AUTH) == expected
 
+    def test_an_already_composed_correlation_token_is_preserved(self) -> None:
+        # The value is the redacted form `scrub_secrets` already emitted: the
+        # header frame keeps it verbatim instead of masking it again.
+        for token in (AWS_TOKEN, BEARER_TOKEN):
+            text = f"Authorization: Bearer {token}"
+            assert scrub_log_text(text, AUTH) is text, text
+
+    def test_proxy_authorization_is_framed_behind_either_delimiter(self) -> None:
+        # The flattened dump's underscore spelling and the wire's
+        # hyphenated one are both caller credentials.
+        for text, expected in [
+            ("proxy_authorization: Bearer abc", "proxy_authorization: Bearer ***"),
+            ("proxy_authorization=Bearer abc", "proxy_authorization=Bearer ***"),
+            ("PROXY_AUTHORIZATION: Token abc", "PROXY_AUTHORIZATION: Token ***"),
+            ('{"proxy_authorization": "Basic abc"}', '{"proxy_authorization": "Basic ***"}'),
+            ("Proxy-Authorization: Bearer abc", "Proxy-Authorization: Bearer ***"),
+            ("Proxy-Authorization=Bearer abc", "Proxy-Authorization=Bearer ***"),
+            ("Authorization=Bearer abc", "Authorization=Bearer ***"),
+            ("X-Authorization: Bearer abc", "X-Authorization: Bearer ***"),
+        ]:
+            assert scrub_log_text(text, AUTH) == expected, text
+        # A name that is the tail of a longer one is not a frame.
+        for text in [
+            "my_proxy_authorization: Bearer abc",
+            "my_authorization=Bearer abc",
+            "x-proxy-authorization=Bearer abc",
+            "x-proxy_authorization: Bearer abc",
+        ]:
+            assert scrub_log_text(text, AUTH) is text, text
+
+    def test_a_named_eq_frame_stops_the_value_at_the_query_separator(self) -> None:
+        # A `=`-delimited credential is one field of a flattened `key=value`
+        # dump, so the next field is not value content; the `:` frame still
+        # runs to the end of the line.
+        for text, expected in [
+            ("authorization=Bearer abc&next=1", "authorization=Bearer ***&next=1"),
+            ("authorization=Bearer ***&next=1", "authorization=Bearer ***&next=1"),
+            ("proxy_authorization=Token abc&next=1", "proxy_authorization=Token ***&next=1"),
+            ("Authorization: Bearer abc&def", "Authorization: Bearer ***"),
+        ]:
+            assert scrub_log_text(text, AUTH) == expected, text
+        # A masked `=` frame is a one-round value fixed point.
+        once = scrub_log_text("authorization=Bearer abc&next=1", AUTH)
+        assert scrub_log_text(once, AUTH) == once
+
+    def test_named_frames_after_escaped_header_separators_are_scrubbed(self) -> None:
+        # Flattened HTTP dumps use the same header-name boundary as the other
+        # header lanes: an odd-backslash `\n`, `\r`, or `\t` is a separator.
+        for text, expected in [
+            (
+                r"\nproxy_authorization: Bearer abc",
+                r"\nproxy_authorization: Bearer ***",
+            ),
+            (
+                r"\rProxy-Authorization=Basic abc",
+                r"\rProxy-Authorization=Basic ***",
+            ),
+            (
+                r"\tauthorization=Token abc&next=1",
+                r"\tauthorization=Token ***&next=1",
+            ),
+        ]:
+            assert scrub_log_text(text, AUTH) == expected, text
+            assert reference_scrub_log_text(text, AUTH) == expected, text
+
+    def test_the_historical_authorization_colon_boundary_is_unchanged(self) -> None:
+        # The historical `Authorization:` arm admits odd-backslash escaped line
+        # breaks and tabs in flattened dumps while keeping `-` admitted
+        # (`Proxy-Authorization:`, `X-Authorization:`) and rejecting even
+        # backslashes and ordinary ASCII word prefixes.
+        for text, expected in [
+            (r"\nAuthorization: Bearer abc", r"\nAuthorization: Bearer ***"),
+            (r"\rAuthorization: Bearer abc", r"\rAuthorization: Bearer ***"),
+            (r"\tAuthorization: Bearer abc", r"\tAuthorization: Bearer ***"),
+            ("X-Authorization: Bearer abc", "X-Authorization: Bearer ***"),
+            ("Proxy-Authorization: Bearer abc", "Proxy-Authorization: Bearer ***"),
+        ]:
+            assert scrub_log_text(text, AUTH) == expected, text
+            assert reference_scrub_log_text(text, AUTH) == expected, text
+
+        for text in (
+            r"\\nAuthorization: Bearer abc",
+            "my_authorization: Bearer abc",
+        ):
+            assert scrub_log_text(text, AUTH) is text, text
+            assert reference_scrub_log_text(text, AUTH) == text, text
+
+    def test_a_quoted_eq_value_keeps_ampersands_in_the_credential(self) -> None:
+        # The query separator bounds only a bare value. Inside a quoted frame,
+        # `&` is credential content and must not leave a suffix unmasked.
+        for text, expected in [
+            ('authorization="Bearer abc&def"', 'authorization="Bearer ***"'),
+            ("authorization='Bearer abc&def'", "authorization='Bearer ***'"),
+            (r'authorization=\"Bearer abc&def\"', r'authorization=\"Bearer ***\"'),
+            ("curl -H 'authorization=Bearer abc&def'", "curl -H 'authorization=Bearer ***'"),
+            (
+                r'curl -H \"authorization=Bearer abc&def\"',
+                r'curl -H \"authorization=Bearer ***\"',
+            ),
+        ]:
+            assert scrub_log_text(text, AUTH) == expected, text
+            assert reference_scrub_log_text(text, AUTH) == expected, text
+
 
 class TestBareBearer:
     """The opt-in bare-Bearer rule: a token-shaped ``Bearer <token>`` value
@@ -1801,6 +1936,13 @@ class TestBareBearer:
         assert "bare_bearer" not in LOG_RULES_DEFAULT
         assert "bare_bearer" in LOG_RULES_ALL
 
+    def test_an_already_composed_correlation_token_is_preserved(self) -> None:
+        for token in (AWS_TOKEN, SLACK_TOKEN, BEARER_TOKEN):
+            text = f"Bearer {token}"
+            assert scrub_log_text(text, BARE_BEARER) is text, text
+        # A glued suffix is ordinary token material, so it still masks.
+        assert scrub_log_text(f"Bearer {AWS_TOKEN}secret", BARE_BEARER) == "Bearer ***"
+
 
 class TestAuthHeadersExtended:
     @pytest.mark.parametrize(
@@ -2163,6 +2305,71 @@ class TestAuthHeadersExtended:
             '"Authorization": "Bearer ***"'
         )
 
+    def test_an_already_composed_correlation_token_is_preserved(self) -> None:
+        for text in (
+            f"Authorization: {AWS_TOKEN}",
+            f"Authorization: Bearer {AWS_TOKEN}",
+            f"authorization={AWS_TOKEN}",
+            f"authorization={AWS_TOKEN}&next=1",
+        ):
+            assert scrub_log_text(text, AUTH_EXTENDED) is text, text
+        # A glued suffix is ordinary value material, so it still masks.
+        assert scrub_log_text(f"Authorization: {AWS_TOKEN}secret", AUTH_EXTENDED) == (
+            "Authorization: ***"
+        )
+
+    def test_proxy_authorization_underscore_spelling_is_a_frame(self) -> None:
+        for text, expected in [
+            ("proxy_authorization: Bearer abc", "proxy_authorization: Bearer ***"),
+            ("proxy_authorization=Token abc", "proxy_authorization=Token ***"),
+            ("proxy_authorization: ApiKey abc", "proxy_authorization: ApiKey ***"),
+            (
+                '{"proxy_authorization": "Bearer abc"}',
+                '{"proxy_authorization": "Bearer ***"}',
+            ),
+            ("proxy_authorization: abcdefghijklmnop1234", "proxy_authorization: ***"),
+        ]:
+            assert scrub_log_text(text, AUTH_EXTENDED) == expected, text
+        for text in [
+            "my_proxy_authorization: Bearer abc",
+            "x-proxy_authorization=Bearer abc",
+        ]:
+            assert scrub_log_text(text, AUTH_EXTENDED) is text, text
+
+    def test_a_named_eq_frame_stops_the_value_at_the_query_separator(self) -> None:
+        # A `=`-delimited bare credential is one field of a flattened
+        # `key=value` dump, so the next field is not value content; the `:`
+        # frame runs to the end of the line.
+        for text, expected in [
+            ("authorization=Bearer abc&next=1", "authorization=Bearer ***&next=1"),
+            ("authorization=Bearer ***&next=1", "authorization=Bearer ***&next=1"),
+            (
+                "authorization=Digest username=x&next=1",
+                "authorization=Digest ***&next=1",
+            ),
+            (
+                "proxy_authorization=ApiKey abc&next=1",
+                "proxy_authorization=ApiKey ***&next=1",
+            ),
+            (
+                'authorization=Digest username="x&y"&next=1',
+                "authorization=Digest ***&next=1",
+            ),
+            (
+                "proxy_authorization=Digest username='x&y'&next=1",
+                "proxy_authorization=Digest ***&next=1",
+            ),
+            (
+                r'authorization=Digest username=\"x&y\"&next=1',
+                r"authorization=Digest ***&next=1",
+            ),
+            ("Authorization: Bearer abc&def", "Authorization: Bearer ***"),
+        ]:
+            assert scrub_log_text(text, AUTH_EXTENDED) == expected, text
+            assert reference_scrub_log_text(text, AUTH_EXTENDED) == expected, text
+        once = scrub_log_text("authorization=Digest username=x&next=1", AUTH_EXTENDED)
+        assert scrub_log_text(once, AUTH_EXTENDED) == once
+
 
 class TestCookieHeaders:
     @pytest.mark.parametrize(
@@ -2432,6 +2639,19 @@ class TestCookieHeaders:
             assert scrub_log_text(text, LOG_RULES_ALL) == expected, text
             assert reference_scrub_log_text(text, COOKIE) == expected, text
 
+    def test_a_whole_value_that_is_one_correlation_token_is_preserved(self) -> None:
+        # The entire cookie value is already redacted, so it stays.
+        text = "Cookie: _gitlab_session=~0123456789ab"
+        assert scrub_log_text(text, COOKIE) is text
+        # A value holding a token AND other material is still masked whole,
+        # which is the composite-container rule.
+        for masked in (
+            "Cookie: _gitlab_session=~0123456789ab; Path=/",
+            f"Cookie: sid={AWS_TOKEN}",
+            f"Cookie: sid=real; AccountKey={AWS_TOKEN}",
+        ):
+            assert scrub_log_text(masked, COOKIE) == "Cookie: ***", masked
+
 
 class TestOauthTokens:
     @pytest.mark.parametrize(
@@ -2651,6 +2871,17 @@ class TestOauthTokens:
         once = scrub_log_text("?access_token=abc&x=1", OAUTH)
         assert scrub_log_text(once, OAUTH) == once
 
+    def test_an_already_composed_correlation_token_is_preserved(self) -> None:
+        for text in (
+            f"access_token={AWS_TOKEN}",
+            f"access_token={AWS_TOKEN}&next=1",
+            f"\"client_secret\": \"{AWS_TOKEN}\"",
+            f"refresh_token='{SLACK_TOKEN}'",
+        ):
+            assert scrub_log_text(text, OAUTH) is text, text
+        # A glued suffix is credential material, so the value still masks.
+        assert scrub_log_text(f"access_token={AWS_TOKEN}x", OAUTH) == "access_token=***"
+
 
 class TestJwtTokens:
     def test_a_jws_token_masks_whole(self) -> None:
@@ -2723,6 +2954,28 @@ class TestPresignedUrlSigs:
     def test_a_plain_key_value_is_not_a_signature(self) -> None:
         text = "ok=1&user=abc"
         assert scrub_log_text(text, PRESIGNED) is text
+
+    def test_an_already_composed_correlation_token_is_preserved_whole(self) -> None:
+        # The signature class stops at the token's `~`, so probing the token at
+        # the value start is what keeps it from being corrupted to
+        # `***~<digest>`.
+        for text in (
+            f"?sig={AWS_TOKEN}&next=1",
+            f"?X-Amz-Signature={AWS_TOKEN}",
+            f"?sig={AWS_TOKEN}#fragment",
+            f"signature={SLACK_TOKEN}, next=1",
+        ):
+            assert scrub_log_text(text, PRESIGNED) is text, text
+            assert "***~" not in scrub_log_text(text, PRESIGNED), text
+        # A glued suffix is not a token, so the probe does not fire and the
+        # value falls through to the signature class, which stops at the `~`
+        # (the class's own documented boundary; `~` is not a URL signature
+        # byte). The `AKIA` head is masked and the digest tail stays.
+        for suffix in ("secret", "~secret", "+secret", "/secret", "=secret", ".secret"):
+            text = f"?sig={AWS_TOKEN}{suffix}"
+            expected = f"?sig=***~d46f248e6407{suffix}"
+            assert scrub_log_text(text, PRESIGNED) == expected, text
+            assert reference_scrub_log_text(text, PRESIGNED) == expected, text
 
     def test_the_value_class_is_the_url_grammar_not_raw_base64(self) -> None:
         # The pinned class is `[0-9A-Za-z_%-]+`: percent-encoded signatures
@@ -3372,6 +3625,90 @@ class TestConninfoPassEdgeCases:
         out = scrub_log_text(text, ["uri_query_creds_extended"])
         assert out == "?" + "a" * 100_000 + "&sig=***"
 
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            # The mask keeps the canonical punctuation that follows it: the
+            # unquoted value class runs to whitespace or `&`, so without the
+            # rule the next round would swallow it and change the value.
+            ("access_token=***, next=1", "access_token=***, next=1"),
+            ("access_token=***; next=1", "access_token=***; next=1"),
+            ("?pwd=***, next=1", "?pwd=***, next=1"),
+            ("?pwd=***; next=1", "?pwd=***; next=1"),
+            ("?pwd=***,&x=1", "?pwd=***,&x=1"),
+            ("?pwd=***;&x=1", "?pwd=***;&x=1"),
+            ("password=***, next=1", "password=***, next=1"),
+            # A rendered repr's closers, with an optional trailing separator.
+            ("dict(password='secret')", "dict(password=***)"),
+            ("dict(password='secret'), next=1", "dict(password=***), next=1"),
+            ("[password=***]", "[password=***]"),
+            # Anything else after the mask is value content: the whole run
+            # masks and the pass fails closed.
+            ("?pwd=***,next=1", "?pwd=***"),
+            ("?pwd=***,secret", "?pwd=***"),
+            ("?pwd=***),secret", "?pwd=***"),
+            ('?pwd=***,"next=1"', "?pwd=***"),
+        ],
+    )
+    def test_an_already_masked_value_keeps_only_its_canonical_suffix(
+        self, text: str, expected: str
+    ) -> None:
+        assert scrub_log_text(text, list(LOG_RULES_ALL)) == expected
+        assert reference_scrub_log_text(text, list(LOG_RULES_ALL)) == expected
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("?pwd=***, next=1", "?pwd=***, next=1"),
+            ("?pwd=***;&x=1", "?pwd=***;&x=1"),
+            ("?password=***), next=1", "?password=***), next=1"),
+            ("?pwd=***),secret", "?pwd=***"),
+        ],
+    )
+    def test_each_conninfo_rule_owns_the_same_suffix_rule(
+        self, text: str, expected: str
+    ) -> None:
+        # The four names share one pass, so every selection that can reach the
+        # value applies the same rule.
+        for rules in (LIBPQ, URI_QUERY, URI_QUERY_BARE):
+            assert scrub_log_text(text, rules) == expected, (text, rules)
+
+    def test_a_quoted_leg_whose_interior_is_one_correlation_token_is_preserved(
+        self,
+    ) -> None:
+        for text in (
+            f"password='{AWS_TOKEN}'",
+            f'password="{AWS_TOKEN}"',
+            f"?pwd='{SLACK_TOKEN}', next=1",
+        ):
+            assert scrub_log_text(text, LIBPQ) is text, text
+        # The composite value still masks: the quotes do not exempt material
+        # beside the token.
+        assert scrub_log_text(f"password='x{AWS_TOKEN}'", LIBPQ) == "password=***"
+
+    def test_an_unquoted_value_that_is_one_correlation_token_is_preserved(
+        self,
+    ) -> None:
+        for text in (
+            f"password={AWS_TOKEN}",
+            f"?pwd={AWS_TOKEN}",
+            f"?pwd={AWS_TOKEN}, next=1",
+            f"access_token={AWS_TOKEN}&next=1",
+        ):
+            assert scrub_log_text(text, list(LOG_RULES_ALL)) is text, text
+        assert (
+            scrub_log_text(f"?pwd={AWS_TOKEN}, password=real", list(LOG_RULES_ALL))
+            == f"?pwd={AWS_TOKEN}, password=***"
+        )
+        # A glued suffix is value content, so the value masks whole.
+        assert scrub_log_text(f"password={AWS_TOKEN}secret", LIBPQ) == "password=***"
+        # A correlation token is not one of the secret surface's heads without
+        # the real prefix: the key rule still masks an uncomposed lookalike.
+        assert (
+            scrub_log_text(f"password=AIDA~{AWS_TOKEN[5:]}", LIBPQ)
+            == "password=***"
+        )
+
     def test_a_near_miss_equals_flood_never_fires_and_borrows(self) -> None:
         # Every `=` in the flood triggers the full longest-first name walk
         # and fails it (the `key` tail of `xkey` anchors on the word char
@@ -3811,6 +4148,13 @@ class TestIdempotence:
             "pg://u:p\\nDETAIL:x@h')",
             "a://u:***@h",
             "?password=***",
+            "dict(password='secret')",
+            "access_token=***, next=1",
+            "?pwd=***;&x=1",
+            "Authorization: Bearer~72035ff4e252",
+            "?sig=AKIA~d46f248e6407&next=1",
+            "password='AKIA~d46f248e6407'",
+            "authorization=Bearer abc&next=1",
             "plain text",
         ],
         ids=[
@@ -3820,12 +4164,20 @@ class TestIdempotence:
             "order-interaction",
             "fixed-point-userinfo",
             "fixed-point-param",
+            "repr-closer",
+            "mask-comma",
+            "mask-semicolon",
+            "preserved-bearer-token",
+            "preserved-signature-token",
+            "preserved-quoted-conninfo-token",
+            "named-eq-frame",
             "clean",
         ],
     )
     def test_scrubbing_the_scrubbed_output_is_a_value_no_op(self, text: str) -> None:
         once = scrub_log_text(text)
         assert scrub_log_text(once) == once
+        assert reference_scrub_log_text(once) == once
 
 
 class TestArgumentBoundary:
@@ -4155,13 +4507,26 @@ class TestHypothesisInvariants:
     @settings(max_examples=200)
     def test_an_extended_key_value_never_survives_the_default_chain(self, text: str) -> None:
         # Redaction completeness: an alnum payload planted behind each
-        # extended key shape never survives the full chain (the value
-        # classes accept it whole, so a survivor is unambiguously a miss).
+        # extended key shape never survives the full chain. The mask may keep
+        # only the canonical trailing punctuation it is a fixed point on (a
+        # repr closer, a comma or a semicolon), so the residue between the
+        # mask and the next field is examined for payload bytes rather than
+        # compared whole.
         payload = _legal_conninfo_value(text).lstrip("'\"")
         if not payload:
             return
         for name in EXTENDED_RULE_NAMES:
-            assert scrub_log_text(f"?{name}={payload}&x=1") == f"?{name}=***&x=1", name
+            out = scrub_log_text(f"?{name}={payload}&x=1")
+            prefix = f"?{name}=***"
+            assert out.startswith(prefix), (name, payload, out)
+            residue = out.removeprefix(prefix)
+            assert residue.endswith("&x=1"), (name, payload, out)
+            assert all(ch in ",;)]}" for ch in residue.removesuffix("&x=1")), (
+                name,
+                payload,
+                out,
+            )
+            assert scrub_log_text(out) == out, (name, payload)
 
     def test_the_param_mask_unblocks_a_userinfo_match_in_the_same_call(self) -> None:
         """Cross-rule multi-pass interaction absorbed by one call: the

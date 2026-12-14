@@ -67,8 +67,9 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// opt-in `bare_bearer` rule via independent scans and overlap union, which
 /// masks token-shaped bare `Bearer <token>` spans the conservative
 /// bare-scheme guard spares, and with the opt-in `auth_headers_extended`
-/// rule, which masks `Authorization`/`Proxy-Authorization` under the closed
-/// 18-scheme table and the structural RFC 9110 value grammar),
+/// rule, which masks `Authorization`/`Proxy-Authorization` and the flattened
+/// dump's `proxy_authorization` under the closed 18-scheme table and the
+/// structural RFC 9110 value grammar),
 /// `Cookie`/`Set-Cookie`
 /// header values, OAuth token parameters, bare JWTs and presigned-URL
 /// signatures, mask credential parameters in both spellings (URI query
@@ -103,7 +104,10 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// when `s` is surrogate-free and no rule fires in any round — including the
 /// `***` fixed points,
 /// where a rule fires and splices to an equal value: those return a fresh,
-/// equal string.
+/// equal string. A value that is exactly one `scrub_secrets` correlation
+/// token (`<head>~<digest>`) is already the redacted form, so every
+/// value-masking rule leaves it verbatim (the identity lane); a value holding
+/// a token AND other material is still masked whole.
 ///
 /// Lone surrogates (legal in a Python `str`, unencodable as UTF-8) are
 /// neutralized 1:1 to `U+FFFD` at the argument boundary, so the scrub is total

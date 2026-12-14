@@ -344,7 +344,9 @@ overflow_replacement: str | None = None
   `"***"`) without reading the text, so the answer is never the argument and
   never a partly scanned prefix. While `scrub_pii` and `scrub_secrets` emit
   correlation tokens (`<head>~<digest>` or PII tags) for normal matches,
-  `scrub_log_text` masks matches with `"***"`; configure a distinct marker
+  `scrub_log_text` masks matches with `"***"`, and it leaves a value that is
+  already exactly one `scrub_secrets` correlation token alone, so the two
+  surfaces compose; configure a distinct marker
   (such as `"[too long]"`) if callers need to tell an overflow from a normal
   redaction. A replacement longer than 64 KiB, or one configured under
   `"throw"`, raises `ValueError` with `.kind == "refused"`.
@@ -1331,6 +1333,12 @@ Seventeen names, one closed set:
   the tail riding after the `***`). Name, delimiter and spacing are
   preserved: `?password=a@b` → `?password=***`, `pwd = 'my''pass'` →
   `pwd = ***`, `AWS_SECRET_ACCESS_KEY=wJalr...` → `AWS_SECRET_ACCESS_KEY=***`.
+  An already-masked value keeps the canonical punctuation after it, so
+  `access_token=***, next=1` is unchanged and `dict(password='secret')`
+  becomes `dict(password=***)`; both are fixed points. A value that is exactly
+  one `scrub_secrets` correlation token is
+  preserved (`password='AKIA~d46f248e6407'` stays verbatim, quoted interior
+  included).
 - `uri_query_creds_bare`: the opt-in bare query anchor of the SAME pass.
   It uses the extended key set with byte 0 admitted alongside `?` and `&`, so an
   un-anchored leading parameter of a query-shaped log field masks too
@@ -1361,6 +1369,15 @@ Seventeen names, one closed set:
   from prose, so the value must also be at least 16 UTF-8 bytes long and
   contain an ASCII digit (`Bearer ghp_0123456789abcdef` → `Bearer ***`,
   while `bearer of bad news` and `Basic dXNlcjpwYXNz` stay).
+  `Proxy-Authorization` and `Authorization` are also framed behind `=`, and
+  the flattened dump's underscore spelling `proxy_authorization` behind
+  either delimiter (`proxy_authorization: Bearer x`,
+  `proxy_authorization=Bearer x`), each guarded by the same header-name left
+  boundary, so `my_proxy_authorization:` and `my_authorization=` stay
+  unmatched. A bare `=`-delimited value is one field of a flattened
+  `key=value` dump and stops at `&` (`authorization=Bearer abc&next=1` →
+  `authorization=Bearer ***&next=1`), while a quoted value keeps an interior
+  `&` and the `:` header frame runs to the end of the line.
 - `bare_bearer` — the opt-in bare-token lane: a token-shaped standalone
   `Bearer <token>` masks its value (`Bearer status-secret` → `Bearer ***`),
   covering the token shapes the `auth_headers` bare-scheme guard deliberately
@@ -1421,7 +1438,8 @@ Seventeen names, one closed set:
   > shapes downstream telemetry sees, at the price of some prose specificity on
   > single words and on hyphenated words after a capitalized `Bearer`.
 - `auth_headers_extended`: the opt-in wider auth-header lane.
-  It matches `Authorization` and `Proxy-Authorization` only (never `WWW-Authenticate`,
+  It matches `Authorization`, `Proxy-Authorization`, and the flattened dump's
+  `proxy_authorization` spelling only (never `WWW-Authenticate`,
   `Proxy-Authenticate`, or `Authentication-Info`; a hyphen-prefixed name
   such as `X-Authorization` is not this lane's header), matched ASCII
   case-insensitively, across the same raw, JSON/repr quoted, escaped, and
@@ -1430,7 +1448,9 @@ Seventeen names, one closed set:
   `Concealed`, `Digest`, `DPoP`, `GNAP`, `HOBA`, `Mutual`, `Negotiate`,
   `OAuth`, `PrivateToken`, `SCRAM-SHA-1`, `SCRAM-SHA-256`, `vapid`) plus
   four non-IANA de facto schemes (`Token`, `ApiKey`, `NTLM`,
-  `AWS4-HMAC-SHA256`). The value grammar is structural rather than
+  `AWS4-HMAC-SHA256`). A bare `=`-delimited value stops at the next `&`
+  outside a quoted auth-param, preserving the following flattened field.
+  The value grammar is structural rather than
   per-scheme: a known scheme followed by horizontal whitespace takes either
   a comma-separated `#auth-param` list (`Digest username="Mufasa",
   realm="x"`; each parameter value is a token or a literal/escaped quoted
@@ -1505,7 +1525,9 @@ Seventeen names, one closed set:
   class is the URL grammar `[0-9A-Za-z_%-]+` (percent-encoded signatures,
   which is what the cited vendors emit, mask whole; a raw base64 `+`/`/`
   tail stays visible under this rule alone, and the default chain re-masks
-  the `sig` parameter whole through the extended conninfo pass).
+  the `sig` parameter whole through the extended conninfo pass). A value
+  that is exactly one `scrub_secrets` correlation token is preserved whole,
+  so `?sig=AKIA~d46f248e6407` is never corrupted to `?sig=***~d46f248e6407`.
 - `secret_tokens` — the high-precision secret-token grammars of
   [`tors.SECRET_RULES_DEFAULT`](#torsscrub_secrets) (every
   prefixed/marker vendor rule plus complete PEM blocks — no bare 40-hex
@@ -4474,9 +4496,9 @@ warden.scrub("https://user:pass@host/v1/file.py")
 Order the stages so a broad rule cannot eat what a later, more
 specific one needs: stage *n* scans stage *n-1*'s output, replacement
 included. When combining credential rules (`log:bare_bearer`,
-`log:auth_headers`, and `secret:*` rules) with `pii:contact_phone`,
-place the credential rules in the **same stage as, or an earlier stage
-than**, `pii:contact_phone`:
+`log:auth_headers`, `log:auth_headers_extended`, and `secret:*` rules) with
+`pii:contact_phone`, place the credential rules in the **same stage as, or an
+earlier stage than**, `pii:contact_phone`:
 
 ```python
 import tors
@@ -4495,14 +4517,19 @@ worker.scrub("Bearer abc+4155552671xyz")
 Even though domestic `contact_phone` leaves bare digit runs intact,
 `pii:contact_phone` also includes the `+`-anchored international matcher
 (`\+\d[\d\-. ()]{6,}\d`), and `+` is a valid `b64token` character. If
-`pii:contact_phone` runs in an earlier stage than `log:bare_bearer` or
-`log:auth_headers` on a credential such as `Bearer abc+4155552671xyz`
-(or one containing a formatted phone-shaped run such as
-`Bearer opaque-token-415-555-2671abcdef`) with the default `***`
-replacement, the phone replacement breaks the `b64token` and can leave a
-trailing suffix (`xyz`) unredacted. Placing credential rules in an earlier
-stage lets them consume the whole credential first; placing them in the
-same stage is equally safe because same-stage overlapping matches are
+`pii:contact_phone` runs in an earlier stage than `log:bare_bearer`,
+`log:auth_headers`, or `log:auth_headers_extended` with the default `***`
+replacement, the phone replacement can either split a `b64token` credential
+such as `Bearer abc+4155552671xyz` (or a formatted phone-shaped run such as
+`Bearer opaque-token-415-555-2671abcdef`) and leave a trailing suffix (`xyz`)
+unredacted, or break `log:auth_headers_extended`'s scheme-less opaque-token
+recognition so the credential body stays exposed (turning
+`authorization=abcdefghijkl+4155552671` into
+`authorization=abcdefghijkl***` or
+`Authorization: opaque-token-415-555-2671abcdef` into
+`Authorization: opaque-token***abcdef`). Placing credential rules in an
+earlier stage lets them consume the whole credential first; placing them in
+the same stage is equally safe because same-stage overlapping matches are
 merged into a fail-closed union covering the whole credential value.
 
 ### `matched_labels`

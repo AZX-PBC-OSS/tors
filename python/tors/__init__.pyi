@@ -420,8 +420,9 @@ def scrub_secrets_report(
 # bare_bearer rule (a token-shaped bare Bearer <token> value: RFC 6750
 # b64token run, clean right boundary excluding `:`, assignment-anchor and
 # escaped-quote frame guards, and a strong or hyphenated shape guard) and
-# the opt-in auth_headers_extended rule (Authorization and
-# Proxy-Authorization under the closed 18-scheme table and the structural
+# the opt-in auth_headers_extended rule (Authorization,
+# Proxy-Authorization, and the flattened dump's proxy_authorization under the
+# closed 18-scheme table and the structural
 # RFC 9110 #auth-param / opaque-token value grammar, all four value
 # frames): every selected grammar scans the
 # input and the union of their value spans is spliced, keeping the widest
@@ -448,6 +449,10 @@ def scrub_secrets_report(
 # scrub. tors.scrub_log_text(s, rules) is s exactly when s is surrogate-free
 # and no rule fires in any round (the *** fixed points fire and return a fresh,
 # equal string).
+# Composition with scrub_secrets: a value that is exactly one
+# scrub_secrets correlation token (<head>~<digest>) is already the redacted
+# form, so every value-masking rule leaves it verbatim; a value holding a
+# token AND other material is still masked whole.
 # A lone surrogate in text is neutralized 1:1 to U+FFFD (a match AROUND
 # it still scrubs; the output is valid UTF-8); a surrogate in rules= is
 # refused.
@@ -1079,11 +1084,14 @@ class CompiledRedactor:
     Scans run in a single pass without re-scanning replacements; when
     composing built-in ``log:*`` rules and fixed-point convergence is needed,
     use ``scrub_log_text`` directly. When staging rules across passes, place
-    credential rules (``log:bare_bearer``, ``log:auth_headers``, and
-    ``secret:*`` rules) in the same stage as, or an earlier stage than,
-    ``pii:contact_phone``: ``pii:contact_phone`` includes the ``+``-anchored
-    international matcher, so running it in an earlier stage can split a
-    credential value and leave a trailing suffix unredacted.
+    credential rules (``log:bare_bearer``, ``log:auth_headers``,
+    ``log:auth_headers_extended``, and ``secret:*`` rules) in the same stage
+    as, or an earlier stage than, ``pii:contact_phone``: ``pii:contact_phone``
+    includes the ``+``-anchored international matcher, so running it in an
+    earlier stage can split a ``b64token`` credential (leaving a trailing
+    suffix unredacted) or break ``log:auth_headers_extended``'s scheme-less
+    opaque-token recognition (leaving the credential body exposed), whereas
+    placing them in the same or an earlier stage masks the whole credential.
 
     ``max_input_chars`` caps the Unicode scalar values one scan accepts
     (lone surrogates and astral scalars each count one), checked before the

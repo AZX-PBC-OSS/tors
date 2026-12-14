@@ -71,7 +71,9 @@ opt-in, so a caller redacting card or SSN text passes a selection that names
 them; the `scrubPiiReport` twin additionally reports what a narrowed family
 selection skipped. `scrubLogText` and `scrubSecrets` take the preset words
 `"default"` and `"all"`, an explicit array, or the exported constants;
-`scrubPii` takes an array or a constant:
+`scrubPii` takes an array or a constant. `scrubLogText` leaves a value that
+is exactly one `scrubSecrets` correlation token unchanged, so the two calls
+compose; a value holding a token and other material still masks.
 
 ```ts
 import { PII_RULES_STRUCTURED, scrubLogText, scrubPii } from "@azx-pbc/tors";
@@ -658,12 +660,17 @@ so deleted bytes cannot survive redaction. The compiled `onLimitExceeded`
 policy does not apply: every limit overflow throws.
 
 When staging rules across passes, place credential rules (`log:bare_bearer`,
-`log:auth_headers`, and `secret:*` rules) in the same stage as, or an earlier
-stage than, `pii:contact_phone`. Because `pii:contact_phone` also includes the
-`+`-anchored international matcher (and `+` is a valid `b64token` character),
-running it in an earlier stage can split a credential value and leave a
-trailing suffix unredacted, whereas same-stage overlapping matches merge into
-a fail-closed union covering the whole credential value.
+`log:auth_headers`, `log:auth_headers_extended`, and `secret:*` rules) in the
+same stage as, or an earlier stage than, `pii:contact_phone`. Because
+`pii:contact_phone` also includes the `+`-anchored international matcher (and
+`+` is a valid `b64token` character), running it in an earlier stage can split
+a `b64token` credential (`log:bare_bearer`, `log:auth_headers`) and leave a
+trailing suffix unredacted, or prevent `log:auth_headers_extended` from
+recognizing a scheme-less opaque token (leaving the unreplaced credential body
+exposed, e.g. `authorization=abcdefghijkl***` or
+`Authorization: opaque-token***abcdef`). Placing credential rules in the same
+or an earlier stage masks the whole credential to `***` because same-stage
+overlapping matches merge into a fail-closed union.
 
 ```ts
 import { CompiledRedactor } from "@azx-pbc/tors";

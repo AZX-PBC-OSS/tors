@@ -808,7 +808,19 @@ _CRED_PARAM_NAMES = (
 #: doubling), a double-quoted string (the same with ``"``), or an
 #: unquoted token to whitespace/``&``. ``[ \t]*`` may surround the ``=``
 #: (PostgreSQL's own conninfo grammar tolerates ``password = 'x'``).
-_CRED_VALUE = r"'(?:[^'\\]|\\.|'')*'|\"(?:[^\"\\]|\\.|\"\")*\"|[^\s&]+"
+#:
+#: The unquoted class is unchanged for real plaintext. The ``***`` alternative
+#: ahead of it is the already-masked fixed point: it hands the replacement
+#: function exactly the mask and leaves the canonical trailing punctuation
+#: (``,``/``;``, or a repr's ``)``/``]``/``}`` closers with an optional
+#: trailing ``,``/``;``) outside the match, so re-scrubbing a mask never eats
+#: the punctuation that follows it. Anything else after the mask is value
+#: content, so the unquoted alternative still wins and the pass fails closed.
+_CRED_VALUE = (
+    r"'(?:[^'\\]|\\.|'')*'|\"(?:[^\"\\]|\\.|\"\")*\""
+    r"|\*\*\*(?=(?:[,;]|[)\]}]+[,;]?)(?=[\s&]|$))"
+    r"|[^\s&]+"
+)
 _CRED_EQ = r"[ \t]*=[ \t]*"
 
 #: The protocol rules' value classes: everything up to the structural
@@ -833,21 +845,44 @@ _OAUTH_ESCAPED_VALUE = (
 )
 _OAUTH_VALUE = r"(?:[^\s,;&\"'\\]|\\[^\"'])+"
 
+#: The header spellings the auth-header family frames, longest first. Shared
+#: by `_auth_headers_value` (the `auth_headers` lane) and the extended lane, so
+#: the two cannot disagree about which names are credentials.
+#: `proxy_authorization` is the flattened dump's underscore spelling of
+#: `Proxy-Authorization`; its last 13 characters are `authorization`, so the
+#: longest-first order is what keeps the full name the one that matches.
+#: Never `WWW-Authenticate`, `Proxy-Authenticate`, or `Authentication-Info`.
+_AUTH_HEADER_NAMES: tuple[str, ...] = (
+    "proxy-authorization",
+    "proxy_authorization",
+    "authorization",
+)
+
 #: The ``Authorization`` header frame: the name (case-insensitive) with an
 #: optional quote frame on either side (JSON/repr/escaped spellings), the
-#: colon, the scheme, horizontal whitespace only, then the value; or a
-#: standalone credential whose scheme is its own head. The two arms are
-#: named because they do not share a value contract: the frame names the
-#: credential, while a bare scheme is only one word away from ordinary
-#: prose, so `_auth_bearer_mask` applies the bare-scheme guards there.
-#: Only the left-boundary lookbehind is ASCII-scoped (`(?a:...)`) so
-#: `IGNORECASE` does not pull `ſ`/`İ`/`ı`/`K` into `[A-Za-z0-9_]` while
-#: keeping Unicode case folds on the head (`Baſic`, `ToKen`, `Basİc`).
+#: delimiter, the scheme, horizontal whitespace only, then the value. The
+#: historical framed arm is `Authorization` behind `:`; the named arm admits
+#: `proxy_authorization` behind `:` or `=`, and the other shared names behind
+#: `=`, which is how the flattened dump's underscore spelling and the wire's
+#: `Proxy-Authorization=` mask (`_auth_headers_value` applies the left
+#: boundaries and the bare `=`-frame `&` stop). The third arm is a standalone
+#: credential whose scheme is its own head. The arms are named because they do
+#: not share a value contract: the frame names the credential, while a bare
+#: scheme is only one word away from ordinary prose, so `_auth_bearer_mask`
+#: applies the bare-scheme guards there. The bare arm's left-boundary
+#: lookbehind is ASCII-scoped (`(?a:...)`) so `IGNORECASE` does not pull
+#: `ſ`/`İ`/`ı`/`K` into `[A-Za-z0-9_]` while keeping Unicode case folds on the
+#: head (`Baſic`, `ToKen`, `Basİc`). Both framed arms apply their left
+#: boundary in `_auth_headers_value`, including the odd-backslash `\n`/`\r`/`\t`
+#: escaped-line-separator carve-out.
 _AUTH_HEADER_RE = re.compile(
-    r"(?a:(?<![A-Za-z0-9_]))"
     r"(?:(?P<framed>(?:\\?[\"'])?Authorization(?:\\?[\"'])?[ \t]*:[ \t]*"
     r"(?:\\?[\"'])?(?:Bearer|Token|Basic)[ \t]+)"
-    r"|(?P<bare>(?:Bearer|Token|Basic)[ \t]+))"
+    r"|(?P<named>(?:\\?[\"'])?(?P<named_name>"
+    + "|".join(_AUTH_HEADER_NAMES)
+    + r")(?:\\?[\"'])?[ \t]*(?P<delimiter>[:=])[ \t]*"
+    r"(?P<named_quote>\\?[\"'])?(?:Bearer|Token|Basic)[ \t]+)"
+    r"|(?P<bare>(?a:(?<![A-Za-z0-9_]))(?:Bearer|Token|Basic)[ \t]+))"
     r"(?P<value>" + _AUTH_VALUE + r")",
     re.IGNORECASE,
 )
@@ -908,6 +943,11 @@ _PRESIGNED_SIG_RE = re.compile(
     r"((?a:(?<![A-Za-z0-9_]))(?:" + "|".join(_PRESIGNED_SIG_NAMES) + r")=)"
     r"(?a:([0-9A-Za-z_%\-]+))",
     re.IGNORECASE,
+)
+
+#: The presigned-signature value class, as a membership set.
+_PRESIGNED_SIG_VALUE_CHARS: frozenset[str] = frozenset(
+    "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_%-"
 )
 
 #: The EXTENDED credential-key set the ``uri_query_creds_extended`` rule
@@ -1141,7 +1181,7 @@ def _uri_userinfo_spans(text: str) -> list[tuple[int, int]]:
             continue
         spans.append((auth_start, end))
         pos = end
-    return spans
+    return _except_correlation_tokens(text, spans)
 
 
 def _uri_userinfo_mask(text: str) -> str:
@@ -1252,7 +1292,7 @@ def _uri_userinfo_full_spans(text: str) -> list[tuple[int, int]]:
             continue
         spans.append((authority_start, end))
         pos = end
-    return spans
+    return _except_correlation_tokens(text, spans)
 
 
 def _uri_userinfo_full_mask(text: str) -> str:
@@ -1282,7 +1322,7 @@ def _uri_userinfo_passwordless_spans(text: str) -> list[tuple[int, int]]:
         end = detail_start if detail_start is not None else last_at
         spans.append((authority_start, end))
         pos = end
-    return spans
+    return _except_correlation_tokens(text, spans)
 
 
 def _uri_userinfo_passwordless_mask(text: str) -> str:
@@ -1302,15 +1342,15 @@ def _uri_userinfo_with_passwordless_mask(text: str) -> str:
 
 
 #: The candidate heads the `auth_headers` and `bare_bearer` scanners can
-#: start a match with: the header name and the three scheme words, each
-#: behind the protocol rules' ASCII `[A-Za-z0-9_]` left anchor (`(?a:...)`
-#: keeps `ſ`/`İ`/`ı`/`K` out of the lookbehind while preserving Unicode case
-#: folds on the head). The scan walks candidate heads rather than characters,
-#: so the arm checks only run where a match is possible (a long log line costs
-#: one regex scan plus constant work per head). `IGNORECASE` here is an
-#: accelerator only: it can never miss a head the arms below accept.
+#: start a match with: the header names and the three scheme words. The scan
+#: walks candidate heads rather than characters, so the arm checks only run
+#: where a match is possible (a long log line costs one regex scan plus
+#: constant work per head). `IGNORECASE` here is an accelerator only: it can
+#: never miss a head the arms below accept. Each arm owns its left boundary,
+#: including the named arm's escaped-line-separator carve-out, so the
+#: accelerator deliberately has no lookbehind of its own.
 _AUTH_BEARER_HEADS_RE = re.compile(
-    r"(?a:(?<![A-Za-z0-9_]))(?:Authorization|Bearer|Token|Basic)",
+    r"(?:Authorization|proxy[-_]authorization|Bearer|Token|Basic)",
     re.IGNORECASE,
 )
 
@@ -1431,6 +1471,22 @@ def _skip_quote_frame(text: str, i: int) -> int:
     index past it."""
     frame = _quote_frame_at(text, i)
     return i if frame is None else i + frame[1]
+
+
+def _wrapper_quote_frame(
+    text: str, name_start: int, key_had_closing_quote: bool
+) -> _QuoteFrame | None:
+    """The quote wrapping a whole header, absent for a quoted key frame."""
+    if key_had_closing_quote:
+        return None
+    frame = _quote_frame_before(text, name_start, 0)
+    if frame is None:
+        return None
+    _, length = frame
+    open_start = name_start - length
+    if open_start == 0 or text[open_start - 1] not in _ASCII_WORD_CHARS:
+        return frame[0]
+    return None
 
 
 def _is_bare_bearer_reserved_eq_key(key: str) -> bool:
@@ -1572,21 +1628,70 @@ def _bare_bearer_value(text: str, pos: int) -> tuple[int, int] | None:
     return (start, end) if strong or hyphenated else None
 
 
+def _auth_word_left_boundary_ok(text: str, name_start: int) -> bool:
+    """The historical `Authorization:` word-byte left boundary: rejects ASCII
+    word characters while keeping `-` admitted (preserving
+    `Proxy-Authorization:` and `X-Authorization:` suffix matches) and
+    recognizing repr/JSON-escaped line breaks and tabs (`\\n`, `\\r`, `\\t`
+    with odd backslash parity) in flattened dumps."""
+    if name_start == 0:
+        return True
+    prev = text[name_start - 1]
+    if prev not in _ASCII_WORD_CHARS:
+        return True
+    return prev in "nrt" and _has_odd_preceding_backslashes_since(text, name_start - 1)
+
+
 def _auth_headers_value(text: str, pos: int) -> tuple[int, int] | None:
     """The value span of the `auth_headers` arms at `pos`, or `None`: the
-    framed `Authorization:` arm masks unconditionally (the header name
-    identifies the credential); the bare arm masks only a value that clears
-    `_BARE_AUTH_MIN_VALUE_BYTES` UTF-8 bytes and carries an ASCII digit."""
+    framed `Authorization:` arm masks unconditionally behind its word-byte
+    (plus escaped-separator) boundary (the header name identifies the
+    credential), the named arm needs the shared header-name left boundary,
+    and the bare arm masks only a value that clears `_BARE_AUTH_MIN_VALUE_BYTES`
+    UTF-8 bytes and carries an ASCII digit.
+
+    A named bare `=`-delimited value is one field of a flattened `key=value`
+    dump, so it stops at `&` (the next field's separator); a quoted value
+    keeps an interior `&`, and the `:` frame runs to the end of the line."""
     m = _AUTH_HEADER_RE.match(text, pos)
     if m is None:
         return None
+    if m.group("framed") is not None and not _auth_word_left_boundary_ok(text, pos):
+        return None
+    value_is_wrapper_quoted = False
+    if m.group("named") is not None:
+        if not _header_left_boundary_ok(text, pos):
+            return None
+        # Only the underscore spelling is new behind `:`. The other names
+        # join the historical lane solely behind `=`.
+        if (
+            m.group("delimiter") == ":"
+            and _ascii_lower(m.group("named_name")) != "proxy_authorization"
+        ):
+            return None
+        key_had_closing_quote = _quote_frame_at(text, m.end("named_name")) is not None
+        value_is_wrapper_quoted = (
+            _wrapper_quote_frame(text, pos, key_had_closing_quote) is not None
+        )
     value = m.group("value")
     if m.group("bare") is not None and not (
         len(value.encode("utf-8")) >= _BARE_AUTH_MIN_VALUE_BYTES
         and any(_is_ascii_digit(c) for c in value)
     ):
         return None
-    return m.span("value")
+    start, end = m.span("value")
+    if (
+        m.group("named") is not None
+        and m.group("delimiter") == "="
+        and not m.group("named_quote")
+        and not value_is_wrapper_quoted
+    ):
+        amp = text.find("&", start, end)
+        if amp != -1:
+            end = amp
+        if end <= start:
+            return None
+    return (start, end)
 
 
 def _auth_bearer_spans(
@@ -1608,7 +1713,7 @@ def _auth_bearer_spans(
             continue
         spans.append(span)
         pos = span[1]
-    return spans
+    return _except_correlation_tokens(text, spans)
 
 
 #: The closed 18-scheme table the `auth_headers_extended` lane recognizes:
@@ -1638,10 +1743,6 @@ _AUTH_EXT_SCHEMES: tuple[str, ...] = (
 _AUTH_EXT_SCHEMES_LOWER: tuple[str, ...] = tuple(
     _ascii_lower(name) for name in _AUTH_EXT_SCHEMES
 )
-
-#: The header names the extended lane matches, lowercased and longest-first.
-#: Never `WWW-Authenticate`, `Proxy-Authenticate`, or `Authentication-Info`.
-_AUTH_EXT_HEADER_NAMES: tuple[str, ...] = ("proxy-authorization", "authorization")
 
 #: Character sets for the extended header lane. `_HEADER_LEFT_BLOCKED` is the
 #: header-name left boundary (word bytes plus `-`); the token and
@@ -1994,10 +2095,34 @@ def _auth_extended_value(
     return _checked_auth_span(text, token)
 
 
+def _auth_bare_query_value_end(text: str, start: int, end: int) -> int:
+    """The end of a bare `=`-delimited auth value before its query separator.
+
+    `&` inside a quoted auth-param is credential content, not a field boundary.
+    An unclosed quote keeps the parser's fail-closed end rather than exposing
+    the remainder of that quote.
+    """
+    i = start
+    while i < end:
+        if text[i] == "&":
+            return i
+        frame = _auth_param_quote_frame(text, i)
+        if frame is None:
+            i += 1
+            continue
+        (kind, quote), open_len = frame
+        closer, closed = _auth_quote_closer(text, i + open_len, kind, quote)
+        if not closed:
+            return end
+        i = min(closer + _auth_frame_closer_len(kind), end)
+    return end
+
+
 def _auth_headers_extended_spans(text: str) -> list[tuple[int, int]]:
-    """The `auth_headers_extended` pass's edits: `Authorization` and
-    `Proxy-Authorization` credentials under the closed 18-scheme table and the
-    structural RFC 9110 §11.4 value grammar. Delimiter-driven with a monotonic
+    """The `auth_headers_extended` pass's edits: `Authorization`,
+    `Proxy-Authorization`, and `proxy_authorization` credentials under the
+    closed 18-scheme table and the structural RFC 9110 §11.4 value grammar.
+    Delimiter-driven with a monotonic
     cursor, mirroring the live scanner's `:`/`=` walk in linear time."""
     spans: list[tuple[int, int]] = []
     cursor = 0
@@ -2019,7 +2144,7 @@ def _auth_headers_extended_spans(text: str) -> list[tuple[int, int]]:
         name_end = before if name_frame is None else before - name_frame[1]
         key_had_closing_quote = name_frame is not None
         name_start: int | None = None
-        for name in _AUTH_EXT_HEADER_NAMES:
+        for name in _AUTH_HEADER_NAMES:
             if name_end >= len(name):
                 cand = name_end - len(name)
                 if cand >= cursor and _ascii_lower(text[cand:name_end]) == name:
@@ -2034,25 +2159,26 @@ def _auth_headers_extended_spans(text: str) -> list[tuple[int, int]]:
             frame = ("escaped_quoted" if escaped else "quoted", quote)
             value_start = after + length
         else:
-            wrapper_frame = (
-                None if key_had_closing_quote else _quote_frame_before(text, name_start, 0)
-            )
+            wrapper_frame = _wrapper_quote_frame(text, name_start, key_had_closing_quote)
             if wrapper_frame is not None:
-                (escaped, quote), length = wrapper_frame
-                open_start = name_start - length
-                if open_start == 0 or text[open_start - 1] not in _ASCII_WORD_CHARS:
-                    frame = ("escaped_quoted" if escaped else "wrapper_quoted", quote)
-                else:
-                    frame = ("bare", "")
+                escaped, quote = wrapper_frame
+                frame = ("escaped_quoted" if escaped else "wrapper_quoted", quote)
             else:
                 frame = ("bare", "")
             value_start = after
         span = _auth_extended_value(text, value_start, frame)
         if span is None:
             continue
+        # A `=`-delimited bare credential is one field of a flattened
+        # `key=value` dump, where `&` opens the next field, so it stops at the
+        # separator; the `:` frame runs to the end of the line.
+        if frame[0] == "bare" and text[delimiter] == "=":
+            span = (span[0], _auth_bare_query_value_end(text, span[0], span[1]))
+            if span[1] <= span[0]:
+                continue
         spans.append(span)
         cursor = span[1]
-    return spans
+    return _except_correlation_tokens(text, spans)
 
 
 def _merge_overlapping_spans(
@@ -2240,6 +2366,12 @@ def _cookie_headers_mask(text: str) -> str:
             i += 1
 
         value_end = i
+        if _is_correlation_token(text[value_start:value_end]):
+            # Already the redacted form: keep it whole and resume past it, so
+            # its interior is never rescanned.
+            cursor = value_end
+            search_pos = value_end
+            continue
         out.append(text[out_pos:value_start])
         out.append("***")
         out_pos = value_end
@@ -2349,11 +2481,11 @@ def reference_scrub_log_text_once(
     if "cookie_headers" in selected:
         text = _cookie_headers_mask(text)
     if "oauth_tokens" in selected:
-        text = _OAUTH_TOKEN_RE.sub(r"\1***", text)
+        text = _OAUTH_TOKEN_RE.sub(_mask_oauth_value, text)
     if "jwt_tokens" in selected:
         text = _JWT_RE.sub("***", text)
     if "presigned_url_sigs" in selected:
-        text = _PRESIGNED_SIG_RE.sub(r"\1***", text)
+        text = _PRESIGNED_SIG_RE.sub(_mask_presigned_value, text)
     if selected & {
         "uri_query_creds",
         "uri_query_creds_extended",
@@ -2382,7 +2514,7 @@ def reference_scrub_log_text_once(
             pattern = _URI_QUERY_ANCHOR_CRED_RE
         else:
             pattern = _LIBPQ_KEYWORD_ANCHOR_CRED_RE
-        text = pattern.sub(r"\1***", text)
+        text = pattern.sub(_mask_cred_value, text)
     if "secret_tokens" in selected or "pem_key_truncated" in selected:
         # One unified scan over the selected union.
         text = _secret_tokens_mask(
@@ -2680,6 +2812,143 @@ _SECRET_AWS_TAIL = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 _SECRET_KEY_TAIL = _SECRET_B62 | {"_", "-"}
 _SECRET_LEGACY_GLUE = _SECRET_B62 | {"_"}
 _SECRET_PEM_WORD = _SECRET_B62
+
+# --- the composed-token grammar ----------------------------------------------
+#
+# `scrub_secrets` emits a correlation token (`<head>~<digest>`) for every
+# credential it redacts: the value that says which vendor row fired while the
+# secret itself is gone. A token is therefore already the redacted form, and a
+# value-masking lane that overwrites it destroys the correlation id the caller
+# composed the two calls to keep. Every lane above applies one of the two rules
+# here: drop a span that is exactly one token, or resume past a token a lane's
+# narrower value class would otherwise cut through.
+#
+# The block sits with the secret oracle because the head set IS that oracle's
+# vendor table; the lanes defined earlier in the module call these helpers at
+# run time.
+
+#: The digest half's width and alphabet (`pii_impl::TOKEN_HEX`,
+#: `pii_impl::is_token_hex`): `const_hex::encode` emits lowercase only.
+_TOKEN_HEX = 12
+_TOKEN_HEX_CHARS: frozenset[str] = frozenset("0123456789abcdef")
+
+#: The emitted head's width range, in bytes: the table's narrowest (`w-`) and
+#: widest (`_gitlab_session=`) rows.
+_TOKEN_MIN_HEAD = 2
+_TOKEN_MAX_HEAD = 16
+
+#: Every head `scrub_secrets` emits verbatim: the vendor table's rows, the five
+#: `gh?_` base62 heads (their own arm, not a table row), and the two constant
+#: labels. The JWT lane's `Bearer` scheme and the Slack family head fold case,
+#: so they are predicates below rather than table entries.
+_SCRUB_SECRET_TOKEN_HEADS: frozenset[str] = (
+    frozenset(head for head, _spec, _hyphen in _SECRET_VENDOR_ROWS)
+    | frozenset(_SECRET_GITHUB_PREFIXES)
+    | {"github", "PEM"}
+)
+
+def _is_canonical_value_suffix(rest: str) -> bool:
+    """The trailing punctuation a masked (`***`) or preserved value may keep:
+    one `,`/`;`, or one or more `)`/`]`/`}` closers optionally followed by one
+    `,`/`;`. The conninfo value class would otherwise swallow it from a repr or
+    a comma-delimited record and re-emit a different value on the next round."""
+    if rest in ("", ",", ";"):
+        return True
+    closers = 0
+    while closers < len(rest) and rest[closers] in ")]}":
+        closers += 1
+    return closers > 0 and (
+        len(rest) == closers or (len(rest) == closers + 1 and rest[closers] in ",;")
+    )
+
+
+def _is_scrub_secret_head(head: str) -> bool:
+    """Whether `head` is one of the heads `scrub_secrets` emits verbatim."""
+    if head in _SCRUB_SECRET_TOKEN_HEADS:
+        return True
+    # The JWT lane's head is the `Bearer` scheme it matched, verbatim.
+    if _ascii_lower(head) == "bearer":
+        return True
+    # The Slack family head: `xox` plus the IGNORECASE family letter, which
+    # admits `ſ` (U+017F) for `s` and so widens the head to 5 bytes.
+    if len(head) in (4, 5) and _ascii_lower(head[:3]) == "xox":
+        family = head[3:]
+        return family == "\u017f" or (len(family) == 1 and _ascii_lower(family) in "abprso")
+    return False
+
+
+def _correlation_token_end(text: str, start: int) -> int | None:
+    """The end offset of a `scrub_secrets` correlation token opening at
+    `start`, or `None`: exactly `<head>~<12 lowercase hex>`. The `~` search is
+    bounded to one head's width, so the parse is O(1) in the input."""
+    window = text[start : start + _TOKEN_MAX_HEAD + 1]
+    tilde = window.find("~")
+    if tilde < _TOKEN_MIN_HEAD or tilde > _TOKEN_MAX_HEAD:
+        return None
+    if not _is_scrub_secret_head(window[:tilde]):
+        return None
+    digest_start = start + tilde + 1
+    digest = text[digest_start : digest_start + _TOKEN_HEX]
+    if len(digest) != _TOKEN_HEX or any(ch not in _TOKEN_HEX_CHARS for ch in digest):
+        return None
+    return digest_start + _TOKEN_HEX
+
+
+def _is_correlation_token(value: str) -> bool:
+    """Whether `value` is exactly one composed correlation token, i.e.
+    already redacted."""
+    return _correlation_token_end(value, 0) == len(value)
+
+
+def _except_correlation_tokens(
+    text: str, spans: list[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """Drop the spans that are exactly one composed correlation token, leaving
+    the value verbatim. A span holding a token AND other material is never
+    dropped (the composite-container rule: `user:<token>` userinfo, multi-pair
+    cookie values)."""
+    return [span for span in spans if not _is_correlation_token(text[span[0] : span[1]])]
+
+
+def _mask_cred_value(m: re.Match[str]) -> str:
+    """One conninfo/query match's replacement: `***`, or the value unchanged
+    when it is already the redacted form (a correlation token, whole or as a
+    quoted leg's entire interior, with only the canonical suffix after it)."""
+    value = m.group(2)
+    if len(value) >= 2 and value[0] in "'\"" and value[-1] == value[0]:
+        preserved = _is_correlation_token(value[1:-1])
+    else:
+        end = _correlation_token_end(value, 0)
+        preserved = end is not None and _is_canonical_value_suffix(value[end:])
+    return m.group(0) if preserved else m.group(1) + "***"
+
+
+def _mask_oauth_value(m: re.Match[str]) -> str:
+    """One OAuth credential match's replacement: `***`, or the value
+    unchanged when it is already a correlation token."""
+    value = m.group(4)
+    return m.group(0) if _is_correlation_token(value) else m.group(1) + "***"
+
+
+def _is_presigned_token_right_boundary(text: str, end: int) -> bool:
+    """Whether a token ends at a structural boundary, not glued payload."""
+    return end >= len(text) or (
+        text[end] not in _PRESIGNED_SIG_VALUE_CHARS and text[end] not in "+/=~."
+    )
+
+
+def _mask_presigned_value(m: re.Match[str]) -> str:
+    """One presigned-signature match's replacement. The signature class is
+    narrower than a token (it stops at the `~`), so the token has to be probed
+    at the value start; when one holds there at a structural right boundary,
+    the match is left verbatim rather than corrupted to `***~<digest>`. A glued
+    suffix is ordinary signature payload and masks."""
+    start = m.start(2)
+    text = m.string
+    end = _correlation_token_end(text, start)
+    if end is not None and _is_presigned_token_right_boundary(text, end):
+        return m.group(0)
+    return m.group(1) + "***"
 
 
 def _secret_backslash_run_before(s: str, at: int) -> int:

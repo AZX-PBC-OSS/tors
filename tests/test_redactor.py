@@ -6226,6 +6226,79 @@ def test_credential_same_or_earlier_stage_protects_plus_led_phone_tokens(
     ]
 
 
+@pytest.mark.parametrize(
+    ("text", "value_start"),
+    [
+        ("Proxy-Authorization: Bearer abc+4155552671xyz", 28),
+        ("Authorization: ApiKey abc+4155552671xyz", 22),
+        ("proxy_authorization: Token abc+4155552671xyz", 27),
+    ],
+)
+@pytest.mark.parametrize(("cred_stage", "phone_stage"), [(0, 0), (0, 1)])
+def test_extended_auth_header_stage_protects_plus_led_phone_tokens(
+    text: str, value_start: int, cred_stage: int, phone_stage: int
+) -> None:
+    """The extended header lane only frames a header name, so its staged
+    pairing is pinned on header-framed credentials: ``+`` is a valid value
+    byte and anchors ``pii:contact_phone``'s international matcher, so the
+    credential rule must run in the same stage as, or earlier than, the
+    phone rule."""
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("cred", "log:auth_headers_extended", stage=cred_stage),
+            tors.Rule.builtin("phone", "pii:contact_phone", stage=phone_stage),
+        ]
+    )
+    assert redactor.scrub(text) == text[:value_start] + "***"
+    assert redactor.find_spans(text) == [
+        {"start": value_start, "end": len(text), "rule": "cred", "label": "cred"}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("text", "value_start", "phone_first_expected"),
+    [
+        (
+            "authorization=abcdefghijkl+4155552671",
+            14,
+            "authorization=abcdefghijkl***",
+        ),
+        (
+            "Authorization: opaque-token-415-555-2671abcdef",
+            15,
+            "Authorization: opaque-token***abcdef",
+        ),
+    ],
+)
+def test_extended_auth_header_stage_protects_schemeless_opaque_tokens_with_phone_runs(
+    text: str, value_start: int, phone_first_expected: str
+) -> None:
+    """When ``pii:contact_phone`` runs in an earlier stage than
+    ``log:auth_headers_extended``, its ``***`` replacement breaks scheme-less
+    opaque-token recognition and leaves the rest of the credential exposed;
+    placing ``log:auth_headers_extended`` in the same or an earlier stage masks
+    the whole credential."""
+    phone_first = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("phone", "pii:contact_phone", stage=0),
+            tors.Rule.builtin("cred", "log:auth_headers_extended", stage=1),
+        ]
+    )
+    assert phone_first.scrub(text) == phone_first_expected
+
+    for cred_stage, phone_stage in [(0, 0), (0, 1)]:
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin("cred", "log:auth_headers_extended", stage=cred_stage),
+                tors.Rule.builtin("phone", "pii:contact_phone", stage=phone_stage),
+            ]
+        )
+        assert redactor.scrub(text) == text[:value_start] + "***"
+        assert redactor.find_spans(text) == [
+            {"start": value_start, "end": len(text), "rule": "cred", "label": "cred"}
+        ]
+
+
 def test_same_stage_phone_and_credential_union_covers_whole_token_regardless_of_priority() -> None:
     """Same-stage overlapping matches merge into a fail-closed union covering
     the whole credential value even when ``pii:contact_phone`` has higher

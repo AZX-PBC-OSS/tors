@@ -66,8 +66,9 @@ export type SecretRules = "default" | "all" | readonly SecretRuleName[];
  * the cap is measured on the caller's own string before it is ever copied into the
  * module's linear memory. Unlike `scrubPii` and `scrubSecrets`, which replace matches
  * with correlation tokens (`<head>~<digest>` or PII tags), `scrubLogText` masks matches
- * with `"***"`; configure a distinct marker (such as `"[too long]"`) if callers need to
- * tell an overflow from a normal redaction.
+ * with `"***"`. A value that is already exactly one `scrubSecrets` correlation token is
+ * left unchanged, so the two calls compose. Configure a distinct marker (such as
+ * `"[too long]"`) if callers need to tell an overflow from a normal redaction.
  */
 export interface ScrubLimitOptions {
   readonly maxInputChars?: number;
