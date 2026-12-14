@@ -1063,6 +1063,22 @@ assert overlapping_patterns.find("aaba") == [(0, 2, 0)]
 assert compiled_words.contains("a budget workshop")
 assert compiled_words.find_overlapping("budget workshopper") == [(0, 6, 0)]
 
+# CompiledRegex is the caller-supplied-pattern handle: spans are Python str
+# indices, `start` is a codepoint offset, and replace_all's replacement is
+# literal (captures are not exposed).
+regex_ticket: tors.CompiledRegex = tors.CompiledRegex(
+    r"\b[A-Z]{3}-\d{4}\b", case_insensitive=True
+)
+assert regex_ticket.pattern == r"\b[A-Z]{3}-\d{4}\b"
+assert regex_ticket.is_match("fixed in ABC-1234", start=0) is True
+assert regex_ticket.search("see ABC-1234") == (4, 12)
+regex_spans: list[tuple[int, int]] = regex_ticket.find_spans(
+    "see ABC-1234", start=0, max_matches=100_000
+)
+assert regex_spans == [(4, 12)]
+regex_replaced: str = regex_ticket.replace_all("see ABC-1234", "[ticket]", max_matches=100)
+assert regex_replaced == "see [ticket]"
+
 # The implementation module itself, not only the package stub, accepts the
 # builder contract's Sequence parameters.
 direct_rule = DirectRule.prefix("direct", ("sk-",), allow_prefixes=("safe",))
@@ -1268,6 +1284,7 @@ if TYPE_CHECKING:
     tors.CompiledKeyMatcher(["api"], match_mode="invalid")  # pyright: ignore[reportArgumentType]
     tors.CompiledKeyMatcher(["api"], case_fold="invalid")  # pyright: ignore[reportArgumentType]
     tors.CompiledPatterns(["api"], case_fold="invalid")  # pyright: ignore[reportArgumentType]
+    tors.CompiledRegex("api", size_limit="1")  # pyright: ignore[reportArgumentType]
     tors.Rule.kv("k", ["api"], key_match="invalid")  # pyright: ignore[reportArgumentType]
     tors.Rule.kv("k", ["api"], case_fold="invalid")  # pyright: ignore[reportArgumentType]
     tors.Rule.kv("k", ["api"], anchors=["invalid"])  # pyright: ignore[reportArgumentType]

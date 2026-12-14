@@ -416,6 +416,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "compiled_regex"
+path = "fuzz_targets/compiled_regex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "pipeline"
 path = "fuzz_targets/pipeline.rs"
 test = false

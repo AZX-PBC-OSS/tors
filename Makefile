@@ -402,6 +402,11 @@ gen-html-table:
 # over generated `RuleSpec`s of every kind. Both are pure-Rust `_impl` cores
 # with no documents surface behind them.
 #
+# compiled_regex joined with the caller-supplied pattern surface: it pins the
+# span invariants (ascending, in bounds), the search/is_match agreement with
+# the span walk, the `start` offset only removing matches, and replace_all as
+# the independent splice of the reported spans with its Cow identity intact.
+#
 # xlsx_temporal joined with the XLSX temporal decoder: a pure target over the
 # ECMA-376 §18.8.31 number-format classifier, built-in/declared format
 # resolution, and the 1900/1904 serial math, with no ZIP container in the
@@ -421,7 +426,7 @@ gen-html-table:
 # strict and replace modes resolve the same tier and label, that a strict
 # error's span stays inside the input, and that valid UTF-8 always takes the
 # UTF-8 tier whatever the tld hint says.
-FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding decode-auto first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg strip_html_tags
+FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding decode-auto first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg strip_html_tags compiled_regex
 
 # Every fuzz run reads the target's gitignored writable corpus dir first
 # (libFuzzer writes newly discovered units only there) and, when the target

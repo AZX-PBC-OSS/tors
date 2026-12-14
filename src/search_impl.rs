@@ -799,8 +799,13 @@ fn count_resolved_matches(engine: &ScanEngine, haystack: &Haystack<'_>) -> usize
 /// `Copy`, so a scan that needs two independent coordinates (the overlapping
 /// scan converts ends and starts separately) takes both from one origin and
 /// shares the one `is_ascii` decision that decides the fast path.
+///
+/// Shared with [`crate::regex_impl`] (crate-private, not part of the
+/// published API): the regex surface reports the same Python `str` indices
+/// from `regex` crate byte spans, and one converter keeps the two families'
+/// offset arithmetic from drifting.
 #[derive(Clone, Copy)]
-struct CharCursor<'a> {
+pub(crate) struct CharCursor<'a> {
     raw: &'a str,
     byte_offset: usize,
     char_offset: usize,
@@ -808,12 +813,19 @@ struct CharCursor<'a> {
 }
 
 impl<'a> CharCursor<'a> {
-    fn new(raw: &'a str) -> Self {
+    pub(crate) fn new(raw: &'a str) -> Self {
+        Self::with_ascii(raw, raw.is_ascii())
+    }
+
+    /// Construct a cursor when the caller has already established whether
+    /// `raw` is ASCII, avoiding a redundant `is_ascii()` scan.
+    pub(crate) fn with_ascii(raw: &'a str, identity: bool) -> Self {
+        debug_assert!(!identity || raw.is_ascii());
         Self {
             raw,
             byte_offset: 0,
             char_offset: 0,
-            identity: raw.is_ascii(),
+            identity,
         }
     }
 
@@ -821,7 +833,7 @@ impl<'a> CharCursor<'a> {
     /// offset the previous call was given: the gap between the two is counted
     /// once, so a forward walk of ascending offsets visits each byte of the
     /// text at most once.
-    fn at(&mut self, byte_offset: usize) -> usize {
+    pub(crate) fn at(&mut self, byte_offset: usize) -> usize {
         if self.identity {
             return byte_offset;
         }
@@ -834,7 +846,7 @@ impl<'a> CharCursor<'a> {
     /// after the previous span's end. Both offsets sit on character boundaries
     /// by construction: a match begins and ends on a whole scalar, and a fold
     /// maps whole scalars.
-    fn span(&mut self, start: usize, end: usize) -> (usize, usize) {
+    pub(crate) fn span(&mut self, start: usize, end: usize) -> (usize, usize) {
         (self.at(start), self.at(end))
     }
 }
@@ -1173,7 +1185,9 @@ impl From<BuildError> for ReplaceError {
 /// contract (`DEFAULT_ANYDOC_INPUT_LIMIT`, 32 MiB, src/documents_impl.rs):
 /// the largest input this crate documentarily handles, adopted here for the
 /// largest output it will build — one convention for "how many bytes is one
-/// tors object", not a new number to reason about. The unit is UTF-8 BYTES
+/// tors object", not a new number to reason about. `regex_impl`'s
+/// `CompiledRegex::replace_all` shares it through `splice_bounded`, so both
+/// bounded-output surfaces enforce one ceiling. The unit is UTF-8 BYTES
 /// (the scan and the splice run on the text's UTF-8 buffer; the documented
 /// ceiling in docs/api.md is the same unit). Deliberately a hard, documented
 /// constant rather than configurable: the honest contract a caller can plan
@@ -1195,23 +1209,53 @@ pub const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 /// Enforce [`MAX_OUTPUT_BYTES`] on the pre-computed size, reserve an exact
 /// output buffer via `try_reserve`, let `fill` append the spliced text, and
 /// preserve the `Cow::Borrowed` identity-return contract.
-fn splice_bounded<'a>(
+///
+/// The one bounded-splice mechanism both replace families use: this module's
+/// [`ReplaceError`] callers map [`SpliceRefusal`] through
+/// [`From<SpliceRefusal> for ReplaceError`], and [`crate::regex_impl`]'s
+/// `replace_all` maps the same refusals to its own taxonomy. The ceiling,
+/// the fallible reservation, and the identity return therefore cannot drift
+/// between the literal-multi-pattern and the regex surfaces.
+pub(crate) fn splice_bounded<'a>(
     text: &'a str,
     out_len: usize,
     fill: impl FnOnce(&mut String),
-) -> Result<Cow<'a, str>, ReplaceError> {
+) -> Result<Cow<'a, str>, SpliceRefusal> {
     if out_len > MAX_OUTPUT_BYTES {
-        return Err(ReplaceError::OutputOverCeiling { requested: out_len });
+        return Err(SpliceRefusal::OutputOverCeiling { requested: out_len });
     }
     let mut out = String::new();
     out.try_reserve(out_len)
-        .map_err(|_| ReplaceError::ReservationRefused { requested: out_len })?;
+        .map_err(|_| SpliceRefusal::ReservationRefused { requested: out_len })?;
     fill(&mut out);
     debug_assert_eq!(out.len(), out_len);
     if out == text {
         return Ok(Cow::Borrowed(text));
     }
     Ok(Cow::Owned(out))
+}
+
+/// The two ways [`splice_bounded`] refuses before returning any output, in
+/// the shape both replace families' public error types carry.
+#[derive(Debug)]
+pub(crate) enum SpliceRefusal {
+    /// The computed output size is over [`MAX_OUTPUT_BYTES`].
+    OutputOverCeiling { requested: usize },
+    /// The allocator refused the output reservation (under the ceiling).
+    ReservationRefused { requested: usize },
+}
+
+impl From<SpliceRefusal> for ReplaceError {
+    fn from(refusal: SpliceRefusal) -> Self {
+        match refusal {
+            SpliceRefusal::OutputOverCeiling { requested } => {
+                ReplaceError::OutputOverCeiling { requested }
+            }
+            SpliceRefusal::ReservationRefused { requested } => {
+                ReplaceError::ReservationRefused { requested }
+            }
+        }
+    }
 }
 
 /// Replace one distinct key through the standard library's single-pattern
@@ -1243,6 +1287,7 @@ fn scan_replace_single<'a>(
         }
         out.push_str(&text[last..]);
     })
+    .map_err(ReplaceError::from)
 }
 
 /// The shared multi-pattern splice: the scan over a built automaton with
@@ -1293,6 +1338,7 @@ fn scan_replace_with<'a, 'v>(
         });
         out.push_str(&text[last..]);
     })
+    .map_err(ReplaceError::from)
 }
 
 /// The length-preserving redaction spelling of [`replace_many`]: the same

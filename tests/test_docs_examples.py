@@ -1177,6 +1177,38 @@ class TestCompiledPatternsExamples:
         assert overlapping.find_overlapping("aaba") == [(0, 2, 0), (1, 4, 1)]
 
 
+class TestCompiledRegexExamples:
+    """docs/api.md's ``tors.CompiledRegex`` examples, pinned literal by
+    literal."""
+
+    def test_pattern_scan_and_replace_examples(self) -> None:
+        ticket = tors.CompiledRegex(r"\b[A-Z]{3}-\d{4}\b")
+        assert ticket.is_match("fixed in ABC-1234 today") is True
+        assert ticket.search("see ABC-1234 and XYZ-9") == (4, 12)
+        assert ticket.find_spans("see ABC-1234, then DEF-5678") == [(4, 12), (19, 27)]
+        assert ticket.find_spans("see ABC-1234 and DEF-5678", start=10) == [(17, 25)]
+        assert ticket.replace_all("see ABC-1234", "[ticket]") == "see [ticket]"
+        assert ticket.replace_all("ABC-1234 and DEF-5678", "$1") == "$1 and $1"
+
+        version = tors.CompiledRegex(r"v\d+(?:\.\d+)+", case_insensitive=True)
+        assert version.find_spans("V1.2 then v10.20.30") == [(0, 4), (10, 19)]
+
+        assert (
+            repr(tors.CompiledRegex("^x", multi_line=True))
+            == "CompiledRegex('^x', multi_line=True)"
+        )
+
+    def test_the_redos_example_returns_false(self) -> None:
+        hostile = tors.CompiledRegex(r"(a+)+b")
+        assert hostile.is_match("a" * 200_000) is False
+
+    def test_the_refusal_examples(self) -> None:
+        with pytest.raises(ValueError, match="look-around"):
+            tors.CompiledRegex(r"a(?=b)")
+        with pytest.raises(ValueError, match="45000-byte size limit"):
+            tors.CompiledRegex(r"\w", size_limit=45_000)
+
+
 class TestRedactorBuilderExamples:
     """docs/api.md's Rule/Seg/Replace section, pinned literal by literal."""
 

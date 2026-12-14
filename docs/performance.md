@@ -1,7 +1,8 @@
 # Performance
 
 Every number below is a measured cell; the ledgers are
-`tests/test_gil_release.py`, `tests/test_performance.py`, and the bench
+`tests/test_gil_release.py`, `tests/test_performance.py`,
+`tests/test_scaling_pins.py`, and the bench
 scripts in `tools/` (corpus construction and methodology included there).
 
 ## GIL release
@@ -52,6 +53,13 @@ otherwise use:
   the stdlib's only spelling is decode-and-catch.
 - `find_patterns`: `pyahocorasick` holds the GIL for its entire scan (no
   `ALLOW_THREADS` anywhere in its scan iterator); `tors` releases it.
+- `CompiledRegex`: on the backtracking ReDoS shape `(a+)+b` over 100k–400k
+  `a`s with no `b`, the Rust NFA engine answers `False` in linear time (pinned
+  in `tests/test_scaling_pins.py::TestCompiledRegexScaling`, alongside linear
+  scaling on match-dense `replace_all` inputs), whereas Python's `re`
+  backtracks exponentially on the same pattern. Pattern compilation and every
+  scan (`is_match`, `search`, `find_spans`, `replace_all`) release the GIL
+  (pinned in `tests/test_gil_release.py`).
 - `scrub_pii`, contact-dense prose (~119k matches at 12 MiB): ~5.5x faster
   than the quoted chain it ports (two `re.sub` passes, one Python callback
   per match — 0.003 ms vs 0.019 ms at 1 KiB, 0.386 ms vs 2.140 ms at

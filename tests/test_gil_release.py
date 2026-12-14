@@ -3762,6 +3762,31 @@ def test_compiled_patterns_first_overlapping_call_releases_the_gil() -> None:
     _assert_operations_release_gil(operations, repetitions=1)
 
 
+def test_compiled_regex_operations_release_the_gil() -> None:
+    """Regex construction and every scan leave the heartbeat thread
+    schedulable: the compile and each whole-text pass run under one
+    ``py.detach``. Each operation gets its own observation window so one
+    detached sibling cannot mask another operation holding the GIL.
+
+    The text is a multibyte corpus the pattern cannot match, and the pattern
+    has no literal prefix to prefilter on, so every scan runs the engine over
+    every scalar instead of skipping ahead at vector speed; the construction
+    pattern is a 2,000-branch alternation so the compile is a measurable
+    native pass rather than a no-op.
+    """
+    text = "\u023a\u0130" * 1_048_576
+    alternation = "(?:" + "|".join(f"token{index:04d}" for index in range(2_000)) + ")"
+    compiled = tors.CompiledRegex(r"[\u023a\u0130]{10}x")
+    operations = (
+        ("construction", lambda: tors.CompiledRegex(alternation)),
+        ("is_match", lambda: compiled.is_match(text)),
+        ("search", lambda: compiled.search(text)),
+        ("find_spans", lambda: compiled.find_spans(text)),
+        ("replace_all", lambda: compiled.replace_all(text, "x")),
+    )
+    _assert_operations_release_gil(operations, repetitions=8)
+
+
 @pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
 def test_sentence_bounds_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     size_bytes: int,

@@ -146,7 +146,7 @@ actually return.
 
 ## What's inside
 
-142 functions, nine helper classes, and thirteen pinned constants (five
+142 functions, ten helper classes, and thirteen pinned constants (five
 charset alphabets, the key-family tuple, and seven redaction rule presets),
 grouped by what they do; the `documents` extra adds twenty document-extraction
 functions, the reusable `PdfDocument` handle, and its own helper types. Full signatures, argument contracts, and
@@ -170,6 +170,7 @@ refuses or answers fail-closed without ever reading an oversized text.
 | Diffing (`difflib`-compatible) | `diff_opcodes`, `diff_opcodes_lines` |
 | Fuzzy & phonetic matching | `similarity_ratio`, `get_close_matches`, `levenshtein`, `jaro`, `jaro_winkler`, `soundex`, `metaphone`, `double_metaphone`, `nysiis`, `daitch_mokotoff`, `refined_soundex` |
 | Multi-pattern search & log redaction | `find_patterns`(+`_iter`), `count_matches`, `replace_many`, `replace_many_masked`, `scrub_log_text` (seventeen named rules: the eleven high-precision defaults plus the opt-in `pem_key_truncated`, `uri_userinfo_full`, `bare_bearer`, `uri_query_creds_bare`, `auth_headers_extended`, and `uri_userinfo_passwordless` lanes), `LOG_RULES_DEFAULT`/`LOG_RULES_ALL`, `CompiledPatterns` (including `CompiledPatterns.replace_all`) |
+| Compiled regex (linear time, ReDoS-proof) | `CompiledRegex`: one caller-supplied pattern compiled once, with `is_match`, `search`, `find_spans`, and literal `replace_all` over Python `str` indices |
 | Escape-parity byte scan | `contains_unescaped`, `find_unescaped` |
 | JSON validity gate (parse-and-discard) | `json_is_valid` |
 | Byte lengths without the encode copy | `utf8_byte_len`, `utf16_byte_len` |
@@ -205,10 +206,10 @@ refuses or answers fail-closed without ever reading an oversized text.
   [Async use](docs/async.md).
 - **Stateless by design.** No pipeline objects, no caches, no handles to
   manage; the build-once `CompiledLemmaDict`, `CompiledPatterns`,
-  `CompiledRedactor`/`CompiledKeyMatcher` handles, the single-stream
-  `JsonRepairer`, and the reusable `PdfDocument` handle are the measured
-  exceptions, and the scope cuts (no regex
-  engine, no bundled lemma data, no search index) are decisions, not
+  `CompiledRegex`, `CompiledRedactor`/`CompiledKeyMatcher` handles, the
+  single-stream `JsonRepairer`, and the reusable `PdfDocument` handle are
+  the measured exceptions, and the scope cuts (no bundled lemma data, no
+  search index) are decisions, not
   oversights. Details: [Design and scope](docs/design.md).
 - **Permissive-only dependency tree**, machine-checked by `cargo deny` on
   every push. The full table and license accounting:

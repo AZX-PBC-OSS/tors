@@ -1007,6 +1007,61 @@ class CompiledPatterns:
         self, text: str, replacements: dict[str, str], mask: str = "*"
     ) -> str: ...
 
+class CompiledRegex:
+    """One caller-supplied pattern compiled once through the Rust ``regex``
+    crate: linear-time, ReDoS-proof matching and literal replacement, the
+    answer to ``re.compile`` for a pattern that did not come from the same
+    commit as the text it scans. Build once, reuse across calls and threads
+    (the object is frozen; every scan clones the compiled program).
+
+    The accepted syntax is the ``regex`` crate's: no backreferences and no
+    lookaround (both are refused at parse time, which is exactly what makes a
+    hostile pattern a bounded ``O(m * n)`` cost instead of exponential
+    backtracking). Capture groups are accepted in patterns but not exposed, so
+    ``replace_all``'s ``replacement`` is literal: ``$1``, ``$$``, and ``\\1``
+    are the characters they spell.
+
+    ``start`` is a codepoint offset (``0..=len(text)``); a match never starts
+    before it, while anchors and word boundaries still see the whole text. An
+    empty match at the previous match's end is not reported (the engine's own
+    ``find_iter`` rule; Python's ``re`` reports it).
+
+    ``max_matches`` fails closed (``ValueError`` with
+    ``.kind == "match_limit_exceeded"``) as soon as one more match exists, so
+    a caller names the largest batch it will accept rather than discovering
+    it. ``replace_all`` also refuses an output past 32 MiB before allocating.
+
+    ``size_limit`` and ``dfa_size_limit`` are ceilings as well as settings:
+    ``None`` selects the documented maximum (10 MiB and 2 MiB), a larger
+    value raises ``ValueError`` with ``.kind == "invalid_argument"``, and
+    ``0`` keeps the engine's own meaning.
+
+    GIL: compilation and every scan release the GIL for the whole native
+    pass; ``find_spans`` builds its list in GIL-yielding chunks on large
+    lists."""
+
+    def __init__(
+        self,
+        pattern: str,
+        *,
+        case_insensitive: bool = False,
+        multi_line: bool = False,
+        dot_matches_new_line: bool = False,
+        size_limit: int | None = None,
+        dfa_size_limit: int | None = None,
+    ) -> None: ...
+    @property
+    def pattern(self) -> str: ...
+    def __repr__(self) -> str: ...
+    def is_match(self, text: str, *, start: int = 0) -> bool: ...
+    def search(self, text: str, *, start: int = 0) -> tuple[int, int] | None: ...
+    def find_spans(
+        self, text: str, *, start: int = 0, max_matches: int = 100_000
+    ) -> list[tuple[int, int]]: ...
+    def replace_all(
+        self, text: str, replacement: str, *, max_matches: int = 100_000
+    ) -> str: ...
+
 class CompiledRedactor:
     """A declarative redaction spec compiled once: zero regex, input-linear
     automaton walks, immutable and shareable across threads. The rules are
