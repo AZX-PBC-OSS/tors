@@ -64,7 +64,10 @@
 //! here (upstream's log texts are not ported; the diagnostics surface is
 //! schema-layer actions in v1: see mod.rs's scope note).
 
-use super::{DeadlineMeter, MAX_NESTING, NUMBER_CHARS, STRING_DELIMITERS, Value};
+use super::char_buffer::CharBuffer;
+use super::{
+    DEADLINE_FORCE_SCAN_CHARS, DeadlineMeter, MAX_NESTING, NUMBER_CHARS, STRING_DELIMITERS, Value,
+};
 use crate::json_schema_impl::{ResolvedSchema, SchemaRepairer};
 use crate::normalize_impl::is_py_whitespace;
 
@@ -77,14 +80,16 @@ pub(crate) enum Ctx {
 }
 
 /// json_parser.py's `JSONParser`: the mutable repair machine. The input is
-/// a `Vec<char>` (Python str indexing is codepoint indexing; exact parity,
-/// astral chars included) that stays mutable: the duplicate-key split and
-/// the escaped-object reparse splice new text into it and rewind `index`
-/// (port those sites faithfully: they are rare, so the O(n) splice is
-/// fine).
+/// a [`CharBuffer`] of codepoints (Python str indexing is codepoint
+/// indexing; exact parity, astral chars included) that stays mutable: the
+/// duplicate-key split and the escaped-object reparse splice new text into
+/// it and rewind `index`. Those edits go through [`Parser::insert_char`] /
+/// [`Parser::splice_range`], which charge the gap movement to the deadline
+/// meter and drop every buffer-keyed memo, so an edit costs its own
+/// distance rather than the buffer length.
 pub(crate) struct Parser<'a> {
     /// The input as codepoints; spliced by the object-repair heuristics.
-    pub(crate) s: Vec<char>,
+    pub(crate) s: CharBuffer,
     /// The untouched UTF-8 source `s` was built from, while it still matches:
     /// the missing-opening-object-brace probe validates and decodes it
     /// directly, so a candidate object never needs a `"{" + s` copy.
@@ -194,33 +199,11 @@ impl<'a> Parser<'a> {
         strict: bool,
         schema_repairer: Option<SchemaRepairer>,
     ) -> Parser<'a> {
-        // One allocation for the char buffer: `str::chars()` is not
-        // ExactSizeIterator, so a bare collect() grows the Vec
-        // logarithmically. `s.len()` is the exact char count for ASCII (the
-        // overwhelmingly common JSON case) and a ≤4x over-estimate for
-        // multi-byte input, and the spare capacity is not waste: the
-        // duplicate-key splice inserts `{` chars into this same buffer, so
-        // headroom defers (often eliminates) its reallocation+copy.
+        // The char buffer is built once, at its exact size (see
+        // `CharBuffer::from_str`); the edit heuristics pay their own
+        // movement rather than needing spare headroom here.
         Parser {
-            // One exact allocation instead of `collect`'s realloc ladder:
-            // `chars()`' size hint floors at a quarter of the byte length,
-            // so a multi-MiB document paid two to three reallocations
-            // (each a full-buffer memmove) before reaching its final size.
-            // `is_ascii` is one early-exit scan (the overwhelmingly common
-            // JSON case) and gives the char count exactly; otherwise a
-            // counting pass buys the exact size at a fraction of a
-            // realloc's cost, so memory stays tight too. Measured (criterion,
-            // interleaved): valid 1 MiB -1.6%, malformed 1 MiB -7%.
-            s: {
-                let capacity = if s.is_ascii() {
-                    s.len()
-                } else {
-                    s.chars().count()
-                };
-                let mut chars = Vec::with_capacity(capacity);
-                chars.extend(s.chars());
-                chars
-            },
+            s: CharBuffer::from_str(s),
             raw: Some(s),
             index: 0,
             context: Vec::new(),
@@ -276,7 +259,7 @@ impl<'a> Parser<'a> {
     /// that call): the parser only reads it. The forced check makes an
     /// already-expired budget abort on iteration 1 of `parse_json` instead
     /// of waiting for the 256th sampled check, however much work
-    /// `Parser::new` (the full `Vec<char>` copy) already did.
+    /// `Parser::new` (the full codepoint-buffer copy) already did.
     pub(crate) fn set_deadline(&mut self, started: std::time::Instant, ms: f64) {
         self.deadline.set(started, ms);
         self.deadline.force_check();
@@ -318,21 +301,32 @@ impl<'a> Parser<'a> {
     }
 
     /// json_parser.py's `skip_whitespaces`: advance `index` past whitespace.
-    pub(crate) fn skip_whitespaces(&mut self) {
+    /// Like the number and comment runs, a long run reads the clock once per
+    /// chunk instead of walking the whole run after the budget expires.
+    pub(crate) fn skip_whitespaces(&mut self) -> Result<(), String> {
+        let mut checkpoint = self.index;
         while let Some(c) = self.s.get(self.index) {
-            if crate::normalize_impl::is_py_whitespace(*c) {
-                self.index += 1;
-            } else {
+            if !crate::normalize_impl::is_py_whitespace(*c) {
                 break;
             }
+            self.index += 1;
+            if self.index - checkpoint >= DEADLINE_FORCE_SCAN_CHARS {
+                self.check_deadline_over(self.index - checkpoint)?;
+                checkpoint = self.index;
+            }
         }
+        self.note_scan_distance(self.index - checkpoint);
+        Ok(())
     }
 
     /// json_parser.py's `scroll_whitespaces`: the non-advancing twin: how
     /// far (in codepoints, from `index`) the whitespace run at `index + idx`
     /// extends. Returns the offset relative to `index` (idx plus the run).
+    /// The traversed distance is charged so the next deadline check reads
+    /// the clock after this non-advancing scan.
     pub(crate) fn scroll_whitespaces(&self, idx: usize) -> usize {
         let mut idx = idx;
+        let start = idx;
         while let Some(c) = self.s.get(self.index + idx) {
             if crate::normalize_impl::is_py_whitespace(*c) {
                 idx += 1;
@@ -340,7 +334,20 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        self.note_scan_distance(idx - start);
         idx
+    }
+
+    /// The chunk gate for an O(n) scan loop that has its own error channel:
+    /// charges the distance since the loop's last checkpoint and reads the
+    /// clock through it. Callers keep their own checkpoint index and call
+    /// this once per [`DEADLINE_FORCE_SCAN_CHARS`] traversed, so one long
+    /// run (digits, whitespace, a comment tail) aborts within a chunk of
+    /// expiry instead of running to its end first.
+    #[inline]
+    fn check_deadline_over(&self, traversed: usize) -> Result<(), String> {
+        self.note_scan_distance(traversed);
+        self.check_deadline()
     }
 
     /// json_parser.py's `skip_to_character`: advance a virtual cursor from
@@ -362,18 +369,18 @@ impl<'a> Parser<'a> {
         let mut i = origin;
         if let &[t] = targets {
             while i < n {
-                let Some(rel) = self.s[i..].iter().position(|&c| c == t || c == '\\') else {
+                let Some(found) = self.s.position_from(i, |c| c == t || c == '\\') else {
                     break;
                 };
-                i += rel;
+                i = found;
                 if self.s[i] == t {
                     // The backslash run immediately before the candidate,
                     // clamped at the scan's start: the forward walk's
                     // counter begins at zero there, so backslashes before
                     // the start never count against the first candidates.
-                    let run_start = self.s[..i]
-                        .iter()
-                        .rposition(|&c| c != '\\')
+                    let run_start = self
+                        .s
+                        .rposition_before(i, |c| c != '\\')
                         .map_or(0, |p| p + 1)
                         .max(origin);
                     if (i - run_start).is_multiple_of(2) {
@@ -440,6 +447,33 @@ impl<'a> Parser<'a> {
     #[cfg(test)]
     pub(crate) fn scan_distance(&self) -> usize {
         self.scan_distance.get()
+    }
+
+    /// Insert `ch` at absolute position `pos`: the duplicate-key split's
+    /// edit. The gap movement is charged to the deadline meter (a backward
+    /// jump is `O(distance)` work between two samples) and every memo keyed
+    /// by an absolute position is dropped, since the insert shifts them all
+    /// and breaks the `raw == s` invariant.
+    pub(crate) fn insert_char(&mut self, pos: usize, ch: char) {
+        let moved = self.s.insert(pos, ch);
+        self.charge_buffer_edit(moved);
+    }
+
+    /// Replace `[from, to)` with `text`: the escaped-object repair's
+    /// normalization splice. Same metering and invalidation as
+    /// [`Self::insert_char`].
+    pub(crate) fn splice_range(&mut self, from: usize, to: usize, text: &str) {
+        let moved = self.s.splice(from, to, text);
+        self.charge_buffer_edit(moved);
+    }
+
+    /// Charge one buffer edit: the gap movement is `O(distance)` work, so
+    /// the next deadline check must read the clock, and the memo that the
+    /// edit invalidated is dropped. Both splice sites share this.
+    fn charge_buffer_edit(&mut self, moved: usize) {
+        self.force_deadline_check();
+        self.note_scan_distance(moved);
+        self.invalidate_buffer_caches();
     }
 
     /// Drop every parser-level memo keyed by absolute buffer positions and
@@ -744,27 +778,36 @@ impl<'a> Parser<'a> {
         // strict.rs parses &str, so materialize the tail as a String once.
         // The probe fires at most once per Parser, and both passes below
         // share this single tail allocation.
-        let tail: String = self
-            .s
-            .get(self.index..)
-            .map_or_else(String::new, |chars| chars.iter().copied().collect());
+        let tail: String = self.s.iter_range(self.index, self.s.len()).collect();
         // Reject a late syntax defect without building a Value tree that
         // ordinary repair would immediately discard. Successful probes pay
         // an allocation-free validation pass before the building decode.
+        // Both passes sample this parser's clock, so a many-MB suffix cannot
+        // run the probe unmetered.
         self.force_deadline_check();
         self.check_deadline()?;
-        if super::strict::validate_raw_decode(&tail, 0).is_err() {
-            self.note_scan_distance(tail.len());
-            return Ok(None);
+        let meter = self.deadline_armed().then_some(&self.deadline);
+        match super::strict::validate_raw_decode_with_deadline(&tail, 0, meter) {
+            Ok(()) => {}
+            Err(super::strict::StrictError::DeadlineExceeded(payload)) => return Err(payload),
+            Err(super::strict::StrictError::Invalid) => {
+                self.note_scan_distance(tail.len());
+                return Ok(None);
+            }
         }
         // Keep the validation and building passes from becoming two
-        // consecutive unbounded O(n) units. The decode itself retains the
-        // established completed-work return semantics.
+        // consecutive unbounded O(n) units: each samples the clock on its
+        // own, and the forced check between them reads it before the second
+        // starts.
         self.force_deadline_check();
         self.check_deadline()?;
-        let Ok((value, end)) = super::raw_decode(&tail, 0) else {
-            self.note_scan_distance(tail.len());
-            return Ok(None);
+        let (value, end) = match super::strict::raw_decode_with_deadline(&tail, 0, meter) {
+            Ok(decoded) => decoded,
+            Err(super::strict::StrictError::DeadlineExceeded(payload)) => return Err(payload),
+            Err(super::strict::StrictError::Invalid) => {
+                self.note_scan_distance(tail.len());
+                return Ok(None);
+            }
         };
         self.index += end;
         Ok(Some(value))
@@ -986,7 +1029,7 @@ impl<'a> Parser<'a> {
             return Ok(None);
         };
         // Only whitespace may precede the initial quote.
-        if self.s[..self.index].iter().any(|c| !is_py_whitespace(*c)) {
+        if !self.s.range_all(0, self.index, is_py_whitespace) {
             return Ok(None);
         }
         // The last non-whitespace character of the whole input is '}': the
@@ -1125,6 +1168,10 @@ impl<'a> Parser<'a> {
         let number_start_index = self.index;
         let mut number_str = String::new();
         let is_array = self.ctx_current() == Some(Ctx::Array);
+        // The run is O(n): sample the clock once per chunk so a multi-MB
+        // digit run aborts within a chunk of expiry instead of finishing
+        // first.
+        let mut checkpoint = self.index;
         while let Some(ch) = self.cur() {
             // A '+' or '-' is a number char ONLY as an exponent sign: the
             // char directly after 'e'/'E' ('1e+84' is one number; the
@@ -1143,6 +1190,10 @@ impl<'a> Parser<'a> {
                 number_str.push(ch);
             }
             self.index += 1;
+            if self.index - checkpoint >= DEADLINE_FORCE_SCAN_CHARS {
+                self.check_deadline_over(self.index - checkpoint)?;
+                checkpoint = self.index;
+            }
         }
         if self.cur().is_some_and(|ch| ch.is_alphabetic()) {
             // This was a string instead, sorry. Rewind to the run's START
@@ -1225,11 +1276,16 @@ impl<'a> Parser<'a> {
                 // container terminator (the terminator itself is left in
                 // place for the caller).
                 Some('#') => {
+                    let mut checkpoint = self.index;
                     while self
                         .cur()
                         .is_some_and(|c| !termination_characters.contains(&c))
                     {
                         self.index += 1;
+                        if self.index - checkpoint >= DEADLINE_FORCE_SCAN_CHARS {
+                            self.check_deadline_over(self.index - checkpoint)?;
+                            checkpoint = self.index;
+                        }
                     }
                 }
                 Some('/') => match self.get(1) {
@@ -1237,8 +1293,13 @@ impl<'a> Parser<'a> {
                     // newlines only, ignoring the container terminators.
                     Some('/') => {
                         self.index += 2;
+                        let mut checkpoint = self.index;
                         while self.cur().is_some_and(|c| c != '\n' && c != '\r') {
                             self.index += 1;
+                            if self.index - checkpoint >= DEADLINE_FORCE_SCAN_CHARS {
+                                self.check_deadline_over(self.index - checkpoint)?;
+                                checkpoint = self.index;
+                            }
                         }
                     }
                     // Block comment '/* ... */', or to the end of the
@@ -1251,6 +1312,7 @@ impl<'a> Parser<'a> {
                         // exactly: including the quirk that "/*/" closes
                         // on its third character.
                         let mut prev = '*';
+                        let mut checkpoint = self.index;
                         // Unclosed block comment at end-of-string.
                         while let Some(c) = self.cur() {
                             self.index += 1;
@@ -1258,6 +1320,10 @@ impl<'a> Parser<'a> {
                                 break;
                             }
                             prev = c;
+                            if self.index - checkpoint >= DEADLINE_FORCE_SCAN_CHARS {
+                                self.check_deadline_over(self.index - checkpoint)?;
+                                checkpoint = self.index;
+                            }
                         }
                     }
                     // A standalone '/' that is not part of a comment: skip
@@ -1272,7 +1338,7 @@ impl<'a> Parser<'a> {
                 // Avoid a parse_json -> parse_comment -> parse_json chain
                 // for long runs of top-level comments; re-enter only once
                 // after consuming them all.
-                self.skip_whitespaces();
+                self.skip_whitespaces()?;
                 if matches!(self.cur(), Some('#') | Some('/')) {
                     continue;
                 }
@@ -1360,26 +1426,30 @@ mod tests {
         for len in 0..=6usize {
             for combo in 0..alphabet.len().pow(len as u32) {
                 let mut digits = combo;
-                let s: Vec<char> = (0..len)
+                let text: String = (0..len)
                     .map(|_| {
                         let c = alphabet[digits % alphabet.len()];
                         digits /= alphabet.len();
                         c
                     })
                     .collect();
-                for &t in &['"', ']', '”'] {
-                    for start in 0..=len {
-                        let mut parser = Parser::new("", false, None);
-                        parser.s = s.clone();
-                        // The buffer no longer matches the borrowed source.
-                        parser.raw = None;
-                        parser.index = 0;
-                        let fast = parser.skip_to_character(&[t], start);
-                        let want = skip_to_character_reference(&s, start, &[t]);
-                        assert_eq!(
-                            fast, want,
-                            "fast path diverged on s={s:?} start={start} target={t:?}"
-                        );
+                // Both buffer states: unedited (one contiguous half) and
+                // split by an edit (two halves the scan must cross).
+                for edited in [false, true] {
+                    let mut parser = Parser::new(&text, false, None);
+                    if edited {
+                        parser.insert_char(len / 2, '#');
+                    }
+                    let s: Vec<char> = parser.s.iter().copied().collect();
+                    for &t in &['"', ']', '”'] {
+                        for start in 0..=s.len() {
+                            let fast = parser.skip_to_character(&[t], start);
+                            let want = skip_to_character_reference(&s, start, &[t]);
+                            assert_eq!(
+                                fast, want,
+                                "fast path diverged on s={s:?} start={start} target={t:?} edited={edited}"
+                            );
+                        }
                     }
                 }
             }
@@ -1789,6 +1859,97 @@ mod tests {
         assert_eq!(
             Parser::new(r#"{"a": 1}{"b": 2}"#, true, None).parse(),
             Err("Multiple top-level JSON elements found in strict mode.".to_string())
+        );
+    }
+
+    /// A parser whose budget is armed at zero WITHOUT the forced first check
+    /// `set_deadline` performs: the decade-sampled checks then stay quiet until
+    /// the 256th call, so a passing case proves the loop itself read the
+    /// clock rather than the dispatch check having done it up front.
+    fn parser_with_silently_expired_budget(raw: &str) -> Parser<'_> {
+        let parser = Parser::new(raw, false, None);
+        parser.deadline.set(std::time::Instant::now(), 0.0);
+        parser
+    }
+
+    #[test]
+    fn a_number_run_aborts_when_the_budget_expires_mid_scan() {
+        // One dispatch turn, one O(n) run inside it: only the run's own
+        // chunked checks can observe the expiry (without them the parse
+        // returns Ok, the whole document having finished first).
+        let raw = format!("{{\"k\": {}}}", "1".repeat(200_000));
+        let err = parser_with_silently_expired_budget(&raw)
+            .parse()
+            .expect_err("an expired budget mid number run must abort");
+        assert!(
+            err.starts_with(DEADLINE_TAG),
+            "expected deadline abort, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn comment_runs_abort_when_the_budget_expires_mid_scan() {
+        // The three comment shapes (`#`, `//`, `/*`): the comment scan is the
+        // only O(n) work in this dispatch turn, so its own checks must catch
+        // the expiry.
+        for opener in ["#", "//", "/*"] {
+            let mut raw = String::from("{\"k\": 1 ");
+            raw.push_str(opener);
+            raw.push_str(&"y".repeat(200_000));
+            let err = parser_with_silently_expired_budget(&raw)
+                .parse()
+                .expect_err("an expired budget mid comment must abort");
+            assert!(
+                err.starts_with(DEADLINE_TAG),
+                "expected deadline abort for {opener:?}, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn whitespace_run_aborts_when_the_budget_expires_mid_scan() {
+        let raw = format!(r#"{{"a":{}1}}"#, " ".repeat(200_000));
+        let mut parser = parser_with_silently_expired_budget(&raw);
+        parser.index = 6;
+        let err = parser
+            .skip_whitespaces()
+            .expect_err("an expired budget mid whitespace run must abort");
+        assert!(
+            err.starts_with(DEADLINE_TAG),
+            "expected deadline abort, got: {err:?}"
+        );
+        assert!(
+            parser.index < raw.len() - 1,
+            "the scan reached its end before observing the deadline"
+        );
+    }
+
+    #[test]
+    fn whitespace_runs_report_their_traversed_distance() {
+        // Both whitespace scans report their traversed distance so the next
+        // check reads the clock (`note_scan_distance`). Proven through the
+        // test-only running total.
+        let raw = format!(r#"{{"a":{}1}}"#, " ".repeat(4096));
+        let mut parser = Parser::new(&raw, false, None);
+        parser.index = 6;
+        parser.skip_whitespaces().unwrap();
+        assert!(
+            parser.scan_distance() >= DEADLINE_FORCE_SCAN_CHARS,
+            "skip_whitespaces reported {} of 4096 traversed chars",
+            parser.scan_distance()
+        );
+
+        let leading = format!("{}{{", " ".repeat(4096));
+        let parser = Parser::new(&leading, false, None);
+        assert_eq!(
+            parser.scroll_whitespaces(0),
+            4096,
+            "scroll must still report the run's extent"
+        );
+        assert!(
+            parser.scan_distance() >= DEADLINE_FORCE_SCAN_CHARS,
+            "scroll_whitespaces reported {} of 4096 traversed chars",
+            parser.scan_distance()
         );
     }
 }

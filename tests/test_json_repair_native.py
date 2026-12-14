@@ -13,11 +13,14 @@ from __future__ import annotations
 import json
 import random
 import re
+import sys
 import time
 from collections.abc import Callable
 from typing import Any
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from loop_harness import assert_bounded, first_clean
 from tors import repair_json, repair_json_diagnostics, repair_json_loads
@@ -549,6 +552,65 @@ class TestExactNumbers:
             with pytest.raises(ValueError):
                 repair_json_loads(raw, schema=_NUM_SCHEMA)
 
+    def test_oversized_integers_honor_the_interpreter_digit_cap(self) -> None:
+        # The str spelling serializes the exact digits (it never builds a
+        # Python int), while the object spellings must build a real int and
+        # so inherit CPython's CVE-2020-10735 guard, refusing exactly the
+        # value json.loads refuses for the same text.
+        digits = "1" * 5_000
+        raw = '{"n": ' + digits + "}"
+        assert repair_json(raw) == raw
+        for call in (repair_json_loads, repair_json_diagnostics):
+            with pytest.raises(ValueError, match="Exceeds the limit"):
+                call(raw)
+        with pytest.raises(ValueError, match="Exceeds the limit"):
+            json.loads(raw)
+
+    def test_oversized_integer_in_a_diagnostic_payload_honors_the_digit_cap(self) -> None:
+        # Dropping the property removes the integer from the repaired value,
+        # but diagnostics still marshal the dropped `from` value. That side
+        # payload must not become a route around CPython's conversion guard.
+        raw = '{"n": ' + "1" * 5_000 + "}"
+        schema: dict[str, Any] = {"type": "object", "additionalProperties": False}
+        assert repair_json(raw, schema=schema) == "{}"
+        assert repair_json_loads(raw, schema=schema) == {}
+        with pytest.raises(ValueError, match="Exceeds the limit"):
+            repair_json_diagnostics(raw, schema=schema)
+
+    def test_the_digit_cap_is_the_interpreters_runtime_setting(self) -> None:
+        # Not a hard-coded threshold: lifting the interpreter's cap makes the
+        # exact integer marshal, and the default cap refuses it again.
+        digits = "7" * 5_000
+        raw = '{"n": ' + digits + "}"
+        original = sys.get_int_max_str_digits()
+        try:
+            sys.set_int_max_str_digits(0)
+            assert repair_json_loads(raw) == {"n": int(digits)}
+        finally:
+            sys.set_int_max_str_digits(original)
+        with pytest.raises(ValueError, match="Exceeds the limit"):
+            repair_json_loads(raw)
+
+    def test_big_integer_marshalling_ignores_a_monkey_patched_builtin_int(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Rebound `builtins.int` must not be able to substitute the value:
+        # the marshaller calls the `int` TYPE, not the builtins attribute.
+        digits = "9" * 30
+        raw = '{"n": ' + digits + "}"
+        expected = int(digits)
+        monkeypatch.setattr("builtins.int", lambda *args, **kwargs: "hijacked")
+        try:
+            result: Any = repair_json_loads(raw)
+        except Exception as exc:  # noqa: BLE001 - the failure is the assertion below
+            result = exc
+        finally:
+            # Restore before the runner's own teardown: a rebound
+            # `builtins.int` breaks pytest's warning filters, so the failure
+            # must surface as this test's assertion, not as a runner error.
+            monkeypatch.undo()
+        assert result == {"n": expected}
+
 
 class TestRobustness:
     """Adversarial-input recursion and stack-depth regressions."""
@@ -661,6 +723,42 @@ class TestRobustness:
             ValueError, match="Input nesting exceeds the supported parser recursion depth"
         ):
             repair_json('{"a":[0],' + '["b":[0],' * 199 + "1]", skip_json_loads=True)
+
+    def test_set_like_array_retries_stay_capped_without_rejecting_the_boundary(self) -> None:
+        # The retry is parser recursion distinct from the returned tree's
+        # container nesting. Preserve the admitted boundary, and prove the
+        # over-cap chain raises through the retry's own depth guard rather
+        # than growing the native stack unchecked.
+        expected: Any = ["x"]
+        for _ in range(99):
+            expected = [expected]
+        raw = "{" * 100 + "'x'" + "}" * 100
+        assert repair_json_loads(raw, skip_json_loads=True) == expected
+
+        with pytest.raises(
+            ValueError, match="Input nesting exceeds the supported parser recursion depth"
+        ):
+            repair_json("{" * 200 + "'x'" + "}" * 200, skip_json_loads=True)
+
+    def test_buffer_edits_at_rewound_positions_still_repair_exactly(self) -> None:
+        # The parser's edits are issued from the cursor, and a schema that
+        # drops a branch rewinds it: this input splits a duplicate key around
+        # position 23 and then retries its object from position 0, so the
+        # buffer's edit positions are not monotone. The repair must stay exact
+        # on both lanes (a monotonicity assumption baked into the buffer would
+        # corrupt the text here), and the whole call must stay total.
+        raw = r'{"k":1, "y": [{"a":1 "a":2}]}'
+        assert repair_json_loads(raw, skip_json_loads=True) == {
+            "k": 1,
+            "y": [{"a": 1}, {"a": 2}],
+        }
+        drop_y: dict[str, Any] = {
+            "type": "object",
+            "properties": {"k": {"type": "integer"}},
+            "additionalProperties": False,
+        }
+        assert repair_json_loads(raw, schema=drop_y, skip_json_loads=True) == {"k": 1}
+        assert repair_json(raw, schema=drop_y, skip_json_loads=True) == '{"k": 1}'
 
     def test_related_recursion_shapes_route_through_guarded_edges(self) -> None:
         # Siblings of the continuation chains that do pass guarded edges on
@@ -879,9 +977,144 @@ class TestRobustness:
         assert repair_json('["\\ud83d\\ude00",]', ensure_ascii=False) == '["😀"]'
         assert repair_json_loads('["\\ud83d\\ude00",]') == ["😀"]
 
-    def test_lone_surrogates_in_input_raise_unicode_encode_error(self) -> None:
+    @pytest.mark.parametrize(
+        "call",
+        [repair_json, repair_json_loads, repair_json_diagnostics],
+        ids=["repair_json", "repair_json_loads", "repair_json_diagnostics"],
+    )
+    def test_lone_surrogates_in_input_raise_unicode_encode_error(self, call: Callable) -> None:
+        # A raw lone surrogate cannot cross the FFI boundary as `&str`, so
+        # every spelling raises rather than silently substituting (the
+        # `JsonRepairer.push` half of this contract lives in
+        # tests/test_json_repair_streaming.py).
         with pytest.raises(UnicodeEncodeError):
-            repair_json('"\ud800"')
+            call('"\ud800"')
+
+
+class TestTotality:
+    """`repair_json_loads` is total over surrogate-free input.
+
+    The three spellings are one repair: the object tree must equal
+    `json.loads(repair_json(s))` (with the nothing-recoverable empty-string
+    sentinel as the bare `""` on both sides), and the only repair exception
+    any of them may surface is the documented `ValueError`/`TimeoutError`,
+    never a parser-internal escape (`json.JSONDecodeError`, `RecursionError`,
+    a panic). Raw lone surrogates keep their separate boundary refusal.
+    """
+
+    # Inputs from every documented divergence class and every structural
+    # corner the repair lanes can take. Every one must obey the contract.
+    _TOTALITY_CORPUS = [
+        "",
+        "   ",
+        "{}",
+        "[]",
+        '{"a": 1}',
+        # Repairs that move text: duplicate keys, escaped keys, dropped braces.
+        '[{"a":1 "a":2}]',
+        '{\\"a\\": 1}',
+        '"a": 1}',
+        '{"a": 1',
+        # Comments, fences, prose around a payload, multiple top-level values.
+        '# c\n{"a": 1}',
+        '/* c */ [1, 2]',
+        '// c\n{"a": 1}',
+        'prose ```json {"a": 1} ``` tail',
+        '{"a": 1}{"b": 2}',
+        'junk {"a": 1} junk',
+        # Numbers at every edge: exact big ints, non-finite, lossy floats.
+        '{"n": 9223372036854775808}',
+        '{"n": "' + "9" * 40 + '"}',
+        '{"n": NaN}',
+        '{"n": -Infinity}',
+        '{"n": 1e400}',
+        '{"n": 1.1.1}',
+        # Strings: escapes, surrogate pairs, unicode, the sentinel.
+        '"\\ud83d\\ude00"',
+        '""',
+        '"unterminated',
+        '{"k": "tab\\there"}',
+        # Nesting at and past the documented cap.
+        "[" * 200 + "]" * 200,
+        "[" * 400 + "]" * 400,
+    ]
+
+    @staticmethod
+    def _same_value(actual: Any, expected: Any) -> None:
+        # NaN is the documented carve-out from value equality (NaN != NaN),
+        # so both sides are compared through their canonical serialization,
+        # which is NaN-blind and type-exact for every value the repair lanes
+        # produce.
+        assert json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+    @classmethod
+    def _assert_spellings_agree(cls, raw: str) -> None:
+        """The totality contract for one input: value, or the same refusal."""
+        try:
+            text = repair_json(raw)
+        except ValueError as exc:
+            # JSONDecodeError is a ValueError subclass, but it is precisely
+            # the parser-internal escape this contract forbids.
+            assert not isinstance(exc, json.JSONDecodeError)
+            # A repair that refuses (the nesting cap, a strict-mode
+            # violation) refuses identically on the object spellings.
+            with pytest.raises(ValueError) as loads_exc:
+                repair_json_loads(raw)
+            assert str(loads_exc.value) == str(exc)
+            with pytest.raises(ValueError):
+                repair_json_diagnostics(raw)
+            return
+        try:
+            expected = "" if text == "" else json.loads(text)
+        except ValueError as exc:
+            # Invalid repaired text must fail this test, not masquerade as
+            # the oversized-integer refusal merely because JSONDecodeError
+            # is also a ValueError.
+            assert not isinstance(exc, json.JSONDecodeError), (raw, text, exc)
+            # json.loads refused the repaired text (an integer past the
+            # interpreter's digit cap): the object spellings refuse it too.
+            with pytest.raises(ValueError):
+                repair_json_loads(raw)
+            with pytest.raises(ValueError):
+                repair_json_diagnostics(raw)
+            return
+        cls._same_value(repair_json_loads(raw), expected)
+        value, diagnostics = repair_json_diagnostics(raw)
+        cls._same_value(value, expected)
+        assert isinstance(diagnostics, list)
+
+    @pytest.mark.parametrize("raw", _TOTALITY_CORPUS)
+    def test_the_spellings_agree_with_json_loads_of_repair_json(self, raw: str) -> None:
+        self._assert_spellings_agree(raw)
+
+    @pytest.mark.parametrize(
+        "raw",
+        ["[" * 400 + "]" * 400, "{" * 400, "[" + "{" * 200],
+        ids=["arrays", "objects", "mixed"],
+    )
+    def test_a_refusal_is_a_value_error_not_a_parser_escape(self, raw: str) -> None:
+        # A repair that refuses says why in the documented ValueError. It
+        # never surfaces a parser-internal escape: `json.JSONDecodeError`
+        # (a ValueError subclass, so told apart by type) or `RecursionError`
+        # (not a ValueError at all: the depth cap exists so a deep input is
+        # an ordinary catchable error rather than a crashed interpreter).
+        for call in (repair_json, repair_json_loads, repair_json_diagnostics):
+            try:
+                call(raw)
+            except ValueError as exc:
+                assert not isinstance(exc, json.JSONDecodeError), (raw, exc)
+                assert "nesting exceeds" in str(exc), (raw, exc)
+            except RecursionError:  # pragma: no cover - the failure
+                pytest.fail(f"RecursionError escaped for {raw[:16]!r}...")
+            else:
+                pytest.fail(f"{call.__name__} returned instead of refusing over-cap nesting")
+
+    @given(text=st.text(max_size=48))
+    @settings(max_examples=200, deadline=None)
+    def test_arbitrary_text_obeys_the_same_equivalence(self, text: str) -> None:
+        # Arbitrary unicode, not just JSON-shaped mutations: the repair
+        # lanes' garbage-skip means any text is a valid input.
+        self._assert_spellings_agree(text)
 
 
 class TestFenceSameLinePayload:
@@ -1129,16 +1362,13 @@ class TestNothingRecoverableUnderSchema:
 
 
 class TestRepairDeadline:
-    """deadline_ms bounds the repair against pathological O(n^2) parser
-    shapes (each shared with upstream json_repair): a bounded abort, not a
+    """deadline_ms bounds pathological repair shapes: a bounded abort, not a
     speed-up, and a strict no-op when unset."""
 
-    # Two distinct quadratics; unbounded, each runs for tens of seconds at
-    # n=200k. dup-key and empty-object are bounded through the parse_json
-    # dispatch loop. (Two more went linear as their classes were fixed:
-    # the escaped-object-key splice rescan, and the backslash-adjacent
-    # string-scan once the memo's write guard was lifted; both are pinned
-    # below / in TestRobustness as wall-time guards instead.)
+    # Empty-object classification remains quadratic; duplicate-key splitting
+    # is now linear but still exercises the buffer-edit deadline path. (The
+    # escaped-object-key splice rescan and backslash-adjacent string scan are
+    # linear too, with wall-time guards below / in TestRobustness.)
     _DUP_KEY = "[{" + '"a":1 "a":1 ' * 200_000 + "}]"
     _EMPTY_OBJ = "[" + "{ }" * 200_000 + "]"
 
@@ -1149,8 +1379,8 @@ class TestRepairDeadline:
         ids=["dup-key", "empty-object"],
     )
     def test_a_pathological_input_is_bounded_by_the_deadline(self, raw: str) -> None:
-        # A real bound: the tens-of-seconds unbounded run is cut short well
-        # under 2s. Load-robust spelling: min-of-3 pass-on-first-clean
+        # A real bound: the abort lands well under 2s instead of completing
+        # the parse. Load-robust spelling: min-of-3 pass-on-first-clean
         # (tests/loop_harness.py) — the bounded abort lands in every sample
         # when the deadline works, so the ceiling keeps its teeth; one
         # scheduler hit on a single sample no longer fails the cell.
@@ -1281,13 +1511,47 @@ class TestRepairDeadline:
 
         first_clean(measure, check, label="the strict-fast-path deadline budget")
 
-    def test_completed_fast_path_work_is_returned_not_aborted(self) -> None:
-        # The deadline stops further work; it does not nullify done work:
-        # a valid document whose fast path completes past a tiny budget
-        # still returns its parse, byte-identical to the unbounded call
-        # (the same shape as diff_opcodes, where a completed diff returns).
+    @pytest.mark.parametrize("skip_json_loads", [False, True], ids=["fast-path", "repair-parser"])
+    def test_a_valid_document_past_a_tiny_budget_raises_timeout(
+        self, skip_json_loads: bool
+    ) -> None:
+        # The budget is a bound on all the call's work, the strict fast path
+        # included: a valid document that takes longer than the budget raises
+        # TimeoutError whether the work goes to the fast-path scanner or to
+        # the repair parser, rather than returning an answer the caller's
+        # budget says was already too late. Both lanes meter their own scans,
+        # so the abort lands during the scan instead of after it.
         raw = "[" + ",".join(f'{{"k{i}": {i}}}' for i in range(100_000)) + "]"
-        assert repair_json(raw, deadline_ms=1) == repair_json(raw)
+        with pytest.raises(TimeoutError, match=r"^repair_json deadline exceeded:"):
+            repair_json(raw, skip_json_loads=skip_json_loads, deadline_ms=1)
+
+    @pytest.mark.parametrize(
+        ("raw", "label"),
+        [
+            # One O(n) number run inside a single dispatch turn.
+            ('{"k": ' + "1" * 2_000_000 + "}", "number run"),
+            # One O(n) comment run per comment shape.
+            ('{"k": 1 #' + "y" * 2_000_000 + "\n}", "hash comment"),
+            ('{"k": 1 //' + "y" * 2_000_000 + "\n}", "line comment"),
+            ('{"k": 1 /*' + "y" * 2_000_000 + "*/}", "block comment"),
+            # One O(n) whitespace run between tokens.
+            ('{"k":' + " " * 2_000_000 + "1}", "whitespace run"),
+        ],
+        ids=["number", "hash-comment", "line-comment", "block-comment", "whitespace"],
+    )
+    def test_single_long_runs_honor_the_deadline(self, raw: str, label: str) -> None:
+        # Every FFI spelling of a scan the parser meets as one dispatch turn
+        # must honour the budget. The mid-scan attribution (the run's own
+        # chunked checks noticing an expiry the dispatch loop had not yet
+        # seen) is pinned deterministically at the Rust level, in
+        # `src/json_repair/parser.rs`; this pins the Python contract: a
+        # generous budget returns byte-identically, and an expired one raises
+        # through the run's own chunked deadline check.
+        assert repair_json(raw, skip_json_loads=True) == repair_json(
+            raw, skip_json_loads=True, deadline_ms=_GENEROUS_DEADLINE_MS
+        ), label
+        with pytest.raises(TimeoutError, match=r"^repair_json deadline exceeded:"):
+            repair_json(raw, skip_json_loads=True, deadline_ms=_EXPIRED_DEADLINE_MS)
 
     def test_a_live_deadline_does_not_recolor_strict_errors(self) -> None:
         # The deadline discriminates by payload, not by timing: a
@@ -1344,9 +1608,12 @@ class TestRepairDeadline:
     @pytest.mark.timing
     def test_salvage_unwrap_nested_repair_inherits_the_deadline(self) -> None:
         # The salvage unwrap of a double-serialized container inherits the
-        # caller's deadline clock so a nested repair cannot run unbounded
-        # (~4s at n=100k) past a 100ms budget before the outer clock fires.
-        nested = "[{" + '"a":1 "a":1 ' * 100_000 + "}]"
+        # caller's deadline clock, so a nested repair of a large payload
+        # aborts at the budget instead of running the inner pass to
+        # completion first. Measured here: ~0.7s unbounded at n=400k, ~0.1s
+        # with a 100ms budget (the abort lands just past the budget, not at
+        # the end of the nested parse).
+        nested = "[{" + '"a":1 "a":1 ' * 400_000 + "}]"
         raw = '{"payload": ' + '"' + nested.replace('\\', '\\\\').replace('"', '\\"') + '"}'
         schema: dict[str, Any] = {
             "type": "object",
@@ -1358,9 +1625,9 @@ class TestRepairDeadline:
             with pytest.raises(TimeoutError):
                 repair_json_loads(raw, schema=schema, salvage=True, deadline_ms=100)
 
-        # Unbounded this shape needs ~4s; bounded it aborts at the budget
-        # plus one unwound frame (~0.1s). 1.5s clears both margins;
-        # min-of-3 pass-on-first-clean (tests/loop_harness.py).
+        # The bounded abort lands just past the 100ms budget; 1.5s clears
+        # that with a wide margin either way. min-of-3 pass-on-first-clean
+        # (tests/loop_harness.py).
         assert_bounded(fire, 1.5, samples=3, label="the nested salvage unwrap")
 
     @pytest.mark.timing
@@ -1378,8 +1645,11 @@ class TestRepairDeadline:
         # The same escape through the other two spellings (all three route
         # through repair(), so the shared-clock fix covers them; pinned
         # spellings-by-spellings so a per-spelling fast path cannot reintroduce
-        # a leaky config).
-        nested = "[{" + '"a":1 "a":1 ' * 20_000 + "}]"
+        # a leaky config). The payload is sized so the unbounded work clears
+        # the budget several times over (measured ~0.7s at n=400k), keeping
+        # the abort's assertion inside the deadline contract rather than on
+        # the machine's speed.
+        nested = "[{" + '"a":1 "a":1 ' * 400_000 + "}]"
         raw = '{"payload": ' + '"' + nested.replace('\\', '\\\\').replace('"', '\\"') + '"}'
         schema: dict[str, Any] = {
             "type": "object",

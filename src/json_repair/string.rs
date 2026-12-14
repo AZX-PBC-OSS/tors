@@ -553,13 +553,13 @@ impl Parser<'_> {
             StringEntry::Direct(value) => return Ok(value),
             StringEntry::Scan(state) => state,
         };
-        let ch = self.scan_string_body(&mut state);
+        let ch = self.scan_string_body(&mut state)?;
         // Before finalize: a deadline abort broke the scan mid-string, and
         // the sticky error (not the partial state) is the answer.
         if let Some(err) = self.take_deadline_error() {
             return Err(err);
         }
-        Ok(Value::Str(self.finalize_string_result(&mut state, ch)))
+        Ok(Value::Str(self.finalize_string_result(&mut state, ch)?))
     }
 
     /// parse_string_helpers/parse_json_llm_block.py's
@@ -570,13 +570,13 @@ impl Parser<'_> {
         // The opener is the literal match rule (see JSON_LLM_BLOCK_OPENER);
         // a short tail of input simply fails the comparison, as upstream's
         // slice compare does.
-        if self.s.get(self.index..self.index + 7) == Some(&JSON_LLM_BLOCK_OPENER[..]) {
+        if self.s.starts_with_at(self.index, &JSON_LLM_BLOCK_OPENER) {
             let i = self.skip_to_character(&['`'], 7);
             let closer = self.index + i;
             // The closer must be an unescaped ``` run (skip_to_character
             // stops only at unescaped backticks; the two chars after it are
             // plain equality, exactly upstream's slice check).
-            if self.s.get(closer..closer + 3) == Some(&['`', '`', '`'][..]) {
+            if self.s.starts_with_at(closer, &['`', '`', '`']) {
                 self.index += 7; // Move past ```json
                 return self.parse_json(None, "$", true, false).map(Some);
             }
@@ -734,8 +734,8 @@ impl Parser<'_> {
         }
 
         let start = self.index + 1;
-        let end = self.s[start..].iter().position(|&c| c == '"')? + start;
-        let value: String = self.s[start..end].iter().collect();
+        let end = self.s.position_from(start, |c| c == '"')?;
+        let value: String = self.s.substring(start, end);
         if value.contains('\\') || value.contains('\n') || value.contains('\r') {
             return None;
         }
@@ -984,16 +984,17 @@ impl Parser<'_> {
             let num_chars = if ch == 'u' { 4 } else { 2 };
             let lo = self.index + 1;
             let hi = lo + num_chars;
-            if hi <= self.s.len() && self.s[lo..hi].iter().all(|c| c.is_ascii_hexdigit()) {
+            if hi <= self.s.len() && self.s.range_all(lo, hi, |c| c.is_ascii_hexdigit()) {
                 // Upstream logs "Found a unicode escape sequence,
                 // normalizing it". Lone surrogates become U+FFFD (§9.2: a
                 // Rust String cannot hold them); a well-formed pair
                 // combines to its astral scalar (Python strings hold both
                 // halves and json.dumps re-emits the pair verbatim, so
                 // combining is the byte-identical port).
-                let code = self.s[lo..hi]
-                    .iter()
-                    .fold(0u32, |acc, &c| acc * 16 + c.to_digit(16).unwrap_or(0));
+                let code = self
+                    .s
+                    .iter_range(lo, hi)
+                    .fold(0u32, |acc, c| acc * 16 + c.to_digit(16).unwrap_or(0));
                 let decoded = match char::from_u32(code) {
                     Some(c) => c,
                     None => match self.decode_surrogate_pair(code, hi) {
@@ -1036,12 +1037,13 @@ impl Parser<'_> {
             return None;
         }
         let lo = hi + 2;
-        if !self.s[lo..lo + 4].iter().all(|c| c.is_ascii_hexdigit()) {
+        if !self.s.range_all(lo, lo + 4, |c| c.is_ascii_hexdigit()) {
             return None;
         }
-        let low = self.s[lo..lo + 4]
-            .iter()
-            .fold(0u32, |acc, &c| acc * 16 + c.to_digit(16).unwrap_or(0));
+        let low = self
+            .s
+            .iter_range(lo, lo + 4)
+            .fold(0u32, |acc, c| acc * 16 + c.to_digit(16).unwrap_or(0));
         if !(0xDC00..=0xDFFF).contains(&low) {
             return None;
         }
@@ -1669,7 +1671,7 @@ impl Parser<'_> {
     /// Split on a `const` deadline flag so the unbounded path (every
     /// existing caller) compiles to the pre-deadline loop with zero
     /// per-char cost: the armed check is dead code when `DL` is false.
-    fn scan_string_body(&mut self, state: &mut StringParseState) -> Option<char> {
+    fn scan_string_body(&mut self, state: &mut StringParseState) -> Result<Option<char>, String> {
         if self.deadline_armed() {
             self.scan_string_body_impl::<true>(state)
         } else {
@@ -1680,7 +1682,7 @@ impl Parser<'_> {
     fn scan_string_body_impl<const DL: bool>(
         &mut self,
         state: &mut StringParseState,
-    ) -> Option<char> {
+    ) -> Result<Option<char>, String> {
         let outer = state.outer_rstring_delimiter();
 
         let mut ch = self.cur();
@@ -1730,8 +1732,11 @@ impl Parser<'_> {
                 // belongs to the string, keeping it".
                 state.pending_inline_container = false;
                 state.inline_container_stack.clear();
-                let content = &self.s[self.index..self.index + container_end_idx];
-                append_string_content(state, content);
+                let content: Vec<char> = self
+                    .s
+                    .iter_range(self.index, self.index + container_end_idx)
+                    .collect();
+                append_string_content(state, &content);
                 self.index += container_end_idx;
                 ch = self.cur();
                 continue;
@@ -1785,7 +1790,7 @@ impl Parser<'_> {
                 // Is a right delimiter present later, or does this '}' close
                 // the object? (upstream's rstring_delimiter_missing probe)
                 let mut rstring_delimiter_missing = true;
-                self.skip_whitespaces();
+                self.skip_whitespaces()?;
                 if self.get(1) == Some('\\') {
                     rstring_delimiter_missing = false;
                 }
@@ -1967,11 +1972,15 @@ impl Parser<'_> {
                 }
             }
         }
-        ch
+        Ok(ch)
     }
 
     /// parse_string.py's `_finalize_string_result`.
-    fn finalize_string_result(&mut self, state: &mut StringParseState, ch: Option<char>) -> String {
+    fn finalize_string_result(
+        &mut self,
+        state: &mut StringParseState,
+        ch: Option<char>,
+    ) -> Result<String, String> {
         let outer = state.outer_rstring_delimiter();
         if let Some(c) = ch
             && state.missing_quotes
@@ -1981,9 +1990,9 @@ impl Parser<'_> {
             // Upstream logs the "extreme corner case in which the LLM added
             // a comment instead of valid string, invalidate the string and
             // return an empty value" heuristic.
-            self.skip_whitespaces();
+            self.skip_whitespaces()?;
             if !matches!(self.cur(), Some(':') | Some(',')) {
-                return String::new();
+                return Ok(String::new());
             }
         }
 
@@ -2003,7 +2012,7 @@ impl Parser<'_> {
             rstrip_py(&mut state.string_acc);
         }
 
-        std::mem::take(&mut state.string_acc)
+        Ok(std::mem::take(&mut state.string_acc))
     }
 
     /// parse_string.py's `_only_whitespace_until`.
@@ -2424,9 +2433,8 @@ mod tests {
 
         // A splice rewrites the buffer: both memos (and the borrowed
         // source) describe the old text and must go with it.
-        parser.s.insert(1, ':');
+        parser.insert_char(1, ':');
         parser.index = 0;
-        parser.invalidate_buffer_caches();
         assert!(parser.lookahead_cache.is_empty());
         assert!(parser.fence_closing_quote_cache.iter().all(Option::is_none));
         assert!(parser.raw.is_none());
@@ -2623,7 +2631,7 @@ mod tests {
             inline_container_stack: vec!['['],
             ..StringParseState::new()
         };
-        let ch = parser.scan_string_body(&mut state);
+        let ch = parser.scan_string_body(&mut state).unwrap();
         assert_eq!(ch, Some('"'));
         assert_eq!(state.string_acc, "x]");
         assert_eq!(state.inline_container_stack, Vec::<char>::new());
@@ -2639,7 +2647,7 @@ mod tests {
             string_acc: "prefix".to_string(),
             ..StringParseState::new()
         };
-        let ch = parser.scan_string_body(&mut state);
+        let ch = parser.scan_string_body(&mut state).unwrap();
         assert_eq!(ch, Some('"'));
         assert_eq!(state.string_acc, "prefix\u{201D}");
         assert_eq!(state.rstring_delimiter, vec!['"']);

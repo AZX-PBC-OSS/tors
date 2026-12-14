@@ -575,6 +575,55 @@ class TestRepairJsonSchemaScaling:
         )
 
 
+# --- repair_json: the parser's in-place buffer edits ---------------------------------
+#
+# The repair parser rewrites its input buffer in place from two heuristics: the
+# duplicate-key split (inserts a `{` at the cursor) and the escaped-object
+# normalization (replaces the attempted object's span). Both used to move the whole
+# tail per edit, so a document made of such fragments cost O(n^2); the gap buffer
+# makes an edit cost its own distance. These cells hold that line.
+
+
+def _duplicate_key_fragments(n: int) -> str:
+    return "[{" + '"a":1 "a":1 ' * n + "}]"
+
+
+def _escaped_object_fragments(n: int) -> str:
+    return "[" + '{\"k\":1 ' * n + "]"
+
+
+class TestRepairJsonBufferEditScaling:
+    @pytest.mark.timing
+    def test_duplicate_key_splits_stay_linear(self) -> None:
+        """25k -> 100k duplicate-key fragments (4x): measured 13ms -> 59ms,
+        ratio ~4.4 (linear; ~2.1x per doubling), gate 3.0x per doubling. Each
+        fragment inserts one `{`, so with a per-edit tail move the class is
+        quadratic (TestRepairDeadline's cell is what bounded it before)."""
+        small = _duplicate_key_fragments(25_000)
+        large = _duplicate_key_fragments(100_000)
+        _assert_linear_pair(
+            lambda: tors.repair_json(small, skip_json_loads=True),
+            lambda: tors.repair_json(large, skip_json_loads=True),
+            factor=4,
+            label="the duplicate-key split pin",
+        )
+
+    @pytest.mark.timing
+    def test_escaped_object_splices_stay_linear(self) -> None:
+        """25k -> 100k escaped-object fragments (4x): measured 2.2ms ->
+        8.8ms, ratio ~4.0 (linear; ~2.0x per doubling), gate 3.0x per
+        doubling. Each fragment replaces its own span, so the splice cost must
+        stay proportional to the span, not to what follows it."""
+        small = _escaped_object_fragments(25_000)
+        large = _escaped_object_fragments(100_000)
+        _assert_linear_pair(
+            lambda: tors.repair_json(small, skip_json_loads=True),
+            lambda: tors.repair_json(large, skip_json_loads=True),
+            factor=4,
+            label="the escaped-object splice pin",
+        )
+
+
 # --- replace_many: match-dense inputs ----------------------------------------------
 
 

@@ -31,6 +31,9 @@
 //! - `parser.rs`: the repair parser's `Parser` core (json_parser.py):
 //!   shared utilities + `parse_json` orchestration + top-level loop +
 //!   salvage fragment loop + number/comment parsing + the depth guard.
+//! - `char_buffer.rs`: the parser's mutable codepoint buffer (a gap
+//!   buffer), so the two edit heuristics cost their own distance instead
+//!   of the buffer length.
 //! - `string.rs`: parse_string.py + parse_string_helpers: the string repair
 //!   heuristics (the heart of the port).
 //! - `object.rs`/`array.rs`/`parenthesized.rs`: parse_object.py,
@@ -59,6 +62,7 @@ use std::cell::{Cell, RefCell};
 use crate::fence_impl;
 
 mod array;
+mod char_buffer;
 mod dumps;
 mod object;
 mod parenthesized;
@@ -590,6 +594,26 @@ pub struct Diagnostic {
     pub suggestion: Option<String>,
 }
 
+/// The strict fast path's arm of the repair budget: parse `text` as
+/// `json.loads` would, sampling the caller's clock. `Ok(None)` is the
+/// ordinary strict failure (fall through to the repair parser); an expiry
+/// mid-scan is the caller's timeout, never "not valid JSON".
+fn strict_fast_path(
+    text: &str,
+    deadline: Option<(std::time::Instant, f64)>,
+) -> Result<Option<Value>, String> {
+    let meter = deadline.map(|(started, ms)| {
+        let meter = DeadlineMeter::default();
+        meter.set(started, ms);
+        meter
+    });
+    match strict::loads_strict_with_deadline(text, meter.as_ref()) {
+        Ok(value) => Ok(Some(value)),
+        Err(strict::StrictError::DeadlineExceeded(payload)) => Err(payload),
+        Err(strict::StrictError::Invalid) => Ok(None),
+    }
+}
+
 /// The core of `tors.repair_json` / `tors.repair_json_loads` /
 /// `tors.repair_json_diagnostics`: json_repair.py's `repair_json` flow.
 ///
@@ -599,10 +623,10 @@ pub struct Diagnostic {
 ///    on the payload and `~~~`/longer/indented fences are handled by the
 ///    CommonMark grammar instead of by the repair parser's garbage-skip
 ///    reaching the same place by accident.
-/// 2. Unless `skip_json_loads`: strict-parse the text (json.loads parity).
-///    Ok: that value is the answer (no schema) or runs the schema fast path
-///    (validate, then repair-in-place, then fall through) exactly per
-///    upstream's fast-path block.
+/// 2. Unless `skip_json_loads`: strict-parse the text (json.loads parity,
+///    sampling the deadline clock). Ok: that value is the answer (no
+///    schema) or runs the schema fast path (validate, then repair-in-place,
+///    then fall through) exactly per upstream's fast-path block.
 /// 3. Repair parser over the text (strict-mode violations and the depth cap
 ///    raise `Err` with upstream's message catalog); schema-guided parsing
 ///    when `schema` is set (standard or salvage), then the final validation.
@@ -618,10 +642,12 @@ pub fn repair(s: &str, cfg: &RepairConfig) -> Result<(Value, Vec<Diagnostic>), S
     }
     // The deadline clock starts here, not at Parser::new below: the fence
     // pre-pass and the strict fast path are part of the repair the budget
-    // bounds. A fast path that completes returns its answer even past the
-    // budget (the deadline stops further work, it does not nullify done
-    // work); the check after the block only keeps a budget the failed
-    // fast path already burned from also paying for a full repair parse.
+    // bounds, and the fast path's scanner samples that clock as it scans
+    // (`strict_fast_path`), so a whole-document `json.loads` attempt that
+    // is the expensive part of a call cannot run unmetered. A scan the
+    // caller's checks observe as expired raises like every other stage; the
+    // check after the block keeps a budget the failed fast path already
+    // burned from also paying for a full repair parse.
     // An inherited clock (nested calls) replaces the fresh start entirely:
     // the nested pass resumes the caller's budget, it does not get a new one.
     let deadline = cfg
@@ -675,7 +701,7 @@ pub fn repair(s: &str, cfg: &RepairConfig) -> Result<(Value, Vec<Diagnostic>), S
     // to the repair parser (which replaces the value entirely) when
     // neither validates.
     if !cfg.skip_json_loads
-        && let Ok(loaded) = loads_strict(text)
+        && let Some(loaded) = strict_fast_path(text, deadline)?
     {
         match &mut repairer {
             // No schema: nothing to validate, nothing to record (v1's
@@ -767,7 +793,7 @@ pub fn repair(s: &str, cfg: &RepairConfig) -> Result<(Value, Vec<Diagnostic>), S
                 // sentinel error stands.
                 let sentinel = matches!(&value, Value::Str(s) if s.is_empty());
                 if sentinel
-                    && let Ok(fast) = loads_strict(text)
+                    && let Some(fast) = strict_fast_path(text, deadline)?
                     && !matches!(fast, Value::Array(_) | Value::Object(_))
                     && let Err(real) = rep.validate(&fast, root_schema)
                 {
