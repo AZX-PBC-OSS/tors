@@ -51,6 +51,7 @@ import {
 } from "./json.js";
 import type {
   CompiledSpan,
+  KeyMatcherLimitExceededAction,
   LimitExceededAction,
   RedactorReport,
 } from "./types.js";
@@ -183,6 +184,21 @@ function keyMatcherString(value: unknown, name: string): string | undefined {
   throw rejection("invalid_spec", `${name} must be a string or undefined, not ${kindOf(value)}`);
 }
 
+/**
+ * Keep JSON serialization from dropping or misclassifying a non-number JS option.
+ *
+ * `undefined` omits the field so the engine's own default applies, and a finite number
+ * is written as-is for the engine to accept or refuse in its own unit (an integer in
+ * `0..=u32::MAX`). `jsonText` refuses non-finite numbers; every non-number is refused
+ * here because `null` would silently mean "unbounded".
+ */
+function keyMatcherNumber(value: unknown, name: string): number | undefined {
+  if (value === undefined || typeof value === "number") {
+    return value;
+  }
+  throw rejection("invalid_spec", `${name} must be a number or undefined, not ${kindOf(value)}`);
+}
+
 /** How a compiled key matcher folds case. */
 export type { KeyCaseFold } from "./builders.js";
 
@@ -221,6 +237,62 @@ export interface KeyMatcherOptions {
    * with non-empty `separators`.
    */
   readonly separatorEquivalence?: boolean;
+  /**
+   * The most Unicode scalar values one query may hold, counted as the module counts
+   * them: a valid surrogate pair is one scalar, a lone surrogate is one. A query past
+   * it follows `onLimitExceeded`. Absent means unbounded.
+   */
+  readonly maxInputChars?: number;
+  /**
+   * What a query past the compiled input cap answers. `"throw"` (the default) refuses
+   * with `input_limit_exceeded`; `"match"` fails closed for `isSensitive` (returns
+   * `true` without scanning the key) while `matchingKey` still throws, because a
+   * matched key name cannot be fabricated from a key nobody scanned.
+   */
+  readonly onLimitExceeded?: KeyMatcherLimitExceededAction;
+}
+
+/** Closed set of option keys accepted by {@link CompiledRedactor.fromRules}. */
+const REDACTOR_OPTION_KEYS: Readonly<Record<keyof RedactorOptions, true>> = {
+  defaultReplace: true,
+  salt: true,
+  maxSpans: true,
+  maxInputChars: true,
+  onLimitExceeded: true,
+  overflowReplacement: true,
+};
+
+/** Closed set of option keys accepted by {@link CompiledKeyMatcher.fromKeys}. */
+const KEY_MATCHER_OPTION_KEYS: Readonly<Record<keyof KeyMatcherOptions, true>> = {
+  matchMode: true,
+  separators: true,
+  exactKeys: true,
+  caseInsensitive: true,
+  caseFold: true,
+  splitCamelCase: true,
+  separatorEquivalence: true,
+  maxInputChars: true,
+  onLimitExceeded: true,
+};
+
+/**
+ * Refuse any own enumerable key outside the closed option set so a misspelled
+ * option (such as `maxInputChar` instead of `maxInputChars`) fails closed as
+ * `invalid_spec` instead of silently disabling a limit or applying a default.
+ */
+function assertKnownOptionKeys<T extends object>(
+  options: Partial<T>,
+  allowed: Readonly<Record<keyof T, true>>,
+  operation: string,
+): void {
+  for (const key of Object.keys(options)) {
+    if (!Object.hasOwn(allowed, key)) {
+      throw rejection(
+        "invalid_spec",
+        `${operation} options must hold only ${Object.keys(allowed).join(", ")}, not ${key}`,
+      );
+    }
+  }
 }
 
 /** A compiled redaction rule set, parsed once from the portable JSON spec. */
@@ -269,6 +341,7 @@ export class CompiledRedactor implements Disposable {
     options?: RedactorOptions | null,
   ): CompiledRedactor {
     const resolved = optionalOptions(options);
+    assertKnownOptionKeys(resolved, REDACTOR_OPTION_KEYS, "CompiledRedactor.fromRules");
     assertValidOptionalUtf16(resolved.salt ?? undefined, "salt");
     assertValidOptionalUtf16(resolved.onLimitExceeded, "onLimitExceeded");
     assertValidOptionalUtf16(resolved.overflowReplacement ?? undefined, "overflowReplacement");
@@ -612,8 +685,46 @@ export class CompiledRedactor implements Disposable {
 /** A compiled sensitive-key matcher, parsed once from the portable JSON spec. */
 export class CompiledKeyMatcher implements Disposable {
   readonly #managed: ManagedHandle<WasmKeyMatcherHandle>;
+  readonly #maxInputChars: number | undefined;
+  readonly #limitPolicy: KeyMatcherLimitExceededAction;
 
   private constructor(handle: WasmKeyMatcherHandle) {
+    let maxInputChars: number | undefined;
+    let limitPolicy: KeyMatcherLimitExceededAction;
+    try {
+      [maxInputChars, limitPolicy] = translated(() =>
+        [handle.max_input_chars(), handle.on_limit_exceeded()] as const,
+      );
+      if (
+        maxInputChars !== undefined &&
+        (!Number.isSafeInteger(maxInputChars) ||
+          maxInputChars < 0 ||
+          maxInputChars > 0xffff_ffff)
+      ) {
+        throw rejection(
+          "wasm_error",
+          "the WASM module returned invalid max_input_chars metadata for CompiledKeyMatcher",
+        );
+      }
+      if (limitPolicy !== "throw" && limitPolicy !== "match") {
+        throw rejection(
+          "wasm_error",
+          "the WASM module returned invalid on_limit_exceeded metadata for CompiledKeyMatcher",
+        );
+      }
+    } catch (err) {
+      // The handle is already owned here, so a metadata read that fails must
+      // release it: a construction failure never leaks WASM memory.
+      try {
+        handle.free();
+      } catch {
+        // Best effort only: the failure that aborted the construction is the
+        // one the caller needs to see, not a disposal failure stacked on it.
+      }
+      throw err;
+    }
+    this.#maxInputChars = maxInputChars;
+    this.#limitPolicy = limitPolicy;
     this.#managed = new ManagedHandle(
       handle,
       "CompiledKeyMatcher",
@@ -627,6 +738,7 @@ export class CompiledKeyMatcher implements Disposable {
     options?: KeyMatcherOptions | null,
   ): CompiledKeyMatcher {
     const resolved = optionalOptions(options);
+    assertKnownOptionKeys(resolved, KEY_MATCHER_OPTION_KEYS, "CompiledKeyMatcher.fromKeys");
     const caseInsensitive = keyMatcherFlag(resolved.caseInsensitive, "caseInsensitive");
     const caseFold = keyMatcherString(resolved.caseFold, "caseFold");
     const splitCamelCase = keyMatcherFlag(resolved.splitCamelCase, "splitCamelCase");
@@ -634,12 +746,14 @@ export class CompiledKeyMatcher implements Disposable {
       resolved.separatorEquivalence,
       "separatorEquivalence",
     );
+    const onLimitExceeded = keyMatcherString(resolved.onLimitExceeded, "onLimitExceeded");
+    assertValidOptionalUtf16(onLimitExceeded, "onLimitExceeded");
     const spec = jsonText(
       {
         keys,
         // Every optional field is omitted when unset so the engine's own default
-        // applies; the engine accepts `null` for `exact_keys` alone, so uniform
-        // omission is the one spelling that is right for every optional field.
+        // applies; uniform omission is the one spelling that is right for every
+        // optional field.
         exact_keys: resolved.exactKeys,
         match_mode: keyMatcherString(resolved.matchMode, "matchMode"),
         separators: keyMatcherString(resolved.separators, "separators"),
@@ -647,6 +761,8 @@ export class CompiledKeyMatcher implements Disposable {
         case_fold: caseFold,
         split_camel_case: splitCamelCase,
         separator_equivalence: separatorEquivalence,
+        max_input_chars: keyMatcherNumber(resolved.maxInputChars, "maxInputChars"),
+        on_limit_exceeded: onLimitExceeded,
       },
       "the key matcher spec",
       "invalid_spec",
@@ -662,21 +778,60 @@ export class CompiledKeyMatcher implements Disposable {
     );
   }
 
-  /** Does the key path name a sensitive key? */
+  /**
+   * Does the key path name a sensitive key?
+   *
+   * Past the compiled `maxInputChars`, `onLimitExceeded: "throw"` throws
+   * `input_limit_exceeded` and `"match"` returns `true` without scanning the key.
+   */
   isSensitive(key: string): boolean {
     const handle = this.#managed.live("isSensitive");
     assertString(key, "key");
+    const max = this.#overInputCap(key);
+    if (max !== undefined) {
+      if (this.#limitPolicy === "match") {
+        return true;
+      }
+      this.#refuseInputLimit(max);
+    }
     return translated(() => handle.is_sensitive(key));
   }
 
   /**
    * The configured entry the key path matched, in its registration spelling, or
    * `undefined` when the key is not sensitive.
+   *
+   * Past the compiled `maxInputChars` this always throws, whatever
+   * `onLimitExceeded`: a matched key name can never be fabricated from a key that
+   * was not scanned.
    */
   matchingKey(key: string): string | undefined {
     const handle = this.#managed.live("matchingKey");
     assertString(key, "key");
+    const max = this.#overInputCap(key);
+    if (max !== undefined) {
+      this.#refuseInputLimit(max);
+    }
     return translated(() => handle.matching_key(key));
+  }
+
+  /**
+   * The compiled input cap when `key` holds more Unicode scalars than it allows.
+   *
+   * Measured on the caller's own string, before it is copied into the module's
+   * linear memory; `undefined` means the query may proceed.
+   */
+  #overInputCap(key: string): number | undefined {
+    const max = this.#maxInputChars;
+    return max !== undefined && exceedsScalarCap(key, max) ? max : undefined;
+  }
+
+  /** The input-limit refusal for a query past the compiled cap, under either policy. */
+  #refuseInputLimit(max: number): never {
+    throw rejection(
+      "input_limit_exceeded",
+      `key is longer than the compiled maxInputChars (${max})`,
+    );
   }
 
   /**

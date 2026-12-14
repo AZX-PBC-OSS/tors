@@ -17,7 +17,33 @@ fn compiled(spec: Value) -> Redactor {
     Redactor::from_json(&spec.to_string()).expect("a valid spec")
 }
 
-fn matcher(spec: Value) -> KeyMatcher {
+/// A compiled key matcher asked its queries the way every case outside the
+/// limit block asks them: none of those specs configures `max_input_chars`, so
+/// a refusal there is a bug in the case rather than behaviour under test. The
+/// fallible API and the cap itself are exercised by the limit cases below.
+struct InCap(KeyMatcher);
+
+impl InCap {
+    fn is_sensitive(&self, key: &str) -> bool {
+        self.0
+            .is_sensitive(key)
+            .expect("the query fits the compiled input cap")
+    }
+
+    fn matching_key(&self, key: &str) -> Option<String> {
+        self.0
+            .matching_key(key)
+            .expect("the query fits the compiled input cap")
+    }
+}
+
+fn matcher(spec: Value) -> InCap {
+    InCap(KeyMatcher::from_json(&spec.to_string()).expect("a valid spec"))
+}
+
+/// A compiled key matcher queried through its fallible API, for the cases that
+/// configure an input cap.
+fn limited(spec: Value) -> KeyMatcher {
     KeyMatcher::from_json(&spec.to_string()).expect("a valid spec")
 }
 
@@ -2379,6 +2405,89 @@ fn key_matcher_rejects_null_for_non_nullable_options() {
     assert!(nullable.is_sensitive("x.token"));
 }
 
+#[test]
+fn key_matcher_applies_the_compiled_input_cap() {
+    let throwing = limited(json!({"keys": ["token"], "max_input_chars": 5}));
+    assert_eq!(throwing.max_input_chars(), Some(5));
+    assert_eq!(throwing.on_limit_exceeded(), "throw");
+    assert!(throwing.is_sensitive("token").expect("inside the cap"));
+    assert_eq!(
+        throwing.matching_key("token").expect("inside the cap"),
+        Some("token".to_owned())
+    );
+    assert_err(
+        throwing.is_sensitive("x.token"),
+        ErrorCode::InputLimitExceeded,
+    );
+    assert_err(
+        throwing.matching_key("x.token"),
+        ErrorCode::InputLimitExceeded,
+    );
+
+    let matching = limited(json!({
+        "keys": ["token"], "max_input_chars": 5, "on_limit_exceeded": "match"
+    }));
+    assert_eq!(matching.on_limit_exceeded(), "match");
+    assert!(
+        matching.is_sensitive("x.token").expect("fails closed"),
+        "a key nobody could examine is treated as sensitive"
+    );
+    assert_err(
+        matching.matching_key("x.token"),
+        ErrorCode::InputLimitExceeded,
+    );
+
+    // The cap counts Unicode scalars: an astral pair is one.
+    let two = limited(json!({"keys": ["token"], "max_input_chars": 2}));
+    assert!(
+        !two.is_sensitive("\u{1f389}\u{1f389}")
+            .expect("two scalars fit")
+    );
+    assert_err(
+        two.is_sensitive("ab\u{1f389}"),
+        ErrorCode::InputLimitExceeded,
+    );
+
+    // The portable cap's upper endpoint is accepted without narrowing.
+    let largest = limited(json!({"keys": ["token"], "max_input_chars": u32::MAX}));
+    assert_eq!(largest.max_input_chars(), Some(u32::MAX));
+    assert!(largest.is_sensitive("token").expect("inside the cap"));
+
+    // An absent or explicitly `null` limit is unbounded.
+    for spec in [
+        json!({"keys": ["token"]}),
+        json!({"keys": ["token"], "max_input_chars": null, "on_limit_exceeded": null}),
+    ] {
+        let unbounded = limited(spec);
+        assert_eq!(unbounded.max_input_chars(), None);
+        assert_eq!(unbounded.on_limit_exceeded(), "throw");
+        assert!(unbounded.is_sensitive("x.token").expect("unbounded"));
+    }
+}
+
+#[test]
+fn key_matcher_refuses_an_invalid_limit_spec() {
+    for spec in [
+        json!({"keys": ["token"], "on_limit_exceeded": "redact"}),
+        json!({"keys": ["token"], "max_input_chars": -1}),
+        json!({"keys": ["token"], "max_input_chars": 1.5}),
+        json!({"keys": ["token"], "max_input_chars": u64::from(u32::MAX) + 1}),
+        json!({"keys": ["token"], "max_input_chars": "5"}),
+        json!({"keys": ["token"], "on_limit_exceeded": 1}),
+    ] {
+        assert_err(
+            KeyMatcher::from_json(&spec.to_string()),
+            ErrorCode::InvalidSpec,
+        );
+    }
+}
+
+/// The refusal kind an expectation spells as `{"refused": "<kind>"}`, or
+/// `None` for a value expectation.
+fn expectation_refusal(value: &Value) -> Option<&str> {
+    value.get("refused").and_then(|kind| kind.as_str())
+}
+
 /// The shared cross-surface parity matrix: one canonical JSON document of
 /// portable spec documents, query keys, and expected outcomes, consumed
 /// unchanged by the Rust core tests, the Python tests, and the built
@@ -2406,15 +2515,61 @@ fn key_matcher_matches_the_cross_surface_parity_matrix() {
                 })
                 .as_str();
             assert_eq!(
-                compiled.matching_key(key),
+                compiled.matching_key(key).expect("a query inside the cap"),
                 expected.map(str::to_owned),
                 "parity case {name}: matching_key({key:?})"
             );
             assert_eq!(
-                compiled.is_sensitive(key),
+                compiled.is_sensitive(key).expect("a query inside the cap"),
                 expected.is_some(),
                 "parity case {name}: is_sensitive({key:?})"
             );
+        }
+    }
+    for case in matrix["limits"].as_array().expect("limit cases") {
+        let name = case["name"].as_str().expect("a case name");
+        let compiled = KeyMatcher::from_json(&case["spec"].to_string())
+            .unwrap_or_else(|error| panic!("parity case {name} refused: {error}"));
+        for query in case["queries"].as_array().expect("queries") {
+            let key = query["key"].as_str().expect("a query key");
+            let matching = &query["matching_key"];
+            match expectation_refusal(matching) {
+                Some(kind) => assert_eq!(
+                    compiled
+                        .matching_key(key)
+                        .expect_err("matching_key past the cap refuses")
+                        .code()
+                        .as_str(),
+                    kind,
+                    "parity case {name}: matching_key({key:?}) expects {kind}"
+                ),
+                None => assert_eq!(
+                    compiled.matching_key(key).unwrap_or_else(|error| panic!(
+                        "parity case {name}: matching_key({key:?}) refused: {error}"
+                    )),
+                    matching.as_str().map(str::to_owned),
+                    "parity case {name}: matching_key({key:?})"
+                ),
+            }
+            let sensitive = &query["is_sensitive"];
+            match expectation_refusal(sensitive) {
+                Some(kind) => assert_eq!(
+                    compiled
+                        .is_sensitive(key)
+                        .expect_err("is_sensitive past the cap refuses")
+                        .code()
+                        .as_str(),
+                    kind,
+                    "parity case {name}: is_sensitive({key:?}) expects {kind}"
+                ),
+                None => assert_eq!(
+                    compiled.is_sensitive(key).unwrap_or_else(|error| panic!(
+                        "parity case {name}: is_sensitive({key:?}) refused: {error}"
+                    )),
+                    sensitive.as_bool().expect("a bool expectation"),
+                    "parity case {name}: is_sensitive({key:?})"
+                ),
+            }
         }
     }
     for case in matrix["refusals"].as_array().expect("refusal cases") {

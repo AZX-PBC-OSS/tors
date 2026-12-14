@@ -63,8 +63,8 @@ use tors::fold_impl;
 use tors::redactor_impl::{
     Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher, CompiledRedactor,
     CompiledRedactorOptions, KeyCaseFold, KeyMatch, KeyMatcherOptions, KeyMode, LimitPolicy,
-    MAX_RULES, MAX_SEGMENTS, QuoteMode, RedactTarget, RedactorError, Replace, RuleSpec,
-    RuleSpecKind, Seg, Validator,
+    LimitedKeyMatcher, MAX_RULES, MAX_SEGMENTS, QuoteMode, RedactTarget, RedactorError, Replace,
+    RuleSpec, RuleSpecKind, Seg, Validator,
 };
 
 use crate::core;
@@ -972,6 +972,13 @@ struct KeyMatcherSpec {
     split_camel_case: bool,
     #[serde(default)]
     separator_equivalence: bool,
+    // Both limit fields are nullable: absent and `null` are "unbounded" and
+    // `"throw"` (the engine's default), while every wrong-typed value stays an
+    // `invalid_spec`.
+    #[serde(default)]
+    max_input_chars: Option<u32>,
+    #[serde(default)]
+    on_limit_exceeded: Option<String>,
 }
 
 fn default_key_mode() -> String {
@@ -996,12 +1003,18 @@ fn default_key_case_fold() -> String {
 }
 
 /// A compiled sensitive-key matcher over metadata key paths.
-pub struct KeyMatcher(CompiledKeyMatcher);
+pub struct KeyMatcher(LimitedKeyMatcher);
 
 impl KeyMatcher {
     /// Compile the JSON spec:
     /// `{ keys, match_mode?, separators?, exact_keys?, case_insensitive?,
-    /// case_fold?, split_camel_case?, separator_equivalence? }`.
+    /// case_fold?, split_camel_case?, separator_equivalence?, max_input_chars?,
+    /// on_limit_exceeded? }`.
+    ///
+    /// `max_input_chars` caps the Unicode scalar values one query may hold.
+    /// `on_limit_exceeded` selects what a query past it answers: `"throw"`
+    /// (the default) refuses with `input_limit_exceeded`, while `"match"`
+    /// fails closed for `is_sensitive` and still refuses `matching_key`.
     pub fn from_json(spec_json: &str) -> Result<Self, CoreError> {
         let value: Value = parse_json("spec_json", spec_json)?;
         let spec: KeyMatcherSpec = serde_json::from_value(value)
@@ -1026,22 +1039,45 @@ impl KeyMatcher {
         )?;
         options.split_camel_case = spec.split_camel_case;
         options.separator_equivalence = spec.separator_equivalence;
+        let limit_policy = core::parse_key_limit_policy(
+            spec.on_limit_exceeded.as_deref(),
+            ErrorCode::InvalidSpec,
+        )?;
         let compiled = CompiledKeyMatcher::compile_with_options(
             spec.keys,
             spec.exact_keys.unwrap_or_default(),
             options,
         )
         .map_err(|error| CoreError::invalid_spec(error.message().to_owned()))?;
-        Ok(Self(compiled))
+        Ok(Self(LimitedKeyMatcher::new(
+            compiled,
+            spec.max_input_chars.map(|max| max as usize),
+            limit_policy,
+        )))
     }
 
     /// Is `key` sensitive?
-    pub fn is_sensitive(&self, key: &str) -> bool {
-        self.0.is_sensitive(key)
+    pub fn is_sensitive(&self, key: &str) -> Result<bool, CoreError> {
+        self.0.is_sensitive(key).map_err(scan_error)
     }
 
     /// The matched pattern in its registration spelling, or `None`.
-    pub fn matching_key(&self, key: &str) -> Option<String> {
-        self.0.matching_key(key).map(str::to_owned)
+    pub fn matching_key(&self, key: &str) -> Result<Option<String>, CoreError> {
+        self.0
+            .matching_key(key)
+            .map(|hit| hit.map(str::to_owned))
+            .map_err(scan_error)
+    }
+
+    /// The most Unicode scalar values one query accepts, or `None` for no cap.
+    pub fn max_input_chars(&self) -> Option<u32> {
+        // The spec bounds the cap to `u32`, so narrowing the engine's value
+        // back to the spec's unit is lossless.
+        self.0.max_input_chars().map(|max| max as u32)
+    }
+
+    /// What a query past the cap answers: `"throw"` or `"match"`.
+    pub fn on_limit_exceeded(&self) -> &'static str {
+        self.0.limit_policy().as_str()
     }
 }

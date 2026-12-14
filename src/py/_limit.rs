@@ -8,20 +8,23 @@
 //! scrubbers take them per call. Both parse them here, so one vocabulary, one
 //! refusal wording, and one `.kind` classification serve
 //! `CompiledRedactor`, `scrub_log_text`, `scrub_pii`, `scrub_secrets` and
-//! their report twins.
+//! their report twins. `CompiledKeyMatcher` takes the same `max_input_chars`
+//! argument and its own `"throw"`/`"match"` action vocabulary, parsed here
+//! beside the redactor's.
 //!
 //! Every cap check in this module reads [`PyString::code_point_len`]: the
 //! `str`'s own count, with lone surrogates 1:1 and astral scalars 1, without
 //! materializing the UTF-8 buffer and without dispatching a `str` subclass's
-//! `__len__`. That is what keeps an oversized input refused for its length
-//! instead of answered after a UTF-8 copy of it was built.
+//! `__len__`. That is what keeps an oversized input answered for its length
+//! instead of after a UTF-8 copy of it was built.
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyInt, PyString};
 
+use crate::key_matcher_impl::KeyMatcherLimitPolicy;
 use crate::limit_impl::{self, LimitPolicy};
-use crate::py::_borrow::{UsizeFloor, extract_index, extract_usize};
+use crate::py::_borrow::{UsizeFloor, extract_index, extract_usize, quoted_names};
 use crate::redactor_error::{RedactorError, RedactorErrorKind};
 
 /// The `ValueError` a [`RedactorError`] lands as, carrying the engine's own
@@ -131,6 +134,27 @@ pub(crate) fn parse_limit_policy(
     };
     limit_impl::validate_limit_policy(&policy).map_err(|err| value_error(py, err))?;
     Ok(policy)
+}
+
+/// The key matcher's `on_limit_exceeded` as the core's policy.
+///
+/// Its vocabulary is `"throw"`/`"match"` with no replacement half, so the
+/// pairing rule [`parse_limit_policy`] enforces has no counterpart here: one
+/// closed-set lookup is the whole contract, refused as `.kind == "refused"`
+/// like every other configuration error.
+pub(crate) fn parse_key_limit_policy(
+    py: Python<'_>,
+    on_limit_exceeded: &str,
+) -> PyResult<KeyMatcherLimitPolicy> {
+    KeyMatcherLimitPolicy::from_name(on_limit_exceeded).ok_or_else(|| {
+        with_refused_kind(
+            py,
+            PyValueError::new_err(format!(
+                "on_limit_exceeded must be one of ({}), not {on_limit_exceeded:?}",
+                quoted_names(&KeyMatcherLimitPolicy::NAMES)
+            )),
+        )
+    })
 }
 
 /// `max` when `text` holds more code points than it, read from the `str`'s

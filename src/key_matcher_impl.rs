@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
 
 use crate::casefold_table;
+use crate::limit_impl;
 use crate::redactor_error::{MAX_SPEC_BYTES, RedactorError, Result};
 
 /// The most keys (`keys` + `exact_keys`) one compiled key matcher may carry.
@@ -188,6 +189,56 @@ impl Default for KeyMatcherOptions {
             case_fold: KeyCaseFold::Ascii,
             split_camel_case: false,
             separator_equivalence: false,
+        }
+    }
+}
+
+/// What a [`LimitedKeyMatcher`] answers for a query past its
+/// `max_input_chars` cap.
+///
+/// The two arms are the whole vocabulary: a key matcher never carries a
+/// replacement, so there is no third spelling. [`Self::Match`] fails closed
+/// for [`LimitedKeyMatcher::is_sensitive`] only; a matched key name cannot be
+/// fabricated from a text that was never scanned, so
+/// [`LimitedKeyMatcher::matching_key`] refuses under both arms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyMatcherLimitPolicy {
+    /// Refuse the query with the input-limit refusal.
+    #[default]
+    Throw,
+    /// Answer `is_sensitive` with `true` without scanning the key.
+    Match,
+}
+
+impl KeyMatcherLimitPolicy {
+    /// The closed set of spellings the portable and Python surfaces accept.
+    pub const NAMES: [&'static str; 2] = [Self::Throw.as_str(), Self::Match.as_str()];
+
+    /// This policy's portable name, the spelling the JSON and Python surfaces
+    /// take.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Throw => "throw",
+            Self::Match => "match",
+        }
+    }
+
+    /// The policy a portable or Python spelling names, or `None` for an
+    /// unknown one.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "throw" => Self::Throw,
+            "match" => Self::Match,
+            _ => return None,
+        })
+    }
+
+    /// The fire predicate's answer for a key past the cap, decided before the
+    /// key is scanned: refuse, or fail closed with `true`.
+    pub(crate) fn overflow_is_sensitive(self, max: usize) -> Result<bool> {
+        match self {
+            Self::Throw => Err(RedactorError::input_limit_exceeded(max)),
+            Self::Match => Ok(true),
         }
     }
 }
@@ -993,6 +1044,89 @@ impl CompiledKeyMatcher {
                 left && right
             }
         }
+    }
+}
+
+/// A compiled key matcher plus the input cap and overflow policy its queries
+/// enforce.
+///
+/// The cap is measured in Unicode scalar values by the same shared predicate
+/// every redaction entry point uses, so an oversized query is answered before
+/// the automaton walks it, and a binding can answer it before borrowing the
+/// text at all. Wrap a matcher once and query through this handle;
+/// [`CompiledKeyMatcher`] itself stays cap-free so an existing caller's
+/// behaviour is unchanged.
+pub struct LimitedKeyMatcher {
+    matcher: CompiledKeyMatcher,
+    max_input_chars: Option<usize>,
+    policy: KeyMatcherLimitPolicy,
+}
+
+impl LimitedKeyMatcher {
+    /// Wrap `matcher` with an input cap (`None` for unbounded) and the policy a
+    /// query past it follows.
+    pub fn new(
+        matcher: CompiledKeyMatcher,
+        max_input_chars: Option<usize>,
+        policy: KeyMatcherLimitPolicy,
+    ) -> Self {
+        Self {
+            matcher,
+            max_input_chars,
+            policy,
+        }
+    }
+
+    /// The cap-free compiled matcher this handle wraps; queries through it are not capped.
+    pub fn inner(&self) -> &CompiledKeyMatcher {
+        &self.matcher
+    }
+
+    /// The most Unicode scalar values one query accepts, or `None` for no cap.
+    pub fn max_input_chars(&self) -> Option<usize> {
+        self.max_input_chars
+    }
+
+    /// What a query past the cap answers.
+    pub fn limit_policy(&self) -> KeyMatcherLimitPolicy {
+        self.policy
+    }
+
+    /// The number of registered keys, exactly [`CompiledKeyMatcher::len`].
+    pub fn len(&self) -> usize {
+        self.matcher.len()
+    }
+
+    /// Whether no keys were registered.
+    pub fn is_empty(&self) -> bool {
+        self.matcher.is_empty()
+    }
+
+    /// Is `key` sensitive?
+    ///
+    /// Past the cap this refuses under [`KeyMatcherLimitPolicy::Throw`] and
+    /// answers `true` (fail closed) under [`KeyMatcherLimitPolicy::Match`],
+    /// without scanning the key either way.
+    pub fn is_sensitive(&self, key: &str) -> Result<bool> {
+        if let Some(max) = self.over_cap(key) {
+            return self.policy.overflow_is_sensitive(max);
+        }
+        Ok(self.matcher.is_sensitive(key))
+    }
+
+    /// The matched pattern in its original registration spelling, or `None`.
+    ///
+    /// Past the cap this always refuses, whatever the policy: a key name can
+    /// never be fabricated from a text that was not scanned.
+    pub fn matching_key(&self, key: &str) -> Result<Option<&str>> {
+        limit_impl::refuse_input_over_limit(key, self.max_input_chars)?;
+        Ok(self.matcher.matching_key(key))
+    }
+
+    /// The cap `key` exceeds, or `None` when it fits (or no cap applies).
+    fn over_cap(&self, key: &str) -> Option<usize> {
+        let max = self.max_input_chars?;
+        limit_impl::over_input_chars(key, max).then_some(max)
     }
 }
 
@@ -2414,6 +2548,141 @@ mod tests {
         );
     }
 
+    // --- the compiled input cap --------------------------------------------
+
+    fn limited(
+        keys: &[&str],
+        max_input_chars: Option<usize>,
+        policy: KeyMatcherLimitPolicy,
+    ) -> LimitedKeyMatcher {
+        LimitedKeyMatcher::new(
+            matcher(keys, &[], KeyMode::Segment, "._-"),
+            max_input_chars,
+            policy,
+        )
+    }
+
+    #[test]
+    fn the_policy_reports_its_closed_spelling_set() {
+        assert_eq!(KeyMatcherLimitPolicy::NAMES, ["throw", "match"]);
+        for (policy, name) in [
+            (KeyMatcherLimitPolicy::Throw, "throw"),
+            (KeyMatcherLimitPolicy::Match, "match"),
+        ] {
+            assert_eq!(policy.as_str(), name);
+            assert_eq!(KeyMatcherLimitPolicy::from_name(name), Some(policy));
+        }
+        assert_eq!(KeyMatcherLimitPolicy::from_name("redact"), None);
+        assert_eq!(
+            KeyMatcherLimitPolicy::default(),
+            KeyMatcherLimitPolicy::Throw
+        );
+    }
+
+    #[test]
+    fn the_cap_is_inclusive_and_counts_scalar_values() {
+        let limiter = limited(&["token"], Some(5), KeyMatcherLimitPolicy::Throw);
+        assert_eq!(limiter.matching_key("token").expect("fits"), Some("token"));
+        assert!(limiter.is_sensitive("token").expect("fits"));
+
+        // Three scalars whatever their UTF-8 widths, and the cap is inclusive.
+        let three = limited(&["token"], Some(3), KeyMatcherLimitPolicy::Throw);
+        for text in ["", "abc", "ééé", "a\u{1f600}b"] {
+            assert!(three.matching_key(text).is_ok(), "{text:?} fits the cap");
+            assert!(three.is_sensitive(text).is_ok(), "{text:?} fits the cap");
+        }
+        for text in ["abcd", "éééé", "\u{1f600}\u{1f600}\u{1f600}\u{1f600}"] {
+            assert!(
+                three.matching_key(text).is_err(),
+                "{text:?} is past the cap"
+            );
+            assert!(
+                three.is_sensitive(text).is_err(),
+                "{text:?} is past the cap"
+            );
+        }
+    }
+
+    #[test]
+    fn a_throwing_policy_refuses_both_queries_past_the_cap() {
+        let limiter = limited(&["token"], Some(5), KeyMatcherLimitPolicy::Throw);
+        let matching = limiter
+            .matching_key("x.token")
+            .expect_err("matching_key refuses past the cap");
+        let sensitive = limiter
+            .is_sensitive("x.token")
+            .expect_err("is_sensitive refuses under throw");
+        for error in [matching, sensitive] {
+            assert_eq!(error.kind(), RedactorErrorKind::InputLimitExceeded);
+            assert_eq!(
+                error.message(),
+                "max_input_chars exceeded: more than 5 characters"
+            );
+        }
+    }
+
+    #[test]
+    fn a_matching_policy_answers_is_sensitive_true_and_still_refuses_matching_key() {
+        let limiter = limited(&["token"], Some(5), KeyMatcherLimitPolicy::Match);
+        assert!(
+            limiter.is_sensitive("x.token").expect("fails closed"),
+            "a key nobody could examine is treated as sensitive"
+        );
+        let error = limiter
+            .matching_key("x.token")
+            .expect_err("a key name is never fabricated");
+        assert_eq!(error.kind(), RedactorErrorKind::InputLimitExceeded);
+
+        // Within the cap the policy changes nothing.
+        assert!(!limiter.is_sensitive("nope").expect("fits"));
+        assert_eq!(limiter.matching_key("token").expect("fits"), Some("token"));
+    }
+
+    #[test]
+    fn an_unbounded_matcher_answers_exactly_the_underlying_matcher() {
+        let keys = ["token", "api_key", "passwd"];
+        let raw = matcher(&keys, &[], KeyMode::Segment, "._-");
+        let limiter = LimitedKeyMatcher::new(
+            matcher(&keys, &[], KeyMode::Segment, "._-"),
+            None,
+            KeyMatcherLimitPolicy::Match,
+        );
+        for key in [
+            "token",
+            "x.token",
+            "api.key",
+            "api_key",
+            "passwd",
+            "x.passwd!",
+            "nope",
+            "",
+        ] {
+            assert_eq!(
+                limiter.is_sensitive(key).expect("unbounded"),
+                raw.is_sensitive(key),
+                "is_sensitive({key:?})"
+            );
+            assert_eq!(
+                limiter.inner().is_sensitive(key),
+                raw.is_sensitive(key),
+                "inner().is_sensitive({key:?})"
+            );
+            assert_eq!(
+                limiter.matching_key(key).expect("unbounded"),
+                raw.matching_key(key),
+                "matching_key({key:?})"
+            );
+            assert_eq!(
+                limiter.inner().matching_key(key),
+                raw.matching_key(key),
+                "inner().matching_key({key:?})"
+            );
+        }
+        assert_eq!(limiter.max_input_chars(), None);
+        assert_eq!(limiter.len(), raw.len());
+        assert!(!limiter.is_empty());
+    }
+
     // --- cross-surface parity -----------------------------------------------
     //
     // The shared matrix at tests/key_matcher_parity.json is the one document
@@ -2469,20 +2738,44 @@ mod tests {
     }
 
     #[cfg(feature = "full")]
+    fn parity_policy(spec: &serde_json::Value) -> KeyMatcherLimitPolicy {
+        match spec.get("on_limit_exceeded") {
+            None => KeyMatcherLimitPolicy::Throw,
+            Some(value) => {
+                let name = value.as_str().expect("on_limit_exceeded must be a string");
+                KeyMatcherLimitPolicy::from_name(name).expect("a portable policy")
+            }
+        }
+    }
+
+    /// The refusal kind an expectation spells as `{"refused": "<kind>"}`, or
+    /// `None` for a value expectation.
+    #[cfg(feature = "full")]
+    fn parity_refusal(value: &serde_json::Value) -> Option<&str> {
+        value.get("refused").and_then(|kind| kind.as_str())
+    }
+
+    /// The matcher a portable spec document compiles to, or a panic naming the
+    /// parity case that expected it to be accepted.
+    #[cfg(feature = "full")]
+    fn parity_matcher(spec: &serde_json::Value, name: &str) -> CompiledKeyMatcher {
+        CompiledKeyMatcher::compile_with_options(
+            parity_strings(spec, "keys"),
+            parity_strings(spec, "exact_keys"),
+            parity_options(spec),
+        )
+        .unwrap_or_else(|err| panic!("parity case {name} refused: {}", err.message()))
+    }
+
+    #[cfg(feature = "full")]
     #[test]
     fn key_matcher_matches_the_cross_surface_parity_matrix() {
         let matrix: serde_json::Value =
             serde_json::from_str(include_str!("../tests/key_matcher_parity.json"))
                 .expect("the matrix parses");
         for case in matrix["matches"].as_array().expect("match cases") {
-            let spec = &case["spec"];
             let name = case["name"].as_str().expect("a case name");
-            let matcher = CompiledKeyMatcher::compile_with_options(
-                parity_strings(spec, "keys"),
-                parity_strings(spec, "exact_keys"),
-                parity_options(spec),
-            )
-            .unwrap_or_else(|err| panic!("parity case {name} refused: {}", err.message()));
+            let matcher = parity_matcher(&case["spec"], name);
             for query in case["queries"].as_array().expect("queries") {
                 let key = query["key"].as_str().expect("a query key");
                 // `null` is the fixture's spelling of "no match", so a query
@@ -2522,6 +2815,57 @@ mod tests {
                 )
             });
             assert!(!err.message().is_empty(), "a refusal carried no message");
+        }
+        for case in matrix["limits"].as_array().expect("limit cases") {
+            let spec = &case["spec"];
+            let name = case["name"].as_str().expect("a case name");
+            let matcher = LimitedKeyMatcher::new(
+                parity_matcher(spec, name),
+                spec.get("max_input_chars")
+                    .map(|value| value.as_u64().expect("an unsigned cap") as usize),
+                parity_policy(spec),
+            );
+            for query in case["queries"].as_array().expect("queries") {
+                let key = query["key"].as_str().expect("a query key");
+                let matching = &query["matching_key"];
+                match parity_refusal(matching) {
+                    Some(kind) => {
+                        let error = matcher.matching_key(key).unwrap_err();
+                        assert_eq!(
+                            error.kind().as_str(),
+                            kind,
+                            "parity case {name}: matching_key({key:?})"
+                        );
+                    }
+                    None => assert_eq!(
+                        matcher.matching_key(key).unwrap_or_else(|err| panic!(
+                            "parity case {name}: matching_key({key:?}) refused: {}",
+                            err.message()
+                        )),
+                        matching.as_str(),
+                        "parity case {name}: matching_key({key:?})"
+                    ),
+                }
+                let sensitive = &query["is_sensitive"];
+                match parity_refusal(sensitive) {
+                    Some(kind) => {
+                        let error = matcher.is_sensitive(key).unwrap_err();
+                        assert_eq!(
+                            error.kind().as_str(),
+                            kind,
+                            "parity case {name}: is_sensitive({key:?})"
+                        );
+                    }
+                    None => assert_eq!(
+                        matcher.is_sensitive(key).unwrap_or_else(|err| panic!(
+                            "parity case {name}: is_sensitive({key:?}) refused: {}",
+                            err.message()
+                        )),
+                        sensitive.as_bool().expect("a bool expectation"),
+                        "parity case {name}: is_sensitive({key:?})"
+                    ),
+                }
+            }
         }
     }
 

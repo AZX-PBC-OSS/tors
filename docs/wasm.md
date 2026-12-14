@@ -793,6 +793,42 @@ try {
 }
 ```
 
+`maxInputChars` (the portable `max_input_chars`) caps the Unicode scalar
+values one queried key may hold, counted the way every other input cap counts
+them: a valid surrogate pair is one scalar, and a lone surrogate is one (never
+two UTF-16 units). The count is measured on the caller's own string before any
+copy into the module, so an oversized key is answered for its length alone.
+`onLimitExceeded` (the portable `on_limit_exceeded`) selects the answer past
+the cap: `"throw"` (the default) throws `input_limit_exceeded`, while
+`"match"` fails closed for `isSensitive`, returning `true` without scanning.
+`matchingKey` throws under both policies, because a matched key name can never
+be fabricated from a key nobody scanned.
+
+```ts
+const capped = CompiledKeyMatcher.fromKeys(["token"], { maxInputChars: 8 });
+try {
+  capped.isSensitive("x.token");                     // true
+  capped.matchingKey("http.request.header.token");   // throws input_limit_exceeded
+} finally {
+  capped.free();
+}
+const closed = CompiledKeyMatcher.fromKeys(["token"], {
+  maxInputChars: 8,
+  onLimitExceeded: "match",
+});
+try {
+  closed.isSensitive("http.request.header.token");   // true, fail-closed, never scanned
+  closed.matchingKey("http.request.header.token");   // throws input_limit_exceeded
+} finally {
+  closed.free();
+}
+```
+
+Both limit fields are nullable in the portable document: absent or `null`
+means unbounded for `max_input_chars` and `"throw"` for `on_limit_exceeded`,
+while an unknown policy spelling or a non-integer, negative, or
+above-`u32::MAX` cap is `invalid_spec`.
+
 ## Disposal
 
 A compiled handle holds memory on the WebAssembly heap that JavaScript's
@@ -849,7 +885,7 @@ the message. The current release emits the closed set of codes below;
 | `invalid_mode` | an unknown fold, strip or control mode name |
 | `span_limit_exceeded` | one scan needed more redactions than `maxSpans` allows |
 | `char_limit_exceeded` | folding exceeded a valid `maxChars` limit |
-| `input_limit_exceeded` | a scan's text holds more Unicode scalar values than the configured `maxInputChars`; a scrub or compiled `contains` call surfaces it only under `"throw"`, while every report always throws it |
+| `input_limit_exceeded` | a scan's text or a key matcher's query holds more Unicode scalar values than the configured `maxInputChars`; a scrub, compiled `contains`, or key-matcher `isSensitive` call surfaces it only under `"throw"`, while every report and every oversized `matchingKey` query always throws it |
 | `handle_disposed` | a compiled handle was used after `free()` |
 | `internal_error` | the engine refused a state it should never reach |
 | `wasm_unavailable` | the compiled module could not be loaded (a bundled build that inlined it) |

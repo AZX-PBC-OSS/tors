@@ -9,6 +9,7 @@ import { createRequire } from "node:module";
 
 import { reason, rejection, TorsError } from "./errors.js";
 import { isObject } from "./json.js";
+import type { KeyMatcherLimitExceededAction } from "./types.js";
 
 /**
  * The compiled redactor handle exported by the crate.
@@ -64,6 +65,10 @@ export interface WasmRedactorHandle {
 export interface WasmKeyMatcherHandle {
   is_sensitive(key: string): boolean;
   matching_key(key: string): string | undefined;
+  /** The compiled Unicode-scalar input cap, or `undefined` when unbounded. */
+  max_input_chars(): number | undefined;
+  /** The compiled overflow policy: the closed `"throw"`/`"match"` set. */
+  on_limit_exceeded(): KeyMatcherLimitExceededAction;
   free(): void;
 }
 

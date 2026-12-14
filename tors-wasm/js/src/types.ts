@@ -34,6 +34,13 @@ export type SpanInput = RedactorSpan | SpanObject | SpanCoordinates;
 /** What a scan past a limit does: refuse, or answer fail-closed. */
 export type LimitExceededAction = "throw" | "redact";
 
+/**
+ * What a compiled key matcher answers for a key past its input cap: refuse, or fail
+ * closed. `"match"` fails closed for `isSensitive` only; `matchingKey` still refuses,
+ * because a matched key name cannot be fabricated from a key nobody scanned.
+ */
+export type KeyMatcherLimitExceededAction = "throw" | "match";
+
 /** `scrubSecretsReport`'s answer: the scrubbed text, what fired, and where. */
 export interface SecretReport {
   /** The input with every matched secret replaced by its correlation token. */

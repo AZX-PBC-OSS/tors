@@ -418,6 +418,32 @@ try {
 }
 ```
 
+`CompiledKeyMatcher` takes the same input cap with its own two-arm policy:
+`maxInputChars` (portable `max_input_chars`) caps the Unicode scalar values one
+queried key may hold, and `onLimitExceeded` (portable `on_limit_exceeded`) is
+`"throw"` (the default) or `"match"`. Under `"throw"` both `isSensitive` and
+`matchingKey` throw `input_limit_exceeded`; under `"match"` `isSensitive`
+returns `true` without scanning the key, while `matchingKey` still throws,
+because a matched key name can never be fabricated from a key nobody scanned.
+The count is measured on the caller's own string before any copy into the
+module, so a valid surrogate pair counts one scalar and a lone surrogate
+counts one.
+
+```ts
+import { CompiledKeyMatcher } from "@azx-pbc/tors";
+
+const capped = CompiledKeyMatcher.fromKeys(["token"], {
+  maxInputChars: 8,
+  onLimitExceeded: "match",
+});
+try {
+  capped.isSensitive("http.request.header.token");   // true, fail-closed
+  capped.matchingKey("http.request.header.token");   // throws input_limit_exceeded
+} finally {
+  capped.free();
+}
+```
+
 `findSpansFolded(text, options?)` returns the spans a folded scan replaces in
 the caller's UTF-16 coordinates. `options.mode` defaults to
 `"ascii_printable"`; with `options.resolveOverlaps` true (the default),

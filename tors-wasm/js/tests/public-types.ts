@@ -17,6 +17,7 @@ import {
   type FoldOptions,
   type FoldedText,
   type KeyCaseFold,
+  type KeyMatcherLimitExceededAction,
   type KeyMatcherOptions,
   type LimitExceededAction,
   type RedactorReport,
@@ -204,6 +205,13 @@ export function scrubWithHandles(): readonly string[] {
     overflowReplacement: "***",
   });
   using throwing = CompiledRedactor.fromRules(rules, { maxInputChars: 0, onLimitExceeded: "throw" });
+  const keyLimitAction: KeyMatcherLimitExceededAction = "match";
+  using limitedMatcher = CompiledKeyMatcher.fromKeys(["token"], {
+    maxInputChars: 64,
+    onLimitExceeded: keyLimitAction,
+  });
+  // @ts-expect-error -- redaction is the redactor's policy, never a key-match answer.
+  using invalidMatcherPolicy = CompiledKeyMatcher.fromKeys(["token"], { onLimitExceeded: "redact" });
   using matcher = CompiledKeyMatcher.fromKeys(["token"], { matchMode: "segment" });
   using defaultMatcher = CompiledKeyMatcher.fromKeys(["token"], null);
   using camelMatcher = CompiledKeyMatcher.fromKeys(["api"], camelOnly);
@@ -213,6 +221,7 @@ export function scrubWithHandles(): readonly string[] {
   using asciiMatcher = CompiledKeyMatcher.fromKeys(["passwd"], asciiFolding);
   void defaultRedactor;
   void throwing;
+  void limitedMatcher;
   void defaultMatcher;
   void scrubLogText("text", null);
   void scrubLogText("text", "all");

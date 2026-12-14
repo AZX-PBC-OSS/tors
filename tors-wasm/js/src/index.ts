@@ -89,6 +89,7 @@ export {
 export type {
   CompiledSpan,
   FoldedText,
+  KeyMatcherLimitExceededAction,
   LimitExceededAction,
   PiiReport,
   RedactorReport,

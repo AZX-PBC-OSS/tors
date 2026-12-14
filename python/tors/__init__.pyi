@@ -40,6 +40,9 @@ from ._types import (
     KeyCaseFold as KeyCaseFold,
 )
 from ._types import (
+    KeyMatcherLimitExceededAction as KeyMatcherLimitExceededAction,
+)
+from ._types import (
     LimitExceededAction as LimitExceededAction,
 )
 from ._types import (
@@ -1245,9 +1248,21 @@ class CompiledKeyMatcher:
     bytes across ``keys``, ``exact_keys``, and ``separators``
     (``MAX_KEY_MATCHER_BYTES``), raising ``ValueError`` when exceeded. Every
     ``ValueError`` raised by ``CompiledKeyMatcher`` carries a ``.kind``
-    attribute (``"refused"``, from the ``"refused"`` /
-    ``"input_limit_exceeded"`` / ``"span_limit_exceeded"`` /
-    ``"char_limit_exceeded"`` taxonomy shared with ``CompiledRedactor``)."""
+    attribute from the taxonomy shared with ``CompiledRedactor``: ``"refused"``
+    for the configuration and validation errors above, and
+    ``"input_limit_exceeded"`` for a query past ``max_input_chars``.
+
+    ``max_input_chars`` caps the Unicode scalar values one query may hold,
+    measured on the argument's own code-point count (a lone surrogate counts
+    one, an astral character counts one) before any UTF-8 copy is built, so a
+    lying ``str.__len__`` cannot defeat it. ``on_limit_exceeded`` selects what a
+    query past the cap answers: ``"throw"`` (the default) raises
+    ``ValueError`` carrying ``.kind == "input_limit_exceeded"``, while
+    ``"match"`` fails closed for ``is_sensitive`` (answers ``True`` without
+    scanning) and still raises for ``matching_key`` under both policies,
+    because a matched key name can never be fabricated from a text that was
+    not examined. The defaults leave a matcher unbounded and throwing, so a
+    matcher that does not ask for a limit behaves exactly as before."""
 
     def __init__(
         self,
@@ -1260,6 +1275,8 @@ class CompiledKeyMatcher:
         split_camel_case: bool = False,
         separator_equivalence: bool = False,
         case_fold: KeyCaseFold = "ascii",
+        max_input_chars: int | None = None,
+        on_limit_exceeded: KeyMatcherLimitExceededAction = "throw",
     ) -> None: ...
     def matching_key(self, key: str) -> str | None: ...
     def is_sensitive(self, key: str) -> bool: ...

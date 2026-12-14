@@ -343,6 +343,14 @@ RedactorCharsetName = Literal[
 # `CompiledRedactor` and the standalone scrubbers.
 LimitExceededAction = Literal["throw", "redact"]
 
+# `CompiledKeyMatcher`'s answer to a key past its `max_input_chars` cap, the
+# mirror of `LimitExceededAction` for a matcher that answers with its own
+# closed set: `"throw"` refuses with `.kind == "input_limit_exceeded"`, while
+# `"match"` fails closed for `is_sensitive` (`True`, never a `False` nobody
+# scanned for) and still refuses `matching_key`, because a matched key name
+# cannot be fabricated from a text that was never examined.
+KeyMatcherLimitExceededAction = Literal["throw", "match"]
+
 # `CompiledKeyMatcher`'s case-fold alphabet. `"unicode"` folds every scalar
 # by Unicode 17.0.0 simple case folding (`CaseFolding.txt` statuses `C` and
 # `S`) plus the `U+0130`/`U+0131` to `i` tailoring CPython's `re.IGNORECASE`

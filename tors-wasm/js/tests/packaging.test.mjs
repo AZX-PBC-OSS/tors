@@ -204,6 +204,8 @@ test("compiled handle failures stay inside the package error contract", async ()
         return {
           is_sensitive() { throw new Error("matcher native failure"); },
           matching_key() { throw new Error("matcher native failure"); },
+          max_input_chars() { return undefined; },
+          on_limit_exceeded() { return "throw"; },
           free() { throw new Error("disposal native failure"); },
         };
       }
@@ -273,9 +275,170 @@ test("constructor metadata failures free the handle instead of leaking it", asyn
         assert.equal(readFileSync(freed, "utf8"), "freed\n", `${failingMethod} freed once`);
       });
     }
+
+    // The key matcher constructor reads the same two kinds of metadata.
+    for (const failingMethod of ["max_input_chars", "on_limit_exceeded"]) {
+      const freed = join(root, `key-${failingMethod}`);
+      const maxInputRead =
+        failingMethod === "max_input_chars"
+          ? 'throw new Error("metadata read failure");'
+          : "return undefined;";
+      const policyRead =
+        failingMethod === "on_limit_exceeded"
+          ? 'throw new Error("metadata read failure");'
+          : 'return "throw";';
+      const source = `
+        const { appendFileSync } = require("node:fs");
+        const real = require(${JSON.stringify(realModule)});
+        class WasmKeyMatcher {
+          static from_json() {
+            return {
+              max_input_chars() { ${maxInputRead} },
+              on_limit_exceeded() { ${policyRead} },
+              free() { appendFileSync(${JSON.stringify(freed)}, "freed\\n"); },
+            };
+          }
+        }
+        module.exports = { ...real, WasmKeyMatcher };
+      `;
+      await withModule(source, (pkg) => {
+        const raised = refused(
+          "wasm_error",
+          () => pkg.CompiledKeyMatcher.fromKeys(["token"]),
+          pkg.TorsError,
+        );
+        assert.match(raised.message, /metadata read failure/);
+        assert.equal(readFileSync(freed, "utf8"), "freed\n", `${failingMethod} freed once`);
+      });
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("a key matcher from an older module surface is refused when it compiles", async () => {
+  // A module built before the key matcher learned its input cap has no metadata
+  // to read; the constructor must refuse with the package's own error contract
+  // and release the handle rather than run uncapped.
+  const realModule = join(DIST, "pkg", "tors_wasm.cjs");
+  const source = `
+    const real = require(${JSON.stringify(realModule)});
+    class WasmKeyMatcher {
+      static from_json() {
+        return {
+          is_sensitive() { return false; },
+          matching_key() { return undefined; },
+          free() {},
+        };
+      }
+    }
+    module.exports = { ...real, WasmKeyMatcher };
+  `;
+  await withModule(source, (pkg) => {
+    const raised = refused(
+      "wasm_error",
+      () => pkg.CompiledKeyMatcher.fromKeys(["token"]),
+      pkg.TorsError,
+    );
+    assert.match(raised.message, /max_input_chars/);
+  });
+});
+
+test("malformed key matcher metadata is refused and frees the handle", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tors-key-metadata-"));
+  try {
+    const realModule = join(DIST, "pkg", "tors_wasm.cjs");
+    for (const { name, maxInputRead, policyRead, field } of [
+      {
+        name: "cap",
+        maxInputRead: "return null;",
+        policyRead: 'return "throw";',
+        field: /max_input_chars/,
+      },
+      {
+        name: "cap-range",
+        maxInputRead: "return 2 ** 32;",
+        policyRead: 'return "throw";',
+        field: /max_input_chars/,
+      },
+      {
+        name: "policy",
+        maxInputRead: "return undefined;",
+        policyRead: 'return "redact";',
+        field: /on_limit_exceeded/,
+      },
+    ]) {
+      const freed = join(root, name);
+      const source = `
+        const { appendFileSync } = require("node:fs");
+        const real = require(${JSON.stringify(realModule)});
+        class WasmKeyMatcher {
+          static from_json() {
+            return {
+              max_input_chars() { ${maxInputRead} },
+              on_limit_exceeded() { ${policyRead} },
+              free() { appendFileSync(${JSON.stringify(freed)}, "freed\\n"); },
+            };
+          }
+        }
+        module.exports = { ...real, WasmKeyMatcher };
+      `;
+      await withModule(source, (pkg) => {
+        const raised = refused(
+          "wasm_error",
+          () => pkg.CompiledKeyMatcher.fromKeys(["token"]),
+          pkg.TorsError,
+        );
+        assert.match(raised.message, field);
+        assert.equal(readFileSync(freed, "utf8"), "freed\n", `${name} freed once`);
+      });
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("oversized key matcher queries are answered before the compiled handle sees them", async () => {
+  const realModule = join(DIST, "pkg", "tors_wasm.cjs");
+  const source = `
+    const real = require(${JSON.stringify(realModule)});
+    class WasmKeyMatcher {
+      static from_json(specJson) {
+        const policy = JSON.parse(specJson).on_limit_exceeded ?? "throw";
+        return {
+          max_input_chars() { return 0; },
+          on_limit_exceeded() { return policy; },
+          is_sensitive(key) {
+            if (key === "") return false;
+            throw new Error("oversized key reached is_sensitive");
+          },
+          matching_key() { throw new Error("oversized key reached matching_key"); },
+          free() {},
+        };
+      }
+    }
+    module.exports = { ...real, WasmKeyMatcher };
+  `;
+  await withModule(source, (pkg) => {
+    for (const onLimitExceeded of ["throw", "match"]) {
+      const matcher = pkg.CompiledKeyMatcher.fromKeys(["token"], {
+        maxInputChars: 0,
+        onLimitExceeded,
+      });
+      try {
+        if (onLimitExceeded === "match") {
+          assert.equal(matcher.isSensitive("x"), true);
+        } else {
+          refused("input_limit_exceeded", () => matcher.isSensitive("x"), pkg.TorsError);
+        }
+        refused("input_limit_exceeded", () => matcher.matchingKey("x"), pkg.TorsError);
+        // An empty key fits a zero cap, so it reaches the handle and answers there.
+        assert.equal(matcher.isSensitive(""), false);
+      } finally {
+        matcher.free();
+      }
+    }
+  });
 });
 
 test("oversized input is answered before the compiled handle sees it", async () => {
