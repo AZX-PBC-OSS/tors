@@ -207,9 +207,9 @@ class AsyncPdfDocument:
         """Per-page text plus the whole-document markdown."""
         return await asyncio.to_thread(self._sync.extract, layout=layout, max_pages=max_pages)
 
-    async def link_uris(self) -> list[list[str]]:
+    async def link_uris(self, max_pages: int | None = None) -> list[list[str]]:
         """The ``/Link`` URI actions, one list per page."""
-        return await asyncio.to_thread(self._sync.link_uris)
+        return await asyncio.to_thread(self._sync.link_uris, max_pages=max_pages)
 
     async def page_labels(self) -> list[str | None]:
         """The display label a reader shows per page."""

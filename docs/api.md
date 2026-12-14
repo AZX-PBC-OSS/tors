@@ -12735,7 +12735,7 @@ class PdfDocument:
                  pages=None, max_pages: int | None = None) -> PdfClassification
     def extract(self, layout: Literal["raw", "visual", "paragraphs"] = "raw",
                 max_pages: int | None = None) -> tuple[list[str], str]
-    def link_uris(self) -> list[list[str]]
+    def link_uris(self, max_pages: int | None = None) -> list[list[str]]
     def page_labels(self) -> list[str | None]
     def page_markdown(self, pages=None, max_pages: int | None = None) -> list[str]
     def page_text(self, pages=None, layout: Literal["raw", "visual", "paragraphs"] = "raw",
@@ -12805,6 +12805,7 @@ def pdf_link_uris(
     password: str | None = None,
     backend: Backend | str = Backend.AUTO,
     max_bytes: int | None = None,
+    max_pages: int | None = None,
 ) -> list[list[str]]: ...
 ```
 
@@ -12831,6 +12832,18 @@ capability refusal: anydoc has no annotation surface at all.
 `password=` unlocks an encrypted PDF; without it the entry fails closed
 (`ValueError` at open, never empty lists masquerading as "no links").
 
+**`max_pages=`** is the same pre-inspection ceiling the extraction and
+inspection surfaces take, charged against the document's total page count
+(this walk has no `pages=` selection): a positive `int` (a bool or non-int is
+a `TypeError`, zero or negative a `ValueError`, both naming `max_pages`), or
+`None` (the default) for no caller ceiling. A document with more pages raises
+a plain `ValueError` (`PDF extraction count N exceeds the max_pages ceiling of
+M`) after the page tree is counted and before any page's annotations are read,
+so the refusal wins even when the first page itself is damaged. Values above
+50,000 are accepted; the 50,000-page document safety cap still applies
+independently. The argument never truncates: an over-limit call refuses
+instead of returning a partial walk.
+
 ```python
 import tors.documents
 
@@ -12838,6 +12851,10 @@ tors.documents.pdf_link_uris("tests/engines_corpus/engines_link.pdf")
 # [["https://handbook.example.com/guide"]]: page 0's one link annotation
 tors.documents.pdf_link_uris("tests/engines_corpus/engines_two_page.pdf")
 # [[], []]: no link annotations anywhere, empty lists, never fabricated
+tors.documents.pdf_link_uris("tests/engines_corpus/engines_link.pdf", max_pages=1)
+# [["https://handbook.example.com/guide"]]: the one-page fixture fits a budget of 1
+tors.documents.pdf_link_uris("tests/engines_corpus/engines_two_page.pdf", max_pages=1)
+# ValueError: PDF extraction count 2 exceeds the max_pages ceiling of 1
 ```
 
 **Async**: `await tors.documents.aio.pdf_link_uris(...)` runs this under

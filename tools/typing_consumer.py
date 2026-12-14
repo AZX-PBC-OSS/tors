@@ -467,9 +467,9 @@ if visual_order is not None:
     assert sorted(visual_order) == list(range(len(lay_out[0].spans)))
 assert (layout_columns is None) == (visual_order is None)
 
-# The pre-inspection page ceiling on the three page-inspection surfaces: the
-# one-page fixture fits a budget of 1, so every budgeted answer equals its
-# unbudgeted one, sync and async.
+# The pre-inspection page ceiling on the page-inspection surfaces and the
+# annotation link walk: the one-page fixture fits a budget of 1, so every
+# budgeted answer equals its unbudgeted one, sync and async.
 classified_budgeted: tors.documents.PdfClassification = tors.documents.pdf_classify(
     data=pdf_page, pages=0, max_pages=1
 )
@@ -482,6 +482,8 @@ geometry_budgeted: list[tors.documents.PageGeometry | None] = (
     tors.documents.page_geometry(data=pdf_page, max_pages=1)
 )
 assert geometry_budgeted == tors.documents.page_geometry(data=pdf_page)
+links_budgeted: list[list[str]] = tors.documents.pdf_link_uris(data=pdf_page, max_pages=1)
+assert links_budgeted == tors.documents.pdf_link_uris(data=pdf_page)
 
 # The word-shape evidence: four optional ratios on every page.
 classified_fragmented: float | None = first_classified.fragmented_word_ratio
@@ -503,6 +505,7 @@ with tors.documents.PdfDocument.open(data=pdf_page) as handle:
     handle_markdown: str = handle.to_markdown(pages=0)
     handle_layout: list[tors.documents.PageLayout] = handle.page_layout(pages=0, max_pages=1)
     handle_geometry: list[tors.documents.PageGeometry | None] = handle.page_geometry(max_pages=1)
+    handle_links: list[list[str]] = handle.link_uris(max_pages=1)
     handle_images: list[tors.documents.PageImagesData] = handle.page_images(
         pages=0, decode="container"
     )
@@ -510,6 +513,7 @@ with tors.documents.PdfDocument.open(data=pdf_page) as handle:
     assert handle_texts == page_text_visual
     assert handle_layout == lay_out
     assert handle_geometry == geometry_budgeted
+    assert handle_links == links_budgeted
     assert len(handle_images) == 1
     assert handle_security.encrypted is False
     assert isinstance(handle_markdown, str)
@@ -520,10 +524,12 @@ async def _consume_handle_aio() -> None:
         count: int = handle.page_count
         security: tors.documents.PdfSecurity = await handle.security()
         texts: list[str] = await handle.page_text(pages=0)
+        handle_links: list[list[str]] = await handle.link_uris(max_pages=1)
         images: list[tors.documents.PageImagesData] = await handle.page_images(
             pages=0, decode="container"
         )
         assert count == 1 and texts == page_texts and len(images) == 1
+        assert handle_links == links_budgeted
         assert security.encrypted is False
     assert handle.closed is True
 
@@ -692,8 +698,8 @@ async def _consume_aio() -> None:
     )
     assert aio_page_text_budgeted == extracted_visual[0]
 
-    # The three page-inspection surfaces carry the same ceiling through the
-    # aio twins.
+    # The page-inspection surfaces and the annotation link walk carry the same
+    # ceiling through the aio twins.
     aio_classified_budgeted: tors.documents.PdfClassification = (
         await tors.documents.aio.pdf_classify(data=pdf_page, pages=0, max_pages=1)
     )
@@ -706,6 +712,10 @@ async def _consume_aio() -> None:
         await tors.documents.aio.page_geometry(data=pdf_page, max_pages=1)
     )
     assert aio_geometry_budgeted == geometry_budgeted
+    aio_links_budgeted: list[list[str]] = await tors.documents.aio.pdf_link_uris(
+        data=pdf_page, max_pages=1
+    )
+    assert aio_links_budgeted == links_budgeted
 
 asyncio.run(_consume_aio())
 

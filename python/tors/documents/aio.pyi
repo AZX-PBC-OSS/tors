@@ -141,6 +141,7 @@ async def pdf_link_uris(
     password: str | None = ...,
     backend: Backend | str = ...,
     max_bytes: int | None = ...,
+    max_pages: int | None = ...,
 ) -> list[list[str]]: ...
 async def pdf_classify(
     path: str | os.PathLike[str] | None = ...,
@@ -248,7 +249,7 @@ class AsyncPdfDocument:
         layout: Literal["raw", "visual", "paragraphs"] = ...,
         max_pages: int | None = ...,
     ) -> tuple[list[str], str]: ...
-    async def link_uris(self) -> list[list[str]]: ...
+    async def link_uris(self, max_pages: int | None = ...) -> list[list[str]]: ...
     async def page_labels(self) -> list[str | None]: ...
     async def page_markdown(
         self,

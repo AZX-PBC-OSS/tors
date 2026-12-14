@@ -6527,7 +6527,7 @@ impl MsgAttachment {
 }
 
 /// `tors.documents.pdf_link_uris(path, data=None, password=None,
-/// backend="auto", max_bytes=None) -> list[list[str]]`: or
+/// backend="auto", max_bytes=None, max_pages=None) -> list[list[str]]`: or
 /// `pdf_link_uris(data=...)`: the
 /// `/Annots` link walk: for every page,
 /// the URIs of its `/Subtype /Link` annotations whose action is a URI
@@ -6581,6 +6581,17 @@ impl MsgAttachment {
 /// reads under [`MAX_INPUT_READ`], the finite 512 MiB backstop, a
 /// memory-safety floor rather than a lane policy.
 ///
+/// `max_pages=` is the family's pre-inspection ceiling, charged against the
+/// document's total page count (this surface has no `pages=` selection): an
+/// over-limit call raises the plain `ValueError` (`PDF extraction count {n}
+/// exceeds the max_pages ceiling of {limit}`) before the output vector is
+/// sized or the first page's annotations are read, so it is refused even
+/// when the first page is damaged. It is parsed last among the options and
+/// before the read, so a `bool` or non-`int` is a `TypeError`, a value below
+/// one a `ValueError`, and an unrepresentable int `ValueError("max_pages ...
+/// is too large")`; values above the document's own 50,000-page cap are
+/// accepted. `None` (the default) leaves that cap as the only limit.
+///
 /// Errors: `OSError` (matched subclass) for a missing/unreadable `path=`;
 /// `ValueError` for bytes that do not parse as a PDF, and for a
 /// FIFO/device/socket `path=` (regular files only, the shared source
@@ -6588,7 +6599,9 @@ impl MsgAttachment {
 /// GIL, before any work runs, so an encrypted document under it
 /// surfaces the backend refusal, never the door-check error); the
 /// ceiling `ValueError` for an input over an explicit `max_bytes` (both
-/// sizes named, refused before the read or copy). Same GIL model as
+/// sizes named, refused before the read or copy); the caller ceiling's
+/// plain `ValueError` for a document with more pages than `max_pages=`.
+/// Same GIL model as
 /// `pdf_classify`: the source marshalling under the GIL, the
 /// read+page-tree+annotation walk under one `py.detach`, the nested list
 /// marshalling (O(annotations)) after the reacquire.
@@ -6598,6 +6611,7 @@ impl MsgAttachment {
     password = None,
     backend = None,
     max_bytes = None,
+    max_pages = None,
 ))]
 pub fn pdf_link_uris(
     py: Python<'_>,
@@ -6606,6 +6620,7 @@ pub fn pdf_link_uris(
     password: Option<&Bound<'_, PyAny>>,
     backend: Option<&Bound<'_, PyAny>>,
     max_bytes: Option<&Bound<'_, PyAny>>,
+    max_pages: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Vec<Vec<String>>> {
     let source = parse_source(path, data, "pdf_link_uris")?;
     let password = parse_password(password)?;
@@ -6616,9 +6631,11 @@ pub fn pdf_link_uris(
         ));
     }
     let max_bytes = parse_max_bytes(max_bytes)?;
+    let max_pages = parse_max_pages(max_pages)?;
     py.detach(move || {
         let bytes = source.into_bytes(max_bytes)?;
-        tors::pdf_impl::link_uris(bytes, password.as_deref()).map_err(PdfLaneError::Pdf)
+        tors::pdf_impl::link_uris_with_max_pages(bytes, password.as_deref(), max_pages)
+            .map_err(PdfLaneError::from)
     })
     .map_err(pdf_lane_error)
 }
@@ -9184,7 +9201,8 @@ where
         .map_err(|err| pdf_lane_error(err.into()))
 }
 
-/// [`detached_pages`] for the two `PdfError`-returning reads.
+/// [`detached_pages`] for the `PdfError`-returning read (`page_labels`,
+/// which has no caller ceiling).
 fn detached_pdf<T>(
     py: Python<'_>,
     handle: Arc<tors::pdf_impl::PdfDocumentHandle>,
@@ -9400,10 +9418,18 @@ impl PdfDocument {
         Ok((extracted.pages, extracted.markdown))
     }
 
-    /// The `/Link` URI actions, one list per page. Same answer as
+    /// The `/Link` URI actions, one list per page, with the same
+    /// pre-inspection `max_pages=` ceiling as `pdf_link_uris`. Same answer as
     /// `pdf_link_uris`.
-    fn link_uris(&self, py: Python<'_>) -> PyResult<Vec<Vec<String>>> {
-        detached_pdf(py, self.handle()?, |handle| handle.link_uris())
+    #[pyo3(signature = (max_pages = None))]
+    fn link_uris(
+        &self,
+        py: Python<'_>,
+        max_pages: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<Vec<String>>> {
+        let handle = self.handle()?;
+        let max_pages = parse_max_pages(max_pages)?;
+        detached_pages(py, handle, move |handle| handle.link_uris(max_pages))
     }
 
     /// The display label a reader shows per page. Same answer as
