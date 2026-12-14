@@ -1,4 +1,5 @@
 import {
+  AUTH_HEADER_SCHEMES,
   CompiledKeyMatcher,
   CompiledRedactor,
   foldWithOffsets,
@@ -10,6 +11,7 @@ import {
   stripControls,
   stripUnstorable,
   unfoldSpans,
+  type AuthHeaderScheme,
   type CompiledSpan,
   type ControlMode,
   type FoldedFindSpansOptions,
@@ -230,6 +232,20 @@ export function scrubWithHandles(): readonly string[] {
   void scrubLogText("text", ["uri_query_creds_bare"]);
   void scrubLogText("text", ["auth_headers_extended"]);
   void scrubLogText("text", ["uri_userinfo_passwordless"]);
+  void scrubLogText("text", ["auth_headers_strict"]);
+  void scrubLogText("text", ["bare_bearer_strict"]);
+  void scrubLogText("text", ["api_key_headers"]);
+  // The published scheme table is a readonly tuple of literals, and its element
+  // type is exactly the schemes the auth-header lanes accept.
+  const schemes: readonly AuthHeaderScheme[] = AUTH_HEADER_SCHEMES;
+  const scheme: AuthHeaderScheme = "AWS4-HMAC-SHA256";
+  const schemeTable: readonly string[] = AUTH_HEADER_SCHEMES;
+  // @ts-expect-error -- the table is closed: an unlisted scheme is not one.
+  const unknownScheme: AuthHeaderScheme = "NotAScheme";
+  void schemes;
+  void scheme;
+  void schemeTable;
+  void unknownScheme;
   void scrubSecrets("text", null, null);
   void scrubSecretsReport("text", null, null);
   void scrubPii("text", null, null, null);

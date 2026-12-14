@@ -32,7 +32,7 @@ masked; the header-name frame also admits ``Proxy-Authorization`` and
 stops at ``&``), ``cookie_headers`` (hand-rolled reference scanner in
 ``tests/reference.py::_cookie_headers_mask``, preserving header frames and
 enclosing single-line JSON/repr records while masking cookie values whole),
-``oauth_tokens``, ``jwt_tokens``, ``presigned_url_sigs``, then
+``api_key_headers``, ``oauth_tokens``, ``jwt_tokens``, ``presigned_url_sigs``, then
 the credential-parameter mask (URI-query and libpq keyword anchors,
 ASCII case-insensitive names, ``[ \\t]*`` around the ``=``, single-quoted
 (``\\'``/``''``) / double-quoted / unquoted values), each a whole pass over
@@ -43,15 +43,20 @@ standalone ``Bearer``/``Token``/``Basic`` masks only when the value clears 16
 UTF-8 bytes and carries an ASCII digit, the guard
 ``reference_scrub_log_text_once`` applies in ``_auth_headers_value`` (the same
 pairing discipline ``secret_tokens`` below carries). The opt-in
-``bare_bearer`` and ``auth_headers_extended`` lanes combine with
+``bare_bearer``, ``bare_bearer_strict``, ``auth_headers_extended``, and
+``auth_headers_strict`` lanes combine with
 ``auth_headers`` in that same pass: each selected grammar scans the input
 independently (``bare_bearer`` matching a token-shaped ``Bearer <token>`` run:
 RFC 6750 §2.1 ``b64token``, a clean right boundary excluding ``:``, the four
 assignment-anchor/quote-frame guards that keep a key or header frame intact,
 and the strong ``len >= 6`` or uppercase-``B`` hyphenated ``len >= 8`` shape
-guard; ``auth_headers_extended`` matching ``Authorization`` and
-``Proxy-Authorization`` under the closed 18-scheme table and structural
-``#auth-param`` / opaque-token value grammar across all four frames) and
+guard; ``bare_bearer_strict`` the same run with a ``len >= 6`` plus one
+alphanumeric predicate; ``auth_headers_extended`` matching ``Authorization`` and
+``Proxy-Authorization`` under the closed ``AUTH_HEADER_SCHEMES`` table and
+structural
+``#auth-param`` / opaque-token value grammar across all four frames;
+``auth_headers_strict`` the same headers and frames with only the scheme table
+as an exemption, so a value no scheme vouches for fails closed to ``***``) and
 overlapping value spans are unioned before splicing, keeping the widest
 selected span across the active lanes while ensuring a framed header value
 never hides a following bare-Bearer credential; the conninfo pass is ONE pass
@@ -133,6 +138,7 @@ import tors
 from reference import (
     _CRED_PARAM_NAMES,
     _CRED_PARAM_NAMES_EXTENDED,
+    AUTH_HEADER_SCHEMES,
     LOG_RULES_ALL,
     LOG_RULES_DEFAULT,
     SCRUB_RULES,
@@ -175,7 +181,13 @@ RULE_LANES: list[tuple[str, list[str] | None]] = [
     ("auth+bare_bearer", ["auth_headers", "bare_bearer"]),
     (
         "auth-all-lanes",
-        ["auth_headers", "bare_bearer", "auth_headers_extended"],
+        [
+            "auth_headers",
+            "bare_bearer",
+            "bare_bearer_strict",
+            "auth_headers_extended",
+            "auth_headers_strict",
+        ],
     ),
     ("secret_tokens", ["secret_tokens"]),
     ("pem_key_truncated", ["pem_key_truncated"]),
@@ -191,7 +203,19 @@ RULE_LANES: list[tuple[str, list[str] | None]] = [
     ("uri_query_creds_bare", ["uri_query_creds_bare"]),
     ("auth_headers_extended", ["auth_headers_extended"]),
     ("uri_userinfo_passwordless", ["uri_userinfo_passwordless"]),
-    # The published `tors.LOG_RULES_ALL` preset (every name, the six opt-in
+    ("auth_headers_strict", ["auth_headers_strict"]),
+    ("bare_bearer_strict", ["bare_bearer_strict"]),
+    ("api_key_headers", ["api_key_headers"]),
+    # `api_key_headers` runs after `cookie_headers` and before `oauth_tokens`
+    # in its own pass, so a cookie value masks whole and an OAuth parameter
+    # keeps its anchor.
+    ("cookie+api_key", ["cookie_headers", "api_key_headers"]),
+    ("api_key+oauth", ["api_key_headers", "oauth_tokens"]),
+    # Each strict lane against the lane it widens, so a drift in either is a
+    # parity failure, not a silent re-mask.
+    ("auth_strict+extended", ["auth_headers_strict", "auth_headers_extended"]),
+    ("bare_strict+bare", ["bare_bearer_strict", "bare_bearer"]),
+    # The published `tors.LOG_RULES_ALL` preset (every name, the nine opt-in
     # lanes included): the selection that ships as `"all"` in both bindings.
     ("all-preset", list(tors.LOG_RULES_ALL)),
 ]
@@ -276,6 +300,9 @@ class TestReferenceInvariants:
             "uri_query_creds_bare",
             "auth_headers_extended",
             "uri_userinfo_passwordless",
+            "auth_headers_strict",
+            "bare_bearer_strict",
+            "api_key_headers",
         )
 
     def test_the_published_preset_is_the_reference_tuple(self) -> None:
@@ -285,6 +312,17 @@ class TestReferenceInvariants:
         # `rules="all"` does.
         assert tuple(tors.LOG_RULES_ALL) == LOG_RULES_ALL
         assert tuple(tors.LOG_RULES_DEFAULT) == LOG_RULES_DEFAULT
+
+    def test_the_published_scheme_table_mirrors_the_reference(self) -> None:
+        # One closed table, four spellings: the Rust const, the Python export,
+        # the oracle's mirror, and the TypeScript constant. This pins the two
+        # Python-side copies name for name and in scanner order; the TypeScript
+        # copy is pinned against the compiled module by the package's own
+        # suite.
+        assert tuple(tors.AUTH_HEADER_SCHEMES) == AUTH_HEADER_SCHEMES
+        assert len(set(AUTH_HEADER_SCHEMES)) == len(AUTH_HEADER_SCHEMES)
+        lengths = [len(name) for name in AUTH_HEADER_SCHEMES]
+        assert lengths == sorted(lengths, reverse=True), "longest first"
 
     def test_every_rule_has_a_single_rule_differential_lane(self) -> None:
         # `_SINGLE_RULE_LANES` is derived from RULE_LANES, so a rule added to
@@ -1494,7 +1532,7 @@ _CORPUS_CASES: list[str] = (
 #: each loop asserts its executed total against the count this file had when
 #: every vector was its own item.
 _CORPUS_CASE_COUNT = 15_214
-_RULE_LANE_COUNT = 32  # 15,214 x 32 = 486,848 (lane, text) pairs
+_RULE_LANE_COUNT = 39  # 15,214 x 39 = 593,346 (lane, text) pairs
 _SWEEP_TEXT_COUNT = 67_200
 _QUOTE_SWEEP_TEXT_COUNT = 635
 _OAUTH_ESCAPE_SWEEP_TEXT_COUNT = 29_524
@@ -1765,6 +1803,8 @@ _AUTH_EXTENDED_PIECES = st.lists(
             "status=200",
             "***",
             "unable to authenticate",
+            "\\",
+            "\u00a0",
             "\u017f",
             "\u212a",
             "\u00e9",
@@ -1865,6 +1905,12 @@ def _auth_extended_texts(draw: st.DrawFn) -> str:
                     "WWW-Authenticate",
                     "Proxy-Authenticate",
                     "Authentication-Info",
+                    "x-goog-api-key",
+                    "x_goog_api_key",
+                    "x-api-key",
+                    "x_api_key",
+                    "api-key",
+                    "api_key",
                 ]
             )
         )
@@ -2057,6 +2103,8 @@ class TestHypothesisDifferential:
         text = "".join(pieces)
         for rules in (
             ["bare_bearer"],
+            ["bare_bearer_strict"],
+            ["bare_bearer", "bare_bearer_strict"],
             ["auth_headers", "bare_bearer"],
             ["bare_bearer", "jwt_tokens"],
         ):
@@ -2082,15 +2130,24 @@ class TestHypothesisDifferential:
         )
     )
     @example(text="Authorization: InvalidSignature")
+    @example(text="Authorization: ***\u00a0secret")
+    @example(text="Authorization: tok\\\u00e9more")
+    @example(text='Authorization: Hawk id="abc",mac="SECRETMARKER123"')
+    @example(text='Authorization: Hawk id="unclosed,mac="SECRET')
+    @example(text="Authorization: Bearer Bearer 1234567890")
+    @example(text="Authorization: Bearer *** secretmaterial")
     @given(_auth_extended_texts())
     @settings(max_examples=250, deadline=None)
-    def test_auth_headers_extended_piece_composite_alphabet(self, text: str) -> None:
+    def test_header_lane_piece_composite_alphabet(self, text: str) -> None:
         # Structured header/frame/scheme/value composition plus a free piece
         # soup arm so every accepting grammar branch (single token, param list,
         # malformed param fail-closed, opaque run, all four frames) and near-
         # miss rejection executes reliably on every run.
         for rules in (
             ["auth_headers_extended"],
+            ["auth_headers_strict"],
+            ["auth_headers_extended", "auth_headers_strict"],
+            ["api_key_headers"],
             ["auth_headers", "auth_headers_extended"],
             ["auth_headers", "bare_bearer", "auth_headers_extended"],
             ["auth_headers_extended", "jwt_tokens"],

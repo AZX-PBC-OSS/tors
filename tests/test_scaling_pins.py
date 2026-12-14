@@ -434,6 +434,18 @@ def _extended_credential_corpus(n: int) -> str:
     return "".join(rows)
 
 
+def _strict_credential_corpus(n: int) -> str:
+    rows = []
+    for i in range(n):
+        rows.append(
+            f"Authorization: opaque_tok{i} "
+            f"x-api-key: sk-live-{i}abcdef "
+            f"Bearer SECRETTOKENVALUE{i} "
+            f"note: unrelated text{i}\n"
+        )
+    return "".join(rows)
+
+
 class TestScrubLogTextExtendedRulesScaling:
     @pytest.mark.timing
     def test_the_three_new_grammars_stay_linear_together(self) -> None:
@@ -449,6 +461,25 @@ class TestScrubLogTextExtendedRulesScaling:
             "auth_headers_extended",
             "uri_userinfo_passwordless",
         ]
+        # Pin the masked output on `small_text` before timing so a silent
+        # no-match regression cannot pass the linear-growth gate.
+        for selected, expected_first_row in (
+            (
+                rules,
+                "key=***&token=*** "
+                "Authorization: Bearer *** "
+                "Proxy-Authorization: Basic *** "
+                "https://***@h0.internal/p",
+            ),
+            (
+                "all",
+                "key=***&token=*** Authorization: Bearer *** Proxy-Authorization: Basic ***",
+            ),
+        ):
+            scrubbed = tors.scrub_log_text(small_text, selected)
+            assert scrubbed != small_text
+            assert scrubbed.splitlines()[0] == expected_first_row
+            assert "s3cret0" not in scrubbed
         _assert_linear_pair(
             lambda: tors.scrub_log_text(small_text, rules),
             lambda: tors.scrub_log_text(large_text, rules),
@@ -465,19 +496,123 @@ class TestScrubLogTextExtendedRulesScaling:
         )
 
     @pytest.mark.timing
-    def test_a_rejected_header_prefix_stays_linear(self) -> None:
-        """A header name repeated with no value is the rejection path: every
-        `Authorization:` candidate must cost its own bytes, never a rescan of
-        the rest of the line (a frame scan taken before the cheap accept test
-        turns the delimiter walk quadratic, measured 2ms -> 599ms for 28KB ->
-        448KB before the fix)."""
-        small_text = "Authorization:" * 8_000
-        large_text = "Authorization:" * 32_000
+    def test_the_strict_header_and_api_key_grammars_stay_linear(self) -> None:
+        """The three new opt-in grammars over 12k -> 48k planted rows (4x).
+        `auth_headers_strict` and `api_key_headers` share the delimiter walk
+        and must charge a rejected candidate only its own bytes; the strict
+        bare value scan is one forward walk. A rescan-to-line-end per
+        candidate, or a nested directory of re-scans, trips the pair gate."""
+        small_text = _strict_credential_corpus(12_000)
+        large_text = _strict_credential_corpus(48_000)
+        expected_first_row = "Authorization: *** x-api-key: ***"
+        assert (
+            tors.scrub_log_text(small_text.splitlines()[0], ["bare_bearer_strict"])
+            == "Authorization: opaque_tok0 x-api-key: sk-live-0abcdef "
+            "Bearer *** note: unrelated text0"
+        )
+        for rules, label in (
+            (
+                ["auth_headers_strict", "api_key_headers", "bare_bearer_strict"],
+                "the strict-rule corpus pin",
+            ),
+            ("all", "the strict-rule all-preset pin"),
+        ):
+            # Pin the masked output before timing so a silent no-match change
+            # cannot pass the pair gate on an unexercised path.
+            scrubbed = tors.scrub_log_text(small_text, rules)
+            assert scrubbed != small_text
+            assert scrubbed.splitlines()[0] == expected_first_row
+            assert "opaque_tok0" not in scrubbed
+            assert "sk-live-0abcdef" not in scrubbed
+            assert "SECRETTOKENVALUE0" not in scrubbed
+            _assert_linear_pair(
+                lambda selected=rules: tors.scrub_log_text(small_text, selected),
+                lambda selected=rules: tors.scrub_log_text(large_text, selected),
+                factor=4,
+                label=label,
+            )
+
+    @pytest.mark.timing
+    def test_a_rejected_api_key_name_stays_linear(self) -> None:
+        """A name rejected by the left boundary (`my_api_key:`) is the cheap
+        path: each candidate must cost its own bytes, never a rescan of the
+        rest of the line."""
+        small_text = "my_api_key: " * 4_000
+        large_text = "my_api_key: " * 16_000
+        # Prove the corpus exercises the left-boundary rejection path rather
+        # than masking any header candidate.
+        assert tors.scrub_log_text(small_text, ["api_key_headers"]) == small_text
         _assert_linear_pair(
-            lambda: tors.scrub_log_text(small_text, ["auth_headers_extended"]),
-            lambda: tors.scrub_log_text(large_text, ["auth_headers_extended"]),
+            lambda: tors.scrub_log_text(small_text, ["api_key_headers"]),
+            lambda: tors.scrub_log_text(large_text, ["api_key_headers"]),
             factor=4,
-            label="the rejected-header-prefix pin",
+            label="the rejected api-key-name pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_rejected_header_prefix_stays_linear(self) -> None:
+        """A header name repeated with an empty value exercises the rejection
+        path: every `Authorization= &` candidate must cost its own bytes rather
+        than rescanning the rest of the line (8k -> 32k empty fields, 4x)."""
+        small_text = "Authorization= &" * 8_000
+        large_text = "Authorization= &" * 32_000
+        for rules, label in (
+            (["auth_headers_extended"], "the rejected-header-prefix pin"),
+            (["auth_headers_strict"], "the rejected-header-prefix strict pin"),
+        ):
+            # Prove the corpus really exercises rejection rather than letting
+            # one accepted prefix hide a rescan-free timing pass.
+            assert tors.scrub_log_text(small_text, rules) == small_text
+            _assert_linear_pair(
+                lambda selected=rules: tors.scrub_log_text(small_text, selected),
+                lambda selected=rules: tors.scrub_log_text(large_text, selected),
+                factor=4,
+                label=label,
+            )
+
+    @pytest.mark.timing
+    def test_strict_single_line_floods_stay_linear(self) -> None:
+        """Single-line adversarial floods for `auth_headers_strict` and
+        `bare_bearer_strict`: accepted-span header floods, unknown-scheme
+        `#auth-param` query floods, and repeated nested `Bearer Bearer` spans
+        must each visit every byte once without quadratic rescanning."""
+        auth_small = "Authorization: " * 8_000
+        auth_large = "Authorization: " * 32_000
+        assert (
+            tors.scrub_log_text(auth_small, ["auth_headers_strict"])
+            == ("Authorization: *** " * 4_000).rstrip()
+        )
+        _assert_linear_pair(
+            lambda: tors.scrub_log_text(auth_small, ["auth_headers_strict"]),
+            lambda: tors.scrub_log_text(auth_large, ["auth_headers_strict"]),
+            factor=4,
+            label="the strict single-line Authorization flood pin",
+        )
+
+        param_small = 'Authorization=Hawk id="a&b",mac="sec"&' * 4_000
+        param_large = 'Authorization=Hawk id="a&b",mac="sec"&' * 16_000
+        assert (
+            tors.scrub_log_text(param_small, ["auth_headers_strict"])
+            == "Authorization=***&" * 4_000
+        )
+        _assert_linear_pair(
+            lambda: tors.scrub_log_text(param_small, ["auth_headers_strict"]),
+            lambda: tors.scrub_log_text(param_large, ["auth_headers_strict"]),
+            factor=4,
+            label="the strict single-line unknown-scheme auth-param flood pin",
+        )
+
+        bearer_small = "Bearer Bearer 1234567890 " * 8_000
+        bearer_large = "Bearer Bearer 1234567890 " * 32_000
+        assert (
+            tors.scrub_log_text(bearer_small, ["bare_bearer_strict"])
+            == "Bearer Bearer *** " * 8_000
+        )
+        _assert_linear_pair(
+            lambda: tors.scrub_log_text(bearer_small, ["bare_bearer_strict"]),
+            lambda: tors.scrub_log_text(bearer_large, ["bare_bearer_strict"]),
+            factor=4,
+            label="the bare_bearer_strict single-line nested flood pin",
         )
 
     @pytest.mark.timing

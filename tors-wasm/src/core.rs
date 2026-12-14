@@ -98,7 +98,7 @@ fn parse_log_rules(rules_json: Option<&str>) -> Result<RuleSet, CoreError> {
         let rule = RuleSet::from_name(&name).ok_or_else(|| {
             CoreError::invalid_rule(format!(
                 "rules_json: unknown log rule {name:?}; expected one of ({})",
-                accepted(&scrub_impl::LOG_RULES_ALL_NAMES)
+                accepted(scrub_impl::LOG_RULES_ALL_NAMES)
             ))
         })?;
         set |= rule;
@@ -944,4 +944,24 @@ struct PiiReportWire {
 pub(crate) fn json_of<T: Serialize>(value: &T) -> Result<String, CoreError> {
     serde_json::to_string(value)
         .map_err(|err| CoreError::internal(format!("serializing the result failed: {err}")))
+}
+
+/// The closed HTTP authentication scheme table recognized by
+/// `auth_headers_extended` and `auth_headers_strict`, as a JSON array in the
+/// scanner's own canonical display casing and longest-first order.
+///
+/// Internal parity hook rather than package surface: the JavaScript suite
+/// compares the package's `AUTH_HEADER_SCHEMES` constant against this, so the
+/// TypeScript mirror cannot drift from the crate's table without a failure.
+pub(crate) fn auth_header_schemes_json() -> Result<String, CoreError> {
+    json_of(&scrub_impl::AUTH_HEADER_SCHEMES)
+}
+
+/// Every log-rule name in canonical preset order, as a JSON array.
+///
+/// Internal parity hook rather than package surface: the JavaScript suite
+/// compares the package's `LOG_RULES_ALL` constant against this, so the
+/// TypeScript mirror cannot drift from the crate's registry without a failure.
+pub(crate) fn log_rules_all_json() -> Result<String, CoreError> {
+    json_of(&scrub_impl::LOG_RULES_ALL_NAMES)
 }

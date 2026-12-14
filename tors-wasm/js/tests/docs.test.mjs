@@ -93,6 +93,12 @@ test("docs log-text opt-in lanes and their compiled builtins match runtime behav
     "Authorization: Basic ***",
   );
   assert.equal(
+    scrubLogText("Authorization: opaque_tok", ["auth_headers_strict"]),
+    "Authorization: ***",
+  );
+  assert.equal(scrubLogText("Bearer 1234567890", ["bare_bearer_strict"]), "Bearer ***");
+  assert.equal(scrubLogText("x-api-key: sk-live-1", ["api_key_headers"]), "x-api-key: ***");
+  assert.equal(
     scrubLogText("fetch postgres://worker@db:5432/p", ["uri_userinfo_passwordless"]),
     "fetch postgres://***@db:5432/p",
   );

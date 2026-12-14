@@ -281,6 +281,16 @@ def scrub_pii(
 # families (semver-visible); list names explicitly for stability.
 KEY_FAMILIES: tuple[str, ...]
 
+# The closed HTTP authentication scheme table recognized by
+# auth_headers_extended and auth_headers_strict, in canonical display casing
+# and longest-first scanner order (which is the order this tuple publishes).
+# Default auth_headers recognizes only Bearer, Token, and Basic. It is the
+# single source of the table every surface mirrors, so a caller can classify
+# an Authorization value exactly the way the scrub does instead of re-spelling
+# the list. The set grows on new schemes (semver-visible); compare ASCII
+# case-insensitively, since that is how the scanner matches.
+AUTH_HEADER_SCHEMES: tuple[str, ...]
+
 # The report twin of scrub_pii: the same scrub for the same arguments
 # (report["text"] == scrub_pii(...) byte-exact) plus the accounting --
 # per-rule counts plus per-family counts (lowercase family names,
@@ -425,18 +435,33 @@ def scrub_secrets_report(
 # escaped-quote frame guards, and a strong or hyphenated shape guard) and
 # the opt-in auth_headers_extended rule (Authorization,
 # Proxy-Authorization, and the flattened dump's proxy_authorization under the
-# closed 18-scheme table and the structural
+# closed AUTH_HEADER_SCHEMES table and the structural
 # RFC 9110 #auth-param / opaque-token value grammar, all four value
-# frames): every selected grammar scans the
+# frames), the opt-in auth_headers_strict rule (the same names and frames,
+# keeping known scheme prefixes while failing closed on nested schemes,
+# trailing suffixes, unknown-scheme #auth-param lists, and any value no
+# scheme vouches for, including an unrecognized scheme word, so
+# authorization: granted becomes authorization: ***), and the opt-in
+# bare_bearer_strict rule (the same boundaries and guards as bare_bearer, with
+# a six-byte floor plus one alphanumeric instead of the two shape guards;
+# prose tradeoff: Bearer credentials missing -> Bearer *** missing,
+# bearer authentication required -> bearer *** required): every selected grammar scans the
 # input and the union of their value spans is spliced, keeping the widest
 # selected span across the active lanes on overlapping matches while ensuring
 # a framed header value never hides a following bare-Bearer credential
 # (without touching log:auth_headers' pinned standalone contract). The opt-in
+# api_key_headers rule is its OWN pass, immediately after cookie_headers and
+# before oauth_tokens: it masks the six x-goog-api-key / x_goog_api_key /
+# x-api-key / x_api_key / api-key / api_key header values up to the strict
+# bare or quoted record boundary (preserving trailing logfmt fields and
+# following header anchors).
+# The opt-in
 # uri_query_creds_bare rule widens the same conninfo pass's query anchor to
 # byte 0, so an index-0 key=/token=/auth=/pw=/secret= masks too. "all" and
-# LOG_RULES_ALL add the six opt-in lanes: pem_key_truncated,
+# LOG_RULES_ALL add the nine opt-in lanes: pem_key_truncated,
 # uri_userinfo_full, bare_bearer, uri_query_creds_bare,
-# auth_headers_extended, and uri_userinfo_passwordless. A sequence selects
+# auth_headers_extended, uri_userinfo_passwordless, auth_headers_strict,
+# bare_bearer_strict, and api_key_headers. A sequence selects
 # exactly its names; [] is the
 # identity; duplicates dedupe. An unknown name raises ValueError naming
 # the accepted set; an unknown string preset raises ValueError naming the
@@ -455,7 +480,8 @@ def scrub_secrets_report(
 # Composition with scrub_secrets: a value that is exactly one
 # scrub_secrets correlation token (<head>~<digest>) is already the redacted
 # form, so every value-masking rule leaves it verbatim; a value holding a
-# token AND other material is still masked whole.
+# token AND other material is still masked. The strict header lanes keep a
+# leading token and its clean boundary while masking the remaining value.
 # A lone surrogate in text is neutralized 1:1 to U+FFFD (a match AROUND
 # it still scrubs; the output is valid UTF-8); a surrogate in rules= is
 # refused.
@@ -484,7 +510,8 @@ def scrub_log_text(
 # `rules="all"` (= LOG_RULES_ALL, which adds the opt-in
 # `pem_key_truncated` / `uri_userinfo_full` / `bare_bearer` /
 # `uri_query_creds_bare` / `auth_headers_extended` /
-# `uri_userinfo_passwordless` lanes)
+# `uri_userinfo_passwordless` / `auth_headers_strict` /
+# `bare_bearer_strict` / `api_key_headers` lanes)
 # select.
 # Passing a preset tuple back as `rules=` selects the same set.
 LOG_RULES_DEFAULT: tuple[LogRuleName, ...]
@@ -1099,12 +1126,15 @@ class CompiledRedactor:
     Scans run in a single pass without re-scanning replacements; when
     composing built-in ``log:*`` rules and fixed-point convergence is needed,
     use ``scrub_log_text`` directly. When staging rules across passes, place
-    credential rules (``log:bare_bearer``, ``log:auth_headers``,
-    ``log:auth_headers_extended``, and ``secret:*`` rules) in the same stage
+    credential rules (``log:bare_bearer``, ``log:bare_bearer_strict``,
+    ``log:auth_headers``, ``log:auth_headers_extended``,
+    ``log:auth_headers_strict``, ``log:api_key_headers``, and ``secret:*``
+    rules) in the same stage
     as, or an earlier stage than, ``pii:contact_phone``: ``pii:contact_phone``
     includes the ``+``-anchored international matcher, so running it in an
     earlier stage can split a ``b64token`` credential (leaving a trailing
-    suffix unredacted) or break ``log:auth_headers_extended``'s scheme-less
+    suffix unredacted) or break ``log:auth_headers_extended``'s and
+    ``log:auth_headers_strict``'s scheme-less
     opaque-token recognition (leaving the credential body exposed), whereas
     placing them in the same or an earlier stage masks the whole credential.
 

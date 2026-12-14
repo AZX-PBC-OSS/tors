@@ -44,12 +44,13 @@ What this gate pins, oracle-derived literal by literal:
   non-secret frame (header name, scheme, key, delimiter) and masks only the
   value; ``auth_headers`` runs before ``cookie_headers`` and ``jwt_tokens`` so
   ``Authorization: Bearer eyJ...`` keeps its frame, and ``cookie_headers``
-  masks cookie values whole before ``oauth_tokens``, ``jwt_tokens``, conninfo,
-  and ``secret_tokens``.
+  masks cookie values whole before ``api_key_headers``, ``oauth_tokens``,
+  ``jwt_tokens``, conninfo, and ``secret_tokens``.
 - auth_headers_extended (opt-in): ``Authorization`` and
-  ``Proxy-Authorization`` only, under the closed 18-scheme table (the 14 IANA
+  ``Proxy-Authorization`` only, under the closed scheme table (the 14 IANA
   HTTP Authentication Schemes plus ``Token``/``ApiKey``/``NTLM``/
-  ``AWS4-HMAC-SHA256``) and the structural RFC 9110 §11.4 value grammar: a
+  ``AWS4-HMAC-SHA256``; published as ``AUTH_HEADER_SCHEMES``) and the
+  structural RFC 9110 §11.4 value grammar: a
   known scheme plus horizontal whitespace, then either a comma-separated
   ``#auth-param`` list or a single token (``Basic abc==`` is never misread as
   a parameter list, ``ApiKey acct:secret123`` masks whole), or a scheme-less
@@ -58,6 +59,18 @@ What this gate pins, oracle-derived literal by literal:
   frames are honoured, the
   hyphen-prefixed header names are rejected, and an already-masked ``***``
   value is left alone.
+- auth_headers_strict (opt-in): the same names and frames, with the
+  scheme table as the only exemption. A known scheme keeps
+  ``auth_headers_extended``'s precise span; every value no scheme vouches for
+  fails closed to ``***``, so ``Authorization: opaque_tok``,
+  ``Authorization=opaque_tok``, ``{"authorization": "short_tok"}``, and
+  ``Authorization: CustomScheme secret-value`` all mask whole. An unknown
+  ``<word> ***`` gets no exemption either
+  (``Authorization: my_secret_token ***`` -> ``Authorization: ***``). A bare
+  value stops at the earliest strict terminator: a real or literal
+  ``\r``/``\n``, ``&``, an unquoted structural closer, a following ``name=``
+  field, or a trailing ``,``/``;`` at a record boundary. Disclosed tradeoff:
+  ``authorization: granted`` masks.
 - bare_bearer (opt-in): a token-shaped bare ``Bearer <token>`` span masks to
   ``Bearer ***``, covering the short and digit-free credentials
   ``auth_headers``' conservative bare-scheme guard spares. The wider shape is
@@ -84,6 +97,18 @@ What this gate pins, oracle-derived literal by literal:
   tradeoffs: a sentence-initial ``Bearer non-transferable`` masks, while
   lowercase prose (``bearer status-secret``) and a plain single word
   (``Bearer secretword``) do not.
+- bare_bearer_strict (opt-in): the same boundaries, guards, and frames, with
+  the shape predicate widened to ``len >= 6`` plus one ASCII alphanumeric, so
+  ``Bearer 1234567890`` and ``Bearer SECRETTOKENVALUE`` mask while
+  ``Bearer ------`` stays. A nested ``Bearer Bearer <token|***>`` masks the
+  inner token and keeps both scheme words. ``log:bare_bearer`` alone is
+  unchanged.
+- api_key_headers (opt-in): the six ``*api-key``/``api_key`` header names,
+  longest first and bounded away from identifier words and ``-``, behind
+  ``:`` or ``=`` in all four value frames. Every value masks whole (these
+  headers carry a bare credential with no scheme), an exact ``***`` and a
+  ``scrub_secrets`` correlation token stay, and the pass runs after
+  ``cookie_headers`` and before ``oauth_tokens`` in its own pass.
 - uri_query_creds / uri_query_creds_extended / uri_query_creds_bare /
   libpq_conninfo_creds: the
   shared and extended credential connection
@@ -110,9 +135,10 @@ What this gate pins, oracle-derived literal by literal:
 - canonical order: the rules apply the userinfo pass (widest mode when
   ``uri_userinfo_full`` is selected, or fused ``uri_userinfo`` +
   ``uri_userinfo_passwordless`` when both are selected) -> pg_detail_lines ->
-  the auth pass (``auth_headers``, ``bare_bearer``, and
-  ``auth_headers_extended`` scanned independently and combined by widest-span
-  overlap union) -> cookie_headers -> oauth_tokens ->
+  the auth pass (``auth_headers``, ``bare_bearer``, ``bare_bearer_strict``,
+  ``auth_headers_extended``, and ``auth_headers_strict`` scanned independently
+  and combined by widest-span overlap union) -> cookie_headers ->
+  api_key_headers -> oauth_tokens ->
   jwt_tokens -> presigned_url_sigs -> the
   conninfo pass (one pass under ``uri_query_creds``,
   ``uri_query_creds_extended``, ``uri_query_creds_bare``, and
@@ -122,9 +148,10 @@ What this gate pins, oracle-derived literal by literal:
   fail-closed escaped-DETAIL boundary so neither a password nor a DETAIL
   payload leaks), duplicates dedupe, caller order is irrelevant.
   ``rules=None`` is ``LOG_RULES_DEFAULT`` (eleven rules); ``LOG_RULES_ALL``
-  adds the six opt-in lanes: ``pem_key_truncated``, ``uri_userinfo_full``,
-  ``bare_bearer``, ``uri_query_creds_bare``, ``auth_headers_extended``, and
-  ``uri_userinfo_passwordless``.
+  adds the nine opt-in lanes: ``pem_key_truncated``, ``uri_userinfo_full``,
+  ``bare_bearer``, ``uri_query_creds_bare``, ``auth_headers_extended``,
+  ``uri_userinfo_passwordless``, ``auth_headers_strict``,
+  ``bare_bearer_strict``, and ``api_key_headers``.
 - identity return: ``scrub_log_text(s, rules) is s`` exactly when no rule
   fires in any round — including the ``***`` fixed points, where a rule
   fires but the spliced output equals the input: those return a fresh,
@@ -201,7 +228,10 @@ URI_QUERY_BARE = ["uri_query_creds_bare"]
 LIBPQ = ["libpq_conninfo_creds"]
 AUTH = ["auth_headers"]
 AUTH_EXTENDED = ["auth_headers_extended"]
+AUTH_STRICT = ["auth_headers_strict"]
 BARE_BEARER = ["bare_bearer"]
+BARE_BEARER_STRICT = ["bare_bearer_strict"]
+API_KEY = ["api_key_headers"]
 COOKIE = ["cookie_headers"]
 OAUTH = ["oauth_tokens"]
 JWT = ["jwt_tokens"]
@@ -1658,7 +1688,7 @@ class TestBareBearer:
                 "Authorization: Bearer *** ab1234",
                 "Authorization: Bearer Bearer ***",
                 "Authorization: Bearer *** ***",
-                "Authorization: Bearer *** ***",
+                "Authorization: Bearer ***",
                 "ab1234",
             ),
             (
@@ -1666,7 +1696,7 @@ class TestBareBearer:
                 "Authorization: Token *** status-secret",
                 "Authorization: Token Bearer ***",
                 "Authorization: Token *** ***",
-                "Authorization: Token *** ***",
+                "Authorization: Token ***",
                 "status-secret",
             ),
             (
@@ -1674,7 +1704,7 @@ class TestBareBearer:
                 "Authorization: Basic *** ab1234",
                 "Authorization: Basic Bearer ***",
                 "Authorization: Basic *** ***",
-                "Authorization: Basic *** ***",
+                "Authorization: Basic ***",
                 "ab1234",
             ),
             (
@@ -1682,7 +1712,7 @@ class TestBareBearer:
                 "Authorization: Bearer ***\tab1234",
                 "Authorization: Bearer Bearer\t***",
                 "Authorization: Bearer ***\t***",
-                "Authorization: Bearer ***\t***",
+                "Authorization: Bearer ***",
                 "ab1234",
             ),
             # A quoted value is one credential to the extended grammar, so
@@ -1709,7 +1739,7 @@ class TestBareBearer:
                 "Authorization: Bearer *** ab1234)",
                 "Authorization: Bearer (Bearer ***)",
                 "Authorization: Bearer *** ***)",
-                "Authorization: Bearer *** ***)",
+                "Authorization: Bearer ***",
                 "ab1234",
             ),
             (
@@ -1717,7 +1747,7 @@ class TestBareBearer:
                 "Authorization: Bearer *** Bearer ab1234",
                 "Authorization: Bearer Bearer Bearer ***",
                 "Authorization: Bearer *** Bearer ***",
-                "Authorization: Bearer *** Bearer ***",
+                "Authorization: Bearer ***",
                 "ab1234",
             ),
             (
@@ -2371,6 +2401,550 @@ class TestAuthHeadersExtended:
         assert scrub_log_text(once, AUTH_EXTENDED) == once
 
 
+class TestAuthHeadersStrict:
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            # A value no scheme vouches for fails closed to `***`.
+            ("Authorization: opaque_tok", "Authorization: ***"),
+            ("Authorization=opaque_tok", "Authorization=***"),
+            ("Authorization=opaque_tok&next=1", "Authorization=***&next=1"),
+            ('{"authorization": "short_tok"}', '{"authorization": "***"}'),
+            (r'"authorization": "short_tok"', r'"authorization": "***"'),
+            (
+                "Authorization: CustomScheme secret-value",
+                "Authorization: ***",
+            ),
+            ("Proxy-Authorization: opaque_tok", "Proxy-Authorization: ***"),
+            ("proxy_authorization=opaque_tok", "proxy_authorization=***"),
+            # The disclosed tradeoff: an unrecognized scheme word is credential
+            # material, so prose behind the header name masks too.
+            ("authorization: granted", "authorization: ***"),
+            # A known scheme keeps its scheme prefix and `#auth-param` / quoted
+            # spans, while bare non-parameter values fail closed on nested
+            # schemes and trailing suffix material.
+            (
+                "Authorization: Bearer abcdef123456",
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Digest username="Mufasa", realm="x"',
+                "Authorization: Digest ***",
+            ),
+            (
+                "Authorization: Bearer Bearer 1234567890",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer Bearer 1234567890 status=500",
+                "Authorization: Bearer *** status=500",
+            ),
+            (
+                "Authorization: Bearer abc status=500",
+                "Authorization: Bearer *** status=500",
+            ),
+            (
+                "Authorization: Bearer *** secretmaterial",
+                "Authorization: Bearer *** ***",
+            ),
+            (
+                "Authorization: Bearer github~abc1234def56 trailing",
+                "Authorization: Bearer github~abc1234def56 ***",
+            ),
+            # Unknown-scheme RFC 9110 `#auth-param` lists (quoted, comma-chained,
+            # or malformed/quote-desynced) fail closed whole to `***`, while
+            # bare-`=` fields still respect `&` outside quotes.
+            (
+                'Authorization: Hawk id="abc",mac="SECRETMARKER123"',
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: Signature keyId="k",signature="SECRETMARKER123"',
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: Hawk id=abc, mac=SECRETMARKER123",
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: CustomScheme token="SECRETMARKER123"',
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: Hawk id="abc",mac="SECRET" status=500',
+                "Authorization: *** status=500",
+            ),
+            (
+                'Authorization: Hawk id="unclosed,mac="SECRET',
+                "Authorization: ***",
+            ),
+            (
+                'Authorization=Hawk id="a&b",mac="SECRET"&next=1',
+                "Authorization=***&next=1",
+            ),
+            (
+                "Authorization: Hawk id=, mac=SECRETMARKER123",
+                "Authorization: ***",
+            ),
+            # A bare value stops at the next field, closer, or record end.
+            (
+                "Authorization: opaque_tok status=200",
+                "Authorization: *** status=200",
+            ),
+            (
+                "Authorization: opaque_tok status=500",
+                "Authorization: *** status=500",
+            ),
+            (
+                '{"msg": "failed Authorization: opaque_tok", "level": "INFO"}',
+                '{"msg": "failed Authorization: ***", "level": "INFO"}',
+            ),
+            ("Authorization: opaque_tok, next=1", "Authorization: ***, next=1"),
+            ("Authorization: opaque_tok)", "Authorization: ***)"),
+        ],
+    )
+    def test_unknown_scheme_values_fail_closed(self, text: str, expected: str) -> None:
+        assert scrub_log_text(text, AUTH_STRICT) == expected, text
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected, text
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Authorization: ***",
+            "Authorization: *** ***",
+            "Authorization: Bearer ***",
+            "Authorization: Bearer *** ***",
+            "Authorization:   ",
+            "Authorization:",
+            # A `scrub_secrets` correlation token is already redacted.
+            "Authorization: github~abc1234def56",
+            "Authorization: Bearer github~abc1234def56",
+            "Authorization: Bearer github~abc1234def56 ***",
+            "Authorization: github~abc1234def56  ",
+            "Authorization: \u00a0",
+            '{"authorization": "***"}',
+            '{"authorization": "github~abc1234def56"}',
+            '{"authorization": "   "}',
+            '{"authorization": "\u001c"}',
+        ],
+    )
+    def test_the_already_redacted_forms_are_fixed_points(self, text: str) -> None:
+        assert scrub_log_text(text, AUTH_STRICT) is text, text
+        assert reference_scrub_log_text(text, AUTH_STRICT) == text, text
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                "Authorization: opaque_tok\r\nNext: ok",
+                "Authorization: ***\r\nNext: ok",
+            ),
+            (
+                r"Authorization: opaque_tok\nNext: ok",
+                r"Authorization: ***\nNext: ok",
+            ),
+            ("Authorization: opaque_tok&next=1", "Authorization: ***&next=1"),
+            ("Authorization: opaque_tok] next", "Authorization: ***] next"),
+            (
+                "Authorization: opaque_tok status = 200",
+                "Authorization: *** status = 200",
+            ),
+            ("Authorization: opaque_tok; next=1", "Authorization: ***; next=1"),
+        ],
+        ids=["newline", "escaped-newline", "query", "closer", "field", "record-tail"],
+    )
+    def test_every_bare_value_terminator_preserves_the_following_record(
+        self, text: str, expected: str
+    ) -> None:
+        assert scrub_log_text(text, AUTH_STRICT) == expected
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                r'{"authorization": "short_tok"}',
+                r'{"authorization": "***"}',
+            ),
+            (
+                "curl -H 'Authorization: opaque_tok' https://x",
+                "curl -H 'Authorization: ***' https://x",
+            ),
+            (
+                '"Authorization": "unterminated\nNext: ok',
+                '"Authorization": "***\nNext: ok',
+            ),
+        ],
+        ids=["escaped-json", "wrapper", "unclosed"],
+    )
+    def test_opaque_values_fail_closed_in_every_quoted_frame(
+        self, text: str, expected: str
+    ) -> None:
+        assert scrub_log_text(text, AUTH_STRICT) == expected
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+
+    def test_a_leading_correlation_token_survives_masking_the_rest_of_the_value(self) -> None:
+        text = "Authorization: github~abc1234def56 trailing"
+
+        masked = scrub_log_text(text, AUTH_STRICT)
+
+        assert masked == "Authorization: github~abc1234def56 ***"
+        assert reference_scrub_log_text(text, AUTH_STRICT) == masked
+        assert scrub_log_text(masked, AUTH_STRICT) == masked
+
+    def test_an_unknown_opaque_scheme_word_gets_no_asterisk_exemption(self) -> None:
+        # The security case: `my_secret_token ***` is credential material, so
+        # the whole value masks rather than keeping the opaque word visible.
+        text = "Authorization: my_secret_token ***"
+        assert scrub_log_text(text, AUTH_STRICT) == "Authorization: ***"
+        assert reference_scrub_log_text(text, AUTH_STRICT) == "Authorization: ***"
+        assert scrub_log_text(text, AUTH_EXTENDED) == text
+
+    def test_the_lane_is_a_one_round_value_fixed_point(self) -> None:
+        for text in (
+            "Authorization: opaque_tok",
+            "Authorization: my_secret_token ***",
+            "Authorization: Bearer abcdef123456",
+            '{"authorization": "short_tok"}',
+        ):
+            once = scrub_log_text(text, AUTH_STRICT)
+            assert scrub_log_text(once, AUTH_STRICT) == once, text
+
+    def test_the_lane_widens_the_extended_lane_on_a_union(self) -> None:
+        # Selected together, both grammars scan and the widest span wins, so a
+        # value the extended lane spares still masks.
+        both = AUTH_STRICT + AUTH_EXTENDED
+        text = "Authorization: opaque_tok"
+        assert scrub_log_text(text, AUTH_EXTENDED) == text
+        assert scrub_log_text(text, both) == "Authorization: ***"
+        assert reference_scrub_log_text(text, both) == "Authorization: ***"
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ('Authorization: Bearer "eyJabc.eyJdef.sig"', "Authorization: Bearer ***"),
+            ('Authorization: Digest "abcdef123456"', "Authorization: Digest ***"),
+            ("Authorization: Bearer 'ab12'", "Authorization: Bearer ***"),
+            ('Authorization: Bearer "unclosed_secret', "Authorization: Bearer ***"),
+            (
+                'Authorization: Bearer "secret" status=500',
+                "Authorization: Bearer *** status=500",
+            ),
+            ('Authorization: Bearer " SECRETMARK42"', "Authorization: Bearer ***"),
+            ("Authorization: Bearer ' SECRETMARK42'", "Authorization: Bearer ***"),
+            (
+                'Authorization: Bearer " SECRETMARK42" status=500',
+                "Authorization: Bearer *** status=500",
+            ),
+            ("Authorization: Bearer ) SECRETMARK42", "Authorization: Bearer ***"),
+            ("Authorization: Bearer )abcdef123456", "Authorization: Bearer ***"),
+            ("Authorization: Bearer ]secret", "Authorization: Bearer ***"),
+            ("Authorization: Bearer }secret", "Authorization: Bearer ***"),
+            ("Authorization: Bearer >secret", "Authorization: Bearer ***"),
+            ("Authorization: Bearer &secret", "Authorization: Bearer ***"),
+            ("Authorization: )sk-live-1", "Authorization: ***"),
+            ('Authorization: Bearer *** "secret"', "Authorization: Bearer *** ***"),
+            ("Authorization: *** )secret", "Authorization: *** ***"),
+        ],
+    )
+    def test_leading_quoted_and_closer_led_values_mask_and_stay_fixed_points(
+        self, text: str, expected: str
+    ) -> None:
+        assert scrub_log_text(text, AUTH_STRICT) == expected, text
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected, text
+        assert scrub_log_text(text, LOG_RULES_ALL) == expected, text
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected, text
+        assert scrub_log_text(expected, AUTH_STRICT) is expected, expected
+        assert scrub_log_text(expected, LOG_RULES_ALL) == expected, expected
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Authorization: ",
+            "(Authorization: )",
+            "(Authorization: ) status=200",
+            "(Authorization: ) Cookie: sid=1",
+            "[Authorization: ]",
+            "{Authorization: }",
+            "<Authorization: >",
+            '{"msg": "Authorization: "}',
+            '{"msg": "Authorization: " }',
+            '{"msg": "Authorization: Bearer "}',
+            '{"msg": "failed Authorization: Bearer "}',
+            '{"msg": "Authorization: ", "next": 1}',
+            '{"msg": "failed Authorization: Bearer ", "next": 1}',
+            "Authorization=&next=1",
+            "Authorization=Bearer &next=1",
+            'Authorization: Bearer ""',
+            "Authorization: ***",
+            "Authorization: Bearer ***",
+            "Authorization: github~abc1234def56",
+        ],
+    )
+    def test_empty_value_frames_and_outer_closers_stay_unchanged(self, text: str) -> None:
+        assert scrub_log_text(text, AUTH_STRICT) is text, text
+        assert reference_scrub_log_text(text, AUTH_STRICT) == text, text
+
+    def test_empty_closer_frame_before_cookie_preserves_cookie_for_all(self) -> None:
+        text = "(Authorization: ) Cookie: sid=1"
+        expected = "(Authorization: ) Cookie: ***"
+        assert scrub_log_text(text, LOG_RULES_ALL) == expected
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
+
+    @pytest.mark.parametrize(
+        ("text", "expected_strict", "expected_all"),
+        [
+            (
+                "Authorization: opaque_tok;Set-Cookie: session=gHp4xQ2mN8;Path=/",
+                "Authorization: ***;Set-Cookie: session=gHp4xQ2mN8;Path=/",
+                "Authorization: ***;Set-Cookie: ***",
+            ),
+            (
+                "Authorization: opaque_tok;Cookie: session=gHp4xQ2mN8",
+                "Authorization: ***;Cookie: session=gHp4xQ2mN8",
+                "Authorization: ***;Cookie: ***",
+            ),
+            (
+                "Authorization: opaque_tok,Cookie: session=gHp4xQ2mN8",
+                "Authorization: ***,Cookie: session=gHp4xQ2mN8",
+                "Authorization: ***,Cookie: ***",
+            ),
+            (
+                "Authorization: opaque_tok|Cookie: session=gHp4xQ2mN8",
+                "Authorization: ***|Cookie: session=gHp4xQ2mN8",
+                "Authorization: ***|Cookie: ***",
+            ),
+            (
+                "Authorization: opaque_tok=Cookie: session=gHp4xQ2mN8",
+                "Authorization: ***=Cookie: session=gHp4xQ2mN8",
+                "Authorization: ***=Cookie: ***",
+            ),
+            (
+                "Authorization: opaque_tok\u00a0Cookie: session=gHp4xQ2mN8",
+                "Authorization: ***\u00a0Cookie: session=gHp4xQ2mN8",
+                "Authorization: ***\u00a0Cookie: ***",
+            ),
+            (
+                "Authorization=opaque_tok;Set-Cookie: session=gHp4xQ2mN8;Path=/",
+                "Authorization=***;Set-Cookie: session=gHp4xQ2mN8;Path=/",
+                "Authorization=***;Set-Cookie: ***",
+            ),
+            (
+                '{"msg":"hdr Authorization: opaque_tok;Set-Cookie: session=gHp4xQ2mN8;Path=/"}',
+                '{"msg":"hdr Authorization: ***;Set-Cookie: session=gHp4xQ2mN8;Path=/"}',
+                '{"msg":"hdr Authorization: ***;Set-Cookie: ***"}',
+            ),
+            (
+                "Authorization: opaque_tok Cookie: sid=abc123",
+                "Authorization: *** Cookie: sid=abc123",
+                "Authorization: *** Cookie: ***",
+            ),
+            (
+                "Authorization: opaque_tok -----BEGIN RSA PRIVATE KEY-----\nMIIB",
+                "Authorization: *** -----BEGIN RSA PRIVATE KEY-----\nMIIB",
+                "Authorization: *** ***",
+            ),
+            (
+                "Authorization: opaque_tok -----BEGIN PRIVATE KEY-----\n"
+                "MIIEvQIBADAN\n-----END PRIVATE KEY-----",
+                "Authorization: *** -----BEGIN PRIVATE KEY-----\n"
+                "MIIEvQIBADAN\n-----END PRIVATE KEY-----",
+                "Authorization: *** ***",
+            ),
+            (
+                "Authorization: opaque_tok;-----BEGIN RSA PRIVATE KEY-----\nMIIB",
+                "Authorization: ***;-----BEGIN RSA PRIVATE KEY-----\nMIIB",
+                "Authorization: ***;***",
+            ),
+            (
+                "Authorization: opaque_tok;x-api-key: sk-live-1",
+                "Authorization: ***;x-api-key: sk-live-1",
+                "Authorization: ***;x-api-key: ***",
+            ),
+        ],
+        ids=[
+            "semicolon-set-cookie",
+            "semicolon-cookie",
+            "comma-cookie",
+            "pipe-cookie",
+            "equals-cookie",
+            "nbsp-cookie",
+            "query-frame-semicolon-set-cookie",
+            "json-msg-semicolon-set-cookie",
+            "space-cookie",
+            "space-pem-truncated",
+            "space-pem-full-body",
+            "semicolon-pem-truncated",
+            "semicolon-api-key",
+        ],
+    )
+    def test_following_header_and_pem_anchors_survive_across_separators(
+        self, text: str, expected_strict: str, expected_all: str
+    ) -> None:
+        assert scrub_log_text(text, AUTH_STRICT) == expected_strict, text
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected_strict, text
+        assert scrub_log_text(text, LOG_RULES_ALL) == expected_all, text
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected_all, text
+
+    def test_non_anchor_commas_and_semicolons_still_mask_whole(self) -> None:
+        for text, expected in (
+            ("authorization=a,b;c", "authorization=***"),
+            ("Authorization: opaque_tok;v=2", "Authorization: ***"),
+        ):
+            assert scrub_log_text(text, AUTH_STRICT) == expected, text
+            assert reference_scrub_log_text(text, AUTH_STRICT) == expected, text
+
+
+class TestBareBearerStrict:
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("Bearer 1234567890", "Bearer ***"),
+            ("Bearer SECRETTOKENVALUE", "Bearer ***"),
+            ("Bearer abcdefghijklmnop", "Bearer ***"),
+            ("Bearer terser", "Bearer ***"),
+            ("Bearer 12345", "Bearer 12345"),
+            ("Bearer 123456", "Bearer ***"),
+            ("Bearer -----a", "Bearer ***"),
+            # The shape floor carries one alphanumeric byte, so a
+            # punctuation-only run stays visible.
+            ("Bearer ------", "Bearer ------"),
+            ("Bearer ......", "Bearer ......"),
+        ],
+    )
+    def test_uniform_credentials_mask_and_punctuation_stays(
+        self, text: str, expected: str
+    ) -> None:
+        assert scrub_log_text(text, BARE_BEARER_STRICT) == expected, text
+        assert reference_scrub_log_text(text, BARE_BEARER_STRICT) == expected, text
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            # A second `Bearer` is the inner token's scheme, not the credential.
+            ("Bearer Bearer 1234567890", "Bearer Bearer ***"),
+            ("Bearer bEaReR 1234567890", "Bearer bEaReR ***"),
+            ("Bearer Bearer ***", "Bearer Bearer ***"),
+        ],
+    )
+    def test_a_nested_scheme_keeps_its_word(self, text: str, expected: str) -> None:
+        assert scrub_log_text(text, BARE_BEARER_STRICT) == expected, text
+        assert reference_scrub_log_text(text, BARE_BEARER_STRICT) == expected, text
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # Every `bare_bearer` guard is reused verbatim.
+            "Bearer access_token= secret1234",
+            'Bearer realm= "admin"',
+            'WWW-Authenticate: Bearer realm="admin"',
+            "Bearer access_token: secret",
+            "Bearer Set-Cookie: sid=secret",
+            "bearer of bad news",
+        ],
+    )
+    def test_the_protocol_guards_and_prose_stay(self, text: str) -> None:
+        assert scrub_log_text(text, BARE_BEARER_STRICT) is text, text
+        assert reference_scrub_log_text(text, BARE_BEARER_STRICT) == text, text
+
+    def test_bare_bearer_alone_is_unchanged(self) -> None:
+        # The strict shape is a separate named rule, never a parameter of the
+        # pinned `log:bare_bearer` contract.
+        for text in ("Bearer 1234567890", "Bearer SECRETTOKENVALUE", "Bearer ------"):
+            assert reference_scrub_log_text(text, BARE_BEARER) == text, text
+            assert scrub_log_text(text, BARE_BEARER) is text, text
+        assert scrub_log_text("Bearer SECRETTOKENVALUE", BARE_BEARER_STRICT) == "Bearer ***"
+
+
+class TestApiKeyHeaders:
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("x-api-key: sk-example-token-value", "x-api-key: ***"),
+            ("x-goog-api-key: AIzaSyExampleTokenValue", "x-goog-api-key: ***"),
+            ("api-key: short_tok", "api-key: ***"),
+            ("X-API-KEY: short_tok", "X-API-KEY: ***"),
+            ("x_api_key=val&next=1", "x_api_key=***&next=1"),
+            ("api_key=val&next=1", "api_key=***&next=1"),
+            ("x_goog_api_key=val", "x_goog_api_key=***"),
+            (
+                '{"x-goog-api-key": "example-token-value"}',
+                '{"x-goog-api-key": "***"}',
+            ),
+            (
+                "curl -H 'x-api-key: abc123' https://x",
+                "curl -H 'x-api-key: ***' https://x",
+            ),
+            (
+                r'{"x-api-key": "abc123"}',
+                r'{"x-api-key": "***"}',
+            ),
+        ],
+    )
+    def test_every_spelling_and_frame_masks_its_value(
+        self, text: str, expected: str
+    ) -> None:
+        assert scrub_log_text(text, API_KEY) == expected, text
+        assert reference_scrub_log_text(text, API_KEY) == expected, text
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # The header-name left boundary: a name that is the tail of a
+            # longer one is not a frame.
+            "my_api_key: val",
+            "some-api-key: val",
+            "not_an_api_key=val",
+            "x-api-keys: val",
+        ],
+    )
+    def test_a_name_inside_a_longer_one_is_not_a_frame(self, text: str) -> None:
+        assert scrub_log_text(text, API_KEY) is text, text
+        assert reference_scrub_log_text(text, API_KEY) == text, text
+
+    def test_the_already_masked_forms_are_fixed_points(self) -> None:
+        for text in ("x-api-key: ***", "x-api-key: github~abc1234def56"):
+            assert scrub_log_text(text, API_KEY) is text, text
+            once = scrub_log_text(text, API_KEY)
+            assert scrub_log_text(once, API_KEY) == once
+
+    def test_a_leading_correlation_token_survives_masking_the_rest_of_the_value(self) -> None:
+        text = "x-api-key: github~abc1234def56 trailing"
+
+        masked = scrub_log_text(text, API_KEY)
+
+        assert masked == "x-api-key: github~abc1234def56 ***"
+        assert reference_scrub_log_text(text, API_KEY) == masked
+        assert scrub_log_text(masked, API_KEY) == masked
+
+    def test_the_cookie_lane_masks_whole_before_the_api_key_lane_runs(self) -> None:
+        # The pass placement is load-bearing: the cookie value masks whole
+        # first, so the api-key text inside it is never rescanned.
+        text = "Cookie: sid=1; x-api-key=secret"
+        assert scrub_log_text(text, COOKIE + API_KEY) == "Cookie: ***"
+        assert reference_scrub_log_text(text, COOKIE + API_KEY) == "Cookie: ***"
+        assert scrub_log_text(text, API_KEY) == "Cookie: sid=1; x-api-key=***"
+
+    def test_the_lane_stays_opt_in(self) -> None:
+        text = "x-api-key: sk-example-token-value"
+        assert scrub_log_text(text, LOG_RULES_DEFAULT) is text
+        assert scrub_log_text(text, LOG_RULES_ALL) == "x-api-key: ***"
+        assert scrub_log_text(text) is text
+
+    def test_closer_led_values_mask_and_empty_closer_frames_stay(self) -> None:
+        for text in ("x-api-key: )sk-live-1", "x-api-key: ) SECRETMARK42"):
+            assert scrub_log_text(text, API_KEY) == "x-api-key: ***", text
+            assert reference_scrub_log_text(text, API_KEY) == "x-api-key: ***", text
+            assert scrub_log_text(text, LOG_RULES_ALL) == "x-api-key: ***", text
+            assert reference_scrub_log_text(text, LOG_RULES_ALL) == "x-api-key: ***", text
+        masked = "x-api-key: ***"
+        assert scrub_log_text(masked, API_KEY) is masked
+        assert scrub_log_text(masked, LOG_RULES_ALL) == masked
+        for empty in ("(x-api-key: )", "(x-api-key: ) status=200", "x_api_key=&next=1"):
+            assert scrub_log_text(empty, API_KEY) is empty, empty
+            assert reference_scrub_log_text(empty, API_KEY) == empty, empty
+
+
 class TestCookieHeaders:
     @pytest.mark.parametrize(
         ("text", "expected"),
@@ -2696,10 +3270,51 @@ class TestOauthTokens:
         for text in [
             "?xaccess_token=v",
             "xaccess_token=v",
+            "my_access_token: ok",
             "?xclient_secret=v",
             "xclientAssertion=v",
+            r"Request(headers='ok\\naccess_token: ok')",
+            r"Request(headers='ok\\raccess_token: ok')",
+            r"Request(headers='ok\\taccess_token: ok')",
         ]:
             assert scrub_log_text(text, OAUTH) is text, text
+            assert scrub_log_text(text) is text, text
+            assert scrub_log_text(text, LOG_RULES_ALL) is text, text
+            assert reference_scrub_log_text(text, OAUTH) == text, text
+
+    @pytest.mark.parametrize(
+        ("text", "expected_default", "expected_all"),
+        [
+            (
+                r"Request(headers='Cookie: sid=1\naccess_token: SECRETMARK42')",
+                r"Request(headers='Cookie: ***\naccess_token: ***')",
+                r"Request(headers='Cookie: ***\naccess_token: ***')",
+            ),
+            (
+                r"Request(headers='Cookie: sid=1\raccess_token: SECRETMARK42')",
+                r"Request(headers='Cookie: ***\raccess_token: ***')",
+                r"Request(headers='Cookie: ***\raccess_token: ***')",
+            ),
+            (
+                r"Request(headers='ok\taccess_token: SECRETMARK42')",
+                r"Request(headers='ok\taccess_token: ***')",
+                r"Request(headers='ok\taccess_token: ***')",
+            ),
+            (
+                r"Authorization: opaque_tok\taccess_token: SECRETMARK42",
+                r"Authorization: opaque_tok\taccess_token: ***",
+                r"Authorization: ***\taccess_token: ***",
+            ),
+        ],
+        ids=["escaped-lf", "escaped-cr", "escaped-tab", "strict-anchor-tab"],
+    )
+    def test_escaped_line_breaks_and_tabs_open_an_oauth_key_boundary(
+        self, text: str, expected_default: str, expected_all: str
+    ) -> None:
+        assert scrub_log_text(text) == expected_default, text
+        assert reference_scrub_log_text(text) == expected_default, text
+        assert scrub_log_text(text, LOG_RULES_ALL) == expected_all, text
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected_all, text
 
     @pytest.mark.parametrize(
         ("text", "expected"),
@@ -3038,6 +3653,9 @@ class TestDefaultRuleSet:
             "uri_query_creds_bare",
             "auth_headers_extended",
             "uri_userinfo_passwordless",
+            "auth_headers_strict",
+            "bare_bearer_strict",
+            "api_key_headers",
         )
 
     def test_the_default_chain_runs_every_default_rule(self) -> None:
@@ -3139,6 +3757,30 @@ class TestProtocolComposition:
             ["auth_headers", "oauth_tokens", "presigned_url_sigs"]
         ):
             assert scrub_log_text(text, list(rules)) == canonical
+
+    def test_caller_order_is_irrelevant_for_the_strict_lanes(self) -> None:
+        # The three new opt-in names are spelled in the published tuple's order
+        # but applied in the chain's own slots, so every permutation must
+        # answer the same value.
+        names = ["auth_headers_strict", "bare_bearer_strict", "api_key_headers"]
+        text = (
+            "Authorization: opaque_tok\n"
+            "x-api-key: sk-live-123456\n"
+            "Bearer 1234567890"
+        )
+        canonical = scrub_log_text(text, names)
+        assert canonical == (
+            "Authorization: ***\nx-api-key: ***\nBearer ***"
+        )
+        for rules in itertools.permutations(names):
+            assert scrub_log_text(text, list(rules)) == canonical
+        # The cookie slot is order-independent too: the api-key pass always
+        # runs after the cookie pass, whatever order the caller names them.
+        for rules in itertools.permutations(["cookie_headers", "api_key_headers"]):
+            assert (
+                scrub_log_text("Cookie: sid=1; x-api-key=secret", list(rules))
+                == "Cookie: ***"
+            )
 
     def test_the_unified_secret_pass_is_a_fixed_point(self) -> None:
         once = scrub_log_text(
@@ -3926,7 +4568,8 @@ class TestRulesParameter:
             "'uri_query_creds_extended', 'libpq_conninfo_creds', "
             "'secret_tokens', 'pem_key_truncated', "
             "'uri_userinfo_full', 'bare_bearer', 'uri_query_creds_bare', "
-            "'auth_headers_extended', 'uri_userinfo_passwordless'), "
+            "'auth_headers_extended', 'uri_userinfo_passwordless', "
+            "'auth_headers_strict', 'bare_bearer_strict', 'api_key_headers'), "
             'not "uri_creds"'
         )
 

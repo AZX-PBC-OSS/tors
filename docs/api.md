@@ -1124,6 +1124,9 @@ def scrub_log_text(
             "uri_query_creds_bare",
             "auth_headers_extended",
             "uri_userinfo_passwordless",
+            "auth_headers_strict",
+            "bare_bearer_strict",
+            "api_key_headers",
         ]
     ]
     | None = None,
@@ -1136,10 +1139,18 @@ def scrub_log_text(
 #: The `rules=None` default: the eleven high-precision rules, in canonical
 #: pass order.
 tors.LOG_RULES_DEFAULT: tuple[str, ...]
-#: The default plus the six opt-in lanes: `pem_key_truncated`,
+#: The default plus the nine opt-in lanes: `pem_key_truncated`,
 #: `uri_userinfo_full`, `bare_bearer`, `uri_query_creds_bare`,
-#: `auth_headers_extended`, and `uri_userinfo_passwordless`.
+#: `auth_headers_extended`, `uri_userinfo_passwordless`,
+#: `auth_headers_strict`, `bare_bearer_strict`, and `api_key_headers`.
 tors.LOG_RULES_ALL: tuple[str, ...]
+#: The closed HTTP authentication scheme table recognized by
+#: `auth_headers_extended` and `auth_headers_strict`, in canonical display
+#: casing and longest-first scanner order (default `auth_headers` recognizes
+#: only `Bearer`, `Token`, and `Basic`). Compare ASCII case-insensitively,
+#: the way the scanner matches (`'bearer' in tors.AUTH_HEADER_SCHEMES` is
+#: `False`, while `authorization: bearer ...` still matches).
+tors.AUTH_HEADER_SCHEMES: tuple[str, ...]
 ```
 
 Named-rule log and exception-text scrubbing, linear scans + splice
@@ -1152,7 +1163,7 @@ harness that races tors against that reference (see
 [Design and scope](design.md) for why this is a *named-rule* surface
 rather than a pattern parameter).
 
-Seventeen names, one closed set:
+Twenty names, one closed set:
 
 - `uri_userinfo` — `scheme://user:password@host` becomes
   `scheme://user:***@host`: scheme and username preserved verbatim (including
@@ -1468,9 +1479,95 @@ Seventeen names, one closed set:
   remainder of the value masks; in a bare frame a trailing non-comma log
   field (`status=200`) stays. Header name and scheme are preserved and only
   the credential becomes `***`; an already-masked `***` value is left alone.
-  When the lane is selected alongside `auth_headers` and/or `bare_bearer`,
+  When the lane is selected alongside `auth_headers`, `bare_bearer`,
+  `bare_bearer_strict`, and/or `auth_headers_strict`,
   all selected grammars scan the input independently and the union of their
   value spans is spliced once. Part of `LOG_RULES_ALL`, never the default.
+- `auth_headers_strict` — the opt-in fail-closed auth-header lane.
+  It frames the same `Authorization`, `Proxy-Authorization`, and
+  `proxy_authorization` names in the same four framings as
+  `auth_headers_extended`. A value whose first word is in the closed
+  `tors.AUTH_HEADER_SCHEMES` table keeps its scheme prefix, reuses
+  `auth_headers_extended`'s quoted-frame and `#auth-param` spans, and
+  delegates bare non-parameter credentials to the strict bare scanner:
+  `Authorization: Bearer abcdef123456` becomes `Authorization: Bearer ***`,
+  `Authorization: Bearer Bearer 1234567890` becomes `Authorization: Bearer ***`,
+  `Authorization: Bearer *** secretmaterial` becomes
+  `Authorization: Bearer *** ***`, and
+  `Authorization: Bearer github~abc1234def56 trailing` becomes
+  `Authorization: Bearer github~abc1234def56 ***`, while
+  `Authorization: Bearer ***` and `Authorization: Bearer <head>~<12-hex>` stay
+  put. A value no scheme vouches for has no grammar that could tell credential
+  from prose, so the lane fails closed: `Authorization: opaque_tok` and
+  `Authorization: CustomScheme secret-value` become `Authorization: ***`,
+  `Authorization=opaque_tok` becomes `Authorization=***`, and
+  `{"authorization": "short_tok"}` becomes `{"authorization": "***"}`. On a
+  bare value, an unknown scheme token followed by a quoted, comma-chained, or
+  malformed/desynced RFC 9110 `#auth-param` list
+  (`Authorization: Hawk id="abc",mac="SECRET"`,
+  `Authorization: Hawk id=abc, mac=SECRET`,
+  `Authorization: CustomScheme token="SECRET"`, or
+  `Authorization: Hawk id="unclosed,mac="SECRET`) masks whole to `***`
+  (respecting bare-`=` `&` outside quotes), whereas a single unquoted
+  `name=value` with no comma preserves trailing logfmt fields
+  (`Authorization: opaque_tok status=500` becomes
+  `Authorization: *** status=500`). An unknown `<word> ***` gets no exemption
+  either, so `Authorization: my_secret_token ***` becomes `Authorization: ***`.
+  A bare non-parameter value runs to the earliest strict terminator: a real or
+  literal `\r`/`\n`, `&`, an unquoted structural closer
+  (`)` `]` `}` `>` `"` `'`), a following `name=` field, a known colon header
+  anchor (`Cookie:`, `Authorization:`, `x-api-key:`, etc.) or PEM
+  `-----BEGIN ` header, or a trailing `,`/`;` at a record boundary. A quoted
+  frame masks whole to its closer and fails closed to the line end when
+  unclosed; an empty or whitespace-only value is not a mask, and an
+  already-masked `***` or a `scrub_secrets` correlation token is left verbatim.
+  A leading redacted prefix at a clean boundary also survives while the
+  remaining value masks. Part of `LOG_RULES_ALL`, never the default.
+
+  > [!IMPORTANT]
+  > The disclosed tradeoff, accepted by opting in: an unrecognized scheme word
+  > is credential material, so prose behind the header name masks too.
+  > `authorization: granted` becomes `authorization: ***`. That is the
+  > fail-closed direction: the lane cannot tell `granted` from an opaque
+  > token, so it redacts rather than guesses.
+- `bare_bearer_strict` — the opt-in wide-shape bare-`Bearer` lane. It reuses
+  every boundary, guard, and frame rule of `bare_bearer` and replaces only
+  the token-shape predicate with a floor of six bytes plus one alphanumeric
+  byte, so a uniform credential masks:
+  `Bearer 1234567890`, `Bearer SECRETTOKENVALUE`, and
+  `Bearer abcdefghijklmnop` all become `Bearer ***`. A punctuation-only run
+  still fails the predicate, so `Bearer ------` and `Bearer ......` stay. A
+  second `Bearer` is a scheme introducing its own credential, so
+  `Bearer Bearer 1234567890` and `Bearer bEaReR 1234567890` become
+  `Bearer Bearer ***` and `Bearer bEaReR ***`. `log:bare_bearer` alone is
+  byte-for-byte unchanged. Part of `LOG_RULES_ALL`, never the default.
+
+  > [!IMPORTANT]
+  > The disclosed tradeoff, accepted by opting in: any plain word of six or
+  > more bytes after `Bearer` or `bearer` is masked as a credential, so
+  > English prose such as `Bearer credentials missing` becomes
+  > `Bearer *** missing` and `bearer authentication required` becomes
+  > `bearer *** required`.
+- `api_key_headers` — the opt-in API-key header lane. It frames the six
+  spellings `x-goog-api-key`, `x_goog_api_key`, `x-api-key`, `x_api_key`,
+  `api-key`, and `api_key` (longest first, ASCII case-insensitive, bounded
+  away from identifier words and `-` so `my_api_key:` and `some-api-key:`
+  stay untouched), behind `:` or `=`, in the same four framings as the auth
+  lanes, and masks the value up to the strict bare or quoted record boundary
+  the way `auth_headers_strict`'s scheme-less arm does (preserving trailing
+  logfmt fields and following header anchors), because these headers carry a
+  bare credential with no scheme at all: `x-api-key: sk-example-token-value`,
+  `x-goog-api-key: AIzaSyExampleTokenValue`,
+  `{"x-goog-api-key": "example-token-value"}`, `api-key: short_tok`, and
+  `x_api_key=val&next=1` each mask their own value, becoming
+  `x-api-key: ***`, `x-goog-api-key: ***`,
+  `{"x-goog-api-key": "***"}`, `api-key: ***`, and
+  `x_api_key=***&next=1`. An exact
+  `***` and a `scrub_secrets` correlation token are preserved in one pass.
+  The pass runs immediately after `cookie_headers` and before
+  `oauth_tokens`, so `Cookie: sid=1; x-api-key=secret` masks its whole
+  cookie value and never rescans the masked text. Part of `LOG_RULES_ALL`,
+  never the default.
 - `cookie_headers` — HTTP `Cookie` and `Set-Cookie` headers (ASCII
   case-insensitive, bounded away from identifier words and `-` so
   `my-cookie:`, `X-Cookie:`, and `accept_cookie:` stay untouched), across
@@ -1495,8 +1592,8 @@ Seventeen names, one closed set:
   `{"cookie": "enabled"}`) and keep masked output a strict 1-round fixed
   point (`Cookie: ***`), the value must begin with an RFC 6265
   `<cookie-name>=` token (`[A-Za-z0-9_.\-$~+]+=`). Runs immediately after
-  `auth_headers` so cookie values mask whole before `oauth_tokens`,
-  `jwt_tokens`, conninfo, and `secret_tokens`.
+  `auth_headers` so cookie values mask whole before `api_key_headers`,
+  `oauth_tokens`, `jwt_tokens`, conninfo, and `secret_tokens`.
 - `oauth_tokens` — RFC 6749's `access_token` and `refresh_token`, OpenID
   Connect's `id_token`, RFC 6749 §2.3.1's `client_secret`, RFC 7523 §2.2's
   `client_assertion`, and the camelCase JSON spellings of each
@@ -1546,9 +1643,11 @@ Seventeen names, one closed set:
 order: `uri_userinfo` (the widest mode `uri_userinfo_full` when that opt-in
 lane is selected; `uri_userinfo` and `uri_userinfo_passwordless` fused into
 one stage when both are selected) → `pg_detail_lines` → `auth_headers`
-(combined with the opt-in `bare_bearer` and `auth_headers_extended` scans by
-overlap union when selected) →
-`cookie_headers` → `oauth_tokens` → `jwt_tokens` → `presigned_url_sigs` →
+(combined with the opt-in `bare_bearer`, `bare_bearer_strict`,
+`auth_headers_extended`, and `auth_headers_strict` scans by overlap union when
+selected) →
+`cookie_headers` → `api_key_headers` → `oauth_tokens` → `jwt_tokens` →
+`presigned_url_sigs` →
 the conninfo credential pass → the unified secret pass, each
 rule a whole pass over the current text before the next begins (`uri_userinfo`
 runs before `pg_detail_lines` with an unconditional fail-closed boundary for
@@ -1597,9 +1696,10 @@ anchor, `libpq_conninfo_creds` the libpq/env keyword lookbehind over the shared
 six); any selection of them — including the default chain — runs the
 combined pass ONCE, each `=` matched against the widest key set its
 anchor selects, never two sequential substitutions. `tors.LOG_RULES_ALL`
-and its string spelling `rules="all"` add the six opt-in lanes:
+and its string spelling `rules="all"` add the nine opt-in lanes:
 `pem_key_truncated`, `uri_userinfo_full`, `bare_bearer`,
-`uri_query_creds_bare`, `auth_headers_extended`, and
+`bare_bearer_strict`, `uri_query_creds_bare`, `auth_headers_extended`,
+`auth_headers_strict`, `api_key_headers`, and
 `uri_userinfo_passwordless`; `rules=[]` applies no rules (the original
 object for
 surrogate-free input).
@@ -1687,6 +1787,12 @@ tors.scrub_log_text(
 # "connect postgres://***@db.internal:5432/prod"  (the opt-in widest mode)
 tors.scrub_log_text("retry with Bearer status-secret", ["bare_bearer"])
 # "retry with Bearer ***"  (the opt-in bare-token lane)
+tors.scrub_log_text("Bearer 1234567890", ["bare_bearer_strict"])
+# "Bearer ***"  (the opt-in strict bare-token lane)
+tors.scrub_log_text("Authorization: opaque_tok", ["auth_headers_strict"])
+# "Authorization: ***"  (an unknown scheme fails closed)
+tors.scrub_log_text("x-api-key: sk-live-1", ["api_key_headers"])
+# "x-api-key: ***"  (the opt-in API-key header lane)
 tors.scrub_log_text("Bearer status-secret", "all")
 # "Bearer ***"  (the string preset spelling of tors.LOG_RULES_ALL)
 tors.scrub_log_text('Bearer access_token="my-real-oauth-secret-value"', "all")
@@ -4545,7 +4651,8 @@ warden.scrub("https://user:pass@host/v1/file.py")
 Order the stages so a broad rule cannot eat what a later, more
 specific one needs: stage *n* scans stage *n-1*'s output, replacement
 included. When combining credential rules (`log:bare_bearer`,
-`log:auth_headers`, `log:auth_headers_extended`, and `secret:*` rules) with
+`log:bare_bearer_strict`, `log:auth_headers`, `log:auth_headers_extended`,
+`log:auth_headers_strict`, `log:api_key_headers`, and `secret:*` rules) with
 `pii:contact_phone`, place the credential rules in the **same stage as, or an
 earlier stage than**, `pii:contact_phone`:
 
@@ -4567,11 +4674,13 @@ Even though domestic `contact_phone` leaves bare digit runs intact,
 `pii:contact_phone` also includes the `+`-anchored international matcher
 (`\+\d[\d\-. ()]{6,}\d`), and `+` is a valid `b64token` character. If
 `pii:contact_phone` runs in an earlier stage than `log:bare_bearer`,
-`log:auth_headers`, or `log:auth_headers_extended` with the default `***`
+`log:bare_bearer_strict`, `log:auth_headers`, `log:auth_headers_extended`, or
+`log:auth_headers_strict` with the default `***`
 replacement, the phone replacement can either split a `b64token` credential
 such as `Bearer abc+4155552671xyz` (or a formatted phone-shaped run such as
 `Bearer opaque-token-415-555-2671abcdef`) and leave a trailing suffix (`xyz`)
-unredacted, or break `log:auth_headers_extended`'s scheme-less opaque-token
+unredacted, or break `log:auth_headers_extended`'s and
+`log:auth_headers_strict`'s scheme-less opaque-token
 recognition so the credential body stays exposed (turning
 `authorization=abcdefghijkl+4155552671` into
 `authorization=abcdefghijkl***` or
@@ -11237,7 +11346,7 @@ length/uniqueness/subset algebra that makes the family coherent
 and is held to `tors.__all__` by the same drift guard as every function
 (tests/test_pyi_drift.py).
 
-## Module data: `tors.CHARSET_B62` / `tors.CHARSET_B64URL` / `tors.CHARSET_HEX_LOWER` / `tors.CHARSET_HEX_MIXED` / `tors.CHARSET_HEX_UPPER` / `tors.KEY_FAMILIES` / `tors.PII_RULES_*` / `tors.SECRET_RULES_*` / `tors.LOG_RULES_*`
+## Module data: `tors.CHARSET_B62` / `tors.CHARSET_B64URL` / `tors.CHARSET_HEX_LOWER` / `tors.CHARSET_HEX_MIXED` / `tors.CHARSET_HEX_UPPER` / `tors.KEY_FAMILIES` / `tors.AUTH_HEADER_SCHEMES` / `tors.PII_RULES_*` / `tors.SECRET_RULES_*` / `tors.LOG_RULES_*`
 
 ```python
 tors.CHARSET_B62: str
@@ -11246,6 +11355,7 @@ tors.CHARSET_HEX_LOWER: str
 tors.CHARSET_HEX_MIXED: str
 tors.CHARSET_HEX_UPPER: str
 tors.KEY_FAMILIES: tuple[str, ...]
+tors.AUTH_HEADER_SCHEMES: tuple[str, ...]
 tors.PII_RULES_DEFAULT: tuple[PiiRuleName, ...]
 tors.PII_RULES_STRUCTURED: tuple[PiiRuleName, ...]
 tors.PII_RULES_ALL: tuple[PiiRuleName, ...]
@@ -11255,9 +11365,11 @@ tors.LOG_RULES_DEFAULT: tuple[LogRuleName, ...]
 tors.LOG_RULES_ALL: tuple[LogRuleName, ...]
 ```
 
-Thirteen published module data constants: the five pinned alphabets the
+Fourteen published module data constants: the five pinned alphabets the
 batch validators consume, the canonical key-family tuple the credential
-scrubber consumes, and the seven rule presets documented under
+scrubber consumes, the closed HTTP authentication scheme table
+(`AUTH_HEADER_SCHEMES`) documented under `scrub_log_text`, and the seven
+rule presets documented under
 `scrub_pii` (`PII_RULES_DEFAULT`, `PII_RULES_STRUCTURED`,
 `PII_RULES_ALL`), `scrub_secrets` (`SECRET_RULES_DEFAULT`,
 `SECRET_RULES_ALL`), and `scrub_log_text` (`LOG_RULES_DEFAULT`,
@@ -11271,7 +11383,7 @@ transcription risk of re-spelling a 62-character alphabet (a wrong
 closed family set by hand, at every call site. Being data, they carry
 no argument contract, no GIL story (nothing runs), and no `tors.aio`
 twin (`aio` wraps functions; a constant read is not a call to hide).
-All thirteen sit in `tors.__all__`, and the stub is held to it by the same
+All fourteen sit in `tors.__all__`, and the stub is held to it by the same
 drift guard as every function (`tests/test_pyi_drift.py`).
 
 The five alphabets are plain `str` literals defined in the package's
