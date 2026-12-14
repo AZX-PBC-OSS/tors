@@ -2617,10 +2617,16 @@ tors.b64_encode_bytes(b"foob", padding=False)
 
 ```python
 def b64_decode(
-    s: str, *, validate: bool = True, urlsafe: bool = False, padding: bool = True
+    s: str,
+    *,
+    validate: bool = True,
+    urlsafe: bool = False,
+    padding: bool = True,
+    strict_padding_bits: bool = False,
 ) -> bytes: ...
 ```
 
+By default (`strict_padding_bits=False`, standard alphabet, required padding),
 `base64.b64decode(s, validate=...)` over ASCII strings: same decoded bytes, same
 raised exception (the real `binascii.Error`, so `except binascii.Error` and
 `except ValueError` both keep working), same messages, including all five strict-mode
@@ -2656,10 +2662,34 @@ has no padding switch on `base64.b64decode`, Python 3.15's
 `base64.b64decode(..., padded=False)` forbids padding altogether (raising on `"Zg=="`)
 whereas tors's `padding=False` accepts both canonical padded and wholly unpadded tails,
 and the stdlib's `urlsafe_b64decode` is only a lenient translated-alphabet wrapper.
-The two decoding axes are therefore pinned by RFC 4648 vectors, round-trip symmetry, and
+These two decoding axes are therefore pinned by RFC 4648 vectors, round-trip symmetry, and
 cross-alphabet rejection rather than the row-for-row stdlib comparison the default
 spelling has; the four `(urlsafe, padding)` combinations each round-trip their own
 encoder output.
+
+`strict_padding_bits=True` additionally requires RFC 4648 §3.5's unused trailing bits in
+the final symbol to be zero, raising the same real `binascii.Error` as every other decode
+error, with the message `Incorrect padding` (so `except ValueError` catches it too):
+
+```python
+tors.b64_decode("Zg==", strict_padding_bits=True)
+# b'f'
+tors.b64_decode("Zh==", strict_padding_bits=True)
+# Traceback (most recent call last):
+# binascii.Error: Incorrect padding
+```
+
+The rule covers both tail lengths (four unused bits in a 2-symbol tail, two in a
+3-symbol tail) and the unpadded tails `padding=False` accepts (`"Zg"` passes, `"Zh"`
+raises), in both alphabets. It is orthogonal to `validate`: a line-wrapped canonical
+input such as `"Zg==\n"` still decodes in lenient mode, while its non-canonical twin
+`"Zh==\n"` is rejected at the pad that completes the quantum, and `"Zh==Zg=="` is
+rejected the same way rather than folding the non-canonical bits into the next byte.
+Canonicality is checked at the completing pad before later input is classified, so under
+`strict_padding_bits=True` inputs such as `"Zh==Z"`, `"Zh==\n"`, and `"Zh==="` raise
+`Incorrect padding` instead of trailing-input errors. The
+default `False` keeps the shipped behavior, where the non-canonical spelling decodes
+exactly as `base64.b64decode` decodes it.
 
 **Async**: `await tors.aio.b64_decode(...)` runs this under `asyncio.to_thread` (see [Async use](async.md)).
 

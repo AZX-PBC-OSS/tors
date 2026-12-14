@@ -15,6 +15,7 @@ commit.
 
 from __future__ import annotations
 
+import binascii
 import time
 import uuid as stdlib_uuid
 
@@ -599,9 +600,9 @@ class TestApiReferenceExamples:
 
     def test_b64_codec_examples(self) -> None:
         # docs/api.md's b64_encode_bytes and b64_decode sections: the four
-        # encode modes' literals and the three decode-mode literals the
-        # sections show, pinned byte-exact. The default-mode literals are
-        # the unchanged stdlib parity spellings.
+        # encode modes' literals, the three decode-mode literals, and the
+        # strict-padding-bits pair the sections show, pinned byte-exact. The
+        # default-mode literals are the unchanged stdlib parity spellings.
         assert tors.b64_encode_bytes(b"foob") == "Zm9vYg=="
         assert tors.b64_encode_bytes(b"foob", padding=False) == "Zm9vYg"
         assert tors.b64_encode_bytes(b"\xfb\xff\xbf") == "+/+/"
@@ -609,6 +610,9 @@ class TestApiReferenceExamples:
         assert tors.b64_decode("Zm9vYg", padding=False) == b"foob"
         assert tors.b64_decode("Zg", padding=False) == b"f"
         assert tors.b64_decode("-_8", urlsafe=True, padding=False) == b"\xfb\xff"
+        assert tors.b64_decode("Zg==", strict_padding_bits=True) == b"f"
+        with pytest.raises(binascii.Error, match="Incorrect padding"):
+            tors.b64_decode("Zh==", strict_padding_bits=True)
 
     def test_strip_unstorable_examples(self) -> None:
         # docs/api.md's strip_unstorable section, pinned byte-exact: the

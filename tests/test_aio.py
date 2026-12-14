@@ -33,6 +33,7 @@ What this gate pins:
 from __future__ import annotations
 
 import asyncio
+import binascii
 import inspect
 import time
 from pathlib import Path
@@ -233,6 +234,7 @@ class TestAwaitCorrectness:
             ("b64_encode_bytes", (b"\xfb\xff\xbf",), {"urlsafe": True, "padding": False}),
             ("b64_decode", ("aGVsbG8gd29ybGQ=",), {}),
             ("b64_decode", ("-_-_",), {"urlsafe": True, "padding": False}),
+            ("b64_decode", ("Zg==",), {"strict_padding_bits": True}),
             ("truncate_ellipsis", ("hello world", 6), {}),
             ("truncate_suffix_to_bounds", ("cats are cute", 9), {}),
             ("truncate_suffix_to_bounds", ("One. Two. Three.", 12), {"boundary": "sentence"}),
@@ -325,6 +327,13 @@ class TestAwaitCorrectness:
         async def run() -> None:
             with pytest.raises(UnicodeDecodeError, match="truncated data"):
                 await tors.aio.decode_auto(b"\xff\xfe\x00\x00A\x00\x00\x00B")
+
+        asyncio.run(run())
+
+    def test_awaiting_b64_decode_propagates_the_strict_padding_bits_error(self) -> None:
+        async def run() -> None:
+            with pytest.raises(binascii.Error, match="Incorrect padding"):
+                await tors.aio.b64_decode("Zh==", strict_padding_bits=True)
 
         asyncio.run(run())
 

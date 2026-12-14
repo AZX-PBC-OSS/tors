@@ -18,7 +18,12 @@
 //! accept a wholly unpadded final quad). [`EncodeOptions::default`] and
 //! [`DecodeOptions::default`] reproduce [`encode`] and [`decode`] exactly, so
 //! the original pair is a spelling of the defaulted options, not a second
-//! implementation. The stdlib is the encode-side oracle in all four modes
+//! implementation. `DecodeOptions::strict_padding_bits` adds RFC 4648 §3.5's
+//! canonical-final-symbol rule on top of those axes (the unused low bits of a
+//! 2- or 3-symbol final quantum must be zero); it is off by default because
+//! CPython's `binascii.a2b_base64`, whose behavior `decode` pins, accepts the
+//! non-canonical spelling.
+//! The stdlib is the encode-side oracle in all four modes
 //! (`base64.b64encode` / `base64.urlsafe_b64encode`, with the trailing `=`
 //! stripped for the unpadded spelling); on the decode side, Python 3.12-3.14
 //! has no padding switch on `base64.b64decode`, Python 3.15's
@@ -79,10 +84,10 @@
 //! (`InvalidLastSymbol`), which CPython accepts, and its error taxonomy does
 //! not map onto CPython's strict messages.
 //!
-//! Pure Rust, no pyo3 types: the criterion bench (benches/bytes.rs) drives this
-//! path directly; the pyo3 wrapper in `lib.rs` adds only the argument borrow,
-//! the ASCII/surrogate argument-boundary checks, and the return marshalling
-//! (see the crate GIL model there).
+//! Pure Rust, no pyo3 types: the criterion benches (benches/bytes.rs and
+//! benches/text.rs) drive this path directly; the pyo3 wrapper in `lib.rs`
+//! adds only the argument borrow, the ASCII/surrogate argument-boundary checks,
+//! and the return marshalling (see the crate GIL model there).
 
 use base64::Engine;
 
@@ -158,6 +163,18 @@ pub struct DecodeOptions {
     pub alphabet: Alphabet,
     /// Whether the canonical `=` padding is required.
     pub padding: DecodePadding,
+    /// Require RFC 4648 §3.5's unused trailing bits to be zero: reject a
+    /// non-canonical final symbol (`"Zh=="`, `"Zm9="`, `"Zh"`) with
+    /// [`DecodeError::IncorrectPadding`] instead of decoding it, and reject a
+    /// padded quantum mid-stream the same way (lenient mode resumes the quad,
+    /// so `"Zh==Zg=="` would otherwise consume the non-canonical bits as
+    /// data). Canonicality is checked at the completing pad before later input
+    /// is classified, so with `strict_padding_bits = true` inputs like
+    /// `"Zh==Z"`, `"Zh==\n"`, and `"Zh==="` return
+    /// [`DecodeError::IncorrectPadding`] (`"Incorrect padding"`) instead of
+    /// trailing-input errors. Off by default, matching the stdlib's acceptance
+    /// of the non-canonical spelling.
+    pub strict_padding_bits: bool,
 }
 
 impl Default for DecodeOptions {
@@ -166,6 +183,7 @@ impl Default for DecodeOptions {
             strict: true,
             alphabet: Alphabet::Standard,
             padding: DecodePadding::Required,
+            strict_padding_bits: false,
         }
     }
 }
@@ -304,6 +322,7 @@ pub fn decode_with_options(s: &str, options: DecodeOptions) -> Result<Vec<u8>, D
         Alphabet::UrlSafe => &A2B_URLSAFE_TABLE,
     };
     let strict = options.strict;
+    let strict_padding_bits = options.strict_padding_bits;
     let mut out: Vec<u8> = Vec::with_capacity(ascii.len() / 4 * 3 + 3);
     let mut quad_pos: usize = 0;
     let mut leftchar: u8 = 0;
@@ -316,7 +335,15 @@ pub fn decode_with_options(s: &str, options: DecodeOptions) -> Result<Vec<u8>, D
         if ch == b'=' {
             pads += 1;
             if quad_pos >= 2 && quad_pos + pads <= 4 {
-                // A pad completing the current quad (positions 2/3).
+                // A pad completing the current quad (positions 2/3). The
+                // unused low bits of that final symbol must be zero under
+                // RFC 4648 §3.5. Checked at the completing pad rather than
+                // only at end of input because lenient mode resumes the quad
+                // with later data (`"Zh==Zg=="`), which would otherwise fold
+                // the non-canonical bits into the next byte.
+                if quad_pos + pads == 4 && strict_padding_bits && leftchar != 0 {
+                    return Err(DecodeError::IncorrectPadding);
+                }
                 continue;
             }
             // RFC 4648 §3.3: a pad before the end of the encoded data and
@@ -387,6 +414,14 @@ pub fn decode_with_options(s: &str, options: DecodeOptions) -> Result<Vec<u8>, D
         // (complete quads × 4 + 1), exactly as CPython's PyErr_Format
         // argument does.
         return Err(DecodeError::InvalidCharCount(out.len() / 3 * 4 + 1));
+    }
+    if strict_padding_bits && leftchar != 0 {
+        // The accepted unpadded tail (`DecodePadding::Optional`, `"Zh"`) is
+        // still a final quantum under RFC 4648 §3.5; a padded tail was
+        // checked at its completing pad above, and `quad_pos == 1` returned as
+        // the count error, where `leftchar` holds a whole symbol rather than
+        // unused bits.
+        return Err(DecodeError::IncorrectPadding);
     }
     if quad_pos != 0 && quad_pos + pads < 4 {
         // Quad positions 2/3 whose pads do not complete the quad: an
@@ -853,6 +888,253 @@ mod tests {
         );
     }
 
+    // --- RFC 4648 §3.5: canonical final-symbol padding bits ---
+
+    /// The base64 crate's answer for the same decode mode, used as the oracle
+    /// for the strict-padding-bits flag.
+    ///
+    /// `Required` accepts only the fully padded spelling, so the padded-only
+    /// engine is the exact oracle. `Optional` accepts either spelling, so the
+    /// padded-only then unpadded-only engine is tried in turn. (The crate's
+    /// `PAD_INDIFFERENT` engines are *not* this oracle: they also tolerate the
+    /// partial padding tors rejects, such as `"AA="`.)
+    fn base64_crate_decode(
+        s: &str,
+        options: DecodeOptions,
+    ) -> Result<Vec<u8>, base64::DecodeError> {
+        use base64::engine::general_purpose::{
+            STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD,
+        };
+        let (padded, unpadded) = match options.alphabet {
+            Alphabet::Standard => (&STANDARD, &STANDARD_NO_PAD),
+            Alphabet::UrlSafe => (&URL_SAFE, &URL_SAFE_NO_PAD),
+        };
+        match options.padding {
+            DecodePadding::Required => padded.decode(s),
+            DecodePadding::Optional => padded.decode(s).or_else(|_| unpadded.decode(s)),
+        }
+    }
+
+    /// Ok/Err agreement over arbitrary shapes: both decoders reject malformed
+    /// input for their own reasons, so only the acceptance set and the decoded
+    /// bytes are compared.
+    fn assert_strict_bits_parity(s: &str, options: DecodeOptions) {
+        let ours = decode_with_options(s, options);
+        let theirs = base64_crate_decode(s, options);
+        match (ours, theirs) {
+            (Ok(decoded), Ok(oracle_decoded)) => assert_eq!(
+                decoded, oracle_decoded,
+                "decoded bytes disagree with the base64 crate for {s:?}"
+            ),
+            (Err(_), Err(_)) => {}
+            (ours, theirs) => panic!(
+                "strict_padding_bits disagrees with the base64 crate for {s:?}: \
+                 tors={ours:?} base64={theirs:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn strict_padding_bits_agrees_with_the_base64_crate_for_every_final_symbol() {
+        // A canonical prefix per tail length: `Z` leaves 4 unused bits in the
+        // second symbol, `Zm` leaves 2 in the third. Each of the alphabet's 64
+        // members then fills the symbol that carries those bits, so every
+        // canonical and non-canonical final symbol is exercised on the only
+        // shapes where a rejection can mean nothing but non-zero trailing
+        // bits.
+        let shapes: &[(&str, &str)] = &[("Z", "=="), ("Zm", "=")];
+        for &(symbols, alphabet) in &[
+            (STANDARD_ALPHABET, Alphabet::Standard),
+            (URL_SAFE_ALPHABET, Alphabet::UrlSafe),
+        ] {
+            for &symbol in symbols.iter() {
+                let symbol = char::from(symbol);
+                for &(prefix, suffix) in shapes {
+                    let padded = format!("{prefix}{symbol}{suffix}");
+                    let unpadded = format!("{prefix}{symbol}");
+                    let required = DecodeOptions {
+                        alphabet,
+                        padding: DecodePadding::Required,
+                        strict_padding_bits: true,
+                        ..DecodeOptions::default()
+                    };
+                    assert_eq!(
+                        decode_with_options(&padded, required),
+                        base64_crate_decode(&padded, required)
+                            .map_err(|_| DecodeError::IncorrectPadding),
+                        "for {padded:?}"
+                    );
+                    let optional = DecodeOptions {
+                        padding: DecodePadding::Optional,
+                        ..required
+                    };
+                    for shape in [&padded, &unpadded] {
+                        assert_eq!(
+                            decode_with_options(shape, optional),
+                            base64_crate_decode(shape, optional)
+                                .map_err(|_| DecodeError::IncorrectPadding),
+                            "for {shape:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strict_padding_bits_rejects_the_non_canonical_spelling_in_every_mode() {
+        // (canonical, its non-canonical twin, alphabet, padding mode): every
+        // combination of the flag with the two other axes, under both `strict`
+        // modes below.
+        let cases: &[(&str, &str, Alphabet, DecodePadding)] = &[
+            ("Zg==", "Zh==", Alphabet::Standard, DecodePadding::Required),
+            ("Zg==", "Zv==", Alphabet::Standard, DecodePadding::Required),
+            ("Zm8=", "Zm9=", Alphabet::Standard, DecodePadding::Required),
+            ("--8=", "--9=", Alphabet::UrlSafe, DecodePadding::Required),
+            ("aQ==", "aR==", Alphabet::UrlSafe, DecodePadding::Required),
+            ("Zg", "Zh", Alphabet::Standard, DecodePadding::Optional),
+            ("Zm8", "Zm9", Alphabet::Standard, DecodePadding::Optional),
+            ("--8", "--9", Alphabet::UrlSafe, DecodePadding::Optional),
+        ];
+        for &(canonical, non_canonical, alphabet, padding) in cases {
+            for &strict in &[true, false] {
+                let options = DecodeOptions {
+                    strict,
+                    alphabet,
+                    padding,
+                    strict_padding_bits: true,
+                };
+                let decoded = decode_with_options(canonical, options)
+                    .unwrap_or_else(|err| panic!("{canonical:?} rejected: {err:?}"));
+                assert_eq!(
+                    decode_with_options(non_canonical, options),
+                    Err(DecodeError::IncorrectPadding),
+                    "for {non_canonical:?} strict={strict}"
+                );
+                // The flag off still accepts the same symbol and decodes it to
+                // the same bytes: the legacy spelling is unchanged.
+                let flag_off = DecodeOptions {
+                    strict_padding_bits: false,
+                    ..options
+                };
+                assert_eq!(
+                    decode_with_options(non_canonical, flag_off),
+                    Ok(decoded),
+                    "for {non_canonical:?} strict={strict} flag off"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn strict_padding_bits_fails_lenient_inputs_that_hide_bits_behind_padding() {
+        let options = DecodeOptions {
+            strict: false,
+            strict_padding_bits: true,
+            ..DecodeOptions::default()
+        };
+        let cases: &[(&str, Result<&[u8], DecodeError>)] = &[
+            // Line-wrapped canonical output stays accepted: discarded
+            // non-alphabet chars never carry data bits.
+            ("Zg==\n", Ok(b"f")),
+            ("Zm9vYg==\n", Ok(b"foob")),
+            ("Zg==\nZg==\n", Ok(b"f\x06`")),
+            ("Zm9v!", Ok(b"foo")),
+            // Pads that complete no quantum (the machine kept `quad_pos` at 2
+            // across the first block's pads) are ignored and the following
+            // symbols continue that quad, so no unused bits are left over.
+            ("Zg==Zh==", Ok(b"f\x06a")),
+            // The non-canonical twin is rejected at the pad that completes its
+            // quantum, before lenient mode can resume the quad and fold the
+            // bits into the next byte.
+            ("Zh==\n", Err(DecodeError::IncorrectPadding)),
+            ("Zh==Zg==", Err(DecodeError::IncorrectPadding)),
+            ("Zm9vZh==", Err(DecodeError::IncorrectPadding)),
+            ("Zg==Zg==Zh==", Err(DecodeError::IncorrectPadding)),
+        ];
+        for &(s, ref expected) in cases {
+            assert_eq!(
+                decode_with_options(s, options),
+                expected.clone().map(<[u8]>::to_vec),
+                "for {s:?} lenient"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_padding_bits_is_checked_at_the_completing_pad_before_later_input() {
+        // Precedence: with the flag on, a non-canonical quantum is rejected
+        // when its pad completes, before a later data char or non-alphabet char
+        // is classified. With the flag off, today's taxonomy is unchanged.
+        let flag_on = DecodeOptions {
+            strict_padding_bits: true,
+            ..DecodeOptions::default()
+        };
+        let flag_off = DecodeOptions::default();
+        for &(s, ref expected) in &[
+            ("Zh==Z", DecodeError::IncorrectPadding),
+            ("Zh==\n", DecodeError::IncorrectPadding),
+            ("Zh===", DecodeError::IncorrectPadding),
+        ] {
+            assert_eq!(
+                decode_with_options(s, flag_on),
+                Err(expected.clone()),
+                "for {s:?} flag on"
+            );
+        }
+        for &(s, ref expected) in &[
+            ("Zh==Z", DecodeError::ExcessDataAfterPadding),
+            ("Zh==\n", DecodeError::OnlyBase64Data),
+            ("Zh===", DecodeError::ExcessPadding),
+        ] {
+            assert_eq!(
+                decode_with_options(s, flag_off),
+                Err(expected.clone()),
+                "for {s:?} flag off"
+            );
+        }
+        // Canonical and structural classifications are untouched by the flag.
+        for &(s, ref expected) in &[
+            ("Zg==Z", DecodeError::ExcessDataAfterPadding),
+            ("Zg==\n", DecodeError::OnlyBase64Data),
+            ("Zg===", DecodeError::ExcessPadding),
+            ("Zg=g", DecodeError::DiscontinuousPadding),
+        ] {
+            assert_eq!(
+                decode_with_options(s, flag_on),
+                Err(expected.clone()),
+                "for {s:?} flag on"
+            );
+            assert_eq!(
+                decode_with_options(s, flag_off),
+                Err(expected.clone()),
+                "for {s:?} flag off"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_padding_bits_accepts_empty_and_whole_quads_and_defaults_off() {
+        assert!(!DecodeOptions::default().strict_padding_bits);
+        let options = DecodeOptions {
+            strict_padding_bits: true,
+            ..DecodeOptions::default()
+        };
+        for &(s, expected) in &[
+            ("", b"".as_slice()),
+            ("Zm9v", b"foo"),
+            ("Zm9vYmFy", b"foobar"),
+            ("Zg==", b"f"),
+            ("Zm8=", b"fo"),
+        ] {
+            assert_eq!(
+                decode_with_options(s, options),
+                Ok(expected.to_vec()),
+                "for {s:?}"
+            );
+        }
+    }
+
     #[test]
     fn every_mode_round_trips_its_own_output() {
         for length in 0..=64u32 {
@@ -890,6 +1172,42 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn strict_padding_bits_matches_the_base64_crate_over_every_short_shape() {
+        // Exhaustive over every string of up to five characters drawn from a
+        // mix of alphabet symbols, padding, junk, and whitespace: it covers
+        // padding placement, partial padding, and the resumption rule in
+        // combination, where the final-symbol matrix above covers only
+        // well-formed shapes. Strict mode only: the crate has no equivalent of
+        // lenient mode's discard-non-alphabet rule.
+        fn walk(alphabet: &[char], depth: usize, s: &mut String, options: DecodeOptions) {
+            assert_strict_bits_parity(s, options);
+            if depth == 0 {
+                return;
+            }
+            for &c in alphabet {
+                s.push(c);
+                walk(alphabet, depth - 1, s, options);
+                s.pop();
+            }
+        }
+        let alphabet = ['A', 'g', 'Z', 'm', '9', '=', '!', '-', '_', '\n'];
+        for &(alphabet_, padding) in &[
+            (Alphabet::Standard, DecodePadding::Required),
+            (Alphabet::Standard, DecodePadding::Optional),
+            (Alphabet::UrlSafe, DecodePadding::Required),
+            (Alphabet::UrlSafe, DecodePadding::Optional),
+        ] {
+            let options = DecodeOptions {
+                strict: true,
+                alphabet: alphabet_,
+                padding,
+                strict_padding_bits: true,
+            };
+            walk(&alphabet, 5, &mut String::new(), options);
         }
     }
 }

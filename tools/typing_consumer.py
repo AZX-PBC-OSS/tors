@@ -156,10 +156,14 @@ urlsafe_decoded: bytes = tors.b64_decode("-_-_", urlsafe=True)
 assert urlsafe_decoded == b"\xfb\xff\xbf"
 unpadded_decoded: bytes = tors.b64_decode("Zg", padding=False)
 assert unpadded_decoded == b"f"
+strict_bits_decoded: bytes = tors.b64_decode("Zg==", strict_padding_bits=True)
+assert strict_bits_decoded == b"f"
 
 
 async def decodes_url_safe_without_blocking_the_loop() -> bytes:
-    return await tors.aio.b64_decode("-_-_", urlsafe=True, padding=False)
+    return await tors.aio.b64_decode(
+        "-_-_", urlsafe=True, padding=False, strict_padding_bits=True
+    )
 
 
 assert asyncio.run(decodes_url_safe_without_blocking_the_loop()) == b"\xfb\xff\xbf"

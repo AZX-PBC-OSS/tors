@@ -981,12 +981,18 @@ def test_the_guard_itself_catches_each_drift_axis() -> None:
     in-memory mutated parse; the shipped pyi is untouched."""
     base = _PYI.read_text(encoding="utf-8")
 
-    # The shipped b64_decode signature spans three lines (ruff's 100-column
-    # wrap), so each axis mutates that whole block; the block is asserted
-    # present so a future reformat fails here, not silently vacuous.
+    # The shipped b64_decode signature spans one parameter per line (ruff's
+    # 100-column wrap), so each axis derives a single-axis mutant from that
+    # block; the block is asserted present so a future reformat fails here,
+    # not silently vacuous.
     shipped = (
         "def b64_decode(\n"
-        "    s: str, *, validate: bool = True, urlsafe: bool = False, padding: bool = True\n"
+        "    s: str,\n"
+        "    *,\n"
+        "    validate: bool = True,\n"
+        "    urlsafe: bool = False,\n"
+        "    padding: bool = True,\n"
+        "    strict_padding_bits: bool = False,\n"
         ") -> bytes: ..."
     )
     assert shipped in base, "the b64_decode stub signature moved: fix the guard test"
@@ -994,9 +1000,8 @@ def test_the_guard_itself_catches_each_drift_axis() -> None:
     # Axis 1: the keyword argument vanishes from the stub.
     missing_kwarg = base.replace(
         shipped,
-        "def b64_decode(\n"
-        "    s: str, *, validate: bool = True, urlsafe: bool = False\n"
-        ") -> bytes: ...",
+        shipped.replace("    strict_padding_bits: bool = False,\n", "", 1),
+        1,
     )
     assert missing_kwarg != base, "the mutation did not apply: fix the guard test"
     with pytest.raises(AssertionError, match="b64_decode"):
@@ -1005,9 +1010,8 @@ def test_the_guard_itself_catches_each_drift_axis() -> None:
     # Axis 2: the default changes on the stub side.
     changed_default = base.replace(
         shipped,
-        "def b64_decode(\n"
-        "    s: str, *, validate: bool = True, urlsafe: bool = False, padding: bool = False\n"
-        ") -> bytes: ...",
+        shipped.replace("    padding: bool = True,\n", "    padding: bool = False,\n", 1),
+        1,
     )
     assert changed_default != base, "the mutation did not apply: fix the guard test"
     with pytest.raises(AssertionError, match="default for padding drifted"):
@@ -1016,9 +1020,8 @@ def test_the_guard_itself_catches_each_drift_axis() -> None:
     # Axis 3: the parameter loses its keyword-only marker.
     lost_marker = base.replace(
         shipped,
-        "def b64_decode(\n"
-        "    s: str, validate: bool = True, urlsafe: bool = False, padding: bool = True\n"
-        ") -> bytes: ...",
+        shipped.replace("    *,\n", "", 1),
+        1,
     )
     assert lost_marker != base, "the mutation did not apply: fix the guard test"
     with pytest.raises(AssertionError, match="b64_decode"):
@@ -1027,9 +1030,8 @@ def test_the_guard_itself_catches_each_drift_axis() -> None:
     # Axis 4: a parameter or return annotation is dropped.
     unannotated_param = base.replace(
         shipped,
-        "def b64_decode(\n"
-        "    s, *, validate: bool = True, urlsafe: bool = False, padding: bool = True\n"
-        ") -> bytes: ...",
+        shipped.replace("    s: str,\n", "    s,\n", 1),
+        1,
     )
     assert unannotated_param != base, "the mutation did not apply: fix the guard test"
     with pytest.raises(AssertionError, match="untyped parameters"):
@@ -1037,9 +1039,8 @@ def test_the_guard_itself_catches_each_drift_axis() -> None:
 
     unannotated_return = base.replace(
         shipped,
-        "def b64_decode(\n"
-        "    s: str, *, validate: bool = True, urlsafe: bool = False, padding: bool = True\n"
-        "): ...",
+        shipped.replace(") -> bytes: ...", "): ...", 1),
+        1,
     )
     assert unannotated_return != base, "the mutation did not apply: fix the guard test"
     with pytest.raises(AssertionError, match="no return annotation"):

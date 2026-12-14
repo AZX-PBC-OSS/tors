@@ -193,15 +193,33 @@ fn binascii_error(py: Python<'_>, message: String) -> PyErr {
 /// `base64.b64decode(..., padded=False)` forbids padding altogether (raising on
 /// `"Zg=="`), whereas tors's `padding=False` accepts both canonical padded and
 /// wholly unpadded tails, so these modes' contract is pinned by RFC 4648 vectors
-/// and four-way round-trip symmetry in tests/test_b64_decode.py. Non-`bool` values
-/// for any of these keywords raise `TypeError` (pyo3's `bool` extraction).
-#[pyfunction(signature = (s, *, validate = true, urlsafe = false, padding = true))]
+/// and four-way round-trip symmetry in tests/test_b64_decode.py.
+///
+/// `strict_padding_bits=True` additionally requires RFC 4648 §3.5's unused
+/// trailing bits in the final symbol to be zero, raising
+/// `binascii.Error("Incorrect padding")` for non-canonical spellings
+/// (`"Zh=="`, `"Zm9="`, unpadded `"Zh"` under `padding=False`, and lenient
+/// `"Zh==Zg=="` under `validate=False`). The default
+/// (`strict_padding_bits=False`) matches CPython's `binascii.a2b_base64`
+/// acceptance of non-canonical trailing bits, whereas
+/// `strict_padding_bits=True` is stricter; it is orthogonal to `validate`,
+/// `urlsafe`, and `padding`. Canonicality is checked at the completing pad
+/// before later input is classified, so under `strict_padding_bits=True`
+/// inputs like `"Zh==Z"`, `"Zh==\n"`, and `"Zh==="` raise `Incorrect padding`
+/// instead of trailing-input errors.
+///
+/// Non-`bool` values for any of these keywords raise `TypeError` (pyo3's `bool`
+/// extraction).
+#[pyfunction(
+    signature = (s, *, validate = true, urlsafe = false, padding = true, strict_padding_bits = false)
+)]
 pub fn b64_decode(
     py: Python<'_>,
     s: Bound<'_, PyString>,
     validate: bool,
     urlsafe: bool,
     padding: bool,
+    strict_padding_bits: bool,
 ) -> PyResult<Py<PyAny>> {
     let s = match s.to_str() {
         Ok(s) => s,
@@ -235,6 +253,7 @@ pub fn b64_decode(
         } else {
             b64_impl::DecodePadding::Optional
         },
+        strict_padding_bits,
     };
     match py.detach(|| b64_impl::decode_with_options(s, options)) {
         Ok(bytes) => Ok(PyBytes::new(py, &bytes).into_any().unbind()),
