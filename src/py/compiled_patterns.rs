@@ -70,8 +70,8 @@ use pyo3::{Py, PyAny};
 
 use crate::EagerIter;
 use crate::py::_borrow::{
-    EmptyPolicy, borrow_dict_pairs, borrow_str_list, borrow_str_surrogate_safe,
-    detached_try_transform_surrogate_safe, quoted_names,
+    EmptyPolicy, UsizeFloor, borrow_dict_pairs, borrow_str_list, borrow_str_surrogate_safe,
+    detached_try_transform_surrogate_safe, extract_optional_usize, quoted_names,
 };
 use crate::py::eager_iter_class;
 use crate::search_impl;
@@ -81,14 +81,25 @@ use crate::search_impl;
 /// advertises.
 const CASE_FOLD_NAMES: [&str; 2] = ["ascii", "unicode"];
 
+/// The `.kind` a caller checks on the overlapping scan's budget refusal, the
+/// same tag `CompiledRegex`'s scan limit carries.
+const KIND_MATCH_LIMIT_EXCEEDED: &str = "match_limit_exceeded";
+
 /// `OverlapError`'s Python face: the overlapping automaton's build limit is a
-/// `ValueError` (the free spellings' build-failure mapping), a refused
-/// match-vector reservation a catchable `MemoryError` (the crate's
-/// fallible-reservation convention, never an abort).
-fn overlap_into_pyerr(err: search_impl::OverlapError) -> PyErr {
+/// `ValueError` (the free spellings' build-failure mapping), the bounded
+/// scan's refusal past its match budget a `ValueError` tagged with
+/// [`KIND_MATCH_LIMIT_EXCEEDED`], and a refused match-vector reservation a
+/// catchable `MemoryError` (the crate's fallible-reservation convention, never
+/// an abort).
+fn overlap_into_pyerr(py: Python<'_>, err: search_impl::OverlapError) -> PyErr {
     let message = err.to_string();
     match err {
         search_impl::OverlapError::Build(_) => PyValueError::new_err(message),
+        search_impl::OverlapError::MatchLimitExceeded { .. } => {
+            let py_err = PyValueError::new_err(message);
+            let _ = py_err.value(py).setattr("kind", KIND_MATCH_LIMIT_EXCEEDED);
+            py_err
+        }
         search_impl::OverlapError::ReservationRefused => PyMemoryError::new_err(message),
     }
 }
@@ -264,38 +275,65 @@ impl CompiledPatterns {
             .collect())
     }
 
-    /// `cp.find_overlapping(text)`: every occurrence of every compiled
-    /// pattern, the overlapping ones included, as `(start, end, pattern_index)`
-    /// triples ascending by start, then end, then pattern index. `find`'s
-    /// non-overlapping leftmost-longest answer cannot report them — `"aa"`
-    /// occurs twice in `"aaa"` here and once there — and every `find` span does
-    /// appear here at the same offsets. Canonical duplicates (and, under a
-    /// case-insensitive mode, case-equivalent spellings) are one pattern,
-    /// reported under its first list index, and the configured options
-    /// (`case_insensitive`, `case_fold`, `word_boundaries`) all apply. An empty
-    /// compiled list answers `[]` without building anything. Argument contract:
-    /// `find`'s text side exactly.
+    /// `cp.find_overlapping(text, *, max_matches=None)`: every occurrence of
+    /// every compiled pattern, the overlapping ones included, as
+    /// `(start, end, pattern_index)` triples ascending by start, then end, then
+    /// pattern index. `find`'s non-overlapping leftmost-longest answer cannot
+    /// report them — `"aa"` occurs twice in `"aaa"` here and once there — and
+    /// every `find` span does appear here at the same offsets. Canonical
+    /// duplicates (and, under a case-insensitive mode, case-equivalent
+    /// spellings) are one pattern, reported under its first list index, and the
+    /// configured options (`case_insensitive`, `case_fold`, `word_boundaries`)
+    /// all apply. An empty compiled list answers `[]` without building
+    /// anything. Argument contract: `find`'s text side exactly.
+    ///
+    /// `max_matches` is the largest list the caller accepts: `None` (the
+    /// default) is unbounded and answers exactly what the unbudgeted spelling
+    /// answers, and any `0..=usize::MAX` answers exactly that list while the
+    /// scan holds at most that many occurrences, refusing as soon as one more
+    /// exists. It validates via the crate-wide `__index__` contract before the
+    /// empty-list fast path and before the GIL is released: `None`, `int`, or
+    /// an `__index__` int-like is accepted; `bool` (including as an
+    /// `__index__` return value) and missing or non-`int` `__index__` raise
+    /// `TypeError`; values `< 0` or `> usize::MAX` raise a plain `ValueError`
+    /// (no `.kind`). Only then does it bound the scan.
     ///
     /// Failure mapping: the lazily built overlapping automaton's build limit is
-    /// a `ValueError` (the free spellings' build-failure mapping), and a refused
-    /// match-vector or Python tuple-vector reservation a catchable `MemoryError`,
-    /// so an out-of-memory is an exception rather than an abort.
+    /// a `ValueError` (the free spellings' build-failure mapping), an exceeded
+    /// `max_matches` a `ValueError` with `.kind == "match_limit_exceeded"`
+    /// carrying the budget the caller gave, and a refused match-vector or
+    /// Python tuple-vector reservation a catchable `MemoryError`, so an
+    /// out-of-memory is an exception rather than an abort.
     ///
     /// GIL model: `find`'s exactly — the first call builds the overlapping
     /// automaton inside the same `py.detach`, so threads sharing one instance
     /// never hold the GIL for that build.
-    fn find_overlapping(&self, py: Python<'_>, text: &str) -> PyResult<Vec<(usize, usize, usize)>> {
+    #[pyo3(signature = (text, *, max_matches = None))]
+    fn find_overlapping(
+        &self,
+        py: Python<'_>,
+        text: &str,
+        max_matches: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<(usize, usize, usize)>> {
+        // `text` is extracted strictly before this body runs, so a lone
+        // surrogate wins over any `max_matches` fault. The budget is validated
+        // here, before the core's empty-list fast path and before the detach.
+        let max_matches =
+            extract_optional_usize(max_matches, "max_matches", UsizeFloor::NonNegative)?;
         let core = self.core.clone();
         let matches = py
-            .detach(|| core.find_overlapping(text))
-            .map_err(overlap_into_pyerr)?;
+            .detach(|| match max_matches {
+                Some(limit) => core.find_overlapping_bounded(text, limit),
+                None => core.find_overlapping(text),
+            })
+            .map_err(|err| overlap_into_pyerr(py, err))?;
         // PyO3's tuple conversion needs its own dense vector. Reserve it
         // fallibly too: collecting directly would make this second match-list
         // allocation an abort path after the core's fallible vector succeeded.
         let mut tuples = Vec::new();
         tuples
             .try_reserve_exact(matches.len())
-            .map_err(|_| overlap_into_pyerr(search_impl::OverlapError::ReservationRefused))?;
+            .map_err(|_| overlap_into_pyerr(py, search_impl::OverlapError::ReservationRefused))?;
         tuples.extend(matches.into_iter().map(|m| (m.start, m.end, m.pattern)));
         Ok(tuples)
     }

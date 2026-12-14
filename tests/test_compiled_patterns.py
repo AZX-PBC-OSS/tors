@@ -59,6 +59,7 @@ from __future__ import annotations
 
 import itertools
 import os
+import sys
 from collections.abc import Callable
 from typing import TypedDict
 
@@ -777,6 +778,98 @@ class TestArgumentContract:
         cp = CompiledPatterns(["a", "b", "a"])
         assert len(cp) == 3
         assert repr(cp) == "CompiledPatterns(3 patterns)"
+
+    # `find_overlapping`'s `max_matches` follows the crate-wide integer
+    # argument contract (`CompiledPatterns.__init__`'s `__index__` path) and is
+    # validated before the core's empty-pattern fast path.
+
+    @pytest.mark.parametrize(
+        "not_int",
+        [True, False, 1.5, "2", [], b"2", 2.0],
+        ids=["true", "false", "float", "str", "list", "bytes", "integral-float"],
+    )
+    def test_max_matches_non_int_raises_type_error(self, not_int: object) -> None:
+        for cp in (CompiledPatterns(["aa"]), CompiledPatterns([])):
+            with pytest.raises(TypeError, match="max_matches"):
+                cp.find_overlapping("aaa", max_matches=not_int)  # type: ignore[arg-type]
+
+    def test_max_matches_checks_the_index_protocol_result(self) -> None:
+        """A custom ``__index__`` result that is a ``bool`` or not an exact
+        ``int`` is the same caller bug as passing one directly."""
+
+        class BoolIndex:
+            def __index__(self) -> bool:
+                return True
+
+        class NonIntIndex:
+            def __index__(self) -> object:
+                return "2"
+
+        cp = CompiledPatterns(["aa"])
+        with pytest.raises(TypeError, match="not bool"):
+            cp.find_overlapping("aaa", max_matches=BoolIndex())  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="must be an int"):
+            cp.find_overlapping("aaa", max_matches=NonIntIndex())  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize(
+        "value", [-1, -100, 2**100], ids=["minus-one", "minus-100", "past-usize"]
+    )
+    def test_max_matches_out_of_range_is_a_plain_value_error(self, value: int) -> None:
+        """A negative or past-``usize`` budget raises ``ValueError`` without
+        ``.kind``, even on the empty pattern list, so validation cannot move
+        behind the empty-list fast path."""
+        for cp in (CompiledPatterns(["aa"]), CompiledPatterns([])):
+            with pytest.raises(ValueError) as raised:
+                cp.find_overlapping("aaa", max_matches=value)
+            assert "max_matches" in str(raised.value)
+            assert getattr(raised.value, "kind", None) is None, (
+                f"a validator refusal must carry no .kind, but {value} stamped "
+                f"{raised.value.kind!r}"
+            )
+
+    def test_max_matches_dispatches_the_index_protocol_exactly_once(self) -> None:
+        class CountingIndex:
+            calls = 0
+
+            def __index__(self) -> int:
+                type(self).calls += 1
+                return 2
+
+        assert CompiledPatterns(["aa"]).find_overlapping(
+            "aaa", max_matches=CountingIndex()  # type: ignore[arg-type]
+        ) == [(0, 2, 0), (1, 3, 0)]
+        assert CountingIndex.calls == 1
+
+    def test_max_matches_leaves_a_caller_exception_untouched(self) -> None:
+        class Violation(RuntimeError):
+            pass
+
+        class RaisingIndex:
+            def __index__(self) -> int:
+                raise Violation("caller-owned failure")
+
+        with pytest.raises(Violation) as raised:
+            CompiledPatterns(["aa"]).find_overlapping(
+                "aaa", max_matches=RaisingIndex()  # type: ignore[arg-type]
+            )
+        assert getattr(raised.value, "kind", None) is None
+
+    def test_max_matches_is_keyword_only(self) -> None:
+        cp = CompiledPatterns(["aa"])
+        with pytest.raises(TypeError):
+            cp.find_overlapping("aaa", 1)  # type: ignore[call-arg]
+
+    @pytest.mark.parametrize(
+        "budget",
+        [10**9, sys.maxsize * 2 + 1],
+        ids=["large", "usize-max"],
+    )
+    def test_a_huge_budget_on_a_short_text_is_not_reserved(self, budget: int) -> None:
+        """Every native ``usize`` budget is valid, including its maximum, and
+        bounds the answer rather than the allocation."""
+        assert CompiledPatterns(["a"]).find_overlapping("a", max_matches=budget) == [
+            (0, 1, 0)
+        ]
 
 
 # --- Case-insensitive matching -------------------------------------------------------
@@ -1698,6 +1791,122 @@ class TestOverlappingMatches:
             assert len(masked) == len(text), context
 
 
+class TestBoundedOverlapScan:
+    """``find_overlapping(..., max_matches=N)``: the unbounded answer while it
+    holds at most ``N`` occurrences, and a fail-closed ``ValueError`` with
+    ``.kind == "match_limit_exceeded"`` as soon as one more exists, so a caller
+    names the largest list it will accept instead of discovering it."""
+
+    def test_none_is_the_unbounded_answer(self) -> None:
+        cp = CompiledPatterns(["aa"])
+        assert cp.find_overlapping("aaa") == [(0, 2, 0), (1, 3, 0)]
+        assert cp.find_overlapping("aaa", max_matches=None) == cp.find_overlapping("aaa")
+
+    def test_the_budget_is_exact_on_both_sides(self) -> None:
+        """``k`` occurrences answer at ``max_matches=k`` with the unbounded
+        list verbatim, and one more occurrence refuses at ``max_matches=k``,
+        for ``k = 0, 1, 2, 100``."""
+        cp = CompiledPatterns(["aa"])
+        for k in (0, 1, 2, 100):
+            text = "a" * (k + 1)  # k overlapping occurrences of "aa"
+            unbounded = cp.find_overlapping(text)
+            assert len(unbounded) == k
+            assert cp.find_overlapping(text, max_matches=k) == unbounded, f"k={k}"
+
+            over = "a" * (k + 2)  # k + 1 occurrences
+            assert len(cp.find_overlapping(over)) == k + 1, f"k={k}"
+            with pytest.raises(ValueError) as raised:
+                cp.find_overlapping(over, max_matches=k)
+            assert type(raised.value) is ValueError, f"k={k}"
+            assert raised.value.kind == "match_limit_exceeded", f"k={k}"
+            assert str(raised.value) == f"max_matches exceeded: more than {k} matches"
+
+    def test_zero_fails_closed_on_the_first_occurrence(self) -> None:
+        """``max_matches=0`` asserts that no occurrence exists: empty and
+        non-matching inputs (including the empty pattern list) answer ``[]``,
+        and the first valid occurrence refuses."""
+        cp = CompiledPatterns(["aa"])
+        assert cp.find_overlapping("", max_matches=0) == []
+        assert cp.find_overlapping("a", max_matches=0) == []
+        assert cp.find_overlapping("bbb", max_matches=0) == []
+        assert CompiledPatterns([]).find_overlapping("aaa", max_matches=0) == []
+        with pytest.raises(ValueError) as raised:
+            cp.find_overlapping("aa", max_matches=0)
+        assert raised.value.kind == "match_limit_exceeded"
+        assert str(raised.value) == "max_matches exceeded: more than 0 matches"
+
+    def test_nested_overlaps_enforce_the_exact_budget(self) -> None:
+        """The amplification shape: 100 nested patterns over 1,000 characters
+        are 95,050 occurrences. A budget below the count refuses (including
+        one below by a single occurrence), and the exact budget answers the
+        whole list rather than truncating it."""
+        patterns = ["a" * size for size in range(1, 101)]
+        text = "a" * 1_000
+        cp = CompiledPatterns(patterns)
+        unbounded = cp.find_overlapping(text)
+        assert len(unbounded) == 95_050
+        for budget in (16, 95_049):
+            with pytest.raises(ValueError) as raised:
+                cp.find_overlapping(text, max_matches=budget)
+            assert raised.value.kind == "match_limit_exceeded"
+            assert str(raised.value) == f"max_matches exceeded: more than {budget} matches"
+        assert cp.find_overlapping(text, max_matches=95_050) == unbounded
+
+    def test_a_two_hundred_pattern_vocabulary_refuses_cleanly(self) -> None:
+        """The document-scale refusal: 200 nested patterns over 100,000
+        characters would report nearly twenty million occurrences; a budget of
+        50 refuses after the 51st instead of materializing them."""
+        cp = CompiledPatterns(["a" * size for size in range(1, 201)])
+        with pytest.raises(ValueError) as raised:
+            cp.find_overlapping("a" * 100_000, max_matches=50)
+        assert raised.value.kind == "match_limit_exceeded"
+        assert str(raised.value) == "max_matches exceeded: more than 50 matches"
+
+    def test_the_budget_counts_only_reportable_occurrences(self) -> None:
+        """Boundary-invalid candidates are filtered before the count, and the
+        fold modes do not change which occurrences exist."""
+        bounded = CompiledPatterns(["budget", "budget workshop"], word_boundaries=True)
+        assert bounded.find_overlapping("budget workshopper", max_matches=1) == [(0, 6, 0)]
+        with pytest.raises(ValueError) as raised:
+            bounded.find_overlapping("budget workshop", max_matches=1)
+        assert raised.value.kind == "match_limit_exceeded"
+        assert bounded.find_overlapping("budget workshop", max_matches=2) == [
+            (0, 6, 0),
+            (0, 15, 1),
+        ]
+
+        folded = CompiledPatterns(["Ⱥ", "İ"], case_insensitive=True, case_fold="unicode")
+        text = "aȺİȺİb"
+        expected = folded.find_overlapping(text)
+        assert folded.find_overlapping(text, max_matches=len(expected)) == expected
+        with pytest.raises(ValueError) as raised:
+            folded.find_overlapping(text, max_matches=len(expected) - 1)
+        assert raised.value.kind == "match_limit_exceeded"
+
+    def test_the_budget_counts_canonical_occurrences_once(self) -> None:
+        """Duplicates and case-equivalent spellings are one canonical pattern,
+        so each occurrence costs one slot, and astral spans still count in
+        character offsets."""
+        duplicated = CompiledPatterns(["abc", "abc"])
+        assert duplicated.find_overlapping("abcabc", max_matches=2) == [
+            (0, 3, 0),
+            (3, 6, 0),
+        ]
+        with pytest.raises(ValueError) as raised:
+            duplicated.find_overlapping("abcabc", max_matches=1)
+        assert raised.value.kind == "match_limit_exceeded"
+
+        astral = CompiledPatterns(["é", "東京", "🦀"])
+        assert astral.find_overlapping("é東京🦀", max_matches=3) == [
+            (0, 1, 0),
+            (1, 3, 1),
+            (3, 4, 2),
+        ]
+        with pytest.raises(ValueError) as raised:
+            astral.find_overlapping("é東京🦀", max_matches=2)
+        assert raised.value.kind == "match_limit_exceeded"
+
+
 @given(
     st.text(alphabet=_FOLD_ALPHABET, max_size=12),
     st.lists(st.text(alphabet=_FOLD_ALPHABET, min_size=1, max_size=3), max_size=3),
@@ -1714,6 +1923,25 @@ def test_overlapping_matches_match_the_every_occurrence_oracle(
     assert cp.find_overlapping(text) == expected
     assert all(span in expected for span in cp.find(text))
     assert cp.contains(text) == bool(expected)
+
+
+@given(
+    st.text(alphabet=_FOLD_ALPHABET, max_size=12),
+    st.lists(st.text(alphabet=_FOLD_ALPHABET, min_size=1, max_size=3), max_size=3),
+)
+@settings(max_examples=200)
+def test_bounded_overlapping_matches_the_oracle_at_the_exact_bound(
+    text: str, patterns: list[str]
+) -> None:
+    """The budget's differential: at the exact occurrence count the answer is
+    the oracle's, and one below refuses rather than shortening the list."""
+    cp = CompiledPatterns(patterns, case_insensitive=True, case_fold="unicode")
+    expected = _folded_reference_find_overlapping(patterns, text, _simple_fold)
+    assert cp.find_overlapping(text, max_matches=len(expected)) == expected
+    if expected:
+        with pytest.raises(ValueError) as raised:
+            cp.find_overlapping(text, max_matches=len(expected) - 1)
+        assert raised.value.kind == "match_limit_exceeded"
 
 
 @given(_substring_patterns_and_text())

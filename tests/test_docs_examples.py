@@ -1227,6 +1227,10 @@ class TestCompiledPatternsExamples:
         overlapping = tors.CompiledPatterns(["aa", "aba"])
         assert overlapping.find("aaba") == [(0, 2, 0)]
         assert overlapping.find_overlapping("aaba") == [(0, 2, 0), (1, 4, 1)]
+        assert overlapping.find_overlapping("aaba", max_matches=2) == [(0, 2, 0), (1, 4, 1)]
+        with pytest.raises(ValueError) as raised:
+            overlapping.find_overlapping("aaba", max_matches=1)
+        assert raised.value.kind == "match_limit_exceeded"
 
 
 class TestCompiledRegexExamples:

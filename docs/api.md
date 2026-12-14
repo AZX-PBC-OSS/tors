@@ -3570,7 +3570,9 @@ class CompiledPatterns:
     def contains(self, text: str) -> bool: ...
     def find(self, text: str) -> list[tuple[int, int, int]]: ...
     def find_iter(self, text: str) -> Iterator[tuple[int, int, int]]: ...
-    def find_overlapping(self, text: str) -> list[tuple[int, int, int]]: ...
+    def find_overlapping(
+        self, text: str, *, max_matches: int | None = None
+    ) -> list[tuple[int, int, int]]: ...
     def count(self, text: str) -> int: ...
     def replace_many(self, text: str, replacements: dict[str, str]) -> str: ...
     def replace_all(self, text: str, replacement: str) -> str: ...
@@ -3623,6 +3625,21 @@ inside that call's GIL-released pass, and reused by every call after it; with
 second one is compiled. A refused match-list allocation raises `MemoryError` (catchable,
 not fatal); the answer costs one 3-tuple per occurrence, so a one-character pattern over a
 large corpus answers a correspondingly large list.
+
+`find_overlapping(text, *, max_matches=None)` is the same answer under a caller-chosen
+budget, the overlap analogue of `CompiledRegex.find_spans`' limit. `None` (the default) is
+unbounded and identical to the plain answer; any non-negative `int` or `__index__` int-like
+answers exactly that list while the scan holds at most that many occurrences, and refuses
+as soon as one more exists, with `ValueError` and `.kind == "match_limit_exceeded"`. The
+refusal replaces the answer rather than truncating it: no partial list comes back.
+`max_matches=0` is legal and fails closed on the first occurrence, and the budget counts
+only the occurrences the configured options report (`word_boundaries=True` filters
+candidates before the count). The budget is never preallocated, so `max_matches=10**9`
+over a short text costs what an unbounded scan costs instead of reserving the budget. It
+follows the crate-wide `__index__` contract: `None`, `int`, or an `__index__` int-like is
+accepted; `bool` (including as an `__index__` return value) and values with a missing or
+non-`int` `__index__` raise `TypeError`; negative values and values past `usize::MAX` raise
+a plain `ValueError` without `.kind`.
 
 `contains`, `find`, `find_iter`, `find_overlapping`, and `count` take the crate-wide
 strict `str` boundary (a lone surrogate raises `UnicodeEncodeError`, even on a zero-pattern
@@ -3689,6 +3706,8 @@ cp.replace_all("the cat sat", "[REDACTED]")
 overlapping = tors.CompiledPatterns(["aa", "aba"])
 overlapping.find("aaba")  # [(0, 2, 0)]: leftmost-longest, non-overlapping
 overlapping.find_overlapping("aaba")  # [(0, 2, 0), (1, 4, 1)]: both occurrences
+overlapping.find_overlapping("aaba", max_matches=2)  # the same list, exactly at the budget
+overlapping.find_overlapping("aaba", max_matches=1)  # ValueError: kind 'match_limit_exceeded'
 ```
 
 ## `tors.CompiledRegex`

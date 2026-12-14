@@ -1084,6 +1084,14 @@ overlapping_matches: list[tuple[int, int, int]] = overlapping_patterns.find_over
     "aaba"
 )
 assert overlapping_matches == [(0, 2, 0), (1, 4, 1)]
+bounded_overlapping_matches: list[tuple[int, int, int]] = (
+    overlapping_patterns.find_overlapping("aaba", max_matches=2)
+)
+assert bounded_overlapping_matches == overlapping_matches
+assert (
+    overlapping_patterns.find_overlapping("aaba", max_matches=None)
+    == overlapping_matches
+)
 assert overlapping_patterns.find("aaba") == [(0, 2, 0)]
 assert compiled_words.contains("a budget workshop")
 assert compiled_words.find_overlapping("budget workshopper") == [(0, 6, 0)]

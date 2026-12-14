@@ -148,6 +148,17 @@
 //! them (its order) is what leaves the post-sort pass only the starts, which
 //! are the one coordinate the sort touches.
 //!
+//! [`CompiledPatterns::find_overlapping_bounded`] is the same scan with a
+//! match budget: it answers exactly the unbounded result while that result
+//! holds at most `max_matches` occurrences and fails closed with
+//! [`OverlapError::MatchLimitExceeded`] as soon as one more exists, so the
+//! caller names the largest list it will accept instead of discovering it.
+//! The check runs after the boundary filter (only a reportable occurrence
+//! counts) and before the reservation, the end-offset conversion, and the
+//! push, so a refusal returns before the automaton is drained further, before
+//! the sort, and without a shortened list. The budget is never reserved up
+//! front, so `usize::MAX` over a short text costs what no budget costs.
+//!
 //! That `Standard` automaton is built lazily, on the first `find_overlapping`
 //! call, and its `Result` is cached: the default options pay for it only if
 //! they are asked for an overlapping scan, and a build failure neither panics
@@ -333,10 +344,12 @@ impl From<BuildError> for PatternBuildError {
 }
 
 /// [`CompiledPatterns::find_overlapping`]'s failure set: the lazily built
-/// automaton's build limits (the same ones the eager build reports) and the
-/// fallible reservation the growing match vector uses. The pyo3 wrapper maps
-/// the first to `ValueError`, the free spellings' build-failure mapping, and
-/// the second to the catchable `MemoryError` this crate's fallible
+/// automaton's build limits (the same ones the eager build reports), the
+/// fallible reservation the growing match vector uses, and the bounded
+/// spelling's refusal past its match budget. The pyo3 wrapper maps a build
+/// limit to `ValueError` (the free spellings' build-failure mapping), the
+/// match-budget refusal to a `ValueError` tagged for callers, and a refused
+/// reservation to the catchable `MemoryError` this crate's fallible
 /// reservations raise (`random_string`'s convention), never an abort.
 #[non_exhaustive]
 #[derive(Debug, Clone)]
@@ -345,6 +358,8 @@ pub enum OverlapError {
     Build(BuildError),
     /// The allocator refused a reservation for the match vector.
     ReservationRefused,
+    /// The scan would report more than `max_matches` overlapping matches.
+    MatchLimitExceeded { max_matches: usize },
 }
 
 impl std::fmt::Display for OverlapError {
@@ -356,6 +371,9 @@ impl std::fmt::Display for OverlapError {
                 "find_overlapping could not reserve memory for the match list \
                  (the allocator refused a reservation)"
             ),
+            OverlapError::MatchLimitExceeded { max_matches } => {
+                write!(f, "max_matches exceeded: more than {max_matches} matches")
+            }
         }
     }
 }
@@ -364,7 +382,7 @@ impl std::error::Error for OverlapError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             OverlapError::Build(err) => Some(err),
-            OverlapError::ReservationRefused => None,
+            OverlapError::ReservationRefused | OverlapError::MatchLimitExceeded { .. } => None,
         }
     }
 }
@@ -606,6 +624,34 @@ impl ScanEngine {
             overlap: OnceLock::new(),
         }
     }
+}
+
+/// Grow the overlapping match vector through the fallible reservation, so an
+/// allocator refusal is the catchable [`OverlapError::ReservationRefused`]
+/// rather than an abort.
+///
+/// The amortized `try_reserve(1)` doubling keeps growth O(1) per match. A
+/// bounded scan stops growing once its last slot is filled, so once at most a
+/// doubling's worth of slots remain the exact reservation finishes the vector
+/// at `max_matches` instead of doubling past it; a budget still far away
+/// (including `usize::MAX`) keeps the amortized path, so the budget is
+/// never reserved up front. The caller's budget check has already
+/// refused at `matches.len() == max_matches`, so `remaining` is at least one.
+fn reserve_overlap_slot<const BOUNDED: bool>(
+    matches: &mut Vec<PatternMatch>,
+    max_matches: usize,
+) -> Result<(), OverlapError> {
+    if BOUNDED {
+        let remaining = max_matches - matches.len();
+        if remaining <= matches.capacity().max(4) {
+            return matches
+                .try_reserve_exact(remaining)
+                .map_err(|_| OverlapError::ReservationRefused);
+        }
+    }
+    matches
+        .try_reserve(1)
+        .map_err(|_| OverlapError::ReservationRefused)
 }
 
 /// The outer-not-word test at a raw match boundary: `(?<!\w)` before `start`
@@ -1778,8 +1824,41 @@ impl CompiledPatterns {
     /// Returns [`OverlapError::Build`] if the lazily built automaton hits an
     /// engine limit, and [`OverlapError::ReservationRefused`] if the allocator
     /// refuses the result vector. An empty compiled list answers `Ok(vec![])`
-    /// without building anything.
+    /// without building anything. The bounded spelling is
+    /// [`CompiledPatterns::find_overlapping_bounded`].
     pub fn find_overlapping(&self, text: &str) -> Result<Vec<PatternMatch>, OverlapError> {
+        self.find_overlapping_with_limit::<false>(text, 0)
+    }
+
+    /// [`CompiledPatterns::find_overlapping`] with a match budget: the same
+    /// answer when it holds at most `max_matches` occurrences, and
+    /// [`OverlapError::MatchLimitExceeded`] as soon as one more occurrence
+    /// exists, so the caller names the largest list it will accept instead of
+    /// discovering it. Every `usize` is a valid budget (`0` asks for an empty
+    /// answer and fails closed on the first occurrence).
+    ///
+    /// The scan stops at the refusal: the automaton is not drained further, no
+    /// sort or start-offset conversion runs, and no shortened list is
+    /// returned. The budget is checked after the word-boundary filter, so it
+    /// counts only the occurrences this call would report, and is never
+    /// reserved up front, so a budget of `usize::MAX` over a one-match text
+    /// allocates one slot rather than the budget.
+    pub fn find_overlapping_bounded(
+        &self,
+        text: &str,
+        max_matches: usize,
+    ) -> Result<Vec<PatternMatch>, OverlapError> {
+        self.find_overlapping_with_limit::<true>(text, max_matches)
+    }
+
+    /// The overlapping scan both public spellings drive. `BOUNDED` picks the
+    /// budgeted variant at compile time, so [`CompiledPatterns::find_overlapping`]
+    /// pays no branch or arithmetic for the check.
+    fn find_overlapping_with_limit<const BOUNDED: bool>(
+        &self,
+        text: &str,
+        max_matches: usize,
+    ) -> Result<Vec<PatternMatch>, OverlapError> {
         if self.canonical.is_empty() {
             return Ok(Vec::new());
         }
@@ -1805,12 +1884,13 @@ impl CompiledPatterns {
             if boundaries && !outer_word_boundaries_hold(haystack.raw, raw_start, raw_end) {
                 continue;
             }
+            // Only a reportable occurrence is counted, and the refusal lands
+            // before the reservation, the end-offset conversion, and the push.
+            if BOUNDED && matches.len() == max_matches {
+                return Err(OverlapError::MatchLimitExceeded { max_matches });
+            }
             if matches.len() == matches.capacity() {
-                // Amortized growth through the fallible reservation, so an
-                // allocator refusal is the catchable error, never an abort.
-                matches
-                    .try_reserve(1)
-                    .map_err(|_| OverlapError::ReservationRefused)?;
+                reserve_overlap_slot::<BOUNDED>(&mut matches, max_matches)?;
             }
             matches.push(PatternMatch {
                 start: raw_start,
@@ -5008,6 +5088,113 @@ mod tests {
         );
     }
 
+    /// The budget refusal is a leaf error too; its message names the budget
+    /// the caller gave, so the caller learns the bound it passed rather than
+    /// the size of the answer it never got.
+    #[test]
+    fn overlap_match_limit_refusal_is_a_leaf_error_naming_the_budget() {
+        use std::error::Error as _;
+
+        let exceeded = OverlapError::MatchLimitExceeded { max_matches: 3 };
+        assert!(exceeded.source().is_none());
+        assert_eq!(
+            exceeded.to_string(),
+            "max_matches exceeded: more than 3 matches"
+        );
+    }
+
+    /// The budget is exact on both sides for `k = 0, 1, 2, 100`: the answer
+    /// while the text holds `k` occurrences is the unbounded answer verbatim,
+    /// and one more occurrence refuses, naming the budget. A budget past the
+    /// answer (including `usize::MAX`) is the unbounded answer again.
+    #[test]
+    fn bounded_overlaps_are_exact_on_both_sides_of_the_budget() {
+        let cp = compiled(&["aa"]);
+        for k in [0usize, 1, 2, 100] {
+            // `"a" * (n + 1)` spells `n` overlapping occurrences of "aa".
+            let at_budget = "a".repeat(k + 1);
+            let unbounded = cp.find_overlapping(&at_budget).expect("overlap scan");
+            assert_eq!(unbounded.len(), k, "fixture holds k occurrences: {k}");
+            assert_eq!(
+                tuples(
+                    cp.find_overlapping_bounded(&at_budget, k)
+                        .expect("a budget equal to the answer is enough")
+                ),
+                tuples(unbounded),
+                "budget == occurrences: {k}"
+            );
+
+            let over_budget = "a".repeat(k + 2);
+            let unbounded = cp.find_overlapping(&over_budget).expect("overlap scan");
+            assert_eq!(unbounded.len(), k + 1, "fixture holds k + 1: {k}");
+            match cp.find_overlapping_bounded(&over_budget, k) {
+                Err(OverlapError::MatchLimitExceeded { max_matches }) => {
+                    assert_eq!(max_matches, k, "the refusal names the budget: {k}");
+                }
+                other => panic!("expected the match-limit refusal at {k}: {other:?}"),
+            }
+            for budget in [k + 1, usize::MAX] {
+                assert_eq!(
+                    tuples(
+                        cp.find_overlapping_bounded(&over_budget, budget)
+                            .expect("a budget past the answer is enough")
+                    ),
+                    tuples(unbounded.clone()),
+                    "budget {budget} over {} occurrences",
+                    k + 1
+                );
+            }
+        }
+    }
+
+    /// A budget is never reserved up front: `usize::MAX` over a one-match text
+    /// allocates like an unbounded scan, so the budget alone cannot exhaust
+    /// memory. The allocator may over-allocate a requested slot, so the pin is
+    /// the small constant an unbounded scan reaches, not an exact capacity.
+    #[test]
+    fn bounded_overlap_scan_never_reserves_from_the_budget() {
+        let cp = compiled(&["a"]);
+        let matches = cp
+            .find_overlapping_bounded("a", usize::MAX)
+            .expect("bounded scan");
+        assert_eq!(tuples(matches.clone()), vec![(0, 1, 0)]);
+        assert!(
+            matches.capacity() <= 16,
+            "one match reserved {} slots from a usize::MAX budget",
+            matches.capacity()
+        );
+    }
+
+    /// The budget counts only reportable occurrences: a boundary-invalid
+    /// candidate is filtered out before both the check and the push, so a
+    /// budget of one succeeds on a text whose raw candidates include a
+    /// boundary-invalid superstring.
+    #[test]
+    fn bounded_overlap_budget_counts_only_boundary_valid_occurrences() {
+        let cp = compiled_bounded(
+            &["budget", "budget workshop"],
+            PatternCaseMatching::Sensitive,
+        );
+        assert_eq!(
+            tuples(
+                cp.find_overlapping_bounded("budget workshopper", 1)
+                    .expect("the boundary-invalid candidate must not count")
+            ),
+            vec![(0, 6, 0)]
+        );
+        assert!(matches!(
+            cp.find_overlapping_bounded("budget workshop", 1),
+            Err(OverlapError::MatchLimitExceeded { max_matches: 1 })
+        ));
+        assert_eq!(
+            tuples(
+                cp.find_overlapping_bounded("budget workshop", 2)
+                    .expect("bounded scan")
+            ),
+            vec![(0, 6, 0), (0, 15, 1)]
+        );
+    }
+
     #[test]
     fn overlapping_matches_report_every_occurrence_in_canonical_order() {
         // The overlap the leftmost-longest scan necessarily hides: "aa"
@@ -5254,6 +5441,31 @@ mod tests {
                 expected,
                 "overlaps: {context}"
             );
+            // The budgeted spelling reports the same answer at the exact
+            // count and fails closed one below it.
+            assert_eq!(
+                tuples(
+                    cp.find_overlapping_bounded(&text, expected.len())
+                        .unwrap_or_else(|err| panic!(
+                            "bounded overlap scan failed: {context}: {err}"
+                        ))
+                ),
+                expected,
+                "bounded overlaps at the exact count: {context}"
+            );
+            if let Some(below) = expected.len().checked_sub(1) {
+                match cp.find_overlapping_bounded(&text, below) {
+                    Err(OverlapError::MatchLimitExceeded { max_matches }) => {
+                        assert_eq!(
+                            max_matches, below,
+                            "the refusal names the budget: {context}"
+                        );
+                    }
+                    other => {
+                        panic!("expected the match-limit refusal at {below}: {context}: {other:?}")
+                    }
+                }
+            }
             // A resolved leftmost-longest match is one of the occurrences, so
             // the two answers cannot disagree about what matched.
             for found in tuples(cp.find(&text)) {
@@ -5270,6 +5482,10 @@ mod tests {
         }
     }
 
+    /// Eight threads released against one cold `OnceLock`, mixing the
+    /// unbounded scan with the exact-budget and overflowing spellings: every
+    /// thread reports the same automaton address, so the budgeted calls share
+    /// the lazily built `Standard` automaton instead of rebuilding it.
     #[test]
     fn concurrent_first_overlapping_scans_initialize_and_reuse_one_automaton() {
         use std::sync::{Arc, Barrier};
@@ -5300,6 +5516,18 @@ mod tests {
                     for _ in 0..64 {
                         let found = tuples(cp.find_overlapping(text).expect("overlap scan"));
                         assert_eq!(found, expected);
+                        assert_eq!(
+                            tuples(
+                                cp.find_overlapping_bounded(text, expected.len())
+                                    .expect("exact-budget scan")
+                            ),
+                            expected
+                        );
+                        assert!(matches!(
+                            cp.find_overlapping_bounded(text, expected.len() - 1),
+                            Err(OverlapError::MatchLimitExceeded { max_matches })
+                                if max_matches == expected.len() - 1
+                        ));
                     }
                     cp.overlap_automaton().expect("overlap automaton") as *const _ as usize
                 }));
