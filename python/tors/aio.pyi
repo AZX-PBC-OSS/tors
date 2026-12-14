@@ -134,7 +134,12 @@ async def finalize_utf8(
 ) -> tuple[str, str]: ...
 async def b64_encode_bytes(raw: bytes, *, urlsafe: bool = False, padding: bool = True) -> str: ...
 async def b64_decode(
-    s: str, *, validate: bool = True, urlsafe: bool = False, padding: bool = True
+    s: str,
+    *,
+    validate: bool = True,
+    urlsafe: bool = False,
+    padding: bool = True,
+    strict_padding_bits: bool = False,
 ) -> bytes: ...
 async def decode_utf16(
     raw: bytes,

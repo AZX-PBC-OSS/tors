@@ -21,7 +21,7 @@ libfuzzer-sys = "0.4"
 # the root Cargo.toml's by hand (sha2 0.11 / const-hex 1.19, matching
 # Cargo.toml's own dependency lines) — a root bump needs the same bump
 # here or this comment is a lie; dependabot's /fuzz lane ignores these
-# three for exactly that reason (see .github/dependabot.yml).
+# oracle pins for exactly that reason (see .github/dependabot.yml).
 sha2 = "0.11"
 const-hex = "1.19"
 # The chunk_hierarchical target's independent cluster oracle: the same
@@ -48,6 +48,13 @@ twox-hash = { version = "2.1", default-features = false, features = ["xxhash64",
 # re-implementing ISO-8601. Same hand-synced-to-root pin discipline as
 # sha2/const-hex above.
 jiff = { version = "1.1", default-features = false, features = ["std"] }
+# The b64_decode target's independent canonical-trailing-bits oracle: the
+# same crate (and version) the root crate uses for its encoders, so the fuzz
+# differential checks RFC 4648 §3.5's rule against an implementation that
+# already enforces it instead of trusting the code under test to re-answer its
+# own question. Hand-synced to the root `base64` pin like the oracle deps
+# above.
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 
 [dependencies.tors]
 # The crates.io package is `tors-core` (the plain `tors` name is an unrelated,

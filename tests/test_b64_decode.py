@@ -537,7 +537,7 @@ _DECODE_MODE_BATTERY: list[tuple[str, bool, bool, bool, bytes | tuple[str, str]]
 
 
 def _decode_mode_outcome(
-    s: str, *, validate: bool, urlsafe: bool, padding: bool
+    s: str, *, validate: bool, urlsafe: bool, padding: bool, strict_padding_bits: bool
 ) -> bytes | tuple[str, str]:
     """``_tors_outcome`` with the mode switches passed explicitly.
 
@@ -546,7 +546,13 @@ def _decode_mode_outcome(
     comparison against the live signature defaults rather than a tautology.
     """
     try:
-        return b64_decode(s, validate=validate, urlsafe=urlsafe, padding=padding)
+        return b64_decode(
+            s,
+            validate=validate,
+            urlsafe=urlsafe,
+            padding=padding,
+            strict_padding_bits=strict_padding_bits,
+        )
     except Exception as exc:  # noqa: BLE001 - the battery's own classification
         return type(exc).__qualname__, str(exc)
 
@@ -604,7 +610,13 @@ class TestUrlSafeAndUnpaddedDecoding:
         validate: bool,
         expected: bytes | tuple[str, str],
     ) -> None:
-        outcome = _decode_mode_outcome(s, validate=validate, urlsafe=urlsafe, padding=padding)
+        outcome = _decode_mode_outcome(
+            s,
+            validate=validate,
+            urlsafe=urlsafe,
+            padding=padding,
+            strict_padding_bits=False,
+        )
         assert outcome == expected
 
     @given(
@@ -622,7 +634,11 @@ class TestUrlSafeAndUnpaddedDecoding:
         for urlsafe in (False, True):
             for validate in (True, False):
                 assert _decode_mode_outcome(
-                    s, validate=validate, urlsafe=urlsafe, padding=False
+                    s,
+                    validate=validate,
+                    urlsafe=urlsafe,
+                    padding=False,
+                    strict_padding_bits=False,
                 ) == _stdlib_optional_outcome(s, validate=validate, urlsafe=urlsafe), (
                     f"{s=!r} {urlsafe=} {validate=}"
                 )
@@ -650,7 +666,11 @@ class TestUrlSafeAndUnpaddedDecoding:
         for validate in (True, False):
             for s in ("Zm9v", "Zg==", "Zg", "Z", "Zm9v!", "Zg==Zg==", "===="):
                 assert _decode_mode_outcome(
-                    s, validate=validate, urlsafe=False, padding=True
+                    s,
+                    validate=validate,
+                    urlsafe=False,
+                    padding=True,
+                    strict_padding_bits=False,
                 ) == _tors_outcome(s, validate), f"{s!r} validate={validate}"
 
     def test_the_stdlib_urlsafe_oracle_decodes_padded_url_safe_output(self) -> None:
@@ -686,6 +706,135 @@ class TestUrlSafeAndUnpaddedDecoding:
             assert type(excinfo.value) is ValueError
 
 
+# The strict-padding-bits flag's literal battery (RFC 4648 §3.5): every row
+# runs with ``strict_padding_bits=True``, and the non-canonical twin of each
+# canonical pair differs only in the final symbol's unused low bits (4 bits
+# for a 2-symbol tail, 2 for a 3-symbol tail), which is the exact condition
+# the flag rejects. (input, urlsafe, padding, validate) -> expected.
+_STRICT_BITS_BATTERY: list[tuple[str, bool, bool, bool, bytes | tuple[str, str]]] = [
+    # --- canonical final symbols stay accepted, padded and unpadded ---
+    ("", False, True, True, b""),
+    ("Zm9v", False, True, True, b"foo"),
+    ("Zm9vYmFy", False, True, True, b"foobar"),
+    ("Zg==", False, True, True, b"f"),
+    ("Zg", False, False, True, b"f"),
+    ("Zm8=", False, True, True, b"fo"),
+    ("Zm8", False, False, True, b"fo"),
+    ("--8=", True, True, True, b"\xfb\xef"),
+    ("--8", True, False, True, b"\xfb\xef"),
+    ("aQ==", True, True, True, b"i"),
+    # --- 2-symbol tails (4 unused bits): a non-zero low nibble is rejected ---
+    ("Zh==", False, True, True, ("Error", "Incorrect padding")),
+    ("Zv==", False, True, True, ("Error", "Incorrect padding")),
+    ("Zh", False, False, True, ("Error", "Incorrect padding")),
+    ("aR==", True, True, True, ("Error", "Incorrect padding")),
+    # --- 3-symbol tails (2 unused bits): a non-zero low bit pair is rejected ---
+    ("Zm9=", False, True, True, ("Error", "Incorrect padding")),
+    ("Zm9", False, False, True, ("Error", "Incorrect padding")),
+    ("--9=", True, True, True, ("Error", "Incorrect padding")),
+    ("--9", True, False, True, ("Error", "Incorrect padding")),
+    # --- lenient mode: line-wrapped canonical output passes, and the padded
+    # --- non-canonical twin fails where its pad completes the quantum ---
+    ("Zg==\n", False, True, False, b"f"),
+    ("Zm9vYg==\n", False, True, False, b"foob"),
+    ("Zg==Zg==", False, True, False, b"f\x06`"),
+    ("Zh==\n", False, True, False, ("Error", "Incorrect padding")),
+    ("Zh==Zg==", False, True, False, ("Error", "Incorrect padding")),
+    # --- orthogonal to validate and padding on every other axis ---
+    ("Zh==", False, True, False, ("Error", "Incorrect padding")),
+    ("Zm9=", False, True, False, ("Error", "Incorrect padding")),
+    ("Zm9", False, False, False, ("Error", "Incorrect padding")),
+    ("Zh", False, False, False, ("Error", "Incorrect padding")),
+]
+
+
+class TestStrictPaddingBits:
+    """RFC 4648 §3.5's canonical trailing-bit rule as the optional
+    ``strict_padding_bits`` keyword: orthogonal to ``validate``, ``urlsafe``,
+    and ``padding``, rejecting a non-zero unused bit in the final symbol with
+    the same real ``binascii.Error`` every other decode error uses. Off by
+    default, where the non-canonical spelling stays accepted exactly as
+    ``base64.b64decode`` accepts it."""
+
+    @pytest.mark.parametrize(
+        ("s", "urlsafe", "padding", "validate", "expected"),
+        _STRICT_BITS_BATTERY,
+        ids=[
+            f"{s!a}-{'urlsafe' if u else 'standard'}-"
+            f"{'required' if p else 'optional'}-{'strict' if v else 'lenient'}"
+            for s, u, p, v, _ in _STRICT_BITS_BATTERY
+        ],
+    )
+    def test_each_recorded_row(
+        self,
+        s: str,
+        urlsafe: bool,
+        padding: bool,
+        validate: bool,
+        expected: bytes | tuple[str, str],
+    ) -> None:
+        outcome = _decode_mode_outcome(
+            s,
+            validate=validate,
+            urlsafe=urlsafe,
+            padding=padding,
+            strict_padding_bits=True,
+        )
+        assert outcome == expected
+
+    def test_raises_the_real_binascii_error_with_the_incorrect_padding_message(self) -> None:
+        """The flag's rejection is the same real ``binascii.Error`` (and so
+        the same ``ValueError`` subclass) as every other decode error, with the
+        one message the core already renders for ``IncorrectPadding``."""
+        for s, kwargs in [
+            ("Zh==", {}),
+            ("Zm9=", {}),
+            ("--9=", {"urlsafe": True}),
+            ("Zh", {"padding": False}),
+        ]:
+            with pytest.raises(binascii.Error, match="^Incorrect padding$") as excinfo:
+                b64_decode(s, strict_padding_bits=True, **kwargs)
+            assert type(excinfo.value) is binascii.Error
+            assert isinstance(excinfo.value, ValueError)
+
+    @pytest.mark.parametrize(
+        ("s", "kwargs"),
+        [
+            ("Zh==", {}),
+            ("Zv==", {}),
+            ("Zm9=", {}),
+            ("Zh", {"padding": False}),
+            ("Zm9", {"padding": False}),
+            ("--9=", {"urlsafe": True}),
+            ("aR==", {"urlsafe": True}),
+        ],
+        ids=lambda value: value if isinstance(value, str) else "",
+    )
+    def test_off_keeps_the_legacy_acceptance(self, s: str, kwargs: dict) -> None:
+        """With the flag off (the default, spelled out) the non-canonical
+        symbol decodes exactly as before; turning the flag on rejects the same
+        input. The pair is what makes the flag additive rather than a behavior
+        change to the shipped spelling."""
+        decoded = b64_decode(s, **kwargs)
+        assert b64_decode(s, strict_padding_bits=False, **kwargs) == decoded
+        with pytest.raises(binascii.Error, match="Incorrect padding"):
+            b64_decode(s, strict_padding_bits=True, **kwargs)
+
+    @given(st.binary(max_size=96))
+    @settings(max_examples=300)
+    def test_accepts_every_canonical_encoder_output(self, raw: bytes) -> None:
+        """The encoder only ever emits canonical quanta, so its output must
+        decode under the flag in every mode: the rejection is confined to
+        inputs no conforming encoder produces."""
+        for urlsafe in (False, True):
+            for padding in (True, False):
+                encoded = b64_encode_bytes(raw, urlsafe=urlsafe, padding=padding)
+                assert (
+                    b64_decode(encoded, urlsafe=urlsafe, padding=False, strict_padding_bits=True)
+                    == raw
+                )
+
+
 class TestArgumentContract:
     @pytest.mark.parametrize(
         "not_str",
@@ -699,17 +848,25 @@ class TestArgumentContract:
         with pytest.raises(TypeError):
             b64_decode(not_str)  # type: ignore[arg-type]
 
-    @pytest.mark.parametrize("keyword", ["validate", "urlsafe", "padding"])
+    @pytest.mark.parametrize(
+        "keyword", ["validate", "urlsafe", "padding", "strict_padding_bits"]
+    )
     @pytest.mark.parametrize(
         "value", [1, 0, "true", None, 1.0], ids=["int1", "int0", "str", "none", "float"]
     )
     def test_non_bool_keywords_raise_type_error(self, keyword: str, value: object) -> None:
-        """``validate``, ``urlsafe`` and ``padding`` are booleans at the
-        boundary: pyo3's ``bool`` extraction raises ``TypeError`` for any
-        non-``bool`` (ints, strings, ``None``) rather than truth-testing an
-        arbitrary object."""
+        """``validate``, ``urlsafe``, ``padding`` and ``strict_padding_bits``
+        are booleans at the boundary: pyo3's ``bool`` extraction raises
+        ``TypeError`` for any non-``bool`` (ints, strings, ``None``) rather
+        than truth-testing an arbitrary object."""
         with pytest.raises(TypeError):
             b64_decode("Zm9v", **{keyword: value})  # type: ignore[arg-type]
+
+    def test_mode_keywords_are_keyword_only(self) -> None:
+        """Every switch after ``s`` is keyword-only, so a positional call is a
+        ``TypeError`` rather than a silent reinterpretation of the arguments."""
+        with pytest.raises(TypeError):
+            b64_decode("Zg==", True, False, True, True)
 
     @pytest.mark.parametrize("validate", [True, False])
     def test_non_ascii_str_raises_value_error_before_any_decoding(self, validate: bool) -> None:
