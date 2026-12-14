@@ -773,6 +773,20 @@ _PG_DETAIL_ESCAPED_RE = re.compile(
 #: from these frozensets so the oracle keeps one source of truth.
 _AUTHORITY_HARD_TERMINATORS = frozenset('/?#"<>{}[]')
 _AUTHORITY_LOG_DELIMITERS = frozenset("&;,'()")
+#: The canonical-port boundary's byte classes, spelled explicitly so the oracle
+#: is ASCII-strict without relying on ``str.isalnum`` (which accepts non-ASCII
+#: letters and digits where the live ``u8::is_ascii_*`` predicates do not).
+_ASCII_LETTERS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+_ASCII_ALNUM_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+)
+_ASCII_DIGITS = frozenset("0123456789")
+_ASCII_HOST_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
+)
+_ASCII_KV_KEY_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-"
+)
 _AUTHORITY_HARD_CLASS = "".join(
     re.escape(c) for c in sorted(_AUTHORITY_HARD_TERMINATORS)
 )
@@ -1152,13 +1166,91 @@ LOG_RULES_DEFAULT: tuple[str, ...] = tuple(
 LOG_RULES_ALL: tuple[str, ...] = SCRUB_RULES
 
 
+def _is_valid_host_prefix(prefix: str) -> bool:
+    """Whether ``prefix`` reads as the host part of an authority: non-empty,
+    every char ASCII ``[A-Za-z0-9._-]``, and at least one ASCII alphanumeric.
+    The memberships are ASCII-only sets, so a non-ASCII digit or letter is a
+    host miss exactly as it is for the live ``u8::is_ascii_*`` predicates."""
+    return (
+        bool(prefix)
+        and all(ch in _ASCII_HOST_CHARS for ch in prefix)
+        and any(ch in _ASCII_ALNUM_CHARS for ch in prefix)
+    )
+
+
+def _starts_with_kv_key_eq(rest: str) -> bool:
+    """Whether ``rest`` begins with an ASCII field key immediately followed by
+    ``=`` (``[A-Za-z_][A-Za-z0-9_.-]*=``), with no whitespace skipped: the
+    immediate right context that makes a post-port ``&``/``;``/``,`` a
+    ``key=value`` log field rather than the next byte of a password."""
+    if not rest or (rest[0] not in _ASCII_LETTERS and rest[0] != "_"):
+        return False
+    for ch in rest[1:]:
+        if ch == "=":
+            return True
+        if ch not in _ASCII_KV_KEY_CHARS:
+            return False
+    return False
+
+
+def _canonical_port_end(text: str, start: int) -> int | None:
+    """The end offset of a canonical port starting at ``start``, or ``None``:
+    1..=5 ASCII digits, no leading ``0``, value ``1..=65_535``."""
+    end = start
+    while end < len(text) and end - start < 5 and text[end] in _ASCII_DIGITS:
+        end += 1
+    digits = text[start:end]
+    if not digits or digits[0] == "0" or int(digits) > 65_535:
+        return None
+    return end
+
+
+def _post_port_log_boundary(
+    text: str,
+    authority_start: int,
+    first_colon: int,
+    last_at_before_first_colon: int | None,
+) -> int | None:
+    """The offset of the log delimiter that ends a bare ported origin, or
+    ``None`` when the authority cannot be told apart from a password.
+
+    A ``scheme://host:port`` followed immediately by ``&``, ``;``, or ``,`` and
+    a ``key=`` field is a URL with a glued log field, not a credential.
+    Evaluated only at the authority's FIRST ``:``; a later colon or ``@`` never
+    re-arms it. When that first colon is not followed by this exact
+    port-and-field shape, a password carrying later ``@`` or ``:`` chars keeps
+    its whole mask. The host
+    prefix starts after the last ``@`` before that colon, so an email-shaped
+    username does not have to look like a host. Only ``&``, ``;``, and ``,``
+    count as the delimiter (never ``'``, ``(``, or ``)``), keeping the
+    single-quoted repr's fail-closed whole mask."""
+    host_start = (
+        authority_start
+        if last_at_before_first_colon is None
+        else last_at_before_first_colon + 1
+    )
+    if host_start > first_colon or not _is_valid_host_prefix(
+        text[host_start:first_colon]
+    ):
+        return None
+    delim_pos = _canonical_port_end(text, first_colon + 1)
+    if delim_pos is None or delim_pos >= len(text) or text[delim_pos] not in "&;,":
+        return None
+    if not _starts_with_kv_key_eq(text[delim_pos + 1 :]):
+        return None
+    return delim_pos
+
+
 def _uri_userinfo_spans(text: str) -> list[tuple[int, int]]:
     """The `uri_userinfo` pass's edits: treat the earliest authority-inline
     repr-escaped PostgreSQL `DETAIL:` marker (sharing
     `_PG_DETAIL_ESCAPED_PREFIX` with `pg_detail_lines`) as an unconditional
     fail-closed boundary, or otherwise split at the last `@` within the
     authority component (before a hard terminator or EOF). The username stops
-    at either delimiter tier; the password stops only at a hard terminator."""
+    at either delimiter tier; the password stops only at a hard terminator.
+    A bare ported origin whose glued `key=` field is recognized by
+    `_post_port_log_boundary` emits no edit, so the field's `@` survives for
+    the contact-email pass."""
     spans: list[tuple[int, int]] = []
     pos = 0
     n = len(text)
@@ -1182,6 +1274,19 @@ def _uri_userinfo_spans(text: str) -> list[tuple[int, int]]:
         else:
             at_rel = tail.rfind("@")
             end = auth_start + at_rel if at_rel > 0 else auth_start
+            if at_rel > 0:
+                group = m.group(1)
+                authority_start = m.start(1) + group.index("://") + 3
+                at_before_colon = group.rfind("@")
+                delim_pos = _post_port_log_boundary(
+                    text,
+                    authority_start,
+                    m.end(1),
+                    None if at_before_colon < 0 else m.start(1) + at_before_colon,
+                )
+                if delim_pos is not None and delim_pos < end:
+                    pos = auth_start
+                    continue
         if end <= auth_start:
             pos = auth_start
             continue
@@ -1228,8 +1333,14 @@ def _scan_authority(
     `(first_colon, last_at, detail_start)`, stopping at the first hard
     terminator, the first log delimiter before the first `:`, or an escaped
     `DETAIL:` marker (or EOF). Shared by the full and passwordless masks so the
-    two agree on where an authority ends."""
+    two agree on where an authority ends.
+
+    When `_post_port_log_boundary` recognizes a bare ported origin followed by
+    a glued `key=` field, `last_at` moves back to the last `@` before the first
+    `:`, so the recorded userinfo ends at the absorbed username and the field's
+    `@` never anchors the widest modes."""
     last_at: int | None = None
+    last_at_before_first_colon: int | None = None
     first_colon: int | None = None
     detail_start: int | None = None
     i = authority_start
@@ -1245,9 +1356,17 @@ def _scan_authority(
             break
         if ch == "@":
             last_at = i
+            if first_colon is None:
+                last_at_before_first_colon = i
         elif ch == ":" and first_colon is None:
             first_colon = i
         i += 1
+    if detail_start is None and first_colon is not None and last_at is not None:
+        delim_pos = _post_port_log_boundary(
+            text, authority_start, first_colon, last_at_before_first_colon
+        )
+        if delim_pos is not None and delim_pos < last_at:
+            last_at = last_at_before_first_colon
     return first_colon, last_at, detail_start
 
 
@@ -1308,11 +1427,12 @@ def _uri_userinfo_full_mask(text: str) -> str:
 
 def _uri_userinfo_passwordless_spans(text: str) -> list[tuple[int, int]]:
     """The `uri_userinfo_passwordless` pass's edits: a passwordless
-    `scheme://token@host` authority masks its token. Fires iff the last `@`
-    sits past the authority start AND no `:` precedes it in the authority,
-    which keeps every `user:password@host` shape out of this lane. The mask
-    runs to an escaped `DETAIL:` marker when one truncates the authority,
-    otherwise to the `@` itself."""
+    `scheme://token@host` authority masks its token. Fires iff the
+    userinfo-ending `@` sits past the authority start AND no `:` precedes it
+    in the authority, which keeps every `user:password@host` shape out of this
+    lane. A canonical port glued to a `key=` field records the last `@` before
+    that first colon as the userinfo end. The mask runs to an escaped `DETAIL:`
+    marker when one truncates the authority, otherwise to the `@` itself."""
     spans: list[tuple[int, int]] = []
     pos = 0
     while (m := _URI_FULL_RE.search(text, pos)) is not None:

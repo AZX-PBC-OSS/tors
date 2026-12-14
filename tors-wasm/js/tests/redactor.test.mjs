@@ -2759,6 +2759,31 @@ test("a log:uri_userinfo_full builtin masks the whole userinfo with UTF-16 spans
   );
 });
 
+test("a staged userinfo then contact-email pipeline keeps a ported origin's field for stage 1", () => {
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("userinfo_full", "log:uri_userinfo_full", { stage: 0 }),
+      Rule.builtin("email", "pii:contact_email", { stage: 1, replace: "[REDACTED]" }),
+    ]),
+    (redactor) => {
+      for (const field of ["&", ";", ","]) {
+        const text = `url=https://example.test:8080${field}email=ada@example.test`;
+        assert.equal(
+          redactor.scrub(text),
+          `url=https://example.test:8080${field}email=[REDACTED]`,
+          text,
+        );
+      }
+      const ported = "url=https://token@host:8080&email=ada@example.test";
+      assert.equal(
+        redactor.scrub(ported),
+        "url=https://***@host:8080&email=[REDACTED]",
+      );
+      assert.equal(redactor.scrub(ported).includes("token"), false);
+    },
+  );
+});
+
 test("a log:bare_bearer builtin masks token-shaped values with UTF-16 spans", () => {
   withHandle(
     CompiledRedactor.fromRules([Rule.builtin("bearer", "log:bare_bearer")]),
@@ -2861,6 +2886,17 @@ test("a log:uri_userinfo_passwordless builtin masks passwordless authorities wit
       ]) {
         assert.equal(redactor.scrub(untouched), untouched);
         assert.deepEqual(redactor.findSpans(untouched), []);
+      }
+
+      // A ported authority still masks the token: the glued `key=` field ends
+      // the authority instead of making the field's `@` the userinfo end.
+      for (const field of ["&", ";", ","]) {
+        const text = `https://token@host:8080${field}email=ada@example.test`;
+        const expected = `https://***@host:8080${field}email=ada@example.test`;
+        assert.equal(redactor.scrub(text), expected, text);
+        const spans = redactor.findSpans(text);
+        assert.equal(spans.length, 1, text);
+        assert.equal(text.slice(spans[0].start, spans[0].end), "token", text);
       }
 
       const text = "🔐 https://token@host";

@@ -1484,6 +1484,30 @@ def test_a_staged_userinfo_then_contact_email_pipeline_redacts_a_log_fields_emai
             "url=https://example.test&ts=10:00:00&email=[REDACTED]",
         ),
         (
+            "url=https://example.test:8080&email=ada@example.test",
+            "url=https://example.test:8080&email=[REDACTED]",
+        ),
+        (
+            "url=https://example.test:8080;email=ada@example.test",
+            "url=https://example.test:8080;email=[REDACTED]",
+        ),
+        (
+            "url=https://example.test:8080,email=ada@example.test",
+            "url=https://example.test:8080,email=[REDACTED]",
+        ),
+        (
+            "url=https://127.0.0.1:8080&email=ada@example.test",
+            "url=https://127.0.0.1:8080&email=[REDACTED]",
+        ),
+        (
+            "url=https://localhost:8080&email=ada@example.test",
+            "url=https://localhost:8080&email=[REDACTED]",
+        ),
+        (
+            "url=https://example.test:8080&ts=10:00:00&email=ada@example.test",
+            "url=https://example.test:8080&ts=10:00:00&email=[REDACTED]",
+        ),
+        (
             '{"url":"https://example.test:8080","email":"ada@example.test"}',
             '{"url":"https://example.test:8080","email":"[REDACTED]"}',
         ),
@@ -1511,6 +1535,20 @@ def test_a_staged_userinfo_then_contact_email_pipeline_redacts_a_log_fields_emai
     sequential_firing = tors.scrub_pii(log_scrubbed)
     assert "ada@example.test" not in sequential_firing
     assert sequential_firing == f"url=https://***@host&email={email_marker}"
+
+    # A ported passwordless token: the boundary records the `@` before the
+    # port, so stage 0 masks the token instead of leaking it and stage 1 still
+    # receives the whole trailing address.
+    ported = "url=https://token@host:8080&email=ada@example.test"
+    ported_expected = "url=https://***@host:8080&email=[REDACTED]"
+    assert redactor.scrub(ported) == ported_expected
+    ported_log = tors.scrub_log_text(ported, rules=["uri_userinfo_full"])
+    assert ported_log == "url=https://***@host:8080&email=ada@example.test"
+    sequential_ported = tors.scrub_pii(ported_log)
+    assert "ada@example.test" not in sequential_ported
+    assert sequential_ported == f"url=https://***@host:8080&email={email_marker}"
+    # The token itself never survives either stage.
+    assert "token" not in redactor.scrub(ported)
 
 
 def test_builtin_cookie_headers_redacts_cookie_values_and_preserves_prose() -> None:

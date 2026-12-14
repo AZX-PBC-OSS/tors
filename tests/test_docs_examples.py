@@ -276,6 +276,62 @@ class TestApiReferenceExamples:
             == "x-api-key: ***"
         )
 
+    def test_scrub_log_text_ported_origin_boundaries(self) -> None:
+        # docs/api.md's `uri_userinfo` bullet: a canonical port glued to a
+        # `key=` field ends a bare origin there, while a port-shaped password,
+        # an email-shaped username, a non-`key=` tail, and a non-canonical
+        # port keep the documented outcome.
+        for text in (
+            "url=https://example.test:8080&email=ada@example.test",
+            "url=https://example.test:8080;email=ada@example.test",
+            "url=https://example.test:8080,email=ada@example.test",
+        ):
+            assert tors.scrub_log_text(text, ["uri_userinfo"]) is text, text
+        assert (
+            tors.scrub_log_text(
+                "https://token@host:8080&email=ada@example.test",
+                ["uri_userinfo_passwordless"],
+            )
+            == "https://***@host:8080&email=ada@example.test"
+        )
+        # Non-canonical port spellings do not rewind the userinfo-ending `@`.
+        non_canonical = "https://token@host:08080&email=ada@example.test"
+        assert tors.scrub_log_text(non_canonical, ["uri_userinfo_passwordless"]) is non_canonical
+        assert (
+            tors.scrub_log_text(non_canonical, ["uri_userinfo"])
+            == "https://token@host:***@example.test"
+        )
+        assert (
+            tors.scrub_log_text(non_canonical, ["uri_userinfo_full"])
+            == "https://***@example.test"
+        )
+        for text, expected in (
+            (
+                "https://user:8080&email=ada@example.test",
+                "https://user:8080&email=ada@example.test",
+            ),
+            (
+                "https://user@contoso.com:8080&email=ada@example.test",
+                "https://user@contoso.com:8080&email=ada@example.test",
+            ),
+            (
+                "https://u:p@S3CRET:8080&k=v@host",
+                "https://u:***@host",
+            ),
+            (
+                "dsn=postgres://user:pass@db.internal:5432&email=ada@example.test",
+                "dsn=postgres://user:***@example.test",
+            ),
+        ):
+            assert tors.scrub_log_text(text, ["uri_userinfo"]) == expected, text
+        # Percent-encoding the delimiter keeps the credential reading.
+        assert (
+            tors.scrub_log_text(
+                "https://user:8080%26email=ada@example.test", ["uri_userinfo"]
+            )
+            == "https://user:***@example.test"
+        )
+
     def test_scrub_log_text_uri_userinfo_full_boundaries(self) -> None:
         # docs/api.md's `uri_userinfo_full` bullet: the widest mode masks the
         # whole userinfo, truncates fail-closed only after a real candidate,

@@ -431,8 +431,8 @@ def scrub_secrets_report(
 # too, and selecting uri_userinfo alongside it changes nothing (widest mode
 # wins). A passwordless authority's bare token is its own opt-in lane,
 # uri_userinfo_passwordless: it masks scheme://token@host when no `:`
-# precedes the last `@`, and runs fused with uri_userinfo (independent
-# scans, overlap union) when both are selected. The auth-header pass
+# precedes the userinfo-ending `@`, and runs fused with uri_userinfo
+# (independent scans, overlap union) when both are selected. The auth-header pass
 # combines `auth_headers` with the opt-in
 # bare_bearer rule (a token-shaped bare Bearer <token> value: RFC 6750
 # b64token run, clean right boundary excluding `:`, assignment-anchor and
