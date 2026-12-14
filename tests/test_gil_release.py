@@ -3479,6 +3479,24 @@ def _folded_span_report(redactor: tors.CompiledRedactor, corpus: str) -> object:
     return spans
 
 
+def _matched_labels(redactor: tors.CompiledRedactor, corpus: str) -> object:
+    """A fire-free classification: no label fires, so the walk cannot stop
+    early and every rule sweeps the whole corpus inside the detach. The
+    GIL-held residue is the argument borrow plus an EMPTY list, and asserting
+    emptiness keeps a future corpus that starts matching from silently turning
+    this cell into an early-exit cell."""
+    labels = redactor.matched_labels(corpus)
+    assert labels == []
+    return labels
+
+
+def _matched_labels_folded(redactor: tors.CompiledRedactor, corpus: str) -> object:
+    """The same full classification over both lanes of a non-identity fold."""
+    labels = redactor.matched_labels_folded(corpus, mode="ascii_printable")
+    assert labels == []
+    return labels
+
+
 @pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
 def test_compiled_redactor_scrub_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     size_bytes: int,
@@ -3554,6 +3572,42 @@ def test_compiled_redactor_folded_spans_in_a_thread_keeps_the_event_loop_at_hear
     asyncio.run(
         _assert_loop_stays_responsive(
             lambda: asyncio.to_thread(_folded_span_report, redactor, corpus)
+        )
+    )
+
+
+@pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
+def test_compiled_redactor_matched_labels_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
+    size_bytes: int,
+) -> None:
+    """The classification of that same no-splice scan: ``matched_labels``
+    walks every rule over the raw lane inside its single ``py.detach`` and
+    returns an EMPTY list, so the no-list-shape class applies -- the GIL-held
+    residue is the argument borrow alone. A lost detach pins the whole walk as
+    one gap at ratio ~1.0, which is what this cell convicts."""
+    redactor = _consumer_redactor()
+    corpus = _fold_corpus(size_bytes)
+    asyncio.run(
+        _assert_loop_stays_responsive(
+            lambda: asyncio.to_thread(_matched_labels, redactor, corpus),
+            ratio_budget=_REDACTOR_12MIB_RATIO_BUDGET,
+        )
+    )
+
+
+@pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
+def test_compiled_redactor_folded_labels_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
+    size_bytes: int,
+) -> None:
+    """The folded classification also owns one detach for the fold and both
+    scan lanes. The fire-free corpus prevents an early raw-lane answer and
+    leaves no label marshalling to mask a lost detach."""
+    redactor = _consumer_redactor()
+    corpus = _fold_corpus(size_bytes)
+    asyncio.run(
+        _assert_loop_stays_responsive(
+            lambda: asyncio.to_thread(_matched_labels_folded, redactor, corpus),
+            ratio_budget=_REDACTOR_12MIB_RATIO_BUDGET,
         )
     )
 

@@ -994,7 +994,7 @@ const FOLDED_AGREEMENT = [
   ],
 ];
 
-test("containsFolded and scrubFolded agree in all seven fold modes", () => {
+test("folded fire, scrub, and label classifications agree in all seven fold modes", () => {
   withHandle(CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 6 })]), (redactor) => {
     withHandle(CompiledRedactor.fromRules([]), (noRules) => {
       for (const [text, firesByMode] of FOLDED_AGREEMENT) {
@@ -1006,8 +1006,18 @@ test("containsFolded and scrubFolded agree in all seven fold modes", () => {
           const unchanged = noRules.scrubFolded(text, mode);
           const fires = redactor.containsFolded(text, mode);
           const scrubbed = redactor.scrubFolded(text, mode);
+          const labels = redactor.matchedLabelsFolded(text, { mode });
+          const expected = [
+            ...new Set(
+              redactor
+                .findSpansFolded(text, { mode, resolveOverlaps: false })
+                .map((span) => span.label),
+            ),
+          ].sort();
           assert.equal(fires, firesByMode[mode], label);
           assert.equal(scrubbed !== unchanged, fires, label);
+          assert.deepEqual(labels, expected, label);
+          assert.equal(labels.length > 0, fires, label);
           if (fires) assert.equal(scrubbed, "***", label);
         }
       }
@@ -1024,8 +1034,10 @@ test("containsFolded answers a validator rejection the same way in all seven fol
       for (const mode of FOLD_MODES) {
         assert.equal(redactor.containsFolded("sk-abcdefgh", mode), false, mode);
         assert.equal(redactor.scrubFolded("sk-abcdefgh", mode), "sk-abcdefgh", mode);
+        assert.deepEqual(redactor.matchedLabelsFolded("sk-abcdefgh", { mode }), [], mode);
         assert.equal(redactor.containsFolded("sk-abc12345", mode), true, mode);
         assert.equal(redactor.scrubFolded("sk-abc12345", mode), "***", mode);
+        assert.deepEqual(redactor.matchedLabelsFolded("sk-abc12345", { mode }), ["sk"], mode);
       }
     },
   );
@@ -1082,8 +1094,78 @@ test("folded scans reject non-boolean foldFullstop, including explicit null", ()
       refused("invalid_argument", () =>
         redactor.containsFolded("abcdef", "nfkc_invisible", undefined, invalid),
       );
+      refused("invalid_argument", () =>
+        redactor.matchedLabelsFolded("abcdef", {
+          mode: "nfkc_invisible",
+          foldFullstop: invalid,
+        }),
+      );
     }
   });
+});
+
+test("matchedLabels classifies what fired without building a report", () => {
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.prefix("sk", ["sk-"], { minTail: 4, label: "credential" }),
+      Rule.kv("password", ["password"], { label: "credential" }),
+      Rule.builtin("jwt", "log:jwt_tokens", { label: "token" }),
+    ]),
+    (redactor) => {
+      const jwt = `eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.${"A".repeat(43)}`;
+      // Two rules share one label, so the classification names it once.
+      assert.deepEqual(redactor.matchedLabels(`account=sk-abc12345&password=hunter2`), [
+        "credential",
+      ]);
+      assert.deepEqual(redactor.matchedLabels(jwt), ["token"]);
+      assert.deepEqual(redactor.matchedLabels("nothing sensitive here"), []);
+      // The label set is the labels `findSpans` reports without overlap
+      // resolution, and empty exactly when `contains` is false.
+      const mixed = `account=sk-abc12345 ${jwt}`;
+      const expected = [
+        ...new Set(redactor.findSpans(mixed, false).map((span) => span.label)),
+      ].sort();
+      assert.deepEqual(redactor.matchedLabels(mixed), expected);
+      assert.deepEqual(redactor.matchedLabels(mixed).length > 0, redactor.contains(mixed));
+      // A label classifies where `counts` accounts per rule name.
+      assert.deepEqual(Object.keys(redactor.scrubReport("account=sk-abc12345").counts), ["sk"]);
+    },
+  );
+});
+
+test("matchedLabelsFolded classifies both lanes without splicing", () => {
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.prefix("cennan_pat", ["w-"], { minTail: 32, tailCharset: "token_dot" }),
+    ]),
+    (redactor) => {
+      const token = `w-\u200b${"a".repeat(32)}`;
+      assert.deepEqual(redactor.matchedLabels(token), []);
+      assert.deepEqual(redactor.matchedLabelsFolded(token, { mode: "ascii_printable" }), [
+        "cennan_pat",
+      ]);
+      // A valid foldFullstop option reaches the folded classification: NFKC's
+      // default reveals this token, while opting out leaves U+3002 intact.
+      const fullstop = `w-ab\u3002${"a".repeat(29)}`;
+      assert.deepEqual(redactor.matchedLabelsFolded(fullstop, { mode: "nfkc_invisible" }), [
+        "cennan_pat",
+      ]);
+      assert.deepEqual(
+        redactor.matchedLabelsFolded(fullstop, { mode: "nfkc_invisible", foldFullstop: false }),
+        [],
+      );
+      for (const text of [token, "nothing", ""]) {
+        assert.equal(
+          redactor.matchedLabelsFolded(text).length > 0,
+          redactor.containsFolded(text),
+          text,
+        );
+      }
+      // An incoherent fold option is refused before any text is scanned.
+      refused("invalid_mode", () => redactor.matchedLabelsFolded("x", { mode: "nope" }));
+      refused("invalid_argument", () => redactor.matchedLabelsFolded("x", { maxChars: -1 }));
+    },
+  );
 });
 
 test("maxSpans refuses the scan instead of truncating the answer", () => {
@@ -1111,6 +1193,8 @@ test("maxInputChars short-circuits oversized text before any WASM copy", () => {
       for (const call of [
         () => redactor.scrub(over),
         () => redactor.contains(over),
+        () => redactor.matchedLabels(over),
+        () => redactor.matchedLabelsFolded(over),
         () => redactor.findSpans(over),
         () => redactor.scrubReport(over),
         () => redactor.scrubFolded(over),
@@ -1265,6 +1349,8 @@ test("the redact policy answers fail-closed while span reports still refuse", ()
       refused("input_limit_exceeded", () => redactor.findSpans(over));
       refused("input_limit_exceeded", () => redactor.scrubReport(over));
       refused("input_limit_exceeded", () => redactor.findSpansFolded(over));
+      refused("input_limit_exceeded", () => redactor.matchedLabels(over));
+      refused("input_limit_exceeded", () => redactor.matchedLabelsFolded(over));
 
       // The policy answers limit overflows only: an incoherent option still
       // reports itself, and it wins over the overflow.
@@ -1275,6 +1361,11 @@ test("the redact policy answers fail-closed while span reports still refuse", ()
       refused("invalid_mode", () => redactor.findSpansFolded(over, { mode: "nope" }));
       refused("invalid_argument", () => redactor.findSpansFolded(over, { maxChars: -1 }));
       refused("invalid_argument", () => redactor.findSpansFolded(over, { resolveOverlaps: null }));
+      refused("invalid_mode", () => redactor.matchedLabelsFolded(over, { mode: "nope" }));
+      refused("invalid_argument", () => redactor.matchedLabelsFolded(over, { maxChars: -1 }));
+      refused("invalid_argument", () =>
+        redactor.matchedLabelsFolded(over, { mode: "minimal", foldFullstop: true }),
+      );
 
       // The no-text validator keeps the fold's exact order: maxChars shape,
       // then foldFullstop shape, then the mode name and mode combination.
@@ -1314,8 +1405,13 @@ test("the redact policy answers fail-closed while span reports still refuse", ()
       refused("span_limit_exceeded", () => redactor.findSpans(two));
       refused("span_limit_exceeded", () => redactor.scrubReport(two));
       refused("span_limit_exceeded", () => redactor.findSpansFolded(two));
+      // No span is materialized, so the span budget never bounds a label set.
+      assert.deepEqual(redactor.matchedLabels(two), ["sk"]);
       refused("char_limit_exceeded", () =>
         redactor.findSpansFolded("abc", { maxChars: 2 }),
+      );
+      refused("char_limit_exceeded", () =>
+        redactor.matchedLabelsFolded("abc", { mode: "ascii_printable", maxChars: 2 }),
       );
     },
   );
@@ -1340,6 +1436,8 @@ test("input limits preserve argument and disposal error precedence", () => {
         () => redactor.scrubReport(null),
         () => redactor.findSpans(null, null),
         () => redactor.contains(null),
+        () => redactor.matchedLabels(null),
+        () => redactor.matchedLabelsFolded(null),
         () => redactor.scrubFolded(null),
         () => redactor.containsFolded(null),
         () => redactor.findSpansFolded(null, { resolveOverlaps: null }),
@@ -1357,6 +1455,8 @@ test("input limits preserve argument and disposal error precedence", () => {
         () => redactor.scrubReport("x"),
         () => redactor.findSpans("x"),
         () => redactor.contains("x"),
+        () => redactor.matchedLabels("x"),
+        () => redactor.matchedLabelsFolded("x"),
         () => redactor.scrubFolded("x"),
         () => redactor.containsFolded("x"),
         () => redactor.findSpansFolded("x"),
@@ -1402,6 +1502,12 @@ test("the portable limits spec's observations hold on this surface", () => {
       const report = redactor.scrubReport(text);
       assert.equal(report.text, observation.scrub, name);
       assert.deepEqual(report.spans, observation.spans, name);
+      assert.deepEqual(redactor.matchedLabels(text), observation.labels, name);
+      assert.deepEqual(
+        redactor.matchedLabelsFolded(text, { mode }),
+        observation.labels_folded,
+        name,
+      );
     }
 
     // A limit overflow is the compiled policy's answer for scrubs and the fire
@@ -1415,6 +1521,8 @@ test("the portable limits spec's observations hold on this surface", () => {
       refused("input_limit_exceeded", () => redactor.findSpans(text));
       refused("input_limit_exceeded", () => redactor.scrubReport(text));
       refused("input_limit_exceeded", () => redactor.findSpansFolded(text, { mode }));
+      refused("input_limit_exceeded", () => redactor.matchedLabels(text));
+      refused("input_limit_exceeded", () => redactor.matchedLabelsFolded(text, { mode }));
     }
   });
 });
@@ -1650,6 +1758,8 @@ test("compiled-handle text arguments are total, while spec and mode arguments st
         () => redactor.scrubReport("ok \udc00"),
         () => redactor.findSpans("\ud800"),
         () => redactor.contains("\ud800"),
+        () => redactor.matchedLabels("\ud800"),
+        () => redactor.matchedLabelsFolded("\ud800"),
         () => redactor.scrubFolded("\ud800"),
         () => redactor.containsFolded("\ud800"),
         () => redactor.findSpansFolded("\ud800"),
@@ -2120,7 +2230,7 @@ test("the key matcher agrees with the cross-surface parity matrix", () => {
 /**
  * The shared cross-surface rule matrix: one portable rule sequence per case plus the
  * text it must scrub, and, for a combined pipeline, the wider scan expectations
- * (`spans`, `report_counts`, `contains`, and the folded set). Consumed unchanged by the
+ * (`spans`, `report_counts`, `contains`, `labels`, and the folded set). Consumed unchanged by the
  * Rust core tests, the Python tests, and the WASM Rust tests.
  */
 const RULE_PARITY_MATRIX = JSON.parse(
@@ -2143,6 +2253,9 @@ test("the redactor agrees with the cross-surface rule parity matrix", () => {
       if ("spans" in entry) {
         assert.deepEqual(redactor.findSpans(text), entry.spans, name);
       }
+      if ("labels" in entry) {
+        assert.deepEqual(redactor.matchedLabels(text), entry.labels, name);
+      }
       if ("report_counts" in entry) {
         const report = redactor.scrubReport(text);
         assert.equal(report.text, scrub, name);
@@ -2158,6 +2271,13 @@ test("the redactor agrees with the cross-surface rule parity matrix", () => {
           entry.spans_folded,
           name,
         );
+        if ("labels_folded" in entry) {
+          assert.deepEqual(
+            redactor.matchedLabelsFolded(text, { mode }),
+            entry.labels_folded,
+            name,
+          );
+        }
       }
     });
   }

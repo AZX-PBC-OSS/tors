@@ -751,6 +751,8 @@ scrubbed_text: str = redactor.scrub("account=sk-12345678")
 assert scrubbed_text == "account=***"
 fires: bool = redactor.contains("sk-12345678")
 assert fires is True
+labels: list[str] = redactor.matched_labels("account=sk-12345678&password=hunter2")
+assert labels == ["credential", "hold_token"]
 redactor_spans: list[tors.RedactorSpan] = redactor.find_spans("box:id:4111111111111111")
 assert redactor_spans == []
 raw_spans: list[tors.RedactorSpan] = redactor.find_spans(
@@ -801,6 +803,10 @@ folded_fires: bool = redactor.contains_folded(
     "sk-123\u200b45678", mode="ascii_printable", max_chars=None
 )
 assert folded_fires is True
+folded_labels: list[str] = redactor.matched_labels_folded(
+    "sk-123\u200b45678", mode="ascii_printable", fold_fullstop=None, max_chars=None
+)
+assert folded_labels == ["hold_token"]
 di_mode: tors.FoldMode = "nfkc_default_ignorable"
 di_folded: tors.FoldedText = tors.fold_with_offsets("sk-\u206312345678\n", mode=di_mode)
 assert di_folded.text == "sk-12345678\n"

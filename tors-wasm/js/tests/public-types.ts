@@ -14,6 +14,7 @@ import {
   type ControlMode,
   type FoldedFindSpansOptions,
   type FoldMode,
+  type FoldOptions,
   type FoldedText,
   type KeyCaseFold,
   type KeyMatcherOptions,
@@ -261,6 +262,13 @@ export function scrubWithHandles(): readonly string[] {
   const defaultFoldedSpans: readonly CompiledSpan[] = limited.findSpansFolded("text", null);
   const foundFolded: boolean = redactor.containsFolded("text", "nfkc_renderless", 64, true);
   const foundDiFolded: boolean = redactor.containsFolded("text", diMode, 64, false);
+  // A classification is a plain string array; the folded one takes the fold options alone.
+  const matchedLabels: string[] = redactor.matchedLabels("text");
+  const foldedLabels: FoldOptions = { mode: diMode, maxChars: 64, foldFullstop: true };
+  const foundLabels: string[] = limited.matchedLabelsFolded("text", foldedLabels);
+  const defaultFoundLabels: string[] = limited.matchedLabelsFolded("text", null);
+  // @ts-expect-error -- a label set has no span resolution to configure.
+  limited.matchedLabelsFolded("text", { resolveOverlaps: false });
   const foldedText: string = redactor.scrubFolded("text", "nfkc_invisible", 64, false);
   const diFoldedText: string = redactor.scrubFolded("text", diMode, 64, true);
   void foundDiFolded;
@@ -271,6 +279,9 @@ export function scrubWithHandles(): readonly string[] {
     ...spans.map((span) => span.label),
     ...foldedSpans.map((span) => `${span.rule}:${span.start}-${span.end}`),
     ...defaultFoldedSpans.map((span) => span.label),
+    ...matchedLabels,
+    ...foundLabels,
+    ...defaultFoundLabels,
     `${matched ?? ""}:${camelMatched ?? ""}:${equivalentMatched ?? ""}`,
     `${composedMatched ?? ""}:${unicodeMatched ?? ""}:${asciiMatched ?? ""}`,
     `${count}:${foldedText}`,

@@ -17,7 +17,9 @@
       "contains": true,
       "contains_folded": true,
       "spans": [{ "start": 0, "end": 8, "rule": "sk", "label": "sk" }],
-      "folded_spans": [{ "start": 0, "end": 8, "rule": "sk", "label": "sk" }]
+      "folded_spans": [{ "start": 0, "end": 8, "rule": "sk", "label": "sk" }],
+      "labels": ["sk"],
+      "labels_folded": ["sk"]
     },
     {
       "name": "hidden_scalar_is_folded",
@@ -27,7 +29,9 @@
       "contains": false,
       "contains_folded": true,
       "spans": [],
-      "folded_spans": [{ "start": 0, "end": 8, "rule": "sk", "label": "sk" }]
+      "folded_spans": [{ "start": 0, "end": 8, "rule": "sk", "label": "sk" }],
+      "labels": [],
+      "labels_folded": ["sk"]
     },
     {
       "name": "astral_scalars_fit_the_cap",
@@ -37,7 +41,9 @@
       "contains": false,
       "contains_folded": false,
       "spans": [],
-      "folded_spans": []
+      "folded_spans": [],
+      "labels": [],
+      "labels_folded": []
     }
   ],
   "over_cap": [

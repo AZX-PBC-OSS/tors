@@ -350,8 +350,9 @@ LimitExceededAction = Literal["throw", "redact"]
 KeyCaseFold = Literal["ascii", "unicode"]
 
 # The closed set of modes `fold_with_offsets` (and its `tors.aio` twin),
-# `CompiledRedactor.scrub_folded`, `CompiledRedactor.contains_folded`, and
-# `CompiledRedactor.find_spans_folded` accept.
+# `CompiledRedactor.scrub_folded`, `CompiledRedactor.contains_folded`,
+# `CompiledRedactor.find_spans_folded`, and
+# `CompiledRedactor.matched_labels_folded` accept.
 FoldMode = Literal[
     "nfkc_invisible",
     "nfkc_default_ignorable",

@@ -10,7 +10,8 @@
 //! argument borrow plus the O(output) marshalling (and the original
 //! `PyString` back on the identity lane), `contains`'s is a single `bool`,
 //! `find_spans`/`find_spans_folded`/`scrub_report` marshal O(spans) small
-//! dicts, and `scrub_folded` marshals one string (the fold itself runs
+//! dicts, `matched_labels`/`matched_labels_folded` marshal O(labels) strings,
+//! and `scrub_folded` marshals one string (the fold itself runs
 //! detached, `fold_impl`) while `contains_folded`'s answer is a single
 //! `bool`.
 //!
@@ -25,8 +26,8 @@
 //! Text arguments route through the shared surrogate-safe boundary
 //! (`src/py/_borrow.rs`), so every method is total over Python `str` values
 //! holding lone surrogates: the replacement keeps character indices, spans
-//! stay exact argument indices, and the folded scans fold the surrogate as
-//! non-printable. Config arguments stay strict.
+//! stay exact argument indices, and printability-sensitive folded scans treat
+//! the surrogate as non-printable. Config arguments stay strict.
 //!
 //! The spec parsers below are strict: an unknown rule field, an unknown
 //! charset/boundary/replacement spelling, a non-sequence list parameter, or
@@ -753,6 +754,24 @@ impl CompiledRedactor {
             .map_err(|err| value_error(py, err))
     }
 
+    /// `matched_labels(text)`: the sorted, deduplicated labels of the rules
+    /// that fire, each rule's `label` (its `name` when the spec set none).
+    ///
+    /// Non-empty exactly when `contains(text)` is `True`, and equal to the
+    /// labels `find_spans(text, resolve_overlaps=False)` reports: the same
+    /// unresolved, no-splice classification, answered with no span list, so a
+    /// rule whose label already fired is not rescanned. Distinct from
+    /// `scrub_report(text)["counts"]`, which is keyed on the rule name. A
+    /// classification can never be fabricated from a text the scan did not
+    /// examine, so a limit overflow raises even under
+    /// `on_limit_exceeded="redact"`.
+    fn matched_labels(&self, py: Python<'_>, text: Bound<'_, PyString>) -> PyResult<Vec<&str>> {
+        self.refuse_overflow(py, &text)?;
+        let view = borrow_str_surrogate_safe(&text)?;
+        py.detach(|| self.core.matched_labels(view.text()))
+            .map_err(|err| value_error(py, err))
+    }
+
     /// `find_spans(text, *, resolve_overlaps=True)`: the redaction spans as
     /// dicts of codepoint bounds plus the rule and label names. Neutralization
     /// is 1:1 in characters, so a surrogate-bearing input's spans are still
@@ -795,8 +814,8 @@ impl CompiledRedactor {
     /// max_chars=None)`: fold the text, detect over the folded text AND the
     /// raw text, and splice the ORIGINAL text (so the fold can only reveal a
     /// secret, never rewrite the output or hide one: whatever `contains`
-    /// finds, `contains_folded` finds too). A lone surrogate folds as the
-    /// non-printable scalar it was (see [`Self::scrub`]), in every stage.
+    /// finds, `contains_folded` finds too). Printability-sensitive modes treat
+    /// a lone surrogate as non-printable (see [`Self::scrub`]), in every stage.
     #[pyo3(signature = (text, *, mode = "nfkc_invisible", fold_fullstop = None, max_chars = None))]
     fn scrub_folded(
         &self,
@@ -847,6 +866,40 @@ impl CompiledRedactor {
         let view = borrow_str_surrogate_safe(&text)?;
         py.detach(|| {
             self.core.contains_folded_masked(
+                view.text(),
+                mode,
+                fold_fullstop,
+                max_chars,
+                view.nonprintable(),
+            )
+        })
+        .map_err(|err| value_error(py, err))
+    }
+
+    /// `matched_labels_folded(text, *, mode="nfkc_invisible",
+    /// fold_fullstop=None, max_chars=None)`: `matched_labels` extended by the
+    /// fold, over the raw and folded lanes exactly as `contains_folded` scans
+    /// them, so it is non-empty exactly when that answers `True` and equal to
+    /// `find_spans_folded(..., resolve_overlaps=False)`'s labels.
+    /// Printability-sensitive modes fold a lone surrogate as non-printable,
+    /// exactly as `contains_folded` and `scrub_folded` handle it.
+    #[pyo3(signature = (text, *, mode = "nfkc_invisible", fold_fullstop = None, max_chars = None))]
+    fn matched_labels_folded(
+        &self,
+        py: Python<'_>,
+        text: Bound<'_, PyString>,
+        mode: &str,
+        fold_fullstop: Option<bool>,
+        max_chars: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<&str>> {
+        let (mode, fold_fullstop) =
+            fold_options(mode, fold_fullstop).map_err(|err| with_refused_kind(py, err))?;
+        let max_chars = extract_optional_usize(max_chars, "max_chars", UsizeFloor::NonNegative)
+            .map_err(|err| with_refused_kind(py, err))?;
+        self.refuse_overflow(py, &text)?;
+        let view = borrow_str_surrogate_safe(&text)?;
+        py.detach(|| {
+            self.core.matched_labels_folded_masked(
                 view.text(),
                 mode,
                 fold_fullstop,
@@ -942,9 +995,9 @@ impl CompiledRedactor {
         Err(refuse_input_limit(py, max))
     }
 
-    /// Refuse an input past `max_input_chars` for a span report: a report can
-    /// never be fabricated from a text it did not scan, so it refuses
-    /// whatever the overflow policy.
+    /// Refuse an input past `max_input_chars` for a span report or label
+    /// classification: neither can be fabricated from a text the engine did
+    /// not scan, so it refuses whatever the overflow policy.
     fn refuse_overflow(&self, py: Python<'_>, text: &Bound<'_, PyString>) -> PyResult<()> {
         refuse_report_limit_pre_borrow(py, text, self.core.max_input_chars())
     }

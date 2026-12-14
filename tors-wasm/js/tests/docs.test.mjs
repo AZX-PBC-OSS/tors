@@ -218,6 +218,7 @@ test("docs CompiledRedactor and CompiledKeyMatcher examples match runtime behavi
     ]);
     assert.equal(redactor.contains("account=sk-abc12345"), true);
     assert.equal(redactor.containsFolded("sk-\u200babc12345"), true);
+    assert.deepEqual(redactor.matchedLabelsFolded("sk-\u200babc12345"), ["hold_token"]);
 
     assert.equal(matcher.isSensitive("http.request.header.token"), true);
     assert.equal(matcher.isSensitive("tokenizer.version"), false);
@@ -229,6 +230,25 @@ test("docs CompiledRedactor and CompiledKeyMatcher examples match runtime behavi
 
   assert.doesNotThrow(() => redactor.free(), "double free() must be a no-op");
   refused("handle_disposed", () => redactor.scrub("sk-abc12345"));
+});
+
+test("docs matched-label classification examples match runtime behavior", () => {
+  const classifier = CompiledRedactor.fromRules([
+    Rule.prefix("sk", ["sk-"], { minTail: 4, label: "credential" }),
+    Rule.kv("password", ["password"], { label: "credential" }),
+  ]);
+  try {
+    assert.deepEqual(classifier.matchedLabels("account=sk-abc12345 password=hunter2"), [
+      "credential",
+    ]);
+    assert.deepEqual(classifier.matchedLabels("nothing sensitive here"), []);
+    assert.deepEqual(
+      classifier.matchedLabelsFolded("sk-abc\u200b12345", { mode: "ascii_printable" }),
+      ["credential"],
+    );
+  } finally {
+    classifier.free();
+  }
 });
 
 test("docs key-matcher segmentation examples match runtime behavior", () => {

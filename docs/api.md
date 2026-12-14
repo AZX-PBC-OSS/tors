@@ -72,13 +72,17 @@ as non-printable (a lone surrogate's `str.isprintable()` is `False`, a literal
   `text` 1:1 to `U+FFFD` (matching the redaction entry points), while
   replacement keys, replacement values, compiled patterns, `mask`, and
   `replacement` stay strict UTF-8;
-- `scrub_folded` / `contains_folded` fold it as non-printable, exactly as
-  `fold_with_offsets` does, so a secret split by a lone surrogate is revealed
-  under `renderless` / `nfkc_renderless` / `ascii_printable` — while a literal
-  `U+FFFD` stays printable under `minimal` / `default_ignorable` / `renderless` /
-  `nfkc_invisible` / `nfkc_default_ignorable` (and
-  `nfkc_renderless` intentionally drops literal `U+FFFD` as an evasion-fold
-  character so replacement characters cannot split secrets or identifiers).
+- in folded scans (`scrub_folded`, `contains_folded`, `find_spans_folded`, and
+  `matched_labels_folded`), printability-sensitive fold modes (`renderless`,
+  `nfkc_renderless`, and `ascii_printable`) treat the neutralized surrogate as
+  non-printable, just as `fold_with_offsets` does, so a secret split by a lone
+  surrogate is revealed under those modes, while `nfkc_invisible` and
+  `nfkc_default_ignorable` (along with `minimal` and `default_ignorable`)
+  retain ordinary `U+FFFD` behavior. By contrast, a literal `U+FFFD` stays
+  printable under `minimal`, `default_ignorable`, `renderless`,
+  `nfkc_invisible`, and `nfkc_default_ignorable` (and `nfkc_renderless`
+  intentionally drops literal `U+FFFD` as an evasion-fold character so
+  replacement characters cannot split secrets or identifiers).
 
 Config arguments stay strict: a surrogate in `salt=`, `rules=`, `families=`,
 `mode=`, `tag_separator=`, a compiled rule spec, or `replace_many*`'s keys,
@@ -3678,6 +3682,7 @@ class CompiledRedactor:
     def __len__(self) -> int: ...
     def scrub(self, text: str) -> str: ...
     def contains(self, text: str) -> bool: ...
+    def matched_labels(self, text: str) -> list[str]: ...
     def find_spans(
         self, text: str, *, resolve_overlaps: bool = True
     ) -> list[RedactorSpan]: ...
@@ -3698,6 +3703,14 @@ class CompiledRedactor:
         fold_fullstop: bool | None = None,
         max_chars: int | None = None,
     ) -> bool: ...
+    def matched_labels_folded(
+        self,
+        text: str,
+        *,
+        mode: FoldMode = "nfkc_invisible",
+        fold_fullstop: bool | None = None,
+        max_chars: int | None = None,
+    ) -> list[str]: ...
     def find_spans_folded(
         self,
         text: str,
@@ -3747,8 +3760,9 @@ expansion. `on_limit_exceeded` selects what a scan past a
 limit answers. The default `"throw"` raises `ValueError`; `"redact"` answers
 fail-closed: `scrub`/`scrub_folded` return `overflow_replacement`,
 `contains`/`contains_folded` return `True`, while `find_spans`,
-`find_spans_folded`, and `scrub_report` still raise, because a report that
-could not be completed must never look clean. `overflow_replacement`
+`find_spans_folded`, and `scrub_report` still raise, as do `matched_labels`
+and `matched_labels_folded`, because an answer that could not be completed
+from the text must never look clean. `overflow_replacement`
 defaults to `"***"`, never derived from `default_replace`; because `"***"` is
 also the default rule replacement, configure a distinct marker (for example
 `"[too long]"`) if callers need to distinguish overflow from a normal
@@ -4167,7 +4181,7 @@ the default `overflow_replacement` `"***"` is also the default rule
 replacement, configure a distinct marker (such as `"[too long]"`) if callers
 need to distinguish overflow from a normal redaction. A
 report can never be fabricated from a text the scan did not examine, so the
-span reports raise under either policy:
+span reports and the label classifications raise under either policy:
 
 ```python
 import tors
@@ -4225,15 +4239,18 @@ redaction count (absent rules omitted, only winners counted), and
 `spans` is the same list `find_spans` returns. `scrub_folded` is the
 fold-then-detect-then-splice path, below; `contains_folded` is its fire
 predicate, answered without building the output, and `find_spans_folded`
-reports the spans that scan replaces.
+reports the spans that scan replaces. `matched_labels` is the classification:
+the labels of the rules that fire, with no span list and no counts.
 
 A `str` holding lone surrogates is total input for every method: each
 surrogate is neutralized 1:1 to `U+FFFD` at the argument boundary, so
-`scrub`/`contains`/`find_spans`/`scrub_report` work over the replacement (an
+`scrub`/`contains`/`find_spans`/`scrub_report`/`matched_labels` work over the
+replacement (an
 ordinary printable character to a raw scan — a rule class wide enough to
 contain it redacts it with the rest of its run — and its spans are exact
-argument character indices), while `scrub_folded`/`contains_folded`/`find_spans_folded`
-fold it as non-printable so it cannot hide a secret (see
+argument character indices), while
+`scrub_folded`/`contains_folded`/`find_spans_folded`/`matched_labels_folded`
+apply the selected mode's surrogate handling (see
 [Lone surrogates](#lone-surrogates)). Rule specs and `salt=` stay strict.
 
 A span names what a rule MATCHED, which is not always the byte range its
@@ -4338,6 +4355,73 @@ trailing suffix (`xyz`) unredacted. Placing credential rules in an earlier
 stage lets them consume the whole credential first; placing them in the
 same stage is equally safe because same-stage overlapping matches are
 merged into a fail-closed union covering the whole credential value.
+
+### `matched_labels`
+
+`matched_labels(text)` answers what the text holds without building a report:
+the sorted, deduplicated `label` of every rule that fires, in Unicode codepoint
+order.
+A label is the rule's `label`, or its `name` when the spec set none, so this is
+a classification where `scrub_report`'s `counts` is an account: two rules that
+share a label merge into one entry, and rules with different labels classify
+separately even when they share a name.
+
+When the compared calls complete within their configured budgets, the set is
+exactly the labels `find_spans(text, resolve_overlaps=False)` reports and is
+non-empty exactly when `contains(text)` is `True`. Because it is the
+unresolved, no-splice scan, a rule whose span loses overlap resolution in a
+staging pipeline is still named. The outer native classification walk collects
+no report span list, performs no per-scan label sort, and allocates no Rust
+label strings: the labels are numbered and sorted at compile time, each rule
+stops at its first surviving candidate, a rule whose label already fired is not
+scanned again, and the scan stops once every distinct label has fired. Builtin
+detectors still run their own scan internally, and the returned Python list and
+its strings are marshalled normally. `max_spans` does not apply because
+classification emits no span list (so `find_spans` can still raise
+`span_limit_exceeded` where `matched_labels` succeeds), and a limit overflow
+always raises under either `on_limit_exceeded` policy (even where `contains`
+returns `True` under `"redact"`), because a classification that never examined
+the text must not look clean.
+
+```python
+import tors
+from tors import Rule
+
+classifier = tors.CompiledRedactor([
+    Rule.prefix("sk", ["sk-"], min_tail=4, label="credential"),
+    Rule.kv("password", ["password"], label="credential"),
+    Rule.builtin("jwt", "log:jwt_tokens", label="token"),
+])
+classifier.matched_labels("account=sk-12345678&password=hunter2")
+# ['credential']            (one entry, though two rules fired)
+classifier.matched_labels("nothing sensitive here")
+# []
+classifier.scrub_report("account=sk-12345678")["counts"]
+# {'sk': 1}                 (counts is keyed on the rule NAME)
+```
+
+`matched_labels_folded` is the same classification over the folded scan: the
+labels of the rules that fire over the raw text or the folded text, taking
+`scrub_folded`'s `mode`/`fold_fullstop`/`max_chars`. When the compared calls
+complete within their configured budgets, it is non-empty exactly when
+`contains_folded` is `True` and equal to the labels
+`find_spans_folded(..., resolve_overlaps=False)` reports, so a fold can only add
+a label, never remove one (limit overflows still raise even under `"redact"`,
+and `max_spans` is not consulted):
+
+```python
+import tors
+from tors import Rule
+
+cennan = tors.CompiledRedactor([
+    Rule.prefix("cennan_pat", ["w-"], min_tail=32, tail_charset="token_dot"),
+])
+token = "w-\u200b" + "a" * 32
+cennan.matched_labels(token)
+# []                        (the raw bytes do not match the grammar)
+cennan.matched_labels_folded(token, mode="ascii_printable")
+# ['cennan_pat']            (one fold reveals it, and no splice is built)
+```
 
 ### `scrub_folded`
 

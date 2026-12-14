@@ -1410,6 +1410,31 @@ class TestChunkQualityScanScaling:
 
 class TestCompiledRedactorScaling:
     @pytest.mark.timing
+    def test_matched_labels_scans_each_distinct_label_once_and_stays_linear(self) -> None:
+        """A classification that fires nothing is the worst case: every rule
+        sweeps the whole input once, with no span list, no per-match sort and
+        no allocation per label, so its cost stays linear in the text.
+
+        The 16 rules carry 16 distinct labels whose prefixes never appear, so
+        the scan cannot stop early and the cell measures the full sweep.
+        Measured on the dev box over the judged 2 -> 4 MiB pair: 0.74ms ->
+        1.49ms (2.0x, the linear band)."""
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.prefix(
+                    f"r{index}", [f"never-{index}-"], min_tail=4, label=f"kind-{index}"
+                )
+                for index in range(16)
+            ]
+        )
+        assert redactor.matched_labels("x") == []
+        _assert_linear_sweep(
+            lambda size: _sized("x", size),
+            redactor.matched_labels,
+            sizes=(2, 4, 8),
+        )
+
+    @pytest.mark.timing
     def test_context_near_miss_separator_flood_stays_linear(self) -> None:
         """A `context` trigger every 35 bytes, each followed by the FULL
         32-byte separator budget (spaces, all in `sep_chars`) and then a value

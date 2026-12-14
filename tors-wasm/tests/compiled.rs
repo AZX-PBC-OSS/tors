@@ -570,6 +570,77 @@ fn contains_answers_the_fire_predicate() {
 }
 
 #[test]
+fn matched_labels_classifies_what_fired_as_a_json_string_array() {
+    let redactor = compiled(json!({"rules": [
+        {"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4,
+         "label": "credential"},
+        {"kind": "kv", "name": "password", "keys": ["password"], "label": "credential"},
+        {"kind": "builtin", "name": "jwt", "builtin": "log:jwt_tokens", "label": "token"}
+    ]}));
+    let labels =
+        |text: &str| -> Value { parse_json(&redactor.matched_labels_json(text).expect("a scan")) };
+    // Two rules share one label, so the classification names it once.
+    assert_eq!(
+        labels("account=sk-abc12345&password=hunter2"),
+        json!(["credential"])
+    );
+    assert_eq!(labels("x y"), json!([]));
+    // The label set is the unresolved scan's labels, so a partial overlap names
+    // both rules even where the resolved report keeps one span.
+    let overlap = compiled(json!({"rules": [
+        {"kind": "segment", "name": "abc", "segments": [{"kind": "literal", "value": "abcdefghij"}],
+         "left_boundary": "none", "right_boundary": "none", "label": "outer"},
+        {"kind": "segment", "name": "bcd", "segments": [{"kind": "literal", "value": "fghijklmno"}],
+         "left_boundary": "none", "right_boundary": "none", "label": "inner"}
+    ]}));
+    assert_eq!(
+        parse_json(
+            &overlap
+                .matched_labels_json("abcdefghijklmno")
+                .expect("a scan")
+        ),
+        json!(["inner", "outer"])
+    );
+    assert_eq!(
+        spans(&parse_json(
+            &overlap
+                .find_spans_json("abcdefghijklmno", true)
+                .expect("a scan")
+        ))
+        .len(),
+        1,
+        "the resolved report keeps one span"
+    );
+}
+
+#[test]
+fn matched_labels_folded_classifies_both_lanes() {
+    let redactor = compiled(json!({"rules": [
+        {"kind": "prefix", "name": "cennan", "prefixes": ["w-"], "min_tail": 32,
+         "tail_charset": "token_dot"}
+    ]}));
+    let evasion = format!("w-\u{200b}{}", "a".repeat(32));
+    assert_eq!(
+        parse_json(&redactor.matched_labels_json(&evasion).expect("a scan")),
+        json!([]),
+        "the raw bytes do not match the grammar"
+    );
+    assert_eq!(
+        parse_json(
+            &redactor
+                .matched_labels_folded_json(&evasion, Some("ascii_printable"), None, None, &[])
+                .expect("a scan")
+        ),
+        json!(["cennan"])
+    );
+    // An incoherent fold option refuses rather than answering an empty set.
+    assert_err(
+        redactor.matched_labels_folded_json(&evasion, Some("minimal"), Some(true), None, &[]),
+        ErrorCode::InvalidArgument,
+    );
+}
+
+#[test]
 fn report_and_span_offsets_are_utf16_code_units() {
     let redactor = compiled(json!({"rules": [
         {"kind": "prefix", "name": "sk", "prefixes": ["sk-"], "min_tail": 4,
@@ -1640,6 +1711,20 @@ fn portable_spec_observations_hold_on_the_wasm_surface() {
         let report = parse_json(&redactor.scrub_report_json(text).expect("a report"));
         assert_eq!(report["text"].as_str().expect("a text"), expected, "{name}");
         assert_eq!(report["spans"], case["spans"], "{name}");
+        assert_eq!(
+            parse_json(&redactor.matched_labels_json(text).expect("a report")),
+            case["labels"],
+            "{name}"
+        );
+        assert_eq!(
+            parse_json(
+                &redactor
+                    .matched_labels_folded_json(text, Some(mode), None, None, &[])
+                    .expect("a report")
+            ),
+            case["labels_folded"],
+            "{name}"
+        );
     }
 
     // A limit overflow is the compiled policy's answer for scrubs and the fire
@@ -1679,6 +1764,14 @@ fn portable_spec_observations_hold_on_the_wasm_surface() {
         );
         assert_err(
             redactor.find_spans_folded_json(text, Some(mode), None, None, true, &[]),
+            ErrorCode::InputLimitExceeded,
+        );
+        assert_err(
+            redactor.matched_labels_json(text),
+            ErrorCode::InputLimitExceeded,
+        );
+        assert_err(
+            redactor.matched_labels_folded_json(text, Some(mode), None, None, &[]),
             ErrorCode::InputLimitExceeded,
         );
     }
@@ -2253,7 +2346,8 @@ fn key_matcher_matches_the_cross_surface_parity_matrix() {
 
 /// The shared cross-surface rule matrix: one portable rule sequence per case
 /// plus the text it must scrub, and, for a combined pipeline, the wider scan
-/// expectations (`spans`, `report_counts`, `contains`, and the folded set).
+/// expectations (`spans`, `report_counts`, `contains`, `labels`, and the
+/// folded set).
 /// Consumed unchanged by the Rust core tests, the Python tests, and the built
 /// package's JS tests.
 #[test]
@@ -2285,6 +2379,13 @@ fn rules_match_the_cross_surface_parity_matrix() {
                 &parse_json(&redactor.find_spans_json(text, true).expect("the scan runs")),
                 expected,
                 "parity case {name}: find_spans"
+            );
+        }
+        if let Some(expected) = case.get("labels") {
+            assert_eq!(
+                &parse_json(&redactor.matched_labels_json(text).expect("the scan runs")),
+                expected,
+                "parity case {name}: matched_labels"
             );
         }
         if let Some(counts) = case.get("report_counts") {
@@ -2329,6 +2430,17 @@ fn rules_match_the_cross_surface_parity_matrix() {
                 &case["spans_folded"],
                 "parity case {name}: find_spans_folded"
             );
+            if let Some(expected) = case.get("labels_folded") {
+                assert_eq!(
+                    &parse_json(
+                        &redactor
+                            .matched_labels_folded_json(text, Some(mode), None, None, &[])
+                            .expect("the scan runs")
+                    ),
+                    expected,
+                    "parity case {name}: matched_labels_folded"
+                );
+            }
         }
     }
     for case in matrix["refusals"].as_array().expect("refusal cases") {
