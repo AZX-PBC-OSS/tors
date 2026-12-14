@@ -4,7 +4,9 @@
 //! match really holds its pattern at its reported codepoint span, matches
 //! never overlap or regress, and the masked spelling preserves the char
 //! count exactly (the invariants the Python gates pin, checked here at
-//! raw-byte depth).
+//! raw-byte depth). The bounded overlapping scan is held to the same
+//! invariants: it answers the unbounded list at or past the occurrence count
+//! and refuses, without a shortened list, below it.
 
 #![no_main]
 
@@ -13,7 +15,7 @@ use std::borrow::Cow;
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use tors::search_impl::{
-    CompiledPatterns, CompiledPatternsOptions, PatternCaseMatching, PatternMatch,
+    CompiledPatterns, CompiledPatternsOptions, OverlapError, PatternCaseMatching, PatternMatch,
 };
 
 #[derive(Arbitrary, Debug)]
@@ -121,6 +123,33 @@ fuzz_target!(|input: Input| {
         all.as_ref() == input.text.as_str(),
         "replace_all Cow identity disagrees with output equality: {input:?}"
     );
+
+    // The budgeted overlapping scan: a budget at or past the occurrence count
+    // is the unbounded answer, and one below refuses rather than reporting a
+    // shortened list (or panicking) on an arbitrary input.
+    let overlapping = default
+        .find_overlapping(&input.text)
+        .expect("overlap scan must not panic");
+    for budget in [overlapping.len(), usize::MAX] {
+        assert_eq!(
+            default
+                .find_overlapping_bounded(&input.text, budget)
+                .expect("a budget at or past the count must answer"),
+            overlapping,
+            "the bounded overlap scan disagrees with the unbounded answer at {budget}: {input:?}"
+        );
+    }
+    if let Some(below) = overlapping.len().checked_sub(1) {
+        match default.find_overlapping_bounded(&input.text, below) {
+            Err(OverlapError::MatchLimitExceeded { max_matches }) => {
+                assert_eq!(
+                    max_matches, below,
+                    "the refusal names the budget: {input:?}"
+                );
+            }
+            other => panic!("expected a match-limit refusal at {below}, got {other:?}: {input:?}"),
+        }
+    }
 
     let mut ascii_insensitive = CompiledPatternsOptions::default();
     ascii_insensitive.case_matching = PatternCaseMatching::AsciiInsensitive;

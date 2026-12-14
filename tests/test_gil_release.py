@@ -3677,6 +3677,20 @@ def test_key_matcher_compilation_releases_the_gil() -> None:
     )
 
 
+def _assert_overlap_budget_refusal(
+    compiled: tors.CompiledPatterns, text: str, max_matches: int
+) -> None:
+    """Run one bounded overlapping scan that must refuse, so the GIL probe's
+    operation completes normally while the scan that reached the over-budget
+    occurrence still ran detached."""
+    try:
+        compiled.find_overlapping(text, max_matches=max_matches)
+    except ValueError as exc:
+        assert getattr(exc, "kind", None) == "match_limit_exceeded", str(exc)
+        return
+    raise AssertionError("the bounded overlap scan must exceed its budget")
+
+
 def test_compiled_patterns_unicode_operations_release_the_gil() -> None:
     """Unicode construction, scanning (membership and the overlapping scan
     included), and replacement each leave the heartbeat thread schedulable, in
@@ -3694,6 +3708,11 @@ def test_compiled_patterns_unicode_operations_release_the_gil() -> None:
     bounded_text = "\u023a-" * 524_288
     replacements = {"never": "x"}
     bounded_replacements = {"i": "x"}
+    # A refusal is the exit path a budget takes, so its probe asserts the
+    # refusal arrived after the scan crossed a long non-matching prefix; the
+    # tail after the over-budget matches is the work the refusal skips.
+    half = len(text) // 2
+    early_text = text[:half] + " never never never " + text[half:]
     operations = (
         (
             "construction",
@@ -3709,6 +3728,14 @@ def test_compiled_patterns_unicode_operations_release_the_gil() -> None:
         ("find", lambda: compiled.find(text)),
         ("find_iter", lambda: compiled.find_iter(text)),
         ("find_overlapping", lambda: compiled.find_overlapping(text)),
+        (
+            "find_overlapping (bounded)",
+            lambda: compiled.find_overlapping(text, max_matches=1_000_000),
+        ),
+        (
+            "find_overlapping (bounded refusal)",
+            lambda: _assert_overlap_budget_refusal(compiled, early_text, 2),
+        ),
         ("count", lambda: compiled.count(text)),
         ("replace_many", lambda: compiled.replace_many(text, replacements)),
         (
@@ -3734,6 +3761,16 @@ def test_compiled_patterns_unicode_operations_release_the_gil() -> None:
     _assert_operations_release_gil(operations, repetitions=16)
 
 
+def _first_overlap_scanner(
+    cp: tors.CompiledPatterns, text: str, *, bounded: bool
+) -> Callable[[], object]:
+    """One fixture's first overlapping call, unbounded or budgeted: each
+    closure is a distinct cold instance's first call."""
+    if bounded:
+        return lambda: cp.find_overlapping(text, max_matches=1_000_000)
+    return lambda: cp.find_overlapping(text)
+
+
 def test_compiled_patterns_first_overlapping_call_releases_the_gil() -> None:
     """The first ``find_overlapping`` call compiles the overlapping automaton;
     that build runs inside the call's ``py.detach``, so a thread's first
@@ -3744,7 +3781,8 @@ def test_compiled_patterns_first_overlapping_call_releases_the_gil() -> None:
     call, so no other detached work (construction in particular) can give the
     heartbeat its window; the 20,000-pattern vocabulary makes that first call
     almost entirely automaton build against a 128-scalar text, so a GIL-held
-    build could not hide behind a detached scan.
+    build could not hide behind a detached scan. The fixtures alternate the
+    unbounded and budgeted spellings, which share that lazily built automaton.
     """
     patterns = [f"key{index:05d}\u017f" for index in range(20_000)]
     text = "\u023a\u0130" * 64
@@ -3755,7 +3793,7 @@ def test_compiled_patterns_first_overlapping_call_releases_the_gil() -> None:
     operations = tuple(
         (
             f"find_overlapping first call #{index}",
-            lambda cp=fixture: cp.find_overlapping(text),
+            _first_overlap_scanner(fixture, text, bounded=index % 2 == 1),
         )
         for index, fixture in enumerate(fixtures)
     )

@@ -176,6 +176,56 @@ class TestReplaceManyOutputPeakBounded:
         )
 
 
+# --- CompiledPatterns.find_overlapping's match budget -------------------------------
+#
+# The documented contract: an overlapping scan that would report more than
+# `max_matches` occurrences refuses with a catchable ValueError before the result
+# grows past the budget. The amplification here is the match count, not the text: 100 nested
+# patterns over 5,000 characters are 495,050 occurrences (each a Rust
+# `PatternMatch` plus a Python 3-tuple, ~65-85+ MiB above the interpreter peak if
+# materialized unbounded, >5x the 12 MiB ceiling) from a ~10 KB input. A refusal
+# after the 17th occurrence must stay at the interpreter baseline, so the ceiling
+# is the child's own measured baseline plus a margin far below that amplification.
+
+
+class TestOverlapMatchLimitPeakBounded:
+    def test_nested_overlap_refusal_peak_stays_at_the_baseline(self) -> None:
+        setup = (
+            "patterns = ['a' * size for size in range(1, 101)]\n"
+            "text = 'a' * 5_000\n"
+            "compiled = tors.CompiledPatterns(patterns)\n"
+        )
+        # The baseline child runs the same setup and the one call that builds
+        # the lazy overlapping automaton, on a text with no occurrence, so the
+        # two children differ only in the refused scan.
+        base_kind, base_message, base_peak_kib, base_source, base_done = _run_child(
+            "output = compiled.find_overlapping('b', max_matches=16)",
+            setup=setup,
+            timeout=60.0,
+        )
+        _assert_alive(base_kind, base_message, base_done)
+        assert base_kind == "OK", base_message
+
+        kind, message, peak_kib, source, done = _run_child(
+            "output = compiled.find_overlapping(text, max_matches=16)",
+            setup=setup,
+            timeout=60.0,
+        )
+        _assert_alive(kind, message, done)
+        assert kind == "ValueError", (
+            f"expected the documented match-budget refusal, got {kind}: {message}"
+        )
+        assert "max_matches exceeded" in message, message
+        peak_rss.skip_unmeasurable_peak(base_source)
+        peak_rss.skip_unmeasurable_peak(source)
+        ceiling_kib = base_peak_kib + 12 * 1024
+        assert peak_kib < ceiling_kib, (
+            f"peak {peak_kib / 1024:.0f} MiB exceeds the child's own baseline plus "
+            f"12 MiB ({ceiling_kib / 1024:.0f} MiB): the refusal arrived after the "
+            "495,050-occurrence list was built"
+        )
+
+
 # --- repair_json's shared-ref schema walk -------------------------------------------
 #
 # The documented contract: the schema walk raises ValueError past a

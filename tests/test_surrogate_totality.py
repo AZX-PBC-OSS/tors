@@ -230,8 +230,9 @@ class TestNeutralization:
 
 class TestStrictScanBoundary:
     """The other side of the same boundary: the compiled scan family re-encodes
-    the text and therefore refuses a lone surrogate outright, under every option
-    and on the zero-pattern fixture, while the replace spellings stay total."""
+    the text and therefore refuses a lone surrogate outright, under every option,
+    on the zero-pattern fixture, and under a ``max_matches`` bound, while the
+    replace spellings stay total."""
 
     @pytest.mark.parametrize("surrogate", [_HIGH, _LOW, _PAIR], ids=["high", "low", "pair"])
     def test_the_scan_family_is_strict_and_the_replace_family_total(self, surrogate: str) -> None:
@@ -250,6 +251,10 @@ class TestStrictScanBoundary:
             lambda cp: cp.find(text),
             lambda cp: cp.count(text),
             lambda cp: cp.find_overlapping(text),
+            # `text` is extracted before the budget is read, so the lone
+            # surrogate wins over both a valid zero bound and a budget fault.
+            lambda cp: cp.find_overlapping(text, max_matches=0),
+            lambda cp: cp.find_overlapping(text, max_matches=-1),
             lambda cp: list(cp.find_iter(text)),
         )
         for cp in fixtures:
