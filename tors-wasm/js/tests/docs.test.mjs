@@ -294,6 +294,19 @@ test("docs key-matcher segmentation examples match runtime behavior", () => {
   } finally {
     ported.free();
   }
+
+  // `separatorEquivalence` reaches `exact` mode, where the whole key still has
+  // to equal a registration after the fold.
+  const exact = CompiledKeyMatcher.fromKeys(["api_key"], {
+    matchMode: "exact",
+    separatorEquivalence: true,
+  });
+  try {
+    assert.equal(exact.matchingKey("api-key"), "api_key");
+    assert.equal(exact.matchingKey("x-api-key"), undefined);
+  } finally {
+    exact.free();
+  }
 });
 
 test("docs key-matcher case-fold examples match runtime behavior", () => {

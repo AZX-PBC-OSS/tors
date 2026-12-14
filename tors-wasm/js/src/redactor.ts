@@ -231,10 +231,12 @@ export interface KeyMatcherOptions {
    */
   readonly splitCamelCase?: boolean;
   /**
-   * Whether every `separators` byte matches as the same separator, so `"api_key"`
-   * matches `x-api-key` and `x.api.key`. A positional 1-to-1 fold, never a collapse:
-   * `apikey` and `api__key` still miss. Absent means `false`; `"segment"` mode only,
-   * with non-empty `separators`.
+   * Whether every `separators` byte matches as the same separator: in `"segment"`
+   * mode `"api_key"` matches `x-api-key` and `x.api.key`, while in `"exact"` mode
+   * the whole key must still equal a registration (`api-key` and `api.key` match,
+   * `x-api-key` does not). A positional 1-to-1 fold, never a collapse: `apikey`
+   * and `api__key` still miss. Absent means `false`; `"exact"` and `"segment"`
+   * mode, with non-empty `separators`.
    */
   readonly separatorEquivalence?: boolean;
   /**

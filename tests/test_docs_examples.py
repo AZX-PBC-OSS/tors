@@ -1169,9 +1169,19 @@ class TestCompiledKeyMatcherExamples:
             composed.matching_key("xApiKey"),
             composed.matching_key("x-api-key.v1"),
         ) == ("api_key", "api_key")
-        with pytest.raises(ValueError, match="separator_equivalence requires segment"):
+        exact = tors.CompiledKeyMatcher(
+            ["api_key"], match_mode="exact", separator_equivalence=True
+        )
+        assert (
+            exact.matching_key("api-key"),
+            exact.matching_key("api.key"),
+        ) == ("api_key", "api_key")
+        assert exact.matching_key("x-api-key") is None
+        with pytest.raises(
+            ValueError, match="separator_equivalence requires exact or segment matching"
+        ):
             tors.CompiledKeyMatcher(
-                ["api_key"], match_mode="exact", separator_equivalence=True
+                ["api_key"], match_mode="substring", separator_equivalence=True
             )
 
     def test_case_fold_examples(self) -> None:
@@ -1389,6 +1399,12 @@ class TestRedactorBuilderExamples:
                 [tors.Rule.kv("password", ["password"], preserve_key=False)]
             ).scrub("password=hunter2")
             == "***"
+        )
+        assert (
+            tors.CompiledRedactor(
+                [tors.Rule.kv("api_key", ["api_key"], separator_equivalence=True)]
+            ).scrub("api-key=secret1&api.key=secret2&x-api-key=keep")
+            == "api-key=***&api.key=***&x-api-key=keep"
         )
         assert (
             tors.CompiledRedactor(

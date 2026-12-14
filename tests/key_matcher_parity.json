@@ -174,6 +174,41 @@
       ]
     },
     {
+      "name": "exact-mode-separator-equivalence",
+      "spec": {
+        "keys": ["set-cookie", "x-csrf-token", "cookie"],
+        "match_mode": "exact",
+        "separator_equivalence": true
+      },
+      "queries": [
+        { "key": "set-cookie", "match": "set-cookie" },
+        { "key": "set_cookie", "match": "set-cookie" },
+        { "key": "set.cookie", "match": "set-cookie" },
+        { "key": "x-csrf-token", "match": "x-csrf-token" },
+        { "key": "x_csrf_token", "match": "x-csrf-token" },
+        { "key": "cookie", "match": "cookie" },
+        { "key": "cookie_banner", "match": null },
+        { "key": "cookie_consent", "match": null },
+        { "key": "mycookie", "match": null },
+        { "key": "x-set-cookie", "match": null }
+      ]
+    },
+    {
+      "name": "exact-mode-separator-equivalence-keeps-exact-keys-literal",
+      "spec": {
+        "keys": ["other"],
+        "exact_keys": ["api_key"],
+        "match_mode": "exact",
+        "separator_equivalence": true
+      },
+      "queries": [
+        { "key": "api_key", "match": "api_key" },
+        { "key": "API_KEY", "match": "api_key" },
+        { "key": "api-key", "match": null },
+        { "key": "x.api_key", "match": null }
+      ]
+    },
+    {
       "name": "substring-mode",
       "spec": {
         "keys": ["token"],
@@ -693,7 +728,7 @@
       }
     },
     {
-      "name": "separator-equivalence-outside-segment-mode",
+      "name": "separator-equivalence-in-substring-mode",
       "spec": {
         "keys": ["api"],
         "match_mode": "substring",
