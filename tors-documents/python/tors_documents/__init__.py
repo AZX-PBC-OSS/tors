@@ -20,9 +20,11 @@ subclasses: each member is its accepted string (``str(Format.DOCX) == "docx"``,
 the enums cost nothing at the boundary (the Rust validator remains the
 authority; plain strings stay accepted so the vocabulary can grow without enum
 churn in caller code). ``to_markdown``/``to_text`` return the resolved format
-as a ``Format`` member, ``sniff`` returns ``Format | None``, and
+as a ``Format`` member, ``sniff`` returns ``Format | None``,
 ``pdf_classify`` returns a typed view whose derivation rules
-(``has_text``/``image_only``) live in the native getter, exactly once.
+(``has_text``/``image_only``) live in the native getter, exactly once, and
+``PdfDocument`` opens a PDF once for repeated sync reads (with
+``tors_documents.aio.AsyncPdfDocument`` / ``open_pdf`` as its awaitable twin).
 """
 
 from __future__ import annotations
@@ -1301,19 +1303,26 @@ class PdfDocument:
     parse, fail-closed encryption door, page-tree walk, and page count once.
     ``page_count`` and ``security()`` are cached ``O(1)`` reads; the thirteen
     engine-backed reads release the GIL and match their standalone
-    ``pdf_*``/``page_*`` twins. ``closed`` is safe after ``close()``, and every
-    read after close raises ``ValueError("PdfDocument is closed")``. It is a
+    ``pdf_*``/``page_*`` twins, except that ``to_markdown`` and ``to_text``
+    return ``str`` directly rather than ``(Format, str)`` because the handle
+    is already a PDF. ``closed`` is safe after ``close()``; newly issued reads
+    after close raise ``ValueError("PdfDocument is closed")``, while any
+    already in-flight detached read finishes on its own handle reference.
+    ``close()`` releases the native document off the GIL, and finalization
+    also drops it off the GIL when the interpreter can be attached. It is a
     context manager for scoped cleanup; ``tors_documents.aio`` carries the
     awaitable twin.
 
-    This view adds only the typed boundary the rest of this package has: the
-    ``os.PathLike`` ``path`` coercion and the ``Backend.AUTO`` default live
-    here, while the native class owns the reads and the lifecycle."""
+    This view adds only the typed boundary the rest of this package has:
+    ``os.PathLike`` ``path`` coercion, the ``Backend.AUTO`` default, and
+    ``PdfClassification`` wrapping live here, while the native class owns the
+    reads and the lifecycle."""
 
     __slots__ = ("_inner",)
+    _inner: _NativePdfDocument
 
-    def __init__(self, inner: _NativePdfDocument) -> None:
-        self._inner = inner
+    def __new__(cls, *_args: object, **_kwargs: object) -> PdfDocument:
+        raise TypeError("PdfDocument cannot be constructed directly; use PdfDocument.open(...)")
 
     @staticmethod
     def open(
@@ -1328,15 +1337,16 @@ class PdfDocument:
         standalone ``pdf_security`` is the non-raising state probe), and
         ``backend="anydoc"`` is refused before any work runs. ``max_bytes=``
         binds the read exactly as it binds the standalone PDF family."""
-        return PdfDocument(
-            _NativePdfDocument.open(
-                path=_coerce_path(path),
-                data=data,
-                password=password,
-                backend=backend,
-                max_bytes=max_bytes,
-            )
+        native = _NativePdfDocument.open(
+            path=_coerce_path(path),
+            data=data,
+            password=password,
+            backend=backend,
+            max_bytes=max_bytes,
         )
+        instance = object.__new__(PdfDocument)
+        instance._inner = native
+        return instance
 
     @property
     def closed(self) -> bool:
@@ -1422,11 +1432,19 @@ class PdfDocument:
     def to_markdown(
         self, pages: int | list[int] | tuple[int, int] | None = None
     ) -> str:
-        """The selected pages' markdown joined with the document separator."""
+        """The selected pages' markdown joined with the document separator.
+
+        Returns ``str`` directly rather than ``(Format, str)`` because this
+        handle is already a PDF.
+        """
         return self._inner.to_markdown(pages=pages)
 
     def to_text(self, pages: int | list[int] | tuple[int, int] | None = None) -> str:
-        """The same markdown normalized to plain text."""
+        """The same markdown normalized to plain text.
+
+        Returns ``str`` directly rather than ``(Format, str)`` because this
+        handle is already a PDF.
+        """
         return self._inner.to_text(pages=pages)
 
     def page_geometry(self, max_pages: int | None = None) -> list[PageGeometry | None]:
@@ -1450,7 +1468,7 @@ class PdfDocument:
     def page_images(
         self,
         pages: int | list[int] | tuple[int, int] | None = None,
-        decode: str | None = None,
+        decode: Literal["container", "pixels"] | None = None,
         max_image_bytes: int | None = None,
     ) -> list[PageImagesData]:
         """Every selected page's image entries."""

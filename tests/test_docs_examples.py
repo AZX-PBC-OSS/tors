@@ -2075,6 +2075,21 @@ class TestDocumentsGeometryExamples:
         assert permissions is not None and permissions.raw_p == -4
         assert repr(permissions).startswith("PdfPermissions(print_low_res=True")
 
+    def test_pdf_document_examples(self) -> None:
+        """docs/api.md's PdfDocument section example, re-derived against the
+        built extension."""
+        import tors.documents
+        from documents import ENGINES_CORPUS
+
+        raw = ENGINES_CORPUS["pdf_two_page"]
+        with tors.documents.PdfDocument.open(data=raw) as doc:
+            assert doc.page_count == 2
+            assert doc.page_markdown() == tors.documents.pdf_page_markdown(data=raw)
+            assert doc.to_text() == tors.documents.to_text(data=raw)[1]
+        assert doc.closed is True
+        with pytest.raises(ValueError, match="^PdfDocument is closed$"):
+            _ = doc.page_count
+
 
 class TestDocumentsHtmlExtractExamples:
     """docs/api.md's html_title / html_extract section examples, re-derived

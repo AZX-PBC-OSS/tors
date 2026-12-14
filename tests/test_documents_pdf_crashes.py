@@ -55,6 +55,7 @@ import pytest
 
 from documents import ENGINES_CORPUS, pdf_from_objects, pdf_page_objects
 from tors.documents import (
+    PdfDocument,
     page_geometry,
     page_images,
     page_layout,
@@ -75,7 +76,7 @@ from tors.documents import (
 _PDF_TWO_PAGE = ENGINES_CORPUS["pdf_two_page"]
 _REPORT_PDF = Path(__file__).parent / "corpus" / "report.pdf"
 
-# Every public PDF entry point that opens a document: all fifteen share
+# Every public PDF entry point that opens a document: all sixteen share
 # pdf_impl's open()-shaped seam, so the depth bomb must refuse on all of
 # them, not just the ones the reporter happened to try. pdf_page_labels
 # rides the same open() door (the extractor engine-side is not auth-gated,
@@ -84,8 +85,10 @@ _REPORT_PDF = Path(__file__).parent / "corpus" / "report.pdf"
 # text, so the same open and the same scans precede them; pdf_security runs
 # the same open-shaped pass minus the door check (it reports the locked
 # state instead of raising) — the depth scans run before the parse either
-# way, so the refusal contract is shared.
+# way, so the refusal contract is shared; PdfDocument.open is the reusable
+# handle doorway over the same validated open prologue.
 _ENTRY_POINTS = (
+    PdfDocument.open,
     to_markdown,
     to_text,
     page_geometry,
@@ -178,7 +181,12 @@ else:
         + b" >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n"
     )
 try:
-    out = getattr(d, fn)(data=pdf)
+    target = d
+    for attr in fn.split("."):
+        target = getattr(target, attr)
+    out = target(data=pdf)
+    if hasattr(out, "close"):
+        out.close()
     print(f"CONVERTED {out!r}"[:120])
 except BaseException as exc:  # the pin's green shape: caught, named, exit 0
     print(f"{type(exc).__name__}: {str(exc)[:200]}")
@@ -199,12 +207,12 @@ class TestTheDepthBombIsACatchableRefusal:
 
     @pytest.mark.parametrize("placement", ["trailer", "object"], ids=str)
     @pytest.mark.parametrize("kind", ["array", "dict"], ids=str)
-    @pytest.mark.parametrize("fn", _ENTRY_POINTS, ids=lambda call: call.__name__)
+    @pytest.mark.parametrize("fn", _ENTRY_POINTS, ids=lambda call: call.__qualname__)
     def test_the_depth_bomb_refuses_catchably(self, kind: str, placement: str, fn: Any) -> None:
-        done = _probe(_DEPTH_PROBE, kind, placement, fn.__name__, timeout=30.0)
-        report = _child_outcome(done, f"{fn.__name__} depth bomb ({kind}, {placement})")
+        done = _probe(_DEPTH_PROBE, kind, placement, fn.__qualname__, timeout=30.0)
+        report = _child_outcome(done, f"{fn.__qualname__} depth bomb ({kind}, {placement})")
         assert report.startswith("ValueError"), (
-            f"{fn.__name__} did not refuse the {kind} depth bomb placed in "
+            f"{fn.__qualname__} did not refuse the {kind} depth bomb placed in "
             f"the {placement} with a ValueError (the malformed-document shape "
             f"the error taxonomy names): {report!r}"
         )
@@ -264,6 +272,27 @@ except BaseException as exc:  # the pin's green shape: caught, named, exit 0
 """
 
 
+_PAGES_HANDLE_PROBE = r"""
+import sys
+import tors.documents as d
+
+stop = int(sys.argv[1])
+pdf = (
+    b"%PDF-1.4\n"
+    b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+    b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n"
+    b"xref\n0 3\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n"
+    b"trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n109\n%%EOF\n"
+)
+try:
+    with d.PdfDocument.open(data=pdf) as doc:
+        out = doc.to_text(pages=(0, stop))
+    print(f"CONVERTED {out!r}"[:120])
+except BaseException as exc:  # the pin's green shape: caught, named, exit 0
+    print(f"{type(exc).__name__}: {str(exc)[:200]}")
+"""
+
+
 class TestAnAbsurdPagesRangeIsACatchableRefusal:
     """Bug 2's pins. Red, measured on this tree, two different reds: for
     stop=10**17 and stop=10**15 the probe child died with returncode -6
@@ -290,6 +319,19 @@ class TestAnAbsurdPagesRangeIsACatchableRefusal:
         assert "pages" in report, (
             f"the pages= refusal must name the argument (the surface's "
             f"every-message-names-the-argument convention): {report!r}"
+        )
+
+    @pytest.mark.parametrize("stop", ["100000000000000000", "1000000000000000", "1000000000"])
+    def test_handle_range_bomb_refuses_catchably_naming_pages(self, stop: str) -> None:
+        done = _probe(_PAGES_HANDLE_PROBE, stop, timeout=30.0)
+        report = _child_outcome(
+            done, f"PdfDocument.to_text pages=(0, 10**{len(str(int(stop))) - 1}) range bomb"
+        )
+        assert report.startswith("ValueError"), (
+            f"PdfDocument.to_text(pages=(0, {stop})) did not refuse with a ValueError: {report!r}"
+        )
+        assert "pages" in report, (
+            f"the handle pages= refusal must name the argument: {report!r}"
         )
 
 
@@ -367,7 +409,12 @@ out += (
 )
 
 try:
-    result = getattr(d, fn)(data=bytes(out))
+    target = d
+    for attr in fn.split("."):
+        target = getattr(target, attr)
+    result = target(data=bytes(out))
+    if hasattr(result, "close"):
+        result.close()
     print(f"CONVERTED {result!r}"[:120])
 except BaseException as exc:  # the pin's green shape: caught, named, exit 0
     print(f"{type(exc).__name__}: {str(exc)[:200]}")
@@ -386,6 +433,7 @@ class TestCompressedStreamBombsRefuseCatchably:
     @pytest.mark.parametrize(
         "fn",
         [
+            PdfDocument.open,
             page_geometry,
             pdf_page_count,
             pdf_page_markdown,
@@ -393,16 +441,16 @@ class TestCompressedStreamBombsRefuseCatchably:
             to_markdown,
             pdf_classify,
         ],
-        ids=lambda call: call.__name__,
+        ids=lambda call: call.__qualname__,
     )
     @pytest.mark.parametrize("kind", ["objstm", "xref"], ids=str)
     def test_a_bomb_hidden_in_a_compressed_stream_refuses_catchably(
         self, kind: str, fn: Any
     ) -> None:
-        done = _probe(_COMPRESSED_PROBE, kind, fn.__name__, timeout=30.0)
-        report = _child_outcome(done, f"{fn.__name__} compressed {kind} bomb")
+        done = _probe(_COMPRESSED_PROBE, kind, fn.__qualname__, timeout=30.0)
+        report = _child_outcome(done, f"{fn.__qualname__} compressed {kind} bomb")
         assert report.startswith("ValueError"), (
-            f"{fn.__name__} did not refuse the {kind} bomb hidden in the "
+            f"{fn.__qualname__} did not refuse the {kind} bomb hidden in the "
             f"compressed stream with a ValueError: {report!r}"
         )
 

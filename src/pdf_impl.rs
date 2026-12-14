@@ -2128,45 +2128,69 @@ impl DocumentFormGuard {
     }
 }
 
+thread_local! {
+    /// True while the current thread is already running inside a
+    /// [`with_depth_headroom`] 256 MiB worker stack, so re-entrant calls run
+    /// directly without spawning a second thread.
+    static IN_PARSER_HEADROOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Resets [`IN_PARSER_HEADROOM`] when a headroom worker returns or unwinds.
+struct ParserHeadroomGuard;
+
+impl Drop for ParserHeadroomGuard {
+    fn drop(&mut self) {
+        IN_PARSER_HEADROOM.with(|flag| flag.set(false));
+    }
+}
+
 /// The parser containment layer: run one entry point's whole native pass on
-/// a thread with the 256 MiB stack ([`PARSER_STACK_BYTES`]) instead of the
-/// caller's 8 MiB main stack, so any recursion path the scans missed needs
+/// a scoped thread with the 256 MiB stack ([`PARSER_STACK_BYTES`]) instead of
+/// the caller's 8 MiB main stack, so any recursion path the scans missed needs
 /// ~32x deeper nesting to be lethal (the measured ~790 bytes of stack per
-/// level: 8 MiB dies at 10,659), and map a panicked
-/// `JoinHandle::join` to the same catchable `InvalidPdf` the scans raise
-/// (`from_pdf` adapts it for the one entry point whose error type wraps
-/// `PdfError`). The spawned thread never touches the GIL: every call site
-/// runs inside the bindings' `py.detach` regions, so this is native work on
-/// native bytes; spawn failure (an exhausted OS thread budget) is an
-/// environment failure, mapped to `PdfError::Io` → `OSError`, never a
-/// "malformed document" claim.
+/// level: 8 MiB dies at 10,659), and map a panicked `ScopedJoinHandle::join`
+/// to the same catchable `InvalidPdf` the scans raise (`from_pdf` adapts it
+/// for entry points whose error type wraps `PdfError`).
 ///
-/// Exposed for the `tors-documents` binding, whose handle methods run their
-/// engine passes on a detached thread: the containment layer is the core's,
-/// not the binding's, so the payload calls this rather than spawning its own
-/// parser thread. Not part of the stable surface (`#[doc(hidden)]`).
-#[doc(hidden)]
-pub fn with_depth_headroom<T, E>(
-    job: impl FnOnce() -> Result<T, E> + Send + 'static,
+/// Using [`std::thread::scope`] lets handle methods borrow `&self` and caller
+/// slices without cloning into `'static` closures, while [`IN_PARSER_HEADROOM`]
+/// prevents nested calls from spawning a second worker thread. The spawned
+/// thread never touches the GIL: every call site runs inside the bindings'
+/// `py.detach` regions, so this is native work on native bytes; spawn failure
+/// (an exhausted OS thread budget) is an environment failure, mapped to
+/// `PdfError::Io` -> `OSError`, never a "malformed document" claim.
+fn with_depth_headroom<T, E>(
+    job: impl FnOnce() -> Result<T, E> + Send,
     from_pdf: fn(PdfError) -> E,
 ) -> Result<T, E>
 where
-    T: Send + 'static,
-    E: Send + 'static,
+    T: Send,
+    E: Send,
 {
-    let joined = std::thread::Builder::new()
-        .stack_size(PARSER_STACK_BYTES)
-        .spawn(job)
-        .map_err(|io| {
-            from_pdf(PdfError::Io(std::io::Error::other(format!(
-                "could not spawn the PDF parser thread: {io}"
+    if IN_PARSER_HEADROOM.with(std::cell::Cell::get) {
+        return job();
+    }
+    std::thread::scope(|scope| {
+        let joined = std::thread::Builder::new()
+            .stack_size(PARSER_STACK_BYTES)
+            .spawn_scoped(scope, move || {
+                IN_PARSER_HEADROOM.with(|flag| flag.set(true));
+                let _guard = ParserHeadroomGuard;
+                job()
+            })
+            .map_err(|io| {
+                from_pdf(PdfError::Io(std::io::Error::other(format!(
+                    "could not spawn the PDF parser thread: {io}"
+                ))))
+            })?;
+        // Join explicitly inside the scope so a worker panic is converted into
+        // `Err(InvalidPdf)` rather than propagated as a scope re-panic.
+        joined.join().unwrap_or_else(|payload| {
+            Err(from_pdf(PdfError::InvalidPdf(format!(
+                "the PDF engine panicked while reading this document ({}): refused as malformed",
+                panic_text(payload)
             ))))
-        })?;
-    joined.join().unwrap_or_else(|payload| {
-        Err(from_pdf(PdfError::InvalidPdf(format!(
-            "the PDF engine panicked while reading this document ({}): refused as malformed",
-            panic_text(payload)
-        ))))
+        })
     })
 }
 
@@ -2219,10 +2243,12 @@ fn pages_into_pdf(err: PagesError) -> PdfError {
 /// The handle holds no per-call state. The engine document is safe to share
 /// (`pdf_oxide`'s `PdfDocument` is `Send` and `Sync`), and the per-call
 /// `DocumentFormGuard` is built inside each pass because it is `!Send` and
-/// valid for one call only. Each engine-backed method leaves the containment
-/// layer ([`with_depth_headroom`]) to its caller, so a one-shot entry point
-/// and the payload's handle methods run the same body under the same parser
-/// stack.
+/// valid for one call only. Parser-stack containment ([`with_depth_headroom`])
+/// is built in to [`PdfDocumentHandle::open`] and every engine-backed read, so
+/// Rust and binding callers get the 256 MiB parser stack and panic-to-error
+/// boundary automatically without spawning their own thread.
+/// [`PdfDocumentHandle::page_count`] and [`PdfDocumentHandle::security`] are
+/// `O(1)` cached getters with no spawn.
 ///
 /// The security snapshot is captured at open, with the empty-password result
 /// read before any supplied attempt (the ordering [`security`] documents), so
@@ -2238,8 +2264,8 @@ impl PdfDocumentHandle {
     /// The reusable handle's doorway, built on the shared open prologue
     /// (module docs above): the depth scans run before pdf_oxide touches the
     /// bytes, and `scan_document` refuses the over-nested and compressed-bomb
-    /// shapes catchably. In-repo callers run this open under
-    /// [`with_depth_headroom`]; the method itself does not spawn the parser
+    /// shapes catchably. Parser-stack containment ([`with_depth_headroom`]) is
+    /// built in, so callers do not need to wrap this call in a separate stack
     /// thread. `None` keeps pdf_oxide's own doctrine: the empty password is
     /// tried at open (the common "owner-encrypted, user-readable" shape), and
     /// a document that stays locked fails this open with `EncryptedPdf`,
@@ -2249,19 +2275,24 @@ impl PdfDocumentHandle {
     /// message that names what happened (pdf_oxide's `authenticate` returns
     /// `Ok(false)` for a wrong one: not an error, so the seam makes it one).
     pub fn open(bytes: Vec<u8>, password: Option<&str>) -> Result<Self, PdfError> {
-        ValidatedPdfDocument::open(bytes, password)?.into_handle()
+        with_depth_headroom(
+            move || ValidatedPdfDocument::open(bytes, password)?.into_handle(),
+            pdf_error_identity,
+        )
     }
 
-    /// The document's physical page count, cached at open. The handle has
-    /// already validated the page tree and charged its own 50,000-page cap, so
-    /// this is the page-tree walk's answer and no further engine work.
+    /// The document's physical page count, cached at open. `open` validates
+    /// the page tree and caches `PdfDocument::page_count` (`/Count`, with
+    /// scanning fallback) under the 50,000-page cap, so this is an `O(1)`
+    /// getter with no engine work or thread spawn.
     pub fn page_count(&self) -> usize {
         self.page_count
     }
 
     /// The security snapshot captured at open: the same four fields
     /// [`security`] reports, with the empty-password result read before the
-    /// supplied attempt.
+    /// supplied attempt. `O(1)` cached getter with no engine work or thread
+    /// spawn.
     pub fn security(&self) -> PdfSecurity {
         self.security
     }
@@ -2273,7 +2304,10 @@ impl PdfDocumentHandle {
         options: PdfTextOptions,
         max_pages: Option<usize>,
     ) -> Result<PdfExtract, PagesError> {
-        extract_pass(&self.doc, options, max_pages)
+        with_depth_headroom(
+            || extract_pass(&self.doc, self.page_count, options, max_pages),
+            PagesError::Pdf,
+        )
     }
 
     /// The text-vs-image preflight over a `pages=` selection
@@ -2284,17 +2318,26 @@ impl PdfDocumentHandle {
         options: ClassifyOptions,
         max_pages: Option<usize>,
     ) -> Result<Classification, PagesError> {
-        classify_pass(&self.doc, pages, options, max_pages)
+        with_depth_headroom(
+            || classify_pass(&self.doc, self.page_count, pages, options, max_pages),
+            PagesError::Pdf,
+        )
     }
 
     /// Every page's `/Link` URI actions (`link_uris_pass`).
     pub fn link_uris(&self) -> Result<Vec<Vec<String>>, PdfError> {
-        link_uris_pass(&self.doc)
+        with_depth_headroom(
+            || link_uris_pass(&self.doc, self.page_count),
+            pdf_error_identity,
+        )
     }
 
     /// Every page's display label (`page_labels_pass`).
     pub fn page_labels(&self) -> Result<Vec<Option<String>>, PdfError> {
-        page_labels_pass(&self.doc)
+        with_depth_headroom(
+            || page_labels_pass(&self.doc, self.page_count),
+            pdf_error_identity,
+        )
     }
 
     /// One GFM markdown string per selected page (`page_markdown_pass`).
@@ -2303,7 +2346,10 @@ impl PdfDocumentHandle {
         pages: Option<&[usize]>,
         max_pages: Option<usize>,
     ) -> Result<Vec<String>, PagesError> {
-        page_markdown_pass(&self.doc, pages, max_pages)
+        with_depth_headroom(
+            || page_markdown_pass(&self.doc, self.page_count, pages, max_pages),
+            PagesError::Pdf,
+        )
     }
 
     /// One plain-text string per selected page (`page_text_pass`).
@@ -2313,13 +2359,19 @@ impl PdfDocumentHandle {
         options: PdfTextOptions,
         max_pages: Option<usize>,
     ) -> Result<Vec<String>, PagesError> {
-        page_text_pass(&self.doc, pages, options.layout, max_pages)
+        with_depth_headroom(
+            || page_text_pass(&self.doc, self.page_count, pages, options.layout, max_pages),
+            PagesError::Pdf,
+        )
     }
 
     /// The selected pages' markdown joined with [`PAGE_SEPARATOR`]
     /// (`markdown_pages_pass`).
     pub fn to_markdown(&self, pages: Option<&[usize]>) -> Result<String, PagesError> {
-        markdown_pages_pass(&self.doc, pages)
+        with_depth_headroom(
+            || markdown_pages_pass(&self.doc, self.page_count, pages),
+            PagesError::Pdf,
+        )
     }
 
     /// [`PdfDocumentHandle::to_markdown`] normalized to plain text, the exact
@@ -2336,7 +2388,10 @@ impl PdfDocumentHandle {
         &self,
         max_pages: Option<usize>,
     ) -> Result<Vec<Option<PageBox>>, PagesError> {
-        page_geometry_pass(&self.doc, max_pages)
+        with_depth_headroom(
+            || page_geometry_pass(&self.doc, self.page_count, max_pages),
+            PagesError::Pdf,
+        )
     }
 
     /// Every selected page's layout with its column analysis
@@ -2347,7 +2402,10 @@ impl PdfDocumentHandle {
         format: &str,
         max_pages: Option<usize>,
     ) -> Result<Vec<AnalyzedPageLayout>, PagesError> {
-        page_layout_analysis_pass(&self.doc, pages, format, max_pages)
+        with_depth_headroom(
+            || page_layout_analysis_pass(&self.doc, self.page_count, pages, format, max_pages),
+            PagesError::Pdf,
+        )
     }
 
     /// Every selected page's layout, without the analysis
@@ -2358,7 +2416,10 @@ impl PdfDocumentHandle {
         format: &str,
         max_pages: Option<usize>,
     ) -> Result<Vec<PageLayoutData>, PagesError> {
-        page_layout_pass(&self.doc, pages, format, max_pages)
+        with_depth_headroom(
+            || page_layout_pass(&self.doc, self.page_count, pages, format, max_pages),
+            PagesError::Pdf,
+        )
     }
 
     /// Every selected page's table boxes (`page_tables_pass`).
@@ -2367,7 +2428,10 @@ impl PdfDocumentHandle {
         pages: Option<&[usize]>,
         format: &str,
     ) -> Result<Vec<PageTablesData>, PagesError> {
-        page_tables_pass(&self.doc, pages, format)
+        with_depth_headroom(
+            || page_tables_pass(&self.doc, self.page_count, pages, format),
+            PagesError::Pdf,
+        )
     }
 
     /// Every selected page's image entries (`page_images_pass`).
@@ -2378,7 +2442,19 @@ impl PdfDocumentHandle {
         decode: ImageDecode,
         max_image_bytes: Option<u64>,
     ) -> Result<Vec<PageImagesData>, PagesError> {
-        page_images_pass(&self.doc, pages, format, decode, max_image_bytes)
+        with_depth_headroom(
+            || {
+                page_images_pass(
+                    &self.doc,
+                    self.page_count,
+                    pages,
+                    format,
+                    decode,
+                    max_image_bytes,
+                )
+            },
+            PagesError::Pdf,
+        )
     }
 
     /// Every selected page's character boxes (`page_text_chars_pass`).
@@ -2387,7 +2463,10 @@ impl PdfDocumentHandle {
         pages: Option<&[usize]>,
         format: &str,
     ) -> Result<Vec<PageCharsData>, PagesError> {
-        page_text_chars_pass(&self.doc, pages, format)
+        with_depth_headroom(
+            || page_text_chars_pass(&self.doc, self.page_count, pages, format),
+            PagesError::Pdf,
+        )
     }
 }
 
@@ -2439,6 +2518,11 @@ impl ValidatedPdfDocument {
         })
     }
 
+    fn into_counted(self) -> Result<(PdfDocument, usize), PdfError> {
+        let page_count = checked_page_count(&self.doc, MAX_PAGES)?;
+        Ok((self.doc, page_count))
+    }
+
     fn into_handle(self) -> Result<PdfDocumentHandle, PdfError> {
         let page_count = checked_page_count(&self.doc, MAX_PAGES)?;
         let security =
@@ -2455,17 +2539,18 @@ type OptionalNormalizedSelection<'a> = Option<Cow<'a, [usize]>>;
 
 /// Open a one-shot shape-first selection lane in its historical order: the
 /// encryption door and page-tree validation, then selection normalization,
-/// then the checked page count. The normalized selection is returned with the
-/// handle so the shared pass can reuse it without changing that order.
+/// then the checked page count (skipping the unused security snapshot). The
+/// normalized selection and counted document are returned together so the
+/// shared pass can reuse both without changing that order.
 fn open_with_shape_first_selection<'a>(
     bytes: Vec<u8>,
     password: Option<&str>,
     pages: Option<&'a [usize]>,
-) -> Result<(PdfDocumentHandle, OptionalNormalizedSelection<'a>), PagesError> {
+) -> Result<(PdfDocument, usize, OptionalNormalizedSelection<'a>), PagesError> {
     let validated = ValidatedPdfDocument::open(bytes, password).map_err(PagesError::Pdf)?;
     let selected = pages.map(normalize_selection).transpose()?;
-    let handle = validated.into_handle().map_err(PagesError::Pdf)?;
-    Ok((handle, selected))
+    let (doc, page_count) = validated.into_counted().map_err(PagesError::Pdf)?;
+    Ok((doc, page_count, selected))
 }
 
 /// The security snapshot [`PdfDocumentHandle::open`] captures and [`security`]
@@ -2510,12 +2595,10 @@ pub fn extract_with_options(
     password: Option<&str>,
     options: PdfTextOptions,
 ) -> Result<PdfExtract, PdfError> {
-    let password = password.map(str::to_string);
     with_depth_headroom(
         move || {
-            PdfDocumentHandle::open(bytes, password.as_deref())?
-                .extract(options, None)
-                .map_err(pages_into_pdf)
+            let (doc, page_count) = ValidatedPdfDocument::open(bytes, password)?.into_counted()?;
+            extract_pass(&doc, page_count, options, None).map_err(pages_into_pdf)
         },
         pdf_error_identity,
     )
@@ -2534,29 +2617,31 @@ pub fn extract_with_options_and_max_pages(
     options: PdfTextOptions,
     max_pages: Option<usize>,
 ) -> Result<PdfExtract, PagesError> {
-    let password = password.map(str::to_string);
     with_depth_headroom(
         move || {
-            PdfDocumentHandle::open(bytes, password.as_deref())
+            let (doc, page_count) = ValidatedPdfDocument::open(bytes, password)
                 .map_err(PagesError::Pdf)?
-                .extract(options, max_pages)
+                .into_counted()
+                .map_err(PagesError::Pdf)?;
+            extract_pass(&doc, page_count, options, max_pages)
         },
         PagesError::Pdf,
     )
 }
 
-/// The body both extraction entry points share once the document is open: the
-/// page count, the caller-level ceiling, and the interleaved per-page pass.
+/// The shared open-document pass for `extract*` and
+/// [`PdfDocumentHandle::extract`]: enforces `max_pages` against the already
+/// checked `page_count` and runs the interleaved per-page extraction.
 fn extract_pass(
     doc: &PdfDocument,
+    page_count: usize,
     options: PdfTextOptions,
     max_pages: Option<usize>,
 ) -> Result<PdfExtract, PagesError> {
-    let count = checked_page_count(doc, MAX_PAGES).map_err(PagesError::Pdf)?;
     // Before the first page is extracted, so an over-limit call reports the
     // ceiling even when page 0 itself is damaged.
-    enforce_extraction_count(count, max_pages)?;
-    extract_document(doc, count, options).map_err(PagesError::Pdf)
+    enforce_extraction_count(page_count, max_pages)?;
+    extract_document(doc, page_count, options).map_err(PagesError::Pdf)
 }
 
 /// The interleaved per-page body both extraction entry points share: the
@@ -2591,9 +2676,11 @@ fn extract_document(
 /// docling-conversion caller's pre-flight) without paying for any content
 /// extraction. Runs under [`with_depth_headroom`], like every entry point.
 pub fn page_count(bytes: Vec<u8>, password: Option<&str>) -> Result<usize, PdfError> {
-    let password = password.map(str::to_string);
     with_depth_headroom(
-        move || Ok(PdfDocumentHandle::open(bytes, password.as_deref())?.page_count()),
+        move || {
+            let (_, count) = ValidatedPdfDocument::open(bytes, password)?.into_counted()?;
+            Ok(count)
+        },
         pdf_error_identity,
     )
 }
@@ -2726,17 +2813,19 @@ pub fn page_labels(
     bytes: Vec<u8>,
     password: Option<&str>,
 ) -> Result<Vec<Option<String>>, PdfError> {
-    let password = password.map(str::to_string);
     with_depth_headroom(
-        move || PdfDocumentHandle::open(bytes, password.as_deref())?.page_labels(),
+        move || {
+            let (doc, page_count) = ValidatedPdfDocument::open(bytes, password)?.into_counted()?;
+            page_labels_pass(&doc, page_count)
+        },
         pdf_error_identity,
     )
 }
 
-/// The open-document half of [`page_labels`]: the prefix-storage guard, the
-/// engine's numbering-tree walk, and the bounded render.
-fn page_labels_pass(doc: &PdfDocument) -> Result<Vec<Option<String>>, PdfError> {
-    let count = checked_page_count(doc, MAX_PAGES)?;
+/// The shared open-document pass for [`page_labels`] and
+/// [`PdfDocumentHandle::page_labels`]: the prefix-storage guard, the engine's
+/// numbering-tree walk, and the bounded render over `page_count` pages.
+fn page_labels_pass(doc: &PdfDocument, page_count: usize) -> Result<Vec<Option<String>>, PdfError> {
     // Ahead of the extractor, so the prefix-storage refusal is an error rather
     // than one of the masked per-page Nones below.
     check_page_label_prefix_budget(doc)?;
@@ -2745,7 +2834,7 @@ fn page_labels_pass(doc: &PdfDocument) -> Result<Vec<Option<String>>, PdfError> 
     // An extract ERROR is the all-None masking the docstring states (the
     // content-read-failure law), never a raise.
     let ranges = PageLabelExtractor::extract(doc).unwrap_or_default();
-    render_page_labels(&ranges, count)
+    render_page_labels(&ranges, page_count)
 }
 
 /// The extraction seam's memory guard ([`page_labels`]): walk the same
@@ -3235,12 +3324,10 @@ pub fn classify_with_options(
     password: Option<&str>,
     options: ClassifyOptions,
 ) -> Result<Classification, PdfError> {
-    let password = password.map(str::to_string);
     with_depth_headroom(
         move || {
-            PdfDocumentHandle::open(bytes, password.as_deref())?
-                .classify(None, options, None)
-                .map_err(pages_into_pdf)
+            let (doc, page_count) = ValidatedPdfDocument::open(bytes, password)?.into_counted()?;
+            classify_pass(&doc, page_count, None, options, None).map_err(pages_into_pdf)
         },
         pdf_error_identity,
     )
@@ -3259,9 +3346,9 @@ pub fn classify_with_options(
 /// failures inside the shared open prologue (malformed bytes, encryption, an invalid page tree)
 /// still fail closed for the whole call.
 ///
-/// The refusal precedence is [`resolve_selection_with_count`]'s: the selection
-/// shape is validated before the page tree is counted, preserving the
-/// byte-pinned order the markdown and text surfaces use.
+/// The refusal precedence is [`open_with_shape_first_selection`]'s: the
+/// selection shape is validated before the page tree is counted, preserving
+/// the byte-pinned order the markdown and text surfaces use.
 pub fn classify_pages(
     bytes: Vec<u8>,
     pages: Option<&[usize]>,
@@ -3287,28 +3374,27 @@ pub fn classify_pages_with_max_pages(
     options: ClassifyOptions,
     max_pages: Option<usize>,
 ) -> Result<Classification, PagesError> {
-    let selected = pages.map(<[usize]>::to_vec);
-    let password = password.map(str::to_string);
     with_depth_headroom(
         move || {
-            let (handle, selected) =
-                open_with_shape_first_selection(bytes, password.as_deref(), selected.as_deref())?;
-            handle.classify(selected.as_deref(), options, max_pages)
+            let (doc, page_count, selected) =
+                open_with_shape_first_selection(bytes, password, pages)?;
+            classify_pass(&doc, page_count, selected.as_deref(), options, max_pages)
         },
         PagesError::Pdf,
     )
 }
 
-/// The open-document half of the classification entry points: the selection
-/// (shape before count, the markdown and text lane's precedence), the
-/// caller-level ceiling, and the per-page fold.
+/// The shared open-document pass for `classify*` and
+/// [`PdfDocumentHandle::classify`]: resolves `pages` against the already
+/// checked `page_count`, enforces `max_pages`, and folds the selected pages.
 fn classify_pass(
     doc: &PdfDocument,
+    page_count: usize,
     pages: Option<&[usize]>,
     options: ClassifyOptions,
     max_pages: Option<usize>,
 ) -> Result<Classification, PagesError> {
-    let (page_count, selected) = resolve_selection_with_count(doc, pages)?;
+    let selected = resolve_selection_for_count(page_count, pages)?;
     enforce_extraction_count(selected.len(), max_pages)?;
     classify_selected(doc, page_count, selected.iter().copied(), options).map_err(PagesError::Pdf)
 }
@@ -3721,7 +3807,6 @@ pub struct PdfSecurity {
 /// the conflation above. Runs under [`with_depth_headroom`], like every
 /// entry point.
 pub fn security(bytes: Vec<u8>, password: Option<&str>) -> Result<PdfSecurity, PdfError> {
-    let password = password.map(str::to_string);
     with_depth_headroom(
         move || {
             scan_document(&bytes)?;
@@ -3737,7 +3822,7 @@ pub fn security(bytes: Vec<u8>, password: Option<&str>) -> Result<PdfSecurity, P
             // separate check is needed or made).
             let empty_unlocks = doc.is_authenticated();
             let mut unlocked = empty_unlocks;
-            if let Some(pw) = password.as_deref() {
+            if let Some(pw) = password {
                 unlocked = match doc.authenticate(pw.as_bytes()) {
                     Ok(v) => v,
                     // A handler that could not initialize (malformed
@@ -3869,12 +3954,10 @@ pub fn page_geometry(
     bytes: Vec<u8>,
     password: Option<&str>,
 ) -> Result<Vec<Option<PageBox>>, PdfError> {
-    let password = password.map(str::to_string);
     with_depth_headroom(
         move || {
-            PdfDocumentHandle::open(bytes, password.as_deref())?
-                .page_geometry(None)
-                .map_err(pages_into_pdf)
+            let (doc, page_count) = ValidatedPdfDocument::open(bytes, password)?.into_counted()?;
+            page_geometry_pass(&doc, page_count, None).map_err(pages_into_pdf)
         },
         pdf_error_identity,
     )
@@ -3898,26 +3981,28 @@ pub fn page_geometry_with_max_pages(
     password: Option<&str>,
     max_pages: Option<usize>,
 ) -> Result<Vec<Option<PageBox>>, PagesError> {
-    let password = password.map(str::to_string);
     with_depth_headroom(
         move || {
-            PdfDocumentHandle::open(bytes, password.as_deref())
+            let (doc, page_count) = ValidatedPdfDocument::open(bytes, password)
                 .map_err(PagesError::Pdf)?
-                .page_geometry(max_pages)
+                .into_counted()
+                .map_err(PagesError::Pdf)?;
+            page_geometry_pass(&doc, page_count, max_pages)
         },
         PagesError::Pdf,
     )
 }
 
-/// The open-document half of the geometry probe: the document-wide ceiling
-/// (this surface has no `pages=` selection) and the per-page box walk.
+/// The shared open-document pass for `page_geometry*` and
+/// [`PdfDocumentHandle::page_geometry`]: enforces `max_pages` against the
+/// already checked `page_count` and walks every page's render box.
 fn page_geometry_pass(
     doc: &PdfDocument,
+    page_count: usize,
     max_pages: Option<usize>,
 ) -> Result<Vec<Option<PageBox>>, PagesError> {
-    let count = checked_page_count(doc, MAX_PAGES).map_err(PagesError::Pdf)?;
-    enforce_extraction_count(count, max_pages)?;
-    Ok(page_boxes(doc, count))
+    enforce_extraction_count(page_count, max_pages)?;
+    Ok(page_boxes(doc, page_count))
 }
 
 /// Every physical page's box, both geometry entry points' shared walk: the
@@ -4424,13 +4509,13 @@ pub fn page_layout_with_max_pages(
     format: &'static str,
     max_pages: Option<usize>,
 ) -> Result<Vec<PageLayoutData>, PagesError> {
-    let selected = pages.map(<[usize]>::to_vec);
-    let password = password.map(str::to_string);
     with_depth_headroom(
         move || {
-            PdfDocumentHandle::open(bytes, password.as_deref())
+            let (doc, page_count) = ValidatedPdfDocument::open(bytes, password)
                 .map_err(PagesError::Pdf)?
-                .page_layout(selected.as_deref(), format, max_pages)
+                .into_counted()
+                .map_err(PagesError::Pdf)?;
+            page_layout_pass(&doc, page_count, pages, format, max_pages)
         },
         PagesError::Pdf,
     )
@@ -4465,55 +4550,71 @@ pub fn page_layout_with_analysis_and_max_pages(
     format: &'static str,
     max_pages: Option<usize>,
 ) -> Result<Vec<AnalyzedPageLayout>, PagesError> {
-    let selected = pages.map(<[usize]>::to_vec);
-    let password = password.map(str::to_string);
     with_depth_headroom(
         move || {
-            PdfDocumentHandle::open(bytes, password.as_deref())
+            let (doc, page_count) = ValidatedPdfDocument::open(bytes, password)
                 .map_err(PagesError::Pdf)?
-                .page_layout_with_analysis(selected.as_deref(), format, max_pages)
+                .into_counted()
+                .map_err(PagesError::Pdf)?;
+            page_layout_analysis_pass(&doc, page_count, pages, format, max_pages)
         },
         PagesError::Pdf,
     )
 }
 
-/// The pass [`page_layout`] runs under [`with_depth_headroom`].
+/// Shared open-document pass for [`page_layout_with_max_pages`] and
+/// [`PdfDocumentHandle::page_layout`]. Callers own parser-stack containment
+/// ([`with_depth_headroom`]) and pass the already checked `page_count`.
 fn page_layout_pass(
     doc: &PdfDocument,
+    page_count: usize,
     pages: Option<&[usize]>,
     format: &str,
     max_pages: Option<usize>,
 ) -> Result<Vec<PageLayoutData>, PagesError> {
-    page_layout_fold(doc, pages, max_pages, |doc, page, form_guard| {
-        page_layout_one(doc, page, format, form_guard)
-    })
+    page_layout_fold(
+        doc,
+        page_count,
+        pages,
+        max_pages,
+        |doc, page, form_guard| page_layout_one(doc, page, format, form_guard),
+    )
 }
 
-/// The pass [`page_layout_with_analysis`] runs under [`with_depth_headroom`].
+/// Shared open-document pass for [`page_layout_with_analysis_and_max_pages`] and
+/// [`PdfDocumentHandle::page_layout_with_analysis`]. Callers own parser-stack
+/// containment ([`with_depth_headroom`]) and pass the already checked
+/// `page_count`.
 fn page_layout_analysis_pass(
     doc: &PdfDocument,
+    page_count: usize,
     pages: Option<&[usize]>,
     format: &str,
     max_pages: Option<usize>,
 ) -> Result<Vec<AnalyzedPageLayout>, PagesError> {
-    page_layout_fold(doc, pages, max_pages, |doc, page, form_guard| {
-        analyzed_page_layout_one(doc, page, format, form_guard)
-    })
+    page_layout_fold(
+        doc,
+        page_count,
+        pages,
+        max_pages,
+        |doc, page, form_guard| analyzed_page_layout_one(doc, page, format, form_guard),
+    )
 }
 
-/// The spine both `page_layout` variants share: the selection normalization
-/// shared with `markdown_pages` (so the error strings are byte-identical), the
-/// caller-level ceiling, one document-scoped [`DocumentFormGuard`], and the
-/// per-page reader folded over it. Keeping the two variants on one spine is
-/// what stops their `pages=` rule, their ceiling, and their error framing from
-/// drifting apart.
+/// The spine both `page_layout` variants share: selection resolution against
+/// the already checked `page_count` ([`resolve_selection_for_count`], so the
+/// error strings are byte-identical across all surfaces), the caller-level
+/// ceiling, one document-scoped [`DocumentFormGuard`], and the per-page reader
+/// folded over it. Keeping the two variants on one spine is what stops their
+/// `pages=` rule, their ceiling, and their error framing from drifting apart.
 fn page_layout_fold<T>(
     doc: &PdfDocument,
+    page_count: usize,
     pages: Option<&[usize]>,
     max_pages: Option<usize>,
     one_page: impl Fn(&PdfDocument, usize, &mut DocumentFormGuard) -> Result<T, PdfError>,
 ) -> Result<Vec<T>, PagesError> {
-    let selected = counted_selection(doc, pages)?;
+    let selected = resolve_selection_for_count(page_count, pages)?;
     // Before the first page is read, so an over-limit call never pays for
     // content it will refuse.
     enforce_extraction_count(selected.len(), max_pages)?;
@@ -4992,27 +5093,30 @@ pub fn page_tables(
     password: Option<&str>,
     format: &'static str,
 ) -> Result<Vec<PageTablesData>, PagesError> {
-    let selected = pages.map(<[usize]>::to_vec);
-    let password = password.map(str::to_string);
     with_depth_headroom(
         move || {
-            PdfDocumentHandle::open(bytes, password.as_deref())
+            let (doc, page_count) = ValidatedPdfDocument::open(bytes, password)
                 .map_err(PagesError::Pdf)?
-                .page_tables(selected.as_deref(), format)
+                .into_counted()
+                .map_err(PagesError::Pdf)?;
+            page_tables_pass(&doc, page_count, pages, format)
         },
         PagesError::Pdf,
     )
 }
 
-/// The pass [`page_tables`] runs under [`with_depth_headroom`]: the selection
-/// normalization shared with [`page_layout_pass`] (so the error strings are
-/// byte-identical) and the per-page fold.
+/// Shared open-document pass for [`page_tables`] and
+/// [`PdfDocumentHandle::page_tables`]: resolves `pages` against the already
+/// checked `page_count` ([`resolve_selection_for_count`]) and folds each
+/// selected page. Callers own parser-stack containment
+/// ([`with_depth_headroom`]).
 fn page_tables_pass(
     doc: &PdfDocument,
+    page_count: usize,
     pages: Option<&[usize]>,
     format: &str,
 ) -> Result<Vec<PageTablesData>, PagesError> {
-    let selected = counted_selection(doc, pages)?;
+    let selected = resolve_selection_for_count(page_count, pages)?;
     Ok(selected
         .iter()
         .map(|&page| page_tables_one(doc, page, format))
@@ -5889,31 +5993,33 @@ pub fn page_images(
     decode: ImageDecode,
     max_image_bytes: Option<u64>,
 ) -> Result<Vec<PageImagesData>, PagesError> {
-    let selected = pages.map(<[usize]>::to_vec);
-    let password = password.map(str::to_string);
     with_depth_headroom(
         move || {
-            PdfDocumentHandle::open(bytes, password.as_deref())
+            let (doc, page_count) = ValidatedPdfDocument::open(bytes, password)
                 .map_err(PagesError::Pdf)?
-                .page_images(selected.as_deref(), format, decode, max_image_bytes)
+                .into_counted()
+                .map_err(PagesError::Pdf)?;
+            page_images_pass(&doc, page_count, pages, format, decode, max_image_bytes)
         },
         PagesError::Pdf,
     )
 }
 
-/// The pass [`page_images`] runs under [`with_depth_headroom`]: the
-/// selection normalization shared with [`page_layout_pass`] (so the error
-/// strings are byte-identical), one document-scoped [`DocumentFormGuard`],
-/// the per-page fold, and the single cumulative 512 MiB actual-bytes budget
-/// threaded through it.
+/// Shared open-document pass for [`page_images`] and
+/// [`PdfDocumentHandle::page_images`]: resolves `pages` against the already
+/// checked `page_count` ([`resolve_selection_for_count`]), constructs one
+/// document-scoped [`DocumentFormGuard`], and threads the cumulative 512 MiB
+/// actual-bytes budget through each selected page. Callers own parser-stack
+/// containment ([`with_depth_headroom`]).
 fn page_images_pass(
     doc: &PdfDocument,
+    page_count: usize,
     pages: Option<&[usize]>,
     format: &str,
     decode: ImageDecode,
     max_image_bytes: Option<u64>,
 ) -> Result<Vec<PageImagesData>, PagesError> {
-    let selected = counted_selection(doc, pages)?;
+    let selected = resolve_selection_for_count(page_count, pages)?;
     let max_image_bytes = max_image_bytes.unwrap_or(DEFAULT_MAX_IMAGE_BYTES);
     let mut spent: u64 = 0;
     let mut form_guard = DocumentFormGuard::new();
@@ -6206,27 +6312,30 @@ pub fn page_text_chars(
     password: Option<&str>,
     format: &'static str,
 ) -> Result<Vec<PageCharsData>, PagesError> {
-    let selected = pages.map(<[usize]>::to_vec);
-    let password = password.map(str::to_string);
     with_depth_headroom(
         move || {
-            PdfDocumentHandle::open(bytes, password.as_deref())
+            let (doc, page_count) = ValidatedPdfDocument::open(bytes, password)
                 .map_err(PagesError::Pdf)?
-                .page_text_chars(selected.as_deref(), format)
+                .into_counted()
+                .map_err(PagesError::Pdf)?;
+            page_text_chars_pass(&doc, page_count, pages, format)
         },
         PagesError::Pdf,
     )
 }
 
-/// The pass [`page_text_chars`] runs under [`with_depth_headroom`]: the
-/// selection normalization shared with [`page_layout_pass`] (so the error
-/// strings are byte-identical) and the per-page fold.
+/// Shared open-document pass for [`page_text_chars`] and
+/// [`PdfDocumentHandle::page_text_chars`]: resolves `pages` against the
+/// already checked `page_count` ([`resolve_selection_for_count`]) and folds
+/// each selected page. Callers own parser-stack containment
+/// ([`with_depth_headroom`]).
 fn page_text_chars_pass(
     doc: &PdfDocument,
+    page_count: usize,
     pages: Option<&[usize]>,
     format: &str,
 ) -> Result<Vec<PageCharsData>, PagesError> {
-    let selected = counted_selection(doc, pages)?;
+    let selected = resolve_selection_for_count(page_count, pages)?;
     Ok(selected
         .iter()
         .map(|&page| page_text_chars_one(doc, page, format))
@@ -6351,18 +6460,21 @@ fn page_text_chars_one(doc: &PdfDocument, page: usize, format: &str) -> PageChar
 /// skipped by the subtype filter; pdf_oxide tolerates malformed annotation
 /// dictionaries (its parse skips them) rather than poisoning the page.
 pub fn link_uris(bytes: Vec<u8>, password: Option<&str>) -> Result<Vec<Vec<String>>, PdfError> {
-    let password = password.map(str::to_string);
     with_depth_headroom(
-        move || PdfDocumentHandle::open(bytes, password.as_deref())?.link_uris(),
+        move || {
+            let (doc, page_count) = ValidatedPdfDocument::open(bytes, password)?.into_counted()?;
+            link_uris_pass(&doc, page_count)
+        },
         pdf_error_identity,
     )
 }
 
-/// The open-document half of [`link_uris`]: the per-page annotation walk.
-fn link_uris_pass(doc: &PdfDocument) -> Result<Vec<Vec<String>>, PdfError> {
-    let count = checked_page_count(doc, MAX_PAGES)?;
-    let mut out = Vec::with_capacity(count);
-    for page in 0..count {
+/// Shared open-document pass for [`link_uris`] and
+/// [`PdfDocumentHandle::link_uris`]: walks `/Link` URI annotations across
+/// `0..page_count`.
+fn link_uris_pass(doc: &PdfDocument, page_count: usize) -> Result<Vec<Vec<String>>, PdfError> {
+    let mut out = Vec::with_capacity(page_count);
+    for page in 0..page_count {
         let mut uris = Vec::new();
         for annotation in doc.get_annotations(page)? {
             if annotation.subtype_enum != AnnotationSubtype::Link {
@@ -6424,12 +6536,13 @@ pub const PAGE_SEPARATOR: &str = "\n---\n\n";
 /// ordered selection or sort + dedup it into document order. A strictly
 /// increasing selection borrows as [`Cow::Borrowed`] (no copy); anything
 /// else returns the sorted + deduped [`Cow::Owned`]. The range check is
-/// [`validate_selection_range`] ([`per_page_pass`], [`markdown_pages_pass`],
-/// and [`classify_pages`] fetch the page count after this shape half via
-/// [`resolve_selection_with_count`], whereas the
-/// layout/tables/images/text-chars probes check the page count first via
-/// [`counted_selection`]). The error strings are byte-pinned (the
-/// binding layer's Python tests assert them verbatim), which is why the
+/// [`validate_selection_range`], composed with this helper in
+/// [`resolve_selection_for_count`]. The one-shot shape-first lanes
+/// ([`classify_pages`], [`markdown_pages`], [`page_markdown`], [`page_text`])
+/// call this via [`open_with_shape_first_selection`] before counting the page
+/// tree, whereas the four geometry probes count first via
+/// [`ValidatedPdfDocument::into_counted`]. The error strings are byte-pinned
+/// (the binding layer's Python tests assert them verbatim), which is why the
 /// probes share these functions rather than re-spelling the checks: the
 /// messages cannot drift apart.
 fn normalize_selection(pages: &[usize]) -> Result<Cow<'_, [usize]>, PagesError> {
@@ -6464,37 +6577,24 @@ fn validate_selection_range(selected: &[usize], count: usize) -> Result<(), Page
     Ok(())
 }
 
-/// A `pages=` selection resolved against the open document, paired with the
-/// document's total physical page count: normalized into document order
-/// ([`normalize_selection`], borrowing already-sorted selections) and
-/// range-checked against the counted page tree ([`validate_selection_range`]).
-/// `None` is every page in document order. Shared by both markdown surfaces,
-/// [`page_text`], and [`classify_pages`] so their selection contract cannot
-/// drift; the shape half runs before the count, preserving the byte-pinned
-/// refusal precedence ([`counted_selection`] is the four geometry probes'
-/// reverse order). The borrow comes from `pages` alone, never from `doc`.
-fn resolve_selection_with_count<'a>(
-    doc: &PdfDocument,
+/// Resolve a `pages=` selection against an already checked `page_count`:
+/// `None` expands to `0..page_count`, and `Some(pages)` is normalized into
+/// document order ([`normalize_selection`], borrowing already-sorted slices)
+/// and range-checked against `page_count` ([`validate_selection_range`]).
+/// Shared across every open-document pass so selection validation and refusal
+/// wording never drift and never re-walk the page tree.
+fn resolve_selection_for_count<'a>(
+    page_count: usize,
     pages: Option<&'a [usize]>,
-) -> Result<(usize, Cow<'a, [usize]>), PagesError> {
-    let Some(pages) = pages else {
-        let count = checked_page_count(doc, MAX_PAGES).map_err(PagesError::Pdf)?;
-        return Ok((count, Cow::Owned((0..count).collect())));
-    };
-    let selected = normalize_selection(pages)?;
-    let count = checked_page_count(doc, MAX_PAGES).map_err(PagesError::Pdf)?;
-    validate_selection_range(&selected, count)?;
-    Ok((count, selected))
-}
-
-/// The selection-only half of [`resolve_selection_with_count`]: the
-/// shape-first precedence the markdown join shares with the per-page surfaces,
-/// for a caller that only needs the normalized selection.
-fn selected_pages<'a>(
-    doc: &PdfDocument,
-    pages: &'a [usize],
 ) -> Result<Cow<'a, [usize]>, PagesError> {
-    Ok(resolve_selection_with_count(doc, Some(pages))?.1)
+    Ok(match pages {
+        None => Cow::Owned((0..page_count).collect()),
+        Some(pages) => {
+            let selected = normalize_selection(pages)?;
+            validate_selection_range(&selected, page_count)?;
+            selected
+        }
+    })
 }
 
 /// The caller-level page ceiling for the extraction and inspection surfaces:
@@ -6522,30 +6622,6 @@ fn enforce_extraction_count(
     Ok(())
 }
 
-/// The count-first selection resolution the four geometry probes share
-/// ([`page_layout_pass`], [`page_tables_pass`], [`page_images_pass`],
-/// [`page_text_chars_pass`]): count the page tree, then resolve `pages=`
-/// against it — `None` is every page in document order, `Some` is
-/// normalized ([`normalize_selection`]) and range-checked
-/// ([`validate_selection_range`]). One home for the ordering is what keeps
-/// the refusal precedence identical across the four: the page count is
-/// checked BEFORE the shape half here, the reverse of [`selected_pages`]
-/// (which the markdown/text lane's byte-pinned precedence requires).
-fn counted_selection<'a>(
-    doc: &PdfDocument,
-    pages: Option<&'a [usize]>,
-) -> Result<Cow<'a, [usize]>, PagesError> {
-    let count = checked_page_count(doc, MAX_PAGES).map_err(PagesError::Pdf)?;
-    Ok(match pages {
-        None => Cow::Owned((0..count).collect::<Vec<usize>>()),
-        Some(pages) => {
-            let selected = normalize_selection(pages)?;
-            validate_selection_range(&selected, count)?;
-            selected
-        }
-    })
-}
-
 /// One selected page's GFM markdown: the per-page conversion both markdown
 /// surfaces make ([`markdown_pages`] joins the results, [`page_markdown`]
 /// returns them). The error mapping lives here so the two cannot report
@@ -6559,21 +6635,23 @@ fn page_markdown_at(
 }
 
 /// The selection-and-convert engine both per-page surfaces share
-/// ([`page_markdown`] and [`page_text`]): resolve the caller's `pages=`
-/// against the open document ([`resolve_selection_with_count`]: normalized
-/// into document order, range-checked against the counted page tree), enforce
-/// the caller-level `max_pages` ceiling against that selection, and convert
-/// every selected page with `convert`, one open and one parse serving them
-/// all. `None` is the whole document, parallel to the page count (`[]` for a
-/// zero-page document); the index list is bounded by [`MAX_PAGES`] (400 KiB
-/// of usize at the cap), a fraction of the per-page output it feeds.
+/// ([`page_markdown_pass`] and [`page_text_pass`]): resolve the caller's
+/// `pages=` against the already checked `page_count`
+/// ([`resolve_selection_for_count`]: normalized into document order,
+/// range-checked), enforce the caller-level `max_pages` ceiling against that
+/// selection, and convert every selected page with `convert`, one open and one
+/// parse serving them all. `None` is the whole document, parallel to the page
+/// count (`[]` for a zero-page document); the index list is bounded by
+/// [`MAX_PAGES`] (400 KiB of usize at the cap), a fraction of the per-page
+/// output it feeds.
 fn per_page_pass<T>(
     doc: &PdfDocument,
+    page_count: usize,
     pages: Option<&[usize]>,
     max_pages: Option<usize>,
     convert: impl Fn(&PdfDocument, usize) -> Result<T, PagesError>,
 ) -> Result<Vec<T>, PagesError> {
-    let (_, selected) = resolve_selection_with_count(doc, pages)?;
+    let selected = resolve_selection_for_count(page_count, pages)?;
     // The ceiling is checked before the first page is allocated or converted,
     // so an over-limit call never pays for content it will refuse.
     enforce_extraction_count(selected.len(), max_pages)?;
@@ -6598,25 +6676,26 @@ pub fn markdown_pages(
     pages: Option<&[usize]>,
     password: Option<&str>,
 ) -> Result<String, PagesError> {
-    let selected = pages.map(<[usize]>::to_vec);
-    let password = password.map(str::to_string);
     with_depth_headroom(
         move || {
-            let (handle, selected) =
-                open_with_shape_first_selection(bytes, password.as_deref(), selected.as_deref())?;
-            handle.to_markdown(selected.as_deref())
+            let (doc, page_count, selected) =
+                open_with_shape_first_selection(bytes, password, pages)?;
+            markdown_pages_pass(&doc, page_count, selected.as_deref())
         },
         PagesError::Pdf,
     )
 }
 
-/// The pass [`markdown_pages`] runs under [`with_depth_headroom`], its own
-/// fn so the public signature the core calls stays `Option<&[usize]>` /
-/// `Option<&str>` while the closure carries owned selections.
-fn markdown_pages_pass(doc: &PdfDocument, pages: Option<&[usize]>) -> Result<String, PagesError> {
+/// Shared open-document pass for [`markdown_pages`] and
+/// [`PdfDocumentHandle::to_markdown`]. Callers own parser-stack containment
+/// ([`with_depth_headroom`]) and pass the already checked `page_count`.
+fn markdown_pages_pass(
+    doc: &PdfDocument,
+    page_count: usize,
+    pages: Option<&[usize]>,
+) -> Result<String, PagesError> {
     let options = ConversionOptions::default();
     let Some(pages) = pages else {
-        let _ = checked_page_count(doc, MAX_PAGES).map_err(PagesError::Pdf)?;
         // Intentionally delegate the whole-document branch to upstream's
         // `to_markdown_all` rather than reusing the local per-page join:
         // the separator, Python cross-surface, and fuzz differential tests
@@ -6625,7 +6704,7 @@ fn markdown_pages_pass(doc: &PdfDocument, pages: Option<&[usize]>) -> Result<Str
         // checks self-referential.
         return doc.to_markdown_all(&options).map_err(PagesError::Pdf);
     };
-    let selected = selected_pages(doc, pages)?;
+    let selected = resolve_selection_for_count(page_count, Some(pages))?;
     let mut out = String::new();
     for (position, page) in selected.iter().enumerate() {
         if position > 0 {
@@ -6677,29 +6756,27 @@ pub fn page_markdown_with_max_pages(
     password: Option<&str>,
     max_pages: Option<usize>,
 ) -> Result<Vec<String>, PagesError> {
-    let selected = pages.map(<[usize]>::to_vec);
-    let password = password.map(str::to_string);
     with_depth_headroom(
         move || {
-            let (handle, selected) =
-                open_with_shape_first_selection(bytes, password.as_deref(), selected.as_deref())?;
-            handle.page_markdown(selected.as_deref(), max_pages)
+            let (doc, page_count, selected) =
+                open_with_shape_first_selection(bytes, password, pages)?;
+            page_markdown_pass(&doc, page_count, selected.as_deref(), max_pages)
         },
         PagesError::Pdf,
     )
 }
 
-/// The pass [`page_markdown_with_max_pages`] runs under
-/// [`with_depth_headroom`], its own fn for [`markdown_pages_pass`]'s reason:
-/// the public signature stays `Option<&[usize]>` / `Option<&str>` while the
-/// closure carries owned selections.
+/// Shared open-document pass for [`page_markdown_with_max_pages`] and
+/// [`PdfDocumentHandle::page_markdown`]. Callers own parser-stack containment
+/// ([`with_depth_headroom`]) and pass the already checked `page_count`.
 fn page_markdown_pass(
     doc: &PdfDocument,
+    page_count: usize,
     pages: Option<&[usize]>,
     max_pages: Option<usize>,
 ) -> Result<Vec<String>, PagesError> {
     let options = ConversionOptions::default();
-    per_page_pass(doc, pages, max_pages, |doc, page| {
+    per_page_pass(doc, page_count, pages, max_pages, |doc, page| {
         page_markdown_at(doc, page, &options)
     })
 }
@@ -6761,29 +6838,33 @@ pub fn page_text_with_options_and_max_pages(
     options: PdfTextOptions,
     max_pages: Option<usize>,
 ) -> Result<Vec<String>, PagesError> {
-    let selected = pages.map(<[usize]>::to_vec);
-    let password = password.map(str::to_string);
     with_depth_headroom(
         move || {
-            let (handle, selected) =
-                open_with_shape_first_selection(bytes, password.as_deref(), selected.as_deref())?;
-            handle.page_text(selected.as_deref(), options, max_pages)
+            let (doc, page_count, selected) =
+                open_with_shape_first_selection(bytes, password, pages)?;
+            page_text_pass(
+                &doc,
+                page_count,
+                selected.as_deref(),
+                options.layout,
+                max_pages,
+            )
         },
         PagesError::Pdf,
     )
 }
 
-/// The pass [`page_text_with_options_and_max_pages`] runs under
-/// [`with_depth_headroom`], its own fn for [`page_markdown_pass`]'s reason:
-/// the public signature stays `Option<&[usize]>` / `Option<&str>` while the
-/// closure carries owned selections.
+/// Shared open-document pass for [`page_text_with_options_and_max_pages`] and
+/// [`PdfDocumentHandle::page_text`]. Callers own parser-stack containment
+/// ([`with_depth_headroom`]) and pass the already checked `page_count`.
 fn page_text_pass(
     doc: &PdfDocument,
+    page_count: usize,
     pages: Option<&[usize]>,
     layout: PdfTextLayout,
     max_pages: Option<usize>,
 ) -> Result<Vec<String>, PagesError> {
-    per_page_pass(doc, pages, max_pages, |doc, page| {
+    per_page_pass(doc, page_count, pages, max_pages, |doc, page| {
         page_text_one(doc, page, layout).map_err(PagesError::Pdf)
     })
 }
@@ -7005,6 +7086,67 @@ mod tests {
                 "opening and authenticating must precede selection normalization: {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn with_depth_headroom_catches_borrowed_panics_and_reuses_thread_on_reentry() {
+        let caller_tid = std::thread::current().id();
+        let detail = String::from("borrowed panic detail");
+        let detail_ref = detail.as_str();
+
+        // Scoped closure borrows non-'static data and panics: must return
+        // InvalidPdf rather than unwinding out of std::thread::scope.
+        let panicked: Result<(), PdfError> = with_depth_headroom(
+            || {
+                panic!("{detail_ref}");
+            },
+            pdf_error_identity,
+        );
+        assert!(
+            matches!(
+                panicked,
+                Err(PdfError::InvalidPdf(ref msg)) if msg.contains("borrowed panic detail")
+            ),
+            "expected borrowed panic to become PdfError::InvalidPdf, got {panicked:?}"
+        );
+
+        // Outer call runs on a fresh worker thread; nested re-entrant call
+        // must reuse that same thread rather than spawning a second one.
+        let (outer_tid, inner_tid) = with_depth_headroom(
+            || {
+                let outer = std::thread::current().id();
+                let inner = with_depth_headroom(
+                    || Ok::<_, PdfError>(std::thread::current().id()),
+                    pdf_error_identity,
+                )?;
+                Ok::<_, PdfError>((outer, inner))
+            },
+            pdf_error_identity,
+        )
+        .unwrap();
+        assert_ne!(
+            outer_tid, caller_tid,
+            "outer with_depth_headroom must spawn a dedicated headroom worker"
+        );
+        assert_eq!(
+            outer_tid, inner_tid,
+            "re-entrant with_depth_headroom must not spawn a second thread"
+        );
+
+        // A panic inside a re-entrant call still unwinds to the outer join and
+        // converts cleanly to InvalidPdf without poisoning subsequent calls.
+        let nested_panic: Result<(), PdfError> = with_depth_headroom(
+            || with_depth_headroom(|| panic!("nested {detail_ref}"), pdf_error_identity),
+            pdf_error_identity,
+        );
+        assert!(
+            matches!(
+                nested_panic,
+                Err(PdfError::InvalidPdf(ref msg)) if msg.contains("nested borrowed panic detail")
+            ),
+            "expected nested panic to become PdfError::InvalidPdf, got {nested_panic:?}"
+        );
+        assert!(!IN_PARSER_HEADROOM.with(std::cell::Cell::get));
     }
 
     #[test]

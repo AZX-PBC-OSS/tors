@@ -9157,37 +9157,31 @@ fn closed_pdf_document() -> PyErr {
     PyValueError::new_err("PdfDocument is closed")
 }
 
-/// Run one engine-backed handle method under the GIL release and the core's
-/// parser containment layer, moving the handle `Arc` into the detached job.
+/// Run one engine-backed handle method under the GIL release, moving the
+/// handle `Arc` into the detached job. Parser-stack containment is owned by
+/// `PdfDocumentHandle` itself.
 fn detached_pages<T>(
     py: Python<'_>,
     handle: Arc<tors::pdf_impl::PdfDocumentHandle>,
-    job: impl FnOnce(&tors::pdf_impl::PdfDocumentHandle) -> Result<T, tors::pdf_impl::PagesError>
-    + Send
-    + 'static,
+    job: impl FnOnce(&tors::pdf_impl::PdfDocumentHandle) -> Result<T, tors::pdf_impl::PagesError> + Send,
 ) -> PyResult<T>
 where
-    T: Send + 'static,
+    T: Send,
 {
-    py.detach(move || {
-        tors::pdf_impl::with_depth_headroom(move || job(&handle), tors::pdf_impl::PagesError::Pdf)
-    })
-    .map_err(|err| pdf_lane_error(err.into()))
+    py.detach(move || job(&handle))
+        .map_err(|err| pdf_lane_error(err.into()))
 }
 
 /// [`detached_pages`] for the two `PdfError`-returning reads.
 fn detached_pdf<T>(
     py: Python<'_>,
     handle: Arc<tors::pdf_impl::PdfDocumentHandle>,
-    job: impl FnOnce(&tors::pdf_impl::PdfDocumentHandle) -> Result<T, tors::pdf_impl::PdfError>
-    + Send
-    + 'static,
+    job: impl FnOnce(&tors::pdf_impl::PdfDocumentHandle) -> Result<T, tors::pdf_impl::PdfError> + Send,
 ) -> PyResult<T>
 where
-    T: Send + 'static,
+    T: Send,
 {
-    py.detach(move || tors::pdf_impl::with_depth_headroom(move || job(&handle), |err| err))
-        .map_err(pdf_error)
+    py.detach(move || job(&handle)).map_err(pdf_error)
 }
 
 impl PdfDocument {
@@ -9218,11 +9212,10 @@ impl Drop for PdfDocument {
         let Some(handle) = state.take() else {
             return;
         };
-        // Release the engine document off the GIL when this is a Python
-        // thread. `try_attach` returns None when no interpreter can be
-        // attached (shutdown, GC traversal, a non-Python thread); the closure
-        // it drops in that case releases the handle on a thread that holds no
-        // GIL anyway.
+        // Release the engine document off the GIL when the interpreter can be
+        // attached. `try_attach` returns `None` during GC traversal (where the
+        // GIL is held), interpreter shutdown, or on non-Python threads; in
+        // those cases the closure drops `handle` in place on the current thread.
         let _ = Python::try_attach(|py| py.detach(move || drop(handle)));
     }
 }
@@ -9267,9 +9260,9 @@ impl PdfDocument {
         let handle = py
             .detach(move || {
                 let bytes = source.into_bytes(max_bytes)?;
-                Ok(tors::pdf_impl::with_depth_headroom(
-                    move || tors::pdf_impl::PdfDocumentHandle::open(bytes, password.as_deref()),
-                    |err| err,
+                Ok(tors::pdf_impl::PdfDocumentHandle::open(
+                    bytes,
+                    password.as_deref(),
                 )?)
             })
             .map_err(pdf_lane_error)?;
@@ -9332,11 +9325,9 @@ impl PdfDocument {
 
     /// A bounded repr: the page count while open, `closed=True` after close.
     fn __repr__(&self) -> String {
-        match self.state().as_ref() {
-            Some(handle) => format!(
-                "PdfDocument(page_count={}, closed=False)",
-                handle.page_count()
-            ),
+        let page_count = self.state().as_ref().map(|handle| handle.page_count());
+        match page_count {
+            Some(count) => format!("PdfDocument(page_count={count}, closed=False)"),
             None => "PdfDocument(closed=True)".to_string(),
         }
     }

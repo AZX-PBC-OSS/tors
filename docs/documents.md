@@ -137,10 +137,12 @@ documents suites under `tests/` (`test_documents_*.py`, `test_pdf.py`).
 `PdfDocument` is the reusable handle for a pipeline that reads one PDF more
 than once: `open` pays the scans, parse, unlock, page-tree walk, and page
 count once, then `page_count` and `security()` are cached `O(1)` reads and the
-thirteen engine-backed reads match the standalone functions above. A locked
-PDF still raises at `open`, `closed` is safe after `close()`, every read
-after close raises `ValueError("PdfDocument is closed")`, and the class is a
-context manager. `tors.documents.aio.AsyncPdfDocument` and
+thirteen engine-backed reads match the standalone functions above (except that
+handle `to_markdown` and `to_text` return `str` directly rather than
+`(Format, str)` because the handle is already a PDF). A locked
+PDF still raises at `open`, `closed` is safe after `close()`, newly issued
+reads after close raise `ValueError("PdfDocument is closed")`, and the class is
+a context manager. `tors.documents.aio.AsyncPdfDocument` and
 `tors.documents.aio.open_pdf` are the awaitable twin and its async context
 manager.
 

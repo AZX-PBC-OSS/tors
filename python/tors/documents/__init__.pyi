@@ -2459,10 +2459,14 @@ class PdfDocument:
     door, page-tree walk, and page count once. ``page_count`` and
     ``security()`` are cached ``O(1)`` reads; the thirteen engine-backed
     reads release the GIL and match their standalone ``pdf_*``/``page_*``
-    twins. ``closed`` is safe after ``close()``, and every read after close
-    raises ``ValueError("PdfDocument is closed")``. Use it as a context
-    manager for scoped cleanup; ``tors_documents.aio`` carries the awaitable
-    twin."""
+    twins, except that ``to_markdown`` and ``to_text`` return ``str`` directly
+    rather than ``(Format, str)`` because the handle is already a PDF.
+    ``closed`` is safe after ``close()``; newly issued reads after close raise
+    ``ValueError("PdfDocument is closed")``, while any already in-flight
+    detached read finishes on its own handle reference. Finalization releases
+    the native document off the GIL when the interpreter can be attached. Use
+    it as a context manager for scoped cleanup; ``tors_documents.aio`` carries
+    the awaitable twin."""
 
     @staticmethod
     def open(
@@ -2530,10 +2534,18 @@ class PdfDocument:
     def to_markdown(
         self, pages: int | list[int] | tuple[int, int] | None = ...
     ) -> str:
-        """The selected pages' markdown joined with the document separator."""
+        """The selected pages' markdown joined with the document separator.
+
+        Returns ``str`` directly rather than ``(Format, str)`` because this
+        handle is already a PDF.
+        """
 
     def to_text(self, pages: int | list[int] | tuple[int, int] | None = ...) -> str:
-        """The same markdown normalized to plain text."""
+        """The same markdown normalized to plain text.
+
+        Returns ``str`` directly rather than ``(Format, str)`` because this
+        handle is already a PDF.
+        """
 
     def page_geometry(self, max_pages: int | None = ...) -> list[PageGeometry | None]:
         """Every page's declared render box."""

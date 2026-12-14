@@ -11124,7 +11124,9 @@ and its per-page content surfaces are
 [`pdf_page_markdown`](#torsdocumentspdf_page_markdown),
 [`pdf_page_text`](#torsdocumentspdf_page_text),
 [`page_images`](#torsdocumentspage_images), and
-[`page_text_chars`](#torsdocumentspage_text_chars). For web pages, the
+[`page_text_chars`](#torsdocumentspage_text_chars), while
+[`PdfDocument`](#torsdocumentspdfdocument) opens one PDF once for repeated reads across those
+surfaces. For web pages, the
 [`html_title`](#torsdocumentshtml_title) / [`html_extract`](#torsdocumentshtml_extract)
 pair answers the title plus the boilerplate-stripped markdown (`exclude_tags=`,
 [`HTML_BOILERPLATE_TAGS`](#torsdocumentshtml_boilerplate_tags)) from one read.
@@ -12473,7 +12475,8 @@ class PdfDocument:
     def page_geometry(self, max_pages: int | None = None) -> list[PageGeometry | None]
     def page_layout(self, pages=None, max_pages: int | None = None) -> list[PageLayout]
     def page_tables(self, pages=None) -> list[PageTables]
-    def page_images(self, pages=None, decode: str | None = None,
+    def page_images(self, pages=None,
+                    decode: Literal["container", "pixels"] | None = None,
                     max_image_bytes: int | None = None) -> list[PageImagesData]
     def page_text_chars(self, pages=None) -> list[PageCharsData]
 ```
@@ -12493,16 +12496,21 @@ reads captured at open, and the thirteen engine-backed methods
 `page_text`, `to_markdown`, `to_text`, `page_geometry`, `page_layout`,
 `page_tables`, `page_images`, `page_text_chars`) take the same options and
 return the same values as their standalone twins ([`pdf_classify`](#torsdocumentspdf_classify),
-[`pdf_extract`](#torsdocumentspdf_extract), and the sections below). Each one
-releases the GIL and runs on the native parser stack exactly as the standalone
-call does.
+[`pdf_extract`](#torsdocumentspdf_extract), and the sections below), except
+that handle `to_markdown` and `to_text` return `str` directly rather than
+`(Format, str)` because the handle is already a PDF. Each one releases the GIL
+and runs on the native parser stack exactly as the standalone call does.
 
 Lifecycle: `closed` is safe to read after `close()`, `close()` is idempotent,
-and every read after close raises `ValueError("PdfDocument is closed")`. The
-class is a context manager whose `__exit__` closes and returns `None`. The
-native class keeps the document behind a mutex holding an `Arc`: readers clone
-the `Arc` briefly and never hold the lock across a read, `close()` releases the
-document off the GIL, and the final deallocation also runs off the GIL.
+and newly issued reads after close raise `ValueError("PdfDocument is closed")`.
+Already in-flight detached reads keep their own `Arc` reference and finish
+cleanly even if `close()` runs concurrently. The class is a context manager
+whose `__exit__` closes and returns `None`. The native class keeps the document
+behind a mutex holding an `Arc`: readers clone the `Arc` briefly and never hold
+the lock across a read, `close()` releases the document off the GIL, and
+finalization also drops it off the GIL whenever the interpreter can be attached
+(falling back to dropping in place when it cannot, such as during GC traversal
+or interpreter shutdown).
 
 ```python
 import tors.documents
@@ -12511,7 +12519,7 @@ from documents import ENGINES_CORPUS  # tests/documents.py; run from the repo ro
 with tors.documents.PdfDocument.open(data=ENGINES_CORPUS["pdf_two_page"]) as doc:
     doc.page_count           # 2, cached at open
     doc.page_markdown()      # the same two strings as pdf_page_markdown
-    doc.to_text()            # the same text as to_text
+    doc.to_text()            # the same text as to_text(...)[1]
 # closed here; doc.page_count now raises ValueError("PdfDocument is closed")
 ```
 

@@ -215,8 +215,12 @@ class AsyncPdfDocument:
     ``closed`` and ``page_count`` are synchronous ``O(1)`` properties;
     ``security()`` is async for parity but never hops to a thread; ``open``,
     ``aclose``, and the thirteen engine-backed reads run in
-    ``asyncio.to_thread``. ``aclose()`` is cancellation-safe (it awaits the
-    thread hop rather than closing on the loop thread)."""
+    ``asyncio.to_thread`` (``to_markdown`` and ``to_text`` return ``str``
+    directly rather than ``(Format, str)`` because the handle is already a
+    PDF). ``aclose()`` is cancellation-safe (it awaits the thread hop rather
+    than closing on the loop thread), and early close (including via
+    ``open_pdf``'s ``finally``) is safe because abandoned in-flight reads
+    retain their own handle reference and finish cleanly."""
 
     @classmethod
     async def open(

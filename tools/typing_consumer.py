@@ -499,10 +499,14 @@ with tors.documents.PdfDocument.open(data=pdf_page) as handle:
     handle_markdown: str = handle.to_markdown(pages=0)
     handle_layout: list[tors.documents.PageLayout] = handle.page_layout(pages=0, max_pages=1)
     handle_geometry: list[tors.documents.PageGeometry | None] = handle.page_geometry(max_pages=1)
+    handle_images: list[tors.documents.PageImagesData] = handle.page_images(
+        pages=0, decode="container"
+    )
     assert handle_count == 1 and handle_closed is False
     assert handle_texts == page_text_visual
     assert handle_layout == lay_out
     assert handle_geometry == geometry_budgeted
+    assert len(handle_images) == 1
     assert handle_security.encrypted is False
     assert isinstance(handle_markdown, str)
 
@@ -512,7 +516,11 @@ async def _consume_handle_aio() -> None:
         count: int = handle.page_count
         security: tors.documents.PdfSecurity = await handle.security()
         texts: list[str] = await handle.page_text(pages=0)
-        assert count == 1 and texts == page_texts and security.encrypted is False
+        images: list[tors.documents.PageImagesData] = await handle.page_images(
+            pages=0, decode="container"
+        )
+        assert count == 1 and texts == page_texts and len(images) == 1
+        assert security.encrypted is False
     assert handle.closed is True
 
 

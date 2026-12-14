@@ -38,6 +38,7 @@ from documents import (
     generate_pdf_big,
     generate_pdf_blank,
     generate_pdf_invisible_sidecar,
+    generate_pdf_layout_article,
     generate_pdf_layout_bullets,
     generate_pdf_layout_columns,
     generate_pdf_layout_grid,
@@ -1932,7 +1933,7 @@ def _handle_option_parity_cases() -> tuple[
     """Non-default options whose handle and standalone answers must agree."""
     return (
         ("extract", {"layout": "paragraphs", "max_pages": 2}, pdf_extract),
-        ("page_markdown", {"pages": (0, 2), "max_pages": 2}, pdf_page_markdown),
+        ("page_markdown", {"pages": (1, 2), "max_pages": 1}, pdf_page_markdown),
         (
             "page_text",
             {"pages": [1], "layout": "visual", "max_pages": 1},
@@ -2036,7 +2037,31 @@ class TestPdfDocumentHandle:
                 expected = standalone(data=raw, **options)
                 if method in ("to_markdown", "to_text"):
                     expected = expected[1]
-                assert getattr(doc, method)(**options) == expected
+                assert getattr(doc, method)(**options) == expected, method
+
+        columns = generate_pdf_layout_columns()
+        with PdfDocument.open(data=columns) as doc:
+            raw_extract = doc.extract(layout="raw")
+            visual_extract = doc.extract(layout="visual")
+            assert visual_extract == pdf_extract(data=columns, layout="visual")
+            assert visual_extract[0] != raw_extract[0]
+            raw_text = doc.page_text(layout="raw")
+            visual_text = doc.page_text(layout="visual")
+            assert visual_text == pdf_page_text(data=columns, layout="visual")
+            assert visual_text != raw_text
+
+        article = generate_pdf_layout_article()
+        with PdfDocument.open(data=article) as doc:
+            article_raw = doc.extract(layout="raw")
+            article_visual = doc.extract(layout="visual")
+            article_paragraphs = doc.extract(layout="paragraphs")
+            assert article_paragraphs == pdf_extract(data=article, layout="paragraphs")
+            assert article_paragraphs[0] != article_raw[0]
+            assert article_paragraphs[0] != article_visual[0]
+            article_text_paragraphs = doc.page_text(layout="paragraphs")
+            assert article_text_paragraphs == pdf_page_text(data=article, layout="paragraphs")
+            assert article_text_paragraphs != doc.page_text(layout="raw")
+            assert article_text_paragraphs != doc.page_text(layout="visual")
 
         sidecar = generate_pdf_invisible_sidecar()
         with PdfDocument.open(data=sidecar) as doc:
@@ -2206,7 +2231,10 @@ class TestPdfDocumentHandle:
     def test_open_validates_the_source_like_the_standalone_family(self) -> None:
         """Both ``path`` and ``data`` is a ``ValueError``; neither is a
         ``TypeError``; a non-bytes ``data`` names the type; ``anydoc`` is the
-        capability refusal; and the class has no public constructor."""
+        capability refusal; and neither the native class nor the wrapper has a
+        public constructor."""
+        from tors_documents import _tors_documents
+
         raw = generate_pdf_two_page()
         with pytest.raises(ValueError, match="pass either path or data, not both"):
             PdfDocument.open(path="a.pdf", data=raw)
@@ -2216,8 +2244,12 @@ class TestPdfDocumentHandle:
             PdfDocument.open(data="not bytes")
         with pytest.raises(ValueError, match="anydoc"):
             PdfDocument.open(data=raw, backend="anydoc")
-        with pytest.raises(TypeError):
+        with pytest.raises(TypeError, match="cannot create"):
+            _tors_documents.PdfDocument()
+        with pytest.raises(TypeError, match=r"PdfDocument\.open"):
             PdfDocument()
+        with pytest.raises(TypeError, match=r"PdfDocument\.open"):
+            PdfDocument(object())
 
     def test_open_reads_a_path_and_enforces_max_bytes(self, tmp_path: Path) -> None:
         """The ``path=`` entry reads the file and an explicit ``max_bytes``
@@ -2365,7 +2397,7 @@ class TestAsyncPdfDocument:
                     expected = standalone(data=raw, **options)
                     if method in ("to_markdown", "to_text"):
                         expected = expected[1]
-                    assert await getattr(doc, method)(**options) == expected
+                    assert await getattr(doc, method)(**options) == expected, method
 
                 for method, options, standalone in _handle_page_budget_refusal_cases():
                     with pytest.raises(ValueError) as raised:
@@ -2375,6 +2407,30 @@ class TestAsyncPdfDocument:
                     assert str(raised.value) == str(expected.value) == (
                         "PDF extraction count 2 exceeds the max_pages ceiling of 1"
                     ), method
+
+            columns = generate_pdf_layout_columns()
+            async with aio.open_pdf(data=columns) as doc:
+                raw_extract = await doc.extract(layout="raw")
+                visual_extract = await doc.extract(layout="visual")
+                assert visual_extract == pdf_extract(data=columns, layout="visual")
+                assert visual_extract[0] != raw_extract[0]
+                raw_text = await doc.page_text(layout="raw")
+                visual_text = await doc.page_text(layout="visual")
+                assert visual_text == pdf_page_text(data=columns, layout="visual")
+                assert visual_text != raw_text
+
+            article = generate_pdf_layout_article()
+            async with aio.open_pdf(data=article) as doc:
+                article_raw = await doc.extract(layout="raw")
+                article_visual = await doc.extract(layout="visual")
+                article_paragraphs = await doc.extract(layout="paragraphs")
+                assert article_paragraphs == pdf_extract(data=article, layout="paragraphs")
+                assert article_paragraphs[0] != article_raw[0]
+                assert article_paragraphs[0] != article_visual[0]
+                article_text_paragraphs = await doc.page_text(layout="paragraphs")
+                assert article_text_paragraphs == pdf_page_text(data=article, layout="paragraphs")
+                assert article_text_paragraphs != await doc.page_text(layout="raw")
+                assert article_text_paragraphs != await doc.page_text(layout="visual")
 
             sidecar = generate_pdf_invisible_sidecar()
             async with aio.open_pdf(data=sidecar) as doc:
@@ -2426,5 +2482,25 @@ class TestAsyncPdfDocument:
                     await asyncio.sleep(0)
             assert document is not None
             assert document.closed is True
+
+        asyncio.run(scenario())
+
+    def test_async_constructor_refusal_and_repr_lifecycle(self) -> None:
+        """``AsyncPdfDocument`` has no public constructor, and its repr mirrors
+        ``PdfDocument`` across open and closed states."""
+        from tors_documents import aio
+
+        with pytest.raises(TypeError, match=r"AsyncPdfDocument\.open"):
+            aio.AsyncPdfDocument()
+        with pytest.raises(TypeError, match=r"AsyncPdfDocument\.open"):
+            aio.AsyncPdfDocument(object())
+
+        raw = generate_pdf_two_page()
+
+        async def scenario() -> None:
+            doc = await aio.AsyncPdfDocument.open(data=raw)
+            assert repr(doc) == "AsyncPdfDocument(page_count=2, closed=False)"
+            await doc.aclose()
+            assert repr(doc) == "AsyncPdfDocument(closed=True)"
 
         asyncio.run(scenario())
