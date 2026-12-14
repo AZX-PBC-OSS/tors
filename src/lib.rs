@@ -3,7 +3,7 @@
 //! The pure-Rust paths live in `normalize_impl` (the v0.1 transform),
 //! `finalize_impl` (the transform plus its SHA-256 tail, and its bytes-in
 //! flavors), `decode_impl` (CPython-parity UTF-8 decoding of raw bytes),
-//! `b64_impl` (RFC 4648 standard base64, both directions), `forms_impl`
+//! `b64_impl` (RFC 4648 standard and URL-safe base64, both directions), `forms_impl`
 //! (the v0.3 standalone normalization forms), `html_impl` + `html_table`
 //! (CPython-parity HTML entity unescaping over generated tables),
 //! `segmentation_impl` (UAX #29 grapheme/word segmentation),

@@ -150,6 +150,19 @@ assert invalid is False
 
 decoded: bytes = tors.b64_decode("aGVsbG8=", validate=True)
 assert decoded == b"hello"
+urlsafe_encoded: str = tors.b64_encode_bytes(b"\xfb\xff\xbf", urlsafe=True, padding=False)
+assert urlsafe_encoded == "-_-_"
+urlsafe_decoded: bytes = tors.b64_decode("-_-_", urlsafe=True)
+assert urlsafe_decoded == b"\xfb\xff\xbf"
+unpadded_decoded: bytes = tors.b64_decode("Zg", padding=False)
+assert unpadded_decoded == b"f"
+
+
+async def decodes_url_safe_without_blocking_the_loop() -> bytes:
+    return await tors.aio.b64_decode("-_-_", urlsafe=True, padding=False)
+
+
+assert asyncio.run(decodes_url_safe_without_blocking_the_loop()) == b"\xfb\xff\xbf"
 
 report = tors.scrub_pii_report("email a@b.com")
 redacted: dict[str, int] = report["redacted"]
