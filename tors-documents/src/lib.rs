@@ -50,9 +50,10 @@
 //!   gate's refused marker (`tables_refused`) on every entry
 //! - [`document_structure`]: the multi-format structure probe — one
 //!   report whose resolved `format` discriminates and whose payload is
-//!   exactly one of the four per-format structures (the docx
+//!   exactly one of the five per-format structures (the docx
 //!   heading/list/table/link surface, the xlsx sheets/cells/types
-//!   surface, the html node surface, the msg MAPI metadata surface; the
+//!   surface, the pptx slides/shapes/paragraphs/tables surface, the html
+//!   node surface, the msg MAPI metadata surface; the
 //!   refused rows answer the format-level table's own ValueError)
 //!
 //! GIL model (the crate-wide discipline, applied per function): the
@@ -82,7 +83,8 @@ mod shared_views;
 
 use shared_views::{
     SharedDocxBlock, SharedDocxStructure, SharedDocxTable, SharedHtmlGrid, SharedHtmlNode,
-    SharedHtmlStructure, SharedImageEntry, SharedMsgStructure, SharedPageImages,
+    SharedHtmlStructure, SharedImageEntry, SharedMsgStructure, SharedPageImages, SharedPptxCell,
+    SharedPptxParagraph, SharedPptxShape, SharedPptxSlide, SharedPptxStructure, SharedPptxTable,
     SharedStructurePayload, SharedXlsxSheet, SharedXlsxStructure,
 };
 
@@ -4314,7 +4316,7 @@ impl TextChar {
 /// `tors.documents.document_structure(path, data=None, format=None,
 /// backend=None, max_bytes=None, max_cell_chars=None) -> DocumentStructure`: or
 /// `document_structure(data=...)`: one report whose resolved `format`
-/// discriminates and whose `payload` is exactly one of the four
+/// discriminates and whose `payload` is exactly one of the five
 /// per-format structures:
 ///
 /// - **docx** (`DocxStructure`): the body's blocks in document order from
@@ -4340,6 +4342,18 @@ impl TextChar {
 ///   provenance, formula text + cached value both labeled, merged ranges, sheet
 ///   hyperlinks (href/anchor split), comments, defined names,
 ///   `unreadable_sheets`, and `unreadable_parts`.
+/// - **pptx** (`PptxStructure`): the deck's slides in presentation order from
+///   the office_oxide RAW layer — each slide's index, name, `hidden` flag,
+///   and `damage`; its shapes flattened iteratively in preorder (`parent` is
+///   always `< index`) with the closed `kind` vocabulary (`shape | picture |
+///   group | table | graphic | connector | ole_object`), each with its
+///   text-body paragraphs (`kind`, `level`, `text`, the declared bullet as
+///   `list_format`/`start_number`/`marker`, and the runs' hyperlinks), alt
+///   text, placeholder role and index, click-action link, table (rows/cols,
+///   header flags, cells with spans and merge flags), and picture metadata
+///   (relationship id, format, and a linked picture's target — never bytes);
+///   speaker notes as paragraphs; slide comments with their resolved author;
+///   `has_macros`; and `unreadable_parts`.
 /// - **html** (`HtmlStructure`): the conversion lane's own parse run once
 ///   with the structure collector on (no second parser, no second
 ///   opinion): the flat node array (parents precede children), the NINE
@@ -4379,7 +4393,7 @@ impl TextChar {
 /// refusal, never an anydoc-template message whose "use backend='auto'"
 /// tail would be a lie: pdf (its answer is already geometry + tables),
 /// doc/xls/ppt (office_oxide's converter-internal IR is not a raw layer),
-/// pptx (the raw layer is reachable; the surface is not built yet), and
+/// and
 /// rtf/odt/ods/odp/epub/csv (no parse tree anywhere — the format converts
 /// fine; "no structure surface", never "unreadable"). The served office
 /// rows refuse `backend="anydoc"` as a capability (`ValueError`); html's
@@ -4411,10 +4425,13 @@ impl TextChar {
 /// refused core-side, sequenced after the capability refusal. The
 /// office/html entry cap is separate and honest: [`MAX_STRUCTURE_ENTRIES`]
 /// — 200,000 — bounds their entry lists in document order as ONE RUNNING
-/// BUDGET that counts every materialized entry object: docx blocks AND
-/// their table cells, xlsx metadata entries (worksheets, chartsheets,
-/// unreadable sheets, unreadable parts, defined names, merged cells,
-/// hyperlinks, comments) AND cells, html nodes AND their grid cells, with
+/// BUDGET that counts every materialized entry object: docx blocks, nested
+/// tables, cells, links, images, section breaks, and reported
+/// footnote/endnote/comment counts; xlsx metadata entries
+/// (worksheets, chartsheets, unreadable sheets, unreadable parts, defined
+/// names, merged cells, hyperlinks, comments) AND cells; pptx slides, shapes,
+/// paragraphs, tables, cells, links, images, comments, notes, and unreadable
+/// parts; html nodes AND their grid cells, with
 /// `entries_truncated` on the affected payload (XLSX marshals metadata in
 /// Phase 1 before cells in Phase 2, so normal-sized metadata survives
 /// cell-count truncation while hostile metadata counts stay bounded) — a
@@ -4439,7 +4456,7 @@ impl TextChar {
 /// shared string is interned once and capped once, and charged per
 /// referencing cell), and either bound sets `XlsxStructure.text_truncated`.
 /// A `bool`/non-`int` is a `TypeError`, a non-positive value a
-/// `ValueError`, and a non-`None` value on a docx, html, or msg row a
+/// `ValueError`, and a non-`None` value on a docx, pptx, html, or msg row a
 /// `ValueError` (the knob serves xlsx; it is never silently ignored). Both
 /// option refusals are sequenced after the capability refusal, like
 /// `max_bytes`; zero is refused core-side.
@@ -4587,10 +4604,10 @@ impl DocumentStructure {
     }
 
     /// The per-format structure: exactly one of `DocxStructure`,
-    /// `XlsxStructure`, `HtmlStructure`, or `MsgStructure` — narrow with
-    /// `isinstance`. A fresh native object per access over the report's own
-    /// shared payload (a handle clone, never a payload copy), structurally
-    /// equal to its siblings.
+    /// `XlsxStructure`, `PptxStructure`, `HtmlStructure`, or `MsgStructure` —
+    /// narrow with `isinstance`. A fresh native object per access over the
+    /// report's own shared payload (a handle clone, never a payload copy),
+    /// structurally equal to its siblings.
     #[getter]
     fn payload(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         match &self.payload {
@@ -4604,6 +4621,13 @@ impl DocumentStructure {
             SharedStructurePayload::Xlsx(inner) => Ok(Py::new(
                 py,
                 XlsxStructure {
+                    inner: Arc::clone(inner),
+                },
+            )?
+            .into_any()),
+            SharedStructurePayload::Pptx(inner) => Ok(Py::new(
+                py,
+                PptxStructure {
                     inner: Arc::clone(inner),
                 },
             )?
@@ -4651,6 +4675,7 @@ fn structure_payload_repr(payload: &SharedStructurePayload) -> String {
     match payload {
         SharedStructurePayload::Docx(inner) => docx_structure_repr(inner),
         SharedStructurePayload::Xlsx(inner) => xlsx_structure_repr(inner),
+        SharedStructurePayload::Pptx(inner) => pptx_structure_repr(inner),
         SharedStructurePayload::Html(inner) => html_structure_repr(inner),
         SharedStructurePayload::Msg(inner) => msg_structure_repr(inner),
         SharedStructurePayload::Unsupported => "UnknownStructure(...)".to_string(),
@@ -4778,13 +4803,137 @@ fn option_match_repr(value: Option<impl std::fmt::Display>) -> String {
 
 fn docx_structure_repr(docx: &SharedDocxStructure) -> String {
     format!(
-        "DocxStructure(blocks={}, sections={}, footnotes={}, endnotes={}, comments={}, entries_truncated={})",
+        "DocxStructure(blocks={}, sections={}, footnotes={}, endnotes={}, comments={}, unreadable_parts={}, entries_truncated={}, text_truncated={}, has_macros={})",
         structure_list_repr(&docx.blocks, |block| docx_block_repr(block)),
         docx.sections,
         docx.footnotes,
         docx.endnotes,
         docx.comments,
+        structure_list_repr(&docx.unreadable_parts, |part| text_preview_repr(part)),
         docx.entries_truncated,
+        docx.text_truncated,
+        docx.has_macros,
+    )
+}
+
+fn pptx_comment_repr(comment: &documents_impl::PptxComment) -> String {
+    format!(
+        "PptxComment(author={}, text={})",
+        option_text_preview_repr(comment.author.as_deref()),
+        text_preview_repr(&comment.text),
+    )
+}
+
+fn pptx_link_repr(link: &documents_impl::PptxLink) -> String {
+    format!(
+        "PptxLink(text={}, href={}, anchor={}, tooltip={})",
+        text_preview_repr(&link.text),
+        option_text_preview_repr(link.href.as_deref()),
+        option_text_preview_repr(link.anchor.as_deref()),
+        option_text_preview_repr(link.tooltip.as_deref()),
+    )
+}
+
+fn pptx_image_repr(image: &documents_impl::PptxImage) -> String {
+    format!(
+        "PptxImage(relationship_id={}, file_ext={}, link_target={})",
+        option_text_preview_repr(image.relationship_id.as_deref()),
+        option_text_preview_repr(image.file_ext.as_deref()),
+        option_text_preview_repr(image.link_target.as_deref()),
+    )
+}
+
+fn pptx_paragraph_repr(paragraph: &SharedPptxParagraph) -> String {
+    format!(
+        "PptxParagraph(kind={:?}, level={}, text={}, list_format={}, start_number={}, marker={}, links={})",
+        paragraph.kind,
+        paragraph.level,
+        text_preview_repr(&paragraph.text),
+        option_text_preview_repr(paragraph.list_format),
+        option_match_repr(paragraph.start_number),
+        option_text_preview_repr(paragraph.marker.as_deref()),
+        structure_list_repr(&paragraph.links, |link| pptx_link_repr(link)),
+    )
+}
+
+fn pptx_cell_repr(cell: &SharedPptxCell) -> String {
+    format!(
+        "PptxCell(row={}, col={}, text={}, row_span={}, col_span={}, h_merge={}, v_merge={}, links={})",
+        cell.row,
+        cell.col,
+        text_preview_repr(&cell.text),
+        cell.row_span,
+        cell.col_span,
+        cell.h_merge,
+        cell.v_merge,
+        cell.links.len(),
+    )
+}
+
+fn pptx_table_repr(table: &SharedPptxTable) -> String {
+    format!(
+        "PptxTable(rows={}, cols={}, first_row_header={}, last_row_header={}, cells={})",
+        table.rows,
+        table.cols,
+        table.first_row_header,
+        table.last_row_header,
+        structure_list_repr(&table.cells, |cell| pptx_cell_repr(cell)),
+    )
+}
+
+fn pptx_shape_repr(shape: &SharedPptxShape) -> String {
+    format!(
+        "PptxShape(index={}, parent={}, id={}, kind={:?}, name={}, paragraphs={}, alt_text={}, placeholder={}, placeholder_index={}, table={}, image={}, link={})",
+        shape.index,
+        option_match_repr(shape.parent),
+        shape.id,
+        shape.kind,
+        option_text_preview_repr(shape.name.as_deref()),
+        structure_list_repr(&shape.paragraphs, |paragraph| pptx_paragraph_repr(
+            paragraph
+        )),
+        option_text_preview_repr(shape.alt_text.as_deref()),
+        option_text_preview_repr(shape.placeholder.as_deref()),
+        option_match_repr(shape.placeholder_index),
+        shape
+            .table
+            .as_deref()
+            .map(pptx_table_repr)
+            .unwrap_or_else(|| "None".to_string()),
+        shape
+            .image
+            .as_deref()
+            .map(pptx_image_repr)
+            .unwrap_or_else(|| "None".to_string()),
+        shape
+            .link
+            .as_deref()
+            .map(pptx_link_repr)
+            .unwrap_or_else(|| "None".to_string()),
+    )
+}
+
+fn pptx_slide_repr(slide: &SharedPptxSlide) -> String {
+    format!(
+        "PptxSlide(index={}, name={}, hidden={}, shapes={}, notes={}, comments={}, damage={})",
+        slide.index,
+        option_text_preview_repr(slide.name.as_deref()),
+        slide.hidden,
+        structure_list_repr(&slide.shapes, |shape| pptx_shape_repr(shape)),
+        slide.notes.len(),
+        structure_list_repr(&slide.comments, |comment| pptx_comment_repr(comment)),
+        option_text_preview_repr(slide.damage.as_deref()),
+    )
+}
+
+fn pptx_structure_repr(pptx: &SharedPptxStructure) -> String {
+    format!(
+        "PptxStructure(slides={}, has_macros={}, unreadable_parts={}, entries_truncated={}, text_truncated={})",
+        structure_list_repr(&pptx.slides, |slide| pptx_slide_repr(slide)),
+        pptx.has_macros,
+        structure_list_repr(&pptx.unreadable_parts, |part| text_preview_repr(part)),
+        pptx.entries_truncated,
+        pptx.text_truncated,
     )
 }
 
@@ -5063,13 +5212,16 @@ impl DocxStructure {
             .collect()
     }
 
-    /// The body partition law: `section_breaks.len() + 1`.
+    /// The body partition law over the admitted break prefix:
+    /// `section_breaks.len() + 1` (check `entries_truncated` when the entry
+    /// budget cut raw breaks).
     #[getter]
     fn sections(&self) -> usize {
         self.inner.sections
     }
 
-    /// `body.section_breaks` verbatim (anchor math for `block.section`).
+    /// The admitted prefix of `body.section_breaks` (check `entries_truncated`
+    /// when raw breaks were cut; anchor math for `block.section`).
     #[getter]
     fn section_breaks(&self) -> &[usize] {
         &self.inner.section_breaks
@@ -5093,7 +5245,7 @@ impl DocxStructure {
         self.inner.comments
     }
 
-    /// The raw layer's unreadable parts, verbatim (the report-the-loss
+    /// The raw layer's unreadable parts, bounded and capped (the report-the-loss
     /// law).
     #[getter]
     fn unreadable_parts(&self) -> Vec<&str> {
@@ -5104,14 +5256,33 @@ impl DocxStructure {
             .collect()
     }
 
-    /// True when the blocks stopped at `MAX_STRUCTURE_ENTRIES` (the
-    /// marshalling bound; the metadata above stays complete).
+    /// True when the budget stopped the build at `MAX_STRUCTURE_ENTRIES`
+    /// (blocks, nested tables, cells, links, images, section breaks, and
+    /// reported footnote/endnote/comment counts all spend it) or the raw
+    /// layer omitted unreadable parts past its own report cap.
     #[getter]
     fn entries_truncated(&self) -> bool {
         self.inner.entries_truncated
     }
 
-    /// Structural equality (all eight fields).
+    /// True when the cumulative text budget omitted an entry (its text went
+    /// with it), or a bounded metadata field was capped at 32,768 scalar
+    /// values. Prose is never shortened: a paragraph that does not fit is
+    /// omitted whole.
+    #[getter]
+    fn text_truncated(&self) -> bool {
+        self.inner.text_truncated
+    }
+
+    /// The document part's `vbaProject` relationship signal: a cheap hint,
+    /// never a security decision (the standalone fail-closed `has_macros()`
+    /// check is the authority).
+    #[getter]
+    fn has_macros(&self) -> bool {
+        self.inner.has_macros
+    }
+
+    /// Structural equality (all ten fields).
     fn __eq__(&self, other: &Self) -> bool {
         self.inner == other.inner
     }
@@ -5451,6 +5622,550 @@ impl DocxImage {
 
     fn __repr__(&self) -> String {
         docx_image_repr(&self.inner)
+    }
+}
+
+/// The PPTX payload (the `document_structure` report's `payload` for a
+/// pptx): thin getters over the binding-private shared view of the core's
+/// struct; `==` is structural.
+#[pyclass(module = "_tors_documents")]
+pub struct PptxStructure {
+    inner: Arc<SharedPptxStructure>,
+}
+
+#[pymethods]
+impl PptxStructure {
+    /// The slides, presentation order (hidden slides included).
+    #[getter]
+    fn slides(&self) -> Vec<PptxSlide> {
+        self.inner
+            .slides
+            .iter()
+            .map(|slide| PptxSlide {
+                inner: Arc::clone(slide),
+            })
+            .collect()
+    }
+
+    /// The presentation part's `vbaProject` relationship signal: a cheap
+    /// hint, never a security decision (the standalone fail-closed
+    /// `has_macros()` check is the authority).
+    #[getter]
+    fn has_macros(&self) -> bool {
+        self.inner.has_macros
+    }
+
+    /// Parts that could not be used, as `part: reason`.
+    #[getter]
+    fn unreadable_parts(&self) -> Vec<&str> {
+        self.inner
+            .unreadable_parts
+            .iter()
+            .map(AsRef::as_ref)
+            .collect()
+    }
+
+    /// True when the entry budget stopped the build.
+    #[getter]
+    fn entries_truncated(&self) -> bool {
+        self.inner.entries_truncated
+    }
+
+    /// True when the cumulative text budget omitted an entry or a bounded
+    /// metadata field was capped.
+    #[getter]
+    fn text_truncated(&self) -> bool {
+        self.inner.text_truncated
+    }
+
+    /// Structural equality (all five fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        pptx_structure_repr(&self.inner)
+    }
+}
+
+/// One PPTX slide.
+#[pyclass(module = "_tors_documents")]
+pub struct PptxSlide {
+    inner: Arc<SharedPptxSlide>,
+}
+
+#[pymethods]
+impl PptxSlide {
+    /// 0-based presentation order (the container anchor).
+    #[getter]
+    fn index(&self) -> usize {
+        self.inner.index
+    }
+
+    /// The slide's `<p:cSld name>`.
+    #[getter]
+    fn name(&self) -> Option<&str> {
+        self.inner.name.as_deref()
+    }
+
+    /// `<p:sld show="0">`: the author hid the slide from the show.
+    #[getter]
+    fn hidden(&self) -> bool {
+        self.inner.hidden
+    }
+
+    /// The slide's shapes, flattened iteratively in preorder.
+    #[getter]
+    fn shapes(&self) -> Vec<PptxShape> {
+        self.inner
+            .shapes
+            .iter()
+            .map(|shape| PptxShape {
+                inner: Arc::clone(shape),
+            })
+            .collect()
+    }
+
+    /// The speaker notes' paragraphs (empty when the slide has no notes).
+    #[getter]
+    fn notes(&self) -> Vec<PptxParagraph> {
+        self.inner
+            .notes
+            .iter()
+            .map(|paragraph| PptxParagraph {
+                inner: Arc::clone(paragraph),
+            })
+            .collect()
+    }
+
+    /// The slide's comments.
+    #[getter]
+    fn comments(&self) -> Vec<PptxComment> {
+        self.inner
+            .comments
+            .iter()
+            .map(|comment| PptxComment {
+                inner: Arc::clone(comment),
+            })
+            .collect()
+    }
+
+    /// Why the slide's part could not be read, when it could not.
+    #[getter]
+    fn damage(&self) -> Option<&str> {
+        self.inner.damage.as_deref()
+    }
+
+    /// Structural equality (all seven fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        pptx_slide_repr(&self.inner)
+    }
+}
+
+/// One PPTX shape (flattened).
+#[pyclass(module = "_tors_documents")]
+pub struct PptxShape {
+    inner: Arc<SharedPptxShape>,
+}
+
+#[pymethods]
+impl PptxShape {
+    /// Position in the slide's flattened shape list.
+    #[getter]
+    fn index(&self) -> usize {
+        self.inner.index
+    }
+
+    /// The containing group's `index`; `None` for a top-level shape.
+    #[getter]
+    fn parent(&self) -> Option<usize> {
+        self.inner.parent
+    }
+
+    /// The shape's `cNvPr` id.
+    #[getter]
+    fn id(&self) -> u32 {
+        self.inner.id
+    }
+
+    /// `"shape" | "picture" | "group" | "table" | "graphic" |
+    /// "connector" | "ole_object"`.
+    #[getter]
+    fn kind(&self) -> &str {
+        self.inner.kind
+    }
+
+    /// The shape's name.
+    #[getter]
+    fn name(&self) -> Option<&str> {
+        self.inner.name.as_deref()
+    }
+
+    /// The shape's text body paragraphs.
+    #[getter]
+    fn paragraphs(&self) -> Vec<PptxParagraph> {
+        self.inner
+            .paragraphs
+            .iter()
+            .map(|paragraph| PptxParagraph {
+                inner: Arc::clone(paragraph),
+            })
+            .collect()
+    }
+
+    /// The accessibility description.
+    #[getter]
+    fn alt_text(&self) -> Option<&str> {
+        self.inner.alt_text.as_deref()
+    }
+
+    /// The placeholder role (`p:ph type`).
+    #[getter]
+    fn placeholder(&self) -> Option<&str> {
+        self.inner.placeholder.as_deref()
+    }
+
+    /// The placeholder index (`p:ph idx`).
+    #[getter]
+    fn placeholder_index(&self) -> Option<u32> {
+        self.inner.placeholder_index
+    }
+
+    /// `kind == "table"` only: the grid.
+    #[getter]
+    fn table(&self) -> Option<PptxTable> {
+        self.inner.table.as_ref().map(|table| PptxTable {
+            inner: Arc::clone(table),
+        })
+    }
+
+    /// A picture shape's metadata (never its bytes).
+    #[getter]
+    fn image(&self) -> Option<PptxImage> {
+        self.inner.image.as_ref().map(|image| PptxImage {
+            inner: Arc::clone(image),
+        })
+    }
+
+    /// The shape's own click-action link.
+    #[getter]
+    fn link(&self) -> Option<PptxLink> {
+        self.inner.link.as_ref().map(|link| PptxLink {
+            inner: Arc::clone(link),
+        })
+    }
+
+    /// Structural equality (all twelve fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        pptx_shape_repr(&self.inner)
+    }
+}
+
+/// One PPTX paragraph.
+#[pyclass(module = "_tors_documents")]
+pub struct PptxParagraph {
+    inner: Arc<SharedPptxParagraph>,
+}
+
+#[pymethods]
+impl PptxParagraph {
+    /// `"paragraph" | "list_item"`.
+    #[getter]
+    fn kind(&self) -> &str {
+        self.inner.kind
+    }
+
+    /// Outline level (`a:pPr lvl`), 0-based.
+    #[getter]
+    fn level(&self) -> u32 {
+        self.inner.level
+    }
+
+    /// The paragraph's visible text.
+    #[getter]
+    fn text(&self) -> &str {
+        &self.inner.text
+    }
+
+    /// `"char" | "auto_num" | "picture"` when the file declares a bullet.
+    #[getter]
+    fn list_format(&self) -> Option<&str> {
+        self.inner.list_format
+    }
+
+    /// `auto_num` only: the declared start, when it is not 1.
+    #[getter]
+    fn start_number(&self) -> Option<u32> {
+        self.inner.start_number
+    }
+
+    /// `char` only: the literal marker character.
+    #[getter]
+    fn marker(&self) -> Option<&str> {
+        self.inner.marker.as_deref()
+    }
+
+    /// The hyperlinks of the runs inside this paragraph.
+    #[getter]
+    fn links(&self) -> Vec<PptxLink> {
+        self.inner
+            .links
+            .iter()
+            .map(|link| PptxLink {
+                inner: Arc::clone(link),
+            })
+            .collect()
+    }
+
+    /// Structural equality (all seven fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        pptx_paragraph_repr(&self.inner)
+    }
+}
+
+/// One PPTX table.
+#[pyclass(module = "_tors_documents")]
+pub struct PptxTable {
+    inner: Arc<SharedPptxTable>,
+}
+
+#[pymethods]
+impl PptxTable {
+    /// Row count.
+    #[getter]
+    fn rows(&self) -> usize {
+        self.inner.rows
+    }
+
+    /// Column count (the widest row's cell span sum).
+    #[getter]
+    fn cols(&self) -> usize {
+        self.inner.cols
+    }
+
+    /// `<a:tblPr firstRow="1">`.
+    #[getter]
+    fn first_row_header(&self) -> bool {
+        self.inner.first_row_header
+    }
+
+    /// `<a:tblPr lastRow="1">`.
+    #[getter]
+    fn last_row_header(&self) -> bool {
+        self.inner.last_row_header
+    }
+
+    /// The cells, row-major.
+    #[getter]
+    fn cells(&self) -> Vec<PptxCell> {
+        self.inner
+            .cells
+            .iter()
+            .map(|cell| PptxCell {
+                inner: Arc::clone(cell),
+            })
+            .collect()
+    }
+
+    /// Structural equality (all five fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        pptx_table_repr(&self.inner)
+    }
+}
+
+/// One PPTX table cell.
+#[pyclass(module = "_tors_documents")]
+pub struct PptxCell {
+    inner: Arc<SharedPptxCell>,
+}
+
+#[pymethods]
+impl PptxCell {
+    /// 0-based row.
+    #[getter]
+    fn row(&self) -> usize {
+        self.inner.row
+    }
+
+    /// 0-based starting column.
+    #[getter]
+    fn col(&self) -> usize {
+        self.inner.col
+    }
+
+    /// The cell's text (its paragraphs joined, one per line).
+    #[getter]
+    fn text(&self) -> &str {
+        &self.inner.text
+    }
+
+    /// The declared `rowSpan` (1 when undeclared).
+    #[getter]
+    fn row_span(&self) -> usize {
+        self.inner.row_span
+    }
+
+    /// The declared `gridSpan` (1 when undeclared).
+    #[getter]
+    fn col_span(&self) -> usize {
+        self.inner.col_span
+    }
+
+    /// True when this cell is a horizontal merge continuation.
+    #[getter]
+    fn h_merge(&self) -> bool {
+        self.inner.h_merge
+    }
+
+    /// True when this cell is a vertical merge continuation.
+    #[getter]
+    fn v_merge(&self) -> bool {
+        self.inner.v_merge
+    }
+
+    /// The hyperlinks of the runs inside this cell.
+    #[getter]
+    fn links(&self) -> Vec<PptxLink> {
+        self.inner
+            .links
+            .iter()
+            .map(|link| PptxLink {
+                inner: Arc::clone(link),
+            })
+            .collect()
+    }
+
+    /// Structural equality (all eight fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        pptx_cell_repr(&self.inner)
+    }
+}
+
+/// One PPTX hyperlink.
+#[pyclass(module = "_tors_documents")]
+pub struct PptxLink {
+    inner: Arc<documents_impl::PptxLink>,
+}
+
+#[pymethods]
+impl PptxLink {
+    /// The hyperlinked runs' text (empty for a shape-level click action).
+    #[getter]
+    fn text(&self) -> &str {
+        &self.inner.text
+    }
+
+    /// The external URL; `None` for an internal target.
+    #[getter]
+    fn href(&self) -> Option<&str> {
+        self.inner.href.as_deref()
+    }
+
+    /// The internal target (`ppaction://…` included).
+    #[getter]
+    fn anchor(&self) -> Option<&str> {
+        self.inner.anchor.as_deref()
+    }
+
+    /// The hover tooltip, when declared.
+    #[getter]
+    fn tooltip(&self) -> Option<&str> {
+        self.inner.tooltip.as_deref()
+    }
+
+    /// Structural equality (all four fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        pptx_link_repr(&self.inner)
+    }
+}
+
+/// One PPTX picture's metadata (bytes never cross this surface).
+#[pyclass(module = "_tors_documents")]
+pub struct PptxImage {
+    inner: Arc<documents_impl::PptxImage>,
+}
+
+#[pymethods]
+impl PptxImage {
+    /// The relationship id the picture embeds.
+    #[getter]
+    fn relationship_id(&self) -> Option<&str> {
+        self.inner.relationship_id.as_deref()
+    }
+
+    /// The image part's format ("png", "jpeg", …).
+    #[getter]
+    fn file_ext(&self) -> Option<&str> {
+        self.inner.file_ext.as_deref()
+    }
+
+    /// A linked picture's external target.
+    #[getter]
+    fn link_target(&self) -> Option<&str> {
+        self.inner.link_target.as_deref()
+    }
+
+    /// Structural equality (all three fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        pptx_image_repr(&self.inner)
+    }
+}
+
+/// One PPTX slide comment.
+#[pyclass(module = "_tors_documents")]
+pub struct PptxComment {
+    inner: Arc<documents_impl::PptxComment>,
+}
+
+#[pymethods]
+impl PptxComment {
+    /// The author name when the deck's author list resolves it.
+    #[getter]
+    fn author(&self) -> Option<&str> {
+        self.inner.author.as_deref()
+    }
+
+    /// The comment body text.
+    #[getter]
+    fn text(&self) -> &str {
+        &self.inner.text
+    }
+
+    /// Structural equality (both fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        pptx_comment_repr(&self.inner)
     }
 }
 
@@ -9634,6 +10349,15 @@ fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<DocxCell>()?;
     m.add_class::<DocxLink>()?;
     m.add_class::<DocxImage>()?;
+    m.add_class::<PptxStructure>()?;
+    m.add_class::<PptxSlide>()?;
+    m.add_class::<PptxShape>()?;
+    m.add_class::<PptxParagraph>()?;
+    m.add_class::<PptxTable>()?;
+    m.add_class::<PptxCell>()?;
+    m.add_class::<PptxLink>()?;
+    m.add_class::<PptxImage>()?;
+    m.add_class::<PptxComment>()?;
     m.add_class::<XlsxStructure>()?;
     m.add_class::<XlsxSheet>()?;
     m.add_class::<XlsxCell>()?;

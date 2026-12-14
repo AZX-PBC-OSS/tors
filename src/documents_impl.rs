@@ -125,8 +125,9 @@
 //! container classification and the oxide decompression audit, `macros` the
 //! fail-closed OOXML/ODF/OLE2 macro inspection, `html` the
 //! markdown lane and the title scan, `pages` the geometry/layout/table/image
-//! surfaces, `structure` the structure table and entry points, and `docx` and
-//! `xlsx` their structure builders. The byte-level leaves (`bounded_io`,
+//! surfaces, `structure` the structure table and entry points, `docx`, `xlsx`
+//! and `pptx` their structure builders, and `budget` the entry and text
+//! ceilings those builders share. The byte-level leaves (`bounded_io`,
 //! `html_encoding`, `zip_audit`) sit outside this module and depend on no
 //! document type. MSG shares `bounded_io` and `html_encoding`; dependencies
 //! point from this tree and MSG into the leaves, never back.
@@ -134,10 +135,12 @@
 // The cohesive submodules this routing module is built from. All private: the
 // public surface is the `pub use` block below, so every item stays reachable at
 // `documents_impl::*` exactly as it was when this was one file.
+mod budget;
 mod docx;
 mod html;
 mod macros;
 mod pages;
+mod pptx;
 mod structure;
 #[cfg(test)]
 mod tests;
@@ -160,8 +163,11 @@ use crate::zip_audit::{ZIP_LOCAL_HEADER_SIG, is_ole_container};
 use self::html::{html_markdown, html_markdown_from_str};
 use self::types::DocumentError::{Convert, Io};
 use self::xlsx::{compact_sparse_xlsx_columns, xlsx_has_sparse_empty_columns};
-use self::zip::{audit_oxide_container, sniff_zip_bounded, sniff_zip_parts};
+use self::zip::{
+    audit_anydoc_container, audit_oxide_container, sniff_zip_bounded, sniff_zip_parts,
+};
 
+pub use self::budget::DEFAULT_STRUCTURE_FIELD_CHARS;
 pub use self::html::{html_extract, html_extract_cow, html_title};
 pub use self::macros::{has_macros, has_macros_reader};
 pub use self::pages::{
@@ -182,9 +188,11 @@ pub use self::types::{
     ConvertOptions, Converted, DEFAULT_ANYDOC_INPUT_LIMIT, DEFAULT_XLSX_CELL_CHARS, DocumentError,
     DocxBlock, DocxCell, DocxImage, DocxLink, DocxStructure, DocxTable, HtmlAnnotation,
     HtmlExtracted, HtmlGrid, HtmlGridCell, HtmlNode, HtmlStructure, Kind, MAX_STRUCTURE_ENTRIES,
-    MAX_XLSX_STRUCTURE_TEXT_BYTES, OXIDE_MAX_TOTAL_DECOMPRESSED, PageGeometry, StructureOptions,
-    StructurePayload, StructureReport, XlsxCell, XlsxComment, XlsxDefinedName, XlsxHyperlink,
-    XlsxScalar, XlsxSheet, XlsxStructure, validate_structure_cell_cap,
+    MAX_STRUCTURE_TEXT_BYTES, MAX_XLSX_STRUCTURE_TEXT_BYTES, OXIDE_MAX_TOTAL_DECOMPRESSED,
+    PageGeometry, PptxCell, PptxComment, PptxImage, PptxLink, PptxParagraph, PptxShape, PptxSlide,
+    PptxStructure, PptxTable, StructureOptions, StructurePayload, StructureReport, XlsxCell,
+    XlsxComment, XlsxDefinedName, XlsxHyperlink, XlsxScalar, XlsxSheet, XlsxStructure,
+    validate_structure_cell_cap,
 };
 pub use self::zip::{sniff_late_zip_bytes, sniff_late_zip_container, zip_prefix_may_be_late};
 pub use crate::bounded_io::read_bounded_into;
@@ -829,14 +837,14 @@ fn route(
     // memory: anydoc (~146x worst case on adversarial delimiter formats, and
     // engine-side decompression caps on top; see [DEFAULT_ANYDOC_INPUT_LIMIT]),
     // office_oxide (512 MiB per part plus its package-wide and text
-    // budgets, and the seam's stricter total-across-parts audit below:
+    // budgets, and the seam's stricter container audit below:
     // [audit_oxide_container]),
     // HTML (~23x input: the converter holds the whole input and output at
     // once; a 48 MiB doctype HTML peaked at 1118 MiB, measured), and msg
     // (whole container plus bounded property/body streams).
     // What no ceiling here does is bound OUTPUT generally: inflated bytes
-    // are capped on the office lanes (engine-side, or at the seam on oxide),
-    // and msg's RTF decompressor has its own 16 MiB output cap.
+    // are capped on the office lanes (engine-side, and at the seam on either
+    // lane), and msg's RTF decompressor has its own 16 MiB output cap.
     if matches!(
         engine,
         Engine::Anydoc | Engine::OfficeOxide | Engine::Html2Md | Engine::Msg
@@ -877,6 +885,16 @@ fn render(
             if is_ole_container(&bytes) {
                 msg_impl::check_ole_directory(&bytes)
                     .map_err(|err| Convert(msg_impl::format_ole_guard_error(&err)))?;
+            }
+            // ZIP-backed kinds are audited at the seam before the engine opens
+            // them: anydoc's own package limits are the same numbers, but its
+            // reader walks and inflates parts for a while before it refuses,
+            // and the local-header agreement checks are this seam's. Only
+            // legacy OLE workbooks (`Kind::Excel` with OLE magic) bypass this
+            // check, matching `anydoc`'s sheet dispatcher which sends OLE bytes
+            // straight to its BIFF reader instead of `zip::ZipArchive`.
+            if kind.is_zip_container() && !(kind == Kind::Excel && is_ole_container(&bytes)) {
+                audit_anydoc_container(&bytes)?;
             }
             let format = kind.to_anydoc().ok_or(DocumentError::UnsupportedBackend {
                 format: kind.name(),

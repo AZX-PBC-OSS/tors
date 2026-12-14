@@ -54,22 +54,98 @@ pub(crate) fn is_ole_container(bytes: &[u8]) -> bool {
     bytes.starts_with(&OLE_MAGIC)
 }
 
+/// The policy one container audit runs under: the entry count, the per-part
+/// and total declared/inflated byte ceilings, and the inflate-ratio heuristic.
+///
+/// The ceiling trio mirrors `anydoc`'s own package limits and tightens
+/// `office_oxide`'s per-part cap, so both lanes get one bounded-package policy;
+/// the ratio heuristic adds the early stop the engines'
+/// absolute caps cannot give (a 300 MiB bomb stops at 16 MiB instead of at the
+/// per-part ceiling).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ZipAuditLimits {
+    /// Entries one candidate directory, and the deduplicated union of every
+    /// resolved candidate, may hold.
+    pub(crate) max_entries: usize,
+    /// Declared or actually inflated bytes of one part.
+    pub(crate) max_part_bytes: u64,
+    /// Declared or actually inflated bytes across every part of the container.
+    pub(crate) max_total_bytes: u64,
+    /// The inflate-ratio heuristic's multiplier (only applied above
+    /// [`Self::inflate_ratio_floor`]).
+    pub(crate) max_inflate_ratio: u64,
+    /// The inflated size below which the ratio heuristic is not applied, so a
+    /// small part's fixed framing overhead cannot trip it.
+    pub(crate) inflate_ratio_floor: u64,
+}
+
+impl ZipAuditLimits {
+    /// The posture both office lanes audit under: `anydoc`'s own caps (100,000
+    /// entries, 128 MiB per entry, 512 MiB across entries) plus a 1,000x ratio
+    /// above an eighth of the per-part ceiling (the floor `office_oxide`
+    /// derives for a 128 MiB part).
+    pub(crate) const DEFAULT: Self = Self {
+        max_entries: 100_000,
+        max_part_bytes: 128 * 1024 * 1024,
+        max_total_bytes: 512 * 1024 * 1024,
+        max_inflate_ratio: 1_000,
+        inflate_ratio_floor: 16 * 1024 * 1024,
+    };
+}
+
 /// Why a container's parts could not be audited. The documents lane maps each
 /// variant onto its own user-facing refusal text; nothing in this module
 /// chooses that wording.
 #[derive(Debug)]
 pub(crate) enum ZipAuditError {
+    /// A candidate directory, or the union of every resolved candidate, holds
+    /// more entries than the policy allows.
+    TooManyEntries { entries: u64, ceiling: usize },
+    /// One part declares more uncompressed bytes than the per-part ceiling.
+    DeclaredPart {
+        part: Vec<u8>,
+        part_declared: u64,
+        ceiling: u64,
+    },
     /// A part's declared uncompressed size, summed across the parts already
-    /// seen, passes the ceiling.
+    /// seen, passes the total ceiling.
     DeclaredTotal {
         part: Vec<u8>,
         part_declared: u64,
         declared_total: u64,
         ceiling: u64,
     },
-    /// The parts inflate past the ceiling although their declared sizes stayed
-    /// under it.
+    /// One part actually inflates past the per-part ceiling.
+    InflatedPart {
+        part: Vec<u8>,
+        part_inflated: u64,
+        ceiling: u64,
+    },
+    /// The parts inflate past the total ceiling although their declared sizes
+    /// stayed under it.
     InflatedTotal { ceiling: u64, declared_total: u64 },
+    /// A part's declared sizes claim a ratio the policy does not admit.
+    DeclaredRatio {
+        part: Vec<u8>,
+        declared: u64,
+        compressed: u64,
+    },
+    /// A part inflates past the ratio the compressed bytes it consumed
+    /// justify.
+    InflatedRatio {
+        part: Vec<u8>,
+        inflated: u64,
+        consumed: u64,
+    },
+    /// A part's declared compressed span extends past the end of the input:
+    /// the bytes the reader would inflate are not all there.
+    TruncatedPart { part: Vec<u8> },
+    /// A part's local file header disagrees with its central-directory record
+    /// on a security-critical field, so the reader and this audit would take
+    /// different bytes for the part.
+    LocalHeaderMismatch { part: Vec<u8>, field: &'static str },
+    /// A part asks for strong encryption, which this audit cannot bound.
+    StrongEncryption { part: Vec<u8> },
     /// The container's central directory does not resolve.
     DirectoryUnparsed { why: String },
     /// An encrypted part: the audit cannot bound what it inflates.
@@ -89,31 +165,35 @@ impl ZipAuditError {
     }
 }
 
-/// Bound the total bytes a ZIP container's parts may inflate to, refusing past
-/// `ceiling`.
+/// Bound a ZIP container's resources under `limits`, refusing before either
+/// office engine parses it.
 ///
 /// The audit parses the ZIP central directory directly rather than pulling in
 /// the `zip` crate as a direct dependency (it is in the lockfile only as a
 /// transitive dependency of `anydoc` and `office_oxide`, and the audit needs
 /// only four record layouts rather than an archive API). It runs in two stages:
 ///
-/// 1. The **declared pass** sums every entry's declared uncompressed size and
-///    refuses past `ceiling` without inflating a byte, rejecting honest
-///    over-ceiling multi-part containers in sub-millisecond time before
-///    parsing.
+/// 1. The **declared pass** checks everything the directory claims without
+///    inflating a byte: the entry count, every part's declared size against the
+///    per-part ceiling and their sum against the total ceiling, the declared
+///    inflate ratio, and the minimal security-critical local-header agreement
+///    (signature, name, compression method, encryption flag, and the declared
+///    compressed span inside the input). Honest over-ceiling containers are
+///    rejected in sub-millisecond time before parsing.
 /// 2. The **actual pass** does not trust declared sizes (they are
 ///    attacker-controlled): it re-inflates every part under a hard
 ///    `take(remaining + 1)`, where `remaining` is what earlier parts left of
-///    `ceiling`, counts bytes through a 64 KiB scratch buffer without
-///    materializing any part in memory, and refuses once the running sum
-///    passes `ceiling`.
+///    the total ceiling, counts bytes through one hoisted 64 KiB scratch
+///    buffer without materializing any part in memory, measures the compressed
+///    bytes actually consumed, and refuses once the per-part ceiling, the
+///    running total, or the inflate ratio is breached.
 ///
 /// The audit reads the exact spans the ZIP reader consumes: compressed data is
 /// located through each entry's local file header (whose name and extra
 /// lengths can differ from the central record's), sized by the central
 /// directory's compressed size, and rebased by the same prepend delta the
 /// reader computes when locating the first central-directory signature.
-/// Directory resolution mirrors the `zip` 8.6 reader's ladder field for field,
+/// Directory resolution mirrors the `zip` 9.9 reader's ladder field for field,
 /// including two non-obvious choices: record counts come from the EOCD's
 /// on-this-disk field (with total-entries driving only the empty-archive early
 /// accept and the ZIP64 sentinel trigger), and a parseable ZIP64 locator puts
@@ -129,36 +209,225 @@ impl ZipAuditError {
 /// Bytes that carry no end-of-directory signature at all are not a ZIP: there
 /// is no directory to audit and nothing this path could inflate, so `Ok`.
 /// Legacy OLE/CFB containers have no ZIP directory and must be skipped by the
-/// caller (via [`is_ole_container`]) before calling `audit_container_within`.
-pub(crate) fn audit_container_within(bytes: &[u8], ceiling: u64) -> Result<(), ZipAuditError> {
-    let Some(parts) = zip_parts(bytes)? else {
+/// caller (via [`is_ole_container`]) before calling this.
+pub(crate) fn audit_container_with_limits(
+    bytes: &[u8],
+    limits: &ZipAuditLimits,
+) -> Result<(), ZipAuditError> {
+    let Some(parts) = zip_parts(bytes, limits.max_entries)? else {
         return Ok(());
     };
+    let declared_total = audit_declared_pass(bytes, &parts, limits)?;
+    audit_inflated_pass(bytes, &parts, limits, declared_total)
+}
+
+/// [`audit_container_with_limits`] against an explicit total-inflate ceiling;
+/// every other limit keeps [`ZipAuditLimits::DEFAULT`]. The unit tests drive
+/// fixture-scale ceilings through this so the budget arithmetic runs over real
+/// containers instead of 512 MiB of inflated bytes.
+#[cfg(test)]
+pub(crate) fn audit_container_within(bytes: &[u8], ceiling: u64) -> Result<(), ZipAuditError> {
+    audit_container_with_limits(
+        bytes,
+        &ZipAuditLimits {
+            max_total_bytes: ceiling,
+            ..ZipAuditLimits::DEFAULT
+        },
+    )
+}
+
+/// Whether a part's declared sizes claim a ratio the policy does not admit.
+/// Exact boundaries are admitted: the floor itself is exempt, and a part at
+/// exactly `max_inflate_ratio` passes.
+fn ratio_exceeded(inflated: u64, compressed: u64, limits: &ZipAuditLimits) -> bool {
+    inflated > limits.inflate_ratio_floor
+        && inflated > compressed.max(1).saturating_mul(limits.max_inflate_ratio)
+}
+
+/// The declared pass: everything the directory claims, checked without
+/// inflating anything. Returns the declared total the actual pass reports.
+fn audit_declared_pass(
+    bytes: &[u8],
+    parts: &[ZipPart<'_>],
+    limits: &ZipAuditLimits,
+) -> Result<u64, ZipAuditError> {
     let mut declared_total: u64 = 0;
-    for part in &parts {
+    for part in parts {
+        // The local header is read here so a part the reader would take for a
+        // different one is refused before anything inflates, and so a span
+        // that runs past the input is named as truncated rather than clamped.
+        let header = local_header(bytes, part)?;
+        if !matches!(part.method, 0 | 8) {
+            return Err(ZipAuditError::UnsupportedCompressionMethod {
+                part: part.name.to_vec(),
+                method: part.method,
+            });
+        }
+        if part.uncompressed_size > limits.max_part_bytes {
+            return Err(ZipAuditError::DeclaredPart {
+                part: part.name.to_vec(),
+                part_declared: part.uncompressed_size,
+                ceiling: limits.max_part_bytes,
+            });
+        }
         declared_total = declared_total.saturating_add(part.uncompressed_size);
-        if declared_total > ceiling {
+        if declared_total > limits.max_total_bytes {
             return Err(ZipAuditError::DeclaredTotal {
                 part: part.name.to_vec(),
                 part_declared: part.uncompressed_size,
                 declared_total,
-                ceiling,
+                ceiling: limits.max_total_bytes,
             });
         }
+        if ratio_exceeded(part.uncompressed_size, part.compressed_size, limits) {
+            return Err(ZipAuditError::DeclaredRatio {
+                part: part.name.to_vec(),
+                declared: part.uncompressed_size,
+                compressed: part.compressed_size,
+            });
+        }
+        // The span the reader would inflate must be entirely inside the input.
+        compressed_span(bytes, header.data_start, part)?;
     }
+    Ok(declared_total)
+}
+
+/// The actual pass: re-inflate every part under what the earlier parts left of
+/// the total ceiling, checking the per-part ceiling and the inflate ratio from
+/// the bytes actually produced and consumed.
+fn audit_inflated_pass(
+    bytes: &[u8],
+    parts: &[ZipPart<'_>],
+    limits: &ZipAuditLimits,
+    declared_total: u64,
+) -> Result<(), ZipAuditError> {
     let mut inflated_total: u64 = 0;
-    for part in &parts {
-        let remaining = ceiling.saturating_sub(inflated_total);
-        inflated_total =
-            inflated_total.saturating_add(part_inflated_bytes(bytes, part, remaining)?);
-        if inflated_total > ceiling {
+    // One scratch buffer for every part: the count never materializes a part.
+    let mut scratch = vec![0u8; 64 * 1024];
+    for part in parts {
+        let remaining = limits.max_total_bytes.saturating_sub(inflated_total);
+        inflated_total = inflated_total.saturating_add(part_inflated_bytes(
+            bytes,
+            part,
+            remaining,
+            limits,
+            &mut scratch,
+        )?);
+        if inflated_total > limits.max_total_bytes {
             return Err(ZipAuditError::InflatedTotal {
-                ceiling,
+                ceiling: limits.max_total_bytes,
                 declared_total,
             });
         }
     }
     Ok(())
+}
+
+/// One part's local file header: cross-checked against the directory record,
+/// and reduced to the first offset of its compressed bytes.
+pub(crate) struct LocalHeader {
+    /// First byte of the part's compressed data.
+    pub(crate) data_start: usize,
+}
+
+/// Read one part's local file header and verify that it agrees with the
+/// directory record on everything a reader would otherwise take from the
+/// wrong side: the bytes at `header_start` really are a local file header for
+/// this entry's name, compression method, and encryption state.
+///
+/// Deliberately NOT compared: general-purpose bit 3 (streaming writers leave
+/// the local sizes and CRC zero), the local CRC-32, the local compressed and
+/// uncompressed sizes, timestamps, and extra fields. Every one of those
+/// legitimately differs in containers real writers produce (streaming Office
+/// and LibreOffice output, Python's `zipfile`, .NET's `ZipArchive`), and none
+/// of them changes which bytes the reader inflates.
+pub(crate) fn local_header(bytes: &[u8], part: &ZipPart<'_>) -> Result<LocalHeader, ZipAuditError> {
+    if part.strong_encryption {
+        return Err(ZipAuditError::StrongEncryption {
+            part: part.name.to_vec(),
+        });
+    }
+    if part.encrypted {
+        return Err(ZipAuditError::EncryptedPart {
+            part: part.name.to_vec(),
+        });
+    }
+    let header =
+        usize::try_from(part.header_start).map_err(|_| ZipAuditError::UnaddressableHeader {
+            part: part.name.to_vec(),
+        })?;
+    let unreadable = || ZipAuditError::UnreadableLocalHeader {
+        part: part.name.to_vec(),
+    };
+    let fixed_end = header.checked_add(30).ok_or_else(unreadable)?;
+    let fixed = bytes.get(header..fixed_end).ok_or_else(unreadable)?;
+    let Some(offset) = local_header_data_offset(fixed) else {
+        return Err(unreadable());
+    };
+    let name_len = le16(fixed, 26).ok_or_else(unreadable)? as usize;
+    let name_start = fixed_end;
+    let name_end = name_start.checked_add(name_len).ok_or_else(unreadable)?;
+    let name = bytes.get(name_start..name_end).ok_or_else(unreadable)?;
+    let data_start = header.checked_add(offset).ok_or_else(unreadable)?;
+    local_header_matches_part(fixed, name, part)?;
+    Ok(LocalHeader { data_start })
+}
+
+/// The security-critical fields shared by the in-memory and seekable readers:
+/// exact raw name and compression method, no strong encryption, and encryption
+/// bit parity with the central directory. Local CRC, sizes, and bit 3 are
+/// deliberately absent, exactly as [`local_header`] documents.
+fn local_header_matches_part(
+    fixed: &[u8],
+    name: &[u8],
+    part: &ZipPart<'_>,
+) -> Result<(), ZipAuditError> {
+    if name != part.name {
+        return Err(ZipAuditError::LocalHeaderMismatch {
+            part: part.name.to_vec(),
+            field: "file name",
+        });
+    }
+    let unreadable = || ZipAuditError::UnreadableLocalHeader {
+        part: part.name.to_vec(),
+    };
+    let method = le16(fixed, 8).ok_or_else(unreadable)?;
+    if method != part.method {
+        return Err(ZipAuditError::LocalHeaderMismatch {
+            part: part.name.to_vec(),
+            field: "compression method",
+        });
+    }
+    let flags = le16(fixed, 6).ok_or_else(unreadable)?;
+    if flags & 0x40 != 0 {
+        return Err(ZipAuditError::StrongEncryption {
+            part: part.name.to_vec(),
+        });
+    }
+    if (flags & 1 != 0) != part.encrypted {
+        return Err(ZipAuditError::LocalHeaderMismatch {
+            part: part.name.to_vec(),
+            field: "encryption flag",
+        });
+    }
+    Ok(())
+}
+
+/// The exact span the reader would inflate for `part`: `compressed_size` bytes
+/// from `data_start`, which must lie entirely inside `bytes`. A declared span
+/// past the end of the input is a refusal (the reader would read a truncated
+/// stream), never a silent clamp.
+fn compressed_span<'a>(
+    bytes: &'a [u8],
+    data_start: usize,
+    part: &ZipPart<'_>,
+) -> Result<&'a [u8], ZipAuditError> {
+    let truncated = || ZipAuditError::TruncatedPart {
+        part: part.name.to_vec(),
+    };
+    let compressed = usize::try_from(part.compressed_size).unwrap_or(usize::MAX);
+    let end = data_start.checked_add(compressed).ok_or_else(truncated)?;
+    bytes.get(data_start..end).ok_or_else(truncated)
 }
 
 /// One central-directory entry, the fields the audit and bounded sniffer
@@ -169,6 +438,9 @@ pub(crate) struct ZipPart<'a> {
     pub(crate) name: &'a [u8],
     pub(crate) method: u16,
     pub(crate) encrypted: bool,
+    /// The strong-encryption bit (`0x40`) of the directory record's
+    /// general-purpose flags: an encryption this audit cannot bound at all.
+    pub(crate) strong_encryption: bool,
     pub(crate) compressed_size: u64,
     pub(crate) uncompressed_size: u64,
     pub(crate) header_start: u64,
@@ -257,12 +529,21 @@ fn max_audited_cd_records(len: usize) -> u64 {
 /// directory sharing a single local header keep distinct offsets and are both
 /// audited. Cumulative record walks across non-subsumed candidates are bounded
 /// by [`max_audited_cd_records`] and fail closed if exceeded.
-pub(crate) fn zip_parts(bytes: &[u8]) -> Result<Option<Vec<ZipPart<'_>>>, ZipAuditError> {
-    zip_parts_with_index(EocdScanIndex::new(bytes, 0))
+///
+/// `max_entries` bounds both one candidate's record count (checked before its
+/// walk) and the deduplicated union (checked as it grows), so a directory that
+/// claims more entries than the policy allows is refused before the walk and
+/// before the union allocates past the cap.
+pub(crate) fn zip_parts(
+    bytes: &[u8],
+    max_entries: usize,
+) -> Result<Option<Vec<ZipPart<'_>>>, ZipAuditError> {
+    zip_parts_with_index(EocdScanIndex::new(bytes, 0), max_entries)
 }
 
 pub(crate) fn zip_parts_with_index<'a>(
     mut index: EocdScanIndex<'a>,
+    max_entries: usize,
 ) -> Result<Option<Vec<ZipPart<'a>>>, ZipAuditError> {
     let bytes = index.bytes;
     let unauditable = ZipAuditError::unparsed;
@@ -327,6 +608,15 @@ pub(crate) fn zip_parts_with_index<'a>(
         if records.saturating_mul(46) > bytes.len().saturating_sub(base) as u64 {
             continue;
         }
+        // The per-candidate entry cap: refused before the walk materializes
+        // anything, so a directory claiming millions of records costs one
+        // comparison rather than one allocation per record.
+        if records > max_entries as u64 {
+            return Err(ZipAuditError::TooManyEntries {
+                entries: records,
+                ceiling: max_entries,
+            });
+        }
         if let Some(state) = seen_dirs.get(&(base, delta)) {
             if records <= state.parsed_max {
                 resolved_any = true;
@@ -337,6 +627,12 @@ pub(crate) fn zip_parts_with_index<'a>(
             }
         }
         scratch.clear();
+        // The candidate cap above bounds this reservation. Make allocation
+        // failure a refusal rather than an abort while the untrusted walk
+        // materializes its records.
+        scratch.try_reserve(records as usize).map_err(|_| {
+            unauditable("insufficient memory to retain this lane's central-directory entries")
+        })?;
         match walk_cd_records(
             bytes,
             base,
@@ -368,9 +664,27 @@ pub(crate) fn zip_parts_with_index<'a>(
         state.parsed_max = state.parsed_max.max(records);
         resolved_any = true;
         for (record_offset, part) in scratch.drain(..) {
-            if seen_parts.insert((record_offset, delta)) {
-                union.push(part);
+            let key = (record_offset, delta);
+            if seen_parts.contains(&key) {
+                continue;
             }
+            // Refuse the first new entry past the cap, before retaining it.
+            // Both collections reserve fallibly so an allocation failure is
+            // an unauditable-container error rather than a process abort.
+            if union.len() >= max_entries {
+                return Err(ZipAuditError::TooManyEntries {
+                    entries: (union.len() as u64).saturating_add(1),
+                    ceiling: max_entries,
+                });
+            }
+            union.try_reserve(1).map_err(|_| {
+                unauditable("insufficient memory to retain this lane's central-directory entries")
+            })?;
+            seen_parts.try_reserve(1).map_err(|_| {
+                unauditable("insufficient memory to retain this lane's central-directory entries")
+            })?;
+            seen_parts.insert(key);
+            union.push(part);
         }
     }
     if !saw_signature {
@@ -1468,7 +1782,7 @@ pub(crate) fn resolve_eocd(
 /// junk moved the real directory forward, and the delta that search
 /// computes rebases every local offset).
 /// The record count is the on-this-disk field unioned with the total: the
-/// reader counts records from the on-this-disk field alone (zip 8.6's
+/// reader counts records from the on-this-disk field alone (zip 9.9's
 /// CentralDirectoryInfo reads that field, not the total, the divergence
 /// this union is written for), and the total is unioned in so the audited
 /// set covers either field a future reader might count from. A total of
@@ -1686,6 +2000,7 @@ fn parse_cd_record<'a>(
             name,
             method,
             encrypted: flags & 1 == 1,
+            strong_encryption: flags & 0x40 != 0,
             compressed_size,
             uncompressed_size,
             header_start: header_start.checked_add(delta)?,
@@ -1813,69 +2128,87 @@ fn local_header_data_offset(fixed: &[u8]) -> Option<usize> {
     30usize.checked_add(name_len)?.checked_add(extra_len)
 }
 
-/// Locate a ZIP part's compressed byte span through its local file header.
+/// Locate a ZIP part's compressed byte span through its local file header,
+/// after [`local_header`] has verified the header is this entry's own.
 fn part_compressed_span<'a>(
     bytes: &'a [u8],
     part: &ZipPart<'_>,
 ) -> Result<&'a [u8], ZipAuditError> {
-    if part.encrypted {
-        return Err(ZipAuditError::EncryptedPart {
-            part: part.name.to_vec(),
-        });
-    }
-    let header =
-        usize::try_from(part.header_start).map_err(|_| ZipAuditError::UnaddressableHeader {
-            part: part.name.to_vec(),
-        })?;
-    let data_start = (|| {
-        let fixed = bytes.get(header..header.checked_add(30)?)?;
-        header.checked_add(local_header_data_offset(fixed)?)
-    })()
-    .ok_or_else(|| ZipAuditError::UnreadableLocalHeader {
-        part: part.name.to_vec(),
-    })?;
-    let compressed = usize::try_from(part.compressed_size).unwrap_or(usize::MAX);
-    let span_end = data_start.saturating_add(compressed).min(bytes.len());
-    Ok(if data_start <= span_end {
-        &bytes[data_start..span_end]
-    } else {
-        &[]
-    })
+    let header = local_header(bytes, part)?;
+    compressed_span(bytes, header.data_start, part)
 }
 
 /// The bytes one part inflates to, counted (never materialized: the only
-/// buffer is a 64 KiB scratch) under a hard
-/// `take(remaining + 1)`. `remaining` is what the parts audited before this
-/// one left of the ceiling: stopping one byte past it is enough for the
-/// caller to refuse, so a container of many parts inflates at most
-/// `ceiling + 1` bytes in total instead of `ceiling + 1` per part. The span
-/// is the reader's own: data located through the LOCAL header (its
-/// name/extra lengths are the ones that matter and can differ from the
-/// central record's), sized by the central directory's compressed size,
-/// which is what the reader's `find_content` takes its compressed stream
-/// to. An entry the audit cannot bound (encrypted, an unsupported
-/// compression method: both are reader errors today) is refused here,
-/// before it can reach the engine.
+/// buffer is the caller's hoisted `scratch`) under a hard stop at
+/// `remaining + 1`. `remaining` is what the parts audited before this one left
+/// of the total ceiling: stopping one byte past it is enough for the caller to
+/// refuse, so a container of many parts inflates at most `ceiling + 1` bytes in
+/// total instead of `ceiling + 1` per part. The span is the reader's own: data
+/// located through the LOCAL header (its name/extra lengths are the ones that
+/// matter and can differ from the central record's), sized by the central
+/// directory's compressed size, which is what the reader's `find_content`
+/// takes its compressed stream to.
+///
+/// The per-part ceiling and the inflate ratio are checked against what the
+/// part actually produces and consumes, never against a declared size. The
+/// ratio's compressed side is the decoder's own `total_in()`, measured after
+/// every read, so the stop lands as soon as the bytes justify refusing rather
+/// than at the next absolute ceiling.
 pub(crate) fn part_inflated_bytes(
     bytes: &[u8],
     part: &ZipPart<'_>,
     remaining: u64,
+    limits: &ZipAuditLimits,
+    scratch: &mut [u8],
 ) -> Result<u64, ZipAuditError> {
     let span = part_compressed_span(bytes, part)?;
     match part.method {
         // Stored: the inflated bytes are the span.
-        0 => Ok(span.len() as u64),
+        0 => {
+            let produced = span.len() as u64;
+            if produced > limits.max_part_bytes {
+                return Err(ZipAuditError::InflatedPart {
+                    part: part.name.to_vec(),
+                    part_inflated: produced,
+                    ceiling: limits.max_part_bytes,
+                });
+            }
+            Ok(produced)
+        }
         // Deflated: count the inflate under the remaining budget.
         8 => {
             use std::io::Read as _;
-            let decoder = flate2::read::DeflateDecoder::new(span);
-            let mut capped = decoder.take(remaining.saturating_add(1));
-            let mut scratch = [0u8; 64 * 1024];
+            // `bufread` decodes the slice directly; the `read` flavour would
+            // wrap it in a 32 KiB `BufReader` allocated per part.
+            let mut decoder = flate2::bufread::DeflateDecoder::new(span);
             let mut count: u64 = 0;
+            let hard_stop = limits.max_part_bytes.min(remaining).saturating_add(1);
             loop {
-                match capped.read(&mut scratch) {
+                if count >= hard_stop {
+                    break;
+                }
+                let want = usize::try_from(hard_stop - count)
+                    .unwrap_or(usize::MAX)
+                    .min(scratch.len());
+                match decoder.read(&mut scratch[..want]) {
                     Ok(0) => break,
-                    Ok(n) => count += n as u64,
+                    Ok(n) => {
+                        count += n as u64;
+                        if count > limits.max_part_bytes {
+                            return Err(ZipAuditError::InflatedPart {
+                                part: part.name.to_vec(),
+                                part_inflated: count,
+                                ceiling: limits.max_part_bytes,
+                            });
+                        }
+                        if ratio_exceeded(count, decoder.total_in(), limits) {
+                            return Err(ZipAuditError::InflatedRatio {
+                                part: part.name.to_vec(),
+                                inflated: count,
+                                consumed: decoder.total_in(),
+                            });
+                        }
+                    }
                     // a stream that dies mid-part: the reader's own inflate
                     // dies the same way on the same bytes, so the count so
                     // far is what it could have produced
@@ -1928,7 +2261,8 @@ pub(crate) fn read_zip_part_bounded(bytes: &[u8], part: &ZipPart<'_>, cap: usize
 /// through its LOCAL header (whose name/extra lengths can differ from the
 /// central record's, exactly as [`part_compressed_span`] reads them) by seeking
 /// the reader the directory came from, into memory up to `cap` bytes and never
-/// trusting a declared size.
+/// trusting a declared size. The same name, method, and encryption checks as
+/// the in-memory reader keep both sniffing lanes on one contract.
 ///
 /// `len` is the container's opened length so genuinely truncated archive spans
 /// (extending past `len`) stay `Unreadable`, while a short read inside
@@ -1940,7 +2274,7 @@ pub(crate) fn read_zip_part_from_seekable<R: std::io::Read + std::io::Seek>(
     cap: usize,
 ) -> BoundedPart {
     use std::io::{Error, ErrorKind, Read as _, SeekFrom};
-    if part.encrypted {
+    if part.strong_encryption || part.encrypted {
         return BoundedPart::Unreadable;
     }
     if part
@@ -1962,6 +2296,21 @@ pub(crate) fn read_zip_part_from_seekable<R: std::io::Read + std::io::Seek>(
     let Some(offset) = local_header_data_offset(&fixed) else {
         return BoundedPart::Unreadable;
     };
+    let name_len = le16(&fixed, 26).expect("fixed local header is 30 bytes") as usize;
+    let name_end = part
+        .header_start
+        .checked_add(30)
+        .and_then(|start| start.checked_add(name_len as u64));
+    if name_end.is_none_or(|end| end > len) {
+        return BoundedPart::Unreadable;
+    }
+    let mut name = vec![0u8; name_len];
+    if let Err(err) = reader.read_exact(&mut name) {
+        return BoundedPart::Io(err);
+    }
+    if local_header_matches_part(&fixed, &name, part).is_err() {
+        return BoundedPart::Unreadable;
+    }
     let Some(data_start) = part.header_start.checked_add(offset as u64) else {
         return BoundedPart::Unreadable;
     };

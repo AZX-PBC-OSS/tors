@@ -449,7 +449,7 @@ _CT_PPTX_MAIN = (
 )
 _CT_PPSX_MAIN = (
     "application/vnd.openxmlformats-officedocument.presentationml"
-    ".slideshow.macroEnabled.main+xml"
+    ".slideshow.main+xml"
 )
 
 
@@ -484,8 +484,7 @@ def random_xlsm(seed: int) -> tuple[bytes, GroundTruth]:
 
 def random_ppsx(seed: int) -> tuple[bytes, GroundTruth]:
     """random_pptx's deck in the slide-show container: the alias the
-    auto/anydoc lane converts as pptx (office_oxide refuses the slideshow
-    content type; the fuzz lane's auto conversion is the coverage)."""
+    engines convert as pptx on both lanes (anydoc and office_oxide)."""
     raw, truth = random_pptx(seed)
     return _ooxml_alias(raw, _CT_PPTX_MAIN, _CT_PPSX_MAIN), truth
 

@@ -2830,6 +2830,7 @@ dependencies = [
  "unicode-properties",
  "unicode-segmentation",
  "uuid",
+ "zip",
 ]
 
 [[package]]

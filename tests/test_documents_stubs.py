@@ -74,6 +74,7 @@ else:
         PageLayout,
         PageTables,
         PdfClassification,
+        PptxStructure,
         Row,
         Table,
         TextLine,
@@ -692,10 +693,7 @@ def test_page_geometry_getters_are_exactly_the_four_read_only_fields() -> None:
     domain = {0, 90, 180, 270}
     seen: set[int] = set()
     for kind in sorted(ENGINES_CORPUS):
-        try:
-            entries = page_geometry(data=ENGINES_CORPUS[kind])
-        except ValueError:
-            continue  # the ppsx alias: the pinned refusal, no entries
+        entries = page_geometry(data=ENGINES_CORPUS[kind])
         for geometry in entries:
             if geometry is not None:
                 assert geometry.rotation in domain, kind
@@ -729,6 +727,8 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
             "comments",
             "unreadable_parts",
             "entries_truncated",
+            "text_truncated",
+            "has_macros",
         ],
         "DocxBlock": [
             "index",
@@ -758,6 +758,51 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
             "inline",
             "decorative",
         ],
+        "PptxStructure": [
+            "slides",
+            "has_macros",
+            "unreadable_parts",
+            "entries_truncated",
+            "text_truncated",
+        ],
+        "PptxSlide": ["index", "name", "hidden", "shapes", "notes", "comments", "damage"],
+        "PptxShape": [
+            "index",
+            "parent",
+            "id",
+            "kind",
+            "name",
+            "paragraphs",
+            "alt_text",
+            "placeholder",
+            "placeholder_index",
+            "table",
+            "image",
+            "link",
+        ],
+        "PptxParagraph": [
+            "kind",
+            "level",
+            "text",
+            "list_format",
+            "start_number",
+            "marker",
+            "links",
+        ],
+        "PptxTable": ["rows", "cols", "first_row_header", "last_row_header", "cells"],
+        "PptxCell": [
+            "row",
+            "col",
+            "text",
+            "row_span",
+            "col_span",
+            "h_merge",
+            "v_merge",
+            "links",
+        ],
+        "PptxLink": ["text", "href", "anchor", "tooltip"],
+        "PptxImage": ["relationship_id", "file_ext", "link_target"],
+        "PptxComment": ["author", "text"],
         "XlsxStructure": [
             "sheets",
             "chartsheets",
@@ -892,6 +937,7 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
         generate_docx_structure,
         generate_html_structure,
         generate_msg_structure,
+        generate_pptx_structure,
         generate_xlsx_shared_text,
         generate_xlsx_structure,
     )
@@ -901,11 +947,14 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
     xlsx_with_comment = document_structure(data=generate_xlsx_shared_text("hi", 1)).payload
     html = document_structure(data=generate_html_structure()).payload
     msg = document_structure(data=generate_msg_structure()).payload
+    pptx = document_structure(data=generate_pptx_structure()).payload
     assert isinstance(msg, MsgStructure), "the .msg fixture serves the msg payload"
+    assert isinstance(pptx, PptxStructure), "the pptx fixture serves the pptx payload"
     live_classes = {
         "DocumentStructure": DocumentStructure,
         "DocxStructure": DocxStructure,
         "XlsxStructure": XlsxStructure,
+        "PptxStructure": PptxStructure,
         "HtmlStructure": HtmlStructure,
         "DocxBlock": type(docx.blocks[0]),
         "XlsxSheet": type(xlsx.sheets[0]),
@@ -917,6 +966,14 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
         "MsgStructure": MsgStructure,
         "MsgPerson": type(msg.sender),
         "MsgAttachment": type(msg.attachments[0]),
+        "PptxSlide": type(pptx.slides[0]),
+        "PptxShape": type(pptx.slides[0].shapes[0]),
+        "PptxParagraph": type(pptx.slides[0].shapes[0].paragraphs[0]),
+        "PptxComment": type(pptx.slides[0].comments[0]),
+        "PptxTable": type(pptx.slides[0].shapes[4].table),
+        "PptxCell": type(pptx.slides[0].shapes[4].table.cells[0]),
+        "PptxLink": type(pptx.slides[0].shapes[1].paragraphs[2].links[0]),
+        "PptxImage": type(pptx.slides[0].shapes[3].image),
     }
     for name, fields in field_lists.items():
         live_class = live_classes.get(name)

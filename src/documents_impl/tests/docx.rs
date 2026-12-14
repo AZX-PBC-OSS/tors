@@ -244,23 +244,26 @@ fn the_lazy_column_start_index_matches_the_eager_scan() {
             budgets.push(cell_count - 1);
         }
         for budget in budgets {
-            let (mut eager_budget, mut lazy_budget) = (budget, budget);
-            let (mut eager_truncated, mut lazy_truncated) = (false, false);
+            let (mut eager_budget, mut eager_truncated) = (budget, false);
             let eager = table_structure_eager(table, &mut eager_budget, &mut eager_truncated);
-            let lazy = docx_prose::table_structure_budgeted(
-                table,
-                None,
-                &mut lazy_budget,
-                &mut lazy_truncated,
-            );
+            let mut lazy_budget = StructureBudget::with_ceilings(budget, usize::MAX);
+            let lazy = docx_prose::table_structure_budgeted(table, None, None, &mut lazy_budget);
             // Cells first: on the wide-grid cases a whole-`DocxTable`
             // mismatch buries the differing cell under thousands of
             // identical `col_widths_twips`. The whole-struct assert
             // still follows, so the grid metadata stays compared.
             assert_eq!(eager.cells, lazy.cells, "budget {budget} cells");
             assert_eq!(eager, lazy, "budget {budget} grid metadata");
-            assert_eq!(eager_budget, lazy_budget, "budget {budget} remainder");
-            assert_eq!(eager_truncated, lazy_truncated, "budget {budget} truncated");
+            assert_eq!(
+                budget - lazy.cells.len(),
+                eager_budget,
+                "budget {budget} remainder: each admitted cell spends one entry"
+            );
+            assert_eq!(
+                lazy_budget.entries_truncated(),
+                eager_truncated,
+                "budget {budget} truncated"
+            );
         }
     }
 }
@@ -276,18 +279,16 @@ fn the_budgeted_grid_walk_stops_at_zero_and_spends_one_per_cell() {
             vec![(None, Some(MergeType::Continue)), (None, None)],
         ],
     );
-    let mut budget = 0;
-    let mut truncated = false;
-    let grid = docx_prose::table_structure_budgeted(&table, None, &mut budget, &mut truncated);
+    let mut budget = StructureBudget::with_ceilings(0, usize::MAX);
+    let grid = docx_prose::table_structure_budgeted(&table, None, None, &mut budget);
     assert_eq!(grid.cells, []);
     assert!(
-        truncated,
+        budget.entries_truncated(),
         "a non-empty table stopped at budget 0 is truncated"
     );
 
-    let mut budget = 1;
-    let mut truncated = false;
-    let grid = docx_prose::table_structure_budgeted(&table, None, &mut budget, &mut truncated);
+    let mut budget = StructureBudget::with_ceilings(1, usize::MAX);
+    let grid = docx_prose::table_structure_budgeted(&table, None, None, &mut budget);
     assert_eq!(grid.cells.len(), 1);
     assert_eq!(
         grid.cells[0],
@@ -299,19 +300,20 @@ fn the_budgeted_grid_walk_stops_at_zero_and_spends_one_per_cell() {
             col_span: 1
         }
     );
-    assert!(truncated);
+    assert!(budget.entries_truncated());
 
-    let mut budget = 4;
-    let mut truncated = false;
-    let grid = docx_prose::table_structure_budgeted(&table, None, &mut budget, &mut truncated);
+    let mut budget = StructureBudget::with_ceilings(4, usize::MAX);
+    let grid = docx_prose::table_structure_budgeted(&table, None, None, &mut budget);
     assert_eq!(grid.cells.len(), 4);
     assert_eq!(grid.cells[0].row_span, 2);
     assert_eq!(
         grid.cells[2].row_span, 1,
         "the Continue cell is its own span-1 entry"
     );
-    assert_eq!(budget, 0);
-    assert!(!truncated, "the exact fit is not truncated");
+    assert!(
+        !budget.entries_truncated(),
+        "the exact fit is not truncated"
+    );
 }
 
 #[test]

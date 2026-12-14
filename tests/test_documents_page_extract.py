@@ -25,7 +25,6 @@ import pytest
 from documents_gates import (
     BOX_TOL,
     FORMAT_NAMES,
-    REFUSES_ON_THE_GEOMETRY_LANE,
     assert_box_near,
 )
 
@@ -637,10 +636,17 @@ class TestPageTables:
         single-flow kinds, page_tables' entry count equals
         page_geometry's equals page_layout's — one geometry lane, three
         surfaces."""
-        for kind in ("docx_rich", "docm_rich", "pptx_rich", "xlsx", "xlsm", "csv_rich", "rtf"):
+        for kind in (
+            "docx_rich",
+            "docm_rich",
+            "pptx_rich",
+            "ppsx_rich",
+            "xlsx",
+            "xlsm",
+            "csv_rich",
+            "rtf",
+        ):
             data = ENGINES_CORPUS[kind]
-            if kind in REFUSES_ON_THE_GEOMETRY_LANE:
-                continue
             tables_entries = page_tables(data=data)
             assert len(tables_entries) == len(page_geometry(data=data)), kind
             assert len(tables_entries) == len(page_layout(data=data)), kind

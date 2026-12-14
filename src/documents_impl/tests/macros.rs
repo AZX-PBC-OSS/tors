@@ -1569,6 +1569,50 @@ fn corrupt_ole_header_uses_lane_neutral_guard_refusal() {
     assert!(!message.contains("MAPI"), "{message}");
 }
 
+#[test]
+fn central_only_strong_encryption_and_local_name_mismatch_are_refused_on_both_macro_lanes() {
+    // (a) Central-only strong encryption (0x40 in the central record, 0 in the
+    // local header): both `has_macros` and `has_macros_reader` must refuse
+    // naming the unreadable part instead of reading clear bytes.
+    let mut strong_central = docx_with(&[]);
+    let cd = strong_central
+        .windows(4)
+        .position(|window| window == ZIP_CENTRAL_SIG)
+        .expect("central record for [Content_Types].xml");
+    strong_central[cd + 8..cd + 10].copy_from_slice(&0x0040u16.to_le_bytes());
+
+    // (b) Local/central name disagreement: local header renamed to
+    // `[content_Types].xml` while the central directory names `[Content_Types].xml`.
+    let mut name_mismatch = docx_with(&[]);
+    assert_eq!(&name_mismatch[30..49], b"[Content_Types].xml");
+    name_mismatch[31] = b'c';
+
+    for (label, package) in [
+        ("central-only strong encryption", strong_central),
+        ("local/central name mismatch", name_mismatch),
+    ] {
+        match has_macros(&package) {
+            Err(DocumentError::Convert(msg)) => {
+                assert!(
+                    msg.contains("[Content_Types].xml"),
+                    "{label} (slice): {msg}"
+                );
+            }
+            other => panic!("{label} (slice) surfaced as {other:?}"),
+        }
+        let len = package.len() as u64;
+        match has_macros_reader(&mut std::io::Cursor::new(package), len) {
+            Err(DocumentError::Convert(msg)) => {
+                assert!(
+                    msg.contains("[Content_Types].xml"),
+                    "{label} (reader): {msg}"
+                );
+            }
+            other => panic!("{label} (reader) surfaced as {other:?}"),
+        }
+    }
+}
+
 /// Build a valid CFB v3 container whose root storage holds `storage_count`
 /// sub-storages (`s00000` .. `sNNNNN`) linked as a right-leaning degenerate
 /// sibling spine, each containing a `PROJECT` stream. When `with_trailing_vba`

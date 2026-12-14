@@ -11,36 +11,62 @@ use anydoc::Format;
 
 use crate::bounded_io::read_bounded_into;
 use crate::zip_audit::{
-    self, BoundedPart, ZIP_CENTRAL_SIG, ZIP_EOCD_SIG, ZIP_LOCAL_HEADER_SIG, ZipAuditError, ZipPart,
-    ZipWindow, first_eocd_zip_parts, is_ole_container, read_zip_part_bounded,
-    read_zip_part_from_seekable,
+    self, BoundedPart, ZIP_CENTRAL_SIG, ZIP_EOCD_SIG, ZIP_LOCAL_HEADER_SIG, ZipAuditError,
+    ZipAuditLimits, ZipPart, ZipWindow, first_eocd_zip_parts, is_ole_container,
+    read_zip_part_bounded, read_zip_part_from_seekable,
 };
 
 use super::DocumentError::Convert;
-use super::{DocumentError, Kind, OXIDE_MAX_TOTAL_DECOMPRESSED};
+use super::{DocumentError, Kind};
 
 /// The oxide lane's decompression audit, run on every office container before
 /// [`office_oxide::Document::from_reader`] sees it: refuse any ZIP container
-/// whose parts declare or actually inflate past [`OXIDE_MAX_TOTAL_DECOMPRESSED`]
-/// (512 MiB across all parts, deliberately stricter than `office_oxide`'s own
-/// 2 GiB package-wide account and composing with its 512 MiB per-part and
-/// inflate-ratio caps).
+/// that breaks [`ZipAuditLimits::DEFAULT`] (100,000 entries, 128 MiB for one
+/// part, 512 MiB across all parts, and a 1,000x inflation ratio above a 16 MiB
+/// floor), whether the breach shows in the declared sizes or only in the bytes
+/// actually inflated.
 ///
 /// Legacy OLE/CFB containers (`doc`/`xls`/`ppt`) are skipped here via
 /// [`is_ole_container`] because `office_oxide` reads them through its own CFB
 /// reader, whose sector addressing is bounded by input length. All EOCD
-/// resolution and two-stage inflation-audit mechanics live in
-/// [`crate::zip_audit::audit_container_within`]; this wrapper maps its neutral
-/// [`ZipAuditError`] variants onto the lane's user-facing refusals through
-/// [`audit_refusal`].
+/// resolution and audit mechanics live in
+/// [`crate::zip_audit::audit_container_with_limits`]; this wrapper maps its
+/// neutral [`ZipAuditError`] variants onto the lane's user-facing refusals
+/// through [`audit_refusal`].
 pub(super) fn audit_oxide_container(bytes: &[u8]) -> Result<(), DocumentError> {
-    audit_oxide_container_within(bytes, OXIDE_MAX_TOTAL_DECOMPRESSED)
+    if is_ole_container(bytes) {
+        return Ok(());
+    }
+    audit_in_lane(bytes, AuditLane::Oxide)
 }
 
-/// [`audit_oxide_container`] against an explicit total-inflate ceiling.
-/// Production always passes [`OXIDE_MAX_TOTAL_DECOMPRESSED`]; the tests
-/// drive fixture-scale ceilings so the remaining-budget arithmetic runs
-/// over real containers instead of 512 MiB of inflated bytes.
+/// The anydoc lane's audit, run before `anydoc::to_markdown_bytes` sees a ZIP
+/// container.
+///
+/// Same audit, same limits, different vocabulary: anydoc's own package limits
+/// are these numbers, and its `"resource limit exceeded (max_entry_count)"`
+/// wording is what callers' assertions grew on before the seam audited this
+/// lane, so a seam refusal keeps it. Unlike [`audit_oxide_container`], this
+/// wrapper does NOT skip OLE/CFB magic: `anydoc` opens DOCX/PPTX/ODF/EPUB
+/// through `zip::ZipArchive`, which tolerates a prepended CFB header. The
+/// caller gates on [`Kind::is_zip_container`] and excludes only legacy OLE
+/// workbooks (`Kind::Excel` with OLE magic, which `anydoc` routes to its BIFF
+/// reader instead of `zip::ZipArchive`).
+pub(super) fn audit_anydoc_container(bytes: &[u8]) -> Result<(), DocumentError> {
+    audit_in_lane(bytes, AuditLane::Anydoc)
+}
+
+fn audit_in_lane(bytes: &[u8], lane: AuditLane) -> Result<(), DocumentError> {
+    zip_audit::audit_container_with_limits(bytes, &ZipAuditLimits::DEFAULT)
+        .map_err(|err| audit_refusal(err, lane))
+}
+
+/// [`audit_oxide_container`] against an explicit total-inflate ceiling, every
+/// other limit at its default. Production always audits under
+/// [`ZipAuditLimits::DEFAULT`]; the unit tests drive fixture-scale ceilings
+/// through this so the remaining-budget arithmetic runs over real containers
+/// instead of 512 MiB of inflated bytes.
+#[cfg(test)]
 pub(super) fn audit_oxide_container_within(
     bytes: &[u8],
     ceiling: u64,
@@ -48,62 +74,170 @@ pub(super) fn audit_oxide_container_within(
     if is_ole_container(bytes) {
         return Ok(());
     }
-    zip_audit::audit_container_within(bytes, ceiling).map_err(audit_refusal)
+    zip_audit::audit_container_within(bytes, ceiling)
+        .map_err(|err| audit_refusal(err, AuditLane::Oxide))
+}
+
+/// The lane vocabulary an audit refusal is worded in.
+#[derive(Clone, Copy)]
+enum AuditLane {
+    Oxide,
+    Anydoc,
+}
+
+impl AuditLane {
+    fn name(self) -> &'static str {
+        match self {
+            AuditLane::Oxide => "office_oxide",
+            AuditLane::Anydoc => "anydoc",
+        }
+    }
+
+    /// One limit refusal. The oxide lane names its own ceiling in prose; the
+    /// anydoc lane keeps that engine's pinned `resource limit exceeded
+    /// ({limit})` vocabulary (its limit names are anydoc's own: these audit
+    /// limits are its package limits, and its callers already assert on them).
+    fn limit(self, phrase: &str, limit: &'static str, detail: String) -> String {
+        match self {
+            AuditLane::Oxide => format!("office_oxide: {phrase}: {detail}"),
+            AuditLane::Anydoc => format!("anydoc: resource limit exceeded ({limit}): {detail}"),
+        }
+    }
 }
 
 /// The lane's wording for an audit refusal. The exact strings are pinned on
 /// both sides (the Rust tests and the payload suite's `pytest.raises` match), so
 /// they live here, next to the lane that raises them, and never in the neutral
 /// mechanics.
-fn audit_refusal(err: ZipAuditError) -> DocumentError {
+fn audit_refusal(err: ZipAuditError, lane: AuditLane) -> DocumentError {
+    let lane_said = |detail: String| format!("{}: {detail}", lane.name());
     Convert(match err {
+        ZipAuditError::TooManyEntries { entries, ceiling } => lane.limit(
+            "entry limit exceeded",
+            "max_entry_count",
+            format!(
+                "the container's zip directory holds {entries} entries, over this lane's \
+                 {ceiling}-entry ceiling for one container"
+            ),
+        ),
+        ZipAuditError::DeclaredPart {
+            part,
+            part_declared,
+            ceiling,
+        } => lane.limit(
+            "decompression limit exceeded",
+            "max_entry_bytes",
+            format!(
+                "part '{}' declares {part_declared} uncompressed bytes, over this lane's \
+                 {ceiling}-byte ceiling for one part of a container",
+                String::from_utf8_lossy(&part),
+            ),
+        ),
         ZipAuditError::DeclaredTotal {
             part,
             part_declared,
             declared_total,
             ceiling,
-        } => format!(
-            "office_oxide: decompression limit exceeded: part '{}' declares {} uncompressed \
-             bytes ({} across all parts), over this lane's {}-byte total ceiling across all \
-             parts of one container (stricter than office_oxide's 2 GiB package-wide account)",
-            String::from_utf8_lossy(&part),
-            part_declared,
-            declared_total,
+        } => lane.limit(
+            "decompression limit exceeded",
+            "max_total_bytes",
+            format!(
+                "part '{}' declares {part_declared} uncompressed bytes ({declared_total} across \
+                 all parts), over this lane's {ceiling}-byte total ceiling across all parts of one \
+                 container",
+                String::from_utf8_lossy(&part),
+            ),
+        ),
+        ZipAuditError::InflatedPart {
+            part,
+            part_inflated,
             ceiling,
+        } => lane.limit(
+            "decompression limit exceeded",
+            "max_entry_bytes",
+            format!(
+                "part '{}' inflates to {part_inflated} bytes, over this lane's {ceiling}-byte \
+                 ceiling for one part of a container (a declared size does not bound what a part \
+                 inflates to)",
+                String::from_utf8_lossy(&part),
+            ),
         ),
         ZipAuditError::InflatedTotal {
             ceiling,
             declared_total,
-        } => format!(
-            "office_oxide: decompression limit exceeded: the container's parts inflate past \
-             this lane's {}-byte ceiling across all parts while their declared sizes sum to \
-             only {} (a declared size does not bound what a part inflates to)",
-            ceiling, declared_total,
+        } => lane.limit(
+            "decompression limit exceeded",
+            "max_total_bytes",
+            format!(
+                "the container's parts inflate past this lane's {ceiling}-byte ceiling across all \
+                 parts while their declared sizes sum to only {declared_total} (a declared size \
+                 does not bound what a part inflates to)"
+            ),
         ),
-        ZipAuditError::DirectoryUnparsed { why } => format!(
-            "office_oxide: the container's zip directory did not parse under this lane's \
-             decompression audit: {why}"
+        ZipAuditError::DeclaredRatio {
+            part,
+            declared,
+            compressed,
+        } => lane.limit(
+            "decompression limit exceeded",
+            "max_entry_bytes",
+            format!(
+                "part '{}' declares {declared} uncompressed bytes from only {compressed} \
+                 compressed: past the inflation ratio this lane admits above its floor",
+                String::from_utf8_lossy(&part),
+            ),
         ),
-        ZipAuditError::EncryptedPart { part } => format!(
-            "office_oxide: part '{}' is encrypted: this lane audits the bytes it inflates and \
+        ZipAuditError::InflatedRatio {
+            part,
+            inflated,
+            consumed,
+        } => lane.limit(
+            "decompression limit exceeded",
+            "max_entry_bytes",
+            format!(
+                "part '{}' inflates to {inflated} bytes from only {consumed} compressed bytes: \
+                 past the inflation ratio this lane admits above its floor",
+                String::from_utf8_lossy(&part),
+            ),
+        ),
+        ZipAuditError::TruncatedPart { part } => lane_said(format!(
+            "part '{}' declares a compressed span running past the end of the container: the \
+             bytes the reader would inflate are not all there",
+            String::from_utf8_lossy(&part),
+        )),
+        ZipAuditError::LocalHeaderMismatch { part, field } => lane_said(format!(
+            "part '{}': the local file header's {field} disagrees with the central directory, so \
+             the reader and this audit would take different bytes for the part",
+            String::from_utf8_lossy(&part),
+        )),
+        ZipAuditError::StrongEncryption { part } => lane_said(format!(
+            "part '{}' asks for strong encryption: this lane audits the bytes it inflates and \
              cannot bound encrypted ones",
             String::from_utf8_lossy(&part),
-        ),
-        ZipAuditError::UnaddressableHeader { part } => format!(
-            "office_oxide: part '{}' names a local header this audit cannot address",
+        )),
+        ZipAuditError::DirectoryUnparsed { why } => lane_said(format!(
+            "the container's zip directory did not parse under this lane's decompression audit: \
+             {why}"
+        )),
+        ZipAuditError::EncryptedPart { part } => lane_said(format!(
+            "part '{}' is encrypted: this lane audits the bytes it inflates and cannot bound \
+             encrypted ones",
             String::from_utf8_lossy(&part),
-        ),
-        ZipAuditError::UnreadableLocalHeader { part } => format!(
-            "office_oxide: part '{}' has an unreadable local header: the audit cannot locate \
-             the bytes the reader will inflate",
+        )),
+        ZipAuditError::UnaddressableHeader { part } => lane_said(format!(
+            "part '{}' names a local header this audit cannot address",
             String::from_utf8_lossy(&part),
-        ),
-        ZipAuditError::UnsupportedCompressionMethod { part, method } => format!(
-            "office_oxide: part '{}' names compression method {}: this lane audits stored and \
-             deflated parts only, so the container is refused before it can inflate",
+        )),
+        ZipAuditError::UnreadableLocalHeader { part } => lane_said(format!(
+            "part '{}' has an unreadable local header: the audit cannot locate the bytes the \
+             reader will inflate",
             String::from_utf8_lossy(&part),
-            method,
-        ),
+        )),
+        ZipAuditError::UnsupportedCompressionMethod { part, method } => lane_said(format!(
+            "part '{}' names compression method {method}: this lane audits stored and deflated \
+             parts only, so the container is refused before it can inflate",
+            String::from_utf8_lossy(&part),
+        )),
     })
 }
 

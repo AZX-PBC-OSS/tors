@@ -390,18 +390,27 @@ The rules in brief:
   read bounded by the 512 MiB backstop, a memory-safety floor rather than a
   lane policy, not unbounded. What the ceiling bounds is the bytes handed
   in, never the bytes they inflate to; the inflated side is bounded one
-  lane deep. anydoc caps decompression engine-side (128 MiB per entry,
-  512 MiB total across entries). The oxide lane runs a decompression audit
-  at the seam before its engine parses anything: a container whose parts
-  inflate past 512 MiB in total (declared sizes summed, then the parts
-  themselves re-inflated under a hard bound of one byte past what the
-  earlier parts left of that 512 MiB, so a lying header cannot get past it
-  and no part inflates a second ceiling's worth) is refused with
-  `ValueError` naming the ceiling, and office_oxide's own 512 MiB per-part
-  cap stands underneath it, alongside its package-wide, inflate-ratio,
-  nesting, and truncate-with-notice text budgets. Conversion has no further
-  tors-level output-size cap; `document_structure` separately bounds entry
-  counts and XLSX emitted cell text as described below.
+  lane deep. Both office lanes share one container audit at the seam,
+  run before either engine parses anything: 100,000 entries, 128 MiB for
+  any one part, 512 MiB across all parts, and a 1,000x inflate ratio
+  above a 16 MiB floor. The declared pass checks the entry count, every
+  part's declared size against the per-part ceiling, their sum against
+  the total ceiling, the declared ratio, and that each part's local file
+  header agrees with its central-directory record on the file name, the
+  compression method, and the encryption flag; a declared span running
+  past the end of the input is refused rather than clamped. The actual
+  pass does not trust declared sizes: the parts are re-inflated under a
+  hard bound of one byte past what the earlier parts left of the total,
+  through one reused 64 KiB buffer, measuring the compressed bytes
+  actually consumed for the ratio. A refusal is a `ValueError` naming the
+  ceiling; on the anydoc lane it keeps that engine's own
+  `resource limit exceeded (max_entry_count | max_entry_bytes |
+  max_total_bytes)` vocabulary. office_oxide's own package-wide account,
+  inflate-ratio floor, nesting, and truncate-with-notice text budgets
+  stand underneath it, and the structure lane opens the package under the
+  same entry/part/total numbers with lazy pictures. Conversion has no
+  further tors-level output-size cap; `document_structure` separately
+  bounds entry counts and emitted text as described below.
 - Errors: `OSError` for a missing/unreadable file (the matched subclass, e.g.
   `IsADirectoryError` on a directory, `FileNotFoundError` for a missing path);
   `ValueError` for an unknown format name, an undetectable file, an unusable
@@ -478,7 +487,7 @@ its engine cannot read, never a silent fallback:
 | html / htm | html-to-markdown-rs 3.19.1 | `ValueError` | `ValueError` |
 | doc / docx (incl. `docm`) | anydoc 0.2.5 | office_oxide 0.1.17 | anydoc |
 | xls / xlsx (incl. `xlsm`) | anydoc | office_oxide | anydoc |
-| ppt / pptx (incl. `ppsx`) | anydoc | `ValueError` (ppsx) / office_oxide (pptx) | anydoc |
+| ppt / pptx (incl. `ppsx`) | anydoc | office_oxide | anydoc |
 | rtf | anydoc | `ValueError` | anydoc |
 | odt / ods / odp | anydoc | `ValueError` | anydoc |
 | epub | anydoc | `ValueError` | anydoc |
@@ -486,10 +495,9 @@ its engine cannot read, never a silent fallback:
 | msg | the crate's own MS-OXMSG reader | `ValueError` | `ValueError` |
 
 `xlsb` is absent on purpose: the name routes the Excel kind, but genuine xlsb
-content (BIFF12 `.bin` sheets, not worksheet XML) is refused by both engines.
-`ppsx` converts on the auto/anydoc lane and is refused by office_oxide, which
-checks the presentation content type. Both refusals are typed errors pinned in
-the suite.
+content (BIFF12 `.bin` sheets, not worksheet XML) is refused by both engines
+with a typed error pinned in the suite. `ppsx` resolves as `pptx` and is served
+on both lanes (`anydoc` and `office_oxide`).
 
 The PDF-only family's row is a capability refusal, not a format one:
 PDF+anydoc converts (`to_markdown`/`to_text` with `backend="anydoc"`), but
@@ -514,13 +522,15 @@ cannot read at all. `backend="oxide"` exists so a pipeline can diff the two
 engines' output on its own corpus; office_oxide's one measured win is exact
 entity text (no `&`-escaping, which anydoc does and the plain-text strip
 normalizes back). The opt-in lane carries its own bounds: the 32 MiB input
-ceiling (or the caller's `max_bytes=`), office_oxide's 512 MiB per-part
-cap, and the seam's decompression audit refusing any container whose parts
-inflate past 512 MiB in total (declared sizes summed first, then the parts
-re-inflated under a hard remaining-budget bound of one byte past what the
-earlier parts left, so a lying header cannot get past it and the audit
-never inflates a second ceiling's worth), the multi-part shape every
-per-part cap alone slips under.
+ceiling (or the caller's `max_bytes=`), and the seam's container audit that
+both office lanes share — 100,000 entries, 128 MiB for one part, 512 MiB
+across all parts, and a 1,000x inflate ratio above a 16 MiB floor, checked
+on the declared sizes first and then on the bytes the parts actually
+produce (re-inflated under a hard remaining-budget bound of one byte past
+what the earlier parts left, so a lying header cannot get past it).
+office_oxide's own package/ratio/nesting bounds stand underneath, and the
+structure lane opens the package under the seam's own entry, per-part, and
+package numbers with lazy pictures.
 
 No engine already in the dependency tree reads MS-OXMSG. Standalone
 third-party crates exist (`msg_parser` for MS-OXMSG and `compressed-rtf` for
@@ -707,10 +717,8 @@ Office sizes are honest per unit: docx sections read the RAW declared size
 (twips ÷ 20 — a margins-only section is `None`, never a fabricated Letter),
 pptx the raw deck-wide slide size (EMU ÷ 12700.0, `None` everywhere when
 undeclared), xlsx all-`None` (a worksheet is an unbounded grid, not a page),
-legacy doc/xls/ppt all-`None` at the converter's section count. `ppsx` is
-disclosed as its typed refusal here too: the alias resolves onto the pptx
-kind and office_oxide's content-type check refuses the slideshow package
-(the same `ValueError` the conversion lane raises). With otherwise valid
+legacy doc/xls/ppt all-`None` at the converter's section count. `ppsx` resolves
+as `pptx` and is served on both lanes (`page_geometry` included). With otherwise valid
 arguments, the no-geometry row runs no engine and answers the same `[None]`
 on every backend, `anydoc` included — nothing is silently fallen back, so
 there is no capability refusal. The `password=` and `max_pages=` applicability
@@ -1053,7 +1061,8 @@ chars; the whole-span box is the span's own, never the union.
 
 `document_structure` is the third capability table's surface: one report
 whose resolved `format` discriminates and whose `payload` is exactly one of
-`DocxStructure` / `XlsxStructure` / `HtmlStructure` / `MsgStructure` (narrow
+`DocxStructure` / `XlsxStructure` / `PptxStructure` / `HtmlStructure` /
+`MsgStructure` (narrow
 with `isinstance(report.payload, ...)`). It answers a different question from
 everything above — not "how do I render this document" and not "where is
 its content on a page", but **who can parse structure at all**: which
@@ -1062,13 +1071,13 @@ values, sheet bounds) as their own engines see it.
 
 | format | structure surface | engine | note |
 |---|---|---|---|
-| docx (incl. `docm`) | `DocxStructure` — blocks, sections, tables, links, images | office_oxide (raw layer, `as_docx`) | the ladder's convention rung is a markdown superset (below) |
+| docx (incl. `docm`) | `DocxStructure` — blocks, sections, tables, links, images, `has_macros` | office_oxide (raw layer, `as_docx`) | the ladder's convention rung is a markdown superset (below) |
 | xlsx (incl. `xlsm`, ZIP) | `XlsxStructure` — sheets, used ranges, typed cells, formulas, merges, defined names | office_oxide (raw layer, `as_xlsx`) | hidden and macro sheets served; chart/dialog tabs named in `chartsheets` |
+| pptx (incl. `ppsx`) | `PptxStructure` — slides, flattened shapes, paragraphs, tables, notes, comments, picture metadata | office_oxide (raw layer, `as_pptx`) | shape geometry is `page_geometry`'s answer; image bytes never cross the surface; `ppsx` resolves as `pptx` and is served identically on both lanes |
 | html / htm / xhtml | `HtmlStructure` — the node array (the nine kinds), link annotations, table grids | html-to-markdown-rs (the conversion lane's own parse + structure collector) | the conversion output is discarded; the surface returns structure only |
 | msg | `MsgStructure` — sender, To/Cc/Bcc, envelope fields, raw body parts, metadata-only attachments | the crate's own MS-OXMSG reader | SMTP preferred over X.500; `body_html` is `None` for an MS-OXRTFEX `\fromhtml1` message (v1 does not de-encapsulate it) |
 | pdf | refused | — | PDF's structure answer is already two surfaces: `page_layout` + `page_tables` |
 | doc / xls / ppt | refused | — | office_oxide's converter-internal IR is not a raw layer (the converter's structure is a rendering choice) |
-| pptx (incl. `ppsx`) | refused (v1) | raw layer reachable | "reachable, not built yet" — the message never claims impossibility |
 | rtf / odt / ods / odp / epub / csv | refused | — | no parse tree anywhere; the format converts fine ("no structure surface", never "unreadable") |
 
 The refusal families, in order: every refused format refuses on EVERY
@@ -1110,9 +1119,11 @@ The surface-wide laws:
   those are the anchors. A caller wanting office or PDF coordinates is on
   `page_geometry`/`page_tables`/`page_layout`.
 - **Loss is reported, never skipped.** `DocxStructure.unreadable_parts`,
+  `PptxStructure.unreadable_parts`, `PptxSlide.damage`,
   `XlsxStructure.unreadable_sheets`, `XlsxStructure.unreadable_parts`, and
   `XlsxSheet.damage` carry the raw layers' own cannot-parse and salvage
-  records (capped at `max_cell_chars` on XLSX); the intact parts are served.
+  records (capped at `max_cell_chars` on XLSX, and at 32,768 scalar values
+  per entry with a 100-entry list on DOCX/PPTX); the intact parts are served.
   In particular, when a workbook's `xl/styles.xml` is malformed and fails to
   parse, numeric date serials cannot be decoded and stay ordinary `"number"`
   cells, and `"xl/styles.xml"` is recorded in
@@ -1128,11 +1139,14 @@ The surface-wide laws:
   call instead of truncating, and its own list caps (2,048 recipients,
   2,048 attachments) raise `entries_truncated`.
 - **The office/html entry cap, truncate-with-marker.** `MAX_STRUCTURE_ENTRIES`
-  (200,000) bounds the office/html payload's entry lists in document order as
+  (200,000) bounds the DOCX/XLSX/PPTX/HTML entry lists in document order as
   ONE running budget that counts every materialized entry OBJECT: docx
-  blocks AND the table cells inside a table block, xlsx metadata entries
+  blocks, nested tables, table cells, links, images, section breaks, and
+  reported footnote/endnote/comment counts; xlsx metadata entries
   (worksheets, chartsheets, unreadable sheets, unreadable parts, defined
-  names, merged cells, hyperlinks, comments) AND cells, html nodes AND
+  names, merged cells, hyperlinks, comments) AND cells; pptx slides,
+  shapes, paragraphs, tables, cells, links, images, comments, notes, and
+  unreadable parts; html nodes AND
   the grid cells inside a table node — every emitted entry spends 1 from
   the same 200,000-entry cap. The walk stops building at zero remaining:
   the kept prefix stays in document order (parents-before-children holds
@@ -1148,7 +1162,18 @@ The surface-wide laws:
   everything by the time the cap applies — and it never refuses. The msg
   row's caps are its own (2,048 recipients, 2,048 attachments, 32
   `unreadable_parts`; see the loss law above).
-- **One text budget, truncate-with-marker.** XLSX text is additionally
+- **One text budget, truncate-with-marker.** Every DOCX, XLSX, and PPTX payload
+  keeps its emitted UTF-8 text inside `MAX_STRUCTURE_TEXT_BYTES` (64 MiB — twice the
+  default 32 MiB input ceiling) of cumulatively emitted text, and its
+  bounded metadata fields (names, style ids, hrefs, anchors, tooltips, alt
+  text, markers, unreadable-part names, damage notices) inside a
+  32,768-scalar-value per-field cap. Prose — `DocxBlock.text`,
+  `DocxCell.text`, `PptxParagraph.text`, `PptxCell.text`, the
+  `DocxLink.text`/`PptxLink.text` runs they carry, and a slide
+  comment's body — is bounded by
+  the cumulative budget alone: a legitimate long paragraph is never chopped,
+  while an entry whose text does not fit is omitted whole and sets BOTH
+  `text_truncated` and `entries_truncated`. XLSX text is additionally
   bounded on the payload side. `max_cell_chars` caps every file-controlled
   variable-length XLSX text field in Unicode scalar values on UTF-8
   codepoint boundaries with no ellipsis (`None` applies
@@ -1171,9 +1196,7 @@ The surface-wide laws:
   (`XlsxCell.value_truncated`), and cell formulas
   (`XlsxCell.formula_truncated`). All file-controlled variable-length text
   across the payload (including per-cell `number_format` strings)
-  additionally stays inside `MAX_XLSX_STRUCTURE_TEXT_BYTES` (64 MiB —
-  twice the default 32 MiB input ceiling) of cumulatively emitted UTF-8
-  text in two phases: bounded metadata first (defined names, chartsheet
+  additionally stays inside the shared 64 MiB budget in two phases: bounded metadata first (defined names, chartsheet
   names, unreadable-sheet names, unreadable-part names, then worksheet
   headers, merged ranges, hyperlinks, and comments), followed by cells in
   document order (charging value + formula + `number_format` bytes
@@ -1198,7 +1221,8 @@ The surface-wide laws:
   followers, never incremented for local `max_cell_chars` formula capping),
   and `XlsxSheet.comments_truncated` reports upstream or local comment-list
   omission.
-  A non-`None` `max_cell_chars` on a docx, html, or msg row is a `ValueError`;
+  A non-`None` `max_cell_chars` on a docx, pptx, html, or msg row is a
+  `ValueError`;
   the knob serves xlsx and is never silently ignored. A `bool`/non-`int`
   is a `TypeError` and a non-positive value a `ValueError`; type/negative-value
   marshalling runs under the GIL, while zero is refused core-side after the
@@ -1215,6 +1239,22 @@ The surface-wide laws:
 
 Per-format disclosures a consumer should read before relying on the fields:
 
+- **pptx shapes and links.** Shapes are flattened iteratively in preorder,
+  so `parent` is always `< index` and the tree is recoverable from the flat
+  list alone; group depth is bounded by the raw layer's own guard plus the
+  shared entry budget, never by a second arbitrary cap. `kind` is a closed
+  vocabulary (`shape | picture | group | table | graphic | connector |
+  ole_object`): a graphic frame whose content is flattened text (a chart,
+  a SmartArt diagram, or inline text) reports `graphic` with one plain
+  paragraph per line, and an unrecognised graphic also reports `graphic`
+  with no content. A paragraph is a `list_item` only when the file
+  declares a bullet or auto-number on it: one that inherits its bullet from
+  the placeholder reports `paragraph`, because the raw layer does not
+  resolve that inheritance and guessing it would be an opinion. Merge
+  continuation cells are emitted as their own cells (`h_merge`/`v_merge`
+  say so). A picture reports its relationship id, format, and any linked
+  target; its bytes are never exposed, and lazy parsing avoids eagerly
+  inflating and retaining them for this metadata-only payload.
 - **docx headings.** The ladder is direct `w:outlineLvl` → the
   stylesheet's `basedOn` chain → the `Heading1..9` style-ID convention →
   the style-NAME convention. Parity with `backend="oxide"` markdown holds

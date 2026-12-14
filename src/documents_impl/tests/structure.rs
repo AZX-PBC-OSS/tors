@@ -171,6 +171,137 @@ pub(super) fn structure_xlsx_fixture() -> Vec<u8> {
     ])
 }
 
+/// The structure surface's pptx fixture: two slides (the first named and
+/// carrying a title placeholder, a body with a bulleted paragraph, a
+/// hyperlinked run, a group holding a picture, and a 2x2 table with a
+/// gridSpan/merge cell; the second hidden), a notes part, a comments part
+/// with its author list, and a referenced slide whose part is malformed (the
+/// damage/unreadable shape).
+pub(super) fn structure_pptx_fixture() -> Vec<u8> {
+    const P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+    const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+    fn part(root: &str, body: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\"?>\
+<p:{root} xmlns:p=\"{P}\" xmlns:a=\"{A}\"><p:cSld><p:spTree><p:nvGrpSpPr/><p:grpSpPr/>\
+{body}</p:spTree></p:cSld></p:{root}>"
+        )
+    }
+    let title = "<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Title 1\" descr=\"title alt\">\
+<a:hlinkClick r:id=\"\" action=\"ppaction://hlinksldjump\"/></p:cNvPr>\
+<p:cNvSpPr/><p:nvPr><p:ph type=\"title\"/></p:nvPr></p:nvSpPr><p:spPr/>\
+<p:txBody><a:bodyPr/><a:p><a:r><a:t>Program Review</a:t></a:r></a:p></p:txBody></p:sp>";
+    let body = "<p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Body 1\"/>\
+<p:cNvSpPr/><p:nvPr><p:ph type=\"body\" idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr/>\
+<p:txBody><a:bodyPr/>\
+<a:p><a:pPr lvl=\"1\"><a:buChar char=\"\u{2022}\"/></a:pPr><a:r><a:t>first point</a:t></a:r></a:p>\
+<a:p><a:pPr><a:buAutoNum type=\"arabicPeriod\" startAt=\"3\"/></a:pPr><a:r><a:t>third</a:t></a:r></a:p>\
+<a:p><a:r><a:rPr><a:hlinkClick r:id=\"rId1\" tooltip=\"the guide\"/></a:rPr><a:t>handbook</a:t></a:r></a:p>\
+</p:txBody></p:sp>";
+    let group = "<p:grpSp><p:nvGrpSpPr><p:cNvPr id=\"4\" name=\"Group 1\"/><p:cNvGrpSpPr/><p:nvPr/>\
+</p:nvGrpSpPr><p:grpSpPr/>\
+<p:pic><p:nvPicPr><p:cNvPr id=\"5\" name=\"Picture 1\" descr=\"torque chart\"/>\
+<p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed=\"rId2\"/></p:blipFill></p:pic>\
+</p:grpSp>";
+    let table = "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"6\" name=\"Table 1\"/>\
+<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>\
+<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\">\
+<a:tbl><a:tblPr firstRow=\"1\" lastRow=\"0\"/><a:tblGrid><a:gridCol w=\"100\"/><a:gridCol w=\"100\"/></a:tblGrid>\
+<a:tr><a:tc gridSpan=\"2\" hMerge=\"1\"><a:txBody><a:bodyPr/><a:p><a:r><a:t>wide</a:t></a:r></a:p></a:txBody></a:tc></a:tr>\
+<a:tr><a:tc rowSpan=\"2\"><a:txBody><a:bodyPr/><a:p><a:r><a:t>span</a:t></a:r></a:p></a:txBody></a:tc>\
+<a:tc vMerge=\"1\"><a:txBody><a:bodyPr/><a:p><a:r><a:t>continued</a:t></a:r></a:p></a:txBody></a:tc></a:tr>\
+</a:tbl></a:graphicData></a:graphic></p:graphicFrame>";
+    let slide1 = format!(
+        "<?xml version=\"1.0\"?>\
+<p:sld xmlns:p=\"{P}\" xmlns:a=\"{A}\" xmlns:r=\"{R}\"><p:cSld name=\"Intro\"><p:spTree>\
+<p:nvGrpSpPr/><p:grpSpPr/>{title}{body}{group}{table}</p:spTree></p:cSld></p:sld>"
+    );
+    let slide2 = part(
+        "sld",
+        &format!(
+            "<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Title 1\"/>\
+<p:cNvSpPr/><p:nvPr><p:ph type=\"title\"/></p:nvPr></p:nvSpPr><p:spPr/>\
+<p:txBody><a:bodyPr/><a:p><a:r><a:t>{}</a:t></a:r></a:p></p:txBody></p:sp>",
+            "Closing"
+        ),
+    )
+    .replace("<p:sld ", "<p:sld show=\"0\" ");
+    let notes = part(
+        "notes",
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Notes\"/><p:cNvSpPr/><p:nvPr>\
+<p:ph type=\"body\" idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr/>\
+<p:txBody><a:bodyPr/><a:p><a:r><a:t>speaker cue</a:t></a:r></a:p></p:txBody></p:sp>",
+    );
+    let presentation = format!(
+        "<?xml version=\"1.0\"?>\
+<p:presentation xmlns:p=\"{P}\" xmlns:r=\"{R}\"><p:sldIdLst>\
+<p:sldId id=\"256\" r:id=\"rId1\"/><p:sldId id=\"257\" r:id=\"rId2\"/><p:sldId id=\"258\" r:id=\"rId3\"/>\
+</p:sldIdLst></p:presentation>"
+    );
+    let presentation_rels = format!(
+        "<?xml version=\"1.0\"?>\
+<Relationships xmlns=\"{REL}\">\
+<Relationship Id=\"rId1\" Type=\"{R}/slide\" Target=\"slides/slide1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"{R}/slide\" Target=\"slides/slide2.xml\"/>\
+<Relationship Id=\"rId3\" Type=\"{R}/slide\" Target=\"slides/slide3.xml\"/>\
+<Relationship Id=\"rId10\" Type=\"{R}/commentAuthors\" Target=\"commentAuthors.xml\"/>\
+<Relationship Id=\"rId11\" Type=\"http://schemas.microsoft.com/office/2006/relationships/vbaProject\" Target=\"vbaProject.bin\"/>\
+</Relationships>"
+    );
+    let slide1_rels = format!(
+        "<?xml version=\"1.0\"?>\
+<Relationships xmlns=\"{REL}\">\
+<Relationship Id=\"rId1\" Type=\"{R}/hyperlink\" Target=\"https://handbook.example.com/torque\" TargetMode=\"External\"/>\
+<Relationship Id=\"rId2\" Type=\"{R}/image\" Target=\"../media/image1.png\"/>\
+<Relationship Id=\"rId3\" Type=\"{R}/notesSlide\" Target=\"../notesSlides/notesSlide1.xml\"/>\
+<Relationship Id=\"rId4\" Type=\"{R}/comments\" Target=\"../comments/comment1.xml\"/>\
+</Relationships>"
+    );
+    let comments = format!(
+        "<?xml version=\"1.0\"?>\
+<p:cmLst xmlns:p=\"{P}\"><p:cm authorId=\"0\"><p:text>first remark</p:text></p:cm></p:cmLst>"
+    );
+    let authors = format!(
+        "<?xml version=\"1.0\"?>\
+<p:cmAuthorLst xmlns:p=\"{P}\"><p:cmAuthor id=\"0\" name=\"Alice\"/></p:cmAuthorLst>"
+    );
+    let content_types = "<?xml version=\"1.0\"?>\
+<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Default Extension=\"png\" ContentType=\"image/png\"/>\
+<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>\
+</Types>";
+    let root_rels = format!(
+        "<?xml version=\"1.0\"?>\
+<Relationships xmlns=\"{REL}\">\
+<Relationship Id=\"rId1\" Type=\"{R}/officeDocument\" Target=\"ppt/presentation.xml\"/>\
+</Relationships>"
+    );
+    zip_of(&[
+        ("[Content_Types].xml", content_types.as_bytes()),
+        ("_rels/.rels", root_rels.as_bytes()),
+        ("ppt/presentation.xml", presentation.as_bytes()),
+        (
+            "ppt/_rels/presentation.xml.rels",
+            presentation_rels.as_bytes(),
+        ),
+        ("ppt/slides/slide1.xml", slide1.as_bytes()),
+        ("ppt/slides/slide2.xml", slide2.as_bytes()),
+        ("ppt/slides/_rels/slide1.xml.rels", slide1_rels.as_bytes()),
+        // The referenced slide part is malformed: the slide keeps its place
+        // with `damage` set, and the part is reported unreadable.
+        ("ppt/slides/slide3.xml", b"<p:sld"),
+        ("ppt/notesSlides/notesSlide1.xml", notes.as_bytes()),
+        ("ppt/comments/comment1.xml", comments.as_bytes()),
+        ("ppt/commentAuthors.xml", authors.as_bytes()),
+        ("ppt/vbaProject.bin", b"macro-bytes"),
+        ("ppt/media/image1.png", b"png-bytes"),
+    ])
+}
+
 pub(super) fn structure_of(name: &str, bytes: &[u8]) -> StructureReport {
     document_structure(
         bytes.to_vec(),
@@ -244,9 +375,13 @@ fn the_structure_capability_table_is_total() {
             }
         }
         match structure_engine(Kind::Pptx, backend, b"") {
+            Ok(StructureLane::Pptx) => assert_ne!(backend, Backend::Anydoc),
             Err(DocumentError::Convert(what)) => {
-                assert!(what.contains("raw layer is reachable"), "{what}");
-                assert!(what.contains("not built yet"), "{what}");
+                assert_eq!(backend, Backend::Anydoc);
+                assert!(
+                    what.contains("cannot serve document_structure for pptx"),
+                    "{what}"
+                );
             }
             other => panic!("pptx x {backend:?}: {other:?}"),
         }
@@ -405,7 +540,6 @@ fn the_structure_probe_refuses_from_the_name_alone() {
     for (format, needle) in [
         ("pdf", "cannot serve pdf"),
         ("odt", "no structure surface exists for odt"),
-        ("pptx", "not built yet"),
         ("doc", "converter-internal IR"),
     ] {
         let err = probe_structure_capability(b"", None, Some(format), Backend::Auto)
@@ -721,6 +855,519 @@ fn the_docx_structure_payload_is_pinned() {
 }
 
 #[test]
+fn the_pptx_structure_payload_is_pinned() {
+    let report = structure_of("deck.pptx", &structure_pptx_fixture());
+    assert_eq!(report.format, "pptx");
+    let StructurePayload::Pptx(pptx) = report.payload else {
+        panic!("pptx payload expected");
+    };
+    assert!(pptx.has_macros, "the presentation names a vbaProject");
+    assert!(!pptx.entries_truncated);
+    assert!(!pptx.text_truncated);
+    // the malformed slide part is on record, never skipped silently
+    assert_eq!(pptx.unreadable_parts.len(), 1);
+    assert!(
+        pptx.unreadable_parts[0].contains("slide3.xml"),
+        "{:?}",
+        pptx.unreadable_parts
+    );
+
+    assert_eq!(pptx.slides.len(), 3);
+    let intro = &pptx.slides[0];
+    assert_eq!(intro.index, 0);
+    assert_eq!(intro.name.as_deref(), Some("Intro"));
+    assert!(!intro.hidden);
+    assert_eq!(intro.damage, None);
+    assert!(
+        pptx.slides[1].hidden,
+        "the second slide declares show=\"0\""
+    );
+    let damaged = &pptx.slides[2];
+    assert_eq!(damaged.index, 2);
+    assert!(
+        damaged.damage.is_some(),
+        "the malformed slide keeps its place with damage"
+    );
+
+    // The flattened shape list: preorder, with the group's picture child
+    // pointing back at it.
+    let shapes = &intro.shapes;
+    assert_eq!(shapes.len(), 5);
+    for (index, shape) in shapes.iter().enumerate() {
+        assert_eq!(shape.index, index);
+    }
+    assert_eq!(
+        (shapes[0].kind, shapes[0].id, shapes[0].parent),
+        ("shape", 2, None)
+    );
+    assert_eq!(shapes[0].name.as_deref(), Some("Title 1"));
+    assert_eq!(shapes[0].alt_text.as_deref(), Some("title alt"));
+    assert_eq!(shapes[0].placeholder.as_deref(), Some("title"));
+    let action = shapes[0].link.as_ref().expect("the title's click action");
+    assert_eq!(action.text, "");
+    assert_eq!(action.href, None);
+    assert_eq!(action.anchor.as_deref(), Some("ppaction://hlinksldjump"));
+    assert_eq!(shapes[0].paragraphs.len(), 1);
+    assert_eq!(shapes[0].paragraphs[0].kind, "paragraph");
+    assert_eq!(shapes[0].paragraphs[0].text, "Program Review");
+
+    // The body: bullet, auto-number (with its declared start), and a
+    // hyperlinked run reported on the paragraph that carries it.
+    let body = &shapes[1];
+    assert_eq!(body.placeholder.as_deref(), Some("body"));
+    assert_eq!(body.placeholder_index, Some(1));
+    let paragraphs = &body.paragraphs;
+    assert_eq!(paragraphs.len(), 3);
+    assert_eq!(paragraphs[0].kind, "list_item");
+    assert_eq!(paragraphs[0].level, 1);
+    assert_eq!(paragraphs[0].list_format, Some("char"));
+    assert_eq!(paragraphs[0].marker.as_deref(), Some("\u{2022}"));
+    assert_eq!(paragraphs[0].text, "first point");
+    assert_eq!(paragraphs[1].list_format, Some("auto_num"));
+    assert_eq!(paragraphs[1].start_number, Some(3));
+    assert_eq!(paragraphs[1].marker, None);
+    assert_eq!(paragraphs[2].kind, "paragraph");
+    assert_eq!(paragraphs[2].links.len(), 1);
+    assert_eq!(paragraphs[2].links[0].text, "handbook");
+    assert_eq!(
+        paragraphs[2].links[0].href.as_deref(),
+        Some("https://handbook.example.com/torque")
+    );
+    assert_eq!(paragraphs[2].links[0].anchor, None);
+    assert_eq!(paragraphs[2].links[0].tooltip.as_deref(), Some("the guide"));
+
+    // The group and its picture child: `parent` is the group's index, and
+    // the image is metadata only.
+    assert_eq!(shapes[2].kind, "group");
+    assert_eq!(shapes[3].kind, "picture");
+    assert_eq!(shapes[3].parent, Some(2));
+    assert_eq!(shapes[3].alt_text.as_deref(), Some("torque chart"));
+    let image = shapes[3]
+        .image
+        .as_ref()
+        .expect("the picture carries metadata");
+    assert_eq!(image.relationship_id.as_deref(), Some("rId2"));
+    assert_eq!(image.file_ext.as_deref(), Some("png"));
+    assert_eq!(image.link_target, None);
+
+    // The table: header flags verbatim, spans clamped, merge cells kept.
+    assert_eq!(shapes[4].kind, "table");
+    let table = shapes[4].table.as_ref().expect("the frame carries a table");
+    assert!(table.first_row_header);
+    assert!(!table.last_row_header);
+    assert_eq!((table.rows, table.cols), (2, 2));
+    let cells = &table.cells;
+    assert_eq!(cells.len(), 3);
+    assert_eq!((cells[0].row, cells[0].col, cells[0].col_span), (0, 0, 2));
+    assert!(cells[0].h_merge);
+    assert_eq!(cells[0].text, "wide");
+    assert_eq!((cells[1].row, cells[1].col, cells[1].row_span), (1, 0, 2));
+    assert_eq!(cells[1].text, "span");
+    assert_eq!((cells[2].row, cells[2].col), (1, 1));
+    assert!(cells[2].v_merge);
+    assert_eq!(cells[2].text, "continued");
+
+    // The notes and comments parts hang off the first slide.
+    assert_eq!(intro.notes.len(), 1);
+    assert_eq!(intro.notes[0].text, "speaker cue");
+    assert_eq!(intro.comments.len(), 1);
+    assert_eq!(intro.comments[0].author.as_deref(), Some("Alice"));
+    assert_eq!(intro.comments[0].text, "first remark");
+}
+
+#[test]
+fn the_docx_payload_reports_macros_and_capped_metadata() {
+    // A document whose paragraph names a 32,769-scalar style id: the field
+    // is capped at the shared 32,768-scalar ceiling and `text_truncated`
+    // says so. The style id is a metadata field, so the block itself is
+    // still emitted (unlike prose, which is never chopped).
+    const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let long_style = "S".repeat(32_769);
+    let document = format!(
+        "<?xml version=\"1.0\"?>\
+<w:document xmlns:w=\"{W}\" xmlns:r=\"{R}\"><w:body>\
+<w:p><w:pPr><w:pStyle w:val=\"{long_style}\"/></w:pPr><w:r><w:t>styled</w:t></w:r></w:p>\
+</w:body></w:document>"
+    );
+    let rels = "<?xml version=\"1.0\"?>\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+<Relationship Id=\"rId1\" Type=\"http://schemas.microsoft.com/office/2006/relationships/vbaProject\" Target=\"vbaProject.bin\"/>\
+</Relationships>";
+    let content_types = "<?xml version=\"1.0\"?>\
+<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>\
+</Types>";
+    let root_rels = format!(
+        "<?xml version=\"1.0\"?>\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+<Relationship Id=\"rId1\" Type=\"{R}/officeDocument\" Target=\"word/document.xml\"/>\
+</Relationships>"
+    );
+    let package = zip_of(&[
+        ("[Content_Types].xml", content_types.as_bytes()),
+        ("_rels/.rels", root_rels.as_bytes()),
+        ("word/document.xml", document.as_bytes()),
+        ("word/_rels/document.xml.rels", rels.as_bytes()),
+        // the vbaProject part itself is never opened by the structure lane;
+        // the relationship's presence is the signal
+        ("word/vbaProject.bin", b"\0macro-bytes".as_slice()),
+    ]);
+    let report = structure_of("macro.docm", &package);
+    let StructurePayload::Docx(docx) = report.payload else {
+        panic!("docx payload expected");
+    };
+    assert!(docx.has_macros, "the document part names a vbaProject");
+    assert!(docx.text_truncated);
+    assert!(!docx.entries_truncated, "a capped field omits no entry");
+    let style_id = docx.blocks[0]
+        .style_id
+        .as_deref()
+        .expect("the block carries its style id");
+    assert_eq!(style_id.chars().count(), 32_768);
+    assert_eq!(docx.blocks[0].text, "styled");
+}
+
+#[test]
+fn the_docx_payload_reports_upstream_omitted_unreadable_parts() {
+    // 101 distinct header parts, every one malformed: the raw layer reports
+    // the first 100 and its own omitted count says one was left out, which
+    // the payload turns into `entries_truncated` (silently dropping it was
+    // the pre-fix behaviour).
+    const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let sections = 101usize;
+    let mut body = String::new();
+    let mut rels = String::new();
+    for index in 0..sections {
+        body.push_str(&format!(
+            "<w:p><w:pPr><w:sectPr><w:headerReference w:type=\"default\" r:id=\"rId{index}\"/></w:sectPr></w:pPr></w:p>"
+        ));
+        rels.push_str(&format!(
+            "<Relationship Id=\"rId{index}\" Type=\"{R}/header\" Target=\"header{index}.xml\"/>"
+        ));
+    }
+    let document = format!(
+        "<?xml version=\"1.0\"?>\
+<w:document xmlns:w=\"{W}\" xmlns:r=\"{R}\"><w:body>{body}</w:body></w:document>"
+    );
+    let document_rels = format!(
+        "<?xml version=\"1.0\"?>\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{rels}</Relationships>"
+    );
+    let content_types = "<?xml version=\"1.0\"?>\
+<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>\
+</Types>";
+    let root_rels = format!(
+        "<?xml version=\"1.0\"?>\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+<Relationship Id=\"rId1\" Type=\"{R}/officeDocument\" Target=\"word/document.xml\"/>\
+</Relationships>"
+    );
+    let mut entries: Vec<(String, Vec<u8>)> = vec![
+        ("[Content_Types].xml".to_string(), content_types.into()),
+        ("_rels/.rels".to_string(), root_rels.into()),
+        ("word/document.xml".to_string(), document.into()),
+        (
+            "word/_rels/document.xml.rels".to_string(),
+            document_rels.into(),
+        ),
+    ];
+    for index in 0..sections {
+        entries.push((format!("word/header{index}.xml"), b"<w:hdr".to_vec()));
+    }
+    let refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(name, body)| (name.as_str(), body.as_slice()))
+        .collect();
+    let report = structure_of("headers.docx", &zip_of(&refs));
+    let StructurePayload::Docx(docx) = report.payload else {
+        panic!("docx payload expected");
+    };
+    assert_eq!(docx.unreadable_parts.len(), 100);
+    assert!(
+        docx.entries_truncated,
+        "the raw layer omitted an unreadable part; the payload must say so"
+    );
+}
+
+#[test]
+fn docx_note_counts_spend_the_shared_entry_budget() {
+    // One footnote, endnote, and comment each spend an entry before body
+    // blocks: 199,998 paragraphs plus those three notes crosses the 200,000
+    // boundary, so the last paragraph is the one omitted.
+    const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let document = format!(
+        "<?xml version=\"1.0\"?>\
+<w:document xmlns:w=\"{W}\" xmlns:r=\"{R}\"><w:body>\
+<w:p><w:r><w:footnoteReference w:id=\"1\"/><w:endnoteReference w:id=\"1\"/><w:commentReference w:id=\"1\"/></w:r></w:p>\
+{}</w:body></w:document>",
+        "<w:p></w:p>".repeat(199_997)
+    );
+    let rels = format!(
+        "<?xml version=\"1.0\"?>\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+<Relationship Id=\"rId1\" Type=\"{R}/footnotes\" Target=\"footnotes.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"{R}/endnotes\" Target=\"endnotes.xml\"/>\
+<Relationship Id=\"rId3\" Type=\"{R}/comments\" Target=\"comments.xml\"/>\
+</Relationships>"
+    );
+    let content_types = "<?xml version=\"1.0\"?>\
+<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>\
+<Override PartName=\"/word/footnotes.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml\"/>\
+<Override PartName=\"/word/endnotes.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml\"/>\
+<Override PartName=\"/word/comments.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml\"/>\
+</Types>";
+    let root_rels = format!(
+        "<?xml version=\"1.0\"?>\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+<Relationship Id=\"rId1\" Type=\"{R}/officeDocument\" Target=\"word/document.xml\"/>\
+</Relationships>"
+    );
+    let notes = format!(
+        "<?xml version=\"1.0\"?><w:footnotes xmlns:w=\"{W}\">\
+<w:footnote w:id=\"1\"><w:p><w:r><w:t>note</w:t></w:r></w:p></w:footnote></w:footnotes>"
+    );
+    let endnotes = notes
+        .replace("footnotes", "endnotes")
+        .replace("footnote", "endnote");
+    let comments = notes
+        .replace("footnotes", "comments")
+        .replace("footnote", "comment");
+    let package = zip_of(&[
+        ("[Content_Types].xml", content_types.as_bytes()),
+        ("_rels/.rels", root_rels.as_bytes()),
+        ("word/document.xml", document.as_bytes()),
+        ("word/_rels/document.xml.rels", rels.as_bytes()),
+        ("word/footnotes.xml", notes.as_bytes()),
+        ("word/endnotes.xml", endnotes.as_bytes()),
+        ("word/comments.xml", comments.as_bytes()),
+    ]);
+    let StructurePayload::Docx(docx) = structure_of("notes.docx", &package).payload else {
+        panic!("docx payload expected");
+    };
+    assert_eq!((docx.footnotes, docx.endnotes, docx.comments), (1, 1, 1));
+    assert_eq!(docx.blocks.len(), 199_997);
+    assert!(docx.entries_truncated);
+}
+
+#[test]
+fn the_payload_never_chops_prose_at_the_metadata_field_cap() {
+    // A 33,000-scalar paragraph and a 33,000-scalar hyperlink run sit just
+    // past the 32,768-scalar metadata field cap. Prose takes the cumulative
+    // text budget instead, so neither is shortened: the same characters a
+    // block reports must not arrive truncated in the link that carries them.
+    const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let long: String = "x".repeat(33_000);
+
+    let document = format!(
+        "<?xml version=\"1.0\"?>\
+<w:document xmlns:w=\"{W}\" xmlns:r=\"{R}\"><w:body>\
+<w:p><w:r><w:t>{long}</w:t></w:r></w:p>\
+<w:p><w:hyperlink r:id=\"rId1\"><w:r><w:t>{long}</w:t></w:r></w:hyperlink></w:p>\
+</w:body></w:document>"
+    );
+    let rels = format!(
+        "<?xml version=\"1.0\"?>\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+<Relationship Id=\"rId1\" Type=\"{R}/hyperlink\" Target=\"https://example.com/guide\" TargetMode=\"External\"/>\
+</Relationships>"
+    );
+    let content_types = "<?xml version=\"1.0\"?>\
+<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>\
+</Types>";
+    let root_rels = format!(
+        "<?xml version=\"1.0\"?>\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+<Relationship Id=\"rId1\" Type=\"{R}/officeDocument\" Target=\"word/document.xml\"/>\
+</Relationships>"
+    );
+    let package = zip_of(&[
+        ("[Content_Types].xml", content_types.as_bytes()),
+        ("_rels/.rels", root_rels.as_bytes()),
+        ("word/document.xml", document.as_bytes()),
+        ("word/_rels/document.xml.rels", rels.as_bytes()),
+    ]);
+    let StructurePayload::Docx(docx) = structure_of("prose.docx", &package).payload else {
+        panic!("docx payload expected");
+    };
+    assert_eq!(docx.blocks[0].text.chars().count(), 33_000);
+    assert_eq!(docx.blocks[1].text.chars().count(), 33_000);
+    assert_eq!(docx.blocks[1].links.len(), 1);
+    assert_eq!(
+        docx.blocks[1].links[0].text.chars().count(),
+        33_000,
+        "a link's text is prose, never chopped at the metadata field cap"
+    );
+    assert!(!docx.text_truncated, "prose was not shortened");
+    assert!(
+        !docx.entries_truncated,
+        "every entry fit the cumulative budget"
+    );
+
+    // The same law on the pptx builder: a paragraph run and a hyperlinked
+    // run past the field cap come through whole.
+    const P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+    const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    const REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+    let slide = format!(
+        "<?xml version=\"1.0\"?>\
+<p:sld xmlns:p=\"{P}\" xmlns:a=\"{A}\" xmlns:r=\"{R}\"><p:cSld><p:spTree>\
+<p:nvGrpSpPr/><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Body 1\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>\
+<p:spPr/><p:txBody><a:bodyPr/>\
+<a:p><a:r><a:t>{long}</a:t></a:r></a:p>\
+<a:p><a:r><a:rPr><a:hlinkClick r:id=\"rId1\"/></a:rPr><a:t>{long}</a:t></a:r></a:p>\
+</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+    );
+    let presentation = format!(
+        "<?xml version=\"1.0\"?>\
+<p:presentation xmlns:p=\"{P}\" xmlns:r=\"{R}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/></p:sldIdLst></p:presentation>"
+    );
+    let presentation_rels = format!(
+        "<?xml version=\"1.0\"?>\
+<Relationships xmlns=\"{REL}\">\
+<Relationship Id=\"rId1\" Type=\"{R}/slide\" Target=\"slides/slide1.xml\"/>\
+</Relationships>"
+    );
+    let slide_rels = format!(
+        "<?xml version=\"1.0\"?>\
+<Relationships xmlns=\"{REL}\">\
+<Relationship Id=\"rId1\" Type=\"{R}/hyperlink\" Target=\"https://example.com/guide\" TargetMode=\"External\"/>\
+</Relationships>"
+    );
+    let deck_content_types = "<?xml version=\"1.0\"?>\
+<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>\
+</Types>";
+    let deck_root_rels = format!(
+        "<?xml version=\"1.0\"?>\
+<Relationships xmlns=\"{REL}\">\
+<Relationship Id=\"rId1\" Type=\"{R}/officeDocument\" Target=\"ppt/presentation.xml\"/>\
+</Relationships>"
+    );
+    let deck = zip_of(&[
+        ("[Content_Types].xml", deck_content_types.as_bytes()),
+        ("_rels/.rels", deck_root_rels.as_bytes()),
+        ("ppt/presentation.xml", presentation.as_bytes()),
+        (
+            "ppt/_rels/presentation.xml.rels",
+            presentation_rels.as_bytes(),
+        ),
+        ("ppt/slides/slide1.xml", slide.as_bytes()),
+        ("ppt/slides/_rels/slide1.xml.rels", slide_rels.as_bytes()),
+    ]);
+    let StructurePayload::Pptx(pptx) = structure_of("prose.pptx", &deck).payload else {
+        panic!("pptx payload expected");
+    };
+    let shape = &pptx.slides[0].shapes[0];
+    assert_eq!(shape.paragraphs[0].text.chars().count(), 33_000);
+    assert_eq!(shape.paragraphs[1].links.len(), 1);
+    assert_eq!(
+        shape.paragraphs[1].links[0].text.chars().count(),
+        33_000,
+        "a pptx link's text is prose, never chopped at the metadata field cap"
+    );
+    assert!(!pptx.text_truncated);
+    assert!(!pptx.entries_truncated);
+}
+
+#[test]
+fn docx_structure_omits_prose_past_the_cumulative_text_budget() {
+    // The first paragraph spends the 64 MiB text budget exactly. The next
+    // paragraph cannot fit, so it is omitted whole and reports both losses.
+    let text = "x".repeat(MAX_STRUCTURE_TEXT_BYTES);
+    let document = format!(
+        "<?xml version=\"1.0\"?>\
+<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>\
+<w:p><w:r><w:t>{text}</w:t></w:r></w:p>\
+<w:p><w:r><w:t>later</w:t></w:r></w:p></w:body></w:document>"
+    );
+    let package = zip_of(&[
+        (
+            "[Content_Types].xml",
+            br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        ),
+        ("word/document.xml", document.as_bytes()),
+    ]);
+    let options = StructureOptions::default().with_max_bytes(package.len());
+    let report =
+        document_structure(package, Some("budget.docx"), None, Backend::Auto, &options).unwrap();
+    let StructurePayload::Docx(docx) = report.payload else {
+        panic!("docx payload expected");
+    };
+    assert_eq!(docx.blocks.len(), 1);
+    assert_eq!(docx.blocks[0].text.len(), MAX_STRUCTURE_TEXT_BYTES);
+    assert!(docx.entries_truncated);
+    assert!(docx.text_truncated);
+}
+
+#[test]
+fn pptx_structure_omits_prose_past_the_cumulative_text_budget() {
+    // The same shared budget on the PPTX builder: the first shape's paragraph
+    // fits exactly, while the second shape is omitted with its prose.
+    let text = "x".repeat(MAX_STRUCTURE_TEXT_BYTES);
+    let slide = format!(
+        "<?xml version=\"1.0\"?>\
+<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><p:cSld><p:spTree><p:nvGrpSpPr/><p:grpSpPr/>\
+<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>\
+<p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>later</a:t></a:r></a:p></p:txBody></p:sp>\
+</p:spTree></p:cSld></p:sld>"
+    );
+    let package = zip_of(&[
+        (
+            "[Content_Types].xml",
+            br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/></Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>"#,
+        ),
+        (
+            "ppt/presentation.xml",
+            br#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>"#,
+        ),
+        (
+            "ppt/_rels/presentation.xml.rels",
+            br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>"#,
+        ),
+        ("ppt/slides/slide1.xml", slide.as_bytes()),
+    ]);
+    let options = StructureOptions::default().with_max_bytes(package.len());
+    let report =
+        document_structure(package, Some("budget.pptx"), None, Backend::Auto, &options).unwrap();
+    let StructurePayload::Pptx(pptx) = report.payload else {
+        panic!("pptx payload expected");
+    };
+    assert_eq!(pptx.slides.len(), 1);
+    assert_eq!(pptx.slides[0].shapes.len(), 1);
+    assert_eq!(
+        pptx.slides[0].shapes[0].paragraphs[0].text.len(),
+        MAX_STRUCTURE_TEXT_BYTES
+    );
+    assert!(pptx.entries_truncated);
+    assert!(pptx.text_truncated);
+}
+
+#[test]
 fn the_structure_ceiling_and_audit_bind_the_office_leg() {
     // the office leg's input ceiling: the same message shape as
     // page_geometry's office leg (the 32 MiB default under None)
@@ -786,4 +1433,138 @@ fn structure_html_flags_entries_truncated_when_dom_depth_exceeds_limit() {
             .iter()
             .any(|n| n.text.as_deref() == Some("DEEPMARK"))
     );
+}
+
+#[test]
+fn pptx_structure_normalizes_default_start_at_coalesces_adjacent_links_and_models_all_shape_kinds()
+{
+    // Pins default `startAt="1"` -> `start_number == None` alongside explicit
+    // `startAt="3"` -> `Some(3)`, adjacent same-target/tooltip runs joining
+    // into one `PptxLink` (while plain runs, line breaks, fields, and differing
+    // tooltips keep links separate), and the `connector`, `ole_object`, and
+    // unmodelled `graphic` shape kinds with flattened `<a:t>` paragraphs.
+    const P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+    const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+
+    let slide = format!(
+        "<?xml version=\"1.0\"?>\
+<p:sld xmlns:p=\"{P}\" xmlns:a=\"{A}\" xmlns:r=\"{R}\"><p:cSld><p:spTree>\
+<p:nvGrpSpPr/><p:grpSpPr/>\
+<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"List and Links\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/>\
+<a:p><a:pPr><a:buAutoNum type=\"arabicPeriod\" startAt=\"1\"/></a:pPr><a:r><a:t>default start</a:t></a:r></a:p>\
+<a:p><a:pPr><a:buAutoNum type=\"arabicPeriod\" startAt=\"3\"/></a:pPr><a:r><a:t>custom start</a:t></a:r></a:p>\
+<a:p>\
+<a:r><a:rPr><a:hlinkClick r:id=\"rId1\" tooltip=\"guide\"/></a:rPr><a:t>hand</a:t></a:r>\
+<a:r><a:rPr><a:hlinkClick r:id=\"rId1\" tooltip=\"guide\"/></a:rPr><a:t>book</a:t></a:r>\
+</a:p>\
+<a:p>\
+<a:r><a:rPr><a:hlinkClick r:id=\"rId1\" tooltip=\"guide\"/></a:rPr><a:t>first</a:t></a:r>\
+<a:r><a:t> and </a:t></a:r>\
+<a:r><a:rPr><a:hlinkClick r:id=\"rId1\" tooltip=\"guide\"/></a:rPr><a:t>second</a:t></a:r>\
+<a:br/>\
+<a:r><a:rPr><a:hlinkClick r:id=\"rId1\" tooltip=\"guide\"/></a:rPr><a:t>after break</a:t></a:r>\
+<a:fld id=\"{{00000000-0000-0000-0000-000000000001}}\" type=\"slidenum\"><a:t>1</a:t></a:fld>\
+<a:r><a:rPr><a:hlinkClick r:id=\"rId1\" tooltip=\"guide\"/></a:rPr><a:t>after field</a:t></a:r>\
+<a:r><a:rPr><a:hlinkClick r:id=\"rId1\" tooltip=\"other\"/></a:rPr><a:t>other tip</a:t></a:r>\
+</a:p>\
+</p:txBody></p:sp>\
+<p:cxnSp><p:nvCxnSpPr><p:cNvPr id=\"3\" name=\"Connector 1\"/><p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr><p:spPr/></p:cxnSp>\
+<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"4\" name=\"Embedded Sheet\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>\
+<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/presentationml/2006/ole\">\
+<p:oleObj name=\"Workbook\" progId=\"Excel.Sheet.12\"/>\
+</a:graphicData></a:graphic></p:graphicFrame>\
+<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"5\" name=\"Custom Graphic\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>\
+<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/lockedCanvas\">\
+<a:p><a:r><a:t>Node Alpha</a:t></a:r></a:p>\
+<a:p><a:r><a:t>Node Beta</a:t></a:r></a:p>\
+</a:graphicData></a:graphic></p:graphicFrame>\
+</p:spTree></p:cSld></p:sld>"
+    );
+    let presentation = format!(
+        "<?xml version=\"1.0\"?>\
+<p:presentation xmlns:p=\"{P}\" xmlns:r=\"{R}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/></p:sldIdLst></p:presentation>"
+    );
+    let pres_rels = format!(
+        "<?xml version=\"1.0\"?><Relationships xmlns=\"{REL}\">\
+<Relationship Id=\"rId1\" Type=\"{R}/slide\" Target=\"slides/slide1.xml\"/>\
+</Relationships>"
+    );
+    let slide_rels = format!(
+        "<?xml version=\"1.0\"?><Relationships xmlns=\"{REL}\">\
+<Relationship Id=\"rId1\" Type=\"{R}/hyperlink\" Target=\"https://example.com/guide\" TargetMode=\"External\"/>\
+</Relationships>"
+    );
+    let content_types = "<?xml version=\"1.0\"?>\
+<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>\
+</Types>";
+    let root_rels = format!(
+        "<?xml version=\"1.0\"?><Relationships xmlns=\"{REL}\">\
+<Relationship Id=\"rId1\" Type=\"{R}/officeDocument\" Target=\"ppt/presentation.xml\"/>\
+</Relationships>"
+    );
+    let deck = zip_of(&[
+        ("[Content_Types].xml", content_types.as_bytes()),
+        ("_rels/.rels", root_rels.as_bytes()),
+        ("ppt/presentation.xml", presentation.as_bytes()),
+        ("ppt/_rels/presentation.xml.rels", pres_rels.as_bytes()),
+        ("ppt/slides/slide1.xml", slide.as_bytes()),
+        ("ppt/slides/_rels/slide1.xml.rels", slide_rels.as_bytes()),
+    ]);
+    let StructurePayload::Pptx(pptx) = structure_of("deck.pptx", &deck).payload else {
+        panic!("pptx payload expected");
+    };
+    let shapes = &pptx.slides[0].shapes;
+    assert_eq!(shapes.len(), 4);
+
+    // startAt="1" normalizes to None; startAt="3" stays Some(3).
+    let paras = &shapes[0].paragraphs;
+    assert_eq!(paras[0].list_format, Some("auto_num"));
+    assert_eq!(paras[0].start_number, None);
+    assert_eq!(paras[1].list_format, Some("auto_num"));
+    assert_eq!(paras[1].start_number, Some(3));
+
+    // Adjacent runs with the same target and tooltip join into one PptxLink.
+    assert_eq!(paras[2].links.len(), 1);
+    assert_eq!(paras[2].links[0].text, "handbook");
+    assert_eq!(
+        paras[2].links[0].href.as_deref(),
+        Some("https://example.com/guide")
+    );
+    assert_eq!(paras[2].links[0].tooltip.as_deref(), Some("guide"));
+
+    // Plain run, line break, field, and differing tooltip each keep links distinct.
+    let separated: Vec<(&str, Option<&str>)> = paras[3]
+        .links
+        .iter()
+        .map(|l| (l.text.as_str(), l.tooltip.as_deref()))
+        .collect();
+    assert_eq!(
+        separated,
+        vec![
+            ("first", Some("guide")),
+            ("second", Some("guide")),
+            ("after break", Some("guide")),
+            ("after field", Some("guide")),
+            ("other tip", Some("other")),
+        ]
+    );
+
+    // Remaining advertised shape kinds and flattened graphic text.
+    assert_eq!(shapes[1].kind, "connector");
+    assert_eq!(shapes[1].name.as_deref(), Some("Connector 1"));
+    assert_eq!(shapes[2].kind, "ole_object");
+    assert_eq!(shapes[2].name.as_deref(), Some("Embedded Sheet"));
+    assert_eq!(shapes[3].kind, "graphic");
+    assert_eq!(shapes[3].name.as_deref(), Some("Custom Graphic"));
+    let graphic_texts: Vec<&str> = shapes[3]
+        .paragraphs
+        .iter()
+        .map(|p| p.text.as_str())
+        .collect();
+    assert_eq!(graphic_texts, vec!["Node Alpha", "Node Beta"]);
 }

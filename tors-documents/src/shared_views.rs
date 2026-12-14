@@ -122,6 +122,8 @@ pub(crate) struct SharedDocxStructure {
     pub(crate) comments: usize,
     pub(crate) unreadable_parts: Arc<[Arc<str>]>,
     pub(crate) entries_truncated: bool,
+    pub(crate) text_truncated: bool,
+    pub(crate) has_macros: bool,
 }
 
 impl From<documents_impl::DocxStructure> for SharedDocxStructure {
@@ -135,6 +137,8 @@ impl From<documents_impl::DocxStructure> for SharedDocxStructure {
             comments: docx.comments,
             unreadable_parts: shared_strs(docx.unreadable_parts),
             entries_truncated: docx.entries_truncated,
+            text_truncated: docx.text_truncated,
+            has_macros: docx.has_macros,
         }
     }
 }
@@ -201,6 +205,172 @@ impl From<documents_impl::DocxTable> for SharedDocxTable {
             col_widths_twips: table.col_widths_twips.into(),
             cells: shared_leaves(table.cells),
             caption: table.caption.map(Arc::<str>::from),
+        }
+    }
+}
+
+/// One PPTX paragraph with its text and links shared independently.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedPptxParagraph {
+    pub(crate) kind: &'static str,
+    pub(crate) level: u32,
+    pub(crate) text: Arc<str>,
+    pub(crate) list_format: Option<&'static str>,
+    pub(crate) start_number: Option<u32>,
+    pub(crate) marker: Option<Arc<str>>,
+    pub(crate) links: Arc<[Arc<documents_impl::PptxLink>]>,
+}
+
+impl From<documents_impl::PptxParagraph> for SharedPptxParagraph {
+    fn from(paragraph: documents_impl::PptxParagraph) -> Self {
+        Self {
+            kind: paragraph.kind,
+            level: paragraph.level,
+            text: Arc::from(paragraph.text),
+            list_format: paragraph.list_format,
+            start_number: paragraph.start_number,
+            marker: paragraph.marker.map(Arc::<str>::from),
+            links: shared_leaves(paragraph.links),
+        }
+    }
+}
+
+/// One PPTX cell with its text and links shared independently.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedPptxCell {
+    pub(crate) row: usize,
+    pub(crate) col: usize,
+    pub(crate) text: Arc<str>,
+    pub(crate) row_span: usize,
+    pub(crate) col_span: usize,
+    pub(crate) h_merge: bool,
+    pub(crate) v_merge: bool,
+    pub(crate) links: Arc<[Arc<documents_impl::PptxLink>]>,
+}
+
+impl From<documents_impl::PptxCell> for SharedPptxCell {
+    fn from(cell: documents_impl::PptxCell) -> Self {
+        Self {
+            row: cell.row,
+            col: cell.col,
+            text: Arc::from(cell.text),
+            row_span: cell.row_span,
+            col_span: cell.col_span,
+            h_merge: cell.h_merge,
+            v_merge: cell.v_merge,
+            links: shared_leaves(cell.links),
+        }
+    }
+}
+
+/// The PPTX payload: [`documents_impl::PptxStructure`] with its slides shared
+/// element-wise.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedPptxStructure {
+    pub(crate) slides: Arc<[Arc<SharedPptxSlide>]>,
+    pub(crate) has_macros: bool,
+    pub(crate) unreadable_parts: Arc<[Arc<str>]>,
+    pub(crate) entries_truncated: bool,
+    pub(crate) text_truncated: bool,
+}
+
+impl From<documents_impl::PptxStructure> for SharedPptxStructure {
+    fn from(pptx: documents_impl::PptxStructure) -> Self {
+        Self {
+            slides: shared_leaves(pptx.slides.into_iter().map(SharedPptxSlide::from)),
+            has_macros: pptx.has_macros,
+            unreadable_parts: shared_strs(pptx.unreadable_parts),
+            entries_truncated: pptx.entries_truncated,
+            text_truncated: pptx.text_truncated,
+        }
+    }
+}
+
+/// One slide: [`documents_impl::PptxSlide`] with its shapes, notes, and
+/// comments each independently shared.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedPptxSlide {
+    pub(crate) index: usize,
+    pub(crate) name: Option<Arc<str>>,
+    pub(crate) hidden: bool,
+    pub(crate) shapes: Arc<[Arc<SharedPptxShape>]>,
+    pub(crate) notes: Arc<[Arc<SharedPptxParagraph>]>,
+    pub(crate) comments: Arc<[Arc<documents_impl::PptxComment>]>,
+    pub(crate) damage: Option<Arc<str>>,
+}
+
+impl From<documents_impl::PptxSlide> for SharedPptxSlide {
+    fn from(slide: documents_impl::PptxSlide) -> Self {
+        Self {
+            index: slide.index,
+            name: slide.name.map(Arc::<str>::from),
+            hidden: slide.hidden,
+            shapes: shared_leaves(slide.shapes.into_iter().map(SharedPptxShape::from)),
+            notes: shared_leaves(slide.notes.into_iter().map(SharedPptxParagraph::from)),
+            comments: shared_leaves(slide.comments),
+            damage: slide.damage.map(Arc::<str>::from),
+        }
+    }
+}
+
+/// One shape: [`documents_impl::PptxShape`] with its paragraphs, table,
+/// image, and link each independently shared.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedPptxShape {
+    pub(crate) index: usize,
+    pub(crate) parent: Option<usize>,
+    pub(crate) id: u32,
+    pub(crate) kind: &'static str,
+    pub(crate) name: Option<Arc<str>>,
+    pub(crate) paragraphs: Arc<[Arc<SharedPptxParagraph>]>,
+    pub(crate) alt_text: Option<Arc<str>>,
+    pub(crate) placeholder: Option<Arc<str>>,
+    pub(crate) placeholder_index: Option<u32>,
+    pub(crate) table: Option<Arc<SharedPptxTable>>,
+    pub(crate) image: Option<Arc<documents_impl::PptxImage>>,
+    pub(crate) link: Option<Arc<documents_impl::PptxLink>>,
+}
+
+impl From<documents_impl::PptxShape> for SharedPptxShape {
+    fn from(shape: documents_impl::PptxShape) -> Self {
+        Self {
+            index: shape.index,
+            parent: shape.parent,
+            id: shape.id,
+            kind: shape.kind,
+            name: shape.name.map(Arc::<str>::from),
+            paragraphs: shared_leaves(shape.paragraphs.into_iter().map(SharedPptxParagraph::from)),
+            alt_text: shape.alt_text.map(Arc::<str>::from),
+            placeholder: shape.placeholder.map(Arc::<str>::from),
+            placeholder_index: shape.placeholder_index,
+            table: shape
+                .table
+                .map(|table| Arc::new(SharedPptxTable::from(table))),
+            image: shape.image.map(Arc::new),
+            link: shape.link.map(Arc::new),
+        }
+    }
+}
+
+/// One PPTX table grid: [`documents_impl::PptxTable`] with its cells shared
+/// element-wise.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedPptxTable {
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
+    pub(crate) first_row_header: bool,
+    pub(crate) last_row_header: bool,
+    pub(crate) cells: Arc<[Arc<SharedPptxCell>]>,
+}
+
+impl From<documents_impl::PptxTable> for SharedPptxTable {
+    fn from(table: documents_impl::PptxTable) -> Self {
+        Self {
+            rows: table.rows,
+            cols: table.cols,
+            first_row_header: table.first_row_header,
+            last_row_header: table.last_row_header,
+            cells: shared_leaves(table.cells.into_iter().map(SharedPptxCell::from)),
         }
     }
 }
@@ -405,6 +575,7 @@ impl From<msg_impl::MsgStructure> for SharedMsgStructure {
 pub(crate) enum SharedStructurePayload {
     Docx(Arc<SharedDocxStructure>),
     Xlsx(Arc<SharedXlsxStructure>),
+    Pptx(Arc<SharedPptxStructure>),
     Html(Arc<SharedHtmlStructure>),
     Msg(Arc<SharedMsgStructure>),
     /// The core enum is `#[non_exhaustive]`, so a payload variant this
@@ -421,6 +592,9 @@ impl From<documents_impl::StructurePayload> for SharedStructurePayload {
             }
             documents_impl::StructurePayload::Xlsx(xlsx) => {
                 Self::Xlsx(Arc::new(SharedXlsxStructure::from(xlsx)))
+            }
+            documents_impl::StructurePayload::Pptx(pptx) => {
+                Self::Pptx(Arc::new(SharedPptxStructure::from(pptx)))
             }
             documents_impl::StructurePayload::Html(html) => {
                 Self::Html(Arc::new(SharedHtmlStructure::from(html)))
@@ -440,7 +614,9 @@ mod tests {
     use std::sync::Weak;
 
     use super::*;
-    use crate::{DocxStructure, HtmlStructure, MsgStructure, PageImagesData, XlsxStructure};
+    use crate::{
+        DocxStructure, HtmlStructure, MsgStructure, PageImagesData, PptxStructure, XlsxStructure,
+    };
 
     fn assert_dropped<T>(name: &str, weak: &Weak<T>) {
         assert!(weak.upgrade().is_none(), "{name} is still retained");
@@ -596,6 +772,251 @@ mod tests {
         assert_eq!(image.relationship_id(), "rId1");
     }
 
+    #[test]
+    fn pptx_leaf_getters_release_slides_shapes_and_siblings() {
+        let mut kept_cell = documents_impl::PptxCell::default();
+        kept_cell.text = "kept cell".to_string();
+        let mut sibling_cell = documents_impl::PptxCell::default();
+        sibling_cell.text = "sibling cell".to_string();
+        let mut table = documents_impl::PptxTable::default();
+        table.rows = 1;
+        table.cols = 2;
+        table.cells = vec![kept_cell, sibling_cell];
+        let mut table_shape = documents_impl::PptxShape::default();
+        table_shape.kind = "table";
+        table_shape.table = Some(table);
+        let mut paragraph = documents_impl::PptxParagraph::default();
+        paragraph.text = "kept paragraph".to_string();
+        let mut sibling_paragraph = documents_impl::PptxParagraph::default();
+        sibling_paragraph.text = "sibling paragraph".to_string();
+        let mut text_shape = documents_impl::PptxShape::default();
+        text_shape.kind = "shape";
+        text_shape.paragraphs = vec![paragraph, sibling_paragraph];
+        let mut first = documents_impl::PptxSlide::default();
+        first.shapes = vec![table_shape, text_shape];
+        let mut second = documents_impl::PptxSlide::default();
+        second.index = 1;
+        let mut deck = documents_impl::PptxStructure::default();
+        deck.slides = vec![first, second];
+        let shared = Arc::new(SharedPptxStructure::from(deck));
+        let parent = Arc::downgrade(&shared);
+        let first_slide = Arc::downgrade(&shared.slides[0]);
+        let second_slide = Arc::downgrade(&shared.slides[1]);
+        let (table_shape_weak, table_weak, sibling_cell) = {
+            let shape = &shared.slides[0].shapes[0];
+            let table = shape.table.as_ref().expect("the fixture has a table");
+            (
+                Arc::downgrade(shape),
+                Arc::downgrade(table),
+                Arc::downgrade(&table.cells[1]),
+            )
+        };
+        let (text_shape_weak, sibling_paragraph) = {
+            let shape = &shared.slides[0].shapes[1];
+            (Arc::downgrade(shape), Arc::downgrade(&shape.paragraphs[1]))
+        };
+        let deck = PptxStructure { inner: shared };
+        let slides = deck.slides();
+        let table = slides[0].shapes()[0]
+            .table()
+            .expect("the first shape is a table");
+        let cell = table.cells().remove(0);
+        let paragraph = slides[0].shapes()[1].paragraphs().remove(0);
+
+        drop(table);
+        drop(slides);
+        drop(deck);
+
+        assert_dropped("the PPTX deck", &parent);
+        assert_dropped("the first slide", &first_slide);
+        assert_dropped("the second slide", &second_slide);
+        assert_dropped("the table shape", &table_shape_weak);
+        assert_dropped("the text shape", &text_shape_weak);
+        assert_dropped("the table", &table_weak);
+        assert_dropped("the sibling cell", &sibling_cell);
+        assert_dropped("the sibling paragraph", &sibling_paragraph);
+        assert_eq!(cell.text(), "kept cell");
+        assert_eq!(paragraph.text(), "kept paragraph");
+    }
+
+    #[test]
+    fn pptx_nested_link_getters_share_link_leaves() {
+        let mut paragraph = documents_impl::PptxParagraph::default();
+        paragraph.links = vec![documents_impl::PptxLink::default()];
+        let mut text_shape = documents_impl::PptxShape::default();
+        text_shape.kind = "shape";
+        text_shape.paragraphs = vec![paragraph];
+
+        let mut cell = documents_impl::PptxCell::default();
+        cell.links = vec![documents_impl::PptxLink::default()];
+        let mut table = documents_impl::PptxTable::default();
+        table.rows = 1;
+        table.cols = 1;
+        table.cells = vec![cell];
+        let mut table_shape = documents_impl::PptxShape::default();
+        table_shape.kind = "table";
+        table_shape.table = Some(table);
+
+        let mut slide = documents_impl::PptxSlide::default();
+        slide.shapes = vec![text_shape, table_shape];
+        let mut deck = documents_impl::PptxStructure::default();
+        deck.slides = vec![slide];
+        let deck = PptxStructure {
+            inner: Arc::new(SharedPptxStructure::from(deck)),
+        };
+        let slides = deck.slides();
+        let shapes = slides[0].shapes();
+
+        let paragraph = shapes[0].paragraphs().remove(0);
+        let first = paragraph.links();
+        let second = paragraph.links();
+        assert!(
+            Arc::ptr_eq(&first[0].inner, &second[0].inner),
+            "a paragraph link getter copied the link instead of cloning its Arc"
+        );
+
+        let cell = shapes[1]
+            .table()
+            .expect("the table shape")
+            .cells()
+            .remove(0);
+        let first = cell.links();
+        let second = cell.links();
+        assert!(
+            Arc::ptr_eq(&first[0].inner, &second[0].inner),
+            "a cell link getter copied the link instead of cloning its Arc"
+        );
+    }
+
+    #[test]
+    fn pptx_views_project_every_field_for_equality() {
+        let mut cell = documents_impl::PptxCell::default();
+        cell.text = "a".to_string();
+        cell.row_span = 1;
+        cell.col_span = 1;
+        cell.links = vec![documents_impl::PptxLink::default()];
+        assert_field_mutations_break_equality::<_, SharedPptxCell>(
+            "PptxCell",
+            cell.clone(),
+            vec![
+                ("row", |c| c.row = 1),
+                ("col", |c| c.col = 1),
+                ("text", |c| c.text = "b".to_string()),
+                ("row_span", |c| c.row_span = 2),
+                ("col_span", |c| c.col_span = 2),
+                ("h_merge", |c| c.h_merge = true),
+                ("v_merge", |c| c.v_merge = true),
+                ("links", |c| c.links.clear()),
+            ],
+        );
+        let mut table = documents_impl::PptxTable::default();
+        table.rows = 1;
+        table.cols = 1;
+        table.cells = vec![cell];
+        assert_field_mutations_break_equality::<_, SharedPptxTable>(
+            "PptxTable",
+            table.clone(),
+            vec![
+                ("rows", |t| t.rows = 2),
+                ("cols", |t| t.cols = 2),
+                ("first_row_header", |t| t.first_row_header = true),
+                ("last_row_header", |t| t.last_row_header = true),
+                ("cells", |t| t.cells.clear()),
+            ],
+        );
+
+        let mut paragraph = documents_impl::PptxParagraph::default();
+        paragraph.text = "Title".to_string();
+        paragraph.list_format = Some("char");
+        paragraph.start_number = Some(1);
+        paragraph.marker = Some("•".to_string());
+        paragraph.links = vec![documents_impl::PptxLink::default()];
+        assert_field_mutations_break_equality::<_, SharedPptxParagraph>(
+            "PptxParagraph",
+            paragraph.clone(),
+            vec![
+                ("kind", |p| p.kind = "list_item"),
+                ("level", |p| p.level = 1),
+                ("text", |p| p.text = "Other".to_string()),
+                ("list_format", |p| p.list_format = None),
+                ("start_number", |p| p.start_number = None),
+                ("marker", |p| p.marker = None),
+                ("links", |p| p.links.clear()),
+            ],
+        );
+        let mut shape = documents_impl::PptxShape::default();
+        shape.index = 0;
+        shape.parent = Some(0);
+        shape.id = 2;
+        shape.kind = "shape";
+        shape.name = Some("Title 1".to_string());
+        shape.paragraphs = vec![paragraph];
+        shape.alt_text = Some("alt".to_string());
+        shape.placeholder = Some("title".to_string());
+        shape.placeholder_index = Some(1);
+        shape.table = Some(table);
+        shape.image = Some(documents_impl::PptxImage::default());
+        shape.link = Some(documents_impl::PptxLink::default());
+        assert_field_mutations_break_equality::<_, SharedPptxShape>(
+            "PptxShape",
+            shape.clone(),
+            vec![
+                ("index", |s| s.index = 1),
+                ("parent", |s| s.parent = None),
+                ("id", |s| s.id = 3),
+                ("kind", |s| s.kind = "picture"),
+                ("name", |s| s.name = None),
+                ("paragraphs", |s| s.paragraphs.clear()),
+                ("alt_text", |s| s.alt_text = None),
+                ("placeholder", |s| s.placeholder = None),
+                ("placeholder_index", |s| s.placeholder_index = None),
+                ("table", |s| s.table = None),
+                ("image", |s| s.image = None),
+                ("link", |s| s.link = None),
+            ],
+        );
+
+        let mut slide = documents_impl::PptxSlide::default();
+        slide.index = 0;
+        slide.name = Some("Slide 1".to_string());
+        slide.hidden = false;
+        slide.shapes = vec![shape];
+        slide.notes = vec![documents_impl::PptxParagraph::default()];
+        slide.comments = vec![documents_impl::PptxComment::default()];
+        slide.damage = Some("truncated".to_string());
+        assert_field_mutations_break_equality::<_, SharedPptxSlide>(
+            "PptxSlide",
+            slide.clone(),
+            vec![
+                ("index", |s| s.index = 1),
+                ("name", |s| s.name = None),
+                ("hidden", |s| s.hidden = true),
+                ("shapes", |s| s.shapes.clear()),
+                ("notes", |s| s.notes.clear()),
+                ("comments", |s| s.comments.clear()),
+                ("damage", |s| s.damage = None),
+            ],
+        );
+
+        let mut deck = documents_impl::PptxStructure::default();
+        deck.slides = vec![slide];
+        deck.has_macros = false;
+        deck.unreadable_parts = vec!["ppt/slides/slide9.xml: unreadable".to_string()];
+        deck.entries_truncated = false;
+        deck.text_truncated = false;
+        assert_field_mutations_break_equality::<_, SharedPptxStructure>(
+            "PptxStructure",
+            deck,
+            vec![
+                ("slides", |s| s.slides.clear()),
+                ("has_macros", |s| s.has_macros = true),
+                ("unreadable_parts", |s| s.unreadable_parts.clear()),
+                ("entries_truncated", |s| s.entries_truncated = true),
+                ("text_truncated", |s| s.text_truncated = true),
+            ],
+        );
+    }
+
     fn html_annotation(url: &str) -> documents_impl::HtmlAnnotation {
         let mut annotation = documents_impl::HtmlAnnotation::default();
         annotation.url = Some(url.to_string());
@@ -747,6 +1168,8 @@ mod tests {
         structure.comments = 1;
         structure.unreadable_parts = vec!["word/header1.xml".to_string()];
         structure.entries_truncated = false;
+        structure.text_truncated = false;
+        structure.has_macros = false;
         assert_field_mutations_break_equality::<_, SharedDocxStructure>(
             "DocxStructure",
             structure,
@@ -759,6 +1182,8 @@ mod tests {
                 ("comments", |s| s.comments = 2),
                 ("unreadable_parts", |s| s.unreadable_parts.clear()),
                 ("entries_truncated", |s| s.entries_truncated = true),
+                ("text_truncated", |s| s.text_truncated = true),
+                ("has_macros", |s| s.has_macros = true),
             ],
         );
     }

@@ -14,7 +14,7 @@ per-part cap; post-fix each refuses in ~0.02-0.05 s at the ~18 MiB child
 baseline):
 
 - **the count fields**: the engine's zip reader counts central-directory
-  records from the EOCD's *on-this-disk* field (zip 8.6's
+  records from the EOCD's *on-this-disk* field (zip 9.9's
   CentralDirectoryInfo reads that field, not the total-entries field),
   while the audit counted from the total. An EOCD declaring 1 total
   entry against 5 on-this-disk passed the audit on the one small record
@@ -53,9 +53,10 @@ file rejected the trailing-directory shape the engine accepts.
 
 The remaining pins are the audit's standing refusals (encrypted parts,
 unsupported compression methods, unreadable local headers, degenerate
-directories), its standing conversions (a legitimate zip64 archive,
-a prepended container, an embedded zip stored as a part, two entries
-sharing one local header), and the signature floods: decoy end records
+directories, a local header disagreeing with its directory record), its
+standing conversions (a legitimate zip64 archive,
+a prepended container, an embedded zip stored as a part), and the signature
+floods: decoy end records
 planted over a dense run of central-directory or zip64-end signatures
 must resolve exactly as they do on a clean archive, so the flood neither
 hides a bomb nor changes the directory the audit and the reader agree
@@ -175,19 +176,16 @@ def _small_document() -> _Entry:
 
 _MIB = 1024 * 1024
 
-# The 512 MiB the oxide lane allows one container across all parts, from
-# `OXIDE_MAX_TOTAL_DECOMPRESSED`: the number the refusal message names.
-_OXIDE_CEILING = 512 * _MIB
-
-
 @cache
-def _deflated_zeros(name: bytes, size: int, declare: int) -> _Entry:
+def _deflated_zeros(name: bytes, size: int, declare: int, level: int = 1) -> _Entry:
     """One part whose stream inflates to `size` zero bytes while declaring
     `declare`: the shape that makes the audit's actual pass do the work. The
     payload is streamed through `zlib` in megabyte blocks, so neither
     building the fixture nor auditing it ever holds `size` bytes of
-    content."""
-    compressor = zlib.compressobj(1, zlib.DEFLATED, -15)
+    content. `level` 1 compresses at a few hundred times (the repetitive-XML
+    shape under the ratio heuristic); level 9 reaches zeros' ~1,032x, the
+    shape the ratio heuristic exists to stop."""
+    compressor = zlib.compressobj(level, zlib.DEFLATED, -15)
     compressed = bytearray()
     remaining = size
     block = bytes(_MIB)
@@ -475,7 +473,8 @@ class TestTheCountFields:
     divergence were measured pre-fix as full bypasses (CONVERTED,
     ~2.13 GiB peak RSS, ~1.3 s, from a ~600 KiB input); post-fix both are
     refused at the ~18 MiB child baseline in hundredths of a second, the
-    refusal naming the 536,870,912-byte ceiling across all parts."""
+    refusal naming the breached ceiling (the 128 MiB per-part ceiling for
+    these two 300 MiB parts)."""
 
     def test_records_beyond_the_total_are_audited(self, tmp_path: Path) -> None:
         """On-this-disk 5, total 1: the engine walked five records (two of
@@ -767,10 +766,46 @@ class TestTheStandingConversions:
         fmt, text = to_text(data=blob, format="docx", backend="oxide")
         assert "hello" in text
 
-    def test_two_entries_sharing_one_local_header_stay_bounded(self) -> None:
+    def test_two_entries_sharing_one_local_header_are_refused_by_the_engine(self) -> None:
         """Two directory entries pointing at the same local header (the
-        overlapping-span shape): both are audited, the shared span is
-        counted per entry, and the conversion stays bounded."""
+        overlapping-span shape) under the SAME name: the local/central
+        agreement holds, and the engine refuses the duplicate part name
+        itself. Neither side reads an entry twice as some other entry."""
+        ents = _meta_entries() + [_small_document(), _Entry(b"word/header1.xml", b"junk", method=0)]
+        first = _assemble(ents)
+        header_off = None
+        at = 0
+        while True:
+            idx = first.find(b"PK\x03\x04", at)
+            if idx < 0:
+                break
+            nlen = struct.unpack_from("<H", first, idx + 26)[0]
+            name = bytes(first[idx + 30 : idx + 30 + nlen])
+            if name == b"word/header1.xml":
+                header_off = idx
+                break
+            at = idx + 4
+        assert header_off is not None
+        blob = _assemble(
+            ents
+            + [
+                _Entry(
+                    b"word/header1.xml",
+                    b"junk",
+                    method=0,
+                    header_override=header_off,
+                )
+            ]
+        )
+        with pytest.raises(ValueError, match="duplicate part name"):
+            to_text(data=blob, format="docx", backend="oxide")
+
+    def test_a_local_header_under_another_name_is_refused(self) -> None:
+        """The smuggling shape the local/central agreement exists to stop: a
+        directory record naming one part over a local header that names
+        another. The reader and the audit could otherwise take different
+        bytes for the entry, so the container is refused rather than
+        converted."""
         ents = _meta_entries() + [_small_document()]
         first = _assemble(ents)
         doc_off = None
@@ -789,8 +824,8 @@ class TestTheStandingConversions:
         blob = _assemble(
             ents + [_Entry(b"word/header1.xml", b"junk", method=0, header_override=doc_off)]
         )
-        fmt, text = to_text(data=blob, format="docx", backend="oxide")
-        assert len(text) < len(blob) * 4
+        with pytest.raises(ValueError, match="file name"):
+            to_text(data=blob, format="docx", backend="oxide")
 
     def test_duplicate_end_records_are_deduplicated_without_memory_amplification(
         self, tmp_path: Path
@@ -846,41 +881,90 @@ class TestTheStandingConversions:
             to_text(data=base + tail, format="docx", backend="oxide")
 
 
-class TestTheRemainingBudgetInflate:
-    """The actual pass counts each part's inflate under what the earlier
-    parts left of the ceiling, not under the whole ceiling again. The
-    observable half is the refusal: a part reached with no budget left must
-    produce exactly the message a part reached with budget left produces, so
-    the bound moved without the contract moving. The work half — one byte
-    past the remaining budget instead of a whole part — is pinned directly
-    on the audit's counting in ``documents_impl``'s unit tests, because a
-    container cannot report how much of it was inflated."""
+class TestTheActualPassDoesNotTrustDeclarations:
+    """The declared pass reads sizes the attacker writes; the actual pass
+    reads the bytes the part produces. A part that declares a size inside
+    every ceiling but inflates far past the ratio its compressed bytes
+    justify is refused by the actual pass, which stops the inflate as soon as
+    the ratio is breached rather than at the next absolute ceiling. (The
+    per-part byte ceiling and the remaining-budget arithmetic are pinned
+    directly on the audit's counting in ``documents_impl``'s unit tests, at
+    fixture scale, because a container cannot report how much of it was
+    inflated.)"""
 
-    def test_a_part_with_no_budget_left_refuses_like_one_with_budget_left(self) -> None:
-        """Both containers declare the same total and both inflate one byte
-        past the ceiling: the first crosses it on the second of the cached
-        two 300 MiB parts, which still had 212 MiB of budget to inflate
-        under, the second on a part reached after a flat ceiling's worth had
-        been spent, leaving its cap at `0 + 1` bytes. The refusal is the same
-        message, byte for byte — a spent budget changes the work, not the
-        answer."""
+    def test_a_lying_declared_size_is_refused_by_the_bytes_actually_produced(self) -> None:
+        """A part declaring the metadata's own few hundred bytes while its
+        stream inflates to 24 MiB of zeros at zeros' ~1,032x: the declared pass
+        has nothing to object to, and the actual pass stops it once the
+        produced bytes pass the ratio the consumed compressed bytes justify.
+        (The same zeros compressed at level 1 sit near 300x, under the
+        heuristic, and are inside every absolute ceiling — such a part is a
+        legitimate 24 MiB part, not a bomb.)"""
         metadata_declared = sum(len(body) for _, body in _META)
-        with_budget_left = _assemble(_meta_entries() + _bomb_entries())
-        with_none_left = _assemble(
-            [
+        blob = _assemble(
+            _meta_entries()
+            + [
                 _deflated_zeros(
-                    b"word/document.xml", _OXIDE_CEILING, declare=metadata_declared
-                ),
-                _Entry(b"word/header1.xml", b"x", method=8, declare=2_000),
+                    b"word/document.xml", 24 * _MIB, declare=metadata_declared, level=9
+                )
             ]
         )
-        messages = []
-        for blob in (with_budget_left, with_none_left):
-            with pytest.raises(ValueError) as caught:
-                to_text(data=blob, format="docx", backend="oxide")
-            messages.append(str(caught.value))
-        assert "536870912-byte ceiling across all parts" in messages[0], messages[0]
-        assert (
-            f"declared sizes sum to only {metadata_declared + 2_000}" in messages[0]
-        ), messages[0]
-        assert messages[0] == messages[1], messages
+        with pytest.raises(ValueError, match="inflation ratio") as caught:
+            to_text(data=blob, format="docx", backend="oxide")
+        message = str(caught.value)
+        assert "word/document.xml" in message, message
+
+    def test_a_legitimate_high_ratio_part_under_1000x_is_admitted(self) -> None:
+        """Positive control beside the level-9 refusal: an honestly declared
+        24 MiB level-1 deflated part (~229x, above the 16 MiB ratio floor and
+        well below the 1,000x ceiling) is admitted by the audit on both lanes
+        and the document converts cleanly."""
+        entry = _deflated_zeros(b"word/media/pad.bin", 24 * _MIB, declare=24 * _MIB, level=1)
+        ratio = entry.usize / entry.csize
+        assert 200 < ratio < 1_000, f"expected ~229x control ratio, got {ratio:.1f}x"
+        blob = _assemble(_meta_entries() + [_small_document(), entry])
+        for backend in ("oxide", "anydoc"):
+            fmt, text = to_text(data=blob, format="docx", backend=backend)
+            assert fmt == "docx"
+            assert "hello" in text
+
+    @pytest.mark.parametrize("backend", ["auto", "anydoc"])
+    def test_a_cfb_magic_prefix_cannot_bypass_the_anydoc_zip_audit(
+        self, backend: str
+    ) -> None:
+        """Prepending a valid OLE/CFB container to a DOCX bomb clears the OLE
+        directory guard and must not skip the anydoc lane's ZIP audit: anydoc
+        opens DOCX with zip::ZipArchive, which skips prepended bytes, so the
+        prefixed container must receive the same typed refusal as the bare
+        archive."""
+        metadata_declared = sum(len(body) for _, body in _META)
+        bomb = _assemble(
+            _meta_entries()
+            + [
+                _deflated_zeros(
+                    b"word/document.xml", 24 * _MIB, declare=metadata_declared, level=9
+                )
+            ]
+        )
+        # Valid CFB container so `check_ole_directory` passes and the test
+        # exercises the ZIP audit itself rather than an OLE-header refusal.
+        cfb_prefix = (Path(__file__).parent / "legacy_corpus" / "t.doc").read_bytes()
+        with pytest.raises(ValueError, match="inflation ratio") as bare_err:
+            to_text(data=bomb, format="docx", backend=backend)
+        with pytest.raises(ValueError, match="inflation ratio") as prefixed_err:
+            to_text(data=cfb_prefix + bomb, format="docx", backend=backend)
+        assert "word/document.xml" in str(bare_err.value)
+        assert "word/document.xml" in str(prefixed_err.value)
+
+    @pytest.mark.parametrize("backend", ["auto", "anydoc"])
+    def test_a_genuine_legacy_xls_with_stray_eocd_bytes_converts_cleanly(
+        self, backend: str
+    ) -> None:
+        """Skipping OLE/CFB magic on Kind::Excel only keeps genuine legacy
+        .xls files working even when stray PK\\x05\\x06 bytes appear in the
+        payload: anydoc routes OLE Excel to its BIFF reader, never ZIP."""
+        xls_path = Path(__file__).parent / "legacy_corpus" / "book3.xls"
+        xls_with_stray_eocd = xls_path.read_bytes() + b"PK\x05\x06" + b"\x00" * 18
+        fmt, text = to_text(data=xls_with_stray_eocd, format="xls", backend=backend)
+        assert fmt == "xls"
+        assert text.strip()

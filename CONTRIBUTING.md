@@ -132,7 +132,14 @@ prepend `struct.pack("<IH", 0x44444445, len(zip_bytes))` (selecting
 `fuzz/seeds/documents_nonpdf/xlsx_temporal_structure`, and confirm startup
 validation passes with `cargo +nightly fuzz run documents_nonpdf
 fuzz/seeds/documents_nonpdf -- -runs=0` (which runs `verify_xlsx_seed` in the
-target's `init` hook and replays the seed read-only). The `fuzz/` crate is
+target's `init` hook and replays the seed read-only). The PPTX seed is framed
+the same way: build a deck with `generate_pptx_structure` in `tests/documents.py`,
+prepend `struct.pack("<IH", 0x77777777, len(zip_bytes))` (selecting
+`NonPdfFormat::Pptx`), write it to
+`fuzz/seeds/documents_nonpdf/pptx_structure`, and confirm `verify_pptx_seed`
+passes the same way; `tests/test_documents_structure.py` also replays that seed
+through `document_structure`, so a seed that stops being a deck fails the test
+suite rather than silently leaving the pptx contract unexercised. The `fuzz/` crate is
 intentionally outside the Cargo workspace, so it never affects the main
 `cargo build`/`cargo test` at the repo root. A crash writes a repro case to
 `fuzz/artifacts/<target>/` (gitignored, local-only). Reproduce it directly

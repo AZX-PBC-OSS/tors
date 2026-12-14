@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 
+use super::budget::{Admission, MAX_UNREADABLE_PARTS, StructureBudget, cap_field};
 use super::{
     DocxBlock, DocxCell, DocxImage, DocxLink, DocxStructure, DocxTable, MAX_STRUCTURE_ENTRIES,
 };
@@ -12,34 +13,64 @@ use super::{
 /// the heading ladder (the markdown lane's direct and stylesheet
 /// `w:outlineLvl` checks plus the converter's `Heading1..9` style-name
 /// convention), list membership on effective paragraph properties, the
-/// block-text walk, and the table grids. `budget` is the shared entry
-/// budget ([`MAX_STRUCTURE_ENTRIES`]): blocks and the table cells inside a
-/// table block both spend it (each cell is an entry object), the walk
-/// stops building at zero remaining, and `truncated` flips once anything
-/// is dropped.
+/// block-text walk, and the table grids.
+///
+/// Every materialized object charges the shared [`StructureBudget`]: one entry
+/// per block, nested table, cell, link, image, section break, and reported
+/// footnote/endnote/comment, plus the UTF-8 bytes of the text each emits (prose whole, metadata capped at the
+/// shared field ceiling). The walk stops at the first refusal and the payload
+/// says so, because the budget never recovers: the kept prefix stays in
+/// document order.
 pub(super) fn structure_docx(raw: &office_oxide::docx::DocxDocument) -> DocxStructure {
     let styles = raw.styles.as_ref();
-    let mut blocks = Vec::with_capacity(raw.body.elements.len().min(MAX_STRUCTURE_ENTRIES));
-    let mut budget = MAX_STRUCTURE_ENTRIES;
-    let mut truncated = false;
+    let mut budget = StructureBudget::new();
+    // Diagnostics first, the way the xlsx builder marshals metadata first: a
+    // hostile body cannot cost the payload its record of what went wrong.
+    let mut unreadable_parts = Vec::new();
+    for part in raw.unreadable_parts.iter().take(MAX_UNREADABLE_PARTS) {
+        let (part, capped) = cap_field(part);
+        if !admitted(budget.admit(part.len(), capped)) {
+            break;
+        }
+        unreadable_parts.push(part.to_string());
+    }
+    if raw.unreadable_parts.len() > unreadable_parts.len() || raw.unreadable_parts_omitted > 0 {
+        budget.note_entries_truncated();
+    }
+
+    // The note bodies stay out of this payload, but their reported counts are
+    // part of its bounded metadata and spend entries before body blocks.
+    'notes: for count in [raw.footnotes.len(), raw.endnotes.len(), raw.comments.len()] {
+        for _ in 0..count {
+            if !budget.admit_entry(false) {
+                break 'notes;
+            }
+        }
+    }
+
     // `section_breaks` is monotonically non-decreasing in document order;
-    // advance one cursor so assigning every block's section is O(blocks + breaks).
-    let sorted_breaks: Cow<'_, [usize]> = if raw.body.section_breaks.is_sorted() {
-        Cow::Borrowed(&raw.body.section_breaks)
+    // advance one cursor so assigning every block's section is
+    // O(blocks + breaks). The admitted prefix keeps the raw order (the
+    // payload's `verbatim` contract); the assignment sorts its own copy, as
+    // it always has for a hostile unsorted list.
+    let mut section_breaks =
+        Vec::with_capacity(raw.body.section_breaks.len().min(MAX_STRUCTURE_ENTRIES));
+    for &at in &raw.body.section_breaks {
+        if !budget.admit_entry(false) {
+            break;
+        }
+        section_breaks.push(at);
+    }
+    let sorted_breaks: Cow<'_, [usize]> = if section_breaks.is_sorted() {
+        Cow::Borrowed(&section_breaks)
     } else {
-        let mut copy = raw.body.section_breaks.clone();
+        let mut copy = section_breaks.clone();
         copy.sort_unstable();
         Cow::Owned(copy)
     };
     let mut section = 0usize;
+    let mut blocks = Vec::with_capacity(raw.body.elements.len().min(MAX_STRUCTURE_ENTRIES));
     for (index, element) in raw.body.elements.iter().enumerate() {
-        // Stop building at zero remaining: the kept prefix is in document
-        // order, the marker set.
-        if budget == 0 {
-            truncated = true;
-            break;
-        }
-        budget -= 1;
         while sorted_breaks
             .get(section)
             .is_some_and(|&count| count <= index)
@@ -78,71 +109,177 @@ pub(super) fn structure_docx(raw: &office_oxide::docx::DocxDocument) -> DocxStru
                     }
                     None => (None, None, None, None),
                 };
-                let kind = if outline.is_some() {
-                    "heading"
-                } else if numbering.is_some() {
-                    "list_item"
-                } else {
-                    "paragraph"
-                };
-                DocxBlock {
+                let (style_id, style_capped) =
+                    cap_optional(p.properties.as_ref().and_then(|pp| pp.style_id.as_deref()));
+                let (list_format, format_capped) = cap_optional(list_format.as_deref());
+                let text = docx_prose::paragraph_text(p, styles);
+                let metadata_bytes = style_id.as_ref().map_or(0, String::len)
+                    + list_format.as_ref().map_or(0, String::len);
+                if !admitted(
+                    budget.admit(text.len() + metadata_bytes, style_capped || format_capped),
+                ) {
+                    break;
+                }
+                let mut block = DocxBlock {
                     index,
                     section,
-                    kind,
-                    text: docx_prose::paragraph_text(p, styles),
+                    kind: if outline.is_some() {
+                        "heading"
+                    } else if numbering.is_some() {
+                        "list_item"
+                    } else {
+                        "paragraph"
+                    },
+                    text,
                     level: outline.map(|o| (o as usize + 1).clamp(1, 6) as u8),
                     outline_level: outline,
-                    style_id: p.properties.as_ref().and_then(|pp| pp.style_id.clone()),
+                    style_id,
                     num_id,
                     ilvl,
                     list_format,
                     start_number,
                     table: None,
-                    links: docx_prose::paragraph_links(p),
-                    images: docx_prose::paragraph_images(p, raw),
+                    ..DocxBlock::default()
+                };
+                if !push_links(&mut block.links, p, &mut budget)
+                    || !push_images(&mut block.images, p, raw, &mut budget)
+                {
+                    break;
+                }
+                block
+            }
+            office_oxide::docx::BlockElement::Table(table) => {
+                // The block and the table object it carries are two entries;
+                // the caption is a capped metadata field charged with the
+                // table.
+                let (caption, caption_capped) = cap_optional(
+                    table
+                        .properties
+                        .as_ref()
+                        .and_then(|properties| properties.caption.as_deref()),
+                );
+                let caption_bytes = caption.as_ref().map_or(0, String::len);
+                if !admitted(budget.admit(caption_bytes, caption_capped))
+                    || !budget.admit_entry(false)
+                {
+                    break;
+                }
+                DocxBlock {
+                    index,
+                    section,
+                    kind: "table",
+                    // PINNED: a table block's own text is "" — the cells
+                    // carry the text (a table block's text would double it).
+                    text: String::new(),
+                    table: Some(docx_prose::table_structure_budgeted(
+                        table,
+                        styles,
+                        caption,
+                        &mut budget,
+                    )),
+                    ..DocxBlock::default()
                 }
             }
-            office_oxide::docx::BlockElement::Table(table) => DocxBlock {
-                index,
-                section,
-                kind: "table",
-                // PINNED: a table block's own text is "" — the cells
-                // carry the text (a table block's text would double it).
-                text: String::new(),
-                level: None,
-                outline_level: None,
-                style_id: None,
-                num_id: None,
-                ilvl: None,
-                list_format: None,
-                start_number: None,
-                // The cells spend the SAME budget (a cell is an entry
-                // object): a table cut mid-cells keeps its grid metadata
-                // and its kept cells row-major.
-                table: Some(docx_prose::table_structure_budgeted(
-                    table,
-                    styles,
-                    &mut budget,
-                    &mut truncated,
-                )),
-                links: Vec::new(),
-                images: Vec::new(),
-            },
         };
         blocks.push(block);
     }
     DocxStructure {
         blocks,
         // The partition law `block.section` derives from: a document with
-        // no body-level sectPr is ONE section.
-        sections: raw.body.section_breaks.len() + 1,
-        section_breaks: raw.body.section_breaks.clone(),
+        // no body-level sectPr is ONE section. When the budget cut the break
+        // list, the kept prefix defines the partition and
+        // `entries_truncated` says so.
+        sections: section_breaks.len() + 1,
+        section_breaks,
         footnotes: raw.footnotes.len(),
         endnotes: raw.endnotes.len(),
         comments: raw.comments.len(),
-        unreadable_parts: raw.unreadable_parts.clone(),
-        entries_truncated: truncated,
+        unreadable_parts,
+        entries_truncated: budget.entries_truncated(),
+        text_truncated: budget.text_truncated(),
+        has_macros: raw.has_macros,
     }
+}
+
+/// Charge and push one paragraph's hyperlinks. Returns `false` when the budget
+/// refused one, at which point the block is dropped whole.
+///
+/// A link's `text` is the prose of the runs it carries, so it charges the
+/// cumulative text budget like the paragraph's own text and is never chopped
+/// at a scalar count: the same characters reported twice (once in
+/// `DocxBlock::text`, once here) must not disagree. Its target fields are
+/// metadata and take the shared field cap.
+fn push_links(
+    out: &mut Vec<DocxLink>,
+    paragraph: &office_oxide::docx::paragraph::Paragraph,
+    budget: &mut StructureBudget,
+) -> bool {
+    for link in docx_prose::paragraph_links(paragraph) {
+        let text = link.text;
+        let (href, href_capped) = cap_optional(link.href.as_deref());
+        let (anchor, anchor_capped) = cap_optional(link.anchor.as_deref());
+        let (fragment, fragment_capped) = cap_optional(link.fragment.as_deref());
+        let (tooltip, tooltip_capped) = cap_optional(link.tooltip.as_deref());
+        let bytes = text.len()
+            + href.as_ref().map_or(0, String::len)
+            + anchor.as_ref().map_or(0, String::len)
+            + fragment.as_ref().map_or(0, String::len)
+            + tooltip.as_ref().map_or(0, String::len);
+        let capped = href_capped || anchor_capped || fragment_capped || tooltip_capped;
+        if !admitted(budget.admit(bytes, capped)) {
+            return false;
+        }
+        out.push(DocxLink {
+            text,
+            href,
+            anchor,
+            fragment,
+            tooltip,
+        });
+    }
+    true
+}
+
+/// Charge and push one paragraph's pictures. Returns `false` when the budget
+/// refused one, at which point the block is dropped whole.
+fn push_images(
+    out: &mut Vec<DocxImage>,
+    paragraph: &office_oxide::docx::paragraph::Paragraph,
+    raw: &office_oxide::docx::DocxDocument,
+    budget: &mut StructureBudget,
+) -> bool {
+    for image in docx_prose::paragraph_images(paragraph, raw) {
+        let (relationship_id, rid_capped) = cap_field(&image.relationship_id);
+        let relationship_id = relationship_id.to_string();
+        let (file_ext, ext_capped) = cap_optional(image.file_ext.as_deref());
+        let (description, description_capped) = cap_optional(image.description.as_deref());
+        let bytes = relationship_id.len()
+            + file_ext.as_ref().map_or(0, String::len)
+            + description.as_ref().map_or(0, String::len);
+        if !admitted(budget.admit(bytes, rid_capped || ext_capped || description_capped)) {
+            return false;
+        }
+        out.push(DocxImage {
+            relationship_id,
+            file_ext,
+            description,
+            ..image
+        });
+    }
+    true
+}
+
+/// Cap an optional metadata field at the shared field ceiling.
+fn cap_optional(text: Option<&str>) -> (Option<String>, bool) {
+    text.map_or((None, false), |text| {
+        let (text, capped) = cap_field(text);
+        (Some(text.to_string()), capped)
+    })
+}
+
+/// Whether an admission emitted the entry.
+fn admitted(admission: Admission) -> bool {
+    matches!(admission, Admission::Admitted)
 }
 
 /// The numbering format's own name (the file's vocabulary, snake_case:
@@ -175,6 +312,8 @@ pub(super) mod docx_prose {
     use office_oxide::docx::paragraph::{Paragraph, ParagraphContent, Run, RunContent};
     use office_oxide::docx::styles::StyleSheet;
     use office_oxide::docx::table::{MergeType, Table};
+
+    use super::super::budget::{Admission, StructureBudget};
 
     /// The single gridSpan clamp, mirroring the raw layer's own
     /// `MAX_GRID_SPAN` (crate-private): Word's table limit is 63
@@ -460,16 +599,15 @@ pub(super) mod docx_prose {
 
     /// One table's grid: rows/columns from the raw layer's own numbers,
     /// cells in row-major order with gridSpan-accumulated columns and
-    /// vMerge-walked row spans. `budget` is the structure payload's
-    /// shared entry budget — each materialized cell spends 1 (a cell is
-    /// an entry object), the walk stops at zero remaining, and `truncated`
-    /// flips once cells were dropped. The grid metadata (rows/cols/
-    /// widths/caption) stays complete; the KEPT cells stay row-major.
+    /// vMerge-walked row spans. Each materialized cell charges the shared
+    /// budget (one entry plus its text), the walk stops at the first refusal,
+    /// and the grid metadata (rows/cols/widths/caption) stays complete while
+    /// the KEPT cells stay row-major.
     pub fn table_structure_budgeted(
         table: &Table,
         styles: Option<&StyleSheet>,
-        budget: &mut usize,
-        truncated: &mut bool,
+        caption: Option<String>,
+        budget: &mut StructureBudget,
     ) -> super::DocxTable {
         // Each row's cells' starting columns, derived on demand: a row's
         // index is materialized only when the walk visits it or looks
@@ -479,11 +617,10 @@ pub(super) mod docx_prose {
         let mut cells = Vec::new();
         'outer: for (row_index, row) in table.rows.iter().enumerate() {
             for (cell_index, cell) in row.cells.iter().enumerate() {
-                if *budget == 0 {
-                    *truncated = true;
+                let text = block_text(&cell.content, styles);
+                if !matches!(budget.admit(text.len(), false), Admission::Admitted) {
                     break 'outer;
                 }
-                *budget -= 1;
                 let col = ensure_starts(table, &mut starts, row_index)[cell_index];
                 // A vMerge Restart spans the same-column Continue cells
                 // below it; a Continue cell is emitted as its own cell
@@ -527,7 +664,7 @@ pub(super) mod docx_prose {
                 cells.push(super::DocxCell {
                     row: row_index,
                     col,
-                    text: block_text(&cell.content, styles),
+                    text,
                     row_span,
                     col_span: grid_span(cell) as usize,
                 });
@@ -538,10 +675,7 @@ pub(super) mod docx_prose {
             cols: table.grid.len(),
             col_widths_twips: table.grid.iter().map(|width| width.0).collect(),
             cells,
-            caption: table
-                .properties
-                .as_ref()
-                .and_then(|properties| properties.caption.clone()),
+            caption,
         }
     }
 

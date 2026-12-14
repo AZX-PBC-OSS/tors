@@ -26,7 +26,6 @@ import pytest
 from documents_gates import (
     BOX_TOL,
     FORMAT_NAMES,
-    REFUSES_ON_THE_GEOMETRY_LANE,
     SINGLE_FLOW_KINDS,
     UNIT_COUNTS,
     assert_box_near,
@@ -131,16 +130,6 @@ class TestPageGeometry:
         their MediaBox, so their entries are Some; no committed office or
         single-flow fixture declares a page size, so theirs are None."""
         path = materialize_engine(tmp_path, kind)
-        if kind in REFUSES_ON_THE_GEOMETRY_LANE:
-            # The alias's length law IS the refusal: the ppsx container
-            # resolves as the pptx kind, office_oxide refuses the
-            # slideshow content type, and the typed ValueError is the
-            # answer — never a silent skip (the full refusal is pinned by
-            # the dedicated alias test below).
-            with pytest.raises(ValueError, match="(?i)format mismatch") as raised:
-                page_geometry(path)
-            assert "expected a PresentationML presentation" in str(raised.value)
-            return
         entries = page_geometry(path)
         assert len(entries) >= 1, "only a zero-unit document may answer []"
         if kind.startswith("pdf"):
@@ -154,22 +143,18 @@ class TestPageGeometry:
             assert len(entries) == UNIT_COUNTS[kind], kind
             assert all(entry is None for entry in entries), kind
 
-    def test_the_ppsx_alias_refuses_cleanly_on_the_geometry_lane(
+    def test_the_ppsx_alias_serves_cleanly_on_the_geometry_lane(
         self, tmp_path: Path
     ) -> None:
-        """The known alias divergence, pinned (the conversion lane's own
-        forced-oxide pin, mirrored here): the ppsx container resolves as
-        the pptx kind, the geometry lane is office_oxide, and
-        office_oxide refuses the slideshow content type — a typed
-        ValueError, never a silent fallback and never a crash. Under
-        backend='anydoc' the capability refusal fires first (the pinned
-        order)."""
-        path = materialize_engine(tmp_path, "ppsx_rich")
-        with pytest.raises(ValueError, match="(?i)format mismatch") as raised:
-            page_geometry(path)
-        assert "expected a PresentationML presentation" in str(raised.value)
+        """The ppsx slideshow container resolves as pptx and serves cleanly on
+        the geometry lane, matching the base pptx fixture. Under
+        backend='anydoc' the capability refusal still fires."""
+        ppsx_path = materialize_engine(tmp_path, "ppsx_rich")
+        pptx_path = materialize_engine(tmp_path, "pptx_rich")
+        assert page_geometry(ppsx_path) == page_geometry(pptx_path)
+        assert len(page_geometry(ppsx_path)) == UNIT_COUNTS["ppsx_rich"]
         with pytest.raises(ValueError, match="cannot serve page geometry for pptx"):
-            page_geometry(path, backend="anydoc")
+            page_geometry(ppsx_path, backend="anydoc")
 
     def test_pdf_pages_align_with_the_page_count_probe(self, tmp_path: Path) -> None:
         """The length law's PDF half, explicit: one entry per page of the
@@ -484,21 +469,11 @@ class TestPageGeometry:
         """The format=/data= parity: for every matrix row, the data= call
         (resolved by sniff, or by format= where the bytes are
         signature-less) answers byte-identically to the path= call, and
-        an explicit format= never changes the answer. The ppsx alias's
-        rows are the refusal's parity: both lanes, the same typed
-        ValueError."""
+        an explicit format= never changes the answer."""
         for kind in sorted(ENGINES_CORPUS):
             path = materialize_engine(tmp_path, kind)
             data = Path(path).read_bytes()
             name = engine_format_name(kind)
-            if kind in REFUSES_ON_THE_GEOMETRY_LANE:
-                with pytest.raises(ValueError):
-                    page_geometry(path)
-                with pytest.raises(ValueError):
-                    page_geometry(data=data)
-                with pytest.raises(ValueError):
-                    page_geometry(data=data, format=name)
-                continue
             by_path = page_geometry(path)
             assert page_geometry(data=data) == by_path, kind
             assert page_geometry(data=data, format=name) == by_path, kind
@@ -1574,10 +1549,6 @@ class TestPageLayout:
         unit counts with EMPTY layout lists; single-flow → exactly one
         entry with geometry None. The shared corpus sweeps it."""
         path = materialize_engine(tmp_path, kind)
-        if kind in REFUSES_ON_THE_GEOMETRY_LANE:
-            with pytest.raises(ValueError, match="(?i)format mismatch"):
-                page_layout(path)
-            return
         entries = page_layout(path)
         if kind.startswith("pdf"):
             assert len(entries) == pdf_page_count(path), kind

@@ -16,51 +16,116 @@ use super::*;
 /// shape). A method-8 part carries its content deflate-compressed (the
 /// reader's method 8), anything else stored.
 pub(super) fn zip_container(parts: &[(&str, u16, &[u8], Option<u32>)]) -> Vec<u8> {
-    use std::io::Write as _;
+    let entries: Vec<Entry<'_>> = parts
+        .iter()
+        .map(|(name, method, body, declare)| Entry {
+            name,
+            body,
+            method: *method,
+            declare: declare.map(u64::from),
+            ..Entry::honest(name, body, *method)
+        })
+        .collect();
+    assemble(&entries)
+}
 
+/// One entry of a hand-built container, with every field the local header
+/// could disagree with its central record on (and the two size declarations)
+/// kept apart. The concise [`zip_container`] table builds honest entries;
+/// the local/central smuggling fixtures below set the disagreements
+/// explicitly.
+struct Entry<'a> {
+    name: &'a str,
+    body: &'a [u8],
+    /// The compression method both records carry unless `local_method` lies.
+    method: u16,
+    /// The central record's declared uncompressed size (`None`: the real
+    /// one).
+    declare: Option<u64>,
+    /// The central record's declared compressed size (`None`: the real one).
+    declare_compressed: Option<u64>,
+    /// The format's general-purpose flags in the central record.
+    flags: u16,
+    /// Names the local header's file name instead of `name`.
+    local_name: Option<&'a str>,
+    /// The compression method written into the local header only.
+    local_method: Option<u16>,
+    /// The general-purpose flags written into the local header only.
+    local_flags: u16,
+    /// Writes bit 3 in both records and zero CRC/sizes in the local header:
+    /// the streaming-writer shape.
+    streaming: bool,
+}
+
+impl<'a> Entry<'a> {
+    fn honest(name: &'a str, body: &'a [u8], method: u16) -> Self {
+        Self {
+            name,
+            body,
+            method,
+            declare: None,
+            declare_compressed: None,
+            flags: 0,
+            local_name: None,
+            local_method: None,
+            local_flags: 0,
+            streaming: false,
+        }
+    }
+}
+
+/// Write `entries` as a whole ZIP container: locals, data, central directory,
+/// end-of-directory record.
+fn assemble(entries: &[Entry<'_>]) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut records: Vec<(u32, String, u16, u32, u32)> = Vec::new();
-    for (name, method, content, _declare) in parts {
-        let (data, csize, actual) = match *method {
+    let mut records: Vec<(u32, &Entry<'_>, Vec<u8>, u64, u64)> = Vec::new();
+    for entry in entries {
+        let (data, compressed_size) = match entry.method {
             8 => {
-                let mut encoder =
-                    flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-                encoder.write_all(content).unwrap();
-                let data = encoder.finish().unwrap();
-                let len = data.len() as u32;
-                (data, len, len)
+                let data = deflate(entry.body);
+                let len = data.len() as u64;
+                (data, len)
             }
-            _ => {
-                let len = content.len() as u32;
-                (content.to_vec(), len, len)
-            }
+            _ => (entry.body.to_vec(), entry.body.len() as u64),
         };
-        records.push((out.len() as u32, name.to_string(), *method, csize, actual));
+        let actual = entry.body.len() as u64;
+        let offset = out.len() as u32;
+        let local_name = entry.local_name.unwrap_or(entry.name).as_bytes();
+        let local_flags = entry.local_flags | if entry.streaming { 0x08 } else { 0 };
+        let (local_compressed, local_uncompressed) = if entry.streaming {
+            (0u64, 0u64)
+        } else {
+            (compressed_size, actual)
+        };
         out.extend_from_slice(&ZIP_LOCAL_HEADER_SIG);
         out.extend_from_slice(&20u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&local_flags.to_le_bytes());
+        out.extend_from_slice(&entry.local_method.unwrap_or(entry.method).to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&csize.to_le_bytes());
-        out.extend_from_slice(&actual.to_le_bytes());
-        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(local_compressed as u32).to_le_bytes());
+        out.extend_from_slice(&(local_uncompressed as u32).to_le_bytes());
+        out.extend_from_slice(&(local_name.len() as u16).to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(local_name);
         out.extend_from_slice(&data);
+        records.push((offset, entry, data, compressed_size, actual));
     }
     let cd_offset = out.len() as u32;
-    for (offset, name, method, csize, actual) in &records {
-        let declared = declare_of(parts, name).unwrap_or(*actual);
+    for (offset, entry, _data, compressed_size, actual) in &records {
+        let name = entry.name.as_bytes();
+        let declared = entry.declare.unwrap_or(*actual);
+        let declared_compressed = entry.declare_compressed.unwrap_or(*compressed_size);
+        let flags = entry.flags | if entry.streaming { 0x08 } else { 0 };
         out.extend_from_slice(&ZIP_CENTRAL_SIG);
         out.extend_from_slice(&20u16.to_le_bytes());
         out.extend_from_slice(&20u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&entry.method.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&csize.to_le_bytes());
-        out.extend_from_slice(&declared.to_le_bytes());
+        out.extend_from_slice(&(declared_compressed as u32).to_le_bytes());
+        out.extend_from_slice(&(declared as u32).to_le_bytes());
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
@@ -68,7 +133,7 @@ pub(super) fn zip_container(parts: &[(&str, u16, &[u8], Option<u32>)]) -> Vec<u8
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&offset.to_le_bytes());
-        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(name);
     }
     let cd_size = out.len() as u32 - cd_offset;
     out.extend_from_slice(&ZIP_EOCD_SIG);
@@ -82,14 +147,49 @@ pub(super) fn zip_container(parts: &[(&str, u16, &[u8], Option<u32>)]) -> Vec<u8
     out
 }
 
-/// The `declare` override of the named part (the builder's own table,
-/// keyed by name so the central-directory loop above can stay a flat
-/// walk).
-pub(super) fn declare_of(parts: &[(&str, u16, &[u8], Option<u32>)], name: &str) -> Option<u32> {
-    parts
-        .iter()
-        .find(|(part, ..)| *part == name)
-        .and_then(|(.., declare)| *declare)
+/// Deflate-compress `body` exactly as [`Entry`] would, so a fixture can name
+/// the real compressed stream a part carries.
+fn deflate(body: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut encoder =
+        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(body).unwrap();
+    encoder.finish().unwrap()
+}
+
+/// One part's inflated byte count under `limits` and a fresh scratch buffer.
+fn inflated_of(
+    container: &[u8],
+    part: &ZipPart<'_>,
+    remaining: u64,
+    limits: &ZipAuditLimits,
+) -> Result<u64, ZipAuditError> {
+    let mut scratch = vec![0u8; 64 * 1024];
+    part_inflated_bytes(container, part, remaining, limits, &mut scratch)
+}
+
+/// `limits` with only the named dials changed: every fixture-scale test says
+/// which bound it exercises and keeps the rest of the production posture.
+fn limits_with(tune: impl FnOnce(&mut ZipAuditLimits)) -> ZipAuditLimits {
+    let mut limits = ZipAuditLimits::DEFAULT;
+    tune(&mut limits);
+    limits
+}
+
+/// Insert `padding` between the last part's data and the central directory,
+/// rebasing the end record's directory offset: the shape a part whose
+/// declared compressed span is wider than its deflate stream has.
+fn pad_before_directory(container: &[u8], padding: &[u8]) -> Vec<u8> {
+    let eocd = container.len() - 22;
+    let cd_offset =
+        u32::from_le_bytes(container[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+    let mut out = container[..cd_offset].to_vec();
+    out.extend_from_slice(padding);
+    out.extend_from_slice(&container[cd_offset..]);
+    let at = out.len() - 22 + 16;
+    let rebased = (cd_offset + padding.len()) as u32;
+    out[at..at + 4].copy_from_slice(&rebased.to_le_bytes());
+    out
 }
 
 #[test]
@@ -110,23 +210,50 @@ fn oxide_audit_passes_a_legit_container() {
 }
 
 #[test]
-fn oxide_audit_refuses_a_multi_part_bomb_on_declared_sizes() {
-    // Two parts declaring 300 MiB each: both are under office_oxide
-    // 0.1.17's 512 MiB per-part cap and 2 GiB package-wide account, so
-    // tors's stricter 512 MiB total ceiling catches the container. The
-    // declared pass refuses without inflating a byte, naming the part
-    // that breaches, the sum, and the ceiling's own number.
+fn oxide_audit_refuses_one_part_over_the_per_part_ceiling() {
+    // One stored part declaring 130 MiB: under the 512 MiB total ceiling and
+    // under the 1544x a 130 MiB declaration from 90 KiB would claim (the
+    // ratio check never sees it), over the 128 MiB per-part ceiling. The
+    // declared pass refuses without inflating a byte, naming the part and the
+    // per-part ceiling's own number.
     let tiny = b"<w:document/>";
-    let container = zip_container(&[
-        ("word/document.xml", 0, tiny, Some(300 * 1024 * 1024)),
-        ("word/header1.xml", 0, tiny, Some(300 * 1024 * 1024)),
-    ]);
+    let container = zip_container(&[("word/document.xml", 0, tiny, Some(130 * 1024 * 1024))]);
     let Err(DocumentError::Convert(what)) = audit_oxide_container(&container) else {
-        panic!("the multi-part bomb must be refused");
+        panic!("a part past the per-part ceiling must be refused");
+    };
+    assert!(what.contains("decompression limit exceeded"), "{what}");
+    assert!(what.contains("134217728"), "{what}");
+    assert!(what.contains("word/document.xml"), "{what}");
+}
+
+#[test]
+fn oxide_audit_refuses_the_total_ceiling_across_parts() {
+    // Parts declaring exactly 16 MiB each are exempt from the ratio heuristic
+    // (its floor, not past it), so only the total ceiling can catch the
+    // container: 32 parts sum to exactly the 512 MiB ceiling and are admitted,
+    // and a 33rd takes it past. The declared pass refuses without inflating a
+    // byte, naming the ceiling's own number.
+    let tiny = b"<w:document/>";
+    let names: Vec<String> = (0..33)
+        .map(|index| format!("word/part{index}.xml"))
+        .collect();
+    let parts_at = |count: usize| -> Vec<(&str, u16, &[u8], Option<u32>)> {
+        names[..count]
+            .iter()
+            .map(|name| (name.as_str(), 0, tiny.as_slice(), Some(16 * 1024 * 1024)))
+            .collect()
+    };
+    assert!(
+        audit_oxide_container(&zip_container(&parts_at(32))).is_ok(),
+        "a container of exactly the total ceiling is admitted"
+    );
+    let Err(DocumentError::Convert(what)) = audit_oxide_container(&zip_container(&parts_at(33)))
+    else {
+        panic!("a container past the total ceiling must be refused");
     };
     assert!(what.contains("decompression limit exceeded"), "{what}");
     assert!(what.contains("536870912"), "{what}");
-    assert!(what.contains("word/header1.xml"), "{what}");
+    assert!(what.contains("across all parts"), "{what}");
 }
 
 #[test]
@@ -139,14 +266,14 @@ fn oxide_audit_counts_the_inflated_bytes_exactly() {
         content.extend_from_slice(b"<w:t>quarterly</w:t>");
     }
     let container = zip_container(&[("word/document.xml", 8, &content, None)]);
-    let parts = zip_parts(&container).unwrap().unwrap();
+    let parts = zip_parts(&container, usize::MAX).unwrap().unwrap();
     assert_eq!(parts.len(), 1);
-    let count = part_inflated_bytes(&container, &parts[0], u64::MAX).unwrap();
+    let count = inflated_of(&container, &parts[0], u64::MAX, &ZipAuditLimits::DEFAULT).unwrap();
     assert_eq!(count, content.len() as u64);
     let stored = zip_container(&[("word/document.xml", 0, &content, None)]);
-    let parts = zip_parts(&stored).unwrap().unwrap();
+    let parts = zip_parts(&stored, usize::MAX).unwrap().unwrap();
     assert_eq!(
-        part_inflated_bytes(&stored, &parts[0], u64::MAX).unwrap(),
+        inflated_of(&stored, &parts[0], u64::MAX, &ZipAuditLimits::DEFAULT).unwrap(),
         content.len() as u64
     );
 }
@@ -163,26 +290,27 @@ fn oxide_audit_inflates_only_one_byte_past_the_remaining_budget() {
         content.extend_from_slice(b"<w:t>quarterly</w:t>");
     }
     let container = zip_container(&[("word/document.xml", 8, &content, None)]);
-    let parts = zip_parts(&container).unwrap().unwrap();
+    let parts = zip_parts(&container, usize::MAX).unwrap().unwrap();
+    let limits = ZipAuditLimits::DEFAULT;
     assert_eq!(
-        part_inflated_bytes(&container, &parts[0], 1024).unwrap(),
+        inflated_of(&container, &parts[0], 1024, &limits).unwrap(),
         1025,
         "a deflated part counts at most `remaining + 1` bytes"
     );
     assert_eq!(
-        part_inflated_bytes(&container, &parts[0], 0).unwrap(),
+        inflated_of(&container, &parts[0], 0, &limits).unwrap(),
         1,
         "a spent budget still proves the breach with one byte"
     );
     assert_eq!(
-        part_inflated_bytes(&container, &parts[0], content.len() as u64 + 7).unwrap(),
+        inflated_of(&container, &parts[0], content.len() as u64 + 7, &limits).unwrap(),
         content.len() as u64,
         "a budget the part fits in returns the part's own size"
     );
     let stored = zip_container(&[("word/document.xml", 0, &content, None)]);
-    let parts = zip_parts(&stored).unwrap().unwrap();
+    let parts = zip_parts(&stored, usize::MAX).unwrap().unwrap();
     assert_eq!(
-        part_inflated_bytes(&stored, &parts[0], 0).unwrap(),
+        inflated_of(&stored, &parts[0], 0, &limits).unwrap(),
         content.len() as u64,
         "a stored part's count is its span, whatever the budget"
     );
@@ -220,6 +348,232 @@ fn oxide_audit_refuses_past_the_ceiling_with_the_remaining_budget_spent() {
         ("word/document.xml", 8, b"".as_slice(), Some(0)),
     ]);
     assert!(audit_oxide_container_within(&empty_part, CEILING).is_ok());
+}
+
+#[test]
+fn oxide_audit_admits_the_exact_entry_and_byte_boundaries() {
+    // Exact boundaries are admitted: a container of exactly the entry cap, a
+    // part of exactly the per-part ceiling, and parts summing to exactly the
+    // total ceiling. One past each is refused. Fixture-scale dials keep the
+    // arithmetic honest without gigabytes of fixture.
+    let body = b"<w:t>quarterly</w:t>";
+    let entries = [
+        ("word/document.xml", 0, body.as_slice(), None),
+        ("word/header1.xml", 0, body.as_slice(), None),
+    ];
+    let container = zip_container(&entries);
+    let at_cap = limits_with(|limits| limits.max_entries = 2);
+    assert!(audit_container_with_limits(&container, &at_cap).is_ok());
+    let over_cap = limits_with(|limits| limits.max_entries = 1);
+    let Err(ZipAuditError::TooManyEntries { entries, ceiling }) =
+        audit_container_with_limits(&container, &over_cap)
+    else {
+        panic!("an entry count past the cap must be refused");
+    };
+    assert_eq!((entries, ceiling), (2, 1));
+
+    let declare = body.len() as u64;
+    let exact = limits_with(|limits| {
+        limits.max_part_bytes = declare;
+        limits.max_total_bytes = declare * 2;
+    });
+    assert!(audit_container_with_limits(&container, &exact).is_ok());
+    let one_under = limits_with(|limits| {
+        limits.max_part_bytes = declare - 1;
+        limits.max_total_bytes = declare * 2;
+    });
+    assert!(matches!(
+        audit_container_with_limits(&container, &one_under),
+        Err(ZipAuditError::DeclaredPart { .. })
+    ));
+    let total_under = limits_with(|limits| {
+        limits.max_part_bytes = declare;
+        limits.max_total_bytes = declare * 2 - 1;
+    });
+    assert!(matches!(
+        audit_container_with_limits(&container, &total_under),
+        Err(ZipAuditError::DeclaredTotal { .. })
+    ));
+}
+
+#[test]
+fn oxide_audit_stops_a_repetitive_part_at_the_ratio_floor() {
+    // The floor is a byte count, not a ratio: a part of exactly the floor is
+    // exempt from the ratio heuristic (deflated zeros sit far above 1,000x),
+    // and one byte past it is refused on the ratio alone. The declarations
+    // here lie at the floor, so only the actual pass can catch the second.
+    let floor = 16 * 1024 * 1024;
+    let zeros = vec![0u8; floor];
+    let container = zip_container(&[("word/document.xml", 8, &zeros, None)]);
+    assert!(audit_oxide_container(&container).is_ok());
+
+    let past = vec![0u8; floor + 1];
+    let lying = assemble(&[Entry {
+        declare: Some(floor as u64),
+        ..Entry::honest("word/document.xml", &past, 8)
+    }]);
+    let Err(DocumentError::Convert(what)) = audit_oxide_container(&lying) else {
+        panic!("a part past the ratio floor must be refused");
+    };
+    assert!(what.contains("inflation ratio"), "{what}");
+    assert!(what.contains("word/document.xml"), "{what}");
+}
+
+#[test]
+fn oxide_audit_admits_the_exact_ratio_multiple_and_refuses_one_below() {
+    // The ratio arithmetic at its own boundary: with the limit set to the
+    // part's real inflated/compressed multiple the part is admitted, one
+    // multiple below it is refused. The limit is derived from the fixture's
+    // own compressed size, so the test pins the comparison (strictly greater
+    // than), not a particular deflate implementation.
+    let zeros = vec![0u8; 100_000];
+    let container = zip_container(&[("word/document.xml", 8, &zeros, None)]);
+    let parts = zip_parts(&container, usize::MAX).unwrap().unwrap();
+    let compressed = parts[0].compressed_size;
+    let exact = (zeros.len() as u64).div_ceil(compressed);
+    assert!(
+        exact > 1,
+        "the fixture must compress for the ratio to apply"
+    );
+    let at = limits_with(|limits| {
+        limits.max_inflate_ratio = exact;
+        limits.inflate_ratio_floor = 1024;
+    });
+    assert!(audit_container_with_limits(&container, &at).is_ok());
+    let below = limits_with(|limits| {
+        limits.max_inflate_ratio = exact - 1;
+        limits.inflate_ratio_floor = 1024;
+    });
+    assert!(matches!(
+        audit_container_with_limits(&container, &below),
+        Err(ZipAuditError::DeclaredRatio { .. })
+    ));
+}
+
+#[test]
+fn oxide_audit_refuses_a_part_past_the_actual_part_ceiling() {
+    // A part declaring 1,000 bytes but inflating past the per-part ceiling:
+    // the declarations pass, the actual inflate does not. The ceiling here is
+    // fixture-scale, and the ratio heuristic is disabled so only the part
+    // ceiling can fire.
+    let content = vec![0u8; 1536 * 1024];
+    let container = assemble(&[Entry {
+        declare: Some(1_000),
+        ..Entry::honest("word/document.xml", &content, 8)
+    }]);
+    let limits = limits_with(|limits| {
+        limits.max_part_bytes = 1024 * 1024;
+        limits.inflate_ratio_floor = u64::MAX;
+    });
+    let Err(ZipAuditError::InflatedPart {
+        part_inflated,
+        ceiling,
+        ..
+    }) = audit_container_with_limits(&container, &limits)
+    else {
+        panic!("a part inflating past the per-part ceiling must be refused");
+    };
+    assert_eq!(ceiling, 1024 * 1024);
+    assert!(part_inflated > ceiling, "{part_inflated} within {ceiling}");
+}
+
+#[test]
+fn oxide_audit_refuses_a_local_header_that_disagrees_with_the_directory() {
+    // The local/central smuggling family: a directory record naming one part
+    // over a local header naming another, over a local header that names a
+    // different compression method, and over a local header that flips the
+    // encryption bit. Each is refused before any inflate.
+    let body = b"<w:document/>";
+    for (label, entry, expected) in [
+        (
+            "a local header naming another part",
+            Entry {
+                local_name: Some("word/other.xml"),
+                ..Entry::honest("word/document.xml", body, 0)
+            },
+            "file name",
+        ),
+        (
+            "a local header naming another method",
+            Entry {
+                local_method: Some(8),
+                ..Entry::honest("word/document.xml", body, 0)
+            },
+            "compression method",
+        ),
+        (
+            "a local header flipping the encryption bit",
+            Entry {
+                local_flags: 1,
+                ..Entry::honest("word/document.xml", body, 0)
+            },
+            "encryption flag",
+        ),
+    ] {
+        let container = assemble(&[entry]);
+        let Err(DocumentError::Convert(what)) = audit_oxide_container(&container) else {
+            panic!("{label} must be refused");
+        };
+        assert!(
+            what.contains("disagrees with the central directory"),
+            "{label}: {what}"
+        );
+        assert!(what.contains(expected), "{label}: {what}");
+    }
+
+    // Strong encryption is refused even when both records agree on it.
+    let strong = assemble(&[Entry {
+        flags: 0x41,
+        local_flags: 0x41,
+        ..Entry::honest("word/document.xml", body, 0)
+    }]);
+    let Err(DocumentError::Convert(what)) = audit_oxide_container(&strong) else {
+        panic!("a strongly encrypted part must be refused");
+    };
+    assert!(what.contains("strong encryption"), "{what}");
+}
+
+#[test]
+fn oxide_audit_refuses_a_span_past_the_end_of_the_container() {
+    // The directory declares 4 KiB compressed for a 13-byte part: the reader
+    // would take a stream that is not all there, so the audit refuses it as
+    // truncated rather than clamping the span and passing.
+    let container = assemble(&[Entry {
+        declare_compressed: Some(4096),
+        ..Entry::honest("word/document.xml", b"<w:document/>", 0)
+    }]);
+    let Err(DocumentError::Convert(what)) = audit_oxide_container(&container) else {
+        panic!("a span past the end of the container must be refused");
+    };
+    assert!(what.contains("not all there"), "{what}");
+}
+
+#[test]
+fn oxide_audit_admits_a_streaming_writer_container() {
+    // The streaming shape real writers emit (general-purpose bit 3 set, local
+    // CRC and sizes left zero, the directory carrying the truth): nothing the
+    // audit checks may depend on those local fields.
+    let container = assemble(&[Entry {
+        streaming: true,
+        ..Entry::honest("word/document.xml", b"<w:document>hello</w:document>", 8)
+    }]);
+    assert!(audit_oxide_container(&container).is_ok());
+}
+
+#[test]
+fn oxide_audit_admits_a_part_with_trailing_deflate_padding() {
+    // A deflated part whose declared compressed span is wider than its
+    // deflate stream (trailing padding after the end-of-stream marker): the
+    // decoder stops at the marker, the count is the part's real size, and the
+    // container is admitted.
+    let body = b"<w:document>hello</w:document>";
+    let stream = deflate(body);
+    let container = assemble(&[Entry {
+        declare_compressed: Some((stream.len() + 32) as u64),
+        ..Entry::honest("word/document.xml", body, 8)
+    }]);
+    let padded = pad_before_directory(&container, &[0u8; 32]);
+    assert!(audit_oxide_container(&padded).is_ok());
 }
 
 #[test]
@@ -308,8 +662,33 @@ fn zip_parts_deduplicates_repeated_eocd_candidates_and_caps_amplification() {
     duplicated.extend_from_slice(&tail);
 
     // Deduplication yields exactly the 50 unique entries, not 201 * 50.
-    let parts = zip_parts(&duplicated).unwrap().unwrap();
+    let parts = zip_parts(&duplicated, usize::MAX).unwrap().unwrap();
     assert_eq!(parts.len(), entries.len());
+
+    // The same records reached under two prepend deltas are distinct audit
+    // entries because their rebased local-header offsets differ. The union,
+    // not only each candidate, must enforce the entry ceiling.
+    let mut additive = base_zip.clone();
+    additive.extend_from_slice(&ZIP_EOCD_SIG);
+    additive.extend_from_slice(&0u16.to_le_bytes());
+    additive.extend_from_slice(&0u16.to_le_bytes());
+    additive.extend_from_slice(&records.to_le_bytes());
+    additive.extend_from_slice(&records.to_le_bytes());
+    additive.extend_from_slice(&0u32.to_le_bytes());
+    additive.extend_from_slice(&(cd_offset as u32 - 1).to_le_bytes());
+    additive.extend_from_slice(&0u16.to_le_bytes());
+    match zip_parts(&additive, entries.len()) {
+        Err(ZipAuditError::TooManyEntries {
+            entries: found,
+            ceiling,
+        }) => {
+            assert_eq!(found, entries.len() as u64 + 1);
+            assert_eq!(ceiling, entries.len());
+        }
+        Err(other) => panic!("expected the union entry cap, got {other:?}"),
+        Ok(_) => panic!("the deduplicated union grew past its entry cap"),
+    }
+
     let converted = to_markdown(duplicated, None, Some("docx"), Backend::Oxide, None).unwrap();
     assert!(converted.output.contains("hello"), "{}", converted.output);
 
@@ -332,7 +711,7 @@ fn zip_parts_deduplicates_repeated_eocd_candidates_and_caps_amplification() {
     }
     let mut hostile = base_zip;
     hostile.extend_from_slice(&varying_tail);
-    match zip_parts(&hostile) {
+    match zip_parts(&hostile, usize::MAX) {
         Err(ZipAuditError::DirectoryUnparsed { why }) => {
             assert!(why.contains("central-directory audit budget"), "{why}");
         }
@@ -385,4 +764,162 @@ fn sniff_bounds_zip_metadata_decompression_while_preserving_large_body_ooxml() {
             ("word/document.xml", 8, &big_body, Some(3 * 1024 * 1024)),
         ]);
     assert_eq!(sniff(&large_docx), Some("docx"));
+}
+
+#[test]
+fn anydoc_audit_rejects_cfb_prefixed_zip_while_legacy_xls_with_stray_eocd_converts() {
+    // A valid CFB container (`LEGACY_DOC`) prepended to a DOCX container with a
+    // 130 MiB declared part clears `msg_impl::check_ole_directory`, so only the
+    // anydoc ZIP audit can stop it before `anydoc` opens the appended archive
+    // with `zip::ZipArchive`. Both `Backend::Auto` and `Backend::Anydoc` must
+    // refuse it identically to the bare container.
+    let bomb = zip_container(&[
+        ("[Content_Types].xml", 0, b"<Types/>", None),
+        (
+            "word/document.xml",
+            0,
+            b"<w:document/>",
+            Some(130 * 1024 * 1024),
+        ),
+    ]);
+    let mut prefixed = LEGACY_DOC.to_vec();
+    prefixed.extend_from_slice(&bomb);
+    assert!(msg_impl::check_ole_directory(&prefixed).is_ok());
+    for backend in [Backend::Auto, Backend::Anydoc] {
+        let Err(DocumentError::Convert(what)) = to_markdown(
+            prefixed.clone(),
+            Some("bomb.docx"),
+            Some("docx"),
+            backend,
+            None,
+        ) else {
+            panic!("a CFB-prefixed ZIP bomb must be refused on {backend:?}");
+        };
+        assert!(what.contains("max_entry_bytes"), "{backend:?}: {what}");
+        assert!(what.contains("word/document.xml"), "{backend:?}: {what}");
+    }
+
+    // Genuine legacy .xls (even with stray PK\x05\x06 bytes appended) routes to
+    // anydoc's BIFF/CFB reader and converts cleanly rather than tripping the
+    // ZIP container audit.
+    let mut xls_with_stray_eocd = LEGACY_XLS.to_vec();
+    xls_with_stray_eocd.extend_from_slice(&ZIP_EOCD_SIG);
+    xls_with_stray_eocd.extend_from_slice(&[0u8; 18]);
+    for backend in [Backend::Auto, Backend::Anydoc] {
+        let converted = to_markdown(
+            xls_with_stray_eocd.clone(),
+            Some("legacy.xls"),
+            Some("xls"),
+            backend,
+            None,
+        )
+        .expect("genuine legacy .xls with stray EOCD bytes must convert cleanly");
+        assert_eq!(converted.format, "xls");
+    }
+}
+
+/// Build a valid ZIP64 archive (EOCD64 record, EOCD64 locator, sentinel EOCD32)
+/// over honest stored/deflated entries so the differential oracle exercises the
+/// ZIP64 directory ladder alongside zip32, prepended, and streaming fixtures.
+fn assemble_zip64(entries: &[Entry<'_>]) -> Vec<u8> {
+    let base = assemble(entries);
+    let eocd32_pos = base.len() - 22;
+    let cd_size = u32::from_le_bytes(base[eocd32_pos + 12..eocd32_pos + 16].try_into().unwrap());
+    let cd_offset = u32::from_le_bytes(base[eocd32_pos + 16..eocd32_pos + 20].try_into().unwrap());
+    let count = entries.len() as u64;
+    let mut out = base[..eocd32_pos].to_vec();
+    let eocd64_pos = out.len() as u64;
+    out.extend_from_slice(&ZIP64_EOCD_SIG);
+    out.extend_from_slice(&44u64.to_le_bytes());
+    out.extend_from_slice(&45u16.to_le_bytes());
+    out.extend_from_slice(&45u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&u64::from(cd_size).to_le_bytes());
+    out.extend_from_slice(&u64::from(cd_offset).to_le_bytes());
+    out.extend_from_slice(&ZIP64_LOCATOR_SIG);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&eocd64_pos.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&ZIP_EOCD_SIG);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&u16::MAX.to_le_bytes());
+    out.extend_from_slice(&u16::MAX.to_le_bytes());
+    out.extend_from_slice(&u32::MAX.to_le_bytes());
+    out.extend_from_slice(&u32::MAX.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn zip_audit_directory_resolution_matches_zip_archive_oracle() {
+    let sample_entries = [
+        Entry::honest("[Content_Types].xml", b"<Types/>", 0),
+        Entry::honest(
+            "word/document.xml",
+            b"<w:document>alpha beta gamma</w:document>",
+            8,
+        ),
+    ];
+    let valid = assemble(&sample_entries);
+    let mut prepended = b"#!/bin/sh\nprepend-prefix-bytes\n".to_vec();
+    prepended.extend_from_slice(&valid);
+    let streaming = assemble(&[
+        Entry {
+            streaming: true,
+            ..Entry::honest("[Content_Types].xml", b"<Types/>", 0)
+        },
+        Entry {
+            streaming: true,
+            ..Entry::honest("word/document.xml", b"<w:document>streamed</w:document>", 8)
+        },
+    ]);
+    let zip64 = assemble_zip64(&sample_entries);
+
+    for (label, bytes) in [
+        ("valid", valid),
+        ("prepended", prepended),
+        ("streaming bit-3", streaming),
+        ("zip64", zip64),
+    ] {
+        let mut archive = ::zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice()))
+            .unwrap_or_else(|err| panic!("{label}: zip::ZipArchive failed: {err}"));
+        let parts = zip_parts(&bytes, ZipAuditLimits::DEFAULT.max_entries)
+            .unwrap_or_else(|err| panic!("{label}: zip_parts failed: {err:?}"))
+            .expect("valid archive resolves a directory");
+        assert_eq!(parts.len(), archive.len(), "{label}: entry count");
+        for (idx, part) in parts.iter().enumerate() {
+            let entry = archive
+                .by_index(idx)
+                .unwrap_or_else(|err| panic!("{label}[{idx}]: by_index failed: {err}"));
+            let local = local_header(&bytes, part)
+                .unwrap_or_else(|err| panic!("{label}[{idx}]: local_header failed: {err:?}"));
+            assert_eq!(part.name, entry.name_raw(), "{label}[{idx}]: name_raw");
+            let expected_method = match entry.compression() {
+                ::zip::CompressionMethod::Stored => 0,
+                ::zip::CompressionMethod::Deflated => 8,
+                other => panic!("{label}[{idx}]: unexpected compression {other:?}"),
+            };
+            assert_eq!(part.method, expected_method, "{label}[{idx}]: compression");
+            assert_eq!(part.uncompressed_size, entry.size(), "{label}[{idx}]: size");
+            assert_eq!(
+                part.compressed_size,
+                entry.compressed_size(),
+                "{label}[{idx}]: compressed_size"
+            );
+            assert_eq!(
+                part.header_start,
+                entry.header_start(),
+                "{label}[{idx}]: header_start"
+            );
+            assert_eq!(
+                Some(local.data_start as u64),
+                entry.data_start(),
+                "{label}[{idx}]: data_start"
+            );
+        }
+    }
 }

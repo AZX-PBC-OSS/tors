@@ -1,8 +1,10 @@
 """Contract suite for ``tors.documents.document_structure`` and its typed
-per-format payloads (``DocxStructure``, ``XlsxStructure``, ``HtmlStructure``).
+per-format payloads (``DocxStructure``, ``XlsxStructure``, ``PptxStructure``,
+``HtmlStructure``).
 
-Exercises the raw-layer structure extraction contract across DOCX, XLSX, and
-HTML: headings, lists, links, images, tables, sections, XLSX temporal decoding
+Exercises the raw-layer structure extraction contract across DOCX, XLSX, PPTX,
+and HTML: headings, lists, links, images, tables, sections, slides and shapes,
+XLSX temporal decoding
 and number-format provenance, per-field ``max_cell_chars`` and cumulative text
 budgets, entry-cap boundaries, salvage/damage reporting, refusal ordering,
 async parity, and GIL-release responsiveness.
@@ -14,6 +16,7 @@ import asyncio
 import gc
 import io
 import os
+import struct
 from datetime import datetime, time
 from pathlib import Path
 
@@ -39,6 +42,7 @@ from documents import (
     generate_html_shared_leaves,
     generate_html_structure,
     generate_msg_structure,
+    generate_pptx_structure,
     generate_xlsx_cells,
     generate_xlsx_chart,
     generate_xlsx_damaged,
@@ -69,6 +73,7 @@ else:
         DocxCell,
         DocxStructure,
         HtmlStructure,
+        PptxStructure,
         XlsxStructure,
         document_structure,
         to_markdown,
@@ -532,7 +537,11 @@ class TestDocumentStructure:
         for bad in (0, -1):
             with pytest.raises(ValueError, match="max_cell_chars"):
                 document_structure(data=data, max_cell_chars=bad)
-        for non_xlsx in (generate_docx_structure(), generate_html_structure()):
+        for non_xlsx in (
+            generate_docx_structure(),
+            generate_pptx_structure(),
+            generate_html_structure(),
+        ):
             with pytest.raises(ValueError, match="max_cell_chars serves xlsx only"):
                 document_structure(data=non_xlsx, max_cell_chars=10)
         # the option refusals are sequenced after the capability refusal
@@ -918,7 +927,8 @@ class TestDocumentStructure:
         assert repr(table) == f"DocxTable(rows=2, cols=1, cells={table.cells!r}, caption=None)"
         assert repr(docx) == (
             f"DocxStructure(blocks={docx.blocks!r}, sections=1, footnotes=0, "
-            "endnotes=0, comments=0, entries_truncated=false)"
+            "endnotes=0, comments=0, unreadable_parts=[], entries_truncated=false, "
+            "text_truncated=false, has_macros=false)"
         )
 
     def test_small_html_container_and_annotation_reprs_are_byte_identical(self) -> None:
@@ -1549,14 +1559,16 @@ class TestDocumentStructure:
         docx = report.payload
         assert docx.entries_truncated is True
         assert len(docx.blocks) == 1
-        # the block spent 1 of the 200,000; its cells the rest — a
-        # BOUNDED payload, the pre-fix 1,000,000
+        # the block and the table object it carries spend 1 each of the
+        # 200,000; its cells the rest — a BOUNDED payload, the pre-fix
+        # 1,000,000
+        kept_cells = 200_000 - 2
         total_cells = sum(len(block.table.cells) for block in docx.blocks if block.table)
-        assert total_cells == 200_000 - 1
+        assert total_cells == kept_cells
         # the kept cells stay row-major (a stopped prefix of the row walk)
         table = docx.blocks[0].table
         assert table.rows == 1_000_000  # the grid metadata stays complete
-        assert [cell.row for cell in table.cells] == list(range(200_000 - 1))
+        assert [cell.row for cell in table.cells] == list(range(kept_cells))
 
         report = document_structure(data=generate_html_grid_cells(300_000))
         html = report.payload
@@ -1568,6 +1580,158 @@ class TestDocumentStructure:
         # the kept prefix is index-sound: the one node has no parent
         assert html.nodes[0].parent is None
         assert html.nodes[0].children == []
+
+    # --- the pptx payload ------------------------------------------------
+
+    def test_pptx_payload_pins(self) -> None:
+        """The pptx payload over the structure fixture: the slides in
+        presentation order (name, hidden flag, damage), the flattened
+        preorder shapes with their parent links, the title placeholder and
+        alt text, the bulleted/auto-numbered/hyperlinked paragraphs, the
+        group's picture child (rid + format, never bytes), the table's
+        header flags, spans and merge cells, the speaker notes, the
+        comment with its resolved author, and the malformed slide reported
+        as damage plus an unreadable part."""
+        report = document_structure(data=generate_pptx_structure())
+        assert report.format == "pptx"
+        assert isinstance(report.payload, PptxStructure)
+        pptx = report.payload
+        assert pptx.has_macros is False
+        assert pptx.entries_truncated is False
+        assert pptx.text_truncated is False
+        assert len(pptx.unreadable_parts) == 1
+        assert "slide3.xml" in pptx.unreadable_parts[0]
+
+        assert [slide.index for slide in pptx.slides] == [0, 1, 2]
+        intro = pptx.slides[0]
+        assert (intro.name, intro.hidden, intro.damage) == ("Intro", False, None)
+        assert pptx.slides[1].hidden is True
+        assert pptx.slides[2].damage is not None
+
+        shapes = intro.shapes
+        assert [shape.index for shape in shapes] == list(range(len(shapes)))
+        for index, shape in enumerate(shapes):
+            if shape.parent is not None:
+                assert shape.parent < index
+        title = shapes[0]
+        assert (title.kind, title.id, title.parent) == ("shape", 2, None)
+        assert (title.name, title.alt_text, title.placeholder) == (
+            "Title 1",
+            "title alt",
+            "title",
+        )
+        assert [(p.kind, p.text) for p in title.paragraphs] == [("paragraph", "Program Review")]
+
+        body = shapes[1]
+        assert (body.placeholder, body.placeholder_index) == ("body", 1)
+        paragraphs = body.paragraphs
+        assert [p.kind for p in paragraphs] == ["list_item", "list_item", "paragraph", "list_item"]
+        assert (paragraphs[0].level, paragraphs[0].list_format, paragraphs[0].marker) == (
+            1,
+            "char",
+            "\u2022",
+        )
+        assert paragraphs[0].text == "first point"
+        assert (paragraphs[1].list_format, paragraphs[1].start_number) == ("auto_num", 3)
+        assert paragraphs[1].marker is None
+        links = paragraphs[2].links
+        assert [(link.text, link.href, link.anchor, link.tooltip) for link in links] == [
+            ("handbook", "https://handbook.example.com/torque", None, "the guide")
+        ]
+        assert (paragraphs[3].list_format, paragraphs[3].start_number) == ("auto_num", None)
+        assert paragraphs[3].text == "first default"
+
+        group = shapes[2]
+        assert group.kind == "group"
+        picture = shapes[3]
+        assert (picture.kind, picture.parent) == ("picture", 2)
+        assert picture.alt_text == "torque chart"
+        assert picture.paragraphs == []
+        image = picture.image
+        assert (image.relationship_id, image.file_ext, image.link_target) == (
+            "rId2",
+            "png",
+            None,
+        )
+
+        table_shape = shapes[4]
+        assert table_shape.kind == "table"
+        table = table_shape.table
+        assert (table.rows, table.cols) == (2, 2)
+        assert (table.first_row_header, table.last_row_header) == (True, False)
+        cells = table.cells
+        assert [(c.row, c.col, c.col_span, c.row_span, c.h_merge, c.v_merge) for c in cells] == [
+            (0, 0, 2, 1, True, False),
+            (1, 0, 1, 2, False, False),
+            (1, 1, 1, 1, False, True),
+        ]
+        assert [c.text for c in cells] == ["wide", "span", "continued"]
+
+        connector_shape = shapes[5]
+        assert (connector_shape.kind, connector_shape.id, connector_shape.name) == (
+            "connector",
+            7,
+            "Connector 1",
+        )
+        ole_shape = shapes[6]
+        assert (ole_shape.kind, ole_shape.id, ole_shape.name) == (
+            "ole_object",
+            8,
+            "Embedded Sheet",
+        )
+        graphic_shape = shapes[7]
+        assert (graphic_shape.kind, graphic_shape.id, graphic_shape.name) == (
+            "graphic",
+            9,
+            "Diagram 1",
+        )
+        assert [(p.kind, p.text) for p in graphic_shape.paragraphs] == [
+            ("paragraph", "Node Alpha"),
+            ("paragraph", "Node Beta"),
+        ]
+
+        assert [note.text for note in intro.notes] == ["speaker cue"]
+        assert [(c.author, c.text) for c in intro.comments] == [("Alice", "first remark")]
+
+    def test_pptx_payload_is_value_equal_across_reads(self) -> None:
+        """The pptx payload is deterministic: two reads compare equal while
+        their nested objects are distinct wrappers (the shared-view contract's
+        value semantics, never pointer identity)."""
+        first = document_structure(data=generate_pptx_structure())
+        second = document_structure(data=generate_pptx_structure())
+        assert first == second
+        assert first.payload == second.payload
+        assert first.payload is not second.payload
+        assert first.payload.slides[0] == second.payload.slides[0]
+        assert first.payload.slides[0] is not second.payload.slides[0]
+        assert first.payload.slides[0].shapes[4].table == second.payload.slides[0].shapes[4].table
+        assert first.payload.slides[0].comments[0].author == "Alice"
+
+    def test_the_fuzz_seed_carries_a_parseable_deck(self) -> None:
+        """The committed fuzz seed is a framed deck (a 4-byte variant selector,
+        a 2-byte payload-length ceiling, then the ZIP), and the payload really
+        parses into the pptx structure: a seed that stopped being a deck would
+        silently leave the fuzz lane's pptx contract unexercised."""
+        seed = (
+            Path(__file__).resolve().parent.parent
+            / "fuzz/seeds/documents_nonpdf/pptx_structure"
+        ).read_bytes()
+        selector, ceiling = struct.unpack("<IH", seed[:6])
+        # arbitrary's derive maps the selector into the enum's 16 variants with
+        # a multiply-shift: bucket 7 is `NonPdfFormat::Pptx`, the `PptxStructure` lane.
+        assert (selector * 16) >> 32 == 7
+        assert ceiling == len(seed) - 6
+        payload = document_structure(data=seed[6:]).payload
+        assert isinstance(payload, PptxStructure)
+        texts = [
+            paragraph.text
+            for shape in payload.slides[0].shapes
+            for paragraph in shape.paragraphs
+        ]
+        assert "Seed Deck" in texts
+        table = next(shape.table for shape in payload.slides[0].shapes if shape.table)
+        assert table.cells[0].text == "cell"
+        assert [note.text for note in payload.slides[0].notes] == ["seed note"]
 
     # --- the html payload -------------------------------------------------
 
@@ -1716,7 +1880,6 @@ class TestDocumentStructure:
         expected = {
             "doc": "converter-internal IR (no raw layer)",
             "ppt": "converter-internal IR (no raw layer)",
-            "pptx": "pptx's raw layer is reachable but its structure surface is not built yet",
             "rtf": "no structure surface exists for rtf",
             "odt": "no structure surface exists for odt",
             "ods": "no structure surface exists for ods",
@@ -1735,10 +1898,6 @@ class TestDocumentStructure:
         with pytest.raises(ValueError, match="converts fine") as raised:
             document_structure(data=b"junk", format="odt")
         assert "cannot serve odt" in str(raised.value)
-        # the ppsx alias resolves onto the pptx kind: the same refusal
-        with pytest.raises(ValueError, match="cannot serve pptx") as raised:
-            document_structure(data=ENGINES_CORPUS["ppsx_rich"])
-        assert "not built yet" in str(raised.value)
 
     def test_the_ole_container_refuses_with_the_union_message(self) -> None:
         """The Excel kind's OLE container: a legacy xls workbook OR an
@@ -1819,6 +1978,8 @@ class TestDocumentStructure:
             document_structure(path=str(docx_path), backend="anydoc")
         with pytest.raises(ValueError, match="cannot serve document_structure for xlsx"):
             document_structure(data=generate_xlsx_structure(), backend="anydoc")
+        with pytest.raises(ValueError, match="cannot serve document_structure for pptx"):
+            document_structure(data=generate_pptx_structure(), backend="anydoc")
         # auto/oxide identical on the served office rows
         assert document_structure(data=generate_docx_structure(), backend="oxide") == (
             document_structure(data=generate_docx_structure(), backend="auto")
@@ -1861,10 +2022,10 @@ class TestDocumentStructure:
             path.write_bytes(data)
             assert document_structure(str(path)) == document_structure(data=data)
 
-    def test_docm_and_xlsm_are_served(self) -> None:
-        """Macro-enabled alias containers resolve onto their served base
-        kinds (docm -> docx, xlsm -> xlsx), while ppsx resolves onto the
-        refused pptx kind (covered by the refusal test)."""
+    def test_docm_xlsm_and_ppsx_are_served(self) -> None:
+        """OOXML alias containers resolve onto their served base kinds
+        (docm -> docx, xlsm -> xlsx, ppsx -> pptx) and return the same
+        structure payload as their base fixtures."""
         docm = document_structure(data=ENGINES_CORPUS["docm_rich"])
         assert docm.format == "docx"
         assert isinstance(docm.payload, DocxStructure)
@@ -1873,6 +2034,11 @@ class TestDocumentStructure:
         assert xlsm.format == "xlsx"
         assert isinstance(xlsm.payload, XlsxStructure)
         assert xlsm.payload.sheets[0].name == "Samples"
+        ppsx = document_structure(data=ENGINES_CORPUS["ppsx_rich"])
+        pptx = document_structure(data=ENGINES_CORPUS["pptx_rich"])
+        assert ppsx.format == "pptx"
+        assert isinstance(ppsx.payload, PptxStructure)
+        assert ppsx.payload == pptx.payload
 
     # --- the spine cells ---------------------------------------------------
 
@@ -1926,6 +2092,11 @@ class TestDocumentStructure:
             assert isinstance(report.payload, HtmlStructure)
             with pytest.raises(ValueError, match="cannot serve pdf"):
                 asyncio.run(aio_module.document_structure(str(path), format="pdf"))
+            pptx_report = asyncio.run(
+                aio_module.document_structure(data=generate_pptx_structure())
+            )
+            assert pptx_report.format == "pptx"
+            assert isinstance(pptx_report.payload, PptxStructure)
 
 
 class TestStructureValueSemantics:

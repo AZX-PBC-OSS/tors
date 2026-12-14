@@ -54,13 +54,23 @@ When reporting, include:
   `page_text_chars` alike; their
   PDF row and their other no-geometry rows carry no default ceiling, with the
   content-resolved MSG exception below), and the decompression
-  caps: anydoc's per-entry and total package limits;
-  office_oxide's 512 MiB per-part cap plus the tors-documents seam's own
-  512 MiB total-across-parts audit on the oxide lane (`backend="oxide"`),
-  which refuses a container whose parts inflate past the ceiling in sum
-  (declared sizes summed, then the parts re-inflated under a hard bound of
-  one byte past what the earlier parts left, so a lying header cannot get
-  past it and the audit inflates at most one byte past the ceiling). A
+  caps: one shared container audit at the seam, run on both office lanes
+  (`backend="anydoc"` and `backend="oxide"`) before either engine parses
+  anything, refusing more than 100,000 entries, any part declared or actually
+  inflating past 128 MiB, parts summing past 512 MiB, a part inflating past
+  1,000x the compressed bytes it consumed above a 16 MiB floor, any part
+  carrying the strong-encryption bit (`0x40`, even when both headers agree),
+  a local file header that disagrees with its central-directory record on the
+  file name, compression method, or encryption flag, and a declared span
+  running past the end of the input. The declared sizes are checked first, then the parts
+  are re-inflated under a hard bound of one byte past what the earlier parts
+  left, so a lying header cannot get past it and the audit inflates at most
+  one byte past the ceiling. Underneath it stand anydoc's own per-entry and
+  total package limits and office_oxide's package/ratio/nesting bounds; the
+  structure lane opens a package with lazy pictures, so an image part's
+  bytes are not eagerly inflated and retained for a payload that reports
+  metadata only. That narrower guarantee is stated honestly: it avoids the
+  eager inflate-and-hold, not every read. A
   bypass, degradation, or regression of those caps is a security finding
   here, not just a bug.
   The `.msg` lane carries its own bounds, all security findings under the same

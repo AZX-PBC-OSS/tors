@@ -377,7 +377,7 @@ fn assert_indexed_matches_reference(label: &str, bytes: &[u8]) -> (usize, usize)
 /// The audited parts of an archive, as the fields a resolution decision
 /// determines (`name`, `method`, rebased local-header start).
 fn audited_parts(bytes: &[u8]) -> Vec<(Vec<u8>, u16, u64)> {
-    zip_parts(bytes)
+    zip_parts(bytes, usize::MAX)
         .expect("fixture must be auditable")
         .expect("fixture must carry a zip directory")
         .into_iter()
@@ -907,7 +907,7 @@ fn distinct_zip64_locator_cap_fails_closed_in_audit_and_sniff() {
         max_zip64_entries: 5,
         ..EocdScanIndex::new(&bytes, 0)
     };
-    match zip_parts_with_index(capped_audit) {
+    match zip_parts_with_index(capped_audit, usize::MAX) {
         Err(ZipAuditError::DirectoryUnparsed { why }) => {
             assert!(
                 why.contains("signature-index budget"),
@@ -1160,7 +1160,7 @@ fn all_three_cd_walkers_reject_a_mid_walk_failing_trailing_eocd_and_agree_on_the
 
     let expected: Vec<Vec<u8>> = vec![b"alpha.txt".to_vec(), b"beta.txt".to_vec()];
 
-    let union_names: Vec<Vec<u8>> = zip_parts(&bytes)
+    let union_names: Vec<Vec<u8>> = zip_parts(&bytes, usize::MAX)
         .expect("zip_parts resolves earlier valid directory")
         .expect("bytes carry EOCD signatures")
         .into_iter()
@@ -1270,7 +1270,7 @@ fn all_three_cd_walkers_share_one_based_failure_memo_across_same_base_record_cou
         &[],
     );
 
-    let union_names: Vec<Vec<u8>> = zip_parts(&bytes)
+    let union_names: Vec<Vec<u8>> = zip_parts(&bytes, usize::MAX)
         .expect("zip_parts must resolve valid 60-record candidate after same-base failure at 61")
         .expect("bytes carry EOCD signatures")
         .into_iter()
@@ -1338,7 +1338,7 @@ fn all_three_cd_walkers_fail_closed_on_cd_record_budget_exhaustion() {
     // Positive control: 10 decoys walk 565 <= 1,024 records and fall back to ok.txt.
     let under_budget = build_archive(10);
     let expected = vec![b"ok.txt".to_vec()];
-    let union_ok: Vec<Vec<u8>> = zip_parts(&under_budget)
+    let union_ok: Vec<Vec<u8>> = zip_parts(&under_budget, usize::MAX)
         .expect("under-budget zip_parts resolves")
         .expect("EOCD present")
         .into_iter()
@@ -1363,7 +1363,7 @@ fn all_three_cd_walkers_fail_closed_on_cd_record_budget_exhaustion() {
     // Exhausted budget: 25 decoys walk 1,225 > 1,024 records in a ~3.5 KiB buffer,
     // stopping all three walkers before reaching the valid earlier directory.
     let over_budget = build_archive(25);
-    match zip_parts(&over_budget) {
+    match zip_parts(&over_budget, usize::MAX) {
         Err(ZipAuditError::DirectoryUnparsed { why }) => {
             assert!(
                 why.contains("central-directory audit budget"),
