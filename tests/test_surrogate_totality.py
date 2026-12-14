@@ -388,8 +388,9 @@ class TestRedactionSpans:
 
 
 class TestFoldedRedaction:
-    """``scrub_folded``/``contains_folded`` fold a neutralized surrogate as
-    non-printable, so the evasion they exist for cannot hide behind one."""
+    """Printability-sensitive fold modes treat a neutralized surrogate as
+    non-printable across the folded scan methods, while ``nfkc_invisible`` and
+    ``nfkc_default_ignorable`` retain ordinary ``U+FFFD`` behavior."""
 
     @pytest.mark.parametrize("mode", _MODES)
     @pytest.mark.parametrize("surrogate", [_HIGH, _LOW, _PAIR], ids=["high", "low", "pair"])

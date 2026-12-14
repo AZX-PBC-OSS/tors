@@ -121,8 +121,10 @@
 //! fire predicate: one fold serves every stage, because a stage that fires
 //! nothing splices nothing. `matched_labels` and `matched_labels_folded`
 //! answer the classification those predicates imply: the sorted,
-//! deduplicated `label` of every rule that fires, from the same fire walk
-//! with no span list, no sort, and no per-scan label allocation.
+//! deduplicated `label` of every rule that fires, from the same fire walk.
+//! The outer walk collects no report span list, performs no per-scan label
+//! sort, and allocates no Rust label strings (builtin detectors still run
+//! their own scan internally).
 //!
 //! # Caps
 //!
@@ -3040,6 +3042,10 @@ pub struct CompiledRedactor {
     /// [`CompiledRule::label_id`]. Computed once at compile time so a
     /// label-set scan sorts nothing.
     distinct_labels: Vec<Box<str>>,
+    /// Rule indices ordered by `(stage, declaration index)` so `contains`
+    /// and `contains_folded` give every earlier stage a chance to stop the
+    /// scan before later stages run.
+    fire_order: Vec<usize>,
     salt: String,
     max_spans: Option<usize>,
     max_input_chars: Option<usize>,
@@ -3100,9 +3106,11 @@ impl CompiledRedactor {
             rules.push(rule);
         }
         let distinct_labels = number_labels(&mut rules);
+        let fire_order = stage_fire_order(&rules);
         Ok(Self {
             rules,
             distinct_labels,
+            fire_order,
             salt: salt.unwrap_or_else(|| REDACTOR_DEFAULT_SALT.to_owned()),
             max_spans,
             max_input_chars,
@@ -3199,16 +3207,21 @@ impl CompiledRedactor {
     /// rule name.
     ///
     /// It answers the same unresolved, no-splice scan as
-    /// `find_spans(text, false)`, so it is non-empty exactly when
+    /// `find_spans(text, false)`. When the compared calls complete within
+    /// their configured budgets, it is non-empty exactly when
     /// [`Self::contains`] is true and equal to that report's label set, sorted.
     /// Each rule stops at its first surviving candidate, a rule whose label
     /// already fired is not scanned at all, and the scan stops once every
-    /// distinct label has fired: no span is materialized, nothing is sorted
-    /// and no label is allocated per scan.
+    /// distinct label has fired. The outer walk collects no report span list,
+    /// performs no per-scan label sort, and allocates no Rust label strings
+    /// (builtin detectors still run their own scan internally).
     ///
     /// A limit overflow always refuses, whatever the [`LimitPolicy`]: a
-    /// classification that could not be completed must never look clean. No
-    /// span is materialized, so `max_spans` is never consulted.
+    /// classification that could not be completed must never look clean (even
+    /// where [`Self::contains`] answers `true` under [`LimitPolicy::Redact`]).
+    /// Classification emits no span list, so `max_spans` is never consulted
+    /// (which means `find_spans(text, false)` can refuse with
+    /// `SpanLimitExceeded` on inputs that `matched_labels` classifies).
     pub fn matched_labels(&self, text: &str) -> Result<Vec<&str>> {
         self.check_input_chars(text)?;
         let mut fired = FiredLabels::new(self.distinct_labels.len());
@@ -3220,11 +3233,15 @@ impl CompiledRedactor {
     /// fire over the raw text OR the folded text, in `str::cmp` order. The
     /// fold arguments mean what they mean in [`Self::scrub_folded`].
     ///
-    /// It is non-empty exactly when [`Self::contains_folded`] is true and equal
-    /// to `find_spans_folded(text, ..., false)`'s label set, sorted, because
-    /// both scan the same two lanes: the raw lane and, for a mutated fold, the
+    /// When the compared calls complete within their configured budgets, it is
+    /// non-empty exactly when [`Self::contains_folded`] is true and equal to
+    /// `find_spans_folded(text, ..., false)`'s label set, sorted, because both
+    /// scan the same two lanes: the raw lane and, for a mutated fold, the
     /// folded lane projected back onto the original text. A limit overflow
-    /// always refuses, whatever the [`LimitPolicy`].
+    /// always refuses, whatever the [`LimitPolicy`] (even where
+    /// [`Self::contains_folded`] answers `true` under [`LimitPolicy::Redact`]),
+    /// and `max_spans` is never consulted because classification emits no span
+    /// list.
     pub fn matched_labels_folded(
         &self,
         text: &str,
@@ -3486,18 +3503,15 @@ impl CompiledRedactor {
         }
         // An identity fold's own bytes are the raw bytes, so only a mutated
         // fold has a second lane to scan, and only two lanes can project the
-        // same candidate twice. `Cow::Borrowed` is the fold's identity signal;
-        // `origins` also encodes whether offsets were requested.
-        let mutated_origins: Option<&[usize]> = if matches!(&folded.text, Cow::Borrowed(_)) {
-            None
-        } else {
-            let origins = folded
+        // same candidate twice.
+        let mutated_origins: Option<&[usize]> = mutated_fold(&folded).map(|mutated| {
+            let origins = mutated
                 .origins
                 .as_deref()
                 .expect("mutated fold requested with offsets carries an origin map");
-            debug_assert_eq!(origins.len(), folded.chars);
-            Some(origins)
-        };
+            debug_assert_eq!(origins.len(), mutated.chars);
+            origins
+        });
         let mut mapper = None;
         // Each lane keeps its own validator memo: the folded and raw texts
         // share byte offsets but not bytes, so one lane's cached verdict must
@@ -3844,7 +3858,7 @@ impl CompiledRedactor {
     /// [`Self::contains_folded`] over text carrying a [`PrintabilityMask`], the
     /// fire predicate of [`Self::scrub_folded_masked`]. The fold runs once
     /// with the mask, so printability-sensitive modes classify masked
-    /// positions as non-printable in every stage's scan.
+    /// positions as non-printable in the folded lane's scan.
     pub fn contains_folded_masked(
         &self,
         text: &str,
@@ -3979,9 +3993,10 @@ impl CompiledRedactor {
     /// the first survivor).
     ///
     /// The raw lane runs first: it needs no offset table, so a raw answer
-    /// lands before the folded lane pays for the projection. No stage splice
-    /// decides which rule fires, so each rule is walked once rather than once
-    /// per stage.
+    /// lands before the folded lane pays for the projection. Within each lane,
+    /// rules run in `fire_order` (`(stage, declaration index)`), so earlier
+    /// stages can stop `contains` / `contains_folded` before later stages run
+    /// without repeating stage scans.
     ///
     /// Both lanes go through ONE projection closure: the enumeration behind it
     /// is monomorphized per closure shape, and it is large, so a second lane
@@ -4006,7 +4021,7 @@ impl CompiledRedactor {
                 Lane::Raw => &mut raw_scan,
                 Lane::Folded => &mut folded_scan,
             };
-            for index in 0..self.rules.len() {
+            for &index in &self.fire_order {
                 self.fire_label(
                     index,
                     fired,
@@ -4150,6 +4165,21 @@ fn number_labels(rules: &mut [CompiledRule]) -> Vec<Box<str>> {
             .expect("a compiled redactor has at most MAX_RULES distinct labels");
     }
     labels
+}
+
+/// Return rule indices in `(stage, declaration index)` order so fire walks
+/// (`contains`, `contains_folded`, `matched_labels`, `matched_labels_folded`)
+/// consult earlier stages before later ones.
+fn stage_fire_order(rules: &[CompiledRule]) -> Vec<usize> {
+    let mut order = Vec::with_capacity(rules.len());
+    for stage in 0..=3u8 {
+        for (index, rule) in rules.iter().enumerate() {
+            if rule.stage == stage {
+                order.push(index);
+            }
+        }
+    }
+    order
 }
 
 /// A limit overflow's answer under [`LimitPolicy::Redact`]: the replacement,
@@ -8779,8 +8809,8 @@ mod tests {
 
     #[test]
     fn matched_labels_never_consults_the_span_budget() {
-        // No span is materialized, so `max_spans` cannot bound the scan: a
-        // zero budget still classifies every firing rule.
+        // Classification emits no span list, so `max_spans` cannot bound the
+        // scan: a zero budget still classifies every firing rule.
         let redactor = CompiledRedactor::compile(
             vec![prefix("sk", &["sk-"], 4), prefix("pk", &["pk-"], 4)],
             None,
@@ -8795,6 +8825,44 @@ mod tests {
         assert_eq!(
             redactor.matched_labels(text).expect("runs"),
             vec!["pk", "sk"]
+        );
+    }
+
+    #[test]
+    fn fire_order_runs_earlier_stages_first_for_out_of_stage_order_rules() {
+        let mut late_first = labelled("late_a", "stage1", &["LATE-A"]);
+        late_first.stage = 1;
+        let mut late_second = labelled("late_b", "stage1_b", &["LATE-B"]);
+        late_second.stage = 1;
+        let mut early = labelled("early", "stage0", &["EARLY"]);
+        early.stage = 0;
+
+        let redactor = compile(vec![late_first, late_second, early]);
+        assert_eq!(
+            redactor.fire_order,
+            vec![2, 0, 1],
+            "fire_order places stage 0 before stage 1 while preserving declaration order within a stage"
+        );
+
+        assert!(redactor.contains("EARLY").expect("runs"));
+        assert!(redactor.contains("LATE-A").expect("runs"));
+        assert!(!redactor.contains("nothing").expect("runs"));
+        assert_eq!(
+            redactor
+                .matched_labels("LATE-B EARLY LATE-A")
+                .expect("runs"),
+            vec!["stage0", "stage1", "stage1_b"]
+        );
+        assert_eq!(
+            redactor
+                .matched_labels_folded(
+                    "EA\u{200b}RLY LATE-A",
+                    fold_impl::Mode::AsciiPrintable,
+                    false,
+                    None,
+                )
+                .expect("runs"),
+            vec!["stage0", "stage1"]
         );
     }
 

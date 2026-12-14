@@ -375,11 +375,14 @@ export class CompiledRedactor implements Disposable {
    *
    * A label is the rule's `label`, or its `name` when the spec set none, so this is
    * the classification of what the text holds rather than a rule list: two rules can
-   * share one label. It is non-empty exactly when {@link contains} is `true`, and equal
-   * to the labels {@link findSpans} reports without overlap resolution.
+   * share one label. When the compared calls complete within their configured budgets,
+   * it is non-empty exactly when {@link contains} is `true`, and equal to the labels
+   * {@link findSpans} reports without overlap resolution.
    *
    * A classification can never be fabricated from a text the engine did not scan, so
-   * every limit overflow throws, whatever the compiled `onLimitExceeded` policy.
+   * every limit overflow throws, whatever the compiled `onLimitExceeded` policy (even
+   * where {@link contains} returns `true` under `"redact"`). Classification does not
+   * consult `maxSpans`.
    */
   matchedLabels(text: string): string[] {
     const handle = this.#managed.live("matchedLabels");
@@ -398,11 +401,13 @@ export class CompiledRedactor implements Disposable {
    * {@link matchedLabels} extended by the fold: the labels of the rules that fire over
    * the raw text or the folded text, sorted and deduplicated.
    *
-   * `options` means what {@link scrubFolded} means by its arguments. The answer is
-   * non-empty exactly when {@link containsFolded} is `true`, and equal to the labels
+   * `options` means what {@link scrubFolded} means by its arguments. When the compared
+   * calls complete within their configured budgets, the answer is non-empty exactly
+   * when {@link containsFolded} is `true`, and equal to the labels
    * {@link findSpansFolded} reports with `resolveOverlaps: false`. As with every other
-   * report, the compiled `onLimitExceeded` policy does not apply: a fold the engine
-   * could not complete throws rather than answering an empty classification.
+   * report, the compiled `onLimitExceeded` policy does not apply: a fold or input
+   * limit overflow throws even where {@link containsFolded} returns `true` under
+   * `"redact"`, and `maxSpans` is not consulted.
    */
   matchedLabelsFolded(text: string, options?: FoldOptions | null): string[] {
     const handle = this.#managed.live("matchedLabelsFolded");

@@ -1144,6 +1144,16 @@ test("matchedLabelsFolded classifies both lanes without splicing", () => {
       assert.deepEqual(redactor.matchedLabelsFolded(token, { mode: "ascii_printable" }), [
         "cennan_pat",
       ]);
+      // A valid foldFullstop option reaches the folded classification: NFKC's
+      // default reveals this token, while opting out leaves U+3002 intact.
+      const fullstop = `w-ab\u3002${"a".repeat(29)}`;
+      assert.deepEqual(redactor.matchedLabelsFolded(fullstop, { mode: "nfkc_invisible" }), [
+        "cennan_pat",
+      ]);
+      assert.deepEqual(
+        redactor.matchedLabelsFolded(fullstop, { mode: "nfkc_invisible", foldFullstop: false }),
+        [],
+      );
       for (const text of [token, "nothing", ""]) {
         assert.equal(
           redactor.matchedLabelsFolded(text).length > 0,
@@ -1351,6 +1361,11 @@ test("the redact policy answers fail-closed while span reports still refuse", ()
       refused("invalid_mode", () => redactor.findSpansFolded(over, { mode: "nope" }));
       refused("invalid_argument", () => redactor.findSpansFolded(over, { maxChars: -1 }));
       refused("invalid_argument", () => redactor.findSpansFolded(over, { resolveOverlaps: null }));
+      refused("invalid_mode", () => redactor.matchedLabelsFolded(over, { mode: "nope" }));
+      refused("invalid_argument", () => redactor.matchedLabelsFolded(over, { maxChars: -1 }));
+      refused("invalid_argument", () =>
+        redactor.matchedLabelsFolded(over, { mode: "minimal", foldFullstop: true }),
+      );
 
       // The no-text validator keeps the fold's exact order: maxChars shape,
       // then foldFullstop shape, then the mode name and mode combination.

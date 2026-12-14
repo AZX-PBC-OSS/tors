@@ -415,11 +415,14 @@ fires (each rule's `label`, or its `name` when the spec set none), and
 `matchedLabelsFolded` is the same classification over the folded scan. A label
 classifies where `scrubReport().counts` accounts per rule name: two rules that
 share a label merge into one entry, and the order is Unicode codepoint order
-(the engine sorts them once, so every surface answers the same list). Both are
-non-empty exactly when `contains`/`containsFolded` is `true`, and equal to the
-labels `findSpans`/`findSpansFolded({ resolveOverlaps: false })` report. Every
-limit overflow throws, whatever `onLimitExceeded` says, because a
-classification the engine could not complete must not look clean.
+(the engine sorts them once, so every surface answers the same list). When the
+compared calls complete within their configured budgets, both are non-empty
+exactly when `contains`/`containsFolded` is `true`, and equal to the labels
+`findSpans`/`findSpansFolded({ resolveOverlaps: false })` report. Every limit
+overflow throws, whatever `onLimitExceeded` says (even where
+`contains`/`containsFolded` return `true` under `"redact"`), because a
+classification the engine could not complete must not look clean, and
+`maxSpans` is not consulted.
 
 ```ts
 import { CompiledRedactor } from "@azx-pbc/tors";

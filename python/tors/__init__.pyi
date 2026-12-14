@@ -1018,7 +1018,9 @@ class CompiledRedactor:
     salts ``Token`` replacements with the frozen default tag; ``salt=""``
     selects unsalted digests. ``text`` is total over any ``str``: a lone
     surrogate is neutralized 1:1 to ``U+FFFD`` (spans stay exact argument
-    character indices and the folded scans fold it as non-printable).
+    character indices; printability-sensitive fold modes treat the neutralized
+    surrogate as non-printable, while ``nfkc_invisible`` and
+    ``nfkc_default_ignorable`` retain ordinary ``U+FFFD`` behavior).
     Scans run in a single pass without re-scanning replacements; when
     composing built-in ``log:*`` rules and fixed-point convergence is needed,
     use ``scrub_log_text`` directly. When staging rules across passes, place
@@ -1067,12 +1069,13 @@ class CompiledRedactor:
         """The sorted, deduplicated labels of the rules that fire, each rule's
         ``label`` (its ``name`` when the spec set none).
 
-        Non-empty exactly when ``contains(text)`` is ``True``, and equal to the
+        When the compared calls complete within their configured budgets,
+        non-empty exactly when ``contains(text)`` is ``True`` and equal to the
         labels ``find_spans(text, resolve_overlaps=False)`` reports. Distinct
         from ``scrub_report(text)["counts"]``, which is keyed on the rule name.
         Always raises on a limit overflow, even under
-        ``on_limit_exceeded="redact"``: a classification that never examined
-        the text must not look clean.
+        ``on_limit_exceeded="redact"`` (where ``contains`` returns ``True``),
+        and does not consult ``max_spans``.
         """
         ...
     def find_spans(
@@ -1113,9 +1116,12 @@ class CompiledRedactor:
         """``matched_labels`` extended by the fold: the labels of the rules that
         fire over the raw text or the folded text.
 
-        Non-empty exactly when ``contains_folded`` is ``True``, and equal to
+        When the compared calls complete within their configured budgets,
+        non-empty exactly when ``contains_folded`` is ``True`` and equal to
         ``find_spans_folded(..., resolve_overlaps=False)``'s labels. Always
-        raises on a limit overflow, even under ``on_limit_exceeded="redact"``.
+        raises on a limit overflow, even under ``on_limit_exceeded="redact"``
+        (where ``contains_folded`` returns ``True``), and does not consult
+        ``max_spans``.
         """
         ...
     def find_spans_folded(

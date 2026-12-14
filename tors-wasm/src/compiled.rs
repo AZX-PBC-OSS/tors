@@ -752,12 +752,14 @@ impl Redactor {
 
     /// The labels of the rules that fire, as a JSON string array in `str::cmp`
     /// order, deduplicated, each rule's `label` (its `name` when the spec set
-    /// none). Non-empty exactly when [`Self::contains`] answers `true`, and the
-    /// labels `find_spans_json(text, false)` reports.
+    /// none). When the compared calls complete within their configured budgets,
+    /// non-empty exactly when [`Self::contains`] answers `true` and equal to
+    /// the labels `find_spans_json(text, false)` reports.
     ///
     /// A classification can never be fabricated from a text the scan did not
     /// examine, so a limit overflow always refuses, whatever the compiled
-    /// policy.
+    /// policy (even where [`Self::contains`] returns `true` under `"redact"`),
+    /// and `max_spans` is not consulted.
     pub fn matched_labels_json(&self, text: &str) -> Result<String, CoreError> {
         let labels = self.0.matched_labels(text).map_err(scan_error)?;
         json_of(&labels)
@@ -766,8 +768,12 @@ impl Redactor {
     /// [`Self::matched_labels_json`] after folding: the labels of the rules
     /// that fire over the raw text or the folded text, as a JSON string array
     /// in `str::cmp` order. `mode`, `fold_fullstop`, `max_chars` and `mask`
-    /// mean what they mean in [`Self::scrub_folded`], so the answer is
-    /// non-empty exactly when [`Self::contains_folded`] is `true`.
+    /// mean what they mean in [`Self::scrub_folded`]. When the compared calls
+    /// complete within their configured budgets, the answer is non-empty
+    /// exactly when [`Self::contains_folded`] is `true` and equal to the
+    /// labels `find_spans_folded_json(..., false, ...)` reports; limit
+    /// overflows still refuse under `"redact"` and `max_spans` is not
+    /// consulted.
     pub fn matched_labels_folded_json(
         &self,
         text: &str,
