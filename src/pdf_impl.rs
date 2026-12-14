@@ -186,6 +186,7 @@ pub use pdf_oxide::Error as PdfError;
 // the payload crate's binding needs it reachable through `pdf_impl`.
 pub use pdf_oxide::extractors::images::PixelFormat;
 use pdf_oxide::extractors::images::{ColorSpace, ImageData, PdfFilter, PdfImageHandle};
+use pdf_oxide::extractors::text::{ArtifactType, PaginationSubtype};
 use pdf_oxide::extractors::{PageLabelExtractor, PageLabelRange, PageLabelStyle};
 use pdf_oxide::object::{Object, ObjectRef};
 use pdf_oxide::{AnnotationSubtype, LinkAction};
@@ -4064,15 +4065,22 @@ pub struct LayoutSpan {
     /// its box is the flattened fiction at its worst (the vertical advance
     /// flattened onto x as a NEGATIVE width).
     pub rotation_degrees: f32,
-    /// Declared `/Artifact` marked content — TYPED-FORM-ONLY:
-    /// true only for a typed `/Artifact <<…>> BDC` whose `/Type` or
-    /// `/Subtype` the engine recognizes (Pagination/Header/Footer/
-    /// Watermark/PageNumber, Layout, Page, Background); false for a bare
-    /// `/Artifact BMC` (the engine's BMC handler deliberately leaves the
-    /// artifact type unset, and the span carries no other artifact bit)
-    /// and for unrecognized types. So `is_artifact == false` is NOT
-    /// evidence of body text: header/footer detection must not rely on
-    /// this flag alone.
+    /// The engine's artifact stamp, `true` for two provenances it does not
+    /// tell apart: marked content the PDF declares with a typed
+    /// `/Artifact <<…>> BDC` whose `/Type` or `/Subtype` the engine
+    /// recognizes (Pagination/Header/Footer/Watermark/PageNumber, Layout,
+    /// Page, Background), and spans its running-artifact heuristics mark as
+    /// pagination chrome (`Pagination(Other)`, the same value an unsubtyped
+    /// `/Artifact << /Type /Pagination >>` resolves to) or as standalone page
+    /// numbers (`Pagination(PageNumber)`). A bare `/Artifact BMC` and
+    /// unrecognized types contribute no declared stamp, but their spans can
+    /// still carry a heuristic stamp. `is_artifact == false` is NOT evidence
+    /// of body text: header/footer detection must not rely on this flag alone.
+    /// `is_artifact == true` is not proof of furniture either: this field
+    /// reports the engine's raw value, while the `visual`/`paragraphs` text
+    /// layouts and the column verdict treat `Pagination(Other)` as body
+    /// (keeping it in geometric order) and exclude every other stamp (reading
+    /// them last).
     pub is_artifact: bool,
 }
 
@@ -4371,10 +4379,40 @@ fn span_inputs<'a>(
             is_bold: span.font_weight.is_bold(),
             is_italic: span.is_italic,
             rotation_degrees: span.rotation_degrees,
-            is_artifact: span.artifact_type.is_some(),
+            is_furniture: is_layout_artifact(span.artifact_type.as_ref()),
             wmode: span.wmode,
         })
         .collect()
+}
+
+/// Whether an engine artifact stamp is page furniture for the reading-order and
+/// column surfaces.
+///
+/// The engine's `artifact_type` has two provenances it does not distinguish: a
+/// `/Artifact` marked-content sequence the PDF declares, and a running-chrome
+/// heuristic that stamps spans recurring in a page's top or bottom margin
+/// band. The declared forms name what kind of furniture they are, so they stay
+/// furniture. The heuristic's fallback is `Pagination(Other)` (the same value
+/// an unsubtyped `/Artifact << /Type /Pagination >>` resolves to), which says
+/// only "pagination-shaped", never "not body": an ordinary body line that
+/// repeats its digit-collapsed shape near the top or bottom of consecutive
+/// pages lands there too. Dropping those spans puts real body rows after
+/// everything else on the page, so they keep their geometric place instead.
+///
+/// The match is exhaustive on purpose: an engine release that adds an artifact
+/// kind or pagination subtype has to decide here whether it is furniture,
+/// rather than inheriting an answer from a catch-all arm.
+fn is_layout_artifact(artifact_type: Option<&ArtifactType>) -> bool {
+    match artifact_type {
+        None | Some(ArtifactType::Pagination(PaginationSubtype::Other)) => false,
+        Some(ArtifactType::Pagination(
+            PaginationSubtype::Header
+            | PaginationSubtype::Footer
+            | PaginationSubtype::Watermark
+            | PaginationSubtype::PageNumber,
+        )) => true,
+        Some(ArtifactType::Layout | ArtifactType::Page | ArtifactType::Background) => true,
+    }
 }
 
 /// The page frame in the same render space [`span_inputs`] normalizes into.
@@ -9783,15 +9821,16 @@ mod tests {
     }
 
     /// Artifact marking pin: a span inside a declared `/Artifact`
-    /// marked-content sequence reports `is_artifact = true` ONLY in the
-    /// typed form whose `/Type`/`/Subtype` the engine recognizes; the
-    /// body span `false`. The BMC form is pinned FALSE — deliberately, so
-    /// the engine limitation cannot be silently "fixed" without updating
-    /// the documented contract: the engine's BMC handler sets its internal
-    /// inside-artifact bit but leaves `artifact_type` `None`
-    /// (extractors/text.rs:6487-6489), and the span carries no other
-    /// artifact bit — so a bare `/Artifact BMC` and an unrecognized
-    /// `/Type` are indistinguishable from body on this surface.
+    /// marked-content sequence reports `is_artifact = true` in the typed
+    /// form whose `/Type`/`/Subtype` the engine recognizes; the
+    /// body span `false`. This single-page BMC header is pinned FALSE,
+    /// deliberately, so the engine limitation cannot be silently "fixed"
+    /// without updating the documented contract: the engine's BMC handler sets
+    /// its internal inside-artifact bit but leaves the declared
+    /// `artifact_type` `None` (extractors/text.rs:6487-6489), and neither this
+    /// single-page fixture nor the unrecognized `/Type` below earns a heuristic
+    /// stamp because `page_count < 2` (running-artifact detection is inactive)
+    /// and the text is non-numeric (no standalone page-number stamp).
     /// `is_artifact == false` is NOT evidence of body text.
     #[test]
     fn layout_declared_artifact_spans_are_flagged() {
@@ -9818,8 +9857,8 @@ mod tests {
         let header = page.spans.iter().find(|s| s.text == "Header").unwrap();
         assert!(
             !header.is_artifact,
-            "a bare /Artifact BMC is NOT flagged: the engine sets no artifact \
-             type for it — the limitation pin, not a bug to fix silently"
+            "this bare /Artifact BMC header is NOT flagged: no declared type \
+             or heuristic stamp applies; this limitation is not a bug to fix silently"
         );
         // and the unrecognized /Type: typed form, engine-noisy value — false.
         let bytes = layout_pdf(
@@ -17938,6 +17977,400 @@ mod tests {
             assert_eq!(
                 page_text_in(sparse.clone(), layout),
                 page_text_in(sparse.clone(), PdfTextLayout::Raw)
+            );
+        }
+    }
+
+    // --- running-chrome stamps on a multi-page flow -------------------------
+
+    /// Lines per paragraph in the multi-page flow fixtures.
+    const FLOW_PARAGRAPH_LINES: usize = 6;
+
+    /// One flow page's text, paragraph by paragraph: three six-line paragraphs
+    /// whose 18 rows differ only in their numerals, so the engine's
+    /// running-chrome heuristic collapses all 18 rows to one shared
+    /// digit-collapsed signature.
+    fn flow_page_paragraphs(page: usize) -> Vec<Vec<String>> {
+        (1..=3)
+            .map(|paragraph| {
+                (1..=FLOW_PARAGRAPH_LINES)
+                    .map(|line| {
+                        format!(
+                            "page {page} paragraph {paragraph} line {line} of the quarterly report"
+                        )
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// A flow page in document order: one line per body row, a blank line
+    /// between paragraphs.
+    fn flow_page_text(page: usize) -> String {
+        flow_page_paragraphs(page)
+            .iter()
+            .map(|paragraph| paragraph.join("\n"))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    /// The content stream of one flow page: three six-line paragraphs at 13 pt
+    /// leading from a 760 pt first baseline with an 8 pt gap between them, so
+    /// the whole first paragraph sits inside the top margin band where
+    /// positional clustering stamps rows 4-6 of paragraph 1 on later pages.
+    fn flow_page_content(page: usize) -> String {
+        let mut content = String::new();
+        let mut baseline = 760.0;
+        let paragraphs = flow_page_paragraphs(page);
+        let last = paragraphs.len() - 1;
+        for (index, lines) in paragraphs.iter().enumerate() {
+            for line in lines {
+                content.push_str(&format!("BT /F1 10 Tf 72 {baseline} Td ({line}) Tj ET\n"));
+                baseline -= 13.0;
+            }
+            if index < last {
+                baseline -= 8.0;
+            }
+        }
+        content
+    }
+
+    /// A single-column flow of `pages` pages that all carry the same shape, so
+    /// every page after the first is stamped by the heuristic.
+    fn flow_pdf(pages: usize) -> Vec<u8> {
+        layout_pages_pdf(&(0..pages).map(flow_page_content).collect::<Vec<_>>())
+    }
+
+    /// The runs one page reports as artifacts through the layout probe, whose
+    /// `is_artifact` is the engine's raw stamp. The witness that a fixture
+    /// really reproduces the running-chrome heuristic, so an ordering
+    /// assertion cannot pass on a page it no longer touches.
+    fn engine_stamped_spans(bytes: Vec<u8>, page: usize) -> Vec<String> {
+        let layout = page_layout(bytes, None, None, "pdf").expect("the fixture lays out");
+        layout[page]
+            .spans
+            .iter()
+            .filter(|span| span.is_artifact)
+            .map(|span| span.text.clone())
+            .collect()
+    }
+
+    /// One page's verified single-column row count.
+    fn detected_rows_on(bytes: Vec<u8>, page: usize) -> usize {
+        let analyzed = page_layout_with_analysis(bytes, Some(&[page]), None, "pdf")
+            .expect("the fixture lays out")
+            .remove(0);
+        let columns = analyzed.columns.expect("the page has a verified layout");
+        assert_eq!(columns.column_count, 1, "page {page} is one text flow");
+        columns.left_line_count
+    }
+
+    /// The artifact disposition table: only the ambiguous `Pagination(Other)`
+    /// stamp, and no stamp at all, keep a run in the page's body flow. Every
+    /// named furniture kind, the bare page number included, stays furniture.
+    #[test]
+    fn layout_artifact_keeps_only_the_ambiguous_pagination_stamp_in_the_body() {
+        use pdf_oxide::extractors::text::{ArtifactType, PaginationSubtype};
+
+        assert!(!is_layout_artifact(None));
+        assert!(!is_layout_artifact(Some(&ArtifactType::Pagination(
+            PaginationSubtype::Other
+        ))));
+        for furniture in [
+            ArtifactType::Pagination(PaginationSubtype::Header),
+            ArtifactType::Pagination(PaginationSubtype::Footer),
+            ArtifactType::Pagination(PaginationSubtype::Watermark),
+            ArtifactType::Pagination(PaginationSubtype::PageNumber),
+            ArtifactType::Layout,
+            ArtifactType::Page,
+            ArtifactType::Background,
+        ] {
+            assert!(is_layout_artifact(Some(&furniture)), "{furniture:?}");
+        }
+    }
+
+    /// Every page after the first reads its paragraphs in geometric order:
+    /// the engine's running-chrome heuristic stamps rows 4-6 of paragraph 1 on
+    /// each later page `Pagination(Other)`, and those rows must stay with the
+    /// body they belong to rather than trail the page.
+    #[test]
+    fn page_two_paragraphs_keep_geometric_order_in_both_text_layouts() {
+        for pages in [2usize, 3] {
+            let bytes = flow_pdf(pages);
+
+            for page in 1..pages {
+                let stamped = engine_stamped_spans(bytes.clone(), page);
+                assert!(
+                    stamped
+                        .iter()
+                        .any(|text| text.starts_with(&format!("page {page} paragraph 1 "))),
+                    "{pages} pages: page {page} must reproduce the engine's stamp, \
+                     got {stamped:?}"
+                );
+                assert_eq!(
+                    detected_rows_on(bytes.clone(), page),
+                    3 * FLOW_PARAGRAPH_LINES,
+                    "{pages} pages: page {page} keeps every body row"
+                );
+            }
+
+            for options in [visual(), paragraphs()] {
+                let rendered = page_text_with_options(bytes.clone(), None, None, options)
+                    .expect("the fixture reads");
+                let expected: Vec<String> = (0..pages).map(flow_page_text).collect();
+                assert_eq!(rendered, expected, "{pages} pages, {options:?}");
+            }
+        }
+    }
+
+    /// A word-processor-shaped tagged flow: an `/H2` section heading in the top
+    /// margin, a `/Artifact BMC` bare page-number footer, and ten body rows
+    /// below the band. Page two's heading keeps its place above its body, and the
+    /// footer folio keeps its words at the end of the page.
+    #[test]
+    fn page_two_section_heading_keeps_its_place_above_the_body() {
+        let content: Vec<String> = (0..2)
+            .map(|page| {
+                let mut content = format!(
+                    "/Artifact BMC\nBT /F1 9 Tf 300 40 Td ({}) Tj ET\nEMC\n\
+                     /H2 << /MCID 0 >> BDC\nBT /F1 16 Tf 72 740 Td (Section {}) Tj ET\nEMC\n",
+                    page + 1,
+                    page + 1
+                );
+                for row in 0..10 {
+                    content.push_str(&format!(
+                        "BT /F1 10 Tf 72 {} Td (the section body line {row} of the quarterly report) Tj ET\n",
+                        680 - 12 * row
+                    ));
+                }
+                content
+            })
+            .collect();
+        let bytes = layout_pages_pdf(&content);
+
+        // The heading carries the ambiguous stamp and the folio the engine's
+        // bare-page-number stamp, exercising both sides of the normalization.
+        let stamped = engine_stamped_spans(bytes.clone(), 1);
+        assert!(
+            stamped.iter().any(|text| text == "Section 2")
+                && stamped.iter().any(|text| text == "2"),
+            "the fixture must reproduce both stamps, got {stamped:?}"
+        );
+
+        for page in 0..2 {
+            assert_eq!(
+                detected_rows_on(bytes.clone(), page),
+                11,
+                "page {page}: the heading and ten body rows use the detected layout"
+            );
+        }
+
+        let body = (0..10)
+            .map(|row| format!("the section body line {row} of the quarterly report"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for options in [visual(), paragraphs()] {
+            let rendered =
+                page_text_with_options(bytes.clone(), None, None, options).expect("reads");
+            assert_eq!(rendered[0], format!("Section 1\n\n{body}\n\n1"));
+            assert_eq!(
+                rendered[1],
+                format!("Section 2\n\n{body}\n\n2"),
+                "page two's heading stays ahead of its body; the folio keeps its words \
+                 but reads last"
+            );
+        }
+    }
+
+    /// A two-column page whose title band and centred bare folio sit in the
+    /// margin bands: the band's second run gets the heuristic stamp, and the
+    /// page must still detect two columns and read the band, then the left
+    /// column, then the right, with the folio last.
+    #[test]
+    fn page_two_columns_survive_the_running_chrome_stamp() {
+        let suffixes = ["one", "two", "three", "four", "five", "six"];
+        // Centred bare folios that grow a digit on the third page.
+        let folios = ["1", "2", "10"];
+        let content: Vec<String> = (0..3)
+            .map(|page| {
+                let mut content = format!(
+                    "BT /F1 10 Tf 50 720 Td (annual review of the quarterly) Tj ET\n\
+                     BT /F1 10 Tf 187 720 Td ({COLUMN_BANNER_TAIL} on page {}) Tj ET\n",
+                    page + 1
+                );
+                for (row, suffix) in suffixes.iter().enumerate() {
+                    let y = 700 - 12 * row;
+                    content.push_str(&format!(
+                        "BT /F1 10 Tf 50 {y} Td (left column body line number {suffix}) Tj ET\n"
+                    ));
+                    content.push_str(&format!(
+                        "BT /F1 10 Tf 320 {y} Td (right column text line number {suffix}) Tj ET\n"
+                    ));
+                }
+                content.push_str(&format!(
+                    "BT /F1 10 Tf 300 40 Td ({}) Tj ET\n",
+                    folios[page]
+                ));
+                content
+            })
+            .collect();
+        let bytes = layout_pages_pdf(&content);
+
+        let stamped = engine_stamped_spans(bytes.clone(), 1);
+        assert!(
+            stamped.iter().any(|text| text.ends_with("on page 2"))
+                && stamped.iter().any(|text| text == "2"),
+            "the fixture must reproduce both stamps, got {stamped:?}"
+        );
+
+        for page in 0..3 {
+            let analyzed = page_layout_with_analysis(bytes.clone(), Some(&[page]), None, "pdf")
+                .expect("the fixture lays out")
+                .remove(0);
+            let columns = analyzed.columns.expect("the page keeps its columns");
+            assert_eq!(columns.column_count, 2, "page {page}");
+            assert!(columns.gutter.is_some(), "page {page}");
+            assert_eq!(
+                (columns.left_line_count, columns.right_line_count),
+                (6, 6),
+                "page {page}: only the body rows widen the columns; the folio stays out"
+            );
+        }
+
+        let left = suffixes
+            .iter()
+            .map(|suffix| format!("left column body line number {suffix}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let right = suffixes
+            .iter()
+            .map(|suffix| format!("right column text line number {suffix}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let rendered = page_text_with_options(bytes, None, None, visual()).expect("reads");
+        for page in 0..3 {
+            assert_eq!(
+                rendered[page],
+                format!(
+                    "annual review of the quarterly {COLUMN_BANNER_TAIL} on page {}\n\n{left}\n\n{right}\n\n{}",
+                    page + 1,
+                    folios[page]
+                ),
+                "page {page}: band, then the left column, then the right, then the folio"
+            );
+        }
+    }
+
+    /// Declared furniture keeps its place at the end of the page (a `/Subtype
+    /// /Header` and `/Subtype /Footer`), while an unsubtyped `/Artifact << /Type
+    /// /Pagination >>` resolves to the same `Pagination(Other)` value the
+    /// heuristic uses and so keeps its geometric place, quietly in the body.
+    #[test]
+    fn a_declared_artifact_reads_last_but_an_unsubtyped_pagination_artifact_does_not() {
+        let mut content = String::from(
+            "/Artifact << /Type /Pagination /Subtype /Header >> BDC\n\
+             BT /F1 24 Tf 72 720 Td (Header) Tj ET\nEMC\n\
+             /Artifact << /Type /Pagination /Subtype /Footer >> BDC\n\
+             BT /F1 12 Tf 72 60 Td (Footer) Tj ET\nEMC\n\
+             /Artifact << /Type /Pagination >> BDC\n\
+             BT /F1 12 Tf 72 748 Td (Unsubtyped) Tj ET\nEMC\n",
+        );
+        for row in 0..8 {
+            content.push_str(&format!(
+                "BT /F1 10 Tf 72 {} Td ({COLUMN_BODY}) Tj ET\n",
+                700 - 12 * row
+            ));
+        }
+        let bytes = layout_pdf(&content, "");
+        let analyzed = page_layout_with_analysis(bytes.clone(), None, None, "pdf")
+            .expect("the fixture lays out")
+            .remove(0);
+        let columns = analyzed.columns.expect("the page has a verified layout");
+        assert_eq!(columns.column_count, 1);
+        assert_eq!(
+            columns.left_line_count, 9,
+            "the unsubtyped pagination run joins the eight body rows; the declared pair stays out"
+        );
+        let expected_body = [COLUMN_BODY; 8].join("\n");
+        assert_eq!(
+            page_text_in(bytes, PdfTextLayout::Visual),
+            format!("Unsubtyped\n\n{expected_body}\n\nHeader\nFooter"),
+            "the unsubtyped pagination artifact stays in the body; the declared pair tails the page"
+        );
+    }
+
+    /// An undeclared recurring rotated `Page N` run in the top margin band
+    /// earns the ambiguous `Pagination(Other)` stamp on page 2, so keeping
+    /// `Pagination(Other)` in the body makes both pages decline consistently at
+    /// the upright gate (`columns.is_none()`, `visual == raw`). The identical
+    /// geometry declared as `/Artifact << /Type /Pagination /Subtype /Header >>`
+    /// is classified as furniture and skipped at the upright gate, so both
+    /// pages still analyze as a single column.
+    #[test]
+    fn undeclared_rotated_running_folio_declines_both_pages_while_declared_header_analyzes() {
+        let rotated_pages = |declared: bool| {
+            let content: Vec<String> = (0..2)
+                .map(|page| {
+                    let rotated =
+                        format!("BT /F1 10 Tf 0 1 -1 0 300 700 Tm (Page {}) Tj ET", page + 1);
+                    let mut stream = if declared {
+                        format!(
+                            "/Artifact << /Type /Pagination /Subtype /Header >> BDC\n{rotated}\nEMC\n"
+                        )
+                    } else {
+                        format!("{rotated}\n")
+                    };
+                    for row in 0..12 {
+                        stream.push_str(&format!(
+                            "BT /F1 10 Tf 72 {} Td (body line {row} of the quarterly report) Tj ET\n",
+                            660 - 12 * row
+                        ));
+                    }
+                    stream
+                })
+                .collect();
+            layout_pages_pdf(&content)
+        };
+
+        let undeclared = rotated_pages(false);
+        let analyzed =
+            page_layout_with_analysis(undeclared.clone(), None, None, "pdf").expect("lays out");
+        let stamped: Vec<(String, f32)> = analyzed[1]
+            .layout
+            .spans
+            .iter()
+            .filter(|span| span.is_artifact)
+            .map(|span| (span.text.clone(), span.rotation_degrees))
+            .collect();
+        assert_eq!(
+            stamped,
+            vec![("Page 2".to_string(), 90.0)],
+            "page 2 must reproduce the rotated heuristic stamp"
+        );
+        assert!(analyzed[0].columns.is_none(), "page 1 declines to raw");
+        assert!(analyzed[1].columns.is_none(), "page 2 declines to raw");
+        let visual_text =
+            page_text_with_options(undeclared.clone(), None, None, visual()).expect("reads");
+        let raw_text = page_text_with_options(
+            undeclared,
+            None,
+            None,
+            PdfTextOptions::new(PdfTextLayout::Raw),
+        )
+        .expect("reads");
+        assert_eq!(
+            visual_text, raw_text,
+            "both pages fall back to raw consistently"
+        );
+
+        let declared = rotated_pages(true);
+        let analyzed = page_layout_with_analysis(declared, None, None, "pdf").expect("lays out");
+        for (page, entry) in analyzed.iter().enumerate() {
+            assert_eq!(
+                entry.columns.as_ref().map(|columns| columns.column_count),
+                Some(1),
+                "page {}: a declared header is skipped at the upright gate and still analyzes",
+                page + 1
             );
         }
     }

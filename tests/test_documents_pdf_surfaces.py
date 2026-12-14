@@ -42,6 +42,7 @@ from documents import (
     generate_pdf_layout_bullets,
     generate_pdf_layout_columns,
     generate_pdf_layout_grid,
+    generate_pdf_layout_paragraph_flow,
     generate_pdf_layout_rail,
     generate_pdf_mixed,
     generate_pdf_pages,
@@ -51,6 +52,7 @@ from documents import (
     generate_pdf_zero_pages,
     materialize_engine,
     pdf_from_objects,
+    pdf_paragraph_flow_page_text,
 )
 
 try:  # the payload wheel (tors[documents])
@@ -1968,6 +1970,38 @@ class TestPdfDocumentHandle:
     post-close read raises the exact message, and the source/password/backend
     validation is the standalone family's."""
 
+    def test_a_multi_page_flow_keeps_later_page_order_on_every_read(self) -> None:
+        """The engine's running-chrome heuristic stamps each repeated page's
+        first paragraph as pagination chrome; every text read of the same bytes
+        still gives later pages in document order, on the standalone pair and on
+        the handle, and the classification keeps each page's single-column
+        evidence."""
+        for page_count in (2, 3):
+            data = generate_pdf_layout_paragraph_flow(page_count)
+            expected = [pdf_paragraph_flow_page_text(page) for page in range(page_count)]
+            with PdfDocument.open(data=data) as doc:
+                for layout in ("visual", "paragraphs"):
+                    assert pdf_page_text(data=data, layout=layout) == expected, layout
+                    assert pdf_extract(data=data, layout=layout)[0] == expected, layout
+                    assert doc.page_text(layout=layout) == expected, layout
+                    assert doc.extract(layout=layout)[0] == expected, layout
+                    selected = expected[1:2]
+                    assert (
+                        pdf_page_text(
+                            data=data, pages=[1], layout=layout, max_pages=1
+                        )
+                        == selected
+                    ), layout
+                    assert doc.page_text(pages=[1], layout=layout, max_pages=1) == selected
+                assert doc.page_layout() == page_layout(data=data)
+                classifications = (pdf_classify(data=data), doc.classify())
+            for classification in classifications:
+                columns = [entry.columns for entry in classification.pages]
+                assert len(columns) == page_count
+                assert all(
+                    found is not None and found.column_count == 1 for found in columns
+                ), columns
+
     def test_every_read_matches_its_standalone_twin(self) -> None:
         """One open, then every read: the cached count and security snapshot
         plus all thirteen engine-backed answers equal the standalone calls on
@@ -2313,6 +2347,37 @@ class TestAsyncPdfDocument:
                 assert await doc.to_text() == to_text(data=raw)[1]
                 assert await doc.security() == pdf_security(data=raw)
             assert doc.closed is True
+
+        asyncio.run(scenario())
+
+    def test_async_reads_keep_later_page_order(self) -> None:
+        """The thread hop carries the reading order unchanged: the awaitable
+        module functions and the async handle both read stamped later pages in
+        document order, including selected-page and structural reads."""
+        from tors_documents import aio
+
+        async def scenario() -> None:
+            for page_count in (2, 3):
+                data = generate_pdf_layout_paragraph_flow(page_count)
+                expected = [pdf_paragraph_flow_page_text(page) for page in range(page_count)]
+                for layout in ("visual", "paragraphs"):
+                    assert await aio.pdf_page_text(data=data, layout=layout) == expected
+                    assert (await aio.pdf_extract(data=data, layout=layout))[0] == expected
+                async with aio.open_pdf(data=data) as doc:
+                    for layout in ("visual", "paragraphs"):
+                        assert await doc.page_text(layout=layout) == expected
+                        assert (await doc.extract(layout=layout))[0] == expected
+                        assert await doc.page_text(
+                            pages=[1], layout=layout, max_pages=1
+                        ) == expected[1:2]
+                    assert await doc.page_layout() == await aio.page_layout(data=data)
+                    classifications = (await aio.pdf_classify(data=data), await doc.classify())
+                for classification in classifications:
+                    columns = [entry.columns for entry in classification.pages]
+                    assert len(columns) == page_count
+                    assert all(
+                        found is not None and found.column_count == 1 for found in columns
+                    ), columns
 
         asyncio.run(scenario())
 

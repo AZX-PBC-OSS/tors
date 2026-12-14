@@ -372,9 +372,10 @@ pub(crate) struct SpanInput<'a> {
     pub is_italic: bool,
     /// The run's own content rotation in degrees (`0.0` for upright text).
     pub rotation_degrees: f32,
-    /// Declared `/Artifact` marked content (a header, footer, or watermark:
-    /// page furniture rather than body flow).
-    pub is_artifact: bool,
+    /// Page furniture rather than body flow. The caller has already kept the
+    /// engine's ambiguous pagination guesses in the body, so this normalized
+    /// flag is not the engine's raw artifact stamp.
+    pub is_furniture: bool,
     /// The run's writing mode: `1` is vertical writing (tategaki).
     pub wmode: u8,
 }
@@ -429,7 +430,7 @@ pub(crate) fn analyze_page_spans(
 /// (column and crossing-band boundaries, and vertical gaps wider than the
 /// column's own pitch) are `\n\n`, and there is no leading or trailing blank
 /// line. Every span carrying word characters is emitted exactly once, so a
-/// caller loses no word to the reordering. Declared artifacts and wholly
+/// caller loses no word to the reordering. Classified artifacts and wholly
 /// off-page ink keep the words they carry and read last, in engine order; a
 /// whitespace-only run joins the line it sits on as the producer's separator,
 /// and one that sits on no line tails the page the same way.
@@ -510,12 +511,12 @@ fn detect_page(frame: &PdfPageFrame, spans: &[SpanInput<'_>]) -> Option<PageDete
             // row of its own, but it joins the row it sits on so visual order
             // keeps its space. Page furniture and off-page ink separate
             // nothing.
-            if !span.text.is_empty() && on_page && !span.is_artifact {
+            if !span.text.is_empty() && on_page && !span.is_furniture {
                 placed.push(placed_span(index, span, visible));
             }
             continue;
         }
-        if !span.is_artifact && span.rotation_degrees.abs() > UPRIGHT_TOLERANCE_DEGREES {
+        if !span.is_furniture && span.rotation_degrees.abs() > UPRIGHT_TOLERANCE_DEGREES {
             return None;
         }
         if span.wmode == VERTICAL_WMODE {
@@ -524,9 +525,9 @@ fn detect_page(frame: &PdfPageFrame, spans: &[SpanInput<'_>]) -> Option<PageDete
         if !on_page {
             continue;
         }
-        // Declared artifacts are page furniture: they neither form body rows
+        // Classified artifacts are page furniture: they neither form body rows
         // nor widen the content, and they stay out of the permutation's head.
-        if span.is_artifact {
+        if span.is_furniture {
             continue;
         }
         body_spans += 1;
@@ -2332,7 +2333,7 @@ fn is_terminal_punctuation(ch: char) -> bool {
     )
 }
 
-/// The spans no line carries, in engine order: declared artifacts, ink outside
+/// The spans no line carries, in engine order: classified artifacts, ink outside
 /// the page, and a separator run that sits on no row. They carry no body flow,
 /// so they tail the permutation deterministically.
 fn leftover_indices(in_a_line: &[bool]) -> Vec<usize> {
@@ -3518,7 +3519,7 @@ mod tests {
             is_bold: false,
             is_italic: false,
             rotation_degrees: 0.0,
-            is_artifact: false,
+            is_furniture: false,
             wmode: 0,
         }
     }
@@ -4112,7 +4113,7 @@ mod tests {
         // The same run declared an artifact is page furniture, not body flow.
         let mut artifact = run(BODY_LINE, 50.0, 600.0, 200.0);
         artifact.rotation_degrees = 90.0;
-        artifact.is_artifact = true;
+        artifact.is_furniture = true;
         let mut spans = two_column_body(6);
         spans.push(artifact);
         let analysis = analyze_page_spans(&LETTER, &spans).expect("artifact runs are not rows");
@@ -4546,7 +4547,7 @@ mod tests {
         }
         for (index, text) in ["alpine beacon", "cobalt drift"].into_iter().enumerate() {
             let mut artifact = run(text, 50.0, 600.0 - 12.0 * index as f32, 200.0);
-            artifact.is_artifact = true;
+            artifact.is_furniture = true;
             spans.push(artifact);
         }
         spans.push(run("   ", 50.0, 560.0, 20.0));
@@ -5104,7 +5105,7 @@ mod tests {
             ("artifact subtitle", 588.0, 16.0),
         ] {
             let mut artifact = styled_run(text, 50.0, baseline, 400.0, font_size, false);
-            artifact.is_artifact = true;
+            artifact.is_furniture = true;
             spans.push(artifact);
         }
         assert_eq!(

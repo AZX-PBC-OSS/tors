@@ -1965,8 +1965,8 @@ impl PageGeometry {
 /// `/MediaBox [0 0 0 0]`, or on a no-geometry/undeclared office unit,
 /// in which case the layout lists are empty too: no frame, no boxes),
 /// `spans` (runs: text, bbox, font_size, font_name, is_bold, is_italic,
-/// rotation_degrees, is_artifact — the typed-BDC-only /Artifact flag, see
-/// the caveat below), `lines` (text, bbox, words — each word
+/// rotation_degrees, is_artifact: the engine's artifact stamp, see the
+/// caveat below), `lines` (text, bbox, words; each word
 /// text + bbox; the per-line join law holds: the line's text is its
 /// words' texts joined with single spaces, and every word's box is
 /// inside the line's box), `images` (bbox, width_px, height_px,
@@ -2002,14 +2002,21 @@ impl PageGeometry {
 /// the consumer clips to the page box, and never reads "image present"
 /// as "image visible".
 ///
-/// The is_artifact law (typed-BDC-only): true only for a typed
+/// The is_artifact law: the engine records two provenances in one field.
+/// True for marked content the PDF declares with a typed
 /// `/Artifact <<…>> BDC` whose `/Type` or `/Subtype` the engine
 /// recognizes (Pagination/Header/Footer/Watermark/PageNumber, Layout,
-/// Page, Background); false for a bare `/Artifact BMC` (the engine's BMC
-/// handler deliberately leaves the artifact type unset, and the span
-/// carries no other artifact bit) and for unrecognized types. So
-/// `is_artifact == false` is NOT evidence of body text: header/footer
-/// detection must not rely on this flag alone.
+/// Page, Background), and for spans the engine's running-artifact
+/// heuristics mark as pagination chrome (`Pagination(Other)`, which is also
+/// where an unsubtyped `/Artifact << /Type /Pagination >>` lands) or as
+/// standalone page numbers (`Pagination(PageNumber)`). A bare `/Artifact BMC`
+/// and unrecognized types contribute no declared stamp, but their spans can
+/// still carry a heuristic stamp. `is_artifact == false` is NOT evidence of
+/// body text, and `is_artifact == true` is not
+/// proof of furniture: this surface reports the engine's raw value, while
+/// `pdf_page_text`'s `visual`/`paragraphs` layouts and the column verdict
+/// treat `Pagination(Other)` as body (keeping it in geometric order) and
+/// exclude every other stamp (reading them last).
 ///
 /// The unit and length are a documented function of the resolved format —
 /// the GEOMETRY capability table applies to this surface IDENTICALLY:
@@ -2294,11 +2301,16 @@ impl TextSpan {
         self.inner.rotation_degrees
     }
 
-    /// Declared /Artifact marked content — TYPED-FORM-ONLY: true only
-    /// for a typed `/Artifact <<…>> BDC` whose /Type or /Subtype the
-    /// engine recognizes; false for a bare `/Artifact BMC` (the engine
-    /// sets no artifact type for it) and unrecognized types. So
-    /// `is_artifact == false` is NOT evidence of body text.
+    /// The engine's artifact stamp: true for marked content the PDF
+    /// declares with a typed `/Artifact <<…>> BDC` whose /Type or /Subtype
+    /// the engine recognizes, and for spans its running-artifact heuristics
+    /// mark as pagination chrome (`Pagination(Other)`) or standalone page
+    /// numbers (`Pagination(PageNumber)`). A bare `/Artifact BMC` and
+    /// unrecognized types contribute no declared stamp, but their spans can
+    /// still carry a heuristic stamp. So `is_artifact == false` is NOT evidence of
+    /// body text, and `is_artifact == true` is not proof of furniture: the
+    /// `visual`/`paragraphs` text layouts keep `Pagination(Other)` in
+    /// geometric order and read every other stamped run last.
     #[getter]
     fn is_artifact(&self) -> bool {
         self.inner.is_artifact

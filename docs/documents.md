@@ -208,7 +208,14 @@ The rules in brief:
   gutter or a title split across runs cannot interleave two columns — and
   `"paragraphs"` adds canonical paragraph restoration on top of that order
   (heading blocks, list items and their continuations, indented first lines,
-  and short lines that wrapped early). Both ordered modes fall back to `"raw"`
+  and short lines that wrapped early). Both ordered modes read a page's
+  classified furniture last (a typed `/Artifact` header, footer, watermark,
+  page number, or layout/background chrome, or a standalone margin page number)
+  and keep a run the engine's running header/footer heuristic only guesses at
+  (`Pagination(Other)`) in its
+  geometric place, because that stamp also lands on ordinary body lines that
+  repeat a digit-collapsed shape near the top or bottom of consecutive pages.
+  They fall back to `"raw"`
   byte for byte on a page whose layout the detector
   cannot determine. A string outside `("raw", "visual", "paragraphs")` is a
   `ValueError` naming `layout`,
@@ -751,10 +758,20 @@ consumer re-implements it. Three honesty laws ride on the boxes:
   `rotation_degrees == 0` with the flattened box at its worst (measured
   above), so tategaki sources are outside the highlight-box guarantee
   entirely.
-- **`is_artifact` is typed-BDC-only.** It is true only for a typed
-  `/Artifact <<…>> BDC` whose `/Type` or `/Subtype` the engine recognizes;
-  it is false for a bare `/Artifact BMC` and for unrecognized types — so
-  `is_artifact == false` is NOT evidence of body text.
+- **`is_artifact` reports the engine's artifact stamp, from either
+  provenance.** It is true for marked content the PDF declares with a typed
+  `/Artifact <<…>> BDC` whose `/Type` or `/Subtype` the engine recognizes, and
+  for spans the engine's running-artifact heuristics mark as pagination
+  chrome (`Pagination(Other)`, which is also where an unsubtyped
+  `/Artifact << /Type /Pagination >>` lands) or as standalone page numbers
+  (`Pagination(PageNumber)`). A bare `/Artifact BMC` and unrecognized types
+  contribute no declared stamp, but their spans can still carry a heuristic
+  stamp. `is_artifact == false` is NOT evidence of body text, and
+  `is_artifact == true` is not proof of furniture.
+  The ordered text layouts decide for themselves: `visual` and `paragraphs`
+  keep a `Pagination(Other)` run in geometric order and read every other stamped
+  run last (`page_layout` keeps reporting the engine's raw value, so the two
+  views disagree on exactly those runs).
 - **Image boxes are never visibility-filtered.** The engine's 2 pt drop law
   is the text walk's only: an image wholly outside the visible box is still
   returned, with out-of-range coordinates. The consumer clips to the page
@@ -779,7 +796,12 @@ every index appears exactly once, `None` exactly when `columns` is `None`).
 `spans` and `lines` stay in the engine's own order, untouched, so
 `TextChar.span_index` keeps indexing them; a consumer reads a page in visual
 order by iterating `visual_order`, which is the order
-`pdf_page_text(layout="visual")` renders for the same page. Both are `None`
+`pdf_page_text(layout="visual")` renders for the same page. Classified page
+furniture keeps its words but reads last, after the page's body; a run the
+engine's running header/footer heuristic only guesses at (`Pagination(Other)`)
+keeps its geometric place instead, since that stamp also lands on ordinary body
+lines that repeat a digit-collapsed shape near the top or bottom of consecutive
+pages. Both `columns` and `visual_order` are `None`
 on every non-PDF row: text layout is PDF-only, and its absence there is
 stated, never fabricated as a single column.
 
