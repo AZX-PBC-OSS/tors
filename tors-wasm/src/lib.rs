@@ -370,6 +370,32 @@ impl WasmRedactor {
         js(self.inner.contains(text))
     }
 
+    /// Forward to [`compiled::Redactor::matched_labels_json`].
+    pub fn matched_labels_json(&self, text: &str) -> Result<String, String> {
+        js(self.inner.matched_labels_json(text))
+    }
+
+    /// Forward to [`compiled::Redactor::matched_labels_folded_json`], validating
+    /// `max_chars` as a raw JS number and `fold_fullstop` as a raw JS boolean.
+    pub fn matched_labels_folded(
+        &self,
+        text: &str,
+        mode: Option<String>,
+        max_chars: Option<JsValue>,
+        fold_fullstop: JsValue,
+        mask: Option<Vec<u32>>,
+    ) -> Result<String, String> {
+        let max_chars = js(parse_max_chars(max_chars.as_ref()))?;
+        let fold_fullstop = js(parse_fold_fullstop(&fold_fullstop))?;
+        js(self.inner.matched_labels_folded_json(
+            text,
+            mode.as_deref(),
+            fold_fullstop,
+            max_chars,
+            &printability_mask(mask),
+        ))
+    }
+
     /// Forward to [`compiled::Redactor::max_input_chars`].
     pub fn max_input_chars(&self) -> Option<u32> {
         self.inner.max_input_chars()

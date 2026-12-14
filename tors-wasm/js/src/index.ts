@@ -82,6 +82,7 @@ export {
   CompiledKeyMatcher,
   CompiledRedactor,
   type FoldedFindSpansOptions,
+  type FoldOptions,
   type KeyMatcherOptions,
   type RedactorOptions,
 } from "./redactor.js";

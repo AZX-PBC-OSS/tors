@@ -46,6 +46,7 @@ import {
   countsOf,
   documentOf,
   jsonText,
+  matchedLabelsOf,
   textOf,
 } from "./json.js";
 import type {
@@ -122,8 +123,8 @@ export interface RedactorOptions {
   /**
    * What a scan past a compiled limit answers. `"throw"` (the default) refuses with a
    * `TorsError`; `"redact"` answers fail-closed — the replacement for `scrub`, `true`
-   * for `contains`, and a refusal for every span report, which can never be fabricated
-   * from a text the engine did not scan.
+   * for `contains`, and a refusal for every span report and matched-label
+   * classification, which can never be fabricated from a text the engine did not scan.
    */
   readonly onLimitExceeded?: LimitExceededAction;
   /**
@@ -135,8 +136,8 @@ export interface RedactorOptions {
   readonly overflowReplacement?: string | null;
 }
 
-/** What {@link CompiledRedactor.findSpansFolded} folds and reports. */
-export interface FoldedFindSpansOptions {
+/** A folded scan's mode, output cap, and full-stop flag. */
+export interface FoldOptions {
   /** A fold mode; absent means `"ascii_printable"`. */
   readonly mode?: FoldMode;
   /** Caps the folded text; a valid cap that folding exceeds is `char_limit_exceeded`. */
@@ -146,6 +147,10 @@ export interface FoldedFindSpansOptions {
    * mode is `invalid_argument` rather than a silently ignored argument.
    */
   readonly foldFullstop?: boolean;
+}
+
+/** What {@link CompiledRedactor.findSpansFolded} folds and reports. */
+export interface FoldedFindSpansOptions extends FoldOptions {
   /**
    * Resolve overlapping candidates per stage across the staged splice (the default;
    * cross-stage spans can still overlap in input coordinates), or set `false` for an
@@ -363,6 +368,65 @@ export class CompiledRedactor implements Disposable {
       return this.#overflowContains(max);
     }
     return translated(() => handle.contains(text));
+  }
+
+  /**
+   * The labels of the rules that fire on the text, sorted and deduplicated.
+   *
+   * A label is the rule's `label`, or its `name` when the spec set none, so this is
+   * the classification of what the text holds rather than a rule list: two rules can
+   * share one label. It is non-empty exactly when {@link contains} is `true`, and equal
+   * to the labels {@link findSpans} reports without overlap resolution.
+   *
+   * A classification can never be fabricated from a text the engine did not scan, so
+   * every limit overflow throws, whatever the compiled `onLimitExceeded` policy.
+   */
+  matchedLabels(text: string): string[] {
+    const handle = this.#managed.live("matchedLabels");
+    assertString(text, "text");
+    const max = this.#overInputCap(text);
+    if (max !== undefined) {
+      this.#refuseInputLimit(max);
+    }
+    return matchedLabelsOf(
+      translated(() => handle.matched_labels_json(text)),
+      "CompiledRedactor.matchedLabels",
+    );
+  }
+
+  /**
+   * {@link matchedLabels} extended by the fold: the labels of the rules that fire over
+   * the raw text or the folded text, sorted and deduplicated.
+   *
+   * `options` means what {@link scrubFolded} means by its arguments. The answer is
+   * non-empty exactly when {@link containsFolded} is `true`, and equal to the labels
+   * {@link findSpansFolded} reports with `resolveOverlaps: false`. As with every other
+   * report, the compiled `onLimitExceeded` policy does not apply: a fold the engine
+   * could not complete throws rather than answering an empty classification.
+   */
+  matchedLabelsFolded(text: string, options?: FoldOptions | null): string[] {
+    const handle = this.#managed.live("matchedLabelsFolded");
+    assertString(text, "text");
+    const resolved = optionalOptions(options, "options");
+    assertValidOptionalUtf16(resolved.mode, "mode");
+    const max = this.#overInputCap(text);
+    if (max !== undefined) {
+      this.#validateFoldOptions(resolved.mode, resolved.maxChars, resolved.foldFullstop);
+      this.#refuseInputLimit(max);
+    }
+    const mask = loneSurrogateScalarIndices(text);
+    return matchedLabelsOf(
+      translated(() =>
+        handle.matched_labels_folded(
+          text,
+          resolved.mode ?? null,
+          resolved.maxChars ?? null,
+          resolved.foldFullstop,
+          mask,
+        ),
+      ),
+      "CompiledRedactor.matchedLabelsFolded",
+    );
   }
 
   /**

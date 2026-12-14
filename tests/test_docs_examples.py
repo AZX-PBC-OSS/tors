@@ -961,6 +961,28 @@ class TestCompiledRedactorExamples:
         assert jwt_rules.scrub("x\t" + jwt) == "x\t***"
         assert jwt_rules.scrub_folded("x\t" + jwt, mode="renderless") == "x\t***"
 
+    def test_matched_labels_examples(self) -> None:
+        # docs/api.md's classification examples, both literals pinned.
+        classifier = tors.CompiledRedactor(
+            [
+                tors.Rule.prefix("sk", ["sk-"], min_tail=4, label="credential"),
+                tors.Rule.kv("password", ["password"], label="credential"),
+                tors.Rule.builtin("jwt", "log:jwt_tokens", label="token"),
+            ]
+        )
+        assert classifier.matched_labels("account=sk-12345678&password=hunter2") == [
+            "credential"
+        ]
+        assert classifier.matched_labels("nothing sensitive here") == []
+        assert classifier.scrub_report("account=sk-12345678")["counts"] == {"sk": 1}
+
+        cennan = tors.CompiledRedactor(
+            [tors.Rule.prefix("cennan_pat", ["w-"], min_tail=32, tail_charset="token_dot")]
+        )
+        token = "w-\u200b" + "a" * 32
+        assert cennan.matched_labels(token) == []
+        assert cennan.matched_labels_folded(token, mode="ascii_printable") == ["cennan_pat"]
+
     def test_cennan_contains_folded_example(self) -> None:
         cennan = tors.CompiledRedactor(
             [

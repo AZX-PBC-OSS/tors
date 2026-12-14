@@ -2350,6 +2350,181 @@ def test_contains_answers_the_fire_predicate() -> None:
     assert redactor.contains("x y") is False
 
 
+def test_matched_labels_classifies_what_fired_sorted_and_deduplicated() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.prefix("z_last", ["ZED"], min_tail=1, label="credential"),
+            tors.Rule.prefix("a_first", ["ALPHA"], min_tail=1, label="credential"),
+            tors.Rule.kv("password", ["password"], label="credential"),
+            tors.Rule.builtin("jwt", "log:jwt_tokens", label="token"),
+        ]
+    )
+    # Two rules share one label, so the classification names that kind once.
+    assert redactor.matched_labels("ALPHAa ZEDb") == ["credential"]
+    assert redactor.matched_labels("x y") == []
+    # A label classifies where `counts` accounts per rule name.
+    assert redactor.scrub_report("account=ALPHAa")["counts"] == {"a_first": 1}
+    # The label set is the labels `find_spans` reports without overlap
+    # resolution, so a resolved winner cannot hide a rule that matched.
+    overlap = tors.CompiledRedactor(
+        [
+            {
+                "kind": "segment",
+                "name": "abc",
+                "label": "outer",
+                "segments": [{"kind": "literal", "value": "abcdefghij"}],
+                "left_boundary": "none",
+                "right_boundary": "none",
+            },
+            {
+                "kind": "segment",
+                "name": "bcd",
+                "label": "inner",
+                "segments": [{"kind": "literal", "value": "fghijklmno"}],
+                "left_boundary": "none",
+                "right_boundary": "none",
+            },
+        ]
+    )
+    assert overlap.matched_labels("abcdefghijklmno") == ["inner", "outer"]
+    assert len(overlap.find_spans("abcdefghijklmno")) == 1
+
+
+def test_matched_labels_fails_closed_and_ignores_the_span_budget() -> None:
+    rules = [tors.Rule.prefix("sk", ["sk-"], min_tail=4)]
+    # No span is materialized, so `max_spans` cannot bound the classification.
+    unbounded = tors.CompiledRedactor(rules, max_spans=0)
+    assert unbounded.matched_labels("sk-abc12345 sk-def67890") == ["sk"]
+    assert unbounded.matched_labels_folded("sk-abc12345 sk-def67890") == ["sk"]
+    with pytest.raises(ValueError) as over_budget:
+        unbounded.scrub("sk-abc12345 sk-def67890")
+    assert getattr(over_budget.value, "kind", None) == "span_limit_exceeded"
+    # Under the redact policy `contains` answers True; a classification that
+    # never examined the text must not look clean, so it raises.
+    policy = tors.CompiledRedactor(
+        rules,
+        max_input_chars=4,
+        on_limit_exceeded="redact",
+        overflow_replacement="[too long]",
+    )
+    assert policy.contains("sk-abc12345") is True
+    with pytest.raises(ValueError) as raised:
+        policy.matched_labels("sk-abc12345")
+    assert getattr(raised.value, "kind", None) == "input_limit_exceeded"
+    with pytest.raises(ValueError) as folded:
+        policy.matched_labels_folded("sk-abc12345")
+    assert getattr(folded.value, "kind", None) == "input_limit_exceeded"
+    # The fold's own output cap is also fail-closed under the redact policy.
+    fold_policy = tors.CompiledRedactor(
+        rules, on_limit_exceeded="redact", overflow_replacement="[too long]"
+    )
+    with pytest.raises(ValueError) as fold_cap:
+        fold_policy.matched_labels_folded("sk-abc12345", max_chars=4)
+    assert getattr(fold_cap.value, "kind", None) == "char_limit_exceeded"
+    # An incoherent option is an argument refusal, not an overflow answer.
+    with pytest.raises(ValueError) as invalid_fold:
+        policy.matched_labels_folded(
+            "sk-abc12345", mode="ascii_printable", fold_fullstop=True
+        )
+    assert getattr(invalid_fold.value, "kind", None) == "refused"
+
+
+def test_matched_labels_folded_classifies_both_lanes() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.prefix("cennan", ["w-"], min_tail=32, tail_charset="token_dot"),
+            tors.Rule.literals("token", ["raw-token"]),
+        ]
+    )
+    evasion = "w-\u200b" + "a" * 32
+    assert redactor.matched_labels(evasion) == []
+    assert redactor.matched_labels_folded(evasion, mode="ascii_printable") == ["cennan"]
+    mixed = f"raw-token {evasion}"
+    assert redactor.matched_labels_folded(mixed, mode="ascii_printable") == [
+        "cennan",
+        "token",
+    ]
+    for text in [evasion, mixed, "nothing", ""]:
+        labels = redactor.matched_labels_folded(text, mode="ascii_printable")
+        assert bool(labels) is redactor.contains_folded(text, mode="ascii_printable")
+    # An incoherent fold option refuses rather than answering an empty set.
+    with pytest.raises(ValueError, match="fold_fullstop"):
+        redactor.matched_labels_folded("x", mode="ascii_printable", fold_fullstop=True)
+    # A rule-free classification still folds far enough to enforce its cap.
+    empty = tors.CompiledRedactor([])
+    assert empty.matched_labels_folded("abc", max_chars=3) == []
+    with pytest.raises(ValueError) as empty_cap:
+        empty.matched_labels_folded("abc", max_chars=2)
+    assert getattr(empty_cap.value, "kind", None) == "char_limit_exceeded"
+
+
+@pytest.mark.parametrize(
+    "builder",
+    [
+        lambda label: tors.Rule.builtin("b", "secret:aws_access_key", label=label),
+        lambda label: tors.Rule.prefix("p", ["sk-"], min_tail=4, label=label),
+        lambda label: tors.Rule.literals("l", ["alpha-secret"], label=label),
+        lambda label: tors.Rule.segment(
+            "s", [tors.Seg.literal("abcdefghij")], label=label
+        ),
+        lambda label: tors.Rule.context(
+            "c", ["dob"], [tors.Seg.digits(8)], label=label
+        ),
+        lambda label: tors.Rule.kv("k", ["password"], label=label),
+    ],
+    ids=["builtin", "prefix", "literals", "segment", "context", "kv"],
+)
+@given(
+    text=st.lists(
+        st.sampled_from(
+            [
+                "abcdefghij",
+                "alpha-secret",
+                "sk-",
+                "password=",
+                "dob ",
+                "12345678",
+                "AKIAIOSFODNN7EXAMPLE",
+                "a",
+                "b",
+                "-",
+                "=",
+                "&",
+                " ",
+                "9",
+                "\u200b",
+            ]
+        ),
+        max_size=8,
+    ).map("".join)
+)
+@settings(max_examples=200, deadline=None)
+def test_matched_labels_match_unresolved_spans_and_fire_predicates(
+    builder: Any, text: str
+) -> None:
+    """Raw and folded classifications equal their unresolved span labels and
+    are non-empty exactly when the corresponding fire predicate answers."""
+    redactor = tors.CompiledRedactor([builder("kind")])
+    labels = redactor.matched_labels(text)
+    expected = sorted({span["label"] for span in redactor.find_spans(text, resolve_overlaps=False)})
+    assert labels == expected
+    assert bool(labels) is redactor.contains(text)
+
+    # The generated zero-width spaces make this a mutated-fold lane as well as
+    # an identity lane; ascii_printable drops them before detection.
+    folded_labels = redactor.matched_labels_folded(text, mode="ascii_printable")
+    folded_expected = sorted(
+        {
+            span["label"]
+            for span in redactor.find_spans_folded(
+                text, mode="ascii_printable", resolve_overlaps=False
+            )
+        }
+    )
+    assert folded_labels == folded_expected
+    assert bool(folded_labels) is redactor.contains_folded(text, mode="ascii_printable")
+
+
 def test_find_spans_reports_codepoints_and_both_resolution_modes() -> None:
     redactor = tors.CompiledRedactor(
         [
@@ -3096,15 +3271,15 @@ _FOLDED_AGREEMENT = [
 
 
 @pytest.mark.parametrize("text, fires_by_mode", _FOLDED_AGREEMENT)
-def test_contains_folded_and_scrub_folded_agree_in_every_fold_mode(
+def test_folded_fire_scrub_and_labels_agree_in_every_fold_mode(
     text: str, fires_by_mode: dict[str, bool]
 ) -> None:
-    """The predicate and the splice answer the same question in every mode.
+    """The predicate, splice, and classification answer the same question.
 
     The no-rule redactor's ``scrub_folded`` is the independent no-splice
     reference (it returns the argument, or its 1:1 neutralization on the
     surrogate lane), so an output difference from the real redactor can only
-    be a splice."""
+    be a splice. The label oracle is the unresolved two-lane span report."""
     redactor = tors.CompiledRedactor([tors.Rule.prefix("sk", ["sk-"], min_tail=6)])
     no_rules = tors.CompiledRedactor([])
     for mode in _FOLD_MODES:
@@ -3113,6 +3288,17 @@ def test_contains_folded_and_scrub_folded_agree_in_every_fold_mode(
         assert fires is fires_by_mode[mode], mode
         scrubbed = redactor.scrub_folded(text, mode=mode)
         assert (scrubbed != unchanged) is fires, mode
+        labels = redactor.matched_labels_folded(text, mode=mode)
+        expected = sorted(
+            {
+                span["label"]
+                for span in redactor.find_spans_folded(
+                    text, mode=mode, resolve_overlaps=False
+                )
+            }
+        )
+        assert labels == expected, mode
+        assert bool(labels) is fires, mode
         if fires:
             # The whole input is the credential, so the splice is its replacement.
             assert scrubbed == "***", mode
@@ -3127,8 +3313,10 @@ def test_contains_folded_and_scrub_folded_agree_on_a_validator_rejection() -> No
     for mode in _FOLD_MODES:
         assert redactor.contains_folded("sk-abcdefgh", mode=mode) is False, mode
         assert redactor.scrub_folded("sk-abcdefgh", mode=mode) == "sk-abcdefgh", mode
+        assert redactor.matched_labels_folded("sk-abcdefgh", mode=mode) == [], mode
         assert redactor.contains_folded("sk-abc12345", mode=mode) is True, mode
         assert redactor.scrub_folded("sk-abc12345", mode=mode) == "***", mode
+        assert redactor.matched_labels_folded("sk-abc12345", mode=mode) == ["sk"], mode
 
 
 def test_a_folded_scan_unfolds_onto_the_evasive_argument_span() -> None:
@@ -4251,6 +4439,10 @@ def test_portable_limits_spec_matches_python_observations() -> None:
         report = redactor.scrub_report(text)
         assert report["text"] == case["scrub"], case["name"]
         assert report["spans"] == case["spans"], case["name"]
+        assert redactor.matched_labels(text) == case["labels"], case["name"]
+        assert (
+            redactor.matched_labels_folded(text, mode=mode) == case["labels_folded"]
+        ), case["name"]
 
     # A limit overflow is the compiled policy's answer for scrubs and the fire
     # predicate, and an unconditional refusal for every report.
@@ -4261,7 +4453,13 @@ def test_portable_limits_spec_matches_python_observations() -> None:
         assert redactor.scrub_folded(text, mode=mode) == replacement, case["name"]
         assert redactor.contains(text) is True, case["name"]
         assert redactor.contains_folded(text, mode=mode) is True, case["name"]
-        for report in (redactor.find_spans, redactor.scrub_report, redactor.find_spans_folded):
+        for report in (
+            redactor.find_spans,
+            redactor.scrub_report,
+            redactor.find_spans_folded,
+            redactor.matched_labels,
+            lambda text: redactor.matched_labels_folded(text, mode=mode),
+        ):
             with pytest.raises(ValueError) as error:
                 report(text)
             assert getattr(error.value, "kind", None) == "input_limit_exceeded", case["name"]
@@ -4586,6 +4784,33 @@ REDACTOR_RULE_PARITY = json.loads(
 )
 
 
+@pytest.mark.parametrize("mode", _FOLD_MODES)
+def test_matched_labels_folded_agrees_for_every_namespace_preset(mode: str) -> None:
+    cases = [
+        case
+        for case in REDACTOR_RULE_PARITY["cases"]
+        if case["name"].startswith("builtin-") and case["name"].endswith("-preset")
+    ]
+    assert len(cases) == 7
+    for case in cases:
+        redactor = tors.CompiledRedactor(case["rules"])
+        text = case["text"]
+        labels = redactor.matched_labels_folded(text, mode=mode)
+        expected = sorted(
+            {
+                span["label"]
+                for span in redactor.find_spans_folded(
+                    text, mode=mode, resolve_overlaps=False
+                )
+            }
+        )
+        assert labels == expected, (case["name"], mode)
+        assert bool(labels) is redactor.contains_folded(text, mode=mode), (
+            case["name"],
+            mode,
+        )
+
+
 @pytest.mark.parametrize("case", REDACTOR_RULE_PARITY["cases"], ids=lambda case: case["name"])
 def test_rules_match_the_cross_surface_parity_matrix(case: dict) -> None:
     redactor = tors.CompiledRedactor(case["rules"])
@@ -4599,6 +4824,8 @@ def test_rules_match_the_cross_surface_parity_matrix(case: dict) -> None:
         assert redactor.contains(text) is case["contains"], case["name"]
     if "spans" in case:
         assert redactor.find_spans(text) == case["spans"], case["name"]
+    if "labels" in case:
+        assert redactor.matched_labels(text) == case["labels"], case["name"]
     if "report_counts" in case:
         report = redactor.scrub_report(text)
         assert report["text"] == scrubbed, case["name"]
@@ -4611,6 +4838,10 @@ def test_rules_match_the_cross_surface_parity_matrix(case: dict) -> None:
         assert redactor.contains_folded(text, mode=mode) is case["contains_folded"], case["name"]
         folded_spans = redactor.find_spans_folded(text, mode=mode)
         assert folded_spans == case["spans_folded"], case["name"]
+        if "labels_folded" in case:
+            assert (
+                redactor.matched_labels_folded(text, mode=mode) == case["labels_folded"]
+            ), case["name"]
 
 
 @pytest.mark.parametrize(

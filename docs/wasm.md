@@ -409,6 +409,37 @@ try {
 }
 ```
 
+A scan can also answer *what it found* without building a report:
+`matchedLabels` returns the sorted, deduplicated `label` of every rule that
+fires (each rule's `label`, or its `name` when the spec set none), and
+`matchedLabelsFolded` is the same classification over the folded scan. A label
+classifies where `scrubReport().counts` accounts per rule name: two rules that
+share a label merge into one entry, and the order is Unicode codepoint order
+(the engine sorts them once, so every surface answers the same list). Both are
+non-empty exactly when `contains`/`containsFolded` is `true`, and equal to the
+labels `findSpans`/`findSpansFolded({ resolveOverlaps: false })` report. Every
+limit overflow throws, whatever `onLimitExceeded` says, because a
+classification the engine could not complete must not look clean.
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule } from "@azx-pbc/tors/builders";
+
+const classifier = CompiledRedactor.fromRules([
+  Rule.prefix("sk", ["sk-"], { minTail: 4, label: "credential" }),
+  Rule.kv("password", ["password"], { label: "credential" }),
+]);
+
+try {
+  classifier.matchedLabels("account=sk-abc12345&password=hunter2"); // ["credential"]
+  classifier.matchedLabels("nothing sensitive here");               // []
+  classifier.matchedLabelsFolded("sk-abc\u200b12345", { mode: "ascii_printable" });
+  // ["credential"]  (the fold reveals the evasion; no span list is built)
+} finally {
+  classifier.free();
+}
+```
+
 A namespace preset selects a whole rule family as one builtin: `log:default`,
 `log:all`, `secret:default`, `secret:all`, `pii:default`, `pii:structured`,
 and `pii:all`. A preset counts as ONE rule against the rule budget, reports
@@ -508,8 +539,9 @@ try {
 ```
 
 The report twin returns the redacted text, per-rule counts, and UTF-16 spans;
-`findSpans`, `contains`, `scrubFolded`, `containsFolded`, and `findSpansFolded`
-cover the questions short of a full scrub:
+`findSpans`, `contains`, `scrubFolded`, `containsFolded`, `findSpansFolded`,
+`matchedLabels`, and `matchedLabelsFolded` cover the questions short of a full
+scrub:
 
 ```ts
 const report = redactor.scrubReport("account=sk-abc12345 and sk-sh9H3sK2w1");
@@ -553,8 +585,9 @@ defaults to `"throw"`; under it, `scrub`, `scrubFolded`, `contains`, and
 `containsFolded` throw `input_limit_exceeded` when the input is past that cap.
 `"redact"` answers fail-closed, so `scrub` and
 `scrubFolded` return `overflowReplacement` and `contains`/`containsFolded`
-return `true`, while every span report still throws, because a report can
-never be fabricated from a text the engine did not scan. `overflowReplacement`
+return `true`, while every span report and matched-label classification still
+throws, because neither can be fabricated from a text the engine did not scan.
+`overflowReplacement`
 defaults to `"***"`, is never taken from a rule's `replace`, and setting it
 under `"throw"` is `invalid_spec`. Because `"***"` is also the default rule
 replacement, configure a distinct marker (such as `"[too long]"`) if callers

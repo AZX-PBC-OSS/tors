@@ -21,8 +21,8 @@
 //! `on_limit_exceeded` selects what a scan past a compiled limit answers:
 //! `"throw"` (the default) refuses, while `"redact"` answers fail-closed with
 //! `overflow_replacement` (default `"***"`, never a rule's own replacement).
-//! Span reports refuse either way: they cannot be fabricated from text the
-//! engine did not scan.
+//! Span reports and matched-label classifications refuse either way: they
+//! cannot be fabricated from text the engine did not scan.
 //!
 //! Every object in it is closed: an unknown field, an unknown charset /
 //! boundary / validator / replacement / rule-kind spelling, or a value the
@@ -750,6 +750,40 @@ impl Redactor {
         self.0.contains(text).map_err(scan_error)
     }
 
+    /// The labels of the rules that fire, as a JSON string array in `str::cmp`
+    /// order, deduplicated, each rule's `label` (its `name` when the spec set
+    /// none). Non-empty exactly when [`Self::contains`] answers `true`, and the
+    /// labels `find_spans_json(text, false)` reports.
+    ///
+    /// A classification can never be fabricated from a text the scan did not
+    /// examine, so a limit overflow always refuses, whatever the compiled
+    /// policy.
+    pub fn matched_labels_json(&self, text: &str) -> Result<String, CoreError> {
+        let labels = self.0.matched_labels(text).map_err(scan_error)?;
+        json_of(&labels)
+    }
+
+    /// [`Self::matched_labels_json`] after folding: the labels of the rules
+    /// that fire over the raw text or the folded text, as a JSON string array
+    /// in `str::cmp` order. `mode`, `fold_fullstop`, `max_chars` and `mask`
+    /// mean what they mean in [`Self::scrub_folded`], so the answer is
+    /// non-empty exactly when [`Self::contains_folded`] is `true`.
+    pub fn matched_labels_folded_json(
+        &self,
+        text: &str,
+        mode: Option<&str>,
+        fold_fullstop: Option<bool>,
+        max_chars: Option<usize>,
+        mask: fold_impl::PrintabilityMask<'_>,
+    ) -> Result<String, CoreError> {
+        let (mode, fold_fullstop) = fold_options(mode, fold_fullstop)?;
+        let labels = self
+            .0
+            .matched_labels_folded_masked(text, mode, fold_fullstop, max_chars, mask)
+            .map_err(scan_error)?;
+        json_of(&labels)
+    }
+
     /// The redaction spans as JSON, in UTF-16 code units.
     ///
     /// With `resolve_overlaps`, each stage's resolved spans are replayed and
@@ -811,8 +845,8 @@ impl Redactor {
     /// the NFKC modes, `false` for the table modes); an explicit `true` with a
     /// table mode is refused. `max_chars` caps the folded output: a valid cap
     /// exceeded is `char_limit_exceeded`. `mask` marks the scalar positions of
-    /// the caller's neutralized lone surrogates, which fold as non-printable in
-    /// every stage.
+    /// the caller's neutralized lone surrogates; printability-sensitive modes
+    /// treat them as non-printable in every stage.
     pub fn scrub_folded(
         &self,
         text: &str,
@@ -835,8 +869,8 @@ impl Redactor {
     /// answers `true` even when its replacement reproduces the match.
     /// Validators read the capture each lane scanned, so a candidate whose
     /// folded capture passes its validator fires here exactly as it splices
-    /// there. `mask` is [`Self::scrub_folded`]'s: the caller's neutralized
-    /// lone surrogates fold as non-printable.
+    /// there. `mask` is [`Self::scrub_folded`]'s: printability-sensitive modes
+    /// treat the caller's neutralized lone surrogates as non-printable.
     pub fn contains_folded(
         &self,
         text: &str,

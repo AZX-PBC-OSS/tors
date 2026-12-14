@@ -404,7 +404,11 @@ class TestFoldedRedaction:
         )
         text = "AKIA" + surrogate + "IOSFODNN7EXAMPLE"
         assert redactor.contains(text) is False
+        assert redactor.matched_labels(text) == []
         assert redactor.contains_folded(text, mode=mode) is True
+        assert redactor.matched_labels_folded(
+            text, mode=mode
+        ) == ["known"], "the classification folds the surrogate exactly as the fire predicate does"
         assert redactor.scrub_folded(text, mode=mode) == "***"
         (span,) = redactor.find_spans_folded(text, mode=mode)
         assert text[span["start"] : span["end"]] == text
@@ -431,6 +435,9 @@ class TestFoldedRedaction:
         assert redactor.scrub_folded(text, mode=mode) == "***"
         (unresolved,) = redactor.find_spans_folded(text, mode=mode, resolve_overlaps=False)
         assert (unresolved["start"], unresolved["end"]) == (span["start"], span["end"])
+        assert redactor.matched_labels_folded(text, mode=mode) == [
+            unresolved["label"]
+        ]
 
     @pytest.mark.parametrize("mode", _MODES)
     def test_a_validator_bearing_rule_matches_across_a_neutralized_surrogate(
@@ -453,6 +460,7 @@ class TestFoldedRedaction:
         text = "4111" + _HIGH + "888888881881"
         assert redactor.contains(text) is False
         assert redactor.contains_folded(text, mode=mode) is True
+        assert redactor.matched_labels_folded(text, mode=mode) == ["card"]
         assert redactor.scrub_folded(text, mode=mode) == ""
         (span,) = redactor.find_spans_folded(text, mode=mode)
         assert (span["start"], span["end"]) == (0, len(text))
@@ -460,6 +468,9 @@ class TestFoldedRedaction:
             text, mode=mode, resolve_overlaps=False
         )
         assert (unresolved["start"], unresolved["end"]) == (span["start"], span["end"])
+        assert redactor.matched_labels_folded(text, mode=mode) == [
+            unresolved["label"]
+        ]
 
     @pytest.mark.parametrize("mode", _MODES)
     def test_a_free_standing_secret_survives_the_surrogates_removal(self, mode: str) -> None:

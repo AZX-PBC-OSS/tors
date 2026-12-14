@@ -1,5 +1,5 @@
 {
-  "comment": "The canonical cross-surface redaction-rule parity matrix: one shared set of portable rule-sequence specs, input texts, and expected outputs that every surface's hermetic suite consumes unchanged (Rust core tests in src/redactor_impl.rs, Python tests/test_redactor.py, WASM Rust tests tors-wasm/tests/compiled.rs, and the built package's tors-wasm/js/tests/redactor.test.mjs). The documents speak the portable schema exactly (snake_case, absent fields taking the documented defaults), so each suite compiles them through its own constructor and asserts the same scrubbed output. Every case pins an exemption list, a `kv` key-matching option, a `literals` set with its boundaries, case folding, and containment order, or a namespace preset builtin with its allowlist; the refusals are rejections every surface must refuse with its own error type, including the strict `null` refusals for `allow_case_insensitive` and a `literals` set's `case_insensitive` and `literals`, so a surface that silently defaults one fails here. A case may carry the wider scan expectations of a combined pipeline: `spans` (the resolved `find_spans` report, each span naming its rule and label), `report_counts` (the per-rule `scrub_report` counts, whose text and spans must equal `scrub` and `spans`), `contains`, and, under `fold_mode`, `scrub_folded`, `spans_folded`, and `contains_folded`. Each suite asserts every expectation a case carries, so a surface that wires only the plain scrub fails the combined cases. A refusal's optional `refusal_code` names the wire code the coded WASM surfaces must answer (`invalid_spec` when absent, `invalid_rule` for unknown vocabulary such as an invented builtin alias), while the uncoded Rust core and Python surfaces only require a refusal.",
+  "comment": "The canonical cross-surface redaction-rule parity matrix: one shared set of portable rule-sequence specs, input texts, and expected outputs that every surface's hermetic suite consumes unchanged (Rust core tests in src/redactor_impl.rs, Python tests/test_redactor.py, WASM Rust tests tors-wasm/tests/compiled.rs, and the built package's tors-wasm/js/tests/redactor.test.mjs). The documents speak the portable schema exactly (snake_case, absent fields taking the documented defaults), so each suite compiles them through its own constructor and asserts the same scrubbed output. Every case pins an exemption list, a `kv` key-matching option, a `literals` set with its boundaries, case folding, and containment order, or a namespace preset builtin with its allowlist; the refusals are rejections every surface must refuse with its own error type, including the strict `null` refusals for `allow_case_insensitive` and a `literals` set's `case_insensitive` and `literals`, so a surface that silently defaults one fails here. A case may carry the wider scan expectations of a combined pipeline: `spans` (the resolved `find_spans` report, each span naming its rule and label), `report_counts` (the per-rule `scrub_report` counts, whose text and spans must equal `scrub` and `spans`), `contains`, `labels` (the `matched_labels` classification, sorted and deduplicated), and, under `fold_mode`, `scrub_folded`, `spans_folded`, `contains_folded`, and `labels_folded` (the `matched_labels_folded` classification). Each suite asserts every expectation a case carries, so a surface that wires only the plain scrub fails the combined cases. A refusal's optional `refusal_code` names the wire code the coded WASM surfaces must answer (`invalid_spec` when absent, `invalid_rule` for unknown vocabulary such as an invented builtin alias), while the uncoded Rust core and Python surfaces only require a refusal.",
   "cases": [
     {
       "name": "allow-prefixes-exempt-the-kv-value",
@@ -330,7 +330,28 @@
       "scrub": "*** *** vé ***"
     },
     {
+      "name": "matched-labels-use-codepoint-not-utf16-order",
+      "labels": ["\uE000", "\uD800\uDC00"],
+      "rules": [
+        {
+          "kind": "literals",
+          "name": "astral",
+          "label": "\uD800\uDC00",
+          "literals": ["alpha"]
+        },
+        {
+          "kind": "literals",
+          "name": "bmp",
+          "label": "\uE000",
+          "literals": ["beta"]
+        }
+      ],
+      "text": "alpha beta",
+      "scrub": "*** ***"
+    },
+    {
       "name": "builtin-log-default-preset",
+      "labels": ["default"],
       "rules": [
         { "kind": "builtin", "name": "default", "builtin": "log:default" }
       ],
@@ -339,6 +360,7 @@
     },
     {
       "name": "builtin-log-all-preset",
+      "labels": ["family"],
       "rules": [
         { "kind": "builtin", "name": "family", "builtin": "log:all" }
       ],
@@ -347,6 +369,7 @@
     },
     {
       "name": "builtin-secret-default-preset",
+      "labels": ["secrets"],
       "rules": [
         { "kind": "builtin", "name": "secrets", "builtin": "secret:default" }
       ],
@@ -355,6 +378,7 @@
     },
     {
       "name": "builtin-secret-all-preset",
+      "labels": ["secrets"],
       "rules": [
         { "kind": "builtin", "name": "secrets", "builtin": "secret:all" }
       ],
@@ -363,6 +387,7 @@
     },
     {
       "name": "builtin-pii-default-preset",
+      "labels": ["pii"],
       "rules": [
         { "kind": "builtin", "name": "pii", "builtin": "pii:default" }
       ],
@@ -371,6 +396,7 @@
     },
     {
       "name": "builtin-pii-structured-preset",
+      "labels": ["pii"],
       "rules": [
         { "kind": "builtin", "name": "pii", "builtin": "pii:structured" }
       ],
@@ -379,6 +405,7 @@
     },
     {
       "name": "builtin-pii-all-preset",
+      "labels": ["pii"],
       "rules": [
         { "kind": "builtin", "name": "pii", "builtin": "pii:all" }
       ],
@@ -427,6 +454,7 @@
     },
     {
       "name": "builtin-preset-an-exempt-jwt-does-not-hide-a-legacy-token",
+      "labels": ["family"],
       "rules": [
         {
           "kind": "builtin",
@@ -447,6 +475,7 @@
     },
     {
       "name": "builtin-log-secret-tokens-exemption-does-not-hide-a-nested-key",
+      "labels": ["family"],
       "rules": [
         {
           "kind": "builtin",
@@ -467,6 +496,8 @@
     },
     {
       "name": "builtin-preset-folded-secret-allowlist-reads-the-original-jwt",
+      "labels": [],
+      "labels_folded": ["family"],
       "rules": [
         {
           "kind": "builtin",
@@ -491,6 +522,7 @@
     },
     {
       "name": "builtin-preset-an-exempt-pii-jwt-does-not-hide-a-nested-key",
+      "labels": ["family"],
       "rules": [
         {
           "kind": "builtin",
@@ -524,6 +556,8 @@
     },
     {
       "name": "builtin-preset-folded-pii-allowlist-reads-the-original-jwt",
+      "labels": [],
+      "labels_folded": ["family"],
       "rules": [
         {
           "kind": "builtin",
@@ -548,6 +582,7 @@
     },
     {
       "name": "builtin-preset-an-exempt-international-number-does-not-hide-a-domestic-number",
+      "labels": ["family"],
       "rules": [
         {
           "kind": "builtin",
@@ -566,6 +601,7 @@
     },
     {
       "name": "builtin-preset-phone-group-recut-honours-an-exempt-number",
+      "labels": ["family"],
       "rules": [
         {
           "kind": "builtin",
@@ -584,6 +620,7 @@
     },
     {
       "name": "builtin-preset-an-exempt-unicode-phone-keeps-valid-utf8-boundaries",
+      "labels": [],
       "rules": [
         {
           "kind": "builtin",
@@ -612,6 +649,7 @@
     },
     {
       "name": "builtin-preset-an-exempt-card-does-not-hide-an-ssn",
+      "labels": ["family"],
       "rules": [
         {
           "kind": "builtin",
@@ -630,6 +668,7 @@
     },
     {
       "name": "builtin-preset-an-exempt-card-does-not-hide-a-prefix-ssn",
+      "labels": ["family"],
       "rules": [
         {
           "kind": "builtin",
@@ -648,6 +687,7 @@
     },
     {
       "name": "builtin-preset-same-start-exemption-uses-coordinates-before-an-email-substitution",
+      "labels": ["family"],
       "rules": [
         {
           "kind": "builtin",
@@ -693,6 +733,7 @@
     },
     {
       "name": "builtin-preset-card-allowlist-uses-coordinates-before-an-email-substitution",
+      "labels": ["family"],
       "rules": [
         {
           "kind": "builtin",
@@ -711,6 +752,7 @@
     },
     {
       "name": "builtin-preset-phone-allowlist-uses-coordinates-before-an-email-substitution",
+      "labels": ["family"],
       "rules": [
         {
           "kind": "builtin",
@@ -729,6 +771,7 @@
     },
     {
       "name": "builtin-preset-report-coordinates-survive-an-exempt-email",
+      "labels": ["family"],
       "rules": [
         {
           "kind": "builtin",
@@ -748,6 +791,7 @@
     },
     {
       "name": "builtin-preset-report-coordinates-survive-an-active-nonmatching-allowlist",
+      "labels": ["family"],
       "rules": [
         {
           "kind": "builtin",
@@ -768,6 +812,8 @@
     },
     {
       "name": "builtin-preset-folded-allowlist-reads-the-original-userinfo",
+      "labels": [],
+      "labels_folded": ["family"],
       "rules": [
         {
           "kind": "builtin",
@@ -790,6 +836,26 @@
     },
     {
       "name": "combined-literals-presets-allowlists-and-stages",
+      "labels": [
+        "context",
+        "kv",
+        "log",
+        "pii",
+        "prefix",
+        "secrets label",
+        "segment",
+        "tenant"
+      ],
+      "labels_folded": [
+        "context",
+        "kv",
+        "log",
+        "pii",
+        "prefix",
+        "secrets label",
+        "segment",
+        "tenant"
+      ],
       "rules": [
         {
           "kind": "literals",
@@ -861,6 +927,8 @@
     },
     {
       "name": "combined-literals-and-presets-detect-only-under-folding",
+      "labels": [],
+      "labels_folded": ["pii", "tenant"],
       "rules": [
         {
           "kind": "literals",
@@ -884,6 +952,8 @@
     },
     {
       "name": "combined-partial-overlap-and-preset-containment",
+      "labels": ["log", "tenant"],
+      "labels_folded": ["log", "tenant"],
       "rules": [
         {
           "kind": "builtin",

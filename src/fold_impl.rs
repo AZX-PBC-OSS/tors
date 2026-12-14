@@ -103,8 +103,9 @@
 //! substitutes `U+FFFD` for each. Both boundaries therefore convert every lone
 //! surrogate to a single `U+FFFD` (1:1, so character indices stay character
 //! indices) and hand the replacement positions in as a [`PrintabilityMask`].
-//! `U+FFFD` is printable while the surrogate it replaced was not, so the
-//! `*_masked` entries classify masked positions as non-printable; plain Rust
+//! `U+FFFD` is printable while the surrogate it replaced was not, so
+//! printability-sensitive `*_masked` entries classify masked positions as
+//! non-printable; other modes apply their ordinary `U+FFFD` rules. Plain Rust
 //! callers pass `&[]`.
 //!
 //! # Feature gating
@@ -516,10 +517,10 @@ pub fn check_fold_options(mode: Mode, fold_fullstop: bool) -> Result<(), FoldErr
     Ok(())
 }
 
-/// [`fold_with_offsets`] over text carrying a [`PrintabilityMask`]: the masked
-/// positions (neutralized lone surrogates) fold as non-printable, and the
-/// output is valid UTF-8 (`U+FFFD` where a mode keeps them) with exact 1:1
-/// source indices.
+/// [`fold_with_offsets`] over text carrying a [`PrintabilityMask`]:
+/// printability-sensitive modes treat masked positions (neutralized lone
+/// surrogates) as non-printable, and the output is valid UTF-8 (`U+FFFD` where
+/// a mode keeps them) with exact 1:1 source indices.
 pub fn fold_with_offsets_masked<'a>(
     text: &'a str,
     mode: Mode,

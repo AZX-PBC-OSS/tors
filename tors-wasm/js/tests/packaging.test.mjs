@@ -182,9 +182,9 @@ test("a module built from an older surface is refused when it loads", async () =
   });
 });
 
-test("compiled handle method and disposal failures stay inside the package error contract", async () => {
+test("compiled handle failures stay inside the package error contract", async () => {
   // Supply the unrelated exports from the real module and fail only the handle calls:
-  // a native failure must not escape as the runtime's own Error class.
+  // a native failure or a shape-drifting reply must not escape the package's error contract.
   const realModule = join(DIST, "pkg", "tors_wasm.cjs");
   const source = `
     const real = require(${JSON.stringify(realModule)});
@@ -193,6 +193,8 @@ test("compiled handle method and disposal failures stay inside the package error
         return {
           max_input_chars() { return undefined; },
           overflow_replacement() { return undefined; },
+          matched_labels_json() { return '{"not":"a label list"}'; },
+          matched_labels_folded() { return '["credential", 7]'; },
           free() { throw new Error("disposal native failure"); },
         };
       }
@@ -214,7 +216,16 @@ test("compiled handle method and disposal failures stay inside the package error
       const raised = refused("wasm_error", call, pkg.TorsError);
       assert.match(raised.message, /matcher native failure/);
     }
-    for (const handle of [pkg.CompiledRedactor.fromRules([]), matcher]) {
+    const redactor = pkg.CompiledRedactor.fromRules([]);
+    for (const [call, operation, detail] of [
+      [() => redactor.matchedLabels("x"), /matchedLabels/, /not a label list/],
+      [() => redactor.matchedLabelsFolded("x"), /matchedLabelsFolded/, /not a string/],
+    ]) {
+      const raised = refused("wasm_error", call, pkg.TorsError);
+      assert.match(raised.message, operation);
+      assert.match(raised.message, detail);
+    }
+    for (const handle of [redactor, matcher]) {
       const raised = refused("wasm_error", () => handle.free(), pkg.TorsError);
       assert.match(raised.message, /disposal native failure/);
     }
@@ -280,6 +291,7 @@ test("oversized input is answered before the compiled handle sees it", async () 
         };
         for (const method of [
           "scrub", "scrub_report_json", "find_spans_json", "contains",
+          "matched_labels_json", "matched_labels_folded",
           "scrub_folded", "contains_folded", "find_spans_folded",
         ]) {
           handle[method] = () => { throw new Error("oversized text reached " + method); };
@@ -302,6 +314,12 @@ test("oversized input is answered before the compiled handle sees it", async () 
       refused("input_limit_exceeded", () => redactor.scrubReport("x"), pkg.TorsError);
       refused("input_limit_exceeded", () => redactor.findSpans("x"), pkg.TorsError);
       refused("input_limit_exceeded", () => redactor.findSpansFolded("x"), pkg.TorsError);
+      refused("input_limit_exceeded", () => redactor.matchedLabels("x"), pkg.TorsError);
+      refused(
+        "input_limit_exceeded",
+        () => redactor.matchedLabelsFolded("x"),
+        pkg.TorsError,
+      );
     } finally {
       redactor.free();
     }

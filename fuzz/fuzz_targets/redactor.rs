@@ -71,7 +71,7 @@ use tors::redactor_impl::{
     Anchor, Boundary, BuiltinRule, Charset, CompiledKeyMatcher, CompiledRedactor,
     CompiledRedactorOptions, KeyCaseFold, KeyMatch, KeyMatcherOptions, KeyMode, LimitPolicy,
     QuoteMode, RedactTarget, RedactorError, RedactorErrorKind, Replace, RuleSpec, RuleSpecKind,
-    Seg, Validator,
+    Seg, SpanInfo, Validator,
 };
 
 // --- spec generation -------------------------------------------------------
@@ -422,6 +422,15 @@ fn check_spans(
     bytes
 }
 
+/// The sorted, deduplicated labels of a span report: the set `matched_labels`
+/// must answer with.
+fn sorted_labels(spans: &[SpanInfo]) -> Vec<&str> {
+    let mut labels: Vec<&str> = spans.iter().map(|span| span.label.as_str()).collect();
+    labels.sort_unstable();
+    labels.dedup();
+    labels
+}
+
 fn check_one(text: &str, specs: Vec<RuleSpec>) {
     let expected_rules = specs.len();
     let single_stage = specs.iter().all(|spec| spec.stage == 0);
@@ -459,6 +468,22 @@ fn check_one(text: &str, specs: Vec<RuleSpec>) {
         redactor.contains(text).expect("no input cap set"),
         !spans.is_empty(),
         "contains() disagrees with find_spans() on {text:?}"
+    );
+
+    // `matched_labels` is the unresolved scan's classification: the sorted,
+    // deduplicated labels of the spans it reports, and non-empty exactly when
+    // the fire predicate fires.
+    let unresolved = redactor.find_spans(text, false).expect("no budget set");
+    let labels = redactor.matched_labels(text).expect("no budget set");
+    assert_eq!(
+        labels,
+        sorted_labels(&unresolved),
+        "matched_labels disagrees with the unresolved span labels on {text:?}"
+    );
+    assert_eq!(
+        labels.is_empty(),
+        spans.is_empty(),
+        "matched_labels disagrees with contains() on {text:?}"
     );
 
     let out = redactor.scrub(text).expect("no budget set");
@@ -572,6 +597,16 @@ fn check_one(text: &str, specs: Vec<RuleSpec>) {
             "contains_folded disagrees with the unresolved find_spans_folded report on \
              {text:?} in {name:?}"
         );
+        // The classification is the same two-lane set, so the fold can only
+        // add a label and never remove one.
+        assert_eq!(
+            redactor
+                .matched_labels_folded(text, mode, fullstop, None)
+                .expect("no budget set"),
+            sorted_labels(&unresolved),
+            "matched_labels_folded disagrees with the unresolved folded labels on \
+             {text:?} in {name:?}"
+        );
         if whole_span_drop {
             let mut rebuilt = String::with_capacity(text.len());
             let mut cursor = 0usize;
@@ -641,6 +676,11 @@ fn check_input_limits(text: &str, specs: impl Fn() -> Vec<RuleSpec>) {
     assert!(fit.find_spans(text, true).is_ok());
     assert!(fit.find_spans(text, false).is_ok());
     assert!(fit.scrub_report(text).is_ok());
+    assert!(fit.matched_labels(text).is_ok());
+    assert!(
+        fit.matched_labels_folded(text, mode, fullstop, None)
+            .is_ok()
+    );
     assert!(
         fit.find_spans_folded(text, mode, fullstop, None, true)
             .is_ok()
@@ -678,6 +718,16 @@ fn check_input_limits(text: &str, specs: impl Fn() -> Vec<RuleSpec>) {
     let refused_by_throw = [
         ("scrub", throw_over.scrub(text).map(|_| ())),
         ("contains", throw_over.contains(text).map(|_| ())),
+        (
+            "matched_labels",
+            throw_over.matched_labels(text).map(|_| ()),
+        ),
+        (
+            "matched_labels_folded",
+            throw_over
+                .matched_labels_folded(text, mode, fullstop, None)
+                .map(|_| ()),
+        ),
         ("find_spans", throw_over.find_spans(text, true).map(|_| ())),
         (
             "find_spans_unresolved",
@@ -760,6 +810,16 @@ fn check_input_limits(text: &str, specs: impl Fn() -> Vec<RuleSpec>) {
             redact_over.find_spans(text, false).map(|_| ()),
         ),
         ("scrub_report", redact_over.scrub_report(text).map(|_| ())),
+        (
+            "matched_labels",
+            redact_over.matched_labels(text).map(|_| ()),
+        ),
+        (
+            "matched_labels_folded",
+            redact_over
+                .matched_labels_folded(text, mode, fullstop, None)
+                .map(|_| ()),
+        ),
         (
             "find_spans_folded",
             redact_over

@@ -23,6 +23,14 @@ export interface WasmRedactorHandle {
   scrub_report_json(text: string): string;
   find_spans_json(text: string, resolveOverlaps: boolean): string;
   contains(text: string): boolean;
+  matched_labels_json(text: string): string;
+  matched_labels_folded(
+    text: string,
+    mode?: string | null,
+    maxChars?: number | null,
+    foldFullstop?: boolean,
+    mask?: Uint32Array,
+  ): string;
   /** The compiled Unicode-scalar input cap, or `undefined` when unbounded. */
   max_input_chars(): number | undefined;
   /** The `"redact"` overflow answer, or `undefined` under `"throw"`. */

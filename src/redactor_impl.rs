@@ -119,7 +119,10 @@
 //! input, so its spans and the redaction cannot disagree.
 //! `contains_folded` is the same fold-then-detect union answering only the
 //! fire predicate: one fold serves every stage, because a stage that fires
-//! nothing splices nothing.
+//! nothing splices nothing. `matched_labels` and `matched_labels_folded`
+//! answer the classification those predicates imply: the sorted,
+//! deduplicated `label` of every rule that fires, from the same fire walk
+//! with no span list, no sort, and no per-scan label allocation.
 //!
 //! # Caps
 //!
@@ -142,8 +145,9 @@
 //! [`LimitPolicy::Redact`] turns exactly the three bounded-work refusals
 //! (input, character, and span limits) into a fail-closed answer: `scrub`
 //! returns the configured replacement and `contains` answers `true`, while
-//! `find_spans`, `find_spans_folded` and `scrub_report` still refuse, because
-//! a span report that cannot be completed must never look clean. Every other
+//! `find_spans`, `find_spans_folded`, `scrub_report`, `matched_labels`, and
+//! `matched_labels_folded` still refuse, because a report or classification
+//! that cannot be completed must never look clean. Every other
 //! refusal — a `Refused`, such as `fold_fullstop` without an NFKC mode — is a
 //! bad argument and always propagates.
 //!
@@ -2521,6 +2525,10 @@ pub enum RuleSpecKind {
 struct CompiledRule {
     name: String,
     label: String,
+    /// This rule's `label` as an index into
+    /// [`CompiledRedactor::distinct_labels`], assigned at compile time so a
+    /// label-set scan addresses its bitset directly.
+    label_id: u8,
     priority: i16,
     stage: u8,
     validator: Option<Validator>,
@@ -2935,6 +2943,76 @@ pub struct Report {
     pub spans: Vec<SpanInfo>,
 }
 
+/// The distinct labels one scan has fired, one bit per `label_id`.
+///
+/// `[u64; 4]` is exactly [`MAX_RULES`] bits and a compiled redactor carries at
+/// most one distinct label per rule, so every id fits a stack array: an insert
+/// is one shift and one or, and no `Vec`, `HashSet`, or sort is allocated.
+/// `missing` turns "every distinct label has fired" into an O(1) question,
+/// which is what lets a scan stop with rules still to walk.
+struct FiredLabels {
+    bits: [u64; 4],
+    missing: usize,
+}
+
+impl FiredLabels {
+    fn new(distinct: usize) -> Self {
+        Self {
+            bits: [0; 4],
+            missing: distinct,
+        }
+    }
+
+    /// The fire predicate's set: complete at the first label, so the shared
+    /// fire walk stops instead of classifying every rule.
+    fn stop_after_first() -> Self {
+        Self {
+            bits: [0; 4],
+            missing: 1,
+        }
+    }
+
+    fn has(&self, id: usize) -> bool {
+        self.bits[id / 64] & (1u64 << (id % 64)) != 0
+    }
+
+    fn insert(&mut self, id: usize) {
+        let word = &mut self.bits[id / 64];
+        let mask = 1u64 << (id % 64);
+        if *word & mask == 0 {
+            *word |= mask;
+            self.missing = self.missing.saturating_sub(1);
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.missing == 0
+    }
+
+    fn is_empty(&self) -> bool {
+        self.bits.iter().all(|word| *word == 0)
+    }
+
+    /// The fired labels in `distinct_labels`' own `str::cmp` order.
+    fn labels<'a>(&self, distinct_labels: &'a [Box<str>]) -> Vec<&'a str> {
+        distinct_labels
+            .iter()
+            .enumerate()
+            .filter(|(id, _)| self.has(*id))
+            .map(|(_, label)| label.as_ref())
+            .collect()
+    }
+}
+
+/// Which detection lane a rule walk is reading.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    /// The input's own bytes.
+    Raw,
+    /// A mutated fold's bytes, projected back onto the input for allowlists.
+    Folded,
+}
+
 /// Everything [`CompiledRedactor::compile_with_options`] needs.
 ///
 /// `#[non_exhaustive]` because every limit the engine grows is another field
@@ -2958,6 +3036,10 @@ pub struct CompiledRedactorOptions {
 /// share across threads.
 pub struct CompiledRedactor {
     rules: Vec<CompiledRule>,
+    /// Every rule `label`, deduplicated and sorted by `str::cmp`, one entry per
+    /// [`CompiledRule::label_id`]. Computed once at compile time so a
+    /// label-set scan sorts nothing.
+    distinct_labels: Vec<Box<str>>,
     salt: String,
     max_spans: Option<usize>,
     max_input_chars: Option<usize>,
@@ -3017,8 +3099,10 @@ impl CompiledRedactor {
             check_spec_budget(spec_bytes)?;
             rules.push(rule);
         }
+        let distinct_labels = number_labels(&mut rules);
         Ok(Self {
             rules,
+            distinct_labels,
             salt: salt.unwrap_or_else(|| REDACTOR_DEFAULT_SALT.to_owned()),
             max_spans,
             max_input_chars,
@@ -3089,8 +3173,8 @@ impl CompiledRedactor {
     }
 
     /// Does at least one rule fire? Stops at the first surviving candidate,
-    /// so a hit costs one rule's scan of one stage. This is the fire
-    /// predicate, not a text-difference predicate: a replacement that
+    /// so a hit costs one rule's scan. This is the fire predicate, not a
+    /// text-difference predicate: a replacement that
     /// happens to reproduce the matched text still answers `true` while
     /// [`Self::scrub`] returns the input unchanged. Under
     /// [`LimitPolicy::Redact`] an input past `max_input_chars` answers `true`
@@ -3101,32 +3185,78 @@ impl CompiledRedactor {
 
     fn contains_body(&self, text: &str) -> Result<bool> {
         self.check_input_chars(text)?;
-        let mut scan = ValidatorScan::new(text);
-        for stage in 0..=3u8 {
-            for (index, rule) in self.rules.iter().enumerate() {
-                if rule.stage != stage {
-                    continue;
-                }
-                let mut fired = false;
-                self.collect_lane_survivors(
-                    index,
-                    CandidateWalk::FirstSurvivor,
-                    |candidate| *candidate,
-                    text,
-                    &mut scan,
-                    |_| {
-                        fired = true;
-                        Verdict::Stop
-                    },
-                );
-                if fired {
-                    return Ok(true);
-                }
-            }
-            // No surviving candidate means no splice: a later stage scans
-            // the same bytes.
+        let mut fired = FiredLabels::stop_after_first();
+        self.fire_labels(text, None, &mut fired);
+        Ok(!fired.is_empty())
+    }
+
+    /// The sorted, deduplicated labels of the rules that fire on `text`.
+    ///
+    /// A rule's label is its `label`, or its `name` when the spec set none, so
+    /// this is a classification (which kinds of sensitive data are present)
+    /// rather than a rule list: two rules can share one label, and it is
+    /// distinct from [`Self::scrub_report`]'s `counts`, which is keyed on the
+    /// rule name.
+    ///
+    /// It answers the same unresolved, no-splice scan as
+    /// `find_spans(text, false)`, so it is non-empty exactly when
+    /// [`Self::contains`] is true and equal to that report's label set, sorted.
+    /// Each rule stops at its first surviving candidate, a rule whose label
+    /// already fired is not scanned at all, and the scan stops once every
+    /// distinct label has fired: no span is materialized, nothing is sorted
+    /// and no label is allocated per scan.
+    ///
+    /// A limit overflow always refuses, whatever the [`LimitPolicy`]: a
+    /// classification that could not be completed must never look clean. No
+    /// span is materialized, so `max_spans` is never consulted.
+    pub fn matched_labels(&self, text: &str) -> Result<Vec<&str>> {
+        self.check_input_chars(text)?;
+        let mut fired = FiredLabels::new(self.distinct_labels.len());
+        self.fire_labels(text, None, &mut fired);
+        Ok(fired.labels(&self.distinct_labels))
+    }
+
+    /// [`Self::matched_labels`] after folding: the labels of the rules that
+    /// fire over the raw text OR the folded text, in `str::cmp` order. The
+    /// fold arguments mean what they mean in [`Self::scrub_folded`].
+    ///
+    /// It is non-empty exactly when [`Self::contains_folded`] is true and equal
+    /// to `find_spans_folded(text, ..., false)`'s label set, sorted, because
+    /// both scan the same two lanes: the raw lane and, for a mutated fold, the
+    /// folded lane projected back onto the original text. A limit overflow
+    /// always refuses, whatever the [`LimitPolicy`].
+    pub fn matched_labels_folded(
+        &self,
+        text: &str,
+        mode: fold_impl::Mode,
+        fold_fullstop: bool,
+        max_chars: Option<usize>,
+    ) -> Result<Vec<&str>> {
+        self.matched_labels_folded_masked(text, mode, fold_fullstop, max_chars, &[])
+    }
+
+    /// [`Self::matched_labels_folded`] over text carrying a
+    /// [`PrintabilityMask`], the label set of [`Self::scrub_folded_masked`].
+    /// Printability-sensitive modes fold masked positions as non-printable, so
+    /// a secret behind a neutralized lone surrogate is classified where it sits.
+    pub fn matched_labels_folded_masked(
+        &self,
+        text: &str,
+        mode: fold_impl::Mode,
+        fold_fullstop: bool,
+        max_chars: Option<usize>,
+        mask: PrintabilityMask<'_>,
+    ) -> Result<Vec<&str>> {
+        let folded = self.detection_fold(text, mode, fold_fullstop, max_chars, mask)?;
+        // A rule-free redactor has nothing to fire; the fold above already
+        // enforced the fold arguments, exactly as in
+        // `find_spans_folded_unresolved`.
+        if self.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(false)
+        let mut fired = FiredLabels::new(self.distinct_labels.len());
+        self.fire_labels(text, mutated_fold(&folded), &mut fired);
+        Ok(fired.labels(&self.distinct_labels))
     }
 
     /// The candidate spans. With `resolve_overlaps`, the staged pipeline is
@@ -3265,14 +3395,14 @@ impl CompiledRedactor {
         self.scrub_folded_masked(text, mode, fold_fullstop, max_chars, &[])
     }
 
-    /// [`Self::scrub_folded`] over text carrying a [`PrintabilityMask`]: the
-    /// masked positions (neutralized lone surrogates) fold as non-printable in
-    /// every stage, so a secret hidden behind one is revealed exactly as it is
-    /// by `fold_with_offsets`.
+    /// [`Self::scrub_folded`] over text carrying a [`PrintabilityMask`]:
+    /// printability-sensitive modes treat masked positions (neutralized lone
+    /// surrogates) as non-printable in every stage, so a secret hidden behind
+    /// one is revealed exactly as it is by `fold_with_offsets_masked`.
     ///
     /// The mask follows the splice: a masked character outside a redacted span
-    /// keeps its position in that stage's output, so later stages still fold
-    /// it as the non-printable scalar it originally was. An ordinary
+    /// keeps its position in that stage's output, so later stages retain its
+    /// original printability classification. An ordinary
     /// surrogate-free input carries no mask and pays none of that bookkeeping.
     pub fn scrub_folded_masked<'a>(
         &self,
@@ -3692,15 +3822,15 @@ impl CompiledRedactor {
     /// fire predicate without the splice: `fold_fullstop` and `max_chars` are
     /// enforced exactly as there, and the first surviving candidate answers.
     ///
-    /// The fold runs once for stages `0..=3`: no surviving candidate means no
-    /// stage spliced, so every later stage would fold the same bytes. The
-    /// candidate projection table is built only when a rule with an allowlist
-    /// produces a candidate, and the allowlist reads the candidate projected
-    /// onto the ORIGINAL `text`; the validator reads the folded capture the rule
-    /// matched, so the two agree with `scrub_folded`. An identity fold asks
-    /// the direct predicate, and a mutated fold asks it first: a raw match
-    /// answers before the folded lane runs, and only a clean raw scan pays
-    /// for the fold-revealed lane.
+    /// The fold runs once, and no stage splice decides whether a rule fires,
+    /// so each rule is walked once. The candidate projection table is built
+    /// only when a rule with an allowlist produces a candidate, and the
+    /// allowlist reads the candidate projected onto the ORIGINAL `text`; the
+    /// validator reads the folded capture the rule matched, so the two agree
+    /// with `scrub_folded`. An identity fold answers from the raw lane alone,
+    /// and a mutated fold asks the raw lane first: a raw match answers before
+    /// the folded lane runs, and only a clean raw scan pays for the
+    /// fold-revealed lane.
     pub fn contains_folded(
         &self,
         text: &str,
@@ -3713,8 +3843,8 @@ impl CompiledRedactor {
 
     /// [`Self::contains_folded`] over text carrying a [`PrintabilityMask`], the
     /// fire predicate of [`Self::scrub_folded_masked`]. The fold runs once
-    /// with the mask, so the masked positions classify as non-printable in
-    /// every stage's scan.
+    /// with the mask, so printability-sensitive modes classify masked
+    /// positions as non-printable in every stage's scan.
     pub fn contains_folded_masked(
         &self,
         text: &str,
@@ -3737,14 +3867,34 @@ impl CompiledRedactor {
         max_chars: Option<usize>,
         mask: PrintabilityMask<'_>,
     ) -> Result<bool> {
-        // See `folded_pipeline`: the fold arguments win over the input cap.
+        let folded = self.detection_fold(text, mode, fold_fullstop, max_chars, mask)?;
+        let mut fired = FiredLabels::stop_after_first();
+        // A raw match answers before the folded lane runs, and an identity
+        // fold's own bytes ARE the raw bytes, so its lane cannot answer.
+        self.fire_labels(text, mutated_fold(&folded), &mut fired);
+        Ok(!fired.is_empty())
+    }
+
+    /// Fold `text` for a detection-only scan, the preparation
+    /// [`Self::contains_folded`] and [`Self::matched_labels_folded`] share.
+    ///
+    /// The fold arguments are checked BEFORE the input cap, so an incoherent
+    /// `fold_fullstop` is always `Refused`, never reported as (or swallowed by
+    /// the policy as) a limit overflow. Offsets are requested only when an
+    /// allowlist needs to project a folded candidate back onto `text`; a
+    /// validator reads its own lane's bytes and needs none.
+    fn detection_fold<'a>(
+        &self,
+        text: &'a str,
+        mode: fold_impl::Mode,
+        fold_fullstop: bool,
+        max_chars: Option<usize>,
+        mask: PrintabilityMask<'_>,
+    ) -> Result<fold_impl::Folded<'a>> {
         fold_impl::check_fold_options(mode, fold_fullstop).map_err(RedactorError::from_fold)?;
         self.check_input_chars(text)?;
-        // Offsets are only needed to project a folded candidate back for an
-        // allowlist, so a redactor with no allowlist keeps the fold
-        // offset-free.
         let need_offsets = self.rules.iter().any(CompiledRule::has_allowlist);
-        let folded = fold_impl::fold_with_offsets_masked(
+        fold_impl::fold_with_offsets_masked(
             text,
             mode,
             fold_fullstop,
@@ -3752,52 +3902,7 @@ impl CompiledRedactor {
             need_offsets,
             mask,
         )
-        .map_err(RedactorError::from_fold)?;
-        // `Cow::Borrowed` is the fold's identity signal. `origins` also
-        // records whether offsets were requested, so it cannot answer this.
-        if matches!(&folded.text, Cow::Borrowed(_)) {
-            // The identity fold: folded and original coordinates coincide, so
-            // the direct fire predicate answers with no offset tables.
-            return self.contains_body(text);
-        }
-        if self.contains_body(text)? {
-            // The raw lane fires, so the union fires: answer before building
-            // the offset tables or scanning the folded text.
-            return Ok(true);
-        }
-        let folded_text = folded.text.as_ref();
-        let origins = folded.origins.as_deref();
-        let mut mapper = None;
-        let mut scan = ValidatorScan::new(folded_text);
-        for stage in 0..=3u8 {
-            for (index, rule) in self.rules.iter().enumerate() {
-                if rule.stage != stage {
-                    continue;
-                }
-                let mut fired = false;
-                self.collect_lane_survivors(
-                    index,
-                    CandidateWalk::FirstSurvivor,
-                    |candidate| {
-                        let origins = origins
-                            .expect("allowlist projection requires a mutated fold with offsets");
-                        mapper
-                            .get_or_insert_with(|| FoldedMapper::new(text, folded_text, origins))
-                            .map(candidate)
-                    },
-                    text,
-                    &mut scan,
-                    |_| {
-                        fired = true;
-                        Verdict::Stop
-                    },
-                );
-                if fired {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
+        .map_err(RedactorError::from_fold)
     }
 
     /// The surviving candidates of one stage, filters applied.
@@ -3865,6 +3970,105 @@ impl CompiledRedactor {
         }
     }
 
+    /// Record the label of every rule that fires on `text`, and on `folded`'s
+    /// text when the fold mutated it, in `fired`. This is the one fire walk
+    /// behind [`Self::contains`], [`Self::contains_folded`],
+    /// [`Self::matched_labels`], and [`Self::matched_labels_folded`]: a rule
+    /// whose label already fired is not rescanned, and the walk stops as soon
+    /// as `fired` is complete (which [`FiredLabels::stop_after_first`] makes
+    /// the first survivor).
+    ///
+    /// The raw lane runs first: it needs no offset table, so a raw answer
+    /// lands before the folded lane pays for the projection. No stage splice
+    /// decides which rule fires, so each rule is walked once rather than once
+    /// per stage.
+    ///
+    /// Both lanes go through ONE projection closure: the enumeration behind it
+    /// is monomorphized per closure shape, and it is large, so a second lane
+    /// shaped as its own closure would duplicate the whole candidate walk in
+    /// the shipped WASM module (tors-wasm/js/wasm-size-budget.json).
+    fn fire_labels(
+        &self,
+        text: &str,
+        folded: Option<&fold_impl::Folded<'_>>,
+        fired: &mut FiredLabels,
+    ) {
+        let folded_text = folded.map(|folded| folded.text.as_ref());
+        let origins = folded.and_then(|folded| folded.origins.as_deref());
+        let mut mapper = None;
+        let mut raw_scan = ValidatorScan::new(text);
+        let mut folded_scan = ValidatorScan::new(folded_text.unwrap_or(text));
+        for lane in [Lane::Raw, Lane::Folded] {
+            if lane == Lane::Folded && folded_text.is_none() {
+                return;
+            }
+            let scan = match lane {
+                Lane::Raw => &mut raw_scan,
+                Lane::Folded => &mut folded_scan,
+            };
+            for index in 0..self.rules.len() {
+                self.fire_label(
+                    index,
+                    fired,
+                    |candidate| {
+                        if lane == Lane::Raw {
+                            return *candidate;
+                        }
+                        let (folded_text, origins) = (
+                            folded_text.expect("the folded lane has a folded text"),
+                            origins.expect(
+                                "allowlist projection requires a mutated fold with offsets",
+                            ),
+                        );
+                        mapper
+                            .get_or_insert_with(|| FoldedMapper::new(text, folded_text, origins))
+                            .map(candidate)
+                    },
+                    text,
+                    scan,
+                );
+                if fired.is_complete() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Does rule `index` have a surviving candidate in `scan`'s lane? This is
+    /// the shared fire predicate: `FirstSurvivor` stops at the rule's first
+    /// surviving candidate, so a hit costs one rule's scan, and `map` is only
+    /// consulted when the rule declares an allowlist.
+    fn rule_fires(
+        &self,
+        index: usize,
+        map: impl FnMut(&Candidate) -> Candidate,
+        text: &str,
+        scan: &mut ValidatorScan<'_>,
+    ) -> bool {
+        let mut fired = false;
+        self.collect_lane_survivors(index, CandidateWalk::FirstSurvivor, map, text, scan, |_| {
+            fired = true;
+            Verdict::Stop
+        });
+        fired
+    }
+
+    /// Record rule `index`'s label in `fired` when it fires, skipping the scan
+    /// entirely when an earlier rule already fired the same label.
+    fn fire_label(
+        &self,
+        index: usize,
+        fired: &mut FiredLabels,
+        map: impl FnMut(&Candidate) -> Candidate,
+        text: &str,
+        scan: &mut ValidatorScan<'_>,
+    ) {
+        let id = usize::from(self.rules[index].label_id);
+        if !fired.has(id) && self.rule_fires(index, map, text, scan) {
+            fired.insert(id);
+        }
+    }
+
     fn check_spans(&self, count: usize) -> Result<()> {
         match self.max_spans {
             Some(max) if count > max => Err(RedactorError::span_limit_exceeded(max)),
@@ -3922,6 +4126,32 @@ fn check_spec_budget(used: usize) -> Result<()> {
     Ok(())
 }
 
+/// Assign every rule its distinct-label id and return the labels sorted by
+/// `str::cmp`, one entry per id: rule `n`'s label is `labels[rule.label_id]`.
+///
+/// Two rules may share a label (a caller classifying by kind rather than by
+/// name), so the ids are per distinct label, not per rule. Sorting here is
+/// what lets [`CompiledRedactor::matched_labels`] answer in `str::cmp` order
+/// without sorting at scan time.
+fn number_labels(rules: &mut [CompiledRule]) -> Vec<Box<str>> {
+    let mut order: Vec<usize> = (0..rules.len()).collect();
+    order.sort_unstable_by(|&a, &b| rules[a].label.cmp(&rules[b].label));
+    let mut labels: Vec<Box<str>> = Vec::new();
+    for index in order {
+        if labels
+            .last()
+            .is_none_or(|last| last.as_ref() != rules[index].label.as_str())
+        {
+            labels.push(Box::from(rules[index].label.as_str()));
+        }
+        // Compilation refuses more than `MAX_RULES` rules, so the last id is
+        // at most `MAX_RULES - 1`, which fits `u8` and the scan's bitset.
+        rules[index].label_id = u8::try_from(labels.len() - 1)
+            .expect("a compiled redactor has at most MAX_RULES distinct labels");
+    }
+    labels
+}
+
 /// A limit overflow's answer under [`LimitPolicy::Redact`]: the replacement,
 /// borrowed from the input exactly when it is the input, so a caller can
 /// still rely on `Cow::Borrowed` meaning `is`.
@@ -3957,6 +4187,17 @@ fn detach_fold(folded: fold_impl::Folded<'_>) -> Option<MutatedFold> {
         text: folded.text.into_owned(),
         origins,
     })
+}
+
+/// The mutated lane of `folded`, or `None` for an identity fold whose own
+/// bytes ARE the raw bytes. `Cow::Borrowed` is the fold's identity signal;
+/// `origins` also records whether offsets were requested, so it cannot answer
+/// this.
+fn mutated_fold<'a, 't>(folded: &'a fold_impl::Folded<'t>) -> Option<&'a fold_impl::Folded<'t>> {
+    match folded.text {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(_) => Some(folded),
+    }
 }
 
 fn render_span(
@@ -4767,6 +5008,8 @@ fn compile_rule(spec: RuleSpec, index: usize) -> Result<(CompiledRule, usize)> {
         CompiledRule {
             name,
             label,
+            // Assigned by `number_labels` once every rule has compiled.
+            label_id: 0,
             priority,
             stage,
             validator,
@@ -8383,6 +8626,326 @@ mod tests {
         let accented = compile(vec![rule("acute", literal_segments(&["é"]))]);
         let spans = accented.find_spans("é!", true).expect("runs");
         assert_eq!((spans[0].start, spans[0].end), (0, 1));
+    }
+
+    // --- matched labels ----------------------------------------------------
+
+    fn labelled(name: &str, label: &str, literals: &[&str]) -> RuleSpec {
+        let mut spec = rule(name, literal_segments(literals));
+        spec.label = Some(label.to_owned());
+        spec
+    }
+
+    /// The sorted, deduplicated label set `find_spans(text, false)` implies:
+    /// the oracle `matched_labels` is defined against.
+    fn unresolved_span_labels(redactor: &CompiledRedactor, text: &str) -> Vec<String> {
+        let mut labels: Vec<String> = redactor
+            .find_spans(text, false)
+            .expect("runs")
+            .into_iter()
+            .map(|span| span.label)
+            .collect();
+        labels.sort_unstable();
+        labels.dedup();
+        labels
+    }
+
+    #[test]
+    fn matched_labels_reports_each_firing_label_sorted_and_deduplicated() {
+        // Two rules share one label: the classification names that kind once,
+        // whichever of them fires.
+        let redactor = compile(vec![
+            labelled("z_last", "credential", &["ZED"]),
+            labelled("a_first", "credential", &["ALPHA"]),
+            labelled("pii", "identifier", &["4111"]),
+            labelled("never", "absent", &["never-present"]),
+        ]);
+        assert_eq!(
+            redactor.matched_labels("ALPHA 4111 ZED").expect("runs"),
+            vec!["credential", "identifier"]
+        );
+        assert_eq!(
+            redactor.matched_labels("ZED only").expect("runs"),
+            vec!["credential"]
+        );
+        assert!(
+            redactor
+                .matched_labels("nothing here")
+                .expect("runs")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn matched_labels_defaults_to_the_rule_name_where_report_counts_keep_it() {
+        let redactor = compile(vec![
+            rule("sk", literal_segments(&["sk-"])),
+            labelled("api_key", "credential", &["apikey-"]),
+        ]);
+        let text = "sk-1 and apikey-2";
+        assert_eq!(
+            redactor.matched_labels(text).expect("runs"),
+            vec!["credential", "sk"]
+        );
+        // `counts` is keyed on the rule NAME: a label is the classification.
+        assert_eq!(
+            redactor.scrub_report(text).expect("runs").counts,
+            vec![("sk".to_owned(), 1), ("api_key".to_owned(), 1)]
+        );
+    }
+
+    #[test]
+    fn matched_labels_agrees_with_contains_and_the_unresolved_span_labels() {
+        // All six rule kinds plus a namespace preset, so the invariant is
+        // stated over every rule shape the engine has.
+        let mut preset = rule(
+            "preset",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse("secret:default").expect("a preset"),
+            },
+        );
+        preset.label = Some("credentials".to_owned());
+        let mut exact = kv_rule("kv", &["password"]);
+        exact.label = Some("credentials".to_owned());
+        let redactor = compile(vec![
+            prefix("prefix", &["sk-"], 4),
+            exact,
+            preset,
+            rule("segment", literal_segments(&["/etc/passwd"])),
+            context(
+                "context",
+                &["dob"],
+                vec![run(custom("0123456789/"), 10, Some(10))],
+            ),
+            literals("literals", &["alpha-secret"]),
+        ]);
+        let samples = [
+            ("", Vec::new()),
+            ("nothing sensitive at all", Vec::new()),
+            ("sk-abc12345", vec!["prefix"]),
+            ("password=hunter2", vec!["credentials"]),
+            ("token AKIAABCDEFGHIJKLMNOP", vec!["credentials"]),
+            ("see /etc/passwd", vec!["segment"]),
+            ("dob 02/29/2024", vec!["context"]),
+            ("alpha-secret", vec!["literals"]),
+            (
+                "sk-abc12345 password=hunter2 /etc/passwd alpha-secret",
+                vec!["credentials", "literals", "prefix", "segment"],
+            ),
+        ];
+        for (text, expected) in samples {
+            let labels = redactor.matched_labels(text).expect("runs");
+            assert_eq!(labels, expected, "{text:?}");
+            assert_eq!(
+                labels.is_empty(),
+                !redactor.contains(text).expect("runs"),
+                "{text:?}: matched_labels and contains disagree"
+            );
+            assert_eq!(labels, unresolved_span_labels(&redactor, text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn matched_labels_reports_a_rule_the_resolved_report_hides() {
+        // Resolved mode keeps one winner of an overlap; the classification is
+        // the unresolved scan, so both rules that matched are named.
+        let redactor = compile(vec![
+            labelled("outer", "outer-kind", &["abcdefghij"]),
+            labelled("inner", "inner-kind", &["fghijklmno"]),
+        ]);
+        let text = "abcdefghijklmno";
+        assert_eq!(
+            redactor.matched_labels(text).expect("runs"),
+            vec!["inner-kind", "outer-kind"]
+        );
+        assert_eq!(
+            redactor.find_spans(text, true).expect("runs").len(),
+            1,
+            "the resolved report keeps one span"
+        );
+    }
+
+    #[test]
+    fn matched_labels_refuses_an_oversized_input_whatever_the_policy() {
+        // Under the redact policy `contains` answers `true`; a classification
+        // that never examined the text must not look clean, so it refuses.
+        let redactor = redacting(vec![prefix("sk", &["sk-"], 4)], 3, "[overflow]");
+        assert!(redactor.contains("sk-abc12345").expect("policy answers"));
+        let error = redactor
+            .matched_labels("sk-abc12345")
+            .expect_err("a classification refuses");
+        assert_eq!(error.kind(), RedactorErrorKind::InputLimitExceeded);
+    }
+
+    #[test]
+    fn matched_labels_never_consults_the_span_budget() {
+        // No span is materialized, so `max_spans` cannot bound the scan: a
+        // zero budget still classifies every firing rule.
+        let redactor = CompiledRedactor::compile(
+            vec![prefix("sk", &["sk-"], 4), prefix("pk", &["pk-"], 4)],
+            None,
+            Some(0),
+        )
+        .expect("compiles");
+        let text = "sk-abc12345 and pk-def67890";
+        assert!(
+            redactor.scrub(text).is_err(),
+            "the span budget still bounds a scrub"
+        );
+        assert_eq!(
+            redactor.matched_labels(text).expect("runs"),
+            vec!["pk", "sk"]
+        );
+    }
+
+    #[test]
+    fn matched_labels_folded_classifies_both_lanes() {
+        let redactor = compile(vec![
+            prefix("cennan", &["w-"], 32),
+            rule("token", literal_segments(&["raw-token"])),
+        ]);
+        let evasion = format!("w-\u{200b}{}", "a".repeat(32));
+        let mode = fold_impl::Mode::AsciiPrintable;
+        assert!(
+            redactor.matched_labels(&evasion).expect("runs").is_empty(),
+            "the raw bytes do not match the grammar"
+        );
+        assert_eq!(
+            redactor
+                .matched_labels_folded(&evasion, mode, false, None)
+                .expect("runs"),
+            vec!["cennan"]
+        );
+        let mixed = format!("raw-token {evasion}");
+        assert_eq!(
+            redactor
+                .matched_labels_folded(&mixed, mode, false, None)
+                .expect("runs"),
+            vec!["cennan", "token"]
+        );
+        for text in [evasion.as_str(), mixed.as_str(), "nothing", ""] {
+            let labels = redactor
+                .matched_labels_folded(text, mode, false, None)
+                .expect("runs");
+            assert_eq!(
+                labels.is_empty(),
+                !redactor
+                    .contains_folded(text, mode, false, None)
+                    .expect("runs"),
+                "{text:?}: matched_labels_folded and contains_folded disagree"
+            );
+            let mut expected: Vec<String> = redactor
+                .find_spans_folded(text, mode, false, None, false)
+                .expect("runs")
+                .into_iter()
+                .map(|span| span.label)
+                .collect();
+            expected.sort_unstable();
+            expected.dedup();
+            assert_eq!(labels, expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn matched_labels_folded_projects_an_allowlist_onto_the_original() {
+        // The allowlist reads the candidate mapped back to the original text,
+        // so an exempt raw value stays exempt even where the fold hides the
+        // lookalike: the offset request is what keeps the two lanes from
+        // classifying the same text differently.
+        let mut exempt = prefix("sk", &["sk-"], 4);
+        exempt.allow_exact = vec!["sk-demo".to_owned()];
+        let redactor = compile(vec![exempt]);
+        let mode = fold_impl::Mode::AsciiPrintable;
+        assert!(
+            redactor
+                .matched_labels_folded("sk-demo", mode, false, None)
+                .expect("runs")
+                .is_empty()
+        );
+        assert_eq!(
+            redactor
+                .matched_labels_folded("sk-\u{200b}demo", mode, false, None)
+                .expect("runs"),
+            vec!["sk"]
+        );
+    }
+
+    #[test]
+    fn matched_labels_covers_the_full_rule_budget() {
+        // 256 rules with 256 distinct labels is `MAX_RULES`: the last label id
+        // is 255, the top bit of the 32-byte set, so this pins the bitset's
+        // boundary and the `u8` id without a 257th rule to reach it.
+        let specs: Vec<RuleSpec> = (0..MAX_RULES)
+            .map(|index| {
+                let mut spec = rule(
+                    &format!("r{index:03}"),
+                    literal_segments(&[&format!("secret{index:03}")]),
+                );
+                spec.label = Some(format!("kind{index:03}"));
+                spec
+            })
+            .collect();
+        let redactor = compile(specs);
+        let text: Vec<String> = (0..MAX_RULES)
+            .map(|index| format!("secret{index:03}"))
+            .collect();
+        let text = text.join(" ");
+        let expected: Vec<String> = (0..MAX_RULES)
+            .map(|index| format!("kind{index:03}"))
+            .collect();
+        assert_eq!(redactor.matched_labels(&text).expect("runs"), expected);
+        assert_eq!(unresolved_span_labels(&redactor, &text), expected);
+    }
+
+    #[test]
+    fn matched_labels_folded_treats_a_masked_position_as_non_printable() {
+        // The Python boundary neutralizes a lone surrogate to U+FFFD and marks
+        // its character position. That scalar is printable, so only the mask
+        // rejoins the literal it was splitting; without it the classification
+        // would disagree with the fire predicate on the same argument.
+        let redactor = compile(vec![literals("known", &["AKIAIOSFODNN7EXAMPLE"])]);
+        let text = "AKIA\u{fffd}IOSFODNN7EXAMPLE";
+        let mode = fold_impl::Mode::Strip(fold_impl::StripMode::Renderless);
+        assert!(
+            redactor
+                .matched_labels_folded(text, mode, false, None)
+                .expect("runs")
+                .is_empty(),
+            "the neutralized scalar is printable, so the raw fold keeps it"
+        );
+        assert_eq!(
+            redactor
+                .matched_labels_folded_masked(text, mode, false, None, &[4])
+                .expect("runs"),
+            vec!["known"]
+        );
+        assert!(
+            redactor
+                .contains_folded_masked(text, mode, false, None, &[4])
+                .expect("runs"),
+            "the mask is what makes the classification agree with the fire predicate"
+        );
+    }
+
+    #[test]
+    fn matched_labels_folded_enforces_the_fold_arguments() {
+        let redactor = compile(vec![prefix("sk", &["sk-"], 4)]);
+        // A bad `fold_fullstop` is a refusal, never a limit overflow.
+        let refused = redactor
+            .matched_labels_folded("x", fold_impl::Mode::AsciiPrintable, true, None)
+            .expect_err("an impossible fold_fullstop refuses");
+        assert!(!refused.is_limit_exceeded());
+        // `max_chars` is fail-closed whatever the policy.
+        let policy = redacting(vec![prefix("sk", &["sk-"], 4)], 64, "[overflow]");
+        let error = policy
+            .matched_labels_folded(
+                "sk-abc12345",
+                fold_impl::Mode::AsciiPrintable,
+                false,
+                Some(4),
+            )
+            .expect_err("over the fold budget");
+        assert_eq!(error.kind(), RedactorErrorKind::CharLimitExceeded);
     }
 
     #[test]
@@ -12665,6 +13228,18 @@ mod tests {
             .collect()
     }
 
+    /// A case's expected label list, the shape every surface's classification
+    /// answers with.
+    #[cfg(feature = "full")]
+    fn parity_labels(value: &serde_json::Value) -> Vec<String> {
+        value
+            .as_array()
+            .expect("a label list")
+            .iter()
+            .map(|label| label.as_str().expect("a label").to_owned())
+            .collect()
+    }
+
     #[cfg(feature = "full")]
     #[test]
     fn rules_match_the_cross_surface_parity_matrix() {
@@ -12698,6 +13273,13 @@ mod tests {
                     parity_spans(&redactor.find_spans(text, true).expect("the scan runs")),
                     *expected_spans,
                     "parity case {name}: find_spans"
+                );
+            }
+            if let Some(labels) = case.get("labels") {
+                assert_eq!(
+                    redactor.matched_labels(text).expect("the scan runs"),
+                    parity_labels(labels),
+                    "parity case {name}: matched_labels"
                 );
             }
             if let Some(counts) = case.get("report_counts") {
@@ -12755,6 +13337,15 @@ mod tests {
                     parity_expected_spans(&case["spans_folded"]),
                     "parity case {name}: find_spans_folded"
                 );
+                if let Some(labels) = case.get("labels_folded") {
+                    assert_eq!(
+                        redactor
+                            .matched_labels_folded(text, mode, fullstop, None)
+                            .expect("the scan runs"),
+                        parity_labels(labels),
+                        "parity case {name}: matched_labels_folded"
+                    );
+                }
             }
         }
         for case in matrix["refusals"].as_array().expect("refusal cases") {

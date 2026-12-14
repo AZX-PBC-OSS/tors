@@ -218,6 +218,24 @@ export function compiledSpanListOf(source: string, operation: string): readonly 
   );
 }
 
+/** One matched-label entry, or the failure naming the operation. */
+function matchedLabelOf(value: unknown, operation: string): string {
+  if (typeof value !== "string") {
+    throw malformed(operation, "a label list holding a value that is not a string");
+  }
+  return value;
+}
+
+/** The matched labels a bare label-list document holds, in the module's order. */
+export function matchedLabelsOf(source: string, operation: string): string[] {
+  return arrayOf(
+    parse(source, operation),
+    operation,
+    "a document that is not a label list",
+    matchedLabelOf,
+  );
+}
+
 /** The fold-origin map `document` holds at `origins`: one source offset per folded unit. */
 export function originsOf(document: JsonObject, operation: string): readonly number[] | null {
   const value = document["origins"];

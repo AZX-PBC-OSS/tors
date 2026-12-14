@@ -221,6 +221,37 @@ try {
 }
 ```
 
+A scan can also answer *what it found* without building a report:
+`matchedLabels` returns the sorted, deduplicated `label` of every rule that
+fires (each rule's `label`, or its `name` when the spec set none), and
+`matchedLabelsFolded` is the same classification over the folded scan. A label
+classifies where `scrubReport().counts` accounts per rule name: two rules that
+share a label merge into one entry, and the order is Unicode codepoint order.
+Both are non-empty exactly when
+`contains`/`containsFolded` is `true`, and equal to the labels
+`findSpans`/`findSpansFolded({ resolveOverlaps: false })` report. Every limit
+overflow throws, whatever `onLimitExceeded` says, because a classification the
+engine could not complete must not look clean.
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule } from "@azx-pbc/tors/builders";
+
+const classifier = CompiledRedactor.fromRules([
+  Rule.prefix("sk", ["sk-"], { minTail: 4, label: "credential" }),
+  Rule.kv("password", ["password"], { label: "credential" }),
+]);
+
+try {
+  classifier.matchedLabels("account=sk-abc12345&password=hunter2"); // ["credential"]
+  classifier.matchedLabels("nothing sensitive here");               // []
+  classifier.matchedLabelsFolded("sk-abc\u200b12345", { mode: "ascii_printable" });
+  // ["credential"]  (the fold reveals the evasion; no span list is built)
+} finally {
+  classifier.free();
+}
+```
+
 A namespace preset selects a whole rule family as one builtin: `log:default`,
 `log:all`, `secret:default`, `secret:all`, `pii:default`, `pii:structured`,
 and `pii:all`. A preset counts as ONE rule against the rule budget, reports
@@ -361,7 +392,8 @@ module. `onLimitExceeded` defaults to `"throw"`, which makes a scan past the
 input cap throw `input_limit_exceeded`; `"redact"` answers fail-closed —
 `scrub`/`scrubFolded`
 return `overflowReplacement`, `contains`/`containsFolded` return `true` — while
-every span report still throws. `overflowReplacement` defaults to `"***"` and
+every span report and matched-label classification still throws.
+`overflowReplacement` defaults to `"***"` and
 is never taken from a rule's `replace`; because `"***"` is also the default
 rule replacement, configure a distinct marker (such as `"[too long]"`) if
 callers need to distinguish overflow from a normal redaction.
