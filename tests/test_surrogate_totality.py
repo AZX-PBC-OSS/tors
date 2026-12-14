@@ -108,6 +108,7 @@ class TestNeutralization:
             ["__never_matches__"], case_insensitive=True, case_fold="unicode"
         )
         bounded_patterns = tors.CompiledPatterns(["__never_matches__"], word_boundaries=True)
+        regex = tors.CompiledRegex("__never_matches__")
         probes = {
             "CompiledRedactor.scrub": lambda s: redactor.scrub(s),
             "CompiledRedactor.scrub_report": lambda s: redactor.scrub_report(s)["text"],
@@ -153,6 +154,7 @@ class TestNeutralization:
             "CompiledPatterns.replace_all (word boundaries)": lambda s: (
                 bounded_patterns.replace_all(s, "*")
             ),
+            "CompiledRegex.replace_all": lambda s: regex.replace_all(s, "*"),
             "strip_invisible": lambda s: tors.strip_invisible(s, mode="minimal"),
             "strip_controls": lambda s: tors.strip_controls(s),
             "strip_html_tags": lambda s: tors.strip_html_tags(s),
@@ -194,6 +196,7 @@ class TestNeutralization:
         assert tors.CompiledPatterns([]).replace_many(text, {}) is not text
         assert tors.CompiledPatterns([]).replace_many_masked(text, {}) is not text
         assert tors.CompiledPatterns([]).replace_all(text, "*") is not text
+        assert tors.CompiledRegex("x").replace_all(text, "*") is not text
         assert _redactor().scrub(text) is not text
         assert _redactor().scrub_folded(text) is not text
         assert tors.strip_html_tags(text) is not text
@@ -206,6 +209,7 @@ class TestNeutralization:
         assert tors.CompiledPatterns([]).replace_many(clean, {}) is clean
         assert tors.CompiledPatterns([]).replace_many_masked(clean, {}) is clean
         assert tors.CompiledPatterns([]).replace_all(clean, "*") is clean
+        assert tors.CompiledRegex("x").replace_all(clean, "*") is clean
         assert _redactor().scrub(clean) is clean
         assert tors.strip_html_tags(clean) is clean
         assert tors.strip_unstorable(clean) is clean
@@ -266,6 +270,52 @@ class TestStrictScanBoundary:
         for cp in (empty, tors.CompiledPatterns(["a"])):
             with pytest.raises(UnicodeEncodeError):
                 cp.replace_all(text, "\ud800")
+
+
+class TestCompiledRegexTotality:
+    """``CompiledRegex`` is total over ``text`` on every scan, unlike the
+    compiled literal-pattern scans: it neutralizes a lone surrogate 1:1 and
+    reports spans that index the argument, while its ``pattern`` and
+    ``replacement`` stay strict UTF-8."""
+
+    @pytest.mark.parametrize("surrogate", [_HIGH, _LOW, _PAIR], ids=["high", "low", "pair"])
+    def test_every_scan_is_total_and_indexes_the_argument(self, surrogate: str) -> None:
+        text = _surrogate_at("middle", surrogate)
+        assert _refuses_utf8(text), "the fixture must hold a real lone surrogate"
+        neutralized = _neutralize(text)
+        # The `b` sits one character before the end in every fixture.
+        target = len(text) - 1
+
+        compiled = tors.CompiledRegex("b")
+        assert compiled.is_match(text) is True
+        assert compiled.search(text) == (target, target + 1)
+        assert compiled.find_spans(text) == [(target, target + 1)]
+        for start in (1, target):
+            assert compiled.is_match(text, start=start) is True
+            assert compiled.search(text, start=start) == (target, target + 1)
+            assert compiled.find_spans(text, start=start) == [(target, target + 1)]
+        assert compiled.is_match(text, start=len(text)) is False
+        assert compiled.search(text, start=len(text)) is None
+        assert compiled.find_spans(text, start=len(text)) == []
+        assert compiled.replace_all(text, "X") == neutralized[:target] + "X"
+        # The neutralized replacement of the surrogate is a real match: it
+        # participates in a scan like any printable character, at the same
+        # argument index.
+        assert tors.CompiledRegex("\ufffd").find_spans(text)[0] == (1, 2)
+        # And the answer is always valid UTF-8, never the argument.
+        assert not _refuses_utf8(compiled.replace_all(text, "X"))
+
+    def test_pattern_and_replacement_stay_strict_utf8(self) -> None:
+        with pytest.raises(UnicodeEncodeError):
+            tors.CompiledRegex("\ud800")
+        with pytest.raises(UnicodeEncodeError):
+            tors.CompiledRegex("a").replace_all("a\ud800b", "\ud800")
+
+    def test_a_surrogate_bearing_input_is_never_the_argument(self) -> None:
+        text = "a\ud800b"
+        assert tors.CompiledRegex("x").replace_all(text, "*") is not text
+        clean = "a b"
+        assert tors.CompiledRegex("x").replace_all(clean, "*") is clean
 
 
 class TestRedactionSpans:

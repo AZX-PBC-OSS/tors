@@ -646,6 +646,49 @@ class TestReplaceManyMatchDenseScaling:
         )
 
 
+# --- CompiledRegex: per-search linearity and the ReDoS shape -----------------------
+
+
+class TestCompiledRegexScaling:
+    @pytest.mark.timing
+    def test_match_dense_scan_stays_linear(self) -> None:
+        """Every other position a match, 50k -> 200k (4x): replace_all
+        measures the Rust match walk without Python tuple/int allocation
+        overhead, so the scan stays linear across a 4x step (two doublings,
+        gate 9.0x at 3.0x per doubling). Measured 1.0ms -> 4.1ms (ratio ~4.0x,
+        ~2.0x per doubling via sqrt(ratio))."""
+        compiled = tors.CompiledRegex("a")
+        small_text = "ab" * 50_000
+        large_text = "ab" * 200_000
+        _assert_linear_pair(
+            lambda: compiled.replace_all(small_text, "x", max_matches=2_000_000),
+            lambda: compiled.replace_all(large_text, "x", max_matches=2_000_000),
+            factor=4,
+            label="the match-dense CompiledRegex.replace_all pin",
+        )
+
+    @pytest.mark.timing
+    def test_nested_quantifier_pattern_stays_linear(self) -> None:
+        """The ReDoS shape the surface exists for: `(a+)+b` over a run of
+        `a`s that never reaches the `b`. A backtracking engine explores an
+        exponential number of paths here (Python's `re` did not return on this
+        pattern at a few thousand scalars when this cell was written); the Rust
+        engine's NFA simulation is O(m * n), so the scan stays linear.
+        100k -> 400k scalars (4x): measured 0.03ms -> 0.11ms (ratio ~3.7-3.8x,
+        ~1.93-1.95x per doubling via sqrt(ratio) against the 9.0x gate)."""
+        compiled = tors.CompiledRegex(r"(a+)+b")
+        small_text = "a" * 100_000
+        large_text = "a" * 400_000
+        assert compiled.is_match(small_text) is False
+        assert compiled.is_match(large_text) is False
+        _assert_linear_pair(
+            lambda: compiled.is_match(small_text),
+            lambda: compiled.is_match(large_text),
+            factor=4,
+            label="the ReDoS-shape CompiledRegex.is_match pin",
+        )
+
+
 # --- documents.to_text: deeply-nested HTML -----------------------------------------
 
 

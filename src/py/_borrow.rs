@@ -798,6 +798,54 @@ pub(crate) enum UsizeFloor {
     Positive,
 }
 
+/// Build a `ValueError` and optionally stamp a machine-readable `.kind`.
+fn value_error_with_kind(py: Python<'_>, message: String, kind: Option<&str>) -> PyErr {
+    let err = PyValueError::new_err(message);
+    if let Some(kind) = kind {
+        let _ = err.value(py).setattr("kind", kind);
+    }
+    err
+}
+
+/// Shared implementation behind [`extract_usize`], [`extract_usize_with_kind`],
+/// [`extract_optional_usize`], and [`extract_optional_usize_with_kind`].
+///
+/// `extract_index` (and `index.lt`) run first and propagate any caller-raised
+/// exception untouched, so only validator-constructed `ValueError`s (floor
+/// violations and `usize` overflow) receive `kind`.
+fn extract_usize_inner(
+    value: &Bound<'_, PyAny>,
+    name: &str,
+    floor: UsizeFloor,
+    kind: Option<&str>,
+) -> PyResult<usize> {
+    let index = extract_index(value, name)?;
+    let py = value.py();
+    match floor {
+        UsizeFloor::NonNegative => {
+            if index.lt(0)? {
+                return Err(value_error_with_kind(
+                    py,
+                    format!("{name} must be >= 0"),
+                    kind,
+                ));
+            }
+        }
+        UsizeFloor::Positive => {
+            if index.lt(1)? {
+                return Err(value_error_with_kind(
+                    py,
+                    format!("{name} must be positive"),
+                    kind,
+                ));
+            }
+        }
+    }
+    index
+        .extract::<usize>()
+        .map_err(|_| value_error_with_kind(py, format!("{name} is out of range"), kind))
+}
+
 /// Extract a `usize` size or budget parameter through [`extract_index`]:
 /// accepts `int` and `__index__`-only int-likes (such as `numpy.int64`),
 /// rejects `bool` (including as an `__index__` return value) and non-ints
@@ -808,22 +856,19 @@ pub(crate) fn extract_usize(
     name: &str,
     floor: UsizeFloor,
 ) -> PyResult<usize> {
-    let index = extract_index(value, name)?;
-    match floor {
-        UsizeFloor::NonNegative => {
-            if index.lt(0)? {
-                return Err(PyValueError::new_err(format!("{name} must be >= 0")));
-            }
-        }
-        UsizeFloor::Positive => {
-            if index.lt(1)? {
-                return Err(PyValueError::new_err(format!("{name} must be positive")));
-            }
-        }
-    }
-    index
-        .extract::<usize>()
-        .map_err(|_| PyValueError::new_err(format!("{name} is out of range")))
+    extract_usize_inner(value, name, floor, None)
+}
+
+/// [`extract_usize`] with a machine-readable `.kind` stamped only on the
+/// validator-constructed `ValueError`s (never on exceptions raised by the
+/// caller's own `__index__`).
+pub(crate) fn extract_usize_with_kind(
+    value: &Bound<'_, PyAny>,
+    name: &str,
+    floor: UsizeFloor,
+    kind: &str,
+) -> PyResult<usize> {
+    extract_usize_inner(value, name, floor, Some(kind))
 }
 
 /// Optional twin of [`extract_usize`]: `None` passes through as `Ok(None)`,
@@ -836,5 +881,20 @@ pub(crate) fn extract_optional_usize(
     let Some(value) = value else {
         return Ok(None);
     };
-    extract_usize(&value, name, floor).map(Some)
+    extract_usize_inner(&value, name, floor, None).map(Some)
+}
+
+/// Optional twin of [`extract_usize_with_kind`]: `None` passes through as
+/// `Ok(None)`, and any present value validates through
+/// [`extract_usize_with_kind`].
+pub(crate) fn extract_optional_usize_with_kind(
+    value: Option<Bound<'_, PyAny>>,
+    name: &str,
+    floor: UsizeFloor,
+    kind: &str,
+) -> PyResult<Option<usize>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    extract_usize_inner(&value, name, floor, Some(kind)).map(Some)
 }

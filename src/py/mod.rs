@@ -9,11 +9,18 @@
 //! registration. This layer's own cross-feature helpers live here:
 //! `_borrow` (the shared list/dict argument walks and validators, private
 //! to the py layer), `_limit` (the shared input-limit argument contract and
-//! pre-borrow cap), and the `eager_iter_class!` macro (the shared
+//! pre-borrow cap), `GIL_YIELD_CHUNK` (the chunk size every large list
+//! marshalling pass yields the GIL on), and the `eager_iter_class!` macro (the shared
 //! `__iter__`/`__next__`/`__length_hint__` trio over `EagerIter`).
 
 mod _borrow;
 mod _limit;
+
+/// Chunk size for GIL-yielding list marshalling on large result batches (the
+/// fold family's origin maps and span batches, and `CompiledRegex.find_spans`).
+/// Small inputs complete in one shot; large inputs release the GIL briefly
+/// between chunks so concurrent threads and event loops stay responsive.
+pub(crate) const GIL_YIELD_CHUNK: usize = 4_096;
 
 pub mod bm25;
 pub mod canon;
@@ -46,6 +53,7 @@ pub mod pipeline;
 pub mod random;
 pub mod rank_fusion;
 pub mod redactor;
+pub mod regex;
 pub mod scan;
 pub mod score_fusion;
 pub mod scrub;

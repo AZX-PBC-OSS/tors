@@ -9,7 +9,9 @@
 //! `segmentation_impl` (UAX #29 grapheme/word segmentation),
 //! `utf8_impl` (SIMD UTF-8 validity), `diff_impl` (character-level
 //! opcode diffs in difflib's shape), `search_impl` (leftmost-longest
-//! multi-pattern search), `scan_impl` (escape-parity byte scan),
+//! multi-pattern search), `regex_impl` (one caller-supplied pattern compiled
+//! through the `regex` crate: linear-time, ReDoS-proof matching and literal
+//! replacement), `scan_impl` (escape-parity byte scan),
 //! `truncate_impl` (boundary-safe and
 //! ellipsis-marked truncation), `controls_impl` (control-run scrub in
 //! two modes: the adopted C0/DEL contract and the maximal non-printable
@@ -693,6 +695,13 @@ mod key_matcher_impl;
 // it rides on `redaction` and compiles in the lean WASM-safe graph too.
 #[cfg(feature = "redaction")]
 pub mod redactor_impl;
+// The `tors.CompiledRegex` core: one caller-supplied pattern compiled through
+// the `regex` crate (a `full` dependency since json_repair's extraction
+// grammars), with this surface's pattern/size ceilings, `O(m * n)` searches,
+// and bounded match lists and replace output. Never reachable from the lean
+// `redaction,utf16` graph or from `tors-wasm` (both pin `regex` out).
+#[cfg(feature = "full")]
+pub mod regex_impl;
 #[cfg(feature = "full")]
 pub mod scan_impl;
 #[cfg(feature = "full")]
@@ -777,9 +786,9 @@ use py::{
     compiled_patterns::CompiledPatterns, diff::*, encoding::*, fence::*, fold::*, forms::*,
     fuzzy::*, grounded::*, grounding::*, hash::*, html::*, json_repair::*, json_valid::*,
     lemma_dict::CompiledLemmaDict, lsh::*, merkle::*, minhash::*, near_dup::*, normalize::*,
-    phonetic::*, pii::*, pipeline::*, random::*, rank_fusion::*, redactor::*, scan::*,
-    score_fusion::*, scrub::*, search::*, secret::*, segmentation::*, simhash::*, tfidf::*,
-    truncate::*, url::*, uuid::*,
+    phonetic::*, pii::*, pipeline::*, random::*, rank_fusion::*, redactor::*, regex::CompiledRegex,
+    scan::*, score_fusion::*, scrub::*, search::*, secret::*, segmentation::*, simhash::*,
+    tfidf::*, truncate::*, url::*, uuid::*,
 };
 
 /// The shared core of every `*_iter` streaming iterator (the
@@ -1053,6 +1062,7 @@ fn _tors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CompiledLemmaDict>()?;
     m.add_class::<CompiledPatterns>()?;
     m.add_class::<CompiledRedactor>()?;
+    m.add_class::<CompiledRegex>()?;
     m.add_class::<CompiledKeyMatcher>()?;
     m.add_class::<py::json_repair::JsonRepairer>()?;
     Ok(())

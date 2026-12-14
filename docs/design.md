@@ -8,11 +8,12 @@ about and safe to call from anywhere: no handle to manage, no invalidation to
 think about, no stale cache.
 
 `CompiledLemmaDict` is one narrow exception; `CompiledPatterns` (a fixed
-pattern list compiled once), the redaction pair `CompiledRedactor` /
+pattern list compiled once), `CompiledRegex` (one caller-supplied regular
+expression compiled once), the redaction pair `CompiledRedactor` /
 `CompiledKeyMatcher` (a declarative rule spec compiled once),
 `JsonRepairer` (a single-stream incremental JSON repairer), and the documents
-extra's `PdfDocument` are the others. `tf_idf`, `bm25_rank`, and `apply_pipeline` accept an optional
-caller-supplied `lemma_dict`: a
+extra's `PdfDocument` are the others. `tf_idf`, `bm25_rank`, and
+`apply_pipeline` accept an optional caller-supplied `lemma_dict`: a
 `word -> lemma` map. A raw `dict[str, str]` is re-materialized into a Rust
 `HashMap` on every call, and for a realistic multi-thousand-entry lemma table
 that cost is measured, not theoretical: roughly 1.4ms per call on a
@@ -25,7 +26,7 @@ and does not reopen the case for a general pipeline object; `CompiledPatterns`
 is its search-side twin (one automaton instead of one string list per call).
 Beyond these exceptions, nothing else in this library gets a persistent handle.
 
-The third exception is the one that needs arguing, because it is a rule
+The redaction pair needs its own argument because it is a rule
 *spec* surface rather than a pre-built list: `CompiledRedactor` compiles a
 caller's declarative rules (a marker plus a bounded tail, a bounded segment
 sequence, a trigger plus a value, `key = value`, a runtime literal set, and
@@ -48,8 +49,8 @@ regex syntax, no backreferences, no lookaround — see the next section), and
 a rule shape that cannot be expressed stays inexpressible rather than
 growing a syntax.
 
-The fourth exception is `JsonRepairer`, the single-stream incremental JSON
-repairer for LLM token streams. Unlike the three compiled handles above,
+`JsonRepairer`, by contrast, is the single-stream incremental JSON
+repairer for LLM token streams. Unlike the compiled handles above,
 `JsonRepairer` holds mutable per-stream parser state (`push`, `snapshot`,
 `end`, `reset`) and is single-thread-owned like a file object. It exists
 for one measured algorithmic cost: feeding a token stream chunk-by-chunk
@@ -78,10 +79,11 @@ declines for this family; see the API reference's security contract.
 
 The cuts below are decisions, not oversights:
 
-- **General regex.** `find_patterns`/`replace_many` are leftmost-longest
-  multi-pattern literal search, not a regex engine; `chunk_hierarchical`'s
-  `separators` are literal strings (or `None`, splicing in the default
-  hierarchy), not patterns; `first_invalid_charset`'s `first`/`rest` are the
+- **General regex in declarative vocabularies.** `find_patterns`/`replace_many`
+  are leftmost-longest multi-pattern literal search, not a regex engine;
+  `chunk_hierarchical`'s `separators` are literal strings (or `None`,
+  splicing in the default hierarchy), not patterns; `first_invalid_charset`'s
+  `first`/`rest` are the
   same principle on the validation side — plain strings of permitted
   codepoints (data, not patterns: no ranges, escapes, or classes), and the
   Unicode-category classes (`\w`) that would need property tables stay out.
@@ -105,8 +107,16 @@ The cuts below are decisions, not oversights:
   `auth_headers_extended`, and `uri_userinfo_passwordless` lanes. Each rule is a
   call-site regex the
   scrub exists to implement, hand-rolled in Rust and pinned byte-identical
-  to the quoted grammar — a caller-supplied pattern language
-  would reopen the regex-semantics question this cut closes. New scrubs
+  to the quoted grammar, because a caller-supplied pattern language inside a
+  rule declaration would reopen the regex-semantics question this cut closes.
+  (`tors.CompiledRegex` is the deliberate exception, and it is a separate
+  surface rather than a widening of these: a caller who genuinely needs a
+  pattern gets one engine with its own pinned contract, the Rust `regex`
+  crate with linear-time searches, no backreferences or lookaround, bounded
+  compiled size, and fail-closed match and output limits. The declarative
+  vocabularies above stay closed so a shape they cannot express remains a
+  new rule kind with its own contract, not a pattern injected into config.)
+  New scrubs
   arrive as new named rules with their own pinned contracts
   (`strip_controls` is the family's first member), never as parameters.
   `strip_controls`' own options are closed sets with fail-closed parsers,

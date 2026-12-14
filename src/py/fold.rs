@@ -29,11 +29,7 @@ use crate::py::_borrow::{
     MAX_QUALITY_SPANS, UsizeFloor, borrow_str_surrogate_safe, detached_transform_surrogate_safe,
     extract_optional_usize, quoted_names,
 };
-
-/// Chunk size for GIL-yielding list marshalling on large origin maps and span
-/// batches. Small inputs complete in one shot; large inputs release the GIL
-/// briefly between chunks so concurrent threads and event loops stay responsive.
-const GIL_YIELD_CHUNK: usize = 4_096;
+use crate::py::GIL_YIELD_CHUNK;
 
 /// The `mode=` parameter's closed set for `strip_invisible`.
 fn parse_strip_mode(mode: &str) -> PyResult<StripMode> {

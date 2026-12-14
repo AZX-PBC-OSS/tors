@@ -29,17 +29,18 @@ cannot encode. Surfaces that re-encode or hash the text (`normalize`,
 `str` with `UnicodeEncodeError` ("surrogates not allowed").
 
 The folding, control, redaction, scrubbing, key-matching, multi-pattern
-replace, and HTML-extraction surfaces —
+replace, compiled-regex, and HTML-extraction surfaces are total over every
+Python `str` `text` argument:
 `has_visible_ink`, `strip_invisible`, `fold_with_offsets`, `strip_controls`,
 `strip_unstorable`, `strip_html_tags`,
 every `CompiledRedactor` scan method,
 `CompiledKeyMatcher.matching_key`/`is_sensitive`, `scrub_log_text`,
 `scrub_pii`/`scrub_pii_report`, `scrub_secrets`/`scrub_secrets_report`,
 `replace_many`, `replace_many_masked`, `CompiledPatterns.replace_many`,
-`CompiledPatterns.replace_all`, and
-`CompiledPatterns.replace_many_masked` —
-are total over every Python `str` `text` argument. They neutralize each lone
-surrogate to
+`CompiledPatterns.replace_all`,
+`CompiledPatterns.replace_many_masked`, and every `CompiledRegex` scan
+method (`is_match`, `search`, `find_spans`, `replace_all`).
+They neutralize each lone surrogate to
 exactly one `U+FFFD` at the same character index and remember that position
 as non-printable (a lone surrogate's `str.isprintable()` is `False`, a literal
 `U+FFFD`'s is `True`), so:
@@ -72,6 +73,11 @@ as non-printable (a lone surrogate's `str.isprintable()` is `False`, a literal
   `text` 1:1 to `U+FFFD` (matching the redaction entry points), while
   replacement keys, replacement values, compiled patterns, `mask`, and
   `replacement` stay strict UTF-8;
+- a `CompiledRegex` scan neutralizes the surrogate before matching, so the
+  replacement `U+FFFD` is an ordinary printable character a class can match,
+  and `find_spans` reports indices into the argument (`text[start:end]` names
+  the surrogate's position even though the matched scalar is the
+  replacement); its `pattern` and `replacement` stay strict UTF-8;
 - in folded scans (`scrub_folded`, `contains_folded`, `find_spans_folded`, and
   `matched_labels_folded`), printability-sensitive fold modes (`renderless`,
   `nfkc_renderless`, and `ascii_printable`) treat the neutralized surrogate as
@@ -85,9 +91,9 @@ as non-printable (a lone surrogate's `str.isprintable()` is `False`, a literal
   replacement characters cannot split secrets or identifiers).
 
 Config arguments stay strict: a surrogate in `salt=`, `rules=`, `families=`,
-`mode=`, `tag_separator=`, a compiled rule spec, or `replace_many*`'s keys,
-values, patterns, or `mask` still raises `UnicodeEncodeError` before a single
-character of text is scanned.
+`mode=`, `tag_separator=`, a compiled rule spec, a `CompiledRegex` pattern or
+replacement, or `replace_many*`'s keys, values, patterns, or `mask` still
+raises `UnicodeEncodeError` before a single character of text is scanned.
 
 Output text is always valid UTF-8. A surrogate-bearing input never returns
 the original object (even when the transform is otherwise the identity), and,
@@ -3662,6 +3668,149 @@ overlapping = tors.CompiledPatterns(["aa", "aba"])
 overlapping.find("aaba")  # [(0, 2, 0)]: leftmost-longest, non-overlapping
 overlapping.find_overlapping("aaba")  # [(0, 2, 0), (1, 4, 1)]: both occurrences
 ```
+
+## `tors.CompiledRegex`
+
+```python
+class CompiledRegex:
+    def __init__(
+        self,
+        pattern: str,
+        *,
+        case_insensitive: bool = False,
+        multi_line: bool = False,
+        dot_matches_new_line: bool = False,
+        size_limit: int | None = None,
+        dfa_size_limit: int | None = None,
+    ) -> None: ...
+    @property
+    def pattern(self) -> str: ...
+    def __repr__(self) -> str: ...
+    def is_match(self, text: str, *, start: int = 0) -> bool: ...
+    def search(self, text: str, *, start: int = 0) -> tuple[int, int] | None: ...
+    def find_spans(
+        self, text: str, *, start: int = 0, max_matches: int = 100_000
+    ) -> list[tuple[int, int]]: ...
+    def replace_all(
+        self, text: str, replacement: str, *, max_matches: int = 100_000
+    ) -> str: ...
+```
+
+One caller-supplied pattern compiled once, the `re.compile()` handle for a
+pattern that did not come from the same commit as the text it scans. The
+engine is Rust's `regex` crate: it refuses backreferences and lookaround at
+parse time and guarantees `O(m * n)` time per search (a pattern of `m`
+states over `n` characters), which is what makes an untrusted pattern a
+bounded cost. Python's `re` accepts those constructs and can be driven into
+exponential backtracking by a pattern as short as `(a+)+$`, so
+`CompiledRegex` is the surface to reach for when the grammar is data rather
+than code: a ticket id shape, a version string, a config-key pattern.
+
+`find_patterns` and `CompiledPatterns` remain the right tools for a fixed
+literal vocabulary: they scan many literal strings in one pass and report
+leftmost-longest spans, while this surface reads one pattern with full
+regular-expression syntax and reports leftmost-first matches, the same
+preference order `re` uses (`a|ab` matches `a` in `ab`).
+
+Capture groups are part of the accepted pattern syntax, but this surface does
+not expose them: `replace_all`'s `replacement` is always literal, and `$1`,
+`$$`, and `\1` are the characters they spell.
+
+`start` is a codepoint offset in `0..=len(text)`. A match never starts before
+it, while anchors and word boundaries still see the whole text: `\A` cannot
+match at `start > 0`, and `\bchew\b` does not match `eschew` at `start=2`.
+It accepts an `__index__` int-like, rejects `bool` with `TypeError`, and
+raises `ValueError` with `.kind == "invalid_argument"` for a negative or
+out-of-range value.
+
+Empty matches follow the engine's own `find_iter` rule: an empty match at the
+position where the previous match ended is not reported, and the scan moves
+one character further. Python's `re` reports it instead, so
+`CompiledRegex("a*").find_spans("a")` is `[(0, 1)]` while
+`re.findall("a*", "a")` is `["a", ""]`. Where no preceding match abuts the
+position, empty matches are reported at every character boundary, as usual.
+
+Three other dialect differences follow Rust's `regex` crate rather than
+Python's `re`: `$` matches only at the end of the text unless `multi_line=True`
+(never before a trailing `\n` as `re` does); `\w` follows UAX #18, so it
+includes combining marks such as the `\u0301` in `"a\u0301"` and excludes
+non-decimal numerals such as `"²"` (Python's `re` does the reverse); and `\s`
+matches Unicode `White_Space`, excluding the ASCII control separators
+`\x1c`–`\x1f` that `re` treats as whitespace.
+
+Both methods that walk every match fail closed on `max_matches` (default
+`100_000`, valid `1..=2_000_000`): the scan stops as soon as a `(max_matches + 1)`-th
+match exists and raises `ValueError` with `.kind == "match_limit_exceeded"`
+rather than materializing an unbounded list. Materializing spans in
+`find_spans` allocates roughly 170 bytes of Python objects per match (~17 MiB
+at the 100,000 default, ~330 MiB peak RSS at the 2,000,000 maximum), whereas
+`replace_all` builds no per-match Python object list. `replace_all` also
+refuses an output whose UTF-8 size would exceed 32 MiB, before allocating it
+(`.kind == "output_limit_exceeded"`), and a refused allocation under that
+ceiling raises `.kind == "reservation_refused"` instead of aborting.
+
+`size_limit` and `dfa_size_limit` are ceilings as well as settings. The
+default is the documented maximum, 10 MiB of compiled program and 2 MiB of
+lazy-DFA cache; a larger value raises `ValueError` with
+`.kind == "invalid_argument"` instead of being silently clamped, and `0`
+keeps the engine's own meaning. The pattern's own UTF-8 encoding is capped
+at 64 KiB before the parser runs (`.kind == "pattern_too_long"`), and the
+AST nesting limit is pinned at 250.
+
+Every contract or limit refusal is a `ValueError` carrying a machine-readable
+`.kind`: `syntax` (including an unsupported construct or a nesting-limit
+violation), `compiled_too_big`, `pattern_too_long`, `match_limit_exceeded`,
+`output_limit_exceeded`, `reservation_refused`, or `invalid_argument`. Lone
+surrogates in `pattern` or `replacement` raise `UnicodeEncodeError` (a
+`ValueError` subclass without `.kind`).
+
+Cost: `is_match` and `search` are `O(m * n)`. `find_spans` and `replace_all`
+run up to one search per match, so their worst case is `O(m * n^2)`, the
+bound the `regex` crate documents for its own `find_iter`. The compiled
+program is reused: every call clones a reference-counted handle over the
+same engines, never a rebuild. The object is frozen and safe to share across
+threads and calls.
+
+```python
+import tors
+
+ticket = tors.CompiledRegex(r"\b[A-Z]{3}-\d{4}\b")
+ticket.is_match("fixed in ABC-1234 today")
+# True
+ticket.search("see ABC-1234 and XYZ-9")
+# (4, 12)
+ticket.find_spans("see ABC-1234, then DEF-5678")
+# [(4, 12), (19, 27)]
+ticket.find_spans("see ABC-1234 and DEF-5678", start=10)
+# [(17, 25)]
+ticket.replace_all("see ABC-1234", "[ticket]")
+# 'see [ticket]'
+ticket.replace_all("ABC-1234 and DEF-5678", "$1")
+# '$1 and $1'      (captures are not exposed: the replacement is literal)
+
+version = tors.CompiledRegex(r"v\d+(?:\.\d+)+", case_insensitive=True)
+version.find_spans("V1.2 then v10.20.30")
+# [(0, 4), (10, 19)]
+
+repr(tors.CompiledRegex("^x", multi_line=True))
+# "CompiledRegex('^x', multi_line=True)"
+
+hostile = tors.CompiledRegex(r"(a+)+b")
+hostile.is_match("a" * 200_000)
+# False    (linear time; `re` backtracks exponentially on this shape)
+
+tors.CompiledRegex(r"a(?=b)")
+# ValueError: ... look-around ... is not supported
+tors.CompiledRegex(r"\w", size_limit=45_000)
+# ValueError: compiled regex exceeds the 45000-byte size limit; simplify the
+# pattern or lower the repetition counts
+```
+
+**Async**: there is no `tors.aio` twin. A compiled pattern is usually applied
+to many short fields; when one call scans a document-sized text, hop to a
+thread (`asyncio.to_thread`) as [Async use](async.md) describes. The native
+pass itself releases the GIL, and `find_spans` builds its list in GIL-yielding
+chunks on large match lists.
 
 ## `tors.CompiledRedactor`
 
