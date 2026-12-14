@@ -146,8 +146,9 @@ actually return.
 
 ## What's inside
 
-142 functions, ten helper classes, and thirteen pinned constants (five
-charset alphabets, the key-family tuple, and seven redaction rule presets),
+142 functions, ten helper classes, and fourteen pinned constants (five
+charset alphabets, the key-family tuple, the auth-header scheme table, and
+seven redaction rule presets),
 grouped by what they do; the `documents` extra adds twenty document-extraction
 functions, the reusable `PdfDocument` handle, and its own helper types. Full signatures, argument contracts, and
 edge cases are in the [API reference](docs/api.md). The three scrubbers
@@ -173,7 +174,7 @@ borrowing it.
 | Text segmentation (UAX #29) | `grapheme_count`, `word_bounds`(+`_iter`), `word_count`, `sentence_bounds`(+`_iter`), `sentence_count` |
 | Diffing (`difflib`-compatible) | `diff_opcodes`, `diff_opcodes_lines` |
 | Fuzzy & phonetic matching | `similarity_ratio`, `get_close_matches`, `levenshtein`, `jaro`, `jaro_winkler`, `soundex`, `metaphone`, `double_metaphone`, `nysiis`, `daitch_mokotoff`, `refined_soundex` |
-| Multi-pattern search & log redaction | `find_patterns`(+`_iter`), `count_matches`, `replace_many`, `replace_many_masked`, `scrub_log_text` (seventeen named rules: the eleven high-precision defaults plus the opt-in `pem_key_truncated`, `uri_userinfo_full`, `bare_bearer`, `uri_query_creds_bare`, `auth_headers_extended`, and `uri_userinfo_passwordless` lanes), `LOG_RULES_DEFAULT`/`LOG_RULES_ALL`, `CompiledPatterns` (including `CompiledPatterns.replace_all`) |
+| Multi-pattern search & log redaction | `find_patterns`(+`_iter`), `count_matches`, `replace_many`, `replace_many_masked`, `scrub_log_text` (twenty named rules: the eleven high-precision defaults plus the opt-in `pem_key_truncated`, `uri_userinfo_full`, `bare_bearer`, `bare_bearer_strict`, `uri_query_creds_bare`, `auth_headers_extended`, `auth_headers_strict`, `api_key_headers`, and `uri_userinfo_passwordless` lanes), `LOG_RULES_DEFAULT`/`LOG_RULES_ALL`/`AUTH_HEADER_SCHEMES`, `CompiledPatterns` (including `CompiledPatterns.replace_all`) |
 | Compiled regex (linear time, ReDoS-proof) | `CompiledRegex`: one caller-supplied pattern compiled once, with `is_match`, `search`, `find_spans`, and literal `replace_all` over Python `str` indices |
 | Escape-parity byte scan | `contains_unescaped`, `find_unescaped` |
 | JSON validity gate (parse-and-discard) | `json_is_valid` |

@@ -85,6 +85,9 @@ assert {
     "uri_query_creds_bare",
     "auth_headers_extended",
     "uri_userinfo_passwordless",
+    "auth_headers_strict",
+    "bare_bearer_strict",
+    "api_key_headers",
 } <= set(all_log_rules)
 optin_log_rules: tuple[tors.LogRuleName, ...] = (
     "uri_userinfo_full",
@@ -92,6 +95,9 @@ optin_log_rules: tuple[tors.LogRuleName, ...] = (
     "uri_query_creds_bare",
     "auth_headers_extended",
     "uri_userinfo_passwordless",
+    "auth_headers_strict",
+    "bare_bearer_strict",
+    "api_key_headers",
 )
 assert_together: str = tors.scrub_log_text(
     "connect postgres://worker@db.internal:5432/prod with Bearer status-secret",
@@ -100,6 +106,16 @@ assert_together: str = tors.scrub_log_text(
 assert assert_together == (
     "connect postgres://***@db.internal:5432/prod with Bearer ***"
 )
+
+# The published scheme table is a tuple of str the caller can classify with.
+header_schemes: tuple[str, ...] = tors.AUTH_HEADER_SCHEMES
+assert "Bearer" in header_schemes
+assert header_schemes[0] == "AWS4-HMAC-SHA256"
+strict_header: str = tors.scrub_log_text(
+    "Authorization: opaque_tok\nx-api-key: sk-live-1\nBearer 1234567890",
+    ["auth_headers_strict", "api_key_headers", "bare_bearer_strict"],
+)
+assert strict_header == "Authorization: ***\nx-api-key: ***\nBearer ***"
 default_secret: str = tors.scrub_secrets("plain", tors.SECRET_RULES_DEFAULT)
 all_secrets: str = tors.scrub_secrets_report("plain", tors.SECRET_RULES_ALL)["text"]
 

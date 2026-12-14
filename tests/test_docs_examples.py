@@ -237,7 +237,7 @@ class TestApiReferenceExamples:
         )
 
     def test_scrub_log_text_optin_lanes_examples(self) -> None:
-        # docs/api.md's two opt-in lane examples, pinned byte-exact: the
+        # docs/api.md's opt-in lane examples, pinned byte-exact: the
         # widest userinfo mode masks a passwordless authority whole, and the
         # bare-token lane masks the short credential `auth_headers` spares.
         assert (
@@ -250,6 +250,30 @@ class TestApiReferenceExamples:
         assert (
             tors.scrub_log_text("retry with Bearer status-secret", ["bare_bearer"])
             == "retry with Bearer ***"
+        )
+        assert (
+            tors.scrub_log_text("Bearer 1234567890", ["bare_bearer_strict"])
+            == "Bearer ***"
+        )
+        assert (
+            tors.scrub_log_text("Bearer credentials missing", ["bare_bearer_strict"])
+            == "Bearer *** missing"
+        )
+        assert (
+            tors.scrub_log_text("bearer authentication required", ["bare_bearer_strict"])
+            == "bearer *** required"
+        )
+        assert (
+            tors.scrub_log_text("Authorization: opaque_tok", ["auth_headers_strict"])
+            == "Authorization: ***"
+        )
+        assert (
+            tors.scrub_log_text("Authorization=opaque_tok", ["auth_headers_strict"])
+            == "Authorization=***"
+        )
+        assert (
+            tors.scrub_log_text("x-api-key: sk-live-1", ["api_key_headers"])
+            == "x-api-key: ***"
         )
 
     def test_scrub_log_text_uri_userinfo_full_boundaries(self) -> None:

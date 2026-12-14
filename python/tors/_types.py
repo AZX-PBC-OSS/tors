@@ -143,6 +143,9 @@ LogRuleName = Literal[
     "uri_query_creds_bare",
     "auth_headers_extended",
     "uri_userinfo_passwordless",
+    "auth_headers_strict",
+    "bare_bearer_strict",
+    "api_key_headers",
 ]
 LogRulePreset = Literal["default", "all"]
 

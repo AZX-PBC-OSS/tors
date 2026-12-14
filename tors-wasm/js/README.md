@@ -37,14 +37,15 @@ Presets are exported as constants and run without loading WebAssembly:
 import { LOG_RULES_DEFAULT, PII_RULES_STRUCTURED, scrubLogText, scrubPii } from "@azx-pbc/tors";
 
 scrubLogText(line, "default");       // LOG_RULES_DEFAULT
-scrubLogText(line, "all");           // LOG_RULES_ALL, adds the six opt-in lanes
+scrubLogText(line, "all");           // LOG_RULES_ALL, adds the nine opt-in lanes
 scrubLogText(line, ["uri_query_creds"]);
 scrubPii(text, PII_RULES_STRUCTURED); // card numbers, IBANs, SSNs, IPv4 — opt-in
 ```
 
-The six opt-in log lanes stay off by default and are selected by name,
+The nine opt-in log lanes stay off by default and are selected by name,
 `"all"`, or `LOG_RULES_ALL`: `pem_key_truncated`, `uri_userinfo_full`,
-`bare_bearer`, `uri_query_creds_bare`, `auth_headers_extended`, and
+`bare_bearer`, `bare_bearer_strict`, `uri_query_creds_bare`,
+`auth_headers_extended`, `auth_headers_strict`, `api_key_headers`, and
 `uri_userinfo_passwordless`.
 
 ```ts
@@ -56,6 +57,12 @@ scrubLogText("key=x", ["uri_query_creds_bare"]);
 // "key=***"
 scrubLogText("Authorization: Basic abc==", ["auth_headers_extended"]);
 // "Authorization: Basic ***"
+scrubLogText("Authorization: opaque_tok", ["auth_headers_strict"]);
+// "Authorization: ***"
+scrubLogText("Bearer 1234567890", ["bare_bearer_strict"]);
+// "Bearer ***"
+scrubLogText("x-api-key: sk-live-1", ["api_key_headers"]);
+// "x-api-key: ***"
 scrubLogText("fetch postgres://worker@db:5432/p", ["uri_userinfo_passwordless"]);
 // "fetch postgres://***@db:5432/p"
 ```

@@ -73,39 +73,61 @@ selection skipped. `scrubLogText` and `scrubSecrets` take the preset words
 `"default"` and `"all"`, an explicit array, or the exported constants;
 `scrubPii` takes an array or a constant. `scrubLogText` leaves a value that
 is exactly one `scrubSecrets` correlation token unchanged, so the two calls
-compose; a value holding a token and other material still masks.
+compose; a value holding a token and other material still masks. The strict
+header lanes keep a leading token and its clean boundary while masking the
+remaining value.
 
 ```ts
 import { PII_RULES_STRUCTURED, scrubLogText, scrubPii } from "@azx-pbc/tors";
 
 scrubLogText(line, "default");        // the default preset
-scrubLogText(line, "all");            // adds the six opt-in lanes (truncated PEM, full and
-                                     // passwordless userinfo, bare Bearer, bare query creds,
-                                     // extended auth headers)
+scrubLogText(line, "all");            // adds the nine opt-in lanes (truncated PEM, full and
+                                     // passwordless userinfo, bare and strict bare Bearer,
+                                     // bare query creds, extended, strict, and api-key auth
+                                     // headers)
 scrubLogText(line, ["uri_query_creds"]);
 scrubPii(text, PII_RULES_STRUCTURED); // card numbers, IBANs, SSNs, IPv4
 ```
 
-The six opt-in log lanes stay off by default and are selected by name,
+The nine opt-in log lanes stay off by default and are selected by name,
 `"all"`, or `LOG_RULES_ALL`. `uri_userinfo_full` masks the whole userinfo
 segment, passwordless authorities included; `uri_userinfo_passwordless`
 masks only a bare authority token, leaving the password rule's own cases
 alone; `bare_bearer` masks a
 token-shaped standalone `Bearer <token>` that `auth_headers`' conservative
-bare-scheme guard spares; `auth_headers_extended` widens the auth-header
-scheme set and value grammar; and `uri_query_creds_bare` admits a byte-0
-query anchor:
+bare-scheme guard spares; `bare_bearer_strict` widens that shape to any run of
+at least six bytes carrying an alphanumeric (disclosed tradeoff: prose words
+after `Bearer` mask too, so `Bearer credentials missing` becomes
+`Bearer *** missing` and `bearer authentication required` becomes
+`bearer *** required`); `auth_headers_extended` widens
+the auth-header scheme set and value grammar; `auth_headers_strict` masks every
+auth-header value the closed scheme table does not vouch for (known schemes
+keep their scheme prefix while failing closed on nested schemes and trailing
+suffixes; unknown-scheme quoted or comma-chained `#auth-param` lists mask
+whole, while a single unquoted `k=v` preserves trailing logfmt fields such as
+`status=500`); `api_key_headers`
+masks the six `*api-key`/`api_key` header values; and `uri_query_creds_bare`
+admits a byte-0 query anchor. The strict auth lane's disclosed tradeoff is that
+an unrecognized scheme word is credential material too, so
+`authorization: granted` becomes `authorization: ***`.
 
 ```ts
 scrubLogText("connect postgres://worker@db.internal:5432/prod", ["uri_userinfo_full"]);
 // "connect postgres://***@db.internal:5432/prod"
 scrubLogText("retry with Bearer status-secret", ["bare_bearer"]);
 // "retry with Bearer ***"
+scrubLogText("Bearer 1234567890", ["bare_bearer_strict"]);
+// "Bearer ***"
+scrubLogText("Authorization: opaque_tok", ["auth_headers_strict"]);
+// "Authorization: ***"
+scrubLogText("x-api-key: sk-live-1", ["api_key_headers"]);
+// "x-api-key: ***"
 scrubLogText("key=x", ["uri_query_creds_bare"]);
 // "key=***"
 ```
 
-The constants (`LOG_RULES_DEFAULT`, `LOG_RULES_ALL`, `SECRET_RULES_DEFAULT`,
+The constants (`LOG_RULES_DEFAULT`, `LOG_RULES_ALL`, `AUTH_HEADER_SCHEMES`,
+`SECRET_RULES_DEFAULT`,
 `SECRET_RULES_ALL`, `PII_RULES_DEFAULT`, `PII_RULES_STRUCTURED`,
 `PII_RULES_ALL`) are plain data: they are read without loading WebAssembly.
 
@@ -660,12 +682,15 @@ so deleted bytes cannot survive redaction. The compiled `onLimitExceeded`
 policy does not apply: every limit overflow throws.
 
 When staging rules across passes, place credential rules (`log:bare_bearer`,
-`log:auth_headers`, `log:auth_headers_extended`, and `secret:*` rules) in the
+`log:bare_bearer_strict`, `log:auth_headers`, `log:auth_headers_extended`,
+`log:auth_headers_strict`, `log:api_key_headers`, and `secret:*` rules) in the
 same stage as, or an earlier stage than, `pii:contact_phone`. Because
 `pii:contact_phone` also includes the `+`-anchored international matcher (and
 `+` is a valid `b64token` character), running it in an earlier stage can split
-a `b64token` credential (`log:bare_bearer`, `log:auth_headers`) and leave a
-trailing suffix unredacted, or prevent `log:auth_headers_extended` from
+a `b64token` credential (`log:bare_bearer`, `log:bare_bearer_strict`,
+`log:auth_headers`) and leave a
+trailing suffix unredacted, or prevent `log:auth_headers_extended` and
+`log:auth_headers_strict` from
 recognizing a scheme-less opaque token (leaving the unreplaced credential body
 exposed, e.g. `authorization=abcdefghijkl***` or
 `Authorization: opaque-token***abcdef`). Placing credential rules in the same

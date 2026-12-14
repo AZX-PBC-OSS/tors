@@ -16,6 +16,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 
 import {
+  AUTH_HEADER_SCHEMES,
   LOG_RULES_ALL,
   LOG_RULES_DEFAULT,
   PII_RULES_ALL,
@@ -294,8 +295,18 @@ test("the log preset constants select what the module selects", () => {
       "postgres://worker@db.internal:5432/prod",
       "postgres://***@db.internal:5432/prod",
     ],
+    ["auth_headers_strict", "Authorization: opaque_tok", "Authorization: ***"],
+    ["bare_bearer_strict", "Bearer 1234567890", "Bearer ***"],
+    ["api_key_headers", "x-api-key: sk-live-123456", "x-api-key: ***"],
     ["pem_key_truncated", "-----BEGIN RSA PRIVATE KEY-----\nMII", "***"],
   ];
+
+  // The published scheme table and rule list mirror the compiled crate's own
+  // tables, name for name and in order, so the TypeScript mirrors cannot drift
+  // from Rust.
+  const rawModule = createRequire(import.meta.url)("../dist/pkg/tors_wasm.cjs");
+  assert.deepEqual(AUTH_HEADER_SCHEMES, JSON.parse(rawModule.auth_header_schemes_json()));
+  assert.deepEqual(LOG_RULES_ALL, JSON.parse(rawModule.log_rules_all_json()));
 
   // Every rule in LOG_RULES_ALL has a behavioral case, and every case belongs
   // to LOG_RULES_ALL (catching any drift in the published constant or union).

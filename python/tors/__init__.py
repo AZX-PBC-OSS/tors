@@ -3,6 +3,7 @@ from __future__ import annotations
 from types import ModuleType
 
 from tors._tors import (
+    AUTH_HEADER_SCHEMES,
     KEY_FAMILIES,
     LOG_RULES_ALL,
     LOG_RULES_DEFAULT,
@@ -266,6 +267,7 @@ from tors._types import (
 from tors.redactor import Replace, Rule, Seg
 
 __all__ = [
+    "AUTH_HEADER_SCHEMES",
     "CHARSET_B62",
     "CHARSET_B64URL",
     "CHARSET_HEX_LOWER",

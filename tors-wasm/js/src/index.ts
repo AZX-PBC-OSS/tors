@@ -7,6 +7,7 @@
 
 export { TorsError, type TorsErrorCode } from "./errors.js";
 export {
+  AUTH_HEADER_SCHEMES,
   LOG_RULES_ALL,
   LOG_RULES_DEFAULT,
   PII_DEFAULT_SALT,
@@ -18,6 +19,7 @@ export {
   SECRET_RULES_ALL,
   SECRET_RULES_DEFAULT,
   VERSION,
+  type AuthHeaderScheme,
   type LogRuleName,
   type PiiRuleName,
   type SecretRuleName,

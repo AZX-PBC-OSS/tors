@@ -78,6 +78,26 @@ pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
 }
 
+/// Forward to [`core::auth_header_schemes_json`].
+///
+/// Internal parity hook, not part of the package's typed surface: the JavaScript
+/// suite reaches it through the compiled module directly and compares it against
+/// the package's `AUTH_HEADER_SCHEMES` constant.
+#[wasm_bindgen]
+pub fn auth_header_schemes_json() -> Result<String, String> {
+    js(core::auth_header_schemes_json())
+}
+
+/// Forward to [`core::log_rules_all_json`].
+///
+/// Internal parity hook, not part of the package's typed surface: the JavaScript
+/// suite reaches it through the compiled module directly and compares it against
+/// the package's `LOG_RULES_ALL` constant.
+#[wasm_bindgen]
+pub fn log_rules_all_json() -> Result<String, String> {
+    js(core::log_rules_all_json())
+}
+
 /// Forward to [`core::scrub_log_text`].
 #[wasm_bindgen]
 pub fn scrub_log_text(text: &str, rules_json: Option<String>) -> Result<String, String> {

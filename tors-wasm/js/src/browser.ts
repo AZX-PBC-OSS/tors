@@ -22,6 +22,7 @@ function unsupported(): never {
 export {
   unsupported as CompiledKeyMatcher,
   unsupported as CompiledRedactor,
+  unsupported as AUTH_HEADER_SCHEMES,
   unsupported as LOG_RULES_ALL,
   unsupported as LOG_RULES_DEFAULT,
   unsupported as PII_DEFAULT_SALT,

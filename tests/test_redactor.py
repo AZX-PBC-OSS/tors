@@ -966,6 +966,41 @@ def test_a_builtin_preset_counts_once_against_the_rule_budget() -> None:
         )
 
 
+def test_the_strict_and_api_key_lanes_expose_independent_allowlists() -> None:
+    # Each new lane is its own `log:` builtin over its own scanner, so a caller
+    # can exempt one header value without exempting a neighbouring one.
+    strict = tors.CompiledRedactor(
+        [tors.Rule.builtin("auth", "log:auth_headers_strict", allow_exact=["public_tok"])]
+    )
+    text = "Authorization: public_tok\nAuthorization: private_tok"
+    assert strict.scrub(text) == "Authorization: public_tok\nAuthorization: ***"
+
+    keys = tors.CompiledRedactor(
+        [tors.Rule.builtin("key", "log:api_key_headers", allow_prefixes=["public-"])]
+    )
+    keyed = "x-api-key: public-abc123\nx-api-key: secret-abc123"
+    assert keys.scrub(keyed) == "x-api-key: public-abc123\nx-api-key: ***"
+
+    bearer = tors.CompiledRedactor(
+        [tors.Rule.builtin("bearer", "log:bare_bearer_strict", allow_exact=["1234567890"])]
+    )
+    assert (
+        bearer.scrub("Bearer 1234567890 Bearer 0987654321")
+        == "Bearer 1234567890 Bearer ***"
+    )
+
+    # An allowlist on one lane never exempts another lane's span.
+    both = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "auth", "log:auth_headers_strict", allow_exact=["public_tok"]
+            ),
+            tors.Rule.builtin("key", "log:api_key_headers"),
+        ]
+    )
+    assert both.scrub("x-api-key: public_tok") == "x-api-key: ***"
+
+
 def test_builtin_preset_allowlists_and_refusals() -> None:
     exempting = tors.CompiledRedactor(
         [tors.Rule.builtin("bearer", "log:all", allow_prefixes=["public-"])]

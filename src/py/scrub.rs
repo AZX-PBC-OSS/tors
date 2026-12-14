@@ -15,9 +15,10 @@ use crate::scrub_impl::{self, RuleSet};
 /// The `rules=` parameter's accepted spellings, the same closed-set-of-strings
 /// convention as `scrub_secrets`' (anything else is a `ValueError` naming the
 /// accepted set). `None` and `"default"` both select the high-precision
-/// `LOG_RULES_DEFAULT`; `"all"` adds the six opt-in lanes
+/// `LOG_RULES_DEFAULT`; `"all"` adds the nine opt-in lanes
 /// (`pem_key_truncated`, `uri_userinfo_full`, `bare_bearer`,
-/// `uri_query_creds_bare`, `auth_headers_extended`, and
+/// `bare_bearer_strict`, `uri_query_creds_bare`, `auth_headers_extended`,
+/// `auth_headers_strict`, `api_key_headers`, and
 /// `uri_userinfo_passwordless`); a sequence selects exactly the
 /// rule names it lists. Duplicates dedupe and caller order is irrelevant, so
 /// the parse folds the names straight into the rule bits.
@@ -44,7 +45,7 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
     let mut set = RuleSet::EMPTY;
     for name in names {
         let Some(rule) = RuleSet::from_name(name) else {
-            let accepted = quoted_names(&scrub_impl::LOG_RULES_ALL_NAMES);
+            let accepted = quoted_names(scrub_impl::LOG_RULES_ALL_NAMES);
             return Err(PyValueError::new_err(format!(
                 "rules must be one of ({accepted}), not {name:?}"
             )));
@@ -64,14 +65,18 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// passwordless scanners run fused when both are selected), mask
 /// `Authorization` credentials and guarded
 /// standalone `Bearer`/`Token`/`Basic` credentials (combined with the
-/// opt-in `bare_bearer` rule via independent scans and overlap union, which
-/// masks token-shaped bare `Bearer <token>` spans the conservative
-/// bare-scheme guard spares, and with the opt-in `auth_headers_extended`
-/// rule, which masks `Authorization`/`Proxy-Authorization` and the flattened
-/// dump's `proxy_authorization` under the closed 18-scheme table and the
-/// structural RFC 9110 value grammar),
+/// opt-in `bare_bearer` and `bare_bearer_strict` rules via independent scans
+/// and overlap union, which
+/// mask token-shaped bare `Bearer <token>` spans the conservative
+/// bare-scheme guard spares, and with the opt-in `auth_headers_extended` and
+/// `auth_headers_strict` rules, which mask
+/// `Authorization`/`Proxy-Authorization` and the flattened
+/// dump's `proxy_authorization` under the closed `AUTH_HEADER_SCHEMES` table
+/// and the structural RFC 9110 value grammar, the strict rule failing closed
+/// on any value no scheme vouches for),
 /// `Cookie`/`Set-Cookie`
-/// header values, OAuth token parameters, bare JWTs and presigned-URL
+/// header values, the opt-in `api_key_headers` values in their own pass,
+/// OAuth token parameters, bare JWTs and presigned-URL
 /// signatures, mask credential parameters in both spellings (URI query
 /// string and libpq/env `=`-delimited keyword/value conninfo,
 /// case-insensitively, `[ \t]*` allowed around the `=`, quoted and unquoted
@@ -88,9 +93,10 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 ///
 /// `rules=None` and `"default"` BOTH run `LOG_RULES_DEFAULT`, the eleven
 /// high-precision rules in canonical order; `"all"` and `LOG_RULES_ALL` add
-/// the six opt-in lanes (`pem_key_truncated`, `uri_userinfo_full`,
-/// `bare_bearer`, `uri_query_creds_bare`, `auth_headers_extended`, and
-/// `uri_userinfo_passwordless`); a sequence selects exactly the rule names it
+/// the nine opt-in lanes (`pem_key_truncated`, `uri_userinfo_full`,
+/// `bare_bearer`, `uri_query_creds_bare`, `auth_headers_extended`,
+/// `uri_userinfo_passwordless`, `auth_headers_strict`, `bare_bearer_strict`,
+/// and `api_key_headers`); a sequence selects exactly the rule names it
 /// lists; `rules=[]` is
 /// the identity; duplicates dedupe and caller order is irrelevant (rule
 /// interaction is why order is a contract, not a choice).
@@ -107,7 +113,8 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// equal string. A value that is exactly one `scrub_secrets` correlation
 /// token (`<head>~<digest>`) is already the redacted form, so every
 /// value-masking rule leaves it verbatim (the identity lane); a value holding
-/// a token AND other material is still masked whole.
+/// a token AND other material is still masked. The strict header lanes keep a
+/// leading token and its clean boundary while masking the remaining value.
 ///
 /// Lone surrogates (legal in a Python `str`, unencodable as UTF-8) are
 /// neutralized 1:1 to `U+FFFD` at the argument boundary, so the scrub is total

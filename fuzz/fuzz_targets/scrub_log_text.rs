@@ -134,7 +134,7 @@ fuzz_target!(|s: &str| {
         once.as_ref(),
         "the full chain is not a one-call fixed point: s={s:?} once={once:?} twice={twice:?}"
     );
-    for name in LOG_RULES_ALL_NAMES {
+    for &name in LOG_RULES_ALL_NAMES {
         let rule = RuleSet::from_name(name).expect("a published log rule name");
         let once = scrub_log_text(s, rule);
         let twice = scrub_log_text(once.as_ref(), rule);
@@ -307,10 +307,21 @@ fuzz_target!(|s: &str| {
             // sibling ride the same planted secret into the chain.
             format!("key={secret}"),
             format!("https://{secret}@h/p"),
+            // Leading-quoted, closer-led, and separator-chained strict shapes.
+            format!("Authorization: Bearer \"{secret}\""),
+            format!("Authorization: Digest \"{secret}\""),
+            format!("Authorization: Bearer '{secret}'"),
+            format!("Authorization: Bearer ){secret}"),
+            format!("Authorization: ){secret}"),
+            format!("x-api-key: ){secret}"),
+            format!("Authorization: opaque_tok;Set-Cookie: session={secret};Path=/"),
+            format!("Authorization: opaque_tok,Cookie: session={secret}"),
+            format!("Authorization: opaque_tok|Cookie: session={secret}"),
+            format!("Authorization: opaque_tok\u{00a0}Cookie: session={secret}"),
         ],
     );
 
-    // The two opt-in lanes standalone: each one must clear its own shapes
+    // The opt-in lanes standalone: each one must clear its own shapes
     // without a sibling rule's help, so a lane that only works by riding the
     // chain cannot pass.
     assert_secret_absent(
@@ -380,6 +391,58 @@ fuzz_target!(|s: &str| {
             format!("a://{secret}@h"),
             format!("postgres://{secret}@db:5432/p"),
             format!("a://{secret}@h\nDETAIL:x@h"),
+        ],
+    );
+    // The strict auth-header lane must never let an opaque value survive:
+    // an unknown scheme word and a scheme-less value both mask whole, so a
+    // planted alnum secret cannot ride after `***`.
+    assert_secret_absent(
+        &secret,
+        RuleSet::AUTH_HEADERS_STRICT,
+        &[
+            format!("Authorization: {secret}"),
+            format!("Authorization=opaque_{secret}&x=1"),
+            format!("Authorization: UnknownScheme {secret}"),
+            format!("Proxy-Authorization: opaque_{secret}"),
+            format!("proxy_authorization: opaque_{secret}"),
+            format!("\"authorization\": \"{secret}\""),
+            format!("Authorization: Bearer {secret}"),
+            format!("Authorization: Bearer \"{secret}\""),
+            format!("Authorization: Digest \"{secret}\""),
+            format!("Authorization: Bearer '{secret}'"),
+            format!("Authorization: Bearer ){secret}"),
+            format!("Authorization: ){secret}"),
+        ],
+    );
+    // The strict bare-Bearer lane's uniform-shape predicate: a lowercase
+    // alnum run of any length clears it, and a nested scheme must not eat the
+    // inner token's position.
+    assert_secret_absent(
+        &secret,
+        RuleSet::BARE_BEARER_STRICT,
+        &[
+            format!("Bearer {secret}"),
+            format!("BEARER {secret}"),
+            format!("Bearer Bearer {secret}"),
+            format!("Bearer bEaReR {secret}"),
+            format!("curl -H 'Bearer {secret}'"),
+        ],
+    );
+    // The api-key header lane: every one of the six spellings, behind `:` or
+    // `=`, in a bare, quoted, and escaped frame.
+    assert_secret_absent(
+        &secret,
+        RuleSet::API_KEY_HEADERS,
+        &[
+            format!("x-api-key: {secret}"),
+            format!("x_api_key={secret}&next=1"),
+            format!("x-goog-api-key: {secret}"),
+            format!("x_goog_api_key={secret}"),
+            format!("api-key: {secret}"),
+            format!("api_key={secret}"),
+            format!("\"x-goog-api-key\": \"{secret}\""),
+            format!("curl -H 'x-api-key: {secret}' https://x"),
+            format!("x-api-key: ){secret}"),
         ],
     );
 
@@ -553,7 +616,7 @@ fuzz_target!(|s: &str| {
         scrub_log_text("HTTP://U:PW@H", RuleSet::ALL).as_ref(),
         "HTTP://***@H"
     );
-    // The two opt-in lanes' headline shapes and prose boundaries.
+    // The opt-in lanes' headline shapes and prose boundaries.
     assert_eq!(
         scrub_log_text("https://token@host", RuleSet::URI_USERINFO_FULL).as_ref(),
         "https://***@host"

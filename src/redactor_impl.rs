@@ -5893,7 +5893,7 @@ mod tests {
         assert_eq!(
             BuiltinRule::parse("log:all"),
             Some(BuiltinRule::LogPreset(fold_log(
-                &crate::scrub_impl::LOG_RULES_ALL_NAMES
+                crate::scrub_impl::LOG_RULES_ALL_NAMES
             )))
         );
         assert_eq!(
@@ -6265,7 +6265,7 @@ mod tests {
                 "log:default",
                 &crate::scrub_impl::LOG_RULES_DEFAULT_NAMES[..],
             ),
-            ("log:all", &crate::scrub_impl::LOG_RULES_ALL_NAMES[..]),
+            ("log:all", crate::scrub_impl::LOG_RULES_ALL_NAMES),
         ] {
             let family = compile(vec![rule(
                 "family",

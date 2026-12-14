@@ -701,6 +701,17 @@ fn every_log_rule_name_selects_the_canonical_rule() {
             "postgres://worker@db:5432/prod",
             "postgres://***@db:5432/prod",
         ),
+        (
+            "auth_headers_strict",
+            "Authorization: opaque_tok",
+            "Authorization: ***",
+        ),
+        ("bare_bearer_strict", "Bearer 1234567890", "Bearer ***"),
+        (
+            "api_key_headers",
+            "x-api-key: sk-live-123456",
+            "x-api-key: ***",
+        ),
     ];
     assert_eq!(
         cases.len(),
@@ -709,8 +720,10 @@ fn every_log_rule_name_selects_the_canonical_rule() {
     );
     let case_names: std::collections::BTreeSet<&str> =
         cases.iter().map(|&(name, _, _)| name).collect();
-    let expected_names: std::collections::BTreeSet<&str> =
-        tors::scrub_impl::LOG_RULES_ALL_NAMES.into_iter().collect();
+    let expected_names: std::collections::BTreeSet<&str> = tors::scrub_impl::LOG_RULES_ALL_NAMES
+        .iter()
+        .copied()
+        .collect();
     assert_eq!(case_names, expected_names);
     for (name, text, expected) in cases {
         let selection = format!(r#"["{name}"]"#);

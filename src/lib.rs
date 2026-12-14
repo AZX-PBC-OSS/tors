@@ -708,6 +708,14 @@ pub mod scan_impl;
 pub mod score_fusion_impl;
 #[cfg(feature = "redaction")]
 pub mod scrub_impl;
+// The closed HTTP authentication scheme table recognized by
+// `auth_headers_extended` and `auth_headers_strict` (default `auth_headers`
+// recognizes only `Bearer`, `Token`, and `Basic`), re-exported at the crate
+// root so a Rust consumer can classify an `Authorization` value exactly the
+// way the scrub does without importing the module that owns it. The module
+// path stays the definition; this is the stable top-level spelling.
+#[cfg(feature = "redaction")]
+pub use scrub_impl::AUTH_HEADER_SCHEMES;
 #[cfg(feature = "full")]
 pub mod search_impl;
 #[cfg(feature = "redaction")]
@@ -946,9 +954,9 @@ fn _tors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     // The `scrub_log_text` rule presets, same discipline: the published
     // names, so `rules=LOG_RULES_DEFAULT` selects the default set and
-    // `LOG_RULES_ALL` adds the six opt-in lanes: truncated PEM,
-    // full/passwordless userinfo, bare bearer, bare query credentials,
-    // and extended auth headers.
+    // `LOG_RULES_ALL` adds the nine opt-in lanes: truncated PEM,
+    // full/passwordless userinfo, bare and strict bare bearer, bare query
+    // credentials, the extended, strict, and api-key header grammars.
     m.add(
         "LOG_RULES_DEFAULT",
         pyo3::types::PyTuple::new(m.py(), scrub_impl::LOG_RULES_DEFAULT_NAMES)?,
@@ -956,6 +964,16 @@ fn _tors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
         "LOG_RULES_ALL",
         pyo3::types::PyTuple::new(m.py(), scrub_impl::LOG_RULES_ALL_NAMES)?,
+    )?;
+    // The closed HTTP authentication scheme table recognized by
+    // `auth_headers_extended` and `auth_headers_strict` (default `auth_headers`
+    // recognizes only `Bearer`, `Token`, and `Basic`), in the scanner's own
+    // longest-first order: the single source is
+    // `scrub_impl::AUTH_HEADER_SCHEMES`, so the export can never drift from
+    // the scanner (and the tests pin the literal against the Rust table).
+    m.add(
+        "AUTH_HEADER_SCHEMES",
+        pyo3::types::PyTuple::new(m.py(), scrub_impl::AUTH_HEADER_SCHEMES)?,
     )?;
     // The `scrub_pii` rule presets, the same discipline: the default set
     // (what `rules=None` selects) as the published tuple, the opt-in
