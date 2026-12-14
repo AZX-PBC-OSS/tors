@@ -73,6 +73,7 @@ mod string;
 
 pub use dumps::{dumps, py_float_repr};
 pub use streaming::StreamingRepairer;
+pub(crate) use strict::{StrictError, loads_strict_with_deadline};
 pub use strict::{loads_strict, raw_decode};
 
 /// The exact decimal expansion of an integral f64 (Python's unbounded
@@ -605,6 +606,10 @@ fn strict_fast_path(
     let meter = deadline.map(|(started, ms)| {
         let meter = DeadlineMeter::default();
         meter.set(started, ms);
+        // Force the first sampled clock read (matching Parser::set_deadline)
+        // so an already-expired budget raises TimeoutError consistently on
+        // both the fast path and the repair parser.
+        meter.force_check();
         meter
     });
     match strict::loads_strict_with_deadline(text, meter.as_ref()) {

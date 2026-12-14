@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import subprocess
 import sys
 import time
 from collections.abc import Callable
@@ -725,20 +726,57 @@ class TestRobustness:
             repair_json('{"a":[0],' + '["b":[0],' * 199 + "1]", skip_json_loads=True)
 
     def test_set_like_array_retries_stay_capped_without_rejecting_the_boundary(self) -> None:
-        # The retry is parser recursion distinct from the returned tree's
-        # container nesting. Preserve the admitted boundary, and prove the
-        # over-cap chain raises through the retry's own depth guard rather
-        # than growing the native stack unchecked.
+        # Nested empty/set-like objects spend one depth unit on `{` entry and
+        # one on the empty-object retry descent, so 100 nested levels are
+        # accepted (depth 200) and 101 raise the documented nesting ValueError.
         expected: Any = ["x"]
         for _ in range(99):
             expected = [expected]
-        raw = "{" * 100 + "'x'" + "}" * 100
-        assert repair_json_loads(raw, skip_json_loads=True) == expected
+        raw_ok = "{" * 100 + "'x'" + "}" * 100
+        assert repair_json_loads(raw_ok, skip_json_loads=True) == expected
 
+        raw_over = "{" * 101 + "'x'" + "}" * 101
         with pytest.raises(
             ValueError, match="Input nesting exceeds the supported parser recursion depth"
         ):
-            repair_json("{" * 200 + "'x'" + "}" * 200, skip_json_loads=True)
+            repair_json(raw_over, skip_json_loads=True)
+
+    def test_empty_object_array_retry_cycle_raises_instead_of_crashing(self) -> None:
+        # A right curly quote string containing `"}` followed by `:` cycles
+        # parse_array_items -> parse_object -> repair_empty_object_result ->
+        # parse_array at the same cursor position. Guarding the retry descent
+        # caps the cycle at MAX_NESTING instead of overflowing the native stack.
+        with pytest.raises(
+            ValueError, match="Input nesting exceeds the supported parser recursion depth"
+        ):
+            repair_json('[\u201d"}\u201d:', skip_json_loads=True)
+
+    def test_nested_llm_fence_blocks_raise_instead_of_crashing(self) -> None:
+        # Repeated `"```json` openers inside a container chain
+        # parse_json -> parse_string -> parse_json_llm_block -> parse_json.
+        # Run in a child process so any regression fails cleanly with a non-zero
+        # exit instead of terminating the pytest worker with SIGSEGV.
+        script = (
+            "import tors\n"
+            "payload = '[' + '\"```json' * 8000\n"
+            "expected = 'Input nesting exceeds the supported parser recursion depth.'\n"
+            "for name in ('repair_json', 'repair_json_loads', 'repair_json_diagnostics'):\n"
+            "    fn = getattr(tors, name)\n"
+            "    for skip in (False, True):\n"
+            "        try:\n"
+            "            fn(payload, skip_json_loads=skip)\n"
+            "        except ValueError as exc:\n"
+            "            assert expected in str(exc), f'{name} skip={skip}: {exc!r}'\n"
+            "        else:\n"
+            "            raise AssertionError(f'{name} skip={skip} did not raise ValueError')\n"
+        )
+        done = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert done.returncode == 0, f"returncode={done.returncode}\n{done.stdout}\n{done.stderr}"
 
     def test_buffer_edits_at_rewound_positions_still_repair_exactly(self) -> None:
         # The parser's edits are issued from the cursor, and a schema that
@@ -833,6 +871,7 @@ class TestRobustness:
             ("array_merge", lambda n: '{"a":[0],' + '["b":[0],' * n + "1]"),
             ("comma_merge", lambda n: '{"a":1}' + ', "k":1}' * n),
             ("strcolon_nest", lambda n: "[" + '"b": [' * n),
+            ("llm_fence_nest", lambda n: "[" + '"```json' * n),
             ("brace_nest", lambda n: '{"a":' * n),
             ("bracket_nest", lambda n: "[" * n),
             ("paren_nest", lambda n: "(" * n),
@@ -1366,10 +1405,10 @@ class TestRepairDeadline:
     speed-up, and a strict no-op when unset."""
 
     # Empty-object classification remains quadratic; duplicate-key splitting
-    # is now linear but still exercises the buffer-edit deadline path. (The
-    # escaped-object-key splice rescan and backslash-adjacent string scan are
-    # linear too, with wall-time guards below / in TestRobustness.)
-    _DUP_KEY = "[{" + '"a":1 "a":1 ' * 200_000 + "}]"
+    # is linear but still exercises the buffer-edit deadline path. Sized so
+    # unbounded execution (~750ms at n=800k) clears the 50ms budget by a wide
+    # multiple even on fast hosts while keeping the bounded abort quick.
+    _DUP_KEY = "[{" + '"a":1 "a":1 ' * 800_000 + "}]"
     _EMPTY_OBJ = "[" + "{ }" * 200_000 + "]"
 
     @pytest.mark.timing
@@ -1381,13 +1420,12 @@ class TestRepairDeadline:
     def test_a_pathological_input_is_bounded_by_the_deadline(self, raw: str) -> None:
         # A real bound: the abort lands well under 2s instead of completing
         # the parse. Load-robust spelling: min-of-3 pass-on-first-clean
-        # (tests/loop_harness.py) — the bounded abort lands in every sample
-        # when the deadline works, so the ceiling keeps its teeth; one
-        # scheduler hit on a single sample no longer fails the cell.
+        # (tests/loop_harness.py), so one scheduler hit on a single sample does
+        # not fail the cell.
 
         def fire() -> None:
             with pytest.raises(TimeoutError, match="deadline"):
-                repair_json(raw, deadline_ms=100)
+                repair_json(raw, deadline_ms=50)
 
         assert_bounded(fire, 2.0, samples=3, label="the deadline-bounded abort")
 
@@ -1525,6 +1563,17 @@ class TestRepairDeadline:
         with pytest.raises(TimeoutError, match=r"^repair_json deadline exceeded:"):
             repair_json(raw, skip_json_loads=skip_json_loads, deadline_ms=1)
 
+    @pytest.mark.parametrize("skip_json_loads", [False, True], ids=["fast-path", "repair-parser"])
+    @pytest.mark.parametrize("raw", ["[1, 2, 3]", '{"a": 1}'], ids=["array", "object"])
+    def test_an_already_expired_budget_raises_consistently_on_small_valid_json(
+        self, skip_json_loads: bool, raw: str
+    ) -> None:
+        # Both strict_fast_path and Parser::set_deadline force the first
+        # sampled clock read, so an already-expired budget raises TimeoutError
+        # consistently on both lanes even on a tiny valid container.
+        with pytest.raises(TimeoutError, match=r"^repair_json deadline exceeded:"):
+            repair_json(raw, skip_json_loads=skip_json_loads, deadline_ms=_EXPIRED_DEADLINE_MS)
+
     @pytest.mark.parametrize(
         ("raw", "label"),
         [
@@ -1605,16 +1654,45 @@ class TestRepairDeadline:
                 raw, schema={"type": "array"}, salvage=True, deadline_ms=_EXPIRED_DEADLINE_MS
             )
 
+    def test_double_serialized_valid_container_honors_the_deadline(self) -> None:
+        # Schema string-container unwrapping (salvage=False) uses the metered
+        # strict parser rather than an unmetered loads_strict pass: a generous
+        # budget unwraps identically to unbounded, and an expired budget raises
+        # TimeoutError. (The mid-unwrap attribution without fast-path help is
+        # also pinned deterministically in src/json_schema_impl.rs.)
+        arr_schema: dict[str, Any] = {
+            "type": "object",
+            "properties": {"payload": {"type": "array"}},
+            "required": ["payload"],
+        }
+        arr_inner = "[" + ",".join("0" for _ in range(50_000)) + "]"
+        arr_raw = json.dumps({"payload": arr_inner})
+        assert repair_json_loads(
+            arr_raw, schema=arr_schema, deadline_ms=_GENEROUS_DEADLINE_MS
+        ) == {"payload": [0] * 50_000}
+        with pytest.raises(TimeoutError, match=r"^repair_json_loads deadline exceeded:"):
+            repair_json_loads(arr_raw, schema=arr_schema, deadline_ms=_EXPIRED_DEADLINE_MS)
+
+        obj_schema: dict[str, Any] = {
+            "type": "object",
+            "properties": {"payload": {"type": "object"}},
+            "required": ["payload"],
+        }
+        obj_inner = "{" + ",".join(f'"k{i}":{i}' for i in range(20_000)) + "}"
+        obj_raw = json.dumps({"payload": obj_inner})
+        with pytest.raises(TimeoutError, match=r"^repair_json_loads deadline exceeded:"):
+            repair_json_loads(obj_raw, schema=obj_schema, deadline_ms=_EXPIRED_DEADLINE_MS)
+
     @pytest.mark.timing
     def test_salvage_unwrap_nested_repair_inherits_the_deadline(self) -> None:
         # The salvage unwrap of a double-serialized container inherits the
-        # caller's deadline clock, so a nested repair of a large payload
-        # aborts at the budget instead of running the inner pass to
-        # completion first. Measured here: ~0.7s unbounded at n=400k, ~0.1s
-        # with a 100ms budget (the abort lands just past the budget, not at
-        # the end of the nested parse).
-        nested = "[{" + '"a":1 "a":1 ' * 400_000 + "}]"
-        raw = '{"payload": ' + '"' + nested.replace('\\', '\\\\').replace('"', '\\"') + '"}'
+        # caller's deadline clock, so a nested repair of a quadratic payload
+        # aborts at the budget instead of running the inner pass to completion.
+        # The outer strict parse of this 75 KB string takes < 1ms, the
+        # unmetered nested empty-object repair takes ~10s+ (far past the 1.5s
+        # ceiling), and the metered abort lands near the 100ms budget.
+        nested = "[" + "{ }" * 25_000 + "]"
+        raw = '{"payload": "' + nested + '"}'
         schema: dict[str, Any] = {
             "type": "object",
             "properties": {"payload": {"type": "object"}},
@@ -1625,9 +1703,6 @@ class TestRepairDeadline:
             with pytest.raises(TimeoutError):
                 repair_json_loads(raw, schema=schema, salvage=True, deadline_ms=100)
 
-        # The bounded abort lands just past the 100ms budget; 1.5s clears
-        # that with a wide margin either way. min-of-3 pass-on-first-clean
-        # (tests/loop_harness.py).
         assert_bounded(fire, 1.5, samples=3, label="the nested salvage unwrap")
 
     @pytest.mark.timing
@@ -1642,15 +1717,11 @@ class TestRepairDeadline:
     def test_the_salvage_unwrap_escape_is_bounded_in_all_spellings(
         self, name: str, call
     ) -> None:
-        # The same escape through the other two spellings (all three route
-        # through repair(), so the shared-clock fix covers them; pinned
-        # spellings-by-spellings so a per-spelling fast path cannot reintroduce
-        # a leaky config). The payload is sized so the unbounded work clears
-        # the budget several times over (measured ~0.7s at n=400k), keeping
-        # the abort's assertion inside the deadline contract rather than on
-        # the machine's speed.
-        nested = "[{" + '"a":1 "a":1 ' * 400_000 + "}]"
-        raw = '{"payload": ' + '"' + nested.replace('\\', '\\\\').replace('"', '\\"') + '"}'
+        # Same nested-clock inheritance check across all three public spellings
+        # using the quadratic empty-object payload (~10s+ unmetered vs ~100ms
+        # bounded), so dropping the inherited clock fails the 1.5s ceiling.
+        nested = "[" + "{ }" * 25_000 + "]"
+        raw = '{"payload": "' + nested + '"}'
         schema: dict[str, Any] = {
             "type": "object",
             "properties": {"payload": {"type": "object"}},
@@ -2123,12 +2194,12 @@ class TestRepairDeadline:
         assert_bounded(fire, 0.5, samples=3, label="the date prenormalize walk's abort")
 
     def test_completed_schema_work_past_the_budget_is_returned(self) -> None:
-        # The soft-semantics contract on the schema path: work that
-        # COMPLETES past an expired budget still returns its answer (the
-        # deadline stops further work, it does not nullify done work). A
-        # 10k-property schema burns the 1ms budget compiling/walking, but
-        # the sampled-call count stays under the 256 period, so no clock
-        # read ever fires and the fast path returns the valid value.
+        # Soft-sampling behavior on the schema fast path: work that finishes
+        # before any sampled clock check observes expiry returns its answer.
+        # Compiling the 10k-property schema burns the 1ms budget before the
+        # repairer clock is armed, and parsing "{}" plus validating it hits no
+        # sampled clock read (staying under the 256-call period), so the valid
+        # value is returned.
         schema: dict[str, Any] = {
             "type": "object",
             "properties": {f"p{i:06}": {"type": "integer"} for i in range(10_000)},

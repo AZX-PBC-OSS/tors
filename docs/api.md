@@ -5290,6 +5290,10 @@ differential suite pins everything else to json-repair==0.64.2:
   recursion depth.")` at 200 nested containers, where upstream raises an
   uncaught `RecursionError` at roughly its own recursion limit: the same
   failure normalized into the error catalog at a lower, pinned threshold.
+  Nested empty or set-like objects that trigger an empty-object retry (for
+  example `{{... 'x' ...}}`) spend one depth unit on `{` entry and one on the
+  retry descent, so 100 nested retried objects are accepted and 101 raise the
+  same `ValueError`.
 - **Shared-reference schemas**: the schema walk visits every path, so a
   schema built from shared references (48 nested shared lists, depth 48)
   would expand exponentially; the walk caps container visits at the canon

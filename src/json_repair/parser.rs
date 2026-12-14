@@ -119,12 +119,13 @@ pub(crate) struct Parser<'a> {
     /// The schema layer, attached for schema-guided parsing (None for plain
     /// repairs). Returned to `repair()` afterwards via `take_repairer`.
     pub(crate) schema_repairer: Option<SchemaRepairer>,
-    /// Container-nesting depth for the MAX_NESTING guard: parse_json's `{`
-    /// and `[` branches increment on entry and decrement on their way out,
-    /// as do the two continuation recursions: complete_object_parse's
-    /// comma-merge and merge_object_array_continuation's array-merge
-    /// (object.rs), so structural nesting and either kind of continuation
-    /// chain compete for one shared MAX_NESTING budget. Exceeding the cap
+    /// Container-nesting depth for the MAX_NESTING guard: parse_json's `{`,
+    /// `[`, and `(` branches increment on entry and decrement on their way
+    /// out, as do the continuation recursions (complete_object_parse's
+    /// comma-merge and merge_object_array_continuation's array-merge),
+    /// empty-object retries (repair_empty_object_result in object.rs), and
+    /// nested LLM-fence blocks (parse_json_llm_block in string.rs), so every
+    /// recursive descent shares one MAX_NESTING budget. Exceeding the cap
     /// raises the recursion-depth ValueError (upstream hits Python's
     /// RecursionError at a comparable depth; tors normalizes it: see
     /// mod.rs's docs).

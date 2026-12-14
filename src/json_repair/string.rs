@@ -578,7 +578,14 @@ impl Parser<'_> {
             // plain equality, exactly upstream's slice check).
             if self.s.starts_with_at(closer, &['`', '`', '`']) {
                 self.index += 7; // Move past ```json
-                return self.parse_json(None, "$", true, false).map(Some);
+                // Charge the nested parse against the shared recursion cap so
+                // repeated fenced openers cannot chain
+                // parse_json -> parse_string -> parse_json_llm_block -> parse_json
+                // into an unbounded native stack growth.
+                self.enter_depth()?;
+                let parsed = self.parse_json(None, "$", true, false);
+                self.leave_depth();
+                return parsed.map(Some);
             }
         }
         Ok(None)

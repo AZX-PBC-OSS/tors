@@ -801,10 +801,14 @@ impl Parser<'_> {
             let end_index = (self.index + 1).min(self.s.len());
             self.splice_range(start_index - 1, end_index, &normalized_object);
             self.index = start_index;
-            // Every descent into a sibling parse is depth-charged (see the
-            // audit note in `array.rs`): this reparse re-enters the object
-            // grammar at the rewound cursor, so it spends one nesting unit
-            // like any other container descent.
+            // Charge every empty-object retry against the shared recursion
+            // budget: parse_array_items -> parse_object is deliberately
+            // unguarded (see array.rs), so guarding these retries breaks the
+            // parse_array_items -> parse_object -> repair_empty_object_result
+            // -> parse_array cycle and caps native stack depth at MAX_NESTING.
+            // Nested empty/set-like objects spend one unit for `{` and one for
+            // the retry, giving an exact 100-level admitted boundary (101
+            // raises).
             self.enter_depth()?;
             self.ctx_push(Ctx::ObjectKey);
             let repaired = self.parse_object(schema, path);
