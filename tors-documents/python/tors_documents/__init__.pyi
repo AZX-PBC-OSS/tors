@@ -3016,7 +3016,7 @@ class PdfDocument:
     the document (a malformed ``/Encrypt`` dictionary reaches the same
     refusal). A wrong password raises a plain ``ValueError`` without ``.kind``.
 
-    A budgeted read (``max_pages=``) that refuses raises the same plain
+    A read refused by the caller's ``max_pages=`` ceiling raises the same plain
     ``ValueError`` its standalone twin does, carrying
     ``.kind == "page_limit_exceeded"``.
     """

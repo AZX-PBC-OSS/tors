@@ -10725,8 +10725,8 @@ fn document_error(py: Python<'_>, err: DocumentError) -> PyResult<PyErr> {
 /// class is a context manager (`with PdfDocument.open(...) as doc:`) whose
 /// `__exit__` closes and returns `None`.
 ///
-/// A budgeted read (`max_pages=`) that refuses raises its standalone twin's
-/// plain `ValueError` carrying `.kind = "page_limit_exceeded"`.
+/// A read refused by the caller's `max_pages=` ceiling raises its standalone
+/// twin's plain `ValueError` carrying `.kind = "page_limit_exceeded"`.
 ///
 /// Concurrency: the class holds the handle behind a `Mutex<Option<Arc<...>>>`.
 /// Readers briefly clone the `Arc` and never hold the lock across a read;

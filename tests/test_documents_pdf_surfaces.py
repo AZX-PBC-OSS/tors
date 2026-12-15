@@ -1748,8 +1748,7 @@ def _assert_page_limit_refusal(
     ), refusal
     assert "Invalid PDF" not in str(refusal), refusal
     assert getattr(refusal, "kind", None) == "page_limit_exceeded", refusal
-    assert not hasattr(refusal, "count"), refusal
-    assert not hasattr(refusal, "limit"), refusal
+    assert vars(refusal) == {"kind": "page_limit_exceeded"}, refusal
 
 
 def _assert_untagged(refusal: BaseException) -> None:

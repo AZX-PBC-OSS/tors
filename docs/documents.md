@@ -168,9 +168,10 @@ carry the same tag; the multi-format entries (`to_markdown`, `to_text`, and the
 generic `page_geometry`/`page_layout`/`page_tables`/`page_images`/
 `page_text_chars` probes) do not.
 
-A `max_pages=` refusal is classified the same way: a plain `ValueError`
-carrying `.kind == "page_limit_exceeded"`, so a caller can tell the caller's
-own page budget from every other refusal without matching the message:
+A refusal from the caller's `max_pages=` ceiling is classified the same way:
+a plain `ValueError` carrying `.kind == "page_limit_exceeded"`, so a caller
+can tell their own page budget from every other refusal without matching the
+message:
 
 ```python
 import tors.documents

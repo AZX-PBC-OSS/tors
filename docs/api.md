@@ -11738,7 +11738,7 @@ gates).
 |---|---|
 | `OSError` | the file is missing or unreadable (IO): a missing path is `FileNotFoundError`, a directory `IsADirectoryError` on Linux (the matched subclass, errno text in the message) |
 | `TypeError` | neither `path` nor `data=` was passed; a non-str `path=` (`to_markdown(123)` names `path`, never os.fspath's bare error); a bare `bytes`/`bytearray`/`memoryview` passed in `path=` (`path must be a str or os.PathLike, not <type> (pass data=... for raw bytes)` across every path-taking function, while an `os.PathLike` whose `__fspath__` returns `bytes` keeps working); a non-bytes `data=` (the refusal names the type only, never the value's content or a heap address, the `password=` doctrine); a wrong-typed `pages=` entry (a bool, float, or str where a 0-based int belongs); a non-str `backend=` (a bool, int, float, or bytes: `b"anydoc"` is a str-shaped value of the wrong type, not a lane name); a non-int `max_bytes=` (a bool, str, or float; a bool would launder through an int extraction as 1, so the type is refused first); a non-int `max_pages=` (same rule); a non-str `password=`; argument-contract failures are raised under the GIL, with option errors on capability-probing surfaces following the bounded detached probe |
-| `ValueError` | an unknown `format=` name; content and extension both fail to name a format; a `backend=`+format pair the forced engine cannot read; on the PDF-only family, and on `page_geometry`/`page_layout`/`page_tables`/`page_images`/`page_text_chars` for pdf and the office families, `backend="anydoc"`: a capability refusal (not a format one: PDF+anydoc converts) naming the per-page surface the call needs and the `to_markdown`/`to_text` pair that is anydoc's whole PDF surface, raised ahead of option parsing and the authoritative read when the format probe resolves the row; an unresolved late ZIP defers that capability decision to the full read; on `page_layout`/`page_tables`/`page_images`/`page_text_chars`, a `pages=` selection on a non-PDF (PDF-only: a page index cannot name a section); on `page_layout`/`page_geometry`, a `max_pages=` ceiling on a non-PDF (the same grounds, and refused on every non-PDF row before its engine runs); an invalid `pages=` selection; a malformed document; an encrypted PDF without its `password=` (every entry fails closed: the door check raises at open, and on the direct PDF lane that refusal carries `.kind == "encrypted"` per the `password=` paragraph below; the one documented carve-out is `pdf_security`, which REPORTS the locked state instead of raising, per its own section below); an input over `max_bytes=` (an explicit budget binds every lane, the PDF-only family included, checked before the authoritative read or copy (after the bounded probe on capability-probing surfaces); under the default the metered anydoc, office_oxide, HTML, msg, and odf lanes refuse during the read at the 32 MiB ceiling, and the pdf lane reads under the 512 MiB backstop); a non-regular `path=`: a FIFO, device, or socket is a typed refusal naming `path` and the kind, before open(2) can block (directories keep their `OSError` above); a NUL byte inside `path=` (CPython's own `open("a\0b")` convention, naming `path`) |
+| `ValueError` | an unknown `format=` name; content and extension both fail to name a format; a `backend=`+format pair the forced engine cannot read; on the PDF-only family, and on `page_geometry`/`page_layout`/`page_tables`/`page_images`/`page_text_chars` for pdf and the office families, `backend="anydoc"`: a capability refusal (not a format one: PDF+anydoc converts) naming the per-page surface the call needs and the `to_markdown`/`to_text` pair that is anydoc's whole PDF surface, raised ahead of option parsing and the authoritative read when the format probe resolves the row; an unresolved late ZIP defers that capability decision to the full read; on `page_layout`/`page_tables`/`page_images`/`page_text_chars`, a `pages=` selection on a non-PDF (PDF-only: a page index cannot name a section); on `page_layout`/`page_geometry`, a `max_pages=` ceiling on a non-PDF (the same grounds, and refused on every non-PDF row before its engine runs); a PDF over the caller's `max_pages=` ceiling, carrying `.kind == "page_limit_exceeded"` (the classification note under this table); an invalid `pages=` selection; a malformed document; an encrypted PDF without its `password=` (every entry fails closed: the door check raises at open, and on the direct PDF lane that refusal carries `.kind == "encrypted"` per the `password=` paragraph below; the one documented carve-out is `pdf_security`, which REPORTS the locked state instead of raising, per its own section below); an input over `max_bytes=` (an explicit budget binds every lane, the PDF-only family included, checked before the authoritative read or copy (after the bounded probe on capability-probing surfaces); under the default the metered anydoc, office_oxide, HTML, msg, and odf lanes refuse during the read at the 32 MiB ceiling, and the pdf lane reads under the 512 MiB backstop); a non-regular `path=`: a FIFO, device, or socket is a typed refusal naming `path` and the kind, before open(2) can block (directories keep their `OSError` above); a NUL byte inside `path=` (CPython's own `open("a\0b")` convention, naming `path`) |
 | `NeedsOcrError` (a `ValueError` subclass) | the anydoc backend hit a PDF with scanned/image-only pages: route the document to an OCR stage |
 
 **Format resolution order**: a mislabeled or extensionless file (a temp-file download,
@@ -13089,8 +13089,8 @@ text or re-reading the bytes; a wrong password is the separate "did not
 unlock" refusal, with no `.kind`. The tag classifies the encryption gate and
 does not promise that a password unlocks the document (a malformed `/Encrypt`
 dictionary reaches the same refusal). The seven raising standalone `pdf_*`
-probes and the async twin below carry the same tag. A budgeted read
-(`max_pages=`) that refuses raises its standalone twin's plain `ValueError`
+probes and the async twin below carry the same tag. A read refused by the
+caller's `max_pages=` ceiling raises its standalone twin's plain `ValueError`
 carrying `.kind == "page_limit_exceeded"`. `backend="anydoc"` is
 refused before any work runs (this surface needs the per-page engine anydoc's
 PDF lane does not expose).
@@ -13421,7 +13421,7 @@ and it is strictly PDF-only: a non-PDF format raises `ValueError`
 runs, including on the no-geometry zero-read formats such as an explicit
 `format="html"` or `format="msg"`. An over-limit PDF raises a plain
 `ValueError` (`PDF extraction count N exceeds the max_pages ceiling of M`)
-carrying `.kind == "page_limit_exceeded"`
+carrying `.kind == "page_limit_exceeded"`,
 before the first page's box is read; the PDF-only applicability refusal above
 stays untagged.
 
@@ -13513,7 +13513,7 @@ parallel to the NORMALIZED selection, and every entry carries its
 byte-pinned ones `to_markdown` raises). **`max_pages=`** is a pre-inspection
 ceiling on that normalized selection's length: an over-limit call raises a
 plain `ValueError` (`PDF extraction count N exceeds the max_pages ceiling of
-M`) carrying `.kind == "page_limit_exceeded"`
+M`) carrying `.kind == "page_limit_exceeded"`,
 before any page is read, so it is refused even when the first
 selected page is damaged. It is strictly PDF-only, refused on every other row
 before the engine dispatch exactly as `pages=` is (that applicability refusal
@@ -15102,7 +15102,7 @@ loop. The tagged encryption refusal crosses the hop unchanged:
 `AsyncPdfDocument.open`, `open_pdf`, and the direct `aio.pdf_*` probes raise the
 same plain `ValueError` with `.kind == "encrypted"` as their sync spellings, so
 `getattr(exc, "kind", None) == "encrypted"` reads the same on both lanes. A
-budgeted `max_pages=` read that refuses carries `.kind ==
+read refused by the caller's `max_pages=` ceiling carries `.kind ==
 "page_limit_exceeded"` across the hop too.
 
 **Cancellation semantics**: `asyncio.to_thread` cannot cancel the native work, and a

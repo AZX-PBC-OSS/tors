@@ -1489,8 +1489,7 @@ class TestMalformedPageTreesAndMaxPages:
             assert "Invalid PDF" not in str(raised.value)
             assert type(raised.value) is ValueError
             assert getattr(raised.value, "kind", None) == "page_limit_exceeded"
-            assert not hasattr(raised.value, "count")
-            assert not hasattr(raised.value, "limit")
+            assert vars(raised.value) == {"kind": "page_limit_exceeded"}
 
     def test_max_pages_counts_the_normalized_selection(self) -> None:
         """With ``pages=`` the ceiling bounds the normalized selection, not
