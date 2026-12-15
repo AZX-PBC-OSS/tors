@@ -65,9 +65,9 @@ evasion-folding pair
 the whole folded output, plus the O(text) offset maps beside it), the
 bounds reporters `word_bounds`/`sentence_bounds` (their marshalling band at
 whole-file sizes is the list shape's own; see performance.md) and
-`grapheme_bounds` (its list is built in `GIL_YIELD_CHUNK` batches with the GIL
-released between them, so a whole-file return keeps the loop at heartbeat
-granularity; the caller-side teardown of a dropped list is in performance.md),
+`grapheme_bounds` (its list is built in 4,096-span batches with the GIL
+released between them, keeping the loop responsive while the list is built; the
+caller-side teardown of a dropped list is in performance.md),
 and the O(n)
 document-scale counters and SimHash fingerprinters (`word_count`,
 `sentence_count`, `grapheme_count`, `simhash64`, `simhash128`). Thread dispatch costs on the order of

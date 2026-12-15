@@ -68,6 +68,8 @@ use unicode_segmentation::UnicodeSegmentation;
 /// ASCII text. GB3 (`\r\n`) is the only multi-codepoint grapheme cluster in
 /// ASCII, so every position is a boundary except between `\r` and `\n`.
 ///
+/// Caller must pass `pos <= bytes.len()`; larger indices panic.
+///
 /// Shared by the whole-ASCII fast paths in this module and in
 /// [`crate::truncate_impl`], so the GB3 answer is written once: the
 /// exhaustive ASCII pair oracle in `truncate_impl`'s tests pins it against
@@ -93,26 +95,22 @@ pub fn grapheme_count(text: &str) -> usize {
 /// entry per cluster, so `grapheme_bounds(text).len() == grapheme_count(text)` for
 /// every input.
 ///
-/// Pure-ASCII text takes the GB3 shortcut instead of the table walk: one
-/// byte is one codepoint there, so an O(1) byte comparison answers each
-/// offset and no segmentation state is carried. The shortcut costs nothing
-/// and removes the state machine entirely. At whole-file sizes the bounds
-/// vector's own writes dominate the call, so what the shortcut saves is
-/// host-sensitive there; the `prose` and `crlf` `grapheme_bounds` cells in
-/// `benches/text.rs` are the reference.
-/// Every other text accumulates each cluster's codepoint length in one pass
-/// (each codepoint is counted exactly once across all clusters, so the total
-/// work stays O(text)).
+/// Pure-ASCII text takes the GB3 shortcut (one byte per codepoint, only `\r\n`
+/// joins) and reserves `bytes.len()` directly because the cluster count is
+/// bounded in `[bytes.len() / 2, bytes.len()]`, avoiding exponential growth
+/// overshoot. At whole-file sizes the bounds vector's own writes dominate the
+/// call, so the `prose` and `crlf` `grapheme_bounds` cells in `benches/text.rs`
+/// are the throughput reference.
 ///
-/// Both paths reserve up front and cap the reservation at 1<<20 tuples
-/// (16 MiB): an uncapped reservation is a multiple of the input's byte size
-/// on text that clusters densely, while the cap costs ordinary inputs
-/// nothing and leaves anything past it to the standard exponential growth
-/// every un-reserved `Vec` pays.
+/// Every other text walks `text.graphemes(true)` and accumulates each cluster's
+/// codepoint length in one pass (each codepoint is counted once across all
+/// clusters, keeping the total work O(text)). That path reserves
+/// `(text.len() / 2).min(1 << 20)` tuples (16 MiB cap) so a single-cluster
+/// combining-mark flood cannot over-reserve.
 pub fn grapheme_bounds(text: &str) -> Vec<(usize, usize)> {
     if text.is_ascii() {
         let bytes = text.as_bytes();
-        let mut bounds = Vec::with_capacity(bytes.len().min(1 << 20));
+        let mut bounds = Vec::with_capacity(bytes.len());
         let mut start = 0usize;
         for end in 1..=bytes.len() {
             if is_ascii_grapheme_boundary(bytes, end) {

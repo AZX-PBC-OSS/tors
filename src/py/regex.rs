@@ -29,7 +29,7 @@ use crate::py::_borrow::{
     UsizeFloor, borrow_str_surrogate_safe, detached_try_transform_surrogate_safe,
     extract_optional_usize_with_kind, extract_usize_with_kind,
 };
-use crate::py::spans_to_list;
+use crate::py::slice_to_list;
 use crate::regex_impl::{self, CompiledRegex as RegexCore, RegexError, RegexOptions};
 
 /// The pattern shown in a `__repr__` before truncation, in characters.
@@ -208,7 +208,7 @@ impl CompiledRegex {
     /// exists, rather than materializing an unbounded list.
     ///
     /// GIL model: the whole scan under one `py.detach`; the list is built by
-    /// the shared `spans_to_list` marshalling (one 2-tuple of ints per span,
+    /// the shared `slice_to_list` marshalling (one 2-tuple of ints per span,
     /// in `GIL_YIELD_CHUNK`-sized batches on large lists) so a large match
     /// list leaves a co-resident loop schedulable.
     #[pyo3(signature = (text, *, start = 0, max_matches = 100_000))]
@@ -224,7 +224,7 @@ impl CompiledRegex {
         let spans = py
             .detach(|| core.find_spans(view.text(), start, max_matches))
             .map_err(|err| regex_into_pyerr(py, err))?;
-        spans_to_list(py, &spans)
+        slice_to_list(py, &spans)
     }
 
     /// `cr.replace_all(text, replacement, *, max_matches=100_000)`: every

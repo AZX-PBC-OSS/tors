@@ -505,8 +505,9 @@
 //! The grapheme-bounds surface (`grapheme_bounds`/`grapheme_bounds_iter`)
 //! adds no residue class: it is the `word_bounds` list/iterator pair applied
 //! to the extended grapheme clusters, with one detached core pass, the shared
-//! GIL-yielding `spans_to_list` marshalling that `CompiledRegex.find_spans`
-//! already used, and the shared `EagerIter` streaming answer. The sibling
+//! GIL-yielding `slice_to_list` marshalling shared with
+//! `CompiledRegex.find_spans` and `FoldedText`, and the shared `EagerIter`
+//! streaming answer. The sibling
 //! bounds list APIs keep their plain `Vec` return unchanged. Clusters are
 //! denser than word segments on the same text, so the list shape's
 //! O(clusters) tuple construction is the larger of the two, and

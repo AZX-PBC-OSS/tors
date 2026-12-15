@@ -4,7 +4,7 @@ use pyo3::types::{PyList, PyString};
 
 use crate::EagerIter;
 use crate::py::eager_iter_class;
-use crate::py::spans_to_list;
+use crate::py::slice_to_list;
 use crate::segmentation_impl;
 
 /// `tors.grapheme_count`: the number of UAX #29 extended grapheme clusters
@@ -33,7 +33,7 @@ pub fn grapheme_count(py: Python<'_>, text: &str) -> usize {
 /// cited per case.
 ///
 /// GIL model: the whole scan under `py.detach`, then the shared
-/// `spans_to_list` marshalling (one 2-tuple of ints per cluster, GIL-yielding
+/// `slice_to_list` marshalling (one 2-tuple of ints per cluster, GIL-yielding
 /// in `GIL_YIELD_CHUNK`-sized batches on large lists). Clusters are denser
 /// than word segments on the same text, so this list shape's GIL-held
 /// residue is the segmentation family's largest; `grapheme_bounds_iter` is
@@ -41,7 +41,7 @@ pub fn grapheme_count(py: Python<'_>, text: &str) -> usize {
 #[pyfunction]
 pub fn grapheme_bounds(py: Python<'_>, text: &str) -> PyResult<Py<PyList>> {
     let bounds = py.detach(|| segmentation_impl::grapheme_bounds(text));
-    spans_to_list(py, &bounds)
+    slice_to_list(py, &bounds)
 }
 
 eager_iter_class! {

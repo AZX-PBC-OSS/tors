@@ -217,6 +217,10 @@ _GRAPHEME_CASES: list[tuple[str, list[tuple[int, int]]]] = [
     ("cafe" + _COMBINING_ACUTE, [(0, 1), (1, 2), (2, 3), (3, 5)]),
 ]
 
+_GRAPHEME_CASE_IDS = [
+    f"{t[:12]!a}" if len(t) <= 12 else f"{t[:6]!a}...{len(t)}" for t, _ in _GRAPHEME_CASES
+]
+
 
 class TestHandDerivedTable:
     @pytest.mark.parametrize(
@@ -361,16 +365,14 @@ class TestStructuralProperties:
 class TestGraphemeBounds:
     """The list API over UAX #29 extended grapheme clusters: the rule-cited
     table, then the structural promises any conforming segmenter makes over
-    arbitrary text (monotonic, contiguous, covering ``[0, len]``, byte-exact
-    round-trip), the ``grapheme_count`` parity (one span per cluster), and the
-    marshalled return shape."""
+    arbitrary text (monotonic, contiguous, covering ``[0, len]``,
+    codepoint-exact round-trip), the ``grapheme_count`` parity (one span per
+    cluster), and the marshalled return shape."""
 
     @pytest.mark.parametrize(
         ("text", "bounds"),
         _GRAPHEME_CASES,
-        ids=[
-            f"{t[:12]!a}" if len(t) <= 12 else f"{t[:6]!a}...{len(t)}" for t, _ in _GRAPHEME_CASES
-        ],
+        ids=_GRAPHEME_CASE_IDS,
     )
     def test_matches_the_uax29_derived_table(
         self, text: str, bounds: list[tuple[int, int]]
@@ -393,6 +395,7 @@ class TestGraphemeBounds:
         assert all(isinstance(span, tuple) and len(span) == 2 for span in bounds)
         assert all(isinstance(index, int) for span in bounds for index in span)
 
+    # GIL_YIELD_CHUNK (4096), +1, and 2*chunk+1 in src/py/mod.rs.
     @pytest.mark.parametrize("count", [4096, 4097, 8193])
     def test_spans_are_exact_across_chunked_marshalling_boundaries(self, count: int) -> None:
         """The bounded list return marshals in fixed-size batches and yields
@@ -407,10 +410,10 @@ class TestGraphemeBounds:
     @given(st.text(alphabet=st.characters(exclude_categories=("Cn", "Cs")), max_size=48))
     @settings(max_examples=400)
     def test_bounds_are_contiguous_covering_and_round_trip(self, text: str) -> None:
-        """The structural promise that makes the offsets API trustworthy:
-        every cluster is non-empty, adjacent spans touch, the spans cover
-        exactly ``[0, len(text)]``, and joining the slices reproduces the
-        input, so ``text[start:end]`` really is the cluster."""
+        """The structural invariants for grapheme spans: every span is
+        non-empty, adjacent spans touch, the spans cover ``[0, len(text))``,
+        joining ``text[start:end]`` reproduces ``text``, and each sliced span
+        is a single extended grapheme cluster."""
         bounds = grapheme_bounds(text)
         assert all(start < end for start, end in bounds)
         assert all(bounds[i][1] == bounds[i + 1][0] for i in range(len(bounds) - 1))
@@ -418,6 +421,7 @@ class TestGraphemeBounds:
             assert bounds[0][0] == 0
             assert bounds[-1][1] == len(text)
         assert "".join(text[start:end] for start, end in bounds) == text
+        assert all(grapheme_count(text[start:end]) == 1 for start, end in bounds)
 
     @given(st.text(alphabet=st.characters(exclude_categories=("Cn", "Cs")), max_size=48))
     @settings(max_examples=400)
@@ -441,7 +445,7 @@ class TestGraphemeBoundsIter:
     @pytest.mark.parametrize(
         ("text", "bounds"),
         _GRAPHEME_CASES,
-        ids=[f"case{i}" for i in range(len(_GRAPHEME_CASES))],
+        ids=_GRAPHEME_CASE_IDS,
     )
     def test_yields_the_list_apis_exact_sequence_on_every_tricky_row(
         self, text: str, bounds: list[tuple[int, int]]

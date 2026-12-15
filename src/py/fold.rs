@@ -36,7 +36,7 @@ use crate::py::_borrow::{
     extract_optional_usize_with_kind, quoted_names,
 };
 use crate::py::_limit::with_refused_kind;
-use crate::py::GIL_YIELD_CHUNK;
+use crate::py::{GIL_YIELD_CHUNK, slice_to_list};
 use crate::redactor_error::RedactorErrorKind;
 
 /// The `mode=` parameter's closed set for `strip_invisible`.
@@ -134,7 +134,7 @@ impl FoldedText {
         let Some(origins) = self.origins.as_deref() else {
             return Ok(None);
         };
-        offsets_to_list(py, origins).map(Some)
+        slice_to_list(py, origins).map(Some)
     }
 
     /// Per folded character, one past the last original character it covers
@@ -146,26 +146,8 @@ impl FoldedText {
         let Some(origin_ends) = self.origin_ends.as_deref() else {
             return Ok(None);
         };
-        offsets_to_list(py, origin_ends).map(Some)
+        slice_to_list(py, origin_ends).map(Some)
     }
-}
-
-/// Marshal one offset vector as a fresh list, yielding the GIL across chunks
-/// on multi-million-entry maps.
-fn offsets_to_list(py: Python<'_>, offsets: &[usize]) -> PyResult<Py<PyList>> {
-    if offsets.len() <= GIL_YIELD_CHUNK {
-        return Ok(PyList::new(py, offsets)?.unbind());
-    }
-    let list = PyList::empty(py);
-    for (idx, chunk) in offsets.chunks(GIL_YIELD_CHUNK).enumerate() {
-        if idx > 0 {
-            py.detach(std::thread::yield_now);
-        }
-        for &offset in chunk {
-            list.append(offset)?;
-        }
-    }
-    Ok(list.unbind())
 }
 
 /// `tors.has_visible_ink(text)`: does `text` hold a scalar that renders as
