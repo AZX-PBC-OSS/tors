@@ -559,15 +559,15 @@ asyncio.run(_consume_handle_aio())
 structure: tors.documents.DocumentStructure = tors.documents.document_structure(
     data=page, max_cell_chars=None
 )
-assert isinstance(structure.payload, tors.documents.HtmlStructure)
-if isinstance(structure.payload, tors.documents.XlsxStructure):
-    unreadable_parts: list[str] = structure.payload.unreadable_parts
+structure_payload = structure.payload
+if isinstance(structure_payload, tors.documents.XlsxStructure):
+    unreadable_parts: list[str] = structure_payload.unreadable_parts
     assert unreadable_parts == []
-    assert structure.payload.text_truncated
-    assert not structure.payload.number_format_omitted
-    for defined_name in structure.payload.defined_names:
+    assert structure_payload.text_truncated
+    assert not structure_payload.number_format_omitted
+    for defined_name in structure_payload.defined_names:
         assert not defined_name.text_truncated
-    for sheet in structure.payload.sheets:
+    for sheet in structure_payload.sheets:
         dropped: int = sheet.formulas_dropped
         comments_cut: bool = sheet.comments_truncated
         sheet_damage: str | None = sheet.damage
@@ -583,8 +583,8 @@ if isinstance(structure.payload, tors.documents.XlsxStructure):
             assert serial is None and format_id is None and format_code is None
             assert cell.value_truncated
             assert not cell.formula_truncated
-if isinstance(structure.payload, tors.documents.PptxStructure):
-    pptx_payload: tors.documents.PptxStructure = structure.payload
+elif isinstance(structure_payload, tors.documents.PptxStructure):
+    pptx_payload: tors.documents.PptxStructure = structure_payload
     pptx_slides: list[tors.documents.PptxSlide] = pptx_payload.slides
     assert pptx_slides == [] and not pptx_payload.has_macros
     assert pptx_payload.unreadable_parts == []
@@ -637,6 +637,79 @@ if isinstance(structure.payload, tors.documents.PptxStructure):
         for note in slide.notes:
             note_text: str = note.text
             assert isinstance(note_text, str)
+elif isinstance(structure_payload, tors.documents.OdtStructure):
+    odt_payload: tors.documents.OdtStructure = structure_payload
+    odt_blocks: list[tors.documents.OdfBlock] = odt_payload.blocks
+    assert odt_blocks == []
+    assert odt_payload.footnotes == []
+    assert odt_payload.endnotes == []
+    assert odt_payload.comments == []
+    assert odt_payload.unreadable_parts == []
+    assert not odt_payload.entries_truncated and not odt_payload.text_truncated
+    for odf_block in odt_blocks:
+        block_kind: str = odf_block.kind
+        assert block_kind in {
+            "heading",
+            "paragraph",
+            "list",
+            "list_item",
+            "table",
+            "frame",
+            "group",
+        }
+        block_level: int | None = odf_block.level
+        assert block_level is None or block_level >= 0
+        assert odf_block.style_name is None or isinstance(odf_block.style_name, str)
+        for odf_link in odf_block.links:
+            assert odf_link.href is None or isinstance(odf_link.href, str)
+            assert odf_link.title is None or isinstance(odf_link.title, str)
+        for odf_image in odf_block.images:
+            assert odf_image.name is None or isinstance(odf_image.name, str)
+        if odf_block.table is not None:
+            odf_table: tors.documents.OdfTable = odf_block.table
+            assert odf_table.rows >= 0 and odf_table.cols >= 0
+            for odf_cell in odf_table.cells:
+                odf_cell_text: str = odf_cell.text
+                assert len(odf_cell_text) >= 0
+                odf_value: bool | float | str | None = odf_cell.value
+                assert odf_value is None or isinstance(odf_value, (bool, float, str))
+                assert odf_cell.row_span >= 1 and odf_cell.col_span >= 1
+elif isinstance(structure_payload, tors.documents.OdsStructure):
+    ods_payload: tors.documents.OdsStructure = structure_payload
+    ods_sheets: list[tors.documents.OdfTable] = ods_payload.sheets
+    assert ods_sheets == []
+    assert ods_payload.unreadable_parts == []
+    assert not ods_payload.entries_truncated and not ods_payload.text_truncated
+    for odf_sheet in ods_sheets:
+        assert odf_sheet.header_rows >= 0
+        for odf_cell in odf_sheet.cells:
+            assert odf_cell.covered is False
+            assert odf_cell.formula_truncated is False
+elif isinstance(structure_payload, tors.documents.OdpStructure):
+    odp_payload: tors.documents.OdpStructure = structure_payload
+    odp_slides: list[tors.documents.OdpSlide] = odp_payload.slides
+    assert odp_slides == []
+    assert odp_payload.unreadable_parts == []
+    assert not odp_payload.entries_truncated and not odp_payload.text_truncated
+    for odp_slide in odp_slides:
+        assert odp_slide.index >= 0
+        assert odp_slide.name is None or isinstance(odp_slide.name, str)
+        for slide_block in odp_slide.blocks:
+            assert slide_block.kind in {
+                "heading",
+                "paragraph",
+                "list",
+                "list_item",
+                "table",
+                "frame",
+                "group",
+            }
+        for note_block in odp_slide.notes:
+            assert isinstance(note_block.text, str)
+        for comment_block in odp_slide.comments:
+            assert isinstance(comment_block.text, str)
+else:
+    assert isinstance(structure_payload, tors.documents.HtmlStructure)
 
 
 async def _consume_aio() -> None:
@@ -804,6 +877,9 @@ msg_payload: (
     tors.documents.DocxStructure
     | tors.documents.XlsxStructure
     | tors.documents.PptxStructure
+    | tors.documents.OdtStructure
+    | tors.documents.OdsStructure
+    | tors.documents.OdpStructure
     | tors.documents.HtmlStructure
     | tors.documents.MsgStructure
 ) = msg_report.payload

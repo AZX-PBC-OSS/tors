@@ -315,9 +315,9 @@ pub(super) fn structure_of(name: &str, bytes: &[u8]) -> StructureReport {
 
 #[test]
 fn the_structure_capability_table_is_total() {
-    // Every kind × every backend: the third table's totality, asserted
-    // as the function's own shape. Served rows: docx/xlsx (office legs)
-    // and html (auto only); everything else refuses on every backend.
+    // Every kind × every backend: the third table's totality, including
+    // each served row's forced-backend refusal, asserted as the function's
+    // own shape.
     for backend in [Backend::Auto, Backend::Oxide, Backend::Anydoc] {
         match structure_engine(Kind::Docx, backend, b"PK") {
             Ok(StructureLane::Docx) => assert!(backend != Backend::Anydoc),
@@ -395,14 +395,7 @@ fn the_structure_capability_table_is_total() {
             }
             other => panic!("msg x {backend:?}: {other:?}"),
         }
-        for kind in [
-            Kind::Rtf,
-            Kind::Odt,
-            Kind::Ods,
-            Kind::Odp,
-            Kind::Epub,
-            Kind::Csv,
-        ] {
+        for kind in [Kind::Rtf, Kind::Epub, Kind::Csv] {
             match structure_engine(kind, backend, b"") {
                 Err(DocumentError::Convert(what)) => {
                     assert!(
@@ -411,6 +404,41 @@ fn the_structure_capability_table_is_total() {
                     );
                     // never "unreadable": the format converts fine
                     assert!(what.contains("converts fine"), "{what}");
+                }
+                other => panic!("{kind:?} x {backend:?}: {other:?}"),
+            }
+        }
+        // The ODF lane is this crate's own reader: auto serves it, oxide is
+        // conversion's UnsupportedBackend refusal, and anydoc is a capability
+        // refusal because anydoc's ODF lane is markdown conversion only.
+        for (kind, lane) in [
+            (Kind::Odt, StructureLane::Odt),
+            (Kind::Ods, StructureLane::Ods),
+            (Kind::Odp, StructureLane::Odp),
+        ] {
+            match structure_engine(kind, backend, b"") {
+                Ok(served) => {
+                    assert_eq!(backend, Backend::Auto, "{kind:?}");
+                    assert_eq!(served, lane, "{kind:?}");
+                }
+                Err(DocumentError::UnsupportedBackend {
+                    format,
+                    backend: refused,
+                }) => {
+                    assert_eq!(backend, Backend::Oxide, "{kind:?}");
+                    assert_eq!(format, kind.name(), "{kind:?}");
+                    assert_eq!(refused, "oxide", "{kind:?}");
+                }
+                Err(DocumentError::Convert(what)) => {
+                    assert_eq!(backend, Backend::Anydoc, "{kind:?}");
+                    assert!(
+                        what.contains(&format!(
+                            "backend \"anydoc\" cannot serve document_structure for {}",
+                            kind.name()
+                        )),
+                        "{what}"
+                    );
+                    assert!(what.contains("use backend='auto' here"), "{what}");
                 }
                 other => panic!("{kind:?} x {backend:?}: {other:?}"),
             }
@@ -482,7 +510,8 @@ fn the_structure_refusal_order_is_pinned() {
     )
     .unwrap_err();
     assert!(
-        err.to_string().contains("max_cell_chars serves xlsx only"),
+        err.to_string()
+            .contains("max_cell_chars serves xlsx and ods only"),
         "{err}"
     );
     assert!(err.to_string().contains("html"), "{err}");
@@ -495,7 +524,8 @@ fn the_structure_refusal_order_is_pinned() {
     )
     .unwrap_err();
     assert!(
-        err.to_string().contains("max_cell_chars serves xlsx only"),
+        err.to_string()
+            .contains("max_cell_chars serves xlsx and ods only"),
         "{err}"
     );
     // (pdf, anydoc): the format-level pdf refusal, never an
@@ -539,7 +569,7 @@ fn the_structure_probe_refuses_from_the_name_alone() {
     // pin). The refused anydoc-only families answer from the name too.
     for (format, needle) in [
         ("pdf", "cannot serve pdf"),
-        ("odt", "no structure surface exists for odt"),
+        ("rtf", "no structure surface exists for rtf"),
         ("doc", "converter-internal IR"),
     ] {
         let err = probe_structure_capability(b"", None, Some(format), Backend::Auto)

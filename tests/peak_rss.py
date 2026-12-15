@@ -42,7 +42,10 @@ def _peak_kib():
                     return int(line.split()[1]), "VmHWM"
     except OSError:
         pass
-    import resource
+    try:
+        import resource
+    except ImportError:
+        return 0, "unavailable"
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, "ru_maxrss"
 """
 

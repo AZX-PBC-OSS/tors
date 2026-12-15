@@ -344,15 +344,17 @@ crc32fast = { version = "1.5", optional = true }
 # the `documents` graph), and gating behind `documents` keeps lean/WASM builds
 # free of it.
 unicode-properties = { version = "0.1.5", default-features = false, features = ["general-category"], optional = true }
-# The macro detector's OOXML metadata walk (`src/documents_impl/macros.rs`):
-# `[Content_Types].xml` and relationship parts are streamed with quick-xml's
-# event reader, which rejects a DTD or an entity only a DTD could resolve
-# instead of expanding it. Already locked in every documents lockfile through
-# office_oxide 0.1.17 and pdf_oxide (both on 0.42.0), so this direct edge adds
-# no package; `default-features = false` requests only the event reader on this
-# edge (Cargo feature unification with `office_oxide` and `pdf_oxide` still
-# enables `default`, `serialize`, and `serde` in the `documents` graph). MIT OR
-# Apache-2.0, inside `deny.toml`'s allowlist unchanged.
+# The macro detector's OOXML/ODF metadata walk (`src/documents_impl/macros.rs`)
+# and the streaming ODF structure reader (`src/documents_impl/odf.rs`):
+# `[Content_Types].xml`, relationship parts, `META-INF/manifest.xml`, and ODF
+# `content.xml` are streamed with quick-xml's event reader, which rejects a DTD
+# or an entity only a DTD could resolve instead of expanding it. Already locked
+# in every documents lockfile through office_oxide 0.1.17 and pdf_oxide (both
+# on 0.42.0), so this direct edge adds no package; `default-features = false`
+# requests only the event reader on this edge (Cargo feature unification with
+# `office_oxide` and `pdf_oxide` still enables `default`, `serialize`, and
+# `serde` in the `documents` graph). MIT OR Apache-2.0, inside `deny.toml`'s
+# allowlist unchanged.
 quick-xml = { version = "0.42", default-features = false, optional = true }
 
 [features]
@@ -473,8 +475,9 @@ documents = [
     "dep:chardetng",
     "dep:jiff",
     "dep:unicode-properties",
-    # The macro detector's OOXML metadata walk: quick-xml's streaming event
-    # reader over `[Content_Types].xml` and the relationship parts.
+    # The macro detector's metadata walk and the streaming ODF structure reader:
+    # quick-xml's event reader over `[Content_Types].xml`, relationship parts,
+    # `META-INF/manifest.xml`, and ODF `content.xml`.
     "dep:quick-xml",
 ]
 

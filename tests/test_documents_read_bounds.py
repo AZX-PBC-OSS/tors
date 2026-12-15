@@ -295,6 +295,20 @@ def _fat_stored_odt() -> bytes:
     return raw
 
 
+def _fat_stored_epub() -> bytes:
+    """Build a >32 MiB stored EPUB whose ZIP central directory sits far past
+    the 64 KiB sniff prefix (the structure-refusal late-directory fixture)."""
+    filler = b"<p>epub filler paragraph</p>" * 1_500_000
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as archive:
+        archive.writestr("mimetype", "application/epub+zip")
+        archive.writestr("META-INF/container.xml", b"<container/>")
+        archive.writestr("OEBPS/ch1.xhtml", filler)
+    raw = buffer.getvalue()
+    assert len(raw) > _METERED_CEILING, f"fixture only {len(raw)} bytes"
+    return raw
+
+
 # --- 1. Metered 32 MiB ceiling boundaries ------------------------------------
 
 
@@ -615,19 +629,19 @@ class TestProvisionalLaneSniffing:
         assert page_geometry(data=raw, backend="anydoc") == [None]
         assert page_geometry(str(path), backend="anydoc") == [None]
 
-    def test_large_late_odt_reaches_its_structure_refusal_not_the_read_ceiling(
+    def test_large_late_epub_reaches_its_structure_refusal_not_the_read_ceiling(
         self, tmp_path: Path
     ) -> None:
         """The structure capability refusal also survives a late directory.
 
-        ODT has no structure surface, but its resolved-format refusal must not
+        EPUB has no structure surface, but its resolved-format refusal must not
         be masked by the provisional 32 MiB read ceiling when named `.pdf`.
         """
-        raw = _fat_stored_odt()
+        raw = _fat_stored_epub()
         path = tmp_path / "large.pdf"
         path.write_bytes(raw)
 
-        with pytest.raises(ValueError, match="document_structure cannot serve odt"):
+        with pytest.raises(ValueError, match="document_structure cannot serve epub"):
             document_structure(str(path))
 
 

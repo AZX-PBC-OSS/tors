@@ -70,6 +70,9 @@ else:
         HtmlStructure,
         ImageBox,
         MsgStructure,
+        OdpStructure,
+        OdsStructure,
+        OdtStructure,
         PageClassification,
         PageLayout,
         PageTables,
@@ -803,6 +806,44 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
         "PptxLink": ["text", "href", "anchor", "tooltip"],
         "PptxImage": ["relationship_id", "file_ext", "link_target"],
         "PptxComment": ["author", "text"],
+        "OdtStructure": [
+            "blocks",
+            "footnotes",
+            "endnotes",
+            "comments",
+            "unreadable_parts",
+            "entries_truncated",
+            "text_truncated",
+        ],
+        "OdsStructure": [
+            "sheets",
+            "unreadable_parts",
+            "entries_truncated",
+            "text_truncated",
+        ],
+        "OdpStructure": [
+            "slides",
+            "unreadable_parts",
+            "entries_truncated",
+            "text_truncated",
+        ],
+        "OdpSlide": ["index", "name", "blocks", "notes", "comments"],
+        "OdfBlock": ["kind", "text", "level", "style_name", "table", "links", "images"],
+        "OdfTable": ["name", "rows", "cols", "header_rows", "cells"],
+        "OdfCell": [
+            "row",
+            "col",
+            "value",
+            "text",
+            "formula",
+            "row_span",
+            "col_span",
+            "covered",
+            "value_truncated",
+            "formula_truncated",
+        ],
+        "OdfLink": ["text", "href", "title"],
+        "OdfImage": ["href", "name", "alt_text"],
         "XlsxStructure": [
             "sheets",
             "chartsheets",
@@ -937,6 +978,9 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
         generate_docx_structure,
         generate_html_structure,
         generate_msg_structure,
+        generate_odp_structure,
+        generate_ods_structure,
+        generate_odt_structure,
         generate_pptx_structure,
         generate_xlsx_shared_text,
         generate_xlsx_structure,
@@ -948,8 +992,14 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
     html = document_structure(data=generate_html_structure()).payload
     msg = document_structure(data=generate_msg_structure()).payload
     pptx = document_structure(data=generate_pptx_structure()).payload
+    odt = document_structure(data=generate_odt_structure()).payload
+    ods = document_structure(data=generate_ods_structure()).payload
+    odp = document_structure(data=generate_odp_structure()).payload
     assert isinstance(msg, MsgStructure), "the .msg fixture serves the msg payload"
     assert isinstance(pptx, PptxStructure), "the pptx fixture serves the pptx payload"
+    assert isinstance(odt, OdtStructure), "the odt fixture serves the odt payload"
+    assert isinstance(ods, OdsStructure), "the ods fixture serves the ods payload"
+    assert isinstance(odp, OdpStructure), "the odp fixture serves the odp payload"
     live_classes = {
         "DocumentStructure": DocumentStructure,
         "DocxStructure": DocxStructure,
@@ -974,6 +1024,15 @@ def test_document_structure_classes_carry_exactly_the_field_lists() -> None:
         "PptxCell": type(pptx.slides[0].shapes[4].table.cells[0]),
         "PptxLink": type(pptx.slides[0].shapes[1].paragraphs[2].links[0]),
         "PptxImage": type(pptx.slides[0].shapes[3].image),
+        "OdtStructure": OdtStructure,
+        "OdsStructure": OdsStructure,
+        "OdpStructure": OdpStructure,
+        "OdpSlide": type(odp.slides[0]),
+        "OdfBlock": type(odt.blocks[0]),
+        "OdfTable": type(ods.sheets[0]),
+        "OdfCell": type(ods.sheets[0].cells[0]),
+        "OdfLink": type(next(block.links[0] for block in odt.blocks if block.links)),
+        "OdfImage": type(next(block.images[0] for block in odt.blocks if block.images)),
     }
     for name, fields in field_lists.items():
         live_class = live_classes.get(name)

@@ -1,10 +1,11 @@
 """Contract suite for ``tors.documents.document_structure`` and its typed
 per-format payloads (``DocxStructure``, ``XlsxStructure``, ``PptxStructure``,
-``HtmlStructure``).
+``OdtStructure``, ``OdsStructure``, ``OdpStructure``, ``HtmlStructure``,
+``MsgStructure``).
 
-Exercises the raw-layer structure extraction contract across DOCX, XLSX, PPTX,
-and HTML: headings, lists, links, images, tables, sections, slides and shapes,
-XLSX temporal decoding
+Exercises the structure extraction contract across DOCX, XLSX, PPTX, ODF
+(odt/ods/odp), HTML, and MSG: headings, lists, links, images, tables,
+sections, slides and shapes, XLSX temporal decoding
 and number-format provenance, per-field ``max_cell_chars`` and cumulative text
 budgets, entry-cap boundaries, salvage/damage reporting, refusal ordering,
 async parity, and GIL-release responsiveness.
@@ -23,12 +24,18 @@ from pathlib import Path
 import pytest
 
 from documents import (
+    _ODT_OFFICE,
+    _ODT_TEXT,
     ENGINES_CORPUS,
     HTML_FRAGMENT_DOCUMENT,
+    RICH_LINK_LABEL,
+    SLIDE1_BODY,
+    SLIDE1_TITLE,
     STRUCTURE_H1,
     STRUCTURE_H2,
     STRUCTURE_LINK_URL,
     MsgBuilder,
+    _odf_bytes,
     _xlsx_package,
     _xlsx_temporal_package,
     generate_docx_blocks,
@@ -42,6 +49,9 @@ from documents import (
     generate_html_shared_leaves,
     generate_html_structure,
     generate_msg_structure,
+    generate_odp_structure,
+    generate_ods_structure,
+    generate_odt_structure,
     generate_pptx_structure,
     generate_xlsx_cells,
     generate_xlsx_chart,
@@ -73,6 +83,9 @@ else:
         DocxCell,
         DocxStructure,
         HtmlStructure,
+        OdpStructure,
+        OdsStructure,
+        OdtStructure,
         PptxStructure,
         XlsxStructure,
         document_structure,
@@ -89,8 +102,8 @@ def _xlsx_worksheet(rows: str) -> str:
 
 
 class TestDocumentStructure:
-    """The structure surface's contract: one report, one payload, three
-    per-format shapes from the raw layers, and ordered refusal families.
+    """The structure surface's contract: one report, one format-typed
+    payload, and ordered refusal families.
     The fixtures are tests/documents.py's structure generators (never the
     pinned engines corpus: the raw readers need parts the conversion lane
     never looks at)."""
@@ -540,9 +553,11 @@ class TestDocumentStructure:
         for non_xlsx in (
             generate_docx_structure(),
             generate_pptx_structure(),
+            generate_odt_structure(),
+            generate_odp_structure(),
             generate_html_structure(),
         ):
-            with pytest.raises(ValueError, match="max_cell_chars serves xlsx only"):
+            with pytest.raises(ValueError, match="max_cell_chars serves xlsx and ods only"):
                 document_structure(data=non_xlsx, max_cell_chars=10)
         # the option refusals are sequenced after the capability refusal
         with pytest.raises(ValueError, match="cannot serve pdf"):
@@ -571,7 +586,7 @@ class TestDocumentStructure:
             handle.truncate(33 * 1024 * 1024)
 
         for format_name in ("docx", None):
-            with pytest.raises(ValueError, match="max_cell_chars serves xlsx only"):
+            with pytest.raises(ValueError, match="max_cell_chars serves xlsx and ods only"):
                 document_structure(path=str(path), format=format_name, max_cell_chars=10)
 
     def test_xlsx_shared_string_fanout_is_bounded_by_the_text_budget(self) -> None:
@@ -1693,6 +1708,222 @@ class TestDocumentStructure:
         assert [note.text for note in intro.notes] == ["speaker cue"]
         assert [(c.author, c.text) for c in intro.comments] == [("Alice", "first remark")]
 
+    def test_odt_payload_pins(self) -> None:
+        """The odt payload over the structure fixture: the heading and its
+        style name, the space run, the titled hyperlink, the nested list
+        depths, the footnote/endnote/comment bodies, the frame's image
+        metadata, and the table grid."""
+        report = document_structure(data=generate_odt_structure())
+        assert report.format == "odt"
+        assert isinstance(report.payload, OdtStructure)
+        odt = report.payload
+        assert odt.entries_truncated is False
+        assert odt.text_truncated is False
+        assert odt.unreadable_parts == []
+
+        blocks = odt.blocks
+        assert blocks[0].kind == "heading"
+        assert blocks[0].text == STRUCTURE_H1
+        assert blocks[0].level == 1
+        assert blocks[0].style_name == "Heading_20_1"
+        assert blocks[1].text == "Alpha   Beta\tGamma\nDelta"
+        assert blocks[2].text.startswith("See the ")
+        assert len(blocks[2].links) == 1
+        assert blocks[2].links[0].text == RICH_LINK_LABEL
+        assert blocks[2].links[0].href == STRUCTURE_LINK_URL
+        assert blocks[2].links[0].title == "the guide"
+
+        kinds = {(block.kind, block.level, block.text) for block in blocks}
+        assert ("list", 0, "") in kinds
+        assert ("list_item", 0, "first") in kinds
+        assert ("list_item", 0, "second") in kinds
+        assert ("list", 1, "") in kinds
+        assert ("list_item", 1, "nested") in kinds
+
+        assert [block.text for block in odt.footnotes] == ["the footnote"]
+        assert [block.text for block in odt.endnotes] == ["the endnote"]
+        assert [block.text for block in odt.comments] == ["the comment"]
+
+        frame = next(block for block in blocks if block.kind == "frame")
+        assert [(image.href, image.name, image.alt_text) for image in frame.images] == [
+            ("Pictures/chart.png", "Chart 1", "torque chart")
+        ]
+
+        table = next(block.table for block in blocks if block.table is not None)
+        assert (table.name, table.rows, table.cols, table.header_rows) == ("units", 2, 2, 1)
+        cells = table.cells
+        assert [(cell.row, cell.col, cell.text) for cell in cells] == [
+            (0, 0, "Unit"),
+            (0, 1, "Status"),
+            (1, 0, "T-101"),
+            (1, 1, "healthy"),
+        ]
+        assert cells[0].value == "Unit"
+
+        # Direct leaf structural equality across distinct reads (never pointer identity).
+        second_odt = document_structure(data=generate_odt_structure()).payload
+        assert isinstance(second_odt, OdtStructure)
+        second_frame = next(block for block in second_odt.blocks if block.kind == "frame")
+        second_table = next(block.table for block in second_odt.blocks if block.table is not None)
+        assert blocks[2].links[0] == second_odt.blocks[2].links[0]
+        assert blocks[2].links[0] is not second_odt.blocks[2].links[0]
+        assert frame.images[0] == second_frame.images[0]
+        assert frame.images[0] is not second_frame.images[0]
+        assert cells[0] == second_table.cells[0]
+        assert cells[0] is not second_table.cells[0]
+        assert cells[0] != cells[1]
+
+    def test_odt_table_cell_links_and_images_attach_to_table_block(self) -> None:
+        """Hyperlinks and inline images inside ODT table cells attach to the
+        owning table block in row-major order, and nested frames inside cells
+        follow the table block in document preorder."""
+        content = (
+            '<?xml version="1.0"?>'
+            f'<office:document-content xmlns:office="{_ODT_OFFICE}"'
+            f' xmlns:text="{_ODT_TEXT}"'
+            ' xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"'
+            ' xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"'
+            ' xmlns:xlink="http://www.w3.org/1999/xlink">'
+            '<office:body><office:text><table:table table:name="refs">'
+            "<table:table-row>"
+            '<table:table-cell office:value-type="string"><text:p>'
+            '<text:a xlink:href="https://example.com/a" xlink:title="ref a">first</text:a>'
+            '<draw:frame draw:name="nested"><draw:text-box><text:p>inside</text:p>'
+            "</draw:text-box></draw:frame></text:p></table:table-cell>"
+            '<table:table-cell><text:p><draw:image xlink:href="Pictures/i.png"/>'
+            "</text:p></table:table-cell>"
+            "</table:table-row></table:table></office:text></office:body>"
+            "</office:document-content>"
+        )
+        package = _odf_bytes(
+            "application/vnd.oasis.opendocument.text",
+            [("content.xml", content.encode("utf-8"))],
+        )
+        odt = document_structure(data=package, format="odt").payload
+        assert isinstance(odt, OdtStructure)
+        assert [block.kind for block in odt.blocks] == ["table", "frame"]
+        table_block = odt.blocks[0]
+        assert [(link.text, link.href, link.title) for link in table_block.links] == [
+            ("first", "https://example.com/a", "ref a")
+        ]
+        assert [(img.href, img.name, img.alt_text) for img in table_block.images] == [
+            ("Pictures/i.png", None, None)
+        ]
+        assert odt.blocks[1].text == "inside"
+
+    def test_ods_payload_pins(self) -> None:
+        """The ods payload over the structure fixture: typed values as the
+        file states them, a formula, a span with its covered continuation,
+        and a grid extent the trailing empty filler repeats never grow."""
+        report = document_structure(data=generate_ods_structure())
+        assert report.format == "ods"
+        assert isinstance(report.payload, OdsStructure)
+        ods = report.payload
+        assert ods.entries_truncated is False
+        assert ods.text_truncated is False
+        assert len(ods.sheets) == 1
+        sheet = ods.sheets[0]
+        assert (sheet.name, sheet.rows, sheet.cols, sheet.header_rows) == (
+            "units",
+            4,
+            3,
+            1,
+        )
+        values = {(cell.row, cell.col): (cell.value, cell.text) for cell in sheet.cells}
+        assert values[(0, 0)] == ("Unit", "Unit")
+        assert values[(1, 0)] == ("T-101", "T-101")
+        assert values[(1, 1)] == (12.5, "12.5")
+        assert values[(2, 0)] == (True, "TRUE")
+        assert values[(2, 1)] == ("2026-01-02", "2026-01-02")
+        formula = next(cell for cell in sheet.cells if cell.formula is not None)
+        assert formula.formula == "of:=SUM([.B2:.B2])"
+        spanning = next(cell for cell in sheet.cells if cell.col_span == 2)
+        assert (spanning.row, spanning.col) == (3, 1)
+        assert spanning.text == "span\tcol\nnext"
+        assert spanning.value == "span\tcol\nnext"
+        covered = next(cell for cell in sheet.cells if cell.covered)
+        assert (covered.row, covered.col) == (3, 2)
+        assert covered.value is None
+        assert spanning != covered
+
+    def test_odp_payload_pins(self) -> None:
+        """The odp payload over the structure fixture: page order and names,
+        frame blocks, joined text-box paragraphs, speaker notes, and the
+        slide comment."""
+        report = document_structure(data=generate_odp_structure())
+        assert report.format == "odp"
+        assert isinstance(report.payload, OdpStructure)
+        odp = report.payload
+        assert odp.entries_truncated is False
+        assert odp.text_truncated is False
+        assert [slide.index for slide in odp.slides] == [0, 1]
+        intro = odp.slides[0]
+        assert intro.name == "Intro"
+        assert [block.kind for block in intro.blocks] == ["frame", "frame"]
+        assert intro.blocks[0].text == SLIDE1_TITLE
+        assert intro.blocks[1].text == "\n".join(SLIDE1_BODY)
+        assert [block.text for block in intro.notes] == ["speaker cue"]
+        assert [block.text for block in intro.comments] == ["slide comment"]
+        assert odp.slides[1].name == "Closing"
+
+    def test_ods_max_cell_chars_caps_the_value_not_the_prose(self) -> None:
+        """The widened knob on ods uses the XLSX semantics: the typed value
+        is capped on a scalar boundary, the cell's prose text is untouched,
+        and the payload reports the loss."""
+        ods = document_structure(data=generate_ods_structure(), max_cell_chars=2).payload
+        cell = next(cell for cell in ods.sheets[0].cells if cell.text == "T-101")
+        assert (cell.value, cell.value_truncated) == ("T-", True)
+        assert cell.text == "T-101"
+        assert ods.text_truncated is True
+        assert ods.entries_truncated is False
+        formula = next(cell for cell in ods.sheets[0].cells if cell.formula is not None)
+        assert (formula.formula, formula.formula_truncated) == ("of", True)
+
+    def test_the_odf_body_and_manifest_laws(self) -> None:
+        """A mismatched body refuses by name; an encryption-data manifest
+        refuses fail-closed; a corrupt manifest is reported only when the
+        plaintext content parsed cleanly."""
+        ods = generate_ods_structure()
+        with pytest.raises(ValueError, match="carries an office:spreadsheet body") as raised:
+            document_structure(data=ods, format="odt")
+        assert "resolved format is odt" in str(raised.value)
+
+        content = (
+            '<?xml version="1.0"?>'
+            f'<office:document-content xmlns:office="{_ODT_OFFICE}"'
+            f' xmlns:text="{_ODT_TEXT}"><office:body><office:text>'
+            "<text:p>secret</text:p></office:text></office:body>"
+            "</office:document-content>"
+        )
+        manifest = (
+            '<?xml version="1.0"?>'
+            '<manifest:manifest xmlns:manifest='
+            '"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0">'
+            '<manifest:file-entry manifest:full-path="content.xml">'
+            '<manifest:encryption-data/></manifest:file-entry></manifest:manifest>'
+        )
+        package = _odf_bytes(
+            "application/vnd.oasis.opendocument.text",
+            [
+                ("content.xml", content.encode("utf-8")),
+                ("META-INF/manifest.xml", manifest.encode("utf-8")),
+            ],
+        )
+        with pytest.raises(ValueError, match="manifest:encryption-data"):
+            document_structure(data=package, format="odt")
+
+        corrupt = _odf_bytes(
+            "application/vnd.oasis.opendocument.text",
+            [
+                ("content.xml", content.encode("utf-8")),
+                ("META-INF/manifest.xml", b"<manifest:manifest"),
+            ],
+        )
+        odt = document_structure(data=corrupt, format="odt").payload
+        assert [block.text for block in odt.blocks] == ["secret"]
+        assert len(odt.unreadable_parts) == 1
+        assert odt.unreadable_parts[0].startswith("META-INF/manifest.xml:")
+
     def test_pptx_payload_is_value_equal_across_reads(self) -> None:
         """The pptx payload is deterministic: two reads compare equal while
         their nested objects are distinct wrappers (the shared-view contract's
@@ -1732,6 +1963,26 @@ class TestDocumentStructure:
         table = next(shape.table for shape in payload.slides[0].shapes if shape.table)
         assert table.cells[0].text == "cell"
         assert [note.text for note in payload.slides[0].notes] == ["seed note"]
+
+    def test_the_odf_fuzz_seeds_carry_parseable_documents(self) -> None:
+        """The committed ODF fuzz seeds are framed the same 6 bytes and really
+        parse into their payloads: a seed that stopped being an ODF document
+        would silently leave the fuzz lane's ODF contract unexercised."""
+        for name, bucket, cls in (
+            ("odt_structure", 9, OdtStructure),
+            ("ods_structure", 10, OdsStructure),
+            ("odp_structure", 11, OdpStructure),
+        ):
+            seed = (
+                Path(__file__).resolve().parent.parent
+                / "fuzz/seeds/documents_nonpdf"
+                / name
+            ).read_bytes()
+            selector, ceiling = struct.unpack("<IH", seed[:6])
+            assert (selector * 16) >> 32 == bucket, name
+            assert ceiling == len(seed) - 6, name
+            payload = document_structure(data=seed[6:]).payload
+            assert isinstance(payload, cls), name
 
     # --- the html payload -------------------------------------------------
 
@@ -1881,9 +2132,6 @@ class TestDocumentStructure:
             "doc": "converter-internal IR (no raw layer)",
             "ppt": "converter-internal IR (no raw layer)",
             "rtf": "no structure surface exists for rtf",
-            "odt": "no structure surface exists for odt",
-            "ods": "no structure surface exists for ods",
-            "odp": "no structure surface exists for odp",
             "epub": "no structure surface exists for epub",
             "csv": "no structure surface exists for csv",
         }
@@ -1894,10 +2142,10 @@ class TestDocumentStructure:
             assert message.startswith(f"document_structure cannot serve {format_name}"), message
             assert needle in message, message
             assert "unreadable" not in message, message
-        # the format converts fine: the ODF/epub/csv rows say so
+        # the format converts fine: the rtf/epub/csv rows say so
         with pytest.raises(ValueError, match="converts fine") as raised:
-            document_structure(data=b"junk", format="odt")
-        assert "cannot serve odt" in str(raised.value)
+            document_structure(data=b"junk", format="rtf")
+        assert "cannot serve rtf" in str(raised.value)
 
     def test_the_ole_container_refuses_with_the_union_message(self) -> None:
         """The Excel kind's OLE container: a legacy xls workbook OR an
@@ -1980,6 +2228,29 @@ class TestDocumentStructure:
             document_structure(data=generate_xlsx_structure(), backend="anydoc")
         with pytest.raises(ValueError, match="cannot serve document_structure for pptx"):
             document_structure(data=generate_pptx_structure(), backend="anydoc")
+        # odt/ods/odp are served by this crate's own reader on auto only:
+        # oxide is conversion's UnsupportedBackend refusal, while anydoc is a
+        # capability refusal because anydoc serves ODF markdown conversion only.
+        for name, data in (
+            ("odt", generate_odt_structure()),
+            ("ods", generate_ods_structure()),
+            ("odp", generate_odp_structure()),
+        ):
+            report = document_structure(data=data)
+            assert report.format == name
+            with pytest.raises(ValueError) as raised:
+                document_structure(data=data, backend="oxide")
+            assert str(raised.value) == (
+                f'backend "oxide" cannot read format "{name}": use backend=\'auto\''
+            ), str(raised.value)
+            with pytest.raises(ValueError) as raised:
+                document_structure(data=data, backend="anydoc")
+            assert str(raised.value) == (
+                f'backend "anydoc" cannot serve document_structure for {name}: '
+                "no structure surface for that backend (its ODF lane is "
+                "whole-document markdown; ODF structure is served by this "
+                "crate's own reader); use backend='auto' here"
+            ), str(raised.value)
         # auto/oxide identical on the served office rows
         assert document_structure(data=generate_docx_structure(), backend="oxide") == (
             document_structure(data=generate_docx_structure(), backend="auto")
@@ -2213,6 +2484,9 @@ class TestStructureAcrossSourceLanes:
     _FIXTURES = {
         "docx": ("blocks", generate_docx_structure),
         "xlsx": ("sheets", generate_xlsx_structure),
+        "odt": ("blocks", generate_odt_structure),
+        "ods": ("sheets", generate_ods_structure),
+        "odp": ("slides", generate_odp_structure),
         "html": ("nodes", generate_html_structure),
     }
 
@@ -2279,7 +2553,7 @@ class TestDocumentStructureSpinePins:
     def test_path_with_format_html_serves_the_real_structure(self, tmp_path: Path) -> None:
         """With `path=` + `format="html"`, the file is read and its real
         HTML structure is returned (never an empty no-read placeholder).
-        Beside it, `path=` + `format="odt"` refuses the unsupported format
+        Beside it, `path=` + `format="rtf"` refuses the unsupported format
         before reading the file."""
         path = tmp_path / "page.html"
         path.write_bytes(generate_html_structure())
@@ -2289,10 +2563,10 @@ class TestDocumentStructureSpinePins:
         nodes = report.payload.nodes
         assert len(nodes) > 5, "the no-read trap answered with an empty structure"
         assert any(node.kind == "heading" for node in nodes)
-        refused = tmp_path / "doc.odt"
-        refused.write_bytes(b"not odt content")
-        with pytest.raises(ValueError, match="cannot serve odt"):
-            document_structure(str(refused), format="odt")
+        refused = tmp_path / "doc.rtf"
+        refused.write_bytes(b"not rtf content")
+        with pytest.raises(ValueError, match="cannot serve rtf"):
+            document_structure(str(refused), format="rtf")
 
     def test_xlsx_unreadable_sheets_report_the_loss(self) -> None:
         """The report-the-loss law's xlsx half: a sheet whose part does

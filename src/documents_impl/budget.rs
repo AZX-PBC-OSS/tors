@@ -1,14 +1,16 @@
-//! The structure budget the DOCX/XLSX/PPTX builders charge against: one entry
+//! The structure budget the DOCX/XLSX/PPTX/ODF builders charge against: one
+//! entry
 //! cap, one cumulative emitted-text cap, and one scalar cap on metadata fields,
 //! shared so none of those payloads can materialize more objects or more text
 //! than the seam admits regardless of which format built it.
 //!
 //! The caps bound PAYLOAD CONSTRUCTION, never the engine's parse: office_oxide
-//! has already materialized its own objects by the time a builder runs, so
-//! nothing here can un-spend that. What it does bound is what crosses into the
-//! payload and then into Python, where per-object overhead dominates a large
-//! document's cost. Exhaustion is always recorded (`entries_truncated` /
-//! `text_truncated`) and never a refusal.
+//! has already materialized its own objects by the time a builder runs, and the
+//! ODF reader materializes text through these same limits as it walks, so
+//! nothing here can un-spend a parse that already happened. What it does bound
+//! is what crosses into the payload and then into Python, where per-object
+//! overhead dominates a large document's cost. Exhaustion is always recorded
+//! (`entries_truncated` / `text_truncated`) and never a refusal.
 
 use super::{MAX_STRUCTURE_ENTRIES, MAX_STRUCTURE_TEXT_BYTES};
 
@@ -104,6 +106,20 @@ impl StructureBudget {
         matches!(self.admit(0, field_truncated), Admission::Admitted)
     }
 
+    /// Charge UTF-8 text bytes for an entry that was already admitted (for
+    /// example, a block whose slot was reserved before descending into child
+    /// blocks). Does not consume another entry slot.
+    pub(super) fn charge_text(&mut self, text_bytes: usize, field_truncated: bool) -> bool {
+        if text_bytes > self.remaining_text_bytes {
+            self.entries_truncated = true;
+            self.text_truncated = true;
+            return false;
+        }
+        self.remaining_text_bytes -= text_bytes;
+        self.text_truncated |= field_truncated;
+        true
+    }
+
     /// Whether any entry is still admissible. A caller testing this before
     /// walking stops without charging, and still records the truncation.
     pub(super) fn has_entries(&mut self) -> bool {
@@ -114,10 +130,30 @@ impl StructureBudget {
         true
     }
 
+    /// How many entries remain in the budget. Streaming builders use this to
+    /// cap staging buffers before emitting a scope.
+    pub(super) fn remaining_entries(&self) -> usize {
+        self.remaining_entries
+    }
+
     /// Record entries the payload lost without charging for them (the engine
     /// itself dropped them past its own report cap).
     pub(super) fn note_entries_truncated(&mut self) {
         self.entries_truncated = true;
+    }
+
+    /// Record an entry whose accumulated prose overflowed the remaining text
+    /// budget: the entry is omitted whole, so both loss flags are set.
+    pub(super) fn note_text_overflow(&mut self) {
+        self.entries_truncated = true;
+        self.text_truncated = true;
+    }
+
+    /// The emitted UTF-8 bytes still admissible. Builders that materialize text
+    /// themselves (the streaming ODF reader) bound their accumulators by this so
+    /// one oversized prose block can never allocate past the budget.
+    pub(super) fn remaining_text_bytes(&self) -> usize {
+        self.remaining_text_bytes
     }
 
     pub(super) fn entries_truncated(&self) -> bool {
@@ -200,5 +236,22 @@ mod tests {
         let (capped, cut) = cap_field(&long);
         assert!(cut);
         assert_eq!(capped.chars().count(), DEFAULT_STRUCTURE_FIELD_CHARS);
+    }
+
+    #[test]
+    fn charge_text_accounts_for_already_admitted_entries_without_double_charging() {
+        let mut budget = StructureBudget::with_ceilings(1, 10);
+        assert_eq!(budget.remaining_entries(), 1);
+        assert_eq!(budget.admit(4, false), Admission::Admitted);
+        assert_eq!(budget.remaining_entries(), 0);
+        // Exact remaining text fits even with zero entries left, because the
+        // entry itself was already paid for.
+        assert!(budget.charge_text(6, false));
+        assert!(!budget.entries_truncated());
+        assert!(!budget.text_truncated());
+        // One byte past the text budget fails and sets both truncation flags.
+        assert!(!budget.charge_text(1, false));
+        assert!(budget.entries_truncated());
+        assert!(budget.text_truncated());
     }
 }

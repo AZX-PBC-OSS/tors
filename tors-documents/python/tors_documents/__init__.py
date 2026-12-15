@@ -57,6 +57,15 @@ from tors_documents._tors_documents import (
     MsgPerson,
     MsgStructure,
     NeedsOcrError,
+    OdfBlock,
+    OdfCell,
+    OdfImage,
+    OdfLink,
+    OdfTable,
+    OdpSlide,
+    OdpStructure,
+    OdsStructure,
+    OdtStructure,
     PageCharsData,
     PageClassification,
     PageGeometry,
@@ -152,6 +161,15 @@ __all__ = [
     "MsgPerson",
     "MsgStructure",
     "NeedsOcrError",
+    "OdfBlock",
+    "OdfCell",
+    "OdfImage",
+    "OdfLink",
+    "OdfTable",
+    "OdpSlide",
+    "OdpStructure",
+    "OdsStructure",
+    "OdtStructure",
     "PageCharsData",
     "PageClassification",
     "PageGeometry",
@@ -1171,7 +1189,8 @@ def document_structure(
     native function's docstring): one report whose ``format``
     discriminates and whose ``payload`` is exactly one of
     :class:`DocxStructure` / :class:`XlsxStructure` /
-    :class:`PptxStructure` / :class:`HtmlStructure` /
+    :class:`PptxStructure` / :class:`OdtStructure` /
+    :class:`OdsStructure` / :class:`OdpStructure` / :class:`HtmlStructure` /
     :class:`MsgStructure` — narrow with ``isinstance(report.payload, ...)``.
     docx: the body's
     blocks (headings with ``level`` clamped 1..=6 plus the raw
@@ -1193,6 +1212,15 @@ def document_structure(
     level, text, declared bullet state, run hyperlinks), alt text,
     placeholders, tables with spans and merge flags, picture metadata
     (never bytes), speaker notes, slide comments, and ``has_macros``;
+    odt/ods/odp: this crate's own streaming ``content.xml`` reader — the
+    body's blocks (headings with their declared outline level and style
+    name, paragraphs, list containers and items with their nesting depth,
+    tables, frames, groups), the footnote/endnote/comment bodies,
+    hyperlinks, and metadata-only image references for odt; the sheets with
+    typed values, formulas, spans, covered cells, header rows, and a grid
+    extent trailing empty filler repeats never grow for ods (where
+    ``max_cell_chars`` applies with the XLSX cell-value semantics); and the
+    pages with their frame blocks, speaker notes, and comments for odp;
     html: the conversion
     lane's own parse with the structure collector on (the nine reachable
     node kinds, heading ``id`` attributes, link annotations with byte
@@ -1201,7 +1229,7 @@ def document_structure(
     To/Cc/Bcc recipients, envelope fields, raw body parts, and metadata-only
     attachments). Entries carry container anchors, never boxes. ``backend=``
     is ``"auto"``/``"oxide"`` (identical on the served office rows); every
-    refused format (pdf, doc/xls/ppt, rtf/odt/ods/odp/epub/csv) refuses
+    refused format (pdf, doc/xls/ppt, rtf/epub/csv) refuses
     on every backend with a format-level ``ValueError`` fired before the
     authoritative whole-document read (``pdf``'s answer is already
     ``page_layout``/``page_tables``); a ZIP whose outer directory lies past
@@ -1209,32 +1237,38 @@ def document_structure(
     precedes the read too, and only one that does not resolve there defers the
     refusal to the full read.
     The served office rows refuse
-    ``"anydoc"`` as a capability, html's and msg's forced backends are
+    ``"anydoc"`` as a capability; odt/ods/odp are served by this crate's own
+    reader on ``backend="auto"`` only (``backend="oxide"`` is conversion's
+    ``UnsupportedBackend`` refusal because office_oxide cannot read ODF, while
+    ``backend="anydoc"`` is a capability refusal because anydoc's ODF lane is
+    whole-document markdown only); html's and msg's forced backends are
     conversion's own ``UnsupportedBackend`` pair, and an OLE container under the Excel
     kind refuses with the legacy-xls-or-encrypted-xlsx union message.
     ``format=`` is trusted and never re-sniffed (``sniff()`` is the
     fix-it). There is NO ``password=``: no served format accepts one. An
     explicit ``max_bytes=`` binds before the read; ``None`` keeps the
-    32 MiB default ceiling on every served row; the office/html 200,000-entry
+    32 MiB default ceiling on every served row; the office/ODF/html 200,000-entry
     payload cap (shared across metadata entries and cells on xlsx, just as across
     blocks/nested tables/cells/links/images/section breaks and reported
     footnote/endnote/comment counts on docx,
     slides/shapes/paragraphs/tables/cells/links/images/comments/notes on pptx,
-    and nodes/grid-cells on html) truncates with
+    blocks/notes/comments/tables/cells/links/images on odt/odp and
+    sheets/cells on ods, and nodes/grid-cells on html) truncates with
     ``entries_truncated``, never refusing; msg separately caps recipients and
     attachments at 2,048 each and ``unreadable_parts`` at 32. ``max_cell_chars=``
     bounds each emitted file-controlled variable-length xlsx text field
     (worksheet names, declared dimensions, worksheet damage notices,
     merged-cell ranges, chartsheet, unreadable-sheet, and unreadable-part
-    names, defined names, hyperlinks, comments, cell values, and formulas) in
+    names, defined names, hyperlinks, comments, cell values, and formulas),
+    and on ods each typed string cell value and formula, in
     Unicode scalar values (``None`` applies the 32,768 default), and all
-    file-controlled variable-length text across docx/xlsx/pptx (including
+    file-controlled variable-length text across docx/xlsx/pptx/odt/ods/odp (including
     per-cell ``number_format`` strings) also stays inside a shared 64 MiB
     cumulative emitted-text budget, with bounded metadata fields capped at
     32,768 scalar values each (prose is never shortened: an entry whose
     text does not fit is omitted whole); capped items report their truncation
     flag and either bound sets ``text_truncated`` on the payload. A
-    non-``None`` cap on docx/pptx/html/msg is a ``ValueError``. A number-format
+    non-``None`` cap on docx/pptx/odt/odp/html/msg is a ``ValueError``. A number-format
     code past 255 scalar values is omitted, reported on
     ``number_format_omitted``. The whole read+resolve+structure pass runs
     GIL-free."""

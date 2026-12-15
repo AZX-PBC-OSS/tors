@@ -1171,7 +1171,7 @@ class TestMsgStructure:
         with pytest.raises(ValueError, match="input ceiling") as raised:
             document_structure(data=raw, max_bytes=len(raw) - 1)
         assert f"the input ceiling is {len(raw) - 1} bytes" in str(raised.value)
-        with pytest.raises(ValueError, match="max_cell_chars serves xlsx only") as raised:
+        with pytest.raises(ValueError, match="max_cell_chars serves xlsx and ods only") as raised:
             document_structure(data=raw, max_cell_chars=10)
         assert "resolved format is msg" in str(raised.value)
 

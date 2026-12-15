@@ -1,4 +1,5 @@
-//! The office lane's ZIP container work: the decompression audit wrapper that
+//! The container lane's ZIP work, shared by the office and ODF structure
+//! readers: the decompression audit wrapper that
 //! keeps the lane's user-facing refusal text, and the `Kind`-producing
 //! container classification (whole-input and bounded late-directory) the format
 //! sniffer calls. Container-level EOCD and inflation-audit mechanics live in
@@ -56,6 +57,14 @@ pub(super) fn audit_anydoc_container(bytes: &[u8]) -> Result<(), DocumentError> 
     audit_in_lane(bytes, AuditLane::Anydoc)
 }
 
+/// The ODF lane's audit, run before this crate's own `content.xml` reader sees
+/// a package: the same [`ZipAuditLimits::DEFAULT`] posture as the office
+/// lanes, worded in the ODF reader's own name (no office engine reads an ODF
+/// package through this path).
+pub(super) fn audit_odf_container(bytes: &[u8]) -> Result<(), DocumentError> {
+    audit_in_lane(bytes, AuditLane::Odf)
+}
+
 fn audit_in_lane(bytes: &[u8], lane: AuditLane) -> Result<(), DocumentError> {
     zip_audit::audit_container_with_limits(bytes, &ZipAuditLimits::DEFAULT)
         .map_err(|err| audit_refusal(err, lane))
@@ -83,6 +92,7 @@ pub(super) fn audit_oxide_container_within(
 enum AuditLane {
     Oxide,
     Anydoc,
+    Odf,
 }
 
 impl AuditLane {
@@ -90,6 +100,7 @@ impl AuditLane {
         match self {
             AuditLane::Oxide => "office_oxide",
             AuditLane::Anydoc => "anydoc",
+            AuditLane::Odf => "odf",
         }
     }
 
@@ -97,9 +108,10 @@ impl AuditLane {
     /// anydoc lane keeps that engine's pinned `resource limit exceeded
     /// ({limit})` vocabulary (its limit names are anydoc's own: these audit
     /// limits are its package limits, and its callers already assert on them).
+    /// The ODF lane keeps the oxide prose under its own name.
     fn limit(self, phrase: &str, limit: &'static str, detail: String) -> String {
         match self {
-            AuditLane::Oxide => format!("office_oxide: {phrase}: {detail}"),
+            AuditLane::Oxide | AuditLane::Odf => format!("{}: {phrase}: {detail}", self.name()),
             AuditLane::Anydoc => format!("anydoc: resource limit exceeded ({limit}): {detail}"),
         }
     }

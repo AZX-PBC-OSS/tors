@@ -445,6 +445,147 @@ impl From<documents_impl::XlsxSheet> for SharedXlsxSheet {
     }
 }
 
+/// The ODT payload: [`documents_impl::OdtStructure`] with its block lists
+/// shared element-wise.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedOdtStructure {
+    pub(crate) blocks: Arc<[Arc<SharedOdfBlock>]>,
+    pub(crate) footnotes: Arc<[Arc<SharedOdfBlock>]>,
+    pub(crate) endnotes: Arc<[Arc<SharedOdfBlock>]>,
+    pub(crate) comments: Arc<[Arc<SharedOdfBlock>]>,
+    pub(crate) unreadable_parts: Arc<[Arc<str>]>,
+    pub(crate) entries_truncated: bool,
+    pub(crate) text_truncated: bool,
+}
+
+impl From<documents_impl::OdtStructure> for SharedOdtStructure {
+    fn from(odt: documents_impl::OdtStructure) -> Self {
+        Self {
+            blocks: shared_leaves(odt.blocks.into_iter().map(SharedOdfBlock::from)),
+            footnotes: shared_leaves(odt.footnotes.into_iter().map(SharedOdfBlock::from)),
+            endnotes: shared_leaves(odt.endnotes.into_iter().map(SharedOdfBlock::from)),
+            comments: shared_leaves(odt.comments.into_iter().map(SharedOdfBlock::from)),
+            unreadable_parts: shared_strs(odt.unreadable_parts),
+            entries_truncated: odt.entries_truncated,
+            text_truncated: odt.text_truncated,
+        }
+    }
+}
+
+/// The ODS payload: [`documents_impl::OdsStructure`] with its sheets shared
+/// element-wise.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedOdsStructure {
+    pub(crate) sheets: Arc<[Arc<SharedOdfTable>]>,
+    pub(crate) unreadable_parts: Arc<[Arc<str>]>,
+    pub(crate) entries_truncated: bool,
+    pub(crate) text_truncated: bool,
+}
+
+impl From<documents_impl::OdsStructure> for SharedOdsStructure {
+    fn from(ods: documents_impl::OdsStructure) -> Self {
+        Self {
+            sheets: shared_leaves(ods.sheets.into_iter().map(SharedOdfTable::from)),
+            unreadable_parts: shared_strs(ods.unreadable_parts),
+            entries_truncated: ods.entries_truncated,
+            text_truncated: ods.text_truncated,
+        }
+    }
+}
+
+/// The ODP payload: [`documents_impl::OdpStructure`] with its slides shared
+/// element-wise.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedOdpStructure {
+    pub(crate) slides: Arc<[Arc<SharedOdpSlide>]>,
+    pub(crate) unreadable_parts: Arc<[Arc<str>]>,
+    pub(crate) entries_truncated: bool,
+    pub(crate) text_truncated: bool,
+}
+
+impl From<documents_impl::OdpStructure> for SharedOdpStructure {
+    fn from(odp: documents_impl::OdpStructure) -> Self {
+        Self {
+            slides: shared_leaves(odp.slides.into_iter().map(SharedOdpSlide::from)),
+            unreadable_parts: shared_strs(odp.unreadable_parts),
+            entries_truncated: odp.entries_truncated,
+            text_truncated: odp.text_truncated,
+        }
+    }
+}
+
+/// One ODP slide with its notes and comments independently shared.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedOdpSlide {
+    pub(crate) index: usize,
+    pub(crate) name: Option<Arc<str>>,
+    pub(crate) blocks: Arc<[Arc<SharedOdfBlock>]>,
+    pub(crate) notes: Arc<[Arc<SharedOdfBlock>]>,
+    pub(crate) comments: Arc<[Arc<SharedOdfBlock>]>,
+}
+
+impl From<documents_impl::OdpSlide> for SharedOdpSlide {
+    fn from(slide: documents_impl::OdpSlide) -> Self {
+        Self {
+            index: slide.index,
+            name: slide.name.map(Arc::<str>::from),
+            blocks: shared_leaves(slide.blocks.into_iter().map(SharedOdfBlock::from)),
+            notes: shared_leaves(slide.notes.into_iter().map(SharedOdfBlock::from)),
+            comments: shared_leaves(slide.comments.into_iter().map(SharedOdfBlock::from)),
+        }
+    }
+}
+
+/// One ODF block with its table, links, and images independently shared.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedOdfBlock {
+    pub(crate) kind: &'static str,
+    pub(crate) text: Arc<str>,
+    pub(crate) level: Option<u32>,
+    pub(crate) style_name: Option<Arc<str>>,
+    pub(crate) table: Option<Arc<SharedOdfTable>>,
+    pub(crate) links: Arc<[Arc<documents_impl::OdfLink>]>,
+    pub(crate) images: Arc<[Arc<documents_impl::OdfImage>]>,
+}
+
+impl From<documents_impl::OdfBlock> for SharedOdfBlock {
+    fn from(block: documents_impl::OdfBlock) -> Self {
+        Self {
+            kind: block.kind,
+            text: Arc::from(block.text),
+            level: block.level,
+            style_name: block.style_name.map(Arc::<str>::from),
+            table: block
+                .table
+                .map(|table| Arc::new(SharedOdfTable::from(table))),
+            links: shared_leaves(block.links),
+            images: shared_leaves(block.images),
+        }
+    }
+}
+
+/// One ODF table or sheet with its cells shared element-wise.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SharedOdfTable {
+    pub(crate) name: Option<Arc<str>>,
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
+    pub(crate) header_rows: usize,
+    pub(crate) cells: Arc<[Arc<documents_impl::OdfCell>]>,
+}
+
+impl From<documents_impl::OdfTable> for SharedOdfTable {
+    fn from(table: documents_impl::OdfTable) -> Self {
+        Self {
+            name: table.name.map(Arc::<str>::from),
+            rows: table.rows,
+            cols: table.cols,
+            header_rows: table.header_rows,
+            cells: shared_leaves(table.cells),
+        }
+    }
+}
+
 /// The HTML payload: [`documents_impl::HtmlStructure`] with its nodes shared
 /// element-wise.
 #[derive(Debug, PartialEq)]
@@ -576,6 +717,9 @@ pub(crate) enum SharedStructurePayload {
     Docx(Arc<SharedDocxStructure>),
     Xlsx(Arc<SharedXlsxStructure>),
     Pptx(Arc<SharedPptxStructure>),
+    Odt(Arc<SharedOdtStructure>),
+    Ods(Arc<SharedOdsStructure>),
+    Odp(Arc<SharedOdpStructure>),
     Html(Arc<SharedHtmlStructure>),
     Msg(Arc<SharedMsgStructure>),
     /// The core enum is `#[non_exhaustive]`, so a payload variant this
@@ -596,6 +740,15 @@ impl From<documents_impl::StructurePayload> for SharedStructurePayload {
             documents_impl::StructurePayload::Pptx(pptx) => {
                 Self::Pptx(Arc::new(SharedPptxStructure::from(pptx)))
             }
+            documents_impl::StructurePayload::Odt(odt) => {
+                Self::Odt(Arc::new(SharedOdtStructure::from(odt)))
+            }
+            documents_impl::StructurePayload::Ods(ods) => {
+                Self::Ods(Arc::new(SharedOdsStructure::from(ods)))
+            }
+            documents_impl::StructurePayload::Odp(odp) => {
+                Self::Odp(Arc::new(SharedOdpStructure::from(odp)))
+            }
             documents_impl::StructurePayload::Html(html) => {
                 Self::Html(Arc::new(SharedHtmlStructure::from(html)))
             }
@@ -615,7 +768,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        DocxStructure, HtmlStructure, MsgStructure, PageImagesData, PptxStructure, XlsxStructure,
+        DocxStructure, HtmlStructure, MsgStructure, OdpStructure, OdsStructure, OdtStructure,
+        PageImagesData, PptxStructure, XlsxStructure,
     };
 
     fn assert_dropped<T>(name: &str, weak: &Weak<T>) {
@@ -1487,6 +1641,263 @@ mod tests {
                 ("format", |p| p.format = "pdf_v2".to_string()),
                 ("geometry", |p| p.geometry = None),
                 ("images", |p| p.images.clear()),
+            ],
+        );
+    }
+
+    fn odf_link(text: &str) -> documents_impl::OdfLink {
+        let mut link = documents_impl::OdfLink::default();
+        link.text = text.to_string();
+        link.href = Some("https://example.com".to_string());
+        link
+    }
+
+    fn odf_image(href: &str) -> documents_impl::OdfImage {
+        let mut image = documents_impl::OdfImage::default();
+        image.href = Some(href.to_string());
+        image
+    }
+
+    #[test]
+    fn odt_leaf_getters_release_blocks_tables_and_siblings() {
+        let mut kept_cell = documents_impl::OdfCell::default();
+        kept_cell.text = "kept cell".to_string();
+        let mut sibling_cell = documents_impl::OdfCell::default();
+        sibling_cell.text = "sibling cell".to_string();
+        let mut table = documents_impl::OdfTable::default();
+        table.cells = vec![kept_cell, sibling_cell];
+        let mut table_block = documents_impl::OdfBlock::default();
+        table_block.kind = "table";
+        table_block.table = Some(table);
+        let mut paragraph = documents_impl::OdfBlock::default();
+        paragraph.kind = "paragraph";
+        paragraph.links = vec![odf_link("kept link"), odf_link("sibling link")];
+        paragraph.images = vec![odf_image("kept.png"), odf_image("sibling.png")];
+        let mut document = documents_impl::OdtStructure::default();
+        document.blocks = vec![table_block, paragraph];
+        let shared = Arc::new(SharedOdtStructure::from(document));
+        let parent = Arc::downgrade(&shared);
+        let table_block_weak = Arc::downgrade(&shared.blocks[0]);
+        let paragraph_weak = Arc::downgrade(&shared.blocks[1]);
+        let (table_weak, sibling_cell) = {
+            let table = shared.blocks[0]
+                .table
+                .as_ref()
+                .expect("the fixture has a table");
+            (Arc::downgrade(table), Arc::downgrade(&table.cells[1]))
+        };
+        let sibling_link = Arc::downgrade(&shared.blocks[1].links[1]);
+        let sibling_image = Arc::downgrade(&shared.blocks[1].images[1]);
+        let document = OdtStructure { inner: shared };
+        let blocks = document.blocks();
+        let table = blocks[0].table().expect("the first block is a table");
+        let cell = table.cells().remove(0);
+        let link = blocks[1].links().remove(0);
+        let image = blocks[1].images().remove(0);
+
+        drop(table);
+        drop(blocks);
+        drop(document);
+
+        assert_dropped("the ODT document", &parent);
+        assert_dropped("the table block", &table_block_weak);
+        assert_dropped("the paragraph block", &paragraph_weak);
+        assert_dropped("the table", &table_weak);
+        assert_dropped("the sibling ODF cell", &sibling_cell);
+        assert_dropped("the sibling ODF link", &sibling_link);
+        assert_dropped("the sibling ODF image", &sibling_image);
+        assert_eq!(cell.text(), "kept cell");
+        assert_eq!(link.text(), "kept link");
+        assert_eq!(image.href(), Some("kept.png"));
+    }
+
+    #[test]
+    fn ods_leaf_getters_release_sheets_and_sibling_cells() {
+        let mut kept = documents_impl::OdfCell::default();
+        kept.text = "kept".to_string();
+        let mut sibling = documents_impl::OdfCell::default();
+        sibling.text = "sibling".to_string();
+        let mut sheet = documents_impl::OdfTable::default();
+        sheet.name = Some("units".to_string());
+        sheet.cells = vec![kept, sibling];
+        let mut workbook = documents_impl::OdsStructure::default();
+        workbook.sheets = vec![sheet];
+        let shared = Arc::new(SharedOdsStructure::from(workbook));
+        let parent = Arc::downgrade(&shared);
+        let sheet_weak = Arc::downgrade(&shared.sheets[0]);
+        let sibling_weak = Arc::downgrade(&shared.sheets[0].cells[1]);
+        let workbook = OdsStructure { inner: shared };
+        let sheet = workbook.sheets().remove(0);
+        let cell = sheet.cells().remove(0);
+
+        drop(sheet);
+        drop(workbook);
+
+        assert_dropped("the ODS workbook", &parent);
+        assert_dropped("the ODF sheet", &sheet_weak);
+        assert_dropped("the sibling ODF cell", &sibling_weak);
+        assert_eq!(cell.text(), "kept");
+    }
+
+    #[test]
+    fn odp_leaf_getters_release_slides_and_siblings() {
+        let mut block = documents_impl::OdfBlock::default();
+        block.kind = "frame";
+        block.text = "kept frame".to_string();
+        let mut sibling_block = documents_impl::OdfBlock::default();
+        sibling_block.kind = "paragraph";
+        sibling_block.text = "sibling".to_string();
+        let mut first = documents_impl::OdpSlide::default();
+        first.name = Some("Intro".to_string());
+        first.blocks = vec![block, sibling_block];
+        first.notes = vec![documents_impl::OdfBlock::default()];
+        first.comments = vec![documents_impl::OdfBlock::default()];
+        let mut deck = documents_impl::OdpStructure::default();
+        deck.slides = vec![first];
+        let shared = Arc::new(SharedOdpStructure::from(deck));
+        let parent = Arc::downgrade(&shared);
+        let slide_weak = Arc::downgrade(&shared.slides[0]);
+        let (kept_block, sibling_weak) = {
+            let slide = &shared.slides[0];
+            (
+                Arc::downgrade(&slide.blocks[0]),
+                Arc::downgrade(&slide.blocks[1]),
+            )
+        };
+        let deck = OdpStructure { inner: shared };
+        let slides = deck.slides();
+        let mut blocks = slides[0].blocks();
+        let block = blocks.remove(0);
+
+        drop(blocks);
+        drop(slides);
+        drop(deck);
+
+        assert_dropped("the ODP deck", &parent);
+        assert_dropped("the ODF slide", &slide_weak);
+        assert_dropped("the sibling ODF block", &sibling_weak);
+        assert_eq!(block.text(), "kept frame");
+        drop(block);
+        assert_dropped("the kept ODF block", &kept_block);
+    }
+
+    #[test]
+    fn odf_views_project_every_field_for_equality() {
+        let mut cell = documents_impl::OdfCell::default();
+        cell.text = "a".to_string();
+        let mut table = documents_impl::OdfTable::default();
+        table.name = Some("units".to_string());
+        table.rows = 1;
+        table.cols = 1;
+        table.header_rows = 1;
+        table.cells = vec![cell];
+        assert_field_mutations_break_equality::<_, SharedOdfTable>(
+            "OdfTable",
+            table.clone(),
+            vec![
+                ("name", |t| t.name = None),
+                ("rows", |t| t.rows = 2),
+                ("cols", |t| t.cols = 2),
+                ("header_rows", |t| t.header_rows = 0),
+                ("cells", |t| t.cells.clear()),
+            ],
+        );
+
+        let mut block = documents_impl::OdfBlock::default();
+        block.kind = "heading";
+        block.text = "Title".to_string();
+        block.level = Some(1);
+        block.style_name = Some("Heading_20_1".to_string());
+        block.table = Some(table.clone());
+        block.links = vec![odf_link("link")];
+        block.images = vec![odf_image("chart.png")];
+        assert_field_mutations_break_equality::<_, SharedOdfBlock>(
+            "OdfBlock",
+            block.clone(),
+            vec![
+                ("kind", |b| b.kind = "paragraph"),
+                ("text", |b| b.text = "Other".to_string()),
+                ("level", |b| b.level = Some(2)),
+                ("style_name", |b| b.style_name = None),
+                ("table", |b| b.table = None),
+                ("links", |b| b.links.clear()),
+                ("images", |b| b.images.clear()),
+            ],
+        );
+
+        let mut slide = documents_impl::OdpSlide::default();
+        slide.index = 0;
+        slide.name = Some("Intro".to_string());
+        slide.blocks = vec![block.clone()];
+        slide.notes = vec![documents_impl::OdfBlock::default()];
+        slide.comments = vec![documents_impl::OdfBlock::default()];
+        assert_field_mutations_break_equality::<_, SharedOdpSlide>(
+            "OdpSlide",
+            slide.clone(),
+            vec![
+                ("index", |s| s.index = 1),
+                ("name", |s| s.name = None),
+                ("blocks", |s| s.blocks.clear()),
+                ("notes", |s| s.notes.clear()),
+                ("comments", |s| s.comments.clear()),
+            ],
+        );
+
+        let mut odt = documents_impl::OdtStructure::default();
+        odt.blocks = vec![block.clone()];
+        odt.footnotes = vec![documents_impl::OdfBlock::default()];
+        odt.endnotes = vec![documents_impl::OdfBlock::default()];
+        odt.comments = vec![documents_impl::OdfBlock::default()];
+        odt.unreadable_parts = vec!["META-INF/manifest.xml: corrupt".to_string()];
+        odt.entries_truncated = false;
+        odt.text_truncated = false;
+        assert_field_mutations_break_equality::<_, SharedOdtStructure>(
+            "OdtStructure",
+            odt,
+            vec![
+                ("blocks", |s| s.blocks.clear()),
+                ("footnotes", |s| s.footnotes.clear()),
+                ("endnotes", |s| s.endnotes.clear()),
+                ("comments", |s| s.comments.clear()),
+                ("unreadable_parts", |s| s.unreadable_parts.clear()),
+                ("entries_truncated", |s| s.entries_truncated = true),
+                ("text_truncated", |s| s.text_truncated = true),
+            ],
+        );
+
+        let mut ods = documents_impl::OdsStructure::default();
+        ods.sheets = vec![table];
+        ods.unreadable_parts = Vec::new();
+        ods.entries_truncated = false;
+        ods.text_truncated = false;
+        assert_field_mutations_break_equality::<_, SharedOdsStructure>(
+            "OdsStructure",
+            ods,
+            vec![
+                ("sheets", |s| s.sheets.clear()),
+                ("unreadable_parts", |s| {
+                    s.unreadable_parts.push("x".to_string())
+                }),
+                ("entries_truncated", |s| s.entries_truncated = true),
+                ("text_truncated", |s| s.text_truncated = true),
+            ],
+        );
+
+        let mut odp = documents_impl::OdpStructure::default();
+        odp.slides = vec![slide];
+        odp.unreadable_parts = Vec::new();
+        odp.entries_truncated = false;
+        odp.text_truncated = false;
+        assert_field_mutations_break_equality::<_, SharedOdpStructure>(
+            "OdpStructure",
+            odp,
+            vec![
+                ("slides", |s| s.slides.clear()),
+                ("unreadable_parts", |s| {
+                    s.unreadable_parts.push("x".to_string())
+                }),
+                ("entries_truncated", |s| s.entries_truncated = true),
+                ("text_truncated", |s| s.text_truncated = true),
             ],
         );
     }

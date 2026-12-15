@@ -195,9 +195,10 @@ owner_password_only`. The `/P` permissions are advisory — the PDF format
 never enforces them; enforce them in your product if your threat model
 cares.
 
-## 8. Office and HTML: structure without coordinates
+## 8. Office, ODF, and HTML: structure without coordinates
 
-DOCX, XLSX, PPTX, and HTML have no per-block page geometry, and none is invented:
+DOCX, XLSX, PPTX, ODF (ODT/ODS/ODP), and HTML have no per-block page geometry,
+and none is invented:
 
 ```python
 from tors.documents import DocxStructure, XlsxStructure, document_structure
@@ -217,8 +218,10 @@ outline level alongside); list membership comes from the effective
 properties; XLSX cells carry typed values plus formula text and cached value
 when both exist; HTML returns the heading/link/image/table structure its
 parser collects; PPTX returns its slides, flattened shapes, paragraphs,
-tables, notes, comments, and picture metadata. Refused formats (PDF, RTF,
-ODF, EPUB, CSV) refuse for
+tables, notes, comments, and picture metadata; ODF returns its text blocks,
+sheets with typed cell values, and presentation pages (with notes and
+comments) from the crate's own streaming `content.xml` reader. Refused
+formats (PDF, RTF, EPUB, CSV) refuse for
 every backend — PDF points back at `page_layout`/`page_tables`.
 
 ## The rules, in one place

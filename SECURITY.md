@@ -54,15 +54,17 @@ When reporting, include:
   bound untrusted input sizes before calling sentence segmentation.
 - **Native parsing of untrusted documents**: `tors.documents` hands four native
   third-party engines (`pdf_oxide`, `anydoc`, `office_oxide`,
-  `html-to-markdown-rs`) document bytes a caller cannot trust, and parses
-  Outlook `.msg` in its own MS-OXMSG engine (`src/msg_impl.rs`), so parser-level
+  `html-to-markdown-rs`) document bytes a caller cannot trust, parses
+  Outlook `.msg` in its own MS-OXMSG engine (`src/msg_impl.rs`), and parses
+  ODF packages in its own bounded streaming `quick-xml` reader
+  (`src/documents_impl/odf.rs`), so parser-level
   memory safety, hangs, and crashes are in scope on every entry point
   (`sniff`, `to_markdown`/`to_text`, `document_structure`, the PDF-only calls,
   and `page_geometry`/`page_layout`/`page_tables`/`page_images`/
   `page_text_chars`, by `path=` or `data=`). The resource-ceiling
   threat model is part of this surface: the explicit `max_bytes=` pre-read bound
   (every lane), the 32 MiB default post-read ceiling on the amplifying lanes
-  (anydoc, office_oxide, html, msg — the geometry surfaces' office leg
+  (anydoc, office_oxide, html, msg, odf; the geometry surfaces' office leg
   included, on `page_geometry`, `page_layout`, `page_tables`, `page_images`, and
   `page_text_chars` alike; their
   PDF row and their other no-geometry rows carry no default ceiling, with the
@@ -86,6 +88,20 @@ When reporting, include:
   eager inflate-and-hold, not every read. A
   bypass, degradation, or regression of those caps is a security finding
   here, not just a bug.
+  The ODF structure reader runs the same container audit over the ODF
+  package before extracting anything, then reads only `content.xml`
+  (128 MiB cap) and the optional `META-INF/manifest.xml` (2 MiB cap); it
+  never opens `styles.xml`, a media part, or a URL. Its XML walk refuses a
+  document type declaration, an entity only a DTD could resolve, element
+  nesting past 256 levels, and more than 2,000,000 events, and a
+  `<text:s text:c="…">` space run is expanded through the shared emitted-text
+  budget rather than the declared repeat count. A readable
+  `META-INF/manifest.xml` (within the 2 MiB manifest cap) declaring
+  `manifest:encryption-data` refuses the call fail-closed (an encrypted
+  package has no plaintext structure to report), while an over-cap (> 2 MiB)
+  or unreadable manifest is recorded in `unreadable_parts` without inspecting
+  its declarations when plaintext `content.xml` parses cleanly; a body element
+  that disagrees with the resolved format is a typed refusal.
   The `.msg` lane carries its own bounds, all security findings under the same
   rule: CFB access is non-recursive and guarded before `cfb` materializes the
   container (the directory chain is walked from the FAT under a 50,000-entry

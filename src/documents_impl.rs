@@ -125,8 +125,8 @@
 //! container classification and the oxide decompression audit, `macros` the
 //! fail-closed OOXML/ODF/OLE2 macro inspection, `html` the
 //! markdown lane and the title scan, `pages` the geometry/layout/table/image
-//! surfaces, `structure` the structure table and entry points, `docx`, `xlsx`
-//! and `pptx` their structure builders, and `budget` the entry and text
+//! surfaces, `structure` the structure table and entry points, `docx`, `xlsx`,
+//! `pptx`, and `odf` their structure builders, and `budget` the entry and text
 //! ceilings those builders share. The byte-level leaves (`bounded_io`,
 //! `html_encoding`, `zip_audit`) sit outside this module and depend on no
 //! document type. MSG shares `bounded_io` and `html_encoding`; dependencies
@@ -139,6 +139,7 @@ mod budget;
 mod docx;
 mod html;
 mod macros;
+mod odf;
 mod pages;
 mod pptx;
 mod structure;
@@ -189,10 +190,11 @@ pub use self::types::{
     DocxBlock, DocxCell, DocxImage, DocxLink, DocxStructure, DocxTable, HtmlAnnotation,
     HtmlExtracted, HtmlGrid, HtmlGridCell, HtmlNode, HtmlStructure, Kind, MAX_STRUCTURE_ENTRIES,
     MAX_STRUCTURE_TEXT_BYTES, MAX_XLSX_STRUCTURE_TEXT_BYTES, OXIDE_MAX_TOTAL_DECOMPRESSED,
-    PageGeometry, PptxCell, PptxComment, PptxImage, PptxLink, PptxParagraph, PptxShape, PptxSlide,
-    PptxStructure, PptxTable, StructureOptions, StructurePayload, StructureReport, XlsxCell,
-    XlsxComment, XlsxDefinedName, XlsxHyperlink, XlsxScalar, XlsxSheet, XlsxStructure,
-    validate_structure_cell_cap,
+    OdfBlock, OdfCell, OdfImage, OdfLink, OdfScalar, OdfTable, OdpSlide, OdpStructure,
+    OdsStructure, OdtStructure, PageGeometry, PptxCell, PptxComment, PptxImage, PptxLink,
+    PptxParagraph, PptxShape, PptxSlide, PptxStructure, PptxTable, StructureOptions,
+    StructurePayload, StructureReport, XlsxCell, XlsxComment, XlsxDefinedName, XlsxHyperlink,
+    XlsxScalar, XlsxSheet, XlsxStructure, validate_structure_cell_cap,
 };
 pub use self::zip::{sniff_late_zip_bytes, sniff_late_zip_container, zip_prefix_may_be_late};
 pub use crate::bounded_io::read_bounded_into;
@@ -710,11 +712,17 @@ fn input_ceiling_refusal(engine: Engine, size: usize, limit: usize) -> DocumentE
              ~4100x on a zip-bombed office_oxide container"
         }
     };
+    ceiling_refusal(engine_name(engine), why, size, limit)
+}
+
+/// [`input_ceiling_refusal`] for a lane whose engine is not a [`Engine`] row
+/// (the structure-only ODF reader).
+fn ceiling_refusal(name: &str, why: &str, size: usize, limit: usize) -> DocumentError {
     DocumentError::Convert(format!(
         "the document is {} and the {} engine lane's input ceiling is {} ({}): \
          split the file, or pass a larger max_bytes",
         render_size(size),
-        engine_name(engine),
+        name,
         render_size(limit),
         why,
     ))
