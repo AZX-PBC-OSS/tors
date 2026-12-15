@@ -1078,12 +1078,15 @@ const MAX_PPTX_SPAN: usize = 1_000;
 /// The placement contract every emitted table satisfies, checked per table:
 /// cells stay in row-major strict column order and inside their grid, spans
 /// stay in the builder's clamp window, every cell's declared extent ends
-/// inside `cols`, a row's non-continuation origins never overlap an earlier
-/// non-continuation span, `cols` is exactly the widest cell extent (zero
-/// exactly when the table has no cells), no row carries more cells than its
-/// columns fit, and a sparse table's `cols` stays within one clamp width per
-/// emitted cell. Together these rule out row-order regressions, span-clamp
-/// escapes, overlapping non-continuation origins, and inflated `cols`.
+/// inside `cols`, every `h_merge` continuation takes the row's next physical
+/// cell slot (column 0 at the start of a row, or `prev_col + 1` after an
+/// earlier cell in the same row), a row's non-continuation origins never
+/// overlap an earlier non-continuation span, `cols` is exactly the widest cell
+/// extent (zero exactly when the table has no cells), no row carries more
+/// cells than its columns fit, and a sparse table's `cols` stays within one
+/// clamp width per emitted cell. Together these rule out row-order
+/// regressions, span-clamp escapes, shifted continuations, overlapping
+/// non-continuation origins, and inflated `cols`.
 fn assert_pptx_table_contract(
     table: &tors::documents_impl::PptxTable,
     text_bytes: &mut usize,
@@ -1134,7 +1137,17 @@ fn assert_pptx_table_contract(
             cell.col_span,
             table.cols
         );
-        if !cell.h_merge {
+        if cell.h_merge {
+            let next_slot = match previous {
+                Some((prev_row, prev_col)) if prev_row == cell.row => prev_col.saturating_add(1),
+                _ => 0,
+            };
+            assert_eq!(
+                cell.col, next_slot,
+                "pptx h_merge continuation cell ({}, {}) skipped its next physical slot {}",
+                cell.row, cell.col, next_slot
+            );
+        } else {
             assert!(
                 cell.col >= row_origin_end,
                 "pptx non-continuation cell ({}, {}) overlapped the row's earlier \

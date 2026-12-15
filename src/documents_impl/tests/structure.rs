@@ -1911,7 +1911,7 @@ fn pptx_structure_preserves_empty_rows_without_inventing_columns() {
 
 #[test]
 fn pptx_structure_clamps_hostile_table_spans_to_max_grid_span() {
-    let table = pptx_table_of(
+    let deck = pptx_table_deck(
         "<a:tr>\
 <a:tc gridSpan=\"4294967295\" rowSpan=\"4294967295\">\
 <a:txBody><a:bodyPr/><a:p><a:r><a:t>hostile</a:t></a:r></a:p></a:txBody></a:tc>\
@@ -1921,6 +1921,13 @@ fn pptx_structure_clamps_hostile_table_spans_to_max_grid_span() {
 <a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>next row</a:t></a:r></a:p></a:txBody></a:tc>\
 </a:tr>",
     );
+    let StructurePayload::Pptx(pptx) = structure_of("hostile-span.pptx", &deck).payload else {
+        panic!("pptx payload expected");
+    };
+    let table = pptx.slides[0].shapes[0]
+        .table
+        .as_ref()
+        .expect("the frame carries a table");
     let max_span = super::super::types::MAX_GRID_SPAN as usize;
     assert_eq!(max_span, 1_000);
     assert_eq!((table.rows, table.cols), (2, max_span + 1));
@@ -1955,4 +1962,6 @@ fn pptx_structure_clamps_hostile_table_spans_to_max_grid_span() {
         ),
         (1, 0, 1, 1, "next row")
     );
+    assert!(!pptx.entries_truncated);
+    assert!(!pptx.text_truncated);
 }

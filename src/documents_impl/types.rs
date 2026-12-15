@@ -1002,7 +1002,9 @@ pub struct PptxTable {
     pub first_row_header: bool,
     /// `<a:tblPr lastRow="1">`: the last row is a totals row.
     pub last_row_header: bool,
-    /// The cells in row-major order, merge-continuation cells included.
+    /// The cells in row-major order; merge-continuation cells the raw layer
+    /// parses are included and never hidden by this layer (`office_oxide 0.1.17`
+    /// drops self-closing `<a:tc/>` elements).
     pub cells: Vec<PptxCell>,
 }
 
@@ -1017,7 +1019,9 @@ pub struct PptxTable {
 pub struct PptxCell {
     /// 0-based row.
     pub row: usize,
-    /// 0-based starting column (the grid slot the cell is placed at).
+    /// 0-based starting column: an `hMerge` continuation takes the next
+    /// physical cell slot, normally inside a preceding `gridSpan`; any other
+    /// cell starts after earlier non-continuation spans.
     pub col: usize,
     /// The cell's text: its paragraphs joined, each separated by a newline.
     pub text: String,
@@ -1026,8 +1030,9 @@ pub struct PptxCell {
     /// The declared `gridSpan` (1 when undeclared); the declared column
     /// extent starts at `col` and always ends within `cols`.
     pub col_span: usize,
-    /// True when this cell is a horizontal merge continuation (a real cell
-    /// the file carries; reported, never hidden).
+    /// True when this cell is a horizontal merge continuation (continuations
+    /// the raw layer parses are reported and never hidden by this layer;
+    /// `office_oxide 0.1.17` drops self-closing `<a:tc/>` elements).
     pub h_merge: bool,
     /// True when this cell is a vertical merge continuation.
     pub v_merge: bool,

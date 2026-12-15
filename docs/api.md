@@ -14431,7 +14431,10 @@ cell ends inside the grid even when the file declares a contradictory
 `gridSpan` on an `hMerge` continuation),
 `first_row_header: bool` (`<a:tblPr firstRow="1">`; a table declaring no
 header reports `False`), `last_row_header: bool`, and `cells:
-list[PptxCell]` (row-major, merge-continuation cells included).
+list[PptxCell]` (row-major; merge-continuation cells the raw layer parses are
+included and never hidden by this layer, while `office_oxide 0.1.17` drops
+self-closing `<a:tc/>` elements; see
+[documents.md](documents.md#document-structure)).
 
 ## `tors.documents.PptxCell`
 
@@ -14442,8 +14445,10 @@ after earlier non-continuation spans), `text:
 str` (its paragraphs joined, one per line), `row_span: int` / `col_span:
 int` (the declared `rowSpan`/`gridSpan`, clamped; 1 when undeclared; the
 declared column extent starts at `col` and always ends within `cols`),
-`h_merge: bool` / `v_merge: bool` (merge-continuation cells are real cells
-the file carries: reported, never hidden), and `links: list[PptxLink]`.
+`h_merge: bool` / `v_merge: bool` (merge-continuation cells the raw layer
+parses are reported and never hidden by this layer; `office_oxide 0.1.17` drops
+self-closing `<a:tc/>` elements, see
+[documents.md](documents.md#document-structure)), and `links: list[PptxLink]`.
 
 ## `tors.documents.PptxLink`
 

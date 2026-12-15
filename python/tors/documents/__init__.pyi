@@ -2096,7 +2096,10 @@ class PptxTable:
         """``<a:tblPr lastRow="1">``: the last row is a totals row."""
     @property
     def cells(self) -> list[PptxCell]:
-        """The cells, row-major, merge-continuation cells included."""
+        """The cells, row-major; merge-continuation cells the raw layer
+        parses are included and never hidden by this layer
+        (``office_oxide 0.1.17`` drops self-closing ``<a:tc/>``
+        elements)."""
 
 class PptxCell:
     """One pptx table cell; ``==`` is structural (all eight fields)."""
@@ -2120,8 +2123,10 @@ class PptxCell:
         column extent starts at ``col`` and always ends within ``cols``."""
     @property
     def h_merge(self) -> bool:
-        """True when this cell is a horizontal merge continuation (a
-        real cell the file carries; reported, never hidden)."""
+        """True when this cell is a horizontal merge continuation
+        (continuations the raw layer parses are reported and never hidden
+        by this layer; ``office_oxide 0.1.17`` drops self-closing
+        ``<a:tc/>`` elements)."""
     @property
     def v_merge(self) -> bool:
         """True when this cell is a vertical merge continuation."""
