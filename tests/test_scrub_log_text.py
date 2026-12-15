@@ -50,8 +50,9 @@ What this gate pins, oracle-derived literal by literal:
   ``jwt_tokens``, conninfo, and ``secret_tokens``.
 - auth_headers_extended (opt-in): ``Authorization`` and
   ``Proxy-Authorization`` only, under the closed scheme table (the 14 IANA
-  HTTP Authentication Schemes plus ``Token``/``ApiKey``/``NTLM``/
-  ``AWS4-HMAC-SHA256``; published as ``AUTH_HEADER_SCHEMES``) and the
+  HTTP Authentication Schemes plus ``Token``, ``ApiKey``, ``NTLM``,
+  ``AWS4-HMAC-SHA256``, and ``Hawk``; published as
+  ``AUTH_HEADER_SCHEMES``) and the
   structural RFC 9110 §11.4 value grammar: a
   known scheme plus horizontal whitespace, then either a comma-separated
   ``#auth-param`` list or a single token (``Basic abc==`` is never misread as
@@ -2415,6 +2416,7 @@ class TestAuthHeadersExtended:
             "Digest",
             "DPoP",
             "GNAP",
+            "Hawk",
             "HOBA",
             "Mutual",
             "Negotiate",
@@ -2434,6 +2436,82 @@ class TestAuthHeadersExtended:
         expected = f"Authorization: {scheme} ***"
         assert scrub_log_text(text, AUTH_EXTENDED) == expected
         assert reference_scrub_log_text(text, AUTH_EXTENDED) == expected
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                "Authorization: Hawk mac=SECRETMARKER123",
+                "Authorization: Hawk ***",
+            ),
+            (
+                'Authorization: Hawk mac="SECRETMARKER123"',
+                "Authorization: Hawk ***",
+            ),
+            (
+                'Authorization: Hawk id="abc",mac="SECRETMARKER123"',
+                "Authorization: Hawk ***",
+            ),
+            (
+                "Authorization: Hawk id=abc, mac=SECRETMARKER123",
+                "Authorization: Hawk ***",
+            ),
+            (
+                'Authorization: Hawk id="abc",mac="SECRET" status=500',
+                "Authorization: Hawk *** status=500",
+            ),
+            (
+                'Authorization: Hawk id="unclosed,mac="SECRET',
+                "Authorization: Hawk ***",
+            ),
+            (
+                'Authorization=Hawk id="a&b",mac="SECRET"&next=1',
+                "Authorization=Hawk ***&next=1",
+            ),
+            ("Authorization: Hawk id=, mac=SECRETMARKER123", "Authorization: Hawk ***"),
+            ("Authorization: Hawk status=500", "Authorization: Hawk ***"),
+        ],
+        ids=[
+            "single-param",
+            "quoted-single",
+            "quoted-chain",
+            "unquoted-chain",
+            "trailing-field",
+            "quote-desynced",
+            "bare-eq-query",
+            "malformed-param",
+            "status-field",
+        ],
+    )
+    def test_the_hawk_scheme_masks_the_structural_grammar_in_every_auth_lane(
+        self, text: str, expected: str
+    ) -> None:
+        for rules in (
+            AUTH_EXTENDED,
+            AUTH_STRICT,
+            AUTH_STRICT + AUTH_EXTENDED,
+            LOG_RULES_ALL,
+        ):
+            assert scrub_log_text(text, rules) == expected, (text, rules)
+            assert reference_scrub_log_text(text, rules) == expected, (text, rules)
+
+    @pytest.mark.parametrize("scheme", ["Hawk", "hawk", "HAWK", "hAwK"])
+    def test_the_hawk_scheme_masks_case_insensitively_in_every_auth_lane(
+        self, scheme: str
+    ) -> None:
+        text = f"Authorization: {scheme} mac=SECRETMARKER123"
+        expected = f"Authorization: {scheme} ***"
+        for rules in (
+            AUTH_EXTENDED,
+            AUTH_STRICT,
+            AUTH_STRICT + AUTH_EXTENDED,
+            LOG_RULES_ALL,
+        ):
+            assert scrub_log_text(text, rules) == expected, rules
+            assert reference_scrub_log_text(text, rules) == expected, rules
+        # The default lane's three-scheme set is unchanged, so `Hawk` stays put.
+        assert scrub_log_text(text, AUTH) is text
+        assert scrub_log_text(text, LOG_RULES_DEFAULT) is text
 
     @pytest.mark.parametrize(
         ("text", "expected"),
@@ -2747,15 +2825,11 @@ class TestAuthHeadersStrict:
             # or malformed/quote-desynced) fail closed whole to `***`, while
             # bare-`=` fields still respect `&` outside quotes.
             (
-                'Authorization: Hawk id="abc",mac="SECRETMARKER123"',
-                "Authorization: ***",
-            ),
-            (
                 'Authorization: Signature keyId="k",signature="SECRETMARKER123"',
                 "Authorization: ***",
             ),
             (
-                "Authorization: Hawk id=abc, mac=SECRETMARKER123",
+                'Authorization: CustomScheme id="abc",mac="SECRETMARKER123"',
                 "Authorization: ***",
             ),
             (
@@ -2763,19 +2837,23 @@ class TestAuthHeadersStrict:
                 "Authorization: ***",
             ),
             (
-                'Authorization: Hawk id="abc",mac="SECRET" status=500',
-                "Authorization: *** status=500",
-            ),
-            (
-                'Authorization: Hawk id="unclosed,mac="SECRET',
+                "Authorization: Signature keyId=k, signature=SECRETMARKER123",
                 "Authorization: ***",
             ),
             (
-                'Authorization=Hawk id="a&b",mac="SECRET"&next=1',
+                'Authorization: Signature id="abc",mac="SECRET" status=500',
+                "Authorization: *** status=500",
+            ),
+            (
+                'Authorization: CustomScheme id="unclosed,mac="SECRET',
+                "Authorization: ***",
+            ),
+            (
+                'Authorization=Signature id="a&b",mac="SECRET"&next=1',
                 "Authorization=***&next=1",
             ),
             (
-                "Authorization: Hawk id=, mac=SECRETMARKER123",
+                "Authorization: Signature id=, mac=SECRETMARKER123",
                 "Authorization: ***",
             ),
             # A bare value stops at the next field, closer, or record end.

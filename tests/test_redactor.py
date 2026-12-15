@@ -1456,6 +1456,17 @@ def test_builtin_auth_headers_extended_masks_the_structural_grammar() -> None:
         assert redactor.find_spans(untouched) == [], untouched
 
 
+def test_the_hawk_scheme_masks_through_every_compiled_auth_stage() -> None:
+    text = "Authorization: Hawk mac=SECRETMARKER123"
+    for builtin in (
+        "log:auth_headers_extended",
+        "log:auth_headers_strict",
+        "log:all",
+    ):
+        redactor = tors.CompiledRedactor([tors.Rule.builtin("auth", builtin)])
+        assert redactor.scrub(text) == "Authorization: Hawk ***", builtin
+
+
 def test_builtin_uri_userinfo_passwordless_masks_a_colon_free_authority() -> None:
     redactor = tors.CompiledRedactor(
         [tors.Rule.builtin("passwordless", "log:uri_userinfo_passwordless")]

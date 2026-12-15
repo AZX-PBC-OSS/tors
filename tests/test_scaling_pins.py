@@ -593,8 +593,8 @@ class TestScrubLogTextExtendedRulesScaling:
             label="the strict single-line Authorization flood pin",
         )
 
-        param_small = 'Authorization=Hawk id="a&b",mac="sec"&' * 4_000
-        param_large = 'Authorization=Hawk id="a&b",mac="sec"&' * 16_000
+        param_small = 'Authorization=Signature id="a&b",mac="sec"&' * 4_000
+        param_large = 'Authorization=Signature id="a&b",mac="sec"&' * 16_000
         assert (
             tors.scrub_log_text(param_small, ["auth_headers_strict"])
             == "Authorization=***&" * 4_000

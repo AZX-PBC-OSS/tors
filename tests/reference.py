@@ -1889,7 +1889,7 @@ def _auth_bearer_spans(
 
 #: The closed HTTP authentication scheme table the `auth_headers_extended`
 #: and `auth_headers_strict` lanes recognize: the fourteen IANA HTTP
-#: Authentication Schemes (RFC 9110 §16.4.1) plus four non-IANA de facto
+#: Authentication Schemes (RFC 9110 §16.4.1) plus five non-IANA de facto
 #: schemes. ASCII case-insensitive and longest-first, with no per-scheme
 #: parser: the value grammar is structural for every entry. Published (not
 #: private) because it is the oracle's mirror of the Rust
@@ -1913,6 +1913,7 @@ AUTH_HEADER_SCHEMES: tuple[str, ...] = (
     "GNAP",
     "HOBA",
     "NTLM",
+    "Hawk",
 )
 _AUTH_HEADER_SCHEMES_LOWER: tuple[str, ...] = tuple(
     _ascii_lower(name) for name in AUTH_HEADER_SCHEMES

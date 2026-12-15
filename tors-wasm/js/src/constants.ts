@@ -78,6 +78,7 @@ export const AUTH_HEADER_SCHEMES = [
   "GNAP",
   "HOBA",
   "NTLM",
+  "Hawk",
 ] as const;
 
 /** An HTTP authentication scheme recognized by `auth_headers_extended` and `auth_headers_strict`. */

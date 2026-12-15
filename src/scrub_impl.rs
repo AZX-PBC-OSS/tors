@@ -229,7 +229,8 @@
 //!   `Proxy-Authenticate`, or `Authentication-Info`), ASCII
 //!   case-insensitively, under the closed [`AUTH_HEADER_SCHEMES`] table (the
 //!   fourteen IANA HTTP Authentication Schemes (RFC 9110 §16.4.1) plus the
-//!   non-IANA de facto `Token`, `ApiKey`, `NTLM`, and `AWS4-HMAC-SHA256`)
+//!   five non-IANA de facto schemes `Token`, `ApiKey`, `NTLM`,
+//!   `AWS4-HMAC-SHA256`, and `Hawk`)
 //!   and the structural value grammar of RFC 9110 §11.4 rather than a
 //!   per-scheme parser. Header name and scheme are preserved and only the
 //!   credential becomes `***`. All four value frames are honoured: a plain
@@ -270,8 +271,8 @@
 //!   `Authorization=opaque_tok`, `{"authorization": "short_tok"}`, and
 //!   `Authorization: CustomScheme secret-value` all mask whole. On a bare
 //!   value, an unknown scheme token followed by a quoted or comma-chained
-//!   RFC 9110 `#auth-param` list (`Authorization: Hawk id="abc",mac="SECRET"`,
-//!   `Authorization: Hawk id=abc, mac=SECRET`,
+//!   RFC 9110 `#auth-param` list (`Authorization: Signature id="abc",mac="SECRET"`,
+//!   `Authorization: Signature id=abc, mac=SECRET`,
 //!   `Authorization: CustomScheme token="SECRET"`, or a malformed/desynced
 //!   parameter list) masks whole to `***` (respecting bare-`=` `&` outside
 //!   quotes), whereas a single unquoted `name=value` with no comma preserves
@@ -3000,12 +3001,12 @@ fn mask_bare_bearer_strict_edits(text: &str) -> Vec<(usize, usize)> {
 /// The closed HTTP authentication scheme table the `auth_headers_extended`
 /// and `auth_headers_strict` lanes recognize, in canonical display casing,
 /// matched ASCII case-insensitively and stored in longest-first scanner order.
-/// Its eighteen entries combine the fourteen IANA HTTP Authentication Scheme
-/// registry entries (RFC 9110 §16.4.1) and four non-IANA de facto schemes seen
-/// in telemetry (`AWS4-HMAC-SHA256`, `ApiKey`, `Token`, `NTLM`). The default
-/// `auth_headers` lane recognizes only `Bearer`, `Token`, and `Basic`. There
-/// is deliberately no per-scheme parser table: the value grammar is structural
-/// for every entry (RFC 9110 §11.4).
+/// Its nineteen entries combine the fourteen IANA HTTP Authentication Scheme
+/// registry entries (RFC 9110 §16.4.1) and five non-IANA de facto schemes seen
+/// in telemetry (`AWS4-HMAC-SHA256`, `ApiKey`, `Token`, `NTLM`, `Hawk`).
+/// The default `auth_headers` lane recognizes only `Bearer`, `Token`, and
+/// `Basic`. There is deliberately no per-scheme parser table: the value
+/// grammar is structural for every entry (RFC 9110 §11.4).
 ///
 /// Published, not private: it is the single source of the scheme table every
 /// surface spells (the Python `AUTH_HEADER_SCHEMES` tuple and the TypeScript
@@ -3031,6 +3032,7 @@ pub const AUTH_HEADER_SCHEMES: &[&str] = &[
     "GNAP",
     "HOBA",
     "NTLM",
+    "Hawk",
 ];
 
 /// The shortest scheme-less opaque token this lane masks. Below it the branch
@@ -3739,8 +3741,8 @@ fn mask_header_lane_edits(
 /// [`AUTH_HEADER_SCHEMES`] keeps its scheme prefix while failing closed on
 /// nested schemes and trailing material; an unknown or absent scheme masks
 /// whole to `***` (including unknown-scheme `#auth-param` lists such as
-/// `Hawk` or `Signature`). See [`strict_opaque_value`] for the bare-value
-/// terminators.
+/// `Signature` or `CustomScheme`). See [`strict_opaque_value`] for the
+/// bare-value terminators.
 fn mask_auth_headers_strict_edits(text: &str) -> Vec<(usize, usize)> {
     mask_header_lane_edits(text, &AUTH_HEADER_NAMES, strict_auth_value, None)
 }
@@ -9248,6 +9250,24 @@ mod tests {
                 "Authorization: vapid abcdef123456",
                 "Authorization: vapid ***",
             ),
+            // `Hawk` is a known scheme: the RFC 9110 single-token or
+            // `#auth-param` grammar applies and the scheme prefix survives.
+            (
+                "Authorization: Hawk mac=SECRETMARKER123",
+                "Authorization: Hawk ***",
+            ),
+            (
+                "Authorization: haWk mac=SECRETMARKER123",
+                "Authorization: haWk ***",
+            ),
+            (
+                r#"Authorization: Hawk id="abc",mac="SECRETMARKER123""#,
+                "Authorization: Hawk ***",
+            ),
+            (
+                r#"Authorization=Hawk id="a&b",mac="SECRET"&next=1"#,
+                "Authorization=Hawk ***&next=1",
+            ),
             (
                 "Authorization: AWS4-HMAC-SHA256 Credential=AKIA/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range, Signature=abc",
                 "Authorization: AWS4-HMAC-SHA256 ***",
@@ -9586,7 +9606,7 @@ mod tests {
         unique.sort();
         unique.dedup();
         assert_eq!(unique.len(), AUTH_HEADER_SCHEMES.len());
-        for scheme in ["Bearer", "Basic", "Digest", "NTLM", "vapid"] {
+        for scheme in ["Bearer", "Basic", "Digest", "NTLM", "Hawk", "vapid"] {
             assert!(
                 AUTH_HEADER_SCHEMES.contains(&scheme),
                 "{scheme} is a scheme the lanes must keep"
@@ -9647,15 +9667,11 @@ mod tests {
             // or malformed/quote-desynced) fail closed whole to `***`, while
             // bare-`=` fields still respect `&` outside quotes.
             (
-                r#"Authorization: Hawk id="abc",mac="SECRETMARKER123""#,
-                "Authorization: ***",
-            ),
-            (
                 r#"Authorization: Signature keyId="k",signature="SECRETMARKER123""#,
                 "Authorization: ***",
             ),
             (
-                "Authorization: Hawk id=abc, mac=SECRETMARKER123",
+                r#"Authorization: CustomScheme id="abc",mac="SECRETMARKER123""#,
                 "Authorization: ***",
             ),
             (
@@ -9663,19 +9679,23 @@ mod tests {
                 "Authorization: ***",
             ),
             (
-                r#"Authorization: Hawk id="abc",mac="SECRET" status=500"#,
-                "Authorization: *** status=500",
-            ),
-            (
-                r#"Authorization: Hawk id="unclosed,mac="SECRET"#,
+                "Authorization: Signature keyId=k, signature=SECRETMARKER123",
                 "Authorization: ***",
             ),
             (
-                r#"Authorization=Hawk id="a&b",mac="SECRET"&next=1"#,
+                r#"Authorization: Signature id="abc",mac="SECRET" status=500"#,
+                "Authorization: *** status=500",
+            ),
+            (
+                r#"Authorization: CustomScheme id="unclosed,mac="SECRET"#,
+                "Authorization: ***",
+            ),
+            (
+                r#"Authorization=Signature id="a&b",mac="SECRET"&next=1"#,
                 "Authorization=***&next=1",
             ),
             (
-                "Authorization: Hawk id=, mac=SECRETMARKER123",
+                "Authorization: Signature id=, mac=SECRETMARKER123",
                 "Authorization: ***",
             ),
         ] {
@@ -9718,6 +9738,33 @@ mod tests {
                 "Authorization: Bearer github~abc1234def56 trailing",
                 "Authorization: Bearer github~abc1234def56 ***",
             ),
+            // `Hawk` is in the closed table, so it keeps its scheme prefix and
+            // masks only the credential like every other known scheme.
+            (
+                "Authorization: Hawk mac=SECRETMARKER123",
+                "Authorization: Hawk ***",
+            ),
+            (
+                "Authorization: hAwK mac=SECRETMARKER123",
+                "Authorization: hAwK ***",
+            ),
+            (
+                r#"Authorization: Hawk id="abc",mac="SECRETMARKER123""#,
+                "Authorization: Hawk ***",
+            ),
+            (
+                "Authorization: Hawk id=abc, mac=SECRETMARKER123",
+                "Authorization: Hawk ***",
+            ),
+            (
+                r#"Authorization: Hawk id="unclosed,mac="SECRET"#,
+                "Authorization: Hawk ***",
+            ),
+            (
+                r#"Authorization=Hawk id="a&b",mac="SECRET"&next=1"#,
+                "Authorization=Hawk ***&next=1",
+            ),
+            ("Authorization: Hawk status=500", "Authorization: Hawk ***"),
         ] {
             assert_eq!(scrub(text, RuleSet::AUTH_HEADERS_STRICT), want, "{text:?}");
         }
