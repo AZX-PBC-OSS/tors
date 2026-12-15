@@ -11858,9 +11858,10 @@ the message or re-parsing the bytes with `pdf_security`. The tag covers
 `PdfDocument.open`, `AsyncPdfDocument.open`, `open_pdf`, and the seven raising
 standalone probes (`pdf_classify`, `pdf_extract`, `pdf_page_count`,
 `pdf_page_labels`, `pdf_page_markdown`, `pdf_page_text`, `pdf_link_uris`) plus
-their `aio.*` twins, so every entry that can refuse a locked document reports it
-the same way. The multi-format entries (`to_markdown`, `to_text`, and the
-generic `page_geometry`/`page_layout`/`page_tables`/`page_images`/
+their `aio.*` twins, so every entry on the direct PDF lane that can refuse a
+locked document reports it the same way. The multi-format entries
+(`to_markdown`, `to_text`, and the generic
+`page_geometry`/`page_layout`/`page_tables`/`page_images`/
 `page_text_chars` probes) route through the convert lane and stay untagged, so read
 an absent `.kind` as "unclassified by this gate", never as "definitely
 unencrypted". The tag classifies the encryption gate; it does not promise that a
@@ -13066,10 +13067,10 @@ message verbatim plus `.kind == "encrypted"`, so
 text or re-reading the bytes; a wrong password is the separate "did not
 unlock" refusal, with no `.kind`. The tag classifies the encryption gate and
 does not promise that a password unlocks the document (a malformed `/Encrypt`
-dictionary reaches the same refusal). The standalone probes and
-the async twin below carry the same tag. `backend="anydoc"` is refused before
-any work runs (this surface needs the per-page engine anydoc's PDF lane does not
-expose).
+dictionary reaches the same refusal). The seven raising standalone `pdf_*`
+probes and the async twin below carry the same tag. `backend="anydoc"` is
+refused before any work runs (this surface needs the per-page engine anydoc's
+PDF lane does not expose).
 
 The reads share the standalone calls' per-page implementations, so their
 answers cannot drift: `page_count` and `security()` are the cached `O(1)`
