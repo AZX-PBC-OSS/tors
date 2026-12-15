@@ -95,10 +95,11 @@ pub fn grapheme_count(text: &str) -> usize {
 ///
 /// Pure-ASCII text takes the GB3 shortcut instead of the table walk: one
 /// byte is one codepoint there, so an O(1) byte comparison answers each
-/// offset and no segmentation state is carried. At whole-file sizes the
-/// bounds vector's own writes dominate the call, so the saving measured
-/// against the table walk is small there (parity on the 12 MiB prose corpus
-/// here); the shortcut costs nothing and removes the state machine entirely.
+/// offset and no segmentation state is carried. The shortcut costs nothing
+/// and removes the state machine entirely. At whole-file sizes the bounds
+/// vector's own writes dominate the call, so what the shortcut saves is
+/// host-sensitive there; the `prose` and `crlf` `grapheme_bounds` cells in
+/// `benches/text.rs` are the reference.
 /// Every other text accumulates each cluster's codepoint length in one pass
 /// (each codepoint is counted exactly once across all clusters, so the total
 /// work stays O(text)).

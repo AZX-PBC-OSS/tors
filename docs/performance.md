@@ -406,12 +406,14 @@ pass. An arbitrary chunk boundary is not a fresh UAX #29 text start; resuming
 there would require lookback context.
 
 The whole-ASCII fast path in the Rust core (a per-byte GB3 boundary test
-instead of the table-driven walk) cuts that core pass by about 30% on 12 MiB
-of ASCII prose or CRLF text: 33ms against 44-49ms in the bench lane. It is a
-core win only. On 4 MiB of prose the detached scan measures 8ms of thread CPU against
-309ms for the whole `grapheme_bounds` call, so the O(spans) tuple marshalling
-dominates the wall by an order of magnitude and no Python-visible speedup
-follows from the ASCII path.
+instead of the table-driven walk) removes the segmenter's state machine
+entirely. It is a core win only, and a host-sensitive one at whole-file sizes,
+where the bounds vector's own writes dominate the cell: the `prose` and `crlf`
+`grapheme_bounds` cells in `benches/text.rs` are the reference rather than a
+quoted band. On 4 MiB of prose the detached scan measures 8ms of thread CPU
+against 309ms for the whole `grapheme_bounds` call, so the O(spans) tuple
+marshalling dominates the wall by an order of magnitude and no Python-visible
+speedup follows from the ASCII path.
 
 ## Snippet grounding (`highlight`)
 

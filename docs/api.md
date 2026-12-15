@@ -2753,10 +2753,12 @@ The UAX #29 extended grapheme clusters as `(start, end)` pairs in Python `str`
 index (codepoint) units, so `text[start:end]` is the cluster; the bounds cover
 `[0, len(text))` contiguously and joining the slices reproduces the input, with
 one span per cluster (`len(grapheme_bounds(text)) == grapheme_count(text)`).
-These are the clusters a `\X` match in PCRE returns, as the
-`unicode-segmentation` crate defines them under its pinned Unicode 18.0.0 tables
-(see [Dependencies and licensing](dependencies.md)). The stdlib has no
-segmenter at all: the gap this family fills.
+These are the clusters a `\X` match in PCRE returns at the same Unicode
+version: the `unicode-segmentation` crate defines them under its pinned
+Unicode 18.0.0 tables (see [Dependencies and licensing](dependencies.md)), so
+a PCRE build whose tables predate GB9c splits the Indic conjunct clusters this
+function keeps whole. The stdlib has no segmenter at all: the gap this family
+fills.
 
 Offsets are indices into the string you pass in, with nothing applied first: no
 normalization, case folding, or HTML processing, so the spans compose directly
@@ -2771,9 +2773,9 @@ single GIL-held pass, measured ~19ns per span (~80ms for 4.19M spans). The
 iterator below never builds that list.
 
 The whole-input ASCII case takes a fast path in the Rust core (a per-byte GB3
-boundary test instead of the table-driven walk, which cuts that core pass by
-about 30%). That is a core speedup only: on dense ASCII the O(spans) tuple
-marshalling dominates the return by an order of magnitude, so the call's
+boundary test instead of the table-driven walk, so the pass carries no
+segmentation state). That is a core-pass win only: on dense ASCII the O(spans)
+tuple marshalling dominates the return by an order of magnitude, so the call's
 Python-visible wall does not move with it.
 
 ```python
