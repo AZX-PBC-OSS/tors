@@ -8,7 +8,7 @@ use crate::segmentation_impl;
 
 /// `tors.grapheme_count`: the number of UAX #29 extended grapheme clusters
 /// (the stdlib has no segmenter at all, which is the gap this fills). Backed
-/// by `unicode-segmentation` (Unicode 17.0.0 tables) and pinned by the
+/// by `unicode-segmentation` (Unicode 18.0.0 tables) and pinned by the
 /// hand-derived table plus structural properties in
 /// tests/test_segmentation.py; see `src/segmentation_impl.rs` for the rules
 /// cited per case.
