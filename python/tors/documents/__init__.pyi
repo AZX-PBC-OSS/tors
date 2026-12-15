@@ -1220,9 +1220,9 @@ def pdf_classify(
     ``pages_needing_ocr``, ``has_text``, and ``image_only`` describe only the
     selected pages. ``max_pages=`` is a pre-inspection ceiling on the
     normalized ``pages=`` selection (the whole document when ``pages=None``):
-    an over-limit selection raises ``ValueError`` before any page is
-    classified, and it is refused even when the first selected page itself is
-    damaged.
+    an over-limit selection raises a plain ``ValueError`` carrying
+    ``.kind == "page_limit_exceeded"`` before any page is classified, and it
+    is refused even when the first selected page itself is damaged.
     Runs GIL-free."""
 
 def pdf_extract(
@@ -1253,9 +1253,9 @@ def pdf_extract(
     of that order. Both ordered modes fall back to ``"raw"`` byte for byte
     where the page's layout cannot be determined. ``max_pages=`` is a
     pre-extraction ceiling on the
-    document's page count: an over-limit call raises ``ValueError`` before any
-    page content is read, and it is refused even when the first page itself is
-    damaged."""
+    document's page count: an over-limit call raises a plain ``ValueError``
+    carrying ``.kind == "page_limit_exceeded"`` before any page content is
+    read, and it is refused even when the first page itself is damaged."""
 
 def pdf_page_count(
     path: str | os.PathLike[str] | None = None,
@@ -1336,9 +1336,10 @@ def pdf_page_markdown(
     password raises one without ``.kind``); an explicit ``max_bytes=``
     binds before the read, ``None`` retains the finite 512 MiB read
     backstop. ``max_pages=`` is a pre-extraction ceiling on the normalized
-    selection's length: an over-limit call raises ``ValueError`` before any
-    selected page is converted, and it is refused even when the first selected
-    page itself is damaged. Runs GIL-free."""
+    selection's length: an over-limit call raises a plain ``ValueError``
+    carrying ``.kind == "page_limit_exceeded"`` before any selected page is
+    converted, and it is refused even when the first selected page itself is
+    damaged. Runs GIL-free."""
 
 def pdf_page_text(
     path: str | os.PathLike[str] | None = None,
@@ -1375,9 +1376,9 @@ def pdf_page_text(
     fall back to ``"raw"`` byte for byte where the page's layout cannot be
     determined.
     ``max_pages=`` is a pre-extraction ceiling on the normalized selection's
-    length: an over-limit call raises ``ValueError`` before any selected page
-    is converted, and it is refused even when the first selected page itself is
-    damaged.
+    length: an over-limit call raises a plain ``ValueError`` carrying
+    ``.kind == "page_limit_exceeded"`` before any selected page is converted,
+    and it is refused even when the first selected page itself is damaged.
     Runs GIL-free."""
 
 def pdf_security(
@@ -1428,9 +1429,9 @@ def pdf_link_uris(
     ``.kind``); an explicit ``max_bytes=`` binds before the read, ``None`` retains the
     finite 512 MiB read backstop. ``max_pages=`` is a pre-inspection
     ceiling on the document's page count (this walk has no ``pages=``
-    selection): an over-limit call raises ``ValueError`` before any page's
-    annotations are read, and it is refused even when the first page itself
-    is damaged."""
+    selection): an over-limit call raises a plain ``ValueError`` carrying
+    ``.kind == "page_limit_exceeded"`` before any page's annotations are read,
+    and it is refused even when the first page itself is damaged."""
 
 def page_geometry(
     path: str | os.PathLike[str] | None = None,
@@ -1466,7 +1467,9 @@ def page_geometry(
     This surface has no ``pages=`` selection (a page index cannot name a
     section, slide, or worksheet), so the ceiling is charged against the TOTAL
     count and it is PDF-only: any other format raises ``ValueError`` before
-    its engine runs.
+    its engine runs (that applicability refusal stays untagged), while an
+    over-limit PDF raises a plain ``ValueError`` carrying
+    ``.kind == "page_limit_exceeded"``.
     Runs GIL-free."""
 
 def page_layout(
@@ -1551,8 +1554,10 @@ def page_layout(
     office leg and msg under ``format=None`` (explicit ``format="msg"`` skips
     the read). ``max_pages=`` is a pre-inspection ceiling on the normalized
     ``pages=`` selection (the whole document when ``pages=None``): an over-limit
-    selection raises ``ValueError`` before any page is read, and it is
-    PDF-only, so any other format refuses it before its engine runs.
+    selection raises a plain ``ValueError`` carrying
+    ``.kind == "page_limit_exceeded"`` before any page is read, and it is
+    PDF-only, so any other format refuses it before its engine runs (that
+    applicability refusal stays untagged).
     Runs GIL-free."""
 
 def page_tables(
@@ -3022,6 +3027,10 @@ class PdfDocument:
     classifies the encryption gate and does not promise that a password unlocks
     the document (a malformed ``/Encrypt`` dictionary reaches the same
     refusal). A wrong password raises a plain ``ValueError`` without ``.kind``.
+
+    A budgeted read (``max_pages=``) that refuses raises the same plain
+    ``ValueError`` its standalone twin does, carrying
+    ``.kind == "page_limit_exceeded"``.
     """
 
     @staticmethod

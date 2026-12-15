@@ -810,17 +810,17 @@ class TestEncryptedPdfs:
         self, tmp_path: Path
     ) -> None:
         """The tag is the encryption gate's alone. A corrupt or truncated
-        document, an input over ``max_bytes=``, a page-budget refusal, a
-        capability refusal, an out-of-range ``pages=``, and a missing path
-        stay exactly what they were: a caller reading ``kind`` never mistakes
-        a different failure for a password-locked PDF, and an absent
-        attribute keeps meaning "unclassified by this gate"."""
+        document, an input over ``max_bytes=``, a capability refusal, an
+        out-of-range ``pages=``, and a missing path stay exactly what they
+        were: a caller reading ``kind`` never mistakes a different failure for
+        a password-locked PDF, and an absent attribute keeps meaning
+        "unclassified by these gates". The page budget is the other
+        classified refusal, and it reports its own kind instead."""
         two_page = generate_pdf_two_page()
         refusals = (
             lambda: pdf_page_count(data=b"not a pdf"),
             lambda: pdf_page_count(data=b"%PDF-1.4\n"),
             lambda: PdfDocument.open(data=two_page, max_bytes=1),
-            lambda: pdf_extract(data=two_page, max_pages=1),
             lambda: pdf_classify(data=two_page, backend="anydoc"),
             lambda: pdf_page_text(data=two_page, pages=[9]),
         )
@@ -828,11 +828,18 @@ class TestEncryptedPdfs:
             with pytest.raises(ValueError) as raised:
                 refusal()
             assert type(raised.value) is ValueError
-            assert getattr(raised.value, "kind", None) is None
+            _assert_untagged(raised.value)
+
+        # The page budget is the other classified refusal, and it is told
+        # apart by its own kind rather than by the encryption tag.
+        with pytest.raises(ValueError) as budget:
+            pdf_extract(data=two_page, max_pages=1)
+        _assert_page_limit_refusal(budget.value)
 
         with pytest.raises(FileNotFoundError) as missing:
             pdf_page_count(path=tmp_path / "absent.pdf")
         assert isinstance(missing.value, OSError)
+        _assert_untagged(missing.value)
 
     def test_the_right_password_converts_every_lane(self) -> None:
         """The unlock: with the right password the document is exactly the
@@ -1674,13 +1681,16 @@ class TestPdfPageSelectionAndCeilingArguments:
         raised before the bytes are parsed (junk bytes prove no read ran)."""
         for call in (pdf_extract, pdf_page_markdown, pdf_page_text):
             for bad in (True, False, 1.5, "2", b"2"):
-                with pytest.raises(TypeError, match="max_pages"):
+                with pytest.raises(TypeError, match="max_pages") as raised:
                     call(data=b"junk bytes", max_pages=bad)
+                _assert_untagged(raised.value)
             for bad in (0, -1):
-                with pytest.raises(ValueError, match="max_pages must be positive"):
+                with pytest.raises(ValueError, match="max_pages must be positive") as raised:
                     call(data=b"junk bytes", max_pages=bad)
-            with pytest.raises(ValueError, match="max_pages .* is too large"):
+                _assert_untagged(raised.value)
+            with pytest.raises(ValueError, match="max_pages .* is too large") as raised:
                 call(data=b"junk bytes", max_pages=2**70)
+            _assert_untagged(raised.value)
 
     def test_max_pages_is_validated_last_in_the_argument_order(self) -> None:
         """The trailing argument does not jump ahead of the source, lane,
@@ -1722,13 +1732,41 @@ class TestPdfPageSelectionAndCeilingArguments:
         )
 
 
+def _assert_page_limit_refusal(
+    refusal: BaseException, count: int = 2, limit: int = 1
+) -> None:
+    """The caller ``max_pages=`` ceiling's one Python shape: a plain built-in
+    ``ValueError`` (never a subclass) with the byte-pinned message for
+    ``count`` against ``limit``, no engine prefix, and only
+    ``.kind == "page_limit_exceeded"`` attached, so a caller tells a policy
+    refusal from every other ``ValueError`` without matching text. The
+    defaults are the two-page fixture with ``max_pages=1`` that most ceiling
+    tests use."""
+    assert type(refusal) is ValueError, refusal
+    assert str(refusal) == (
+        f"PDF extraction count {count} exceeds the max_pages ceiling of {limit}"
+    ), refusal
+    assert "Invalid PDF" not in str(refusal), refusal
+    assert getattr(refusal, "kind", None) == "page_limit_exceeded", refusal
+    assert not hasattr(refusal, "count"), refusal
+    assert not hasattr(refusal, "limit"), refusal
+
+
+def _assert_untagged(refusal: BaseException) -> None:
+    """The refusal claims no classification: an absent ``.kind`` is the
+    contract for every non-ceiling ``ValueError`` (and the encryption gate's
+    own ``"encrypted"`` is pinned where that lane applies)."""
+    assert getattr(refusal, "kind", None) is None, refusal
+
+
 class TestPdfInspectionPageCeilings:
     """The pre-inspection ``max_pages=`` ceiling on the inspection
     surfaces: ``pdf_classify`` and ``page_layout`` charge the NORMALIZED
     ``pages=`` selection, while ``page_geometry`` and ``pdf_link_uris`` have
     no ``pages=`` at all and charge the document's total page count. All four
     refuse over-limit documents with the extraction family's byte-pinned
-    plain ``ValueError``, and the argument itself is validated last, under
+    plain ``ValueError`` carrying ``.kind == "page_limit_exceeded"``, and the
+    argument itself is validated last, under
     the GIL. The damaged-first-page check below proves pre-read refusal
     behaviourally for ``pdf_classify``, ``page_layout``, and
     ``pdf_link_uris``; ``page_geometry`` deliberately converts per-page read
@@ -1760,10 +1798,7 @@ class TestPdfInspectionPageCeilings:
         for call in self._inspection_surfaces():
             with pytest.raises(ValueError) as raised:
                 call(data=blob, max_pages=1)
-            assert str(raised.value) == (
-                "PDF extraction count 2 exceeds the max_pages ceiling of 1"
-            )
-            assert "Invalid PDF" not in str(raised.value)
+            _assert_page_limit_refusal(raised.value)
 
     def test_the_selection_surfaces_charge_the_normalized_selection(self) -> None:
         """Repeats and caller order collapse before the charge, so
@@ -1782,9 +1817,7 @@ class TestPdfInspectionPageCeilings:
         for call in (pdf_classify, page_layout):
             with pytest.raises(ValueError) as raised:
                 call(data=blob, pages=[0, 0, 1], max_pages=1)
-            assert str(raised.value) == (
-                "PDF extraction count 2 exceeds the max_pages ceiling of 1"
-            )
+            _assert_page_limit_refusal(raised.value)
 
     def test_a_small_selection_on_a_large_document_charges_only_the_selection(self) -> None:
         """The selection budget stays independent of the physical page count
@@ -1801,9 +1834,7 @@ class TestPdfInspectionPageCeilings:
 
         with pytest.raises(ValueError) as raised:
             page_geometry(data=blob, max_pages=999)
-        assert str(raised.value) == (
-            "PDF extraction count 1000 exceeds the max_pages ceiling of 999"
-        )
+        _assert_page_limit_refusal(raised.value, count=1_000, limit=999)
 
     def test_the_selection_refusals_precede_the_ceiling(self) -> None:
         """The ceiling is charged after the selection resolves, so an empty
@@ -1816,11 +1847,13 @@ class TestPdfInspectionPageCeilings:
             assert str(raised.value) == (
                 "pages= selected no pages: pass None for the whole document"
             )
+            _assert_untagged(raised.value)
             with pytest.raises(ValueError) as raised:
                 call(data=blob, pages=[0, 2], max_pages=1)
             assert str(raised.value) == (
                 "page index 2 is out of range for a 2-page document (pages= is 0-based)"
             )
+            _assert_untagged(raised.value)
 
     def test_classify_layout_and_the_link_walk_refuse_before_the_first_page_is_read(
         self,
@@ -1848,30 +1881,38 @@ class TestPdfInspectionPageCeilings:
         for call in (pdf_classify, page_layout, pdf_link_uris):
             with pytest.raises(ValueError) as raised:
                 call(data=blob, max_pages=1)
-            assert str(raised.value) == (
-                "PDF extraction count 2 exceeds the max_pages ceiling of 1"
-            )
+            _assert_page_limit_refusal(raised.value)
             with pytest.raises(ValueError) as raised:
                 call(data=blob)
             assert str(raised.value).startswith("Invalid PDF:"), (
                 f"the unbudgeted control must reach the damage: {raised.value}"
             )
+            _assert_untagged(raised.value)
 
         with pytest.raises(ValueError) as raised:
             page_geometry(data=blob, max_pages=1)
-        assert str(raised.value) == (
-            "PDF extraction count 2 exceeds the max_pages ceiling of 1"
-        )
+        _assert_page_limit_refusal(raised.value)
         assert page_geometry(data=blob) == [None, None]
 
     def test_the_ceiling_never_masks_a_document_that_does_not_parse(self) -> None:
         """The ceiling is charged after the open, so bytes that are not a PDF
         still fail closed on the parse: a caller budget never reports a page
-        count the unreadable document never declared."""
-        for call in (pdf_classify, pdf_link_uris):
-            with pytest.raises(ValueError) as raised:
-                call(data=ENGINES_CORPUS["docx"], max_pages=1)
-            assert "max_pages ceiling" not in str(raised.value), raised.value
+        count the unreadable document never declared, and that refusal stays
+        untagged."""
+        for data in (ENGINES_CORPUS["docx"], b"not a pdf", b"%PDF-1.4\n"):
+            for call in (
+                pdf_classify,
+                pdf_extract,
+                pdf_link_uris,
+                pdf_page_markdown,
+                pdf_page_text,
+                page_geometry,
+                page_layout,
+            ):
+                with pytest.raises(ValueError) as raised:
+                    call(data=data, max_pages=1)
+                assert "max_pages ceiling" not in str(raised.value), raised.value
+                _assert_untagged(raised.value)
 
     def test_a_zero_page_document_fits_every_positive_budget(self) -> None:
         empty = generate_pdf_zero_pages()
@@ -1880,19 +1921,62 @@ class TestPdfInspectionPageCeilings:
         assert page_geometry(data=empty, max_pages=1) == []
         assert pdf_link_uris(data=empty, max_pages=1) == []
 
+    def test_the_path_lane_carries_the_same_classified_refusal(
+        self, tmp_path: Path
+    ) -> None:
+        """``path=`` and ``data=`` share one open and one ceiling, so the
+        direct (``pdf_classify``) and generic (``page_geometry``) path calls
+        classify the refusal exactly as their in-memory twins do."""
+        path = materialize_engine(tmp_path, "pdf_two_page")
+        with pytest.raises(ValueError) as raised:
+            pdf_classify(path=path, max_pages=1)
+        _assert_page_limit_refusal(raised.value)
+        assert (
+            pdf_classify(path=path, max_pages=2).page_kinds
+            == pdf_classify(path=path).page_kinds
+        )
+        with pytest.raises(ValueError) as raised:
+            page_geometry(path=path, max_pages=1)
+        _assert_page_limit_refusal(raised.value)
+        assert page_geometry(path=path, max_pages=2) == page_geometry(path=path)
+
+        missing = tmp_path / "absent.pdf"
+        for call in (pdf_classify, page_geometry):
+            with pytest.raises(FileNotFoundError) as raised:
+                call(path=missing, max_pages=1)
+            _assert_untagged(raised.value)
+
+    def test_the_input_budget_precedes_and_outranks_the_ceiling(self) -> None:
+        """A real nonzero ``max_bytes=`` overflow binds before the read, so it
+        reports instead of the page count and carries no classification; a
+        deferred zero budget is the service's own argument refusal, also
+        untagged."""
+        two_page = generate_pdf_mixed()
+        for call in (pdf_extract, page_geometry):
+            with pytest.raises(ValueError) as raised:
+                call(data=two_page, max_bytes=1, max_pages=1)
+            assert "max_bytes" in str(raised.value), raised.value
+            _assert_untagged(raised.value)
+            with pytest.raises(ValueError, match="max_bytes must be positive") as zero:
+                call(data=two_page, max_bytes=0)
+            _assert_untagged(zero.value)
+
     def test_max_pages_refuses_bad_values_under_the_gil(self, tmp_path: Path) -> None:
         """A bool or non-int is a ``TypeError`` and a non-positive or
         oversized int a ``ValueError``, both naming ``max_pages`` and both
         raised before the bytes are parsed (junk bytes prove no read ran)."""
         for call in self._inspection_surfaces():
             for bad in (True, False, 1.5, "2", b"2"):
-                with pytest.raises(TypeError, match="max_pages"):
+                with pytest.raises(TypeError, match="max_pages") as raised:
                     call(data=b"junk bytes", max_pages=bad)
+                _assert_untagged(raised.value)
             for bad in (0, -1):
-                with pytest.raises(ValueError, match="max_pages must be positive"):
+                with pytest.raises(ValueError, match="max_pages must be positive") as raised:
                     call(data=b"junk bytes", max_pages=bad)
-            with pytest.raises(ValueError, match="max_pages .* is too large"):
+                _assert_untagged(raised.value)
+            with pytest.raises(ValueError, match="max_pages .* is too large") as raised:
                 call(data=b"junk bytes", max_pages=2**70)
+            _assert_untagged(raised.value)
 
         # The argument contract is checked under the GIL, ahead of the read a
         # missing path would fail: an unreadable path never masks a bad budget.
@@ -1936,7 +2020,8 @@ class TestPdfInspectionPageCeilings:
     def test_the_encrypted_door_precedes_the_page_ceiling(self) -> None:
         """Opening and authenticating the PDF precedes counting its pages:
         an over-limit budget must not reveal the count of a locked document
-        or replace the wrong-password error."""
+        or replace the wrong-password error. The correct password passes the
+        door, so the same budget then refuses as the caller ceiling."""
         import io
 
         from pypdf import PdfWriter
@@ -1950,10 +2035,18 @@ class TestPdfInspectionPageCeilings:
         assert pdf_page_count(data=blob, password="torque") == 2
 
         for call in self._inspection_surfaces():
-            with pytest.raises(ValueError, match="encrypted and requires a password"):
+            with pytest.raises(ValueError, match="encrypted and requires a password") as raised:
                 call(data=blob, max_pages=1)
-            with pytest.raises(ValueError, match="did not unlock"):
+            assert getattr(raised.value, "kind", None) == (
+                "encrypted" if call in (pdf_classify, pdf_link_uris) else None
+            ), call
+            with pytest.raises(ValueError, match="did not unlock") as raised:
                 call(data=blob, password="not-the-password", max_pages=1)
+            _assert_untagged(raised.value)
+
+        with pytest.raises(ValueError) as raised:
+            pdf_extract(data=blob, password="torque", max_pages=1)
+        _assert_page_limit_refusal(raised.value)
 
     def test_trailing_positional_calls_keep_their_meaning(self) -> None:
         """``max_pages=`` is appended on all four surfaces, so every
@@ -1980,9 +2073,10 @@ class TestPdfInspectionPageCeilings:
         assert pdf_link_uris(None, blob, None, "auto", None, 2) == expected_links
 
     def test_aio_carries_the_ceiling_through_the_thread_hop(self) -> None:
-        """Both aio modules forward ``max_pages=`` unchanged: the budgeted
-        answer equals the sync one, and the over-limit refusal survives the
-        thread hop as the same plain ``ValueError``."""
+        """Both aio modules forward ``max_pages=`` on every one of the seven
+        budgeted standalone entries: the budgeted answer equals the sync one,
+        and the over-limit refusal survives the thread hop as the same plain
+        ``ValueError`` carrying ``.kind == "page_limit_exceeded"``."""
         from tors_documents import aio as payload_aio
 
         from tors.documents import aio as shim_aio
@@ -2000,17 +2094,27 @@ class TestPdfInspectionPageCeilings:
             assert (
                 asyncio.run(aio_module.pdf_link_uris(data=blob, max_pages=2)) == expected_links
             )
+            assert asyncio.run(aio_module.pdf_extract(data=blob, max_pages=2))[0] == (
+                pdf_extract(data=blob)[0]
+            )
+            assert asyncio.run(aio_module.pdf_page_markdown(data=blob, max_pages=2)) == (
+                pdf_page_markdown(data=blob)
+            )
+            assert asyncio.run(aio_module.pdf_page_text(data=blob, max_pages=2)) == (
+                pdf_page_text(data=blob)
+            )
             for call in (
                 aio_module.pdf_classify,
-                aio_module.page_layout,
-                aio_module.page_geometry,
+                aio_module.pdf_extract,
                 aio_module.pdf_link_uris,
+                aio_module.pdf_page_markdown,
+                aio_module.pdf_page_text,
+                aio_module.page_geometry,
+                aio_module.page_layout,
             ):
                 with pytest.raises(ValueError) as raised:
                     asyncio.run(call(data=blob, max_pages=1))
-                assert str(raised.value) == (
-                    "PDF extraction count 2 exceeds the max_pages ceiling of 1"
-                )
+                _assert_page_limit_refusal(raised.value)
 
 
 class TestPdfColumnEvidence:
@@ -2326,14 +2430,43 @@ class TestPdfDocumentHandle:
                     getattr(doc, method)(**options)
                 with pytest.raises(ValueError) as expected:
                     standalone(data=raw, **options)
-                assert str(raised.value) == str(expected.value) == (
-                    "PDF extraction count 2 exceeds the max_pages ceiling of 1"
-                ), method
+                assert str(raised.value) == str(expected.value), method
+                _assert_page_limit_refusal(raised.value)
             with pytest.raises(ValueError) as out_of_range:
                 doc.page_text(pages=[2])
             assert str(out_of_range.value) == (
                 "page index 2 is out of range for a 2-page document (pages= is 0-based)"
             )
+            _assert_untagged(out_of_range.value)
+
+            # An invalid budget is the argument contract's untagged refusal,
+            # never the ceiling's classification.
+            for bad, error in (
+                (True, TypeError),
+                (False, TypeError),
+                (1.5, TypeError),
+                ("2", TypeError),
+                (b"2", TypeError),
+                (0, ValueError),
+                (-1, ValueError),
+                (2**70, ValueError),
+            ):
+                with pytest.raises(error, match="max_pages") as bad_budget:
+                    doc.extract(max_pages=bad)
+                _assert_untagged(bad_budget.value)
+            with pytest.raises(ValueError, match="selected no pages") as empty:
+                doc.page_text(pages=[], max_pages=1)
+            _assert_untagged(empty.value)
+            with pytest.raises(ValueError, match="out of range") as selected:
+                doc.page_markdown(pages=[0, 2], max_pages=1)
+            _assert_untagged(selected.value)
+
+            # The ceiling charges the NORMALIZED selection, so repeats and
+            # caller order collapse before the charge on every selection read.
+            for method in ("classify", "page_layout", "page_markdown", "page_text"):
+                with pytest.raises(ValueError) as deduped:
+                    getattr(doc, method)(pages=[0, 0, 1], max_pages=1)
+                _assert_page_limit_refusal(deduped.value)
 
     def test_layout_char_and_table_reads_match_the_standalone_entries(self) -> None:
         """The layout, char, and table reads on a content-bearing fixture are
@@ -2389,6 +2522,13 @@ class TestPdfDocumentHandle:
         assert type(cached.value) is ValueError
         assert str(cached.value) == "PdfDocument is closed"
         assert getattr(cached.value, "kind", None) is None
+
+        # A budgeted read after close is the lifecycle refusal, not the
+        # ceiling: closed precedes every option.
+        with pytest.raises(ValueError) as closed_budget:
+            doc.extract(max_pages=1)
+        assert str(closed_budget.value) == "PdfDocument is closed"
+        _assert_untagged(closed_budget.value)
 
         with pytest.raises(ValueError) as entered:
             doc.__enter__()
@@ -2740,6 +2880,11 @@ class TestAsyncPdfDocument:
             assert str(cached.value) == "PdfDocument is closed"
             assert getattr(cached.value, "kind", None) is None
 
+            with pytest.raises(ValueError) as closed_budget:
+                await doc.extract(max_pages=1)
+            assert str(closed_budget.value) == "PdfDocument is closed"
+            _assert_untagged(closed_budget.value)
+
         asyncio.run(scenario())
 
     def test_async_handle_forwards_every_option(self) -> None:
@@ -2760,9 +2905,32 @@ class TestAsyncPdfDocument:
                         await getattr(doc, method)(**options)
                     with pytest.raises(ValueError) as expected:
                         standalone(data=raw, **options)
-                    assert str(raised.value) == str(expected.value) == (
-                        "PDF extraction count 2 exceeds the max_pages ceiling of 1"
-                    ), method
+                    assert str(raised.value) == str(expected.value), method
+                    _assert_page_limit_refusal(raised.value)
+
+                for bad, error in (
+                    (True, TypeError),
+                    (False, TypeError),
+                    (1.5, TypeError),
+                    ("2", TypeError),
+                    (b"2", TypeError),
+                    (0, ValueError),
+                    (-1, ValueError),
+                    (2**70, ValueError),
+                ):
+                    with pytest.raises(error, match="max_pages") as bad_budget:
+                        await doc.extract(max_pages=bad)
+                    _assert_untagged(bad_budget.value)
+                with pytest.raises(ValueError, match="selected no pages") as empty:
+                    await doc.page_text(pages=[], max_pages=1)
+                _assert_untagged(empty.value)
+                with pytest.raises(ValueError, match="out of range") as selected:
+                    await doc.page_markdown(pages=[0, 2], max_pages=1)
+                _assert_untagged(selected.value)
+                for method in ("classify", "page_layout", "page_markdown", "page_text"):
+                    with pytest.raises(ValueError) as deduped:
+                        await getattr(doc, method)(pages=[0, 0, 1], max_pages=1)
+                    _assert_page_limit_refusal(deduped.value)
 
             columns = generate_pdf_layout_columns()
             async with aio.open_pdf(data=columns) as doc:

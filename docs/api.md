@@ -11873,6 +11873,17 @@ unlock this PDF", with no `.kind`. The unlock rides
 the pdf_oxide lane, the default `auto` and forced `oxide` both; `backend="anydoc"`
 on a PDF has no unlock and refuses encrypted documents outright.
 
+On the documents surfaces, a classified refusal carries `.kind`, always set on
+an otherwise plain built-in `ValueError` (`type(exc) is ValueError`) so existing
+`except ValueError` code is unaffected: `"encrypted"` for the encryption gate
+and `"page_limit_exceeded"` for a caller `max_pages=` ceiling. Read it with
+`getattr(exc, "kind", None)`: an absent attribute means unclassified by those
+two documents gates, never "definitely not one of them". Every other documents
+refusal (a malformed or corrupt document, an invalid option such as a
+`max_pages=` of `0`, an invalid `pages=` selection, a non-PDF `max_pages=`
+applicability refusal, an input over `max_bytes=`, a missing path, and the
+document's own 50,000-page safety cap) stays untagged.
+
 `max_bytes=` is the input ceiling, and its contract has two halves. An explicit
 `max_bytes` binds every engine lane, pdf and HTML included, and is enforced
 before the authoritative read or copy: the file's size at open and the buffer's
@@ -12501,10 +12512,12 @@ raised under the GIL before any file is read or decrypted.
 positive `int` (a bool or non-int is a `TypeError`, zero or negative a
 `ValueError`, both naming `max_pages`), or `None` (the default) for no caller
 ceiling. A document with more pages raises a plain `ValueError`
-(`PDF extraction count N exceeds the max_pages ceiling of M`) after the page
-tree is counted and strictly before any page content is read: the refusal
+(`PDF extraction count N exceeds the max_pages ceiling of M`), carrying
+`.kind == "page_limit_exceeded"`, after the page tree is counted and strictly
+before any page content is read: the refusal
 wins even when the first page itself is damaged. Values above 50,000 are
-accepted; the 50,000-page document safety cap still applies independently. The
+accepted; the 50,000-page document safety cap still applies independently and
+stays untagged (it is an open-time structural guard, not a caller policy). The
 argument never truncates: an over-limit
 call refuses instead of returning a partial document.
 
@@ -12758,7 +12771,8 @@ length: `pages=None` is bounded by the document's page count, and `pages=` by
 `sorted(set(pages))`'s length. An over-limit call raises the same plain
 `ValueError` after the selection resolves and strictly before the first
 selected page is converted, so it is refused even when that page is damaged.
-It never truncates.
+That `ValueError` carries `.kind == "page_limit_exceeded"`, like
+`pdf_extract`'s own ceiling. It never truncates.
 
 Citing across surfaces: the per-page lists line up only when they describe the
 same bytes. When zipping `pdf_page_markdown` with `pdf_page_labels` or
@@ -12887,7 +12901,8 @@ strings), and an explicit budget binds pre-read. The whole open+parse+extract pa
 
 `max_pages=` is [`pdf_extract`'s pre-extraction
 ceiling](#torsdocumentspdf_extract) applied to the normalized selection's
-length, with the same plain `ValueError` and the same pre-extraction
+length, with the same plain `ValueError` carrying `.kind ==
+"page_limit_exceeded"` and the same pre-extraction
 precedence described for
 [`pdf_page_markdown`](#torsdocumentspdf_page_markdown). It never truncates.
 
@@ -13074,7 +13089,9 @@ text or re-reading the bytes; a wrong password is the separate "did not
 unlock" refusal, with no `.kind`. The tag classifies the encryption gate and
 does not promise that a password unlocks the document (a malformed `/Encrypt`
 dictionary reaches the same refusal). The seven raising standalone `pdf_*`
-probes and the async twin below carry the same tag. `backend="anydoc"` is
+probes and the async twin below carry the same tag. A budgeted read
+(`max_pages=`) that refuses raises its standalone twin's plain `ValueError`
+carrying `.kind == "page_limit_exceeded"`. `backend="anydoc"` is
 refused before any work runs (this surface needs the per-page engine anydoc's
 PDF lane does not expose).
 
@@ -13159,10 +13176,12 @@ inspection surfaces take, charged against the document's total page count
 a `TypeError`, zero or negative a `ValueError`, both naming `max_pages`), or
 `None` (the default) for no caller ceiling. A document with more pages raises
 a plain `ValueError` (`PDF extraction count N exceeds the max_pages ceiling of
-M`) after the page tree is counted and before any page's annotations are read,
+M`), carrying `.kind == "page_limit_exceeded"`, after the page tree is
+counted and before any page's annotations are read,
 so the refusal wins even when the first page itself is damaged. Values above
 50,000 are accepted; the 50,000-page document safety cap still applies
-independently. The argument never truncates: an over-limit call refuses
+independently and stays untagged. The argument never truncates: an over-limit
+call refuses
 instead of returning a partial walk.
 
 ```python
@@ -13283,7 +13302,8 @@ not offsets into the subset. `pages=[]` raises the selection `ValueError`
 **`max_pages=`** is a pre-inspection ceiling on the NORMALIZED `pages=`
 selection (the document's page count when `pages=None`): an over-limit call
 raises a plain `ValueError` (`PDF extraction count N exceeds the max_pages
-ceiling of M`) before any page is classified, so it is refused even when the
+ceiling of M`), carrying `.kind == "page_limit_exceeded"`, before any page is
+classified, so it is refused even when the
 first selected page is damaged. Argument validation for `max_pages=` runs last
 among the binding-level option parses, under the GIL, so source-argument,
 `backend=`, `max_bytes=`-value, flag, and `pages=`-shape errors precede an
@@ -13401,7 +13421,9 @@ and it is strictly PDF-only: a non-PDF format raises `ValueError`
 runs, including on the no-geometry zero-read formats such as an explicit
 `format="html"` or `format="msg"`. An over-limit PDF raises a plain
 `ValueError` (`PDF extraction count N exceeds the max_pages ceiling of M`)
-before the first page's box is read.
+carrying `.kind == "page_limit_exceeded"`
+before the first page's box is read; the PDF-only applicability refusal above
+stays untagged.
 
 ```python
 import tors.documents
@@ -13491,9 +13513,11 @@ parallel to the NORMALIZED selection, and every entry carries its
 byte-pinned ones `to_markdown` raises). **`max_pages=`** is a pre-inspection
 ceiling on that normalized selection's length: an over-limit call raises a
 plain `ValueError` (`PDF extraction count N exceeds the max_pages ceiling of
-M`) before any page is read, so it is refused even when the first
+M`) carrying `.kind == "page_limit_exceeded"`
+before any page is read, so it is refused even when the first
 selected page is damaged. It is strictly PDF-only, refused on every other row
-before the engine dispatch exactly as `pages=` is. `backend=`/`password=`/`max_bytes=`
+before the engine dispatch exactly as `pages=` is (that applicability refusal
+stays untagged). `backend=`/`password=`/`max_bytes=`
 behave exactly as on `page_geometry`, refusal order included (a malformed
 `pages=`/`max_pages=`/`max_bytes` reports after the capability refusal).
 
@@ -15077,7 +15101,9 @@ always awaits the thread hop rather than closing synchronously on the event
 loop. The tagged encryption refusal crosses the hop unchanged:
 `AsyncPdfDocument.open`, `open_pdf`, and the direct `aio.pdf_*` probes raise the
 same plain `ValueError` with `.kind == "encrypted"` as their sync spellings, so
-`getattr(exc, "kind", None) == "encrypted"` reads the same on both lanes.
+`getattr(exc, "kind", None) == "encrypted"` reads the same on both lanes. A
+budgeted `max_pages=` read that refuses carries `.kind ==
+"page_limit_exceeded"` across the hop too.
 
 **Cancellation semantics**: `asyncio.to_thread` cannot cancel the native work, and a
 caller can be hurt by that. `wait_for`/`timeout()` on one of

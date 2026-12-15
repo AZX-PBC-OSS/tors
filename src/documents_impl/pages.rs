@@ -351,6 +351,9 @@ pub fn page_geometry_cow(
 /// total page count ([`pdf_impl::page_geometry_with_max_pages`]), and the
 /// refusal fires before the engine dispatch on every row, including the
 /// no-geometry zero-read formats, so it never depends on the bytes being read.
+/// An over-limit document is [`DocumentError::PageLimitExceeded`], distinct
+/// from the applicability refusal above: the binding raises it as a plain
+/// `ValueError` carrying `.kind = "page_limit_exceeded"`.
 pub fn page_geometry_with_max_pages(
     bytes: Vec<u8>,
     name_hint: Option<&str>,
@@ -721,7 +724,10 @@ pub fn page_layout_cow(
 /// The ceiling is PDF-only, and its refusal sits between the password-kind
 /// refusal and the `max_bytes` zero check: a section, slide, or worksheet is
 /// not a page, so `max_pages` on any other row is the same typed refusal
-/// `pages=` carries here, fired before the engine dispatch on every row.
+/// `pages=` carries here, fired before the engine dispatch on every row. An
+/// over-limit selection is [`DocumentError::PageLimitExceeded`], which the
+/// binding raises as a plain `ValueError` carrying
+/// `.kind = "page_limit_exceeded"`.
 pub fn page_layout_with_max_pages(
     bytes: Vec<u8>,
     name_hint: Option<&str>,

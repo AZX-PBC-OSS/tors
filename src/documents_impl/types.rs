@@ -161,8 +161,13 @@ pub struct HtmlExtracted {
 
 /// Why a conversion could not run. The binding layer maps `Io` to `OSError`,
 /// `NeedsOcr` to the payload's `NeedsOcrError` (carrying the page list), and
-/// everything else to `ValueError`.
+/// everything else to `ValueError` (`PageLimitExceeded` with
+/// `.kind = "page_limit_exceeded"`).
+///
+/// `#[non_exhaustive]`: further variants are additive for this crate's own
+/// matches and an untagged `ValueError` for the binding crate.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum DocumentError {
     /// The file could not be read.
     Io(std::io::Error),
@@ -176,9 +181,10 @@ pub enum DocumentError {
         format: &'static str,
         backend: &'static str,
     },
-    /// The `pages=` selection or `max_pages=` ceiling is invalid for this
-    /// conversion: a non-PDF format, the `anydoc` PDF lane, an over-limit
-    /// page count, or (from `pdf_impl`) an out-of-range or empty selection.
+    /// The `pages=` selection or `max_pages=` applicability is invalid for
+    /// this conversion: a non-PDF format, the `anydoc` PDF lane, or (from
+    /// `pdf_impl`) an out-of-range or empty selection. An over-limit PDF page
+    /// count is [`DocumentError::PageLimitExceeded`] instead.
     Pages(String),
     /// `exclude_tags=` was given for a non-HTML conversion. The HTML lane
     /// is the only one with an element tree to exclude from, so on any
@@ -194,6 +200,11 @@ pub enum DocumentError {
     /// The document is not convertible: malformed, encrypted, over a
     /// resource limit, a required part missing, or an engine parse failure.
     Convert(String),
+    /// The document (or the normalized `pages=` selection) has more pages
+    /// than the caller's `max_pages=` ceiling allows. `count` is the
+    /// effective count charged and `limit` the caller's ceiling. The
+    /// format-aware lane's copy of [`crate::pdf_impl::PagesError::PageLimitExceeded`].
+    PageLimitExceeded { count: usize, limit: usize },
 }
 
 /// The error text: byte-equal to the strings the binding layer raises on
@@ -224,6 +235,9 @@ impl std::fmt::Display for DocumentError {
                     .join(", ")
             ),
             Convert(what) => write!(f, "{what}"),
+            DocumentError::PageLimitExceeded { count, limit } => {
+                pdf_impl::fmt_page_limit_exceeded(f, *count, *limit)
+            }
         }
     }
 }
@@ -237,6 +251,7 @@ impl std::error::Error for DocumentError {
             | DocumentError::Pages(_)
             | DocumentError::ExcludeTags(_)
             | DocumentError::NeedsOcr { .. }
+            | DocumentError::PageLimitExceeded { .. }
             | Convert(_) => None,
         }
     }

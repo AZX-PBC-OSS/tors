@@ -28,6 +28,12 @@ fn io_error_forwards_the_underlying_io_error_as_source() {
         refusal.source().is_none(),
         "a selection refusal is the leaf error, with no underlying source"
     );
+
+    let ceiling = DocumentError::PageLimitExceeded { count: 2, limit: 1 };
+    assert!(
+        ceiling.source().is_none(),
+        "the caller ceiling is the leaf error, with no underlying source"
+    );
 }
 
 #[test]
@@ -60,6 +66,17 @@ fn the_error_types_display_the_strings_the_payload_raises() {
     let boxed: Box<dyn std::error::Error> =
         pdf_impl::PagesError::Pages("out of range".into()).into();
     assert_eq!(boxed.to_string(), "out of range");
+    // the caller ceiling formats the one byte-pinned message on both enums,
+    // so the direct PDF lane and the format-aware probes cannot drift apart.
+    let ceiling = DocumentError::PageLimitExceeded { count: 2, limit: 1 };
+    assert_eq!(
+        ceiling.to_string(),
+        "PDF extraction count 2 exceeds the max_pages ceiling of 1"
+    );
+    assert_eq!(
+        pdf_impl::PagesError::PageLimitExceeded { count: 2, limit: 1 }.to_string(),
+        ceiling.to_string()
+    );
 }
 
 #[test]
