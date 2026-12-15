@@ -1007,8 +1007,8 @@ pub struct PptxTable {
 }
 
 /// One table cell. `row`/`col` are 0-based grid positions: an `hMerge`
-/// continuation takes the next physical cell slot, normally inside the
-/// preceding span; any other cell starts after earlier non-continuation spans.
+/// continuation takes the next physical cell slot, normally inside a preceding
+/// non-continuation span; any other cell starts after earlier non-continuation spans.
 ///
 /// Synced mirrors (keep fields in lockstep on any additive change):
 /// `tors-documents/src/shared_views.rs`.
@@ -1023,8 +1023,8 @@ pub struct PptxCell {
     pub text: String,
     /// The declared `rowSpan` (1 when undeclared).
     pub row_span: usize,
-    /// The declared `gridSpan` (1 when undeclared); the cell's slots run
-    /// from `col` and always end within `cols`.
+    /// The declared `gridSpan` (1 when undeclared); the declared column
+    /// extent starts at `col` and always ends within `cols`.
     pub col_span: usize,
     /// True when this cell is a horizontal merge continuation (a real cell
     /// the file carries; reported, never hidden).

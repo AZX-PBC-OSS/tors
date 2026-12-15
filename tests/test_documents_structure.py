@@ -1895,6 +1895,25 @@ class TestDocumentStructure:
     def test_pptx_table_reports_an_empty_table_with_zero_columns(self) -> None:
         assert _pptx_merge_grid() == (0, [])
 
+    def test_pptx_table_clamps_an_oversized_continuation_span_without_shifting_cells(
+        self,
+    ) -> None:
+        first_row = (
+            _pptx_tc('gridSpan="2"', "wide")
+            + _pptx_tc('hMerge="1" gridSpan="4294967295" rowSpan="4294967295"')
+            + _pptx_tc("", "after")
+        )
+
+        assert _pptx_merge_grid(first_row, _pptx_tc("", "next row")) == (
+            1001,
+            [
+                (0, 0, 2, 1, False, False, "wide"),
+                (0, 1, 1000, 1000, True, False, ""),
+                (0, 2, 1, 1, False, False, "after"),
+                (1, 0, 1, 1, False, False, "next row"),
+            ],
+        )
+
     def test_odt_payload_pins(self) -> None:
         """The odt payload over the structure fixture: the heading and its
         style name, the space run, the titled hyperlink, the nested list

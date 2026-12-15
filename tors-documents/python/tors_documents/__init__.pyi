@@ -2104,8 +2104,8 @@ class PptxCell:
         """The declared ``rowSpan`` (1 when undeclared)."""
     @property
     def col_span(self) -> int:
-        """The declared ``gridSpan`` (1 when undeclared); the cell's
-        slots run from ``col`` and always end within ``cols``."""
+        """The declared ``gridSpan`` (1 when undeclared); the declared
+        column extent starts at ``col`` and always ends within ``cols``."""
     @property
     def h_merge(self) -> bool:
         """True when this cell is a horizontal merge continuation (a

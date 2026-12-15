@@ -14440,8 +14440,8 @@ int`, `col: int` (0-based; an `hMerge` continuation takes the next physical
 cell slot, normally inside a preceding `gridSpan`, while any other cell starts
 after earlier non-continuation spans), `text:
 str` (its paragraphs joined, one per line), `row_span: int` / `col_span:
-int` (the declared `rowSpan`/`gridSpan`, clamped; 1 when undeclared; a
-cell's columns run from `col` and always end within `cols`),
+int` (the declared `rowSpan`/`gridSpan`, clamped; 1 when undeclared; the
+declared column extent starts at `col` and always ends within `cols`),
 `h_merge: bool` / `v_merge: bool` (merge-continuation cells are real cells
 the file carries: reported, never hidden), and `links: list[PptxLink]`.
 

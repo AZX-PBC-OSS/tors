@@ -6203,8 +6203,8 @@ impl PptxCell {
         self.inner.row_span
     }
 
-    /// The declared `gridSpan` (1 when undeclared); the cell's slots run
-    /// from `col` and always end within `cols`.
+    /// The declared `gridSpan` (1 when undeclared); the declared column
+    /// extent starts at `col` and always ends within `cols`.
     #[getter]
     fn col_span(&self) -> usize {
         self.inner.col_span
