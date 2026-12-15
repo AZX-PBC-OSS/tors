@@ -1152,12 +1152,12 @@ def scrub_log_text(
 
 #: The `rules=None` default: the eleven high-precision rules, in canonical
 #: pass order.
-tors.LOG_RULES_DEFAULT: tuple[str, ...]
+tors.LOG_RULES_DEFAULT: tuple[LogRuleName, ...]
 #: The default plus the nine opt-in lanes: `pem_key_truncated`,
 #: `uri_userinfo_full`, `bare_bearer`, `uri_query_creds_bare`,
 #: `auth_headers_extended`, `uri_userinfo_passwordless`,
 #: `auth_headers_strict`, `bare_bearer_strict`, and `api_key_headers`.
-tors.LOG_RULES_ALL: tuple[str, ...]
+tors.LOG_RULES_ALL: tuple[LogRuleName, ...]
 #: The closed HTTP authentication scheme table recognized by
 #: `auth_headers_extended` and `auth_headers_strict`, in canonical display
 #: casing and longest-first scanner order (default `auth_headers` recognizes

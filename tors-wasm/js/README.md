@@ -31,7 +31,7 @@ The same secret scrubs to the same correlation token, so occurrences stay linked
 log lines without the secret itself leaving the process. Pass `salt` to change the digest's
 domain separation; the token keeps the rule's head (`AKIA~…`) so the kind stays readable.
 
-Presets are exported as constants and run without loading WebAssembly:
+Presets and scheme tables are exported as constants and run without loading WebAssembly (`LOG_RULES_DEFAULT`, `LOG_RULES_ALL`, `AUTH_HEADER_SCHEMES`, `PII_RULES_DEFAULT`, `PII_RULES_STRUCTURED`, `PII_RULES_ALL`):
 
 ```ts
 import { LOG_RULES_DEFAULT, PII_RULES_STRUCTURED, scrubLogText, scrubPii } from "@azx-pbc/tors";

@@ -57,11 +57,11 @@ for one measured algorithmic cost: feeding a token stream chunk-by-chunk
 into whole-text `repair_json` is O(n²), whereas an incremental state machine
 keeps every `push` O(chunk) and total work linear across the stream.
 
-The fifth exception is the documents extra's `PdfDocument`. It keeps one
-parsed, validated, and unlocked PDF open so a multi-operation pipeline does
-not repeat that prologue for every read. The cached state is the document,
-its page count, and its security snapshot; extraction and inspection guards
-remain per call. Explicit `close()` and context-manager cleanup bound the
+`PdfDocument`, in the documents extra, keeps one parsed, validated, and
+unlocked PDF open so a multi-operation pipeline does not repeat that
+prologue for every read. The cached state is the document, its page
+count, and its security snapshot; extraction and inspection guards remain
+per call. Explicit `close()` and context-manager cleanup bound the
 handle's lifetime, and `tors.documents.aio` carries the awaitable twin.
 
 The random-generation family is the doctrine's strongest case, not an

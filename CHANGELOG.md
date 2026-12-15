@@ -1,5 +1,54 @@
 # Changelog
 
+## [0.26.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.25.0...v0.26.0) (2026-12-15)
+
+
+### ⚠ BREAKING CHANGES
+
+* **scrub:** `presigned_url_sigs` now masks raw standard base64 `+`, `/`, and interior or trailing `=` characters in presigned URL signature and session-token values (for example `X-Amz-Security-Token`, `X-Goog-Signature`) instead of stopping at the first unencoded base64 character; a leading `=` is rejected so equality comparisons like `if sig==1:` stay untouched.
+* **wasm:** In `@azx-pbc/tors`, unknown option keys passed to `Rule.*` or `Seg.*` builders now throw `TorsError("invalid_spec")`, and unknown keys passed to `CompiledRedactor.matchedLabelsFolded` or `findSpansFolded` now throw `TorsError("invalid_argument")` instead of being ignored.
+* **documents:** ODF packages (odt, ods, odp) now resolve to structured payloads (OdtStructure, OdsStructure, OdpStructure) on document_structure(..., backend="auto") instead of reporting no structure support.
+* **scrub:** The URI userinfo authority scanner now recognizes a first-colon canonical port (1..=65535 with no leading zero) followed immediately by `&`, `;`, or `,` and an ASCII `key=` field as the end of a bare origin rather than part of a password. Bare ported origins (`url=https://example.test:8080&email=ada@example.test`) and ported passwordless authorities (`https://token@host:8080&email=ada@example.test`) now preserve the following log field instead of masking through its trailing `@`; percent-encode `&`, `;`, or `,` (`%26`, `%3B`, `%2C`) in unframed numeric port-shaped passwords or email-shaped usernames before a canonical port to retain password masking. Fail-closed behavior is retained for escaped `DETAIL:` markers, ported passworded DSNs without a path terminator, passwords with an internal `@` before `:port&key=`, and compact single-quoted Python repr strings.
+* **documents:** The shared pre-open ZIP container audit tightens container acceptance across both office lanes: (1) the `office_oxide` single-part decompressed size ceiling is lowered from 512 MiB to 128 MiB; (2) the `office_oxide` inflate-ratio check floor is lowered from 64 MiB to 16 MiB; (3) uniform entry-count (100,000 entries), inflate-ratio (1,000x above the 16 MiB floor), strong-encryption, and local/central file header consistency guards now run before both `anydoc` and `office_oxide` parse ZIP-backed containers.
+* **fold:** tors.unfold_spans on a FoldedText produced with with_offsets=False that changed the text now raises ValueError with .kind == "refused" instead of passing spans through unmapped (previously documented as an unmapped pass-through). Identity folds and 1:1 neutralized-surrogate copies continue to pass spans through unchanged; callers mapping spans from non-identity folds must request offsets (with_offsets=True, the default).
+* **scrub:** `pub enum LogRule` adds three variants (`AuthHeadersStrict`, `BareBearerStrict`, `ApiKeyHeaders`) and is now marked `#[non_exhaustive]`, so downstream Rust matches on `LogRule` must handle the new variants or include a wildcard arm. `LOG_RULES_ALL_NAMES` changes type from `[&str; 17]` to `&[&str]` and `LogRule::ALL` changes type from `[LogRule; 17]` to `&[LogRule]`. In addition, `LOG_RULES_ALL` and the `"all"` preset expand from 17 to 20 rules (adding `auth_headers_strict`, `bare_bearer_strict`, and `api_key_headers`), while `LOG_RULES_DEFAULT` (11 rules) and `rules=None` remain unchanged.
+
+### Features
+
+* **base64:** add strict_padding_bits to b64_decode for RFC 4648 3.5 trailing bits ([#475](https://github.com/AZX-PBC-OSS/tors/issues/475)) ([19cc63d](https://github.com/AZX-PBC-OSS/tors/commit/19cc63d24dd55882d8f1a0c3db5cc1d6f69be56c))
+* **base64:** support URL-safe and unpadded base64 encoding and decoding ([#451](https://github.com/AZX-PBC-OSS/tors/issues/451)) ([1419d07](https://github.com/AZX-PBC-OSS/tors/commit/1419d07f333c66d11b32a4f5a8e8373b777ffd8d))
+* **documents:** add max_pages ceiling to pdf_link_uris and PdfDocument.link_uris ([#479](https://github.com/AZX-PBC-OSS/tors/issues/479)) ([0ecaeb7](https://github.com/AZX-PBC-OSS/tors/commit/0ecaeb72889fe5317f5533998b146d6928a8e44e))
+* **documents:** add max_pages pre-inspection ceiling to pdf_classify, page_layout, and page_geometry ([#448](https://github.com/AZX-PBC-OSS/tors/issues/448)) ([cca0388](https://github.com/AZX-PBC-OSS/tors/commit/cca03889c792388754b594967196937328bce85e))
+* **documents:** add reusable PdfDocument handle for sync and aio pipelines ([#458](https://github.com/AZX-PBC-OSS/tors/issues/458)) ([4f04525](https://github.com/AZX-PBC-OSS/tors/commit/4f04525ef709dbac4f720a659c47c9878a2989ab))
+* **documents:** add streaming ODF structure for ODT, ODS, and ODP ([#487](https://github.com/AZX-PBC-OSS/tors/issues/487)) ([07da06b](https://github.com/AZX-PBC-OSS/tors/commit/07da06b08e21ac62a18272344ba86106082ad8bf))
+* **documents:** unify ZIP container audit, shared StructureBudget, DOCX completion, and PptxStructure ([#485](https://github.com/AZX-PBC-OSS/tors/issues/485)) ([e159289](https://github.com/AZX-PBC-OSS/tors/commit/e15928970de0f96da951b88483c1276d85182605))
+* **encoding:** add decode_auto with tiered BOM, UTF-8, and heuristic decoding ([#452](https://github.com/AZX-PBC-OSS/tors/issues/452)) ([737a2c0](https://github.com/AZX-PBC-OSS/tors/commit/737a2c00f54821b4ce88926a63ffbe9de9daf21a))
+* **fold:** add search and canonical folding stages, origin_ends, and error kinds to fold_with_offsets ([#483](https://github.com/AZX-PBC-OSS/tors/issues/483)) ([bb02c8a](https://github.com/AZX-PBC-OSS/tors/commit/bb02c8a6bdc4b7554d8e3e22a555a73bd1d9d2e1))
+* **html:** add optional tag_separator parameter to strip_html_tags ([#449](https://github.com/AZX-PBC-OSS/tors/issues/449)) ([2e9cd1e](https://github.com/AZX-PBC-OSS/tors/commit/2e9cd1ee222b6722d7b0a93ddf0c2630e495e110))
+* **json:** guarantee repair_json_loads totality, nesting bounds, deadline metering, and O(N) CharBuffer ([#454](https://github.com/AZX-PBC-OSS/tors/issues/454)) ([f407232](https://github.com/AZX-PBC-OSS/tors/commit/f407232417451ba5940d7f1ed4c7d7714e6d47c5))
+* **key-matcher:** allow separator_equivalence in exact mode ([#481](https://github.com/AZX-PBC-OSS/tors/issues/481)) ([51bb034](https://github.com/AZX-PBC-OSS/tors/commit/51bb0342ed20150f6cfbf8013967c7ff916010e4))
+* **key-matcher:** cap query input with max_input_chars and a fail-closed on_limit_exceeded ([#472](https://github.com/AZX-PBC-OSS/tors/issues/472)) ([941618d](https://github.com/AZX-PBC-OSS/tors/commit/941618dd4211d1fca3c1e28608ab10a89093521c))
+* **patterns:** add max_matches budget to CompiledPatterns.find_overlapping ([#474](https://github.com/AZX-PBC-OSS/tors/issues/474)) ([96493bc](https://github.com/AZX-PBC-OSS/tors/commit/96493bc9a9d21f27aec8f439197110c889cdf3f9))
+* **redactor:** add literal rules, namespace presets, and builtin allowlist exemptions ([#450](https://github.com/AZX-PBC-OSS/tors/issues/450)) ([b86a466](https://github.com/AZX-PBC-OSS/tors/commit/b86a4662eb045315a8d2487d11f052d6a104ecf4))
+* **redactor:** add single-pass matched_labels and matched_labels_folded to CompiledRedactor ([#453](https://github.com/AZX-PBC-OSS/tors/issues/453)) ([b504249](https://github.com/AZX-PBC-OSS/tors/commit/b50424950e34d0665210a03cb0c571fb73d45aa5))
+* **regex:** add CompiledRegex for linear-time matching of caller-supplied patterns ([#470](https://github.com/AZX-PBC-OSS/tors/issues/470)) ([d1d4390](https://github.com/AZX-PBC-OSS/tors/commit/d1d439028866c55fa65ecdac6c0360d2fced407b))
+* **scrub:** add AUTH_HEADER_SCHEMES export, auth_headers_strict, bare_bearer_strict, and api_key_headers rules ([#480](https://github.com/AZX-PBC-OSS/tors/issues/480)) ([fa95e7c](https://github.com/AZX-PBC-OSS/tors/commit/fa95e7cd536d6d7d772b14ec652f449a48f12f04))
+* **scrub:** add wa- minted gateway tokens and a urlsafe guard on the w-/wa- tail bands ([#484](https://github.com/AZX-PBC-OSS/tors/issues/484)) ([33d069d](https://github.com/AZX-PBC-OSS/tors/commit/33d069df16914600da799db02c59483ef0f81c07))
+* **text:** add strip_accents, strip_unstorable, and strip_controls ANSI and replacement modes ([#446](https://github.com/AZX-PBC-OSS/tors/issues/446)) ([4d7902d](https://github.com/AZX-PBC-OSS/tors/commit/4d7902d138cd2b4ee930af05db4e6cb01705048c))
+
+
+### Bug Fixes
+
+* **documents:** keep running-chrome artifact stamps in geometric reading order ([#473](https://github.com/AZX-PBC-OSS/tors/issues/473)) ([336d60b](https://github.com/AZX-PBC-OSS/tors/commit/336d60b6374e437fdc7054a6387ea446ac422420))
+* **scrub:** mask raw base64 presigned credentials and tighten pre-release checks ([#489](https://github.com/AZX-PBC-OSS/tors/issues/489)) ([fa4f7f5](https://github.com/AZX-PBC-OSS/tors/commit/fa4f7f50777605e06649d22e5fa10e9ad65fe795))
+* **scrub:** preserve scrub_secrets tokens, conninfo mask punctuation, proxy_authorization headers, and stage-ordering docs ([#471](https://github.com/AZX-PBC-OSS/tors/issues/471)) ([a5d8446](https://github.com/AZX-PBC-OSS/tors/commit/a5d8446d7d8b4918223ef99d928075115d9f6e0a))
+* **scrub:** stop bare ported URLs at glued log fields ([#486](https://github.com/AZX-PBC-OSS/tors/issues/486)) ([19c0bf5](https://github.com/AZX-PBC-OSS/tors/commit/19c0bf5eadee1cabbb5677e59af5e90af39c9eca))
+
+
+### Miscellaneous Chores
+
+* **deps:** refresh aged Rust, Python, Node, and workflow dependencies ([#488](https://github.com/AZX-PBC-OSS/tors/issues/488)) ([b483cee](https://github.com/AZX-PBC-OSS/tors/commit/b483cee0cad62e856aea4dd0cd4b6ff4e27486c7))
+
 ## [0.25.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.24.0...v0.25.0) (2026-12-13)
 
 
