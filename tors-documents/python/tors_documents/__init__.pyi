@@ -2972,7 +2972,16 @@ class PdfDocument:
     detached read finishes on its own handle reference. Finalization releases
     the native document off the GIL when the interpreter can be attached. Use
     it as a context manager for scoped cleanup; ``tors_documents.aio`` carries
-    the awaitable twin."""
+    the awaitable twin.
+
+    A password-locked PDF is refused at ``open`` with a plain ``ValueError``
+    carrying ``.kind == "encrypted"``, so
+    ``getattr(exc, "kind", None) == "encrypted"`` classifies it without
+    matching the message or re-reading the bytes with ``pdf_security``. The tag
+    classifies the encryption gate and does not promise that a password unlocks
+    the document (a malformed ``/Encrypt`` dictionary reaches the same
+    refusal). A wrong password raises a plain ``ValueError`` without ``.kind``.
+    """
 
     @staticmethod
     def open(
@@ -2982,7 +2991,12 @@ class PdfDocument:
         backend: Backend | str = ...,
         max_bytes: int | None = ...,
     ) -> PdfDocument:
-        """Open a PDF once for repeated reads (exactly one of path/data)."""
+        """Open a PDF once for repeated reads (exactly one of path/data).
+
+        A locked PDF raises a plain ``ValueError`` with
+        ``.kind == "encrypted"``; a wrong password raises one without
+        ``.kind``.
+        """
 
     @property
     def closed(self) -> bool:

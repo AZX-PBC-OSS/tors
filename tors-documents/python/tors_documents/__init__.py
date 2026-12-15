@@ -1386,6 +1386,14 @@ class PdfDocument:
     context manager for scoped cleanup; ``tors_documents.aio`` carries the
     awaitable twin.
 
+    A password-locked PDF is refused at ``open`` with a plain ``ValueError``
+    carrying ``.kind == "encrypted"``, so
+    ``getattr(exc, "kind", None) == "encrypted"`` classifies it without
+    matching the message or re-reading the bytes with ``pdf_security``. The tag
+    classifies the encryption gate and does not promise that a password unlocks
+    the document (a malformed ``/Encrypt`` dictionary reaches the same
+    refusal). A wrong password raises a plain ``ValueError`` without ``.kind``.
+
     This view adds only the typed boundary the rest of this package has:
     ``os.PathLike`` ``path`` coercion, the ``Backend.AUTO`` default, and
     ``PdfClassification`` wrapping live here, while the native class owns the
@@ -1409,7 +1417,15 @@ class PdfDocument:
         both. A locked PDF raises here unless ``password=`` unlocks it (the
         standalone ``pdf_security`` is the non-raising state probe), and
         ``backend="anydoc"`` is refused before any work runs. ``max_bytes=``
-        binds the read exactly as it binds the standalone PDF family."""
+        binds the read exactly as it binds the standalone PDF family.
+
+        The locked refusal is a plain ``ValueError`` with
+        ``.kind == "encrypted"``: read
+        ``getattr(exc, "kind", None) == "encrypted"`` instead of matching the
+        message. It classifies the encryption gate and does not promise that a
+        password unlocks the document; a wrong password raises a plain
+        ``ValueError`` without ``.kind``.
+        """
         native = _NativePdfDocument.open(
             path=_coerce_path(path),
             data=data,

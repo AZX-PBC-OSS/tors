@@ -221,7 +221,10 @@ class AsyncPdfDocument:
     PDF). ``aclose()`` is cancellation-safe (it awaits the thread hop rather
     than closing on the loop thread), and early close (including via
     ``open_pdf``'s ``finally``) is safe because abandoned in-flight reads
-    retain their own handle reference and finish cleanly."""
+    retain their own handle reference and finish cleanly. A locked document is
+    refused at ``open`` with ``.kind == "encrypted"`` on a plain ``ValueError``:
+    that classifies the encryption gate, not the recoverability of the document
+    with a password."""
 
     @classmethod
     async def open(
@@ -231,7 +234,14 @@ class AsyncPdfDocument:
         password: str | None = ...,
         backend: Backend | str = ...,
         max_bytes: int | None = ...,
-    ) -> AsyncPdfDocument: ...
+    ) -> AsyncPdfDocument:
+        """Open a PDF once for repeated reads, off the event loop.
+
+        A locked PDF raises a plain ``ValueError`` with
+        ``.kind == "encrypted"``; read it with
+        ``getattr(exc, "kind", None) == "encrypted"``. A wrong password
+        raises a plain ``ValueError`` without ``.kind``.
+        """
     @property
     def closed(self) -> bool: ...
     @property
@@ -291,4 +301,9 @@ def open_pdf(
     password: str | None = ...,
     backend: Backend | str = ...,
     max_bytes: int | None = ...,
-) -> AbstractAsyncContextManager[AsyncPdfDocument]: ...
+) -> AbstractAsyncContextManager[AsyncPdfDocument]:
+    """Open a PDF as an async context manager and close it on exit.
+
+    A locked PDF raises the same tagged ``ValueError`` as
+    ``AsyncPdfDocument.open``; a wrong password raises one without ``.kind``.
+    """

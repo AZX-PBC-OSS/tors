@@ -311,8 +311,9 @@ pub fn pdf_classify(
         };
     let pages = parse_pages(pages)?;
     let max_pages = parse_max_pages(max_pages)?;
-    let classification = py
-        .detach(move || {
+    let classification = finish_pdf_lane(
+        py,
+        py.detach(move || {
             let bytes = source.into_bytes(max_bytes)?;
             Ok(tors::pdf_impl::classify_pages_with_max_pages(
                 bytes,
@@ -321,8 +322,8 @@ pub fn pdf_classify(
                 tors::pdf_impl::ClassifyOptions::new(invisible_text_policy),
                 max_pages,
             )?)
-        })
-        .map_err(pdf_lane_error)?;
+        }),
+    )?;
     Ok(PdfClassification {
         page_count: classification.page_count,
         pages_needing_ocr: classification.pages_needing_ocr,
@@ -831,8 +832,9 @@ pub fn pdf_extract(
     let max_bytes = parse_max_bytes(max_bytes)?;
     let options = tors::pdf_impl::PdfTextOptions::new(parse_text_layout(layout)?);
     let max_pages = parse_max_pages(max_pages)?;
-    let extracted = py
-        .detach(move || {
+    let extracted = finish_pdf_lane(
+        py,
+        py.detach(move || {
             let bytes = source.into_bytes(max_bytes)?;
             Ok(tors::pdf_impl::extract_with_options_and_max_pages(
                 bytes,
@@ -840,8 +842,8 @@ pub fn pdf_extract(
                 options,
                 max_pages,
             )?)
-        })
-        .map_err(pdf_lane_error)?;
+        }),
+    )?;
     Ok((extracted.pages, extracted.markdown))
 }
 
@@ -918,11 +920,13 @@ pub fn pdf_page_count(
         ));
     }
     let max_bytes = parse_max_bytes(max_bytes)?;
-    py.detach(move || {
-        let bytes = source.into_bytes(max_bytes)?;
-        tors::pdf_impl::page_count(bytes, password.as_deref()).map_err(PdfLaneError::Pdf)
-    })
-    .map_err(pdf_lane_error)
+    finish_pdf_lane(
+        py,
+        py.detach(move || {
+            let bytes = source.into_bytes(max_bytes)?;
+            tors::pdf_impl::page_count(bytes, password.as_deref()).map_err(PdfLaneError::Pdf)
+        }),
+    )
 }
 
 /// `tors.documents.pdf_page_labels(path, data=None, password=None,
@@ -1057,11 +1061,13 @@ pub fn pdf_page_labels(
         ));
     }
     let max_bytes = parse_max_bytes(max_bytes)?;
-    py.detach(move || {
-        let bytes = source.into_bytes(max_bytes)?;
-        tors::pdf_impl::page_labels(bytes, password.as_deref()).map_err(PdfLaneError::Pdf)
-    })
-    .map_err(pdf_lane_error)
+    finish_pdf_lane(
+        py,
+        py.detach(move || {
+            let bytes = source.into_bytes(max_bytes)?;
+            tors::pdf_impl::page_labels(bytes, password.as_deref()).map_err(PdfLaneError::Pdf)
+        }),
+    )
 }
 
 /// `tors.documents.pdf_page_markdown(path, data=None, password=None,
@@ -1174,7 +1180,7 @@ pub fn pdf_page_markdown(
             max_pages,
         )?)
     });
-    pages_markdown.map_err(pdf_lane_error)
+    finish_pdf_lane(py, pages_markdown)
 }
 
 /// `tors.documents.pdf_page_text(path, data=None, password=None,
@@ -1300,7 +1306,7 @@ pub fn pdf_page_text(
             max_pages,
         )?)
     });
-    pages_text.map_err(pdf_lane_error)
+    finish_pdf_lane(py, pages_text)
 }
 
 /// `tors.documents.pdf_security(path, data=None, password=None,
@@ -1433,12 +1439,14 @@ pub fn pdf_security(
         ));
     }
     let max_bytes = parse_max_bytes(max_bytes)?;
-    py.detach(move || {
-        let bytes = source.into_bytes(max_bytes)?;
-        tors::pdf_impl::security(bytes, password.as_deref()).map_err(PdfLaneError::Pdf)
-    })
-    .map_err(pdf_lane_error)
-    .map(pdf_security_inner)
+    let security = finish_pdf_lane(
+        py,
+        py.detach(move || {
+            let bytes = source.into_bytes(max_bytes)?;
+            tors::pdf_impl::security(bytes, password.as_deref()).map_err(PdfLaneError::Pdf)
+        }),
+    )?;
+    Ok(pdf_security_inner(security))
 }
 
 /// The core's `PdfSecurity` into the binding's pyclass (the
@@ -8086,12 +8094,14 @@ pub fn pdf_link_uris(
     }
     let max_bytes = parse_max_bytes(max_bytes)?;
     let max_pages = parse_max_pages(max_pages)?;
-    py.detach(move || {
-        let bytes = source.into_bytes(max_bytes)?;
-        tors::pdf_impl::link_uris_with_max_pages(bytes, password.as_deref(), max_pages)
-            .map_err(PdfLaneError::from)
-    })
-    .map_err(pdf_lane_error)
+    finish_pdf_lane(
+        py,
+        py.detach(move || {
+            let bytes = source.into_bytes(max_bytes)?;
+            tors::pdf_impl::link_uris_with_max_pages(bytes, password.as_deref(), max_pages)
+                .map_err(PdfLaneError::from)
+        }),
+    )
 }
 
 /// `tors.documents.to_markdown(path, data=None, format=None,
@@ -9796,17 +9806,32 @@ impl From<tors::pdf_impl::PdfError> for PdfLaneError {
 
 /// [`PdfLaneError`] to the Python side: the engine arm keeps
 /// `pdf_error`'s mapping (`Io` → the matched `OSError` subclass,
-/// everything else "not a readable PDF" → `ValueError`), the selection arm
-/// raises the core's own message verbatim as a `ValueError` (no engine
+/// everything else "not a readable PDF" → `ValueError`, with the
+/// `EncryptedPdf` refusal carrying `.kind = "encrypted"`), the selection
+/// arm raises the core's own message verbatim as a `ValueError` (no engine
 /// prefix: the bytes were readable, the argument was not), and the input
 /// arm maps its own way (`Io` → `OSError`, a typed refusal → `ValueError`
-/// with the message verbatim, no engine prefix).
-fn pdf_lane_error(err: PdfLaneError) -> PyErr {
+/// with the message verbatim, no engine prefix). Runs under the GIL, after
+/// the detached region; only the engine arm's encryption refusal is tagged,
+/// the selection and input refusals stay unclassified.
+fn pdf_lane_error(py: Python<'_>, err: PdfLaneError) -> PyResult<PyErr> {
     match err {
-        PdfLaneError::Pdf(err) => pdf_error(err),
-        PdfLaneError::Pages(what) => PyValueError::new_err(what),
-        PdfLaneError::Input(InputError::Io(io)) => PyErr::from(io),
-        PdfLaneError::Input(InputError::Refused(what)) => PyValueError::new_err(what),
+        PdfLaneError::Pdf(err) => pdf_error(py, err),
+        PdfLaneError::Pages(what) => Ok(PyValueError::new_err(what)),
+        PdfLaneError::Input(InputError::Io(io)) => Ok(PyErr::from(io)),
+        PdfLaneError::Input(InputError::Refused(what)) => Ok(PyValueError::new_err(what)),
+    }
+}
+
+/// A detached PDF-lane job's result to the Python side, under the GIL: the
+/// value passes through, a refusal becomes its `PyErr` through
+/// [`pdf_lane_error`] (whose engine arm is the one place the encryption
+/// refusal is tagged). This is a function rather than `map_err` because the
+/// mapping is fallible (`setattr` can fail) and that failure must propagate.
+fn finish_pdf_lane<T>(py: Python<'_>, result: Result<T, PdfLaneError>) -> PyResult<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(err) => Err(pdf_lane_error(py, err)?),
     }
 }
 
@@ -10547,6 +10572,14 @@ fn py_repr(value: &Bound<'_, PyAny>) -> String {
     format!("<{}>", type_name(value))
 }
 
+/// The `.kind` the fail-closed encryption door tags its `ValueError` with:
+/// callers read `getattr(exc, "kind", None) == "encrypted"`. It is the
+/// encryption-gate classification (the door refused an encrypted document),
+/// not a promise that supplying a password unlocks it: a malformed
+/// `/Encrypt` dict and an unsupported `/V`/`/R` revision collapse to
+/// `EncryptedPdf` too.
+const KIND_ENCRYPTED: &str = "encrypted";
+
 /// pdf_oxide's error to the Python side, `pdf_extract`/`pdf_page_count`/
 /// `pdf_classify`'s mapping: IO failures are environment failures
 /// (`OSError`: pyo3's `From<io::Error>` picks the matched subclass,
@@ -10554,10 +10587,24 @@ fn py_repr(value: &Bound<'_, PyAny>) -> String {
 /// previous `PyOSError::new_err(io.to_string())` always raised a plain
 /// `OSError` with the errno buried in the message); every other variant
 /// means "these bytes are not a readable PDF" (`ValueError`).
-fn pdf_error(err: tors::pdf_impl::PdfError) -> PyErr {
+///
+/// `EncryptedPdf` is the one classified refusal: the plain `ValueError`
+/// (type and message unchanged) also carries `.kind = "encrypted"`, so a
+/// caller can tell a password-locked PDF from any other `ValueError` in one
+/// parse instead of matching the message or re-reading the bytes with
+/// `pdf_security`. Runs after the detached region, under the GIL; the
+/// `setattr` failure propagates (`?`) rather than leaving an instance that
+/// silently lacks the attribute, matching `document_error`'s `NeedsOcr`
+/// discipline.
+fn pdf_error(py: Python<'_>, err: tors::pdf_impl::PdfError) -> PyResult<PyErr> {
     match err {
-        tors::pdf_impl::PdfError::Io(io) => PyErr::from(io),
-        other => PyValueError::new_err(other.to_string()),
+        tors::pdf_impl::PdfError::Io(io) => Ok(PyErr::from(io)),
+        tors::pdf_impl::PdfError::EncryptedPdf => {
+            let exc = PyValueError::new_err(err.to_string());
+            exc.value(py).setattr("kind", KIND_ENCRYPTED)?;
+            Ok(exc)
+        }
+        other => Ok(PyValueError::new_err(other.to_string())),
     }
 }
 
@@ -10651,8 +10698,10 @@ fn detached_pages<T>(
 where
     T: Send,
 {
-    py.detach(move || job(&handle))
-        .map_err(|err| pdf_lane_error(err.into()))
+    finish_pdf_lane(
+        py,
+        py.detach(move || job(&handle)).map_err(PdfLaneError::from),
+    )
 }
 
 /// [`detached_pages`] for the `PdfError`-returning read (`page_labels`,
@@ -10665,7 +10714,10 @@ fn detached_pdf<T>(
 where
     T: Send,
 {
-    py.detach(move || job(&handle)).map_err(pdf_error)
+    finish_pdf_lane(
+        py,
+        py.detach(move || job(&handle)).map_err(PdfLaneError::from),
+    )
 }
 
 impl PdfDocument {
@@ -10713,9 +10765,15 @@ impl PdfDocument {
     /// Exactly one of `path`/`data` is required, with the standalone family's
     /// exact validation and its fail-closed door: a locked PDF raises here
     /// (`ValueError`) unless `password` unlocks it, while `pdf_security`
-    /// remains the non-raising locked-state probe. `backend="anydoc"` is
-    /// refused before any work runs (this surface needs the per-page engine
-    /// anydoc's PDF lane does not expose).
+    /// remains the non-raising locked-state probe. That refusal carries
+    /// `.kind == "encrypted"` (read it as
+    /// `getattr(exc, "kind", None) == "encrypted"`), so a caller separates a
+    /// password-locked PDF from any other `ValueError` in one parse instead of
+    /// matching the message or re-reading the bytes; it classifies the
+    /// encryption gate and does not promise that some password unlocks the
+    /// document. A wrong password is a plain `ValueError` without `.kind`.
+    /// `backend="anydoc"` is refused before any work runs (this surface needs
+    /// the per-page engine anydoc's PDF lane does not expose).
     #[staticmethod]
     #[pyo3(signature = (
         path = None,
@@ -10741,15 +10799,16 @@ impl PdfDocument {
             ));
         }
         let max_bytes = parse_max_bytes(max_bytes)?;
-        let handle = py
-            .detach(move || {
+        let handle = finish_pdf_lane(
+            py,
+            py.detach(move || {
                 let bytes = source.into_bytes(max_bytes)?;
                 Ok(tors::pdf_impl::PdfDocumentHandle::open(
                     bytes,
                     password.as_deref(),
                 )?)
-            })
-            .map_err(pdf_lane_error)?;
+            }),
+        )?;
         Ok(Self {
             state: Mutex::new(Some(Arc::new(handle))),
         })
