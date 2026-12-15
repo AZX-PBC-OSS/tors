@@ -1417,8 +1417,9 @@ class TestMalformedPageTreesAndMaxPages:
             page_layout,
             page_geometry,
         ):
-            with pytest.raises(ValueError, match="max_pages"):
+            with pytest.raises(ValueError, match="max_pages") as capped:
                 fn(data=blob)
+            assert getattr(capped.value, "kind", None) is None, fn
 
         # The 50,000-page document safety cap fires when the page tree is
         # counted, before any caller ceiling is consulted: neither a smaller
@@ -1436,8 +1437,26 @@ class TestMalformedPageTreesAndMaxPages:
                 page_layout,
                 page_geometry,
             ):
-                with pytest.raises(ValueError, match=expected_cap_error):
+                with pytest.raises(ValueError, match=expected_cap_error) as capped:
                     fn(data=blob, max_pages=budget)
+                # The document's own safety cap is not the caller's policy
+                # refusal, so the caller budget never classifies it.
+                assert getattr(capped.value, "kind", None) is None, fn
+
+        # Reusable handles reach the same cap at open, before any budgeted
+        # method can run, on both the synchronous and asynchronous lanes.
+        import asyncio
+
+        from tors_documents import PdfDocument
+        from tors_documents import aio as payload_aio
+
+        for open_handle in (
+            lambda: PdfDocument.open(data=blob),
+            lambda: asyncio.run(payload_aio.AsyncPdfDocument.open(data=blob)),
+        ):
+            with pytest.raises(ValueError, match=expected_cap_error) as capped:
+                open_handle()
+            assert getattr(capped.value, "kind", None) is None
 
     def test_max_pages_is_a_pre_extraction_ceiling_on_the_three_extractors(self) -> None:
         """A page budget at or above the document's count changes nothing;
@@ -1468,6 +1487,9 @@ class TestMalformedPageTreesAndMaxPages:
                 "PDF extraction count 2 exceeds the max_pages ceiling of 1"
             )
             assert "Invalid PDF" not in str(raised.value)
+            assert type(raised.value) is ValueError
+            assert getattr(raised.value, "kind", None) == "page_limit_exceeded"
+            assert vars(raised.value) == {"kind": "page_limit_exceeded"}
 
     def test_max_pages_counts_the_normalized_selection(self) -> None:
         """With ``pages=`` the ceiling bounds the normalized selection, not
@@ -1482,9 +1504,11 @@ class TestMalformedPageTreesAndMaxPages:
         assert pdf_page_text(data=blob, pages=[1], max_pages=1) == [whole_text[1]]
         assert pdf_page_markdown(data=blob, pages=0, max_pages=1) == [whole_markdown[0]]
 
-        for selection in ([0, 0, 1], (0, 2)):
-            with pytest.raises(ValueError, match="exceeds the max_pages ceiling"):
-                pdf_page_text(data=blob, pages=selection, max_pages=1)
+        for call in (pdf_page_markdown, pdf_page_text):
+            for selection in ([0, 0, 1], (0, 2)):
+                with pytest.raises(ValueError, match="exceeds the max_pages ceiling") as raised:
+                    call(data=blob, pages=selection, max_pages=1)
+                assert getattr(raised.value, "kind", None) == "page_limit_exceeded"
 
         # Range validation is part of selection resolution, so it precedes the
         # ceiling even when the normalized selection is also over budget.
@@ -1494,6 +1518,7 @@ class TestMalformedPageTreesAndMaxPages:
             assert str(raised.value) == (
                 "page index 2 is out of range for a 2-page document (pages= is 0-based)"
             )
+            assert getattr(raised.value, "kind", None) is None
 
     @pytest.mark.parametrize(
         "call",
@@ -1522,6 +1547,8 @@ class TestMalformedPageTreesAndMaxPages:
         with pytest.raises(ValueError) as page0_damage:
             pdf_page_text(data=blob, pages=[0], max_pages=1)
         assert str(page0_damage.value).startswith("Invalid PDF:")
+        # An in-budget page's engine damage is not the caller's ceiling.
+        assert getattr(page0_damage.value, "kind", None) is None
 
         with pytest.raises(ValueError) as limited:
             call(data=blob, max_pages=1)
@@ -1529,12 +1556,14 @@ class TestMalformedPageTreesAndMaxPages:
         assert limited_message == "PDF extraction count 2 exceeds the max_pages ceiling of 1"
         assert "max_pages" in limited_message
         assert not limited_message.startswith("Invalid PDF:")
+        assert getattr(limited.value, "kind", None) == "page_limit_exceeded"
 
         with pytest.raises(ValueError) as unbudgeted:
             call(data=blob)
         message = str(unbudgeted.value)
         assert message.startswith("Invalid PDF:")
         assert "max_pages" not in message
+        assert getattr(unbudgeted.value, "kind", None) is None
 
     def test_zero_page_documents_fit_a_positive_page_budget(self) -> None:
         empty = generate_pdf_zero_pages()

@@ -688,6 +688,11 @@ fn undecodable_flate_refusal() -> PdfError {
     )
 }
 
+/// The document's own [`MAX_PAGES`] safety-cap refusal, raised while the page
+/// tree is counted and before any caller `max_pages=` is consulted: a
+/// structural open-time guard, deliberately distinct from
+/// [`PagesError::PageLimitExceeded`]'s caller-policy message and never
+/// classified in the Python error taxonomy.
 fn max_pages_refusal(count: usize, limit: usize) -> PdfError {
     PdfError::InvalidPdf(format!(
         "PDF page count {count} exceeds the max_pages ceiling of {limit}"
@@ -2218,13 +2223,14 @@ fn pdf_error_identity(err: PdfError) -> PdfError {
 
 /// Map a [`PagesError`] back to the [`PdfError`] the selection-free entry
 /// points return. Those entry points pass no `pages=` and no `max_pages=`, so
-/// the `Pages` arm is unreachable for them; it stays a typed refusal rather
-/// than a panic so a future caller cannot turn a selection message into a
-/// crash.
+/// the `Pages` and `PageLimitExceeded` arms are unreachable for them; they
+/// stay typed refusals rather than a panic so a future caller cannot turn a
+/// selection or ceiling message into a crash.
 fn pages_into_pdf(err: PagesError) -> PdfError {
     match err {
         PagesError::Pdf(err) => err,
         PagesError::Pages(what) => PdfError::InvalidPdf(what),
+        err @ PagesError::PageLimitExceeded { .. } => PdfError::InvalidPdf(err.to_string()),
     }
 }
 
@@ -6564,28 +6570,64 @@ fn link_uris_pass(
     Ok(out)
 }
 
+/// The caller `max_pages=` ceiling's message, formatted once for every lane
+/// that reports it: [`PagesError::PageLimitExceeded`]'s `Display` here and
+/// [`crate::documents_impl::DocumentError::PageLimitExceeded`]'s in the
+/// shared documents error, so the byte-pinned Python text cannot drift
+/// between the direct PDF lane and the format-aware probes.
+pub(crate) fn fmt_page_limit_exceeded(
+    f: &mut std::fmt::Formatter<'_>,
+    count: usize,
+    limit: usize,
+) -> std::fmt::Result {
+    write!(
+        f,
+        "PDF extraction count {count} exceeds the max_pages ceiling of {limit}"
+    )
+}
+
 /// Every `pages=`-taking probe's error (classify_pages, markdown_pages,
 /// page_markdown, page_text, and the per-page layout/tables/images/chars probes),
 /// plus the caller-level extraction and inspection ceiling:
 /// pdf_oxide's own parse/conversion failures, or the `pages=` selection validation (an
-/// out-of-range index, an empty selection). The binding layer maps both to
-/// the Python side's taxonomy (`Pages` is a `ValueError`, `Pdf` follows
-/// `pdf_extract`'s mapping).
+/// out-of-range index, an empty selection), or the caller's `max_pages=`
+/// ceiling. The binding layer maps them to the Python side's taxonomy: the
+/// selection and the ceiling are `ValueError`s (the ceiling tagged
+/// `.kind = "page_limit_exceeded"`), `Pdf` follows `pdf_extract`'s mapping.
+///
+/// The ceiling is its own variant, not a `Pages` string, so a caller
+/// distinguishes a policy refusal from a malformed selection without
+/// matching message text. `#[non_exhaustive]` keeps matches inside this
+/// crate exhaustive while downstream crates match with a wildcard, making
+/// future variants SemVer-additive downstream and falling back to an
+/// untagged `ValueError` in the binding crate.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum PagesError {
     Pdf(PdfError),
     Pages(String),
+    /// The document (or the normalized `pages=` selection) has more pages
+    /// than the caller's `max_pages=` ceiling allows. `count` is the
+    /// effective count charged and `limit` the caller's ceiling.
+    PageLimitExceeded {
+        count: usize,
+        limit: usize,
+    },
 }
 
 /// The error text: the payload of whichever arm failed, verbatim, so a
 /// Rust caller `?`-ing into `Box<dyn Error>`/anyhow reads the same
 /// message the Python side raises (the binding maps `Pages` to
-/// `ValueError(what)` and `Pdf` through pdf_oxide's own `to_string`).
+/// `ValueError(what)`, `PageLimitExceeded` to the same `ValueError` with
+/// `.kind` attached, and `Pdf` through pdf_oxide's own `to_string`).
 impl std::fmt::Display for PagesError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PagesError::Pdf(err) => write!(f, "{err}"),
             PagesError::Pages(what) => write!(f, "{what}"),
+            PagesError::PageLimitExceeded { count, limit } => {
+                fmt_page_limit_exceeded(f, *count, *limit)
+            }
         }
     }
 }
@@ -6594,7 +6636,7 @@ impl std::error::Error for PagesError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             PagesError::Pdf(err) => Some(err),
-            PagesError::Pages(_) => None,
+            PagesError::Pages(_) | PagesError::PageLimitExceeded { .. } => None,
         }
     }
 }
@@ -6681,8 +6723,9 @@ fn resolve_selection_for_count<'a>(
 /// [`page_layout_fold`]) before any selected page is read, so an over-limit
 /// call never pays for page 0 and never reports a per-page failure instead.
 /// `None` leaves the document's own 50,000-page cap ([`MAX_PAGES`]) as the
-/// only limit. The message is byte-pinned by the Python suite (plain
-/// `ValueError`, no engine prefix).
+/// only limit. The refusal is [`PagesError::PageLimitExceeded`], a typed
+/// policy answer rather than a message, whose `Display` is the byte-pinned
+/// Python text (plain `ValueError`, no engine prefix).
 fn enforce_extraction_count(
     effective_count: usize,
     max_pages: Option<usize>,
@@ -6691,9 +6734,10 @@ fn enforce_extraction_count(
         return Ok(());
     };
     if effective_count > limit {
-        return Err(PagesError::Pages(format!(
-            "PDF extraction count {effective_count} exceeds the max_pages ceiling of {limit}"
-        )));
+        return Err(PagesError::PageLimitExceeded {
+            count: effective_count,
+            limit,
+        });
     }
     Ok(())
 }
@@ -7442,6 +7486,30 @@ mod tests {
         ])
     }
 
+    /// The caller-ceiling refusal's one shape on every budgeted entry: the
+    /// typed variant carrying both counts, and the byte-pinned message the
+    /// Python side raises (a plain `ValueError`, no engine prefix).
+    fn assert_page_limit_refusal(err: PagesError, count: usize, limit: usize) {
+        assert!(
+            matches!(
+                err,
+                PagesError::PageLimitExceeded {
+                    count: found_count,
+                    limit: found_limit,
+                } if found_count == count && found_limit == limit
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!("PDF extraction count {count} exceeds the max_pages ceiling of {limit}")
+        );
+        assert!(
+            std::error::Error::source(&err).is_none(),
+            "the ceiling is the leaf error, with no underlying source"
+        );
+    }
+
     /// `classify_pages` reports the document's total page count while every
     /// verdict, kind rollup, and OCR index describes only the normalized
     /// selection. The indices stay physical (gaps included), so a subset maps
@@ -7543,14 +7611,7 @@ mod tests {
         )
         .err()
         .expect("a budget below the two-page document must refuse");
-        assert_eq!(
-            refusal.to_string(),
-            "PDF extraction count 2 exceeds the max_pages ceiling of 1"
-        );
-        assert!(
-            matches!(&refusal, PagesError::Pages(msg) if msg.contains("max_pages")),
-            "{refusal:?}"
-        );
+        assert_page_limit_refusal(refusal, 2, 1);
 
         // Without the ceiling the whole-document call reaches damaged page 0
         // and fails with a PDF error: the ceiling really did pre-empt reading it.
@@ -7576,10 +7637,7 @@ mod tests {
         );
         let refusal = page_markdown_with_max_pages(bytes.clone(), Some(&[0, 0, 1]), None, Some(1))
             .unwrap_err();
-        assert_eq!(
-            refusal.to_string(),
-            "PDF extraction count 2 exceeds the max_pages ceiling of 1"
-        );
+        assert_page_limit_refusal(refusal, 2, 1);
         assert_eq!(
             page_text_with_options_and_max_pages(
                 bytes.clone(),
@@ -7625,10 +7683,10 @@ mod tests {
     /// normalized selection for classify and layout (so `[0, 0, 1]` is two
     /// pages), against the document's total count for geometry (which has no
     /// `pages=` at all), and always before the first page is read. The
-    /// geometry sibling reports it as [`PagesError::Pages`], not the
-    /// [`PdfError`] its selection-free sibling returns, so the binding can
-    /// raise the shared plain message. The link walk's own ceiling is pinned
-    /// by
+    /// geometry sibling reports it as [`PagesError::PageLimitExceeded`], not
+    /// the [`PdfError`] its selection-free sibling returns, so the binding can
+    /// raise the shared plain message with the ceiling's `.kind`. The link
+    /// walk's own ceiling is pinned by
     /// [`link_uris_charges_the_document_page_count_before_reading_annotations`]
     /// below.
     #[test]
@@ -7677,11 +7735,7 @@ mod tests {
             page_geometry_with_max_pages(bytes.clone(), None, Some(1)).err(),
         ] {
             let refusal = refusal.expect("an over-limit call must refuse");
-            assert_eq!(
-                refusal.to_string(),
-                "PDF extraction count 2 exceeds the max_pages ceiling of 1"
-            );
-            assert!(matches!(refusal, PagesError::Pages(_)), "{refusal:?}");
+            assert_page_limit_refusal(refusal, 2, 1);
         }
 
         // `None` is exactly the unbudgeted sibling.
@@ -8677,11 +8731,7 @@ mod tests {
             "`None` is the unbudgeted sibling"
         );
         let refusal = link_uris_with_max_pages(bytes, None, Some(1)).unwrap_err();
-        assert_eq!(
-            refusal.to_string(),
-            "PDF extraction count 2 exceeds the max_pages ceiling of 1"
-        );
-        assert!(matches!(refusal, PagesError::Pages(_)), "{refusal:?}");
+        assert_page_limit_refusal(refusal, 2, 1);
 
         // A zero-page document sits inside every positive budget.
         let zero = objects_pdf(&[
@@ -8701,11 +8751,7 @@ mod tests {
         let damage = link_uris(damaged.clone(), None).unwrap_err();
         assert!(matches!(damage, PdfError::InvalidPdf(_)), "{damage:?}");
         let refusal = link_uris_with_max_pages(damaged, None, Some(1)).unwrap_err();
-        assert_eq!(
-            refusal.to_string(),
-            "PDF extraction count 2 exceeds the max_pages ceiling of 1"
-        );
-        assert!(matches!(refusal, PagesError::Pages(_)), "{refusal:?}");
+        assert_page_limit_refusal(refusal, 2, 1);
     }
 
     /// The reusable handle applies the same ceiling without reopening the
@@ -8719,11 +8765,7 @@ mod tests {
             assert_eq!(handle.link_uris(Some(budget)).unwrap(), unbudgeted);
         }
         let refusal = handle.link_uris(Some(1)).unwrap_err();
-        assert_eq!(
-            refusal.to_string(),
-            "PDF extraction count 2 exceeds the max_pages ceiling of 1"
-        );
-        assert!(matches!(refusal, PagesError::Pages(_)), "{refusal:?}");
+        assert_page_limit_refusal(refusal, 2, 1);
 
         let damaged = PdfDocumentHandle::open(damaged_first_page_pdf(), None).unwrap();
         let damage = damaged.link_uris(None).unwrap_err();
@@ -8732,11 +8774,7 @@ mod tests {
             "{damage:?}"
         );
         let refusal = damaged.link_uris(Some(1)).unwrap_err();
-        assert_eq!(
-            refusal.to_string(),
-            "PDF extraction count 2 exceeds the max_pages ceiling of 1"
-        );
-        assert!(matches!(refusal, PagesError::Pages(_)), "{refusal:?}");
+        assert_page_limit_refusal(refusal, 2, 1);
     }
 
     // --- the depth pre-scan: raw walk, then compressed-object scan ----------

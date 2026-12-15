@@ -168,6 +168,27 @@ carry the same tag; the multi-format entries (`to_markdown`, `to_text`, and the
 generic `page_geometry`/`page_layout`/`page_tables`/`page_images`/
 `page_text_chars` probes) do not.
 
+A refusal from the caller's `max_pages=` ceiling is classified the same way:
+a plain `ValueError` carrying `.kind == "page_limit_exceeded"`, so a caller
+can tell their own page budget from every other refusal without matching the
+message:
+
+```python
+import tors.documents
+
+try:
+    tors.documents.pdf_extract(path="report.pdf", max_pages=20)
+except ValueError as exc:
+    if getattr(exc, "kind", None) != "page_limit_exceeded":
+        raise
+    ...  # the document is larger than this caller is prepared to read
+```
+
+An invalid `max_pages=` value, an invalid `pages=` selection, a non-PDF
+`max_pages=` applicability refusal, and the document's own 50,000-page safety
+cap all stay untagged, so a raise without `.kind` is never mistaken for the
+ceiling refusal.
+
 `closed` is safe after `close()`, newly issued reads after close raise
 `ValueError("PdfDocument is closed")`, and the class is a context manager.
 `tors.documents.aio.AsyncPdfDocument` and
@@ -250,12 +271,14 @@ The rules in brief:
   raised under the GIL before anything is read or decrypted. `max_pages=` is
   a pre-extraction page ceiling: a document with more pages raises a plain
   `ValueError` (`PDF extraction count N exceeds the max_pages ceiling of M`)
+  carrying `.kind == "page_limit_exceeded"`
   after the page tree is counted and strictly before any page content is read,
   so it wins even when the first page is damaged. On `pdf_page_markdown` and
   `pdf_page_text`, an explicit `pages=` selection is bounded by its normalized
   length rather than the document's total. The argument never truncates, values
   above 50,000 are accepted, and the independent 50,000-page safety cap still
-  applies on all three extractors.
+  applies on all three extractors (that cap stays untagged: it is the
+  document's open-time guard, not the caller's budget).
 - `pdf_classify` is the text-vs-image preflight (no content conversion, no OCR,
   no page rasterization; `pdf_oxide`'s `gather_page_signals` inspects embedded
   images to compute coverage): `PdfClassification` carries `.page_count`,
@@ -328,7 +351,8 @@ The rules in brief:
   text elsewhere, and the OCR indices are physical (with gaps), not offsets
   into the subset. `max_pages=` is a pre-inspection ceiling on that normalized
   selection's length (the page count when `pages=None`): an over-limit call
-  raises the plain `ValueError` before any page is classified, so it is
+  raises the plain `ValueError`, carrying `.kind == "page_limit_exceeded"`,
+  before any page is classified, so it is
   refused even when the first selected page is damaged.
 - `pdf_page_labels` returns the page label a reader displays, per page
   (`"i"`, `"A-1"`, `"12"`): the ISO 32000 §12.4.2 numbering tree. `None` means
@@ -712,16 +736,18 @@ lane's own `ValueError`, never a silent whole-document answer.
 grounds as `pages=`: a page index cannot name a section, slide, or
 worksheet, so any other format raises
 `max_pages= applies to PDF documents only, not "docx"` before its engine
-runs (the no-geometry zero-read formats included). On a PDF the ceiling is
+runs (the no-geometry zero-read formats included; that applicability refusal
+stays untagged). On a PDF the ceiling is
 checked after the page tree is counted and before the first page is read, so
 it is refused even when the first page is damaged, and it never truncates:
 an over-limit call raises the plain
-`ValueError` (`PDF extraction count N exceeds the max_pages ceiling of M`).
+`ValueError` (`PDF extraction count N exceeds the max_pages ceiling of M`)
+carrying `.kind == "page_limit_exceeded"`.
 `page_layout` charges the NORMALIZED `pages=` selection's length (the
 document's page count when `pages=None`), while `page_geometry` has no
 `pages=` selection at all and charges the document's total page count. The
-separate 50,000-page document cap still applies, and a caller budget above
-it is simply not the binding limit.
+separate 50,000-page document cap still applies (untagged), and a caller
+budget above it is simply not the binding limit.
 
 Geometry routing is its own table, next to the conversion matrix above —
 conversion answers "who converts best"; geometry answers "who can declare

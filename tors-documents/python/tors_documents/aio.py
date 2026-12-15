@@ -132,8 +132,10 @@ class AsyncPdfDocument:
     ``ValueError("PdfDocument is closed")``. A locked document is refused at
     ``open`` with ``.kind == "encrypted"`` on a plain ``ValueError``: that
     classifies the encryption gate, not the recoverability of the document with
-    a password. See this module's docstring for the thread-pool cost of
-    abandoned reads.
+    a password. A read refused by the caller's ``max_pages=`` ceiling raises
+    its standalone twin's plain ``ValueError`` carrying
+    ``.kind == "page_limit_exceeded"``. See this module's docstring for the
+    thread-pool cost of abandoned reads.
     """
 
     __slots__ = ("_sync",)

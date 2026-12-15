@@ -1434,9 +1434,17 @@ fn office_markdown(bytes: Cow<'_, [u8]>, kind: Kind) -> Result<String, DocumentE
     Ok(doc.to_markdown())
 }
 
+/// The direct PDF lane's error into the documents error: engine failures go
+/// through [`pdf_error`], while a `pages=` selection refusal and the caller's
+/// `max_pages=` ceiling keep their own typed arms, so the binding classifies
+/// the ceiling (`.kind = "page_limit_exceeded"`) without matching message
+/// text.
 fn pages_error(err: pdf_impl::PagesError) -> DocumentError {
     match err {
         pdf_impl::PagesError::Pages(what) => DocumentError::Pages(what),
+        pdf_impl::PagesError::PageLimitExceeded { count, limit } => {
+            DocumentError::PageLimitExceeded { count, limit }
+        }
         pdf_impl::PagesError::Pdf(err) => pdf_error(err),
     }
 }

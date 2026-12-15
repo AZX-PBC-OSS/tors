@@ -808,6 +808,8 @@ class TestPageInspectionCeilingIsPdfOnly:
                 with pytest.raises(ValueError) as raised:
                     probe(data=ENGINES_CORPUS[kind], max_pages=1)
                 assert str(raised.value) == expected, kind
+                # The applicability refusal is not the caller's ceiling.
+                assert getattr(raised.value, "kind", None) is None, kind
 
     def test_the_no_geometry_zero_read_rows_refuse_without_reading(self) -> None:
         """An explicit ``format=`` on the no-geometry row answers ``[None]``
@@ -819,6 +821,7 @@ class TestPageInspectionCeilingIsPdfOnly:
                 with pytest.raises(ValueError) as raised:
                     probe(data=b"", format=name, max_pages=1)
                 assert str(raised.value) == expected, name
+                assert getattr(raised.value, "kind", None) is None, name
         # the same rows with no budget still take the zero-read door
         assert page_geometry(data=b"", format="html") == [None]
         assert len(page_layout(data=b"", format="msg")) == 1
@@ -832,16 +835,20 @@ class TestPageInspectionCeilingIsPdfOnly:
         with pytest.raises(ValueError) as raised:
             page_layout(data=docx, pages=[0], password="secret", max_pages=1)
         assert str(raised.value) == 'pages= applies to PDF documents only, not "docx"'
+        assert getattr(raised.value, "kind", None) is None
         for probe in self._probes():
-            with pytest.raises(ValueError, match="max_pages must be positive"):
+            with pytest.raises(ValueError, match="max_pages must be positive") as raised:
                 probe(data=docx, max_pages=0)
-            with pytest.raises(ValueError, match="cannot serve page geometry"):
+            assert getattr(raised.value, "kind", None) is None
+            with pytest.raises(ValueError, match="cannot serve page geometry") as raised:
                 probe(data=docx, backend="anydoc", max_pages=1)
+            assert getattr(raised.value, "kind", None) is None
             with pytest.raises(ValueError) as raised:
                 probe(data=docx, password="secret", max_pages=1)
             assert str(raised.value) == (
                 'password= applies to PDF documents only, not "docx"'
             )
+            assert getattr(raised.value, "kind", None) is None
             with pytest.raises(ValueError) as raised:
                 probe(data=docx, max_pages=1, max_bytes=0)
             assert str(raised.value) == (
@@ -850,6 +857,7 @@ class TestPageInspectionCeilingIsPdfOnly:
             with pytest.raises(ValueError) as raised:
                 probe(data=docx, max_bytes=0)
             assert str(raised.value) == "max_bytes must be positive"
+            assert getattr(raised.value, "kind", None) is None
 
 
 class TestPageLayout:

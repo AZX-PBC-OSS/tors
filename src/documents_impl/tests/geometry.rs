@@ -972,7 +972,10 @@ fn the_analyzed_layout_spine_keeps_the_plain_surfaces_refusals() {
 #[test]
 fn max_pages_siblings_cover_owned_and_borrowed_geometry_and_layout() {
     fn assert_ceiling(err: DocumentError) {
-        assert!(matches!(err, DocumentError::Pages(_)), "{err:?}");
+        assert!(
+            matches!(err, DocumentError::PageLimitExceeded { count: 2, limit: 1 }),
+            "{err:?}"
+        );
         assert_eq!(
             err.to_string(),
             "PDF extraction count 2 exceeds the max_pages ceiling of 1"

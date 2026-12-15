@@ -616,9 +616,10 @@ def pdf_classify(
     whereas retrying an over-budget page alone refuses identically and
     skipping it avoids its refusal). ``max_pages=`` is a pre-inspection
     ceiling on the NORMALIZED ``pages=`` selection (the whole document when
-    ``pages=None``): a selection with more pages raises ``ValueError``
-    before any page is classified, and it is refused even when the first
-    selected page itself is damaged.
+    ``pages=None``): a selection with more pages raises a plain
+    ``ValueError`` carrying ``.kind == "page_limit_exceeded"`` before any
+    page is classified, and it is refused even when the first selected page
+    itself is damaged.
     ``page_count`` stays the document's total physical page count, while
     ``pages``, ``page_kinds``, ``pages_needing_ocr``, ``has_text``, and
     ``image_only`` describe only the selected pages. Short, clean, image-free
@@ -682,7 +683,8 @@ def pdf_extract(
     wrapped early). Both ordered modes fall back to ``"raw"`` byte for
     byte where the page's layout cannot be determined. ``max_pages=`` is a
     pre-extraction ceiling on the document's page count: a document with
-    more pages raises ``ValueError`` before any page content is read, and
+    more pages raises a plain ``ValueError`` carrying
+    ``.kind == "page_limit_exceeded"`` before any page content is read, and
     it is refused even when the first page itself is damaged."""
     return _native_pdf_extract(
         _coerce_path(path), data, password, backend, max_bytes, layout, max_pages
@@ -712,8 +714,9 @@ def pdf_link_uris(
     memory-safety floor, raised with an explicit ``max_bytes=``).
     ``max_pages=`` is a pre-inspection ceiling on the document's page count
     (this walk has no ``pages=`` selection): a document with more pages
-    raises ``ValueError`` before any page's annotations are read, so it is
-    refused even when the first page itself is damaged."""
+    raises a plain ``ValueError`` carrying ``.kind == "page_limit_exceeded"``
+    before any page's annotations are read, so it is refused even when the
+    first page itself is damaged."""
     return _native_pdf_link_uris(
         _coerce_path(path), data, password, backend, max_bytes, max_pages
     )
@@ -797,8 +800,9 @@ def pdf_page_markdown(
     lane under the finite 512 MiB backstop (a memory-safety floor, raised
     with an explicit ``max_bytes=``). ``max_pages=`` is a pre-extraction
     ceiling on the normalized selection's length: an over-limit call raises
-    ``ValueError`` before any selected page is converted, and it is refused
-    even when the first selected page itself is damaged."""
+    a plain ``ValueError`` carrying ``.kind == "page_limit_exceeded"`` before
+    any selected page is converted, and it is refused even when the first
+    selected page itself is damaged."""
     return _native_pdf_page_markdown(
         _coerce_path(path), data, password, backend, pages, max_bytes, max_pages
     )
@@ -842,9 +846,10 @@ def pdf_page_text(
     canonical paragraph restoration on top of that order. Both ordered modes
     fall back to ``"raw"`` byte for byte where the page's layout cannot be
     determined. ``max_pages=`` is a pre-extraction ceiling on the
-    normalized selection's length: an over-limit call raises ``ValueError``
-    before any selected page is converted, and it is refused even when the
-    first selected page itself is damaged."""
+    normalized selection's length: an over-limit call raises a plain
+    ``ValueError`` carrying ``.kind == "page_limit_exceeded"`` before any
+    selected page is converted, and it is refused even when the first
+    selected page itself is damaged."""
     return _native_pdf_page_text(
         _coerce_path(path), data, password, backend, pages, max_bytes, layout, max_pages
     )
@@ -905,7 +910,9 @@ def page_geometry(
     the document's page count. This surface has no ``pages=`` selection (a
     page index cannot name a section, slide, or worksheet), so the ceiling
     is charged against the TOTAL count and it is PDF-only: any other format
-    raises ``ValueError`` before its engine runs. The whole
+    raises ``ValueError`` before its engine runs (that applicability refusal
+    stays untagged), while an over-limit PDF raises a plain ``ValueError``
+    carrying ``.kind == "page_limit_exceeded"``. The whole
     read+resolve+geometry pass runs GIL-free."""
     return _native_page_geometry(
         _coerce_path(path),
@@ -1009,8 +1016,10 @@ def page_layout(
     read) while the pdf lane reads under the finite 512 MiB backstop.
     ``max_pages=`` is a pre-inspection ceiling on the NORMALIZED ``pages=``
     selection (the whole document when ``pages=None``): an over-limit
-    selection raises ``ValueError`` before any page is read, and it is
-    PDF-only, so any other format refuses it before its engine runs.
+    selection raises a plain ``ValueError`` carrying
+    ``.kind == "page_limit_exceeded"`` before any page is read, and it is
+    PDF-only, so any other format refuses it before its engine runs (that
+    applicability refusal stays untagged).
     The whole read+resolve+layout pass runs GIL-free."""
     return _native_page_layout(
         _coerce_path(path),
@@ -1413,6 +1422,10 @@ class PdfDocument:
     classifies the encryption gate and does not promise that a password unlocks
     the document (a malformed ``/Encrypt`` dictionary reaches the same
     refusal). A wrong password raises a plain ``ValueError`` without ``.kind``.
+
+    A read refused by the caller's ``max_pages=`` ceiling raises the same plain
+    ``ValueError`` its standalone twin does, carrying
+    ``.kind == "page_limit_exceeded"``.
 
     This view adds only the typed boundary the rest of this package has:
     ``os.PathLike`` ``path`` coercion, the ``Backend.AUTO`` default, and

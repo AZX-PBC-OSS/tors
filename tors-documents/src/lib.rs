@@ -251,8 +251,10 @@ pyo3::create_exception!(
 /// `max_pages=` is the family's pre-inspection ceiling, charged against that
 /// normalized selection's length (the page count when `pages=None`): an
 /// over-limit call raises the plain `ValueError` (`PDF extraction count {n}
-/// exceeds the max_pages ceiling of {limit}`) before any selected page is
-/// classified, so it is refused even when the first selected page is damaged.
+/// exceeds the max_pages ceiling of {limit}`) with `.kind =
+/// "page_limit_exceeded"` before any selected page is classified, so it is
+/// refused even when the first selected page is damaged. An absent `.kind`
+/// means the refusal was something else.
 /// It is parsed last among the options and before the read, so a `bool` or
 /// non-`int` is a `TypeError`, a value below one a `ValueError`, and an
 /// unrepresentable int `ValueError("max_pages ... is too large")`; values above
@@ -774,9 +776,11 @@ impl PdfClassification {
 /// `max_pages` is the caller's page budget (a positive `int`): the
 /// document's page count is compared against it after the page tree is
 /// counted and strictly before any page content is read, so an over-limit
-/// call raises a plain `ValueError` naming both counts rather than
-/// extracting a partial document. `None` (the default) leaves the document's
-/// own 50,000-page cap as the only limit.
+/// call raises a plain `ValueError` naming both counts, carrying `.kind =
+/// "page_limit_exceeded"`, rather than extracting a partial document.
+/// `None` (the default) leaves the document's own 50,000-page cap as the
+/// only limit (that cap stays untagged: it is an open-time safety guard,
+/// not a caller policy refusal).
 ///
 /// Errors: a missing/unreadable file raises `OSError`; anything that fails
 /// to parse as a PDF raises `ValueError` with pdf_oxide's reason; a `path=`
@@ -1120,9 +1124,10 @@ pub fn pdf_page_labels(
 /// `max_pages` is the caller's page budget (a positive `int`): the
 /// normalized selection's length is compared against it after the selection
 /// resolves and strictly before the first selected page is converted, so an
-/// over-limit call raises a plain `ValueError` naming both counts rather than
-/// extracting a partial document. `None` (the default) leaves the document's
-/// own 50,000-page cap as the only limit.
+/// over-limit call raises a plain `ValueError` naming both counts, carrying
+/// `.kind = "page_limit_exceeded"`, rather than extracting a partial
+/// document. `None` (the default) leaves the document's own 50,000-page cap
+/// as the only limit.
 ///
 /// Errors: `OSError` for a missing/unreadable file, `ValueError` for bytes
 /// that do not parse as a PDF, `ValueError` naming `path` for a
@@ -1243,9 +1248,10 @@ pub fn pdf_page_markdown(
 /// `max_pages` is the caller's page budget (a positive `int`): the
 /// normalized selection's length is compared against it after the selection
 /// resolves and strictly before the first selected page is converted, so an
-/// over-limit call raises a plain `ValueError` naming both counts rather than
-/// extracting a partial document. `None` (the default) leaves the document's
-/// own 50,000-page cap as the only limit.
+/// over-limit call raises a plain `ValueError` naming both counts, carrying
+/// `.kind = "page_limit_exceeded"`, rather than extracting a partial
+/// document. `None` (the default) leaves the document's own 50,000-page cap
+/// as the only limit.
 ///
 /// Errors: `OSError` for a missing/unreadable file, `ValueError` for bytes
 /// that do not parse as a PDF, `ValueError` naming `path` for a
@@ -1731,9 +1737,10 @@ fn permissions_repr(permissions: &tors::pdf_impl::PdfPermissions) -> String {
 /// worksheet), so the ceiling is charged against the document's TOTAL page
 /// count, and it is strictly PDF-only: any other row raises `ValueError`
 /// (`max_pages= applies to PDF documents only, not "docx"`) before its engine
-/// runs, including the no-geometry zero-read formats. An over-limit PDF raises
-/// the plain `ValueError` (`PDF extraction count {n} exceeds the max_pages
-/// ceiling of {limit}`) before the first page's box is read.
+/// runs, including the no-geometry zero-read formats; that applicability
+/// refusal stays untagged. An over-limit PDF raises the plain `ValueError`
+/// (`PDF extraction count {n} exceeds the max_pages ceiling of {limit}`) with
+/// `.kind = "page_limit_exceeded"` before the first page's box is read.
 ///
 /// GIL model: the argument marshalling under the GIL, plus — on
 /// `backend="anydoc"` only — the name-only capability phase (an explicit
@@ -2121,10 +2128,11 @@ impl PageGeometry {
 /// `max_pages=` is the family's pre-inspection ceiling, charged against the
 /// NORMALIZED `pages=` selection's length (the page count when `pages=None`):
 /// an over-limit call raises the plain `ValueError` (`PDF extraction count {n}
-/// exceeds the max_pages ceiling of {limit}`) before any selected page is
-/// read, so it is refused even when the first selected page is damaged. It is
-/// strictly PDF-only, refused on every other row before the engine dispatch
-/// exactly as `pages=` is.
+/// exceeds the max_pages ceiling of {limit}`) with `.kind =
+/// "page_limit_exceeded"` before any selected page is read, so it is refused
+/// even when the first selected page is damaged. It is strictly PDF-only,
+/// refused on every other row before the engine dispatch exactly as `pages=`
+/// is (that applicability refusal stays untagged).
 ///
 /// Valid degenerate extents
 /// (`/MediaBox [0 0 0 0]`) short-circuit to `geometry=None` with empty lists
@@ -8051,13 +8059,14 @@ impl MsgAttachment {
 /// `max_pages=` is the family's pre-inspection ceiling, charged against the
 /// document's total page count (this surface has no `pages=` selection): an
 /// over-limit call raises the plain `ValueError` (`PDF extraction count {n}
-/// exceeds the max_pages ceiling of {limit}`) before the output vector is
-/// sized or the first page's annotations are read, so it is refused even
-/// when the first page is damaged. It is parsed last among the options and
-/// before the read, so a `bool` or non-`int` is a `TypeError`, a value below
-/// one a `ValueError`, and an unrepresentable int `ValueError("max_pages ...
-/// is too large")`; values above the document's own 50,000-page cap are
-/// accepted. `None` (the default) leaves that cap as the only limit.
+/// exceeds the max_pages ceiling of {limit}`) with `.kind =
+/// "page_limit_exceeded"` before the output vector is sized or the first
+/// page's annotations are read, so it is refused even when the first page is
+/// damaged. It is parsed last among the options and before the read, so a
+/// `bool` or non-`int` is a `TypeError`, a value below one a `ValueError`, and
+/// an unrepresentable int `ValueError("max_pages ... is too large")`; values
+/// above the document's own 50,000-page cap are accepted. `None` (the default)
+/// leaves that cap as the only limit, and the cap itself stays untagged.
 ///
 /// Errors: `OSError` (matched subclass) for a missing/unreadable `path=`;
 /// `ValueError` for bytes that do not parse as a PDF, and for a
@@ -9773,18 +9782,19 @@ fn input_document_error(err: InputError) -> DocumentError {
 }
 
 /// The PDF family's detach-pass error: the engine's own `PdfError`, the
-/// `pages=` selection refusal kept distinct from it, or the input
-/// refusal. The distinctions are the point: only `PdfError::InvalidPdf`
-/// renders with the `"Invalid PDF: "` prefix (the other `PdfError`
-/// variants carry their own error shapes), and neither an input refusal nor
-/// a selection refusal was ever a statement about the document's bytes (a
-/// FIFO path or an oversized file was never read, let alone parsed; an
-/// out-of-range page index is the caller's argument), so "invalid PDF"
-/// about either would be a lie in the message.
+/// `pages=` selection refusal kept distinct from it, the caller's
+/// `max_pages=` ceiling, or the input refusal. The distinctions are the
+/// point: only `PdfError::InvalidPdf` renders with the `"Invalid PDF: "`
+/// prefix (the other `PdfError` variants carry their own error shapes), and
+/// neither an input refusal nor a selection refusal was ever a statement
+/// about the document's bytes (a FIFO path or an oversized file was never
+/// read, let alone parsed; an out-of-range page index is the caller's
+/// argument), so "invalid PDF" about either would be a lie in the message.
 /// Each arm maps to its own `PyErr` after the GIL is reacquired.
 enum PdfLaneError {
     Pdf(tors::pdf_impl::PdfError),
     Pages(String),
+    PageLimitExceeded(String),
     Input(InputError),
 }
 
@@ -9799,6 +9809,13 @@ impl From<tors::pdf_impl::PagesError> for PdfLaneError {
         match err {
             tors::pdf_impl::PagesError::Pdf(err) => PdfLaneError::Pdf(err),
             tors::pdf_impl::PagesError::Pages(what) => PdfLaneError::Pages(what),
+            err @ tors::pdf_impl::PagesError::PageLimitExceeded { .. } => {
+                PdfLaneError::PageLimitExceeded(err.to_string())
+            }
+            // A future core variant reports as the untagged `ValueError` its
+            // own `Display` spells, never as a classified refusal this lane
+            // did not measure.
+            other => PdfLaneError::Pages(other.to_string()),
         }
     }
 }
@@ -9814,15 +9831,21 @@ impl From<tors::pdf_impl::PdfError> for PdfLaneError {
 /// everything else "not a readable PDF" → `ValueError`, with the
 /// `EncryptedPdf` refusal carrying `.kind = "encrypted"`), the selection
 /// arm raises the core's own message verbatim as a `ValueError` (no engine
-/// prefix: the bytes were readable, the argument was not), and the input
-/// arm maps its own way (`Io` → `OSError`, a typed refusal → `ValueError`
-/// with the message verbatim, no engine prefix). Runs under the GIL, after
-/// the detached region; only the engine arm's encryption refusal is tagged,
-/// the selection and input refusals stay unclassified.
+/// prefix: the bytes were readable, the argument was not), the ceiling arm
+/// raises the same verbatim message with `.kind = "page_limit_exceeded"`
+/// (a policy refusal, told apart from a malformed `pages=` without matching
+/// text), and the input arm maps its own way (`Io` → `OSError`, a typed
+/// refusal → `ValueError` with the message verbatim, no engine prefix). Runs
+/// under the GIL, after the detached region; the engine arm's encryption
+/// refusal and the caller ceiling are the only tagged refusals, the
+/// selection and input refusals stay unclassified.
 fn pdf_lane_error(py: Python<'_>, err: PdfLaneError) -> PyResult<PyErr> {
     match err {
         PdfLaneError::Pdf(err) => pdf_error(py, err),
         PdfLaneError::Pages(what) => Ok(PyValueError::new_err(what)),
+        PdfLaneError::PageLimitExceeded(what) => {
+            value_error_with_kind(py, what, KIND_PAGE_LIMIT_EXCEEDED)
+        }
         PdfLaneError::Input(InputError::Io(io)) => Ok(PyErr::from(io)),
         PdfLaneError::Input(InputError::Refused(what)) => Ok(PyValueError::new_err(what)),
     }
@@ -10585,6 +10608,25 @@ fn py_repr(value: &Bound<'_, PyAny>) -> String {
 /// `EncryptedPdf` too.
 const KIND_ENCRYPTED: &str = "encrypted";
 
+/// The `.kind` the caller `max_pages=` ceiling tags its `ValueError` with:
+/// callers read `getattr(exc, "kind", None) == "page_limit_exceeded"`. It
+/// classifies a policy refusal (the caller's own budget, or the normalized
+/// selection's length against it), so it is never attached to a malformed
+/// `pages=`, a non-PDF applicability refusal, or the document's own
+/// 50,000-page safety cap.
+const KIND_PAGE_LIMIT_EXCEEDED: &str = "page_limit_exceeded";
+
+/// The classified-refusal shape both `.kind`s share: a plain `ValueError`
+/// (type and message unchanged) with one `.kind` attribute set on the
+/// materialized instance, under the GIL. The `setattr` failure propagates
+/// (`?`) rather than leaving an instance that silently lacks the attribute,
+/// matching `document_error`'s `NeedsOcr` discipline.
+fn value_error_with_kind(py: Python<'_>, message: String, kind: &str) -> PyResult<PyErr> {
+    let exc = PyValueError::new_err(message);
+    exc.value(py).setattr("kind", kind)?;
+    Ok(exc)
+}
+
 /// pdf_oxide's error to the Python side (the direct PDF lane's mapping):
 /// IO failures are environment failures
 /// (`OSError`: pyo3's `From<io::Error>` picks the matched subclass,
@@ -10605,9 +10647,7 @@ fn pdf_error(py: Python<'_>, err: tors::pdf_impl::PdfError) -> PyResult<PyErr> {
     match err {
         tors::pdf_impl::PdfError::Io(io) => Ok(PyErr::from(io)),
         tors::pdf_impl::PdfError::EncryptedPdf => {
-            let exc = PyValueError::new_err(err.to_string());
-            exc.value(py).setattr("kind", KIND_ENCRYPTED)?;
-            Ok(exc)
+            value_error_with_kind(py, err.to_string(), KIND_ENCRYPTED)
         }
         other => Ok(PyValueError::new_err(other.to_string())),
     }
@@ -10616,12 +10656,16 @@ fn pdf_error(py: Python<'_>, err: tors::pdf_impl::PdfError) -> PyResult<PyErr> {
 /// `documents_impl`'s error to the Python side: `Io` → `OSError` (pyo3's
 /// `From<io::Error>`, the matched subclass: see `pdf_error`);
 /// `NeedsOcr` → `NeedsOcrError` carrying `.pages`/`.page_count`;
-/// everything else → `ValueError`. All mapping happens after the detached
-/// region, and the attributes are set on the materialized exception
-/// instance under the GIL. `.pages` holds 0-based page indices: the
-/// core re-bases anydoc's 1-based numbers once, at its seam, so every
-/// page number this payload names (`pages=`, `pages_needing_ocr`,
-/// `pdf_extract`'s list positions, `.pages`) carries one convention.
+/// `PageLimitExceeded` → the plain ceiling `ValueError` carrying
+/// `.kind = "page_limit_exceeded"`; everything else → `ValueError`. All
+/// mapping happens after the detached region, and the attributes are set on
+/// the materialized exception instance under the GIL. `.pages` holds 0-based
+/// page indices: the core re-bases anydoc's 1-based numbers once, at its
+/// seam, so every page number this payload names (`pages=`,
+/// `pages_needing_ocr`, `pdf_extract`'s list positions, `.pages`) carries one
+/// convention. The trailing wildcard is the untagged fallback for future
+/// `#[non_exhaustive]` variants: a new refusal reports its own message and
+/// claims no classification this mapper did not measure.
 fn document_error(py: Python<'_>, err: DocumentError) -> PyResult<PyErr> {
     match err {
         DocumentError::Io(io) => Ok(PyErr::from(io)),
@@ -10655,6 +10699,10 @@ fn document_error(py: Python<'_>, err: DocumentError) -> PyResult<PyErr> {
         DocumentError::Pages(what) => Ok(PyValueError::new_err(what)),
         DocumentError::ExcludeTags(what) => Ok(PyValueError::new_err(what)),
         DocumentError::Convert(what) => Ok(PyValueError::new_err(what)),
+        err @ DocumentError::PageLimitExceeded { .. } => {
+            value_error_with_kind(py, err.to_string(), KIND_PAGE_LIMIT_EXCEEDED)
+        }
+        other => Ok(PyValueError::new_err(other.to_string())),
     }
 }
 
@@ -10676,6 +10724,9 @@ fn document_error(py: Python<'_>, err: DocumentError) -> PyResult<PyErr> {
 /// every read after close raises `ValueError("PdfDocument is closed")`. The
 /// class is a context manager (`with PdfDocument.open(...) as doc:`) whose
 /// `__exit__` closes and returns `None`.
+///
+/// A read refused by the caller's `max_pages=` ceiling raises its standalone
+/// twin's plain `ValueError` carrying `.kind = "page_limit_exceeded"`.
 ///
 /// Concurrency: the class holds the handle behind a `Mutex<Option<Arc<...>>>`.
 /// Readers briefly clone the `Arc` and never hold the lock across a read;

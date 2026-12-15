@@ -224,7 +224,9 @@ class AsyncPdfDocument:
     retain their own handle reference and finish cleanly. A locked document is
     refused at ``open`` with ``.kind == "encrypted"`` on a plain ``ValueError``:
     that classifies the encryption gate, not the recoverability of the document
-    with a password."""
+    with a password. A read refused by the caller's ``max_pages=`` ceiling
+    raises its standalone twin's plain ``ValueError`` carrying
+    ``.kind == "page_limit_exceeded"``."""
 
     @classmethod
     async def open(
