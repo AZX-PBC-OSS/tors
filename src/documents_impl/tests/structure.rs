@@ -1889,6 +1889,27 @@ fn pptx_structure_reports_an_empty_table_with_zero_columns() {
 }
 
 #[test]
+fn pptx_structure_preserves_empty_rows_without_inventing_columns() {
+    let merged_row = pptx_table_row(&[
+        pptx_table_cell("gridSpan=\"2\"", "wide"),
+        pptx_table_cell("hMerge=\"1\"", ""),
+        pptx_table_cell("", "after"),
+    ]);
+    let table = pptx_table_of(&format!("<a:tr></a:tr>{merged_row}<a:tr></a:tr>"));
+
+    assert_eq!(table.rows, 3);
+    assert_pptx_table_grid(
+        &table,
+        3,
+        &[
+            (1, 0, 2, 1, false, false, "wide"),
+            (1, 1, 1, 1, true, false, ""),
+            (1, 2, 1, 1, false, false, "after"),
+        ],
+    );
+}
+
+#[test]
 fn pptx_structure_clamps_hostile_table_spans_to_max_grid_span() {
     let table = pptx_table_of(
         "<a:tr>\

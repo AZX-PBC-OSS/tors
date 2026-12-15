@@ -2148,7 +2148,18 @@ class TestDocumentStructure:
         ]
         assert "Seed Deck" in texts
         table = next(shape.table for shape in payload.slides[0].shapes if shape.table)
-        assert table.cells[0].text == "cell"
+        # The seed's table is the canonical 3-column horizontal merge: if a
+        # continuation cell ever shifts right or inflates `cols` again, this
+        # exact placement fails instead of the fuzzer silently passing.
+        assert table.cols == 3
+        assert [
+            (cell.row, cell.col, cell.col_span, cell.h_merge, cell.text)
+            for cell in table.cells
+        ] == [
+            (0, 0, 2, False, "cell"),
+            (0, 1, 1, True, ""),
+            (0, 2, 1, False, "after"),
+        ]
         assert [note.text for note in payload.slides[0].notes] == ["seed note"]
 
     def test_the_odf_fuzz_seeds_carry_parseable_documents(self) -> None:
