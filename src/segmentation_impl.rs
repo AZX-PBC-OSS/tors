@@ -1,7 +1,7 @@
 //! UAX #29 text segmentation, the pure-Rust core of `tors.grapheme_count`,
 //! `tors.word_bounds`, `tors.sentence_bounds`, plus the count spellings of
 //! those two list surfaces, `tors.word_count` and `tors.sentence_count`, via
-//! the `unicode-segmentation` crate (1.13.3, Unicode 17.0.0 tables): extended
+//! the `unicode-segmentation` crate (1.14.0, Unicode 18.0.0 tables): extended
 //! grapheme clusters (rules GB1-GB999), word boundaries (rules WB1-WB999),
 //! and sentence boundaries (rules SB1-SB999). The stdlib has no equivalent
 //! for any of the three; the sentence rules are the same stdlib gap filled

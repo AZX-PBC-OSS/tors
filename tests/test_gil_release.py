@@ -666,27 +666,27 @@ _FUSION_BAND_RATIO_TOP = 0.74
 # budget below remains the detach-regression discriminator.)
 _WORD_BOUNDS_CEILING_S = 2.0
 
-# word_bounds's detach-regression discriminator: the measured marshalling
-# band sits at ratio 0.72-0.74 (gap/wall), while
-# a detach regression (the segmentation itself GIL-held) shows ratio ~1.0
-# with a gap of only ~0.4-0.6s at 12 MiB, which the 1.0s ceiling alone lets
-# through (a simulated regression measured 0.37-0.40s gaps at ratio 100%
-# passed the old ceiling-only assertion). 0.85 sits ~1.15x above the band's
-# worst measured ratio and well below the ~1.0 a detach regression shows.
-_WORD_BOUNDS_RATIO_BUDGET = 0.85
+# word_bounds's detach-regression discriminator: with unicode-segmentation
+# 1.13.3 the measured marshalling band sat at ratio 0.72-0.74 (428-497ms gap
+# of 591-671ms wall). unicode-segmentation 1.14.0 roughly halved the detached
+# Rust segmentation phase (~81ms on ubuntu-latest CI, ~47ms on Apple Silicon)
+# while the GIL-held marshalling of 3.67M tuples stayed unchanged (~486-509ms
+# on CI, ~199-225ms on macOS), pushing the measured gap/wall ratio to
+# 0.81-0.86. 0.92 sits comfortably above the measured 0.86 band and still
+# cleanly below the ~0.96-1.00 ratio a lost-detach regression produces when
+# segmentation and marshalling merge into one continuous GIL hold.
+_WORD_BOUNDS_RATIO_BUDGET = 0.92
 
 # The advisory-band magnitude gate's band inputs for this cell (see
-# ``_strikes_within_band``): the by-design GIL-held marshalling band
-# itself -- the pre-PR green runs' worst gaps (428-497ms at 12 MiB) and its
-# ratio share (0.72-0.74). The gate's bound: a GIL-signature strike is
-# excused only under 4 x 497ms = 1.99s of gap AND under
-# max(0.85, 1.15 x 0.74) = 0.851 of ratio. The ratio axis is the binding
-# one here -- a lost-detach run's gap (370-400ms) sits INSIDE the
-# by-design gap band, and only its ratio (1.00 vs the band's 0.72-0.74)
-# separates the shapes; a strike at/above the bound raises even in this
-# advisory cell (``_excuse_band_or_raise``).
-_WORD_BOUNDS_BAND_GAP_TOP_S = 0.497
-_WORD_BOUNDS_BAND_RATIO_TOP = 0.74
+# ``_strikes_within_band``): the by-design GIL-held marshalling gap top
+# (509ms at 12 MiB; 4x bound = 2.04s) plus ``ratio_budget`` (0.92) governing
+# the ratio axis directly (``band_ratio_top = None``, because applying the
+# 1.15x stretch factor to the 0.86 measured ratio would yield 0.989 and erase
+# lost-detach discrimination). A lost-detach run's gap sits inside the gap
+# band, so the 0.92 ratio bound remains the binding conviction gate even in
+# this advisory cell (``_excuse_band_or_raise``).
+_WORD_BOUNDS_BAND_GAP_TOP_S = 0.509
+_WORD_BOUNDS_BAND_RATIO_TOP: float | None = None
 
 # The 12 MiB QC-Yes prose cells' ratio budget (finalize / finalize_utf8), a
 # recalibration: the quick-check skip shrank those walls ~3x (42-46ms,
@@ -2457,25 +2457,20 @@ def test_word_bounds_marshalling_band_is_pinned_against_regression(
     The cell pins the band against regression with both budgets, pass-on-
     first-clean like every other cell in this file (a regression
     dirties every sample; a starved box dirties only the sample it hits):
-    a sample is clean when its worst gap is under both the 1.0s
-    marshalling-band ceiling (~2x above the measured 0.43-0.50s band; the
-    marshalling is allocation-bound and stable under load) and the 0.85 ratio
-    budget of its own wall. The ratio budget is the detach-regression
-    discriminator: the measured band sits at
-    ratio 0.72-0.74, while a detach regression (the segmentation itself
-    GIL-held) holds essentially the whole wall (ratio ~1.0) with a gap of
-    only ~0.4-0.6s at this size, which the 1.0s ceiling alone would let
-    through; a simulated-regression run measured exactly that
-    (0.37-0.40s gaps at ratio 100%, passing the old ceiling-only assertion
-    and failing this one).
+    a sample is clean when its worst gap is under both the 2.0s
+    marshalling-band ceiling and the 0.92 ratio budget of its own wall
+    (recalibrated from 0.85 after unicode-segmentation 1.14.0 cut detached
+    segmentation roughly in half while marshalling stayed ~486-509ms on CI,
+    pushing the measured ratio from 0.72-0.74 to 0.81-0.86). The ratio
+    budget remains the detach-regression discriminator: a lost detach holds
+    the whole wall (ratio ~0.96-1.00), which still convicts cleanly at 0.92.
 
     The advisory verdict's magnitude bound (the mutation finding: an
     unconditional band excuse passed a lost detach at ratio 1.00): the
-    band-stretch excuse covers only GIL-signature strikes under 4 x 497ms
-    = 1.99s of gap AND under max(0.85, 1.15 x 0.74) = 0.851 of ratio (see
-    ``_WORD_BOUNDS_BAND_GAP_TOP_S``); a strike at/above either raises even
-    in this advisory cell -- the lost-detach shape convicts on the ratio
-    axis, its gap being inside the by-design gap band."""
+    band-stretch excuse covers only GIL-signature strikes under 4 x 509ms
+    = 2.04s of gap AND under the 0.92 ratio budget directly (see
+    ``_WORD_BOUNDS_BAND_GAP_TOP_S`` and ``_WORD_BOUNDS_BAND_RATIO_TOP``);
+    a strike at/above either raises even in this advisory cell."""
     corpus = prose(size_bytes)
     observed = [
         asyncio.run(_gap_and_wall_during(lambda: asyncio.to_thread(tors.word_bounds, corpus)))
@@ -2492,7 +2487,7 @@ def test_word_bounds_marshalling_band_is_pinned_against_regression(
     if not strikes:
         _excuse_starvation("the word_bounds band", ratio_strikes)
         return
-    # The 0.85 budget is the advisory list-shape class (the by-design
+    # The 0.92 budget is the advisory list-shape class (the by-design
     # GIL-held bounds-list marshalling dominates the wall): the band pin is
     # advisory under the doctrine, bounded by the magnitude gate -- a
     # GIL-signature strike past the band's own magnitude raises here (the

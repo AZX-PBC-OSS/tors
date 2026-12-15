@@ -2,9 +2,9 @@
 ``tors.sentence_bounds_iter``: UAX #29 sentence-boundary segmentation, the
 capability the stdlib lacks (the gap is the point: ``unicodedata`` exposes
 the properties but no segmenter, exactly as for graphemes and words; the
-crate backing this surface, unicode-segmentation 1.13.3, implements rules
-SB1-SB999 over Unicode 17.0.0 tables, and every rule cited below has been
-stable across Unicode 11-17).
+crate backing this surface, unicode-segmentation 1.14.0, implements rules
+SB1-SB999 over Unicode 18.0.0 tables, and every rule cited below has been
+stable across Unicode 11-18).
 
 No stdlib oracle exists, so the pins are the segmentation gate's shape
 (tests/test_segmentation.py): a hand-derived table of expected values for

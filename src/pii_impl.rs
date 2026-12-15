@@ -530,7 +530,7 @@ pub const KEY_FAMILY_MASK_ALL: u32 = (1u32 << KeyFamily::ALL.len()) - 1;
 pub(crate) const TOKEN_HEX: usize = 12;
 
 /// The Unicode Nd (decimal digit) codepoint ranges, Unicode 16.0.0 —
-/// distinct from the normalization/segmentation crates' Unicode 17.0.0
+/// distinct from the normalization crate's Unicode 17.0.0 and segmentation crate's Unicode 18.0.0
 /// tables, and the UCD CPython 3.14's own `re` digit class matches on. This is the
 /// exact set the source chain's `\d` accepts (a Unicode digit is an Nd
 /// codepoint: superscripts and fractions are No, Roman numerals Nl, and

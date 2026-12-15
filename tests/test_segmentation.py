@@ -9,9 +9,9 @@ No stdlib oracle exists, so the pins are of a different shape than the parity
 gates: a hand-derived table of expected values for the tricky cases, each
 derived from the Unicode segmentation rules (Unicode Standard Annex #29,
 "Unicode Text Segmentation"; grapheme-cluster rules GB1-GB999, word-boundary
-rules WB1-WB999; the crate backing this surface, unicode-segmentation 1.13.3,
-implements them over Unicode 17.0.0 tables, and every rule cited below has
-been stable across Unicode 11-17), plus structural properties over
+rules WB1-WB999; the crate backing this surface, unicode-segmentation 1.14.0,
+implements them over Unicode 18.0.0 tables, and every rule cited below has
+been stable across Unicode 11-18), plus structural properties over
 hypothesis-generated text that must hold for any conforming segmenter:
 monotonic strictly-increasing bounds, covering [0, len], a byte-exact
 round-trip (joining the sliced segments reproduces the input), and
@@ -173,7 +173,7 @@ class TestStructuralProperties:
     #   (Sharada jihvamuliya/upadhmaniya U+111C2/U+111C3, Malayalam dot reph
     #   U+0D4E, Dives Akuru U+1193F/U+11941, Soyombo U+11A84..U+11A89,
     #   Masaram Gondi repha U+11D46, and U+113D1, assigned in the crate's
-    #   Unicode 17 tables).
+    #   Unicode 18 tables).
     #
     # derived, not guessed: swept every non-surrogate codepoint with the two
     # probes '<cp>:' and 'a<cp>:b' against the shipped crate (29 violators,
