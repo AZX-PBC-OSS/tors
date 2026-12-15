@@ -1,7 +1,7 @@
 //! Criterion benches for the v0.3 str surface: `html_impl::unescape_checked`
 //! (the limit-aware spelling the pyo3 layer calls — benched with the default
 //! 4300 limit, the value a CPython 3.11+ call reads), `forms_impl::nfc`/
-//! `nfkd`, `segmentation_impl::grapheme_count`/
+//! `nfkd`, `segmentation_impl::grapheme_count`/`grapheme_bounds`/
 //! `word_bounds`, and `b64_impl::decode`. The shared corpus recipes (prose,
 //! decomposed, crlf) live once in `benches/common/mod.rs`, matching
 //! `tests/reference.py`;
@@ -76,15 +76,10 @@
 //! the shared dev box with load disclosed; re-run quiet before quoting
 //! release numbers.
 
-#[expect(dead_code)] // `crlf` has no text-bench cell (normalize.rs and bytes.rs bench
-// it), so within THIS bench's compilation the shared module's
-// crlf builder is dead — allowed here only; the expectation is
-// deliberate and self-retiring (a future crlf cell makes it
-// unfulfilled, and the lint says so).
 mod common;
 
 use base64::Engine;
-use common::{decomposed, prose};
+use common::{crlf, decomposed, prose};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use std::hint::black_box;
 use tors::b64_impl;
@@ -230,9 +225,14 @@ fn bench_forms(c: &mut Criterion) {
 }
 
 fn bench_segmentation(c: &mut Criterion) {
+    // Three corpora across the three cores. prose and crlf are pure ASCII, so
+    // `grapheme_bounds` runs its GB3 fast path on both (crlf being the corpus
+    // whose `\r\n` pairs join into one cluster), while decomposed's combining
+    // marks take the general walk and its `chars().count()` path.
     for (kind, corpus) in [
         ("prose", prose(12 * 1024 * 1024)),
         ("decomposed", decomposed(12 * 1024 * 1024)),
+        ("crlf", crlf(12 * 1024 * 1024)),
     ] {
         let mut group = c.benchmark_group(kind.to_string());
         group.throughput(Throughput::Bytes(corpus.len() as u64));
@@ -241,6 +241,11 @@ fn bench_segmentation(c: &mut Criterion) {
             BenchmarkId::new("grapheme_count", &label),
             &corpus,
             |b, text| b.iter(|| segmentation_impl::grapheme_count(black_box(text))),
+        );
+        group.bench_with_input(
+            BenchmarkId::new("grapheme_bounds", &label),
+            &corpus,
+            |b, text| b.iter(|| segmentation_impl::grapheme_bounds(black_box(text))),
         );
         group.bench_with_input(
             BenchmarkId::new("word_bounds", &label),

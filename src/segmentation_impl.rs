@@ -11,16 +11,15 @@
 //! hand-derived. The Python-side contract gate (tests/test_segmentation.py)
 //! pins the grapheme/word table of the tricky cases (ZWJ emoji sequences,
 //! combining-mark chains, CRLF as one cluster, regional-indicator pairing,
-//! Hangul jamo, and the SARA AM edge (the one character class where a
-//! cluster legitimately spans a word boundary) plus structural properties
-//! over hypothesis text: monotonic, covering, round-tripping, and the
-//! additivity of grapheme counts over word segments wherever that holds (all
-//! text except U+0E33/U+0EB3, the Other_Letter spacing marks the normative
-//! property files split across the two segmenters). The sentence side is
-//! pinned here, in this module's tests, as a battery whose every row was
-//! derived from its cited UAX #29 rule before running, then verified against
-//! the crate, plus the same structural properties (monotonic, covering,
-//! round-tripping) over mixed non-ASCII text.
+//! Hangul jamo) plus structural properties over hypothesis text: monotonic,
+//! covering, round-tripping, and the additivity of grapheme counts over word
+//! segments wherever that holds (all text except the codepoints where the
+//! normative property files split the two segmenters: the GB9b Prepend marks,
+//! the SARA AM spacing marks, and the Indic prepend and letter signs). The
+//! sentence side is pinned here, in this module's tests, as a battery whose
+//! every row was derived from its cited UAX #29 rule before running, then
+//! verified against the crate, plus the same structural properties (monotonic,
+//! covering, round-tripping) over mixed non-ASCII text.
 //!
 //! One known sentence presentation quirk, verified against the rules and
 //! pinned by the tests: per SB9-SB11 the boundary after a terminator only
@@ -32,21 +31,21 @@
 //! their own ends; this function reports what UAX #29 says the boundary is.
 //!
 //! The offsets are Python str indices (codepoints), not Rust byte offsets:
-//! `word_bounds` and `sentence_bounds` each convert the segment byte spans
-//! to codepoint spans so `text[start:end]` in Python is the segment. Slicing
-//! a non-ASCII text with byte offsets would silently mis-segment for every
-//! Python caller.
+//! `grapheme_bounds`, `word_bounds`, and `sentence_bounds` each convert the
+//! segment byte spans to codepoint spans so Python `text[start:end]` is the
+//! segment. Slicing a non-ASCII text with byte offsets would silently
+//! mis-segment for every Python caller.
 //!
-//! Pure Rust, no pyo3 types: the pyo3 wrapper in `lib.rs` adds only the
-//! argument borrow and the return marshalling. That marshalling has a real
-//! cost, documented in the crate GIL model and docs/performance.md: returning the
-//! full bounds list holds the GIL for O(number-of-segments) tuple
+//! Pure Rust, no pyo3 types: the pyo3 wrapper in `src/py/segmentation.rs`
+//! adds only the argument borrow and the return marshalling. That marshalling
+//! has a real cost, documented in the crate GIL model and docs/performance.md:
+//! returning the full bounds list holds the GIL for O(number-of-segments) tuple
 //! construction, fine for ordinary documents but a real cost at whole-file
-//! sizes (428-497ms at 12 MiB, 3.67M segments). `tors.word_bounds_iter`
-//! (the pyo3 iterator in `lib.rs`) addresses this: it drives this function
-//! under one detach at construction and yields the same sequence with
-//! µs-scale GIL holds per item, pinned to sequence-parity with the list API
-//! by tests/test_segmentation.py, with its GIL band pinned by
+//! sizes (428-497ms at 12 MiB, 3.67M segments). `tors.word_bounds_iter` (the
+//! pyo3 iterator in `src/py/segmentation.rs`) addresses this: it drives this
+//! function under one detach at construction and yields the same sequence with
+//! µs-scale GIL holds per item, pinned to sequence-parity with the list API by
+//! tests/test_segmentation.py, with its GIL band pinned by
 //! tests/test_gil_release.py (worst gap 15.4ms at 12 MiB, inside the
 //! suite's shared budgets). The list API stays for small inputs and batch
 //! work. The sentence surface reuses this exact shape: the pyo3 layer
@@ -65,6 +64,19 @@
 
 use unicode_segmentation::UnicodeSegmentation;
 
+/// Whether byte/codepoint offset `pos` is a grapheme-cluster boundary in pure
+/// ASCII text. GB3 (`\r\n`) is the only multi-codepoint grapheme cluster in
+/// ASCII, so every position is a boundary except between `\r` and `\n`.
+///
+/// Shared by the whole-ASCII fast paths in this module and in
+/// [`crate::truncate_impl`], so the GB3 answer is written once: the
+/// exhaustive ASCII pair oracle in `truncate_impl`'s tests pins it against
+/// the `unicode-segmentation` tables for every ordered pair of ASCII bytes.
+#[inline]
+pub(crate) fn is_ascii_grapheme_boundary(bytes: &[u8], pos: usize) -> bool {
+    pos == 0 || pos == bytes.len() || !(bytes[pos - 1] == b'\r' && bytes[pos] == b'\n')
+}
+
 /// The number of extended grapheme clusters in `text` (UAX #29 GB1-GB999,
 /// `is_extended=true`, the only spelling anyone means by "grapheme"
 /// post-Unicode 11).
@@ -72,10 +84,64 @@ pub fn grapheme_count(text: &str) -> usize {
     text.graphemes(true).count()
 }
 
+/// The extended grapheme clusters of `text` (UAX #29 GB1-GB999,
+/// `is_extended=true`, the same tables [`grapheme_count`] counts) as
+/// `(start, end)` pairs in Python str index (codepoint) units, the same
+/// convention as [`word_bounds`] and [`sentence_bounds`]: Python
+/// `text[start:end]` is the cluster, the bounds cover [0, codepoint_len)
+/// contiguously, and joining the slices reproduces the input. The list has one
+/// entry per cluster, so `grapheme_bounds(text).len() == grapheme_count(text)` for
+/// every input.
+///
+/// Pure-ASCII text takes the GB3 shortcut instead of the table walk: one
+/// byte is one codepoint there, so an O(1) byte comparison answers each
+/// offset and no segmentation state is carried. At whole-file sizes the
+/// bounds vector's own writes dominate the call, so the saving measured
+/// against the table walk is small there (parity on the 12 MiB prose corpus
+/// here); the shortcut costs nothing and removes the state machine entirely.
+/// Every other text accumulates each cluster's codepoint length in one pass
+/// (each codepoint is counted exactly once across all clusters, so the total
+/// work stays O(text)).
+///
+/// Both paths reserve up front and cap the reservation at 1<<20 tuples
+/// (16 MiB): an uncapped reservation is a multiple of the input's byte size
+/// on text that clusters densely, while the cap costs ordinary inputs
+/// nothing and leaves anything past it to the standard exponential growth
+/// every un-reserved `Vec` pays.
+pub fn grapheme_bounds(text: &str) -> Vec<(usize, usize)> {
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let mut bounds = Vec::with_capacity(bytes.len().min(1 << 20));
+        let mut start = 0usize;
+        for end in 1..=bytes.len() {
+            if is_ascii_grapheme_boundary(bytes, end) {
+                bounds.push((start, end));
+                start = end;
+            }
+        }
+        return bounds;
+    }
+    let mut bounds = Vec::with_capacity((text.len() / 2).min(1 << 20));
+    let mut cp_start = 0usize;
+    for cluster in text.graphemes(true) {
+        // A one-byte cluster is exactly one codepoint, so the single-byte
+        // ASCII runs inside mixed text skip the second scan `chars().count()`
+        // would make.
+        let cp_len = if cluster.len() == 1 {
+            1
+        } else {
+            cluster.chars().count()
+        };
+        bounds.push((cp_start, cp_start + cp_len));
+        cp_start += cp_len;
+    }
+    bounds
+}
+
 /// The word-boundary segments of `text` (UAX #29 WB1-WB999) as
-/// `(start, end)` pairs in Python str index (codepoint) units: `text[start..end]`
-/// is the segment, the bounds cover [0, codepoint_len), and joining the
-/// slices reproduces the input. The crate yields byte spans; each segment's
+/// `(start, end)` pairs in Python str index (codepoint) units: Python
+/// `text[start:end]` is the segment, the bounds cover [0, codepoint_len), and
+/// joining the slices reproduces the input. The crate yields byte spans; each segment's
 /// codepoint span is accumulated in one pass (its own `chars().count()`, so
 /// the total work stays O(text)).
 pub fn word_bounds(text: &str) -> Vec<(usize, usize)> {
@@ -168,8 +234,8 @@ pub(crate) fn lowercased_word_tokens(text: &str) -> Vec<String> {
 
 /// The sentence-boundary segments of `text` (UAX #29 SB1-SB999) as
 /// `(start, end)` pairs in Python str index (codepoint) units, the same
-/// convention as `word_bounds`: `text[start..end]` is the sentence, the
-/// bounds cover [0, codepoint_len), and joining the slices reproduces the
+/// convention as `word_bounds`: Python `text[start:end]` is the sentence,
+/// the bounds cover [0, codepoint_len), and joining the slices reproduces the
 /// input. The crate yields byte spans; each segment's codepoint span is
 /// accumulated in one pass (its own `chars().count()`, so the total work
 /// stays O(text)). One presentation quirk the caller must know, pinned by
@@ -236,6 +302,26 @@ mod tests {
     const MICROSCOPE: &str = "\u{1f52c}";
     const RI_U: &str = "\u{1f1fa}";
     const RI_S: &str = "\u{1f1f8}";
+
+    /// Assert that `bounds` partition `text` exactly: contiguous from
+    /// codepoint 0 (each start is the previous end, which is stronger than
+    /// non-overlap), no empty segment, the last end at the codepoint length
+    /// (covering), and joining the codepoint slices reproduces the input, the
+    /// Python contract that `text[start:end]` is the segment.
+    fn assert_exact_partition(bounds: &[(usize, usize)], text: &str) {
+        let cp: Vec<char> = text.chars().collect();
+        let mut prev_end = 0usize;
+        for &(a, b) in bounds {
+            assert!(a == prev_end && b > a, "structure broke for {text:?}");
+            prev_end = b;
+        }
+        assert_eq!(prev_end, cp.len(), "coverage broke for {text:?}");
+        let joined: String = bounds
+            .iter()
+            .map(|&(a, b)| cp[a..b].iter().collect::<String>())
+            .collect();
+        assert_eq!(joined, text, "round trip broke for {text:?}");
+    }
 
     #[test]
     fn sentence_bounds_matches_the_cited_uax29_rules() {
@@ -311,26 +397,98 @@ mod tests {
             &format!("{RI_U}{RI_S} \u{1100}\u{1161}\u{11a8}\u{3002} e\u{0301}\u{0301}?"),
         ];
         for case in cases {
-            let cp: Vec<char> = case.chars().collect();
-            let bounds = sentence_bounds(case);
-            // Structure: bounds start at 0, are contiguous, strictly
-            // increasing and non-overlapping (each start == the previous
-            // end, which is stronger than non-overlap), every segment is
-            // non-empty, and the last end is the codepoint len (covering).
-            // Empty input: no bounds, the loop is vacuous, prev_end stays 0.
-            let mut prev_end = 0usize;
-            for &(a, b) in &bounds {
-                assert!(a == prev_end && b > a, "structure broke for {case:?}");
-                prev_end = b;
-            }
-            assert_eq!(prev_end, cp.len(), "coverage broke for {case:?}");
-            // Round trip: joining the codepoint slices reproduces the input,
-            // the Python contract that text[start:end] is the segment.
-            let joined: String = bounds
-                .iter()
-                .map(|&(a, b)| cp[a..b].iter().collect::<String>())
-                .collect();
-            assert_eq!(joined, case, "round trip broke for {case:?}");
+            assert_exact_partition(&sentence_bounds(case), case);
+        }
+    }
+
+    #[test]
+    fn grapheme_bounds_matches_the_cited_uax29_rules() {
+        // Every row's expected spans were derived from the cited rule before
+        // running. Offsets are codepoint indices, so a one-codepoint astral
+        // cluster spans one index even though it occupies four bytes.
+        // GB1/GB2: no cluster before the first or after the last codepoint.
+        assert_eq!(grapheme_bounds(""), Vec::<(usize, usize)>::new());
+        // GB999: Any ÷ Any, the plain ASCII break between unrelated scalars.
+        assert_eq!(grapheme_bounds("abc"), [(0, 1), (1, 2), (2, 3)]);
+        assert_eq!(
+            grapheme_bounds("plain text"),
+            (0..10).map(|i| (i, i + 1)).collect::<Vec<_>>()
+        );
+        // GB3: CR × LF joins, so CRLF is one cluster and CR CR is two. The
+        // "\r\r\n" row is both at once: the first CR breaks, then the pair
+        // joins.
+        assert_eq!(grapheme_bounds("\r\n"), [(0, 2)]);
+        assert_eq!(grapheme_bounds("\r\r"), [(0, 1), (1, 2)]);
+        assert_eq!(grapheme_bounds("\r\r\n"), [(0, 1), (1, 3)]);
+        assert_eq!(grapheme_bounds("a\r\nb"), [(0, 1), (1, 3), (3, 4)]);
+        // Multi-byte UTF-8 in codepoint units: "café" is 5 bytes and 4
+        // clusters, so a byte-indexed answer would end at 5.
+        assert_eq!(
+            grapheme_bounds("caf\u{e9}"),
+            [(0, 1), (1, 2), (2, 3), (3, 4)]
+        );
+        // GB9: × (Extend | ZWJ). Combining marks and emoji modifiers join
+        // their base, including the bare ZWJ after a non-pictograph.
+        assert_eq!(grapheme_bounds("e\u{0301}\u{0301}"), [(0, 3)]);
+        assert_eq!(grapheme_bounds("\u{1f44d}\u{1f3fd}"), [(0, 2)]);
+        // GB9a: × SpacingMark. U+093E is the Devanagari AA vowel sign.
+        assert_eq!(grapheme_bounds("\u{0915}\u{093e}"), [(0, 2)]);
+        // GB9b: Prepend × Any. U+0600 is the Arabic number sign.
+        assert_eq!(grapheme_bounds("\u{0600}a"), [(0, 2)]);
+        // GB11: ExtPict Extend* ZWJ × ExtPict, so a ZWJ emoji sequence is one
+        // cluster while a ZWJ between letters only joins to its left.
+        assert_eq!(
+            grapheme_bounds(&format!("{WOMAN}{ZWJ}{MICROSCOPE}")),
+            [(0, 3)]
+        );
+        assert_eq!(grapheme_bounds("a\u{200d}b"), [(0, 2), (2, 3)]);
+        // GB12/GB13: RI pairs join, and an odd run pairs left to right so the
+        // trailing RI is its own cluster.
+        assert_eq!(grapheme_bounds(&format!("{RI_U}{RI_S}")), [(0, 2)]);
+        assert_eq!(
+            grapheme_bounds(&format!("{RI_U}{RI_S}{RI_U}")),
+            [(0, 2), (2, 3)]
+        );
+        // GB6/GB7/GB8: Hangul. L × V (GB6), LV × T (GB7), LVT × T (GB8), and
+        // the L V T run GB6/GB7 join into the one syllable.
+        assert_eq!(grapheme_bounds("\u{1100}\u{1161}"), [(0, 2)]);
+        assert_eq!(grapheme_bounds("\u{ac00}\u{11a8}"), [(0, 2)]);
+        assert_eq!(grapheme_bounds("\u{ac01}\u{11a8}"), [(0, 2)]);
+        assert_eq!(grapheme_bounds("\u{1100}\u{1161}\u{11a8}"), [(0, 3)]);
+        // GB9c: Consonant [Extend Linker]* Linker [Extend Linker]* ×
+        // Consonant, the Indic conjunct rule. U+0915 KA, U+094D virama
+        // (InCB=Linker), U+0937 SSA is one cluster; dropping the linker
+        // leaves two.
+        assert_eq!(grapheme_bounds("\u{0915}\u{094d}\u{0937}"), [(0, 3)]);
+        assert_eq!(grapheme_bounds("\u{0915}\u{0937}"), [(0, 1), (1, 2)]);
+        // Astral offsets: U+1F600 is one codepoint (four bytes) and one
+        // cluster, so the following "a" starts at codepoint 1.
+        assert_eq!(grapheme_bounds("\u{1f600}a"), [(0, 1), (1, 2)]);
+    }
+
+    #[test]
+    fn grapheme_bounds_covers_and_round_trips_on_a_mixed_battery() {
+        let cases = [
+            "",
+            "plain text",
+            "a\r\nb\r\r\nc",
+            "caf\u{e9}",
+            "e\u{0301}\u{0301}\u{0301}",
+            "\u{0915}\u{094d}\u{0937} \u{0915}\u{093e}",
+            "\u{0600}a\u{1f44d}\u{1f3fd}",
+            &format!("{WOMAN}{ZWJ}{MICROSCOPE}"),
+            &format!("{RI_U}{RI_S}{RI_U}"),
+            &format!("\u{1100}\u{1161}\u{11a8} {RI_U}{RI_S} \u{1f600}"),
+        ];
+        for case in cases {
+            let bounds = grapheme_bounds(case);
+            assert_exact_partition(&bounds, case);
+            // Parity: one bound per cluster, the count spelling's answer.
+            assert_eq!(
+                bounds.len(),
+                grapheme_count(case),
+                "count parity broke for {case:?}"
+            );
         }
     }
 
@@ -338,7 +496,7 @@ mod tests {
     fn grapheme_count_counts_the_tricky_sequences() {
         // GB9: combining marks join their base.
         assert_eq!(grapheme_count("e\u{0301}\u{0301}\u{0301}"), 1);
-        // GB4: CRLF is one cluster; CR CR is two.
+        // GB3: CRLF is one cluster; CR CR is two.
         assert_eq!(grapheme_count("\r\n"), 1);
         assert_eq!(grapheme_count("\r\r"), 2);
         assert_eq!(grapheme_count("a\r\nb"), 3);
@@ -401,18 +559,11 @@ mod tests {
             &format!("\u{1100}\u{1161}\u{11a8} {RI_U}{RI_S} e\u{0301}"),
         ];
         for case in cases {
-            // Byte-level round trip: the segments' UTF-8 concatenation is the input.
-            let joined: String = word_bounds(case)
-                .iter()
-                .map(|&(a, b)| {
-                    let cp: Vec<char> = case.chars().collect();
-                    cp[a..b].iter().collect::<String>()
-                })
-                .collect();
-            assert_eq!(joined, case, "round trip broke for {case:?}");
+            let bounds = word_bounds(case);
+            assert_exact_partition(&bounds, case);
             // Additivity: cluster counts of the segments sum to the whole.
             let cp: Vec<char> = case.chars().collect();
-            let per_segment: usize = word_bounds(case)
+            let per_segment: usize = bounds
                 .iter()
                 .map(|&(a, b)| grapheme_count(&cp[a..b].iter().collect::<String>()))
                 .sum();

@@ -35,6 +35,8 @@ use std::borrow::Cow;
 
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::segmentation_impl::is_ascii_grapheme_boundary;
+
 #[cfg(test)]
 use crate::segmentation_impl;
 
@@ -753,14 +755,6 @@ fn trim_start_grapheme_safe(text: &str) -> &str {
     &text[start..]
 }
 
-/// Whether byte/codepoint offset `pos` is a grapheme-cluster boundary in pure
-/// ASCII text. GB3 (`\r\n`) is the only multi-codepoint grapheme cluster in
-/// ASCII, so every position is a boundary except between `\r` and `\n`.
-#[inline]
-fn is_ascii_grapheme_boundary(bytes: &[u8], pos: usize) -> bool {
-    pos == 0 || pos == bytes.len() || !(bytes[pos - 1] == b'\r' && bytes[pos] == b'\n')
-}
-
 /// Smallest grapheme-cluster boundary `>= min_start` in pure ASCII text, where
 /// `1 <= min_start < bytes.len()`.
 #[inline]
@@ -1156,6 +1150,18 @@ mod tests {
                 for x in 0..=text.chars().count() {
                     assert_eq!(index.is_boundary(x), starts.contains(&x));
                 }
+                // The public list spelling takes the same GB3 shortcut, so
+                // its spans must be the tables' spans: the boundary set as
+                // consecutive pairs (the Vec spelling carries the final
+                // end-of-text entry, so its windows are exactly the
+                // clusters).
+                let expected: Vec<(usize, usize)> =
+                    starts.windows(2).map(|w| (w[0], w[1])).collect();
+                assert_eq!(
+                    segmentation_impl::grapheme_bounds(&text),
+                    expected,
+                    "grapheme_bounds diverged from the tables for ASCII pair ({a:#04x}, {b:#04x})"
+                );
             }
         }
     }
