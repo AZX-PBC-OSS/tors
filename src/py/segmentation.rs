@@ -1,9 +1,10 @@
 use pyo3::Py;
 use pyo3::prelude::*;
-use pyo3::types::PyString;
+use pyo3::types::{PyList, PyString};
 
 use crate::EagerIter;
 use crate::py::eager_iter_class;
+use crate::py::spans_to_list;
 use crate::segmentation_impl;
 
 /// `tors.grapheme_count`: the number of UAX #29 extended grapheme clusters
@@ -22,6 +23,53 @@ pub fn grapheme_count(py: Python<'_>, text: &str) -> usize {
     py.detach(|| segmentation_impl::grapheme_count(text))
 }
 
+/// `tors.grapheme_bounds`: the UAX #29 extended grapheme clusters as
+/// `(start, end)` pairs in Python str index (codepoint) units, so
+/// `text[start:end]` is the cluster; bounds cover `[0, len(text))`
+/// contiguously and joining the slices reproduces the input. The list has one
+/// entry per cluster, so `len(grapheme_bounds(text)) == grapheme_count(text)`.
+/// Pinned by the rule-cited table plus structural properties in
+/// tests/test_segmentation.py; see `src/segmentation_impl.rs` for the rules
+/// cited per case.
+///
+/// GIL model: the whole scan under `py.detach`, then the shared
+/// `spans_to_list` marshalling (one 2-tuple of ints per cluster, GIL-yielding
+/// in `GIL_YIELD_CHUNK`-sized batches on large lists). Clusters are denser
+/// than word segments on the same text, so this list shape's GIL-held
+/// residue is the segmentation family's largest; `grapheme_bounds_iter` is
+/// the streaming answer.
+#[pyfunction]
+pub fn grapheme_bounds(py: Python<'_>, text: &str) -> PyResult<Py<PyList>> {
+    let bounds = py.detach(|| segmentation_impl::grapheme_bounds(text));
+    spans_to_list(py, &bounds)
+}
+
+eager_iter_class! {
+    /// The streaming spelling of `grapheme_bounds`: the same `(start, end)`
+    /// pairs, in the same order, as the list API (pinned to sequence parity by
+    /// tests/test_segmentation.py over every UAX #29 tricky row and hypothesis
+    /// text), with the whole segmentation in one detached pass when the
+    /// iterator is constructed and one 2-tuple of ints per `__next__` under
+    /// the GIL. The design, the eager-at-construction choice (a whole-text
+    /// pass avoids carrying segmentation context across mid-text resumes),
+    /// and the tradeoff against the list API are [`WordBoundsIter`]'s; the
+    /// buffer is the same `EagerIter` core.
+    GraphemeBoundsIter, (usize, usize);
+}
+
+/// `tors.grapheme_bounds_iter(text)`: the streaming grapheme-cluster surface;
+/// see [`GraphemeBoundsIter`]'s docs for the GIL model and [`WordBoundsIter`]'s
+/// for the measured tradeoff against the list API.
+#[pyfunction]
+pub fn grapheme_bounds_iter(
+    py: Python<'_>,
+    text: Bound<'_, PyString>,
+) -> PyResult<Py<GraphemeBoundsIter>> {
+    let s = text.to_str()?;
+    let bounds = py.detach(|| segmentation_impl::grapheme_bounds(s));
+    Py::new(py, GraphemeBoundsIter(EagerIter::new(py, text, bounds)))
+}
+
 /// `tors.word_bounds`: the UAX #29 word-boundary segments as
 /// `(start, end)` pairs in Python str index (codepoint) units, so
 /// `text[start:end]` is the segment; bounds cover `[0, len(text))` and
@@ -32,8 +80,8 @@ pub fn grapheme_count(py: Python<'_>, text: &str) -> usize {
 /// GIL model: the segmentation runs under `py.detach`, but the return
 /// marshalling constructs one 2-tuple of ints per segment under the GIL:
 /// O(number-of-segments), a measured cost that dominates at whole-file
-/// sizes; docs/performance.md records the measured band and the streaming/iterator
-/// API shape proposed as a v0.4 question.
+/// sizes; docs/performance.md records the measured band, and
+/// `word_bounds_iter` is the streaming answer to it.
 #[pyfunction]
 pub fn word_bounds(py: Python<'_>, text: &str) -> Vec<(usize, usize)> {
     py.detach(|| segmentation_impl::word_bounds(text))
@@ -158,7 +206,7 @@ pub fn sentence_count(py: Python<'_>, text: &str) -> usize {
 /// `tors.sentence_bounds_iter(text)`: the streaming spelling of
 /// `sentence_bounds` (v0.8); see [`SentenceBoundsIter`]'s docs for the
 /// design and the GIL model (the `word_bounds_iter` precedent, shared
-/// `BoundsSeq` core).
+/// `EagerIter` core).
 #[pyfunction]
 pub fn sentence_bounds_iter(
     py: Python<'_>,

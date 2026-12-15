@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import tempfile
+from collections.abc import Iterator
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, assert_never
@@ -58,6 +59,23 @@ assert asyncio.run(strip_unstorable_without_blocking_the_loop()) == "ab"
 
 spans: list[tuple[int, int]] = tors.chunk_text("cats are cute and cats are fun", 12)
 assert spans == [(0, 8), (8, 17), (17, 26), (26, 30)]
+
+# Segmentation spans: codepoint (start, end) pairs, sync and async in lockstep.
+# A decomposed accented letter is one cluster, an emoji modifier sequence is
+# one more, and the streaming spelling yields the identical sequence.
+grapheme_spans: list[tuple[int, int]] = tors.grapheme_bounds("cafe\u0301 \U0001f44d\U0001f3fd")
+assert grapheme_spans == [(0, 1), (1, 2), (2, 3), (3, 5), (5, 6), (6, 8)]
+grapheme_stream: Iterator[tuple[int, int]] = tors.grapheme_bounds_iter(
+    "cafe\u0301 \U0001f44d\U0001f3fd"
+)
+assert list(grapheme_stream) == grapheme_spans
+
+
+async def grapheme_bounds_without_blocking_the_loop() -> list[tuple[int, int]]:
+    return await tors.aio.grapheme_bounds("cafe\u0301")
+
+
+assert asyncio.run(grapheme_bounds_without_blocking_the_loop()) == [(0, 1), (1, 2), (2, 3), (3, 5)]
 
 hierarchy: list[tuple[int, int]] = tors.chunk_hierarchical(
     "# Title\nIntro paragraph here with some words.\n\n"

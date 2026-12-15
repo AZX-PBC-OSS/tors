@@ -29,7 +29,7 @@ use crate::py::_borrow::{
     UsizeFloor, borrow_str_surrogate_safe, detached_try_transform_surrogate_safe,
     extract_optional_usize_with_kind, extract_usize_with_kind,
 };
-use crate::py::GIL_YIELD_CHUNK;
+use crate::py::spans_to_list;
 use crate::regex_impl::{self, CompiledRegex as RegexCore, RegexError, RegexOptions};
 
 /// The pattern shown in a `__repr__` before truncation, in characters.
@@ -207,9 +207,10 @@ impl CompiledRegex {
     /// `.kind == "match_limit_exceeded"` when a `(max_matches + 1)`-th match
     /// exists, rather than materializing an unbounded list.
     ///
-    /// GIL model: the whole scan under one `py.detach`; the list is built in
-    /// GIL-yielding chunks of `GIL_YIELD_CHUNK` spans so a large match list
-    /// leaves a co-resident loop schedulable.
+    /// GIL model: the whole scan under one `py.detach`; the list is built by
+    /// the shared `spans_to_list` marshalling (one 2-tuple of ints per span,
+    /// in `GIL_YIELD_CHUNK`-sized batches on large lists) so a large match
+    /// list leaves a co-resident loop schedulable.
     #[pyo3(signature = (text, *, start = 0, max_matches = 100_000))]
     fn find_spans(
         &self,
@@ -223,19 +224,7 @@ impl CompiledRegex {
         let spans = py
             .detach(|| core.find_spans(view.text(), start, max_matches))
             .map_err(|err| regex_into_pyerr(py, err))?;
-        if spans.len() <= GIL_YIELD_CHUNK {
-            return Ok(PyList::new(py, spans)?.unbind());
-        }
-        let list = PyList::empty(py);
-        for (index, chunk) in spans.chunks(GIL_YIELD_CHUNK).enumerate() {
-            if index > 0 {
-                py.detach(std::thread::yield_now);
-            }
-            for &span in chunk {
-                list.append(span)?;
-            }
-        }
-        Ok(list.unbind())
+        spans_to_list(py, &spans)
     }
 
     /// `cr.replace_all(text, replacement, *, max_matches=100_000)`: every

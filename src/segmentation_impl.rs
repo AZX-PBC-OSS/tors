@@ -1,5 +1,5 @@
 //! UAX #29 text segmentation, the pure-Rust core of `tors.grapheme_count`,
-//! `tors.word_bounds`, `tors.sentence_bounds`, plus the count spellings of
+//! `tors.grapheme_bounds`, `tors.word_bounds`, `tors.sentence_bounds`, plus the count spellings of
 //! those two list surfaces, `tors.word_count` and `tors.sentence_count`, via
 //! the `unicode-segmentation` crate (1.14.0, Unicode 18.0.0 tables): extended
 //! grapheme clusters (rules GB1-GB999), word boundaries (rules WB1-WB999),

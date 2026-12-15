@@ -9,18 +9,50 @@
 //! registration. This layer's own cross-feature helpers live here:
 //! `_borrow` (the shared list/dict argument walks and validators, private
 //! to the py layer), `_limit` (the shared input-limit argument contract and
-//! pre-borrow cap), `GIL_YIELD_CHUNK` (the chunk size every large list
-//! marshalling pass yields the GIL on), and the `eager_iter_class!` macro (the shared
+//! pre-borrow cap), `GIL_YIELD_CHUNK` (the chunk size for large list
+//! marshalling passes that yield the GIL), `spans_to_list` (the shared
+//! `(start, end)` span marshalling behind the chunked list returns:
+//! `grapheme_bounds` and `CompiledRegex.find_spans`), and the
+//! `eager_iter_class!` macro (the shared
 //! `__iter__`/`__next__`/`__length_hint__` trio over `EagerIter`).
+
+use pyo3::prelude::*;
+use pyo3::types::PyList;
 
 mod _borrow;
 mod _limit;
 
 /// Chunk size for GIL-yielding list marshalling on large result batches (the
-/// fold family's origin maps and span batches, and `CompiledRegex.find_spans`).
+/// fold family's origin maps and span batches, `CompiledRegex.find_spans`, and
+/// `tors.grapheme_bounds`).
 /// Small inputs complete in one shot; large inputs release the GIL briefly
 /// between chunks so concurrent threads and event loops stay responsive.
 pub(crate) const GIL_YIELD_CHUNK: usize = 4_096;
+
+/// Marshal `(start, end)` spans as a fresh Python list of 2-tuples, yielding
+/// the GIL between `GIL_YIELD_CHUNK`-sized batches on large lists.
+///
+/// The one spelling for the two chunked span-list returns (`CompiledRegex`'s
+/// `find_spans` and `grapheme_bounds`), so the chunking policy, and with it
+/// the event loop's heartbeat during a whole-file marshalling pass, cannot
+/// drift between them. Small inputs build the list in one shot, with no
+/// detach at all. The segmenter's other list returns (`word_bounds`,
+/// `sentence_bounds`) keep their plain `Vec` marshalling.
+pub(crate) fn spans_to_list(py: Python<'_>, spans: &[(usize, usize)]) -> PyResult<Py<PyList>> {
+    if spans.len() <= GIL_YIELD_CHUNK {
+        return Ok(PyList::new(py, spans.iter().copied())?.unbind());
+    }
+    let list = PyList::empty(py);
+    for (index, chunk) in spans.chunks(GIL_YIELD_CHUNK).enumerate() {
+        if index > 0 {
+            py.detach(std::thread::yield_now);
+        }
+        for &span in chunk {
+            list.append(span)?;
+        }
+    }
+    Ok(list.unbind())
+}
 
 pub mod bm25;
 pub mod canon;
