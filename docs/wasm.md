@@ -455,9 +455,12 @@ redactor.scrub("dob 02/29/2024");      // "dob ***"
 
 The six rule kinds are `builtin`, `prefix`, `segment`, `context`, `kv`, and
 `literals`.
-The engine validates the spec at compile time — an unknown field, a value it
-cannot accept, or a mistyped enum is a `TorsError` before any text is scanned,
-never silently ignored. `fromJson` compiles the raw JSON document, the shape a
+The `Rule.*` and `Seg.*` builders check argument shapes (arrays and plain option
+objects) and reject unknown option keys immediately with `TorsError("invalid_spec")`,
+while the engine validates the compiled spec's grammar and semantic rules at compile
+time — an unknown field, a value it cannot accept, or a mistyped enum is a
+`TorsError` before any text is scanned, never silently ignored. `fromJson` compiles
+the raw JSON document, the shape a
 Python service stores or emits; `@azx-pbc/tors/builders` imports the builders
 and the preset constants without loading WebAssembly at all. A `log:` builtin
 stages one of `scrubLogText`'s named rules in the compiled pass, opt-in lanes
@@ -652,7 +655,10 @@ folded lane runs, though a clean input the fold does mutate pays both scans.
 It answers `true` for any rule that fires, even one whose replacement
 reproduces the match, and takes `mode`, `maxChars` and `foldFullstop` exactly
 as `scrubFolded` does. Both take the seven modes the redactor's `FoldMode`
-advertises, not `compact_alnum`; absent means `"ascii_printable"`.
+advertises, not `compact_alnum`; absent means `"ascii_printable"` (note that
+JS folded scans default to `"ascii_printable"`, whereas Python's folded scans
+default to `"nfkc_invisible"`, so pass `mode` explicitly when porting code
+between surfaces).
 
 ### Limits and overflow
 

@@ -775,6 +775,7 @@ class TestRobustness:
             capture_output=True,
             text=True,
             check=False,
+            timeout=30,
         )
         assert done.returncode == 0, f"returncode={done.returncode}\n{done.stdout}\n{done.stderr}"
 

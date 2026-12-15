@@ -314,12 +314,7 @@ pub(super) mod docx_prose {
     use office_oxide::docx::table::{MergeType, Table};
 
     use super::super::budget::{Admission, StructureBudget};
-
-    /// The single gridSpan clamp, mirroring the raw layer's own
-    /// `MAX_GRID_SPAN` (crate-private): Word's table limit is 63
-    /// columns; 1000 leaves headroom and keeps a hostile `w:gridSpan`
-    /// from sizing anything unboundedly.
-    const MAX_GRID_SPAN: u32 = 1_000;
+    use super::super::types::MAX_GRID_SPAN;
 
     /// The heading ladder's 0-based outline level for one paragraph:
     /// direct `w:outlineLvl` → the stylesheet's `basedOn` chain

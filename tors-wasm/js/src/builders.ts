@@ -3,9 +3,11 @@
  *
  * The spec is the JSON document `tors.CompiledRedactor` takes as a Python mapping,
  * so a rule built here and the identical literal mapping are interchangeable: the
- * builders only assemble that document, and the engine — not this layer — validates
- * it at compile time. Every key keeps the schema's snake_case spelling, which is
- * what makes a spec portable between Python and TypeScript unchanged.
+ * builders assemble that document with builder-layer guards on argument shapes and
+ * closed option bags (throwing `TorsError("invalid_spec")` on unknown keys), while
+ * the engine validates grammar and semantic rules at compile time. Every key keeps
+ * the schema's snake_case spelling, which is what makes a spec portable between
+ * Python and TypeScript unchanged.
  *
  * ```ts
  * import { CompiledRedactor } from "@azx-pbc/tors";
@@ -28,12 +30,14 @@
  *
  * This module imports nothing that loads the compiled module: a caller can build
  * specs, and serialize them for a Python service, without instantiating WebAssembly.
- * The builders are pure data constructors — like Python's — with one guard of their
- * own: a sequence argument must be an array, never a bare string, which would
- * otherwise become a list of single-character entries.
+ * The builders are pure data constructors with builder-layer guards: sequence
+ * arguments must be arrays (never a bare string, which would otherwise become a
+ * list of single-character entries), option bags must be plain objects, and every
+ * option bag is closed so unknown keys throw `TorsError("invalid_spec")` right
+ * away while grammar and semantic validation runs in the engine at compile time.
  */
 
-import { assertObject, optionalOptions, rejection } from "./errors.js";
+import { assertKnownOptionKeys, assertObject, optionalOptions, rejection } from "./errors.js";
 import type { LogRuleName, PiiRuleName, SecretRuleName } from "./constants.js";
 
 // --- the spec vocabulary --------------------------------------------------
@@ -356,17 +360,81 @@ function sequence<T>(values: readonly T[], argument: string, noun: string): read
 
 // --- the builders ---------------------------------------------------------
 
+/** Options accepted by {@link Seg.literal}. */
+export interface LiteralSegmentOptions {
+  readonly caseInsensitive?: boolean;
+  readonly capture?: boolean;
+}
+
+/** Options accepted by {@link Seg.run}. */
+export interface RunSegmentOptions {
+  readonly min?: number;
+  readonly max?: number | null;
+  readonly maximal?: boolean;
+  readonly capture?: boolean;
+}
+
+/** Options accepted by {@link Seg.digits}. */
+export interface DigitsSegmentOptions {
+  readonly capture?: boolean;
+}
+
+/** Options accepted by {@link Seg.delimited}. */
+export interface DelimitedSegmentOptions {
+  readonly minParts?: number;
+  readonly maxParts?: number | null;
+  readonly minPartLen?: number;
+  readonly maxPartLen?: number | null;
+  readonly trailingDelim?: boolean;
+  readonly capture?: boolean;
+}
+
+/** Options accepted by {@link Seg.repeat}. */
+export interface RepeatSegmentOptions {
+  readonly min: number;
+  readonly max: number;
+  readonly sep?: string | null;
+  readonly capture?: boolean;
+}
+
+const LITERAL_SEGMENT_OPTION_KEYS: Readonly<Record<keyof LiteralSegmentOptions, true>> = {
+  caseInsensitive: true,
+  capture: true,
+};
+
+const RUN_SEGMENT_OPTION_KEYS: Readonly<Record<keyof RunSegmentOptions, true>> = {
+  min: true,
+  max: true,
+  maximal: true,
+  capture: true,
+};
+
+const DIGITS_SEGMENT_OPTION_KEYS: Readonly<Record<keyof DigitsSegmentOptions, true>> = {
+  capture: true,
+};
+
+const DELIMITED_SEGMENT_OPTION_KEYS: Readonly<Record<keyof DelimitedSegmentOptions, true>> = {
+  minParts: true,
+  maxParts: true,
+  minPartLen: true,
+  maxPartLen: true,
+  trailingDelim: true,
+  capture: true,
+};
+
+const REPEAT_SEGMENT_OPTION_KEYS: Readonly<Record<keyof RepeatSegmentOptions, true>> = {
+  min: true,
+  max: true,
+  sep: true,
+  capture: true,
+};
+
 /** Builders for one `segment`/`context` value segment. */
 export const Seg = {
   /** A fixed string. */
-  literal(
-    value: string,
-    options?: {
-      readonly caseInsensitive?: boolean;
-      readonly capture?: boolean;
-    } | null,
-  ): LiteralSegment {
+  literal(value: string, options?: LiteralSegmentOptions | null): LiteralSegment {
     const opts = optionalOptions(options);
+    assertKnownOptionKeys(opts, LITERAL_SEGMENT_OPTION_KEYS, "Seg.literal", "invalid_spec");
     return {
       kind: "literal",
       value,
@@ -381,16 +449,9 @@ export const Seg = {
    * `maximal` (the default) consumes the whole run, up to `max`; `false` consumes
    * exactly `min`.
    */
-  run(
-    charset: CharsetSpec,
-    options?: {
-      readonly min?: number;
-      readonly max?: number | null;
-      readonly maximal?: boolean;
-      readonly capture?: boolean;
-    } | null,
-  ): RunSegment {
+  run(charset: CharsetSpec, options?: RunSegmentOptions | null): RunSegment {
     const opts = optionalOptions(options);
+    assertKnownOptionKeys(opts, RUN_SEGMENT_OPTION_KEYS, "Seg.run", "invalid_spec");
     return {
       kind: "run",
       charset,
@@ -408,12 +469,9 @@ export const Seg = {
    * (`maximal: false`), so `Seg.digits(6, 10)` means "exactly six digits", not "six to
    * ten". For a maximal run capped at `max`, spell `Seg.run("digits", { min: 6, max: 10 })`.
    */
-  digits(
-    min: number,
-    max?: number | null,
-    options?: { readonly capture?: boolean } | null,
-  ): RunSegment {
+  digits(min: number, max?: number | null, options?: DigitsSegmentOptions | null): RunSegment {
     const opts = optionalOptions(options);
+    assertKnownOptionKeys(opts, DIGITS_SEGMENT_OPTION_KEYS, "Seg.digits", "invalid_spec");
     return {
       kind: "run",
       charset: "digits",
@@ -428,16 +486,10 @@ export const Seg = {
   delimited(
     delim: string,
     charset: CharsetSpec,
-    options?: {
-      readonly minParts?: number;
-      readonly maxParts?: number | null;
-      readonly minPartLen?: number;
-      readonly maxPartLen?: number | null;
-      readonly trailingDelim?: boolean;
-      readonly capture?: boolean;
-    } | null,
+    options?: DelimitedSegmentOptions | null,
   ): DelimitedSegment {
     const opts = optionalOptions(options);
+    assertKnownOptionKeys(opts, DELIMITED_SEGMENT_OPTION_KEYS, "Seg.delimited", "invalid_spec");
     return {
       kind: "delimited",
       delim,
@@ -452,16 +504,9 @@ export const Seg = {
   },
 
   /** A bounded repetition of `item`, separated by `sep`. */
-  repeat(
-    item: SegmentSpec,
-    options: {
-      readonly min: number;
-      readonly max: number;
-      readonly sep?: string | null;
-      readonly capture?: boolean;
-    },
-  ): RepeatSegment {
+  repeat(item: SegmentSpec, options: RepeatSegmentOptions): RepeatSegment {
     assertObject(options, "options");
+    assertKnownOptionKeys(options, REPEAT_SEGMENT_OPTION_KEYS, "Seg.repeat", "invalid_spec");
     return {
       kind: "repeat",
       item,
@@ -548,6 +593,133 @@ function placement(options: RuleBaseOptions) {
   };
 }
 
+/** Options accepted by {@link Rule.builtin}. */
+export type BuiltinRuleOptions = RuleAllowlistOptions;
+
+/** Options accepted by {@link Rule.prefix}. */
+export interface PrefixRuleOptions extends RulePolicyOptions {
+  readonly minTail?: number;
+  readonly maxTail?: number | null;
+  readonly maximal?: boolean;
+  readonly tailCharset?: CharsetSpec;
+  readonly caseInsensitive?: boolean;
+  readonly leftBoundary?: BoundarySpec;
+  readonly rightBoundary?: BoundarySpec;
+  readonly escapeCarveouts?: boolean;
+}
+
+/** Options accepted by {@link Rule.segment}. */
+export interface SegmentRuleOptions extends RulePolicyOptions {
+  readonly caseInsensitive?: boolean;
+  readonly leftBoundary?: BoundarySpec;
+  readonly rightBoundary?: BoundarySpec;
+}
+
+/** Options accepted by {@link Rule.context}. */
+export interface ContextRuleOptions extends RulePolicyOptions {
+  readonly sepChars?: string;
+  readonly maxSepBytes?: number;
+  readonly caseInsensitive?: boolean;
+  readonly leftBoundary?: BoundarySpec;
+  readonly rightBoundary?: BoundarySpec;
+  readonly redactTarget?: RedactTargetName;
+}
+
+/** Options accepted by {@link Rule.literals}. */
+export interface LiteralsRuleOptions extends RulePolicyOptions {
+  /** Fold ASCII letters only while matching. Absent means `false`. */
+  readonly caseInsensitive?: boolean;
+  readonly leftBoundary?: BoundarySpec;
+  readonly rightBoundary?: BoundarySpec;
+}
+
+/** Options accepted by {@link Rule.kv}. */
+export interface KvRuleOptions extends RulePolicyOptions {
+  readonly keyMatch?: KeyMatchName;
+  readonly separators?: string;
+  readonly anchors?: readonly AnchorName[];
+  readonly allowSpaces?: boolean;
+  readonly quoteModes?: readonly QuoteModeName[];
+  readonly caseInsensitive?: boolean;
+  readonly splitCamelCase?: boolean;
+  /**
+   * Treat every `separators` byte as the same separator while resolving the
+   * key: in `"exact"` mode (the default) `"api_key"` matches whole-key
+   * spellings (`api-key`, `api.key`), while prefix-separated spellings
+   * (`x-api-key`, `x.api.key`) require `keyMatch: "segment"` (a preceding
+   * `.`, `_`, or `-` byte stays inside the exact-mode key word). Valid in
+   * `"exact"` and `"segment"` mode with non-empty `separators`.
+   */
+  readonly separatorEquivalence?: boolean;
+  readonly caseFold?: KeyCaseFold;
+  readonly preserveKey?: boolean;
+}
+
+const BUILTIN_RULE_OPTION_KEYS: Readonly<Record<keyof BuiltinRuleOptions, true>> = {
+  label: true,
+  priority: true,
+  stage: true,
+  replace: true,
+  allowPrefixes: true,
+  allowExact: true,
+  allowCaseInsensitive: true,
+};
+
+const RULE_POLICY_OPTION_KEYS: Readonly<Record<keyof RulePolicyOptions, true>> = {
+  ...BUILTIN_RULE_OPTION_KEYS,
+  validator: true,
+};
+
+const PREFIX_RULE_OPTION_KEYS: Readonly<Record<keyof PrefixRuleOptions, true>> = {
+  ...RULE_POLICY_OPTION_KEYS,
+  minTail: true,
+  maxTail: true,
+  maximal: true,
+  tailCharset: true,
+  caseInsensitive: true,
+  leftBoundary: true,
+  rightBoundary: true,
+  escapeCarveouts: true,
+};
+
+const SEGMENT_RULE_OPTION_KEYS: Readonly<Record<keyof SegmentRuleOptions, true>> = {
+  ...RULE_POLICY_OPTION_KEYS,
+  caseInsensitive: true,
+  leftBoundary: true,
+  rightBoundary: true,
+};
+
+const CONTEXT_RULE_OPTION_KEYS: Readonly<Record<keyof ContextRuleOptions, true>> = {
+  ...RULE_POLICY_OPTION_KEYS,
+  sepChars: true,
+  maxSepBytes: true,
+  caseInsensitive: true,
+  leftBoundary: true,
+  rightBoundary: true,
+  redactTarget: true,
+};
+
+const LITERALS_RULE_OPTION_KEYS: Readonly<Record<keyof LiteralsRuleOptions, true>> = {
+  ...RULE_POLICY_OPTION_KEYS,
+  caseInsensitive: true,
+  leftBoundary: true,
+  rightBoundary: true,
+};
+
+const KV_RULE_OPTION_KEYS: Readonly<Record<keyof KvRuleOptions, true>> = {
+  ...RULE_POLICY_OPTION_KEYS,
+  keyMatch: true,
+  separators: true,
+  anchors: true,
+  allowSpaces: true,
+  quoteModes: true,
+  caseInsensitive: true,
+  splitCamelCase: true,
+  separatorEquivalence: true,
+  caseFold: true,
+  preserveKey: true,
+};
+
 /**
  * Builders for one rule, one per rule kind.
  *
@@ -563,9 +735,10 @@ export const Rule = {
   builtin(
     name: string,
     builtin: BuiltinSpec,
-    options?: RuleAllowlistOptions | null,
+    options?: BuiltinRuleOptions | null,
   ): BuiltinRuleSpec {
     const opts = optionalOptions(options);
+    assertKnownOptionKeys(opts, BUILTIN_RULE_OPTION_KEYS, "Rule.builtin", "invalid_spec");
     // A built-in rule carries no validator: the engine compiles the built-in rule set,
     // so the type does not offer one. Its allowlists still apply, and this shape matches
     // Python's builder field for field.
@@ -581,20 +754,10 @@ export const Rule = {
   prefix(
     name: string,
     prefixes: readonly string[],
-    options?:
-      | (RulePolicyOptions & {
-          readonly minTail?: number;
-          readonly maxTail?: number | null;
-          readonly maximal?: boolean;
-          readonly tailCharset?: CharsetSpec;
-          readonly caseInsensitive?: boolean;
-          readonly leftBoundary?: BoundarySpec;
-          readonly rightBoundary?: BoundarySpec;
-          readonly escapeCarveouts?: boolean;
-        })
-      | null,
+    options?: PrefixRuleOptions | null,
   ): PrefixRuleSpec {
     const opts = optionalOptions(options);
+    assertKnownOptionKeys(opts, PREFIX_RULE_OPTION_KEYS, "Rule.prefix", "invalid_spec");
     return {
       kind: "prefix",
       name,
@@ -615,15 +778,10 @@ export const Rule = {
   segment(
     name: string,
     segments: readonly SegmentSpec[],
-    options?:
-      | (RulePolicyOptions & {
-          readonly caseInsensitive?: boolean;
-          readonly leftBoundary?: BoundarySpec;
-          readonly rightBoundary?: BoundarySpec;
-        })
-      | null,
+    options?: SegmentRuleOptions | null,
   ): SegmentRuleSpec {
     const opts = optionalOptions(options);
+    assertKnownOptionKeys(opts, SEGMENT_RULE_OPTION_KEYS, "Rule.segment", "invalid_spec");
     return {
       kind: "segment",
       name,
@@ -640,18 +798,10 @@ export const Rule = {
     name: string,
     phrases: readonly string[],
     valueSegments: readonly SegmentSpec[],
-    options?:
-      | (RulePolicyOptions & {
-          readonly sepChars?: string;
-          readonly maxSepBytes?: number;
-          readonly caseInsensitive?: boolean;
-          readonly leftBoundary?: BoundarySpec;
-          readonly rightBoundary?: BoundarySpec;
-          readonly redactTarget?: RedactTargetName;
-        })
-      | null,
+    options?: ContextRuleOptions | null,
   ): ContextRuleSpec {
     const opts = optionalOptions(options);
+    assertKnownOptionKeys(opts, CONTEXT_RULE_OPTION_KEYS, "Rule.context", "invalid_spec");
     return {
       kind: "context",
       name,
@@ -671,16 +821,10 @@ export const Rule = {
   literals(
     name: string,
     literals: readonly string[],
-    options?:
-      | (RulePolicyOptions & {
-          /** Fold ASCII letters only while matching. Absent means `false`. */
-          readonly caseInsensitive?: boolean;
-          readonly leftBoundary?: BoundarySpec;
-          readonly rightBoundary?: BoundarySpec;
-        })
-      | null,
+    options?: LiteralsRuleOptions | null,
   ): LiteralsRuleSpec {
     const opts = optionalOptions(options);
+    assertKnownOptionKeys(opts, LITERALS_RULE_OPTION_KEYS, "Rule.literals", "invalid_spec");
     return {
       kind: "literals",
       name,
@@ -705,33 +849,9 @@ export const Rule = {
    * `allowExact` or separate rules when untrusted `:`/`=`-adjacent text can
    * follow an allowlisted prefix.
    */
-  kv(
-    name: string,
-    keys: readonly string[],
-    options?:
-      | (RulePolicyOptions & {
-          readonly keyMatch?: KeyMatchName;
-          readonly separators?: string;
-          readonly anchors?: readonly AnchorName[];
-          readonly allowSpaces?: boolean;
-          readonly quoteModes?: readonly QuoteModeName[];
-          readonly caseInsensitive?: boolean;
-          readonly splitCamelCase?: boolean;
-          /**
-           * Treat every `separators` byte as the same separator while resolving the
-           * key: in `"exact"` mode (the default) `"api_key"` matches whole-key
-           * spellings (`api-key`, `api.key`), while prefix-separated spellings
-           * (`x-api-key`, `x.api.key`) require `keyMatch: "segment"` (a preceding
-           * `.`, `_`, or `-` byte stays inside the exact-mode key word). Valid in
-           * `"exact"` and `"segment"` mode with non-empty `separators`.
-           */
-          readonly separatorEquivalence?: boolean;
-          readonly caseFold?: KeyCaseFold;
-          readonly preserveKey?: boolean;
-        })
-      | null,
-  ): KvRuleSpec {
+  kv(name: string, keys: readonly string[], options?: KvRuleOptions | null): KvRuleSpec {
     const opts = optionalOptions(options);
+    assertKnownOptionKeys(opts, KV_RULE_OPTION_KEYS, "Rule.kv", "invalid_spec");
     return {
       kind: "kv",
       name,

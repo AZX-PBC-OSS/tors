@@ -3884,22 +3884,87 @@ class TestPresignedUrlSigs:
             assert scrub_log_text(text, PRESIGNED) == expected, text
             assert reference_scrub_log_text(text, PRESIGNED) == expected, text
 
-    def test_the_value_class_is_the_url_grammar_not_raw_base64(self) -> None:
-        # The pinned class is `[0-9A-Za-z_%-]+`: percent-encoded signatures
-        # (the URL-correct spelling, and what the cited vendors emit) mask
-        # whole, while a raw base64 `+`/`/` tail stays visible under this
-        # rule alone. The default chain re-masks the `sig` parameter whole
-        # through the extended conninfo pass; the vendor-prefixed names are
-        # hex and have no such tail.
-        assert scrub_log_text("?sig=abc%2Bdef&x=1", PRESIGNED) == "?sig=***&x=1"
-        assert scrub_log_text("?sig=abc+def&x=1", PRESIGNED) == "?sig=***+def&x=1"
-        assert scrub_log_text("?sig=abc+def&x=1") == "?sig=***&x=1"
-        assert scrub_log_text("?X-Amz-Signature=abc%2Bdef", PRESIGNED) == (
-            "?X-Amz-Signature=***"
-        )
-        assert scrub_log_text("?X-Amz-Signature=abc+def", PRESIGNED) == (
-            "?X-Amz-Signature=***+def"
-        )
+    def test_raw_base64_credentials_mask_whole_without_crossing_delimiters(self) -> None:
+        # Unencoded base64 tokens (such as AWS STS X-Amz-Security-Token or raw
+        # X-Goog-Signature values) carry `+`, `/`, and interior/trailing `=`
+        # padding. Both the isolated rule and the default chain mask the entire
+        # credential while stopping at query, fragment, JSON, repr, and non-ASCII
+        # boundaries.
+        for text, expected in [
+            (
+                "?X-Amz-Security-Token=QUJD+REVG/R0hJ==&next=1",
+                "?X-Amz-Security-Token=***&next=1",
+            ),
+            (
+                "?X-Amz-Security-Token=/path/to/cred==&next=1",
+                "?X-Amz-Security-Token=***&next=1",
+            ),
+            (
+                "?X-Goog-Signature=+leading/plus=",
+                "?X-Goog-Signature=***",
+            ),
+            (
+                "?X-Goog-Signature=QUJD+REVG/R0hJ",
+                "?X-Goog-Signature=***",
+            ),
+            (
+                "?X-Goog-Signature=QUJD+REVG/R0hJ==",
+                "?X-Goog-Signature=***",
+            ),
+            (
+                "?X-Amz-Signature=abc%2Bdef&x=1",
+                "?X-Amz-Signature=***&x=1",
+            ),
+            (
+                "?X-Amz-Signature=abc+def/ghi=&x=1",
+                "?X-Amz-Signature=***&x=1",
+            ),
+            (
+                "?sig=abc+def/ghi==&x=1",
+                "?sig=***&x=1",
+            ),
+            (
+                '{"url": "https://s3/k?X-Amz-Security-Token=QUJD+REVG/R0hJ=="}',
+                '{"url": "https://s3/k?X-Amz-Security-Token=***"}',
+            ),
+            (
+                "{'url': 'https://s3/k?X-Goog-Signature=QUJD+REVG/R0hJ=='}",
+                "{'url': 'https://s3/k?X-Goog-Signature=***'}",
+            ),
+            (
+                "https://s3/k?X-Amz-Security-Token=QUJD+REVG/R0hJ==#fragment",
+                "https://s3/k?X-Amz-Security-Token=***#fragment",
+            ),
+            (
+                "X-Amz-Security-Token=QUJD+REVG/R0hJ==, next=1; end>done",
+                "X-Amz-Security-Token=***, next=1; end>done",
+            ),
+        ]:
+            assert scrub_log_text(text, PRESIGNED) == expected, text
+            assert scrub_log_text(text) == expected, text
+            assert reference_scrub_log_text(text, PRESIGNED) == expected, text
+            assert reference_scrub_log_text(text) == expected, text
+
+    def test_leading_equals_comparisons_and_masks_stay_untouched(self) -> None:
+        # Byte 0 rejects `=` and `*` so equality comparisons and already-masked
+        # values are returned verbatim (zero-copy borrowed under the isolated
+        # rule; under the default chain `uri_query_creds_extended` also owns
+        # `sig` and re-splices `***` idempotently).
+        for text in (
+            "if sig==1:",
+            "signature==None",
+            "if X-Amz-Security-Token==None:",
+            "?X-Amz-Security-Token=***&next=1",
+        ):
+            assert scrub_log_text(text, PRESIGNED) is text, text
+            assert scrub_log_text(text) is text, text
+            assert reference_scrub_log_text(text, PRESIGNED) == text, text
+            assert reference_scrub_log_text(text) == text, text
+        masked_sig = "?sig=***"
+        assert scrub_log_text(masked_sig, PRESIGNED) is masked_sig
+        assert scrub_log_text(masked_sig) == masked_sig
+        assert reference_scrub_log_text(masked_sig, PRESIGNED) == masked_sig
+        assert reference_scrub_log_text(masked_sig) == masked_sig
 
 
 class TestPemKeyTruncated:

@@ -12,15 +12,11 @@ use office_oxide::pptx::{
 };
 
 use super::budget::{Admission, MAX_UNREADABLE_PARTS, StructureBudget, cap_field};
+use super::types::MAX_GRID_SPAN;
 use super::{
     MAX_STRUCTURE_ENTRIES, PptxCell, PptxComment, PptxImage, PptxLink, PptxParagraph, PptxShape,
     PptxSlide, PptxStructure, PptxTable,
 };
-
-/// The widest span one cell may declare (the raw layer's own `MAX_GRID_SPAN`
-/// clamp, re-derived): Word's 63-column table limit plus headroom, so a hostile
-/// `gridSpan`/`rowSpan` can never size the column arithmetic or a span field.
-const MAX_SPAN: u32 = 1_000;
 
 /// The PPTX structure builder.
 pub(super) fn structure_pptx(raw: &PptxDocument) -> PptxStructure {
@@ -379,7 +375,7 @@ fn build_table(raw: &Table, budget: &mut StructureBudget) -> Option<PptxTable> {
     for (row_index, row) in raw.rows.iter().enumerate() {
         let mut col = 0usize;
         for cell in &row.cells {
-            let col_span = cell.grid_span.clamp(1, MAX_SPAN) as usize;
+            let col_span = cell.grid_span.clamp(1, MAX_GRID_SPAN) as usize;
             let text = cell.text_body.as_ref().map(cell_text).unwrap_or_default();
             if !admitted(budget.admit(text.len(), false)) {
                 return None;
@@ -388,7 +384,7 @@ fn build_table(raw: &Table, budget: &mut StructureBudget) -> Option<PptxTable> {
                 row: row_index,
                 col,
                 text,
-                row_span: cell.row_span.clamp(1, MAX_SPAN) as usize,
+                row_span: cell.row_span.clamp(1, MAX_GRID_SPAN) as usize,
                 col_span,
                 h_merge: cell.h_merge,
                 v_merge: cell.v_merge,

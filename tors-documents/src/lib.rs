@@ -2195,12 +2195,12 @@ pub fn page_layout(
     // core's sequenced check is this surface's zero refusal.
     let max_bytes = parse_max_bytes_on(max_bytes, ZeroRefusal::CoreSide)?;
     // The pages= shape refusals (empty selection, negative, non-index
-    // types) are the BINDING's, parsed under the GIL here — BEFORE the
-    // detach and so before the encrypted door: A10's order is two-tier
-    // (measured: pages=[] on a locked document answers the shape
-    // refusal, not the encryption refusal). The core's range
-    // validation (an index past the page count) runs post-open, after
-    // the door. The pdf_impl docstring states the PDF leg alone.
+    // types) are the binding's, parsed under the GIL here before the
+    // detach and therefore before the encrypted door (two-tier refusal
+    // order: pages=[] on a locked document answers the shape refusal,
+    // not the encryption refusal). The core's range validation (an index
+    // past the page count) runs post-open, after the door. The pdf_impl
+    // docstring states the PDF leg alone.
     let pages = parse_pages(pages)?;
     let max_pages = parse_max_pages(max_pages)?;
     let entries = match py.detach(move || {
@@ -2668,59 +2668,58 @@ impl PageLayout {
 /// ownership: an empty cell's box is declared grid geometry, not a claim
 /// on the text inside it.
 ///
-/// `tables_refused` (A9): TRUE iff the surface deliberately declined to
-/// serve a page whose inputs indicate possible table content — the
+/// `tables_refused`: true iff the surface deliberately declined to
+/// serve a page whose inputs indicate possible table content, either for
 /// frame-incoherent `/Rotate` classes or the table-primitive edge cap.
-/// Reading rule: `tables_refused: true` with `geometry.rotation != 0` →
-/// frame incoherence (`/Rotate` and the drawn content disagree — notably
+/// Reading rule: `tables_refused: true` with `geometry.rotation != 0` means
+/// frame incoherence (`/Rotate` and the drawn content disagree, notably
 /// /Rotate 180 with ruled tables, where the detector compares text in one
-/// frame against rulings in another); `true` at rotation 0 → the edge
+/// frame against rulings in another); `true` at rotation 0 means the edge
 /// cap (a page with more table primitives than the markdown lane's own
-/// 1500-edge bail-out; detection skipped). FALSE for no-tables pages,
-/// for content-stream failures (unknowable — `tables: []` stays
+/// 1500-edge bail-out; detection skipped). False for no-tables pages,
+/// for content-stream failures (unknowable: `tables: []` stays
 /// indistinguishable from a no-tables page by design), and on office
-/// rows (there `tables: []` is the per-format
-/// capability statement — tables are PDF-only in v1 — and the entry's
-/// `format` field is the marker, `tables_refused` false: not a per-page
-/// content judgment).
+/// rows (there `tables: []` is the per-format capability statement because
+/// tables are PDF-only in v1, and the entry's `format` field is the marker,
+/// with `tables_refused` false rather than a per-page content judgment).
 ///
-/// The frame-coherence gate (A1): the detector's inputs live in two
-/// frames — text spans inherit the engine's page-rotation mapping, ruling
-/// paths never do — and three page classes are coherent (served exactly):
-/// rotation 0; 90/270 with NO engine-mapped span (upright text); a
-/// pathless page whose every span is engine-mapped (unmap → forward).
-/// Every other combination — /Rotate 180 with rulings (a ruled table
-/// vanishes upstream; a 180-symmetric one comes back 180°-SWAPPED, the
-/// measured qualitative failure), 90/270 with sideways text under rulings,
-/// mixed mapped/raw spans — refuses: `tables: []`, `tables_refused: true`,
-/// geometry intact (fail-closed: the unlisted combinations refuse too).
+/// The frame-coherence gate: the detector's inputs live in two
+/// frames (text spans inherit the engine's page-rotation mapping, ruling
+/// paths never do) and three page classes are coherent (served exactly):
+/// rotation 0; 90/270 with no engine-mapped span (upright text); a
+/// pathless page whose every span is engine-mapped (unmap -> forward).
+/// Every other combination (/Rotate 180 with rulings, where a ruled table
+/// vanishes upstream and a 180-symmetric one comes back 180-degree swapped;
+/// 90/270 with sideways text under rulings; mixed mapped/raw spans)
+/// refuses: `tables: []`, `tables_refused: true`, geometry intact
+/// (fail-closed: the unlisted combinations refuse too).
 ///
 /// Two documented divergences a consumer must read before joining
-/// surfaces: the table set is the PUBLIC spatial detector's answer
-/// (spatial-only, unconsolidated) — `to_markdown` renders a different,
+/// surfaces: the table set is the public spatial detector's answer
+/// (spatial-only, unconsolidated), whereas `to_markdown` renders a different,
 /// private pipeline (structure-tree-first for tagged PDFs, fragment
 /// consolidation, the RTL guard, the edge cap, the relaxed wide-table
-/// retry), so the sets can differ on ANY PDF; and content inside a
-/// detected table's area may appear in BOTH this surface and
+/// retry), so the sets can differ on any PDF; and content inside a
+/// detected table's area may appear in both this surface and
 /// `page_layout` (the latter serves `extract_spans`, which returns table
-/// members) — neither de-dups the other, there is no identity join, and
-/// cell bboxes must NOT be used to subtract from `page_layout`'s output.
+/// members), so neither de-dups the other, there is no identity join, and
+/// cell bboxes must not be used to subtract from `page_layout`'s output.
 ///
 /// The spine, capability table, refusal order, `backend=`/`format=`/
 /// `password=`/`max_bytes=` contracts, the unit table, and the `pages=`
-/// semantics are `page_layout`'s exactly (A8): same capability refusal
+/// semantics match `page_layout` exactly: same capability refusal
 /// (byte-identical), `pages=` PDF-only and normalized with the same
-/// byte-pinned error strings, output parallel to the NORMALIZED selection
+/// byte-pinned error strings, output parallel to the normalized selection
 /// with `page_index` on every entry, the office leg's 32 MiB ceiling
 /// binding even though `tables` is always `[]` there, and the encrypted
-/// door preceding the `pages=` range validation on the PDF lane (A10: an
-/// encrypted document with a malformed selection answers the encryption).
-/// A10's full order is two-tier (the binding parses the pages= SHAPE
-/// under the GIL before the detach: an empty/negative/non-index selection
-/// refuses BEFORE the door; the door precedes the core's RANGE
-/// validation) — and its door-first order also means `max_bytes` is
-/// inert on the PDF lane
-/// except the zero-value refusal (pdf_oxide's own limits govern there).
+/// door preceding the `pages=` range validation on the PDF lane (an
+/// encrypted document with an out-of-range selection answers the encryption
+/// refusal). That validation order is two-tier: the binding parses the
+/// `pages=` shape under the GIL before detach (an empty, negative, or
+/// non-index selection refuses before the door), while the door precedes
+/// the core's range validation. That door-first order also means `max_bytes`
+/// is inert on the PDF lane except the zero-value refusal (pdf_oxide's own
+/// limits govern there).
 ///
 /// GIL model: page_layout's shape — argument marshalling under the GIL,
 /// the name-only capability phase under the GIL and (on
@@ -2772,12 +2771,12 @@ pub fn page_tables(
     // core's sequenced check is this surface's zero refusal.
     let max_bytes = parse_max_bytes_on(max_bytes, ZeroRefusal::CoreSide)?;
     // The pages= shape refusals (empty selection, negative, non-index
-    // types) are the BINDING's, parsed under the GIL here — BEFORE the
-    // detach and so before the encrypted door: A10's order is two-tier
-    // (measured: pages=[] on a locked document answers the shape
-    // refusal, not the encryption refusal). The core's range
-    // validation (an index past the page count) runs post-open, after
-    // the door. The pdf_impl docstring states the PDF leg alone.
+    // types) are the binding's, parsed under the GIL here before the
+    // detach and therefore before the encrypted door (two-tier refusal
+    // order: pages=[] on a locked document answers the shape refusal,
+    // not the encryption refusal). The core's range validation (an index
+    // past the page count) runs post-open, after the door. The pdf_impl
+    // docstring states the PDF leg alone.
     let pages = parse_pages(pages)?;
     let entries = match py.detach(move || {
         let (bytes, hint, resolved) = source
@@ -3263,12 +3262,12 @@ pub fn page_images(
     let decode = parse_image_decode(decode)?;
     let max_image_bytes = parse_max_image_bytes(max_image_bytes)?;
     // The pages= shape refusals (empty selection, negative, non-index
-    // types) are the BINDING's, parsed under the GIL here — BEFORE the
-    // detach and so before the encrypted door: A10's order is two-tier
-    // (measured: pages=[] on a locked document answers the shape
-    // refusal, not the encryption refusal). The core's range
-    // validation (an index past the page count) runs post-open, after
-    // the door. The pdf_impl docstring states the PDF leg alone.
+    // types) are the binding's, parsed under the GIL here before the
+    // detach and therefore before the encrypted door (two-tier refusal
+    // order: pages=[] on a locked document answers the shape refusal,
+    // not the encryption refusal). The core's range validation (an index
+    // past the page count) runs post-open, after the door. The pdf_impl
+    // docstring states the PDF leg alone.
     let pages = parse_pages(pages)?;
     let entries = match py.detach(move || {
         let (bytes, hint, resolved) = source
@@ -3463,12 +3462,12 @@ pub fn page_text_chars(
     }
     let max_bytes = parse_max_bytes_on(max_bytes, ZeroRefusal::CoreSide)?;
     // The pages= shape refusals (empty selection, negative, non-index
-    // types) are the BINDING's, parsed under the GIL here — BEFORE the
-    // detach and so before the encrypted door: A10's order is two-tier
-    // (measured: pages=[] on a locked document answers the shape
-    // refusal, not the encryption refusal). The core's range
-    // validation (an index past the page count) runs post-open, after
-    // the door. The pdf_impl docstring states the PDF leg alone.
+    // types) are the binding's, parsed under the GIL here before the
+    // detach and therefore before the encrypted door (two-tier refusal
+    // order: pages=[] on a locked document answers the shape refusal,
+    // not the encryption refusal). The core's range validation (an index
+    // past the page count) runs post-open, after the door. The pdf_impl
+    // docstring states the PDF leg alone.
     let pages = parse_pages(pages)?;
     let entries = match py.detach(move || {
         let (bytes, hint, resolved) = source
@@ -8386,12 +8385,12 @@ fn convert(
     let format = parse_format(format)?;
     let backend = parse_backend(backend)?;
     // The pages= shape refusals (empty selection, negative, non-index
-    // types) are the BINDING's, parsed under the GIL here — BEFORE the
-    // detach and so before the encrypted door: A10's order is two-tier
-    // (measured: pages=[] on a locked document answers the shape
-    // refusal, not the encryption refusal). The core's range
-    // validation (an index past the page count) runs post-open, after
-    // the door. The pdf_impl docstring states the PDF leg alone.
+    // types) are the binding's, parsed under the GIL here before the
+    // detach and therefore before the encrypted door (two-tier refusal
+    // order: pages=[] on a locked document answers the shape refusal,
+    // not the encryption refusal). The core's range validation (an index
+    // past the page count) runs post-open, after the door. The pdf_impl
+    // docstring states the PDF leg alone.
     let pages = parse_pages(pages)?;
     let password = parse_password(password)?;
     let max_bytes = parse_max_bytes(max_bytes)?;
@@ -11020,13 +11019,18 @@ impl PdfDocument {
         let decode = parse_image_decode(decode)?;
         let max_image_bytes = parse_max_image_bytes(max_image_bytes)?;
         let entries = detached_pages(py, handle, move |handle| {
-            handle.page_images(pages.as_deref(), "pdf", decode, max_image_bytes)
+            handle
+                .page_images(pages.as_deref(), "pdf", decode, max_image_bytes)
+                .map(|entries| {
+                    entries
+                        .into_iter()
+                        .map(|entry| Arc::new(SharedPageImages::from(entry)))
+                        .collect::<Vec<_>>()
+                })
         })?;
         Ok(entries
             .into_iter()
-            .map(|entry| PageImagesData {
-                inner: Arc::new(SharedPageImages::from(entry)),
-            })
+            .map(|inner| PageImagesData { inner })
             .collect())
     }
 

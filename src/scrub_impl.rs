@@ -4737,27 +4737,31 @@ const PRESIGNED_SIG_NAMES: [&str; 5] = [
     "sig",
 ];
 
-/// The presigned-signature value class: base64/base62 plus the `%` a
-/// percent-encoded signature carries and the `-`/`_` URL-safe alphabet.
-/// Standard base64's `+`, `/` and `=` are deliberately outside it: a
-/// query-string signature is percent-encoded (`%2B`, `%2F`, `%3D`), and a
-/// raw `=` would swallow a following parameter. An unencoded `+`/`/` tail
-/// therefore survives this rule alone (the `sig` parameter of the default
-/// chain is re-masked whole by the extended conninfo pass); the cited
-/// vendor formats (AWS SigV4, Google) are lowercase hex and have no such
-/// tail.
+/// The leading byte of a presigned-signature value: URL-safe base64/base62,
+/// percent-encoding (`%`), and standard base64's `+` and `/`. `=` is excluded
+/// on byte 0 so comparisons such as `if sig==1:` and `signature==None` stay
+/// untouched, `*` is excluded so `***` remains idempotent, and `~` stays
+/// outside the value class so correlation tokens cannot be partially eaten.
+fn is_signature_value_start_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'%' | b'-' | b'+' | b'/')
+}
+
+/// The continuation byte of a presigned-signature value: the start alphabet
+/// plus standard base64 padding (`=`). Structural delimiters (`&`, `#`, `"`,
+/// `'`, `,`, `;`, whitespace, `>`, and non-ASCII bytes) end the value.
 fn is_signature_value_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'%' | b'-')
+    is_signature_value_start_byte(b) || b == b'='
 }
 
 /// Whether a preserved correlation token ends before a structural delimiter
-/// rather than glued credential material. Raw base64's `+`, `/` and `=` and
-/// the broader token alphabet's `.` and `~` are not boundaries even though
-/// the narrower URL-signature class stops before them.
+/// rather than glued credential material. The broader token alphabet's `.`
+/// and `~` are not boundaries even though the signature value class stops
+/// before them.
 fn is_presigned_token_right_boundary(bytes: &[u8], end: usize) -> bool {
-    !bytes.get(end).copied().is_some_and(|b| {
-        is_signature_value_byte(b) || matches!(b, b'+' | b'/' | b'=' | b'.' | b'~')
-    })
+    !bytes
+        .get(end)
+        .copied()
+        .is_some_and(|b| is_signature_value_byte(b) || matches!(b, b'.' | b'~'))
 }
 
 /// Mask presigned-URL signature parameters (`X-Amz-Signature`,
@@ -4781,22 +4785,22 @@ fn mask_presigned_url_sigs_edits(text: &str) -> Vec<(usize, usize)> {
         };
         let start = eq + 1;
         // A composed correlation token is already the redacted form, and this
-        // lane's narrower signature class would stop at the token's `~` and
-        // corrupt it to `***~<digest>`. Probe the whole token first and resume
-        // past it, but only at a structural right boundary. A glued suffix is
-        // ordinary signature payload, so it still falls through to the class.
+        // lane's signature class stops at the token's `~` and would corrupt it
+        // to `***~<digest>`. Probe the whole token first and resume past it,
+        // but only at a structural right boundary. A glued suffix is ordinary
+        // signature payload, so it still falls through to the class.
         if let Some(token_end) = secret_impl::secret_correlation_token_end_at(text, start)
             && is_presigned_token_right_boundary(bytes, token_end)
         {
             cursor = token_end;
             continue;
         }
-        let mut end = start;
+        if start >= bytes.len() || !is_signature_value_start_byte(bytes[start]) {
+            continue;
+        }
+        let mut end = start + 1;
         while end < bytes.len() && is_signature_value_byte(bytes[end]) {
             end += 1;
-        }
-        if end == start {
-            continue;
         }
         edits.push((start, end));
         cursor = end;
@@ -8681,6 +8685,55 @@ mod tests {
         for text in ["?signaturex=abc", "?xsig=abc", "ok=1&user=abc"] {
             assert_eq!(scrub(text, RuleSet::PRESIGNED_URL_SIGS), text, "{text:?}");
         }
+        // Raw base64 credentials (+, /, and interior/trailing =) mask whole
+        // without crossing structural delimiters or non-ASCII bytes.
+        for (text, want) in [
+            (
+                "?X-Amz-Security-Token=QUJD+REVG/R0hJ==&next=1",
+                "?X-Amz-Security-Token=***&next=1",
+            ),
+            (
+                "?X-Amz-Security-Token=/path/to/cred==&next=1",
+                "?X-Amz-Security-Token=***&next=1",
+            ),
+            ("?X-Goog-Signature=+leading/plus=", "?X-Goog-Signature=***"),
+            ("?X-Goog-Signature=QUJD+REVG/R0hJ", "?X-Goog-Signature=***"),
+            (
+                r#"{"url": "https://s3/k?X-Amz-Security-Token=QUJD+REVG/R0hJ=="}"#,
+                r#"{"url": "https://s3/k?X-Amz-Security-Token=***"}"#,
+            ),
+            (
+                "https://s3/k?X-Amz-Security-Token=QUJD+REVG/R0hJ==#fragment",
+                "https://s3/k?X-Amz-Security-Token=***#fragment",
+            ),
+            ("Signature=abc\u{017f}", "Signature=***\u{017f}"),
+        ] {
+            assert_eq!(scrub(text, RuleSet::PRESIGNED_URL_SIGS), want, "{text:?}");
+            assert_eq!(scrub(text, RuleSet::DEFAULT), want, "{text:?}");
+        }
+        // A leading `=` or `*` is rejected on byte 0 so comparisons and
+        // already-masked values stay untouched with zero allocation.
+        for text in ["if sig==1:", "signature==None"] {
+            assert!(
+                matches!(
+                    scrub_log_text(text, RuleSet::PRESIGNED_URL_SIGS),
+                    Cow::Borrowed(s) if s == text
+                ),
+                "{text:?}"
+            );
+            assert!(
+                matches!(
+                    scrub_log_text(text, RuleSet::DEFAULT),
+                    Cow::Borrowed(s) if s == text
+                ),
+                "{text:?}"
+            );
+        }
+        assert!(matches!(
+            scrub_log_text("?sig=***", RuleSet::PRESIGNED_URL_SIGS),
+            Cow::Borrowed("?sig=***")
+        ));
+        assert_eq!(scrub("?sig=***", RuleSet::DEFAULT), "?sig=***");
     }
 
     #[test]

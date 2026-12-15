@@ -1598,3 +1598,100 @@ fn pptx_structure_normalizes_default_start_at_coalesces_adjacent_links_and_model
         .collect();
     assert_eq!(graphic_texts, vec!["Node Alpha", "Node Beta"]);
 }
+
+#[test]
+fn pptx_structure_clamps_hostile_table_spans_to_max_grid_span() {
+    const P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+    const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+
+    let slide = format!(
+        "<?xml version=\"1.0\"?>\
+<p:sld xmlns:p=\"{P}\" xmlns:a=\"{A}\" xmlns:r=\"{R}\"><p:cSld><p:spTree>\
+<p:nvGrpSpPr/><p:grpSpPr/>\
+<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"2\" name=\"Hostile Table\"/>\
+<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>\
+<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\">\
+<a:tbl><a:tblPr/><a:tblGrid><a:gridCol w=\"100\"/><a:gridCol w=\"100\"/></a:tblGrid>\
+<a:tr>\
+<a:tc gridSpan=\"4294967295\" rowSpan=\"4294967295\"><a:txBody><a:bodyPr/><a:p><a:r><a:t>hostile</a:t></a:r></a:p></a:txBody></a:tc>\
+<a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>after</a:t></a:r></a:p></a:txBody></a:tc>\
+</a:tr>\
+<a:tr>\
+<a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>next row</a:t></a:r></a:p></a:txBody></a:tc>\
+</a:tr>\
+</a:tbl></a:graphicData></a:graphic></p:graphicFrame>\
+</p:spTree></p:cSld></p:sld>"
+    );
+    let presentation = format!(
+        "<?xml version=\"1.0\"?>\
+<p:presentation xmlns:p=\"{P}\" xmlns:r=\"{R}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/></p:sldIdLst></p:presentation>"
+    );
+    let pres_rels = format!(
+        "<?xml version=\"1.0\"?><Relationships xmlns=\"{REL}\">\
+<Relationship Id=\"rId1\" Type=\"{R}/slide\" Target=\"slides/slide1.xml\"/>\
+</Relationships>"
+    );
+    let content_types = "<?xml version=\"1.0\"?>\
+<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>\
+</Types>";
+    let root_rels = format!(
+        "<?xml version=\"1.0\"?><Relationships xmlns=\"{REL}\">\
+<Relationship Id=\"rId1\" Type=\"{R}/officeDocument\" Target=\"ppt/presentation.xml\"/>\
+</Relationships>"
+    );
+    let deck = zip_of(&[
+        ("[Content_Types].xml", content_types.as_bytes()),
+        ("_rels/.rels", root_rels.as_bytes()),
+        ("ppt/presentation.xml", presentation.as_bytes()),
+        ("ppt/_rels/presentation.xml.rels", pres_rels.as_bytes()),
+        ("ppt/slides/slide1.xml", slide.as_bytes()),
+    ]);
+    let StructurePayload::Pptx(pptx) = structure_of("hostile-span.pptx", &deck).payload else {
+        panic!("pptx payload expected");
+    };
+    let table = pptx.slides[0].shapes[0]
+        .table
+        .as_ref()
+        .expect("table shape expected");
+    let max_span = super::super::types::MAX_GRID_SPAN as usize;
+    assert_eq!(max_span, 1_000);
+    assert_eq!((table.rows, table.cols), (2, max_span + 1));
+    assert_eq!(table.cells.len(), 3);
+    assert_eq!(
+        (
+            table.cells[0].row,
+            table.cells[0].col,
+            table.cells[0].row_span,
+            table.cells[0].col_span,
+            table.cells[0].text.as_str()
+        ),
+        (0, 0, max_span, max_span, "hostile")
+    );
+    assert_eq!(
+        (
+            table.cells[1].row,
+            table.cells[1].col,
+            table.cells[1].row_span,
+            table.cells[1].col_span,
+            table.cells[1].text.as_str()
+        ),
+        (0, max_span, 1, 1, "after")
+    );
+    assert_eq!(
+        (
+            table.cells[2].row,
+            table.cells[2].col,
+            table.cells[2].row_span,
+            table.cells[2].col_span,
+            table.cells[2].text.as_str()
+        ),
+        (1, 0, 1, 1, "next row")
+    );
+    assert!(!pptx.entries_truncated);
+    assert!(!pptx.text_truncated);
+}

@@ -480,6 +480,12 @@ pub const MAX_STRUCTURE_TEXT_BYTES: usize = 64 * 1024 * 1024;
 /// early).
 pub const MAX_XLSX_STRUCTURE_TEXT_BYTES: usize = MAX_STRUCTURE_TEXT_BYTES;
 
+/// The widest table span one OOXML cell may declare (mirroring office_oxide's
+/// crate-private `MAX_GRID_SPAN`): Word's table limit is 63 columns, and 1,000
+/// leaves headroom while keeping a hostile `gridSpan` or `rowSpan` from sizing
+/// grid arithmetic unboundedly.
+pub(super) const MAX_GRID_SPAN: u32 = 1_000;
+
 /// The structure surface's caller-tuned knobs beyond the routing
 /// arguments, deliberately separate from [`ConvertOptions`]: no
 /// structure-only knob rides the conversion surface, and no

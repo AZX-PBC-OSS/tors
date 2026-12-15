@@ -191,7 +191,7 @@ impl std::fmt::Display for RegexError {
             ),
             RegexError::OutputLimitExceeded { requested } => write!(
                 f,
-                "replace output would be {requested} bytes: refusing an output above the \
+                "replace output would be at least {requested} bytes: refusing an output above the \
                  {}-byte ceiling (docs/api.md); narrow the pattern or shorten the \
                  replacement",
                 crate::search_impl::MAX_OUTPUT_BYTES
