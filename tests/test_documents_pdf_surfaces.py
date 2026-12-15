@@ -643,6 +643,37 @@ class TestBytesInputAndLinkWalk:
 
 # --- encrypted PDFs: the password door (fail-closed lane) ------------------------
 
+# pdf_oxide's exact ``EncryptedPdf`` display message: the direct PDF lane's
+# refusal keeps it verbatim while gaining ``.kind``, so callers migrating off a
+# message match see exactly the text they matched before.
+ENCRYPTED_MESSAGE = (
+    "PDF is encrypted and requires a password. "
+    "Call authenticate(password) before extracting content."
+)
+
+
+def _malformed_encrypt_pdf(encrypt_body: bytes) -> bytes:
+    """A valid two-page PDF whose trailer names a broken /Encrypt dict:
+    the handler-refused shape both the door's recoverability caveat and the
+    conflation cells need (the door check cannot initialize the handler, so
+    it reports fail-closed on both sides; pdf_security reports the same with
+    or without a password)."""
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+        encrypt_body,
+    ]
+    return pdf_from_objects(
+        objects,
+        trailer_extra=(
+            b" /Encrypt 5 0 R "
+            b"/ID [<00112233445566778899aabbccddeeff> "
+            b"<00112233445566778899aabbccddeeff>]"
+        ),
+    )
+
 
 class TestEncryptedPdfs:
     """The password door, held to the fail-closed doctrine: a locked PDF
@@ -652,8 +683,10 @@ class TestEncryptedPdfs:
     raised, so a routing caller read "no text" where the truth was "no
     access"; the door check now sits in front of every engine lane).
     The one documented carve-out is ``pdf_security``: it reports the locked
-    state instead of raising — its agreement with the door is pinned in its
-    own test below, never in this loop."""
+    state instead of raising: the loop below pins only that it reports, and
+    its agreement with the door is pinned in its own test below. The refusal
+    on the direct PDF lane carries ``.kind == "encrypted"``; the generic
+    multi-format seven do not, because they route through the convert lane."""
 
     def test_every_entry_fails_closed_without_a_password(self) -> None:
         """Every raise-entry (both convert modes, the PDF-only probes
@@ -667,11 +700,15 @@ class TestEncryptedPdfs:
         impossible to regress: the pre-fix wheel's to_markdown/pdf_extract
         returned EMPTY output on these same bytes (the empty-string
         masking: indistinguishable from a blank document); today no entry
-        returns at all."""
-        from tors_documents import page_geometry, page_layout, page_tables, pdf_link_uris
+        returns at all.
 
+        The direct PDF seven raise that same plain ``ValueError`` (type and
+        message unchanged) with ``.kind == "encrypted"``, while the generic
+        seven stay untagged: they route through the convert lane, which remains
+        unclassified, and pinning that here keeps a
+        message-matching fallback from quietly appearing on those surfaces."""
         locked = encrypted_pdf()
-        entries = (
+        generic_entries = (
             to_markdown,
             to_text,
             page_geometry,
@@ -679,6 +716,15 @@ class TestEncryptedPdfs:
             page_tables,
             page_images,
             page_text_chars,
+        )
+        for entry in generic_entries:
+            with pytest.raises(ValueError) as raised:
+                entry(data=locked)
+            assert type(raised.value) is ValueError, entry
+            assert str(raised.value) == ENCRYPTED_MESSAGE, entry
+            assert getattr(raised.value, "kind", None) is None, entry
+
+        direct_entries = (
             pdf_classify,
             pdf_extract,
             pdf_page_count,
@@ -687,20 +733,106 @@ class TestEncryptedPdfs:
             pdf_page_text,
             pdf_link_uris,
         )
-        for entry in entries:
-            with pytest.raises(ValueError, match="encrypted and requires a password"):
+        for entry in direct_entries:
+            with pytest.raises(ValueError) as raised:
                 entry(data=locked)
+            assert type(raised.value) is ValueError, entry
+            assert str(raised.value) == ENCRYPTED_MESSAGE, entry
+            assert getattr(raised.value, "kind", None) == "encrypted", entry
+
+        # the carve-out reports instead of raising, so it has no kind to read
+        assert pdf_security(data=locked).encrypted is True
 
     def test_a_wrong_password_is_refused_not_treated_as_none(self) -> None:
         """A wrong password must be distinguishable from no password:
         pdf_oxide's authenticate() refusal ("did not unlock") on the
         convert lane and the probe lanes alike (a wrong password laundered
         into the generic no-access error would send the caller hunting
-        the wrong knob)."""
+        the wrong knob). It is a different refusal from the gate's, so it
+        carries no ``.kind``."""
         locked = encrypted_pdf()
-        for entry in (to_markdown, pdf_extract, pdf_classify, pdf_page_markdown, pdf_page_text):
-            with pytest.raises(ValueError, match="did not unlock"):
+        probes = (
+            pdf_classify,
+            pdf_extract,
+            pdf_page_count,
+            pdf_page_labels,
+            pdf_page_markdown,
+            pdf_page_text,
+            pdf_link_uris,
+        )
+        for entry in (to_markdown, *probes):
+            with pytest.raises(ValueError) as raised:
                 entry(data=locked, password="not-the-password")
+            assert type(raised.value) is ValueError, entry
+            assert "did not unlock" in str(raised.value), entry
+            assert getattr(raised.value, "kind", None) is None, entry
+
+    def test_an_explicit_empty_password_is_an_untagged_unlock_failure(self) -> None:
+        """``password=""`` names an empty password explicitly, so it is the
+        door's failed unlock attempt rather than the no-password gate: the
+        refusal carries no ``.kind``, which is what lets a caller tell "no
+        password supplied" from "the empty password is wrong"."""
+        locked = encrypted_pdf()
+        with pytest.raises(ValueError) as raised:
+            PdfDocument.open(data=locked, password="")
+        assert type(raised.value) is ValueError
+        assert "did not unlock" in str(raised.value)
+        assert getattr(raised.value, "kind", None) is None
+
+    def test_a_malformed_or_unsupported_encrypt_dict_is_classified_encrypted(
+        self,
+    ) -> None:
+        """``.kind == "encrypted"`` classifies the encryption gate, not the
+        caller's chances of unlocking: an empty ``/Encrypt`` dict and an
+        unsupported ``/V 99 /R 9`` revision collapse to the same door
+        refusal as a user-locked file when no password is supplied (which is
+        what keeps the no-password tag in 1:1 agreement with ``pdf_security``), while a
+        supplied password surfaces the underlying ``InvalidPdf`` detail with
+        no ``.kind``."""
+        for body in (b"<< >>", b"<< /Filter /Standard /V 99 /R 9 >>"):
+            raw = _malformed_encrypt_pdf(body)
+            for refusal in (PdfDocument.open, pdf_page_count):
+                with pytest.raises(ValueError) as raised:
+                    refusal(data=raw)
+                assert type(raised.value) is ValueError
+                assert str(raised.value) == ENCRYPTED_MESSAGE
+                assert getattr(raised.value, "kind", None) == "encrypted"
+            for named in (PdfDocument.open, pdf_page_count):
+                with pytest.raises(ValueError) as raised:
+                    named(data=raw, password="anything")
+                assert type(raised.value) is ValueError
+                message = str(raised.value)
+                assert message != ENCRYPTED_MESSAGE
+                assert "Encrypt dictionary" in message
+                assert getattr(raised.value, "kind", None) is None
+
+    def test_the_encryption_tag_does_not_spread_to_other_refusals(
+        self, tmp_path: Path
+    ) -> None:
+        """The tag is the encryption gate's alone. A corrupt or truncated
+        document, an input over ``max_bytes=``, a page-budget refusal, a
+        capability refusal, an out-of-range ``pages=``, and a missing path
+        stay exactly what they were: a caller reading ``kind`` never mistakes
+        a different failure for a password-locked PDF, and an absent
+        attribute keeps meaning "unclassified by this gate"."""
+        two_page = generate_pdf_two_page()
+        refusals = (
+            lambda: pdf_page_count(data=b"not a pdf"),
+            lambda: pdf_page_count(data=b"%PDF-1.4\n"),
+            lambda: PdfDocument.open(data=two_page, max_bytes=1),
+            lambda: pdf_extract(data=two_page, max_pages=1),
+            lambda: pdf_classify(data=two_page, backend="anydoc"),
+            lambda: pdf_page_text(data=two_page, pages=[9]),
+        )
+        for refusal in refusals:
+            with pytest.raises(ValueError) as raised:
+                refusal()
+            assert type(raised.value) is ValueError
+            assert getattr(raised.value, "kind", None) is None
+
+        with pytest.raises(FileNotFoundError) as missing:
+            pdf_page_count(path=tmp_path / "absent.pdf")
+        assert isinstance(missing.value, OSError)
 
     def test_the_right_password_converts_every_lane(self) -> None:
         """The unlock: with the right password the document is exactly the
@@ -717,11 +849,15 @@ class TestEncryptedPdfs:
         classification = pdf_classify(data=locked, password="torque")
         assert classification.page_kinds == [PageKind.TEXT]
         assert pdf_page_count(data=locked, password="torque") == 1
+        assert pdf_page_labels(data=locked, password="torque") == [None]
         assert pdf_link_uris(data=locked, password="torque") == [[]]
         pages, extracted = pdf_extract(data=locked, password="torque")
         assert len(pages) == 1
         assert "Confidential torque figures" in pages[0]
         assert pdf_page_text(data=locked, password="torque") == pages
+        assert "Confidential torque figures" in pdf_page_markdown(
+            data=locked, password="torque"
+        )[0]
         assert "Confidential torque figures" in extracted
 
     def test_password_on_a_non_pdf_format_is_refused_not_ignored(self, tmp_path: Path) -> None:
@@ -784,34 +920,12 @@ class TestEncryptedPdfs:
 # --- pdf_security: the door's reported-state carve-out ---------------------------
 
 
-def _malformed_encrypt_pdf(encrypt_body: bytes) -> bytes:
-    """A valid two-page PDF whose trailer names a broken /Encrypt dict:
-    the handler-refused shape the conflation cells need (the door check
-    cannot initialize the handler, so it reports fail-closed on both
-    sides; pdf_security reports the same with or without a password)."""
-    objects = [
-        b"<< /Type /Catalog /Pages 2 0 R >>",
-        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
-        encrypt_body,
-    ]
-    return pdf_from_objects(
-        objects,
-        trailer_extra=(
-            b" /Encrypt 5 0 R "
-            b"/ID [<00112233445566778899aabbccddeeff> "
-            b"<00112233445566778899aabbccddeeff>]"
-        ),
-    )
-
-
 class TestPdfSecurity:
     """``pdf_security``: the typed encryption/permissions query. It is the
     door's documented carve-out — it reports the locked state instead of
-    raising, so it must never join the fail-closed loop (its agreement with
-    the door is pinned here instead) — and its four fields carry the reading
-    rule ``readable = !encrypted || unlocked || owner_password_only``."""
+    raising, so the fail-closed sweep checks only that report while the
+    four-field matrix and door agreement live here. Its four fields carry the
+    reading rule ``readable = !encrypted || unlocked || owner_password_only``."""
 
     def test_the_four_field_matrix_over_the_nine_cells(self, tmp_path: Path) -> None:
         """Every cell pinned, NONE raising: unencrypted; user-locked
@@ -882,8 +996,7 @@ class TestPdfSecurity:
     def test_the_conflation_cells_report_identically_with_or_without_a_password(self) -> None:
         """A malformed /Encrypt dict reports
         ``{True, False, None, False}`` with OR without a supplied
-        password (R1's uniformity — the pre-fix pass raised exactly on
-        the with-password spelling); "needs a password" is
+        password (uniform whether a password is supplied or not); "needs a password" is
         indistinguishable from "this build/policy refuses the cipher"."""
         for body in (
             b"<< >>",  # empty dict: missing /Filter /O /U
@@ -898,10 +1011,9 @@ class TestPdfSecurity:
                 assert report.owner_password_only is False
 
     def test_the_security_door_agreement_on_the_fixture_matrix(self, tmp_path: Path) -> None:
-        """The carve-out's own agreement pin (F16's scoping): the
-        geometry probe raises exactly when the security report says the
-        call held no working credentials —
-        ``page_geometry(...).is_err() == (encrypted &&
+        """The carve-out's own agreement pin: the geometry probe raises
+        exactly when the security report says the call held no working
+        credentials: ``page_geometry(...).is_err() == (encrypted &&
         !unlocked_with_supplied_password)``. Booleans only; BOTH source
         spellings (``path=`` and ``data=``); BOTH password spellings
         (``None`` and ``""`` — the empty string takes the door's
@@ -2268,11 +2380,15 @@ class TestPdfDocumentHandle:
         ):
             with pytest.raises(ValueError) as raised:
                 getattr(doc, read)()
+            assert type(raised.value) is ValueError, read
             assert str(raised.value) == "PdfDocument is closed", read
+            assert getattr(raised.value, "kind", None) is None, read
 
         with pytest.raises(ValueError) as cached:
             _ = doc.page_count
+        assert type(cached.value) is ValueError
         assert str(cached.value) == "PdfDocument is closed"
+        assert getattr(cached.value, "kind", None) is None
 
         with pytest.raises(ValueError) as entered:
             doc.__enter__()
@@ -2322,10 +2438,12 @@ class TestPdfDocumentHandle:
                 raise RuntimeError("body failed")
         assert doc.closed is True
 
-    def test_the_owner_password_only_shape_reports_the_open_snapshot(self) -> None:
+    def test_the_owner_password_only_shape_opens_and_reads_with_the_empty_password(self) -> None:
         """The empty user password opens an owner-password-only document, and
-        the handle's captured snapshot reports the same four fields as the
-        standalone probe: encrypted, readable, and owner-password-only."""
+        the handle reads its content while its captured snapshot reports the
+        same four fields as the standalone probe: encrypted, readable, and
+        owner-password-only. A wrong supplied password is still the door's
+        failed unlock attempt, so it carries no ``.kind``."""
         owner_only = encrypted_pdf(user_password="", owner_password="owner")
         with PdfDocument.open(data=owner_only) as doc:
             snapshot = doc.security()
@@ -2334,6 +2452,12 @@ class TestPdfDocumentHandle:
             assert snapshot.owner_password_only is True
             assert snapshot.unlocked_with_supplied_password is True
             assert doc.page_count == 1
+            assert "Confidential torque figures" in doc.page_text()[0]
+        with pytest.raises(ValueError) as raised:
+            PdfDocument.open(data=owner_only, password="wrong")
+        assert type(raised.value) is ValueError
+        assert "did not unlock" in str(raised.value)
+        assert getattr(raised.value, "kind", None) is None
 
     def test_open_validates_the_source_like_the_standalone_family(self) -> None:
         """Both ``path`` and ``data`` is a ``ValueError``; neither is a
@@ -2371,17 +2495,33 @@ class TestPdfDocumentHandle:
         with pytest.raises(ValueError, match="max_bytes"):
             PdfDocument.open(path=path, max_bytes=len(raw) - 1)
 
-    def test_a_locked_pdf_is_rejected_at_open_while_pdf_security_reports_it(self) -> None:
+    def test_a_locked_pdf_is_rejected_at_open_while_pdf_security_reports_it(
+        self, tmp_path: Path
+    ) -> None:
         """The handle keeps the fail-closed door: a locked PDF raises at
-        ``open`` unless the password unlocks it, while ``pdf_security`` remains
-        the non-raising report. A wrong password is the door's named
-        failure."""
+        ``open`` from either source unless the password unlocks it, while
+        ``pdf_security`` remains the non-raising report. The refusal keeps
+        pdf_oxide's exact message and type, and carries
+        ``.kind == "encrypted"`` so the caller can classify it without
+        matching that message. A wrong password is the door's named failure
+        and stays unclassified."""
         locked = encrypted_pdf()
-        with pytest.raises(ValueError) as raised:
-            PdfDocument.open(data=locked)
-        assert "encrypt" in str(raised.value).lower()
-        with pytest.raises(ValueError, match="did not unlock"):
+        path = tmp_path / "locked.pdf"
+        path.write_bytes(locked)
+        for opened in (
+            lambda: PdfDocument.open(data=locked),
+            lambda: PdfDocument.open(path=path),
+        ):
+            with pytest.raises(ValueError) as raised:
+                opened()
+            assert type(raised.value) is ValueError
+            assert str(raised.value) == ENCRYPTED_MESSAGE
+            assert getattr(raised.value, "kind", None) == "encrypted"
+        with pytest.raises(ValueError) as wrong:
             PdfDocument.open(data=locked, password="wrong")
+        assert type(wrong.value) is ValueError
+        assert "did not unlock" in str(wrong.value)
+        assert getattr(wrong.value, "kind", None) is None
 
         reported = pdf_security(data=locked)
         assert reported.encrypted is True
@@ -2391,6 +2531,7 @@ class TestPdfDocumentHandle:
             assert doc.page_count == pdf_page_count(data=locked, password="torque")
             assert doc.security() == pdf_security(data=locked, password="torque")
             assert doc.security().unlocked_with_supplied_password is True
+            assert "Confidential torque figures" in doc.page_text()[0]
 
     def test_repr_is_bounded_and_tracks_the_lifecycle(self) -> None:
         """The repr states the page count while open and only ``closed``
@@ -2422,6 +2563,79 @@ class TestAsyncPdfDocument:
             assert doc.closed is True
 
         asyncio.run(scenario())
+
+    def test_the_encryption_kind_crosses_the_thread_hop(self) -> None:
+        """The tagged refusal is the same on the awaitable twins, in both the
+        payload module and the base shim: ``AsyncPdfDocument.open``,
+        ``open_pdf``, and every direct ``aio.pdf_*`` probe each raise
+        pdf_oxide's plain ``ValueError`` (message verbatim) carrying
+        ``.kind == "encrypted"``, so the classification survives the thread
+        hop rather than being a sync-lane artifact. The wrong-password and
+        corrupt-bytes refusals, and every generic conversion probe, stay
+        untagged."""
+        from tors_documents import aio as payload_aio
+
+        from tors.documents import aio as shim_aio
+
+        locked = encrypted_pdf()
+
+        async def scenario(aio_module: typing.Any) -> None:
+            with pytest.raises(ValueError) as opened:
+                await aio_module.AsyncPdfDocument.open(data=locked)
+            assert type(opened.value) is ValueError
+            assert str(opened.value) == ENCRYPTED_MESSAGE
+            assert getattr(opened.value, "kind", None) == "encrypted"
+
+            with pytest.raises(ValueError) as entered:
+                async with aio_module.open_pdf(data=locked):
+                    pass
+            assert type(entered.value) is ValueError
+            assert str(entered.value) == ENCRYPTED_MESSAGE
+            assert getattr(entered.value, "kind", None) == "encrypted"
+
+            for name in (
+                "pdf_classify",
+                "pdf_extract",
+                "pdf_page_count",
+                "pdf_page_labels",
+                "pdf_page_markdown",
+                "pdf_page_text",
+                "pdf_link_uris",
+            ):
+                with pytest.raises(ValueError) as probe:
+                    await getattr(aio_module, name)(data=locked)
+                assert type(probe.value) is ValueError, name
+                assert str(probe.value) == ENCRYPTED_MESSAGE, name
+                assert getattr(probe.value, "kind", None) == "encrypted", name
+
+            with pytest.raises(ValueError) as wrong:
+                await aio_module.AsyncPdfDocument.open(data=locked, password="wrong")
+            assert type(wrong.value) is ValueError
+            assert "did not unlock" in str(wrong.value)
+            assert getattr(wrong.value, "kind", None) is None
+
+            with pytest.raises(ValueError) as corrupt:
+                await aio_module.AsyncPdfDocument.open(data=b"not a pdf")
+            assert type(corrupt.value) is ValueError
+            assert getattr(corrupt.value, "kind", None) is None
+
+            for name in (
+                "to_markdown",
+                "to_text",
+                "page_geometry",
+                "page_layout",
+                "page_tables",
+                "page_images",
+                "page_text_chars",
+            ):
+                with pytest.raises(ValueError) as convert:
+                    await getattr(aio_module, name)(data=locked)
+                assert type(convert.value) is ValueError, name
+                assert str(convert.value) == ENCRYPTED_MESSAGE, name
+                assert getattr(convert.value, "kind", None) is None, name
+
+        for aio_module in (payload_aio, shim_aio):
+            asyncio.run(scenario(aio_module))
 
     def test_async_reads_keep_later_page_order(self) -> None:
         """The thread hop carries the reading order unchanged: the awaitable
@@ -2517,10 +2731,14 @@ class TestAsyncPdfDocument:
             ):
                 with pytest.raises(ValueError) as raised:
                     await getattr(doc, read)()
+                assert type(raised.value) is ValueError, read
                 assert str(raised.value) == "PdfDocument is closed", read
+                assert getattr(raised.value, "kind", None) is None, read
             with pytest.raises(ValueError) as cached:
                 _ = doc.page_count
+            assert type(cached.value) is ValueError
             assert str(cached.value) == "PdfDocument is closed"
+            assert getattr(cached.value, "kind", None) is None
 
         asyncio.run(scenario())
 

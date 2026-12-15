@@ -599,8 +599,11 @@ def pdf_classify(
     closed with page context; the handle API's existing best-effort
     degradation for skipped ``/Contents`` array members, content-operator
     syntax damage, and non-budget skipped Form XObjects still yields no boxes.
-    ``path`` or ``data=``; ``password=`` for an
-    encrypted PDF. ``backend=`` is ``"auto"``/``"oxide"`` (the pdf_oxide lane,
+    ``path`` or ``data=``; ``password=`` unlocks an
+    encrypted PDF (without it, a locked PDF raises a plain ``ValueError``
+    carrying ``.kind == "encrypted"`` as an encryption-gate classification;
+    a wrong password raises one without ``.kind``). ``backend=`` is
+    ``"auto"``/``"oxide"`` (the pdf_oxide lane,
     byte-identical; ``"anydoc"`` is refused: its PDF surface is the
     ``to_markdown``/``to_text`` conversion pair); an explicit ``max_bytes=``
     binds before the read, ``None`` reads the pdf lane under the finite
@@ -660,7 +663,10 @@ def pdf_extract(
     """Read a PDF (``path`` or ``data=``) and return
     ``(per_page_plain_text, markdown)``: one GIL-free pass over one open
     document (the full contract is the native function's docstring);
-    ``password=`` for an encrypted PDF. ``backend=`` is ``"auto"``/``"oxide"``
+    ``password=`` unlocks an encrypted PDF (without it, a locked PDF raises a
+    plain ``ValueError`` carrying ``.kind == "encrypted"`` as an
+    encryption-gate classification; a wrong password raises one without
+    ``.kind``). ``backend=`` is ``"auto"``/``"oxide"``
     (the pdf_oxide lane, byte-identical; ``"anydoc"`` is refused: the
     per-page probe is the OCR-routing signal and anydoc has none; its PDF
     surface is the ``to_markdown``/``to_text`` conversion pair); an
@@ -694,8 +700,11 @@ def pdf_link_uris(
     """The ``/Annots`` link walk (``path`` or ``data=``): for every page,
     the URIs of its link annotations, in annotation order: the raw
     navigation surface no text rendering carries (the full contract is the
-    native function's docstring). One GIL-free pass; ``password=`` for an
-    encrypted PDF. ``backend=`` is ``"auto"``/``"oxide"`` (the pdf_oxide
+    native function's docstring). One GIL-free pass; ``password=`` unlocks an
+    encrypted PDF (without it, a locked PDF raises a plain ``ValueError``
+    carrying ``.kind == "encrypted"`` as an encryption-gate classification; a
+    wrong password raises one without ``.kind``). ``backend=`` is
+    ``"auto"``/``"oxide"`` (the pdf_oxide
     lane, byte-identical; ``"anydoc"`` is refused: it has no annotation
     surface; its PDF surface is the ``to_markdown``/``to_text``
     conversion pair); an explicit ``max_bytes=`` binds before the read,
@@ -718,7 +727,10 @@ def pdf_page_count(
     max_bytes: int | None = None,
 ) -> int:
     """The page tree and nothing else (``path`` or ``data=``), one
-    GIL-free pass; ``password=`` for an encrypted PDF. ``backend=`` is
+    GIL-free pass; ``password=`` unlocks an encrypted PDF (without it, a
+    locked PDF raises a plain ``ValueError`` carrying ``.kind == "encrypted"``
+    as an encryption-gate classification; a wrong password raises one without
+    ``.kind``). ``backend=`` is
     ``"auto"``/``"oxide"`` (the pdf_oxide lane, byte-identical;
     ``"anydoc"`` is refused: its reader reports a count only inside the
     NeedsOcr refusal; its PDF surface is the ``to_markdown``/``to_text``
@@ -742,9 +754,11 @@ def pdf_page_labels(
     native function's docstring). A declared label is always ``str``,
     including the empty string (a styleless, prefixless range declares
     it); labels render on u64 arithmetic (a legal ``/St 4294967294``
-    never panics or wraps). ``password=`` for an encrypted PDF (the door
-    governs unchanged: a locked document raises, never ciphertext
-    labels). ``backend=`` is ``"auto"``/``"oxide"`` (the pdf_oxide lane,
+    never panics or wraps). ``password=`` unlocks an encrypted PDF (the door
+    governs unchanged: without it, a locked document raises a plain
+    ``ValueError`` carrying ``.kind == "encrypted"`` as an encryption-gate
+    classification, never ciphertext labels; a wrong password raises one
+    without ``.kind``). ``backend=`` is ``"auto"``/``"oxide"`` (the pdf_oxide lane,
     byte-identical; ``"anydoc"`` is refused: the numbering tree is a
     surface its reader never renders; its PDF surface is the
     ``to_markdown``/``to_text`` conversion pair); an explicit
@@ -772,8 +786,11 @@ def pdf_page_markdown(
     ``to_markdown`` does (sorted, deduped into document order: the result
     is parallel to that normalized selection, so a skipped scan is omitted;
     carry the normalized physical indices when mapping a subset back to the
-    full document). ``password=`` for an
-    encrypted PDF. ``backend=`` is ``"auto"``/``"oxide"`` (the pdf_oxide
+    full document). ``password=`` unlocks an
+    encrypted PDF (without it, a locked PDF raises a plain ``ValueError``
+    carrying ``.kind == "encrypted"`` as an encryption-gate classification; a
+    wrong password raises one without ``.kind``). ``backend=`` is
+    ``"auto"``/``"oxide"`` (the pdf_oxide
     lane, byte-identical; ``"anydoc"`` is refused: its PDF surface is the
     whole-document ``to_markdown``/``to_text`` conversion pair); an
     explicit ``max_bytes=`` binds before the read, ``None`` reads the pdf
@@ -810,7 +827,10 @@ def pdf_page_text(
     and the same ``layout=``, the list is byte-identical to
     ``pdf_extract(..., layout=...)``'s ``[0]`` or its entries at the
     normalized indices: both are the same per-page text pass.
-    ``password=`` for an encrypted PDF. ``backend=`` is
+    ``password=`` unlocks an encrypted PDF (without it, a locked PDF raises a
+    plain ``ValueError`` carrying ``.kind == "encrypted"`` as an
+    encryption-gate classification; a wrong password raises one without
+    ``.kind``). ``backend=`` is
     ``"auto"``/``"oxide"`` (the pdf_oxide lane, byte-identical;
     ``"anydoc"`` is refused: its PDF surface is the whole-document
     ``to_markdown``/``to_text`` conversion pair); an explicit ``max_bytes=``
@@ -1386,6 +1406,14 @@ class PdfDocument:
     context manager for scoped cleanup; ``tors_documents.aio`` carries the
     awaitable twin.
 
+    A password-locked PDF is refused at ``open`` with a plain ``ValueError``
+    carrying ``.kind == "encrypted"``, so
+    ``getattr(exc, "kind", None) == "encrypted"`` classifies it without
+    matching the message or re-reading the bytes with ``pdf_security``. The tag
+    classifies the encryption gate and does not promise that a password unlocks
+    the document (a malformed ``/Encrypt`` dictionary reaches the same
+    refusal). A wrong password raises a plain ``ValueError`` without ``.kind``.
+
     This view adds only the typed boundary the rest of this package has:
     ``os.PathLike`` ``path`` coercion, the ``Backend.AUTO`` default, and
     ``PdfClassification`` wrapping live here, while the native class owns the
@@ -1409,7 +1437,15 @@ class PdfDocument:
         both. A locked PDF raises here unless ``password=`` unlocks it (the
         standalone ``pdf_security`` is the non-raising state probe), and
         ``backend="anydoc"`` is refused before any work runs. ``max_bytes=``
-        binds the read exactly as it binds the standalone PDF family."""
+        binds the read exactly as it binds the standalone PDF family.
+
+        The locked refusal is a plain ``ValueError`` with
+        ``.kind == "encrypted"``: read
+        ``getattr(exc, "kind", None) == "encrypted"`` instead of matching the
+        message. It classifies the encryption gate and does not promise that a
+        password unlocks the document; a wrong password raises a plain
+        ``ValueError`` without ``.kind``.
+        """
         native = _NativePdfDocument.open(
             path=_coerce_path(path),
             data=data,

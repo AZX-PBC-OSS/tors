@@ -191,7 +191,16 @@ if sec.encrypted and not sec.unlocked_with_supplied_password:
 The other surfaces raise on a locked document (the fail-closed door);
 `pdf_security` reports the state instead, so routing decisions happen before
 the loop. `readable = not encrypted or unlocked_with_supplied_password or
-owner_password_only`. The `/P` permissions are advisory — the PDF format
+owner_password_only`. A batch that only meets a locked file mid-flight can
+classify that refusal too: on the direct PDF lane it is a plain `ValueError`
+carrying `.kind == "encrypted"`, so
+`getattr(exc, "kind", None) == "encrypted"` routes it without matching the
+message. That tag says the encryption gate refused the document; it does not
+promise a password unlocks it. `pdf_security` reports readability under the
+credentials supplied to that call (with `permissions is None` on an encrypted
+report flagging that no password can unlock it in this build), not whether
+another password will recover the document. The `/P` permissions are advisory:
+the PDF format
 never enforces them; enforce them in your product if your threat model
 cares.
 

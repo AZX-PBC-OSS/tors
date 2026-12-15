@@ -140,11 +140,39 @@ count once, then `page_count` and `security()` are cached `O(1)` reads and the
 thirteen engine-backed reads match the standalone functions above (except that
 handle `to_markdown` and `to_text` return `str` directly rather than
 `(Format, str)` because the handle is already a PDF). A locked
-PDF still raises at `open`, `closed` is safe after `close()`, newly issued
-reads after close raise `ValueError("PdfDocument is closed")`, and the class is
-a context manager. `tors.documents.aio.AsyncPdfDocument` and
+PDF raises at `open` with a plain `ValueError` carrying `.kind == "encrypted"`,
+so a caller can route it without matching the message or re-reading the bytes:
+
+```python
+import tors.documents
+
+try:
+    with tors.documents.PdfDocument.open(path="report.pdf") as doc:
+        pages = doc.page_markdown()
+except ValueError as exc:
+    if getattr(exc, "kind", None) != "encrypted":
+        raise
+    ...  # ask for the password, then reopen with password=
+```
+
+The tag classifies the encryption gate and does not promise that a password
+unlocks the document: a malformed `/Encrypt` dictionary or an unsupported
+encryption revision reaches the same refusal. `pdf_security` reports whether
+the document can be read under the credentials supplied to that call (with
+`permissions is None` on an encrypted report flagging that no password can
+unlock it in this build), not whether another password will recover it. A wrong
+password is the
+separate "did not unlock" `ValueError` with no `.kind`, and an absent `.kind`
+means only "not classified by this gate". The seven raising standalone probes
+carry the same tag; the multi-format entries (`to_markdown`, `to_text`, and the
+generic `page_geometry`/`page_layout`/`page_tables`/`page_images`/
+`page_text_chars` probes) do not.
+
+`closed` is safe after `close()`, newly issued reads after close raise
+`ValueError("PdfDocument is closed")`, and the class is a context manager.
+`tors.documents.aio.AsyncPdfDocument` and
 `tors.documents.aio.open_pdf` are the awaitable twin and its async context
-manager.
+manager, and they raise the same tagged `ValueError` at `open`.
 
 The rules in brief:
 

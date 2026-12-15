@@ -129,8 +129,11 @@ class AsyncPdfDocument:
     (including via ``open_pdf``'s ``finally``) is safe because abandoned
     in-flight reads retain their own handle reference and finish cleanly,
     while newly issued reads after close raise
-    ``ValueError("PdfDocument is closed")``. See this module's docstring for
-    the thread-pool cost of abandoned reads.
+    ``ValueError("PdfDocument is closed")``. A locked document is refused at
+    ``open`` with ``.kind == "encrypted"`` on a plain ``ValueError``: that
+    classifies the encryption gate, not the recoverability of the document with
+    a password. See this module's docstring for the thread-pool cost of
+    abandoned reads.
     """
 
     __slots__ = ("_sync",)
@@ -151,7 +154,13 @@ class AsyncPdfDocument:
         backend: Backend | str = Backend.AUTO,
         max_bytes: int | None = None,
     ) -> AsyncPdfDocument:
-        """Open a PDF once for repeated reads, off the event loop."""
+        """Open a PDF once for repeated reads, off the event loop.
+
+        A locked PDF raises a plain ``ValueError`` with
+        ``.kind == "encrypted"`` (the encryption-gate classification, not a
+        promise that a password unlocks the document); a wrong password raises
+        one without ``.kind``.
+        """
         sync = await asyncio.to_thread(
             PdfDocument.open,
             path=path,
@@ -317,7 +326,9 @@ def open_pdf(
 
     ``async with open_pdf(path=...) as document:`` yields an
     :class:`AsyncPdfDocument` and always awaits ``aclose()`` on the way out,
-    including when the body raises. Spelled also
+    including when the body raises. A locked PDF is refused by the same door as
+    ``AsyncPdfDocument.open``: a plain ``ValueError`` with
+    ``.kind == "encrypted"``. Spelled also
     ``tors_documents.aio.open_pdf`` and ``tors.documents.aio.open_pdf``.
 
     This is the ``contextlib.asynccontextmanager`` over the private async
