@@ -563,7 +563,7 @@ fn the_message_structure_lane_meters_and_refuses_xlsx_only_cell_cap() {
         "{text}"
     );
 
-    // `max_cell_chars` serves xlsx only; on msg it refuses before engine work.
+    // `max_cell_chars` serves xlsx and ods; on msg it refuses before engine work.
     let err = document_structure(
         bytes,
         None,
@@ -574,7 +574,7 @@ fn the_message_structure_lane_meters_and_refuses_xlsx_only_cell_cap() {
     .unwrap_err();
     assert_eq!(
         err.to_string(),
-        "max_cell_chars serves xlsx only: the resolved format is msg"
+        "max_cell_chars serves xlsx and ods only: the resolved format is msg"
     );
 }
 

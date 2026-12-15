@@ -1,7 +1,7 @@
 //! The document-structure surface: the capability table that says which lane
 //! serves each format, the refusals it raises, the uniform entry points, and the
-//! HTML structure builder the HTML lane answers through. The DOCX, XLSX, and
-//! PPTX builders live in their own submodules.
+//! HTML structure builder the HTML lane answers through. The DOCX, XLSX, PPTX,
+//! and ODF builders live in their own submodules.
 
 use std::borrow::Cow;
 use std::io::Cursor;
@@ -13,6 +13,7 @@ use crate::zip_audit::is_ole_container;
 use super::DocumentError::Convert;
 use super::docx::structure_docx;
 use super::html::html_prepared;
+use super::odf::structure_odf;
 use super::pages::probe_resolved_kind;
 use super::pptx::structure_pptx;
 use super::xlsx::structure_xlsx;
@@ -20,8 +21,8 @@ use super::zip::audit_oxide_container;
 use super::{
     Backend, DEFAULT_ANYDOC_INPUT_LIMIT, DocumentError, Engine, HtmlAnnotation, HtmlGrid,
     HtmlGridCell, HtmlNode, HtmlStructure, Kind, MAX_STRUCTURE_ENTRIES, StructureOptions,
-    StructurePayload, StructureReport, backend_name, input_ceiling_refusal, resolve, resolved_name,
-    validate_structure_cell_cap,
+    StructurePayload, StructureReport, backend_name, ceiling_refusal, input_ceiling_refusal,
+    resolve, resolved_name, validate_structure_cell_cap,
 };
 use crate::zip_audit::ZipAuditLimits;
 
@@ -34,6 +35,9 @@ pub(super) enum StructureLane {
     Pptx,
     Html,
     Msg,
+    Odt,
+    Ods,
+    Odp,
 }
 
 /// The structure surface's format-level refusal template: "document_structure
@@ -63,7 +67,7 @@ const LEGACY_STRUCTURE_WHY: &str = "office_oxide reads {format} only through its
      converter-internal IR (no raw layer) — the converter's structure is a rendering \
      choice, not the document's";
 
-/// The ODF/rtf/epub/csv row: these formats convert fine (anydoc's
+/// The rtf/epub/csv row: these formats convert fine (anydoc's
 /// whole-document markdown), but nothing exposes a parse tree: no raw
 /// layer anywhere, and "the format converts fine" is stated so the
 /// refusal is never misread as "unreadable".
@@ -111,6 +115,18 @@ fn structure_anydoc_refusal(format: &str) -> DocumentError {
     ))
 }
 
+/// The anydoc capability refusal on the ODF rows: anydoc reads ODF for
+/// whole-document markdown conversion, so saying it cannot read the format
+/// would contradict conversion. Structure is served by this crate's own reader
+/// under `backend='auto'`.
+fn structure_odf_anydoc_refusal(format: &str) -> DocumentError {
+    DocumentError::Convert(format!(
+        "backend \"anydoc\" cannot serve document_structure for {format}: no structure \
+         surface for that backend (its ODF lane is whole-document markdown; ODF structure \
+         is served by this crate's own reader); use backend='auto' here"
+    ))
+}
+
 /// The structure capability table: the THIRD routing table, documented
 /// next to (never as a comment on) [`geometry_engine`]. Conversion routing
 /// answers "who converts best"; geometry "who can declare geometry at
@@ -125,6 +141,7 @@ fn structure_anydoc_refusal(format: &str) -> DocumentError {
 ///   the conversion lane's own parse — no second parser, no second
 ///   opinion).
 /// - msg: the crate's own MS-OXMSG reader ([`msg_impl::structure`]).
+/// - odt, ods, odp: the crate's own streaming `content.xml` reader.
 ///
 /// Every other kind is a format-level refusal ([`structure_refusal`]),
 /// fired for EVERY backend (anydoc included, before the backend check —
@@ -160,7 +177,7 @@ pub(super) fn structure_engine(
             let why = LEGACY_STRUCTURE_WHY.replace("{format}", format_name);
             Err(structure_refusal(format_name, &why))
         }
-        (Kind::Rtf | Kind::Odt | Kind::Ods | Kind::Odp | Kind::Epub | Kind::Csv, _) => {
+        (Kind::Rtf | Kind::Epub | Kind::Csv, _) => {
             let why = no_structure_surface_why(format_name);
             Err(structure_refusal(format_name, &why))
         }
@@ -179,6 +196,25 @@ pub(super) fn structure_engine(
             format: "msg",
             backend: backend_name(backend),
         }),
+        // The ODF lane is this crate's own streaming reader: `auto` serves it;
+        // `oxide` cannot read ODF at all (matching conversion's UnsupportedBackend),
+        // while `anydoc` reads ODF for markdown conversion only, so forcing it
+        // here is a capability refusal.
+        (Kind::Odt | Kind::Ods | Kind::Odp, Backend::Auto) => Ok(match kind {
+            Kind::Odt => StructureLane::Odt,
+            Kind::Ods => StructureLane::Ods,
+            Kind::Odp => StructureLane::Odp,
+            _ => unreachable!("the arm matches only the three ODF kinds"),
+        }),
+        (Kind::Odt | Kind::Ods | Kind::Odp, Backend::Oxide) => {
+            Err(DocumentError::UnsupportedBackend {
+                format: format_name,
+                backend: "oxide",
+            })
+        }
+        (Kind::Odt | Kind::Ods | Kind::Odp, Backend::Anydoc) => {
+            Err(structure_odf_anydoc_refusal(format_name))
+        }
         (Kind::Docx | Kind::Excel | Kind::Pptx, Backend::Anydoc) => {
             Err(structure_anydoc_refusal(format_name))
         }
@@ -242,10 +278,11 @@ pub fn probe_structure_capability_with_container(
 }
 
 /// The multi-format `document_structure` probe: one report whose resolved `format` discriminates and whose
-/// `payload` is exactly one of the five per-format structures — the
+/// `payload` is exactly one of the eight per-format structures — the
 /// docx heading/list/table/link surface from the office_oxide RAW layer,
 /// the xlsx sheets/cells/types surface from the same, the pptx
-/// slides/shapes/paragraphs/tables/notes/comments surface from the same,
+/// slides/shapes/paragraphs/tables/notes/comments surface from the same, the
+/// odt/ods/odp raw-element surfaces from this crate's streaming reader,
 /// the html heading/link/image/table surface from the conversion lane's own
 /// structure collector (one parse, no second opinion), and the msg
 /// MAPI metadata surface (sender, recipients, attachments, raw body parts)
@@ -268,20 +305,20 @@ pub fn probe_structure_capability_with_container(
 ///    capability refusal.
 /// 3. `max_bytes == 0` → `"max_bytes must be positive"`.
 /// 4. `max_cell_chars == 0` → `"max_cell_chars must be positive"`, and a
-///    `Some` cell cap on the docx, pptx, html, or msg rows → a refusal naming the
-///    xlsx-only knob (never silently ignored).
-/// 5. the engine doors — the office legs' audit + input ceiling (the
-///    same 32 MiB default, the same message shape, as
-///    [`crate::documents_impl::page_geometry`]'s office leg) and the html leg's input ceiling
-///    (the conversion lane's ~23× figure is a LOWER bound for the
-///    structure lane, which also holds the node array; 32 MiB kept, so
+///    `Some` cell cap on the docx, pptx, odt, odp, html, or msg rows → a refusal
+///    naming the xlsx/ods knob (never silently ignored).
+/// 5. the engine doors: the office and ODF legs' container audit and input
+///    ceiling (the same 32 MiB default, the same message shape, as
+///    [`crate::documents_impl::page_geometry`]'s office leg) and the html leg's
+///    input ceiling (the conversion lane's ~23x figure is a LOWER bound for
+///    the structure lane, which also holds the node array; 32 MiB kept, so
 ///    labeled).
 ///
 /// There is no `password` on [`StructureOptions`]: no served format
 /// accepts one, so the Rust seam cannot be handed one at all.
 ///
 /// Per-format payload laws live on the payload structs
-/// ([`crate::documents_impl::DocxStructure`]/[`crate::documents_impl::XlsxStructure`]/[`crate::documents_impl::PptxStructure`]/[`HtmlStructure`]/[`msg_impl::MsgStructure`])
+/// ([`crate::documents_impl::DocxStructure`]/[`crate::documents_impl::XlsxStructure`]/[`crate::documents_impl::PptxStructure`]/[`crate::documents_impl::OdtStructure`]/[`crate::documents_impl::OdsStructure`]/[`crate::documents_impl::OdpStructure`]/[`HtmlStructure`]/[`msg_impl::MsgStructure`])
 /// and their entries; the surface-wide laws: entries carry container anchors,
 /// never boxes (no coordinates anywhere); loss is reported
 /// (`unreadable_parts`/`unreadable_sheets`), never skipped silently; and
@@ -300,8 +337,8 @@ pub fn document_structure(
 
 /// [`document_structure`], borrowing the caller's buffer: the structure
 /// surface's binding entry, with [`to_markdown_with_cow`]'s copy contract.
-/// Only the office legs need an owned container; the HTML and `.msg` legs
-/// read the caller's bytes in place.
+/// Only the OOXML office legs need an owned container; the HTML, `.msg`, and
+/// ODF legs read the caller's bytes in place.
 #[doc(hidden)]
 pub fn document_structure_cow(
     bytes: Cow<'_, [u8]>,
@@ -402,6 +439,21 @@ pub fn document_structure_cow(
             StructurePayload::Msg(Arc::new(
                 msg_impl::structure(&bytes).map_err(|err| Convert(format!("msg: {err}")))?,
             ))
+        }
+        StructureLane::Odt | StructureLane::Ods | StructureLane::Odp => {
+            // The ODF leg materializes content.xml out of the container and
+            // walks it: the same input ceiling and message shape as every
+            // other amplifying lane.
+            let limit = options.max_bytes.unwrap_or(DEFAULT_ANYDOC_INPUT_LIMIT);
+            if bytes.len() > limit {
+                return Err(ceiling_refusal(
+                    "odf",
+                    "the ODF reader materializes content.xml from the container into resident memory",
+                    bytes.len(),
+                    limit,
+                ));
+            }
+            structure_odf(&bytes, kind, options.max_cell_chars)?
         }
     };
     Ok(StructureReport {

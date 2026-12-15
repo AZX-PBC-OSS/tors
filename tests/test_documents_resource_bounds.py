@@ -76,13 +76,22 @@ from tors_documents import (
 )
 
 from documents import (
+    _ODT_DRAW,
+    _ODT_OFFICE,
+    _ODT_TABLE,
+    _ODT_TEXT,
     ENGINES_CORPUS,
+    _odf_bytes,
+    _odf_content,
     generate_docx_blocks,
     generate_docx_shared_leaves,
     generate_html_nodes,
     generate_html_shared_leaves,
     generate_msg_structure,
     generate_msg_with_attachment,
+    generate_odp_slides,
+    generate_ods_sheets,
+    generate_odt_blocks,
     generate_pdf_layout_gradient_images,
     generate_pdf_pages,
     generate_pptx_shared_leaves,
@@ -1861,6 +1870,141 @@ class TestRetainedLeafOutlivesItsParent:
         assert retained == _SHARED_VIEW_CYCLES, report
 
 
+class TestOdfStreamingBounds:
+    """Streaming ODF bounds: functional assertions run unconditionally on every
+    platform, while peak-RSS ceilings are gated on Linux procfs ``VmHWM`` via
+    ``_hwm_kb``."""
+
+    def test_space_run_row_stages_only_the_admitted_prefix(
+        self, tmp_path: Path
+    ) -> None:
+        """Cells waiting in one row share the reader's live text budget."""
+        cell = '<table:table-cell><text:p><text:s text:c="33554432"/></text:p></table:table-cell>'
+        content = _odf_content(
+            f'xmlns:office="{_ODT_OFFICE}" xmlns:text="{_ODT_TEXT}"'
+            f' xmlns:table="{_ODT_TABLE}"',
+            f'<office:spreadsheet><table:table table:name="units"><table:table-row>'
+            f"{cell * 8}</table:table-row></table:table></office:spreadsheet>",
+        )
+        path = tmp_path / "space-runs.ods"
+        path.write_bytes(
+            _odf_bytes(
+                "application/vnd.oasis.opendocument.spreadsheet",
+                [("content.xml", content.encode())],
+            )
+        )
+        child = (
+            peak_rss.CHILD_PEAK_KIB
+            + """
+import sys
+from tors_documents import document_structure
+
+payload = document_structure(sys.argv[1]).payload
+assert len(payload.sheets[0].cells) == 1
+assert payload.entries_truncated and payload.text_truncated
+peak, source = _peak_kib()
+print(f"hwm={peak} kB source={source}")
+"""
+        )
+        done = _run_subprocess(child, str(path), timeout=60.0)
+        report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+        assert done.returncode not in _KILLED_RCS, report
+        assert done.returncode == 0, report
+        peak = _hwm_kb(done.stdout)
+        assert peak < 256 * 1024, (
+            f"eight 32 MiB space runs peaked at {peak} KiB; "
+            f"only the first admitted cell should stay live:\n{report}"
+        )
+
+    def test_empty_filler_row_of_one_point_five_million_cells_stays_bounded(
+        self, tmp_path: Path
+    ) -> None:
+        """1.5M unpopulated filler cells in one row collapse into column-offset
+        arithmetic instead of staging 1.5M cell templates."""
+        content = _odf_content(
+            f'xmlns:office="{_ODT_OFFICE}" xmlns:text="{_ODT_TEXT}"'
+            f' xmlns:table="{_ODT_TABLE}"',
+            '<office:spreadsheet><table:table table:name="filler"><table:table-row>'
+            + ("<table:table-cell/>" * 1_500_000)
+            + "</table:table-row><table:table-row>"
+            '<table:table-cell office:value-type="string"><text:p>after</text:p></table:table-cell>'
+            "</table:table-row></table:table></office:spreadsheet>",
+        )
+        path = tmp_path / "empty-filler-row.ods"
+        path.write_bytes(
+            _odf_bytes(
+                "application/vnd.oasis.opendocument.spreadsheet",
+                [("content.xml", content.encode())],
+            )
+        )
+        child = (
+            peak_rss.CHILD_PEAK_KIB
+            + """
+import sys
+from tors_documents import document_structure
+
+payload = document_structure(sys.argv[1]).payload
+assert not payload.entries_truncated and not payload.text_truncated
+sheet = payload.sheets[0]
+assert (sheet.rows, sheet.cols) == (2, 1)
+assert [(c.row, c.col, c.text) for c in sheet.cells] == [(1, 0, "after")]
+peak, source = _peak_kib()
+print(f"hwm={peak} kB source={source}")
+"""
+        )
+        done = _run_subprocess(child, str(path), timeout=60.0)
+        report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+        assert done.returncode not in _KILLED_RCS, report
+        assert done.returncode == 0, report
+        peak = _hwm_kb(done.stdout)
+        assert peak < 192 * 1024, (
+            f"1.5M empty filler cells peaked at {peak} KiB; "
+            f"empty cells should stage zero templates:\n{report}"
+        )
+
+    def test_one_point_nine_nine_million_inline_images_stay_bounded(
+        self, tmp_path: Path
+    ) -> None:
+        """1.99M inline images in one paragraph drop staging once the entry
+        budget is exceeded instead of materializing all 1.99M objects."""
+        content = _odf_content(
+            f'xmlns:office="{_ODT_OFFICE}" xmlns:text="{_ODT_TEXT}"'
+            f' xmlns:draw="{_ODT_DRAW}" xmlns:xlink="http://www.w3.org/1999/xlink"',
+            "<office:text><text:p>"
+            + ('<draw:image xlink:href="a"/>' * 1_990_000)
+            + "</text:p></office:text>",
+        )
+        path = tmp_path / "inline-images.odt"
+        path.write_bytes(
+            _odf_bytes(
+                "application/vnd.oasis.opendocument.text",
+                [("content.xml", content.encode())],
+            )
+        )
+        child = (
+            peak_rss.CHILD_PEAK_KIB
+            + """
+import sys
+from tors_documents import document_structure
+
+payload = document_structure(sys.argv[1]).payload
+assert payload.blocks == []
+assert payload.entries_truncated and not payload.text_truncated
+peak, source = _peak_kib()
+print(f"hwm={peak} kB source={source}")
+"""
+        )
+        done = _run_subprocess(child, str(path), timeout=60.0)
+        report = f"rc={done.returncode}\n{done.stdout}\n{done.stderr}"
+        assert done.returncode not in _KILLED_RCS, report
+        assert done.returncode == 0, report
+        peak = _hwm_kb(done.stdout)
+        assert peak < 256 * 1024, (
+            f"1.99M inline images peaked at {peak} KiB; "
+            f"staging should stop at the entry cap and free early:\n{report}"
+        )
+
+
 class TestReprStaysBounded:
     """``repr`` returns a shape preview, so the Python string it allocates stays
     bounded however many entries the payload carries. The owning suites pin the
@@ -1878,15 +2022,20 @@ class TestReprStaysBounded:
         assert sys.getsizeof(rendered) < 1_000, sys.getsizeof(rendered)
 
     def test_large_structure_reprs_allocate_only_the_preview(self) -> None:
-        """A 2,000-block docx, a 2,000-node html tree, and a 2,000-shape pptx
-        slide repr in bounded space with exact remainder counts, and a long
-        pptx paragraph reprs as a bounded preview."""
+        """A 2,000-entry docx, html, odt, ods, and odp payload and a
+        2,000-shape pptx slide repr in bounded space with exact remainder
+        counts, and a long pptx paragraph reprs as a bounded preview."""
         docx = document_structure(data=generate_docx_blocks(2000)).payload
         html = document_structure(data=generate_html_nodes(2000)).payload
         pptx = document_structure(data=generate_pptx_shared_leaves(1999, "brief")).payload
+        odt = document_structure(data=generate_odt_blocks(2000)).payload
+        ods = document_structure(data=generate_ods_sheets(2000)).payload
+        odp = document_structure(data=generate_odp_slides(2000)).payload
         assert len(docx.blocks) == 2000 and len(html.nodes) == 2000
         assert len(pptx.slides) == 1 and len(pptx.slides[0].shapes) == 2000
-        for payload in (docx, html):
+        assert len(odt.blocks) == 2000 and len(ods.sheets) == 2000
+        assert len(odp.slides) == 2000
+        for payload in (docx, html, odt, ods, odp):
             rendered = repr(payload)
             assert ", … 1997 more]" in rendered, rendered
             assert sys.getsizeof(rendered) < 20_000, sys.getsizeof(rendered)

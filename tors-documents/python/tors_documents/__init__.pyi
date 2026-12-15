@@ -1676,8 +1676,17 @@ class DocumentStructure:
     @property
     def payload(
         self,
-    ) -> DocxStructure | XlsxStructure | PptxStructure | HtmlStructure | MsgStructure:
-        """The per-format structure: exactly one of the five payload
+    ) -> (
+        DocxStructure
+        | XlsxStructure
+        | PptxStructure
+        | OdtStructure
+        | OdsStructure
+        | OdpStructure
+        | HtmlStructure
+        | MsgStructure
+    ):
+        """The per-format structure: exactly one of the eight payload
         classes by construction. A fresh native object per access,
         structurally equal to its siblings."""
 
@@ -2126,6 +2135,230 @@ class PptxComment:
     @property
     def text(self) -> str:
         """The comment body text."""
+
+class OdtStructure:
+    """The odt payload: the text body's blocks in document order plus the
+    note and comment bodies the body carries, from this crate's own streaming
+    ``content.xml`` reader. ``==`` is structural (all seven fields)."""
+    @property
+    def blocks(self) -> list[OdfBlock]:
+        """The body's blocks, document order (headings, paragraphs, list
+        containers and their items, tables, frames, and groups)."""
+    @property
+    def footnotes(self) -> list[OdfBlock]:
+        """The footnote bodies, reference order."""
+    @property
+    def endnotes(self) -> list[OdfBlock]:
+        """The endnote bodies, reference order."""
+    @property
+    def comments(self) -> list[OdfBlock]:
+        """The ``office:annotation`` bodies, document order."""
+    @property
+    def unreadable_parts(self) -> list[str]:
+        """Parts that could not be used: a corrupt, unreadable, or over-cap
+        (> 2 MiB) ``META-INF/manifest.xml`` (recorded without inspecting its
+        declarations only when the plaintext ``content.xml`` parsed cleanly;
+        a readable manifest within the 2 MiB cap declaring
+        ``manifest:encryption-data`` refuses fail-closed). Capped at 32,768
+        scalar values per entry and 100 entries."""
+    @property
+    def entries_truncated(self) -> bool:
+        """True when the entry budget or cumulative text budget stopped the
+        build, a populated cell was omitted past the 1,048,576 grid clamp, or
+        a part was omitted past the unreadable-parts report cap. Never a
+        refusal."""
+    @property
+    def text_truncated(self) -> bool:
+        """True when the cumulative 64 MiB text budget omitted an entry, or a
+        bounded metadata field was capped at 32,768 scalar values."""
+
+class OdsStructure:
+    """The ods payload: the spreadsheet's sheets in document order, from the
+    same streaming reader. ``==`` is structural (all four fields)."""
+    @property
+    def sheets(self) -> list[OdfTable]:
+        """The sheets (``table:table``), document order."""
+    @property
+    def unreadable_parts(self) -> list[str]:
+        """Parts that could not be used (the same report-the-loss law as
+        ``OdtStructure.unreadable_parts``)."""
+    @property
+    def entries_truncated(self) -> bool:
+        """True when the entry budget or cumulative text budget stopped the
+        build."""
+    @property
+    def text_truncated(self) -> bool:
+        """True when the cumulative text budget omitted an entry, or a bounded
+        metadata field or cell value was capped."""
+
+class OdpStructure:
+    """The odp payload: the presentation's pages in document order, from the
+    same streaming reader. ``==`` is structural (all four fields)."""
+    @property
+    def slides(self) -> list[OdpSlide]:
+        """The slides (``draw:page``), document order."""
+    @property
+    def unreadable_parts(self) -> list[str]:
+        """Parts that could not be used (the same report-the-loss law as
+        ``OdtStructure.unreadable_parts``)."""
+    @property
+    def entries_truncated(self) -> bool:
+        """True when the entry budget or cumulative text budget stopped the
+        build."""
+    @property
+    def text_truncated(self) -> bool:
+        """True when the cumulative text budget omitted an entry, or a bounded
+        metadata field was capped."""
+
+class OdpSlide:
+    """One odp slide; ``==`` is structural (all five fields)."""
+    @property
+    def index(self) -> int:
+        """0-based document order (the container anchor)."""
+    @property
+    def name(self) -> str | None:
+        """The ``draw:name`` attribute; ``None`` when the page declares
+        none."""
+    @property
+    def blocks(self) -> list[OdfBlock]:
+        """The slide's frames, text paragraphs, tables, and groups in
+        document order."""
+    @property
+    def notes(self) -> list[OdfBlock]:
+        """The ``presentation:notes`` bodies, frame by frame; ``[]`` when the
+        page carries no notes."""
+    @property
+    def comments(self) -> list[OdfBlock]:
+        """The ``office:annotation`` bodies attached to the slide."""
+
+class OdfBlock:
+    """One ODF block: a raw ODF element and the content it carries;
+    ``==`` is structural (all seven fields)."""
+    @property
+    def kind(self) -> str:
+        """``"heading" | "paragraph" | "list" | "list_item" | "table" |
+        "frame" | "group"``, from the raw element."""
+    @property
+    def text(self) -> str:
+        """The block's visible text (inline runs joined, ``text:s`` space
+        runs expanded within the cumulative budget); ``""`` for list
+        containers, groups, and table blocks (the cells carry their text)."""
+    @property
+    def level(self) -> int | None:
+        """Headings: the declared ``text:outline-level``. Lists and list
+        items: the 0-based nesting depth."""
+    @property
+    def style_name(self) -> str | None:
+        """The raw ``text:style-name`` / ``draw:style-name``."""
+    @property
+    def table(self) -> OdfTable | None:
+        """``kind == "table"`` only: the grid."""
+    @property
+    def links(self) -> list[OdfLink]:
+        """The block's hyperlinks (``text:a``), document order. On ODT/ODP
+        ``"table"`` blocks, hyperlinks from table cells attach here in
+        row-major order."""
+    @property
+    def images(self) -> list[OdfImage]:
+        """The block's image references, document order (metadata only). On
+        ODT/ODP ``"table"`` blocks, inline images from table cells attach here
+        in row-major order."""
+
+class OdfTable:
+    """One ODF table or spreadsheet sheet; ``==`` is structural (all five
+    fields)."""
+    @property
+    def name(self) -> str | None:
+        """The declared ``table:name``."""
+    @property
+    def rows(self) -> int:
+        """The populated grid's row extent: one past the last row holding a
+        non-empty or covered cell, clamped at 1,048,576 and never grown by
+        trailing empty filler repeats."""
+    @property
+    def cols(self) -> int:
+        """The populated grid's column extent (the same law)."""
+    @property
+    def header_rows(self) -> int:
+        """The number of grid rows declared inside
+        ``table:table-header-rows``."""
+    @property
+    def cells(self) -> list[OdfCell]:
+        """The populated cells, row-major; empty filler cells are not
+        emitted, and a covered cell is emitted with ``covered=True``."""
+
+class OdfCell:
+    """One ODF table cell; ``==`` is structural (all ten fields). On ODT/ODP
+    tables, hyperlinks and inline images from cells attach to the owning
+    ``"table"`` ``OdfBlock`` in row-major order; ODS sheets report values,
+    text, and formulas only."""
+    @property
+    def row(self) -> int:
+        """0-based row."""
+    @property
+    def col(self) -> int:
+        """0-based starting column (span accumulation)."""
+    @property
+    def value(self) -> bool | float | str | None:
+        """The cell's typed value, as the file states it
+        (``office:value-type``); text is bounded at the per-field cap (on ODS
+        ``max_cell_chars``) and ``value_truncated`` says whether it was cut.
+        ODS ``date`` and ``time`` values are declared typed strings (``str``),
+        so unlike xlsx decoded temporals they are capped by ``max_cell_chars``
+        and set ``value_truncated``."""
+    @property
+    def text(self) -> str:
+        """The cell's visible text: its paragraphs joined, one per line."""
+    @property
+    def formula(self) -> str | None:
+        """The declared ``table:formula``, verbatim (``of:=`` prefix
+        included)."""
+    @property
+    def row_span(self) -> int:
+        """The declared ``table:number-rows-spanned`` (1 when undeclared),
+        clamped to the 1,048,576 grid ceiling."""
+    @property
+    def col_span(self) -> int:
+        """The declared ``table:number-columns-spanned`` (1 when
+        undeclared), clamped to the 1,048,576 grid ceiling."""
+    @property
+    def covered(self) -> bool:
+        """True for a ``table:covered-table-cell`` (a real cell the file
+        carries inside a span; reported, never hidden)."""
+    @property
+    def value_truncated(self) -> bool:
+        """True when this cell's value text was capped at the per-field
+        limit."""
+    @property
+    def formula_truncated(self) -> bool:
+        """True when this cell's formula text was capped at the per-field
+        limit."""
+
+class OdfLink:
+    """One ODF hyperlink (``text:a``); ``==`` is structural (all three
+    fields)."""
+    @property
+    def text(self) -> str:
+        """The linked runs' text, bounded by the cumulative text budget."""
+    @property
+    def href(self) -> str | None:
+        """The ``xlink:href`` target."""
+    @property
+    def title(self) -> str | None:
+        """The ``xlink:title`` hover text."""
+
+class OdfImage:
+    """One ODF image reference (bytes never cross this surface); ``==`` is
+    structural (all three fields)."""
+    @property
+    def href(self) -> str | None:
+        """The ``xlink:href`` target (a package path or an external URL)."""
+    @property
+    def name(self) -> str | None:
+        """The enclosing frame's ``draw:name``."""
+    @property
+    def alt_text(self) -> str | None:
+        """The accessibility text (``svg:title``, then ``svg:desc``)."""
 
 class XlsxStructure:
     """The xlsx payload: the worksheets (kind-filtered from the raw
@@ -2642,6 +2875,7 @@ def document_structure(
     """The structure surface: one report whose
     ``format`` discriminates and whose ``payload`` is exactly one of
     :class:`DocxStructure` / :class:`XlsxStructure` / :class:`PptxStructure`
+    / :class:`OdtStructure` / :class:`OdsStructure` / :class:`OdpStructure`
     / :class:`HtmlStructure` / :class:`MsgStructure`
     (isinstance narrowing). docx: the raw layer's blocks (headings via the
     ladder — ``level`` clamped 1..=6 plus the raw ``outline_level`` —
@@ -2659,7 +2893,14 @@ def document_structure(
     (``shape | picture | group | table | graphic | connector | ole_object``),
     paragraphs with declared bullets and joined hyperlinks, tables with spans
     and merge flags, metadata-only pictures, speaker notes, comments with
-    resolved authors, ``has_macros``, and ``unreadable_parts``; html: the
+    resolved authors, ``has_macros``, and ``unreadable_parts``; odt: the
+    crate's own streaming ``content.xml`` reader (headings, paragraphs,
+    list containers and items, tables, frames, groups, footnote/endnote/
+    comment bodies, hyperlinks, metadata-only image references); ods: the
+    same reader's sheets (typed values, formulas, spans, covered cells,
+    header rows, and a grid extent that trailing empty filler repeats never
+    grow); odp: the same reader's pages (frames as blocks, speaker notes,
+    comments); html: the
     conversion lane's own parse with the structure collector on (the nine
     reachable node kinds, heading id attributes, link annotations with byte
     ranges, table grids with spans/header flags) — the conversion output
@@ -2667,7 +2908,7 @@ def document_structure(
     SMTP over X.500 spellings, envelope fields, sent/received kept apart,
     every body part raw, metadata-only attachments, ``unreadable_parts``).
     Entries carry container anchors, never boxes. Every refused format (pdf,
-    doc/xls/ppt, rtf/odt/ods/odp/epub/csv) refuses on EVERY backend
+    doc/xls/ppt, rtf/epub/csv) refuses on EVERY backend
     with a format-level ValueError fired before the authoritative
     whole-document read (pdf's answer is already page_layout/page_tables;
     a ZIP whose outer directory lies past the prefix resolves that bounded
@@ -2675,31 +2916,43 @@ def document_structure(
     does not resolve there defers the refusal to the full read; "no structure surface", never
     "unreadable");
     the served office rows refuse ``"anydoc"`` as a
-    capability; html's and msg's forced backends are conversion's own
+    capability; odt/ods/odp are served by this crate's own reader on
+    ``backend="auto"`` only (``backend="oxide"`` is conversion's
+    UnsupportedBackend refusal because office_oxide cannot read ODF, while
+    ``backend="anydoc"`` is a capability refusal because anydoc's ODF lane is
+    whole-document markdown only); html's and msg's forced backends are
+    conversion's own
     UnsupportedBackend pair; an OLE container under the Excel kind
     refuses with the legacy-xls-or-encrypted-xlsx union message.
     ``format=`` is trusted and never re-sniffed (``sniff()`` is the
     fix-it). There is NO ``password=``: no served format accepts one. An
     explicit ``max_bytes=`` binds before the read; ``None`` keeps the
-    32 MiB default ceiling on every served row; the office/html 200,000-entry
+    32 MiB default ceiling on every served row; the office/ODF/html 200,000-entry
     payload cap (shared across metadata entries and cells on xlsx, across
     blocks/tables/cells/links/images/breaks/notes/unreadable parts on docx,
     across slides/shapes/paragraphs/tables/cells/links/images/notes/comments/unreadable
-    parts on pptx, and across nodes/grid-cells on html) and the 64 MiB
-    cumulative emitted-text budget on docx/xlsx/pptx truncate with
-    ``entries_truncated`` / ``text_truncated``, never refusing; msg has its
+    parts on pptx, across blocks/notes/comments/tables/cells/links/images on
+    odt/odp and sheets/cells on ods, and across nodes/grid-cells on html) and
+    the 64 MiB cumulative emitted-text budget on docx/xlsx/pptx/odt/ods/odp
+    truncate with ``entries_truncated`` / ``text_truncated``, never refusing; msg has its
     own caps of 2,048 recipients, 2,048 attachments, and 32 unreadable-part
     records.
     ``max_cell_chars=`` bounds each emitted file-controlled variable-length
-    xlsx text field (worksheet names, declared dimensions, worksheet damage
-    notices, merged-cell ranges, chartsheet, unreadable-sheet, and
+    xlsx text field (worksheet names, declared dimensions, worksheet
+    damage notices, merged-cell ranges, chartsheet, unreadable-sheet, and
     unreadable-part names, defined names, hyperlinks, comments, cell values,
-    and formulas) in Unicode scalar values (``None`` applies the 32,768
-    default), and all file-controlled variable-length text across the payload
+    and formulas), and on ods each typed string cell value (including ``date``
+    and ``time`` values, which are declared typed strings) and formula,
+    in Unicode scalar values (``None`` applies the 32,768
+    default; on xlsx, decoded ISO-8601 temporal values are bounded by
+    construction and never cut, whereas ods ``date``/``time`` values are typed
+    strings and are capped by ``max_cell_chars``, setting ``value_truncated``),
+    and all file-controlled variable-length text across the payload
     (including per-cell ``number_format`` strings) also stays inside the 64 MiB
     cumulative emitted-text budget; capped items report their truncation
     flag and either bound sets ``text_truncated`` on the payload. A
-    non-``None`` cap on docx/pptx/html/msg is a ``ValueError``. A number-format
+    non-``None`` cap on docx/pptx/odt/odp/html/msg is a ``ValueError``. A
+    number-format
     code past 255 scalar values is omitted, reported on
     ``number_format_omitted``. The whole read+resolve+structure pass runs
     GIL-free."""

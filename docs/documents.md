@@ -1061,7 +1061,8 @@ chars; the whole-span box is the span's own, never the union.
 
 `document_structure` is the third capability table's surface: one report
 whose resolved `format` discriminates and whose `payload` is exactly one of
-`DocxStructure` / `XlsxStructure` / `PptxStructure` / `HtmlStructure` /
+`DocxStructure` / `XlsxStructure` / `PptxStructure` / `OdtStructure` /
+`OdsStructure` / `OdpStructure` / `HtmlStructure` /
 `MsgStructure` (narrow
 with `isinstance(report.payload, ...)`). It answers a different question from
 everything above — not "how do I render this document" and not "where is
@@ -1074,11 +1075,14 @@ values, sheet bounds) as their own engines see it.
 | docx (incl. `docm`) | `DocxStructure` — blocks, sections, tables, links, images, `has_macros` | office_oxide (raw layer, `as_docx`) | the ladder's convention rung is a markdown superset (below) |
 | xlsx (incl. `xlsm`, ZIP) | `XlsxStructure` — sheets, used ranges, typed cells, formulas, merges, defined names | office_oxide (raw layer, `as_xlsx`) | hidden and macro sheets served; chart/dialog tabs named in `chartsheets` |
 | pptx (incl. `ppsx`) | `PptxStructure` — slides, flattened shapes, paragraphs, tables, notes, comments, picture metadata | office_oxide (raw layer, `as_pptx`) | shape geometry is `page_geometry`'s answer; image bytes never cross the surface; `ppsx` resolves as `pptx` and is served identically on both lanes |
+| odt | `OdtStructure` — blocks, footnote/endnote/comment bodies, tables, links, image metadata | this crate's streaming `content.xml` reader | served on `backend="auto"` only (the reader is the crate's own, like `.msg`); extracts `content.xml`, never exposes `styles.xml` or media bytes |
+| ods | `OdsStructure` — sheets, typed cell values, formulas, spans, covered cells, header rows | the same reader | `max_cell_chars` caps typed string values (including `date`/`time` strings) and formulas; trailing empty filler repeats never grow the grid |
+| odp | `OdpStructure` — slides, frame blocks, speaker notes, comments | the same reader | served on `backend="auto"` only; frames carry text-box prose, never shape geometry |
 | html / htm / xhtml | `HtmlStructure` — the node array (the nine kinds), link annotations, table grids | html-to-markdown-rs (the conversion lane's own parse + structure collector) | the conversion output is discarded; the surface returns structure only |
 | msg | `MsgStructure` — sender, To/Cc/Bcc, envelope fields, raw body parts, metadata-only attachments | the crate's own MS-OXMSG reader | SMTP preferred over X.500; `body_html` is `None` for an MS-OXRTFEX `\fromhtml1` message (v1 does not de-encapsulate it) |
 | pdf | refused | — | PDF's structure answer is already two surfaces: `page_layout` + `page_tables` |
 | doc / xls / ppt | refused | — | office_oxide's converter-internal IR is not a raw layer (the converter's structure is a rendering choice) |
-| rtf / odt / ods / odp / epub / csv | refused | — | no parse tree anywhere; the format converts fine ("no structure surface", never "unreadable") |
+| rtf / epub / csv | refused | — | no parse tree anywhere; the format converts fine ("no structure surface", never "unreadable") |
 
 The refusal families, in order: every refused format refuses on EVERY
 backend with a format-level `ValueError` ("document_structure cannot serve
@@ -1104,7 +1108,11 @@ tail-window read on the same handle) — with the
 file's fstat taken after the open. The authoritative resolve on the full
 bytes stays in the read's own detach. The served office
 rows refuse `backend="anydoc"` as a capability (its office lane is
-whole-document markdown; the raw layers are office_oxide's). html's and
+whole-document markdown; the raw layers are office_oxide's). odt/ods/odp
+are served by this crate's own streaming reader on `backend="auto"` only:
+`backend="oxide"` is conversion's `UnsupportedBackend` refusal (office_oxide
+cannot read ODF), while `backend="anydoc"` is a capability refusal because
+anydoc's ODF lane serves whole-document markdown only. html's and
 msg's forced backends are conversion's own `UnsupportedBackend` pair,
 byte-identical. An
 OLE container under the Excel kind refuses with the union message — it is a
@@ -1120,10 +1128,17 @@ The surface-wide laws:
   `page_geometry`/`page_tables`/`page_layout`.
 - **Loss is reported, never skipped.** `DocxStructure.unreadable_parts`,
   `PptxStructure.unreadable_parts`, `PptxSlide.damage`,
+  `OdtStructure.unreadable_parts`, `OdsStructure.unreadable_parts`,
+  `OdpStructure.unreadable_parts`,
   `XlsxStructure.unreadable_sheets`, `XlsxStructure.unreadable_parts`, and
   `XlsxSheet.damage` carry the raw layers' own cannot-parse and salvage
   records (capped at `max_cell_chars` on XLSX, and at 32,768 scalar values
-  per entry with a 100-entry list on DOCX/PPTX); the intact parts are served.
+  per entry with a 100-entry list on DOCX/PPTX/ODF); the intact parts are served.
+  An ODF package's corrupt, unreadable, or over-cap (> 2 MiB)
+  `META-INF/manifest.xml` is reported there without inspecting its declarations
+  only when the plaintext `content.xml` parsed cleanly; a readable manifest
+  (within the 2 MiB cap) declaring `manifest:encryption-data` refuses the call
+  fail-closed rather than reporting a loss.
   In particular, when a workbook's `xl/styles.xml` is malformed and fails to
   parse, numeric date serials cannot be decoded and stay ordinary `"number"`
   cells, and `"xl/styles.xml"` is recorded in
@@ -1138,15 +1153,16 @@ The surface-wide laws:
   at 32; a resource-safety refusal fails the msg
   call instead of truncating, and its own list caps (2,048 recipients,
   2,048 attachments) raise `entries_truncated`.
-- **The office/html entry cap, truncate-with-marker.** `MAX_STRUCTURE_ENTRIES`
-  (200,000) bounds the DOCX/XLSX/PPTX/HTML entry lists in document order as
+- **The office/ODF/html entry cap, truncate-with-marker.** `MAX_STRUCTURE_ENTRIES`
+  (200,000) bounds the DOCX/XLSX/PPTX/ODF/HTML entry lists in document order as
   ONE running budget that counts every materialized entry OBJECT: docx
   blocks, nested tables, table cells, links, images, section breaks, and
   reported footnote/endnote/comment counts; xlsx metadata entries
   (worksheets, chartsheets, unreadable sheets, unreadable parts, defined
   names, merged cells, hyperlinks, comments) AND cells; pptx slides,
   shapes, paragraphs, tables, cells, links, images, comments, notes, and
-  unreadable parts; html nodes AND
+  unreadable parts; ODF blocks, tables and their cells, links, images,
+  note/comment bodies, sheets, slides, and unreadable parts; html nodes AND
   the grid cells inside a table node — every emitted entry spends 1 from
   the same 200,000-entry cap. The walk stops building at zero remaining:
   the kept prefix stays in document order (parents-before-children holds
@@ -1157,30 +1173,37 @@ The surface-wide laws:
   metadata counts stay bounded), and `entries_truncated: true` marks the
   affected payload (and `XlsxSheet.comments_truncated: true` marks a
   sheet whose comment list stopped early). Entry-cap truncation alone
-  does not set `XlsxStructure.text_truncated`. It bounds PAYLOAD
-  MARSHALLING, not the parse — the engine has already materialized
-  everything by the time the cap applies — and it never refuses. The msg
+  does not set `XlsxStructure.text_truncated`. On the engine-backed rows it
+  bounds payload marshalling after the parse; the ODF reader also applies the
+  budget to its live text accumulators during the walk. It never refuses. The msg
   row's caps are its own (2,048 recipients, 2,048 attachments, 32
   `unreadable_parts`; see the loss law above).
-- **One text budget, truncate-with-marker.** Every DOCX, XLSX, and PPTX payload
+- **One text budget, truncate-with-marker.** Every DOCX, XLSX, PPTX, and
+  ODF payload
   keeps its emitted UTF-8 text inside `MAX_STRUCTURE_TEXT_BYTES` (64 MiB — twice the
   default 32 MiB input ceiling) of cumulatively emitted text, and its
   bounded metadata fields (names, style ids, hrefs, anchors, tooltips, alt
   text, markers, unreadable-part names, damage notices) inside a
   32,768-scalar-value per-field cap. Prose — `DocxBlock.text`,
-  `DocxCell.text`, `PptxParagraph.text`, `PptxCell.text`, the
-  `DocxLink.text`/`PptxLink.text` runs they carry, and a slide
+  `DocxCell.text`, `PptxParagraph.text`, `PptxCell.text`,
+  `OdfBlock.text`, `OdfCell.text`, the
+  `DocxLink.text`/`PptxLink.text`/`OdfLink.text` runs they carry, and a slide
   comment's body — is bounded by
   the cumulative budget alone: a legitimate long paragraph is never chopped,
   while an entry whose text does not fit is omitted whole and sets BOTH
-  `text_truncated` and `entries_truncated`. XLSX text is additionally
+  `text_truncated` and `entries_truncated`. An ODF `<text:s text:c="…">`
+  space run is expanded through the same budget, so a declared repeat can
+  never size the accumulator. XLSX and ODS text is additionally
   bounded on the payload side. `max_cell_chars` caps every file-controlled
-  variable-length XLSX text field in Unicode scalar values on UTF-8
-  codepoint boundaries with no ellipsis (`None` applies
-  `DEFAULT_XLSX_CELL_CHARS`, 32,768 — one above Excel's documented
-  32,767-character in-cell limit; a positive `int` overrides it; decoded
+  variable-length XLSX text field, and each ODS typed string value (including
+  `date` and `time` strings) and formula,
+  in Unicode scalar values on UTF-8 codepoint boundaries with no ellipsis (`None` applies
+  `DEFAULT_XLSX_CELL_CHARS`, 32,768, one above Excel's documented
+  32,767-character in-cell limit; a positive `int` overrides it; on XLSX, decoded
   ISO-8601 temporal values are bounded by construction and are never cut,
-  and `number_format` codes keep their own 255-scalar-value cap). Conversion
+  and `number_format` codes keep their own 255-scalar-value cap, whereas ODS
+  `date`/`time` values are declared typed strings (`OdfCell.value` is `str`), so
+  they are capped by `max_cell_chars` and set `value_truncated`). Conversion
   returns full cell text, whereas structure caps each cell field at
   `max_cell_chars` (default 32,768) with `value_truncated=True`. Covered
   fields are worksheet names (`XlsxSheet.name`), declared dimensions
@@ -1221,9 +1244,9 @@ The surface-wide laws:
   followers, never incremented for local `max_cell_chars` formula capping),
   and `XlsxSheet.comments_truncated` reports upstream or local comment-list
   omission.
-  A non-`None` `max_cell_chars` on a docx, pptx, html, or msg row is a
+  A non-`None` `max_cell_chars` on a docx, pptx, odt, odp, html, or msg row is a
   `ValueError`;
-  the knob serves xlsx and is never silently ignored. A `bool`/non-`int`
+  the knob serves xlsx and ods and is never silently ignored. A `bool`/non-`int`
   is a `TypeError` and a non-positive value a `ValueError`; type/negative-value
   marshalling runs under the GIL, while zero is refused core-side after the
   capability check. Every option refusal precedes engine work.
@@ -1238,6 +1261,36 @@ The surface-wide laws:
   bounded by the audit + ceiling pair every oxide lane carries.
 
 Per-format disclosures a consumer should read before relying on the fields:
+
+- **odt/ods/odp.** After the shared audit streams the container, the reader
+  extracts only `content.xml` (128 MiB cap) and the optional
+  `META-INF/manifest.xml` (2 MiB cap); it never exposes `styles.xml` or media
+  bytes and never follows a URL: an image is its `xlink:href` and
+  accessibility text, never bytes. The XML walk refuses a document type
+  declaration, an entity only a DTD could resolve, element nesting past
+  256, and more than 2,000,000 events, so a hostile part is bounded before
+  it can size an allocation. A body that does not match the resolved
+  format (`office:text` for odt, `office:spreadsheet` for ods,
+  `office:presentation` for odp) is a typed `ValueError`. `OdfBlock.kind`
+  is the raw-element vocabulary (`heading | paragraph | list | list_item |
+  table | frame | group`) with no style heuristics; a list's items are
+  flattened after its container, `level` is the heading outline level or
+  the list's 0-based nesting depth (shared by a list container and its direct
+  items), a table block's own text is `""`, and on ODT/ODP tables any cell
+  hyperlinks and inline images attach to the owning `"table"` block's `links`
+  and `images` lists in row-major order.
+  In ODS a cell's `value` is discriminated by `office:value-type`
+  (`bool | float | str | None`; a `date`/`time` value is its declared string
+  rather than a decoded calendar value, so unlike XLSX decoded temporals it is
+  capped by `max_cell_chars` and sets `value_truncated`), ODS sheets report
+  cell values, text, and formulas only, and `max_cell_chars` caps only
+  the typed string value and the formula, never the cell's prose `text`.
+  A `table:covered-table-cell` is emitted with `covered=True` inside its
+  span, while a trailing run of empty repeated cells or rows never spends
+  the budget and never grows `rows`/`cols` (the extent is clamped at
+  1,048,576). `has_macros` is deliberately absent on these payloads: the
+  standalone fail-closed `has_macros()` check remains the single security
+  authority, and it reads the package itself.
 
 - **pptx shapes and links.** Shapes are flattened iteratively in preorder,
   so `parent` is always `< index` and the tree is recoverable from the flat

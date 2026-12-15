@@ -54,7 +54,7 @@ use super::DocumentError::Convert;
 /// occupy. Even a large office package's content-type or manifest table stays
 /// well under 2 MiB.
 const CONTENT_TYPES_CAP: usize = 2 * 1024 * 1024;
-const ODF_MANIFEST_CAP: usize = 2 * 1024 * 1024;
+pub(super) const ODF_MANIFEST_CAP: usize = 2 * 1024 * 1024;
 
 /// The most an ODF `mimetype` entry may occupy when checked to identify an ODF
 /// container without `META-INF/manifest.xml`. Every OASIS OpenDocument media
@@ -744,7 +744,7 @@ fn scan_elements(
 
 /// Whether a general entity reference resolves without a DTD: a character
 /// reference or one of XML's five predefined entities.
-fn resolves_without_a_dtd(reference: &str) -> bool {
+pub(super) fn resolves_without_a_dtd(reference: &str) -> bool {
     // Let quick-xml validate the whole reference, including the numeric
     // character's syntax and codepoint, rather than accepting every `#` prefix.
     quick_xml::escape::unescape(&format!("&{reference};")).is_ok()

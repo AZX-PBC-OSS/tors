@@ -1198,6 +1198,164 @@ def generate_odp_rich() -> bytes:
     )
 
 
+# --- ODF structure fixtures (the crate-owned streaming reader) ----------------
+
+
+def generate_odt_structure() -> bytes:
+    """The ``OdtStructure`` fixture: a style-name heading, a ``text:s`` space
+    run, a titled hyperlink, a nested list, a footnote and an endnote, an
+    annotation comment, a frame with an image and svg alt text, and a table
+    with a header row."""
+    content = _odf_content(
+        f'xmlns:office="{_ODT_OFFICE}" xmlns:text="{_ODT_TEXT}"'
+        f' xmlns:table="{_ODT_TABLE}" xmlns:draw="{_ODT_DRAW}"'
+        ' xmlns:xlink="http://www.w3.org/1999/xlink"'
+        ' xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"',
+        "<office:text>"
+        f'<text:h text:outline-level="1" text:style-name="Heading_20_1">{STRUCTURE_H1}</text:h>'
+        '<text:p>Alpha<text:s text:c="3"/><text:span>Beta</text:span><text:tab/>'
+        'Gamma<text:line-break/>Delta</text:p>'
+        f'<text:p>See the <text:a xlink:href="{STRUCTURE_LINK_URL}" xlink:title="the guide">'
+        f'{RICH_LINK_LABEL}</text:a> for details.</text:p>'
+        "<text:list><text:list-item><text:p>first</text:p></text:list-item>"
+        "<text:list-item><text:p>second</text:p><text:list><text:list-item>"
+        "<text:p>nested</text:p></text:list-item></text:list></text:list-item></text:list>"
+        '<text:p>Note<text:note text:note-class="footnote"><text:note-citation>1'
+        "</text:note-citation><text:note-body><text:p>the footnote</text:p>"
+        '</text:note-body></text:note> text<text:note text:note-class="endnote">'
+        "<text:note-citation>2</text:note-citation><text:note-body>"
+        "<text:p>the endnote</text:p></text:note-body></text:note></text:p>"
+        "<text:p>Annotated<office:annotation><text:p>the comment</text:p>"
+        "</office:annotation></text:p>"
+        '<draw:frame draw:name="Chart 1"><svg:title>torque chart</svg:title>'
+        '<draw:image xlink:href="Pictures/chart.png"/></draw:frame>'
+        '<table:table table:name="units"><table:table-header-rows><table:table-row>'
+        '<table:table-cell office:value-type="string"><text:p>Unit</text:p>'
+        '</table:table-cell><table:table-cell office:value-type="string">'
+        "<text:p>Status</text:p></table:table-cell></table:table-row>"
+        "</table:table-header-rows><table:table-row>"
+        '<table:table-cell office:value-type="string"><text:p>T-101</text:p>'
+        '</table:table-cell><table:table-cell office:value-type="string">'
+        "<text:p>healthy</text:p></table:table-cell></table:table-row></table:table>"
+        "</office:text>",
+    )
+    return _odf_bytes(
+        "application/vnd.oasis.opendocument.text", [("content.xml", content.encode("utf-8"))]
+    )
+
+
+def generate_ods_structure() -> bytes:
+    """The ``OdsStructure`` fixture: a named sheet with a header row, string,
+    float, boolean, and date values, a formula, a column span with its covered
+    continuation, and LibreOffice's trailing empty filler repeats."""
+    content = _odf_content(
+        f'xmlns:office="{_ODT_OFFICE}" xmlns:text="{_ODT_TEXT}" xmlns:table="{_ODT_TABLE}"',
+        "<office:spreadsheet><table:table table:name=\"units\">"
+        "<table:table-header-rows><table:table-row>"
+        '<table:table-cell office:value-type="string"><text:p>Unit</text:p>'
+        '</table:table-cell><table:table-cell office:value-type="string">'
+        "<text:p>Reading</text:p></table:table-cell></table:table-row>"
+        "</table:table-header-rows>"
+        '<table:table-row><table:table-cell office:value-type="string">'
+        "<text:p>T-101</text:p></table:table-cell>"
+        '<table:table-cell office:value-type="float" office:value="12.5">'
+        "<text:p>12.5</text:p></table:table-cell></table:table-row>"
+        '<table:table-row><table:table-cell office:value-type="boolean" '
+        'office:boolean-value="true"><text:p>TRUE</text:p></table:table-cell>'
+        '<table:table-cell office:value-type="date" office:date-value="2026-01-02">'
+        "<text:p>2026-01-02</text:p></table:table-cell></table:table-row>"
+        '<table:table-row><table:table-cell table:formula="of:=SUM([.B2:.B2])" '
+        'office:value-type="float" office:value="12.5"><text:p>12.5</text:p>'
+        '</table:table-cell><table:table-cell table:number-columns-spanned="2" '
+        'office:value-type="string"><text:p><text:span>sp</text:span>an<text:tab/>'
+        'col<text:line-break/>next</text:p></table:table-cell>'
+        "<table:covered-table-cell/></table:table-row>"
+        '<table:table-row><table:table-cell/>'
+        '<table:table-cell table:number-columns-repeated="16383"/></table:table-row>'
+        '<table:table-row table:number-rows-repeated="1048576"/>'
+        "</table:table></office:spreadsheet>",
+    )
+    return _odf_bytes(
+        "application/vnd.oasis.opendocument.spreadsheet",
+        [("content.xml", content.encode("utf-8"))],
+    )
+
+
+def generate_odp_structure() -> bytes:
+    """The ``OdpStructure`` fixture: two named pages, frames carrying a text
+    box, speaker notes, and an annotation comment."""
+    content = _odf_content(
+        f'xmlns:office="{_ODT_OFFICE}" xmlns:text="{_ODT_TEXT}"'
+        f' xmlns:draw="{_ODT_DRAW}"'
+        ' xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0"',
+        "<office:presentation>"
+        '<draw:page draw:name="Intro">'
+        f"<draw:frame><draw:text-box><text:p>{SLIDE1_TITLE}</text:p></draw:text-box></draw:frame>"
+        "<draw:frame><draw:text-box>"
+        + "".join(f"<text:p>{text}</text:p>" for text in SLIDE1_BODY)
+        + "</draw:text-box></draw:frame>"
+        "<presentation:notes><draw:page><draw:frame><draw:text-box>"
+        "<text:p>speaker cue</text:p></draw:text-box></draw:frame></draw:page>"
+        "</presentation:notes>"
+        "<office:annotation><text:p>slide comment</text:p></office:annotation>"
+        "</draw:page>"
+        '<draw:page draw:name="Closing"><draw:frame><draw:text-box>'
+        f"<text:p>{SLIDE2_TITLE}</text:p></draw:text-box></draw:frame></draw:page>"
+        "</office:presentation>",
+    )
+    return _odf_bytes(
+        "application/vnd.oasis.opendocument.presentation",
+        [("content.xml", content.encode("utf-8"))],
+    )
+
+
+def generate_odt_blocks(count: int) -> bytes:
+    """An odt with ``count`` paragraphs (the repr-preview bound fixture)."""
+    body = "".join(f"<text:p>block {index}</text:p>" for index in range(count))
+    content = _odf_content(
+        f'xmlns:office="{_ODT_OFFICE}" xmlns:text="{_ODT_TEXT}"',
+        f"<office:text>{body}</office:text>",
+    )
+    return _odf_bytes(
+        "application/vnd.oasis.opendocument.text", [("content.xml", content.encode("utf-8"))]
+    )
+
+
+def generate_ods_sheets(count: int) -> bytes:
+    """An ods with ``count`` one-cell sheets."""
+    sheets = "".join(
+        f'<table:table table:name="sheet{index}"><table:table-row>'
+        f'<table:table-cell office:value-type="string"><text:p>cell {index}</text:p>'
+        "</table:table-cell></table:table-row></table:table>"
+        for index in range(count)
+    )
+    content = _odf_content(
+        f'xmlns:office="{_ODT_OFFICE}" xmlns:text="{_ODT_TEXT}" xmlns:table="{_ODT_TABLE}"',
+        f"<office:spreadsheet>{sheets}</office:spreadsheet>",
+    )
+    return _odf_bytes(
+        "application/vnd.oasis.opendocument.spreadsheet",
+        [("content.xml", content.encode("utf-8"))],
+    )
+
+
+def generate_odp_slides(count: int) -> bytes:
+    """An odp with ``count`` one-frame pages."""
+    slides = "".join(
+        f'<draw:page draw:name="slide{index}"><draw:frame><draw:text-box>'
+        f"<text:p>slide {index}</text:p></draw:text-box></draw:frame></draw:page>"
+        for index in range(count)
+    )
+    content = _odf_content(
+        f'xmlns:office="{_ODT_OFFICE}" xmlns:text="{_ODT_TEXT}" xmlns:draw="{_ODT_DRAW}"',
+        f"<office:presentation>{slides}</office:presentation>",
+    )
+    return _odf_bytes(
+        "application/vnd.oasis.opendocument.presentation",
+        [("content.xml", content.encode("utf-8"))],
+    )
+
+
 # --- rich epub: one-chapter OCF container ---------------------------------------
 
 _EPUB_CONTAINER_NS = "urn:oasis:names:tc:opendocument:xmlns:container"

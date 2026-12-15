@@ -417,7 +417,9 @@ pub struct ConvertOptions<'a> {
 /// budget: DOCX blocks, nested tables and cells, links, images, section breaks,
 /// unreadable parts, and reported footnote/endnote/comment counts; PPTX slides,
 /// shapes, paragraphs, tables and cells, links, images, notes, comments, and
-/// unreadable parts; HTML nodes and grid cells; and XLSX metadata entries
+/// unreadable parts; HTML nodes and grid cells; ODF blocks, tables and their
+/// cells, links, images, note/comment bodies, sheets, slides, and unreadable
+/// parts; and XLSX metadata entries
 /// (worksheets, chartsheets, unreadable sheets, unreadable parts, defined names,
 /// merged cells, hyperlinks, comments) plus cells. XLSX marshals metadata in
 /// Phase 1 before cells in Phase 2, so normal-sized metadata survives cell-count
@@ -432,7 +434,8 @@ pub struct ConvertOptions<'a> {
 /// cells are its own, below its own budget spend).
 pub const MAX_STRUCTURE_ENTRIES: usize = 200_000;
 
-/// The default per-field cap on emitted XLSX text, in Unicode scalar
+/// The default per-field cap on emitted XLSX and ODS cell text, in Unicode
+/// scalar
 /// values (32,768 — one above Excel's documented 32,767-character in-cell
 /// limit). A workbook may repeat one large shared string across thousands of
 /// cells, and dereferencing each cell to its full text amplifies one string
@@ -442,12 +445,14 @@ pub const MAX_STRUCTURE_ENTRIES: usize = 200_000;
 pub const DEFAULT_XLSX_CELL_CHARS: usize = 32_768;
 
 /// The cumulative UTF-8 text ceiling one structure payload may emit (64 MiB,
-/// twice the default 32 MiB input ceiling): the DOCX/XLSX/PPTX builders charge
+/// twice the default 32 MiB input ceiling): the DOCX/XLSX/PPTX and ODF
+/// builders charge
 /// the text they emit against it in document order, and exhaustion stops emission with
 /// `text_truncated` (and `entries_truncated` where the omitted object went with
 /// its text) rather than shortening a field. Prose (`DocxBlock.text`,
 /// `DocxCell.text`, `DocxLink.text`, `PptxParagraph.text`, `PptxCell.text`,
-/// `PptxLink.text`, `PptxComment.text`) is bounded by this budget alone, so a
+/// `PptxLink.text`, `PptxComment.text`, `OdfBlock.text`, `OdfCell.text`,
+/// `OdfLink.text`) is bounded by this budget alone, so a
 /// legitimate long paragraph is never chopped; bounded metadata fields (names,
 /// style ids, hrefs, anchors, tooltips, alt text, markers, unreadable-part
 /// names, damage notices) additionally pass through a 32,768-scalar-value
@@ -480,7 +485,7 @@ pub const MAX_XLSX_STRUCTURE_TEXT_BYTES: usize = MAX_STRUCTURE_TEXT_BYTES;
 /// structure-only knob rides the conversion surface, and no
 /// conversion-only knob (a password, an element exclusion) rides this
 /// one. `Default` is the measured-safe posture: the 32 MiB input ceiling
-/// and the 32,768-scalar-value per-field XLSX text cap.
+/// and the 32,768-scalar-value per-field XLSX/ODS text cap.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct StructureOptions {
@@ -488,21 +493,28 @@ pub struct StructureOptions {
     /// [`DEFAULT_ANYDOC_INPUT_LIMIT`] default. Same contract as
     /// [`ConvertOptions::max_bytes`].
     pub max_bytes: Option<usize>,
-    /// The per-field cap on emitted XLSX text, in Unicode scalar values;
-    /// `None` applies [`DEFAULT_XLSX_CELL_CHARS`]. Applies to all
+    /// The per-field cap on emitted XLSX/ODS text, in Unicode scalar values;
+    /// `None` applies [`DEFAULT_XLSX_CELL_CHARS`]. On XLSX this applies to all
     /// file-controlled variable-length text fields: worksheet names,
     /// declared dimensions, worksheet damage notices (`XlsxSheet::damage`),
     /// merged-cell range strings, chartsheet,
     /// unreadable-sheet, and unreadable-part names, defined
     /// name/value/sheet-name fields, hyperlink
     /// cell_ref/href/anchor/tooltip fields, comment cell_ref/author/text
-    /// fields, cell string/error values, and cell formulas. Serves the
-    /// xlsx row only: a `Some` value on the docx, pptx, html, or msg rows is a
-    /// `Convert` refusal, never a silently-ignored knob. Decoded ISO-8601
-    /// temporal values are bounded by construction and are never cut (they
-    /// still charge [`MAX_XLSX_STRUCTURE_TEXT_BYTES`]); number-format codes
-    /// have their own 255-scalar-value cap
-    /// ([`crate::documents_impl::MAX_XLSX_NUMBER_FORMAT_CHARS`]).
+    /// fields, cell string/error values, and cell formulas. On ODS it caps
+    /// only cell typed string values (`OdfCell::value`, including `date` and
+    /// `time` values, which ODS stores as declared strings) and formulas
+    /// (`OdfCell::formula`), never cell prose (`OdfCell::text`) or other
+    /// metadata fields. Serves the xlsx and ods rows: a `Some` value on the
+    /// docx, pptx, odt, odp, html, or msg rows is a `Convert` refusal, never a
+    /// silently-ignored knob. On XLSX, decoded ISO-8601 temporal values are
+    /// bounded by construction and are never cut (they still charge
+    /// [`MAX_XLSX_STRUCTURE_TEXT_BYTES`]); number-format codes have their own
+    /// 255-scalar-value cap
+    /// ([`crate::documents_impl::MAX_XLSX_NUMBER_FORMAT_CHARS`]). On ODS,
+    /// `date` and `time` values are declared typed strings (`OdfScalar::Text`),
+    /// so they are capped by `max_cell_chars` and set
+    /// [`OdfCell::value_truncated`].
     pub max_cell_chars: Option<usize>,
 }
 
@@ -514,7 +526,8 @@ impl StructureOptions {
         self
     }
 
-    /// Set the per-field XLSX text cap, in Unicode scalar values.
+    /// Set the XLSX field cap and ODS cell-value/formula cap, in Unicode
+    /// scalar values.
     #[must_use]
     pub fn with_max_cell_chars(mut self, max_cell_chars: usize) -> Self {
         self.max_cell_chars = Some(max_cell_chars);
@@ -535,9 +548,9 @@ pub fn validate_structure_cell_cap(
             "max_cell_chars must be positive".into(),
         ));
     }
-    if max_cell_chars.is_some() && kind != Kind::Excel {
+    if max_cell_chars.is_some() && !matches!(kind, Kind::Excel | Kind::Ods) {
         return Err(DocumentError::Convert(format!(
-            "max_cell_chars serves xlsx only: the resolved format is {}",
+            "max_cell_chars serves xlsx and ods only: the resolved format is {}",
             kind.name()
         )));
     }
@@ -585,6 +598,13 @@ pub enum StructurePayload {
     /// The PPTX presentation: slides in presentation order, each with its
     /// flattened shapes, notes, and comments from the office_oxide raw layer.
     Pptx(PptxStructure),
+    /// The ODF text document, from this crate's own streaming content.xml
+    /// reader.
+    Odt(OdtStructure),
+    /// The ODF spreadsheet, from the same reader.
+    Ods(OdsStructure),
+    /// The ODF presentation, from the same reader.
+    Odp(OdpStructure),
 }
 
 /// The DOCX structure payload: the body's blocks in document
@@ -1463,4 +1483,256 @@ pub struct HtmlAnnotation {
     pub url: Option<String>,
     /// Link: the `title` attribute, when declared.
     pub title: Option<String>,
+}
+
+/// The ODT structure payload: the text body's blocks in document order plus
+/// the note and comment bodies the body carries. Read from this crate's own
+/// streaming `content.xml` reader (no engine raw layer exists for ODF).
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct OdtStructure {
+    /// The body's blocks in document order: headings, paragraphs, list
+    /// containers and their items, tables, frames, and groups.
+    pub blocks: Vec<OdfBlock>,
+    /// The footnote bodies (`text:note-class="footnote"`), in the order the
+    /// notes are referenced.
+    pub footnotes: Vec<OdfBlock>,
+    /// The endnote bodies (`text:note-class="endnote"`), in reference order.
+    pub endnotes: Vec<OdfBlock>,
+    /// The comment bodies (`office:annotation`), in document order.
+    pub comments: Vec<OdfBlock>,
+    /// Parts that could not be used: a corrupt, unreadable, or over-cap
+    /// (> 2 MiB) `META-INF/manifest.xml` (recorded without inspecting its
+    /// declarations only once the plaintext `content.xml` parsed cleanly; a
+    /// readable manifest within the 2 MiB cap declaring
+    /// `manifest:encryption-data` refuses fail-closed). Each entry is capped
+    /// at the shared 32,768-scalar-value field ceiling and the list at 100
+    /// entries.
+    pub unreadable_parts: Vec<String>,
+    /// True when the entry budget or cumulative text budget stopped the build,
+    /// a populated cell was omitted past the 1,048,576 grid clamp, or a part
+    /// was omitted past the unreadable-parts report cap. Never a refusal.
+    pub entries_truncated: bool,
+    /// True when the cumulative text budget omitted an entry, or a bounded
+    /// metadata field was capped at 32,768 scalar values.
+    pub text_truncated: bool,
+}
+
+/// The ODS structure payload: the spreadsheet's sheets in document order.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct OdsStructure {
+    /// The sheets (`table:table`), document order.
+    pub sheets: Vec<OdfTable>,
+    /// Parts that could not be used (see [`OdtStructure::unreadable_parts`]).
+    pub unreadable_parts: Vec<String>,
+    /// True when the entry budget or cumulative text budget stopped the build
+    /// (see [`OdtStructure::entries_truncated`]).
+    pub entries_truncated: bool,
+    /// True when the cumulative text budget omitted an entry, or a bounded
+    /// metadata field or cell value was capped (see
+    /// [`OdtStructure::text_truncated`]).
+    pub text_truncated: bool,
+}
+
+/// The ODP structure payload: the presentation's pages in document order.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct OdpStructure {
+    /// The slides (`draw:page`), document order.
+    pub slides: Vec<OdpSlide>,
+    /// Parts that could not be used (see [`OdtStructure::unreadable_parts`]).
+    pub unreadable_parts: Vec<String>,
+    /// True when the entry budget or cumulative text budget stopped the build
+    /// (see [`OdtStructure::entries_truncated`]).
+    pub entries_truncated: bool,
+    /// True when the cumulative text budget omitted an entry, or a bounded
+    /// metadata field was capped (see [`OdtStructure::text_truncated`]).
+    pub text_truncated: bool,
+}
+
+/// One ODP slide (`draw:page`): its blocks, speaker notes, and comments.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct OdpSlide {
+    /// 0-based document order (the container anchor).
+    pub index: usize,
+    /// The `draw:name` attribute, `None` when the page declares none.
+    pub name: Option<String>,
+    /// The slide's frames, text paragraphs, tables, and groups in document
+    /// order.
+    pub blocks: Vec<OdfBlock>,
+    /// The `presentation:notes` bodies, frame by frame; `[]` when the page
+    /// carries no notes.
+    pub notes: Vec<OdfBlock>,
+    /// The `office:annotation` bodies attached to the slide, document order.
+    pub comments: Vec<OdfBlock>,
+}
+
+/// One ODF block: a raw ODF element and the content it carries. `kind` is the
+/// closed raw-element vocabulary (no style heuristics): `"heading"`,
+/// `"paragraph"`, `"list"`, `"list_item"`, `"table"`, `"frame"`, or
+/// `"group"`.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct OdfBlock {
+    /// `"heading" | "paragraph" | "list" | "list_item" | "table" | "frame" |
+    /// "group"`, from the raw element (`text:h`, `text:p`, `text:list`,
+    /// `text:list-item`, `table:table`, `draw:frame`, `draw:g`).
+    pub kind: &'static str,
+    /// The block's visible text: inline runs joined, `text:s` space runs
+    /// expanded (bounded by the cumulative text budget), tabs and line breaks
+    /// verbatim, nested `text:a` runs included; `""` for list containers,
+    /// groups, and table blocks (the cells carry their text).
+    pub text: String,
+    /// Headings: the declared `text:outline-level`, `None` when undeclared.
+    /// Lists and list items: the 0-based nesting depth.
+    pub level: Option<u32>,
+    /// The raw `text:style-name` (or `draw:style-name`) the element declares,
+    /// `None` when it declares none.
+    pub style_name: Option<String>,
+    /// `kind == "table"` only: the grid.
+    pub table: Option<OdfTable>,
+    /// The block's hyperlinks (`text:a`), document order. On ODT/ODP `"table"`
+    /// blocks, hyperlinks from table cells are attached here in row-major
+    /// emission order.
+    pub links: Vec<OdfLink>,
+    /// The block's images (`draw:image`), document order. On ODT/ODP `"table"`
+    /// blocks, inline images from table cells are attached here in row-major
+    /// emission order. Metadata only: no asset bytes.
+    pub images: Vec<OdfImage>,
+}
+
+/// One ODF table or spreadsheet sheet. ODF has one table element; ODS serves
+/// it as a sheet and ODT as a table block's grid.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct OdfTable {
+    /// The declared `table:name`, `None` when the table names none.
+    pub name: Option<String>,
+    /// The populated grid's row extent: one past the last row holding a
+    /// non-empty or covered cell, clamped at 1,048,576 and never grown by
+    /// trailing empty cells or rows (LibreOffice's sheet-filler repeats).
+    pub rows: usize,
+    /// The populated grid's column extent (the same law).
+    pub cols: usize,
+    /// The number of grid rows declared inside `table:table-header-rows`.
+    pub header_rows: usize,
+    /// The populated cells, row-major by emission order. Empty filler cells
+    /// are not emitted; a `table:covered-table-cell` is emitted with
+    /// `covered = true`.
+    pub cells: Vec<OdfCell>,
+}
+
+/// One ODF table cell (or a covered cell inside a span). On ODT/ODP tables,
+/// hyperlinks and inline images from cells attach to the owning `"table"`
+/// [`OdfBlock`]'s `links` and `images` lists in row-major order; ODS sheets
+/// report cell values, text, and formulas only.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct OdfCell {
+    /// 0-based row.
+    pub row: usize,
+    /// 0-based starting column (span accumulation).
+    pub col: usize,
+    /// The cell's typed value, as the file states it (`office:value-type`).
+    /// ODS `date` and `time` values are declared typed strings
+    /// (`OdfScalar::Text`), so unlike XLSX decoded temporals they are capped
+    /// by `max_cell_chars` and set `value_truncated`.
+    pub value: OdfScalar,
+    /// The cell's visible text: its `text:p` paragraphs joined, one per line.
+    /// Prose, so it is bounded by the cumulative text budget, never chopped
+    /// at a per-field scalar count. ODS cell text is additionally capped at
+    /// `max_cell_chars` only in `value` (the value getter's text), including
+    /// declared `date`/`time` strings.
+    pub text: String,
+    /// The declared `table:formula`, verbatim (the `of:=` namespace prefix
+    /// included), `None` for a non-formula cell. Capped at `max_cell_chars`
+    /// on ODS and at the shared 32,768-scalar field cap elsewhere.
+    pub formula: Option<String>,
+    /// The declared `table:number-rows-spanned` (1 when undeclared), clamped
+    /// to the 1,048,576 grid ceiling.
+    pub row_span: usize,
+    /// The declared `table:number-columns-spanned` (1 when undeclared),
+    /// clamped to the 1,048,576 grid ceiling.
+    pub col_span: usize,
+    /// True for a `table:covered-table-cell` (a real cell the file carries
+    /// inside a span; reported, never hidden).
+    pub covered: bool,
+    /// True when this cell's `value` text was capped at the per-field limit.
+    pub value_truncated: bool,
+    /// True when this cell's formula text was capped at the per-field limit.
+    pub formula_truncated: bool,
+}
+
+/// The Python-side value an ODF cell's `value` getter returns:
+/// `bool | float | str | None`. The core's own enum so the payload struct
+/// stays a plain `PartialEq` struct.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub enum OdfScalar {
+    /// No typed value (`office:value-type` absent or unmodelled).
+    #[default]
+    Empty,
+    /// `office:value-type="boolean"`.
+    Bool(bool),
+    /// `office:value-type="float" | "currency" | "percentage"`.
+    Number(f64),
+    /// A string value (including `office:value-type="date"`/`"time"` and
+    /// plain text with no declared type), bounded in [`OdfCell::value`].
+    Text(String),
+}
+
+/// One ODF hyperlink (`text:a`).
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct OdfLink {
+    /// The linked runs' text: prose, bounded by the cumulative text budget
+    /// like the block text that carries it.
+    pub text: String,
+    /// The `xlink:href` target, `None` when undeclared.
+    pub href: Option<String>,
+    /// The `xlink:title` hover text, `None` when undeclared.
+    pub title: Option<String>,
+}
+
+/// One ODF image reference (`draw:image`). Bytes never cross this surface.
+///
+/// Synced mirrors (keep fields in lockstep on any additive change):
+/// `tors-documents/src/shared_views.rs`.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
+pub struct OdfImage {
+    /// The `xlink:href` target (a package-relative path or an external URL),
+    /// `None` when undeclared.
+    pub href: Option<String>,
+    /// The enclosing frame's `draw:name`, `None` when undeclared.
+    pub name: Option<String>,
+    /// The accessibility text (`svg:title`, then `svg:desc`), `None` when
+    /// neither is declared.
+    pub alt_text: Option<String>,
 }

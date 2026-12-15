@@ -50,9 +50,11 @@
 //!   gate's refused marker (`tables_refused`) on every entry
 //! - [`document_structure`]: the multi-format structure probe — one
 //!   report whose resolved `format` discriminates and whose payload is
-//!   exactly one of the five per-format structures (the docx
+//!   exactly one of the eight per-format structures (the docx
 //!   heading/list/table/link surface, the xlsx sheets/cells/types
-//!   surface, the pptx slides/shapes/paragraphs/tables surface, the html
+//!   surface, the pptx slides/shapes/paragraphs/tables surface, the
+//!   odt/ods/odp raw-element surface from this crate's own streaming
+//!   reader, the html
 //!   node surface, the msg MAPI metadata surface; the
 //!   refused rows answer the format-level table's own ValueError)
 //!
@@ -83,9 +85,10 @@ mod shared_views;
 
 use shared_views::{
     SharedDocxBlock, SharedDocxStructure, SharedDocxTable, SharedHtmlGrid, SharedHtmlNode,
-    SharedHtmlStructure, SharedImageEntry, SharedMsgStructure, SharedPageImages, SharedPptxCell,
-    SharedPptxParagraph, SharedPptxShape, SharedPptxSlide, SharedPptxStructure, SharedPptxTable,
-    SharedStructurePayload, SharedXlsxSheet, SharedXlsxStructure,
+    SharedHtmlStructure, SharedImageEntry, SharedMsgStructure, SharedOdfBlock, SharedOdfTable,
+    SharedOdpSlide, SharedOdpStructure, SharedOdsStructure, SharedOdtStructure, SharedPageImages,
+    SharedPptxCell, SharedPptxParagraph, SharedPptxShape, SharedPptxSlide, SharedPptxStructure,
+    SharedPptxTable, SharedStructurePayload, SharedXlsxSheet, SharedXlsxStructure,
 };
 
 pyo3::create_exception!(
@@ -4316,7 +4319,7 @@ impl TextChar {
 /// `tors.documents.document_structure(path, data=None, format=None,
 /// backend=None, max_bytes=None, max_cell_chars=None) -> DocumentStructure`: or
 /// `document_structure(data=...)`: one report whose resolved `format`
-/// discriminates and whose `payload` is exactly one of the five
+/// discriminates and whose `payload` is exactly one of the eight
 /// per-format structures:
 ///
 /// - **docx** (`DocxStructure`): the body's blocks in document order from
@@ -4354,6 +4357,18 @@ impl TextChar {
 ///   (relationship id, format, and a linked picture's target — never bytes);
 ///   speaker notes as paragraphs; slide comments with their resolved author;
 ///   `has_macros`; and `unreadable_parts`.
+/// - **odt** (`OdtStructure`), **ods** (`OdsStructure`), **odp**
+///   (`OdpStructure`): this crate's own streaming `content.xml` reader —
+///   the text body's blocks (headings with their declared outline level and
+///   style name, paragraphs, list containers and items with their nesting
+///   depth, tables, frames, groups), footnote/endnote/comment bodies,
+///   hyperlinks, and metadata-only image references for odt; the sheets with
+///   typed values as the file states them, formulas, spans, covered cells,
+///   header rows, and a grid extent trailing empty filler repeats never grow
+///   for ods; and the pages with their frame blocks, speaker notes, and
+///   comments for odp. `has_macros` is deliberately absent on these rows:
+///   the standalone fail-closed `has_macros()` check is the single security
+///   authority.
 /// - **html** (`HtmlStructure`): the conversion lane's own parse run once
 ///   with the structure collector on (no second parser, no second
 ///   opinion): the flat node array (parents precede children), the NINE
@@ -4394,11 +4409,15 @@ impl TextChar {
 /// tail would be a lie: pdf (its answer is already geometry + tables),
 /// doc/xls/ppt (office_oxide's converter-internal IR is not a raw layer),
 /// and
-/// rtf/odt/ods/odp/epub/csv (no parse tree anywhere — the format converts
+/// rtf/epub/csv (no parse tree anywhere — the format converts
 /// fine; "no structure surface", never "unreadable"). The served office
-/// rows refuse `backend="anydoc"` as a capability (`ValueError`); html's
-/// and msg's forced backends are conversion's own `UnsupportedBackend`
-/// pair, byte-identical.
+/// rows refuse `backend="anydoc"` as a capability (`ValueError`);
+/// odt/ods/odp are served by this crate's own reader on `backend="auto"` only
+/// (`backend="oxide"` is conversion's `UnsupportedBackend` refusal because
+/// office_oxide cannot read ODF, while `backend="anydoc"` is a capability
+/// refusal because anydoc's ODF lane serves whole-document markdown only);
+/// html's and msg's forced backends are conversion's own
+/// `UnsupportedBackend` pair, byte-identical.
 ///
 /// `format` names the format explicitly (extension spelling, no dot,
 /// case-insensitive; the container aliases `docm`/`xlsm` resolve onto
@@ -4431,7 +4450,9 @@ impl TextChar {
 /// (worksheets, chartsheets, unreadable sheets, unreadable parts, defined
 /// names, merged cells, hyperlinks, comments) AND cells; pptx slides, shapes,
 /// paragraphs, tables, cells, links, images, comments, notes, and unreadable
-/// parts; html nodes AND their grid cells, with
+/// parts; ODF blocks, tables and their cells, links, images, note/comment
+/// bodies, sheets, slides, and unreadable parts; html nodes AND their grid
+/// cells, with
 /// `entries_truncated` on the affected payload (XLSX marshals metadata in
 /// Phase 1 before cells in Phase 2, so normal-sized metadata survives
 /// cell-count truncation while hostile metadata counts stay bounded) — a
@@ -4439,7 +4460,8 @@ impl TextChar {
 /// recipients, 2,048 attachments, and 32 unreadable parts.
 ///
 /// `max_cell_chars` bounds each emitted file-controlled variable-length
-/// xlsx text field (worksheet names, declared dimensions, worksheet damage
+/// xlsx text field (worksheet names, declared dimensions, worksheet
+/// damage
 /// notices, merged-cell ranges, chartsheet, unreadable-sheet, and
 /// unreadable-part names, defined name/value/sheet names, hyperlink
 /// cell_ref/href/anchor/tooltips, comment cell_ref/authors/text, cell
@@ -4455,9 +4477,16 @@ impl TextChar {
 /// cumulative emitted-text budget (metadata first, then cells; a repeated
 /// shared string is interned once and capped once, and charged per
 /// referencing cell), and either bound sets `XlsxStructure.text_truncated`.
-/// A `bool`/non-`int` is a `TypeError`, a non-positive value a
-/// `ValueError`, and a non-`None` value on a docx, pptx, html, or msg row a
-/// `ValueError` (the knob serves xlsx; it is never silently ignored). Both
+/// On xlsx, decoded ISO-8601 temporal values are bounded by construction and
+/// never cut; on ods, `date`/`time` values are declared typed strings
+/// (`OdfCell.value` is `str`), so the same cap applies to every typed string
+/// value (including `date`/`time`) and formula (`OdfCell.value_truncated` /
+/// `formula_truncated`), never to its prose `text`. A `bool`/non-`int` is a
+/// `TypeError`, a non-positive value a
+/// `ValueError`, and a non-`None` value on a docx, pptx, odt, odp, html, or
+/// msg row a
+/// `ValueError` (the knob serves xlsx and ods; it is never silently
+/// ignored). Both
 /// option refusals are sequenced after the capability refusal, like
 /// `max_bytes`; zero is refused core-side.
 ///
@@ -4604,7 +4633,8 @@ impl DocumentStructure {
     }
 
     /// The per-format structure: exactly one of `DocxStructure`,
-    /// `XlsxStructure`, `PptxStructure`, `HtmlStructure`, or `MsgStructure` —
+    /// `XlsxStructure`, `PptxStructure`, `OdtStructure`, `OdsStructure`,
+    /// `OdpStructure`, `HtmlStructure`, or `MsgStructure` —
     /// narrow with `isinstance`. A fresh native object per access over the
     /// report's own shared payload (a handle clone, never a payload copy),
     /// structurally equal to its siblings.
@@ -4628,6 +4658,27 @@ impl DocumentStructure {
             SharedStructurePayload::Pptx(inner) => Ok(Py::new(
                 py,
                 PptxStructure {
+                    inner: Arc::clone(inner),
+                },
+            )?
+            .into_any()),
+            SharedStructurePayload::Odt(inner) => Ok(Py::new(
+                py,
+                OdtStructure {
+                    inner: Arc::clone(inner),
+                },
+            )?
+            .into_any()),
+            SharedStructurePayload::Ods(inner) => Ok(Py::new(
+                py,
+                OdsStructure {
+                    inner: Arc::clone(inner),
+                },
+            )?
+            .into_any()),
+            SharedStructurePayload::Odp(inner) => Ok(Py::new(
+                py,
+                OdpStructure {
                     inner: Arc::clone(inner),
                 },
             )?
@@ -4676,6 +4727,9 @@ fn structure_payload_repr(payload: &SharedStructurePayload) -> String {
         SharedStructurePayload::Docx(inner) => docx_structure_repr(inner),
         SharedStructurePayload::Xlsx(inner) => xlsx_structure_repr(inner),
         SharedStructurePayload::Pptx(inner) => pptx_structure_repr(inner),
+        SharedStructurePayload::Odt(inner) => odt_structure_repr(inner),
+        SharedStructurePayload::Ods(inner) => ods_structure_repr(inner),
+        SharedStructurePayload::Odp(inner) => odp_structure_repr(inner),
         SharedStructurePayload::Html(inner) => html_structure_repr(inner),
         SharedStructurePayload::Msg(inner) => msg_structure_repr(inner),
         SharedStructurePayload::Unsupported => "UnknownStructure(...)".to_string(),
@@ -4934,6 +4988,123 @@ fn pptx_structure_repr(pptx: &SharedPptxStructure) -> String {
         structure_list_repr(&pptx.unreadable_parts, |part| text_preview_repr(part)),
         pptx.entries_truncated,
         pptx.text_truncated,
+    )
+}
+
+fn odf_scalar_repr(value: &documents_impl::OdfScalar) -> String {
+    match value {
+        documents_impl::OdfScalar::Empty => "None".to_string(),
+        documents_impl::OdfScalar::Bool(true) => "True".to_string(),
+        documents_impl::OdfScalar::Bool(false) => "False".to_string(),
+        documents_impl::OdfScalar::Number(number) => format!("{number:?}"),
+        documents_impl::OdfScalar::Text(text) => text_preview_repr(text),
+        _ => "<unsupported OdfScalar>".to_string(),
+    }
+}
+
+fn odf_cell_repr(cell: &documents_impl::OdfCell) -> String {
+    format!(
+        "OdfCell(row={}, col={}, value={}, text={}, formula={}, row_span={}, col_span={}, covered={}, value_truncated={}, formula_truncated={})",
+        cell.row,
+        cell.col,
+        odf_scalar_repr(&cell.value),
+        text_preview_repr(&cell.text),
+        option_text_preview_repr(cell.formula.as_deref()),
+        cell.row_span,
+        cell.col_span,
+        cell.covered,
+        cell.value_truncated,
+        cell.formula_truncated,
+    )
+}
+
+fn odf_link_repr(link: &documents_impl::OdfLink) -> String {
+    format!(
+        "OdfLink(text={}, href={}, title={})",
+        text_preview_repr(&link.text),
+        option_text_preview_repr(link.href.as_deref()),
+        option_text_preview_repr(link.title.as_deref()),
+    )
+}
+
+fn odf_image_repr(image: &documents_impl::OdfImage) -> String {
+    format!(
+        "OdfImage(href={}, name={}, alt_text={})",
+        option_text_preview_repr(image.href.as_deref()),
+        option_text_preview_repr(image.name.as_deref()),
+        option_text_preview_repr(image.alt_text.as_deref()),
+    )
+}
+
+fn odf_table_repr(table: &SharedOdfTable) -> String {
+    format!(
+        "OdfTable(name={}, rows={}, cols={}, header_rows={}, cells={})",
+        option_text_preview_repr(table.name.as_deref()),
+        table.rows,
+        table.cols,
+        table.header_rows,
+        structure_list_repr(&table.cells, |cell| odf_cell_repr(cell)),
+    )
+}
+
+fn odf_block_repr(block: &SharedOdfBlock) -> String {
+    format!(
+        "OdfBlock(kind={:?}, text={}, level={}, style_name={}, table={}, links={}, images={})",
+        block.kind,
+        text_preview_repr(&block.text),
+        option_match_repr(block.level),
+        option_text_preview_repr(block.style_name.as_deref()),
+        block
+            .table
+            .as_deref()
+            .map(odf_table_repr)
+            .unwrap_or_else(|| "None".to_string()),
+        structure_list_repr(&block.links, |link| odf_link_repr(link)),
+        structure_list_repr(&block.images, |image| odf_image_repr(image)),
+    )
+}
+
+fn odt_structure_repr(odt: &SharedOdtStructure) -> String {
+    format!(
+        "OdtStructure(blocks={}, footnotes={}, endnotes={}, comments={}, unreadable_parts={}, entries_truncated={}, text_truncated={})",
+        structure_list_repr(&odt.blocks, |block| odf_block_repr(block)),
+        structure_list_repr(&odt.footnotes, |block| odf_block_repr(block)),
+        structure_list_repr(&odt.endnotes, |block| odf_block_repr(block)),
+        structure_list_repr(&odt.comments, |block| odf_block_repr(block)),
+        structure_list_repr(&odt.unreadable_parts, |part| text_preview_repr(part)),
+        odt.entries_truncated,
+        odt.text_truncated,
+    )
+}
+
+fn ods_structure_repr(ods: &SharedOdsStructure) -> String {
+    format!(
+        "OdsStructure(sheets={}, unreadable_parts={}, entries_truncated={}, text_truncated={})",
+        structure_list_repr(&ods.sheets, |sheet| odf_table_repr(sheet)),
+        structure_list_repr(&ods.unreadable_parts, |part| text_preview_repr(part)),
+        ods.entries_truncated,
+        ods.text_truncated,
+    )
+}
+
+fn odp_slide_repr(slide: &SharedOdpSlide) -> String {
+    format!(
+        "OdpSlide(index={}, name={}, blocks={}, notes={}, comments={})",
+        slide.index,
+        option_text_preview_repr(slide.name.as_deref()),
+        structure_list_repr(&slide.blocks, |block| odf_block_repr(block)),
+        structure_list_repr(&slide.notes, |block| odf_block_repr(block)),
+        structure_list_repr(&slide.comments, |block| odf_block_repr(block)),
+    )
+}
+
+fn odp_structure_repr(odp: &SharedOdpStructure) -> String {
+    format!(
+        "OdpStructure(slides={}, unreadable_parts={}, entries_truncated={}, text_truncated={})",
+        structure_list_repr(&odp.slides, |slide| odp_slide_repr(slide)),
+        structure_list_repr(&odp.unreadable_parts, |part| text_preview_repr(part)),
+        odp.entries_truncated,
+        odp.text_truncated,
     )
 }
 
@@ -6166,6 +6337,575 @@ impl PptxComment {
 
     fn __repr__(&self) -> String {
         pptx_comment_repr(&self.inner)
+    }
+}
+
+/// The ODT payload (the `document_structure` report's `payload` for an odt):
+/// thin getters over the binding-private shared view of the core's struct;
+/// `==` is structural.
+#[pyclass(module = "_tors_documents")]
+pub struct OdtStructure {
+    inner: Arc<SharedOdtStructure>,
+}
+
+#[pymethods]
+impl OdtStructure {
+    /// The body's blocks, document order.
+    #[getter]
+    fn blocks(&self) -> Vec<OdfBlock> {
+        self.inner
+            .blocks
+            .iter()
+            .map(|block| OdfBlock {
+                inner: Arc::clone(block),
+            })
+            .collect()
+    }
+
+    /// The footnote bodies, reference order.
+    #[getter]
+    fn footnotes(&self) -> Vec<OdfBlock> {
+        self.inner
+            .footnotes
+            .iter()
+            .map(|block| OdfBlock {
+                inner: Arc::clone(block),
+            })
+            .collect()
+    }
+
+    /// The endnote bodies, reference order.
+    #[getter]
+    fn endnotes(&self) -> Vec<OdfBlock> {
+        self.inner
+            .endnotes
+            .iter()
+            .map(|block| OdfBlock {
+                inner: Arc::clone(block),
+            })
+            .collect()
+    }
+
+    /// The comment bodies, document order.
+    #[getter]
+    fn comments(&self) -> Vec<OdfBlock> {
+        self.inner
+            .comments
+            .iter()
+            .map(|block| OdfBlock {
+                inner: Arc::clone(block),
+            })
+            .collect()
+    }
+
+    /// Parts that could not be used (a corrupt, unreadable, or over-cap
+    /// (> 2 MiB) manifest reported without inspecting its declarations once
+    /// the plaintext content parsed; a readable manifest within the 2 MiB cap
+    /// declaring `manifest:encryption-data` refuses fail-closed).
+    #[getter]
+    fn unreadable_parts(&self) -> Vec<&str> {
+        self.inner
+            .unreadable_parts
+            .iter()
+            .map(AsRef::as_ref)
+            .collect()
+    }
+
+    /// True when the entry budget or cumulative text budget stopped the build.
+    #[getter]
+    fn entries_truncated(&self) -> bool {
+        self.inner.entries_truncated
+    }
+
+    /// True when the cumulative text budget omitted an entry or a bounded
+    /// metadata field was capped.
+    #[getter]
+    fn text_truncated(&self) -> bool {
+        self.inner.text_truncated
+    }
+
+    /// Structural equality (all seven fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        odt_structure_repr(&self.inner)
+    }
+}
+
+/// The ODS payload (the `document_structure` report's `payload` for an ods).
+#[pyclass(module = "_tors_documents")]
+pub struct OdsStructure {
+    inner: Arc<SharedOdsStructure>,
+}
+
+#[pymethods]
+impl OdsStructure {
+    /// The sheets, document order.
+    #[getter]
+    fn sheets(&self) -> Vec<OdfTable> {
+        self.inner
+            .sheets
+            .iter()
+            .map(|sheet| OdfTable {
+                inner: Arc::clone(sheet),
+            })
+            .collect()
+    }
+
+    /// Parts that could not be used.
+    #[getter]
+    fn unreadable_parts(&self) -> Vec<&str> {
+        self.inner
+            .unreadable_parts
+            .iter()
+            .map(AsRef::as_ref)
+            .collect()
+    }
+
+    /// True when the entry budget or cumulative text budget stopped the build.
+    #[getter]
+    fn entries_truncated(&self) -> bool {
+        self.inner.entries_truncated
+    }
+
+    /// True when the cumulative text budget omitted an entry or a bounded
+    /// metadata field or cell value was capped.
+    #[getter]
+    fn text_truncated(&self) -> bool {
+        self.inner.text_truncated
+    }
+
+    /// Structural equality (all four fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        ods_structure_repr(&self.inner)
+    }
+}
+
+/// The ODP payload (the `document_structure` report's `payload` for an odp).
+#[pyclass(module = "_tors_documents")]
+pub struct OdpStructure {
+    inner: Arc<SharedOdpStructure>,
+}
+
+#[pymethods]
+impl OdpStructure {
+    /// The slides, document order.
+    #[getter]
+    fn slides(&self) -> Vec<OdpSlide> {
+        self.inner
+            .slides
+            .iter()
+            .map(|slide| OdpSlide {
+                inner: Arc::clone(slide),
+            })
+            .collect()
+    }
+
+    /// Parts that could not be used.
+    #[getter]
+    fn unreadable_parts(&self) -> Vec<&str> {
+        self.inner
+            .unreadable_parts
+            .iter()
+            .map(AsRef::as_ref)
+            .collect()
+    }
+
+    /// True when the entry budget or cumulative text budget stopped the build.
+    #[getter]
+    fn entries_truncated(&self) -> bool {
+        self.inner.entries_truncated
+    }
+
+    /// True when the cumulative text budget omitted an entry or a bounded
+    /// metadata field was capped.
+    #[getter]
+    fn text_truncated(&self) -> bool {
+        self.inner.text_truncated
+    }
+
+    /// Structural equality (all four fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        odp_structure_repr(&self.inner)
+    }
+}
+
+/// One ODP slide.
+#[pyclass(module = "_tors_documents")]
+pub struct OdpSlide {
+    inner: Arc<SharedOdpSlide>,
+}
+
+#[pymethods]
+impl OdpSlide {
+    /// 0-based document order (the container anchor).
+    #[getter]
+    fn index(&self) -> usize {
+        self.inner.index
+    }
+
+    /// The `draw:name` attribute.
+    #[getter]
+    fn name(&self) -> Option<&str> {
+        self.inner.name.as_deref()
+    }
+
+    /// The slide's blocks, document order.
+    #[getter]
+    fn blocks(&self) -> Vec<OdfBlock> {
+        self.inner
+            .blocks
+            .iter()
+            .map(|block| OdfBlock {
+                inner: Arc::clone(block),
+            })
+            .collect()
+    }
+
+    /// The `presentation:notes` bodies.
+    #[getter]
+    fn notes(&self) -> Vec<OdfBlock> {
+        self.inner
+            .notes
+            .iter()
+            .map(|block| OdfBlock {
+                inner: Arc::clone(block),
+            })
+            .collect()
+    }
+
+    /// The `office:annotation` bodies.
+    #[getter]
+    fn comments(&self) -> Vec<OdfBlock> {
+        self.inner
+            .comments
+            .iter()
+            .map(|block| OdfBlock {
+                inner: Arc::clone(block),
+            })
+            .collect()
+    }
+
+    /// Structural equality (all five fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        odp_slide_repr(&self.inner)
+    }
+}
+
+/// One ODF block.
+#[pyclass(module = "_tors_documents")]
+pub struct OdfBlock {
+    inner: Arc<SharedOdfBlock>,
+}
+
+#[pymethods]
+impl OdfBlock {
+    /// `"heading" | "paragraph" | "list" | "list_item" | "table" | "frame" |
+    /// "group"`.
+    #[getter]
+    fn kind(&self) -> &str {
+        self.inner.kind
+    }
+
+    /// The block's visible text.
+    #[getter]
+    fn text(&self) -> &str {
+        &self.inner.text
+    }
+
+    /// Headings: the declared outline level. Lists and list items: the
+    /// 0-based nesting depth.
+    #[getter]
+    fn level(&self) -> Option<u32> {
+        self.inner.level
+    }
+
+    /// The raw `text:style-name` / `draw:style-name`.
+    #[getter]
+    fn style_name(&self) -> Option<&str> {
+        self.inner.style_name.as_deref()
+    }
+
+    /// `kind == "table"` only: the grid.
+    #[getter]
+    fn table(&self) -> Option<OdfTable> {
+        self.inner.table.as_ref().map(|table| OdfTable {
+            inner: Arc::clone(table),
+        })
+    }
+
+    /// The block's hyperlinks, document order. On ODT/ODP `"table"` blocks,
+    /// hyperlinks from table cells are attached here in row-major order.
+    #[getter]
+    fn links(&self) -> Vec<OdfLink> {
+        self.inner
+            .links
+            .iter()
+            .map(|link| OdfLink {
+                inner: Arc::clone(link),
+            })
+            .collect()
+    }
+
+    /// The block's image references, document order (metadata only). On
+    /// ODT/ODP `"table"` blocks, inline images from table cells are attached
+    /// here in row-major order.
+    #[getter]
+    fn images(&self) -> Vec<OdfImage> {
+        self.inner
+            .images
+            .iter()
+            .map(|image| OdfImage {
+                inner: Arc::clone(image),
+            })
+            .collect()
+    }
+
+    /// Structural equality (all seven fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        odf_block_repr(&self.inner)
+    }
+}
+
+/// One ODF table or spreadsheet sheet.
+#[pyclass(module = "_tors_documents")]
+pub struct OdfTable {
+    inner: Arc<SharedOdfTable>,
+}
+
+#[pymethods]
+impl OdfTable {
+    /// The declared `table:name`.
+    #[getter]
+    fn name(&self) -> Option<&str> {
+        self.inner.name.as_deref()
+    }
+
+    /// The populated grid's row extent.
+    #[getter]
+    fn rows(&self) -> usize {
+        self.inner.rows
+    }
+
+    /// The populated grid's column extent.
+    #[getter]
+    fn cols(&self) -> usize {
+        self.inner.cols
+    }
+
+    /// The number of grid rows declared inside `table:table-header-rows`.
+    #[getter]
+    fn header_rows(&self) -> usize {
+        self.inner.header_rows
+    }
+
+    /// The populated cells, row-major.
+    #[getter]
+    fn cells(&self) -> Vec<OdfCell> {
+        self.inner
+            .cells
+            .iter()
+            .map(|cell| OdfCell {
+                inner: Arc::clone(cell),
+            })
+            .collect()
+    }
+
+    /// Structural equality (all five fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        odf_table_repr(&self.inner)
+    }
+}
+
+/// One ODF table cell.
+#[pyclass(module = "_tors_documents")]
+pub struct OdfCell {
+    inner: Arc<documents_impl::OdfCell>,
+}
+
+#[pymethods]
+impl OdfCell {
+    /// 0-based row.
+    #[getter]
+    fn row(&self) -> usize {
+        self.inner.row
+    }
+
+    /// 0-based starting column.
+    #[getter]
+    fn col(&self) -> usize {
+        self.inner.col
+    }
+
+    /// The cell's typed value: bool | float | str | None, as the file states
+    /// it (`office:value-type`). ODS `date`/`time` values are declared typed
+    /// strings (`str`), so unlike xlsx decoded temporals they are capped by
+    /// `max_cell_chars` and set `value_truncated`.
+    #[getter]
+    fn value(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match &self.inner.value {
+            documents_impl::OdfScalar::Empty => Ok(py.None().into_any()),
+            documents_impl::OdfScalar::Bool(value) => {
+                let Ok(obj) = value.into_pyobject(py);
+                Ok(obj.to_owned().into_any().unbind())
+            }
+            documents_impl::OdfScalar::Number(value) => {
+                let Ok(obj) = value.into_pyobject(py);
+                Ok(obj.into_any().unbind())
+            }
+            documents_impl::OdfScalar::Text(value) => {
+                let Ok(obj) = value.as_str().into_pyobject(py);
+                Ok(obj.into_any().unbind())
+            }
+            _ => Err(PyValueError::new_err("unsupported ODF cell scalar variant")),
+        }
+    }
+
+    /// The cell's visible text (its paragraphs joined, one per line).
+    #[getter]
+    fn text(&self) -> &str {
+        &self.inner.text
+    }
+
+    /// The declared `table:formula`, verbatim.
+    #[getter]
+    fn formula(&self) -> Option<&str> {
+        self.inner.formula.as_deref()
+    }
+
+    /// The declared `table:number-rows-spanned` (1 when undeclared), clamped
+    /// to the 1,048,576 grid ceiling.
+    #[getter]
+    fn row_span(&self) -> usize {
+        self.inner.row_span
+    }
+
+    /// The declared `table:number-columns-spanned` (1 when undeclared),
+    /// clamped to the 1,048,576 grid ceiling.
+    #[getter]
+    fn col_span(&self) -> usize {
+        self.inner.col_span
+    }
+
+    /// True for a `table:covered-table-cell`.
+    #[getter]
+    fn covered(&self) -> bool {
+        self.inner.covered
+    }
+
+    /// True when this cell's `value` text was capped at the per-field limit.
+    #[getter]
+    fn value_truncated(&self) -> bool {
+        self.inner.value_truncated
+    }
+
+    /// True when this cell's formula text was capped at the per-field limit.
+    #[getter]
+    fn formula_truncated(&self) -> bool {
+        self.inner.formula_truncated
+    }
+
+    /// Structural equality (all ten fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        odf_cell_repr(&self.inner)
+    }
+}
+
+/// One ODF hyperlink.
+#[pyclass(module = "_tors_documents")]
+pub struct OdfLink {
+    inner: Arc<documents_impl::OdfLink>,
+}
+
+#[pymethods]
+impl OdfLink {
+    /// The linked runs' text.
+    #[getter]
+    fn text(&self) -> &str {
+        &self.inner.text
+    }
+
+    /// The `xlink:href` target.
+    #[getter]
+    fn href(&self) -> Option<&str> {
+        self.inner.href.as_deref()
+    }
+
+    /// The `xlink:title` hover text.
+    #[getter]
+    fn title(&self) -> Option<&str> {
+        self.inner.title.as_deref()
+    }
+
+    /// Structural equality (all three fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        odf_link_repr(&self.inner)
+    }
+}
+
+/// One ODF image reference (bytes never cross this surface).
+#[pyclass(module = "_tors_documents")]
+pub struct OdfImage {
+    inner: Arc<documents_impl::OdfImage>,
+}
+
+#[pymethods]
+impl OdfImage {
+    /// The `xlink:href` target.
+    #[getter]
+    fn href(&self) -> Option<&str> {
+        self.inner.href.as_deref()
+    }
+
+    /// The enclosing frame's `draw:name`.
+    #[getter]
+    fn name(&self) -> Option<&str> {
+        self.inner.name.as_deref()
+    }
+
+    /// The accessibility text (`svg:title`, then `svg:desc`).
+    #[getter]
+    fn alt_text(&self) -> Option<&str> {
+        self.inner.alt_text.as_deref()
+    }
+
+    /// Structural equality (all three fields).
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        odf_image_repr(&self.inner)
     }
 }
 
@@ -8898,7 +9638,7 @@ fn refuse_non_regular(
 /// (knowable only
 /// after the sniff), this one names the knob and states the doctrine:
 /// an explicit budget binds every lane; the 32 MiB default is the
-/// core's post-read check on the anydoc/oxide/HTML/msg lanes. `None` never
+/// core's post-read check on the anydoc/oxide/HTML/msg/ODF lanes. `None` never
 /// refuses here. Directories flow past untouched, the same deliberate
 /// pass `refuse_non_regular` gives them: a directory is a kind refusal
 /// (the read's own EISDIR `OSError`, the pinned doctrine), never a size
@@ -8937,7 +9677,7 @@ fn refuse_over_ceiling(
         "the document is {} and the input ceiling is {} (an explicit max_bytes is binding \
          on every engine lane — pdf and HTML included — and is checked before any work \
          runs; under the default max_bytes=None the read is bounded in two phases: the \
-         metered anydoc, office_oxide, HTML, and msg lanes refuse during the read at the 32 MiB \
+         metered anydoc, office_oxide, HTML, msg, and ODF lanes refuse during the read at the 32 MiB \
          ceiling, while the pdf lane reads under the 512 MiB backstop): split \
          the file, or pass a larger max_bytes",
         render_size(size as usize),
@@ -10358,6 +11098,15 @@ fn _tors_documents(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PptxLink>()?;
     m.add_class::<PptxImage>()?;
     m.add_class::<PptxComment>()?;
+    m.add_class::<OdtStructure>()?;
+    m.add_class::<OdsStructure>()?;
+    m.add_class::<OdpStructure>()?;
+    m.add_class::<OdpSlide>()?;
+    m.add_class::<OdfBlock>()?;
+    m.add_class::<OdfTable>()?;
+    m.add_class::<OdfCell>()?;
+    m.add_class::<OdfLink>()?;
+    m.add_class::<OdfImage>()?;
     m.add_class::<XlsxStructure>()?;
     m.add_class::<XlsxSheet>()?;
     m.add_class::<XlsxCell>()?;

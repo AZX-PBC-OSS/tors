@@ -15,9 +15,10 @@ use libfuzzer_sys::fuzz_target;
 use tors::documents_impl::{
     Backend, ConvertOptions, DEFAULT_STRUCTURE_FIELD_CHARS, DEFAULT_XLSX_CELL_CHARS, Kind,
     MAX_STRUCTURE_ENTRIES, MAX_STRUCTURE_TEXT_BYTES, MAX_XLSX_NUMBER_FORMAT_CHARS,
-    MAX_XLSX_STRUCTURE_TEXT_BYTES, PptxStructure, StructureOptions, StructurePayload, XlsxScalar,
-    XlsxStructure, document_structure, has_macros, html_extract, html_title,
-    probe_structure_capability, read_bounded_into, sniff, to_markdown_with, to_text_with,
+    MAX_XLSX_STRUCTURE_TEXT_BYTES, OdfScalar, OdtStructure, PptxStructure, StructureOptions,
+    StructurePayload, XlsxScalar, XlsxStructure, document_structure, has_macros, html_extract,
+    html_title, probe_structure_capability, read_bounded_into, sniff, to_markdown_with,
+    to_text_with,
 };
 
 #[path = "temporal_iso.rs"]
@@ -35,8 +36,14 @@ const XLSX_SEED: &[u8] = include_bytes!("../seeds/documents_nonpdf/xlsx_temporal
 /// (`NonPdfFormat::Pptx`), the payload length, then the raw ZIP. Validated once
 /// at startup by `verify_pptx_seed`.
 const PPTX_SEED: &[u8] = include_bytes!("../seeds/documents_nonpdf/pptx_structure");
+/// Committed ODF seeds, framed the same 6 bytes: selector 9
+/// (`NonPdfFormat::Odt`), 10 (`Ods`), and 11 (`Odp`), each followed by the raw
+/// ZIP. Validated once at startup by `verify_odf_seed`.
+const ODT_SEED: &[u8] = include_bytes!("../seeds/documents_nonpdf/odt_structure");
+const ODS_SEED: &[u8] = include_bytes!("../seeds/documents_nonpdf/ods_structure");
+const ODP_SEED: &[u8] = include_bytes!("../seeds/documents_nonpdf/odp_structure");
 
-#[derive(Arbitrary, Clone, Copy, Debug)]
+#[derive(Arbitrary, Clone, Copy, Debug, PartialEq, Eq)]
 enum NonPdfFormat {
     Html,
     Xhtml,
@@ -101,16 +108,15 @@ impl NonPdfFormat {
 /// forces an explicit structure-capability decision here.
 const fn kind_supports_structure(kind: Kind) -> bool {
     match kind {
-        Kind::Html | Kind::Docx | Kind::Excel | Kind::Pptx | Kind::Msg => true,
-        Kind::Pdf
-        | Kind::Doc
-        | Kind::Ppt
-        | Kind::Rtf
+        Kind::Html
+        | Kind::Docx
+        | Kind::Excel
+        | Kind::Pptx
+        | Kind::Msg
         | Kind::Odt
         | Kind::Ods
-        | Kind::Odp
-        | Kind::Epub
-        | Kind::Csv => false,
+        | Kind::Odp => true,
+        Kind::Pdf | Kind::Doc | Kind::Ppt | Kind::Rtf | Kind::Epub | Kind::Csv => false,
     }
 }
 
@@ -128,7 +134,10 @@ struct Input<'a> {
 fuzz_target!(init: {
     verify_xlsx_seed();
     verify_pptx_seed();
-    verify_pptx_entry_accounting()
+    verify_pptx_entry_accounting();
+    verify_odf_seed(ODT_SEED, NonPdfFormat::Odt);
+    verify_odf_seed(ODS_SEED, NonPdfFormat::Ods);
+    verify_odf_seed(ODP_SEED, NonPdfFormat::Odp);
 }, |input: Input<'_>| {
     fuzz_one(input);
 });
@@ -288,6 +297,9 @@ fn fuzz_one(input: Input<'_>) {
             match report.payload {
                 StructurePayload::Xlsx(xlsx) => assert_xlsx_structure_contract(&xlsx),
                 StructurePayload::Pptx(pptx) => assert_pptx_structure_contract(&pptx),
+                StructurePayload::Odt(odt) => assert_odt_structure_contract(&odt),
+                StructurePayload::Ods(ods) => assert_ods_structure_contract(&ods),
+                StructurePayload::Odp(odp) => assert_odp_structure_contract(&odp),
                 _ => {}
             }
         }
@@ -338,7 +350,249 @@ fn fuzz_one(input: Input<'_>) {
     }
 }
 
-/// Assert a string field respects `DEFAULT_XLSX_CELL_CHARS` and charge its
+/// Assert a bounded metadata field respects the shared 32,768-scalar-value cap
+/// and charge its UTF-8 byte length against the cumulative payload budget.
+fn charge_metadata_field(text: &str, label: &str, text_bytes: &mut usize) {
+    assert!(
+        text.chars().count() <= DEFAULT_STRUCTURE_FIELD_CHARS,
+        "{label} exceeded the per-field cap: {} scalars",
+        text.chars().count()
+    );
+    *text_bytes = text_bytes.saturating_add(text.len());
+}
+
+/// Verify once at fuzzer startup that a committed ODF seed decodes through
+/// `Arbitrary` into its selected format, reaches `document_structure`, and
+/// satisfies the ODF contract with a few parse sentinels.
+fn verify_odf_seed(seed: &[u8], format: NonPdfFormat) {
+    let seed_input = Input::arbitrary_take_rest(Unstructured::new(seed))
+        .expect("committed ODF seed must decode via Arbitrary");
+    assert_eq!(
+        seed_input.format, format,
+        "committed ODF seed selects the wrong NonPdfFormat"
+    );
+    assert_eq!(
+        seed_input.data,
+        &seed[6..],
+        "committed ODF seed must borrow the contiguous ZIP payload after the 6-byte header"
+    );
+    assert_eq!(
+        usize::from(seed_input.ceiling),
+        seed_input.data.len(),
+        "committed ODF seed ceiling must match payload length"
+    );
+    let report = document_structure(
+        seed_input.data.to_vec(),
+        None,
+        Some(format.as_str()),
+        Backend::Auto,
+        &StructureOptions::default(),
+    )
+    .expect("committed ODF seed must parse through document_structure");
+    match report.payload {
+        StructurePayload::Odt(odt) => {
+            assert!(
+                odt.blocks.iter().any(|block| block.kind == "heading"),
+                "committed ODT seed must exercise heading marshalling"
+            );
+            assert!(
+                odt.blocks.iter().any(|block| !block.links.is_empty()),
+                "committed ODT seed must exercise link marshalling"
+            );
+            assert!(
+                !odt.footnotes.is_empty() && !odt.comments.is_empty(),
+                "committed ODT seed must exercise note and comment marshalling"
+            );
+            assert_odt_structure_contract(&odt);
+        }
+        StructurePayload::Ods(ods) => {
+            assert!(
+                ods.sheets
+                    .iter()
+                    .any(|sheet| sheet.name.as_deref() == Some("units")),
+                "committed ODS seed must exercise sheet marshalling"
+            );
+            assert_ods_structure_contract(&ods);
+        }
+        StructurePayload::Odp(odp) => {
+            assert!(
+                odp.slides.len() >= 2 && odp.slides.iter().any(|slide| !slide.notes.is_empty()),
+                "committed ODP seed must exercise slide and note marshalling"
+            );
+            assert_odp_structure_contract(&odp);
+        }
+        _ => panic!("committed ODF seed returned a non-ODF payload"),
+    }
+}
+
+/// The ODF block kind vocabulary.
+const ODF_BLOCK_KINDS: [&str; 7] = [
+    "heading",
+    "paragraph",
+    "list",
+    "list_item",
+    "table",
+    "frame",
+    "group",
+];
+
+fn assert_odf_block_contract(
+    block: &tors::documents_impl::OdfBlock,
+    text_bytes: &mut usize,
+    entries: &mut usize,
+) {
+    assert!(
+        ODF_BLOCK_KINDS.contains(&block.kind),
+        "ODF block kind escaped the vocabulary: {:?}",
+        block.kind
+    );
+    *entries = entries.saturating_add(1);
+    *text_bytes = text_bytes.saturating_add(block.text.len());
+    if let Some(style) = &block.style_name {
+        charge_metadata_field(style, "odf block.style_name", text_bytes);
+    }
+    for link in &block.links {
+        *entries = entries.saturating_add(1);
+        *text_bytes = text_bytes.saturating_add(link.text.len());
+        for text in [link.href.as_ref(), link.title.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            charge_metadata_field(text, "odf link metadata", text_bytes);
+        }
+    }
+    for image in &block.images {
+        *entries = entries.saturating_add(1);
+        for text in [
+            image.href.as_ref(),
+            image.name.as_ref(),
+            image.alt_text.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            charge_metadata_field(text, "odf image metadata", text_bytes);
+        }
+    }
+    if let Some(table) = &block.table {
+        assert_eq!(block.kind, "table", "only a table block carries a table");
+        assert_odf_table_contract(table, text_bytes, entries);
+    } else {
+        assert_ne!(block.kind, "table", "a table block must carry its grid");
+    }
+}
+
+fn assert_odf_table_contract(
+    table: &tors::documents_impl::OdfTable,
+    text_bytes: &mut usize,
+    entries: &mut usize,
+) {
+    *entries = entries.saturating_add(1);
+    if let Some(name) = &table.name {
+        charge_metadata_field(name, "odf table.name", text_bytes);
+    }
+    assert!(table.rows <= 1_048_576, "odf table rows escaped the clamp");
+    assert!(table.cols <= 1_048_576, "odf table cols escaped the clamp");
+    assert!(table.header_rows <= 1_048_576);
+    for cell in &table.cells {
+        *entries = entries.saturating_add(1);
+        assert!(
+            cell.row < table.rows && cell.col < table.cols,
+            "odf cell ({}, {}) fell outside its {}x{} grid",
+            cell.row,
+            cell.col,
+            table.rows,
+            table.cols
+        );
+        assert!(cell.row_span >= 1 && cell.col_span >= 1);
+        assert!(
+            cell.row.saturating_add(cell.row_span) <= table.rows,
+            "odf row span escaped its grid"
+        );
+        assert!(
+            cell.col.saturating_add(cell.col_span) <= table.cols,
+            "odf column span escaped its grid"
+        );
+        *text_bytes = text_bytes.saturating_add(cell.text.len());
+        if let OdfScalar::Text(value) = &cell.value {
+            charge_metadata_field(value, "odf cell.value", text_bytes);
+        }
+        if let Some(formula) = &cell.formula {
+            charge_metadata_field(formula, "odf cell.formula", text_bytes);
+        }
+    }
+}
+
+fn odf_payload_contract(unreadable_parts: &[String], text_bytes: &mut usize, entries: &mut usize) {
+    for part in unreadable_parts {
+        *entries = entries.saturating_add(1);
+        charge_metadata_field(part, "odf unreadable_parts", text_bytes);
+    }
+}
+
+fn assert_odf_budget(entries: usize, text_bytes: usize) {
+    assert!(
+        entries <= MAX_STRUCTURE_ENTRIES,
+        "emitted ODF entries exceeded MAX_STRUCTURE_ENTRIES ({MAX_STRUCTURE_ENTRIES}): {entries}"
+    );
+    assert!(
+        text_bytes <= MAX_STRUCTURE_TEXT_BYTES,
+        "emitted ODF text exceeded the cumulative byte budget: {text_bytes}"
+    );
+}
+
+fn assert_odt_structure_contract(odt: &OdtStructure) {
+    let mut text_bytes = 0usize;
+    let mut entries = 0usize;
+    odf_payload_contract(&odt.unreadable_parts, &mut text_bytes, &mut entries);
+    for block in odt
+        .blocks
+        .iter()
+        .chain(&odt.footnotes)
+        .chain(&odt.endnotes)
+        .chain(&odt.comments)
+    {
+        assert_odf_block_contract(block, &mut text_bytes, &mut entries);
+    }
+    assert_odf_budget(entries, text_bytes);
+}
+
+fn assert_ods_structure_contract(ods: &tors::documents_impl::OdsStructure) {
+    let mut text_bytes = 0usize;
+    let mut entries = 0usize;
+    odf_payload_contract(&ods.unreadable_parts, &mut text_bytes, &mut entries);
+    for sheet in &ods.sheets {
+        assert_odf_table_contract(sheet, &mut text_bytes, &mut entries);
+    }
+    assert_odf_budget(entries, text_bytes);
+}
+
+fn assert_odp_structure_contract(odp: &tors::documents_impl::OdpStructure) {
+    let mut text_bytes = 0usize;
+    let mut entries = 0usize;
+    odf_payload_contract(&odp.unreadable_parts, &mut text_bytes, &mut entries);
+    for (index, slide) in odp.slides.iter().enumerate() {
+        assert_eq!(
+            slide.index, index,
+            "odp slide indices must be document order"
+        );
+        entries = entries.saturating_add(1);
+        if let Some(name) = &slide.name {
+            charge_metadata_field(name, "odp slide.name", &mut text_bytes);
+        }
+        for block in slide
+            .blocks
+            .iter()
+            .chain(&slide.notes)
+            .chain(&slide.comments)
+        {
+            assert_odf_block_contract(block, &mut text_bytes, &mut entries);
+        }
+    }
+    assert_odf_budget(entries, text_bytes);
+}
+
+/// Assert a bounded metadata field respects `DEFAULT_XLSX_CELL_CHARS` and charge its
 /// UTF-8 byte length against the cumulative payload budget.
 fn charge_bounded_field(text: &str, label: &str, text_bytes: &mut usize) {
     let codepoints = text.chars().count();
@@ -685,17 +939,6 @@ fn verify_pptx_seed() {
         "committed PPTX seed must exercise table-cell marshalling"
     );
     assert_pptx_structure_contract(&pptx);
-}
-
-/// Assert a bounded metadata field respects the shared 32,768-scalar-value cap
-/// and charge its UTF-8 byte length against the cumulative payload budget.
-fn charge_metadata_field(text: &str, label: &str, text_bytes: &mut usize) {
-    assert!(
-        text.chars().count() <= DEFAULT_STRUCTURE_FIELD_CHARS,
-        "{label} exceeded the per-field cap: {} scalars",
-        text.chars().count()
-    );
-    *text_bytes = text_bytes.saturating_add(text.len());
 }
 
 /// The PPTX structure payload's contract on whatever deck the bytes happen to

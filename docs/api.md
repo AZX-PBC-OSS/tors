@@ -11652,8 +11652,8 @@ Document-format extraction: PDF, the office and text formats (doc/docx, xls/xlsx
 ppt/pptx, rtf, odt/ods/odp, epub, csv/tsv), Outlook `.msg` messages, and HTML, converted
 to GitHub-Flavored Markdown or plain text, with native work GIL-released on every call,
 the same discipline as every function above. Beyond conversion, the [`document_structure`](#torsdocumentsdocument_structure)
-probe serves the office/html/msg families' parse trees — the structure surface for
-docx/xlsx/pptx/html/msg; PDF's structure answer is `page_geometry`/`page_layout`/`page_tables`,
+probe serves the office/ODF/html/msg families' parse trees — the structure surface for
+docx/xlsx/pptx/odt/ods/odp/html/msg; PDF's structure answer is `page_geometry`/`page_layout`/`page_tables`,
 and its per-page content surfaces are
 [`pdf_page_markdown`](#torsdocumentspdf_page_markdown),
 [`pdf_page_text`](#torsdocumentspdf_page_text),
@@ -14024,6 +14024,9 @@ The structure surface: one report whose resolved
 [`DocxStructure`](#torsdocumentsdocxstructure) /
 [`XlsxStructure`](#torsdocumentsxlsxstructure) /
 [`PptxStructure`](#torsdocumentspptxstructure) /
+[`OdtStructure`](#torsdocumentsodtstructure) /
+[`OdsStructure`](#torsdocumentsodsstructure) /
+[`OdpStructure`](#torsdocumentsodpstructure) /
 [`HtmlStructure`](#torsdocumentshtmlstructure) /
 [`MsgStructure`](#torsdocumentsmsgstructure) — narrow with
 `isinstance(report.payload, ...)`. The full routing table, refusal
@@ -14064,6 +14067,19 @@ section](documents.md#document-structure) of
   slide comments with their resolved author; `has_macros`;
   `unreadable_parts`. A `ppsx` slideshow package resolves as `pptx` and is
   served identically on both lanes (`anydoc` and `office_oxide`).
+- **odt**: this crate's own streaming `content.xml` reader — the body's
+  blocks (headings with their declared outline level and style name,
+  paragraphs, list containers and items with their nesting depth, tables,
+  frames, groups), the footnote/endnote bodies, the annotation comments,
+  hyperlinks, and metadata-only image references.
+- **ods**: the same reader — the sheets, typed cell values as the file
+  states them (`office:value-type`), formulas, spans, covered cells, header
+  rows, and a grid extent trailing empty filler repeats never grow.
+  `max_cell_chars` caps typed string values (including `date`/`time` strings)
+  and formulas, setting `value_truncated`/`formula_truncated` and
+  `text_truncated`.
+- **odp**: the same reader — the pages, their frame blocks, speaker notes,
+  and comments.
 - **html**: the conversion lane's own parse run once with the structure
   collector on — the flat node array (the NINE reachable kinds, parents
   precede children), heading `id` attributes, link annotations with byte
@@ -14081,12 +14097,17 @@ section](documents.md#document-structure) of
 
 Entries carry container anchors, never boxes — no coordinates anywhere
 (the coordinate surfaces are `page_geometry`/`page_tables`/`page_layout`).
-Every refused format (pdf, doc/xls/ppt, rtf/odt/ods/odp/epub/csv)
+Every refused format (pdf, doc/xls/ppt, rtf/epub/csv)
 refuses on EVERY backend with a format-level `ValueError` fired before
 the authoritative whole-document read (a ZIP whose outer directory lies past the prefix resolves that tail
 directory first, and only one that will not defers the refusal to
 that read); the served office rows refuse
-`backend="anydoc"` as a capability; html's and msg's forced backends are
+`backend="anydoc"` as a capability; odt/ods/odp are served by this crate's
+own reader on `backend="auto"` only (`backend="oxide"` is conversion's
+`UnsupportedBackend` refusal because office_oxide cannot read ODF, while
+`backend="anydoc"` is a capability refusal because anydoc's ODF lane is
+whole-document markdown only); html's and msg's forced
+backends are
 conversion's own
 `UnsupportedBackend` pair; an OLE container under the Excel kind refuses
 with the legacy-xls-or-encrypted-xlsx union message. There is NO
@@ -14098,7 +14119,9 @@ links, images, section breaks, and reported footnote/endnote/comment
 counts; xlsx metadata entries — worksheets,
 chartsheets, unreadable sheets, unreadable parts, defined names, merged
 cells, hyperlinks, comments — and cells; pptx slides, shapes, paragraphs,
-tables, cells, links, images, comments, notes, and unreadable parts; html
+tables, cells, links, images, comments, notes, and unreadable parts; ODF
+blocks, tables and their cells, links, images, note/comment bodies, sheets,
+slides, and unreadable parts; html
 nodes and their grid cells) that truncates with
 `entries_truncated` (the kept prefix keeps the reading-order invariants;
 on xlsx, metadata is marshalled in Phase 1 before cells in Phase 2 so
@@ -14112,9 +14135,13 @@ text field (worksheet names, declared dimensions, worksheet damage notices,
 merged-cell ranges, chartsheet, unreadable-sheet, and unreadable-part names,
 defined name/value/sheet-name fields, hyperlink cell_ref/href/anchor/tooltip
 fields, comment cell_ref/author/text fields, cell string/error values, and
-cell formulas) in Unicode scalar values (`None` applies the 32,768 default — one above
-Excel's documented 32,767-character in-cell limit; decoded ISO-8601
-temporal values are bounded by construction and never cut) and all
+cell formulas), and on ods each typed string cell value (including `date` and
+`time` values, which are declared typed strings) and formula,
+in Unicode scalar values (`None` applies the 32,768 default, one above
+Excel's documented 32,767-character in-cell limit; on xlsx, decoded ISO-8601
+temporal values are bounded by construction and never cut, whereas ods
+`date`/`time` values are typed strings (`OdfCell.value` is `str`), so they are
+capped at `max_cell_chars` and set `value_truncated`) and all
 file-controlled variable-length text across the payload (including per-cell
 `number_format` codes; generated/static fields such as `XlsxCell.ref`,
 computed `used_range`, `type`, and `state` are bounded by construction)
@@ -14125,11 +14152,11 @@ flag (`value_truncated`, `formula_truncated`, or `text_truncated`), any cap
 or budget stop sets `text_truncated` on the payload (and omitting sheets,
 cells, or metadata entries sets `entries_truncated`, plus
 `XlsxSheet.comments_truncated` if a sheet's comment list stopped early),
-and a non-`None` cap on a docx, pptx, html, or msg row is a `ValueError`
+and a non-`None` cap on a docx, pptx, odt, odp, html, or msg row is a `ValueError`
 (never silently ignored). A number-format code past 255 scalar values is
 omitted
 and reported on `number_format_omitted`, never truncated mid-token.
-Every DOCX, XLSX, and PPTX payload additionally keeps its emitted text inside
+Every DOCX, XLSX, PPTX, and ODF payload additionally keeps its emitted text inside
 the same shared 64 MiB cumulative budget and its bounded metadata fields (names, style
 ids, hrefs, anchors, tooltips, alt text, markers, unreadable-part names,
 damage notices) inside a 32,768-scalar-value per-field cap; prose is never
@@ -14220,6 +14247,7 @@ entries are read-only native classes: attributes have getters only.
 Attributes: `format: str` (the resolved
 format's vocabulary name — the same spelling the refusals use, provenance
 only) and `payload: DocxStructure | XlsxStructure | PptxStructure |
+OdtStructure | OdsStructure | OdpStructure |
 HtmlStructure | MsgStructure` (a fresh native object per access,
 structurally equal to
 its siblings; `isinstance` is the narrowing — a `format` string cannot
@@ -14400,6 +14428,99 @@ One slide comment; `==` is structural (both fields). Attributes: `author:
 str | None` (when the deck's author list resolves the comment's id; capped
 at 32,768 scalar values) and `text: str` (the comment body, bounded by the
 cumulative 64 MiB text budget like prose).
+
+## `tors.documents.OdtStructure`
+
+The odt payload from this crate's own streaming `content.xml` reader;
+`==` is structural (all seven fields). Attributes: `blocks:
+list[OdfBlock]` (document order), `footnotes: list[OdfBlock]` /
+`endnotes: list[OdfBlock]` (the `text:note-body` bodies, reference order),
+`comments: list[OdfBlock]` (`office:annotation` bodies), `unreadable_parts:
+list[str]` (a corrupt, unreadable, or over-cap (> 2 MiB)
+`META-INF/manifest.xml`, reported without inspecting its declarations only
+when the plaintext content parsed; a readable manifest within the 2 MiB cap
+declaring `manifest:encryption-data` refuses fail-closed; capped at 100
+entries and 32,768 scalar values per entry), `entries_truncated: bool`, and
+`text_truncated: bool`.
+
+## `tors.documents.OdsStructure`
+
+The ods payload; `==` is structural (all four fields). Attributes:
+`sheets: list[OdfTable]` (document order), `unreadable_parts: list[str]`,
+`entries_truncated: bool`, and `text_truncated: bool`.
+
+## `tors.documents.OdpStructure`
+
+The odp payload; `==` is structural (all four fields). Attributes:
+`slides: list[OdpSlide]` (document order), `unreadable_parts: list[str]`,
+`entries_truncated: bool`, and `text_truncated: bool`.
+
+## `tors.documents.OdpSlide`
+
+One odp page; `==` is structural (all five fields). Attributes: `index:
+int` (0-based document order), `name: str | None` (`draw:name`), `blocks:
+list[OdfBlock]` (frames, paragraphs, tables, and groups), `notes:
+list[OdfBlock]` (the `presentation:notes` bodies; `[]` when absent), and
+`comments: list[OdfBlock]`.
+
+## `tors.documents.OdfBlock`
+
+One ODF block; `==` is structural (all seven fields). Attributes: `kind:
+str` (`"heading" | "paragraph" | "list" | "list_item" | "table" |
+"frame" | "group"`, from the raw element), `text: str` (inline runs
+joined, `text:s` space runs expanded within the cumulative budget; `""`
+for list containers, groups, and table blocks), `level: int | None`
+(headings: the declared `text:outline-level`; lists and list items: the
+0-based nesting depth), `style_name: str | None` (the raw
+`text:style-name`/`draw:style-name`), `table: OdfTable | None`,
+`links: list[OdfLink]` (on ODT/ODP `"table"` blocks, table-cell hyperlinks
+attach here in row-major order), and `images: list[OdfImage]` (metadata only;
+on ODT/ODP `"table"` blocks, table-cell inline images attach here in row-major
+order).
+
+## `tors.documents.OdfTable`
+
+One ODF table or spreadsheet sheet; `==` is structural (all five fields).
+Attributes: `name: str | None` (`table:name`), `rows: int` / `cols: int`
+(the populated grid extent: a trailing run of empty repeated cells or rows
+never grows it, and it is clamped at 1,048,576), `header_rows: int` (the
+rows declared inside `table:table-header-rows`), and `cells:
+list[OdfCell]` (row-major; empty filler cells are not emitted, a
+`table:covered-table-cell` is emitted with `covered=True`).
+
+## `tors.documents.OdfCell`
+
+One ODF table cell; `==` is structural (all ten fields). On ODT/ODP tables,
+hyperlinks and inline images from cells attach to the owning `"table"`
+`OdfBlock` in row-major order; ODS sheets report values, text, and formulas
+only. Attributes: `row:
+int`, `col: int` (0-based; span-accumulated), `value: bool | float | str |
+None` (as the file states it through `office:value-type`; a `date`/`time`
+value is its declared string rather than a decoded calendar value, so unlike
+xlsx decoded temporals it is capped at `max_cell_chars` on ods and sets
+`value_truncated`), `text: str` (the
+cell's paragraphs joined, one per line — prose, never chopped at a scalar
+count), `formula: str | None` (`table:formula`, verbatim), `row_span: int`
+/ `col_span: int` (`table:number-rows-spanned` / `-columns-spanned`, 1 when
+undeclared, clamped to the 1,048,576 grid ceiling), `covered: bool`,
+`value_truncated: bool` (the typed value was
+capped at `max_cell_chars` on ods, or at the shared field cap elsewhere),
+and `formula_truncated: bool`.
+
+## `tors.documents.OdfLink`
+
+One ODF hyperlink (`text:a`); `==` is structural (all three fields).
+Attributes: `text: str` (the linked runs' prose, bounded by the cumulative
+text budget), `href: str | None` (`xlink:href`), and `title: str | None`
+(`xlink:title`).
+
+## `tors.documents.OdfImage`
+
+One ODF image reference — bytes never cross this surface; `==` is
+structural (all three fields). Attributes: `href: str | None`
+(`xlink:href`: a package path or an external URL), `name: str | None` (the
+enclosing frame's `draw:name`), and `alt_text: str | None` (`svg:title`,
+then `svg:desc`).
 
 ## `tors.documents.XlsxStructure`
 
