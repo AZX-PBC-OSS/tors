@@ -1814,6 +1814,43 @@ test("fromRules and fromKeys refuse unknown option keys fail-closed", () => {
   });
 });
 
+test("builders and folded scan methods refuse unknown option keys fail-closed", () => {
+  for (const build of [
+    () => Seg.literal("a", { caseinsensitiv: true }),
+    () => Seg.run("digits", { maxLen: 4 }),
+    () => Seg.digits(4, 4, { captured: true }),
+    () => Seg.delimited(".", "digits", { min_parts: 2 }),
+    () => Seg.repeat(Seg.literal("a"), { min: 1, max: 3, separator: "-" }),
+    () => Rule.builtin("b", "log:jwt_tokens", { validator: "luhn" }),
+    () => Rule.prefix("p", ["sk-"], { min_tail: 8 }),
+    () => Rule.segment("s", [Seg.digits(4)], { left_boundary: "word" }),
+    () => Rule.context("c", ["dob"], [Seg.digits(4)], { redact_target: "full" }),
+    () => Rule.literals("l", ["secret"], { caseinsensitiv: true }),
+    () => Rule.kv("k", ["api_key"], { separatorEquivalance: true, casefold: "unicode" }),
+  ]) {
+    refused("invalid_spec", build);
+  }
+
+  withHandle(CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 4 })]), (redactor) => {
+    for (const options of [
+      { maxchars: 8 },
+      { resolveOverlaps: false },
+      { extra: true },
+      { toString: "x" },
+    ]) {
+      refused("invalid_argument", () => redactor.matchedLabelsFolded("sk-1234", options));
+    }
+    for (const options of [
+      { maxchars: 8 },
+      { resolveOverlap: false },
+      { extra: true },
+      { toString: "x" },
+    ]) {
+      refused("invalid_argument", () => redactor.findSpansFolded("sk-1234", options));
+    }
+  });
+});
+
 test("compiled-handle text arguments are total, while spec and mode arguments stay strict", () => {
   withHandle(CompiledRedactor.fromRules([Rule.prefix("sk", ["sk-"], { minTail: 4 })]), (redactor) =>
     withHandle(CompiledKeyMatcher.fromKeys(["token"]), (matcher) => {

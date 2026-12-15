@@ -955,13 +955,13 @@ _PRESIGNED_SIG_NAMES = (
 )
 _PRESIGNED_SIG_RE = re.compile(
     r"((?a:(?<![A-Za-z0-9_]))(?:" + "|".join(_PRESIGNED_SIG_NAMES) + r")=)"
-    r"(?a:([0-9A-Za-z_%\-]+))",
+    r"(?a:([0-9A-Za-z_%\-+/][0-9A-Za-z_%\-+/=]*))",
     re.IGNORECASE,
 )
 
-#: The presigned-signature value class, as a membership set.
+#: The presigned-signature continuation value class, as a membership set.
 _PRESIGNED_SIG_VALUE_CHARS: frozenset[str] = frozenset(
-    "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_%-"
+    "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_%-+/="
 )
 
 #: The EXTENDED credential-key set the ``uri_query_creds_extended`` rule
@@ -3659,7 +3659,7 @@ def _oauth_tokens_mask(text: str) -> str:
 def _is_presigned_token_right_boundary(text: str, end: int) -> bool:
     """Whether a token ends at a structural boundary, not glued payload."""
     return end >= len(text) or (
-        text[end] not in _PRESIGNED_SIG_VALUE_CHARS and text[end] not in "+/=~."
+        text[end] not in _PRESIGNED_SIG_VALUE_CHARS and text[end] not in "~."
     )
 
 

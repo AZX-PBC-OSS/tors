@@ -278,6 +278,19 @@ const KEY_MATCHER_OPTION_KEYS: Readonly<Record<keyof KeyMatcherOptions, true>> =
   onLimitExceeded: true,
 };
 
+/** Closed set of option keys accepted by {@link CompiledRedactor.matchedLabelsFolded}. */
+const FOLD_OPTION_KEYS: Readonly<Record<keyof FoldOptions, true>> = {
+  mode: true,
+  maxChars: true,
+  foldFullstop: true,
+};
+
+/** Closed set of option keys accepted by {@link CompiledRedactor.findSpansFolded}. */
+const FOLDED_FIND_SPANS_OPTION_KEYS: Readonly<Record<keyof FoldedFindSpansOptions, true>> = {
+  ...FOLD_OPTION_KEYS,
+  resolveOverlaps: true,
+};
+
 /** A compiled redaction rule set, parsed once from the portable JSON spec. */
 export class CompiledRedactor implements Disposable {
   readonly #managed: ManagedHandle<WasmRedactorHandle>;
@@ -469,6 +482,12 @@ export class CompiledRedactor implements Disposable {
     const handle = this.#managed.live("matchedLabelsFolded");
     assertString(text, "text");
     const resolved = optionalOptions(options, "options");
+    assertKnownOptionKeys(
+      resolved,
+      FOLD_OPTION_KEYS,
+      "CompiledRedactor.matchedLabelsFolded",
+      "invalid_argument",
+    );
     assertValidOptionalUtf16(resolved.mode, "mode");
     const max = this.#overInputCap(text);
     if (max !== undefined) {
@@ -576,6 +595,12 @@ export class CompiledRedactor implements Disposable {
     const handle = this.#managed.live("findSpansFolded");
     assertString(text, "text");
     const resolved = optionalOptions(options, "options");
+    assertKnownOptionKeys(
+      resolved,
+      FOLDED_FIND_SPANS_OPTION_KEYS,
+      "CompiledRedactor.findSpansFolded",
+      "invalid_argument",
+    );
     assertValidOptionalUtf16(resolved.mode, "mode");
     const resolveOverlaps =
       resolved.resolveOverlaps === undefined ? true : resolved.resolveOverlaps;

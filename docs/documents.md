@@ -380,12 +380,14 @@ The rules in brief:
 - `max_bytes=` is the input budget. An explicit value binds every engine lane
   before the authoritative read or copy (capability-probing surfaces may first
   sniff/read their bounded 64 KiB prefix), overriding the default in either
-  direction; `None` reads under `MAX_INPUT_READ`, a finite 512 MiB read
-  ceiling enforced during the read itself (a bounded prefix picks the lane,
-  then the rest is read under that lane's ceiling), plus the existing
-  32 MiB default, a post-read check on the amplifying lanes (anydoc,
-  office_oxide, HTML, and msg; the HTML converter alone holds input and
-  output in memory at once, measured at ~23x input) only. On the PDF-only family `None` has no lane-specific
+  direction; `None` reads `path=` under a two-phase ceiling (a bounded prefix
+  picks the lane, then the rest of the file is read bounded during the read at
+  the 32 MiB default ceiling on the metered/amplifying lanes — anydoc,
+  office_oxide, HTML, msg, and odf; the HTML converter alone holds input and
+  output in memory at once, measured at ~23x input — or under `MAX_INPUT_READ`,
+  the finite 512 MiB backstop, on the PDF lane), while already-resident `data=`
+  bytes are checked by the core on entry against that lane's 32 MiB default
+  ceiling. On the PDF-only family `None` has no lane-specific
   32 MiB policy: those calls never run a metered lane, but they still
   read bounded by the 512 MiB backstop, a memory-safety floor rather than a
   lane policy, not unbounded. What the ceiling bounds is the bytes handed

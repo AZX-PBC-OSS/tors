@@ -959,6 +959,15 @@ _CORPUS: list[str] = [
     "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.-",
     "?X-Amz-Signature=abc123&x=1",
     "&X-Amz-Security-Token=a%2Bb",
+    "?X-Amz-Security-Token=QUJD+REVG/R0hJ==&next=1",
+    "?X-Amz-Security-Token=/path/to/cred==&next=1",
+    "?X-Goog-Signature=+leading/plus=",
+    "?X-Goog-Signature=QUJD+REVG/R0hJ",
+    '{"url": "https://s3/k?X-Amz-Security-Token=QUJD+REVG/R0hJ=="}',
+    "if sig==1:",
+    "signature==None",
+    "?sig=***",
+    "Signature=abc\u017f",
     "X-Goog-Signature=s1",
     "signature=s1",
     "sig=a%2Bb_c-d",
@@ -1601,8 +1610,8 @@ _CORPUS_CASES: list[str] = (
 #: pytest's collected-item count no longer proves that no case was dropped, so
 #: each loop asserts its executed total against the count this file had when
 #: every vector was its own item.
-_CORPUS_CASE_COUNT = 15_279
-_RULE_LANE_COUNT = 39  # 15,279 x 39 = 595,881 (lane, text) pairs
+_CORPUS_CASE_COUNT = 15_288
+_RULE_LANE_COUNT = 39  # 15,288 x 39 = 596,232 (lane, text) pairs
 _SWEEP_TEXT_COUNT = 67_200
 _QUOTE_SWEEP_TEXT_COUNT = 635
 _OAUTH_ESCAPE_SWEEP_TEXT_COUNT = 29_524

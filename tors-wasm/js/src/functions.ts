@@ -85,11 +85,17 @@ export interface ScrubLimitOptions {
  */
 export type ScrubReportLimitOptions = Pick<ScrubLimitOptions, "maxInputChars">;
 
-/** The keys a scrub call's limit bag carries. */
-const LIMIT_KEYS = ["maxInputChars", "onLimitExceeded", "overflowReplacement"] as const;
+/** Closed set of option keys accepted by a scrub call's limit bag. */
+const SCRUB_LIMIT_OPTION_KEYS: Readonly<Record<keyof ScrubLimitOptions, true>> = {
+  maxInputChars: true,
+  onLimitExceeded: true,
+  overflowReplacement: true,
+};
 
-/** The keys a report's limit bag carries. */
-const REPORT_LIMIT_KEYS = ["maxInputChars"] as const;
+/** Closed set of option keys accepted by a report call's limit bag. */
+const SCRUB_REPORT_LIMIT_OPTION_KEYS: Readonly<Record<keyof ScrubReportLimitOptions, true>> = {
+  maxInputChars: true,
+};
 
 /**
  * Read a scrub call's closed limit-options bag.
@@ -106,15 +112,16 @@ function readLimitOptions(
   options: ScrubLimitOptions | null | undefined,
   reportOnly: boolean,
 ): ScrubLimitOptions {
-  const keys: readonly string[] = reportOnly ? REPORT_LIMIT_KEYS : LIMIT_KEYS;
   const limits = optionalOptions(options, `${operation} options`);
-  for (const key of Object.keys(limits)) {
-    if (!keys.includes(key)) {
-      throw rejection(
-        "invalid_argument",
-        `${operation} options must hold only ${keys.join(", ")}, not ${key}`,
-      );
-    }
+  if (reportOnly) {
+    assertKnownOptionKeys<ScrubReportLimitOptions>(
+      limits,
+      SCRUB_REPORT_LIMIT_OPTION_KEYS,
+      operation,
+      "invalid_argument",
+    );
+  } else {
+    assertKnownOptionKeys(limits, SCRUB_LIMIT_OPTION_KEYS, operation, "invalid_argument");
   }
   if (limits.maxInputChars !== undefined && typeof limits.maxInputChars !== "number") {
     throw rejection(

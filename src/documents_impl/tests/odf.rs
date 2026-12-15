@@ -1777,3 +1777,235 @@ fn table_cell_inline_images_preserve_alt_text() {
     assert_eq!(block.images[0].name, None);
     assert_eq!(block.images[0].alt_text.as_deref(), Some("cell diagram"));
 }
+
+#[test]
+fn entity_character_reference_cdata_and_href_entities_decode() {
+    let content = odf_content(
+        "<office:text>\
+         <text:p>R&amp;D &lt;tag&gt; &#65;&#x42;</text:p>\
+         <text:p><![CDATA[x&y]]></text:p>\
+         <text:p><text:a xlink:href=\"https://example.test/?a=1&amp;b=2\">link</text:a></text:p>\
+         </office:text>",
+    );
+    let report = structure_of(
+        "entities.odt",
+        &odf_package("application/vnd.oasis.opendocument.text", &content),
+    );
+    let StructurePayload::Odt(odt) = report.payload else {
+        panic!("odt payload expected");
+    };
+    let texts: Vec<&str> = odt.blocks.iter().map(|block| block.text.as_str()).collect();
+    assert_eq!(texts, ["R&D <tag> AB", "x&y", "link"]);
+    assert_eq!(odt.blocks[2].links.len(), 1);
+    assert_eq!(
+        odt.blocks[2].links[0].href.as_deref(),
+        Some("https://example.test/?a=1&b=2")
+    );
+}
+
+#[test]
+fn public_entry_cap_holds_at_200_000_entries_and_reports_truncation() {
+    let content = odf_content(
+        "<office:spreadsheet><table:table table:name=\"s\"><table:table-row>\
+         <table:table-cell table:number-columns-repeated=\"300000\" office:value-type=\"string\">\
+         <text:p>J</text:p></table:table-cell>\
+         </table:table-row></table:table></office:spreadsheet>",
+    );
+    let report = structure_of(
+        "cap.ods",
+        &odf_package("application/vnd.oasis.opendocument.spreadsheet", &content),
+    );
+    let StructurePayload::Ods(ods) = report.payload else {
+        panic!("ods payload expected");
+    };
+    let sheet = &ods.sheets[0];
+    assert_eq!(sheet.cells.len(), MAX_STRUCTURE_ENTRIES - 1);
+    assert!(ods.entries_truncated);
+    assert!(!ods.text_truncated);
+    assert!(
+        sheet
+            .cells
+            .iter()
+            .all(|cell| cell.col < 1_048_576 && cell.row < 1_048_576)
+    );
+}
+
+#[test]
+fn public_text_budget_omits_overflowing_space_run_whole() {
+    let content = odf_content(
+        "<office:text>\
+         <text:p>kept</text:p>\
+         <text:p><text:s text:c=\"70000000\"/></text:p>\
+         <text:p>after</text:p>\
+         </office:text>",
+    );
+    let report = structure_of(
+        "space-run-ceiling.odt",
+        &odf_package("application/vnd.oasis.opendocument.text", &content),
+    );
+    let StructurePayload::Odt(odt) = report.payload else {
+        panic!("odt payload expected");
+    };
+    let texts: Vec<&str> = odt.blocks.iter().map(|block| block.text.as_str()).collect();
+    assert_eq!(texts, ["kept"]);
+    assert!(odt.entries_truncated);
+    assert!(odt.text_truncated);
+}
+
+#[test]
+fn ods_repeated_spans_covered_cells_and_row_spans_place_on_grid() {
+    type CellPlacement = (usize, usize, usize, usize, bool);
+    let ods_cells = |rows: &str| -> (Vec<CellPlacement>, bool, bool) {
+        let content = odf_content(&format!(
+            "<office:spreadsheet><table:table table:name=\"s\">{rows}</table:table></office:spreadsheet>"
+        ));
+        let report = structure_of(
+            "grid.ods",
+            &odf_package("application/vnd.oasis.opendocument.spreadsheet", &content),
+        );
+        let StructurePayload::Ods(ods) = report.payload else {
+            panic!("ods payload expected");
+        };
+        let cells = ods.sheets[0]
+            .cells
+            .iter()
+            .map(|cell| {
+                (
+                    cell.row,
+                    cell.col,
+                    cell.row_span,
+                    cell.col_span,
+                    cell.covered,
+                )
+            })
+            .collect();
+        (cells, ods.entries_truncated, ods.text_truncated)
+    };
+
+    // A 3-column span absorbs its declared covered cells.
+    assert_eq!(
+        ods_cells(
+            "<table:table-row>\
+             <table:table-cell table:number-columns-spanned=\"3\" office:value-type=\"string\"><text:p>A</text:p></table:table-cell>\
+             <table:covered-table-cell table:number-columns-repeated=\"2\"/>\
+             </table:table-row>"
+        ),
+        (
+            vec![(0, 0, 1, 3, false), (0, 1, 1, 1, true), (0, 2, 1, 1, true),],
+            false,
+            false
+        )
+    );
+
+    // A column span without explicit covered cells skips the spanned column positions.
+    assert_eq!(
+        ods_cells(
+            "<table:table-row>\
+             <table:table-cell table:number-columns-spanned=\"3\" office:value-type=\"string\"><text:p>A</text:p></table:table-cell>\
+             <table:table-cell office:value-type=\"string\"><text:p>Z</text:p></table:table-cell>\
+             </table:table-row>"
+        ),
+        (vec![(0, 0, 1, 3, false), (0, 3, 1, 1, false)], false, false)
+    );
+
+    // A repeated span advances the column cursor per copy, then covered cells fill and continue.
+    assert_eq!(
+        ods_cells(
+            "<table:table-row>\
+             <table:table-cell table:number-columns-spanned=\"2\" table:number-columns-repeated=\"2\" office:value-type=\"string\"><text:p>B</text:p></table:table-cell>\
+             <table:covered-table-cell table:number-columns-repeated=\"3\"/>\
+             </table:table-row>"
+        ),
+        (
+            vec![
+                (0, 0, 1, 2, false),
+                (0, 2, 1, 2, false),
+                (0, 3, 1, 1, true),
+                (0, 4, 1, 1, true),
+                (0, 5, 1, 1, true),
+            ],
+            false,
+            false
+        )
+    );
+
+    // Covered cells without a preceding column span continue linearly from the origin cursor.
+    assert_eq!(
+        ods_cells(
+            "<table:table-row>\
+             <table:table-cell office:value-type=\"string\"><text:p>C</text:p></table:table-cell>\
+             <table:covered-table-cell table:number-columns-repeated=\"2\"/>\
+             </table:table-row>"
+        ),
+        (
+            vec![(0, 0, 1, 1, false), (0, 1, 1, 1, true), (0, 2, 1, 1, true),],
+            false,
+            false
+        )
+    );
+
+    // Repeated populated cells and empty filler cells advance the column cursor linearly.
+    assert_eq!(
+        ods_cells(
+            "<table:table-row>\
+             <table:table-cell table:number-columns-repeated=\"3\" office:value-type=\"string\"><text:p>D</text:p></table:table-cell>\
+             <table:table-cell office:value-type=\"string\"><text:p>E</text:p></table:table-cell>\
+             </table:table-row>"
+        ),
+        (
+            vec![
+                (0, 0, 1, 1, false),
+                (0, 1, 1, 1, false),
+                (0, 2, 1, 1, false),
+                (0, 3, 1, 1, false),
+            ],
+            false,
+            false
+        )
+    );
+    assert_eq!(
+        ods_cells(
+            "<table:table-row>\
+             <table:table-cell table:number-columns-repeated=\"4\"/>\
+             <table:table-cell office:value-type=\"string\"><text:p>F</text:p></table:table-cell>\
+             </table:table-row>"
+        ),
+        (vec![(0, 4, 1, 1, false)], false, false)
+    );
+
+    // Row-spanning cell keeps its covered neighbour in grid and the next row starts fresh.
+    assert_eq!(
+        ods_cells(
+            "<table:table-row>\
+             <table:table-cell table:number-rows-spanned=\"2\" office:value-type=\"string\"><text:p>G</text:p></table:table-cell>\
+             <table:covered-table-cell/>\
+             </table:table-row>\
+             <table:table-row>\
+             <table:table-cell office:value-type=\"string\"><text:p>H</text:p></table:table-cell>\
+             </table:table-row>"
+        ),
+        (
+            vec![(0, 0, 2, 1, false), (0, 1, 1, 1, true), (1, 0, 1, 1, false),],
+            false,
+            false
+        )
+    );
+
+    // A repeated row emits one row per copy.
+    assert_eq!(
+        ods_cells(
+            "<table:table-row table:number-rows-repeated=\"3\">\
+             <table:table-cell office:value-type=\"string\"><text:p>I</text:p></table:table-cell>\
+             </table:table-row>"
+        ),
+        (
+            vec![
+                (0, 0, 1, 1, false),
+                (1, 0, 1, 1, false),
+                (2, 0, 1, 1, false),
+            ],
+            false,
+            false
+        )
+    );
+}

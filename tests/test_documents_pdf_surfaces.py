@@ -23,6 +23,7 @@ skips cleanly when the payload wheel is not installed.
 from __future__ import annotations
 
 import asyncio
+import threading
 import typing
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -1997,6 +1998,21 @@ def _handle_page_budget_refusal_cases() -> tuple[
     )
 
 
+class _PauseIndex:
+    """Page index whose ``__index__`` pauses a read after ``PdfDocument`` has
+    cloned its handle ``Arc`` and released the state mutex, before the detached
+    engine call starts."""
+
+    def __init__(self, entered: threading.Event, allow_finish: threading.Event) -> None:
+        self._entered = entered
+        self._allow_finish = allow_finish
+
+    def __index__(self) -> int:
+        self._entered.set()
+        assert self._allow_finish.wait(timeout=5.0), "timed out waiting for close"
+        return 0
+
+
 class TestPdfDocumentHandle:
     """The reusable handle's contract: one open serves every read, each read
     is byte-identical to its standalone twin, close is idempotent and every
@@ -2261,6 +2277,30 @@ class TestPdfDocumentHandle:
         with pytest.raises(ValueError) as entered:
             doc.__enter__()
         assert str(entered.value) == "PdfDocument is closed"
+
+    def test_close_during_in_flight_read_finishes_active_call_and_refuses_new_ones(self) -> None:
+        """Closing a handle while a read is already in flight lets that read
+        finish on its cloned handle while immediately refusing new calls."""
+        raw = generate_pdf_two_page()
+        expected = pdf_page_text(data=raw, pages=[0])
+        entered = threading.Event()
+        allow_finish = threading.Event()
+        doc = PdfDocument.open(data=raw)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(
+                doc.page_text,
+                pages=typing.cast(list[int], [_PauseIndex(entered, allow_finish)]),
+            )
+            try:
+                assert entered.wait(timeout=5.0), "worker did not reach page parsing"
+                doc.close()
+                assert doc.closed is True
+                with pytest.raises(ValueError, match="PdfDocument is closed"):
+                    doc.page_text()
+            finally:
+                allow_finish.set()
+            assert future.result(timeout=5.0) == expected
 
     def test_the_context_manager_returns_the_document_and_closes_on_exit(self) -> None:
         """``__exit__`` closes and returns ``None``; the body sees the same
@@ -2600,5 +2640,61 @@ class TestAsyncPdfDocument:
             assert repr(doc) == "AsyncPdfDocument(page_count=2, closed=False)"
             await doc.aclose()
             assert repr(doc) == "AsyncPdfDocument(closed=True)"
+
+        asyncio.run(scenario())
+
+    def test_aclose_and_context_exit_during_in_flight_read_finish_active_call(self) -> None:
+        """An in-flight async read keeps its cloned handle and finishes cleanly
+        when ``aclose()`` or ``async with open_pdf(...)`` exits concurrently,
+        while subsequent reads refuse."""
+        from tors_documents import aio
+
+        raw = generate_pdf_two_page()
+        expected = pdf_page_text(data=raw, pages=[0])
+
+        async def scenario() -> None:
+            entered = threading.Event()
+            allow_finish = threading.Event()
+            doc = await aio.AsyncPdfDocument.open(data=raw)
+            task = asyncio.create_task(
+                doc.page_text(pages=typing.cast(list[int], [_PauseIndex(entered, allow_finish)]))
+            )
+            try:
+                assert await asyncio.to_thread(entered.wait, 5.0), (
+                    "read did not enter page parsing"
+                )
+                await doc.aclose()
+                assert doc.closed is True
+                with pytest.raises(ValueError, match="PdfDocument is closed"):
+                    await doc.page_text()
+            finally:
+                allow_finish.set()
+            assert await task == expected
+
+            ctx_entered = threading.Event()
+            ctx_allow_finish = threading.Event()
+            ctx_doc: aio.AsyncPdfDocument | None = None
+            ctx_task: asyncio.Task[list[str]] | None = None
+            try:
+                async with aio.open_pdf(data=raw) as opened:
+                    ctx_doc = opened
+                    ctx_task = asyncio.create_task(
+                        opened.page_text(
+                            pages=typing.cast(
+                                list[int], [_PauseIndex(ctx_entered, ctx_allow_finish)]
+                            )
+                        )
+                    )
+                    assert await asyncio.to_thread(ctx_entered.wait, 5.0), (
+                        "context read did not enter page parsing"
+                    )
+                assert ctx_doc is not None
+                assert ctx_doc.closed is True
+                with pytest.raises(ValueError, match="PdfDocument is closed"):
+                    await ctx_doc.page_text()
+            finally:
+                ctx_allow_finish.set()
+            assert ctx_task is not None
+            assert await ctx_task == expected
 
         asyncio.run(scenario())

@@ -1687,9 +1687,9 @@ async def _call_inline_on_the_loop(fn: Callable[[], object]) -> object:
         ("stdlib-b64-encode", 96 * _MIB, _B64_RATIO_BUDGET),
         ("stdlib-content-hash", 12 * _MIB, _CONTENT_HASH_RATIO_BUDGET),
         ("inline-chunk_text", 12 * _MIB, None),
-        ("inline-chunk_by_words", 12 * _MIB, None),
-        ("inline-chunk_by_sentences", 12 * _MIB, None),
-        ("inline-chunk_hierarchical_default", 12 * _MIB, None),
+        ("inline-chunk_by_words", 32 * _MIB, None),
+        ("inline-chunk_by_sentences", 32 * _MIB, None),
+        ("inline-chunk_hierarchical_default", 32 * _MIB, None),
         ("inline-chunk_hierarchical_line_first", 12 * _MIB, None),
     ],
     ids=[
@@ -1698,9 +1698,9 @@ async def _call_inline_on_the_loop(fn: Callable[[], object]) -> object:
         "inline-stdlib-b64-96MiB",
         "inline-stdlib-content-hash-12MiB",
         "inline-chunk_text-12MiB",
-        "inline-chunk_by_words-12MiB",
-        "inline-chunk_by_sentences-12MiB",
-        "inline-chunk_hierarchical-default-12MiB",
+        "inline-chunk_by_words-32MiB",
+        "inline-chunk_by_sentences-32MiB",
+        "inline-chunk_hierarchical-default-32MiB",
         "inline-chunk_hierarchical-line-first-12MiB",
     ],
 )
@@ -2407,22 +2407,17 @@ def test_repair_json_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
 
 
 @pytest.mark.parametrize("corpus_kind", ["prose", "decomposed"])
-@pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
+@pytest.mark.parametrize("size_bytes", [48 * _MIB], ids=["48MiB"])
 def test_grapheme_count_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     corpus_kind: str, size_bytes: int
 ) -> None:
     """The grapheme claim: the whole cluster scan runs under
     ``py.detach`` and the return is a single int, so no list marshalling at all.
-    Measured on the dev box (ambient load 8.3, 3 samples per cell):
-
-    - prose 12 MiB: worst gap 10.4ms of a 129ms wall (0.08): the ping floor
-      plus the int return; nothing else to hold.
-    - decomposed 12 MiB: first call 12.8ms of 134ms (0.10, the str-in
-      one-time O(input) UTF-8 materialization on top of the floor, the same
-      class every str-in function pays), cached 10.5ms of 122ms (0.09).
-
-    Every sample sits deep inside both shared budgets (~3x on the ratio,
-    ~8x on the ceiling)."""
+    Sized to 48 MiB (up from 12 MiB after unicode-segmentation 1.14.0 cut the
+    12 MiB wall from ~122-134ms down to ~27-34ms, putting the 10ms heartbeat
+    ping floor over the 0.30 ratio budget). At 48 MiB the detached wall sits
+    at ~102-142ms (ratio ~0.11-0.20, deep inside both shared budgets while
+    keeping a lost detach past the 100ms ceiling)."""
     corpus = _CORPORA[corpus_kind](size_bytes)
     asyncio.run(
         _assert_loop_stays_responsive(lambda: asyncio.to_thread(tors.grapheme_count, corpus))
@@ -3820,29 +3815,18 @@ def test_compiled_regex_operations_release_the_gil() -> None:
     _assert_operations_release_gil(operations, repetitions=8)
 
 
-@pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
+@pytest.mark.parametrize("size_bytes", [32 * _MIB], ids=["32MiB"])
 def test_sentence_bounds_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     size_bytes: int,
 ) -> None:
     """The sentence claim, list spelling: the whole UAX #29 sentence
     segmentation runs under ``py.detach`` (the word_bounds pair's GIL
     model exactly), and the GIL-held residue is the O(sentences) 2-tuple
-    marshalling: 170,037 segments measured at 12 MiB, ~1/22nd of
-    word_bounds' 3.67M on the same corpus (even sparser than the ~1/10th
-    design estimate in src/lib.rs), which is why the list shape meets the
-    shared budgets here where word_bounds' 428-497ms band could not.
-
-    Measured on the dev box (ambient load 2.0, 5 samples): worst gaps
-    17.6-23.8ms of 185-190ms walls (ratio 0.09-0.13): the ping floor
-    plus ~8-14ms of 2-tuple construction for 170k segments (~0.05-0.08µs
-    per segment, the word_bounds per-element band). Every sample inside
-    both shared budgets (~2.3x ratio margin, ~4.2x ceiling margin); a
-    detach regression (the segmentation itself GIL-held) shows ratio ~1.0
-    against these ~190ms walls and fails by far. The streaming
-    ``sentence_bounds_iter`` exists for whole-corpus sweeps that never
-    materialize the list; its sequence parity is pinned in
-    tests/test_sentence_bounds.py, and the shared-budget band here is the
-    per-shape guidance for callers choosing between the two."""
+    marshalling. Sized to 32 MiB (up from 12 MiB after unicode-segmentation
+    1.14.0 cut the 12 MiB wall from ~185-190ms down to ~70ms, pushing the
+    marshalling+floor ratio to ~0.31 against the 0.30 budget). At 32 MiB the
+    wall returns to ~190ms with gaps around ~36ms (ratio ~0.19), well inside
+    both shared budgets while a detach regression holds the full ~190ms wall."""
     corpus = prose(size_bytes)
     asyncio.run(
         _assert_loop_stays_responsive(lambda: asyncio.to_thread(tors.sentence_bounds, corpus))

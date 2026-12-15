@@ -1674,10 +1674,12 @@ Twenty names, one closed set:
   `X-Goog-Signature`, `signature` and `sig` values, case-insensitively,
   behind a `=` at an anchor (`?`, `&`, `;`, start of text, or any
   non-identifier char); name and `=` preserved, value `***`. The value
-  class is the URL grammar `[0-9A-Za-z_%-]+` (percent-encoded signatures,
-  which is what the cited vendors emit, mask whole; a raw base64 `+`/`/`
-  tail stays visible under this rule alone, and the default chain re-masks
-  the `sig` parameter whole through the extended conninfo pass). A value
+  class covers both URL-encoded and raw standard base64 credentials:
+  `[0-9A-Za-z_%-+/][0-9A-Za-z_%-+/=]*`, masking raw `+`, `/`, and
+  interior or trailing `=` padding whole up to structural delimiters
+  (`&`, `#`, quotes, whitespace, other punctuation, and non-ASCII bytes) while
+  rejecting a leading `=` so comparisons such as `if sig==1:` and
+  `signature==None` stay untouched. A value
   that is exactly one `scrub_secrets` correlation token is preserved whole,
   so `?sig=AKIA~d46f248e6407` is never corrupted to `?sig=***~d46f248e6407`.
 - `secret_tokens` — the high-precision secret-token grammars of
@@ -11736,7 +11738,7 @@ gates).
 |---|---|
 | `OSError` | the file is missing or unreadable (IO): a missing path is `FileNotFoundError`, a directory `IsADirectoryError` on Linux (the matched subclass, errno text in the message) |
 | `TypeError` | neither `path` nor `data=` was passed; a non-str `path=` (`to_markdown(123)` names `path`, never os.fspath's bare error); a bare `bytes`/`bytearray`/`memoryview` passed in `path=` (`path must be a str or os.PathLike, not <type> (pass data=... for raw bytes)` across every path-taking function, while an `os.PathLike` whose `__fspath__` returns `bytes` keeps working); a non-bytes `data=` (the refusal names the type only, never the value's content or a heap address, the `password=` doctrine); a wrong-typed `pages=` entry (a bool, float, or str where a 0-based int belongs); a non-str `backend=` (a bool, int, float, or bytes: `b"anydoc"` is a str-shaped value of the wrong type, not a lane name); a non-int `max_bytes=` (a bool, str, or float; a bool would launder through an int extraction as 1, so the type is refused first); a non-int `max_pages=` (same rule); a non-str `password=`; argument-contract failures are raised under the GIL, with option errors on capability-probing surfaces following the bounded detached probe |
-| `ValueError` | an unknown `format=` name; content and extension both fail to name a format; a `backend=`+format pair the forced engine cannot read; on the PDF-only family, and on `page_geometry`/`page_layout`/`page_tables`/`page_images`/`page_text_chars` for pdf and the office families, `backend="anydoc"`: a capability refusal (not a format one: PDF+anydoc converts) naming the per-page surface the call needs and the `to_markdown`/`to_text` pair that is anydoc's whole PDF surface, raised ahead of option parsing and the authoritative read when the format probe resolves the row; an unresolved late ZIP defers that capability decision to the full read; on `page_layout`/`page_tables`/`page_images`/`page_text_chars`, a `pages=` selection on a non-PDF (PDF-only: a page index cannot name a section); on `page_layout`/`page_geometry`, a `max_pages=` ceiling on a non-PDF (the same grounds, and refused on every non-PDF row before its engine runs); an invalid `pages=` selection; a malformed document; an encrypted PDF without its `password=` (every entry fails closed: the door check raises at open — the one documented carve-out is `pdf_security`, which REPORTS the locked state instead of raising, per its own section below); an input over `max_bytes=` (an explicit budget binds every lane, the PDF-only family included, checked before the authoritative read or copy (after the bounded probe on capability-probing surfaces); under the default the metered anydoc, office_oxide, HTML, and msg lanes refuse during the read at the 32 MiB ceiling, and the pdf lane reads under the 512 MiB backstop); a non-regular `path=`: a FIFO, device, or socket is a typed refusal naming `path` and the kind, before open(2) can block (directories keep their `OSError` above); a NUL byte inside `path=` (CPython's own `open("a\0b")` convention, naming `path`) |
+| `ValueError` | an unknown `format=` name; content and extension both fail to name a format; a `backend=`+format pair the forced engine cannot read; on the PDF-only family, and on `page_geometry`/`page_layout`/`page_tables`/`page_images`/`page_text_chars` for pdf and the office families, `backend="anydoc"`: a capability refusal (not a format one: PDF+anydoc converts) naming the per-page surface the call needs and the `to_markdown`/`to_text` pair that is anydoc's whole PDF surface, raised ahead of option parsing and the authoritative read when the format probe resolves the row; an unresolved late ZIP defers that capability decision to the full read; on `page_layout`/`page_tables`/`page_images`/`page_text_chars`, a `pages=` selection on a non-PDF (PDF-only: a page index cannot name a section); on `page_layout`/`page_geometry`, a `max_pages=` ceiling on a non-PDF (the same grounds, and refused on every non-PDF row before its engine runs); an invalid `pages=` selection; a malformed document; an encrypted PDF without its `password=` (every entry fails closed: the door check raises at open — the one documented carve-out is `pdf_security`, which REPORTS the locked state instead of raising, per its own section below); an input over `max_bytes=` (an explicit budget binds every lane, the PDF-only family included, checked before the authoritative read or copy (after the bounded probe on capability-probing surfaces); under the default the metered anydoc, office_oxide, HTML, msg, and odf lanes refuse during the read at the 32 MiB ceiling, and the pdf lane reads under the 512 MiB backstop); a non-regular `path=`: a FIFO, device, or socket is a typed refusal naming `path` and the kind, before open(2) can block (directories keep their `OSError` above); a NUL byte inside `path=` (CPython's own `open("a\0b")` convention, naming `path`) |
 | `NeedsOcrError` (a `ValueError` subclass) | the anydoc backend hit a PDF with scanned/image-only pages: route the document to an OCR stage |
 
 **Format resolution order**: a mislabeled or extensionless file (a temp-file download,
@@ -11864,7 +11866,7 @@ prefix. `max_bytes=None` (the default) is the two-phase doctrine: the read is
 bounded from the start, a prefix sniff picks the lane, and then the metered
 lanes — the ones that hold or amplify input in resident memory: anydoc,
 office_oxide, HTML (~23x input; the HTML converter holds the whole input and
-output at once, a 48 MiB doctype HTML peaked at 1118 MiB), and msg — refuse
+output at once, a 48 MiB doctype HTML peaked at 1118 MiB), msg, and odf — refuse
 *during* the read at the 32 MiB default ceiling, while the
 pdf lane reads under the finite 512 MiB backstop (a memory-safety
 floor, not a lane policy). The lane is unknowable before the container sniff,
@@ -12514,7 +12516,7 @@ exactly as on the conversion pair, the `path=`'s size at open, the `data=`
 length on entry, never an over-budget byte read or copied; `None` (the default)
 reads the pdf lane under the finite 512 MiB backstop (a memory-safety floor,
 raised with an explicit `max_bytes=`); the 32 MiB default ceiling is the
-amplified lanes' (anydoc, office_oxide, HTML, msg) during-the-read check, lanes
+amplified lanes' (anydoc, office_oxide, HTML, msg, odf) during-the-read check, lanes
 these PDF-only calls never run.
 `password=` unlocks an encrypted PDF; without it the entry fails closed,
 `ValueError` at open, never empty output masquerading as "no content" (the empty
