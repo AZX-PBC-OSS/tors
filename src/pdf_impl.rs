@@ -6597,9 +6597,10 @@ pub(crate) fn fmt_page_limit_exceeded(
 ///
 /// The ceiling is its own variant, not a `Pages` string, so a caller
 /// distinguishes a policy refusal from a malformed selection without
-/// matching message text. `#[non_exhaustive]`: further variants are additive
-/// for this crate's own matches and a wildcard (an untagged `ValueError`) for
-/// the binding crate.
+/// matching message text. `#[non_exhaustive]` keeps matches inside this
+/// crate exhaustive while downstream crates match with a wildcard, making
+/// future variants SemVer-additive downstream and falling back to an
+/// untagged `ValueError` in the binding crate.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum PagesError {

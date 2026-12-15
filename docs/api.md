@@ -11862,7 +11862,7 @@ their `aio.*` twins, so every entry on the direct PDF lane that can refuse a
 locked document reports it the same way. The multi-format entries
 (`to_markdown`, `to_text`, and the generic
 `page_geometry`/`page_layout`/`page_tables`/`page_images`/
-`page_text_chars` probes) route through the convert lane and stay untagged, so read
+`page_text_chars` probes) route through the convert lane and stay untagged by the encryption gate, so read
 an absent `.kind` as "unclassified by this gate", never as "definitely
 unencrypted". The tag classifies the encryption gate; it does not promise that a
 password unlocks the document. A malformed `/Encrypt` dictionary and an

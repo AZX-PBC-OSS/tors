@@ -164,8 +164,10 @@ pub struct HtmlExtracted {
 /// everything else to `ValueError` (`PageLimitExceeded` with
 /// `.kind = "page_limit_exceeded"`).
 ///
-/// `#[non_exhaustive]`: further variants are additive for this crate's own
-/// matches and an untagged `ValueError` for the binding crate.
+/// `#[non_exhaustive]` keeps matches inside this crate exhaustive while
+/// downstream crates match with a wildcard, making future variants
+/// SemVer-additive downstream and falling back to an untagged `ValueError`
+/// in the binding crate.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum DocumentError {

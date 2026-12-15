@@ -1753,7 +1753,7 @@ def _assert_page_limit_refusal(
 
 def _assert_untagged(refusal: BaseException) -> None:
     """The refusal claims no classification: an absent ``.kind`` is the
-    contract for every non-ceiling ``ValueError`` (and the encryption gate's
+    contract for every non-ceiling refusal (and the encryption gate's
     own ``"encrypted"`` is pinned where that lane applies)."""
     assert getattr(refusal, "kind", None) is None, refusal
 
