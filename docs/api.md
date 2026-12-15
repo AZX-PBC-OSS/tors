@@ -14426,19 +14426,29 @@ list[PptxLink]` (the hyperlinks of the runs inside it).
 ## `tors.documents.PptxTable`
 
 One DrawingML table; `==` is structural (all five fields). Attributes:
-`rows: int`, `cols: int` (the widest row's cell span sum),
+`rows: int`, `cols: int` (the widest cell extent, `col + col_span`, so every
+cell ends inside the grid even when the file declares a contradictory
+`gridSpan` on an `hMerge` continuation),
 `first_row_header: bool` (`<a:tblPr firstRow="1">`; a table declaring no
 header reports `False`), `last_row_header: bool`, and `cells:
-list[PptxCell]` (row-major, merge-continuation cells included).
+list[PptxCell]` (row-major; merge-continuation cells the raw layer parses are
+included and never hidden by this layer, while `office_oxide 0.1.17` drops
+self-closing `<a:tc/>` elements; see
+[documents.md](documents.md#document-structure)).
 
 ## `tors.documents.PptxCell`
 
 One table cell; `==` is structural (all eight fields). Attributes: `row:
-int`, `col: int` (0-based; the gridSpan-accumulated start column), `text:
+int`, `col: int` (0-based; an `hMerge` continuation takes the next physical
+cell slot, normally inside a preceding `gridSpan`, while any other cell starts
+after earlier non-continuation spans), `text:
 str` (its paragraphs joined, one per line), `row_span: int` / `col_span:
-int` (the declared `rowSpan`/`gridSpan`, clamped; 1 when undeclared),
-`h_merge: bool` / `v_merge: bool` (merge-continuation cells are real cells
-the file carries: reported, never hidden), and `links: list[PptxLink]`.
+int` (the declared `rowSpan`/`gridSpan`, clamped; 1 when undeclared; the
+declared column extent starts at `col` and always ends within `cols`),
+`h_merge: bool` / `v_merge: bool` (merge-continuation cells the raw layer
+parses are reported and never hidden by this layer; `office_oxide 0.1.17` drops
+self-closing `<a:tc/>` elements, see
+[documents.md](documents.md#document-structure)), and `links: list[PptxLink]`.
 
 ## `tors.documents.PptxLink`
 

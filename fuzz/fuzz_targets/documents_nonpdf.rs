@@ -929,14 +929,40 @@ fn verify_pptx_seed() {
         "committed PPTX seed must exercise paragraph marshalling: {paragraphs:?}"
     );
     assert!(
-        pptx.slides.iter().any(
-            |slide| slide.shapes.iter().any(|shape| shape.kind == "table"
-                && shape
-                    .table
-                    .as_ref()
-                    .is_some_and(|table| table.cells.iter().any(|cell| cell.text == "cell")))
-        ),
-        "committed PPTX seed must exercise table-cell marshalling"
+        pptx.slides
+            .iter()
+            .any(|slide| slide.notes.iter().any(|note| note.text == "seed note")),
+        "committed PPTX seed must exercise note marshalling"
+    );
+    let table = pptx
+        .slides
+        .iter()
+        .flat_map(|slide| slide.shapes.iter())
+        .find_map(|shape| shape.table.as_ref())
+        .expect("committed PPTX seed must exercise table-cell marshalling");
+    assert_eq!(
+        table.cols, 3,
+        "committed PPTX seed must carry the canonical 3-column horizontal merge"
+    );
+    assert_eq!(
+        table
+            .cells
+            .iter()
+            .map(|cell| (
+                cell.row,
+                cell.col,
+                cell.col_span,
+                cell.h_merge,
+                cell.text.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (0, 0, 2, false, "cell"),
+            (0, 1, 1, true, ""),
+            (0, 2, 1, false, "after"),
+        ],
+        "committed PPTX seed must carry the canonical horizontal merge: a gridSpan=2 \
+         origin, its paired hMerge continuation, and the cell after the merge"
     );
     assert_pptx_structure_contract(&pptx);
 }
@@ -944,9 +970,9 @@ fn verify_pptx_seed() {
 /// The PPTX structure payload's contract on whatever deck the bytes happen to
 /// make: the closed shape/paragraph/list vocabularies, a flattened preorder
 /// whose `parent` always precedes the shape, slide indices in presentation
-/// order, table cells inside their grid, every bounded metadata field inside
-/// the shared per-field cap, total admitted entries inside
-/// `MAX_STRUCTURE_ENTRIES`, and cumulative emitted text inside
+/// order, the full table placement contract on every emitted table, every
+/// bounded metadata field inside the shared per-field cap, total admitted
+/// entries inside `MAX_STRUCTURE_ENTRIES`, and cumulative emitted text inside
 /// `MAX_STRUCTURE_TEXT_BYTES`.
 fn assert_pptx_structure_contract(pptx: &PptxStructure) {
     let mut text_bytes = 0usize;
@@ -1018,31 +1044,7 @@ fn assert_pptx_structure_contract(pptx: &PptxStructure) {
                     shape.kind, "table",
                     "only a table shape carries a table payload"
                 );
-                total_entries = total_entries.saturating_add(1 + table.cells.len());
-                for cell in &table.cells {
-                    assert!(
-                        cell.row < table.rows && cell.col < table.cols,
-                        "pptx cell ({}, {}) fell outside its {}x{} grid",
-                        cell.row,
-                        cell.col,
-                        table.rows,
-                        table.cols
-                    );
-                    assert!(
-                        cell.row_span >= 1
-                            && cell.col_span >= 1
-                            && cell.col.saturating_add(cell.col_span) <= table.cols,
-                        "pptx cell span escaped its grid: {} + {} of {}",
-                        cell.col,
-                        cell.col_span,
-                        table.cols
-                    );
-                    text_bytes = text_bytes.saturating_add(cell.text.len());
-                    for link in &cell.links {
-                        assert_pptx_link_contract(link, &mut text_bytes);
-                        total_entries = total_entries.saturating_add(1);
-                    }
-                }
+                assert_pptx_table_contract(table, &mut text_bytes, &mut total_entries);
             }
         }
         for note in &slide.notes {
@@ -1066,6 +1068,127 @@ fn assert_pptx_structure_contract(pptx: &PptxStructure) {
     assert!(
         text_bytes <= MAX_STRUCTURE_TEXT_BYTES,
         "emitted PPTX text exceeded the cumulative byte budget: {text_bytes}"
+    );
+}
+
+/// The widest span a table cell can declare: the table builder clamps to the
+/// same limit (kept local here because that constant is `pub(super)`).
+const MAX_PPTX_SPAN: usize = 1_000;
+
+/// The placement contract every emitted table satisfies, checked per table:
+/// cells stay in row-major strict column order and inside their grid, spans
+/// stay in the builder's clamp window, every cell's declared extent ends
+/// inside `cols`, every `h_merge` continuation takes the row's next physical
+/// cell slot (column 0 at the start of a row, or `prev_col + 1` after an
+/// earlier cell in the same row), a row's non-continuation origins never
+/// overlap an earlier non-continuation span, `cols` is exactly the widest cell
+/// extent (zero exactly when the table has no cells), no row carries more
+/// cells than its columns fit, and a sparse table's `cols` stays within one
+/// clamp width per emitted cell. Together these rule out row-order
+/// regressions, span-clamp escapes, shifted continuations, overlapping
+/// non-continuation origins, and inflated `cols`.
+fn assert_pptx_table_contract(
+    table: &tors::documents_impl::PptxTable,
+    text_bytes: &mut usize,
+    total_entries: &mut usize,
+) {
+    *total_entries = total_entries.saturating_add(1 + table.cells.len());
+    let mut previous: Option<(usize, usize)> = None;
+    let mut row_origin_end = 0usize;
+    let mut max_row_cells = 0usize;
+    let mut row_cells = 0usize;
+    let mut max_col_extent = 0usize;
+    for cell in &table.cells {
+        if let Some((prev_row, prev_col)) = previous {
+            assert!(
+                cell.row > prev_row || (cell.row == prev_row && cell.col > prev_col),
+                "pptx table cells must stay in row-major strict column order: \
+                 ({}, {}) followed ({}, {})",
+                prev_row,
+                prev_col,
+                cell.row,
+                cell.col
+            );
+        }
+        if previous.is_none_or(|(prev_row, _)| prev_row != cell.row) {
+            row_origin_end = 0;
+            max_row_cells = max_row_cells.max(row_cells);
+            row_cells = 0;
+        }
+        assert!(
+            cell.row < table.rows && cell.col < table.cols,
+            "pptx cell ({}, {}) fell outside its {}x{} grid",
+            cell.row,
+            cell.col,
+            table.rows,
+            table.cols
+        );
+        assert!(
+            (1..=MAX_PPTX_SPAN).contains(&cell.row_span)
+                && (1..=MAX_PPTX_SPAN).contains(&cell.col_span),
+            "pptx cell span escaped the builder's clamp: row_span {} col_span {}",
+            cell.row_span,
+            cell.col_span
+        );
+        assert!(
+            cell.col.saturating_add(cell.col_span) <= table.cols,
+            "pptx cell extent escaped its grid: {} + {} of {}",
+            cell.col,
+            cell.col_span,
+            table.cols
+        );
+        if cell.h_merge {
+            let next_slot = match previous {
+                Some((prev_row, prev_col)) if prev_row == cell.row => prev_col.saturating_add(1),
+                _ => 0,
+            };
+            assert_eq!(
+                cell.col, next_slot,
+                "pptx h_merge continuation cell ({}, {}) skipped its next physical slot {}",
+                cell.row, cell.col, next_slot
+            );
+        } else {
+            assert!(
+                cell.col >= row_origin_end,
+                "pptx non-continuation cell ({}, {}) overlapped the row's earlier \
+                 non-continuation spans (covering until {})",
+                cell.row,
+                cell.col,
+                row_origin_end
+            );
+            row_origin_end = cell.col.saturating_add(cell.col_span);
+        }
+        max_col_extent = max_col_extent.max(cell.col.saturating_add(cell.col_span));
+        row_cells = row_cells.saturating_add(1);
+        previous = Some((cell.row, cell.col));
+        *text_bytes = text_bytes.saturating_add(cell.text.len());
+        for link in &cell.links {
+            assert_pptx_link_contract(link, text_bytes);
+            *total_entries = total_entries.saturating_add(1);
+        }
+    }
+    max_row_cells = max_row_cells.max(row_cells);
+    assert_eq!(
+        table.cols, max_col_extent,
+        "pptx table cols must be the widest cell extent: cols {} vs extent {}",
+        table.cols, max_col_extent
+    );
+    assert_eq!(
+        table.cols == 0,
+        table.cells.is_empty(),
+        "pptx table cols must be zero exactly when the table has no cells"
+    );
+    assert!(
+        max_row_cells <= table.cols,
+        "pptx table row carried {} cells, more than its {} columns fit",
+        max_row_cells,
+        table.cols
+    );
+    assert!(
+        table.cols <= table.cells.len().saturating_mul(MAX_PPTX_SPAN),
+        "pptx table cols {} exceeded one clamp width per emitted cell ({})",
+        table.cols,
+        table.cells.len()
     );
 }
 

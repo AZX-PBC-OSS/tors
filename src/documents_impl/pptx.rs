@@ -367,15 +367,47 @@ fn build_link(
     })
 }
 
-/// One DrawingML table: rows in order, columns accumulated through each row's
-/// `gridSpan`s, cells row-major with their merge-continuation cells kept.
+/// The horizontal cursor for one table row: the next physical cell slot, and
+/// the exclusive end of the span a non-continuation cell has claimed.
+#[derive(Default)]
+struct RowSlots {
+    next: usize,
+    covered_until: usize,
+}
+
+impl RowSlots {
+    /// Places one cell and returns its starting column. An `hMerge`
+    /// continuation takes the next physical cell slot and leaves the covering
+    /// span alone, so a conformant continuation lands inside the merge instead
+    /// of pushing the rest of the row right. Any other cell starts at the first
+    /// slot no earlier non-continuation span covers.
+    fn place(&mut self, h_merge: bool, col_span: usize) -> usize {
+        let start = if h_merge {
+            self.next
+        } else {
+            self.next.max(self.covered_until)
+        };
+        self.next = start.saturating_add(1);
+        if !h_merge {
+            self.covered_until = start.saturating_add(col_span);
+        }
+        start
+    }
+}
+
+/// One DrawingML table: rows in order, cells row-major with their
+/// merge-continuation cells kept. An `hMerge` continuation takes the next
+/// physical cell slot, while other cells start after earlier non-continuation
+/// spans. `cols` is the widest cell extent, so a contradictory `gridSpan` on a
+/// continuation cell still leaves the cell inside the declared grid.
 fn build_table(raw: &Table, budget: &mut StructureBudget) -> Option<PptxTable> {
     let mut cols = 0usize;
     let mut cells = Vec::new();
     for (row_index, row) in raw.rows.iter().enumerate() {
-        let mut col = 0usize;
+        let mut slots = RowSlots::default();
         for cell in &row.cells {
             let col_span = cell.grid_span.clamp(1, MAX_GRID_SPAN) as usize;
+            let col = slots.place(cell.h_merge, col_span);
             let text = cell.text_body.as_ref().map(cell_text).unwrap_or_default();
             if !admitted(budget.admit(text.len(), false)) {
                 return None;
@@ -397,10 +429,9 @@ fn build_table(raw: &Table, budget: &mut StructureBudget) -> Option<PptxTable> {
                     }
                 }
             }
+            cols = cols.max(col.saturating_add(col_span));
             cells.push(built);
-            col = col.saturating_add(col_span);
         }
-        cols = cols.max(col);
     }
     Some(PptxTable {
         rows: raw.rows.len(),
