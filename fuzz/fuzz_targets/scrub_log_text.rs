@@ -330,10 +330,17 @@ fuzz_target!(|s: &str| {
         &[
             // A password keeps every RFC 3986 sub-delimiter and an unencoded
             // `@`, so a delimited or `@`-bearing tail never rides after `***`.
+            // A canonical port followed by `&`/`;`/`,` and a `key=` field is a
+            // glued log field, so the password stays whole-masked when the
+            // port sits inside a password that carries `@` or a non-`key=` tail.
             format!("postgresql://user@contoso.com:{secret}&tail@h"),
             format!("postgresql://u:{secret}@ss&tail@h"),
             format!("postgres://u:{secret};w=d@h"),
             format!("https://u:{secret},w=d@h"),
+            format!("https://u:p@{secret}:8080&k=v@host"),
+            format!("dsn=postgres://user:{secret}@db.internal:5432&email=ada@example.test"),
+            format!("postgres://svc:7&{secret}@db/p"),
+            format!("postgres://admin:8080;{secret}@db/p"),
         ],
     );
     assert_secret_absent(
@@ -344,6 +351,13 @@ fuzz_target!(|s: &str| {
             format!("a://u:{secret}@h"),
             format!("a://u@contoso.com:{secret}@h"),
             format!("https://{secret}@host&email=ada@example.test"),
+            format!("https://{secret}@host:8080&email=ada@example.test"),
+            format!("https://{secret}@host:8080;email=ada@example.test"),
+            format!("https://{secret}@host:8080,email=ada@example.test"),
+            format!("https://u:p@{secret}:8080&k=v@host"),
+            format!("dsn=postgres://user:{secret}@db.internal:5432&email=ada@example.test"),
+            format!("postgres://svc:7&{secret}@db/p"),
+            format!("postgres://admin:8080;{secret}@db/p"),
             format!("pg://u:{secret}\\nDETAIL:x@h')"),
             format!("pg://{secret}@h\\nDETAIL:x@h')"),
             format!("a://u:{secret}\\n    +   | DETAIL:x@h')"),
@@ -391,6 +405,9 @@ fuzz_target!(|s: &str| {
             format!("a://{secret}@h"),
             format!("postgres://{secret}@db:5432/p"),
             format!("a://{secret}@h\nDETAIL:x@h"),
+            format!("https://{secret}@host:8080&email=ada@example.test"),
+            format!("https://{secret}@host:8080;email=ada@example.test"),
+            format!("https://{secret}@host:8080,email=ada@example.test"),
         ],
     );
     // The strict auth-header lane must never let an opaque value survive:

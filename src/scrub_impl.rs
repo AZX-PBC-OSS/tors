@@ -45,21 +45,29 @@
 //!   before that earlier `@` masks (`postgres://svc:***@m2[Qz@db.internal/prod`)
 //!   and the remainder stays exposed. Percent-encoding the framing character
 //!   (`p%5Ba%5Dss`, `%22`, and so on) restores full masking in both cases, as
-//!   for a pre-colon delimiter. Two further lexical
-//!   boundaries are disclosed rather than guessed: an unencoded log delimiter
+//!   for a pre-colon delimiter. Further lexical boundaries are
+//!   disclosed rather than guessed: an unencoded log delimiter
 //!   in a username or bare authority token (`https://token&x@host`) reads as
 //!   a field boundary, so a real credential carrying one before the `:` must
-//!   percent-encode it (`%26`, `%3B`, and so on); and an unquoted
-//!   colon-bearing tail with no hard terminator
-//!   (`url=https://example.test:8080&email=ada@example.test`) is lexically
-//!   indistinguishable from a password carrying `@` and `&`
-//!   (`postgres://user:p@ss&word@host`), so it fails toward masking the
-//!   credential whole rather than risking a partial password. A double-quoted
-//!   JSON, bracket, or angle field carries a hard terminator before the field
-//!   and stops cleanly; a single-quoted Python repr of a ported URL does not,
-//!   because its quote and commas are log delimiters once the first `:` is
-//!   seen, and it fails the same way. If an authority-inline
-//!   repr-escaped PostgreSQL `DETAIL:` marker (`(?:\\r)?\\n[ \t|+]*DETAIL:`,
+//!   percent-encode it (`%26`, `%3B`, and so on). After the first `:`, a
+//!   canonical port (`1..=65535`, no leading `0`) followed immediately by
+//!   `&`, `;`, or `,` and a `key=` field is read as a glued log field rather
+//!   than a password, so `url=https://example.test:8080&email=ada@example.test`
+//!   keeps the field's `@` for the contact-email pass, and the passwordless
+//!   lane masks `token` in `https://token@host:8080&email=ada@example.test`
+//!   instead of leaking it. Two residual ambiguities stay lexical: a password
+//!   that is exactly a canonical port followed by `&`/`;`/`,` and a `key=`
+//!   (`https://user:8080&email=ada@example.test`) reads as a bare origin, and
+//!   an email-shaped username before a port
+//!   (`https://user@contoso.com:8080&email=ada@example.test`) cannot be told
+//!   from a passwordless token, so `uri_userinfo` leaves it alone while the
+//!   wider lanes mask the username. Percent-encode the delimiter (`%26`,
+//!   `%3B`, `%2C`) in a real password. A double-quoted JSON, bracket, or angle
+//!   field carries a hard terminator before the field and stops cleanly; a
+//!   single-quoted Python repr of a ported URL does not, because `'` is a log
+//!   delimiter only before the first `:`, so it fails toward masking the
+//!   credential whole rather than risking a partial password. If an
+//!   authority-inline repr-escaped PostgreSQL `DETAIL:` marker (`(?:\\r)?\\n[ \t|+]*DETAIL:`,
 //!   shared with `pg_detail_lines`) starts before the authority ends, its
 //!   earliest start acts as an unconditional fail-closed boundary: the span
 //!   from `:` up to the marker masks to `***`, leaving the escaped `DETAIL:`
@@ -96,16 +104,18 @@
 //! * `uri_userinfo_passwordless` (opt-in): the authority-token lane
 //!   `uri_userinfo` leaves open: a passwordless `scheme://token@host`
 //!   becomes `scheme://***@host`. One authority scan per `://` anchor
-//!   (shared with the full mask through `scan_authority`) fires iff the last
-//!   `@` sits past the authority start AND no `:` precedes it in the
-//!   authority, which is what keeps every `user:password@host` shape with
+//!   (shared with the full mask through `scan_authority`) fires iff the
+//!   userinfo-ending `@` sits past the authority start AND no `:` precedes it
+//!   in the authority, which is what keeps every `user:password@host` shape with
 //!   the password rule (`scheme://u:p@ss@host`,
 //!   `scheme://user@contoso.com:pass@host`, and `https://:@host` all carry
-//!   a colon before their last `@`), and `https://@host` has no userinfo
-//!   byte at all. The mask runs to an escaped `DETAIL:` marker when one
-//!   truncates the authority (fail-closed), otherwise to the `@` itself, so
-//!   the `@` and host stay verbatim. Fused with `uri_userinfo` into one
-//!   chain stage when both are selected (independent scans, overlap union,
+//!   a colon before their userinfo-ending `@`), and `https://@host` has no
+//!   userinfo byte at all. A canonical port glued to a `key=` field records the
+//!   last `@` before that first colon as the userinfo end, so a ported token
+//!   masks without swallowing the field. The mask runs to an escaped `DETAIL:`
+//!   marker when one truncates the authority (fail-closed), otherwise to the
+//!   `@` itself, so the `@` and host stay verbatim. Fused with `uri_userinfo`
+//!   into one chain stage when both are selected (independent scans, overlap union,
 //!   one splice), widest mode still winning over both when
 //!   `uri_userinfo_full` joins.
 //! * `pg_detail_lines`: PostgreSQL `DETAIL:` lines quote caller-supplied
@@ -1845,7 +1855,7 @@ fn scheme_start(text: &str, bytes: &[u8], anchor: usize) -> Option<usize> {
 /// The unconditional authority terminator set: the RFC 3986 §3.2 authority
 /// terminators (`/`, `?`, `#`, and Python whitespace) plus the
 /// RFC 3986-illegal unencoded userinfo framing characters (`"`, `<`, `>`,
-/// `{`, `}`, `[`, `]`). An escaped `DETAIL:` marker is the third, conditional
+/// `{`, `}`, `[`, `]`). An escaped `DETAIL:` marker is another conditional
 /// boundary the authority scans carry.
 ///
 /// Because they are RFC 3986-illegal inside userinfo, the fail-safe direction
@@ -1870,8 +1880,118 @@ fn is_authority_hard_terminator(c: char) -> bool {
 /// username or a bare authority token is read as a log delimiter. A real
 /// credential carrying one before the `:` must percent-encode it (`%26`,
 /// `%3B`, and so on).
+///
+/// After the first `:` only a narrower set ends the authority: a canonical
+/// port followed immediately by `&`, `;`, or `,` and a `key=` field
+/// ([`post_port_log_boundary`]). The full set above is deliberately not reused
+/// there, so a password keeps `'`, `(`, and `)` and a single-quoted repr of a
+/// ported URL still fails closed.
 fn is_authority_log_delimiter(c: char) -> bool {
     matches!(c, '&' | ';' | ',' | '\'' | '(' | ')')
+}
+
+/// Whether `slice` reads as the host part of an authority: non-empty, every
+/// byte ASCII `[A-Za-z0-9._-]`, and at least one ASCII alphanumeric.
+///
+/// The alphanumeric requirement rejects punctuation-only runs (`.`, `-`, `._`)
+/// that no host can be, while the class admits single-label names
+/// (`localhost`, `pg_primary`), dotted names (`example.test`), IPv4 literals,
+/// punycode, and a trailing-dot FQDN.
+fn is_valid_host_prefix(slice: &[u8]) -> bool {
+    !slice.is_empty()
+        && slice
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && slice.iter().any(u8::is_ascii_alphanumeric)
+}
+
+/// Whether `rest` begins with an ASCII field key immediately followed by `=`
+/// (`[A-Za-z_][A-Za-z0-9_.-]*=`), with no whitespace skipped: the immediate
+/// right context that makes a post-port `&`/`;`/`,` a `key=value` log field
+/// rather than the next byte of a password. An empty value (`&a=`) and a
+/// doubled `=` (`&op==1`) still qualify; an empty key (`&=`), a digit-led key
+/// (`&1=2`), and an `@`-bearing run (`&ada@example.test`) do not.
+fn starts_with_kv_key_eq(rest: &[u8]) -> bool {
+    let Some((&first, body)) = rest.split_first() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    for &b in body {
+        if b == b'=' {
+            return true;
+        }
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')) {
+            return false;
+        }
+    }
+    false
+}
+
+/// The offset of the log delimiter that ends a bare ported origin, or `None`
+/// when the authority cannot be told apart from a password.
+///
+/// A `scheme://host:port` followed immediately by `&`, `;`, or `,` and a
+/// `key=` field is a URL with a glued log field, not a credential, so the
+/// caller must not let a userinfo scan swallow the field's `@`. Evaluated only
+/// at the authority's FIRST `:`; a later colon or `@` never re-arms it. When
+/// that first colon is not followed by this exact port-and-field shape, a
+/// password carrying later `@` or `:` bytes keeps its whole mask
+/// (`postgres://user:p@ss:word@host`).
+///
+/// `last_at_before_first_colon` is the last `@` before that colon, so an
+/// email-shaped username does not have to look like a host: the host prefix
+/// starts just after it (`user@contoso.com:8080&email=...`).
+///
+/// The canonical port is 1..=5 ASCII digits, no leading `0`, value
+/// `1..=65_535`; `:0`, `:007`, `:08080`, `:65536`, and `:99999` therefore stay
+/// password-shaped. Only `&`, `;`, and `,` count as the delimiter, and the
+/// `key=` must start immediately after it. Reads the host run, at most five
+/// port bytes, and the key prefix through [`starts_with_kv_key_eq`], allocates
+/// nothing, and is strictly linear across the whole input:
+/// `starts_with_kv_key_eq` runs at most once per `://` anchor (at its first
+/// `:`) and consumes only `[A-Za-z0-9_.-]` before `=`, which cannot contain
+/// `:` or `/`, so no `://` anchor can start inside a walked key and walks from
+/// distinct anchors are disjoint.
+///
+/// The crate's other port predicate, `pii_impl::is_ascii_port`, accepts `0` and
+/// leading zeros for the phone detector and is not reused: this rule must
+/// reject those as non-canonical, and tightening the phone lane's helper would
+/// change its classification.
+fn post_port_log_boundary(
+    bytes: &[u8],
+    authority_start: usize,
+    first_colon: usize,
+    last_at_before_first_colon: Option<usize>,
+) -> Option<usize> {
+    let host_start = last_at_before_first_colon.map_or(authority_start, |at| at + 1);
+    if !is_valid_host_prefix(bytes.get(host_start..first_colon)?) {
+        return None;
+    }
+    let port_start = first_colon + 1;
+    let mut end = port_start;
+    let mut value = 0u32;
+    while end - port_start < 5 {
+        let Some(&digit) = bytes.get(end) else {
+            break;
+        };
+        if !digit.is_ascii_digit() {
+            break;
+        }
+        value = value * 10 + u32::from(digit - b'0');
+        end += 1;
+    }
+    if end == port_start {
+        return None;
+    }
+    if bytes[port_start] == b'0' || value > 65_535 {
+        return None;
+    }
+    if !matches!(bytes.get(end), Some(b'&' | b';' | b',')) {
+        return None;
+    }
+    starts_with_kv_key_eq(&bytes[end + 1..]).then_some(end)
 }
 
 /// The start of an authority-inline repr-escaped PostgreSQL `DETAIL:` marker
@@ -1900,8 +2020,11 @@ fn escaped_detail_start(bytes: &[u8], pos: usize, authority_start: usize) -> Opt
 /// and [`is_authority_log_delimiter`] (before the first `:` only). The
 /// username scan stops at either; the password scan stops only at a hard
 /// terminator, so every RFC 3986 sub-delimiter and an unencoded `@` stay
-/// inside a password and the two lexical boundaries documented on the module
-/// apply. The escaped-DETAIL boundary below is the third, conditional one.
+/// inside a password and the lexical boundaries documented on the module
+/// apply. The escaped-DETAIL boundary below and [`post_port_log_boundary`] are
+/// the conditional ones: the former truncates the mask, while the latter emits
+/// no edit at all for a bare ported origin followed by a glued `key=` log
+/// field, so the field's `@` survives for the contact-email pass.
 ///
 /// Escaped-DETAIL boundary: if an authority-inline repr-escaped PostgreSQL
 /// `DETAIL:` marker (the exact prefix [`escaped_detail_prefix_end`] recognizes
@@ -1914,14 +2037,19 @@ fn escaped_detail_start(bytes: &[u8], pos: usize, authority_start: usize) -> Opt
 /// Strictly linear in the input: every `://` anchor carries `/` (which
 /// terminates both the username and authority scans) and `:` (which
 /// terminates both the backward scheme scan and the forward username scan),
-/// both delimiter predicates are per-character tests, and
+/// both delimiter predicates are per-character tests,
+/// [`post_port_log_boundary`] runs at most once per anchor at its first `:`
+/// and its [`starts_with_kv_key_eq`] walk only consumes `[A-Za-z0-9_.-]`
+/// (which cannot contain `:` or `/`, so walks from distinct `://` anchors are
+/// disjoint), and
 /// [`escaped_detail_prefix_end`] inspects each `[ \t|+]*` run at most once
 /// (`\` is not in `[ \t|+]`, and a `\n` immediately preceded by `\r` inside
 /// `[auth_start..]` was already tested from that `\r`). Walks at adjacent
 /// anchors can re-read the intervening scheme run, but that overlap is only a
 /// constant factor; the walks otherwise tile `text`. Each byte is therefore
 /// visited a constant number of times even on adversarial inputs such as
-/// `"a://u:" * K + "p" * M`, `"a://u:" + "@" * N`, or `"a://u:\\n" + "|" * N`.
+/// `"a://u:" * K + "p" * M`, `"a://u:" + "@" * N`, `"a://u:\\n" + "|" * N`,
+/// or `"url=https://x:8080&" + "k" * N + "@example.test"`.
 fn mask_uri_userinfo_edits(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut edits: Vec<(usize, usize)> = Vec::new();
@@ -1936,10 +2064,14 @@ fn mask_uri_userinfo_edits(text: &str) -> Vec<(usize, usize)> {
         // (`user@contoso.com:pass@host`) redact cleanly without crossing into
         // a path, query, fragment, or the next log field.
         let mut colon = None;
+        let mut last_at_before_colon = None;
         for (idx, c) in text[anchor + 3..].char_indices() {
             if c == ':' {
                 colon = Some(anchor + 3 + idx);
                 break;
+            }
+            if c == '@' {
+                last_at_before_colon = Some(anchor + 3 + idx);
             }
             if is_authority_hard_terminator(c) || is_authority_log_delimiter(c) {
                 break;
@@ -1978,6 +2110,17 @@ fn mask_uri_userinfo_edits(text: &str) -> Vec<(usize, usize)> {
                 last_at = Some(pos);
             }
         }
+        // A bare ported origin (`scheme://host:port&field=...`) ends at the
+        // glued log field instead of masking through it, so the field's `@`
+        // stays for the contact-email pass. `DETAIL:` keeps precedence, and the
+        // predicate is evaluated once, at the first colon.
+        if detail_start.is_none()
+            && let Some(at) = last_at
+            && post_port_log_boundary(bytes, anchor + 3, colon, last_at_before_colon)
+                .is_some_and(|delimiter| delimiter < at)
+        {
+            continue;
+        }
         let end = detail_start.or(last_at);
         let Some(end) = end.filter(|&end| end > auth_start) else {
             continue;
@@ -2009,6 +2152,11 @@ fn has_credential_byte(bytes: &[u8], start: usize, end: usize) -> bool {
 /// authority ends or which marker truncates it. The plain password scanner
 /// keeps its own username walk, and the fused
 /// password + passwordless stage unions the plain and passwordless spans.
+///
+/// When [`post_port_log_boundary`] recognizes a bare ported origin followed by
+/// a glued `key=` field, `last_at` moves back to the last `@` before the first
+/// `:`, so the recorded userinfo ends at the absorbed username and the field's
+/// `@` never anchors the widest modes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AuthorityScan {
     authority_start: usize,
@@ -2020,6 +2168,7 @@ struct AuthorityScan {
 fn scan_authority(text: &str, bytes: &[u8], authority_start: usize) -> AuthorityScan {
     let mut first_colon = None;
     let mut last_at = None;
+    let mut last_at_before_first_colon = None;
     let mut detail_start = None;
     for (idx, c) in text[authority_start..].char_indices() {
         if is_authority_hard_terminator(c)
@@ -2035,10 +2184,22 @@ fn scan_authority(text: &str, bytes: &[u8], authority_start: usize) -> Authority
             break;
         }
         match c {
-            '@' => last_at = Some(pos),
+            '@' => {
+                last_at = Some(pos);
+                if first_colon.is_none() {
+                    last_at_before_first_colon = Some(pos);
+                }
+            }
             ':' if first_colon.is_none() => first_colon = Some(pos),
             _ => {}
         }
+    }
+    if detail_start.is_none()
+        && let (Some(colon), Some(at)) = (first_colon, last_at)
+        && post_port_log_boundary(bytes, authority_start, colon, last_at_before_first_colon)
+            .is_some_and(|delimiter| delimiter < at)
+    {
+        last_at = last_at_before_first_colon;
     }
     AuthorityScan {
         authority_start,
@@ -2056,7 +2217,11 @@ fn scan_authority(text: &str, bytes: &[u8], authority_start: usize) -> Authority
 /// [`escaped_detail_start`] with [`mask_uri_userinfo_edits`]) tracks the last
 /// `@` (RFC 3986 §3.2.1: the userinfo ends at the last `@` before a hard
 /// terminator or EOF), the first `:`, and the earliest authority-inline
-/// escaped `DETAIL:` marker. Without a marker the edit covers
+/// escaped `DETAIL:` marker. A bare ported origin whose glued `key=` field is
+/// recognized by [`post_port_log_boundary`] records no trailing `@` as
+/// userinfo (`https://example.test:8080&email=...` stays untouched, while
+/// `https://token@host:8080&email=...` masks only `token`). Without a marker
+/// the edit covers
 /// `[authority_start, last_at)` and fires only when that span holds a real
 /// userinfo byte — not an empty (`https://@host`) or colon-only
 /// (`https://:@host`) one — so a `host:port` authority with no `@` is never
@@ -2123,15 +2288,19 @@ fn mask_uri_userinfo_full(text: &str) -> Cow<'_, str> {
 /// carries no `:` for the password rule to anchor on.
 ///
 /// One authority scan per `://` anchor (shared with the full mask through
-/// [`scan_authority`]) fires iff the last `@` sits past the authority start
-/// AND no `:` precedes it in the authority. That second condition is what
-/// keeps every `user:password@host` shape out of this lane: `scheme://user:pass@host`,
-/// `scheme://u:p@ss@host`, `scheme://user@contoso.com:pass@host`, and
-/// `https://:@host` all carry a colon before their last `@`, so the password
+/// [`scan_authority`]) fires iff the userinfo-ending `@` sits past the
+/// authority start AND no `:` precedes it in the authority. That second
+/// condition is what keeps every `user:password@host` shape out of this lane:
+/// `scheme://user:pass@host`, `scheme://u:p@ss@host`,
+/// `scheme://user@contoso.com:pass@host`, and `https://:@host` all carry a
+/// colon before their userinfo-ending `@`, so the password
 /// rule owns them and this one adds nothing. `https://@host` has no userinfo
-/// byte at all. The mask runs to `detail_start` when an escaped `DETAIL:`
-/// marker truncates the authority (the fail-closed direction), otherwise to
-/// the `@` itself, so the `@` and host stay verbatim.
+/// byte at all. A bare ported origin with a glued `key=` field
+/// ([`post_port_log_boundary`]) records the last `@` before that first colon,
+/// so `https://token@host:8080&email=...` masks `token` instead of skipping
+/// the lane on the field's later `@`. The mask runs to `detail_start` when an
+/// escaped `DETAIL:` marker truncates the authority (the fail-closed
+/// direction), otherwise to the `@` itself, so the `@` and host stay verbatim.
 fn mask_uri_userinfo_passwordless_edits(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut edits: Vec<(usize, usize)> = Vec::new();
@@ -6239,19 +6408,222 @@ mod tests {
         (RuleSet::ALL, "pg://u:hunter2&x\\nDETAIL:y@h", "pg://***"),
     ];
 
-    /// The disclosed fail-closed shapes: an unquoted colon-bearing tail and a
-    /// single-quoted repr of a ported URL both mask to the last `@`.
-    const AUTHORITY_DELIMITER_FAIL_CLOSED: &[(RuleSet, &str, &str)] = &[
+    /// The shapes a bare ported origin can carry and still stop at the glued
+    /// `key=` log field: the host forms the canonical-port boundary accepts
+    /// (dotted name, IPv4, single label, underscore), every post-port
+    /// delimiter, a timestamped middle field, an empty value, a doubled `=`,
+    /// and a key body carrying every accepted key character.
+    const AUTHORITY_PORT_BOUNDARY_UNCHANGED: &[&str] = &[
+        "url=https://example.test:8080&email=ada@example.test",
+        "url=https://example.test:8080;email=ada@example.test",
+        "url=https://example.test:8080,email=ada@example.test",
+        "url=https://127.0.0.1:8080&email=ada@example.test",
+        "url=https://localhost:8080;email=ada@example.test",
+        "url=https://pg_primary:5432,email=ada@example.test",
+        "url=https://example.test:8080&ts=10:00:00&email=ada@example.test",
+        "url=https://example.test:8080&a=&email=ada@example.test",
+        "url=https://example.test:8080&op==1&email=ada@example.test",
+        "url=https://example.test:8080&_x=1&email=ada@example.test",
+        "url=https://example.test:8080&a.b-c_d=1&email=ada@example.test",
+    ];
+
+    /// Port spellings the boundary reads as a canonical port.
+    const AUTHORITY_PORT_BOUNDARY_PORTS: &[&str] = &["1", "80", "443", "5432", "65535"];
+
+    /// Port spellings that are password bytes, not a canonical port: zero,
+    /// leading zeros, out-of-range values, and a too-long digit run. They keep
+    /// the fail-closed whole mask.
+    const PASSWORD_SHAPED_PORTS: &[&str] = &["0", "00", "007", "08080", "65536", "99999", "100000"];
+
+    /// Near-miss and disclosed-ambiguity outcomes: invalid hosts and tails,
+    /// ported passworded DSNs, and passwords carrying `@` keep their whole
+    /// mask; the two ambiguities keep their specified per-mode outcomes; and
+    /// percent-encoding the delimiter restores the credential reading.
+    const AUTHORITY_PORT_BOUNDARY_NEAR_MISS_OUTCOMES: &[(RuleSet, &str, &str)] = &[
         (
             RuleSet::URI_USERINFO,
-            "url=https://example.test:8080&email=ada@example.test",
+            "url=https://:8080&email=ada@example.test",
+            "url=https://:***@example.test",
+        ),
+        (
+            RuleSet::URI_USERINFO,
+            "url=https://user@:8080&email=ada@example.test",
+            "url=https://user@:***@example.test",
+        ),
+        (
+            RuleSet::URI_USERINFO,
+            "url=https://.:8080&email=ada@example.test",
+            "url=https://.:***@example.test",
+        ),
+        (
+            RuleSet::URI_USERINFO,
+            "url=https://-:8080&email=ada@example.test",
+            "url=https://-:***@example.test",
+        ),
+        (
+            RuleSet::URI_USERINFO,
+            "url=https://user+tag:8080&email=ada@example.test",
+            "url=https://user+tag:***@example.test",
+        ),
+        (
+            RuleSet::URI_USERINFO,
+            "url=https://a$b:8080&email=ada@example.test",
+            "url=https://a$b:***@example.test",
+        ),
+        (
+            RuleSet::URI_USERINFO,
+            "url=https://example.test:8080&=ada@example.test",
             "url=https://example.test:***@example.test",
         ),
         (
-            RuleSet::URI_USERINFO_FULL,
-            "url=https://example.test:8080&email=ada@example.test",
-            "url=https://***@example.test",
+            RuleSet::URI_USERINFO,
+            "url=https://example.test:8080&1=2@host",
+            "url=https://example.test:***@host",
         ),
+        (
+            RuleSet::URI_USERINFO,
+            "url=https://example.test:8080&ada@example.test",
+            "url=https://example.test:***@example.test",
+        ),
+        (
+            RuleSet::URI_USERINFO,
+            "dsn=postgres://user:pass@db.internal:5432&email=ada@example.test",
+            "dsn=postgres://user:***@example.test",
+        ),
+        (
+            RuleSet::URI_USERINFO_FULL,
+            "dsn=postgres://user:pass@db.internal:5432&email=ada@example.test",
+            "dsn=postgres://***@example.test",
+        ),
+        // A password carrying `@` keeps the whole mask: the authority's first
+        // colon is followed by `p`, so the canonical-port rule never arms.
+        (
+            RuleSet::URI_USERINFO,
+            "https://u:p@ss:8080&k=v@host",
+            "https://u:***@host",
+        ),
+        (
+            RuleSet::URI_USERINFO,
+            "https://user:p@S3CRET:8080&k=v@host",
+            "https://user:***@host",
+        ),
+        (
+            RuleSet::URI_USERINFO,
+            "https://user:8080@host",
+            "https://user:***@host",
+        ),
+        (
+            RuleSet::URI_USERINFO_FULL,
+            "https://user:8080@host",
+            "https://***@host",
+        ),
+        // Disclosed ambiguity: a port-shaped password before a `key=` field
+        // reads as a bare origin, so every userinfo mode leaves it alone.
+        (
+            RuleSet::URI_USERINFO,
+            "https://user:8080&email=ada@example.test",
+            "https://user:8080&email=ada@example.test",
+        ),
+        (
+            RuleSet::URI_USERINFO_FULL,
+            "https://user:8080&email=ada@example.test",
+            "https://user:8080&email=ada@example.test",
+        ),
+        // Percent-encoding the delimiter restores the mask in both ambiguities.
+        (
+            RuleSet::URI_USERINFO,
+            "https://user:8080%26email=ada@example.test",
+            "https://user:***@example.test",
+        ),
+        (
+            RuleSet::URI_USERINFO_FULL,
+            "https://user@contoso.com:8080%26email=ada@example.test",
+            "https://***@example.test",
+        ),
+    ];
+
+    /// A ported passwordless authority: the password-only lane spares it, the
+    /// wider lanes mask the token and keep `@host:port` plus the log field.
+    const AUTHORITY_PORTED_USERINFO_OUTCOMES: &[(RuleSet, &str, &str)] = &[
+        (
+            RuleSet::URI_USERINFO,
+            "https://token@host:8080&email=ada@example.test",
+            "https://token@host:8080&email=ada@example.test",
+        ),
+        (
+            RuleSet::URI_USERINFO_FULL,
+            "https://token@host:8080&email=ada@example.test",
+            "https://***@host:8080&email=ada@example.test",
+        ),
+        (
+            RuleSet::URI_USERINFO_PASSWORDLESS,
+            "https://token@host:8080&email=ada@example.test",
+            "https://***@host:8080&email=ada@example.test",
+        ),
+        (
+            RuleSet::DEFAULT,
+            "https://token@host:8080&email=ada@example.test",
+            "https://token@host:8080&email=ada@example.test",
+        ),
+        (
+            RuleSet::ALL,
+            "https://token@host:8080&email=ada@example.test",
+            "https://***@host:8080&email=ada@example.test",
+        ),
+        // The boundary leaves a `key=` field to the conninfo lane, so the
+        // presets still mask a credential-shaped value after the port.
+        (
+            RuleSet::DEFAULT,
+            "https://example.test:8080&key=1@h",
+            "https://example.test:8080&key=***",
+        ),
+        (
+            RuleSet::ALL,
+            "https://example.test:8080&key=1@h",
+            "https://example.test:8080&key=***",
+        ),
+        // Disclosed ambiguity: an email-shaped username before a port is
+        // lexically a passwordless token, so the wider lanes mask it.
+        (
+            RuleSet::URI_USERINFO,
+            "https://user@contoso.com:8080&email=ada@example.test",
+            "https://user@contoso.com:8080&email=ada@example.test",
+        ),
+        (
+            RuleSet::URI_USERINFO_FULL,
+            "https://user@contoso.com:8080&email=ada@example.test",
+            "https://***@contoso.com:8080&email=ada@example.test",
+        ),
+        (
+            RuleSet::URI_USERINFO_PASSWORDLESS,
+            "https://user@contoso.com:8080&email=ada@example.test",
+            "https://***@contoso.com:8080&email=ada@example.test",
+        ),
+        // The last `@` before the first colon ends the userinfo, so a
+        // multi-`@` username masks whole up to that earlier `@`.
+        (
+            RuleSet::URI_USERINFO_FULL,
+            "https://a@b@host:8080&email=ada@example.test",
+            "https://***@host:8080&email=ada@example.test",
+        ),
+        // Escaped `DETAIL:` retains precedence over the widened authority.
+        (
+            RuleSet::URI_USERINFO,
+            "https://token@host:8080&email=ada@example.test\\nDETAIL:x",
+            "https://token@host:***\\nDETAIL:x",
+        ),
+        (
+            RuleSet::URI_USERINFO_FULL,
+            "https://token@host:8080&email=ada@example.test\\nDETAIL:x",
+            "https://***\\nDETAIL:x",
+        ),
+    ];
+
+    /// The retained fail-closed shapes: a compact single-quoted repr of a
+    /// ported URL masks to the last `@`. Its `'` is a log delimiter only before
+    /// the first `:`, and the post-port delimiter set is strictly `&`, `;`, and
+    /// `,`, so the boundary does not arm and the tail masks whole.
+    const AUTHORITY_DELIMITER_FAIL_CLOSED: &[(RuleSet, &str, &str)] = &[
         (
             RuleSet::URI_USERINFO,
             "{'url':'https://example.test:8080','email':'ada@example.test'}",
@@ -6313,17 +6685,111 @@ mod tests {
 
     #[test]
     fn authority_grammar_fails_toward_masking_a_colon_bearing_tail() {
-        // The second disclosed lexical boundary: an unquoted colon-bearing tail
-        // with no hard terminator is indistinguishable from a password bearing
-        // `@` and `&`, so the mask runs to the last `@` instead of leaving a
-        // partial password. The Python repr spelling of a ported URL is the
-        // same shape: its single quote and commas are log delimiters once the
-        // first `:` is seen, and its only hard terminator (`}`) follows the
-        // field's `@`. The double-quoted JSON frame and the portless repr in
-        // `AUTHORITY_DELIMITER_UNCHANGED` carry a hard terminator before the
-        // field and stop cleanly.
+        // Retained disclosure: a compact single-quoted repr of a ported URL has
+        // no hard terminator before the field, and its `'` is a log delimiter
+        // only before the first `:`; after the canonical port the delimiter set
+        // is strictly `&`, `;`, and `,`, so the boundary never arms and the
+        // mask runs to the last `@` instead of leaving a partial password. The
+        // double-quoted JSON frame and the portless repr in
+        // `AUTHORITY_DELIMITER_UNCHANGED` carry a hard terminator or a
+        // pre-colon delimiter before the field and stop cleanly.
         for &(rules, text, want) in AUTHORITY_DELIMITER_FAIL_CLOSED {
             assert_eq!(scrub(text, rules), want, "{text:?} {rules:?}");
+        }
+    }
+
+    #[test]
+    fn authority_port_boundary_stops_a_bare_origin_at_a_glued_log_field() {
+        // A canonical port followed immediately by `&`, `;`, or `,` and a
+        // `key=` field is a glued log field, not a password, so every userinfo
+        // mode and the presets leave the field's `@` for the contact-email pass.
+        for &text in AUTHORITY_PORT_BOUNDARY_UNCHANGED {
+            for rules in [
+                RuleSet::URI_USERINFO,
+                RuleSet::URI_USERINFO_FULL,
+                RuleSet::URI_USERINFO_PASSWORDLESS,
+                RuleSet::URI_USERINFO | RuleSet::URI_USERINFO_PASSWORDLESS,
+                RuleSet::URI_USERINFO | RuleSet::URI_USERINFO_FULL,
+                RuleSet::DEFAULT,
+                RuleSet::ALL,
+            ] {
+                assert_eq!(scrub(text, rules), text, "{text:?} {rules:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn authority_port_boundary_accepts_only_canonical_ports() {
+        for &port in AUTHORITY_PORT_BOUNDARY_PORTS {
+            let text = format!("url=https://example.test:{port}&email=ada@example.test");
+            for rules in [
+                RuleSet::URI_USERINFO,
+                RuleSet::URI_USERINFO_FULL,
+                RuleSet::URI_USERINFO_PASSWORDLESS,
+                RuleSet::DEFAULT,
+                RuleSet::ALL,
+            ] {
+                assert_eq!(scrub(&text, rules), text, "{text:?} {rules:?}");
+            }
+        }
+        // Zero, leading zeros, out-of-range values, and a too-long run are
+        // password bytes, so the authority keeps the fail-closed whole mask.
+        for &port in PASSWORD_SHAPED_PORTS {
+            let text = format!("url=https://example.test:{port}&email=ada@example.test");
+            assert_eq!(
+                scrub(&text, RuleSet::URI_USERINFO),
+                "url=https://example.test:***@example.test",
+                "{text:?}"
+            );
+            assert_eq!(
+                scrub(&text, RuleSet::URI_USERINFO_FULL),
+                "url=https://***@example.test",
+                "{text:?}"
+            );
+            assert_eq!(
+                scrub(&text, RuleSet::DEFAULT),
+                "url=https://example.test:***@example.test",
+                "{text:?}"
+            );
+            assert_eq!(
+                scrub(&text, RuleSet::ALL),
+                "url=https://***@example.test",
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn authority_port_boundary_preserves_near_miss_and_ambiguity_outcomes() {
+        // Invalid hosts and tails, a ported passworded DSN, and a password
+        // carrying `@` keep the whole mask. The two disclosed ambiguities have
+        // their own per-mode outcomes, and percent-encoding restores masking.
+        for &(rules, text, want) in AUTHORITY_PORT_BOUNDARY_NEAR_MISS_OUTCOMES {
+            assert_eq!(scrub(text, rules), want, "{text:?} {rules:?}");
+        }
+    }
+
+    #[test]
+    fn authority_port_boundary_masks_a_ported_passwordless_token() {
+        // The password-only lane spares a passwordless authority, and the
+        // wider lanes must not let the field's later `@` skip the token: the
+        // boundary records the `@` before the port as the userinfo end.
+        for &(rules, text, want) in AUTHORITY_PORTED_USERINFO_OUTCOMES {
+            assert_eq!(scrub(text, rules), want, "{text:?} {rules:?}");
+        }
+        // The same across `;` and `,`, which the wider lanes must also keep out
+        // of the token.
+        for field in ['&', ';', ','] {
+            let text = format!("https://token@host:8080{field}email=ada@example.test");
+            let want = format!("https://***@host:8080{field}email=ada@example.test");
+            for rules in [
+                RuleSet::URI_USERINFO_FULL,
+                RuleSet::URI_USERINFO_PASSWORDLESS,
+                RuleSet::URI_USERINFO | RuleSet::URI_USERINFO_PASSWORDLESS,
+                RuleSet::ALL,
+            ] {
+                assert_eq!(scrub(&text, rules), want, "{text:?} {rules:?}");
+            }
         }
     }
 
@@ -6349,23 +6815,59 @@ mod tests {
     }
 
     #[test]
-    fn userinfo_modes_settle_in_one_round_over_the_delimiter_matrix() {
-        // Every userinfo mode, the fused password-plus-passwordless stage, and
-        // the widest-mode combinations are one-round value fixed points over
-        // the delimiter matrix, so the public call never hides a second-round
-        // change behind its fast path.
-        let mut texts: Vec<&str> = AUTHORITY_DELIMITER_UNCHANGED.to_vec();
+    fn userinfo_modes_reach_stable_public_values_over_the_delimiter_matrix() {
+        // Every individual userinfo mode (`URI_USERINFO`, `URI_USERINFO_FULL`,
+        // `URI_USERINFO_PASSWORDLESS`) and any widest-mode combination carrying
+        // `URI_USERINFO_FULL` settles in a single round over the delimiter
+        // matrix (`public == once`, and one more round is a value fixed point).
+        // Only the fused password-plus-passwordless selection without
+        // `URI_USERINFO_FULL` needs a second bounded round on the escaped
+        // `DETAIL:` case, where round 1's password mask exposes the leading
+        // token for round 2's passwordless scan.
+        let fused_password_and_passwordless =
+            RuleSet::URI_USERINFO | RuleSet::URI_USERINFO_PASSWORDLESS;
+        let mut texts: Vec<String> = AUTHORITY_DELIMITER_UNCHANGED
+            .iter()
+            .map(|text| (*text).to_owned())
+            .collect();
         texts.extend(
             AUTHORITY_DELIMITER_OUTCOMES
                 .iter()
-                .map(|&(_, text, _)| text),
+                .map(|&(_, text, _)| text.to_owned()),
         );
         texts.extend(
             AUTHORITY_DELIMITER_FAIL_CLOSED
                 .iter()
-                .map(|&(_, text, _)| text),
+                .map(|&(_, text, _)| text.to_owned()),
         );
-        texts.extend(FRAMING_CHARACTER_PASSWORD_TEXTS);
+        texts.extend(
+            FRAMING_CHARACTER_PASSWORD_TEXTS
+                .iter()
+                .map(|t| (*t).to_owned()),
+        );
+        texts.extend(
+            AUTHORITY_PORT_BOUNDARY_UNCHANGED
+                .iter()
+                .map(|t| (*t).to_owned()),
+        );
+        texts.extend(
+            AUTHORITY_PORT_BOUNDARY_NEAR_MISS_OUTCOMES
+                .iter()
+                .map(|&(_, text, _)| text.to_owned()),
+        );
+        texts.extend(
+            AUTHORITY_PORTED_USERINFO_OUTCOMES
+                .iter()
+                .map(|&(_, text, _)| text.to_owned()),
+        );
+        for &port in AUTHORITY_PORT_BOUNDARY_PORTS
+            .iter()
+            .chain(PASSWORD_SHAPED_PORTS)
+        {
+            texts.push(format!(
+                "url=https://example.test:{port}&email=ada@example.test"
+            ));
+        }
         for rules in [
             RuleSet::URI_USERINFO,
             RuleSet::URI_USERINFO_FULL,
@@ -6374,14 +6876,22 @@ mod tests {
             RuleSet::URI_USERINFO | RuleSet::URI_USERINFO_FULL,
             RuleSet::URI_USERINFO | RuleSet::URI_USERINFO_FULL | RuleSet::URI_USERINFO_PASSWORDLESS,
         ] {
-            for &text in &texts {
-                let once = scrub_log_text_once(text, rules);
+            for text in &texts {
+                let public = scrub_log_text(text, rules);
                 assert_eq!(
-                    scrub_log_text_once(once.as_ref(), rules),
-                    once,
+                    scrub_log_text(public.as_ref(), rules),
+                    public,
                     "{text:?} {rules:?}"
                 );
-                assert_eq!(scrub_log_text(text, rules), once, "{text:?} {rules:?}");
+                if rules != fused_password_and_passwordless {
+                    let once = scrub_log_text_once(text, rules);
+                    assert_eq!(public, once, "{text:?} {rules:?}");
+                    assert_eq!(
+                        scrub_log_text_once(once.as_ref(), rules),
+                        once,
+                        "{text:?} {rules:?}"
+                    );
+                }
             }
         }
     }
@@ -8258,7 +8768,7 @@ mod tests {
     }
 
     #[test]
-    fn passwordless_userinfo_masks_only_a_colon_free_authority() {
+    fn passwordless_userinfo_distinguishes_tokens_from_passworded_authorities() {
         for (text, want) in [
             ("https://token@host", "https://***@host"),
             (
@@ -8273,8 +8783,8 @@ mod tests {
                 "{text:?}"
             );
         }
-        // Every `user:password@host` shape keeps its colon before the last `@`,
-        // so the password rule owns it and this lane adds nothing; an empty
+        // Every `user:password@host` shape keeps its colon before the
+        // userinfo-ending `@`, so the password rule owns it and this lane adds nothing; an empty
         // authority has no userinfo byte at all.
         for text in [
             "https://user:pass@host",

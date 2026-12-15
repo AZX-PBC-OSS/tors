@@ -28,6 +28,19 @@ pipeline. Vulnerabilities in third-party dependencies (PyO3,
 their respective maintainers; if you're unsure who owns a dependency, report it to us
 and we'll help route it.
 
+The documented log-scrubbing grammar is part of the reviewed contract:
+`scrub_log_text`, `CompiledRedactor`, and the `log:*` builtins redact by a
+documented lexical grammar rather than a full URL, query-string, or log
+parser. Where that grammar cannot tell a credential from surrounding log text
+it discloses the residual instead of guessing. `docs/api.md` records each
+userinfo lane's boundaries, including the canonical-port glued-field boundary,
+how non-canonical port spellings behave across `uri_userinfo`,
+`uri_userinfo_full`, and `uri_userinfo_passwordless`, the two residual
+ambiguities, and the percent-encoding remedy. Behaviour those entries document
+(including fail-closed whole masks and per-lane non-firing shapes) is expected
+behaviour, not a vulnerability; under-redaction outside the disclosed
+boundaries is in scope.
+
 When reporting, include:
 
 - **Memory safety** in the Rust extension, especially anything reachable from

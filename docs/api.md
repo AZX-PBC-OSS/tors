@@ -1188,8 +1188,10 @@ Twenty names, one closed set:
   Two delimiter tiers end an authority. The hard terminators are
   unconditional: `/`, `?`, `#`, whitespace, and the unencoded framing
   characters `"`, `<`, `>`, `{`, `}`, `[`, `]`. The log delimiters (`&`,
-  `;`, `,`, `'`, `(`, `)`) end it only before the first `:`. The username
-  scan stops at either tier, so a bare URL followed by a log field
+  `;`, `,`, `'`, `(`, `)`) end it only before the first `:`. After that
+  first `:`, a canonical port followed immediately by `&`, `;`, or `,` and a
+  `key=` field ends a bare origin there. The username
+  scan stops at either delimiter tier, so a bare URL followed by a log field
   (`url=https://example.test&email=ada@example.test`,
   `url=https://example.test;ts=10:00:00;email=ada@example.test`, and the JSON
   and repr spellings of the same line) no longer swallows the field's `@`,
@@ -1219,15 +1221,41 @@ Twenty names, one closed set:
   delimiter in a username or bare authority token
   (`postgres://user&name:pass@host`, `https://token&x@host`) reads as a field boundary,
   so a real credential carrying one before the `:` must percent-encode it
-  (`%26`, `%3B`, and so on). An unquoted colon-bearing tail with no hard
-  terminator (`url=https://example.test:8080&email=ada@example.test`) is
-  lexically indistinguishable from a password carrying `@` and `&`
-  (`postgres://user:p@ss&word@host`), so it fails toward masking the
-  credential whole rather than risking a partial password. A double-quoted
-  JSON, bracket, or angle field carries a hard terminator before the field
-  and stops cleanly; a single-quoted Python repr of a ported URL does not,
-  because its quote and commas are log delimiters once the first `:` is seen,
-  and it fails the same way.
+  (`%26`, `%3B`, and so on). After the first `:`, a canonical port ends a
+  bare origin at a glued log field. The rule is evaluated only at that first
+  `:`; a later colon or `@` never re-arms it. The host prefix before the colon
+  must be non-empty ASCII `[A-Za-z0-9._-]` with at least one letter or digit,
+  taken after the last
+  `@` when the username is email-shaped. The port must be `1` to `65535`,
+  written without a leading zero. Only `&`, `;`, and `,` count as the
+  delimiter, and a key matching `[A-Za-z_][A-Za-z0-9_.-]*=` must start
+  immediately after it. So `url=https://example.test:8080&email=ada@example.test`
+  and its `;` and `,` spellings keep the field's address for the
+  contact-email rule, and the wider userinfo lanes mask the token in
+  `https://token@host:8080&email=ada@example.test` instead of leaking it. The
+  rule is deliberately narrow, which leaves two residual ambiguities: a password that is exactly a canonical port followed by `&`,
+  `;`, or `,` and a `key=` (`https://user:8080&email=ada@example.test`) reads
+  as a bare origin and stays unchanged, and an email-shaped username before
+  a port (`https://user@contoso.com:8080&email=ada@example.test`) is
+  lexically a passwordless token, so `uri_userinfo` leaves it alone while
+  `uri_userinfo_full` and `uri_userinfo_passwordless` mask the username.
+  Percent-encode the delimiter (`%26`, `%3B`, `%2C`) in a real password to
+  keep the credential reading and the mask. Under `uri_userinfo` and
+  `uri_userinfo_full`, port spellings that are not canonical (`:0`, `:007`,
+  `:08080`, `:65536`, `:99999`), empty or punctuation-only hosts (`://:8080`,
+  `://.:8080`), a non-`key=` tail (`:8080&=x`, `:8080&1=2`,
+  `:8080&ada@example.test`), a ported passworded DSN
+  (`dsn=postgres://user:pass@db.internal:5432&email=ada@example.test` still
+  becomes `dsn=postgres://user:***@example.test`), and a password carrying
+  `@` before its own port (`https://u:p@S3CRET:8080&k=v@host` still becomes
+  `https://u:***@host`) all keep the fail-closed whole mask (see
+  `uri_userinfo_passwordless` below for how the token-only lane handles a
+  non-canonical port). A
+  double-quoted JSON, bracket, or angle field carries a hard terminator
+  before the field and stops cleanly; a single-quoted Python repr of a ported
+  URL does not, because `'` is a log delimiter only before the first `:`, so
+  it fails toward masking the credential whole rather than risking a partial
+  password.
   When an authority-inline repr-escaped PostgreSQL `DETAIL:` marker
   (`(?:\\r)?\\n[ \t|+]*DETAIL:`) starts before the authority ends, its start
   acts as an unconditional fail-closed boundary: the span from `:` up to the
@@ -1262,16 +1290,29 @@ Twenty names, one closed set:
   untouched too unless it is glued directly to an escaped `DETAIL:` marker,
   where it is indistinguishable from `user:password` and masks the whole
   `host:port` — `https://example.com:8080\\nDETAIL:connection refused` returns
-  `https://***\\nDETAIL:connection refused`. Part of `LOG_RULES_ALL`, never
+  `https://***\\nDETAIL:connection refused`. A canonical port glued to a
+  `key=` field ends the authority at that field, so
+  `https://token@host:8080&email=ada@example.test` becomes
+  `https://***@host:8080&email=ada@example.test` while a ported origin with
+  no userinfo (`https://example.test:8080&email=ada@example.test`) stays
+  untouched. Part of `LOG_RULES_ALL`, never
   the default.
 - `uri_userinfo_passwordless`: the opt-in authority-token lane.
   A passwordless `scheme://token@host` becomes `scheme://***@host`. The
-  authority scan is the userinfo pass's own, and the lane fires only when
-  the last `@` sits past the authority start AND no `:` precedes it in the
-  authority, so `scheme://user:pass@host`, `scheme://u:p@ss@host`,
+  authority scan is the userinfo pass's own, and the lane fires when
+  the userinfo-ending `@` sits past the authority start AND no `:` precedes
+  it in the authority, so `scheme://user:pass@host`, `scheme://u:p@ss@host`,
   `scheme://user@contoso.com:pass@host`, and `https://:@host` all stay with
-  `uri_userinfo` (a colon before the last `@` means a password to mask),
-  while `https://@host` has no userinfo byte at all. A `host:port`
+  `uri_userinfo` (a colon before the userinfo-ending `@` means a password to mask),
+  while `https://@host` has no userinfo byte at all. A canonical port glued
+  to a `key=` field records the last `@` before that first colon, so
+  `https://token@host:8080&email=ada@example.test` masks `token` and keeps
+  `@host:8080&email=...` verbatim. Non-canonical port spellings (`:0`, `:007`,
+  `:08080`, `:65536`, `:99999`) do not rewind the userinfo-ending `@`, so the
+  port's `:` still precedes that `@`: `uri_userinfo_passwordless` leaves
+  `https://token@host:08080&email=ada@example.test` unchanged, while
+  `uri_userinfo_full` masks to `https://***@example.test` and `uri_userinfo`
+  masks `:08080&email=ada` (`https://token@host:***@example.test`). A `host:port`
   authority with no `@` is never mistaken for userinfo. Selecting it
   alongside `uri_userinfo` runs BOTH scanners over the input and unions
   their spans before one splice, so one pass masks a password and a bare

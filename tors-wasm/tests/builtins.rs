@@ -458,6 +458,12 @@ fn log_scrub_stops_a_bare_authority_at_a_log_delimiter() {
         "url=https://example.test&email=ada@example.test",
         "url=https://example.test;email=ada@example.test",
         "url=https://example.test&ts=10:00:00&email=ada@example.test",
+        "url=https://example.test:8080&email=ada@example.test",
+        "url=https://example.test:8080;email=ada@example.test",
+        "url=https://example.test:8080,email=ada@example.test",
+        "url=https://127.0.0.1:8080&email=ada@example.test",
+        "url=https://localhost:8080&email=ada@example.test",
+        "url=https://example.test:8080&ts=10:00:00&email=ada@example.test",
         "{'url':'https://example.test','email':'ada@example.test'}",
     ] {
         assert_eq!(
@@ -476,6 +482,22 @@ fn log_scrub_stops_a_bare_authority_at_a_log_delimiter() {
             Some(r#"["uri_userinfo_full"]"#),
             "https://token@host&email=ada@example.test",
             "https://***@host&email=ada@example.test",
+        ),
+        (
+            Some(r#"["uri_userinfo_full"]"#),
+            "https://token@host:8080&email=ada@example.test",
+            "https://***@host:8080&email=ada@example.test",
+        ),
+        (
+            Some(r#"["uri_userinfo_passwordless"]"#),
+            "https://token@host:8080;email=ada@example.test",
+            "https://***@host:8080;email=ada@example.test",
+        ),
+        // A password carrying `@` before its own port still masks whole.
+        (
+            Some(r#"["uri_userinfo"]"#),
+            "https://u:p@S3CRET:8080&k=v@host",
+            "https://u:***@host",
         ),
         (None, "http://u:p@[::1]:8080/x", "http://u:***@[::1]:8080/x"),
     ] {

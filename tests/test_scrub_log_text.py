@@ -35,9 +35,11 @@ What this gate pins, oracle-derived literal by literal:
   truncates the mask fail-closed only after a real userinfo candidate.
 - uri_userinfo_passwordless (opt-in): a passwordless
   ``scheme://token@host`` authority masks its token (``scheme://***@host``)
-  iff the last ``@`` sits past the authority start and no ``:`` precedes it
-  in the authority, so every ``user:password@host`` shape stays with
-  ``uri_userinfo``. Fused with ``uri_userinfo`` into one chain stage
+  iff the userinfo-ending ``@`` sits past the authority start and no ``:``
+  precedes it in the authority, so every ``user:password@host`` shape stays
+  with ``uri_userinfo``. A canonical port glued to a ``key=`` field records
+  the last ``@`` before that first colon as the userinfo end. Fused with
+  ``uri_userinfo`` into one chain stage
   (independent scans, overlap union) when both are selected.
 - auth_headers / cookie_headers / oauth_tokens / jwt_tokens /
   presigned_url_sigs: the five protocol credential shapes. Each preserves the
@@ -580,16 +582,271 @@ class TestUriUserinfo:
         assert scrub_log_text(detail) == "https://[::1]:8080"
         assert reference_scrub_log_text(detail) == "https://[::1]:8080"
 
-    def test_an_unquoted_colon_bearing_tail_fails_toward_masking_whole(
-        self,
+    @pytest.mark.parametrize("field", ["&", ";", ","])
+    @pytest.mark.parametrize(
+        "origin",
+        [
+            "https://example.test:8080",
+            "https://127.0.0.1:8080",
+            "https://localhost:8080",
+            "https://pg_primary:5432",
+        ],
+    )
+    def test_a_ported_origin_stops_at_a_glued_log_field(
+        self, origin: str, field: str
     ) -> None:
-        # The disclosed boundary: with no hard terminator before the field, the
-        # tail is indistinguishable from a password carrying `@` and `&`, so
-        # the mask runs to the last `@` rather than leaving a partial password.
-        text = "url=https://example.test:8080&email=ada@example.test"
+        # A canonical port followed immediately by `&`, `;`, or `,` and a
+        # `key=` field is a URL with a glued log field, not a password: every
+        # userinfo mode leaves the field's `@` for the contact-email pass.
+        text = f"url={origin}{field}email=ada@example.test"
+        for rules in (
+            URI_USER,
+            URI_USER_FULL,
+            URI_USER_PASSWORDLESS,
+            URI_USER + URI_USER_PASSWORDLESS,
+        ):
+            assert scrub_log_text(text, rules) is text, text
+            assert reference_scrub_log_text(text, rules) == text, text
+        assert scrub_log_text(text) is text, text
+        assert scrub_log_text(text, LOG_RULES_ALL) is text, text
+
+    def test_each_ported_origin_in_one_log_line_stops_at_its_own_field(self) -> None:
+        text = (
+            "first=https://one.test:8080&email=ada@example.test "
+            "second=https://token@two.test:443;email=bob@example.test "
+            "third=https://three.test:65535,email=carol@example.test"
+        )
+        assert scrub_log_text(text, URI_USER) is text
+        assert reference_scrub_log_text(text, URI_USER) == text
+        for rules in (URI_USER_FULL, URI_USER_PASSWORDLESS):
+            expected = text.replace("https://token@two.test", "https://***@two.test")
+            assert scrub_log_text(text, rules) == expected
+            assert reference_scrub_log_text(text, rules) == expected
+
+    @pytest.mark.parametrize("field", ["'", "(", ")"])
+    def test_other_log_delimiters_after_a_port_keep_the_whole_mask(
+        self, field: str
+    ) -> None:
+        # The post-port exception is deliberately narrower than the pre-colon
+        # delimiter set. Treating a quote or parenthesis as the boundary here
+        # would leave this port-shaped password and glued field unmasked.
+        text = f"https://user:8080{field}key=value@host"
+        assert scrub_log_text(text, URI_USER) == "https://user:***@host"
+        assert reference_scrub_log_text(text, URI_USER) == "https://user:***@host"
+        assert scrub_log_text(text, URI_USER_FULL) == "https://***@host"
+        assert reference_scrub_log_text(text, URI_USER_FULL) == "https://***@host"
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                "url=https://exämple.test:8080&email=ada@example.test",
+                "url=https://exämple.test:***@example.test",
+            ),
+            (
+                "url=https://example.test:80٣&email=ada@example.test",
+                "url=https://example.test:***@example.test",
+            ),
+            (
+                "url=https://example.test:8080&emai٣l=ada@example.test",
+                "url=https://example.test:***@example.test",
+            ),
+        ],
+        ids=["non-ascii-host", "non-ascii-port", "non-ascii-key"],
+    )
+    def test_non_ascii_boundary_components_keep_the_whole_mask(
+        self, text: str, expected: str
+    ) -> None:
+        # The grammar is ASCII-only even though Python's Unicode-aware character
+        # predicates would accept these lookalikes in a naive oracle.
+        assert scrub_log_text(text, URI_USER) == expected
+        assert reference_scrub_log_text(text, URI_USER) == expected
+        assert scrub_log_text(text, URI_USER_FULL) == "url=https://***@example.test"
+        assert reference_scrub_log_text(text, URI_USER_FULL) == "url=https://***@example.test"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "url=https://example.test:8080&ts=10:00:00&email=ada@example.test",
+            "url=https://example.test:8080&a=&email=ada@example.test",
+            "url=https://example.test:8080&op==1&email=ada@example.test",
+            "url=https://example.test:8080&_x=1&email=ada@example.test",
+            "url=https://example.test:8080&a.b-c_d=1&email=ada@example.test",
+        ],
+    )
+    def test_a_ported_origin_accepts_the_whole_key_context(self, text: str) -> None:
+        # A timestamped middle field, an empty value, a doubled `=`, and every
+        # accepted key character still read as a glued `key=` field.
+        for rules in (
+            URI_USER,
+            URI_USER_FULL,
+            URI_USER_PASSWORDLESS,
+            URI_USER + URI_USER_PASSWORDLESS,
+        ):
+            assert scrub_log_text(text, rules) is text, text
+            assert reference_scrub_log_text(text, rules) == text, text
+        assert scrub_log_text(text) is text, text
+        assert scrub_log_text(text, LOG_RULES_ALL) is text, text
+
+    @pytest.mark.parametrize("port", ["1", "80", "443", "5432", "65535"])
+    def test_a_canonical_port_is_part_of_the_glued_field_boundary(
+        self, port: str
+    ) -> None:
+        text = f"url=https://example.test:{port}&email=ada@example.test"
+        for rules in (URI_USER, URI_USER_FULL, URI_USER_PASSWORDLESS):
+            assert scrub_log_text(text, rules) is text, text
+            assert reference_scrub_log_text(text, rules) == text, text
+
+    @pytest.mark.parametrize(
+        "port", ["0", "00", "007", "08080", "65536", "99999", "100000"]
+    )
+    def test_a_password_shaped_port_keeps_the_whole_mask(self, port: str) -> None:
+        # Zero, leading zeros, an out-of-range value, and a too-long run are
+        # password bytes, not a canonical port, so the fail-closed mask stays.
+        text = f"url=https://example.test:{port}&email=ada@example.test"
         expected = "url=https://example.test:***@example.test"
         assert scrub_log_text(text, URI_USER) == expected
         assert reference_scrub_log_text(text, URI_USER) == expected
+        assert scrub_log_text(text, URI_USER_FULL) == "url=https://***@example.test"
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                "url=https://:8080&email=ada@example.test",
+                "url=https://:***@example.test",
+            ),
+            (
+                "url=https://user@:8080&email=ada@example.test",
+                "url=https://user@:***@example.test",
+            ),
+            (
+                "url=https://.:8080&email=ada@example.test",
+                "url=https://.:***@example.test",
+            ),
+            (
+                "url=https://-:8080&email=ada@example.test",
+                "url=https://-:***@example.test",
+            ),
+            (
+                "url=https://user+tag:8080&email=ada@example.test",
+                "url=https://user+tag:***@example.test",
+            ),
+            (
+                "url=https://a$b:8080&email=ada@example.test",
+                "url=https://a$b:***@example.test",
+            ),
+            (
+                "url=https://example.test:8080&=ada@example.test",
+                "url=https://example.test:***@example.test",
+            ),
+            (
+                "url=https://example.test:8080&1=2@host",
+                "url=https://example.test:***@host",
+            ),
+            (
+                "url=https://example.test:8080&ada@example.test",
+                "url=https://example.test:***@example.test",
+            ),
+            ("https://user:8080@host", "https://user:***@host"),
+        ],
+        ids=[
+            "empty-host",
+            "empty-host-after-at",
+            "dot-only-host",
+            "dash-only-host",
+            "plus-in-host",
+            "dollar-in-host",
+            "empty-key",
+            "digit-led-key",
+            "key-without-eq",
+            "immediate-numeric-password",
+        ],
+    )
+    def test_a_near_miss_keeps_the_fail_closed_whole_mask(
+        self, text: str, expected: str
+    ) -> None:
+        assert scrub_log_text(text, URI_USER) == expected
+        assert reference_scrub_log_text(text, URI_USER) == expected
+
+    def test_a_ported_passworded_dsn_keeps_the_fail_closed_mask(self) -> None:
+        # A ported passworded DSN matches the portless shape's outcome, so no
+        # partial password is left behind.
+        ported = "dsn=postgres://user:pass@db.internal:5432&email=ada@example.test"
+        portless = "dsn=postgres://user:pass@db.internal&email=ada@example.test"
+        want = "dsn=postgres://user:***@example.test"
+        for text in (ported, portless):
+            assert scrub_log_text(text, URI_USER) == want, text
+            assert reference_scrub_log_text(text, URI_USER) == want, text
+        assert scrub_log_text(ported, URI_USER_FULL) == "dsn=postgres://***@example.test"
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("https://u:p@ss:8080&k=v@host", "https://u:***@host"),
+            ("https://user:p@S3CRET:8080&k=v@host", "https://user:***@host"),
+        ],
+    )
+    def test_a_password_carrying_at_stays_whole_masked(
+        self, text: str, expected: str
+    ) -> None:
+        # The authority's first colon is followed by a letter, so the
+        # canonical-port rule never arms and the password masks whole.
+        assert scrub_log_text(text, URI_USER) == expected
+        assert reference_scrub_log_text(text, URI_USER) == expected
+
+    def test_a_port_shaped_password_reads_as_a_bare_origin(self) -> None:
+        # Disclosed ambiguity: a password that is exactly a canonical port
+        # followed by `&` and a `key=` is lexically a bare origin.
+        text = "https://user:8080&email=ada@example.test"
+        for rules in (URI_USER, URI_USER_FULL, URI_USER_PASSWORDLESS, LOG_RULES_ALL):
+            assert scrub_log_text(text, rules) is text, text
+        assert reference_scrub_log_text(text, URI_USER) == text
+        encoded = "https://user:8080%26email=ada@example.test"
+        want = "https://user:***@example.test"
+        assert scrub_log_text(encoded, URI_USER) == want
+        assert reference_scrub_log_text(encoded, URI_USER) == want
+
+    def test_an_email_shaped_username_before_a_port_is_read_as_a_token(self) -> None:
+        # Disclosed ambiguity: the username is lexically a passwordless token,
+        # so the password-only lane spares it and the wider lanes mask it.
+        text = "https://user@contoso.com:8080&email=ada@example.test"
+        assert scrub_log_text(text, URI_USER) is text
+        assert reference_scrub_log_text(text, URI_USER) == text
+        masked = "https://***@contoso.com:8080&email=ada@example.test"
+        for rules in (URI_USER_FULL, URI_USER_PASSWORDLESS, LOG_RULES_ALL):
+            assert scrub_log_text(text, rules) == masked, text
+            assert reference_scrub_log_text(text, rules) == masked, text
+        encoded = "https://user@contoso.com:8080%26email=ada@example.test"
+        assert scrub_log_text(encoded, URI_USER_FULL) == "https://***@example.test"
+        assert (
+            reference_scrub_log_text(encoded, URI_USER_FULL)
+            == "https://***@example.test"
+        )
+
+    def test_escaped_detail_precedes_the_ported_origin_boundary(self) -> None:
+        text = r"https://token@host:8080&email=ada@example.test\nDETAIL:x"
+        for rules, expected in (
+            (URI_USER, r"https://token@host:***\nDETAIL:x"),
+            (URI_USER_FULL, r"https://***\nDETAIL:x"),
+        ):
+            assert scrub_log_text(text, rules) == expected
+            assert reference_scrub_log_text(text, rules) == expected
+
+    def test_a_compact_ported_repr_still_fails_toward_masking_whole(self) -> None:
+        # Retained disclosure: the compact single-quoted repr's `'` is a log
+        # delimiter only before the first `:`, and the post-port delimiter set
+        # is strictly `&`, `;`, and `,`, so the boundary does not arm and the
+        # tail masks whole rather than leaving a partial password.
+        text = "{'url':'https://example.test:8080','email':'ada@example.test'}"
+        expected = "{'url':'https://example.test:***@example.test'}"
+        assert scrub_log_text(text, URI_USER) == expected
+        assert reference_scrub_log_text(text, URI_USER) == expected
+        assert scrub_log_text(text, URI_USER_FULL) == "{'url':'https://***@example.test'}"
+        assert (
+            reference_scrub_log_text(text, URI_USER_FULL)
+            == "{'url':'https://***@example.test'}"
+        )
 
     def test_an_unencoded_framing_character_in_a_password_needs_encoding(
         self,
@@ -671,6 +928,10 @@ class TestUriUserinfoFull:
             "https://:@host",
             "https://example.com",
             "https://example.com:8080/api",
+            "url=https://example.test:8080&email=ada@example.test",
+            "url=https://example.test:8080;email=ada@example.test",
+            "url=https://example.test:8080,email=ada@example.test",
+            "https://example.test:8080&key=1@h",
             "mailto:a@b",
             "https://host/path/alice@example.com",
             "https://host?email=alice@example.com",
@@ -795,6 +1056,22 @@ class TestUriUserinfoFull:
                 "https://token@host;email=ada@example.test",
                 "https://***@host;email=ada@example.test",
             ),
+            (
+                "https://token@host:8080&email=ada@example.test",
+                "https://***@host:8080&email=ada@example.test",
+            ),
+            (
+                "https://token@host:8080;email=ada@example.test",
+                "https://***@host:8080;email=ada@example.test",
+            ),
+            (
+                "https://token@host:8080,email=ada@example.test",
+                "https://***@host:8080,email=ada@example.test",
+            ),
+            (
+                "https://user@contoso.com:8080&email=ada@example.test",
+                "https://***@contoso.com:8080&email=ada@example.test",
+            ),
             ("http://u:p@[::1]:8080/x", "http://***@[::1]:8080/x"),
         ],
     )
@@ -803,6 +1080,7 @@ class TestUriUserinfoFull:
     ) -> None:
         assert scrub_log_text(text, URI_USER_FULL) == expected
         assert reference_scrub_log_text(text, URI_USER_FULL) == expected
+        assert scrub_log_text(expected, URI_USER_FULL) == expected
 
     def test_a_whole_userinfo_that_is_one_correlation_token_is_preserved(self) -> None:
         text = f"https://{AWS_TOKEN}@h"
@@ -840,7 +1118,7 @@ class TestUriUserinfoPasswordless:
     @pytest.mark.parametrize(
         "text",
         [
-            # A colon before the last `@` belongs to the password rule.
+            # A colon before the userinfo-ending `@` belongs to the password rule.
             "https://user:pass@host",
             "https://u:p@ss@host",
             "https://user@contoso.com:pass@host",
@@ -899,6 +1177,20 @@ class TestUriUserinfoPasswordless:
         assert reference_scrub_log_text(text, URI_USER_PASSWORDLESS) == expected
         bare = "https://example.test&email=ada@example.test"
         assert scrub_log_text(bare, URI_USER_PASSWORDLESS) is bare
+
+    @pytest.mark.parametrize("field", ["&", ";", ","])
+    def test_a_ported_authority_masks_its_token_and_spares_the_log_field(
+        self, field: str
+    ) -> None:
+        # The port used to make the field's later `@` the last `@` in the
+        # authority, so this lane skipped and the token leaked.
+        text = f"https://token@host:8080{field}email=ada@example.test"
+        expected = f"https://***@host:8080{field}email=ada@example.test"
+        fused = URI_USER + URI_USER_PASSWORDLESS
+        for rules in (URI_USER_PASSWORDLESS, fused):
+            assert scrub_log_text(text, rules) == expected
+            assert reference_scrub_log_text(text, rules) == expected
+            assert scrub_log_text(expected, rules) == expected
 
     def test_a_token_that_is_one_correlation_token_is_preserved(self) -> None:
         text = f"https://{AWS_TOKEN}@h"
@@ -5264,11 +5556,25 @@ class TestHypothesisInvariants:
         # payload), so the output is exactly the masked template whatever the
         # payload (a short payload like `a` or `*` would trivially "survive" a
         # substring check inside the scaffold or the `***` itself).
+        #
+        # One payload class is deliberately NOT masked: a canonical port followed
+        # immediately by `&`/`;`/`,` and a `key=` is lexically a bare origin with
+        # a glued log field, so the userinfo rule leaves the whole template
+        # untouched. That class asserts the exact boundary outcome instead of
+        # being silently filtered; percent-encoding the delimiter restores the
+        # password reading and is covered by the named unit cases above.
         payload = _legal_credential_payload(text)
-        if payload:
-            assert scrub_log_text(f"a://u:{payload}@h") == "a://u:***@h"
+        template = f"a://u:{payload}@h"
+        boundary = reference._post_port_log_boundary(template, 4, 5, None)
+        if not payload:
+            assert scrub_log_text(template, URI_USER) == template  # empty password
+        elif boundary is not None and boundary < len(template) - 2:
+            assert scrub_log_text(template, URI_USER) == template
         else:
-            assert scrub_log_text("a://u:@h") == "a://u:@h"  # empty password: no mask
+            assert scrub_log_text(template, URI_USER) == "a://u:***@h"
+        assert reference_scrub_log_text(template, URI_USER) == scrub_log_text(
+            template, URI_USER
+        )
 
     @given(
         text=_ANY_TEXT,

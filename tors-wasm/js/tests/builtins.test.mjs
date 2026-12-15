@@ -98,25 +98,46 @@ test("scrubLogText returns the one-call fixed point", () => {
 
 test("scrubLogText leaves a log field's email for the contact-email pass", () => {
   // A bare URL followed by a log field stops at the delimiter, so the
-  // package surface never swallows the address into a userinfo span.
+  // package surface never swallows the address into a userinfo span. A
+  // canonical port followed immediately by the field delimiter stops there
+  // too, instead of masking through the address.
   for (const text of [
     "url=https://example.test&email=ada@example.test",
     "url=https://example.test;email=ada@example.test",
     "url=https://example.test&ts=10:00:00&email=ada@example.test",
+    "url=https://example.test:8080&email=ada@example.test",
+    "url=https://example.test:8080;email=ada@example.test",
+    "url=https://example.test:8080,email=ada@example.test",
+    "url=https://127.0.0.1:8080&email=ada@example.test",
+    "url=https://localhost:8080&email=ada@example.test",
+    "url=https://example.test:8080&ts=10:00:00&email=ada@example.test",
     '{"url":"https://example.test:8080","email":"ada@example.test"}',
     "{'url':'https://example.test','email':'ada@example.test'}",
   ]) {
     assert.equal(scrubLogText(text), text, text);
   }
-  // A password keeps every RFC 3986 sub-delimiter and an IPv6 host's brackets.
+  // A password keeps every RFC 3986 sub-delimiter and an IPv6 host's brackets,
+  // and a password carrying `@` before its own port stays whole-masked.
   assert.equal(
     scrubLogText("postgres://user:p&ss;w=d@host", ["uri_userinfo"]),
     "postgres://user:***@host",
   );
   assert.equal(scrubLogText("http://u:p@[::1]:8080/x"), "http://u:***@[::1]:8080/x");
   assert.equal(
+    scrubLogText("https://u:p@S3CRET:8080&k=v@host", ["uri_userinfo"]),
+    "https://u:***@host",
+  );
+  assert.equal(
     scrubLogText("https://token@host&email=ada@example.test", "all"),
     "https://***@host&email=ada@example.test",
+  );
+  assert.equal(
+    scrubLogText("https://token@host:8080&email=ada@example.test", ["uri_userinfo_full"]),
+    "https://***@host:8080&email=ada@example.test",
+  );
+  assert.equal(
+    scrubLogText("https://token@host:8080;email=ada@example.test", ["uri_userinfo_passwordless"]),
+    "https://***@host:8080;email=ada@example.test",
   );
 });
 

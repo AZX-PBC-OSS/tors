@@ -1115,8 +1115,8 @@ def _authority_delimiter_grid() -> list[str]:
     out = [
         # The framed spellings: double-quoted JSON with and without a port, and
         # the Python repr with single quotes (its ported variant is the
-        # fail-closed case below, since a single quote is a log delimiter once
-        # the first `:` is seen).
+        # fail-closed case below, since a single quote no longer ends the
+        # authority after the first `:`).
         '{"url":"https://example.test","email":"ada@example.test"}',
         '{"url":"https://example.test:8080","email":"ada@example.test"}',
         "{'url':'https://example.test','email':'ada@example.test'}",
@@ -1151,20 +1151,23 @@ def _authority_delimiter_grid() -> list[str]:
         '{"dsn":"postgres://u:pw@db","email":"ada@example.test"}',
         "<https://u:pw@h> <mailto:ada@example.test>",
         "{'dsn':'postgres://u:pw@db','email':'ada@example.test'}",
-        # A bare authority token ends at the first log delimiter before `:`,
-        # so the field after it keeps its `@` for the contact-email pass.
+        # A bare authority token ends at the first log delimiter before `:`, so
+        # the field after it keeps its `@` for the contact-email pass. With a
+        # canonical port the first `:` precedes the delimiter, so the port
+        # boundary ends the authority instead (see the matrix below).
         "https://token@host&email=ada@example.test",
         "https://token@host;email=ada@example.test",
         "https://token@host:8080&email=ada@example.test",
+        "https://token@host:8080;email=ada@example.test",
+        "https://token@host:8080,email=ada@example.test",
+        "https://token@db.internal:8080&email=ada@example.test",
         # IPv6 hosts: the `[`/`]` framing characters are hard terminators after
         # the `@`, so a bracketed host and its port stay intact.
         "http://u:p@[::1]:8080/x",
         "http://u:p@[::1]:8080&x=1",
         "https://[::1]:8080\\nDETAIL:x",
-        # The disclosed lexical boundary: an unquoted colon-bearing tail with
-        # no hard terminator is indistinguishable from a password carrying `@`
-        # and `&`, so it fails toward masking the credential whole.
-        "url=https://example.test:8080&email=ada@example.test",
+        # Ported origins and ported passworded DSNs are covered in the ported
+        # matrix below; this keeps the portless passworded DSN alongside them.
         "dsn=postgres://user:pass@db.internal&email=ada@example.test",
         # An unencoded log delimiter in a username reads as a field boundary.
         # Every member of Tier 2 (`& ; , ' ( )`) appears alone pre-colon.
@@ -1187,6 +1190,47 @@ def _authority_delimiter_grid() -> list[str]:
         out.append(
             f"url={scheme}://example.test{field}ts=10:00:00{field}email=ada@example.test"
         )
+    # The canonical-port boundary: a bare origin whose `:port` is followed
+    # immediately by `&`, `;`, or `,` and a `key=` field stops there. Every host
+    # shape the host prefix accepts, both port edges, a timestamped middle
+    # field, an empty value, and the near-miss host/key tails whose fail-closed
+    # mask must stay.
+    for host, field in itertools.product(
+        ["example.test", "127.0.0.1", "localhost", "pg_primary"],
+        _AUTHORITY_DELIMITER_FIELDS,
+    ):
+        out.append(f"url=https://{host}:8080{field}email=ada@example.test")
+    for port in ["1", "80", "443", "5432", "65535"]:
+        out.append(f"url=https://example.test:{port}&email=ada@example.test")
+    for port in ["0", "00", "007", "08080", "65536", "99999", "100000"]:
+        out.append(f"url=https://example.test:{port}&email=ada@example.test")
+    for host in ["", "user@", ".", "-", "user+tag", "a$b"]:
+        out.append(f"url=https://{host}:8080&email=ada@example.test")
+    out.extend(
+        [
+            "url=https://example.test:8080&ts=10:00:00&email=ada@example.test",
+            "url=https://example.test:8080&a=&email=ada@example.test",
+            "url=https://example.test:8080&op==1&email=ada@example.test",
+            "url=https://example.test:8080&_x=1&email=ada@example.test",
+            "url=https://example.test:8080&a.b-c_d=1&email=ada@example.test",
+            "url=https://example.test:8080&=ada@example.test",
+            "url=https://example.test:8080&1=2@host",
+            "url=https://example.test:8080&ada@example.test",
+            "https://user@contoso.com:8080&email=ada@example.test",
+            "https://a@b@host:8080&email=ada@example.test",
+            "dsn=postgres://user:pass@db.internal:5432&email=ada@example.test",
+            "https://u:p@ss:8080&k=v@host",
+            "https://user:p@S3CRET:8080&k=v@host",
+            # Disclosed ambiguity: a port-shaped password reads as a bare
+            # origin; percent-encoding the delimiter restores the mask.
+            "https://user:8080&email=ada@example.test",
+            "https://user:8080@host",
+            "https://user:8080%26email=ada@example.test",
+            "https://user@contoso.com:8080%26email=ada@example.test",
+            # Escaped `DETAIL:` retains precedence over the widened authority.
+            r"https://token@host:8080&email=ada@example.test\nDETAIL:x",
+        ]
+    )
     return out
 
 
@@ -1524,6 +1568,17 @@ def _userinfo_fail_cases() -> list[str]:
         # email `@` is never swallowed, while the `/` inside each `://`
         # bounds repeated scans linearly.
         "url=https://x&" * 64 + "email=ada@example.test",
+        # Repeated ported origins sharing one trailing email field: the
+        # canonical-port boundary ends each authority at its glued field, so
+        # the trailing `@` is never swallowed and the `/` inside each `://`
+        # bounds repeated scans linearly.
+        "url=https://x:8080&" * 64 + "email=ada@example.test",
+        # A long key run with no `=`: the right-context scan walks it once and
+        # rejects, keeping the fail-closed whole mask without a second pass.
+        "url=https://x:8080&" + "k" * 20_000 + "@example.test",
+        # The same run with its `=`: the boundary arms, so the field stays
+        # intact and the scan is still linear.
+        "url=https://x:8080&" + "k" * 20_000 + "=v&email=ada@example.test",
     ]
 
 
@@ -1546,8 +1601,8 @@ _CORPUS_CASES: list[str] = (
 #: pytest's collected-item count no longer proves that no case was dropped, so
 #: each loop asserts its executed total against the count this file had when
 #: every vector was its own item.
-_CORPUS_CASE_COUNT = 15_226
-_RULE_LANE_COUNT = 39  # 15,226 x 39 = 593,814 (lane, text) pairs
+_CORPUS_CASE_COUNT = 15_279
+_RULE_LANE_COUNT = 39  # 15,279 x 39 = 595,881 (lane, text) pairs
 _SWEEP_TEXT_COUNT = 67_200
 _QUOTE_SWEEP_TEXT_COUNT = 635
 _OAUTH_ESCAPE_SWEEP_TEXT_COUNT = 29_524
@@ -1634,7 +1689,7 @@ class TestCorpusDifferential:
 # --- hypothesis lanes: four alphabets, each hunting its own divergence class ----------
 
 _ASCII_ALPHABET = st.text(
-    alphabet="ab:?&@/=.-+'\"x \t\r\n\\<>{}(),;[]",
+    alphabet="ab018:?&@/=.-+'\"x \t\r\n\\<>{}(),;[]",
     max_size=48,
 )
 _UNICODE_EDGE_ALPHABET = st.text(
@@ -1755,6 +1810,53 @@ _BARE_BEARER_PIECES = st.lists(
 _FULL_UNICODE = st.text(
     alphabet=st.characters(max_codepoint=0x10FFFF, exclude_categories=("Cs",)),
     max_size=48,
+)
+#: The canonical-port boundary's pieces: a scheme, a host form, a port spelling,
+#: a delimiter, and a right context, so the differential actually spells the
+#: port/host/key grammar instead of almost never forming one from single chars.
+_AUTHORITY_PORT_PIECES = st.lists(
+    st.sampled_from(
+        [
+            "https://",
+            "a://",
+            "postgres://",
+            "example.test",
+            "127.0.0.1",
+            "localhost",
+            "pg_primary",
+            "user@",
+            "token@",
+            "u:p@",
+            ":",
+            "8080",
+            "1",
+            "65535",
+            "0",
+            "007",
+            "08080",
+            "65536",
+            "99999",
+            "&",
+            ";",
+            ",",
+            "'",
+            "(",
+            ")",
+            "email=",
+            "k=",
+            "_x=",
+            "1=2",
+            "=",
+            "ada@example.test",
+            "@host",
+            "@h",
+            "\\nDETAIL:x",
+            "***",
+            "%26",
+        ]
+    ),
+    min_size=0,
+    max_size=14,
 )
 _AUTH_EXTENDED_PIECES = st.lists(
     st.sampled_from(
@@ -2132,6 +2234,30 @@ class TestHypothesisDifferential:
     def test_full_unicode_alphabet(self, text: str) -> None:
         assert tors.scrub_log_text(text) == reference_scrub_log_text(text)
 
+    @given(_AUTHORITY_PORT_PIECES)
+    @settings(max_examples=250, deadline=None)
+    def test_authority_port_piece_composite_alphabet(self, pieces: list[str]) -> None:
+        # Pieces, not chars: the canonical-port boundary needs a scheme, a host,
+        # a port, a delimiter, and a `key=` in sequence, and the divergence
+        # class is the per-branch decision at the authority's first colon.
+        text = "".join(pieces)
+        for rules in (
+            ["uri_userinfo"],
+            ["uri_userinfo_full"],
+            ["uri_userinfo_passwordless"],
+            ["uri_userinfo", "uri_userinfo_passwordless"],
+            ["uri_userinfo", "uri_userinfo_full"],
+            ["uri_userinfo", "uri_userinfo_full", "uri_userinfo_passwordless"],
+        ):
+            assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(
+                text, rules
+            ), f"rules={rules} text={_preview_text(text)!r}"
+            _assert_one_round_parity(text, rules)
+        assert tors.scrub_log_text(text) == reference_scrub_log_text(text)
+        assert tors.scrub_log_text(text, LOG_RULES_ALL) == reference_scrub_log_text(
+            text, LOG_RULES_ALL
+        )
+
     @example(text="Authorization: Basic dXNlcjpwYXNz")
     @example(text='Authorization: Digest realm="x", response="abc"')
     @example(text='Authorization: Digest realm="x", username=, response="deadbeef"')
@@ -2347,11 +2473,18 @@ def test_scrub_userinfo_fail_chain_wall_stays_linear(rules: list[str]) -> None:
     anywhere) scrub inside 60ms. Each authority scan tiles at the next ``/``
     so the repeated anchors stay linear (<1ms instead of O(K*M) tail
     re-walks), giving a ~60x+ margin only a complexity regression can reach.
+    The canonical-port right-context scan gets the same band over one long
+    missing-``=`` key run, which must reject in a single linear walk.
     Timing-lane (``-m timing``): the 3.12 leg runs it, per-PR legs deselect
     it."""
     text = _userinfo_fail_chain(2000, 200_000)
     assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
     assert _min_wall_ms(lambda: tors.scrub_log_text(text, rules)) < 60.0
+    key_run = "url=https://x:8080&" + "k" * 200_000 + "@example.test"
+    assert tors.scrub_log_text(key_run, rules) == reference_scrub_log_text(
+        key_run, rules
+    )
+    assert _min_wall_ms(lambda: tors.scrub_log_text(key_run, rules)) < 60.0
 
 
 @pytest.mark.timing
