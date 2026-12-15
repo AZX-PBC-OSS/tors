@@ -2030,6 +2030,68 @@ class TestTruncateSuffixScaling:
         )
 
 
+# --- grapheme_bounds: linear segmentation over adversarial cluster shapes ----------
+#
+# `unicode-segmentation`'s forward grapheme iterator is linear, but the UAX #29
+# lookback classes are where a per-position boundary test (a
+# `GraphemeCursor::is_boundary` call at every offset, which re-reads the
+# preceding context) or a codepoint offset conversion that re-counts from byte
+# 0 would turn quadratic. Each shape below is one long run of a single
+# lookback class, so that class's scan is the whole cost: GB12/GB13 Regional
+# Indicator pairing, the GB9 Extend chain after one base, and the GB9c Indic
+# conjunct (Consonant Linker Consonant).
+
+
+def _assert_grapheme_bounds_pair(small_text: str, large_text: str, label: str) -> None:
+    """The four-times growth pin over a `grapheme_bounds` corpus pair, in the
+    file's shared equal-span/retry discipline."""
+    _assert_linear_pair(
+        lambda: tors.grapheme_bounds(small_text),
+        lambda: tors.grapheme_bounds(large_text),
+        factor=4,
+        label=label,
+    )
+
+
+class TestGraphemeBoundsScaling:
+    @pytest.mark.timing
+    def test_grapheme_bounds_regional_indicator_run_stays_linear(self) -> None:
+        """40k -> 160k Regional Indicators (4x; 20k -> 80k flag-pair clusters):
+        measured 1.3-1.4ms -> 5.7-6.2ms, ratio 4.2-4.6 against the 9.0x
+        allowance (3.0x per doubling). GB12/GB13 pair counting re-reading the
+        run at each boundary measures ~4x per doubling here."""
+        _assert_grapheme_bounds_pair(
+            "\U0001f1fa" * 40_000,
+            "\U0001f1fa" * 160_000,
+            "the grapheme_bounds Regional Indicator run pin",
+        )
+
+    @pytest.mark.timing
+    def test_grapheme_bounds_combining_mark_flood_stays_linear(self) -> None:
+        """One base plus 200k -> 800k combining acutes (4x in the codepoint
+        length of the single GB9 Extend chain): measured 1.0-1.1ms ->
+        4.2-4.3ms, ratio 3.98-4.01 against the 9.0x allowance. A boundary test
+        that walks back through the Extend chain at every offset is quadratic
+        on this shape."""
+        _assert_grapheme_bounds_pair(
+            "e" + "\u0301" * 200_000,
+            "e" + "\u0301" * 800_000,
+            "the grapheme_bounds combining-mark flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_grapheme_bounds_indic_conjunct_flood_stays_linear(self) -> None:
+        """40k -> 160k GB9c conjuncts (KA VIRAMA SSA, 120k -> 480k
+        codepoints and 40k -> 160k clusters): measured 3.9ms -> 15.9-16.2ms,
+        ratio 4.05-4.20 against the 9.0x allowance. GB9c's linker lookback
+        re-scanned per boundary is the quadratic class here."""
+        _assert_grapheme_bounds_pair(
+            "\u0915\u094d\u0937" * 40_000,
+            "\u0915\u094d\u0937" * 160_000,
+            "the grapheme_bounds Indic conjunct flood pin",
+        )
+
+
 class TestKeyMatcherScaling:
     @pytest.mark.timing
     def test_key_matcher_camel_and_separator_matching_stays_linear_in_the_key_length(self) -> None:

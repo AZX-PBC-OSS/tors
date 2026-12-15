@@ -72,6 +72,27 @@ class TestApiReferenceExamples:
         assert tors.strip_accents("한글 café") == "한글 cafe"
         assert tors.strip_accents("e" + chr(0x0301)) == "e"
 
+    def test_grapheme_bounds_examples(self) -> None:
+        # docs/api.md's grapheme_bounds section: the CRLF plus ZWJ row (the
+        # cluster spans, not byte offsets) and the NFD slice round trip, both
+        # byte-exact.
+        assert tors.grapheme_bounds("a\r\n\U0001f469\u200d\U0001f52c") == [
+            (0, 1),
+            (1, 3),
+            (3, 6),
+        ]
+        text = "cafe\u0301"
+        assert [text[start:end] for start, end in tors.grapheme_bounds(text)] == [
+            "c",
+            "a",
+            "f",
+            "e\u0301",
+        ]
+
+    def test_grapheme_bounds_iter_example(self) -> None:
+        # The streaming spelling's worked row from the same section.
+        assert list(tors.grapheme_bounds_iter("a\r\nb")) == [(0, 1), (1, 3), (3, 4)]
+
     def test_truncate_suffix_to_bounds_examples(self) -> None:
         assert tors.truncate_suffix_to_bounds("cats are cute", 9) == "are cute"
         assert (

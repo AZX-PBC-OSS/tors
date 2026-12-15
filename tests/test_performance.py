@@ -754,8 +754,42 @@ def test_grapheme_count_grows_linearly_with_the_input(corpus_kind: str) -> None:
     )
 
 
+# The grapheme bounds' growth contract: the grapheme count's per-byte scan
+# plus the linear O(spans) tuple marshalling. Measured over a smaller span
+# than the count cell because the returned list is ~0.35GB at 1 MiB (a 3 MiB
+# -> 12 MiB pair would allocate several GB per draw). See the cell for the
+# bands.
+_GRAPHEME_BOUNDS_SCAN_SMALL_KIB = 256
+_GRAPHEME_BOUNDS_SCAN_LARGE_KIB = 1024
+
+
+@pytest.mark.parametrize("corpus_kind", ["prose", "decomposed"])
+def test_grapheme_bounds_grows_linearly_with_the_input(corpus_kind: str) -> None:
+    """``tors.grapheme_bounds`` is one linear UAX #29 walk plus the shared
+    chunked list marshalling, so its cost may rise at most 2.5x per doubling
+    of the input, measured in the calling thread's CPU time (the count cell's
+    gate and measurement method).
+
+    256 KiB -> 1 MiB (4x, the 6.25x allowance) measured 29.6ms -> 100.4ms on
+    prose (3.39x) and 28.2ms -> 90.8ms on decomposed (3.22x), inside the gate
+    while a per-cluster rescan of the same span measures ~15x (the red side is
+    the count cell's, the same gate on the same class). The marshalling is
+    O(spans) tuple construction, linear like the walk it follows, so a
+    regression that beats either side shows up here; the per-span cost itself
+    is the bench lane's (``benches/text.rs``)."""
+    make = {"prose": prose, "decomposed": decomposed}[corpus_kind]
+    small = make(_GRAPHEME_BOUNDS_SCAN_SMALL_KIB * 1024)
+    large = make(_GRAPHEME_BOUNDS_SCAN_LARGE_KIB * 1024)
+    _assert_grapheme_scan_growth(
+        min_thread_cpu_ms(tors.grapheme_bounds, small, samples=2),
+        min_thread_cpu_ms(tors.grapheme_bounds, large, samples=2),
+        size_factor=_GRAPHEME_BOUNDS_SCAN_LARGE_KIB // _GRAPHEME_BOUNDS_SCAN_SMALL_KIB,
+        label=f"grapheme_bounds {corpus_kind}",
+    )
+
+
 def test_the_grapheme_growth_gate_convicts_a_rescan_per_cluster() -> None:
-    """The red side of the cell above, on a real workload of the quadratic
+    """The red side of the cells above, on a real workload of the quadratic
     class the gate must reject: a scan that rescans the remaining text at
     every cluster boundary. Measured 14.5-15.7x CPU over a 4x input (64 KiB
     -> 256 KiB, the span where the rescanned volume dominates the

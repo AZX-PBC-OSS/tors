@@ -387,6 +387,32 @@ records measured 428-497 ms, and the load-stable constant is the ratio,
 the same sequence, streamed, each `__next__` holding the GIL for one tuple,
 and the full drain ~2.1x faster in wall time in the measured case.
 
+`grapheme_bounds` is the densest return in the family. The same prose corpus
+carries 12.58M grapheme clusters against 3.67M word segments, a measured
+3.433x the word segment count, because every ordinary character is its own
+cluster.
+Unlike the plain `Vec` returns above, it builds its list in 4,096-span batches
+with the GIL released between them (`GIL_YIELD_CHUNK`), so a whole-file return
+keeps the event loop at heartbeat granularity even though the marshalling is
+the family's largest: 27-46ms worst gaps over 224-238ms walls for 4.19M spans
+(4 MiB of prose). One GIL-held cost remains that no chunking can spread, and
+it belongs to the caller rather than the call: CPython frees a dropped list in
+a single pass, measured ~19ns per span (~80ms for those 4.19M spans). Drop
+multi-million-span lists on a worker thread, or use `grapheme_bounds_iter`,
+which never builds the list. The iterator computes the bounds vector eagerly
+at construction and keeps it at 16 bytes per cluster, trading Python tuple
+memory (and the tuple marshalling entirely) for that one up-front detached
+pass. An arbitrary chunk boundary is not a fresh UAX #29 text start; resuming
+there would require lookback context.
+
+The whole-ASCII fast path in the Rust core (a per-byte GB3 boundary test
+instead of the table-driven walk) cuts that core pass by about 30% on 12 MiB
+of ASCII prose or CRLF text: 33ms against 44-49ms in the bench lane. It is a
+core win only. On 4 MiB of prose the detached scan measures 8ms of thread CPU against
+309ms for the whole `grapheme_bounds` call, so the O(spans) tuple marshalling
+dominates the wall by an order of magnitude and no Python-visible speedup
+follows from the ASCII path.
+
 ## Snippet grounding (`highlight`)
 
 `highlight`'s wall is linear in the chunk (tokenization + the anchor walk
