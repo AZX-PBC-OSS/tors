@@ -53,6 +53,7 @@ from documents import (
     generate_ods_structure,
     generate_odt_structure,
     generate_pptx_structure,
+    generate_pptx_table,
     generate_xlsx_cells,
     generate_xlsx_chart,
     generate_xlsx_damaged,
@@ -92,6 +93,8 @@ else:
         to_markdown,
     )
 
+    from tors.documents import document_structure as shim_document_structure
+
 
 def _xlsx_worksheet(rows: str) -> str:
     main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -99,6 +102,38 @@ def _xlsx_worksheet(rows: str) -> str:
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         f'<worksheet xmlns="{main}"><sheetData>{rows}</sheetData></worksheet>'
     )
+
+
+def _pptx_tc(attrs: str = "", text: str = "") -> str:
+    """A paired ``<a:tc>`` (the raw reader drops self-closing cells): one
+    text run, or a bare paragraph when ``text`` is empty."""
+    open_tag = f"<a:tc {attrs}>" if attrs else "<a:tc>"
+    run = f"<a:r><a:t>{text}</a:t></a:r>" if text else ""
+    return f"{open_tag}<a:txBody><a:bodyPr/><a:p>{run}</a:p></a:txBody></a:tc>"
+
+
+type PptxGrid = tuple[int, list[tuple[int, int, int, int, bool, bool, str]]]
+
+
+def _pptx_merge_grid(*rows: str) -> PptxGrid:
+    """A one-table deck from ``rows`` (each the row's ``<a:tc>`` cells),
+    read back through ``tors.documents.document_structure`` as ``(cols, cells)``
+    with each cell ``(row, col, col_span, row_span, h_merge, v_merge, text)``."""
+    deck = generate_pptx_table("".join(f"<a:tr>{row}</a:tr>" for row in rows))
+    report = shim_document_structure(data=deck)
+    table = next(shape.table for shape in report.payload.slides[0].shapes if shape.table)
+    return table.cols, [
+        (
+            cell.row,
+            cell.col,
+            cell.col_span,
+            cell.row_span,
+            cell.h_merge,
+            cell.v_merge,
+            cell.text,
+        )
+        for cell in table.cells
+    ]
 
 
 class TestDocumentStructure:
@@ -1607,7 +1642,7 @@ class TestDocumentStructure:
         header flags, spans and merge cells, the speaker notes, the
         comment with its resolved author, and the malformed slide reported
         as damage plus an unreadable part."""
-        report = document_structure(data=generate_pptx_structure())
+        report = shim_document_structure(data=generate_pptx_structure())
         assert report.format == "pptx"
         assert isinstance(report.payload, PptxStructure)
         pptx = report.payload
@@ -1672,15 +1707,18 @@ class TestDocumentStructure:
         table_shape = shapes[4]
         assert table_shape.kind == "table"
         table = table_shape.table
-        assert (table.rows, table.cols) == (2, 2)
+        assert (table.rows, table.cols) == (2, 3)
         assert (table.first_row_header, table.last_row_header) == (True, False)
         cells = table.cells
         assert [(c.row, c.col, c.col_span, c.row_span, c.h_merge, c.v_merge) for c in cells] == [
-            (0, 0, 2, 1, True, False),
-            (1, 0, 1, 2, False, False),
-            (1, 1, 1, 1, False, True),
+            (0, 0, 2, 1, False, False),
+            (0, 1, 1, 1, True, False),
+            (0, 2, 1, 2, False, False),
+            (1, 0, 1, 1, False, False),
+            (1, 1, 1, 1, False, False),
+            (1, 2, 1, 1, False, True),
         ]
-        assert [c.text for c in cells] == ["wide", "span", "continued"]
+        assert [c.text for c in cells] == ["wide", "", "span", "left", "mid", ""]
 
         connector_shape = shapes[5]
         assert (connector_shape.kind, connector_shape.id, connector_shape.name) == (
@@ -1707,6 +1745,155 @@ class TestDocumentStructure:
 
         assert [note.text for note in intro.notes] == ["speaker cue"]
         assert [(c.author, c.text) for c in intro.comments] == [("Alice", "first remark")]
+
+    def test_pptx_table_places_a_horizontal_merge_continuation_inside_its_span(
+        self,
+    ) -> None:
+        cells = (
+            _pptx_tc('gridSpan="2"', "wide")
+            + _pptx_tc('hMerge="1"')
+            + _pptx_tc("", "after")
+        )
+
+        assert _pptx_merge_grid(cells) == (
+            3,
+            [
+                (0, 0, 2, 1, False, False, "wide"),
+                (0, 1, 1, 1, True, False, ""),
+                (0, 2, 1, 1, False, False, "after"),
+            ],
+        )
+
+    def test_pptx_table_places_consecutive_horizontal_merge_continuations_in_order(
+        self,
+    ) -> None:
+        cells = (
+            _pptx_tc('gridSpan="3"', "wide")
+            + _pptx_tc('hMerge="1"')
+            + _pptx_tc('hMerge="1"')
+            + _pptx_tc('gridSpan="2"', "narrow")
+            + _pptx_tc('hMerge="1"')
+        )
+
+        assert _pptx_merge_grid(cells) == (
+            5,
+            [
+                (0, 0, 3, 1, False, False, "wide"),
+                (0, 1, 1, 1, True, False, ""),
+                (0, 2, 1, 1, True, False, ""),
+                (0, 3, 2, 1, False, False, "narrow"),
+                (0, 4, 1, 1, True, False, ""),
+            ],
+        )
+
+    @pytest.mark.parametrize(
+        ("origin", "origin_span"),
+        [('vMerge="1" gridSpan="2"', 2), ('vMerge="1"', 1)],
+        ids=["powerpoint", "minimal-writer"],
+    )
+    def test_pptx_table_places_both_two_dimensional_merge_encodings_on_the_same_slots(
+        self, origin: str, origin_span: int
+    ) -> None:
+        top = (
+            _pptx_tc('gridSpan="2" rowSpan="2"', "merge")
+            + _pptx_tc('hMerge="1" rowSpan="2"')
+            + _pptx_tc("", "upper right")
+        )
+        below = (
+            _pptx_tc(origin)
+            + _pptx_tc('hMerge="1" vMerge="1"')
+            + _pptx_tc("", "lower right")
+        )
+
+        assert _pptx_merge_grid(top, below) == (
+            3,
+            [
+                (0, 0, 2, 2, False, False, "merge"),
+                (0, 1, 1, 2, True, False, ""),
+                (0, 2, 1, 1, False, False, "upper right"),
+                (1, 0, origin_span, 1, False, True, ""),
+                (1, 1, 1, 1, True, True, ""),
+                (1, 2, 1, 1, False, False, "lower right"),
+            ],
+        )
+
+    def test_pptx_table_keeps_the_cell_after_an_omitted_continuation_disjoint(self) -> None:
+        cells = _pptx_tc('gridSpan="2"', "wide") + _pptx_tc("", "after")
+
+        assert _pptx_merge_grid(cells) == (
+            3,
+            [
+                (0, 0, 2, 1, False, False, "wide"),
+                (0, 2, 1, 1, False, False, "after"),
+            ],
+        )
+
+    @pytest.mark.parametrize(
+        ("cells", "expected"),
+        [
+            (
+                _pptx_tc('gridSpan="2"', "wide")
+                + _pptx_tc('hMerge="1" gridSpan="5"')
+                + _pptx_tc("", "after"),
+                (
+                    6,
+                    [
+                        (0, 0, 2, 1, False, False, "wide"),
+                        (0, 1, 5, 1, True, False, ""),
+                        (0, 2, 1, 1, False, False, "after"),
+                    ],
+                ),
+            ),
+            (
+                _pptx_tc('hMerge="1"') + _pptx_tc("", "after"),
+                (
+                    2,
+                    [
+                        (0, 0, 1, 1, True, False, ""),
+                        (0, 1, 1, 1, False, False, "after"),
+                    ],
+                ),
+            ),
+            (
+                _pptx_tc('hMerge="1" gridSpan="4"') + _pptx_tc("", "after"),
+                (
+                    4,
+                    [
+                        (0, 0, 4, 1, True, False, ""),
+                        (0, 1, 1, 1, False, False, "after"),
+                    ],
+                ),
+            ),
+            (
+                _pptx_tc('gridSpan="2"', "wide")
+                + _pptx_tc('hMerge="1"')
+                + _pptx_tc('hMerge="1"')
+                + _pptx_tc("", "after"),
+                (
+                    4,
+                    [
+                        (0, 0, 2, 1, False, False, "wide"),
+                        (0, 1, 1, 1, True, False, ""),
+                        (0, 2, 1, 1, True, False, ""),
+                        (0, 3, 1, 1, False, False, "after"),
+                    ],
+                ),
+            ),
+        ],
+        ids=[
+            "contradictory-continuation-span",
+            "leading-orphan",
+            "leading-orphan-with-span",
+            "extra-continuation",
+        ],
+    )
+    def test_pptx_table_keeps_malformed_merge_spans_inside_the_table(
+        self, cells: str, expected: PptxGrid
+    ) -> None:
+        assert _pptx_merge_grid(cells) == expected
+
+    def test_pptx_table_reports_an_empty_table_with_zero_columns(self) -> None:
+        assert _pptx_merge_grid() == (0, [])
 
     def test_odt_payload_pins(self) -> None:
         """The odt payload over the structure fixture: the heading and its

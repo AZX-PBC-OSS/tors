@@ -1335,9 +1335,19 @@ Per-format disclosures a consumer should read before relying on the fields:
   the placeholder reports `paragraph`, because the raw layer does not
   resolve that inheritance and guessing it would be an opinion. Merge
   continuation cells are emitted as their own cells (`h_merge`/`v_merge`
-  say so). A picture reports its relationship id, format, and any linked
-  target; its bytes are never exposed, and lazy parsing avoids eagerly
-  inflating and retaining them for this metadata-only payload.
+  say so). An `hMerge` continuation takes the next physical cell slot,
+  normally the grid slot a preceding `gridSpan` covers, so it does not shift
+  later cells or widen `cols` merely by being a continuation. A continuation
+  whose file also declares a contradictory `gridSpan` can widen `cols` to its
+  declared extent, keeping every cell inside the grid because `cols` is the
+  widest `col + col_span` over every cell. The raw reader (office_oxide 0.1.17)
+  parses only paired `<a:tc>...</a:tc>` elements and drops a self-closing
+  `<a:tc/>`, so such a continuation is not emitted; the preceding
+  `gridSpan` still reserves its columns, which keeps the later
+  non-`h_merge` cells disjoint. A picture reports its relationship id,
+  format, and any linked target; its bytes are never exposed, and lazy
+  parsing avoids eagerly inflating and retaining them for this
+  metadata-only payload.
 - **docx headings.** The ladder is direct `w:outlineLvl` → the
   stylesheet's `basedOn` chain → the `Heading1..9` style-ID convention →
   the style-NAME convention. Parity with `backend="oxide"` markdown holds

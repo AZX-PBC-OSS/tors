@@ -2071,7 +2071,10 @@ class PptxTable:
         """Row count."""
     @property
     def cols(self) -> int:
-        """Column count: the widest row's cell span sum."""
+        """Column count: the widest cell extent (``col + col_span``)
+        across every cell, so a cell stays inside the grid even when
+        the file declares a contradictory ``gridSpan`` on an
+        ``hMerge`` continuation."""
     @property
     def first_row_header(self) -> bool:
         """``<a:tblPr firstRow="1">``: the first row is a header row (a
@@ -2090,7 +2093,9 @@ class PptxCell:
         """0-based row."""
     @property
     def col(self) -> int:
-        """0-based starting column (gridSpan accumulation)."""
+        """0-based starting column: an ``hMerge`` continuation takes the
+        next physical cell slot, normally inside a preceding ``gridSpan``;
+        any other cell starts after earlier non-continuation spans."""
     @property
     def text(self) -> str:
         """The cell's text: its paragraphs joined, one per line."""
@@ -2099,7 +2104,8 @@ class PptxCell:
         """The declared ``rowSpan`` (1 when undeclared)."""
     @property
     def col_span(self) -> int:
-        """The declared ``gridSpan`` (1 when undeclared)."""
+        """The declared ``gridSpan`` (1 when undeclared); the cell's
+        slots run from ``col`` and always end within ``cols``."""
     @property
     def h_merge(self) -> bool:
         """True when this cell is a horizontal merge continuation (a

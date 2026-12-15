@@ -6127,7 +6127,9 @@ impl PptxTable {
         self.inner.rows
     }
 
-    /// Column count (the widest row's cell span sum).
+    /// Column count (the widest cell extent, `col + col_span`, so a cell
+    /// stays inside the grid even when the file declares a contradictory
+    /// `gridSpan` on an `hMerge` continuation).
     #[getter]
     fn cols(&self) -> usize {
         self.inner.cols
@@ -6181,7 +6183,9 @@ impl PptxCell {
         self.inner.row
     }
 
-    /// 0-based starting column.
+    /// 0-based starting column. An `hMerge` continuation takes the next
+    /// physical cell slot, normally inside a preceding `gridSpan`; any other
+    /// cell starts after earlier non-continuation spans.
     #[getter]
     fn col(&self) -> usize {
         self.inner.col
@@ -6199,7 +6203,8 @@ impl PptxCell {
         self.inner.row_span
     }
 
-    /// The declared `gridSpan` (1 when undeclared).
+    /// The declared `gridSpan` (1 when undeclared); the cell's slots run
+    /// from `col` and always end within `cols`.
     #[getter]
     fn col_span(&self) -> usize {
         self.inner.col_span

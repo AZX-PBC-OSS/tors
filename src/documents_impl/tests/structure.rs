@@ -173,10 +173,10 @@ pub(super) fn structure_xlsx_fixture() -> Vec<u8> {
 
 /// The structure surface's pptx fixture: two slides (the first named and
 /// carrying a title placeholder, a body with a bulleted paragraph, a
-/// hyperlinked run, a group holding a picture, and a 2x2 table with a
-/// gridSpan/merge cell; the second hidden), a notes part, a comments part
-/// with its author list, and a referenced slide whose part is malformed (the
-/// damage/unreadable shape).
+/// hyperlinked run, a group holding a picture, and a 3x2 table with a
+/// horizontal merge continuation and a rowSpan/vMerge pair; the second
+/// hidden), a notes part, a comments part with its author list, and a
+/// referenced slide whose part is malformed (the damage/unreadable shape).
 pub(super) fn structure_pptx_fixture() -> Vec<u8> {
     const P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
     const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
@@ -208,10 +208,13 @@ pub(super) fn structure_pptx_fixture() -> Vec<u8> {
     let table = "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"6\" name=\"Table 1\"/>\
 <p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>\
 <a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\">\
-<a:tbl><a:tblPr firstRow=\"1\" lastRow=\"0\"/><a:tblGrid><a:gridCol w=\"100\"/><a:gridCol w=\"100\"/></a:tblGrid>\
-<a:tr><a:tc gridSpan=\"2\" hMerge=\"1\"><a:txBody><a:bodyPr/><a:p><a:r><a:t>wide</a:t></a:r></a:p></a:txBody></a:tc></a:tr>\
-<a:tr><a:tc rowSpan=\"2\"><a:txBody><a:bodyPr/><a:p><a:r><a:t>span</a:t></a:r></a:p></a:txBody></a:tc>\
-<a:tc vMerge=\"1\"><a:txBody><a:bodyPr/><a:p><a:r><a:t>continued</a:t></a:r></a:p></a:txBody></a:tc></a:tr>\
+<a:tbl><a:tblPr firstRow=\"1\" lastRow=\"0\"/><a:tblGrid><a:gridCol w=\"100\"/><a:gridCol w=\"100\"/><a:gridCol w=\"100\"/></a:tblGrid>\
+<a:tr><a:tc gridSpan=\"2\"><a:txBody><a:bodyPr/><a:p><a:r><a:t>wide</a:t></a:r></a:p></a:txBody></a:tc>\
+<a:tc hMerge=\"1\"><a:txBody><a:bodyPr/><a:p/></a:txBody></a:tc>\
+<a:tc rowSpan=\"2\"><a:txBody><a:bodyPr/><a:p><a:r><a:t>span</a:t></a:r></a:p></a:txBody></a:tc></a:tr>\
+<a:tr><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>left</a:t></a:r></a:p></a:txBody></a:tc>\
+<a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>mid</a:t></a:r></a:p></a:txBody></a:tc>\
+<a:tc vMerge=\"1\"><a:txBody><a:bodyPr/><a:p/></a:txBody></a:tc></a:tr>\
 </a:tbl></a:graphicData></a:graphic></p:graphicFrame>";
     let slide1 = format!(
         "<?xml version=\"1.0\"?>\
@@ -980,22 +983,25 @@ fn the_pptx_structure_payload_is_pinned() {
     assert_eq!(image.file_ext.as_deref(), Some("png"));
     assert_eq!(image.link_target, None);
 
-    // The table: header flags verbatim, spans clamped, merge cells kept.
+    // The table: header flags verbatim, spans clamped, merge cells kept,
+    // and the horizontal continuation inside its covered slot.
     assert_eq!(shapes[4].kind, "table");
     let table = shapes[4].table.as_ref().expect("the frame carries a table");
     assert!(table.first_row_header);
     assert!(!table.last_row_header);
-    assert_eq!((table.rows, table.cols), (2, 2));
-    let cells = &table.cells;
-    assert_eq!(cells.len(), 3);
-    assert_eq!((cells[0].row, cells[0].col, cells[0].col_span), (0, 0, 2));
-    assert!(cells[0].h_merge);
-    assert_eq!(cells[0].text, "wide");
-    assert_eq!((cells[1].row, cells[1].col, cells[1].row_span), (1, 0, 2));
-    assert_eq!(cells[1].text, "span");
-    assert_eq!((cells[2].row, cells[2].col), (1, 1));
-    assert!(cells[2].v_merge);
-    assert_eq!(cells[2].text, "continued");
+    assert_eq!(table.rows, 2);
+    assert_pptx_table_grid(
+        table,
+        3,
+        &[
+            (0, 0, 2, 1, false, false, "wide"),
+            (0, 1, 1, 1, true, false, ""),
+            (0, 2, 1, 2, false, false, "span"),
+            (1, 0, 1, 1, false, false, "left"),
+            (1, 1, 1, 1, false, false, "mid"),
+            (1, 2, 1, 1, false, true, ""),
+        ],
+    );
 
     // The notes and comments parts hang off the first slide.
     assert_eq!(intro.notes.len(), 1);
@@ -1599,36 +1605,30 @@ fn pptx_structure_normalizes_default_start_at_coalesces_adjacent_links_and_model
     assert_eq!(graphic_texts, vec!["Node Alpha", "Node Beta"]);
 }
 
-#[test]
-fn pptx_structure_clamps_hostile_table_spans_to_max_grid_span() {
+/// A single-slide deck whose only shape is a table carrying `rows` (the
+/// `<a:tr>` XML), enough to drive the table placement rules through
+/// `document_structure`.
+fn pptx_table_deck(rows: &str) -> Vec<u8> {
     const P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
     const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
     const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     const REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
-
     let slide = format!(
         "<?xml version=\"1.0\"?>\
 <p:sld xmlns:p=\"{P}\" xmlns:a=\"{A}\" xmlns:r=\"{R}\"><p:cSld><p:spTree>\
 <p:nvGrpSpPr/><p:grpSpPr/>\
-<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"2\" name=\"Hostile Table\"/>\
+<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"2\" name=\"Table 1\"/>\
 <p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>\
 <a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\">\
-<a:tbl><a:tblPr/><a:tblGrid><a:gridCol w=\"100\"/><a:gridCol w=\"100\"/></a:tblGrid>\
-<a:tr>\
-<a:tc gridSpan=\"4294967295\" rowSpan=\"4294967295\"><a:txBody><a:bodyPr/><a:p><a:r><a:t>hostile</a:t></a:r></a:p></a:txBody></a:tc>\
-<a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>after</a:t></a:r></a:p></a:txBody></a:tc>\
-</a:tr>\
-<a:tr>\
-<a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>next row</a:t></a:r></a:p></a:txBody></a:tc>\
-</a:tr>\
-</a:tbl></a:graphicData></a:graphic></p:graphicFrame>\
+<a:tbl><a:tblPr/><a:tblGrid><a:gridCol w=\"100\"/><a:gridCol w=\"100\"/><a:gridCol w=\"100\"/></a:tblGrid>\
+{rows}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>\
 </p:spTree></p:cSld></p:sld>"
     );
     let presentation = format!(
         "<?xml version=\"1.0\"?>\
 <p:presentation xmlns:p=\"{P}\" xmlns:r=\"{R}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/></p:sldIdLst></p:presentation>"
     );
-    let pres_rels = format!(
+    let presentation_rels = format!(
         "<?xml version=\"1.0\"?><Relationships xmlns=\"{REL}\">\
 <Relationship Id=\"rId1\" Type=\"{R}/slide\" Target=\"slides/slide1.xml\"/>\
 </Relationships>"
@@ -1644,20 +1644,262 @@ fn pptx_structure_clamps_hostile_table_spans_to_max_grid_span() {
 <Relationship Id=\"rId1\" Type=\"{R}/officeDocument\" Target=\"ppt/presentation.xml\"/>\
 </Relationships>"
     );
-    let deck = zip_of(&[
+    zip_of(&[
         ("[Content_Types].xml", content_types.as_bytes()),
         ("_rels/.rels", root_rels.as_bytes()),
         ("ppt/presentation.xml", presentation.as_bytes()),
-        ("ppt/_rels/presentation.xml.rels", pres_rels.as_bytes()),
+        (
+            "ppt/_rels/presentation.xml.rels",
+            presentation_rels.as_bytes(),
+        ),
         ("ppt/slides/slide1.xml", slide.as_bytes()),
-    ]);
-    let StructurePayload::Pptx(pptx) = structure_of("hostile-span.pptx", &deck).payload else {
+    ])
+}
+
+/// The one table `pptx_table_deck` carries, read back through the real
+/// `document_structure` entry point.
+fn pptx_table_of(rows: &str) -> PptxTable {
+    let StructurePayload::Pptx(pptx) = structure_of("table.pptx", &pptx_table_deck(rows)).payload
+    else {
         panic!("pptx payload expected");
     };
-    let table = pptx.slides[0].shapes[0]
+    pptx.slides[0].shapes[0]
         .table
-        .as_ref()
-        .expect("table shape expected");
+        .clone()
+        .expect("the frame carries a table")
+}
+
+/// A paired table cell (the raw reader drops self-closing `<a:tc/>` cells):
+/// one text run, or a bare paragraph when `text` is empty.
+fn pptx_table_cell(attrs: &str, text: &str) -> String {
+    let open = if attrs.is_empty() {
+        "<a:tc>".to_string()
+    } else {
+        format!("<a:tc {attrs}>")
+    };
+    let run = if text.is_empty() {
+        String::new()
+    } else {
+        format!("<a:r><a:t>{text}</a:t></a:r>")
+    };
+    format!("{open}<a:txBody><a:bodyPr/><a:p>{run}</a:p></a:txBody></a:tc>")
+}
+
+/// One table row from its cells.
+fn pptx_table_row(cells: &[String]) -> String {
+    format!("<a:tr>{}</a:tr>", cells.concat())
+}
+
+/// Asserts a table's `cols` and every cell as `(row, col, col_span,
+/// row_span, h_merge, v_merge, text)`.
+#[track_caller]
+fn assert_pptx_table_grid(
+    table: &PptxTable,
+    cols: usize,
+    expected: &[(usize, usize, usize, usize, bool, bool, &str)],
+) {
+    assert_eq!(table.cols, cols, "cols");
+    let grid: Vec<_> = table
+        .cells
+        .iter()
+        .map(|cell| {
+            (
+                cell.row,
+                cell.col,
+                cell.col_span,
+                cell.row_span,
+                cell.h_merge,
+                cell.v_merge,
+                cell.text.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(grid, expected);
+}
+
+#[test]
+fn pptx_structure_places_a_horizontal_merge_continuation_inside_its_span() {
+    // [gridSpan=2, continuation, normal]: the continuation lands on the
+    // slot the span covers, so the cell after it stays at column 2.
+    let table = pptx_table_of(&pptx_table_row(&[
+        pptx_table_cell("gridSpan=\"2\"", "wide"),
+        pptx_table_cell("hMerge=\"1\"", ""),
+        pptx_table_cell("", "after"),
+    ]));
+    assert_pptx_table_grid(
+        &table,
+        3,
+        &[
+            (0, 0, 2, 1, false, false, "wide"),
+            (0, 1, 1, 1, true, false, ""),
+            (0, 2, 1, 1, false, false, "after"),
+        ],
+    );
+}
+
+#[test]
+fn pptx_structure_places_consecutive_horizontal_merge_continuations_in_order() {
+    // A span of 3 with two continuations, then a second spanning cell and
+    // its continuation: every cell takes the next free slot.
+    let table = pptx_table_of(&pptx_table_row(&[
+        pptx_table_cell("gridSpan=\"3\"", "wide"),
+        pptx_table_cell("hMerge=\"1\"", ""),
+        pptx_table_cell("hMerge=\"1\"", ""),
+        pptx_table_cell("gridSpan=\"2\"", "narrow"),
+        pptx_table_cell("hMerge=\"1\"", ""),
+    ]));
+    assert_pptx_table_grid(
+        &table,
+        5,
+        &[
+            (0, 0, 3, 1, false, false, "wide"),
+            (0, 1, 1, 1, true, false, ""),
+            (0, 2, 1, 1, true, false, ""),
+            (0, 3, 2, 1, false, false, "narrow"),
+            (0, 4, 1, 1, true, false, ""),
+        ],
+    );
+}
+
+#[test]
+fn pptx_structure_places_both_two_dimensional_merge_encodings_on_the_same_slots() {
+    // A 2x2 merge in a 3-column table. The continuation row's origin cell
+    // carries a redundant gridSpan in PowerPoint's encoding and none in a
+    // minimal writer's; both put the row's cells on the same slots.
+    for (origin, origin_span) in [("vMerge=\"1\" gridSpan=\"2\"", 2usize), ("vMerge=\"1\"", 1)] {
+        let rows = format!(
+            "{}{}",
+            pptx_table_row(&[
+                pptx_table_cell("gridSpan=\"2\" rowSpan=\"2\"", "merge"),
+                pptx_table_cell("hMerge=\"1\" rowSpan=\"2\"", ""),
+                pptx_table_cell("", "upper right"),
+            ]),
+            pptx_table_row(&[
+                pptx_table_cell(origin, ""),
+                pptx_table_cell("hMerge=\"1\" vMerge=\"1\"", ""),
+                pptx_table_cell("", "lower right"),
+            ]),
+        );
+        assert_pptx_table_grid(
+            &pptx_table_of(&rows),
+            3,
+            &[
+                (0, 0, 2, 2, false, false, "merge"),
+                (0, 1, 1, 2, true, false, ""),
+                (0, 2, 1, 1, false, false, "upper right"),
+                (1, 0, origin_span, 1, false, true, ""),
+                (1, 1, 1, 1, true, true, ""),
+                (1, 2, 1, 1, false, false, "lower right"),
+            ],
+        );
+    }
+}
+
+#[test]
+fn pptx_structure_keeps_the_cell_after_an_omitted_continuation_disjoint() {
+    // A writer that omits the continuation cell still has its span
+    // reserved, so the next cell starts after the covered slots.
+    let table = pptx_table_of(&pptx_table_row(&[
+        pptx_table_cell("gridSpan=\"2\"", "wide"),
+        pptx_table_cell("", "after"),
+    ]));
+    assert_pptx_table_grid(
+        &table,
+        3,
+        &[
+            (0, 0, 2, 1, false, false, "wide"),
+            (0, 2, 1, 1, false, false, "after"),
+        ],
+    );
+}
+
+#[test]
+fn pptx_structure_keeps_malformed_merge_spans_inside_the_table() {
+    // A contradictory gridSpan on a continuation moves nothing, but its
+    // declared extent still fits inside cols.
+    let table = pptx_table_of(&pptx_table_row(&[
+        pptx_table_cell("gridSpan=\"2\"", "wide"),
+        pptx_table_cell("hMerge=\"1\" gridSpan=\"5\"", ""),
+        pptx_table_cell("", "after"),
+    ]));
+    assert_pptx_table_grid(
+        &table,
+        6,
+        &[
+            (0, 0, 2, 1, false, false, "wide"),
+            (0, 1, 5, 1, true, false, ""),
+            (0, 2, 1, 1, false, false, "after"),
+        ],
+    );
+
+    // A leading orphan continuation takes the first slot.
+    let table = pptx_table_of(&pptx_table_row(&[
+        pptx_table_cell("hMerge=\"1\"", ""),
+        pptx_table_cell("", "after"),
+    ]));
+    assert_pptx_table_grid(
+        &table,
+        2,
+        &[
+            (0, 0, 1, 1, true, false, ""),
+            (0, 1, 1, 1, false, false, "after"),
+        ],
+    );
+
+    // A leading orphan continuation with a declared span widens cols and
+    // still leaves the next cell at the following slot.
+    let table = pptx_table_of(&pptx_table_row(&[
+        pptx_table_cell("hMerge=\"1\" gridSpan=\"4\"", ""),
+        pptx_table_cell("", "after"),
+    ]));
+    assert_pptx_table_grid(
+        &table,
+        4,
+        &[
+            (0, 0, 4, 1, true, false, ""),
+            (0, 1, 1, 1, false, false, "after"),
+        ],
+    );
+
+    // One continuation more than the span covers: the extra one still
+    // takes its own slot and the next cell follows it.
+    let table = pptx_table_of(&pptx_table_row(&[
+        pptx_table_cell("gridSpan=\"2\"", "wide"),
+        pptx_table_cell("hMerge=\"1\"", ""),
+        pptx_table_cell("hMerge=\"1\"", ""),
+        pptx_table_cell("", "after"),
+    ]));
+    assert_pptx_table_grid(
+        &table,
+        4,
+        &[
+            (0, 0, 2, 1, false, false, "wide"),
+            (0, 1, 1, 1, true, false, ""),
+            (0, 2, 1, 1, true, false, ""),
+            (0, 3, 1, 1, false, false, "after"),
+        ],
+    );
+}
+
+#[test]
+fn pptx_structure_reports_an_empty_table_with_zero_columns() {
+    let table = pptx_table_of("");
+    assert!(table.cells.is_empty());
+    assert_eq!((table.rows, table.cols), (0, 0));
+}
+
+#[test]
+fn pptx_structure_clamps_hostile_table_spans_to_max_grid_span() {
+    let table = pptx_table_of(
+        "<a:tr>\
+<a:tc gridSpan=\"4294967295\" rowSpan=\"4294967295\">\
+<a:txBody><a:bodyPr/><a:p><a:r><a:t>hostile</a:t></a:r></a:p></a:txBody></a:tc>\
+<a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>after</a:t></a:r></a:p></a:txBody></a:tc>\
+</a:tr>\
+<a:tr>\
+<a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>next row</a:t></a:r></a:p></a:txBody></a:tc>\
+</a:tr>",
+    );
     let max_span = super::super::types::MAX_GRID_SPAN as usize;
     assert_eq!(max_span, 1_000);
     assert_eq!((table.rows, table.cols), (2, max_span + 1));
@@ -1692,6 +1934,4 @@ fn pptx_structure_clamps_hostile_table_spans_to_max_grid_span() {
         ),
         (1, 0, 1, 1, "next row")
     );
-    assert!(!pptx.entries_truncated);
-    assert!(!pptx.text_truncated);
 }

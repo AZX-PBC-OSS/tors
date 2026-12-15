@@ -992,7 +992,9 @@ pub struct PptxParagraph {
 pub struct PptxTable {
     /// Row count.
     pub rows: usize,
-    /// Column count: the widest row's cell span sum.
+    /// Column count: the widest cell extent, `col + col_span`, across every
+    /// cell, so the grid still contains a cell whose file declares a
+    /// contradictory `gridSpan` on an `hMerge` continuation.
     pub cols: usize,
     /// `<a:tblPr firstRow="1">`: the first row is a header row. A table that
     /// declares no header reports `false`, which is not the same as the first
@@ -1004,8 +1006,9 @@ pub struct PptxTable {
     pub cells: Vec<PptxCell>,
 }
 
-/// One table cell. `row`/`col` are 0-based grid positions (the column
-/// accumulated through each row's `gridSpan`s).
+/// One table cell. `row`/`col` are 0-based grid positions: an `hMerge`
+/// continuation takes the next physical cell slot, normally inside the
+/// preceding span; any other cell starts after earlier non-continuation spans.
 ///
 /// Synced mirrors (keep fields in lockstep on any additive change):
 /// `tors-documents/src/shared_views.rs`.
@@ -1014,13 +1017,14 @@ pub struct PptxTable {
 pub struct PptxCell {
     /// 0-based row.
     pub row: usize,
-    /// 0-based starting column.
+    /// 0-based starting column (the grid slot the cell is placed at).
     pub col: usize,
     /// The cell's text: its paragraphs joined, each separated by a newline.
     pub text: String,
     /// The declared `rowSpan` (1 when undeclared).
     pub row_span: usize,
-    /// The declared `gridSpan` (1 when undeclared).
+    /// The declared `gridSpan` (1 when undeclared); the cell's slots run
+    /// from `col` and always end within `cols`.
     pub col_span: usize,
     /// True when this cell is a horizontal merge continuation (a real cell
     /// the file carries; reported, never hidden).

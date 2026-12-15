@@ -871,10 +871,10 @@ def generate_pptx_structure() -> bytes:
     """A deck carrying every ``PptxStructure`` pin: a named first slide with
     a title placeholder (alt text), a body with a bulleted, an auto-numbered,
     and a hyperlinked paragraph, a group holding a picture (rid + format),
-    and a table with a gridSpan/hMerge cell and a rowSpan/vMerge cell; a
-    hidden second slide; speaker notes and a comment (with its author); and
-    a referenced third slide whose part is malformed (the damage and
-    unreadable-part shape)."""
+    and a 3x2 table with a horizontal merge continuation and a rowSpan/vMerge
+    pair; a hidden second slide; speaker notes and a comment (with its
+    author); and a referenced third slide whose part is malformed (the
+    damage and unreadable-part shape)."""
     title = (
         '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1" descr="title alt"/>'
         '<p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/>'
@@ -910,13 +910,18 @@ def generate_pptx_structure() -> bytes:
         '<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>'
         '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">'
         '<a:tbl><a:tblPr firstRow="1" lastRow="0"/>'
-        '<a:tblGrid><a:gridCol w="100"/><a:gridCol w="100"/></a:tblGrid>'
-        '<a:tr><a:tc gridSpan="2" hMerge="1"><a:txBody><a:bodyPr/>'
-        '<a:p><a:r><a:t>wide</a:t></a:r></a:p></a:txBody></a:tc></a:tr>'
-        '<a:tr><a:tc rowSpan="2"><a:txBody><a:bodyPr/>'
-        '<a:p><a:r><a:t>span</a:t></a:r></a:p></a:txBody></a:tc>'
-        '<a:tc vMerge="1"><a:txBody><a:bodyPr/>'
-        '<a:p><a:r><a:t>continued</a:t></a:r></a:p></a:txBody></a:tc></a:tr>'
+        '<a:tblGrid><a:gridCol w="100"/><a:gridCol w="100"/>'
+        '<a:gridCol w="100"/></a:tblGrid>'
+        '<a:tr><a:tc gridSpan="2"><a:txBody><a:bodyPr/>'
+        '<a:p><a:r><a:t>wide</a:t></a:r></a:p></a:txBody></a:tc>'
+        '<a:tc hMerge="1"><a:txBody><a:bodyPr/><a:p/></a:txBody></a:tc>'
+        '<a:tc rowSpan="2"><a:txBody><a:bodyPr/>'
+        '<a:p><a:r><a:t>span</a:t></a:r></a:p></a:txBody></a:tc></a:tr>'
+        '<a:tr><a:tc><a:txBody><a:bodyPr/>'
+        '<a:p><a:r><a:t>left</a:t></a:r></a:p></a:txBody></a:tc>'
+        '<a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>mid</a:t></a:r></a:p>'
+        '</a:txBody></a:tc>'
+        '<a:tc vMerge="1"><a:txBody><a:bodyPr/><a:p/></a:txBody></a:tc></a:tr>'
         '</a:tbl></a:graphicData></a:graphic></p:graphicFrame>'
     )
     connector = (
@@ -1006,6 +1011,46 @@ def generate_pptx_structure() -> bytes:
             ("ppt/comments/comment1.xml", comments.encode("utf-8")),
             ("ppt/commentAuthors.xml", authors.encode("utf-8")),
             ("ppt/media/image1.png", b"png-bytes"),
+        ]
+    )
+
+
+def generate_pptx_table(rows: str) -> bytes:
+    """A deck whose only shape is a table in a three-column grid, carrying
+    ``rows`` (the ``<a:tr>`` XML): enough to drive the table placement rules
+    through ``document_structure``."""
+    table_uri = "http://schemas.openxmlformats.org/drawingml/2006/table"
+    slide = (
+        _XML_DECL
+        + f'<p:sld xmlns:p="{_P_NS}" xmlns:a="{_A_NS}"'
+        + f' xmlns:r="{_DOC_NS}"><p:cSld><p:spTree><p:nvGrpSpPr/><p:grpSpPr/>'
+        + '<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="2" name="Table 1"/>'
+        + "<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>"
+        + f'<a:graphic><a:graphicData uri="{table_uri}">'
+        + '<a:tbl><a:tblPr/><a:tblGrid><a:gridCol w="100"/>'
+        + f'<a:gridCol w="100"/><a:gridCol w="100"/></a:tblGrid>{rows}</a:tbl>'
+        + "</a:graphicData></a:graphic></p:graphicFrame>"
+        + "</p:spTree></p:cSld></p:sld>"
+    )
+    presentation = _XML_DECL + (
+        f'<p:presentation xmlns:p="{_P_NS}" xmlns:r="{_DOC_NS}">'
+        '<p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>'
+    )
+    pres_rels = _XML_DECL + (
+        f'<Relationships xmlns="{_REL_NS}">'
+        f'<Relationship Id="rId1" Type="{_DOC_NS}/slide"'
+        ' Target="slides/slide1.xml"/></Relationships>'
+    )
+    content_types = _XML_DECL + (
+        f'<Types xmlns="{_CT_NS}">' + _CT_RELS + _CT_XML + _CT_PPTX_MAIN + "</Types>"
+    )
+    return _zip_bytes(
+        [
+            ("[Content_Types].xml", content_types.encode("utf-8")),
+            ("_rels/.rels", _root_rels("ppt/presentation.xml").encode("utf-8")),
+            ("ppt/presentation.xml", presentation.encode("utf-8")),
+            ("ppt/_rels/presentation.xml.rels", pres_rels.encode("utf-8")),
+            ("ppt/slides/slide1.xml", slide.encode("utf-8")),
         ]
     )
 
