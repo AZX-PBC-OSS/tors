@@ -683,7 +683,7 @@ class TestEncryptedPdfs:
     raised, so a routing caller read "no text" where the truth was "no
     access"; the door check now sits in front of every engine lane).
     The one documented carve-out is ``pdf_security``: it reports the locked
-    state instead of raising — the loop below pins only that it reports, and
+    state instead of raising: the loop below pins only that it reports, and
     its agreement with the door is pinned in its own test below. The refusal
     on the direct PDF lane carries ``.kind == "encrypted"``; the generic
     multi-format seven do not, because they route through the convert lane."""
@@ -704,8 +704,8 @@ class TestEncryptedPdfs:
 
         The direct PDF seven raise that same plain ``ValueError`` (type and
         message unchanged) with ``.kind == "encrypted"``, while the generic
-        seven stay untagged: they route through the convert lane, which this
-        change does not classify, and pinning that here keeps a
+        seven stay untagged: they route through the convert lane, which remains
+        unclassified, and pinning that here keeps a
         message-matching fallback from quietly appearing on those surfaces."""
         locked = encrypted_pdf()
         generic_entries = (
@@ -786,7 +786,7 @@ class TestEncryptedPdfs:
         caller's chances of unlocking: an empty ``/Encrypt`` dict and an
         unsupported ``/V 99 /R 9`` revision collapse to the same door
         refusal as a user-locked file when no password is supplied (which is
-        what keeps the tag in 1:1 agreement with ``pdf_security``), while a
+        what keeps the no-password tag in 1:1 agreement with ``pdf_security``), while a
         supplied password surfaces the underlying ``InvalidPdf`` detail with
         no ``.kind``."""
         for body in (b"<< >>", b"<< /Filter /Standard /V 99 /R 9 >>"):
@@ -996,8 +996,7 @@ class TestPdfSecurity:
     def test_the_conflation_cells_report_identically_with_or_without_a_password(self) -> None:
         """A malformed /Encrypt dict reports
         ``{True, False, None, False}`` with OR without a supplied
-        password (R1's uniformity — the pre-fix pass raised exactly on
-        the with-password spelling); "needs a password" is
+        password (uniform whether a password is supplied or not); "needs a password" is
         indistinguishable from "this build/policy refuses the cipher"."""
         for body in (
             b"<< >>",  # empty dict: missing /Filter /O /U
@@ -1014,7 +1013,7 @@ class TestPdfSecurity:
     def test_the_security_door_agreement_on_the_fixture_matrix(self, tmp_path: Path) -> None:
         """The carve-out's own agreement pin: the geometry probe raises
         exactly when the security report says the call held no working
-        credentials — ``page_geometry(...).is_err() == (encrypted &&
+        credentials: ``page_geometry(...).is_err() == (encrypted &&
         !unlocked_with_supplied_password)``. Booleans only; BOTH source
         spellings (``path=`` and ``data=``); BOTH password spellings
         (``None`` and ``""`` — the empty string takes the door's
@@ -2571,7 +2570,7 @@ class TestAsyncPdfDocument:
         ``open_pdf``, and every direct ``aio.pdf_*`` probe each raise
         pdf_oxide's plain ``ValueError`` (message verbatim) carrying
         ``.kind == "encrypted"``, so the classification survives the thread
-        hop rather than being a sync-lane artefact. The wrong-password and
+        hop rather than being a sync-lane artifact. The wrong-password and
         corrupt-bytes refusals, and every generic conversion probe, stay
         untagged."""
         from tors_documents import aio as payload_aio

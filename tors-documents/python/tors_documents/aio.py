@@ -129,8 +129,11 @@ class AsyncPdfDocument:
     (including via ``open_pdf``'s ``finally``) is safe because abandoned
     in-flight reads retain their own handle reference and finish cleanly,
     while newly issued reads after close raise
-    ``ValueError("PdfDocument is closed")``. See this module's docstring for
-    the thread-pool cost of abandoned reads.
+    ``ValueError("PdfDocument is closed")``. A locked document is refused at
+    ``open`` with ``.kind == "encrypted"`` on a plain ``ValueError``: that
+    classifies the encryption gate, not the recoverability of the document with
+    a password. See this module's docstring for the thread-pool cost of
+    abandoned reads.
     """
 
     __slots__ = ("_sync",)

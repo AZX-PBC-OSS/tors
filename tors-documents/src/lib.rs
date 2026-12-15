@@ -10580,8 +10580,8 @@ fn py_repr(value: &Bound<'_, PyAny>) -> String {
 /// `EncryptedPdf` too.
 const KIND_ENCRYPTED: &str = "encrypted";
 
-/// pdf_oxide's error to the Python side, `pdf_extract`/`pdf_page_count`/
-/// `pdf_classify`'s mapping: IO failures are environment failures
+/// pdf_oxide's error to the Python side (the direct PDF lane's mapping):
+/// IO failures are environment failures
 /// (`OSError`: pyo3's `From<io::Error>` picks the matched subclass,
 /// `FileNotFoundError`/`IsADirectoryError`/`PermissionError`, where the
 /// previous `PyOSError::new_err(io.to_string())` always raised a plain

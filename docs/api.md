@@ -12534,11 +12534,15 @@ reads the pdf lane under the finite 512 MiB backstop (a memory-safety floor,
 raised with an explicit `max_bytes=`); the 32 MiB default ceiling is the
 amplified lanes' (anydoc, office_oxide, HTML, msg, odf) during-the-read check, lanes
 these PDF-only calls never run.
-`password=` unlocks an encrypted PDF; without it the entry fails closed,
-`ValueError` at open, never empty output masquerading as "no content" (the empty
-strings above are for unlocked documents; a contract failure precedes the work,
-so an encrypted document under `backend="anydoc"` surfaces the capability
-refusal, never the door-check error).
+`password=` unlocks an encrypted PDF; without it a locked PDF fails closed at
+open with a plain `ValueError` carrying `.kind == "encrypted"` (check
+`getattr(exc, "kind", None) == "encrypted"`), never empty output masquerading
+as "no content", while a wrong password raises the separate `"did not unlock"`
+`ValueError` with no `.kind` (see the shared `password=` paragraph above for
+the recoverability caveat on malformed `/Encrypt` dictionaries and unsupported
+encryption revisions; the empty strings above are for unlocked documents, and a
+contract failure precedes the work, so an encrypted document under
+`backend="anydoc"` surfaces the capability refusal, never the door-check error).
 
 ```python
 import tors.documents
@@ -12583,11 +12587,12 @@ def pdf_page_count(
 The page tree and nothing else, no content extraction. For gating expensive
 downstream work (an OCR or conversion pass that scales with page count) without
 paying for any of it. `password=` unlocks an encrypted PDF; without it the entry
-fails closed (`ValueError` at open). `backend=`/`max_bytes=` follow the family's
-shared lane note in the [`pdf_extract`](#torsdocumentspdf_extract) section
-above: auto/oxide run pdf_oxide byte-identically, `backend="anydoc"` the
-capability refusal (a count that engine's reader never returns on
-success), an explicit budget binding pre-read.
+fails closed at open with a plain `ValueError` carrying `.kind == "encrypted"`
+(see the shared lane note in [`pdf_extract`](#torsdocumentspdf_extract) above).
+`backend=`/`max_bytes=` follow that same shared lane note: auto/oxide run
+pdf_oxide byte-identically, `backend="anydoc"` the capability refusal (a count
+that engine's reader never returns on success), an explicit budget binding
+pre-read.
 
 ```python
 import tors.documents
@@ -12671,7 +12676,8 @@ the [`pdf_extract`](#torsdocumentspdf_extract) section above: auto/oxide run
 pdf_oxide byte-identically, `backend="anydoc"` the capability refusal (the
 numbering tree is a surface its reader never renders), an explicit budget
 binding pre-read. `password=` unlocks an encrypted PDF; the door governs
-UNCHANGED — a locked document raises the door error (never ciphertext
+UNCHANGED: a locked document raises the door `ValueError` carrying
+`.kind == "encrypted"` (never ciphertext
 labels: the labels are read from encrypted string objects, and the engine's
 extractor would return ciphertext prefixes on a locked file; `open()` is the
 only gate), and owner-password-only files authenticate with the empty
@@ -12742,8 +12748,8 @@ document.
 pdf_oxide byte-identically, `backend="anydoc"` the capability refusal raised
 under the GIL before any work runs (its PDF surface is the whole-document
 conversion pair), the encrypted door governs unchanged (a locked document
-raises the family's `ValueError`, never empty page strings), and an explicit
-budget binds pre-read. The whole open+parse+convert pass runs GIL-free: one
+raises the family's `ValueError` with `.kind == "encrypted"`, never empty page
+strings), and an explicit budget binds pre-read. The whole open+parse+convert pass runs GIL-free: one
 `py.detach`, the family's shape.
 
 `max_pages=` is [`pdf_extract`'s pre-extraction
@@ -12875,8 +12881,8 @@ document.
 pdf_oxide byte-identically, `backend="anydoc"` the capability refusal raised
 under the GIL before any work runs (its PDF surface is the whole-document
 conversion pair), the encrypted door governs unchanged (a locked document
-raises the family's `ValueError`, never empty page strings), and an explicit
-budget binds pre-read. The whole open+parse+extract pass runs GIL-free: one
+raises the family's `ValueError` with `.kind == "encrypted"`, never empty page
+strings), and an explicit budget binds pre-read. The whole open+parse+extract pass runs GIL-free: one
 `py.detach`, the family's shape.
 
 `max_pages=` is [`pdf_extract`'s pre-extraction
@@ -13142,8 +13148,10 @@ as page failures. `backend=`/`max_bytes=` follow the family's shared lane note i
 the [`pdf_extract`](#torsdocumentspdf_extract) section above; the annotation walk
 is pdf_oxide's reader (auto/oxide byte-identically), and `backend="anydoc"` the
 capability refusal: anydoc has no annotation surface at all.
-`password=` unlocks an encrypted PDF; without it the entry fails closed
-(`ValueError` at open, never empty lists masquerading as "no links").
+`password=` unlocks an encrypted PDF; without it the entry fails closed at open
+with a plain `ValueError` carrying `.kind == "encrypted"` per the
+[`pdf_extract`](#torsdocumentspdf_extract) shared note above (never empty lists
+masquerading as "no links").
 
 **`max_pages=`** is the same pre-inspection ceiling the extraction and
 inspection surfaces take, charged against the document's total page count
@@ -13195,10 +13203,11 @@ embedded images to measure image coverage and codec signals). The answer to
 (below): every inspected page's `PageKind` verdict, the inspected pages needing
 OCR, the two derived routing booleans, and per-page inspection signals via
 `.pages`.
-Encrypted documents fail closed on every entry (`ValueError` at open, pdf_oxide's
-security rule: a security state is never masked as "all pages empty" — the one
-carve-out is `pdf_security`, which reports the state instead of raising);
-`password=` unlocks one. Errors returned by `classify_page` (such as a missing
+Encrypted documents fail closed on every entry (`ValueError` carrying
+`.kind == "encrypted"` at open per the [`pdf_extract`](#torsdocumentspdf_extract)
+shared note above, pdf_oxide's security rule: a security state is never masked
+as "all pages empty"; the one carve-out is `pdf_security`, which reports the
+state instead of raising); `password=` unlocks one. Errors returned by `classify_page` (such as a missing
 `/MediaBox`, a corrupt/null page object, or a `/Count` exceeding the `/Kids`
 tree) also fail closed with a `ValueError` (or `OSError` on I/O errors) naming
 the 0-based page index

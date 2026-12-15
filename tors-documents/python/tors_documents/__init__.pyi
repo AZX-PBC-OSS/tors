@@ -1177,7 +1177,10 @@ def pdf_classify(
     yields no boxes. ``backend=`` is
     ``"auto"``/``"oxide"``
     (the pdf_oxide lane; ``"anydoc"`` is a capability refusal: its PDF surface
-    is the ``to_markdown``/``to_text`` conversion pair); an explicit
+    is the ``to_markdown``/``to_text`` conversion pair); ``password=`` unlocks
+    an encrypted PDF (without it, a locked PDF raises a plain ``ValueError``
+    carrying ``.kind == "encrypted"`` as an encryption-gate classification; a
+    wrong password raises one without ``.kind``); an explicit
     ``max_bytes=`` binds before the read, ``None`` retains the finite 512 MiB
     read backstop. Short, clean, image-free text pages of one to seven words
     that the engine reports as ``PageKind.SCANNED`` with reason
@@ -1225,9 +1228,12 @@ def pdf_extract(
     decisions are the caller's. ``backend=`` is ``"auto"``/``"oxide"``
     (the pdf_oxide lane; ``"anydoc"`` is a capability refusal: the
     per-page probe is the OCR-routing signal and anydoc has none; its
-    PDF surface is the ``to_markdown``/``to_text`` conversion pair); an
-    explicit ``max_bytes=`` binds before the read, ``None`` retains the
-    finite 512 MiB read backstop. ``layout=`` orders each page's plain text
+    PDF surface is the ``to_markdown``/``to_text`` conversion pair);
+    ``password=`` unlocks an encrypted PDF (without it, a locked PDF raises a
+    plain ``ValueError`` carrying ``.kind == "encrypted"`` as an
+    encryption-gate classification; a wrong password raises one without
+    ``.kind``); an explicit ``max_bytes=`` binds before the read, ``None``
+    retains the finite 512 MiB read backstop. ``layout=`` orders each page's plain text
     and never touches ``markdown``: ``"raw"`` (the default) is pdf_oxide's
     own assembly, ``"visual"`` reads the page's detected text flows one at a
     time (column, crossing-band, and paragraph-gap boundaries become block
@@ -1250,7 +1256,10 @@ def pdf_page_count(
     extraction, one GIL-free pass. ``backend=`` is ``"auto"``/``"oxide"``
     (the pdf_oxide lane; ``"anydoc"`` is a capability refusal: a count
     its reader never returns on success; its PDF surface is the
-    ``to_markdown``/``to_text`` conversion pair); an explicit
+    ``to_markdown``/``to_text`` conversion pair); ``password=`` unlocks an
+    encrypted PDF (without it, a locked PDF raises a plain ``ValueError``
+    carrying ``.kind == "encrypted"`` as an encryption-gate classification; a
+    wrong password raises one without ``.kind``); an explicit
     ``max_bytes=`` binds before the read, ``None`` retains the finite
     512 MiB read backstop."""
 
@@ -1283,8 +1292,10 @@ def pdf_page_labels(
     lane; ``"anydoc"`` is a capability refusal: a surface its reader
     never renders; its PDF surface is the ``to_markdown``/``to_text``
     conversion pair); ``password=`` unlocks an encrypted PDF (the door
-    governs unchanged: a locked document raises, never ciphertext
-    labels); an explicit ``max_bytes=`` binds before the read, ``None``
+    governs unchanged: without it, a locked document raises a plain
+    ``ValueError`` carrying ``.kind == "encrypted"`` as an encryption-gate
+    classification, never ciphertext labels; a wrong password raises one
+    without ``.kind``); an explicit ``max_bytes=`` binds before the read, ``None``
     retains the finite 512 MiB read backstop."""
 
 def pdf_page_markdown(
@@ -1308,7 +1319,9 @@ def pdf_page_markdown(
     ``backend=`` is ``"auto"``/``"oxide"`` (the pdf_oxide lane; ``"anydoc"``
     is a capability refusal: its PDF surface is the ``to_markdown``/
     ``to_text`` conversion pair); ``password=`` unlocks an encrypted PDF
-    (the fail-closed door governs unchanged); an explicit ``max_bytes=``
+    (without it, a locked PDF raises a plain ``ValueError`` carrying
+    ``.kind == "encrypted"`` as an encryption-gate classification; a wrong
+    password raises one without ``.kind``); an explicit ``max_bytes=``
     binds before the read, ``None`` retains the finite 512 MiB read
     backstop. ``max_pages=`` is a pre-extraction ceiling on the normalized
     selection's length: an over-limit call raises ``ValueError`` before any
@@ -1339,7 +1352,9 @@ def pdf_page_text(
     ``backend=`` is ``"auto"``/``"oxide"`` (the pdf_oxide lane; ``"anydoc"``
     is a capability refusal: its PDF surface is the ``to_markdown``/
     ``to_text`` conversion pair); ``password=`` unlocks an encrypted PDF
-    (the fail-closed door governs unchanged); an explicit ``max_bytes=``
+    (without it, a locked PDF raises a plain ``ValueError`` carrying
+    ``.kind == "encrypted"`` as an encryption-gate classification; a wrong
+    password raises one without ``.kind``); an explicit ``max_bytes=``
     binds before the read, ``None`` retains the finite 512 MiB read
     backstop. ``layout=`` is ``pdf_extract``'s option: ``"raw"`` (the
     default) is pdf_oxide's own per-page assembly, ``"visual"`` reads the
@@ -1395,7 +1410,10 @@ def pdf_link_uris(
     ``backend=`` is ``"auto"``/``"oxide"`` (the pdf_oxide lane;
     ``"anydoc"`` is a capability refusal: it has no annotation surface;
     its PDF surface is the ``to_markdown``/``to_text`` conversion pair);
-    an explicit ``max_bytes=`` binds before the read, ``None`` retains the
+    ``password=`` unlocks an encrypted PDF (without it, a locked PDF raises a
+    plain ``ValueError`` carrying ``.kind == "encrypted"`` as an
+    encryption-gate classification; a wrong password raises one without
+    ``.kind``); an explicit ``max_bytes=`` binds before the read, ``None`` retains the
     finite 512 MiB read backstop. ``max_pages=`` is a pre-inspection
     ceiling on the document's page count (this walk has no ``pages=``
     selection): an over-limit call raises ``ValueError`` before any page's

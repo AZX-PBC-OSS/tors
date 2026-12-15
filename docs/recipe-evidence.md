@@ -197,8 +197,10 @@ carrying `.kind == "encrypted"`, so
 `getattr(exc, "kind", None) == "encrypted"` routes it without matching the
 message. That tag says the encryption gate refused the document; it does not
 promise a password unlocks it. `pdf_security` reports readability under the
-credentials supplied to that call, not whether another password will recover
-the document. The `/P` permissions are advisory — the PDF format
+credentials supplied to that call (with `permissions is None` on an encrypted
+report flagging that no password can unlock it in this build), not whether
+another password will recover the document. The `/P` permissions are advisory:
+the PDF format
 never enforces them; enforce them in your product if your threat model
 cares.
 
