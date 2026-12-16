@@ -209,8 +209,9 @@ impl CompiledRegex {
     ///
     /// GIL model: the whole scan under one `py.detach`; the list is built by
     /// the shared `slice_to_list` marshalling (one 2-tuple of ints per span,
-    /// in `GIL_YIELD_CHUNK`-sized batches on large lists) so a large match
-    /// list leaves a co-resident loop schedulable.
+    /// checking every `GIL_YIELD_CHUNK` items and releasing the GIL once per
+    /// `GIL_YIELD_INTERVAL` on large lists) so a large match list leaves a
+    /// co-resident loop schedulable.
     #[pyo3(signature = (text, *, start = 0, max_matches = 100_000))]
     fn find_spans(
         &self,

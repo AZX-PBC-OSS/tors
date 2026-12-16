@@ -51,7 +51,9 @@ nonempty generic `name=value` element after comma-OWS is preserved as a
 trailing field, whitespace that is not RFC 9110 OWS ends the list, and a
 quoted or closer-bearing element anywhere in the list (at the start or in the
 middle) ends masking and leaves later bare elements readable.
-`auth_headers_strict` and `LOG_RULES_DEFAULT` are unchanged.
+`auth_headers_strict` keeps its own comma rule (its separate single-credential
+boundary change is below), and `LOG_RULES_DEFAULT` leaves `api_key_headers`
+untouched.
 
 The auth-header lanes carry the same contract. `auth_headers_strict` ends a
 known-scheme credential at the RFC 9110 single-token or closed-quote boundary
