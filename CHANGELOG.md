@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.27.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.26.0...v0.27.0) (2026-12-16)
+
+
+### ⚠ BREAKING CHANGES
+
+* **scrub:** `AUTH_HEADER_SCHEMES` now includes `"Hawk"` (19 schemes total, up from 18), so `Hawk` authorization headers (including single-parameter forms like `Authorization: Hawk mac=...`) are masked as known schemes by `auth_headers_extended`, `auth_headers_strict`, and `LOG_RULES_ALL`/`"all"`. In addition, bare known-scheme credentials in `auth_headers_strict` now stop at the RFC 9110 single-credential boundary (preserving trailing diagnostic prose after a single token, closed quoted credential, or `#auth-param` list, including after already-masked `***` or correlation tokens) while failing closed on unclosed quotes, closer-led values, glued non-boundary tails, and non-space separators such as tabs or unanchored ampersands. Top-level unknown-scheme headers, scheme-less values, quoted header frames, `api_key_headers`, `LOG_RULES_DEFAULT`, and all public signatures are unchanged.
+* **scrub:** Bare `api_key_headers` values now mask across RFC 9110 comma-OWS list separators, including empty elements and `=`/`==`-padding-shaped elements, instead of stopping at the first comma followed by whitespace. Explicit `api_key_headers` and `LOG_RULES_ALL`/`"all"` output therefore changes: later credential elements and ordinary prose after an explicit header separator mask, leading `***`/valid correlation-token chains can traverse empty elements without destroying later redacted values, and comma-only empty values stay unchanged. Trailing whitespace-delimited logfmt fields, recognized header/PEM anchors, query fields, and outer closers remain outside the mask. A comma classified as record punctuation retains the existing `0.26.0` span geometry, including consumption of pre-comma OWS for an ordinary unredacted value. Glued empty or padding-shaped `name=` candidates after comma-OWS fail closed; spaced `name = value` remains a field. `LOG_RULES_DEFAULT`, all public signatures, and `auth_headers_strict` are unchanged. Nonempty generic `name=value` fields, non-OWS whitespace, and separately quoted or closer-led suffixes remain disclosed lexical boundaries.
+* **documents:** `tors::pdf_impl::PagesError` and `tors::documents_impl::DocumentError` each add a `PageLimitExceeded { count: usize, limit: usize }` variant and are now marked `#[non_exhaustive]`, so downstream Rust matches on either enum must handle the new variant or include a wildcard arm. The Python API remains source-compatible.
+
+### Features
+
+* **documents:** attach .kind = "encrypted" on direct PDF lane ValueError ([#494](https://github.com/AZX-PBC-OSS/tors/issues/494)) ([51f73d2](https://github.com/AZX-PBC-OSS/tors/commit/51f73d2f052dc90cd2af8d93c6b710359c0b6c3f))
+* **documents:** tag max_pages ceiling refusals with .kind = "page_limit_exceeded" ([#499](https://github.com/AZX-PBC-OSS/tors/issues/499)) ([5eab96f](https://github.com/AZX-PBC-OSS/tors/commit/5eab96f4fa8c0308d359ded55a6724d63509693a)), closes [#493](https://github.com/AZX-PBC-OSS/tors/issues/493)
+* **scrub:** add Hawk auth scheme and preserve known-scheme log context ([#503](https://github.com/AZX-PBC-OSS/tors/issues/503)) ([191ce84](https://github.com/AZX-PBC-OSS/tors/commit/191ce8446ec23663782c66b241585251bc9b50c0)), closes [#495](https://github.com/AZX-PBC-OSS/tors/issues/495) [#496](https://github.com/AZX-PBC-OSS/tors/issues/496)
+* **text:** add grapheme_bounds and grapheme_bounds_iter for UAX [#29](https://github.com/AZX-PBC-OSS/tors/issues/29) extended grapheme spans ([#501](https://github.com/AZX-PBC-OSS/tors/issues/501)) ([1a94560](https://github.com/AZX-PBC-OSS/tors/commit/1a945600a1a90f147933650179e7ee17ca676c6f))
+
+
+### Bug Fixes
+
+* **documents:** stop PptxTable from double-counting gridSpan and hMerge cells ([#498](https://github.com/AZX-PBC-OSS/tors/issues/498)) ([9f889c9](https://github.com/AZX-PBC-OSS/tors/commit/9f889c93ca363ade6c37afdd054d116eb35de4de))
+* **scrub:** mask comma-OWS multi-value lists in api_key_headers ([#502](https://github.com/AZX-PBC-OSS/tors/issues/502)) ([9ce7a98](https://github.com/AZX-PBC-OSS/tors/commit/9ce7a9873f0721429f189eb422590d0e3ee1627f)), closes [#500](https://github.com/AZX-PBC-OSS/tors/issues/500)
+
+
+### Documentation
+
+* **scrub:** sync auth_headers_strict boundary disclosures and runtime docstrings ([#504](https://github.com/AZX-PBC-OSS/tors/issues/504)) ([65ca60c](https://github.com/AZX-PBC-OSS/tors/commit/65ca60cedb068a5301fe351a31bdd6e7462a75db))
+
 ## [0.26.0](https://github.com/AZX-PBC-OSS/tors/compare/v0.25.0...v0.26.0) (2026-12-15)
 
 
