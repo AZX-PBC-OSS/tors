@@ -1335,7 +1335,14 @@ impl RuleSet {
             lanes.push(mask_cookie_headers_edits(text));
         }
         if api_key_headers {
-            lanes.push(mask_api_key_headers_edits(text));
+            if has_allowlist {
+                let mut bare_spans = Vec::new();
+                let spans = mask_api_key_headers_edits_with_bare_spans(text, &mut bare_spans);
+                lanes.push(api_key_exempt_element_spans(text, &bare_spans, &mut allow));
+                lanes.push(spans);
+            } else {
+                lanes.push(mask_api_key_headers_edits(text));
+            }
         }
         if oauth_tokens {
             lanes.push(mask_oauth_tokens_edits(text));
@@ -3604,7 +3611,7 @@ fn auth_bare_query_value_end(text: &str, start: usize, end: usize) -> usize {
 /// credentials under the closed [`AUTH_HEADER_SCHEMES`] table and the
 /// structural value grammar (see [`auth_extended_value`]).
 fn mask_auth_headers_extended_edits(text: &str) -> Vec<(usize, usize)> {
-    mask_header_lane_edits(text, &AUTH_HEADER_NAMES, auth_extended_value)
+    mask_header_lane_edits(text, &AUTH_HEADER_NAMES, auth_extended_value, None)
 }
 
 /// The header frame one delimiter opens: the value frame and the index of its
@@ -3650,7 +3657,9 @@ fn auth_value_frame_at(
 
 /// One delimiter-driven header lane: `names` frames the headers, `value_at`
 /// resolves the credential span of one value frame, and a `=`-delimited bare
-/// value stops before the next flattened field's unquoted `&`. Strictly linear:
+/// value stops before the next flattened field's unquoted `&`. When supplied,
+/// `bare_spans` collects the final spans of bare frames for the API-key
+/// exemption walk; quoted frames stay atomic. Strictly linear:
 /// the delimiter walk is one monotonic cursor over `:` and `=`, a rejected
 /// candidate stops at its own frame or terminator boundary without scanning
 /// past it, and every accepted span advances `cursor` past the consumed value.
@@ -3658,6 +3667,7 @@ fn mask_header_lane_edits(
     text: &str,
     names: &[&str],
     value_at: impl Fn(&str, usize, AuthValueFrame) -> Option<(usize, usize)>,
+    mut bare_spans: Option<&mut Vec<(usize, usize)>>,
 ) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut edits: Vec<(usize, usize)> = Vec::new();
@@ -3695,6 +3705,11 @@ fn mask_header_lane_edits(
         if end <= start {
             continue;
         }
+        if matches!(frame, AuthValueFrame::Bare { .. })
+            && let Some(spans) = bare_spans.as_mut()
+        {
+            spans.push((start, end));
+        }
         edits.push((start, end));
         cursor = end;
     }
@@ -3709,7 +3724,7 @@ fn mask_header_lane_edits(
 /// `Hawk` or `Signature`). See [`strict_opaque_value`] for the bare-value
 /// terminators.
 fn mask_auth_headers_strict_edits(text: &str) -> Vec<(usize, usize)> {
-    mask_header_lane_edits(text, &AUTH_HEADER_NAMES, strict_auth_value)
+    mask_header_lane_edits(text, &AUTH_HEADER_NAMES, strict_auth_value, None)
 }
 
 /// The credential span of a strict auth-header value: known schemes delegate
@@ -3825,11 +3840,82 @@ fn api_key_opaque_value(
 /// [`strict_opaque_value`]'s scheme-less grammar with comma-OWS list
 /// continuation in bare frames.
 fn mask_api_key_headers_edits(text: &str) -> Vec<(usize, usize)> {
-    mask_header_lane_edits(text, &API_KEY_HEADER_NAMES, api_key_opaque_value)
+    mask_header_lane_edits(text, &API_KEY_HEADER_NAMES, api_key_opaque_value, None)
+}
+
+/// The API-key edits and the subset that came from bare frames. Only the bare
+/// subset may be split into list elements for nested exemption checks.
+fn mask_api_key_headers_edits_with_bare_spans(
+    text: &str,
+    bare: &mut Vec<(usize, usize)>,
+) -> Vec<(usize, usize)> {
+    mask_header_lane_edits(
+        text,
+        &API_KEY_HEADER_NAMES,
+        api_key_opaque_value,
+        Some(bare),
+    )
 }
 
 fn mask_api_key_headers(text: &str) -> Cow<'_, str> {
     splice_edits(text, &mask_api_key_headers_edits(text), "***")
+}
+
+/// The non-exempt elements inside exempt API-key list spans. The normal lane
+/// keeps each whole-list span; these nested candidates keep an outer exemption
+/// from hiding a later credential. This cold path stays out of the generic
+/// candidate walkers so each caller does not emit another copy of the loop.
+#[inline(never)]
+fn api_key_exempt_element_spans(
+    text: &str,
+    spans: &[(usize, usize)],
+    allow: &mut dyn FnMut(usize, usize) -> bool,
+) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut nested = Vec::new();
+    for &span in spans {
+        if !allow(span.0, span.1) {
+            continue;
+        }
+        let mut element_start = span.0;
+        let mut i = span.0;
+        while i < span.1 {
+            if bytes[i] == b','
+                // An odd backslash run makes the comma escaped value content.
+                && !has_odd_preceding_backslashes_since(bytes, i, span.0)
+                && let Some(next) = api_key_comma_continuation(text, i)
+                && next <= span.1
+            {
+                if let Some(element) = checked_api_key_element_span(text, (element_start, i))
+                    && !allow(element.0, element.1)
+                {
+                    nested.push(element);
+                }
+                element_start = next;
+                i = next;
+                continue;
+            }
+            i += text[i..].chars().next().map_or(1, char::len_utf8);
+        }
+        if let Some(element) = checked_api_key_element_span(text, (element_start, span.1))
+            && !allow(element.0, element.1)
+        {
+            nested.push(element);
+        }
+    }
+    nested
+}
+
+/// A nested list element unless it is empty or already preserved. Pre-comma
+/// OWS after `***` or a correlation token stays outside any new edit.
+fn checked_api_key_element_span(text: &str, span: (usize, usize)) -> Option<(usize, usize)> {
+    if strict_preserved_prefix_end(text, span.0)
+        .is_some_and(|end| skip_hspace(text.as_bytes(), end) == span.1)
+    {
+        None
+    } else {
+        checked_api_key_list_span(text, span)
+    }
 }
 
 /// The six header names `api_key_headers` frames, longest first (matched ASCII

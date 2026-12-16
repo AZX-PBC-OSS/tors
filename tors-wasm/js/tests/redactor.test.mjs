@@ -2995,6 +2995,52 @@ test("a log:api_key_headers builtin masks a comma-OWS list with UTF-16 spans", (
   });
 });
 
+test("an api-key prefix allowlist does not exempt later list elements", () => {
+  for (const spec of ["log:api_key_headers", "log:all"]) {
+    withHandle(
+      CompiledRedactor.fromRules([Rule.builtin("keys", spec, { allowPrefixes: ["public-"] })]),
+      (redactor) => {
+        const text = "x-api-key: public-abc, private-secret request_id=abc";
+        assert.equal(redactor.scrub(text), "x-api-key: public-abc, *** request_id=abc");
+        assert.equal(redactor.contains(text), true);
+        assert.deepEqual(redactor.findSpans(text), [
+          { start: 23, end: 37, rule: "keys", label: "keys" },
+        ]);
+        const expected = "x-api-key: public-abc, *** request_id=abc";
+        assert.equal(redactor.scrub(expected), expected);
+        assert.equal(redactor.contains(expected), false);
+
+        const repeated = "x-api-key: public-a, public-b, private-secret request_id=abc";
+        assert.equal(
+          redactor.scrub(repeated),
+          "x-api-key: public-a, public-b, *** request_id=abc",
+        );
+        assert.deepEqual(redactor.findSpans(repeated), [
+          { start: 31, end: 45, rule: "keys", label: "keys" },
+        ]);
+
+        const preserved = "x-api-key: public-a, *** , private-secret request_id=abc";
+        assert.equal(redactor.scrub(preserved), "x-api-key: public-a, *** , *** request_id=abc");
+        assert.deepEqual(redactor.findSpans(preserved), [
+          { start: 27, end: 41, rule: "keys", label: "keys" },
+        ]);
+
+        // Escaped commas and quoted frames are value content, not list separators.
+        for (const atomic of [
+          String.raw`x-api-key: public-a\,private-secret request_id=abc`,
+          'x-api-key: "public-a, private-secret"',
+          String.raw`x-api-key: \"public-a, private-secret\"`,
+          "curl -H 'x-api-key: public-a, private-secret'",
+        ]) {
+          assert.equal(redactor.scrub(atomic), atomic);
+          assert.equal(redactor.contains(atomic), false);
+          assert.deepEqual(redactor.findSpans(atomic), []);
+        }
+      },
+    );
+  }
+});
+
 // --- the handle lifetime --------------------------------------------------
 
 test("a compiled redactor releases its handle once, and every later call refuses", () => {

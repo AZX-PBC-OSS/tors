@@ -1000,6 +1000,90 @@ def test_a_compiled_api_key_lane_masks_a_comma_ows_list(
     assert redactor.find_spans(expected) == []
 
 
+@pytest.mark.parametrize("spec", ["log:api_key_headers", "log:all"])
+@pytest.mark.parametrize(
+    ("text", "expected", "start", "end"),
+    [
+        (
+            "x-api-key: public-abc, private-secret request_id=abc",
+            "x-api-key: public-abc, *** request_id=abc",
+            23,
+            37,
+        ),
+        (
+            "x-api-key: public-abc, , ***, private-secret request_id=abc",
+            "x-api-key: public-abc, , ***, *** request_id=abc",
+            30,
+            44,
+        ),
+        (
+            "x-api-key: public-a, public-b, private-secret request_id=abc",
+            "x-api-key: public-a, public-b, *** request_id=abc",
+            31,
+            45,
+        ),
+        (
+            "x-api-key: public-a, *** , private-secret request_id=abc",
+            "x-api-key: public-a, *** , *** request_id=abc",
+            27,
+            41,
+        ),
+    ],
+)
+def test_an_api_key_prefix_allowlist_does_not_exempt_later_list_elements(
+    spec: str, text: str, expected: str, start: int, end: int
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("keys", spec, allow_prefixes=["public-"])]
+    )
+    reported = [{"start": start, "end": end, "rule": "keys", "label": "keys"}]
+
+    assert redactor.scrub(text) == expected
+    assert redactor.contains(text) is True
+    assert redactor.find_spans(text) == reported
+    assert redactor.scrub_report(text) == {
+        "text": expected,
+        "counts": {"keys": 1},
+        "spans": reported,
+    }
+    assert redactor.scrub(expected) == expected
+    assert redactor.contains(expected) is False
+
+
+@pytest.mark.parametrize("spec", ["log:api_key_headers", "log:all"])
+def test_an_api_key_allowlist_preserves_an_escaped_comma_inside_an_element(spec: str) -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("keys", spec, allow_prefixes=["public-"])]
+    )
+    text = r"x-api-key: public-a\,private-secret request_id=abc"
+
+    assert redactor.scrub(text) == text
+    assert redactor.contains(text) is False
+    assert redactor.find_spans(text) == []
+
+
+@pytest.mark.parametrize("spec", ["log:api_key_headers", "log:all"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        'x-api-key: "public-a, private-secret"',
+        r'x-api-key: \"public-a, private-secret\"',
+        "curl -H 'x-api-key: public-a, private-secret'",
+    ],
+    ids=["quoted", "escaped-quoted", "wrapper-quoted"],
+)
+def test_an_api_key_allowlist_preserves_a_comma_inside_a_quoted_value(
+    spec: str, text: str
+) -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("keys", spec, allow_prefixes=["public-"])]
+    )
+
+    assert redactor.scrub(text) == text
+    assert redactor.contains(text) is False
+    assert redactor.find_spans(text) == []
+
+
 def test_the_strict_and_api_key_lanes_expose_independent_allowlists() -> None:
     # Each new lane is its own `log:` builtin over its own scanner, so a caller
     # can exempt one header value without exempting a neighbouring one.
