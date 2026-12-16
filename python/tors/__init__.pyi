@@ -458,7 +458,10 @@ def scrub_secrets_report(
 # before oauth_tokens: it masks the six x-goog-api-key / x_goog_api_key /
 # x-api-key / x_api_key / api-key / api_key header values up to the strict
 # bare or quoted record boundary (preserving trailing logfmt fields and
-# following header anchors).
+# following header anchors), and a bare value keeps masking across RFC 9110
+# comma-OWS list separators, so every element of a multi-value header masks
+# while empty elements, a preserved *** or correlation-token prefix, and
+# comma-only values keep their one-round fixed point.
 # The opt-in
 # uri_query_creds_bare rule widens the same conninfo pass's query anchor to
 # byte 0, so an index-0 key=/token=/auth=/pw=/secret= masks too. "all" and

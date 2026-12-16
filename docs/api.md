@@ -1619,6 +1619,33 @@ Twenty names, one closed set:
   `{"x-goog-api-key": "***"}`, `api-key: ***`, and
   `x_api_key=***&next=1`. An exact
   `***` and a `scrub_secrets` correlation token are preserved in one pass.
+  A bare value also masks across RFC 9110 comma-OWS list separators, so a
+  multi-value header masks every element: `x-api-key: k1, k2` and
+  `x-api-key: k1, k2, k3` become `x-api-key: ***`,
+  `x-api-key: k1, k2 request_id=abc` becomes
+  `x-api-key: *** request_id=abc`, and `x-api-key=k2, k3&next=1` becomes
+  `x-api-key=***&next=1`. Empty list elements belong to the list, so
+  `x-api-key: k1, , k2` masks whole, while a value made only of commas and
+  whitespace (`x-api-key: ,`, `x-api-key: , ,`) stays unchanged rather than
+  fabricating a `***`. A preserved `***` or correlation token keeps
+  traversing the list, so `x-api-key: ***, k2` becomes
+  `x-api-key: ***, ***`, while `x-api-key: ***, , github~0123456789ab`
+  stays unchanged. Trailing whitespace-delimited logfmt fields, recognized
+  header and PEM anchors, query fields, and outer closers stay outside the
+  mask, so `x-api-key: k1, Cookie: sid=1` becomes
+  `x-api-key: ***, Cookie: sid=1`. `auth_headers_strict` keeps its own
+  comma rule, so `Authorization: Bearer k1, k2` still becomes
+  `Authorization: Bearer ***, k2`, and `LOG_RULES_DEFAULT` still leaves
+  the lane untouched.
+
+  Disclosed lexical boundaries: after an explicit header separator, an
+  ordinary word followed by `, ` and more prose masks as credential
+  material; a nonempty generic `name=value` element after comma-OWS is
+  treated as a trailing field and preserved (`x-api-key: k1, k2=pad`);
+  whitespace that is not RFC 9110 OWS (a non-breaking space, for example)
+  ends the list; and a separately quoted or closer-led suffix stays outside
+  the mask (`x-api-key: k1, "k2"` becomes `x-api-key: ***, "k2"`).
+
   The pass runs immediately after `cookie_headers` and before
   `oauth_tokens`, so `Cookie: sid=1; x-api-key=secret` masks its whole
   cookie value and never rescans the masked text. Part of `LOG_RULES_ALL`,

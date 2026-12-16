@@ -1924,8 +1924,8 @@ _COOKIE_HEADER_NAMES: tuple[str, ...] = ("set-cookie", "cookie")
 
 #: The six header names `api_key_headers` frames, longest first so
 #: `x-goog-api-key` is not claimed by `api-key`. They carry a bare credential
-#: with no scheme at all, so every value fails closed exactly like the strict
-#: lane's scheme-less arm.
+#: with no scheme at all, so every value uses the strict lane's scheme-less
+#: grammar with comma-OWS list continuation in bare frames.
 _API_KEY_HEADER_NAMES: tuple[str, ...] = (
     "x-goog-api-key",
     "x_goog_api_key",
@@ -2560,34 +2560,126 @@ def _strict_opaque_value(
     return _checked_auth_span(text, (value_start, end))
 
 
+#: How a bare value classifies a `,` it reaches, mirroring the Rust core's
+#: `StrictCommaMode`. `record_tail` is the strict lanes' original rule (a comma
+#: is record punctuation unless a value closes it); `api_key_ows_list` is the
+#: `api_key_headers` lane's rule (a comma followed by RFC 9110 OWS continues the
+#: credential into the next list element).
+_STRICT_COMMA_RECORD_TAIL = "record_tail"
+_STRICT_COMMA_API_KEY_OWS_LIST = "api_key_ows_list"
+
+
+def _api_key_opaque_value(
+    text: str, value_start: int, frame: tuple[str, str]
+) -> tuple[int, int] | None:
+    """The credential span of one `api_key_headers` value: a bare value walks
+    the RFC 9110 comma-OWS list, every quoted frame delegates to
+    `_strict_opaque_value` unchanged."""
+    if frame[0] == "bare":
+        return _strict_bare_value_with_mode(
+            text, value_start, frame[1] == "=", _STRICT_COMMA_API_KEY_OWS_LIST
+        )
+    return _strict_opaque_value(text, value_start, frame)
+
+
 def _strict_bare_value(
     text: str, value_start: int, query_field: bool
 ) -> tuple[int, int] | None:
-    """The bare strict value span: a leading `***` or `scrub_secrets`
-    correlation token at a clean value boundary is the already-redacted form
-    and stays visible. A whitespace-only suffix or outer frame closer stays
-    unchanged; otherwise the clean boundary stays and the remaining value masks
-    to its terminator."""
-    start = value_start
-    token_end = _correlation_token_end(text, start)
+    """The bare strict value span under the strict lanes' original comma
+    rule."""
+    return _strict_bare_value_with_mode(
+        text, value_start, query_field, _STRICT_COMMA_RECORD_TAIL
+    )
+
+
+def _strict_preserved_prefix_end(text: str, start: int) -> int | None:
+    """The end of an already-redacted value prefix at `start`: an exact `***`
+    or a `scrub_secrets` correlation token that closes at a value boundary
+    stays visible."""
     if text.startswith("***", start) and _is_strict_value_boundary(text, start + 3):
-        start += 3
-    elif token_end is not None and _is_strict_value_boundary(text, token_end):
-        start = token_end
+        return start + 3
+    token_end = _correlation_token_end(text, start)
+    if token_end is not None and _is_strict_value_boundary(text, token_end):
+        return token_end
+    return None
+
+
+def _is_api_key_empty_span(slice: str) -> bool:
+    """Whether `slice` holds no credential at all, only list separators and
+    whitespace, so masking it would fabricate a `***`."""
+    return all(ch == "," or ch.isspace() for ch in slice)
+
+
+def _checked_api_key_list_span(
+    text: str, span: tuple[int, int]
+) -> tuple[int, int] | None:
+    """Drop an `api_key_headers` span that only covers list separators and
+    whitespace before applying `_checked_auth_span`'s own fixed-point rule."""
+    if _is_api_key_empty_span(text[span[0] : span[1]]):
+        return None
+    return _checked_auth_span(text, span)
+
+
+def _strict_bare_value_with_mode(
+    text: str, value_start: int, query_field: bool, comma_mode: str
+) -> tuple[int, int] | None:
+    """The bare strict value span under `comma_mode`: a leading `***` or
+    `scrub_secrets` correlation token at a clean value boundary is the
+    already-redacted form and stays visible. A whitespace-only suffix or outer
+    frame closer stays unchanged; otherwise the clean boundary stays and the
+    remaining value masks to its terminator.
+
+    In `api_key_ows_list` mode a preserved prefix also traverses the rest of the
+    comma-OWS list, so trailing elements mask while the prefix and any later
+    redacted element survive as one-round fixed points. Every step moves
+    `start` forward, so the traversal stays linear."""
+    preserved = _strict_preserved_prefix_end(text, value_start)
+    start = value_start if preserved is None else preserved
+    if start > value_start and comma_mode == _STRICT_COMMA_API_KEY_OWS_LIST:
+        while True:
+            after_ws = _skip_hspace(text, start)
+            if after_ws >= len(text) or text[after_ws] != ",":
+                break
+            next_elem = _api_key_comma_continuation(text, after_ws)
+            if next_elem is None:
+                return None
+            if next_elem < len(text) and text[next_elem] == ",":
+                # An empty RFC 9110 list element: advance to its comma so the
+                # next element is classified on the next iteration.
+                start = next_elem
+                continue
+            next_end = _strict_preserved_prefix_end(text, next_elem)
+            if next_end is not None:
+                start = next_end
+                continue
+            end = _strict_value_end_with_mode(text, next_elem, comma_mode)
+            return _checked_api_key_list_span(text, (next_elem, end))
     if start > value_start:
-        if start < len(text) and text[start] in " \t" and not _is_strict_field_start(text, start):
-            end = _strict_bare_content_end(text, _skip_hspace(text, start), query_field)
+        if (
+            start < len(text)
+            and text[start] in " \t"
+            and not _is_strict_field_start(text, start)
+        ):
+            end = _strict_bare_content_end_with_mode(
+                text, _skip_hspace(text, start), query_field, comma_mode
+            )
         else:
-            end = _strict_value_end(text, start)
+            end = _strict_value_end_with_mode(text, start, comma_mode)
     else:
-        end = _strict_bare_content_end(text, start, query_field)
-    if all(c.isspace() for c in text[start:end]):
+        end = _strict_bare_content_end_with_mode(text, start, query_field, comma_mode)
+    if comma_mode == _STRICT_COMMA_API_KEY_OWS_LIST:
+        empty = _is_api_key_empty_span(text[start:end])
+    else:
+        empty = all(c.isspace() for c in text[start:end])
+    if empty:
         return None
     if start > value_start and start < end:
-        # Keep the clean boundary between the preserved prefix and the mask.
-        # Consuming it would glue them together, and the next chain round would
-        # no longer recognize (and would destroy) a correlation token.
+        # Keep the clean boundary between a preserved prefix and the mask.
+        # Consuming it would glue the two together, and the next chain round
+        # would no longer recognize (and would destroy) a correlation token.
         start += 1
+    if comma_mode == _STRICT_COMMA_API_KEY_OWS_LIST:
+        return _checked_api_key_list_span(text, (start, end))
     return _checked_auth_span(text, (start, end))
 
 
@@ -2625,7 +2717,9 @@ def _is_leading_closer_empty_after(text: str, pos: int) -> bool:
     return _is_strict_field_start(text, nxt)
 
 
-def _strict_bare_content_end(text: str, start: int, query_field: bool) -> int:
+def _strict_bare_content_end_with_mode(
+    text: str, start: int, query_field: bool, comma_mode: str
+) -> int:
     if start >= len(text) or text[start] in "\r\n":
         return start
     ch = text[start]
@@ -2634,8 +2728,8 @@ def _strict_bare_content_end(text: str, start: int, query_field: bool) -> int:
             return start
         closer, closed = _auth_quote_closer(text, start + 1, "quoted", ch)
         if closed and _is_auth_param_quoted_tail_boundary(text, closer + 1):
-            return _strict_value_end(text, closer + 1)
-        return _strict_value_end(text, start + 1)
+            return _strict_value_end_with_mode(text, closer + 1, comma_mode)
+        return _strict_value_end_with_mode(text, start + 1, comma_mode)
     if ch == "&":
         if (
             query_field
@@ -2644,14 +2738,14 @@ def _strict_bare_content_end(text: str, start: int, query_field: bool) -> int:
             or _is_strict_eq_field_at(text, start + 1)
         ):
             return start
-        return _strict_value_end(text, start + 1)
+        return _strict_value_end_with_mode(text, start + 1, comma_mode)
     if ch in ")]}>":
         if _is_leading_closer_empty_after(text, start + 1) or _is_strict_anchor_at(
             text, start + 1
         ):
             return start
-        return _strict_value_end(text, start + 1)
-    return _strict_value_end(text, start)
+        return _strict_value_end_with_mode(text, start + 1, comma_mode)
+    return _strict_value_end_with_mode(text, start, comma_mode)
 
 
 def _skip_python_non_eol_space(text: str, i: int) -> int:
@@ -2662,12 +2756,27 @@ def _skip_python_non_eol_space(text: str, i: int) -> int:
 
 
 def _strict_value_end(text: str, start: int) -> int:
+    """The strict lanes' original comma rule."""
+    return _strict_value_end_scan(text, start, _STRICT_COMMA_RECORD_TAIL)
+
+
+def _strict_value_end_with_mode(text: str, start: int, comma_mode: str) -> int:
+    if comma_mode == _STRICT_COMMA_RECORD_TAIL:
+        return _strict_value_end(text, start)
+    return _strict_value_end_scan(text, start, comma_mode)
+
+
+def _strict_value_end_scan(text: str, start: int, comma_mode: str) -> int:
     """The exclusive end of a bare strict header value from `start`: the
     earliest of (1) a real or literal `\\r`/`\\n` separator or end of text,
     (2) `&`, (3) an unquoted structural closer, (4) a following `name =`
     field, (5) a recognized header/key anchor or PEM `-----BEGIN ` header after
     any non-word/non-`-` separator or whitespace, or (6) a trailing `,`/`;` at
-    a record boundary. One forward walk over the value, so the scan is O(N)."""
+    a record boundary. A comma is the one character `comma_mode` changes: under
+    `record_tail` it ends the value at record punctuation, under
+    `api_key_ows_list` an RFC 9110 list separator continues into the next
+    element. Each comma is classified once and the cursor only moves forward,
+    so the scan is O(N)."""
     n = len(text)
     i = start
     while i < n:
@@ -2675,6 +2784,14 @@ def _strict_value_end(text: str, start: int) -> int:
         if ch in "\r\n" or ch in _STRICT_VALUE_STOPS:
             return i
         if ch in ",;":
+            if ch == "," and comma_mode == _STRICT_COMMA_API_KEY_OWS_LIST:
+                nxt = _api_key_comma_continuation(text, i)
+                if nxt is None:
+                    # Record punctuation: end the span without rewinding the
+                    # OWS before the comma, keeping the original geometry.
+                    return i
+                i = nxt
+                continue
             if _is_strict_record_tail(text, i + 1) or _is_strict_anchor_at(text, i + 1):
                 return i
         elif ch in " \t":
@@ -2703,6 +2820,66 @@ def _strict_value_end(text: str, start: int) -> int:
                 return i
         i += 1
     return n
+
+
+def _api_key_comma_continuation(text: str, comma_pos: int) -> int | None:
+    """The first character of the list element after the comma at `comma_pos`
+    when that comma separates two `api_key_headers` values, or `None` when the
+    comma is record punctuation.
+
+    A compact comma (no OWS after it) keeps the strict walk's fail-closed rule:
+    a record tail or an anchor on the next character ends the value. A comma
+    followed by OWS is a list separator unless the next element is a terminator
+    or a construct this lane must leave to its owning rule: a closer or quote, a
+    backslash-escaped terminator, a non-word separator glued to a header/PEM
+    anchor, a header/PEM anchor itself, or a `name=` field."""
+    n = len(text)
+    nxt = _skip_hspace(text, comma_pos + 1)
+    if _is_strict_record_tail(text, nxt) or _is_strict_anchor_at(text, nxt):
+        return None
+    if nxt == comma_pos + 1:
+        # Compact comma (zero SP/HTAB after `,`).
+        return nxt
+    if nxt >= n:
+        return None
+    ch = text[nxt]
+    if ch in ";)]}>\"'":
+        return None
+    if ch == "\\":
+        escaped = text[nxt + 1] if nxt + 1 < n else ""
+        if not escaped or escaped in "nr\r\n\"'":
+            return None
+        if escaped == "t" and _is_strict_anchor_at(text, nxt + 2):
+            return None
+        return nxt
+    if ord(ch) < 0x80 and ch not in _HEADER_LEFT_BLOCKED and ch != ",":
+        if _is_strict_anchor_at(text, nxt + 1):
+            return None
+    if _is_api_key_list_eq_field_at(text, nxt):
+        return None
+    return nxt
+
+
+def _is_api_key_list_eq_field_at(text: str, pos: int) -> bool:
+    """Whether `pos` opens a nonempty logfmt `name=value` field after
+    comma-OWS, rather than an empty or `=`/`==`-padding-shaped credential
+    element. A glued field needs an attached value (`foo=`, `YWJjZGVm=`, and
+    `k2==` fail closed), while a spaced field (`status = 200`) skips the
+    horizontal whitespace after `=` and still needs a nonempty value."""
+    parsed = _strict_field_name_and_after(text, pos)
+    if parsed is None:
+        return False
+    name, after = parsed
+    if after >= len(text) or text[after] != "=":
+        return False
+    val_start = _skip_hspace(text, after + 1) if after > pos + len(name) else after + 1
+    if val_start >= len(text):
+        return False
+    first = text[val_start]
+    if first == "\\":
+        escaped = text[val_start + 1] if val_start + 1 < len(text) else ""
+        return bool(escaped) and escaped not in "nr\r\n"
+    return not first.isspace() and first not in "=,;&)]}>"
 
 
 def _is_strict_value_boundary(text: str, at: int) -> bool:
@@ -2787,9 +2964,9 @@ def _is_strict_field_start(text: str, i: int) -> bool:
 
 def _api_key_headers_spans(text: str) -> list[tuple[int, int]]:
     """The `api_key_headers` pass's edits: the six `*api-key`/`api_key`
-    header values, each failing closed exactly like the strict lane's
-    scheme-less arm."""
-    return _header_lane_spans(text, _API_KEY_HEADER_NAMES, _strict_opaque_value)
+    header values, each bare value failing closed across its RFC 9110
+    comma-OWS list."""
+    return _header_lane_spans(text, _API_KEY_HEADER_NAMES, _api_key_opaque_value)
 
 
 def _api_key_headers_mask(text: str) -> str:

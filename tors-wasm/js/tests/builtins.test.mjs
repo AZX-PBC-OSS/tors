@@ -361,6 +361,78 @@ test("the log preset constants select what the module selects", () => {
   assert.doesNotMatch(scrubLogText(allSamples, LOG_RULES_DEFAULT), /sid=abc/);
 });
 
+test("scrubLogText masks an api_key_headers comma-OWS list element by element", () => {
+  // A bare api-key value masks across RFC 9110 comma-OWS separators, so every
+  // element of a multi-value header masks while a trailing logfmt field, an
+  // outer closer, or a following header keeps its own text.
+  const cases = [
+    // Multi-value comma-OWS lists, compact commas included.
+    ["x-api-key: k1, k2", "x-api-key: ***"],
+    ["x-api-key: k1,k2", "x-api-key: ***"],
+    ["x-api-key: k1,\tk2", "x-api-key: ***"],
+    ["x-api-key: k1, k2, k3", "x-api-key: ***"],
+    ["x-api-key=k1, k2&next=1", "x-api-key=***&next=1"],
+    // A trailing logfmt field stays outside the mask.
+    ["x-api-key: k1, k2 request_id=abc", "x-api-key: *** request_id=abc"],
+    ["x-api-key: k1, request_id=abc", "x-api-key: ***, request_id=abc"],
+    ["x-api-key: k1, status = 200", "x-api-key: ***, status = 200"],
+    // `=` and `==` padding is base64 credential material, never a field.
+    [
+      "x-api-key: YWJjZGVm==, Z2hpamts== request_id=abc",
+      "x-api-key: *** request_id=abc",
+    ],
+    ["x-api-key: k1, YWJjZGVm=", "x-api-key: ***"],
+    ["x-api-key: k1, k2==", "x-api-key: ***"],
+    // A preserved `***` or correlation token keeps traversing the list across
+    // empty elements, and only an unredacted element masks.
+    ["x-api-key: ***, k2", "x-api-key: ***, ***"],
+    ["x-api-key: ***, , k2", "x-api-key: ***, , ***"],
+    ["x-api-key: ***, , ***", "x-api-key: ***, , ***"],
+    [
+      "x-api-key: ***, , github~0123456789ab",
+      "x-api-key: ***, , github~0123456789ab",
+    ],
+    [
+      "x-api-key: github~abc1234def56, ***, k2",
+      "x-api-key: github~abc1234def56, ***, ***",
+    ],
+    // A value made only of commas and whitespace keeps its own text instead of
+    // fabricating a mask.
+    ["x-api-key: ,", "x-api-key: ,"],
+    ["x-api-key: , , ", "x-api-key: , , "],
+    ["x-api-key: , request_id=abc", "x-api-key: , request_id=abc"],
+    // Boundaries: an outer closer, a following header, and ordinary prose after
+    // a bare header name.
+    ["(x-api-key: k1, k2)", "(x-api-key: ***)"],
+    ["x-api-key: k1, Cookie: sid=1", "x-api-key: ***, Cookie: sid=1"],
+    ["x-api-key missing, retrying", "x-api-key missing, retrying"],
+  ];
+  for (const [text, expected] of cases) {
+    assert.equal(scrubLogText(text, ["api_key_headers"]), expected, text);
+    // One call is the fixed point, so a later pass over the output changes nothing.
+    assert.equal(scrubLogText(expected, ["api_key_headers"]), expected, expected);
+  }
+
+  // The lane is opt-in: the default chain leaves the whole list alone, while
+  // `all` and the rule's own name mask it.
+  const list = "x-api-key: k1, k2 request_id=abc";
+  assert.equal(scrubLogText(list), list);
+  assert.equal(scrubLogText(list, LOG_RULES_DEFAULT), list);
+  assert.equal(scrubLogText(list, "all"), "x-api-key: *** request_id=abc");
+  assert.equal(scrubLogText(list, LOG_RULES_ALL), "x-api-key: *** request_id=abc");
+
+  // `auth_headers_strict` keeps its own comma rule byte for byte.
+  assert.equal(
+    scrubLogText("Authorization: Bearer k1, k2", ["auth_headers_strict"]),
+    "Authorization: Bearer ***, k2",
+  );
+  assert.equal(
+    scrubLogText("Authorization: CustomScheme k1, k2", ["auth_headers_strict"]),
+    "Authorization: ***, k2",
+  );
+  assert.equal(scrubLogText("Authorization: ,,", ["auth_headers_strict"]), "Authorization: ***,");
+});
+
 test("the all preset composes the opt-in lanes with the default chain", () => {
   // One assembled payload through the package boundary: a passwordless
   // authority, an escaped DETAIL run, a framed Authorization header, a bare

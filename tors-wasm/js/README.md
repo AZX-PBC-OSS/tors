@@ -67,6 +67,34 @@ scrubLogText("fetch postgres://worker@db:5432/p", ["uri_userinfo_passwordless"])
 // "fetch postgres://***@db:5432/p"
 ```
 
+`api_key_headers` also masks across RFC 9110 comma-OWS list separators (a comma
+followed by a space or tab), so the credential elements of a multi-value header
+mask together, and a preserved `***` or correlation token keeps traversing the
+list:
+
+```ts
+scrubLogText("x-api-key: k1, k2", ["api_key_headers"]);
+// "x-api-key: ***"
+scrubLogText("x-api-key: k1, k2 request_id=abc", ["api_key_headers"]);
+// "x-api-key: *** request_id=abc"
+scrubLogText("x-api-key: ***, k2", ["api_key_headers"]);
+// "x-api-key: ***, ***"
+scrubLogText("x-api-key: k1, Cookie: sid=1", ["api_key_headers"]);
+// "x-api-key: ***, Cookie: sid=1"
+```
+
+Trailing whitespace-delimited logfmt fields, recognized header and PEM anchors,
+query fields, and outer closers stay outside the mask, and a value made only of
+commas and whitespace keeps its own text instead of fabricating a `***`.
+`auth_headers_strict` and `LOG_RULES_DEFAULT` are unchanged. Its disclosed
+residuals: after an explicit header separator, ordinary prose following `, `
+is credential material (`x-api-key: missing, retrying` becomes `x-api-key: ***`),
+and a nonempty generic `name=value` element after comma-OWS counts as a
+trailing field (`x-api-key: k1, k2=pad` becomes `x-api-key: ***, k2=pad`),
+whitespace that is not RFC 9110 OWS ends the list, and a separately quoted or
+closer-led suffix stays outside the mask (`x-api-key: k1, "k2"` becomes
+`x-api-key: ***, "k2"`).
+
 Each scrubber takes a trailing options bag bounding its input, with the compiled
 redactor's own limit vocabulary: `maxInputChars` counts Unicode scalar values on the
 caller's own string before anything crosses the WASM boundary, `onLimitExceeded: "throw"`

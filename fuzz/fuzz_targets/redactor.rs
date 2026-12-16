@@ -48,7 +48,9 @@
 //!
 //! Fixed cells run each iteration as well: the **assembled preset pipeline**
 //! (one literal rule beside all seven namespace presets in one redactor), the
-//! **non-retriggering idempotence** lane, the checked `max_spans` budget (the
+//! **non-retriggering idempotence** lane, the **api-key list boundary** lane
+//! (every RFC 9110 comma-OWS element masks and the logfmt field behind the list
+//! stays, both alone and in `log:all`), the checked `max_spans` budget (the
 //! exact count succeeds, one below it errors; never a silent truncation), the
 //! key-matcher agreement above, and the **input-cap** lane (the exact scalar
 //! count accepts, one fewer refuses under both policies,
@@ -972,6 +974,62 @@ fn check_idempotence() {
     assert_idempotent(&placeholder, "a sk-abc12345 b");
 }
 
+/// The compiled api-key header lane masks every element of an RFC 9110
+/// comma-OWS list and keeps the whitespace-delimited logfmt field behind the
+/// list, both alone and in the published `log:all` preset; its own masked
+/// output never re-fires.
+fn check_api_key_list_boundaries() {
+    let secret = "sk-live-9f8e7d6c5b4a";
+    for builtin in ["log:api_key_headers", "log:all"] {
+        let spec = rule(
+            "keys",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse(builtin).expect("a known builtin"),
+            },
+        );
+        let redactor = CompiledRedactor::compile(vec![spec], None, None).expect("compiles");
+        for text in [
+            // An ordinary list: every element masks, the trailing field stays.
+            format!("x-api-key: k1, {secret}, {secret} request_id=abc"),
+            // Empty elements and an already-redacted prefix stay; the
+            // unredacted element masks.
+            format!("x-api-key: ***, , {secret} request_id=abc"),
+            // A compact second comma keeps the list inside one span.
+            format!("x-api-key: k1,, {secret} request_id=abc"),
+            // A padding-shaped element is credential material, not a field.
+            format!("x-api-key: k1, YWJjZGVm==, {secret} request_id=abc"),
+            // The `=` frame stops its value at `&`, and the list continues.
+            format!("x_api_key={secret}, {secret}&next=1 request_id=abc"),
+        ] {
+            let out = redactor.scrub(&text).expect("no budget set").into_owned();
+            assert!(
+                !out.contains(secret),
+                "a list element survived the compiled scrub: builtin={builtin} text={text:?} out={out:?}"
+            );
+            assert!(
+                out.contains("request_id=abc"),
+                "the compiled list scrub consumed the trailing logfmt field: builtin={builtin} text={text:?} out={out:?}"
+            );
+            let report = redactor.scrub_report(&text).expect("no budget set");
+            assert_eq!(
+                report.text, out,
+                "the report's text is not the scrub's: builtin={builtin} text={text:?}"
+            );
+            assert!(
+                !report.spans.is_empty(),
+                "a masked list reported no spans: builtin={builtin} text={text:?}"
+            );
+            assert!(
+                redactor
+                    .find_spans(&out, true)
+                    .expect("no budget set")
+                    .is_empty(),
+                "the masked list re-fired on its own output: builtin={builtin} out={out:?}"
+            );
+        }
+    }
+}
+
 /// The assembled pipeline: one literal rule beside all seven namespace presets
 /// in a single compiled redactor, over text carrying a shape from every family.
 /// The generated pairs exercise the kinds one at a time; this cell runs the
@@ -1296,6 +1354,7 @@ fuzz_target!(|case: Case| {
 
     check_max_spans();
     check_idempotence();
+    check_api_key_list_boundaries();
     check_combined_presets();
     check_key_matcher(&case.keys);
     check_input_limits(case.text.as_str(), || vec![build(&case.first, 0)]);

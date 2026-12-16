@@ -39,7 +39,17 @@ how non-canonical port spellings behave across `uri_userinfo`,
 ambiguities, and the percent-encoding remedy. Behaviour those entries document
 (including fail-closed whole masks and per-lane non-firing shapes) is expected
 behaviour, not a vulnerability; under-redaction outside the disclosed
-boundaries is in scope.
+boundaries is in scope. The `api_key_headers` lane's RFC 9110 comma-OWS
+handling belongs to the same disclosed grammar: a bare value masks across a
+comma followed by SP or HTAB, empty list elements and `=`/`==`-padding-shaped
+elements mask with it, and trailing whitespace-delimited logfmt fields,
+recognized header and PEM anchors, query fields, and outer closers stay outside
+the mask. Its residuals are disclosed in `docs/api.md` rather than guessed at:
+ordinary prose after an explicit header separator and a `, ` separator masks
+as credential material, a nonempty generic `name=value` element after
+comma-OWS is preserved as a trailing field, whitespace that is not RFC 9110
+OWS ends the list, and a separately quoted or closer-led suffix stays outside
+the mask. `auth_headers_strict` and `LOG_RULES_DEFAULT` are unchanged.
 
 When reporting, include:
 

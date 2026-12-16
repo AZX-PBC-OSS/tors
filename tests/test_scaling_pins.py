@@ -21,7 +21,10 @@ Every shape below targets a known superlinear risk class: PEM-flood
 and escape-dense scrub_pii inputs, separator-heavy chunk_hierarchical
 hierarchies, traceback-shaped scrub_log_text corpora (the parity
 suite's ``test_scrub_userinfo_fail_chain_wall_stays_linear`` covers
-the userinfo fail-chain; this adds the DETAIL/traceback shape), deep
+the userinfo fail-chain; this adds the DETAIL/traceback shape), the
+api_key_headers comma-OWS list floods (one growing header value, where a
+per-comma lookahead to line end or a preserved-prefix walk restarted from
+the value start would be quadratic in the element count), deep
 and wide repair_json schemas,
 match-dense replace_many inputs, deeply-nested and backtick-heavy
 documents HTML, and the retrieval trio at their documented cost
@@ -36,6 +39,7 @@ a reason to expose per-PR legs to scheduler noise.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 
 import pytest
 
@@ -650,6 +654,107 @@ class TestScrubLogTextExtendedRulesScaling:
                 label=label,
                 unit="ms CPU",
             )
+
+
+# --- scrub_log_text: api_key_headers comma-OWS list floods --------------------------
+#
+# The list classifier walks one header value's comma-separated elements, so the
+# adversarial input is a SINGLE line whose element count grows with the size:
+# a per-comma lookahead to the end of the line, or a preserved-prefix traversal
+# restarted from the value start on every empty element, costs O(elements) for
+# every element and trips the 4x pair. Many short rows would hide that class,
+# because the work inside one row stays bounded however the cursor regresses.
+
+_API_KEY_LIST_RULES = ["api_key_headers"]
+_API_KEY_LIST_SMALL_ELEMENTS = 80_000
+_API_KEY_LIST_LARGE_ELEMENTS = 4 * _API_KEY_LIST_SMALL_ELEMENTS
+
+
+def _assert_list_exact_then_linear(
+    build: Callable[[int], str],
+    expected: Callable[[int], str],
+    *,
+    label: str,
+) -> None:
+    """Pin the exact scrub output at both sizes, then the 4x growth ratio.
+
+    The exact-output pins run before the timing check, so a regression that
+    stops masking the list fails on the expected text instead of passing the
+    ratio gate vacuously by doing no work."""
+    small_text = build(_API_KEY_LIST_SMALL_ELEMENTS)
+    large_text = build(_API_KEY_LIST_LARGE_ELEMENTS)
+    assert tors.scrub_log_text(small_text, _API_KEY_LIST_RULES) == expected(
+        _API_KEY_LIST_SMALL_ELEMENTS
+    )
+    assert tors.scrub_log_text(large_text, _API_KEY_LIST_RULES) == expected(
+        _API_KEY_LIST_LARGE_ELEMENTS
+    )
+    _assert_linear_pair(
+        lambda: tors.scrub_log_text(small_text, _API_KEY_LIST_RULES),
+        lambda: tors.scrub_log_text(large_text, _API_KEY_LIST_RULES),
+        factor=4,
+        label=label,
+    )
+
+
+class TestApiKeyHeaderListScaling:
+    @pytest.mark.timing
+    def test_a_comma_ows_list_flood_stays_linear(self) -> None:
+        """An ordinary `, ` list flood, 80k -> 320k elements (4x): measured
+        1.2ms -> 4.9ms, ratio 4.0 (2.0x per doubling, inside the shared 3.0x
+        gate). Each comma is classified once from where the cursor already
+        sits; a classification that looked ahead to the end of the line per
+        comma measures ~4x per doubling and trips the gate."""
+        _assert_list_exact_then_linear(
+            lambda count: "x-api-key: " + ", ".join(["k1"] * count),
+            lambda _count: "x-api-key: ***",
+            label="the comma-OWS list flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_an_empty_element_and_compact_comma_flood_stays_linear(self) -> None:
+        """A mixed `, ,, ` separator flood, 80k -> 320k elements (4x): measured
+        2.4ms -> 9.7ms, ratio 4.0 (2.0x per doubling). The compact comma keeps
+        its fail-closed rule and the OWS comma continues past the empty
+        element, both on the same forward walk. One classifier call per comma,
+        so the pair stays inside the shared growth gate; a rescan of the
+        remaining list per empty element trips it."""
+        _assert_list_exact_then_linear(
+            lambda count: "x-api-key: " + ", ,, ".join(["k1"] * count),
+            lambda _count: "x-api-key: ***",
+            label="the empty-element and compact-comma list flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_preserved_prefix_and_empty_element_flood_stays_linear(self) -> None:
+        """A redacted prefix followed by 80k -> 320k empty elements (4x):
+        measured 1.3ms -> 5.2ms, ratio 4.0 (2.0x per doubling). The
+        preserved-prefix traversal advances one empty element at a time to the
+        unredacted suffix, so the pair grows with the element count instead of
+        rescanning from the value start. Restarting that traversal per empty
+        element is quadratic in one line and trips the shared gate."""
+        _assert_list_exact_then_linear(
+            lambda count: "x-api-key: ***" + ", " * count + "k2",
+            lambda count: "x-api-key: ***" + ", " * count + "***",
+            label="the preserved-prefix and empty-element list flood pin",
+        )
+
+    @pytest.mark.timing
+    def test_a_padding_shaped_element_flood_stays_linear(self) -> None:
+        """Alternating `foo=` and `YWJjZGVm==` elements, 80k -> 320k (4x):
+        measured 3.6ms -> 14.0ms, ratio 3.9 (2.0x per doubling). Every candidate
+        fails the logfmt-field test because its value is empty or starts with
+        the padding `=`, so all of it stays credential material. The field test
+        walks only its own element; one that walked to the end of the line per
+        candidate trips the shared gate."""
+        _assert_list_exact_then_linear(
+            lambda count: "x-api-key: k1, "
+            + ", ".join(
+                "YWJjZGVm==" if index % 2 else "foo=" for index in range(count)
+            ),
+            lambda _count: "x-api-key: ***",
+            label="the padding-shaped list element flood pin",
+        )
 
 
 # --- repair_json: deep + wide schemas ----------------------------------------------

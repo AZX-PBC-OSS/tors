@@ -2160,6 +2160,113 @@ def _auth_extended_texts(draw: st.DrawFn) -> str:
     return f"{first}{joiner}{second}"
 
 
+#: The list-element shapes the `api_key_headers` comma classifier separates:
+#: credentials, empty elements, base64 padding shapes, logfmt fields (glued,
+#: spaced, and empty), already-redacted prefixes, header and PEM anchors,
+#: closers, quoted suffixes, and non-OWS whitespace.
+_API_KEY_LIST_ELEMENTS: st.SearchStrategy[str] = st.sampled_from(
+    [
+        "k1",
+        "secret-token",
+        "sk-live-1",
+        "***",
+        "github~0123456789ab",
+        "AKIA~d46f248e6407",
+        "openai~0123456789ab",
+        "YWJjZGVm=",
+        "YWJjZGVm==",
+        "k2==",
+        "id=1",
+        "foo=",
+        "status = 200",
+        "status = ",
+        "request_id=abc",
+        "empty= next=1",
+        "k2=pad",
+        'msg="ok"',
+        r'msg=\"ok\"',
+        "k2",
+        "",
+        " ",
+        "Cookie: sid=1",
+        "Authorization: Bearer tok",
+        "x-api-key: k2",
+        "-----BEGIN PRIVATE KEY-----",
+        ")",
+        "]",
+        "}",
+        ">",
+        '"k2"',
+        "'k2'",
+        r'\"k2\"',
+        r"\'k2\'",
+        r"\nk2",
+        r"\tk2",
+        "\u00a0k2",
+        ";next=1",
+    ]
+)
+
+#: The separators between list elements: compact and OWS commas (including
+#: empty-element spellings), pre-comma OWS, and a non-list separator.
+_API_KEY_LIST_SEPARATORS: st.SearchStrategy[str] = st.sampled_from(
+    [",", ", ", ",  ", " ,", ",,", ", ,", ",\t", ", \t", "; ", " "]
+)
+
+
+@st.composite
+def _api_key_list_texts(draw: st.DrawFn) -> str:
+    """Structured generator for the `api_key_headers` comma-OWS differential:
+    one of the six header spellings, in a bare, `=`-delimited, quoted, or
+    wrapper-quoted frame, holding a comma-separated list of the element shapes
+    the classifier must separate, inside a record that carries a trailing
+    field. Element and separator order is free, so empty elements and
+    pre-comma OWS appear in every position."""
+    elements = draw(st.lists(_API_KEY_LIST_ELEMENTS, min_size=1, max_size=4))
+    parts: list[str] = []
+    for index, element in enumerate(elements):
+        if index:
+            parts.append(draw(_API_KEY_LIST_SEPARATORS))
+        parts.append(element)
+    value = "".join(parts)
+    header = draw(
+        st.sampled_from(
+            [
+                "x-goog-api-key",
+                "x_goog_api_key",
+                "x-api-key",
+                "X-API-KEY",
+                "x_api_key",
+                "api-key",
+                "api_key",
+            ]
+        )
+    )
+    frame = draw(st.sampled_from(["bare", "eq", "quoted", "wrapper"]))
+    tail = draw(
+        st.sampled_from(
+            [
+                "",
+                " request_id=abc",
+                "&next=1",
+                "\nNext: ok",
+                r"\nHost: example",
+                ' ", "status": 401}',
+                ")",
+                " ;next=1",
+            ]
+        )
+    )
+    if frame == "quoted":
+        return f'{header}: "{value}"{tail}'
+    if frame == "wrapper":
+        return f"curl -H '{header}: {value}'{tail}"
+    if frame == "eq":
+        return f"{header}={value}{tail}"
+    lead = draw(st.sampled_from(["", "curl -H ", '{"msg": "']))
+    return f"{lead}{header}: {value}{tail}"
+
+
 class TestHypothesisDifferential:
     @given(_ASCII_ALPHABET)
     @settings(max_examples=250, deadline=None)
@@ -2235,6 +2342,40 @@ class TestHypothesisDifferential:
             ["bare_bearer", "jwt_tokens"],
         ):
             assert tors.scrub_log_text(text, rules) == reference_scrub_log_text(text, rules)
+            _assert_one_round_parity(text, rules)
+        assert tors.scrub_log_text(text) == reference_scrub_log_text(text)
+
+    @example(text="x-api-key: k1, k2 request_id=abc")
+    @example(text="x-api-key: k1,, request_id=abc")
+    @example(text="x-api-key: ***, , k2")
+    @example(text="x-api-key: ***, , request_id=abc")
+    @example(text="x-api-key: ,")
+    @example(text="x-api-key: , , request_id=abc")
+    @example(text="x-api-key: k1,\u00a0k2")
+    @example(text="x-api-key: k1, YWJjZGVm== request_id=abc")
+    @example(text='x-api-key: k1, status = 200')
+    @given(_api_key_list_texts())
+    @settings(max_examples=250, deadline=None)
+    def test_api_key_comma_ows_list_piece_composite_alphabet(self, text: str) -> None:
+        # The comma-OWS list classifier is this lane's own grammar, so its
+        # accepting, empty-element, padding-shaped, and fail-closed branches run
+        # against the oracle in one lane alone, on the strict header lane whose
+        # value walk it must leave byte-identical, and beside the lanes that
+        # share its anchors (`cookie_headers`, the published `"all"` preset).
+        for rules in (
+            ["api_key_headers"],
+            ["auth_headers_strict"],
+            ["api_key_headers", "auth_headers_strict"],
+            ["cookie_headers", "api_key_headers"],
+            LOG_RULES_ALL,
+        ):
+            masked = tors.scrub_log_text(text, rules)
+            assert masked == reference_scrub_log_text(text, rules), (
+                f"rules={rules} text={_preview_text(text)!r}"
+            )
+            assert tors.scrub_log_text(masked, rules) == masked, (
+                f"rules={rules} text={_preview_text(text)!r}"
+            )
             _assert_one_round_parity(text, rules)
         assert tors.scrub_log_text(text) == reference_scrub_log_text(text)
 

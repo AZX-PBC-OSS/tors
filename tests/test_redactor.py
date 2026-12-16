@@ -966,6 +966,40 @@ def test_a_builtin_preset_counts_once_against_the_rule_budget() -> None:
         )
 
 
+@pytest.mark.parametrize("spec", ["log:api_key_headers", "log:all"])
+@pytest.mark.parametrize(
+    ("text", "expected", "spans"),
+    [
+        # A whole comma-OWS list is one credential, so the trailing logfmt
+        # field survives one span.
+        ("x-api-key: k1, k2 request_id=abc", "x-api-key: *** request_id=abc", [(11, 17)]),
+        # An empty element and an already-redacted prefix stay, and only the
+        # unredacted element masks.
+        ("x-api-key: ***, , k2", "x-api-key: ***, , ***", [(18, 20)]),
+        # A compact second comma keeps the original pre-comma span geometry.
+        ("x-api-key: k1, , request_id=abc", "x-api-key: ***, request_id=abc", [(11, 15)]),
+    ],
+)
+def test_a_compiled_api_key_lane_masks_a_comma_ows_list(
+    spec: str, text: str, expected: str, spans: list[tuple[int, int]]
+) -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("keys", spec)])
+    reported = [
+        {"start": start, "end": end, "rule": "keys", "label": "keys"}
+        for start, end in spans
+    ]
+    assert redactor.scrub(text) == expected
+    assert redactor.find_spans(text) == reported
+    assert redactor.scrub_report(text) == {
+        "text": expected,
+        "counts": {"keys": len(spans)},
+        "spans": reported,
+    }
+    # The compiled lane leaves its own output alone, so a second pass is a no-op.
+    assert redactor.scrub(expected) == expected
+    assert redactor.find_spans(expected) == []
+
+
 def test_the_strict_and_api_key_lanes_expose_independent_allowlists() -> None:
     # Each new lane is its own `log:` builtin over its own scanner, so a caller
     # can exempt one header value without exempting a neighbouring one.

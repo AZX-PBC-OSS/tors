@@ -287,6 +287,93 @@ fn builtin_presets_select_a_whole_family_as_one_rule() {
 }
 
 #[test]
+fn a_compiled_log_api_key_lane_masks_a_comma_ows_list() {
+    // Both the named lane and the `log:all` preset run the same scanner in the
+    // compiled single pass: a whole comma-OWS list is one credential span,
+    // preserved prefixes traverse empty elements, and compact commas keep the
+    // original pre-comma span geometry.
+    for spec in ["log:api_key_headers", "log:all"] {
+        let redactor = compiled(json!({"rules": [{
+            "kind": "builtin", "name": "keys", "builtin": spec, "label": "api key"
+        }]}));
+        for (text, expected, masked) in [
+            (
+                "x-api-key: k1, k2 request_id=abc",
+                "x-api-key: *** request_id=abc",
+                "k1, k2",
+            ),
+            ("x-api-key: ***, , k2", "x-api-key: ***, , ***", "k2"),
+            (
+                "x-api-key: k1,, request_id=abc",
+                "x-api-key: ***, request_id=abc",
+                "k1,",
+            ),
+            (
+                "x-api-key: k1, , request_id=abc",
+                "x-api-key: ***, request_id=abc",
+                "k1, ",
+            ),
+            // An astral scalar before the header occupies two UTF-16 units, so
+            // slicing with the reported offsets recovers the list it replaced.
+            (
+                "\u{1f510} x-api-key: k1, k2 request_id=abc",
+                "\u{1f510} x-api-key: *** request_id=abc",
+                "k1, k2",
+            ),
+        ] {
+            assert_eq!(
+                redactor.scrub(text).expect("a scan"),
+                expected,
+                "{spec} {text:?}"
+            );
+            let report = parse_json(&redactor.scrub_report_json(text).expect("a report"));
+            assert_eq!(report["text"], expected, "{spec} {text:?}");
+            assert_eq!(report["counts"], json!({"keys": 1}), "{spec} {text:?}");
+            let reported = spans(&report);
+            assert_eq!(reported.len(), 1, "{spec} {text:?}");
+            let (start, end, rule) = &reported[0];
+            assert_eq!(rule, "keys", "{spec} {text:?}");
+            assert_eq!(report["spans"][0]["label"], "api key", "{spec} {text:?}");
+            assert_eq!(js_slice(text, *start, *end), masked, "{spec} {text:?}");
+            assert_eq!(
+                spans(&parse_json(
+                    &redactor.find_spans_json(text, true).expect("a scan")
+                )),
+                reported,
+                "{spec} {text:?} reports the same span list"
+            );
+            // The compiled lane leaves its own output alone, so a second pass
+            // finds nothing to mask.
+            assert_eq!(
+                redactor.scrub(expected).expect("a scan"),
+                expected,
+                "{spec}"
+            );
+            assert!(
+                spans(&parse_json(
+                    &redactor.find_spans_json(expected, true).expect("a scan")
+                ))
+                .is_empty(),
+                "{spec} {expected:?} is a fixed point"
+            );
+        }
+    }
+
+    // The lane is opt-in on the compiled surface too.
+    let default = compiled(json!({"rules": [
+        {"kind": "builtin", "name": "keys", "builtin": "log:default"}
+    ]}));
+    let list = "x-api-key: k1, k2 request_id=abc";
+    assert_eq!(default.scrub(list).expect("a scan"), list);
+    assert!(
+        spans(&parse_json(
+            &default.find_spans_json(list, true).expect("a scan")
+        ))
+        .is_empty()
+    );
+}
+
+#[test]
 fn kv_explicit_empty_name_lists_do_not_become_defaults() {
     let text = "/token=abc";
     let rule = |anchors: Value| {
