@@ -193,14 +193,14 @@ use pdf_oxide::{AnnotationSubtype, LinkAction};
 
 // Public: the classification options and the column-layout evidence live in
 // the engine-decoupled [`pdf_page_analysis_impl`] core (plain ratios, word
-// strings, and render-space span geometry only), and this module is their one
+// strings, and unrotated span geometry only), and this module is their one
 // public path.
 pub use crate::pdf_page_analysis_impl::{ClassifyOptions, ColumnLayout, InvisibleTextPolicy};
 use crate::pdf_page_analysis_impl::{
     PageAnalysis, PdfPageFrame, SpanInput, TextQualityEvidence, UpstreamWordSignals,
     analyze_page_spans, drawn_raster_recovers_empty_page, has_invisible_text_sidecar_ratio,
     invisible_text_masks_scanned_page, render_paragraph_page_text, render_visual_page_text,
-    ungated_fragmentation_falsely_scanned,
+    rotate_box_forward, ungated_fragmentation_falsely_scanned,
 };
 
 /// One `pdf_extract` result: the per-page plain text and the whole-document
@@ -4201,30 +4201,6 @@ pub struct AnalyzedPageLayout {
     pub visual_order: Option<Vec<usize>>,
 }
 
-/// The forward rotation transform (step 2 alone): a frame-relative box
-/// `(x, y, w, h)` in a frame of extents `(w, h)` (the visible box's),
-/// rotated by the page's declared rotation `r` (clockwise, the render's
-/// own turn), into the rotated frame. `0` = identity (NO y-flip: the
-/// engine's box is y-up baseline-origin, and rotation 0 is the verbatim
-/// identity); `90` → `(y, W−x−w, h, w)`; `180` → `(W−x−w, H−y−h, w, h)`;
-/// `270` → `(H−y−h, x, h, w)`. Split from [`map_box_forward`] so the
-/// composition property (r then 360−r ≡ identity, the second application
-/// in the rotated frame's own swapped extents) is testable at box level.
-fn rotate_box_forward(
-    b: (f32, f32, f32, f32),
-    frame: (f32, f32),
-    rotation: i32,
-) -> (f32, f32, f32, f32) {
-    let (x, y, w, h) = b;
-    let (fw, fh) = frame;
-    match rotation {
-        90 => (y, fw - x - w, h, w),
-        180 => (fw - x - w, fh - y - h, w, h),
-        270 => (fh - y - h, x, h, w),
-        _ => (x, y, w, h),
-    }
-}
-
 /// The full forward rule (translate then rotate): a RAW y-up box
 /// `(x, y, w, h)` in absolute user space, the page's visible-box corners
 /// `(cx0, cy0, cx1, cy1)` (the `get_page_visible_box` output — fetched
@@ -4346,17 +4322,27 @@ impl RenderFrame {
         map_box_forward(raw, self.visible, self.rotation)
     }
 
+    /// A span's own box in raw user space, y-up and **unrotated**: `(x, y, L,
+    /// H)` with `L` the advance along the run's writing axis, `H` the font
+    /// size, and the box's bottom edge on the glyph baseline. Spans the engine
+    /// already mapped into the displayed frame are inverse-mapped back first,
+    /// so this is the one intermediate every span-derived surface starts from:
+    /// [`Self::span_bbox`] turns it into the display, and the column analysis
+    /// applies the run's own content rotation and the page's rotation itself.
+    fn raw_span_bbox(&self, span: &pdf_oxide::layout::TextSpan) -> (f32, f32, f32, f32) {
+        let raw = (span.bbox.x, span.bbox.y, span.bbox.width, span.bbox.height);
+        if self.rotation != 0 && span.page_rotation_applied == self.rotation {
+            unmap_engine_box(raw, self.media, self.rotation)
+        } else {
+            raw
+        }
+    }
+
     /// A span's own box as it appears in the page's render space. Spans the
     /// engine already mapped are inverse-mapped to raw user space first, so
     /// every box then rides the one forward rule.
     fn span_bbox(&self, span: &pdf_oxide::layout::TextSpan) -> (f32, f32, f32, f32) {
-        let raw = (span.bbox.x, span.bbox.y, span.bbox.width, span.bbox.height);
-        let raw = if self.rotation != 0 && span.page_rotation_applied == self.rotation {
-            unmap_engine_box(raw, self.media, self.rotation)
-        } else {
-            raw
-        };
-        self.bbox(raw)
+        self.bbox(self.raw_span_bbox(span))
     }
 
     /// Whether a line's words are all in the engine's already-mapped frame:
@@ -4370,24 +4356,32 @@ impl RenderFrame {
     }
 }
 
-/// The engine's render-space spans as the analysis needs them: the same frame,
-/// the same order, no engine type past the seam.
+/// The engine's spans as the analysis needs them: the same order, each box
+/// translated once into visible-box space and left unrotated, and no engine type
+/// past the seam.
 fn span_inputs<'a>(
     frame: &RenderFrame,
     spans: &'a [pdf_oxide::layout::TextSpan],
 ) -> Vec<SpanInput<'a>> {
+    // The one translation: the visible box's origin is the frame's origin, so
+    // every later box is visible-relative and no surface re-adds it.
+    let (cx0, cy0, _, _) = frame.visible;
     spans
         .iter()
-        .map(|span| SpanInput {
-            text: &span.text,
-            font_name: &span.font_name,
-            bbox: frame.span_bbox(span),
-            font_size: span.font_size,
-            is_bold: span.font_weight.is_bold(),
-            is_italic: span.is_italic,
-            rotation_degrees: span.rotation_degrees,
-            is_furniture: is_layout_artifact(span.artifact_type.as_ref()),
-            wmode: span.wmode,
+        .map(|span| {
+            let (x, y, width, height) = frame.raw_span_bbox(span);
+            SpanInput {
+                text: &span.text,
+                font_name: &span.font_name,
+                bbox: (x - cx0, y - cy0, width, height),
+                font_size: span.font_size,
+                is_bold: span.font_weight.is_bold(),
+                is_italic: span.is_italic,
+                rotation_degrees: span.rotation_degrees,
+                is_mirrored: span.mirrored,
+                is_furniture: is_layout_artifact(span.artifact_type.as_ref()),
+                wmode: span.wmode,
+            }
         })
         .collect()
 }
@@ -4422,12 +4416,20 @@ fn is_layout_artifact(artifact_type: Option<&ArtifactType>) -> bool {
     }
 }
 
-/// The page frame in the same render space [`span_inputs`] normalizes into.
+/// The page frame in the same space [`span_inputs`] normalizes into: the
+/// unrotated visible extent at the origin, and the page's declared rotation,
+/// which the analysis applies itself.
 fn detector_frame(frame: &RenderFrame) -> PdfPageFrame {
     PdfPageFrame {
-        // `span_bbox` translates the visible origin away; give the detector the
-        // frame in that same render space rather than raw user space.
-        visible: (0.0, 0.0, frame.geometry.width_pt, frame.geometry.height_pt),
+        // `span_inputs` translates the visible origin away and leaves the runs
+        // unrotated; give the detector the extent in that same space, not the
+        // already-rotated page box.
+        visible: (
+            0.0,
+            0.0,
+            frame.visible.2 - frame.visible.0,
+            frame.visible.3 - frame.visible.1,
+        ),
         rotation: frame.rotation,
     }
 }
@@ -17878,7 +17880,8 @@ mod tests {
 
     #[test]
     fn a_page_the_detector_cannot_reason_about_reports_no_analysis() {
-        // A rotated page: its spans live in a frame the detector declines.
+        // Sideways two-column prose: a quarter turn leaves its gutter with no
+        // render-X position to publish, so the page keeps the engine's own order.
         let rotated = page_layout_with_analysis(
             layout_pdf(&two_column_content(), "/Rotate 90"),
             None,
@@ -18160,8 +18163,8 @@ mod tests {
 
     #[test]
     fn visual_layout_falls_back_to_raw_on_a_page_without_a_layout() {
-        // A rotated page: the detector declines the frame, so the reading-order
-        // answers are the engine's own text, byte for byte.
+        // Sideways two-column prose has no render-X gutter to publish, so the
+        // reading-order answers are the engine's own text, byte for byte.
         let rotated = layout_pdf(&two_column_content(), "/Rotate 90");
         let raw = page_text(rotated.clone(), None, None).unwrap();
         for options in [visual(), paragraphs()] {
@@ -18506,40 +18509,48 @@ mod tests {
         );
     }
 
-    /// An undeclared recurring rotated `Page N` run in the top margin band
-    /// earns the ambiguous `Pagination(Other)` stamp on page 2, so keeping
-    /// `Pagination(Other)` in the body makes both pages decline consistently at
-    /// the upright gate (`columns.is_none()`, `visual == raw`). The identical
-    /// geometry declared as `/Artifact << /Type /Pagination /Subtype /Header >>`
-    /// is classified as furniture and skipped at the upright gate, so both
-    /// pages still analyze as a single column.
+    /// A folio in the top margin band, drawn sideways, over a twelve-row body.
+    /// The `folio` argument is the text-matrix line that draws it, so the same
+    /// fixture can put it above the body or inside it.
+    fn folio_pages(declared: bool, folio: fn(usize) -> String) -> Vec<u8> {
+        let content: Vec<String> = (0..2)
+            .map(|page| {
+                let rotated = folio(page);
+                let mut stream = if declared {
+                    format!(
+                        "/Artifact << /Type /Pagination /Subtype /Header >> BDC\n{rotated}\nEMC\n"
+                    )
+                } else {
+                    format!("{rotated}\n")
+                };
+                for row in 0..12 {
+                    stream.push_str(&format!(
+                        "BT /F1 10 Tf 72 {} Td (body line {row} of the quarterly report) Tj ET\n",
+                        660 - 12 * row
+                    ));
+                }
+                stream
+            })
+            .collect();
+        layout_pages_pdf(&content)
+    }
+
+    /// An undeclared recurring `Page N` run in the top margin band earns the
+    /// ambiguous `Pagination(Other)` stamp on page 2. Drawn at 45 degrees it is
+    /// not cardinal text, so keeping it in the body makes both pages decline
+    /// consistently (`columns.is_none()`, `visual == raw`). The identical
+    /// geometry declared as a `/Subtype /Header` artifact is furniture, which the
+    /// detector passes over, so both pages still analyze as a single column.
     #[test]
-    fn undeclared_rotated_running_folio_declines_both_pages_while_declared_header_analyzes() {
-        let rotated_pages = |declared: bool| {
-            let content: Vec<String> = (0..2)
-                .map(|page| {
-                    let rotated =
-                        format!("BT /F1 10 Tf 0 1 -1 0 300 700 Tm (Page {}) Tj ET", page + 1);
-                    let mut stream = if declared {
-                        format!(
-                            "/Artifact << /Type /Pagination /Subtype /Header >> BDC\n{rotated}\nEMC\n"
-                        )
-                    } else {
-                        format!("{rotated}\n")
-                    };
-                    for row in 0..12 {
-                        stream.push_str(&format!(
-                            "BT /F1 10 Tf 72 {} Td (body line {row} of the quarterly report) Tj ET\n",
-                            660 - 12 * row
-                        ));
-                    }
-                    stream
-                })
-                .collect();
-            layout_pages_pdf(&content)
+    fn non_cardinal_running_folio_declines_both_pages_while_declared_header_analyzes() {
+        let skewed = |page: usize| {
+            format!(
+                "BT /F1 10 Tf 0.7071 0.7071 -0.7071 0.7071 300 700 Tm (Page {}) Tj ET",
+                page + 1
+            )
         };
 
-        let undeclared = rotated_pages(false);
+        let undeclared = folio_pages(false, skewed);
         let analyzed =
             page_layout_with_analysis(undeclared.clone(), None, None, "pdf").expect("lays out");
         let stamped: Vec<(String, f32)> = analyzed[1]
@@ -18551,7 +18562,7 @@ mod tests {
             .collect();
         assert_eq!(
             stamped,
-            vec![("Page 2".to_string(), 90.0)],
+            vec![("Page 2".to_string(), 45.0)],
             "page 2 must reproduce the rotated heuristic stamp"
         );
         assert!(analyzed[0].columns.is_none(), "page 1 declines to raw");
@@ -18570,16 +18581,232 @@ mod tests {
             "both pages fall back to raw consistently"
         );
 
-        let declared = rotated_pages(true);
+        let declared = folio_pages(true, skewed);
         let analyzed = page_layout_with_analysis(declared, None, None, "pdf").expect("lays out");
         for (page, entry) in analyzed.iter().enumerate() {
+            let columns = entry
+                .columns
+                .as_ref()
+                .unwrap_or_else(|| panic!("page {} analyzes", page + 1));
+            assert_eq!(columns.column_count, 1, "page {}", page + 1);
             assert_eq!(
-                entry.columns.as_ref().map(|columns| columns.column_count),
-                Some(1),
-                "page {}: a declared header is skipped at the upright gate and still analyzes",
+                columns.left_line_count,
+                12,
+                "page {}: declared furniture is not a reading frame",
                 page + 1
             );
         }
+    }
+
+    /// A cardinal folio drawn inside the body's own box: it overlaps the body on
+    /// both axes, so which of the two reads first is a guess the detector refuses
+    /// to make and the page falls back to raw order.
+    #[test]
+    fn a_rotated_folio_inside_the_body_declines_the_page() {
+        let bytes = folio_pages(false, |page| {
+            format!("BT /F1 10 Tf 0 1 -1 0 200 600 Tm (Page {}) Tj ET", page + 1)
+        });
+        let analyzed =
+            page_layout_with_analysis(bytes.clone(), None, None, "pdf").expect("lays out");
+        for (page, entry) in analyzed.iter().enumerate() {
+            assert!(
+                entry.columns.is_none(),
+                "page {}: a rotated label inside the body declines",
+                page + 1
+            );
+            assert!(entry.visual_order.is_none(), "page {}", page + 1);
+        }
+        assert_eq!(
+            page_text_in(bytes.clone(), PdfTextLayout::Visual),
+            page_text_in(bytes, PdfTextLayout::Raw),
+            "the page falls back to the engine's own order"
+        );
+    }
+
+    /// A cardinal folio clear of the body on one axis is its own reading frame:
+    /// the page analyzes, the folio reads first, and it contributes its own row
+    /// to the single flow's line count.
+    #[test]
+    fn a_disjoint_rotated_folio_reads_first_as_its_own_frame() {
+        let bytes = folio_pages(false, |page| {
+            format!("BT /F1 10 Tf 0 1 -1 0 300 700 Tm (Page {}) Tj ET", page + 1)
+        });
+        let analyzed =
+            page_layout_with_analysis(bytes.clone(), None, None, "pdf").expect("lays out");
+        for (page, entry) in analyzed.iter().enumerate() {
+            let columns = entry
+                .columns
+                .as_ref()
+                .unwrap_or_else(|| panic!("page {} analyzes", page + 1));
+            assert_eq!(columns.column_count, 1, "page {}", page + 1);
+            assert_eq!(columns.gutter, None, "page {}", page + 1);
+            assert_eq!(
+                columns.left_line_count,
+                13,
+                "page {}: the folio's own row reads with the twelve body rows",
+                page + 1
+            );
+            let order = entry.visual_order.as_ref().expect("an order for the page");
+            let first = &entry.layout.spans[order[0]];
+            assert_eq!(first.text, format!("Page {}", page + 1));
+            assert_eq!(first.rotation_degrees, 90.0);
+        }
+        let text = page_text_in(bytes, PdfTextLayout::Visual);
+        assert!(
+            text.contains("Page 1\n\nbody line 0 of the quarterly report"),
+            "the folio reads before the body: {text:?}"
+        );
+    }
+
+    /// A /Rotate 90 page of horizontal prose reads in the page's own frame: the
+    /// turn and the turn back cancel, so the analysis and the rendered text are
+    /// the upright page's.
+    #[test]
+    fn a_quarter_turned_page_analyzes_and_renders_in_its_own_frame() {
+        let upright = single_column_pdf();
+        let rotated = layout_pdf(&single_column_content(), "/Rotate 90");
+        let analyzed = page_layout_with_analysis(rotated.clone(), None, None, "pdf")
+            .expect("lays out")
+            .remove(0);
+        let upright_analysis = page_layout_with_analysis(upright.clone(), None, None, "pdf")
+            .expect("lays out")
+            .remove(0);
+        assert_eq!(analyzed.columns, upright_analysis.columns);
+        assert_eq!(
+            analyzed.visual_order, upright_analysis.visual_order,
+            "the page turn does not reorder its own reading frame"
+        );
+        assert_eq!(
+            page_text_in(rotated, PdfTextLayout::Visual),
+            page_text_in(upright, PdfTextLayout::Visual)
+        );
+    }
+
+    /// A zero-rotation mirror is not a cardinal reading frame. The engine's
+    /// mirrored flag must cross the private span seam so the page fails closed.
+    #[test]
+    fn mirrored_body_text_declines_instead_of_reading_as_a_half_turn() {
+        let mut content = String::new();
+        for row in 0..8 {
+            let y = 700 - 12 * row;
+            content.push_str(&format!(
+                "BT /F1 10 Tf 1 0 0 -1 72 {y} Tm ({COLUMN_BODY}) Tj ET\n"
+            ));
+        }
+        let bytes = layout_pdf(&content, "");
+        let doc = PdfDocument::from_bytes(bytes.clone()).expect("opens");
+        let spans = doc.extract_spans(0).expect("spans");
+        assert_eq!(spans.len(), 8);
+        let frame = RenderFrame::read(&doc, 0).expect("frame").expect("frame");
+        let inputs = span_inputs(&frame, &spans);
+        assert!(
+            inputs.iter().all(|span| span.is_mirrored),
+            "the fixture must exercise the mirrored flag across the private seam"
+        );
+        let mut unmirrored = inputs;
+        for span in &mut unmirrored {
+            span.is_mirrored = false;
+        }
+        assert!(
+            analyze_page_spans(&detector_frame(&frame), &unmirrored).is_some(),
+            "the same geometry must analyze without the mirrored flag"
+        );
+        let analyzed = page_layout_with_analysis(bytes.clone(), None, None, "pdf")
+            .expect("lays out")
+            .remove(0);
+        assert_eq!(analyzed.columns, None);
+        assert_eq!(analyzed.visual_order, None);
+        assert_eq!(
+            page_text_in(bytes.clone(), PdfTextLayout::Visual),
+            page_text_in(bytes, PdfTextLayout::Raw)
+        );
+    }
+
+    /// Sideways content crosses the engine's pre-mapped span path on rotated
+    /// pages. A crop with a non-zero origin must be translated exactly once.
+    #[test]
+    fn sideways_content_reads_through_every_page_turn_and_a_crop() {
+        let mut content = String::new();
+        for row in 0..8 {
+            let local_y = 500 - 12 * row;
+            let raw_x = 612 - local_y;
+            content.push_str(&format!(
+                "BT /F1 10 Tf 0 1 -1 0 {raw_x} 50 Tm (body {row}) Tj ET\n"
+            ));
+        }
+        let expected = (0..8)
+            .map(|row| format!("body {row}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for extras in [
+            "",
+            "/Rotate 90",
+            "/Rotate 180",
+            "/Rotate 270",
+            "/Rotate 270 /CropBox [50 25 400 400]",
+        ] {
+            let bytes = layout_pdf(&content, extras);
+            let analyzed = page_layout_with_analysis(bytes.clone(), None, None, "pdf")
+                .unwrap_or_else(|error| panic!("{extras}: layout failed: {error}"))
+                .remove(0);
+            let columns = analyzed.columns.unwrap_or_else(|| {
+                panic!(
+                    "{extras}: sideways content must analyze: {:?}",
+                    analyzed.layout.spans
+                )
+            });
+            assert_eq!(columns.column_count, 1, "{extras}");
+            assert_eq!(columns.left_line_count, 8, "{extras}");
+            let mut order = analyzed.visual_order.expect("an order for the page");
+            order.sort_unstable();
+            assert_eq!(order, (0..8).collect::<Vec<usize>>(), "{extras}");
+            assert_eq!(
+                page_text_in(bytes, PdfTextLayout::Visual),
+                expected,
+                "{extras}"
+            );
+        }
+    }
+
+    /// A /Rotate 180 page publishes the gutter in render-X, where the
+    /// reading-left column is the render-right one, and swaps the public
+    /// render-left/render-right row counts to match.
+    #[test]
+    fn a_half_turned_page_reports_the_mirrored_gutter_and_swapped_counts() {
+        let mut content = String::new();
+        for row in 0..6 {
+            let y = 660 - 12 * row;
+            content.push_str(&format!("BT /F1 10 Tf 50 {y} Td ({COLUMN_BODY}) Tj ET\n"));
+            if row < 5 {
+                content.push_str(&format!("BT /F1 10 Tf 320 {y} Td ({COLUMN_BODY}) Tj ET\n"));
+            }
+        }
+        let upright = page_layout_with_analysis(layout_pdf(&content, ""), None, None, "pdf")
+            .expect("lays out")
+            .remove(0)
+            .columns
+            .expect("the fixture is a two-column page");
+        assert_eq!(upright.column_count, 2);
+        let (gutter_x0, gutter_x1) = upright.gutter.expect("a two-column gutter");
+        assert_eq!((upright.left_line_count, upright.right_line_count), (6, 5));
+
+        let turned =
+            page_layout_with_analysis(layout_pdf(&content, "/Rotate 180"), None, None, "pdf")
+                .expect("lays out")
+                .remove(0)
+                .columns
+                .expect("a half-turned page reads its columns too");
+        assert_eq!(turned.column_count, 2);
+        let (turned_x0, turned_x1) = turned.gutter.expect("a two-column gutter");
+        assert!(
+            near(turned_x0, 612.0 - gutter_x1, 0.01) && near(turned_x1, 612.0 - gutter_x0, 0.01),
+            "the gutter is published in render-X: {turned_x0}..{turned_x1}"
+        );
+        assert_eq!(
+            (turned.left_line_count, turned.right_line_count),
+            (5, 6),
+            "render-left and render-right are swapped by the half turn"
+        );
     }
 
     #[test]
