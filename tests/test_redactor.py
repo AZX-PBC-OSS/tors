@@ -1063,6 +1063,85 @@ def test_an_api_key_allowlist_preserves_an_escaped_comma_inside_an_element(spec:
 
 
 @pytest.mark.parametrize("spec", ["log:api_key_headers", "log:all"])
+def test_an_api_key_exact_allowlist_stays_atomic_while_prefixes_split_elements(
+    spec: str,
+) -> None:
+    text = "x-api-key: public-abc, private-secret request_id=abc"
+
+    # Whole-list allow_exact stays atomic, even when allow_prefixes also matches.
+    for allow_prefixes in ([], ["public-"]):
+        atomic = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin(
+                    "keys",
+                    spec,
+                    allow_exact=["public-abc, private-secret"],
+                    allow_prefixes=allow_prefixes,
+                )
+            ]
+        )
+        assert atomic.scrub(text) == text
+        assert atomic.contains(text) is False
+        assert atomic.find_spans(text) == []
+
+    # A single-element allow_exact does not match the whole list, so the list masks whole.
+    single = tors.CompiledRedactor(
+        [tors.Rule.builtin("keys", spec, allow_exact=["public-abc"])]
+    )
+    assert single.scrub(text) == "x-api-key: *** request_id=abc"
+    assert single.find_spans(text) == [
+        {"start": 11, "end": 37, "rule": "keys", "label": "keys"}
+    ]
+
+    # Mixed allow_prefixes + allow_exact exempts matching elements and counts each survivor.
+    mixed = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "keys",
+                spec,
+                allow_prefixes=["public-"],
+                allow_exact=["also-ok"],
+            )
+        ]
+    )
+    mixed_text = "x-api-key: public-abc, also-ok, secret-1, secret-2 request_id=abc"
+    assert mixed.scrub(mixed_text) == (
+        "x-api-key: public-abc, also-ok, ***, *** request_id=abc"
+    )
+    assert mixed.scrub_report(mixed_text)["counts"] == {"keys": 2}
+    tight = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "keys",
+                spec,
+                allow_prefixes=["public-"],
+                allow_exact=["also-ok"],
+            )
+        ],
+        max_spans=1,
+    )
+    with pytest.raises(ValueError, match="max_spans"):
+        tight.scrub(mixed_text)
+
+
+def test_log_all_still_masks_a_nested_secret_token_inside_an_exact_exempt_api_key_list() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "keys",
+                "log:all",
+                allow_exact=["public-abc, AKIAIOSFODNN7EXAMPLE"],
+            )
+        ]
+    )
+    text = "x-api-key: public-abc, AKIAIOSFODNN7EXAMPLE request_id=abc"
+    assert redactor.scrub(text) == "x-api-key: public-abc, *** request_id=abc"
+    assert redactor.find_spans(text) == [
+        {"start": 23, "end": 43, "rule": "keys", "label": "keys"}
+    ]
+
+
+@pytest.mark.parametrize("spec", ["log:api_key_headers", "log:all"])
 @pytest.mark.parametrize(
     "text",
     [

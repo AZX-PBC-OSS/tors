@@ -2562,9 +2562,10 @@ def _strict_opaque_value(
 
 #: How a bare value classifies a `,` it reaches, mirroring the Rust core's
 #: `StrictCommaMode`. `record_tail` is the strict lanes' original rule (a comma
-#: is record punctuation unless a value closes it); `api_key_ows_list` is the
-#: `api_key_headers` lane's rule (a comma followed by RFC 9110 OWS continues the
-#: credential into the next list element).
+#: ends the value only when followed by a record tail or recognized anchor;
+#: otherwise it is value content); `api_key_ows_list` is the `api_key_headers`
+#: lane's rule (a comma followed by RFC 9110 OWS continues the credential into
+#: the next list element).
 _STRICT_COMMA_RECORD_TAIL = "record_tail"
 _STRICT_COMMA_API_KEY_OWS_LIST = "api_key_ows_list"
 

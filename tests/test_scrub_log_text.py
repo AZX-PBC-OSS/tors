@@ -3241,7 +3241,10 @@ class TestApiKeyHeaders:
             ("x-api-key: k1,)", "x-api-key: ***)"),
             ("x-api-key: k1, )", "x-api-key: ***, )"),
             ("(x-api-key: k1, k2)", "(x-api-key: ***)"),
+            ('x-api-key: "k1", k2', 'x-api-key: "***", k2'),
             ('x-api-key: k1, "k2"', 'x-api-key: ***, "k2"'),
+            ('x-api-key: k1, "k2", k3', 'x-api-key: ***, "k2", k3'),
+            ("x-api-key: k1, (k2), k3", "x-api-key: ***), k3"),
             (r'x-api-key: k1,\"k2\"', "x-api-key: ***"),
             (r'x-api-key: k1, \"k2\"', r'x-api-key: ***, \"k2\"'),
             (r'x-api-key: k1, \"', r'x-api-key: ***, \"'),
@@ -3258,6 +3261,7 @@ class TestApiKeyHeaders:
                 "x-api-key: ***, Authorization: Bearer tok",
             ),
             ("x-api-key: k1, Cookie: sid=1", "x-api-key: ***, Cookie: sid=1"),
+            ("x-api-key: k1, |Cookie: sid=1", "x-api-key: ***, |Cookie: sid=1"),
             ("x-api-key: k1, x-api-key: k2", "x-api-key: ***, x-api-key: ***"),
             (
                 "x-api-key: k1, -----BEGIN PRIVATE KEY-----",
@@ -3313,7 +3317,7 @@ class TestApiKeyHeaders:
             ("x-api-key: openai~0123456789ab, k2", "x-api-key: ***"),
         ],
     )
-    def test_comma_ows_lists_mask_every_element(
+    def test_comma_ows_lists_mask_bare_elements_until_a_terminator(
         self, text: str, expected: str
     ) -> None:
         masked = scrub_log_text(text, API_KEY)

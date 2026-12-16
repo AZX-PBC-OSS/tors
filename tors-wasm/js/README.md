@@ -67,10 +67,9 @@ scrubLogText("fetch postgres://worker@db:5432/p", ["uri_userinfo_passwordless"])
 // "fetch postgres://***@db:5432/p"
 ```
 
-`api_key_headers` also masks across RFC 9110 comma-OWS list separators (a comma
-followed by a space or tab), so the credential elements of a multi-value header
-mask together, and a preserved `***` or correlation token keeps traversing the
-list:
+`api_key_headers` also masks bare list elements across RFC 9110 comma-OWS list
+separators (a comma followed by a space or tab) until a terminator, and a
+preserved `***` or correlation token keeps traversing the list:
 
 ```ts
 scrubLogText("x-api-key: k1, k2", ["api_key_headers"]);
@@ -91,9 +90,13 @@ residuals: after an explicit header separator, ordinary prose following `, `
 is credential material (`x-api-key: missing, retrying` becomes `x-api-key: ***`),
 and a nonempty generic `name=value` element after comma-OWS counts as a
 trailing field (`x-api-key: k1, k2=pad` becomes `x-api-key: ***, k2=pad`),
-whitespace that is not RFC 9110 OWS ends the list, and a separately quoted or
-closer-led suffix stays outside the mask (`x-api-key: k1, "k2"` becomes
-`x-api-key: ***, "k2"`).
+whitespace that is not RFC 9110 OWS ends the list, and a quoted or
+closer-bearing element anywhere in the list (at the start or in the middle)
+ends masking and leaves later bare elements readable (`x-api-key: "k1", k2`
+becomes `x-api-key: "***", k2`, `x-api-key: k1, "k2"` becomes
+`x-api-key: ***, "k2"`, `x-api-key: k1, "k2", k3` becomes
+`x-api-key: ***, "k2", k3`, and `x-api-key: k1, (k2), k3` becomes
+`x-api-key: ***), k3`).
 
 Each scrubber takes a trailing options bag bounding its input, with the compiled
 redactor's own limit vocabulary: `maxInputChars` counts Unicode scalar values on the

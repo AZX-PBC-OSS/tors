@@ -756,6 +756,55 @@ class TestApiKeyHeaderListScaling:
             label="the padding-shaped list element flood pin",
         )
 
+    @pytest.mark.timing
+    def test_a_compiled_prefix_allowlist_list_flood_stays_linear(self) -> None:
+        """A compiled `log:api_key_headers` prefix-allowlist split flood,
+        20k -> 80k elements (4x). Alternating prefix-exempt and non-exempt
+        elements exercise the nested split walk and per-element allowlist check
+        in one forward pass; a quadratic rescan per comma trips the gate."""
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin(
+                    "keys",
+                    "log:api_key_headers",
+                    allow_prefixes=["public-"],
+                )
+            ]
+        )
+
+        def build(count: int) -> str:
+            return (
+                "x-api-key: public-0, "
+                + ", ".join(
+                    "public-a" if index % 2 == 0 else "secret-b"
+                    for index in range(count)
+                )
+                + " request_id=abc"
+            )
+
+        def expected(count: int) -> str:
+            return (
+                "x-api-key: public-0, "
+                + ", ".join(
+                    "public-a" if index % 2 == 0 else "***"
+                    for index in range(count)
+                )
+                + " request_id=abc"
+            )
+
+        small_count = 20_000
+        large_count = 4 * small_count
+        small_text = build(small_count)
+        large_text = build(large_count)
+        assert redactor.scrub(small_text) == expected(small_count)
+        assert redactor.scrub(large_text) == expected(large_count)
+        _assert_linear_pair(
+            lambda: redactor.scrub(small_text),
+            lambda: redactor.scrub(large_text),
+            factor=4,
+            label="the compiled api-key prefix-allowlist list flood pin",
+        )
+
 
 # --- repair_json: deep + wide schemas ----------------------------------------------
 

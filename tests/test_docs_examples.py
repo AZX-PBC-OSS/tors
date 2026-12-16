@@ -298,9 +298,9 @@ class TestApiReferenceExamples:
         )
 
     def test_scrub_log_text_api_key_comma_ows_list_examples(self) -> None:
-        # docs/api.md's `api_key_headers` bullet: an RFC 9110 comma-OWS list
-        # masks every element while trailing fields, anchors, closers, and
-        # preserved prefixes keep their boundaries.
+        # docs/api.md's `api_key_headers` bullet: a bare RFC 9110 comma-OWS list
+        # masks bare elements until a terminator while trailing fields, anchors,
+        # closers, quoted items, and preserved prefixes keep their boundaries.
         for text, expected in (
             ("x-api-key: k1, k2", "x-api-key: ***"),
             ("x-api-key: k1, k2, k3", "x-api-key: ***"),
@@ -316,7 +316,10 @@ class TestApiReferenceExamples:
             ),
             ("x-api-key: k1, Cookie: sid=1", "x-api-key: ***, Cookie: sid=1"),
             ("x-api-key: k1, k2=pad", "x-api-key: ***, k2=pad"),
+            ('x-api-key: "k1", k2', 'x-api-key: "***", k2'),
             ('x-api-key: k1, "k2"', 'x-api-key: ***, "k2"'),
+            ('x-api-key: k1, "k2", k3', 'x-api-key: ***, "k2", k3'),
+            ("x-api-key: k1, (k2), k3", "x-api-key: ***), k3"),
         ):
             assert tors.scrub_log_text(text, ["api_key_headers"]) == expected, text
         assert (

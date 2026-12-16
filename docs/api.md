@@ -1619,9 +1619,9 @@ Twenty names, one closed set:
   `{"x-goog-api-key": "***"}`, `api-key: ***`, and
   `x_api_key=***&next=1`. An exact
   `***` and a `scrub_secrets` correlation token are preserved in one pass.
-  A bare value also masks across RFC 9110 comma-OWS list separators, so a
-  multi-value header masks every element: `x-api-key: k1, k2` and
-  `x-api-key: k1, k2, k3` become `x-api-key: ***`,
+  A bare value also masks across RFC 9110 comma-OWS list separators until a
+  terminator, so bare list elements of a multi-value header mask together:
+  `x-api-key: k1, k2` and `x-api-key: k1, k2, k3` become `x-api-key: ***`,
   `x-api-key: k1, k2 request_id=abc` becomes
   `x-api-key: *** request_id=abc`, and `x-api-key=k2, k3&next=1` becomes
   `x-api-key=***&next=1`. Empty list elements belong to the list, so
@@ -1643,8 +1643,12 @@ Twenty names, one closed set:
   material; a nonempty generic `name=value` element after comma-OWS is
   treated as a trailing field and preserved (`x-api-key: k1, k2=pad`);
   whitespace that is not RFC 9110 OWS (a non-breaking space, for example)
-  ends the list; and a separately quoted or closer-led suffix stays outside
-  the mask (`x-api-key: k1, "k2"` becomes `x-api-key: ***, "k2"`).
+  ends the list; and a quoted or closer-bearing element anywhere in the list
+  (at the start or in the middle) ends masking and leaves later bare
+  elements readable (`x-api-key: "k1", k2` becomes `x-api-key: "***", k2`,
+  `x-api-key: k1, "k2"` becomes `x-api-key: ***, "k2"`,
+  `x-api-key: k1, "k2", k3` becomes `x-api-key: ***, "k2", k3`, and
+  `x-api-key: k1, (k2), k3` becomes `x-api-key: ***), k3`).
 
   The pass runs immediately after `cookie_headers` and before
   `oauth_tokens`, so `Cookie: sid=1; x-api-key=secret` masks its whole
@@ -4429,7 +4433,11 @@ deliberate. For `segment` and `kv` rules, an **exempt** match declares a
 re-examined: `allow_prefixes=["/v1/"]` on a path rule exempts `/v1/file.py`
 entirely rather than redacting the `/file.py` inside it. For `builtin`, `prefix`,
 `context`, and `literals` rules, an allowlist match skips only that candidate,
-so nested candidates of the same rule remain independently judged and enumerable. A match its
+so nested candidates of the same rule remain independently judged and enumerable.
+On `log:api_key_headers`, `allow_exact` matches the whole candidate atomically,
+while `allow_prefixes` splits bare comma-OWS list elements so each non-exempt
+element is judged and counted separately in `find_spans`, `counts`, and
+`max_spans`. A match its
 **validator**
 rejects is always a per-candidate verdict ("this is not the number"): it is
 dropped without spending its span, so an overlapping match starting inside it

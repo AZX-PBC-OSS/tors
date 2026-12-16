@@ -1188,7 +1188,7 @@ impl RuleSet {
     /// the chain masks userinfo first, then deletes the whole remainder and
     /// answers `https://***`.
     pub(crate) fn spans(self, text: &str) -> Vec<(usize, usize)> {
-        self.spans_with_allowlist(text, false, |_, _| false)
+        self.spans_with_allowlist(text, None)
     }
 
     /// Resolve this rule selection into the single fused lane plan shared by
@@ -1245,13 +1245,14 @@ impl RuleSet {
     }
 
     /// [`Self::spans`] with the enclosing builtin's exemption predicate.
-    /// `has_allowlist` keeps the no-exemption path on the widest lane alone.
-    /// An exempt full span must leave its narrower password candidate enumerable.
+    /// `None` keeps the no-exemption path on the widest lane alone.
+    /// An exempt full userinfo span leaves its narrower password candidate
+    /// enumerable, and a prefix-exempt bare API-key list splits its non-exempt
+    /// elements while an exact whole-list exemption stays atomic.
     pub(crate) fn spans_with_allowlist(
         self,
         text: &str,
-        has_allowlist: bool,
-        mut allow: impl FnMut(usize, usize) -> bool,
+        mut allow: Option<&mut dyn FnMut(usize, usize) -> AllowMatch>,
     ) -> Vec<(usize, usize)> {
         let FusedLanes {
             userinfo,
@@ -1276,7 +1277,7 @@ impl RuleSet {
                 retain_nested_password,
             } => {
                 let full = mask_uri_userinfo_full_edits(text);
-                if has_allowlist && retain_nested_password {
+                if retain_nested_password && let Some(allow_fn) = allow.as_deref_mut() {
                     let mut nested = Vec::new();
                     let mut full_index = 0;
                     for candidate in mask_uri_userinfo_edits(text) {
@@ -1289,7 +1290,7 @@ impl RuleSet {
                         if let Some(span) = full.get(full_index)
                             && span.0 <= candidate.0
                             && candidate.1 <= span.1
-                            && allow(span.0, span.1)
+                            && allow_fn(span.0, span.1).is_allowed()
                         {
                             nested.push(candidate);
                         }
@@ -1335,10 +1336,10 @@ impl RuleSet {
             lanes.push(mask_cookie_headers_edits(text));
         }
         if api_key_headers {
-            if has_allowlist {
+            if let Some(allow_fn) = allow.as_deref_mut() {
                 let mut bare_spans = Vec::new();
                 let spans = mask_api_key_headers_edits_with_bare_spans(text, &mut bare_spans);
-                lanes.push(api_key_exempt_element_spans(text, &bare_spans, &mut allow));
+                lanes.push(api_key_exempt_element_spans(text, &bare_spans, allow_fn));
                 lanes.push(spans);
             } else {
                 lanes.push(mask_api_key_headers_edits(text));
@@ -1357,9 +1358,12 @@ impl RuleSet {
             lanes.push(mask_conninfo_creds_edits(text, query, libpq_conninfo_creds));
         }
         if secret_rules != crate::secret_impl::SecretRules::EMPTY {
-            if has_allowlist {
-                let spans =
-                    crate::secret_impl::scan_secrets_with_allowlist(text, secret_rules, allow);
+            if let Some(allow_fn) = allow {
+                let spans = crate::secret_impl::scan_secrets_with_allowlist(
+                    text,
+                    secret_rules,
+                    |start, end| allow_fn(start, end).is_allowed(),
+                );
                 lanes.push(
                     spans
                         .into_iter()
@@ -1371,6 +1375,20 @@ impl RuleSet {
             }
         }
         merge_lane_spans(lanes)
+    }
+}
+
+/// How an enclosing rule's allowlist judged one candidate span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AllowMatch {
+    None,
+    Exact,
+    Prefix,
+}
+
+impl AllowMatch {
+    pub(crate) fn is_allowed(self) -> bool {
+        self != Self::None
     }
 }
 
@@ -3658,8 +3676,8 @@ fn auth_value_frame_at(
 /// One delimiter-driven header lane: `names` frames the headers, `value_at`
 /// resolves the credential span of one value frame, and a `=`-delimited bare
 /// value stops before the next flattened field's unquoted `&`. When supplied,
-/// `bare_spans` collects the final spans of bare frames for the API-key
-/// exemption walk; quoted frames stay atomic. Strictly linear:
+/// `bare_spans` records bare-frame spans prior to correlation-token filtering
+/// for the API-key exemption walk; quoted frames stay atomic. Strictly linear:
 /// the delimiter walk is one monotonic cursor over `:` and `=`, a rejected
 /// candidate stops at its own frame or terminator boundary without scanning
 /// past it, and every accepted span advances `cursor` past the consumed value.
@@ -3800,13 +3818,13 @@ fn strict_opaque_value(
 
 /// How a bare value classifies a `,` it reaches.
 ///
-/// `RecordTail` is the strict lanes' original rule: a comma is record
-/// punctuation unless a value closes it. `ApiKeyOwsList` is the
-/// `api_key_headers` lane's rule: a comma followed by RFC 9110 OWS (SP or
-/// HTAB) separates two values of one header, so the credential continues into
-/// the next list element. Quoted, escaped-quoted, and wrapper-quoted frames
-/// keep the strict walk in both modes, because their closer, not a comma, is
-/// the value boundary.
+/// `RecordTail` is the strict lanes' original rule: a comma ends the value
+/// only when followed by a record tail or recognized anchor (otherwise it is
+/// value content). `ApiKeyOwsList` is the `api_key_headers` lane's rule: a
+/// comma followed by RFC 9110 OWS (SP or HTAB) separates two values of one
+/// header, so the credential continues into the next list element. Quoted,
+/// escaped-quoted, and wrapper-quoted frames keep the strict walk in both
+/// modes, because their closer, not a comma, is the value boundary.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StrictCommaMode {
     RecordTail,
@@ -3861,20 +3879,20 @@ fn mask_api_key_headers(text: &str) -> Cow<'_, str> {
     splice_edits(text, &mask_api_key_headers_edits(text), "***")
 }
 
-/// The non-exempt elements inside exempt API-key list spans. The normal lane
-/// keeps each whole-list span; these nested candidates keep an outer exemption
-/// from hiding a later credential. This cold path stays out of the generic
-/// candidate walkers so each caller does not emit another copy of the loop.
+/// The non-exempt elements inside prefix-exempt API-key list spans. The normal
+/// lane keeps each whole-list span; whole-list exact exemptions stay atomic,
+/// while prefix exemptions split bare comma-OWS lists so a leading exempt
+/// element cannot hide a later credential.
 #[inline(never)]
 fn api_key_exempt_element_spans(
     text: &str,
     spans: &[(usize, usize)],
-    allow: &mut dyn FnMut(usize, usize) -> bool,
+    allow: &mut dyn FnMut(usize, usize) -> AllowMatch,
 ) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut nested = Vec::new();
     for &span in spans {
-        if !allow(span.0, span.1) {
+        if allow(span.0, span.1) != AllowMatch::Prefix {
             continue;
         }
         let mut element_start = span.0;
@@ -3887,7 +3905,7 @@ fn api_key_exempt_element_spans(
                 && next <= span.1
             {
                 if let Some(element) = checked_api_key_element_span(text, (element_start, i))
-                    && !allow(element.0, element.1)
+                    && !allow(element.0, element.1).is_allowed()
                 {
                     nested.push(element);
                 }
@@ -3898,7 +3916,7 @@ fn api_key_exempt_element_spans(
             i += text[i..].chars().next().map_or(1, char::len_utf8);
         }
         if let Some(element) = checked_api_key_element_span(text, (element_start, span.1))
-            && !allow(element.0, element.1)
+            && !allow(element.0, element.1).is_allowed()
         {
             nested.push(element);
         }
@@ -9939,7 +9957,10 @@ mod tests {
             ("x-api-key: k1,)", "x-api-key: ***)"),
             ("x-api-key: k1, )", "x-api-key: ***, )"),
             ("(x-api-key: k1, k2)", "(x-api-key: ***)"),
+            ("x-api-key: \"k1\", k2", "x-api-key: \"***\", k2"),
             ("x-api-key: k1, \"k2\"", "x-api-key: ***, \"k2\""),
+            ("x-api-key: k1, \"k2\", k3", "x-api-key: ***, \"k2\", k3"),
+            ("x-api-key: k1, (k2), k3", "x-api-key: ***), k3"),
             (r#"x-api-key: k1,\"k2\""#, "x-api-key: ***"),
             (r#"x-api-key: k1, \"k2\""#, r#"x-api-key: ***, \"k2\""#),
             (r#"x-api-key: k1, \""#, r#"x-api-key: ***, \""#),
@@ -9958,6 +9979,10 @@ mod tests {
             (
                 "x-api-key: k1, Cookie: sid=1",
                 "x-api-key: ***, Cookie: sid=1",
+            ),
+            (
+                "x-api-key: k1, |Cookie: sid=1",
+                "x-api-key: ***, |Cookie: sid=1",
             ),
             (
                 "x-api-key: k1, x-api-key: k2",
@@ -10071,6 +10096,7 @@ mod tests {
             ("x-api-key: k1 , request_id=abc", vec![(11, 14)]),
             ("x-api-key: k1, )", vec![(11, 13)]),
             ("x-api-key: k1, Authorization: Bearer tok", vec![(11, 13)]),
+            ("x-api-key: k1, |Cookie: sid=1", vec![(11, 13)]),
             ("x-api-key: ***, , k2", vec![(18, 20)]),
             ("x-api-key: k1, x-api-key: k2", vec![(11, 13), (26, 28)]),
         ] {

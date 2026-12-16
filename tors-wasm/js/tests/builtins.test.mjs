@@ -361,10 +361,11 @@ test("the log preset constants select what the module selects", () => {
   assert.doesNotMatch(scrubLogText(allSamples, LOG_RULES_DEFAULT), /sid=abc/);
 });
 
-test("scrubLogText masks an api_key_headers comma-OWS list element by element", () => {
-  // A bare api-key value masks across RFC 9110 comma-OWS separators, so every
-  // element of a multi-value header masks while a trailing logfmt field, an
-  // outer closer, or a following header keeps its own text.
+test("scrubLogText masks an api_key_headers comma-OWS list until a terminator", () => {
+  // A bare api-key value masks bare list elements across RFC 9110 comma-OWS
+  // separators until a terminator, while a trailing logfmt field, an outer
+  // closer, a following header, or elements after a quoted or closer-bearing
+  // item keep their text.
   const cases = [
     // Multi-value comma-OWS lists, compact commas included.
     ["x-api-key: k1, k2", "x-api-key: ***"],
@@ -401,10 +402,15 @@ test("scrubLogText masks an api_key_headers comma-OWS list element by element", 
     ["x-api-key: ,", "x-api-key: ,"],
     ["x-api-key: , , ", "x-api-key: , , "],
     ["x-api-key: , request_id=abc", "x-api-key: , request_id=abc"],
-    // Boundaries: an outer closer, a following header, and ordinary prose after
-    // a bare header name.
+    // Boundaries: an outer closer, a following header (including one glued to
+    // punctuation), quoted or closer-bearing elements, and ordinary prose
+    // after a bare header name.
     ["(x-api-key: k1, k2)", "(x-api-key: ***)"],
     ["x-api-key: k1, Cookie: sid=1", "x-api-key: ***, Cookie: sid=1"],
+    ["x-api-key: k1, |Cookie: sid=1", "x-api-key: ***, |Cookie: sid=1"],
+    ['x-api-key: "k1", k2', 'x-api-key: "***", k2'],
+    ['x-api-key: k1, "k2", k3', 'x-api-key: ***, "k2", k3'],
+    ["x-api-key: k1, (k2), k3", "x-api-key: ***), k3"],
     ["x-api-key missing, retrying", "x-api-key missing, retrying"],
   ];
   for (const [text, expected] of cases) {

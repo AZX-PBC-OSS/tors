@@ -107,8 +107,8 @@ suffixes; unknown-scheme quoted or comma-chained `#auth-param` lists mask
 whole, while a single unquoted `k=v` preserves trailing logfmt fields such as
 `status=500`); `api_key_headers`
 masks the six `*api-key`/`api_key` header values, and a bare value also masks
-across RFC 9110 comma-OWS list separators (a comma followed by a space or tab),
-so the credential elements of a multi-value header mask together; and
+bare list elements across RFC 9110 comma-OWS list separators (a comma followed
+by a space or tab) until a terminator; and
 `uri_query_creds_bare`
 admits a byte-0 query anchor. The strict auth lane's disclosed tradeoff is that
 an unrecognized scheme word is credential material too, so
@@ -145,9 +145,13 @@ scrubLogText("key=x", ["uri_query_creds_bare"]);
 > A nonempty generic `name=value` element after comma-OWS counts as a trailing
 > field and is preserved (`x-api-key: k1, k2=pad` becomes
 > `x-api-key: ***, k2=pad`), whitespace that is not RFC 9110 OWS (a
-> non-breaking space, for example) ends the list, and a separately quoted or
-> closer-led suffix stays outside the mask (`x-api-key: k1, "k2"` becomes
-> `x-api-key: ***, "k2"`). `auth_headers_strict` and `LOG_RULES_DEFAULT` are
+> non-breaking space, for example) ends the list, and a quoted or
+> closer-bearing element anywhere in the list (at the start or in the middle)
+> ends masking and leaves later bare elements readable (`x-api-key: "k1", k2`
+> becomes `x-api-key: "***", k2`, `x-api-key: k1, "k2"` becomes
+> `x-api-key: ***, "k2"`, `x-api-key: k1, "k2", k3` becomes
+> `x-api-key: ***, "k2", k3`, and `x-api-key: k1, (k2), k3` becomes
+> `x-api-key: ***), k3`). `auth_headers_strict` and `LOG_RULES_DEFAULT` are
 > unchanged.
 
 ```ts
