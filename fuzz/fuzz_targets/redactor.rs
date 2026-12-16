@@ -955,6 +955,12 @@ fn check_idempotence() {
             "log:bare_bearer",
             "curl -H 'Bearer status-secret' https://example.com",
         ),
+        // The strict header lane resolves one credential, so the prose after a
+        // Hawk parameter list survives and the masked value is a fixed point.
+        (
+            "log:auth_headers_strict",
+            "Authorization: Hawk id=\"abc\", mac=\"secret\" db connection dropped",
+        ),
         ("log:all", "Bearer status-secret"),
         (
             "secret:all",

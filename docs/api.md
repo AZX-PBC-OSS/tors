@@ -1513,8 +1513,9 @@ Twenty names, one closed set:
   IANA HTTP Authentication Schemes (RFC 9110 §16.4.1: `Basic`, `Bearer`,
   `Concealed`, `Digest`, `DPoP`, `GNAP`, `HOBA`, `Mutual`, `Negotiate`,
   `OAuth`, `PrivateToken`, `SCRAM-SHA-1`, `SCRAM-SHA-256`, `vapid`) plus
-  four non-IANA de facto schemes (`Token`, `ApiKey`, `NTLM`,
-  `AWS4-HMAC-SHA256`). A bare `=`-delimited value stops at the next `&`
+  five non-IANA de facto schemes (`Token`, `ApiKey`, `NTLM`,
+  `AWS4-HMAC-SHA256`, `Hawk`), nineteen entries in all. A bare
+  `=`-delimited value stops at the next `&`
   outside a quoted auth-param, preserving the following flattened field.
   The value grammar is structural rather than
   per-scheme: a known scheme followed by horizontal whitespace takes either
@@ -1536,48 +1537,78 @@ Twenty names, one closed set:
   the credential becomes `***`; an already-masked `***` value is left alone.
   When the lane is selected alongside `auth_headers`, `bare_bearer`,
   `bare_bearer_strict`, and/or `auth_headers_strict`,
-  all selected grammars scan the input independently and the union of their
-  value spans is spliced once. Part of `LOG_RULES_ALL`, never the default.
+  every selected grammar scans the same input independently and overlapping
+  value spans are merged into their union before splicing once. Part of
+  `LOG_RULES_ALL`, never the default.
 - `auth_headers_strict` — the opt-in fail-closed auth-header lane.
   It frames the same `Authorization`, `Proxy-Authorization`, and
   `proxy_authorization` names in the same four framings as
   `auth_headers_extended`. A value whose first word is in the closed
   `tors.AUTH_HEADER_SCHEMES` table keeps its scheme prefix, reuses
-  `auth_headers_extended`'s quoted-frame and `#auth-param` spans, and
-  delegates bare non-parameter credentials to the strict bare scanner:
-  `Authorization: Bearer abcdef123456` becomes `Authorization: Bearer ***`,
-  `Authorization: Bearer Bearer 1234567890` becomes `Authorization: Bearer ***`,
-  `Authorization: Bearer *** secretmaterial` becomes
-  `Authorization: Bearer *** ***`, and
-  `Authorization: Bearer github~abc1234def56 trailing` becomes
-  `Authorization: Bearer github~abc1234def56 ***`, while
-  `Authorization: Bearer ***` and `Authorization: Bearer <head>~<12-hex>` stay
-  put. A value no scheme vouches for has no grammar that could tell credential
+  `auth_headers_extended`'s quoted-frame and `#auth-param` spans, and resolves
+  a bare non-parameter credential at the RFC 9110 single-credential boundary:
+  the credential is one token or one closed quoted string, so trailing
+  diagnostic prose survives. `Authorization: Bearer super-secret-jwt db
+  connection dropped` becomes `Authorization: Bearer *** db connection
+  dropped`, `Authorization: Digest response=deadbeef db connection dropped`
+  becomes `Authorization: Digest *** db connection dropped`,
+  `Authorization: Hawk id="abc", mac="secret" db connection dropped` becomes
+  `Authorization: Hawk *** db connection dropped`, and
+  `Authorization: Bearer "secret" db prose` becomes
+  `Authorization: Bearer *** db prose`. Nested known schemes
+  (`Authorization: Bearer Token <value>`), an unclosed or
+  quote-desynchronized value (`Authorization: Bearer "unclosed secret`), and
+  a closer-led value (`Authorization: Bearer )secret`) fail closed to
+  `Authorization: Bearer ***`, including where the inner value looks like a
+  logfmt field or a plain word (`Authorization: Bearer Token status=500` and
+  `Authorization: Bearer Token expired`). An exact `***` and a `scrub_secrets`
+  correlation token are the already-redacted form and stay verbatim when each
+  is the whole credential (`Authorization: Bearer ***`,
+  `Authorization: Bearer <head>~<12-hex>`), which keeps the lane a one-round
+  value fixed point; material glued to a bare token, closed quote, or redacted
+  prefix (including compact `,` or `;` tails without a record tail or
+  recognized header anchor, glued `&` outside `=`-delimited query fields
+  without a recognized anchor, glued closers, quotes, or backslashes) is
+  credential material, so `Authorization: Bearer ***secret`,
+  `Authorization: Bearer ***,hunter2secret`,
+  `Authorization: Bearer abcdef123456,mac=secret`,
+  `Authorization: Bearer abcdef123456;mac=secret`,
+  `Authorization: Bearer abcdef123456)hunter2secret`, and
+  `Authorization: Bearer github~abc1234def56secret` mask whole, while spaced
+  record tails (`Authorization: Bearer abcdef123456, mac=secret`), recognized
+  header anchors (`Authorization: Bearer abcdef123456,Cookie: sid=secret`),
+  clean outer closers (`(Authorization: Bearer abcdef123456)`), and query `&`
+  separators (`Authorization=Bearer abcdef123456&next=1`) survive.
+  A value no scheme vouches for has no grammar that could tell credential
   from prose, so the lane fails closed: `Authorization: opaque_tok` and
   `Authorization: CustomScheme secret-value` become `Authorization: ***`,
   `Authorization=opaque_tok` becomes `Authorization=***`, and
   `{"authorization": "short_tok"}` becomes `{"authorization": "***"}`. On a
   bare value, an unknown scheme token followed by a quoted, comma-chained, or
   malformed/desynced RFC 9110 `#auth-param` list
-  (`Authorization: Hawk id="abc",mac="SECRET"`,
-  `Authorization: Hawk id=abc, mac=SECRET`,
+  (`Authorization: Signature id="abc",mac="SECRET"`,
+  `Authorization: Signature id=abc, mac=SECRET`,
   `Authorization: CustomScheme token="SECRET"`, or
-  `Authorization: Hawk id="unclosed,mac="SECRET`) masks whole to `***`
+  `Authorization: Signature id="unclosed,mac="SECRET`) masks whole to `***`
   (respecting bare-`=` `&` outside quotes), whereas a single unquoted
   `name=value` with no comma preserves trailing logfmt fields
   (`Authorization: opaque_tok status=500` becomes
   `Authorization: *** status=500`). An unknown `<word> ***` gets no exemption
   either, so `Authorization: my_secret_token ***` becomes `Authorization: ***`.
-  A bare non-parameter value runs to the earliest strict terminator: a real or
-  literal `\r`/`\n`, `&`, an unquoted structural closer
+  A bare value no scheme vouches for runs to the earliest strict terminator: a
+  real or literal `\r`/`\n`, `&`, an unquoted structural closer
   (`)` `]` `}` `>` `"` `'`), a following `name=` field, a known colon header
   anchor (`Cookie:`, `Authorization:`, `x-api-key:`, etc.) or PEM
   `-----BEGIN ` header, or a trailing `,`/`;` at a record boundary. A quoted
-  frame masks whole to its closer and fails closed to the line end when
-  unclosed; an empty or whitespace-only value is not a mask, and an
-  already-masked `***` or a `scrub_secrets` correlation token is left verbatim.
-  A leading redacted prefix at a clean boundary also survives while the
-  remaining value masks. Part of `LOG_RULES_ALL`, never the default.
+  header frame masks whole to its closer and fails closed to the line end when
+  unclosed, so `{"Authorization": "Bearer *** secret"}` becomes
+  `{"Authorization": "Bearer ***"}`; an empty or whitespace-only value is
+  not a mask, and a leading redacted prefix at a clean boundary survives while
+  the remaining value masks (`Authorization: *** trailing` becomes
+  `Authorization: *** ***`). The top-level unknown-scheme and scheme-less arms
+  and the `api_key_headers` values keep their existing strict terminators, so
+  this boundary changes none of them. Part of `LOG_RULES_ALL`, never the
+  default.
 
   > [!IMPORTANT]
   > The disclosed tradeoff, accepted by opting in: an unrecognized scheme word
@@ -1585,6 +1616,38 @@ Twenty names, one closed set:
   > `authorization: granted` becomes `authorization: ***`. That is the
   > fail-closed direction: the lane cannot tell `granted` from an opaque
   > token, so it redacts rather than guesses.
+
+  > [!WARNING]
+  > The single-credential boundary breaks the earlier contract, which masked
+  > the whole suffix after a known-scheme credential. Text after a resolved
+  > credential is indistinguishable from the diagnostic prose the boundary
+  > preserves, so these shapes stay under `auth_headers_strict`: a multi-word
+  > secret (`Authorization: Bearer secret1 secret2` becomes
+  > `Authorization: Bearer *** secret2`); an already-masked or correlation
+  > token suffix (`Authorization: Bearer *** secretmaterial`,
+  > `Authorization: Bearer *** "secret"`, and
+  > `Authorization: Bearer github~abc1234def56 trailing` are unchanged); a
+  > nested unknown scheme
+  > (`Authorization: Bearer CustomScheme secret-value` becomes
+  > `Authorization: Bearer *** secret-value`); and a non-ASCII homoglyph key
+  > (`Proxy-Authorization: Digest dXNlcjpwYXNz api_\u212aey=hunter2`, whose
+  > key spells its `K` as U+212A KELVIN SIGN, becomes
+  > `Proxy-Authorization: Digest *** api_\u212aey=hunter2`). Under
+  > `LOG_RULES_ALL` the `bare_bearer_strict` lane masks the trailing
+  > credential in `Authorization: Bearer *** Bearer 1234567890`, which becomes
+  > `Authorization: Bearer *** Bearer ***`.
+  >
+  > A `CompiledRedactor` whose stages run `log:auth_headers_extended` and then
+  > `log:auth_headers_strict` applies each stage once to the previous stage's
+  > output, so it can differ from `scrub_log_text`'s multi-round fixed point:
+  > `Authorization: Bearer Token status=500` and
+  > `Authorization: Bearer Token mac=secret` become
+  > `Authorization: Bearer *** status=500` and
+  > `Authorization: Bearer *** mac=secret` when the extended stage runs first,
+  > while the strict lane alone returns `Authorization: Bearer ***`, and the
+  > literal `Bearer:` in `Authorization: Bearer Token Bearer: abcdef` is not a
+  > header anchor, so it survives that stage while the strict lane alone
+  > leaves `Authorization: Bearer *** abcdef`.
 - `bare_bearer_strict` — the opt-in wide-shape bare-`Bearer` lane. It reuses
   every boundary, guard, and frame rule of `bare_bearer` and replaces only
   the token-shape predicate with a floor of six bytes plus one alphanumeric

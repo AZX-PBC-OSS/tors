@@ -1889,7 +1889,7 @@ def _auth_bearer_spans(
 
 #: The closed HTTP authentication scheme table the `auth_headers_extended`
 #: and `auth_headers_strict` lanes recognize: the fourteen IANA HTTP
-#: Authentication Schemes (RFC 9110 §16.4.1) plus four non-IANA de facto
+#: Authentication Schemes (RFC 9110 §16.4.1) plus five non-IANA de facto
 #: schemes. ASCII case-insensitive and longest-first, with no per-scheme
 #: parser: the value grammar is structural for every entry. Published (not
 #: private) because it is the oracle's mirror of the Rust
@@ -1913,6 +1913,7 @@ AUTH_HEADER_SCHEMES: tuple[str, ...] = (
     "GNAP",
     "HOBA",
     "NTLM",
+    "Hawk",
 )
 _AUTH_HEADER_SCHEMES_LOWER: tuple[str, ...] = tuple(
     _ascii_lower(name) for name in AUTH_HEADER_SCHEMES
@@ -2314,9 +2315,9 @@ def _known_scheme_credential(
     """The known-scheme arm shared by `auth_headers_extended` and
     `auth_headers_strict`: the scheme is matched and followed by horizontal
     whitespace at `scheme_end`. A bare value is the comma-separated
-    `#auth-param` list, one single token (extended), or `_strict_bare_value`
-    (strict); a quoted frame masks whole up to its closer. A header with no
-    value is not a mask."""
+    `#auth-param` list, one single token (extended), or
+    `_strict_known_scheme_bare_value` (strict); a quoted frame masks whole up
+    to its closer. A header with no value is not a mask."""
     kind, quote = frame
     start = _skip_hspace(text, scheme_end)
     if start >= len(text) or text[start] in "\r\n":
@@ -2333,7 +2334,7 @@ def _known_scheme_credential(
                 text, (start, _auth_bare_fail_closed_end(text, param_pos, stop_at_amp))
             )
         if strict_bare:
-            return _strict_bare_value(text, start, stop_at_amp)
+            return _strict_known_scheme_bare_value(text, start, stop_at_amp)
         end = start
         while end < len(text) and (
             not text[end].isspace() and text[end] not in _AUTH_EXT_TOKEN_STOPS
@@ -2344,6 +2345,448 @@ def _known_scheme_credential(
     if start >= frame_end:
         return None
     return _checked_auth_span(text, (start, frame_end))
+
+
+def _strict_known_scheme_bare_value(
+    text: str, start: int, query_field: bool
+) -> tuple[int, int] | None:
+    """The bare non-parameter credential after a known scheme, resolved at the
+    RFC 9110 single-credential boundary so trailing log prose survives.
+
+    A nested known scheme (`Bearer Token <value>`) is unwrapped with one
+    monotonic cursor, so the whole credential from `start` masks as one value.
+    The walk stops at end of line, a following header or PEM anchor, an
+    `#auth-param` list (which then owns the span), or a byte that closes an
+    enclosing frame or flattened field. The credential itself is one ordinary
+    token, one quoted string closed at a clean tail boundary, or a closer-led
+    run that fails closed to the record end. An exact `***` or correlation
+    token is the already-redacted form and stays, as does the prose after a
+    resolved credential."""
+    n = len(text)
+    cur = _skip_python_non_eol_space(text, start)
+    if cur >= n or text[cur] in "\r\n" or _is_strict_anchor_at(text, cur):
+        return None
+    while True:
+        for scheme in _AUTH_HEADER_SCHEMES_LOWER:
+            scheme_end = cur + len(scheme)
+            if _starts_with_ascii_ci(text, cur, scheme):
+                break
+        else:
+            break
+        if scheme_end >= n or text[scheme_end] not in " \t":
+            break
+        next_content = _skip_python_non_eol_space(text, _skip_hspace(text, scheme_end))
+        if (
+            next_content >= n
+            or text[next_content] in "\r\n"
+            or _is_strict_anchor_at(text, next_content)
+            or _is_strict_anchor_separator_at(text, next_content)
+            or _is_empty_outer_frame_at(text, next_content, query_field)
+            or (
+                text[next_content] == "\\"
+                and text[next_content + 1 : next_content + 2] in ("", "n", "r")
+            )
+        ):
+            # The inner scheme word is the credential: the ordinary
+            # single-token arm below masks it and the anchor or empty frame
+            # that follows survives untouched.
+            break
+        param_kind, param_pos = _classify_auth_param_start(text, next_content)
+        if param_kind == "valid":
+            return _checked_auth_span(
+                text, (start, _auth_param_list_end(text, next_content, query_field))
+            )
+        if param_kind == "malformed":
+            return _checked_auth_span(
+                text, (start, _auth_bare_fail_closed_end(text, param_pos, query_field))
+            )
+        cur = next_content
+    if cur < n and text[cur] in "\"'":
+        return _strict_known_scheme_quoted(
+            text, start, cur + 1, ("quoted", text[cur]), query_field
+        )
+    if cur < n and text[cur] == "\\":
+        nxt = text[cur + 1] if cur + 1 < n else ""
+        if nxt in "\"'":
+            return _strict_known_scheme_quoted(
+                text, start, cur + 2, ("escaped_quoted", nxt), query_field
+            )
+        if nxt == "" or nxt in "nr":
+            return None
+        return _checked_auth_span(
+            text, (start, _strict_known_scheme_bare_fail_closed_end(text, cur, query_field))
+        )
+    if cur < n and text[cur] in "&)]}>":
+        if _is_empty_outer_frame_at(text, cur, query_field):
+            return None
+        return _checked_auth_span(
+            text,
+            (start, _strict_known_scheme_bare_fail_closed_end(text, cur + 1, query_field)),
+        )
+    if cur >= n:
+        return None
+    end = cur
+    while (
+        end < n
+        and not text[end].isspace()
+        and text[end] not in _AUTH_EXT_TOKEN_STOPS
+        and not (query_field and text[end] == "&")
+        and not _is_strict_anchor_separator_at(text, end)
+    ):
+        end += 1
+    if end == cur:
+        # `,` and `;` cannot open an RFC 9110 token, so a punctuation-led
+        # remainder is malformed and fails closed to its strict terminator (a
+        # following record tail or owned anchor still ends it there).
+        return _checked_auth_span(
+            text, (start, _strict_known_scheme_bare_fail_closed_end(text, cur, query_field))
+        )
+    final_end = (
+        end
+        if _is_strict_known_scheme_token_tail_boundary(text, end, query_field)
+        else _strict_known_scheme_bare_fail_closed_end(text, end, query_field)
+    )
+    return _checked_auth_span(text, (start, final_end))
+
+
+def _is_strict_anchor_separator_at(text: str, i: int) -> bool:
+    """Whether `i` is an ASCII non-word, non-`-` separator (other than quotes
+    and backslashes, which have their own framing rules) immediately before a
+    recognized header/key or PEM anchor."""
+    if i >= len(text):
+        return False
+    ch = text[i]
+    return (
+        ord(ch) < 128
+        and not (_is_ascii_alnum(ch) or ch == "_")
+        and ch not in "-'\"\\"
+        and _is_strict_anchor_at(text, i + 1)
+    )
+
+
+def _strict_known_scheme_bare_fail_closed_end(
+    text: str, scan_from: int, query_field: bool
+) -> int:
+    """The fail-closed end of a malformed non-quoted bare known-scheme value
+    from `scan_from`. Advances with `_strict_value_end`, continuing across
+    glued quotes, non-query `&` separators without a following anchor, or
+    structural runs that do not cleanly close an outer frame, while stopping at
+    clean outer closers, query `&` separators, record tails, fields, and
+    recognized anchors."""
+    n = len(text)
+    end = _strict_value_end(text, scan_from)
+    while end < n:
+        ch = text[end]
+        if ch == "&":
+            if query_field or _is_strict_anchor_at(text, end + 1):
+                break
+            end = _strict_value_end(text, end + 1)
+            continue
+        if ch in "\"'":
+            if _is_strict_outer_quote_closer(text, end + 1, query_field):
+                break
+            end = _strict_value_end(text, end + 1)
+            continue
+        if ch in ")]}>":
+            content = _strict_frame_run_glued_content_start(text, end, query_field)
+            if content is not None:
+                end = _strict_value_end(text, content)
+                continue
+        break
+    return end
+
+
+def _is_strict_known_scheme_token_tail_boundary(
+    text: str, i: int, query_field: bool
+) -> bool:
+    """Whether the stop character at `i` after an ordinary bare known-scheme
+    token is a clean single-token boundary rather than a glued malformed tail."""
+    n = len(text)
+    if i >= n:
+        return True
+    ch = text[i]
+    if ch == "&":
+        return query_field or _is_strict_anchor_at(text, i + 1)
+    if ch in ",;":
+        return _is_strict_record_tail(text, i + 1) or _is_strict_anchor_at(text, i + 1)
+    if ch in ")]}>":
+        return _strict_frame_run_glued_content_start(text, i, query_field) is None
+    if ch in "\"'":
+        return _is_strict_outer_quote_closer(text, i + 1, query_field)
+    if ch == "\\":
+        nxt = text[i + 1 : i + 2]
+        if nxt == "" or nxt in "\r\nnr":
+            return True
+        if nxt == "t":
+            return _is_strict_anchor_at(text, i + 2)
+        if nxt in "\"'":
+            return _is_strict_outer_quote_closer(text, i + 2, query_field)
+        return False
+    return True
+
+
+def _strict_known_scheme_quoted(
+    text: str, start: int, value: int, frame: tuple[str, str], query_field: bool
+) -> tuple[int, int] | None:
+    """The span of a quoted credential whose content starts at `value`, masked
+    from `start`: a quote closed at a clean tail boundary ends the credential
+    there, so trailing log prose survives; an empty outer quote frame is not a
+    credential; an unclosed or quote-desynchronized frame fails closed to the
+    record end."""
+    kind, quote = frame
+    if _is_strict_known_scheme_quote_empty(text, value, frame, query_field):
+        return None
+    closer, closed = _auth_quote_closer(text, value, kind, quote)
+    closer_end = closer + _auth_frame_closer_len(kind)
+    if closed and _is_strict_known_scheme_quoted_tail_boundary(
+        text, closer_end, query_field
+    ):
+        return _checked_auth_span(text, (start, closer_end))
+    # A malformed frame can contain the quote or closer that made it
+    # malformed. Glued content after a structural run is credential content,
+    # not a clean outer-frame boundary. Each scan starts after the previous
+    # one's terminator, keeping this O(N).
+    # A closed but desynchronized value owns everything through that closer;
+    # start with its malformed tail rather than stopping at an earlier frame
+    # delimiter and leaving the closer's glued content visible.
+    scan_from = closer_end if closed else value
+    stop_at_query_amp = closed and query_field
+    end = _strict_value_end(text, scan_from)
+    while end < len(text):
+        ch = text[end]
+        if ch == "&":
+            if stop_at_query_amp or _is_strict_anchor_at(text, end + 1):
+                break
+            end = _strict_value_end(text, end + 1)
+            continue
+        if ch in "\"'":
+            end = _strict_value_end(text, end + 1)
+            continue
+        if ch in ")]}>":
+            content = _strict_frame_run_glued_content_start(
+                text, end, stop_at_query_amp
+            )
+            if content is not None:
+                end = _strict_value_end(text, content)
+                continue
+        break
+    return _checked_auth_span(text, (start, end))
+
+
+def _is_strict_known_scheme_quoted_tail_boundary(
+    text: str, i: int, query_field: bool
+) -> bool:
+    """Whether a closed quote ends a bare known-scheme credential. Unlike an
+    `#auth-param` or wrapped header value, this value has no outer quote frame,
+    so another literal or escaped quote directly after the closer is
+    desynchronization rather than a clean tail boundary. A `,` or `;` is a
+    boundary only before a record tail or recognized anchor; `&` is a boundary
+    in query fields or before a recognized anchor; other structural closers are
+    boundaries only when no credential content is glued to their run."""
+    n = len(text)
+    if i >= n:
+        return True
+    ch = text[i]
+    if ch in ",;":
+        return _is_strict_record_tail(text, i + 1) or _is_strict_anchor_at(text, i + 1)
+    if ch == "&":
+        return query_field or _is_strict_anchor_at(text, i + 1)
+    if ch in ")]}>":
+        return _strict_frame_run_glued_content_start(text, i, query_field) is None
+    if ch in "\"'":
+        return False
+    if ch == "\\":
+        nxt = text[i + 1 : i + 2]
+        if nxt == "" or nxt in "\r\nnr":
+            return True
+        if nxt == "t":
+            return _is_strict_anchor_at(text, i + 2)
+        return False
+    return ch.isspace() or _is_strict_anchor_separator_at(text, i)
+
+
+def _following_quoted_key_value_start(text: str, key_start: int) -> int | None:
+    """If `key_start` opens a quoted field name followed by `:`, return the
+    offset of the value after the colon."""
+    field = _strict_field_name_and_after(text, key_start)
+    if field is None:
+        return None
+    _, after = field
+    frame_at = _quote_frame_at(text, after)
+    if frame_at is None:
+        return None
+    _, length = frame_at
+    colon = _skip_hspace(text, after + length)
+    if text[colon : colon + 1] != ":":
+        return None
+    return _skip_hspace(text, colon + 1)
+
+
+def _is_complete_following_quoted_key(
+    text: str, key_start: int, query_field: bool
+) -> bool:
+    """Whether `key_start` opens a quoted key whose value is either unquoted or
+    a complete closed quote at a clean tail boundary (or before another compact
+    quoted key `,\"k\":`)."""
+    following_value = _following_quoted_key_value_start(text, key_start)
+    if following_value is None:
+        return False
+    value_frame = _quote_frame_at(text, following_value)
+    if value_frame is None:
+        return True
+    (value_escaped, value_quote), value_len = value_frame
+    value_kind = "escaped_quoted" if value_escaped else "quoted"
+    value_closer, value_closed = _auth_quote_closer(
+        text,
+        following_value + value_len,
+        value_kind,
+        value_quote,
+    )
+    if not value_closed:
+        return False
+    closer_end = value_closer + _auth_frame_closer_len(value_kind)
+    if _is_strict_known_scheme_quoted_tail_boundary(text, closer_end, query_field):
+        return True
+    if text[closer_end : closer_end + 1] == ",":
+        next_frame = _quote_frame_at(text, closer_end + 1)
+        if next_frame is not None:
+            _, next_len = next_frame
+            return (
+                _following_quoted_key_value_start(text, closer_end + 1 + next_len)
+                is not None
+            )
+    return False
+
+
+def _is_strict_outer_quote_closer(
+    text: str, after_quote: int, query_field: bool
+) -> bool:
+    """Whether a quote immediately before `after_quote` cleanly closes an outer
+    frame (such as an embedded JSON or repr string) rather than gluing more
+    credential material to the token."""
+    if _is_strict_known_scheme_quoted_tail_boundary(text, after_quote, query_field):
+        return True
+    if text[after_quote : after_quote + 1] == ",":
+        next_frame = _quote_frame_at(text, after_quote + 1)
+        if next_frame is not None:
+            _, next_len = next_frame
+            return _is_complete_following_quoted_key(
+                text, after_quote + 1 + next_len, query_field
+            )
+    return False
+
+
+def _strict_frame_run_glued_content_start(
+    text: str, i: int, stop_at_query_amp: bool
+) -> int | None:
+    """The non-whitespace credential content glued directly to frame
+    punctuation. A following field, query separator (when `stop_at_query_amp`
+    holds), or header anchor is a clean boundary for its own lane, not content
+    for the malformed value."""
+    while i < len(text) and text[i] in ",;:&)]}>\"'":
+        if stop_at_query_amp and text[i] == "&":
+            return None
+        i += 1
+    if text[i : i + 1] == "\\":
+        following = text[i + 1 : i + 2]
+        if following in ("", "n", "r") or (
+            following == "t" and _is_strict_anchor_at(text, i + 2)
+        ):
+            return None
+    elif _is_strict_anchor_separator_at(text, i):
+        return None
+    if (
+        i < len(text)
+        and not text[i].isspace()
+        and not _is_strict_anchor_at(text, i)
+        and not _is_strict_eq_field_at(text, i)
+    ):
+        return i
+    return None
+
+
+def _is_strict_known_scheme_quote_empty(
+    text: str, value: int, frame: tuple[str, str], query_field: bool
+) -> bool:
+    """Whether a quoted credential is empty. Escaped frames recognize their
+    two-byte closer where a plain frame recognizes its quote; an unescaped
+    matching quote is desynchronization, not an empty frame. An immediate
+    closer is empty only at a clean tail boundary, never when secret material
+    is glued directly to it. A closed nonempty value is an outer frame only
+    when its supposed closer opens a following quoted key with a complete value.
+    An unclosed value is
+    empty only at a content-free record tail or outer delimiter; punctuation
+    and field-like text can be quoted credential content."""
+    kind, quote = frame
+    escaped = kind == "escaped_quoted"
+    desynced = escaped and value < len(text) and text[value] == quote
+    escaped_empty = (
+        escaped
+        and value < len(text)
+        and text[value] == "\\"
+        and value + 1 < len(text)
+        and text[value + 1] == quote
+    )
+    if escaped_empty or (not escaped and value < len(text) and text[value] == quote):
+        return _is_strict_known_scheme_quoted_tail_boundary(
+            text, value + _auth_frame_closer_len(kind), query_field
+        )
+    if desynced:
+        return False
+    closer, closed = _auth_quote_closer(text, value, kind, quote)
+    if closed:
+        # The quote can open a following key in an outer flattened record only
+        # when everything before it is record punctuation or whitespace.
+        # Credential content before the same shape is a desynchronized value.
+        content_free = all(
+            c.isspace() or c in ",;:&)]}>" for c in text[value:closer]
+        )
+        closer_end = closer + _auth_frame_closer_len(kind)
+        return content_free and _is_complete_following_quoted_key(
+            text, closer_end, query_field
+        )
+    if _strict_frame_run_glued_content_start(text, value, False) is not None:
+        return False
+    end = _skip_python_non_eol_space(text, value)
+    if end >= len(text) or text[end] in "\r\n":
+        return True
+    if text[value] in ",;:&)]}>":
+        end = _skip_python_non_eol_space(text, value + 1)
+        return end >= len(text) or text[end] in "\r\n,;:&)]}>\"'"
+    return False
+
+
+def _is_empty_outer_frame_at(text: str, pos: int, query_field: bool) -> bool:
+    """Whether the value character at `pos` closes an enclosing frame or
+    flattened field instead of opening credential content: an empty quoted
+    string, a structural closer or `&` with nothing credential-shaped behind
+    it, or a `&` that opens the next field. The nested known-scheme walk breaks
+    on it so the inner scheme word masks as the ordinary single token, and the
+    closer-led arm of `_strict_known_scheme_bare_value` has nothing before it to
+    mask when it holds."""
+    if pos >= len(text):
+        return False
+    ch = text[pos]
+    if ch in "\"'":
+        return _is_strict_known_scheme_quote_empty(
+            text, pos + 1, ("quoted", ch), query_field
+        )
+    if ch == "\\" and pos + 1 < len(text) and text[pos + 1] in "\"'":
+        return _is_strict_known_scheme_quote_empty(
+            text, pos + 2, ("escaped_quoted", text[pos + 1]), query_field
+        )
+    if ch == "&":
+        return (
+            query_field
+            or _is_leading_closer_empty_after(text, pos + 1)
+            or _is_strict_anchor_at(text, pos + 1)
+            or _is_strict_eq_field_at(text, pos + 1)
+        )
+    if ch in ")]}>":
+        return _is_leading_closer_empty_after(text, pos + 1) or _is_strict_anchor_at(
+            text, pos + 1
+        )
+    return False
 
 
 def _unknown_auth_scheme_param_start(text: str, value_start: int) -> int | None:

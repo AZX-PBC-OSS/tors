@@ -467,19 +467,13 @@ class TestScrubLogTextExtendedRulesScaling:
         ]
         # Pin the masked output on `small_text` before timing so a silent
         # no-match regression cannot pass the linear-growth gate.
-        for selected, expected_first_row in (
-            (
-                rules,
-                "key=***&token=*** "
-                "Authorization: Bearer *** "
-                "Proxy-Authorization: Basic *** "
-                "https://***@h0.internal/p",
-            ),
-            (
-                "all",
-                "key=***&token=*** Authorization: Bearer *** Proxy-Authorization: Basic ***",
-            ),
-        ):
+        expected_first_row = (
+            "key=***&token=*** "
+            "Authorization: Bearer *** "
+            "Proxy-Authorization: Basic *** "
+            "https://***@h0.internal/p"
+        )
+        for selected in (rules, "all"):
             scrubbed = tors.scrub_log_text(small_text, selected)
             assert scrubbed != small_text
             assert scrubbed.splitlines()[0] == expected_first_row
@@ -593,8 +587,8 @@ class TestScrubLogTextExtendedRulesScaling:
             label="the strict single-line Authorization flood pin",
         )
 
-        param_small = 'Authorization=Hawk id="a&b",mac="sec"&' * 4_000
-        param_large = 'Authorization=Hawk id="a&b",mac="sec"&' * 16_000
+        param_small = 'Authorization=Signature id="a&b",mac="sec"&' * 4_000
+        param_large = 'Authorization=Signature id="a&b",mac="sec"&' * 16_000
         assert (
             tors.scrub_log_text(param_small, ["auth_headers_strict"])
             == "Authorization=***&" * 4_000
@@ -617,6 +611,37 @@ class TestScrubLogTextExtendedRulesScaling:
             lambda: tors.scrub_log_text(bearer_large, ["bare_bearer_strict"]),
             factor=4,
             label="the bare_bearer_strict single-line nested flood pin",
+        )
+
+        # A nested known-scheme run resolves to one credential, so every word
+        # after the outer scheme masks behind a single `***`; the monotonic
+        # cursor visits each scheme word once.
+        nested_small = "Authorization: " + "Bearer " * 4_000
+        nested_large = "Authorization: " + "Bearer " * 16_000
+        assert (
+            tors.scrub_log_text(nested_small, ["auth_headers_strict"])
+            == "Authorization: Bearer *** "
+        )
+        _assert_linear_pair(
+            lambda: tors.scrub_log_text(nested_small, ["auth_headers_strict"]),
+            lambda: tors.scrub_log_text(nested_large, ["auth_headers_strict"]),
+            factor=4,
+            label="the strict single-line nested known-scheme flood pin",
+        )
+
+        # A malformed quoted value followed by a closer run scans the run once,
+        # not once per closer while looking for glued credential content.
+        quoted_small = 'Authorization: Bearer "' + ")" * 4_000 + "secret"
+        quoted_large = 'Authorization: Bearer "' + ")" * 16_000 + "secret"
+        assert (
+            tors.scrub_log_text(quoted_small, ["auth_headers_strict"])
+            == "Authorization: Bearer ***"
+        )
+        _assert_linear_pair(
+            lambda: tors.scrub_log_text(quoted_small, ["auth_headers_strict"]),
+            lambda: tors.scrub_log_text(quoted_large, ["auth_headers_strict"]),
+            factor=4,
+            label="the strict malformed-quote closer-run flood pin",
         )
 
     @pytest.mark.timing

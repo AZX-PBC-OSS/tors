@@ -439,6 +439,131 @@ test("scrubLogText masks an api_key_headers comma-OWS list until a terminator", 
   assert.equal(scrubLogText("Authorization: ,,", ["auth_headers_strict"]), "Authorization: ***,");
 });
 
+test("every published auth scheme masks in both header lanes", () => {
+  assert.equal(AUTH_HEADER_SCHEMES.length, 19, "the closed scheme table is 19 entries");
+  assert.equal(AUTH_HEADER_SCHEMES.at(-1), "Hawk", "Hawk is appended after NTLM");
+  for (const scheme of AUTH_HEADER_SCHEMES) {
+    const text = `Authorization: ${scheme} sekretvalue123`;
+    const masked = `Authorization: ${scheme} ***`;
+    for (const lane of ["auth_headers_extended", "auth_headers_strict"]) {
+      assert.equal(scrubLogText(text, [lane]), masked, `${scheme} in ${lane}`);
+    }
+  }
+});
+
+test("the Hawk scheme masks its parameters and stays opt-in", () => {
+  for (const text of [
+    'Authorization: Hawk id="abc"',
+    'Authorization: Hawk id="abc", mac="secret"',
+    "Authorization: Hawk mac=secret",
+    "Authorization: Hawk abcdef123456",
+    "Proxy-Authorization: Hawk mac=secret",
+  ]) {
+    const schemeEnd = text.indexOf("Hawk") + "Hawk".length;
+    const expected = `${text.slice(0, schemeEnd)} ***`;
+    for (const lane of ["auth_headers_extended", "auth_headers_strict"]) {
+      assert.equal(scrubLogText(text, [lane]), expected, `${text} in ${lane}`);
+    }
+    // The default header lane still recognizes only Bearer, Token, and Basic,
+    // so an operator opts in to Hawk explicitly.
+    assert.equal(scrubLogText(text), text, `${text} under the default rules`);
+  }
+});
+
+test("known scheme credentials keep trailing log prose and stay fixed points", () => {
+  const lanes = [
+    ["auth_headers_strict"],
+    ["auth_headers_extended", "auth_headers_strict"],
+    LOG_RULES_ALL,
+  ];
+  // A known scheme introduces one RFC 9110 credential, so diagnostic prose
+  // after it survives in every lane that includes the strict rule.
+  for (const [text, expected] of [
+    [
+      "Authorization: Bearer super-secret-jwt db connection dropped",
+      "Authorization: Bearer *** db connection dropped",
+    ],
+    [
+      "Authorization: Digest response=deadbeef db connection dropped",
+      "Authorization: Digest *** db connection dropped",
+    ],
+    ['Authorization: Bearer ":secret" db prose', "Authorization: Bearer *** db prose"],
+    ['Authorization: Bearer Token ":secret" db prose', "Authorization: Bearer *** db prose"],
+    [
+      'Authorization: Hawk id="abc", mac="secret" db connection dropped',
+      "Authorization: Hawk *** db connection dropped",
+    ],
+    [
+      'Proxy-Authorization: Hawk id="abc", mac="secret" api_\u212aey=hunter2',
+      "Proxy-Authorization: Hawk *** api_\u212aey=hunter2",
+    ],
+    ["Authorization: Bearer Token status=500", "Authorization: Bearer ***"],
+    ["Authorization: Bearer Token \\nNext: ok", "Authorization: Bearer *** \\nNext: ok"],
+    [
+      "Authorization: Bearer abcdef123456, mac=secret",
+      "Authorization: Bearer ***, mac=secret",
+    ],
+    ["Authorization: Bearer ***, next=1", "Authorization: Bearer ***, next=1"],
+    ["Authorization=Bearer abcdef123456&next=1", "Authorization=Bearer ***&next=1"],
+  ]) {
+    for (const lane of lanes) {
+      const once = scrubLogText(text, lane);
+      assert.equal(once, expected, `${text} in ${lane.join()}`);
+      assert.equal(scrubLogText(once, lane), once, `${text} in ${lane.join()} is a fixed point`);
+    }
+  }
+  for (const lane of [["auth_headers_strict"], ["auth_headers_extended", "auth_headers_strict"]]) {
+    const once = scrubLogText("(Authorization: Bearer abcdef123456)", lane);
+    assert.equal(once, "(Authorization: Bearer ***)");
+    assert.equal(scrubLogText(once, lane), once);
+  }
+  assert.equal(
+    scrubLogText("Authorization: Bearer abcdef123456,Cookie: sid=secret", ["auth_headers_strict"]),
+    "Authorization: Bearer ***,Cookie: sid=secret",
+  );
+  assert.equal(
+    scrubLogText("Authorization: Bearer abcdef123456,Cookie: sid=secret", LOG_RULES_ALL),
+    "Authorization: Bearer ***,Cookie: ***",
+  );
+
+  // The preserved prose is text after a resolved credential, never a licence
+  // to leave an unparseable credential visible.
+  for (const [text, expected] of [
+    ['Authorization: Bearer "unclosed secret', "Authorization: Bearer ***"],
+    ['Authorization: Bearer ""secret', "Authorization: Bearer ***"],
+    ['Authorization: Bearer "public""secret', "Authorization: Bearer ***"],
+    ['Authorization: Bearer "secret")secret', "Authorization: Bearer ***"],
+    ['Authorization: Bearer ") "secret', "Authorization: Bearer ***"],
+    ['Authorization: Bearer "})secret', "Authorization: Bearer ***"],
+    ['Authorization: Bearer Token "})secret', "Authorization: Bearer ***"],
+    ['Authorization: Bearer Token \\"\\"secret', "Authorization: Bearer ***"],
+    ["Authorization: Bearer )secret", "Authorization: Bearer ***"],
+    ["Authorization: Bearer Bearer 1234567890", "Authorization: Bearer ***"],
+    ["Authorization: Bearer Token expired", "Authorization: Bearer ***"],
+    ["Authorization: Bearer ***secret", "Authorization: Bearer ***"],
+    ["Authorization: Bearer github~abc1234def56secret", "Authorization: Bearer ***"],
+    ['Authorization: Hawk id="unclosed,mac="SECRET', "Authorization: Hawk ***"],
+    ['{"Authorization": "Bearer *** secret"}', '{"Authorization": "Bearer ***"}'],
+    ["Authorization: Bearer abcdef123456,hunter2secret", "Authorization: Bearer ***"],
+    ["Authorization: Bearer Token abcdef123456,hunter2secret", "Authorization: Bearer ***"],
+    ["Authorization: Bearer abcdef123456,mac=secret", "Authorization: Bearer ***"],
+    ["Authorization: Bearer abcdef123456;mac=secret", "Authorization: Bearer ***"],
+    ["Authorization: Hawk abcdef123456,hunter2secret", "Authorization: Hawk ***"],
+    ["Authorization: Bearer abcdef123456)hunter2secret", "Authorization: Bearer ***"],
+    ["Authorization: Bearer abcdef123456]hunter2secret", "Authorization: Bearer ***"],
+    ['Authorization: Bearer abcdef123456"secret', "Authorization: Bearer ***"],
+    ["Authorization: Bearer ***,hunter2secret", "Authorization: Bearer ***"],
+    ["Authorization=Bearer abcdef123456,hunter2secret&next=1", "Authorization=Bearer ***&next=1"],
+    ["Authorization=Bearer abcdef123456)hunter2secret&next=1", "Authorization=Bearer ***&next=1"],
+  ]) {
+    for (const lane of lanes) {
+      const once = scrubLogText(text, lane);
+      assert.equal(once, expected, `${text} in ${lane.join()}`);
+      assert.equal(scrubLogText(once, lane), once, `${text} in ${lane.join()} is a fixed point`);
+    }
+  }
+});
+
 test("the all preset composes the opt-in lanes with the default chain", () => {
   // One assembled payload through the package boundary: a passwordless
   // authority, an escaped DETAIL run, a framed Authorization header, a bare

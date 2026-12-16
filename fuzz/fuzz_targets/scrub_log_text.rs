@@ -406,6 +406,8 @@ fuzz_target!(|s: &str| {
             format!("Authorization: Bearer {secret}"),
             format!("Proxy-Authorization: Basic {secret}"),
             format!("Authorization: SCRAM-SHA-256 {secret}"),
+            format!("Authorization: Hawk {secret}"),
+            format!("Authorization: Hawk id=\"abc\", mac=\"{secret}\""),
             format!("Authorization: AWS4-HMAC-SHA256 Credential={secret}"),
             format!("Authorization: Digest username=\\\"abcdef\", realm=\\\"{secret}\\\""),
             format!("Authorization: 0123456789{secret}"),
@@ -427,6 +429,8 @@ fuzz_target!(|s: &str| {
     // The strict auth-header lane must never let an opaque value survive:
     // an unknown scheme word and a scheme-less value both mask whole, so a
     // planted alnum secret cannot ride after `***`.
+    // The Hawk scheme rides the same closed table, while a nested known scheme,
+    // an unclosed quote, and a closer-led value fail the whole value closed.
     assert_secret_absent(
         &secret,
         RuleSet::AUTH_HEADERS_STRICT,
@@ -443,6 +447,44 @@ fuzz_target!(|s: &str| {
             format!("Authorization: Bearer '{secret}'"),
             format!("Authorization: Bearer ){secret}"),
             format!("Authorization: ){secret}"),
+            format!("Authorization: Hawk {secret}"),
+            format!("Authorization: Hawk id=\"{secret}\""),
+            format!("Authorization: Hawk id=\"abc\", mac=\"{secret}\""),
+            format!("Authorization: Hawk mac={secret}"),
+            format!("Proxy-Authorization: Hawk id=\"abc\", mac={secret}"),
+            format!("Authorization: Bearer Token {secret}"),
+            format!("Authorization: Bearer Bearer {secret}"),
+            format!("Authorization: Bearer Token \"{secret}\""),
+            format!("Authorization: Bearer \":{secret}\""),
+            format!("Authorization: Bearer Token \":{secret}\""),
+            format!("Authorization: Bearer \" {secret} status=500"),
+            format!("Authorization: Bearer \"}}){secret}"),
+            format!("Authorization: Bearer Token \"}}){secret}"),
+            format!("Authorization: Bearer \"&{secret}"),
+            format!("Authorization: Bearer \"\"{secret}"),
+            format!("Authorization: Bearer \"\"\"{secret}"),
+            format!("Authorization: Bearer \"public\"\"{secret}"),
+            format!("Authorization: Bearer \"public\"){secret}"),
+            format!("Authorization: Bearer \", \"next\": \"{secret}"),
+            format!("Authorization: Bearer \") \"{secret}"),
+            format!("Authorization: Bearer \\\"\\\"{secret}"),
+            format!("Authorization: Bearer Token \"\"{secret}"),
+            format!("Authorization: Bearer Token ){secret}"),
+            format!("Authorization: Bearer Token ,{secret}"),
+            format!("Authorization: Bearer abcdef123456,{secret}"),
+            format!("Authorization: Bearer Token abcdef123456,{secret}"),
+            format!("Authorization: Bearer abcdef123456,mac={secret}"),
+            format!("Authorization: Bearer abcdef123456;mac={secret}"),
+            format!("Authorization: Hawk abcdef123456,{secret}"),
+            format!("Authorization: Bearer abcdef123456){secret}"),
+            format!("Authorization: Bearer abcdef123456]{secret}"),
+            format!("Authorization: Bearer abcdef123456\"{secret}"),
+            format!("Authorization: Bearer abcdef123456\\{secret}"),
+            format!("Authorization: Bearer \"public\",mac={secret}"),
+            format!("Authorization: Bearer \"public\";mac={secret}"),
+            format!("Authorization: Bearer ***,{secret}"),
+            format!("Authorization=Bearer abcdef123456,{secret}&next=1"),
+            format!("Authorization=Bearer abcdef123456){secret}&next=1"),
         ],
     );
     // The strict bare-Bearer lane's uniform-shape predicate: a lowercase
@@ -508,6 +550,16 @@ fuzz_target!(|s: &str| {
     assert_trailing_field_kept(RuleSet::API_KEY_HEADERS, &api_key_list_with_field);
     assert_trailing_field_kept(RuleSet::ALL, &api_key_list_with_field);
 
+    // A nested scheme at a flattened record boundary still masks its inner
+    // credential and preserves the separator and following record.
+    assert_eq!(
+        scrub_log_text(
+            r"Authorization: Bearer Token \nNext: ok",
+            RuleSet::AUTH_HEADERS_STRICT
+        )
+        .as_ref(),
+        r"Authorization: Bearer *** \nNext: ok"
+    );
     // Fixed convergence regression cases (input-independent):
     // both convergence corners the scrub chain must absorb in ONE call: a
     // param mask that deletes the `/` capping the userinfo password run

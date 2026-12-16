@@ -50,8 +50,9 @@ What this gate pins, oracle-derived literal by literal:
   ``jwt_tokens``, conninfo, and ``secret_tokens``.
 - auth_headers_extended (opt-in): ``Authorization`` and
   ``Proxy-Authorization`` only, under the closed scheme table (the 14 IANA
-  HTTP Authentication Schemes plus ``Token``/``ApiKey``/``NTLM``/
-  ``AWS4-HMAC-SHA256``; published as ``AUTH_HEADER_SCHEMES``) and the
+  HTTP Authentication Schemes plus ``Token``, ``ApiKey``, ``NTLM``,
+  ``AWS4-HMAC-SHA256``, and ``Hawk``; published as
+  ``AUTH_HEADER_SCHEMES``) and the
   structural RFC 9110 §11.4 value grammar: a
   known scheme plus horizontal whitespace, then either a comma-separated
   ``#auth-param`` list or a single token (``Basic abc==`` is never misread as
@@ -63,16 +64,21 @@ What this gate pins, oracle-derived literal by literal:
   value is left alone.
 - auth_headers_strict (opt-in): the same names and frames, with the
   scheme table as the only exemption. A known scheme keeps
-  ``auth_headers_extended``'s precise span; every value no scheme vouches for
+  ``auth_headers_extended``'s precise span and resolves a bare non-parameter
+  credential at the RFC 9110 single-credential boundary, so trailing log
+  prose survives (``Authorization: Bearer super-secret-jwt db connection
+  dropped`` -> ``Authorization: Bearer *** db connection dropped``) while a
+  nested known scheme, an unclosed or quote-desynchronized value, and a
+  closer-led value fail closed. Every value no scheme vouches for
   fails closed to ``***``, so ``Authorization: opaque_tok``,
   ``Authorization=opaque_tok``, ``{"authorization": "short_tok"}``, and
   ``Authorization: CustomScheme secret-value`` all mask whole. An unknown
   ``<word> ***`` gets no exemption either
-  (``Authorization: my_secret_token ***`` -> ``Authorization: ***``). A bare
-  value stops at the earliest strict terminator: a real or literal
-  ``\r``/``\n``, ``&``, an unquoted structural closer, a following ``name=``
-  field, or a trailing ``,``/``;`` at a record boundary. Disclosed tradeoff:
-  ``authorization: granted`` masks.
+  (``Authorization: my_secret_token ***`` -> ``Authorization: ***``). A
+  scheme-less bare value stops at the earliest strict terminator: a real or
+  literal ``\r``/``\n``, ``&``, an unquoted structural closer, a following
+  ``name=`` field, or a trailing ``,``/``;`` at a record boundary. Disclosed
+  tradeoff: ``authorization: granted`` masks.
 - bare_bearer (opt-in): a token-shaped bare ``Bearer <token>`` span masks to
   ``Bearer ***``, covering the short and digit-free credentials
   ``auth_headers``' conservative bare-scheme guard spares. The wider shape is
@@ -183,7 +189,14 @@ from hypothesis import strategies as st
 
 import reference
 from reference import reference_scrub_log_text
-from tors import LOG_RULES_ALL, LOG_RULES_DEFAULT, scrub_log_text
+from tors import (
+    AUTH_HEADER_SCHEMES,
+    LOG_RULES_ALL,
+    LOG_RULES_DEFAULT,
+    CompiledRedactor,
+    Rule,
+    scrub_log_text,
+)
 
 # The extended credential-key set's names (the uri_query_creds_extended
 # rule), one spelling for the per-name vectors and the completeness lanes
@@ -231,6 +244,7 @@ LIBPQ = ["libpq_conninfo_creds"]
 AUTH = ["auth_headers"]
 AUTH_EXTENDED = ["auth_headers_extended"]
 AUTH_STRICT = ["auth_headers_strict"]
+_STRICT_ONE_SHOT = CompiledRedactor([Rule.builtin("strict", "log:auth_headers_strict")])
 BARE_BEARER = ["bare_bearer"]
 BARE_BEARER_STRICT = ["bare_bearer_strict"]
 API_KEY = ["api_key_headers"]
@@ -2031,7 +2045,7 @@ class TestBareBearer:
                 "Authorization: Bearer *** ab1234)",
                 "Authorization: Bearer (Bearer ***)",
                 "Authorization: Bearer *** ***)",
-                "Authorization: Bearer ***",
+                "Authorization: Bearer *** ***)",
                 "ab1234",
             ),
             (
@@ -2406,34 +2420,88 @@ class TestAuthHeadersExtended:
         assert scrub_log_text(text, AUTH_EXTENDED) == expected
         assert reference_scrub_log_text(text, AUTH_EXTENDED) == expected
 
-    @pytest.mark.parametrize(
-        "scheme",
-        [
-            "Basic",
-            "Bearer",
-            "Concealed",
-            "Digest",
-            "DPoP",
-            "GNAP",
-            "HOBA",
-            "Mutual",
-            "Negotiate",
-            "OAuth",
-            "PrivateToken",
-            "SCRAM-SHA-1",
-            "SCRAM-SHA-256",
-            "vapid",
-            "Token",
-            "ApiKey",
-            "NTLM",
-            "AWS4-HMAC-SHA256",
-        ],
-    )
+    @pytest.mark.parametrize("scheme", AUTH_HEADER_SCHEMES)
     def test_every_closed_table_scheme_masks(self, scheme: str) -> None:
         text = f"Authorization: {scheme} credential123"
         expected = f"Authorization: {scheme} ***"
         assert scrub_log_text(text, AUTH_EXTENDED) == expected
         assert reference_scrub_log_text(text, AUTH_EXTENDED) == expected
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                "Authorization: Hawk mac=SECRETMARKER123",
+                "Authorization: Hawk ***",
+            ),
+            (
+                'Authorization: Hawk mac="SECRETMARKER123"',
+                "Authorization: Hawk ***",
+            ),
+            (
+                'Authorization: Hawk id="abc",mac="SECRETMARKER123"',
+                "Authorization: Hawk ***",
+            ),
+            (
+                "Authorization: Hawk id=abc, mac=SECRETMARKER123",
+                "Authorization: Hawk ***",
+            ),
+            (
+                'Authorization: Hawk id="abc",mac="SECRET" status=500',
+                "Authorization: Hawk *** status=500",
+            ),
+            (
+                'Authorization: Hawk id="unclosed,mac="SECRET',
+                "Authorization: Hawk ***",
+            ),
+            (
+                'Authorization=Hawk id="a&b",mac="SECRET"&next=1',
+                "Authorization=Hawk ***&next=1",
+            ),
+            ("Authorization: Hawk id=, mac=SECRETMARKER123", "Authorization: Hawk ***"),
+            ("Authorization: Hawk status=500", "Authorization: Hawk ***"),
+        ],
+        ids=[
+            "single-param",
+            "quoted-single",
+            "quoted-chain",
+            "unquoted-chain",
+            "trailing-field",
+            "quote-desynced",
+            "bare-eq-query",
+            "malformed-param",
+            "status-field",
+        ],
+    )
+    def test_the_hawk_scheme_masks_the_structural_grammar_in_every_auth_lane(
+        self, text: str, expected: str
+    ) -> None:
+        for rules in (
+            AUTH_EXTENDED,
+            AUTH_STRICT,
+            AUTH_STRICT + AUTH_EXTENDED,
+            LOG_RULES_ALL,
+        ):
+            assert scrub_log_text(text, rules) == expected, (text, rules)
+            assert reference_scrub_log_text(text, rules) == expected, (text, rules)
+
+    @pytest.mark.parametrize("scheme", ["Hawk", "hawk", "HAWK", "hAwK"])
+    def test_the_hawk_scheme_masks_case_insensitively_in_every_auth_lane(
+        self, scheme: str
+    ) -> None:
+        text = f"Authorization: {scheme} mac=SECRETMARKER123"
+        expected = f"Authorization: {scheme} ***"
+        for rules in (
+            AUTH_EXTENDED,
+            AUTH_STRICT,
+            AUTH_STRICT + AUTH_EXTENDED,
+            LOG_RULES_ALL,
+        ):
+            assert scrub_log_text(text, rules) == expected, rules
+            assert reference_scrub_log_text(text, rules) == expected, rules
+        # The default lane's three-scheme set is unchanged, so `Hawk` stays put.
+        assert scrub_log_text(text, AUTH) is text
+        assert scrub_log_text(text, LOG_RULES_DEFAULT) is text
 
     @pytest.mark.parametrize(
         ("text", "expected"),
@@ -2713,8 +2781,9 @@ class TestAuthHeadersStrict:
             # material, so prose behind the header name masks too.
             ("authorization: granted", "authorization: ***"),
             # A known scheme keeps its scheme prefix and `#auth-param` / quoted
-            # spans, while bare non-parameter values fail closed on nested
-            # schemes and trailing suffix material.
+            # spans, while a bare non-parameter credential resolves one RFC 9110
+            # credential so a nested scheme fails closed and trailing prose
+            # survives.
             (
                 "Authorization: Bearer abcdef123456",
                 "Authorization: Bearer ***",
@@ -2735,27 +2804,15 @@ class TestAuthHeadersStrict:
                 "Authorization: Bearer abc status=500",
                 "Authorization: Bearer *** status=500",
             ),
-            (
-                "Authorization: Bearer *** secretmaterial",
-                "Authorization: Bearer *** ***",
-            ),
-            (
-                "Authorization: Bearer github~abc1234def56 trailing",
-                "Authorization: Bearer github~abc1234def56 ***",
-            ),
             # Unknown-scheme RFC 9110 `#auth-param` lists (quoted, comma-chained,
             # or malformed/quote-desynced) fail closed whole to `***`, while
             # bare-`=` fields still respect `&` outside quotes.
-            (
-                'Authorization: Hawk id="abc",mac="SECRETMARKER123"',
-                "Authorization: ***",
-            ),
             (
                 'Authorization: Signature keyId="k",signature="SECRETMARKER123"',
                 "Authorization: ***",
             ),
             (
-                "Authorization: Hawk id=abc, mac=SECRETMARKER123",
+                'Authorization: CustomScheme id="abc",mac="SECRETMARKER123"',
                 "Authorization: ***",
             ),
             (
@@ -2763,19 +2820,23 @@ class TestAuthHeadersStrict:
                 "Authorization: ***",
             ),
             (
-                'Authorization: Hawk id="abc",mac="SECRET" status=500',
-                "Authorization: *** status=500",
-            ),
-            (
-                'Authorization: Hawk id="unclosed,mac="SECRET',
+                "Authorization: Signature keyId=k, signature=SECRETMARKER123",
                 "Authorization: ***",
             ),
             (
-                'Authorization=Hawk id="a&b",mac="SECRET"&next=1',
+                'Authorization: Signature id="abc",mac="SECRET" status=500',
+                "Authorization: *** status=500",
+            ),
+            (
+                'Authorization: CustomScheme id="unclosed,mac="SECRET',
+                "Authorization: ***",
+            ),
+            (
+                'Authorization=Signature id="a&b",mac="SECRET"&next=1',
                 "Authorization=***&next=1",
             ),
             (
-                "Authorization: Hawk id=, mac=SECRETMARKER123",
+                "Authorization: Signature id=, mac=SECRETMARKER123",
                 "Authorization: ***",
             ),
             # A bare value stops at the next field, closer, or record end.
@@ -2901,6 +2962,14 @@ class TestAuthHeadersStrict:
         ):
             once = scrub_log_text(text, AUTH_STRICT)
             assert scrub_log_text(once, AUTH_STRICT) == once, text
+        # An already-redacted known-scheme credential and the prose after it are
+        # both outside the credential, so the lane borrows the input.
+        for text in (
+            "Authorization: Bearer *** db prose",
+            "Authorization: Bearer github~abc1234def56 db prose",
+        ):
+            assert scrub_log_text(text, AUTH_STRICT) is text, text
+            assert reference_scrub_log_text(text, AUTH_STRICT) == text, text
 
     def test_the_lane_widens_the_extended_lane_on_a_union(self) -> None:
         # Selected together, both grammars scan and the widest span wins, so a
@@ -2910,6 +2979,630 @@ class TestAuthHeadersStrict:
         assert scrub_log_text(text, AUTH_EXTENDED) == text
         assert scrub_log_text(text, both) == "Authorization: ***"
         assert reference_scrub_log_text(text, both) == "Authorization: ***"
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                "Authorization: Bearer super-secret-jwt db connection dropped",
+                "Authorization: Bearer *** db connection dropped",
+            ),
+            (
+                "authorization=Bearer super-secret-jwt db prose&next=1",
+                "authorization=Bearer *** db prose&next=1",
+            ),
+            (
+                "Proxy-Authorization: Digest dXNlcjpwYXNz api_\u212aey=hunter2",
+                "Proxy-Authorization: Digest *** api_\u212aey=hunter2",
+            ),
+            (
+                'Authorization: Hawk id="abc", mac="secret" db connection dropped',
+                "Authorization: Hawk *** db connection dropped",
+            ),
+            (
+                "Authorization: Digest response=deadbeef db connection dropped",
+                "Authorization: Digest *** db connection dropped",
+            ),
+            (
+                'Authorization: Bearer "secret" db prose',
+                "Authorization: Bearer *** db prose",
+            ),
+            (
+                'Authorization: Bearer ":secret" db prose',
+                "Authorization: Bearer *** db prose",
+            ),
+            (
+                'Authorization: Bearer Token ":secret" db prose',
+                "Authorization: Bearer *** db prose",
+            ),
+            (
+                'Authorization: Bearer "; " db prose',
+                "Authorization: Bearer *** db prose",
+            ),
+            (
+                r'Authorization: Bearer \"secret\" db prose',
+                "Authorization: Bearer *** db prose",
+            ),
+            (
+                'Authorization: Bearer " " db prose',
+                "Authorization: Bearer *** db prose",
+            ),
+            (
+                r'Authorization: Bearer \" \" db prose',
+                "Authorization: Bearer *** db prose",
+            ),
+            (
+                "Authorization: Bearer Token Authorization: Bearer abcdef",
+                "Authorization: Bearer *** Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer Token Bearer: abcdef",
+                "Authorization: Bearer *** abcdef",
+            ),
+            (
+                'Authorization: Bearer Token ""',
+                'Authorization: Bearer *** ""',
+            ),
+            (
+                r'Authorization: Bearer Token \"\" db prose',
+                r'Authorization: Bearer *** \"\" db prose',
+            ),
+            (
+                "Authorization: Bearer Token )",
+                "Authorization: Bearer *** )",
+            ),
+            (
+                "Authorization: Bearer Token\nNext: ok",
+                "Authorization: Bearer ***\nNext: ok",
+            ),
+            (
+                r"Authorization: Bearer Token \nNext: ok",
+                r"Authorization: Bearer *** \nNext: ok",
+            ),
+            (
+                r"Authorization: Bearer Token \rNext: ok",
+                r"Authorization: Bearer *** \rNext: ok",
+            ),
+            (
+                "Authorization: Bearer Token \\",
+                "Authorization: Bearer *** \\",
+            ),
+            (
+                "Authorization: Bearer Token",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer abcdef123456, mac=secret",
+                "Authorization: Bearer ***, mac=secret",
+            ),
+            (
+                "Authorization=Bearer abcdef123456&next=1",
+                "Authorization=Bearer ***&next=1",
+            ),
+            (
+                '{"msg": "failed Authorization: Bearer abcdef123456"}',
+                '{"msg": "failed Authorization: Bearer ***"}',
+            ),
+            (
+                '{"msg":"failed Authorization: Bearer abcdef123456","level":"INFO","code":500}',
+                '{"msg":"failed Authorization: Bearer ***","level":"INFO","code":500}',
+            ),
+            (
+                r'{\"msg\": \"failed Authorization: Bearer abcdef123456\", \"next\": 1}',
+                r'{\"msg\": \"failed Authorization: Bearer ***\", \"next\": 1}',
+            ),
+        ],
+    )
+    def test_known_scheme_credentials_preserve_trailing_log_prose(
+        self, text: str, expected: str
+    ) -> None:
+        # A known scheme introduces one RFC 9110 credential, so the diagnostic
+        # prose after it survives. The same value comes back from the strict
+        # lane alone, from every combination that includes it, and from the
+        # whole preset, and it is its own second-round fixed point.
+        for rules in (
+            AUTH_STRICT,
+            AUTH_EXTENDED + AUTH_STRICT,
+            AUTH + AUTH_STRICT,
+            AUTH + AUTH_EXTENDED + AUTH_STRICT,
+            LOG_RULES_ALL,
+        ):
+            assert scrub_log_text(text, rules) == expected, (text, rules)
+            assert reference_scrub_log_text(text, rules) == expected, (text, rules)
+        assert scrub_log_text(expected, AUTH_STRICT) == expected, expected
+        assert reference_scrub_log_text(expected, AUTH_STRICT) == expected, expected
+        # The boundary resolves in one grammar round, so the first round is
+        # already the final value.
+        assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
+    def test_quoted_credential_preserves_an_outer_closer_before_record_boundaries(
+        self,
+    ) -> None:
+        for text, expected in (
+            (
+                r'Authorization: Bearer "secret")\nNext: ok',
+                r'Authorization: Bearer ***)\nNext: ok',
+            ),
+            (
+                r'Authorization: Bearer "secret")\tAuthorization: Bearer abcdef',
+                r'Authorization: Bearer ***)\tAuthorization: Bearer ***',
+            ),
+            (
+                r'Authorization: Bearer "secret")|Authorization: Bearer abcdef',
+                r'Authorization: Bearer ***)|Authorization: Bearer ***',
+            ),
+        ):
+            assert scrub_log_text(text, AUTH_STRICT) == expected
+            assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+            assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                'Authorization: Bearer "unclosed secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer " status=secret',
+                "Authorization: Bearer *** status=secret",
+            ),
+            (
+                'Authorization: Bearer "})secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer "&secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer Token "})secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                r'Authorization: Bearer \""secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer "secret"glued status=500',
+                "Authorization: Bearer *** status=500",
+            ),
+            (
+                'Authorization: Bearer "secret"next": 1',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer ", "next": "secretmaterial',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer ", "next": "safe"secretmaterial',
+                "Authorization: Bearer ***",
+            ),
+            (
+                r'Authorization: Bearer \", \"next\": \"secretmaterial',
+                "Authorization: Bearer ***",
+            ),
+            (
+                r'Authorization: Bearer \"secret"glued',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer "secret\'glued',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer ""secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                r'Authorization: Bearer \"\"secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer """secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer "public""secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                r'Authorization: Bearer \"public\"\"secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer "secret")secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer ") "secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer Token ") "secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                r'Authorization: Bearer \") \"secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer "secret",secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                r'Authorization: Bearer \"secret\")secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer Token ""secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                r'Authorization: Bearer Token \"\"secret',
+                "Authorization: Bearer ***",
+            ),
+            ("Authorization: Bearer )secret", "Authorization: Bearer ***"),
+            ("Authorization: Bearer ]secret", "Authorization: Bearer ***"),
+            ("Authorization: Bearer }secret", "Authorization: Bearer ***"),
+            ("Authorization: Bearer >secret", "Authorization: Bearer ***"),
+            ("Authorization: Bearer &secret", "Authorization: Bearer ***"),
+            (
+                "Authorization: Bearer Bearer 1234567890",
+                "Authorization: Bearer ***",
+            ),
+            ("Authorization: Bearer Token expired", "Authorization: Bearer ***"),
+            (
+                "Authorization: Bearer Token status=500",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer Token mac=secret",
+                "Authorization: Bearer ***",
+            ),
+            ("Authorization: Bearer ***secret", "Authorization: Bearer ***"),
+            (
+                "Authorization: Bearer github~abc1234def56secret",
+                "Authorization: Bearer ***",
+            ),
+            # A `,`/`;`-led value cannot open an RFC 9110 token, so it is
+            # malformed credential material and fails closed too.
+            (
+                "Authorization: Bearer ,hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer ;hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer Token ,hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            # Glued compact `,`/`;`, closer, quote, and backslash tails on an
+            # ordinary bare token or closed quote fail closed while respecting
+            # query `&` and clean outer JSON/repr closers.
+            (
+                "Authorization: Bearer abcdef123456,hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer Token abcdef123456,hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer abcdef123456,mac=secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer abcdef123456;mac=secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Hawk abcdef123456,hunter2secret",
+                "Authorization: Hawk ***",
+            ),
+            (
+                "Authorization: Bearer abcdef123456)hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer abcdef123456]hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer abcdef123456}hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer abcdef123456>hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer abcdef123456"secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456\secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                r'Authorization: Bearer abcdef123456\"secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer "secret",mac=secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer "secret";mac=secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer ***,hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer ***,mac=secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer ***)hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer ***"secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer github~abc1234def56,hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization=Bearer abcdef123456,hunter2secret&next=1",
+                "Authorization=Bearer ***&next=1",
+            ),
+            (
+                "Authorization=Bearer abcdef123456)hunter2secret&next=1",
+                "Authorization=Bearer ***&next=1",
+            ),
+            (
+                '{"msg": "failed Authorization: Bearer abcdef123456,hunter2secret"}',
+                '{"msg": "failed Authorization: Bearer ***"}',
+            ),
+            (
+                'Authorization: Bearer "secret"&tenant=acme',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer "secret"&foo',
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer tok&tenant=acme",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer ***&db=1",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer github~0123456789ab&db=1",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer )secret&tenant=acme",
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer "unclosed&tenant=acme',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization=Bearer "unclosed&tenant=acme',
+                "Authorization=Bearer ***",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456\tsecretmaterial",
+                "Authorization: Bearer ***",
+            ),
+            (
+                r'Authorization: Bearer "abc"\tsecretmaterial',
+                "Authorization: Bearer ***",
+            ),
+        ],
+    )
+    def test_known_scheme_credentials_fail_closed_on_malformed_values(
+        self, text: str, expected: str
+    ) -> None:
+        # An unclosed or quote-desynchronized value, a closer-led value, a
+        # nested known scheme, and a token glued to more material all mask the
+        # whole credential in one round, under the strict lane and under every
+        # rule.
+        assert _STRICT_ONE_SHOT.scrub(text) == expected, text
+        for rules in (AUTH_STRICT, AUTH_EXTENDED + AUTH_STRICT, LOG_RULES_ALL):
+            assert scrub_log_text(text, rules) == expected, (text, rules)
+            assert reference_scrub_log_text(text, rules) == expected, (text, rules)
+        assert scrub_log_text(expected, AUTH_STRICT) is expected, expected
+
+    @pytest.mark.parametrize(
+        ("text", "expected_strict", "expected_all"),
+        [
+            (
+                "Authorization: Bearer abcdef123456,Cookie: sid=secret",
+                "Authorization: Bearer ***,Cookie: sid=secret",
+                "Authorization: Bearer ***,Cookie: ***",
+            ),
+            (
+                'Authorization=Bearer "secret"&tenant=acme',
+                "Authorization=Bearer ***&tenant=acme",
+                "Authorization=Bearer ***&tenant=acme",
+            ),
+            (
+                "Authorization: Bearer Token |Cookie: sid=secret",
+                "Authorization: Bearer *** |Cookie: sid=secret",
+                "Authorization: Bearer *** |Cookie: ***",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456\tCookie: sid=secret",
+                r"Authorization: Bearer ***\tCookie: sid=secret",
+                r"Authorization: Bearer ***\tCookie: ***",
+            ),
+            (
+                r'Authorization: Bearer "abc"\tCookie: sid=secret',
+                r"Authorization: Bearer ***\tCookie: sid=secret",
+                r"Authorization: Bearer ***\tCookie: ***",
+            ),
+            (
+                "(Authorization: Bearer abcdef123456)",
+                "(Authorization: Bearer ***)",
+                "(Authorization: Bearer ***",
+            ),
+            (
+                "(Authorization: Bearer abcdef123456) db prose",
+                "(Authorization: Bearer ***) db prose",
+                "(Authorization: Bearer *** db prose",
+            ),
+            (
+                "Authorization: Bearer ***, next=1",
+                "Authorization: Bearer ***, next=1",
+                "Authorization: Bearer ***, next=1",
+            ),
+            (
+                "Authorization=Bearer ***&next=1",
+                "Authorization=Bearer ***&next=1",
+                "Authorization=Bearer ***&next=1",
+            ),
+            (
+                "Authorization=Bearer ***&tenant=acme",
+                "Authorization=Bearer ***&tenant=acme",
+                "Authorization=Bearer ***&tenant=acme",
+            ),
+            (
+                "Authorization=Bearer github~0123456789ab&db=1",
+                "Authorization=Bearer github~0123456789ab&db=1",
+                "Authorization=Bearer github~0123456789ab&db=1",
+            ),
+            (
+                "Authorization: Bearer secret1 secret2",
+                "Authorization: Bearer *** secret2",
+                "Authorization: Bearer *** secret2",
+            ),
+            (
+                "Authorization: Bearer CustomScheme secret-value",
+                "Authorization: Bearer *** secret-value",
+                "Authorization: Bearer *** secret-value",
+            ),
+            (
+                "Authorization: Bearer *** secretmaterial",
+                "Authorization: Bearer *** secretmaterial",
+                "Authorization: Bearer *** secretmaterial",
+            ),
+            (
+                'Authorization: Bearer *** "secret"',
+                'Authorization: Bearer *** "secret"',
+                'Authorization: Bearer *** "secret"',
+            ),
+            (
+                "Authorization: Bearer *** Bearer 1234567890",
+                "Authorization: Bearer *** Bearer 1234567890",
+                "Authorization: Bearer *** Bearer ***",
+            ),
+            (
+                "Authorization: Bearer Token Cookie: sid=secret",
+                "Authorization: Bearer *** Cookie: sid=secret",
+                "Authorization: Bearer *** Cookie: ***",
+            ),
+            (
+                "Authorization: Bearer Token ,Cookie: sid=secret",
+                "Authorization: Bearer *** ,Cookie: sid=secret",
+                "Authorization: Bearer *** ,Cookie: ***",
+            ),
+        ],
+    )
+    def test_the_single_credential_boundary_residuals_are_pinned(
+        self, text: str, expected_strict: str, expected_all: str
+    ) -> None:
+        # Material after a resolved credential is prose to this lane, so the
+        # strict rule keeps its own verdict in one round while a later rule
+        # still owns the header or key it recognizes.
+        assert _STRICT_ONE_SHOT.scrub(text) == expected_strict, text
+        assert scrub_log_text(text, AUTH_STRICT) == expected_strict, text
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected_strict, text
+        assert scrub_log_text(expected_strict, AUTH_STRICT) is expected_strict, (
+            expected_strict
+        )
+        assert scrub_log_text(text, LOG_RULES_ALL) == expected_all, text
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected_all, text
+
+    @pytest.mark.parametrize(
+        ("text", "expected_strict", "expected_with_cookie"),
+        [
+            (
+                'Authorization: Bearer "secret"|Cookie: sid=secret',
+                "Authorization: Bearer ***|Cookie: sid=secret",
+                "Authorization: Bearer ***|Cookie: ***",
+            ),
+            (
+                'Authorization: Bearer "secret"&Cookie: sid=secret',
+                "Authorization: Bearer ***&Cookie: sid=secret",
+                "Authorization: Bearer ***&Cookie: ***",
+            ),
+            (
+                "Authorization: Bearer ***|Cookie: sid=secret",
+                "Authorization: Bearer ***|Cookie: sid=secret",
+                "Authorization: Bearer ***|Cookie: ***",
+            ),
+            (
+                "Authorization: Bearer ***&Cookie: sid=secret",
+                "Authorization: Bearer ***&Cookie: sid=secret",
+                "Authorization: Bearer ***&Cookie: ***",
+            ),
+        ],
+    )
+    def test_anchor_separators_after_known_scheme_credentials_stay_one_round_fixed_points(
+        self, text: str, expected_strict: str, expected_with_cookie: str
+    ) -> None:
+        assert _STRICT_ONE_SHOT.scrub(text) == expected_strict, text
+        assert scrub_log_text(text, AUTH_STRICT) == expected_strict, text
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected_strict, text
+        assert scrub_log_text(expected_strict, AUTH_STRICT) is expected_strict, (
+            expected_strict
+        )
+        strict_and_cookie = ["auth_headers_strict", "cookie_headers"]
+        assert scrub_log_text(text, strict_and_cookie) == expected_with_cookie, text
+        assert (
+            reference_scrub_log_text(text, strict_and_cookie) == expected_with_cookie
+        ), text
+
+    def test_the_known_scheme_boundary_is_asymmetrical_with_the_opaque_arm(self) -> None:
+        # The scheme-less and api-key arms keep the strict bare scanner, which
+        # preserves a leading correlation token and masks the rest, while a
+        # known-scheme credential ends at its own single-token boundary.
+        for text, expected in (
+            ("Authorization: CustomScheme secret-value", "Authorization: ***"),
+            ("Authorization: opaque_tok&next=1", "Authorization: ***&next=1"),
+            (
+                "Authorization: github~abc1234def56 trailing",
+                "Authorization: github~abc1234def56 ***",
+            ),
+        ):
+            assert scrub_log_text(text, AUTH_STRICT) == expected, text
+            assert reference_scrub_log_text(text, AUTH_STRICT) == expected, text
+        api_key = "x-api-key: github~abc1234def56 trailing"
+        assert scrub_log_text(api_key, API_KEY) == (
+            "x-api-key: github~abc1234def56 ***"
+        )
+        assert reference_scrub_log_text(api_key, API_KEY) == (
+            "x-api-key: github~abc1234def56 ***"
+        )
+        api_key_masked = "x-api-key: ***&db=1"
+        assert scrub_log_text(api_key_masked, API_KEY) is api_key_masked
+        assert reference_scrub_log_text(api_key_masked, API_KEY) == api_key_masked
+        followed = "Authorization: Bearer github~abc1234def56 db prose"
+        assert scrub_log_text(followed, AUTH_STRICT) is followed
+        assert reference_scrub_log_text(followed, AUTH_STRICT) == followed
 
     @pytest.mark.parametrize(
         ("text", "expected"),
@@ -2935,7 +3628,6 @@ class TestAuthHeadersStrict:
             ("Authorization: Bearer >secret", "Authorization: Bearer ***"),
             ("Authorization: Bearer &secret", "Authorization: Bearer ***"),
             ("Authorization: )sk-live-1", "Authorization: ***"),
-            ('Authorization: Bearer *** "secret"', "Authorization: Bearer *** ***"),
             ("Authorization: *** )secret", "Authorization: *** ***"),
         ],
     )
@@ -2965,9 +3657,15 @@ class TestAuthHeadersStrict:
             '{"msg": "failed Authorization: Bearer "}',
             '{"msg": "Authorization: ", "next": 1}',
             '{"msg": "failed Authorization: Bearer ", "next": 1}',
+            r'{\"msg\": \"failed Authorization: Bearer \", \"next\": 1}',
             "Authorization=&next=1",
             "Authorization=Bearer &next=1",
+            'Authorization: Bearer ", "next": 1',
+            'Authorization: Bearer ", "next": "safe"',
+            r'Authorization: Bearer \", \"next\": \"safe\"',
             'Authorization: Bearer ""',
+            'Authorization: Bearer "" db prose',
+            r'Authorization: Bearer \"\" db prose',
             "Authorization: ***",
             "Authorization: Bearer ***",
             "Authorization: github~abc1234def56",
@@ -2982,6 +3680,13 @@ class TestAuthHeadersStrict:
         expected = "(Authorization: ) Cookie: ***"
         assert scrub_log_text(text, LOG_RULES_ALL) == expected
         assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
+
+    def test_quoted_header_frames_keep_the_whole_value_fail_closed(self) -> None:
+        text = '{"Authorization": "Bearer *** secret"}'
+        expected = '{"Authorization": "Bearer ***"}'
+
+        assert scrub_log_text(text, AUTH_STRICT) == expected
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected
 
     @pytest.mark.parametrize(
         ("text", "expected_strict", "expected_all"),

@@ -1456,6 +1456,78 @@ def test_builtin_auth_headers_extended_masks_the_structural_grammar() -> None:
         assert redactor.find_spans(untouched) == [], untouched
 
 
+def test_the_hawk_scheme_masks_through_every_compiled_auth_stage() -> None:
+    text = "Authorization: Hawk mac=SECRETMARKER123"
+    for builtin in (
+        "log:auth_headers_extended",
+        "log:auth_headers_strict",
+        "log:all",
+    ):
+        redactor = tors.CompiledRedactor([tors.Rule.builtin("auth", builtin)])
+        assert redactor.scrub(text) == "Authorization: Hawk ***", builtin
+
+
+def test_builtin_auth_headers_strict_resolves_one_credential_and_keeps_prose() -> None:
+    """The strict builtin resolves one RFC 9110 credential, so diagnostic prose
+    after it survives, the reported span covers only the credential, and an
+    allowlisted value survives whole. A staged extended-then-strict redactor
+    keeps the extended lane's own single-token span, which is why the staged
+    output differs from the one-shot one on a nested scheme."""
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.builtin("auth", "log:auth_headers_strict")]
+    )
+    text = "Authorization: Bearer super-secret-jwt db connection dropped"
+    assert redactor.scrub(text) == "Authorization: Bearer *** db connection dropped"
+    assert redactor.scrub(text) == tors.scrub_log_text(text, ["auth_headers_strict"])
+    assert redactor.find_spans(text) == [
+        {"start": 22, "end": 38, "rule": "auth", "label": "auth"}
+    ]
+
+    allowlisted = "Authorization: Bearer public_tok db prose"
+    allow = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin(
+                "auth", "log:auth_headers_strict", allow_exact=["public_tok"]
+            )
+        ]
+    )
+    assert allow.scrub(allowlisted) is allowlisted
+    assert allow.find_spans(allowlisted) == []
+
+    staged = tors.CompiledRedactor(
+        [
+            tors.Rule.builtin("wide", "log:auth_headers_extended", stage=0),
+            tors.Rule.builtin("narrow", "log:auth_headers_strict", stage=1),
+        ]
+    )
+    assert staged.scrub(text) == "Authorization: Bearer *** db connection dropped"
+    for case, one_shot, staged_out in (
+        (
+            "Authorization: Bearer Token status=500",
+            "Authorization: Bearer ***",
+            "Authorization: Bearer *** status=500",
+        ),
+        (
+            "Authorization: Bearer Token mac=secret",
+            "Authorization: Bearer ***",
+            "Authorization: Bearer *** mac=secret",
+        ),
+        (
+            "Authorization: Bearer Token Bearer: abcdef",
+            "Authorization: Bearer *** abcdef",
+            "Authorization: Bearer *** Bearer: abcdef",
+        ),
+    ):
+        assert redactor.scrub(case) == one_shot, case
+        assert staged.scrub(case) == staged_out, case
+        # The extended stage owns the inner scheme token; the strict stage has
+        # nothing left to mask in that already-masked value.
+        assert [
+            (span["start"], span["end"], span["rule"])
+            for span in staged.find_spans(case)
+        ] == [(22, 27, "wide")], case
+
+
 def test_builtin_uri_userinfo_passwordless_masks_a_colon_free_authority() -> None:
     redactor = tors.CompiledRedactor(
         [tors.Rule.builtin("passwordless", "log:uri_userinfo_passwordless")]

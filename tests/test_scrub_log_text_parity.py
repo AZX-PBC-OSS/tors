@@ -56,7 +56,9 @@ alphanumeric predicate; ``auth_headers_extended`` matching ``Authorization`` and
 structural
 ``#auth-param`` / opaque-token value grammar across all four frames;
 ``auth_headers_strict`` the same headers and frames with only the scheme table
-as an exemption, so a value no scheme vouches for fails closed to ``***``) and
+as an exemption, a known scheme resolving one RFC 9110 credential so trailing
+log prose survives, and a value no scheme vouches for failing closed to
+``***``) and
 overlapping value spans are unioned before splicing, keeping the widest
 selected span across the active lanes while ensuring a framed header value
 never hides a following bare-Bearer credential; the conninfo pass is ONE pass
@@ -1905,6 +1907,8 @@ _AUTH_EXTENDED_PIECES = st.lists(
             "ApiKey ",
             "Token ",
             "NTLM ",
+            "Hawk ",
+            "Signature ",
             "Mutual ",
             "MUTUAL ",
             "dXNlcjpwYXNz",
@@ -1918,15 +1922,21 @@ _AUTH_EXTENDED_PIECES = st.lists(
             "Signature=abc",
             ", ",
             ";",
+            "&",
+            "|",
             "/",
             ")",
             "]",
             "}",
             ">",
+            "Cookie: ",
+            r"\t",
             " \"admin\"",
             "InvalidSignature",
             "PermissionDenied",
             "status=200",
+            " db connection dropped",
+            " api_\u212aey=hunter2",
             "***",
             "unable to authenticate",
             "\\",
@@ -1990,6 +2000,7 @@ def _auth_extended_texts(draw: st.DrawFn) -> str:
                     " status=200",
                     ", status=200",
                     "; next=ok",
+                    "&next=1",
                     ")",
                     "\nNext: ok",
                     r"\nHost: example",
@@ -2042,30 +2053,7 @@ def _auth_extended_texts(draw: st.DrawFn) -> str:
         )
 
     def draw_known_token() -> str:
-        scheme = draw(
-            st.sampled_from(
-                [
-                    "Bearer",
-                    "Basic",
-                    "Concealed",
-                    "Digest",
-                    "DPoP",
-                    "GNAP",
-                    "HOBA",
-                    "Mutual",
-                    "Negotiate",
-                    "OAuth",
-                    "PrivateToken",
-                    "SCRAM-SHA-1",
-                    "SCRAM-SHA-256",
-                    "vapid",
-                    "Token",
-                    "ApiKey",
-                    "NTLM",
-                    "AWS4-HMAC-SHA256",
-                ]
-            )
-        )
+        scheme = draw(st.sampled_from(AUTH_HEADER_SCHEMES))
         sep = draw(st.sampled_from([" ", "\t"]))
         val = draw(
             st.sampled_from(
@@ -2084,7 +2072,9 @@ def _auth_extended_texts(draw: st.DrawFn) -> str:
         return f"{scheme}{sep}{val}"
 
     def draw_param_list() -> str:
-        scheme = draw(st.sampled_from(["Digest", "AWS4-HMAC-SHA256", "OAuth", "HOBA"]))
+        scheme = draw(
+            st.sampled_from(["Digest", "AWS4-HMAC-SHA256", "OAuth", "HOBA", "Hawk"])
+        )
         params = draw(
             st.lists(
                 st.sampled_from(
@@ -2107,7 +2097,7 @@ def _auth_extended_texts(draw: st.DrawFn) -> str:
         return f"{scheme} " + ", ".join(params)
 
     def draw_malformed_param() -> str:
-        scheme = draw(st.sampled_from(["Digest", "AWS4-HMAC-SHA256", "Basic"]))
+        scheme = draw(st.sampled_from(["Digest", "AWS4-HMAC-SHA256", "Basic", "Hawk"]))
         body = draw(
             st.sampled_from(
                 [
@@ -2423,10 +2413,101 @@ class TestHypothesisDifferential:
     @example(text="Authorization: InvalidSignature")
     @example(text="Authorization: ***\u00a0secret")
     @example(text="Authorization: tok\\\u00e9more")
-    @example(text='Authorization: Hawk id="abc",mac="SECRETMARKER123"')
-    @example(text='Authorization: Hawk id="unclosed,mac="SECRET')
+    @example(text='Authorization: Signature id="abc",mac="SECRETMARKER123"')
+    @example(text='Authorization: Signature id="unclosed,mac="SECRET')
+    @example(text="Authorization: Hawk mac=SECRETMARKER123")
+    @example(text="Authorization: Hawk status=500")
     @example(text="Authorization: Bearer Bearer 1234567890")
     @example(text="Authorization: Bearer *** secretmaterial")
+    @example(text="Authorization: Bearer super-secret-jwt db connection dropped")
+    @example(text="authorization=Bearer super-secret-jwt db prose&next=1")
+    @example(text=r'Authorization: Bearer \"secret\" db prose')
+    @example(text='Authorization: Bearer "" db prose')
+    @example(text=r'Authorization: Bearer \"\" db prose')
+    @example(text=r'Authorization: Bearer Token \"\" db prose')
+    @example(text="Authorization: Bearer Token")
+    @example(text=r"Authorization: Bearer Token \nNext: ok")
+    @example(text=r"Authorization: Bearer Token \rNext: ok")
+    @example(text="Authorization: Bearer Token \"")
+    @example(text='Authorization: Bearer ""secret')
+    @example(text=r'Authorization: Bearer \"\"secret')
+    @example(text='Authorization: Bearer """secret')
+    @example(text='Authorization: Bearer "public""secret')
+    @example(text=r'Authorization: Bearer \"public\"\"secret')
+    @example(text='Authorization: Bearer "secret")secret')
+    @example(text='Authorization: Bearer ", "next": "secretmaterial')
+    @example(text='Authorization: Bearer ", "next": "safe"secretmaterial')
+    @example(text=r'Authorization: Bearer \", \"next\": \"secretmaterial')
+    @example(text='Authorization: Bearer ", "next": "safe"')
+    @example(text=r'Authorization: Bearer \", \"next\": \"safe\"')
+    @example(text='Authorization: Bearer ") "secret')
+    @example(text='Authorization: Bearer Token ") "secret')
+    @example(text=r'Authorization: Bearer \") \"secret')
+    @example(text='Authorization: Bearer "secret",secret')
+    @example(text=r'Authorization: Bearer \"secret\")secret')
+    @example(text='Authorization: Bearer Token ""secret')
+    @example(text=r'Authorization: Bearer Token \"\"secret')
+    @example(text='{"Authorization": "Bearer *** secret"}')
+    @example(text=r'{\"msg\": \"failed Authorization: Bearer \", \"next\": 1}')
+    @example(text='Authorization: Hawk id="abc", mac="secret" db connection dropped')
+    @example(text="Authorization: Digest response=deadbeef db connection dropped")
+    @example(text='Authorization: Bearer "secret" db prose')
+    @example(text=r'Authorization: Bearer "secret")\nNext: ok')
+    @example(text=r'Authorization: Bearer "secret")\tAuthorization: Bearer abcdef')
+    @example(text=r'Authorization: Bearer "secret")|Authorization: Bearer abcdef')
+    @example(text='Authorization: Bearer ":secret" db prose')
+    @example(text='Authorization: Bearer Token ":secret" db prose')
+    @example(text='Authorization: Bearer "; " db prose')
+    @example(text='Authorization: Bearer "unclosed secret')
+    @example(text='Authorization: Bearer " status=secret')
+    @example(text='Authorization: Bearer "})secret')
+    @example(text='Authorization: Bearer "&secret')
+    @example(text='Authorization: Bearer Token "})secret')
+    @example(text=r'Authorization: Bearer \""secret')
+    @example(text='Authorization: Bearer "secret"glued status=500')
+    @example(text=r'Authorization: Bearer \"secret"glued')
+    @example(text='Authorization: Bearer "secret\'glued')
+    @example(text="Authorization: Bearer Token status=500")
+    @example(text="Authorization: Bearer Token Bearer: abcdef")
+    @example(text="Authorization: Bearer ) secret1 secret2")
+    @example(text="Authorization: Bearer ,hunter2secret")
+    @example(text="Authorization: Bearer Token ,hunter2secret")
+    @example(text="Authorization: Bearer abcdef123456,hunter2secret")
+    @example(text="Authorization: Bearer Token abcdef123456,hunter2secret")
+    @example(text="Authorization: Bearer abcdef123456,mac=secret")
+    @example(text="Authorization: Bearer abcdef123456;mac=secret")
+    @example(text="Authorization: Hawk abcdef123456,hunter2secret")
+    @example(text="Authorization: Bearer abcdef123456)hunter2secret")
+    @example(text="Authorization: Bearer abcdef123456]hunter2secret")
+    @example(text='Authorization: Bearer abcdef123456"secret')
+    @example(text=r"Authorization: Bearer abcdef123456\secret")
+    @example(text='Authorization: Bearer "secret",mac=secret')
+    @example(text='Authorization: Bearer "secret";mac=secret')
+    @example(text="Authorization: Bearer abcdef123456, mac=secret")
+    @example(text="Authorization: Bearer abcdef123456,Cookie: sid=secret")
+    @example(text="(Authorization: Bearer abcdef123456)")
+    @example(text="Authorization: Bearer ***,hunter2secret")
+    @example(text="Authorization: Bearer ***, next=1")
+    @example(text="Authorization=Bearer abcdef123456,hunter2secret&next=1")
+    @example(text="Authorization=Bearer abcdef123456)hunter2secret&next=1")
+    @example(text="Authorization=Bearer ***&next=1")
+    @example(text='{"msg":"failed Authorization: Bearer abcdef123456","level":"INFO","code":500}')
+    @example(text='{"msg": "failed Authorization: Bearer abcdef123456,hunter2secret"}')
+    @example(text="Authorization: Bearer github~abc1234def56 db prose")
+    @example(text='Authorization: Bearer "secret"&tenant=acme')
+    @example(text="Authorization: Bearer tok&tenant=acme")
+    @example(text="Authorization: Bearer ***&db=1")
+    @example(text="Authorization: Bearer )secret&tenant=acme")
+    @example(text='Authorization: Bearer "unclosed&tenant=acme')
+    @example(text='Authorization=Bearer "secret"&tenant=acme')
+    @example(text='Authorization=Bearer "unclosed&tenant=acme')
+    @example(text='Authorization: Bearer "secret"|Cookie: sid=secret')
+    @example(text='Authorization: Bearer "secret"&Cookie: sid=secret')
+    @example(text="Authorization: Bearer Token |Cookie: sid=secret")
+    @example(text=r"Authorization: Bearer abcdef123456\tsecretmaterial")
+    @example(text=r'Authorization: Bearer "abc"\tsecretmaterial')
+    @example(text=r"Authorization: Bearer abcdef123456\tCookie: sid=secret")
+    @example(text=r'Authorization: Bearer "abc"\tCookie: sid=secret')
     @given(_auth_extended_texts())
     @settings(max_examples=250, deadline=None)
     def test_header_lane_piece_composite_alphabet(self, text: str) -> None:

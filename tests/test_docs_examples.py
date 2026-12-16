@@ -328,6 +328,135 @@ class TestApiReferenceExamples:
         )
         assert tors.scrub_log_text("x-api-key: k1, k2") == "x-api-key: k1, k2"
 
+    def test_scrub_log_text_auth_header_strict_boundary_examples(self) -> None:
+        # docs/api.md's auth_headers_strict bullet, pinned byte-exact: a
+        # known-scheme credential ends at the RFC 9110 single-credential
+        # boundary, so trailing diagnostic prose survives while nested,
+        # unclosed, and closer-led shapes stay fail-closed.
+        assert len(tors.AUTH_HEADER_SCHEMES) == 19
+        assert tors.AUTH_HEADER_SCHEMES[-1] == "Hawk"
+        for text, expected in (
+            (
+                "Authorization: Bearer super-secret-jwt db connection dropped",
+                "Authorization: Bearer *** db connection dropped",
+            ),
+            (
+                "Authorization: Digest response=deadbeef db connection dropped",
+                "Authorization: Digest *** db connection dropped",
+            ),
+            (
+                'Authorization: Hawk id="abc", mac="secret" db connection dropped',
+                "Authorization: Hawk *** db connection dropped",
+            ),
+            (
+                'Authorization: Bearer "secret" db prose',
+                "Authorization: Bearer *** db prose",
+            ),
+            ('Authorization: Bearer "unclosed secret', "Authorization: Bearer ***"),
+            ("Authorization: Bearer )secret", "Authorization: Bearer ***"),
+            ("Authorization: Bearer Bearer 1234567890", "Authorization: Bearer ***"),
+            ("Authorization: Bearer Token status=500", "Authorization: Bearer ***"),
+            ("Authorization: Bearer Token expired", "Authorization: Bearer ***"),
+            # An exact *** and a correlation token are the whole credential, so
+            # both are one-round fixed points; a glued suffix masks whole.
+            ("Authorization: Bearer ***", "Authorization: Bearer ***"),
+            (
+                "Authorization: Bearer github~abc1234def56",
+                "Authorization: Bearer github~abc1234def56",
+            ),
+            ("Authorization: Bearer ***secret", "Authorization: Bearer ***"),
+            (
+                "Authorization: Bearer github~abc1234def56secret",
+                "Authorization: Bearer ***",
+            ),
+        ):
+            assert tors.scrub_log_text(text, ["auth_headers_strict"]) == expected, text
+        # The scheme-less and unknown-scheme values the table does not vouch
+        # for keep failing closed, with the documented grammar exceptions.
+        for text, expected in (
+            ('Authorization: Signature id="abc",mac="SECRET"', "Authorization: ***"),
+            ("Authorization: Signature id=abc, mac=SECRET", "Authorization: ***"),
+            (
+                'Authorization: Signature id="unclosed,mac="SECRET',
+                "Authorization: ***",
+            ),
+            ('Authorization: CustomScheme token="SECRET"', "Authorization: ***"),
+            ("Authorization: opaque_tok status=500", "Authorization: *** status=500"),
+            ("Authorization: my_secret_token ***", "Authorization: ***"),
+            (
+                '{"Authorization": "Bearer *** secret"}',
+                '{"Authorization": "Bearer ***"}',
+            ),
+            ("Authorization: *** trailing", "Authorization: *** ***"),
+        ):
+            assert tors.scrub_log_text(text, ["auth_headers_strict"]) == expected, text
+        # The disclosed residual class: material after a resolved credential is
+        # indistinguishable from prose, so it stays under the strict lane.
+        for text, expected in (
+            (
+                "Authorization: Bearer secret1 secret2",
+                "Authorization: Bearer *** secret2",
+            ),
+            (
+                "Authorization: Bearer *** secretmaterial",
+                "Authorization: Bearer *** secretmaterial",
+            ),
+            (
+                'Authorization: Bearer *** "secret"',
+                'Authorization: Bearer *** "secret"',
+            ),
+            (
+                "Authorization: Bearer github~abc1234def56 trailing",
+                "Authorization: Bearer github~abc1234def56 trailing",
+            ),
+            (
+                "Authorization: Bearer CustomScheme secret-value",
+                "Authorization: Bearer *** secret-value",
+            ),
+            (
+                "Proxy-Authorization: Digest dXNlcjpwYXNz api_\u212aey=hunter2",
+                "Proxy-Authorization: Digest *** api_\u212aey=hunter2",
+            ),
+        ):
+            assert tors.scrub_log_text(text, ["auth_headers_strict"]) == expected, text
+        # An auth lane selected alongside the strict one masks the credential
+        # the strict lane leaves behind its disclosed residual, and a staged
+        # CompiledRedactor applies each stage once instead of reaching the
+        # public multi-round fixed point.
+        nested = "Authorization: Bearer *** Bearer 1234567890"
+        assert tors.scrub_log_text(nested, ["auth_headers_strict"]) is nested
+        assert (
+            tors.scrub_log_text(nested, "all")
+            == "Authorization: Bearer *** Bearer ***"
+        )
+        staged = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin("extended", "log:auth_headers_extended", stage=0),
+                tors.Rule.builtin("strict", "log:auth_headers_strict", stage=1),
+            ]
+        )
+        for text, staged_output, strict_output in (
+            (
+                "Authorization: Bearer Token status=500",
+                "Authorization: Bearer *** status=500",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer Token mac=secret",
+                "Authorization: Bearer *** mac=secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer Token Bearer: abcdef",
+                "Authorization: Bearer *** Bearer: abcdef",
+                "Authorization: Bearer *** abcdef",
+            ),
+        ):
+            assert staged.scrub(text) == staged_output, text
+            assert (
+                tors.scrub_log_text(text, ["auth_headers_strict"]) == strict_output
+            ), text
+
     def test_scrub_log_text_ported_origin_boundaries(self) -> None:
         # docs/api.md's `uri_userinfo` bullet: a canonical port glued to a
         # `key=` field ends a bare origin there, while a port-shaped password,
