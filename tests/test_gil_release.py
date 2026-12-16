@@ -2433,9 +2433,11 @@ def test_grapheme_bounds_list_marshalling_keeps_the_event_loop_responsive(
     (3.433x the 1.22M word segments the same text yields), so after the
     detached scan the call pays the shared ``slice_to_list`` marshalling of
     4.19M 2-tuples. That marshalling is what this cell pins:
-    ``slice_to_list`` builds the list in ``GIL_YIELD_CHUNK`` (4,096-span)
-    batches and releases the GIL between them, keeping the event loop
-    responsive while the list is constructed.
+    ``slice_to_list`` builds large lists in ``GIL_YIELD_CHUNK`` (4,096-span)
+    batches, untracks the atomic ``(int, int)`` 2-tuples from cyclic GC, and
+    releases the GIL once per ~7ms interval (past CPython's default 5ms switch
+    interval so forced GIL switching hands off cleanly to waiting threads),
+    keeping the event loop responsive while the list is constructed.
 
     The returned list is HELD for the duration of the measurement, which keeps
     the cell's gap attributable to the call. CPython frees a dropped 4.19M-tuple

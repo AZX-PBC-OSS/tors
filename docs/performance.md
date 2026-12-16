@@ -390,9 +390,9 @@ and the full drain ~2.1x faster in wall time in the measured case.
 `grapheme_bounds` is the densest return in the family. The same 12 MiB prose
 corpus carries 12.58M grapheme clusters against 3.67M word segments, a measured
 3.433x the word segment count, because every ordinary character is its own
-cluster. Unlike the plain list returns above, `grapheme_bounds` builds its list
-in 4,096-span batches with the GIL released between them, keeping a concurrent
-event loop responsive while the list is constructed (pinned in
+cluster. Unlike the plain list returns above, `grapheme_bounds` builds large
+lists in chunks that periodically release the GIL (roughly every 7 ms), keeping
+a concurrent event loop responsive while the list is constructed (pinned in
 `tests/test_gil_release.py`). One GIL-held cost remains that no chunking can
 spread, and it belongs to the caller rather than the call: CPython frees a
 dropped multi-million-span list in a single GIL-held pass whichever thread

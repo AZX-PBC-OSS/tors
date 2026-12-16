@@ -2765,12 +2765,12 @@ normalization, case folding, or HTML processing, so the spans compose directly
 with the other span-returning functions called on the same text. Clusters are
 denser than word segments, 3.433x on the reference prose corpus (12.58M spans
 against `word_bounds`' 3.67M at 12 MiB), which is why this return is the
-segmentation family's largest. The list is built in 4,096-span batches with the
-GIL released between them to keep a concurrent event loop responsive (pinned in
-`tests/test_gil_release.py`). The one cost no chunking can spread is the
-caller's own teardown: CPython frees a dropped multi-million-span list in a
-single GIL-held pass whichever thread drops it. The iterator below never builds
-that list.
+segmentation family's largest. Large lists are built in chunks that periodically
+release the GIL (roughly every 7 ms) so a concurrent event loop stays
+responsive (pinned in `tests/test_gil_release.py`). The one cost no chunking
+can spread is the caller's own teardown: CPython frees a dropped
+multi-million-span list in a single GIL-held pass whichever thread drops it.
+The iterator below never builds that list.
 
 The whole-input ASCII case takes a fast path in the Rust core (a per-byte GB3
 boundary check instead of the general Unicode walk). That is a core-pass win

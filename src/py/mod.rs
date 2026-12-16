@@ -17,6 +17,8 @@
 //! `eager_iter_class!` macro (the shared
 //! `__iter__`/`__next__`/`__length_hint__` trio over `EagerIter`).
 
+use std::time::{Duration, Instant};
+
 use pyo3::prelude::*;
 use pyo3::types::PyList;
 
@@ -26,33 +28,97 @@ mod _limit;
 /// Chunk size for GIL-yielding list marshalling on large result batches (the
 /// fold family's origin maps and span batches, `CompiledRegex.find_spans`, and
 /// `tors.grapheme_bounds`).
-/// Small inputs complete in one shot; large inputs release the GIL briefly
-/// between chunks so concurrent threads and event loops stay responsive.
+/// Small inputs complete in one shot; large inputs check elapsed time at this
+/// cadence and release the GIL once `GIL_YIELD_INTERVAL` has passed.
 pub(crate) const GIL_YIELD_CHUNK: usize = 4_096;
 
+/// Minimum time between GIL yields in `slice_to_list` (safely past CPython's
+/// default 5ms switch interval, with 2ms of headroom for OS timer slack).
+///
+/// In CPython's `ceval_gil.c`, a waiting thread only sets `gil_drop_request`
+/// after its 5ms `COND_TIMED_WAIT` expires, and `drop_gil` only waits for a
+/// forced handoff when `gil_drop_request` is set. Detaching faster than 5ms
+/// signals the condition variable early, resets the waiter's timer before it
+/// expires, and lets a worker thread on multi-core Linux re-acquire the GIL
+/// immediately after `sched_yield`, starving the waiting thread.
+const GIL_YIELD_INTERVAL: Duration = Duration::from_millis(7);
+
+/// Item types accepted by [`slice_to_list`].
+///
+/// Sealed to the two concrete item shapes the four callers marshal:
+/// `usize` (`FoldedText.origins`, `FoldedText.origin_ends`) and
+/// `(usize, usize)` (`CompiledRegex.find_spans`, `grapheme_bounds`).
+pub(crate) trait SliceListItem: Copy {
+    fn into_list_item<'py>(self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>>;
+}
+
+impl SliceListItem for usize {
+    #[inline]
+    fn into_list_item<'py>(self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(self.into_pyobject(py)?.into_any())
+    }
+}
+
+impl SliceListItem for (usize, usize) {
+    #[inline]
+    fn into_list_item<'py>(self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let tuple = self.into_pyobject(py)?;
+        // PyTuple_New registers every newly created tuple with the cyclic GC.
+        // A 2-tuple of Python ints is immutable and atomic, so it can never
+        // participate in a reference cycle; untracking it matches CPython's
+        // own tuple-literal untracking and prevents millions of dead-end
+        // tuples from queuing long GC pauses on the calling or event-loop
+        // thread under CPython 3.14's scheduled GC.
+        #[expect(
+            unsafe_code,
+            reason = "CPython stable-ABI PyObject_GC_UnTrack (idempotent) on a freshly constructed (int, int) PyTuple that cannot participate in reference cycles"
+        )]
+        unsafe {
+            pyo3::ffi::PyObject_GC_UnTrack(tuple.as_ptr().cast());
+        }
+        Ok(tuple.into_any())
+    }
+}
+
+#[repr(transparent)]
+struct ListItem<T>(T);
+
+impl<'py, T: SliceListItem> IntoPyObject<'py> for ListItem<T> {
+    type Target = PyAny;
+    type Output = Bound<'py, PyAny>;
+    type Error = PyErr;
+
+    #[inline]
+    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+        self.0.into_list_item(py)
+    }
+}
+
 /// Marshal a slice of copyable Python-convertible items as a fresh Python
-/// list, yielding the GIL between `GIL_YIELD_CHUNK`-sized batches on large
-/// lists.
+/// list, releasing the GIL once per `GIL_YIELD_INTERVAL` (checked every
+/// `GIL_YIELD_CHUNK` items) on large lists.
 ///
 /// Shared by `FoldedText.origins`, `FoldedText.origin_ends`,
 /// `CompiledRegex.find_spans`, and `grapheme_bounds`, so the chunking policy
 /// cannot drift across them. Small inputs build the list in one shot, with no
-/// detach at all. The segmenter's other list returns (`word_bounds`,
-/// `sentence_bounds`) keep their plain `Vec` marshalling.
+/// detach or clock read at all. The segmenter's other list returns
+/// (`word_bounds`, `sentence_bounds`) keep their plain `Vec` marshalling.
 pub(crate) fn slice_to_list<'py, T>(py: Python<'py>, items: &[T]) -> PyResult<Py<PyList>>
 where
-    T: Copy + IntoPyObject<'py>,
+    T: SliceListItem,
 {
     if items.len() <= GIL_YIELD_CHUNK {
-        return Ok(PyList::new(py, items.iter().copied())?.unbind());
+        return Ok(PyList::new(py, items.iter().copied().map(ListItem))?.unbind());
     }
     let list = PyList::empty(py);
+    let mut last_yield = Instant::now();
     for (index, chunk) in items.chunks(GIL_YIELD_CHUNK).enumerate() {
-        if index > 0 {
+        if index > 0 && last_yield.elapsed() >= GIL_YIELD_INTERVAL {
             py.detach(std::thread::yield_now);
+            last_yield = Instant::now();
         }
         for &item in chunk {
-            list.append(item)?;
+            list.append(ListItem(item))?;
         }
     }
     Ok(list.unbind())
