@@ -947,6 +947,198 @@ fn every_log_rule_name_selects_the_canonical_rule() {
 }
 
 #[test]
+fn every_published_auth_scheme_masks_in_both_header_lanes() {
+    // The parsed module export is the table the scanners run against, so a
+    // scheme missing from it fails here rather than in a downstream lane.
+    let published: Vec<String> = serde_json::from_str(
+        &tors_wasm::auth_header_schemes_json().expect("the scheme table export answers"),
+    )
+    .expect("a JSON string array");
+    assert_eq!(published.len(), 19, "the closed scheme table is 19 entries");
+    assert_eq!(
+        published.last().map(String::as_str),
+        Some("Hawk"),
+        "Hawk is appended after NTLM"
+    );
+    for scheme in &published {
+        let text = format!("Authorization: {scheme} sekretvalue123");
+        let masked = format!("Authorization: {scheme} ***");
+        for lane in [r#"["auth_headers_extended"]"#, r#"["auth_headers_strict"]"#] {
+            assert_eq!(
+                core::scrub_log_text(&text, Some(lane)).expect("the binding accepts the name"),
+                masked,
+                "{scheme} in {lane}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_hawk_scheme_masks_parameters_and_stays_opt_in() {
+    for text in [
+        r#"Authorization: Hawk id="abc""#,
+        r#"Authorization: Hawk id="abc", mac="secret""#,
+        "Authorization: Hawk mac=secret",
+        "Authorization: Hawk abcdef123456",
+        "Proxy-Authorization: Hawk mac=secret",
+    ] {
+        let scheme_end = text.find("Hawk").expect("a Hawk spelling") + "Hawk".len();
+        let expected = format!("{} ***", &text[..scheme_end]);
+        for lane in [r#"["auth_headers_extended"]"#, r#"["auth_headers_strict"]"#] {
+            assert_eq!(
+                core::scrub_log_text(text, Some(lane)).expect("the binding accepts the name"),
+                expected,
+                "{text} in {lane}"
+            );
+        }
+        // The default header lane still recognizes only Bearer, Token, and
+        // Basic, so an operator opts in to Hawk explicitly.
+        assert_eq!(
+            core::scrub_log_text(text, None).expect("the default rules"),
+            text,
+            "{text} under the default rules"
+        );
+    }
+}
+
+#[test]
+fn known_scheme_credentials_keep_trailing_log_prose() {
+    // A known scheme introduces one RFC 9110 credential, so the diagnostic
+    // prose after it survives in every lane that includes the strict rule.
+    for (text, expected) in [
+        (
+            "Authorization: Bearer super-secret-jwt db connection dropped",
+            "Authorization: Bearer *** db connection dropped",
+        ),
+        (
+            "Authorization: Digest response=deadbeef db connection dropped",
+            "Authorization: Digest *** db connection dropped",
+        ),
+        (
+            r#"Authorization: Bearer ":secret" db prose"#,
+            "Authorization: Bearer *** db prose",
+        ),
+        (
+            r#"Authorization: Bearer Token ":secret" db prose"#,
+            "Authorization: Bearer *** db prose",
+        ),
+        (
+            r#"Authorization: Hawk id="abc", mac="secret" db connection dropped"#,
+            "Authorization: Hawk *** db connection dropped",
+        ),
+        (
+            "Proxy-Authorization: Hawk id=\"abc\", mac=\"secret\" api_\u{212a}ey=hunter2",
+            "Proxy-Authorization: Hawk *** api_\u{212a}ey=hunter2",
+        ),
+        (
+            "Authorization: Bearer Token status=500",
+            "Authorization: Bearer ***",
+        ),
+        (
+            r"Authorization: Bearer Token \nNext: ok",
+            r"Authorization: Bearer *** \nNext: ok",
+        ),
+    ] {
+        for lane in [
+            r#"["auth_headers_strict"]"#,
+            r#"["auth_headers_extended","auth_headers_strict"]"#,
+            "all",
+        ] {
+            let once =
+                core::scrub_log_text(text, Some(lane)).expect("the binding accepts the name");
+            assert_eq!(once, expected, "{text} in {lane}");
+            assert_eq!(
+                core::scrub_log_text(&once, Some(lane)).expect("the binding accepts the name"),
+                once,
+                "{text} in {lane} is stable on a second call"
+            );
+        }
+    }
+}
+
+#[test]
+fn known_scheme_malformed_values_still_fail_closed() {
+    // The preserved prose is text after a resolved credential, never a licence
+    // to leave an unparseable credential visible: an unclosed or desynced
+    // quote, a closer-led value, a nested scheme, and a glued suffix mask the
+    // whole value and are fixed points afterwards.
+    for (text, expected) in [
+        (
+            r#"Authorization: Bearer "unclosed secret"#,
+            "Authorization: Bearer ***",
+        ),
+        (
+            r#"Authorization: Bearer ""secret"#,
+            "Authorization: Bearer ***",
+        ),
+        (
+            r#"Authorization: Bearer "public""secret"#,
+            "Authorization: Bearer ***",
+        ),
+        (
+            r#"Authorization: Bearer "secret")secret"#,
+            "Authorization: Bearer ***",
+        ),
+        (
+            r#"Authorization: Bearer ") "secret"#,
+            "Authorization: Bearer ***",
+        ),
+        (
+            r#"Authorization: Bearer "})secret"#,
+            "Authorization: Bearer ***",
+        ),
+        (
+            r#"Authorization: Bearer Token "})secret"#,
+            "Authorization: Bearer ***",
+        ),
+        (
+            r#"Authorization: Bearer Token \"\"secret"#,
+            "Authorization: Bearer ***",
+        ),
+        ("Authorization: Bearer )secret", "Authorization: Bearer ***"),
+        (
+            "Authorization: Bearer Bearer 1234567890",
+            "Authorization: Bearer ***",
+        ),
+        (
+            "Authorization: Bearer Token expired",
+            "Authorization: Bearer ***",
+        ),
+        (
+            "Authorization: Bearer ***secret",
+            "Authorization: Bearer ***",
+        ),
+        (
+            "Authorization: Bearer github~abc1234def56secret",
+            "Authorization: Bearer ***",
+        ),
+        (
+            r#"Authorization: Hawk id="unclosed,mac="SECRET"#,
+            "Authorization: Hawk ***",
+        ),
+        (
+            r#"{"Authorization": "Bearer *** secret"}"#,
+            r#"{"Authorization": "Bearer ***"}"#,
+        ),
+    ] {
+        for lane in [
+            r#"["auth_headers_strict"]"#,
+            r#"["auth_headers_extended","auth_headers_strict"]"#,
+            "all",
+        ] {
+            let once =
+                core::scrub_log_text(text, Some(lane)).expect("the binding accepts the name");
+            assert_eq!(once, expected, "{text} in {lane}");
+            assert_eq!(
+                core::scrub_log_text(&once, Some(lane)).expect("the binding accepts the name"),
+                once,
+                "{text} in {lane} is stable on a second call"
+            );
+        }
+    }
+}
+
+#[test]
 fn log_scrub_rule_errors_are_coded() {
     for (rules, expected) in [
         (r#"["nope"]"#, ErrorCode::InvalidRule),

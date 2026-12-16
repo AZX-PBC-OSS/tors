@@ -3605,6 +3605,7 @@ fn strict_known_scheme_bare_value(
             || matches!(bytes[next], b'\r' | b'\n')
             || is_strict_anchor_at(bytes, next)
             || is_empty_outer_frame_at(text, next, query_field)
+            || matches!(bytes.get(next), Some(b'\\') if matches!(bytes.get(next + 1), None | Some(b'n' | b'r')))
         {
             // The inner scheme word is the credential: the ordinary
             // single-token arm below masks it and the anchor or empty frame
@@ -3673,23 +3674,95 @@ fn strict_known_scheme_quoted(
     }
     let (closer, closed) = auth_quote_closer(text, value, frame);
     let closer_end = closer + auth_frame_closer_len(frame);
-    if closed && is_auth_param_quoted_tail_boundary(text, closer_end) {
+    if closed && is_strict_known_scheme_quoted_tail_boundary(text, closer_end) {
         return checked_auth_span(text, (start, closer_end));
     }
-    // A malformed frame can contain the quote that made it malformed. That
-    // quote is credential content here, not a clean outer-frame boundary, so
-    // skip it and continue rather than leaving glued material exposed. Each
-    // scan starts after the previous one's terminator, keeping this O(N).
-    let mut end = strict_value_end(text, value);
-    while matches!(text.as_bytes().get(end), Some(b'"' | b'\'')) {
-        end = strict_value_end(text, end + 1);
+    // A malformed frame can contain the quote or closer that made it
+    // malformed. Glued content after a structural run is credential content,
+    // not a clean outer-frame boundary. Each scan starts after the previous
+    // one's terminator, keeping this O(N).
+    // A closed but desynchronized value owns everything through that closer;
+    // start with its malformed tail rather than stopping at an earlier frame
+    // delimiter and leaving the closer's glued content visible.
+    let scan_from = if closed { closer_end } else { value };
+    let mut end = strict_value_end(text, scan_from);
+    while let Some(&byte) = text.as_bytes().get(end) {
+        if matches!(byte, b'"' | b'\'') {
+            end = strict_value_end(text, end + 1);
+            continue;
+        }
+        if matches!(byte, b'&' | b')' | b']' | b'}' | b'>')
+            && let Some(content) = strict_frame_run_glued_content_start(text, end)
+        {
+            end = strict_value_end(text, content);
+            continue;
+        }
+        break;
     }
     checked_auth_span(text, (start, end))
 }
 
+/// Whether a closed quote ends a bare known-scheme credential. Unlike an
+/// `#auth-param` or wrapped header value, this value has no outer quote frame,
+/// so another literal or escaped quote directly after the closer is
+/// desynchronization rather than a clean tail boundary. Structural punctuation
+/// is a boundary only when no credential content is glued to its run.
+fn is_strict_known_scheme_quoted_tail_boundary(text: &str, i: usize) -> bool {
+    let bytes = text.as_bytes();
+    is_auth_param_quoted_tail_boundary(text, i)
+        && !matches!(bytes.get(i), Some(b'"' | b'\''))
+        && !matches!(bytes.get(i), Some(b'\\') if matches!(bytes.get(i + 1), Some(b'"' | b'\'')))
+        && !matches!(
+            bytes.get(i),
+            Some(b',' | b';' | b'&' | b')' | b']' | b'}' | b'>')
+                if strict_frame_run_glued_content_start(text, i).is_some()
+        )
+}
+
+/// The non-whitespace credential content glued directly to a run of frame
+/// punctuation. A following field or header anchor is a clean boundary for its
+/// own lane, not credential content for the malformed quoted value.
+fn strict_frame_run_glued_content_start(text: &str, mut i: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    while matches!(
+        bytes.get(i),
+        Some(b',' | b';' | b':' | b'&' | b')' | b']' | b'}' | b'>' | b'"' | b'\'')
+    ) {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'\\') {
+        match bytes.get(i + 1) {
+            None | Some(b'n' | b'r') => return None,
+            Some(b't') if is_strict_anchor_at(bytes, i + 2) => return None,
+            _ => {}
+        }
+    } else if bytes
+        .get(i)
+        .is_some_and(|b| *b < 0x80 && !is_ascii_word_byte(*b) && *b != b'-')
+        && is_strict_anchor_at(bytes, i + 1)
+    {
+        return None;
+    }
+    match text[i..].chars().next() {
+        Some(c)
+            if !is_python_space(c)
+                && !is_strict_anchor_at(bytes, i)
+                && !is_strict_eq_field_at(bytes, i) =>
+        {
+            Some(i)
+        }
+        _ => None,
+    }
+}
+
 /// Whether a quoted credential is empty. Escaped frames recognize their
 /// two-byte closer where a plain frame recognizes its quote; an unescaped
-/// matching quote is desynchronization, not an empty frame.
+/// matching quote is desynchronization, not an empty frame. An immediate
+/// closer is empty only at a clean tail boundary, never when secret material
+/// is glued directly to it. A closed nonempty value is an outer frame only
+/// when its supposed closer opens a following quoted key. An unclosed value is
+/// empty only at a content-free record tail or outer delimiter; punctuation
+/// and field-like text can be quoted credential content.
 fn is_strict_known_scheme_quote_empty(text: &str, value: usize, frame: AuthValueFrame) -> bool {
     let Some(quote) = auth_frame_quote(frame) else {
         return false;
@@ -3699,7 +3772,60 @@ fn is_strict_known_scheme_quote_empty(text: &str, value: usize, frame: AuthValue
     let desynced = escaped && bytes.get(value) == Some(&quote);
     let escaped_empty =
         escaped && bytes.get(value) == Some(&b'\\') && bytes.get(value + 1) == Some(&quote);
-    (!desynced && is_leading_quote_empty_after(text, value, quote)) || escaped_empty
+    if escaped_empty || (!escaped && bytes.get(value) == Some(&quote)) {
+        return is_strict_known_scheme_quoted_tail_boundary(
+            text,
+            value + auth_frame_closer_len(frame),
+        );
+    }
+    if desynced {
+        return false;
+    }
+    let (closer, closed) = auth_quote_closer(text, value, frame);
+    if closed {
+        // The quote can open a following key in an outer flattened record.
+        // Any other closed nonempty value is credential content, including
+        // one whose tail is desynchronized.
+        let closer_end = closer + auth_frame_closer_len(frame);
+        let following_key =
+            strict_field_name_and_after(bytes, closer_end).is_some_and(|(_, after)| {
+                quote_frame_at(bytes, after).is_some_and(|(_, len)| {
+                    bytes.get(skip_hspace(bytes, after + len)) == Some(&b':')
+                })
+            });
+        return following_key;
+    }
+    if strict_frame_run_glued_content_start(text, value).is_some() {
+        return false;
+    }
+    let end = skip_python_non_eol_space(text, value);
+    if matches!(bytes.get(end), None | Some(b'\r' | b'\n')) {
+        return true;
+    }
+    if matches!(
+        bytes.get(value),
+        Some(b',' | b';' | b':' | b'&' | b')' | b']' | b'}' | b'>')
+    ) {
+        let end = skip_python_non_eol_space(text, value + 1);
+        return matches!(
+            bytes.get(end),
+            None | Some(
+                b'\r'
+                    | b'\n'
+                    | b','
+                    | b';'
+                    | b':'
+                    | b'&'
+                    | b')'
+                    | b']'
+                    | b'}'
+                    | b'>'
+                    | b'"'
+                    | b'\''
+            )
+        );
+    }
+    false
 }
 
 /// Whether the value byte at `pos` closes an enclosing frame or flattened
@@ -3712,7 +3838,9 @@ fn is_strict_known_scheme_quote_empty(text: &str, value: usize, frame: AuthValue
 fn is_empty_outer_frame_at(text: &str, pos: usize, query_field: bool) -> bool {
     let bytes = text.as_bytes();
     match bytes.get(pos) {
-        Some(&quote @ (b'"' | b'\'')) => is_leading_quote_empty_after(text, pos + 1, quote),
+        Some(&quote @ (b'"' | b'\'')) => {
+            is_strict_known_scheme_quote_empty(text, pos + 1, AuthValueFrame::Quoted(quote))
+        }
         Some(b'\\') => match bytes.get(pos + 1) {
             Some(&quote @ (b'"' | b'\'')) => is_strict_known_scheme_quote_empty(
                 text,
@@ -10019,6 +10147,21 @@ mod tests {
                 "Authorization: Bearer *** db prose",
             ),
             (
+                r#"Authorization: Bearer ":secret" db prose"#,
+                "Authorization: Bearer *** db prose",
+                "Authorization: Bearer *** db prose",
+            ),
+            (
+                r#"Authorization: Bearer Token ":secret" db prose"#,
+                "Authorization: Bearer *** db prose",
+                "Authorization: Bearer *** db prose",
+            ),
+            (
+                r#"Authorization: Bearer "; " db prose"#,
+                "Authorization: Bearer *** db prose",
+                "Authorization: Bearer *** db prose",
+            ),
+            (
                 r#"Authorization: Bearer \"secret\" db prose"#,
                 "Authorization: Bearer *** db prose",
                 "Authorization: Bearer *** db prose",
@@ -10071,6 +10214,21 @@ mod tests {
                 "Authorization: Bearer ***\nNext: ok",
             ),
             (
+                r"Authorization: Bearer Token \nNext: ok",
+                r"Authorization: Bearer *** \nNext: ok",
+                r"Authorization: Bearer *** \nNext: ok",
+            ),
+            (
+                r"Authorization: Bearer Token \rNext: ok",
+                r"Authorization: Bearer *** \rNext: ok",
+                r"Authorization: Bearer *** \rNext: ok",
+            ),
+            (
+                r"Authorization: Bearer Token \",
+                r"Authorization: Bearer *** \",
+                r"Authorization: Bearer *** \",
+            ),
+            (
                 "Authorization: Bearer Token",
                 "Authorization: Bearer ***",
                 "Authorization: Bearer ***",
@@ -10095,12 +10253,54 @@ mod tests {
                 "{want_strict:?} must stay borrowed in one round"
             );
         }
+        // A structural closer before a flattened record separator or an owned
+        // header anchor is an outer boundary, not glued credential content.
+        for (text, want) in [
+            (
+                r#"Authorization: Bearer "secret")\nNext: ok"#,
+                r#"Authorization: Bearer ***)\nNext: ok"#,
+            ),
+            (
+                r#"Authorization: Bearer "secret")\tAuthorization: Bearer abcdef"#,
+                r#"Authorization: Bearer ***)\tAuthorization: Bearer ***"#,
+            ),
+            (
+                r#"Authorization: Bearer "secret")|Authorization: Bearer abcdef"#,
+                r#"Authorization: Bearer ***)|Authorization: Bearer ***"#,
+            ),
+        ] {
+            assert_eq!(
+                scrub_log_text_once(text, RuleSet::AUTH_HEADERS_STRICT),
+                want
+            );
+            assert_eq!(scrub(text, RuleSet::AUTH_HEADERS_STRICT), want);
+        }
         // The fail-closed shapes: an unclosed quote, a closer-led value,
         // a nested scheme, and an already-masked token glued to more
         // material all mask the whole credential.
         for (text, want) in [
             (
                 r#"Authorization: Bearer "unclosed secret"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer " status=secret"#,
+                "Authorization: Bearer *** status=secret",
+            ),
+            (
+                r#"Authorization: Bearer " secret status=500"#,
+                "Authorization: Bearer *** status=500",
+            ),
+            (
+                r#"Authorization: Bearer "})secret"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer "&secret"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer Token "})secret"#,
                 "Authorization: Bearer ***",
             ),
             (
@@ -10117,6 +10317,58 @@ mod tests {
             ),
             (
                 r#"Authorization: Bearer "secret'glued"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer ""secret"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer \"\"secret"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer """secret"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer "public""secret"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer \"public\"\"secret"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer "secret")secret"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer ") "secret"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer Token ") "secret"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer \") \"secret"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer "secret",secret"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer \"secret\")secret"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer Token ""secret"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer Token \"\"secret"#,
                 "Authorization: Bearer ***",
             ),
             ("Authorization: Bearer )secret", "Authorization: Bearer ***"),
@@ -10747,6 +10999,7 @@ mod tests {
             r#"{"msg": "failed Authorization: Bearer "}"#,
             r#"{"msg": "Authorization: ", "next": 1}"#,
             r#"{"msg": "failed Authorization: Bearer ", "next": 1}"#,
+            r#"{\"msg\": \"failed Authorization: Bearer \", \"next\": 1}"#,
             "Authorization=&next=1",
             "Authorization=Bearer &next=1",
             r#"Authorization: Bearer """#,

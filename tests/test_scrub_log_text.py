@@ -3023,6 +3023,18 @@ class TestAuthHeadersStrict:
                 "Authorization: Bearer *** db prose",
             ),
             (
+                'Authorization: Bearer ":secret" db prose',
+                "Authorization: Bearer *** db prose",
+            ),
+            (
+                'Authorization: Bearer Token ":secret" db prose',
+                "Authorization: Bearer *** db prose",
+            ),
+            (
+                'Authorization: Bearer "; " db prose',
+                "Authorization: Bearer *** db prose",
+            ),
+            (
                 r'Authorization: Bearer \"secret\" db prose',
                 "Authorization: Bearer *** db prose",
             ),
@@ -3059,6 +3071,18 @@ class TestAuthHeadersStrict:
                 "Authorization: Bearer ***\nNext: ok",
             ),
             (
+                r"Authorization: Bearer Token \nNext: ok",
+                r"Authorization: Bearer *** \nNext: ok",
+            ),
+            (
+                r"Authorization: Bearer Token \rNext: ok",
+                r"Authorization: Bearer *** \rNext: ok",
+            ),
+            (
+                "Authorization: Bearer Token \\",
+                "Authorization: Bearer *** \\",
+            ),
+            (
                 "Authorization: Bearer Token",
                 "Authorization: Bearer ***",
             ),
@@ -3086,11 +3110,48 @@ class TestAuthHeadersStrict:
         # already the final value.
         assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
 
+    def test_quoted_credential_preserves_an_outer_closer_before_record_boundaries(
+        self,
+    ) -> None:
+        for text, expected in (
+            (
+                r'Authorization: Bearer "secret")\nNext: ok',
+                r'Authorization: Bearer ***)\nNext: ok',
+            ),
+            (
+                r'Authorization: Bearer "secret")\tAuthorization: Bearer abcdef',
+                r'Authorization: Bearer ***)\tAuthorization: Bearer ***',
+            ),
+            (
+                r'Authorization: Bearer "secret")|Authorization: Bearer abcdef',
+                r'Authorization: Bearer ***)|Authorization: Bearer ***',
+            ),
+        ):
+            assert scrub_log_text(text, AUTH_STRICT) == expected
+            assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+            assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
     @pytest.mark.parametrize(
         ("text", "expected"),
         [
             (
                 'Authorization: Bearer "unclosed secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer " status=secret',
+                "Authorization: Bearer *** status=secret",
+            ),
+            (
+                'Authorization: Bearer "})secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer "&secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer Token "})secret',
                 "Authorization: Bearer ***",
             ),
             (
@@ -3107,6 +3168,58 @@ class TestAuthHeadersStrict:
             ),
             (
                 'Authorization: Bearer "secret\'glued',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer ""secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                r'Authorization: Bearer \"\"secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer """secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer "public""secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                r'Authorization: Bearer \"public\"\"secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer "secret")secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer ") "secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer Token ") "secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                r'Authorization: Bearer \") \"secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer "secret",secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                r'Authorization: Bearer \"secret\")secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer Token ""secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                r'Authorization: Bearer Token \"\"secret',
                 "Authorization: Bearer ***",
             ),
             ("Authorization: Bearer )secret", "Authorization: Bearer ***"),
@@ -3286,6 +3399,7 @@ class TestAuthHeadersStrict:
             '{"msg": "failed Authorization: Bearer "}',
             '{"msg": "Authorization: ", "next": 1}',
             '{"msg": "failed Authorization: Bearer ", "next": 1}',
+            r'{\"msg\": \"failed Authorization: Bearer \", \"next\": 1}',
             "Authorization=&next=1",
             "Authorization=Bearer &next=1",
             'Authorization: Bearer ""',

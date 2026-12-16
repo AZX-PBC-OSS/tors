@@ -2905,6 +2905,109 @@ test("a log:auth_headers_extended builtin masks extended auth shapes with UTF-16
   );
 });
 
+test("a log:auth_headers_strict builtin resolves one credential and keeps prose", () => {
+  withHandle(
+    CompiledRedactor.fromRules([Rule.builtin("narrow", "log:auth_headers_strict")]),
+    (redactor) => {
+      // The astral prefix makes the reported span differ between UTF-8 bytes
+      // and UTF-16 code units, so the slice proves the unit.
+      const text = "🔐 Authorization: Bearer super-secret-jwt db connection dropped";
+      assert.equal(
+        redactor.scrub(text),
+        "🔐 Authorization: Bearer *** db connection dropped",
+      );
+      const report = redactor.scrubReport(text);
+      assert.deepEqual(report.spans, [{ rule: "narrow", label: "narrow", start: 25, end: 41 }]);
+      const [span] = report.spans;
+      assert.equal(text.slice(span.start, span.end), "super-secret-jwt");
+      assert.deepEqual(redactor.findSpans(text), report.spans);
+
+      // A malformed value still fails closed, whatever prose follows.
+      assert.equal(
+        redactor.scrub('Authorization: Bearer "unclosed secret'),
+        "Authorization: Bearer ***",
+      );
+      assert.equal(
+        redactor.scrub("Authorization: Bearer )secret"),
+        "Authorization: Bearer ***",
+      );
+    },
+  );
+});
+
+test("an allowlisted strict credential survives whole and its neighbour still masks", () => {
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("narrow", "log:auth_headers_strict", { allowExact: ["public_tok"] }),
+    ]),
+    (redactor) => {
+      const spared = "Authorization: Bearer public_tok db prose";
+      assert.equal(redactor.scrub(spared), spared);
+      assert.deepEqual(redactor.findSpans(spared), []);
+
+      const text = `${spared}\nAuthorization: Bearer private_tok db prose`;
+      assert.equal(
+        redactor.scrub(text),
+        `${spared}\nAuthorization: Bearer *** db prose`,
+      );
+      const spans = redactor.findSpans(text);
+      assert.deepEqual(spans, [{ rule: "narrow", label: "narrow", start: 64, end: 75 }]);
+      const [span] = spans;
+      assert.equal(text.slice(span.start, span.end), "private_tok");
+    },
+  );
+});
+
+test("staged auth header lanes resolve one credential per stage", () => {
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.builtin("wide", "log:auth_headers_extended", { stage: 0 }),
+      Rule.builtin("narrow", "log:auth_headers_strict", { stage: 1 }),
+    ]),
+    (staged) => {
+      const prose = "Authorization: Bearer super-secret-jwt db connection dropped";
+      assert.equal(staged.scrub(prose), "Authorization: Bearer *** db connection dropped");
+
+      withHandle(
+        CompiledRedactor.fromRules([Rule.builtin("narrow", "log:auth_headers_strict")]),
+        (oneShot) => {
+          // A nested known scheme is where the lanes part: the strict lane
+          // alone fails the whole value closed, while the extended stage masks
+          // the inner scheme token first and the strict stage then preserves
+          // whatever follows the already-masked credential.
+          for (const [text, strictOutput, stagedOutput] of [
+            [
+              "Authorization: Bearer Token status=500",
+              "Authorization: Bearer ***",
+              "Authorization: Bearer *** status=500",
+            ],
+            [
+              "Authorization: Bearer Token mac=secret",
+              "Authorization: Bearer ***",
+              "Authorization: Bearer *** mac=secret",
+            ],
+            [
+              "Authorization: Bearer Token Bearer: abcdef",
+              "Authorization: Bearer *** abcdef",
+              "Authorization: Bearer *** Bearer: abcdef",
+            ],
+          ]) {
+            assert.equal(oneShot.scrub(text), strictOutput, text);
+            assert.equal(staged.scrub(text), stagedOutput, `${text} staged`);
+            // The extended stage owns the nested scheme token and the strict
+            // stage has nothing left to report.
+            assert.deepEqual(
+              staged.findSpans(text),
+              [{ rule: "wide", label: "wide", start: 22, end: 27 }],
+              `${text} staged spans`,
+            );
+          }
+        },
+      );
+    },
+  );
+});
+
 test("a log:uri_userinfo_passwordless builtin masks passwordless authorities with UTF-16 spans", () => {
   withHandle(
     CompiledRedactor.fromRules([

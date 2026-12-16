@@ -635,6 +635,21 @@ class TestScrubLogTextExtendedRulesScaling:
             label="the strict single-line nested known-scheme flood pin",
         )
 
+        # A malformed quoted value followed by a closer run scans the run once,
+        # not once per closer while looking for glued credential content.
+        quoted_small = 'Authorization: Bearer "' + ")" * 4_000 + "secret"
+        quoted_large = 'Authorization: Bearer "' + ")" * 16_000 + "secret"
+        assert (
+            tors.scrub_log_text(quoted_small, ["auth_headers_strict"])
+            == "Authorization: Bearer ***"
+        )
+        _assert_linear_pair(
+            lambda: tors.scrub_log_text(quoted_small, ["auth_headers_strict"]),
+            lambda: tors.scrub_log_text(quoted_large, ["auth_headers_strict"]),
+            factor=4,
+            label="the strict malformed-quote closer-run flood pin",
+        )
+
     @pytest.mark.timing
     def test_a_rejected_escaped_frame_candidate_stays_linear(self) -> None:
         """Repeated rejected escaped-frame candidates on one physical line must

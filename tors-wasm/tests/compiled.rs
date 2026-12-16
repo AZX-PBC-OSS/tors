@@ -688,6 +688,96 @@ fn an_extended_auth_header_stage_protects_schemeless_opaque_tokens_with_phone_ru
 }
 
 #[test]
+fn staged_auth_header_lanes_resolve_one_credential_per_stage() {
+    let strict = compiled(json!({"rules": [
+        {"kind": "builtin", "name": "narrow", "builtin": "log:auth_headers_strict"}
+    ]}));
+    let staged = compiled(json!({"rules": [
+        {"kind": "builtin", "name": "wide", "builtin": "log:auth_headers_extended", "stage": 0},
+        {"kind": "builtin", "name": "narrow", "builtin": "log:auth_headers_strict", "stage": 1}
+    ]}));
+
+    // Both lanes resolve one RFC 9110 credential, so diagnostic prose after a
+    // nested scheme stays visible in one shot and when the lanes are staged.
+    let prose = "Authorization: Bearer super-secret-jwt db connection dropped";
+    for redactor in [&strict, &staged] {
+        assert_eq!(
+            redactor.scrub(prose).expect("a scan"),
+            "Authorization: Bearer *** db connection dropped"
+        );
+    }
+
+    // A nested known scheme is where the lanes part. The strict lane alone
+    // fails the whole value closed, while the extended stage masks the inner
+    // scheme token first, so the strict stage sees an already-masked credential
+    // and preserves whatever follows it.
+    for (text, one_shot, staged_output) in [
+        (
+            "Authorization: Bearer Token status=500",
+            "Authorization: Bearer ***",
+            "Authorization: Bearer *** status=500",
+        ),
+        (
+            "Authorization: Bearer Token mac=secret",
+            "Authorization: Bearer ***",
+            "Authorization: Bearer *** mac=secret",
+        ),
+        (
+            "Authorization: Bearer Token Bearer: abcdef",
+            "Authorization: Bearer *** abcdef",
+            "Authorization: Bearer *** Bearer: abcdef",
+        ),
+    ] {
+        assert_eq!(strict.scrub(text).expect("a scan"), one_shot, "{text}");
+        assert_eq!(
+            staged.scrub(text).expect("a scan"),
+            staged_output,
+            "{text} staged"
+        );
+        // The extended stage owns the nested scheme token and the strict stage
+        // has nothing left to report, so the staged report is the wider span.
+        assert_eq!(
+            spans(&parse_json(
+                &staged.find_spans_json(text, true).expect("a scan")
+            )),
+            vec![(22, 27, "wide".to_owned())],
+            "{text} staged spans"
+        );
+    }
+
+    // An allowlisted credential survives whole. The astral prefix makes the
+    // reported span differ between UTF-8 bytes and UTF-16 code units, so the
+    // slice back out of the input proves the unit rather than agreeing by
+    // accident on ASCII.
+    let allowlisted = compiled(json!({"rules": [
+        {"kind": "builtin", "name": "narrow", "builtin": "log:auth_headers_strict",
+         "allow_exact": ["public_tok"]}
+    ]}));
+    let spared = "Authorization: Bearer public_tok db prose";
+    assert_eq!(allowlisted.scrub(spared).expect("a scan"), spared);
+    assert!(
+        spans(&parse_json(
+            &allowlisted.find_spans_json(spared, true).expect("a scan")
+        ))
+        .is_empty(),
+        "the allowlisted credential reports no span"
+    );
+
+    let text = "\u{1f510} Authorization: Bearer public_tok db prose\n\
+                Authorization: Bearer private_tok db prose";
+    assert_eq!(
+        allowlisted.scrub(text).expect("a scan"),
+        "\u{1f510} Authorization: Bearer public_tok db prose\n\
+         Authorization: Bearer *** db prose"
+    );
+    let reported = spans(&parse_json(
+        &allowlisted.find_spans_json(text, true).expect("a scan"),
+    ));
+    assert_eq!(reported, vec![(67, 78, "narrow".to_owned())]);
+    assert_eq!(js_slice(text, reported[0].0, reported[0].1), "private_tok");
+}
+
+#[test]
 fn allow_lists_and_validators_filter_candidates_before_redaction() {
     let text = "sk-abc12345";
     let eventually_allowed = |key: &str, value: &str| {
