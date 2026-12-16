@@ -998,6 +998,193 @@
         { "start": 30, "end": 49, "rule": "tenant", "label": "tenant" }
       ],
       "contains_folded": true
+    },
+    {
+      "name": "api-key-headers-prefix-allowlist-splits-later-elements",
+      "labels": ["keys"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:api_key_headers",
+          "allow_prefixes": ["public-"]
+        }
+      ],
+      "text": "x-api-key: public-abc, private-secret request_id=abc",
+      "scrub": "x-api-key: public-abc, *** request_id=abc",
+      "spans": [
+        { "start": 23, "end": 37, "rule": "keys", "label": "keys" }
+      ],
+      "report_counts": { "keys": 1 },
+      "contains": true
+    },
+    {
+      "name": "log-all-api-key-prefix-allowlist-splits-later-elements",
+      "labels": ["keys"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:all",
+          "allow_prefixes": ["public-"]
+        }
+      ],
+      "text": "x-api-key: public-abc, private-secret request_id=abc",
+      "scrub": "x-api-key: public-abc, *** request_id=abc",
+      "spans": [
+        { "start": 23, "end": 37, "rule": "keys", "label": "keys" }
+      ],
+      "report_counts": { "keys": 1 },
+      "contains": true
+    },
+    {
+      "name": "api-key-headers-exact-allowlist-exempts-whole-list-atomically",
+      "labels": [],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:api_key_headers",
+          "allow_exact": ["public-abc, private-secret"]
+        }
+      ],
+      "text": "x-api-key: public-abc, private-secret request_id=abc",
+      "scrub": "x-api-key: public-abc, private-secret request_id=abc",
+      "spans": [],
+      "report_counts": {},
+      "contains": false
+    },
+    {
+      "name": "api-key-headers-exact-allowlist-wins-over-prefix-on-whole-list",
+      "labels": [],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:api_key_headers",
+          "allow_exact": ["public-abc, private-secret"],
+          "allow_prefixes": ["public-"]
+        }
+      ],
+      "text": "x-api-key: public-abc, private-secret request_id=abc",
+      "scrub": "x-api-key: public-abc, private-secret request_id=abc",
+      "spans": [],
+      "report_counts": {},
+      "contains": false
+    },
+    {
+      "name": "log-all-api-key-exact-allowlist-exempts-whole-list-atomically",
+      "labels": [],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:all",
+          "allow_exact": ["public-abc, private-secret"]
+        }
+      ],
+      "text": "x-api-key: public-abc, private-secret request_id=abc",
+      "scrub": "x-api-key: public-abc, private-secret request_id=abc",
+      "spans": [],
+      "report_counts": {},
+      "contains": false
+    },
+    {
+      "name": "log-all-api-key-exact-allowlist-still-masks-nested-secret-token",
+      "labels": ["keys"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:all",
+          "allow_exact": ["public-abc, AKIAIOSFODNN7EXAMPLE"]
+        }
+      ],
+      "text": "x-api-key: public-abc, AKIAIOSFODNN7EXAMPLE request_id=abc",
+      "scrub": "x-api-key: public-abc, *** request_id=abc",
+      "spans": [
+        { "start": 23, "end": 43, "rule": "keys", "label": "keys" }
+      ],
+      "report_counts": { "keys": 1 },
+      "contains": true
+    },
+    {
+      "name": "api-key-headers-single-element-exact-allowlist-masks-whole-list",
+      "labels": ["keys"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:api_key_headers",
+          "allow_exact": ["public-abc"]
+        }
+      ],
+      "text": "x-api-key: public-abc, private-secret request_id=abc",
+      "scrub": "x-api-key: *** request_id=abc",
+      "spans": [
+        { "start": 11, "end": 37, "rule": "keys", "label": "keys" }
+      ],
+      "report_counts": { "keys": 1 },
+      "contains": true
+    },
+    {
+      "name": "log-all-api-key-single-element-exact-allowlist-masks-whole-list",
+      "labels": ["keys"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:all",
+          "allow_exact": ["public-abc"]
+        }
+      ],
+      "text": "x-api-key: public-abc, private-secret request_id=abc",
+      "scrub": "x-api-key: *** request_id=abc",
+      "spans": [
+        { "start": 11, "end": 37, "rule": "keys", "label": "keys" }
+      ],
+      "report_counts": { "keys": 1 },
+      "contains": true
+    },
+    {
+      "name": "api-key-headers-mixed-prefix-and-exact-allowlist",
+      "labels": ["keys"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:api_key_headers",
+          "allow_prefixes": ["public-"],
+          "allow_exact": ["also-ok"]
+        }
+      ],
+      "text": "x-api-key: public-abc, also-ok, private-secret request_id=abc",
+      "scrub": "x-api-key: public-abc, also-ok, *** request_id=abc",
+      "spans": [
+        { "start": 32, "end": 46, "rule": "keys", "label": "keys" }
+      ],
+      "report_counts": { "keys": 1 },
+      "contains": true
+    },
+    {
+      "name": "log-all-api-key-mixed-prefix-and-exact-allowlist",
+      "labels": ["keys"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:all",
+          "allow_prefixes": ["public-"],
+          "allow_exact": ["also-ok"]
+        }
+      ],
+      "text": "x-api-key: public-abc, also-ok, private-secret request_id=abc",
+      "scrub": "x-api-key: public-abc, also-ok, *** request_id=abc",
+      "spans": [
+        { "start": 32, "end": 46, "rule": "keys", "label": "keys" }
+      ],
+      "report_counts": { "keys": 1 },
+      "contains": true
     }
   ],
   "refusals": [

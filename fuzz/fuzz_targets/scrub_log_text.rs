@@ -12,7 +12,8 @@
 //! repr-flattened escaped-run template (`\nDETAIL:...`), the two passes
 //! the one rule name routes to. The opt-in lanes are asserted the same way on their own as well as in
 //! the chain: each rule must clear its own shapes without a sibling rule's
-//! help.
+//! help. The api-key lane also asserts its list boundary: every RFC 9110
+//! comma-OWS element masks, and the logfmt field behind the list stays.
 
 #![no_main]
 
@@ -29,6 +30,19 @@ fn assert_secret_absent(secret: &str, rules: RuleSet, shapes: &[String]) {
         assert!(
             !out.contains(secret),
             "credential value survived the scrub: rules={rules:?} secret={secret:?} shape={shape:?} out={out:?}"
+        );
+    }
+}
+
+/// Assert the `request_id=abc` logfmt field behind a credential list is still in
+/// the output: the list scan stops at the whitespace-delimited field instead of
+/// consuming the rest of the record.
+fn assert_trailing_field_kept(rules: RuleSet, shapes: &[String]) {
+    for shape in shapes {
+        let out = scrub_log_text(shape, rules);
+        assert!(
+            out.contains("request_id=abc"),
+            "the list scrub consumed the trailing logfmt field: rules={rules:?} shape={shape:?} out={out:?}"
         );
     }
 }
@@ -462,6 +476,37 @@ fuzz_target!(|s: &str| {
             format!("x-api-key: ){secret}"),
         ],
     );
+
+    // The same lane across RFC 9110 comma-OWS list separators: every element of
+    // the list is credential material, including one behind a compact comma, an
+    // empty element, an already-redacted prefix, and a padding-shaped one.
+    let api_key_list_shapes = [
+        format!("x-api-key: {secret}, {secret}"),
+        format!("x-api-key: k1, {secret}, {secret}, {secret}"),
+        format!("x-api-key: k1,, {secret}"),
+        format!("x-api-key: ***, , {secret}"),
+        format!("x-api-key: github~0123456789ab, {secret}"),
+        format!("x-api-key: k1, YWJjZGVm==, {secret}"),
+        format!("x_api_key={secret}, {secret}&next=1"),
+        format!("x-goog-api-key: k1, {secret}"),
+    ];
+    assert_secret_absent(&secret, RuleSet::API_KEY_HEADERS, &api_key_list_shapes);
+    assert_secret_absent(&secret, RuleSet::ALL, &api_key_list_shapes);
+
+    // The list stops at the whitespace-delimited logfmt field behind it, so the
+    // rest of the record is not masked along with the credential.
+    let api_key_list_with_field = [
+        format!("x-api-key: k1, {secret} request_id=abc"),
+        format!("x-api-key: {secret}, {secret}, {secret} request_id=abc"),
+        format!("x-api-key: k1,, {secret} request_id=abc"),
+        format!("x-api-key: ***, , {secret} request_id=abc"),
+        format!("x-api-key: k1, YWJjZGVm==, {secret} request_id=abc"),
+        format!("x_api_key={secret}, {secret}&next=1 request_id=abc"),
+    ];
+    assert_secret_absent(&secret, RuleSet::API_KEY_HEADERS, &api_key_list_with_field);
+    assert_secret_absent(&secret, RuleSet::ALL, &api_key_list_with_field);
+    assert_trailing_field_kept(RuleSet::API_KEY_HEADERS, &api_key_list_with_field);
+    assert_trailing_field_kept(RuleSet::ALL, &api_key_list_with_field);
 
     // Fixed convergence regression cases (input-independent):
     // both convergence corners the scrub chain must absorb in ONE call: a

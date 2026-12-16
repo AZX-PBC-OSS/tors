@@ -701,6 +701,124 @@ fn log_scrub_preserves_assignment_anchors_and_escaped_frames() {
 }
 
 #[test]
+fn log_scrub_masks_an_api_key_header_comma_ows_list() {
+    // A bare `*api-key` value masks bare list elements across RFC 9110
+    // comma-OWS separators until a terminator, while a trailing
+    // whitespace-delimited logfmt field, an outer closer, a following header,
+    // or bare elements after a quoted or closer-bearing item keep their text.
+    for (text, expected) in [
+        // Multi-value comma-OWS lists, compact commas included.
+        ("x-api-key: k1, k2", "x-api-key: ***"),
+        ("x-api-key: k1,k2", "x-api-key: ***"),
+        ("x-api-key: k1,\tk2", "x-api-key: ***"),
+        ("x-api-key: k1, k2, k3", "x-api-key: ***"),
+        ("x-api-key=k1, k2&next=1", "x-api-key=***&next=1"),
+        // A trailing logfmt field stays outside the mask.
+        (
+            "x-api-key: k1, k2 request_id=abc",
+            "x-api-key: *** request_id=abc",
+        ),
+        (
+            "x-api-key: k1, request_id=abc",
+            "x-api-key: ***, request_id=abc",
+        ),
+        (
+            "x-api-key: k1, status = 200",
+            "x-api-key: ***, status = 200",
+        ),
+        // `=` and `==` padding is base64 credential material, never a field.
+        (
+            "x-api-key: YWJjZGVm==, Z2hpamts== request_id=abc",
+            "x-api-key: *** request_id=abc",
+        ),
+        ("x-api-key: k1, YWJjZGVm=", "x-api-key: ***"),
+        ("x-api-key: k1, k2==", "x-api-key: ***"),
+        // A preserved `***` or correlation token keeps traversing the list
+        // across empty elements, and only an unredacted element masks.
+        ("x-api-key: ***, k2", "x-api-key: ***, ***"),
+        ("x-api-key: ***, , k2", "x-api-key: ***, , ***"),
+        ("x-api-key: ***, , ***", "x-api-key: ***, , ***"),
+        (
+            "x-api-key: ***, , github~0123456789ab",
+            "x-api-key: ***, , github~0123456789ab",
+        ),
+        (
+            "x-api-key: github~abc1234def56, ***, k2",
+            "x-api-key: github~abc1234def56, ***, ***",
+        ),
+        // A value made only of commas and whitespace keeps its own text
+        // instead of fabricating a mask.
+        ("x-api-key: ,", "x-api-key: ,"),
+        ("x-api-key: , , ", "x-api-key: , , "),
+        ("x-api-key: , request_id=abc", "x-api-key: , request_id=abc"),
+        // Boundaries: an outer closer, a following header (including one
+        // glued to punctuation), quoted or closer-bearing elements, and
+        // ordinary prose after a bare header name.
+        ("(x-api-key: k1, k2)", "(x-api-key: ***)"),
+        (
+            "x-api-key: k1, Cookie: sid=1",
+            "x-api-key: ***, Cookie: sid=1",
+        ),
+        (
+            "x-api-key: k1, |Cookie: sid=1",
+            "x-api-key: ***, |Cookie: sid=1",
+        ),
+        (r#"x-api-key: "k1", k2"#, r#"x-api-key: "***", k2"#),
+        (r#"x-api-key: k1, "k2", k3"#, r#"x-api-key: ***, "k2", k3"#),
+        ("x-api-key: k1, (k2), k3", "x-api-key: ***), k3"),
+        ("x-api-key missing, retrying", "x-api-key missing, retrying"),
+    ] {
+        let rules = Some(r#"["api_key_headers"]"#);
+        let once = core::scrub_log_text(text, rules).expect("the binding accepts the rule name");
+        assert_eq!(once, expected, "{text:?}");
+        assert_eq!(
+            core::scrub_log_text(&once, rules).expect("the binding accepts the rule name"),
+            once,
+            "{text:?} is a fixed point"
+        );
+    }
+}
+
+#[test]
+fn log_scrub_api_key_comma_ows_masking_stays_opt_in_and_leaves_the_strict_lane_alone() {
+    let list = "x-api-key: k1, k2 request_id=abc";
+    for unselected in [None, Some("default")] {
+        assert_eq!(
+            core::scrub_log_text(list, unselected).expect("the default chain"),
+            list,
+            "the lane is opt-in"
+        );
+    }
+    for selected in [Some("all"), Some(r#"["api_key_headers"]"#)] {
+        assert_eq!(
+            core::scrub_log_text(list, selected).expect("the lane's own selection"),
+            "x-api-key: *** request_id=abc",
+            "the lane masks its list once selected"
+        );
+    }
+
+    // `auth_headers_strict` keeps its own comma rule byte for byte.
+    for (text, expected) in [
+        (
+            "Authorization: Bearer k1, k2",
+            "Authorization: Bearer ***, k2",
+        ),
+        (
+            "Authorization: CustomScheme k1, k2",
+            "Authorization: ***, k2",
+        ),
+        ("Authorization: ,,", "Authorization: ***,"),
+    ] {
+        assert_eq!(
+            core::scrub_log_text(text, Some(r#"["auth_headers_strict"]"#))
+                .expect("the binding accepts the rule name"),
+            expected,
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
 fn every_log_rule_name_selects_the_canonical_rule() {
     let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHc0FKW3YtV9";
     let cases = [

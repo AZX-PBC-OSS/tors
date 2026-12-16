@@ -48,7 +48,9 @@
 //!
 //! Fixed cells run each iteration as well: the **assembled preset pipeline**
 //! (one literal rule beside all seven namespace presets in one redactor), the
-//! **non-retriggering idempotence** lane, the checked `max_spans` budget (the
+//! **non-retriggering idempotence** lane, the **api-key list boundary** lane
+//! (every RFC 9110 comma-OWS element masks and the logfmt field behind the list
+//! stays, both alone and in `log:all`), the checked `max_spans` budget (the
 //! exact count succeeds, one below it errors; never a silent truncation), the
 //! key-matcher agreement above, and the **input-cap** lane (the exact scalar
 //! count accepts, one fewer refuses under both policies,
@@ -972,6 +974,157 @@ fn check_idempotence() {
     assert_idempotent(&placeholder, "a sk-abc12345 b");
 }
 
+/// The compiled api-key header lane masks bare list elements across RFC 9110
+/// comma-OWS separators until a terminator and keeps the whitespace-delimited
+/// logfmt field behind the list, both alone and in the published `log:all`
+/// preset; allowlisted prefix lists still mask non-exempt later elements while
+/// whole-list exact exemptions stay atomic, and masked output never re-fires.
+fn check_api_key_list_boundaries() {
+    let secret = "sk-live-9f8e7d6c5b4a";
+    let aws_secret = "AKIAIOSFODNN7EXAMPLE";
+    for builtin in ["log:api_key_headers", "log:all"] {
+        let spec = rule(
+            "keys",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse(builtin).expect("a known builtin"),
+            },
+        );
+        let redactor = CompiledRedactor::compile(vec![spec], None, None).expect("compiles");
+        for text in [
+            // An ordinary bare list: elements mask, the trailing field stays.
+            format!("x-api-key: k1, {secret}, {secret} request_id=abc"),
+            // Empty elements and an already-redacted prefix stay; the
+            // unredacted element masks.
+            format!("x-api-key: ***, , {secret} request_id=abc"),
+            // A compact second comma keeps the list inside one span.
+            format!("x-api-key: k1,, {secret} request_id=abc"),
+            // A padding-shaped element is credential material, not a field.
+            format!("x-api-key: k1, YWJjZGVm==, {secret} request_id=abc"),
+            // The `=` frame stops its value at `&`, and the list continues.
+            format!("x_api_key={secret}, {secret}&next=1 request_id=abc"),
+        ] {
+            let out = redactor.scrub(&text).expect("no budget set").into_owned();
+            assert!(
+                !out.contains(secret),
+                "a list element survived the compiled scrub: builtin={builtin} text={text:?} out={out:?}"
+            );
+            assert!(
+                out.contains("request_id=abc"),
+                "the compiled list scrub consumed the trailing logfmt field: builtin={builtin} text={text:?} out={out:?}"
+            );
+            let report = redactor.scrub_report(&text).expect("no budget set");
+            assert_eq!(
+                report.text, out,
+                "the report's text is not the scrub's: builtin={builtin} text={text:?}"
+            );
+            assert!(
+                !report.spans.is_empty(),
+                "a masked list reported no spans: builtin={builtin} text={text:?}"
+            );
+            assert!(
+                redactor
+                    .find_spans(&out, true)
+                    .expect("no budget set")
+                    .is_empty(),
+                "the masked list re-fired on its own output: builtin={builtin} out={out:?}"
+            );
+        }
+
+        // Planted allowlist checks: prefix allowlists split bare lists so a
+        // later secret still masks while prefix/exact-exempt elements stay,
+        // and a whole-list exact exemption stays atomic (while `log:all` still
+        // masks an embedded high-precision secret token inside it).
+        let mut mixed_spec = rule(
+            "keys",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse(builtin).expect("a known builtin"),
+            },
+        );
+        mixed_spec.allow_prefixes = vec!["public-".to_owned()];
+        mixed_spec.allow_exact = vec!["also-ok".to_owned()];
+        let mixed = CompiledRedactor::compile(vec![mixed_spec], None, None).expect("compiles");
+        let mixed_text = format!("x-api-key: public-abc, also-ok, {secret} request_id=abc");
+        let mixed_out = mixed
+            .scrub(&mixed_text)
+            .expect("no budget set")
+            .into_owned();
+        assert!(
+            !mixed_out.contains(secret),
+            "a non-exempt element survived a prefix allowlist: builtin={builtin} out={mixed_out:?}"
+        );
+        assert!(
+            mixed_out.contains("public-abc")
+                && mixed_out.contains("also-ok")
+                && mixed_out.contains("request_id=abc"),
+            "an exempt element or trailing field was lost: builtin={builtin} out={mixed_out:?}"
+        );
+        let mixed_report = mixed.scrub_report(&mixed_text).expect("no budget set");
+        assert_eq!(mixed_report.text, mixed_out);
+        assert_eq!(mixed_report.spans.len(), 1);
+        assert!(
+            matches!(
+                mixed.scrub(&mixed_out).expect("no budget set"),
+                Cow::Borrowed(_)
+            ),
+            "the allowlisted list output was not a fixed point: builtin={builtin} out={mixed_out:?}"
+        );
+
+        let mut exact_spec = rule(
+            "keys",
+            RuleSpecKind::Builtin {
+                builtin: BuiltinRule::parse(builtin).expect("a known builtin"),
+            },
+        );
+        exact_spec.allow_prefixes = vec!["public-".to_owned()];
+        exact_spec.allow_exact = vec![
+            format!("public-abc, {secret}"),
+            format!("public-abc, {aws_secret}"),
+        ];
+        let exact = CompiledRedactor::compile(vec![exact_spec], None, None).expect("compiles");
+        let atomic_text = format!("x-api-key: public-abc, {secret} request_id=abc");
+        assert!(
+            matches!(exact.scrub(&atomic_text).expect("no budget set"), Cow::Borrowed(s) if s == atomic_text),
+            "whole-list allow_exact did not stay atomic: builtin={builtin}"
+        );
+        assert!(
+            exact
+                .scrub_report(&atomic_text)
+                .expect("no budget set")
+                .spans
+                .is_empty()
+        );
+        let nested_secret_text = format!("x-api-key: public-abc, {aws_secret} request_id=abc");
+        let nested_out = exact
+            .scrub(&nested_secret_text)
+            .expect("no budget set")
+            .into_owned();
+        if builtin == "log:all" {
+            assert!(
+                !nested_out.contains(aws_secret)
+                    && nested_out.contains("public-abc")
+                    && nested_out.contains("request_id=abc"),
+                "log:all failed to mask a nested secret token: out={nested_out:?}"
+            );
+            assert_eq!(
+                exact
+                    .scrub_report(&nested_secret_text)
+                    .expect("no budget set")
+                    .text,
+                nested_out
+            );
+            assert!(
+                matches!(
+                    exact.scrub(&nested_out).expect("no budget set"),
+                    Cow::Borrowed(_)
+                ),
+                "log:all nested-secret output was not a fixed point: out={nested_out:?}"
+            );
+        } else {
+            assert_eq!(nested_out, nested_secret_text);
+        }
+    }
+}
+
 /// The assembled pipeline: one literal rule beside all seven namespace presets
 /// in a single compiled redactor, over text carrying a shape from every family.
 /// The generated pairs exercise the kinds one at a time; this cell runs the
@@ -1296,6 +1449,7 @@ fuzz_target!(|case: Case| {
 
     check_max_spans();
     check_idempotence();
+    check_api_key_list_boundaries();
     check_combined_presets();
     check_key_matcher(&case.keys);
     check_input_limits(case.text.as_str(), || vec![build(&case.first, 0)]);

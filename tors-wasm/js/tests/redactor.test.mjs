@@ -2947,6 +2947,100 @@ test("a log:uri_userinfo_passwordless builtin masks passwordless authorities wit
   );
 });
 
+test("a log:api_key_headers builtin masks a comma-OWS list with UTF-16 spans", () => {
+  for (const spec of ["log:api_key_headers", "log:all"]) {
+    withHandle(
+      CompiledRedactor.fromRules([Rule.builtin("keys", spec, { label: "api key" })]),
+      (redactor) => {
+        // A whole comma-OWS list is one credential span, preserved prefixes
+        // traverse empty elements, and compact commas keep the original
+        // pre-comma span geometry.
+        for (const [text, expected, masked] of [
+          ["x-api-key: k1, k2 request_id=abc", "x-api-key: *** request_id=abc", "k1, k2"],
+          ["x-api-key: ***, , k2", "x-api-key: ***, , ***", "k2"],
+          ["x-api-key: k1,, request_id=abc", "x-api-key: ***, request_id=abc", "k1,"],
+          ["x-api-key: k1, , request_id=abc", "x-api-key: ***, request_id=abc", "k1, "],
+          // An astral scalar before the header occupies two UTF-16 units, so
+          // slicing with the reported offsets recovers the list it replaced.
+          [
+            "\u{1f510} x-api-key: k1, k2 request_id=abc",
+            "\u{1f510} x-api-key: *** request_id=abc",
+            "k1, k2",
+          ],
+        ]) {
+          assert.equal(redactor.scrub(text), expected, `${spec}: ${text}`);
+          const report = redactor.scrubReport(text);
+          assert.equal(report.text, expected, `${spec}: ${text}`);
+          assert.deepEqual(report.counts, { keys: 1 }, `${spec}: ${text}`);
+          assert.equal(report.spans.length, 1, `${spec}: ${text}`);
+          const [span] = report.spans;
+          assert.equal(span.rule, "keys", `${spec}: ${text}`);
+          assert.equal(span.label, "api key", `${spec}: ${text}`);
+          assert.equal(text.slice(span.start, span.end), masked, `${spec}: ${text}`);
+          assert.deepEqual(redactor.findSpans(text), report.spans, `${spec}: ${text}`);
+          // The compiled lane leaves its own output alone, so a second pass
+          // finds nothing to mask.
+          assert.equal(redactor.scrub(expected), expected, `${spec}: ${expected}`);
+          assert.deepEqual(redactor.findSpans(expected), [], `${spec}: ${expected}`);
+        }
+      },
+    );
+  }
+
+  // The lane is opt-in on the compiled surface too.
+  const list = "x-api-key: k1, k2 request_id=abc";
+  withHandle(CompiledRedactor.fromRules([Rule.builtin("keys", "log:default")]), (redactor) => {
+    assert.equal(redactor.scrub(list), list);
+    assert.deepEqual(redactor.findSpans(list), []);
+  });
+});
+
+test("an api-key prefix allowlist does not exempt later list elements", () => {
+  for (const spec of ["log:api_key_headers", "log:all"]) {
+    withHandle(
+      CompiledRedactor.fromRules([Rule.builtin("keys", spec, { allowPrefixes: ["public-"] })]),
+      (redactor) => {
+        const text = "x-api-key: public-abc, private-secret request_id=abc";
+        assert.equal(redactor.scrub(text), "x-api-key: public-abc, *** request_id=abc");
+        assert.equal(redactor.contains(text), true);
+        assert.deepEqual(redactor.findSpans(text), [
+          { start: 23, end: 37, rule: "keys", label: "keys" },
+        ]);
+        const expected = "x-api-key: public-abc, *** request_id=abc";
+        assert.equal(redactor.scrub(expected), expected);
+        assert.equal(redactor.contains(expected), false);
+
+        const repeated = "x-api-key: public-a, public-b, private-secret request_id=abc";
+        assert.equal(
+          redactor.scrub(repeated),
+          "x-api-key: public-a, public-b, *** request_id=abc",
+        );
+        assert.deepEqual(redactor.findSpans(repeated), [
+          { start: 31, end: 45, rule: "keys", label: "keys" },
+        ]);
+
+        const preserved = "x-api-key: public-a, *** , private-secret request_id=abc";
+        assert.equal(redactor.scrub(preserved), "x-api-key: public-a, *** , *** request_id=abc");
+        assert.deepEqual(redactor.findSpans(preserved), [
+          { start: 27, end: 41, rule: "keys", label: "keys" },
+        ]);
+
+        // Escaped commas and quoted frames are value content, not list separators.
+        for (const atomic of [
+          String.raw`x-api-key: public-a\,private-secret request_id=abc`,
+          'x-api-key: "public-a, private-secret"',
+          String.raw`x-api-key: \"public-a, private-secret\"`,
+          "curl -H 'x-api-key: public-a, private-secret'",
+        ]) {
+          assert.equal(redactor.scrub(atomic), atomic);
+          assert.equal(redactor.contains(atomic), false);
+          assert.deepEqual(redactor.findSpans(atomic), []);
+        }
+      },
+    );
+  }
+});
+
 // --- the handle lifetime --------------------------------------------------
 
 test("a compiled redactor releases its handle once, and every later call refuses", () => {

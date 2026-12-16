@@ -170,7 +170,7 @@ use crate::key_matcher_impl::{KeyScanScratch, KvSuffixHit, is_key_continue};
 use crate::limit_impl;
 use crate::pii_impl::{self, PiiRules};
 use crate::redactor_error::Result;
-use crate::scrub_impl::{LogRule, RuleSet, is_python_space};
+use crate::scrub_impl::{AllowMatch, LogRule, RuleSet, is_python_space};
 use crate::secret_impl::SecretRules;
 
 pub use crate::key_matcher_impl::{
@@ -2037,17 +2037,16 @@ impl BuiltinRule {
         self,
         text: &str,
         salt: &str,
-        has_allowlist: bool,
-        allow: &mut dyn FnMut(usize, usize) -> bool,
+        allow: Option<&mut dyn FnMut(usize, usize) -> AllowMatch>,
     ) -> Vec<(usize, usize)> {
         match self {
-            Self::Log(rule) => {
-                RuleSet::from_rule(rule).spans_with_allowlist(text, has_allowlist, allow)
-            }
-            Self::LogPreset(rules) => rules.spans_with_allowlist(text, has_allowlist, allow),
+            Self::Log(rule) => RuleSet::from_rule(rule).spans_with_allowlist(text, allow),
+            Self::LogPreset(rules) => rules.spans_with_allowlist(text, allow),
             Self::Secret(rules) => {
-                let spans = if has_allowlist {
-                    crate::secret_impl::scan_secrets_with_allowlist(text, rules, allow)
+                let spans = if let Some(allow_fn) = allow {
+                    crate::secret_impl::scan_secrets_with_allowlist(text, rules, |start, end| {
+                        allow_fn(start, end).is_allowed()
+                    })
                 } else {
                     crate::secret_impl::scan_secrets(text, rules)
                 };
@@ -2060,8 +2059,10 @@ impl BuiltinRule {
             // internal passes, so an exempt candidate cannot consume text a
             // nested or later candidate needs. Its text is discarded here.
             Self::Pii(rules) => {
-                let report = if has_allowlist {
-                    pii_impl::scrub_pii_report_with_allowlist(text, rules, salt, allow)
+                let report = if let Some(allow_fn) = allow {
+                    pii_impl::scrub_pii_report_with_allowlist(text, rules, salt, |start, end| {
+                        allow_fn(start, end).is_allowed()
+                    })
                 } else {
                     pii_impl::scrub_pii_report(text, rules, salt)
                 };
@@ -2623,12 +2624,26 @@ impl AllowList {
         self.exact.is_empty() && self.prefixes.is_empty()
     }
 
-    /// Is `subject` exempt? One binary search per list, no allocation.
-    fn allows(&self, subject: &str) -> bool {
-        self.exact
+    /// How `subject` matches this allowlist. Exact matches are checked first
+    /// so an explicit whole-value exemption wins over a prefix match. One
+    /// binary search per list, no allocation.
+    fn match_kind(&self, subject: &str) -> AllowMatch {
+        if self
+            .exact
             .binary_search_by(|entry| self.compare(entry, subject))
             .is_ok()
-            || self.matches_prefix(subject)
+        {
+            AllowMatch::Exact
+        } else if self.matches_prefix(subject) {
+            AllowMatch::Prefix
+        } else {
+            AllowMatch::None
+        }
+    }
+
+    /// Is `subject` exempt? One binary search per list, no allocation.
+    fn allows(&self, subject: &str) -> bool {
+        self.match_kind(subject).is_allowed()
     }
 
     /// In the prefix-free list, the last entry at or before `subject` is the
@@ -3795,19 +3810,20 @@ impl CompiledRedactor {
         // borrows the mapper for validation, containment, and collection.
         let builtin_spans = match &rule.kind {
             RuleKind::Builtin(builtin) => {
-                let mut allow = |start, end| {
-                    if !rule.has_allowlist() {
-                        return false;
-                    }
-                    let mapped = map(&Candidate {
-                        start,
-                        end,
-                        cap: None,
-                        rule: index,
-                    });
-                    rule.allowlist.allows(&text[mapped.start..mapped.end])
-                };
-                builtin.spans(source, &self.salt, rule.has_allowlist(), &mut allow)
+                if rule.has_allowlist() {
+                    let mut allow = |start, end| {
+                        let mapped = map(&Candidate {
+                            start,
+                            end,
+                            cap: None,
+                            rule: index,
+                        });
+                        rule.allowlist.match_kind(&text[mapped.start..mapped.end])
+                    };
+                    builtin.spans(source, &self.salt, Some(&mut allow))
+                } else {
+                    builtin.spans(source, &self.salt, None)
+                }
             }
             _ => Vec::new(),
         };
@@ -7997,6 +8013,20 @@ mod tests {
         assert!(!sensitive.allows("beta"));
         assert!(sensitive.allows("abc"));
         assert!(!sensitive.allows("AB"));
+
+        // Exact matches win over prefix matches when both apply.
+        assert_eq!(case_insensitive.match_kind("beta"), AllowMatch::Exact);
+        assert_eq!(case_insensitive.match_kind("BETA"), AllowMatch::Exact);
+        assert_eq!(case_insensitive.match_kind("bcd"), AllowMatch::Prefix);
+        assert_eq!(case_insensitive.match_kind("c"), AllowMatch::None);
+        let overlap = AllowList::new(
+            &["public-a, private-b".to_owned()],
+            &["public-".to_owned()],
+            false,
+        );
+        assert_eq!(overlap.match_kind("public-a, private-b"), AllowMatch::Exact);
+        assert_eq!(overlap.match_kind("public-a"), AllowMatch::Prefix);
+        assert_eq!(overlap.match_kind("private-b"), AllowMatch::None);
 
         assert!(AllowList::new(&[], &[], false).is_empty());
     }

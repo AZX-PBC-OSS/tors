@@ -374,6 +374,14 @@ class TestAwaitCorrectness:
 
         asyncio.run(run())
 
+    def test_awaiting_the_scrub_masks_a_comma_ows_api_key_list(self) -> None:
+        async def run() -> str:
+            return await tors.aio.scrub_log_text(
+                "x-api-key: k1, k2 request_id=abc", ["api_key_headers"]
+            )
+
+        assert asyncio.run(run()) == "x-api-key: *** request_id=abc"
+
     def test_awaiting_the_scrub_returns_the_one_call_fixed_point(self) -> None:
         """The async facade inherits the scrub's bounded fixed point as-is:
         the awaited call returns the fully redacted convergence corner (the

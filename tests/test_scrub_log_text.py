@@ -3200,6 +3200,159 @@ class TestApiKeyHeaders:
             once = scrub_log_text(text, API_KEY)
             assert scrub_log_text(once, API_KEY) == once
 
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            # Compact commas and the comma-OWS control spellings.
+            ("x-api-key: k1,k2", "x-api-key: ***"),
+            ("x-api-key: k1, k2", "x-api-key: ***"),
+            ("x-api-key: k1, \\tk2", "x-api-key: ***"),
+            ("x-api-key: k1,\tk2", "x-api-key: ***"),
+            ("x-api-key: k1, k2, k3", "x-api-key: ***"),
+            ("x-api-key: k1, k2 request_id=abc", "x-api-key: *** request_id=abc"),
+            ("x-api-key=k1, k2 request_id=abc", "x-api-key=*** request_id=abc"),
+            ("x-api-key=k1, k2&next=1", "x-api-key=***&next=1"),
+            ("x-api-key missing, retrying", "x-api-key missing, retrying"),
+            # Compact commas, empty elements, and pre-comma OWS.
+            ("x-api-key: k1,,request_id=abc", "x-api-key: ***"),
+            ("x-api-key: k1,,k2=1", "x-api-key: ***"),
+            ("x-api-key: id=1,sig=secret", "x-api-key: ***"),
+            ("x-api-key: k1, ,request_id=abc", "x-api-key: ***"),
+            ("x-api-key: k1,, request_id=abc", "x-api-key: ***, request_id=abc"),
+            ("x-api-key: k1, , request_id=abc", "x-api-key: ***, request_id=abc"),
+            ("x-api-key: k1, , k2", "x-api-key: ***"),
+            ("x-api-key: k1,, k2", "x-api-key: ***"),
+            ("x-api-key: k1 , k2", "x-api-key: ***"),
+            ("x-api-key: k1 , request_id=abc", "x-api-key: ***, request_id=abc"),
+            ("x-api-key: k1 , ", "x-api-key: ***, "),
+            ("x-api-key: k1,, ", "x-api-key: ***, "),
+            ("x-api-key: k1, , ", "x-api-key: ***, "),
+            # No credential at all, so no fabricated `***`.
+            ("x-api-key: ,", "x-api-key: ,"),
+            ("x-api-key: ,,", "x-api-key: ,,"),
+            ("x-api-key: , , ", "x-api-key: , , "),
+            ("x-api-key: ,, ", "x-api-key: ,, "),
+            ("x-api-key: , request_id=abc", "x-api-key: , request_id=abc"),
+            ("x-api-key: , , request_id=abc", "x-api-key: , , request_id=abc"),
+            # OWS-local semicolons, closers, quotes, and escapes.
+            ("x-api-key: k1,;b", "x-api-key: ***"),
+            ("x-api-key: k1,;", "x-api-key: ***;"),
+            ("x-api-key: k1, ;next=1", "x-api-key: ***, ;next=1"),
+            ("x-api-key: k1,)", "x-api-key: ***)"),
+            ("x-api-key: k1, )", "x-api-key: ***, )"),
+            ("(x-api-key: k1, k2)", "(x-api-key: ***)"),
+            ('x-api-key: "k1", k2', 'x-api-key: "***", k2'),
+            ('x-api-key: k1, "k2"', 'x-api-key: ***, "k2"'),
+            ('x-api-key: k1, "k2", k3', 'x-api-key: ***, "k2", k3'),
+            ("x-api-key: k1, (k2), k3", "x-api-key: ***), k3"),
+            (r'x-api-key: k1,\"k2\"', "x-api-key: ***"),
+            (r'x-api-key: k1, \"k2\"', r'x-api-key: ***, \"k2\"'),
+            (r'x-api-key: k1, \"', r'x-api-key: ***, \"'),
+            (r"x-api-key: k1, \'k2\'", r"x-api-key: ***, \'k2\'"),
+            ("x-api-key: k1, \\", "x-api-key: ***, \\"),
+            (r"x-api-key: k1, \nk2", r"x-api-key: ***, \nk2"),
+            (r"x-api-key: k1,\nk2", r"x-api-key: ***\nk2"),
+            (
+                r"x-api-key: k1, \tCookie: sid=1",
+                r"x-api-key: ***, \tCookie: sid=1",
+            ),
+            (
+                "x-api-key: k1, Authorization: Bearer tok",
+                "x-api-key: ***, Authorization: Bearer tok",
+            ),
+            ("x-api-key: k1, Cookie: sid=1", "x-api-key: ***, Cookie: sid=1"),
+            ("x-api-key: k1, |Cookie: sid=1", "x-api-key: ***, |Cookie: sid=1"),
+            ("x-api-key: k1, x-api-key: k2", "x-api-key: ***, x-api-key: ***"),
+            (
+                "x-api-key: k1, -----BEGIN PRIVATE KEY-----",
+                "x-api-key: ***, -----BEGIN PRIVATE KEY-----",
+            ),
+            ("x-api-key: k1,\u00a0k2", "x-api-key: ***,\u00a0k2"),
+            # Padding-aware fields and preserved chains.
+            (
+                "x-api-key: YWJjZGVm==, Z2hpamts== request_id=abc",
+                "x-api-key: *** request_id=abc",
+            ),
+            ("x-api-key: k1, YWJjZGVm=", "x-api-key: ***"),
+            ("x-api-key: k1, YWJjZGVm==", "x-api-key: ***"),
+            ("x-api-key: k1, YWJjZGVm= request_id=abc", "x-api-key: *** request_id=abc"),
+            ("x-api-key: k1, YWJjZGVm= retrying", "x-api-key: ***"),
+            (r"x-api-key: k1, YWJjZGVm=\nk2", r"x-api-key: ***\nk2"),
+            ("x-api-key: k1, foo=", "x-api-key: ***"),
+            ("x-api-key: k1, k2==", "x-api-key: ***"),
+            ("x-api-key: k1, foo= bar", "x-api-key: ***"),
+            ("x-api-key: k1, empty= next=1", "x-api-key: *** next=1"),
+            ("x-api-key: k1, request_id=abc", "x-api-key: ***, request_id=abc"),
+            ("x-api-key: k1, status = 200", "x-api-key: ***, status = 200"),
+            ('x-api-key: k1, msg="ok"', 'x-api-key: ***, msg="ok"'),
+            (r'x-api-key: k1, msg=\"ok\"', r'x-api-key: ***, msg=\"ok\"'),
+            ("x-api-key: k1, status = ", "x-api-key: ***"),
+            ("x-api-key: k1, k2=pad", "x-api-key: ***, k2=pad"),
+            ("x-api-key: ***, k2", "x-api-key: ***, ***"),
+            ("x-api-key: ***, ***, k2", "x-api-key: ***, ***, ***"),
+            ("x-api-key: ***, k2, k3", "x-api-key: ***, ***"),
+            ("x-api-key: ***, , request_id=abc", "x-api-key: ***, , request_id=abc"),
+            (
+                "x-api-key: ***, , github~0123456789ab",
+                "x-api-key: ***, , github~0123456789ab",
+            ),
+            (
+                "x-api-key: ***, , , github~0123456789ab",
+                "x-api-key: ***, , , github~0123456789ab",
+            ),
+            ("x-api-key: ***, , k2", "x-api-key: ***, , ***"),
+            ("x-api-key: ***, , ***", "x-api-key: ***, , ***"),
+            ("x-api-key: ***, ,request_id=abc", "x-api-key: ***, ,***"),
+            ("x-api-key: *** , request_id=abc", "x-api-key: *** , request_id=abc"),
+            ("x-api-key: *** , ", "x-api-key: *** , "),
+            (
+                "x-api-key: github~abc1234def56, ***, k2",
+                "x-api-key: github~abc1234def56, ***, ***",
+            ),
+            (
+                "x-api-key: github~abc1234def56, github~fedcba987654",
+                "x-api-key: github~abc1234def56, github~fedcba987654",
+            ),
+            ("x-api-key: k1, github~fedcba987654", "x-api-key: ***"),
+            ("x-api-key: openai~0123456789ab, k2", "x-api-key: ***"),
+        ],
+    )
+    def test_comma_ows_lists_mask_bare_elements_until_a_terminator(
+        self, text: str, expected: str
+    ) -> None:
+        masked = scrub_log_text(text, API_KEY)
+        assert masked == expected, text
+        assert reference_scrub_log_text(text, API_KEY) == expected, text
+        # One call is a fixed point, and a value the lane leaves alone comes
+        # back as the same object.
+        assert scrub_log_text(expected, API_KEY) == expected, expected
+        assert reference_scrub_log_text(expected, API_KEY) == expected, expected
+        if expected == text:
+            assert masked is text, text
+
+    def test_comma_ows_masking_stays_opt_in_and_leaves_the_strict_lane_alone(self) -> None:
+        for text in (
+            "x-api-key: k1, k2",
+            "x-api-key: k1, k2 request_id=abc",
+            "x-api-key: ***, k2 request_id=abc",
+        ):
+            assert scrub_log_text(text, LOG_RULES_DEFAULT) is text, text
+            assert reference_scrub_log_text(text, LOG_RULES_DEFAULT) == text, text
+        list_text = "x-api-key: k1, k2 request_id=abc"
+        assert scrub_log_text(list_text, LOG_RULES_ALL) == "x-api-key: *** request_id=abc"
+        assert (
+            reference_scrub_log_text(list_text, LOG_RULES_ALL)
+            == "x-api-key: *** request_id=abc"
+        )
+        # `auth_headers_strict` keeps its own comma rule byte for byte.
+        for text, expected in (
+            ("Authorization: Bearer k1, k2", "Authorization: Bearer ***, k2"),
+            ("Authorization: CustomScheme k1, k2", "Authorization: ***, k2"),
+            ("Authorization: ,,", "Authorization: ***,"),
+        ):
+            assert scrub_log_text(text, AUTH_STRICT) == expected, text
+            assert reference_scrub_log_text(text, AUTH_STRICT) == expected, text
+
     def test_a_leading_correlation_token_survives_masking_the_rest_of_the_value(self) -> None:
         text = "x-api-key: github~abc1234def56 trailing"
 

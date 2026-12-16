@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import {
   CompiledKeyMatcher,
   CompiledRedactor,
+  LOG_RULES_DEFAULT,
   foldWithOffsets,
   hasVisibleInk,
   scrubLogText,
@@ -118,6 +119,58 @@ test("docs log-text opt-in lanes and their compiled builtins match runtime behav
   } finally {
     worker.free();
   }
+});
+
+test("docs api-key comma-OWS list examples match runtime behavior", () => {
+  assert.equal(scrubLogText("x-api-key: k1, k2", ["api_key_headers"]), "x-api-key: ***");
+  assert.equal(
+    scrubLogText("x-api-key: k1, k2 request_id=abc", ["api_key_headers"]),
+    "x-api-key: *** request_id=abc",
+  );
+  assert.equal(
+    scrubLogText("x-api-key: ***, k2", ["api_key_headers"]),
+    "x-api-key: ***, ***",
+  );
+  // The documented boundaries: a following header, ordinary prose that masks
+  // as value content, a preserved trailing field, a quoted suffix, and the
+  // comma-only value that keeps its own text.
+  assert.equal(scrubLogText("x-api-key: missing, retrying", ["api_key_headers"]), "x-api-key: ***");
+  assert.equal(
+    scrubLogText("x-api-key: k1, Cookie: sid=1", ["api_key_headers"]),
+    "x-api-key: ***, Cookie: sid=1",
+  );
+  assert.equal(
+    scrubLogText("x-api-key: k1, k2=pad", ["api_key_headers"]),
+    "x-api-key: ***, k2=pad",
+  );
+  assert.equal(
+    scrubLogText('x-api-key: "k1", k2', ["api_key_headers"]),
+    'x-api-key: "***", k2',
+  );
+  assert.equal(
+    scrubLogText('x-api-key: k1, "k2"', ["api_key_headers"]),
+    'x-api-key: ***, "k2"',
+  );
+  assert.equal(
+    scrubLogText('x-api-key: k1, "k2", k3', ["api_key_headers"]),
+    'x-api-key: ***, "k2", k3',
+  );
+  assert.equal(
+    scrubLogText("x-api-key: k1, (k2), k3", ["api_key_headers"]),
+    "x-api-key: ***), k3",
+  );
+  assert.equal(scrubLogText("x-api-key: ,", ["api_key_headers"]), "x-api-key: ,");
+  assert.equal(
+    scrubLogText("x-api-key: k1,\u00a0k2", ["api_key_headers"]),
+    "x-api-key: ***,\u00a0k2",
+  );
+  // The unchanged lanes the docs promise: the default preset and the strict
+  // auth lane keep their own rules.
+  assert.equal(scrubLogText("x-api-key: k1, k2", LOG_RULES_DEFAULT), "x-api-key: k1, k2");
+  assert.equal(
+    scrubLogText("Authorization: Bearer k1, k2", ["auth_headers_strict"]),
+    "Authorization: Bearer ***, k2",
+  );
 });
 
 test("docs rule exemption and kv option examples match runtime behavior", () => {

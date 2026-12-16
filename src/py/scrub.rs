@@ -75,7 +75,11 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// and the structural RFC 9110 value grammar, the strict rule failing closed
 /// on any value no scheme vouches for),
 /// `Cookie`/`Set-Cookie`
-/// header values, the opt-in `api_key_headers` values in their own pass,
+/// header values, the opt-in `api_key_headers` values in their own pass
+/// (bare list elements across RFC 9110 comma-OWS separators until a
+/// terminator, while trailing logfmt fields, header anchors, query fields,
+/// outer closers, and bare elements after a quoted or closer-bearing item
+/// stay readable),
 /// OAuth token parameters, bare JWTs and presigned-URL
 /// signatures, mask credential parameters in both spellings (URI query
 /// string and libpq/env `=`-delimited keyword/value conninfo,

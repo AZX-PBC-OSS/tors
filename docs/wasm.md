@@ -106,7 +106,10 @@ keep their scheme prefix while failing closed on nested schemes and trailing
 suffixes; unknown-scheme quoted or comma-chained `#auth-param` lists mask
 whole, while a single unquoted `k=v` preserves trailing logfmt fields such as
 `status=500`); `api_key_headers`
-masks the six `*api-key`/`api_key` header values; and `uri_query_creds_bare`
+masks the six `*api-key`/`api_key` header values, and a bare value also masks
+bare list elements across RFC 9110 comma-OWS list separators (a comma followed
+by a space or tab) until a terminator; and
+`uri_query_creds_bare`
 admits a byte-0 query anchor. The strict auth lane's disclosed tradeoff is that
 an unrecognized scheme word is credential material too, so
 `authorization: granted` becomes `authorization: ***`.
@@ -122,8 +125,41 @@ scrubLogText("Authorization: opaque_tok", ["auth_headers_strict"]);
 // "Authorization: ***"
 scrubLogText("x-api-key: sk-live-1", ["api_key_headers"]);
 // "x-api-key: ***"
+scrubLogText("x-api-key: k1, k2 request_id=abc", ["api_key_headers"]);
+// "x-api-key: *** request_id=abc"
+scrubLogText("x-api-key: ***, k2", ["api_key_headers"]);
+// "x-api-key: ***, ***"
 scrubLogText("key=x", ["uri_query_creds_bare"]);
 // "key=***"
+```
+
+> **Note**: the api-key lane masks by a documented lexical grammar, not a full
+> header parser. Empty list elements and `=`/`==`-padding-shaped elements are
+> credential material and mask with the list, while a value made only of commas
+> and whitespace keeps its own text instead of fabricating a `***`. Trailing
+> whitespace-delimited logfmt fields, recognized header and PEM anchors, query
+> fields, and outer closers stay outside the mask, so
+> `x-api-key: k1, Cookie: sid=1` becomes `x-api-key: ***, Cookie: sid=1`.
+> After an explicit header separator, ordinary prose following `, ` is also
+> credential material (`x-api-key: missing, retrying` becomes `x-api-key: ***`).
+> A nonempty generic `name=value` element after comma-OWS counts as a trailing
+> field and is preserved (`x-api-key: k1, k2=pad` becomes
+> `x-api-key: ***, k2=pad`), whitespace that is not RFC 9110 OWS (a
+> non-breaking space, for example) ends the list, and a quoted or
+> closer-bearing element anywhere in the list (at the start or in the middle)
+> ends masking and leaves later bare elements readable (`x-api-key: "k1", k2`
+> becomes `x-api-key: "***", k2`, `x-api-key: k1, "k2"` becomes
+> `x-api-key: ***, "k2"`, `x-api-key: k1, "k2", k3` becomes
+> `x-api-key: ***, "k2", k3`, and `x-api-key: k1, (k2), k3` becomes
+> `x-api-key: ***), k3`). `auth_headers_strict` and `LOG_RULES_DEFAULT` are
+> unchanged.
+
+```ts
+import { LOG_RULES_DEFAULT, scrubLogText } from "@azx-pbc/tors";
+
+scrubLogText("x-api-key: k1, k2", LOG_RULES_DEFAULT);            // unchanged
+scrubLogText("Authorization: Bearer k1, k2", ["auth_headers_strict"]);
+// "Authorization: Bearer ***, k2"
 ```
 
 The constants (`LOG_RULES_DEFAULT`, `LOG_RULES_ALL`, `AUTH_HEADER_SCHEMES`,
