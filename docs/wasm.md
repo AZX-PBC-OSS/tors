@@ -73,9 +73,11 @@ selection skipped. `scrubLogText` and `scrubSecrets` take the preset words
 `"default"` and `"all"`, an explicit array, or the exported constants;
 `scrubPii` takes an array or a constant. `scrubLogText` leaves a value that
 is exactly one `scrubSecrets` correlation token unchanged, so the two calls
-compose; a value holding a token and other material still masks. The strict
-header lanes keep a leading token and its clean boundary while masking the
-remaining value.
+compose; a value holding a token and other material still masks, except that a
+scheme-less or API-key header value keeps a leading redacted token and its
+clean boundary while masking the remainder. A known-scheme credential ends at
+its own RFC 9110 single-token or closed-quote boundary, so a correlation token
+there is the whole credential and whatever follows it is trailing log prose.
 
 ```ts
 import { PII_RULES_STRUCTURED, scrubLogText, scrubPii } from "@azx-pbc/tors";
@@ -100,10 +102,13 @@ at least six bytes carrying an alphanumeric (disclosed tradeoff: prose words
 after `Bearer` mask too, so `Bearer credentials missing` becomes
 `Bearer *** missing` and `bearer authentication required` becomes
 `bearer *** required`); `auth_headers_extended` widens
-the auth-header scheme set and value grammar; `auth_headers_strict` masks every
-auth-header value the closed scheme table does not vouch for (known schemes
-keep their scheme prefix while failing closed on nested schemes and trailing
-suffixes; unknown-scheme quoted or comma-chained `#auth-param` lists mask
+the auth-header scheme set to the nineteen-entry closed table and the value
+grammar; `auth_headers_strict` masks every
+auth-header value the closed scheme table does not vouch for (a known scheme
+keeps its prefix and ends its bare credential at the RFC 9110
+single-credential boundary, so trailing diagnostic prose survives while nested
+known schemes, unclosed or quote-desynchronized values, and closer-led values
+fail closed; an unknown-scheme quoted or comma-chained `#auth-param` list masks
 whole, while a single unquoted `k=v` preserves trailing logfmt fields such as
 `status=500`); `api_key_headers`
 masks the six `*api-key`/`api_key` header values, and a bare value also masks
@@ -113,6 +118,30 @@ by a space or tab) until a terminator; and
 admits a byte-0 query anchor. The strict auth lane's disclosed tradeoff is that
 an unrecognized scheme word is credential material too, so
 `authorization: granted` becomes `authorization: ***`.
+
+Because a credential is one RFC 9110 token or one closed quoted string,
+material after it stays visible
+under `auth_headers_strict` when the lane cannot tell it from diagnostic prose: a
+multi-word secret (`Authorization: Bearer secret1 secret2` becomes
+`Authorization: Bearer *** secret2`), an already-masked or correlation token
+suffix (`Authorization: Bearer *** secretmaterial`,
+`Authorization: Bearer *** "secret"`, and
+`Authorization: Bearer github~abc1234def56 trailing` are unchanged), a nested
+`Bearer` credential behind an already-masked one
+(`Authorization: Bearer *** Bearer 1234567890` stays under the strict lane and
+becomes `Authorization: Bearer *** Bearer ***` under `LOG_RULES_ALL`), a nested
+unknown scheme (`Authorization: Bearer CustomScheme secret-value` becomes
+`Authorization: Bearer *** secret-value`), and text after a non-ASCII homoglyph
+key (`Proxy-Authorization: Digest dXNlcjpwYXNz api_\u212aey=hunter2` becomes
+`Proxy-Authorization: Digest *** api_\u212aey=hunter2`). Selecting the lane
+alongside another auth lane scans the same input once per lane and splices the
+union of their spans, keeping the widest span on an overlap. A staged
+`log:auth_headers_extended` then `log:auth_headers_strict` redactor applies
+each stage once, so `Authorization: Bearer Token status=500` becomes
+`Authorization: Bearer *** status=500` there while `scrubLogText` with
+`auth_headers_strict` alone returns `Authorization: Bearer ***`. Callers that
+relied on the earlier whole-suffix masking after a known-scheme single token
+have a breaking change.
 
 ```ts
 scrubLogText("connect postgres://worker@db.internal:5432/prod", ["uri_userinfo_full"]);

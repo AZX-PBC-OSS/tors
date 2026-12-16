@@ -3163,6 +3163,22 @@ class TestAuthHeadersStrict:
                 "Authorization: Bearer *** status=500",
             ),
             (
+                'Authorization: Bearer "secret"next": 1',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer ", "next": "secretmaterial',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer ", "next": "safe"secretmaterial',
+                "Authorization: Bearer ***",
+            ),
+            (
+                r'Authorization: Bearer \", \"next\": \"secretmaterial',
+                "Authorization: Bearer ***",
+            ),
+            (
                 r'Authorization: Bearer \"secret"glued',
                 "Authorization: Bearer ***",
             ),
@@ -3402,6 +3418,9 @@ class TestAuthHeadersStrict:
             r'{\"msg\": \"failed Authorization: Bearer \", \"next\": 1}',
             "Authorization=&next=1",
             "Authorization=Bearer &next=1",
+            'Authorization: Bearer ", "next": 1',
+            'Authorization: Bearer ", "next": "safe"',
+            r'Authorization: Bearer \", \"next\": \"safe\"',
             'Authorization: Bearer ""',
             'Authorization: Bearer "" db prose',
             r'Authorization: Bearer \"\" db prose',

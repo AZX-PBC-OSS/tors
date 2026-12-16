@@ -287,6 +287,8 @@ KEY_FAMILIES: tuple[str, ...]
 # The closed HTTP authentication scheme table recognized by
 # auth_headers_extended and auth_headers_strict, in canonical display casing
 # and longest-first scanner order (which is the order this tuple publishes).
+# Its nineteen entries are the fourteen IANA HTTP Authentication Schemes
+# plus the non-IANA Token, ApiKey, NTLM, AWS4-HMAC-SHA256, and Hawk.
 # Default auth_headers recognizes only Bearer, Token, and Basic. It is the
 # single source of the table every surface mirrors, so a caller can classify
 # an Authorization value exactly the way the scrub does instead of re-spelling
@@ -442,10 +444,13 @@ def scrub_secrets_report(
 # closed AUTH_HEADER_SCHEMES table and the structural
 # RFC 9110 #auth-param / opaque-token value grammar, all four value
 # frames), the opt-in auth_headers_strict rule (the same names and frames,
-# keeping known scheme prefixes while failing closed on nested schemes,
-# trailing suffixes, unknown-scheme #auth-param lists, and any value no
-# scheme vouches for, including an unrecognized scheme word, so
-# authorization: granted becomes authorization: ***), and the opt-in
+# keeping known scheme prefixes and ending a bare known-scheme credential at
+# the RFC 9110 single-credential boundary so trailing log prose survives,
+# while nested known schemes, unclosed or quote-desynchronized strings, and
+# closer-led values fail closed, unknown-scheme #auth-param lists mask whole,
+# and any value no scheme vouches for masks whole too, including an
+# unrecognized scheme word, so authorization: granted becomes
+# authorization: ***), and the opt-in
 # bare_bearer_strict rule (the same boundaries and guards as bare_bearer, with
 # a six-byte floor plus one alphanumeric instead of the two shape guards;
 # prose tradeoff: Bearer credentials missing -> Bearer *** missing,
@@ -489,8 +494,11 @@ def scrub_secrets_report(
 # Composition with scrub_secrets: a value that is exactly one
 # scrub_secrets correlation token (<head>~<digest>) is already the redacted
 # form, so every value-masking rule leaves it verbatim; a value holding a
-# token AND other material is still masked. The strict header lanes keep a
-# leading token and its clean boundary while masking the remaining value.
+# token AND other material is still masked. A scheme-less or API-key header
+# value keeps a leading redacted token and its clean boundary while masking
+# the remaining value; a known-scheme credential ends at its own RFC 9110
+# single-credential boundary, so a correlation token there is the whole
+# credential and whatever follows it is trailing log prose.
 # A lone surrogate in text is neutralized 1:1 to U+FFFD (a match AROUND
 # it still scrubs; the output is valid UTF-8); a surrogate in rules= is
 # refused.

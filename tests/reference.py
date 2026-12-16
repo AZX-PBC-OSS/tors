@@ -2527,7 +2527,8 @@ def _is_strict_known_scheme_quote_empty(
     matching quote is desynchronization, not an empty frame. An immediate
     closer is empty only at a clean tail boundary, never when secret material
     is glued directly to it. A closed nonempty value is an outer frame only
-    when its supposed closer opens a following quoted key. An unclosed value is
+    when its supposed closer opens a following quoted key with a complete value.
+    An unclosed value is
     empty only at a content-free record tail or outer delimiter; punctuation
     and field-like text can be quoted credential content."""
     kind, quote = frame
@@ -2548,19 +2549,43 @@ def _is_strict_known_scheme_quote_empty(
         return False
     closer, closed = _auth_quote_closer(text, value, kind, quote)
     if closed:
-        # The quote can open a following key in an outer flattened record.
-        # Any other closed nonempty value is credential content, including
-        # one whose tail is desynchronized.
+        # The quote can open a following key in an outer flattened record only
+        # when everything before it is record punctuation or whitespace.
+        # Credential content before the same shape is a desynchronized value.
+        content_free = all(
+            c.isspace() or c in ",;:&)]}>" for c in text[value:closer]
+        )
         field = _strict_field_name_and_after(
             text, closer + _auth_frame_closer_len(kind)
         )
         following_key = False
-        if field is not None:
+        if content_free and field is not None:
             _, after = field
             frame_at = _quote_frame_at(text, after)
             if frame_at is not None:
                 _, length = frame_at
-                following_key = text[_skip_hspace(text, after + length) :][:1] == ":"
+                colon = _skip_hspace(text, after + length)
+                if text[colon : colon + 1] == ":":
+                    following_value = _skip_hspace(text, colon + 1)
+                    value_frame = _quote_frame_at(text, following_value)
+                    if value_frame is None:
+                        following_key = True
+                    else:
+                        (value_escaped, value_quote), value_len = value_frame
+                        value_kind = "escaped_quoted" if value_escaped else "quoted"
+                        value_closer, value_closed = _auth_quote_closer(
+                            text,
+                            following_value + value_len,
+                            value_kind,
+                            value_quote,
+                        )
+                        following_key = (
+                            value_closed
+                            and _is_strict_known_scheme_quoted_tail_boundary(
+                                text,
+                                value_closer + _auth_frame_closer_len(value_kind),
+                            )
+                        )
         return following_key
     if _strict_frame_run_glued_content_start(text, value) is not None:
         return False

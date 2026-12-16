@@ -72,8 +72,11 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// `auth_headers_strict` rules, which mask
 /// `Authorization`/`Proxy-Authorization` and the flattened
 /// dump's `proxy_authorization` under the closed `AUTH_HEADER_SCHEMES` table
-/// and the structural RFC 9110 value grammar, the strict rule failing closed
-/// on any value no scheme vouches for),
+/// (nineteen entries: the fourteen IANA schemes plus the non-IANA `Token`,
+/// `ApiKey`, `NTLM`, `AWS4-HMAC-SHA256`, and `Hawk`) and the structural
+/// RFC 9110 value grammar, the strict rule ending a known-scheme credential at
+/// the RFC 9110 single-credential boundary so trailing log prose survives, and
+/// failing closed on any value no scheme vouches for),
 /// `Cookie`/`Set-Cookie`
 /// header values, the opt-in `api_key_headers` values in their own pass
 /// (bare list elements across RFC 9110 comma-OWS separators until a
@@ -117,8 +120,11 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// equal string. A value that is exactly one `scrub_secrets` correlation
 /// token (`<head>~<digest>`) is already the redacted form, so every
 /// value-masking rule leaves it verbatim (the identity lane); a value holding
-/// a token AND other material is still masked. The strict header lanes keep a
-/// leading token and its clean boundary while masking the remaining value.
+/// a token AND other material is still masked. A scheme-less or API-key header
+/// value keeps a leading redacted token and its clean boundary while masking
+/// the remaining value; a known-scheme credential ends at its own RFC 9110
+/// single-credential boundary, so a correlation token there is the whole
+/// credential and whatever follows it is trailing log prose.
 ///
 /// Lone surrogates (legal in a Python `str`, unencodable as UTF-8) are
 /// neutralized 1:1 to `U+FFFD` at the argument boundary, so the scrub is total

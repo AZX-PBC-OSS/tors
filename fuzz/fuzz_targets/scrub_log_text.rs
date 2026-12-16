@@ -465,6 +465,7 @@ fuzz_target!(|s: &str| {
             format!("Authorization: Bearer \"\"\"{secret}"),
             format!("Authorization: Bearer \"public\"\"{secret}"),
             format!("Authorization: Bearer \"public\"){secret}"),
+            format!("Authorization: Bearer \", \"next\": \"{secret}"),
             format!("Authorization: Bearer \") \"{secret}"),
             format!("Authorization: Bearer \\\"\\\"{secret}"),
             format!("Authorization: Bearer Token \"\"{secret}"),

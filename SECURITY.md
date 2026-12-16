@@ -53,6 +53,28 @@ quoted or closer-bearing element anywhere in the list (at the start or in the
 middle) ends masking and leaves later bare elements readable.
 `auth_headers_strict` and `LOG_RULES_DEFAULT` are unchanged.
 
+The auth-header lanes carry the same contract. `auth_headers_strict` ends a
+known-scheme credential at the RFC 9110 single-token or closed-quote boundary
+so trailing diagnostic log prose survives. Nested known schemes, leading,
+unclosed, or quote-desynchronized quoted strings, closer-led values, glued
+credential suffixes, and quoted header frames retain their fail-closed masks.
+Top-level unknown-scheme and scheme-less values, and `api_key_headers` values,
+keep their existing strict bare and quoted record boundaries. That boundary is
+a breaking change from earlier releases,
+which masked the whole suffix after a known-scheme credential. The residual
+class is disclosed in `docs/api.md`: a second word after a resolved credential
+(`Authorization: Bearer secret1 secret2`), an already-masked or correlation
+token suffix (`Authorization: Bearer *** secretmaterial`,
+`Authorization: Bearer *** "secret"`,
+`Authorization: Bearer github~abc1234def56 trailing`), a nested `Bearer`
+credential behind an already-masked one
+(`Authorization: Bearer *** Bearer 1234567890`), a nested unknown scheme
+(`Authorization: Bearer CustomScheme secret-value`), a non-ASCII homoglyph key,
+and the difference between one-shot staged `CompiledRedactor` passes and the
+public multi-round fixed point. Those are expected behaviour at the documented
+boundary, not vulnerabilities; under-redaction outside the disclosed
+boundaries is in scope.
+
 When reporting, include:
 
 - **Memory safety** in the Rust extension, especially anything reachable from

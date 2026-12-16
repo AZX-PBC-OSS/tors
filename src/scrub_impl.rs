@@ -286,8 +286,8 @@
 //!   trailing logfmt fields (`Authorization: opaque_tok status=500` ->
 //!   `Authorization: *** status=500`). There is no exemption for an unknown
 //!   `<word> ***` either, so `Authorization: my_secret_token ***` becomes
-//!   `Authorization: ***`. A bare non-parameter value runs to the earliest
-//!   strict terminator: a real or literal `\r`/`\n` or end of text, `&`, an
+//!   `Authorization: ***`. A bare value no scheme vouches for runs to the
+//!   earliest strict terminator: a real or literal `\r`/`\n` or end of text, `&`, an
 //!   unquoted structural closer (`)]}>"'`, unless opening a quoted or
 //!   closer-led credential), a following `[ \t]+name[ \t]*=`, a known header or
 //!   key anchor (`Cookie:`, `Set-Cookie:`, `Authorization:`, `x-api-key:`,
@@ -3760,7 +3760,8 @@ fn strict_frame_run_glued_content_start(text: &str, mut i: usize) -> Option<usiz
 /// matching quote is desynchronization, not an empty frame. An immediate
 /// closer is empty only at a clean tail boundary, never when secret material
 /// is glued directly to it. A closed nonempty value is an outer frame only
-/// when its supposed closer opens a following quoted key. An unclosed value is
+/// when its supposed closer opens a following quoted key with a complete value.
+/// An unclosed value is
 /// empty only at a content-free record tail or outer delimiter; punctuation
 /// and field-like text can be quoted credential content.
 fn is_strict_known_scheme_quote_empty(text: &str, value: usize, frame: AuthValueFrame) -> bool {
@@ -3783,14 +3784,36 @@ fn is_strict_known_scheme_quote_empty(text: &str, value: usize, frame: AuthValue
     }
     let (closer, closed) = auth_quote_closer(text, value, frame);
     if closed {
-        // The quote can open a following key in an outer flattened record.
-        // Any other closed nonempty value is credential content, including
-        // one whose tail is desynchronized.
+        // The quote can open a following key in an outer flattened record only
+        // when everything before it is record punctuation or whitespace.
+        // Credential content before the same shape is a desynchronized value.
+        let content_free = text[value..closer].chars().all(|c| {
+            is_python_space(c) || matches!(c, ',' | ';' | ':' | '&' | ')' | ']' | '}' | '>')
+        });
         let closer_end = closer + auth_frame_closer_len(frame);
-        let following_key =
-            strict_field_name_and_after(bytes, closer_end).is_some_and(|(_, after)| {
+        let following_key = content_free
+            && strict_field_name_and_after(bytes, closer_end).is_some_and(|(_, after)| {
                 quote_frame_at(bytes, after).is_some_and(|(_, len)| {
-                    bytes.get(skip_hspace(bytes, after + len)) == Some(&b':')
+                    let colon = skip_hspace(bytes, after + len);
+                    if bytes.get(colon) != Some(&b':') {
+                        return false;
+                    }
+                    let value = skip_hspace(bytes, colon + 1);
+                    match quote_frame_at(bytes, value) {
+                        None => true,
+                        Some((value_frame, open_len)) => {
+                            let frame = match value_frame {
+                                QuoteFrame::Plain(quote) => AuthValueFrame::Quoted(quote),
+                                QuoteFrame::Escaped(quote) => AuthValueFrame::EscapedQuoted(quote),
+                            };
+                            let (closer, closed) = auth_quote_closer(text, value + open_len, frame);
+                            closed
+                                && is_strict_known_scheme_quoted_tail_boundary(
+                                    text,
+                                    closer + auth_frame_closer_len(frame),
+                                )
+                        }
+                    }
                 })
             });
         return following_key;
@@ -10312,6 +10335,22 @@ mod tests {
                 "Authorization: Bearer *** status=500",
             ),
             (
+                r#"Authorization: Bearer "secret"next": 1"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer ", "next": "secretmaterial"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer ", "next": "safe"secretmaterial"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer \", \"next\": \"secretmaterial"#,
+                "Authorization: Bearer ***",
+            ),
+            (
                 r#"Authorization: Bearer \"secret"glued"#,
                 "Authorization: Bearer ***",
             ),
@@ -11002,6 +11041,9 @@ mod tests {
             r#"{\"msg\": \"failed Authorization: Bearer \", \"next\": 1}"#,
             "Authorization=&next=1",
             "Authorization=Bearer &next=1",
+            r#"Authorization: Bearer ", "next": 1"#,
+            r#"Authorization: Bearer ", "next": "safe""#,
+            r#"Authorization: Bearer \", \"next\": \"safe\""#,
             r#"Authorization: Bearer """#,
             "Authorization: ***",
             "Authorization: Bearer ***",
