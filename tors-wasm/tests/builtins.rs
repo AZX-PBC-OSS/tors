@@ -1038,6 +1038,18 @@ fn known_scheme_credentials_keep_trailing_log_prose() {
             r"Authorization: Bearer Token \nNext: ok",
             r"Authorization: Bearer *** \nNext: ok",
         ),
+        (
+            "Authorization: Bearer abcdef123456, mac=secret",
+            "Authorization: Bearer ***, mac=secret",
+        ),
+        (
+            "Authorization: Bearer ***, next=1",
+            "Authorization: Bearer ***, next=1",
+        ),
+        (
+            "Authorization=Bearer abcdef123456&next=1",
+            "Authorization=Bearer ***&next=1",
+        ),
     ] {
         for lane in [
             r#"["auth_headers_strict"]"#,
@@ -1054,6 +1066,34 @@ fn known_scheme_credentials_keep_trailing_log_prose() {
             );
         }
     }
+    for lane in [
+        r#"["auth_headers_strict"]"#,
+        r#"["auth_headers_extended","auth_headers_strict"]"#,
+    ] {
+        let once = core::scrub_log_text("(Authorization: Bearer abcdef123456)", Some(lane))
+            .expect("the binding accepts the name");
+        assert_eq!(once, "(Authorization: Bearer ***)");
+        assert_eq!(
+            core::scrub_log_text(&once, Some(lane)).expect("the binding accepts the name"),
+            once
+        );
+    }
+    assert_eq!(
+        core::scrub_log_text(
+            "Authorization: Bearer abcdef123456,Cookie: sid=secret",
+            Some(r#"["auth_headers_strict"]"#),
+        )
+        .expect("the binding accepts the name"),
+        "Authorization: Bearer ***,Cookie: sid=secret"
+    );
+    assert_eq!(
+        core::scrub_log_text(
+            "Authorization: Bearer abcdef123456,Cookie: sid=secret",
+            Some("all"),
+        )
+        .expect("the binding accepts the preset"),
+        "Authorization: Bearer ***,Cookie: ***"
+    );
 }
 
 #[test]
@@ -1119,6 +1159,50 @@ fn known_scheme_malformed_values_still_fail_closed() {
         (
             r#"{"Authorization": "Bearer *** secret"}"#,
             r#"{"Authorization": "Bearer ***"}"#,
+        ),
+        (
+            "Authorization: Bearer abcdef123456,hunter2secret",
+            "Authorization: Bearer ***",
+        ),
+        (
+            "Authorization: Bearer Token abcdef123456,hunter2secret",
+            "Authorization: Bearer ***",
+        ),
+        (
+            "Authorization: Bearer abcdef123456,mac=secret",
+            "Authorization: Bearer ***",
+        ),
+        (
+            "Authorization: Bearer abcdef123456;mac=secret",
+            "Authorization: Bearer ***",
+        ),
+        (
+            "Authorization: Hawk abcdef123456,hunter2secret",
+            "Authorization: Hawk ***",
+        ),
+        (
+            "Authorization: Bearer abcdef123456)hunter2secret",
+            "Authorization: Bearer ***",
+        ),
+        (
+            "Authorization: Bearer abcdef123456]hunter2secret",
+            "Authorization: Bearer ***",
+        ),
+        (
+            r#"Authorization: Bearer abcdef123456"secret"#,
+            "Authorization: Bearer ***",
+        ),
+        (
+            "Authorization: Bearer ***,hunter2secret",
+            "Authorization: Bearer ***",
+        ),
+        (
+            "Authorization=Bearer abcdef123456,hunter2secret&next=1",
+            "Authorization=Bearer ***&next=1",
+        ),
+        (
+            "Authorization=Bearer abcdef123456)hunter2secret&next=1",
+            "Authorization=Bearer ***&next=1",
         ),
     ] {
         for lane in [

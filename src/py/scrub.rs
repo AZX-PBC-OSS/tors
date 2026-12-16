@@ -75,8 +75,9 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// (nineteen entries: the fourteen IANA schemes plus the non-IANA `Token`,
 /// `ApiKey`, `NTLM`, `AWS4-HMAC-SHA256`, and `Hawk`) and the structural
 /// RFC 9110 value grammar, the strict rule ending a known-scheme credential at
-/// the RFC 9110 single-credential boundary so trailing log prose survives, and
-/// failing closed on any value no scheme vouches for),
+/// the RFC 9110 single-credential boundary so trailing log prose survives
+/// while failing closed on nested known schemes, malformed quotes, closer-led
+/// values, glued non-boundary tails, and any value no scheme vouches for),
 /// `Cookie`/`Set-Cookie`
 /// header values, the opt-in `api_key_headers` values in their own pass
 /// (bare list elements across RFC 9110 comma-OWS separators until a

@@ -267,8 +267,12 @@
 //!   schemes (`Authorization: Bearer Token <value>` ->
 //!   `Authorization: Bearer ***`), an unclosed or quote-desynchronized value
 //!   (`Authorization: Bearer "unclosed secret` -> `Authorization: Bearer ***`),
-//!   and closer-led values (`Authorization: Bearer )secret` ->
-//!   `Authorization: Bearer ***`) fail closed. An exact `***` and a
+//!   closer-led values (`Authorization: Bearer )secret` ->
+//!   `Authorization: Bearer ***`), and glued non-boundary tails (compact `,`/`;`
+//!   without a record tail or recognized anchor, glued closers, quotes, or
+//!   backslashes such as `Authorization: Bearer tok,mac=secret`,
+//!   `Authorization: Bearer tok;mac=secret`, and
+//!   `Authorization: Bearer tok)secret`) fail closed. An exact `***` and a
 //!   correlation token are the already-redacted form and stay verbatim
 //!   (`Authorization: Bearer ***`,
 //!   `Authorization: Bearer <head>~<12 hex>`), which makes the lane a
@@ -3629,7 +3633,13 @@ fn strict_known_scheme_bare_value(
         }
     }
     if let Some(&quote @ (b'"' | b'\'')) = bytes.get(cur) {
-        return strict_known_scheme_quoted(text, start, cur + 1, AuthValueFrame::Quoted(quote));
+        return strict_known_scheme_quoted(
+            text,
+            start,
+            cur + 1,
+            AuthValueFrame::Quoted(quote),
+            query_field,
+        );
     }
     if bytes.get(cur) == Some(&b'\\') {
         return match bytes.get(cur + 1) {
@@ -3638,23 +3648,115 @@ fn strict_known_scheme_bare_value(
                 start,
                 cur + 2,
                 AuthValueFrame::EscapedQuoted(quote),
+                query_field,
             ),
             None | Some(b'n' | b'r') => None,
-            Some(_) => checked_auth_span(text, (start, strict_value_end(text, cur))),
+            Some(_) => checked_auth_span(
+                text,
+                (
+                    start,
+                    strict_known_scheme_bare_fail_closed_end(text, cur, query_field),
+                ),
+            ),
         };
     }
     if matches!(bytes.get(cur), Some(b'&' | b')' | b']' | b'}' | b'>')) {
         if is_empty_outer_frame_at(text, cur, query_field) {
             return None;
         }
-        return checked_auth_span(text, (start, strict_value_end(text, cur + 1)));
+        return checked_auth_span(
+            text,
+            (
+                start,
+                strict_known_scheme_bare_fail_closed_end(text, cur + 1, query_field),
+            ),
+        );
     }
-    match value_end(text, cur, is_auth_ext_token_byte) {
-        Some((_, end)) => checked_auth_span(text, (start, end)),
+    let mut end = cur;
+    while let Some(c) = text[end..].chars().next() {
+        if !is_auth_ext_token_byte(c) || (query_field && c == '&') {
+            break;
+        }
+        end += c.len_utf8();
+    }
+    if end == cur {
         // `,` and `;` cannot open an RFC 9110 token, so a punctuation-led
         // remainder is malformed and fails closed to its strict terminator
         // (a following record tail or owned anchor still ends it there).
-        None => checked_auth_span(text, (start, strict_value_end(text, cur))),
+        return checked_auth_span(
+            text,
+            (
+                start,
+                strict_known_scheme_bare_fail_closed_end(text, cur, query_field),
+            ),
+        );
+    }
+    let final_end = if is_strict_known_scheme_token_tail_boundary(text, end, query_field) {
+        end
+    } else {
+        strict_known_scheme_bare_fail_closed_end(text, end, query_field)
+    };
+    checked_auth_span(text, (start, final_end))
+}
+
+/// The fail-closed end of a malformed non-quoted bare known-scheme value from
+/// `scan_from`. Advances with [`strict_value_end`], continuing across glued
+/// quotes or structural runs that do not cleanly close an outer frame, while
+/// stopping at clean outer closers, query `&` separators, record tails,
+/// fields, and recognized anchors. Each step moves strictly forward, so the
+/// scan is O(N).
+fn strict_known_scheme_bare_fail_closed_end(
+    text: &str,
+    scan_from: usize,
+    query_field: bool,
+) -> usize {
+    let bytes = text.as_bytes();
+    let mut end = strict_value_end(text, scan_from);
+    while let Some(&byte) = bytes.get(end) {
+        if query_field && byte == b'&' {
+            break;
+        }
+        if matches!(byte, b'"' | b'\'') {
+            if is_strict_outer_quote_closer(text, end + 1, query_field) {
+                break;
+            }
+            end = strict_value_end(text, end + 1);
+            continue;
+        }
+        if matches!(byte, b'&' | b')' | b']' | b'}' | b'>')
+            && let Some(content) = strict_frame_run_glued_content_start(text, end, query_field)
+        {
+            end = strict_value_end(text, content);
+            continue;
+        }
+        break;
+    }
+    end
+}
+
+/// Whether the stop byte at `i` after an ordinary bare known-scheme token is a
+/// clean single-token boundary rather than a glued malformed tail.
+fn is_strict_known_scheme_token_tail_boundary(text: &str, i: usize, query_field: bool) -> bool {
+    let bytes = text.as_bytes();
+    match bytes.get(i) {
+        None => true,
+        Some(b'&') => query_field,
+        Some(b',' | b';') => {
+            is_strict_record_tail(text, i + 1) || is_strict_anchor_at(bytes, i + 1)
+        }
+        Some(b')' | b']' | b'}' | b'>') => {
+            strict_frame_run_glued_content_start(text, i, query_field).is_none()
+        }
+        Some(b'"' | b'\'') => is_strict_outer_quote_closer(text, i + 1, query_field),
+        Some(b'\\') => match bytes.get(i + 1) {
+            None | Some(b'\r' | b'\n' | b'n' | b'r') => true,
+            Some(b't') => is_strict_anchor_at(bytes, i + 2),
+            Some(b'"' | b'\'') => is_strict_outer_quote_closer(text, i + 2, query_field),
+            Some(_) => false,
+        },
+        // The token scan only stops at EOF, `&` (in query fields), the
+        // punctuation above, or Python whitespace.
+        Some(_) => true,
     }
 }
 
@@ -3668,13 +3770,14 @@ fn strict_known_scheme_quoted(
     start: usize,
     value: usize,
     frame: AuthValueFrame,
+    query_field: bool,
 ) -> Option<(usize, usize)> {
-    if is_strict_known_scheme_quote_empty(text, value, frame) {
+    if is_strict_known_scheme_quote_empty(text, value, frame, query_field) {
         return None;
     }
     let (closer, closed) = auth_quote_closer(text, value, frame);
     let closer_end = closer + auth_frame_closer_len(frame);
-    if closed && is_strict_known_scheme_quoted_tail_boundary(text, closer_end) {
+    if closed && is_strict_known_scheme_quoted_tail_boundary(text, closer_end, query_field) {
         return checked_auth_span(text, (start, closer_end));
     }
     // A malformed frame can contain the quote or closer that made it
@@ -3685,14 +3788,19 @@ fn strict_known_scheme_quoted(
     // start with its malformed tail rather than stopping at an earlier frame
     // delimiter and leaving the closer's glued content visible.
     let scan_from = if closed { closer_end } else { value };
+    let stop_at_query_amp = closed && query_field;
     let mut end = strict_value_end(text, scan_from);
     while let Some(&byte) = text.as_bytes().get(end) {
+        if stop_at_query_amp && byte == b'&' {
+            break;
+        }
         if matches!(byte, b'"' | b'\'') {
             end = strict_value_end(text, end + 1);
             continue;
         }
         if matches!(byte, b'&' | b')' | b']' | b'}' | b'>')
-            && let Some(content) = strict_frame_run_glued_content_start(text, end)
+            && let Some(content) =
+                strict_frame_run_glued_content_start(text, end, stop_at_query_amp)
         {
             end = strict_value_end(text, content);
             continue;
@@ -3705,29 +3813,95 @@ fn strict_known_scheme_quoted(
 /// Whether a closed quote ends a bare known-scheme credential. Unlike an
 /// `#auth-param` or wrapped header value, this value has no outer quote frame,
 /// so another literal or escaped quote directly after the closer is
-/// desynchronization rather than a clean tail boundary. Structural punctuation
-/// is a boundary only when no credential content is glued to its run.
-fn is_strict_known_scheme_quoted_tail_boundary(text: &str, i: usize) -> bool {
+/// desynchronization rather than a clean tail boundary. A `,` or `;` is a
+/// boundary only before a record tail or recognized anchor (matching
+/// [`strict_value_end`]); other structural closers are boundaries only when no
+/// credential content is glued to their run.
+fn is_strict_known_scheme_quoted_tail_boundary(text: &str, i: usize, query_field: bool) -> bool {
     let bytes = text.as_bytes();
-    is_auth_param_quoted_tail_boundary(text, i)
-        && !matches!(bytes.get(i), Some(b'"' | b'\''))
-        && !matches!(bytes.get(i), Some(b'\\') if matches!(bytes.get(i + 1), Some(b'"' | b'\'')))
-        && !matches!(
-            bytes.get(i),
-            Some(b',' | b';' | b'&' | b')' | b']' | b'}' | b'>')
-                if strict_frame_run_glued_content_start(text, i).is_some()
-        )
+    match bytes.get(i) {
+        None => true,
+        Some(b',' | b';') => {
+            is_strict_record_tail(text, i + 1) || is_strict_anchor_at(bytes, i + 1)
+        }
+        Some(b'&') => query_field || strict_frame_run_glued_content_start(text, i, false).is_none(),
+        Some(b')' | b']' | b'}' | b'>') => {
+            strict_frame_run_glued_content_start(text, i, query_field).is_none()
+        }
+        Some(b'\\') => match bytes.get(i + 1) {
+            None | Some(b'\r' | b'\n' | b'n' | b'r') => true,
+            Some(b't') => is_strict_anchor_at(bytes, i + 2),
+            Some(_) => false,
+        },
+        Some(_) => text[i..].chars().next().is_some_and(is_python_space),
+    }
+}
+
+/// If `key_start` opens a quoted field name followed by `:`, return the offset
+/// of the value after the colon.
+fn following_quoted_key_value_start(bytes: &[u8], key_start: usize) -> Option<usize> {
+    let (_, after) = strict_field_name_and_after(bytes, key_start)?;
+    let (_, len) = quote_frame_at(bytes, after)?;
+    let colon = skip_hspace(bytes, after + len);
+    (bytes.get(colon) == Some(&b':')).then(|| skip_hspace(bytes, colon + 1))
+}
+
+/// Whether `key_start` opens a quoted key whose value is either unquoted or a
+/// complete closed quote at a clean tail boundary (or before another compact
+/// quoted key `,"k":`).
+fn is_complete_following_quoted_key(text: &str, key_start: usize, query_field: bool) -> bool {
+    let bytes = text.as_bytes();
+    let Some(value) = following_quoted_key_value_start(bytes, key_start) else {
+        return false;
+    };
+    let Some((value_frame, open_len)) = quote_frame_at(bytes, value) else {
+        return true;
+    };
+    let frame = match value_frame {
+        QuoteFrame::Plain(quote) => AuthValueFrame::Quoted(quote),
+        QuoteFrame::Escaped(quote) => AuthValueFrame::EscapedQuoted(quote),
+    };
+    let (closer, closed) = auth_quote_closer(text, value + open_len, frame);
+    if !closed {
+        return false;
+    }
+    let closer_end = closer + auth_frame_closer_len(frame);
+    is_strict_known_scheme_quoted_tail_boundary(text, closer_end, query_field)
+        || (bytes.get(closer_end) == Some(&b',')
+            && quote_frame_at(bytes, closer_end + 1).is_some_and(|(_, len)| {
+                following_quoted_key_value_start(bytes, closer_end + 1 + len).is_some()
+            }))
+}
+
+/// Whether a quote immediately before `after_quote` cleanly closes an outer
+/// frame (such as an embedded JSON or repr string) rather than gluing more
+/// credential material to the token.
+fn is_strict_outer_quote_closer(text: &str, after_quote: usize, query_field: bool) -> bool {
+    let bytes = text.as_bytes();
+    is_strict_known_scheme_quoted_tail_boundary(text, after_quote, query_field)
+        || (bytes.get(after_quote) == Some(&b',')
+            && quote_frame_at(bytes, after_quote + 1).is_some_and(|(_, len)| {
+                is_complete_following_quoted_key(text, after_quote + 1 + len, query_field)
+            }))
 }
 
 /// The non-whitespace credential content glued directly to a run of frame
-/// punctuation. A following field or header anchor is a clean boundary for its
-/// own lane, not credential content for the malformed quoted value.
-fn strict_frame_run_glued_content_start(text: &str, mut i: usize) -> Option<usize> {
+/// punctuation. A following field, query separator (when `stop_at_query_amp`
+/// holds), or header anchor is a clean boundary for its own lane, not
+/// credential content for the malformed value.
+fn strict_frame_run_glued_content_start(
+    text: &str,
+    mut i: usize,
+    stop_at_query_amp: bool,
+) -> Option<usize> {
     let bytes = text.as_bytes();
     while matches!(
         bytes.get(i),
         Some(b',' | b';' | b':' | b'&' | b')' | b']' | b'}' | b'>' | b'"' | b'\'')
     ) {
+        if stop_at_query_amp && bytes[i] == b'&' {
+            return None;
+        }
         i += 1;
     }
     if bytes.get(i) == Some(&b'\\') {
@@ -3764,7 +3938,12 @@ fn strict_frame_run_glued_content_start(text: &str, mut i: usize) -> Option<usiz
 /// An unclosed value is
 /// empty only at a content-free record tail or outer delimiter; punctuation
 /// and field-like text can be quoted credential content.
-fn is_strict_known_scheme_quote_empty(text: &str, value: usize, frame: AuthValueFrame) -> bool {
+fn is_strict_known_scheme_quote_empty(
+    text: &str,
+    value: usize,
+    frame: AuthValueFrame,
+    query_field: bool,
+) -> bool {
     let Some(quote) = auth_frame_quote(frame) else {
         return false;
     };
@@ -3777,6 +3956,7 @@ fn is_strict_known_scheme_quote_empty(text: &str, value: usize, frame: AuthValue
         return is_strict_known_scheme_quoted_tail_boundary(
             text,
             value + auth_frame_closer_len(frame),
+            query_field,
         );
     }
     if desynced {
@@ -3791,34 +3971,9 @@ fn is_strict_known_scheme_quote_empty(text: &str, value: usize, frame: AuthValue
             is_python_space(c) || matches!(c, ',' | ';' | ':' | '&' | ')' | ']' | '}' | '>')
         });
         let closer_end = closer + auth_frame_closer_len(frame);
-        let following_key = content_free
-            && strict_field_name_and_after(bytes, closer_end).is_some_and(|(_, after)| {
-                quote_frame_at(bytes, after).is_some_and(|(_, len)| {
-                    let colon = skip_hspace(bytes, after + len);
-                    if bytes.get(colon) != Some(&b':') {
-                        return false;
-                    }
-                    let value = skip_hspace(bytes, colon + 1);
-                    match quote_frame_at(bytes, value) {
-                        None => true,
-                        Some((value_frame, open_len)) => {
-                            let frame = match value_frame {
-                                QuoteFrame::Plain(quote) => AuthValueFrame::Quoted(quote),
-                                QuoteFrame::Escaped(quote) => AuthValueFrame::EscapedQuoted(quote),
-                            };
-                            let (closer, closed) = auth_quote_closer(text, value + open_len, frame);
-                            closed
-                                && is_strict_known_scheme_quoted_tail_boundary(
-                                    text,
-                                    closer + auth_frame_closer_len(frame),
-                                )
-                        }
-                    }
-                })
-            });
-        return following_key;
+        return content_free && is_complete_following_quoted_key(text, closer_end, query_field);
     }
-    if strict_frame_run_glued_content_start(text, value).is_some() {
+    if strict_frame_run_glued_content_start(text, value, false).is_some() {
         return false;
     }
     let end = skip_python_non_eol_space(text, value);
@@ -3861,14 +4016,18 @@ fn is_strict_known_scheme_quote_empty(text: &str, value: usize, frame: AuthValue
 fn is_empty_outer_frame_at(text: &str, pos: usize, query_field: bool) -> bool {
     let bytes = text.as_bytes();
     match bytes.get(pos) {
-        Some(&quote @ (b'"' | b'\'')) => {
-            is_strict_known_scheme_quote_empty(text, pos + 1, AuthValueFrame::Quoted(quote))
-        }
+        Some(&quote @ (b'"' | b'\'')) => is_strict_known_scheme_quote_empty(
+            text,
+            pos + 1,
+            AuthValueFrame::Quoted(quote),
+            query_field,
+        ),
         Some(b'\\') => match bytes.get(pos + 1) {
             Some(&quote @ (b'"' | b'\'')) => is_strict_known_scheme_quote_empty(
                 text,
                 pos + 2,
                 AuthValueFrame::EscapedQuoted(quote),
+                query_field,
             ),
             _ => false,
         },
@@ -10256,6 +10415,48 @@ mod tests {
                 "Authorization: Bearer ***",
                 "Authorization: Bearer ***",
             ),
+            // Clean record tails, recognized anchors, outer closers, and
+            // embedded JSON/query boundaries survive without over-masking.
+            (
+                "Authorization: Bearer abcdef123456, mac=secret",
+                "Authorization: Bearer ***, mac=secret",
+                "Authorization: Bearer ***, mac=secret",
+            ),
+            (
+                "Authorization: Bearer abcdef123456,Cookie: sid=secret",
+                "Authorization: Bearer ***,Cookie: sid=secret",
+                "Authorization: Bearer ***,Cookie: ***",
+            ),
+            (
+                "(Authorization: Bearer abcdef123456)",
+                "(Authorization: Bearer ***)",
+                "(Authorization: Bearer ***",
+            ),
+            (
+                "(Authorization: Bearer abcdef123456) db prose",
+                "(Authorization: Bearer ***) db prose",
+                "(Authorization: Bearer *** db prose",
+            ),
+            (
+                "Authorization=Bearer abcdef123456&next=1",
+                "Authorization=Bearer ***&next=1",
+                "Authorization=Bearer ***&next=1",
+            ),
+            (
+                r#"{"msg": "failed Authorization: Bearer abcdef123456"}"#,
+                r#"{"msg": "failed Authorization: Bearer ***"}"#,
+                r#"{"msg": "failed Authorization: Bearer ***"}"#,
+            ),
+            (
+                r#"{"msg":"failed Authorization: Bearer abcdef123456","level":"INFO","code":500}"#,
+                r#"{"msg":"failed Authorization: Bearer ***","level":"INFO","code":500}"#,
+                r#"{"msg":"failed Authorization: Bearer ***","level":"INFO","code":500}"#,
+            ),
+            (
+                r#"{\"msg\": \"failed Authorization: Bearer abcdef123456\", \"next\": 1}"#,
+                r#"{\"msg\": \"failed Authorization: Bearer ***\", \"next\": 1}"#,
+                r#"{\"msg\": \"failed Authorization: Bearer ***\", \"next\": 1}"#,
+            ),
         ] {
             assert_eq!(
                 scrub_log_text_once(text, RuleSet::AUTH_HEADERS_STRICT),
@@ -10453,6 +10654,97 @@ mod tests {
                 "Authorization: Bearer Token ,hunter2secret",
                 "Authorization: Bearer ***",
             ),
+            // Glued compact `,`/`;`, closer, quote, and backslash tails on an
+            // ordinary bare token or closed quote fail closed while still
+            // respecting query `&` and clean outer JSON/repr closers.
+            (
+                "Authorization: Bearer abcdef123456,hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer Token abcdef123456,hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer abcdef123456,mac=secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer abcdef123456;mac=secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Hawk abcdef123456,hunter2secret",
+                "Authorization: Hawk ***",
+            ),
+            (
+                "Authorization: Bearer abcdef123456)hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer abcdef123456]hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer abcdef123456}hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer abcdef123456>hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer abcdef123456"secret"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456\secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer abcdef123456\"secret"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer "secret",mac=secret"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer "secret";mac=secret"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer ***,hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer ***,mac=secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer ***)hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer ***"secret"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer github~abc1234def56,hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization=Bearer abcdef123456,hunter2secret&next=1",
+                "Authorization=Bearer ***&next=1",
+            ),
+            (
+                "Authorization=Bearer abcdef123456)hunter2secret&next=1",
+                "Authorization=Bearer ***&next=1",
+            ),
+            (
+                r#"{"msg": "failed Authorization: Bearer abcdef123456,hunter2secret"}"#,
+                r#"{"msg": "failed Authorization: Bearer ***"}"#,
+            ),
         ] {
             assert_eq!(
                 scrub(text, RuleSet::AUTH_HEADERS_STRICT),
@@ -10462,11 +10754,16 @@ mod tests {
             assert_eq!(scrub(text, RuleSet::ALL), want, "all: {text:?}");
         }
         // The exact `***` and a correlation token are already the redacted
-        // form, and the prose after them is not part of the credential, so the
-        // lane borrows the input in one round.
+        // form, and the prose or clean record tail after them is not part of
+        // the credential, so the lane borrows the input in one round.
         for text in [
             "Authorization: Bearer *** db prose",
+            "Authorization: Bearer ***, next=1",
+            "Authorization: Bearer ***,Cookie: sid=secret",
+            "(Authorization: Bearer ***)",
+            "Authorization=Bearer ***&next=1",
             "Authorization: Bearer github~abc1234def56 db prose",
+            "Authorization: Bearer github~abc1234def56, next=1",
         ] {
             assert_eq!(scrub(text, RuleSet::AUTH_HEADERS_STRICT), text, "{text:?}");
             assert!(

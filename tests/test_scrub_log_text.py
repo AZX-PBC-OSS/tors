@@ -3086,6 +3086,26 @@ class TestAuthHeadersStrict:
                 "Authorization: Bearer Token",
                 "Authorization: Bearer ***",
             ),
+            (
+                "Authorization: Bearer abcdef123456, mac=secret",
+                "Authorization: Bearer ***, mac=secret",
+            ),
+            (
+                "Authorization=Bearer abcdef123456&next=1",
+                "Authorization=Bearer ***&next=1",
+            ),
+            (
+                '{"msg": "failed Authorization: Bearer abcdef123456"}',
+                '{"msg": "failed Authorization: Bearer ***"}',
+            ),
+            (
+                '{"msg":"failed Authorization: Bearer abcdef123456","level":"INFO","code":500}',
+                '{"msg":"failed Authorization: Bearer ***","level":"INFO","code":500}',
+            ),
+            (
+                r'{\"msg\": \"failed Authorization: Bearer abcdef123456\", \"next\": 1}',
+                r'{\"msg\": \"failed Authorization: Bearer ***\", \"next\": 1}',
+            ),
         ],
     )
     def test_known_scheme_credentials_preserve_trailing_log_prose(
@@ -3275,6 +3295,97 @@ class TestAuthHeadersStrict:
                 "Authorization: Bearer Token ,hunter2secret",
                 "Authorization: Bearer ***",
             ),
+            # Glued compact `,`/`;`, closer, quote, and backslash tails on an
+            # ordinary bare token or closed quote fail closed while respecting
+            # query `&` and clean outer JSON/repr closers.
+            (
+                "Authorization: Bearer abcdef123456,hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer Token abcdef123456,hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer abcdef123456,mac=secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer abcdef123456;mac=secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Hawk abcdef123456,hunter2secret",
+                "Authorization: Hawk ***",
+            ),
+            (
+                "Authorization: Bearer abcdef123456)hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer abcdef123456]hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer abcdef123456}hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer abcdef123456>hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer abcdef123456"secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456\secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                r'Authorization: Bearer abcdef123456\"secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer "secret",mac=secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer "secret";mac=secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer ***,hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer ***,mac=secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer ***)hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer ***"secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer github~abc1234def56,hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization=Bearer abcdef123456,hunter2secret&next=1",
+                "Authorization=Bearer ***&next=1",
+            ),
+            (
+                "Authorization=Bearer abcdef123456)hunter2secret&next=1",
+                "Authorization=Bearer ***&next=1",
+            ),
+            (
+                '{"msg": "failed Authorization: Bearer abcdef123456,hunter2secret"}',
+                '{"msg": "failed Authorization: Bearer ***"}',
+            ),
         ],
     )
     def test_known_scheme_credentials_fail_closed_on_malformed_values(
@@ -3290,6 +3401,31 @@ class TestAuthHeadersStrict:
     @pytest.mark.parametrize(
         ("text", "expected_strict", "expected_all"),
         [
+            (
+                "Authorization: Bearer abcdef123456,Cookie: sid=secret",
+                "Authorization: Bearer ***,Cookie: sid=secret",
+                "Authorization: Bearer ***,Cookie: ***",
+            ),
+            (
+                "(Authorization: Bearer abcdef123456)",
+                "(Authorization: Bearer ***)",
+                "(Authorization: Bearer ***",
+            ),
+            (
+                "(Authorization: Bearer abcdef123456) db prose",
+                "(Authorization: Bearer ***) db prose",
+                "(Authorization: Bearer *** db prose",
+            ),
+            (
+                "Authorization: Bearer ***, next=1",
+                "Authorization: Bearer ***, next=1",
+                "Authorization: Bearer ***, next=1",
+            ),
+            (
+                "Authorization=Bearer ***&next=1",
+                "Authorization=Bearer ***&next=1",
+                "Authorization=Bearer ***&next=1",
+            ),
             (
                 "Authorization: Bearer secret1 secret2",
                 "Authorization: Bearer *** secret2",

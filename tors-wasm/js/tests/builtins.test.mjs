@@ -499,6 +499,12 @@ test("known scheme credentials keep trailing log prose and stay fixed points", (
     ],
     ["Authorization: Bearer Token status=500", "Authorization: Bearer ***"],
     ["Authorization: Bearer Token \\nNext: ok", "Authorization: Bearer *** \\nNext: ok"],
+    [
+      "Authorization: Bearer abcdef123456, mac=secret",
+      "Authorization: Bearer ***, mac=secret",
+    ],
+    ["Authorization: Bearer ***, next=1", "Authorization: Bearer ***, next=1"],
+    ["Authorization=Bearer abcdef123456&next=1", "Authorization=Bearer ***&next=1"],
   ]) {
     for (const lane of lanes) {
       const once = scrubLogText(text, lane);
@@ -506,6 +512,19 @@ test("known scheme credentials keep trailing log prose and stay fixed points", (
       assert.equal(scrubLogText(once, lane), once, `${text} in ${lane.join()} is a fixed point`);
     }
   }
+  for (const lane of [["auth_headers_strict"], ["auth_headers_extended", "auth_headers_strict"]]) {
+    const once = scrubLogText("(Authorization: Bearer abcdef123456)", lane);
+    assert.equal(once, "(Authorization: Bearer ***)");
+    assert.equal(scrubLogText(once, lane), once);
+  }
+  assert.equal(
+    scrubLogText("Authorization: Bearer abcdef123456,Cookie: sid=secret", ["auth_headers_strict"]),
+    "Authorization: Bearer ***,Cookie: sid=secret",
+  );
+  assert.equal(
+    scrubLogText("Authorization: Bearer abcdef123456,Cookie: sid=secret", LOG_RULES_ALL),
+    "Authorization: Bearer ***,Cookie: ***",
+  );
 
   // The preserved prose is text after a resolved credential, never a licence
   // to leave an unparseable credential visible.
@@ -525,6 +544,17 @@ test("known scheme credentials keep trailing log prose and stay fixed points", (
     ["Authorization: Bearer github~abc1234def56secret", "Authorization: Bearer ***"],
     ['Authorization: Hawk id="unclosed,mac="SECRET', "Authorization: Hawk ***"],
     ['{"Authorization": "Bearer *** secret"}', '{"Authorization": "Bearer ***"}'],
+    ["Authorization: Bearer abcdef123456,hunter2secret", "Authorization: Bearer ***"],
+    ["Authorization: Bearer Token abcdef123456,hunter2secret", "Authorization: Bearer ***"],
+    ["Authorization: Bearer abcdef123456,mac=secret", "Authorization: Bearer ***"],
+    ["Authorization: Bearer abcdef123456;mac=secret", "Authorization: Bearer ***"],
+    ["Authorization: Hawk abcdef123456,hunter2secret", "Authorization: Hawk ***"],
+    ["Authorization: Bearer abcdef123456)hunter2secret", "Authorization: Bearer ***"],
+    ["Authorization: Bearer abcdef123456]hunter2secret", "Authorization: Bearer ***"],
+    ['Authorization: Bearer abcdef123456"secret', "Authorization: Bearer ***"],
+    ["Authorization: Bearer ***,hunter2secret", "Authorization: Bearer ***"],
+    ["Authorization=Bearer abcdef123456,hunter2secret&next=1", "Authorization=Bearer ***&next=1"],
+    ["Authorization=Bearer abcdef123456)hunter2secret&next=1", "Authorization=Bearer ***&next=1"],
   ]) {
     for (const lane of lanes) {
       const once = scrubLogText(text, lane);

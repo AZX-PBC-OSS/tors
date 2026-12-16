@@ -1565,9 +1565,19 @@ Twenty names, one closed set:
   correlation token are the already-redacted form and stay verbatim when each
   is the whole credential (`Authorization: Bearer ***`,
   `Authorization: Bearer <head>~<12-hex>`), which keeps the lane a one-round
-  value fixed point; material glued to either one is credential material, so
-  `Authorization: Bearer ***secret` and
-  `Authorization: Bearer github~abc1234def56secret` mask whole.
+  value fixed point; material glued to a bare token, closed quote, or redacted
+  prefix (including compact `,` or `;` tails without a record tail or
+  recognized header anchor, glued closers, quotes, or backslashes) is
+  credential material, so `Authorization: Bearer ***secret`,
+  `Authorization: Bearer ***,hunter2secret`,
+  `Authorization: Bearer abcdef123456,mac=secret`,
+  `Authorization: Bearer abcdef123456;mac=secret`,
+  `Authorization: Bearer abcdef123456)hunter2secret`, and
+  `Authorization: Bearer github~abc1234def56secret` mask whole, while spaced
+  record tails (`Authorization: Bearer abcdef123456, mac=secret`), recognized
+  header anchors (`Authorization: Bearer abcdef123456,Cookie: sid=secret`),
+  clean outer closers (`(Authorization: Bearer abcdef123456)`), and query `&`
+  separators (`Authorization=Bearer abcdef123456&next=1`) survive.
   A value no scheme vouches for has no grammar that could tell credential
   from prose, so the lane fails closed: `Authorization: opaque_tok` and
   `Authorization: CustomScheme secret-value` become `Authorization: ***`,

@@ -107,8 +107,9 @@ grammar; `auth_headers_strict` masks every
 auth-header value the closed scheme table does not vouch for (a known scheme
 keeps its prefix and ends its bare credential at the RFC 9110
 single-credential boundary, so trailing diagnostic prose survives while nested
-known schemes, unclosed or quote-desynchronized values, and closer-led values
-fail closed; an unknown-scheme quoted or comma-chained `#auth-param` list masks
+known schemes, unclosed or quote-desynchronized values, closer-led values, and
+glued non-boundary tails (such as compact `,`/`;` suffixes without a record tail
+or anchor, or glued closers and quotes) fail closed; an unknown-scheme quoted or comma-chained `#auth-param` list masks
 whole, while a single unquoted `k=v` preserves trailing logfmt fields such as
 `status=500`); `api_key_headers`
 masks the six `*api-key`/`api_key` header values, and a bare value also masks

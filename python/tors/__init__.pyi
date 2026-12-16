@@ -446,8 +446,10 @@ def scrub_secrets_report(
 # frames), the opt-in auth_headers_strict rule (the same names and frames,
 # keeping known scheme prefixes and ending a bare known-scheme credential at
 # the RFC 9110 single-credential boundary so trailing log prose survives,
-# while nested known schemes, unclosed or quote-desynchronized strings, and
-# closer-led values fail closed, unknown-scheme #auth-param lists mask whole,
+# while nested known schemes, unclosed or quote-desynchronized strings,
+# closer-led values, and glued non-boundary tails (compact `,`/`;` without a
+# record tail or anchor, glued closers, quotes, or backslashes) fail closed,
+# unknown-scheme #auth-param lists mask whole,
 # and any value no scheme vouches for masks whole too, including an
 # unrecognized scheme word, so authorization: granted becomes
 # authorization: ***), and the opt-in
