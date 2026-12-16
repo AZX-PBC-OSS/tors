@@ -33,8 +33,9 @@ pub fn grapheme_count(py: Python<'_>, text: &str) -> usize {
 /// cited per case.
 ///
 /// GIL model: the whole scan under `py.detach`, then the shared
-/// `slice_to_list` marshalling (one 2-tuple of ints per cluster, GIL-yielding
-/// in `GIL_YIELD_CHUNK`-sized batches on large lists). Clusters are denser
+/// `slice_to_list` marshalling (one 2-tuple of ints per cluster, checking
+/// every `GIL_YIELD_CHUNK` items and releasing the GIL once per
+/// `GIL_YIELD_INTERVAL` on large lists). Clusters are denser
 /// than word segments on the same text, so this list shape's GIL-held
 /// residue is the segmentation family's largest; `grapheme_bounds_iter` is
 /// the streaming answer.

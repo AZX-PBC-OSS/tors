@@ -181,8 +181,9 @@ scrubLogText("key=x", ["uri_query_creds_bare"]);
 > becomes `x-api-key: "***", k2`, `x-api-key: k1, "k2"` becomes
 > `x-api-key: ***, "k2"`, `x-api-key: k1, "k2", k3` becomes
 > `x-api-key: ***, "k2", k3`, and `x-api-key: k1, (k2), k3` becomes
-> `x-api-key: ***), k3`). `auth_headers_strict` and `LOG_RULES_DEFAULT` are
-> unchanged.
+> `x-api-key: ***), k3`). `auth_headers_strict` keeps its own comma rule (its
+> single-credential boundary above applies independently), and
+> `LOG_RULES_DEFAULT` still leaves the lane untouched.
 
 ```ts
 import { LOG_RULES_DEFAULT, scrubLogText } from "@azx-pbc/tors";

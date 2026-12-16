@@ -72,7 +72,7 @@ const-hex = { version = "1.19", optional = true }
 # vector engine at all), so the feature bought no speedup — its only effect
 # was disabling the crate's forbid(unsafe_code) and shipping upstream unsafe
 # code for nothing. `std` alone keeps the crate all-safe on tors's behalf
-# (the rest of src/ is zero-unsafe).
+# (the pure-Rust cores in src/ are zero-unsafe; see [lints.rust]).
 base64 = { version = "0.23.1", default-features = false, features = ["std"], optional = true }
 unicode-segmentation = { version = "1.13.3", optional = true }
 memchr = { version = "2.8.3", optional = true }
@@ -669,8 +669,8 @@ codegen-units = 1
 strip = "symbols"
 
 # Zero-unsafe discipline: each exceptional unsafe block (the PyO3 FFI calls in
-# src/py/minhash.rs and src/py/_borrow.rs) is fenced by a #[expect] at the
-# block itself, so any new unsafe code fails the build until it carries its
-# own justified expectation.
+# src/py/minhash.rs, src/py/_borrow.rs, and src/py/mod.rs) is fenced by a
+# #[expect] at the block itself, so any new unsafe code fails the build until
+# it carries its own justified expectation.
 [lints.rust]
 unsafe_code = "deny"

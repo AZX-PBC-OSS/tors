@@ -85,7 +85,9 @@ scrubLogText("x-api-key: k1, Cookie: sid=1", ["api_key_headers"]);
 Trailing whitespace-delimited logfmt fields, recognized header and PEM anchors,
 query fields, and outer closers stay outside the mask, and a value made only of
 commas and whitespace keeps its own text instead of fabricating a `***`.
-`auth_headers_strict` and `LOG_RULES_DEFAULT` are unchanged. Its disclosed
+`auth_headers_strict` keeps its own comma rule (`Authorization: Bearer k1, k2`
+becomes `Authorization: Bearer ***, k2`), and `LOG_RULES_DEFAULT` still leaves
+the lane untouched. Its disclosed
 residuals: after an explicit header separator, ordinary prose following `, `
 is credential material (`x-api-key: missing, retrying` becomes `x-api-key: ***`),
 and a nonempty generic `name=value` element after comma-OWS counts as a
@@ -97,6 +99,43 @@ becomes `x-api-key: "***", k2`, `x-api-key: k1, "k2"` becomes
 `x-api-key: ***, "k2"`, `x-api-key: k1, "k2", k3` becomes
 `x-api-key: ***, "k2", k3`, and `x-api-key: k1, (k2), k3` becomes
 `x-api-key: ***), k3`).
+
+Under `auth_headers_strict`, a bare known-scheme credential ends at the RFC 9110
+single-credential boundary (a single token, a closed quoted string, or an
+`#auth-param` list) so trailing diagnostic prose survives, while nested known
+schemes, unclosed or quote-desynchronized values, closer-led values, glued
+non-boundary tails (such as compact `,`/`;` suffixes without a record tail or
+anchor, or glued closers and quotes), and unknown-scheme or scheme-less values
+fail closed (an unknown-scheme quoted or comma-chained `#auth-param` list masks
+whole, while a single unquoted `k=v` preserves trailing logfmt fields such as
+`status=500`). This is a breaking change from earlier releases that masked the
+whole suffix after a known-scheme single token.
+
+Disclosed `auth_headers_strict` residuals (material after a resolved single
+credential that the lane cannot distinguish from diagnostic prose):
+
+- multi-word secret: `Authorization: Bearer secret1 secret2` becomes
+  `Authorization: Bearer *** secret2`
+- already-masked or correlation-token suffix:
+  `Authorization: Bearer *** secretmaterial`,
+  `Authorization: Bearer *** "secret"`, and
+  `Authorization: Bearer github~abc1234def56 trailing` stay unchanged
+- nested `Bearer` behind an already-masked credential:
+  `Authorization: Bearer *** Bearer 1234567890` stays unchanged under
+  `["auth_headers_strict"]` and becomes `Authorization: Bearer *** Bearer ***`
+  under `LOG_RULES_ALL`
+- nested unknown scheme: `Authorization: Bearer CustomScheme secret-value`
+  becomes `Authorization: Bearer *** secret-value`
+- non-ASCII homoglyph key:
+  `Proxy-Authorization: Digest dXNlcjpwYXNz api_\u212aey=hunter2` becomes
+  `Proxy-Authorization: Digest *** api_\u212aey=hunter2`
+
+Staged vs. fixed-point passes also differ: a staged `CompiledRedactor` running
+`log:auth_headers_extended` before `log:auth_headers_strict` applies each stage
+once, turning `Authorization: Bearer Token status=500` into
+`Authorization: Bearer *** status=500`, whereas
+`scrubLogText("Authorization: Bearer Token status=500", ["auth_headers_strict"])`
+returns `Authorization: Bearer ***`.
 
 Each scrubber takes a trailing options bag bounding its input, with the compiled
 redactor's own limit vocabulary: `maxInputChars` counts Unicode scalar values on the

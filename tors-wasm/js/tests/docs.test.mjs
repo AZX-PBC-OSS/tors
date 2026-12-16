@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import {
   CompiledKeyMatcher,
   CompiledRedactor,
+  LOG_RULES_ALL,
   LOG_RULES_DEFAULT,
   foldWithOffsets,
   hasVisibleInk,
@@ -164,13 +165,73 @@ test("docs api-key comma-OWS list examples match runtime behavior", () => {
     scrubLogText("x-api-key: k1,\u00a0k2", ["api_key_headers"]),
     "x-api-key: ***,\u00a0k2",
   );
-  // The unchanged lanes the docs promise: the default preset and the strict
-  // auth lane keep their own rules.
+  // The separate comma/default contracts the docs promise: the default preset
+  // and the strict auth lane keep their own rules.
   assert.equal(scrubLogText("x-api-key: k1, k2", LOG_RULES_DEFAULT), "x-api-key: k1, k2");
   assert.equal(
     scrubLogText("Authorization: Bearer k1, k2", ["auth_headers_strict"]),
     "Authorization: Bearer ***, k2",
   );
+});
+
+test("docs auth_headers_strict single-credential and staged examples match runtime behavior", () => {
+  assert.equal(
+    scrubLogText("authorization: granted", ["auth_headers_strict"]),
+    "authorization: ***",
+  );
+  assert.equal(
+    scrubLogText("Authorization: Bearer secret1 secret2", ["auth_headers_strict"]),
+    "Authorization: Bearer *** secret2",
+  );
+  assert.equal(
+    scrubLogText("Authorization: Bearer *** secretmaterial", ["auth_headers_strict"]),
+    "Authorization: Bearer *** secretmaterial",
+  );
+  assert.equal(
+    scrubLogText('Authorization: Bearer *** "secret"', ["auth_headers_strict"]),
+    'Authorization: Bearer *** "secret"',
+  );
+  assert.equal(
+    scrubLogText("Authorization: Bearer github~abc1234def56 trailing", ["auth_headers_strict"]),
+    "Authorization: Bearer github~abc1234def56 trailing",
+  );
+  assert.equal(
+    scrubLogText("Authorization: Bearer *** Bearer 1234567890", ["auth_headers_strict"]),
+    "Authorization: Bearer *** Bearer 1234567890",
+  );
+  assert.equal(
+    scrubLogText("Authorization: Bearer *** Bearer 1234567890", LOG_RULES_ALL),
+    "Authorization: Bearer *** Bearer ***",
+  );
+  assert.equal(
+    scrubLogText("Authorization: Bearer CustomScheme secret-value", ["auth_headers_strict"]),
+    "Authorization: Bearer *** secret-value",
+  );
+  assert.equal(
+    scrubLogText(
+      "Proxy-Authorization: Digest dXNlcjpwYXNz api_\u212aey=hunter2",
+      ["auth_headers_strict"],
+    ),
+    "Proxy-Authorization: Digest *** api_\u212aey=hunter2",
+  );
+  assert.equal(
+    scrubLogText("Authorization: Bearer Token status=500", ["auth_headers_strict"]),
+    "Authorization: Bearer ***",
+  );
+
+  // Uses `try / finally` rather than `using` so the suite runs on the declared Node 22 floor.
+  const staged = CompiledRedactor.fromRules([
+    Rule.builtin("extended", "log:auth_headers_extended", { stage: 0 }),
+    Rule.builtin("strict", "log:auth_headers_strict", { stage: 1 }),
+  ]);
+  try {
+    assert.equal(
+      staged.scrub("Authorization: Bearer Token status=500"),
+      "Authorization: Bearer *** status=500",
+    );
+  } finally {
+    staged.free();
+  }
 });
 
 test("docs rule exemption and kv option examples match runtime behavior", () => {

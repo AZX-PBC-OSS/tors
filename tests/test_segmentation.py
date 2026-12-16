@@ -33,6 +33,7 @@ The API contract decisions pinned here (from the spec):
 
 from __future__ import annotations
 
+import gc
 import operator
 
 import pytest
@@ -394,6 +395,7 @@ class TestGraphemeBounds:
         assert isinstance(bounds, list)
         assert all(isinstance(span, tuple) and len(span) == 2 for span in bounds)
         assert all(isinstance(index, int) for span in bounds for index in span)
+        assert all(not gc.is_tracked(span) for span in bounds)
 
     # GIL_YIELD_CHUNK (4096), +1, and 2*chunk+1 in src/py/mod.rs.
     @pytest.mark.parametrize("count", [4096, 4097, 8193])
@@ -405,7 +407,9 @@ class TestGraphemeBounds:
         boundary."""
         text = "a" * count
         expected = [(i, i + 1) for i in range(count)]
-        assert grapheme_bounds(text) == expected
+        bounds = grapheme_bounds(text)
+        assert bounds == expected
+        assert not gc.is_tracked(bounds[0]) and not gc.is_tracked(bounds[-1])
 
     @given(st.text(alphabet=st.characters(exclude_categories=("Cn", "Cs")), max_size=48))
     @settings(max_examples=400)
