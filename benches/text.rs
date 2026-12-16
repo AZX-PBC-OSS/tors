@@ -32,6 +32,18 @@
 //! so like every other cell in this file it keeps criterion's default
 //! sampling at every leg.
 //!
+//! The word-filter cells (`word_bounds_filtered`/`word_count_filtered` under
+//! `non_whitespace` and `alphanumeric`) run over the three plain corpora
+//! (prose, decomposed, crlf) plus four degenerate 12 MiB shapes:
+//! `all_spaces` (one whitespace run the filters must scan and keep nothing
+//! of), `all_punctuation` (a segment per mark, kept by NonWhitespace and
+//! dropped by Alphanumeric), `one_long_token` (a single whole-corpus
+//! segment every filter keeps), and `one_word_at_end` (a wall of
+//! whitespace with the word at the far end, the sparse shape the filtered
+//! modes' unallocated start exists for). The All arm needs no cell of its
+//! own: `word_bounds_filtered(text, All)` is the same call the
+//! `word_bounds` cell already measures.
+//!
 //! The `quote`/`unquote` groups bench the percent-encoding pair over the
 //! plain prose corpus at the same 1 KiB / 1 MiB / 12 MiB / 100 MiB ladder:
 //! `url_impl::quote(text, "/")` (the stdlib's default `safe`) measures the
@@ -61,9 +73,9 @@
 //! These guard tors against its own regressions across versions — the
 //! cross-implementation wall-time claims are owned by tests/test_performance.py
 //! (only the Python side can run the stdlib/reference), and the GIL-release
-//! claims by tests/test_gil_release.py (including the word_bounds
-//! marshalling-band finding, which lives at the pyo3 layer this bench
-//! deliberately does not measure).
+//! claims by tests/test_gil_release.py (word_bounds' list marshalling
+//! included, which lives at the pyo3 layer this bench deliberately does not
+//! measure).
 //!
 //! Run locally with `cargo bench --no-default-features --features full --bench
 //! text` — `--no-default-features` because `extension-module` deliberately does
@@ -80,13 +92,15 @@ mod common;
 
 use base64::Engine;
 use common::{crlf, decomposed, prose};
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{
+    BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
+};
 use std::hint::black_box;
 use tors::b64_impl;
 use tors::forms_impl;
 use tors::html_impl;
 use tors::scrub_impl::{self, RuleSet};
-use tors::segmentation_impl;
+use tors::segmentation_impl::{self, WordFilter};
 use tors::url_impl;
 
 // The decomposed sentence plus a compatibility ligature (U+FB01) and a
@@ -149,6 +163,38 @@ fn html_document(target_bytes: usize) -> String {
 
 fn html_drop_document(target_bytes: usize) -> String {
     repeat_to(target_bytes, HTML_DROP_DOCUMENT_UNIT)
+}
+
+// Degenerate shapes for the filtered word cells, sized like the prose
+// corpora: each defeats a different assumption a selection pass could
+// quietly make, and every one is pure ASCII, so the cells exercise the
+// ASCII fast paths of both spellings (the decomposed corpus above covers
+// the general walk).
+
+/// Nothing but one whitespace run: the filtered modes must scan all of it,
+/// keep nothing, and never reserve proportional bounds for it.
+fn all_spaces(target_bytes: usize) -> String {
+    " ".repeat(target_bytes)
+}
+
+/// Punctuation soup: the All partition breaks it into a segment per mark,
+/// every one of which NonWhitespace keeps and Alphanumeric drops.
+fn all_punctuation(target_bytes: usize) -> String {
+    repeat_to(target_bytes, ".,;:!?")
+}
+
+/// One whole-corpus word: a single UAX #29 segment every filter keeps, so
+/// the cells measure the scan, not the selection.
+fn one_long_token(target_bytes: usize) -> String {
+    repeat_to(target_bytes, "quarterly")
+}
+
+/// One word at the very end of a wall of whitespace: the sparse shape the
+/// filtered modes' unallocated start exists for.
+fn one_word_at_end(target_bytes: usize) -> String {
+    let mut text = " ".repeat(target_bytes.saturating_sub(4));
+    text.push_str("word");
+    text
 }
 
 fn bench_html(c: &mut Criterion) {
@@ -252,7 +298,58 @@ fn bench_segmentation(c: &mut Criterion) {
             &corpus,
             |b, text| b.iter(|| segmentation_impl::word_bounds(black_box(text))),
         );
+        bench_filtered_words(&mut group, &corpus, &label);
         group.finish();
+    }
+    // The degenerate shapes run the filtered cells only: the question they
+    // exist to answer is how the filtered selections behave on them, and
+    // their All partitions are either trivial (a single segment for
+    // all_spaces and one_long_token, a whitespace run plus one word for
+    // one_word_at_end) or a denser spelling of the mixed partition the
+    // prose word_bounds cell already measures.
+    for (kind, corpus) in [
+        ("all_spaces", all_spaces(12 * 1024 * 1024)),
+        ("all_punctuation", all_punctuation(12 * 1024 * 1024)),
+        ("one_long_token", one_long_token(12 * 1024 * 1024)),
+        ("one_word_at_end", one_word_at_end(12 * 1024 * 1024)),
+    ] {
+        let mut group = c.benchmark_group(kind.to_string());
+        group.throughput(Throughput::Bytes(corpus.len() as u64));
+        bench_filtered_words(&mut group, &corpus, &format!("{}B", corpus.len()));
+        group.finish();
+    }
+}
+
+/// The filtered word cells: `word_bounds_filtered` and `word_count_filtered`
+/// under the two modes that add real selection work. The All arm needs no
+/// cell of its own where a `word_bounds` cell runs (the two calls are the
+/// same function); the degenerate shapes run only these, so both new
+/// spellings are measured across all seven corpora.
+fn bench_filtered_words<M: criterion::measurement::Measurement>(
+    group: &mut BenchmarkGroup<'_, M>,
+    corpus: &str,
+    label: &str,
+) {
+    for filter in [WordFilter::NonWhitespace, WordFilter::Alphanumeric] {
+        let id = format!("{}-{label}", filter.as_str());
+        group.bench_with_input(
+            BenchmarkId::new("word_bounds_filtered", &id),
+            corpus,
+            |b, text| {
+                b.iter(|| {
+                    segmentation_impl::word_bounds_filtered(black_box(text), black_box(filter))
+                })
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::new("word_count_filtered", &id),
+            corpus,
+            |b, text| {
+                b.iter(|| {
+                    segmentation_impl::word_count_filtered(black_box(text), black_box(filter))
+                })
+            },
+        );
     }
 }
 
