@@ -74,7 +74,7 @@ const-hex = { version = "1.19", optional = true }
 # code for nothing. `std` alone keeps the crate all-safe on tors's behalf
 # (the pure-Rust cores in src/ are zero-unsafe; see [lints.rust]).
 base64 = { version = "0.23.1", default-features = false, features = ["std"], optional = true }
-unicode-segmentation = { version = "1.13.3", optional = true }
+unicode-segmentation = { version = "1.14.0", optional = true }
 memchr = { version = "2.8.3", optional = true }
 # The ANSI/VT500 transition table behind `strip_controls(strip_ansi=True)`:
 # the ECMA-48 state machine (Paul Williams' table, the one the Rust CLI
@@ -480,10 +480,23 @@ documents = [
     # `META-INF/manifest.xml`, and ODF `content.xml`.
     "dep:quick-xml",
 ]
+# The render-anchored layout oracle in `src/pdf_impl.rs` tests: its goldens are
+# pinned against pdf_oxide's own rasterizer (the mapped box must land where the
+# render puts the ink), so the configuration that runs it needs pdf_oxide's
+# `rendering` feature (tiny-skia and the font stacks). This is a cargo feature
+# rather than a dev-dependency because dev-dependencies resolve for every host
+# test target: the renderer reaches hayro-jpeg2000, which requires rustc 1.92,
+# and a dev-dependency edge would therefore fail the pure-Rust core's MSRV
+# test lane (`cargo +1.90.0 test --lib --features full`) before any test runs.
+# Off by default, so the shipped wheel (tors-documents builds tors-core with
+# `features = ["full", "documents"]`) never compiles the renderer, keeping the
+# [dependencies] comment's lean-base law intact; the CI documents test and
+# clippy lanes enable it, which is where the oracle runs.
+pdf-render-tests = ["documents", "pdf_oxide/rendering"]
 
 # Host-only test/bench dependencies. Under a wasm target's cfg this dev tree
-# is not resolved at all — including the test-only pdf_oxide renderer and uuid
-# v4 feature edges — while a host `cargo test`/`cargo bench` keeps it in full.
+# is not resolved at all (the test-only uuid v4 feature edge included), while
+# a host `cargo test`/`cargo bench` keeps it in full.
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 criterion = "0.8"
 strsim = "0.11.1"
@@ -494,15 +507,6 @@ strsim = "0.11.1"
 # documents test lane runs without `full`, so the oracle is declared as what
 # it is here rather than inflating the `documents` library graph with it.
 md-5 = { version = "0.11", default-features = false }
-# The render-anchored layout oracle (`src/pdf_impl.rs` tests): the
-# layout probe's goldens are pinned against pdf_oxide's own rasterizer —
-# the marker's mapped box must land where the render puts its ink — so
-# TEST builds need pdf_oxide's `rendering` feature (tiny-skia + the font
-# stacks). A dev-dependency edge unifies features into test/clippy builds
-# only: the shipped wheel (tors-documents builds tors-core with
-# `features = ["full", "documents"]`, no dev tree) never compiles the renderer,
-# keeping the Cargo.toml [dependencies] comment's lean-base law intact.
-pdf_oxide = { version = "0.3.78", features = ["rendering"] }
 # The random bench's uuid4 comparator only: `Uuid::new_v4()` (the crate's
 # own getrandom-per-call rng path — verified in its source; the
 # thread-cached engine is the separate opt-in fast-rng feature) is what

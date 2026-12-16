@@ -85,7 +85,7 @@
 //! is why this core returns the raw u64 (the pyo3 layer marshals it as a
 //! Python int) and ships no redundant distance function.
 
-use unicode_segmentation::UnicodeSegmentation;
+use crate::segmentation_impl::real_word_segments;
 
 /// The fingerprint width's arithmetic: FNV-1a at that width plus the bit
 /// access the vote needs. Implemented for `u64` (the default spelling) and
@@ -174,12 +174,12 @@ fn fnv1a<B: FnvBits>(token: &str) -> B {
     hash
 }
 
-/// The tokens the fingerprints vote over: the UAX #29 word segments of
-/// `text` (`word_bounds`' walk, its `split_word_bounds` sibling), skipping
-/// whitespace-only segments (the module doc's one tokenizer rule).
+/// The tokens the fingerprints vote over: [`real_word_segments`]' walk of
+/// `text`, so the fingerprint and the rest of the crate's term-frequency
+/// surfaces cannot disagree about what a word is (the module doc's one
+/// tokenizer rule).
 fn word_tokens(text: &str) -> impl Iterator<Item = &str> {
-    text.split_word_bounds()
-        .filter(|segment| !segment.chars().all(char::is_whitespace))
+    real_word_segments(text)
 }
 
 /// The width-generic vote every spelling shares: for each of the `B::BITS`

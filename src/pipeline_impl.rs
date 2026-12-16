@@ -78,13 +78,14 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::forms_impl::{self, nfd, strip_accents_nfd};
 use crate::normalize_impl::collapse_whitespace_runs_cow;
+use crate::segmentation_impl::is_non_whitespace_segment;
 
-/// Is `segment` a "real word" (not entirely whitespace): the same
-/// predicate `segmentation_impl::real_word_segments` filters on, applied
-/// here without discarding the non-word segments (they're preserved
-/// verbatim in the reassembled output instead).
+/// Is `segment` a "real word" (not entirely whitespace)? The rule is
+/// [`is_non_whitespace_segment`], applied here without discarding the
+/// non-word segments: they are preserved verbatim in the reassembled
+/// output instead, so stemmed/lemma-substituted text stays readable prose.
 fn is_real_word(segment: &str) -> bool {
-    !segment.chars().all(char::is_whitespace)
+    is_non_whitespace_segment(segment)
 }
 
 /// The word-level pass: walk `text`'s UAX #29 word-boundary segments

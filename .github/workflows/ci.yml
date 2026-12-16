@@ -97,8 +97,11 @@ jobs:
         # Third pass, in the documents configuration the payload wheel builds
         # (tors-core with `full` + `documents` on): the engine surface
         # (documents_impl/pdf_impl/gfm_strip_impl/msg_impl and its unit tests)
-        # is code the configs above never compile.
-        run: cargo clippy --locked --all-targets --no-default-features --features full,documents -- -D warnings
+        # is code the configs above never compile. `pdf-render-tests` is the
+        # test-only feature that compiles pdf_oxide's renderer for the
+        # render-anchored pdf_impl oracles (Cargo.toml's feature comment);
+        # the shipped library code is identical with or without it.
+        run: cargo clippy --locked --all-targets --no-default-features --features full,documents,pdf-render-tests -- -D warnings
 
       - name: Cargo clippy (documents feature alone)
         # Fourth pass, the configuration the MSRV job and a Rust consumer of
@@ -495,8 +498,10 @@ jobs:
         # The documents lane's crate-side tests (routing table, separator pins,
         # classify semantics) in the configuration the payload wheel builds:
         # the engine surface's unit tests are cfg-gated code the base config
-        # above never compiles.
-        run: cargo test --locked --no-default-features --features full,documents
+        # above never compiles. `pdf-render-tests` additionally compiles
+        # pdf_oxide's renderer for the render-anchored pdf_impl oracles, so
+        # this is the lane that runs them.
+        run: cargo test --locked --no-default-features --features full,documents,pdf-render-tests
 
       - name: Cargo test (documents payload bindings)
         # The standalone payload crate is outside the root Cargo workspace;
