@@ -64,16 +64,21 @@ What this gate pins, oracle-derived literal by literal:
   value is left alone.
 - auth_headers_strict (opt-in): the same names and frames, with the
   scheme table as the only exemption. A known scheme keeps
-  ``auth_headers_extended``'s precise span; every value no scheme vouches for
+  ``auth_headers_extended``'s precise span and resolves a bare non-parameter
+  credential at the RFC 9110 single-credential boundary, so trailing log
+  prose survives (``Authorization: Bearer super-secret-jwt db connection
+  dropped`` -> ``Authorization: Bearer *** db connection dropped``) while a
+  nested known scheme, an unclosed or quote-desynchronized value, and a
+  closer-led value fail closed. Every value no scheme vouches for
   fails closed to ``***``, so ``Authorization: opaque_tok``,
   ``Authorization=opaque_tok``, ``{"authorization": "short_tok"}``, and
   ``Authorization: CustomScheme secret-value`` all mask whole. An unknown
   ``<word> ***`` gets no exemption either
-  (``Authorization: my_secret_token ***`` -> ``Authorization: ***``). A bare
-  value stops at the earliest strict terminator: a real or literal
-  ``\r``/``\n``, ``&``, an unquoted structural closer, a following ``name=``
-  field, or a trailing ``,``/``;`` at a record boundary. Disclosed tradeoff:
-  ``authorization: granted`` masks.
+  (``Authorization: my_secret_token ***`` -> ``Authorization: ***``). A
+  scheme-less bare value stops at the earliest strict terminator: a real or
+  literal ``\r``/``\n``, ``&``, an unquoted structural closer, a following
+  ``name=`` field, or a trailing ``,``/``;`` at a record boundary. Disclosed
+  tradeoff: ``authorization: granted`` masks.
 - bare_bearer (opt-in): a token-shaped bare ``Bearer <token>`` span masks to
   ``Bearer ***``, covering the short and digit-free credentials
   ``auth_headers``' conservative bare-scheme guard spares. The wider shape is
@@ -2032,7 +2037,7 @@ class TestBareBearer:
                 "Authorization: Bearer *** ab1234)",
                 "Authorization: Bearer (Bearer ***)",
                 "Authorization: Bearer *** ***)",
-                "Authorization: Bearer ***",
+                "Authorization: Bearer *** ***)",
                 "ab1234",
             ),
             (
@@ -2791,8 +2796,9 @@ class TestAuthHeadersStrict:
             # material, so prose behind the header name masks too.
             ("authorization: granted", "authorization: ***"),
             # A known scheme keeps its scheme prefix and `#auth-param` / quoted
-            # spans, while bare non-parameter values fail closed on nested
-            # schemes and trailing suffix material.
+            # spans, while a bare non-parameter credential resolves one RFC 9110
+            # credential so a nested scheme fails closed and trailing prose
+            # survives.
             (
                 "Authorization: Bearer abcdef123456",
                 "Authorization: Bearer ***",
@@ -2812,14 +2818,6 @@ class TestAuthHeadersStrict:
             (
                 "Authorization: Bearer abc status=500",
                 "Authorization: Bearer *** status=500",
-            ),
-            (
-                "Authorization: Bearer *** secretmaterial",
-                "Authorization: Bearer *** ***",
-            ),
-            (
-                "Authorization: Bearer github~abc1234def56 trailing",
-                "Authorization: Bearer github~abc1234def56 ***",
             ),
             # Unknown-scheme RFC 9110 `#auth-param` lists (quoted, comma-chained,
             # or malformed/quote-desynced) fail closed whole to `***`, while
@@ -2979,6 +2977,14 @@ class TestAuthHeadersStrict:
         ):
             once = scrub_log_text(text, AUTH_STRICT)
             assert scrub_log_text(once, AUTH_STRICT) == once, text
+        # An already-redacted known-scheme credential and the prose after it are
+        # both outside the credential, so the lane borrows the input.
+        for text in (
+            "Authorization: Bearer *** db prose",
+            "Authorization: Bearer github~abc1234def56 db prose",
+        ):
+            assert scrub_log_text(text, AUTH_STRICT) is text, text
+            assert reference_scrub_log_text(text, AUTH_STRICT) == text, text
 
     def test_the_lane_widens_the_extended_lane_on_a_union(self) -> None:
         # Selected together, both grammars scan and the widest span wins, so a
@@ -2988,6 +2994,244 @@ class TestAuthHeadersStrict:
         assert scrub_log_text(text, AUTH_EXTENDED) == text
         assert scrub_log_text(text, both) == "Authorization: ***"
         assert reference_scrub_log_text(text, both) == "Authorization: ***"
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                "Authorization: Bearer super-secret-jwt db connection dropped",
+                "Authorization: Bearer *** db connection dropped",
+            ),
+            (
+                "authorization=Bearer super-secret-jwt db prose&next=1",
+                "authorization=Bearer *** db prose&next=1",
+            ),
+            (
+                "Proxy-Authorization: Digest dXNlcjpwYXNz api_\u212aey=hunter2",
+                "Proxy-Authorization: Digest *** api_\u212aey=hunter2",
+            ),
+            (
+                'Authorization: Hawk id="abc", mac="secret" db connection dropped',
+                "Authorization: Hawk *** db connection dropped",
+            ),
+            (
+                "Authorization: Digest response=deadbeef db connection dropped",
+                "Authorization: Digest *** db connection dropped",
+            ),
+            (
+                'Authorization: Bearer "secret" db prose',
+                "Authorization: Bearer *** db prose",
+            ),
+            (
+                r'Authorization: Bearer \"secret\" db prose',
+                "Authorization: Bearer *** db prose",
+            ),
+            (
+                'Authorization: Bearer " " db prose',
+                "Authorization: Bearer *** db prose",
+            ),
+            (
+                r'Authorization: Bearer \" \" db prose',
+                "Authorization: Bearer *** db prose",
+            ),
+            (
+                "Authorization: Bearer Token Authorization: Bearer abcdef",
+                "Authorization: Bearer *** Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer Token Bearer: abcdef",
+                "Authorization: Bearer *** abcdef",
+            ),
+            (
+                'Authorization: Bearer Token ""',
+                'Authorization: Bearer *** ""',
+            ),
+            (
+                r'Authorization: Bearer Token \"\" db prose',
+                r'Authorization: Bearer *** \"\" db prose',
+            ),
+            (
+                "Authorization: Bearer Token )",
+                "Authorization: Bearer *** )",
+            ),
+            (
+                "Authorization: Bearer Token\nNext: ok",
+                "Authorization: Bearer ***\nNext: ok",
+            ),
+            (
+                "Authorization: Bearer Token",
+                "Authorization: Bearer ***",
+            ),
+        ],
+    )
+    def test_known_scheme_credentials_preserve_trailing_log_prose(
+        self, text: str, expected: str
+    ) -> None:
+        # A known scheme introduces one RFC 9110 credential, so the diagnostic
+        # prose after it survives. The same value comes back from the strict
+        # lane alone, from every combination that includes it, and from the
+        # whole preset, and it is its own second-round fixed point.
+        for rules in (
+            AUTH_STRICT,
+            AUTH_EXTENDED + AUTH_STRICT,
+            AUTH + AUTH_STRICT,
+            AUTH + AUTH_EXTENDED + AUTH_STRICT,
+            LOG_RULES_ALL,
+        ):
+            assert scrub_log_text(text, rules) == expected, (text, rules)
+            assert reference_scrub_log_text(text, rules) == expected, (text, rules)
+        assert scrub_log_text(expected, AUTH_STRICT) == expected, expected
+        assert reference_scrub_log_text(expected, AUTH_STRICT) == expected, expected
+        # The boundary resolves in one grammar round, so the first round is
+        # already the final value.
+        assert reference.reference_scrub_log_text_once(text, AUTH_STRICT) == expected
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                'Authorization: Bearer "unclosed secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                r'Authorization: Bearer \""secret',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer "secret"glued status=500',
+                "Authorization: Bearer *** status=500",
+            ),
+            (
+                r'Authorization: Bearer \"secret"glued',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer "secret\'glued',
+                "Authorization: Bearer ***",
+            ),
+            ("Authorization: Bearer )secret", "Authorization: Bearer ***"),
+            ("Authorization: Bearer ]secret", "Authorization: Bearer ***"),
+            ("Authorization: Bearer }secret", "Authorization: Bearer ***"),
+            ("Authorization: Bearer >secret", "Authorization: Bearer ***"),
+            ("Authorization: Bearer &secret", "Authorization: Bearer ***"),
+            (
+                "Authorization: Bearer Bearer 1234567890",
+                "Authorization: Bearer ***",
+            ),
+            ("Authorization: Bearer Token expired", "Authorization: Bearer ***"),
+            (
+                "Authorization: Bearer Token status=500",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer Token mac=secret",
+                "Authorization: Bearer ***",
+            ),
+            ("Authorization: Bearer ***secret", "Authorization: Bearer ***"),
+            (
+                "Authorization: Bearer github~abc1234def56secret",
+                "Authorization: Bearer ***",
+            ),
+            # A `,`/`;`-led value cannot open an RFC 9110 token, so it is
+            # malformed credential material and fails closed too.
+            (
+                "Authorization: Bearer ,hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer ;hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer Token ,hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+        ],
+    )
+    def test_known_scheme_credentials_fail_closed_on_malformed_values(
+        self, text: str, expected: str
+    ) -> None:
+        # An unclosed or quote-desynchronized value, a closer-led value, a
+        # nested known scheme, and a token glued to more material all mask the
+        # whole credential, under the strict lane and under every rule.
+        for rules in (AUTH_STRICT, AUTH_EXTENDED + AUTH_STRICT, LOG_RULES_ALL):
+            assert scrub_log_text(text, rules) == expected, (text, rules)
+            assert reference_scrub_log_text(text, rules) == expected, (text, rules)
+
+    @pytest.mark.parametrize(
+        ("text", "expected_strict", "expected_all"),
+        [
+            (
+                "Authorization: Bearer secret1 secret2",
+                "Authorization: Bearer *** secret2",
+                "Authorization: Bearer *** secret2",
+            ),
+            (
+                "Authorization: Bearer CustomScheme secret-value",
+                "Authorization: Bearer *** secret-value",
+                "Authorization: Bearer *** secret-value",
+            ),
+            (
+                "Authorization: Bearer *** secretmaterial",
+                "Authorization: Bearer *** secretmaterial",
+                "Authorization: Bearer *** secretmaterial",
+            ),
+            (
+                'Authorization: Bearer *** "secret"',
+                'Authorization: Bearer *** "secret"',
+                'Authorization: Bearer *** "secret"',
+            ),
+            (
+                "Authorization: Bearer *** Bearer 1234567890",
+                "Authorization: Bearer *** Bearer 1234567890",
+                "Authorization: Bearer *** Bearer ***",
+            ),
+            (
+                "Authorization: Bearer Token Cookie: sid=secret",
+                "Authorization: Bearer *** Cookie: sid=secret",
+                "Authorization: Bearer *** Cookie: ***",
+            ),
+            (
+                "Authorization: Bearer Token ,Cookie: sid=secret",
+                "Authorization: Bearer ***,Cookie: sid=secret",
+                "Authorization: Bearer ***,Cookie: ***",
+            ),
+        ],
+    )
+    def test_the_single_credential_boundary_residuals_are_pinned(
+        self, text: str, expected_strict: str, expected_all: str
+    ) -> None:
+        # Material after a resolved credential is prose to this lane, so the
+        # strict rule keeps its own verdict while a later rule still owns the
+        # header or key it recognizes.
+        assert scrub_log_text(text, AUTH_STRICT) == expected_strict, text
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected_strict, text
+        assert scrub_log_text(text, LOG_RULES_ALL) == expected_all, text
+        assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected_all, text
+
+    def test_the_known_scheme_boundary_is_asymmetrical_with_the_opaque_arm(self) -> None:
+        # The scheme-less and api-key arms keep the strict bare scanner, which
+        # preserves a leading correlation token and masks the rest, while a
+        # known-scheme credential ends at its own single-token boundary.
+        for text, expected in (
+            ("Authorization: CustomScheme secret-value", "Authorization: ***"),
+            (
+                "Authorization: github~abc1234def56 trailing",
+                "Authorization: github~abc1234def56 ***",
+            ),
+        ):
+            assert scrub_log_text(text, AUTH_STRICT) == expected, text
+            assert reference_scrub_log_text(text, AUTH_STRICT) == expected, text
+        api_key = "x-api-key: github~abc1234def56 trailing"
+        assert scrub_log_text(api_key, API_KEY) == (
+            "x-api-key: github~abc1234def56 ***"
+        )
+        assert reference_scrub_log_text(api_key, API_KEY) == (
+            "x-api-key: github~abc1234def56 ***"
+        )
+        followed = "Authorization: Bearer github~abc1234def56 db prose"
+        assert scrub_log_text(followed, AUTH_STRICT) is followed
+        assert reference_scrub_log_text(followed, AUTH_STRICT) == followed
 
     @pytest.mark.parametrize(
         ("text", "expected"),
@@ -3013,7 +3257,6 @@ class TestAuthHeadersStrict:
             ("Authorization: Bearer >secret", "Authorization: Bearer ***"),
             ("Authorization: Bearer &secret", "Authorization: Bearer ***"),
             ("Authorization: )sk-live-1", "Authorization: ***"),
-            ('Authorization: Bearer *** "secret"', "Authorization: Bearer *** ***"),
             ("Authorization: *** )secret", "Authorization: *** ***"),
         ],
     )
@@ -3046,6 +3289,8 @@ class TestAuthHeadersStrict:
             "Authorization=&next=1",
             "Authorization=Bearer &next=1",
             'Authorization: Bearer ""',
+            'Authorization: Bearer "" db prose',
+            r'Authorization: Bearer \"\" db prose',
             "Authorization: ***",
             "Authorization: Bearer ***",
             "Authorization: github~abc1234def56",
@@ -3060,6 +3305,13 @@ class TestAuthHeadersStrict:
         expected = "(Authorization: ) Cookie: ***"
         assert scrub_log_text(text, LOG_RULES_ALL) == expected
         assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected
+
+    def test_quoted_header_frames_keep_the_whole_value_fail_closed(self) -> None:
+        text = '{"Authorization": "Bearer *** secret"}'
+        expected = '{"Authorization": "Bearer ***"}'
+
+        assert scrub_log_text(text, AUTH_STRICT) == expected
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected
 
     @pytest.mark.parametrize(
         ("text", "expected_strict", "expected_all"),

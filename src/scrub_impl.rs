@@ -257,15 +257,22 @@
 //!   delimiter scan, with the scheme table as the only exemption. A value
 //!   whose first word is in [`AUTH_HEADER_SCHEMES`] keeps its scheme prefix,
 //!   reuses `auth_headers_extended`'s quoted-frame and `#auth-param` spans,
-//!   and delegates bare non-parameter credentials to the strict bare scanner
-//!   so nested schemes (`Authorization: Bearer Bearer 1234567890` ->
-//!   `Authorization: Bearer ***`) and trailing suffix material after an
-//!   already-redacted token (`Authorization: Bearer *** secretmaterial` ->
-//!   `Authorization: Bearer *** ***`,
-//!   `Authorization: Bearer github~abc1234def56 trailing` ->
-//!   `Authorization: Bearer github~abc1234def56 ***`) fail closed while
-//!   `Authorization: Bearer ***` and
-//!   `Authorization: Bearer <head>~<12 hex>` stay verbatim. A value no
+//!   and resolves a bare non-parameter credential at the RFC 9110
+//!   single-credential boundary: the credential is one token or one quoted
+//!   string, so trailing log prose survives
+//!   (`Authorization: Bearer super-secret-jwt db connection dropped` ->
+//!   `Authorization: Bearer *** db connection dropped`,
+//!   `Authorization: Digest response=deadbeef db connection dropped` ->
+//!   `Authorization: Digest *** db connection dropped`), while nested known
+//!   schemes (`Authorization: Bearer Token <value>` ->
+//!   `Authorization: Bearer ***`), an unclosed or quote-desynchronized value
+//!   (`Authorization: Bearer "unclosed secret` -> `Authorization: Bearer ***`),
+//!   and closer-led values (`Authorization: Bearer )secret` ->
+//!   `Authorization: Bearer ***`) fail closed. An exact `***` and a
+//!   correlation token are the already-redacted form and stay verbatim
+//!   (`Authorization: Bearer ***`,
+//!   `Authorization: Bearer <head>~<12 hex>`), which makes the lane a
+//!   one-round value fixed point. A value no
 //!   scheme vouches for has no grammar that could tell credential from prose,
 //!   so it fails closed: `Authorization: opaque_tok`,
 //!   `Authorization=opaque_tok`, `{"authorization": "short_tok"}`, and
@@ -484,8 +491,11 @@
 //! (`<head>~<12 lowercase hex>`) verbatim, because that value is already the
 //! redacted form and overwriting it would destroy the correlation id the
 //! caller kept. A value holding a token AND other material is never exempt,
-//! except that the strict header lanes preserve a leading token and its clean
-//! boundary while masking the remaining value.
+//! except that a strict scheme-less or api-key header value preserves a
+//! leading token and its clean boundary while masking the remaining value.
+//! A known-scheme credential ends at its own RFC 9110 single-token boundary,
+//! so a correlation token there is the whole credential and whatever follows
+//! it is trailing log prose.
 //!
 //! Canonical order (the chain's own application order, not a caller
 //! choice): the userinfo pass (`uri_userinfo`, or widest-mode-wins
@@ -3490,9 +3500,10 @@ fn auth_extended_value(
 
 /// How a bare non-parameter credential after a known scheme is resolved:
 /// `SingleToken` (`auth_headers_extended`) stops at the end of one token,
-/// while `Strict` (`auth_headers_strict`) delegates to [`strict_bare_value`]
-/// so nested schemes, quoted or closer-led credentials, and trailing suffix
-/// material fail closed.
+/// while `Strict` (`auth_headers_strict`) resolves the RFC 9110
+/// single-credential boundary through [`strict_known_scheme_bare_value`], so
+/// trailing log prose survives while nested schemes, unclosed or
+/// quote-desynchronized values, and closer-led values fail closed.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KnownSchemeBareMode {
     SingleToken,
@@ -3536,7 +3547,9 @@ fn known_scheme_credential(
                 KnownSchemeBareMode::SingleToken => {
                     checked_auth_span(text, value_end(text, start, is_auth_ext_token_byte)?)
                 }
-                KnownSchemeBareMode::Strict => strict_bare_value(text, start, query_field),
+                KnownSchemeBareMode::Strict => {
+                    strict_known_scheme_bare_value(text, start, query_field)
+                }
             },
         },
         AuthValueFrame::Quoted(_)
@@ -3548,6 +3561,176 @@ fn known_scheme_credential(
             }
             checked_auth_span(text, (start, frame_end))
         }
+    }
+}
+
+/// The bare non-parameter credential after a known scheme, resolved at the
+/// RFC 9110 single-credential boundary so trailing log prose survives.
+///
+/// A nested known scheme (`Bearer Token <value>`) is unwrapped with one
+/// monotonic cursor, so the whole credential from `start` masks as one value.
+/// The walk stops at end of line, a following header or PEM anchor, an
+/// `#auth-param` list (which then owns the span), or a byte that closes an
+/// enclosing frame or flattened field. The credential itself is one ordinary
+/// token, one quoted string closed at a clean tail boundary, or a closer-led
+/// run that fails closed to the record end. An exact `***` or correlation
+/// token is the already-redacted form and stays (see [`checked_auth_span`] and
+/// [`except_correlation_tokens`]), as does the prose after a resolved
+/// credential. The cursor only moves forward and each byte is inspected a
+/// bounded number of times, so the scan is O(N).
+fn strict_known_scheme_bare_value(
+    text: &str,
+    start: usize,
+    query_field: bool,
+) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut cur = skip_python_non_eol_space(text, start);
+    if cur >= bytes.len() || matches!(bytes[cur], b'\r' | b'\n') || is_strict_anchor_at(bytes, cur)
+    {
+        return None;
+    }
+    // Unwrap nested known schemes. Every step advances `cur` past its own
+    // scheme word and separator, and the anchor, frame, and `#auth-param`
+    // tests run at most `MAX_STRICT_ANCHOR_LEN` bytes and one token ahead, so
+    // the walk inspects each byte only a bounded number of times.
+    while let Some(scheme_end) = AUTH_HEADER_SCHEMES
+        .iter()
+        .find_map(|scheme| starts_with_ascii_ci(text, cur, scheme.as_bytes()))
+    {
+        if !matches!(bytes.get(scheme_end), Some(b' ' | b'\t')) {
+            break;
+        }
+        let next = skip_python_non_eol_space(text, skip_hspace(bytes, scheme_end));
+        if next >= bytes.len()
+            || matches!(bytes[next], b'\r' | b'\n')
+            || is_strict_anchor_at(bytes, next)
+            || is_empty_outer_frame_at(text, next, query_field)
+        {
+            // The inner scheme word is the credential: the ordinary
+            // single-token arm below masks it and the anchor or empty frame
+            // that follows survives untouched.
+            break;
+        }
+        match classify_auth_param_start(text, next) {
+            AuthParamStart::Valid => {
+                return checked_auth_span(
+                    text,
+                    (start, auth_param_list_end(text, next, query_field)),
+                );
+            }
+            AuthParamStart::Malformed(pos) => {
+                return checked_auth_span(
+                    text,
+                    (start, auth_bare_fail_closed_end(text, pos, query_field)),
+                );
+            }
+            AuthParamStart::NotParam => cur = next,
+        }
+    }
+    if let Some(&quote @ (b'"' | b'\'')) = bytes.get(cur) {
+        return strict_known_scheme_quoted(text, start, cur + 1, AuthValueFrame::Quoted(quote));
+    }
+    if bytes.get(cur) == Some(&b'\\') {
+        return match bytes.get(cur + 1) {
+            Some(&quote @ (b'"' | b'\'')) => strict_known_scheme_quoted(
+                text,
+                start,
+                cur + 2,
+                AuthValueFrame::EscapedQuoted(quote),
+            ),
+            None | Some(b'n' | b'r') => None,
+            Some(_) => checked_auth_span(text, (start, strict_value_end(text, cur))),
+        };
+    }
+    if matches!(bytes.get(cur), Some(b'&' | b')' | b']' | b'}' | b'>')) {
+        if is_empty_outer_frame_at(text, cur, query_field) {
+            return None;
+        }
+        return checked_auth_span(text, (start, strict_value_end(text, cur + 1)));
+    }
+    match value_end(text, cur, is_auth_ext_token_byte) {
+        Some((_, end)) => checked_auth_span(text, (start, end)),
+        // `,` and `;` cannot open an RFC 9110 token, so a punctuation-led
+        // remainder is malformed and fails closed to its strict terminator
+        // (a following record tail or owned anchor still ends it there).
+        None => checked_auth_span(text, (start, strict_value_end(text, cur))),
+    }
+}
+
+/// The span of a quoted credential whose content starts at `value`, masked
+/// from `start`: a quote closed at a clean tail boundary ends the credential
+/// there, so trailing log prose survives; an empty outer quote frame is not a
+/// credential; an unclosed or quote-desynchronized frame fails closed to the
+/// record end.
+fn strict_known_scheme_quoted(
+    text: &str,
+    start: usize,
+    value: usize,
+    frame: AuthValueFrame,
+) -> Option<(usize, usize)> {
+    if is_strict_known_scheme_quote_empty(text, value, frame) {
+        return None;
+    }
+    let (closer, closed) = auth_quote_closer(text, value, frame);
+    let closer_end = closer + auth_frame_closer_len(frame);
+    if closed && is_auth_param_quoted_tail_boundary(text, closer_end) {
+        return checked_auth_span(text, (start, closer_end));
+    }
+    // A malformed frame can contain the quote that made it malformed. That
+    // quote is credential content here, not a clean outer-frame boundary, so
+    // skip it and continue rather than leaving glued material exposed. Each
+    // scan starts after the previous one's terminator, keeping this O(N).
+    let mut end = strict_value_end(text, value);
+    while matches!(text.as_bytes().get(end), Some(b'"' | b'\'')) {
+        end = strict_value_end(text, end + 1);
+    }
+    checked_auth_span(text, (start, end))
+}
+
+/// Whether a quoted credential is empty. Escaped frames recognize their
+/// two-byte closer where a plain frame recognizes its quote; an unescaped
+/// matching quote is desynchronization, not an empty frame.
+fn is_strict_known_scheme_quote_empty(text: &str, value: usize, frame: AuthValueFrame) -> bool {
+    let Some(quote) = auth_frame_quote(frame) else {
+        return false;
+    };
+    let bytes = text.as_bytes();
+    let escaped = matches!(frame, AuthValueFrame::EscapedQuoted(_));
+    let desynced = escaped && bytes.get(value) == Some(&quote);
+    let escaped_empty =
+        escaped && bytes.get(value) == Some(&b'\\') && bytes.get(value + 1) == Some(&quote);
+    (!desynced && is_leading_quote_empty_after(text, value, quote)) || escaped_empty
+}
+
+/// Whether the value byte at `pos` closes an enclosing frame or flattened
+/// field instead of opening credential content: an empty quoted string, a
+/// structural closer or `&` with nothing credential-shaped behind it, or a
+/// `&` that opens the next field. The nested known-scheme walk breaks on it so
+/// the inner scheme word masks as the ordinary single token, and the
+/// closer-led arm of [`strict_known_scheme_bare_value`] has nothing before it
+/// to mask when it holds.
+fn is_empty_outer_frame_at(text: &str, pos: usize, query_field: bool) -> bool {
+    let bytes = text.as_bytes();
+    match bytes.get(pos) {
+        Some(&quote @ (b'"' | b'\'')) => is_leading_quote_empty_after(text, pos + 1, quote),
+        Some(b'\\') => match bytes.get(pos + 1) {
+            Some(&quote @ (b'"' | b'\'')) => is_strict_known_scheme_quote_empty(
+                text,
+                pos + 2,
+                AuthValueFrame::EscapedQuoted(quote),
+            ),
+            _ => false,
+        },
+        Some(b'&') => {
+            query_field
+                || is_leading_closer_empty_after(text, pos + 1)
+                || is_strict_anchor_at(bytes, pos + 1)
+                || is_strict_eq_field_at(bytes, pos + 1)
+        }
+        Some(b')' | b']' | b'}' | b'>') => {
+            is_leading_closer_empty_after(text, pos + 1) || is_strict_anchor_at(bytes, pos + 1)
+        }
+        _ => false,
     }
 }
 
@@ -3738,11 +3921,12 @@ fn mask_header_lane_edits(
 
 /// Mask every `Authorization`/`Proxy-Authorization`/`proxy_authorization`
 /// value the closed scheme table does not vouch for. A scheme in
-/// [`AUTH_HEADER_SCHEMES`] keeps its scheme prefix while failing closed on
-/// nested schemes and trailing material; an unknown or absent scheme masks
-/// whole to `***` (including unknown-scheme `#auth-param` lists such as
-/// `Signature` or `CustomScheme`). See [`strict_opaque_value`] for the
-/// bare-value terminators.
+/// [`AUTH_HEADER_SCHEMES`] keeps its scheme prefix and resolves the credential
+/// at the RFC 9110 single-credential boundary, so trailing log prose survives
+/// while nested schemes and malformed quoted or closer-led values fail closed;
+/// an unknown or absent scheme masks whole to `***` (including unknown-scheme
+/// `#auth-param` lists such as `Signature` or `CustomScheme`). See
+/// [`strict_opaque_value`] for the bare-value terminators.
 fn mask_auth_headers_strict_edits(text: &str) -> Vec<(usize, usize)> {
     mask_header_lane_edits(text, &AUTH_HEADER_NAMES, strict_auth_value, None)
 }
@@ -8755,8 +8939,8 @@ mod tests {
         // input independently and union overlapping spans, so a framed header
         // value never hides a following bare-Bearer credential while shared
         // matches keep `auth_headers`' wider span; under `RuleSet::ALL`,
-        // `auth_headers_strict` masks the whole bare nested credential value
-        // as one span.
+        // `auth_headers_strict` masks the known-scheme credential and the
+        // bare-Bearer lane masks the token after it, each its own span.
         for (text, want_combined, want_all) in [
             (
                 "Authorization: Bearer Bearer ab1234",
@@ -8776,7 +8960,7 @@ mod tests {
             (
                 "Authorization: Bearer (Bearer ab1234)",
                 "Authorization: Bearer *** ***)",
-                "Authorization: Bearer ***",
+                "Authorization: Bearer *** ***)",
             ),
             ("Bearer ab1234)abcdefghijklmnop", "Bearer ***", "Bearer ***"),
         ] {
@@ -9706,8 +9890,9 @@ mod tests {
     #[test]
     fn auth_headers_strict_keeps_the_known_scheme_and_the_already_masked_forms() {
         // Known schemes keep their scheme prefix and `#auth-param` / quoted
-        // spans, while bare non-parameter values delegate to the strict bare
-        // scanner so nested schemes and trailing suffix material fail closed.
+        // spans, while a bare non-parameter credential resolves one RFC 9110
+        // credential so nested schemes fail closed and trailing prose
+        // survives.
         for (text, want) in [
             (
                 "Authorization: Bearer abcdef123456",
@@ -9729,14 +9914,6 @@ mod tests {
             (
                 "Authorization: Bearer abc status=500",
                 "Authorization: Bearer *** status=500",
-            ),
-            (
-                "Authorization: Bearer *** secretmaterial",
-                "Authorization: Bearer *** ***",
-            ),
-            (
-                "Authorization: Bearer github~abc1234def56 trailing",
-                "Authorization: Bearer github~abc1234def56 ***",
             ),
             // `Hawk` is in the closed table, so it keeps its scheme prefix and
             // masks only the credential like every other known scheme.
@@ -9774,8 +9951,11 @@ mod tests {
             "Authorization: github~abc1234def56",
             "Authorization: github~abc1234def56  ",
             "Authorization: Bearer github~abc1234def56",
+            "Authorization: Bearer github~abc1234def56 trailing",
             "Authorization: Bearer ***",
             "Authorization: Bearer *** ***",
+            "Authorization: Bearer *** secretmaterial",
+            r#"Authorization: Bearer *** "secret""#,
             "Authorization: *** ***",
             "Authorization: \u{a0}",
             "\"Authorization\": \"\u{1c}\"",
@@ -9799,6 +9979,293 @@ mod tests {
             ),
             "Authorization: github~abc1234def56 ***"
         );
+    }
+
+    #[test]
+    fn strict_known_scheme_values_stop_at_the_single_credential_boundary() {
+        // A known scheme introduces one RFC 9110 credential, so trailing log
+        // prose after the credential survives while a nested scheme, an
+        // unclosed or quote-desynchronized quote, and a closer-led value fail
+        // closed. Each resolved value is a one-round fixed point.
+        for (text, want_strict, want_all) in [
+            (
+                "Authorization: Bearer super-secret-jwt db connection dropped",
+                "Authorization: Bearer *** db connection dropped",
+                "Authorization: Bearer *** db connection dropped",
+            ),
+            (
+                "authorization=Bearer super-secret-jwt db prose&next=1",
+                "authorization=Bearer *** db prose&next=1",
+                "authorization=Bearer *** db prose&next=1",
+            ),
+            (
+                "Proxy-Authorization: Digest dXNlcjpwYXNz api_\u{212a}ey=hunter2",
+                "Proxy-Authorization: Digest *** api_\u{212a}ey=hunter2",
+                "Proxy-Authorization: Digest *** api_\u{212a}ey=hunter2",
+            ),
+            (
+                r#"Authorization: Hawk id="abc", mac="secret" db connection dropped"#,
+                "Authorization: Hawk *** db connection dropped",
+                "Authorization: Hawk *** db connection dropped",
+            ),
+            (
+                "Authorization: Digest response=deadbeef db connection dropped",
+                "Authorization: Digest *** db connection dropped",
+                "Authorization: Digest *** db connection dropped",
+            ),
+            (
+                r#"Authorization: Bearer "secret" db prose"#,
+                "Authorization: Bearer *** db prose",
+                "Authorization: Bearer *** db prose",
+            ),
+            (
+                r#"Authorization: Bearer \"secret\" db prose"#,
+                "Authorization: Bearer *** db prose",
+                "Authorization: Bearer *** db prose",
+            ),
+            (
+                r#"Authorization: Bearer " " db prose"#,
+                "Authorization: Bearer *** db prose",
+                "Authorization: Bearer *** db prose",
+            ),
+            (
+                r#"Authorization: Bearer \" \" db prose"#,
+                "Authorization: Bearer *** db prose",
+                "Authorization: Bearer *** db prose",
+            ),
+            // A nested scheme fails closed, and the header or PEM anchor that
+            // ends the walk survives for its own rule.
+            (
+                "Authorization: Bearer Token Authorization: Bearer abcdef",
+                "Authorization: Bearer *** Authorization: Bearer ***",
+                "Authorization: Bearer *** Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer Token Cookie: sid=secret",
+                "Authorization: Bearer *** Cookie: sid=secret",
+                "Authorization: Bearer *** Cookie: ***",
+            ),
+            (
+                "Authorization: Bearer Token Bearer: abcdef",
+                "Authorization: Bearer *** abcdef",
+                "Authorization: Bearer *** abcdef",
+            ),
+            (
+                r#"Authorization: Bearer Token """#,
+                r#"Authorization: Bearer *** """#,
+                r#"Authorization: Bearer *** """#,
+            ),
+            (
+                r#"Authorization: Bearer Token \"\" db prose"#,
+                r#"Authorization: Bearer *** \"\" db prose"#,
+                r#"Authorization: Bearer *** \"\" db prose"#,
+            ),
+            (
+                "Authorization: Bearer Token )",
+                "Authorization: Bearer *** )",
+                "Authorization: Bearer *** )",
+            ),
+            (
+                "Authorization: Bearer Token\nNext: ok",
+                "Authorization: Bearer ***\nNext: ok",
+                "Authorization: Bearer ***\nNext: ok",
+            ),
+            (
+                "Authorization: Bearer Token",
+                "Authorization: Bearer ***",
+                "Authorization: Bearer ***",
+            ),
+        ] {
+            assert_eq!(
+                scrub_log_text_once(text, RuleSet::AUTH_HEADERS_STRICT),
+                want_strict,
+                "one round: {text:?}"
+            );
+            assert_eq!(
+                scrub(text, RuleSet::AUTH_HEADERS_STRICT),
+                want_strict,
+                "strict: {text:?}"
+            );
+            assert_eq!(scrub(text, RuleSet::ALL), want_all, "all: {text:?}");
+            assert!(
+                matches!(
+                    scrub_log_text_once(want_strict, RuleSet::AUTH_HEADERS_STRICT),
+                    Cow::Borrowed(_)
+                ),
+                "{want_strict:?} must stay borrowed in one round"
+            );
+        }
+        // The fail-closed shapes: an unclosed quote, a closer-led value,
+        // a nested scheme, and an already-masked token glued to more
+        // material all mask the whole credential.
+        for (text, want) in [
+            (
+                r#"Authorization: Bearer "unclosed secret"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer \""secret"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer "secret"glued status=500"#,
+                "Authorization: Bearer *** status=500",
+            ),
+            (
+                r#"Authorization: Bearer \"secret"glued"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer "secret'glued"#,
+                "Authorization: Bearer ***",
+            ),
+            ("Authorization: Bearer )secret", "Authorization: Bearer ***"),
+            ("Authorization: Bearer ]secret", "Authorization: Bearer ***"),
+            ("Authorization: Bearer }secret", "Authorization: Bearer ***"),
+            ("Authorization: Bearer >secret", "Authorization: Bearer ***"),
+            ("Authorization: Bearer &secret", "Authorization: Bearer ***"),
+            (
+                "Authorization: Bearer Bearer 1234567890",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer Token expired",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer Token status=500",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer Token mac=secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer ***secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer github~abc1234def56secret",
+                "Authorization: Bearer ***",
+            ),
+            // A `,`/`;`-led value cannot open an RFC 9110 token, so it is
+            // malformed credential material and fails closed too.
+            (
+                "Authorization: Bearer ,hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer ;hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer Token ,hunter2secret",
+                "Authorization: Bearer ***",
+            ),
+        ] {
+            assert_eq!(
+                scrub(text, RuleSet::AUTH_HEADERS_STRICT),
+                want,
+                "strict: {text:?}"
+            );
+            assert_eq!(scrub(text, RuleSet::ALL), want, "all: {text:?}");
+        }
+        // The exact `***` and a correlation token are already the redacted
+        // form, and the prose after them is not part of the credential, so the
+        // lane borrows the input in one round.
+        for text in [
+            "Authorization: Bearer *** db prose",
+            "Authorization: Bearer github~abc1234def56 db prose",
+        ] {
+            assert_eq!(scrub(text, RuleSet::AUTH_HEADERS_STRICT), text, "{text:?}");
+            assert!(
+                matches!(
+                    scrub_log_text_once(text, RuleSet::AUTH_HEADERS_STRICT),
+                    Cow::Borrowed(_)
+                ),
+                "{text:?} must stay borrowed in one round"
+            );
+        }
+        // Disclosed residuals: material after a resolved credential is prose
+        // to this lane, so it stays visible rather than over-masking, and the
+        // strict lane keeps its own boundary on the already-masked forms.
+        for (text, want_strict, want_all) in [
+            (
+                "Authorization: Bearer secret1 secret2",
+                "Authorization: Bearer *** secret2",
+                "Authorization: Bearer *** secret2",
+            ),
+            (
+                "Authorization: Bearer *** secretmaterial",
+                "Authorization: Bearer *** secretmaterial",
+                "Authorization: Bearer *** secretmaterial",
+            ),
+            (
+                r#"Authorization: Bearer *** "secret""#,
+                r#"Authorization: Bearer *** "secret""#,
+                r#"Authorization: Bearer *** "secret""#,
+            ),
+            (
+                "Authorization: Bearer Token ,Cookie: sid=secret",
+                "Authorization: Bearer ***,Cookie: sid=secret",
+                "Authorization: Bearer ***,Cookie: ***",
+            ),
+            (
+                "Authorization: Bearer *** Bearer 1234567890",
+                "Authorization: Bearer *** Bearer 1234567890",
+                "Authorization: Bearer *** Bearer ***",
+            ),
+            (
+                "Authorization: Bearer CustomScheme secret-value",
+                "Authorization: Bearer *** secret-value",
+                "Authorization: Bearer *** secret-value",
+            ),
+        ] {
+            assert_eq!(
+                scrub(text, RuleSet::AUTH_HEADERS_STRICT),
+                want_strict,
+                "strict: {text:?}"
+            );
+            assert_eq!(scrub(text, RuleSet::ALL), want_all, "all: {text:?}");
+        }
+        // The asymmetry controls: an unknown top-level scheme and an api-key
+        // value keep the strict bare scanner, which masks the whole value and
+        // preserves only a leading correlation token.
+        assert_eq!(
+            scrub(
+                "Authorization: CustomScheme secret-value",
+                RuleSet::AUTH_HEADERS_STRICT
+            ),
+            "Authorization: ***"
+        );
+        assert_eq!(
+            scrub(
+                "Authorization: github~abc1234def56 trailing",
+                RuleSet::AUTH_HEADERS_STRICT
+            ),
+            "Authorization: github~abc1234def56 ***"
+        );
+        assert_eq!(
+            scrub(
+                "x-api-key: github~abc1234def56 trailing",
+                RuleSet::API_KEY_HEADERS
+            ),
+            "x-api-key: github~abc1234def56 ***"
+        );
+        // A quoted header frame still owns its whole value, including prose.
+        assert_eq!(
+            scrub(
+                r#"{"Authorization": "Bearer *** secret"}"#,
+                RuleSet::AUTH_HEADERS_STRICT
+            ),
+            r#"{"Authorization": "Bearer ***"}"#
+        );
+        for empty in [
+            r#"Authorization: Bearer "" db prose"#,
+            r#"Authorization: Bearer \"\" db prose"#,
+        ] {
+            assert_eq!(scrub(empty, RuleSet::AUTH_HEADERS_STRICT), empty);
+        }
     }
 
     #[test]
@@ -10230,13 +10697,13 @@ mod tests {
             ("Authorization: Bearer >secret", "Authorization: Bearer ***"),
             ("Authorization: Bearer &secret", "Authorization: Bearer ***"),
             ("Authorization: )sk-live-1", "Authorization: ***"),
-            (
-                r#"Authorization: Bearer *** "secret""#,
-                "Authorization: Bearer *** ***",
-            ),
             ("Authorization: *** )secret", "Authorization: *** ***"),
         ] {
-            assert_eq!(scrub(text, RuleSet::AUTH_HEADERS_STRICT), want, "{text:?}");
+            assert_eq!(
+                scrub(text, RuleSet::AUTH_HEADERS_STRICT),
+                want,
+                "strict: {text:?}"
+            );
             assert_eq!(scrub(text, RuleSet::ALL), want, "{text:?}");
             assert_eq!(
                 scrub_log_text_once(want, RuleSet::AUTH_HEADERS_STRICT),

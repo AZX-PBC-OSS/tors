@@ -619,6 +619,22 @@ class TestScrubLogTextExtendedRulesScaling:
             label="the bare_bearer_strict single-line nested flood pin",
         )
 
+        # A nested known-scheme run resolves to one credential, so every word
+        # after the outer scheme masks behind a single `***`; the monotonic
+        # cursor visits each scheme word once.
+        nested_small = "Authorization: " + "Bearer " * 4_000
+        nested_large = "Authorization: " + "Bearer " * 16_000
+        assert (
+            tors.scrub_log_text(nested_small, ["auth_headers_strict"])
+            == "Authorization: Bearer *** "
+        )
+        _assert_linear_pair(
+            lambda: tors.scrub_log_text(nested_small, ["auth_headers_strict"]),
+            lambda: tors.scrub_log_text(nested_large, ["auth_headers_strict"]),
+            factor=4,
+            label="the strict single-line nested known-scheme flood pin",
+        )
+
     @pytest.mark.timing
     def test_a_rejected_escaped_frame_candidate_stays_linear(self) -> None:
         """Repeated rejected escaped-frame candidates on one physical line must

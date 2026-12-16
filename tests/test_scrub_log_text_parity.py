@@ -56,7 +56,9 @@ alphanumeric predicate; ``auth_headers_extended`` matching ``Authorization`` and
 structural
 ``#auth-param`` / opaque-token value grammar across all four frames;
 ``auth_headers_strict`` the same headers and frames with only the scheme table
-as an exemption, so a value no scheme vouches for fails closed to ``***``) and
+as an exemption, a known scheme resolving one RFC 9110 credential so trailing
+log prose survives, and a value no scheme vouches for failing closed to
+``***``) and
 overlapping value spans are unioned before splicing, keeping the widest
 selected span across the active lanes while ensuring a framed header value
 never hides a following bare-Bearer credential; the conninfo pass is ONE pass
@@ -2412,6 +2414,28 @@ class TestHypothesisDifferential:
     @example(text="Authorization: Hawk status=500")
     @example(text="Authorization: Bearer Bearer 1234567890")
     @example(text="Authorization: Bearer *** secretmaterial")
+    @example(text="Authorization: Bearer super-secret-jwt db connection dropped")
+    @example(text="authorization=Bearer super-secret-jwt db prose&next=1")
+    @example(text=r'Authorization: Bearer \"secret\" db prose')
+    @example(text='Authorization: Bearer "" db prose')
+    @example(text=r'Authorization: Bearer \"\" db prose')
+    @example(text=r'Authorization: Bearer Token \"\" db prose')
+    @example(text="Authorization: Bearer Token")
+    @example(text='{"Authorization": "Bearer *** secret"}')
+    @example(text='Authorization: Hawk id="abc", mac="secret" db connection dropped')
+    @example(text="Authorization: Digest response=deadbeef db connection dropped")
+    @example(text='Authorization: Bearer "secret" db prose')
+    @example(text='Authorization: Bearer "unclosed secret')
+    @example(text=r'Authorization: Bearer \""secret')
+    @example(text='Authorization: Bearer "secret"glued status=500')
+    @example(text=r'Authorization: Bearer \"secret"glued')
+    @example(text='Authorization: Bearer "secret\'glued')
+    @example(text="Authorization: Bearer Token status=500")
+    @example(text="Authorization: Bearer Token Bearer: abcdef")
+    @example(text="Authorization: Bearer ) secret1 secret2")
+    @example(text="Authorization: Bearer ,hunter2secret")
+    @example(text="Authorization: Bearer Token ,hunter2secret")
+    @example(text="Authorization: Bearer github~abc1234def56 db prose")
     @given(_auth_extended_texts())
     @settings(max_examples=250, deadline=None)
     def test_header_lane_piece_composite_alphabet(self, text: str) -> None:
