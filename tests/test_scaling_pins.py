@@ -467,19 +467,13 @@ class TestScrubLogTextExtendedRulesScaling:
         ]
         # Pin the masked output on `small_text` before timing so a silent
         # no-match regression cannot pass the linear-growth gate.
-        for selected, expected_first_row in (
-            (
-                rules,
-                "key=***&token=*** "
-                "Authorization: Bearer *** "
-                "Proxy-Authorization: Basic *** "
-                "https://***@h0.internal/p",
-            ),
-            (
-                "all",
-                "key=***&token=*** Authorization: Bearer *** Proxy-Authorization: Basic ***",
-            ),
-        ):
+        expected_first_row = (
+            "key=***&token=*** "
+            "Authorization: Bearer *** "
+            "Proxy-Authorization: Basic *** "
+            "https://***@h0.internal/p"
+        )
+        for selected in (rules, "all"):
             scrubbed = tors.scrub_log_text(small_text, selected)
             assert scrubbed != small_text
             assert scrubbed.splitlines()[0] == expected_first_row

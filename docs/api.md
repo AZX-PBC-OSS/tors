@@ -1537,9 +1537,9 @@ Twenty names, one closed set:
   the credential becomes `***`; an already-masked `***` value is left alone.
   When the lane is selected alongside `auth_headers`, `bare_bearer`,
   `bare_bearer_strict`, and/or `auth_headers_strict`,
-  every selected grammar scans the same input independently and the union of
-  their value spans is spliced once, keeping the widest selected span on an
-  overlap. Part of `LOG_RULES_ALL`, never the default.
+  every selected grammar scans the same input independently and overlapping
+  value spans are merged into their union before splicing once. Part of
+  `LOG_RULES_ALL`, never the default.
 - `auth_headers_strict` — the opt-in fail-closed auth-header lane.
   It frames the same `Authorization`, `Proxy-Authorization`, and
   `proxy_authorization` names in the same four framings as
@@ -1567,7 +1567,8 @@ Twenty names, one closed set:
   `Authorization: Bearer <head>~<12-hex>`), which keeps the lane a one-round
   value fixed point; material glued to a bare token, closed quote, or redacted
   prefix (including compact `,` or `;` tails without a record tail or
-  recognized header anchor, glued closers, quotes, or backslashes) is
+  recognized header anchor, glued `&` outside `=`-delimited query fields
+  without a recognized anchor, glued closers, quotes, or backslashes) is
   credential material, so `Authorization: Bearer ***secret`,
   `Authorization: Bearer ***,hunter2secret`,
   `Authorization: Bearer abcdef123456,mac=secret`,

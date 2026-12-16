@@ -135,8 +135,8 @@ unknown scheme (`Authorization: Bearer CustomScheme secret-value` becomes
 `Authorization: Bearer *** secret-value`), and text after a non-ASCII homoglyph
 key (`Proxy-Authorization: Digest dXNlcjpwYXNz api_\u212aey=hunter2` becomes
 `Proxy-Authorization: Digest *** api_\u212aey=hunter2`). Selecting the lane
-alongside another auth lane scans the same input once per lane and splices the
-union of their spans, keeping the widest span on an overlap. A staged
+alongside another auth lane scans the same input once per lane and merges
+overlapping spans into their union before splicing once. A staged
 `log:auth_headers_extended` then `log:auth_headers_strict` redactor applies
 each stage once, so `Authorization: Bearer Token status=500` becomes
 `Authorization: Bearer *** status=500` there while `scrubLogText` with

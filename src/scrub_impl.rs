@@ -3608,6 +3608,7 @@ fn strict_known_scheme_bare_value(
         if next >= bytes.len()
             || matches!(bytes[next], b'\r' | b'\n')
             || is_strict_anchor_at(bytes, next)
+            || is_strict_anchor_separator_at(bytes, next)
             || is_empty_outer_frame_at(text, next, query_field)
             || matches!(bytes.get(next), Some(b'\\') if matches!(bytes.get(next + 1), None | Some(b'n' | b'r')))
         {
@@ -3674,7 +3675,10 @@ fn strict_known_scheme_bare_value(
     }
     let mut end = cur;
     while let Some(c) = text[end..].chars().next() {
-        if !is_auth_ext_token_byte(c) || (query_field && c == '&') {
+        if !is_auth_ext_token_byte(c)
+            || (query_field && c == '&')
+            || is_strict_anchor_separator_at(bytes, end)
+        {
             break;
         }
         end += c.len_utf8();
@@ -3699,12 +3703,21 @@ fn strict_known_scheme_bare_value(
     checked_auth_span(text, (start, final_end))
 }
 
+/// Whether `i` is an ASCII non-word, non-`-` separator (other than quotes and
+/// backslashes, which have their own framing rules) immediately before a
+/// recognized header/key or PEM anchor.
+fn is_strict_anchor_separator_at(bytes: &[u8], i: usize) -> bool {
+    bytes.get(i).is_some_and(|&b| {
+        b < 0x80 && !is_ascii_word_byte(b) && !matches!(b, b'-' | b'"' | b'\'' | b'\\')
+    }) && is_strict_anchor_at(bytes, i + 1)
+}
+
 /// The fail-closed end of a malformed non-quoted bare known-scheme value from
 /// `scan_from`. Advances with [`strict_value_end`], continuing across glued
-/// quotes or structural runs that do not cleanly close an outer frame, while
-/// stopping at clean outer closers, query `&` separators, record tails,
-/// fields, and recognized anchors. Each step moves strictly forward, so the
-/// scan is O(N).
+/// quotes, non-query `&` separators without a following anchor, or structural
+/// runs that do not cleanly close an outer frame, while stopping at clean
+/// outer closers, query `&` separators, record tails, fields, and recognized
+/// anchors. Each step moves strictly forward, so the scan is O(N).
 fn strict_known_scheme_bare_fail_closed_end(
     text: &str,
     scan_from: usize,
@@ -3713,8 +3726,12 @@ fn strict_known_scheme_bare_fail_closed_end(
     let bytes = text.as_bytes();
     let mut end = strict_value_end(text, scan_from);
     while let Some(&byte) = bytes.get(end) {
-        if query_field && byte == b'&' {
-            break;
+        if byte == b'&' {
+            if query_field || is_strict_anchor_at(bytes, end + 1) {
+                break;
+            }
+            end = strict_value_end(text, end + 1);
+            continue;
         }
         if matches!(byte, b'"' | b'\'') {
             if is_strict_outer_quote_closer(text, end + 1, query_field) {
@@ -3723,7 +3740,7 @@ fn strict_known_scheme_bare_fail_closed_end(
             end = strict_value_end(text, end + 1);
             continue;
         }
-        if matches!(byte, b'&' | b')' | b']' | b'}' | b'>')
+        if matches!(byte, b')' | b']' | b'}' | b'>')
             && let Some(content) = strict_frame_run_glued_content_start(text, end, query_field)
         {
             end = strict_value_end(text, content);
@@ -3740,7 +3757,7 @@ fn is_strict_known_scheme_token_tail_boundary(text: &str, i: usize, query_field:
     let bytes = text.as_bytes();
     match bytes.get(i) {
         None => true,
-        Some(b'&') => query_field,
+        Some(b'&') => query_field || is_strict_anchor_at(bytes, i + 1),
         Some(b',' | b';') => {
             is_strict_record_tail(text, i + 1) || is_strict_anchor_at(bytes, i + 1)
         }
@@ -3754,8 +3771,9 @@ fn is_strict_known_scheme_token_tail_boundary(text: &str, i: usize, query_field:
             Some(b'"' | b'\'') => is_strict_outer_quote_closer(text, i + 2, query_field),
             Some(_) => false,
         },
-        // The token scan only stops at EOF, `&` (in query fields), the
-        // punctuation above, or Python whitespace.
+        // The token scan only stops at EOF, `&` (in query fields),
+        // anchor-introducing separators, the punctuation above, or Python
+        // whitespace.
         Some(_) => true,
     }
 }
@@ -3787,18 +3805,23 @@ fn strict_known_scheme_quoted(
     // A closed but desynchronized value owns everything through that closer;
     // start with its malformed tail rather than stopping at an earlier frame
     // delimiter and leaving the closer's glued content visible.
+    let bytes = text.as_bytes();
     let scan_from = if closed { closer_end } else { value };
     let stop_at_query_amp = closed && query_field;
     let mut end = strict_value_end(text, scan_from);
-    while let Some(&byte) = text.as_bytes().get(end) {
-        if stop_at_query_amp && byte == b'&' {
-            break;
+    while let Some(&byte) = bytes.get(end) {
+        if byte == b'&' {
+            if stop_at_query_amp || is_strict_anchor_at(bytes, end + 1) {
+                break;
+            }
+            end = strict_value_end(text, end + 1);
+            continue;
         }
         if matches!(byte, b'"' | b'\'') {
             end = strict_value_end(text, end + 1);
             continue;
         }
-        if matches!(byte, b'&' | b')' | b']' | b'}' | b'>')
+        if matches!(byte, b')' | b']' | b'}' | b'>')
             && let Some(content) =
                 strict_frame_run_glued_content_start(text, end, stop_at_query_amp)
         {
@@ -3815,7 +3838,8 @@ fn strict_known_scheme_quoted(
 /// so another literal or escaped quote directly after the closer is
 /// desynchronization rather than a clean tail boundary. A `,` or `;` is a
 /// boundary only before a record tail or recognized anchor (matching
-/// [`strict_value_end`]); other structural closers are boundaries only when no
+/// [`strict_value_end`]); `&` is a boundary in query fields or before a
+/// recognized anchor; other structural closers are boundaries only when no
 /// credential content is glued to their run.
 fn is_strict_known_scheme_quoted_tail_boundary(text: &str, i: usize, query_field: bool) -> bool {
     let bytes = text.as_bytes();
@@ -3824,16 +3848,20 @@ fn is_strict_known_scheme_quoted_tail_boundary(text: &str, i: usize, query_field
         Some(b',' | b';') => {
             is_strict_record_tail(text, i + 1) || is_strict_anchor_at(bytes, i + 1)
         }
-        Some(b'&') => query_field || strict_frame_run_glued_content_start(text, i, false).is_none(),
+        Some(b'&') => query_field || is_strict_anchor_at(bytes, i + 1),
         Some(b')' | b']' | b'}' | b'>') => {
             strict_frame_run_glued_content_start(text, i, query_field).is_none()
         }
+        Some(b'"' | b'\'') => false,
         Some(b'\\') => match bytes.get(i + 1) {
             None | Some(b'\r' | b'\n' | b'n' | b'r') => true,
             Some(b't') => is_strict_anchor_at(bytes, i + 2),
             Some(_) => false,
         },
-        Some(_) => text[i..].chars().next().is_some_and(is_python_space),
+        Some(_) => {
+            text[i..].chars().next().is_some_and(is_python_space)
+                || is_strict_anchor_separator_at(bytes, i)
+        }
     }
 }
 
@@ -3910,11 +3938,7 @@ fn strict_frame_run_glued_content_start(
             Some(b't') if is_strict_anchor_at(bytes, i + 2) => return None,
             _ => {}
         }
-    } else if bytes
-        .get(i)
-        .is_some_and(|b| *b < 0x80 && !is_ascii_word_byte(*b) && *b != b'-')
-        && is_strict_anchor_at(bytes, i + 1)
-    {
+    } else if is_strict_anchor_separator_at(bytes, i) {
         return None;
     }
     match text[i..].chars().next() {
@@ -10443,6 +10467,26 @@ mod tests {
                 "Authorization=Bearer ***&next=1",
             ),
             (
+                r#"Authorization=Bearer "secret"&tenant=acme"#,
+                "Authorization=Bearer ***&tenant=acme",
+                "Authorization=Bearer ***&tenant=acme",
+            ),
+            (
+                "Authorization: Bearer Token |Cookie: sid=secret",
+                "Authorization: Bearer *** |Cookie: sid=secret",
+                "Authorization: Bearer *** |Cookie: ***",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456\tCookie: sid=secret",
+                r"Authorization: Bearer ***\tCookie: sid=secret",
+                r"Authorization: Bearer ***\tCookie: ***",
+            ),
+            (
+                r#"Authorization: Bearer "abc"\tCookie: sid=secret"#,
+                r"Authorization: Bearer ***\tCookie: sid=secret",
+                r"Authorization: Bearer ***\tCookie: ***",
+            ),
+            (
                 r#"{"msg": "failed Authorization: Bearer abcdef123456"}"#,
                 r#"{"msg": "failed Authorization: Bearer ***"}"#,
                 r#"{"msg": "failed Authorization: Bearer ***"}"#,
@@ -10477,27 +10521,61 @@ mod tests {
                 "{want_strict:?} must stay borrowed in one round"
             );
         }
-        // A structural closer before a flattened record separator or an owned
-        // header anchor is an outer boundary, not glued credential content.
-        for (text, want) in [
+        // A structural closer or anchor-introducing separator before a
+        // flattened record separator or an owned header anchor is an outer
+        // boundary, not glued credential content.
+        for (text, want_strict, want_with_cookie) in [
             (
                 r#"Authorization: Bearer "secret")\nNext: ok"#,
+                r#"Authorization: Bearer ***)\nNext: ok"#,
                 r#"Authorization: Bearer ***)\nNext: ok"#,
             ),
             (
                 r#"Authorization: Bearer "secret")\tAuthorization: Bearer abcdef"#,
                 r#"Authorization: Bearer ***)\tAuthorization: Bearer ***"#,
+                r#"Authorization: Bearer ***)\tAuthorization: Bearer ***"#,
             ),
             (
                 r#"Authorization: Bearer "secret")|Authorization: Bearer abcdef"#,
                 r#"Authorization: Bearer ***)|Authorization: Bearer ***"#,
+                r#"Authorization: Bearer ***)|Authorization: Bearer ***"#,
+            ),
+            (
+                r#"Authorization: Bearer "secret"|Cookie: sid=secret"#,
+                "Authorization: Bearer ***|Cookie: sid=secret",
+                "Authorization: Bearer ***|Cookie: ***",
+            ),
+            (
+                r#"Authorization: Bearer "secret"&Cookie: sid=secret"#,
+                "Authorization: Bearer ***&Cookie: sid=secret",
+                "Authorization: Bearer ***&Cookie: ***",
             ),
         ] {
             assert_eq!(
                 scrub_log_text_once(text, RuleSet::AUTH_HEADERS_STRICT),
-                want
+                want_strict,
+                "one round: {text:?}"
             );
-            assert_eq!(scrub(text, RuleSet::AUTH_HEADERS_STRICT), want);
+            assert_eq!(
+                scrub(text, RuleSet::AUTH_HEADERS_STRICT),
+                want_strict,
+                "strict: {text:?}"
+            );
+            assert!(
+                matches!(
+                    scrub_log_text_once(want_strict, RuleSet::AUTH_HEADERS_STRICT),
+                    Cow::Borrowed(_)
+                ),
+                "{want_strict:?} must stay borrowed in one round"
+            );
+            assert_eq!(
+                scrub(
+                    text,
+                    RuleSet(RuleSet::AUTH_HEADERS_STRICT.0 | RuleSet::COOKIE_HEADERS.0)
+                ),
+                want_with_cookie,
+                "strict+cookie: {text:?}"
+            );
         }
         // The fail-closed shapes: an unclosed quote, a closer-led value,
         // a nested scheme, and an already-masked token glued to more
@@ -10745,13 +10823,65 @@ mod tests {
                 r#"{"msg": "failed Authorization: Bearer abcdef123456,hunter2secret"}"#,
                 r#"{"msg": "failed Authorization: Bearer ***"}"#,
             ),
+            (
+                r#"Authorization: Bearer "secret"&tenant=acme"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer "secret"&foo"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer tok&tenant=acme",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer ***&db=1",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer github~0123456789ab&db=1",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer )secret&tenant=acme",
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer "unclosed&tenant=acme"#,
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization=Bearer "unclosed&tenant=acme"#,
+                "Authorization=Bearer ***",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456\tsecretmaterial",
+                "Authorization: Bearer ***",
+            ),
+            (
+                r#"Authorization: Bearer "abc"\tsecretmaterial"#,
+                "Authorization: Bearer ***",
+            ),
         ] {
+            assert_eq!(
+                scrub_log_text_once(text, RuleSet::AUTH_HEADERS_STRICT),
+                want,
+                "one round: {text:?}"
+            );
             assert_eq!(
                 scrub(text, RuleSet::AUTH_HEADERS_STRICT),
                 want,
                 "strict: {text:?}"
             );
             assert_eq!(scrub(text, RuleSet::ALL), want, "all: {text:?}");
+            assert!(
+                matches!(
+                    scrub_log_text_once(want, RuleSet::AUTH_HEADERS_STRICT),
+                    Cow::Borrowed(_)
+                ),
+                "{want:?} must stay borrowed in one round"
+            );
         }
         // The exact `***` and a correlation token are already the redacted
         // form, and the prose or clean record tail after them is not part of
@@ -10760,8 +10890,12 @@ mod tests {
             "Authorization: Bearer *** db prose",
             "Authorization: Bearer ***, next=1",
             "Authorization: Bearer ***,Cookie: sid=secret",
+            "Authorization: Bearer ***|Cookie: sid=secret",
+            "Authorization: Bearer ***&Cookie: sid=secret",
             "(Authorization: Bearer ***)",
             "Authorization=Bearer ***&next=1",
+            "Authorization=Bearer ***&tenant=acme",
+            "Authorization=Bearer github~0123456789ab&db=1",
             "Authorization: Bearer github~abc1234def56 db prose",
             "Authorization: Bearer github~abc1234def56, next=1",
         ] {
@@ -10795,8 +10929,8 @@ mod tests {
             ),
             (
                 "Authorization: Bearer Token ,Cookie: sid=secret",
-                "Authorization: Bearer ***,Cookie: sid=secret",
-                "Authorization: Bearer ***,Cookie: ***",
+                "Authorization: Bearer *** ,Cookie: sid=secret",
+                "Authorization: Bearer *** ,Cookie: ***",
             ),
             (
                 "Authorization: Bearer *** Bearer 1234567890",
@@ -10818,13 +10952,21 @@ mod tests {
         }
         // The asymmetry controls: an unknown top-level scheme and an api-key
         // value keep the strict bare scanner, which masks the whole value and
-        // preserves only a leading correlation token.
+        // preserves only a leading correlation token or an already-masked
+        // query-delimited value.
         assert_eq!(
             scrub(
                 "Authorization: CustomScheme secret-value",
                 RuleSet::AUTH_HEADERS_STRICT
             ),
             "Authorization: ***"
+        );
+        assert_eq!(
+            scrub(
+                "Authorization: opaque_tok&next=1",
+                RuleSet::AUTH_HEADERS_STRICT
+            ),
+            "Authorization: ***&next=1"
         );
         assert_eq!(
             scrub(
@@ -10840,6 +10982,10 @@ mod tests {
             ),
             "x-api-key: github~abc1234def56 ***"
         );
+        assert!(matches!(
+            scrub_log_text_once("x-api-key: ***&db=1", RuleSet::API_KEY_HEADERS),
+            Cow::Borrowed("x-api-key: ***&db=1")
+        ));
         // A quoted header frame still owns its whole value, including prose.
         assert_eq!(
             scrub(

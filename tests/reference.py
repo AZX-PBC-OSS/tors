@@ -2380,6 +2380,7 @@ def _strict_known_scheme_bare_value(
             next_content >= n
             or text[next_content] in "\r\n"
             or _is_strict_anchor_at(text, next_content)
+            or _is_strict_anchor_separator_at(text, next_content)
             or _is_empty_outer_frame_at(text, next_content, query_field)
             or (
                 text[next_content] == "\\"
@@ -2430,6 +2431,7 @@ def _strict_known_scheme_bare_value(
         and not text[end].isspace()
         and text[end] not in _AUTH_EXT_TOKEN_STOPS
         and not (query_field and text[end] == "&")
+        and not _is_strict_anchor_separator_at(text, end)
     ):
         end += 1
     if end == cur:
@@ -2447,26 +2449,45 @@ def _strict_known_scheme_bare_value(
     return _checked_auth_span(text, (start, final_end))
 
 
+def _is_strict_anchor_separator_at(text: str, i: int) -> bool:
+    """Whether `i` is an ASCII non-word, non-`-` separator (other than quotes
+    and backslashes, which have their own framing rules) immediately before a
+    recognized header/key or PEM anchor."""
+    if i >= len(text):
+        return False
+    ch = text[i]
+    return (
+        ord(ch) < 128
+        and not (_is_ascii_alnum(ch) or ch == "_")
+        and ch not in "-'\"\\"
+        and _is_strict_anchor_at(text, i + 1)
+    )
+
+
 def _strict_known_scheme_bare_fail_closed_end(
     text: str, scan_from: int, query_field: bool
 ) -> int:
     """The fail-closed end of a malformed non-quoted bare known-scheme value
     from `scan_from`. Advances with `_strict_value_end`, continuing across
-    glued quotes or structural runs that do not cleanly close an outer frame,
-    while stopping at clean outer closers, query `&` separators, record tails,
-    fields, and recognized anchors."""
+    glued quotes, non-query `&` separators without a following anchor, or
+    structural runs that do not cleanly close an outer frame, while stopping at
+    clean outer closers, query `&` separators, record tails, fields, and
+    recognized anchors."""
     n = len(text)
     end = _strict_value_end(text, scan_from)
     while end < n:
         ch = text[end]
-        if query_field and ch == "&":
-            break
+        if ch == "&":
+            if query_field or _is_strict_anchor_at(text, end + 1):
+                break
+            end = _strict_value_end(text, end + 1)
+            continue
         if ch in "\"'":
             if _is_strict_outer_quote_closer(text, end + 1, query_field):
                 break
             end = _strict_value_end(text, end + 1)
             continue
-        if ch in "&)]}>":
+        if ch in ")]}>":
             content = _strict_frame_run_glued_content_start(text, end, query_field)
             if content is not None:
                 end = _strict_value_end(text, content)
@@ -2485,7 +2506,7 @@ def _is_strict_known_scheme_token_tail_boundary(
         return True
     ch = text[i]
     if ch == "&":
-        return query_field
+        return query_field or _is_strict_anchor_at(text, i + 1)
     if ch in ",;":
         return _is_strict_record_tail(text, i + 1) or _is_strict_anchor_at(text, i + 1)
     if ch in ")]}>":
@@ -2533,12 +2554,15 @@ def _strict_known_scheme_quoted(
     end = _strict_value_end(text, scan_from)
     while end < len(text):
         ch = text[end]
-        if stop_at_query_amp and ch == "&":
-            break
+        if ch == "&":
+            if stop_at_query_amp or _is_strict_anchor_at(text, end + 1):
+                break
+            end = _strict_value_end(text, end + 1)
+            continue
         if ch in "\"'":
             end = _strict_value_end(text, end + 1)
             continue
-        if ch in "&)]}>":
+        if ch in ")]}>":
             content = _strict_frame_run_glued_content_start(
                 text, end, stop_at_query_amp
             )
@@ -2556,9 +2580,9 @@ def _is_strict_known_scheme_quoted_tail_boundary(
     `#auth-param` or wrapped header value, this value has no outer quote frame,
     so another literal or escaped quote directly after the closer is
     desynchronization rather than a clean tail boundary. A `,` or `;` is a
-    boundary only before a record tail or recognized anchor; other structural
-    closers are boundaries only when no credential content is glued to their
-    run."""
+    boundary only before a record tail or recognized anchor; `&` is a boundary
+    in query fields or before a recognized anchor; other structural closers are
+    boundaries only when no credential content is glued to their run."""
     n = len(text)
     if i >= n:
         return True
@@ -2566,12 +2590,11 @@ def _is_strict_known_scheme_quoted_tail_boundary(
     if ch in ",;":
         return _is_strict_record_tail(text, i + 1) or _is_strict_anchor_at(text, i + 1)
     if ch == "&":
-        return (
-            query_field
-            or _strict_frame_run_glued_content_start(text, i, False) is None
-        )
+        return query_field or _is_strict_anchor_at(text, i + 1)
     if ch in ")]}>":
         return _strict_frame_run_glued_content_start(text, i, query_field) is None
+    if ch in "\"'":
+        return False
     if ch == "\\":
         nxt = text[i + 1 : i + 2]
         if nxt == "" or nxt in "\r\nnr":
@@ -2579,7 +2602,7 @@ def _is_strict_known_scheme_quoted_tail_boundary(
         if nxt == "t":
             return _is_strict_anchor_at(text, i + 2)
         return False
-    return ch.isspace()
+    return ch.isspace() or _is_strict_anchor_separator_at(text, i)
 
 
 def _following_quoted_key_value_start(text: str, key_start: int) -> int | None:
@@ -2670,13 +2693,7 @@ def _strict_frame_run_glued_content_start(
             following == "t" and _is_strict_anchor_at(text, i + 2)
         ):
             return None
-    elif (
-        i < len(text)
-        and ord(text[i]) < 128
-        and not (_is_ascii_alnum(text[i]) or text[i] == "_")
-        and text[i] != "-"
-        and _is_strict_anchor_at(text, i + 1)
-    ):
+    elif _is_strict_anchor_separator_at(text, i):
         return None
     if (
         i < len(text)

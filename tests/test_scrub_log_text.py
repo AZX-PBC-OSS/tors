@@ -189,7 +189,14 @@ from hypothesis import strategies as st
 
 import reference
 from reference import reference_scrub_log_text
-from tors import LOG_RULES_ALL, LOG_RULES_DEFAULT, scrub_log_text
+from tors import (
+    AUTH_HEADER_SCHEMES,
+    LOG_RULES_ALL,
+    LOG_RULES_DEFAULT,
+    CompiledRedactor,
+    Rule,
+    scrub_log_text,
+)
 
 # The extended credential-key set's names (the uri_query_creds_extended
 # rule), one spelling for the per-name vectors and the completeness lanes
@@ -237,6 +244,7 @@ LIBPQ = ["libpq_conninfo_creds"]
 AUTH = ["auth_headers"]
 AUTH_EXTENDED = ["auth_headers_extended"]
 AUTH_STRICT = ["auth_headers_strict"]
+_STRICT_ONE_SHOT = CompiledRedactor([Rule.builtin("strict", "log:auth_headers_strict")])
 BARE_BEARER = ["bare_bearer"]
 BARE_BEARER_STRICT = ["bare_bearer_strict"]
 API_KEY = ["api_key_headers"]
@@ -2412,30 +2420,7 @@ class TestAuthHeadersExtended:
         assert scrub_log_text(text, AUTH_EXTENDED) == expected
         assert reference_scrub_log_text(text, AUTH_EXTENDED) == expected
 
-    @pytest.mark.parametrize(
-        "scheme",
-        [
-            "Basic",
-            "Bearer",
-            "Concealed",
-            "Digest",
-            "DPoP",
-            "GNAP",
-            "Hawk",
-            "HOBA",
-            "Mutual",
-            "Negotiate",
-            "OAuth",
-            "PrivateToken",
-            "SCRAM-SHA-1",
-            "SCRAM-SHA-256",
-            "vapid",
-            "Token",
-            "ApiKey",
-            "NTLM",
-            "AWS4-HMAC-SHA256",
-        ],
-    )
+    @pytest.mark.parametrize("scheme", AUTH_HEADER_SCHEMES)
     def test_every_closed_table_scheme_masks(self, scheme: str) -> None:
         text = f"Authorization: {scheme} credential123"
         expected = f"Authorization: {scheme} ***"
@@ -3386,6 +3371,46 @@ class TestAuthHeadersStrict:
                 '{"msg": "failed Authorization: Bearer abcdef123456,hunter2secret"}',
                 '{"msg": "failed Authorization: Bearer ***"}',
             ),
+            (
+                'Authorization: Bearer "secret"&tenant=acme',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer "secret"&foo',
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer tok&tenant=acme",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer ***&db=1",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer github~0123456789ab&db=1",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer )secret&tenant=acme",
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization: Bearer "unclosed&tenant=acme',
+                "Authorization: Bearer ***",
+            ),
+            (
+                'Authorization=Bearer "unclosed&tenant=acme',
+                "Authorization=Bearer ***",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456\tsecretmaterial",
+                "Authorization: Bearer ***",
+            ),
+            (
+                r'Authorization: Bearer "abc"\tsecretmaterial',
+                "Authorization: Bearer ***",
+            ),
         ],
     )
     def test_known_scheme_credentials_fail_closed_on_malformed_values(
@@ -3393,10 +3418,13 @@ class TestAuthHeadersStrict:
     ) -> None:
         # An unclosed or quote-desynchronized value, a closer-led value, a
         # nested known scheme, and a token glued to more material all mask the
-        # whole credential, under the strict lane and under every rule.
+        # whole credential in one round, under the strict lane and under every
+        # rule.
+        assert _STRICT_ONE_SHOT.scrub(text) == expected, text
         for rules in (AUTH_STRICT, AUTH_EXTENDED + AUTH_STRICT, LOG_RULES_ALL):
             assert scrub_log_text(text, rules) == expected, (text, rules)
             assert reference_scrub_log_text(text, rules) == expected, (text, rules)
+        assert scrub_log_text(expected, AUTH_STRICT) is expected, expected
 
     @pytest.mark.parametrize(
         ("text", "expected_strict", "expected_all"),
@@ -3405,6 +3433,26 @@ class TestAuthHeadersStrict:
                 "Authorization: Bearer abcdef123456,Cookie: sid=secret",
                 "Authorization: Bearer ***,Cookie: sid=secret",
                 "Authorization: Bearer ***,Cookie: ***",
+            ),
+            (
+                'Authorization=Bearer "secret"&tenant=acme',
+                "Authorization=Bearer ***&tenant=acme",
+                "Authorization=Bearer ***&tenant=acme",
+            ),
+            (
+                "Authorization: Bearer Token |Cookie: sid=secret",
+                "Authorization: Bearer *** |Cookie: sid=secret",
+                "Authorization: Bearer *** |Cookie: ***",
+            ),
+            (
+                r"Authorization: Bearer abcdef123456\tCookie: sid=secret",
+                r"Authorization: Bearer ***\tCookie: sid=secret",
+                r"Authorization: Bearer ***\tCookie: ***",
+            ),
+            (
+                r'Authorization: Bearer "abc"\tCookie: sid=secret',
+                r"Authorization: Bearer ***\tCookie: sid=secret",
+                r"Authorization: Bearer ***\tCookie: ***",
             ),
             (
                 "(Authorization: Bearer abcdef123456)",
@@ -3425,6 +3473,16 @@ class TestAuthHeadersStrict:
                 "Authorization=Bearer ***&next=1",
                 "Authorization=Bearer ***&next=1",
                 "Authorization=Bearer ***&next=1",
+            ),
+            (
+                "Authorization=Bearer ***&tenant=acme",
+                "Authorization=Bearer ***&tenant=acme",
+                "Authorization=Bearer ***&tenant=acme",
+            ),
+            (
+                "Authorization=Bearer github~0123456789ab&db=1",
+                "Authorization=Bearer github~0123456789ab&db=1",
+                "Authorization=Bearer github~0123456789ab&db=1",
             ),
             (
                 "Authorization: Bearer secret1 secret2",
@@ -3458,8 +3516,8 @@ class TestAuthHeadersStrict:
             ),
             (
                 "Authorization: Bearer Token ,Cookie: sid=secret",
-                "Authorization: Bearer ***,Cookie: sid=secret",
-                "Authorization: Bearer ***,Cookie: ***",
+                "Authorization: Bearer *** ,Cookie: sid=secret",
+                "Authorization: Bearer *** ,Cookie: ***",
             ),
         ],
     )
@@ -3467,12 +3525,56 @@ class TestAuthHeadersStrict:
         self, text: str, expected_strict: str, expected_all: str
     ) -> None:
         # Material after a resolved credential is prose to this lane, so the
-        # strict rule keeps its own verdict while a later rule still owns the
-        # header or key it recognizes.
+        # strict rule keeps its own verdict in one round while a later rule
+        # still owns the header or key it recognizes.
+        assert _STRICT_ONE_SHOT.scrub(text) == expected_strict, text
         assert scrub_log_text(text, AUTH_STRICT) == expected_strict, text
         assert reference_scrub_log_text(text, AUTH_STRICT) == expected_strict, text
+        assert scrub_log_text(expected_strict, AUTH_STRICT) is expected_strict, (
+            expected_strict
+        )
         assert scrub_log_text(text, LOG_RULES_ALL) == expected_all, text
         assert reference_scrub_log_text(text, LOG_RULES_ALL) == expected_all, text
+
+    @pytest.mark.parametrize(
+        ("text", "expected_strict", "expected_with_cookie"),
+        [
+            (
+                'Authorization: Bearer "secret"|Cookie: sid=secret',
+                "Authorization: Bearer ***|Cookie: sid=secret",
+                "Authorization: Bearer ***|Cookie: ***",
+            ),
+            (
+                'Authorization: Bearer "secret"&Cookie: sid=secret',
+                "Authorization: Bearer ***&Cookie: sid=secret",
+                "Authorization: Bearer ***&Cookie: ***",
+            ),
+            (
+                "Authorization: Bearer ***|Cookie: sid=secret",
+                "Authorization: Bearer ***|Cookie: sid=secret",
+                "Authorization: Bearer ***|Cookie: ***",
+            ),
+            (
+                "Authorization: Bearer ***&Cookie: sid=secret",
+                "Authorization: Bearer ***&Cookie: sid=secret",
+                "Authorization: Bearer ***&Cookie: ***",
+            ),
+        ],
+    )
+    def test_anchor_separators_after_known_scheme_credentials_stay_one_round_fixed_points(
+        self, text: str, expected_strict: str, expected_with_cookie: str
+    ) -> None:
+        assert _STRICT_ONE_SHOT.scrub(text) == expected_strict, text
+        assert scrub_log_text(text, AUTH_STRICT) == expected_strict, text
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected_strict, text
+        assert scrub_log_text(expected_strict, AUTH_STRICT) is expected_strict, (
+            expected_strict
+        )
+        strict_and_cookie = ["auth_headers_strict", "cookie_headers"]
+        assert scrub_log_text(text, strict_and_cookie) == expected_with_cookie, text
+        assert (
+            reference_scrub_log_text(text, strict_and_cookie) == expected_with_cookie
+        ), text
 
     def test_the_known_scheme_boundary_is_asymmetrical_with_the_opaque_arm(self) -> None:
         # The scheme-less and api-key arms keep the strict bare scanner, which
@@ -3480,6 +3582,7 @@ class TestAuthHeadersStrict:
         # known-scheme credential ends at its own single-token boundary.
         for text, expected in (
             ("Authorization: CustomScheme secret-value", "Authorization: ***"),
+            ("Authorization: opaque_tok&next=1", "Authorization: ***&next=1"),
             (
                 "Authorization: github~abc1234def56 trailing",
                 "Authorization: github~abc1234def56 ***",
@@ -3494,6 +3597,9 @@ class TestAuthHeadersStrict:
         assert reference_scrub_log_text(api_key, API_KEY) == (
             "x-api-key: github~abc1234def56 ***"
         )
+        api_key_masked = "x-api-key: ***&db=1"
+        assert scrub_log_text(api_key_masked, API_KEY) is api_key_masked
+        assert reference_scrub_log_text(api_key_masked, API_KEY) == api_key_masked
         followed = "Authorization: Bearer github~abc1234def56 db prose"
         assert scrub_log_text(followed, AUTH_STRICT) is followed
         assert reference_scrub_log_text(followed, AUTH_STRICT) == followed

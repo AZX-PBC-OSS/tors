@@ -1922,11 +1922,15 @@ _AUTH_EXTENDED_PIECES = st.lists(
             "Signature=abc",
             ", ",
             ";",
+            "&",
+            "|",
             "/",
             ")",
             "]",
             "}",
             ">",
+            "Cookie: ",
+            r"\t",
             " \"admin\"",
             "InvalidSignature",
             "PermissionDenied",
@@ -1996,6 +2000,7 @@ def _auth_extended_texts(draw: st.DrawFn) -> str:
                     " status=200",
                     ", status=200",
                     "; next=ok",
+                    "&next=1",
                     ")",
                     "\nNext: ok",
                     r"\nHost: example",
@@ -2489,6 +2494,20 @@ class TestHypothesisDifferential:
     @example(text='{"msg":"failed Authorization: Bearer abcdef123456","level":"INFO","code":500}')
     @example(text='{"msg": "failed Authorization: Bearer abcdef123456,hunter2secret"}')
     @example(text="Authorization: Bearer github~abc1234def56 db prose")
+    @example(text='Authorization: Bearer "secret"&tenant=acme')
+    @example(text="Authorization: Bearer tok&tenant=acme")
+    @example(text="Authorization: Bearer ***&db=1")
+    @example(text="Authorization: Bearer )secret&tenant=acme")
+    @example(text='Authorization: Bearer "unclosed&tenant=acme')
+    @example(text='Authorization=Bearer "secret"&tenant=acme')
+    @example(text='Authorization=Bearer "unclosed&tenant=acme')
+    @example(text='Authorization: Bearer "secret"|Cookie: sid=secret')
+    @example(text='Authorization: Bearer "secret"&Cookie: sid=secret')
+    @example(text="Authorization: Bearer Token |Cookie: sid=secret")
+    @example(text=r"Authorization: Bearer abcdef123456\tsecretmaterial")
+    @example(text=r'Authorization: Bearer "abc"\tsecretmaterial')
+    @example(text=r"Authorization: Bearer abcdef123456\tCookie: sid=secret")
+    @example(text=r'Authorization: Bearer "abc"\tCookie: sid=secret')
     @given(_auth_extended_texts())
     @settings(max_examples=250, deadline=None)
     def test_header_lane_piece_composite_alphabet(self, text: str) -> None:
