@@ -502,6 +502,17 @@
 //! whole pack (segmentation, budget cuts, overlap walk-backs) detached
 //! end to end, with the family's usual O(chunks) marshalling after.
 
+//! The grapheme-bounds surface (`grapheme_bounds`/`grapheme_bounds_iter`)
+//! adds no residue class: it is the `word_bounds` list/iterator pair applied
+//! to the extended grapheme clusters, with one detached core pass, the shared
+//! GIL-yielding `slice_to_list` marshalling shared with
+//! `CompiledRegex.find_spans` and `FoldedText`, and the shared `EagerIter`
+//! streaming answer. The sibling
+//! bounds list APIs keep their plain `Vec` return unchanged. Clusters are
+//! denser than word segments on the same text, so the list shape's
+//! O(clusters) tuple construction is the larger of the two, and
+//! `grapheme_bounds_iter` is the streaming answer.
+
 //! # Cargo features
 //!
 //! The crate publishes one additive feature graph (`Cargo.toml`'s
@@ -886,6 +897,8 @@ fn _tors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(html_unescape, m)?)?;
     m.add_function(wrap_pyfunction!(strip_html_tags, m)?)?;
     m.add_function(wrap_pyfunction!(grapheme_count, m)?)?;
+    m.add_function(wrap_pyfunction!(grapheme_bounds, m)?)?;
+    m.add_function(wrap_pyfunction!(grapheme_bounds_iter, m)?)?;
     m.add_function(wrap_pyfunction!(word_bounds, m)?)?;
     m.add_function(wrap_pyfunction!(word_bounds_iter, m)?)?;
     m.add_function(wrap_pyfunction!(decode_utf8, m)?)?;

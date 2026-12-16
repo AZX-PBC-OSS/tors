@@ -387,6 +387,29 @@ records measured 428-497 ms, and the load-stable constant is the ratio,
 the same sequence, streamed, each `__next__` holding the GIL for one tuple,
 and the full drain ~2.1x faster in wall time in the measured case.
 
+`grapheme_bounds` is the densest return in the family. The same 12 MiB prose
+corpus carries 12.58M grapheme clusters against 3.67M word segments, a measured
+3.433x the word segment count, because every ordinary character is its own
+cluster. Unlike the plain list returns above, `grapheme_bounds` builds large
+lists in chunks that periodically release the GIL (roughly every 7 ms), keeping
+a concurrent event loop responsive while the list is constructed (pinned in
+`tests/test_gil_release.py`). One GIL-held cost remains that no chunking can
+spread, and it belongs to the caller rather than the call: CPython frees a
+dropped multi-million-span list in a single GIL-held pass whichever thread
+drops it. When teardown pauses matter, use `grapheme_bounds_iter`, which never
+builds the list. The iterator computes the native bounds vector eagerly at
+construction in one GIL-released pass and keeps it at 16 bytes per cluster,
+avoiding the list API's Python tuple memory and list construction. An arbitrary
+chunk boundary is not a fresh UAX #29 text start; resuming there would require
+lookback context.
+
+The whole-ASCII fast path in the Rust core (a per-byte GB3 boundary check
+instead of the general Unicode walk) is a core-pass optimization only.
+`benches/text.rs` tracks end-to-end Rust-core throughput on `prose`,
+`decomposed`, and `crlf` inputs; at the Python boundary, O(spans) tuple
+construction dominates the native pass by an order of magnitude, so the ASCII
+shortcut does not noticeably move Python-visible wall time.
+
 ## Snippet grounding (`highlight`)
 
 `highlight`'s wall is linear in the chunk (tokenization + the anchor walk

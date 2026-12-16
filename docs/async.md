@@ -64,7 +64,11 @@ evasion-folding pair
 `strip_invisible`/`fold_with_offsets` (one detached pass that can allocate
 the whole folded output, plus the O(text) offset maps beside it), the
 bounds reporters `word_bounds`/`sentence_bounds` (their marshalling band at
-whole-file sizes is the list shape's own; see performance.md), and the O(n)
+whole-file sizes is the list shape's own; see performance.md) and
+`grapheme_bounds` (large lists are built in chunks that periodically release the
+GIL, keeping the loop responsive while the list is built; the
+caller-side teardown of a dropped list is in performance.md),
+and the O(n)
 document-scale counters and SimHash fingerprinters (`word_count`,
 `sentence_count`, `grapheme_count`, `simhash64`, `simhash128`). Thread dispatch costs on the order of
 tens of microseconds: noise next to a millisecond-or-slower native pass over a
@@ -113,18 +117,20 @@ families
 (`find_patterns`, `count_matches`, `replace_many`,
 `replace_many_masked`), the code-block family (`extract_code_blocks`,
 `strip_code_fences`), the bounds reporters (`word_bounds`,
-`sentence_bounds`), and the O(n) document-scale counters/fingerprinters
+`sentence_bounds`, `grapheme_bounds`), and the O(n) document-scale
+counters/fingerprinters
 (`word_count`, `sentence_count`, `grapheme_count`, `simhash64`,
 `simhash128`) — the whole surface is wrapped now, so a consumer
 never hand-rolls the `asyncio.to_thread` spelling for a batch call.
 
-The streaming iterator constructors (`word_bounds_iter` and siblings,
-including the chunking family's own `chunk_text_iter`/`chunk_by_words_iter`/
+The streaming iterator constructors (`word_bounds_iter`,
+`sentence_bounds_iter`, `grapheme_bounds_iter`, and the chunking family's own
+`chunk_text_iter`/`chunk_by_words_iter`/
 `chunk_by_sentences_iter`/`chunk_by_paragraphs_iter`/`chunk_by_lines_iter`)
 have no async twin: an iterator is not an awaitable shape, and draining one to
 a list inside a worker thread is exactly what the already-covered
 list-returning sibling does. The eager construction pass is the GIL-released
-part anyway, so `await asyncio.to_thread(lambda: list(tors.word_bounds_iter(text)))`
+part anyway, so `await asyncio.to_thread(lambda: list(tors.grapheme_bounds_iter(text)))`
 covers the streaming shape when it is needed. Signatures are identical to the
 sync spellings, pinned by `tests/test_aio.py`; the stub `aio.pyi` is generated
 by `tools/gen_aio_stub.py`.

@@ -2741,6 +2741,83 @@ Pinned by a hand-derived UAX #29 table plus structural properties
 tors.grapheme_count("a\r\n\U0001f469\u200d\U0001f52c")  # 3
 ```
 
+To locate the clusters instead of counting them, use `tors.grapheme_bounds` below.
+
+## `tors.grapheme_bounds`
+
+```python
+def grapheme_bounds(text: str) -> list[tuple[int, int]]: ...
+```
+
+The UAX #29 extended grapheme clusters as `(start, end)` pairs in Python `str`
+index (codepoint) units, so `text[start:end]` is the cluster; the bounds cover
+`[0, len(text))` contiguously and joining the slices reproduces the input, with
+one span per cluster (`len(grapheme_bounds(text)) == grapheme_count(text)`).
+These are the extended grapheme clusters defined by `unicode-segmentation` under
+its pinned Unicode 18.0.0 tables (see [Dependencies and licensing](dependencies.md)),
+including the GB9c Indic conjunct segmentation rule. Regex engines whose `\X`
+does not implement GB9c (such as PCRE2) or that ship older Unicode tables split
+Indic conjunct clusters that this function keeps whole. The stdlib has no
+segmenter at all: the gap this family fills.
+
+Offsets are indices into the string you pass in, with nothing applied first: no
+normalization, case folding, or HTML processing, so the spans compose directly
+with the other span-returning functions called on the same text. Clusters are
+denser than word segments, 3.433x on the reference prose corpus (12.58M spans
+against `word_bounds`' 3.67M at 12 MiB), which is why this return is the
+segmentation family's largest. Large lists are built in chunks that periodically
+release the GIL (roughly every 7 ms) so a concurrent event loop stays
+responsive (pinned in `tests/test_gil_release.py`). The one cost no chunking
+can spread is the caller's own teardown: CPython frees a dropped
+multi-million-span list in a single GIL-held pass whichever thread drops it.
+The iterator below never builds that list.
+
+The whole-input ASCII case takes a fast path in the Rust core (a per-byte GB3
+boundary check instead of the general Unicode walk). That is a core-pass win
+only: on dense ASCII the O(spans) tuple construction at the Python boundary
+dominates the native pass by an order of magnitude, so the call's
+Python-visible wall time does not move with it.
+
+```python
+tors.grapheme_bounds("a\r\n\U0001f469\u200d\U0001f52c")
+# [(0, 1), (1, 3), (3, 6)]
+
+text = "cafe\u0301"
+[text[start:end] for start, end in tors.grapheme_bounds(text)]
+# ['c', 'a', 'f', 'e\u0301']
+```
+
+**Async**: `await tors.aio.grapheme_bounds(...)` runs this under
+`asyncio.to_thread` (see [Async use](async.md)).
+
+## `tors.grapheme_bounds_iter`
+
+```python
+def grapheme_bounds_iter(text: str) -> Iterator[tuple[int, int]]: ...
+```
+
+The streaming spelling of `grapheme_bounds`: the same `(start, end)` sequence
+(pinned to sequence parity with the list API), yielded one 2-tuple per
+`__next__`. Construction computes the whole native bounds vector in one
+GIL-released pass and keeps it at 16 bytes per cluster, avoiding the list API's
+per-cluster Python tuples and `int` objects. It is eager at construction on
+purpose: an arbitrary chunk boundary is not a fresh UAX #29 text start. The
+GB9c, GB11, and GB12/GB13 lookback classes can span arbitrary distances, so this
+iterator runs one whole-text pass up front with the GIL released rather than
+carrying resume context between chunks. `__length_hint__` reports the remaining
+cluster count and tracks partial consumption.
+
+```python
+list(tors.grapheme_bounds_iter("a\r\nb"))
+# [(0, 1), (1, 3), (3, 4)]
+```
+
+There is deliberately no `tors.aio.grapheme_bounds_iter`: an iterator is not an
+awaitable shape, and draining one to a list in a worker thread is what the
+already-wrapped list API does. When the streaming shape itself must run off the
+event loop, hop once with
+`await asyncio.to_thread(lambda: list(tors.grapheme_bounds_iter(text)))`.
+
 ## `tors.word_bounds`
 
 ```python

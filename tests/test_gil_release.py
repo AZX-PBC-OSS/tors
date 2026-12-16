@@ -2424,6 +2424,80 @@ def test_grapheme_count_in_a_thread_keeps_the_event_loop_at_heartbeat_granularit
     )
 
 
+@pytest.mark.parametrize("size_bytes", [4 * _MIB], ids=["4MiB"])
+def test_grapheme_bounds_list_marshalling_keeps_the_event_loop_responsive(
+    size_bytes: int,
+) -> None:
+    """The list shape of the grapheme surface, the segmentation family's
+    densest return: 4 MiB of ASCII prose is 4.19M extended grapheme clusters
+    (3.433x the 1.22M word segments the same text yields), so after the
+    detached scan the call pays the shared ``slice_to_list`` marshalling of
+    4.19M 2-tuples. That marshalling is what this cell pins:
+    ``slice_to_list`` builds large lists in ``GIL_YIELD_CHUNK`` (4,096-span)
+    batches, untracks the atomic ``(int, int)`` 2-tuples from cyclic GC, and
+    releases the GIL once per ~7ms interval (past CPython's default 5ms switch
+    interval so forced GIL switching hands off cleanly to waiting threads),
+    keeping the event loop responsive while the list is constructed.
+
+    The returned list is HELD for the duration of the measurement, which keeps
+    the cell's gap attributable to the call. CPython frees a dropped 4.19M-tuple
+    list in one GIL-held pass whichever thread drops it, and
+    ``_gap_and_wall_during`` would charge that teardown to whichever sample
+    discards the result: a caller-side cost in the caller's own frame, not a
+    window of the call, and one no chunking can spread. docs/performance.md
+    records that teardown tail as the list shape's cost and points at
+    ``grapheme_bounds_iter``, which never builds the list at all.
+
+    Two samples rather than the default three: the held result is a ~0.65GB
+    list (the ``word_bounds`` cell's order). Dropping the between-chunk yield
+    (or returning a plain ``Vec``, the ``word_bounds`` shape) turns the entire
+    4.19M-tuple marshalling pass into a single GIL hold that exceeds both the
+    100ms ceiling and the 0.30 ratio budget."""
+    corpus = prose(size_bytes)
+    held: list[list[tuple[int, int]]] = []
+
+    def call() -> int:
+        spans = tors.grapheme_bounds(corpus)
+        held.append(spans)
+        return len(spans)
+
+    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(call), samples=2))
+    assert len(held[0]) == tors.grapheme_count(corpus)  # scale sanity, not a budget
+
+
+def test_grapheme_bounds_sparse_native_passes_release_the_gil() -> None:
+    """Both grapheme spellings run their whole native pass under ``py.detach``.
+
+    The corpus is one cluster: ``"e"`` followed by 6.29M combining acutes (a
+    12 MiB text with a single UAX #29 grapheme boundary), so the detached
+    segmentation is a ~34ms native walk and the return shapes add nothing: the
+    list API's ``slice_to_list`` path takes its one-shot branch (one span, far
+    under ``GIL_YIELD_CHUNK``) and the iterator constructs its eager native
+    buffer without marshalling tuples at all. With automatic GIL switching
+    disabled, the heartbeat thread can only advance while a call releases the
+    GIL, so removing ``py.detach`` from either wrapper (the segmentation then
+    runs GIL-held for the full ~34ms) leaves the heartbeat at its baseline and
+    fails the cell.
+
+    Both calls are warmed first: the first non-ASCII call pays the one-time
+    O(input) UTF-8 materialization of the argument under the GIL, which would
+    otherwise mask the detached pass it sits in front of."""
+    text = "e" + "\u0301" * ((12 * _MIB - 1) // 2)
+    single_cluster = [(0, len(text))]
+    assert tors.grapheme_bounds(text) == single_cluster
+    assert list(tors.grapheme_bounds_iter(text)) == single_cluster
+    _assert_operations_release_gil(
+        (
+            ("tors.grapheme_bounds", lambda: tors.grapheme_bounds(text)),
+            (
+                "tors.grapheme_bounds_iter construction",
+                lambda: tors.grapheme_bounds_iter(text),
+            ),
+        ),
+        repetitions=1,
+    )
+
+
 @pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
 def test_word_bounds_marshalling_band_is_pinned_against_regression(
     size_bytes: int,

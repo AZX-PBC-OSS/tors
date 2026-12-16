@@ -89,6 +89,7 @@ class TestCoverage:
             "truncate_to_bounds",
             "truncate_to_bytes",
             "word_count",
+            "grapheme_bounds",
             "grapheme_count",
         )
         missing = [name for name in heavy if name not in tors.aio.__all__]
@@ -197,6 +198,11 @@ class TestAwaitCorrectness:
             ("word_count", ("one two three four",), {}),
             ("sentence_count", ("One. Two. Three.",), {}),
             ("grapheme_count", ("cafe\u0301 \U0001f468\u200d\U0001f469\u200d\U0001f467",), {}),
+            (
+                "grapheme_bounds",
+                ("cafe\u0301 \U0001f468\u200d\U0001f469\u200d\U0001f467",),
+                {},
+            ),
             ("simhash64", ("the quick brown fox jumps over the lazy dog",), {}),
             ("simhash128", ("the quick brown fox jumps over the lazy dog",), {}),
             (

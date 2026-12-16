@@ -42,7 +42,7 @@ pipeline codecs and scrubbers
 ``strip_accents``, ``strip_controls``, ``strip_unstorable``, ``strip_html_tags``,
 ``scrub_log_text``, ``scrub_pii``/``scrub_pii_report``,
 ``scrub_secrets``/``scrub_secrets_report``, the bounds reporters
-``word_bounds``/``sentence_bounds``, the O(n) document-scale counters
+``word_bounds``/``sentence_bounds``/``grapheme_bounds``, the O(n) document-scale counters
 and SimHash fingerprinters ``word_count``/``sentence_count``/
 ``grapheme_count``/``simhash64``/``simhash128``, the search/replace
 family ``find_patterns``/``count_matches``/``replace_many``/
@@ -146,7 +146,8 @@ __all__: list[str] = []
 # decode_utf16, b64_encode_bytes/b64_decode, all four truncate spellings,
 # strip_accents/strip_controls/strip_unstorable/strip_html_tags, scrub_log_text,
 # scrub_pii/scrub_pii_report,
-# scrub_secrets/scrub_secrets_report, word_bounds/sentence_bounds, the O(n) document-scale
+# scrub_secrets/scrub_secrets_report,
+# word_bounds/sentence_bounds/grapheme_bounds, the O(n) document-scale
 # counters and SimHash fingerprinters word_count/sentence_count/
 # grapheme_count/simhash64/simhash128, the search/replace family
 # find_patterns/count_matches/replace_many/replace_many_masked, the
@@ -201,6 +202,7 @@ _WRAPPED = (
     "find_patterns",
     "fold_with_offsets",
     "get_close_matches",
+    "grapheme_bounds",
     "grapheme_count",
     "ground_sentences",
     "grounding_coverage",
