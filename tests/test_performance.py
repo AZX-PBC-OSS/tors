@@ -108,7 +108,7 @@ import secrets
 import string
 import time
 import uuid as stdlib_uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import pytest
 
@@ -755,12 +755,15 @@ def test_grapheme_count_grows_linearly_with_the_input(corpus_kind: str) -> None:
 
 
 # The grapheme bounds' growth contract: the grapheme count's per-byte scan
-# plus the linear O(spans) tuple marshalling. Measured over a smaller span
-# than the count cell because the returned list is ~0.35GB at 1 MiB (a 3 MiB
-# -> 12 MiB pair would allocate several GB per draw). See the cell for the
-# bands.
-_GRAPHEME_BOUNDS_SCAN_SMALL_KIB = 256
-_GRAPHEME_BOUNDS_SCAN_LARGE_KIB = 1024
+# plus the linear O(spans) tuple marshalling. Measured at 128 KiB -> 512 KiB
+# (~126k -> ~505k tuples, ~17 MB -> ~68 MB) rather than 256 KiB -> 1 MiB (~138
+# MB) so the large leg exercises chunked slice_to_list marshalling and GIL
+# yields without crossing the Linux L3-cache / pymalloc arena-eviction cliff,
+# and run through first_clean_ratio so transient co-tenant DRAM-bus spikes do
+# not masquerade as superlinear growth while a genuine quadratic regression
+# still fails every sample.
+_GRAPHEME_BOUNDS_SCAN_SMALL_KIB = 128
+_GRAPHEME_BOUNDS_SCAN_LARGE_KIB = 512
 
 
 @pytest.mark.parametrize("corpus_kind", ["prose", "decomposed"])
@@ -770,21 +773,40 @@ def test_grapheme_bounds_grows_linearly_with_the_input(corpus_kind: str) -> None
     of the input, measured in the calling thread's CPU time (the count cell's
     gate and measurement method).
 
-    256 KiB -> 1 MiB (4x, the 6.25x allowance) measured 29.6ms -> 100.4ms on
-    prose (3.39x) and 28.2ms -> 90.8ms on decomposed (3.22x), inside the gate
-    while a per-cluster rescan of the same span measures ~15x (the red side is
-    the count cell's, the same gate on the same class). The marshalling is
+    128 KiB -> 512 KiB (4x, the 6.25x allowance) exercises both the UAX #29
+    walk and multi-chunk ``slice_to_list`` marshalling (~126k -> ~505k tuples)
+    without crossing the >100 MB allocator-eviction cliff on shared Linux
+    runners, while a per-cluster rescan measures ~15x (the red side is the
+    count cell's, the same gate on the same class). The marshalling is
     O(spans) tuple construction, linear like the walk it follows, so a
     regression that beats either side shows up here; the per-span cost itself
     is the bench lane's (``benches/text.rs``)."""
     make = {"prose": prose, "decomposed": decomposed}[corpus_kind]
     small = make(_GRAPHEME_BOUNDS_SCAN_SMALL_KIB * 1024)
     large = make(_GRAPHEME_BOUNDS_SCAN_LARGE_KIB * 1024)
-    _assert_grapheme_scan_growth(
-        min_thread_cpu_ms(tors.grapheme_bounds, small, samples=2),
-        min_thread_cpu_ms(tors.grapheme_bounds, large, samples=2),
-        size_factor=_GRAPHEME_BOUNDS_SCAN_LARGE_KIB // _GRAPHEME_BOUNDS_SCAN_SMALL_KIB,
-        label=f"grapheme_bounds {corpus_kind}",
+    size_factor = _GRAPHEME_BOUNDS_SCAN_LARGE_KIB // _GRAPHEME_BOUNDS_SCAN_SMALL_KIB
+    label = f"grapheme_bounds {corpus_kind}"
+
+    def measure() -> tuple[float, float]:
+        return (
+            min_thread_cpu_ms(tors.grapheme_bounds, small, samples=3),
+            min_thread_cpu_ms(tors.grapheme_bounds, large, samples=3),
+        )
+
+    def check(cpus: Sequence[float]) -> None:
+        _assert_grapheme_scan_growth(
+            cpus[0],
+            cpus[1],
+            size_factor=size_factor,
+            label=label,
+        )
+
+    first_clean_ratio(
+        measure,
+        check,
+        samples=3,
+        label=label,
+        unit="ms CPU",
     )
 
 
