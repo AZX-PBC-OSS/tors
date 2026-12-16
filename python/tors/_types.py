@@ -281,6 +281,16 @@ StemmerLanguage = Literal[
 ]
 
 
+# The `filter=` closed set of the word segmentation surface (`word_bounds`,
+# `word_bounds_iter`, `word_count`, and the `tors.aio` twins of the list and
+# count spellings): see segmentation_impl.rs's `WordFilter::NAMES`. `all`
+# keeps every UAX #29 word segment (the contiguous partition that joins back
+# to the input), `non_whitespace` drops the segments that are entirely
+# whitespace (punctuation, emoji, and controls stay), and `alphanumeric` keeps
+# only the segments carrying an `Alphabetic` or `Number` codepoint.
+WordFilter = Literal["all", "non_whitespace", "alphanumeric"]
+
+
 # One redaction span, in codepoint indices of the input text: the rule and
 # label names that produced it, ordered by start.
 class RedactorSpan(TypedDict):

@@ -299,6 +299,38 @@ def _advertised_one_of(message: str) -> set[str]:
     return set(ast.literal_eval(f"({message[start:end]})"))
 
 
+def test_word_filter_literal_covers_the_runtime_closed_set() -> None:
+    """Every advertised `WordFilter` is accepted by all five word entry points
+    (the sync list, iterator, and count spellings plus the two `tors.aio`
+    twins), and each one's invalid-filter refusal reports exactly the
+    advertised set: the alias, both stubs, and the native parser share one
+    closed set, so a filter added on one side alone fails here."""
+    from typing import get_args
+
+    published = set(get_args(tors.WordFilter))
+    assert published, "WordFilter advertises no filters"
+
+    entry_points = (
+        ("word_bounds", lambda **kw: tors.word_bounds("one two", **kw)),
+        ("word_bounds_iter", lambda **kw: list(tors.word_bounds_iter("one two", **kw))),
+        ("word_count", lambda **kw: tors.word_count("one two", **kw)),
+        ("aio.word_bounds", lambda **kw: asyncio.run(tors.aio.word_bounds("one two", **kw))),
+        ("aio.word_count", lambda **kw: asyncio.run(tors.aio.word_count("one two", **kw))),
+    )
+    for name, call in entry_points:
+        for spelling in sorted(published):
+            assert call(filter=spelling), (
+                f"{name} returns nothing for the advertised filter {spelling!r}"
+            )
+        with pytest.raises(ValueError, match="must be one of") as exc_info:
+            call(filter="__invalid__")
+        reported = _advertised_one_of(str(exc_info.value))
+        assert reported == published, (
+            f"{name} reports {sorted(reported)} while WordFilter advertises "
+            f"{sorted(published)}: keep the alias and the Rust parser in lockstep"
+        )
+
+
 def test_duplicate_policy_literal_covers_the_runtime_closed_set() -> None:
     """Every advertised `DuplicatePolicy` is accepted by all four IR metrics,
     and each metric's invalid-policy error reports exactly the advertised set."""

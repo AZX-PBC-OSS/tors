@@ -108,6 +108,9 @@ from ._types import (
 from ._types import (
     StemmerLanguage as StemmerLanguage,
 )
+from ._types import (
+    WordFilter as WordFilter,
+)
 
 # Structural protocol satisfied by any Pydantic v2 BaseModel subclass or
 # instance (exposing ``model_json_schema() -> dict[str, Any]``) accepted by
@@ -726,18 +729,29 @@ def grapheme_count(text: str) -> int: ...
 # streaming answer, with the word_bounds_iter GIL model and single-thread rule.
 def grapheme_bounds(text: str) -> list[tuple[int, int]]: ...
 def grapheme_bounds_iter(text: str) -> Iterator[tuple[int, int]]: ...
-def word_bounds(text: str) -> list[tuple[int, int]]: ...
+
+# Word-boundary segments as (start, end) codepoint spans, so text[start:end] is
+# the segment. filter="all" (the default) is the contiguous partition covering
+# the whole text that joins back to the input; "non_whitespace" drops the
+# segments that are entirely whitespace; "alphanumeric" keeps only the
+# segments carrying an Alphabetic or Number codepoint (Other_Alphabetic marks
+# and Nl/No numerals included; bare "_", punctuation, and the emoji scalars
+# carrying neither property excluded).
+# The filtered spans keep their order and leave gaps at the dropped segments.
+# GIL note: the list is marshalled through the shared chunked helper, which
+# releases the GIL every few milliseconds on large results and leaves each
+# (int, int) tuple untracked by the cyclic GC.
+def word_bounds(text: str, *, filter: WordFilter = "all") -> list[tuple[int, int]]: ...
 # Single-thread only: holds a mutable native cursor (the class is not
 # frozen) and must not be drained from two threads — a concurrent
 # __next__ raises "RuntimeError: Already borrowed" (clean, no corruption);
 # the Compiled* classes are the shareable ones (frozen + Arc).
-def word_bounds_iter(text: str) -> Iterator[tuple[int, int]]: ...
+def word_bounds_iter(text: str, *, filter: WordFilter = "all") -> Iterator[tuple[int, int]]: ...
 
-# GIL note: same shape as the list/iterator word_bounds pair: the whole
-# segmentation runs with the GIL released (one detached pass; the iterator
-# fills its buffer under that one detach at construction and each __next__
+# GIL note: the whole segmentation runs under one detached pass (the iterator
+# fills its buffer under that same detach at construction and each __next__
 # holds the GIL for a single 2-tuple). Sentence counts are ~1/10th word
-# counts on prose, so the list API's marshalling is proportionally cheaper
+# counts on prose, so the list API's plain marshalling is proportionally cheaper
 # here. UAX #29 rule-based segmentation only: no dictionary segmentation
 # for spaceless scripts (Thai/Khmer/Burmese/Japanese); see docs/api.md.
 def sentence_bounds(text: str) -> list[tuple[int, int]]: ...
@@ -1590,8 +1604,8 @@ class Rule:
 # GIL note: the grapheme_count precedent for the word segmenter: a single
 # int return (no marshalling class), the whole scan GIL-released, and O(1)
 # memory where len(word_bounds(text)) materializes the full tuple list.
-# word_count(t) == len(word_bounds(t)), pinned.
-def word_count(text: str) -> int: ...
+# word_count(t) == len(word_bounds(t)) for every filter, pinned.
+def word_count(text: str, *, filter: WordFilter = "all") -> int: ...
 
 # GIL note: word_count's shape over sentences: single int, O(1) memory,
 # sentence_count(t) == len(sentence_bounds(t)), pinned.
@@ -2410,11 +2424,10 @@ def chunk_by_paragraphs(
 ) -> list[tuple[int, int]]: ...
 
 # The streaming twin of chunk_by_paragraphs: same shape as chunk_text_iter,
-# and the same rationale as every other _iter spelling: the list shape's
-# GIL-held marshalling cost is measured for segment-count-heavy outputs
-# (word_bounds on 12 MiB of prose, 3.67M segments, holds the GIL for
-# 328-344 ms, box-pace-dependent; ~0.72 of the call's wall is the
-# constant, just marshalling the list), and a paragraph-heavy corpus (a
+# and the same rationale as every other _iter spelling: the list retains every
+# Python tuple at once (word_bounds on 12 MiB of prose produces 3.67M spans;
+# its shared chunked marshalling yields the GIL during construction but does
+# not reduce that peak memory), and a paragraph-heavy corpus (a
 # multi-MiB article dump or report batch) is in that piece-count class,
 # chunking into hundreds of thousands of pieces. Error precedence matches
 # the list spelling exactly: a lone-surrogate str raises UnicodeEncodeError
@@ -2451,11 +2464,10 @@ def chunk_by_lines(
 ) -> list[tuple[int, int]]: ...
 
 # The streaming twin of chunk_by_lines: same shape as chunk_text_iter,
-# and the same rationale as every other _iter spelling: the list shape's
-# GIL-held marshalling cost is measured for segment-count-heavy outputs
-# (word_bounds on 12 MiB of prose, 3.67M segments, holds the GIL for
-# 328-344 ms, box-pace-dependent; ~0.72 of the call's wall is the
-# constant, just marshalling the list), and a line-oriented corpus (a
+# and the same rationale as every other _iter spelling: the list retains every
+# Python tuple at once (word_bounds on 12 MiB of prose produces 3.67M spans;
+# its shared chunked marshalling yields the GIL during construction but does
+# not reduce that peak memory), and a line-oriented corpus (a
 # multi-MiB log or transcript) is in that piece-count class, chunking into
 # hundreds of thousands of pieces. Error precedence matches the
 # list spelling exactly: a lone-surrogate str raises UnicodeEncodeError

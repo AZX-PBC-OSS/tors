@@ -77,6 +77,50 @@ async def grapheme_bounds_without_blocking_the_loop() -> list[tuple[int, int]]:
 
 assert asyncio.run(grapheme_bounds_without_blocking_the_loop()) == [(0, 1), (1, 2), (2, 3), (3, 5)]
 
+# The word surface's filter=: one closed alias covering the list, iterator,
+# count, and both async twins. "all" keeps every segment, so "one two" there
+# is three spans (the words and the space between them).
+word_filter: tors.WordFilter = "non_whitespace"
+filtered_word_bounds: list[tuple[int, int]] = tors.word_bounds("one two", filter=word_filter)
+assert filtered_word_bounds == [(0, 3), (4, 7)]
+filtered_word_stream: Iterator[tuple[int, int]] = tors.word_bounds_iter(
+    "one two", filter="alphanumeric"
+)
+assert list(filtered_word_stream) == filtered_word_bounds
+unfiltered_word_count: int = tors.word_count("one two")
+assert unfiltered_word_count == len(tors.word_bounds("one two", filter="all")) == 3
+filtered_word_count: int = tors.word_count("one two", filter=word_filter)
+assert filtered_word_count == len(filtered_word_bounds) == 2
+
+
+async def filtered_word_bounds_without_blocking_the_loop() -> list[tuple[int, int]]:
+    return await tors.aio.word_bounds("one two", filter=word_filter)
+
+
+async def filtered_word_count_without_blocking_the_loop() -> int:
+    return await tors.aio.word_count("one two", filter=word_filter)
+
+
+assert asyncio.run(filtered_word_bounds_without_blocking_the_loop()) == filtered_word_bounds
+assert asyncio.run(filtered_word_count_without_blocking_the_loop()) == filtered_word_count
+
+
+def word_filter_spelling(value: tors.WordFilter) -> str:
+    """Exhaustive over the alias: a filter spelling added on one side alone
+    cannot type-check here."""
+    match value:
+        case "all":
+            return "all"
+        case "non_whitespace":
+            return "non_whitespace"
+        case "alphanumeric":
+            return "alphanumeric"
+        case _:
+            assert_never(value)
+
+
+assert word_filter_spelling(word_filter) == "non_whitespace"
+
 hierarchy: list[tuple[int, int]] = tors.chunk_hierarchical(
     "# Title\nIntro paragraph here with some words.\n\n"
     "## Section One\nContent for section one goes here and continues a bit further.\n\n"

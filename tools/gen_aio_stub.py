@@ -203,6 +203,7 @@ def _translate(source: str, wrapped: frozenset[str]) -> tuple[str, int]:
             "SentenceGrounding",
             "ChunkQuality",
             "GroundingReport",
+            "WordFilter",
         ):
             if re.search(rf"\b{type_name}\b", chunk):
                 used_type_names.add(type_name)

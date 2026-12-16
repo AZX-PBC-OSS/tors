@@ -195,8 +195,8 @@ pub enum WordFilter {
     /// categories rather than the `Alphabetic` property. The `Nd`/`Nl`/`No`
     /// numerals (`U+2163` ROMAN NUMERAL FOUR, `U+00B2` SUPERSCRIPT TWO,
     /// `U+00BD` VULGAR FRACTION ONE HALF, `U+2463` CIRCLED DIGIT FOUR) agree
-    /// with Python's answer, and a bare `_`, punctuation, and emoji are
-    /// excluded by both.
+    /// with Python's answer, and a bare `_`, punctuation, and every emoji
+    /// scalar carrying neither property are excluded by both.
     Alphanumeric,
 }
 

@@ -29,6 +29,11 @@ The API contract decisions pinned here (from the spec):
 - ``grapheme_count`` counts extended grapheme clusters (``is_extended=true``
   in the crate, the only spelling anyone means by "grapheme" post-Unicode 11),
   and ``grapheme_bounds`` returns exactly those clusters as spans.
+- ``word_bounds``, ``word_bounds_iter``, and ``word_count`` take a
+  keyword-only ``filter`` (``"all"``, ``"non_whitespace"``,
+  ``"alphanumeric"``): one UAX #29 segmentation, three selections of it, and
+  offsets that always index the original text (the filtered modes leave gaps
+  where a segment was dropped).
 """
 
 from __future__ import annotations
@@ -545,9 +550,8 @@ class TestArgumentContract:
 
 class TestWordBoundsIter:
     """The streaming spelling of ``word_bounds``: a lazy iterator yielding
-    the same ``(start, end)`` sequence, so whole-file segmentation stops paying
-    the list API's O(segments) GIL-held marshalling (measured at 428-497ms at
-    12 MiB). The segmentation runs under one detached pass when the
+    the same ``(start, end)`` sequence without materializing the list of
+    Python tuples. The segmentation runs under one detached pass when the
     iterator is constructed, and each ``__next__`` holds the GIL only for one
     tuple (µs-scale; the band is pinned in tests/test_gil_release.py).
 
@@ -668,7 +672,7 @@ class TestWordCount:
         """The fixed degenerate anchors: empty is 0; ``"Hello, world!"`` is
         five segments (the two words plus the comma, space, and bang,
         ``word_bounds``'s own pinned row); whitespace-only is one segment
-        (WB999 joins Any × Any, so only WB1/WB2 bound the text; the count
+        (WB3d joins the WSegSpace run, so only WB1/WB2 bound the text; the count
         spelling must not silently re-scope "word" to "non-whitespace
         run")."""
         assert word_count("") == 0
@@ -681,3 +685,371 @@ class TestWordCount:
         # realistic sizes, not just table rows.
         slab = ("caf\u00e9 na\u00efve quarter\u0301 sample. " * 400) + "\n\n"
         assert word_count(slab) == len(word_bounds(slab))
+
+
+# The three filter modes, in the order the alias advertises them.
+_WORD_FILTERS = ("all", "non_whitespace", "alphanumeric")
+
+# Arbitrary text for the filter properties: every codepoint class, so the
+# segmentation's own rules decide where each mode's selection falls.
+_WORD_TEXT = st.text(alphabet=st.characters(exclude_categories=("Cn", "Cs")), max_size=48)
+
+# (text, spans kept by "all", by "non_whitespace", by "alphanumeric"), every
+# row derived from the UAX #29 rules cited in the module docstring and the
+# three selections the filter names: "all" is the full partition (WB999 breaks
+# between any two characters except where the WB3-WB16 joining rules apply, so
+# punctuation runs split while letter/numeric runs and WSegSpace runs stay
+# whole), "non_whitespace" drops every segment whose codepoints are all Unicode
+# White_Space, and "alphanumeric" keeps the crate's unicode_words selection
+# (any segment carrying an Alphabetic or Number codepoint, verbatim otherwise).
+_FILTER_CASES: list[
+    tuple[str, list[tuple[int, int]], list[tuple[int, int]], list[tuple[int, int]]]
+] = [
+    # --- empty and whitespace-only: no real word exists, so both filtered
+    # modes are empty while "all" keeps the segment the rules produce ---
+    ("", [], [], []),
+    ("   ", [(0, 3)], [], []),
+    # Every codepoint here is White_Space, but the WSegSpace class (WB3d, the
+    # only joining rule for spaces) covers just U+3000 of them: the VT/FF/NEL
+    # triple is Newline (WB3a/WB3b break on both sides) and NBSP is Other, so
+    # WB999 breaks around every one of them and "all" is seven
+    # one-to-two-codepoint segments while both filtered modes are empty.
+    (
+        "\t\r\n\x0b\x0c\u0085\u00a0\u3000",
+        [(0, 1), (1, 3), (3, 4), (4, 5), (5, 6), (6, 7), (7, 8)],
+        [],
+        [],
+    ),
+    # --- the canonical prose row: five segments, four real words, two words ---
+    (
+        "Hello, world!",
+        [(0, 5), (5, 6), (6, 7), (7, 12), (12, 13)],
+        [(0, 5), (5, 6), (7, 12), (12, 13)],
+        [(0, 5), (7, 12)],
+    ),
+    # --- WB6/WB7 (AHLetter x MidNumLetQ x AHLetter) and WB11/WB12 (Numeric x
+    # (MidNum | MidNumLetQ) x Numeric): the infix keeps the run one word, and
+    # unicode_words keeps it whole because it carries letters/digits ---
+    ("don't", [(0, 5)], [(0, 5)], [(0, 5)]),
+    ("3.14", [(0, 4)], [(0, 4)], [(0, 4)]),
+    ("1,000", [(0, 5)], [(0, 5)], [(0, 5)]),
+    # --- underscore is ExtendNumLet, not a separator: it joins the letters
+    # (WB13a/WB13b), so "foo_bar" is one word that unicode_words keeps, while
+    # a bare underscore run carries no Alphabetic or Number codepoint ---
+    ("foo_bar", [(0, 7)], [(0, 7)], [(0, 7)]),
+    ("_", [(0, 1)], [(0, 1)], []),
+    ("___", [(0, 3)], [(0, 3)], []),
+    # --- a hyphen is not a WB joiner, so "well-known" is three segments and
+    # the alphanumeric mode reports the two words without the hyphen; a
+    # currency sign is Other too, so only its digits are an alphanumeric word ---
+    ("well-known", [(0, 4), (4, 5), (5, 10)], [(0, 4), (4, 5), (5, 10)], [(0, 4), (5, 10)]),
+    ("$100", [(0, 1), (1, 4)], [(0, 1), (1, 4)], [(1, 4)]),
+    (
+        "... - \u2014",
+        [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7)],
+        [(0, 1), (1, 2), (2, 3), (4, 5), (6, 7)],
+        [],
+    ),
+    # --- WB4 keeps a combining mark with its base, so "e" + ACUTE is one word
+    # (alphanumeric included, through the base letter), a mark with no base is
+    # its own non-whitespace segment that no alphabetic run claims, and a mark
+    # anchored to a space rides inside that whitespace segment: the space
+    # segment survives "non_whitespace" because the mark is not White_Space,
+    # and no mode reports the space alone ---
+    ("e" + _COMBINING_ACUTE, [(0, 2)], [(0, 2)], [(0, 2)]),
+    (_COMBINING_ACUTE, [(0, 1)], [(0, 1)], []),
+    (" " + _COMBINING_ACUTE, [(0, 2)], [(0, 2)], []),
+    # --- Other_Alphabetic marks are Alphabetic without being letters, so they
+    # are alphanumeric words here and not to Python's str.isalnum() ---
+    ("\u0345", [(0, 1)], [(0, 1)], [(0, 1)]),
+    ("\u05b0", [(0, 1)], [(0, 1)], [(0, 1)]),
+    ("\u093e", [(0, 1)], [(0, 1)], [(0, 1)]),
+    (" \u0345", [(0, 2)], [(0, 2)], [(0, 2)]),
+    # --- emoji sequences are one segment each (WB3c keeps the ZWJ sequence,
+    # WB15/WB16 pair the regional indicators) and carry no Alphabetic or
+    # Number codepoint, so they are real words but not alphanumeric words.
+    # A keycap sequence contains a digit, so it is; U+24C2 CIRCLED LATIN
+    # CAPITAL LETTER M has emoji presentation but is Alphabetic (and ALetter)
+    # in Unicode 18.0.0, so it is a word in both senses.
+    (_WOMAN + _ZWJ + _MICROSCOPE, [(0, 3)], [(0, 3)], []),
+    (_RI_U + _RI_S, [(0, 2)], [(0, 2)], []),
+    ("1" + _VS16 + _KEYCAP, [(0, 3)], [(0, 3)], [(0, 3)]),
+    ("\u24c2", [(0, 1)], [(0, 1)], [(0, 1)]),
+    # --- Number covers Nd, Nl, and No, so all five numerals are alphanumeric
+    # words while the four WSegSpace gaps are not ---
+    (
+        "\u00b2 \u00bd \u2163 \u2463 \u0663",
+        [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9)],
+        [(0, 1), (2, 3), (4, 5), (6, 7), (8, 9)],
+        [(0, 1), (2, 3), (4, 5), (6, 7), (8, 9)],
+    ),
+    # --- CJK ideographs, Hiragana, Katakana, and Hangul are letters, so the
+    # alphanumeric mode keeps every one of them; U+3164 HANGUL FILLER is
+    # Alphabetic (and ALetter), so it joins the preceding syllable, and
+    # Katakana joins through WB13 while Hiragana (no joining rule) splits per
+    # codepoint ---
+    (
+        "\u6f22\u5b57 \u304b\u306a \u30ab\u30ca \ud55c\uae00\u3164",
+        [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 8), (8, 9), (9, 12)],
+        [(0, 1), (1, 2), (3, 4), (4, 5), (6, 8), (9, 12)],
+        [(0, 1), (1, 2), (3, 4), (4, 5), (6, 8), (9, 12)],
+    ),
+    # --- the ASCII information separators are not White_Space, so
+    # "non_whitespace" keeps all four while Python's str.isspace() would drop
+    # them; WB999 breaks between them, so each is its own segment ---
+    ("\x1c\x1d\x1e\x1f", [(0, 1), (1, 2), (2, 3), (3, 4)], [(0, 1), (1, 2), (2, 3), (3, 4)], []),
+    # --- ZWSP, BOM, and the soft hyphen are not White_Space: each is a
+    # non-whitespace segment of its own and none is alphanumeric ---
+    ("\u200b", [(0, 1)], [(0, 1)], []),
+    ("\ufeff", [(0, 1)], [(0, 1)], []),
+    ("\u00ad", [(0, 1)], [(0, 1)], []),
+    # --- UCD 18.0.0 pins: Alphabetic scalars that the UCD 16.0.0 tables of the
+    # MSRV toolchain would refuse (see segmentation_impl's Rust pin) ---
+    ("\u0558", [(0, 1)], [(0, 1)], [(0, 1)]),
+    ("\u088f", [(0, 1)], [(0, 1)], [(0, 1)]),
+    # --- mixed offsets: the emoji is one codepoint-resolved segment, the
+    # double-space runs are single WSegSpace segments, and the alphanumeric
+    # mode keeps exactly the three word-shaped spans with their original
+    # offsets ---
+    (
+        "\U0001f469\u200d\U0001f52c  --  caf\u00e9 \u00b2 \u200b foo_bar",
+        [
+            (0, 3),
+            (3, 5),
+            (5, 6),
+            (6, 7),
+            (7, 9),
+            (9, 13),
+            (13, 14),
+            (14, 15),
+            (15, 16),
+            (16, 17),
+            (17, 18),
+            (18, 25),
+        ],
+        [(0, 3), (5, 6), (6, 7), (9, 13), (14, 15), (16, 17), (18, 25)],
+        [(9, 13), (14, 15), (18, 25)],
+    ),
+]
+
+_FILTER_CASE_IDS = [
+    f"{text[:12]!a}" if len(text) <= 12 else f"{text[:6]!a}...{len(text)}"
+    for text, _, _, _ in _FILTER_CASES
+]
+
+# The sync entry points that take `filter=`, by Python name for parametrize ids.
+_FILTER_FUNCTIONS = {
+    "word_bounds": word_bounds,
+    "word_bounds_iter": word_bounds_iter,
+    "word_count": word_count,
+}
+
+
+def _is_white_space(char: str) -> bool:
+    """The Unicode ``White_Space`` property, the predicate Rust's
+    ``char::is_whitespace`` answers: Python's ``str.isspace`` minus the four
+    ASCII information separators (``U+001C..=U+001F``), which CPython counts
+    as space and Unicode does not."""
+    return char.isspace() and char not in "\x1c\x1d\x1e\x1f"
+
+
+class TestWordFilterSemantics:
+    @pytest.mark.parametrize(
+        ("text", "spans", "non_whitespace", "alphanumeric"),
+        _FILTER_CASES,
+        ids=_FILTER_CASE_IDS,
+    )
+    def test_each_filter_selects_its_documented_spans(
+        self,
+        text: str,
+        spans: list[tuple[int, int]],
+        non_whitespace: list[tuple[int, int]],
+        alphanumeric: list[tuple[int, int]],
+    ) -> None:
+        """Every hand-derived row: the three selections and the count spelling
+        must agree with the UAX #29 rules plus the mode's rule above, at the
+        original text's offsets. Derived from the rules rather than from the
+        implementation, so a crate or table change that moves a selection
+        becomes visible here instead of shipping silently."""
+        expected = {
+            "all": spans,
+            "non_whitespace": non_whitespace,
+            "alphanumeric": alphanumeric,
+        }
+        for mode, kept in expected.items():
+            assert word_bounds(text, filter=mode) == kept, f"{mode} spans for {text!a}"
+            assert word_count(text, filter=mode) == len(kept), f"{mode} count for {text!a}"
+            assert list(word_bounds_iter(text, filter=mode)) == kept, f"{mode} stream for {text!a}"
+
+    def test_the_default_is_the_all_filter(self) -> None:
+        text = "Hello, world!"
+        assert word_bounds(text, filter="all") == word_bounds(text)
+        assert word_count(text, filter="all") == word_count(text)
+        assert list(word_bounds_iter(text, filter="all")) == list(word_bounds_iter(text))
+
+    def test_every_kept_span_slices_the_mode_its_rule_promises(self) -> None:
+        """The spans are the selection, not just a count: ``non_whitespace``
+        equals the ``White_Space`` complement of the full partition, its
+        ``alphanumeric`` subset keeps exactly the four word-shaped slices
+        derived from the rules (``str.isalnum`` is not the oracle: it denies
+        the Other_Alphabetic marks this mode keeps), and the dropped segments
+        are the ones their mode's rule refuses. The ZWSP after "cat" is not a
+        WB4 joiner (its Word_Break class is Other), so it splits into its own
+        segment, and the bare underscore is ExtendNumLet without a letter of
+        its own, so neither is an alphanumeric word."""
+        text = "  \u00b2 cat\u200b _ 3.14 \u05b0 \U0001f469\u200d\U0001f52c \x1c"
+        all_spans = word_bounds(text)
+        non_whitespace = word_bounds(text, filter="non_whitespace")
+        alphanumeric = word_bounds(text, filter="alphanumeric")
+        assert non_whitespace == [
+            span for span in all_spans if any(not _is_white_space(c) for c in text[slice(*span)])
+        ]
+        assert all(span in non_whitespace for span in alphanumeric)
+        assert [text[a:b] for a, b in alphanumeric] == ["\u00b2", "cat", "3.14", " \u05b0"]
+
+
+class TestWordFilterProperties:
+    """The filter contract's structural invariants over arbitrary text: the
+    three spellings of each filter agree, the selections nest, the filtered
+    spans stay ordered and in range, and ``non_whitespace`` is exactly the
+    ``White_Space`` complement of the full partition."""
+
+    @given(_WORD_TEXT)
+    @settings(max_examples=300)
+    def test_the_list_iterator_and_count_spellings_agree_for_every_filter(
+        self, text: str
+    ) -> None:
+        for mode in _WORD_FILTERS:
+            spans = word_bounds(text, filter=mode)
+            assert word_count(text, filter=mode) == len(spans)
+            assert list(word_bounds_iter(text, filter=mode)) == spans
+
+    @given(_WORD_TEXT)
+    @settings(max_examples=300)
+    def test_omitting_the_filter_is_all_for_every_spelling(self, text: str) -> None:
+        assert word_bounds(text) == word_bounds(text, filter="all")
+        assert word_count(text) == word_count(text, filter="all")
+        assert list(word_bounds_iter(text)) == list(word_bounds_iter(text, filter="all"))
+
+    @given(_WORD_TEXT)
+    @settings(max_examples=300)
+    def test_the_filtered_modes_are_ordered_subsequences_of_all(self, text: str) -> None:
+        """``alphanumeric`` is contained in ``non_whitespace``, which is
+        contained in ``all``, at the same offsets and in the same order: a
+        filtered span can never be re-based onto trimmed content."""
+        everything = word_bounds(text)
+        non_whitespace = word_bounds(text, filter="non_whitespace")
+        alphanumeric = word_bounds(text, filter="alphanumeric")
+        positions = {span: index for index, span in enumerate(everything)}
+        assert [positions[span] for span in non_whitespace] == sorted(
+            positions[span] for span in non_whitespace
+        )
+        assert all(span in positions for span in non_whitespace)
+        non_whitespace_positions = {positions[span] for span in non_whitespace}
+        assert all(positions[span] in non_whitespace_positions for span in alphanumeric)
+
+    @given(_WORD_TEXT)
+    @settings(max_examples=300)
+    def test_filtered_spans_are_non_empty_monotonic_and_in_range(self, text: str) -> None:
+        """Every mode's spans are non-empty, strictly increasing, mutually
+        non-overlapping, and inside ``[0, len(text))``; ``all`` also covers
+        the whole text contiguously, while the filtered modes may leave
+        gaps."""
+        for mode in _WORD_FILTERS:
+            spans = word_bounds(text, filter=mode)
+            assert all(0 <= start < end <= len(text) for start, end in spans)
+            assert all(spans[i][1] <= spans[i + 1][0] for i in range(len(spans) - 1))
+        everything = word_bounds(text)
+        assert "".join(text[start:end] for start, end in everything) == text
+
+    @given(_WORD_TEXT)
+    @settings(max_examples=300)
+    def test_non_whitespace_is_exactly_the_white_space_complement(self, text: str) -> None:
+        """The rule is the Unicode ``White_Space`` property, not Python's
+        ``str.isspace``: a segment survives exactly when one of its codepoints
+        is not White_Space, so the four ASCII information separators (space to
+        CPython, not to Unicode) survive, and a whitespace segment carrying a
+        combining mark survives through the mark."""
+        kept = [
+            span
+            for span in word_bounds(text)
+            if any(not _is_white_space(char) for char in text[slice(*span)])
+        ]
+        assert word_bounds(text, filter="non_whitespace") == kept
+
+
+class TestWordBoundsMarshalling:
+    """The list API marshals through the shared chunked helper, whose yield
+    checkpoints land every 4096 items: the three sizes here pin both sides of
+    that boundary (exactly one chunk, one item past it, and two chunks plus
+    one) for every filter, and pin that each returned tuple is untracked by
+    the cyclic GC, which is what keeps millions of atomic two-tuples out of
+    the collector's queue."""
+
+    @pytest.mark.parametrize("segments", [4096, 4097, 8193])
+    @pytest.mark.parametrize("mode", _WORD_FILTERS)
+    def test_the_list_survives_the_chunk_boundaries_with_untracked_spans(
+        self, segments: int, mode: str
+    ) -> None:
+        if mode == "alphanumeric":
+            text = " ".join(["a"] * segments)
+            expected = [(2 * index, 2 * index + 1) for index in range(segments)]
+        else:
+            # Punctuation splits per codepoint and survives both wider modes,
+            # so their retained counts land exactly on each chunk boundary.
+            text = "." * segments
+            expected = [(index, index + 1) for index in range(segments)]
+        spans = word_bounds(text, filter=mode)
+        assert spans == expected
+        assert word_count(text, filter=mode) == len(expected)
+        assert list(word_bounds_iter(text, filter=mode)) == expected
+        tracked = [span for span in spans if gc.is_tracked(span)]
+        assert not tracked, f"{len(tracked)} spans stayed tracked by the cyclic GC"
+
+
+class TestWordFilterArgumentContract:
+    """``filter=`` is keyword-only and fail-closed: a non-``str`` is a
+    ``TypeError``, a lone surrogate is the pyo3 strict-UTF-8
+    ``UnicodeEncodeError``, and an unknown name is a ``ValueError`` naming the
+    accepted set. ``text`` is checked before ``filter``, so a caller passing
+    both a surrogate text and an unknown filter sees the text error on all
+    three sync entry points."""
+
+    @pytest.mark.parametrize("fn_name", sorted(_FILTER_FUNCTIONS))
+    @pytest.mark.parametrize(
+        "not_str",
+        [None, 1, True, b"all", bytearray(b"all")],
+        ids=["none", "int", "bool", "bytes", "bytearray"],
+    )
+    def test_non_str_filter_values_raise_type_error(self, fn_name: str, not_str: object) -> None:
+        fn = _FILTER_FUNCTIONS[fn_name]
+        with pytest.raises(TypeError):
+            # The wrong filter type is the behaviour under test.
+            fn("one two", filter=not_str)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("fn_name", sorted(_FILTER_FUNCTIONS))
+    def test_the_filter_is_keyword_only(self, fn_name: str) -> None:
+        fn = _FILTER_FUNCTIONS[fn_name]
+        with pytest.raises(TypeError):
+            fn("one two", "all")  # type: ignore[call-arg]
+
+    @pytest.mark.parametrize("fn_name", sorted(_FILTER_FUNCTIONS))
+    def test_unknown_filter_names_raise_the_advertised_set(self, fn_name: str) -> None:
+        fn = _FILTER_FUNCTIONS[fn_name]
+        with pytest.raises(ValueError) as exc_info:
+            fn("one two", filter="words")
+        assert str(exc_info.value) == (
+            "filter must be one of ('all', 'non_whitespace', 'alphanumeric'), not \"words\""
+        )
+
+    @pytest.mark.parametrize("fn_name", sorted(_FILTER_FUNCTIONS))
+    def test_lone_surrogate_filter_values_are_refused(self, fn_name: str) -> None:
+        fn = _FILTER_FUNCTIONS[fn_name]
+        with pytest.raises(UnicodeEncodeError, match="surrogates not allowed"):
+            fn("one two", filter="ok\ud800ok")
+
+    @pytest.mark.parametrize("fn_name", sorted(_FILTER_FUNCTIONS))
+    def test_a_surrogate_text_outranks_an_unknown_filter(self, fn_name: str) -> None:
+        fn = _FILTER_FUNCTIONS[fn_name]
+        with pytest.raises(UnicodeEncodeError, match="surrogates not allowed"):
+            fn("ok\ud800ok", filter="words")
