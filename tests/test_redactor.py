@@ -1218,6 +1218,92 @@ def test_a_strict_auth_prefix_allowlist_does_not_exempt_later_list_elements(
     assert redactor.find_spans(expected) == []
 
 
+@pytest.mark.parametrize(
+    ("spec", "text", "prefix", "expected", "spans"),
+    [
+        (
+            "log:auth_headers_strict",
+            'Authorization: CustomScheme pub-a"x,SECRETM7RK"z, tail',
+            "CustomScheme pub",
+            'Authorization: CustomScheme pub-a"x,***, ***',
+            [(36, 48), (50, 54)],
+        ),
+        (
+            "log:all",
+            'Authorization: CustomScheme pub-a"x,SECRETM7RK"z, tail',
+            "CustomScheme pub",
+            'Authorization: CustomScheme pub-a"x,***, ***',
+            [(36, 48), (50, 54)],
+        ),
+        (
+            "log:auth_headers_strict",
+            r'Authorization: CustomScheme pub-a\"x,SECRETM7RK\"z, tail',
+            "CustomScheme pub",
+            r'Authorization: CustomScheme pub-a\"x,***, ***',
+            [(37, 50), (52, 56)],
+        ),
+        (
+            "log:all",
+            r'Authorization: CustomScheme pub-a\"x,SECRETM7RK\"z, tail',
+            "CustomScheme pub",
+            r'Authorization: CustomScheme pub-a\"x,***, ***',
+            [(37, 50), (52, 56)],
+        ),
+        (
+            "log:api_key_headers",
+            r'x-api-key: pub-a\"x,SECRETM7RK\"z, tail',
+            "pub",
+            r'x-api-key: pub-a\"x,***, ***',
+            [(20, 33), (35, 39)],
+        ),
+        (
+            "log:all",
+            r'x-api-key: pub-a\"x,SECRETM7RK\"z, tail',
+            "pub",
+            r'x-api-key: pub-a\"x,***, ***',
+            [(20, 33), (35, 39)],
+        ),
+    ],
+    ids=[
+        "strict-glued-literal-quote",
+        "all-glued-literal-quote",
+        "strict-glued-escaped-quote",
+        "all-glued-escaped-quote",
+        "api-key-escaped-quote",
+        "all-api-key-escaped-quote",
+    ],
+)
+def test_a_prefix_exempt_list_splits_every_separator_the_walk_crossed(
+    spec: str,
+    text: str,
+    prefix: str,
+    expected: str,
+    spans: list[tuple[int, int]],
+) -> None:
+    plain = tors.CompiledRedactor([tors.Rule.builtin("auth", spec)])
+    assert "SECRETM7RK" not in plain.scrub(text)
+
+    exempting = tors.CompiledRedactor(
+        [tors.Rule.builtin("auth", spec, allow_prefixes=[prefix])]
+    )
+    reported = [
+        {"start": start, "end": end, "rule": "auth", "label": "auth"}
+        for start, end in spans
+    ]
+
+    assert exempting.scrub(text) == expected
+    assert "SECRETM7RK" not in exempting.scrub(text)
+    assert exempting.find_spans(text) == reported
+    assert exempting.scrub_report(text) == {
+        "text": expected,
+        "counts": {"auth": len(spans)},
+        "spans": reported,
+    }
+    assert exempting.scrub(expected) == expected
+    assert exempting.contains(expected) is False
+    assert exempting.find_spans(expected) == []
+
+
 @pytest.mark.parametrize("spec", ["log:auth_headers_strict", "log:all"])
 @pytest.mark.parametrize(
     "text",
@@ -1257,6 +1343,120 @@ def test_a_strict_auth_param_list_preserves_trailing_logfmt(spec: str, text: str
     }
     assert redactor.scrub(expected) == expected
     assert redactor.find_spans(expected) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_strict", "expected_all"),
+    [
+        (
+            'Authorization: CustomScheme id=1, "ZK9SECRETZK9"',
+            "Authorization: ***",
+            "Authorization: ***",
+        ),
+        (
+            'Authorization: Signature keyId="abc", "ZK9SECRETZK9"',
+            "Authorization: ***",
+            "Authorization: ***",
+        ),
+        (
+            'Authorization: CustomScheme id="abc", ) ZK9SECRETZK9',
+            "Authorization: ***",
+            "Authorization: ***",
+        ),
+        (
+            'authorization=CustomScheme id=1, "ZK9SECRETZK9"',
+            "authorization=***",
+            "authorization=***",
+        ),
+        (
+            r'Authorization: CustomScheme id=1, \"ZK9SECRETZK9\"',
+            "Authorization: ***",
+            "Authorization: ***",
+        ),
+        (
+            r'Authorization: CustomScheme id=1, \\" ZK9SECRETZK9"',
+            "Authorization: ***",
+            "Authorization: ***",
+        ),
+        (
+            "Authorization: CustomScheme id=1, &ZK9SECRETZK9",
+            "Authorization: ***",
+            "Authorization: ***",
+        ),
+        (
+            "Authorization: CustomScheme id=1,) ZK9SECRETZK9",
+            "Authorization: ***",
+            "Authorization: ***",
+        ),
+        (
+            'Authorization: CustomScheme id=1," ZK9SECRETZK9"',
+            "Authorization: ***",
+            "Authorization: ***",
+        ),
+        (
+            "Authorization: CustomScheme id=1,; ZK9SECRETZK9",
+            "Authorization: ***",
+            "Authorization: ***",
+        ),
+        (
+            "Authorization: CustomScheme id=1, \u00a0ZK9SECRETZK9",
+            "Authorization: ***",
+            "Authorization: ***",
+        ),
+        (
+            'Authorization: CustomScheme id=1, , "ZK9SECRETZK9"',
+            "Authorization: ***",
+            "Authorization: ***",
+        ),
+        (
+            "authorization=CustomScheme id=1, &next=1",
+            "authorization=***, &next=1",
+            "authorization=***, &next=1",
+        ),
+        (
+            "Authorization: CustomScheme id=1, Cookie: sid=1",
+            "Authorization: ***, Cookie: sid=1",
+            "Authorization: ***, Cookie: ***",
+        ),
+        (
+            "Authorization: CustomScheme id=1, |Cookie: sid=1",
+            "Authorization: ***, |Cookie: sid=1",
+            "Authorization: ***, |Cookie: ***",
+        ),
+    ],
+    ids=[
+        "quoted-secret-after-param",
+        "signature-quoted-secret-after-param",
+        "closer-secret-after-param",
+        "query-quoted-secret-after-param",
+        "escaped-quote-secret-after-param",
+        "escaped-backslash-quote-secret-after-param",
+        "colon-amp-secret-after-param",
+        "compact-closer-secret-after-param",
+        "compact-quote-secret-after-param",
+        "compact-semicolon-secret-after-param",
+        "nbsp-secret-after-param",
+        "empty-comma-quoted-secret-after-param",
+        "query-amp-preserved",
+        "cookie-anchor-preserved",
+        "pipe-cookie-anchor-preserved",
+    ],
+)
+def test_a_strict_auth_param_list_fails_closed_on_malformed_comma_tails(
+    text: str, expected_strict: str, expected_all: str
+) -> None:
+    for spec, expected in (
+        ("log:auth_headers_strict", expected_strict),
+        ("log:all", expected_all),
+    ):
+        redactor = tors.CompiledRedactor([tors.Rule.builtin("auth", spec)])
+        report = redactor.scrub_report(text)
+        assert report["text"] == expected
+        assert redactor.scrub(text) == expected
+        assert report["spans"] == redactor.find_spans(text)
+        assert report["counts"] == {"auth": len(report["spans"])}
+        assert redactor.scrub(expected) == expected
+        assert redactor.find_spans(expected) == []
 
 
 @pytest.mark.parametrize("spec", ["log:auth_headers_strict", "log:all"])
@@ -1385,7 +1585,7 @@ def test_frame_led_credentials_stay_atomic_under_a_matching_prefix_allowlist(
         (
             r'Authorization: CustomScheme public-\"a,b\", secret',
             "CustomScheme public-",
-            r'Authorization: CustomScheme public-\"a,b\", ***',
+            r'Authorization: CustomScheme public-\"a,***, ***',
         ),
         (
             'Authorization: CustomScheme public-"a,b, secret',

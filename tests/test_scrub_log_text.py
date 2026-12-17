@@ -2987,6 +2987,119 @@ class TestAuthHeadersStrict:
         assert reference_scrub_log_text(expected, AUTH_STRICT) == expected
 
     @pytest.mark.parametrize(
+        ("text", "expected_strict", "expected_all"),
+        [
+            (
+                'Authorization: CustomScheme id=1, "ZK9SECRETZK9"',
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: Signature keyId="abc", "ZK9SECRETZK9"',
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: CustomScheme id="abc", ) ZK9SECRETZK9',
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                'authorization=CustomScheme id=1, "ZK9SECRETZK9"',
+                "authorization=***",
+                "authorization=***",
+            ),
+            (
+                r'Authorization: CustomScheme id=1, \"ZK9SECRETZK9\"',
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                r'Authorization: CustomScheme id=1, \\" ZK9SECRETZK9"',
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme id=1, &ZK9SECRETZK9",
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme id=1,) ZK9SECRETZK9",
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: CustomScheme id=1," ZK9SECRETZK9"',
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme id=1,; ZK9SECRETZK9",
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme id=1, \u00a0ZK9SECRETZK9",
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: CustomScheme id=1, , "ZK9SECRETZK9"',
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            # Clean boundaries after a parsed parameter prefix stay intact.
+            (
+                "authorization=CustomScheme id=1, &next=1",
+                "authorization=***, &next=1",
+                "authorization=***, &next=1",
+            ),
+            (
+                "Authorization: CustomScheme id=1, Cookie: sid=1",
+                "Authorization: ***, Cookie: sid=1",
+                "Authorization: ***, Cookie: ***",
+            ),
+            (
+                "Authorization: CustomScheme id=1, |Cookie: sid=1",
+                "Authorization: ***, |Cookie: sid=1",
+                "Authorization: ***, |Cookie: ***",
+            ),
+            (
+                "Authorization: CustomScheme id=1, -----BEGIN RSA PRIVATE KEY-----\nMIIB",
+                "Authorization: ***, -----BEGIN RSA PRIVATE KEY-----\nMIIB",
+                "Authorization: ***, ***",
+            ),
+            (
+                r"Authorization: CustomScheme id=1, \nNext: val",
+                r"Authorization: ***, \nNext: val",
+                r"Authorization: ***, \nNext: val",
+            ),
+            (
+                "Authorization: CustomScheme k2=v2, secret request_id=abc",
+                "Authorization: *** request_id=abc",
+                "Authorization: *** request_id=abc",
+            ),
+            (
+                "Authorization: CustomScheme k2=v2, abc== request_id=abc",
+                "Authorization: *** request_id=abc",
+                "Authorization: *** request_id=abc",
+            ),
+        ],
+    )
+    def test_unknown_scheme_param_lists_fail_closed_on_malformed_comma_tails(
+        self, text: str, expected_strict: str, expected_all: str
+    ) -> None:
+        for rules, expected in (
+            (AUTH_STRICT, expected_strict),
+            (LOG_RULES_ALL, expected_all),
+        ):
+            assert scrub_log_text(text, rules) == expected, (rules, text)
+            assert reference_scrub_log_text(text, rules) == expected, (rules, text)
+            assert scrub_log_text(expected, rules) == expected, (rules, expected)
+            assert reference_scrub_log_text(expected, rules) == expected, (rules, expected)
+
+    @pytest.mark.parametrize(
         ("text", "expected"),
         [
             # The unknown-scheme scan excludes the quote and `&` bytes that

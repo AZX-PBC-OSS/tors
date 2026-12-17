@@ -2172,6 +2172,36 @@ def _auth_param_quote_frame(text: str, i: int) -> tuple[tuple[str, str], int] | 
     return None
 
 
+def _can_hand_back_auth_param_tail(text: str, i: int, stop_at_amp: bool) -> bool:
+    """Whether the outer unknown-scheme walk can safely take over at `i` after
+    a `,` inside an `#auth-param` list. Only clean stop boundaries and ordinary
+    non-parameter or `token68`-padding tokens may be handed back; framing
+    punctuation, non-boundary backslashes (including `\\"`/`\\'`), and non-HWS
+    whitespace stay in the parameter parser and fail closed."""
+    if i >= len(text):
+        return False
+    ch = text[i]
+    if (
+        _is_strict_anchor_at(text, i)
+        or (ch != "," and _is_strict_anchor_separator_at(text, i))
+        or (stop_at_amp and ch == "&")
+    ):
+        return True
+    if ch == "\\":
+        nxt = text[i + 1] if i + 1 < len(text) else ""
+        if nxt in ("n", "r"):
+            return True
+        if nxt == "t":
+            return _is_strict_anchor_at(text, i + 2)
+        return False
+    if ch in "&;,)]}>\"'" or ch.isspace():
+        return False
+    return (
+        _is_glued_eq_padding_before_hspace(text, i)
+        or _classify_auth_param_start(text, i)[0] == "not_param"
+    )
+
+
 def _auth_param_list_end_detailed(
     text: str,
     start: int,
@@ -2181,28 +2211,28 @@ def _auth_param_list_end_detailed(
     """The end of the comma-separated `#auth-param` list at `start`, plus
     whether the list carried a comma, a quoted parameter value, or a
     fail-closed malformed/colliding parameter value. An unknown-scheme caller
-    disables the non-parameter fail-closed arm so its strict walk can resume
-    at the last completed value boundary and classify an anchor, padding-shaped
-    token, or non-parameter itself."""
+    allows clean boundaries and ordinary non-parameter or `token68`-padding
+    elements accepted by `_can_hand_back_auth_param_tail` to return the last
+    completed value boundary so its strict walk can resume at the comma;
+    anything else after `,` stays here and fails closed."""
     n = len(text)
     i = start
     last_value_end = start
     after_comma = False
     saw_comma_or_quote = False
     while True:
-        if after_comma and not fail_closed_on_non_param and (
-            _is_strict_anchor_at(text, i)
-            or _is_glued_eq_padding_before_hspace(text, i)
-            or _classify_auth_param_start(text, i)[0] == "not_param"
+        if (
+            after_comma
+            and not fail_closed_on_non_param
+            and _can_hand_back_auth_param_tail(text, i, stop_at_amp)
         ):
-            # The outer strict walk owns this boundary classification. Resume
-            # at its comma rather than consuming a padding-shaped element or
-            # recognized anchor as another parameter.
+            # The outer strict walk owns this clean boundary or non-parameter
+            # element. Resume at its comma rather than consuming it here.
             return (last_value_end, saw_comma_or_quote)
         if i >= n or not _is_ascii_alnum(text[i]):
             return (
                 _auth_bare_fail_closed_end(text, i, stop_at_amp)
-                if after_comma and fail_closed_on_non_param
+                if after_comma
                 else last_value_end,
                 saw_comma_or_quote,
             )
@@ -2214,7 +2244,7 @@ def _auth_param_list_end_detailed(
         if i >= n or text[i] != "=":
             return (
                 _auth_bare_fail_closed_end(text, i, stop_at_amp)
-                if after_comma and fail_closed_on_non_param
+                if after_comma
                 else last_value_end,
                 saw_comma_or_quote,
             )
@@ -2224,7 +2254,7 @@ def _auth_param_list_end_detailed(
         if i >= n:
             return (
                 _auth_bare_fail_closed_end(text, i, stop_at_amp)
-                if after_comma and fail_closed_on_non_param
+                if after_comma
                 else last_value_end,
                 saw_comma_or_quote,
             )
@@ -3063,9 +3093,11 @@ def _strict_opaque_value(
 
     A quoted frame masks whole up to its closer and fails closed to the
     line/record end when the closer never arrives. A bare value walks the
-    RFC 9110 comma-OWS list and masks from its first byte to the value's end.
-    Both arms skip an empty or whitespace-only value, and both leave an
-    already-masked `***` and a `scrub_secrets` correlation token verbatim."""
+    RFC 9110 comma-OWS list and masks from its first byte to the earliest
+    record boundary, recognized anchor, or comma-OWS-introduced nonempty
+    `name=value` field (left outside for the logfmt lane). Both arms skip an
+    empty or whitespace-only value, and both leave an already-masked `***` and
+    a `scrub_secrets` correlation token verbatim."""
     kind, quote = frame
     if kind == "bare":
         return _strict_comma_ows_list_value(text, value_start, quote == "=")
@@ -3080,8 +3112,10 @@ def _strict_opaque_value(
 #: ends the value only when followed by a record tail or recognized anchor;
 #: otherwise it is value content); `comma_ows_list` is the scheme-less
 #: fail-closed value's rule (a comma followed by RFC 9110 OWS continues the
-#: credential into the next list element); `unknown_scheme_ows_list` also treats
-#: a following `#auth-param` element as the unknown scheme's own credential.
+#: credential into the next list element, except before a nonempty `name=value`
+#: field, a closer/quote terminator, or a recognized anchor);
+#: `unknown_scheme_ows_list` also treats a following `#auth-param` element as
+#: the unknown scheme's own credential.
 _STRICT_COMMA_RECORD_TAIL = "record_tail"
 _STRICT_COMMA_OWS_LIST = "comma_ows_list"
 _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST = "unknown_scheme_ows_list"
@@ -3320,7 +3354,6 @@ def _strict_value_end_scan(
                 if (
                     comma_mode == _STRICT_COMMA_UNKNOWN_SCHEME_OWS_LIST
                     and not _is_glued_eq_padding_before_hspace(text, nxt)
-                    and not _is_strict_anchor_at(text, nxt)
                 ):
                     # A comma-introduced `#auth-param` belongs to the unknown
                     # scheme's credential, so the parameter-list parser owns the
