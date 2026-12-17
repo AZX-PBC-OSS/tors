@@ -1949,11 +1949,62 @@
         {"kind": "url", "name": "link", "schemes": ["file", "https"]}
       ],
       "text": "file:///etc/passwd https:///etc/passwd file:// file://?x=1 file:///",
-      "scrub": "*** https:///etc/passwd file:// file://?x=1 file:///",
+      "scrub": "*** *** file:// *** file:///",
       "spans": [
-        {"start": 0, "end": 18, "rule": "link", "label": "link"}
+        {"start": 0, "end": 18, "rule": "link", "label": "link"},
+        {"start": 19, "end": 38, "rule": "link", "label": "link"},
+        {"start": 47, "end": 58, "rule": "link", "label": "link"}
       ],
-      "report_counts": {"link": 1}
+      "report_counts": {"link": 3}
+    },
+    {
+      "name": "url-redacts-rejected-authorities-with-components-and-never-exempts",
+      "rules": [
+        {"kind": "url", "name": "link", "allow_hosts": ["example.com", "::1"]}
+      ],
+      "text": "https://a..b/?token=SECRET123 https://.example.com/?token=SECRET123 https://[:::]/?token=SECRET123 https:///?token=SECRET123 https://?token=SECRET123",
+      "scrub": "*** *** *** *** ***",
+      "contains": true,
+      "spans": [
+        {"start": 0, "end": 29, "rule": "link", "label": "link"},
+        {"start": 30, "end": 67, "rule": "link", "label": "link"},
+        {"start": 68, "end": 98, "rule": "link", "label": "link"},
+        {"start": 99, "end": 124, "rule": "link", "label": "link"},
+        {"start": 125, "end": 149, "rule": "link", "label": "link"}
+      ],
+      "report_counts": {"link": 5}
+    },
+    {
+      "name": "url-spares-bare-rejected-authorities-and-prose",
+      "rules": [
+        {"kind": "url", "name": "link"}
+      ],
+      "text": "https:// https://. https://, next https://) https://.invalid https://[:::] https:/// https://?",
+      "scrub": "https:// https://. https://, next https://) https://.invalid https://[:::] https:/// https://?",
+      "contains": false,
+      "spans": [],
+      "report_counts": {}
+    },
+    {
+      "name": "url-folded-ascii-printable-redacts-idn-hosts-with-components",
+      "rules": [
+        {"kind": "url", "name": "link"}
+      ],
+      "text": "https://ü.example/x?token=SECRET123 https://shop.ü.example/x?token=SECRET123 https://例え.jp/reset?token=SECRET123 https://例え.jp",
+      "scrub": "https://ü.example/x?token=SECRET123 ***.ü.example/x?token=SECRET123 https://例え.jp/reset?token=SECRET123 https://例え.jp",
+      "contains": true,
+      "spans": [
+        {"start": 36, "end": 48, "rule": "link", "label": "link"}
+      ],
+      "report_counts": {"link": 1},
+      "fold_mode": "ascii_printable",
+      "scrub_folded": "*** *** *** https://例え.jp",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 0, "end": 35, "rule": "link", "label": "link"},
+        {"start": 36, "end": 76, "rule": "link", "label": "link"},
+        {"start": 77, "end": 112, "rule": "link", "label": "link"}
+      ]
     },
     {
       "name": "url-configured-schemes-only",

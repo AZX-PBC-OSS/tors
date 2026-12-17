@@ -493,15 +493,21 @@ names the hosts whose tokens stay in the clear: an exact hostname, an IPv4 or
 IPv6 address, or a `*.domain` wildcard matching one or more subdomain labels
 but never the bare domain. The boundaries are fixed: a URL carrying userinfo
 is never exempt, a folded scan judges the host on the original text, a
-percent-encoded host or empty port fails closed, and an exemption covers the
-whole matched token, embedded URLs included. Because the scanner is RFC 3986
-ASCII-only, an unescaped non-ASCII IRI such as
+non-canonical or rejected authority with a component or non-framing residue or
+an empty port fails closed, and an exemption covers the whole matched token,
+embedded URLs included. The scanner stops at `\` rather than decoding JSON
+escapes (so `\/`-escaped URLs are not detected unless decoded first). Because
+the scanner is RFC 3986 ASCII-only, an unescaped non-ASCII IRI such as
 `https://de.example/wiki/München?token=SECRET123` stops before `ü` and leaves
-any trailing `?query` or `#fragment` unredacted; use
-`scrubFolded(..., "ascii_printable")`, RFC 3986 percent-encoding, or paired
-`Rule.kv`/secret rules to cover non-ASCII IRIs. `validator`, a `capture` field, and
-`Replace.maskCapture()` are refused on this kind at compile time; use
-`allowExact` for one reviewed credentialed URL.
+any trailing `?query` or `#fragment` unredacted. `scrubFolded(..., "ascii_printable")`
+recovers non-ASCII scalars inside an ASCII host label and any non-ASCII URL
+with a path, query, or fragment (such as `https://ü.example/x?token=SECRET123`
+or `https://例え.jp/reset?token=SECRET123`), while bare non-ASCII host-only URLs
+without a component (such as `https://例え.jp`) drop to a host-only shape
+without a component and are not matched; use RFC 3986 percent-encoding or
+paired `Rule.kv`/secret rules to cover those shapes. `validator`, a `capture`
+field, and `Replace.maskCapture()` are refused on this kind at compile time;
+use `allowExact` for one reviewed credentialed URL.
 
 ```ts
 import { CompiledRedactor } from "@azx-pbc/tors";

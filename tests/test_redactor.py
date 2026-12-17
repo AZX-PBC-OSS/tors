@@ -2776,14 +2776,62 @@ def test_url_rule_redacts_secret_bearing_components_without_eating_framing(
     assert redactor.scrub(text) == expected
 
 
-def test_url_file_scheme_requires_a_nonempty_path_and_never_uses_host_exemptions() -> None:
+def test_url_file_scheme_requires_a_nonempty_component_and_never_uses_host_exemptions() -> None:
     redactor = tors.CompiledRedactor(
         [tors.Rule.url("file", schemes=("file",), allow_hosts=("localhost",))]
     )
 
-    assert redactor.scrub("file:///etc/passwd") == "***"
-    for text in ("file://", "file:///", "file://?x=1", "file:///?x=1", "file:////"):
+    for matched in (
+        "file:///etc/passwd",
+        "file://?x=1",
+        "file:///?x=1",
+        "file:///#fragment",
+    ):
+        assert redactor.scrub(matched) == "***", matched
+        assert redactor.contains(matched) is True, matched
+    for text in ("file://", "file:///", "file:////", "file://?", "file:///?", "file://#"):
         assert redactor.scrub(text) is text, text
+
+
+def test_url_rule_fails_closed_on_rejected_authorities_with_components() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.url("link", allow_hosts=["example.com", "::1"])]
+    )
+
+    for token in (
+        "https://a..b/?token=SECRET123",
+        "https://.example.com/?token=SECRET123",
+        "https://[:::]/?token=SECRET123",
+        "https:///?token=SECRET123",
+        "https://?token=SECRET123",
+    ):
+        assert redactor.scrub(token) == "***", token
+        assert redactor.contains(token) is True, token
+
+    for prose in (
+        "https://",
+        "https://, next",
+        "https://.",
+        "https://)",
+        "https://.invalid",
+        "https://[:::]",
+        "https:///",
+        "https://?",
+    ):
+        assert redactor.scrub(prose) is prose, prose
+        assert redactor.contains(prose) is False, prose
+
+    for iri in (
+        "https://ü.example/x?token=SECRET123",
+        "https://shop.ü.example/x?token=SECRET123",
+        "https://例え.jp/reset?token=SECRET123",
+    ):
+        assert redactor.scrub_folded(iri, mode="ascii_printable") == "***", iri
+        assert redactor.contains_folded(iri, mode="ascii_printable") is True, iri
+
+    bare_idn = "https://例え.jp"
+    assert redactor.scrub_folded(bare_idn, mode="ascii_printable") == bare_idn
+    assert redactor.contains_folded(bare_idn, mode="ascii_printable") is False
 
 
 def test_url_rule_enforces_scheme_and_host_list_limits_at_compile_time() -> None:
@@ -6521,8 +6569,9 @@ def test_rules_refuse_the_cross_surface_parity_matrix(case: dict) -> None:
         tors.Rule.segment("s", [tors.Seg.literal("a")]),
         tors.Rule.context("c", ["dob"], [tors.Seg.digits(8)]),
         tors.Rule.kv("k", ["password"]),
+        tors.Rule.url("u"),
     ],
-    ids=["builtin", "prefix", "literals", "segment", "context", "kv"],
+    ids=["builtin", "prefix", "literals", "segment", "context", "kv", "url"],
 )
 def test_every_rule_builder_emits_the_allowlist_options(rule: dict[str, object]) -> None:
     """Every rule kind carries the exemption fields, so a rule that needs one
@@ -6530,6 +6579,26 @@ def test_every_rule_builder_emits_the_allowlist_options(rule: dict[str, object])
     assert rule["allow_prefixes"] == []
     assert rule["allow_exact"] == []
     assert rule["allow_case_insensitive"] is False
+
+
+def test_url_builder_honours_allow_exact_and_allow_prefixes() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.url(
+                "u",
+                allow_exact=["https://svc:pw@exact.example/ok"],
+                allow_prefixes=["https://public.example/docs/"],
+            )
+        ]
+    )
+    assert (
+        redactor.scrub(
+            "https://svc:pw@exact.example/ok "
+            "https://public.example/docs/guide "
+            "https://private.example/secret"
+        )
+        == "https://svc:pw@exact.example/ok https://public.example/docs/guide ***"
+    )
 
 
 def test_a_builtin_rule_exempts_its_own_matches() -> None:

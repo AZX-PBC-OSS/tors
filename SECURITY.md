@@ -147,24 +147,36 @@ tokens in the clear. Five security boundaries are fixed:
   an exemption (`docs.exa\u200bmple.com` does not match
   `docs.example.com`).
 - A non-canonical or percent-encoded host, an empty RFC 3986 port before
-  `/`, `?`, or `#`, or non-framing authority residue after a host or port fails
-  closed: a `%2e` lookalike, sub-delim host, empty port, port or host residue,
-  or repeated trailing-dot spelling redacts the whole URL token rather than
-  matching against `allow_hosts`.
+  `/`, `?`, or `#`, non-framing authority residue after a host or port, or a
+  rejected host shape, invalid bracketed literal, or empty host followed by a
+  component (`/`, `?`, `#`) or non-framing residue fails closed: a `%2e`
+  lookalike, sub-delim host, empty port, port or host residue, repeated
+  trailing-dot spelling, `https://a..b/?token=...`, `https://.example.com/?token=...`,
+  `https://[:::]/?token=...`, or `https://?token=...` redacts the whole URL
+  token rather than matching against `allow_hosts` (while bare or prose
+  spellings without a component such as `https://`, `https://, next`,
+  `https://.`, `https://.invalid`, and `https://[:::]` remain unmatched).
 - Matching is leftmost non-overlapping on the whole URL token, so allowing an
   outer URL's host exempts the entire matched token, including a second URL
   embedded in its query string (`https://metrics.example.com/r?next=https://secret.test/x`
   stays in the clear in full when `metrics.example.com` is allowlisted, and
   is redacted in full otherwise). Allowlist an outer URL only when its whole
   token, embedded URLs included, is safe to expose.
-- Unescaped non-ASCII IRIs: the scanner is RFC 3986 ASCII-only and stops at
-  the first non-ASCII scalar, so an unescaped IRI such as
+- JSON-escaped URL tokens and unescaped non-ASCII IRIs: the scanner anchors on
+  literal `://`, stops at `\` rather than decoding JSON escapes (so
+  `\/`-escaped URLs such as `https:\/\/api.test\/v1?token=SECRET` are not
+  detected unless decoded or normalized first), and is RFC 3986 ASCII-only,
+  stopping at the first non-ASCII scalar so an unescaped IRI such as
   `https://de.example/wiki/München?token=SECRET123` truncates before `ü` and
-  leaves any trailing `?query` or `#fragment` unredacted. To cover non-ASCII
-  IRIs, scan with `scrub_folded(..., mode="ascii_printable")` (so non-ASCII
-  scalars are dropped for detection and the full span maps back onto the
-  original text), percent-encode IRIs per RFC 3986 before logging, or pair
-  `Rule.url` with `Rule.kv` or secret rules for query parameters.
+  leaves any trailing `?query` or `#fragment` unredacted. Scanning with
+  `scrub_folded(..., mode="ascii_printable")` recovers non-ASCII scalars
+  inside an ASCII host label and any non-ASCII URL with a path, query, or
+  fragment (such as `https://ü.example/x?token=SECRET123` or
+  `https://例え.jp/reset?token=SECRET123`), while bare non-ASCII host-only URLs
+  without a component (such as `https://例え.jp`) drop to a host-only shape
+  without a component and are not matched; percent-encode IRIs per RFC 3986
+  before logging, or pair `Rule.url` with `Rule.kv` or secret rules to cover
+  every escaped or IDN shape.
 
 Behaviour those entries document is expected, not a vulnerability;
 under-redaction outside them is in scope.

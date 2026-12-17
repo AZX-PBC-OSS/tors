@@ -62,7 +62,7 @@ rows remain non-optional within the host-only test/bench dependency table.
 | sha1 | 0.11.0 | MIT OR Apache-2.0 | `sha1_hex`'s engine (checksum/legacy-interop only, never security); default-features off (the digest computation needs none of the crate's std conveniences) |
 | hmac | 0.13.0 | MIT OR Apache-2.0 | `hmac_sha256_hex`'s RFC 2104 HMAC construction over the sha2 engine (the request-signing primitive); default-features off; accepts keys of any length (its `KeyInit::new` cannot fail for HMAC, verified against the vendored source), pulling ctutils/cmov (digest 0.11's constant-time utilities, Apache-2.0 OR MIT) — the lock's only additions from the hashing surface, 4 packages total incl. sha1 and hmac themselves |
 | base64 | 0.23.1 | MIT OR Apache-2.0 | RFC 4648 encode core (`b64_encode_bytes`'s `STANDARD`, `STANDARD_NO_PAD`, `URL_SAFE`, and `URL_SAFE_NO_PAD` engines; `b64_decode` owns its CPython-parity state machine, and those engines are also the crate-side differential oracle for `strict_padding_bits`'s RFC 4648 §3.5 trailing-bit rule); no longer in the random family — `random_b64url` char-samples its output since the length-first refactor (see `random_impl.rs`); `default-features = false`, `features = ["std"]` only (`simd-unsafe` is NOT enabled — the `general_purpose` engine never invokes the crate's SIMD kernels, so keeping it off avoids shipping unused upstream `unsafe` code) |
-| memchr | 2.8.4 | Unlicense OR MIT | SIMD sentinel scans |
+| memchr | 2.8.4 | Unlicense OR MIT | SIMD sentinel scans and `memmem` substring anchor walks (including the `url` rule scanner) |
 | anstyle-parse *(optional, `redaction`)* | 1.0.1 | MIT OR Apache-2.0 | the ECMA-48 (Paul Williams) VT500 transition table behind `strip_controls(strip_ansi=True)`: `src/controls_impl.rs` drives `anstyle_parse::state::state_change` directly and never instantiates the allocating `Parser`, so only the table is linked; `default-features = false` leaves its byte-oriented `utf8parse` decoder out, making it a zero-transitive-dependency leaf in the lean WASM graph |
 | simdutf8 | 0.1.5 | MIT OR Apache-2.0 | SIMD UTF-8 validity scan (`utf8_is_valid` and `decode_auto`'s fast path share the one scan) |
 | similar | 3.2.1 | Apache-2.0 | Myers diff engine for diff_opcodes |
@@ -133,6 +133,13 @@ rows remain non-optional within the host-only test/bench dependency table.
   adoption-boundary tests call the crate directly, so a uuid 1.x grammar
   change that moved the boundary fails as a boundary move, not a silent
   acceptance or rejection shift.
+
+- `url` rule scanner (`src/url_scan_impl.rs`): built directly over `memchr::memmem`
+  and `std::net` with zero added crates. The closest ecosystem autolinker
+  (`linkify 0.12.0`) was evaluated and rejected for redaction use: it drops
+  direct `#fragment` tokens, swallows JSON escape backslashes, accepts empty
+  hosts and `http://[:::]` without scheme filtering, and added roughly 30 KB
+  to the isolated WASM build. The full rationale lives in `src/url_scan_impl.rs`.
 
 ## Transitive closure
 

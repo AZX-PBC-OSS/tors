@@ -787,15 +787,24 @@ between surfaces).
 
 `Rule.url` redacts each whole RFC 3986 ASCII URL token, scheme through path,
 query, and fragment, as one span. The scanner is a linear `memmem("://")`
-walk with no regex in it: it honors JSON escapes and balanced brackets, keeps
+walk with no regex in it: it preserves balanced brackets, keeps
 a direct `#fragment`, fails closed on a stray `%`, strips trailing sentence
-punctuation, and stops at the first non-ASCII scalar. Because the scanner is
-RFC 3986 ASCII-only, an unescaped non-ASCII IRI such as
+punctuation, and stops at the first non-ASCII scalar or backslash `\` rather
+than decoding JSON escapes. In particular, `\/`-escaped URL tokens such as
+`https:\/\/api.test\/v1?token=SECRET` carry no literal `://` and are not
+detected; decode or normalize JSON escapes first, or pair `Rule.url` with
+`Rule.kv` or secret rules. Because the scanner is RFC 3986 ASCII-only, an
+unescaped non-ASCII IRI such as
 `https://de.example/wiki/München?token=SECRET123` truncates before `ü` and
-leaves any trailing `?query` or `#fragment` unredacted; to cover non-ASCII
-IRIs, scan with `scrubFolded(..., "ascii_printable")`, percent-encode IRIs per
-RFC 3986 before scanning, or pair `Rule.url` with `Rule.kv` or secret rules for
-query parameters. `schemes` selects the
+leaves any trailing `?query` or `#fragment` unredacted. Scanning with
+`scrubFolded(..., "ascii_printable")` recovers non-ASCII scalars inside an
+ASCII host label and any non-ASCII URL with a path, query, or fragment (such
+as `https://ü.example/x?token=SECRET123` or
+`https://例え.jp/reset?token=SECRET123`), while bare non-ASCII host-only URLs
+without a component (such as `https://例え.jp`) drop to a host-only shape
+without a component and are not matched; percent-encode IRIs per RFC 3986
+before scanning or pair `Rule.url` with `Rule.kv` or secret rules to cover
+those shapes. `schemes` selects the
 accepted schemes (`1..=32` spellings of at most 64 ASCII bytes each, matched
 case-insensitively; absent means `["http", "https"]`, and an explicit `null`
 is refused rather than read as that default). A URL has no capture and no
@@ -810,8 +819,10 @@ wildcard matching one or more subdomain labels and never the bare domain.
 The security boundaries are fixed: a URL carrying userinfo is never exempt,
 a folded scan judges the host on the original text (an invisible character
 cannot borrow an exemption), a percent-encoded or otherwise non-canonical
-host or an empty RFC 3986 port fails closed, and an exemption covers the whole
-matched token, embedded URLs included.
+authority, empty RFC 3986 port, or rejected authority followed by a component
+or non-framing residue fails closed and redacts whole (while bare/prose
+spellings without a component remain unmatched), and an exemption covers the
+whole matched token, embedded URLs included.
 
 ```ts
 import { CompiledRedactor } from "@azx-pbc/tors";

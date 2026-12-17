@@ -22,12 +22,13 @@
 //!
 //! A candidate is anchored on the literal `://`, and the scheme behind it is
 //! read backwards over at most [`MAX_SCHEME_BYTES`] bytes of the RFC 3986
-//! scheme grammar. The run must start with an ASCII letter, must be one of the
-//! configured schemes (ASCII-case-insensitively), and must not be preceded by
-//! a Python word character, so `_https://x` or `éhttps://x` is a longer token
-//! rather than a URL. Nothing here is IRI aware: a non-ASCII scalar ends the
-//! URL at the last ASCII byte, and a percent-encoded UTF-8 sequence stays
-//! inside it.
+//! scheme grammar (`[A-Za-z0-9+.-]`, so a prefix like `foo-https://x` reads as
+//! the longer scheme `foo-https`). The run must start with an ASCII letter,
+//! must be one of the configured schemes (ASCII-case-insensitively), and must
+//! not be preceded by a Python word character, so `_https://x` or `éhttps://x`
+//! is a longer token rather than a URL. Nothing here is IRI aware: a non-ASCII
+//! scalar ends the URL at the last ASCII byte, and a percent-encoded UTF-8
+//! sequence stays inside it.
 //!
 //! The authority is read forwards to the first `/`, `?`, `#`, ASCII
 //! whitespace, control byte, non-ASCII byte, or framing byte (the quotes, the
@@ -51,10 +52,17 @@
 //! a colon before non-digit text without a following component, ends the URL
 //! before it.
 //!
-//! Two spellings are special. `file:///` with an empty authority and at least
-//! one non-slash path byte before any query or fragment is a URL, and every
-//! other scheme with an empty authority
-//! is not. A path, query, or fragment is read to the byte that ends the URL,
+//! Rejected authority shapes fail closed when a URL component or non-framing
+//! authority residue follows: a registered name that fails the label-shape
+//! check (such as `https://a..b/?token=…` or `https://.example.com/?token=…`),
+//! a closed bracketed literal that fails `Ipv6Addr` parsing (such as
+//! `https://[:::]/?token=…`), or an empty host followed by a non-empty path,
+//! query, or fragment (such as `file:///etc/passwd`, `https:///?token=…`, or
+//! `https://?token=…`) redacts the whole URL token and is never eligible for
+//! `allow_hosts`. Bare or prose spellings without a component or non-framing
+//! residue (`https://`, `https://, next`, `https://.`, `https://)`,
+//! `https://.invalid`, `https://[:::]`, `file:///`) remain unmatched. A path,
+//! query, or fragment is read to the byte that ends the URL,
 //! keeping balanced `()`, `[]`, and `{}` pairs inside it (a Wikipedia article
 //! title, an IPv6 literal in a query) and stopping at an unmatched closing
 //! delimiter. Trailing prose punctuation (`.`, `,`, `;`, `:`, `!`, `?`) is
@@ -334,105 +342,111 @@ impl UrlScanner {
         let userinfo = last_at.is_some();
         let host_start = last_at.map_or(auth_start, |at| at + 1);
         if host_start == auth_end {
-            // An empty authority. Only `file:///` is a URL, and its path
-            // needs a non-slash byte of its own; it carries no host, so it can never be
-            // host-exempt.
-            if scheme != "file"
-                || userinfo
-                || bytes.get(auth_end) != Some(&b'/')
-                || bytes
-                    .get(auth_end + 1)
-                    .is_some_and(|&byte| matches!(byte, b'?' | b'#'))
+            // An empty host (either an empty authority such as
+            // `file:///etc/passwd` or `https://?token=...`, or userinfo with no
+            // host such as `https://user:pass@/?token=...`). Bare or prose
+            // spellings without a non-empty component payload (`https://`,
+            // `https:///`, `https://?`, `file:///`, `https://example.com@`) stay
+            // unmatched; a following path, query, or fragment redacts the whole
+            // token fail-closed with no host exemption.
+            if !bytes
+                .get(auth_end)
+                .is_some_and(|&byte| is_component_start(byte))
             {
                 return ParseOutcome::Rejected(auth_end);
             }
-            let path_end = balanced_end(bytes, auth_end);
-            let component_end = bytes[auth_end + 1..path_end]
-                .iter()
-                .position(|&byte| matches!(byte, b'?' | b'#'))
-                .map_or(path_end, |offset| auth_end + 1 + offset);
-            charge(component_end - (auth_end + 1));
-            if !bytes[auth_end + 1..component_end]
-                .iter()
-                .any(|&byte| byte != b'/')
-            {
-                return ParseOutcome::Rejected(component_end);
-            }
-            let end = strip_prose(bytes, path_end, auth_end + 1);
-            if end <= auth_end + 1 {
-                return ParseOutcome::Rejected(path_end);
+            let raw_end = balanced_end(bytes, auth_end);
+            let end = strip_prose(bytes, raw_end, auth_end);
+            if !has_component_payload(&bytes[auth_end..end]) {
+                return ParseOutcome::Rejected(raw_end);
             }
             return ParseOutcome::Url(ParsedUrl {
                 start,
                 end,
                 host: None,
                 userinfo,
-                authority_has_noncanonical: false,
-                authority_has_non_ascii: auth_end < bytes.len() && !bytes[auth_end].is_ascii(),
+                authority_has_noncanonical: scheme != "file" || userinfo,
+                authority_has_non_ascii: false,
             });
         }
-        let (host_end, floor, host, host_noncanonical) = if bytes[host_start] == b'[' {
-            // The literal walks only bytes an IPv6 spelling can hold, so an
-            // unclosed `[` stops at the first byte outside it (at worst the
-            // authority's own end) instead of swallowing a later anchor.
-            let mut close = host_start + 1;
-            while close < auth_end && is_ipv6_byte(bytes[close]) {
-                close += 1;
-            }
-            charge(close - host_start);
-            if bytes.get(close) != Some(&b']') {
-                return ParseOutcome::Rejected(close);
-            }
-            if text[host_start + 1..close].parse::<Ipv6Addr>().is_err() {
-                return ParseOutcome::Rejected(close + 1);
-            }
-            (
-                close + 1,
-                close + 1,
-                Some(HostSpan {
-                    start: host_start + 1,
-                    end: close,
-                    bracketed: true,
-                }),
-                false,
-            )
-        } else {
-            let mut scan_end = host_start;
-            while scan_end < auth_end && is_extended_host_byte(bytes[scan_end]) {
-                scan_end += 1;
-            }
-            charge(scan_end - host_start);
-            let mut host_end = scan_end;
-            let followed_by_port_or_component = (scan_end < auth_end && bytes[scan_end] == b':')
-                || (scan_end == auth_end
-                    && bytes
-                        .get(auth_end)
-                        .is_some_and(|&byte| is_component_start(byte)));
-            if !followed_by_port_or_component {
-                while host_end > host_start && bytes[host_end - 1] == b'!' {
-                    host_end -= 1;
+        let (host_end, floor, host, host_noncanonical, host_shape_rejected, host_reject_at) =
+            if bytes[host_start] == b'[' {
+                // Scan inside the authority for the closing `]` so invalid
+                // bracketed literals such as `[:::]` or `[fe80::1%25eth0]` stay
+                // recognized as closed brackets while an unclosed `[` stops at
+                // `auth_end` (or a nested `[`) and never swallows a later anchor.
+                let mut close = host_start + 1;
+                while close < auth_end && bytes[close] != b']' && bytes[close] != b'[' {
+                    close += 1;
                 }
-                charge(scan_end - host_end);
-            }
-            let raw_host = &bytes[host_start..host_end];
-            let Some(trimmed) = trim_host_shape(raw_host) else {
-                return ParseOutcome::Rejected(scan_end);
-            };
-            if raw_host.iter().all(|&byte| is_host_byte(byte)) {
-                (
-                    host_end,
-                    host_start + trimmed.len(),
-                    Some(HostSpan {
-                        start: host_start,
-                        end: host_end,
-                        bracketed: false,
-                    }),
-                    false,
-                )
+                charge(close - host_start);
+                if close >= auth_end || bytes[close] != b']' {
+                    return ParseOutcome::Rejected(close);
+                }
+                if text[host_start + 1..close].parse::<Ipv6Addr>().is_ok() {
+                    (
+                        close + 1,
+                        close + 1,
+                        Some(HostSpan {
+                            start: host_start + 1,
+                            end: close,
+                            bracketed: true,
+                        }),
+                        false,
+                        false,
+                        close + 1,
+                    )
+                } else {
+                    (close + 1, close + 1, None, true, true, close + 1)
+                }
             } else {
-                (host_end, host_start + trimmed.len(), None, true)
-            }
-        };
+                let mut scan_end = host_start;
+                while scan_end < auth_end && is_extended_host_byte(bytes[scan_end]) {
+                    scan_end += 1;
+                }
+                charge(scan_end - host_start);
+                let mut host_end = scan_end;
+                let followed_by_port_or_component = (scan_end < auth_end
+                    && bytes[scan_end] == b':')
+                    || (scan_end == auth_end
+                        && bytes
+                            .get(auth_end)
+                            .is_some_and(|&byte| is_component_start(byte)));
+                if !followed_by_port_or_component {
+                    while host_end > host_start && bytes[host_end - 1] == b'!' {
+                        host_end -= 1;
+                    }
+                    charge(scan_end - host_end);
+                }
+                let raw_host = &bytes[host_start..host_end];
+                if let Some(trimmed) = trim_host_shape(raw_host) {
+                    if raw_host.iter().all(|&byte| is_host_byte(byte)) {
+                        (
+                            host_end,
+                            host_start + trimmed.len(),
+                            Some(HostSpan {
+                                start: host_start,
+                                end: host_end,
+                                bracketed: false,
+                            }),
+                            false,
+                            false,
+                            scan_end,
+                        )
+                    } else {
+                        (
+                            host_end,
+                            host_start + trimmed.len(),
+                            None,
+                            true,
+                            false,
+                            scan_end,
+                        )
+                    }
+                } else {
+                    (host_end, host_end, None, true, true, scan_end)
+                }
+            };
         // A framing byte outside the host grammar ends the URL so log and prose
         // delimiters survive intact (`https://x.test, next`,
         // `url=https://x.test&k=v`). A colon starts a digit port or an empty
@@ -462,12 +476,14 @@ impl UrlScanner {
             }
         }
         let mut has_authority_residue = false;
+        let mut raw_residue_end = end;
         if end < auth_end {
             let mut residue_end = end;
             while residue_end < auth_end && !is_authority_framing(bytes[residue_end]) {
                 residue_end += 1;
             }
             charge(residue_end - end);
+            raw_residue_end = residue_end;
             let followed_by_component = residue_end == auth_end
                 && bytes
                     .get(auth_end)
@@ -510,11 +526,15 @@ impl UrlScanner {
             && bytes
                 .get(auth_end)
                 .is_some_and(|&byte| is_component_start(byte));
-        let end = if component_start {
-            strip_prose(bytes, balanced_end(bytes, auth_end), floor)
+        let raw_end = if component_start {
+            balanced_end(bytes, auth_end)
         } else {
-            strip_prose(bytes, end, floor)
+            end
         };
+        let end = strip_prose(bytes, raw_end, floor);
+        if host_shape_rejected && !has_port && !has_authority_residue && end <= host_end {
+            return ParseOutcome::Rejected(host_reject_at.max(raw_residue_end).max(raw_end));
+        }
         ParseOutcome::Url(ParsedUrl {
             start,
             end,
@@ -756,11 +776,20 @@ fn is_extended_host_byte(byte: u8) -> bool {
     is_host_byte(byte) || matches!(byte, b'%' | b'~' | b'$' | b'!' | b'*' | b'+')
 }
 
-/// The bytes an IPv6 literal can hold between its brackets: hex digits, the
-/// group separator, and the dots of an embedded IPv4 tail.
-#[inline]
-fn is_ipv6_byte(byte: u8) -> bool {
-    byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.')
+/// Does a component slice following an empty host carry a real path, query, or
+/// fragment payload rather than only bare slashes or a bare `?`/`#` introducer?
+fn has_component_payload(component: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < component.len() && component[pos] == b'/' {
+        pos += 1;
+    }
+    charge(pos);
+    let tail = &component[pos..];
+    match tail.first() {
+        None => false,
+        Some(b'?' | b'#') => tail.len() > 1,
+        Some(_) => true,
+    }
 }
 
 /// The byte that ends every component scan: ASCII whitespace, another C0
@@ -973,11 +1002,17 @@ mod tests {
             tokens(&web(), "custom://open?u=https://secret.test"),
             ["https://secret.test"]
         );
-        // A supported outer scheme with no usable authority also leaves a
+        // A supported outer scheme with a bare rejected authority leaves a
         // later anchor reachable.
         assert_eq!(
-            tokens(&web(), "http:///next?u=https://secret.test"),
+            tokens(&web(), "https://.invalid,https://secret.test"),
             ["https://secret.test"]
+        );
+        // An empty-authority URL carrying a path/query redacts whole, including
+        // any URL embedded inside its query.
+        assert_eq!(
+            tokens(&web(), "http:///next?u=https://secret.test"),
+            ["http:///next?u=https://secret.test"]
         );
     }
 
@@ -1089,12 +1124,17 @@ mod tests {
 
     #[test]
     fn a_registered_name_must_be_usable() {
+        // Pure prose and bare rejected authorities with no component or
+        // non-framing residue remain unmatched.
         for text in [
             "https://",
             "https://.",
             "https://...",
-            "https://.invalid/a",
-            "https://example..com/a",
+            "https://.invalid",
+            "https://.invalid?",
+            "https://example..com",
+            "https://a..b?",
+            "https://a..b:?",
             "https://, next",
             "https://)",
             "https://example.com@",
@@ -1107,8 +1147,11 @@ mod tests {
         ] {
             assert_eq!(tokens(&web(), text), Vec::<&str>::new(), "{text:?}");
         }
-        // Non-canonical ASCII authorities redact as one whole URL token so
-        // trailing paths, queries, and fragments cannot leak in the clear.
+        // Non-canonical ASCII authorities and rejected host shapes followed by
+        // a URL component or non-framing residue redact as one whole URL token
+        // so trailing paths, queries, and fragments cannot leak in the clear,
+        // and never qualify for host exemptions.
+        let allowed = scanner(&["https"], &["example.com", "docs.example.com"]);
         for url in [
             "https://exa%6dple.com/a",
             "https://%65xample.com/?token=SECRET123",
@@ -1118,8 +1161,18 @@ mod tests {
             "https://docs.example.com!:8080/secret",
             "https://docs.example.com!evil.test/secret",
             "https://docs.example.com!evil.test",
+            "https://.invalid/a",
+            "https://example..com/a",
+            "https://a..b/?token=SECRET123",
+            "https://.example.com/?token=SECRET123",
+            "https://.example.com?token=SECRET123",
+            "https://.example.com#token=SECRET123",
+            "https://.example.com:8080/x?token=SECRET123",
+            "https://a..b|x?token=SECRET123",
+            "https://|x?token=SECRET123",
         ] {
             assert_eq!(tokens(&web(), url), [url], "{url:?}");
+            assert!(!exempts_url(&allowed, url), "{url:?}");
         }
         // Log and key-value delimiters stay outside the host class so framing
         // around the URL survives intact.
@@ -1234,8 +1287,30 @@ mod tests {
             tokens(&web(), "https://[2001:db8::1]:8443/a"),
             ["https://[2001:db8::1]:8443/a"]
         );
-        assert_eq!(tokens(&web(), "https://[:::]"), Vec::<&str>::new());
-        assert_eq!(tokens(&web(), "https://[::1"), Vec::<&str>::new());
+        // Bare invalid or unclosed bracketed literals with no component remain
+        // unmatched.
+        for text in [
+            "https://[:::]",
+            "https://[:::]?",
+            "https://[:::], next",
+            "https://[::1",
+        ] {
+            assert_eq!(tokens(&web(), text), Vec::<&str>::new(), "{text:?}");
+        }
+        // A closed invalid bracketed literal followed by a component, port, or
+        // non-framing residue redacts whole fail-closed and is never exempt.
+        let allowed = scanner(&["https"], &["::1", "[2001:db8::1]"]);
+        for url in [
+            "https://[:::]/?token=SECRET123",
+            "https://[:::]?token=SECRET123",
+            "https://[:::]#token=SECRET123",
+            "https://[:::]:8080/path?token=SECRET123",
+            "https://[fe80::1%25eth0]/?token=SECRET123",
+            "https://[:::]|x?token=SECRET123",
+        ] {
+            assert_eq!(tokens(&web(), url), [url], "{url:?}");
+            assert!(!exempts_url(&allowed, url), "{url:?}");
+        }
         // An unclosed literal does not swallow a later anchor, whether the
         // authority ends at whitespace or at a path separator.
         assert_eq!(
@@ -1257,7 +1332,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_file_scheme_may_have_an_empty_authority() {
+    fn an_empty_authority_requires_a_component_payload_and_is_never_exempt() {
         let file = scanner(&["file"], &[]);
         assert_eq!(
             tokens(&file, "file:///etc/passwd and more"),
@@ -1266,21 +1341,49 @@ mod tests {
         for text in [
             "file://",
             "file:///",
-            "file://?x=1",
-            "file:///?x=1",
-            "file:///#fragment",
             "file:////",
-            "file:////?x=1",
-            "file:////#fragment",
+            "file://?",
+            "file:///?",
+            "file://#",
+            "file:///#",
+            "file:///.",
         ] {
             assert_eq!(tokens(&file, text), Vec::<&str>::new(), "{text:?}");
         }
-        assert_eq!(
-            tokens(&web(), "http:///etc/passwd"),
-            Vec::<&str>::new(),
-            "an empty authority is only the file spelling"
-        );
-        // A file URL carries no host, so no host list can exempt it.
+        for text in [
+            "https://",
+            "https:///",
+            "https:////",
+            "https://?",
+            "https:///?",
+            "https://#",
+            "https:///#",
+            "https:///. next",
+        ] {
+            assert_eq!(tokens(&web(), text), Vec::<&str>::new(), "{text:?}");
+        }
+        for url in [
+            "file:///etc/passwd",
+            "file://?x=1",
+            "file:///?x=1",
+            "file:///#fragment",
+            "file:////?x=1",
+            "file:////#fragment",
+        ] {
+            assert_eq!(tokens(&file, url), [url], "{url:?}");
+        }
+        let web_with_hosts = scanner(&["http", "https"], &["example.com", "localhost"]);
+        for url in [
+            "http:///etc/passwd",
+            "https:///?token=SECRET123",
+            "https://?token=SECRET123",
+            "https://#access_token=xyz",
+            "https://user:pass@/?token=SECRET123",
+        ] {
+            assert_eq!(tokens(&web(), url), [url], "{url:?}");
+            assert!(!exempts_url(&web_with_hosts, url), "{url:?}");
+        }
+        // An empty-authority URL carries no host, so no host list can exempt it.
         let file_with_hosts = scanner(&["file"], &["etc", "localhost", "example.com"]);
         assert!(!exempts_url(&file_with_hosts, "file:///etc/passwd"));
     }
@@ -1291,10 +1394,16 @@ mod tests {
             tokens(&web(), "https://a.test and https://b.test"),
             ["https://a.test", "https://b.test"]
         );
-        // A secret behind a rejected authority is still reachable.
+        // A secret behind a bare rejected authority stays reachable.
+        assert_eq!(
+            tokens(&web(), "https://,https://b.test"),
+            ["https://b.test"]
+        );
+        // An empty authority followed by a query redacts whole, including the
+        // embedded URL inside the query.
         assert_eq!(
             tokens(&web(), "https://?u=https://b.test"),
-            ["https://b.test"]
+            ["https://?u=https://b.test"]
         );
     }
 
@@ -1533,7 +1642,7 @@ mod tests {
 
     /// Every adversarial shape the walk must survive: each one is a spelling
     /// a careless scanner rescans.
-    const ADVERSARIAL_SHAPES: [&str; 13] = [
+    const ADVERSARIAL_SHAPES: [&str; 17] = [
         "nested-authorities",
         "nested-anchors",
         "percent-flood",
@@ -1547,6 +1656,10 @@ mod tests {
         "noncanonical-hosts",
         "port-residue",
         "host-residue",
+        "rejected-host-with-component",
+        "empty-label-with-component",
+        "invalid-ipv6-with-component",
+        "empty-authority-with-component",
     ];
 
     /// One adversarial shape, repeated `n` times, paired with the exact number
@@ -1562,7 +1675,7 @@ mod tests {
                 format!("{}://x ", "a".repeat(MAX_SCHEME_BYTES)).repeat(n),
                 0,
             ),
-            "rejected-hosts" => ("https://.".repeat(n), 0),
+            "rejected-hosts" => ("https://. ".repeat(n), 0),
             "prose-authorities" => ("http://a,a=x ".repeat(n), n),
             "userinfo-flood" => (format!("https://{}@a.test ", "@".repeat(n)), 1),
             "percent-only-hosts" => ("https://% ".repeat(n), 0),
@@ -1570,6 +1683,10 @@ mod tests {
             "noncanonical-hosts" => ("https://a%61 ".repeat(n), n),
             "port-residue" => ("https://a:80%2f ".repeat(n), n),
             "host-residue" => ("https://a|x ".repeat(n), n),
+            "rejected-host-with-component" => ("https://.a/?x=1 ".repeat(n), n),
+            "empty-label-with-component" => ("https://a..b/?x=1 ".repeat(n), n),
+            "invalid-ipv6-with-component" => ("https://[:::]/?x=1 ".repeat(n), n),
+            "empty-authority-with-component" => ("https:///?x=1 ".repeat(n), n),
             other => panic!("unknown adversarial shape {other:?}"),
         }
     }

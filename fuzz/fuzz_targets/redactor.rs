@@ -1001,6 +1001,13 @@ fn check_multi_round(text: &str, specs: impl Fn() -> Vec<RuleSpec>, max_rounds: 
                     .expect("the same specs compile with their defaults");
                 let round0 = single.scrub(text).expect("no limit is configured");
                 check_round_growth(text, &out, &round0, max_rounds);
+                assert_eq!(
+                    redactor
+                        .scrub(&out)
+                        .expect("a converged output stays converged"),
+                    out,
+                    "a converged multi-round scrub was not a fixed point on {text:?}"
+                );
             }
         }
         (Err(out), Err(report), Err(spans)) => {
@@ -1042,6 +1049,13 @@ fn check_multi_round(text: &str, specs: impl Fn() -> Vec<RuleSpec>, max_rounds: 
                     .scrub_folded(text, mode, fullstop, None)
                     .expect("no limit is configured");
                 check_round_growth(text, &out, &round0, max_rounds);
+                assert_eq!(
+                    redactor
+                        .scrub_folded(&out, mode, fullstop, None)
+                        .expect("a converged folded output stays converged"),
+                    out,
+                    "a converged folded multi-round scrub was not a fixed point on {text:?}"
+                );
             }
         }
         (Err(out), Err(spans)) => {

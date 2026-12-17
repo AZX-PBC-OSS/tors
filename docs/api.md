@@ -4490,10 +4490,10 @@ file or database row can carry; `tors.Rule`, `tors.Seg`, and
 `tors.Replace` are typed builders for the same mappings).
 
 The engine is a **closed declarative vocabulary, not a pattern
-language**: seven rule kinds compiled to finite-state walkers over
-`aho-corasick` + `memchr`, with no user regex, no callbacks, and no
-backtracking. Automaton walks are linear in the input for every compiled
-spec, and an adversarial near-miss flood cannot make a rule quadratic.
+language**: seven rule kinds backed by linear-time `aho-corasick` + `memchr`
+walkers and a dedicated `memmem("://")` URL scanner, with no user regex, no
+callbacks, and no backtracking. Every compiled spec scans in linear time in
+the input, so an adversarial near-miss flood cannot make a rule quadratic.
 Nine closed pure-Rust validators replace predicate callbacks; a shape
 the vocabulary cannot express is a new rule kind with its own pinned
 contract, not a new syntax (see [Design and scope](design.md)). Why a
@@ -4507,7 +4507,8 @@ contract (see [Replacements](#replacements)): `None` resolves to the
 frozen domain-separation constant
 `REDACTOR_DEFAULT_SALT = "tors/compiled_redactor/v1"`, `""` selects
 unsalted digests, and any other string is used literally. `max_spans` is
-the runtime redaction budget: under the default `"throw"` policy, past it
+the runtime redaction budget, charged cumulatively across all rounds of a
+scan: under the default `"throw"` policy, past it
 the scan raises `ValueError` rather than silently truncating.
 
 `max_input_chars` caps the Unicode scalar values one scan accepts, counted
@@ -4535,7 +4536,7 @@ every scan method releases the GIL for its whole native pass.
 `scrub` keeps the family's identity contract:
 `redactor.scrub(s) is s` when nothing fired, and also when the fired replacements happened to reproduce the input exactly; `contains(s)` still answers `True` in the latter case.
 
-**Rounds (`log:*` rules and presets).** With the default `max_rounds=1`,
+**Rounds.** With the default `max_rounds=1`,
 `CompiledRedactor` runs one scan pass and splices all resolved spans once; it
 does not re-scan its own output. Each `log:*` builtin scans that pass's input
 independently and `CompiledRedactor` unions overlapping spans in one pass, and
@@ -4565,9 +4566,9 @@ rounds past the first, an edit whose replacement reproduces its source bytes
 is suppressed: a rule re-firing on its own `***`, for example, charges no
 additional span or round budget by itself, and no span is reported twice. A
 round with no changing edits stops the scan early without paying the
-remaining rounds. When the text is still changing after `max_rounds`
-value-changing rounds, one final non-recording confirmation pass runs, and if
-it too would change the text the
+remaining rounds. Under `max_rounds > 1`, when the text is still changing after
+`max_rounds` value-changing rounds, one final non-recording confirmation pass
+runs, and if it too would change the text the
 scan fails closed with `ValueError` carrying
 `.kind == "round_limit_exceeded"`, naming the rule and stage still firing
 without including matched input bytes: a partly redacted answer is never
@@ -4912,14 +4913,23 @@ first byte through the path, query, and fragment, so a URL is redacted or
 exempted as one token and the scanner stays a linear `memmem("://")` walk
 with no regex anywhere in it. The token boundary is prose-aware: a `#fragment`
 joins the match directly, a stray `%` that is not a valid escape fails closed
-into the match, JSON escapes and balanced brackets are honored, trailing
+into the match, balanced brackets are preserved inside the URL, trailing
 sentence punctuation is left behind, and the scan stops at the first non-ASCII
-scalar. Because the scanner is RFC 3986 ASCII-only, an unescaped non-ASCII IRI
-such as `https://de.example/wiki/München?token=SECRET123` truncates before `ü`
-and leaves any trailing `?query` or `#fragment` unredacted; to cover non-ASCII
-IRIs, scan with `scrub_folded(..., mode="ascii_printable")`, percent-encode
-IRIs per RFC 3986 before scanning, or pair `Rule.url` with `Rule.kv` or secret
-rules for query parameters.
+scalar or backslash `\` rather than decoding JSON escapes. In particular,
+`\/`-escaped URL tokens such as `https:\/\/api.test\/v1?token=SECRET` carry no
+literal `://` and are not detected; decode or normalize JSON escapes before
+scanning, or pair `Rule.url` with `Rule.kv` or secret rules. Because the
+scanner is RFC 3986 ASCII-only, an unescaped non-ASCII IRI such as
+`https://de.example/wiki/München?token=SECRET123` truncates before `ü` and
+leaves any trailing `?query` or `#fragment` unredacted. Scanning with
+`scrub_folded(..., mode="ascii_printable")` recovers non-ASCII scalars inside
+an ASCII host label and any non-ASCII URL that carries a path, query, or
+fragment (including `https://ü.example/x?token=SECRET123` and
+`https://例え.jp/reset?token=SECRET123`), while bare non-ASCII host-only URLs
+without a component (such as `https://例え.jp`) drop to a host-only shape
+without a component and are not matched; percent-encode IRIs per RFC 3986
+before scanning or pair `Rule.url` with `Rule.kv` or secret rules to cover
+every IDN shape.
 
 ```python
 import tors
@@ -4945,10 +4955,15 @@ the bare domain. Four boundaries are fixed and not configurable:
   `scrub_folded` evaluates `allow_hosts` against the original stage text, so
   an invisible character that the fold would splice into the host name cannot
   borrow an exemption.
-- **non-canonical hosts and empty ports fail closed.** A percent-encoded or
-  otherwise non-canonical ASCII host spelling (a `%2e` lookalike, sub-delim
-  host, or repeated trailing dot), or an empty RFC 3986 port before `/`, `?`,
-  or `#`, is not matched against the list; the whole URL token is redacted.
+- **non-canonical or rejected authorities and empty ports fail closed.** A
+  percent-encoded or otherwise non-canonical ASCII host spelling (a `%2e`
+  lookalike, sub-delim host, or repeated trailing dot), an empty RFC 3986 port
+  before `/`, `?`, or `#`, non-framing authority residue, or a rejected host
+  shape, invalid bracketed literal, or empty host followed by a component
+  (`/`, `?`, `#`) or non-framing residue is never matched against `allow_hosts`;
+  the whole URL token is redacted. Bare or prose spellings without a component
+  (such as `https://`, `https://, next`, `https://.`, `https://.invalid`, or
+  `https://[:::]`) remain unmatched.
 - **an exemption covers the whole matched token.** Matching is leftmost
   non-overlapping on the whole URL token: allowing an outer URL's host keeps
   the entire token in the clear, including any second URL embedded in its
