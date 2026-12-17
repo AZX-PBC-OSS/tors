@@ -17,7 +17,9 @@
 //! its own switch-interval cadence for Python callbacks), `slice_to_list`
 //! (the shared chunked list marshalling behind `FoldedText.origins`,
 //! `FoldedText.origin_ends`, `CompiledRegex.find_spans`,
-//! `grapheme_bounds`, and `word_bounds`), and the
+//! `grapheme_bounds`, and `word_bounds`), `object_walk` (the resource
+//! bounds, cycle markers, and subclass-pull helpers the two canonicalizing
+//! object walks share: `canon`'s and `jcs`'s), and the
 //! `eager_iter_class!` macro (the shared
 //! `__iter__`/`__next__`/`__length_hint__` trio over `EagerIter`).
 
@@ -29,6 +31,7 @@ use pyo3::types::{PyInt, PyList};
 
 mod _borrow;
 mod _limit;
+mod object_walk;
 
 /// Chunk size for GIL-yielding list marshalling on large result batches (the
 /// fold family's origin maps and span batches, `CompiledRegex.find_spans`,
@@ -321,6 +324,7 @@ pub mod grounded;
 pub mod grounding;
 pub mod hash;
 pub mod html;
+pub mod jcs;
 pub mod json_repair;
 pub mod json_valid;
 pub mod lemma_dict;

@@ -366,6 +366,17 @@
 //! walk's band at 12 MiB of the records corpus; the return is a single
 //! 64-char hex string, so there is no marshalling class to speak of.
 //!
+//! The RFC 8785 surface (`canonical_json_jcs`, and `content_hash`'s
+//! `spec="jcs"` spelling) is the same residue class over its own value
+//! tree (`jcs_impl::JcsValue`): the walk under the GIL (one borrow plus
+//! copy per str and per object key, one storage read per int or float,
+//! and a dict subclass's `.items()` pulled to completion), then the
+//! RFC 8785 emission or the streaming SHA-256 plus the owned tree's
+//! iterative `Drop` under one `py.detach`. The walk and emitter are both
+//! iterative, so tree depth costs heap on either side; the per-surface
+//! refusal rules and the shared walk ceilings live in `src/py/jcs.rs` and
+//! `src/py/object_walk.rs`.
+//!
 //! The one-shot hashing surface (`md5_hex`/`sha1_hex`/`sha256_hex`/
 //! `sha512_hex`/`hmac_sha256_hex` and their raw-digest twins
 //! `md5_digest`/`sha1_digest`/`sha256_digest`/`sha512_digest`/
@@ -829,7 +840,7 @@ pub mod py;
 use py::{
     bm25::*, canon::*, charset::*, chunk::*, chunk_budget::*, codec::*,
     compiled_patterns::CompiledPatterns, diff::*, encoding::*, fence::*, fold::*, forms::*,
-    fuzzy::*, grounded::*, grounding::*, hash::*, html::*, json_repair::*, json_valid::*,
+    fuzzy::*, grounded::*, grounding::*, hash::*, html::*, jcs::*, json_repair::*, json_valid::*,
     lemma_dict::CompiledLemmaDict, lsh::*, merkle::*, minhash::*, near_dup::*, normalize::*,
     phonetic::*, pii::*, pipeline::*, random::*, rank_fusion::*, redactor::*, regex::CompiledRegex,
     scan::*, score_fusion::*, scrub::*, search::*, secret::*, segmentation::*, simhash::*,
@@ -1039,6 +1050,7 @@ fn _tors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(merkle_root, m)?)?;
     m.add_function(wrap_pyfunction!(merkle_diff, m)?)?;
     m.add_function(wrap_pyfunction!(content_hash, m)?)?;
+    m.add_function(wrap_pyfunction!(canonical_json_jcs, m)?)?;
     m.add_function(wrap_pyfunction!(md5_hex, m)?)?;
     m.add_function(wrap_pyfunction!(sha1_hex, m)?)?;
     m.add_function(wrap_pyfunction!(sha256_hex, m)?)?;

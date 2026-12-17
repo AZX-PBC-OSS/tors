@@ -15,6 +15,7 @@ from tors import (
     CandidatePairs,
     ChunkQuality,
     CompiledLemmaDict,
+    ContentHashSpec,
     DedupResult,
     DuplicatePolicy,
     FoldedText,
@@ -22,6 +23,7 @@ from tors import (
     GroundingReport,
     GroundingResult,
     JsonSchemaModel,
+    JSONValue,
     LimitExceededAction,
     LogRuleName,
     LogRulePreset,
@@ -263,6 +265,12 @@ async def levenshtein(a: str, b: str, *, deadline_ms: float | None = None) -> in
 async def jaro(a: str, b: str, *, deadline_ms: float | None = None) -> float: ...
 async def jaro_winkler(a: str, b: str, *, deadline_ms: float | None = None) -> float: ...
 async def replace_many_masked(text: str, replacements: dict[str, str], mask: str = "*") -> str: ...
+async def content_hash(
+    obj: JSONValue,
+    *,
+    spec: ContentHashSpec = "python",
+) -> str: ...
+async def canonical_json_jcs(obj: JSONValue) -> str: ...
 async def chunk_cdc(
     data: bytes, *, min_size: int = 4096, avg_size: int = 16384, max_size: int = 65534
 ) -> list[tuple[int, int]]: ...

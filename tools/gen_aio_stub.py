@@ -202,6 +202,7 @@ def _translate(source: str, wrapped: frozenset[str]) -> tuple[str, int]:
             "GroundingResult",
             "SentenceGrounding",
             "ChunkQuality",
+            "ContentHashSpec",
             "GroundingReport",
             "WordFilter",
         ):

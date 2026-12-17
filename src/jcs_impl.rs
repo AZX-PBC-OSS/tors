@@ -500,8 +500,8 @@ mod tests {
                 0x22 => "\\\"".to_owned(),
                 0x5C => "\\\\".to_owned(),
                 control if control < 0x20 => format!("\\u{control:04x}"),
-                // `/` and DEL are emitted raw in JCS (Python's json.dumps
-                // would escape both).
+                // `/` and DEL are emitted raw in JCS. Python's json.dumps
+                // escapes DEL (though not `/`).
                 _ => ch.to_string(),
             };
             assert_eq!(

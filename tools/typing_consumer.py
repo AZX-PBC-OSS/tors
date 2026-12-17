@@ -1439,6 +1439,46 @@ ch_as_alias: tors.JSONValue = ch_d1
 assert all(len(h) == 64 for h in (ch_h1, ch_h2, ch_h3, ch_h4, ch_h5, ch_h6, ch_from_action))
 assert ch_as_alias == ch_d1
 
+# The content-addressing pair's second canonical form: `spec=` accepts the
+# closed `ContentHashSpec` alias (and its literal spellings) while staying a
+# plain keyword-only parameter, `canonical_json_jcs` returns the RFC 8785
+# text, and both have awaitable twins. The exhaustive match below makes a
+# spec spelling added on one side alone a type error here.
+content_spec: tors.ContentHashSpec = "jcs"
+jcs_text: str = tors.canonical_json_jcs({"b": 1, "a": ["é", None]})
+assert jcs_text == '{"a":["é",null],"b":1}'
+jcs_digest: str = tors.content_hash({"b": 1, "a": ["é", None]}, spec=content_spec)
+python_digest: str = tors.content_hash({"b": 1, "a": ["é", None]}, spec="python")
+assert jcs_digest == tors.content_hash({"a": ["é", None], "b": 1}, spec="jcs")
+assert len(python_digest) == 64 and python_digest != jcs_digest
+
+
+async def canonical_json_jcs_without_blocking_the_loop() -> str:
+    return await tors.aio.canonical_json_jcs({"b": 1, "a": ["é", None]})
+
+
+async def content_hash_without_blocking_the_loop() -> str:
+    return await tors.aio.content_hash({"b": 1, "a": ["é", None]}, spec=content_spec)
+
+
+assert asyncio.run(canonical_json_jcs_without_blocking_the_loop()) == jcs_text
+assert asyncio.run(content_hash_without_blocking_the_loop()) == jcs_digest
+
+
+def content_spec_spelling(value: tors.ContentHashSpec) -> str:
+    """Exhaustive over the alias: a `spec=` spelling added on one side alone
+    cannot type-check here."""
+    match value:
+        case "python":
+            return "python"
+        case "jcs":
+            return "jcs"
+        case _:
+            assert_never(value)
+
+
+assert content_spec_spelling(content_spec) == "jcs"
+
 action_from = actions[0]["from"]
 if isinstance(action_from, dict):
     for action_k, action_v in action_from.items():

@@ -23,6 +23,7 @@ from tors._tors import (
     b64_decode,
     b64_encode_bytes,
     bm25_rank,
+    canonical_json_jcs,
     chunk_by_lines,
     chunk_by_lines_iter,
     chunk_by_paragraphs,
@@ -171,6 +172,9 @@ from tors._types import (
     ChunkQuality as ChunkQuality,
 )
 from tors._types import (
+    ContentHashSpec as ContentHashSpec,
+)
+from tors._types import (
     DedupResult as DedupResult,
 )
 from tors._types import (
@@ -307,6 +311,7 @@ __all__ = [
     "b64_decode",
     "b64_encode_bytes",
     "bm25_rank",
+    "canonical_json_jcs",
     "chunk_by_lines",
     "chunk_by_lines_iter",
     "chunk_by_paragraphs",

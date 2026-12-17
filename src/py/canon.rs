@@ -1,6 +1,9 @@
 //! `tors.content_hash`: the pyo3 binding whose GIL-held walk materializes
 //! an owned [`Canon`] tree, and whose one `py.detach` emits the canonical
-//! form into SHA-256.
+//! form into SHA-256. The `spec=` argument selects the canonical form: the
+//! Python `json.dumps` one this module walks (the default, every earlier
+//! version's behaviour), or the RFC 8785 one [`super::jcs`] walks and emits.
+//! The spec is parsed first, so a walk only ever starts for a legal spec.
 //!
 //! # The walk (GIL-held, iterative, the standard arg-walk class)
 //!
@@ -200,38 +203,12 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use crate::canon_impl::Canon;
+use crate::py::_borrow::quoted_names;
+use crate::py::object_walk::{
+    MAX_TOTAL_DEPTH, MAX_WALK_NODES, check_protocol_depth, check_pulled, enter_marker, exit_marker,
+    pull_bounded, recursion_limit, type_name,
+};
 
-/// Untrusted-input ceiling: total OPEN frames (exact + protocol) the
-/// iterative walk will hold. 100k-deep exact trees (the pinned superset
-/// lane) pass with headroom; 200k-deep adversarial nesting raises
-/// `RecursionError` instead of materializing 200k `Canon` nodes plus the
-/// marker/work stacks GIL-held. Tune down for stricter postures.
-///
-/// THREAT-FITTED ENVELOPE: the caps above are test-fitted to the pinned
-/// superset lane, not to an adversarial wall/RSS budget -- a 149k-deep
-/// exact tree still materializes tens of MiB of `Canon` nodes plus the
-/// frame/marker stacks GIL-held before the ceiling fires. Treat
-/// `content_hash` as trusted-input-only for depth/breadth beyond a modest
-/// envelope (depth on the order of 10-20k frames, visited objects on the
-/// order of 200-500k nodes); size the caps for the caller's threat model
-/// before hashing adversarial input.
-pub(crate) const MAX_TOTAL_DEPTH: usize = 150_000;
-/// Untrusted-input ceiling: total visited objects (leaves + containers).
-/// The 12 MiB records corpus walks ~1M nodes; the cap sits at 2x that, so
-/// legitimate corpora pass while breadth-DoS (a multi-million-element
-/// list) raises `ValueError` instead of growing the owned tree unbounded.
-/// Same envelope caveat as `MAX_TOTAL_DEPTH`: untrusted input belongs
-/// under ~200-500k nodes; beyond that the GIL-held owned tree is tens of
-/// MiB and the caller must treat the input as trusted.
-pub(crate) const MAX_WALK_NODES: usize = 2_000_000;
-/// Per-container protocol materialization cap: a subclass `__iter__` /
-/// `.items()` result is pulled to completion under the GIL, so an
-/// unbounded hook (an infinite iterator) would spin forever. Past this
-/// many pulled items the walk aborts with `ValueError`. Legitimate
-/// containers (10k-key dicts, 1 MiB corpora) sit orders of magnitude
-/// below it. The message is deliberately generic (no cap value): the
-/// bound is a DoS backstop, not a contract to advertise to hook authors.
-pub(crate) const MAX_PROTOCOL_ITEMS: usize = 1_000_000;
 /// Per-dict delegated-sort bound (HIGH-3): the exotic-key lane delegates
 /// to CPython's `list.sort()` over live `(key, value)` tuples -- O(n log n)
 /// Python comparisons plus one `HashMap` entry and one Python tuple per
@@ -311,14 +288,6 @@ fn classify_key(key: &Bound<'_, PyAny>) -> PyResult<KeyKind> {
     } else {
         KeyKind::Unknown
     })
-}
-
-/// The offending type's name, for the two house-worded TypeErrors.
-fn type_name(obj: &Bound<'_, PyAny>) -> String {
-    obj.get_type()
-        .name()
-        .and_then(|name| name.to_str().map(str::to_owned))
-        .unwrap_or_else(|_| "unknown".to_owned())
 }
 
 fn value_type_error(obj: &Bound<'_, PyAny>) -> PyErr {
@@ -644,24 +613,6 @@ fn dict_pairs<'py>(
     Ok(pairs)
 }
 
-/// The circular-marker entry (json's markers are enter/exit over object
-/// identity: a shared sibling is fine, only a true cycle raises). The
-/// call order is json's own per lane -- the protocol LIST lane enters
-/// after the iterator materialization (`encoder_listencode_list`
-/// materializes via `PySequence_Fast` first), both dict lanes before
-/// anything else runs -- and the exact lanes enter first too, where the
-/// order is unobservable (a concrete collect cannot raise).
-fn enter_marker(markers: &mut HashSet<usize>, obj: &Bound<'_, PyAny>) -> PyResult<()> {
-    let ptr = obj.as_ptr() as usize;
-    if markers.contains(&ptr) {
-        return Err(PyValueError::new_err(
-            "circular reference detected in the content_hash() argument",
-        ));
-    }
-    markers.insert(ptr);
-    Ok(())
-}
-
 /// The protocol lane's native sort, tried before the delegated sort in
 /// [`sorted_items_protocol`]: when every pulled item is a concrete
 /// 2-tuple with an EXACT `str` / `int` / `bool` key -- the key shapes the
@@ -809,11 +760,7 @@ fn sorted_items_protocol<'py>(
     for item in iter {
         let item = item?;
         pulled += 1;
-        if pulled > MAX_PROTOCOL_ITEMS {
-            return Err(PyValueError::new_err(
-                "content_hash() subclass hook yielded too many items: refusing an unbounded hook result",
-            ));
-        }
+        check_pulled(pulled, "content_hash()")?;
         list.append(item)?;
     }
     // The native fast path first: an all-exact-str or all-exact-int/bool
@@ -927,9 +874,7 @@ pub(crate) fn walk(py: Python<'_>, root: Bound<'_, PyAny>) -> PyResult<Canon> {
     // EXACT containers bypass the interpreter budget but count against
     // MAX_TOTAL_DEPTH below: the deep-nesting superset lives inside the
     // untrusted-input ceiling, not outside all bounds.
-    let recursion_cap: usize = PyModule::import(py, "sys")?
-        .call_method0("getrecursionlimit")?
-        .extract()?;
+    let recursion_cap = recursion_limit(py)?;
     let mut protocol_depth: usize = 0;
     let mut nodes: usize = 0;
     let mut delegated_total: usize = 0;
@@ -967,7 +912,7 @@ pub(crate) fn walk(py: Python<'_>, root: Bound<'_, PyAny>) -> PyResult<Canon> {
                 break;
             }
             let frame = stack.pop().expect("just checked non-empty");
-            markers.remove(&frame.container_ptr());
+            exit_marker(&mut markers, frame.container_ptr());
             if frame.is_protocol() {
                 protocol_depth -= 1;
             }
@@ -1040,7 +985,7 @@ pub(crate) fn walk(py: Python<'_>, root: Bound<'_, PyAny>) -> PyResult<Canon> {
                 let frame = stack
                     .pop()
                     .expect("step 2 with an empty stack is unreachable");
-                markers.remove(&frame.container_ptr());
+                exit_marker(&mut markers, frame.container_ptr());
                 if frame.is_protocol() {
                     protocol_depth -= 1;
                 }
@@ -1072,10 +1017,8 @@ pub(crate) fn walk(py: Python<'_>, root: Bound<'_, PyAny>) -> PyResult<Canon> {
         let protocol = !(obj.is_exact_instance_of::<PyDict>()
             || obj.is_exact_instance_of::<PyList>()
             || obj.is_exact_instance_of::<PyTuple>());
-        if protocol && protocol_depth >= recursion_cap {
-            return Err(PyRecursionError::new_err(
-                "maximum recursion depth exceeded while walking a subclass container",
-            ));
+        if protocol {
+            check_protocol_depth(protocol_depth, recursion_cap)?;
         }
         // Total-depth ceiling (exact + protocol): the exact lane's DoS
         // bound. `stack.len()` is the count of currently open frames;
@@ -1097,19 +1040,11 @@ pub(crate) fn walk(py: Python<'_>, root: Bound<'_, PyAny>) -> PyResult<Canon> {
                 // Bounded pull: an infinite `__iter__` aborts here with a
                 // generic ValueError (no cap value leaked) instead of
                 // spinning GIL-held forever.
-                let mut children: Vec<Bound<'_, PyAny>> = Vec::new();
-                for child in obj.try_iter()? {
-                    children.push(child?);
-                    if children.len() > MAX_PROTOCOL_ITEMS {
-                        return Err(PyValueError::new_err(
-                            "content_hash() subclass hook yielded too many items: refusing an unbounded hook result",
-                        ));
-                    }
-                }
-                enter_marker(&mut markers, &obj)?;
+                let children = pull_bounded(obj.try_iter()?, "content_hash()")?;
+                enter_marker(&mut markers, &obj, "content_hash()")?;
                 children
             } else {
-                enter_marker(&mut markers, &obj)?;
+                enter_marker(&mut markers, &obj, "content_hash()")?;
                 if let Ok(list) = obj.cast::<PyList>() {
                     list.iter().collect()
                 } else {
@@ -1139,13 +1074,13 @@ pub(crate) fn walk(py: Python<'_>, root: Bound<'_, PyAny>) -> PyResult<Canon> {
                 if dict.len() == 0 {
                     MapPending::Items(Vec::new().into_iter())
                 } else {
-                    enter_marker(&mut markers, &obj)?;
+                    enter_marker(&mut markers, &obj, "content_hash()")?;
                     MapPending::Items(
                         sorted_items_protocol(py, &obj, &mut delegated_total)?.into_iter(),
                     )
                 }
             } else {
-                enter_marker(&mut markers, &obj)?;
+                enter_marker(&mut markers, &obj, "content_hash()")?;
                 MapPending::Coerced(dict_pairs(py, dict, &reprs, &mut delegated_total)?.into_iter())
             };
             if protocol {
@@ -1167,17 +1102,71 @@ pub(crate) fn walk(py: Python<'_>, root: Bound<'_, PyAny>) -> PyResult<Canon> {
     }
 }
 
-/// `tors.content_hash(obj: str | int | float | bool | None | list | tuple
-/// | dict) -> str`: the lowercase-hex SHA-256 of the object's canonical
-/// form, where the canonical form is EXACTLY
+/// The `spec=` closed set of [`content_hash`]: which canonical form the
+/// digest covers.
+pub enum ContentHashSpec {
+    /// The Python `json.dumps` canonical form (every earlier version's
+    /// behaviour, and the default).
+    Python,
+    /// The RFC 8785 (JCS) canonical form, walked and emitted by
+    /// [`super::jcs`].
+    Jcs,
+}
+
+/// The `spec=` spellings, in the order the refusal advertises them.
+const CONTENT_HASH_SPEC_NAMES: [&str; 2] = ["python", "jcs"];
+
+/// Parses the `spec=` argument, the one validation that runs before the
+/// object walk: an unknown name is a `ValueError` (the house closed-set
+/// spelling, the same one every other `mode=`/`filter=` parameter uses).
+fn parse_content_hash_spec(obj: &Bound<'_, PyAny>) -> PyResult<ContentHashSpec> {
+    let spec = obj.cast::<PyString>()?;
+    match spec.to_str() {
+        Ok("python") => Ok(ContentHashSpec::Python),
+        Ok("jcs") => Ok(ContentHashSpec::Jcs),
+        Ok(other) => Err(PyValueError::new_err(format!(
+            "spec must be one of ({}), not {other:?}",
+            quoted_names(&CONTENT_HASH_SPEC_NAMES)
+        ))),
+        Err(_) => {
+            // An unencodable string is still an unknown spec, not a failed
+            // object walk or a codec-acceptance question. The base str repr
+            // is ASCII and cannot invoke a subclass hook, so the closed-set
+            // refusal can name the value without UTF-8 conversion.
+            let spelled = spec
+                .py()
+                .get_type::<PyString>()
+                .getattr("__repr__")?
+                .call1((spec,))?;
+            Err(PyValueError::new_err(format!(
+                "spec must be one of ({}), not {spelled}",
+                quoted_names(&CONTENT_HASH_SPEC_NAMES)
+            )))
+        }
+    }
+}
+
+/// `tors.content_hash(obj, *, spec="python")`: the lowercase-hex SHA-256 of
+/// the object's canonical form. `spec="python"` (the default, unchanged
+/// from every earlier version) is EXACTLY
 /// `json.dumps(obj, sort_keys=True, separators=(",", ":"))` with default
 /// `ensure_ascii` and `allow_nan` -- byte-identical with the stdlib
 /// expression the doc site spells out for surrogate-free input where json
 /// succeeds, pinned differentially against it
 /// (tests/test_content_hash.py) and literal-pinned at the byte level
-/// (src/canon_impl.rs).
+/// (src/canon_impl.rs). `spec="jcs"` is the RFC 8785 form (raw UTF-8,
+/// ECMA-262 numbers, UTF-16 key order) whose digest streams straight into
+/// SHA-256; [`super::jcs`] owns that walk and its contracts, and
+/// `tests/test_jcs.py` pins them.
 ///
-/// Accepted leaves: `str` (lone-surrogate strings excluded -- they raise
+/// `spec` is validated before `obj` is walked, so an unknown spec never
+/// pays for a tree walk and its refusal is the walk's error only when the
+/// spec itself is legal. `str` only, keyword-only: a non-`str`/`None` spec
+/// and a positional spec raise `TypeError` (the keyword-only marker is the
+/// signature's own), an unknown name raises ValueError naming the set.
+///
+/// Under `spec="python"`, accepted leaves are `str` (lone-surrogate strings
+/// excluded -- they raise
 /// `UnicodeEncodeError` where json succeeds, the documented divergence),
 /// `int` (arbitrary precision), `float`, `bool`,
 /// `None`; containers: `list`, `tuple` (serializes as a list -- equal-value
@@ -1195,8 +1184,9 @@ pub(crate) fn walk(py: Python<'_>, root: Bound<'_, PyAny>) -> PyResult<Canon> {
 /// (EXACT containers nest deeper than json up to the `MAX_TOTAL_DEPTH`
 /// untrusted-input ceiling: the documented deep-nesting superset, bounded).
 /// Protocol nesting past ~1000 is UNSUPPORTED by contract even where the
-/// stdlib 3.12+ succeeds (tighter boundary, same error class). Exotic-key
-/// dicts (any float/big-int/mixed/NaN/subclass key) delegate their sort to
+/// stdlib 3.12+ succeeds (tighter boundary, same error class). Under the
+/// Python spec, exotic-key dicts (any float/big-int/mixed/NaN/subclass key)
+/// delegate their sort to
 /// CPython and are bounded by `MAX_DELEGATED_SORT_KEYS` per dict and
 /// `MAX_TOTAL_DELEGATED_PAIRS` total (generic `ValueError`); an
 /// exact-str/int-keyed dict SUBCLASS (Counter, OrderedDict, defaultdict, a
@@ -1212,7 +1202,7 @@ pub(crate) fn walk(py: Python<'_>, root: Bound<'_, PyAny>) -> PyResult<Canon> {
 /// surrogates raises `UnicodeEncodeError` where json.dumps accepts it
 /// (the crate-wide str-borrow divergence, documented).
 ///
-/// GIL model: the object walk and the leaf spellings run under the GIL
+/// GIL model for the Python spec: the object walk and leaf spellings run under the GIL
 /// (the standard arg-walk class, O(tree): one borrow+copy per str, one
 /// storage read per int, one repr call per float -- the module docs
 /// above); the canonical-form emission, the SHA-256, AND the owned tree's
@@ -1223,12 +1213,24 @@ pub(crate) fn walk(py: Python<'_>, root: Bound<'_, PyAny>) -> PyResult<Canon> {
 /// runs over an inconsistent comparator (NaN compares unequal to itself)
 /// and the output order -- hence the hash -- depends on the insertion
 /// order, exactly matching the json oracle.
-#[pyfunction]
-pub fn content_hash(py: Python<'_>, obj: Bound<'_, PyAny>) -> PyResult<String> {
-    let tree = walk(py, obj)?;
-    Ok(py.detach(move || {
-        let digest = crate::canon_impl::digest_hex(&tree);
-        drop(tree);
-        digest
-    }))
+// The Rust default constructs the parsed enum directly; the text signature
+// keeps the public default spelled as the string callers pass explicitly.
+#[pyfunction(signature = (obj, *, spec = ContentHashSpec::Python))]
+#[pyo3(text_signature = "(obj, *, spec='python')")]
+pub fn content_hash(
+    py: Python<'_>,
+    obj: Bound<'_, PyAny>,
+    #[pyo3(from_py_with = parse_content_hash_spec)] spec: ContentHashSpec,
+) -> PyResult<String> {
+    match spec {
+        ContentHashSpec::Python => {
+            let tree = walk(py, obj)?;
+            Ok(py.detach(move || {
+                let digest = crate::canon_impl::digest_hex(&tree);
+                drop(tree);
+                digest
+            }))
+        }
+        ContentHashSpec::Jcs => super::jcs::content_hash_jcs(py, obj),
+    }
 }

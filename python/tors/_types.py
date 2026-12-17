@@ -47,6 +47,15 @@ JSONValue = (
     | _JSONMapping
 )
 
+# The `spec=` closed set of `content_hash`: which canonical form the digest
+# covers. `"python"` (the default) is the stdlib expression
+# `json.dumps(obj, sort_keys=True, separators=(",", ":"))` with default
+# `ensure_ascii` and `allow_nan`, the form every earlier version hashed;
+# `"jcs"` is RFC 8785 (JSON Canonicalization Scheme): raw UTF-8 strings,
+# ECMA-262 number spellings, UTF-16 code-unit key order, and I-JSON safe
+# integers only, for cross-language signatures and content addressing.
+ContentHashSpec = Literal["python", "jcs"]
+
 # Concrete decoded JSON output shape (used by `RepairAction["from"]` /
 # `RepairAction["to"]`): strictly a subtype of covariant `JSONValue` so
 # `content_hash(action["from"])` works directly, while preserving concrete
