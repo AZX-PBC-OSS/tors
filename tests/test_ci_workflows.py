@@ -100,32 +100,35 @@ def test_lean_graph_step_rejects_a_forbidden_crate(tmp_path: Path) -> None:
         "a drifted unicode-normalization version in tors-wasm passed the lean-graph step"
     )
 
-    # The .msg engine's container and CRC crates ship only with `documents`:
-    # a regression that reaches either lean graph through that feature must
-    # fail, on the root graph and on tors-wasm's own copy of the guard.
-    for crate in ("cfb v0.14.4", "crc32fast v1.5.6"):
+    # The .msg engine's container and CRC crates ship only with `documents`,
+    # and ryu-js only with `full`: a regression that reaches either lean graph
+    # through a feature must fail, on the root graph and on tors-wasm's own
+    # copy of the guard.
+    for crate in ("cfb v0.14.4", "crc32fast v1.5.6", "ryu-js v1.0.4"):
         name = crate.split()[0]
-        lean_documents = _run_lean_graph_script(
+        lean_hit = _run_lean_graph_script(
             tmp_path / f"lean-{name}",
             f"memchr v2.8.3\n{crate}",
             wasm_tree=clean_wasm,
         )
-        assert lean_documents.returncode != 0, (
+        assert lean_hit.returncode != 0, (
             f"{name} in the lean redaction,utf16 graph passed the lean-graph step"
         )
-        wasm_documents = _run_lean_graph_script(
+        wasm_hit = _run_lean_graph_script(
             tmp_path / f"wasm-{name}",
             "memchr v2.8.3",
             wasm_tree=f"{clean_wasm}\n{crate}",
         )
-        assert wasm_documents.returncode != 0, (
+        assert wasm_hit.returncode != 0, (
             f"{name} in tors-wasm's normal graph passed the lean-graph step"
         )
 
 
-def test_fuzz_loops_run_the_same_targets_and_supply_msg_seeds(tmp_path: Path) -> None:
-    """The local and automated loops execute one target sequence, and the
-    dedicated message target receives its real seed directory."""
+def test_fuzz_loops_run_the_same_targets_and_supply_curated_seeds(
+    tmp_path: Path,
+) -> None:
+    """The local and automated loops execute one target sequence, and each
+    target with a seed directory receives it."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     cargo = bin_dir / "cargo"
@@ -140,9 +143,11 @@ def test_fuzz_loops_run_the_same_targets_and_supply_msg_seeds(tmp_path: Path) ->
     )
     cargo.chmod(0o755)
     shutil.copy2(_REPO / "Makefile", tmp_path / "Makefile")
-    seeds = tmp_path / "fuzz/seeds/documents_msg"
-    seeds.mkdir(parents=True)
-    (seeds / "message.msg").write_bytes(b"seed")
+    seeded_targets = ("documents_msg", "jcs")
+    for target in seeded_targets:
+        seeds = tmp_path / "fuzz/seeds" / target
+        seeds.mkdir(parents=True)
+        (seeds / "seed").write_bytes(b"seed")
 
     def run(label: str, command: list[str], cwd: Path) -> list[list[str]]:
         log = tmp_path / f"{label}.log"
@@ -191,10 +196,20 @@ def test_fuzz_loops_run_the_same_targets_and_supply_msg_seeds(tmp_path: Path) ->
         [call[3] for call in calls] for calls in (make_calls, ci_calls, weekly_calls)
     ]
     assert target_sequences[0] == target_sequences[1] == target_sequences[2]
-    assert "documents_msg" in target_sequences[0]
-    for calls in (make_calls, ci_calls, weekly_calls):
-        msg = next(call for call in calls if call[3] == "documents_msg")
-        assert any(arg.endswith("seeds/documents_msg") for arg in msg), msg
+    for target in seeded_targets:
+        assert target in target_sequences[0], (
+            f"{target} is missing from the shared fuzz target sequence"
+        )
+    for label, calls in (
+        ("make", make_calls),
+        ("ci", ci_calls),
+        ("weekly", weekly_calls),
+    ):
+        for target in seeded_targets:
+            call = next(call for call in calls if call[3] == target)
+            assert any(arg.endswith(f"seeds/{target}") for arg in call), (
+                f"{label} ran {target} without its curated seeds: {call}"
+            )
 
 
 def test_release_lock_sync_rewrites_both_npm_lockfile_versions(tmp_path: Path) -> None:

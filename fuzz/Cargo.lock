@@ -2494,6 +2494,7 @@ dependencies = [
  "jiff",
  "libfuzzer-sys",
  "memchr",
+ "serde_json",
  "sha2 0.11.3",
  "tors-core",
  "twox-hash",

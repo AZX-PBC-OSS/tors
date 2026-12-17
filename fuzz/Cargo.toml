@@ -55,6 +55,16 @@ jiff = { version = "1.1", default-features = false, features = ["std"] }
 # own question. Hand-synced to the root `base64` pin like the oracle deps
 # above.
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
+# The jcs target's independent JSON oracle: a real parser answers whether the
+# canonical form is valid JSON and gives back the value the idempotency check
+# re-canonicalizes, instead of the emitter's own round-trip agreeing with
+# itself. Hand-synced to the root Cargo.toml's serde_json pin like the oracle
+# deps above. `float_roundtrip` is not a nicety: without it serde_json's fast
+# parse path documents no exact round-trip guarantee, and a 1-ULP drift on a
+# shortest spelling would fail the idempotency assertion on a non-bug. The
+# feature is a cfg flag only (no package, no new lock entry) and unification
+# just makes every serde_json parse in this fuzz-only build correctly rounded.
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 
 [dependencies.tors]
 # The crates.io package is `tors-core` (the plain `tors` name is an unrelated,
@@ -495,6 +505,13 @@ bench = false
 [[bin]]
 name = "documents_msg"
 path = "fuzz_targets/documents_msg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jcs"
+path = "fuzz_targets/jcs.rs"
 test = false
 doc = false
 bench = false

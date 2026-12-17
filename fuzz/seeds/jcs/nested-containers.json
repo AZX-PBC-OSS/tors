@@ -1,0 +1,6 @@
+{
+  "empty": {"array": [], "object": {}},
+  "matrix": [[1, 2], [3, [4, {"five": 5}]]],
+  "objects": [{"b": 1, "a": 2}, {"z": {"y": [true, false, null]}}],
+  "scalars": [null, true, false, "", 0]
+}

@@ -189,7 +189,7 @@ lint: check-version
 	# lib.rs's gating.
 	cargo clippy --locked --all-targets --no-default-features --features redaction,utf16 -- -D warnings
 	cargo clippy --locked --all-targets --manifest-path fuzz/Cargo.toml -- -D warnings
-	bash -c 'set -e; tree=$$(cargo tree --locked --no-default-features --features redaction,utf16 -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|unicode-normalization|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast) "'
+	bash -c 'set -e; tree=$$(cargo tree --locked --no-default-features --features redaction,utf16 -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|unicode-normalization|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast|ryu-js) "'
 	# The same crate-name invariant over `tors-wasm`'s OWN normal graph. It
 	# needs its own call: the crate is deliberately not a workspace member
 	# (tors-wasm/Cargo.toml's header), so the root graph above cannot see the
@@ -198,7 +198,12 @@ lint: check-version
 	# folding feature, so `unicode-normalization` is expected there — held at
 	# UCD 17.0.0 (`=0.1.25`, the version the other three locks resolve) — while
 	# every host-, Python-, regex-, and document-bound crate stays forbidden.
-	bash -c 'set -e; tree=$$(cargo tree --locked --manifest-path tors-wasm/Cargo.toml -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast) "; printf "%s\n" "$$tree" | grep -Eq "^unicode-normalization v0\.1\.25$$"'
+	#
+	# `ryu-js` is on both lists for the same reason `cfb`/`crc32fast` are: it is
+	# a `full`-only dependency (the RFC 8785 number formatter), so finding it in
+	# either lean graph means a feature edge widened behind the gating that
+	# keeps this surface WASM-safe and small.
+	bash -c 'set -e; tree=$$(cargo tree --locked --manifest-path tors-wasm/Cargo.toml -e normal --prefix none); ! printf "%s\n" "$$tree" | grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast|ryu-js) "; printf "%s\n" "$$tree" | grep -Eq "^unicode-normalization v0\.1\.25$$"'
 	@set -e; \
 	set -- src/pii_impl.rs src/secret_impl.rs src/scrub_impl.rs src/utf16_impl.rs src/redactor_impl.rs src/redactor_error.rs src/limit_impl.rs src/key_matcher_impl.rs src/fold_impl.rs src/fold_table.rs src/casefold_table.rs src/controls_impl.rs src/url_scan_impl.rs; \
 	for f in "$$@"; do \
@@ -436,7 +441,17 @@ gen-html-table:
 # strict and replace modes resolve the same tier and label, that a strict
 # error's span stays inside the input, and that valid UTF-8 always takes the
 # UTF-8 tier whatever the tld hint says.
-FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding decode-auto first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg strip_html_tags compiled_regex
+#
+# jcs joined with the RFC 8785 canonical emitter (`tors::jcs_impl`): arbitrary
+# bit-level floats (non-finite included), unsafe integers, duplicate keys,
+# nested containers, and the whole escape table against the three-sink
+# agreement (`canonical_string`/`canonical_bytes`/`digest_hex`), the canonical
+# form's validity for a real JSON parser, and idempotency. Its tracked seeds
+# (fuzz/seeds/jcs/) are ordinary JSON documents — the RFC 8785 Appendix B
+# numbers, the UTF-16 key-order traps, the escape table, nested containers and
+# unnormalized text — so a short pass starts from the vectors rather than
+# only from random shapes.
+FUZZ_TARGETS := decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding decode-auto first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg strip_html_tags compiled_regex jcs
 
 # Every fuzz run reads the target's gitignored writable corpus dir first
 # (libFuzzer writes newly discovered units only there) and, when the target
