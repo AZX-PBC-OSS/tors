@@ -84,12 +84,13 @@ of text, whitespace, a structural closer (`,`, `;`, `'`, `"`, `)`, `]`, `}`,
 `:` also ends the run when end of text, whitespace, or an escaped whitespace
 spelling follows it, so `Bearer abc123secret:` masks while `Bearer host:8080`,
 `Bearer https://example.com`, `Bearer user:pass`, and `Bearer key:"val"` keep
-their colon as value content. A reserved name keeps its colon so the lane that
-owns it still masks the value: `Bearer Authorization: secret`, `Bearer
-Set-Cookie: sid=secret`, `Bearer x-api-key: secret`, and `Bearer access_token:
-secret` leave the name alone under the bare lanes and mask through the header,
-cookie, and query rules. A padded token (`Bearer YWJjMTIz==:`) is never a name,
-so its colon needs no reservation. The same widening keeps two earlier guards
+their colon as value content. A reserved name keeps its colon for the lane that
+owns it, so opting in cannot hide a value that lane already masks: `Bearer
+Authorization: secret`, `Bearer Set-Cookie: sid=secret`, `Bearer x-api-key:
+secret`, and `Bearer access_token: secret` leave the name alone under the bare
+lanes, while the header, cookie, and OAuth rules can still find their anchors.
+A padded token (`Bearer YWJjMTIz==:`) is never a name, so its colon needs no
+reservation. The same widening keeps two earlier guards
 monotonic: a reserved `=` anchor still keeps its name under `LOG_RULES_ALL`
 (`Bearer x-api-key=!secret` becomes `Bearer x-api-key=***`), and a punctuation
 delimiter after a closing quote only ends a value inside the quote frame the

@@ -194,8 +194,9 @@
 //!   https://example.com`, `Bearer user:pass`, and `Bearer key:"val"` keep
 //!   their colon as value content, while `Bearer Authorization: …`, `Bearer
 //!   Set-Cookie: …`, `Bearer x-api-key: …`, and `Bearer access_token: …` keep
-//!   their name so the downstream `cookie_headers`, `api_key_headers`,
-//!   `oauth_tokens`, and KV rules still mask the value behind it. A padded
+//!   their name for the downstream `cookie_headers`, `api_key_headers`,
+//!   `oauth_tokens`, and KV rules, so opting in cannot hide a value those
+//!   rules already scrub. A padded
 //!   run (`Bearer YWJjMTIz==:`) is never a key, so its colon needs no anchor
 //!   check. The run is a VALUE, never an assignment anchor: four local guards
 //!   keep the lane monotonic over `LOG_RULES_DEFAULT`, so enabling it never
@@ -204,13 +205,17 @@
 //!   (`Bearer key = value`, `{"Bearer access_token": "secret"}`,
 //!   `\"Bearer access_token\": \"secret\"`); only a delimiter separated from
 //!   the run by whitespace or a quote counts, so a direct one stays the
-//!   boundary rule's call. A reserved `=`- or `:`-anchored credential name
-//!   followed by a value keeps its anchor, both standalone (`Bearer
-//!   password= mysecret`, `Bearer x-api-key=!secret`, `Bearer access_token=
-//!   ***`) and as a boundary-clean suffix (`Bearer db.access_token= ...`,
-//!   `Bearer svc/password= ...`), reusing this module's `OAUTH_KEY_NAMES`,
-//!   `PARAM_NAMES`, `AUTH_HEADER_NAMES`, `COOKIE_HEADER_NAMES`, and
-//!   `API_KEY_HEADER_NAMES` tables. A closing quote ends the value only at a
+//!   boundary rule's call. A reserved assignment anchor keeps its name for
+//!   the downstream rule that owns it, both standalone (`Bearer password=
+//!   mysecret`, `Bearer x-api-key=!secret`, `Bearer access_token= ***`) and
+//!   as a boundary-clean suffix (`Bearer db.access_token= ...`, `Bearer
+//!   svc/password= ...`). The `=` guard uses `OAUTH_KEY_NAMES` and
+//!   `PARAM_NAMES` under the word-byte boundary plus `AUTH_HEADER_NAMES` and
+//!   `API_KEY_HEADER_NAMES` under the header-name boundary. The `:` guard
+//!   uses `authorization` and `OAUTH_KEY_NAMES` under the word-byte boundary
+//!   plus `AUTH_HEADER_NAMES`, `COOKIE_HEADER_NAMES`, and
+//!   `API_KEY_HEADER_NAMES` under the header-name boundary. A closing quote
+//!   ends the value only at a
 //!   clean boundary; inside
 //!   a frame that matches the quote the scheme opened, a punctuation
 //!   delimiter and an escaped whitespace spelling end it too, and the

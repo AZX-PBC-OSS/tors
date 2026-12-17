@@ -181,6 +181,37 @@ tokens in the clear. Five security boundaries are fixed:
 Behaviour those entries document is expected, not a vulnerability;
 under-redaction outside them is in scope.
 
+The opt-in bare-`Bearer` lanes (`bare_bearer`, `bare_bearer_strict`) carry the
+same disclosed-grammar contract in the widening direction: they extend what
+masks, so their lexical boundaries are stated rather than guessed. A
+credential value run ends at end of text, Python whitespace, a structural
+closer (`,`, `;`, `'`, `"`, `)`, `]`, `}`, `>`), a punctuation delimiter that
+terminates a credential in prose (`!`, `?`, `#`, `&`, `|`), a literal escaped
+whitespace spelling (`\n`, `\r`, `\t`), a singly escaped quote, or a direct
+`:` that closes the phrase (end of text, whitespace, or escaped whitespace
+follows it) unless the run is itself a reserved `key:` anchor. Reserved
+assignment anchors keep their names instead of being replaced by a mask. The
+`=` guard uses the canonical OAuth and query parameter tables plus the auth
+and API-key header names; the `:` guard uses `authorization`, the canonical
+OAuth table, and the auth, cookie, and API-key header names. Preserving those
+anchors keeps their values visible to the downstream rules that own them, so
+opting in cannot re-expose a value the default chain already scrubs. A
+punctuation delimiter or escaped whitespace spelling after a closing quote
+ends the value only inside a quote frame that matches the one the scheme
+opened, so an unframed challenge parameter (`Bearer realm="!admin"`) stays
+whole. The residuals each boundary cannot cross are disclosed in
+`docs/api.md`: an unencoded space in a `LOG_RULES_DEFAULT` query value ends
+the value at the space (`?auth=Bearer abc123secret&` masks only `Bearer`;
+percent-encode the space or opt into the bare-token lanes), a colon followed
+by token material is value content (`Bearer abc123secret:expired`), a colon
+immediately before a closing quote does not close the phrase
+(`{"msg":"Bearer abc123secret:"}`), a phrase-closing colon after an
+unreserved token-shaped key masks the key rather than the value
+(`Bearer custom_key: value` becomes `Bearer ***: value`), and a backtick
+never ends a run or opens a quote frame. Behaviour those entries document is
+expected behaviour at the documented boundary, not a vulnerability;
+under-redaction outside the disclosed boundaries is in scope.
+
 When reporting, include:
 
 - **Memory safety** in the Rust extension, especially anything reachable from

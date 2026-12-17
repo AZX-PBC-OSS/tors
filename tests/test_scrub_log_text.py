@@ -2452,6 +2452,39 @@ class TestBareBearer:
                 assert scrub_log_text(text, rules) == expected, (text, rules)
                 assert reference_scrub_log_text(text, rules) == expected, (text, rules)
 
+    def test_hyphenated_proxy_colon_anchor_does_not_fabricate_a_credential_frame(
+        self,
+    ) -> None:
+        # The historical `authorization` suffix keeps this anchor, but no full
+        # preset lane owns a plain value behind the hyphenated proxy spelling.
+        # Preserving the anchor must not be documented as masking that value.
+        text = "Bearer x-proxy-authorization: secret"
+        for rules in (BARE_BEARER, BARE_BEARER_STRICT, LOG_RULES_ALL):
+            assert scrub_log_text(text, rules) is text, rules
+            assert reference_scrub_log_text(text, rules) == text, rules
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Bearer abc123/pwd: value",
+            "Bearer abc123/pw: value",
+            "Bearer abc123-key: value",
+        ],
+        ids=["shared-query-name", "extended-query-name-pw", "extended-query-name-key"],
+    )
+    def test_query_parameter_suffixes_do_not_become_colon_anchors(
+        self, text: str
+    ) -> None:
+        # Only the colon-anchored name tables reserve a `key:` frame. Treating
+        # query names as colon anchors would suppress real credentials whose
+        # token happens to end in one of these short suffixes.
+        for rules in (BARE_BEARER, BARE_BEARER_STRICT):
+            assert scrub_log_text(text, rules) == "Bearer ***: value", (text, rules)
+            assert reference_scrub_log_text(text, rules) == "Bearer ***: value", (
+                text,
+                rules,
+            )
+
     @pytest.mark.parametrize(
         ("text", "expected_all"),
         [
