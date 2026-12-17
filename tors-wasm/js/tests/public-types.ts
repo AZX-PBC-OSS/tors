@@ -24,10 +24,14 @@ import {
   type KeyMatcherLimitExceededAction,
   type KeyMatcherOptions,
   type LimitExceededAction,
+  type RedactorOptions,
   type RedactorReport,
   type ScrubLimitOptions,
   type ScrubReportLimitOptions,
   type SpanInput,
+  type TorsErrorCode,
+  type UrlRuleOptions,
+  type UrlRuleSpec,
 } from "../src/index.js";
 import {
   Replace,
@@ -217,9 +221,40 @@ const rules: readonly RuleSpec[] = [
     stage: 0,
     replace: Replace.literal("[known]"),
   }),
+  Rule.url("outbound", {
+    schemes: ["http", "https"],
+    allowHosts: ["*.example.test", "10.0.0.1", "[::1]"],
+    allowExact: ["https://user:pw@allowlisted.example"],
+    label: "outbound",
+    stage: 3,
+    replace: Replace.template("<{label}>"),
+  }),
 ];
 const prefix: PrefixRuleSpec = Rule.prefix("p", ["p-"]);
 const literals: LiteralsRuleSpec = Rule.literals("l", ["l-"], { caseInsensitive: true });
+const urlRule: UrlRuleSpec = Rule.url("u");
+// A hand-written portable spec may omit both lists and take their schema defaults.
+const portableUrlRule: UrlRuleSpec = { kind: "url", name: "portable" };
+CompiledRedactor.fromRules([portableUrlRule]);
+const urlOptions: UrlRuleOptions = { schemes: ["ftp"], allowHosts: [] };
+Rule.url("u", urlOptions);
+// @ts-expect-error -- a url rule carries no validator, and the spec type says so.
+const urlWithValidator: UrlRuleSpec = { kind: "url", name: "u", validator: "ipv4" };
+void urlRule;
+void urlWithValidator;
+// The round budget and the code a spent one reports are part of the public contract.
+const roundOptions: RedactorOptions = { maxRounds: 4 };
+CompiledRedactor.fromRules([Rule.url("u")], roundOptions);
+// @ts-expect-error -- the round budget is a number, never its string spelling.
+CompiledRedactor.fromRules([], { maxRounds: "2" });
+const roundCode: TorsErrorCode = "round_limit_exceeded";
+// Extract remains deletion-sensitive even though the public union accepts future strings.
+const _roundCodeExact: AssertExact<
+  Extract<TorsErrorCode, "round_limit_exceeded">,
+  "round_limit_exceeded"
+> = true;
+void roundCode;
+void _roundCodeExact;
 void literals;
 
 // The exemption options are one shared shape on every rule builder, built-in rules
@@ -236,11 +271,14 @@ Rule.segment("s", [Seg.literal("abc")], allowlistOptions);
 Rule.context("c", ["dob"], [Seg.digits(8)], allowlistOptions);
 Rule.kv("k", ["password"], allowlistOptions);
 Rule.literals("l", ["l-"], allowlistOptions);
+Rule.url("u", allowlistOptions);
 const builderFold: BuildersKeyCaseFold = "unicode";
 const sharedFold: KeyCaseFold = builderFold;
 void sharedFold;
 // @ts-expect-error -- a built-in rule carries no validator, but it does carry the allowlists.
 Rule.builtin("bearer", "log:bare_bearer", { validator: "luhn" });
+// @ts-expect-error -- a url rule carries no validator either; its allowlists still apply.
+Rule.url("u", { validator: "luhn" });
 // @ts-expect-error -- an invented preset alias is not a built-in spelling.
 Rule.builtin("log", "log:none");
 // @ts-expect-error -- a preset is always namespaced.

@@ -143,10 +143,11 @@ unknown scheme (`Authorization: Bearer CustomScheme secret-value` becomes
 `Authorization: Bearer *** secret-value`), and text after a non-ASCII homoglyph
 key (`Proxy-Authorization: Digest dXNlcjpwYXNz api_\u212aey=hunter2` becomes
 `Proxy-Authorization: Digest *** api_\u212aey=hunter2`). Selecting the lane
-alongside another auth lane scans the same input once per lane and merges
-overlapping spans into their union before splicing once. A staged
-`log:auth_headers_extended` then `log:auth_headers_strict` redactor applies
-each stage once, so `Authorization: Bearer Token status=500` becomes
+alongside another auth lane scans the same input once per lane in each round
+and merges overlapping spans into their union before splicing once. A staged
+`log:auth_headers_extended` then `log:auth_headers_strict` redactor with the
+default `maxRounds: 1` applies each stage once, so
+`Authorization: Bearer Token status=500` becomes
 `Authorization: Bearer *** status=500` there while `scrubLogText` with
 `auth_headers_strict` alone returns `Authorization: Bearer ***`. Callers that
 relied on the earlier whole-suffix masking after a known-scheme single token
@@ -557,8 +558,8 @@ redactor.scrub("dob 02/29/2024");      // "dob ***"
 // the handle stays live for the calls below; release it as Disposal shows
 ```
 
-The six rule kinds are `builtin`, `prefix`, `segment`, `context`, `kv`, and
-`literals`.
+The seven rule kinds are `builtin`, `prefix`, `segment`, `context`, `kv`,
+`literals`, and `url`.
 The `Rule.*` and `Seg.*` builders check argument shapes (arrays and plain option
 objects) and reject unknown option keys immediately with `TorsError("invalid_spec")`,
 while the engine validates the compiled spec's grammar and semantic rules at compile
@@ -627,8 +628,8 @@ and `pii:all`. A preset counts as ONE rule against the rule budget, reports
 every match under its own `name` and `label`, and applies its allowlists and
 `replace` to each match. An invented alias (`log:none`, `secret:structured`,
 or the bare `default`) is an `invalid_rule` refusal whose message names the
-accepted set. A log preset scans the stage input once in `CompiledRedactor`'s
-single pass; it does not run `scrubLogText`'s ordered chain or its
+accepted set. A log preset scans the stage input once per `CompiledRedactor`
+round; it does not run `scrubLogText`'s ordered chain or its
 fixed-point rounds, so on `https://u:p@h\nDETAIL:secret` (an escaped
 newline) the `log:all` preset splices the adjacent userinfo and DETAIL spans
 and answers `https://******`, where `scrubLogText(text, "all")` masks the
@@ -829,7 +830,7 @@ try {
 }
 ```
 
-The portable document carries the same three options as `max_input_chars`,
+The portable document carries these options as `max_input_chars`,
 `on_limit_exceeded`, and `overflow_replacement`, so `fromJson` compiles a
 Python service's spec with its limits intact:
 
@@ -1102,6 +1103,7 @@ the message. The current release emits the closed set of codes below;
 | `invalid_rule` | an unknown rule or other closed-vocabulary name |
 | `invalid_mode` | an unknown fold, strip or control mode name |
 | `span_limit_exceeded` | one scan needed more redactions than `maxSpans` allows |
+| `round_limit_exceeded` | a multi-round scan did not converge within `maxRounds`, or a later round exceeded its growth ceiling |
 | `char_limit_exceeded` | folding exceeded a valid `maxChars` limit |
 | `input_limit_exceeded` | a scan's text or a key matcher's query holds more Unicode scalar values than the configured `maxInputChars`; a scrub, compiled `contains`, or key-matcher `isSensitive` call surfaces it only under `"throw"`, while every report and every oversized `matchingKey` query always throws it |
 | `handle_disposed` | a compiled handle was used after `free()` |

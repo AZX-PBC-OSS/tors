@@ -157,9 +157,10 @@ credential that the lane cannot distinguish from diagnostic prose):
   `Proxy-Authorization: Digest dXNlcjpwYXNz api_\u212aey=hunter2` becomes
   `Proxy-Authorization: Digest *** api_\u212aey=hunter2`
 
-Staged vs. fixed-point passes also differ: a staged `CompiledRedactor` running
-`log:auth_headers_extended` before `log:auth_headers_strict` applies each stage
-once, turning `Authorization: Bearer Token status=500` into
+Staged vs. fixed-point passes also differ: with the default `maxRounds: 1`, a
+staged `CompiledRedactor` running `log:auth_headers_extended` before
+`log:auth_headers_strict` applies each stage once, turning
+`Authorization: Bearer Token status=500` into
 `Authorization: Bearer *** status=500`, whereas
 `scrubLogText("Authorization: Bearer Token status=500", ["auth_headers_strict"])`
 returns `Authorization: Bearer ***`.
@@ -318,8 +319,8 @@ try {
 }
 ```
 
-The six rule kinds are `builtin`, `prefix`, `segment`, `context`, `kv`, and
-`literals`.
+The seven rule kinds are `builtin`, `prefix`, `segment`, `context`, `kv`,
+`literals`, and `url`.
 `JSON.parse(JSON.stringify(rule))` is the exact mapping Python's
 `tors.CompiledRedactor` accepts in its rules list, so a spec is portable between
 the two unchanged; `CompiledRedactor.fromJson` compiles the raw JSON document, and
@@ -383,8 +384,8 @@ and `pii:all`. A preset counts as ONE rule against the rule budget, reports
 every match under its own `name` and `label`, and applies its allowlists and
 `replace` to each match. An invented alias (`log:none`, `secret:structured`,
 or the bare `default`) is an `invalid_rule` refusal whose message names the
-accepted set. A log preset scans the stage input once in `CompiledRedactor`'s
-single pass; it does not run `scrubLogText`'s ordered chain or its
+accepted set. A log preset scans the stage input once per `CompiledRedactor`
+round; it does not run `scrubLogText`'s ordered chain or its
 fixed-point rounds, so on `https://u:p@h\nDETAIL:secret` (an escaped
 newline) the `log:all` preset splices the adjacent userinfo and DETAIL spans
 and answers `https://******`, where `scrubLogText(text, "all")` masks the
@@ -527,7 +528,7 @@ try {
 
 ## Limits and folded spans
 
-`fromRules` takes the same three limit options the portable document spells
+`fromRules` takes the portable document's limit options, including
 `max_input_chars`, `on_limit_exceeded`, and `overflow_replacement`.
 `maxInputChars` caps a scan's Unicode scalar values (a valid surrogate pair
 counts one), measured on the caller's own string before any copy into the
@@ -631,8 +632,8 @@ foldWithOffsets("abc", "minimal", undefined, true); // invalid_argument
 ```
 
 The codes are `argument_not_utf8`, `invalid_argument`, `invalid_json`, `invalid_rule`,
-`invalid_mode`, `invalid_spec`, `span_limit_exceeded`, `char_limit_exceeded`,
-`input_limit_exceeded`, `handle_disposed`, `internal_error`, plus `wasm_unavailable`,
+`invalid_mode`, `invalid_spec`, `span_limit_exceeded`, `round_limit_exceeded`,
+`char_limit_exceeded`, `input_limit_exceeded`, `handle_disposed`, `internal_error`, plus `wasm_unavailable`,
 `wasm_error` and `unsupported_runtime` for the binding itself. `argument_not_utf8` guards config
 arguments alone — `mode`, `salt`, a selected rule or family name, a spec document, `folded.text`;
 text arguments are total over lone surrogates. See

@@ -181,6 +181,32 @@ test("the builders emit the portable schema's snake_case document", () => {
     stage: 0,
     replace: null,
   });
+  assert.deepEqual(Rule.url("outbound"), {
+    kind: "url",
+    name: "outbound",
+    schemes: ["http", "https"],
+    allow_hosts: [],
+    allow_prefixes: [],
+    allow_exact: [],
+    allow_case_insensitive: false,
+    label: null,
+    priority: 0,
+    stage: 0,
+    replace: null,
+  });
+  assert.deepEqual(Rule.url("ftp", { schemes: ["ftp"], allowHosts: ["*.example.test"] }), {
+    kind: "url",
+    name: "ftp",
+    schemes: ["ftp"],
+    allow_hosts: ["*.example.test"],
+    allow_prefixes: [],
+    allow_exact: [],
+    allow_case_insensitive: false,
+    label: null,
+    priority: 0,
+    stage: 0,
+    replace: null,
+  });
   assert.deepEqual(
     Rule.kv("k", ["password"], { keyMatch: "segment", caseFold: "unicode", splitCamelCase: true }),
     {
@@ -243,6 +269,8 @@ test("a bare string is refused rather than becoming single-character entries", (
     () => Rule.prefix("p", ["sk-"], { allowPrefixes: "sk-" }),
     () => Rule.kv("k", ["password"], { anchors: "query" }),
     () => Rule.kv("k", ["password"], { quoteModes: "double" }),
+    () => Rule.url("u", { schemes: "https" }),
+    () => Rule.url("u", { allowHosts: "docs.example.test" }),
   ]) {
     refused("invalid_argument", build);
   }
@@ -272,6 +300,7 @@ test("every rule kind compiles and redacts what it declares", () => {
       ),
       Rule.kv("password", ["password"]),
       Rule.literals("known", ["cg-secret-one"]),
+      Rule.url("outbound", { schemes: ["https"], allowHosts: ["docs.example.test"] }),
     ]),
     (redactor) => {
       assert.equal(redactor.scrub(`auth=${JWT}`), "auth=<jwt>");
@@ -299,7 +328,235 @@ test("every rule kind compiles and redacts what it declares", () => {
         'password=""',
         "empty quoted kv values are left untouched",
       );
+      assert.equal(
+        redactor.scrub("see https://user:pw@example.test/x now"),
+        "see *** now",
+        "a URL rule redacts its whole token, userinfo included",
+      );
+      assert.equal(
+        redactor.scrub("see https://docs.example.test/x now"),
+        "see https://docs.example.test/x now",
+        "an allowlisted host keeps its URL in the clear",
+      );
+      assert.equal(
+        redactor.scrub("see ftp://example.test/x now"),
+        "see ftp://example.test/x now",
+        "a scheme this rule did not configure is not a URL for it",
+      );
     },
+  );
+});
+
+// --- the url rule ---------------------------------------------------------
+
+test("the url builder and the literal spec are interchangeable", () => {
+  const text = "get ftp://files.example.test/a and ftp://files.example.test.evil.test/b";
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.url("outbound", {
+        schemes: ["ftp"],
+        allowHosts: ["*.example.test"],
+        replace: Replace.literal("<url>"),
+      }),
+    ]),
+    (built) => {
+      withHandle(
+        CompiledRedactor.fromJson(
+          JSON.stringify({
+            rules: [
+              {
+                kind: "url",
+                name: "outbound",
+                schemes: ["ftp"],
+                allow_hosts: ["*.example.test"],
+                replace: { mode: "literal", value: "<url>" },
+              },
+            ],
+          }),
+        ),
+        (literal) => {
+          assert.equal(built.scrub(text), literal.scrub(text));
+          assert.equal(
+            built.scrub(text),
+            "get ftp://files.example.test/a and <url>",
+            "a wildcard covers subdomain labels, never a suffix spoof",
+          );
+          assert.deepEqual(built.scrubReport(text), literal.scrubReport(text));
+          assert.deepEqual(built.findSpans(text), literal.findSpans(text));
+        },
+      );
+    },
+  );
+});
+
+test("the default url rule covers both web schemes and exempts nothing", () => {
+  const ruleSets = [
+    [Rule.url("outbound")],
+    // The portable mapping takes the same defaults when it omits both lists.
+    [{ kind: "url", name: "outbound" }],
+  ];
+  for (const rules of ruleSets) {
+    withHandle(CompiledRedactor.fromRules(rules), (redactor) => {
+      for (const text of [
+        "http://example.test/x",
+        "HTTPS://example.test/a?b=c#d",
+        "see https://example.test/x now",
+      ]) {
+        assert.equal(redactor.contains(text), true, text);
+      }
+      assert.equal(redactor.scrub("see https://example.test/x now"), "see *** now");
+      for (const text of ["mailto:ada@example.test", "ftp://example.test/x", "plain prose"]) {
+        assert.equal(redactor.scrub(text), text, text);
+      }
+    });
+  }
+});
+
+test("a url rule exempts a reviewed credentialed URL through allowExact", () => {
+  withHandle(
+    CompiledRedactor.fromRules([
+      Rule.url("outbound", { allowExact: ["https://svc:pw@allowlisted.example/x"] }),
+    ]),
+    (redactor) => {
+      // The one exemption a host list can never express: an exact URL naming its own
+      // credentials, which is why the allowlists ride every rule kind.
+      assert.equal(
+        redactor.scrub("https://svc:pw@allowlisted.example/x"),
+        "https://svc:pw@allowlisted.example/x",
+      );
+      assert.equal(redactor.scrub("https://svc:pw@other.example/x"), "***");
+    },
+  );
+});
+
+test("url spans are UTF-16 offsets of the caller's string", () => {
+  withHandle(CompiledRedactor.fromRules([Rule.url("outbound")]), (redactor) => {
+    const url = "https://example.test/a?b=c#d";
+    // An astral scalar is two code units and one scalar, and a lone surrogate is one
+    // code unit and one masked scalar, so each prefix exercises one half of the
+    // conversion between the module's coordinates and the caller's string.
+    for (const prefix of ["🔐 ", "🔐\ud800 "]) {
+      const text = `${prefix}${url}`;
+      const report = redactor.scrubReport(text);
+      assert.equal(report.spans.length, 1, prefix);
+      const [span] = report.spans;
+      assert.equal(text.slice(span.start, span.end), url, prefix);
+      assert.deepEqual(redactor.findSpans(text), report.spans, prefix);
+      assert.deepEqual(redactor.findSpansFolded(text), report.spans, prefix);
+    }
+  });
+});
+
+test("a url rule refuses what it cannot carry", () => {
+  // The two list fields carry documented defaults, so an explicit null must be
+  // reported rather than read as one of them.
+  for (const options of [{ schemes: null }, { allowHosts: null }]) {
+    refused("invalid_spec", () => Rule.url("u", options));
+  }
+  // An empty scheme list matches nothing, and a validator or a mask_capture frame
+  // has no capture on a whole URL token.
+  for (const rule of [
+    { kind: "url", name: "u", schemes: [] },
+    { kind: "url", name: "u", schemes: [""] },
+    { kind: "url", name: "u", schemes: ["ht tp"] },
+    { kind: "url", name: "u", allow_hosts: ["evil test"] },
+    { kind: "url", name: "u", validator: "ipv4" },
+    { kind: "url", name: "u", capture: true },
+    { kind: "url", name: "u", replace: { mode: "mask_capture" } },
+  ]) {
+    refused("invalid_spec", () => CompiledRedactor.fromJson(JSON.stringify({ rules: [rule] })));
+  }
+});
+
+// --- bounded rounds -------------------------------------------------------
+
+/** A two-link cascade that needs a second round to converge. */
+function cascade(options) {
+  return CompiledRedactor.fromRules(
+    [
+      Rule.literals("grow", ["G"], { stage: 1, replace: Replace.literal("XY") }),
+      Rule.literals("expand", ["XY"], { stage: 0, replace: Replace.literal("abcdefghijkl") }),
+    ],
+    options,
+  );
+}
+
+/** Two rules that undo each other across stages, so no round is a fixed point. */
+function pingPong(options) {
+  return CompiledRedactor.fromRules(
+    [
+      Rule.literals("forward", ["a"], { stage: 0, replace: Replace.literal("b") }),
+      Rule.literals("back", ["b"], { stage: 1, replace: Replace.literal("a") }),
+    ],
+    { maxRounds: 2, ...options },
+  );
+}
+
+test("maxRounds defaults to one staged pass and converges a cascade when raised", () => {
+  withHandle(cascade(), (one) => {
+    assert.equal(one.scrub("G"), "XY", "one round is the single pass every earlier release ran");
+  });
+  withHandle(cascade({ maxRounds: 2 }), (two) => {
+    assert.equal(two.scrub("G"), "abcdefghijkl");
+    assert.equal(two.scrubFolded("G"), "abcdefghijkl");
+    assert.equal(two.contains("G"), true);
+    const report = two.scrubReport("G");
+    assert.equal(report.text, "abcdefghijkl");
+    assert.deepEqual(two.findSpans("G"), report.spans);
+    assert.deepEqual(two.findSpansFolded("G"), report.spans);
+    assert.equal(report.counts.grow, 1);
+    assert.equal(report.counts.expand, 1);
+  });
+});
+
+test("a scan that never converges refuses with round_limit_exceeded", () => {
+  withHandle(pingPong(), (throwing) => {
+    // Original-coordinate inspection never starts the multi-round splice.
+    const inputOnly = [{ rule: "forward", label: "forward", start: 0, end: 1 }];
+    assert.deepEqual(throwing.findSpans("a", false), inputOnly);
+    assert.deepEqual(throwing.findSpansFolded("a", { resolveOverlaps: false }), inputOnly);
+    assert.deepEqual(throwing.matchedLabels("a"), ["forward"]);
+    assert.deepEqual(throwing.matchedLabelsFolded("a"), ["forward"]);
+    refused("round_limit_exceeded", () => throwing.scrub("a"));
+    refused("round_limit_exceeded", () => throwing.scrubFolded("a"));
+    refused("round_limit_exceeded", () => throwing.scrubReport("a"));
+    refused("round_limit_exceeded", () => throwing.findSpans("a"));
+    refused("round_limit_exceeded", () => throwing.findSpansFolded("a"));
+  });
+  withHandle(
+    pingPong({ onLimitExceeded: "redact", overflowReplacement: "[overflow]" }),
+    (redacted) => {
+      // A scrub answers the compiled overflow replacement, and the fire predicate is
+      // the single-input inspection that never runs a second round.
+      assert.equal(redacted.scrub("a"), "[overflow]");
+      assert.equal(redacted.scrubFolded("a"), "[overflow]");
+      assert.equal(redacted.contains("a"), true);
+      assert.equal(redacted.containsFolded("a"), true);
+      // A report can never be fabricated from a text the engine could not settle.
+      refused("round_limit_exceeded", () => redacted.scrubReport("a"));
+      refused("round_limit_exceeded", () => redacted.findSpans("a"));
+      refused("round_limit_exceeded", () => redacted.findSpansFolded("a"));
+    },
+  );
+});
+
+test("maxRounds refuses a null or a value outside one to thirty-two", () => {
+  // An explicit `null` and a non-finite number are both refusals rather than the `1`
+  // default: JSON writes a non-finite number as `null`, and one round is exactly the
+  // answer a caller who asked for more must not get silently.
+  for (const maxRounds of [null, 0, 33, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "2"]) {
+    refused("invalid_spec", () => CompiledRedactor.fromRules([], { maxRounds }));
+  }
+  for (const maxRounds of [1, 32]) {
+    withHandle(CompiledRedactor.fromRules([], { maxRounds }), (redactor) => {
+      assert.equal(redactor.scrub("ok"), "ok");
+    });
+  }
+  refused("invalid_spec", () =>
+    CompiledRedactor.fromJson(JSON.stringify({ rules: [], max_rounds: null })),
+  );
+  refused("invalid_spec", () =>
+    CompiledRedactor.fromJson(JSON.stringify({ rules: [], max_rounds: 0 })),
   );
 });
 
@@ -431,6 +688,7 @@ test("null options bags default cleanly and non-object options fail with invalid
   assert.deepEqual(Rule.segment("s", [Seg.literal("a", null)], null), Rule.segment("s", [Seg.literal("a")]));
   assert.deepEqual(Rule.context("c", ["dob"], [Seg.digits(4, 4, null)], null), Rule.context("c", ["dob"], [Seg.digits(4, 4)]));
   assert.deepEqual(Rule.kv("k", ["password"], null), Rule.kv("k", ["password"]));
+  assert.deepEqual(Rule.url("u", null), Rule.url("u"));
   assert.deepEqual(Seg.run("digits", null), Seg.run("digits"));
   assert.deepEqual(Seg.delimited(".", "digits", null), Seg.delimited(".", "digits"));
 
@@ -449,6 +707,7 @@ test("null options bags default cleanly and non-object options fail with invalid
     refused("invalid_argument", () => Rule.segment("s", [], invalid));
     refused("invalid_argument", () => Rule.context("c", [], [], invalid));
     refused("invalid_argument", () => Rule.kv("k", [], invalid));
+    refused("invalid_argument", () => Rule.url("u", invalid));
     refused("invalid_argument", () => Seg.literal("a", invalid));
     refused("invalid_argument", () => Seg.run("digits", invalid));
     refused("invalid_argument", () => Seg.digits(4, 4, invalid));
@@ -462,7 +721,7 @@ test("null options bags default cleanly and non-object options fail with invalid
 test("a built-in rule's allowlist filters its own matches", () => {
   // Every rule kind carries the exemption lists, `builtin` included: they filter the
   // rule's own matches, and the builder emits them for a built-in rule just as it does
-  // for the four the engine compiles itself.
+  // for the other kinds.
   withHandle(
     CompiledRedactor.fromRules([
       Rule.builtin("jwt", "log:jwt_tokens", { allowExact: [JWT], allowCaseInsensitive: true }),
@@ -508,6 +767,7 @@ test("an explicit null allowCaseInsensitive from a rule builder fails with inval
     Rule.literals("l", ["abc"], nullFlag),
     Rule.context("c", ["dob"], [Seg.digits(8)], nullFlag),
     Rule.kv("k", ["password"], nullFlag),
+    Rule.url("u", nullFlag),
   ]) {
     assert.equal(rule.allow_case_insensitive, null);
     refused("invalid_spec", () => CompiledRedactor.fromRules([rule]));
@@ -1792,6 +2052,7 @@ test("fromRules and fromKeys refuse unknown option keys fail-closed", () => {
   for (const options of [
     { maxInputChar: 5, onLimitExceeded: "redact" },
     { max_input_chars: 5 },
+    { maxRound: 2 },
     { extra: true },
     { toString: "x" },
   ]) {
@@ -1827,6 +2088,8 @@ test("builders and folded scan methods refuse unknown option keys fail-closed", 
     () => Rule.context("c", ["dob"], [Seg.digits(4)], { redact_target: "full" }),
     () => Rule.literals("l", ["secret"], { caseinsensitiv: true }),
     () => Rule.kv("k", ["api_key"], { separatorEquivalance: true, casefold: "unicode" }),
+    () => Rule.url("u", { allowHostsList: [] }),
+    () => Rule.url("u", { validator: "luhn" }),
   ]) {
     refused("invalid_spec", build);
   }

@@ -647,7 +647,7 @@ test("docs limits, overflow, and folded-span examples match runtime behavior", (
     },
   );
 
-  // The same three options travel in the portable document, so `fromJson`
+  // The limit options travel in the portable document, so `fromJson`
   // inherits the compiled guard state.
   withHandle(
     CompiledRedactor.fromJson(

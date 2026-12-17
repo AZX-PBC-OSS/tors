@@ -123,6 +123,17 @@ export interface RedactorOptions {
    */
   readonly maxInputChars?: number;
   /**
+   * How many value-changing rounds one scan may run, `1` to `32`.
+   *
+   * One round is a single staged pass, the behavior every release before bounded
+   * convergence had. Two or more rounds repeat the staged pipeline until a round
+   * changes no bytes, so a rule can work on what an earlier stage revealed. A scan
+   * still changing after the last round follows `onLimitExceeded`, as does a later
+   * round that would expand past the engine's growth ceiling. Absent means `1`; an
+   * explicit `null` or a non-finite number is refused rather than read as that default.
+   */
+  readonly maxRounds?: number;
+  /**
    * What a scan past a compiled limit answers. `"throw"` (the default) refuses with a
    * `TorsError`; `"redact"` answers fail-closed — the replacement for `scrub`, `true`
    * for `contains`, and a refusal for every span report and matched-label
@@ -261,6 +272,7 @@ const REDACTOR_OPTION_KEYS: Readonly<Record<keyof RedactorOptions, true>> = {
   salt: true,
   maxSpans: true,
   maxInputChars: true,
+  maxRounds: true,
   onLimitExceeded: true,
   overflowReplacement: true,
 };
@@ -290,6 +302,31 @@ const FOLDED_FIND_SPANS_OPTION_KEYS: Readonly<Record<keyof FoldedFindSpansOption
   ...FOLD_OPTION_KEYS,
   resolveOverlaps: true,
 };
+
+/**
+ * The spec spelling of `maxRounds`, or `undefined` when the caller omitted it.
+ *
+ * `maxRounds` is the one redactor limit whose absence is a real budget rather than
+ * "unbounded", and the one option whose `null` is refused instead of read as "absent":
+ * every other limit already answers a runtime `null` with "no limit", which is the
+ * answer its absence gives, while reading `null` here would turn a failed config
+ * lookup into a one-round policy. `undefined` omits the field and takes the module's
+ * default of one round; a `null` or a non-finite number (which `JSON.stringify` writes
+ * as `null`) is refused instead. Every other out-of-range number is left for the engine
+ * to judge in its own unit, an integer in `1..=32`.
+ */
+function maxRoundsOf(value: unknown): number | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "number") {
+    throw rejection("invalid_spec", `maxRounds must be a number, not ${kindOf(value)}`);
+  }
+  if (!Number.isFinite(value)) {
+    throw rejection("invalid_spec", "maxRounds must be a finite number");
+  }
+  return value;
+}
 
 /** A compiled redaction rule set, parsed once from the portable JSON spec. */
 export class CompiledRedactor implements Disposable {
@@ -358,6 +395,7 @@ export class CompiledRedactor implements Disposable {
         salt: resolved.salt ?? null,
         max_spans: resolved.maxSpans ?? null,
         max_input_chars: resolved.maxInputChars ?? null,
+        max_rounds: maxRoundsOf(resolved.maxRounds),
         on_limit_exceeded: resolved.onLimitExceeded ?? null,
         overflow_replacement: resolved.overflowReplacement ?? null,
       },

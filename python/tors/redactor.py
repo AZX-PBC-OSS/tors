@@ -543,7 +543,7 @@ class Rule:
         refused rather than read as one of them.
 
         ``allow_hosts`` names up to 128 hosts whose URL tokens stay in the
-        clear: an exact hostname (case-insensitive, one trailing dot
+        clear: an exact hostname (case-insensitive, trailing FQDN dots
         normalized), an IPv4 or IPv6 address compared by address value, or a
         leading ``*.domain`` wildcard matching one or more subdomain labels
         and never the bare domain. A URL carrying userinfo is never exempt,
