@@ -450,8 +450,9 @@
 //! O(output) index vector on `FoldedText`. Reading `.origins` marshals that
 //! vector into a fresh Python list through the shared chunked `slice_to_list`
 //! helper, keeping the frozen object's internal map immutable;
-//! `unfold_spans` is an O(spans) walk with no O(input) work, so it keeps the
-//! GIL and its residue is the size of its argument. The pure-ASCII fast path
+//! `unfold_spans` is an O(spans) walk with no O(input) work, releasing the
+//! GIL once per ~7ms in its argument and output walks; its residue is
+//! the size of its argument. The pure-ASCII fast path
 //! in the fold reuses the argument as `.text` (and the no-drop identity in
 //! the strip returns the argument itself): zero text allocation and zero
 //! string marshalling.
@@ -502,9 +503,9 @@
 //! keeps an event loop schedulable: a detach per callback increments
 //! CPython's `switch_number` faster than a waiting thread can escalate to
 //! `gil_drop_request`, while steady holding lets that fair handoff work
-//! for bytecode counters, and a periodic detached yield at
-//! `max(2 * sys.getswitchinterval(), 2 ms)` covers counters (builtins
-//! like `len`) that never enter the eval loop. `chunk_to_offsets` is the
+//! for bytecode counters, and a periodic detached yield (100us dwell via
+//! `yield_gil`) at `max(2 * sys.getswitchinterval(), 2 ms)` covers counters
+//! (builtins like `len`) that never enter the eval loop. `chunk_to_offsets` is the
 //! GIL-free twin: the O(tokens) argument walk under the GIL, then the
 //! whole pack (segmentation, budget cuts, overlap walk-backs) detached
 //! end to end, with the family's usual O(chunks) marshalling after.

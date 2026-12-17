@@ -3,9 +3,10 @@
 //! `tors.chunk_text`/`tors.chunk_cdc` family's third shape: instead of a
 //! character budget ([`crate::chunk_impl::chunk_text`]) or byte-content
 //! anchoring (`chunk_cdc`), each chunk spans a fixed count of consecutive
-//! segments from one of the crate's segmenters: real word tokens
-//! ([`crate::segmentation_impl::word_bounds`], filtered), UAX #29
-//! sentences ([`crate::segmentation_impl::sentence_bounds`]),
+//! segments from one of the crate's segmenters: real word tokens (the
+//! UAX #29 word segmentation [`crate::segmentation_impl::word_bounds`]
+//! reports, filtered), UAX #29 sentences (the
+//! [`crate::segmentation_impl::sentence_bounds`] segmentation),
 //! newline-run-delimited paragraphs (`paragraph_bounds`, a heuristic: no
 //! UAX exists for paragraphs), or newline-terminated lines (`line_bounds`,
 //! the same CR/CRLF-folding convention). Split from `chunk_impl.rs` per the
@@ -14,118 +15,30 @@
 //! different windowing shape sharing only the `Boundary`-safety discipline,
 //! not the cut logic.
 //!
-//! `chunk_by_segments` is the one windowing walk behind all four unit
-//! chunkers: "N segments per chunk, Y segments of overlap" over whatever
-//! `(start, end)` segment list the caller already produced: the dry point
-//! this file exists to keep in one place rather than copied per unit.
+//! `chunk_by_words` and `chunk_by_sentences` stream their segments through
+//! `SegmentWindowChunker`, the streaming twin of `chunk_by_segments`,
+//! so they never materialize a whole-text segment list; `chunk_by_paragraphs`
+//! and `chunk_by_lines` window their already-computed `bounds` through
+//! `chunk_by_segments`, and so do the differential tests that pin both
+//! spellings to each other.
 //!
 //! [`crate::chunk_impl`]
+
+use std::collections::VecDeque;
 
 use crate::segmentation_impl;
 use crate::truncate_impl::{GraphemeIndex, char_count};
 use memchr::memchr2;
-
-/// Merge adjacent contiguous segments (`bounds[i].1 == bounds[i + 1].0`:
-/// the `word_bounds`/`sentence_bounds` covering-partition contract) whose
-/// shared boundary is not a grapheme-cluster boundary, the same
-/// SARA-AM-shaped edge `crate::chunk_impl`'s hard-cut fallback guards
-/// against: UAX #29 word boundaries occasionally score a combining
-/// sequence (e.g. Thai SARA AM, U+0E33) as its own word-segment even
-/// though `unicode-segmentation`'s grapheme rules join it to the
-/// preceding base character into one cluster. [`chunk_by_segments`]
-/// windows over segment edges directly, so a chunk boundary landing
-/// exactly on such a split would silently divide the cluster between two
-/// returned chunks; merging the two segments before windowing removes the
-/// cut point rather than special-casing it per chunk. One forward pass,
-/// O(n), the membership question answered O(1) by the shared
-/// [`GraphemeIndex`] bitmap (the former `HashSet<usize>` built from the
-/// whole boundary list cost ~12.6M hashed inserts (~1.2 s) on a 12 MiB
-/// document, the same pathology `chunk_hierarchical` avoids).
-fn merge_mid_cluster_boundaries(
-    bounds: Vec<(usize, usize)>,
-    graphemes: &GraphemeIndex,
-) -> Vec<(usize, usize)> {
-    // Fast path: when no adjacent pair shares a mid-cluster edge, the
-    // merge would return the input unchanged, so it does, the input Vec
-    // moving through with no copy. That is the common case (any text
-    // without UAX-29/grapheme boundary divergence, e.g. pure-ASCII prose
-    // with no CRLF pairs, where the merge pass would otherwise duplicate
-    // a multi-MiB bounds list just to push every segment through). One
-    // allocation-free scan decides; the differential tests pin both
-    // paths to the same output.
-    if !bounds
-        .windows(2)
-        .any(|w| w[0].1 == w[1].0 && !graphemes.is_boundary(w[1].0))
-    {
-        return bounds;
-    }
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(bounds.len());
-    for (start, end) in bounds {
-        match merged.last_mut() {
-            Some(last) if last.1 == start && !graphemes.is_boundary(start) => {
-                last.1 = end;
-            }
-            _ => merged.push((start, end)),
-        }
-    }
-    merged
-}
-
-/// `chunk_by_words`'s real-token filter: keep exactly the segments
-/// carrying at least one non-whitespace codepoint: as one streaming
-/// decode pass over `text` instead of the former whole-text `Vec<char>`
-/// collect (4 bytes per codepoint materialized just to random-access
-/// slice each segment). `merged` is a
-/// contiguous covering partition of `[0, total)` (word_bounds' own
-/// contract, preserved by the merge), so a single forward decode crosses
-/// every segment edge in sequence: each decoded codepoint folds into the
-/// current segment's has-a-non-whitespace flag, and each completed
-/// segment is kept or dropped on that flag alone. O(text) time, O(1)
-/// memory beyond the output.
-fn retain_non_whitespace_segments(text: &str, merged: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    let mut bounds = Vec::with_capacity(merged.len());
-    let mut seg = 0usize;
-    let mut has_non_ws = false;
-    let mut cp = 0usize;
-    // The partition's contiguity, debug-pinned: segment `seg` must begin
-    // exactly where the decode cursor is when it opens.
-    let mut seg_start_cp = 0usize;
-    for ch in text.chars() {
-        if seg < merged.len() && cp == merged[seg].1 {
-            debug_assert_eq!(merged[seg].0, seg_start_cp);
-            if has_non_ws {
-                bounds.push(merged[seg]);
-            }
-            seg += 1;
-            seg_start_cp = cp;
-            has_non_ws = false;
-        }
-        has_non_ws |= !ch.is_whitespace();
-        cp += 1;
-    }
-    // The final segment completes at the decode's end, not before another
-    // codepoint arrives. A partition that stopped short of the decode's
-    // end (a contract violation, since word_bounds covers the whole text)
-    // leaves a segment unconsumed: caught here in debug.
-    if seg < merged.len() && cp == merged[seg].1 {
-        debug_assert_eq!(merged[seg].0, seg_start_cp);
-        if has_non_ws {
-            bounds.push(merged[seg]);
-        }
-        seg += 1;
-    }
-    debug_assert_eq!(seg, merged.len());
-    bounds
-}
+use unicode_segmentation::UnicodeSegmentation;
 
 /// The shared "N segments per chunk, Y segments of overlap" walk behind
-/// all four unit chunkers: [`chunk_by_words`], [`chunk_by_sentences`],
-/// [`chunk_by_paragraphs`], and [`chunk_by_lines`]: the only difference
-/// between them is which segmenter produced `bounds`, so the windowing
-/// logic itself is factored here once rather than duplicated per unit
-/// (the `elapsed_exceeds` precedent: factor a second consumer, don't copy
-/// it). `bounds` is an ascending, non-overlapping segment list; the four
-/// producers split on contiguity: the word/sentence producers
+/// [`chunk_by_paragraphs`] and [`chunk_by_lines`], which already hold their
+/// segment list, and the oracle the unit-count tests pin every spelling
+/// against. [`chunk_by_words`] and [`chunk_by_sentences`] reach the same
+/// window shape through [`SegmentWindowChunker`] so they can stream their
+/// segments instead of materializing them. `bounds` is an ascending,
+/// non-overlapping segment list; the two production producers and the test
+/// oracles split on contiguity: the word/sentence bounds
 /// (`segmentation_impl::word_bounds`/`sentence_bounds`) are contiguous
 /// coverings of the whole text, while the paragraph/line producers
 /// ([`paragraph_bounds`]/[`line_bounds`]) are gapped (each excludes the
@@ -152,21 +65,7 @@ fn chunk_by_segments(
     if bounds.is_empty() {
         return Vec::new();
     }
-    // `assert!`, not `debug_assert!`: this function is `pub` Rust API in its
-    // own right (reachable without going through the pyo3 validation these
-    // four callers' Python bindings apply), and both preconditions are
-    // load-bearing for `stride`'s arithmetic below: with overflow checks
-    // off in a release build (the crate's default profile), a violated
-    // `overlap < per_chunk` would underflow `per_chunk - overlap` into a
-    // huge `usize` silently rather than panic, corrupting the walk instead
-    // of failing loudly. The same discipline `chunk_text`/
-    // `chunk_text_overlapping`'s own `assert!`s already apply.
-    assert!(per_chunk > 0, "per_chunk must be at least 1, got 0");
-    assert!(
-        overlap < per_chunk,
-        "overlap must be less than per_chunk (no forward progress otherwise), \
-         got overlap={overlap}, per_chunk={per_chunk}"
-    );
+    assert_chunk_window_preconditions(per_chunk, overlap);
     let stride = per_chunk - overlap;
     let n = bounds.len();
     let mut chunks = Vec::with_capacity(n.div_ceil(stride));
@@ -182,6 +81,177 @@ fn chunk_by_segments(
     chunks
 }
 
+/// The unit-count chunkers' precondition, checked by both windowing walks
+/// at the point they first need it: `per_chunk >= 1` and
+/// `overlap < per_chunk`, so the stride `per_chunk - overlap` is at least
+/// one and the walk always makes forward progress. `per_chunk == 0` or
+/// `overlap >= per_chunk` panic here with these exact messages.
+///
+/// `assert!`, not `debug_assert!`: both preconditions are load-bearing for
+/// the stride arithmetic, and with overflow checks off in a release build
+/// (the crate's default profile) a violated `overlap < per_chunk` would
+/// underflow `per_chunk - overlap` into a huge `usize` silently rather than
+/// panic, corrupting the walk instead of failing loudly. The same discipline
+/// `chunk_text`/`chunk_text_overlapping`'s own `assert!`s apply. These
+/// chunkers are reachable from Rust without the pyo3 boundary that rejects
+/// both shapes with a `ValueError`.
+fn assert_chunk_window_preconditions(per_chunk: usize, overlap: usize) {
+    assert!(per_chunk > 0, "per_chunk must be at least 1, got 0");
+    assert!(
+        overlap < per_chunk,
+        "overlap must be less than per_chunk (no forward progress otherwise), \
+         got overlap={overlap}, per_chunk={per_chunk}"
+    );
+}
+
+/// The streaming twin of [`chunk_by_segments`]: the same "N segments per
+/// chunk, Y segments of overlap" window, fed one segment at a time so
+/// [`chunk_by_words`] and [`chunk_by_sentences`] never materialize a
+/// whole-text segment list, and so the pyo3 callers wait only for the
+/// output list rather than for two lists.
+///
+/// The state is a closed enum because the two window shapes need
+/// different memory, and the difference is load-bearing for callers that
+/// pass an enormous `per_chunk`:
+///
+/// - `Unstarted` holds nothing. [`assert_chunk_window_preconditions`]
+///   runs when the first segment arrives, not in [`Self::new`], so empty
+///   input (and whitespace-only input to [`chunk_by_words`], whose every
+///   segment the token filter drops) returns `[]` without asserting,
+///   exactly as [`chunk_by_segments`] answers empty bounds before it
+///   validates anything.
+/// - `NoOverlap` (`overlap == 0`) keeps three integers and no buffer, so
+///   the common non-overlapping call is O(1) auxiliary memory.
+/// - `Overlapping` keeps the live window only, and starts from
+///   [`VecDeque::new`] rather than `with_capacity(per_chunk)` for the
+///   same OOM reason: `chunk_by_words("hello world", usize::MAX, 1)` is a
+///   legitimate call shape (a caller asking for one chunk of everything)
+///   and must not reserve a `usize::MAX`-sized buffer. The window never
+///   holds more than `per_chunk` spans, so auxiliary memory stays
+///   O(min(n, per_chunk)).
+struct SegmentWindowChunker {
+    per_chunk: usize,
+    overlap: usize,
+    state: WindowState,
+    chunks: Vec<(usize, usize)>,
+}
+
+enum WindowState {
+    Unstarted,
+    NoOverlap {
+        cur_start: usize,
+        cur_end: usize,
+        count: usize,
+    },
+    Overlapping {
+        stride: usize,
+        window: VecDeque<(usize, usize)>,
+        has_new: bool,
+    },
+}
+
+impl SegmentWindowChunker {
+    fn new(per_chunk: usize, overlap: usize) -> Self {
+        Self {
+            per_chunk,
+            overlap,
+            state: WindowState::Unstarted,
+            chunks: Vec::new(),
+        }
+    }
+
+    /// Feed the next segment span, which must start at or after the
+    /// previous span's end (ascending, non-overlapping, the
+    /// [`chunk_by_segments`] contract), emitting a chunk whenever the
+    /// window closes.
+    fn push_segment(&mut self, span: (usize, usize)) {
+        if matches!(self.state, WindowState::Unstarted) {
+            assert_chunk_window_preconditions(self.per_chunk, self.overlap);
+            self.state = if self.overlap == 0 {
+                WindowState::NoOverlap {
+                    cur_start: span.0,
+                    cur_end: span.1,
+                    count: 0,
+                }
+            } else {
+                // `overlap >= 1` here, so `per_chunk >= 2`.
+                WindowState::Overlapping {
+                    stride: self.per_chunk - self.overlap,
+                    window: VecDeque::new(),
+                    has_new: false,
+                }
+            };
+        }
+        match &mut self.state {
+            WindowState::Unstarted => {
+                unreachable!("the window is started above before dispatching")
+            }
+            WindowState::NoOverlap {
+                cur_start,
+                cur_end,
+                count,
+            } => {
+                if *count == 0 {
+                    *cur_start = span.0;
+                }
+                *cur_end = span.1;
+                *count += 1;
+                if *count == self.per_chunk {
+                    self.chunks.push((*cur_start, *cur_end));
+                    *count = 0;
+                }
+            }
+            WindowState::Overlapping {
+                stride,
+                window,
+                has_new,
+            } => {
+                window.push_back(span);
+                *has_new = true;
+                if window.len() == self.per_chunk {
+                    // The window is exactly `per_chunk >= 2` spans here.
+                    let chunk_start = window[0].0;
+                    let chunk_end = window[self.per_chunk - 1].1;
+                    self.chunks.push((chunk_start, chunk_end));
+                    window.drain(..*stride);
+                    *has_new = false;
+                }
+            }
+        }
+    }
+
+    /// Close the window and return every chunk produced, including the
+    /// partial tail. A trailing chunk is emitted only when a segment
+    /// arrived since the last full-window emission, so an exact multiple of
+    /// the stride does not repeat its last window as a shorter copy of
+    /// itself.
+    fn finish(mut self) -> Vec<(usize, usize)> {
+        match self.state {
+            WindowState::Unstarted => {}
+            WindowState::NoOverlap {
+                cur_start,
+                cur_end,
+                count,
+            } => {
+                if count > 0 {
+                    self.chunks.push((cur_start, cur_end));
+                }
+            }
+            WindowState::Overlapping {
+                window, has_new, ..
+            } => {
+                if has_new {
+                    // `has_new` is set only by `push_segment`, so the
+                    // window is non-empty and holds at least the new
+                    // segment.
+                    self.chunks.push((window[0].0, window[window.len() - 1].1));
+                }
+            }
+        }
+        self.chunks
+    }
+}
+
 /// Word-count-windowed chunking: each chunk spans `words_per_chunk`
 /// consecutive word tokens, not `word_bounds`' raw segment
 /// count. `word_bounds` itself follows UAX #29 exactly, which gives an
@@ -191,9 +261,9 @@ fn chunk_by_segments(
 /// "`words_per_chunk` roughly halved" for ordinary space-separated
 /// prose, the opposite of what a caller reaching for
 /// `words_per_chunk=100` (a "~100 word chunk" for an embedding budget)
-/// actually wants. So this filters `word_bounds`' output to segments
-/// that carry at least one non-whitespace codepoint first, and only
-/// then windows over what remains: a "word" here is a real token, and
+/// actually wants. So this filters the word segments down to the ones
+/// that carry at least one non-whitespace codepoint, and only then
+/// windows over what remains: a "word" here is a real token, and
 /// the whitespace between two tokens in one chunk still rides along
 /// naturally (the span is a contiguous slice of the original text
 /// between two real absolute offsets, not a re-assembly of kept
@@ -209,44 +279,95 @@ fn chunk_by_segments(
 /// tokens when the total doesn't divide evenly. Empty text, or text
 /// with no word tokens at all (pure whitespace), yields `[]`.
 /// `words_per_chunk == 0` or `overlap >= words_per_chunk` are the pyo3
-/// layer's `ValueError`s (this core trusts its precondition, matching
-/// `chunk_by_segments`'s own contract).
+/// layer's `ValueError`s, and panic here for Rust callers, on any input
+/// that yields at least one token.
 ///
 /// Grapheme-cluster-safe at every window edge, the same fix
-/// `crate::chunk_impl::chunk_text` applies: `word_bounds` occasionally
-/// scores a combining sequence (e.g. Thai SARA AM) as its own
-/// word-segment even though it's one grapheme cluster, and a chunk
-/// boundary landing there would silently split it:
-/// `merge_mid_cluster_boundaries` closes this before windowing starts.
+/// `crate::chunk_impl::chunk_text` applies: UAX #29 word boundaries
+/// occasionally score a combining sequence (e.g. Thai SARA AM) as its own
+/// word segment even though the grapheme rules join it to the preceding
+/// base character into one cluster, and a chunk edge landing there would
+/// silently split it. Pure-ASCII text needs no such step: WB3 keeps `\r\n`
+/// together, and that is also ASCII's only grapheme join, so every ASCII
+/// word boundary is already a cluster boundary and the byte offsets are
+/// the codepoint offsets. Any other text merges the segments that share a
+/// mid-cluster edge before the token filter runs, so the merge sees
+/// `word_bounds`' contiguous partition rather than the gapped one the
+/// filter leaves behind.
 pub fn chunk_by_words(text: &str, words_per_chunk: usize, overlap: usize) -> Vec<(usize, usize)> {
-    // Merge any word_bounds segment edge that would split a grapheme
-    // cluster (the SARA AM edge, see `merge_mid_cluster_boundaries`)
-    // before filtering out whitespace-only segments: the merge relies on
-    // `word_bounds`' raw covering-partition contiguity, which the
-    // whitespace filter below would otherwise break (it opens gaps).
+    let mut chunker = SegmentWindowChunker::new(words_per_chunk, overlap);
+    if text.is_ascii() {
+        for span in segmentation_impl::ascii_non_whitespace_word_bounds(text) {
+            chunker.push_segment(span);
+        }
+        return chunker.finish();
+    }
     let graphemes = GraphemeIndex::build(text, char_count(text));
-    let merged = merge_mid_cluster_boundaries(segmentation_impl::word_bounds(text), &graphemes);
-    let bounds = retain_non_whitespace_segments(text, merged);
-    chunk_by_segments(&bounds, words_per_chunk, overlap)
+    let mut pending: Option<(usize, usize, bool)> = None;
+    let mut cp_start = 0usize;
+    for segment in text.split_word_bounds() {
+        let (cp_len, has_non_ws) = segmentation_impl::segment_cp_len_and_non_ws(segment);
+        let cp_end = cp_start + cp_len;
+        match pending.as_mut() {
+            // A segment starting mid-cluster extends the open one (the
+            // merge-before-filter step); every other segment closes it.
+            Some((_, end, open_non_ws)) if !graphemes.is_boundary(cp_start) => {
+                *end = cp_end;
+                *open_non_ws |= has_non_ws;
+            }
+            _ => {
+                if let Some((start, end, true)) = pending.replace((cp_start, cp_end, has_non_ws)) {
+                    chunker.push_segment((start, end));
+                }
+            }
+        }
+        cp_start = cp_end;
+    }
+    if let Some((start, end, true)) = pending {
+        chunker.push_segment((start, end));
+    }
+    chunker.finish()
 }
 
 /// [`chunk_by_words`]'s sentence-count twin: each chunk spans
 /// `sentences_per_chunk` consecutive UAX #29 sentence segments
 /// (`sentence_bounds`), `overlap` sentences repeated. Same contract,
 /// same preconditions, same empty-input answer, same
-/// grapheme-cluster-safe window edges (see [`chunk_by_words`]'s docs).
+/// grapheme-cluster-safe window edges (see [`chunk_by_words`]'s docs),
+/// streamed into `SegmentWindowChunker` the same way.
 pub fn chunk_by_sentences(
     text: &str,
     sentences_per_chunk: usize,
     overlap: usize,
 ) -> Vec<(usize, usize)> {
-    // Same grapheme-cluster merge as chunk_by_words, applied to
-    // sentence_bounds' segments (also a covering, contiguous partition,
-    // so the merge's contiguity assumption holds directly: no
-    // whitespace-filter step exists here to reorder around).
+    let mut chunker = SegmentWindowChunker::new(sentences_per_chunk, overlap);
+    if text.is_ascii() {
+        // SB3 keeps `\r\n` together, the only grapheme join ASCII has, so
+        // the byte spans are already cluster-aligned codepoint spans.
+        for span in segmentation_impl::ascii_sentence_bounds(text) {
+            chunker.push_segment(span);
+        }
+        return chunker.finish();
+    }
     let graphemes = GraphemeIndex::build(text, char_count(text));
-    let bounds = merge_mid_cluster_boundaries(segmentation_impl::sentence_bounds(text), &graphemes);
-    chunk_by_segments(&bounds, sentences_per_chunk, overlap)
+    let mut pending: Option<(usize, usize)> = None;
+    let mut cp_start = 0usize;
+    for segment in text.split_sentence_bounds() {
+        let cp_end = cp_start + segmentation_impl::codepoint_len(segment);
+        match pending.as_mut() {
+            Some((_, end)) if !graphemes.is_boundary(cp_start) => *end = cp_end,
+            _ => {
+                if let Some(span) = pending.replace((cp_start, cp_end)) {
+                    chunker.push_segment(span);
+                }
+            }
+        }
+        cp_start = cp_end;
+    }
+    if let Some(span) = pending {
+        chunker.push_segment(span);
+    }
+    chunker.finish()
 }
 
 /// Paragraph boundaries: `text` split on maximal runs of 2+ newline
@@ -1521,6 +1642,192 @@ mod tests {
     }
 
     #[test]
+    fn chunk_by_word_or_sentence_without_units_skips_the_window_checks() {
+        // No segment ever reaches the window, so the preconditions are
+        // never checked: an input with no units answers [] even when the
+        // window shape is the one the pyo3 layer rejects. This is the
+        // order `chunk_by_segments` has always kept for empty bounds, now
+        // kept by the deferred check in the stream too.
+        assert_eq!(chunk_by_words("", 0, 0), Vec::<(usize, usize)>::new());
+        assert_eq!(chunk_by_words("   ", 0, 0), Vec::<(usize, usize)>::new());
+        assert_eq!(
+            chunk_by_words("\u{a0}\u{2003}", 0, 0),
+            Vec::<(usize, usize)>::new()
+        );
+        assert_eq!(chunk_by_sentences("", 0, 0), Vec::<(usize, usize)>::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "per_chunk must be at least 1, got 0")]
+    fn chunk_by_words_panics_on_zero_per_chunk_once_a_token_arrives() {
+        chunk_by_words("one two", 0, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "per_chunk must be at least 1, got 0")]
+    fn chunk_by_sentences_panics_on_zero_per_chunk_once_a_sentence_arrives() {
+        chunk_by_sentences("One. Two.", 0, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "overlap must be less than per_chunk")]
+    fn chunk_by_words_panics_when_overlap_reaches_per_chunk() {
+        chunk_by_words("one two", 2, 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "overlap must be less than per_chunk")]
+    fn chunk_by_sentences_panics_when_overlap_reaches_per_chunk() {
+        chunk_by_sentences("One. Two.", 2, 2);
+    }
+
+    #[test]
+    fn chunk_by_words_answers_a_huge_per_chunk_in_constant_memory() {
+        // Asking for one chunk of everything is a legitimate call shape,
+        // so neither window state may size itself from per_chunk: a
+        // `with_capacity(per_chunk)` buffer would abort on allocation
+        // (capacity overflow at `usize::MAX`, an OOM at `MAX - 1`).
+        // Reaching the answer at all is the O(1)-memory proof, for the
+        // overlapping state and its stride arithmetic both.
+        assert_eq!(chunk_by_words("hello world", usize::MAX, 1), [(0, 11)]);
+        assert_eq!(
+            chunk_by_words("hello world", usize::MAX, usize::MAX - 1),
+            [(0, 11)]
+        );
+    }
+
+    #[test]
+    fn every_ascii_word_and_sentence_boundary_is_a_grapheme_boundary() {
+        // What licenses the pure-ASCII fast paths: WB3 and SB3 keep `\r\n`
+        // together, that is ASCII's only grapheme join, so every boundary
+        // either segmenter can cut on is already a cluster boundary, the
+        // byte offsets are the codepoint offsets, and no merge step or
+        // `GraphemeIndex` is needed. Exhaustive over every ordered pair of
+        // ASCII bytes, plus three-byte contexts a pair cannot reach (a CRLF
+        // at either end of the text and back-to-back CRLF runs).
+        fn assert_aligned(text: &str) {
+            let boundaries: HashSet<usize> = grapheme_boundary_chars(text).into_iter().collect();
+            for (start, segment) in text.split_word_bound_indices() {
+                let end = start + segment.len();
+                assert!(
+                    boundaries.contains(&start) && boundaries.contains(&end),
+                    "word segment {segment:?} splits a cluster in {text:?}"
+                );
+            }
+            for (start, segment) in text.split_sentence_bound_indices() {
+                let end = start + segment.len();
+                assert!(
+                    boundaries.contains(&start) && boundaries.contains(&end),
+                    "sentence segment {segment:?} splits a cluster in {text:?}"
+                );
+            }
+        }
+        let mut text = String::new();
+        for first in 0..=127u8 {
+            for second in 0..=127u8 {
+                text.clear();
+                text.push(char::from(first));
+                text.push(char::from(second));
+                assert_aligned(&text);
+            }
+        }
+        for case in ["a\r\n", "\r\r\n", "\r\n\n", ".\r\nA", "\r\n\r\n", "\n\r\nA"] {
+            assert_aligned(case);
+        }
+    }
+
+    #[test]
+    fn both_chunkers_match_the_references_on_adversarial_non_ascii_cluster_edges() {
+        // The streaming merge-before-filter step is only reached by
+        // non-ASCII text, and the shapes below are the raw segment chains
+        // that make it load-bearing: a Prepend (`U+0600`) followed by a
+        // space and then a combining mark is three word segments in one
+        // cluster, so a filter applied before the merge would drop the
+        // middle segment's cluster instead of keeping it whole. Each case
+        // is pinned bit for bit to the former implementation over every
+        // window shape, `overlap = 0` included.
+        let cases = [
+            " \u{301}",
+            "a \u{301}b",
+            "\u{600} ",
+            "\u{600} \u{301}",
+            "x\u{600} y",
+            "x0\u{e33}y0\u{e33}z",
+            "One 0\u{e33} fish. Two 0\u{e33} fish.",
+            // The sentence-side merge: SB11 breaks after the `.`, and the
+            // SARA AM that follows is a SpacingMark, so the raw sentence
+            // boundary lands inside one grapheme cluster.
+            "x.\u{e33}Y",
+            "\u{1f469}\u{200d}\u{1f52c} caf\u{e9}",
+            "\u{a0}",
+            "\u{a0}\u{a0} ",
+            "caf\u{e9}\u{a0}\u{1f600}e\u{301}",
+            "\u{1f600}\u{301} \u{1d11e} \u{10348}",
+        ];
+        for text in cases {
+            assert!(!text.is_ascii(), "{text:?} would take the ASCII fast path");
+            for per_chunk in 1usize..=3 {
+                for overlap in 0..per_chunk {
+                    assert_eq!(
+                        chunk_by_words(text, per_chunk, overlap),
+                        chunk_by_words_reference(text, per_chunk, overlap),
+                        "chunk_by_words: text={text:?} per={per_chunk} ov={overlap}"
+                    );
+                    assert_eq!(
+                        chunk_by_sentences(text, per_chunk, overlap),
+                        chunk_by_sentences_reference(text, per_chunk, overlap),
+                        "chunk_by_sentences: text={text:?} per={per_chunk} ov={overlap}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn word_and_sentence_chunkers_match_references_across_unicode_segment_chains() {
+        // Exercise merge-before-filter over arbitrary runs, not only the
+        // named cluster shapes: whitespace can sit between Prepend and
+        // Extend codepoints, and sentence terminators can border the same
+        // clusters. Every window shape must still match the list-based
+        // implementation exactly.
+        let alphabet = [
+            'x',
+            ' ',
+            '.',
+            '\n',
+            '\u{301}',
+            '\u{600}',
+            '\u{e33}',
+            '\u{a0}',
+            '\u{1f600}',
+        ];
+        let mut state = 0x4d595df4d0f33173u64;
+        for _ in 0..200 {
+            let mut text = String::new();
+            for _ in 0..(state % 40 + 1) as usize {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                text.push(alphabet[(state >> 33) as usize % alphabet.len()]);
+            }
+            for per_chunk in 1usize..=4 {
+                for overlap in 0..per_chunk {
+                    assert_eq!(
+                        chunk_by_words(&text, per_chunk, overlap),
+                        chunk_by_words_reference(&text, per_chunk, overlap),
+                        "chunk_by_words: text={text:?} per={per_chunk} ov={overlap}"
+                    );
+                    assert_eq!(
+                        chunk_by_sentences(&text, per_chunk, overlap),
+                        chunk_by_sentences_reference(&text, per_chunk, overlap),
+                        "chunk_by_sentences: text={text:?} per={per_chunk} ov={overlap}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn paragraph_bounds_splits_on_blank_line_runs() {
         let text = "First para.\n\nSecond para.\n\nThird para.";
         let bounds = paragraph_bounds(text);
@@ -1721,6 +2028,32 @@ mod tests {
                         assert!(start > p, "per_chunk={per_chunk}, overlap={overlap}");
                     }
                     prev_start = Some(start);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn segment_window_chunker_matches_chunk_by_segments_over_every_window_shape() {
+        // The streaming window must be the list window: same chunks, same
+        // order, including the partial tail and the exact-multiple case
+        // where an unconditional end-of-stream flush would repeat the last
+        // full window as a shorter copy of itself. Gapped spans keep the
+        // window's start and end derivations honest (a start is never a
+        // previous end, so an off-by-one cannot hide in contiguity).
+        for n in 0..=12usize {
+            let bounds: Vec<(usize, usize)> = (0..n).map(|i| (3 * i, 3 * i + 2)).collect();
+            for per_chunk in 1usize..=6 {
+                for overlap in 0..per_chunk {
+                    let mut chunker = SegmentWindowChunker::new(per_chunk, overlap);
+                    for &span in &bounds {
+                        chunker.push_segment(span);
+                    }
+                    assert_eq!(
+                        chunker.finish(),
+                        chunk_by_segments(&bounds, per_chunk, overlap),
+                        "n={n}, per_chunk={per_chunk}, overlap={overlap}"
+                    );
                 }
             }
         }

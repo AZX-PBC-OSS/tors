@@ -10,13 +10,15 @@
 //! Offset residue: `fold_with_offsets` marshals one `str` (or reuses the
 //! original) and stores the requested O(output) index vectors on the result.
 //! Each `.origins` / `.origin_ends` read builds a fresh Python list directly
-//! from the stored slice without cloning the Rust vector, yielding the GIL
-//! across chunks on multi-million-entry maps so concurrent threads stay
-//! responsive while the frozen object's internal map cannot be mutated.
+//! from the stored slice without cloning the Rust vector, releasing the GIL
+//! through the shared `ChunkedYield` cadence (once per ~7ms, sampled at
+//! 4,096-item boundaries) on large maps so concurrent threads stay responsive
+//! while the frozen object's internal map cannot be mutated.
 //! `unfold_spans` extracts caller spans under a data-scale cap, refuses a
 //! changed fold that was made without offsets (there is no map to answer with),
-//! maps every span in a detached Rust pass, and marshals the output list in
-//! GIL-yielding chunks.
+//! maps every span in a detached Rust pass, and yields through the same
+//! `ChunkedYield` cadence while it walks the argument spans and marshals the
+//! output list.
 //!
 //! The fold's own argument and output refusals are `ValueError`s carrying the
 //! engine's shared `.kind` classification: `char_limit_exceeded` for a
@@ -36,7 +38,7 @@ use crate::py::_borrow::{
     extract_optional_usize_with_kind, quoted_names,
 };
 use crate::py::_limit::with_refused_kind;
-use crate::py::{GIL_YIELD_CHUNK, slice_to_list};
+use crate::py::{ChunkedYield, slice_to_list};
 use crate::redactor_error::RedactorErrorKind;
 
 /// The `mode=` parameter's closed set for `strip_invisible`.
@@ -407,15 +409,14 @@ pub fn unfold_spans(
     }
     let mut raw_bounds: Vec<(i64, i64)> = Vec::new();
     let mut dicts: Vec<(usize, Py<PyDict>)> = Vec::new();
-    for item in spans.try_iter()? {
+    let mut cadence = ChunkedYield::new();
+    for (index, item) in spans.try_iter()?.enumerate() {
         if raw_bounds.len() == MAX_QUALITY_SPANS {
             return Err(PyValueError::new_err(
                 "unfold_spans() spans sequence yielded too many items: refusing an unbounded batch",
             ));
         }
-        if !raw_bounds.is_empty() && raw_bounds.len().is_multiple_of(GIL_YIELD_CHUNK) {
-            py.detach(std::thread::yield_now);
-        }
+        cadence.at(py, index);
         let item = item?;
         if let Ok(tuple) = item.cast::<PyTuple>() {
             if tuple.len() != 2 {
@@ -452,12 +453,15 @@ pub fn unfold_spans(
         .detach(|| map_all_spans(&raw_bounds, chars, origins, origin_ends))
         .map_err(PyValueError::new_err)?;
 
+    if dicts.is_empty() {
+        return slice_to_list(py, &mapped);
+    }
+
     let out = PyList::empty(py);
+    let mut cadence = ChunkedYield::over(mapped.len());
     let mut dict_cursor = 0usize;
     for (idx, (start, end)) in mapped.into_iter().enumerate() {
-        if idx > 0 && idx.is_multiple_of(GIL_YIELD_CHUNK) {
-            py.detach(std::thread::yield_now);
-        }
+        cadence.at(py, idx);
         if dict_cursor < dicts.len() && dicts[dict_cursor].0 == idx {
             let dict = dicts[dict_cursor].1.bind(py);
             dict_cursor += 1;

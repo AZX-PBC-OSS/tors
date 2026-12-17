@@ -281,6 +281,58 @@ def test_the_thread_cpu_measurement_ignores_time_the_thread_did_not_run(monkeypa
     assert (alone_ms, quad_ms, descheduled_ms) == pytest.approx((2.0, 8.0, 2.0))
 
 
+def test_the_thread_cpu_measurement_stops_the_clock_before_tearing_the_result_down(
+    monkeypatch,
+) -> None:
+    """``min_thread_cpu_ms`` measures the CALL, not the caller's teardown, and
+    keeps at most one sample's result alive at a time: the closing
+    ``time.thread_time()`` read happens strictly before the result's
+    ``__del__``, and each sample's result is destroyed before the next sample
+    runs, so the ``Py_DECREF`` cascade and allocator work of discarding a large
+    return value never land in the measured window or stack across samples.
+    The doubled clock and a result that records its own lifecycle pin the order
+    deterministically (warmup=0, samples=2, no sleeps, no load): a spelling
+    that discards the result inside the timed window fires ``__del__`` between
+    the two clock reads, and one that retains results across samples exceeds a
+    peak live count of 1."""
+    events: list[str] = []
+    state = {"created": 0, "live": 0, "max_live": 0}
+
+    class RecordingClock(_FakeClock):
+        def thread_time(self) -> float:
+            events.append("clock")
+            return self.cpu
+
+    class Result:
+        def __init__(self) -> None:
+            state["created"] += 1
+            self.tag = state["created"]
+            state["live"] += 1
+            state["max_live"] = max(state["max_live"], state["live"])
+            events.append(f"init:{self.tag}")
+
+        def __del__(self) -> None:
+            state["live"] -= 1
+            events.append(f"del:{self.tag}")
+
+    monkeypatch.setattr(loop_harness, "time", RecordingClock())
+
+    min_thread_cpu_ms(Result, samples=2, warmup=0)
+
+    assert events == [
+        "clock",
+        "init:1",
+        "clock",
+        "del:1",
+        "clock",
+        "init:2",
+        "clock",
+        "del:2",
+    ], events
+    assert state["live"] == 0
+    assert state["max_live"] == 1
+
+
 @pytest.mark.timing
 def test_the_process_cpu_measurement_captures_worker_thread_cpu_and_ignores_sleep() -> None:
     """``min_process_cpu_ms`` sums CPU burned on a spawned worker thread

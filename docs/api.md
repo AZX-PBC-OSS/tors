@@ -10,11 +10,12 @@ heartbeat instead of feeding it (the inverted static pin in
 utf16's twin must). `unfold_spans` follows the detached-core model with
 GIL-yielding chunked marshalling: it validates and extracts caller spans under
 a 2,000,000-span ceiling (`ValueError` past the cap), runs the span mapping
-detached under `py.detach`, and yields the GIL across chunks on large input
-and output batches (and `FoldedText.origins` builds its fresh Python list in
-GIL-yielding chunks on multi-million-entry maps). The heartbeat cells
-in `tests/test_gil_release.py` cover the fold-family functions' native
-passes behaviorally.
+detached under `py.detach`, and releases the GIL once per ~7ms (sampled at
+4,096-item boundaries) on large input and output batches (and
+`FoldedText.origins` / `FoldedText.origin_ends` build their fresh Python lists
+with the same ~7ms / 4,096-item release cadence on large maps). The heartbeat
+cells in `tests/test_gil_release.py` cover the fold-family functions' native
+passes and `unfold_spans` behaviorally.
 Signatures below are the typed surface of
 `python/tors/__init__.pyi` (with public type aliases and `TypedDict`s
 defined in `python/tors/_types.py` and re-exported by both `tors` and
@@ -2669,11 +2670,11 @@ list the caller already built, with no whole-text pass to hide.
 
 **GIL behavior**: `unfold_spans` validates and extracts spans under the
 2,000,000-span ceiling, runs the span mapping detached under `py.detach`,
-and yields the GIL across chunks (every 4,096 items) while extracting large
-input batches and constructing the output list of tuples or dicts so
-concurrent threads stay responsive. Because marshalling a very large span
-list still occupies the calling coroutine's turn on an event loop, hop to a
-thread (`asyncio.to_thread`) the way [Async use](async.md) describes when a
+and releases the GIL once per ~7ms (sampled at 4,096-item boundaries) while
+extracting large input batches and constructing the output list of tuples or
+dicts so concurrent threads stay responsive. Because marshalling a very large
+span list still occupies the calling coroutine's turn on an event loop, hop to
+a thread (`asyncio.to_thread`) the way [Async use](async.md) describes when a
 large span list must not block the loop, or keep inline span lists modest.
 
 ## `tors.nfc` / `tors.nfd` / `tors.nfkc` / `tors.nfkd`
@@ -2899,8 +2900,9 @@ with the other span-returning functions called on the same text. Clusters are
 denser than word segments, 3.433x on the reference prose corpus (12.58M spans
 against `word_bounds`' 3.67M at 12 MiB), which is why this return is the
 segmentation family's largest. Large lists are built in chunks that periodically
-release the GIL (roughly every 7 ms) so a concurrent event loop stays
-responsive (pinned in `tests/test_gil_release.py`). The one cost no chunking
+release the GIL (roughly every 7 ms) and keep it released long enough for a
+waiting thread to take it, so a concurrent event loop stays responsive (pinned
+in `tests/test_gil_release.py`). The one cost no chunking
 can spread is the caller's own teardown: CPython frees a dropped
 multi-million-span list in a single GIL-held pass whichever thread drops it.
 The iterator below never builds that list.
@@ -7951,13 +7953,20 @@ raises `ValueError`: the chunk stride is `words_per_chunk - overlap` tokens, and
 unlike `chunk_text`'s character-granularity overlap this stride is always `>= 1` by
 construction once validated, so forward progress needs no runtime fallback.
 
-Cost at document scale: one `word_bounds` walk, one grapheme boundary index (a
-one-bit-per-codepoint bitmap; on pure-ASCII text it is two SIMD byte scans, no
-segmentation walk, shared with `chunk_hierarchical` and `chunk_by_sentences`), a
-zero-copy merge fast path when no boundary needs it, and one streaming decode pass
-for the token filter. Measured on 12 MiB of prose (min-of-3, `tools/bench_chunking.py`):
-~160 ms, ~90 MiB transient (the word-bounds list itself). Before this change it built a `HashSet` of every grapheme boundary
-plus a whole-text `Vec<char>` unconditionally: ~1.9 s and ~500 MiB on the same input.
+Cost at document scale: one streaming UAX #29 word walk fed straight into the
+windowing state machine, with no intermediate bounds list. Pure-ASCII text takes a
+byte-level fast path that skips the grapheme work entirely (WB3 keeps `\r\n`
+together, ASCII's only grapheme join, so every ASCII word boundary is already a
+cluster boundary); any other text builds the one-bit-per-codepoint grapheme
+boundary bitmap once and merges the segments that share a mid-cluster edge while
+streaming, so no chunk edge can land inside a cluster. Measured on 12 MiB of prose
+(min-of-N, `tools/bench_chunking.py`): ~52 ms, with the child's peak RSS topping
+out ~2 MiB over a corpus-only baseline (the returned spans plus the scan's
+transients). Before the streaming rewrite the call
+materialized the whole `word_bounds` list plus a grapheme boundary index and merged
+them in a second pass: ~160 ms and ~90 MiB transient on the same input; the original
+spelling built a `HashSet` of every grapheme boundary plus a whole-text `Vec<char>`
+unconditionally: ~1.9 s and ~500 MiB.
 
 ```python
 tors.chunk_by_words("one two three four five six seven", 3)

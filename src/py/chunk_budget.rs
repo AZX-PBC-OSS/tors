@@ -32,7 +32,9 @@
 //! (`len`, a native tokenizer) never enters CPython's eval loop, so this
 //! binding samples elapsed time every 16 calls and, once
 //! `max(2 * sys.getswitchinterval(), 2 ms)` has passed, releases the GIL
-//! for a thread yield. Because the cadence is twice the switch interval, a
+//! through `yield_gil`, which holds it open for the crate's 100 us handoff
+//! dwell (`GIL_YIELD_DWELL` in `src/py/mod.rs`) instead of asking for it back
+//! straight away. Because the cadence is twice the switch interval, a
 //! waiting thread always gets one full interval between releases to time
 //! out and ask for the GIL, and the next release satisfies that request;
 //! it never drops below 2 ms, so a caller who shrinks the interval to
@@ -61,6 +63,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyFloat, PyInt, PyString};
 
 use crate::chunk_budget_impl::{self, BudgetError};
+use crate::py::yield_gil;
 use crate::segmentation_impl;
 use crate::truncate_impl::char_count;
 
@@ -354,7 +357,7 @@ pub fn chunk_to_budget<'py>(
             if calls_since_sample >= CALLBACKS_PER_YIELD_SAMPLE {
                 calls_since_sample = 0;
                 if last_release.elapsed() >= cadence {
-                    py.detach(std::thread::yield_now);
+                    yield_gil(py);
                     last_release = Instant::now();
                 }
             }

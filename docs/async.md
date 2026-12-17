@@ -170,8 +170,8 @@ The fold family's other two members stay sync for the mirror-image reason:
 nothing, and `unfold_spans` is O(spans) index arithmetic over a span list the
 caller already built — neither normally carries a whole-text pass for the hop
 to hide. `unfold_spans` caps input batches at 2,000,000 spans (`ValueError`
-past the cap), runs its span mapping detached under `py.detach`, and yields
-the GIL across chunks on large input and output batches so concurrent threads
+past the cap), runs its span mapping detached under `py.detach`, and releases
+the GIL once per ~7ms on large input and output batches so concurrent threads
 stay responsive; keep inline span lists modest, or hop to a thread
 (`await asyncio.to_thread(...)`) when a large span list must not occupy a
 coroutine's turn on the event loop.

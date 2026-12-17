@@ -271,9 +271,12 @@ bookkeeping or levels it never reaches. Measured on 12 MiB of prose
   supplied zero cuts.
 - The unconditional `Vec<char>` + grapheme-boundary `HashSet` the chunkers
   used to build up front is gone, replaced by a lazily-built
-  one-bit-per-codepoint bitmap (two SIMD scans on pure-ASCII text):
+  one-bit-per-codepoint bitmap (two SIMD scans on pure-ASCII text), and
+  `chunk_by_words`/`chunk_by_sentences` stream their segments through the
+  windowing state machine in one pass instead of materializing a bounds
+  list first (pure-ASCII text skips the grapheme bitmap entirely):
   `chunk_by_words` over 12 MiB went from ~1.9 s and ~500 MiB transient to
-  ~160 ms and ~90 MiB.
+  ~160 ms and ~90 MiB, and to ~52 ms and ~2 MiB once the walk streamed.
 
 The line and paragraph twins are byte-level scans: `memchr2` hops between
 break bytes behind an 8-byte inline density window (dense break runs never

@@ -62,6 +62,7 @@ transients. Run with `uv run --no-sync python tools/bench_chunking.py`.
 from __future__ import annotations
 
 import os
+import resource
 import subprocess
 import sys
 import tempfile
@@ -243,6 +244,17 @@ with open(out_path, "w") as f:
 """
 
 
+def _child_rss_kib(rusage: resource.struct_rusage) -> int:
+    """The reaped child's ``ru_maxrss`` normalized to KiB: Linux reports
+    KiB natively, Darwin bytes (the one platform difference that matters
+    here; verified by allocating 64 MiB in a child and reading ~80.5M
+    back on this Mac)."""
+    kib = int(rusage.ru_maxrss)
+    if sys.platform == "darwin":
+        kib = round(kib / 1024)
+    return kib
+
+
 def _run_cell(kind: str, size: int, line: str) -> tuple[float, int]:
     """One fresh child: (min-of-N wall ms, that child's peak RSS in KiB).
     The timing crosses via a temp file and the child is reaped with
@@ -269,7 +281,7 @@ def _run_cell(kind: str, size: int, line: str) -> tuple[float, int]:
         if proc.returncode != 0:
             raise RuntimeError(f"cell child failed: {kind}/{size} exit {proc.returncode}")
         best_ms = float(tmp.read().strip())
-    return best_ms, int(rusage.ru_maxrss)
+    return best_ms, _child_rss_kib(rusage)
 
 
 def main() -> None:

@@ -10,8 +10,12 @@
 //! `_borrow` (the shared list/dict argument walks and validators, private
 //! to the py layer), `_limit` (the shared input-limit argument contract and
 //! pre-borrow cap), `GIL_YIELD_CHUNK` (the chunk size for large list
-//! marshalling passes that yield the GIL), `slice_to_list` (the shared
-//! chunked list marshalling behind `FoldedText.origins`,
+//! marshalling passes that yield the GIL), `yield_gil` (the shared GIL handoff
+//! used by those passes and by the callback loop in `chunk_budget.rs`),
+//! `ChunkedYield` (the shared ~7ms / 4,096-item release cadence behind
+//! `slice_to_list` and `unfold_spans`; `chunk_budget.rs` intentionally keeps
+//! its own switch-interval cadence for Python callbacks), `slice_to_list`
+//! (the shared chunked list marshalling behind `FoldedText.origins`,
 //! `FoldedText.origin_ends`, `CompiledRegex.find_spans`,
 //! `grapheme_bounds`, and `word_bounds`), and the
 //! `eager_iter_class!` macro (the shared
@@ -19,8 +23,9 @@
 
 use std::time::{Duration, Instant};
 
+use pyo3::exceptions::PyOverflowError;
 use pyo3::prelude::*;
-use pyo3::types::PyList;
+use pyo3::types::{PyInt, PyList};
 
 mod _borrow;
 mod _limit;
@@ -32,38 +37,184 @@ mod _limit;
 /// cadence and release the GIL once `GIL_YIELD_INTERVAL` has passed.
 pub(crate) const GIL_YIELD_CHUNK: usize = 4_096;
 
-/// Minimum time between GIL yields in `slice_to_list` (safely past CPython's
-/// default 5ms switch interval, with 2ms of headroom for OS timer slack).
+/// Minimum time between the [`ChunkedYield`] releases a chunked loop pays
+/// (safely past CPython's default 5ms switch interval, with 2ms of headroom
+/// for OS timer slack).
 ///
 /// In CPython's `ceval_gil.c`, a waiting thread only sets `gil_drop_request`
 /// after its 5ms `COND_TIMED_WAIT` expires, and `drop_gil` only waits for a
 /// forced handoff when `gil_drop_request` is set. Detaching faster than 5ms
 /// signals the condition variable early, resets the waiter's timer before it
 /// expires, and lets a worker thread on multi-core Linux re-acquire the GIL
-/// immediately after `sched_yield`, starving the waiting thread.
+/// immediately after a yield, starving the waiting thread.
 const GIL_YIELD_INTERVAL: Duration = Duration::from_millis(7);
+
+/// How long [`yield_gil`] keeps the GIL released: long enough for a waiting
+/// thread to be scheduled onto a core and take it, and far shorter than
+/// `GIL_YIELD_INTERVAL`.
+///
+/// Dropping the GIL and asking for it back straight away does not hand it to
+/// a waiter. `sched_yield` (``std::thread::yield_now``) is only a scheduling
+/// hint and does not guarantee the waiter runs: on macOS the releasing thread
+/// re-acquired the lock microseconds later. The waiter then had to wait out
+/// its own switch-interval timer, and won only inside the short window the
+/// next release opens for a forced handoff; each lost race costs a whole
+/// interval, which is how a 7ms cadence becomes 40-50ms of event-loop
+/// blockage. Sleeping deschedules the releasing thread, so the waiter takes
+/// the GIL as soon as the kernel runs it. Measured on macOS/arm64 (assembled
+/// extension, min-of-4 worst heartbeat gap during an 8.39M-span
+/// `grapheme_bounds` marshalling): `yield_now` 73-78ms, a 100us dwell
+/// 49-62ms, a 200us dwell 59-74ms, so the shorter dwell costs half as much
+/// (about 1.4% of a marshal-heavy pass at the 7ms cadence) and loses nothing
+/// measurable.
+const GIL_YIELD_DWELL: Duration = Duration::from_micros(100);
+
+/// Release the GIL long enough for a waiting thread to take it: the shared
+/// yield every chunked marshalling pass and callback loop uses at its cadence
+/// boundary, so the handoff policy cannot drift across them.
+pub(crate) fn yield_gil(py: Python<'_>) {
+    py.detach(|| std::thread::sleep(GIL_YIELD_DWELL));
+}
+
+/// The release cadence shared by the crate's chunked marshalling and handoff
+/// loops: check for a boundary every `GIL_YIELD_CHUNK` items and release at
+/// most once per `GIL_YIELD_INTERVAL`.
+///
+/// One definition, because the boundary and the interval are one policy and
+/// splitting them is how the loops drifted apart: `unfold_spans` released on
+/// the item count alone, so every 4,096-span chunk slept through
+/// `GIL_YIELD_DWELL` whether or not a waiter could have been starved. Its
+/// argument and output walks cover about 1ms of work per chunk, so the count
+/// made it detach roughly 25 times more often than the interval does (488
+/// against ~19 at a million spans), which measured out at 23% to 43% of the
+/// pre-fix call's wall depending on batch size (figures in
+/// tests/test_gil_release.py's module header). Releasing on elapsed time at
+/// the boundary keeps the handoff what `slice_to_list`'s calibrated bands
+/// measured, keeps the clock read to one per chunk, and costs a fast loop
+/// nothing it does not need.
+pub(crate) struct ChunkedYield {
+    /// The last release, or the loop's start; `None` when built via
+    /// [`Self::over`] for a loop that cannot reach a boundary, so a short
+    /// known-length call reads no clock at all.
+    last: Option<Instant>,
+}
+
+impl ChunkedYield {
+    /// The cadence for a walk whose length is not known up front. Reads the
+    /// clock once at construction so elapsed time is tracked from loop start.
+    pub(crate) fn new() -> Self {
+        Self {
+            last: Some(Instant::now()),
+        }
+    }
+
+    /// The cadence for a loop of exactly `items` items, armed only when the
+    /// loop can reach a boundary.
+    pub(crate) fn over(items: usize) -> Self {
+        Self {
+            last: (items > GIL_YIELD_CHUNK).then(Instant::now),
+        }
+    }
+
+    /// Release the GIL if `index` is a chunk boundary and `GIL_YIELD_INTERVAL`
+    /// has passed since the last release. `index` is the loop's zero-based
+    /// item position, so the loop's first item never yields.
+    pub(crate) fn at(&mut self, py: Python<'_>, index: usize) {
+        if self.due(index) {
+            yield_gil(py);
+            self.last = Some(Instant::now());
+        }
+    }
+
+    /// Whether `index` is a boundary whose interval has elapsed.
+    fn due(&self, index: usize) -> bool {
+        index != 0
+            && index.is_multiple_of(GIL_YIELD_CHUNK)
+            && self
+                .last
+                .is_some_and(|last| last.elapsed() >= GIL_YIELD_INTERVAL)
+    }
+}
 
 /// Item types accepted by [`slice_to_list`].
 ///
-/// Sealed to the two concrete item shapes the five callers marshal:
+/// Sealed to the two concrete item shapes its callers marshal:
 /// `usize` (`FoldedText.origins`, `FoldedText.origin_ends`) and
-/// `(usize, usize)` (`CompiledRegex.find_spans`, `grapheme_bounds`,
-/// `word_bounds`).
+/// `(usize, usize)` (`CompiledRegex.find_spans`, tuple-only `unfold_spans`,
+/// `grapheme_bounds`, `word_bounds`).
 pub(crate) trait SliceListItem: Copy {
-    fn into_list_item<'py>(self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>>;
+    /// Per-call scratch carried from one item to the next, so a Python object
+    /// the next item needs can be handed over instead of built twice.
+    type State<'py>;
+
+    /// The scratch a fresh call starts with. The caller allocates it once
+    /// before the fill loop, never per item.
+    fn init_state<'py>() -> Self::State<'py>;
+
+    /// Convert one item into its Python object. `next` is the item that will
+    /// follow, or `None` for the last one, so an item can decide whether
+    /// keeping a value alive in `state` would be used or wasted.
+    fn into_list_item<'py>(
+        self,
+        py: Python<'py>,
+        next: Option<Self>,
+        state: &mut Self::State<'py>,
+    ) -> PyResult<Bound<'py, PyAny>>;
 }
 
 impl SliceListItem for usize {
+    type State<'py> = ();
+
     #[inline]
-    fn into_list_item<'py>(self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn init_state<'py>() -> Self::State<'py> {}
+
+    #[inline]
+    fn into_list_item<'py>(
+        self,
+        py: Python<'py>,
+        _next: Option<Self>,
+        _state: &mut Self::State<'py>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         Ok(self.into_pyobject(py)?.into_any())
     }
 }
 
 impl SliceListItem for (usize, usize) {
+    /// The previous span's `end` object, kept only when the next span starts
+    /// exactly where it ended, in which case the next span's `start` reuses
+    /// this same int instead of allocating an equal one.
+    type State<'py> = Option<Bound<'py, PyInt>>;
+
     #[inline]
-    fn into_list_item<'py>(self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let tuple = self.into_pyobject(py)?;
+    fn init_state<'py>() -> Self::State<'py> {
+        None
+    }
+
+    #[inline]
+    fn into_list_item<'py>(
+        self,
+        py: Python<'py>,
+        next: Option<Self>,
+        previous_end: &mut Self::State<'py>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let (start, end) = self;
+        let start_obj = match previous_end.take() {
+            Some(reused) => reused,
+            None => start.into_pyobject(py)?,
+        };
+        // A zero-width span (an empty regex match) has one value, so one int
+        // serves both slots. Python ints are immutable, so sharing is free of
+        // observable difference beyond the identity Python callers must not
+        // rely on.
+        let end_obj = if end == start {
+            start_obj.clone()
+        } else {
+            end.into_pyobject(py)?
+        };
+        if next.is_some_and(|(next_start, _)| next_start == end) {
+            *previous_end = Some(end_obj.clone());
+        }
+        let tuple = (start_obj, end_obj).into_pyobject(py)?;
         // PyTuple_New registers every newly created tuple with the cyclic GC.
         // A 2-tuple of Python ints is immutable and atomic, so it can never
         // participate in a reference cycle; untracking it matches CPython's
@@ -81,47 +232,74 @@ impl SliceListItem for (usize, usize) {
     }
 }
 
-#[repr(transparent)]
-struct ListItem<T>(T);
-
-impl<'py, T: SliceListItem> IntoPyObject<'py> for ListItem<T> {
-    type Target = PyAny;
-    type Output = Bound<'py, PyAny>;
-    type Error = PyErr;
-
-    #[inline]
-    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
-        self.0.into_list_item(py)
-    }
-}
-
 /// Marshal a slice of copyable Python-convertible items as a fresh Python
-/// list, releasing the GIL once per `GIL_YIELD_INTERVAL` (checked every
-/// `GIL_YIELD_CHUNK` items) on large lists.
+/// list of exactly `items.len()` entries, releasing the GIL once per
+/// `GIL_YIELD_INTERVAL` (checked every `GIL_YIELD_CHUNK` items) on large
+/// lists and holding it released for `GIL_YIELD_DWELL`.
 ///
-/// Shared by `FoldedText.origins`, `FoldedText.origin_ends`,
-/// `CompiledRegex.find_spans`, `grapheme_bounds`, and `word_bounds`, so the
-/// chunking policy cannot drift across them. Small inputs build the list in
-/// one shot, with no detach or clock read at all. `sentence_bounds` keeps its
+/// Shared by `FoldedText.origins`, `FoldedText.origin_ends`, tuple-only
+/// `unfold_spans`, `CompiledRegex.find_spans`, `grapheme_bounds`, and
+/// `word_bounds`, so the chunking policy cannot drift across them. The list is
+/// allocated once at its final size instead of grown by repeated `append`,
+/// which is the difference between one item-buffer allocation and a run of list
+/// resize reallocations on the million-entry results these callers produce. The
+/// empty slice returns before the sized allocation and fill loop. `sentence_bounds` keeps its
 /// plain `Vec` marshalling: sentences are far sparser than the families above,
 /// so its O(sentences) residue is proportionally smaller.
+///
+/// GC contract, and the reason this is the crate's only list filled slot by
+/// slot: `PyList_New` registers the new list with the cyclic GC while all `len`
+/// slots are still NULL. The list is untracked immediately and re-tracked only
+/// once every slot holds a real object, so no garbage collection (the item
+/// tuples are container allocations, which can start one) and no other thread
+/// running `gc.get_objects()` across the `py.detach` below can ever read a slot
+/// that is still empty. On any error or unwind the list is dropped while still
+/// untracked, and its dealloc untracks again (idempotent) and releases every
+/// slot, which is NULL-safe.
 pub(crate) fn slice_to_list<'py, T>(py: Python<'py>, items: &[T]) -> PyResult<Py<PyList>>
 where
     T: SliceListItem,
 {
-    if items.len() <= GIL_YIELD_CHUNK {
-        return Ok(PyList::new(py, items.iter().copied().map(ListItem))?.unbind());
+    if items.is_empty() {
+        return Ok(PyList::empty(py).unbind());
     }
-    let list = PyList::empty(py);
-    let mut last_yield = Instant::now();
-    for (index, chunk) in items.chunks(GIL_YIELD_CHUNK).enumerate() {
-        if index > 0 && last_yield.elapsed() >= GIL_YIELD_INTERVAL {
-            py.detach(std::thread::yield_now);
-            last_yield = Instant::now();
-        }
-        for &item in chunk {
-            list.append(ListItem(item))?;
-        }
+    let len = pyo3::ffi::Py_ssize_t::try_from(items.len())
+        .map_err(|_| PyOverflowError::new_err("more items than a Python list can hold"))?;
+    #[expect(
+        unsafe_code,
+        reason = "CPython stable-ABI PyList_New returns a new strong reference (or NULL with an exception set) to a list whose slots are all NULL, which from_owned_ptr_or_err takes ownership of"
+    )]
+    let list = unsafe { Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyList_New(len)) }?
+        .cast_into::<PyList>()?;
+    // SAFETY: the list was just created, nothing else holds a reference to it,
+    // and every slot is still NULL, so untracking it here hides it from the
+    // cyclic GC and from any other thread until the fill loop below has
+    // populated all `len` slots. `PyObject_GC_UnTrack` is idempotent on an
+    // untracked object and this list is tracked on return from `PyList_New`.
+    #[expect(
+        unsafe_code,
+        reason = "CPython stable-ABI PyObject_GC_UnTrack on a freshly allocated, still-empty list that must stay invisible to the cyclic GC until fully populated"
+    )]
+    unsafe {
+        pyo3::ffi::PyObject_GC_UnTrack(list.as_ptr().cast());
+    }
+    // No clock read and no detach at all for lists of one chunk or less.
+    let mut cadence = ChunkedYield::over(items.len());
+    let mut state = T::init_state();
+    for (index, &item) in items.iter().enumerate() {
+        cadence.at(py, index);
+        let py_item = item.into_list_item(py, items.get(index + 1).copied(), &mut state)?;
+        list.set_item(index, py_item)?;
+    }
+    // SAFETY: every slot 0..len now holds a valid object the list owns, so the
+    // list is safe to expose to the cyclic GC again. Tracking it once is the
+    // inverse of the untrack above; nothing else tracked it in between.
+    #[expect(
+        unsafe_code,
+        reason = "CPython stable-ABI PyObject_GC_Track restoring a fully populated list to the cyclic GC so callers can build reference cycles through it"
+    )]
+    unsafe {
+        pyo3::ffi::PyObject_GC_Track(list.as_ptr().cast());
     }
     Ok(list.unbind())
 }
@@ -245,4 +423,103 @@ pub(crate) fn render_char_spans(
         .iter()
         .map(|(s, e, name)| (name.clone(), index_of(*s), index_of(*e)))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunked_yield_waits_out_the_interval_before_releasing_again() {
+        let mut cadence = ChunkedYield::new();
+        // A future timestamp pins the not-yet-due side without depending on
+        // this thread's next real-time read winning against a 7ms preemption.
+        cadence.last = Some(Instant::now() + GIL_YIELD_INTERVAL);
+        assert!(!cadence.due(GIL_YIELD_CHUNK));
+        cadence.last = Some(Instant::now() - GIL_YIELD_INTERVAL);
+        assert!(cadence.due(GIL_YIELD_CHUNK));
+    }
+
+    #[test]
+    fn chunked_yield_releases_only_on_a_chunk_boundary() {
+        let mut cadence = ChunkedYield::new();
+        cadence.last = Some(Instant::now() - GIL_YIELD_INTERVAL);
+        assert!(!cadence.due(0));
+        assert!(!cadence.due(1));
+        assert!(!cadence.due(GIL_YIELD_CHUNK - 1));
+        assert!(cadence.due(GIL_YIELD_CHUNK));
+        assert!(cadence.due(GIL_YIELD_CHUNK * 3));
+    }
+
+    #[test]
+    fn chunked_yield_over_a_short_loop_arms_no_clock() {
+        assert!(ChunkedYield::over(0).last.is_none());
+        assert!(ChunkedYield::over(GIL_YIELD_CHUNK).last.is_none());
+        assert!(ChunkedYield::over(GIL_YIELD_CHUNK + 1).last.is_some());
+    }
+
+    #[test]
+    fn chunked_yield_at_resets_the_interval_after_releasing() {
+        Python::initialize();
+        Python::attach(|py| {
+            let mut cadence = ChunkedYield::new();
+            cadence.last = Some(Instant::now() - Duration::from_secs(1));
+            let before = Instant::now();
+            cadence.at(py, GIL_YIELD_CHUNK);
+            let reset = cadence.last.expect("release keeps the clock armed");
+            assert!(
+                reset >= before,
+                "at() must refresh last after yielding so subsequent boundaries wait a full interval"
+            );
+
+            // An immediate call at the next boundary must not yield again while
+            // still inside the refreshed interval. Guard with monotonic elapsed
+            // time after the call so an OS preemption past 7ms cannot flake it.
+            cadence.at(py, GIL_YIELD_CHUNK * 2);
+            if reset.elapsed() < GIL_YIELD_INTERVAL {
+                assert_eq!(cadence.last, Some(reset));
+            }
+
+            // Deterministic non-due check independent of wall elapsed time.
+            let future = Instant::now() + GIL_YIELD_INTERVAL;
+            cadence.last = Some(future);
+            cadence.at(py, GIL_YIELD_CHUNK * 3);
+            assert_eq!(cadence.last, Some(future));
+        });
+    }
+
+    #[test]
+    fn chunked_yield_dwell_stays_bounded_and_fast_walk_does_not_amplify_yields() {
+        // Pin the dwell-to-interval policy ratio deterministically: dwell stays
+        // non-zero (so a woken waiter can take the GIL), interval stays past
+        // CPython's 5ms default switch interval, and uncontended dwell overhead
+        // stays at or below 5% of the interval.
+        assert!(GIL_YIELD_DWELL > Duration::ZERO);
+        assert!(GIL_YIELD_INTERVAL > Duration::from_millis(5));
+        assert!(
+            GIL_YIELD_DWELL * 20 <= GIL_YIELD_INTERVAL,
+            "dwell ({GIL_YIELD_DWELL:?}) exceeds 5% of interval ({GIL_YIELD_INTERVAL:?})"
+        );
+
+        // A fast synthetic walk across 64 chunk boundaries completes in
+        // microseconds and must not trigger count-gated releases.
+        Python::initialize();
+        Python::attach(|py| {
+            let mut cadence = ChunkedYield::new();
+            let started = cadence.last.expect("new() arms the clock");
+            let mut resets = 0usize;
+            let mut prev = started;
+            for index in 0..(GIL_YIELD_CHUNK * 64) {
+                cadence.at(py, index);
+                let current = cadence.last.expect("clock remains armed");
+                if current != prev {
+                    resets += 1;
+                    prev = current;
+                }
+            }
+            if started.elapsed() < GIL_YIELD_INTERVAL {
+                assert_eq!(resets, 0, "fast walk yielded before interval elapsed");
+            }
+        });
+    }
 }

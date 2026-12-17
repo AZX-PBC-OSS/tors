@@ -20,6 +20,12 @@ additivity (grapheme clusters never span a word boundary, so the per-segment
 grapheme counts sum to the whole-string count, the cross-function
 invariant).
 
+The list marshalling behind every span list here is the shared
+``slice_to_list`` helper, pinned at the end of the file: the GC state of the
+returned list and its tuples, exact values across contiguous, gapped, and
+zero-width spans, and the guarantee that a concurrent collector never observes
+a half-filled list.
+
 The API contract decisions pinned here (from the spec):
 - offsets, never string lists: ``word_bounds`` and ``grapheme_bounds``
   return ``(start, end)`` pairs in Python str index units (codepoints), so
@@ -40,12 +46,14 @@ from __future__ import annotations
 
 import gc
 import operator
+import threading
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from tors import (
+    CompiledRegex,
     grapheme_bounds,
     grapheme_bounds_iter,
     grapheme_count,
@@ -401,20 +409,6 @@ class TestGraphemeBounds:
         assert all(isinstance(span, tuple) and len(span) == 2 for span in bounds)
         assert all(isinstance(index, int) for span in bounds for index in span)
         assert all(not gc.is_tracked(span) for span in bounds)
-
-    # GIL_YIELD_CHUNK (4096), +1, and 2*chunk+1 in src/py/mod.rs.
-    @pytest.mark.parametrize("count", [4096, 4097, 8193])
-    def test_spans_are_exact_across_chunked_marshalling_boundaries(self, count: int) -> None:
-        """The bounded list return marshals in fixed-size batches and yields
-        the GIL between them, so the batch edges are where an off-by-one in
-        that shared marshalling would drop or duplicate a span: the list must
-        be exact on the one-shot path and on both sides of the first batch
-        boundary."""
-        text = "a" * count
-        expected = [(i, i + 1) for i in range(count)]
-        bounds = grapheme_bounds(text)
-        assert bounds == expected
-        assert not gc.is_tracked(bounds[0]) and not gc.is_tracked(bounds[-1])
 
     @given(st.text(alphabet=st.characters(exclude_categories=("Cn", "Cs")), max_size=48))
     @settings(max_examples=400)
@@ -978,35 +972,6 @@ class TestWordFilterProperties:
         assert word_bounds(text, filter="non_whitespace") == kept
 
 
-class TestWordBoundsMarshalling:
-    """The list API marshals through the shared chunked helper, whose yield
-    checkpoints land every 4096 items: the three sizes here pin both sides of
-    that boundary (exactly one chunk, one item past it, and two chunks plus
-    one) for every filter, and pin that each returned tuple is untracked by
-    the cyclic GC, which is what keeps millions of atomic two-tuples out of
-    the collector's queue."""
-
-    @pytest.mark.parametrize("segments", [4096, 4097, 8193])
-    @pytest.mark.parametrize("mode", _WORD_FILTERS)
-    def test_the_list_survives_the_chunk_boundaries_with_untracked_spans(
-        self, segments: int, mode: str
-    ) -> None:
-        if mode == "alphanumeric":
-            text = " ".join(["a"] * segments)
-            expected = [(2 * index, 2 * index + 1) for index in range(segments)]
-        else:
-            # Punctuation splits per codepoint and survives both wider modes,
-            # so their retained counts land exactly on each chunk boundary.
-            text = "." * segments
-            expected = [(index, index + 1) for index in range(segments)]
-        spans = word_bounds(text, filter=mode)
-        assert spans == expected
-        assert word_count(text, filter=mode) == len(expected)
-        assert list(word_bounds_iter(text, filter=mode)) == expected
-        tracked = [span for span in spans if gc.is_tracked(span)]
-        assert not tracked, f"{len(tracked)} spans stayed tracked by the cyclic GC"
-
-
 class TestWordFilterArgumentContract:
     """``filter=`` is keyword-only and fail-closed: a non-``str`` is a
     ``TypeError``, a lone surrogate is the pyo3 strict-UTF-8
@@ -1053,3 +1018,174 @@ class TestWordFilterArgumentContract:
         fn = _FILTER_FUNCTIONS[fn_name]
         with pytest.raises(UnicodeEncodeError, match="surrogates not allowed"):
             fn("ok\ud800ok", filter="words")
+
+
+# GIL_YIELD_CHUNK (src/py/mod.rs): the shared list marshalling checks its yield
+# clock and releases the GIL once per batch of this many items. Sizes straddle
+# the first batch boundary (one batch, one past it, and more than two), where a
+# dropped, duplicated, or misindexed span would show.
+_MARSHALLING_SPANS = (0, 1, 4096, 4097, 10_000)
+_NON_EMPTY_SPANS = (1, 4096, 4097, 10_000)
+
+
+class TestSharedListMarshalling:
+    """The contract of the shared ``slice_to_list`` marshalling behind every
+    span list these entry points return: ``grapheme_bounds``, ``word_bounds``,
+    and ``CompiledRegex.find_spans`` here, and the fold origin getters through
+    the same helper. The list is allocated once at its final length, kept out
+    of the cyclic GC while it is filled, and returned as an ordinary tracked
+    list holding atomic two-tuples of ints the collector never walks.
+
+    Values are pinned on the three span shapes the callers produce: contiguous
+    (each span ends where the next begins), gapped (a filtered word segment was
+    dropped), and zero-width (an empty regex match). The contiguous shape is
+    where the marshalling hands a span's ``end`` int to the next span's
+    ``start``, the gapped shape is where it must not, and the zero-width shape
+    is where one int serves both slots of a tuple. The word list values are
+    also read back through ``word_count`` and ``word_bounds_iter`` at the same
+    sizes, so the three spellings of one segmentation stay in step past the
+    batch boundary as well as inside one batch.
+    """
+
+    @pytest.mark.parametrize("spans", _MARSHALLING_SPANS)
+    def test_contiguous_spans_marshal_exactly(self, spans: int) -> None:
+        """One grapheme cluster per character, and one word segment per
+        punctuation character (WB999 splits the run), so every span ends
+        exactly where the next one starts."""
+        expected = [(index, index + 1) for index in range(spans)]
+        assert grapheme_bounds("a" * spans) == expected
+        assert word_bounds("." * spans) == expected
+        assert word_count("." * spans) == spans
+        assert list(word_bounds_iter("." * spans)) == expected
+
+    @pytest.mark.parametrize("mode", ["non_whitespace", "alphanumeric"])
+    @pytest.mark.parametrize("spans", _MARSHALLING_SPANS)
+    def test_gapped_spans_marshal_exactly(self, spans: int, mode: str) -> None:
+        """A letter followed by a space, repeated: both filtered modes drop the
+        space segments, so neighbouring spans are separated by a gap and no int
+        may be carried across one."""
+        text = "a " * spans
+        expected = [(2 * index, 2 * index + 1) for index in range(spans)]
+        assert word_bounds(text, filter=mode) == expected
+        assert word_count(text, filter=mode) == spans
+        assert list(word_bounds_iter(text, filter=mode)) == expected
+
+    @pytest.mark.parametrize("spans", _NON_EMPTY_SPANS)
+    def test_zero_width_spans_marshal_exactly(self, spans: int) -> None:
+        """An empty pattern matches at every offset including the end of the
+        text, so every match is a zero-width span (``start == end``) where both
+        tuple slots describe the same position, and a ``spans``-span result
+        comes from text one codepoint shorter. The empty result cannot arise
+        from an empty pattern (there is always the match at offset zero), so
+        ``test_an_empty_result_is_a_fresh_ordinary_list`` covers it."""
+        text = "a" * (spans - 1)
+        expected = [(index, index) for index in range(spans)]
+        assert CompiledRegex("").find_spans(text) == expected
+
+    @pytest.mark.parametrize(
+        "repetitions",
+        [1, 1365, 1366, 3333],
+        ids=["one-block", "one-chunk", "past-chunk", "ten-thousand-spans"],
+    )
+    def test_mixed_non_empty_and_zero_width_spans_marshal_exactly(
+        self, repetitions: int
+    ) -> None:
+        """Adjacent letter matches, gaps, and empty matches exercise every
+        lookahead transition in one real regex result. Reused state must be
+        consumed after adjacency and discarded across a gap, including when
+        that transition crosses a marshalling batch boundary."""
+        text = "aabb" * repetitions
+        expected = [
+            span
+            for index in range(repetitions)
+            for span in (
+                (4 * index, 4 * index + 1),
+                (4 * index + 1, 4 * index + 2),
+                (4 * index + 3, 4 * index + 3),
+            )
+        ]
+        expected.append((4 * repetitions, 4 * repetitions))
+        assert CompiledRegex("a|").find_spans(text) == expected
+
+    def test_an_empty_result_is_a_fresh_ordinary_list(self) -> None:
+        """The empty fast return hands back a new empty list per call, not a
+        shared sentinel one caller could mutate under another."""
+        first = grapheme_bounds("")
+        second = grapheme_bounds("")
+        assert first == [] and type(first) is list
+        assert first is not second
+        first.append((0, 0))
+        assert second == []
+        assert word_bounds("") == []
+        assert CompiledRegex("a").find_spans("bbb") == []
+
+    @pytest.mark.parametrize("spans", _NON_EMPTY_SPANS)
+    def test_the_list_is_gc_tracked_and_its_spans_are_not(self, spans: int) -> None:
+        """The returned list must stay an ordinary tracked list, so a caller
+        can build reference cycles through it after the fill untracked it; its
+        two-tuples of ints are atomic and immutable, so they come back untracked
+        and never queue a collection."""
+        results = (
+            grapheme_bounds("a" * spans),
+            word_bounds("." * spans),
+            CompiledRegex("").find_spans("a" * (spans - 1)),
+        )
+        for bounds in results:
+            assert len(bounds) == spans
+            assert gc.is_tracked(bounds) is True
+            tracked = [span for span in bounds if gc.is_tracked(span)]
+            assert not tracked, f"{len(tracked)} spans stayed tracked by the cyclic GC"
+
+    def test_concurrent_collection_never_sees_a_partially_filled_list(self) -> None:
+        """A million-span result keeps one marshalling pass running well past
+        the 7 ms GIL yield interval, so the fill hands the GIL away several
+        times before the list is complete. A second thread collecting garbage
+        and walking ``gc.get_objects()`` during those windows must never find a
+        list that already has its final length but not all of its spans. Such a
+        list still has NULL slots, and reading one follows a NULL pointer into
+        a crash, so the exposure is asserted through the count of the list's
+        referents instead: a NULL slot contributes none, and a complete list of
+        ``spans`` spans has exactly ``spans`` of them.
+
+        Deterministic by construction: the producer starts on an event, the
+        inspector runs until the producer signals completion, and teardown
+        joins the producer whatever happens.
+        """
+        spans = 1_000_000
+        text = "a" * spans
+        start = threading.Event()
+        done = threading.Event()
+        errors: list[BaseException] = []
+
+        def produce() -> None:
+            start.wait()
+            try:
+                # Four passes leave the window open across many GIL yields
+                # while keeping the test under a second.
+                for _ in range(4):
+                    grapheme_bounds(text)
+            except BaseException as exc:  # noqa: BLE001 -- recorded, asserted below
+                errors.append(exc)
+            finally:
+                done.set()
+
+        worker = threading.Thread(target=produce, name="grapheme-bounds-producer")
+        worker.start()
+        try:
+            start.set()
+            while not done.is_set():
+                gc.collect()
+                for candidate in gc.get_objects():
+                    # A list being filled at its final length matches on the
+                    # first check; one grown by appends never would, which is
+                    # the shape this test exists to rule out.
+                    if type(candidate) is not list or len(candidate) != spans:
+                        continue
+                    filled = len(gc.get_referents(candidate))
+                    assert filled == spans, (
+                        f"the cyclic GC saw a list of {spans} spans holding only {filled}"
+                    )
+        finally:
+            start.set()
+            worker.join()
+        assert errors == []

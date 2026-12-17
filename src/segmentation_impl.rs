@@ -90,7 +90,7 @@ pub(crate) fn is_ascii_grapheme_boundary(bytes: &[u8], pos: usize) -> bool {
 /// text skip the decode walk `chars().count()` would make. One pass over
 /// the segment, so accumulating it across a whole text stays O(text).
 #[inline]
-fn codepoint_len(segment: &str) -> usize {
+pub(crate) fn codepoint_len(segment: &str) -> usize {
     if segment.len() == 1 {
         1
     } else {
@@ -240,10 +240,13 @@ impl WordFilter {
 /// real-word rule [`WordFilter::NonWhitespace`] selects on and every
 /// term-frequency tokenizer in this crate shares.
 ///
-/// This is the rule's single definition. [`real_word_segments`],
-/// [`word_count_filtered`]'s `NonWhitespace` arm, and the `pipeline_impl`
-/// word pass all ask this function, so a change to the rule cannot leave
-/// one of them behind.
+/// [`segment_cp_len_and_non_ws`] answers the same question while it
+/// accumulates a segment's codepoint length, which the span builders and
+/// [`crate::chunk_by_segment_impl::chunk_by_words`] need anyway. This
+/// spelling stops at the first non-whitespace codepoint, because its
+/// callers (the token walks in this module and the `pipeline_impl` word
+/// pass) only ask the question and never want the length. The filtered
+/// differential tests below hold the two spellings together.
 #[inline]
 pub(crate) fn is_non_whitespace_segment(segment: &str) -> bool {
     segment.chars().any(|ch| !ch.is_whitespace())
@@ -260,6 +263,70 @@ pub(crate) fn is_non_whitespace_segment(segment: &str) -> bool {
 #[inline]
 fn is_ascii_unicode_whitespace(b: u8) -> bool {
     matches!(b, b'\t'..=b'\r' | b' ')
+}
+
+/// Streaming `(start, end)` spans of every non-whitespace UAX #29 word segment
+/// in pure-ASCII `text`.
+///
+/// Caller must ensure `text.is_ascii()`: byte offsets equal codepoint offsets
+/// 1:1 and every ASCII word boundary is already a grapheme-cluster boundary
+/// (WB3 matches GB3 on `\r\n`). Shared by [`non_whitespace_word_bounds`] and
+/// [`crate::chunk_by_segment_impl::chunk_by_words`] so the ASCII segment
+/// enumeration and whitespace filter have one definition and stay allocation-free.
+#[inline]
+pub(crate) fn ascii_non_whitespace_word_bounds(
+    text: &str,
+) -> impl Iterator<Item = (usize, usize)> + '_ {
+    debug_assert!(text.is_ascii());
+    text.split_word_bound_indices()
+        .filter_map(|(byte_start, segment)| {
+            let bytes = segment.as_bytes();
+            bytes
+                .iter()
+                .any(|&b| !is_ascii_unicode_whitespace(b))
+                .then_some((byte_start, byte_start + bytes.len()))
+        })
+}
+
+/// Streaming `(start, end)` spans of every UAX #29 sentence segment in
+/// pure-ASCII `text`.
+///
+/// Caller must ensure `text.is_ascii()`: byte offsets equal codepoint offsets
+/// 1:1 and every ASCII sentence boundary is already a grapheme-cluster boundary
+/// (SB3 matches GB3 on `\r\n`). Shared by [`sentence_bounds`] and
+/// [`crate::chunk_by_segment_impl::chunk_by_sentences`] so the ASCII sentence
+/// enumeration has one definition and stays allocation-free.
+#[inline]
+pub(crate) fn ascii_sentence_bounds(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    debug_assert!(text.is_ascii());
+    text.split_sentence_bound_indices()
+        .map(|(byte_start, segment)| (byte_start, byte_start + segment.len()))
+}
+
+/// One UAX #29 segment's codepoint length and whether it carries at least
+/// one non-whitespace codepoint, from a single decode pass: the two answers
+/// the non-whitespace word paths need, so a segmenter walk pays one pass
+/// instead of a count plus a separate filter scan. A one-byte segment is
+/// exactly one codepoint and the ASCII test answers its whitespace question
+/// directly, so short ASCII segments inside mixed text skip the decode walk entirely.
+///
+/// [`is_non_whitespace_segment`] asks the same whitespace question on its
+/// own for the callers that never want the length, and
+/// [`crate::chunk_by_segment_impl::chunk_by_words`] accumulates both halves
+/// across its non-ASCII segment stream.
+#[inline]
+pub(crate) fn segment_cp_len_and_non_ws(segment: &str) -> (usize, bool) {
+    let bytes = segment.as_bytes();
+    if bytes.len() == 1 {
+        return (1, !is_ascii_unicode_whitespace(bytes[0]));
+    }
+    let mut cp_len = 0usize;
+    let mut has_non_ws = false;
+    for ch in segment.chars() {
+        cp_len += 1;
+        has_non_ws |= !ch.is_whitespace();
+    }
+    (cp_len, has_non_ws)
 }
 
 /// The word-boundary segments of `text` (UAX #29 WB1-WB999) as
@@ -348,31 +415,12 @@ fn all_word_bounds(text: &str) -> Vec<(usize, usize)> {
 fn non_whitespace_word_bounds(text: &str) -> Vec<(usize, usize)> {
     let mut bounds = Vec::new();
     if text.is_ascii() {
-        for (byte_start, segment) in text.split_word_bound_indices() {
-            let bytes = segment.as_bytes();
-            if bytes.iter().any(|&b| !is_ascii_unicode_whitespace(b)) {
-                bounds.push((byte_start, byte_start + bytes.len()));
-            }
-        }
+        bounds.extend(ascii_non_whitespace_word_bounds(text));
         return bounds;
     }
     let mut cp_start = 0usize;
     for segment in text.split_word_bounds() {
-        let bytes = segment.as_bytes();
-        // One decode pass answers both questions the loop needs, the
-        // segment's codepoint length and whether any codepoint is not
-        // whitespace; a one-byte segment is one codepoint and skips it.
-        let (cp_len, keep) = if bytes.len() == 1 {
-            (1, !is_ascii_unicode_whitespace(bytes[0]))
-        } else {
-            let mut cp_len = 0usize;
-            let mut keep = false;
-            for ch in segment.chars() {
-                cp_len += 1;
-                keep |= !ch.is_whitespace();
-            }
-            (cp_len, keep)
-        };
+        let (cp_len, keep) = segment_cp_len_and_non_ws(segment);
         if keep {
             bounds.push((cp_start, cp_start + cp_len));
         }
@@ -498,9 +546,11 @@ pub(crate) fn lowercased_word_tokens(text: &str) -> Vec<String> {
 /// `(start, end)` pairs in Python str index (codepoint) units, the same
 /// convention as `word_bounds`: Python `text[start:end]` is the sentence,
 /// the bounds cover [0, codepoint_len), and joining the slices reproduces the
-/// input. The crate yields byte spans; each segment's codepoint span is
-/// accumulated in one pass (its own `chars().count()`, so the total work
-/// stays O(text)). One presentation quirk the caller must know, pinned by
+/// input. The crate yields byte spans; pure-ASCII text answers its own
+/// codepoint spans directly (one byte per codepoint, the same fast path
+/// `all_word_bounds` takes) and every other text accumulates each
+/// segment's codepoint length in one pass across the whole text, so both
+/// stay O(text). One presentation quirk the caller must know, pinned by
 /// the tests below: SB9-SB11 attach a terminator's trailing Close* Sp* to
 /// the preceding sentence (the boundary lands only before the next
 /// non-space), so segments may carry trailing spaces: "One. Two." is
@@ -521,9 +571,16 @@ pub fn sentence_bounds(text: &str) -> Vec<(usize, usize)> {
     // Shared by the list API and the streaming iterator spelling, whose
     // construction pass calls this, the same word_bounds pattern.
     let mut bounds = Vec::with_capacity((text.len() / 24).min(1 << 20));
+    if text.is_ascii() {
+        // One byte is one codepoint (and, as for words, every ASCII
+        // sentence boundary is also a cluster boundary), so the byte span
+        // is already the codepoint span and no conversion pass runs at all.
+        bounds.extend(ascii_sentence_bounds(text));
+        return bounds;
+    }
     let mut cp_start = 0usize;
     for (_byte_start, segment) in text.split_sentence_bound_indices() {
-        let cp_len = segment.chars().count();
+        let cp_len = codepoint_len(segment);
         bounds.push((cp_start, cp_start + cp_len));
         cp_start += cp_len;
     }
