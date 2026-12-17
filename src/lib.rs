@@ -110,13 +110,16 @@
 //! and constructs the real `binascii.Error` under the GIL: raise-time only.
 //! `grapheme_count` returns a single int (no marshalling class at all), but
 //! `word_bounds` returns the full bounds list: its GIL-held residue is
-//! O(number-of-segments) tuple construction, measured at 428-497ms for 3.67M
-//! segments (12 MiB prose), a real cost of the list-returning shape, pinned
-//! as a regression band (the 1.0s ceiling plus the 0.85 detach-regression
-//! ratio) by `tests/test_gil_release.py`.
+//! O(number-of-segments) tuple construction (3.67M segments at 12 MiB
+//! prose), marshalled through the shared GIL-yielding `slice_to_list`
+//! helper, which releases the GIL roughly every 7 ms on large lists (the
+//! `grapheme_bounds` precedent, pinned by `tests/test_gil_release.py`). The
+//! one cost no chunking can spread is CPython's caller-side teardown of a
+//! dropped multi-million-span list, which is what `word_bounds_iter`
+//! avoids.
 //!
-//! The v0.4 surface adds the zero-cost identity path and the streaming answer to
-//! the word_bounds marshalling cost, both measured and pinned. Every
+//! The v0.4 surface adds the zero-cost identity path and the streaming twin
+//! of `word_bounds`, both measured and pinned. Every
 //! normalization entry (`normalize`, `finalize`, `finalize_utf8`, the four
 //! forms, `html_unescape`) consults the quick-check property data (the same
 //! data CPython's `unicodedata.normalize` fast path uses) plus, for the
@@ -133,8 +136,9 @@
 //! bounds buffer under one detach at construction (the same detached core
 //! pass as the list API) and each `__next__` holds the GIL for a single
 //! 2-tuple: worst gap 15.4ms over a 327-358ms full drain at 12 MiB (0.04-0.05),
-//! inside the suite's shared budgets, where the list shape measured
-//! 428-567ms. The QC-Yes-but-scan-dirty corpora keep their marshalling band
+//! inside the suite's shared budgets, while retaining only the tuple being
+//! yielded instead of the list shape's 3.67M tuples at the same corpus size.
+//! The QC-Yes-but-scan-dirty corpora keep their marshalling band
 //! but lose the NFC pass from the wall (prose `finalize` 12 MiB:
 //! ~110-147ms -> 42-46ms), which is why the 12 MiB prose GIL cells carry a
 //! recalibrated 0.60 ratio budget derived from the new band (the residue did
@@ -190,13 +194,15 @@
 //! the automaton) + scan + splice under one `py.detach`, then either
 //! the identity return (no key matched, or the net effect is the identity:
 //! the original object, zero marshalling) or the O(output) string
-//! marshalling. `sentence_bounds` is the `word_bounds` pair exactly: the
-//! detached core, then either the list API's O(sentences) tuple marshalling
+//! marshalling. `sentence_bounds` shares the `word_bounds` pair's detached
+//! core and list/iterator shape: either the list API's O(sentences) tuple
+//! marshalling
 //! (sentences are far sparser than words: measured 170,037 sentences
 //! against 3.67M word segments over the same 12 MiB prose, ~1/22nd the
-//! tuple count, so the list shape meets the shared GIL budgets where
-//! `word_bounds` structurally cannot) or the streaming iterator's one-detach
-//! buffer with a single 2-tuple per `__next__`. `diff_opcodes_lines` is the
+//! tuple count, so the plain `Vec` construction stays inside the shared
+//! GIL budgets without `slice_to_list`'s chunked yielding, the shape
+//! `word_bounds` itself now marshals through) or the streaming iterator's
+//! one-detach buffer with a single 2-tuple per `__next__`. `diff_opcodes_lines` is the
 //! `diff_opcodes` marshalling applied to line indices, O(line-opcodes),
 //! a count far below its char-level twin's on the same corpus, with the
 //! same `deadline_ms` machinery (the budget check in plain Rust inside the
@@ -248,8 +254,9 @@
 //! handles; each dict/list entry pays the standard str-in borrow class)
 //! and the return marshalling: the O(output) string for `repair_json`, the
 //! O(result) object-tree construction for the loads/diagnostics spellings
-//! (the `word_bounds` list-marshalling class), plus O(diagnostics) small
-//! dicts for the diagnostics flavor.
+//! (the O(items)-construction class, uninterrupted: this tree is built
+//! directly, not through the chunked `slice_to_list` helper), plus
+//! O(diagnostics) small dicts for the diagnostics flavor.
 //!
 //! The contact-scrub surface (`scrub_pii`, the telemetry-safety port)
 //! adds no residue class: `detached_transform`'s shape over a three-rule
@@ -300,7 +307,7 @@
 //! is the dominant cost, O(distinct shingles * num_perm) after the
 //! dedup-first pass), then the `num_perm`-element int-list marshalling
 //! after — at most 1024 fresh `PyLong`s, two orders of magnitude under the
-//! word_bounds 3.67M-tuple band at the same corpus size, so no streaming
+//! word_bounds list's 3.67M tuples at the same corpus size, so no streaming
 //! twin is warranted (the list is the answer, and it is small by
 //! contract). Resident memory past the answer is the live
 //! `shingle_size`-deep token window plus the distinct-hash set plus the
@@ -440,9 +447,9 @@
 //! original object back on the identity lane, one O(output) string
 //! otherwise); `fold_with_offsets` runs the whole fold under one `detach`
 //! and marshals one string (or reuses the original), storing the requested
-//! O(output) index vector on `FoldedText`. Reading `.origins` clones that
-//! vector into a fresh Python list under the GIL (the `word_bounds`
-//! list-shape band), keeping the frozen object's internal map immutable;
+//! O(output) index vector on `FoldedText`. Reading `.origins` marshals that
+//! vector into a fresh Python list through the shared chunked `slice_to_list`
+//! helper, keeping the frozen object's internal map immutable;
 //! `unfold_spans` is an O(spans) walk with no O(input) work, so it keeps the
 //! GIL and its residue is the size of its argument. The pure-ASCII fast path
 //! in the fold reuses the argument as `.text` (and the no-drop identity in
@@ -506,9 +513,11 @@
 //! adds no residue class: it is the `word_bounds` list/iterator pair applied
 //! to the extended grapheme clusters, with one detached core pass, the shared
 //! GIL-yielding `slice_to_list` marshalling shared with
-//! `CompiledRegex.find_spans` and `FoldedText`, and the shared `EagerIter`
-//! streaming answer. The sibling
-//! bounds list APIs keep their plain `Vec` return unchanged. Clusters are
+//! `CompiledRegex.find_spans`, `FoldedText`, and `word_bounds` itself, and
+//! the shared `EagerIter` streaming answer. The sentence bounds list API
+//! keeps its plain `Vec` return: sentences are far sparser than words or
+//! clusters, so its uninterrupted construction stays inside the shared
+//! budgets. Clusters are
 //! denser than word segments on the same text, so the list shape's
 //! O(clusters) tuple construction is the larger of the two, and
 //! `grapheme_bounds_iter` is the streaming answer.

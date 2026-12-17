@@ -2915,60 +2915,125 @@ event loop, hop once with
 ## `tors.word_bounds`
 
 ```python
-def word_bounds(text: str) -> list[tuple[int, int]]: ...
+def word_bounds(text: str, *, filter: WordFilter = "all") -> list[tuple[int, int]]: ...
 ```
 
 The UAX #29 word-boundary segments as `(start, end)` pairs in Python `str` index
-(codepoint) units: `text[start:end]` is the segment; bounds cover `[0, len(text))` and
-joining the slices reproduces the input. Offsets, never string lists (marshalling
-thousands of small `PyString`s under the GIL would eat the win). One measured caveat:
-the return marshalling constructs one 2-tuple of ints per segment under the GIL,
-O(number-of-segments), a measured 328–344 ms hold at 12 MiB of prose
-(3.67M segments; worst-gap band, box-pace-dependent: the dev box the test ledger
-records measured 428–497 ms, and the load-stable constant is the ratio, ~0.72 of the
-call's wall). Fine at document scale; for whole-file sizes use the iterator
-below.
+(codepoint) units: `text[start:end]` is the segment, and the offsets always index
+the `text` you passed in, never a trimmed copy. Every mode runs the identical
+UAX #29 WB1-WB999 segmentation (`unicode-segmentation`'s Unicode 18.0.0 tables)
+and differs only in which segments it keeps; the surviving spans keep their
+order, never overlap, and in the filtered modes leave gaps where a segment was
+dropped, so joining the slices reproduces only the kept content.
+
+- `filter="all"` (the default) keeps every segment: the contiguous partition
+  covering `[0, len(text))` that joins back to the input, exactly what this
+  function has always returned.
+- `filter="non_whitespace"` keeps every segment carrying at least one
+  non-whitespace codepoint, the real-word rule the term-frequency surfaces
+  (`tf_idf`, `bm25_rank`, `simhash`, `minhash`) apply to raw segments.
+  "Whitespace" is Rust's `char::is_whitespace` (the Unicode `White_Space`
+  property, 25 codepoints): punctuation, emoji, non-whitespace controls, ZWSP
+  (`U+200B`), BOM (`U+FEFF`), and the ASCII information separators `U+001C..=U+001F`
+  (FS/GS/RS/US) all count as real words. That last set is the one visible
+  difference from Python's `str.isspace()`, which treats those four C0
+  controls as space; `U+0085` (NEL) is whitespace in both.
+- `filter="alphanumeric"` keeps every segment the segmentation crate's own
+  `unicode_words` selection keeps: at least one codepoint with the Unicode
+  18.0.0 `Alphabetic` property or `General_Category=Number` (`Nd`, `Nl`, or
+  `No`), retained whole with the punctuation the WB rules join into it
+  (internal apostrophes, decimal points) and the combining marks they attach
+  (a hyphen is a WB boundary, so `well-known` is two words). It is not
+  Python's `str.isalnum()`: `Other_Alphabetic` marks (`U+0345`, `U+05B0`,
+  `U+093A`) are words here that Python does not count as alphanumeric, and
+  the `Nl`/`No` numerals (`Ⅳ`, `²`, `½`, `④`) are words in both spellings,
+  while a bare `_`, punctuation-only segments, and emoji scalars carrying
+  neither property are excluded by both. Emoji presentation alone does not settle the answer:
+  `Ⓜ` is alphabetic, and a keycap sequence contains a digit, so both are kept.
+  The crate's tables, not `str.isalnum()`'s `L*` categories or the toolchain's
+  own `char::is_alphanumeric`, are the contract (see
+  [Dependencies and licensing](dependencies.md)).
+
+The modes nest: every `"alphanumeric"` span is also a `"non_whitespace"` span,
+and every `"non_whitespace"` span is also an `"all"` span, at the same offsets.
+`word_count` and `word_bounds_iter` take the same `filter` and agree with this
+function for every mode.
 
 ```python
 tors.word_bounds("Hello, world!")
 # [(0, 5), (5, 6), (6, 7), (7, 12), (12, 13)]
+
+text = "Hello, world!"
+tors.word_bounds(text, filter="non_whitespace")
+# [(0, 5), (5, 6), (7, 12), (12, 13)]: the space segment dropped, the rest kept
+tors.word_bounds(text, filter="alphanumeric")
+# [(0, 5), (7, 12)]: "Hello" and "world", punctuation gone
 ```
 
+**GIL behavior**: the segmentation runs inside `py.detach` and the list is built
+by the shared chunked marshalling, which releases the GIL roughly every 7 ms on
+large results so a concurrent event loop stays responsive (the
+`grapheme_bounds` shape, pinned in `tests/test_gil_release.py`). The one cost
+no chunking can spread belongs to the caller: CPython frees a dropped
+multi-million-span list in a single GIL-held pass whichever thread drops it.
+When teardown pauses or peak memory matter, use `word_bounds_iter` below,
+which never builds the list.
+
 **Async**: `await tors.aio.word_bounds(...)` runs this under `asyncio.to_thread`
-(see [Async use](async.md)) — the marshalling hold above is exactly what the hop
-removes from the event loop.
+(see [Async use](async.md)), keeping both the segmentation and the O(segments)
+list construction off the event loop.
 
 ## `tors.word_bounds_iter`
 
 ```python
-def word_bounds_iter(text: str) -> Iterator[tuple[int, int]]: ...
+def word_bounds_iter(text: str, *, filter: WordFilter = "all") -> Iterator[tuple[int, int]]: ...
 ```
 
-The streaming spelling of `word_bounds`: the same `(start, end)` sequence (pinned to
-sequence-parity with the list API over every tricky row and hypothesis text), yielded
-lazily. The segmentation runs under one GIL-released pass when the iterator is
-constructed, and each `__next__` holds the GIL only to construct one tuple (µs-scale):
-worst heartbeat gap 15.4 ms at 12 MiB, against the list shape's structurally
-unattainable 328–344 ms band; and the full drain is also ~2.1x faster in wall time
-than the list API (measured at 12 MiB). `__length_hint__` reports the
-remaining bound count and tracks partial consumption. The list API stays the right
-shape for small inputs and one-shot batch work.
+The streaming spelling of `word_bounds`: the same `(start, end)` sequence for the
+same `filter` (pinned to sequence-parity with the list API over every tricky row
+and hypothesis text), yielded one 2-tuple per `__next__`. The segmentation runs
+under one GIL-released pass when the iterator is constructed, and each `__next__`
+holds the GIL only to construct one tuple (µs-scale; worst heartbeat gap
+15.4 ms at 12 MiB). The list API releases the GIL during construction too, so
+what the iterator removes is retention, not GIL release: it never materializes
+the full tuple list (12 MiB of prose is 3.67M spans) and no multi-million-tuple
+list is ever freed in a caller-side teardown pass. `__length_hint__` reports the
+remaining bound count and tracks partial consumption. The list API stays the right shape for
+small inputs and one-shot batch work.
+
+```python
+text = "Hello, world!"
+list(tors.word_bounds_iter(text, filter="alphanumeric"))
+# [(0, 5), (7, 12)]
+```
+
+There is deliberately no `tors.aio.word_bounds_iter`: an iterator is not an
+awaitable shape, and draining one to a list in a worker thread is what the
+already-wrapped list API does. When the streaming shape itself must run off the
+event loop, hop once with
+`await asyncio.to_thread(lambda: list(tors.word_bounds_iter(text)))`.
 
 ## `tors.word_count`
 
 ```python
-def word_count(text: str) -> int: ...
+def word_count(text: str, *, filter: WordFilter = "all") -> int: ...
 ```
 
 The `grapheme_count` precedent for the word segmenter: a single `int` return (no
 marshalling class at all), the whole scan GIL-released, `O(1)` memory where
-`len(word_bounds(text))` materializes the full tuple list. `word_count(t) ==
-len(word_bounds(t))`, pinned: the answer for a caller that only needs the count, not
-the bounds themselves.
+`len(word_bounds(text))` materializes the full tuple list. `filter` selects
+which segments are counted (`"all"`, `"non_whitespace"`, or `"alphanumeric"`,
+the same three modes `word_bounds` documents above), and
+`word_count(t, filter=f) == len(word_bounds(t, filter=f))` for every mode,
+pinned: the answer for a caller that only needs the count, not the bounds
+themselves.
 
 ```python
 tors.word_count("Hello, world!")
 # 5
+
+tors.word_count("Hello, world!", filter="alphanumeric")
+# 2
 ```
 
 ## `tors.decode_utf8`
@@ -7767,12 +7832,13 @@ def chunk_by_paragraphs_iter(
 detached whole-text pass at construction, one 2-tuple per `__next__`, identical
 sequence to the list API, same argument contract (the family-wide error-precedence
 paragraph in `chunk_text_iter`'s section included). Like every `_iter` spelling it
-has no async twin (an iterator is not an awaitable shape; see [Async use](async.md)). It exists for the same reason as the other `_iter` twins: the
-list shape's GIL-held marshalling cost is measured for segment-count-heavy outputs
-(`word_bounds` on 12 MiB of prose, 3.67M segments, holds the GIL for 328–344 ms
-just marshalling the list; see [Performance](performance.md)), and a paragraph-heavy
-corpus (a multi-MiB article dump or report batch, one blank line per record) is in
-that piece-count class, chunking into hundreds of thousands of pieces.
+has no async twin (an iterator is not an awaitable shape; see [Async use](async.md)). It exists for the same reason as the other `_iter` twins:
+the list retains every Python tuple at once (`word_bounds` on 12 MiB of prose
+produces 3.67M spans; its shared chunked marshalling yields the GIL during
+construction but does not reduce that peak; see [Performance](performance.md)),
+and a paragraph-heavy corpus (a multi-MiB article dump or report batch, one
+blank line per record) is in that piece-count class, chunking into hundreds of
+thousands of pieces.
 
 ```python
 minutes = (
@@ -7873,12 +7939,12 @@ def chunk_by_lines_iter(
 whole-text pass at construction, one 2-tuple per `__next__`, identical sequence to
 the list API. Like every `_iter` spelling it has no async twin (an iterator is not
 an awaitable shape; see [Async use](async.md)). It exists for the
-same reason as the other `_iter` twins: the list shape's GIL-held marshalling
-cost is measured for segment-count-heavy outputs (`word_bounds` on 12 MiB of
-prose, 3.67M segments, holds the GIL for 328–344 ms just marshalling the list;
-see [Performance](performance.md)), and a line-oriented corpus (a multi-MiB log or
-transcript) is in that piece-count class, chunking into hundreds of thousands
-of pieces.
+same reason as the other `_iter` twins: the list retains every Python tuple
+at once (`word_bounds` on 12 MiB of prose produces 3.67M spans; its shared
+chunked marshalling yields the GIL during construction but does not reduce
+that peak; see [Performance](performance.md)), and a line-oriented corpus (a
+multi-MiB log or transcript) is in that piece-count class, chunking into
+hundreds of thousands of pieces.
 
 ```python
 list(tors.chunk_by_lines_iter(log, 2))
@@ -8299,7 +8365,7 @@ tors.chunk_to_budget(text, word_counter, max_tokens=2, overlap=1)
 tors.chunk_to_budget("a b c d e f g h", word_counter, max_tokens=3)
 # [(0, 6), (6, 12), (12, 15)]  -- a sentenceless run: word-boundary fallback
 
-spans = [(s, e) for s, e in tors.word_bounds(text) if text[s:e].strip()]
+spans = tors.word_bounds(text, filter="non_whitespace")
 tors.chunk_to_offsets(text, spans, max_tokens=4, overlap=2)
 # [(0, 10), (5, 17), (10, 22)]  -- the same shape, measured from spans
 ```

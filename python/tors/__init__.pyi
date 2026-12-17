@@ -735,8 +735,8 @@ def grapheme_bounds_iter(text: str) -> Iterator[tuple[int, int]]: ...
 # the whole text that joins back to the input; "non_whitespace" drops the
 # segments that are entirely whitespace; "alphanumeric" keeps only the
 # segments carrying an Alphabetic or Number codepoint (Other_Alphabetic marks
-# and Nl/No numerals included; bare "_", punctuation, and the emoji scalars
-# carrying neither property excluded).
+# and Nl/No numerals included; bare "_", punctuation-only segments, and the
+# emoji scalars carrying neither property excluded).
 # The filtered spans keep their order and leave gaps at the dropped segments.
 # GIL note: the list is marshalled through the shared chunked helper, which
 # releases the GIL every few milliseconds on large results and leaves each
@@ -750,7 +750,7 @@ def word_bounds_iter(text: str, *, filter: WordFilter = "all") -> Iterator[tuple
 
 # GIL note: the whole segmentation runs under one detached pass (the iterator
 # fills its buffer under that same detach at construction and each __next__
-# holds the GIL for a single 2-tuple). Sentence counts are ~1/10th word
+# holds the GIL for a single 2-tuple). Sentence counts are ~1/22nd word
 # counts on prose, so the list API's plain marshalling is proportionally cheaper
 # here. UAX #29 rule-based segmentation only: no dictionary segmentation
 # for spaceless scripts (Thai/Khmer/Burmese/Japanese); see docs/api.md.
@@ -1703,8 +1703,8 @@ def repair_json(
 # recoverable). No ensure_ascii (no serialization happens).
 #
 # GIL note: the repair itself runs detached; the GIL-held residue is the
-# O(result) object-tree construction (the word_bounds list-marshalling
-# class) plus the schema-argument walk.
+# uninterrupted O(result) object-tree construction (built directly, not through
+# word_bounds' chunked slice_to_list path) plus the schema-argument walk.
 def repair_json_loads(
     s: str,
     *,

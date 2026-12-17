@@ -38,22 +38,28 @@
 //!
 //! Pure Rust, no pyo3 types: the pyo3 wrapper in `src/py/segmentation.rs`
 //! adds only the argument borrow and the return marshalling. That marshalling
-//! has a real cost, documented in the crate GIL model and docs/performance.md:
-//! returning the full bounds list holds the GIL for O(number-of-segments) tuple
-//! construction, fine for ordinary documents but a real cost at whole-file
-//! sizes (428-497ms at 12 MiB, 3.67M segments). `tors.word_bounds_iter` (the
-//! pyo3 iterator in `src/py/segmentation.rs`) addresses this: it drives this
+//! is documented in the crate GIL model and docs/performance.md: the full
+//! bounds list is built through the shared GIL-yielding `slice_to_list`
+//! helper (the `grapheme_bounds` precedent), which releases the GIL roughly
+//! every 7 ms on large lists, and the count spellings return a single int
+//! with no marshalling class at all. `tors.word_bounds_iter` (the
+//! pyo3 iterator in `src/py/segmentation.rs`) drives this
 //! function under one detach at construction and yields the same sequence with
 //! µs-scale GIL holds per item, pinned to sequence-parity with the list API by
 //! tests/test_segmentation.py, with its GIL band pinned by
 //! tests/test_gil_release.py (worst gap 15.4ms at 12 MiB, inside the
-//! suite's shared budgets). The list API stays for small inputs and batch
-//! work. The sentence surface reuses this exact shape: the pyo3 layer
-//! exposes `tors.sentence_bounds` (list) and `tors.sentence_bounds_iter`
-//! (streaming, the same sequence), both driving `sentence_bounds` below,
-//! one core shared by both spellings, the same pattern as `word_bounds`.
-//! Sentences are far sparser than words in prose, so the list API's GIL
-//! residue is proportionally smaller, but the iterator exists for symmetry
+//! suite's shared budgets). What the iterator removes is retention, not GIL
+//! release: it never materializes the Python tuple list (12 MiB of prose is
+//! 3.67M spans, hundreds of MB of Python tuples on top of the ~59 MB native
+//! bounds vector it does retain) and CPython never frees one on the caller's
+//! thread in a teardown pass. The list API stays for small inputs and batch
+//! work. The sentence surface reuses the detached-core/list/iterator shape:
+//! the pyo3 layer exposes `tors.sentence_bounds` (list) and
+//! `tors.sentence_bounds_iter` (streaming, the same sequence), both driving
+//! `sentence_bounds` below, one core shared by both spellings. Its list keeps
+//! plain `Vec` marshalling rather than `slice_to_list`: sentences are far
+//! sparser than words in prose, so the list API's GIL residue is
+//! proportionally smaller, but the iterator exists for symmetry
 //! and the same whole-file case. The count spellings (`tors.word_count`,
 //! `tors.sentence_count`, driven by the cores below) close the memory
 //! story at the other end of the same families: counting is the common
@@ -165,8 +171,8 @@ pub enum WordFilter {
     ///
     /// "Whitespace" is Rust's `char::is_whitespace` (the Unicode
     /// `White_Space` property), the definition the crate's real-word tokenizers share.
-    /// Punctuation, emoji, controls, ZWSP (`U+200B`), BOM (`U+FEFF`), and
-    /// the ASCII information separators `U+001C..=U+001F` all count as real
+    /// Punctuation, emoji, non-whitespace controls, ZWSP (`U+200B`), BOM
+    /// (`U+FEFF`), and the ASCII information separators `U+001C..=U+001F` all count as real
     /// words. That last set is one difference from Python's
     /// `str.isspace()`, which treats those four C0 controls as space, and
     /// the four are kept here precisely because they are not
@@ -195,8 +201,8 @@ pub enum WordFilter {
     /// categories rather than the `Alphabetic` property. The `Nd`/`Nl`/`No`
     /// numerals (`U+2163` ROMAN NUMERAL FOUR, `U+00B2` SUPERSCRIPT TWO,
     /// `U+00BD` VULGAR FRACTION ONE HALF, `U+2463` CIRCLED DIGIT FOUR) agree
-    /// with Python's answer, and a bare `_`, punctuation, and every emoji
-    /// scalar carrying neither property are excluded by both.
+    /// with Python's answer, and a bare `_`, punctuation-only segments, and
+    /// every emoji scalar carrying neither property are excluded by both.
     Alphanumeric,
 }
 

@@ -286,7 +286,7 @@ StemmerLanguage = Literal[
 # count spellings): see segmentation_impl.rs's `WordFilter::NAMES`. `all`
 # keeps every UAX #29 word segment (the contiguous partition that joins back
 # to the input), `non_whitespace` drops the segments that are entirely
-# whitespace (punctuation, emoji, and controls stay), and `alphanumeric` keeps
+# whitespace (punctuation, emoji, and non-whitespace controls stay), and `alphanumeric` keeps
 # only the segments carrying an `Alphabetic` or `Number` codepoint.
 WordFilter = Literal["all", "non_whitespace", "alphanumeric"]
 

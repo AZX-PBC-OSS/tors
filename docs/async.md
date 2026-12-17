@@ -63,9 +63,10 @@ from the `str`'s own length), the
 evasion-folding pair
 `strip_invisible`/`fold_with_offsets` (one detached pass that can allocate
 the whole folded output, plus the O(text) offset maps beside it), the
-bounds reporters `word_bounds`/`sentence_bounds` (their marshalling band at
-whole-file sizes is the list shape's own; see performance.md) and
-`grapheme_bounds` (large lists are built in chunks that periodically release the
+bounds reporters `sentence_bounds` (plain list marshalling: sentences are
+far sparser than words, so its O(sentences) construction sits well inside the
+shared budgets; see performance.md) and `word_bounds`/`grapheme_bounds`
+(large lists are built in chunks that periodically release the
 GIL, keeping the loop responsive while the list is built; the
 caller-side teardown of a dropped list is in performance.md),
 and the O(n)
