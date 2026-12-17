@@ -4437,16 +4437,14 @@ fn is_layout_artifact(artifact_type: Option<&ArtifactType>) -> bool {
 }
 
 /// The page frame in the same space [`span_inputs`] normalizes into: the
-/// unrotated visible extent at the origin, and the page's declared rotation,
-/// which the analysis applies itself.
+/// unrotated visible extent `(width, height)` after origin translation, and
+/// the page's declared rotation, which the analysis applies itself.
 fn detector_frame(frame: &RenderFrame) -> PdfPageFrame {
     PdfPageFrame {
         // `span_inputs` translates the visible origin away and leaves the runs
         // unrotated; give the detector the extent in that same space, not the
         // already-rotated page box.
         visible: (
-            0.0,
-            0.0,
             frame.visible.2 - frame.visible.0,
             frame.visible.3 - frame.visible.1,
         ),
@@ -19005,6 +19003,114 @@ mod tests {
             (5, 6),
             "render-left and render-right are swapped by the half turn"
         );
+    }
+
+    /// A literal non-zero-origin, non-square `/CropBox [50 25 410 325]` across
+    /// all four cardinal `/Rotate` values exercises the full `span_inputs` +
+    /// `detector_frame` translation seam on viewer-upright two-column pages.
+    #[test]
+    fn a_non_square_cropped_page_translates_its_columns_across_all_four_turns() {
+        let crop_origin = (50.0f32, 25.0f32);
+        let crop_extent = (360.0f32, 300.0f32);
+        let sample_text = format!("A0 {COLUMN_BODY}");
+        let sample_bytes = layout_pdf(
+            &format!("BT /F1 8 Tf 50 100 Td ({sample_text}) Tj ET\n"),
+            "",
+        );
+        let sample_page = page_layout_with_analysis(sample_bytes, None, None, "pdf")
+            .expect("lays out sample")
+            .remove(0);
+        let advance = sample_page.layout.spans[0].bbox.2;
+        assert!(
+            advance > 60.0 && advance < 140.0,
+            "unexpected 8 pt Helvetica advance: {advance}"
+        );
+
+        let left_expected = (0..6)
+            .map(|row| format!("A{row} {COLUMN_BODY}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let right_expected = (0..5)
+            .map(|row| format!("B{row} {COLUMN_BODY}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let expected_body = format!("{left_expected}\n\n{right_expected}");
+
+        for page_rotation in [0, 90, 180, 270] {
+            let (a, b, c, d) = match page_rotation {
+                90 => (0, 1, -1, 0),
+                180 => (-1, 0, 0, -1),
+                270 => (0, -1, 1, 0),
+                _ => (1, 0, 0, 1),
+            };
+            let mut content = String::new();
+            for row in 0..6 {
+                let local_y = 240.0 - 12.0 * row as f32;
+                let left_raw = crate::pdf_page_analysis_impl::emitted_box(
+                    (15.0, local_y, advance, 8.0),
+                    crop_extent,
+                    page_rotation,
+                    page_rotation,
+                );
+                content.push_str(&format!(
+                    "BT /F1 8 Tf {a} {b} {c} {d} {} {} Tm (A{row} {COLUMN_BODY}) Tj ET\n",
+                    left_raw.0 + crop_origin.0,
+                    left_raw.1 + crop_origin.1,
+                ));
+                if row < 5 {
+                    let right_raw = crate::pdf_page_analysis_impl::emitted_box(
+                        (165.0, local_y, advance, 8.0),
+                        crop_extent,
+                        page_rotation,
+                        page_rotation,
+                    );
+                    content.push_str(&format!(
+                        "BT /F1 8 Tf {a} {b} {c} {d} {} {} Tm (B{row} {COLUMN_BODY}) Tj ET\n",
+                        right_raw.0 + crop_origin.0,
+                        right_raw.1 + crop_origin.1,
+                    ));
+                }
+            }
+            // Off-crop text inside MediaBox [0 0 612 792] but outside
+            // CropBox [50 25 410 325]: must never shift or disrupt the columns.
+            content.push_str("BT /F1 8 Tf 1 0 0 1 450 150 Tm (outside crop margin) Tj ET\n");
+
+            let extras = if page_rotation == 0 {
+                "/CropBox [50 25 410 325]".to_string()
+            } else {
+                format!("/Rotate {page_rotation} /CropBox [50 25 410 325]")
+            };
+            let bytes = layout_pdf(&content, &extras);
+            let label = format!("crop [50 25 410 325] rotate {page_rotation}");
+            let analyzed = page_layout_with_analysis(bytes.clone(), None, None, "pdf")
+                .unwrap_or_else(|error| panic!("{label}: layout failed: {error}"))
+                .remove(0);
+            let columns = analyzed
+                .columns
+                .unwrap_or_else(|| panic!("{label}: cropped two-column page must analyze"));
+            assert_eq!(columns.column_count, 2, "{label}");
+            assert_eq!(
+                (columns.left_line_count, columns.right_line_count),
+                (6, 5),
+                "{label}"
+            );
+            let (gutter_x0, gutter_x1) = columns.gutter.expect("a two-column gutter");
+            assert!(
+                near(gutter_x0, 15.0 + advance, 0.25) && near(gutter_x1, 165.0, 0.25),
+                "{label}: expected gutter ({}..165.0), got ({gutter_x0}..{gutter_x1})",
+                15.0 + advance
+            );
+            let mut order = analyzed.visual_order.expect("a visual order");
+            let span_count = analyzed.layout.spans.len();
+            order.sort_unstable();
+            assert_eq!(order, (0..span_count).collect::<Vec<usize>>(), "{label}");
+            let visual = page_text_in(bytes, PdfTextLayout::Visual);
+            assert!(
+                visual == expected_body
+                    || visual == format!("{expected_body}\n\noutside crop margin"),
+                "{label}: unexpected visual text: {visual:?}"
+            );
+        }
     }
 
     #[test]

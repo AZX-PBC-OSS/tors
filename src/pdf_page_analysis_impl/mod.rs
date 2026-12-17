@@ -438,9 +438,9 @@ pub(crate) struct SpanInput<'a> {
 /// The page frame the visible-relative, unrotated spans were normalized into.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PdfPageFrame {
-    /// The page's visible box as `(x0, y0, x1, y1)` in the unrotated user
-    /// space the spans were translated into, points.
-    pub visible: (f32, f32, f32, f32),
+    /// The page's unrotated visible extent `(width, height)` in points, with
+    /// the visible origin already translated to `(0.0, 0.0)` on every span.
+    pub visible: (f32, f32),
     /// The page's engine-normalized `/Rotate`, in degrees.
     pub rotation: i32,
 }
@@ -655,9 +655,6 @@ fn detect_page_geometry(frame: &PdfPageFrame, spans: &[SpanInput<'_>]) -> Option
         primary.display_rotation,
         display.display_extent().0,
     )?;
-    if columns.column_count == 1 {
-        columns.left_line_count += minor_rows;
-    }
 
     // Every minor frame has to be clear of the primary and of every other minor
     // frame on at least one axis. A rotated table header or a chart label sits
@@ -691,6 +688,9 @@ fn detect_page_geometry(frame: &PdfPageFrame, spans: &[SpanInput<'_>]) -> Option
     lines.extend(flow.lines);
     for frame in rest {
         append_frame_flow(&mut lines, frame);
+    }
+    if columns.column_count == 1 {
+        columns.left_line_count = lines.len();
     }
     append_leftovers(&mut lines, leftover_indices(&in_a_line));
 
@@ -865,7 +865,7 @@ fn detect_primary_flow(
             if has_fused_column_corridor(rows, placed, visible, content_width, banner_width) {
                 return None;
             }
-            Some(single_column(rows, placed, body_font_size, rows.len()))
+            Some(single_column(rows, placed, body_font_size))
         }
         CorridorScan::One(gutter) => candidate_analysis(
             rows,
@@ -1629,7 +1629,7 @@ enum CandidateVerdict {
         crossing_ratio: f32,
     },
     /// A confirmed single-column rail or marker column beside prose.
-    SingleColumn { body_rows: usize },
+    SingleColumn,
 }
 
 /// Evaluate a single central-band candidate corridor without allocating visual
@@ -1670,8 +1670,7 @@ fn candidate_verdict(
             crossing_ratio,
         });
     }
-    guard_single_column_rows(rows, &left, &right, row_tolerance)
-        .map(|body_rows| CandidateVerdict::SingleColumn { body_rows })
+    single_column_guard(&left, &right, row_tolerance).then_some(CandidateVerdict::SingleColumn)
 }
 
 /// The one-candidate case: accept the two-column verdict when its evidence
@@ -1709,25 +1708,22 @@ fn candidate_analysis(
             },
             lines: two_column_lines(rows, placed, gutter, body_font_size),
         }),
-        CandidateVerdict::SingleColumn { body_rows } => {
-            Some(single_column(rows, placed, body_font_size, body_rows))
-        }
+        CandidateVerdict::SingleColumn => Some(single_column(rows, placed, body_font_size)),
     }
 }
 
 /// Evaluate a sub-floor central-band corridor without allocating visual lines:
-/// confirm only a rail or marker column, returning its single-column body row
-/// count, or `None`.
+/// confirm only a rail or marker column.
 fn narrow_gutter_verdict(
     rows: &[Row],
     placed: &[PlacedSpan],
     gutter: (f32, f32),
     row_tolerance: f32,
-) -> Option<usize> {
+) -> bool {
     let centre = (gutter.0 + gutter.1) * 0.5;
     let left = side_evidence(rows, placed, centre, Side::Left);
     let right = side_evidence(rows, placed, centre, Side::Right);
-    guard_single_column_rows(rows, &left, &right, row_tolerance)
+    single_column_guard(&left, &right, row_tolerance)
 }
 
 /// A sub-floor central-band corridor: never promote to two columns and never
@@ -1740,22 +1736,8 @@ fn narrow_gutter_analysis(
     row_tolerance: f32,
     body_font_size: f32,
 ) -> Option<PrimaryFlow> {
-    let body_rows = narrow_gutter_verdict(rows, placed, gutter, row_tolerance)?;
-    Some(single_column(rows, placed, body_font_size, body_rows))
-}
-
-/// Shared single-column guard row count: include crossing/banner rows in the
-/// single-column `left_line_count` so banner-bearing pages report the same body
-/// row count on both the empty-corridor and guard paths.
-fn guard_single_column_rows(
-    rows: &[Row],
-    left: &SideEvidence,
-    right: &SideEvidence,
-    row_tolerance: f32,
-) -> Option<usize> {
-    let prose_rows = single_column_guard(left, right, row_tolerance)?;
-    let crossing_rows = rows.iter().filter(|row| row.is_crossing()).count();
-    Some(prose_rows + crossing_rows)
+    narrow_gutter_verdict(rows, placed, gutter, row_tolerance)
+        .then(|| single_column(rows, placed, body_font_size))
 }
 
 /// Whether the two sides carry the evidence a two-column page presents: enough
@@ -1907,13 +1889,7 @@ fn crossing_rows_mix_body(rows: &[Row], centre: f32) -> bool {
 
 /// Accept a failed candidate gutter as a single-column page only when the
 /// sparse side is a confirmed rail or marker column beside dominating prose.
-///
-/// Returns the prose row count — the single-column body rows — or `None`.
-fn single_column_guard(
-    left: &SideEvidence,
-    right: &SideEvidence,
-    row_tolerance: f32,
-) -> Option<usize> {
+fn single_column_guard(left: &SideEvidence, right: &SideEvidence, row_tolerance: f32) -> bool {
     let (left_alpha, right_alpha) = (left.alpha_chars(), right.alpha_chars());
     let (prose, prose_alpha, sparse) = if left_alpha >= right_alpha {
         (left, left_alpha, right)
@@ -1921,14 +1897,12 @@ fn single_column_guard(
         (right, right_alpha, left)
     };
     if prose.rows.len() < MIN_PROSE_ROWS || sparse.rows.is_empty() {
-        return None;
+        return false;
     }
     if share(prose_alpha, left_alpha + right_alpha) < MIN_PROSE_ALPHA_SHARE {
-        return None;
+        return false;
     }
-    let rail = sparse_rail_on_prose_baselines(sparse, prose, row_tolerance);
-    let markers = standalone_marker_column(sparse);
-    (rail || markers).then_some(prose.rows.len())
+    sparse_rail_on_prose_baselines(sparse, prose, row_tolerance) || standalone_marker_column(sparse)
 }
 
 /// A right-aligned rail: the sparse side's rows are short, few-worded, and
@@ -2039,18 +2013,13 @@ fn single_column_lines(
 /// The verified single-column analysis: rows top to bottom, spans left to
 /// right within each row, so a right-aligned date keeps its place beside its
 /// entry.
-fn single_column(
-    rows: &[Row],
-    placed: &[PlacedSpan],
-    body_font_size: f32,
-    body_rows: usize,
-) -> PrimaryFlow {
+fn single_column(rows: &[Row], placed: &[PlacedSpan], body_font_size: f32) -> PrimaryFlow {
     let lines = single_column_lines(rows, placed, body_font_size);
     PrimaryFlow {
         columns: ColumnLayout {
             column_count: 1,
             gutter: None,
-            left_line_count: body_rows,
+            left_line_count: lines.len(),
             right_line_count: 0,
             vertical_overlap_ratio: None,
             crossing_ratio: None,
@@ -3955,7 +3924,7 @@ mod tests {
 
     /// A Letter page frame: 612 × 792 pt, upright.
     const LETTER: PdfPageFrame = PdfPageFrame {
-        visible: (0.0, 0.0, 612.0, 792.0),
+        visible: (612.0, 792.0),
         rotation: 0,
     };
 
@@ -4497,8 +4466,8 @@ mod tests {
                 analyze_page_spans(&LETTER, &spans).expect("a marker column is one column");
             assert_eq!(analysis.columns.column_count, 1, "marker {marker:?}");
             assert_eq!(
-                analysis.columns.left_line_count, 9,
-                "marker {marker:?}: the prose rows are the body"
+                analysis.columns.left_line_count, 12,
+                "marker {marker:?}: nine prose rows and three offset marker rows"
             );
             assert_full_permutation(&analysis.visual_order, spans.len());
             assert_eq!(
@@ -4688,32 +4657,125 @@ mod tests {
 
     #[test]
     fn a_cropped_page_frames_its_columns_in_visible_space() {
-        // The visible box's origin is translated away before any projection, so
-        // a crop of the same size reads exactly like the uncropped page.
-        let spans = single_column_body(8);
-        let uncropped = analyze_page_spans(&LETTER, &spans).expect("a single column");
-        let cropped = PdfPageFrame {
-            visible: (100.0, 100.0, 712.0, 892.0),
-            rotation: 0,
-        };
+        // A smaller, non-square visible extent (360 x 300) clips off-crop runs
+        // to the tail and mirrors or swaps rotated gutters against its own
+        // dimensions rather than Letter's.
+        let crop_extent = (360.0, 300.0);
+        let mut spans = Vec::new();
+        for row in 0..6 {
+            let y = 240.0 - 12.0 * row as f32;
+            spans.push(run(BODY_LINE, 20.0, y, 130.0));
+            if row < 5 {
+                spans.push(run(BODY_LINE, 180.0, y, 150.0));
+            }
+        }
+        // Two off-crop runs: one left of the crop origin (negative visible x)
+        // and one right of the 360 pt crop edge (still inside Letter's 612 pt).
+        let off_left = spans.len();
+        spans.push(run("margin note left", -90.0, 240.0, 60.0));
+        let off_right = spans.len();
+        spans.push(run(BODY_LINE, 400.0, 240.0, 140.0));
+
+        let upright = analyze_page_spans(
+            &PdfPageFrame {
+                visible: crop_extent,
+                rotation: 0,
+            },
+            &spans,
+        )
+        .expect("cropped upright two-column page");
+        assert_eq!(upright.columns.column_count, 2);
+        assert_eq!(upright.columns.gutter, Some((150.0, 180.0)));
+        assert_eq!(upright.columns.left_line_count, 6);
+        assert_eq!(upright.columns.right_line_count, 5);
+        assert_full_permutation(&upright.visual_order, spans.len());
         assert_eq!(
-            analyze_page_spans(&cropped, &spans).as_ref(),
-            Some(&uncropped),
-            "a crop whose sizes match the page reads the same layout"
+            &upright.visual_order[11..],
+            &[off_left, off_right],
+            "off-crop spans stay out of the body columns and tail the order"
         );
-        for rotation in [90, 180, 270] {
-            let turned = PdfPageFrame {
-                visible: (100.0, 100.0, 712.0, 892.0),
-                rotation,
-            };
-            let full = PdfPageFrame {
-                visible: LETTER.visible,
-                rotation,
-            };
+
+        let turned_180 = analyze_page_spans(
+            &PdfPageFrame {
+                visible: crop_extent,
+                rotation: 180,
+            },
+            &spans,
+        )
+        .expect("cropped half-turned two-column page");
+        assert_eq!(turned_180.columns.column_count, 2);
+        assert_eq!(
+            turned_180.columns.gutter,
+            Some((360.0 - 180.0, 360.0 - 150.0)),
+            "180-degree gutter mirrors across the 360 pt crop width"
+        );
+        assert_eq!(turned_180.columns.left_line_count, 5);
+        assert_eq!(turned_180.columns.right_line_count, 6);
+        assert_eq!(turned_180.visual_order, upright.visual_order);
+
+        // Quarter-turned viewer-upright columns in the swapped 300 x 360
+        // display frame, plus a run at display x = 320 (outside 300, inside
+        // 360) that must clip off-page on both 90 and 270 turns.
+        for rotation in [90, 270] {
+            let mut rotated_spans = Vec::new();
+            for row in 0..6 {
+                let y = 300.0 - 12.0 * row as f32;
+                rotated_spans.push(turned_run(
+                    BODY_LINE,
+                    emitted_box(
+                        (15.0, y, 110.0, BODY_FONT_PT),
+                        crop_extent,
+                        rotation,
+                        rotation,
+                    ),
+                    rotation as f32,
+                ));
+                if row < 5 {
+                    rotated_spans.push(turned_run(
+                        BODY_LINE,
+                        emitted_box(
+                            (155.0, y, 130.0, BODY_FONT_PT),
+                            crop_extent,
+                            rotation,
+                            rotation,
+                        ),
+                        rotation as f32,
+                    ));
+                }
+            }
+            let off_display_right = rotated_spans.len();
+            rotated_spans.push(turned_run(
+                BODY_LINE,
+                emitted_box(
+                    (320.0, 300.0, 60.0, BODY_FONT_PT),
+                    crop_extent,
+                    rotation,
+                    rotation,
+                ),
+                rotation as f32,
+            ));
+
+            let analysis = analyze_page_spans(
+                &PdfPageFrame {
+                    visible: crop_extent,
+                    rotation,
+                },
+                &rotated_spans,
+            )
+            .unwrap_or_else(|| panic!("{rotation} degrees: cropped viewer-upright columns"));
+            assert_eq!(analysis.columns.column_count, 2, "{rotation} degrees");
             assert_eq!(
-                analyze_page_spans(&turned, &spans).as_ref(),
-                analyze_page_spans(&full, &spans).as_ref(),
-                "a {rotation} degree crop reads the same layout as an uncropped page"
+                analysis.columns.gutter,
+                Some((125.0, 155.0)),
+                "{rotation} degrees: gutter sits in swapped 300 x 360 display space"
+            );
+            assert_eq!(analysis.columns.left_line_count, 6, "{rotation} degrees");
+            assert_eq!(analysis.columns.right_line_count, 5, "{rotation} degrees");
+            assert_full_permutation(&analysis.visual_order, rotated_spans.len());
+            assert_eq!(
+                analysis.visual_order.last(),
+                Some(&off_display_right),
+                "{rotation} degrees: run past the 300 pt swapped display width clips off-page"
             );
         }
     }
@@ -5218,7 +5280,7 @@ mod tests {
     #[test]
     fn a_page_too_narrow_for_two_columns_yields_no_layout() {
         let narrow = PdfPageFrame {
-            visible: (0.0, 0.0, 90.0, 792.0),
+            visible: (90.0, 792.0),
             rotation: 0,
         };
         assert_eq!(analyze_page_spans(&narrow, &two_column_body(6)), None);

@@ -80,12 +80,10 @@ pub(super) struct DisplayFrame {
 }
 
 impl DisplayFrame {
-    /// Resolve the page's frames, or `None` when the visible box is not a
-    /// finite positive extent or the declared rotation is not a quarter turn:
+    /// Resolve the page's frames, or `None` when the visible extent is not
+    /// finite and positive or the declared rotation is not a quarter turn:
     /// there is no frame to project into, so there is no layout either.
-    pub(super) fn new(visible_box: (f32, f32, f32, f32), rotation: i32) -> Option<Self> {
-        let (x0, y0, x1, y1) = visible_box;
-        let visible = (x1 - x0, y1 - y0);
+    pub(super) fn new(visible: (f32, f32), rotation: i32) -> Option<Self> {
         let usable =
             visible.0.is_finite() && visible.1.is_finite() && visible.0 > 0.0 && visible.1 > 0.0;
         if !usable {
@@ -208,9 +206,10 @@ pub(super) fn project_span(display: &DisplayFrame, span: &SpanInput<'_>) -> Opti
 
 /// The run's physical box in raw space, from the engine's unrotated
 /// `(baseline x, baseline y, advance, font size)` and the run's content
-/// rotation. The four arms put the advance on the axis the writing direction
-/// runs along and hang the font size off the baseline on the correct side, so
-/// the result is the box a reader sees before any page rotation.
+/// rotation. The four cardinal arms mirror `pdf_oxide::TextSpan::page_bbox`,
+/// putting the advance on the axis the writing direction runs along and
+/// hanging the font size off the baseline on the correct side so the result
+/// is the box a reader sees before any page rotation.
 fn physical_hull(raw: (f32, f32, f32, f32), content_rotation: i32) -> (f32, f32, f32, f32) {
     let (x, y, advance, height) = raw;
     match content_rotation {
@@ -326,7 +325,7 @@ mod tests {
     use super::*;
 
     fn letter(rotation: i32) -> DisplayFrame {
-        DisplayFrame::new((0.0, 0.0, 612.0, 792.0), rotation).expect("a letter page")
+        DisplayFrame::new((612.0, 792.0), rotation).expect("a letter page")
     }
 
     #[test]
@@ -361,14 +360,14 @@ mod tests {
             (-90, (792.0, 612.0)),
             (450, (792.0, 612.0)),
         ] {
-            let frame = DisplayFrame::new((0.0, 0.0, 612.0, 792.0), rotation)
+            let frame = DisplayFrame::new((612.0, 792.0), rotation)
                 .unwrap_or_else(|| panic!("{rotation} degrees is a quarter turn"));
             assert_eq!(frame.display_extent(), expected, "{rotation} degrees");
         }
-        assert_eq!(DisplayFrame::new((0.0, 0.0, 612.0, 792.0), 45), None);
-        assert_eq!(DisplayFrame::new((0.0, 0.0, 0.0, 792.0), 0), None);
-        assert_eq!(DisplayFrame::new((0.0, 0.0, f32::NAN, 792.0), 0), None);
-        assert_eq!(DisplayFrame::new((10.0, 10.0, 5.0, 792.0), 0), None);
+        assert_eq!(DisplayFrame::new((612.0, 792.0), 45), None);
+        assert_eq!(DisplayFrame::new((0.0, 792.0), 0), None);
+        assert_eq!(DisplayFrame::new((f32::NAN, 792.0), 0), None);
+        assert_eq!(DisplayFrame::new((-5.0, 792.0), 0), None);
     }
 
     #[test]
@@ -466,21 +465,74 @@ mod tests {
 
     #[test]
     fn a_cropped_page_frames_its_runs_in_visible_space() {
-        // The visible origin is translated away before any projection, so a
-        // cropped page of a given size frames its runs exactly like an
-        // uncropped page of that size.
+        // A smaller, non-square visible extent (360 x 300) rotates around its
+        // own dimensions and clips runs that would still sit inside Letter.
         let raw = (100.0, 200.0, 40.0, 10.0);
+
+        let rot0 = DisplayFrame::new((360.0, 300.0), 0)
+            .expect("a cropped page")
+            .project(raw, 0);
+        assert_eq!(rot0.display_rotation, 0);
+        assert_eq!(rot0.display, DisplayBox::new(100.0, 200.0, 140.0, 210.0));
+        assert_eq!(rot0.local, raw);
+
+        let rot90 = DisplayFrame::new((360.0, 300.0), 90)
+            .expect("a quarter-turned cropped page")
+            .project(raw, 90);
+        assert_eq!(rot90.display_rotation, 0);
+        assert_eq!(
+            rot90.display,
+            DisplayBox::new(200.0, 260.0, 240.0, 270.0),
+            "90-degree display swaps the 360 x 300 crop to 300 x 360"
+        );
+        assert_eq!(rot90.local, (200.0, 260.0, 40.0, 10.0));
+
+        let rot180 = DisplayFrame::new((360.0, 300.0), 180)
+            .expect("a half-turned cropped page")
+            .project(raw, 0);
+        assert_eq!(rot180.display_rotation, 180);
+        assert_eq!(
+            rot180.display,
+            DisplayBox::new(220.0, 90.0, 260.0, 100.0),
+            "180-degree display mirrors within the 360 x 300 crop"
+        );
+        assert_eq!(rot180.local, raw);
+
+        let rot270 = DisplayFrame::new((360.0, 300.0), 270)
+            .expect("a 270-degree cropped page")
+            .project(raw, 270);
+        assert_eq!(rot270.display_rotation, 0);
+        assert_eq!(
+            rot270.display,
+            DisplayBox::new(100.0, 100.0, 140.0, 110.0),
+            "270-degree display turns against the 300 pt crop height"
+        );
+        assert_eq!(rot270.local, (100.0, 100.0, 40.0, 10.0));
+
+        // A run outside 360 x 300 is off-page on every turn even though it sits
+        // inside a full 612 x 792 Letter page.
+        let outside = (380.0, 200.0, 40.0, 10.0);
         for page in [0, 90, 180, 270] {
-            for content in [0, 90, 180, 270] {
-                let full = letter(page).project(raw, content);
-                let cropped = DisplayFrame::new((0.0, 0.0, 400.0, 300.0), page)
+            assert!(letter(page).project(outside, 0).is_on_page(), "page {page}");
+            assert!(
+                !DisplayFrame::new((360.0, 300.0), page)
                     .expect("a cropped page")
-                    .project(raw, content);
-                assert_eq!(cropped.display_rotation, full.display_rotation);
-            }
+                    .project(outside, 0)
+                    .is_on_page(),
+                "page {page}: clipped outside the smaller crop"
+            );
         }
-        let cropped = DisplayFrame::new((0.0, 0.0, 400.0, 300.0), 0).expect("a cropped page");
-        assert_eq!(cropped.project(raw, 0).local, raw);
+
+        // A run straddling the crop edge is clipped to the crop width.
+        let straddling = (340.0, 200.0, 40.0, 10.0);
+        assert_eq!(letter(0).project(straddling, 0).local, straddling);
+        assert_eq!(
+            DisplayFrame::new((360.0, 300.0), 0)
+                .expect("a cropped page")
+                .project(straddling, 0)
+                .local,
+            (340.0, 200.0, 20.0, 10.0)
+        );
     }
 
     #[test]

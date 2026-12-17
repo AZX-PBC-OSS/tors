@@ -1231,7 +1231,7 @@ class TestPdfTextLayout:
         data = generate_pdf_layout_bullets()
         (page,) = page_layout(data=data)
         assert page.columns is not None
-        assert (page.columns.column_count, page.columns.left_line_count) == (1, 9)
+        assert (page.columns.column_count, page.columns.left_line_count) == (1, 12)
         raw_lines = [line for line in pdf_page_text(data=data)[0].splitlines() if line]
         visual_lines = [
             line for line in pdf_page_text(data=data, layout="visual")[0].splitlines() if line

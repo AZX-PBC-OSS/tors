@@ -341,9 +341,9 @@ fn coarse_columns(row: &Row) -> Vec<(f32, f32)> {
 }
 
 /// Two X-ordered column lists merged, bridging every gap narrower than a table
-/// gutter. Both inputs and the returned union are capped at
-/// [`MAX_TABLE_COLUMNS`] plus the one entry that proves overflow, so the merge
-/// is a bounded linear pass whatever the page holds.
+/// gutter. The returned union is capped at [`MAX_TABLE_COLUMNS`] plus the one
+/// entry that proves overflow, and the merge loop stops once overflow is
+/// reached.
 fn merge_columns(base: &[(f32, f32)], extra: &[(f32, f32)]) -> Vec<(f32, f32)> {
     let mut merged: Vec<(f32, f32)> = Vec::with_capacity(base.len() + extra.len());
     let (mut left, mut right) = (0usize, 0usize);
@@ -387,8 +387,8 @@ struct VerifiedBand {
 /// Deferred emission plan for a verified band. Visual lines are materialized
 /// only inside [`assemble`] once the page commits to banded emission.
 enum BandPlan {
-    /// One text flow with its verified body row count.
-    Prose { body_rows: usize },
+    /// One text flow.
+    Prose,
     /// Two text flows with their verified corridor, row counts, vertical
     /// overlap, and body alphabetic scalars.
     Prose2Col {
@@ -412,11 +412,11 @@ impl VerifiedBand {
     }
 
     /// A single-flow band's summary.
-    fn prose(band: &Band, rows: &[Row], body_rows: usize) -> Self {
+    fn prose(band: &Band, rows: &[Row]) -> Self {
         Self {
             start: band.start,
             end: band.end,
-            plan: BandPlan::Prose { body_rows },
+            plan: BandPlan::Prose,
             alpha_chars: band_alpha(rows),
         }
     }
@@ -508,7 +508,7 @@ fn verify_band(
     // longer run of them is read by the rules below, which is what lets a wide
     // wrapped cell on a narrow page stay a table instead of becoming a heading.
     if band.end - band.start == 1 && (band.title || is_banner_row(&band.columns, content_width)) {
-        return BandVerdict::Verified(VerifiedBand::prose(band, rows, rows.len()));
+        return BandVerdict::Verified(VerifiedBand::prose(band, rows));
     }
     let scan = match narrow_extent(rows) {
         Some(sweep) => corridor_candidates(rows, sweep, visible, content_width),
@@ -540,14 +540,13 @@ fn verify_band(
             if !inline_row_resolves(index, bands, frame, spans) {
                 return BandVerdict::Invalid;
             }
-            BandVerdict::Verified(VerifiedBand::prose(band, rows, rows.len()))
+            BandVerdict::Verified(VerifiedBand::prose(band, rows))
         }
         CorridorScan::NarrowOnly(gutter) => {
-            match narrow_gutter_verdict(rows, placed, gutter, frame.row_tolerance) {
-                Some(body_rows) => {
-                    BandVerdict::Verified(VerifiedBand::prose(band, rows, body_rows))
-                }
-                None => table(),
+            if narrow_gutter_verdict(rows, placed, gutter, frame.row_tolerance) {
+                BandVerdict::Verified(VerifiedBand::prose(band, rows))
+            } else {
+                table()
             }
         }
         CorridorScan::One(gutter) => {
@@ -577,8 +576,8 @@ fn verify_band(
                         table()
                     }
                 }
-                Some(CandidateVerdict::SingleColumn { body_rows }) => {
-                    BandVerdict::Verified(VerifiedBand::prose(band, rows, body_rows))
+                Some(CandidateVerdict::SingleColumn) => {
+                    BandVerdict::Verified(VerifiedBand::prose(band, rows))
                 }
                 None => table(),
             }
@@ -997,21 +996,19 @@ fn verify_table(
     TableVerdict::Table(VerifiedBand::table(band, rows, cells, records))
 }
 
-/// Whether a band's cells are shaped like a table: a column of values in a band
-/// of more than one column.
+/// Whether a band's cells are shaped like a table: a numeric column, or a
+/// description column beside a scalar or numeric column, in a band of more
+/// than one column.
 ///
 /// Measured per column, so the answer does not depend on the band's row count,
-/// which is what separates a short table from a short block of prose: a
-/// description beside a scalar or numeric column is a table at any length,
-/// while two columns of text are prose.
+/// which is what separates a short table from a short block of prose or short
+/// scalar headers: a description beside a scalar or numeric column, or any
+/// numeric column, is a table at any length, while two columns of text or
+/// non-numeric labels alone are not.
 fn table_shaped(stats: &[ColumnStats]) -> bool {
     if stats.len() < 2 {
         return false;
     }
-    let values = stats
-        .iter()
-        .filter(|column| column.is_scalar() || column.is_numeric())
-        .count();
     let description_with_value = stats
         .iter()
         .position(|column| !column.is_scalar() && !column.is_numeric())
@@ -1020,7 +1017,7 @@ fn table_shaped(stats: &[ColumnStats]) -> bool {
                 .iter()
                 .any(|column| column.is_scalar() || column.is_numeric())
         });
-    stats.iter().any(ColumnStats::is_numeric) || values >= 2 || description_with_value
+    stats.iter().any(ColumnStats::is_numeric) || description_with_value
 }
 
 /// How one row of a description/value table relates to record boundaries.
@@ -1480,7 +1477,7 @@ fn build_band_lines(
 ) -> Vec<VisualLine> {
     let rows = &frame.rows[band.start..band.end];
     match &band.plan {
-        BandPlan::Prose { .. } => single_column_lines(rows, &frame.placed, body_font_size),
+        BandPlan::Prose => single_column_lines(rows, &frame.placed, body_font_size),
         BandPlan::Prose2Col { gutter, .. } => {
             two_column_lines(rows, &frame.placed, *gutter, body_font_size)
         }
@@ -1507,21 +1504,14 @@ fn assemble(
     let family = gutter_family(&bands)?;
     let Some(family) = family else {
         let mut lines: Vec<VisualLine> = Vec::new();
-        let mut body_rows = 0usize;
         for band in &bands {
-            let band_lines = build_band_lines(band, frame, body_font_size);
-            body_rows += match band.plan {
-                BandPlan::Prose { body_rows } => body_rows,
-                BandPlan::Table { .. } => band_lines.len(),
-                BandPlan::Prose2Col { .. } => unreachable!("gutter_family returned None"),
-            };
-            lines.extend(band_lines);
+            lines.extend(build_band_lines(band, frame, body_font_size));
         }
         return Some(PrimaryFlow {
             columns: ColumnLayout {
                 column_count: 1,
                 gutter: None,
-                left_line_count: body_rows,
+                left_line_count: lines.len(),
                 right_line_count: 0,
                 vertical_overlap_ratio: None,
                 crossing_ratio: None,
@@ -1538,7 +1528,7 @@ fn assemble(
     if crossing.mixes((family.gutter.0 + family.gutter.1) * 0.5)
         || bands.iter().any(|band| match band.plan {
             BandPlan::Prose2Col { gutter, .. } => crossing.mixes((gutter.0 + gutter.1) * 0.5),
-            BandPlan::Prose { .. } | BandPlan::Table { .. } => false,
+            BandPlan::Prose | BandPlan::Table { .. } => false,
         })
     {
         return None;
@@ -1548,7 +1538,7 @@ fn assemble(
         .iter()
         .map(|band| match band.plan {
             BandPlan::Prose2Col { body_alpha, .. } => body_alpha,
-            BandPlan::Prose { .. } | BandPlan::Table { .. } => 0,
+            BandPlan::Prose | BandPlan::Table { .. } => 0,
         })
         .sum();
     let crossing_ratio = share(total_alpha.saturating_sub(body_alpha), total_alpha);

@@ -11,7 +11,7 @@ above the measured band while any quadratic (4x per doubling) blows
 straight through it. Ratios use wall-clock or process CPU time,
 never absolute times. Wall-clock pairs are measured over the SAME wall
 (``_assert_linear_pair``: the short size repeats to the long one's span),
-so a shared-runner slowdown inflates both sides together. Measuring the sizes
+so a shared-runner slowdown inflates both sides together. Measuring wall-clock sizes
 separately is duration-asymmetric — the longer side absorbs proportionally more
 pre-emption — and read up to 11x on a 4x-oversubscribed runner against
 bands of ~2.1x (the same defect test_chunk_text_overlap_scaling.py's
@@ -2584,22 +2584,38 @@ class TestDocumentsPdfAnalysisScaling:
 
     @pytest.mark.timing
     def test_alternating_wrapped_tables_stay_near_linear(self) -> None:
-        """40 -> 160 table bands (960 -> 3,840 spans, 4x): bands that alternate
-        between a three-column table with a wrapped description and a
-        four-column table. Band decomposition, per-band verification, record
-        reconstruction, and emission are each one pass over the rows, so the 4x
-        input stays well under 3.0x per doubling. The pair is sized to fit the
-        fixed page it draws on, not to the largest input that would compile."""
+        """End-to-end `page_layout` scaling smoke pin over 40 -> 160 table bands
+        (960 -> 3,840 spans, 4x) alternating between a three-column wrapped
+        description table and a four-column table. The timing covers PDF open,
+        span extraction, and page analysis together rather than isolating the
+        detector alone, and is sized to fit the fixed page it draws on."""
         import tors.documents as documents
 
         small_pdf = _alternating_wrapped_table_bands(40)
         large_pdf = _alternating_wrapped_table_bands(160)
         (sample,) = documents.page_layout(data=small_pdf)
         assert sample.columns is not None
-        assert (sample.columns.column_count, sample.columns.gutter) == (1, None)
+        assert (
+            sample.columns.column_count,
+            sample.columns.gutter,
+            sample.columns.left_line_count,
+        ) == (1, None, 40 * 8)
+        visual_text = documents.pdf_page_text(data=small_pdf, layout="visual")[0]
+        assert visual_text.startswith(
+            "HVAC rooftop unit replacement works phase 0\n"
+            "Controls upgrade package 0 1200,000 $1000,000\n\n"
+        )
+        assert (
+            "Window resealing and glazing works 1 3200 $180,000 March\n\n"
+            "Window resealing and glazing works 1 3201 $181,000 March"
+        ) in visual_text
         (large_sample,) = documents.page_layout(data=large_pdf)
         assert large_sample.columns is not None
-        assert (large_sample.columns.column_count, large_sample.columns.gutter) == (1, None)
+        assert (
+            large_sample.columns.column_count,
+            large_sample.columns.gutter,
+            large_sample.columns.left_line_count,
+        ) == (1, None, 160 * 8)
         assert large_sample.visual_order is not None
         assert sorted(large_sample.visual_order) == list(range(len(large_sample.spans)))
         assert len(large_sample.spans) == 4 * len(sample.spans)
@@ -2613,19 +2629,32 @@ class TestDocumentsPdfAnalysisScaling:
 
     @pytest.mark.timing
     def test_a_wide_schedule_stays_near_linear(self) -> None:
-        """150 -> 600 rows of a twelve-column schedule (1,800 -> 7,200 spans,
-        4x): the corridor-indexed column masks and the running column union stay
-        bounded by the sixteen-column cap, so the row count is the only thing
-        that grows. Sized to <= 7,200 spans where raw `pdf_oxide` extraction is
-        linear (above ~8,000 spans upstream raw extraction turns nonlinear)."""
+        """End-to-end `page_layout` scaling smoke pin over 150 -> 600 rows of a
+        twelve-column schedule (1,800 -> 7,200 spans, 4x). The timing includes
+        PDF open and span extraction alongside table analysis, not a
+        detector-isolated complexity proof, and stays at or below 7,200 spans
+        where upstream raw `pdf_oxide` extraction remains linear."""
         import tors.documents as documents
 
         small_pdf = _wide_schedule(150)
         large_pdf = _wide_schedule(600)
         (sample,) = documents.page_layout(data=small_pdf)
-        assert sample.columns is not None and sample.columns.column_count == 1
+        assert sample.columns is not None
+        assert (
+            sample.columns.column_count,
+            sample.columns.gutter,
+            sample.columns.left_line_count,
+        ) == (1, None, 150)
+        visual_blocks = documents.pdf_page_text(data=small_pdf, layout="visual")[0].split("\n\n")
+        assert len(visual_blocks) == 150
+        assert visual_blocks[0] == "area " + " ".join(["1"] * 11)
         (large_sample,) = documents.page_layout(data=large_pdf)
-        assert large_sample.columns is not None and large_sample.columns.column_count == 1
+        assert large_sample.columns is not None
+        assert (
+            large_sample.columns.column_count,
+            large_sample.columns.gutter,
+            large_sample.columns.left_line_count,
+        ) == (1, None, 600)
         assert len(large_sample.spans) == 4 * len(sample.spans)
 
         _assert_process_cpu_growth(
@@ -2637,10 +2666,11 @@ class TestDocumentsPdfAnalysisScaling:
 
     @pytest.mark.timing
     def test_a_quarter_turned_two_column_page_stays_near_linear(self) -> None:
-        """150 -> 600 rows of two-column prose drawn sideways on a `/Rotate 90`
-        page (300 -> 1,200 spans, 4x): every run is projected into its own upright
-        frame before the columns are read, and that projection is one turn of one
-        box per span."""
+        """End-to-end `page_layout` scaling smoke pin over 150 -> 600 rows of
+        two-column prose drawn sideways on a `/Rotate 90` page (300 -> 1,200
+        spans, 4x). The timing includes PDF open, span extraction, frame
+        projection, and column analysis together, not a detector-isolated
+        complexity proof."""
         import tors.documents as documents
 
         small_pdf = _rotated_two_column_page(150)
@@ -2660,17 +2690,33 @@ class TestDocumentsPdfAnalysisScaling:
 
     @pytest.mark.timing
     def test_many_stacked_bands_stay_near_linear(self) -> None:
-        """120 -> 480 stacked bands whose schemas alternate between four columns
-        and two (1,440 -> 5,760 spans, 4x): each band is verified against the
-        corridors it established, so the band count is the only thing that grows."""
+        """End-to-end `page_layout` scaling smoke pin over 120 -> 480 stacked
+        bands alternating between four columns and two (1,440 -> 5,760 spans,
+        4x). The timing covers PDF open, span extraction, band decomposition,
+        and verification together rather than isolating the detector alone."""
         import tors.documents as documents
 
         small_pdf = _stacked_table_bands(120)
         large_pdf = _stacked_table_bands(480)
         (sample,) = documents.page_layout(data=small_pdf)
-        assert sample.columns is not None and sample.columns.column_count == 1
+        assert sample.columns is not None
+        assert (
+            sample.columns.column_count,
+            sample.columns.gutter,
+            sample.columns.left_line_count,
+        ) == (1, None, 120 * 4)
+        visual_blocks = documents.pdf_page_text(data=small_pdf, layout="visual")[0].split("\n\n")
+        assert visual_blocks[0] == "Area name 0 12,500 $450,000 March"
+        assert visual_blocks[1] == "Area name 0 12,500 $450,000 March"
+        assert visual_blocks[4] == "\n".join(["Area name 1 12"] * 4)
+        assert len(visual_blocks) == 60 * 4 + 60
         (large_sample,) = documents.page_layout(data=large_pdf)
-        assert large_sample.columns is not None and large_sample.columns.column_count == 1
+        assert large_sample.columns is not None
+        assert (
+            large_sample.columns.column_count,
+            large_sample.columns.gutter,
+            large_sample.columns.left_line_count,
+        ) == (1, None, 480 * 4)
         assert len(large_sample.spans) == 4 * len(sample.spans)
 
         _assert_process_cpu_growth(
@@ -2682,11 +2728,12 @@ class TestDocumentsPdfAnalysisScaling:
 
     @pytest.mark.timing
     def test_an_over_wide_grid_declines_without_superlinear_work(self) -> None:
-        """100 -> 400 rows of an eighteen-column grid (1,800 -> 7,200 spans, 4x):
-        the page declines as soon as a row's coarse columns open more than the
-        sixteen-column cap, so the refusal costs one bounded pass over the rows
-        rather than a fall back to prose or a superlinear rescan. Sized to <=
-        7,200 spans where raw `pdf_oxide` extraction stays linear."""
+        """End-to-end `page_layout` scaling smoke pin over 100 -> 400 rows of an
+        eighteen-column grid (1,800 -> 7,200 spans, 4x) that declines past the
+        sixteen-column table cap. The timing includes PDF open and span
+        extraction alongside the early decline, not a detector-isolated
+        complexity proof, and stays at or below 7,200 spans where upstream raw
+        `pdf_oxide` extraction remains linear."""
         import tors.documents as documents
 
         small_pdf = _over_cap_grid(100)
@@ -2809,7 +2856,7 @@ def _stacked_table_bands(bands: int) -> bytes:
             baseline -= 12
             for column, text in zip(columns, cells, strict=True):
                 ops.append(f"BT /F1 10 Tf {column} {baseline} Td ({text}) Tj ET")
-        baseline -= 20
+        baseline -= 30
     return generate_pdf_layout(
         "\n".join(ops).encode("ascii"), mediabox=f"[0 0 612 {_ANALYSIS_PAGE_HEIGHT}]"
     )

@@ -11,7 +11,7 @@ use super::{MAX_TABLE_COLUMNS, merge_columns};
 
 /// A Letter page frame: 612 x 792 pt, upright.
 const LETTER: PdfPageFrame = PdfPageFrame {
-    visible: (0.0, 0.0, 612.0, 792.0),
+    visible: (612.0, 792.0),
     rotation: 0,
 };
 
@@ -766,7 +766,7 @@ fn a_mixed_crossing_row_declines_against_each_two_column_band_gutter() {
     // (285), but both end left of the union centre (310). Checking only the
     // union would miss the ambiguous row and publish the page.
     let wide = PdfPageFrame {
-        visible: (0.0, 0.0, 1000.0, 792.0),
+        visible: (1000.0, 792.0),
         rotation: 0,
     };
     let mut spans = two_column_prose(8, 700.0);
@@ -829,7 +829,7 @@ fn an_off_centre_wrapped_table_still_rebuilds_its_records() {
         })
         .collect();
     let wide = PdfPageFrame {
-        visible: (0.0, 0.0, 2000.0, 792.0),
+        visible: (2000.0, 792.0),
         rotation: 0,
     };
 
@@ -850,7 +850,7 @@ fn an_off_centre_dense_prose_grid_declines() {
     // band. Its own band still has three prose-floor columns, so it must not
     // delegate back to that sweep and publish a row-wise single flow.
     let wide = PdfPageFrame {
-        visible: (0.0, 0.0, 2000.0, 792.0),
+        visible: (2000.0, 792.0),
         rotation: 0,
     };
     let mut spans = Vec::new();
@@ -1097,7 +1097,7 @@ fn column_union_merge_stops_as_soon_as_it_exceeds_the_cap() {
 #[test]
 fn a_wide_wrapped_cell_on_a_narrow_page_is_not_a_heading_band() {
     let frame = PdfPageFrame {
-        visible: (0.0, 0.0, 300.0, 792.0),
+        visible: (300.0, 792.0),
         rotation: 0,
     };
     let narrow_record = |text, quantity, price, y| {
@@ -1726,5 +1726,118 @@ fn one_line_captions_and_notes_preserve_their_order_across_the_band_gap_limit() 
         analyze_page_spans(&LETTER, &interior_gap_row),
         None,
         "an interior value-free region must still fail closed"
+    );
+}
+
+#[test]
+fn short_scalar_headers_above_two_column_prose_keep_the_two_column_layout() {
+    // Two, three, and four rows of short non-numeric header pairs above a
+    // two-column article form a separate band across the gap. Because neither
+    // column is numeric or a prose description beside values, the header band
+    // delegates to the whole-page two-column rules instead of declining.
+    let header_pairs = [
+        ("Section 4", "March 2026"),
+        ("Operations", "Revision B"),
+        ("Site North", "Draft Copy"),
+        ("Appendix A", "Field Notes"),
+    ];
+    for header_rows in [2usize, 3, 4] {
+        let mut spans = Vec::new();
+        for (row, &(left, right)) in header_pairs.iter().take(header_rows).enumerate() {
+            let y = 760.0 - 12.0 * row as f32;
+            spans.push(run(left, 50.0, y, 70.0));
+            spans.push(run(right, 320.0, y, 75.0));
+        }
+        spans.extend(two_column_prose(6, 660.0));
+
+        let analysis = analyze_page_spans(&LETTER, &spans)
+            .unwrap_or_else(|| panic!("{header_rows} header rows must not decline the article"));
+        assert_eq!(
+            analysis.columns.column_count, 2,
+            "{header_rows} header rows"
+        );
+        assert_eq!(
+            analysis.columns.gutter,
+            Some((250.0, 320.0)),
+            "{header_rows} header rows"
+        );
+        assert_full_permutation(&analysis.visual_order, spans.len());
+        assert_ne!(
+            analysis.visual_order,
+            (0..spans.len()).collect::<Vec<usize>>(),
+            "{header_rows} header rows: output follows columns, not raw row order"
+        );
+        let text = render_visual_page_text(&LETTER, &spans).expect("the article renders");
+        let left_headers = header_pairs
+            .iter()
+            .take(header_rows)
+            .map(|&(left, _)| left)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let right_headers = header_pairs
+            .iter()
+            .take(header_rows)
+            .map(|&(_, right)| right)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let body = ["quarterly engineering report"; 6].join("\n");
+        assert_eq!(
+            text,
+            format!("{left_headers}\n\n{body}\n\n{right_headers}\n\n{body}"),
+            "{header_rows} header rows: left column reads before right column"
+        );
+    }
+}
+
+#[test]
+fn a_six_row_non_numeric_metadata_block_delegates_to_whole_page_two_column_rules() {
+    // Six rows of short non-numeric label/value metadata sit in a separate band
+    // above two-column prose. Without numeric or description/value evidence,
+    // the band stays a prose fragment and whole-page two-column analysis wins
+    // rather than declining the page.
+    let metadata = [
+        ("Department", "Engineering"),
+        ("Lead Author", "Jane Smith"),
+        ("Review Team", "Structures"),
+        ("Region Code", "Pacific West"),
+        ("Document Kind", "Field Report"),
+        ("Status Note", "Final Release"),
+    ];
+    let mut spans = Vec::new();
+    for (row, &(label, value)) in metadata.iter().enumerate() {
+        let y = 760.0 - 12.0 * row as f32;
+        spans.push(run(label, 50.0, y, 80.0));
+        spans.push(run(value, 320.0, y, 90.0));
+    }
+    spans.extend(two_column_prose(8, 640.0));
+
+    let analysis =
+        analyze_page_spans(&LETTER, &spans).expect("metadata block above two-column prose reads");
+    assert_eq!(analysis.columns.column_count, 2);
+    assert_eq!(analysis.columns.gutter, Some((250.0, 320.0)));
+    assert_eq!(analysis.columns.left_line_count, 14);
+    assert_eq!(analysis.columns.right_line_count, 14);
+    assert_full_permutation(&analysis.visual_order, spans.len());
+    assert_ne!(
+        analysis.visual_order,
+        (0..spans.len()).collect::<Vec<usize>>(),
+        "whole-page two-column order emits left column before right column"
+    );
+    let text = render_visual_page_text(&LETTER, &spans).expect("the page renders");
+    let left_meta = metadata
+        .iter()
+        .map(|&(label, _)| label)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let right_meta = metadata
+        .iter()
+        .map(|&(_, value)| value)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let body = ["quarterly engineering report"; 8].join("\n");
+    assert_eq!(
+        text,
+        format!("{left_meta}\n\n{body}\n\n{right_meta}\n\n{body}"),
+        "whole-page two-column fallback preserves both columns in reading order"
     );
 }

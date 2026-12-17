@@ -676,12 +676,17 @@ def pdf_extract(
     with an explicit ``max_bytes=``). ``layout=`` orders each page's plain
     text and never touches ``markdown``: ``"raw"`` (the default) is
     pdf_oxide's own assembly; ``"visual"`` reads the page's detected text
-    flows one at a time (column, crossing-band, and paragraph-gap
-    boundaries become block breaks); ``"paragraphs"`` adds canonical
-    paragraph restoration on top of that order (heading blocks, list items
-    and their continuations, indented first lines, and short lines that
-    wrapped early). Both ordered modes fall back to ``"raw"`` byte for
-    byte where the page's layout cannot be determined. ``max_pages=`` is a
+    flows one at a time (column, crossing-band, table-record, and
+    paragraph-gap boundaries become block breaks; a ``/Rotate 90|180|270``
+    page and a cardinal rotated run read in their own upright frame, stacked
+    blocks read band by band with wrapped table cells rebuilt into whole
+    records, and a disjoint rotated frame reads as its own block: one
+    strictly above the body first, a margin stamp or a folio below after
+    it); ``"paragraphs"`` adds canonical paragraph restoration on top of
+    that order (heading blocks, list items and their continuations, indented
+    first lines, and short lines that wrapped early). Both ordered modes
+    fall back to ``"raw"`` byte for byte where the page's layout cannot be
+    determined. ``max_pages=`` is a
     pre-extraction ceiling on the document's page count: a document with
     more pages raises a plain ``ValueError`` carrying
     ``.kind == "page_limit_exceeded"`` before any page content is read, and
