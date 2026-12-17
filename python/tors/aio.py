@@ -22,7 +22,10 @@ the thread-hop cost is reliably negligible: the chunking family
 (``tf_idf``, ``bm25_rank``, ``rank_fuse``, ``score_fuse``,
 ``ndcg_at_k``, ``mrr``, ``recall_at_k``, ``precision_at_k``), the diff
 engine (``diff_opcodes``, ``diff_opcodes_lines``), the batch pipeline
-(``apply_pipeline``), the fuzzy-matching, grounding, near-duplicate,
+(``apply_pipeline``), the object canonicalization and content-addressing
+pair (``canonical_json_jcs``/``content_hash``: a whole-tree walk whose cost
+scales with the object's canonical form, tens of milliseconds on a
+multi-MiB object), the fuzzy-matching, grounding, near-duplicate,
 MinHash/LSH, and JSON-repair families
 (``levenshtein``/``jaro``/``jaro_winkler``,
 ``similarity_ratio``/``get_close_matches``, ``is_grounded``,
@@ -135,7 +138,10 @@ __all__: list[str] = []
 # rest of tors intentionally has no async twin): the chunking family
 # (including chunk_quality), the retrieval/scoring and fusion primitives
 # (tf_idf, bm25_rank, rank_fuse, score_fuse, ndcg_at_k, mrr, recall_at_k,
-# precision_at_k), the diff engine, the batch pipeline, the fuzzy-matching,
+# precision_at_k), the diff engine, the batch pipeline, the object
+# canonicalization and content-addressing pair (canonical_json_jcs/
+# content_hash: a whole-tree walk whose cost scales with the object's
+# canonical form, not with a small argument), the fuzzy-matching,
 # grounding (is_grounded, highlight, ground_sentences, grounding_coverage,
 # grounding_report), near-duplicate and MinHash/LSH families
 # (shingle_jaccard, shingle_dice, dedup_near_dup, minhash_signature,
@@ -170,6 +176,7 @@ _WRAPPED = (
     "b64_decode",
     "b64_encode_bytes",
     "bm25_rank",
+    "canonical_json_jcs",
     "chunk_by_lines",
     "chunk_by_paragraphs",
     "chunk_by_sentences",
@@ -189,6 +196,7 @@ _WRAPPED = (
     # stretch, exactly as it would inline.
     "chunk_to_budget",
     "chunk_to_offsets",
+    "content_hash",
     "count_matches",
     "decode_auto",
     "decode_utf16",

@@ -1,0 +1,9 @@
+{
+  "controls": "\u0000\u0001\u0002\u0007\u0008\u0009\u000a\u000b\u000c\u000d\u001f",
+  "quote": "a\"b",
+  "backslash": "a\\b",
+  "slash": "a/b",
+  "del": "a\u007fb",
+  "bmp-and-astral": "péché דּ 😀",
+  "noncharacters": "\ufdd0\ufffe\uffff"
+}

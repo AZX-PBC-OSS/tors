@@ -315,6 +315,11 @@ class TestAwaitCorrectness:
             ),
             ("scrub_log_text", ("Bearer status-secret",), {"rules": "all"}),
             ("scrub_log_text", ("Bearer status-secret", "default"), {}),
+            # the object canonicalization pair, both canonical forms
+            ("canonical_json_jcs", ({"b": 1, "a": [True, None]},), {}),
+            ("canonical_json_jcs", ({"p\u00e9ch\u00e9": 1e21},), {}),
+            ("content_hash", ({"b": 1, "a": [True, None]},), {}),
+            ("content_hash", ({"b": 1, "a": [True, None]},), {"spec": "jcs"}),
         ],
         ids=lambda value: value if isinstance(value, str) else "",
     )
@@ -358,6 +363,48 @@ class TestAwaitCorrectness:
                 with pytest.raises(ValueError) as direct:
                     getattr(tors, name)("one two", filter="__invalid__")
                 assert str(awaited.value) == str(direct.value)
+
+        asyncio.run(run())
+
+    def test_awaiting_content_hash_propagates_the_spec_refusal(self) -> None:
+        """The `spec=` closed set travels through the thread hop unchanged: an
+        unknown name raises the same `ValueError` the sync spelling raises,
+        from the same native parser."""
+
+        async def run() -> None:
+            with pytest.raises(ValueError, match="must be one of") as awaited:
+                await tors.aio.content_hash({"a": 1}, spec="canonical")
+            with pytest.raises(ValueError) as direct:
+                tors.content_hash({"a": 1}, spec="canonical")
+            assert str(awaited.value) == str(direct.value)
+
+        asyncio.run(run())
+
+    def test_awaiting_the_jcs_surfaces_propagates_their_refusals(self) -> None:
+        """Both RFC 8785 spellings refuse the same shapes through the hop:
+        unsafe integers and non-finite floats (`ValueError`), non-`str` keys
+        (`TypeError`), and lone surrogates (`UnicodeEncodeError`)."""
+
+        async def run() -> None:
+            with pytest.raises(ValueError, match="I-JSON safe range"):
+                await tors.aio.canonical_json_jcs({"n": 2**53})
+            with pytest.raises(ValueError, match="must be finite"):
+                await tors.aio.content_hash([float("nan")], spec="jcs")
+            with pytest.raises(TypeError, match="keys must be str"):
+                await tors.aio.canonical_json_jcs({1: 1})
+            with pytest.raises(UnicodeEncodeError, match="surrogates not allowed"):
+                await tors.aio.content_hash("a\ud800b", spec="jcs")
+
+        asyncio.run(run())
+
+    def test_awaiting_content_hash_propagates_the_python_walk_refusal(self) -> None:
+        """The default (`spec="python"`) canonical form's own refusals travel
+        the hop too: an unsupported leaf reaches the caller as the walk's
+        `TypeError`, not as a wrapped coroutine failure."""
+
+        async def run() -> None:
+            with pytest.raises(TypeError, match="values must be"):
+                await tors.aio.content_hash({"a": b"bytes"})
 
         asyncio.run(run())
 

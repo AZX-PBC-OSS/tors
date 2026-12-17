@@ -43,7 +43,7 @@ const MAX_SCHEMA_WALK_DEPTH: usize = 200;
 
 /// The schema-side node cap, [`py_to_value`]'s threaded visit counter's
 /// ceiling: the same value as the canon walk's `MAX_WALK_NODES`
-/// (`src/py/canon.rs`, 2_000_000) — this is that guard for the schema
+/// (`src/py/object_walk.rs`, 2_000_000) — this is that guard for the schema
 /// argument, and the same ceiling is the consistency choice the
 /// shared-envelope convention asks for. The cap counts CONTAINER visits
 /// (dicts, lists, tuples), not leaves, and the unit is the visit, not the

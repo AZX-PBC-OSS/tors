@@ -736,6 +736,18 @@ _CONTENT_HASH_RATIO_BUDGET = 0.80
 _CONTENT_HASH_BAND_GAP_TOP_S = 0.0322
 _CONTENT_HASH_BAND_RATIO_TOP = 0.60
 
+# canonical_json_jcs's own ratio budget, the b64 derivation shape plus the
+# walk: the GIL-held half is the object walk (~the content_hash residue)
+# AND the emitted text's marshalling (one O(output) ~12 MiB str copy after
+# the detach reacquires). Measured on the dev box (16 cores, 4 samples, the
+# records corpus at 12 MiB): worst gaps 11.4-14.4ms of 31.3-37.8ms walls,
+# ratios 0.36-0.38 (the RFC 8785 walk does less GIL-held work than the
+# Python walk -- no per-key sort, no repr calls -- so its ratio sits below
+# the digest cell's). 0.60 sits ~1.6x above the worst measured ratio and
+# ~40% below the ~1.0 a lost-detach shape shows in every sample; the 100ms
+# ceiling holds the gap axis independently.
+_JCS_TEXT_RATIO_BUDGET = 0.60
+
 # The MinHash banding cell's per-cell ratio budget, the same derivation
 # shape: the signatures walk (one exact-int extraction per element over
 # n x num_perm Python ints) is a structurally large GIL-held arg-walk,
@@ -4939,6 +4951,68 @@ def test_content_hash_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     asyncio.run(
         _assert_loop_stays_responsive(
             lambda: asyncio.to_thread(tors.content_hash, obj),
+            ratio_budget=_CONTENT_HASH_RATIO_BUDGET,
+            band_top_s=_CONTENT_HASH_BAND_GAP_TOP_S,
+            band_ratio_top=_CONTENT_HASH_BAND_RATIO_TOP,
+        )
+    )
+
+
+@pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
+def test_canonical_json_jcs_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
+    size_bytes: int,
+) -> None:
+    """The RFC 8785 emission claim, pinned: ``tors.canonical_json_jcs``'s
+    walk materializes the whole value tree under the GIL (the same
+    object-walk class as ``content_hash``: one ``to_str`` borrow plus copy
+    per str AND per object key, one storage read per int or float), then
+    the canonical emission and the owned tree's iterative ``Drop`` run
+    under one ``py.detach``. Unlike the digest cell, this one also
+    marshals the emitted text (one ~12 MiB ``str``, an O(output) copy after
+    the detach reacquires), so its residue carries a b64-class marshalling
+    tail on top of the walk; the budget is derived the same way
+    (``_JCS_TEXT_RATIO_BUDGET``) rather than borrowed from the digest cell.
+
+    Measured on the dev box (16 cores, ambient load ~17, 4 samples, the
+    records corpus (``reference.content_object``) at 12 MiB): worst gaps
+    11.4-14.4ms of 31.3-37.8ms walls, ratios 0.36-0.38 -- every sample
+    inside both budgets (the 0.60 ratio budget ~1.6x above the worst
+    observed ratio, the 100ms ceiling ~7x above the worst gap). The stdlib
+    spelling (``json.dumps`` plus the UTF-8 encode, the neighbour of the
+    JCS text with the same output size) holds the GIL for the whole
+    serialization, the ratio ~1.0 the budget separates.
+
+    Because ``_JCS_TEXT_RATIO_BUDGET`` (0.60) sits below
+    ``_ADVISORY_RATIO_BUDGET`` (0.75), this cell uses the standard
+    non-advisory Tier 4 idle-loop control verdict like the sibling 0.60
+    cells."""
+    obj = content_object(size_bytes)
+    asyncio.run(
+        _assert_loop_stays_responsive(
+            lambda: asyncio.to_thread(tors.canonical_json_jcs, obj),
+            ratio_budget=_JCS_TEXT_RATIO_BUDGET,
+        )
+    )
+
+
+@pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
+def test_content_hash_jcs_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
+    size_bytes: int,
+) -> None:
+    """The ``spec="jcs"`` half of the content-addressing surface, pinned:
+    the same object-walk residue class as the ``spec="python"`` cell (the
+    walk is the GIL-held half; the RFC 8785 emission streams into SHA-256
+    under one ``py.detach`` and the return is a single 64-char string), so
+    it shares that cell's ratio budget and advisory band rather than
+    deriving a second set of numbers for the same walk. Measured (16 cores,
+    ambient load ~17, 4 samples, the records corpus at 12 MiB): worst gaps
+    11.6-13.0ms of 33.0-36.1ms walls, ratios 0.35-0.37 -- the RFC 8785 walk
+    is marginally cheaper than the Python one (no per-key sort, no repr
+    calls), so the shared budget is conservative for this cell."""
+    obj = content_object(size_bytes)
+    asyncio.run(
+        _assert_loop_stays_responsive(
+            lambda: asyncio.to_thread(tors.content_hash, obj, spec="jcs"),
             ratio_budget=_CONTENT_HASH_RATIO_BUDGET,
             band_top_s=_CONTENT_HASH_BAND_GAP_TOP_S,
             band_ratio_top=_CONTENT_HASH_BAND_RATIO_TOP,

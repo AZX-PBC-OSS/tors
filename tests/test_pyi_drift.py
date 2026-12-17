@@ -360,6 +360,36 @@ def test_duplicate_policy_literal_covers_the_runtime_closed_set() -> None:
         )
 
 
+def test_content_hash_spec_literal_covers_the_runtime_closed_set() -> None:
+    """Every advertised `ContentHashSpec` is accepted by both `content_hash`
+    spellings (the sync function and its `tors.aio` twin), and an unknown
+    spec's refusal reports exactly the advertised set: the alias, the stub,
+    and the native parser share one closed set, so a spec added on one side
+    alone fails here."""
+    from typing import get_args
+
+    published = set(get_args(tors.ContentHashSpec))
+    assert published, "ContentHashSpec advertises no specs"
+
+    entry_points = (
+        ("content_hash", lambda **kw: tors.content_hash({"a": 1}, **kw)),
+        ("aio.content_hash", lambda **kw: asyncio.run(tors.aio.content_hash({"a": 1}, **kw))),
+    )
+    for name, call in entry_points:
+        for spelling in sorted(published):
+            digest = call(spec=spelling)
+            assert isinstance(digest, str) and len(digest) == 64, (
+                f"{name} returns no digest for the advertised spec {spelling!r}"
+            )
+        with pytest.raises(ValueError, match="must be one of") as exc_info:
+            call(spec="__invalid__")
+        reported = _advertised_one_of(str(exc_info.value))
+        assert reported == published, (
+            f"{name} reports {sorted(reported)} while ContentHashSpec advertises "
+            f"{sorted(published)}: keep the alias and the Rust parser in lockstep"
+        )
+
+
 def test_stemmer_language_literal_covers_the_runtime_closed_set() -> None:
     """Every advertised `StemmerLanguage` is accepted by `tf_idf`,
     `bm25_rank`, and `apply_pipeline`, and an invalid stemmer's error reports

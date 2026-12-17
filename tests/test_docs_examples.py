@@ -1205,6 +1205,77 @@ class TestContentHashExamples:
         expected = "b0df18f8e089f15fb56fa51c241151213e67b82e7b656de29b1bafedb3785464"
         assert tors.content_hash(request) == expected
 
+    def test_jcs_spec_example(self) -> None:
+        """The spec="jcs" spelling the section documents: byte-identical
+        with hashlib.sha256 over canonical_json_jcs's text, distinct from
+        the default spec's stdlib-form digest for the same object."""
+        import hashlib
+
+        obj = {"name": "café", "qty": 3, "price": 1.25, "tags": ["a", "b"]}
+        assert tors.content_hash(obj, spec="jcs") == hashlib.sha256(
+            tors.canonical_json_jcs(obj).encode("utf-8")
+        ).hexdigest()
+        assert tors.content_hash(obj) != tors.content_hash(obj, spec="jcs")
+
+
+class TestCanonicalJsonJcsExamples:
+    """docs/api.md's ``tors.canonical_json_jcs`` section: the sorted-keys,
+    UTF-16-key-order, number-spelling, and hashing literals pinned
+    byte-exact against the live extension, plus the documented async
+    usage through the real tors.aio entry point."""
+
+    def test_sorted_keys_example(self) -> None:
+        assert tors.canonical_json_jcs({"b": 2, "a": 1}) == '{"a":1,"b":2}'
+
+    def test_utf16_key_order_examples(self) -> None:
+        # z (U+007A), é (U+00E9), 😀 (UTF-16 D83D DE00): the astral key's
+        # surrogate code units keep it last.
+        assert tors.canonical_json_jcs({"z": 1, "é": 2, "\U0001f600": 3}) == (
+            '{"z":1,"é":2,"\U0001f600":3}'
+        )
+        # The section's sorting trap: ？ is U+FF1F, a smaller codepoint
+        # than U+1F600, but its single UTF-16 unit (FF1F) sorts above
+        # the astral key's first unit (D83D).
+        assert tors.canonical_json_jcs({"？": 1, "\U0001f600": 2}) == (
+            '{"\U0001f600":2,"？":1}'
+        )
+
+    def test_number_spellings_example(self) -> None:
+        assert tors.canonical_json_jcs([-0.0, 0.1, 1e20, 1e21, 1e-7, 2**53 - 1]) == (
+            "[0,0.1,100000000000000000000,1e+21,1e-7,9007199254740991]"
+        )
+
+    def test_content_hash_parity_example(self) -> None:
+        import hashlib
+
+        obj = {"name": "café", "qty": 3, "price": 1.25, "tags": ["a", "b"]}
+        assert tors.canonical_json_jcs(obj) == (
+            '{"name":"café","price":1.25,"qty":3,"tags":["a","b"]}'
+        )
+        assert tors.content_hash(obj, spec="jcs") == hashlib.sha256(
+            tors.canonical_json_jcs(obj).encode("utf-8")
+        ).hexdigest()
+
+    def test_async_usage_example(self) -> None:
+        """The aio spellings both sections' Async paragraphs document,
+        through the real tors.aio entry point (imported explicitly: the
+        facade is its own module, as docs/async.md instructs)."""
+        import asyncio
+
+        import tors.aio
+
+        obj = {"name": "café", "qty": 3, "price": 1.25, "tags": ["a", "b"]}
+
+        async def run() -> None:
+            assert await tors.aio.canonical_json_jcs(obj) == (
+                tors.canonical_json_jcs(obj)
+            )
+            assert await tors.aio.content_hash(obj, spec="jcs") == (
+                tors.content_hash(obj, spec="jcs")
+            )
+
+        asyncio.run(run())
+
 
 class TestScrubPiiExamples:
     """docs/api.md's scrub_pii section, pinned the same way: the two

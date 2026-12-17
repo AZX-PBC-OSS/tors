@@ -136,16 +136,20 @@ jobs:
         # feature, so `unicode-normalization` is EXPECTED here — held at UCD
         # 17.0.0 (`=0.1.25` in tors-wasm/Cargo.lock, the version the root,
         # documents, and fuzz locks resolve) — while every host-, Python-, regex-,
-        # and document-bound crate stays forbidden.
+        # and document-bound crate stays forbidden. `cfb`/`crc32fast` (the .msg
+        # engine's container and CRC crates) and `ryu-js` (the `full`-only RFC
+        # 8785 number formatter) are on both lists as feature-edge tripwires:
+        # finding one here means the gating that keeps this surface WASM-safe
+        # and small has widened behind it.
         run: |
           set -e
           tree=$(cargo tree --locked --no-default-features --features redaction,utf16 -e normal --prefix none)
-          if grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|unicode-normalization|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast) " <<<"$tree"; then
+          if grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|unicode-normalization|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast|ryu-js) " <<<"$tree"; then
             echo "::error::the lean redaction,utf16 library graph contains a forbidden crate"
             exit 1
           fi
           wasm_tree=$(cargo tree --locked --manifest-path tors-wasm/Cargo.toml -e normal --prefix none)
-          if grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast) " <<<"$wasm_tree"; then
+          if grep -Eq "^(pyo3|rand|getrandom|jsonschema|fancy-regex|regex|jiff|pdf_oxide|anydoc|office_oxide|html-to-markdown-rs|html5ever|flate2|cfb|crc32fast|ryu-js) " <<<"$wasm_tree"; then
             echo "::error::the tors-wasm normal graph contains a forbidden crate"
             exit 1
           fi
@@ -653,7 +657,7 @@ jobs:
     # <target>`, not something this job runs.
     runs-on: ubuntu-latest
     # Cold nightly toolchain rollovers rebuild all fuzz dependencies (~14m)
-    # plus 58 targets x 15s (~15m) plus cache save (~2m); 30m cut off Post
+    # plus 59 targets x 15s (~15m) plus cache save (~2m); 30m cut off Post
     # Cache cargo and prevented main from populating the new nightly cache.
     timeout-minutes: 45
     steps:
@@ -707,10 +711,13 @@ jobs:
         # the tracked `seeds/$t` when the target has one — the committed
         # seeds are what make a 15s pass reach the exact 36-byte UUID, ISO
         # date, and IPv4 shapes a fresh unseeded run cannot synthesize.
+        # jcs runs from fuzz/seeds/jcs/: ordinary JSON documents carrying the
+        # RFC 8785 Appendix B numbers, the UTF-16 key-order traps, the escape
+        # table, and nested containers (see the Makefile's FUZZ_TARGETS note).
         working-directory: fuzz
         run: |
           set -e
-          for t in decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding decode-auto first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg strip_html_tags compiled_regex; do
+          for t in decode_utf8 decode_utf16 b64_decode canon html_unescape fence chunk_hierarchical normalize search segmentation diff grounded phonetic bm25 tfidf rank_fusion truncate_ellipsis controls scrub_log_text json_repair gfm_strip unescaped hash minhash random pii pii_escape_grammar chunk_separator_shapes json_schema_graph json_is_valid secrets lsh score_fusion weighted_minhash json_repair_streaming chunk-budget chunk-text detect-encoding decode-auto first-invalid-charset grounding ground_sentences grounding_coverage near_dup uuid-text fold redactor pipeline chunk_cdc chunk_quality merkle forms fuzzy documents_nonpdf xlsx_temporal documents_msg strip_html_tags compiled_regex jcs; do
             echo "=== $t ==="
             mkdir -p "corpus/$t"
             seeds=()

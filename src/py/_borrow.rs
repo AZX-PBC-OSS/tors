@@ -87,8 +87,8 @@ pub(crate) fn borrow_str_list<R>(
 /// trusting `__len__`,
 /// so an unbounded generator or custom `__iter__` would hold the GIL growing
 /// the handle vector until the process dies. Past this many pulled items the
-/// walk aborts with `ValueError`. Parity with `canon_impl`'s protocol walk
-/// (`crate::py::canon::MAX_PROTOCOL_ITEMS`, same value, same generic-message
+/// walk aborts with `ValueError`. Parity with the canonicalizing protocol walks
+/// (`crate::py::object_walk::MAX_PROTOCOL_ITEMS`, same value, same generic-message
 /// discipline): legitimate streamed batches sit orders of magnitude below it
 /// (e.g. `first_invalid_charset`'s scale battery pins 100k), and the message
 /// is deliberately generic (no numeric cap value): the bound is a DoS

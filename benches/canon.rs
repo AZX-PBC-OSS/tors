@@ -23,6 +23,14 @@
 //!   workload: the adversarial side of the emitter's cost, the shape the
 //!   fuzz target attacks.
 //!
+//! The `jcs` group measures the same two corpora through the RFC 8785
+//! emitter (`tors::jcs_impl`), cell for cell: `canonical_string` for the
+//! string sink and `digest_hex` for the streaming SHA-256 sink, which never
+//! materializes a canonical buffer. The tree is the same records shape typed
+//! the way JCS needs it -- the score is a real `f64` instead of Python's repr
+//! spelling -- so the two canonical emitters are directly comparable rather
+//! than merely both measured.
+//!
 //! Run locally with `cargo bench --no-default-features --features full --bench canon`.
 //! CI only compiles it (`cargo bench --no-run`, equally with
 //! `--no-default-features --features full`).
@@ -38,6 +46,7 @@ use common::PROSE_SENTENCE;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use std::hint::black_box;
 use tors::canon_impl::{self, Canon};
+use tors::jcs_impl::{self as jcs, JcsValue};
 
 /// One records-corpus record, mirroring `reference._content_record`'s
 /// field set (sorted keys, the shape a serialized API row has). The score
@@ -122,5 +131,77 @@ fn bench_content_hash(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_content_hash);
+/// One records-corpus record as a JCS tree: the same fields and values as
+/// `record`, typed the way RFC 8785 needs them (the score is the `f64` itself
+/// rather than Python's repr spelling), which is the only difference between
+/// the two emitters' workloads.
+fn jcs_record(i: usize, note: &str) -> JcsValue {
+    let tags = if i.is_multiple_of(2) {
+        vec![JcsValue::Str("alpha".into()), JcsValue::Str("beta".into())]
+    } else {
+        vec![]
+    };
+    JcsValue::Object(vec![
+        ("active".into(), JcsValue::Bool(i.is_multiple_of(3))),
+        ("id".into(), JcsValue::Int(i as i64)),
+        ("name".into(), JcsValue::Str(format!("record-{i:06}"))),
+        ("note".into(), JcsValue::Str(note.to_string())),
+        ("score".into(), JcsValue::Float((i % 40) as f64 * 0.125)),
+        ("tags".into(), JcsValue::Array(tags)),
+    ])
+}
+
+/// The records document at `target_bytes` of JCS canonical form, quantized the
+/// same way `records_tree` is.
+fn jcs_records_tree(target_bytes: usize, note: &str) -> JcsValue {
+    let unit = jcs::canonical_bytes(&jcs_record(0, note))
+        .expect("the bench corpus record has a canonical form")
+        .len()
+        + 1;
+    let n = (target_bytes / unit).max(1);
+    JcsValue::Object(vec![
+        ("count".into(), JcsValue::Int(n as i64)),
+        (
+            "records".into(),
+            JcsValue::Array((0..n).map(|i| jcs_record(i, note)).collect()),
+        ),
+        ("schema".into(), JcsValue::Int(2)),
+    ])
+}
+
+fn bench_jcs(c: &mut Criterion) {
+    let note = format!("{PROSE_SENTENCE}{PROSE_SENTENCE}");
+    let hot_note = codepoint_note(PROSE_SENTENCE.len() * 2);
+    let mut group = c.benchmark_group("jcs");
+    for (corpus, note, sizes) in [
+        ("records", &note, &[1024, 1024 * 1024, 12 * 1024 * 1024][..]),
+        (
+            "escape_heavy",
+            &hot_note,
+            &[1024 * 1024, 12 * 1024 * 1024][..],
+        ),
+    ] {
+        for &target_bytes in sizes {
+            let tree = jcs_records_tree(target_bytes, note);
+            let canonical_len = jcs::canonical_bytes(&tree)
+                .expect("the bench corpus has a canonical form")
+                .len();
+            group.throughput(Throughput::Bytes(canonical_len as u64));
+            let size = format!("{canonical_len}B");
+            group.bench_with_input(
+                BenchmarkId::new(format!("canonical_string/{corpus}"), &size),
+                &tree,
+                |bench, tree| bench.iter(|| jcs::canonical_string(black_box(tree))),
+            );
+            group.bench_with_input(
+                BenchmarkId::new(format!("digest_hex/{corpus}"), &size),
+                &tree,
+                |bench, tree| bench.iter(|| jcs::digest_hex(black_box(tree))),
+            );
+        }
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_content_hash, bench_jcs);
 criterion_main!(benches);

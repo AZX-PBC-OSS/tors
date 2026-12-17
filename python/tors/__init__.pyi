@@ -10,6 +10,9 @@ from ._types import (
     ChunkQuality as ChunkQuality,
 )
 from ._types import (
+    ContentHashSpec as ContentHashSpec,
+)
+from ._types import (
     DedupResult as DedupResult,
 )
 from ._types import (
@@ -2232,7 +2235,10 @@ def jaro_winkler(a: str, b: str, *, deadline_ms: float | None = None) -> float: 
 # exactly when s is surrogate-free and == s.
 def replace_many_masked(text: str, replacements: dict[str, str], mask: str = "*") -> str: ...
 
-# The object content hash: lowercase-hex SHA-256 of the canonical form,
+# The object content hash: lowercase-hex SHA-256 of the canonical form the
+# `spec=` argument selects.
+#
+# `spec="python"` (the default, unchanged from every earlier version) is
 # EXACTLY json.dumps(obj, sort_keys=True, separators=(",", ":")) with
 # default ensure_ascii and allow_nan -- byte-identical with the stdlib
 # expression, pinned differentially against it. Leaves: str, int
@@ -2250,20 +2256,36 @@ def replace_many_masked(text: str, replacements: dict[str, str], mask: str = "*"
 # keys — their output order is timsort's over an inconsistent comparator,
 # insertion-order-dependent, matching the json oracle (see docs/api.md).
 #
+# `spec="jcs"` hashes the RFC 8785 (JSON Canonicalization Scheme) form
+# instead: raw UTF-8 strings with only the JSON-forced escapes, ECMA-262
+# number spellings, object keys ordered by UTF-16 code unit, and integers
+# only inside the I-JSON safe range `-(2**53 - 1)..=2**53 - 1`. It is
+# byte-identical with
+# hashlib.sha256(canonical_json_jcs(obj).encode("utf-8")).hexdigest()
+# and raises the same refusals canonical_json_jcs does (ValueError for
+# NaN/infinity, unsafe integers, and duplicate key names; TypeError for
+# non-str dict keys and unsupported value types; UnicodeEncodeError for lone
+# surrogates).
+#
+# `spec` is validated before `obj` is walked: an unknown name raises
+# ValueError naming the closed set, a non-str/None spec or a positional spec
+# raises TypeError.
+#
 # GIL note: the object walk and leaf spellings run under the GIL (the
-# standard arg-walk class, O(tree): one borrow+copy per str, one storage
-# read per int, one repr call per float); the canonical-form emission and
-# the SHA-256 run under one py.detach. No tors.aio twin: a fast one-shot
-# call (see docs/async.md's family list).
+# standard arg-walk class, O(tree): under the Python spec one borrow+copy
+# per str, one storage read per int, one repr call per float; under the JCS
+# spec one borrow+copy per str and per object key, one storage read per int
+# or float), and the canonical-form emission plus the SHA-256 run under one
+# py.detach.
 #
 # Bounds (generic ValueError, no bound values leaked): subclass hooks run to
-# completion under the GIL and abort past the per-container bound; dict
-# subclasses whose keys are all exact str/int/bool sort on the native fast
-# paths (no interpreter sort, nothing against these bounds), while
-# exotic-key subclass dicts (any float/big-int/mixed/NaN/subclass key)
-# delegate to CPython's own
-# list.sort and abort past 100k keys in one dict or 500k delegated pairs per
-# call; exact+protocol nesting aborts past the untrusted-input ceiling
+# completion under the GIL and abort past the per-container bound. Under
+# spec="python", dict subclasses whose keys are all exact str/int/bool sort
+# on the native fast paths (no interpreter sort, nothing against these
+# bounds), while exotic-key subclass dicts (any
+# float/big-int/mixed/NaN/subclass key) delegate to CPython's own list.sort
+# and abort past 100k keys in one dict or 500k delegated pairs per call. Both
+# specs abort exact+protocol nesting past the untrusted-input ceiling
 # (100k exact levels hash, 200k raises RecursionError). Protocol nesting past
 # ~1000 (sys.getrecursionlimit()) raises RecursionError even where stdlib
 # 3.12+ succeeds (documented conservative divergence). Treat content_hash as
@@ -2271,7 +2293,34 @@ def replace_many_masked(text: str, replacements: dict[str, str], mask: str = "*"
 # and for breadth beyond ~200-500k visited objects.
 def content_hash(
     obj: JSONValue,
+    *,
+    spec: ContentHashSpec = "python",
 ) -> str: ...
+
+# The RFC 8785 (JSON Canonicalization Scheme) canonical JSON text of obj, as
+# UTF-8 str: the byte string a signing or content-addressing peer must
+# reproduce exactly. Strings are raw UTF-8 with only the JSON-forced escapes
+# (no ensure_ascii, no normalization; `/` and U+007F verbatim, valid
+# Unicode noncharacters verbatim for cross-language interop), numbers use
+# the ECMA-262 spelling of a finite double (-0.0 is "0", 1e20 is
+# "100000000000000000000", 1e-7 is "1e-7"), integers must be I-JSON safe
+# integers in -(2**53 - 1)..=2**53 - 1, and object keys sort by UTF-16 code
+# unit (U+1F600 before U+E000), with compact separators and no whitespace.
+#
+# Accepted leaves: str, int, float, bool, None; containers: list, tuple
+# (both serialize as [...]), dict, and their subclasses (a dict subclass is
+# read through its overridable .items(), a list/tuple subclass through its
+# __iter__). Anything else raises TypeError naming the type; NaN, infinity,
+# unsafe integers, duplicate key names, and circular references raise
+# ValueError; a lone surrogate (value or key) raises UnicodeEncodeError; a
+# non-str dict key raises TypeError.
+#
+# GIL note: the object walk runs under the GIL (the standard arg-walk
+# class, O(tree)); canonical-form emission, including number spelling, and
+# the owned tree's teardown run under one py.detach. It shares content_hash's
+# subclass-hook, nesting, and visited-object bounds; key sorting and
+# duplicate detection run during the detached emission.
+def canonical_json_jcs(obj: JSONValue) -> str: ...
 
 # Domain-separated SHA-256 (RFC 6962-style: leaves hash 0x00‖chunk, internal
 # nodes hash 0x01‖left‖right): not the crate's undifferentiated default,
