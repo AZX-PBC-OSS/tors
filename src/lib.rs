@@ -545,6 +545,9 @@
 //!   folding core's NFKC modes build on (part of `full`, never part of the
 //!   lean graph; the fold core's table-only modes ride on `redaction`).
 //! - `documents` — the document-format extraction cores plus their engines.
+//! - `pdf-render-tests`: the test-only opt-in that adds pdf_oxide's renderer
+//!   for the render-anchored `pdf_impl` oracles. It implies `documents` and is
+//!   absent from the shipped wheels.
 //! - `python` — the pyo3 binding layer; `extension-module` adds maturin's
 //!   extension-module build on top (the default set is
 //!   `full` + `extension-module`).
@@ -559,7 +562,8 @@
 //! check in CI's MSRV job) this is an empty library: every module is gated, so
 //! that configuration proves the manifest carries no always-on dependency and
 //! nothing else. Test lanes name the surface they mean
-//! (`--features full,python`, `--features full,documents`, or the lean
+//! (`--features full,python`, `--features full,documents`,
+//! `--features full,documents,pdf-render-tests`, or the lean
 //! `--features redaction,utf16`).
 
 #[cfg(feature = "full")]

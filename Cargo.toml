@@ -487,7 +487,8 @@ documents = [
 # rather than a dev-dependency because dev-dependencies resolve for every host
 # test target: the renderer reaches hayro-jpeg2000, which requires rustc 1.92,
 # and a dev-dependency edge would therefore fail the pure-Rust core's MSRV
-# test lane (`cargo +1.90.0 test --lib --features full`) before any test runs.
+# test lane (`cargo +1.90.0 test --locked --lib --no-default-features --features full
+# segmentation_impl`) before any test runs.
 # Off by default, so the shipped wheel (tors-documents builds tors-core with
 # `features = ["full", "documents"]`) never compiles the renderer, keeping the
 # [dependencies] comment's lean-base law intact; the CI documents test and

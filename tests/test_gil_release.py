@@ -366,8 +366,8 @@ box, ambient load 2.0, 5 samples per cell, corpora from
   against these ~50ms walls; the 100ms ceiling holds ~9x).
 - ``sentence_bounds`` list (the sparser plain-``Vec`` sibling of the word
   list shape, sentences being far sparser: 170,037 segments measured at 12 MiB,
-  ~1/22nd of the 3.67M word segments the same prose yields, even sparser than
-  the ~1/10th design estimate in src/lib.rs): worst gaps 17.6-23.8ms of
+  ~1/22nd of the 3.67M word segments the same prose yields): worst gaps
+  17.6-23.8ms of
   185-190ms walls (ratio 0.09-0.13): the ping floor plus the O(sentences)
   2-tuple marshalling. Every sample inside both shared budgets (~2.3x ratio
   margin, ~4.2x ceiling margin); a detach regression holds the whole ~190ms

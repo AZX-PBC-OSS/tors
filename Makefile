@@ -158,11 +158,11 @@ dev:
 # (pyo3's cfg flags differ between them, and each feature-gated surface is
 # code the other configs never compile: `full,python` is the base wheel's
 # Rust surface with the binding layer, `full,documents` the payload's, and
-# `redaction,utf16` the lean WASM-safe graph; the full documents pass adds
-# `pdf-render-tests`, the test-only feature that compiles pdf_oxide's
-# renderer for the render-anchored pdf_impl oracles, while the documents-only
-# pass checks the renderer-free shape; a dev-dependency edge would make the
-# MSRV test lane unresolvable), plus the lean graph's
+# `redaction,utf16` the lean WASM-safe graph; the full documents passes cover
+# the payload's renderer-free shape and add `pdf-render-tests` for the
+# render-anchored pdf_impl oracles, while the documents-only pass checks the
+# engines without the base library; a dev-dependency edge would make the MSRV
+# test lane unresolvable), plus the lean graph's
 # crate and clock invariants, clippy over the fuzz crate's targets (the two
 # pdf_oxide-excluded harnesses are deliberately absent from every run list,
 # so this keeps them building and lint-clean against tors-core),
@@ -175,6 +175,7 @@ lint: check-version
 	cargo fmt --check --manifest-path tors-wasm/Cargo.toml
 	cargo clippy --locked --all-targets -- -D warnings
 	cargo clippy --locked --all-targets --no-default-features --features full,python -- -D warnings
+	cargo clippy --locked --all-targets --no-default-features --features full,documents -- -D warnings
 	cargo clippy --locked --all-targets --no-default-features --features full,documents,pdf-render-tests -- -D warnings
 	cargo clippy --locked --all-targets --no-default-features --features documents -- -D warnings
 	cargo clippy --locked --all-targets --manifest-path tors-documents/Cargo.toml -- -D warnings
@@ -234,10 +235,12 @@ lint: check-version
 	# the config is verified against, so the gate is deterministic.
 	uvx pyright@1.1.414
 
-# Rust unit tests (extension-module off: it doesn't link libpython) in both
-# shipped feature configurations — `full,python` is the base wheel's Rust
-# surface, `full,documents` the engine surface's (routing table, separator
-# pin, classify semantics) plus `pdf-render-tests`, the renderer the
+# Rust unit tests (extension-module off: it doesn't link libpython) in the
+# shipped feature configurations and the render-test configuration:
+# `full,python` is the base wheel's Rust
+# surface, `full,documents` the payload's renderer-free engine surface
+# (routing table, separator pin, classify semantics), and
+# `full,documents,pdf-render-tests` the same surface plus the renderer the
 # render-anchored `pdf_impl` oracles need (Cargo.toml's feature comment);
 # plus the payload binding's ownership tests and
 # the lean WASM-safe `redaction,utf16` graph unit tests, which are the ones a
@@ -265,6 +268,7 @@ endif
 
 test: dev
 	$(CARGO_TEST) --locked --no-default-features --features full,python
+	$(CARGO_TEST) --locked --no-default-features --features full,documents
 	$(CARGO_TEST) --locked --no-default-features --features full,documents,pdf-render-tests
 	$(CARGO_TEST) --locked --manifest-path tors-documents/Cargo.toml
 	$(CARGO_TEST) --locked --lib --no-default-features --features redaction,utf16

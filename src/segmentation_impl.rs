@@ -1056,6 +1056,29 @@ mod tests {
     }
 
     #[test]
+    fn filtered_bounds_do_not_reserve_from_sparse_input_length() {
+        let whitespace = " ".repeat(1 << 20);
+        for filter in [WordFilter::NonWhitespace, WordFilter::Alphanumeric] {
+            for (text, expected) in [
+                (format!("a{whitespace}"), (0, 1)),
+                (
+                    format!("{whitespace}a"),
+                    (whitespace.len(), whitespace.len() + 1),
+                ),
+            ] {
+                let bounds = word_bounds_filtered(&text, filter);
+                assert_eq!(bounds, [expected], "{filter:?} spans for sparse input");
+                assert!(
+                    bounds.capacity() < 1024,
+                    "{filter:?} reserved {} tuples for one span over {} bytes",
+                    bounds.capacity(),
+                    text.len()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn all_word_bounds_cap_the_initial_reservation() {
         let text = "a".repeat(8 * (1 << 20));
         let bounds = word_bounds(&text);

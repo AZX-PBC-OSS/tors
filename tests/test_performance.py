@@ -824,8 +824,8 @@ _WORD_SCAN_LARGE_KIB = 512
 def _word_growth_measure(
     op: Callable[..., object], filter_name: str, small: str, large: str
 ) -> tuple[float, float]:
-    """One draw of ``op``'s thread CPU time on the small and large corpus, the
-    growth cell's two sides."""
+    """One small/large pair of min-of-three thread-CPU measurements for the
+    growth cell."""
     return (
         min_thread_cpu_ms(lambda: op(small, filter=filter_name), samples=3),
         min_thread_cpu_ms(lambda: op(large, filter=filter_name), samples=3),
@@ -914,15 +914,16 @@ def test_word_count_grows_linearly_with_the_input(
 
 
 @pytest.mark.parametrize("operation_name", ["word_bounds", "word_count"])
+@pytest.mark.parametrize("word", ["a", "é"], ids=["ascii", "non-ascii"])
 def test_word_bounds_and_word_count_stay_linear_behind_a_trailing_whitespace_gap(
-    operation_name: str,
+    operation_name: str, word: str
 ) -> None:
     """The alphanumeric cursor must not re-walk a long trailing gap once per
     retained word. Thousands of words before a much longer whitespace tail
-    exercise that shape, which the ordinary prose corpora's paragraph-break
-    tail cannot distinguish from a per-word rescan."""
-    small = "a " * (128 * 1024) + " " * (512 * 1024)
-    large = "a " * (512 * 1024) + " " * (2 * 1024 * 1024)
+    exercise that shape on both the ASCII fast path and the general Unicode
+    path, whose byte and codepoint cursors own the trailing-gap rule."""
+    small = f"{word} " * (128 * 1024) + " " * (512 * 1024)
+    large = f"{word} " * (512 * 1024) + " " * (2 * 1024 * 1024)
     operation = getattr(tors, operation_name)
     label = f"{operation_name} alphanumeric with a trailing whitespace gap"
 
