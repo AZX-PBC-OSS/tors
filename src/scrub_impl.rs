@@ -1614,9 +1614,10 @@ pub(crate) fn is_python_space(c: char) -> bool {
 }
 
 /// A byte of the scheme grammar `[a-zA-Z0-9+.-]` (the same grammar the
-/// autolink parser in `gfm_strip_impl` uses; ASCII, so a byte check is a
-/// char check here).
-fn is_scheme_byte(b: u8) -> bool {
+/// autolink parser in `gfm_strip_impl` uses and the `url` rule's scanner
+/// reads, so one spelling of the class serves all three; ASCII, so a byte
+/// check is a char check here).
+pub(crate) fn is_scheme_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
 }
 
@@ -1987,18 +1988,23 @@ fn is_authority_log_delimiter(c: char) -> bool {
     matches!(c, '&' | ';' | ',' | '\'' | '(' | ')')
 }
 
+/// A byte of the host class `[A-Za-z0-9._-]`. The shared spelling, so the
+/// ported-origin boundary below and the `url` rule's registered-name walk
+/// classify a host byte the same way.
+pub(crate) fn is_host_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+}
+
 /// Whether `slice` reads as the host part of an authority: non-empty, every
-/// byte ASCII `[A-Za-z0-9._-]`, and at least one ASCII alphanumeric.
+/// byte a host byte, and at least one ASCII alphanumeric.
 ///
 /// The alphanumeric requirement rejects punctuation-only runs (`.`, `-`, `._`)
 /// that no host can be, while the class admits single-label names
 /// (`localhost`, `pg_primary`), dotted names (`example.test`), IPv4 literals,
 /// punycode, and a trailing-dot FQDN.
-fn is_valid_host_prefix(slice: &[u8]) -> bool {
+pub(crate) fn is_valid_host_prefix(slice: &[u8]) -> bool {
     !slice.is_empty()
-        && slice
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && slice.iter().all(|&b| is_host_byte(b))
         && slice.iter().any(u8::is_ascii_alphanumeric)
 }
 

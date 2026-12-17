@@ -1,0 +1,1325 @@
+//! Zero-regex RFC 3986 ASCII URL detection behind the declarative redactor's
+//! `url` rule.
+//!
+//! A `url` rule names the schemes it accepts and, optionally, hosts whose
+//! whole URL tokens are exempt. Detection is one forward walk per scan: no
+//! regex engine, no automaton, nothing allocated, and every byte is examined
+//! a bounded number of times whatever the input's shape.
+//!
+//! # Why this is not an existing URL library
+//!
+//! The ecosystem autolinkers were assessed and rejected for this job, not
+//! missed: the closest candidate drops `#` fragments on a bare fragment,
+//! swallows the backslash of a JSON escape, accepts an empty host and
+//! `http://[:::]`, and has no scheme filter, and its isolated WASM cost was
+//! about 30 KB. A redactor needs the opposite trade on every one of those: a
+//! missed URL is a secret left in the clear, and a false positive only redacts
+//! too much. The grammar here is therefore a strict subset of RFC 3986 (ASCII
+//! only, configured schemes only, `std::net` for address literals) with the
+//! fail-closed choices the rest of the redaction family makes.
+//!
+//! # What counts as a URL
+//!
+//! A candidate is anchored on the literal `://`, and the scheme behind it is
+//! read backwards over at most [`MAX_SCHEME_BYTES`] bytes of the RFC 3986
+//! scheme grammar. The run must start with an ASCII letter, must be one of the
+//! configured schemes (ASCII-case-insensitively), and must not be preceded by
+//! a Python word character, so `_https://x` or `éhttps://x` is a longer token
+//! rather than a URL. Nothing here is IRI aware: a non-ASCII scalar ends the
+//! URL at the last ASCII byte, and a percent-encoded UTF-8 sequence stays
+//! inside it.
+//!
+//! The authority is read forwards to the first `/`, `?`, `#`, ASCII
+//! whitespace, control byte, non-ASCII byte, or framing byte (the quotes, the
+//! angle brackets, the backtick, and the backslash a JSON or log escape
+//! leaves in place). A `@` in the authority is userinfo and the last one wins,
+//! so a credentialed URL is one whole token. The host after it is either a
+//! bracketed IPv6 literal parsed by `std::net::Ipv6Addr`, or a registered name
+//! over `[A-Za-z0-9._-]` with at least one alphanumeric, no leading dot, and
+//! no empty label. A port is the RFC 3986 `*DIGIT` spelling; a colon that no
+//! digit follows is prose and ends the URL before it.
+//!
+//! Two spellings are special. `file:///` with an empty authority and at least
+//! one non-slash path byte before any query or fragment is a URL, and every
+//! other scheme with an empty authority
+//! is not. A path, query, or fragment is read to the byte that ends the URL,
+//! keeping balanced `()`, `[]`, and `{}` pairs inside it (a Wikipedia article
+//! title, an IPv6 literal in a query) and stopping at an unmatched closing
+//! delimiter. Trailing prose punctuation (`.`, `,`, `;`, `:`, `!`, `?`) is
+//! trimmed, which is also what normalizes a trailing FQDN dot.
+//!
+//! # Why the walk is linear
+//!
+//! The anchor search is `memchr::memmem` from the scan cursor, and every
+//! accepted URL advances the cursor past its own end, whatever the caller
+//! does with it. A rejected candidate resumes the anchor search at the byte
+//! its authority scan stopped on, rewinding one byte when that stop is the
+//! first slash of a nested `://`. Failed authority intervals stay disjoint
+//! apart from that one byte, and no anchor is hidden behind bytes already
+//! walked. The remaining overlap is the bounded backward scheme walk at each
+//! anchor, a constant.
+//!
+//! # Host exemptions
+//!
+//! `allow_hosts` is a safety boundary, so it fails closed on every ambiguity:
+//!
+//! - a URL carrying userinfo is never exempt, because the credentials are the
+//!   part the operator cannot see in a host list;
+//! - the exemption is decided by parsing the ORIGINAL text's URL, never a
+//!   folded or compatibility spelling of it, so an invisible or lookalike
+//!   character inside a host cannot forge an allowlisted one;
+//! - a percent-encoded or otherwise non-canonical authority is never exempt,
+//!   even when the candidate's prefix is a valid allowlisted host;
+//! - matching is ASCII-case-insensitive by DNS semantics, independent of
+//!   `allow_case_insensitive`, and recognizes an IPv4 or IPv6 literal by
+//!   address value rather than by spelling;
+//! - a `*.domain` entry matches one or more subdomain labels and never the
+//!   bare domain, so suffix spoofing (`docs.example.com.evil.com`,
+//!   `evil-example.com`) cannot match;
+//! - the exemption covers the whole matched URL token, leftmost and
+//!   non-overlapping, so allowlisting an outer URL also covers anything
+//!   spelled inside its own path or query.
+
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::ops::ControlFlow;
+
+use memchr::memmem;
+
+use crate::redactor_error::{RedactorError, Result};
+use crate::scrub_impl::{is_host_byte, is_python_word, is_scheme_byte, is_valid_host_prefix};
+
+/// The most schemes one `url` rule may accept.
+pub const MAX_SCHEMES: usize = 32;
+
+/// The longest scheme one `url` rule may accept, in bytes. RFC 3986 puts no
+/// bound on a scheme spelling; this is the scanner's bounded backward walk,
+/// and a longer run is read as part of a longer token.
+pub const MAX_SCHEME_BYTES: usize = 64;
+
+/// The most `allow_hosts` entries one `url` rule may carry: the same cap the
+/// redactor's other allowlists use.
+pub const MAX_ALLOW_HOSTS: usize = 128;
+
+/// The literal every candidate hangs on.
+const ANCHOR: &[u8] = b"://";
+
+/// One detected URL, in the scanned text's byte coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UrlSpan {
+    /// The scheme's first byte.
+    pub start: usize,
+    /// One past the last byte of the URL.
+    pub end: usize,
+}
+
+/// One compiled `url` rule: the accepted schemes, ASCII-lowercased,
+/// deduplicated, and sorted so a candidate costs one binary search, plus the
+/// compiled host exemptions.
+pub struct UrlScanner {
+    schemes: Vec<Box<str>>,
+    hosts: HostAllowList,
+}
+
+impl UrlScanner {
+    /// Compile a scheme list and a host exemption list, returning the scanner
+    /// and the spec bytes it charges against the redactor's budget.
+    ///
+    /// `schemes` is `1..=`[`MAX_SCHEMES`] RFC 3986 scheme spellings, each
+    /// `1..=`[`MAX_SCHEME_BYTES`] ASCII bytes long. `allow_hosts` is at most
+    /// [`MAX_ALLOW_HOSTS`] host spellings accepted by [`Self::exempts_url`].
+    pub fn compile(schemes: &[String], allow_hosts: &[String]) -> Result<(Self, usize)> {
+        if schemes.is_empty() {
+            return Err(RedactorError::new("schemes must be non-empty"));
+        }
+        if schemes.len() > MAX_SCHEMES {
+            return Err(RedactorError::new(format!(
+                "schemes has {} entries (maximum {MAX_SCHEMES})",
+                schemes.len()
+            )));
+        }
+        let mut spec_bytes = 0usize;
+        let mut compiled: Vec<Box<str>> = Vec::with_capacity(schemes.len());
+        for scheme in schemes {
+            if scheme.is_empty() {
+                return Err(RedactorError::new("scheme entries must be non-empty"));
+            }
+            if scheme.len() > MAX_SCHEME_BYTES {
+                return Err(RedactorError::new(format!(
+                    "scheme {scheme:?} is longer than {MAX_SCHEME_BYTES} bytes"
+                )));
+            }
+            if !is_scheme(scheme) {
+                return Err(RedactorError::new(format!(
+                    "scheme {scheme:?} is not an RFC 3986 scheme ([A-Za-z][A-Za-z0-9+.-]*)"
+                )));
+            }
+            // Charged as written, before lowercasing and deduplication: the
+            // budget bounds what the caller configured.
+            spec_bytes += scheme.len();
+            compiled.push(scheme.to_ascii_lowercase().into_boxed_str());
+        }
+        compiled.sort_unstable();
+        compiled.dedup();
+        let (hosts, host_bytes) = compile_hosts(allow_hosts)?;
+        Ok((
+            Self {
+                schemes: compiled,
+                hosts,
+            },
+            spec_bytes + host_bytes,
+        ))
+    }
+
+    /// Does this scanner carry host exemptions? Callers use it to skip the
+    /// projection an exemption check needs.
+    pub fn has_allow_hosts(&self) -> bool {
+        !self.hosts.is_empty()
+    }
+
+    /// Report every URL in `text`, leftmost and non-overlapping, until
+    /// `visit` asks to stop.
+    pub fn find_spans(&self, text: &str, mut visit: impl FnMut(UrlSpan) -> ControlFlow<()>) {
+        let bytes = text.as_bytes();
+        let mut cursor = 0usize;
+        while cursor + ANCHOR.len() <= bytes.len() {
+            let Some(offset) = memmem::find(&bytes[cursor..], ANCHOR) else {
+                charge(bytes.len() - cursor);
+                return;
+            };
+            charge(offset + ANCHOR.len());
+            let anchor = cursor + offset;
+            cursor = match self.scheme_before(text, bytes, anchor) {
+                Some((scheme, start)) => match self.parse(text, start, anchor, scheme) {
+                    ParseOutcome::Url(url) => {
+                        let span = UrlSpan {
+                            start: url.start,
+                            end: url.end,
+                        };
+                        if visit(span).is_break() {
+                            return;
+                        }
+                        url.end
+                    }
+                    ParseOutcome::Rejected(at) => {
+                        // An authority can stop on the first slash of a
+                        // nested `://` after scanning its colon. Rewind that
+                        // one byte so the rejection cannot hide the nested
+                        // URL; the bounded overlap keeps the walk linear.
+                        if at > 0 && bytes[at - 1] == b':' && bytes.get(at) == Some(&b'/') {
+                            at - 1
+                        } else {
+                            at
+                        }
+                    }
+                },
+                None => anchor + 1,
+            };
+        }
+    }
+
+    /// Is the URL candidate occupying all of `original` exempt from redaction?
+    ///
+    /// `original` is a candidate projected back onto the stage text the
+    /// operator wrote, so a folded lane cannot exempt a host it spelled
+    /// itself. A URL carrying userinfo, a URL without a host, and a slice that
+    /// is not exactly one URL this scanner accepts are all not exempt.
+    pub fn exempts_url(&self, original: &str) -> bool {
+        self.exempts_candidate(
+            original,
+            UrlSpan {
+                start: 0,
+                end: original.len(),
+            },
+        )
+    }
+
+    /// Is `candidate` in the full stage `original` an exempt URL?
+    ///
+    /// The full stage matters when the scanner ended a candidate at a
+    /// percent-encoded authority. The candidate's own prefix can look like an
+    /// allowlisted host, but the authority it came from is non-canonical and
+    /// must not be exempt.
+    pub(crate) fn exempts_candidate(&self, original: &str, candidate: UrlSpan) -> bool {
+        if self.hosts.is_empty()
+            || candidate.start >= candidate.end
+            || candidate.end > original.len()
+        {
+            return false;
+        }
+        let bytes = original.as_bytes();
+        let Some(offset) = memmem::find(&bytes[candidate.start..candidate.end], ANCHOR) else {
+            return false;
+        };
+        let anchor = candidate.start + offset;
+        let Some((scheme, start)) = self.scheme_before(original, bytes, anchor) else {
+            return false;
+        };
+        if start != candidate.start {
+            return false;
+        }
+        match self.parse(original, start, anchor, scheme) {
+            ParseOutcome::Url(url) => {
+                url.end == candidate.end
+                    && !url.userinfo
+                    && !url.authority_has_percent
+                    && url
+                        .host
+                        .as_ref()
+                        .and_then(|host| host.id(original))
+                        .is_some_and(|host| self.hosts.allows(&host))
+            }
+            ParseOutcome::Rejected(_) => false,
+        }
+    }
+
+    /// The accepted scheme ending at `anchor` (the `:` of `://`) and where it
+    /// starts, or `None` when the run behind the anchor is not one of this
+    /// scanner's schemes.
+    fn scheme_before(&self, text: &str, bytes: &[u8], anchor: usize) -> Option<(&str, usize)> {
+        let mut start = anchor;
+        while start > 0 && anchor - start <= MAX_SCHEME_BYTES {
+            if !is_scheme_byte(bytes[start - 1]) {
+                break;
+            }
+            start -= 1;
+        }
+        charge(anchor - start);
+        if anchor - start > MAX_SCHEME_BYTES
+            || start == anchor
+            || !bytes[start].is_ascii_alphabetic()
+        {
+            return None;
+        }
+        // A scheme run that continues a longer token is not a scheme. The
+        // backward walk crossed only ASCII scheme bytes, so `start` is a char
+        // boundary and the scalar before it decides.
+        if start > 0
+            && text[..start]
+                .chars()
+                .next_back()
+                .is_some_and(is_python_word)
+        {
+            return None;
+        }
+        let mut lowered = [0u8; MAX_SCHEME_BYTES];
+        for (slot, &byte) in lowered.iter_mut().zip(&bytes[start..anchor]) {
+            *slot = byte.to_ascii_lowercase();
+        }
+        let lowered = &lowered[..anchor - start];
+        let index = self
+            .schemes
+            .binary_search_by(|entry| entry.as_bytes().cmp(lowered))
+            .ok()?;
+        Some((&self.schemes[index], start))
+    }
+
+    /// Parse the URL whose scheme starts at `start` and whose `://` anchor is
+    /// at `anchor`.
+    fn parse(&self, text: &str, start: usize, anchor: usize, scheme: &str) -> ParseOutcome {
+        let bytes = text.as_bytes();
+        let auth_start = anchor + ANCHOR.len();
+        // One forward pass over the authority finds its end and the last `@`,
+        // so a credentialed URL costs one walk and the userinfo split is the
+        // RFC 3986 one.
+        let mut auth_end = auth_start;
+        let mut last_at = None;
+        while auth_end < bytes.len() {
+            let byte = bytes[auth_end];
+            if ends_authority(byte) {
+                break;
+            }
+            if byte == b'@' {
+                last_at = Some(auth_end);
+            }
+            auth_end += 1;
+        }
+        charge(auth_end - auth_start);
+        let authority_has_percent =
+            !self.hosts.is_empty() && bytes[auth_start..auth_end].contains(&b'%');
+        let userinfo = last_at.is_some();
+        let host_start = last_at.map_or(auth_start, |at| at + 1);
+        if host_start == auth_end {
+            // An empty authority. Only `file:///` is a URL, and its path
+            // needs a non-slash byte of its own; it carries no host, so it can never be
+            // host-exempt.
+            if scheme != "file"
+                || userinfo
+                || bytes.get(auth_end) != Some(&b'/')
+                || bytes
+                    .get(auth_end + 1)
+                    .is_some_and(|&byte| matches!(byte, b'?' | b'#'))
+            {
+                return ParseOutcome::Rejected(auth_end);
+            }
+            let path_end = balanced_end(bytes, auth_end);
+            let component_end = bytes[auth_end + 1..path_end]
+                .iter()
+                .position(|&byte| matches!(byte, b'?' | b'#'))
+                .map_or(path_end, |offset| auth_end + 1 + offset);
+            charge(component_end - (auth_end + 1));
+            if !bytes[auth_end + 1..component_end]
+                .iter()
+                .any(|&byte| byte != b'/')
+            {
+                return ParseOutcome::Rejected(component_end);
+            }
+            let end = strip_prose(bytes, path_end, auth_end + 1);
+            if end <= auth_end + 1 {
+                return ParseOutcome::Rejected(path_end);
+            }
+            return ParseOutcome::Url(ParsedUrl {
+                start,
+                end,
+                host: None,
+                userinfo,
+                authority_has_percent,
+            });
+        }
+        let (host_end, floor, host) = if bytes[host_start] == b'[' {
+            // The literal walks only bytes an IPv6 spelling can hold, so an
+            // unclosed `[` stops at the first byte outside it (at worst the
+            // authority's own end) instead of swallowing a later anchor.
+            let mut close = host_start + 1;
+            while close < auth_end && is_ipv6_byte(bytes[close]) {
+                close += 1;
+            }
+            charge(close - host_start);
+            if bytes.get(close) != Some(&b']') {
+                return ParseOutcome::Rejected(close);
+            }
+            if text[host_start + 1..close].parse::<Ipv6Addr>().is_err() {
+                return ParseOutcome::Rejected(close + 1);
+            }
+            (
+                close + 1,
+                close + 1,
+                HostSpan {
+                    start: host_start + 1,
+                    end: close,
+                    bracketed: true,
+                },
+            )
+        } else {
+            let mut host_end = host_start;
+            while host_end < auth_end && is_host_byte(bytes[host_end]) {
+                host_end += 1;
+            }
+            charge(host_end - host_start);
+            let Some(name) = reg_name(&bytes[host_start..host_end]) else {
+                return ParseOutcome::Rejected(host_end);
+            };
+            (
+                host_end,
+                host_start + name.len(),
+                HostSpan {
+                    start: host_start,
+                    end: host_end,
+                    bracketed: false,
+                },
+            )
+        };
+        // A byte the host grammar does not hold ends the URL as prose, except
+        // the port separator: `https://x.test, next` is one URL, and
+        // `https://x.test:abc` ends before its colon.
+        let mut end = host_end;
+        if host_end < auth_end && bytes[host_end] == b':' {
+            let mut port_end = host_end + 1;
+            while port_end < auth_end && bytes[port_end].is_ascii_digit() {
+                port_end += 1;
+            }
+            charge(port_end - host_end);
+            if port_end > host_end + 1 {
+                end = port_end;
+            }
+        }
+        let component_start = end == auth_end
+            && bytes
+                .get(auth_end)
+                .is_some_and(|&byte| is_component_start(byte));
+        let end = if component_start {
+            strip_prose(bytes, balanced_end(bytes, auth_end), floor)
+        } else {
+            strip_prose(bytes, end, floor)
+        };
+        ParseOutcome::Url(ParsedUrl {
+            start,
+            end,
+            host: Some(host),
+            userinfo,
+            authority_has_percent,
+        })
+    }
+}
+
+/// One parsed URL: its byte span, its host when it has one, and whether it
+/// carried userinfo.
+struct ParsedUrl {
+    start: usize,
+    end: usize,
+    host: Option<HostSpan>,
+    userinfo: bool,
+    authority_has_percent: bool,
+}
+
+/// Where a URL's host sits, and whether it was spelled `[...]`.
+struct HostSpan {
+    start: usize,
+    end: usize,
+    bracketed: bool,
+}
+
+impl HostSpan {
+    /// The canonical identity of this host in `text`, or `None` when the text
+    /// does not spell a host this scanner accepts.
+    fn id(&self, text: &str) -> Option<HostId> {
+        let host = &text[self.start..self.end];
+        if self.bracketed {
+            host.parse::<Ipv6Addr>().ok().map(HostId::V6)
+        } else {
+            canonical_host(host)
+        }
+    }
+}
+
+/// The two outcomes of a parse. `Rejected` carries the byte the authority
+/// scan stopped on, which is always strictly past the anchor, so the caller's
+/// anchor search always advances.
+enum ParseOutcome {
+    Url(ParsedUrl),
+    Rejected(usize),
+}
+
+/// One canonical host identity: the value `allow_hosts` compares, so a
+/// spelling difference (case, a trailing FQDN dot, a compressed or expanded
+/// IPv6 literal) can never decide an exemption.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum HostId {
+    /// A DNS name, ASCII-lowercased, with the trailing FQDN dots removed.
+    Name(Box<str>),
+    V4(Ipv4Addr),
+    V6(Ipv6Addr),
+}
+
+/// The compiled `allow_hosts` lists.
+struct HostAllowList {
+    /// Whole-host identities, sorted for one binary search per candidate.
+    exact: Vec<HostId>,
+    /// `*.domain` entries, stored as the bare `domain`, sorted for one binary
+    /// search per label boundary of a candidate host.
+    wildcards: Vec<Box<str>>,
+}
+
+impl HostAllowList {
+    fn is_empty(&self) -> bool {
+        self.exact.is_empty() && self.wildcards.is_empty()
+    }
+
+    /// Is `host` exempt?
+    fn allows(&self, host: &HostId) -> bool {
+        if self.exact.binary_search(host).is_ok() {
+            return true;
+        }
+        let HostId::Name(name) = host else {
+            // A wildcard is a domain suffix, and an address literal is not a
+            // domain.
+            return false;
+        };
+        // Every label boundary asks about one suffix, so `*.example.com`
+        // matches `a.example.com` and `a.b.example.com`, never `example.com`
+        // itself, and never a host that only ends with the same letters.
+        name.match_indices('.').any(|(dot, _)| {
+            let suffix = &name[dot + 1..];
+            self.wildcards
+                .binary_search_by(|entry| entry.as_bytes().cmp(suffix.as_bytes()))
+                .is_ok()
+        })
+    }
+}
+
+/// The compiled `allow_hosts` list and the bytes it charges.
+fn compile_hosts(entries: &[String]) -> Result<(HostAllowList, usize)> {
+    if entries.len() > MAX_ALLOW_HOSTS {
+        return Err(RedactorError::new(format!(
+            "allow_hosts has {} entries (maximum {MAX_ALLOW_HOSTS})",
+            entries.len()
+        )));
+    }
+    let mut exact: Vec<HostId> = Vec::with_capacity(entries.len());
+    let mut wildcards: Vec<Box<str>> = Vec::new();
+    let mut spec_bytes = 0usize;
+    for entry in entries {
+        spec_bytes += entry.len();
+        match parse_allow_host(entry)? {
+            HostEntry::Exact(host) => exact.push(host),
+            HostEntry::Wildcard(domain) => wildcards.push(domain),
+        }
+    }
+    exact.sort_unstable();
+    exact.dedup();
+    wildcards.sort_unstable();
+    wildcards.dedup();
+    Ok((HostAllowList { exact, wildcards }, spec_bytes))
+}
+
+/// One accepted `allow_hosts` entry before the lists are sorted.
+enum HostEntry {
+    Exact(HostId),
+    Wildcard(Box<str>),
+}
+
+/// Parse one `allow_hosts` entry: an exact host, or a leading `*.` wildcard
+/// over a domain.
+fn parse_allow_host(entry: &str) -> Result<HostEntry> {
+    let refuse = || {
+        RedactorError::new(format!(
+            "allow_hosts entry {entry:?} is not an ASCII host name, IPv4 address, \
+             IPv6 literal, or leading \"*.\" wildcard"
+        ))
+    };
+    // An entry is a host, never a URL, a port, or a credential: every byte
+    // outside the host grammar is refused here rather than left to never
+    // match. A non-ASCII entry could not appear in an ASCII URL at all.
+    if entry.is_empty()
+        || !entry.is_ascii()
+        || entry
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || matches!(byte, b'/' | b'?' | b'#' | b'@'))
+    {
+        return Err(refuse());
+    }
+    if let Some(domain) = entry.strip_prefix("*.") {
+        let Some(HostId::Name(domain)) = canonical_host(domain) else {
+            return Err(refuse());
+        };
+        return Ok(HostEntry::Wildcard(domain));
+    }
+    if entry.contains('*') {
+        return Err(refuse());
+    }
+    let host = if let Some(literal) = entry.strip_prefix('[') {
+        let literal = literal.strip_suffix(']').ok_or_else(refuse)?;
+        HostId::V6(literal.parse::<Ipv6Addr>().map_err(|_| refuse())?)
+    } else {
+        canonical_host(entry).ok_or_else(refuse)?
+    };
+    Ok(HostEntry::Exact(host))
+}
+
+/// The canonical identity of a host spelling, or `None` when it is not one.
+///
+/// One function decides both what `allow_hosts` accepts at compile time and
+/// what the scanner accepts in a URL, so an entry can never describe a host
+/// the scanner would refuse, and the two sides of a comparison are always
+/// built the same way.
+fn canonical_host(host: &str) -> Option<HostId> {
+    let host = host.trim_end_matches('.');
+    if host.is_empty() {
+        return None;
+    }
+    if let Ok(address) = host.parse::<Ipv4Addr>() {
+        return Some(HostId::V4(address));
+    }
+    if let Ok(address) = host.parse::<Ipv6Addr>() {
+        return Some(HostId::V6(address));
+    }
+    reg_name(host.as_bytes())?;
+    Some(HostId::Name(host.to_ascii_lowercase().into_boxed_str()))
+}
+
+/// The registered name the scanner accepts, without its trailing FQDN dots.
+fn reg_name(bytes: &[u8]) -> Option<&[u8]> {
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1] == b'.' {
+        end -= 1;
+    }
+    let name = &bytes[..end];
+    is_reg_name(name).then_some(name)
+}
+
+/// Is this a registered name: the host byte class the userinfo scrubber also
+/// reads, spelled as RFC 3986 requires (no leading dot, no empty label)?
+fn is_reg_name(bytes: &[u8]) -> bool {
+    is_valid_host_prefix(bytes)
+        && bytes[0] != b'.'
+        && !bytes.windows(2).any(|label_gap| label_gap == b"..")
+}
+
+/// The bytes an IPv6 literal can hold between its brackets: hex digits, the
+/// group separator, and the dots of an embedded IPv4 tail.
+#[inline]
+fn is_ipv6_byte(byte: u8) -> bool {
+    byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.')
+}
+
+/// The byte that ends every component scan: ASCII whitespace, another C0
+/// control, DEL, any non-ASCII byte, and the framing bytes an escaped or
+/// quoted log line leaves around a URL. `\` is the important one: it keeps
+/// JSON's `\"`, `\n`, `\r`, `\t`, and `\\` escapes out of the URL.
+#[inline]
+fn ends_url(byte: u8) -> bool {
+    byte <= b' '
+        || byte == 0x7f
+        || !byte.is_ascii()
+        || matches!(byte, b'"' | b'\'' | b'<' | b'>' | b'`' | b'\\')
+}
+
+/// [`ends_url`] plus the path, query, and fragment introducers: the authority
+/// ends at them, and the component scan resumes there so a URL keeps them.
+#[inline]
+fn ends_authority(byte: u8) -> bool {
+    ends_url(byte) || is_component_start(byte)
+}
+
+/// A byte that starts the path, query, or fragment component.
+#[inline]
+fn is_component_start(byte: u8) -> bool {
+    matches!(byte, b'/' | b'?' | b'#')
+}
+
+/// The prose punctuation a URL can end with by accident.
+#[inline]
+fn is_prose_punctuation(byte: u8) -> bool {
+    matches!(byte, b'.' | b',' | b';' | b':' | b'!' | b'?')
+}
+
+/// The end of the path, query, and fragment bytes from `from`: balanced
+/// `()`, `[]`, and `{}` pairs stay inside the URL, and an unmatched closing
+/// delimiter ends it.
+fn balanced_end(bytes: &[u8], from: usize) -> usize {
+    let mut parens = 0usize;
+    let mut brackets = 0usize;
+    let mut braces = 0usize;
+    let mut pos = from;
+    while pos < bytes.len() {
+        let byte = bytes[pos];
+        if ends_url(byte) {
+            break;
+        }
+        match byte {
+            b'(' => parens += 1,
+            b'[' => brackets += 1,
+            b'{' => braces += 1,
+            b')' if parens > 0 => parens -= 1,
+            b']' if brackets > 0 => brackets -= 1,
+            b'}' if braces > 0 => braces -= 1,
+            b')' | b']' | b'}' => break,
+            _ => {}
+        }
+        pos += 1;
+    }
+    charge(pos - from);
+    pos
+}
+
+/// Trim the prose punctuation that ends a URL in running text, never cutting
+/// below `floor`, the end of the scheme, authority, and host the URL needs.
+fn strip_prose(bytes: &[u8], end: usize, floor: usize) -> usize {
+    let mut trimmed = end;
+    while trimmed > floor && is_prose_punctuation(bytes[trimmed - 1]) {
+        trimmed -= 1;
+    }
+    charge(end - trimmed);
+    trimmed
+}
+
+/// Is this a scheme spelling: `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`?
+fn is_scheme(scheme: &str) -> bool {
+    let bytes = scheme.as_bytes();
+    bytes.split_first().is_some_and(|(&first, rest)| {
+        first.is_ascii_alphabetic() && rest.iter().all(|&byte| is_scheme_byte(byte))
+    })
+}
+
+/// Charge `bytes` of scan work to the deterministic counter the linearity
+/// tests read. Compiled out of every other build, where it is an empty
+/// inlined function.
+#[inline(always)]
+fn charge(_bytes: usize) {
+    #[cfg(test)]
+    work::charge(_bytes);
+}
+
+/// The test-only byte-work counter: how many bytes the scanner examined,
+/// counted across re-examinations, so an input that makes the walk rescan
+/// shows up as superlinear work instead of a wall-clock flake. A thread-local
+/// keeps the tests independent under the parallel test runner.
+#[cfg(test)]
+mod work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static BYTES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn charge(bytes: usize) {
+        BYTES.with(|counter| counter.set(counter.get() + bytes));
+    }
+
+    pub(super) fn reset() {
+        BYTES.with(|counter| counter.set(0));
+    }
+
+    pub(super) fn bytes() -> usize {
+        BYTES.with(Cell::get)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scanner(schemes: &[&str], allow_hosts: &[&str]) -> UrlScanner {
+        let schemes: Vec<String> = schemes.iter().map(|scheme| (*scheme).to_owned()).collect();
+        let hosts: Vec<String> = allow_hosts.iter().map(|host| (*host).to_owned()).collect();
+        UrlScanner::compile(&schemes, &hosts)
+            .expect("the scanner compiles")
+            .0
+    }
+
+    fn web() -> UrlScanner {
+        scanner(&["http", "https"], &[])
+    }
+
+    /// The URL tokens of `text`, as the text of each span.
+    fn tokens<'t>(scan: &UrlScanner, text: &'t str) -> Vec<&'t str> {
+        let mut out = Vec::new();
+        scan.find_spans(text, |span| {
+            out.push(&text[span.start..span.end]);
+            ControlFlow::Continue(())
+        });
+        out
+    }
+
+    /// The URL tokens of `text` and the byte work the scan spent.
+    fn measured(scan: &UrlScanner, text: &str) -> (Vec<(usize, usize)>, usize) {
+        work::reset();
+        let mut spans = Vec::new();
+        scan.find_spans(text, |span| {
+            spans.push((span.start, span.end));
+            ControlFlow::Continue(())
+        });
+        (spans, work::bytes())
+    }
+
+    fn refused(schemes: &[&str], allow_hosts: &[&str]) -> String {
+        let schemes: Vec<String> = schemes.iter().map(|scheme| (*scheme).to_owned()).collect();
+        let hosts: Vec<String> = allow_hosts.iter().map(|host| (*host).to_owned()).collect();
+        UrlScanner::compile(&schemes, &hosts)
+            .err()
+            .expect("the scanner refuses the spec")
+            .message()
+            .to_owned()
+    }
+
+    // --- URL grammar ------------------------------------------------------
+
+    #[test]
+    fn a_plain_url_is_one_whole_token() {
+        for text in [
+            "see https://example.com now",
+            "https://example.com",
+            "(https://example.com)",
+            "[https://example.com]",
+            "<https://example.com>",
+            "url=https://example.com",
+        ] {
+            assert_eq!(tokens(&web(), text), ["https://example.com"], "{text}");
+        }
+    }
+
+    #[test]
+    fn the_scheme_is_matched_case_insensitively_and_only_from_the_scheme_list() {
+        assert_eq!(
+            tokens(&web(), "HTTPS://Example.COM/Path"),
+            ["HTTPS://Example.COM/Path"]
+        );
+        assert_eq!(tokens(&web(), "ftp://example.com"), Vec::<&str>::new());
+        assert_eq!(
+            tokens(&scanner(&["FTP"], &[]), "ftp://example.com"),
+            ["ftp://example.com"],
+            "the configured spelling is lowercased"
+        );
+        assert_eq!(
+            tokens(&web(), "HTTPS://example.com"),
+            ["HTTPS://example.com"],
+            "a scheme is case-insensitive, so the run is lowered before the search"
+        );
+        // A scheme run that continues a longer token is not a scheme.
+        for text in [
+            "xhttps://example.com",
+            "foo-https://example.com",
+            "_https://example.com",
+            "\u{e9}https://example.com",
+        ] {
+            assert_eq!(tokens(&web(), text), Vec::<&str>::new(), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_unsupported_outer_scheme_does_not_hide_a_nested_url() {
+        assert_eq!(
+            tokens(&web(), "custom://open?u=https://secret.test"),
+            ["https://secret.test"]
+        );
+        // A supported outer scheme with no usable authority also leaves a
+        // later anchor reachable.
+        assert_eq!(
+            tokens(&web(), "http:///next?u=https://secret.test"),
+            ["https://secret.test"]
+        );
+    }
+
+    #[test]
+    fn a_scheme_longer_than_the_bound_is_not_a_scheme() {
+        // 64 scheme bytes is the cap; the same run spelled 65 bytes long is a
+        // longer token, not a URL.
+        let longest = "a".repeat(MAX_SCHEME_BYTES);
+        let scan = scanner(&[longest.as_str()], &[]);
+        let fits = format!("{longest}://example.com");
+        assert_eq!(tokens(&scan, &fits), [fits.as_str()]);
+        let longer = format!("a{longest}://example.com");
+        assert_eq!(tokens(&scan, &longer), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn the_authority_ends_at_every_framing_byte() {
+        for (text, want) in [
+            ("https://example.com/path\nnext", "https://example.com/path"),
+            ("https://example.com/path\tnext", "https://example.com/path"),
+            ("https://example.com/path\"next", "https://example.com/path"),
+            ("https://example.com/path'next", "https://example.com/path"),
+            ("https://example.com/path<next", "https://example.com/path"),
+            ("https://example.com/path>next", "https://example.com/path"),
+            ("https://example.com/path`next", "https://example.com/path"),
+            ("https://example.com/a\\\"b", "https://example.com/a"),
+            ("https://example.com/a\\nb", "https://example.com/a"),
+            ("https://example.com/a\u{7f}b", "https://example.com/a"),
+        ] {
+            assert_eq!(tokens(&web(), text), [want], "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_non_ascii_scalar_ends_the_url_and_percent_encoding_survives() {
+        assert_eq!(
+            tokens(&web(), "https://example.com/caf\u{e9} rest"),
+            ["https://example.com/caf"]
+        );
+        assert_eq!(
+            tokens(&web(), "https://example.com/caf%C3%A9 rest"),
+            ["https://example.com/caf%C3%A9"]
+        );
+        // A stray raw percent is kept, so an exfiltration query cannot slip
+        // past the redaction by being malformed.
+        assert_eq!(
+            tokens(&web(), "https://evil.com/exfil?token=secret%ZZ"),
+            ["https://evil.com/exfil?token=secret%ZZ"]
+        );
+    }
+
+    #[test]
+    fn the_path_query_and_fragment_stay_inside_the_token() {
+        assert_eq!(
+            tokens(&web(), "https://example.com/a/b?q=1&r=2#access_token=xyz"),
+            ["https://example.com/a/b?q=1&r=2#access_token=xyz"]
+        );
+        assert_eq!(
+            tokens(&web(), "https://example.com#access_token=xyz"),
+            ["https://example.com#access_token=xyz"]
+        );
+        assert_eq!(
+            tokens(
+                &web(),
+                "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+            ),
+            ["https://en.wikipedia.org/wiki/Rust_(programming_language)"]
+        );
+        assert_eq!(
+            tokens(&web(), "https://example.com/a[0]?b={c}"),
+            ["https://example.com/a[0]?b={c}"]
+        );
+    }
+
+    #[test]
+    fn an_unmatched_closing_delimiter_ends_the_token() {
+        assert_eq!(
+            tokens(&web(), "https://example.com/a) next"),
+            ["https://example.com/a"]
+        );
+        assert_eq!(
+            tokens(&web(), "https://example.com/a] next"),
+            ["https://example.com/a"]
+        );
+        assert_eq!(
+            tokens(&web(), "https://example.com/a(b"),
+            ["https://example.com/a(b"],
+            "an unmatched opening delimiter stays inside the URL"
+        );
+    }
+
+    #[test]
+    fn trailing_prose_punctuation_is_trimmed() {
+        for (text, want) in [
+            ("https://example.com.", "https://example.com"),
+            ("https://example.com,", "https://example.com"),
+            ("https://example.com;", "https://example.com"),
+            ("https://example.com:", "https://example.com"),
+            ("https://example.com!", "https://example.com"),
+            ("https://example.com?", "https://example.com"),
+            ("https://example.com!!!", "https://example.com"),
+            ("see https://example.com, then this", "https://example.com"),
+            ("https://example.com..., really", "https://example.com"),
+            ("https://example.com/a.,;:!?", "https://example.com/a"),
+        ] {
+            assert_eq!(tokens(&web(), text), [want], "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_registered_name_must_be_usable() {
+        for text in [
+            "https://",
+            "https://.",
+            "https://...",
+            "https://.invalid/a",
+            "https://example..com/a",
+            "https://, next",
+            "https://)",
+            "https://example.com@",
+        ] {
+            assert_eq!(tokens(&web(), text), Vec::<&str>::new(), "{text:?}");
+        }
+        // A byte the host grammar does not hold ends the token at the host: the
+        // percent-encoded host never becomes a host, so it is never exempt,
+        // and the token is still redacted.
+        assert_eq!(tokens(&web(), "https://exa%6dple.com/a"), ["https://exa"]);
+        // A single trailing FQDN dot is a real host spelling.
+        assert_eq!(
+            tokens(&web(), "https://example.com./a"),
+            ["https://example.com./a"]
+        );
+        // An underscore and a hyphen are registered-name bytes.
+        assert_eq!(
+            tokens(&web(), "https://a_b-c.example/a"),
+            ["https://a_b-c.example/a"]
+        );
+    }
+
+    #[test]
+    fn userinfo_is_part_of_the_whole_token() {
+        assert_eq!(
+            tokens(&web(), "https://admin:hunter2@example.com/path"),
+            ["https://admin:hunter2@example.com/path"]
+        );
+        assert_eq!(
+            tokens(&web(), "https://user@host.test"),
+            ["https://user@host.test"],
+            "the last @ splits userinfo, so the host follows it"
+        );
+        // The last `@` wins, so a password carrying one keeps the host after
+        // the final separator.
+        assert_eq!(
+            tokens(&web(), "https://u:p@ss@host.test"),
+            ["https://u:p@ss@host.test"]
+        );
+    }
+
+    #[test]
+    fn a_port_is_the_lexical_digit_spelling() {
+        assert_eq!(
+            tokens(&web(), "https://example.com:8080/a"),
+            ["https://example.com:8080/a"]
+        );
+        // A colon no digit follows is prose: the URL ends before it.
+        assert_eq!(
+            tokens(&web(), "https://example.com:pass"),
+            ["https://example.com"]
+        );
+        assert_eq!(
+            tokens(&web(), "https://example.com: next"),
+            ["https://example.com"]
+        );
+        for text in [
+            "https://example.com:/path",
+            "https://example.com:?query=1",
+            "https://example.com:#fragment",
+        ] {
+            assert_eq!(tokens(&web(), text), ["https://example.com"], "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_bracketed_ipv6_literal_needs_a_valid_address_and_its_bracket() {
+        assert_eq!(
+            tokens(&web(), "https://[2001:db8::1]:8443/a"),
+            ["https://[2001:db8::1]:8443/a"]
+        );
+        assert_eq!(tokens(&web(), "https://[:::]"), Vec::<&str>::new());
+        assert_eq!(tokens(&web(), "https://[::1"), Vec::<&str>::new());
+        // An unclosed literal does not swallow a later anchor, whether the
+        // authority ends at whitespace or at a path separator.
+        assert_eq!(
+            tokens(&web(), "https://[::1 https://secret.test"),
+            ["https://secret.test"]
+        );
+        assert_eq!(
+            tokens(&web(), "https://[::1/https://secret.test"),
+            ["https://secret.test"]
+        );
+        assert_eq!(
+            tokens(
+                &scanner(&["https", "abc"], &[]),
+                "https://[::abc://secret.test"
+            ),
+            ["abc://secret.test"],
+            "the rejected literal must not consume the nested anchor's colon"
+        );
+    }
+
+    #[test]
+    fn only_the_file_scheme_may_have_an_empty_authority() {
+        let file = scanner(&["file"], &[]);
+        assert_eq!(
+            tokens(&file, "file:///etc/passwd and more"),
+            ["file:///etc/passwd"]
+        );
+        for text in [
+            "file://",
+            "file:///",
+            "file://?x=1",
+            "file:///?x=1",
+            "file:///#fragment",
+            "file:////",
+            "file:////?x=1",
+            "file:////#fragment",
+        ] {
+            assert_eq!(tokens(&file, text), Vec::<&str>::new(), "{text:?}");
+        }
+        assert_eq!(
+            tokens(&web(), "http:///etc/passwd"),
+            Vec::<&str>::new(),
+            "an empty authority is only the file spelling"
+        );
+        // A file URL carries no host, so no host list can exempt it.
+        let file_with_hosts = scanner(&["file"], &["etc", "localhost", "example.com"]);
+        assert!(!file_with_hosts.exempts_url("file:///etc/passwd"));
+    }
+
+    #[test]
+    fn adjacent_urls_are_separate_tokens() {
+        assert_eq!(
+            tokens(&web(), "https://a.test and https://b.test"),
+            ["https://a.test", "https://b.test"]
+        );
+        // A secret behind a rejected authority is still reachable.
+        assert_eq!(
+            tokens(&web(), "https://?u=https://b.test"),
+            ["https://b.test"]
+        );
+    }
+
+    // --- host exemptions --------------------------------------------------
+
+    fn exempt(scan: &UrlScanner, url: &str) -> bool {
+        assert!(
+            tokens(scan, url).contains(&url),
+            "{url:?} must be one whole URL token"
+        );
+        scan.exempts_url(url)
+    }
+
+    #[test]
+    fn an_exact_host_exemption_ignores_case_and_a_trailing_fqdn_dot() {
+        let scan = scanner(&["https"], &["Docs.Example.COM."]);
+        assert!(exempt(&scan, "https://docs.example.com/a?b=1"));
+        assert!(exempt(&scan, "https://DOCS.EXAMPLE.COM/"));
+        assert!(!exempt(&scan, "https://docs.example.com.evil.com/"));
+        assert!(!exempt(&scan, "https://evil-docs.example.com/"));
+        assert!(!exempt(&scan, "https://example.com/"));
+    }
+
+    #[test]
+    fn a_wildcard_exemption_needs_one_or_more_subdomain_labels() {
+        let scan = scanner(&["https"], &["*.example.com"]);
+        assert!(exempt(&scan, "https://a.example.com/"));
+        assert!(exempt(&scan, "https://a.b.example.com/"));
+        assert!(!exempt(&scan, "https://example.com/"));
+        assert!(!exempt(&scan, "https://docs.example.com.evil.com/"));
+        assert!(!exempt(&scan, "https://evil-example.com/"));
+    }
+
+    #[test]
+    fn an_address_literal_is_compared_by_value() {
+        let scan = scanner(&["http"], &["192.0.2.10", "[2001:db8::0:1]", "::1"]);
+        assert!(exempt(&scan, "http://192.0.2.10/x"));
+        assert!(!exempt(&scan, "http://192.0.2.11/x"));
+        assert!(exempt(&scan, "http://[2001:db8::1]/x"));
+        assert!(exempt(&scan, "http://[::1]:8080/x"));
+        assert!(!exempt(&scan, "http://[::2]/x"));
+        // An address spelling that does not parse as an address is a name,
+        // and a name is not an address.
+        assert!(!exempt(
+            &scanner(&["http"], &["192.0.2.10"]),
+            "http://192.0.2.010/"
+        ));
+    }
+
+    #[test]
+    fn a_url_carrying_userinfo_is_never_exempt() {
+        let scan = scanner(&["https"], &["docs.example.com"]);
+        assert!(!scan.exempts_url("https://admin:hunter2@docs.example.com/"));
+        assert!(!scan.exempts_url("https://token@docs.example.com/"));
+        assert!(scan.exempts_url("https://docs.example.com/"));
+    }
+
+    #[test]
+    fn an_unparsable_original_slice_is_not_exempt() {
+        let scan = scanner(&["https"], &["docs.example.com"]);
+        // The host does not parse at all, so it cannot match.
+        assert!(!scan.exempts_url("https://docs%2eexample.com/"));
+        // A slice that does not start with the URL is not the URL.
+        assert!(!scan.exempts_url("x https://docs.example.com/"));
+        assert!(!scan.exempts_url("https://docs.exa\u{200b}mple.com/"));
+        assert!(!scan.exempts_url(""));
+    }
+
+    #[test]
+    fn a_scanner_without_allow_hosts_exempts_nothing() {
+        assert!(!web().exempts_url("https://example.com/"));
+        assert!(!web().has_allow_hosts());
+        assert!(scanner(&["https"], &["example.com"]).has_allow_hosts());
+    }
+
+    // --- spec validation --------------------------------------------------
+
+    #[test]
+    fn the_scheme_list_is_validated() {
+        assert!(refused(&[], &[]).contains("schemes must be non-empty"));
+        assert!(refused(&[""], &[]).contains("scheme entries must be non-empty"));
+        let many: Vec<String> = (0..=MAX_SCHEMES).map(|index| format!("s{index}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(refused(&many, &[]).contains("maximum 32"));
+        let long = "a".repeat(MAX_SCHEME_BYTES + 1);
+        assert!(refused(&[long.as_str()], &[]).contains("longer than 64 bytes"));
+        for scheme in ["1http", "ht_tps", "ht tps", "ht\u{e9}ps", "ht/tps"] {
+            assert!(
+                refused(&[scheme], &[]).contains("not an RFC 3986 scheme"),
+                "{scheme:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_host_list_is_validated() {
+        for entry in [
+            "",
+            " example.com",
+            "example.com ",
+            "https://example.com",
+            "example.com/x",
+            "example.com?x",
+            "example.com#x",
+            "user@example.com",
+            "example.com:8080",
+            "[::1]:8080",
+            "*.",
+            "*.*.example.com",
+            "a.*.example.com",
+            "example.*.com",
+            "*.127.0.0.1",
+            "*.example.com.evil.com/x",
+            "ex\u{e4}mple.com",
+        ] {
+            assert!(
+                refused(&["https"], &[entry]).contains("allow_hosts entry"),
+                "{entry:?}"
+            );
+        }
+        let many: Vec<String> = (0..=MAX_ALLOW_HOSTS)
+            .map(|index| format!("h{index}.test"))
+            .collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(refused(&["https"], &many).contains("maximum 128"));
+    }
+
+    #[test]
+    fn the_scheme_and_host_spellings_are_charged_before_deduplication() {
+        // Both spellings are charged even though they compile to one scheme.
+        let (_, bytes) = UrlScanner::compile(
+            &["http".to_owned(), "HTTP".to_owned()],
+            &["example.com".to_owned(), "example.com".to_owned()],
+        )
+        .expect("compiles");
+        assert_eq!(bytes, 4 + 4 + 11 + 11);
+    }
+
+    // --- linearity --------------------------------------------------------
+
+    /// Every adversarial shape the walk must survive: each one is a spelling
+    /// a careless scanner rescans.
+    const ADVERSARIAL_SHAPES: [&str; 8] = [
+        "nested-authorities",
+        "nested-anchors",
+        "percent-flood",
+        "unclosed-ipv6",
+        "near-miss-schemes",
+        "rejected-hosts",
+        "prose-authorities",
+        "userinfo-flood",
+    ];
+
+    /// One adversarial shape, repeated `n` times.
+    fn adversarial_shape(name: &str, n: usize) -> String {
+        match name {
+            "nested-authorities" => "http://a,".repeat(n),
+            "nested-anchors" => "a://".repeat(n),
+            "percent-flood" => format!("https://a.test/{}", "%".repeat(n)),
+            "unclosed-ipv6" => format!("https://[{} ", "a:".repeat(n)),
+            "near-miss-schemes" => format!("{}://x ", "a".repeat(MAX_SCHEME_BYTES)).repeat(n),
+            "rejected-hosts" => "https://.".repeat(n),
+            "prose-authorities" => "http://a,a=x".repeat(n),
+            "userinfo-flood" => format!("https://{}@a.test ", "@".repeat(n)),
+            other => panic!("unknown adversarial shape {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_adversarial_shape_does_linear_work() {
+        for name in ADVERSARIAL_SHAPES {
+            let small = adversarial_shape(name, 200);
+            let large = adversarial_shape(name, 2_000);
+            let (_, small_work) = measured(&web(), &small);
+            let (_, large_work) = measured(&web(), &large);
+            assert!(
+                small_work <= 16 * small.len(),
+                "{name}: {} bytes of work over {} bytes",
+                small_work,
+                small.len()
+            );
+            assert!(
+                large_work <= 12 * small_work,
+                "{name}: {large_work} bytes of work at ten times the size of \
+                 the {small_work}-byte walk (a rescanning walk shows a \
+                 hundredfold jump)"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dense_url_stream_stays_linear_and_complete() {
+        let text = "https://a.test/x ".repeat(500);
+        let (spans, work) = measured(&web(), &text);
+        assert_eq!(spans.len(), 500);
+        assert!(work <= 16 * text.len(), "{work} over {} bytes", text.len());
+    }
+
+    #[test]
+    fn the_walk_stops_when_the_visitor_asks() {
+        let mut seen = 0usize;
+        web().find_spans("https://a.test https://b.test", |_| {
+            seen += 1;
+            ControlFlow::Break(())
+        });
+        assert_eq!(seen, 1);
+    }
+}

@@ -12,9 +12,10 @@
 //! a chain of Python `re` substitutions. Every one of those chains is a
 //! GIL hold and a backtracking surface, and their overlap/allowlist
 //! handling differs per site — the direction of failure nobody can audit.
-//! A closed vocabulary of six rule kinds (`builtin`, `prefix`, `segment`,
-//! `context`, `kv`, `literals`), each compiled to an explicit finite-state
-//! walker, keeps the pipeline's precedence rules the engine's, not each
+//! A closed vocabulary of seven rule kinds (`builtin`, `prefix`, `segment`,
+//! `context`, `kv`, `literals`, `url`), each compiled to an explicit
+//! finite-state walker, keeps the pipeline's precedence rules the engine's,
+//! not each
 //! caller's, and its scans free of regex backtracking.
 //!
 //! - `builtin` invokes one built-in rule or namespace preset atomically
@@ -41,6 +42,10 @@
 //!   strings (known secrets, hostnames, customer identifiers), read
 //!   start-ordered and longest-first at each start so a literal nested inside
 //!   a longer one is suppressed rather than reported beside it.
+//! - `url` is the RFC 3986 ASCII URL scanner in `url_scan_impl`: one forward
+//!   walk anchored on `://` over the configured schemes, reporting each whole
+//!   URL token, with `allow_hosts` exempting a token whose host the operator
+//!   named.
 //!
 //! Every pass visits each byte a bounded number of times: the
 //! `aho-corasick` walks are linear, `kv`'s delimiter loop is linear in the
@@ -74,8 +79,8 @@
 //! 1. generate candidates (per rule, ascending rule index);
 //! 2. drop empty spans;
 //! 3. apply `allow_exact` / `allow_prefixes` (to a `kv` candidate's inner
-//!    value, otherwise to the candidate's full text), always against the
-//!    original stage text;
+//!    value, otherwise to the candidate's full text) and a `url` rule's
+//!    `allow_hosts` exemptions, always against the original stage text;
 //! 4. apply the rule's validator to the captured sub-span when the rule
 //!    defines one, the full span otherwise, reading the bytes of the lane
 //!    the candidate was found in;
@@ -132,7 +137,8 @@
 //! Compile time refuses a spec that reaches past the engine's budgets
 //! (256 rules, 64 KiB of total spec bytes counting the overflow
 //! replacement, 16 segments per rule, 32 separator bytes, 128 allowlist
-//! entries, and every named literal non-empty); runtime refuses to answer
+//! entries, 32 schemes of at most 64 bytes, 128 `allow_hosts` entries, and
+//! every named literal non-empty); runtime refuses to answer
 //! past `max_input_chars` or `max_spans` instead of silently truncating a
 //! report.
 //!
@@ -197,6 +203,7 @@ use crate::pii_impl::{self, PiiRules};
 use crate::redactor_error::Result;
 use crate::scrub_impl::{AllowMatch, LogRule, RuleSet, is_python_space};
 use crate::secret_impl::SecretRules;
+use crate::url_scan_impl::{UrlScanner, UrlSpan};
 
 pub use crate::key_matcher_impl::{
     CompiledKeyMatcher, KeyCaseFold, KeyMatcherLimitPolicy, KeyMatcherOptions, KeyMode,
@@ -1644,9 +1651,12 @@ impl Validator {
                 )
             }
             // No nestable capture: a built-in rule's spans are its own, a `kv`
-            // capture is bounded by its quote run (see above), and a
-            // `literals` capture is one configured literal.
-            RuleKind::Builtin(_) | RuleKind::Kv(_) | RuleKind::Literals(_) => None,
+            // capture is bounded by its quote run (see above), a `literals`
+            // capture is one configured literal, and a `url` rule reports
+            // whole tokens with no capture at all.
+            RuleKind::Builtin(_) | RuleKind::Kv(_) | RuleKind::Literals(_) | RuleKind::Url(_) => {
+                None
+            }
         }
     }
 }
@@ -2427,6 +2437,8 @@ enum RuleKind {
     Kv(Box<KvScan>),
     /// A runtime set of literal strings matched by one automaton.
     Literals(LiteralScan),
+    /// Every whole URL token over the rule's schemes, with host exemptions.
+    Url(UrlScanner),
 }
 
 /// One compiled `literals` rule: the shared literal automaton, the longest
@@ -2481,6 +2493,11 @@ pub struct RuleSpec {
 }
 
 /// The per-kind fields of a [`RuleSpec`], uncompiled.
+///
+/// `#[non_exhaustive]` because a new rule kind is an additive feature, and a
+/// caller's exhaustive match over the kinds would otherwise stop compiling on
+/// a minor release.
+#[non_exhaustive]
 pub enum RuleSpecKind {
     /// One built-in rule, invoked atomically.
     Builtin { builtin: BuiltinRule },
@@ -2550,6 +2567,19 @@ pub enum RuleSpecKind {
         left: Boundary,
         right: Boundary,
     },
+    /// Every RFC 3986 ASCII URL whose scheme is in `schemes`, reported as one
+    /// whole token from the scheme's first byte through its path, query, and
+    /// fragment. `schemes` is `1..=32` scheme spellings, ASCII-lowercased,
+    /// deduplicated, and sorted at compile time; `allow_hosts` is at most 128
+    /// host spellings (an exact hostname, IPv4 address, IPv6 literal, or a
+    /// leading `*.domain` wildcard) whose URL tokens are exempt.
+    ///
+    /// The rule defines no capture, so `mask_capture` is refused, and a URL is
+    /// meaningful as a whole, so `validator` is refused too.
+    Url {
+        schemes: Vec<String>,
+        allow_hosts: Vec<String>,
+    },
 }
 
 // --- the compiled redactor -------------------------------------------------
@@ -2579,6 +2609,12 @@ impl CompiledRule {
         !self.allowlist.is_empty()
     }
 
+    /// Whether filtering needs the candidate projected onto the original
+    /// stage text for an allowlist or URL host exemption.
+    fn needs_original_projection(&self) -> bool {
+        self.has_allowlist() || matches!(&self.kind, RuleKind::Url(scan) if scan.has_allow_hosts())
+    }
+
     /// The text `allow_exact`/`allow_prefixes` are matched against: a `kv`
     /// candidate's unquoted value (the same target as its validator), the
     /// full match for every other kind. An exempt `kv` match still spends
@@ -2587,6 +2623,25 @@ impl CompiledRule {
         match (&self.kind, candidate.cap) {
             (RuleKind::Kv(_), Some((start, end))) => &text[start..end],
             _ => &text[candidate.start..candidate.end],
+        }
+    }
+
+    /// Whether a `url` rule's host exemptions cover this candidate, read from
+    /// the candidate projected onto the original stage text.
+    ///
+    /// The projection is what makes the exemption safe: a folded lane never
+    /// reads its own bytes for the host, so an invisible or lookalike scalar
+    /// cannot spell a host the operator allowlisted.
+    fn host_exempts(&self, candidate: &Candidate, text: &str) -> bool {
+        match &self.kind {
+            RuleKind::Url(scan) if scan.has_allow_hosts() => scan.exempts_candidate(
+                text,
+                UrlSpan {
+                    start: candidate.start,
+                    end: candidate.end,
+                },
+            ),
+            _ => false,
         }
     }
 }
@@ -3887,13 +3942,12 @@ impl CompiledRedactor {
             return Ok((Cow::Borrowed(text), Vec::new()));
         }
         let mut ledger = RoundLedger::new::<COLLECT>(text.len());
-        let carried: Vec<usize> = mask.to_vec();
         let first = RoundCaps {
             record_all: true,
             ceiling: None,
         };
         let Some((mut out, mut next_mask, round_changed)) =
-            self.folded_round(text, fold, &carried, first, fold_args, &mut ledger)?
+            self.folded_round(text, fold, mask, first, fold_args, &mut ledger)?
         else {
             return Ok((Cow::Borrowed(text), ledger.into_spans()));
         };
@@ -3987,8 +4041,9 @@ impl CompiledRedactor {
     }
 
     /// One folded stage: detect over the folded and raw lanes, resolve, then
-    /// splice. `None` means no resolved span changed bytes, so the caller
-    /// keeps its current text and mask; `Some` is the stage's one splice, with
+    /// splice. `None` means no resolved span survived or, on a later round,
+    /// none changed bytes, so the caller keeps its current text and mask;
+    /// `Some` is the stage's one splice, with
     /// the [`PrintabilityMask`] that follows it into the next stage.
     fn folded_stage(
         &self,
@@ -4146,8 +4201,8 @@ impl CompiledRedactor {
     ///
     /// The fold runs once, and no stage splice decides whether a rule fires,
     /// so each rule is walked once. The candidate projection table is built
-    /// only when a rule with an allowlist produces a candidate, and the
-    /// allowlist reads the candidate projected onto the ORIGINAL `text`; the
+    /// only when a rule with an exemption produces a candidate, and the
+    /// exemption reads the candidate projected onto the ORIGINAL `text`; the
     /// validator reads the folded capture the rule matched, so the two agree
     /// with `scrub_folded`. An identity fold answers from the raw lane alone,
     /// and a mutated fold asks the raw lane first: a raw match answers before
@@ -4203,8 +4258,8 @@ impl CompiledRedactor {
     /// The fold arguments are checked BEFORE the input cap, so an incoherent
     /// `fold_fullstop` is always `Refused`, never reported as (or swallowed by
     /// the policy as) a limit overflow. Offsets are requested only when an
-    /// allowlist needs to project a folded candidate back onto `text`; a
-    /// validator reads its own lane's bytes and needs none.
+    /// allowlist or URL host exemption needs to project a folded candidate
+    /// back onto `text`; a validator reads its own lane's bytes and needs none.
     fn detection_fold<'a>(
         &self,
         text: &'a str,
@@ -4215,7 +4270,10 @@ impl CompiledRedactor {
     ) -> Result<fold_impl::Folded<'a>> {
         fold_impl::check_fold_options(mode, fold_fullstop).map_err(RedactorError::from_fold)?;
         self.check_input_chars(text)?;
-        let need_offsets = self.rules.iter().any(CompiledRule::has_allowlist);
+        let need_offsets = self
+            .rules
+            .iter()
+            .any(CompiledRule::needs_original_projection);
         fold_impl::fold_with_offsets_masked(
             text,
             mode,
@@ -4252,18 +4310,19 @@ impl CompiledRedactor {
 
     /// The allowlist and validator filters, applied BEFORE overlap
     /// resolution so an excluded candidate cannot suppress another rule's
-    /// secret. The allowlist reads the candidate projected into `text`'s
-    /// coordinates: an exempt region is a deliberately exempt region of the
+    /// secret. The allowlist and a `url` rule's host exemptions read the
+    /// candidate projected into `text`'s coordinates: an exempt region is a
+    /// deliberately exempt region of the
     /// original text, so an invisible or compatibility lookalike cannot spoof
     /// it. The validator reads the capture in `scan`'s lane, the bytes the
-    /// rule actually matched. The allowlist runs first, so an exempt match is
+    /// rule actually matched. An exemption runs first, so an exempt match is
     /// reported as `Skip` rather than left open by a validator rejection
     /// (`Drop`); the enumeration then decides whether `Skip` spends a region
-    /// (`segment`/`kv`) or only that candidate (`prefix`/`context`/`literals`).
+    /// (`segment`/`kv`) or only that candidate
+    /// (`prefix`/`context`/`literals`/`url`).
     ///
     /// `map` projects a lane candidate into `text`'s coordinates. The filter
-    /// calls it only for an allowlist check; survivor collection also maps kept
-    /// candidates for containment and output.
+    /// calls it only for an allowlist check or a `url` rule's host exemption.
     fn filter(
         &self,
         candidate: &Candidate,
@@ -4275,9 +4334,13 @@ impl CompiledRedactor {
             return Verdict::Drop;
         }
         let rule = &self.rules[candidate.rule];
-        if rule.has_allowlist() {
+        if rule.needs_original_projection() {
+            // Both exemptions are mapped-original questions, so both read the
+            // same projection and neither reads a folded lane's own bytes.
             let mapped = map(candidate);
-            if rule.allowlist.allows(rule.allowlist_subject(&mapped, text)) {
+            if rule.allowlist.allows(rule.allowlist_subject(&mapped, text))
+                || rule.host_exempts(&mapped, text)
+            {
                 return Verdict::Skip;
             }
         }
@@ -4340,7 +4403,7 @@ impl CompiledRedactor {
                         let (folded_text, origins) = (
                             folded_text.expect("the folded lane has a folded text"),
                             origins.expect(
-                                "allowlist projection requires a mutated fold with offsets",
+                                "exemption projection requires a mutated fold with offsets",
                             ),
                         );
                         mapper
@@ -4360,7 +4423,7 @@ impl CompiledRedactor {
     /// Does rule `index` have a surviving candidate in `scan`'s lane? This is
     /// the shared fire predicate: `FirstSurvivor` stops at the rule's first
     /// surviving candidate, so a hit costs one rule's scan, and `map` is only
-    /// consulted when the rule declares an allowlist.
+    /// consulted when the rule declares an allowlist or URL host exemption.
     fn rule_fires(
         &self,
         index: usize,
@@ -5136,6 +5199,22 @@ fn rule_candidates<F: FnMut(&Candidate) -> Verdict>(
                 keep,
             );
         }
+        RuleKind::Url(scan) => {
+            // A URL token is whole and never overlaps the next one, so the
+            // walk needs no ordering and the first survivor stops it.
+            scan.find_spans(text, |span| {
+                let candidate = Candidate {
+                    start: span.start,
+                    end: span.end,
+                    cap: None,
+                    rule: index,
+                };
+                match keep(&candidate) {
+                    Verdict::Stop => std::ops::ControlFlow::Break(()),
+                    _ => std::ops::ControlFlow::Continue(()),
+                }
+            });
+        }
     }
 }
 
@@ -5479,6 +5558,14 @@ fn compile_rule(spec: RuleSpec, index: usize) -> Result<(CompiledRule, usize)> {
             "validator is not allowed on a builtin rule",
         )));
     }
+    // A URL is redacted as a whole token, and every generic validator asks a
+    // question about a narrower capture than that, so `validator="ipv4"` on a
+    // URL rule would validate nothing a caller means.
+    if validator.is_some() && matches!(kind, RuleKind::Url(_)) {
+        return Err(RedactorError::new(context(
+            "validator is not allowed on a url rule",
+        )));
+    }
     if let Some(validator) = validator
         && let Some(refusal) = validator.capture_needs_a_bound(&kind)
     {
@@ -5778,6 +5865,17 @@ fn compile_kind(
                 false,
                 false,
             ))
+        }
+        RuleSpecKind::Url {
+            schemes,
+            allow_hosts,
+        } => {
+            let (scanner, bytes) = UrlScanner::compile(&schemes, &allow_hosts)
+                .map_err(|err| RedactorError::new(context(err.message())))?;
+            *spec_bytes += bytes;
+            // A URL is redacted whole: there is no capture for a frame
+            // replacement to preserve.
+            Ok((RuleKind::Url(scanner), false, false))
         }
     }
 }
@@ -8476,6 +8574,337 @@ mod tests {
         );
     }
 
+    // --- url rules ----------------------------------------------------------
+
+    fn url_rule(name: &str, schemes: &[&str], allow_hosts: &[&str]) -> RuleSpec {
+        rule(
+            name,
+            RuleSpecKind::Url {
+                schemes: schemes.iter().map(|scheme| (*scheme).to_owned()).collect(),
+                allow_hosts: allow_hosts.iter().map(|host| (*host).to_owned()).collect(),
+            },
+        )
+    }
+
+    #[test]
+    fn a_url_rule_redacts_each_whole_token_across_every_scan_path() {
+        let redactor = compile(vec![url_rule("link", &["http", "https"], &[])]);
+        let text = "GET https://example.com/a?b=1#c then http://other.test/x";
+        assert_eq!(scrub(&redactor, text), "GET *** then ***");
+
+        let spans = redactor.find_spans(text, true).expect("runs");
+        assert_eq!(spans.len(), 2);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|span| (&text[span.start..span.end], span.label.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("https://example.com/a?b=1#c", "link"),
+                ("http://other.test/x", "link")
+            ]
+        );
+        // The unresolved span report is the same two candidates.
+        assert_eq!(
+            redactor
+                .find_spans(text, false)
+                .expect("runs")
+                .iter()
+                .map(|span| span.start)
+                .collect::<Vec<_>>(),
+            spans.iter().map(|span| span.start).collect::<Vec<_>>()
+        );
+
+        let report = redactor.scrub_report(text).expect("runs");
+        assert_eq!(report.text, scrub(&redactor, text));
+        assert_eq!(report.counts, [("link".to_owned(), 2)]);
+        assert_eq!(report.spans.len(), 2);
+
+        assert!(redactor.contains(text).expect("runs"));
+        assert_eq!(redactor.matched_labels(text).expect("runs"), ["link"]);
+        assert!(!redactor.contains("nothing to see").expect("runs"));
+    }
+
+    #[test]
+    fn a_url_rule_redacts_credentialed_urls_whole() {
+        let redactor = compile(vec![url_rule("link", &["https"], &[])]);
+        let text = "https://admin:hunter2@docs.example.com/path";
+        assert_eq!(scrub(&redactor, text), "***");
+    }
+
+    #[test]
+    fn url_host_exemptions_skip_only_the_named_hosts() {
+        let redactor = compile(vec![url_rule(
+            "link",
+            &["https"],
+            &["docs.example.com", "*.internal.test", "[2001:db8::1]"],
+        )]);
+        // Exempt hosts stay in the clear, whole token and all.
+        for kept in [
+            "see https://docs.example.com/a?b=1 now",
+            "see https://docs.example.com/redirect?u=https://evil.test/x now",
+            "see https://DOCS.Example.com./ now",
+            "see https://a.internal.test/x now",
+            "see https://a.b.internal.test/x now",
+            "see https://[2001:db8::1]:8443/x now",
+        ] {
+            assert_eq!(scrub(&redactor, kept), kept, "{kept:?}");
+            assert!(!redactor.contains(kept).expect("runs"), "{kept:?}");
+        }
+        // A bare wildcard domain, a suffix spoof, and an unlisted host are
+        // not exempt.
+        for redacted in [
+            "see https://internal.test/x now",
+            "see https://docs.example.com.evil.com/x now",
+            "see https://evil-docs.example.com/x now",
+            "see https://docs.example.com@evil.test/x now",
+        ] {
+            assert_eq!(scrub(&redactor, redacted), "see *** now", "{redacted:?}");
+        }
+    }
+
+    #[test]
+    fn url_host_exemptions_refuse_percent_encoded_authorities() {
+        let redactor = compile(vec![url_rule("link", &["https"], &["docs.example.com"])]);
+        for (text, expected) in [
+            (
+                "https://docs.example.com%2eevil.test/x",
+                "***%2eevil.test/x",
+            ),
+            (
+                "https://docs.example.com.%2eevil.test/x",
+                "***.%2eevil.test/x",
+            ),
+            (
+                "https://docs.example.com:80%2fevil.test/x",
+                "***%2fevil.test/x",
+            ),
+        ] {
+            assert_eq!(scrub(&redactor, text), expected, "{text:?}");
+            assert!(redactor.contains(text).expect("runs"), "{text:?}");
+        }
+        let path_percent = "https://docs.example.com/a%ZZ?q=%#%";
+        assert_eq!(scrub(&redactor, path_percent), path_percent);
+        assert!(!redactor.contains(path_percent).expect("runs"));
+    }
+
+    #[test]
+    fn url_host_exemptions_never_cover_userinfo() {
+        let redactor = compile(vec![url_rule("link", &["https"], &["docs.example.com"])]);
+        // The host is exempt, but the credentials beside it are not, so the
+        // whole token is redacted.
+        for text in [
+            "https://admin:hunter2@docs.example.com/",
+            "https://token@docs.example.com/",
+        ] {
+            assert_eq!(scrub(&redactor, text), "***", "{text:?}");
+        }
+        assert_eq!(
+            scrub(&redactor, "https://docs.example.com/"),
+            "https://docs.example.com/"
+        );
+    }
+
+    #[test]
+    fn url_host_exemptions_read_the_original_lane_in_a_folded_scan() {
+        const MODE: fold_impl::Mode = fold_impl::Mode::AsciiPrintable;
+        // The fold joins an invisible scalar and reveals the allowlisted
+        // host; the exemption is judged on the original text, where the host
+        // is not the one the operator named, so the URL is still redacted.
+        let redactor = compile(vec![url_rule("link", &["https"], &["docs.example.com"])]);
+        let spoofed = "https://docs.exa\u{200b}mple.com/secret";
+        assert_eq!(
+            redactor
+                .scrub_folded(spoofed, MODE, false, None)
+                .expect("runs"),
+            "***"
+        );
+        assert!(
+            redactor
+                .contains_folded(spoofed, MODE, false, None)
+                .expect("runs")
+        );
+        assert_eq!(
+            redactor
+                .matched_labels_folded(spoofed, MODE, false, None)
+                .expect("runs"),
+            ["link"]
+        );
+        let spans = redactor
+            .find_spans_folded(spoofed, MODE, false, None, true)
+            .expect("runs");
+        assert_eq!(
+            geometry(&spans),
+            [(0, spoofed.chars().count())],
+            "the report covers the whole original token"
+        );
+        let unresolved = redactor
+            .find_spans_folded(spoofed, MODE, false, None, false)
+            .expect("runs");
+        assert_eq!(
+            geometry(&unresolved),
+            [
+                (0, spoofed.chars().count()),
+                (0, "https://docs.exa".chars().count()),
+            ],
+            "unresolved reporting keeps the folded token and the raw prefix"
+        );
+        // An allowlisted prefix must not exempt a different folded host. The
+        // original parse stops at the invisible scalar, before `.evil.com`,
+        // so it does not describe the whole projected candidate.
+        let suffix_spoof = "https://docs.example.com\u{200b}.evil.com/secret";
+        assert_eq!(
+            redactor
+                .scrub_folded(suffix_spoof, MODE, false, None)
+                .expect("runs"),
+            "***"
+        );
+        assert!(
+            redactor
+                .contains_folded(suffix_spoof, MODE, false, None)
+                .expect("runs")
+        );
+        // The same fold leaves an honest exempt URL alone.
+        let honest = "https://docs.example.com/secret";
+        assert_eq!(
+            redactor
+                .scrub_folded(honest, MODE, false, None)
+                .expect("runs"),
+            honest
+        );
+        assert!(
+            redactor
+                .matched_labels_folded(honest, MODE, false, None)
+                .expect("runs")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn folded_only_url_matches_do_not_exempt_an_unparsable_original() {
+        const MODE: fold_impl::Mode = fold_impl::Mode::AsciiPrintable;
+        let redactor = compile(vec![url_rule("link", &["https"], &["docs.example.com"])]);
+        // The fold removes the invisible scalar and reveals an allowlisted
+        // URL. The original does not parse as that URL, so detection must fail
+        // closed rather than exempting it or projecting without offsets.
+        let spoofed = "h\u{200b}ttps://docs.example.com/secret";
+        assert!(
+            redactor
+                .contains_folded(spoofed, MODE, false, None)
+                .expect("runs")
+        );
+        assert_eq!(
+            redactor
+                .matched_labels_folded(spoofed, MODE, false, None)
+                .expect("runs"),
+            ["link"]
+        );
+        assert_eq!(
+            redactor
+                .scrub_folded(spoofed, MODE, false, None)
+                .expect("runs"),
+            "***"
+        );
+    }
+
+    #[test]
+    fn url_allow_exact_still_exempts_a_whole_credentialed_token() {
+        // `allow_hosts` refuses userinfo by design; the reviewed spelling for
+        // one exact credentialed URL stays `allow_exact`.
+        let mut spec = url_rule("link", &["https"], &["docs.example.com"]);
+        spec.allow_exact = vec!["https://admin:hunter2@docs.example.com/".to_owned()];
+        let redactor = compile(vec![spec]);
+        let text = "https://admin:hunter2@docs.example.com/";
+        assert_eq!(scrub(&redactor, text), text);
+        assert!(!redactor.contains(text).expect("runs"));
+    }
+
+    #[test]
+    fn url_rules_define_no_capture_and_refuse_a_validator() {
+        let mut masked = url_rule("link", &["https"], &[]);
+        masked.replace = Some(Replace::MaskCapture("***".to_owned()));
+        assert!(refuses(vec![masked]).contains("mask_capture"));
+
+        let mut validated = url_rule("link", &["https"], &[]);
+        validated.validator = Some(Validator::Ipv4);
+        let error = CompiledRedactor::compile(vec![validated], None, None)
+            .err()
+            .expect("a url rule refuses a validator");
+        assert_eq!(error.kind(), RedactorErrorKind::Refused);
+        assert!(
+            error
+                .message()
+                .contains("validator is not allowed on a url rule")
+        );
+    }
+
+    #[test]
+    fn url_rules_refuse_an_invalid_scheme_or_host_in_the_rule_context() {
+        assert!(refuses(vec![url_rule("link", &[], &[])]).contains("rule link: schemes"));
+        assert!(
+            refuses(vec![url_rule(
+                "link",
+                &["https"],
+                &["https://docs.example.com"]
+            )])
+            .contains("rule link: allow_hosts entry")
+        );
+    }
+
+    #[test]
+    fn url_specs_are_charged_against_the_redactor_budget() {
+        // The scanner's own byte charge reaches the redactor's budget: one
+        // entry that fills the whole budget leaves nothing for the rule.
+        let long = "a".repeat(MAX_SPEC_BYTES);
+        assert!(refuses(vec![url_rule("link", &["https"], &[long.as_str()])]).contains("budget"));
+    }
+
+    #[test]
+    fn a_url_rule_converges_across_rounds() {
+        // Stage 1 spells a URL and stage 0 redacts URLs, so the pair needs a
+        // second pass to reach the fixed point.
+        fn specs() -> Vec<RuleSpec> {
+            let mut drop = url_rule("link", &["http", "https"], &[]);
+            drop.stage = 0;
+            drop.replace = Some(Replace::Drop);
+            let mut spell = literals("origin", &["PLACEHOLDER"]);
+            spell.stage = 1;
+            spell.replace = Some(Replace::Literal("http://b.test".to_owned()));
+            vec![drop, spell]
+        }
+
+        assert_eq!(
+            scrub(&with_rounds(specs(), 1), "PLACEHOLDER"),
+            "http://b.test",
+            "one round sees the origin, not the URL it spells"
+        );
+        assert_eq!(scrub(&with_rounds(specs(), 2), "PLACEHOLDER"), "");
+    }
+
+    #[test]
+    fn a_self_idempotent_url_replacement_charges_one_span_across_rounds() {
+        // Round 1 matches the URL the rule itself wrote; the replacement is
+        // byte-identical, so the round records nothing and charges no second
+        // `max_spans`.
+        let mut spec = url_rule("link", &["https"], &[]);
+        spec.replace = Some(Replace::Literal("https://masked.test".to_owned()));
+        let options = CompiledRedactorOptions {
+            max_rounds: 2,
+            max_spans: Some(1),
+            ..CompiledRedactorOptions::default()
+        };
+        let redactor =
+            CompiledRedactor::compile_with_options(vec![spec], options).expect("compiles");
+        let text = "https://secret.test/path";
+        assert_eq!(scrub(&redactor, text), "https://masked.test");
+
+        let report = redactor.scrub_report(text).expect("runs");
+        assert_eq!(report.text, "https://masked.test");
+        assert_eq!(report.counts, [("link".to_owned(), 1)]);
+        assert_eq!(report.spans.len(), 1);
+        assert_eq!(redactor.find_spans(text, true).expect("runs").len(), 1);
+    }
+
     // --- allowlists ---------------------------------------------------------
 
     #[test]
@@ -9428,7 +9857,7 @@ mod tests {
 
     #[test]
     fn matched_labels_agrees_with_contains_and_the_unresolved_span_labels() {
-        // All six rule kinds plus a namespace preset, so the invariant is
+        // All seven rule kinds plus a namespace preset, so the invariant is
         // stated over every rule shape the engine has.
         let mut preset = rule(
             "preset",
@@ -9450,6 +9879,7 @@ mod tests {
                 vec![run(custom("0123456789/"), 10, Some(10))],
             ),
             literals("literals", &["alpha-secret"]),
+            url_rule("url", &["https"], &[]),
         ]);
         let samples = [
             ("", Vec::new()),
@@ -9460,6 +9890,7 @@ mod tests {
             ("see /etc/passwd", vec!["segment"]),
             ("dob 02/29/2024", vec!["context"]),
             ("alpha-secret", vec!["literals"]),
+            ("https://example.com", vec!["url"]),
             (
                 "sk-abc12345 password=hunter2 /etc/passwd alpha-secret",
                 vec!["credentials", "literals", "prefix", "segment"],
