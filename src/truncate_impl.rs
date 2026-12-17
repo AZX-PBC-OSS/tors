@@ -238,9 +238,10 @@ fn count_utf8_chars(text: &str) -> usize {
 /// filter-and-count predicate measures ~5.1 GB/s (the per-byte
 /// `(b & 0xC0) != 0x80` test defeats the auto-vectorizer's lane
 /// packing), and
-/// `chunk_by_words`/`chunk_by_sentences`/`chunk_hierarchical` call this
-/// on every document-scale text before their real work, so the count
-/// was a measurable fixed tax on exactly the fastest-input case.
+/// `chunk_hierarchical` needs this count on every document-scale text
+/// before its real work, so the count was a measurable fixed tax on exactly
+/// the fastest-input case (the word and sentence chunkers need it only on
+/// their non-ASCII path, before building their grapheme bitmap).
 /// Non-ASCII text pays a short prefix scan up to its first non-ASCII
 /// byte and then the existing exact predicate, so its cost is
 /// unchanged to within ~4% (the one extra failed `is_ascii` pass).
@@ -270,7 +271,8 @@ pub(crate) fn char_count(text: &str) -> usize {
 /// after `x`) are word scans over the same bits. Shared by
 /// `chunk_hierarchical` (its cut filter, raw-cut fallback, and overlap
 /// snap: built lazily, at most once per call) and `chunk_by_segment`
-/// (the mid-cluster segment merge), replacing the `HashSet<usize>` both
+/// (the mid-cluster merge its non-ASCII word and sentence streams apply),
+/// replacing the `HashSet<usize>` both
 /// formerly built from the whole `Vec<usize>`: a 12 MiB document holds
 /// ~12.6M boundaries, and ~12.6M hashed inserts cost ~1.2 s while being
 /// superlinear on top of it.
