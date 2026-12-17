@@ -235,9 +235,13 @@ class Rule:
         The two allowlists and their case folding apply to the built-in rule's
         own matches; on ``"log:api_key_headers"`` and
         ``"log:auth_headers_strict"``, ``allow_exact`` matches the whole
-        candidate atomically while ``allow_prefixes`` splits bare comma-OWS list
-        elements so each non-exempt element is judged and counted separately
-        (a quoted value or an ``#auth-param`` list stays one candidate).
+        candidate atomically while ``allow_prefixes`` splits bare comma-OWS
+        list elements only when a prefix matches the whole candidate from its
+        start (a later-element-only prefix fails closed and masks whole).
+        Leading shape decides atomicity: bare-first comma-OWS lists split so
+        each non-exempt element is judged and counted separately, whereas
+        quoted values, frame-led bare values, and leading ``#auth-param`` lists
+        stay one atomic candidate.
         A built-in rule carries no ``validator``: the engine compiles the
         built-in rule set and refuses a spec that sets one.
         """

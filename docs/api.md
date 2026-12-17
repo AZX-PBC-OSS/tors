@@ -4558,7 +4558,7 @@ Every rule takes the same common fields:
 | `priority` | `int` in `-32768..=32767` | `0` | higher wins overlaps |
 | `stage` | `int` in `0..=3` | `0` | stages run sequentially, each over the previous stage's output |
 | `validator` | one of the nine names, or `None` | `None` | the closed predicate filter (refused on `builtin`) |
-| `allow_prefixes` | `Sequence[str]` | `[]` | exempt candidates whose match starts with one of these (for `kv`, the unquoted value; max 128) |
+| `allow_prefixes` | `Sequence[str]` | `[]` | exempt candidates whose match starts with one of these (for `kv`, the unquoted value; on `log:api_key_headers` and `log:auth_headers_strict`, a whole-candidate prefix match splits bare comma-OWS list elements so non-exempt elements still redact; max 128) |
 | `allow_exact` | `Sequence[str]` | `[]` | exempt candidates whose match equals one of these (for `kv`, the unquoted value; max 128) |
 | `allow_case_insensitive` | `bool` | `False` | compare the two allowlists under ASCII case folding (`Bearer`, `bAsIc`, `Token`); `null` is refused, not defaulted |
 | `replace` | descriptor (see [Replacements](#replacements)) | `default_replace` | how a surviving match is rendered |
@@ -4586,13 +4586,14 @@ and are answered by one suffix pass.
 `allow_prefixes`/`allow_exact` and `validator` are applied to every
 candidate **before** overlap resolution. That ordering is the security
 property: a dropped candidate is never visible to the overlap pass, so it
-cannot suppress another rule's candidate even when it outranks it. For a
-`kv` rule both read the **unquoted** value (the credential between the
-quotes). Non-`kv` allowlists keep reading the whole match; non-`kv` validators
-keep the captured-subspan targeting described above. So
+cannot suppress another rule's candidate even when it outranks it. For a `kv` rule both read the **unquoted** value (the credential between the
+quotes). Non-`kv` allowlists read the whole match (with per-element splitting
+for `allow_prefixes` on bare comma-OWS lists in `log:api_key_headers` and
+`log:auth_headers_strict`, described below); non-`kv` validators keep the
+captured-subspan targeting described above. So
 `allow_prefixes=["vault:"]` exempts `password=vault:secret`, while
-`allow_prefixes=["password=vault:"]` does not exempt that pair — the full
-`key=value` text is not the allowlist subject.
+`allow_prefixes=["password=vault:"]` does not exempt that pair (the full
+`key=value` text is not the allowlist subject).
 
 > **Warning**: an exempt `kv` match skips its entire value span, and an
 > unquoted value runs until ASCII whitespace (space, `\t`, `\n`, `\r`), `&`, `;`,
@@ -4611,16 +4612,25 @@ entirely rather than redacting the `/file.py` inside it. For `builtin`, `prefix`
 so nested candidates of the same rule remain independently judged and enumerable.
 On `log:api_key_headers` and `log:auth_headers_strict`, `allow_exact` matches
 the whole candidate atomically, while `allow_prefixes` splits bare comma-OWS
-list elements so each non-exempt element is judged and counted separately in
-`find_spans`, `counts`, and `max_spans`; a quoted value or an `#auth-param`
-list stays one candidate however the exemption matches it. So
-`allow_prefixes=["CustomScheme public-"]` on
-`Authorization: CustomScheme public-a, secret-b` answers
-`Authorization: CustomScheme public-a, ***`, while the quoted
-`Authorization: CustomScheme "public-a, secret-b"` and the
-`#auth-param` list `Authorization: CustomScheme public-a=1, secret-b=2`
-stay one candidate (the list shape masks or exempts whole). A match its
-**validator**
+list elements only when a prefix matches the whole candidate from its start (a
+prefix that matches only a later element fails closed and masks the whole
+candidate). Once that whole-candidate prefix matches, each non-exempt element
+is judged and counted separately in `find_spans`, `counts`, and `max_spans`.
+The leading shape of the value decides atomicity: bare-first comma-OWS lists
+split, including mixed lists such as `CustomScheme public-a, token=secret`,
+whereas quoted values, frame-led bare values, and leading `#auth-param` lists
+stay one atomic candidate, exempting whole when matched (including via a
+quote-containing prefix such as `CustomScheme "public-`) and masking whole
+otherwise. With `allow_prefixes=["CustomScheme public-"]`:
+
+- `Authorization: CustomScheme public-a, secret-b` returns
+  `Authorization: CustomScheme public-a, ***`;
+- `Authorization: CustomScheme "public-a, secret-b"` does not match the prefix
+  and masks whole to `Authorization: ***`;
+- `Authorization: CustomScheme public-a=1, secret-b=2` matches as one atomic
+  `#auth-param` list and stays unchanged with 0 spans and empty `counts`.
+
+A match its **validator**
 rejects is always a per-candidate verdict ("this is not the number"): it is
 dropped without spending its span, so an overlapping match starting inside it
 (such as a 15-digit run whose 16-digit outer match fails Luhn) is still
@@ -4826,7 +4836,9 @@ previous stage's *output*, and within a stage:
 1. generate candidates for every rule in that stage;
 2. drop empty spans;
 3. apply `allow_exact`/`allow_prefixes` (to a `kv` value, otherwise to the
-   whole match);
+   whole match, with `allow_prefixes` splitting bare comma-OWS list elements
+   on `log:api_key_headers` and `log:auth_headers_strict` when a prefix
+   matches from the candidate's start);
 4. apply the rule's validator;
 5. resolve overlaps — highest `priority`, then longest original span,
    then earliest start, then lowest rule index;

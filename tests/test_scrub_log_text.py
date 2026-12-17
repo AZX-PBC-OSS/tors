@@ -2962,25 +2962,50 @@ class TestAuthHeadersStrict:
         assert reference_scrub_log_text(expected, AUTH_STRICT) == expected, expected
 
     @pytest.mark.parametrize(
-        "text",
+        ("text", "expected"),
         [
-            "Authorization: CustomScheme k1, k2=v2, secret request_id=abc",
-            "Authorization: CustomScheme k2=v2, secret request_id=abc",
-            "Authorization: CustomScheme k1, k2=v2, abc== request_id=abc",
-            "Authorization: CustomScheme k2=v2, abc== request_id=abc",
-            "Authorization: CustomScheme k2=v2, abc= request_id=abc",
+            (
+                "Authorization: CustomScheme k1, k2=v2 request_id=abc",
+                "Authorization: *** request_id=abc",
+            ),
+            (
+                "Authorization: CustomScheme k2=v2, k3=v3 request_id=abc",
+                "Authorization: *** request_id=abc",
+            ),
+            (
+                "Authorization: CustomScheme k1, k2=v2, secret request_id=abc",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme k2=v2, secret request_id=abc",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme k1, k2=v2, abc== request_id=abc",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme k2=v2, abc== request_id=abc",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme k2=v2, abc= request_id=abc",
+                "Authorization: ***",
+            ),
         ],
         ids=[
-            "direct-comma-transition",
-            "parameter-led-list",
-            "direct-comma-padding",
-            "parameter-led-padding",
-            "parameter-led-single-padding",
+            "valid-direct-comma-param",
+            "valid-parameter-list",
+            "direct-comma-transition-malformed",
+            "parameter-led-list-malformed",
+            "direct-comma-padding-malformed",
+            "parameter-led-padding-malformed",
+            "parameter-led-single-padding-malformed",
         ],
     )
-    def test_unknown_scheme_param_lists_preserve_trailing_logfmt(self, text: str) -> None:
-        expected = "Authorization: *** request_id=abc"
-
+    def test_unknown_scheme_param_lists_preserve_trailing_logfmt(
+        self, text: str, expected: str
+    ) -> None:
         assert scrub_log_text(text, AUTH_STRICT) == expected
         assert reference_scrub_log_text(text, AUTH_STRICT) == expected
         assert scrub_log_text(expected, AUTH_STRICT) == expected
@@ -3049,41 +3074,70 @@ class TestAuthHeadersStrict:
                 "Authorization: ***",
                 "Authorization: ***",
             ),
-            # Clean boundaries after a parsed parameter prefix stay intact.
+            (
+                'Authorization: CustomScheme id=1, k2, "ZK9SECRETZK9"',
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: CustomScheme id=1, [a, "ZK9SECRETZK9"]',
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme id=1, k2; ZK9SECRETZK9",
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: CustomScheme token=x, k2, "ZK9SECRETZK9"',
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                'Authorization: CustomScheme k1, id=1, k2, "ZK9SECRETZK9"',
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                r"Authorization: CustomScheme id=1, \nZK9SECRETZK9",
+                r"Authorization: ***\nZK9SECRETZK9",
+                r"Authorization: ***\nZK9SECRETZK9",
+            ),
             (
                 "authorization=CustomScheme id=1, &next=1",
-                "authorization=***, &next=1",
-                "authorization=***, &next=1",
+                "authorization=***&next=1",
+                "authorization=***&next=1",
             ),
             (
                 "Authorization: CustomScheme id=1, Cookie: sid=1",
-                "Authorization: ***, Cookie: sid=1",
-                "Authorization: ***, Cookie: ***",
+                "Authorization: ***",
+                "Authorization: ***",
             ),
             (
                 "Authorization: CustomScheme id=1, |Cookie: sid=1",
-                "Authorization: ***, |Cookie: sid=1",
-                "Authorization: ***, |Cookie: ***",
+                "Authorization: ***",
+                "Authorization: ***",
             ),
             (
                 "Authorization: CustomScheme id=1, -----BEGIN RSA PRIVATE KEY-----\nMIIB",
-                "Authorization: ***, -----BEGIN RSA PRIVATE KEY-----\nMIIB",
-                "Authorization: ***, ***",
+                "Authorization: ***\nMIIB",
+                "Authorization: ***\nMIIB",
             ),
             (
                 r"Authorization: CustomScheme id=1, \nNext: val",
-                r"Authorization: ***, \nNext: val",
-                r"Authorization: ***, \nNext: val",
+                r"Authorization: ***\nNext: val",
+                r"Authorization: ***\nNext: val",
             ),
             (
                 "Authorization: CustomScheme k2=v2, secret request_id=abc",
-                "Authorization: *** request_id=abc",
-                "Authorization: *** request_id=abc",
+                "Authorization: ***",
+                "Authorization: ***",
             ),
             (
                 "Authorization: CustomScheme k2=v2, abc== request_id=abc",
-                "Authorization: *** request_id=abc",
-                "Authorization: *** request_id=abc",
+                "Authorization: ***",
+                "Authorization: ***",
             ),
         ],
     )
@@ -3133,7 +3187,7 @@ class TestAuthHeadersStrict:
             ),
             (
                 "Authorization: CustomScheme k2=v2, access_token=secret",
-                "Authorization: ***, access_token=secret",
+                "Authorization: ***",
             ),
             (
                 "Authorization: opaque_tok Cookie: sid=1",

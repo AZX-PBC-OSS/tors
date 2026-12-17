@@ -20,6 +20,7 @@ clear, and a token replacement digests the whole union.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import inspect
 import json
@@ -1304,31 +1305,175 @@ def test_a_prefix_exempt_list_splits_every_separator_the_walk_crossed(
     assert exempting.find_spans(expected) == []
 
 
+@functools.cache
+def _compiled_allowlist_pair(
+    spec: str, prefix: str
+) -> tuple[tors.CompiledRedactor, tors.CompiledRedactor]:
+    return (
+        tors.CompiledRedactor([tors.Rule.builtin("auth", spec)]),
+        tors.CompiledRedactor([tors.Rule.builtin("auth", spec, allow_prefixes=[prefix])]),
+    )
+
+
+_PREFIX_LIST_SHAPES = st.sampled_from(
+    [
+        (
+            "log:auth_headers_strict",
+            "Authorization: ",
+            "CustomScheme public-",
+            "CustomScheme public-a",
+        ),
+        (
+            "log:all",
+            "Authorization: ",
+            "CustomScheme public-",
+            "CustomScheme public-a",
+        ),
+        ("log:auth_headers_strict", "Authorization: ", "public-", "public-a"),
+        ("log:all", "Authorization: ", "public-", "public-a"),
+        ("log:api_key_headers", "x-api-key: ", "public-", "public-a"),
+        ("log:all", "x-api-key: ", "public-", "public-a"),
+        (
+            "log:auth_headers_strict",
+            "authorization=",
+            "CustomScheme public-",
+            "CustomScheme public-a",
+        ),
+        ("log:api_key_headers", "x_api_key=", "public-", "public-a"),
+    ]
+)
+
+
+@given(
+    shape=_PREFIX_LIST_SHAPES,
+    lead_glue=st.sampled_from(
+        ("", "x", '"x', r'\"x', "'x", ")x", "]x", "&x", ";x", "==", "==x", r"\,x")
+    ),
+    sep=st.sampled_from((",", ", ", ",\t", ",, ", ", , ")),
+    mid_glue=st.sampled_from(
+        (
+            "",
+            "token=",
+            'token="a,b",',
+            'token="a,b", ',
+            "k2=v2, ",
+            "abc==, ",
+            '"',
+            r'\"',
+            ")",
+            "]",
+            "&",
+            ";",
+        )
+    ),
+    secret=st.text(
+        alphabet="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+        min_size=2,
+        max_size=8,
+    ).map("SECRETM7RK".__add__),
+    tail=st.sampled_from(
+        (
+            "",
+            " request_id=abc",
+            '"',
+            r'\"',
+            ")",
+            "]",
+            "&next=1",
+            "; next=1",
+            ', "OTHER"',
+            " abc==",
+        )
+    ),
+)
+@settings(max_examples=200, deadline=None)
+def test_a_prefix_exempt_list_never_exposes_a_secret_the_plain_lane_masks(
+    shape: tuple[str, str, str, str],
+    lead_glue: str,
+    sep: str,
+    mid_glue: str,
+    secret: str,
+    tail: str,
+) -> None:
+    spec, header, prefix, lead = shape
+    text = f"{header}{lead}{lead_glue}{sep}{mid_glue}{secret}{tail}"
+    plain, exempting = _compiled_allowlist_pair(spec, prefix)
+
+    plain_out = plain.scrub(text)
+    out = exempting.scrub(text)
+    spans = exempting.find_spans(text)
+    report = exempting.scrub_report(text)
+
+    assert report["text"] == out
+    assert report["spans"] == spans
+    assert report["counts"] == ({"auth": len(spans)} if spans else {})
+    assert exempting.contains(text) is bool(spans)
+    assert exempting.scrub(out) == out
+    assert exempting.find_spans(out) == []
+    assert exempting.contains(out) is False
+    if secret not in plain_out:
+        assert secret not in out, (spec, text, out)
+
+
 @pytest.mark.parametrize("spec", ["log:auth_headers_strict", "log:all"])
 @pytest.mark.parametrize(
-    "text",
+    ("text", "expected", "end_marker"),
     [
-        "Authorization: CustomScheme k1, k2=v2, secret request_id=abc",
-        "Authorization: CustomScheme k2=v2, secret request_id=abc",
-        "Authorization: CustomScheme k1, k2=v2, abc== request_id=abc",
-        "Authorization: CustomScheme k2=v2, abc== request_id=abc",
-        "Authorization: CustomScheme k2=v2, abc= request_id=abc",
+        (
+            "Authorization: CustomScheme k1, k2=v2 request_id=abc",
+            "Authorization: *** request_id=abc",
+            " request_id=abc",
+        ),
+        (
+            "Authorization: CustomScheme k2=v2, k3=v3 request_id=abc",
+            "Authorization: *** request_id=abc",
+            " request_id=abc",
+        ),
+        (
+            "Authorization: CustomScheme k1, k2=v2, secret request_id=abc",
+            "Authorization: ***",
+            None,
+        ),
+        (
+            "Authorization: CustomScheme k2=v2, secret request_id=abc",
+            "Authorization: ***",
+            None,
+        ),
+        (
+            "Authorization: CustomScheme k1, k2=v2, abc== request_id=abc",
+            "Authorization: ***",
+            None,
+        ),
+        (
+            "Authorization: CustomScheme k2=v2, abc== request_id=abc",
+            "Authorization: ***",
+            None,
+        ),
+        (
+            "Authorization: CustomScheme k2=v2, abc= request_id=abc",
+            "Authorization: ***",
+            None,
+        ),
     ],
     ids=[
-        "direct-comma-transition",
-        "parameter-led-list",
-        "direct-comma-padding",
-        "parameter-led-padding",
-        "parameter-led-single-padding",
+        "valid-direct-comma-param",
+        "valid-parameter-list",
+        "direct-comma-transition-malformed",
+        "parameter-led-list-malformed",
+        "direct-comma-padding-malformed",
+        "parameter-led-padding-malformed",
+        "parameter-led-single-padding-malformed",
     ],
 )
-def test_a_strict_auth_param_list_preserves_trailing_logfmt(spec: str, text: str) -> None:
+def test_a_strict_auth_param_list_preserves_trailing_logfmt(
+    spec: str, text: str, expected: str, end_marker: str | None
+) -> None:
     redactor = tors.CompiledRedactor([tors.Rule.builtin("auth", spec)])
-    expected = "Authorization: *** request_id=abc"
+    end = text.index(end_marker) if end_marker is not None else len(text)
     spans = [
         {
             "start": len("Authorization: "),
-            "end": text.index(" request_id=abc"),
+            "end": end,
             "rule": "auth",
             "label": "auth",
         }
@@ -1409,19 +1554,39 @@ def test_a_strict_auth_param_list_preserves_trailing_logfmt(spec: str, text: str
             "Authorization: ***",
         ),
         (
+            'Authorization: CustomScheme id=1, k2, "ZK9SECRETZK9"',
+            "Authorization: ***",
+            "Authorization: ***",
+        ),
+        (
+            'Authorization: CustomScheme id=1, [a, "ZK9SECRETZK9"]',
+            "Authorization: ***",
+            "Authorization: ***",
+        ),
+        (
+            "Authorization: CustomScheme id=1, k2; ZK9SECRETZK9",
+            "Authorization: ***",
+            "Authorization: ***",
+        ),
+        (
             "authorization=CustomScheme id=1, &next=1",
-            "authorization=***, &next=1",
-            "authorization=***, &next=1",
+            "authorization=***&next=1",
+            "authorization=***&next=1",
         ),
         (
             "Authorization: CustomScheme id=1, Cookie: sid=1",
-            "Authorization: ***, Cookie: sid=1",
-            "Authorization: ***, Cookie: ***",
+            "Authorization: ***",
+            "Authorization: ***",
         ),
         (
             "Authorization: CustomScheme id=1, |Cookie: sid=1",
-            "Authorization: ***, |Cookie: sid=1",
-            "Authorization: ***, |Cookie: ***",
+            "Authorization: ***",
+            "Authorization: ***",
+        ),
+        (
+            "Authorization: CustomScheme id=1, -----BEGIN RSA PRIVATE KEY-----\nMIIB",
+            "Authorization: ***\nMIIB",
+            "Authorization: ***",
         ),
     ],
     ids=[
@@ -1437,9 +1602,13 @@ def test_a_strict_auth_param_list_preserves_trailing_logfmt(spec: str, text: str
         "compact-semicolon-secret-after-param",
         "nbsp-secret-after-param",
         "empty-comma-quoted-secret-after-param",
-        "query-amp-preserved",
-        "cookie-anchor-preserved",
-        "pipe-cookie-anchor-preserved",
+        "bare-then-quoted-secret-after-param",
+        "bracket-list-secret-after-param",
+        "semicolon-secret-after-param",
+        "query-amp-fail-closed",
+        "cookie-anchor-fail-closed",
+        "pipe-cookie-anchor-fail-closed",
+        "pem-anchor-fail-closed",
     ],
 )
 def test_a_strict_auth_param_list_fails_closed_on_malformed_comma_tails(

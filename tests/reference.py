@@ -2172,63 +2172,22 @@ def _auth_param_quote_frame(text: str, i: int) -> tuple[tuple[str, str], int] | 
     return None
 
 
-def _can_hand_back_auth_param_tail(text: str, i: int, stop_at_amp: bool) -> bool:
-    """Whether the outer unknown-scheme walk can safely take over at `i` after
-    a `,` inside an `#auth-param` list. Only clean stop boundaries and ordinary
-    non-parameter or `token68`-padding tokens may be handed back; framing
-    punctuation, non-boundary backslashes (including `\\"`/`\\'`), and non-HWS
-    whitespace stay in the parameter parser and fail closed."""
-    if i >= len(text):
-        return False
-    ch = text[i]
-    if (
-        _is_strict_anchor_at(text, i)
-        or (ch != "," and _is_strict_anchor_separator_at(text, i))
-        or (stop_at_amp and ch == "&")
-    ):
-        return True
-    if ch == "\\":
-        nxt = text[i + 1] if i + 1 < len(text) else ""
-        if nxt in ("n", "r"):
-            return True
-        if nxt == "t":
-            return _is_strict_anchor_at(text, i + 2)
-        return False
-    if ch in "&;,)]}>\"'" or ch.isspace():
-        return False
-    return (
-        _is_glued_eq_padding_before_hspace(text, i)
-        or _classify_auth_param_start(text, i)[0] == "not_param"
-    )
-
-
 def _auth_param_list_end_detailed(
     text: str,
     start: int,
     stop_at_amp: bool = False,
-    fail_closed_on_non_param: bool = True,
 ) -> tuple[int, bool]:
     """The end of the comma-separated `#auth-param` list at `start`, plus
     whether the list carried a comma, a quoted parameter value, or a
-    fail-closed malformed/colliding parameter value. An unknown-scheme caller
-    allows clean boundaries and ordinary non-parameter or `token68`-padding
-    elements accepted by `_can_hand_back_auth_param_tail` to return the last
-    completed value boundary so its strict walk can resume at the comma;
-    anything else after `,` stays here and fails closed."""
+    fail-closed malformed/colliding parameter value. Any non-parameter or
+    malformed element after `,` fails closed to the bare line/record
+    boundary."""
     n = len(text)
     i = start
     last_value_end = start
     after_comma = False
     saw_comma_or_quote = False
     while True:
-        if (
-            after_comma
-            and not fail_closed_on_non_param
-            and _can_hand_back_auth_param_tail(text, i, stop_at_amp)
-        ):
-            # The outer strict walk owns this clean boundary or non-parameter
-            # element. Resume at its comma rather than consuming it here.
-            return (last_value_end, saw_comma_or_quote)
         if i >= n or not _is_ascii_alnum(text[i]):
             return (
                 _auth_bare_fail_closed_end(text, i, stop_at_amp)
@@ -3057,7 +3016,7 @@ def _strict_auth_value(
                     )
                 if param_kind == "valid":
                     end, saw_comma_or_quote = _auth_param_list_end_detailed(
-                        text, credential_start, stop_at_amp, False
+                        text, credential_start, stop_at_amp
                     )
                     # A parameter list, or any non-anchor parameter, is the
                     # unknown scheme's own credential. A lone anchored
@@ -3363,9 +3322,7 @@ def _strict_value_end_scan(
                     if param_kind == "valid":
                         # A non-field suffix after the parsed list is credential
                         # material too, so resume at the parsed end.
-                        i = _auth_param_list_end_detailed(
-                            text, nxt, query_field, False
-                        )[0]
+                        i = _auth_param_list_end_detailed(text, nxt, query_field)[0]
                         continue
                     if param_kind == "malformed":
                         return _auth_bare_fail_closed_end(text, param_pos, query_field)

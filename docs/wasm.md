@@ -651,14 +651,26 @@ Every rule kind, the built-in one included, also takes an exemption list,
 spelled `allowPrefixes`, `allowExact`, and `allowCaseInsensitive` on the
 builders (`allow_prefixes`, `allow_exact`, `allow_case_insensitive` in the
 portable document). A match on that list is not redacted; for a `kv` rule the
-list reads the unquoted value, for every other kind the whole match. On the
-`log:api_key_headers` and `log:auth_headers_strict` built-ins, `allowExact`
-matches the whole candidate atomically, while `allowPrefixes` splits bare
-comma-OWS list elements so each non-exempt element is judged separately; a
-quoted value or an `#auth-param` list stays one candidate, and with
+list reads the unquoted value, and for every other kind it reads the whole
+match (with per-element splitting for `allowPrefixes` on bare comma-OWS lists
+in `log:api_key_headers` and `log:auth_headers_strict`). On those two
+built-ins, `allowExact` matches the whole candidate atomically, while
+`allowPrefixes` splits bare comma-OWS list elements only when a prefix matches
+the whole candidate from its start (a prefix that matches only a later element
+fails closed and masks the whole candidate). Leading shape decides atomicity:
+bare-first comma-OWS lists split so each non-exempt element is judged
+separately (including mixed lists such as
+`CustomScheme public-a, token=secret`), whereas quoted values, frame-led bare
+values, and leading `#auth-param` lists stay one atomic candidate, exempting
+whole when matched (including via a quote-containing prefix such as
+`CustomScheme "public-`) and masking whole otherwise. With
 `allowPrefixes: ["CustomScheme public-"]`,
-`Authorization: CustomScheme public-a, secret-b` answers
-`Authorization: CustomScheme public-a, ***`.
+`Authorization: CustomScheme public-a, secret-b` returns
+`Authorization: CustomScheme public-a, ***`,
+`Authorization: CustomScheme "public-a, secret-b"` masks whole to
+`Authorization: ***`, and
+`Authorization: CustomScheme public-a=1, secret-b=2` stays unchanged with 0
+spans and empty `counts`.
 `allowCaseInsensitive` compares the list under ASCII case folding, the RFC 9110
 auth-scheme rule, and its `null` is an `invalid_spec` refusal rather than a
 silent default:

@@ -3368,69 +3368,26 @@ fn auth_param_quote_frame(bytes: &[u8], i: usize) -> Option<(AuthValueFrame, usi
     }
 }
 
-/// Whether the outer unknown-scheme walk can safely take over at `i` after a
-/// `,` inside an `#auth-param` list.
-///
-/// Only clean stop boundaries (a recognized header/PEM anchor, a non-comma
-/// anchor separator, a query-field `&`, or an escaped `\n`/`\r`/`\t<anchor>`
-/// record boundary) and ordinary non-parameter or `token68`-padding tokens may
-/// be handed back. Framing punctuation (`"`, `'`, `)`, `]`, `}`, `>`, `;`, `,`,
-/// non-query `&`), non-boundary backslashes (including `\"`/`\'`), and non-HWS
-/// whitespace would make [`comma_ows_list_continuation`] treat the comma as
-/// record punctuation and expose the tail, so they stay here and fail closed.
-fn can_hand_back_auth_param_tail(text: &str, i: usize, stop_at_amp: bool) -> bool {
-    let bytes = text.as_bytes();
-    let Some(&byte) = bytes.get(i) else {
-        return false;
-    };
-    if is_strict_anchor_at(bytes, i)
-        || (byte != b',' && is_strict_anchor_separator_at(bytes, i))
-        || (stop_at_amp && byte == b'&')
-    {
-        return true;
-    }
-    if byte == b'\\' {
-        return match bytes.get(i + 1) {
-            Some(b'n' | b'r') => true,
-            Some(b't') => is_strict_anchor_at(bytes, i + 2),
-            _ => false,
-        };
-    }
-    if matches!(
-        byte,
-        b'&' | b';' | b',' | b')' | b']' | b'}' | b'>' | b'"' | b'\''
-    ) || text[i..].chars().next().is_some_and(is_python_space)
-    {
-        return false;
-    }
-    is_glued_eq_padding_before_hspace(text, i)
-        || matches!(classify_auth_param_start(text, i), AuthParamStart::NotParam)
-}
-
 /// The end of the comma-separated `#auth-param` list starting at `from`, plus
 /// whether the list carried a comma, a quoted parameter value, or a fail-closed
 /// malformed/colliding parameter value.
 ///
 /// Quoted parameter values honour escapes; an unclosed quote, a quote-desynced
-/// tail (`id="unclosed,mac="SECRET`), a malformed or empty parameter
-/// introduced after `,`, or an unquoted value colliding with `=` fails closed
-/// to the bare line/record boundary instead of leaving trailing parameters
-/// exposed. Trailing log fields that are not comma-introduced (`status=200`
-/// after a space or `; next=ok`) are not part of the list, so the mask stops
-/// before them. When `fail_closed_on_non_param` is false, a clean boundary,
-/// padding-shaped token, or ordinary non-parameter accepted by
-/// [`can_hand_back_auth_param_tail`] returns the last completed value boundary
-/// so the unknown-scheme walk can resume at the comma and classify that
-/// element; anything else after `,` stays here and fails closed. When
-/// `separators` is supplied (the allowlist cold path), each top-level comma
-/// this parser actually consumes is recorded once after the hand-back check.
-/// Each element is inspected a bounded number of times and the walk only moves
-/// forward, so the scan stays linear.
+/// tail (`id="unclosed,mac="SECRET`), a malformed, empty, or non-parameter
+/// element introduced after `,`, or an unquoted value colliding with `=` fails
+/// closed to the bare line/record boundary instead of leaving trailing
+/// elements exposed. Trailing log fields that are not comma-introduced
+/// (`status=200` after a space or `; next=ok`) are not part of the list, so
+/// the mask stops before them. When `separators` is supplied (the allowlist
+/// cold path), each top-level comma transition this parser crosses is recorded
+/// directly; [`mask_header_lane_edits`] trims any trailing entry whose next
+/// offset extends past the final clamped span end. Each element is inspected a
+/// bounded number of times and the walk only moves forward, so the scan stays
+/// linear.
 fn auth_param_list_end_detailed(
     text: &str,
     from: usize,
     stop_at_amp: bool,
-    fail_closed_on_non_param: bool,
     mut separators: Option<&mut Vec<(usize, usize)>>,
 ) -> (usize, bool) {
     let bytes = text.as_bytes();
@@ -3439,22 +3396,7 @@ fn auth_param_list_end_detailed(
     let mut last_value_end = from;
     let mut after_comma = false;
     let mut saw_comma_or_quote = false;
-    let mut pending_sep: Option<(usize, usize)> = None;
     loop {
-        if after_comma
-            && !fail_closed_on_non_param
-            && can_hand_back_auth_param_tail(text, i, stop_at_amp)
-        {
-            // The outer strict walk owns this clean boundary or non-parameter
-            // element. Resume at its comma without emitting `pending_sep` so
-            // the outer walk classifies and records it once.
-            return (last_value_end, saw_comma_or_quote);
-        }
-        if let Some(sep) = pending_sep.take()
-            && let Some(seps) = separators.as_deref_mut()
-        {
-            seps.push(sep);
-        }
         if !bytes.get(i).is_some_and(u8::is_ascii_alphanumeric) {
             return (
                 if after_comma {
@@ -3529,7 +3471,9 @@ fn auth_param_list_end_detailed(
             if i < limit && !matches!(bytes[i], b'\r' | b'\n') {
                 after_comma = true;
                 saw_comma_or_quote = true;
-                pending_sep = Some((after, i));
+                if let Some(seps) = separators.as_deref_mut() {
+                    seps.push((after, i));
+                }
                 continue;
             }
         }
@@ -3540,7 +3484,7 @@ fn auth_param_list_end_detailed(
 
 /// The end of the comma-separated `#auth-param` list starting at `from`.
 fn auth_param_list_end(text: &str, from: usize, stop_at_amp: bool) -> usize {
-    auth_param_list_end_detailed(text, from, stop_at_amp, true, None).0
+    auth_param_list_end_detailed(text, from, stop_at_amp, None).0
 }
 
 /// Whether a scheme-less token is credential-shaped: it must carry an ASCII
@@ -4519,13 +4463,8 @@ fn strict_auth_value(
                     );
                 }
                 AuthParamStart::Valid => {
-                    let (end, saw_comma_or_quote) = auth_param_list_end_detailed(
-                        text,
-                        credential_start,
-                        query_field,
-                        false,
-                        None,
-                    );
+                    let (end, saw_comma_or_quote) =
+                        auth_param_list_end_detailed(text, credential_start, query_field, None);
                     // A parameter list, or any non-anchor parameter, is the
                     // unknown scheme's own credential. A lone anchored
                     // parameter (`Authorization=Bearer secret`) is the next
@@ -4650,7 +4589,7 @@ fn mask_api_key_headers(text: &str) -> Cow<'_, str> {
 /// prefix exemption splits a bare comma-OWS list along the exact separators the
 /// lane's own walk crossed, so a leading exempt element cannot hide a later
 /// credential and the splitter can never diverge from the walk.
-#[inline(never)]
+///
 fn list_exempt_element_spans(
     text: &str,
     lists: &BareListSpans,
@@ -4658,11 +4597,18 @@ fn list_exempt_element_spans(
 ) -> Vec<(usize, usize)> {
     let mut nested = Vec::new();
     for list in &lists.spans {
+        debug_assert!(
+            list.start <= list.end
+                && list.end <= text.len()
+                && list.sep_start < list.sep_end
+                && list.sep_end <= lists.separators.len()
+        );
         if allow(list.start, list.end) != AllowMatch::Prefix {
             continue;
         }
         let mut element_start = list.start;
         for &(comma, next) in &lists.separators[list.sep_start..list.sep_end] {
+            debug_assert!(element_start <= comma && comma < next && next <= list.end);
             if let Some(element) = checked_list_element_span(text, (element_start, comma))
                 && !allow(element.0, element.1).is_allowed()
             {
@@ -4820,7 +4766,10 @@ fn strict_comma_ows_list_value(
                     start,
                     StrictCommaMode::CommaOwsList,
                     query_field,
-                    separators.filter(|_| !is_frame_led_bare_value(bytes, after_sep)),
+                    separators.filter(|_| {
+                        !is_frame_led_bare_value(bytes, start)
+                            && !is_frame_led_bare_value(bytes, after_sep)
+                    }),
                 )
             }
         }
@@ -5083,7 +5032,6 @@ fn strict_value_end_scan(
                                                     text,
                                                     next,
                                                     query_field,
-                                                    false,
                                                     separators.as_deref_mut(),
                                                 )
                                                 .0;
@@ -10710,28 +10658,36 @@ mod tests {
                 "Authorization: *** request_id=abc",
             ),
             (
-                "Authorization: CustomScheme k1, k2=v2, secret request_id=abc",
+                "Authorization: CustomScheme k1, k2=v2 request_id=abc",
                 "Authorization: *** request_id=abc",
+            ),
+            (
+                "Authorization: CustomScheme k2=v2, k3=v3 request_id=abc",
+                "Authorization: *** request_id=abc",
+            ),
+            (
+                "Authorization: CustomScheme k1, k2=v2, secret request_id=abc",
+                "Authorization: ***",
             ),
             (
                 "Authorization: CustomScheme k2=v2, secret request_id=abc",
-                "Authorization: *** request_id=abc",
+                "Authorization: ***",
             ),
             (
                 "Authorization: CustomScheme k1, k2=v2, abc== request_id=abc",
-                "Authorization: *** request_id=abc",
+                "Authorization: ***",
             ),
             (
                 "Authorization: CustomScheme k2=v2, abc== request_id=abc",
-                "Authorization: *** request_id=abc",
+                "Authorization: ***",
             ),
             (
                 "Authorization: CustomScheme k2=v2, abc= request_id=abc",
-                "Authorization: *** request_id=abc",
+                "Authorization: ***",
             ),
             (
                 "Authorization: CustomScheme k2=v2, access_token=secret",
-                "Authorization: ***, access_token=secret",
+                "Authorization: ***",
             ),
             ("Authorization: opaque_tok, k2", "Authorization: ***"),
             (
@@ -10916,11 +10872,9 @@ mod tests {
 
     #[test]
     fn auth_headers_strict_param_list_fails_closed_on_malformed_comma_tail() {
-        // After a comma inside an unknown-scheme `#auth-param` list, only clean
-        // stop boundaries and ordinary non-parameter or `token68`-padding
-        // tokens hand back to the outer walk; framing punctuation, escaped
-        // quotes, and non-HWS whitespace fail closed so trailing secrets never
-        // survive.
+        // Any non-parameter element after a comma inside an unknown-scheme
+        // `#auth-param` list fails closed to the bare line/record boundary so
+        // later list elements or secrets never survive.
         for (text, want_strict, want_all) in [
             (
                 "Authorization: CustomScheme id=1, \"ZK9SECRETZK9\"",
@@ -10982,42 +10936,70 @@ mod tests {
                 "Authorization: ***",
                 "Authorization: ***",
             ),
-            // Clean query, anchor, escaped-record, and logfmt boundaries still
-            // survive.
+            (
+                "Authorization: CustomScheme id=1, k2, \"ZK9SECRETZK9\"",
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme id=1, [a, \"ZK9SECRETZK9\"]",
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme id=1, k2; ZK9SECRETZK9",
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme token=x, k2, \"ZK9SECRETZK9\"",
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme k1, id=1, k2, \"ZK9SECRETZK9\"",
+                "Authorization: ***",
+                "Authorization: ***",
+            ),
+            (
+                r"Authorization: CustomScheme id=1, \nZK9SECRETZK9",
+                r"Authorization: ***\nZK9SECRETZK9",
+                r"Authorization: ***\nZK9SECRETZK9",
+            ),
             (
                 "authorization=CustomScheme id=1, &next=1",
-                "authorization=***, &next=1",
-                "authorization=***, &next=1",
+                "authorization=***&next=1",
+                "authorization=***&next=1",
             ),
             (
                 "Authorization: CustomScheme id=1, Cookie: sid=1",
-                "Authorization: ***, Cookie: sid=1",
-                "Authorization: ***, Cookie: ***",
+                "Authorization: ***",
+                "Authorization: ***",
             ),
             (
                 "Authorization: CustomScheme id=1, |Cookie: sid=1",
-                "Authorization: ***, |Cookie: sid=1",
-                "Authorization: ***, |Cookie: ***",
+                "Authorization: ***",
+                "Authorization: ***",
             ),
             (
                 "Authorization: CustomScheme id=1, -----BEGIN RSA PRIVATE KEY-----\nMIIB",
-                "Authorization: ***, -----BEGIN RSA PRIVATE KEY-----\nMIIB",
-                "Authorization: ***, ***",
+                "Authorization: ***\nMIIB",
+                "Authorization: ***\nMIIB",
             ),
             (
                 r"Authorization: CustomScheme id=1, \nNext: val",
-                r"Authorization: ***, \nNext: val",
-                r"Authorization: ***, \nNext: val",
+                r"Authorization: ***\nNext: val",
+                r"Authorization: ***\nNext: val",
             ),
             (
                 "Authorization: CustomScheme k2=v2, secret request_id=abc",
-                "Authorization: *** request_id=abc",
-                "Authorization: *** request_id=abc",
+                "Authorization: ***",
+                "Authorization: ***",
             ),
             (
                 "Authorization: CustomScheme k2=v2, abc== request_id=abc",
-                "Authorization: *** request_id=abc",
-                "Authorization: *** request_id=abc",
+                "Authorization: ***",
+                "Authorization: ***",
             ),
         ] {
             for (rules, want) in [

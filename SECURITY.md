@@ -82,11 +82,18 @@ credential or list survives (`Authorization: opaque_tok, next=1` becomes
 `&` never join an unknown scheme name, so repr-style outer quotes and
 query-`&` boundaries keep working. The known-scheme single-credential
 boundary is itself a breaking change from earlier releases,
-which masked the whole suffix after a known-scheme credential. Under
-`CompiledRedactor`, `allow_prefixes` splits bare comma-OWS list elements on
-`log:api_key_headers` and `log:auth_headers_strict` so each non-exempt
-element is judged separately, while `allow_exact` matches the whole
-candidate atomically. The residual
+which masked the whole suffix after a known-scheme credential. Under `CompiledRedactor`, `allow_exact` matches the whole candidate
+atomically, while `allow_prefixes` splits bare comma-OWS list elements on
+`log:api_key_headers` and `log:auth_headers_strict` only when a prefix matches
+the whole candidate from its start (a prefix that matches only a later element
+fails closed and masks the whole candidate). The leading shape of the value
+decides atomicity: bare-first comma-OWS lists split so each non-exempt element
+is judged separately (including mixed lists such as
+`CustomScheme public-a, token=secret`), whereas quoted values, frame-led bare
+values, and leading `#auth-param` lists such as
+`CustomScheme public-a=1, secret-b=2` stay one atomic candidate, exempting
+whole when matched (including via a quote-containing prefix like
+`CustomScheme "public-`) and masking whole otherwise. The residual
 class is disclosed in `docs/api.md`: a second word after a resolved credential
 (`Authorization: Bearer secret1 secret2`), an already-masked or correlation
 token suffix (`Authorization: Bearer *** secretmaterial`,
