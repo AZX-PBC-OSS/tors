@@ -12743,9 +12743,12 @@ so verified two-column gutters (down to the 9 pt corridor floor) and titles
 split across runs read cleanly without interleaving, and a right-aligned value
 stays on the line of the entry it belongs to. A page declared `/Rotate 90|180|270`
 and a run at a cardinal content angle read in their own upright frame: the gutter
-is always render-space x (a half-turned page's gutter is mirrored into render x
-and its two column counts swap sides, and a sideways page reads as one flow),
-stacked blocks are read band by band, a wrapped
+is always render-space x (a half-turned reading frame's gutter is mirrored into
+render x and its two column counts swap sides, text whose reading frame is a
+quarter turn (`90`/`270`) from the display reads as one flow with
+`column_count == 1` and `gutter = None`, and a `/Rotate 90|270` page whose
+content is turned to match reads upright in display space and supports two
+columns with a render-x gutter), stacked blocks are read band by band, a wrapped
 table cell is rebuilt into the record it belongs to with its soft wraps carried into
 the line, and a disjoint rotated frame (an upright folio, a sideways margin stamp)
 reads as its own block: one strictly above the body reads before it, a margin
@@ -12766,7 +12769,8 @@ layout cannot be
 determined (a page rotation that is not a quarter turn, a non-cardinal, mirrored,
 or vertically written body run, overlapping orientation frames or more than one
 substantial orientation frame, a sideways two-column flow, a dense multi-column
-prose grid, a table wider than sixteen columns, an ambiguous wrapped alignment,
+prose grid, a table wider than sixteen columns, a multi-column block that no
+table rule verifies, an ambiguous wrapped alignment,
 degenerate geometry, below the evidence floor, sub-floor or ambiguous gutters,
 or blank/scanned)
 declines (`columns is None`)
@@ -14232,29 +14236,33 @@ frozen pyclass exposed directly; `==` is structural across all six fields). It i
 a page rotation that is not a quarter turn, a non-cardinal, mirrored, or
 vertically written body run, overlapping orientation frames or more than one
 substantial orientation frame, a sideways two-column flow, sub-floor or ambiguous
-gutters, a dense multi-column prose grid, a table wider than sixteen columns, an
-ambiguous wrapped alignment, a degenerate or below-evidence-floor
-page, and every non-PDF `page_layout` row. A page declared `/Rotate 90|180|270`
-and a run at a cardinal content angle read in their own upright frame, so
-`gutter` is always render-space x: a half-turned page's gutter is mirrored into
-render x and its two column counts swap sides, and a sideways page reads as one
-flow (`column_count = 1`, no gutter).
+gutters, a dense multi-column prose grid, a table wider than sixteen columns, a
+multi-column block that no table rule verifies, an ambiguous wrapped alignment, a
+degenerate or below-evidence-floor page, and every non-PDF `page_layout` row. A
+page declared `/Rotate 90|180|270` and a run at a cardinal content angle read in
+their own upright frame, so `gutter` is always render-space x: a half-turned
+reading frame's gutter is mirrored into render x and its two column counts swap
+sides, text whose reading frame is a quarter turn (`90`/`270`) from the display
+reads as one flow (`column_count == 1`, `gutter = None`), and a `/Rotate 90|270`
+page whose content is turned to match reads upright in display space and supports
+two columns with a render-x gutter.
 Attributes:
 
-- `column_count: int` — the number of text flows: `1` or `2` in this version.
-- `gutter: tuple[float, float] | None` — the gutter corridor `(x0, x1)` in
+- `column_count: int`: the number of text flows: `1` or `2` in this version.
+- `gutter: tuple[float, float] | None`: the gutter corridor `(x0, x1)` in
   render-space points; `None` exactly when `column_count == 1`.
-- `left_line_count: int` — the body rows of a single-column page (including any
-  full-width heading or banner rows, and the rows of any minor orientation
-  frame), or the render-left rows of a two-column page.
-- `right_line_count: int` — `0` on a single-column page, or the render-right
-  rows of a two-column page. On a half-turned page the reading-left column is
+- `left_line_count: int`: the emitted visual lines of a single-column page
+  (including any full-width heading or banner lines, rebuilt table record lines,
+  and the lines of any minor orientation frame), or the render-left lines of a
+  two-column page.
+- `right_line_count: int`: `0` on a single-column page, or the render-right
+  lines of a two-column page. On a half-turned page the reading-left column is
   the render-right one, so the two counts are swapped while the reading order
   still emits the reading-left column first.
-- `vertical_overlap_ratio: float | None` — how far the two columns' vertical
+- `vertical_overlap_ratio: float | None`: how far the two columns' vertical
   extents overlap, clamped to `[0.0, 1.0]`; `None` exactly when
   `column_count == 1`.
-- `crossing_ratio: float | None` — the share of the page's alphabetic scalars
+- `crossing_ratio: float | None`: the share of the page's alphabetic scalars
   outside the two body flows, including crossing rows, table bands, and minor
   orientation frames, `[0.0, 1.0]`; `None` exactly when `column_count == 1`.
 

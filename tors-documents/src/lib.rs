@@ -341,13 +341,16 @@ pub fn pdf_classify(
 /// vertically written body run, overlapping orientation frames or more than
 /// one substantial orientation frame, a sideways two-column flow, sub-floor or
 /// ambiguous gutters, a dense multi-column prose grid, a table wider than
-/// sixteen columns, an ambiguous wrapped alignment, non-finite or degenerate
-/// geometry, or a page below the evidence floor) and on every non-PDF row. A
-/// page declared `/Rotate 90|180|270` and a run at a cardinal content angle
-/// read in their own upright frame, so `gutter` is always render-space x: a
-/// half-turned page's gutter is mirrored into render x and its two column
-/// counts swap sides, and a sideways page reads as one flow (`column_count`
-/// 1, no gutter) instead of publishing a corridor along the wrong axis.
+/// sixteen columns, a multi-column block that no table rule verifies, an
+/// ambiguous wrapped alignment, non-finite or degenerate geometry, or a page
+/// below the evidence floor) and on every non-PDF row. A page declared
+/// `/Rotate 90|180|270` and a run at a cardinal content angle read in their
+/// own upright frame, so `gutter` is always render-space x: a half-turned
+/// reading frame's gutter is mirrored into render x and its two column counts
+/// swap sides, text whose reading frame is a quarter turn (`90`/`270`) from
+/// the display reads as one flow (`column_count == 1`, `gutter = None`), and
+/// a `/Rotate 90|270` page whose content is turned to match reads upright in
+/// display space and supports two columns with a render-x gutter.
 ///
 /// Frozen read-only pyclass; `==` is structural across all six fields.
 #[pyclass(frozen, module = "_tors_documents")]
@@ -370,9 +373,10 @@ impl ColumnLayout {
         self.inner.gutter
     }
 
-    /// The body rows of a single-column page (including any full-width
-    /// heading or banner rows, and the rows of any minor orientation frame),
-    /// or the render-left rows of a two-column page.
+    /// The emitted visual lines of a single-column page (including any
+    /// full-width heading or banner lines, rebuilt table record lines, and the
+    /// lines of any minor orientation frame), or the render-left lines of a
+    /// two-column page.
     #[getter]
     fn left_line_count(&self) -> usize {
         self.inner.left_line_count
@@ -748,26 +752,30 @@ impl PdfClassification {
 /// breaks, so verified two-column gutters (down to the 9 pt corridor floor)
 /// and titles split across runs read cleanly without interleaving. A page
 /// declared `/Rotate 90|180|270` and a run at a cardinal content angle read
-/// in their own upright frame (a half-turned page's gutter is mirrored into
-/// render x and its two column counts swap sides; a sideways page reads as one
-/// flow), stacked blocks are read band by band, a wrapped table cell is rebuilt into
-/// the record it belongs to with its soft wraps carried into the line, and a
-/// disjoint rotated frame (an upright folio, a sideways margin stamp) reads
-/// as its own block: one strictly above the body reads before it, a margin
-/// stamp or a folio below after it. `"paragraphs"` is
-/// that reading order plus canonical paragraph restoration: heading blocks,
-/// list items and their continuations, indented first lines, and short lines
-/// that wrapped early become blank-line-separated blocks, while lines of a
-/// rebuilt table record keep the record breaks visual mode chose and take no
-/// prose rules. Both ordered modes
-/// decline to `"raw"` byte for byte on a page whose layout cannot be
-/// determined (a non-quarter-turn page rotation, a non-cardinal, mirrored, or
-/// vertically written body run, overlapping orientation frames or more than
-/// one substantial orientation frame, a sideways two-column flow, sub-floor or
+/// in their own upright frame (a half-turned reading frame's gutter is
+/// mirrored into render x and its two column counts swap sides; text whose
+/// reading frame is a quarter turn (`90`/`270`) from the display reads as one
+/// flow with `column_count == 1` and `gutter = None`, while a `/Rotate 90|270`
+/// page whose content is turned to match reads upright in display space and
+/// supports two columns with a render-x gutter), stacked blocks are read band
+/// by band, a wrapped table cell is rebuilt into the record it belongs to with
+/// its soft wraps carried into the line, and a disjoint rotated frame (an
+/// upright folio, a sideways margin stamp) reads as its own block: one
+/// strictly above the body reads before it, a margin stamp or a folio below
+/// after it. `"paragraphs"` is that reading order plus canonical paragraph
+/// restoration: heading blocks, list items and their continuations, indented
+/// first lines, and short lines that wrapped early become blank-line-separated
+/// blocks, while lines of a rebuilt table record keep the record breaks visual
+/// mode chose and take no prose rules. Both ordered modes decline to `"raw"`
+/// byte for byte on a page whose layout cannot be determined (a
+/// non-quarter-turn page rotation, a non-cardinal, mirrored, or vertically
+/// written body run, overlapping orientation frames or more than one
+/// substantial orientation frame, a sideways two-column flow, sub-floor or
 /// ambiguous gutters, a dense multi-column prose grid, a table wider than
-/// sixteen columns, an ambiguous wrapped alignment, non-finite or degenerate
-/// geometry, or a page below the evidence floor), and no `/Link`
-/// action or URI is ever read into the text. A
+/// sixteen columns, a multi-column block that no table rule verifies, an
+/// ambiguous wrapped alignment, non-finite or degenerate geometry, or a page
+/// below the evidence floor), and no `/Link` action or URI is ever read into
+/// the text. A
 /// non-`str` value is a `TypeError` and a string outside the vocabulary a
 /// `ValueError`, both naming `layout`, raised under the GIL before any file
 /// is read or decrypted.

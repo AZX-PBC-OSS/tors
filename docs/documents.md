@@ -257,8 +257,12 @@ The rules in brief:
   breaks, so a tight gutter or a title split across runs cannot interleave
   two columns; a page declared `/Rotate 90|180|270` and a run at a cardinal
   content angle read in their own upright frame (the gutter is always
-  render-space x, a half-turned page's gutter is mirrored into render x and
-  its two column counts swap sides, and a sideways page reads as one flow);
+  render-space x: a half-turned reading frame's gutter is mirrored into render
+  x and its two column counts swap sides, text whose reading frame is a quarter
+  turn (`90`/`270`) from the display reads as one flow with
+  `column_count == 1` and `gutter = None`, and a `/Rotate 90|270` page whose
+  content is turned to match reads upright in display space and supports two
+  columns with a render-x gutter);
   stacked blocks are read band by band, a
   wrapped table cell is rebuilt into the record it belongs to with its soft
   wraps carried into the line; and a disjoint rotated frame (an upright
@@ -885,13 +889,16 @@ What the detector reads, and what it declines, on the PDF rows it serves:
 - **Rotated pages and runs.** A page declared `/Rotate 90|180|270` and a run
   at a cardinal content angle (`0`, `90`, `180`, `270` degrees, snapped within
   half a degree) are read in the run's own upright frame, not declined. The
-  `gutter` is always render-space x: on a half-turned (`180`) page the
+  `gutter` is always render-space x: on a half-turned (`180`) reading frame the
   two-column gutter is mirrored into render x and `left_line_count` /
   `right_line_count` swap sides so they keep their render-left / render-right
   meaning, while the reading order still emits the reading-left column first.
-  A sideways (`90`/`270`) page reads as one flow (`column_count = 1`,
-  `gutter = None`), tables included; a sideways two-column prose flow declines
-  rather than publishing a corridor along the wrong axis.
+  Text whose reading frame is a quarter turn (`90`/`270`) from the display
+  reads as one flow (`column_count == 1`, `gutter = None`), tables included,
+  while sideways two-column prose declines rather than publishing a corridor
+  along the wrong axis. A `/Rotate 90|270` page whose content is turned to
+  match reads upright in display space and supports two columns with a render-x
+  gutter.
 - **Disjoint rotated frames.** A minor orientation frame beside the page's
   body (a folio strictly above or below it, a sideways margin stamp strictly
   left or right of it) reads as its own block in display order: a frame
@@ -906,17 +913,20 @@ What the detector reads, and what it declines, on the PDF rows it serves:
   wraps onto several lines is rebuilt into the record it belongs to and
   rendered with its soft wraps in the line, in both `layout="visual"` and
   `layout="paragraphs"` (where a table record's lines keep the record breaks
-  visual mode chose and take none of the prose rules).
+  visual mode chose and take none of the prose rules). On single-column pages,
+  `ColumnLayout.left_line_count` counts emitted visual lines (including
+  full-width headings, banner lines, rebuilt table record lines, and any minor
+  orientation frame).
 - **Fail-closed declines.** `None` also answers: a page rotation that is not
-  a quarter turn; a non-furniture run at a non-cardinal angle, mirrored, or
-  vertically written; non-finite or degenerate geometry; a page below the
-  evidence floor; a dense multi-column prose grid; a row of more than
-  sixteen coarse columns; and a wrapped table whose alignment evidence is
-  ambiguous. Every decline falls back to `"raw"` byte for byte in the
-  ordered text modes, and `columns`/`visual_order` answer `None` together.
-  The public schemas are unchanged: six `ColumnLayout` fields, eight
-  `PageLayout` fields, and the `TextSpan.bbox` flattened-box warning above
-  still applies exactly as written.
+  a quarter turn; a non-cardinal, mirrored, or vertically written non-furniture
+  run; non-finite or degenerate geometry; a page below the evidence floor; a
+  dense multi-column prose grid; a table wider than sixteen columns; a
+  multi-column block that no table rule verifies; and a wrapped table whose
+  alignment evidence is ambiguous. Every decline falls back to `"raw"` byte
+  for byte in the ordered text modes, and `columns`/`visual_order` answer
+  `None` together. The public schemas are unchanged: six `ColumnLayout`
+  fields, eight `PageLayout` fields, and the `TextSpan.bbox` flattened-box
+  warning above still applies exactly as written.
 
 The office-row caveat, resolved at the entry level: an office unit's
 entry is its declared geometry with EMPTY `spans`/`lines`/`images` — the

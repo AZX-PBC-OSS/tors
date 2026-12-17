@@ -93,7 +93,7 @@ class NeedsOcrError(ValueError):
     page_count: int
 
 class ColumnLayout:
-    """One page's structural column evidence — the text flows the page's
+    """One page's structural column evidence: the text flows the page's
     geometry shows, reported on both ``PageClassification.columns`` and
     ``PageLayout.columns`` (the native frozen pyclass exposed directly; ``==``
     is structural across all six fields). ``None``, never an instance, wherever
@@ -101,14 +101,17 @@ class ColumnLayout:
     quarter turn, a non-cardinal, mirrored, or vertically written body run,
     overlapping orientation frames or more than one substantial orientation
     frame, a sideways two-column flow, sub-floor or ambiguous gutters, a dense
-    multi-column prose grid, a table wider than sixteen columns, an ambiguous
-    wrapped alignment, non-finite or degenerate geometry, a page below the
-    evidence floor, and every non-PDF ``page_layout`` row. A page declared
-    ``/Rotate 90|180|270`` and a run at a cardinal content angle read in their
-    own upright frame, so ``gutter`` is always render-space x: a half-turned
-    page's gutter is mirrored into render x and its two column counts swap
-    sides, and a sideways page reads as one flow (``column_count == 1``, no
-    gutter)."""
+    multi-column prose grid, a table wider than sixteen columns, a multi-column
+    block that no table rule verifies, an ambiguous wrapped alignment,
+    non-finite or degenerate geometry, a page below the evidence floor, and
+    every non-PDF ``page_layout`` row. A page declared ``/Rotate 90|180|270``
+    and a run at a cardinal content angle read in their own upright frame, so
+    ``gutter`` is always render-space x: a half-turned reading frame's gutter
+    is mirrored into render x and its two column counts swap sides, text whose
+    reading frame is a quarter turn (``90``/``270``) from the display reads as
+    one flow (``column_count == 1``, ``gutter = None``), and a
+    ``/Rotate 90|270`` page whose content is turned to match reads upright in
+    display space and supports two columns with a render-x gutter."""
     @property
     def column_count(self) -> int:
         """The number of text flows: ``1`` or ``2`` in this version."""
@@ -118,9 +121,10 @@ class ColumnLayout:
         exactly when ``column_count == 1``."""
     @property
     def left_line_count(self) -> int:
-        """The body rows of a single-column page (including any full-width
-        heading or banner rows, and the rows of any minor orientation frame),
-        or the render-left rows of a two-column page."""
+        """The emitted visual lines of a single-column page (including any
+        full-width heading or banner lines, rebuilt table record lines, and the
+        lines of any minor orientation frame), or the render-left lines of a
+        two-column page."""
     @property
     def right_line_count(self) -> int:
         """``0`` on a single-column page, or the render-right rows of a

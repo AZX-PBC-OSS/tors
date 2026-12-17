@@ -237,19 +237,23 @@ pub enum PdfTextLayout {
     /// 9 pt corridor floor) and multi-span titles read cleanly without
     /// interleaving. A page declared `/Rotate 90|180|270` and a run at a
     /// cardinal content angle read in their own upright frame: the gutter is
-    /// always render-space x (a half-turned page's gutter is mirrored into
-    /// render x and its two column counts swap sides), a sideways page reads as
-    /// one flow, and a page of stacked blocks is read band by band with a
-    /// wrapped table cell rebuilt into the record it belongs to, its soft wraps
-    /// carried into the line. A disjoint rotated
-    /// frame (an upright folio, a sideways margin stamp) reads as its own
-    /// block: one strictly above the body reads before it, a margin stamp or
-    /// a folio below after it. A page whose layout the detector cannot determine (a
-    /// page rotation that is not a quarter turn, a non-cardinal, mirrored, or
-    /// vertically written body run, overlapping orientation frames or more than
-    /// one substantial orientation frame, a sideways two-column flow, sub-floor
-    /// or ambiguous gutters, a dense multi-column prose grid, a table wider than
-    /// sixteen columns, non-finite or degenerate geometry, a page below the
+    /// always render-space x (a half-turned reading frame's gutter is mirrored
+    /// into render x and its two column counts swap sides; text whose reading
+    /// frame is a quarter turn (`90`/`270`) from the display reads as one flow
+    /// with `column_count == 1` and `gutter = None`, while a `/Rotate 90|270`
+    /// page whose content is turned to match reads upright in display space and
+    /// supports two columns with a render-x gutter), and a page of stacked
+    /// blocks is read band by band with a wrapped table cell rebuilt into the
+    /// record it belongs to, its soft wraps carried into the line. A disjoint
+    /// rotated frame (an upright folio, a sideways margin stamp) reads as its
+    /// own block: one strictly above the body reads before it, a margin stamp
+    /// or a folio below after it. A page whose layout the detector cannot
+    /// determine (a page rotation that is not a quarter turn, a non-cardinal,
+    /// mirrored, or vertically written body run, overlapping orientation frames
+    /// or more than one substantial orientation frame, a sideways two-column
+    /// flow, sub-floor or ambiguous gutters, a dense multi-column prose grid, a
+    /// table wider than sixteen columns, a multi-column block that no table
+    /// rule verifies, non-finite or degenerate geometry, a page below the
     /// evidence floor, or an ambiguous wrapped alignment) declines and falls
     /// back to [`Raw`](Self::Raw) byte-for-byte rather than guessing, and no
     /// `/Link` action or URI is ever read or rendered into the text.
