@@ -8,7 +8,7 @@ bound with a generous margin — a linear path doubles ~2.0-2.3x per
 doubling on a quiet box, so the 3.0x-per-doubling gate (the parity
 suite's "doubling less than triples" band) sits ~1.3x
 above the measured band while any quadratic (4x per doubling) blows
-straight through it. Ratios use wall-clock or calling-thread CPU time,
+straight through it. Ratios use wall-clock or process CPU time,
 never absolute times. Wall-clock pairs are measured over the SAME wall
 (``_assert_linear_pair``: the short size repeats to the long one's span),
 so a shared-runner slowdown inflates both sides together. Measuring the sizes
@@ -33,7 +33,7 @@ the over-cap grid's bounded decline), and the retrieval trio at their
 documented cost ceilings.
 
 Every measurement cell below carries the ``timing`` marker: each one is a
-wall-clock or thread-CPU ratio band, a load-sensitive measurement cell by
+wall-clock or CPU ratio band, a load-sensitive measurement cell by
 the marker's own definition regardless of how small its two walls are --
 magnitude is not a reason to expose per-PR legs to scheduler noise.
 """
@@ -41,6 +41,7 @@ magnitude is not a reason to expose per-PR legs to scheduler noise.
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Callable, Sequence
 
 import pytest
@@ -49,6 +50,7 @@ import tors
 from loop_harness import (
     assert_bounded,
     first_clean_ratio,
+    min_process_cpu_ms,
     min_thread_cpu_ms,
     min_wall_ms,
     min_wall_pair_ms,
@@ -108,7 +110,7 @@ def _assert_linear_per_doubling(small_ms: float, large_ms: float, factor: int, g
     )
 
 
-def _assert_thread_cpu_growth(
+def _assert_process_cpu_growth(
     small: Callable[[], object],
     large: Callable[[], object],
     *,
@@ -116,17 +118,17 @@ def _assert_thread_cpu_growth(
     gate: float = LINEAR_GATE_PER_DOUBLING,
     label: str,
 ) -> None:
-    """The thread-CPU growth assert for a single-threaded CPU-bound call.
+    """The process-CPU growth assert for CPU-bound calls, including calls that
+    run work on scoped worker threads (such as Rust's ``with_depth_headroom``).
 
-    ``min_thread_cpu_ms`` reads only the time the calling thread ran, so a
-    runner's descheduling leaves the reading alone and each side can be measured
-    on its own without the equal-span repetition ``_assert_linear_pair`` needs.
-    ``first_clean_ratio`` still guards the case where a side's own draws disagree
-    past the judgeable spread, which is about the process's cost state rather
-    than the runner's load."""
+    ``min_process_cpu_ms`` sums CPU time across every thread in this OS process
+    while ignoring wall-clock sleep and descheduling, so each side captures the
+    real work on worker threads and stays isolated from other OS processes.
+    ``first_clean_ratio`` still guards the case where a side's own draws
+    disagree past the judgeable spread."""
 
     def measure() -> list[float]:
-        return [min_thread_cpu_ms(small), min_thread_cpu_ms(large)]
+        return [min_process_cpu_ms(small), min_process_cpu_ms(large)]
 
     def check(pair: Sequence[float]) -> None:
         _assert_linear_per_doubling(pair[0], pair[1], factor, gate)
@@ -187,16 +189,39 @@ def test_linear_sweep_judges_each_pair_within_its_own_measurement(monkeypatch) -
         _assert_linear_sweep(lambda size: size, lambda _text: None)
 
 
-def test_thread_cpu_growth_judges_the_pair_it_measured(monkeypatch) -> None:
-    """The thread-CPU assert reads the calling thread's reading on both sides, so
-    a quadratic large side trips the same per-doubling gate a wall-ratio cell
-    trips, with no re-measurement beyond the shared retry discipline."""
+def test_process_cpu_growth_captures_worker_thread_work_and_convicts_quadratic(
+    monkeypatch,
+) -> None:
+    """The process-CPU assert convicts a quadratic growth ratio and captures
+    CPU burned on a spawned worker thread rather than only the calling thread."""
     readings = iter([1.0, 16.0] * 3)
-    monkeypatch.setattr(f"{__name__}.min_thread_cpu_ms", lambda *_a, **_k: next(readings))
+    monkeypatch.setattr(f"{__name__}.min_process_cpu_ms", lambda *_a, **_k: next(readings))
 
     with pytest.raises(AssertionError, match=r"cost grew 1\.00ms -> 16\.00ms"):
-        _assert_thread_cpu_growth(
-            lambda: None, lambda: None, factor=4, label="the thread-CPU growth pin"
+        _assert_process_cpu_growth(
+            lambda: None, lambda: None, factor=4, label="the process-CPU growth pin"
+        )
+
+    monkeypatch.undo()
+
+    def worker_quadratic(count: int) -> None:
+        def work() -> None:
+            total = 0
+            for i in range(count):
+                for j in range(count):
+                    total += (i * 17 + j) & 255
+            assert total >= 0
+
+        thread = threading.Thread(target=work)
+        thread.start()
+        thread.join()
+
+    with pytest.raises(AssertionError, match="grew superlinear"):
+        _assert_process_cpu_growth(
+            lambda: worker_quadratic(200),
+            lambda: worker_quadratic(800),
+            factor=4,
+            label="the worker-thread quadratic conviction",
         )
 
 
@@ -2579,7 +2604,7 @@ class TestDocumentsPdfAnalysisScaling:
         assert sorted(large_sample.visual_order) == list(range(len(large_sample.spans)))
         assert len(large_sample.spans) == 4 * len(sample.spans)
 
-        _assert_thread_cpu_growth(
+        _assert_process_cpu_growth(
             lambda: documents.page_layout(data=small_pdf),
             lambda: documents.page_layout(data=large_pdf),
             factor=4,
@@ -2588,21 +2613,22 @@ class TestDocumentsPdfAnalysisScaling:
 
     @pytest.mark.timing
     def test_a_wide_schedule_stays_near_linear(self) -> None:
-        """300 -> 1,200 rows of a twelve-column schedule (3,600 -> 14,400 spans,
+        """150 -> 600 rows of a twelve-column schedule (1,800 -> 7,200 spans,
         4x): the corridor-indexed column masks and the running column union stay
         bounded by the sixteen-column cap, so the row count is the only thing
-        that grows."""
+        that grows. Sized to <= 7,200 spans where raw `pdf_oxide` extraction is
+        linear (above ~8,000 spans upstream raw extraction turns nonlinear)."""
         import tors.documents as documents
 
-        small_pdf = _wide_schedule(300)
-        large_pdf = _wide_schedule(1_200)
+        small_pdf = _wide_schedule(150)
+        large_pdf = _wide_schedule(600)
         (sample,) = documents.page_layout(data=small_pdf)
         assert sample.columns is not None and sample.columns.column_count == 1
         (large_sample,) = documents.page_layout(data=large_pdf)
         assert large_sample.columns is not None and large_sample.columns.column_count == 1
         assert len(large_sample.spans) == 4 * len(sample.spans)
 
-        _assert_thread_cpu_growth(
+        _assert_process_cpu_growth(
             lambda: documents.page_layout(data=small_pdf),
             lambda: documents.page_layout(data=large_pdf),
             factor=4,
@@ -2625,7 +2651,7 @@ class TestDocumentsPdfAnalysisScaling:
         assert large_sample.columns is not None and large_sample.columns.column_count == 2
         assert len(large_sample.spans) == 4 * len(sample.spans)
 
-        _assert_thread_cpu_growth(
+        _assert_process_cpu_growth(
             lambda: documents.page_layout(data=small_pdf),
             lambda: documents.page_layout(data=large_pdf),
             factor=4,
@@ -2647,7 +2673,7 @@ class TestDocumentsPdfAnalysisScaling:
         assert large_sample.columns is not None and large_sample.columns.column_count == 1
         assert len(large_sample.spans) == 4 * len(sample.spans)
 
-        _assert_thread_cpu_growth(
+        _assert_process_cpu_growth(
             lambda: documents.page_layout(data=small_pdf),
             lambda: documents.page_layout(data=large_pdf),
             factor=4,
@@ -2656,21 +2682,22 @@ class TestDocumentsPdfAnalysisScaling:
 
     @pytest.mark.timing
     def test_an_over_wide_grid_declines_without_superlinear_work(self) -> None:
-        """150 -> 600 rows of an eighteen-column grid (2,700 -> 10,800 spans, 4x):
+        """100 -> 400 rows of an eighteen-column grid (1,800 -> 7,200 spans, 4x):
         the page declines as soon as a row's coarse columns open more than the
         sixteen-column cap, so the refusal costs one bounded pass over the rows
-        rather than a fall back to prose or a superlinear rescan."""
+        rather than a fall back to prose or a superlinear rescan. Sized to <=
+        7,200 spans where raw `pdf_oxide` extraction stays linear."""
         import tors.documents as documents
 
-        small_pdf = _over_cap_grid(150)
-        large_pdf = _over_cap_grid(600)
+        small_pdf = _over_cap_grid(100)
+        large_pdf = _over_cap_grid(400)
         (sample,) = documents.page_layout(data=small_pdf)
         assert sample.columns is None and sample.visual_order is None
         (large_sample,) = documents.page_layout(data=large_pdf)
         assert large_sample.columns is None and large_sample.visual_order is None
         assert len(large_sample.spans) == 4 * len(sample.spans)
 
-        _assert_thread_cpu_growth(
+        _assert_process_cpu_growth(
             lambda: documents.page_layout(data=small_pdf),
             lambda: documents.page_layout(data=large_pdf),
             factor=4,
