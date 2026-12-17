@@ -6287,6 +6287,30 @@ REDACTOR_RULE_PARITY = json.loads(
     (Path(__file__).parent / "redactor_rule_parity.json").read_text(encoding="utf-8")
 )
 
+# The redactor-level options a parity case may carry. Every surface reads the
+# same spec keys, so a case that configures one exercises it everywhere.
+_REDACTOR_PARITY_OPTIONS = (
+    "max_rounds",
+    "max_spans",
+    "max_input_chars",
+    "on_limit_exceeded",
+    "overflow_replacement",
+    "default_replace",
+)
+
+
+def _redactor_parity_options(case: dict) -> dict:
+    return {key: case[key] for key in _REDACTOR_PARITY_OPTIONS if key in case}
+
+
+def _assert_parity_scan_refusal(
+    calls: list[Callable[[], object]], expected_kind: str, name: str
+) -> None:
+    for call in calls:
+        with pytest.raises(ValueError) as refused:
+            call()
+        assert getattr(refused.value, "kind", None) == expected_kind, name
+
 
 @pytest.mark.parametrize("mode", _FOLD_MODES)
 def test_matched_labels_folded_agrees_for_every_namespace_preset(mode: str) -> None:
@@ -6317,10 +6341,37 @@ def test_matched_labels_folded_agrees_for_every_namespace_preset(mode: str) -> N
 
 @pytest.mark.parametrize("case", REDACTOR_RULE_PARITY["cases"], ids=lambda case: case["name"])
 def test_rules_match_the_cross_surface_parity_matrix(case: dict) -> None:
-    redactor = tors.CompiledRedactor(case["rules"])
+    redactor = tors.CompiledRedactor(case["rules"], **_redactor_parity_options(case))
     text = case["text"]
+    mode = case.get("fold_mode", "ascii_printable")
+    if "runtime_error" in case:
+        _assert_parity_scan_refusal(
+            [
+                lambda: redactor.scrub(text),
+                lambda: redactor.scrub_folded(text, mode=mode),
+                lambda: redactor.scrub_report(text),
+                lambda: redactor.find_spans(text),
+                lambda: redactor.find_spans_folded(text, mode=mode),
+            ],
+            case["runtime_error"],
+            case["name"],
+        )
+        return
     scrubbed = redactor.scrub(text)
     assert scrubbed == case["scrub"], case["name"]
+    if "report_error" in case:
+        if "scrub_folded" in case:
+            assert redactor.scrub_folded(text, mode=mode) == case["scrub_folded"], case["name"]
+        _assert_parity_scan_refusal(
+            [
+                lambda: redactor.scrub_report(text),
+                lambda: redactor.find_spans(text),
+                lambda: redactor.find_spans_folded(text, mode=mode),
+            ],
+            case["report_error"],
+            case["name"],
+        )
+        return
     # A combined case carries the wider scan expectations; each one is asserted
     # when present, so a surface that wires only the plain scrub cannot pass
     # the document.
@@ -6336,7 +6387,6 @@ def test_rules_match_the_cross_surface_parity_matrix(case: dict) -> None:
         assert report["counts"] == case["report_counts"], case["name"]
         assert report["spans"] == case["spans"], case["name"]
     if "scrub_folded" in case:
-        mode = case["fold_mode"]
         folded = redactor.scrub_folded(text, mode=mode)
         assert folded == case["scrub_folded"], case["name"]
         assert redactor.contains_folded(text, mode=mode) is case["contains_folded"], case["name"]
@@ -6357,7 +6407,7 @@ def test_rules_refuse_the_cross_surface_parity_matrix(case: dict) -> None:
     # field (`null` where a boolean belongs) is the direct mapping schema's
     # `TypeError`, every content refusal is its `ValueError`.
     with pytest.raises((TypeError, ValueError)):
-        tors.CompiledRedactor(case["rules"])
+        tors.CompiledRedactor(case["rules"], **_redactor_parity_options(case))
 
 
 @pytest.mark.parametrize(

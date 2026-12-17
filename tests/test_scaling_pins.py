@@ -2417,6 +2417,79 @@ class TestCompiledRedactorScaling:
         )
 
 
+class TestCompiledRedactorUrlScaling:
+    """The zero-regex URL rule over the adversarial shapes its scanner's
+    linearity contract names. Each shape is a spelling a careless scanner
+    rescans from every candidate; the cell measures the same equal-span growth
+    ratio the other redactor sweeps use. A 1 -> 2 MiB pair is enough because a
+    per-candidate rescan is quadratic: it grows about four times per doubling
+    where a linear path grows about two."""
+
+    @pytest.mark.timing
+    def test_malformed_nested_authority_flood_stays_linear(self) -> None:
+        """A URL candidate whose authority ends at prose punctuation, repeated
+        across the text. Every rejected authority interval must stay disjoint
+        from the next candidate's."""
+        redactor = tors.CompiledRedactor([tors.Rule.url("link")])
+        assert redactor.scrub("http://a,") == "***,"
+        _assert_linear_sweep(
+            lambda size: _sized("http://a,", size),
+            redactor.scrub,
+            sizes=(1, 2),
+        )
+
+    @pytest.mark.timing
+    def test_nested_anchor_flood_stays_linear(self) -> None:
+        """`a://` repeated: each anchor's scheme is unconfigured, so the walk
+        advances one byte past it and can never rescan the run."""
+        redactor = tors.CompiledRedactor([tors.Rule.url("link")])
+        assert redactor.scrub("a://") == "a://"
+        _assert_linear_sweep(
+            lambda size: _sized("a://", size),
+            redactor.scrub,
+            sizes=(1, 2),
+        )
+
+    @pytest.mark.timing
+    def test_percent_flood_in_one_url_stays_linear(self) -> None:
+        """A single URL whose path is a percent flood: the component scan reads
+        each byte once and the stray `%` keeps the whole token fail-closed."""
+        redactor = tors.CompiledRedactor([tors.Rule.url("link")])
+
+        def text(size: int) -> str:
+            return "https://a.test/" + "%" * max(1, size)
+
+        assert redactor.scrub(text(8)) == "***"
+        _assert_linear_sweep(text, redactor.scrub, sizes=(1, 2))
+
+    @pytest.mark.timing
+    def test_unclosed_ipv6_literal_stays_linear(self) -> None:
+        """An unclosed `[` stops at the first byte an IPv6 spelling cannot
+        hold, so each rejected literal walks only its own bytes rather than the
+        rest of the text."""
+        redactor = tors.CompiledRedactor([tors.Rule.url("link")])
+        assert redactor.scrub("https://[a: ") == "https://[a: "
+        _assert_linear_sweep(
+            lambda size: _sized("https://[a: ", size),
+            redactor.scrub,
+            sizes=(1, 2),
+        )
+
+    @pytest.mark.timing
+    def test_near_miss_scheme_flood_stays_linear(self) -> None:
+        """Scheme runs at the scanner's 64-byte bound that name nothing: each
+        backward walk is bounded, and an unconfigured run consumes no later
+        anchor."""
+        redactor = tors.CompiledRedactor([tors.Rule.url("link")])
+        unit = "a" * 64 + "://x "
+        assert redactor.scrub(unit) == unit
+        _assert_linear_sweep(
+            lambda size: _sized(unit, size),
+            redactor.scrub,
+            sizes=(1, 2),
+        )
+
+
 class TestFoldScaling:
     @pytest.mark.timing
     def test_nfkc_fold_with_offsets_stays_linear(self) -> None:

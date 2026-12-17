@@ -762,7 +762,7 @@ export interface UrlRuleOptions extends RuleAllowlistOptions {
   readonly schemes?: readonly string[];
   /**
    * Hosts whose URL tokens stay in the clear. An exact hostname (case-insensitive,
-   * trailing FQDN dots normalized), an IPv4 or IPv6 address compared by address value,
+   * one optional trailing FQDN dot normalized), an IPv4 or IPv6 address compared by address value,
    * or a leading `*.domain` wildcard matching one or more subdomain labels and never
    * the bare domain. Absent means no exemptions; an explicit `null` is refused.
    */

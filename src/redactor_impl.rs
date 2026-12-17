@@ -10411,6 +10411,18 @@ mod tests {
     }
 
     #[test]
+    fn folded_only_growth_can_refuse_while_the_raw_lane_is_converged() {
+        let redactor = with_rounds(vec![rewrite("double", 0, "ab", "abab")], 2);
+        let text = "a\u{200b}b";
+
+        assert_eq!(scrub(&redactor, text), text);
+        let error = redactor
+            .scrub_folded(text, fold_impl::Mode::AsciiPrintable, false, None)
+            .expect_err("the fold reveals a rule that keeps growing");
+        assert_eq!(error.kind(), RedactorErrorKind::RoundLimitExceeded);
+    }
+
+    #[test]
     fn cancelling_stage_edits_do_not_prove_a_fixed_point() {
         let specs = || {
             vec![
@@ -14655,6 +14667,143 @@ mod tests {
         })
     }
 
+    /// An optional string field: absence and an explicit `null` both mean
+    /// "not configured", the way the binding layers read the two limit
+    /// halves.
+    #[cfg(feature = "full")]
+    fn parity_opt_str(value: &serde_json::Value, field: &str) -> Result<Option<String>> {
+        match value.get(field) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(entry) => entry
+                .as_str()
+                .map(|entry| Some(entry.to_owned()))
+                .ok_or_else(|| RedactorError::new(format!("{field} must be a string or null"))),
+        }
+    }
+
+    /// A list field whose absence selects `default` and whose explicit `null`
+    /// is refused. A `url` rule's `schemes` has a documented default, and its
+    /// `allow_hosts` decides what stays in the clear, so `null` must never be
+    /// read as either one.
+    #[cfg(feature = "full")]
+    fn parity_defaulted_strings(
+        value: &serde_json::Value,
+        field: &str,
+        default: &[&str],
+    ) -> Result<Vec<String>> {
+        match value.get(field) {
+            None => Ok(default.iter().map(|entry| (*entry).to_owned()).collect()),
+            Some(serde_json::Value::Null) => Err(RedactorError::new(format!(
+                "{field} must be an array of strings, not null: omit the field to select its default"
+            ))),
+            Some(entry) => entry
+                .as_array()
+                .ok_or_else(|| RedactorError::new(format!("{field} must be an array of strings")))?
+                .iter()
+                .map(|item| {
+                    item.as_str().map(str::to_owned).ok_or_else(|| {
+                        RedactorError::new(format!("{field} entries must be strings"))
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    /// One replacement spelling: a literal string, or the descriptor mapping
+    /// every binding accepts.
+    #[cfg(feature = "full")]
+    fn parity_replace(value: &serde_json::Value) -> Result<Replace> {
+        if let Some(literal) = value.as_str() {
+            return Ok(Replace::Literal(literal.to_owned()));
+        }
+        let fields = value
+            .as_object()
+            .ok_or_else(|| RedactorError::new("replace must be a string or a descriptor"))?;
+        let known = ["mode", "value", "template", "prefix", "mask"];
+        if let Some(unknown) = fields.keys().find(|key| !known.contains(&key.as_str())) {
+            return Err(RedactorError::new(format!(
+                "unknown replace field {unknown}"
+            )));
+        }
+        let replace = match value.get("mode").and_then(serde_json::Value::as_str) {
+            Some("literal") => Replace::Literal(
+                parity_str(value, "value")
+                    .ok_or_else(|| RedactorError::new("a literal replace needs a value"))?,
+            ),
+            Some("template") => Replace::Template(
+                parity_str(value, "template")
+                    .ok_or_else(|| RedactorError::new("a template replace needs a template"))?,
+            ),
+            Some("token") => Replace::Token(parity_str(value, "prefix")),
+            Some("drop") => Replace::Drop,
+            Some("mask_capture") => {
+                Replace::MaskCapture(parity_str(value, "mask").unwrap_or_else(|| "***".to_owned()))
+            }
+            _ => {
+                return Err(RedactorError::new(
+                    "replace mode must be one of ('literal', 'template', 'token', 'drop', 'mask_capture')",
+                ));
+            }
+        };
+        Ok(replace)
+    }
+
+    /// The replacement that rules without their own `replace` use.
+    #[cfg(feature = "full")]
+    fn parity_default_replace(value: &serde_json::Value) -> Result<Replace> {
+        match value.get("default_replace") {
+            None | Some(serde_json::Value::Null) => Ok(Replace::Literal("***".to_owned())),
+            Some(entry) => parity_replace(entry),
+        }
+    }
+
+    /// An optional non-negative integer field where `null` means "no limit".
+    #[cfg(feature = "full")]
+    fn parity_opt_usize(value: &serde_json::Value, field: &str) -> Result<Option<usize>> {
+        match value.get(field) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(entry) => entry
+                .as_u64()
+                .and_then(|entry| usize::try_from(entry).ok())
+                .map(Some)
+                .ok_or_else(|| RedactorError::new(format!("{field} must be an integer or null"))),
+        }
+    }
+
+    /// The spec's limit pair as the engine's policy, with the bindings' rules:
+    /// `"throw"` refuses a configured replacement, and `"redact"` defaults it
+    /// to `"***"`.
+    #[cfg(feature = "full")]
+    fn parity_limit_policy(value: &serde_json::Value) -> Result<LimitPolicy> {
+        match parity_opt_str(value, "on_limit_exceeded")?.as_deref() {
+            None | Some("throw") => match parity_opt_str(value, "overflow_replacement")? {
+                None => Ok(LimitPolicy::Throw),
+                Some(_) => Err(RedactorError::new(
+                    "overflow_replacement requires on_limit_exceeded \"redact\"",
+                )),
+            },
+            Some("redact") => Ok(LimitPolicy::Redact(
+                parity_opt_str(value, "overflow_replacement")?.unwrap_or_else(|| "***".to_owned()),
+            )),
+            Some(other) => Err(RedactorError::new(format!(
+                "on_limit_exceeded must be one of (\"throw\", \"redact\"), not {other:?}"
+            ))),
+        }
+    }
+
+    /// The redactor-level options a parity case carries. Every surface reads
+    /// the same keys, so a case that configures one exercises it everywhere.
+    #[cfg(feature = "full")]
+    fn parity_options(value: &serde_json::Value) -> Result<CompiledRedactorOptions> {
+        Ok(CompiledRedactorOptions {
+            salt: None,
+            max_spans: parity_opt_usize(value, "max_spans")?,
+            max_input_chars: parity_opt_usize(value, "max_input_chars")?,
+            limit_policy: parity_limit_policy(value)?,
+            max_rounds: parity_usize(value, "max_rounds", 1)?,
+        })
+    }
+
     #[cfg(feature = "full")]
     fn parity_bool(value: &serde_json::Value, field: &str, default: bool) -> Result<bool> {
         match value.get(field) {
@@ -14739,7 +14888,7 @@ mod tests {
     }
 
     #[cfg(feature = "full")]
-    fn parity_rule(value: &serde_json::Value) -> Result<RuleSpec> {
+    fn parity_rule(value: &serde_json::Value, default_replace: &Replace) -> Result<RuleSpec> {
         let known = [
             "kind",
             "name",
@@ -14776,6 +14925,10 @@ mod tests {
             "redact_target",
             "left_boundary",
             "right_boundary",
+            "schemes",
+            "allow_hosts",
+            "replace",
+            "validator",
         ];
         let fields = value.as_object().expect("a rule must be a mapping");
         if let Some(unknown) = fields.keys().find(|key| !known.contains(&key.as_str())) {
@@ -14931,7 +15084,22 @@ mod tests {
                     Boundary::None,
                 )?,
             },
+            "url" => RuleSpecKind::Url {
+                schemes: parity_defaulted_strings(value, "schemes", &["http", "https"])?,
+                allow_hosts: parity_defaulted_strings(value, "allow_hosts", &[])?,
+            },
             other => return Err(RedactorError::new(format!("unknown kind {other:?}"))),
+        };
+        let validator = match value.get("validator") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(entry) => {
+                let name = entry
+                    .as_str()
+                    .ok_or_else(|| RedactorError::new("validator must be a string"))?;
+                Some(Validator::from_name(name).ok_or_else(|| {
+                    RedactorError::new(format!("validator must be one of {:?}", Validator::NAMES))
+                })?)
+            }
         };
         Ok(RuleSpec {
             name: parity_str(value, "name").expect("a name"),
@@ -14946,24 +15114,28 @@ mod tests {
                 })
                 .unwrap_or(0),
             stage: parity_stage(value)?,
-            validator: None,
+            validator,
             allow_prefixes: parity_strings(value, "allow_prefixes"),
             allow_exact: parity_strings(value, "allow_exact"),
             allow_case_insensitive: parity_bool(value, "allow_case_insensitive", false)?,
-            replace: None,
+            replace: Some(match value.get("replace") {
+                None | Some(serde_json::Value::Null) => default_replace.clone(),
+                Some(entry) => parity_replace(entry)?,
+            }),
             kind,
         })
     }
 
     #[cfg(feature = "full")]
-    fn parity_redactor(rules: &serde_json::Value) -> Result<CompiledRedactor> {
-        let specs = rules
+    fn parity_redactor(case: &serde_json::Value) -> Result<CompiledRedactor> {
+        let default_replace = parity_default_replace(case)?;
+        let specs = case["rules"]
             .as_array()
             .expect("a rule sequence")
             .iter()
-            .map(parity_rule)
+            .map(|rule| parity_rule(rule, &default_replace))
             .collect::<Result<Vec<_>>>()?;
-        CompiledRedactor::compile(specs, None, None)
+        CompiledRedactor::compile_with_options(specs, parity_options(case)?)
     }
 
     /// A case's expected span list as `(start, end, rule, label)`, the shape
@@ -15006,6 +15178,61 @@ mod tests {
     }
 
     #[cfg(feature = "full")]
+    fn parity_fold_mode(case: &serde_json::Value, name: &str) -> fold_impl::Mode {
+        let mode_name = case["fold_mode"].as_str().unwrap_or("ascii_printable");
+        fold_impl::Mode::from_name(mode_name)
+            .unwrap_or_else(|| panic!("parity case {name}: unknown fold mode {mode_name:?}"))
+    }
+
+    /// One scan per method that reads the full pipeline, so a runtime refusal
+    /// is asserted at every entry point that must not answer a partial result.
+    #[cfg(feature = "full")]
+    fn parity_pipeline_scans(
+        redactor: &CompiledRedactor,
+        text: &str,
+        mode: fold_impl::Mode,
+    ) -> Vec<(&'static str, Result<()>)> {
+        let fullstop = mode.folds_fullstop();
+        vec![
+            ("scrub", redactor.scrub(text).map(|_| ())),
+            (
+                "scrub_folded",
+                redactor
+                    .scrub_folded(text, mode, fullstop, None)
+                    .map(|_| ()),
+            ),
+            ("scrub_report", redactor.scrub_report(text).map(|_| ())),
+            ("find_spans", redactor.find_spans(text, true).map(|_| ())),
+            (
+                "find_spans_folded",
+                redactor
+                    .find_spans_folded(text, mode, fullstop, None, true)
+                    .map(|_| ()),
+            ),
+        ]
+    }
+
+    /// The report methods that can never answer a fail-closed value.
+    #[cfg(feature = "full")]
+    fn parity_report_scans(
+        redactor: &CompiledRedactor,
+        text: &str,
+        mode: fold_impl::Mode,
+    ) -> Vec<(&'static str, Result<()>)> {
+        let fullstop = mode.folds_fullstop();
+        vec![
+            ("scrub_report", redactor.scrub_report(text).map(|_| ())),
+            ("find_spans", redactor.find_spans(text, true).map(|_| ())),
+            (
+                "find_spans_folded",
+                redactor
+                    .find_spans_folded(text, mode, fullstop, None, true)
+                    .map(|_| ()),
+            ),
+        ]
+    }
+
+    #[cfg(feature = "full")]
     #[test]
     fn rules_match_the_cross_surface_parity_matrix() {
         let matrix: serde_json::Value =
@@ -15013,15 +15240,56 @@ mod tests {
                 .expect("the matrix parses");
         for case in matrix["cases"].as_array().expect("match cases") {
             let name = case["name"].as_str().expect("a case name");
-            let redactor = parity_redactor(&case["rules"])
+            let redactor = parity_redactor(case)
                 .unwrap_or_else(|err| panic!("parity case {name} refused: {}", err.message()));
             let text = case["text"].as_str().expect("a text");
+            if let Some(code) = case["runtime_error"].as_str() {
+                for (method, result) in
+                    parity_pipeline_scans(&redactor, text, parity_fold_mode(case, name))
+                {
+                    let error = result.err().unwrap_or_else(|| {
+                        panic!("parity case {name}: {method} answered instead of refusing")
+                    });
+                    assert_eq!(
+                        error.kind().as_str(),
+                        code,
+                        "parity case {name}: {method} refused for another reason: {}",
+                        error.message()
+                    );
+                }
+                continue;
+            }
             let expected = case["scrub"].as_str().expect("an expected output");
             assert_eq!(
                 redactor.scrub(text).expect("the scan runs").into_owned(),
                 expected,
                 "parity case {name}"
             );
+            if let Some(code) = case["report_error"].as_str() {
+                let mode = parity_fold_mode(case, name);
+                if let Some(folded) = case.get("scrub_folded") {
+                    assert_eq!(
+                        redactor
+                            .scrub_folded(text, mode, mode.folds_fullstop(), None)
+                            .expect("the policy answers")
+                            .into_owned(),
+                        folded.as_str().expect("an expected folded output"),
+                        "parity case {name}: scrub_folded"
+                    );
+                }
+                for (method, result) in parity_report_scans(&redactor, text, mode) {
+                    let error = result.err().unwrap_or_else(|| {
+                        panic!("parity case {name}: {method} answered instead of refusing")
+                    });
+                    assert_eq!(
+                        error.kind().as_str(),
+                        code,
+                        "parity case {name}: {method} refused for another reason: {}",
+                        error.message()
+                    );
+                }
+                continue;
+            }
             // A combined case carries the wider scan expectations; each one is
             // asserted when present, so a surface that wires only the plain
             // scrub cannot pass the document.
@@ -15115,7 +15383,7 @@ mod tests {
         }
         for case in matrix["refusals"].as_array().expect("refusal cases") {
             let name = case["name"].as_str().expect("a case name");
-            let err = parity_redactor(&case["rules"])
+            let err = parity_redactor(case)
                 .err()
                 .unwrap_or_else(|| panic!("parity refusal {name} was accepted"));
             assert!(!err.message().is_empty(), "a refusal carried no message");

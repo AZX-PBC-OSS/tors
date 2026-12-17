@@ -494,7 +494,7 @@ enum ParseOutcome {
 /// IPv6 literal) can never decide an exemption.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum HostId {
-    /// A DNS name, ASCII-lowercased, with the trailing FQDN dots removed.
+    /// A DNS name, ASCII-lowercased, with one optional FQDN dot removed.
     Name(Box<str>),
     V4(Ipv4Addr),
     V6(Ipv6Addr),
@@ -612,8 +612,10 @@ fn parse_allow_host(entry: &str) -> Result<HostEntry> {
 /// the scanner would refuse, and the two sides of a comparison are always
 /// built the same way.
 fn canonical_host(host: &str) -> Option<HostId> {
-    let host = host.trim_end_matches('.');
-    if host.is_empty() {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    // One trailing dot marks an absolute DNS name. More than one is not a
+    // canonical host and must never borrow that name's exemption.
+    if host.is_empty() || host.ends_with('.') {
         return None;
     }
     if let Ok(address) = host.parse::<Ipv4Addr>() {
@@ -1136,6 +1138,16 @@ mod tests {
         assert!(!exempt(&scan, "https://docs.example.com.evil.com/"));
         assert!(!exempt(&scan, "https://evil-docs.example.com/"));
         assert!(!exempt(&scan, "https://example.com/"));
+    }
+
+    #[test]
+    fn multiple_trailing_dots_are_not_a_canonical_host_exemption() {
+        let scan = scanner(&["https"], &["docs.example.com"]);
+        let url = "https://docs.example.com../secret";
+
+        assert_eq!(tokens(&scan, url), [url]);
+        assert!(!scan.exempts_url(url));
+        assert!(refused(&["https"], &["docs.example.com.."]).contains("allow_hosts entry"));
     }
 
     #[test]

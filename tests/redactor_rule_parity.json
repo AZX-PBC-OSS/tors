@@ -1,5 +1,5 @@
 {
-  "comment": "The canonical cross-surface redaction-rule parity matrix: one shared set of portable rule-sequence specs, input texts, and expected outputs that every surface's hermetic suite consumes unchanged (Rust core tests in src/redactor_impl.rs, Python tests/test_redactor.py, WASM Rust tests tors-wasm/tests/compiled.rs, and the built package's tors-wasm/js/tests/redactor.test.mjs). The documents speak the portable schema exactly (snake_case, absent fields taking the documented defaults), so each suite compiles them through its own constructor and asserts the same scrubbed output. Every case pins an exemption list, a `kv` key-matching option, a `literals` set with its boundaries, case folding, and containment order, or a namespace preset builtin with its allowlist; the refusals are rejections every surface must refuse with its own error type, including the strict `null` refusals for `allow_case_insensitive` and a `literals` set's `case_insensitive` and `literals`, so a surface that silently defaults one fails here. A case may carry the wider scan expectations of a combined pipeline: `spans` (the resolved `find_spans` report, each span naming its rule and label; non-empty `spans` offsets are ASCII, where codepoints and UTF-16 code units agree, and astral cases omit `spans`), `report_counts` (the per-rule `scrub_report` counts, whose text and spans must equal `scrub` and `spans`), `contains`, `labels` (the `matched_labels` classification, sorted and deduplicated), and, under `fold_mode`, `scrub_folded`, `spans_folded`, `contains_folded`, and `labels_folded` (the `matched_labels_folded` classification). Each suite asserts every expectation a case carries, so a surface that wires only the plain scrub fails the combined cases. A refusal's optional `refusal_code` names the wire code the coded WASM surfaces must answer (`invalid_spec` when absent, `invalid_rule` for unknown vocabulary such as an invented builtin alias), while the uncoded Rust core and Python surfaces only require a refusal.",
+  "comment": "The canonical cross-surface redaction-rule parity matrix: one shared set of portable rule-sequence specs, input texts, redactor-level options, and expected outputs that every surface's hermetic suite consumes unchanged (Rust core tests in src/redactor_impl.rs, Python tests/test_redactor.py, WASM Rust tests tors-wasm/tests/compiled.rs, and the built package's tors-wasm/js/tests/redactor.test.mjs). The documents speak the portable schema exactly (snake_case, absent fields taking the documented defaults), so each suite compiles them through its own constructor and asserts the same scrubbed output. Every case pins an exemption list, a `kv` key-matching option, a `literals` set with its boundaries, case folding, and containment order, a namespace preset builtin with its allowlist, a `url` rule with its scheme and host lists, or a round and limit option; the refusals are rejections every surface must refuse with its own error type, including the strict `null` refusals for `allow_case_insensitive`, a `literals` set's `case_insensitive` and `literals`, a `url` rule's `schemes` and `allow_hosts`, and `max_rounds`, so a surface that silently defaults one fails here. A case may carry the wider scan expectations of a combined pipeline: `spans` (the resolved `find_spans` report, each span naming its rule and label; non-empty `spans` offsets are ASCII, where codepoints and UTF-16 code units agree, and astral cases omit `spans`), `report_counts` (the per-rule `scrub_report` counts, whose text and spans must equal `scrub` and `spans`), `contains`, `labels` (the `matched_labels` classification, sorted and deduplicated), and, under `fold_mode`, `scrub_folded`, `spans_folded`, `contains_folded`, and `labels_folded` (the `matched_labels_folded` classification). Each suite asserts every expectation a case carries, so a surface that wires only the plain scrub fails the combined cases. A case may instead expect a runtime refusal: `runtime_error` names the code every scanning method must answer, while `report_error` names the code the report and span methods must answer when the limit policy lets the two scrubs return `scrub` and `scrub_folded` instead. A refusal's optional `refusal_code` names the wire code the coded WASM surfaces must answer (`invalid_spec` when absent, `invalid_rule` for unknown vocabulary such as an invented builtin alias), while the uncoded Rust core and Python surfaces only require a refusal.",
   "cases": [
     {
       "name": "allow-prefixes-exempt-the-kv-value",
@@ -1495,6 +1495,375 @@
       ],
       "report_counts": { "keys": 1 },
       "contains": true
+    },
+    {
+      "name": "max-rounds-two-links-converge",
+      "rules": [
+        {"kind": "literals", "name": "grow", "stage": 1, "literals": ["G"], "replace": "XY"},
+        {"kind": "literals", "name": "expand", "stage": 0, "literals": ["XY"], "replace": "abcdefghijkl"}
+      ],
+      "text": "G",
+      "max_rounds": 2,
+      "scrub": "abcdefghijkl",
+      "spans": [
+        {"start": 0, "end": 1, "rule": "grow", "label": "grow"},
+        {"start": 0, "end": 1, "rule": "expand", "label": "expand"}
+      ],
+      "report_counts": {"grow": 1, "expand": 1}
+    },
+    {
+      "name": "max-input-chars-admits-a-growing-output",
+      "rules": [
+        {"kind": "literals", "name": "grow", "stage": 1, "literals": ["G"], "replace": "XY"},
+        {"kind": "literals", "name": "expand", "stage": 0, "literals": ["XY"], "replace": "abcdefghijkl"}
+      ],
+      "text": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaGaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "max_rounds": 2,
+      "max_input_chars": 100,
+      "scrub": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabcdefghijklaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "spans": [
+        {"start": 50, "end": 51, "rule": "grow", "label": "grow"},
+        {"start": 50, "end": 51, "rule": "expand", "label": "expand"}
+      ],
+      "report_counts": {"grow": 1, "expand": 1},
+      "fold_mode": "ascii_printable",
+      "scrub_folded": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabcdefghijklaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "contains_folded": true,
+      "spans_folded": [{"start": 50, "end": 51, "rule": "grow", "label": "grow"}, {"start": 50, "end": 51, "rule": "expand", "label": "expand"}]
+    },
+    {
+      "name": "default-max-rounds-keeps-one-pass-growth",
+      "rules": [
+        {"kind": "literals", "name": "double", "stage": 0, "literals": ["a"], "replace": "aa"}
+      ],
+      "text": "a",
+      "scrub": "aa",
+      "spans": [
+        {"start": 0, "end": 1, "rule": "double", "label": "double"}
+      ],
+      "report_counts": {"double": 1}
+    },
+    {
+      "name": "max-rounds-two-refuses-a-three-link-cascade",
+      "rules": [
+        {"kind": "literals", "name": "third", "stage": 2, "literals": ["ccc"], "replace": "bbb"},
+        {"kind": "literals", "name": "second", "stage": 1, "literals": ["bbb"], "replace": "aaa"},
+        {"kind": "literals", "name": "first", "stage": 0, "literals": ["aaa"], "replace": "***"}
+      ],
+      "text": "ccc",
+      "max_rounds": 2,
+      "runtime_error": "round_limit_exceeded"
+    },
+    {
+      "name": "max-rounds-two-refuses-a-self-growing-rule",
+      "rules": [
+        {"kind": "literals", "name": "double", "stage": 0, "literals": ["a"], "replace": "aa"}
+      ],
+      "text": "a",
+      "max_rounds": 2,
+      "runtime_error": "round_limit_exceeded"
+    },
+    {
+      "name": "max-rounds-redact-answers-a-non-converging-scan",
+      "rules": [
+        {"kind": "literals", "name": "double", "stage": 0, "literals": ["a"], "replace": "aa"}
+      ],
+      "text": "a",
+      "max_rounds": 2,
+      "on_limit_exceeded": "redact",
+      "overflow_replacement": "[overflow]",
+      "scrub": "[overflow]",
+      "fold_mode": "ascii_printable",
+      "scrub_folded": "[overflow]",
+      "report_error": "round_limit_exceeded"
+    },
+    {
+      "name": "max-rounds-refuses-growth-past-the-ceiling",
+      "rules": [
+        {"kind": "literals", "name": "grow", "stage": 1, "literals": ["G"], "replace": "XY"},
+        {"kind": "literals", "name": "expand", "stage": 0, "literals": ["XY"], "replace": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"}
+      ],
+      "text": "GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG",
+      "max_rounds": 2,
+      "runtime_error": "round_limit_exceeded"
+    },
+    {
+      "name": "max-rounds-redact-answers-a-growth-capped-scan",
+      "rules": [
+        {"kind": "literals", "name": "grow", "stage": 1, "literals": ["G"], "replace": "XY"},
+        {"kind": "literals", "name": "expand", "stage": 0, "literals": ["XY"], "replace": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"}
+      ],
+      "text": "GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG",
+      "max_rounds": 2,
+      "on_limit_exceeded": "redact",
+      "overflow_replacement": "[overflow]",
+      "scrub": "[overflow]",
+      "fold_mode": "ascii_printable",
+      "scrub_folded": "[overflow]",
+      "report_error": "round_limit_exceeded"
+    },
+    {
+      "name": "max-spans-counts-one-self-idempotent-kv-match",
+      "rules": [
+        {"kind": "kv", "name": "kv", "keys": ["password"]}
+      ],
+      "text": "password=hunter2",
+      "max_rounds": 2,
+      "max_spans": 1,
+      "scrub": "password=***",
+      "spans": [
+        {"start": 0, "end": 16, "rule": "kv", "label": "kv"}
+      ],
+      "report_counts": {"kv": 1}
+    },
+    {
+      "name": "max-spans-counts-one-self-idempotent-userinfo-match",
+      "rules": [
+        {"kind": "builtin", "name": "userinfo", "builtin": "log:uri_userinfo"}
+      ],
+      "text": "https://u:hunter2@h",
+      "max_rounds": 2,
+      "max_spans": 1,
+      "scrub": "https://u:***@h",
+      "spans": [
+        {"start": 10, "end": 17, "rule": "userinfo", "label": "userinfo"}
+      ],
+      "report_counts": {"userinfo": 1}
+    },
+    {
+      "name": "url-rule-revealed-by-a-later-round-converges",
+      "rules": [
+        {"kind": "literals", "name": "origin", "stage": 1, "literals": ["PLACEHOLDER"], "replace": "http://b.test"},
+        {"kind": "url", "name": "link", "stage": 0, "replace": {"mode": "drop"}}
+      ],
+      "text": "PLACEHOLDER",
+      "max_rounds": 2,
+      "scrub": "",
+      "spans": [
+        {"start": 0, "end": 11, "rule": "origin", "label": "origin"},
+        {"start": 0, "end": 11, "rule": "link", "label": "link"}
+      ],
+      "labels": ["origin"],
+      "contains": true,
+      "report_counts": {"origin": 1, "link": 1},
+      "fold_mode": "ascii_printable",
+      "scrub_folded": "",
+      "contains_folded": true,
+      "spans_folded": [
+        {"start": 0, "end": 11, "rule": "origin", "label": "origin"},
+        {"start": 0, "end": 11, "rule": "link", "label": "link"}
+      ],
+      "labels_folded": ["origin"]
+    },
+    {
+      "name": "default-replace-applies-to-rules-without-one",
+      "rules": [
+        {"kind": "literals", "name": "known", "literals": ["secret123"]}
+      ],
+      "text": "a secret123 b",
+      "default_replace": "[redacted]",
+      "scrub": "a [redacted] b",
+      "spans": [
+        {"start": 2, "end": 11, "rule": "known", "label": "known"}
+      ],
+      "report_counts": {"known": 1}
+    },
+    {
+      "name": "url-default-schemes-redact-http-urls-only",
+      "rules": [
+        {"kind": "url", "name": "link"}
+      ],
+      "text": "see https://example.com/a and http://example.org?token=xyz and ftp://example.net/file",
+      "scrub": "see *** and *** and ftp://example.net/file",
+      "spans": [
+        {"start": 4, "end": 25, "rule": "link", "label": "link"},
+        {"start": 30, "end": 58, "rule": "link", "label": "link"}
+      ],
+      "report_counts": {"link": 2}
+    },
+    {
+      "name": "url-allow-hosts-exempts-an-exact-host",
+      "rules": [
+        {"kind": "url", "name": "link", "allow_hosts": ["docs.example.com"]}
+      ],
+      "text": "https://docs.example.com/ok https://api.docs.example.com/no https://docs.example.com.evil.com/no https://evil.com/docs.example.com/no",
+      "scrub": "https://docs.example.com/ok *** *** ***",
+      "spans": [
+        {"start": 28, "end": 59, "rule": "link", "label": "link"},
+        {"start": 60, "end": 96, "rule": "link", "label": "link"},
+        {"start": 97, "end": 133, "rule": "link", "label": "link"}
+      ],
+      "report_counts": {"link": 3}
+    },
+    {
+      "name": "url-allow-hosts-wildcard-covers-subdomains-only",
+      "rules": [
+        {"kind": "url", "name": "link", "allow_hosts": ["*.example.com"]}
+      ],
+      "text": "https://a.example.com/1 https://a.b.example.com/2 https://example.com/3 https://evil-example.com/4 https://docs.example.com.evil.com/5",
+      "scrub": "https://a.example.com/1 https://a.b.example.com/2 *** *** ***",
+      "spans": [
+        {"start": 50, "end": 71, "rule": "link", "label": "link"},
+        {"start": 72, "end": 98, "rule": "link", "label": "link"},
+        {"start": 99, "end": 134, "rule": "link", "label": "link"}
+      ],
+      "report_counts": {"link": 3}
+    },
+    {
+      "name": "url-allow-hosts-never-exempts-userinfo",
+      "rules": [
+        {"kind": "url", "name": "link", "allow_hosts": ["docs.example.com"]}
+      ],
+      "text": "https://admin:hunter2@docs.example.com/x https://docs.example.com/y",
+      "scrub": "*** https://docs.example.com/y",
+      "spans": [
+        {"start": 0, "end": 40, "rule": "link", "label": "link"}
+      ],
+      "report_counts": {"link": 1}
+    },
+    {
+      "name": "url-allow-hosts-compares-case-and-trailing-dot",
+      "rules": [
+        {"kind": "url", "name": "link", "allow_hosts": ["Docs.Example.COM."]}
+      ],
+      "text": "https://docs.example.com/x https://DOCS.EXAMPLE.COM./y",
+      "scrub": "https://docs.example.com/x https://DOCS.EXAMPLE.COM./y",
+      "contains": false
+    },
+    {
+      "name": "url-allow-hosts-refuses-multiple-trailing-dots",
+      "rules": [
+        {"kind": "url", "name": "link", "allow_hosts": ["docs.example.com"]}
+      ],
+      "text": "https://docs.example.com../secret https://docs.example.com/ok",
+      "scrub": "*** https://docs.example.com/ok",
+      "contains": true
+    },
+    {
+      "name": "url-allow-hosts-matches-a-canonical-ipv6-literal",
+      "rules": [
+        {"kind": "url", "name": "link", "allow_hosts": ["[2001:db8::1]"]}
+      ],
+      "text": "https://[2001:0db8:0000:0000:0000:0000:0000:0001]/a https://[2001:db8::2]/b",
+      "scrub": "https://[2001:0db8:0000:0000:0000:0000:0000:0001]/a ***",
+      "spans": [
+        {"start": 52, "end": 75, "rule": "link", "label": "link"}
+      ],
+      "report_counts": {"link": 1}
+    },
+    {
+      "name": "url-refuses-a-percent-encoded-authority-exemption",
+      "rules": [
+        {"kind": "url", "name": "link", "allow_hosts": ["example.com"]}
+      ],
+      "text": "see https://ex%61mple.com/x now",
+      "scrub": "see ***%61mple.com/x now",
+      "spans": [
+        {"start": 4, "end": 14, "rule": "link", "label": "link"}
+      ],
+      "report_counts": {"link": 1}
+    },
+    {
+      "name": "url-redacts-a-stray-percent-question-value",
+      "rules": [
+        {"kind": "url", "name": "link"}
+      ],
+      "text": "{\"url\":\"https://evil.com/exfil?token=secret%ZZ\"}",
+      "scrub": "{\"url\":\"***\"}",
+      "spans": [
+        {"start": 8, "end": 46, "rule": "link", "label": "link"}
+      ],
+      "report_counts": {"link": 1}
+    },
+    {
+      "name": "url-keeps-balanced-delimiters-and-drops-prose-punctuation",
+      "rules": [
+        {"kind": "url", "name": "link"}
+      ],
+      "text": "see https://en.wikipedia.org/wiki/Rust_(programming_language). also (https://example.com/a)",
+      "scrub": "see ***. also (***)",
+      "spans": [
+        {"start": 4, "end": 61, "rule": "link", "label": "link"},
+        {"start": 69, "end": 90, "rule": "link", "label": "link"}
+      ],
+      "report_counts": {"link": 2}
+    },
+    {
+      "name": "url-keeps-a-direct-fragment",
+      "rules": [
+        {"kind": "url", "name": "link"}
+      ],
+      "text": "https://example.com#access_token=xyz",
+      "scrub": "***",
+      "spans": [
+        {"start": 0, "end": 36, "rule": "link", "label": "link"}
+      ],
+      "report_counts": {"link": 1}
+    },
+    {
+      "name": "url-stops-at-a-json-escape",
+      "rules": [
+        {"kind": "url", "name": "link"}
+      ],
+      "text": "\"https://evil.com/a\\nnext\"",
+      "scrub": "\"***\\nnext\"",
+      "spans": [
+        {"start": 1, "end": 19, "rule": "link", "label": "link"}
+      ],
+      "report_counts": {"link": 1}
+    },
+    {
+      "name": "url-stops-at-a-non-ascii-scalar",
+      "rules": [
+        {"kind": "url", "name": "link"}
+      ],
+      "text": "https://example.com/café rest",
+      "scrub": "***é rest",
+      "spans": [
+        {"start": 0, "end": 23, "rule": "link", "label": "link"}
+      ],
+      "report_counts": {"link": 1}
+    },
+    {
+      "name": "url-file-uri-needs-a-nonempty-path",
+      "rules": [
+        {"kind": "url", "name": "link", "schemes": ["file", "https"]}
+      ],
+      "text": "file:///etc/passwd https:///etc/passwd file:// file://?x=1 file:///",
+      "scrub": "*** https:///etc/passwd file:// file://?x=1 file:///",
+      "spans": [
+        {"start": 0, "end": 18, "rule": "link", "label": "link"}
+      ],
+      "report_counts": {"link": 1}
+    },
+    {
+      "name": "url-configured-schemes-only",
+      "rules": [
+        {"kind": "url", "name": "link", "schemes": ["ssh"]}
+      ],
+      "text": "ssh://git@example.com/repo https://example.com/x",
+      "scrub": "*** https://example.com/x",
+      "spans": [
+        {"start": 0, "end": 26, "rule": "link", "label": "link"}
+      ],
+      "report_counts": {"link": 1}
+    },
+    {
+      "name": "url-folded-scan-refuses-a-forged-allowlist-host",
+      "rules": [
+        {"kind": "url", "name": "link", "allow_hosts": ["docs.example.com"]}
+      ],
+      "text": "https://docs.exa\u200bmple.com/secret",
+      "scrub": "***\u200bmple.com/secret",
+      "spans": [
+        {"start": 0, "end": 16, "rule": "link", "label": "link"}
+      ],
+      "contains": true,
+      "report_counts": {"link": 1},
+      "fold_mode": "ascii_printable",
+      "scrub_folded": "***",
+      "contains_folded": true,
+      "spans_folded": [{"start": 0, "end": 32, "rule": "link", "label": "link"}]
     }
   ],
   "refusals": [
@@ -1632,6 +2001,81 @@
       "refusal_code": "invalid_rule",
       "rules": [
         { "kind": "builtin", "name": "x", "builtin": "secret:structured" }
+      ]
+    },
+    {
+      "name": "max-rounds-refuses-an-explicit-null",
+      "max_rounds": null,
+      "rules": [
+        { "kind": "literals", "name": "known", "literals": ["a"] }
+      ]
+    },
+    {
+      "name": "max-rounds-refuses-zero",
+      "max_rounds": 0,
+      "rules": [
+        { "kind": "literals", "name": "known", "literals": ["a"] }
+      ]
+    },
+    {
+      "name": "max-rounds-refuses-above-the-cap",
+      "max_rounds": 33,
+      "rules": [
+        { "kind": "literals", "name": "known", "literals": ["a"] }
+      ]
+    },
+    {
+      "name": "url-refuses-a-null-schemes-list",
+      "rules": [
+        { "kind": "url", "name": "link", "schemes": null }
+      ]
+    },
+    {
+      "name": "url-refuses-a-null-allow-hosts-list",
+      "rules": [
+        { "kind": "url", "name": "link", "allow_hosts": null }
+      ]
+    },
+    {
+      "name": "url-refuses-an-empty-scheme-list",
+      "rules": [
+        { "kind": "url", "name": "link", "schemes": [] }
+      ]
+    },
+    {
+      "name": "url-refuses-a-malformed-scheme",
+      "rules": [
+        { "kind": "url", "name": "link", "schemes": ["not a scheme"] }
+      ]
+    },
+    {
+      "name": "url-refuses-a-host-that-is-a-url",
+      "rules": [
+        { "kind": "url", "name": "link", "allow_hosts": ["https://docs.example.com"] }
+      ]
+    },
+    {
+      "name": "url-refuses-a-mid-wildcard-host",
+      "rules": [
+        { "kind": "url", "name": "link", "allow_hosts": ["*example.com"] }
+      ]
+    },
+    {
+      "name": "url-refuses-a-port-in-an-exact-host",
+      "rules": [
+        { "kind": "url", "name": "link", "allow_hosts": ["docs.example.com:8080"] }
+      ]
+    },
+    {
+      "name": "url-refuses-a-validator",
+      "rules": [
+        { "kind": "url", "name": "link", "validator": "ipv4" }
+      ]
+    },
+    {
+      "name": "url-refuses-a-capture-replacement",
+      "rules": [
+        { "kind": "url", "name": "link", "replace": { "mode": "mask_capture" } }
       ]
     }
   ]

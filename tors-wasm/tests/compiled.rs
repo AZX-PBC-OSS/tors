@@ -3253,10 +3253,47 @@ fn key_matcher_matches_the_cross_surface_parity_matrix() {
     }
 }
 
+/// The redactor-level options a parity case may carry. Every surface reads the
+/// same portable keys, so a case that configures one exercises it everywhere.
+const PARITY_OPTION_KEYS: [&str; 6] = [
+    "max_rounds",
+    "max_spans",
+    "max_input_chars",
+    "on_limit_exceeded",
+    "overflow_replacement",
+    "default_replace",
+];
+
+/// One parity case as the portable redactor document every surface compiles.
+fn parity_document(case: &Value) -> String {
+    let mut document = json!({ "rules": case["rules"] });
+    let Value::Object(map) = &mut document else {
+        unreachable!("a JSON object literal is an object")
+    };
+    for key in PARITY_OPTION_KEYS {
+        if let Some(value) = case.get(key) {
+            map.insert(key.to_owned(), value.clone());
+        }
+    }
+    document.to_string()
+}
+
+/// The wire code a parity case names.
+fn parity_error_code(name: &str) -> ErrorCode {
+    match name {
+        "invalid_spec" => ErrorCode::InvalidSpec,
+        "invalid_rule" => ErrorCode::InvalidRule,
+        "round_limit_exceeded" => ErrorCode::RoundLimitExceeded,
+        other => panic!("parity case names an unknown error code {other:?}"),
+    }
+}
+
 /// The shared cross-surface rule matrix: one portable rule sequence per case
-/// plus the text it must scrub, and, for a combined pipeline, the wider scan
-/// expectations (`spans`, `report_counts`, `contains`, `labels`, and the
-/// folded set).
+/// plus the text it must scrub, the redactor-level options the case carries,
+/// and, for a combined pipeline, the wider scan expectations (`spans`,
+/// `report_counts`, `contains`, `labels`, and the folded set). A case may
+/// instead expect a runtime refusal (`runtime_error`, or `report_error` for the
+/// methods that can never answer a fail-closed value).
 /// Consumed unchanged by the Rust core tests, the Python tests, and the built
 /// package's JS tests.
 #[test]
@@ -3265,14 +3302,85 @@ fn rules_match_the_cross_surface_parity_matrix() {
         .expect("the matrix parses");
     for case in matrix["cases"].as_array().expect("match cases") {
         let name = case["name"].as_str().expect("a case name");
-        let redactor = Redactor::from_json(&json!({ "rules": case["rules"] }).to_string())
+        let redactor = Redactor::from_json(&parity_document(case))
             .unwrap_or_else(|error| panic!("parity case {name} refused: {error}"));
         let text = case["text"].as_str().expect("a text");
+        let mode = case["fold_mode"].as_str().unwrap_or("ascii_printable");
+        if let Some(code) = case["runtime_error"].as_str() {
+            let expected = parity_error_code(code);
+            for (method, refused) in [
+                ("scrub", redactor.scrub(text).map(|_| ())),
+                (
+                    "scrub_folded",
+                    redactor
+                        .scrub_folded(text, Some(mode), None, None, &[])
+                        .map(|_| ()),
+                ),
+                ("scrub_report", redactor.scrub_report_json(text).map(|_| ())),
+                (
+                    "find_spans",
+                    redactor.find_spans_json(text, true).map(|_| ()),
+                ),
+                (
+                    "find_spans_folded",
+                    redactor
+                        .find_spans_folded_json(text, Some(mode), None, None, true, &[])
+                        .map(|_| ()),
+                ),
+            ] {
+                let error = refused
+                    .err()
+                    .unwrap_or_else(|| panic!("parity case {name}: {method} answered"));
+                assert_eq!(
+                    error.code(),
+                    expected,
+                    "parity case {name}: {method}: {}",
+                    error.message()
+                );
+            }
+            continue;
+        }
         assert_eq!(
             redactor.scrub(text).expect("the scan runs"),
             case["scrub"].as_str().expect("an expected output"),
             "parity case {name}"
         );
+        if let Some(code) = case["report_error"].as_str() {
+            if let Some(expected) = case.get("scrub_folded") {
+                assert_eq!(
+                    redactor
+                        .scrub_folded(text, Some(mode), None, None, &[])
+                        .expect("the policy answers"),
+                    expected.as_str().expect("an expected folded output"),
+                    "parity case {name}: scrub_folded"
+                );
+            }
+            let expected = parity_error_code(code);
+            for (method, refused) in [
+                ("scrub_report", redactor.scrub_report_json(text).map(|_| ())),
+                (
+                    "find_spans",
+                    redactor.find_spans_json(text, true).map(|_| ()),
+                ),
+                (
+                    "find_spans_folded",
+                    redactor
+                        .find_spans_folded_json(text, Some(mode), None, None, true, &[])
+                        .map(|_| ()),
+                ),
+            ] {
+                let error = refused
+                    .err()
+                    .unwrap_or_else(|| panic!("parity case {name}: {method} answered"));
+                assert_eq!(
+                    error.code(),
+                    expected,
+                    "parity case {name}: {method}: {}",
+                    error.message()
+                );
+            }
+            continue;
+        }
         // A combined case carries the wider scan expectations; each one is
         // asserted when present, so a surface that wires only the plain scrub
         // cannot pass the document.
@@ -3313,7 +3421,6 @@ fn rules_match_the_cross_surface_parity_matrix() {
             );
         }
         if let Some(expected) = case.get("scrub_folded") {
-            let mode = case["fold_mode"].as_str().expect("a fold mode");
             assert_eq!(
                 redactor
                     .scrub_folded(text, Some(mode), None, None, &[])
@@ -3354,12 +3461,11 @@ fn rules_match_the_cross_surface_parity_matrix() {
     }
     for case in matrix["refusals"].as_array().expect("refusal cases") {
         let name = case["name"].as_str().expect("a case name");
-        let code = match case["refusal_code"].as_str() {
-            Some("invalid_rule") => ErrorCode::InvalidRule,
-            Some("invalid_spec") | None => ErrorCode::InvalidSpec,
-            Some(other) => panic!("parity refusal {name}: unknown refusal_code {other:?}"),
-        };
-        let refused = Redactor::from_json(&json!({ "rules": case["rules"] }).to_string());
+        let code = case["refusal_code"]
+            .as_str()
+            .map(parity_error_code)
+            .unwrap_or(ErrorCode::InvalidSpec);
+        let refused = Redactor::from_json(&parity_document(case));
         assert!(
             matches!(refused, Err(error) if error.code() == code),
             "parity refusal {name} was accepted or refused for another reason"

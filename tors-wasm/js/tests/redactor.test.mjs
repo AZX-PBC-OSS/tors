@@ -2721,9 +2721,12 @@ test("key matcher limits preserve argument and disposal error precedence", () =>
 
 /**
  * The shared cross-surface rule matrix: one portable rule sequence per case plus the
- * text it must scrub, and, for a combined pipeline, the wider scan expectations
- * (`spans`, `report_counts`, `contains`, `labels`, and the folded set). Consumed unchanged by the
- * Rust core tests, the Python tests, and the WASM Rust tests.
+ * text it must scrub, the redactor-level options it carries, and, for a combined
+ * pipeline, the wider scan expectations (`spans`, `report_counts`, `contains`,
+ * `labels`, and the folded set). A case may instead expect a runtime refusal
+ * (`runtime_error`, or `report_error` for the methods that can never answer a
+ * fail-closed value). Consumed unchanged by the Rust core tests, the Python tests,
+ * and the WASM Rust tests.
  */
 const RULE_PARITY_MATRIX = JSON.parse(
   readFileSync(
@@ -2732,11 +2735,65 @@ const RULE_PARITY_MATRIX = JSON.parse(
   ),
 );
 
+/** The portable spec key to this package's option spelling. */
+const PARITY_OPTION_FIELDS = {
+  max_rounds: "maxRounds",
+  max_spans: "maxSpans",
+  max_input_chars: "maxInputChars",
+  on_limit_exceeded: "onLimitExceeded",
+  overflow_replacement: "overflowReplacement",
+  default_replace: "defaultReplace",
+};
+
+/** The redactor-level options a parity case carries, in this package's names. */
+function parityOptions(entry) {
+  const options = {};
+  for (const [spec, option] of Object.entries(PARITY_OPTION_FIELDS)) {
+    if (spec in entry) {
+      options[option] = entry[spec];
+    }
+  }
+  return options;
+}
+
+function parityCompile(entry) {
+  const options = parityOptions(entry);
+  return Object.keys(options).length === 0
+    ? CompiledRedactor.fromRules(entry.rules)
+    : CompiledRedactor.fromRules(entry.rules, options);
+}
+
 test("the redactor agrees with the cross-surface rule parity matrix", () => {
   for (const entry of RULE_PARITY_MATRIX.cases) {
-    const { name, rules, text, scrub } = entry;
-    withHandle(CompiledRedactor.fromRules(rules), (redactor) => {
+    const { name, text, scrub } = entry;
+    const mode = entry.fold_mode ?? "ascii_printable";
+    withHandle(parityCompile(entry), (redactor) => {
+      if ("runtime_error" in entry) {
+        for (const [method, call] of [
+          ["scrub", () => redactor.scrub(text)],
+          ["scrubFolded", () => redactor.scrubFolded(text, mode)],
+          ["scrubReport", () => redactor.scrubReport(text)],
+          ["findSpans", () => redactor.findSpans(text)],
+          ["findSpansFolded", () => redactor.findSpansFolded(text, { mode })],
+        ]) {
+          refused(entry.runtime_error, call);
+        }
+        return;
+      }
       assert.equal(redactor.scrub(text), scrub, name);
+      if ("report_error" in entry) {
+        if ("scrub_folded" in entry) {
+          assert.equal(redactor.scrubFolded(text, mode), entry.scrub_folded, name);
+        }
+        for (const call of [
+          () => redactor.scrubReport(text),
+          () => redactor.findSpans(text),
+          () => redactor.findSpansFolded(text, { mode }),
+        ]) {
+          refused(entry.report_error, call);
+        }
+        return;
+      }
       // A combined case carries the wider scan expectations; each one is asserted
       // when present, so a surface that wires only the plain scrub cannot pass.
       if ("contains" in entry) {
@@ -2755,7 +2812,6 @@ test("the redactor agrees with the cross-surface rule parity matrix", () => {
         assert.deepEqual(report.spans, entry.spans, name);
       }
       if ("scrub_folded" in entry) {
-        const mode = entry.fold_mode;
         assert.equal(redactor.scrubFolded(text, mode), entry.scrub_folded, name);
         assert.equal(redactor.containsFolded(text, mode), entry.contains_folded, name);
         assert.deepEqual(
@@ -2773,11 +2829,11 @@ test("the redactor agrees with the cross-surface rule parity matrix", () => {
       }
     });
   }
-  for (const { name, rules, refusal_code } of RULE_PARITY_MATRIX.refusals) {
+  for (const entry of RULE_PARITY_MATRIX.refusals) {
     try {
-      refused(refusal_code ?? "invalid_spec", () => CompiledRedactor.fromRules(rules));
+      refused(entry.refusal_code ?? "invalid_spec", () => parityCompile(entry));
     } catch (error) {
-      assert.fail(`${name}: ${error.message}`);
+      assert.fail(`${entry.name}: ${error.message}`);
     }
   }
 });

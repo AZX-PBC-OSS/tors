@@ -2,10 +2,10 @@
 //! engine's public output contract on arbitrary text.
 //!
 //! The spec is generated from the fuzzer's bytes into the real `RuleSpec`
-//! vocabulary (every rule kind, the validator set, the replacement modes, both
-//! boundary shapes, the key/quotation modes), so the compiler's validation
-//! surface is exercised too: a refusal must be a `RedactorError` carrying a
-//! message, never a panic.
+//! vocabulary (every rule kind including `url` with its scheme and host lists,
+//! the validator set, the replacement modes, both boundary shapes, the
+//! key/quotation modes), so the compiler's validation surface is exercised too:
+//! a refusal must be a `RedactorError` carrying a message, never a panic.
 //!
 //! For every spec that compiles, on each text:
 //!
@@ -48,7 +48,12 @@
 //!
 //! Fixed cells run each iteration as well: the **assembled preset pipeline**
 //! (one literal rule beside all seven namespace presets in one redactor), the
-//! **non-retriggering idempotence** lane, the **api-key list boundary** lane
+//! **multi-round convergence** lane (a fuzzed budget in `1..=4`: every scan
+//! either converges inside the growth ceiling or refuses `RoundLimitExceeded`,
+//! with the report and span list agreeing with the scrub), the **round span
+//! budget** lane (a self-idempotent match charges one span across rounds while
+//! a second changing edit is refused), the **non-retriggering idempotence**
+//! lane, the **api-key list boundary** lane
 //! (every RFC 9110 comma-OWS element masks and the logfmt field behind the list
 //! stays, both alone and in `log:all`), the **strict auth list boundary** lane
 //! (unknown-scheme credential shapes mask, the logfmt field behind a credential
@@ -164,9 +169,28 @@ fn kv_keys(case: &RuleCase) -> Vec<String> {
     ]
 }
 
+/// A usable RFC 3986 scheme from the fuzzer's seed: the allowed byte class,
+/// with a leading letter when the filtered run starts with a digit, and the
+/// scanner's 64-byte bound.
+fn url_scheme(raw: &str) -> String {
+    let mut scheme: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        .collect();
+    if !scheme
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
+    {
+        scheme.insert(0, 's');
+    }
+    scheme.truncate(tors::url_scan_impl::MAX_SCHEME_BYTES);
+    scheme
+}
+
 fn build(case: &RuleCase, index: usize) -> RuleSpec {
     let name = format!("r{index}");
-    let mut spec = match case.kind % 6 {
+    let mut spec = match case.kind % 7 {
         0 => {
             let mut builtins = vec![
                 "log:uri_userinfo",
@@ -276,6 +300,35 @@ fn build(case: &RuleCase, index: usize) -> RuleSpec {
                 right: boundary(&case.chars, case.count),
             },
         ),
+        // A URL is redacted whole, so a capture-preserving replacement and a
+        // generic validator are both meaningless on it. The arm below picks
+        // those fields for the URL kind specifically; this one supplies the
+        // scanner's own lists.
+        6 => {
+            let schemes = match case.count % 4 {
+                0 => vec!["http".to_owned(), "https".to_owned()],
+                1 => vec!["FTP".to_owned()],
+                2 => vec!["file".to_owned(), "ssh".to_owned()],
+                _ => vec![url_scheme(&case.chars)],
+            };
+            let allow_hosts = match case.allow_mode % 5 {
+                0 => Vec::new(),
+                1 => vec!["example.com".to_owned()],
+                2 => vec!["*.internal.test".to_owned()],
+                3 => vec!["[2001:db8::1]".to_owned(), "10.0.0.1".to_owned()],
+                _ if case.flag_a && case.flag_b => {
+                    vec![format!("https://{}", seed(&case.text, "docs.example.com"))]
+                }
+                _ => vec!["docs.example.com".to_owned(), "*.example.org".to_owned()],
+            };
+            rule(
+                &name,
+                RuleSpecKind::Url {
+                    schemes,
+                    allow_hosts,
+                },
+            )
+        }
         _ => {
             let key_match = match case.count % 3 {
                 0 => KeyMatch::Exact,
@@ -327,9 +380,10 @@ fn build(case: &RuleCase, index: usize) -> RuleSpec {
             )
         }
     };
+    let is_url = matches!(spec.kind, RuleSpecKind::Url { .. });
     spec.priority = i16::from(case.priority);
     spec.stage = case.stage % 4;
-    spec.validator = if case.validator.is_multiple_of(4) {
+    spec.validator = if is_url || case.validator.is_multiple_of(4) {
         None
     } else {
         Some(
@@ -346,6 +400,10 @@ fn build(case: &RuleCase, index: usize) -> RuleSpec {
         3 => Some(Replace::Token(None)),
         4 => Some(Replace::Token(Some("tok".to_owned()))),
         5 => Some(Replace::Drop),
+        // A URL has no capture to mask. Masking the whole token keeps the URL
+        // lane reachable instead of turning every such iteration into a
+        // compile refusal.
+        _ if is_url => Some(Replace::Literal("<masked>".to_owned())),
         _ => Some(Replace::MaskCapture(seed(&case.chars, "***").to_owned())),
     };
     let allow_seed = seed(&case.chars, "allowed");
@@ -871,6 +929,225 @@ fn assert_input_limited(result: std::result::Result<(), RedactorError>, label: &
         "{label} reported the wrong refusal for {text:?}: {}",
         error.message()
     );
+}
+
+/// A converged output stays inside `B = max(8N, 64 KiB, 2 * L0)`, with
+/// `L0` measured in the same raw or folded lane as the output.
+fn check_round_growth(text: &str, out: &str, round0: &str, max_rounds: usize) {
+    if max_rounds == 1 {
+        return;
+    }
+    let proportional = text
+        .len()
+        .checked_mul(8)
+        .expect("a converged scan has a representable input growth bound");
+    let round0_proportional = round0
+        .len()
+        .checked_mul(2)
+        .expect("a converged scan has a representable first-round growth bound");
+    let bound = proportional.max(64 * 1024).max(round0_proportional);
+    assert!(
+        out.len() <= bound,
+        "a converged multi-round output of {} bytes passed the {bound}-byte ceiling for {text:?}",
+        out.len()
+    );
+}
+
+/// The multi-round contract: each lane either reaches a fixed point inside
+/// its growth ceiling or refuses `RoundLimitExceeded`. Folding can reveal a
+/// changing match where the raw lane has none, so the lanes need not agree on
+/// success. Within the raw lane, the report stays the scrub plus the same
+/// resolved span list; both lanes check their own spans and borrowed identity.
+fn check_multi_round(text: &str, specs: impl Fn() -> Vec<RuleSpec>, max_rounds: usize) {
+    let mut options = CompiledRedactorOptions::default();
+    options.max_rounds = max_rounds;
+    let redactor = match CompiledRedactor::compile_with_options(specs(), options) {
+        Ok(redactor) => redactor,
+        Err(error) => {
+            assert!(
+                !error.message().is_empty(),
+                "a compile refusal carried an empty message"
+            );
+            return;
+        }
+    };
+    let mode = tors::fold_impl::Mode::AsciiPrintable;
+    let fullstop = mode.folds_fullstop();
+
+    match (
+        redactor.scrub(text),
+        redactor.scrub_report(text),
+        redactor.find_spans(text, true),
+    ) {
+        (Ok(out), Ok(report), Ok(spans)) => {
+            assert_eq!(
+                report.text,
+                out.as_ref(),
+                "the report's text is not the multi-round scrub's on {text:?}"
+            );
+            assert_eq!(
+                report.spans, spans,
+                "the report's spans are not the multi-round find_spans' on {text:?}"
+            );
+            check_spans(text, &report.spans, false);
+            if out.as_ref() == text {
+                assert!(
+                    matches!(out, Cow::Borrowed(_)),
+                    "an unchanged multi-round output must be the borrow on {text:?}"
+                );
+            }
+            if max_rounds > 1 {
+                let single = CompiledRedactor::compile(specs(), None, None)
+                    .expect("the same specs compile with their defaults");
+                let round0 = single.scrub(text).expect("no limit is configured");
+                check_round_growth(text, &out, &round0, max_rounds);
+            }
+        }
+        (Err(out), Err(report), Err(spans)) => {
+            for (method, error) in [
+                ("scrub", out),
+                ("scrub_report", report),
+                ("find_spans", spans),
+            ] {
+                assert_eq!(
+                    error.kind(),
+                    RedactorErrorKind::RoundLimitExceeded,
+                    "{method} refused for another reason on {text:?}: {}",
+                    error.message()
+                );
+            }
+        }
+        (out, report, spans) => panic!(
+            "raw multi-round methods disagreed on {text:?}: scrub={out:?}, \
+             report={report:?}, spans={spans:?}"
+        ),
+    }
+
+    match (
+        redactor.scrub_folded(text, mode, fullstop, None),
+        redactor.find_spans_folded(text, mode, fullstop, None, true),
+    ) {
+        (Ok(out), Ok(spans)) => {
+            check_spans(text, &spans, false);
+            if out.as_ref() == text {
+                assert!(
+                    matches!(out, Cow::Borrowed(_)),
+                    "an unchanged folded multi-round output must be the borrow on {text:?}"
+                );
+            }
+            if max_rounds > 1 {
+                let single = CompiledRedactor::compile(specs(), None, None)
+                    .expect("the same specs compile with their defaults");
+                let round0 = single
+                    .scrub_folded(text, mode, fullstop, None)
+                    .expect("no limit is configured");
+                check_round_growth(text, &out, &round0, max_rounds);
+            }
+        }
+        (Err(out), Err(spans)) => {
+            for (method, error) in [("scrub_folded", out), ("find_spans_folded", spans)] {
+                assert_eq!(
+                    error.kind(),
+                    RedactorErrorKind::RoundLimitExceeded,
+                    "{method} refused for another reason on {text:?}: {}",
+                    error.message()
+                );
+            }
+        }
+        (out, spans) => panic!(
+            "folded multi-round methods disagreed on {text:?}: \
+             scrub_folded={out:?}, spans={spans:?}"
+        ),
+    }
+}
+
+/// The round accounting that no-op suppression and the span budget share: a
+/// self-idempotent rule charges one span across every round, while a genuinely
+/// second changing edit is refused once the budget is spent.
+fn check_round_span_budget() {
+    let kv = rule(
+        "kv",
+        RuleSpecKind::Kv {
+            keys: vec!["password".to_owned()],
+            key_match: KeyMatch::Exact,
+            separators: "._-".to_owned(),
+            anchors: vec![Anchor::Query, Anchor::Conninfo],
+            allow_spaces: false,
+            quote_modes: vec![QuoteMode::Single, QuoteMode::Double, QuoteMode::Unquoted],
+            case_insensitive: true,
+            split_camel_case: false,
+            separator_equivalence: false,
+            case_fold: KeyCaseFold::Ascii,
+            preserve_key: true,
+        },
+    );
+    let mut options = CompiledRedactorOptions::default();
+    options.max_rounds = 2;
+    options.max_spans = Some(1);
+    let redactor = CompiledRedactor::compile_with_options(vec![kv], options)
+        .expect("the self-idempotent spec compiles");
+    let report = redactor
+        .scrub_report("password=hunter2")
+        .expect("one charged span fits a budget of one");
+    assert_eq!(
+        report.counts,
+        vec![("kv".to_owned(), 1)],
+        "the repeated no-op match was charged a second time"
+    );
+    assert_eq!(
+        report.spans.len(),
+        1,
+        "the repeated no-op match added a span"
+    );
+
+    let rewrite = |name: &str, stage: u8, from: &str, to: &str| {
+        let mut spec = rule(
+            name,
+            RuleSpecKind::Literals {
+                literals: vec![from.to_owned()],
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+            },
+        );
+        spec.stage = stage;
+        spec.replace = Some(Replace::Literal(to.to_owned()));
+        spec
+    };
+    let mut options = CompiledRedactorOptions::default();
+    options.max_rounds = 2;
+    options.max_spans = Some(1);
+    let tight = CompiledRedactor::compile_with_options(
+        vec![
+            rewrite("grow", 1, "G", "XY"),
+            rewrite("expand", 0, "XY", "abcdefghijkl"),
+        ],
+        options,
+    )
+    .expect("the cascade compiles");
+    let error = tight
+        .scrub("G")
+        .expect_err("the second changing span is refused");
+    assert_eq!(error.kind(), RedactorErrorKind::SpanLimitExceeded);
+}
+
+/// Folding can reveal a changing rule where the raw lane has no match. That
+/// lane may refuse its round budget while the raw lane is already converged.
+fn check_folded_round_lane_independence() {
+    let specs = || {
+        let mut spec = rule(
+            "double",
+            RuleSpecKind::Literals {
+                literals: vec!["ab".to_owned()],
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+            },
+        );
+        spec.replace = Some(Replace::Literal("abab".to_owned()));
+        vec![spec]
+    };
+    check_multi_round("a\u{200b}b", specs, 2);
 }
 
 /// The checked `max_spans` budget: the exact redaction count succeeds and one
@@ -1574,6 +1851,8 @@ struct Case {
     first: RuleCase,
     second: RuleCase,
     keys: KeyMatcherCase,
+    /// Picks the round budget `1..=4` the convergence lanes compile with.
+    max_rounds: u8,
 }
 
 fuzz_target!(|case: Case| {
@@ -1609,13 +1888,22 @@ fuzz_target!(|case: Case| {
     );
 
     // `RuleSpec` is consumed by compile, so each text gets freshly built specs.
+    let max_rounds = 1 + usize::from(case.max_rounds % 4);
     for text in [case.text.as_str(), augmented.as_str()] {
         check_one(text, vec![build(&case.first, 0)]);
         check_one(text, vec![build(&case.second, 1)]);
         check_one(text, vec![build(&case.first, 0), build(&case.second, 1)]);
+        check_multi_round(text, || vec![build(&case.first, 0)], max_rounds);
+        check_multi_round(
+            text,
+            || vec![build(&case.first, 0), build(&case.second, 1)],
+            max_rounds,
+        );
     }
 
     check_max_spans();
+    check_round_span_budget();
+    check_folded_round_lane_independence();
     check_idempotence();
     check_api_key_list_boundaries();
     check_auth_header_list_boundaries();
