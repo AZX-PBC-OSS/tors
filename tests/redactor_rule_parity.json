@@ -1,5 +1,5 @@
 {
-  "comment": "The canonical cross-surface redaction-rule parity matrix: one shared set of portable rule-sequence specs, input texts, and expected outputs that every surface's hermetic suite consumes unchanged (Rust core tests in src/redactor_impl.rs, Python tests/test_redactor.py, WASM Rust tests tors-wasm/tests/compiled.rs, and the built package's tors-wasm/js/tests/redactor.test.mjs). The documents speak the portable schema exactly (snake_case, absent fields taking the documented defaults), so each suite compiles them through its own constructor and asserts the same scrubbed output. Every case pins an exemption list, a `kv` key-matching option, a `literals` set with its boundaries, case folding, and containment order, or a namespace preset builtin with its allowlist; the refusals are rejections every surface must refuse with its own error type, including the strict `null` refusals for `allow_case_insensitive` and a `literals` set's `case_insensitive` and `literals`, so a surface that silently defaults one fails here. A case may carry the wider scan expectations of a combined pipeline: `spans` (the resolved `find_spans` report, each span naming its rule and label), `report_counts` (the per-rule `scrub_report` counts, whose text and spans must equal `scrub` and `spans`), `contains`, `labels` (the `matched_labels` classification, sorted and deduplicated), and, under `fold_mode`, `scrub_folded`, `spans_folded`, `contains_folded`, and `labels_folded` (the `matched_labels_folded` classification). Each suite asserts every expectation a case carries, so a surface that wires only the plain scrub fails the combined cases. A refusal's optional `refusal_code` names the wire code the coded WASM surfaces must answer (`invalid_spec` when absent, `invalid_rule` for unknown vocabulary such as an invented builtin alias), while the uncoded Rust core and Python surfaces only require a refusal.",
+  "comment": "The canonical cross-surface redaction-rule parity matrix: one shared set of portable rule-sequence specs, input texts, and expected outputs that every surface's hermetic suite consumes unchanged (Rust core tests in src/redactor_impl.rs, Python tests/test_redactor.py, WASM Rust tests tors-wasm/tests/compiled.rs, and the built package's tors-wasm/js/tests/redactor.test.mjs). The documents speak the portable schema exactly (snake_case, absent fields taking the documented defaults), so each suite compiles them through its own constructor and asserts the same scrubbed output. Every case pins an exemption list, a `kv` key-matching option, a `literals` set with its boundaries, case folding, and containment order, or a namespace preset builtin with its allowlist; the refusals are rejections every surface must refuse with its own error type, including the strict `null` refusals for `allow_case_insensitive` and a `literals` set's `case_insensitive` and `literals`, so a surface that silently defaults one fails here. A case may carry the wider scan expectations of a combined pipeline: `spans` (the resolved `find_spans` report, each span naming its rule and label; non-empty `spans` offsets are ASCII, where codepoints and UTF-16 code units agree, and astral cases omit `spans`), `report_counts` (the per-rule `scrub_report` counts, whose text and spans must equal `scrub` and `spans`), `contains`, `labels` (the `matched_labels` classification, sorted and deduplicated), and, under `fold_mode`, `scrub_folded`, `spans_folded`, `contains_folded`, and `labels_folded` (the `matched_labels_folded` classification). Each suite asserts every expectation a case carries, so a surface that wires only the plain scrub fails the combined cases. A refusal's optional `refusal_code` names the wire code the coded WASM surfaces must answer (`invalid_spec` when absent, `invalid_rule` for unknown vocabulary such as an invented builtin alias), while the uncoded Rust core and Python surfaces only require a refusal.",
   "cases": [
     {
       "name": "allow-prefixes-exempt-the-kv-value",
@@ -1456,6 +1456,44 @@
         { "start": 38, "end": 58, "rule": "auth", "label": "auth" }
       ],
       "report_counts": { "auth": 1 },
+      "contains": true
+    },
+    {
+      "name": "auth-headers-strict-later-element-only-prefix-masks-whole",
+      "labels": ["auth"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "auth",
+          "builtin": "log:auth_headers_strict",
+          "allow_prefixes": ["secret-"]
+        }
+      ],
+      "text": "Authorization: CustomScheme public-a, secret-b",
+      "scrub": "Authorization: ***",
+      "spans": [
+        { "start": 15, "end": 46, "rule": "auth", "label": "auth" }
+      ],
+      "report_counts": { "auth": 1 },
+      "contains": true
+    },
+    {
+      "name": "api-key-headers-later-element-only-prefix-masks-whole",
+      "labels": ["keys"],
+      "rules": [
+        {
+          "kind": "builtin",
+          "name": "keys",
+          "builtin": "log:api_key_headers",
+          "allow_prefixes": ["private-"]
+        }
+      ],
+      "text": "x-api-key: public-a, private-secret",
+      "scrub": "x-api-key: ***",
+      "spans": [
+        { "start": 11, "end": 35, "rule": "keys", "label": "keys" }
+      ],
+      "report_counts": { "keys": 1 },
       "contains": true
     }
   ],

@@ -131,7 +131,12 @@ scheme name, so repr-style outer quotes and query-`&` boundaries keep working
 and a padded `token68` credential with one or more trailing `=` bytes (`abc=`
 or `abc==`, as in `Authorization: Bearer abc==`) masks like any other. This is
 a breaking change from earlier releases that masked the
-whole suffix after a known-scheme single token.
+whole suffix after a known-scheme single token. On bare-led unknown-scheme or
+scheme-less lists, a quoted or closer-led element after `, ` ends masking just
+like `api_key_headers` (`Authorization: CustomScheme k1, "value"` becomes
+`Authorization: ***, "value"`), whereas a leading `#auth-param` list
+(`Authorization: CustomScheme id=1, "value"`) fails closed to
+`Authorization: ***`.
 
 Disclosed `auth_headers_strict` residuals (material after a resolved single
 credential that the lane cannot distinguish from diagnostic prose):

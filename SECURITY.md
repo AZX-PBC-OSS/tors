@@ -78,7 +78,12 @@ becomes `Authorization: Bearer ***, k2`); trailing logfmt after a resolved
 credential or list survives (`Authorization: opaque_tok, next=1` becomes
 `Authorization: ***, next=1`, and
 `Authorization: CustomScheme k1, k2 request_id=abc` becomes
-`Authorization: *** request_id=abc`). A `'` and an
+`Authorization: *** request_id=abc`). On bare-led unknown-scheme or scheme-less
+lists, a quoted or closer-led element after `, ` ends masking just like
+`api_key_headers` (`Authorization: CustomScheme k1, "value"` becomes
+`Authorization: ***, "value"`), whereas a leading `#auth-param` list
+(`Authorization: CustomScheme id=1, "value"`) fails closed to
+`Authorization: ***`. A `'` and an
 `&` never join an unknown scheme name, so repr-style outer quotes and
 query-`&` boundaries keep working. The known-scheme single-credential
 boundary is itself a breaking change from earlier releases,

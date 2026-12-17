@@ -156,7 +156,12 @@ repr-style outer quotes and query-`&` boundaries keep working
 (`Error('failed Authorization: opaque_tok' status=200)` masks only the token,
 and `Authorization: & status=200` stays unchanged), and a padded `token68`
 credential with one or more trailing `=` bytes (`abc=` or `abc==`, as in
-`Authorization: Bearer abc==`) masks like any other.
+`Authorization: Bearer abc==`) masks like any other. On bare-led unknown-scheme
+or scheme-less lists, a quoted or closer-led element after `, ` ends masking
+just like `api_key_headers` (`Authorization: CustomScheme k1, "value"` becomes
+`Authorization: ***, "value"`), whereas a leading `#auth-param` list
+(`Authorization: CustomScheme id=1, "value"`) fails closed to
+`Authorization: ***`.
 
 ```ts
 scrubLogText("connect postgres://worker@db.internal:5432/prod", ["uri_userinfo_full"]);

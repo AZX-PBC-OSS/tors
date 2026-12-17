@@ -1601,7 +1601,12 @@ Twenty names, one closed set:
   fields (`Authorization: CustomScheme token=secret status=200` becomes
   `Authorization: *** status=200`), and logfmt following a resolved list
   survives (`Authorization: CustomScheme k1, k2 request_id=abc` becomes
-  `Authorization: *** request_id=abc`). A bare first token that is itself no
+  `Authorization: *** request_id=abc`). On bare-led unknown-scheme or
+  scheme-less lists, a quoted or closer-led element after `, ` ends masking
+  just like `api_key_headers` (`Authorization: CustomScheme k1, "value"`
+  becomes `Authorization: ***, "value"`), whereas a leading `#auth-param` list
+  (`Authorization: CustomScheme id=1, "value"`) fails closed to
+  `Authorization: ***`. A bare first token that is itself no
   `name=value` parameter masks a following non-anchor field too, so
   `Authorization: opaque_tok status=500` and
   `Authorization: opaque_tok status=200` become `Authorization: ***`
