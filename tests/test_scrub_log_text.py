@@ -2962,6 +2962,31 @@ class TestAuthHeadersStrict:
         assert reference_scrub_log_text(expected, AUTH_STRICT) == expected, expected
 
     @pytest.mark.parametrize(
+        "text",
+        [
+            "Authorization: CustomScheme k1, k2=v2, secret request_id=abc",
+            "Authorization: CustomScheme k2=v2, secret request_id=abc",
+            "Authorization: CustomScheme k1, k2=v2, abc== request_id=abc",
+            "Authorization: CustomScheme k2=v2, abc== request_id=abc",
+            "Authorization: CustomScheme k2=v2, abc= request_id=abc",
+        ],
+        ids=[
+            "direct-comma-transition",
+            "parameter-led-list",
+            "direct-comma-padding",
+            "parameter-led-padding",
+            "parameter-led-single-padding",
+        ],
+    )
+    def test_unknown_scheme_param_lists_preserve_trailing_logfmt(self, text: str) -> None:
+        expected = "Authorization: *** request_id=abc"
+
+        assert scrub_log_text(text, AUTH_STRICT) == expected
+        assert reference_scrub_log_text(text, AUTH_STRICT) == expected
+        assert scrub_log_text(expected, AUTH_STRICT) == expected
+        assert reference_scrub_log_text(expected, AUTH_STRICT) == expected
+
+    @pytest.mark.parametrize(
         ("text", "expected"),
         [
             # The unknown-scheme scan excludes the quote and `&` bytes that
@@ -2992,6 +3017,10 @@ class TestAuthHeadersStrict:
             (
                 "Authorization: CustomScheme access_token=secret",
                 "Authorization: *** access_token=secret",
+            ),
+            (
+                "Authorization: CustomScheme k2=v2, access_token=secret",
+                "Authorization: ***, access_token=secret",
             ),
             (
                 "Authorization: opaque_tok Cookie: sid=1",

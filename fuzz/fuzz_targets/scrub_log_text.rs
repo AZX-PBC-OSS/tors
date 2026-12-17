@@ -14,6 +14,10 @@
 //! the chain: each rule must clear its own shapes without a sibling rule's
 //! help. The api-key lane also asserts its list boundary: every RFC 9110
 //! comma-OWS element masks, and the logfmt field behind the list stays.
+//! The strict auth-header lane asserts the same across unknown-scheme values
+//! (padded `token68`, unquoted parameters, comma-OWS lists, direct-comma
+//! `#auth-param` transitions, quote- and closer-led values) and the padded
+//! `token68` siblings on both `Authorization` and `x-api-key`.
 
 #![no_main]
 
@@ -549,6 +553,109 @@ fuzz_target!(|s: &str| {
     assert_secret_absent(&secret, RuleSet::ALL, &api_key_list_with_field);
     assert_trailing_field_kept(RuleSet::API_KEY_HEADERS, &api_key_list_with_field);
     assert_trailing_field_kept(RuleSet::ALL, &api_key_list_with_field);
+
+    // The strict auth-header lane's unknown-scheme shapes: a bare scheme word
+    // followed by a padded `token68`, a single unquoted parameter, a comma-OWS
+    // list, a direct-comma `#auth-param` transition, and quote- or closer-led
+    // values. Every one masks its credential, and an already-redacted `***`
+    // prefix stays in place.
+    let strict_unknown_scheme_shapes = [
+        format!("Authorization: CustomScheme {secret}=="),
+        format!("Authorization: CustomScheme dXNlcjpwYXNz{secret}=="),
+        format!("Authorization: CustomScheme dXNlcjpwYXNz{secret}="),
+        format!("Authorization: CustomScheme token={secret}"),
+        format!("Authorization: CustomScheme k1, {secret}"),
+        format!("Authorization: CustomScheme k1, token={secret}"),
+        format!("Authorization: CustomScheme k1, k2=v2, {secret}"),
+        format!("Authorization: CustomScheme k1, {secret}, {secret}"),
+        format!("Authorization: CustomScheme \"{secret}\""),
+        format!("Authorization: CustomScheme ){secret}"),
+        format!("Authorization: CustomScheme \"a\"{secret}"),
+        format!("Authorization: *** {secret}=="),
+        format!("Proxy-Authorization: CustomScheme {secret}=="),
+    ];
+    assert_secret_absent(
+        &secret,
+        RuleSet::AUTH_HEADERS_STRICT,
+        &strict_unknown_scheme_shapes,
+    );
+    assert_secret_absent(&secret, RuleSet::ALL, &strict_unknown_scheme_shapes);
+
+    // The class-wide padded `token68` siblings: an empty or padding-shaped
+    // glued `name=` no longer terminates a preceding value, so the credential
+    // masks whole in every `Authorization` frame the lane touches.
+    let padded_token68_shapes = [
+        format!("Authorization: {secret}=="),
+        format!("Authorization: Bearer {secret}=="),
+        format!("Authorization: Bearer \"unclosed {secret}=="),
+        format!("Authorization: Bearer abcdef123456){secret}=="),
+        format!("Authorization: ) {secret}=="),
+        format!("Authorization: &{secret}=="),
+        format!("Authorization: *** {secret}=="),
+    ];
+    assert_secret_absent(
+        &secret,
+        RuleSet::AUTH_HEADERS_STRICT,
+        &padded_token68_shapes,
+    );
+    assert_secret_absent(&secret, RuleSet::ALL, &padded_token68_shapes);
+
+    // The `x-api-key` lane's padded siblings ride the same predicate.
+    let api_key_padded_token68_shapes = [
+        format!("x-api-key: {secret}=="),
+        format!("x-api-key: prefix {secret}=="),
+        format!("x-api-key: prefix {secret}="),
+        format!("x-api-key: *** {secret}=="),
+        format!("x-api-key: k1, {secret}=="),
+        format!("x_api_key={secret}=="),
+    ];
+    assert_secret_absent(
+        &secret,
+        RuleSet::API_KEY_HEADERS,
+        &api_key_padded_token68_shapes,
+    );
+    assert_secret_absent(&secret, RuleSet::ALL, &api_key_padded_token68_shapes);
+
+    // Every unknown-scheme shape stops at the whitespace-delimited logfmt
+    // field behind it, so masking the credential never consumes the rest of
+    // the record.
+    let strict_auth_shapes_with_field = [
+        format!("Authorization: CustomScheme {secret} request_id=abc"),
+        format!("Authorization: CustomScheme {secret}== request_id=abc"),
+        format!("Authorization: CustomScheme token={secret} request_id=abc"),
+        format!("Authorization: CustomScheme k1, {secret} request_id=abc"),
+        format!("Authorization: CustomScheme k1, k2, {secret} request_id=abc"),
+        format!("Authorization: CustomScheme k1, k2=v2, {secret} request_id=abc"),
+        format!("Authorization: CustomScheme k2=v2, {secret} request_id=abc"),
+        format!("Authorization: CustomScheme k1, k2=v2, {secret}== request_id=abc"),
+        format!("Authorization: CustomScheme k2=v2, {secret}== request_id=abc"),
+        format!("Authorization: CustomScheme k2=v2, {secret}= request_id=abc"),
+        format!("Authorization: CustomScheme \"{secret}\" request_id=abc"),
+        format!("Authorization: CustomScheme ){secret} request_id=abc"),
+        format!("Authorization: CustomScheme \"a\"{secret} request_id=abc"),
+        format!("Authorization: ***, , {secret} request_id=abc"),
+    ];
+    assert_secret_absent(
+        &secret,
+        RuleSet::AUTH_HEADERS_STRICT,
+        &strict_auth_shapes_with_field,
+    );
+    assert_secret_absent(&secret, RuleSet::ALL, &strict_auth_shapes_with_field);
+    assert_trailing_field_kept(RuleSet::AUTH_HEADERS_STRICT, &strict_auth_shapes_with_field);
+    assert_trailing_field_kept(RuleSet::ALL, &strict_auth_shapes_with_field);
+
+    let api_key_padded_with_field = [
+        format!("x-api-key: k1, {secret}== request_id=abc"),
+        format!("x-api-key: *** {secret}== request_id=abc"),
+    ];
+    assert_secret_absent(
+        &secret,
+        RuleSet::API_KEY_HEADERS,
+        &api_key_padded_with_field,
+    );
+    assert_secret_absent(&secret, RuleSet::ALL, &api_key_padded_with_field);
+    assert_trailing_field_kept(RuleSet::API_KEY_HEADERS, &api_key_padded_with_field);
+    assert_trailing_field_kept(RuleSet::ALL, &api_key_padded_with_field);
 
     // A nested scheme at a flattened record boundary still masks its inner
     // credential and preserves the separator and following record.

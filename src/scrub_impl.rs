@@ -3439,9 +3439,17 @@ fn auth_param_quote_frame(bytes: &[u8], i: usize) -> Option<(AuthValueFrame, usi
 /// to the bare line/record boundary instead of leaving trailing parameters
 /// exposed. Trailing log fields that are not comma-introduced (`status=200`
 /// after a space or `; next=ok`) are not part of the list, so the mask stops
-/// before them. Every byte is visited once: the walk only moves forward, so no
-/// candidate can re-read another's bytes.
-fn auth_param_list_end_detailed(text: &str, from: usize, stop_at_amp: bool) -> (usize, bool) {
+/// before them. When `fail_closed_on_non_param` is false, an anchor,
+/// padding-shaped token, or non-parameter after a comma instead returns the
+/// last completed value boundary so the unknown-scheme walk can resume at the
+/// comma and classify that element. Each element is inspected a bounded number
+/// of times and the walk only moves forward, so the scan stays linear.
+fn auth_param_list_end_detailed(
+    text: &str,
+    from: usize,
+    stop_at_amp: bool,
+    fail_closed_on_non_param: bool,
+) -> (usize, bool) {
     let bytes = text.as_bytes();
     let limit = bytes.len();
     let mut i = from;
@@ -3449,9 +3457,20 @@ fn auth_param_list_end_detailed(text: &str, from: usize, stop_at_amp: bool) -> (
     let mut after_comma = false;
     let mut saw_comma_or_quote = false;
     loop {
+        if after_comma
+            && !fail_closed_on_non_param
+            && (is_strict_anchor_at(bytes, i)
+                || is_glued_eq_padding_before_hspace(text, i)
+                || matches!(classify_auth_param_start(text, i), AuthParamStart::NotParam))
+        {
+            // The outer strict walk owns the boundary classification after a
+            // parsed parameter prefix. Resume at its comma so a padding-shaped
+            // element or recognized anchor is not consumed as another parameter.
+            return (last_value_end, saw_comma_or_quote);
+        }
         if !bytes.get(i).is_some_and(u8::is_ascii_alphanumeric) {
             return (
-                if after_comma {
+                if after_comma && fail_closed_on_non_param {
                     auth_bare_fail_closed_end(text, i, stop_at_amp)
                 } else {
                     last_value_end
@@ -3468,7 +3487,7 @@ fn auth_param_list_end_detailed(text: &str, from: usize, stop_at_amp: bool) -> (
         i = skip_hspace(bytes, i);
         if i >= limit || bytes[i] != b'=' {
             return (
-                if after_comma {
+                if after_comma && fail_closed_on_non_param {
                     auth_bare_fail_closed_end(text, i, stop_at_amp)
                 } else {
                     last_value_end
@@ -3479,7 +3498,7 @@ fn auth_param_list_end_detailed(text: &str, from: usize, stop_at_amp: bool) -> (
         i = skip_hspace(bytes, i + 1);
         if i >= limit {
             return (
-                if after_comma {
+                if after_comma && fail_closed_on_non_param {
                     auth_bare_fail_closed_end(text, i, stop_at_amp)
                 } else {
                     last_value_end
@@ -3533,7 +3552,7 @@ fn auth_param_list_end_detailed(text: &str, from: usize, stop_at_amp: bool) -> (
 
 /// The end of the comma-separated `#auth-param` list starting at `from`.
 fn auth_param_list_end(text: &str, from: usize, stop_at_amp: bool) -> usize {
-    auth_param_list_end_detailed(text, from, stop_at_amp).0
+    auth_param_list_end_detailed(text, from, stop_at_amp, true).0
 }
 
 /// Whether a scheme-less token is credential-shaped: it must carry an ASCII
@@ -4479,7 +4498,7 @@ fn strict_auth_value(
                 }
                 AuthParamStart::Valid => {
                     let (end, saw_comma_or_quote) =
-                        auth_param_list_end_detailed(text, credential_start, query_field);
+                        auth_param_list_end_detailed(text, credential_start, query_field, false);
                     // A parameter list, or any non-anchor parameter, is the
                     // unknown scheme's own credential. A lone anchored
                     // parameter (`Authorization=Bearer secret`) is the next
@@ -5132,7 +5151,13 @@ fn strict_value_end_scan(
                                     AuthParamStart::Valid => {
                                         // Resume at the parsed end: a non-field
                                         // suffix is credential material too.
-                                        i = auth_param_list_end(text, next, query_field);
+                                        i = auth_param_list_end_detailed(
+                                            text,
+                                            next,
+                                            query_field,
+                                            false,
+                                        )
+                                        .0;
                                         continue;
                                     }
                                     AuthParamStart::Malformed(pos) => {
@@ -10751,6 +10776,30 @@ mod tests {
             (
                 "Authorization: CustomScheme k1, k2 request_id=abc",
                 "Authorization: *** request_id=abc",
+            ),
+            (
+                "Authorization: CustomScheme k1, k2=v2, secret request_id=abc",
+                "Authorization: *** request_id=abc",
+            ),
+            (
+                "Authorization: CustomScheme k2=v2, secret request_id=abc",
+                "Authorization: *** request_id=abc",
+            ),
+            (
+                "Authorization: CustomScheme k1, k2=v2, abc== request_id=abc",
+                "Authorization: *** request_id=abc",
+            ),
+            (
+                "Authorization: CustomScheme k2=v2, abc== request_id=abc",
+                "Authorization: *** request_id=abc",
+            ),
+            (
+                "Authorization: CustomScheme k2=v2, abc= request_id=abc",
+                "Authorization: *** request_id=abc",
+            ),
+            (
+                "Authorization: CustomScheme k2=v2, access_token=secret",
+                "Authorization: ***, access_token=secret",
             ),
             ("Authorization: opaque_tok, k2", "Authorization: ***"),
             (

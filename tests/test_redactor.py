@@ -1219,6 +1219,47 @@ def test_a_strict_auth_prefix_allowlist_does_not_exempt_later_list_elements(
 
 
 @pytest.mark.parametrize("spec", ["log:auth_headers_strict", "log:all"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Authorization: CustomScheme k1, k2=v2, secret request_id=abc",
+        "Authorization: CustomScheme k2=v2, secret request_id=abc",
+        "Authorization: CustomScheme k1, k2=v2, abc== request_id=abc",
+        "Authorization: CustomScheme k2=v2, abc== request_id=abc",
+        "Authorization: CustomScheme k2=v2, abc= request_id=abc",
+    ],
+    ids=[
+        "direct-comma-transition",
+        "parameter-led-list",
+        "direct-comma-padding",
+        "parameter-led-padding",
+        "parameter-led-single-padding",
+    ],
+)
+def test_a_strict_auth_param_list_preserves_trailing_logfmt(spec: str, text: str) -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.builtin("auth", spec)])
+    expected = "Authorization: *** request_id=abc"
+    spans = [
+        {
+            "start": len("Authorization: "),
+            "end": text.index(" request_id=abc"),
+            "rule": "auth",
+            "label": "auth",
+        }
+    ]
+
+    assert redactor.scrub(text) == expected
+    assert redactor.find_spans(text) == spans
+    assert redactor.scrub_report(text) == {
+        "text": expected,
+        "counts": {"auth": 1},
+        "spans": spans,
+    }
+    assert redactor.scrub(expected) == expected
+    assert redactor.find_spans(expected) == []
+
+
+@pytest.mark.parametrize("spec", ["log:auth_headers_strict", "log:all"])
 def test_a_strict_auth_allowlist_leaves_a_quoted_value_and_param_list_whole(
     spec: str,
 ) -> None:

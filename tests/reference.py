@@ -2173,21 +2173,36 @@ def _auth_param_quote_frame(text: str, i: int) -> tuple[tuple[str, str], int] | 
 
 
 def _auth_param_list_end_detailed(
-    text: str, start: int, stop_at_amp: bool = False
+    text: str,
+    start: int,
+    stop_at_amp: bool = False,
+    fail_closed_on_non_param: bool = True,
 ) -> tuple[int, bool]:
     """The end of the comma-separated `#auth-param` list at `start`, plus
     whether the list carried a comma, a quoted parameter value, or a
-    fail-closed malformed/colliding parameter value."""
+    fail-closed malformed/colliding parameter value. An unknown-scheme caller
+    disables the non-parameter fail-closed arm so its strict walk can resume
+    at the last completed value boundary and classify an anchor, padding-shaped
+    token, or non-parameter itself."""
     n = len(text)
     i = start
     last_value_end = start
     after_comma = False
     saw_comma_or_quote = False
     while True:
+        if after_comma and not fail_closed_on_non_param and (
+            _is_strict_anchor_at(text, i)
+            or _is_glued_eq_padding_before_hspace(text, i)
+            or _classify_auth_param_start(text, i)[0] == "not_param"
+        ):
+            # The outer strict walk owns this boundary classification. Resume
+            # at its comma rather than consuming a padding-shaped element or
+            # recognized anchor as another parameter.
+            return (last_value_end, saw_comma_or_quote)
         if i >= n or not _is_ascii_alnum(text[i]):
             return (
                 _auth_bare_fail_closed_end(text, i, stop_at_amp)
-                if after_comma
+                if after_comma and fail_closed_on_non_param
                 else last_value_end,
                 saw_comma_or_quote,
             )
@@ -2199,7 +2214,7 @@ def _auth_param_list_end_detailed(
         if i >= n or text[i] != "=":
             return (
                 _auth_bare_fail_closed_end(text, i, stop_at_amp)
-                if after_comma
+                if after_comma and fail_closed_on_non_param
                 else last_value_end,
                 saw_comma_or_quote,
             )
@@ -2209,7 +2224,7 @@ def _auth_param_list_end_detailed(
         if i >= n:
             return (
                 _auth_bare_fail_closed_end(text, i, stop_at_amp)
-                if after_comma
+                if after_comma and fail_closed_on_non_param
                 else last_value_end,
                 saw_comma_or_quote,
             )
@@ -3012,7 +3027,7 @@ def _strict_auth_value(
                     )
                 if param_kind == "valid":
                     end, saw_comma_or_quote = _auth_param_list_end_detailed(
-                        text, credential_start, stop_at_amp
+                        text, credential_start, stop_at_amp, False
                     )
                     # A parameter list, or any non-anchor parameter, is the
                     # unknown scheme's own credential. A lone anchored
@@ -3315,7 +3330,9 @@ def _strict_value_end_scan(
                     if param_kind == "valid":
                         # A non-field suffix after the parsed list is credential
                         # material too, so resume at the parsed end.
-                        i = _auth_param_list_end(text, nxt, query_field)
+                        i = _auth_param_list_end_detailed(
+                            text, nxt, query_field, False
+                        )[0]
                         continue
                     if param_kind == "malformed":
                         return _auth_bare_fail_closed_end(text, param_pos, query_field)
