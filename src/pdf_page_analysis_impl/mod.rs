@@ -237,9 +237,12 @@ pub(crate) fn ungated_fragmentation_falsely_scanned(
 /// how many text flows the page presents, and the geometry that says so.
 ///
 /// `gutter` is always a render-space x-corridor, never an axis of some rotated
-/// reading frame, so a quarter-turned reading frame reports no gutter at all:
+/// reading frame: text whose reading frame is a quarter turn (`90`/`270`) from
+/// the display reads as one flow (`column_count == 1`, `gutter = None`), and
 /// sideways two-column prose declines rather than publishing a corridor along
-/// the wrong axis.
+/// the wrong axis, while a `/Rotate 90|270` page whose content is turned to
+/// match reads upright in display space and supports two columns with a
+/// render-space x gutter.
 ///
 /// `None` rather than a guessed `column_count == 1` whenever the page cannot be
 /// reasoned about: a page rotation that is not a quarter turn, a non-furniture
@@ -247,9 +250,10 @@ pub(crate) fn ungated_fragmentation_falsely_scanned(
 /// non-furniture run, non-finite or degenerate geometry, a page below the
 /// evidence floor, more than one substantial orientation frame, overlapping
 /// orientation frames, a candidate gutter whose two-column evidence does not
-/// hold and which is not a confirmed single-column rail or marker column, or a
-/// multi-column block that no table rule verifies (see `analyze_page_spans`'s
-/// rule set).
+/// hold and which is not a confirmed single-column rail or marker column, a
+/// dense multi-column prose grid, a table wider than sixteen columns, an
+/// ambiguous wrapped alignment, or a multi-column block that no table rule
+/// verifies (see `analyze_page_spans`'s rule set).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColumnLayout {
@@ -258,9 +262,10 @@ pub struct ColumnLayout {
     /// The gutter corridor `(x0, x1)` in render-space points: `Some` exactly
     /// when `column_count == 2`.
     pub gutter: Option<(f32, f32)>,
-    /// The body rows of a single-column page (including any full-width
-    /// heading or banner rows, and the rows of any minor orientation frame), or
-    /// the render-left rows of a two-column page.
+    /// The emitted visual lines of a single-column page (including any
+    /// full-width heading or banner lines, rebuilt table record lines, and the
+    /// lines of any minor orientation frame), or the render-left lines of a
+    /// two-column page.
     pub left_line_count: usize,
     /// `0` on a single-column page, or the render-right rows of a two-column
     /// page. On a half-turned page the reading-left column is the render-right
@@ -1612,10 +1617,67 @@ fn raw_side_evidence(
     SideEvidence::new(evidence)
 }
 
+/// The column verdict for a single central-band candidate corridor, without
+/// materializing visual lines.
+enum CandidateVerdict {
+    /// Two balanced body flows across `gutter`.
+    TwoColumn {
+        gutter: (f32, f32),
+        left_line_count: usize,
+        right_line_count: usize,
+        vertical_overlap_ratio: f32,
+        crossing_ratio: f32,
+    },
+    /// A confirmed single-column rail or marker column beside prose.
+    SingleColumn { body_rows: usize },
+}
+
+/// Evaluate a single central-band candidate corridor without allocating visual
+/// lines, so band verification can defer line construction until the page
+/// commits to banded emission.
+///
+/// `total_alpha` is summed over `rows` (never all of `placed`) plus
+/// `minor_alpha`, so whole-page calls sum the whole frame and band calls sum
+/// only that band in `O(band_rows)` time.
+fn candidate_verdict(
+    rows: &[Row],
+    placed: &[PlacedSpan],
+    gutter: (f32, f32),
+    row_tolerance: f32,
+    minor_alpha: usize,
+) -> Option<CandidateVerdict> {
+    let centre = (gutter.0 + gutter.1) * 0.5;
+    let left = side_evidence(rows, placed, centre, Side::Left);
+    let right = side_evidence(rows, placed, centre, Side::Right);
+    let total_alpha: usize = rows.iter().map(Row::alpha_chars).sum::<usize>() + minor_alpha;
+    let crossing_alpha: usize = rows
+        .iter()
+        .filter(|row| row.is_crossing())
+        .map(Row::alpha_chars)
+        .sum::<usize>()
+        + minor_alpha;
+    let crossing_ratio = share(crossing_alpha, total_alpha);
+
+    let two_column = two_column_holds(&left, &right)
+        && crossing_ratio <= MAX_CROSSING_RATIO
+        && !crossing_rows_mix_body(rows, centre);
+    if two_column {
+        return Some(CandidateVerdict::TwoColumn {
+            gutter,
+            left_line_count: left.rows.len(),
+            right_line_count: right.rows.len(),
+            vertical_overlap_ratio: vertical_overlap(&left, &right),
+            crossing_ratio,
+        });
+    }
+    guard_single_column_rows(rows, &left, &right, row_tolerance)
+        .map(|body_rows| CandidateVerdict::SingleColumn { body_rows })
+}
+
 /// The one-candidate case: accept the two-column verdict when its evidence
 /// holds, and otherwise accept only a confirmed single-column rail or marker
-/// column beside the prose. Every other shape is `None` — a failed candidate is
-/// not blindly a single column.
+/// column beside the prose. Every other shape is `None`, never a blind single
+/// column.
 ///
 /// `minor_alpha` is the alphabetic text in the page's other orientation frames.
 /// It counts towards the page's crossing share on both sides of the ratio: those
@@ -1629,38 +1691,47 @@ fn candidate_analysis(
     body_font_size: f32,
     minor_alpha: usize,
 ) -> Option<PrimaryFlow> {
+    match candidate_verdict(rows, placed, gutter, row_tolerance, minor_alpha)? {
+        CandidateVerdict::TwoColumn {
+            gutter,
+            left_line_count,
+            right_line_count,
+            vertical_overlap_ratio,
+            crossing_ratio,
+        } => Some(PrimaryFlow {
+            columns: ColumnLayout {
+                column_count: 2,
+                gutter: Some(gutter),
+                left_line_count,
+                right_line_count,
+                vertical_overlap_ratio: Some(vertical_overlap_ratio),
+                crossing_ratio: Some(crossing_ratio),
+            },
+            lines: two_column_lines(rows, placed, gutter, body_font_size),
+        }),
+        CandidateVerdict::SingleColumn { body_rows } => {
+            Some(single_column(rows, placed, body_font_size, body_rows))
+        }
+    }
+}
+
+/// Evaluate a sub-floor central-band corridor without allocating visual lines:
+/// confirm only a rail or marker column, returning its single-column body row
+/// count, or `None`.
+fn narrow_gutter_verdict(
+    rows: &[Row],
+    placed: &[PlacedSpan],
+    gutter: (f32, f32),
+    row_tolerance: f32,
+) -> Option<usize> {
     let centre = (gutter.0 + gutter.1) * 0.5;
     let left = side_evidence(rows, placed, centre, Side::Left);
     let right = side_evidence(rows, placed, centre, Side::Right);
-    let total_alpha: usize =
-        placed.iter().map(|span| span.alpha_chars).sum::<usize>() + minor_alpha;
-    let crossing_alpha: usize = rows
-        .iter()
-        .filter(|row| row.is_crossing())
-        .map(Row::alpha_chars)
-        .sum::<usize>()
-        + minor_alpha;
-    let crossing_ratio = share(crossing_alpha, total_alpha);
-
-    let two_column = two_column_holds(&left, &right)
-        && crossing_ratio <= MAX_CROSSING_RATIO
-        && !crossing_rows_mix_body(rows, centre);
-    if two_column {
-        return Some(two_column_analysis(
-            rows,
-            placed,
-            &left,
-            &right,
-            gutter,
-            crossing_ratio,
-            body_font_size,
-        ));
-    }
-    guard_single_column(rows, placed, &left, &right, row_tolerance, body_font_size)
+    guard_single_column_rows(rows, &left, &right, row_tolerance)
 }
 
 /// A sub-floor central-band corridor: never promote to two columns and never
-/// assume a single column — confirm only a rail or marker column, and decline
+/// assume a single column; confirm only a rail or marker column, and decline
 /// everything else to raw reading order.
 fn narrow_gutter_analysis(
     rows: &[Row],
@@ -1669,31 +1740,22 @@ fn narrow_gutter_analysis(
     row_tolerance: f32,
     body_font_size: f32,
 ) -> Option<PrimaryFlow> {
-    let centre = (gutter.0 + gutter.1) * 0.5;
-    let left = side_evidence(rows, placed, centre, Side::Left);
-    let right = side_evidence(rows, placed, centre, Side::Right);
-    guard_single_column(rows, placed, &left, &right, row_tolerance, body_font_size)
+    let body_rows = narrow_gutter_verdict(rows, placed, gutter, row_tolerance)?;
+    Some(single_column(rows, placed, body_font_size, body_rows))
 }
 
-/// Shared single-column guard completion: include crossing/banner rows in the
+/// Shared single-column guard row count: include crossing/banner rows in the
 /// single-column `left_line_count` so banner-bearing pages report the same body
 /// row count on both the empty-corridor and guard paths.
-fn guard_single_column(
+fn guard_single_column_rows(
     rows: &[Row],
-    placed: &[PlacedSpan],
     left: &SideEvidence,
     right: &SideEvidence,
     row_tolerance: f32,
-    body_font_size: f32,
-) -> Option<PrimaryFlow> {
+) -> Option<usize> {
     let prose_rows = single_column_guard(left, right, row_tolerance)?;
     let crossing_rows = rows.iter().filter(|row| row.is_crossing()).count();
-    Some(single_column(
-        rows,
-        placed,
-        body_font_size,
-        prose_rows + crossing_rows,
-    ))
+    Some(prose_rows + crossing_rows)
 }
 
 /// Whether the two sides carry the evidence a two-column page presents: enough
@@ -1957,6 +2019,23 @@ fn is_ordered_marker(token: &str) -> bool {
         || (core.len() == 1 && core.chars().all(|ch| ch.is_ascii_lowercase()))
 }
 
+/// Build visual lines for a single-column flow: rows top to bottom, spans left
+/// to right within each row, so a right-aligned date keeps its place beside its
+/// entry.
+fn single_column_lines(
+    rows: &[Row],
+    placed: &[PlacedSpan],
+    body_font_size: f32,
+) -> Vec<VisualLine> {
+    let flow: Vec<(f32, Vec<usize>)> = rows
+        .iter()
+        .map(|row| (row.baseline, row_members(row, placed)))
+        .collect();
+    let mut lines = Vec::with_capacity(flow.len());
+    append_flow(&mut lines, flow, body_font_size, LineFlow::Body(0));
+    lines
+}
+
 /// The verified single-column analysis: rows top to bottom, spans left to
 /// right within each row, so a right-aligned date keeps its place beside its
 /// entry.
@@ -1966,12 +2045,7 @@ fn single_column(
     body_font_size: f32,
     body_rows: usize,
 ) -> PrimaryFlow {
-    let flow: Vec<(f32, Vec<usize>)> = rows
-        .iter()
-        .map(|row| (row.baseline, row_members(row, placed)))
-        .collect();
-    let mut lines = Vec::with_capacity(flow.len());
-    append_flow(&mut lines, flow, body_font_size, LineFlow::Body(0));
+    let lines = single_column_lines(rows, placed, body_font_size);
     PrimaryFlow {
         columns: ColumnLayout {
             column_count: 1,
@@ -1985,17 +2059,14 @@ fn single_column(
     }
 }
 
-/// The verified two-column analysis: each column is read top to bottom, and a
-/// crossing band flushes both columns before it appears in place.
-fn two_column_analysis(
+/// Build visual lines for a two-column flow: each column is read top to bottom,
+/// and a crossing band flushes both columns before it appears in place.
+fn two_column_lines(
     rows: &[Row],
     placed: &[PlacedSpan],
-    left: &SideEvidence,
-    right: &SideEvidence,
     gutter: (f32, f32),
-    crossing_ratio: f32,
     body_font_size: f32,
-) -> PrimaryFlow {
+) -> Vec<VisualLine> {
     let centre = (gutter.0 + gutter.1) * 0.5;
     let mut lines = Vec::with_capacity(rows.len());
     let mut left_flow: Vec<(f32, Vec<usize>)> = Vec::new();
@@ -2051,17 +2122,7 @@ fn two_column_analysis(
     );
     append_flow(&mut lines, left_flow, body_font_size, LineFlow::Body(1));
     append_flow(&mut lines, right_flow, body_font_size, LineFlow::Body(2));
-    PrimaryFlow {
-        columns: ColumnLayout {
-            column_count: 2,
-            gutter: Some(gutter),
-            left_line_count: left.rows.len(),
-            right_line_count: right.rows.len(),
-            vertical_overlap_ratio: Some(vertical_overlap(left, right)),
-            crossing_ratio: Some(crossing_ratio),
-        },
-        lines,
-    }
+    lines
 }
 
 /// One row's span indices in X order.

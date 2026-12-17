@@ -1907,6 +1907,124 @@ class TestRotatedPageReadingFrames:
         assert ordered[-1] == "arXiv:2401.12345"
         assert ordered[0] == "quarterly engineering report"
 
+    def test_literal_180_and_270_text_matrices_read_in_order_with_disjoint_minor_frames(
+        self,
+    ) -> None:
+        """Real PDF runs drawn with literal `-1 0 0 -1` (180) and `0 -1 1 0`
+        (270) text matrices verify the physical hull coordinates and reading
+        order directly without an inverse-projection helper. Minor upright
+        frames placed tightly above and beside each hull stay disjoint only
+        when the hull hangs on the true side of the baseline."""
+        # 180-degree content on an upright Letter page (612 x 792):
+        # baseline runs left from x = 540, height (10 pt) hangs down from y,
+        # so rows at y = 200..284 occupy display y in [190, 284] and x <= 540.
+        # In the 180-degree upright reading frame, smaller raw y reads first
+        # and larger raw x reads left of smaller raw x. Placing an upright
+        # folio at y = 286 (2 pt above y = 284) and a 90-degree tag at x = 558
+        # (display x in [548, 558], 8 pt right of x = 540) stays disjoint only
+        # when the 180-degree hull hangs down and left from the baseline.
+        ops_180 = [
+            "BT /F1 10 Tf 420 286 Td (Top upright folio) Tj ET",
+            "BT /F1 10 Tf 0 1 -1 0 558 200 Tm (Sideways tag) Tj ET",
+            # Emit rows in reverse order so visual_order must genuinely sort them.
+            *(
+                f"BT /F1 10 Tf -1 0 0 -1 540 {200 + 12 * row} Tm "
+                f"(upside down line {row} body text) Tj ET"
+                for row in reversed(range(1, 8))
+            ),
+            # Row 0 split across two runs: x=540 reads before x=454 in 180 frame.
+            "BT /F1 10 Tf -1 0 0 -1 454 200 Tm (second half) Tj ET",
+            "BT /F1 10 Tf -1 0 0 -1 540 200 Tm (upside down line 0) Tj ET",
+        ]
+        (page_180,) = page_layout(data=generate_pdf_layout("\n".join(ops_180).encode("ascii")))
+        assert page_180.columns is not None
+        assert (page_180.columns.column_count, page_180.columns.gutter) == (1, None)
+        assert page_180.columns.left_line_count == 10
+        assert page_180.visual_order is not None
+        assert sorted(page_180.visual_order) == list(range(len(page_180.spans)))
+        ordered_180 = [page_180.spans[i].text for i in page_180.visual_order]
+        assert ordered_180 == [
+            "Top upright folio",
+            "upside down line 0",
+            "second half",
+            *(f"upside down line {row} body text" for row in range(1, 8)),
+            "Sideways tag",
+        ]
+
+        # 270-degree content on an upright Letter page (612 x 792):
+        # `0 -1 1 0 e f Tm` runs downward from y = f and hangs height (10 pt)
+        # rightward from x = e, so rows at e = 300, 288, ..., 216 with f = 700
+        # occupy display x in [216, 310] and y <= 700. In the 270-degree
+        # reading frame, larger raw e reads first and larger raw f reads left.
+        ops_270 = [
+            "BT /F1 10 Tf 220 704 Td (Top upright header) Tj ET",
+            "BT /F1 10 Tf -1 0 0 -1 420 620 Tm (Inverted side tag) Tj ET",
+            *(
+                f"BT /F1 10 Tf 0 -1 1 0 {300 - 12 * row} 700 Tm "
+                f"(downward line {row} body text) Tj ET"
+                for row in reversed(range(1, 8))
+            ),
+            # Row 0 split across two runs: f=700 reads before f=624 in 270 frame.
+            "BT /F1 10 Tf 0 -1 1 0 300 624 Tm (second part) Tj ET",
+            "BT /F1 10 Tf 0 -1 1 0 300 700 Tm (downward line 0) Tj ET",
+        ]
+        (page_270,) = page_layout(data=generate_pdf_layout("\n".join(ops_270).encode("ascii")))
+        assert page_270.columns is not None
+        assert (page_270.columns.column_count, page_270.columns.gutter) == (1, None)
+        assert page_270.columns.left_line_count == 10
+        assert page_270.visual_order is not None
+        assert sorted(page_270.visual_order) == list(range(len(page_270.spans)))
+        ordered_270 = [page_270.spans[i].text for i in page_270.visual_order]
+        assert ordered_270 == [
+            "Top upright header",
+            "downward line 0",
+            "second part",
+            *(f"downward line {row} body text" for row in range(1, 8)),
+            "Inverted side tag",
+        ]
+
+    def test_a_cropped_and_rotated_two_column_page_shifts_the_gutter_in_render_space(
+        self,
+    ) -> None:
+        """A non-square `/Rotate 90 /CropBox [100 50 500 750]` two-column page
+        has rotated display extents `(700, 400)`. Placing all eight rows at raw
+        `x = 408..492` (above the unrotated cropped width `400` yet inside
+        `[100, 500]`) and right-column runs at raw `y = 420` (display x
+        `370..530`, past `400`) makes the test deletion-sensitive to `- cx0`,
+        `- cy0`, and rotated visible extents simultaneously."""
+        ops = []
+        for row in range(8):
+            raw_x = 408 + 12 * row
+            ops.append(
+                f"BT /F1 10 Tf 0 1 -1 0 {raw_x} 120 Tm (left cropped line {row} of report) Tj ET"
+            )
+            ops.append(
+                f"BT /F1 10 Tf 0 1 -1 0 {raw_x} 420 Tm (right cropped line {row} of report) Tj ET"
+            )
+        stream = "\n".join(ops).encode("ascii")
+
+        (uncropped,) = page_layout(data=generate_pdf_layout(stream, rotate=90))
+        (cropped,) = page_layout(
+            data=generate_pdf_layout(stream, rotate=90, cropbox="[100 50 500 750]")
+        )
+        assert (cropped.geometry.width_pt, cropped.geometry.height_pt) == (700.0, 400.0)
+        assert cropped.geometry.rotation == 90
+        assert uncropped.columns is not None and cropped.columns is not None
+        assert uncropped.columns.column_count == 2
+        assert cropped.columns.column_count == 2
+        assert (cropped.columns.left_line_count, cropped.columns.right_line_count) == (8, 8)
+        assert uncropped.columns.gutter is not None and cropped.columns.gutter is not None
+
+        u_x0, u_x1 = uncropped.columns.gutter
+        c_x0, c_x1 = cropped.columns.gutter
+        assert_box_near((c_x0, c_x1, 0.0, 0.0), (u_x0 - 50.0, u_x1 - 50.0, 0.0, 0.0))
+
+        assert cropped.visual_order is not None
+        assert [cropped.spans[i].text for i in cropped.visual_order] == [
+            *(f"left cropped line {row} of report" for row in range(8)),
+            *(f"right cropped line {row} of report" for row in range(8)),
+        ]
+
 
 class TestTablePageReadingOrder:
     """A page of table bands through the layout probe: one flow whose rows are
@@ -2077,3 +2195,68 @@ class TestTablePageReadingOrder:
         assert columns.left_line_count == 6
         assert sorted(page.visual_order) == list(range(len(page.spans)))
         assert len(page.spans) == 6 * column_count
+
+    def test_blank_rightmost_cells_preserve_records_and_refuse_ambiguous_mixed_rows(
+        self,
+    ) -> None:
+        """A blank rightmost numeric cell still anchors via its numeric sibling,
+        a blank rightmost scalar cell still anchors in an all-scalar table, and
+        a uniform-pitch non-numeric cell beside a blank numeric column fails
+        closed instead of corrupting record order."""
+        from documents import pdf_table_ops
+
+        base_numeric = [
+            ("HVAC Rooftop Unit Replacement and", "12,500", "$450,000"),
+            ("Window resealing and glazing works", "3,200", "$180,000"),
+            ("Lobby millwork refinishing works", "1,800", "$96,000"),
+            ("Roof drainage improvement works", "900", "$9,000"),
+            ("Gutter and downpipe renewal works", "2,400", "$12,000"),
+            ("Controls Upgrade Phase 2", "700", "$5,000"),
+        ]
+        for blank_row in (0, 3, 5):
+            rows = [
+                (desc, qty, "" if idx == blank_row else price)
+                for idx, (desc, qty, price) in enumerate(base_numeric)
+            ]
+            pdf = generate_pdf_layout("\n".join(pdf_table_ops(rows)).encode("ascii"))
+            (page,) = page_layout(data=pdf)
+            assert page.columns is not None
+            assert (page.columns.column_count, page.columns.gutter) == (1, None)
+            assert page.columns.left_line_count == 6
+            assert page.visual_order is not None
+            expected = [cell for row in rows for cell in row if cell]
+            assert [page.spans[i].text for i in page.visual_order] == expected
+
+        all_scalar_rows = [
+            ("HVAC Rooftop Unit Replacement and", "Alice", "Open"),
+            ("Window resealing and glazing works", "Bob", ""),
+            ("Lobby millwork refinishing works", "Carol", "Closed"),
+            ("Roof drainage improvement works", "Dave", "Open"),
+            ("Gutter and downpipe renewal works", "Erin", "Closed"),
+            ("Controls Upgrade Phase 2", "Frank", ""),
+        ]
+        scalar_pdf = generate_pdf_layout(
+            "\n".join(pdf_table_ops(all_scalar_rows)).encode("ascii")
+        )
+        (scalar_page,) = page_layout(data=scalar_pdf)
+        assert scalar_page.columns is not None
+        assert scalar_page.columns.left_line_count == 6
+        assert scalar_page.visual_order is not None
+        assert [scalar_page.spans[i].text for i in scalar_page.visual_order] == [
+            cell for row in all_scalar_rows for cell in row if cell
+        ]
+
+        ambiguous_rows = [
+            ("HVAC Rooftop Unit Replacement and", "Open", "$450,000"),
+            ("Window resealing and glazing works", "Pending", ""),
+            ("Lobby millwork refinishing works", "Closed", "$96,000"),
+            ("Roof drainage improvement works", "Open", "$9,000"),
+            ("Gutter and downpipe renewal works", "Closed", "$12,000"),
+            ("Controls Upgrade Phase 2", "Open", "$5,000"),
+        ]
+        ambiguous_pdf = generate_pdf_layout(
+            "\n".join(pdf_table_ops(ambiguous_rows)).encode("ascii")
+        )
+        (ambiguous_page,) = page_layout(data=ambiguous_pdf)
+        assert ambiguous_page.columns is None
+        assert ambiguous_page.visual_order is None

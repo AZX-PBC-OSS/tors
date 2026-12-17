@@ -20,12 +20,13 @@
 use std::collections::BTreeMap;
 
 use super::{
-    BANNER_WIDTH_SHARE, ColumnLayout, CorridorScan, CrossingBodyIndex, FONT_BUCKET_PT, LineFlow,
-    MAX_CROSSING_RATIO, MAX_SOFT_PITCH_FACTOR, MIN_SIDE_ALPHA_CHARS, MIN_SIDE_MEDIAN_ALPHA_CHARS,
-    MIN_SIDE_MEDIAN_WIDTH_PT, MIN_SIDE_ROWS, OrientationFrame, PlacedSpan, PrimaryFlow, Row,
-    Segment, SpanInput, VisualLine, candidate_analysis, corridor_candidates,
-    has_fused_column_corridor, has_ink, line_starts_marker, median_f32, median_usize,
-    narrow_extent, narrow_gutter_analysis, share, single_column, vertical_gap_breaks,
+    BANNER_WIDTH_SHARE, CandidateVerdict, ColumnLayout, CorridorScan, CrossingBodyIndex,
+    FONT_BUCKET_PT, LineFlow, MAX_CROSSING_RATIO, MAX_SOFT_PITCH_FACTOR, MIN_SIDE_ALPHA_CHARS,
+    MIN_SIDE_MEDIAN_ALPHA_CHARS, MIN_SIDE_MEDIAN_WIDTH_PT, MIN_SIDE_ROWS, OrientationFrame,
+    PlacedSpan, PrimaryFlow, Row, Segment, SpanInput, VisualLine, candidate_verdict,
+    corridor_candidates, has_fused_column_corridor, has_ink, line_starts_marker, median_f32,
+    median_usize, narrow_extent, narrow_gutter_verdict, share, single_column_lines,
+    two_column_lines, vertical_gap_breaks,
 };
 
 /// The narrowest gap between two table columns. Ink closer than this belongs to
@@ -99,14 +100,29 @@ pub(super) fn detect_band_flow(
     let Some(bands) = decompose_bands(&frame.rows, frame.local.0, body_font_size) else {
         return BandFlow::Decline;
     };
+    if bands.len() == 1 {
+        if bands[0].columns.len() < 2 {
+            return BandFlow::WholePage;
+        }
+        return match verify_band(0, &bands, frame, spans, body_font_size, minor_alpha) {
+            BandVerdict::Verified(band) => {
+                match assemble(vec![band], frame, body_font_size, minor_alpha) {
+                    Some(flow) => BandFlow::Bands(flow),
+                    None => BandFlow::Decline,
+                }
+            }
+            BandVerdict::ProseFragment => BandFlow::WholePage,
+            BandVerdict::Invalid => BandFlow::Decline,
+        };
+    }
     let mut verified: Vec<VerifiedBand> = Vec::with_capacity(bands.len());
     let mut table = false;
     let mut invalid = false;
     let mut fragment = false;
     for index in 0..bands.len() {
-        match verify_band(index, &bands, frame, spans, body_font_size) {
+        match verify_band(index, &bands, frame, spans, body_font_size, 0) {
             BandVerdict::Verified(band) => {
-                table |= band.kind.is_table();
+                table |= band.is_table();
                 verified.push(band);
             }
             BandVerdict::Invalid => invalid = true,
@@ -127,7 +143,7 @@ pub(super) fn detect_band_flow(
             BandFlow::Decline
         };
     }
-    match assemble(verified, minor_alpha, &frame.rows) {
+    match assemble(verified, frame, body_font_size, minor_alpha) {
         Some(flow) => BandFlow::Bands(flow),
         None => BandFlow::Decline,
     }
@@ -182,21 +198,21 @@ fn decompose_bands(rows: &[Row], content_width: f32, body_font_size: f32) -> Opt
         let gap = rows
             .get(index.wrapping_sub(1))
             .map_or(f32::INFINITY, |above| above.baseline - row.baseline);
-        let continues = bands.last().is_some_and(|band| {
-            // A row continues its block unless the block is a finished run of
-            // crossing rows, or the row shifts a corridor the block already
-            // established. A corridor that holds across a block's rows is what
-            // makes its columns columns, and a row that moves it into the
-            // gutter belongs to another block. A row that opens a new column
-            // where the block has none simply widens the schema, which is how a
-            // table's first row can be a wrapped description with its values
-            // further down.
-            !band.title && gap <= gap_limit && keeps_corridors(&band.columns, &columns)
-        });
-        if continues {
+        // A row continues its block unless the block is a finished run of
+        // crossing rows, or the row shifts a corridor the block already
+        // established. A corridor that holds across a block's rows is what
+        // makes its columns columns, and a row that moves it into the gutter
+        // belongs to another block. A row that opens a new column where the
+        // block has none simply widens the schema, which is how a table's first
+        // row can be a wrapped description with its values further down.
+        let continued = bands
+            .last()
+            .filter(|band| !band.title && gap <= gap_limit)
+            .and_then(|band| keeps_corridors(&band.columns, &columns));
+        if let Some(merged) = continued {
             let band = bands.last_mut().expect("a band holds the last row");
             band.end = index + 1;
-            band.columns = merge_columns(&band.columns, &columns);
+            band.columns = merged;
             continue;
         }
         if let Some(band) = bands.last_mut() {
@@ -236,36 +252,33 @@ fn push_title_band(bands: &mut Vec<Band>, run: &[Row], start: usize, end: usize)
     true
 }
 
-/// Whether a row's coarse columns leave the corridors a band already
-/// established in place, and stay inside the table column cap.
+/// Merge a row's coarse columns into `band` when the row leaves the corridors
+/// the band already established in place and stays inside the table column cap.
 ///
 /// A column's ink varies line by line, so a row may narrow a corridor a little
 /// and still belong to the same block; a row that moves a corridor's edge by
 /// half its width in one step describes a different block, which is a table's
 /// cell reaching back into the gutter beside a column of prose.
-fn keeps_corridors(band: &[(f32, f32)], row_columns: &[(f32, f32)]) -> bool {
+fn keeps_corridors(band: &[(f32, f32)], row_columns: &[(f32, f32)]) -> Option<Vec<(f32, f32)>> {
     let merged = merge_columns(band, row_columns);
     if merged.len() > MAX_TABLE_COLUMNS {
-        return false;
+        return None;
     }
     let mut mapped: Vec<usize> = Vec::with_capacity(band.len());
     for &(x0, x1) in band {
-        let Some(index) = merged
+        let index = merged
             .iter()
-            .position(|&(left, right)| left <= x0 && x1 <= right)
-        else {
-            return false;
-        };
+            .position(|&(left, right)| left <= x0 && x1 <= right)?;
         mapped.push(index);
     }
     for (position, pair) in mapped.windows(2).enumerate() {
         let before = band[position + 1].0 - band[position].1;
         let after = merged[pair[1]].0 - merged[pair[0]].1;
         if after < before * CORRIDOR_RETAIN_SHARE {
-            return false;
+            return None;
         }
     }
-    true
+    Some(merged)
 }
 /// The merged coarse columns of a run of rows: the schema of a block whose rows
 /// run across the content width. Stop at the first union over the column cap so
@@ -361,83 +374,95 @@ fn merge_columns(base: &[(f32, f32)], extra: &[(f32, f32)]) -> Vec<(f32, f32)> {
     merged
 }
 
-/// One verified band: the kind of block it is, the lines it contributes, and
-/// the evidence the page-level layout reports.
+/// One verified band: its row range, its deferred emission plan, and the
+/// alphabetic evidence the page-level layout reports.
 struct VerifiedBand {
-    kind: BandKind,
-    lines: Vec<VisualLine>,
+    start: usize,
+    end: usize,
+    plan: BandPlan,
     /// The alphabetic scalars the band's rows carry.
     alpha_chars: usize,
-    /// The alphabetic scalars a two-flow band carries in its body columns.
-    body_alpha: usize,
-    /// The reading-left and reading-right row counts of a two-flow band.
-    side_rows: (usize, usize),
-    /// A two-flow band's vertical overlap, `0.0` for every other band.
-    vertical_overlap: f32,
 }
 
-/// What a band verifies as.
-#[derive(Clone, Copy, PartialEq)]
-enum BandKind {
-    /// One text flow.
-    Prose,
-    /// Two text flows, with the band's own gutter.
-    Prose2Col((f32, f32)),
-    /// Reconstructed table records.
-    Table,
-}
-
-impl BandKind {
-    /// The band is verified table records.
-    fn is_table(self) -> bool {
-        matches!(self, BandKind::Table)
-    }
-
-    /// The band is two text flows with its own gutter.
-    fn is_two_column(self) -> bool {
-        matches!(self, BandKind::Prose2Col(_))
-    }
+/// Deferred emission plan for a verified band. Visual lines are materialized
+/// only inside [`assemble`] once the page commits to banded emission.
+enum BandPlan {
+    /// One text flow with its verified body row count.
+    Prose { body_rows: usize },
+    /// Two text flows with their verified corridor, row counts, vertical
+    /// overlap, and body alphabetic scalars.
+    Prose2Col {
+        gutter: (f32, f32),
+        side_rows: (usize, usize),
+        vertical_overlap: f32,
+        body_alpha: usize,
+    },
+    /// Reconstructed table records ready to emit.
+    Table {
+        cells: Vec<Vec<Option<Cell>>>,
+        records: Vec<Record>,
+        column_count: usize,
+    },
 }
 
 impl VerifiedBand {
+    /// Whether this band verified as table records.
+    fn is_table(&self) -> bool {
+        matches!(self.plan, BandPlan::Table { .. })
+    }
+
     /// A single-flow band's summary.
-    fn prose(flow: PrimaryFlow, rows: &[Row]) -> Self {
+    fn prose(band: &Band, rows: &[Row], body_rows: usize) -> Self {
         Self {
-            kind: BandKind::Prose,
-            lines: flow.lines,
+            start: band.start,
+            end: band.end,
+            plan: BandPlan::Prose { body_rows },
             alpha_chars: band_alpha(rows),
-            body_alpha: 0,
-            side_rows: (0, 0),
-            vertical_overlap: 0.0,
         }
     }
 
     /// A two-flow band's summary.
-    fn two_column(flow: PrimaryFlow, rows: &[Row]) -> Self {
+    fn two_column(
+        band: &Band,
+        rows: &[Row],
+        gutter: (f32, f32),
+        side_rows: (usize, usize),
+        vertical_overlap: f32,
+    ) -> Self {
         let body_alpha = rows
             .iter()
             .filter(|row| !row.is_crossing())
             .map(Row::alpha_chars)
             .sum();
         Self {
-            kind: BandKind::Prose2Col(flow.columns.gutter.unwrap_or_default()),
-            lines: flow.lines,
+            start: band.start,
+            end: band.end,
+            plan: BandPlan::Prose2Col {
+                gutter,
+                side_rows,
+                vertical_overlap,
+                body_alpha,
+            },
             alpha_chars: band_alpha(rows),
-            body_alpha,
-            side_rows: (flow.columns.left_line_count, flow.columns.right_line_count),
-            vertical_overlap: flow.columns.vertical_overlap_ratio.unwrap_or(0.0),
         }
     }
 
     /// A table band's summary.
-    fn table(lines: Vec<VisualLine>, rows: &[Row]) -> Self {
+    fn table(
+        band: &Band,
+        rows: &[Row],
+        cells: Vec<Vec<Option<Cell>>>,
+        records: Vec<Record>,
+    ) -> Self {
         Self {
-            kind: BandKind::Table,
-            lines,
+            start: band.start,
+            end: band.end,
+            plan: BandPlan::Table {
+                cells,
+                records,
+                column_count: band.columns.len(),
+            },
             alpha_chars: band_alpha(rows),
-            body_alpha: 0,
-            side_rows: (0, 0),
-            vertical_overlap: 0.0,
         }
     }
 }
@@ -469,6 +494,7 @@ fn verify_band(
     frame: &OrientationFrame,
     spans: &[SpanInput<'_>],
     body_font_size: f32,
+    minor_alpha: usize,
 ) -> BandVerdict {
     let band = &bands[index];
     let rows = &frame.rows[band.start..band.end];
@@ -482,10 +508,7 @@ fn verify_band(
     // longer run of them is read by the rules below, which is what lets a wide
     // wrapped cell on a narrow page stay a table instead of becoming a heading.
     if band.end - band.start == 1 && (band.title || is_banner_row(&band.columns, content_width)) {
-        return BandVerdict::Verified(VerifiedBand::prose(
-            single_column(rows, placed, body_font_size, rows.len()),
-            rows,
-        ));
+        return BandVerdict::Verified(VerifiedBand::prose(band, rows, rows.len()));
     }
     let scan = match narrow_extent(rows) {
         Some(sweep) => corridor_candidates(rows, sweep, visible, content_width),
@@ -517,35 +540,46 @@ fn verify_band(
             if !inline_row_resolves(index, bands, frame, spans) {
                 return BandVerdict::Invalid;
             }
-            BandVerdict::Verified(VerifiedBand::prose(
-                single_column(rows, placed, body_font_size, rows.len()),
-                rows,
-            ))
+            BandVerdict::Verified(VerifiedBand::prose(band, rows, rows.len()))
         }
         CorridorScan::NarrowOnly(gutter) => {
-            match narrow_gutter_analysis(rows, placed, gutter, frame.row_tolerance, body_font_size)
-            {
-                Some(flow) => BandVerdict::Verified(VerifiedBand::prose(flow, rows)),
+            match narrow_gutter_verdict(rows, placed, gutter, frame.row_tolerance) {
+                Some(body_rows) => {
+                    BandVerdict::Verified(VerifiedBand::prose(band, rows, body_rows))
+                }
                 None => table(),
             }
         }
         CorridorScan::One(gutter) => {
-            // The two-column rules read the band alone; the page-level crossing
-            // share is measured over every band once they are all verified.
-            let flow =
-                candidate_analysis(rows, placed, gutter, frame.row_tolerance, body_font_size, 0);
-            match flow {
-                Some(flow) if flow.columns.column_count == 2 => {
+            // On multi-band pages `minor_alpha` is `0` here because the
+            // page-level crossing share is measured once all bands verify; on
+            // the single-band fast path `minor_alpha` is passed straight in.
+            match candidate_verdict(rows, placed, gutter, frame.row_tolerance, minor_alpha) {
+                Some(CandidateVerdict::TwoColumn {
+                    gutter,
+                    left_line_count,
+                    right_line_count,
+                    vertical_overlap_ratio,
+                    crossing_ratio: _,
+                }) => {
                     // A quarter-turned frame has no render-X gutter to publish,
                     // so sideways two-column prose declines rather than
                     // reporting a corridor along the wrong axis.
                     if matches!(frame.display_rotation, 0 | 180) {
-                        BandVerdict::Verified(VerifiedBand::two_column(flow, rows))
+                        BandVerdict::Verified(VerifiedBand::two_column(
+                            band,
+                            rows,
+                            gutter,
+                            (left_line_count, right_line_count),
+                            vertical_overlap_ratio,
+                        ))
                     } else {
                         table()
                     }
                 }
-                Some(flow) => BandVerdict::Verified(VerifiedBand::prose(flow, rows)),
+                Some(CandidateVerdict::SingleColumn { body_rows }) => {
+                    BandVerdict::Verified(VerifiedBand::prose(band, rows, body_rows))
+                }
                 None => table(),
             }
         }
@@ -556,10 +590,12 @@ fn verify_band(
 /// Whether a zero-corridor band resolves as an inline single flow.
 ///
 /// A band of prose verifies through the whole-page rules however short it is,
-/// with one exception: a single row between multi-column bands could equally be
-/// a wrapped continuation of the table above it, and nothing in its geometry
-/// says which. Only a full-width banner or a row set in one style of its own
-/// resolves that, and anything else declines.
+/// with one exception: a single row between two multi-column bands could
+/// equally be a wrapped continuation of the table above it, and nothing in its
+/// geometry says which. Only a full-width banner or a row set in one style of
+/// its own resolves that, and anything else declines. A single-row caption
+/// above a table or note below a table is not sandwiched between multi-column
+/// bands and stays an inline single flow.
 fn inline_row_resolves(
     index: usize,
     bands: &[Band],
@@ -570,26 +606,29 @@ fn inline_row_resolves(
     if band.end - band.start != 1 {
         return true;
     }
-    let multi_column: Vec<&Band> = [index.checked_sub(1), Some(index + 1)]
-        .into_iter()
-        .flatten()
-        .filter_map(|neighbour| bands.get(neighbour))
-        .filter(|neighbour| neighbour.columns.len() >= 2)
-        .collect();
-    if multi_column.is_empty() {
+    let prev_is_multi = index
+        .checked_sub(1)
+        .and_then(|neighbour| bands.get(neighbour))
+        .is_some_and(|neighbour| neighbour.columns.len() >= 2);
+    let next_is_multi = bands
+        .get(index + 1)
+        .is_some_and(|neighbour| neighbour.columns.len() >= 2);
+    if !(prev_is_multi && next_is_multi) {
         return true;
     }
     let Some(row_style) = row_style(&frame.rows[band.start], &frame.placed, spans) else {
         return false;
     };
-    multi_column.iter().all(|neighbour| {
-        dominant_style(
-            &frame.rows[neighbour.start..neighbour.end],
-            &frame.placed,
-            spans,
-        )
-        .is_some_and(|style| style != row_style)
-    })
+    [&bands[index - 1], &bands[index + 1]]
+        .into_iter()
+        .all(|neighbour| {
+            dominant_style(
+                &frame.rows[neighbour.start..neighbour.end],
+                &frame.placed,
+                spans,
+            )
+            .is_some_and(|style| style != row_style)
+        })
 }
 
 /// One run's style: the key continuation checks compare, so a bold section
@@ -933,8 +972,12 @@ fn verify_table(
         if !shaped {
             return TableVerdict::Prose;
         }
-        let lines = emit_records(&cells, &[Record { start: 0, end: 1 }], band.columns.len());
-        return TableVerdict::Table(VerifiedBand::table(lines, rows));
+        return TableVerdict::Table(VerifiedBand::table(
+            band,
+            rows,
+            cells,
+            vec![Record { start: 0, end: 1 }],
+        ));
     }
     if rows.len() < MIN_TABLE_ROWS {
         return unverified();
@@ -947,11 +990,11 @@ fn verify_table(
         _ => return unverified(),
     };
     let pitch = frame_pitch(rows, body_font_size);
-    let Some(records) = segment_records(&cells, &shape, rows, spans, body_font_size, pitch) else {
+    let Some(records) = segment_records(&cells, &stats, &shape, rows, spans, body_font_size, pitch)
+    else {
         return TableVerdict::Invalid;
     };
-    let lines = emit_records(&cells, &records, band.columns.len());
-    TableVerdict::Table(VerifiedBand::table(lines, rows))
+    TableVerdict::Table(VerifiedBand::table(band, rows, cells, records))
 }
 
 /// Whether a band's cells are shaped like a table: a column of values in a band
@@ -980,27 +1023,83 @@ fn table_shaped(stats: &[ColumnStats]) -> bool {
     stats.iter().any(ColumnStats::is_numeric) || values >= 2 || description_with_value
 }
 
+/// How one row of a description/value table relates to record boundaries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowRole {
+    /// No populated column beside the description: a wrapped continuation, a
+    /// subheader, or a gap-separated leading caption or trailing note.
+    DescriptionOnly,
+    /// Positive record anchor: carries a numeric value cell or a cell in a
+    /// numeric column, carries two or more populated value columns beside the
+    /// description, or carries any value column in an all-scalar table.
+    Anchor,
+    /// Carries exactly one populated non-numeric column beside the description
+    /// while every numeric column in the table is blank on this row. Under
+    /// uniform pitch this cannot be distinguished from a second wrapped scalar
+    /// column versus a separate record whose numeric cell was left blank.
+    AmbiguousScalarOnly,
+}
+
+/// Classify a row of a description/value table by its populated columns beside
+/// `description`.
+fn classify_row(
+    row: &[Option<Cell>],
+    stats: &[ColumnStats],
+    description: usize,
+    has_numeric: bool,
+) -> RowRole {
+    let mut beside_description = 0usize;
+    let mut has_numeric_value = false;
+    for (column, cell) in row.iter().enumerate() {
+        if column == description {
+            continue;
+        }
+        let Some(cell) = cell else {
+            continue;
+        };
+        beside_description += 1;
+        if stats[column].is_numeric() || cell.numeric {
+            has_numeric_value = true;
+        }
+    }
+    if beside_description == 0 {
+        RowRole::DescriptionOnly
+    } else if has_numeric_value || beside_description >= 2 || !has_numeric {
+        RowRole::Anchor
+    } else {
+        RowRole::AmbiguousScalarOnly
+    }
+}
+
+/// Whether a description/value table has at least one numeric column beside
+/// `description`.
+fn has_numeric_value_column(stats: &[ColumnStats], description: usize) -> bool {
+    stats
+        .iter()
+        .enumerate()
+        .any(|(column, stat)| column != description && stat.is_numeric())
+}
+
 /// T1 (description + scalar/numeric columns): one prose description column, at
-/// least one value column to its right, and the value cells on their
+/// least one value column to its right, and the anchored value cells on their
 /// descriptions' baselines.
 fn description_table(
     cells: &[Vec<Option<Cell>>],
     stats: &[ColumnStats],
     description: usize,
 ) -> bool {
-    // The record anchor is the rightmost value column beside the description, so
-    // a description with no value column to its right is not this shape: a
+    // A description with no value column to its right is not this shape: a
     // marker column on its left and text on its right is a list item, and the
     // whole-page rules read it as one.
     if description + 1 == stats.len() {
         return false;
     }
     let mut value_columns = 0usize;
-    for (column, stats) in stats.iter().enumerate() {
+    for (column, stat) in stats.iter().enumerate() {
         if column == description {
             continue;
         }
-        if !(stats.is_scalar() || stats.is_numeric()) {
+        if !(stat.is_scalar() || stat.is_numeric()) {
             return false;
         }
         value_columns += 1;
@@ -1008,10 +1107,11 @@ fn description_table(
     if value_columns == 0 {
         return false;
     }
+    let has_numeric = has_numeric_value_column(stats, description);
     let mut anchored = 0usize;
     let mut aligned = 0usize;
     for row in cells {
-        if !anchors_record(row, description) {
+        if classify_row(row, stats, description, has_numeric) != RowRole::Anchor {
             continue;
         }
         anchored += 1;
@@ -1020,25 +1120,6 @@ fn description_table(
         }
     }
     anchored > 0 && share(aligned, anchored) >= ALIGNED_MIN_SHARE
-}
-
-/// Whether a row anchors a record of its own: it carries the rightmost column
-/// beside the description, or more than one of them. Every other row continues
-/// a cell above it, which is how a wrapped description or a second wrapped
-/// column keeps its lines inside one record.
-fn anchors_record(row: &[Option<Cell>], description: usize) -> bool {
-    let rightmost = row
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(column, _)| *column != description)
-        .is_some_and(|(_, cell)| cell.is_some());
-    let beside_description = row
-        .iter()
-        .enumerate()
-        .filter(|(column, cell)| *column != description && cell.is_some())
-        .count();
-    rightmost || beside_description >= 2
 }
 
 /// T2 (compact schedule): no prose column at all, and at least one numeric
@@ -1071,14 +1152,17 @@ struct Record {
 /// Cut a band's rows into logical records.
 ///
 /// A gap clearly wider than the band's own leading starts a new region. Within
-/// a region the value rows decide the alignment: every row carrying a value is
-/// its own record, one value row owns the whole region, and a region that
-/// begins with a value row reads top-aligned while one that ends with a value
-/// row reads bottom-aligned. A region with continuations on both ends has no
-/// alignment evidence, so the page declines rather than guessing which record
-/// owns them.
+/// a region the anchor rows decide the alignment: every row carrying an anchor
+/// is its own record, one anchor owns a gap-separated region (including any
+/// secondary wrapped scalar lines), and a region that begins with an anchor
+/// reads top-aligned while one that ends with an anchor reads bottom-aligned.
+/// A single description-only row separated by a vertical gap at the very top
+/// or bottom of the band is preserved as a caption or trailing note. A region
+/// with continuations on both ends, an ambiguous uniform-pitch scalar-only row,
+/// or an interior/multi-row value-free region declines rather than guessing.
 fn segment_records(
     cells: &[Vec<Option<Cell>>],
+    stats: &[ColumnStats],
     shape: &TableShape,
     rows: &[Row],
     spans: &[SpanInput<'_>],
@@ -1096,9 +1180,10 @@ fn segment_records(
                 .collect(),
         );
     };
-    let values: Vec<bool> = cells
+    let has_numeric = has_numeric_value_column(stats, description);
+    let roles: Vec<RowRole> = cells
         .iter()
-        .map(|row| anchors_record(row, description))
+        .map(|row| classify_row(row, stats, description, has_numeric))
         .collect();
 
     let mut groups: Vec<(usize, usize)> = Vec::new();
@@ -1118,11 +1203,18 @@ fn segment_records(
 
     let one_region = groups.len() == 1;
     let mut records: Vec<Record> = Vec::with_capacity(groups.len());
-    for (group_start, group_end) in groups {
-        let group = &values[group_start..group_end];
-        let anchored = group.iter().filter(|&&value| value).count();
+    for (group_index, &(group_start, group_end)) in groups.iter().enumerate() {
+        let group = &roles[group_start..group_end];
+        let anchored = group
+            .iter()
+            .filter(|&&role| role == RowRole::Anchor)
+            .count();
+        let ambiguous = group
+            .iter()
+            .filter(|&&role| role == RowRole::AmbiguousScalarOnly)
+            .count();
         if anchored == group.len() {
-            // Every row carries its own values: one record per row.
+            // Every row carries its own anchor: one record per row.
             records.extend((group_start..group_end).map(|row| Record {
                 start: row,
                 end: row + 1,
@@ -1130,22 +1222,40 @@ fn segment_records(
             continue;
         }
         if anchored == 0 {
-            // With no value row, the region cannot tell a wrapped blank-value
-            // record from separate blank records or a neighbour's sub-items.
+            // A gap-separated single description-only row at the top or bottom
+            // of the band is a table caption or trailing note. Interior and
+            // multi-row value-free regions cannot tell wrapped blank-value
+            // records from sub-items and fail closed.
+            if groups.len() >= 2
+                && group.len() == 1
+                && (group_index == 0 || group_index + 1 == groups.len())
+                && ambiguous == 0
+            {
+                records.push(Record {
+                    start: group_start,
+                    end: group_end,
+                });
+                continue;
+            }
             return None;
         }
         if anchored == 1 {
+            if one_region && ambiguous > 0 {
+                // Without a record gap, an ambiguous scalar-only row cannot be
+                // distinguished from a separate record with a blank numeric cell.
+                return None;
+            }
             let anchor = group
                 .iter()
-                .position(|&value| value)
-                .expect("one value row is present");
+                .position(|&role| role == RowRole::Anchor)
+                .expect("one anchor row is present");
             if one_region && anchor > 0 && anchor + 1 < group.len() {
-                // An interior value row in the band's only region has no gap
+                // An interior anchor row in the band's only region has no gap
                 // or boundary alignment that gives the rows on both sides to
                 // one record. They could be blank-value records or sub-items.
                 return None;
             }
-            // Region gaps or a value row on the boundary supply the ownership
+            // Region gaps or an anchor on the boundary supply the ownership
             // evidence for the rest of this region.
             records.push(Record {
                 start: group_start,
@@ -1153,22 +1263,33 @@ fn segment_records(
             });
             continue;
         }
-        let top_evidence = group[0] && !group[1];
-        let bottom_evidence = group[group.len() - 1] && !group[group.len() - 2];
+        if ambiguous > 0 {
+            // In a multi-anchor region, an ambiguous scalar-only row could be
+            // either a wrapped scalar continuation or a separate record whose
+            // numeric cell was left blank.
+            return None;
+        }
+        let first_anchored = group[0] == RowRole::Anchor;
+        let second_anchored = group[1] == RowRole::Anchor;
+        let last_anchored = group[group.len() - 1] == RowRole::Anchor;
+        let prev_last_anchored = group[group.len() - 2] == RowRole::Anchor;
+        let top_evidence = first_anchored && !second_anchored;
+        let bottom_evidence = last_anchored && !prev_last_anchored;
         if top_evidence && bottom_evidence {
             return None;
         }
-        if !top_evidence && !bottom_evidence && group[0] && group[group.len() - 1] {
+        if !top_evidence && !bottom_evidence && first_anchored && last_anchored {
             // Both boundaries are flat records. A continuation between them
             // could belong to either neighbour, so neither branch has evidence.
             return None;
         }
-        if group[0] && !bottom_evidence {
-            // Two opening value rows provide no top-boundary signal, so positive
-            // bottom evidence decides ownership instead of the first row alone.
+        if first_anchored && !bottom_evidence {
+            // Two opening anchor rows provide no top-boundary signal, so
+            // positive bottom evidence decides ownership instead of the first
+            // row alone.
             let mut record_start = group_start;
-            for (offset, &value) in group.iter().enumerate() {
-                if offset > 0 && value {
+            for (offset, &role) in group.iter().enumerate() {
+                if offset > 0 && role == RowRole::Anchor {
                     records.push(Record {
                         start: record_start,
                         end: group_start + offset,
@@ -1180,10 +1301,10 @@ fn segment_records(
                 start: record_start,
                 end: group_end,
             });
-        } else if group[group.len() - 1] {
+        } else if last_anchored {
             let mut record_start = group_start;
-            for (offset, &value) in group.iter().enumerate() {
-                if value {
+            for (offset, &role) in group.iter().enumerate() {
+                if role == RowRole::Anchor {
                     records.push(Record {
                         start: record_start,
                         end: group_start + offset + 1,
@@ -1306,28 +1427,69 @@ fn emit_records(
 
 // --- the page's layout ---------------------------------------------------
 
+/// Combined gutter corridor and minimum vertical overlap across the page's
+/// verified two-column bands.
+struct TwoColumnFamily {
+    gutter: (f32, f32),
+    vertical_overlap: f32,
+}
+
 /// The one render-X gutter family the page's two-flow bands share.
 ///
-/// `Some(None)` when the page has no two-flow band, `Some(Some(gutter))` when
+/// `Some(None)` when the page has no two-flow band, `Some(Some(family))` when
 /// every one of them lies in one corridor family, and `None` when two of them
 /// sit in separate corridors the layout cannot report at once.
-fn gutter_family(bands: &[VerifiedBand]) -> Option<Option<(f32, f32)>> {
-    let mut family: Option<(f32, f32)> = None;
+fn gutter_family(bands: &[VerifiedBand]) -> Option<Option<TwoColumnFamily>> {
+    let mut family: Option<TwoColumnFamily> = None;
     for band in bands {
-        let BandKind::Prose2Col(gutter) = band.kind else {
+        let BandPlan::Prose2Col {
+            gutter,
+            vertical_overlap,
+            ..
+        } = band.plan
+        else {
             continue;
         };
         family = Some(match family {
-            None => gutter,
-            Some((x0, x1)) => {
-                if gutter.0 > x1 || x0 > gutter.1 {
+            None => TwoColumnFamily {
+                gutter,
+                vertical_overlap,
+            },
+            Some(current) => {
+                if gutter.0 > current.gutter.1 || current.gutter.0 > gutter.1 {
                     return None;
                 }
-                (x0.min(gutter.0), x1.max(gutter.1))
+                TwoColumnFamily {
+                    gutter: (
+                        current.gutter.0.min(gutter.0),
+                        current.gutter.1.max(gutter.1),
+                    ),
+                    vertical_overlap: current.vertical_overlap.min(vertical_overlap),
+                }
             }
         });
     }
     Some(family)
+}
+
+/// Materialize one verified band's visual lines.
+fn build_band_lines(
+    band: &VerifiedBand,
+    frame: &OrientationFrame,
+    body_font_size: f32,
+) -> Vec<VisualLine> {
+    let rows = &frame.rows[band.start..band.end];
+    match &band.plan {
+        BandPlan::Prose { .. } => single_column_lines(rows, &frame.placed, body_font_size),
+        BandPlan::Prose2Col { gutter, .. } => {
+            two_column_lines(rows, &frame.placed, *gutter, body_font_size)
+        }
+        BandPlan::Table {
+            cells,
+            records,
+            column_count,
+        } => emit_records(cells, records, *column_count),
+    }
 }
 
 /// The page's layout and reading order from its verified bands, top to bottom.
@@ -1336,14 +1498,24 @@ fn gutter_family(bands: &[VerifiedBand]) -> Option<Option<(f32, f32)>> {
 /// carries two-flow prose keeps that verdict and its gutter, and everything
 /// outside those two flows counts towards the crossing share: a page whose
 /// tables carry most of its text is not a two-column page.
-fn assemble(bands: Vec<VerifiedBand>, minor_alpha: usize, rows: &[Row]) -> Option<PrimaryFlow> {
-    let gutter = gutter_family(&bands)?;
-    let Some(gutter) = gutter else {
+fn assemble(
+    bands: Vec<VerifiedBand>,
+    frame: &OrientationFrame,
+    body_font_size: f32,
+    minor_alpha: usize,
+) -> Option<PrimaryFlow> {
+    let family = gutter_family(&bands)?;
+    let Some(family) = family else {
         let mut lines: Vec<VisualLine> = Vec::new();
         let mut body_rows = 0usize;
-        for band in bands {
-            body_rows += band.lines.len();
-            lines.extend(band.lines);
+        for band in &bands {
+            let band_lines = build_band_lines(band, frame, body_font_size);
+            body_rows += match band.plan {
+                BandPlan::Prose { body_rows } => body_rows,
+                BandPlan::Table { .. } => band_lines.len(),
+                BandPlan::Prose2Col { .. } => unreachable!("gutter_family returned None"),
+            };
+            lines.extend(band_lines);
         }
         return Some(PrimaryFlow {
             columns: ColumnLayout {
@@ -1362,43 +1534,47 @@ fn assemble(bands: Vec<VerifiedBand>, minor_alpha: usize, rows: &[Row]) -> Optio
     // cannot see a banner that also carries body text on both sides. Test the
     // published union and each band's own gutter: overlapping shifted gutters
     // can hide a mixed row from the union's centre alone.
-    let crossing = CrossingBodyIndex::new(rows);
-    if crossing.mixes((gutter.0 + gutter.1) * 0.5)
-        || bands.iter().any(|band| match band.kind {
-            BandKind::Prose2Col(gutter) => crossing.mixes((gutter.0 + gutter.1) * 0.5),
-            _ => false,
+    let crossing = CrossingBodyIndex::new(&frame.rows);
+    if crossing.mixes((family.gutter.0 + family.gutter.1) * 0.5)
+        || bands.iter().any(|band| match band.plan {
+            BandPlan::Prose2Col { gutter, .. } => crossing.mixes((gutter.0 + gutter.1) * 0.5),
+            BandPlan::Prose { .. } | BandPlan::Table { .. } => false,
         })
     {
         return None;
     }
     let total_alpha: usize = bands.iter().map(|band| band.alpha_chars).sum::<usize>() + minor_alpha;
-    let body_alpha: usize = bands.iter().map(|band| band.body_alpha).sum();
+    let body_alpha: usize = bands
+        .iter()
+        .map(|band| match band.plan {
+            BandPlan::Prose2Col { body_alpha, .. } => body_alpha,
+            BandPlan::Prose { .. } | BandPlan::Table { .. } => 0,
+        })
+        .sum();
     let crossing_ratio = share(total_alpha.saturating_sub(body_alpha), total_alpha);
     if crossing_ratio > MAX_CROSSING_RATIO {
         return None;
     }
     let mut lines: Vec<VisualLine> = Vec::new();
     let mut side_rows = (0usize, 0usize);
-    let mut vertical_overlap: Option<f32> = None;
-    for band in bands {
-        if band.kind.is_two_column() {
-            vertical_overlap = Some(
-                vertical_overlap.map_or(band.vertical_overlap, |overlap: f32| {
-                    overlap.min(band.vertical_overlap)
-                }),
-            );
+    for band in &bands {
+        if let BandPlan::Prose2Col {
+            side_rows: (left, right),
+            ..
+        } = band.plan
+        {
+            side_rows.0 += left;
+            side_rows.1 += right;
         }
-        side_rows.0 += band.side_rows.0;
-        side_rows.1 += band.side_rows.1;
-        lines.extend(band.lines);
+        lines.extend(build_band_lines(band, frame, body_font_size));
     }
     Some(PrimaryFlow {
         columns: ColumnLayout {
             column_count: 2,
-            gutter: Some(gutter),
+            gutter: Some(family.gutter),
             left_line_count: side_rows.0,
             right_line_count: side_rows.1,
-            vertical_overlap_ratio: Some(vertical_overlap.unwrap_or(0.0)),
+            vertical_overlap_ratio: Some(family.vertical_overlap),
             crossing_ratio: Some(crossing_ratio),
         },
         lines,

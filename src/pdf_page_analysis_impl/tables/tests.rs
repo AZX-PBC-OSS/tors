@@ -4,8 +4,8 @@
 use super::super::MAX_CROSSING_RATIO;
 use super::super::frames::emitted_box;
 use super::super::{
-    PdfPageFrame, SpanInput, analyze_page_spans, render_paragraph_page_text,
-    render_visual_page_text,
+    PdfPageFrame, PlacedSpan, Row, Segment, SpanInput, analyze_page_spans, candidate_analysis,
+    render_paragraph_page_text, render_visual_page_text,
 };
 use super::{MAX_TABLE_COLUMNS, merge_columns};
 
@@ -236,7 +236,10 @@ fn a_middle_aligned_wrapped_description_reads_the_same_way() {
 #[test]
 fn several_wrapped_columns_read_column_by_column() {
     // The description wraps onto two lines and so does the note column beside
-    // it, with the quantity column carrying one value per record.
+    // it, with the quantity column carrying one value per record. A vertical
+    // record gap isolates the wrapped multi-column record from the flat rows
+    // below so the second line of the non-numeric note column is geometrically
+    // identifiable as part of record 1 rather than a blank-quantity record.
     let mut spans = Vec::new();
     spans.extend(table_row(
         700.0,
@@ -254,7 +257,7 @@ fn several_wrapped_columns_read_column_by_column() {
         ],
     ));
     spans.extend(table_row(
-        676.0,
+        664.0,
         &[
             (DESC_C, DESCRIPTION_X, DESCRIPTION_WIDTH),
             ("Phase two", 330.0, 70.0),
@@ -262,7 +265,7 @@ fn several_wrapped_columns_read_column_by_column() {
         ],
     ));
     spans.extend(table_row(
-        664.0,
+        652.0,
         &[
             (DESC_D, DESCRIPTION_X, DESCRIPTION_WIDTH),
             ("Phase three", 330.0, 70.0),
@@ -270,7 +273,7 @@ fn several_wrapped_columns_read_column_by_column() {
         ],
     ));
     spans.extend(table_row(
-        652.0,
+        640.0,
         &[
             (DESC_E, DESCRIPTION_X, DESCRIPTION_WIDTH),
             ("Phase four", 330.0, 70.0),
@@ -278,7 +281,7 @@ fn several_wrapped_columns_read_column_by_column() {
         ],
     ));
     spans.extend(table_row(
-        640.0,
+        628.0,
         &[
             (DESC_F, DESCRIPTION_X, DESCRIPTION_WIDTH),
             ("Phase five", 330.0, 70.0),
@@ -288,6 +291,10 @@ fn several_wrapped_columns_read_column_by_column() {
 
     let analysis = analyze_page_spans(&LETTER, &spans).expect("a wrapped table page");
     assert_eq!(analysis.columns.column_count, 1);
+    assert_eq!(
+        analysis.columns.left_line_count, 8,
+        "four emitted lines for the two wrapped columns plus four single-line records"
+    );
     assert_full_permutation(&analysis.visual_order, spans.len());
     assert_eq!(
         render_visual_page_text(&LETTER, &spans).as_deref(),
@@ -984,14 +991,15 @@ fn a_multi_row_fused_title_above_prose_keeps_the_whole_page_reading() {
     assert_eq!(
         render_visual_page_text(&LETTER, &spans).as_deref(),
         Some(format!("{}\n\n{}", [title; 4].join("\n"), [body; 6].join("\n")).as_str()),
-        "the title and prose keep their v1 order and block boundary"
+        "the title and prose keep their whole-page order and block boundary"
     );
 }
 
 #[test]
 fn a_fused_multi_row_block_above_a_table_does_not_read_as_a_title() {
-    // The same fused rows cannot be delegated to v1 when a table follows:
-    // they may be two prose columns rather than a title, so the page declines.
+    // The same fused rows cannot be delegated to the whole-page rules when a
+    // table follows: they may be two prose columns rather than a title, so the
+    // page declines.
     let mut spans = Vec::new();
     for row in 0..4 {
         let y = 740.0 - 12.0 * row as f32;
@@ -1378,5 +1386,345 @@ fn a_one_line_paragraph_between_gaps_keeps_the_two_column_reading() {
         text,
         format!("{body}\n\n{body}"),
         "the page reads its left column to the end, then its right column"
+    );
+}
+
+#[test]
+fn an_unrelated_band_cannot_dilute_a_two_column_bands_crossing_ratio() {
+    // Build a two-column band of 4 rows (8 body segments * 20 alpha = 160 alpha)
+    // plus one crossing banner row carrying 80 alpha (80 / 240 = 0.333 > 0.25).
+    // Append an unrelated band carrying 2,000 alpha into `placed` (outside
+    // `band_rows`): `candidate_analysis` must compute `total_alpha` over
+    // `band_rows`, never over all of `placed`, so the crossing gate rejects.
+    let mut placed: Vec<PlacedSpan> = Vec::new();
+    let mut band_rows: Vec<Row> = Vec::new();
+
+    let mut push_segment =
+        |x0: f32, width: f32, y: f32, alpha: usize, is_banner: bool| -> Segment {
+            let pos = placed.len();
+            placed.push(PlacedSpan {
+                index: pos,
+                x0,
+                x1: x0 + width,
+                baseline: y,
+                top: y + BODY_FONT_PT,
+                font_size: BODY_FONT_PT,
+                alpha_chars: alpha,
+                chars: alpha,
+                words: 3,
+                is_marker: false,
+            });
+            Segment {
+                members: vec![pos],
+                x0,
+                x1: x0 + width,
+                alpha_chars: alpha,
+                chars: alpha,
+                words: 3,
+                marker_only: false,
+                is_banner,
+            }
+        };
+
+    // Banner row inside the band: 80 alpha (> 25% of 240 band alpha).
+    band_rows.push(Row {
+        baseline: 720.0,
+        segments: vec![push_segment(50.0, 450.0, 720.0, 80, true)],
+    });
+    // Four balanced two-column rows inside the band: 160 alpha total.
+    for row in 0..4 {
+        let y = 700.0 - 12.0 * row as f32;
+        let left = push_segment(50.0, 200.0, y, 20, false);
+        let right = push_segment(320.0, 200.0, y, 20, false);
+        band_rows.push(Row {
+            baseline: y,
+            segments: vec![left, right],
+        });
+    }
+    // Unrelated band text in `placed` (not in `band_rows`): if `total_alpha`
+    // summed over `placed`, crossing_ratio would drop to 80 / 2240 = 0.036.
+    for row in 0..20 {
+        let pos = placed.len();
+        let y = 500.0 - 12.0 * row as f32;
+        placed.push(PlacedSpan {
+            index: pos,
+            x0: 50.0,
+            x1: 450.0,
+            baseline: y,
+            top: y + BODY_FONT_PT,
+            font_size: BODY_FONT_PT,
+            alpha_chars: 100,
+            chars: 100,
+            words: 15,
+            is_marker: false,
+        });
+    }
+
+    let verdict = candidate_analysis(&band_rows, &placed, (250.0, 320.0), 3.0, BODY_FONT_PT, 0);
+    assert!(
+        verdict.is_none(),
+        "unrelated spans in `placed` must not dilute a band's crossing_ratio gate"
+    );
+}
+
+#[test]
+fn a_blank_rightmost_numeric_cell_keeps_its_own_record_at_every_position() {
+    // A 3-column (Description, Qty, Price) table where the rightmost Price cell
+    // is blank at row 0, row 1, an interior row, or the tail row: because Qty
+    // is a numeric column, every row still anchors its own record cleanly.
+    let base = [
+        (DESC_A, "12,500", "$450,000"),
+        (DESC_C, "3,200", "$180,000"),
+        (DESC_D, "1,800", "$96,000"),
+        (DESC_E, "900", "$9,000"),
+        (DESC_F, "2,400", "$12,000"),
+        (DESC_B, "700", "$5,000"),
+    ];
+    for (label, blank_row) in [
+        ("boundary first row", 0usize),
+        ("boundary second row", 1usize),
+        ("interior row", 3usize),
+        ("tail last row", 5usize),
+    ] {
+        let mut spans = Vec::new();
+        let mut expected_blocks = Vec::new();
+        for (row, &(desc, qty, price)) in base.iter().enumerate() {
+            let y = 700.0 - 12.0 * row as f32;
+            if row == blank_row {
+                spans.extend(table_row(
+                    y,
+                    &[
+                        (desc, DESCRIPTION_X, DESCRIPTION_WIDTH),
+                        (qty, QUANTITY_X, 45.0),
+                    ],
+                ));
+                expected_blocks.push(format!("{desc} {qty}"));
+            } else {
+                spans.extend(record(desc, qty, price, y));
+                expected_blocks.push(format!("{desc} {qty} {price}"));
+            }
+        }
+
+        let analysis = analyze_page_spans(&LETTER, &spans)
+            .unwrap_or_else(|| panic!("{label}: blank rightmost numeric cell must publish"));
+        assert_eq!(analysis.columns.column_count, 1, "{label}");
+        assert_eq!(analysis.columns.left_line_count, 6, "{label}");
+        assert_full_permutation(&analysis.visual_order, spans.len());
+        assert_eq!(
+            analysis.visual_order,
+            (0..spans.len()).collect::<Vec<usize>>(),
+            "{label}: every row remains its own record in reading order"
+        );
+        assert_eq!(
+            render_visual_page_text(&LETTER, &spans).as_deref(),
+            Some(expected_blocks.join("\n\n").as_str()),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn a_blank_rightmost_scalar_cell_in_an_all_scalar_table_keeps_its_own_record() {
+    // An all-scalar (Description, Owner, Status) table has no numeric columns:
+    // a row whose rightmost Status cell is blank still carries Owner and
+    // anchors its own record cleanly.
+    let rows = [
+        (DESC_A, "Alice", Some("Open")),
+        (DESC_C, "Bob", None),
+        (DESC_D, "Carol", Some("Closed")),
+        (DESC_E, "Dave", Some("Open")),
+        (DESC_F, "Erin", Some("Closed")),
+        (DESC_B, "Frank", None),
+    ];
+    let mut spans = Vec::new();
+    for (row, &(desc, owner, status)) in rows.iter().enumerate() {
+        let y = 700.0 - 12.0 * row as f32;
+        let mut cells = vec![
+            (desc, DESCRIPTION_X, DESCRIPTION_WIDTH),
+            (owner, QUANTITY_X, 50.0),
+        ];
+        if let Some(status) = status {
+            cells.push((status, PRICE_X, 60.0));
+        }
+        spans.extend(table_row(y, &cells));
+    }
+
+    let analysis = analyze_page_spans(&LETTER, &spans).expect("all-scalar table reads");
+    assert_eq!(analysis.columns.column_count, 1);
+    assert_eq!(analysis.columns.left_line_count, 6);
+    assert_full_permutation(&analysis.visual_order, spans.len());
+    assert_eq!(
+        render_visual_page_text(&LETTER, &spans).as_deref(),
+        Some(
+            "HVAC Rooftop Unit Replacement and Alice Open\n\n\
+             Window resealing and glazing works Bob\n\n\
+             Lobby millwork refinishing works Carol Closed\n\n\
+             Roof drainage improvement works Dave Open\n\n\
+             Gutter and downpipe renewal works Erin Closed\n\n\
+             Controls Upgrade (Phase 2) Frank"
+        )
+    );
+}
+
+#[test]
+fn a_uniform_pitch_non_numeric_cell_beside_blank_numeric_column_declines() {
+    // Uniform-pitch (Description, non-numeric Status, numeric Price) where one
+    // row leaves Price blank: geometrically indistinguishable from a second
+    // wrapped column under uniform pitch, so it must fail closed instead of
+    // silently merging the row into its neighbour.
+    let mut spans = Vec::new();
+    spans.extend(table_row(
+        700.0,
+        &[
+            (DESC_A, DESCRIPTION_X, DESCRIPTION_WIDTH),
+            ("Open", QUANTITY_X, 50.0),
+            ("$450,000", PRICE_X, 70.0),
+        ],
+    ));
+    spans.extend(table_row(
+        688.0,
+        &[
+            (DESC_C, DESCRIPTION_X, DESCRIPTION_WIDTH),
+            ("Pending", QUANTITY_X, 50.0),
+        ],
+    ));
+    spans.extend(table_row(
+        676.0,
+        &[
+            (DESC_D, DESCRIPTION_X, DESCRIPTION_WIDTH),
+            ("Closed", QUANTITY_X, 50.0),
+            ("$96,000", PRICE_X, 70.0),
+        ],
+    ));
+    spans.extend(table_row(
+        664.0,
+        &[
+            (DESC_E, DESCRIPTION_X, DESCRIPTION_WIDTH),
+            ("Open", QUANTITY_X, 50.0),
+            ("$9,000", PRICE_X, 70.0),
+        ],
+    ));
+    spans.extend(table_row(
+        652.0,
+        &[
+            (DESC_F, DESCRIPTION_X, DESCRIPTION_WIDTH),
+            ("Closed", QUANTITY_X, 50.0),
+            ("$12,000", PRICE_X, 70.0),
+        ],
+    ));
+    spans.extend(table_row(
+        640.0,
+        &[
+            (DESC_B, DESCRIPTION_X, DESCRIPTION_WIDTH),
+            ("Open", QUANTITY_X, 50.0),
+            ("$5,000", PRICE_X, 70.0),
+        ],
+    ));
+
+    assert_eq!(analyze_page_spans(&LETTER, &spans), None);
+    assert_eq!(render_visual_page_text(&LETTER, &spans), None);
+}
+
+#[test]
+fn one_line_captions_and_notes_preserve_their_order_across_the_band_gap_limit() {
+    // A wrapped table with a one-line leading caption above it and a one-line
+    // trailing note below it must publish intact both inside (24 pt) and beyond
+    // (40 pt) `band_gap_limit` (36 pt), whether same-style or mixed-style.
+    let table_expected = render_visual_page_text(&LETTER, &wrapped_table_top_aligned())
+        .expect("base wrapped table reads");
+
+    for (gap_label, gap) in [
+        ("inside band_gap_limit", 24.0f32),
+        ("beyond band_gap_limit", 40.0),
+    ] {
+        for (style_label, mixed_style) in [("same style", false), ("mixed style", true)] {
+            let mut spans = Vec::new();
+            let caption_y = 700.0 + gap;
+            if mixed_style {
+                spans.push(SpanInput {
+                    is_bold: true,
+                    ..run("Table 1:", DESCRIPTION_X, caption_y, 45.0)
+                });
+                spans.push(run(
+                    "Quarterly capital works",
+                    DESCRIPTION_X + 49.0,
+                    caption_y,
+                    140.0,
+                ));
+            } else {
+                spans.push(run(
+                    "Table 1: Quarterly capital works",
+                    DESCRIPTION_X,
+                    caption_y,
+                    190.0,
+                ));
+            }
+
+            spans.extend(wrapped_table_top_aligned());
+
+            let note_y = 640.0 - gap;
+            if mixed_style {
+                spans.push(SpanInput {
+                    is_italic: true,
+                    ..run("Note:", DESCRIPTION_X, note_y, 30.0)
+                });
+                spans.push(run(
+                    "all amounts exclude tax",
+                    DESCRIPTION_X + 34.0,
+                    note_y,
+                    140.0,
+                ));
+            } else {
+                spans.push(run(
+                    "Note: all amounts exclude tax",
+                    DESCRIPTION_X,
+                    note_y,
+                    175.0,
+                ));
+            }
+
+            let label = format!("{gap_label}, {style_label}");
+            let analysis = analyze_page_spans(&LETTER, &spans)
+                .unwrap_or_else(|| panic!("{label}: captioned wrapped table must read"));
+            assert_eq!(analysis.columns.column_count, 1, "{label}");
+            assert_eq!(analysis.columns.left_line_count, 8, "{label}");
+            assert_full_permutation(&analysis.visual_order, spans.len());
+            assert_eq!(
+                render_visual_page_text(&LETTER, &spans).as_deref(),
+                Some(
+                    format!(
+                        "Table 1: Quarterly capital works\n\n\
+                         {table_expected}\n\n\
+                         Note: all amounts exclude tax"
+                    )
+                    .as_str()
+                ),
+                "{label}"
+            );
+        }
+    }
+
+    // Multi-row value-free leading regions inside the band still fail closed.
+    let mut multi_row_leading = Vec::new();
+    multi_row_leading.extend(description("Leading note line one", 736.0));
+    multi_row_leading.extend(description("Leading note line two", 724.0));
+    multi_row_leading.extend(wrapped_table_top_aligned());
+    assert_eq!(
+        analyze_page_spans(&LETTER, &multi_row_leading),
+        None,
+        "a multi-row value-free region inside the band must still fail closed"
+    );
+
+    // An interior single-row value-free region separated by gaps still fails closed.
+    let mut interior_gap_row = Vec::new();
+    interior_gap_row.extend(record(DESC_A, "12,500", "$450,000", 700.0));
+    interior_gap_row.extend(record(DESC_C, "3,200", "$180,000", 688.0));
+    interior_gap_row.extend(description("Ambiguous middle line", 664.0));
+    interior_gap_row.extend(record(DESC_D, "1,800", "$96,000", 640.0));
+    interior_gap_row.extend(record(DESC_E, "900", "$9,000", 628.0));
+    assert_eq!(
+        analyze_page_spans(&LETTER, &interior_gap_row),
+        None,
+        "an interior value-free region must still fail closed"
     );
 }

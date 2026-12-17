@@ -1469,6 +1469,130 @@ class TestPdfTableTextLayout:
         assert text.endswith("\n\narXiv:2401.12345")
         assert text.count("quarterly engineering report") == 16
 
+    def test_blank_rightmost_cells_preserve_record_order_and_refuse_ambiguous_mixed_rows(
+        self,
+    ) -> None:
+        """Blank rightmost numeric cells (boundary, interior, tail) and blank
+        rightmost scalar cells in an all-scalar table render intact records,
+        while a uniform-pitch non-numeric status beside a blank numeric price
+        falls back to raw."""
+        from documents import generate_pdf_layout, pdf_table_ops
+
+        base_numeric = [
+            ("HVAC Rooftop Unit Replacement and", "12,500", "$450,000"),
+            ("Window resealing and glazing works", "3,200", "$180,000"),
+            ("Lobby millwork refinishing works", "1,800", "$96,000"),
+            ("Roof drainage improvement works", "900", "$9,000"),
+            ("Gutter and downpipe renewal works", "2,400", "$12,000"),
+            ("Controls Upgrade Phase 2", "700", "$5,000"),
+        ]
+        for blank_row in (0, 3, 5):
+            rows = [
+                (desc, qty, "" if idx == blank_row else price)
+                for idx, (desc, qty, price) in enumerate(base_numeric)
+            ]
+            pdf = generate_pdf_layout("\n".join(pdf_table_ops(rows)).encode("ascii"))
+            expected = pdf_records_text(tuple(tuple(c for c in row if c) for row in rows))
+            assert pdf_page_text(data=pdf, layout="visual") == [expected]
+
+        all_scalar_rows = [
+            ("HVAC Rooftop Unit Replacement and", "Alice", "Open"),
+            ("Window resealing and glazing works", "Bob", ""),
+            ("Lobby millwork refinishing works", "Carol", "Closed"),
+            ("Roof drainage improvement works", "Dave", "Open"),
+            ("Gutter and downpipe renewal works", "Erin", "Closed"),
+            ("Controls Upgrade Phase 2", "Frank", ""),
+        ]
+        scalar_pdf = generate_pdf_layout(
+            "\n".join(pdf_table_ops(all_scalar_rows)).encode("ascii")
+        )
+        expected_scalar = pdf_records_text(
+            tuple(tuple(c for c in row if c) for row in all_scalar_rows)
+        )
+        assert pdf_page_text(data=scalar_pdf, layout="visual") == [expected_scalar]
+
+        ambiguous_rows = [
+            ("HVAC Rooftop Unit Replacement and", "Open", "$450,000"),
+            ("Window resealing and glazing works", "Pending", ""),
+            ("Lobby millwork refinishing works", "Closed", "$96,000"),
+            ("Roof drainage improvement works", "Open", "$9,000"),
+            ("Gutter and downpipe renewal works", "Closed", "$12,000"),
+            ("Controls Upgrade Phase 2", "Open", "$5,000"),
+        ]
+        ambiguous_pdf = generate_pdf_layout(
+            "\n".join(pdf_table_ops(ambiguous_rows)).encode("ascii")
+        )
+        assert pdf_page_text(data=ambiguous_pdf, layout="visual") == pdf_page_text(
+            data=ambiguous_pdf, layout="raw"
+        )
+
+    @pytest.mark.parametrize("gap", [24, 40], ids=["inside-gap-limit", "beyond-gap-limit"])
+    @pytest.mark.parametrize("mixed_style", [False, True], ids=["same-style", "mixed-style"])
+    def test_one_line_captions_and_notes_preserve_order_across_the_band_gap_limit(
+        self, gap: int, mixed_style: bool
+    ) -> None:
+        """One-line table captions above and notes below a wrapped table stay in
+        place both inside (24 pt) and beyond (40 pt) the band gap limit, whether
+        same-style or mixed-style."""
+        from documents import (
+            PDF_TABLE_DESCRIPTION_X,
+            PDF_TABLE_FIRST_BASELINE,
+            PDF_TABLE_PITCH,
+            PDF_WRAPPED_TABLE_RECORDS,
+            generate_pdf_layout,
+            pdf_table_ops,
+        )
+
+        rows: list[tuple[str, ...]] = []
+        for description, quantity, price in PDF_WRAPPED_TABLE_RECORDS:
+            rows.append((description[0], quantity, price))
+            rows.extend((line, "", "") for line in description[1:])
+
+        caption_y = PDF_TABLE_FIRST_BASELINE + gap
+        last_table_y = PDF_TABLE_FIRST_BASELINE - PDF_TABLE_PITCH * (len(rows) - 1)
+        note_y = last_table_y - gap
+
+        ops: list[str] = []
+        if mixed_style:
+            ops.append(
+                f"BT /F2 10 Tf {PDF_TABLE_DESCRIPTION_X} {caption_y} Td (Table 1:) Tj ET"
+            )
+            ops.append(
+                f"BT /F1 10 Tf {PDF_TABLE_DESCRIPTION_X + 41} {caption_y} Td "
+                "(Quarterly capital works) Tj ET"
+            )
+        else:
+            ops.append(
+                f"BT /F1 10 Tf {PDF_TABLE_DESCRIPTION_X} {caption_y} Td "
+                "(Table 1: Quarterly capital works) Tj ET"
+            )
+        ops.extend(pdf_table_ops(rows))
+        if mixed_style:
+            ops.append(
+                f"BT /F3 10 Tf {PDF_TABLE_DESCRIPTION_X} {note_y} Td (Note:) Tj ET"
+            )
+            ops.append(
+                f"BT /F1 10 Tf {PDF_TABLE_DESCRIPTION_X + 27} {note_y} Td "
+                "(all amounts exclude tax) Tj ET"
+            )
+        else:
+            ops.append(
+                f"BT /F1 10 Tf {PDF_TABLE_DESCRIPTION_X} {note_y} Td "
+                "(Note: all amounts exclude tax) Tj ET"
+            )
+
+        pdf = generate_pdf_layout(
+            "\n".join(ops).encode("ascii"),
+            fonts=["Helvetica-Bold", "Helvetica-Oblique"] if mixed_style else None,
+        )
+        expected = (
+            "Table 1: Quarterly capital works\n\n"
+            f"{pdf_wrapped_table_page_text()}\n\n"
+            "Note: all amounts exclude tax"
+        )
+        assert pdf_page_text(data=pdf, layout="visual") == [expected]
+        assert pdf_page_text(data=pdf, layout="paragraphs") == [expected]
+
 
 class TestConcurrency:
     def test_parallel_extracts_are_byte_identical(self, tmp_path: Path) -> None:

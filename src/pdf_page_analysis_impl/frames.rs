@@ -427,20 +427,41 @@ mod tests {
 
     #[test]
     fn content_rotation_reads_upright_within_the_turned_display_frame() {
-        // On an unrotated page a run drawn at 90 degrees reads upright only
-        // once the display is turned by 90, so its local box is the physical
-        // box turned back by that same quarter turn.
+        // On an unrotated page a run drawn at a cardinal content angle reads
+        // upright only once the display is turned by that same angle, so its
+        // local box is its physical hull turned forward by that rotation.
         let raw = (300.0, 400.0, 50.0, 10.0);
-        let rotated = letter(0).project(raw, 90);
-        assert_eq!(rotated.display_rotation, 90);
+
+        let rot90 = letter(0).project(raw, 90);
+        assert_eq!(rot90.display_rotation, 90);
         assert_eq!(
-            rotated.display,
+            rot90.display,
             DisplayBox::new(290.0, 400.0, 300.0, 450.0),
-            "the advance runs up the page and the font size hangs left of the baseline"
+            "90: the advance runs up the page and the font size hangs left of the baseline"
         );
         // Turned 90: the physical box's bottom edge (x = 290) becomes the local
         // left margin, 612 - 290 - 10 wide from the run's origin.
-        assert_eq!(rotated.local, (400.0, 612.0 - 290.0 - 10.0, 50.0, 10.0));
+        assert_eq!(rot90.local, (400.0, 312.0, 50.0, 10.0));
+
+        let rot180 = letter(0).project(raw, 180);
+        assert_eq!(rot180.display_rotation, 180);
+        assert_eq!(
+            rot180.display,
+            DisplayBox::new(250.0, 390.0, 300.0, 400.0),
+            "180: the advance runs left from x = 300 and the font size hangs below y = 400"
+        );
+        // Turned 180 in (612, 792): (612 - 300, 792 - 400, 50, 10) = (312, 392, 50, 10).
+        assert_eq!(rot180.local, (312.0, 392.0, 50.0, 10.0));
+
+        let rot270 = letter(0).project(raw, 270);
+        assert_eq!(rot270.display_rotation, 270);
+        assert_eq!(
+            rot270.display,
+            DisplayBox::new(300.0, 350.0, 310.0, 400.0),
+            "270: the advance runs down from y = 400 and the font size hangs right of x = 300"
+        );
+        // Turned 270 in (612, 792): (792 - 400, 300, 50, 10) = (392, 300, 50, 10).
+        assert_eq!(rot270.local, (392.0, 300.0, 50.0, 10.0));
     }
 
     #[test]
