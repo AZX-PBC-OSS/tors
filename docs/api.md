@@ -2669,11 +2669,11 @@ list the caller already built, with no whole-text pass to hide.
 
 **GIL behavior**: `unfold_spans` validates and extracts spans under the
 2,000,000-span ceiling, runs the span mapping detached under `py.detach`,
-and yields the GIL across chunks (every 4,096 items) while extracting large
-input batches and constructing the output list of tuples or dicts so
-concurrent threads stay responsive. Because marshalling a very large span
-list still occupies the calling coroutine's turn on an event loop, hop to a
-thread (`asyncio.to_thread`) the way [Async use](async.md) describes when a
+and releases the GIL once per ~7ms (sampled at 4,096-item boundaries) while
+extracting large input batches and constructing the output list of tuples or
+dicts so concurrent threads stay responsive. Because marshalling a very large
+span list still occupies the calling coroutine's turn on an event loop, hop to
+a thread (`asyncio.to_thread`) the way [Async use](async.md) describes when a
 large span list must not block the loop, or keep inline span lists modest.
 
 ## `tors.nfc` / `tors.nfd` / `tors.nfkc` / `tors.nfkd`

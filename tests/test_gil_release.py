@@ -158,11 +158,19 @@ they did to these cells, measured on the dev box, ambient load 4.4-5.7 unless no
   nfkd 32 MiB 35.7-38.2ms of 240-263ms, 0.15-0.16). A separate ceiling-only cell pins
   the D-form fast path on the decomposed corpus (walls at the ping floor → ratio
   artifact, the b64 12 MiB precedent again).
-- The list marshalling's GIL handoff: ``slice_to_list`` (and the
-  ``unfold_spans`` and chunk_to_budget callback loops that yield the same way,
-  once per 4,096 spans and once per its own cadence) drops the GIL once per
-  ~7ms and keeps it released for a 100us dwell (``GIL_YIELD_DWELL`` in
-  src/py/mod.rs). Releasing and immediately re-acquiring does not hand the GIL
+- The list marshalling's GIL handoff: ``slice_to_list`` and the two
+  ``unfold_spans`` walks release through one shared cadence (``ChunkedYield``
+  in src/py/mod.rs), a boundary every 4,096 items and a release once ~7ms of
+  wall has passed since the last one, held open for a 100us dwell
+  (``GIL_YIELD_DWELL``); the chunk_to_budget callback loop yields through the
+  same dwell at its own switch-interval-derived cadence. The interval is what
+  keeps a fast loop from paying the dwell per chunk: ``unfold_spans``' walks
+  cover about a millisecond of work per 4,096 spans, so the item count alone
+  made a million-span call detach 488 times, each a sleep the kernel will not
+  run shorter than ~110us on this box, on top of ~130ms of work. Measured here
+  in one sitting (min-of-3 wall, assembled extension): 169.2ms count-gated
+  against 129.5ms interval-gated at a million spans, and 49.5ms against 28.2ms
+  at 250,000. Releasing and immediately re-acquiring does not hand the GIL
   over: ``sched_yield`` is only a hint, so on macOS the releasing thread took it
   back before the woken waiter ran, and the waiter's next chance came only after
   its own switch-interval timer expired. Measured on macOS/arm64 with the

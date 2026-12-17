@@ -32,7 +32,9 @@
 //! (`len`, a native tokenizer) never enters CPython's eval loop, so this
 //! binding samples elapsed time every 16 calls and, once
 //! `max(2 * sys.getswitchinterval(), 2 ms)` has passed, releases the GIL
-//! for a thread yield. Because the cadence is twice the switch interval, a
+//! through `yield_gil`, which holds it open for the crate's 100 us handoff
+//! dwell (`GIL_YIELD_DWELL` in `src/py/mod.rs`) instead of asking for it back
+//! straight away. Because the cadence is twice the switch interval, a
 //! waiting thread always gets one full interval between releases to time
 //! out and ask for the GIL, and the next release satisfies that request;
 //! it never drops below 2 ms, so a caller who shrinks the interval to

@@ -15,8 +15,9 @@
 //! responsive while the frozen object's internal map cannot be mutated.
 //! `unfold_spans` extracts caller spans under a data-scale cap, refuses a
 //! changed fold that was made without offsets (there is no map to answer with),
-//! maps every span in a detached Rust pass, and marshals the output list in
-//! GIL-yielding chunks.
+//! maps every span in a detached Rust pass, and yields through the shared
+//! `ChunkedYield` cadence (once per ~7ms, not once per chunk) while it walks
+//! the argument spans and marshals the output list.
 //!
 //! The fold's own argument and output refusals are `ValueError`s carrying the
 //! engine's shared `.kind` classification: `char_limit_exceeded` for a
@@ -36,7 +37,7 @@ use crate::py::_borrow::{
     extract_optional_usize_with_kind, quoted_names,
 };
 use crate::py::_limit::with_refused_kind;
-use crate::py::{GIL_YIELD_CHUNK, slice_to_list, yield_gil};
+use crate::py::{ChunkedYield, slice_to_list};
 use crate::redactor_error::RedactorErrorKind;
 
 /// The `mode=` parameter's closed set for `strip_invisible`.
@@ -407,15 +408,14 @@ pub fn unfold_spans(
     }
     let mut raw_bounds: Vec<(i64, i64)> = Vec::new();
     let mut dicts: Vec<(usize, Py<PyDict>)> = Vec::new();
-    for item in spans.try_iter()? {
+    let mut cadence = ChunkedYield::new();
+    for (index, item) in spans.try_iter()?.enumerate() {
         if raw_bounds.len() == MAX_QUALITY_SPANS {
             return Err(PyValueError::new_err(
                 "unfold_spans() spans sequence yielded too many items: refusing an unbounded batch",
             ));
         }
-        if !raw_bounds.is_empty() && raw_bounds.len().is_multiple_of(GIL_YIELD_CHUNK) {
-            yield_gil(py);
-        }
+        cadence.at(py, index);
         let item = item?;
         if let Ok(tuple) = item.cast::<PyTuple>() {
             if tuple.len() != 2 {
@@ -453,11 +453,10 @@ pub fn unfold_spans(
         .map_err(PyValueError::new_err)?;
 
     let out = PyList::empty(py);
+    let mut cadence = ChunkedYield::over(mapped.len());
     let mut dict_cursor = 0usize;
     for (idx, (start, end)) in mapped.into_iter().enumerate() {
-        if idx > 0 && idx.is_multiple_of(GIL_YIELD_CHUNK) {
-            yield_gil(py);
-        }
+        cadence.at(py, idx);
         if dict_cursor < dicts.len() && dicts[dict_cursor].0 == idx {
             let dict = dicts[dict_cursor].1.bind(py);
             dict_cursor += 1;

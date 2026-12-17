@@ -450,8 +450,8 @@
 //! O(output) index vector on `FoldedText`. Reading `.origins` marshals that
 //! vector into a fresh Python list through the shared chunked `slice_to_list`
 //! helper, keeping the frozen object's internal map immutable;
-//! `unfold_spans` is an O(spans) walk with no O(input) work, with periodic
-//! `yield_gil` handoffs during its argument and output walks; its residue is
+//! `unfold_spans` is an O(spans) walk with no O(input) work, releasing the
+//! GIL once per ~7ms in its argument and output walks; its residue is
 //! the size of its argument. The pure-ASCII fast path
 //! in the fold reuses the argument as `.text` (and the no-drop identity in
 //! the strip returns the argument itself): zero text allocation and zero

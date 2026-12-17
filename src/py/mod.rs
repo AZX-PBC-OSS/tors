@@ -11,9 +11,9 @@
 //! to the py layer), `_limit` (the shared input-limit argument contract and
 //! pre-borrow cap), `GIL_YIELD_CHUNK` (the chunk size for large list
 //! marshalling passes that yield the GIL), `yield_gil` (the one GIL handoff
-//! policy every one of those passes and its sibling callback loops uses),
-//! `slice_to_list` (the shared
-//! chunked list marshalling behind `FoldedText.origins`,
+//! every one of those passes and its sibling callback loops performs),
+//! `ChunkedYield` (the one release cadence they call it at), `slice_to_list`
+//! (the shared chunked list marshalling behind `FoldedText.origins`,
 //! `FoldedText.origin_ends`, `CompiledRegex.find_spans`,
 //! `grapheme_bounds`, and `word_bounds`), and the
 //! `eager_iter_class!` macro (the shared
@@ -35,8 +35,9 @@ mod _limit;
 /// cadence and release the GIL once `GIL_YIELD_INTERVAL` has passed.
 pub(crate) const GIL_YIELD_CHUNK: usize = 4_096;
 
-/// Minimum time between GIL yields in `slice_to_list` (safely past CPython's
-/// default 5ms switch interval, with 2ms of headroom for OS timer slack).
+/// Minimum time between the [`ChunkedYield`] releases a chunked loop pays
+/// (safely past CPython's default 5ms switch interval, with 2ms of headroom
+/// for OS timer slack).
 ///
 /// In CPython's `ceval_gil.c`, a waiting thread only sets `gil_drop_request`
 /// after its 5ms `COND_TIMED_WAIT` expires, and `drop_gil` only waits for a
@@ -71,6 +72,64 @@ const GIL_YIELD_DWELL: Duration = Duration::from_micros(100);
 /// boundary, so the handoff policy cannot drift across them.
 pub(crate) fn yield_gil(py: Python<'_>) {
     py.detach(|| std::thread::sleep(GIL_YIELD_DWELL));
+}
+
+/// The release cadence shared by the crate's chunked marshalling and handoff
+/// loops: check for a boundary every `GIL_YIELD_CHUNK` items and release at
+/// most once per `GIL_YIELD_INTERVAL`.
+///
+/// One definition, because the boundary and the interval are one policy and
+/// splitting them is how the loops drifted apart: `unfold_spans` released on
+/// the item count alone, so every 4,096-span chunk slept through
+/// `GIL_YIELD_DWELL` whether or not a waiter could have been starved. Its
+/// argument and output walks cover about 1ms of work per chunk, so the count
+/// made it detach roughly 25 times more often than the interval does (488
+/// against ~19 at a million spans), which measured out at 23% to 43% of the
+/// pre-fix call's wall depending on batch size (figures in
+/// tests/test_gil_release.py's module header). Releasing on elapsed time at
+/// the boundary keeps the handoff what `slice_to_list`'s calibrated bands
+/// measured, keeps the clock read to one per chunk, and costs a fast loop
+/// nothing it does not need.
+pub(crate) struct ChunkedYield {
+    /// The last release, or the loop's start; `None` while the loop cannot
+    /// reach a boundary, so a short call reads no clock at all.
+    last: Option<Instant>,
+}
+
+impl ChunkedYield {
+    /// The cadence for a walk whose length is not known up front, armed now.
+    pub(crate) fn new() -> Self {
+        Self {
+            last: Some(Instant::now()),
+        }
+    }
+
+    /// The cadence for a loop of exactly `items` items, armed only when the
+    /// loop can reach a boundary.
+    pub(crate) fn over(items: usize) -> Self {
+        Self {
+            last: (items > GIL_YIELD_CHUNK).then(Instant::now),
+        }
+    }
+
+    /// Release the GIL if `index` is a chunk boundary and `GIL_YIELD_INTERVAL`
+    /// has passed since the last release. `index` is the loop's zero-based
+    /// item position, so the loop's first item never yields.
+    pub(crate) fn at(&mut self, py: Python<'_>, index: usize) {
+        if self.due(index) {
+            yield_gil(py);
+            self.last = Some(Instant::now());
+        }
+    }
+
+    /// Whether `index` is a boundary whose interval has elapsed.
+    fn due(&self, index: usize) -> bool {
+        index != 0
+            && index.is_multiple_of(GIL_YIELD_CHUNK)
+            && self
+                .last
+                .is_some_and(|last| last.elapsed() >= GIL_YIELD_INTERVAL)
+    }
 }
 
 /// Item types accepted by [`slice_to_list`].
@@ -221,16 +280,10 @@ where
         pyo3::ffi::PyObject_GC_UnTrack(list.as_ptr().cast());
     }
     // No clock read and no detach at all for lists of one chunk or less.
-    let mut last_yield = (items.len() > GIL_YIELD_CHUNK).then(Instant::now);
+    let mut cadence = ChunkedYield::over(items.len());
     let mut state = T::init_state();
     for (index, &item) in items.iter().enumerate() {
-        if index != 0
-            && index.is_multiple_of(GIL_YIELD_CHUNK)
-            && last_yield.is_some_and(|last| last.elapsed() >= GIL_YIELD_INTERVAL)
-        {
-            yield_gil(py);
-            last_yield = Some(Instant::now());
-        }
+        cadence.at(py, index);
         let py_item = item.into_list_item(py, items.get(index + 1).copied(), &mut state)?;
         list.set_item(index, py_item)?;
     }
@@ -366,4 +419,38 @@ pub(crate) fn render_char_spans(
         .iter()
         .map(|(s, e, name)| (name.clone(), index_of(*s), index_of(*e)))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunked_yield_waits_out_the_interval_before_releasing_again() {
+        let mut cadence = ChunkedYield::new();
+        // A future timestamp pins the not-yet-due side without depending on
+        // this thread's next real-time read winning against a 7ms preemption.
+        cadence.last = Some(Instant::now() + GIL_YIELD_INTERVAL);
+        assert!(!cadence.due(GIL_YIELD_CHUNK));
+        cadence.last = Some(Instant::now() - GIL_YIELD_INTERVAL);
+        assert!(cadence.due(GIL_YIELD_CHUNK));
+    }
+
+    #[test]
+    fn chunked_yield_releases_only_on_a_chunk_boundary() {
+        let mut cadence = ChunkedYield::new();
+        cadence.last = Some(Instant::now() - GIL_YIELD_INTERVAL);
+        assert!(!cadence.due(0));
+        assert!(!cadence.due(1));
+        assert!(!cadence.due(GIL_YIELD_CHUNK - 1));
+        assert!(cadence.due(GIL_YIELD_CHUNK));
+        assert!(cadence.due(GIL_YIELD_CHUNK * 3));
+    }
+
+    #[test]
+    fn chunked_yield_over_a_short_loop_arms_no_clock() {
+        assert!(ChunkedYield::over(0).last.is_none());
+        assert!(ChunkedYield::over(GIL_YIELD_CHUNK).last.is_none());
+        assert!(ChunkedYield::over(GIL_YIELD_CHUNK + 1).last.is_some());
+    }
 }
