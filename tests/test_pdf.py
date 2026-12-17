@@ -61,6 +61,7 @@ from documents import (
     generate_pdf,
     generate_pdf_encrypted_dct,
     generate_pdf_invisible_sidecar,
+    generate_pdf_layout_ambiguous_wrapped_table,
     generate_pdf_layout_article,
     generate_pdf_layout_baseline,
     generate_pdf_layout_bullets,
@@ -68,17 +69,32 @@ from documents import (
     generate_pdf_layout_grid,
     generate_pdf_layout_kerned,
     generate_pdf_layout_link,
+    generate_pdf_layout_margin_stamp_beside_prose,
+    generate_pdf_layout_mirrored_run,
     generate_pdf_layout_paragraph_gap,
     generate_pdf_layout_paragraph_heading,
     generate_pdf_layout_paragraph_indent,
     generate_pdf_layout_paragraph_list,
     generate_pdf_layout_paragraph_prose,
     generate_pdf_layout_paragraph_wrapped_heading,
+    generate_pdf_layout_prose_and_table,
     generate_pdf_layout_rail,
     generate_pdf_layout_rotated,
+    generate_pdf_layout_rotated_label_in_body,
+    generate_pdf_layout_sideways_columns,
+    generate_pdf_layout_sideways_prose,
     generate_pdf_layout_skewed_run,
     generate_pdf_layout_space_run,
+    generate_pdf_layout_stacked_tables,
+    generate_pdf_layout_table_dominant_page,
+    generate_pdf_layout_title_beside_sideways_table,
+    generate_pdf_layout_wide_schedule,
     generate_pdf_layout_wmode1,
+    generate_pdf_layout_wrapped_table,
+    generate_pdf_layout_wrapped_table_blank_cell,
+    generate_pdf_layout_wrapped_table_bottom_aligned,
+    generate_pdf_layout_wrapped_table_middle_aligned,
+    generate_pdf_layout_wrapped_table_subheader,
     generate_pdf_mixed,
     generate_pdf_scanned,
     generate_pdf_script_page,
@@ -87,6 +103,10 @@ from documents import (
     generate_pdf_zero_pages,
     pdf_from_objects,
     pdf_page_objects,
+    pdf_prose_and_table_page_text,
+    pdf_records_text,
+    pdf_stacked_tables_page_text,
+    pdf_wrapped_table_page_text,
     script_letters,
 )
 from tors.documents import (
@@ -1107,6 +1127,30 @@ class TestPdfTextLayout:
             pytest.param(generate_pdf_layout_columns(), id="two-column"),
             pytest.param(generate_pdf_layout_bullets(), id="marker-column"),
             pytest.param(generate_pdf_layout_kerned(), id="split-words"),
+            pytest.param(generate_pdf_layout_wrapped_table(), id="wrapped-table"),
+            pytest.param(
+                generate_pdf_layout_wrapped_table(sideways=True, rotate=90),
+                id="sideways-table-upright-on-the-display",
+            ),
+            pytest.param(generate_pdf_layout_stacked_tables(), id="stacked-tables"),
+            pytest.param(generate_pdf_layout_prose_and_table(), id="prose-and-table"),
+            pytest.param(
+                generate_pdf_layout_title_beside_sideways_table(), id="title-beside-table"
+            ),
+            pytest.param(
+                generate_pdf_layout_margin_stamp_beside_prose(), id="margin-stamp"
+            ),
+            pytest.param(
+                generate_pdf_layout_columns(right_rows=5, rotate=180), id="half-turned-columns"
+            ),
+            pytest.param(
+                generate_pdf_layout_sideways_columns(rotate=90),
+                id="sideways-columns-upright-on-the-display",
+            ),
+            pytest.param(
+                generate_pdf_layout_sideways_prose(rotate=90),
+                id="sideways-prose-upright-on-the-display",
+            ),
         ],
     )
     def test_extract_and_page_text_agree_in_every_layout(self, pdf: bytes) -> None:
@@ -1219,11 +1263,28 @@ class TestPdfTextLayout:
     @pytest.mark.parametrize(
         "pdf",
         [
-            pytest.param(generate_pdf_layout_rotated(90), id="rotated-page"),
+            pytest.param(generate_pdf_layout_rotated(90), id="below-the-evidence-floor"),
             pytest.param(generate_pdf_layout_grid(), id="dense-grid"),
             pytest.param(generate_pdf_layout_skewed_run(), id="skewed-run"),
             pytest.param(generate_pdf_layout_wmode1(), id="vertical-writing"),
             pytest.param(generate_pdf_layout_baseline(), id="below-the-row-floor"),
+            pytest.param(generate_pdf_layout_mirrored_run(), id="mirrored-runs"),
+            pytest.param(
+                generate_pdf_layout_rotated_label_in_body(), id="rotated-label-in-the-body"
+            ),
+            pytest.param(
+                generate_pdf_layout_ambiguous_wrapped_table(), id="ambiguous-wrapped-table"
+            ),
+            pytest.param(generate_pdf_layout_table_dominant_page(), id="table-dominant-page"),
+            pytest.param(
+                generate_pdf_layout_wide_schedule(columns=17), id="above-the-table-column-cap"
+            ),
+            pytest.param(generate_pdf_layout_sideways_columns(), id="sideways-two-columns"),
+            pytest.param(
+                generate_pdf_layout_sideways_columns(rotate=180),
+                id="half-turned-sideways-two-columns",
+            ),
+            pytest.param(generate_pdf_layout_columns(rotate=90), id="quarter-turned-two-columns"),
         ],
     )
     def test_ordered_layouts_fall_back_to_raw_where_the_layout_is_unknown(
@@ -1231,10 +1292,182 @@ class TestPdfTextLayout:
     ) -> None:
         """A page the detector declines reads `"raw"` byte for byte in both
         ordered modes, rather than a half-read page. The evidence itself —
-        both fields `None` — belongs to the layout suite."""
+        both fields `None` — belongs to the layout suite. Both async modules
+        forward the same fallback through the text and extraction APIs."""
+        import asyncio
+
+        from tors_documents import aio as payload_aio
+
+        from tors.documents import aio as shim_aio
+
+        raw_pages = pdf_page_text(data=pdf)
+        raw_extract = pdf_extract(data=pdf)
         for layout in ("visual", "paragraphs"):
-            assert pdf_page_text(data=pdf, layout=layout) == pdf_page_text(data=pdf)
-            assert pdf_extract(data=pdf, layout=layout) == pdf_extract(data=pdf)
+            assert pdf_page_text(data=pdf, layout=layout) == raw_pages
+            assert pdf_extract(data=pdf, layout=layout) == raw_extract
+            for aio_module in (payload_aio, shim_aio):
+                assert asyncio.run(aio_module.pdf_page_text(data=pdf, layout=layout)) == raw_pages
+                assert asyncio.run(aio_module.pdf_extract(data=pdf, layout=layout)) == raw_extract
+
+
+class TestPdfTableTextLayout:
+    """`layout="visual"` and `"paragraphs"` over table pages: a record's own
+    lines are soft wraps, a blank line separates records, a wrapped description
+    stays inside its record instead of its values splitting it, and the
+    paragraph rules add nothing of their own to a record."""
+
+    def test_visual_rebuilds_wrapped_table_records(self) -> None:
+        """The description's second line stays inside its record, the values
+        close the record, and the paragraph rules leave the same text alone."""
+        data = generate_pdf_layout_wrapped_table()
+        raw = pdf_page_text(data=data)[0]
+        expected = pdf_wrapped_table_page_text()
+
+        assert pdf_page_text(data=data, layout="visual") == [expected]
+        assert pdf_page_text(data=data, layout="paragraphs") == [expected]
+        assert raw != expected, "the engine's own order is not the record order"
+        assert expected.split("\n\n")[0] == (
+            "HVAC Rooftop Unit Replacement and\n"
+            "Controls Upgrade Phase 2 12,500 $450,000"
+        )
+
+    @pytest.mark.parametrize(
+        ("rotate", "sideways"),
+        [
+            pytest.param(None, False, id="upright"),
+            pytest.param(90, False, id="upright-content-quarter-turn"),
+            pytest.param(180, False, id="upright-content-half-turn"),
+            pytest.param(270, False, id="upright-content-three-quarter-turn"),
+            pytest.param(None, True, id="sideways-content-upright-page"),
+            pytest.param(90, True, id="sideways-content-upright-on-the-display"),
+            pytest.param(180, True, id="sideways-content-half-turn"),
+            pytest.param(270, True, id="sideways-content-three-quarter-turn"),
+        ],
+    )
+    def test_a_table_reads_identically_in_every_cardinal_frame(
+        self, rotate: int | None, sideways: bool
+    ) -> None:
+        """A quarter turn of the page or of the content is the same table to a
+        reader: the records come back in the same order with the same wraps."""
+        data = generate_pdf_layout_wrapped_table(rotate=rotate, sideways=sideways)
+        expected = pdf_wrapped_table_page_text()
+        assert pdf_page_text(data=data, layout="visual") == [expected]
+        assert pdf_page_text(data=data, layout="paragraphs") == [expected]
+
+    def test_every_span_word_survives_the_reading_order(self) -> None:
+        """The rendered page carries every span's ink exactly once, in the
+        reading order the layout probe reports: reordering never drops, repeats,
+        or invents a word. Holds over prose, a rail, a table, stacked bands, and
+        a mixed page."""
+        for data in (
+            generate_pdf_layout_columns(),
+            generate_pdf_layout_rail(),
+            generate_pdf_layout_article(),
+            generate_pdf_layout_wrapped_table(),
+            generate_pdf_layout_wrapped_table_middle_aligned(),
+            generate_pdf_layout_stacked_tables(),
+            generate_pdf_layout_prose_and_table(),
+            generate_pdf_layout_title_beside_sideways_table(),
+        ):
+            (page,) = page_layout(data=data)
+            assert page.visual_order is not None
+            inked = "".join(
+                "".join(page.spans[index].text.split()) for index in page.visual_order
+            )
+            rendered = "".join(pdf_page_text(data=data, layout="visual")[0].split())
+            assert rendered == inked
+
+    def test_a_blank_middle_cell_keeps_its_price_on_its_own_record(self) -> None:
+        """A row whose quantity is blank still reads as a record of its own, and
+        a bold subheader between two records opens its own block instead of
+        joining the description above it."""
+        blank = generate_pdf_layout_wrapped_table_blank_cell()
+        assert pdf_page_text(data=blank, layout="visual") == [
+            pdf_records_text(
+                (
+                    ("HVAC Rooftop Unit Replacement and", "12,500", "$450,000"),
+                    ("Window resealing and glazing works", "$180,000"),
+                    ("Lobby millwork refinishing works", "1,800", "$96,000"),
+                    ("Roof drainage improvement works", "900", "$9,000"),
+                    ("Gutter and downpipe renewal works", "2,400", "$12,000"),
+                    ("Controls Upgrade Phase 2", "700", "$5,000"),
+                )
+            )
+        ]
+
+        subheader = generate_pdf_layout_wrapped_table_subheader()
+        assert pdf_page_text(data=subheader, layout="visual") == [
+            pdf_records_text(
+                (
+                    ("HVAC Rooftop Unit Replacement and", "1,200", "$10,000"),
+                    ("Fascia repairs",),
+                    ("Window resealing and glazing works", "800", "$6,000"),
+                    ("Lobby millwork refinishing works", "2,400", "$12,000"),
+                    ("Roof drainage improvement works", "900", "$9,000"),
+                    ("Gutter and downpipe renewal works", "2,000", "$11,000"),
+                )
+            )
+        ]
+
+    def test_a_middle_aligned_record_keeps_its_lines_inside_it(self) -> None:
+        """The values belong to the record whose middle line they sit on: the
+        record's own lines stay soft wraps and its values close the last one,
+        wherever in the record they were drawn."""
+        data = generate_pdf_layout_wrapped_table_middle_aligned()
+        assert pdf_page_text(data=data, layout="visual") == [
+            "HVAC Rooftop Unit Replacement and\n"
+            "Controls Upgrade Phase 2\n"
+            "Window resealing and glazing works 18,400 $230,000\n\n"
+            "Lobby millwork refinishing works\n"
+            "Roof drainage improvement works\n"
+            "Gutter and downpipe renewal works 3,200 $41,000"
+        ]
+
+        bottom = generate_pdf_layout_wrapped_table_bottom_aligned()
+        assert pdf_page_text(data=bottom, layout="visual") == [pdf_wrapped_table_page_text()]
+
+    def test_sideways_prose_reads_its_rows_in_order(self) -> None:
+        """A quarter-turned single flow renders its rows in reading order, on both
+        frames where the prose sits sideways to the display."""
+        expected = "\n".join(f"body line {row} of the quarterly report" for row in range(8))
+        for pdf in (
+            generate_pdf_layout_sideways_prose(),
+            generate_pdf_layout_sideways_prose(rotate=180),
+        ):
+            assert pdf_page_text(data=pdf, layout="visual") == [expected]
+            assert pdf_page_text(data=pdf, layout="paragraphs") == [expected]
+
+    def test_a_stacked_table_page_reads_band_by_band(self) -> None:
+        """Prose, a table, a heading, and a table with its own columns: every
+        block keeps its place and its own record boundaries."""
+        data = generate_pdf_layout_stacked_tables()
+        expected = pdf_stacked_tables_page_text()
+        assert pdf_page_text(data=data, layout="visual") == [expected]
+        assert pdf_page_text(data=data, layout="paragraphs") == [expected]
+
+    def test_a_two_column_page_with_a_table_reads_its_columns_then_its_records(self) -> None:
+        """The columns read to their end before the table, which keeps its own
+        records, and the paragraph rules add no break the geometry does not
+        support."""
+        data = generate_pdf_layout_prose_and_table()
+        expected = pdf_prose_and_table_page_text()
+        assert pdf_page_text(data=data, layout="visual") == [expected]
+        assert pdf_page_text(data=data, layout="paragraphs") == [expected]
+
+    def test_a_title_and_a_margin_stamp_read_in_their_own_frames(self) -> None:
+        """An upright title beside a sideways table reads before it, and a
+        sideways margin stamp reads after the columns it sits beside: a minor
+        reading frame is its own block, not a line interleaved with another
+        frame's rows."""
+        titled = generate_pdf_layout_title_beside_sideways_table()
+        assert pdf_page_text(data=titled, layout="visual") == [
+            f"Quarterly schedule\n\n{pdf_wrapped_table_page_text()}"
+        ]
+
+        stamped = generate_pdf_layout_margin_stamp_beside_prose()
+        (text,) = pdf_page_text(data=stamped, layout="visual")
+        assert text.endswith("\n\narXiv:2401.12345")
+        assert text.count("quarterly engineering report") == 16
 
 
 class TestConcurrency:

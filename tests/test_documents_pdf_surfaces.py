@@ -43,8 +43,15 @@ from documents import (
     generate_pdf_layout_bullets,
     generate_pdf_layout_columns,
     generate_pdf_layout_grid,
+    generate_pdf_layout_margin_stamp_beside_prose,
     generate_pdf_layout_paragraph_flow,
+    generate_pdf_layout_prose_and_table,
     generate_pdf_layout_rail,
+    generate_pdf_layout_sideways_columns,
+    generate_pdf_layout_stacked_tables,
+    generate_pdf_layout_title_beside_sideways_table,
+    generate_pdf_layout_wide_schedule,
+    generate_pdf_layout_wrapped_table,
     generate_pdf_mixed,
     generate_pdf_pages,
     generate_pdf_scanned_pages,
@@ -2139,18 +2146,37 @@ class TestPdfColumnEvidence:
 
     def test_classification_and_layout_report_the_same_column_evidence(self) -> None:
         """One detector, one verdict: the classification's evidence for a page
-        equals the layout probe's over the verified two-column, rail, and marker
-        pages and over the grid the detector declines (both `None`), and the
-        classification repr carries that same `ColumnLayout` shape."""
+        equals the layout probe's over verified prose, tables, stacked bands, and
+        rotated reading frames, and over the pages the detector declines (both
+        `None`), through the sync calls and both async modules. The classification
+        repr carries that same `ColumnLayout` shape."""
+        from tors_documents import aio as payload_aio
+
+        from tors.documents import aio as shim_aio
+
         for data in (
             generate_pdf_layout_columns(),
             generate_pdf_layout_rail(),
             generate_pdf_layout_bullets(),
             generate_pdf_layout_grid(),
+            generate_pdf_layout_wrapped_table(),
+            generate_pdf_layout_wrapped_table(sideways=True, rotate=90),
+            generate_pdf_layout_stacked_tables(),
+            generate_pdf_layout_prose_and_table(),
+            generate_pdf_layout_title_beside_sideways_table(),
+            generate_pdf_layout_margin_stamp_beside_prose(),
+            generate_pdf_layout_columns(right_rows=5, rotate=180),
+            generate_pdf_layout_sideways_columns(rotate=90),
+            generate_pdf_layout_sideways_columns(),
+            generate_pdf_layout_wide_schedule(columns=17),
         ):
-            classified = pdf_classify(data=data).pages[0]
-            laid_out = page_layout(data=data)[0].columns
-            assert classified.columns == laid_out
+            classified = pdf_classify(data=data)
+            laid_out = page_layout(data=data)
+            assert classified.pages[0].columns == laid_out[0].columns
+            for aio_module in (payload_aio, shim_aio):
+                async_classified = asyncio.run(aio_module.pdf_classify(data=data))
+                assert async_classified.pages[0].columns == classified.pages[0].columns
+                assert asyncio.run(aio_module.page_layout(data=data)) == laid_out
 
         data = generate_pdf_layout_columns()
         classified = pdf_classify(data=data).pages[0]
