@@ -24,6 +24,7 @@ export type TorsErrorCode =
   | "invalid_mode"
   | "invalid_rule"
   | "invalid_spec"
+  | "round_limit_exceeded"
   | "span_limit_exceeded"
   | "unsupported_runtime"
   | "wasm_error"

@@ -26,6 +26,9 @@ pub enum ErrorCode {
     CharLimitExceeded,
     /// Input is longer than the configured `max_input_chars` budget.
     InputLimitExceeded,
+    /// A multi-round scan reached neither a fixed point inside `max_rounds`
+    /// nor the growth ceiling a later round may expand to.
+    RoundLimitExceeded,
     /// Internal failure not attributable to caller input.
     Internal,
 }
@@ -42,6 +45,7 @@ impl ErrorCode {
             ErrorCode::SpanLimitExceeded => "span_limit_exceeded",
             ErrorCode::CharLimitExceeded => "char_limit_exceeded",
             ErrorCode::InputLimitExceeded => "input_limit_exceeded",
+            ErrorCode::RoundLimitExceeded => "round_limit_exceeded",
             ErrorCode::Internal => "internal_error",
         }
     }
@@ -93,6 +97,10 @@ impl CoreError {
 
     pub fn input_limit_exceeded(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::InputLimitExceeded, message)
+    }
+
+    pub fn round_limit_exceeded(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::RoundLimitExceeded, message)
     }
 
     pub fn internal(message: impl Into<String>) -> Self {
@@ -151,6 +159,7 @@ mod tests {
             (ErrorCode::SpanLimitExceeded, "span_limit_exceeded"),
             (ErrorCode::CharLimitExceeded, "char_limit_exceeded"),
             (ErrorCode::InputLimitExceeded, "input_limit_exceeded"),
+            (ErrorCode::RoundLimitExceeded, "round_limit_exceeded"),
             (ErrorCode::Internal, "internal_error"),
         ];
         for (code, spelling) in codes {

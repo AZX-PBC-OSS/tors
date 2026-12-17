@@ -132,12 +132,13 @@ test("the builders entry point builds specs without a compiled module", async ()
         builders.Rule.kv("password", ["password"], {
           replace: builders.Replace.maskCapture(),
         }),
+        builders.Rule.url("outbound"),
       ],
     };
     assert.deepEqual(JSON.parse(JSON.stringify(spec)), spec);
     assert.deepEqual(
       spec.rules.map((rule) => rule.kind),
-      ["builtin", "builtin", "literals", "prefix", "segment", "context", "kv"],
+      ["builtin", "builtin", "literals", "prefix", "segment", "context", "kv", "url"],
     );
 
     // Resolve the package's own `./builders` export in a fresh process with `pkg/`

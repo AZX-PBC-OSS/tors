@@ -334,6 +334,25 @@ export interface KvRuleSpec extends RuleCommon {
   readonly preserve_key?: boolean;
 }
 
+/**
+ * A whole RFC 3986 ASCII URL token whose scheme is in `schemes`.
+ *
+ * The match is the whole URL from the scheme's first byte through its path, query
+ * and fragment, so a URL is redacted or exempted as one token. `schemes` is
+ * `1..=32` RFC 3986 scheme spellings (at most 64 ASCII bytes each), matched
+ * ASCII-case-insensitively, and defaults to `["http", "https"]`. `allow_hosts`
+ * names up to 128 hosts whose URL tokens stay in the clear.
+ *
+ * A whole URL token has no capture, and no generic validator asks a question about
+ * one, so this spec carries no `validator`: the engine refuses one on a `url` rule,
+ * as it refuses `Replace.maskCapture()`.
+ */
+export interface UrlRuleSpec extends Omit<RuleCommon, "validator"> {
+  readonly kind: "url";
+  readonly schemes?: readonly string[];
+  readonly allow_hosts?: readonly string[];
+}
+
 /** One rule in a compiled redactor's spec. */
 export type RuleSpec =
   | BuiltinRuleSpec
@@ -341,7 +360,8 @@ export type RuleSpec =
   | SegmentRuleSpec
   | LiteralsRuleSpec
   | ContextRuleSpec
-  | KvRuleSpec;
+  | KvRuleSpec
+  | UrlRuleSpec;
 
 // --- the sequence guard ---------------------------------------------------
 
@@ -580,8 +600,8 @@ function policy(options: RulePolicyOptions) {
   };
 }
 
-/** The exemption and replacement fields a built-in rule shares with the rest, minus the validator it cannot carry. */
-function builtinFields(options: RuleAllowlistOptions) {
+/** The exemption and replacement fields a rule that carries no validator emits. */
+function validatorlessFields(options: RuleAllowlistOptions) {
   return { ...allowlist(options), ...placement(options) };
 }
 
@@ -732,6 +752,55 @@ const KV_RULE_OPTION_KEYS: Readonly<Record<keyof KvRuleOptions, true>> = {
   preserveKey: true,
 };
 
+/** Options accepted by {@link Rule.url}. */
+export interface UrlRuleOptions extends RuleAllowlistOptions {
+  /**
+   * The RFC 3986 schemes the rule accepts: `1..=32` spellings of at most 64 ASCII
+   * bytes each, matched case-insensitively. Absent means `["http", "https"]`; an
+   * explicit `null` is refused rather than read as that default.
+   */
+  readonly schemes?: readonly string[];
+  /**
+   * Hosts whose URL tokens stay in the clear. An exact hostname (case-insensitive,
+   * one optional trailing FQDN dot normalized), an IPv4 or IPv6 address compared by address value,
+   * or a leading `*.domain` wildcard matching one or more subdomain labels and never
+   * the bare domain. Absent means no exemptions; an explicit `null` is refused.
+   */
+  readonly allowHosts?: readonly string[];
+}
+
+const URL_RULE_OPTION_KEYS: Readonly<Record<keyof UrlRuleOptions, true>> = {
+  ...BUILTIN_RULE_OPTION_KEYS,
+  schemes: true,
+  allowHosts: true,
+};
+
+/**
+ * A `url` rule's list field: omission selects `fallback`, a bare string is the trap
+ * {@link sequence} refuses, and an explicit `null` is refused rather than defaulted.
+ *
+ * `schemes` carries a documented default and `allowHosts` decides which hosts stay in
+ * the clear, so neither may read a `null` as "omitted": a config value that failed to
+ * load must be reported, not become a policy. `invalid_spec` is the code the engine
+ * reports for the same document, so the builder and the literal mapping agree.
+ */
+function urlList(
+  value: readonly string[] | null | undefined,
+  argument: string,
+  fallback: readonly string[],
+): readonly string[] {
+  if (value === undefined) {
+    return [...fallback];
+  }
+  if (value === null) {
+    throw rejection(
+      "invalid_spec",
+      `${argument} must be an array of strings, not null: omit the field to select its default`,
+    );
+  }
+  return sequence(value, argument, "strings");
+}
+
 /**
  * Builders for one rule, one per rule kind.
  *
@@ -758,7 +827,7 @@ export const Rule = {
       kind: "builtin",
       name,
       builtin,
-      ...builtinFields(opts),
+      ...validatorlessFields(opts),
     };
   },
 
@@ -883,6 +952,31 @@ export const Rule = {
       case_fold: opts.caseFold ?? "ascii",
       preserve_key: opts.preserveKey ?? true,
       ...policy(opts),
+    };
+  },
+
+  /**
+   * A whole RFC 3986 ASCII URL token whose scheme is in `schemes`.
+   *
+   * The match runs from the scheme's first byte through the path, query and fragment,
+   * so a URL is redacted or exempted as one token. `allowHosts` names the hosts that
+   * stay in the clear; a URL carrying userinfo is never exempt, a folded scan judges
+   * the host on the original text, and a percent-encoded host fails closed, so neither
+   * credentials nor a lookalike spelling can borrow an exemption.
+   *
+   * A URL has no capture and no generic validator asks about a whole token, so the
+   * engine refuses `validator` and `Replace.maskCapture()` on this kind at compile
+   * time. Use `allowExact` for one reviewed credentialed URL.
+   */
+  url(name: string, options?: UrlRuleOptions | null): UrlRuleSpec {
+    const opts = optionalOptions(options);
+    assertKnownOptionKeys(opts, URL_RULE_OPTION_KEYS, "Rule.url", "invalid_spec");
+    return {
+      kind: "url",
+      name,
+      schemes: urlList(opts.schemes, "schemes", ["http", "https"]),
+      allow_hosts: urlList(opts.allowHosts, "allowHosts", []),
+      ...validatorlessFields(opts),
     };
   },
 } as const;

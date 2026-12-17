@@ -13,12 +13,15 @@
 //!   "max_spans": null,
 //!   "max_input_chars": null,
 //!   "on_limit_exceeded": "throw",
-//!   "overflow_replacement": null
+//!   "overflow_replacement": null,
+//!   "max_rounds": 1
 //! }
 //! ```
 //!
-//! `max_input_chars` caps the Unicode scalar values one scan accepts, and
-//! `on_limit_exceeded` selects what a scan past a compiled limit answers:
+//! `max_input_chars` caps the Unicode scalar values one scan accepts,
+//! `max_rounds` (default `1`) bounds how many value-changing rounds one scan
+//! may run so a cascade of rules can converge, and `on_limit_exceeded` selects
+//! what a scan past a compiled limit answers:
 //! `"throw"` (the default) refuses, while `"redact"` answers fail-closed with
 //! `overflow_replacement` (default `"***"`, never a rule's own replacement).
 //! Span reports and matched-label classifications refuse either way: they
@@ -37,9 +40,10 @@
 //! - `invalid_rule` — an unknown named term (rule kind, charset, boundary,
 //!   validator, replacement mode, segment kind, anchor, quote mode, redact
 //!   target, key-match mode, key case-fold mode, `builtin` spec);
-//! - `span_limit_exceeded` / `char_limit_exceeded` / `input_limit_exceeded` —
-//!   a scan ran past a compiled budget: `max_spans`, a valid `max_chars` cap
-//!   while folding, or `max_input_chars`.
+//! - `span_limit_exceeded` / `char_limit_exceeded` / `input_limit_exceeded` /
+//!   `round_limit_exceeded` for a scan that ran past a compiled budget:
+//!   `max_spans`, a valid `max_chars` cap while folding, `max_input_chars`, or
+//!   the round cap (including the growth ceiling a later round may expand to).
 //!
 //! # Hostile specs
 //!
@@ -75,7 +79,9 @@ use crate::error::{CoreError, ErrorCode};
 use crate::offsets;
 
 /// The rule kinds, in documentation order.
-const RULE_KIND_NAMES: &[&str] = &["builtin", "prefix", "segment", "context", "kv", "literals"];
+const RULE_KIND_NAMES: &[&str] = &[
+    "builtin", "prefix", "segment", "context", "kv", "literals", "url",
+];
 /// The segment kinds, in documentation order.
 const SEGMENT_KIND_NAMES: &[&str] = &["literal", "run", "delimited", "repeat"];
 /// The replacement modes, in documentation order.
@@ -212,6 +218,31 @@ impl Fields {
             None => Ok(None),
             Some(Value::Null) => Ok(Some(Vec::new())),
             Some(value) => names_of(value, key, &what).map(Some),
+        }
+    }
+
+    /// Take a list-of-names field whose absence selects `default` and whose
+    /// explicit `null` is refused.
+    ///
+    /// Every other list field reads `null` as an empty list, which is right for
+    /// a field whose absence means "nothing declared". A `url` rule's two lists
+    /// are different: `schemes` carries a documented default, so reading `null`
+    /// as that default would turn a value that failed to load into a silent
+    /// policy choice, and `allow_hosts` decides which hosts stay in the clear,
+    /// so a mistyped `null` must be reported rather than quietly exempting
+    /// nothing. Omission is the one spelling for "use the default".
+    fn take_names_or(
+        &mut self,
+        key: &str,
+        what: impl fmt::Display,
+        default: &[&str],
+    ) -> Result<Vec<String>, CoreError> {
+        match self.take(key) {
+            None => Ok(default.iter().map(|entry| (*entry).to_owned()).collect()),
+            Some(Value::Null) => Err(CoreError::invalid_spec(format!(
+                "{what} {key} must be an array of strings, not null: omit the field to select its default"
+            ))),
+            Some(value) => names_of(value, key, &what),
         }
     }
 
@@ -625,6 +656,13 @@ fn rule(value: Value, default_replace: &Replace) -> Result<RuleSpec, CoreError> 
                 .take_opt_with("right_boundary", boundary)?
                 .unwrap_or(Boundary::None),
         },
+        // A URL is redacted as one whole token: there is no capture for a
+        // frame replacement to preserve and no narrower text for a validator
+        // to judge, so the engine refuses both on this kind.
+        "url" => RuleSpecKind::Url {
+            schemes: fields.take_names_or("schemes", ctx, &["http", "https"])?,
+            allow_hosts: fields.take_names_or("allow_hosts", ctx, &[])?,
+        },
         other => {
             return Err(CoreError::invalid_rule(format!(
                 "kind must be one of ({}), not {other:?}",
@@ -665,6 +703,17 @@ struct RedactorSpec {
     on_limit_exceeded: Option<String>,
     #[serde(default)]
     overflow_replacement: Option<String>,
+    // A non-Option integer is what makes `null` (and every non-integer) an
+    // `invalid_spec` rather than a silent default: serde refuses the type, and
+    // an absent field takes the engine's own default.
+    #[serde(default = "default_max_rounds")]
+    max_rounds: u32,
+}
+
+/// The round budget an absent `max_rounds` takes, read from the engine so the
+/// schema cannot drift from the documented default.
+fn default_max_rounds() -> u32 {
+    CompiledRedactorOptions::default().max_rounds as u32
 }
 
 /// Resolve the spec's `on_limit_exceeded`/`overflow_replacement` pair into the
@@ -718,6 +767,7 @@ impl Redactor {
         options.salt = spec.salt;
         options.max_spans = spec.max_spans.map(|limit| limit as usize);
         options.max_input_chars = spec.max_input_chars.map(|limit| limit as usize);
+        options.max_rounds = spec.max_rounds as usize;
         options.limit_policy = limit_policy;
         let compiled = CompiledRedactor::compile_with_options(specs, options)
             .map_err(|error| CoreError::invalid_spec(error.message().to_owned()))?;

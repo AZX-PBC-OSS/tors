@@ -221,6 +221,116 @@ fn every_rule_kind_compiles_and_scrubs() {
         vec![(0, 13, "known".to_owned())]
     );
     assert!(literals.contains("cg-secret-one").expect("a scan"));
+
+    let url = compiled(json!({"rules": [{
+        "kind": "url",
+        "name": "outbound",
+        "schemes": ["https"],
+        "allow_hosts": ["docs.example.test"]
+    }]}));
+    assert_eq!(
+        url.scrub("see https://user:pw@example.test/x now")
+            .expect("a scan"),
+        "see *** now"
+    );
+    assert_eq!(
+        url.scrub("see https://docs.example.test/x now")
+            .expect("a scan"),
+        "see https://docs.example.test/x now",
+        "an allowlisted host keeps its URL in the clear"
+    );
+    assert_eq!(
+        url.scrub("ftp://example.test/x").expect("a scan"),
+        "ftp://example.test/x",
+        "a scheme this rule did not configure is not a URL for it"
+    );
+}
+
+// --- the url rule ---------------------------------------------------------
+
+#[test]
+fn url_rules_default_to_http_and_https() {
+    let default = compiled(json!({"rules": [{"kind": "url", "name": "u"}]}));
+    for (text, expected) in [
+        ("http://example.test/x", "***"),
+        ("HTTPS://example.test/a?b=c#d", "***"),
+        ("mailto:ada@example.test", "mailto:ada@example.test"),
+        ("ftp://example.test/x", "ftp://example.test/x"),
+        ("plain prose", "plain prose"),
+    ] {
+        assert_eq!(
+            default.scrub(text).expect("a scan"),
+            expected,
+            "only the configured schemes are URL tokens: {text}"
+        );
+    }
+}
+
+#[test]
+fn url_rules_take_a_scheme_list_and_a_host_exemption_list() {
+    let custom = compiled(json!({"rules": [{
+        "kind": "url",
+        "name": "ftp",
+        "schemes": ["ftp", "sftp"],
+        "allow_hosts": ["*.example.test"]
+    }]}));
+    assert_eq!(
+        custom
+            .scrub("get ftp://files.example.test/a")
+            .expect("a scan"),
+        "get ftp://files.example.test/a"
+    );
+    assert_eq!(
+        custom
+            .scrub("get ftp://files.example.test.evil.test/a")
+            .expect("a scan"),
+        "get ***",
+        "a wildcard covers subdomain labels, never a suffix spoof"
+    );
+    assert_eq!(
+        custom.scrub("get sftp://host/a").expect("a scan"),
+        "get ***"
+    );
+    assert_eq!(
+        custom.scrub("get https://host/a").expect("a scan"),
+        "get https://host/a",
+        "a scheme left out of the list is not a URL for this rule"
+    );
+    assert_eq!(
+        custom
+            .scrub("get ftp://user:pw@files.example.test/a")
+            .expect("a scan"),
+        "get ***",
+        "a URL carrying userinfo is never exempt"
+    );
+}
+
+#[test]
+fn a_url_rule_refuses_what_it_cannot_carry() {
+    for spec in [
+        // `schemes` and `allow_hosts` carry documented defaults, so an explicit
+        // `null` must be reported rather than read as one of them.
+        json!({"rules": [{"kind": "url", "name": "u", "schemes": null}]}),
+        json!({"rules": [{"kind": "url", "name": "u", "allow_hosts": null}]}),
+        // An empty scheme list matches nothing, which is a rule that silently
+        // does not redact.
+        json!({"rules": [{"kind": "url", "name": "u", "schemes": []}]}),
+        json!({"rules": [{"kind": "url", "name": "u", "schemes": [""]}]}),
+        json!({"rules": [{"kind": "url", "name": "u", "schemes": ["ht tp"]}]}),
+        json!({"rules": [{"kind": "url", "name": "u", "allow_hosts": ["evil test"]}]}),
+        // There is no capture for a frame replacement and no narrower text for
+        // a validator to judge.
+        json!({"rules": [{"kind": "url", "name": "u", "validator": "ipv4"}]}),
+        json!({"rules": [{"kind": "url", "name": "u", "capture": true}]}),
+        json!({"rules": [{"kind": "url", "name": "u",
+                          "replace": {"mode": "mask_capture"}}]}),
+        json!({"rules": [{"kind": "url", "name": "u", "scheme": ["https"]}]}),
+    ] {
+        assert_err(
+            Redactor::from_json(&spec.to_string()),
+            ErrorCode::InvalidSpec,
+        );
+    }
 }
 
 #[test]
@@ -2154,6 +2264,186 @@ fn limit_options_fail_closed_at_compile_time() {
     assert_eq!(redactor.max_input_chars(), Some(u32::MAX));
 }
 
+// --- bounded rounds -------------------------------------------------------
+
+/// A two-link cascade that needs a second round: stage 1 turns `G` into `XY`
+/// and stage 0 expands `XY`, so no single staged pass can see both.
+fn cascade() -> Value {
+    json!({"rules": [
+        {"kind": "literals", "name": "grow", "literals": ["G"], "stage": 1,
+         "replace": {"mode": "literal", "value": "XY"}},
+        {"kind": "literals", "name": "expand", "literals": ["XY"], "stage": 0,
+         "replace": {"mode": "literal", "value": "abcdefghijkl"}}
+    ]})
+}
+
+/// Two rules that undo each other across stages, so no round is ever the
+/// zero-edit fixed point convergence requires.
+fn ping_pong() -> Value {
+    json!({"rules": [
+        {"kind": "literals", "name": "forward", "literals": ["a"], "stage": 0,
+         "replace": {"mode": "literal", "value": "b"}},
+        {"kind": "literals", "name": "back", "literals": ["b"], "stage": 1,
+         "replace": {"mode": "literal", "value": "a"}}
+    ], "max_rounds": 2})
+}
+
+#[test]
+fn max_rounds_defaults_to_one_staged_pass() {
+    assert_eq!(
+        compiled(cascade()).scrub("G").expect("a scan"),
+        "XY",
+        "one round is the single pass every earlier release ran"
+    );
+    let explicit = compiled(json!({"rules": [], "max_rounds": 1}));
+    assert_eq!(explicit.scrub("unchanged").expect("a scan"), "unchanged");
+}
+
+#[test]
+fn a_second_round_converges_a_cascade_on_every_scan() {
+    let mut spec = cascade();
+    spec["max_rounds"] = json!(2);
+    let redactor = compiled(spec);
+    assert_eq!(redactor.scrub("G").expect("a scan"), "abcdefghijkl");
+    assert_eq!(
+        redactor
+            .scrub_folded("G", Some("ascii_printable"), None, None, &[])
+            .expect("a scan"),
+        "abcdefghijkl"
+    );
+    assert!(redactor.contains("G").expect("a scan"));
+    let report = parse_json(&redactor.scrub_report_json("G").expect("a report"));
+    assert_eq!(report["text"], "abcdefghijkl");
+    assert_eq!(
+        parse_json(&redactor.find_spans_json("G", true).expect("a report")),
+        report["spans"],
+        "the report and the resolved span list answer the same geometry"
+    );
+    assert_eq!(
+        spans(&parse_json(
+            &redactor
+                .find_spans_folded_json("G", Some("ascii_printable"), None, None, true, &[])
+                .expect("a report")
+        )),
+        spans(&report),
+        "the folded pipeline converges to the same geometry"
+    );
+}
+
+#[test]
+fn max_rounds_refuses_a_value_outside_its_range_or_a_null() {
+    for spec in [
+        json!({"rules": [], "max_rounds": null}),
+        json!({"rules": [], "max_rounds": 0}),
+        json!({"rules": [], "max_rounds": 33}),
+        json!({"rules": [], "max_rounds": -1}),
+        json!({"rules": [], "max_rounds": 1.5}),
+        // A float that happens to hold an integer value is still not an integer:
+        // a document written by a JSON emitter that spells `2` as `2.0` is
+        // reported, not rounded into the budget the caller may have meant.
+        json!({"rules": [], "max_rounds": 2.0}),
+        json!({"rules": [], "max_rounds": true}),
+        json!({"rules": [], "max_rounds": "2"}),
+    ] {
+        assert_err(
+            Redactor::from_json(&spec.to_string()),
+            ErrorCode::InvalidSpec,
+        );
+    }
+    // Both ends of the documented range are accepted.
+    for max_rounds in [1u32, 32] {
+        compiled(json!({"rules": [], "max_rounds": max_rounds}));
+    }
+}
+
+#[test]
+fn a_scan_that_never_converges_refuses_with_the_round_code() {
+    let redactor = compiled(ping_pong());
+    // Original-coordinate inspection never starts the multi-round splice.
+    assert_eq!(
+        spans(&parse_json(
+            &redactor.find_spans_json("a", false).expect("single input")
+        )),
+        vec![(0, 1, "forward".to_owned())]
+    );
+    assert_eq!(
+        parse_json(&redactor.matched_labels_json("a").expect("single input")),
+        json!(["forward"])
+    );
+    assert_eq!(
+        spans(&parse_json(
+            &redactor
+                .find_spans_folded_json("a", Some("ascii_printable"), None, None, false, &[])
+                .expect("single input")
+        )),
+        vec![(0, 1, "forward".to_owned())]
+    );
+    assert_eq!(
+        parse_json(
+            &redactor
+                .matched_labels_folded_json("a", Some("ascii_printable"), None, None, &[])
+                .expect("single input")
+        ),
+        json!(["forward"])
+    );
+    assert_err(redactor.scrub("a"), ErrorCode::RoundLimitExceeded);
+    assert_err(
+        redactor.scrub_folded("a", Some("ascii_printable"), None, None, &[]),
+        ErrorCode::RoundLimitExceeded,
+    );
+    assert_err(
+        redactor.scrub_report_json("a"),
+        ErrorCode::RoundLimitExceeded,
+    );
+    assert_err(
+        redactor.find_spans_json("a", true),
+        ErrorCode::RoundLimitExceeded,
+    );
+    assert_err(
+        redactor.find_spans_folded_json("a", Some("ascii_printable"), None, None, true, &[]),
+        ErrorCode::RoundLimitExceeded,
+    );
+}
+
+#[test]
+fn the_redact_policy_answers_a_round_overflow_only_where_it_can() {
+    let mut spec = ping_pong();
+    spec["on_limit_exceeded"] = json!("redact");
+    spec["overflow_replacement"] = json!("[overflow]");
+    let redactor = compiled(spec);
+    // The one answer a scrub can give without settling the text is the
+    // compiled overflow replacement, never a partly converged string.
+    assert_eq!(redactor.scrub("a").expect("redacted"), "[overflow]");
+    assert_eq!(
+        redactor
+            .scrub_folded("a", Some("ascii_printable"), None, None, &[])
+            .expect("redacted"),
+        "[overflow]"
+    );
+    // The fire predicate is the single-input inspection, which never runs a
+    // second round, so it answers from its own scan rather than the round cap.
+    assert!(redactor.contains("a").expect("a scan"));
+    assert!(
+        redactor
+            .contains_folded("a", Some("ascii_printable"), None, None, &[])
+            .expect("a scan")
+    );
+    // A report or a classification can never be fabricated from a text the
+    // engine could not settle, whatever the policy says.
+    assert_err(
+        redactor.scrub_report_json("a"),
+        ErrorCode::RoundLimitExceeded,
+    );
+    assert_err(
+        redactor.find_spans_json("a", true),
+        ErrorCode::RoundLimitExceeded,
+    );
+    assert_err(
+        redactor.find_spans_folded_json("a", Some("ascii_printable"), None, None, true, &[]),
+        ErrorCode::RoundLimitExceeded,
+    );
+}
+
 #[test]
 fn portable_spec_observations_hold_on_the_wasm_surface() {
     let portable = parse_json(PORTABLE_SPEC);
@@ -2963,10 +3253,47 @@ fn key_matcher_matches_the_cross_surface_parity_matrix() {
     }
 }
 
+/// The redactor-level options a parity case may carry. Every surface reads the
+/// same portable keys, so a case that configures one exercises it everywhere.
+const PARITY_OPTION_KEYS: [&str; 6] = [
+    "max_rounds",
+    "max_spans",
+    "max_input_chars",
+    "on_limit_exceeded",
+    "overflow_replacement",
+    "default_replace",
+];
+
+/// One parity case as the portable redactor document every surface compiles.
+fn parity_document(case: &Value) -> String {
+    let mut document = json!({ "rules": case["rules"] });
+    let Value::Object(map) = &mut document else {
+        unreachable!("a JSON object literal is an object")
+    };
+    for key in PARITY_OPTION_KEYS {
+        if let Some(value) = case.get(key) {
+            map.insert(key.to_owned(), value.clone());
+        }
+    }
+    document.to_string()
+}
+
+/// The wire code a parity case names.
+fn parity_error_code(name: &str) -> ErrorCode {
+    match name {
+        "invalid_spec" => ErrorCode::InvalidSpec,
+        "invalid_rule" => ErrorCode::InvalidRule,
+        "round_limit_exceeded" => ErrorCode::RoundLimitExceeded,
+        other => panic!("parity case names an unknown error code {other:?}"),
+    }
+}
+
 /// The shared cross-surface rule matrix: one portable rule sequence per case
-/// plus the text it must scrub, and, for a combined pipeline, the wider scan
-/// expectations (`spans`, `report_counts`, `contains`, `labels`, and the
-/// folded set).
+/// plus the text it must scrub, the redactor-level options the case carries,
+/// and, for a combined pipeline, the wider scan expectations (`spans`,
+/// `report_counts`, `contains`, `labels`, and the folded set). A case may
+/// instead expect a runtime refusal (`runtime_error`, or `report_error` for the
+/// methods that can never answer a fail-closed value).
 /// Consumed unchanged by the Rust core tests, the Python tests, and the built
 /// package's JS tests.
 #[test]
@@ -2975,14 +3302,85 @@ fn rules_match_the_cross_surface_parity_matrix() {
         .expect("the matrix parses");
     for case in matrix["cases"].as_array().expect("match cases") {
         let name = case["name"].as_str().expect("a case name");
-        let redactor = Redactor::from_json(&json!({ "rules": case["rules"] }).to_string())
+        let redactor = Redactor::from_json(&parity_document(case))
             .unwrap_or_else(|error| panic!("parity case {name} refused: {error}"));
         let text = case["text"].as_str().expect("a text");
+        let mode = case["fold_mode"].as_str().unwrap_or("ascii_printable");
+        if let Some(code) = case["runtime_error"].as_str() {
+            let expected = parity_error_code(code);
+            for (method, refused) in [
+                ("scrub", redactor.scrub(text).map(|_| ())),
+                (
+                    "scrub_folded",
+                    redactor
+                        .scrub_folded(text, Some(mode), None, None, &[])
+                        .map(|_| ()),
+                ),
+                ("scrub_report", redactor.scrub_report_json(text).map(|_| ())),
+                (
+                    "find_spans",
+                    redactor.find_spans_json(text, true).map(|_| ()),
+                ),
+                (
+                    "find_spans_folded",
+                    redactor
+                        .find_spans_folded_json(text, Some(mode), None, None, true, &[])
+                        .map(|_| ()),
+                ),
+            ] {
+                let error = refused
+                    .err()
+                    .unwrap_or_else(|| panic!("parity case {name}: {method} answered"));
+                assert_eq!(
+                    error.code(),
+                    expected,
+                    "parity case {name}: {method}: {}",
+                    error.message()
+                );
+            }
+            continue;
+        }
         assert_eq!(
             redactor.scrub(text).expect("the scan runs"),
             case["scrub"].as_str().expect("an expected output"),
             "parity case {name}"
         );
+        if let Some(code) = case["report_error"].as_str() {
+            if let Some(expected) = case.get("scrub_folded") {
+                assert_eq!(
+                    redactor
+                        .scrub_folded(text, Some(mode), None, None, &[])
+                        .expect("the policy answers"),
+                    expected.as_str().expect("an expected folded output"),
+                    "parity case {name}: scrub_folded"
+                );
+            }
+            let expected = parity_error_code(code);
+            for (method, refused) in [
+                ("scrub_report", redactor.scrub_report_json(text).map(|_| ())),
+                (
+                    "find_spans",
+                    redactor.find_spans_json(text, true).map(|_| ()),
+                ),
+                (
+                    "find_spans_folded",
+                    redactor
+                        .find_spans_folded_json(text, Some(mode), None, None, true, &[])
+                        .map(|_| ()),
+                ),
+            ] {
+                let error = refused
+                    .err()
+                    .unwrap_or_else(|| panic!("parity case {name}: {method} answered"));
+                assert_eq!(
+                    error.code(),
+                    expected,
+                    "parity case {name}: {method}: {}",
+                    error.message()
+                );
+            }
+            continue;
+        }
         // A combined case carries the wider scan expectations; each one is
         // asserted when present, so a surface that wires only the plain scrub
         // cannot pass the document.
@@ -3023,7 +3421,6 @@ fn rules_match_the_cross_surface_parity_matrix() {
             );
         }
         if let Some(expected) = case.get("scrub_folded") {
-            let mode = case["fold_mode"].as_str().expect("a fold mode");
             assert_eq!(
                 redactor
                     .scrub_folded(text, Some(mode), None, None, &[])
@@ -3064,12 +3461,11 @@ fn rules_match_the_cross_surface_parity_matrix() {
     }
     for case in matrix["refusals"].as_array().expect("refusal cases") {
         let name = case["name"].as_str().expect("a case name");
-        let code = match case["refusal_code"].as_str() {
-            Some("invalid_rule") => ErrorCode::InvalidRule,
-            Some("invalid_spec") | None => ErrorCode::InvalidSpec,
-            Some(other) => panic!("parity refusal {name}: unknown refusal_code {other:?}"),
-        };
-        let refused = Redactor::from_json(&json!({ "rules": case["rules"] }).to_string());
+        let code = case["refusal_code"]
+            .as_str()
+            .map(parity_error_code)
+            .unwrap_or(ErrorCode::InvalidSpec);
+        let refused = Redactor::from_json(&parity_document(case));
         assert!(
             matches!(refused, Err(error) if error.code() == code),
             "parity refusal {name} was accepted or refused for another reason"

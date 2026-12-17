@@ -91,6 +91,8 @@ export type {
   SegmentRuleOptions,
   SegmentRuleSpec,
   SegmentSpec,
+  UrlRuleOptions,
+  UrlRuleSpec,
   ValidatorName,
 } from "./builders.js";
 export {

@@ -143,10 +143,11 @@ unknown scheme (`Authorization: Bearer CustomScheme secret-value` becomes
 `Authorization: Bearer *** secret-value`), and text after a non-ASCII homoglyph
 key (`Proxy-Authorization: Digest dXNlcjpwYXNz api_\u212aey=hunter2` becomes
 `Proxy-Authorization: Digest *** api_\u212aey=hunter2`). Selecting the lane
-alongside another auth lane scans the same input once per lane and merges
-overlapping spans into their union before splicing once. A staged
-`log:auth_headers_extended` then `log:auth_headers_strict` redactor applies
-each stage once, so `Authorization: Bearer Token status=500` becomes
+alongside another auth lane scans the same input once per lane in each round
+and merges overlapping spans into their union before splicing once. A staged
+`log:auth_headers_extended` then `log:auth_headers_strict` redactor with the
+default `maxRounds: 1` applies each stage once, so
+`Authorization: Bearer Token status=500` becomes
 `Authorization: Bearer *** status=500` there while `scrubLogText` with
 `auth_headers_strict` alone returns `Authorization: Bearer ***`. Callers that
 relied on the earlier whole-suffix masking after a known-scheme single token
@@ -557,8 +558,8 @@ redactor.scrub("dob 02/29/2024");      // "dob ***"
 // the handle stays live for the calls below; release it as Disposal shows
 ```
 
-The six rule kinds are `builtin`, `prefix`, `segment`, `context`, `kv`, and
-`literals`.
+The seven rule kinds are `builtin`, `prefix`, `segment`, `context`, `kv`,
+`literals`, and `url`.
 The `Rule.*` and `Seg.*` builders check argument shapes (arrays and plain option
 objects) and reject unknown option keys immediately with `TorsError("invalid_spec")`,
 while the engine validates the compiled spec's grammar and semantic rules at compile
@@ -627,8 +628,8 @@ and `pii:all`. A preset counts as ONE rule against the rule budget, reports
 every match under its own `name` and `label`, and applies its allowlists and
 `replace` to each match. An invented alias (`log:none`, `secret:structured`,
 or the bare `default`) is an `invalid_rule` refusal whose message names the
-accepted set. A log preset scans the stage input once in `CompiledRedactor`'s
-single pass; it does not run `scrubLogText`'s ordered chain or its
+accepted set. A log preset scans the stage input once per `CompiledRedactor`
+round; it does not run `scrubLogText`'s ordered chain or its
 fixed-point rounds, so on `https://u:p@h\nDETAIL:secret` (an escaped
 newline) the `log:all` preset splices the adjacent userinfo and DETAIL spans
 and answers `https://******`, where `scrubLogText(text, "all")` masks the
@@ -767,12 +768,13 @@ the fold reveals. Each lane validates the bytes it scanned, so a rule behind a
 checksum fires on the rejoined folded capture, while an allowlist is still
 judged on the original span. The folded allowlist exemption is per lane: for
 `segment` and `kv` rules an exempt region skips what is nested inside it within
-the folded lane, while for `builtin`, `prefix`, `context`, and `literals` rules an allowlist
+the folded lane, for `url` rules an exemption skips the whole matched URL token
+(including any embedded URL), and for `builtin`, `prefix`, `context`, and `literals` rules an allowlist
 match skips only that candidate and leaves nested candidates of the same rule independently judged and enumerable. A
 folded exemption never suppresses a match the raw scan found on its own. `containsFolded(text,
 mode?, maxChars?, foldFullstop?)` is the same detection without the splice: it
 folds once and answers `true` as soon as one candidate survives, so it saves
-the splice and (unless a rule declares an allowlist) the offset tables; an
+the splice and (unless a rule declares an allowlist or URL host exemptions) the offset tables; an
 identity fold runs only the raw scan, and a raw match answers before the
 folded lane runs, though a clean input the fold does mutate pays both scans.
 It answers `true` for any rule that fires, even one whose replacement
@@ -782,6 +784,76 @@ advertises, not `compact_alnum`; absent means `"ascii_printable"` (note that
 JS folded scans default to `"ascii_printable"`, whereas Python's folded scans
 default to `"nfkc_invisible"`, so pass `mode` explicitly when porting code
 between surfaces).
+
+`Rule.url` redacts each whole RFC 3986 ASCII URL token, scheme through path,
+query, and fragment, as one span. The scanner is a linear `memmem("://")`
+walk with no regex in it: it preserves balanced brackets, keeps
+a direct `#fragment`, fails closed on a stray `%`, strips trailing sentence
+punctuation, and stops at the first non-ASCII scalar or backslash `\` rather
+than decoding JSON escapes. In particular, `\/`-escaped URL tokens such as
+`https:\/\/api.test\/v1?token=SECRET` carry no literal `://` and are not
+detected; decode or normalize JSON escapes first, or pair `Rule.url` with
+`Rule.kv` or secret rules. Because the scanner is RFC 3986 ASCII-only, an
+unescaped non-ASCII IRI such as
+`https://de.example/wiki/München?token=SECRET123` truncates before `ü` and
+leaves any trailing `?query` or `#fragment` unredacted. Scanning with
+`scrubFolded(..., "ascii_printable")` recovers non-ASCII scalars inside an
+ASCII host label and any non-ASCII URL with a path, query, or fragment (such
+as `https://ü.example/x?token=SECRET123` or
+`https://例え.jp/reset?token=SECRET123`), while bare non-ASCII host-only URLs
+without a component (such as `https://例え.jp`) drop to a host-only shape
+without a component and are not matched; percent-encode IRIs per RFC 3986
+before scanning or pair `Rule.url` with `Rule.kv` or secret rules to cover
+those shapes. `schemes` selects the
+accepted schemes (`1..=32` spellings of at most 64 ASCII bytes each, matched
+case-insensitively; absent means `["http", "https"]`, and an explicit `null`
+is refused rather than read as that default). A URL has no capture and no
+generic validator, so `validator`, a `capture` field, and
+`Replace.maskCapture()` are refused on this kind at compile time; use
+`allowExact` for one reviewed credentialed URL.
+
+`allowHosts` names the hosts whose URL tokens stay in the clear: an exact
+hostname (ASCII-case-insensitive, one optional trailing FQDN dot normalized),
+an IPv4 or IPv6 address compared by address value, or a leading `*.domain`
+wildcard matching one or more subdomain labels and never the bare domain.
+The security boundaries are fixed: a URL carrying userinfo is never exempt,
+a folded scan judges the host on the original text (an invisible character
+cannot borrow an exemption), a percent-encoded or otherwise non-canonical
+authority, empty RFC 3986 port, or rejected authority followed by a component
+or non-framing residue fails closed and redacts whole (while bare/prose
+spellings without a component remain unmatched), and an exemption covers the
+whole matched token, embedded URLs included.
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule } from "@azx-pbc/tors/builders";
+
+const redactor = CompiledRedactor.fromRules([Rule.url("link")]);
+try {
+  redactor.scrub("GET https://example.com/a?b=1#c then http://other.test/x");
+  // "GET *** then ***"
+  redactor.scrub("http://a.test/x ftp://b.test/y https://c.test/z");
+  // "*** ftp://b.test/y ***"  (the default schemes are http and https)
+} finally {
+  redactor.free();
+}
+
+const internal = CompiledRedactor.fromRules([
+  Rule.url("link", { allowHosts: ["docs.example.com", "*.internal.test"] }),
+]);
+try {
+  internal.scrub("see https://docs.example.com/a?b=1 now");
+  // "see https://docs.example.com/a?b=1 now"  (exact host, in the clear)
+  internal.scrub("see https://internal.test/x now");
+  // "see *** now"  (the wildcard never matches the bare domain)
+  internal.scrub("see https://admin:hunter2@docs.example.com/ now");
+  // "see *** now"  (userinfo is never exempt)
+  internal.scrub("bounce https://metrics.example.com/r?next=https://secret.test/x end");
+  // "bounce *** end"  (an unlisted host redacts the whole token, embedded URL included)
+} finally {
+  internal.free();
+}
+```
 
 ### Limits and overflow
 
@@ -829,9 +901,9 @@ try {
 }
 ```
 
-The portable document carries the same three options as `max_input_chars`,
-`on_limit_exceeded`, and `overflow_replacement`, so `fromJson` compiles a
-Python service's spec with its limits intact:
+The portable document carries these options as `max_spans`, `max_input_chars`,
+`max_rounds`, `on_limit_exceeded`, and `overflow_replacement`, so `fromJson`
+compiles a Python service's spec with its limits intact:
 
 ```ts
 import { CompiledRedactor } from "@azx-pbc/tors";
@@ -846,6 +918,69 @@ const portable = CompiledRedactor.fromJson(
 );
 portable.scrub("sk-abc123"); // "[too long]"
 portable.free();
+```
+
+### Rounds
+
+`fromRules` takes one more budget, `maxRounds` (portable `"max_rounds"`):
+how many value-changing rounds one scan may run, `1..=32`, defaulting to `1`
+(the single pass every earlier release shipped, with no confirmation pass and
+no growth-ceiling check). A larger budget repeats the stages over the previous
+round's output until a round makes no changing edits (cancelling edits across
+or within stages do not count as converged), so a redaction that exposes a
+later match converges inside one call. On later rounds, an edit whose
+replacement reproduces its source bytes charges nothing, so a rule re-firing on
+its own `***` cannot exhaust the budget by itself. A round with no changing
+edits stops the scan early without paying the remaining rounds. When the text
+is still changing after `maxRounds` value-changing rounds, one final
+non-recording confirmation pass runs, and a scan that would
+still change the text throws `round_limit_exceeded` (naming the rule and stage
+still firing without including matched input bytes) instead of returning a
+partly redacted answer. A later round's expansion is also capped at
+`max(8 * inputBytes, 65536, 2 * firstRoundOutputBytes)`, refused with the same
+code (naming the offending rule and stage without including matched input bytes)
+before the bytes are copied. Both refusals route through
+`onLimitExceeded`: `"redact"` answers `overflowReplacement` on
+`scrub`/`scrubFolded`, while every span report still throws, because a report
+cannot be fabricated from a scan that did not converge. The single-input
+answers (`contains`, `containsFolded`, `matchedLabels`, `matchedLabelsFolded`,
+and the unresolved `findSpans`/`findSpansFolded` with `resolveOverlaps: false`)
+keep reporting on the original input's coordinates, and `maxInputChars` bounds
+the input only,
+never a later round's intermediate or final output (a folded scan's `maxChars`
+cap is separate and still applies on every refold).
+
+```ts
+import { CompiledRedactor } from "@azx-pbc/tors";
+import { Rule, Replace } from "@azx-pbc/tors/builders";
+
+// Stage 1 spells a URL and stage 0 redacts URLs, so the pair converges only
+// on a second round.
+const twoRounds = CompiledRedactor.fromRules(
+  [
+    Rule.literals("origin", ["PLACEHOLDER"], { stage: 1, replace: "http://b.test" }),
+    Rule.url("link", { replace: Replace.drop() }),
+  ],
+  { maxRounds: 2 },
+);
+try {
+  twoRounds.scrub("PLACEHOLDER"); // ""
+} finally {
+  twoRounds.free();
+}
+
+// A rule that keeps doubling its own output never converges; fail closed.
+const doubler = CompiledRedactor.fromRules(
+  [Rule.literals("double", ["a"], { replace: "aa" })],
+  { maxRounds: 2 },
+);
+try {
+  doubler.scrub("a"); // throws round_limit_exceeded
+} catch (error) {
+  // TorsError: max_rounds exceeded: still changing after 2 rounds (rule "double" in stage 0)
+} finally {
+  doubler.free();
+}
 ```
 
 ### Folded spans
@@ -1102,6 +1237,7 @@ the message. The current release emits the closed set of codes below;
 | `invalid_rule` | an unknown rule or other closed-vocabulary name |
 | `invalid_mode` | an unknown fold, strip or control mode name |
 | `span_limit_exceeded` | one scan needed more redactions than `maxSpans` allows |
+| `round_limit_exceeded` | a multi-round scan did not converge within `maxRounds`, or a later round exceeded its growth ceiling |
 | `char_limit_exceeded` | folding exceeded a valid `maxChars` limit |
 | `input_limit_exceeded` | a scan's text or a key matcher's query holds more Unicode scalar values than the configured `maxInputChars`; a scrub, compiled `contains`, or key-matcher `isSensitive` call surfaces it only under `"throw"`, while every report and every oversized `matchingKey` query always throws it |
 | `handle_disposed` | a compiled handle was used after `free()` |

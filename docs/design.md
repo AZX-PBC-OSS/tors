@@ -29,8 +29,9 @@ Beyond these exceptions, nothing else in this library gets a persistent handle.
 The redaction pair needs its own argument because it is a rule
 *spec* surface rather than a pre-built list: `CompiledRedactor` compiles a
 caller's declarative rules (a marker plus a bounded tail, a bounded segment
-sequence, a trigger plus a value, `key = value`, a runtime literal set, and
-atomic built-in rules) once, and `CompiledKeyMatcher` compiles one key set
+sequence, a trigger plus a value, `key = value`, a runtime literal set, a
+scheme-anchored RFC 3986 ASCII URL, and atomic built-in rules) once, and
+`CompiledKeyMatcher` compiles one key set
 against one matching mode. They exist for two costs a per-call surface cannot
 amortize. First,
 compilation is where every refusal lives — a budget overrun, a validator
@@ -41,7 +42,9 @@ pipeline (candidates, allowlist/validator filter, overlap resolution, one
 splice) a fixed, input-linear operation for a compiled spec: each stage knows
 its automaton and its run bounds up front. A heavily nested literal set adds
 per-candidate work at one position, but its horizon scanner bounds buffered
-starts. Neither handle stores per-call state; they are immutable,
+starts. A `url` rule scans in one forward `memmem("://")` walk whose failed
+authority intervals stay disjoint, keeping URL detection linear with no regex
+engine. Neither handle stores per-call state; they are immutable,
 shareable across threads, and hold nothing from the text they have seen.
 What they do not do is reopen the pattern-language question: their
 vocabulary is the closed, declarative one the API reference documents (no
@@ -91,7 +94,7 @@ The cuts below are decisions, not oversights:
   caller can declare *which* closed shapes to look for (a marker plus a
   charset-bounded tail, a bounded segment sequence, a trigger phrase plus a
   horizontal separator plus a value, a `key = value` shape, a runtime literal
-  set, a built-in rule), but not a pattern language: no quantifier syntax,
+  set, a scheme-anchored RFC 3986 ASCII URL, a built-in rule), but not a pattern language: no quantifier syntax,
   alternation, backreferences, or lookaround, and a validator is one of nine
   named pure-Rust predicates rather than a callback. A shape the vocabulary cannot
   express is a new rule kind with its own pinned contract, not a new syntax.

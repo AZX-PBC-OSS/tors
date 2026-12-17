@@ -756,6 +756,12 @@ pub mod tokenize_impl;
 pub mod truncate_impl;
 #[cfg(feature = "full")]
 pub mod url_impl;
+// The zero-regex URL scanner behind the redactor's `url` rule: `std` and
+// `memchr` only, so it rides on `redaction` and compiles in the lean
+// WASM-safe graph. `url_impl` is the percent-encoding surface and stays
+// `full`-only.
+#[cfg(feature = "redaction")]
+pub mod url_scan_impl;
 #[cfg(feature = "utf16")]
 pub mod utf16_impl;
 #[cfg(feature = "full")]

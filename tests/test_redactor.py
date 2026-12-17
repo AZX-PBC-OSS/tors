@@ -27,7 +27,7 @@ import json
 import re
 import sys
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal, get_type_hints
 
@@ -2720,6 +2720,379 @@ def test_literals_are_detected_through_an_evasion_fold() -> None:
     ]
 
 
+# --- url rules -------------------------------------------------------------
+
+
+def test_url_rule_redacts_each_whole_token_across_every_scan_path() -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.url("link")])
+    text = "GET https://example.com/a?b=1#c then http://other.test/x"
+    spans = [
+        {"start": 4, "end": 31, "rule": "link", "label": "link"},
+        {"start": 37, "end": 56, "rule": "link", "label": "link"},
+    ]
+    assert redactor.scrub(text) == "GET *** then ***"
+    assert redactor.find_spans(text) == spans
+    assert redactor.find_spans(text, resolve_overlaps=False) == spans
+    report = redactor.scrub_report(text)
+    assert report["text"] == redactor.scrub(text)
+    assert report["counts"] == {"link": 2}
+    assert report["spans"] == spans
+    assert redactor.contains(text) is True
+    assert redactor.matched_labels(text) == ["link"]
+    assert redactor.contains("nothing to see") is False
+    # The folded lanes run the same scanner and splice the original text.
+    assert redactor.scrub_folded(text, mode="ascii_printable") == "GET *** then ***"
+    assert redactor.find_spans_folded(text, mode="ascii_printable") == spans
+    assert redactor.matched_labels_folded(text, mode="ascii_printable") == ["link"]
+
+
+def test_url_rule_matches_only_its_configured_schemes() -> None:
+    default = tors.CompiledRedactor([tors.Rule.url("link")])
+    text = "http://a.test/x ftp://b.test/y https://c.test/z"
+    assert default.scrub(text) == "*** ftp://b.test/y ***"
+    ftp_only = tors.CompiledRedactor([{"kind": "url", "name": "link", "schemes": ["FTP"]}])
+    assert ftp_only.scrub(text) == "http://a.test/x *** https://c.test/z"
+    # An unsupported scheme in front of a supported one does not hide it.
+    assert default.scrub("custom://open?u=https://secret.test/x") == "custom://open?u=***"
+    assert default.scrub("see https://secret.test/x now") == "see *** now"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("https://example.com#access_token=xyz", "***"),
+        ('{"url":"https://evil.com/exfil?token=secret%ZZ"}', '{"url":"***"}'),
+        (r'"https://evil.com/a\nnext"', r'"***\nnext"'),
+        ("see https://en.wikipedia.org/wiki/Rust_(programming_language).", "see ***."),
+        ("https://example.com/café rest", "***é rest"),
+    ],
+    ids=["fragment", "raw-percent", "json-escape", "balanced-path", "non-ascii-end"],
+)
+def test_url_rule_redacts_secret_bearing_components_without_eating_framing(
+    text: str, expected: str
+) -> None:
+    redactor = tors.CompiledRedactor([tors.Rule.url("link")])
+
+    assert redactor.scrub(text) == expected
+
+
+def test_url_file_scheme_requires_a_nonempty_component_and_never_uses_host_exemptions() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.url("file", schemes=("file",), allow_hosts=("localhost",))]
+    )
+
+    for matched in (
+        "file:///etc/passwd",
+        "file://?x=1",
+        "file:///?x=1",
+        "file:///#fragment",
+    ):
+        assert redactor.scrub(matched) == "***", matched
+        assert redactor.contains(matched) is True, matched
+    for text in ("file://", "file:///", "file:////", "file://?", "file:///?", "file://#"):
+        assert redactor.scrub(text) is text, text
+
+
+def test_url_rule_fails_closed_on_rejected_authorities_with_components() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.url("link", allow_hosts=["example.com", "::1"])]
+    )
+
+    for token in (
+        "https://a..b/?token=SECRET123",
+        "https://.example.com/?token=SECRET123",
+        "https://[:::]/?token=SECRET123",
+        "https:///?token=SECRET123",
+        "https://?token=SECRET123",
+    ):
+        assert redactor.scrub(token) == "***", token
+        assert redactor.contains(token) is True, token
+
+    for prose in (
+        "https://",
+        "https://, next",
+        "https://.",
+        "https://)",
+        "https://.invalid",
+        "https://[:::]",
+        "https:///",
+        "https://?",
+    ):
+        assert redactor.scrub(prose) is prose, prose
+        assert redactor.contains(prose) is False, prose
+
+    for iri in (
+        "https://ü.example/x?token=SECRET123",
+        "https://shop.ü.example/x?token=SECRET123",
+        "https://例え.jp/reset?token=SECRET123",
+    ):
+        assert redactor.scrub_folded(iri, mode="ascii_printable") == "***", iri
+        assert redactor.contains_folded(iri, mode="ascii_printable") is True, iri
+
+    bare_idn = "https://例え.jp"
+    assert redactor.scrub_folded(bare_idn, mode="ascii_printable") == bare_idn
+    assert redactor.contains_folded(bare_idn, mode="ascii_printable") is False
+
+
+def test_url_rule_enforces_scheme_and_host_list_limits_at_compile_time() -> None:
+    schemes = [f"s{index}" for index in range(32)]
+    hosts = [f"h{index}.test" for index in range(128)]
+    redactor = tors.CompiledRedactor(
+        [{"kind": "url", "name": "link", "schemes": schemes, "allow_hosts": hosts}]
+    )
+    assert redactor.scrub("s0://secret.test s31://secret.test") == "*** ***"
+
+    for field, values in (("schemes", [*schemes, "s32"]), ("allow_hosts", [*hosts, "h128.test"])):
+        with pytest.raises(ValueError, match="maximum") as refused:
+            tors.CompiledRedactor([{"kind": "url", "name": "link", field: values}])
+        assert getattr(refused.value, "kind", None) == "refused"
+
+
+def test_url_allow_hosts_exempts_only_the_named_hosts() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            {
+                "kind": "url",
+                "name": "link",
+                "schemes": ["https"],
+                "allow_hosts": ["docs.example.com", "*.internal.test", "[2001:db8::1]"],
+            }
+        ]
+    )
+    for kept in [
+        "see https://docs.example.com/a?b=1 now",
+        "see https://docs.example.com/a%ZZ?q=%#% now",
+        "see https://DOCS.Example.com./ now",
+        "see https://a.internal.test/x now",
+        "see https://a.b.internal.test/x now",
+        "see https://[2001:db8::1]:8443/x now",
+    ]:
+        assert redactor.scrub(kept) == kept, kept
+        assert redactor.contains(kept) is False, kept
+    for redacted in [
+        # The wildcard never matches the bare domain, and it can only match a
+        # whole label, so neither a suffix nor a prefix spoof is exempt.
+        "see https://internal.test/x now",
+        "see https://docs.example.com.evil.com/x now",
+        "see https://evil-docs.example.com/x now",
+        "see https://docs.example.com@evil.test/x now",
+        # An allowlisted host never exempts the credentials beside it.
+        "see https://admin:hunter2@docs.example.com/ now",
+    ]:
+        assert redactor.scrub(redacted) == "see *** now", redacted
+    # A percent-encoded host cannot borrow the allowlisted prefix and redacts whole.
+    assert redactor.scrub("see https://docs.example.com%2eevil.test/x now") == "see *** now"
+
+
+def test_url_allow_hosts_refuses_noncanonical_trailing_dots_at_token_end() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.url("link", allow_hosts=["docs.example.com"])]
+    )
+
+    # Prose trimming may shorten the candidate, but exemption reparses the
+    # original host. Repeated trailing dots are not a canonical FQDN dot.
+    for text, expected in [
+        ("https://docs.example.com..", "***.."),
+        ("https://docs.example.com..?", "***..?"),
+    ]:
+        assert redactor.scrub(text) == expected, text
+        assert redactor.contains(text) is True, text
+
+
+def test_url_allow_hosts_does_not_exempt_a_prefix_of_a_non_ascii_authority() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.url("link", allow_hosts=["docs.example.com"])]
+    )
+    text = "https://docs.example.com\u200b.evil.test/secret"
+
+    # The ASCII-only scanner stops at the invisible scalar, but that scalar is
+    # inside the original authority rather than prose after an exempt URL.
+    assert redactor.scrub(text) == "***\u200b.evil.test/secret"
+    assert redactor.contains(text) is True
+
+
+def test_url_allow_hosts_does_not_exempt_a_prefix_of_a_noncanonical_authority() -> None:
+    redactor = tors.CompiledRedactor(
+        [tors.Rule.url("link", allow_hosts=["docs.example.com"])]
+    )
+    for noncanonical in (
+        "https://docs.example.com!evil.test/secret",
+        "https://docs.example.com!/secret",
+        "https://docs.example.com!:8080/secret",
+        "https://docs.example.com:/path?token=SECRET123",
+        "https://docs.example.com:80%2fevil.test/x",
+        "https://docs.example.com:8080%2f/path?token=SECRET123",
+        "https://docs.example.com:8080O?token=SECRET123",
+        "https://docs.example.com|x?token=SECRET123",
+        "https://a%61.com|x?token=SECRET123",
+    ):
+        assert redactor.scrub(noncanonical) == "***", noncanonical
+        assert redactor.contains(noncanonical) is True, noncanonical
+
+    for honest in (
+        "https://docs.example.com, then",
+        "(https://docs.example.com)",
+        "https://docs.example.com!",
+        "https://docs.example.com!!",
+        "(https://docs.example.com!)",
+        "https://docs.example.com:8080,",
+        "https://docs.example.com:8080.",
+        "https://docs.example.com:8080!",
+        "(https://docs.example.com:8080!)",
+    ):
+        assert redactor.scrub(honest) == honest, honest
+        assert redactor.contains(honest) is False, honest
+
+
+def test_url_allow_hosts_is_judged_on_the_original_lane_in_a_folded_scan() -> None:
+    redactor = tors.CompiledRedactor(
+        [{"kind": "url", "name": "link", "allow_hosts": ["docs.example.com"]}]
+    )
+    # The fold joins the invisible scalar into the allowlisted host, but the
+    # exemption is decided on the original text, where the host is a different
+    # name, so the URL is redacted rather than exempted.
+    spoof = "https://docs.exa\u200bmple.com/secret"
+    assert redactor.scrub_folded(spoof, mode="ascii_printable") == "***"
+    assert redactor.contains_folded(spoof, mode="ascii_printable") is True
+    assert redactor.matched_labels_folded(spoof, mode="ascii_printable") == ["link"]
+    honest = "https://docs.example.com/secret"
+    assert redactor.scrub_folded(honest, mode="ascii_printable") == honest
+
+
+def test_url_rule_is_total_over_a_lone_surrogate() -> None:
+    # A lone surrogate is neutralized 1:1 at the argument boundary, so every
+    # scan stays total and the span is reported in argument character
+    # indices. The neutralized scalar is non-ASCII, so the URL stops there.
+    redactor = tors.CompiledRedactor([tors.Rule.url("link")])
+    text = "see https://a.test/x\ud800 y"
+    assert redactor.scrub(text) == "see ***\ufffd y"
+    assert redactor.find_spans(text) == [
+        {"start": 4, "end": 20, "rule": "link", "label": "link"}
+    ]
+    assert redactor.contains(text) is True
+    # The folded lanes read the same text: the non-printable scalar carries
+    # into the folded span rather than failing the scan.
+    assert redactor.contains_folded(text, mode="ascii_printable") is True
+    assert redactor.matched_labels_folded(text, mode="ascii_printable") == ["link"]
+
+
+def test_url_rule_converges_across_rounds() -> None:
+    # Stage 1 spells a URL and stage 0 redacts URLs, so the pair reaches an
+    # empty text only on a second round.
+    def specs() -> list[dict[str, object]]:
+        origin = tors.Rule.literals(
+            "origin", ["PLACEHOLDER"], stage=1, replace="http://b.test"
+        )
+        return [tors.Rule.url("link", replace=tors.Replace.drop()), origin]
+
+    assert tors.CompiledRedactor(specs()).scrub("PLACEHOLDER") == "http://b.test"
+    assert tors.CompiledRedactor(specs(), max_rounds=2).scrub("PLACEHOLDER") == ""
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        # Neither list field reads `None` as "omitted": one field has a
+        # documented default and the other decides what stays in the clear.
+        {"kind": "url", "name": "u", "schemes": None},
+        {"kind": "url", "name": "u", "allow_hosts": None},
+        {"kind": "url", "name": "u", "schemes": []},
+        {"kind": "url", "name": "u", "schemes": ["not a scheme"]},
+        {"kind": "url", "name": "u", "schemes": ["a" * 65]},
+        {"kind": "url", "name": "u", "allow_hosts": ["https://docs.example.com"]},
+        {"kind": "url", "name": "u", "allow_hosts": ["*example.com"]},
+        {"kind": "url", "name": "u", "allow_hosts": ["docs.example.com:8080"]},
+        # A whole URL has no capture and no meaningful generic validator.
+        {"kind": "url", "name": "u", "validator": "ipv4"},
+        {"kind": "url", "name": "u", "replace": tors.Replace.mask_capture()},
+        {"kind": "url", "name": "u", "capture": True},
+        {"kind": "url", "name": "u", "allow_host": ["docs.example.com"]},
+    ],
+    ids=[
+        "schemes-none",
+        "allow-hosts-none",
+        "schemes-empty",
+        "scheme-spelling",
+        "scheme-too-long",
+        "host-is-a-url",
+        "host-mid-wildcard",
+        "host-with-port",
+        "validator",
+        "mask-capture",
+        "capture-field",
+        "unknown-field",
+    ],
+)
+def test_url_rule_refuses_malformed_fields(spec: dict[str, object]) -> None:
+    with pytest.raises(ValueError) as refused:
+        tors.CompiledRedactor([spec])
+    assert getattr(refused.value, "kind", None) == "refused"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("schemes", "https"),
+        ("schemes", b"https"),
+        ("schemes", [1]),
+        ("allow_hosts", "docs.example.com"),
+        ("allow_hosts", b"docs.example.com"),
+        ("allow_hosts", [1]),
+    ],
+    ids=[
+        "schemes-bare-str",
+        "schemes-bare-bytes",
+        "schemes-not-a-str-item",
+        "hosts-bare-str",
+        "hosts-bare-bytes",
+        "hosts-not-a-str-item",
+    ],
+)
+def test_url_rule_refuses_a_list_that_is_not_strs(field: str, value: object) -> None:
+    # `str` and `bytes` are sequences, so a bare one would otherwise be read
+    # item by item; the shared bounded walk refuses both, exactly as it does
+    # for every other rule's list field.
+    with pytest.raises(TypeError):
+        tors.CompiledRedactor([{"kind": "url", "name": "u", field: value}])
+
+
+def test_an_unknown_rule_kind_names_every_accepted_kind() -> None:
+    with pytest.raises(ValueError, match="kind must be one of") as refused:
+        tors.CompiledRedactor([{"kind": "host", "name": "u"}])
+    message = str(refused.value)
+    for kind in ("builtin", "prefix", "segment", "context", "kv", "literals", "url"):
+        assert repr(kind) in message, message
+
+
+def test_rule_url_builder_and_direct_mapping_are_interchangeable() -> None:
+    built = tors.Rule.url(
+        "link", schemes=("https",), allow_hosts=("docs.example.com",), stage=1
+    )
+    direct = {
+        "kind": "url",
+        "name": "link",
+        "schemes": ["https"],
+        "allow_hosts": ["docs.example.com"],
+        "stage": 1,
+    }
+    text = "see https://docs.example.com/a and https://secret.test/b now"
+    assert tors.CompiledRedactor([built]).scrub(text) == (
+        tors.CompiledRedactor([direct]).scrub(text)
+    )
+    assert tors.CompiledRedactor([built]).find_spans(text) == (
+        tors.CompiledRedactor([direct]).find_spans(text)
+    )
+    # The builder hands an explicit `None` to the engine from either spelling,
+    # so the refusal and its message are the same ValueError.
+    for rules in (
+        [tors.Rule.url("link", schemes=None)],
+        [{"kind": "url", "name": "link", "schemes": None}],
+    ):
+        with pytest.raises(ValueError, match="schemes") as refused:
+            tors.CompiledRedactor(rules)
+        assert getattr(refused.value, "kind", None) == "refused"
+
+
 # --- the builders ----------------------------------------------------------
 
 
@@ -2921,6 +3294,8 @@ def test_builder_and_direct_spec_are_interchangeable(
         ),
         (lambda value: tors.Rule.prefix("p", ["sk-"], allow_prefixes=value), "allow_prefixes"),
         (lambda value: tors.Rule.prefix("p", ["sk-"], allow_exact=value), "allow_exact"),
+        (lambda value: tors.Rule.url("u", schemes=value), "schemes"),
+        (lambda value: tors.Rule.url("u", allow_hosts=value), "allow_hosts"),
     ],
     ids=lambda cell: cell if isinstance(cell, str) else "",
 )
@@ -3335,6 +3710,267 @@ def test_stage_outside_the_range_is_refused() -> None:
         tors.CompiledRedactor(
             [{"kind": "prefix", "name": "x", "prefixes": ["a"], "min_tail": 1, "stage": 4}]
         )
+
+
+# --- bounded multi-round convergence ---------------------------------------
+
+
+def _rewrite(name: str, stage: int, source: str, replacement: str) -> dict[str, object]:
+    """A literal rule at ``stage`` that rewrites ``source`` to ``replacement``."""
+    return tors.Rule.literals(name, [source], stage=stage, replace=replacement)
+
+
+def _two_link_cascade() -> list[dict[str, object]]:
+    """Stage 1 turns ``G`` into ``XY`` and stage 0 expands ``XY``, so no
+    single pass can see both links of the chain."""
+    return [_rewrite("grow", 1, "G", "XY"), _rewrite("expand", 0, "XY", "abcdefghijkl")]
+
+
+def _three_link_cascade() -> list[dict[str, object]]:
+    """One link per stage, so reaching the redaction takes three rounds."""
+    return [
+        _rewrite("third", 2, "ccc", "bbb"),
+        _rewrite("second", 1, "bbb", "aaa"),
+        _rewrite("first", 0, "aaa", "***"),
+    ]
+
+
+def _expect_round_refusal(call: Callable[[], object]) -> None:
+    with pytest.raises(ValueError) as refused:
+        call()
+    assert getattr(refused.value, "kind", None) == "round_limit_exceeded"
+
+
+def _expect_report_refusals(redactor: tors.CompiledRedactor, text: str) -> None:
+    """The report and resolved-span answers that must refuse a non-converged
+    scan, whatever the overflow policy says."""
+    for call in (
+        lambda: redactor.scrub_report(text),
+        lambda: redactor.find_spans(text),
+        lambda: redactor.find_spans_folded(text, mode="ascii_printable"),
+    ):
+        _expect_round_refusal(call)
+
+
+def test_max_rounds_is_validated_at_compile_time() -> None:
+    for max_rounds in (1, 32):
+        tors.CompiledRedactor([], max_rounds=max_rounds)
+    for max_rounds in (0, -1, 33, 2**128):
+        with pytest.raises(ValueError, match="max_rounds") as refused:
+            tors.CompiledRedactor([], max_rounds=max_rounds)
+        assert getattr(refused.value, "kind", None) == "refused"
+    # An omitted keyword takes the default, but an explicit `None`, `bool`,
+    # float, or str is refused rather than read as one round.
+    for refused_value in (None, False, True, 1.5, "2"):
+        with pytest.raises(TypeError):
+            tors.CompiledRedactor([], max_rounds=refused_value)  # type: ignore[arg-type]
+
+
+def test_one_round_is_the_single_pass_every_earlier_release_shipped() -> None:
+    doubled = [_rewrite("double", 0, "a", "aa")]
+    assert tors.CompiledRedactor(doubled).scrub("a") == "aa"
+    assert tors.CompiledRedactor(doubled, max_rounds=1).scrub("a") == "aa"
+    assert tors.CompiledRedactor(_two_link_cascade()).scrub("G") == "XY"
+
+
+def test_a_rule_that_keeps_matching_its_own_output_refuses_at_two_rounds() -> None:
+    redactor = tors.CompiledRedactor([_rewrite("double", 0, "a", "aa")], max_rounds=2)
+    with pytest.raises(
+        ValueError,
+        match=r'max_rounds exceeded: still changing after 2 rounds \(rule "double" in stage 0\)',
+    ) as refused:
+        redactor.scrub("a")
+    assert getattr(refused.value, "kind", None) == "round_limit_exceeded"
+
+    # The round-limit diagnostic names the offending rule and stage without
+    # echoing matched input bytes.
+    secret = "SECRET_TOKEN_987654"
+    secret_loop = tors.CompiledRedactor(
+        [_rewrite("secret_loop", 1, secret, secret + secret)], max_rounds=2
+    )
+    with pytest.raises(
+        ValueError,
+        match=(
+            r'max_rounds exceeded: still changing after 2 rounds '
+            r'\(rule "secret_loop" in stage 1\)'
+        ),
+    ) as secret_refused:
+        secret_loop.scrub(secret)
+    assert getattr(secret_refused.value, "kind", None) == "round_limit_exceeded"
+    assert secret not in str(secret_refused.value)
+
+
+def test_a_second_round_converges_a_two_link_cascade() -> None:
+    redactor = tors.CompiledRedactor(_two_link_cascade(), max_rounds=2)
+    assert redactor.scrub("G") == "abcdefghijkl"
+    report = redactor.scrub_report("G")
+    assert report == {
+        "text": "abcdefghijkl",
+        "counts": {"grow": 1, "expand": 1},
+        "spans": [
+            {"start": 0, "end": 1, "rule": "grow", "label": "grow"},
+            {"start": 0, "end": 1, "rule": "expand", "label": "expand"},
+        ],
+    }
+    assert report["spans"] == redactor.find_spans("G")
+    assert report["spans"] == redactor.find_spans_folded("G", mode="ascii_printable")
+    assert redactor.scrub_folded("G", mode="ascii_printable") == "abcdefghijkl"
+    # One edit per round, so two spans are charged and the confirmation pass
+    # behind the spent budget charges nothing.
+    assert tors.CompiledRedactor(_two_link_cascade(), max_rounds=2, max_spans=2).scrub("G") == (
+        "abcdefghijkl"
+    )
+    with pytest.raises(ValueError, match="max_spans"):
+        tors.CompiledRedactor(_two_link_cascade(), max_rounds=2, max_spans=1).scrub("G")
+
+
+def test_multi_round_reports_keep_python_character_coordinates() -> None:
+    redactor = tors.CompiledRedactor(
+        [_rewrite("grow", 1, "G", "XY"), _rewrite("expand", 0, "XY", "é")],
+        max_rounds=2,
+    )
+    text = "😀G"
+    spans = [
+        {"start": 1, "end": 2, "rule": "grow", "label": "grow"},
+        {"start": 1, "end": 2, "rule": "expand", "label": "expand"},
+    ]
+
+    report = redactor.scrub_report(text)
+    assert report["text"] == "😀é"
+    assert report["spans"] == spans
+    assert redactor.find_spans(text) == spans
+    assert redactor.find_spans_folded(text, mode="nfkc_invisible") == spans
+
+
+def test_a_third_link_refuses_at_two_rounds_and_converges_at_three() -> None:
+    with pytest.raises(ValueError, match="max_rounds") as refused:
+        tors.CompiledRedactor(_three_link_cascade(), max_rounds=2).scrub("ccc")
+    assert getattr(refused.value, "kind", None) == "round_limit_exceeded"
+    assert tors.CompiledRedactor(_three_link_cascade(), max_rounds=3).scrub("ccc") == "***"
+
+
+def test_a_self_idempotent_rule_is_charged_once_across_rounds() -> None:
+    # `password=<value>` renders `password=***`, so round 1 re-fires the same
+    # rule on its own output and reproduces those bytes. That second match
+    # must charge nothing: one span is the whole budget.
+    redactor = tors.CompiledRedactor([tors.Rule.kv("kv", ["password"])], max_rounds=2, max_spans=1)
+    assert redactor.scrub("password=hunter2") == "password=***"
+    assert redactor.scrub_report("password=hunter2") == {
+        "text": "password=***",
+        "counts": {"kv": 1},
+        "spans": [{"start": 0, "end": 16, "rule": "kv", "label": "kv"}],
+    }
+    # Round 0 changes no bytes on its own output, so the scan answers the
+    # argument object itself.
+    already_clean = "password=***"
+    assert redactor.scrub(already_clean) is already_clean
+    # The same suppression covers a URL rule that rewrites one URL to another.
+    url_rule = tors.Rule.url("link", replace="https://masked.test")
+    masked = tors.CompiledRedactor([url_rule], max_rounds=2, max_spans=1)
+    assert masked.scrub("https://secret.test/path") == "https://masked.test"
+    assert masked.scrub_report("https://secret.test/path")["counts"] == {"link": 1}
+
+
+def test_multi_round_outputs_are_not_bound_by_max_input_chars() -> None:
+    # `max_input_chars` admits input, never an intermediate or final output: a
+    # 95-scalar input may converge to 106 scalars under a 100-scalar cap.
+    text = "a" * 50 + "G" + "a" * 44
+    capped = tors.CompiledRedactor(_two_link_cascade(), max_rounds=2, max_input_chars=100)
+    assert len(capped.scrub(text)) == 106
+    assert len(capped.scrub_folded(text, mode="ascii_printable")) == 106
+    with pytest.raises(ValueError, match="max_input_chars") as refused:
+        capped.scrub("a" * 101)
+    assert getattr(refused.value, "kind", None) == "input_limit_exceeded"
+    assert tors.CompiledRedactor(_two_link_cascade(), max_rounds=2).scrub("G") == "abcdefghijkl"
+
+
+def test_the_growth_ceiling_refuses_a_runaway_later_round() -> None:
+    # A 100-byte input and a 101-byte first round leave the ceiling at its
+    # 64 KiB floor, so only the second round's expansion decides the outcome.
+    text = "a" * 50 + "G" + "a" * 49
+
+    def specs(expansion: str) -> list[dict[str, object]]:
+        return [_rewrite("grow", 1, "G", "XY"), _rewrite("expand", 0, "XY", expansion)]
+
+    assert len(tors.CompiledRedactor(specs("z" * 65_437), max_rounds=2).scrub(text)) == 65_536
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"max_rounds growth ceiling exceeded: 65536 bytes from a 100-byte input "
+            r'and a 101-byte first round \(rule "expand" in stage 0\)'
+        ),
+    ) as refused:
+        tors.CompiledRedactor(specs("z" * 65_438), max_rounds=2).scrub(text)
+    assert getattr(refused.value, "kind", None) == "round_limit_exceeded"
+
+    # The growth-ceiling diagnostic names the offending rule and stage without
+    # echoing matched input bytes.
+    secret = "SECRET_GROWTH_TOKEN_987654"
+    secret_growth = tors.CompiledRedactor(
+        [
+            _rewrite("seed", 2, secret, "TRIGGER"),
+            _rewrite("burst", 1, "TRIGGER", "Z" * 35_000),
+        ],
+        max_rounds=2,
+    )
+    with pytest.raises(
+        ValueError,
+        match=r'max_rounds growth ceiling exceeded: .*\(rule "burst" in stage 1\)',
+    ) as secret_refused:
+        secret_growth.scrub(f"{secret} {secret}")
+    assert getattr(secret_refused.value, "kind", None) == "round_limit_exceeded"
+    assert secret not in str(secret_refused.value)
+    assert "TRIGGER" not in str(secret_refused.value)
+
+
+@pytest.mark.parametrize(
+    ("specs", "text"),
+    [
+        (lambda: [_rewrite("double", 0, "a", "aa")], "a"),
+        (
+            lambda: [
+                _rewrite("grow", 1, "G", "XY"),
+                _rewrite("expand", 0, "XY", "z" * 65_438),
+            ],
+            "a" * 50 + "G" + "a" * 49,
+        ),
+    ],
+    ids=["round-budget", "growth-ceiling"],
+)
+def test_round_refusals_route_through_the_limit_policy(
+    specs: Callable[[], list[dict[str, object]]], text: str
+) -> None:
+    throwing = tors.CompiledRedactor(specs(), max_rounds=2)
+    redacting = tors.CompiledRedactor(
+        specs(),
+        max_rounds=2,
+        on_limit_exceeded="redact",
+        overflow_replacement="[overflow]",
+    )
+    _expect_round_refusal(lambda: throwing.scrub(text))
+    _expect_round_refusal(lambda: throwing.scrub_folded(text, mode="ascii_printable"))
+    # The policy answers the two scrubs fail-closed; a report or a resolved
+    # span list can never be fabricated from a scan that did not converge.
+    assert redacting.scrub(text) == "[overflow]"
+    assert redacting.scrub_folded(text, mode="ascii_printable") == "[overflow]"
+    _expect_report_refusals(throwing, text)
+    _expect_report_refusals(redacting, text)
+
+
+def test_single_input_methods_stay_on_original_coordinates_across_rounds() -> None:
+    redactor = tors.CompiledRedactor(_two_link_cascade(), max_rounds=2)
+    # `expand` fires only on a later round's `XY`; the single-input
+    # classification and the unresolved span report may not see it on `G`.
+    assert redactor.contains("G") is True
+    assert redactor.contains_folded("G", mode="ascii_printable") is True
+    assert redactor.matched_labels("G") == ["grow"]
+    assert redactor.matched_labels_folded("G", mode="ascii_printable") == ["grow"]
+    unresolved = redactor.find_spans("G", resolve_overlaps=False)
+    assert unresolved == [{"start": 0, "end": 1, "rule": "grow", "label": "grow"}]
+    assert (
+        redactor.find_spans_folded("G", mode="ascii_printable", resolve_overlaps=False)
+        == unresolved
+    )
 
 
 # --- the scan methods ------------------------------------------------------
@@ -5801,6 +6437,30 @@ REDACTOR_RULE_PARITY = json.loads(
     (Path(__file__).parent / "redactor_rule_parity.json").read_text(encoding="utf-8")
 )
 
+# The redactor-level options a parity case may carry. Every surface reads the
+# same spec keys, so a case that configures one exercises it everywhere.
+_REDACTOR_PARITY_OPTIONS = (
+    "max_rounds",
+    "max_spans",
+    "max_input_chars",
+    "on_limit_exceeded",
+    "overflow_replacement",
+    "default_replace",
+)
+
+
+def _redactor_parity_options(case: dict) -> dict:
+    return {key: case[key] for key in _REDACTOR_PARITY_OPTIONS if key in case}
+
+
+def _assert_parity_scan_refusal(
+    calls: list[Callable[[], object]], expected_kind: str, name: str
+) -> None:
+    for call in calls:
+        with pytest.raises(ValueError) as refused:
+            call()
+        assert getattr(refused.value, "kind", None) == expected_kind, name
+
 
 @pytest.mark.parametrize("mode", _FOLD_MODES)
 def test_matched_labels_folded_agrees_for_every_namespace_preset(mode: str) -> None:
@@ -5831,10 +6491,37 @@ def test_matched_labels_folded_agrees_for_every_namespace_preset(mode: str) -> N
 
 @pytest.mark.parametrize("case", REDACTOR_RULE_PARITY["cases"], ids=lambda case: case["name"])
 def test_rules_match_the_cross_surface_parity_matrix(case: dict) -> None:
-    redactor = tors.CompiledRedactor(case["rules"])
+    redactor = tors.CompiledRedactor(case["rules"], **_redactor_parity_options(case))
     text = case["text"]
+    mode = case.get("fold_mode", "ascii_printable")
+    if "runtime_error" in case:
+        _assert_parity_scan_refusal(
+            [
+                lambda: redactor.scrub(text),
+                lambda: redactor.scrub_folded(text, mode=mode),
+                lambda: redactor.scrub_report(text),
+                lambda: redactor.find_spans(text),
+                lambda: redactor.find_spans_folded(text, mode=mode),
+            ],
+            case["runtime_error"],
+            case["name"],
+        )
+        return
     scrubbed = redactor.scrub(text)
     assert scrubbed == case["scrub"], case["name"]
+    if "report_error" in case:
+        if "scrub_folded" in case:
+            assert redactor.scrub_folded(text, mode=mode) == case["scrub_folded"], case["name"]
+        _assert_parity_scan_refusal(
+            [
+                lambda: redactor.scrub_report(text),
+                lambda: redactor.find_spans(text),
+                lambda: redactor.find_spans_folded(text, mode=mode),
+            ],
+            case["report_error"],
+            case["name"],
+        )
+        return
     # A combined case carries the wider scan expectations; each one is asserted
     # when present, so a surface that wires only the plain scrub cannot pass
     # the document.
@@ -5850,7 +6537,6 @@ def test_rules_match_the_cross_surface_parity_matrix(case: dict) -> None:
         assert report["counts"] == case["report_counts"], case["name"]
         assert report["spans"] == case["spans"], case["name"]
     if "scrub_folded" in case:
-        mode = case["fold_mode"]
         folded = redactor.scrub_folded(text, mode=mode)
         assert folded == case["scrub_folded"], case["name"]
         assert redactor.contains_folded(text, mode=mode) is case["contains_folded"], case["name"]
@@ -5871,7 +6557,7 @@ def test_rules_refuse_the_cross_surface_parity_matrix(case: dict) -> None:
     # field (`null` where a boolean belongs) is the direct mapping schema's
     # `TypeError`, every content refusal is its `ValueError`.
     with pytest.raises((TypeError, ValueError)):
-        tors.CompiledRedactor(case["rules"])
+        tors.CompiledRedactor(case["rules"], **_redactor_parity_options(case))
 
 
 @pytest.mark.parametrize(
@@ -5883,8 +6569,9 @@ def test_rules_refuse_the_cross_surface_parity_matrix(case: dict) -> None:
         tors.Rule.segment("s", [tors.Seg.literal("a")]),
         tors.Rule.context("c", ["dob"], [tors.Seg.digits(8)]),
         tors.Rule.kv("k", ["password"]),
+        tors.Rule.url("u"),
     ],
-    ids=["builtin", "prefix", "literals", "segment", "context", "kv"],
+    ids=["builtin", "prefix", "literals", "segment", "context", "kv", "url"],
 )
 def test_every_rule_builder_emits_the_allowlist_options(rule: dict[str, object]) -> None:
     """Every rule kind carries the exemption fields, so a rule that needs one
@@ -5892,6 +6579,26 @@ def test_every_rule_builder_emits_the_allowlist_options(rule: dict[str, object])
     assert rule["allow_prefixes"] == []
     assert rule["allow_exact"] == []
     assert rule["allow_case_insensitive"] is False
+
+
+def test_url_builder_honours_allow_exact_and_allow_prefixes() -> None:
+    redactor = tors.CompiledRedactor(
+        [
+            tors.Rule.url(
+                "u",
+                allow_exact=["https://svc:pw@exact.example/ok"],
+                allow_prefixes=["https://public.example/docs/"],
+            )
+        ]
+    )
+    assert (
+        redactor.scrub(
+            "https://svc:pw@exact.example/ok "
+            "https://public.example/docs/guide "
+            "https://private.example/secret"
+        )
+        == "https://svc:pw@exact.example/ok https://public.example/docs/guide ***"
+    )
 
 
 def test_a_builtin_rule_exempts_its_own_matches() -> None:
