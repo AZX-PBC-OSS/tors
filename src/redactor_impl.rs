@@ -168,7 +168,8 @@
 //! # Bounded rounds
 //!
 //! `max_rounds` (default `1`, refused outside `1..=`[`MAX_ROUNDS`]) repeats
-//! the four stages until the text stops changing, so a rule at a later stage
+//! the four stages until a round makes no changing edits (cancelling edits
+//! across or within stages do not count as converged), so a rule at a later stage
 //! that produces what an earlier stage consumes still converges. One round is
 //! one pass, and `max_rounds = 1` is the single pass every earlier release
 //! shipped: no confirmation scan, no growth ceiling, no second look.
@@ -3138,9 +3139,10 @@ pub struct CompiledRedactorOptions {
     pub limit_policy: LimitPolicy,
     /// How many value-changing rounds one scan may run (`1..=`[`MAX_ROUNDS`]).
     /// `1` is the single pass every earlier release shipped; a larger value
-    /// repeats all four stages until the text stops changing. When the round
-    /// budget is spent, one non-recording confirmation pass checks for further
-    /// edits.
+    /// repeats all four stages until a round makes no changing edits
+    /// (cancelling edits across or within stages do not count as converged).
+    /// When the round budget is spent, one non-recording confirmation pass
+    /// checks for further edits.
     pub max_rounds: usize,
 }
 
@@ -3161,13 +3163,26 @@ impl Default for CompiledRedactorOptions {
 
 /// What one convergence round's splice is allowed to do.
 #[derive(Clone, Copy)]
-struct RoundCaps<'a> {
+enum RoundCaps<'a> {
     /// The first round keeps every resolved span, exactly as one pass always
-    /// did. Later rounds keep only the spans whose replacement changes bytes.
-    record_all: bool,
-    /// The multi-round growth ceiling; `None` in the first round, before any
-    /// later round could have expanded the text.
-    ceiling: Option<&'a GrowthCeiling>,
+    /// did, with no multi-round growth ceiling.
+    Initial,
+    /// Later rounds keep only the spans whose replacement changes bytes and
+    /// enforce the multi-round growth ceiling before every append.
+    Later(&'a GrowthCeiling),
+}
+
+impl<'a> RoundCaps<'a> {
+    fn record_all(self) -> bool {
+        matches!(self, Self::Initial)
+    }
+
+    fn ceiling(self) -> Option<&'a GrowthCeiling> {
+        match self {
+            Self::Initial => None,
+            Self::Later(ceiling) => Some(ceiling),
+        }
+    }
 }
 
 /// The multi-round growth ceiling: `max(8N, 64 KiB, 2 * L0)` for `N` input
@@ -3614,9 +3629,9 @@ impl CompiledRedactor {
         })
     }
 
-    /// Run the staged pipeline over `text` until it stops changing, returning
-    /// the stitched text and, when `COLLECT`, every resolved span mapped back
-    /// to INPUT byte coordinates (with its rule index).
+    /// Run the staged pipeline over `text` until a round makes no changing
+    /// edits, returning the stitched text and, when `COLLECT`, every resolved
+    /// span mapped back to INPUT byte coordinates (with its rule index).
     ///
     /// `COLLECT = false` is [`Self::scrub`], which needs only the text: its
     /// provenance walk and span buffer are monomorphized away rather than
@@ -3637,11 +3652,8 @@ impl CompiledRedactor {
             return Ok((Cow::Borrowed(text), Vec::new()));
         }
         let mut ledger = RoundLedger::new::<COLLECT>(text.len());
-        let first = RoundCaps {
-            record_all: true,
-            ceiling: None,
-        };
-        let Some((out, round_changed)) = self.raw_round(text, first, &mut ledger)? else {
+        let Some((out, round_changed)) = self.raw_round(text, RoundCaps::Initial, &mut ledger)?
+        else {
             return Ok((Cow::Borrowed(text), ledger.into_spans()));
         };
         let mut current: Cow<'a, str> = Cow::Owned(out);
@@ -3649,10 +3661,7 @@ impl CompiledRedactor {
             // Only a round that changed bytes can grow the text, so the
             // ceiling is derived here rather than on the single-pass path.
             let ceiling = GrowthCeiling::new(text.len(), current.len())?;
-            let caps = RoundCaps {
-                record_all: false,
-                ceiling: Some(&ceiling),
-            };
+            let caps = RoundCaps::Later(&ceiling);
             let mut changed_rounds = 1usize;
             loop {
                 if changed_rounds >= self.max_rounds {
@@ -3684,7 +3693,7 @@ impl CompiledRedactor {
     /// Net equality at the round boundary does not clear the change flag when
     /// one stage undid another stage's edit.
     ///
-    /// The first round (`caps.record_all`) is exactly the single pass: every
+    /// The first round (`caps.record_all()`) is exactly the single pass: every
     /// resolved span is rendered, recorded, and charged, so the accounting and
     /// the recorded spans match the release that had no rounds at all. Later
     /// rounds keep only the spans whose replacement changes bytes, so a
@@ -3736,10 +3745,11 @@ impl CompiledRedactor {
             let resolved = resolve(candidates, &self.rules);
             confirm_unchanged(
                 text,
+                &self.rules,
                 &resolved,
+                stage,
                 rounds,
                 ceiling,
-                |span| rendered_span_len(&self.rules, span),
                 |span, out| self.render(span, text, out),
             )?;
         }
@@ -3910,9 +3920,9 @@ impl CompiledRedactor {
         }
     }
 
-    /// Run the folded stages over `text` until it stops changing, returning
-    /// the stitched result and, when `COLLECT`, every resolved span mapped
-    /// back to INPUT byte coordinates.
+    /// Run the folded stages over `text` until a round makes no changing edits,
+    /// returning the stitched result and, when `COLLECT`, every resolved span
+    /// mapped back to INPUT byte coordinates.
     ///
     /// `COLLECT = false` is [`Self::scrub_folded_masked`], which needs only
     /// the text: its provenance walk and span buffer are monomorphized away
@@ -3952,21 +3962,14 @@ impl CompiledRedactor {
             return Ok((Cow::Borrowed(text), Vec::new()));
         }
         let mut ledger = RoundLedger::new::<COLLECT>(text.len());
-        let first = RoundCaps {
-            record_all: true,
-            ceiling: None,
-        };
         let Some((mut out, mut next_mask, round_changed)) =
-            self.folded_round(text, fold, mask, first, fold_args, &mut ledger)?
+            self.folded_round(text, fold, mask, RoundCaps::Initial, fold_args, &mut ledger)?
         else {
             return Ok((Cow::Borrowed(text), ledger.into_spans()));
         };
         if self.max_rounds > 1 && round_changed {
             let ceiling = GrowthCeiling::new(text.len(), out.len())?;
-            let caps = RoundCaps {
-                record_all: false,
-                ceiling: Some(&ceiling),
-            };
+            let caps = RoundCaps::Later(&ceiling);
             let mut changed_rounds = 1usize;
             loop {
                 // The next round folds the previous round's output with the
@@ -4051,10 +4054,11 @@ impl CompiledRedactor {
             let resolved = resolve(surviving, &self.rules);
             confirm_unchanged(
                 text,
+                &self.rules,
                 &resolved,
+                stage,
                 rounds,
                 ceiling,
-                |span| rendered_span_len(&self.rules, span),
                 |span, out| self.render(span, text, out),
             )?;
         }
@@ -4339,8 +4343,8 @@ impl CompiledRedactor {
     /// rule actually matched. An exemption runs first, so an exempt match is
     /// reported as `Skip` rather than left open by a validator rejection
     /// (`Drop`); the enumeration then decides whether `Skip` spends a region
-    /// (`segment`/`kv`) or only that candidate
-    /// (`prefix`/`context`/`literals`/`url`).
+    /// (`segment`/`kv`, and `url` always advances past its whole token) or only
+    /// that candidate (`prefix`/`context`/`literals`).
     ///
     /// `map` projects a lane candidate into `text`'s coordinates. The filter
     /// calls it only for an allowlist check or a `url` rule's host exemption.
@@ -4548,13 +4552,15 @@ impl CompiledRedactor {
         ledger: &mut RoundLedger,
     ) -> Result<Option<StageSplice>> {
         let collect = ledger.collects_trail();
-        if caps.record_all {
+        let record_all = caps.record_all();
+        let ceiling = caps.ceiling();
+        if record_all {
             // The first round keeps every resolved span, so its whole stage
             // charge is known before the output allocation, as it was in the
             // single-pass engine.
             ledger.charge(self, resolved.len())?;
         }
-        let mut out = String::with_capacity(if caps.record_all { text.len() } else { 0 });
+        let mut out = String::with_capacity(if record_all { text.len() } else { 0 });
         let mut edits: Vec<Resolved> = Vec::new();
         let mut lengths: Vec<usize> = if collect {
             Vec::with_capacity(resolved.len())
@@ -4570,11 +4576,11 @@ impl CompiledRedactor {
         for span in resolved {
             let rendered_start;
             let window;
-            if caps.record_all && self.max_rounds == 1 {
+            if record_all && self.max_rounds == 1 {
                 // Keep the single-pass path's direct render and allocation
                 // shape. Multi-round scans render through scratch below so
                 // they can detect edits that cancel within one stage.
-                push_stage_slice(&mut out, &text[cursor..span.start], caps.ceiling)?;
+                push_stage_slice(&mut out, &text[cursor..span.start], ceiling)?;
                 rendered_start = out.len();
                 window = self.render(span, text, &mut out);
             } else {
@@ -4585,20 +4591,20 @@ impl CompiledRedactor {
                     .saturating_add(span.start - cursor)
                     .saturating_add(rendered_len);
                 let mut charged = false;
-                if !caps.record_all && rendered_len != source_len {
+                if !record_all && rendered_len != source_len {
                     // Different lengths prove a changing edit, so preserve the
                     // span budget's precedence before checking growth. The
                     // length check itself allocates nothing.
                     ledger.charge(self, 1)?;
                     charged = true;
-                    if let Some(ceiling) = caps.ceiling {
+                    if let Some(ceiling) = ceiling {
                         ceiling.check(projected_len)?;
                     }
                 }
                 scratch.clear();
                 window = self.render(span, text, &mut scratch);
                 let differs = scratch.as_bytes() != &text.as_bytes()[span.start..span.end];
-                if !caps.record_all {
+                if !record_all {
                     if !differs {
                         continue;
                     }
@@ -4607,15 +4613,15 @@ impl CompiledRedactor {
                         // span, so rendering cannot run away. Charge and check
                         // only now that the bytes prove a real edit.
                         ledger.charge(self, 1)?;
-                        if let Some(ceiling) = caps.ceiling {
+                        if let Some(ceiling) = ceiling {
                             ceiling.check(projected_len)?;
                         }
                     }
                 }
                 changed |= differs;
-                push_stage_slice(&mut out, &text[cursor..span.start], caps.ceiling)?;
+                push_stage_slice(&mut out, &text[cursor..span.start], ceiling)?;
                 rendered_start = out.len();
-                push_stage_slice(&mut out, &scratch, caps.ceiling)?;
+                push_stage_slice(&mut out, &scratch, ceiling)?;
             }
             if !mask.is_empty() {
                 replaced_windows.push(window);
@@ -4627,7 +4633,7 @@ impl CompiledRedactor {
             if collect {
                 // Round zero already has the complete resolved slice. Only a
                 // later round needs a separate buffer for its changing edits.
-                if !caps.record_all {
+                if !record_all {
                     edits.push(*span);
                 }
                 lengths.push(out.len() - rendered_start);
@@ -4636,23 +4642,16 @@ impl CompiledRedactor {
             cursor = span.end;
         }
         if kept == 0 {
-            debug_assert!(
-                !caps.record_all,
-                "the first round keeps every resolved span"
-            );
+            debug_assert!(!record_all, "the first round keeps every resolved span");
             return Ok(None);
         }
-        push_stage_slice(&mut out, &text[cursor..], caps.ceiling)?;
+        push_stage_slice(&mut out, &text[cursor..], ceiling)?;
         let carried = if mask.is_empty() {
             Vec::new()
         } else {
             carried_mask(text, &replaced_windows, &replacement_chars, mask)
         };
-        ledger.record_stage(
-            kept,
-            if caps.record_all { resolved } else { &edits },
-            &lengths,
-        );
+        ledger.record_stage(kept, if record_all { resolved } else { &edits }, &lengths);
         Ok(Some(StageSplice {
             text: out,
             mask: carried,
@@ -4786,28 +4785,34 @@ fn push_stage_slice(out: &mut String, chunk: &str, ceiling: Option<&GrowthCeilin
 /// into one reused scratch buffer bounded by the source span.
 fn confirm_unchanged(
     text: &str,
+    rules: &[CompiledRule],
     resolved: &[Resolved],
+    stage: u8,
     rounds: usize,
     ceiling: &GrowthCeiling,
-    mut rendered_len: impl FnMut(&Resolved) -> usize,
     mut render: impl FnMut(&Resolved, &mut String) -> (usize, usize),
 ) -> Result<()> {
     let mut scratch = String::new();
     for span in resolved {
         let source_len = span.end - span.start;
-        let replacement_len = rendered_len(span);
+        let replacement_len = rendered_span_len(rules, span);
+        let rule_name = rules[span.winner.rule].name.as_str();
         if replacement_len != source_len {
             ceiling.check(
                 text.len()
                     .saturating_sub(source_len)
                     .saturating_add(replacement_len),
             )?;
-            return Err(RedactorError::round_limit_exceeded(rounds));
+            return Err(RedactorError::round_limit_exceeded(
+                rounds, rule_name, stage,
+            ));
         }
         scratch.clear();
         render(span, &mut scratch);
         if scratch.as_bytes() != &text.as_bytes()[span.start..span.end] {
-            return Err(RedactorError::round_limit_exceeded(rounds));
+            return Err(RedactorError::round_limit_exceeded(
+                rounds, rule_name, stage,
+            ));
         }
     }
     Ok(())
@@ -4832,7 +4837,7 @@ fn render_window(rule: &CompiledRule, span: &Resolved) -> (usize, usize) {
             // KV's Drop deliberately removes the whole pair; a context Drop
             // still honours its independent value/full target.
             Replace::Drop => rule.replace_capture && matches!(rule.kind, RuleKind::Context { .. }),
-            _ => rule.replace_capture,
+            Replace::Literal(_) | Replace::Template(_) | Replace::Token(_) => rule.replace_capture,
         };
     match winner.cap {
         Some(cap) if targets_capture => cap,
@@ -8786,18 +8791,13 @@ mod tests {
     fn url_host_exemptions_refuse_percent_encoded_authorities() {
         let redactor = compile(vec![url_rule("link", &["https"], &["docs.example.com"])]);
         for (text, expected) in [
-            (
-                "https://docs.example.com%2eevil.test/x",
-                "***%2eevil.test/x",
-            ),
-            (
-                "https://docs.example.com.%2eevil.test/x",
-                "***.%2eevil.test/x",
-            ),
+            ("https://docs.example.com%2eevil.test/x", "***"),
+            ("https://docs.example.com.%2eevil.test/x", "***"),
             (
                 "https://docs.example.com:80%2fevil.test/x",
                 "***%2fevil.test/x",
             ),
+            ("https://docs.example.com:/path?token=SECRET123", "***"),
         ] {
             assert_eq!(scrub(&redactor, text), expected, "{text:?}");
             assert!(redactor.contains(text).expect("runs"), "{text:?}");
@@ -11028,6 +11028,71 @@ mod tests {
                 ]
             },
             &growth,
+        );
+    }
+
+    #[test]
+    fn round_limit_message_names_rule_and_stage_without_leaking_input() {
+        let secret = "sk-live-SUPERSECRET987654";
+        // Equal-length ping-pong across stages 1 and 2: stage 1 fires first in
+        // the confirmation pass and never echoes the matched secret bytes.
+        let mut forward = rule(
+            "token_forward",
+            RuleSpecKind::Literals {
+                literals: vec![secret.to_owned()],
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+            },
+        );
+        forward.stage = 1;
+        forward.replace = Some(Replace::Literal("sk-live-ALTSECRET00000000".to_owned()));
+        let mut back = rule(
+            "token_back",
+            RuleSpecKind::Literals {
+                literals: vec!["sk-live-ALTSECRET00000000".to_owned()],
+                case_insensitive: false,
+                left: Boundary::None,
+                right: Boundary::None,
+            },
+        );
+        back.stage = 2;
+        back.replace = Some(Replace::Literal(secret.to_owned()));
+        let redactor = with_rounds(vec![forward, back], 2);
+
+        for error in [
+            redactor.scrub(secret).expect_err("raw refuses"),
+            redactor
+                .scrub_folded(secret, fold_impl::Mode::AsciiPrintable, false, None)
+                .expect_err("folded refuses"),
+        ] {
+            assert_eq!(error.kind(), RedactorErrorKind::RoundLimitExceeded);
+            assert_eq!(
+                error.message(),
+                "max_rounds exceeded: still changing after 2 rounds (rule \"token_forward\" in stage 1)"
+            );
+            assert!(
+                !error.message().contains("SUPERSECRET") && !error.message().contains("ALTSECRET"),
+                "round-limit message must never echo matched bytes: {}",
+                error.message()
+            );
+        }
+
+        // Length-changing confirmation failure also names the offending rule
+        // and stage without including matched input bytes.
+        let mut grow = rewrite("grow_loop", 2, "SECRET", "SECRETSECRET");
+        grow.stage = 2;
+        let growing = with_rounds(vec![grow], 2);
+        let error = growing.scrub(secret).expect_err("length-changing refuses");
+        assert_eq!(error.kind(), RedactorErrorKind::RoundLimitExceeded);
+        assert_eq!(
+            error.message(),
+            "max_rounds exceeded: still changing after 2 rounds (rule \"grow_loop\" in stage 2)"
+        );
+        assert!(
+            !error.message().contains("SECRET") && !error.message().contains("sk-live"),
+            "round-limit message must never echo matched bytes: {}",
+            error.message()
         );
     }
 

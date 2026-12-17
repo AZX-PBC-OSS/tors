@@ -768,7 +768,8 @@ the fold reveals. Each lane validates the bytes it scanned, so a rule behind a
 checksum fires on the rejoined folded capture, while an allowlist is still
 judged on the original span. The folded allowlist exemption is per lane: for
 `segment` and `kv` rules an exempt region skips what is nested inside it within
-the folded lane, while for `builtin`, `prefix`, `context`, `literals`, and `url` rules an allowlist
+the folded lane, for `url` rules an exemption skips the whole matched URL token
+(including any embedded URL), and for `builtin`, `prefix`, `context`, and `literals` rules an allowlist
 match skips only that candidate and leaves nested candidates of the same rule independently judged and enumerable. A
 folded exemption never suppresses a match the raw scan found on its own. `containsFolded(text,
 mode?, maxChars?, foldFullstop?)` is the same detection without the splice: it
@@ -788,7 +789,13 @@ between surfaces).
 query, and fragment, as one span. The scanner is a linear `memmem("://")`
 walk with no regex in it: it honors JSON escapes and balanced brackets, keeps
 a direct `#fragment`, fails closed on a stray `%`, strips trailing sentence
-punctuation, and stops at the first non-ASCII scalar. `schemes` selects the
+punctuation, and stops at the first non-ASCII scalar. Because the scanner is
+RFC 3986 ASCII-only, an unescaped non-ASCII IRI such as
+`https://de.example/wiki/München?token=SECRET123` truncates before `ü` and
+leaves any trailing `?query` or `#fragment` unredacted; to cover non-ASCII
+IRIs, scan with `scrubFolded(..., "ascii_printable")`, percent-encode IRIs per
+RFC 3986 before scanning, or pair `Rule.url` with `Rule.kv` or secret rules for
+query parameters. `schemes` selects the
 accepted schemes (`1..=32` spellings of at most 64 ASCII bytes each, matched
 case-insensitively; absent means `["http", "https"]`, and an explicit `null`
 is refused rather than read as that default). A URL has no capture and no
@@ -803,8 +810,8 @@ wildcard matching one or more subdomain labels and never the bare domain.
 The security boundaries are fixed: a URL carrying userinfo is never exempt,
 a folded scan judges the host on the original text (an invisible character
 cannot borrow an exemption), a percent-encoded or otherwise non-canonical
-host fails closed, and an exemption covers the whole matched token, embedded
-URLs included.
+host or an empty RFC 3986 port fails closed, and an exemption covers the whole
+matched token, embedded URLs included.
 
 ```ts
 import { CompiledRedactor } from "@azx-pbc/tors";
@@ -883,9 +890,9 @@ try {
 }
 ```
 
-The portable document carries these options as `max_input_chars`,
-`on_limit_exceeded`, and `overflow_replacement`, so `fromJson` compiles a
-Python service's spec with its limits intact:
+The portable document carries these options as `max_spans`, `max_input_chars`,
+`max_rounds`, `on_limit_exceeded`, and `overflow_replacement`, so `fromJson`
+compiles a Python service's spec with its limits intact:
 
 ```ts
 import { CompiledRedactor } from "@azx-pbc/tors";
@@ -907,15 +914,17 @@ portable.free();
 `fromRules` takes one more budget, `maxRounds` (portable `"max_rounds"`):
 how many value-changing rounds one scan may run, `1..=32`, defaulting to `1`
 (the single pass every earlier release shipped, with no confirmation pass and
-no overhead). A larger budget repeats the stages over the previous round's
-output until the text stops changing, so a redaction that exposes a later
-match converges inside one call. On later rounds, an edit whose replacement
-reproduces its source bytes charges nothing, so a rule re-firing on its own
-`***` cannot exhaust the budget by itself. A round with no changing edits
-stops the scan early without paying the remaining rounds. When the text is
-still changing after `maxRounds` value-changing rounds, one final
+no growth-ceiling check). A larger budget repeats the stages over the previous
+round's output until a round makes no changing edits (cancelling edits across
+or within stages do not count as converged), so a redaction that exposes a
+later match converges inside one call. On later rounds, an edit whose
+replacement reproduces its source bytes charges nothing, so a rule re-firing on
+its own `***` cannot exhaust the budget by itself. A round with no changing
+edits stops the scan early without paying the remaining rounds. When the text
+is still changing after `maxRounds` value-changing rounds, one final
 non-recording confirmation pass runs, and a scan that would
-still change the text throws `round_limit_exceeded` instead of returning a
+still change the text throws `round_limit_exceeded` (naming the rule and stage
+still firing without including matched input bytes) instead of returning a
 partly redacted answer. A later round's expansion is also capped at
 `max(8 * inputBytes, 65536, 2 * firstRoundOutputBytes)`, refused with the same
 code before the bytes are copied. Both refusals route through
@@ -926,7 +935,8 @@ answers (`contains`, `containsFolded`, `matchedLabels`, `matchedLabelsFolded`,
 and the unresolved `findSpans`/`findSpansFolded` with `resolveOverlaps: false`)
 keep reporting on the original input's coordinates, and `maxInputChars` bounds
 the input only,
-never a later round's intermediate or final output.
+never a later round's intermediate or final output (a folded scan's `maxChars`
+cap is separate and still applies on every refold).
 
 ```ts
 import { CompiledRedactor } from "@azx-pbc/tors";
@@ -955,7 +965,7 @@ const doubler = CompiledRedactor.fromRules(
 try {
   doubler.scrub("a"); // throws round_limit_exceeded
 } catch (error) {
-  // TorsError: max_rounds exceeded: still changing after 2 rounds
+  // TorsError: max_rounds exceeded: still changing after 2 rounds (rule "double" in stage 0)
 } finally {
   doubler.free();
 }

@@ -128,15 +128,16 @@ because a report cannot be fabricated from a scan that did not converge.
 Single-input inspections (`contains`, `matched_labels`, and unresolved span
 reports) never run later rounds.
 A partly redacted result is therefore never returned as if it were clean;
-the caller sees the error, names the rule interaction that caused it, and
-can raise `max_rounds` deliberately.
+the error identifies the rule and stage still firing at the limit without
+including matched input bytes so the caller can inspect the rule interaction
+or raise `max_rounds` deliberately.
 
 The `url` rule's `allow_hosts` field carries its own disclosed boundaries.
 The rule matches a whole RFC 3986 ASCII URL token (scheme through path,
 query, and fragment) by a linear, regex-free scan, and `allow_hosts` (an
 exact hostname, an IPv4/IPv6 address, or a `*.domain` wildcard matching one
 or more subdomain labels but never the bare domain) keeps a matching host's
-tokens in the clear. Four security boundaries are fixed:
+tokens in the clear. Five security boundaries are fixed:
 
 - A URL carrying `userinfo@` is never exempt, even on an allowlisted host,
   so credentials cannot ride an allowlisted host.
@@ -145,15 +146,24 @@ tokens in the clear. Four security boundaries are fixed:
   invisible character the fold would splice into the host name cannot borrow
   an exemption (`docs.exa\u200bmple.com` does not match
   `docs.example.com`).
-- A non-canonical or percent-encoded host fails closed: a `%2e` lookalike
-  or repeated trailing-dot spelling is redacted rather than matched against
-  the list.
+- A non-canonical or percent-encoded host, or an empty RFC 3986 port before
+  `/`, `?`, or `#`, fails closed: a `%2e` lookalike, sub-delim host, empty
+  port, or repeated trailing-dot spelling redacts the whole URL token rather
+  than matching against `allow_hosts`.
 - Matching is leftmost non-overlapping on the whole URL token, so allowing an
   outer URL's host exempts the entire matched token, including a second URL
   embedded in its query string (`https://metrics.example.com/r?next=https://secret.test/x`
   stays in the clear in full when `metrics.example.com` is allowlisted, and
   is redacted in full otherwise). Allowlist an outer URL only when its whole
   token, embedded URLs included, is safe to expose.
+- Unescaped non-ASCII IRIs: the scanner is RFC 3986 ASCII-only and stops at
+  the first non-ASCII scalar, so an unescaped IRI such as
+  `https://de.example/wiki/München?token=SECRET123` truncates before `ü` and
+  leaves any trailing `?query` or `#fragment` unredacted. To cover non-ASCII
+  IRIs, scan with `scrub_folded(..., mode="ascii_printable")` (so non-ASCII
+  scalars are dropped for detection and the full span maps back onto the
+  original text), percent-encode IRIs per RFC 3986 before logging, or pair
+  `Rule.url` with `Rule.kv` or secret rules for query parameters.
 
 Behaviour those entries document is expected, not a vulnerability;
 under-redaction outside them is in scope.

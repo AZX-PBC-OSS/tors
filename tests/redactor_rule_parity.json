@@ -1564,6 +1564,16 @@
       "runtime_error": "round_limit_exceeded"
     },
     {
+      "name": "max-rounds-cancelling-stage-edits-do-not-converge",
+      "rules": [
+        {"kind": "literals", "name": "forward", "stage": 0, "literals": ["a"], "replace": "b"},
+        {"kind": "literals", "name": "back", "stage": 1, "literals": ["b"], "replace": "a"}
+      ],
+      "text": "a",
+      "max_rounds": 2,
+      "runtime_error": "round_limit_exceeded"
+    },
+    {
       "name": "max-rounds-redact-answers-a-non-converging-scan",
       "rules": [
         {"kind": "literals", "name": "double", "stage": 0, "literals": ["a"], "replace": "aa"}
@@ -1757,9 +1767,69 @@
         {"kind": "url", "name": "link", "allow_hosts": ["example.com"]}
       ],
       "text": "see https://ex%61mple.com/x now",
-      "scrub": "see ***%61mple.com/x now",
+      "scrub": "see *** now",
       "spans": [
-        {"start": 4, "end": 14, "rule": "link", "label": "link"}
+        {"start": 4, "end": 27, "rule": "link", "label": "link"}
+      ],
+      "report_counts": {"link": 1}
+    },
+    {
+      "name": "url-redacts-leading-percent-host-with-query-secret",
+      "rules": [
+        {"kind": "url", "name": "link", "allow_hosts": ["example.com"]}
+      ],
+      "text": "https://%65xample.com/?token=SECRET123",
+      "scrub": "***",
+      "spans": [
+        {"start": 0, "end": 38, "rule": "link", "label": "link"}
+      ],
+      "report_counts": {"link": 1}
+    },
+    {
+      "name": "url-redacts-credentialed-percent-encoded-host",
+      "rules": [
+        {"kind": "url", "name": "link", "allow_hosts": ["example.com"]}
+      ],
+      "text": "https://admin:hunter2@%65xample.com/x",
+      "scrub": "***",
+      "spans": [
+        {"start": 0, "end": 37, "rule": "link", "label": "link"}
+      ],
+      "report_counts": {"link": 1}
+    },
+    {
+      "name": "url-redacts-subdelim-host-with-query-secret",
+      "rules": [
+        {"kind": "url", "name": "link", "allow_hosts": ["example.test"]}
+      ],
+      "text": "https://example.test$/?token=SECRET123",
+      "scrub": "***",
+      "spans": [
+        {"start": 0, "end": 38, "rule": "link", "label": "link"}
+      ],
+      "report_counts": {"link": 1}
+    },
+    {
+      "name": "url-redacts-empty-port-with-query-secret-and-refuses-allow-hosts",
+      "rules": [
+        {"kind": "url", "name": "link", "allow_hosts": ["example.com"]}
+      ],
+      "text": "https://example.com:/path?token=SECRET123",
+      "scrub": "***",
+      "spans": [
+        {"start": 0, "end": 41, "rule": "link", "label": "link"}
+      ],
+      "report_counts": {"link": 1}
+    },
+    {
+      "name": "url-preserves-kv-delimiter-framing",
+      "rules": [
+        {"kind": "url", "name": "link"}
+      ],
+      "text": "url=https://example.com&status=500",
+      "scrub": "url=***&status=500",
+      "spans": [
+        {"start": 4, "end": 23, "rule": "link", "label": "link"}
       ],
       "report_counts": {"link": 1}
     },

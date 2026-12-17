@@ -2832,10 +2832,8 @@ def test_url_allow_hosts_exempts_only_the_named_hosts() -> None:
         "see https://admin:hunter2@docs.example.com/ now",
     ]:
         assert redactor.scrub(redacted) == "see *** now", redacted
-    # A percent-encoded host cannot borrow the allowlisted prefix.
-    assert redactor.scrub("see https://docs.example.com%2eevil.test/x now") == (
-        "see ***%2eevil.test/x now"
-    )
+    # A percent-encoded host cannot borrow the allowlisted prefix and redacts whole.
+    assert redactor.scrub("see https://docs.example.com%2eevil.test/x now") == "see *** now"
 
 
 def test_url_allow_hosts_refuses_noncanonical_trailing_dots_at_token_end() -> None:
@@ -2869,18 +2867,24 @@ def test_url_allow_hosts_does_not_exempt_a_prefix_of_a_noncanonical_authority() 
     redactor = tors.CompiledRedactor(
         [tors.Rule.url("link", allow_hosts=["docs.example.com"])]
     )
-    text = "https://docs.example.com!evil.test/secret"
-
-    assert redactor.scrub(text) == "***!evil.test/secret"
-    assert redactor.contains(text) is True
+    for noncanonical in (
+        "https://docs.example.com!evil.test/secret",
+        "https://docs.example.com!/secret",
+        "https://docs.example.com!:8080/secret",
+        "https://docs.example.com:/path?token=SECRET123",
+    ):
+        assert redactor.scrub(noncanonical) == "***", noncanonical
+        assert redactor.contains(noncanonical) is True, noncanonical
 
     for honest in (
         "https://docs.example.com, then",
         "(https://docs.example.com)",
         "https://docs.example.com!",
+        "https://docs.example.com!!",
+        "(https://docs.example.com!)",
     ):
-        assert redactor.scrub(honest) == honest
-        assert redactor.contains(honest) is False
+        assert redactor.scrub(honest) == honest, honest
+        assert redactor.contains(honest) is False, honest
 
 
 def test_url_allow_hosts_is_judged_on_the_original_lane_in_a_folded_scan() -> None:
@@ -3714,9 +3718,29 @@ def test_one_round_is_the_single_pass_every_earlier_release_shipped() -> None:
 
 def test_a_rule_that_keeps_matching_its_own_output_refuses_at_two_rounds() -> None:
     redactor = tors.CompiledRedactor([_rewrite("double", 0, "a", "aa")], max_rounds=2)
-    with pytest.raises(ValueError, match="max_rounds") as refused:
+    with pytest.raises(
+        ValueError,
+        match=r'max_rounds exceeded: still changing after 2 rounds \(rule "double" in stage 0\)',
+    ) as refused:
         redactor.scrub("a")
     assert getattr(refused.value, "kind", None) == "round_limit_exceeded"
+
+    # The round-limit diagnostic names the offending rule and stage without
+    # echoing matched input bytes.
+    secret = "SECRET_TOKEN_987654"
+    secret_loop = tors.CompiledRedactor(
+        [_rewrite("secret_loop", 1, secret, secret + secret)], max_rounds=2
+    )
+    with pytest.raises(
+        ValueError,
+        match=(
+            r'max_rounds exceeded: still changing after 2 rounds '
+            r'\(rule "secret_loop" in stage 1\)'
+        ),
+    ) as secret_refused:
+        secret_loop.scrub(secret)
+    assert getattr(secret_refused.value, "kind", None) == "round_limit_exceeded"
+    assert secret not in str(secret_refused.value)
 
 
 def test_a_second_round_converges_a_two_link_cascade() -> None:

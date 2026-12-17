@@ -1487,7 +1487,10 @@ class TestCompiledRedactorExamples:
             {"kind": "literals", "name": "double", "literals": ["a"], "replace": "aa"}
         ]
         doubler = tors.CompiledRedactor(doubler_specs, max_rounds=2)
-        with pytest.raises(ValueError, match="still changing after 2 rounds") as refused:
+        with pytest.raises(
+            ValueError,
+            match=r'still changing after 2 rounds \(rule "double" in stage 0\)',
+        ) as refused:
             doubler.scrub("a")
         assert refused.value.kind == "round_limit_exceeded"
         redacting = tors.CompiledRedactor(

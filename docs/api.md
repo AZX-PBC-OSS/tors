@@ -4541,7 +4541,8 @@ does not re-scan its own output. Each `log:*` builtin scans that pass's input
 independently and `CompiledRedactor` unions overlapping spans in one pass, and
 a `log:`/`secret:`/`pii:` preset does the same for its whole family as ONE
 rule. A larger `max_rounds` repeats the four stages over the previous round's
-output until the text stops changing, so a redaction that exposes a later
+output until a round makes no changing edits (cancelling edits across or within
+stages do not count as converged), so a redaction that exposes a later
 match converges inside one call; a scan still changing after the last round
 raises `ValueError` carrying `.kind == "round_limit_exceeded"`.
 `scrub_log_text` applies rules in canonical ordered passes over each pass's
@@ -4568,7 +4569,8 @@ remaining rounds. When the text is still changing after `max_rounds`
 value-changing rounds, one final non-recording confirmation pass runs, and if
 it too would change the text the
 scan fails closed with `ValueError` carrying
-`.kind == "round_limit_exceeded"`: a partly redacted answer is never
+`.kind == "round_limit_exceeded"`, naming the rule and stage still firing
+without including matched input bytes: a partly redacted answer is never
 returned. A later round's expansion is also bounded by a pre-allocation
 growth ceiling, `max(8 * input_bytes, 65536, 2 * first_round_output_bytes)`,
 enforced with checked arithmetic before every later round's splice append, so
@@ -4584,7 +4586,8 @@ single-input methods (`contains`, `contains_folded`, `matched_labels`,
 `find_spans_folded` with `resolve_overlaps=False`) keep reporting on the
 original input's coordinates: they inspect the argument, not any later
 round's output. `max_input_chars` bounds the input only; intermediate and
-final outputs of later rounds are never re-checked against it.
+final outputs of later rounds are never re-checked against it, though a
+folded scan's `max_chars` cap still applies on every refold.
 
 ```python
 import tors
@@ -4606,7 +4609,7 @@ doubler_rules = [
 ]
 doubler = tors.CompiledRedactor(doubler_rules, max_rounds=2)
 doubler.scrub("a")
-# ValueError: max_rounds exceeded: still changing after 2 rounds
+# ValueError: max_rounds exceeded: still changing after 2 rounds (rule "double" in stage 0)
 tors.CompiledRedactor(
     doubler_rules,
     max_rounds=2,
@@ -4678,8 +4681,11 @@ deliberate. For `segment` and `kv` rules, an **exempt** match declares a
 *region* safe, so its whole span is skipped and nothing nested inside it is
 re-examined: `allow_prefixes=["/v1/"]` on a path rule exempts `/v1/file.py`
 entirely rather than redacting the `/file.py` inside it. For `builtin`, `prefix`,
-`context`, `literals`, and `url` rules, an allowlist match skips only that candidate,
+`context`, and `literals` rules, an allowlist match skips only that candidate,
 so nested candidates of the same rule remain independently judged and enumerable.
+For `url` rules, matching is leftmost non-overlapping on the whole URL token, so
+exempting an outer URL (via `allow_hosts`, `allow_exact`, or `allow_prefixes`)
+skips the entire token, including any URL embedded in its query string.
 On `log:api_key_headers` and `log:auth_headers_strict`, `allow_exact` matches
 the whole candidate atomically, while `allow_prefixes` splits bare comma-OWS
 list elements only when a prefix matches the whole candidate from its start (a
@@ -4907,7 +4913,12 @@ with no regex anywhere in it. The token boundary is prose-aware: a `#fragment`
 joins the match directly, a stray `%` that is not a valid escape fails closed
 into the match, JSON escapes and balanced brackets are honored, trailing
 sentence punctuation is left behind, and the scan stops at the first non-ASCII
-scalar.
+scalar. Because the scanner is RFC 3986 ASCII-only, an unescaped non-ASCII IRI
+such as `https://de.example/wiki/München?token=SECRET123` truncates before `ü`
+and leaves any trailing `?query` or `#fragment` unredacted; to cover non-ASCII
+IRIs, scan with `scrub_folded(..., mode="ascii_printable")`, percent-encode
+IRIs per RFC 3986 before scanning, or pair `Rule.url` with `Rule.kv` or secret
+rules for query parameters.
 
 ```python
 import tors
@@ -4933,9 +4944,10 @@ the bare domain. Four boundaries are fixed and not configurable:
   `scrub_folded` evaluates `allow_hosts` against the original stage text, so
   an invisible character that the fold would splice into the host name cannot
   borrow an exemption.
-- **non-canonical hosts fail closed.** A percent-encoded or otherwise
-  non-canonical host spelling (a `%2e` lookalike or repeated trailing dot) is
-  not matched against the list; it is redacted like any other host.
+- **non-canonical hosts and empty ports fail closed.** A percent-encoded or
+  otherwise non-canonical ASCII host spelling (a `%2e` lookalike, sub-delim
+  host, or repeated trailing dot), or an empty RFC 3986 port before `/`, `?`,
+  or `#`, is not matched against the list; the whole URL token is redacted.
 - **an exemption covers the whole matched token.** Matching is leftmost
   non-overlapping on the whole URL token: allowing an outer URL's host keeps
   the entire token in the clear, including any second URL embedded in its
@@ -5390,11 +5402,11 @@ validator runs against the capture in the lane the candidate was found in
 (the folded capture for a folded-lane match, the raw capture for a raw-lane
 match), so a join the fold makes cannot defeat a checksum. Both run during
 enumeration, with the same consumption rules as a direct scan: an exempt
-`segment` or `kv` region is skipped whole, an allowlist hit on a `builtin`,
-`prefix`, `context`, `literals`, or `url` rule skips only that candidate so nested
-candidates of the same rule
-remain enumerable, and a validator-rejected match does not hide a valid
-overlapping match. The exemption is **per lane**: an exempt folded `segment`
+`segment` or `kv` region is skipped whole, an exempt `url` token is skipped
+whole (including any embedded URL), an allowlist hit on a `builtin`, `prefix`,
+`context`, or `literals` rule skips only that candidate so nested candidates of
+the same rule remain enumerable, and a validator-rejected match does not hide a
+valid overlapping match. The exemption is **per lane**: an exempt folded `segment`
 or `kv` region skips what is nested inside it within the folded lane, but it
 never suppresses a match the raw lane found independently, so a fold that
 fuses an exempt path with a live one cannot exempt the live one.

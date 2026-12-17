@@ -719,7 +719,8 @@ impl CompiledRedactor {
     /// scalar values one scan accepts, and `max_rounds` bounds how many
     /// value-changing passes may run over stages `0..=3`: `1` is the single
     /// pass every earlier release shipped, and a larger value repeats the
-    /// stages until the text stops changing. `on_limit_exceeded` selects what
+    /// stages until a round makes no changing edits (cancelling edits across or
+    /// within stages do not count as converged). `on_limit_exceeded` selects what
     /// a scan past a limit answers: `"throw"` refuses, `"redact"` answers
     /// fail-closed with `overflow_replacement` (default `"***"`, never
     /// derived from `default_replace`). A replacement configured under

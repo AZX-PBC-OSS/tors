@@ -493,8 +493,13 @@ names the hosts whose tokens stay in the clear: an exact hostname, an IPv4 or
 IPv6 address, or a `*.domain` wildcard matching one or more subdomain labels
 but never the bare domain. The boundaries are fixed: a URL carrying userinfo
 is never exempt, a folded scan judges the host on the original text, a
-percent-encoded host fails closed, and an exemption covers the whole matched
-token, embedded URLs included. `validator`, a `capture` field, and
+percent-encoded host or empty port fails closed, and an exemption covers the
+whole matched token, embedded URLs included. Because the scanner is RFC 3986
+ASCII-only, an unescaped non-ASCII IRI such as
+`https://de.example/wiki/München?token=SECRET123` stops before `ü` and leaves
+any trailing `?query` or `#fragment` unredacted; use
+`scrubFolded(..., "ascii_printable")`, RFC 3986 percent-encoding, or paired
+`Rule.kv`/secret rules to cover non-ASCII IRIs. `validator`, a `capture` field, and
 `Replace.maskCapture()` are refused on this kind at compile time; use
 `allowExact` for one reviewed credentialed URL.
 
@@ -574,7 +579,8 @@ callers need to distinguish overflow from a normal redaction.
 `fromRules` also takes `maxRounds` (portable `"max_rounds"`), the value-changing
 round budget, `1..=32` and defaulting to `1`, the single pass every earlier
 release shipped. A larger budget repeats the stages over the previous round's
-output until the text stops changing, so a redaction that exposes a later match
+output until a round makes no changing edits (cancelling edits across or within
+stages do not count as converged), so a redaction that exposes a later match
 converges inside one call. On later rounds, an edit that reproduces its
 source bytes charges nothing, and a round with no changing edits stops early.
 A scan still changing after the last round throws `round_limit_exceeded`

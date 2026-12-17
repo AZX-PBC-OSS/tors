@@ -481,7 +481,11 @@ function cascade(options) {
   );
 }
 
-/** Two rules that undo each other across stages, so no round is a fixed point. */
+/**
+ * Two rules that undo each other across stages: each round ends back at `"a"`,
+ * but convergence is per-edit (a round with cancelling stage edits still made
+ * changing edits and never counts as converged).
+ */
 function pingPong(options) {
   return CompiledRedactor.fromRules(
     [

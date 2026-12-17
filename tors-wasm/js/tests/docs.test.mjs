@@ -745,7 +745,7 @@ test("docs maxRounds examples match runtime behavior", () => {
     }),
     (doubler) => {
       const error = refused("round_limit_exceeded", () => doubler.scrub("a"));
-      assert.match(error.message, /still changing after 2 rounds/);
+      assert.match(error.message, /still changing after 2 rounds \(rule "double" in stage 0\)/);
     },
   );
 });

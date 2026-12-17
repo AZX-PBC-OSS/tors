@@ -1203,12 +1203,13 @@ class CompiledRedactor:
     character indices; printability-sensitive fold modes treat the neutralized
     surrogate as non-printable, while ``nfkc_invisible`` and
     ``nfkc_default_ignorable`` retain ordinary ``U+FFFD`` behavior).
-    ``max_rounds`` (default ``1``) bounds how many value-changing passes may
-    run over the four stages. One round is the single pass every earlier
-    release shipped; a larger value repeats the stages until the text stops
-    changing, which is what converges a chain of rules whose later stage feeds
-    an earlier one. A scan still changing after its last round raises
-    ``ValueError`` with ``.kind == "round_limit_exceeded"``. Later rounds
+    ``max_rounds`` (``1..=32``, default ``1``) bounds how many value-changing
+    passes may run over the four stages. One round is the single pass every
+    earlier release shipped; a larger value repeats the stages until a round
+    makes no changing edits (cancelling edits across or within stages do not
+    count as converged), which is what converges a chain of rules whose later
+    stage feeds an earlier one. A scan still changing after its last round
+    raises ``ValueError`` with ``.kind == "round_limit_exceeded"``. Later rounds
     ignore an edit whose replacement reproduces the source bytes, so a rule
     that re-matches its own output is reported and charged once. Later rounds
     are bounded by a growth ceiling rather than ``max_input_chars``, so a
@@ -1642,14 +1643,15 @@ class Rule:
         replace: str | Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """A whole RFC 3986 ASCII URL token whose scheme is in ``schemes``
-        (default ``("http", "https")``).
+        (``1..=32`` schemes of at most ``64`` ASCII bytes each; default
+        ``("http", "https")``).
 
-        ``allow_hosts`` names hosts whose whole URL tokens stay in the clear.
-        The exemption is security-sensitive: a URL carrying userinfo is never
-        exempt, and a folded scan judges the host on the original text. Omit a
-        list field to take its default; an explicit ``None`` is refused. A
-        whole URL defines no capture, so ``validator``, a ``capture`` field,
-        and ``Replace.mask_capture()`` are refused.
+        ``allow_hosts`` (``0..=128`` entries) names hosts whose whole URL
+        tokens stay in the clear. The exemption is security-sensitive: a URL
+        carrying userinfo is never exempt, and a folded scan judges the host on
+        the original text. Omit a list field to take its default; an explicit
+        ``None`` is refused. A whole URL defines no capture, so ``validator``,
+        a ``capture`` field, and ``Replace.mask_capture()`` are refused.
         """
         ...
 

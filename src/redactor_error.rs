@@ -91,11 +91,14 @@ impl RedactorError {
 
     /// The refusal for a text still changing after the compiled `max_rounds`:
     /// the scan could not prove the output reached a fixed point inside its
-    /// round budget.
-    pub(crate) fn round_limit_exceeded(rounds: usize) -> Self {
+    /// round budget. Names the rule and stage still firing at the limit without
+    /// including matched input bytes.
+    pub(crate) fn round_limit_exceeded(rounds: usize, rule: &str, stage: u8) -> Self {
         Self {
             kind: RedactorErrorKind::RoundLimitExceeded,
-            message: format!("max_rounds exceeded: still changing after {rounds} rounds"),
+            message: format!(
+                "max_rounds exceeded: still changing after {rounds} rounds (rule {rule:?} in stage {stage})"
+            ),
         }
     }
 
@@ -203,14 +206,17 @@ mod tests {
     #[test]
     fn every_round_refusal_is_a_limit_overflow() {
         for error in [
-            RedactorError::round_limit_exceeded(2),
+            RedactorError::round_limit_exceeded(2, "double", 0),
             RedactorError::growth_ceiling_exceeded(10, 20, 30),
             RedactorError::growth_ceiling_overflow(usize::MAX, 0),
         ] {
             assert_eq!(error.kind(), RedactorErrorKind::RoundLimitExceeded);
             assert!(error.is_limit_exceeded(), "{error} is a limit overflow");
         }
-        let error = RedactorError::round_limit_exceeded(3);
-        assert!(error.message().contains("3"), "{}", error.message());
+        let error = RedactorError::round_limit_exceeded(3, "expand", 1);
+        assert_eq!(
+            error.message(),
+            "max_rounds exceeded: still changing after 3 rounds (rule \"expand\" in stage 1)"
+        );
     }
 }
