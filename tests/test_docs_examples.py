@@ -93,6 +93,41 @@ class TestApiReferenceExamples:
         # The streaming spelling's worked row from the same section.
         assert list(tors.grapheme_bounds_iter("a\r\nb")) == [(0, 1), (1, 3), (3, 4)]
 
+    def test_word_bounds_filter_examples(self) -> None:
+        # docs/api.md's word_bounds section: the default contiguous partition
+        # plus the two filtered modes over the same text, pinned byte-exact.
+        # "non_whitespace" drops the space segment but keeps punctuation;
+        # "alphanumeric" keeps only the two words (the segmentation crate's
+        # own selection, not str.isalnum()).
+        text = "Hello, world!"
+        assert tors.word_bounds(text) == [(0, 5), (5, 6), (6, 7), (7, 12), (12, 13)]
+        assert tors.word_bounds(text, filter="non_whitespace") == [
+            (0, 5),
+            (5, 6),
+            (7, 12),
+            (12, 13),
+        ]
+        assert tors.word_bounds(text, filter="alphanumeric") == [(0, 5), (7, 12)]
+
+    def test_word_bounds_iter_filter_example(self) -> None:
+        # The streaming spelling's filtered row from the same section: the
+        # same sequence the list API returns for the same filter.
+        text = "Hello, world!"
+        expected = tors.word_bounds(text, filter="alphanumeric")
+        assert expected == [(0, 5), (7, 12)]
+        assert list(tors.word_bounds_iter(text, filter="alphanumeric")) == expected
+
+    def test_word_count_filter_examples(self) -> None:
+        # docs/api.md's word_count section: the count spelling tracks the
+        # same filter, pinned against the bounds list for every mode.
+        text = "Hello, world!"
+        assert tors.word_count(text) == 5
+        assert tors.word_count(text, filter="alphanumeric") == 2
+        for mode in ("all", "non_whitespace", "alphanumeric"):
+            assert tors.word_count(text, filter=mode) == len(
+                tors.word_bounds(text, filter=mode)
+            )
+
     def test_truncate_suffix_to_bounds_examples(self) -> None:
         assert tors.truncate_suffix_to_bounds("cats are cute", 9) == "are cute"
         assert (
@@ -151,7 +186,8 @@ class TestApiReferenceExamples:
             (6, 12),
             (12, 15),
         ]
-        spans = [(s, e) for s, e in tors.word_bounds(text) if text[s:e].strip()]
+        spans = tors.word_bounds(text, filter="non_whitespace")
+        assert spans == [(0, 3), (3, 4), (5, 8), (8, 9), (10, 15), (15, 16), (17, 21), (21, 22)]
         assert tors.chunk_to_offsets(text, spans, max_tokens=4, overlap=2) == [
             (0, 10),
             (5, 17),

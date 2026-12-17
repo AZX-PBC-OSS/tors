@@ -93,22 +93,29 @@ jobs:
         # compiles.
         run: cargo clippy --locked --all-targets --no-default-features --features full,python -- -D warnings
 
-      - name: Cargo clippy (full Rust library + documents feature)
+      - name: Cargo clippy (full Rust library + documents feature, renderer-free)
         # Third pass, in the documents configuration the payload wheel builds
         # (tors-core with `full` + `documents` on): the engine surface
         # (documents_impl/pdf_impl/gfm_strip_impl/msg_impl and its unit tests)
         # is code the configs above never compile.
         run: cargo clippy --locked --all-targets --no-default-features --features full,documents -- -D warnings
 
+      - name: Cargo clippy (full Rust library + documents feature + PDF render tests)
+        # The same surface with `pdf-render-tests`, the test-only feature that
+        # compiles pdf_oxide's renderer for the render-anchored pdf_impl
+        # oracles (Cargo.toml's feature comment); the shipped library code is
+        # identical with or without it.
+        run: cargo clippy --locked --all-targets --no-default-features --features full,documents,pdf-render-tests -- -D warnings
+
       - name: Cargo clippy (documents feature alone)
-        # Fourth pass, the configuration the MSRV job and a Rust consumer of
+        # Fifth pass, the configuration the MSRV job and a Rust consumer of
         # the engines alone build: `documents` without the base library. The
         # cfg-gated engine code is the same, but dead-code and unused-dep
         # lints differ once the base modules are gone.
         run: cargo clippy --locked --all-targets --no-default-features --features documents -- -D warnings
 
       - name: Cargo clippy (lean WASM-safe graph)
-        # Fifth pass, in the lean graph a pure-Rust/WASM consumer builds
+        # Sixth pass, in the lean graph a pure-Rust/WASM consumer builds
         # (`redaction` + `utf16` only): no pyo3, no OS RNG, no regex, no
         # unicode-normalization engine, no document engines.
         run: cargo clippy --locked --all-targets --no-default-features --features redaction,utf16 -- -D warnings
@@ -318,10 +325,11 @@ jobs:
     # "1.90") is otherwise verified nowhere: every other job runs stable, and
     # the wasm job's 1.93.0 clears it incidentally. A dependency bump that
     # quietly raised the resolved tree's rust-version floor would otherwise
-    # publish a rust-version lie that only a user on exactly 1.90 hits. cargo
-    # refuses to build any graph whose packages demand a newer rustc, so a
-    # check per graph is the whole gate: base, documents engine tree, the
-    # payload crate, and the wasm crate.
+    # publish a rust-version lie that only a user on exactly 1.90 hits. This
+    # job checks every shipped graph (base, full, documents engine tree,
+    # payload crate, and wasm crate) and runs the pure-Rust core's library
+    # unit tests on 1.90.0, verifying dev-dependency MSRV compatibility and
+    # Unicode-table pins against 1.90.0's stdlib tables.
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -364,6 +372,13 @@ jobs:
         # wasm-bindgen shell and its pure-Rust cores without needing a wasm32
         # target, verifying tors-wasm/Cargo.toml's rust-version = "1.90".
         run: cargo check --locked --manifest-path tors-wasm/Cargo.toml
+
+      - name: Cargo test (full Rust library unit tests)
+        # Compiles the host dev-dependency tree and runs the pure-Rust core's
+        # unit tests on 1.90.0, keeping dev-dependencies MSRV-compatible and
+        # exercising UCD-18 pins (such as WordFilter::Alphanumeric's) against
+        # 1.90.0's UCD 16.0.0 stdlib tables.
+        run: cargo test --locked --lib --no-default-features --features full
 
   test:
     # Cheap signals first: a fmt or clippy
@@ -442,9 +457,10 @@ jobs:
   test-heavy:
     # The version-independent heavy lanes, split out of the 3.12 matrix leg
     # into their own parallel job: the sweep + timing lanes, the Rust unit
-    # tests (both feature configs — the Makefile's documented discipline:
-    # the base config compiles the non-documents cfg gates the documents
-    # config never sees), and the compile-guard bench build. These steps
+    # tests (the shipped feature configurations and the render-test
+    # configuration: the Makefile's documented discipline: the base config
+    # compiles the non-documents cfg gates the documents config never sees),
+    # and the compile-guard bench build. These steps
     # total ~11.5 min of version-independent work, which otherwise made the
     # 3.12 leg (~22m) the critical path at 2x its siblings (~11m), while the
     # shared fast lane is version-invariant (~5m per leg). In their own job
@@ -491,12 +507,18 @@ jobs:
         # surface.
         run: cargo test --locked --no-default-features --features full,python
 
-      - name: Cargo test (documents feature)
+      - name: Cargo test (documents feature, renderer-free)
         # The documents lane's crate-side tests (routing table, separator pins,
         # classify semantics) in the configuration the payload wheel builds:
         # the engine surface's unit tests are cfg-gated code the base config
         # above never compiles.
         run: cargo test --locked --no-default-features --features full,documents
+
+      - name: Cargo test (documents feature + PDF render tests)
+        # The same surface with `pdf-render-tests` additionally compiling
+        # pdf_oxide's renderer for the render-anchored pdf_impl oracles, so
+        # this is the lane that runs their ink assertions.
+        run: cargo test --locked --no-default-features --features full,documents,pdf-render-tests
 
       - name: Cargo test (documents payload bindings)
         # The standalone payload crate is outside the root Cargo workspace;

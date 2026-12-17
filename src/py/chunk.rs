@@ -136,10 +136,9 @@ eager_iter_class! {
     /// The streaming twin of [`chunk_text`]: same `(start, end)` sequence, same
     /// argument contract, the `EagerIter` shape (whole scan under one
     /// `py.detach` at construction, one 2-tuple per `__next__`) `word_bounds_iter`
-    /// already established. Avoids materializing a `list` for documents that
-    /// chunk into the hundreds of thousands of pieces, where the GIL-held
-    /// tuple-marshalling cost `word_bounds_iter`'s docs measure would otherwise
-    /// dominate.
+    /// already established. Avoids materializing a `list` and retaining every
+    /// Python tuple for documents that chunk into the hundreds of thousands of
+    /// pieces.
     ChunkTextIter, (usize, usize);
 }
 
@@ -348,13 +347,12 @@ pub fn chunk_by_paragraphs(
 eager_iter_class! {
     /// The streaming twin of [`chunk_by_paragraphs`]: same shape as
     /// [`ChunkTextIter`], and the same rationale as every other `_iter`
-    /// spelling: the list shape's GIL-held marshalling cost is measured
-    /// for segment-count-heavy outputs (`word_bounds` on 12 MiB of
-    /// prose, 3.67M segments, holds the GIL for 428-497ms just
-    /// marshalling the list), and a paragraph-heavy corpus (a multi-MiB
-    /// article dump or report batch, one blank line per record) is in
-    /// that piece-count class, chunking into hundreds of thousands of
-    /// pieces.
+    /// spelling: the list retains every Python tuple at once. `word_bounds`
+    /// on 12 MiB of prose produces 3.67M spans; its shared chunked
+    /// marshalling yields the GIL during construction but does not reduce
+    /// that peak memory. A paragraph-heavy corpus (a multi-MiB article dump
+    /// or report batch, one blank line per record) is in that piece-count
+    /// class, chunking into hundreds of thousands of pieces.
     ChunkByParagraphsIter, (usize, usize);
 }
 
@@ -604,12 +602,12 @@ pub fn chunk_by_lines(
 eager_iter_class! {
     /// The streaming twin of [`chunk_by_lines`]: same shape as
     /// [`ChunkTextIter`], and the same rationale as every other `_iter`
-    /// spelling: the list shape's GIL-held marshalling cost is measured
-    /// for segment-count-heavy outputs (`word_bounds` on 12 MiB of
-    /// prose, 3.67M segments, holds the GIL for 428-497ms just
-    /// marshalling the list), and a line-oriented corpus (a multi-MiB
-    /// log or transcript) is in that piece-count class, chunking into
-    /// hundreds of thousands of pieces.
+    /// spelling: the list retains every Python tuple at once. `word_bounds`
+    /// on 12 MiB of prose produces 3.67M spans; its shared chunked
+    /// marshalling yields the GIL during construction but does not reduce
+    /// that peak memory. A line-oriented corpus (a multi-MiB log or
+    /// transcript) is in that piece-count class, chunking into hundreds of
+    /// thousands of pieces.
     ChunkByLinesIter, (usize, usize);
 }
 

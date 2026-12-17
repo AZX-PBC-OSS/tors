@@ -10202,11 +10202,16 @@ mod tests {
     }
 
     // --- the render-anchored oracle: the correctness anchor that
-    // --- replaces assay's rotate_bbox -------------------------------
+    // --- replaces assay's rotate_bbox. Its raster side (the helpers and
+    // --- the arms that call them) needs pdf_oxide's renderer, which only
+    // --- the `pdf-render-tests` feature compiles (Cargo.toml's feature
+    // --- comment), so those pieces are gated on it and every box-only pin
+    // --- stays ungated.
 
     /// The ink bounding box of a rendered page (raw RGBA8888, top-left
     /// origin), as `Option<corners>` — pixels where the channel test
     /// passes. The oracle's raster side.
+    #[cfg(feature = "pdf-render-tests")]
     fn ink_corners(
         image: &pdf_oxide::rendering::RenderedImage,
         channel: impl Fn(u8, u8, u8) -> bool,
@@ -10232,6 +10237,7 @@ mod tests {
     /// Render page 0 at 72 dpi (1pt = 1px, the known scale) and return
     /// the ink corners in RENDER SPACE (bottom-left origin, y-up) — the
     /// raster's top-left origin flipped.
+    #[cfg(feature = "pdf-render-tests")]
     fn render_ink(
         doc: &PdfDocument,
         channel: impl Fn(u8, u8, u8) -> bool,
@@ -10255,6 +10261,33 @@ mod tests {
         )
     }
 
+    /// The wrongness pin the flattened-box oracles share: the box a sideways
+    /// or vertical run declares must NOT contain the ink the renderer draws for
+    /// it, so an engine that starts mapping such a run truly has to re-open the
+    /// documented caveat instead of flipping a green test. A containment
+    /// assertion (the sibling oracles' form) would pass by accident on these
+    /// legs and hide the wrong transposition.
+    #[cfg(feature = "pdf-render-tests")]
+    fn assert_box_misses_the_rendered_ink(
+        doc: &PdfDocument,
+        bbox: (f32, f32, f32, f32),
+        what: &str,
+    ) {
+        let dark = |r: u8, g: u8, b: u8| r < 128 && g < 128 && b < 128;
+        let (_, ink) = render_ink(doc, dark);
+        let (bx, by, bw, bh) = bbox;
+        let contained = ink.0 >= bx as f64 - 1.5
+            && ink.1 >= by as f64 - 1.5
+            && ink.2 <= (bx + bw) as f64 + 1.5
+            && ink.3 <= (by + bh) as f64 + 1.5;
+        assert!(
+            !contained,
+            "{what}: the flattened box ({bx},{by},{bw},{bh}) must NOT contain the render ink \
+             {ink:?}; if the engine now maps this run truly, re-open the spec caveat instead of \
+             relaxing this pin"
+        );
+    }
+
     /// Render-anchored oracle: for each angle × {no crop, crop} ×
     /// {tight glyph, asymmetric marker}, the box the layout surface declares
     /// must land where pdf_oxide's own renderer draws the ink.
@@ -10275,6 +10308,7 @@ mod tests {
     /// This is the test that makes the forward transform's correctness an
     /// empirical fact rather than an internal consistency argument: the
     /// renderer is the one consumer whose output nobody disputes.
+    #[cfg(feature = "pdf-render-tests")]
     #[test]
     fn the_render_anchored_oracle_lands_every_mapped_box_where_the_render_draws_it() {
         let dark = |r: u8, g: u8, b: u8| r < 128 && g < 128 && b < 128;
@@ -10342,7 +10376,7 @@ mod tests {
                 let bytes = layout_pdf(&content, &page_extras);
                 let doc = PdfDocument::from_bytes(bytes).unwrap();
                 let (_, ink) = render_ink(&doc, dark);
-                let page = &page_layout_bytes(doc).remove(0);
+                let page = &page_layout_bytes(&doc).remove(0);
                 let span = &page.spans[0];
                 let (bx, by, bw, bh) = span.bbox;
                 assert!(
@@ -10366,6 +10400,7 @@ mod tests {
     /// so the render shows the whole image and the ink comparison is
     /// exact; the /Rotate 90 no-crop leg is the golden
     /// (200, 312, 100, 100), the other angles derived by the forward rule.
+    #[cfg(feature = "pdf-render-tests")]
     #[test]
     fn the_render_anchored_oracle_lands_mapped_image_boxes_where_the_render_draws_them() {
         let red = |r: u8, g: u8, b: u8| r > 200 && g < 100 && b < 100;
@@ -10400,7 +10435,7 @@ mod tests {
                     (geometry.width_pt as u32, geometry.height_pt as u32),
                     "angle {angle} crop {crop}: the render's pixel dims are the declared extents"
                 );
-                let image = &page_layout_bytes(doc).remove(0).images[0];
+                let image = &page_layout_bytes(&doc).remove(0).images[0];
                 // The mapped box must equal the red ink's box, and (the
                 // forward-normalization half of the pin) it must NOT be
                 // the raw handle box when the page is rotated: the
@@ -10440,37 +10475,17 @@ mod tests {
     /// oracle leg that is SUPPOSED to be wrong: `rotation_degrees != 0`
     /// means the box must not be used as a highlight, and this test keeps
     /// that wrongness visible (an engine bump that quietly fixes it must
-    /// update the documented caveat, not flip a green test).
+    /// update the documented caveat, not flip a green test). The ink half
+    /// runs with the renderer (`pdf-render-tests`); the box goldens hold in
+    /// every configuration.
     #[test]
     fn the_oracle_pins_the_sideways_run_s_documented_mismatch() {
-        let dark = |r: u8, g: u8, b: u8| r < 128 && g < 128 && b < 128;
-        let wrongness_pin = |page: &PageLayoutData, ink: (f64, f64, f64, f64), what: &str| {
-            assert_eq!(page.spans.len(), 1, "{what}");
-            let side = &page.spans[0];
-            assert_eq!(side.rotation_degrees, 90.0, "the T3 honesty flag: {what}");
-            // the wrongness pin: the render's ink is NOT inside the declared
-            // box (the sideways run's true ink is a perpendicular strip the
-            // flattened box misses).
-            let (bx, by, bw, bh) = side.bbox;
-            let contained = ink.0 >= bx as f64 - 1.5
-                && ink.1 >= by as f64 - 1.5
-                && ink.2 <= (bx + bw) as f64 + 1.5
-                && ink.3 <= (by + bh) as f64 + 1.5;
-            assert!(
-                !contained,
-                "{what}: the T3 mismatch must stay visible: the flattened box \
-                 ({bx},{by},{bw},{bh}) must NOT contain the render ink {ink:?} — if the \
-                 engine now maps sideways runs truly, re-open the spec caveat instead of \
-                 relaxing this pin"
-            );
-        };
         let bytes = layout_pdf(
             "BT /F1 24 Tf 0 1 -1 0 300 300 Tm (Side) Tj ET",
             "/Rotate 90",
         );
         let doc = PdfDocument::from_bytes(bytes).unwrap();
-        let (_, ink) = render_ink(&doc, dark);
-        let page = &page_layout_bytes(doc).remove(0);
+        let page = page_layout_bytes(&doc).remove(0);
         assert_eq!(page.spans.len(), 1);
         let side = &page.spans[0];
         assert_eq!(side.rotation_degrees, 90.0, "the T3 honesty flag");
@@ -10482,7 +10497,8 @@ mod tests {
             0.01,
             "the flattened box, pinned as measured",
         );
-        wrongness_pin(page, ink, "/Rotate 90");
+        #[cfg(feature = "pdf-render-tests")]
+        assert_box_misses_the_rendered_ink(&doc, side.bbox, "/Rotate 90");
 
         // the 270 arm, with the crop: the sideways run at raw (300, 300)
         // on a /Rotate 270 page under the [100 100 500 700] CropBox — the
@@ -10494,15 +10510,20 @@ mod tests {
             "/Rotate 270 /CropBox [100 100 500 700]",
         );
         let doc = PdfDocument::from_bytes(bytes).unwrap();
-        let (_, ink) = render_ink(&doc, dark);
-        let page = &page_layout_bytes(doc).remove(0);
+        let page = page_layout_bytes(&doc).remove(0);
+        assert_eq!(page.spans.len(), 1, "/Rotate 270 + crop");
+        assert_eq!(
+            page.spans[0].rotation_degrees, 90.0,
+            "the T3 honesty flag: /Rotate 270 + crop"
+        );
         assert_box_near(
             page.spans[0].bbox,
             (376.0, 200.0, 24.0, 48.02),
             0.01,
             "/Rotate 270 + crop: the declared box, pinned as measured",
         );
-        wrongness_pin(page, ink, "/Rotate 270 + crop");
+        #[cfg(feature = "pdf-render-tests")]
+        assert_box_misses_the_rendered_ink(&doc, page.spans[0].bbox, "/Rotate 270 + crop");
     }
 
     /// A WMode-1 (tategaki) fixture: a Type0 font with /Encoding
@@ -10604,20 +10625,11 @@ mod tests {
         // the wrongness arm: the render paints the column honestly
         // (glyphs upright, stacked downward from (300, 700)); the
         // declared box must NOT contain it.
-        let doc = PdfDocument::from_bytes(bytes.clone()).unwrap();
-        let dark = |r: u8, g: u8, b: u8| r < 128 && g < 128 && b < 128;
-        let (_, ink) = render_ink(&doc, dark);
-        let (bx, by, bw, bh) = span.bbox;
-        let contained = ink.0 >= bx as f64 - 1.5
-            && ink.1 >= by as f64 - 1.5
-            && ink.2 <= (bx + bw) as f64 + 1.5
-            && ink.3 <= (by + bh) as f64 + 1.5;
-        assert!(
-            !contained,
-            "the T9 mismatch must stay visible: the flattened box ({bx},{by},{bw},{bh}) \
-             must NOT contain the render ink {ink:?} — if the engine now maps vertical \
-             runs truly, re-open the spec caveat instead of relaxing this pin"
-        );
+        #[cfg(feature = "pdf-render-tests")]
+        {
+            let doc = PdfDocument::from_bytes(bytes.clone()).unwrap();
+            assert_box_misses_the_rendered_ink(&doc, span.bbox, "the T9 vertical run");
+        }
 
         // and on a /Rotate 90 page the vertical run is NOT engine-premapped
         // (page_rotation_applied stays 0 — the mapping keys on
@@ -10678,13 +10690,13 @@ mod tests {
         assert_box_near(assay, (485.33, 68.0, 54.67, 24.0), 0.01, "180 coincides");
     }
 
-    /// Helper for the oracle tests: rebuild a `PdfDocument` from bytes
-    /// the tests already built (the probe takes bytes; the oracle needs
-    /// the doc twice — render + layout — over the SAME open).
-    fn page_layout_bytes(doc: PdfDocument) -> Vec<PageLayoutData> {
+    /// Helper for the oracle tests: lay out every page of an already-open
+    /// doc (the probe takes bytes; the oracle needs the doc for the render
+    /// and for the layout over the SAME open).
+    fn page_layout_bytes(doc: &PdfDocument) -> Vec<PageLayoutData> {
         let mut form_guard = DocumentFormGuard::new();
         (0..doc.page_count().unwrap())
-            .map(|page| page_layout_one(&doc, page, "pdf", &mut form_guard).unwrap())
+            .map(|page| page_layout_one(doc, page, "pdf", &mut form_guard).unwrap())
             .collect()
     }
 
@@ -11448,6 +11460,7 @@ mod tests {
     /// ruling renders ~25%-coverage gray (~191 on white — measured), so
     /// `ruling` ink is anything clearly off the white paper, while the
     /// solid text/fill ink the sibling oracles use stays `< 128`.
+    #[cfg(feature = "pdf-render-tests")]
     fn ink_near(image: &pdf_oxide::rendering::RenderedImage, x: f64, y: f64) -> bool {
         let ruling = |r: u8, _g: u8, _b: u8| r < 220;
         for dy in -1i32..=1 {
@@ -11466,6 +11479,7 @@ mod tests {
         false
     }
 
+    #[cfg(feature = "pdf-render-tests")]
     fn rendered(doc: &PdfDocument) -> pdf_oxide::rendering::RenderedImage {
         pdf_oxide::rendering::render_page(
             doc,
@@ -11475,19 +11489,16 @@ mod tests {
         .unwrap()
     }
 
-    /// The rot-0 intersection-grid golden, RENDER-ANCHORED (cell edges are
-    /// checked against the RENDERED RULING positions, not the fixture's own
-    /// coordinates): the engine's cell boxes are the ruling rectangles —
-    /// A(100,700,200,100) B(300,700,200,100) C(100,600,200,100)
-    /// D(300,600,200,100) — and every cell edge lands on ink the renderer
-    /// drew. `has_header` is FALSE (the intersection branch never sets it —
-    /// the pinned engine limitation), `col_count == 2`, the table bbox the
-    /// ruled rectangle (100,600,400,200), and `tables_refused` false.
-    #[test]
-    fn tables_ruled_2x2_rot0_cells_match_the_rendered_rulings() {
-        let bytes = tables_pdf(RULED_2X2, "");
-        let doc = PdfDocument::from_bytes(bytes.clone()).unwrap();
-        let image = rendered(&doc);
+    /// The raster arm of the rot-0 ruled-table golden: the fixture's rulings
+    /// are drawn where the cells put their edges, and the negative control
+    /// sits on bare paper. The top row's top edge (y=800) is off the 792pt
+    /// page: the UNCLIPPED law's own evidence (ruling geometry is not
+    /// crop-clipped, and here not even page-clipped in the answer), so it is
+    /// pinned off-render. The `pdf-render-tests` feature is the only
+    /// configuration that compiles pdf_oxide's renderer.
+    #[cfg(feature = "pdf-render-tests")]
+    fn assert_ruled_2x2_cells_sit_on_rendered_rulings(doc: &PdfDocument, table: &TableEntry) {
+        let image = rendered(doc);
         // the rendered ruling positions: the ON-PAGE points of the grid
         // carry ink (the fixture's y=800 top rule rides above the 792pt
         // render — off-raster, the unclipped law's own evidence below);
@@ -11511,7 +11522,47 @@ mod tests {
             !ink_near(&image, 90.0, 590.0),
             "the oracle's negative control: nothing at (90, 590)"
         );
+        for cell in table.rows.iter().flat_map(|row| &row.cells) {
+            // Render oracle: every ON-PAGE cell edge is a rendered ruling
+            // (the intersection branch's boxes ARE ruling geometry);
+            // sample each edge's midpoint.
+            let (x, y, w, h) = cell.bbox.unwrap();
+            let mid_x = f64::from(x + w / 2.0);
+            let mid_y = f64::from(y + h / 2.0);
+            let edge = |px: f64, py: f64, name: &str| {
+                if (0.0..=612.0).contains(&px) && (0.0..=792.0).contains(&py) {
+                    assert!(
+                        ink_near(&image, px, py),
+                        "cell {}: {name} edge off ruling",
+                        cell.text
+                    );
+                } else {
+                    assert!(
+                        !ink_near(&image, px, py),
+                        "cell {}: {name} edge off the page yet rendered",
+                        cell.text
+                    );
+                }
+            };
+            edge(f64::from(x), mid_y, "left");
+            edge(f64::from(x + w), mid_y, "right");
+            edge(mid_x, f64::from(y), "bottom");
+            edge(mid_x, f64::from(y + h), "top");
+        }
+    }
 
+    /// The rot-0 intersection-grid golden: the engine's cell boxes are the
+    /// ruling rectangles: A(100,700,200,100) B(300,700,200,100)
+    /// C(100,600,200,100) D(300,600,200,100). In the raster arm below,
+    /// every cell edge lands on ink the renderer drew. `has_header` is FALSE
+    /// (the intersection branch never sets it, the pinned engine
+    /// limitation), `col_count == 2`, the table bbox the ruled rectangle
+    /// (100,600,400,200), and `tables_refused` false.
+    #[test]
+    fn tables_ruled_2x2_rot0_cells_match_the_rendered_rulings() {
+        let bytes = tables_pdf(RULED_2X2, "");
+        #[cfg(feature = "pdf-render-tests")]
+        let doc = PdfDocument::from_bytes(bytes.clone()).unwrap();
         let page = one_table_page(bytes);
         assert!(!page.tables_refused);
         assert_eq!(page.page_index, 0);
@@ -11547,37 +11598,13 @@ mod tests {
         for ((text, bbox), (want_text, want_bbox)) in got.iter().zip(expected.iter()) {
             assert_eq!(text, want_text);
             assert_box_near(*bbox, *want_bbox, 0.01, &format!("cell {want_text}"));
-            // Render oracle: every ON-PAGE cell edge is a rendered ruling
-            // (the intersection branch's boxes ARE ruling geometry) —
-            // sample each edge's midpoint. The top row's top edge (y=800)
-            // is off the 792pt page: the UNCLIPPED law's own evidence
-            // (ruling geometry is not crop-clipped, and here not even
-            // page-clipped in the answer), so it is pinned off-render.
-            let (x, y, w, h) = *bbox;
-            let mid_x = f64::from(x + w / 2.0);
-            let mid_y = f64::from(y + h / 2.0);
-            let edge = |px: f64, py: f64, name: &str| {
-                if (0.0..=612.0).contains(&px) && (0.0..=792.0).contains(&py) {
-                    assert!(
-                        ink_near(&image, px, py),
-                        "cell {text}: {name} edge off ruling"
-                    );
-                } else {
-                    assert!(
-                        !ink_near(&image, px, py),
-                        "cell {text}: {name} edge off the page yet rendered"
-                    );
-                }
-            };
-            edge(f64::from(x), mid_y, "left");
-            edge(f64::from(x + w), mid_y, "right");
-            edge(mid_x, f64::from(y), "bottom");
-            edge(mid_x, f64::from(y + h), "top");
         }
         // the top row's boxes ride 100pt past the render page's top edge
         // (measured fixture geometry: rules at y=800 on a 792pt page) —
         // returned unclipped, the cell-boxes-are-geometry law
         assert_eq!(table.rows[0].cells[0].bbox.unwrap().3 + 700.0, 800.0);
+        #[cfg(feature = "pdf-render-tests")]
+        assert_ruled_2x2_cells_sit_on_rendered_rulings(&doc, table);
     }
 
     /// Frame-coherence refusal classes (`/Rotate 180` ruled fixtures pin
@@ -14743,9 +14770,12 @@ mod tests {
     /// crop}, the single char's advance box contains the rendered ink; the
     /// (72, 700) "Hello" baseline pins 'H''s box x at 72.0 ± 0.5 and every
     /// box's height at 24.0 per char.
+    ///
+    /// The ink containment arm needs pdf_oxide's renderer, so it rides the
+    /// `pdf-render-tests` feature; the advance-box goldens below the loop
+    /// hold in every configuration.
     #[test]
     fn chars_land_where_the_render_draws_the_ink_across_the_angle_crop_matrix() {
-        let dark = |r: u8, g: u8, b: u8| r < 128 && g < 128 && b < 128;
         for angle in [0, 90, 180, 270] {
             for (crop, raw_extras) in [(false, ""), (true, "/CropBox [100 100 500 700]")] {
                 let page_extras = match angle {
@@ -14760,18 +14790,22 @@ mod tests {
                 let content = format!("BT /F1 24 Tf {glyph_x} {glyph_y} Td (H) Tj ET");
                 let bytes = layout_pdf(&content, &page_extras);
                 let doc = PdfDocument::from_bytes(bytes).unwrap();
-                let (_, ink) = render_ink(&doc, dark);
                 let page = page_text_chars_bytes(&doc).remove(0);
                 assert_eq!(page.chars.len(), 1, "angle {angle} crop {crop}");
-                let (bx, by, bw, bh) = page.chars[0].bbox;
-                assert!(
-                    bx as f64 - 1.5 <= ink.0
-                        && by as f64 - 1.5 <= ink.1
-                        && ink.2 <= (bx + bw) as f64 + 1.5
-                        && ink.3 <= (by + bh) as f64 + 1.5,
-                    "angle {angle} crop {crop}: the glyph ink ({ink:?}) must sit inside the \
-                     char's advance box ({bx},{by},{bw},{bh})"
-                );
+                #[cfg(feature = "pdf-render-tests")]
+                {
+                    let dark = |r: u8, g: u8, b: u8| r < 128 && g < 128 && b < 128;
+                    let (_, ink) = render_ink(&doc, dark);
+                    let (bx, by, bw, bh) = page.chars[0].bbox;
+                    assert!(
+                        bx as f64 - 1.5 <= ink.0
+                            && by as f64 - 1.5 <= ink.1
+                            && ink.2 <= (bx + bw) as f64 + 1.5
+                            && ink.3 <= (by + bh) as f64 + 1.5,
+                        "angle {angle} crop {crop}: the glyph ink ({ink:?}) must sit inside the \
+                         char's advance box ({bx},{by},{bw},{bh})"
+                    );
+                }
             }
         }
         // The (72, 700) "Hello" golden: 'H' box x starts at 72.0 ± 0.5,
@@ -14790,13 +14824,15 @@ mod tests {
     /// whole-word ink's RIGHT edge lands in the FIRST char's box ('W' —
     /// without unmapping it would sit at the LEFT edge, ~35 pt displaced:
     /// span (479.568, 68, 60.432, 24), 'W' box x 479.568 vs ink x 514.464),
-    /// and the union of the char boxes still equals the mapped span box.
+    /// and the union of the char boxes still equals the mapped span box. The
+    /// ink-edge half needs pdf_oxide's renderer, so it rides the
+    /// `pdf-render-tests` feature; the box-order and union pins hold in every
+    /// configuration.
     #[test]
     fn chars_on_a_180_page_run_right_to_left_with_the_first_char_at_the_ink_right_edge() {
-        let dark = |r: u8, g: u8, b: u8| r < 128 && g < 128 && b < 128;
         let bytes = tj_wide_pdf("/Rotate 180");
+        #[cfg(feature = "pdf-render-tests")]
         let doc = PdfDocument::from_bytes(bytes.clone()).unwrap();
-        let (_, ink) = render_ink(&doc, dark);
         let page = page_text_chars(bytes.clone(), None, None, "pdf")
             .unwrap()
             .remove(0);
@@ -14812,21 +14848,27 @@ mod tests {
         }
         // the ink's right edge is in the FIRST char's box ('W'), the left
         // edge in the LAST's ('e') — the per-char pin
-        let first = &page.chars[0];
-        assert!(
-            ink.2 <= (first.bbox.0 + first.bbox.2) as f64 + 1.5
-                && ink.2 >= first.bbox.0 as f64 - 1.5,
-            "the first char's box ({:?}) must contain the ink's right edge ({})",
-            first.bbox,
-            ink.2
-        );
-        let last = page.chars.last().unwrap();
-        assert!(
-            ink.0 >= last.bbox.0 as f64 - 1.5 && ink.0 <= (last.bbox.0 + last.bbox.2) as f64 + 1.5,
-            "the last char's box ({:?}) must contain the ink's left edge ({})",
-            last.bbox,
-            ink.0
-        );
+        #[cfg(feature = "pdf-render-tests")]
+        {
+            let dark = |r: u8, g: u8, b: u8| r < 128 && g < 128 && b < 128;
+            let (_, ink) = render_ink(&doc, dark);
+            let first = &page.chars[0];
+            assert!(
+                ink.2 <= (first.bbox.0 + first.bbox.2) as f64 + 1.5
+                    && ink.2 >= first.bbox.0 as f64 - 1.5,
+                "the first char's box ({:?}) must contain the ink's right edge ({})",
+                first.bbox,
+                ink.2
+            );
+            let last = page.chars.last().unwrap();
+            assert!(
+                ink.0 >= last.bbox.0 as f64 - 1.5
+                    && ink.0 <= (last.bbox.0 + last.bbox.2) as f64 + 1.5,
+                "the last char's box ({:?}) must contain the ink's left edge ({})",
+                last.bbox,
+                ink.0
+            );
+        }
         // the union law survives: the union of the char boxes == the
         // mapped span box (page_layout's)
         let layout = page_layout(bytes, None, None, "pdf").unwrap().remove(0);
@@ -15927,8 +15969,8 @@ mod tests {
     // --- drawn-raster recovery of textless pages --------------------------
 
     /// A JBIG2 payload no decoder accepts: the same bytes the Python suite
-    /// uses, so this fixture exercises the undecodable-codec path in the
-    /// shipped wheel and in this build's unified `pdf_oxide/rendering` graph.
+    /// uses, so this fixture exercises the undecodable-codec path with or
+    /// without the optional `pdf-render-tests` renderer.
     const JBIG2_JUNK: &[u8] = b"\x00\x00\x00\x01\x30\x00\x01\x00\x00\x00\x13";
 
     /// An undecodable JBIG2 image XObject, `width` x `height` pixels.

@@ -87,7 +87,7 @@ eager_iter_class! {
 /// whole search (automaton build, scan, and the byte→char offset conversion,
 /// with the `is_ascii` fast path) runs under one `py.detach`; the
 /// GIL-held residue is the return marshalling, one 3-tuple of ints per match,
-/// O(matches), the `word_bounds`/`diff_opcodes` list-shape class. The
+/// O(matches), the plain-`Vec` list-return class `diff_opcodes` shares. The
 /// measured band (sparse vs matches-heavy 12 MiB cells) is recorded in
 /// docs/performance.md and pinned by tests/test_gil_release.py.
 #[pyfunction]

@@ -269,6 +269,9 @@ from tors._types import (
 from tors._types import (
     StemmerLanguage as StemmerLanguage,
 )
+from tors._types import (
+    WordFilter as WordFilter,
+)
 from tors.redactor import Replace, Rule, Seg
 
 __all__ = [

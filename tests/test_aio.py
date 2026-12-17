@@ -196,6 +196,9 @@ class TestAwaitCorrectness:
                 {"max_tokens": 3, "overlap": 1},
             ),
             ("word_count", ("one two three four",), {}),
+            ("word_count", ("one two three four",), {"filter": "non_whitespace"}),
+            ("word_bounds", ("one two",), {"filter": "non_whitespace"}),
+            ("word_bounds", ("one two",), {"filter": "alphanumeric"}),
             ("sentence_count", ("One. Two. Three.",), {}),
             ("grapheme_count", ("cafe\u0301 \U0001f468\u200d\U0001f469\u200d\U0001f467",), {}),
             (
@@ -340,6 +343,21 @@ class TestAwaitCorrectness:
         async def run() -> None:
             with pytest.raises(binascii.Error, match="Incorrect padding"):
                 await tors.aio.b64_decode("Zh==", strict_padding_bits=True)
+
+        asyncio.run(run())
+
+    def test_awaiting_the_word_filter_refusal_matches_the_sync_spelling(self) -> None:
+        """The `filter=` closed set travels through the thread hop unchanged:
+        an unknown name raises the same `ValueError` the sync spelling raises,
+        from the same native parser."""
+
+        async def run() -> None:
+            for name in ("word_bounds", "word_count"):
+                with pytest.raises(ValueError, match="must be one of") as awaited:
+                    await getattr(tors.aio, name)("one two", filter="__invalid__")
+                with pytest.raises(ValueError) as direct:
+                    getattr(tors, name)("one two", filter="__invalid__")
+                assert str(awaited.value) == str(direct.value)
 
         asyncio.run(run())
 

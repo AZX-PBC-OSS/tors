@@ -1,0 +1,2 @@
+reportquarterlyfieldsample	interval
+torquechanged

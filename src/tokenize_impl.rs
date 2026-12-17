@@ -50,7 +50,7 @@
 use std::collections::HashMap;
 
 use crate::forms_impl;
-use crate::segmentation_impl::real_word_segments;
+use crate::segmentation_impl::{is_non_whitespace_segment, real_word_segments};
 pub use rust_stemmers::{Algorithm, Stemmer};
 
 /// The full, sorted list of Snowball language names this crate accepts,
@@ -140,10 +140,10 @@ pub fn parse_stemmer_algorithm(name: &str) -> Result<Algorithm, String> {
 /// whitespace alone (for example `" \u{0301}"`, where UAX #29 WB4 attaches
 /// the combining mark to the preceding space so `real_word_segments` yields
 /// one segment, and dropping marks leaves `" "`). Such a segment is dropped
-/// immediately after `strip_accents` — before `stemmer` or `lemma_dict` can
-/// inspect or resurrect it — and the same `!term.chars().all(char::is_whitespace)`
-/// guard runs on the final emit so neither a stemmer nor a `lemma_dict`
-/// mapping to `""` or whitespace can introduce a blank term into
+/// immediately after `strip_accents`, before `stemmer` or `lemma_dict` can
+/// inspect or resurrect it, and the shared [`is_non_whitespace_segment`] rule
+/// runs on the final emit so neither a stemmer nor a `lemma_dict` mapping to
+/// `""` or whitespace can introduce a blank term into
 /// `tf_idf`/`bm25_rank`'s vocabulary. This is the same structural exclusion
 /// `scikit-learn`'s `TfidfVectorizer` achieves via its default
 /// `token_pattern` (`r"(?u)\b\w\w+\b"`, which can never match empty or
@@ -178,7 +178,7 @@ pub(crate) fn normalized_word_tokens(
             let lowered = segment.to_lowercase();
             let folded: String = if strip_accents {
                 let stripped = forms_impl::strip_accents(&lowered);
-                if stripped.chars().all(char::is_whitespace) {
+                if !is_non_whitespace_segment(&stripped) {
                     return None;
                 }
                 stripped.into_owned()
@@ -193,7 +193,7 @@ pub(crate) fn normalized_word_tokens(
                 Some(lemma) => lemma.clone(),
                 None => stemmed,
             };
-            (!term.chars().all(char::is_whitespace)).then_some(term)
+            is_non_whitespace_segment(&term).then_some(term)
         })
         .collect()
 }

@@ -27,8 +27,14 @@ bare `uv sync` can leave behind, so pytest never imports a stale `.so`.
 
 The Rust MSRV is `1.90.0` (`rust-version` in the root, `tors-documents`, and
 `tors-wasm` manifests); CI's `msrv` job runs `cargo check` over every shipped
-graph on exactly `1.90.0`, so a toolchain-only stdlib feature fails there even
-when stable builds locally.
+graph on exactly `1.90.0` and runs the pure-Rust core's library unit tests
+alongside them (`cargo +1.90.0 test --locked --lib --no-default-features --features full`),
+so a toolchain-only stdlib feature or incompatible dev-dependency fails there
+even when stable builds locally. That is also why every host dev-dependency
+resolves under `1.90.0` and the PDF renderer the `pdf_impl` oracles need is a
+cargo feature (`pdf-render-tests`) rather than a dev-dependency:
+dev-dependencies resolve for every host test target, and the renderer's own
+graph requires a newer rustc.
 
 ## Before you open a PR
 

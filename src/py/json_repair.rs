@@ -10,8 +10,9 @@
 //! schema argument walk (O(schema) handles, the standard str-in borrow
 //! class over each dict/list entry) and the return marshalling: O(output)
 //! string marshalling for `repair_json`, O(result) object-tree
-//! construction for the loads/diagnostics spellings (the `word_bounds`
-//! list-marshalling class), plus O(diagnostics) dict construction for the
+//! construction for the loads/diagnostics spellings (direct O(items)
+//! construction, uninterrupted rather than through the chunked
+//! `slice_to_list` helper), plus O(diagnostics) dict construction for the
 //! diagnostics flavor.
 
 use pyo3::exceptions::PyValueError;
@@ -628,8 +629,8 @@ pub fn repair_json(
 /// `tors.repair_json_loads`: the repaired JSON as decoded objects: the
 /// `json.loads` drop-in. Returns `""` (the empty string, not `None`) when
 /// nothing is recoverable, exactly like upstream. The GIL-held residue is
-/// the O(result) object-tree construction (the `word_bounds`
-/// list-marshalling class).
+/// the O(result) object-tree construction (direct O(items) construction,
+/// uninterrupted rather than through the chunked `slice_to_list` helper).
 #[pyfunction(signature = (s, *, skip_json_loads = false, strict = false, schema = None, salvage = false, locale = None, deadline_ms = None))]
 #[expect(
     clippy::too_many_arguments,

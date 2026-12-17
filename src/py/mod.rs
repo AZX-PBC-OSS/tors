@@ -12,8 +12,8 @@
 //! pre-borrow cap), `GIL_YIELD_CHUNK` (the chunk size for large list
 //! marshalling passes that yield the GIL), `slice_to_list` (the shared
 //! chunked list marshalling behind `FoldedText.origins`,
-//! `FoldedText.origin_ends`, `CompiledRegex.find_spans`, and
-//! `grapheme_bounds`), and the
+//! `FoldedText.origin_ends`, `CompiledRegex.find_spans`,
+//! `grapheme_bounds`, and `word_bounds`), and the
 //! `eager_iter_class!` macro (the shared
 //! `__iter__`/`__next__`/`__length_hint__` trio over `EagerIter`).
 
@@ -26,8 +26,8 @@ mod _borrow;
 mod _limit;
 
 /// Chunk size for GIL-yielding list marshalling on large result batches (the
-/// fold family's origin maps and span batches, `CompiledRegex.find_spans`, and
-/// `tors.grapheme_bounds`).
+/// fold family's origin maps and span batches, `CompiledRegex.find_spans`,
+/// `tors.grapheme_bounds`, and `tors.word_bounds`).
 /// Small inputs complete in one shot; large inputs check elapsed time at this
 /// cadence and release the GIL once `GIL_YIELD_INTERVAL` has passed.
 pub(crate) const GIL_YIELD_CHUNK: usize = 4_096;
@@ -45,9 +45,10 @@ const GIL_YIELD_INTERVAL: Duration = Duration::from_millis(7);
 
 /// Item types accepted by [`slice_to_list`].
 ///
-/// Sealed to the two concrete item shapes the four callers marshal:
+/// Sealed to the two concrete item shapes the five callers marshal:
 /// `usize` (`FoldedText.origins`, `FoldedText.origin_ends`) and
-/// `(usize, usize)` (`CompiledRegex.find_spans`, `grapheme_bounds`).
+/// `(usize, usize)` (`CompiledRegex.find_spans`, `grapheme_bounds`,
+/// `word_bounds`).
 pub(crate) trait SliceListItem: Copy {
     fn into_list_item<'py>(self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>>;
 }
@@ -99,10 +100,11 @@ impl<'py, T: SliceListItem> IntoPyObject<'py> for ListItem<T> {
 /// `GIL_YIELD_CHUNK` items) on large lists.
 ///
 /// Shared by `FoldedText.origins`, `FoldedText.origin_ends`,
-/// `CompiledRegex.find_spans`, and `grapheme_bounds`, so the chunking policy
-/// cannot drift across them. Small inputs build the list in one shot, with no
-/// detach or clock read at all. The segmenter's other list returns
-/// (`word_bounds`, `sentence_bounds`) keep their plain `Vec` marshalling.
+/// `CompiledRegex.find_spans`, `grapheme_bounds`, and `word_bounds`, so the
+/// chunking policy cannot drift across them. Small inputs build the list in
+/// one shot, with no detach or clock read at all. `sentence_bounds` keeps its
+/// plain `Vec` marshalling: sentences are far sparser than the families above,
+/// so its O(sentences) residue is proportionally smaller.
 pub(crate) fn slice_to_list<'py, T>(py: Python<'py>, items: &[T]) -> PyResult<Py<PyList>>
 where
     T: SliceListItem,

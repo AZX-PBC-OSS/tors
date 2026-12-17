@@ -47,7 +47,7 @@ windows are gated on MAGNITUDE against the cell's own by-design band
 (``_strikes_within_band``) -- the advisory excuse is for the BAND stretching
 under load, so a strike past the bound raises even in an advisory cell: a
 lost detach is a whole-wall hold, a multiple of the band no environment has
-ever produced (the reviewer's mutation: 437-477ms blocked on ``chunk_text``,
+ever produced (the lost-detach case: 437-477ms blocked on ``chunk_text``,
 ~40x its 10-13ms band, ratio 1.00 in every sample). Tier 4 (every other
 budget): the surviving GIL-signature windows are judged RELATIVE to an
 idle-loop control sampled in the same run (``_excusable_under_control``) --
@@ -158,14 +158,19 @@ they did to these cells, measured on the dev box, ambient load 4.4-5.7 unless no
   nfkd 32 MiB 35.7-38.2ms of 240-263ms, 0.15-0.16). A separate ceiling-only cell pins
   the D-form fast path on the decomposed corpus (walls at the ping floor → ratio
   artifact, the b64 12 MiB precedent again).
-- The word_bounds streaming answer: ``tors.word_bounds_iter`` full drain at 12 MiB
-  (3.67M bounds) measured worst gaps 15.4ms of 327-358ms walls (0.04-0.05), inside
-  both shared budgets, against the list shape's structurally-unattainable 428-497ms
-  band. The wall surprise, recorded: the full drain measured 347ms min-of-3
-  against the list API's 724ms in the same process; the per-``__next__`` path is
-  faster per bound than the list conversion (~47ns vs ~150ns per bound by
-  subtraction of the shared ~175ms detached core), so the iterator wins on both axes
-  at this size; the list API stays for small inputs and one-shot batch work.
+- The word list shape and its streaming twin: ``tors.word_bounds`` now marshals
+  through the shared ``slice_to_list`` (one 2-tuple per span, untracked, in
+  4,096-span chunks with a GIL release per 7ms), so the list API takes the same
+  shared budgets its ``word_bounds_iter`` drain does, on every ``filter`` mode
+  (the cells below size the two filtered modes to ~24 MiB so each lands near
+  the same ~3.5M retained spans as ``"all"`` at 12 MiB). Measured with the
+  corpus in ambient load ~30 on a 16-core box: the ``"all"`` list 36-70ms gaps
+  of 217-310ms walls, the drain 31-60ms of 296-499ms; the two shapes marshal
+  at about the same speed now (min-of-3 in the same process: 192ms drain
+  against 218ms list, with the count core at 48ms), so the iterator's remaining
+  advantage is peak retention, not GIL availability: the list holds ~0.57GB of
+  Python tuples at 12 MiB and its caller pays the teardown of them, while the
+  iterator keeps a 16-byte-per-span native buffer.
 
 Corpus sizes start at 12 MiB because the ratio only means something when the wall exceeds
 the 10ms ping floor by a wide margin (at 1 MiB the whole finalize is ~10ms: gap ~= ping
@@ -225,7 +230,9 @@ measured on the dev box, ambient load 5.3-6.6, 3 samples per cell):
   was rejected because a held 30ms wall on a fast box sits under the 100ms
   ceiling, which would blind the cell exactly where it is weakest.
 - Shuffled (103,421 opcodes; the O(ops) marshalling band made visible, the
-  ``word_bounds`` list-shape class): worst gaps 20.4-26.3ms of 1554-1626ms
+  plain-``Vec`` list class: every tuple built in one uninterrupted GIL-held
+  pass, as ``diff_opcodes``, ``find_patterns``, ``sentence_bounds`` and the
+  chunking lists still do): worst gaps 20.4-26.3ms of 1554-1626ms
   walls (0.013-0.017). The marshalling itself is the delta over the
   near-identical cell's floor band: ~10-15ms for 103,421 5-tuples, ~0.1-0.15µs
   per opcode (one tuple plus up to four fresh PyLongs each; the four tag
@@ -257,25 +264,24 @@ the dev box, ambient load 6.9-7.3, 3 samples per cell):
   leaves the loop at the floor at all.
 - Dense (17 prose words over the plain 12 MiB prose corpus, 1,284,724
   matches; the O(matches) marshalling band made visible, the
-  ``word_bounds`` list-shape class): worst gaps 171.0-174.7ms of 214-224ms
+  plain-``Vec`` list class): worst gaps 171.0-174.7ms of 214-224ms
   walls (ratio 0.76-0.80). The marshalling itself is the delta over the
   sparse cell's floor band: ~160-165ms for 1.28M 3-tuples, ~0.13µs per match,
   the same per-element band diff_opcodes measures per opcode. The cell
   pins the band with a bespoke 400ms gap ceiling (~2.3x above the measured
-  worst; the word_bounds-precedent derivation, catching a several-fold
-  marshalling blowout the shared 100ms ceiling is not sized for at this
-  match count) plus a 0.90 ratio budget as the detach discriminator. Why
-  0.90 and not word_bounds' 0.85: this cell's band sits structurally
-  higher than word_bounds' 0.72-0.74, because the search core is ~3.5x
-  faster than segmentation, so the marshalling is a larger share of the
-  wall; 0.90 sits ~1.125x above the worst measured ratio and ~10% below
-  the ~1.0 a detach regression shows (the whole ~215ms wall held). The
-  match count is reported, not asserted (it is the corpus's business).
-  Guidance, the word_bounds finding's shape: the list-returning API
+  worst; the bespoke-ceiling derivation the diff-shuffled cell uses, catching
+  a several-fold marshalling blowout the shared 100ms ceiling is not sized
+  for at this match count) plus a 0.90 ratio budget as the detach
+  discriminator. Why 0.90 rather than the shared 0.30: the search core is
+  fast enough that the O(matches) marshalling is most of the wall, so this
+  cell's by-design band sits at 0.76-0.80; 0.90 sits ~1.125x above the worst
+  measured ratio and ~10% below the ~1.0 a detach regression shows (the whole
+  ~215ms wall held). The match count is reported, not asserted (it is the
+  corpus's business). Guidance: a plain-``Vec`` list-returning API
   holds ~0.13µs per match under the GIL: ~13ms at 100k matches (document
   scale), ~170ms at 1.28M (whole-corpus keyword sweeps); callers producing
-  millions of matches are the streaming-API question the word_bounds
-  finding already raised, recorded again in docs/async.md.
+  millions of matches are the streaming-API question ``find_patterns_iter``
+  exists to answer (docs/async.md).
 
 unescaped-scan cells (``contains_unescaped``/``find_unescaped``, the
 escape-parity byte scan; measured on the calibration box, macOS, 16
@@ -353,22 +359,22 @@ box, ambient load 2.0, 5 samples per cell, corpora from
   (ratio 0.18-0.23): the 10ms ping floor plus the O(entries) argument
   walk and the O(output) marshalling of one ~10 MiB string, exactly the
   crate GIL model's prediction: the scan+splice is one detached pass and
-  the return is a single string, so no list-shape class exists at all.
+  the return is a single string, so no plain-``Vec`` list class exists at all.
   The wall clears the ping floor ~5x, so the ratio is not the sub-ping
   artifact, and the cell takes the shared budgets (0.30 sits ~1.3x above the
   worst measured ratio and ~70% below the ~1.0 a detach regression shows
   against these ~50ms walls; the 100ms ceiling holds ~9x).
-- ``sentence_bounds`` list (the word_bounds pair's list shape, sentences
-  being far sparser: 170,037 segments measured at 12 MiB, ~1/22nd of
-  word_bounds' 3.67M, even sparser than the ~1/10th design estimate in
-  src/lib.rs): worst gaps 17.6-23.8ms of 185-190ms walls (ratio
-  0.09-0.13): the ping floor plus the O(sentences) 2-tuple marshalling.
-  Every sample inside both shared budgets (~2.3x ratio margin, ~4.2x
-  ceiling margin); a detach regression holds the whole ~190ms wall at
-  ratio ~1.0 and fails by far. The list shape meets the shared budgets
-  here (unlike word_bounds' 428-497ms band) precisely because the tuple
-  count is ~20x smaller; the per-shape guidance, not a reason to
-  skip the streaming spelling for whole-corpus sweeps.
+- ``sentence_bounds`` list (the sparser plain-``Vec`` sibling of the word
+  list shape, sentences being far sparser: 170,037 segments measured at 12 MiB,
+  ~1/22nd of the 3.67M word segments the same prose yields): worst gaps
+  17.6-23.8ms of
+  185-190ms walls (ratio 0.09-0.13): the ping floor plus the O(sentences)
+  2-tuple marshalling. Every sample inside both shared budgets (~2.3x ratio
+  margin, ~4.2x ceiling margin); a detach regression holds the whole ~190ms
+  wall at ratio ~1.0 and fails by far. The single-pass marshalling meets the
+  shared budgets here precisely because the tuple count is ~20x smaller than
+  the word family's; that is the per-shape guidance, not a reason to skip the
+  streaming spelling for whole-corpus sweeps.
 - ``diff_opcodes_lines`` on the near-identical pair (5 line-opcodes
   measured, the line-level Myers over ~37.8k mostly-distinct lines
   anchored to near-nothing): worst gaps 10.5-12.0ms against walls of only
@@ -408,18 +414,17 @@ prose corpus, 1,284,724 matches; measured on the dev box, ambient load 4.4,
 - ``find_patterns_iter`` dense drain (construction plus every ``__next__``,
   the streaming answer to the list shape's 171-175ms band): worst gaps
   15.4ms of 129.0-132.0ms walls (ratio 0.116-0.119), inside both shared
-  budgets (~2.5x ratio margin, ~6.5x ceiling margin), the word_bounds_iter
-  band exactly (15.4ms there: the ping floor plus the two-thread GIL
-  contention of the draining thread's per-``__next__`` bytecode). The wall
+  budgets (~2.5x ratio margin, ~6.5x ceiling margin): the ping floor plus the
+  two-thread GIL contention of the draining thread's per-``__next__``
+  bytecode, the ``word_bounds_iter`` drain's band class. The wall
   contrast, measured in the same process (min-of-3, ambient load 3.1): full
   drain 117.4ms against the list API's 211.1ms and the count core's
   28.3ms: the drain is the ~28-31ms construction scan plus ~86-90ms of
   1.28M per-``__next__`` 3-tuple handoffs (~70ns per match, against the
   list shape's ~0.13µs per match of GIL-held marshalling), so the iterator
-  wins both axes at this size (the word_bounds_iter finding's shape:
-  347ms vs 724ms there). A discrimination caveat: the construction pass is
-  only ~31ms of the ~130ms wall, so a construction-only detach regression
-  shows ~41ms gaps at ratio ~0.32; the 0.30 budget catches it, but
+  also wins the wall at this size. A discrimination caveat: the construction
+  pass is only ~31ms of the ~130ms wall, so a construction-only detach
+  regression shows ~41ms gaps at ratio ~0.32; the 0.30 budget catches it, but
   thinly; the grosser classes (a per-``__next__`` re-scan, per-next chunk
   marshalling) blow through both budgets.
 
@@ -443,8 +448,8 @@ end-of-call marshalling alignment):
   Pure ASCII, deterministic, no RNG, unit-quantized like every
   ``reference`` corpus.
 - Per-member parameters sized for piece-count-heavy outputs where the
-  O(chunks) marshalling is real but not word_bounds' 3.67M-segment
-  428-497ms list class: 37k-370k pieces (chunk_text 64,278 at
+  O(chunks) marshalling is real but well under the plain-``Vec`` list class's
+  3.67M-span scale: 37k-370k pieces (chunk_text 64,278 at
   ``max_chars=200``; chunk_by_words 129,528 at 20 words/chunk;
   chunk_by_sentences 44,410 at 5; chunk_by_paragraphs 37,008 at 1;
   chunk_by_lines 37,008 at 5; chunk_hierarchical 111,024 default at
@@ -469,8 +474,8 @@ end-of-call marshalling alignment):
   (``_excuse_band_or_raise`` with the per-member bands, the chunking
   family cell's docstring carries the derivation): a lost detach sits
   at/above 4x the member's own blocked-ms band and raises even in these
-  advisory cells -- the reviewer's mutation (chunk_text held, ratio
-  1.00, ~40x the band) was the false-pass that forced the gate -- and
+  advisory cells -- a held ``chunk_text`` pass (ratio 1.00, ~40x the
+  band) was the false-pass that forced the gate -- and
   the red-side cell below proves the measurement mechanically for five
   heavy members run inline on the loop (ratio ~1.00, over the ceiling
   in every sample). Measured worst gaps:
@@ -652,42 +657,6 @@ _RANK_BAND_GAP_TOP_S = 0.0284
 _SCORE_FUSE_BAND_GAP_TOP_S = 0.170
 _FUSION_BAND_RATIO_TOP = 0.74
 
-# word_bounds's marshalling-band regression ceiling: not the suite's 100ms
-# ceiling, which the list-returning API shape cannot meet at whole-file sizes
-# (measured: 428-497ms worst gaps at 12 MiB, 3.67M segments; see the cell's
-# docstring and docs/async.md). 2.0s is ~4x above
-# the measured band, so it catches marshalling blowouts without pretending
-# the 100ms budget is attainable here. The streaming sibling
-# (word_bounds_iter, cell below) does meet the shared budgets; this cell
-# keeps the list shape's band pinned. (Recalibrated from 1.0s: a
-# sustained-2x-load run of the CI-runner class drove the op wall to
-# 958ms — inside the old ceiling's 1.04x — while the gap/wall ratio
-# stayed in band; the ceiling, not the ratio, was the flake. The ratio
-# budget below remains the detach-regression discriminator.)
-_WORD_BOUNDS_CEILING_S = 2.0
-
-# word_bounds's detach-regression discriminator: with unicode-segmentation
-# 1.13.3 the measured marshalling band sat at ratio 0.72-0.74 (428-497ms gap
-# of 591-671ms wall). unicode-segmentation 1.14.0 roughly halved the detached
-# Rust segmentation phase (~81ms on ubuntu-latest CI, ~47ms on Apple Silicon)
-# while the GIL-held marshalling of 3.67M tuples stayed unchanged (~486-509ms
-# on CI, ~199-225ms on macOS), pushing the measured gap/wall ratio to
-# 0.81-0.86. 0.92 sits comfortably above the measured 0.86 band and still
-# cleanly below the ~0.96-1.00 ratio a lost-detach regression produces when
-# segmentation and marshalling merge into one continuous GIL hold.
-_WORD_BOUNDS_RATIO_BUDGET = 0.92
-
-# The advisory-band magnitude gate's band inputs for this cell (see
-# ``_strikes_within_band``): the by-design GIL-held marshalling gap top
-# (509ms at 12 MiB; 4x bound = 2.04s) plus ``ratio_budget`` (0.92) governing
-# the ratio axis directly (``band_ratio_top = None``, because applying the
-# 1.15x stretch factor to the 0.86 measured ratio would yield 0.989 and erase
-# lost-detach discrimination). A lost-detach run's gap sits inside the gap
-# band, so the 0.92 ratio bound remains the binding conviction gate even in
-# this advisory cell (``_excuse_band_or_raise``).
-_WORD_BOUNDS_BAND_GAP_TOP_S = 0.509
-_WORD_BOUNDS_BAND_RATIO_TOP: float | None = None
-
 # The 12 MiB QC-Yes prose cells' ratio budget (finalize / finalize_utf8), a
 # recalibration: the quick-check skip shrank those walls ~3x (42-46ms,
 # measured) while the O(output) marshalling residue is unchanged, so the
@@ -858,7 +827,7 @@ _FAMILY_MARSHALLING_HEAVY = frozenset(
 # chunk_by_sentences 187-190ms vs 42.8ms, the default hierarchy 194-204ms
 # vs 61.2ms, line-first 400-409ms vs 167.2ms -- a lost detach raises
 # through the gate at every member, which is the family's detach pin (the
-# ceiling alone never was; the reviewer's chunk_text mutation passed the
+# ceiling alone never was; a lost ``chunk_text`` detach passed the
 # unconditional excuse at ratio 1.00, ~40x the band).
 _FAMILY_BAND_GAP_TOP_S: dict[str, float] = {
     "chunk_text": 0.0131,
@@ -972,9 +941,9 @@ _STARVED_CPU_SHARE = 0.5
 _CPU_ACCOUNT_FLOOR_S = 0.002
 
 
-# The advisory-band boundary (the list-shape class): budgets at or above
-# this share sit AT the by-design GIL-held marshalling's share of the wall
-# (the dense-search 0.90, the word_bounds 0.85, the rank family's 0.80) --
+# The advisory-band boundary (the plain-``Vec`` list class): budgets at or
+# above this share sit AT the by-design GIL-held marshalling's share of the wall
+# (the dense-search 0.90, the rank family's 0.80) --
 # the pinned band is a WALL pin over a window the GIL holds by design, and
 # only the magnitude gate below separates its load-stretched wall from a
 # lost detach. Budgets below it (the suite's 0.30 default) sit far under the
@@ -982,8 +951,8 @@ _CPU_ACCOUNT_FLOOR_S = 0.002
 # explosion -- convicted.
 _ADVISORY_RATIO_BUDGET = 0.75
 
-# The advisory-band excuse's magnitude gate (the reviewer's mutation
-# finding: the unconditional excuse passed a fully-lost detach on
+# The advisory-band excuse's magnitude gate (the lost-detach case:
+# the unconditional excuse passed a fully-lost detach on
 # ``chunk_text`` -- 437-477ms blocked, ratio 1.00, every sample, ~40x the
 # cell's by-design 10-13ms band). The excuse's story is the BAND stretching
 # under load, so it now covers only strikes CONSISTENT with the cell's own
@@ -997,18 +966,18 @@ _ADVISORY_RATIO_BUDGET = 0.75
 #   extreme "several times" language is the deschedule class, which tier 2
 #   owns by its runqueue signature. 4x is principled headroom over the
 #   observed stretch while sitting far under every lost-detach shape
-#   measured here (~10-40x a floor band; a word_bounds lost-detach run,
+#   measured here (~10-40x a floor band; a dense-search lost-detach run,
 #   0.37-0.40s at ratio 1.0, convicts on the ratio axis below).
 # - ratio magnitude: a strike's gap must stay under
 #   ``_BAND_RATIO_MULTIPLE`` x the cell's by-design ratio-band top (the
 #   measured gap/wall share). 1.15 is the suite's own budget-derivation
-#   multiple (word_bounds: "0.85 sits ~1.15x above" its 0.72-0.74 band;
-#   dense ~1.125x; the rank family ~1.1x): the ratio is load-stable (the
-#   tier-1 record: stretched walls HOLD the ratio), so 15% covers its
-#   wobble and the bound lands between the by-design band and the ratio
-#   ~1.0 a lost detach shows -- which is the ONLY axis that separates them
-#   when the by-design band's gap already approaches the held wall's gap
-#   (word_bounds: 428-497ms by design vs a lost-detach 370-400ms held).
+#   multiple (dense ~1.125x; the rank family ~1.1x): the ratio is
+#   load-stable (the tier-1 record: stretched walls HOLD the ratio), so 15%
+#   covers its wobble and the bound lands between the by-design band and the
+#   ratio ~1.0 a lost detach shows -- which is the ONLY axis that separates
+#   them when the by-design band's gap already approaches the held wall's gap
+#   (the dense search: 171ms by design of a 214ms wall, against a held
+#   ~215ms wall).
 #
 # A cell whose by-design band is the suite's ping floor passes no band
 # arguments: the default band top below puts the gap bound (4 x 15ms = 60ms)
@@ -1227,8 +1196,8 @@ def _excuse_band_stretch(
     label: str, strikes: list[tuple[float, float, float, float, float]]
 ) -> None:
     """Print the advisory-band excuse record for a verdict whose budget sits at
-    the by-design GIL-held marshalling's share of the wall (the list-shape
-    class, ``_ADVISORY_RATIO_BUDGET``) and whose missed windows carry the GIL
+    the by-design GIL-held marshalling's share of the wall (the plain-``Vec``
+    list class, ``_ADVISORY_RATIO_BUDGET``) and whose missed windows carry the GIL
     signature AND pass the magnitude gate (``_strikes_within_band``): under a
     saturated runner the band stretches (cache pressure grows the
     marshalling's own CPU; CPU-share starvation stretches its futex-held
@@ -1242,7 +1211,7 @@ def _excuse_band_stretch(
     print(
         f"{label} missed its band in every sample with GIL-signature windows, "
         "but every strike stayed within the by-design band's magnitude bound "
-        "(the advisory list-shape class: the band stretches under load, and "
+        "(the plain-``Vec`` list class: the band stretches under load, and "
         "no in-process account separates its load-stretched wall from a lost "
         "detach ("
         + "; ".join(
@@ -1268,10 +1237,10 @@ def _excuse_band_or_raise(
     regression: str,
 ) -> None:
     """The advisory-band verdict every advisory-class cell raises through (the
-    shared harness's advisory branch, the word_bounds and find_patterns-dense
-    tails, and the aio twin's final branch): the magnitude gate FIRST (the
-    reviewer's mutation finding -- the unconditional excuse passed a lost
-    detach at ratio 1.00, ~40x the cell's own band). In-band GIL-signature
+    shared responsiveness verdict's advisory branch, the find_patterns-dense
+    tail, and the aio twin's final branch): the magnitude gate FIRST (the
+    lost-detach case -- the unconditional excuse passed a lost detach at
+    ratio 1.00, ~40x the cell's own band). In-band GIL-signature
     strikes are excused with the printed record (``_excuse_band_stretch``);
     a strike at/above the bound (``_strikes_within_band``) raises HERE,
     before any further arbitration: the magnitude is the conviction, and the
@@ -1375,7 +1344,7 @@ async def _assert_loop_stays_responsive(
     magnitude gate (``_strikes_within_band``) that bounds the advisory-band
     excuse. Cells whose band is the suite's ping floor pass no arguments
     (the default gap bound sits under the 100ms ceiling, so their dirty
-    samples fail the gate and raise); the list-shape and no-ratio cells with
+    samples fail the gate and raise); the plain-``Vec`` list and no-ratio cells with
     bands above the floor state theirs. ``abs_ceiling_s`` overrides the
     shared 100ms ceiling for cells whose by-design contention band reaches
     past it (the uuid-batch and dense-drain precedents: a per-tick
@@ -1435,7 +1404,7 @@ async def _assert_loop_stays_responsive(
     if not strikes:
         _excuse_starvation("the event loop was blocked", ratio_strikes)
         return
-    # The advisory-band excuse (the list-shape class), magnitude-gated: cells
+    # The advisory-band excuse (the plain-``Vec`` list class), magnitude-gated: cells
     # whose ratio budget sits AT the by-design GIL-held share (>= 0.75: the
     # marshalling dominates the wall by design) or that have no ratio at all
     # pin a WALL BAND over a by-design GIL-held window. Under a saturated
@@ -1445,7 +1414,7 @@ async def _assert_loop_stays_responsive(
     # separates the stretched band from a lost detach (both read futex-blocked
     # with the worker burning at the process's own rate; the loop thread's
     # runqueue wait is 0-2% through every such window). The doctrine's ruling
-    # (post-mutation): those pins are advisory ONLY within the cell's own
+    # after that case): those pins are advisory ONLY within the cell's own
     # by-design band magnitude (``_strikes_within_band``) -- a strike past
     # the bound raises even here (a lost detach is a whole-wall hold, a
     # multiple of the band no environment has produced), which is what makes
@@ -1622,7 +1591,7 @@ def test_b64_encode_bytes_in_a_thread_keeps_the_event_loop_at_heartbeat_granular
       encode makes the marshalling the dominant share of the wall
       (gap/wall -> marshal/(encode+marshal) ~ 0.6-0.75 as size grows,
       measured).
-    - The advisory verdict's magnitude bound (the mutation finding): the
+    - The advisory verdict's magnitude bound (the lost-detach case): the
       band-stretch excuse covers only GIL-signature strikes under 4x the
       leg's own by-design band top (12 MiB 45ms / 32 MiB 117ms / 96 MiB
       313ms, ``_B64_BAND_GAP_TOP_S``) AND, on the ratio legs, under
@@ -1997,14 +1966,14 @@ def test_the_control_arbitrates_gil_signature_windows_only_when_it_loses(monkeyp
 
 
 def test_the_advisory_band_magnitude_gate_convicts_a_lost_detach(monkeypatch) -> None:
-    """The advisory-band magnitude gate's own pin (the reviewer's mutation,
-    canned): the pre-fix verdict excused GIL-signature strikes UNCONDITIONALLY
-    in advisory cells, so a fully-lost detach on a ceiling-only member
+    """The advisory-band magnitude gate's own pin, with canned samples: an
+    unconditional verdict would excuse GIL-signature strikes in advisory
+    cells, so a fully-lost detach on a ceiling-only member
     (``chunk_text``, 437-477ms blocked, ratio 1.00, every sample, ~40x the
     cell's 10-13ms band) PASSED. The gate (``_strikes_within_band``) closes
     it; these canned samples pin both directions without re-measuring.
 
-    red (the mutation shape): a no-ratio cell whose by-design band is the
+    red (the lost-detach shape): a no-ratio cell whose by-design band is the
     13.1ms floor: whole-wall GIL-signature strikes (437ms of a 450ms op,
     the burn at the process's own rate, the runqueue wait ~none) sit ~33x
     past the 4x-band gap bound and MUST raise, budget level notwithstanding.
@@ -2014,12 +1983,12 @@ def test_the_advisory_band_magnitude_gate_convicts_a_lost_detach(monkeypatch) ->
     GIL-signature strike is 3x the band, inside the 4x bound -- the
     advisory excuse's own territory, excused with a record.
 
-    red (the ratio axis): a 0.90-budget list-shape cell (the dense class,
+    red (the ratio axis): a 0.90-budget plain-``Vec`` list cell (the dense class,
     band ratio 0.80, gap top 174.7ms): a strike at ratio 0.95 is past
     max(0.90, 1.15 x 0.80) = 0.92 and raises even though its gap (190ms)
     is inside the gap bound (699ms) -- the ratio axis is what convicts
     when the by-design gap band already approaches the held wall's gap
-    (the word_bounds lesson).
+    (the dense-search lesson).
 
     green (the ratio axis, in-band): the same dense-class cell with the
     strike at ratio 0.915, inside the (0.90, 0.92) window the 0.92 bound
@@ -2035,7 +2004,7 @@ def test_the_advisory_band_magnitude_gate_convicts_a_lost_detach(monkeypatch) ->
 
         return fake_during
 
-    # red: the chunk_text mutation shape, canned (no-ratio, floor band).
+    # red: the lost chunk_text detach, canned (no-ratio, floor band).
     monkeypatch.setattr(
         sys.modules[__name__],
         "_gap_and_wall_during",
@@ -2368,7 +2337,7 @@ def test_b64_decode_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
       whole C decode: 14.8-27.5ms gaps of 15.0-27.8ms walls (ratio 0.98-0.99)
       in every 12 MiB sample, measured alongside the tors cells above.
 
-    The advisory verdict's magnitude bound (the mutation finding): the
+    The advisory verdict's magnitude bound (the lost-detach case): the
     band-stretch excuse covers only GIL-signature strikes under 4x the leg's
     own band top (12 MiB 47ms / 32 MiB 91ms, ``_B64_DECODE_BAND_GAP_TOP_S``)
     AND, on the 32 MiB ratio leg, under max(0.80, 1.15 x 0.35) = 0.80 of
@@ -2449,8 +2418,8 @@ def test_grapheme_bounds_list_marshalling_keeps_the_event_loop_responsive(
     ``grapheme_bounds_iter``, which never builds the list at all.
 
     Two samples rather than the default three: the held result is a ~0.65GB
-    list (the ``word_bounds`` cell's order). Dropping the between-chunk yield
-    (or returning a plain ``Vec``, the ``word_bounds`` shape) turns the entire
+    list (the word list cell's order). Dropping the between-chunk yield
+    (or marshalling the whole list in one pass) turns the entire
     4.19M-tuple marshalling pass into a single GIL hold that exceeds both the
     100ms ceiling and the 0.30 ratio budget."""
     corpus = prose(size_bytes)
@@ -2498,95 +2467,83 @@ def test_grapheme_bounds_sparse_native_passes_release_the_gil() -> None:
     )
 
 
-@pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
-def test_word_bounds_marshalling_band_is_pinned_against_regression(
-    size_bytes: int,
+# The retained span count this cell targets per filter mode, so the marshalling
+# window (the part of the call the chunked marshalling's GIL yields must spread)
+# is comparable across modes: 12 MiB of prose is 3.67M ``all`` spans but only
+# ~1.9M / ~1.7M for the two filtered selections, so those modes need ~24 MiB of
+# the same prose to land back near the same span count (the sentence_bounds
+# 12 -> 32 MiB enlargement precedent: the wall, not the byte size, is what the
+# shared ratio budget needs to clear the 10ms ping floor).
+_WORD_BOUNDS_CELL_CASES = (
+    ("all", 12 * _MIB),
+    ("non_whitespace", 24 * _MIB),
+    ("alphanumeric", 24 * _MIB),
+)
+
+
+@pytest.mark.parametrize(
+    ("filter_name", "size_bytes"),
+    _WORD_BOUNDS_CELL_CASES,
+    ids=[f"{name}-{size // _MIB}MiB" for name, size in _WORD_BOUNDS_CELL_CASES],
+)
+def test_word_bounds_list_marshalling_keeps_the_event_loop_responsive(
+    size_bytes: int, filter_name: str
 ) -> None:
-    """The word_bounds marshalling finding, as a regression ceiling:
-    not the suite's 100ms ceiling, which this API shape cannot
-    meet at whole-file sizes, and this cell exists to say so.
+    """Every filter of the word list shape marshals through the shared
+    ``slice_to_list``, so the whole call leaves the loop at the ping floor and
+    takes the shared budgets (100ms ceiling, 0.30 ratio) on ``"all"``,
+    ``"non_whitespace"`` and ``"alphanumeric"`` alike.
 
-    The measurement (dev box, ambient load 8.3, 3 samples, prose 12 MiB =
-    12.58M chars = 3,665,242 word segments): worst gaps 428-497ms of
-    591-671ms walls (ratio 0.72-0.74): the GIL-held construction of 3.67M
-    2-tuples and 7.33M ints dominates the call. The segmentation itself runs
-    detached; it is the return marshalling that holds the loop, O(number of
-    segments), so the 100ms ceiling is out of reach by ~4.5x for the
-    list-returning shape at this size; a real, reported cost, not one to
-    threshold away or hide.
+    The segmentation runs under one ``py.detach``; the return then builds one
+    2-tuple of ints per span in ``GIL_YIELD_CHUNK`` (4,096-span) batches,
+    untracking each atomic tuple from the cyclic GC and releasing the GIL once
+    per ``GIL_YIELD_INTERVAL`` (7ms, checked at chunk boundaries). Each mode's
+    corpus lands near 3.5M retained spans (3.67M ``"all"``, 3.78M
+    ``"non_whitespace"``, 3.48M ``"alphanumeric"``), so every mode crosses
+    hundreds of chunk boundaries and an uninterrupted marshalling pass (the
+    plain ``Vec`` return this API used to have) turns that window into one GIL
+    hold: the pre-chunking cell measured 0.72-0.86 of the wall on ``"all"``
+    alone, which both budgets fail by far.
 
-    The API question this raises (recorded in docs/async.md and the
-    report): a streaming shape for large inputs, either a lazy iterator
-    (pyo3 `PyIterator` yielding `(start, end)` tuples in chunks, so the GIL
-    is held only per-chunk), or an explicit `word_bounds_into(text, chunk)`
-    callback/`count_only` fast path. Until such an API exists, the guidance is
-    the measured band: fine at document scale (a 100KB chunk is ~30k
-    segments, ~4ms held), a half-second GIL hold at 12 MiB.
+    The returned list is HELD for the duration of the measurement, which keeps
+    the cell's gap attributable to the call. CPython frees a dropped
+    multi-million-tuple list in one GIL-held pass whichever thread drops it, and
+    ``_gap_and_wall_during`` would charge that teardown to whichever sample
+    discards the result: a caller-side cost in the caller's own frame, not a
+    window of the call, and one no chunking can spread. docs/performance.md
+    records that teardown tail as the list shape's cost and points at
+    ``word_bounds_iter``, which never builds the list at all.
 
-    The cell pins the band against regression with both budgets, pass-on-
-    first-clean like every other cell in this file (a regression
-    dirties every sample; a starved box dirties only the sample it hits):
-    a sample is clean when its worst gap is under both the 2.0s
-    marshalling-band ceiling and the 0.92 ratio budget of its own wall
-    (recalibrated from 0.85 after unicode-segmentation 1.14.0 cut detached
-    segmentation roughly in half while marshalling stayed ~486-509ms on CI,
-    pushing the measured ratio from 0.72-0.74 to 0.81-0.86). The ratio
-    budget remains the detach-regression discriminator: a lost detach holds
-    the whole wall (ratio ~0.96-1.00), which still convicts cleanly at 0.92.
-
-    The advisory verdict's magnitude bound (the mutation finding: an
-    unconditional band excuse passed a lost detach at ratio 1.00): the
-    band-stretch excuse covers only GIL-signature strikes under 4 x 509ms
-    = 2.04s of gap AND under the 0.92 ratio budget directly (see
-    ``_WORD_BOUNDS_BAND_GAP_TOP_S`` and ``_WORD_BOUNDS_BAND_RATIO_TOP``);
-    a strike at/above either raises even in this advisory cell."""
+    Two samples rather than the default three: each held result is a ~0.5-0.6GB
+    list (the ``grapheme_bounds`` cell's order) and the extra draw would only
+    buy a third copy of it. Measured with the corpus in ambient load ~30 on a
+    16-core box, five draws per mode: worst gaps 36-70ms of 217-310ms walls
+    (``"all"``), 60-101ms of 314-437ms (``"non_whitespace"``) and 57-131ms of
+    334-630ms (``"alphanumeric"``). The gap is the yield cadence plus the
+    handoff delay under co-tenant load, not the span count: a missed handoff
+    longer than the 100ms ceiling (measured once at 24 MiB) is a wall pin the
+    verdict excuses only while the ratio holds, which a lost detach never does
+    (it holds the whole wall at ratio ~1.0)."""
     corpus = prose(size_bytes)
-    observed = [
-        asyncio.run(_gap_and_wall_during(lambda: asyncio.to_thread(tors.word_bounds, corpus)))
-        for _ in range(_SAMPLES)
-    ]
-    for gap, wall, _gap_cpu, _share, _wait in observed:
-        if gap < _WORD_BOUNDS_CEILING_S and gap < _WORD_BOUNDS_RATIO_BUDGET * wall:
-            return
-    ratio_strikes = [t for t in observed if t[0] >= _WORD_BOUNDS_RATIO_BUDGET * t[1]]
-    if not ratio_strikes:
-        _excuse_wall_pins("the word_bounds band", observed)
-        return
-    strikes = _gil_signature_strikes(ratio_strikes)
-    if not strikes:
-        _excuse_starvation("the word_bounds band", ratio_strikes)
-        return
-    # The 0.92 budget is the advisory list-shape class (the by-design
-    # GIL-held bounds-list marshalling dominates the wall): the band pin is
-    # advisory under the doctrine, bounded by the magnitude gate -- a
-    # GIL-signature strike past the band's own magnitude raises here (the
-    # lost detach at ratio ~1.0 convicts on the ratio axis), only in-band
-    # stretches are excused with a record (the detach teeth live in the
-    # 0.30-budget cells and the word_bounds_iter sibling).
-    _excuse_band_or_raise(
-        "the word_bounds band",
-        strikes,
-        samples=_SAMPLES,
-        excused=len(observed) - len(strikes),
-        ratio_budget=_WORD_BOUNDS_RATIO_BUDGET,
-        band_top_s=_WORD_BOUNDS_BAND_GAP_TOP_S,
-        band_ratio_top=_WORD_BOUNDS_BAND_RATIO_TOP,
-        regression="either the bounds-list marshalling blew past its measured "
-        "band or the segmentation lost its detach (ratio ~1.0) "
-        "(src/segmentation_impl.rs)",
-    )
+    held: list[list[tuple[int, int]]] = []
+
+    def call() -> int:
+        spans = tors.word_bounds(corpus, filter=filter_name)
+        held.append(spans)
+        return len(spans)
+
+    asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(call), samples=2))
+    assert len(held[0]) == tors.word_count(corpus, filter=filter_name)  # scale sanity
 
 
 @pytest.mark.parametrize("size_bytes", [12 * _MIB], ids=["12MiB"])
 def test_word_bounds_iter_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     size_bytes: int,
 ) -> None:
-    """The streaming answer to the word_bounds marshalling finding: the
-    full consumption of ``tors.word_bounds_iter(text)`` over the same 12 MiB
-    prose corpus (3.67M segments; construction plus every ``__next__``)
-    against the suite's shared budgets (0.30 ratio, 100ms ceiling), which the
-    list-returning shape structurally could not meet (428-497ms held, the
-    cell above).
+    """The streaming spelling of the same question: the full consumption of
+    ``tors.word_bounds_iter(text)`` over the same 12 MiB prose corpus (3.67M
+    segments; construction plus every ``__next__``) against the suite's shared
+    budgets (0.30 ratio, 100ms ceiling).
 
     The design (src/lib.rs, ``WordBoundsIter``): the whole segmentation
     (the same detached core pass the list API runs) computes the bounds
@@ -2597,25 +2554,96 @@ def test_word_bounds_iter_in_a_thread_keeps_the_event_loop_at_heartbeat_granular
     heartbeat gap collapses back to the ping-floor band every other
     str-in cell sits in.
 
-    The tradeoff, recorded in docs/performance.md,
-    measured the opposite way round from the design's expectation: the
-    full drain measured 347ms (min-of-3) against the list API's 724ms in
-    the same process; the per-``__next__`` tuple path is faster per bound
-    than the list-return conversion, so the iterator wins on both axes at
-    this size (gap band above, wall ~2.1x). The list API stays the right
-    shape for small inputs and one-shot batch work; the iterator is the
-    shape for whole-file segmentation on a live loop.
-
-    Measured on the dev box (ambient load 4.4-4.6, 3 samples): construction
-    plus full drain: worst gaps 15.4ms of 327-358ms walls (0.04-0.05),
-    inside both shared budgets; the construction's own detached pass is the
-    same ~175ms core the list API runs."""
+    Measured with the corpus in ambient load ~30 on a 16-core box, five
+    samples: worst gaps 31-60ms of 296-499ms walls (0.10-0.14, inside both
+    shared budgets), the construction's detached pass dominating the wall. The
+    wall contrast, min-of-3 in the same process: 192ms against the list API's
+    218ms and the count core's 48ms, so the two list shapes now marshal at
+    about the same speed and the iterator's advantage is peak retention (it
+    never builds the Python tuple list, and the caller never pays the teardown
+    of one), not a faster per-span path. Both shapes meet the shared budgets;
+    the iterator stays the whole-file shape on a live loop."""
     corpus = prose(size_bytes)
 
     def consume() -> int:
         return sum(1 for _ in tors.word_bounds_iter(corpus))
 
     asyncio.run(_assert_loop_stays_responsive(lambda: asyncio.to_thread(consume)))
+
+
+def _word_spelling_calls(
+    text: str, filter_name: str
+) -> tuple[tuple[str, Callable[[], object]], ...]:
+    """The three word spellings over one text and filter, one shared definition
+    so the two native-detach cells below probe the same calls (a probe whose
+    spelling drifted from its sibling's would prove nothing about the sibling)."""
+    return (
+        ("tors.word_bounds", lambda: tors.word_bounds(text, filter=filter_name)),
+        (
+            "tors.word_bounds_iter construction",
+            lambda: tors.word_bounds_iter(text, filter=filter_name),
+        ),
+        ("tors.word_count", lambda: tors.word_count(text, filter=filter_name)),
+    )
+
+
+@pytest.mark.parametrize("filter_name", ["all", "non_whitespace", "alphanumeric"])
+def test_word_bounds_and_word_count_sparse_native_passes_release_the_gil(filter_name: str) -> None:
+    """The word list, iterator and count spellings all run their whole native
+    pass under ``py.detach`` even when the answer is a single span.
+
+    The corpus is one token: ``"a"`` repeated to 12 MiB, a 12.58M-codepoint
+    text with one UAX #29 word segment for every filter, so the detached
+    segmentation is the whole cost and the return shapes add nothing: the list
+    API's ``slice_to_list`` takes its one-shot branch (one span, far under
+    ``GIL_YIELD_CHUNK``), the iterator construction fills its eager native
+    buffer without marshalling a tuple, and the count returns an int. With
+    automatic GIL switching disabled, the heartbeat thread can only advance
+    while a call releases the GIL, so dropping ``py.detach`` from any of the
+    three wrappers (the scan then runs GIL-held for its full ~13-25ms) leaves
+    the heartbeat at its baseline and fails the cell.
+
+    A single-token text is the sparse shape: the chunked marshalling's GIL
+    yields never run here, so the pin is the detach itself rather than the yield
+    cadence the cell above measures."""
+    text = "a" * (12 * _MIB)
+    single_span = [(0, len(text))]
+    assert tors.word_bounds(text, filter=filter_name) == single_span
+    assert list(tors.word_bounds_iter(text, filter=filter_name)) == single_span
+    assert tors.word_count(text, filter=filter_name) == 1
+    _assert_operations_release_gil(_word_spelling_calls(text, filter_name), repetitions=1)
+
+
+# Whitespace, punctuation and emoji only: ``unicode_words`` selects nothing
+# from this unit while the walk still traverses every scalar, so it is the
+# all-filtered-out shape (4 MiB of UTF-8 is ~2.0M codepoints and ~1.46M UAX #29
+# word segments, none of them alphanumeric).
+_WORD_FILTER_NOTHING_UNIT = " \u2014!.,\u200b \U0001F9D1\u200D\U0001F52C "
+
+
+def test_word_bounds_alphanumeric_all_filtered_out_scan_releases_the_gil() -> None:
+    """All three word spellings still scan the whole text under ``py.detach``
+    when the ``"alphanumeric"`` filter selects nothing.
+
+    An all-filtered-out input is the sparse end of the ``"alphanumeric"``
+    filter: 4 MiB of whitespace, punctuation and emoji is ~1.46M word segments
+    sliced into ~2.0M codepoints, and none of it is alphanumeric, so the list
+    API marshals an empty list, the iterator's eager buffer is
+    empty and the count is 0. The walk over every scalar is then the entire
+    cost, and it deletes nothing: without ``py.detach`` the loop would be held
+    for the whole walk while the answer was already known to be empty, which is
+    exactly the shape a caller reading a filtered count on a live loop sits
+    behind. The three asserted calls warm the one-time O(input) UTF-8
+    materialization of the non-ASCII argument, so it cannot mask the detached
+    pass the probe measures."""
+    unit = _WORD_FILTER_NOTHING_UNIT
+    text = unit * (4 * _MIB // len(unit.encode("utf-8")))
+    assert tors.word_bounds(text, filter="alphanumeric") == []
+    assert list(tors.word_bounds_iter(text, filter="alphanumeric")) == []
+    assert tors.word_count(text, filter="alphanumeric") == 0
+    _assert_operations_release_gil(
+        _word_spelling_calls(text, "alphanumeric"), repetitions=1
+    )
 
 
 def _invalid_utf8_corpus(size_bytes: int) -> bytes:
@@ -3057,10 +3085,10 @@ def test_diff_opcodes_near_identical_in_a_thread_keeps_the_event_loop_at_heartbe
 # 100ms ceiling, which a several-fold marshalling blowout at this op count
 # would still clear (measured band 20.4-26.3ms; ~5x the ~10-15ms marshalling
 # share lands at ~60-75ms < 100ms). 60ms sits ~2.3x above the measured worst
-# gap and ~5x above the marshalling share itself; the word_bounds-precedent
-# derivation (a bespoke ceiling ~2x above the measured band), sized to catch
-# the blowout class (per-op PyString construction, per-op tuple churn) while
-# tolerating ping-floor wobble under load. The shared 0.30 ratio budget is
+# gap and ~5x above the marshalling share itself; a bespoke ceiling sized
+# ~2x above the measured band (the dense-search cell's derivation), which
+# catches the blowout class (per-op PyString construction, per-op tuple churn)
+# while tolerating ping-floor wobble under load. The shared 0.30 ratio budget is
 # the detach-regression discriminator alongside it (a held diff shows ratio
 # ~1.0 against these ~1.6s walls).
 _DIFF_SHUFFLED_CEILING_S = 0.060
@@ -3071,7 +3099,7 @@ def test_diff_opcodes_shuffled_pair_marshalling_band_is_pinned_against_regressio
     size_bytes: int,
 ) -> None:
     """The diff claim on the many-opcode shape: the O(ops) return
-    marshalling made visible (the ``word_bounds`` list-shape class, applied to
+    marshalling made visible (the plain-``Vec`` list class, applied to
     a function whose output is a list by necessity): the character-level diff
     of the 12 MiB shuffled pair (same content, different line order, the
     corpus that makes the opcode count large). The diff itself is detached
@@ -3085,7 +3113,7 @@ def test_diff_opcodes_shuffled_pair_marshalling_band_is_pinned_against_regressio
     ~10-15ms for 103,421 opcodes, ~0.1-0.15µs per opcode.
 
     The cell pins the band pass-on-first-clean over both budgets: the 60ms
-    bespoke ceiling (the word_bounds-precedent marshalling-band pin, catching
+    bespoke ceiling (the bespoke marshalling-band pin, catching
     a several-fold marshalling blowout the shared 100ms ceiling would let
     through at this op count) and the shared 0.30 ratio (a detach regression
     holds the whole ~1.6s wall). The op count is reported in the failure
@@ -3166,13 +3194,11 @@ def test_find_patterns_sparse_in_a_thread_keeps_the_event_loop_at_heartbeat_gran
     )
 
 
-# The dense cell's budgets: the word_bounds-precedent marshalling-band pin,
-# with the ratio recalibrated to this cell's structurally higher marshalling
-# share: the search core is ~3.5x faster than segmentation, so the O(matches)
-# marshalling is a larger fraction of the wall (measured 0.76-0.80, against
-# word_bounds' 0.72-0.74). 0.90 sits ~1.125x above the worst measured ratio
-# and ~10% below the ~1.0 a detach regression shows; the same derivation
-# shape as _WORD_BOUNDS_RATIO_BUDGET, sized for this band. The 400ms ceiling
+# The dense cell's budgets: a bespoke marshalling-band pin, with the ratio
+# derived from this cell's own marshalling share: the search core is fast, so
+# the O(matches) marshalling is most of the wall (measured 0.76-0.80). 0.90
+# sits ~1.125x above the worst measured ratio
+# and ~10% below the ~1.0 a detach regression shows. The 400ms ceiling
 # is ~2.3x above the measured 171.0-174.7ms worst gaps (the diff-shuffled
 # cell's margin), sized to catch a several-fold marshalling blowout the
 # shared 100ms ceiling is not sized for at 1.28M matches.
@@ -3197,7 +3223,7 @@ def test_find_patterns_dense_marshalling_band_is_pinned_against_regression(
     size_bytes: int,
 ) -> None:
     """The dense-search claim: the O(matches) return marshalling made
-    visible (the ``word_bounds``/``diff_opcodes`` list-shape class, applied
+    visible (the plain-``Vec`` list class, applied
     to a function whose output is a list by necessity): the 17-word dense
     pattern set over the plain 12 MiB prose corpus, 1,284,724 matches. The
     search itself is detached (walls 214-224ms measured); the GIL-held
@@ -3209,13 +3235,13 @@ def test_find_patterns_dense_marshalling_band_is_pinned_against_regression(
     1.28M 3-tuples, ~0.13µs per match.
 
     The cell pins the band pass-on-first-clean over both budgets: the 400ms
-    bespoke ceiling (the word_bounds-precedent marshalling-band pin) and the
+    bespoke ceiling (the bespoke marshalling-band pin) and the
     0.90 ratio budget (the detach discriminator: a held search shows ratio
     ~1.0 against these ~215ms walls; see the constant's comment for why 0.90
-    and not word_bounds' 0.85). The match count is reported in the failure
+    rather than the shared 0.30). The match count is reported in the failure
     detail, never asserted; it is the corpus's business, not a contract.
 
-    The advisory verdict's magnitude bound (the mutation finding: an
+    The advisory verdict's magnitude bound (the lost-detach case: an
     unconditional band excuse passed a lost detach at ratio 1.00): the
     band-stretch excuse covers only GIL-signature strikes under 4 x 174.7ms
     = 699ms of gap AND under max(0.90, 1.15 x 0.80) = 0.92 of ratio (see
@@ -3224,11 +3250,11 @@ def test_find_patterns_dense_marshalling_band_is_pinned_against_regression(
     axis, and the observed load-stretch (165 -> 217ms, ratio intact) stays
     well inside both bounds.
 
-    Guidance (the word_bounds finding's shape, recorded in
-    docs/performance.md): ~0.13µs of GIL hold per match: ~13ms at 100k
-    matches (document scale), ~170ms at 1.28M (whole-corpus keyword sweeps);
-    callers producing millions of matches are the streaming-API question the
-    word_bounds finding already raised."""
+    Guidance (recorded in docs/performance.md): ~0.13µs of GIL hold per
+    match on a plain-``Vec`` list return: ~13ms at 100k matches (document
+    scale), ~170ms at 1.28M (whole-corpus keyword sweeps); callers producing
+    millions of matches are the streaming-API question ``find_patterns_iter``
+    exists to answer."""
     text = prose(size_bytes)
     patterns = list(SEARCH_DENSE_PATTERNS)
     match_counts: list[int] = []
@@ -3252,7 +3278,7 @@ def test_find_patterns_dense_marshalling_band_is_pinned_against_regression(
     if not strikes:
         _excuse_starvation("the find_patterns marshalling band", ratio_strikes)
         return
-    # The 0.90 budget is the advisory list-shape class (the by-design
+    # The 0.90 budget is the advisory plain-``Vec`` list class (the by-design
     # GIL-held match-list marshalling dominates the wall): the band pin is
     # advisory under the doctrine, bounded by the magnitude gate -- a
     # GIL-signature strike past the band's own magnitude raises here (the
@@ -3282,7 +3308,7 @@ def test_replace_many_dense_in_a_thread_keeps_the_event_loop_at_heartbeat_granul
     plain 12 MiB prose corpus: one automaton build, one scan, one splice,
     all detached, and the return is one ~10 MiB string, so the GIL-held
     residue is the O(entries) argument walk plus that single string's
-    marshalling: the no-list-shape-class prediction of the crate GIL
+    marshalling: the no-list prediction of the crate GIL
     model, measured to be exactly the ping-floor band.
 
     Measured on the dev box (ambient load 2.0, 5 samples): worst gaps
@@ -3320,7 +3346,7 @@ def test_scrub_log_text_in_a_thread_keeps_the_event_loop_at_heartbeat_granularit
     once per unit (the protocol and unified secret no-fire lanes execute too),
     and the return is one string, so the GIL-held residue is the argument
     borrow plus that single string's marshalling — ``detached_transform``'s
-    classes, the no-list-shape prediction again. The base cell's
+    classes, the no-list prediction again. The base cell's
     budgets are unchanged by the extended key set: this cell IS the new
     rule's GIL cell (the default chain runs the widest key set).
 
@@ -3357,7 +3383,7 @@ def test_scrub_pii_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     plus one phone pass plus every token digest, all under the one
     ``py.detach``, and the return is one ~11.8 MiB string, so the
     GIL-held residue is the argument borrow plus that single string's
-    marshalling: ``replace_many`` dense's no-list-shape class exactly
+    marshalling: ``replace_many`` dense's no-list class exactly
     (the structural contrast with ``find_patterns``' per-match tuples).
 
     Measured on the dev box (ambient load ~3.5, 3 samples): worst gaps
@@ -3419,7 +3445,7 @@ def test_scrub_secrets_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity
     (every grammar walk, every splice, every token digest) under the one
     ``py.detach``, and the return is one ~9 MiB string, so the GIL-held
     residue is the argument borrow plus that single string's
-    marshalling: the scrub_pii cell's no-list-shape class exactly.
+    marshalling: the scrub_pii cell's no-list class exactly.
 
     Measured on the dev box (ambient load ~3): worst gap ~9ms of a
     237ms wall (ratio 0.04, inside the ping floor) -- the scan is
@@ -3475,7 +3501,7 @@ def test_fold_with_offsets_in_a_thread_keeps_the_event_loop_at_heartbeat_granula
     per-character offset maps) under one ``py.detach``, returning a
     ``FoldedText`` whose text is ONE marshalled string plus a retained native
     index vector. The GIL-held residue is therefore the argument borrow and
-    that one string -- the no-list-shape class -- plus each ``.origins`` read,
+    that one string -- the no-list class -- plus each ``.origins`` read,
     which this cell does NOT do (the vector stays native until a caller asks,
     so it is not part of the detached pass's residue).
 
@@ -3570,7 +3596,7 @@ def test_compiled_redactor_scrub_in_a_thread_keeps_the_event_loop_at_heartbeat_g
     validator, one kv) over a fire-dense 12 MiB corpus, the whole staged
     pipeline (candidate generation, filters, overlap resolution, splice) under
     one ``py.detach``, returning ONE string. The GIL-held residue is the
-    argument borrow plus that string: the no-list-shape class, and the reason
+    argument borrow plus that string: the no-list class, and the reason
     ``scrub`` (not ``find_spans``) is the cell -- a span report's O(spans)
     list marshalling is its own band, not this contract.
 
@@ -3646,7 +3672,7 @@ def test_compiled_redactor_matched_labels_in_a_thread_keeps_the_event_loop_at_he
 ) -> None:
     """The classification of that same no-splice scan: ``matched_labels``
     walks every rule over the raw lane inside its single ``py.detach`` and
-    returns an EMPTY list, so the no-list-shape class applies -- the GIL-held
+    returns an EMPTY list, so the no-list class applies -- the GIL-held
     residue is the argument borrow alone. A lost detach pins the whole walk as
     one gap at ratio ~1.0, which is what this cell convicts."""
     redactor = _consumer_redactor()
@@ -3894,8 +3920,8 @@ def test_sentence_bounds_in_a_thread_keeps_the_event_loop_at_heartbeat_granulari
     size_bytes: int,
 ) -> None:
     """The sentence claim, list spelling: the whole UAX #29 sentence
-    segmentation runs under ``py.detach`` (the word_bounds pair's GIL
-    model exactly), and the GIL-held residue is the O(sentences) 2-tuple
+    segmentation runs under ``py.detach`` (the word family's GIL model
+    exactly), and the GIL-held residue is the O(sentences) 2-tuple
     marshalling. Sized to 32 MiB (up from 12 MiB after unicode-segmentation
     1.14.0 cut the 12 MiB wall from ~185-190ms down to ~70ms, pushing the
     marshalling+floor ratio to ~0.31 against the 0.30 budget). At 32 MiB the
@@ -3954,12 +3980,13 @@ def test_chunk_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
 
     Per-member parameters (``_chunk_family_calls``), sized for
     piece-count-heavy outputs where the O(chunks) marshalling is real
-    but not the word_bounds 428-497ms list-shape class (measured piece
-    counts at 12 MiB): ``chunk_text``/``chunk_hierarchical`` default at
+    but well under the plain-``Vec`` list class's 3.67M-span scale (measured
+    piece counts at 12 MiB): ``chunk_text``/``chunk_hierarchical`` default at
     ``max_chars=200`` (64,278 / 111,024 pieces); ``chunk_by_words`` (and
     the ``_iter`` full drain) at 20 words per chunk (129,528 pieces,
-    1/28th of word_bounds' 3.67M: the sentence_bounds band class, not
-    the list-shape blowout); ``chunk_by_sentences`` at 5 sentences per
+    1/28th of the 3.67M word segments 12 MiB of prose yields: the
+    sentence_bounds band class, not
+    the plain-``Vec`` list blowout); ``chunk_by_sentences`` at 5 sentences per
     chunk (44,410); ``chunk_by_paragraphs`` (and the ``_iter`` full
     drain) at 1 paragraph per chunk (37,008: the corpus's coarsest unit
     is a 5-line ~340-byte block, so 1-per-chunk is its piece-heaviest
@@ -3995,8 +4022,8 @@ def test_chunk_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
       detached cores with marshalling residues far under the ceiling
       (bands below), so a detach regression holds the whole wall and
       blows the 100ms ceiling in every sample. The ceiling alone is NOT
-      the pin -- the reviewer's mutation falsified that (a lost detach
-      excused as an "advisory band"): the pin is the magnitude-gated
+      the pin -- a lost detach excused as an "advisory band" falsified
+      that: the pin is the magnitude-gated
       verdict (``_excuse_band_or_raise``, via this cell's per-member
       band inputs ``_FAMILY_BAND_GAP_TOP_S``). Each member's by-design
       blocked-ms band (its pre-PR green worst gaps, listed per member
@@ -4032,12 +4059,12 @@ def test_chunk_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
       pieces; ceiling margin ~7.6x.
     - ``chunk_by_words``: 10.4-19.4ms of 170-175ms walls (0.06-0.11):
       the floor plus ~0-9ms of GIL-held 2-tuple construction for
-      129,528 pieces (~0.005-0.07µs per piece, the word_bounds
+      129,528 pieces (~0.005-0.07µs per piece, the word family's
       per-element band); margin ~5.2x at the worst gap.
     - ``chunk_by_words_iter`` full drain: 10.6-11.9ms of 164-168ms
       walls (0.06-0.07): the floor plus ~0-1.5ms of per-``__next__``
-      contention for the same 129,528 handoffs, the word_bounds_iter
-      band's shape at 1/28th its piece count; margin ~8.4x.
+      contention for the same 129,528 handoffs, the ``word_bounds_iter``
+      drain's band shape at 1/28th its piece count; margin ~8.4x.
     - ``chunk_by_sentences``: 10.3-10.7ms of 187-190ms walls
       (0.05-0.06); margin ~9.3x.
     - ``chunk_by_paragraphs``: 10.1-11.0ms of 3.4-3.9ms walls
@@ -4050,7 +4077,7 @@ def test_chunk_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
       marshalling was only ever ~1ms, and the certificate scanners
       collapsed the list twin's own wall from the former 12-13ms to
       ~3.5ms, so the two spellings wall about the same here; the
-      word_bounds_iter finding's per-``__next__`` advantage needs the
+      ``word_bounds_iter`` drain's advantage needs the
       3.67M-piece scale to show; margin ~9.0x.
     - ``chunk_by_lines``: 10.6-11.0ms of 4.4-5.5ms walls (2.0-2.4, the
       same artifact); margin ~9.1x.
@@ -4074,8 +4101,8 @@ def test_chunk_family_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     band made visible at a sane piece count: the no-list-class floor
     (~10-11ms) where pieces are absent or few, up to ~9ms over the
     floor at 64-130k pieces, ~20-31ms at 370k; every member far under
-    the ceiling, none anywhere near the word_bounds list shape's
-    428-497ms at 3.67M."""
+    the ceiling, none near the several-hundred-ms holds a plain-``Vec`` return
+    reaches at the word family's 3.67M-span scale."""
     corpus = _CORPORA["chatlog"](12 * _MIB)
     calls = _chunk_family_calls(corpus)
     asyncio.run(
@@ -4092,8 +4119,8 @@ def para_soup(target_bytes: int) -> str:
     """The paragraph-soup corpus for the paragraph scanner's heaviest drain
     cell below: one single-character paragraph per 3-byte unit ("a\\n\\n"),
     repeated to ``target_bytes`` (UTF-8, like every corpus builder's sizing),
-    so 12 MiB holds 4,194,304 paragraphs: word_bounds' 3.67M-segment
-    piece-count class, ~113x the chatlog corpus's 37k. Pure ASCII and
+    so 12 MiB holds 4,194,304 paragraphs: the 3.67M word segments 12 MiB of
+    prose yields, ~113x the chatlog corpus's 37k piece count. Pure ASCII and
     deterministic like every corpus in this module; the break-soup shape (a
     blank-line run every 3 bytes) is the paragraph scanner's density guard
     at its densest."""
@@ -4115,12 +4142,12 @@ def test_chunk_by_paragraphs_iter_soup_drain_keeps_the_event_loop_at_heartbeat_g
     enlargement precedent: when a wall sits under the floor, grow the
     input until the budgets resolve): ``chunk_by_paragraphs_iter`` at one
     paragraph per chunk over 12 MiB of paragraph soup (4,194,304 pieces,
-    the word_bounds piece-count class), fully drained.
+    the 3.67M-span piece-count class), fully drained.
 
     Why the ``_iter`` spelling and not the list twin: at this piece count
-    the list shape's O(pieces) GIL-held 2-tuple marshalling is the
-    word_bounds list-shape class (~0.1µs per piece, a several-hundred-ms
-    hold), structurally over the 100ms ceiling in the green state: the
+    the list shape's O(pieces) GIL-held 2-tuple marshalling (the
+    plain-``Vec`` list class, ~0.1µs per piece, a several-hundred-ms
+    hold) is structurally over the 100ms ceiling in the green state: the
     exact disclosed cost the streaming twins exist to avoid, so only the
     drain can take the shared budgets.
 
@@ -4299,8 +4326,7 @@ def test_find_patterns_iter_dense_drain_in_a_thread_keeps_the_event_loop_at_hear
     and the count core's 28.3ms: the drain is the ~28-31ms construction
     scan plus ~86-90ms of 1.28M per-``__next__`` 3-tuple handoffs (~70ns
     per match, against the list shape's ~0.13µs per match of GIL-held
-    marshalling), so the iterator wins both axes at that size (the
-    word_bounds_iter finding's shape: 347ms vs 724ms there).
+    marshalling), so the iterator wins both axes at that size.
 
     Residuals, stated rather than thresholded away: (1) a
     construction-only detach regression (the scan held, the handoffs
@@ -4353,7 +4379,7 @@ def test_quote_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     """The percent-encode claim: the whole escape scan runs under
     ``py.detach``, and the GIL-held residue is the argument borrow plus
     the marshalling of one output string (~5/4 the input at this corpus),
-    the no-list-shape class, ``replace_many``'s band shape.
+    the no-list class, ``replace_many``'s band shape.
 
     Measured on the dev box (ambient load 0.4-5.2, 3 samples per cell,
     prose corpus):
@@ -4461,7 +4487,7 @@ def test_get_close_matches_bulk_in_a_thread_keeps_the_event_loop_at_heartbeat_gr
     run under ``py.detach``, and the GIL-held residue is the O(candidates)
     argument walk plus the ping floor: the returned elements are the
     original candidate objects (references, zero marshalling per hit,
-    pinned in tests/test_similarity.py), so there is no list-shape class
+    pinned in tests/test_similarity.py), so there is no plain-``Vec`` list class
     at all.
 
     Measured on the dev box (ambient load 4.1-5.2, 3 samples): worst
@@ -4699,8 +4725,8 @@ def test_minhash_signature_in_a_thread_keeps_the_event_loop_at_heartbeat_granula
     ``py.detach``, and the return marshalling is bounded by contract at
     ``num_perm`` ints (<= 1024), so the GIL-held residue is the argument
     borrow plus at most a thousand fresh ints -- two orders of magnitude
-    under the word_bounds 3.67M-tuple band at the same corpus size, the
-    structural reason no streaming twin exists for this shape.
+    under the plain-``Vec`` list class's 3.67M-tuple band at the same corpus
+    size, the structural reason no streaming twin exists for this shape.
 
     Measured on the dev box (macOS/arm64, ambient load ~2, 3 samples per
     cell, ``num_perm`` 128):
@@ -4784,7 +4810,7 @@ def test_lsh_candidates_in_a_thread_keeps_the_event_loop_at_heartbeat_granularit
     the hashing sweep runs at full length): worst gaps 32-53ms of
     68-86ms walls (ratios 0.47-0.61), the walk the dominant share, the
     detached pass the rest. The advisory verdict's magnitude bound (the
-    mutation finding): the band-stretch excuse covers only GIL-signature
+    lost-detach case): the band-stretch excuse covers only GIL-signature
     strikes under 4 x 53ms = 212ms of gap AND under max(0.75, 1.15 x 0.61)
     = 0.75 of ratio (``_LSH_BAND_GAP_TOP_S``); a strike at/above either
     raises even in this advisory cell."""
@@ -4839,7 +4865,7 @@ def test_content_hash_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity(
     and the residue/wall ratio is the load-stable constant this cell
     pins, not a size-dependent quantity.
 
-    The advisory verdict's magnitude bound (the mutation finding): the
+    The advisory verdict's magnitude bound (the lost-detach case): the
     band-stretch excuse covers only GIL-signature strikes under 4 x 32.2ms
     = 129ms of gap AND under max(0.80, 1.15 x 0.60) = 0.80 of ratio (see
     ``_CONTENT_HASH_BAND_GAP_TOP_S``); a strike at/above either raises
@@ -5001,15 +5027,16 @@ _UUID7_BATCH_TEXT = "01977420-dc00-7abc-9def-98765432100f"
 # 27-118ms at 17-19 (N=8M), a band that is roughly wall-independent
 # (per-tick reacquisition delay) while a wholesale GIL hold of the loop
 # shows gap ~= wall. N is therefore sized by separation, the
-# word_bounds-precedent derivation: at 8M calls the walls (~0.9-1.2s
+# bespoke-ceiling derivation: at 8M calls the walls (~0.9-1.2s
 # measured) put the wholesale-hold regression class at ~0.9-1.2s of gap,
 # far above the load band, and the 400ms bespoke ceiling sits ~3.4x above
 # the worst measured loaded-band gap (118ms) and ~2.2-3x below the hold
 # class. The suite's shared 100ms ceiling is structurally at risk for
 # this shape under sustained load (the first full-gate run flaked on it:
 # all 3 samples dirty at ambient load 8-12, the int-out pair's detach
-# churn contending hardest), so this cell carries its own ceiling, the
-# word_bounds/list-shape situation; the shared 0.30 ratio budget stays
+# churn contending hardest), so this cell carries its own ceiling (the
+# chunk-contention class the load band describes); the shared 0.30 ratio
+# budget stays
 # (2.7x above the worst measured loaded-band ratio, 0.11; the hold class
 # sits at ~1.0 and fails it by >3x). The one regression this cell
 # honestly CANNOT catch is a lost py.detach on the int-out pair: the
@@ -5212,7 +5239,7 @@ def test_rank_fuse_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity() -
     removes that alignment artifact. A lost detach still holds the worker
     across all four calls and exceeds the existing gap/ratio magnitude bound.
 
-    The advisory verdict's magnitude bound (the mutation finding): the
+    The advisory verdict's magnitude bound (the lost-detach case): the
     band-stretch excuse covers only GIL-signature strikes under 4 x 28.4ms
     = 114ms of gap AND under max(0.80, 1.15 x 0.74) = 0.851 of ratio (see
     ``_RANK_BAND_GAP_TOP_S``); a strike at/above either raises even in
@@ -5319,7 +5346,7 @@ def test_score_fuse_in_a_thread_keeps_the_event_loop_at_heartbeat_granularity() 
     (hash-expensive ids push the GIL-held share toward 1.0) carries
     over verbatim -- recorded, not re-pinned, in test_score_fusion.py.
 
-    The advisory verdict's magnitude bound (the mutation finding): the
+    The advisory verdict's magnitude bound (the lost-detach case): the
     band-stretch excuse covers only GIL-signature strikes under 4 x
     170ms = 680ms of gap (the band top: the dev box's 200k blocked-ms
     worst, ~0.74 x its 230ms wall; this box's own measured top is
@@ -5379,8 +5406,8 @@ def test_ground_sentences_in_a_thread_keeps_the_event_loop_at_heartbeat_granular
     cell's shape): the whole segment/tokenize/score pass (sentence
     segmentation, the grounding tokenizer, and every sentence's ROUGE-W DP)
     runs under one ``py.detach``, and the GIL-held residue is the
-    O(sentences) 4-key dict marshalling (the ``word_bounds`` list-shape
-    class; ~222k sentences at 12 MiB of the chatlog corpus, the
+    O(sentences) 4-key dict marshalling (the plain-``Vec`` list class;
+    ~222k sentences at 12 MiB of the chatlog corpus, the
     sentence_bounds cell's segment density).
 
     Ceiling-only (``ratio_budget=None``, the chunk-family precedent): the
@@ -5402,7 +5429,7 @@ def test_ground_sentences_in_a_thread_keeps_the_event_loop_at_heartbeat_granular
     the dict band, ~2x margin) the ceiling-only cell passes as designed
     and a held pass (~400ms) still misses the ceiling in every sample.
 
-    The advisory verdict's magnitude bound (the mutation finding): the
+    The advisory verdict's magnitude bound (the lost-detach case): the
     band-stretch excuse covers only GIL-signature strikes under 4 x 50ms
     = 200ms of gap (``_GROUND_SENTENCES_BAND_GAP_TOP_S``, the gap axis
     only -- the cell is ceiling-only); a strike at/above it raises even
@@ -5452,8 +5479,9 @@ def test_grounding_coverage_in_a_thread_keeps_the_event_loop_at_heartbeat_granul
 # - chunk_to_offsets never calls back: the O(tokens) argument walk (the
 #   standard extraction class over a Python list of (start, end) tuples)
 #   is its only GIL-held residue before one end-to-end py.detach pack.
-#   That walk is the word_bounds list-marshalling class on the input side
-#   (O(n) tuple extraction under the GIL), so the cell carries a bespoke
+#   That walk is the O(n) input-side extraction class (the plain-``Vec``
+#   list class's mirror: tuple extraction under the GIL), so the cell carries
+#   a bespoke
 #   ratio budget derived from its measured band (the measured-band
 #   ratio-budget pattern: measured 0.25-0.29 at 2 MiB (493,440 token
 #   spans, extraction ~19ms of 65-73ms walls, ambient load 1-2), 0.60
