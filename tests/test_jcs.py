@@ -296,11 +296,21 @@ class TestStringEscaping:
         precomposed = "\u00c5"
         assert canonical_json_jcs(decomposed) == '"A\u030a"'
         assert canonical_json_jcs(decomposed) != canonical_json_jcs(precomposed)
+        assert canonical_json_jcs({decomposed: 1, precomposed: 2}) == (
+            '{"A\u030a":1,"\u00c5":2}'
+        )
 
     def test_raw_runs_and_escapes_interleave(self) -> None:
         assert canonical_json_jcs("a\u0000\u0008\u001f\u007f\u00e9\U0001f602\t") == (
             '"a\\u0000\\b\\u001f\u007f\u00e9\U0001f602\\t"'
         )
+
+    def test_a_str_subclass_value_is_read_by_content(self) -> None:
+        class ShoutingStr(str):
+            def __str__(self) -> str:
+                return self.upper()
+
+        assert canonical_json_jcs(ShoutingStr("caf\u00e9")) == '"caf\u00e9"'
 
     def test_a_lone_surrogate_in_a_value_raises_unicode_encode_error(self) -> None:
         with pytest.raises(UnicodeEncodeError, match="surrogates not allowed"):
@@ -489,6 +499,14 @@ class TestContainers:
         with pytest.raises(RecursionError, match="untrusted-input ceiling"):
             canonical_json_jcs(value)
 
+    def test_node_count_ceiling_accepts_the_cap_and_refuses_one_over(self) -> None:
+        at_cap = [None] * 1_999_999  # leaves + the list = 2M visited nodes
+        assert content_hash(at_cap, spec="jcs") == _digest(canonical_json_jcs(at_cap))
+        with pytest.raises(ValueError, match="visits too many objects"):
+            canonical_json_jcs([None] * 2_000_000)
+        with pytest.raises(ValueError, match="visits too many objects"):
+            content_hash([None] * 2_000_000, spec="jcs")
+
     def test_a_list_subclass_is_read_through_iter(self) -> None:
         class Reversed(list[int]):
             def __iter__(self):  # type: ignore[override]
@@ -541,6 +559,8 @@ class TestDictSubclassHooks:
 
         with pytest.raises(ValueError, match="must not repeat a key name"):
             canonical_json_jcs(Repeating())
+        with pytest.raises(ValueError, match="must not repeat a key name"):
+            content_hash(Repeating(), spec="jcs")
 
     def test_a_non_pair_items_yield_is_refused(self) -> None:
         class Ragged(dict[str, int]):
@@ -573,6 +593,35 @@ class TestDictSubclassHooks:
             value = outer
         with pytest.raises(RecursionError, match="maximum recursion depth exceeded"):
             canonical_json_jcs(value)
+
+    def test_cycles_created_by_subclass_hooks_are_refused(self) -> None:
+        class SelfItems(dict[str, object]):
+            def items(self):  # type: ignore[override]
+                return [("self", self)]
+
+        class SelfList(list[object]):
+            def __iter__(self):  # type: ignore[override]
+                return iter((self,))
+
+        for value in (SelfItems(), SelfList()):
+            with pytest.raises(ValueError, match="circular reference detected"):
+                canonical_json_jcs(value)
+
+    def test_unbounded_subclass_hooks_abort_with_value_error(self) -> None:
+        import itertools
+
+        class InfiniteList(list[int]):
+            def __iter__(self):  # type: ignore[override]
+                return itertools.repeat(1)
+
+        class InfiniteItems(dict[str, int]):
+            def items(self):  # type: ignore[override]
+                return itertools.repeat(("k", 1))
+
+        for value in (InfiniteList(), InfiniteItems()):
+            with pytest.raises(ValueError, match="unbounded hook") as exc_info:
+                canonical_json_jcs(value)
+            assert "1000000" not in str(exc_info.value), "cap value leaked"
 
 
 class TestValueTypes:

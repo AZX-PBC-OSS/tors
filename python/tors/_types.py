@@ -26,11 +26,13 @@ from typing import Any, Literal, Protocol, TypedDict
 # or `MappingProxyType`.
 #
 # Dict keys are restricted to `str | int | float | bool | None` (anything else
-# is a `TypeError`). Non-str keys hash as their JSON spelling ("1", "1.0",
-# "true", "null"), so dicts that compare equal under Python's key aliasing
+# is a `TypeError`). Under the default `content_hash(..., spec="python")`,
+# non-str keys hash as their JSON spelling ("1", "1.0", "true", "null"), so
+# dicts that compare equal under Python's key aliasing
 # ({True: x} == {1: x} == {1.0: x}) hash differently; canonicalize numeric-key
-# dicts before using `content_hash` as a cache or dedup key. Recursive aliases
-# use forward references on every level below the top.
+# dicts before using that spec as a cache or dedup key. `spec="jcs"` and
+# `canonical_json_jcs` require `str` keys instead. Recursive aliases use forward
+# references on every level below the top.
 class _JSONMapping(Protocol):
     def __len__(self) -> int: ...
     def __iter__(self) -> Iterator[str | int | float | bool | None]: ...

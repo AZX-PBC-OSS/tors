@@ -8861,6 +8861,9 @@ is a microsecond pass, prefer the sync spelling there.
 def content_hash(obj: JSONValue, *, spec: ContentHashSpec = "python") -> str: ...
 ```
 
+`ContentHashSpec` is defined in `python/tors/_types.py` and re-exported as
+`tors.ContentHashSpec`.
+
 The object content hash: the lowercase-hex SHA-256 of the object's
 **canonical form**. The keyword-only `spec` argument picks the canonical
 form from a closed two-value set:
@@ -9060,7 +9063,7 @@ numbers during the detached emission); the
 canonical-form emission, the SHA-256, AND the owned tree's teardown run
 under one `py.detach` (the tree moves into the detached closure, so no
 deep-tree `Drop` tail holds the GIL after the digest), streaming into the
-hasher. At 12 MiB of the records corpus the walk's
+hasher. Under `spec="python"`, at 12 MiB of the records corpus the walk's
 worst heartbeat gap measured 23-32ms of 42-60ms walls (the stdlib
 spelling holds ~the whole wall: ratio 1.00 inline vs tors's 0.45-0.60;
 `tests/test_gil_release.py`), and the wall race with the full stdlib
@@ -9140,8 +9143,8 @@ lane here, unlike the default `content_hash` spec), and a duplicate key
 name raises `ValueError`. `list` and `tuple` serialize identically as
 `[...]`.
 
-**Bounds, subclasses, cycles: the shared walk.** The object walk is the
-same iterative, GIL-held walk `content_hash` runs: dict subclasses are
+**Bounds, subclasses, cycles: the shared walk.** The object walk shares
+`content_hash`'s iterative, GIL-held resource envelope: dict subclasses are
 read through their overridable `.items()`, list/tuple subclasses through
 `__iter__`, active-ancestor cycle markers raise `ValueError`, and the
 depth, visited-node, and per-container bounds are the untrusted-input
@@ -9152,7 +9155,8 @@ a nested child object's key order never disturbs its parent's.
 **GIL model.** The walk runs under the GIL; canonical-form emission
 (including number spelling) and the owned tree's teardown run under one
 `py.detach`, the same shape `content_hash` documents: a multi-MiB tree's
-emission never holds the loop.
+emission does not hold the GIL. A direct sync call still occupies the
+caller's own turn, so use the async spelling below for an event loop.
 
 ```python
 import hashlib
