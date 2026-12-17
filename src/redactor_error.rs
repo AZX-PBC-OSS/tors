@@ -20,6 +20,12 @@ pub const MAX_SPEC_BYTES: usize = 64 * 1024;
 /// Why a [`RedactorError`] was refused. The message alone does not say
 /// which kind it is, and a binding that string-matched its message would
 /// change behaviour silently the first time the wording changed.
+///
+/// `#[non_exhaustive]` because a new bounded-work refusal is additive: a
+/// binding that matched this set exhaustively would otherwise stop compiling
+/// on a minor release, or worse, take a fallback branch for a kind it has
+/// never seen.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RedactorErrorKind {
     /// A spec, an argument, or a fold mode was refused.
@@ -30,6 +36,9 @@ pub enum RedactorErrorKind {
     CharLimitExceeded,
     /// The text is longer than the configured `max_input_chars` budget.
     InputLimitExceeded,
+    /// A multi-round scan could neither reach a fixed point inside
+    /// `max_rounds` nor stay inside its growth ceiling.
+    RoundLimitExceeded,
 }
 
 impl RedactorErrorKind {
@@ -41,6 +50,7 @@ impl RedactorErrorKind {
             Self::SpanLimitExceeded => "span_limit_exceeded",
             Self::CharLimitExceeded => "char_limit_exceeded",
             Self::InputLimitExceeded => "input_limit_exceeded",
+            Self::RoundLimitExceeded => "round_limit_exceeded",
         }
     }
 }
@@ -79,8 +89,45 @@ impl RedactorError {
         }
     }
 
-    /// Is this one of the engine's three bounded-work refusals — the input,
-    /// character, or span budget?
+    /// The refusal for a text still changing after the compiled `max_rounds`:
+    /// the scan could not prove the output reached a fixed point inside its
+    /// round budget.
+    pub(crate) fn round_limit_exceeded(rounds: usize) -> Self {
+        Self {
+            kind: RedactorErrorKind::RoundLimitExceeded,
+            message: format!("max_rounds exceeded: still changing after {rounds} rounds"),
+        }
+    }
+
+    /// The refusal for a later-round splice that would pass the growth
+    /// ceiling `limit`, derived from a `input_bytes`-byte input and a
+    /// `round0_bytes`-byte first round.
+    pub(crate) fn growth_ceiling_exceeded(
+        input_bytes: usize,
+        round0_bytes: usize,
+        limit: usize,
+    ) -> Self {
+        Self {
+            kind: RedactorErrorKind::RoundLimitExceeded,
+            message: format!(
+                "max_rounds growth ceiling exceeded: {limit} bytes from a {input_bytes}-byte input and a {round0_bytes}-byte first round"
+            ),
+        }
+    }
+
+    /// The refusal for a growth ceiling the arithmetic cannot represent, so no
+    /// later round may run at all.
+    pub(crate) fn growth_ceiling_overflow(input_bytes: usize, round0_bytes: usize) -> Self {
+        Self {
+            kind: RedactorErrorKind::RoundLimitExceeded,
+            message: format!(
+                "max_rounds growth ceiling overflowed for a {input_bytes}-byte input and a {round0_bytes}-byte first round"
+            ),
+        }
+    }
+
+    /// Is this one of the engine's bounded-work refusals: the input,
+    /// character, span, or round budget?
     /// [`LimitPolicy::Redact`](crate::redactor_impl::LimitPolicy::Redact)
     /// answers exactly these and nothing else: a `Refused`
     /// (`FullstopRequiresNfkc`) is a bad argument, so the fail-closed
@@ -91,6 +138,7 @@ impl RedactorError {
             RedactorErrorKind::InputLimitExceeded
                 | RedactorErrorKind::SpanLimitExceeded
                 | RedactorErrorKind::CharLimitExceeded
+                | RedactorErrorKind::RoundLimitExceeded
         )
     }
 
@@ -143,8 +191,26 @@ mod tests {
                 RedactorErrorKind::InputLimitExceeded,
                 "input_limit_exceeded",
             ),
+            (
+                RedactorErrorKind::RoundLimitExceeded,
+                "round_limit_exceeded",
+            ),
         ] {
             assert_eq!(kind.as_str(), name, "{kind:?} wire name");
         }
+    }
+
+    #[test]
+    fn every_round_refusal_is_a_limit_overflow() {
+        for error in [
+            RedactorError::round_limit_exceeded(2),
+            RedactorError::growth_ceiling_exceeded(10, 20, 30),
+            RedactorError::growth_ceiling_overflow(usize::MAX, 0),
+        ] {
+            assert_eq!(error.kind(), RedactorErrorKind::RoundLimitExceeded);
+            assert!(error.is_limit_exceeded(), "{error} is a limit overflow");
+        }
+        let error = RedactorError::round_limit_exceeded(3);
+        assert!(error.message().contains("3"), "{}", error.message());
     }
 }

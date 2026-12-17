@@ -375,15 +375,20 @@ pub(crate) fn parse_key_limit_policy(
 }
 
 /// Classify a scan refusal for the WASM boundary. `refused` is what a bad
-/// *argument* is called in the caller's vocabulary; the three bounded-work
-/// kinds keep their own codes.
+/// *argument* is called in the caller's vocabulary; the bounded-work kinds
+/// keep their own codes.
 pub(crate) fn scrub_error(error: RedactorError, refused: ErrorCode) -> CoreError {
     let message = error.message().to_owned();
     match error.kind() {
         RedactorErrorKind::SpanLimitExceeded => CoreError::span_limit_exceeded(message),
         RedactorErrorKind::CharLimitExceeded => CoreError::char_limit_exceeded(message),
         RedactorErrorKind::InputLimitExceeded => CoreError::input_limit_exceeded(message),
-        RedactorErrorKind::Refused => CoreError::new(refused, message),
+        RedactorErrorKind::RoundLimitExceeded => CoreError::round_limit_exceeded(message),
+        // `RedactorErrorKind` is non-exhaustive, and `Refused` is its
+        // bad-argument arm: a kind added later must not borrow a bounded-work
+        // code that means something else, so it answers the caller's own
+        // refusal code instead.
+        _ => CoreError::new(refused, message),
     }
 }
 

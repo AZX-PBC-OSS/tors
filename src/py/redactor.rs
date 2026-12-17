@@ -708,6 +708,7 @@ impl CompiledRedactor {
             max_spans,
             max_input_chars,
             limit_policy,
+            ..CompiledRedactorOptions::default()
         };
         let core = py
             .detach(|| CoreRedactor::compile_with_options(specs, options))
