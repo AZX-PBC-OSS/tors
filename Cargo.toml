@@ -153,6 +153,14 @@ jsonschema = { version = "0.65", default-features = false, optional = true }
 # criterion's transitive, so the direct edge adds no new package — the same
 # precedent as aho-corasick and encoding_rs.
 serde_json = { version = "1.0.157", optional = true }
+# RFC 8785 (JCS) number serialization: ECMA-262 section 7.1.12.1
+# (`Number::toString`) is NOT what the `ryu` crate implements, so the JCS
+# surface adopts `ryu-js` (boa-dev's ECMAScript port of Ryu): pure Rust,
+# `no_std`, zero dependencies, and a safe `Buffer::format_finite` API (this
+# crate is zero-unsafe). Apache-2.0 OR BSL-1.0, inside deny.toml's allowlist
+# unchanged. Optional and enabled only by `full`: the lean
+# `redaction,utf16` graph and tors-wasm must stay free of it.
+ryu-js = { version = "1.0.4", optional = true }
 # The random-generation surface (`src/random_impl.rs`): `rand::rngs::SysRng`,
 # the per-call OS CSPRNG handle (backed by `getrandom`'s OS syscall) behind
 # the unseeded spelling of random_string/random_hex/random_b62/random_b64url/
@@ -425,6 +433,7 @@ full = [
     "dep:rphonetic",
     "dep:rs_merkle",
     "dep:rust-stemmers",
+    "dep:ryu-js",
     "dep:serde_json",
     "dep:sha1",
     "dep:simdutf8",

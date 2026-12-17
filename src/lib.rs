@@ -612,6 +612,12 @@ pub mod hash_impl;
 pub mod html_impl;
 #[cfg(any(feature = "full", feature = "documents"))]
 pub mod html_table;
+// RFC 8785 (JSON Canonicalization Scheme): the canonical UTF-8 form and its
+// SHA-256, over its own value tree. Behind `full` because `ryu-js` (the
+// ECMA-262 number serializer) is a `full`-only dependency; the lean
+// `redaction,utf16` graph and tors-wasm stay free of it.
+#[cfg(feature = "full")]
+pub mod jcs_impl;
 #[cfg(feature = "full")]
 pub mod json_repair;
 #[cfg(feature = "full")]
