@@ -246,6 +246,15 @@
 //! returns. `replace_many_masked` is `replace_many`'s classes exactly (one
 //! GIL-held dict walk, the scan+splice under one detach, one string out).
 //!
+//! The fuzzy token-alignment core (`fuzzy_align_impl`) is a sibling of those
+//! three metrics: it locates the haystack token span that best matches a
+//! query token sequence through a semi-global Sellers DP with an O(m)
+//! rolling column pair, an O(n) leftmost exact-match fast path, and an opt-in
+//! bounded global traceback for the operation list. It runs entirely in plain
+//! Rust over borrowed token slices with the same cooperative `deadline_ms`
+//! discipline, and its thresholded character distance reuses the prepared
+//! Myers helper factored out of `fuzzy_impl`.
+//!
 //! The JSON repair surface (`repair_json`/`repair_json_loads`/
 //! `repair_json_diagnostics`) runs the whole repair detached: the strict
 //! fast path, the repair parser, the schema alignment, and the validator
@@ -608,6 +617,8 @@ pub mod fence_impl;
 pub mod finalize_impl;
 #[cfg(feature = "full")]
 pub mod forms_impl;
+#[cfg(feature = "full")]
+pub mod fuzzy_align_impl;
 #[cfg(feature = "full")]
 pub mod fuzzy_impl;
 #[cfg(feature = "full")]

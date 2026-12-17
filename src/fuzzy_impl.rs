@@ -90,13 +90,17 @@ fn exceeded_after(started: Instant, deadline_ms: Option<f64>) -> Option<Deadline
 /// `Instant::now()` comparison, called per DP row (Levenshtein) or per
 /// phase/1024-outer-steps (Jaro), negligible against the work each row or
 /// phase performs, and the only way a deadline can fire mid-DP.
-struct Budget {
+///
+/// `pub(crate)` so the token-alignment core in `fuzzy_align_impl` shares
+/// one clock per call across the prepared-pattern distance queries and its
+/// own DP, rather than reimplementing the budget arithmetic.
+pub(crate) struct Budget {
     deadline_ms: Option<f64>,
     started: Instant,
 }
 
 impl Budget {
-    fn new(deadline_ms: Option<f64>) -> Self {
+    pub(crate) fn new(deadline_ms: Option<f64>) -> Self {
         Budget {
             deadline_ms,
             started: Instant::now(),
@@ -106,7 +110,7 @@ impl Budget {
     /// The mid-loop expiry check: `Err` carries both message numbers, via
     /// the shared `diff_impl::elapsed_exceeds` arithmetic. Never fires for
     /// an unbounded budget.
-    fn expired(&self) -> Result<(), DeadlineExceeded> {
+    pub(crate) fn expired(&self) -> Result<(), DeadlineExceeded> {
         match exceeded_after(self.started, self.deadline_ms) {
             Some(err) => Err(err),
             None => Ok(()),
@@ -145,31 +149,293 @@ pub fn levenshtein(a: &str, b: &str, deadline_ms: Option<f64>) -> Result<usize, 
         budget.expired()?;
         return Ok(a_chars.len());
     }
-    // The shorter operand is the bit-vector pattern (its length is the
-    // register width the algorithm needs); Myers' algorithm handles up to
-    // one machine word (64 positions) per pattern in a single pass; beyond
-    // that the classic DP below still runs, unchanged. Most of tors's
-    // realistic fuzzy-match inputs (names, identifiers, short queries) are
-    // well under 64 characters, so this covers the common case with O(n)
-    // work instead of O(n·m).
-    let (pattern, text) = if a_chars.len() <= b_chars.len() {
-        (&a_chars, &b_chars)
+    // Beyond the Myers range, preserve the public metric's original operand
+    // order: swapping asymmetric operands would change both its allocation
+    // profile and the number of cells between per-row deadline checks.
+    // Otherwise the shorter operand is the bit-vector pattern (its length is
+    // the register width the algorithm needs). Most of tors's realistic
+    // fuzzy-match inputs (names, identifiers, short queries) are well under
+    // 64 characters, so Myers covers the common case with O(n) work instead
+    // of O(n·m); the classic DP still runs unchanged beyond that range.
+    let (pattern, text) = if b_chars.len() < a_chars.len() && b_chars.len() <= 64 {
+        (b_chars, a_chars)
     } else {
-        (&b_chars, &a_chars)
+        (a_chars, b_chars)
     };
-    if pattern.len() <= 64 {
-        return levenshtein_myers_bitvector(pattern, text, &budget);
+    PreparedPattern::from_chars(pattern).distance(&text, &budget)
+}
+
+/// A pattern prepared once for repeated distance queries, plus the bounded
+/// spelling of the distance the fuzzy token alignment needs.
+///
+/// The preparation that matters is the Myers `Peq` table: for patterns of
+/// at most 64 characters it maps each distinct pattern character to the bit
+/// positions where that character occurs, so one prepared pattern can be
+/// measured against many texts in O(text) time each with O(1) auxiliary
+/// state. The token alignment prepares one of these per query token instead
+/// of rebuilding the table for every candidate haystack token.
+///
+/// Patterns outside the single-block range (empty, or longer than one
+/// machine word) keep their characters and use the two-row DP instead;
+/// `peq` is empty for them, which is what selects the fallback.
+pub(crate) struct PreparedPattern {
+    chars: Vec<char>,
+    /// `Peq[c]`: bit `i` set iff `chars[i] == c`. Populated only for the
+    /// 1..=64-character single-block range.
+    peq: HashMap<char, u64>,
+    all_ones: u64,
+    last_bit: u64,
+}
+
+impl PreparedPattern {
+    /// Prepares `pattern` for repeated distance queries.
+    pub(crate) fn new(pattern: &str) -> Self {
+        Self::from_chars(pattern.chars().collect())
     }
-    levenshtein_dp(&a_chars, &b_chars, &budget)
+
+    /// The owned-character spelling, for callers that already materialized
+    /// the pattern (the public [`levenshtein`], whose degenerate checks
+    /// collect both operands first).
+    fn from_chars(chars: Vec<char>) -> Self {
+        let m = chars.len();
+        if m == 0 || m > 64 {
+            return Self {
+                chars,
+                peq: HashMap::new(),
+                all_ones: 0,
+                last_bit: 0,
+            };
+        }
+        let all_ones: u64 = if m == 64 { u64::MAX } else { (1u64 << m) - 1 };
+        let last_bit: u64 = 1u64 << (m - 1);
+        // Peq[c]: bit i set iff chars[i] == c. A HashMap, not a fixed-size
+        // table, since a `char` is a full Unicode scalar value, not a byte.
+        let mut peq: HashMap<char, u64> = HashMap::with_capacity(m);
+        for (i, &c) in chars.iter().enumerate() {
+            *peq.entry(c).or_insert(0) |= 1u64 << i;
+        }
+        Self {
+            chars,
+            peq,
+            all_ones,
+            last_bit,
+        }
+    }
+
+    /// The pattern's length in Unicode scalar values.
+    pub(crate) fn char_len(&self) -> usize {
+        self.chars.len()
+    }
+
+    /// The exact unit-cost edit distance from the prepared pattern to
+    /// `text`, in characters.
+    pub(crate) fn distance(
+        &self,
+        text: &[char],
+        budget: &Budget,
+    ) -> Result<usize, DeadlineExceeded> {
+        if self.chars.is_empty() {
+            return Ok(text.len());
+        }
+        if !self.peq.is_empty() {
+            return self.myers_distance(text, budget);
+        }
+        levenshtein_dp(&self.chars, text, budget)
+    }
+
+    /// The exact distance when it does not exceed `max_dist`, and `None`
+    /// when it does.
+    ///
+    /// This is the bounded question the token alignment asks of candidate
+    /// token pairs: only a distance inside the threshold band can be
+    /// accepted, so the answer is exact below the bound and merely "outside
+    /// the bound" above it. Short patterns use the Myers pass, which is
+    /// O(text) regardless of the bound and answers the exact distance;
+    /// longer ones use a banded DP whose work is O(pattern · max_dist) and
+    /// which stops as soon as the remaining rows cannot come back inside
+    /// the band.
+    pub(crate) fn distance_within(
+        &self,
+        text: &[char],
+        max_dist: usize,
+        budget: &Budget,
+    ) -> Result<Option<usize>, DeadlineExceeded> {
+        if self.chars.is_empty() {
+            let distance = text.len();
+            return Ok((distance <= max_dist).then_some(distance));
+        }
+        if !self.peq.is_empty() {
+            let distance = self.myers_distance(text, budget)?;
+            return Ok((distance <= max_dist).then_some(distance));
+        }
+        // A band at least as wide as the matrix's larger side covers every
+        // cell, so the plain DP answers exactly and the banded arithmetic
+        // never has to carry a bound near `usize::MAX`.
+        if max_dist >= self.chars.len().saturating_add(text.len()) {
+            return Ok(Some(levenshtein_dp(&self.chars, text, budget)?));
+        }
+        self.banded_distance(text, max_dist, budget)
+    }
+
+    /// Myers' bit-vector algorithm (G. Myers, "A Fast Bit-Vector Algorithm
+    /// for Approximate String Matching Based on Dynamic Programming", JACM
+    /// 46(3), 1999) for unit-cost edit distance, single-block form: the
+    /// prepared pattern (at most 64 characters, one `u64` register per DP
+    /// column-delta) against `text` of any length, in O(text) time and O(1)
+    /// auxiliary space (`peq` is O(distinct characters in the pattern),
+    /// never O(pattern × text)); the plain DP is O(pattern · text). This is
+    /// a different algorithm from the same author's O(ND) diff search
+    /// backing `diff_opcodes`; the two solve different problems and share no
+    /// code.
+    ///
+    /// The DP being simulated tracks, at each text position, the edit
+    /// distance between the pattern and the text prefix ending there; this
+    /// method returns the final value, the distance against the whole text,
+    /// which is exactly [`levenshtein`]'s contract when `text` is the
+    /// complete second operand rather than a substring-search haystack.
+    /// `Pv`/`Mv` encode which DP cells increased or decreased relative to
+    /// the cell one row up: the standard formulation, reproduced from the
+    /// paper rather than approximated.
+    fn myers_distance(&self, text: &[char], budget: &Budget) -> Result<usize, DeadlineExceeded> {
+        let m = self.chars.len();
+        debug_assert!(
+            (1..=64).contains(&m),
+            "single-block form: 1..=64 characters"
+        );
+
+        let mut pv: u64 = self.all_ones;
+        let mut mv: u64 = 0u64;
+        let mut score: i64 = m as i64;
+
+        for (idx, &c) in text.iter().enumerate() {
+            let eq = self.peq.get(&c).copied().unwrap_or(0);
+            let xv = eq | mv;
+            let xh = ((eq & pv).wrapping_add(pv) ^ pv) | eq;
+            let mut ph = mv | !(xh | pv);
+            let mut mh = pv & xh;
+            if ph & self.last_bit != 0 {
+                score += 1;
+            } else if mh & self.last_bit != 0 {
+                score -= 1;
+            }
+            ph = (ph << 1) | 1;
+            mh <<= 1;
+            pv = (mh | !(xv | ph)) & self.all_ones;
+            mv = (ph & xv) & self.all_ones;
+            if idx % 1024 == 0 {
+                budget.expired()?;
+            }
+        }
+        debug_assert!(score >= 0, "edit distance cannot go negative");
+        // The tail: the in-loop check fires only every 1024 text positions,
+        // so a text shorter than that (or one whose overrun lands between
+        // check points) is verdicted here, after the compute, against the
+        // same clock. Every return path of the distance helpers now consults
+        // the budget.
+        budget.expired()?;
+        Ok(score as usize)
+    }
+
+    /// The bounded fallback for patterns longer than one machine word: a
+    /// row-by-row DP restricted to the cells where the pattern and text
+    /// prefixes differ in length by at most `max_dist`.
+    ///
+    /// Every cell outside that band costs more than `max_dist` through its
+    /// length difference alone, so leaving the band out cannot change any
+    /// answer at or below the bound. Cells inside the band are exact
+    /// whenever their true value is at or below the bound, because such a
+    /// value only depends on predecessors that are themselves inside the
+    /// band. Row vectors are band-sized, so the memory is O(max_dist), not
+    /// O(pattern · text).
+    fn banded_distance(
+        &self,
+        text: &[char],
+        max_dist: usize,
+        budget: &Budget,
+    ) -> Result<Option<usize>, DeadlineExceeded> {
+        let pattern = &self.chars;
+        let m = pattern.len();
+        let n = text.len();
+        debug_assert!(m > 64, "the banded fallback serves long patterns");
+        debug_assert!(max_dist < m.saturating_add(n));
+        if m.abs_diff(n) > max_dist {
+            return Ok(None);
+        }
+        // Any value above `max_dist` is equally "outside the band"; capping
+        // at `max_dist + 1` keeps additions from growing without bound.
+        let outside = max_dist.saturating_add(1);
+
+        // Row `i` holds only the columns `i - max_dist ..= i + max_dist`
+        // that exist, so a row vector is at most `2 * max_dist + 1` cells.
+        let mut prev_lo = 0usize;
+        let mut prev_hi = n.min(max_dist);
+        let mut prev: Vec<usize> = (prev_lo..=prev_hi).collect();
+        let mut curr: Vec<usize> = Vec::with_capacity(prev.len() + 2);
+        let mut cells = 0usize;
+
+        for i in 1..=m {
+            let lo = i.saturating_sub(max_dist);
+            let hi = n.min(i.saturating_add(max_dist));
+            curr.clear();
+            let mut row_min = outside;
+            for j in lo..=hi {
+                // Diagonal: consume pattern[i-1] and text[j-1].
+                let diag = if j == 0 {
+                    outside
+                } else {
+                    let substitute = usize::from(pattern[i - 1] != text[j - 1]);
+                    read_banded(&prev, prev_lo, prev_hi, j - 1, outside).saturating_add(substitute)
+                };
+                // Delete the pattern character, or insert the text one.
+                let delete = read_banded(&prev, prev_lo, prev_hi, j, outside).saturating_add(1);
+                let insert = if j > lo {
+                    curr[curr.len() - 1].saturating_add(1)
+                } else {
+                    outside
+                };
+                let value = diag.min(delete).min(insert);
+                curr.push(value);
+                row_min = row_min.min(value);
+                cells += 1;
+                if cells >= 65_536 {
+                    budget.expired()?;
+                    cells = 0;
+                }
+            }
+            // Row minima never decrease as the pattern prefix grows, so a
+            // row whose every cell is outside the band means no later row
+            // can come back inside it.
+            if row_min > max_dist {
+                budget.expired()?;
+                return Ok(None);
+            }
+            std::mem::swap(&mut prev, &mut curr);
+            prev_lo = lo;
+            prev_hi = hi;
+            budget.expired()?;
+        }
+
+        let distance = read_banded(&prev, prev_lo, prev_hi, n, outside);
+        Ok((distance <= max_dist).then_some(distance))
+    }
+}
+
+/// One cell of a banded DP row, or `outside` when the row does not carry
+/// that text column.
+fn read_banded(row: &[usize], lo: usize, hi: usize, column: usize, outside: usize) -> usize {
+    if (lo..=hi).contains(&column) {
+        row[column - lo]
+    } else {
+        outside
+    }
 }
 
 /// The classic two-row DP: `prev` is row i-1, `curr` fills row i over b's
 /// columns. Unit costs on both axes keep the recurrence symmetric in the
 /// operands, so which side is outer is a memory-layout choice only. The
 /// fallback for pattern lengths beyond one machine word (64 characters),
-/// where [`levenshtein_myers_bitvector`]'s single-block form doesn't apply,
-/// and the differential oracle [`levenshtein_myers_bitvector`] is tested
-/// against.
+/// where the prepared Myers single-block form doesn't apply, and the
+/// differential oracle for that fast path.
 fn levenshtein_dp(
     a_chars: &[char],
     b_chars: &[char],
@@ -187,75 +453,6 @@ fn levenshtein_dp(
         budget.expired()?;
     }
     Ok(prev[b_chars.len()])
-}
-
-/// Myers' bit-vector algorithm (G. Myers, "A Fast Bit-Vector Algorithm for
-/// Approximate String Matching Based on Dynamic Programming", JACM 46(3),
-/// 1999) for unit-cost edit distance, single-block form: `pattern` (at most
-/// 64 characters, one `u64` register per DP column-delta) against
-/// `text` of any length, in O(n) time and O(1) auxiliary space (`Peq` is
-/// O(distinct characters in pattern), never O(pattern × text)); the DP
-/// above is O(pattern · text). This is a different algorithm from the same
-/// author's O(ND) diff search backing `diff_opcodes`; the two solve
-/// different problems and share no code.
-///
-/// The DP being simulated tracks, at each text position, the edit distance
-/// between `pattern` and the text prefix ending there; this function
-/// returns the final value, the distance against the whole text, which is
-/// exactly `levenshtein`'s contract when `text` is the complete second
-/// operand rather than a substring-search haystack. `Pv`/`Mv` encode which
-/// DP cells increased or decreased relative to the cell one row up: the
-/// standard formulation, reproduced from the paper rather than approximated.
-fn levenshtein_myers_bitvector(
-    pattern: &[char],
-    text: &[char],
-    budget: &Budget,
-) -> Result<usize, DeadlineExceeded> {
-    let m = pattern.len();
-    debug_assert!(
-        (1..=64).contains(&m),
-        "single-block form: 1..=64 characters"
-    );
-    let all_ones: u64 = if m == 64 { u64::MAX } else { (1u64 << m) - 1 };
-    let last_bit: u64 = 1u64 << (m - 1);
-
-    // Peq[c]: bit i set iff pattern[i] == c. A HashMap, not a fixed-size
-    // table, since a `char` is a full Unicode scalar value, not a byte.
-    let mut peq: HashMap<char, u64> = HashMap::with_capacity(m);
-    for (i, &c) in pattern.iter().enumerate() {
-        *peq.entry(c).or_insert(0) |= 1u64 << i;
-    }
-
-    let mut pv: u64 = all_ones;
-    let mut mv: u64 = 0u64;
-    let mut score: i64 = m as i64;
-
-    for (idx, &c) in text.iter().enumerate() {
-        let eq = peq.get(&c).copied().unwrap_or(0);
-        let xv = eq | mv;
-        let xh = ((eq & pv).wrapping_add(pv) ^ pv) | eq;
-        let mut ph = mv | !(xh | pv);
-        let mut mh = pv & xh;
-        if ph & last_bit != 0 {
-            score += 1;
-        } else if mh & last_bit != 0 {
-            score -= 1;
-        }
-        ph = (ph << 1) | 1;
-        mh <<= 1;
-        pv = (mh | !(xv | ph)) & all_ones;
-        mv = (ph & xv) & all_ones;
-        if idx % 1024 == 0 {
-            budget.expired()?;
-        }
-    }
-    debug_assert!(score >= 0, "edit distance cannot go negative");
-    // The tail: the in-loop check fires only every 1024 text positions, so
-    // a text shorter than that (or one whose overrun lands between check
-    // points) is verdicted here, after the compute, against the same
-    // clock. Every return path of `levenshtein` now consults the budget.
-    budget.expired()?;
-    Ok(score as usize)
 }
 
 /// The Jaro similarity of `a` and `b` (a `f64` in [0.0, 1.0], higher is
@@ -507,7 +704,7 @@ mod tests {
     }
 
     #[test]
-    fn levenshtein_myers_bitvector_matches_the_dp_directly() {
+    fn prepared_myers_distance_matches_the_dp_directly() {
         // The differential this algorithm swap actually needs: the
         // bit-vector fast path against the DP it replaces for
         // pattern.len() <= 64, over a much wider alphabet and length range
@@ -561,7 +758,9 @@ mod tests {
                 if pattern.len() > 64 {
                     continue; // DP is the only path; nothing to differential-test here.
                 }
-                let bitvector = levenshtein_myers_bitvector(pattern, text, &budget).unwrap();
+                let bitvector = PreparedPattern::from_chars(pattern.clone())
+                    .myers_distance(text, &budget)
+                    .unwrap();
                 assert_eq!(
                     dp,
                     bitvector,
@@ -573,9 +772,9 @@ mod tests {
     }
 
     #[test]
-    fn levenshtein_myers_bitvector_matches_known_vectors() {
+    fn prepared_myers_distance_matches_known_vectors() {
         // The same literature vectors the public levenshtein() function is
-        // pinned against, called through the fast path directly.
+        // pinned against, called through the prepared fast path directly.
         let budget = Budget::new(None);
         let cases: &[(&str, &str, usize)] = &[
             ("kitten", "sitting", 3),
@@ -584,18 +783,221 @@ mod tests {
             ("", "", 0),
         ];
         for &(a, b, expected) in cases {
-            let a_chars: Vec<char> = a.chars().collect();
-            let b_chars: Vec<char> = b.chars().collect();
-            if a_chars.is_empty() || b_chars.is_empty() {
+            if a.is_empty() || b.is_empty() {
                 continue;
             }
-            let (pattern, text) = if a_chars.len() <= b_chars.len() {
-                (&a_chars, &b_chars)
+            let (pattern, text) = if a.chars().count() <= b.chars().count() {
+                (a, b)
             } else {
-                (&b_chars, &a_chars)
+                (b, a)
             };
-            let got = levenshtein_myers_bitvector(pattern, text, &budget).unwrap();
+            let prepared = PreparedPattern::new(pattern);
+            let text_chars: Vec<char> = text.chars().collect();
+            let got = prepared.myers_distance(&text_chars, &budget).unwrap();
             assert_eq!(got, expected, "{a:?} vs {b:?}");
+        }
+    }
+
+    // --- the prepared pattern and the bounded distance -------------------
+
+    /// A deterministic xorshift step, the generator shape the rest of this
+    /// module's randomized tests use.
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    fn random_chars(state: &mut u64, len: usize, alphabet: &[char]) -> Vec<char> {
+        (0..len)
+            .map(|_| alphabet[(xorshift(state) as usize) % alphabet.len()])
+            .collect()
+    }
+
+    #[test]
+    fn prepared_pattern_reuse_agrees_with_the_public_distance() {
+        // One prepared pattern measured against many texts must answer what
+        // the public levenshtein answers for the same pair: the reuse the
+        // token alignment relies on cannot change the distance.
+        let alphabet: Vec<char> = "ab café東京🦀\u{0301}".chars().collect();
+        let mut state = 0x5DEE_CE66_D1CE_1234;
+        let pattern_chars = random_chars(&mut state, 11, &alphabet);
+        let pattern: String = pattern_chars.iter().collect();
+        let prepared = PreparedPattern::new(&pattern);
+        for len in [0usize, 1, 5, 63, 64, 65, 200] {
+            for _ in 0..8 {
+                let text_chars = random_chars(&mut state, len, &alphabet);
+                let text: String = text_chars.iter().collect();
+                let expected = levenshtein(&pattern, &text, None).unwrap();
+                assert_eq!(
+                    prepared.distance(&text_chars, &Budget::new(None)).unwrap(),
+                    expected,
+                    "pattern {pattern:?} text {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn distance_within_answers_the_exact_distance_inside_the_bound() {
+        // For every pair the bounded spelling returns the exact distance
+        // when it is inside the bound and None otherwise, and a wide bound
+        // always answers the exact value.
+        let budget = Budget::new(None);
+        for (a, b) in battery() {
+            let prepared = PreparedPattern::new(&a);
+            let text: Vec<char> = b.chars().collect();
+            let exact = prepared.distance(&text, &budget).unwrap();
+            for max_dist in 0..=4 {
+                let bounded = prepared.distance_within(&text, max_dist, &budget).unwrap();
+                if exact <= max_dist {
+                    assert_eq!(bounded, Some(exact), "{a:?} vs {b:?} bound {max_dist}");
+                } else {
+                    assert_eq!(bounded, None, "{a:?} vs {b:?} bound {max_dist}");
+                }
+            }
+            let wide = prepared
+                .distance_within(&text, usize::MAX, &budget)
+                .unwrap();
+            assert_eq!(wide, Some(exact), "{a:?} vs {b:?}");
+        }
+    }
+
+    #[test]
+    fn distance_within_covers_patterns_beyond_one_machine_word() {
+        // 65..=200-character patterns take the banded DP; every bound from
+        // tight to wide must agree with the exact distance.
+        let alphabet: Vec<char> = "ab cdé🦀".chars().collect();
+        let mut state = 0x9E37_79B9_7F4A_7C15;
+        let budget = Budget::new(None);
+        for pattern_len in [65usize, 66, 130, 200] {
+            for text_len in [0usize, 1, 64, 65, 130, 200] {
+                let pattern_chars = random_chars(&mut state, pattern_len, &alphabet);
+                let text_chars = random_chars(&mut state, text_len, &alphabet);
+                let prepared = PreparedPattern::from_chars(pattern_chars);
+                let exact = prepared.distance(&text_chars, &budget).unwrap();
+                for max_dist in [0usize, 1, 2, 7, 64, 65, 500] {
+                    let bounded = prepared
+                        .distance_within(&text_chars, max_dist, &budget)
+                        .unwrap();
+                    assert_eq!(
+                        bounded,
+                        (exact <= max_dist).then_some(exact),
+                        "pattern_len={pattern_len} text_len={text_len} max_dist={max_dist} exact={exact}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn banded_distance_handles_exact_and_local_edits_at_the_bound() {
+        let pattern = "ab".repeat(40);
+        let prepared = PreparedPattern::new(&pattern);
+        let deletion = format!("{}{}", &pattern[..40], &pattern[42..]);
+        let insertion = format!("{}x{}", &pattern[..40], &pattern[40..]);
+        let substitution = format!("{}x{}", &pattern[..40], &pattern[41..]);
+        let texts = [pattern.clone(), deletion, insertion, substitution];
+        let budget = Budget::new(None);
+        for text in texts {
+            let text_chars: Vec<char> = text.chars().collect();
+            let exact = prepared.distance(&text_chars, &budget).unwrap();
+            for bound in [exact.saturating_sub(1), exact, exact + 1] {
+                assert_eq!(
+                    prepared
+                        .distance_within(&text_chars, bound, &budget)
+                        .unwrap(),
+                    (exact <= bound).then_some(exact),
+                    "pattern_len={} text_len={} bound={bound}",
+                    pattern.chars().count(),
+                    text_chars.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn banded_distance_matches_exact_dp_for_local_edit_clusters() {
+        let alphabet = ['a', 'b', 'c'];
+        let mut state = 0xD1B5_4A32_D192_ED03;
+        let budget = Budget::new(None);
+        for pattern_len in [65usize, 66, 80, 100] {
+            for _ in 0..40 {
+                let pattern = random_chars(&mut state, pattern_len, &alphabet);
+                let mut text = pattern.clone();
+                for _ in 0..1 + (xorshift(&mut state) as usize) % 8 {
+                    let position = (xorshift(&mut state) as usize) % (text.len() + 1);
+                    match xorshift(&mut state) % 3 {
+                        0 if position < text.len() => {
+                            text[position] = alphabet[(xorshift(&mut state) as usize) % 3];
+                        }
+                        1 if position < text.len() => {
+                            text.remove(position);
+                        }
+                        _ => {
+                            text.insert(position, alphabet[(xorshift(&mut state) as usize) % 3]);
+                        }
+                    }
+                }
+                let prepared = PreparedPattern::from_chars(pattern);
+                let exact = prepared.distance(&text, &budget).unwrap();
+                for bound in [exact.saturating_sub(1), exact, exact + 1] {
+                    assert_eq!(
+                        prepared.distance_within(&text, bound, &budget).unwrap(),
+                        (exact <= bound).then_some(exact),
+                        "pattern_len={pattern_len} text_len={} bound={bound} exact={exact}",
+                        text.len()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_banded_distance_consults_the_budget() {
+        // A 512-character pair at a 128-cell band is tens of thousands of
+        // cells; a zero-duration deadline must stop it rather than run it
+        // to the end.
+        let prepared = PreparedPattern::new(&"ab".repeat(256));
+        let text: Vec<char> = "ba".repeat(256).chars().collect();
+        let budget = Budget::new(Some(1e-9));
+        let err = prepared
+            .distance_within(&text, 128, &budget)
+            .expect_err("a zero-duration deadline must expire");
+        assert_eq!(err.deadline_ms, 1e-9);
+        assert!(err.elapsed_ms > 1e-9);
+    }
+
+    #[test]
+    fn banded_distance_consults_the_budget_before_early_exit() {
+        let prepared = PreparedPattern::new(&"a".repeat(65));
+        let text: Vec<char> = "b".repeat(65).chars().collect();
+        let err = prepared
+            .distance_within(&text, 0, &Budget::new(Some(0.0)))
+            .expect_err("the first rejected row must still consult the budget");
+        assert_eq!(err.deadline_ms, 0.0);
+    }
+
+    #[test]
+    fn public_distance_covers_long_asymmetric_operands() {
+        let shorter = "ab".repeat(40);
+        let longer = "a".repeat(200);
+        let mut edited = shorter.clone();
+        edited.replace_range(..1, "b");
+        for (a, b) in [
+            (shorter.as_str(), longer.as_str()),
+            (longer.as_str(), shorter.as_str()),
+            (shorter.as_str(), edited.as_str()),
+            (edited.as_str(), shorter.as_str()),
+        ] {
+            assert_eq!(
+                levenshtein(a, b, None).unwrap(),
+                strsim::levenshtein(a, b),
+                "lengths {} and {}",
+                a.chars().count(),
+                b.chars().count()
+            );
         }
     }
 
