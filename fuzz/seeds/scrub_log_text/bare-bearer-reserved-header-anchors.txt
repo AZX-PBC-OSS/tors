@@ -1,0 +1,17 @@
+Bearer x-api-key=!abc123secret
+Bearer api_key= secret
+Bearer authorization= secret
+Bearer password=!secret
+Bearer x_goog_api_key=!secret
+Bearer x-proxy-authorization: abc123secret
+Bearer my-proxy-authorization: abc123secret
+Bearer x-proxy_authorization: abc123secret
+Bearer my_authorization: abc123secret
+Bearer x-api-key: abc123secret
+Bearer access_token: abc123secret
+Bearer Set-Cookie: sid=abc123secret
+Bearer Authorization: abc123secret
+Bearer AKIA~d46f248e6407!
+Bearer AKIA~d46f248e6407&
+x-api-key=!abc123secret&next=1
+x-proxy-authorization: abc123secret

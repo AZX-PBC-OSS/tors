@@ -1,0 +1,34 @@
+upstream said Bearer abc123secret: token expired
+retry with Bearer abc123secret!
+Bearer abc123secret#
+Bearer abc123secret?
+Bearer abc123secret|
+callback url=https://api.test/cb?auth=Bearer abc123secret&
+Bearer abc123secret&next=1
+Bearer abc123secret:
+Bearer abc123secret:\t
+Bearer abc123secret:\n
+Bearer abc123secret\n
+Bearer abc123secret\r
+Bearer abc123secret\t
+Bearer abc123secret!!
+Bearer YWJjMTIz==:
+Bearer YWJjMTIz==!
+"Bearer abc123secret"!
+"Bearer abc123secret"&k=v
+'Bearer abc123secret'#frag
+\"Bearer abc123secret\"\n
+{"msg": "retry with Bearer abc123secret!"}
+Bearer host:8080
+Bearer user:pass
+Bearer key:\"val\"
+Bearer abc123secret:expired
+{"msg":"Bearer abc123secret:"}
+Bearer abc123secret@example.com
+Bearer abc123secret%20bar
+Bearer realm="!admin"
+Bearer realm="#1"
+Bearer realm="&all"
+Bearer realm="\nval"
+Bearer abc123secret\"!
+\"Bearer abc123secret'\n
