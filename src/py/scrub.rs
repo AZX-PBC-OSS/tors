@@ -77,7 +77,13 @@ fn fold_log_rules(names: &[String]) -> PyResult<RuleSet> {
 /// RFC 9110 value grammar, the strict rule ending a known-scheme credential at
 /// the RFC 9110 single-credential boundary so trailing log prose survives
 /// while failing closed on nested known schemes, malformed quotes, closer-led
-/// values, glued non-boundary tails, and any value no scheme vouches for),
+/// values, glued non-boundary tails, and any value no scheme vouches for
+/// (unknown-scheme bare comma-OWS lists and a following non-anchor field
+/// included, so `Authorization: opaque_tok status=500` and
+/// `Authorization: CustomScheme k1, k2` both become `Authorization: ***`,
+/// while `Authorization: ,,` stays unchanged, trailing logfmt fields survive,
+/// `abc=` and `abc==` stay credential material, and a `'` or `&` never joins
+/// an unknown scheme name),
 /// `Cookie`/`Set-Cookie`
 /// header values, the opt-in `api_key_headers` values in their own pass
 /// (bare list elements across RFC 9110 comma-OWS separators until a

@@ -417,7 +417,7 @@ class TestApiReferenceExamples:
                 "Authorization: ***",
             ),
             ('Authorization: CustomScheme token="SECRET"', "Authorization: ***"),
-            ("Authorization: opaque_tok status=500", "Authorization: *** status=500"),
+            ("Authorization: opaque_tok status=500", "Authorization: ***"),
             ("Authorization: my_secret_token ***", "Authorization: ***"),
             (
                 '{"Authorization": "Bearer *** secret"}',
@@ -492,6 +492,77 @@ class TestApiReferenceExamples:
             assert (
                 tors.scrub_log_text(text, ["auth_headers_strict"]) == strict_output
             ), text
+
+    def test_scrub_log_text_auth_header_strict_unknown_scheme_examples(self) -> None:
+        # docs/api.md's `auth_headers_strict` bullet on the unknown-scheme
+        # fail-closed boundary: a bare comma-OWS list and a bare first token's
+        # non-anchor field mask whole, while comma-only values, record-tail
+        # commas, the known-scheme comma boundary, repr quotes, and query `&`
+        # keep their documented shapes.
+        for text, expected in (
+            ("Authorization: CustomScheme k1, k2", "Authorization: ***"),
+            ("Authorization: CustomScheme k1, status=200", "Authorization: ***"),
+            ("Authorization: opaque_tok status=200", "Authorization: ***"),
+            (
+                "Authorization: CustomScheme token=secret status=200",
+                "Authorization: *** status=200",
+            ),
+            (
+                "Authorization: CustomScheme k1, k2 request_id=abc",
+                "Authorization: *** request_id=abc",
+            ),
+            (
+                "Authorization: opaque_tok access_token=secret",
+                "Authorization: *** access_token=secret",
+            ),
+            ("Authorization: opaque_tok, next=1", "Authorization: ***, next=1"),
+            ("Authorization: ,,", "Authorization: ,,"),
+            ("Authorization: Bearer k1, k2", "Authorization: Bearer ***, k2"),
+            ("Authorization: Bearer abc==", "Authorization: Bearer ***"),
+            ("Authorization: CustomScheme dXNlcjpwYXNz=", "Authorization: ***"),
+            ("Authorization: CustomScheme dXNlcjpwYXNz==", "Authorization: ***"),
+            (
+                "Error('failed Authorization: opaque_tok' status=200)",
+                "Error('failed Authorization: ***' status=200)",
+            ),
+            ("Authorization: & status=200", "Authorization: & status=200"),
+            (
+                "Authorization=foo&bar token=secret",
+                "Authorization=***&bar token=secret",
+            ),
+        ):
+            assert tors.scrub_log_text(text, ["auth_headers_strict"]) == expected, text
+            assert (
+                tors.scrub_log_text(expected, ["auth_headers_strict"]) == expected
+            ), f"not a fixed point: {expected}"
+        # The padded token68 unification is class-wide: the api_key_headers
+        # lane masks a padding-shaped element too (docs/api.md's padded
+        # token68 disclosure).
+        for text in ("x-api-key: prefix abc=", "x-api-key: prefix abc=="):
+            assert tors.scrub_log_text(text, ["api_key_headers"]) == "x-api-key: ***"
+
+    def test_scrub_log_text_auth_header_strict_allow_prefixes_examples(self) -> None:
+        # docs/api.md's allowlist section: allow_prefixes splits bare comma-OWS
+        # list elements on the strict lane, while quoted values and #auth-param
+        # lists stay one candidate that masks or exempts whole.
+        redactor = tors.CompiledRedactor(
+            [
+                tors.Rule.builtin(
+                    "auth",
+                    "log:auth_headers_strict",
+                    allow_prefixes=["CustomScheme public-"],
+                )
+            ]
+        )
+        assert redactor.scrub("Authorization: CustomScheme public-a, secret-b") == (
+            "Authorization: CustomScheme public-a, ***"
+        )
+        assert redactor.scrub('Authorization: CustomScheme "public-a, secret-b"') == (
+            "Authorization: ***"
+        )
+        assert redactor.scrub("Authorization: CustomScheme public-a=1, secret-b=2") == (
+            "Authorization: CustomScheme public-a=1, secret-b=2"
+        )
 
     def test_scrub_log_text_ported_origin_boundaries(self) -> None:
         # docs/api.md's `uri_userinfo` bullet: a canonical port glued to a

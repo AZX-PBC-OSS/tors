@@ -236,7 +236,8 @@ class Rule:
         own matches; on ``"log:api_key_headers"`` and
         ``"log:auth_headers_strict"``, ``allow_exact`` matches the whole
         candidate atomically while ``allow_prefixes`` splits bare comma-OWS list
-        elements so each non-exempt element is judged and counted separately.
+        elements so each non-exempt element is judged and counted separately
+        (a quoted value or an ``#auth-param`` list stays one candidate).
         A built-in rule carries no ``validator``: the engine compiles the
         built-in rule set and refuses a spec that sets one.
         """

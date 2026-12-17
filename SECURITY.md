@@ -51,19 +51,42 @@ nonempty generic `name=value` element after comma-OWS is preserved as a
 trailing field, whitespace that is not RFC 9110 OWS ends the list, and a
 quoted or closer-bearing element anywhere in the list (at the start or in the
 middle) ends masking and leaves later bare elements readable.
-`auth_headers_strict` keeps its own comma rule (its separate single-credential
-boundary change is below), and `LOG_RULES_DEFAULT` leaves `api_key_headers`
-untouched.
+`auth_headers_strict` has its own comma rules (its single-credential boundary
+and its breaking unknown-scheme changes are disclosed below), and
+`LOG_RULES_DEFAULT` leaves `api_key_headers` untouched.
 
 The auth-header lanes carry the same contract. `auth_headers_strict` ends a
 known-scheme credential at the RFC 9110 single-token or closed-quote boundary
 so trailing diagnostic log prose survives. Nested known schemes, leading,
 unclosed, or quote-desynchronized quoted strings, closer-led values, glued
 credential suffixes, and quoted header frames retain their fail-closed masks.
-Top-level unknown-scheme and scheme-less values, and `api_key_headers` values,
-keep their existing strict bare and quoted record boundaries. That boundary is
-a breaking change from earlier releases,
-which masked the whole suffix after a known-scheme credential. The residual
+Values no scheme vouches for fail closed too, and because the lane cannot tell
+a second credential from diagnostic prose behind an unknown scheme word, its
+unknown-scheme boundary masks a bare comma-OWS list whole
+(`Authorization: CustomScheme k1, k2` and
+`Authorization: CustomScheme k1, status=200` become `Authorization: ***`)
+and a bare first token masks a following non-anchor field
+(`Authorization: opaque_tok status=500` becomes `Authorization: ***`, where
+earlier releases returned `Authorization: *** status=500`). A bare
+`token68` credential with one or more trailing `=` bytes (`abc=` or `abc==`)
+is credential material in both lanes rather than an empty `name=` field
+(`Authorization: Bearer abc==` becomes `Authorization: Bearer ***`,
+`x-api-key: prefix abc==` becomes `x-api-key: ***`). A value made only of
+commas stays unchanged (`Authorization: ,,`) and a known scheme keeps its
+single-credential comma boundary (`Authorization: Bearer k1, k2` still
+becomes `Authorization: Bearer ***, k2`); trailing logfmt after a resolved
+credential or list survives (`Authorization: opaque_tok, next=1` becomes
+`Authorization: ***, next=1`, and
+`Authorization: CustomScheme k1, k2 request_id=abc` becomes
+`Authorization: *** request_id=abc`). A `'` and an
+`&` never join an unknown scheme name, so repr-style outer quotes and
+query-`&` boundaries keep working. The known-scheme single-credential
+boundary is itself a breaking change from earlier releases,
+which masked the whole suffix after a known-scheme credential. Under
+`CompiledRedactor`, `allow_prefixes` splits bare comma-OWS list elements on
+`log:api_key_headers` and `log:auth_headers_strict` so each non-exempt
+element is judged separately, while `allow_exact` matches the whole
+candidate atomically. The residual
 class is disclosed in `docs/api.md`: a second word after a resolved credential
 (`Authorization: Bearer secret1 secret2`), an already-masked or correlation
 token suffix (`Authorization: Bearer *** secretmaterial`,

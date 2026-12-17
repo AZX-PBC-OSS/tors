@@ -234,6 +234,76 @@ test("docs auth_headers_strict single-credential and staged examples match runti
   }
 });
 
+test("docs auth_headers_strict unknown-scheme fail-closed examples match runtime behavior", () => {
+  // The unknown-scheme boundary and padded token68 disclosures from
+  // `docs/wasm.md` and the README: a bare comma-OWS list and a bare first
+  // token's non-anchor field mask whole, while comma-only values, record-tail
+  // commas, the known-scheme comma boundary, repr quotes, and query `&` keep
+  // their documented shapes.
+  assert.equal(
+    scrubLogText("Authorization: CustomScheme k1, k2", ["auth_headers_strict"]),
+    "Authorization: ***",
+  );
+  assert.equal(
+    scrubLogText("Authorization: CustomScheme k1, status=200", ["auth_headers_strict"]),
+    "Authorization: ***",
+  );
+  assert.equal(
+    scrubLogText("Authorization: opaque_tok status=200", ["auth_headers_strict"]),
+    "Authorization: ***",
+  );
+  assert.equal(
+    scrubLogText("Authorization: opaque_tok status=500", ["auth_headers_strict"]),
+    "Authorization: ***",
+  );
+  assert.equal(
+    scrubLogText("Authorization: CustomScheme token=secret status=200", ["auth_headers_strict"]),
+    "Authorization: *** status=200",
+  );
+  assert.equal(
+    scrubLogText("Authorization: CustomScheme k1, k2 request_id=abc", ["auth_headers_strict"]),
+    "Authorization: *** request_id=abc",
+  );
+  assert.equal(
+    scrubLogText("Authorization: opaque_tok access_token=secret", ["auth_headers_strict"]),
+    "Authorization: *** access_token=secret",
+  );
+  assert.equal(
+    scrubLogText("Authorization: opaque_tok, next=1", ["auth_headers_strict"]),
+    "Authorization: ***, next=1",
+  );
+  assert.equal(scrubLogText("Authorization: ,,", ["auth_headers_strict"]), "Authorization: ,,");
+  assert.equal(
+    scrubLogText("Authorization: Bearer abc==", ["auth_headers_strict"]),
+    "Authorization: Bearer ***",
+  );
+  assert.equal(
+    scrubLogText("Authorization: CustomScheme abc=", ["auth_headers_strict"]),
+    "Authorization: ***",
+  );
+  assert.equal(
+    scrubLogText("Error('failed Authorization: opaque_tok' status=200)", ["auth_headers_strict"]),
+    "Error('failed Authorization: ***' status=200)",
+  );
+  assert.equal(
+    scrubLogText("Authorization: & status=200", ["auth_headers_strict"]),
+    "Authorization: & status=200",
+  );
+  assert.equal(
+    scrubLogText("Authorization=foo&bar token=secret", ["auth_headers_strict"]),
+    "Authorization=***&bar token=secret",
+  );
+  // The padded token68 unification is class-wide across both lanes.
+  assert.equal(
+    scrubLogText("x-api-key: prefix abc=", ["api_key_headers"]),
+    "x-api-key: ***",
+  );
+  assert.equal(
+    scrubLogText("x-api-key: prefix abc==", ["api_key_headers"]),
+    "x-api-key: ***",
+  );
+});
+
 test("docs rule exemption and kv option examples match runtime behavior", () => {
   const exempting = CompiledRedactor.fromRules([
     Rule.kv("creds", ["password"], {
@@ -253,6 +323,28 @@ test("docs rule exemption and kv option examples match runtime behavior", () => 
     );
   } finally {
     exempting.free();
+  }
+
+  // The strict auth lane's allowPrefixes splits bare comma-OWS list elements
+  // while quoted values and #auth-param lists stay one candidate.
+  const strict = CompiledRedactor.fromRules([
+    Rule.builtin("auth", "log:auth_headers_strict", { allowPrefixes: ["CustomScheme public-"] }),
+  ]);
+  try {
+    assert.equal(
+      strict.scrub("Authorization: CustomScheme public-a, secret-b"),
+      "Authorization: CustomScheme public-a, ***",
+    );
+    assert.equal(
+      strict.scrub('Authorization: CustomScheme "public-a, secret-b"'),
+      "Authorization: ***",
+    );
+    assert.equal(
+      strict.scrub("Authorization: CustomScheme public-a=1, secret-b=2"),
+      "Authorization: CustomScheme public-a=1, secret-b=2",
+    );
+  } finally {
+    strict.free();
   }
 });
 

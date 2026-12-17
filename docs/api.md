@@ -1590,24 +1590,58 @@ Twenty names, one closed set:
   `Authorization: Signature id=abc, mac=SECRET`,
   `Authorization: CustomScheme token="SECRET"`, or
   `Authorization: Signature id="unclosed,mac="SECRET`) masks whole to `***`
-  (respecting bare-`=` `&` outside quotes), whereas a single unquoted
-  `name=value` with no comma preserves trailing logfmt fields
-  (`Authorization: opaque_tok status=500` becomes
-  `Authorization: *** status=500`). An unknown `<word> ***` gets no exemption
-  either, so `Authorization: my_secret_token ***` becomes `Authorization: ***`.
+  (respecting bare-`=` `&` outside quotes), and a bare comma-OWS list of
+  plain credentials after an unknown scheme masks whole too:
+  `Authorization: CustomScheme k1, k2` and
+  `Authorization: CustomScheme k1, status=200` become `Authorization: ***`.
+  The direct-comma shape is a disclosed fail-closed tradeoff: after a word no
+  scheme vouches for, the lane cannot tell `status=200` from a second
+  credential, so it redacts rather than guessing. A single unquoted
+  `name=value` first element with no comma still preserves trailing logfmt
+  fields (`Authorization: CustomScheme token=secret status=200` becomes
+  `Authorization: *** status=200`), and logfmt following a resolved list
+  survives (`Authorization: CustomScheme k1, k2 request_id=abc` becomes
+  `Authorization: *** request_id=abc`). A bare first token that is itself no
+  `name=value` parameter masks a following non-anchor field too, so
+  `Authorization: opaque_tok status=500` and
+  `Authorization: opaque_tok status=200` become `Authorization: ***`
+  (breaking: earlier releases returned `Authorization: *** status=500`),
+  while a recognized credential-key anchor still ends the mask
+  (`Authorization: opaque_tok access_token=secret` becomes
+  `Authorization: *** access_token=secret`). A bare `token68` credential run
+  with trailing `=` padding is credential material, not an empty
+  `name=` field, in this lane and in `api_key_headers`:
+  `Authorization: Bearer abc==` becomes `Authorization: Bearer ***`,
+  `Authorization: CustomScheme dXNlcjpwYXNz=` and
+  `Authorization: CustomScheme dXNlcjpwYXNz==` become `Authorization: ***`,
+  and `x-api-key: prefix abc=` and `x-api-key: prefix abc==` become
+  `x-api-key: ***`. An unknown
+  `<word> ***` gets no exemption either, so
+  `Authorization: my_secret_token ***` becomes `Authorization: ***`.
   A bare value no scheme vouches for runs to the earliest strict terminator: a
   real or literal `\r`/`\n`, `&`, an unquoted structural closer
-  (`)` `]` `}` `>` `"` `'`), a following `name=` field, a known colon header
+  (`)` `]` `}` `>` `"` `'`), a recognized `name=` credential anchor
+  (`access_token=`, `x-api-key=`, `Authorization=`, and the other OAuth and
+  header keys), a known colon header
   anchor (`Cookie:`, `Authorization:`, `x-api-key:`, etc.) or PEM
-  `-----BEGIN ` header, or a trailing `,`/`;` at a record boundary. A quoted
+  `-----BEGIN ` header, or a trailing `,`/`;` at a record boundary. A `'` and
+  an `&` never join an unknown scheme name, so repr-style outer quotes and
+  query-`&` boundaries keep working:
+  `Error('failed Authorization: opaque_tok' status=200)` masks only the
+  token, `Authorization: & status=200` stays unchanged, and
+  `Authorization=foo&bar token=secret` becomes
+  `Authorization=***&bar token=secret`. The record-tail comma keeps
+  its boundary (`Authorization: opaque_tok, next=1` becomes
+  `Authorization: ***, next=1`), a value made only of commas stays unchanged
+  (`Authorization: ,,`), and a known scheme keeps its single-credential
+  comma boundary (`Authorization: Bearer k1, k2` still becomes
+  `Authorization: Bearer ***, k2`). A quoted
   header frame masks whole to its closer and fails closed to the line end when
   unclosed, so `{"Authorization": "Bearer *** secret"}` becomes
   `{"Authorization": "Bearer ***"}`; an empty or whitespace-only value is
   not a mask, and a leading redacted prefix at a clean boundary survives while
   the remaining value masks (`Authorization: *** trailing` becomes
-  `Authorization: *** ***`). The top-level unknown-scheme and scheme-less arms
-  and the `api_key_headers` values keep their existing strict terminators, so
-  this boundary changes none of them. Part of `LOG_RULES_ALL`, never the
+  `Authorization: *** ***`). Part of `LOG_RULES_ALL`, never the
   default.
 
   > [!IMPORTANT]
@@ -4579,7 +4613,13 @@ On `log:api_key_headers` and `log:auth_headers_strict`, `allow_exact` matches
 the whole candidate atomically, while `allow_prefixes` splits bare comma-OWS
 list elements so each non-exempt element is judged and counted separately in
 `find_spans`, `counts`, and `max_spans`; a quoted value or an `#auth-param`
-list stays one candidate however the exemption matches it. A match its
+list stays one candidate however the exemption matches it. So
+`allow_prefixes=["CustomScheme public-"]` on
+`Authorization: CustomScheme public-a, secret-b` answers
+`Authorization: CustomScheme public-a, ***`, while the quoted
+`Authorization: CustomScheme "public-a, secret-b"` and the
+`#auth-param` list `Authorization: CustomScheme public-a=1, secret-b=2`
+stay one candidate (the list shape masks or exempts whole). A match its
 **validator**
 rejects is always a per-candidate verdict ("this is not the number"): it is
 dropped without spending its span, so an overlapping match starting inside it
