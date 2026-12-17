@@ -276,24 +276,40 @@
 //!   correlation token are the already-redacted form and stay verbatim
 //!   (`Authorization: Bearer ***`,
 //!   `Authorization: Bearer <head>~<12 hex>`), which makes the lane a
-//!   one-round value fixed point. A value no
-//!   scheme vouches for has no grammar that could tell credential from prose,
-//!   so it fails closed: `Authorization: opaque_tok`,
-//!   `Authorization=opaque_tok`, `{"authorization": "short_tok"}`, and
-//!   `Authorization: CustomScheme secret-value` all mask whole. On a bare
-//!   value, an unknown scheme token followed by a quoted or comma-chained
-//!   RFC 9110 `#auth-param` list (`Authorization: Signature id="abc",mac="SECRET"`,
-//!   `Authorization: Signature id=abc, mac=SECRET`,
-//!   `Authorization: CustomScheme token="SECRET"`, or a malformed/desynced
-//!   parameter list) masks whole to `***` (respecting bare-`=` `&` outside
-//!   quotes), whereas a single unquoted `name=value` with no comma preserves
-//!   trailing logfmt fields (`Authorization: opaque_tok status=500` ->
-//!   `Authorization: *** status=500`). There is no exemption for an unknown
-//!   `<word> ***` either, so `Authorization: my_secret_token ***` becomes
-//!   `Authorization: ***`. A bare value no scheme vouches for runs to the
-//!   earliest strict terminator: a real or literal `\r`/`\n` or end of text, `&`, an
+//!   one-round value fixed point.
+//!
+//!   A bare value that opens with any other `tchar` scheme word followed by
+//!   horizontal whitespace is an unknown scheme, and the credential after that
+//!   word masks while a later logfmt field or recognized anchor survives:
+//!   `Authorization: CustomScheme token=secret`,
+//!   `Authorization: CustomScheme k1, k2`, and
+//!   `Authorization: CustomScheme k1, token=secret` become
+//!   `Authorization: ***`, while
+//!   `Authorization: CustomScheme token=secret status=200` becomes
+//!   `Authorization: *** status=200` and
+//!   `Authorization: CustomScheme k1, status=200 request_id=abc` becomes
+//!   `Authorization: *** request_id=abc`. A single unquoted `name=value` in
+//!   that first slot is credential material too, so
+//!   `Authorization: opaque_tok status=500` becomes `Authorization: ***`, and a
+//!   credential that is not a parameter at all, such as
+//!   `Authorization: CustomScheme secret-value`, masks whole as well, while a
+//!   recognized anchor in that slot stays with its own lane
+//!   (`Authorization: opaque_tok Cookie: sid=1` ->
+//!   `Authorization: *** Cookie: sid=1`). The scheme scan excludes `'` and
+//!   `&` so an enclosing Python/repr quote or a flattened query field keeps
+//!   its boundary, and it never consumes an inline header or PEM anchor
+//!   (`Authorization: opaque_tok|-----BEGIN RSA PRIVATE KEY-----`), so the
+//!   anchor keeps its own lane. A comma-only value such as
+//!   `Authorization: ,,` carries no credential and stays unchanged.
+//!
+//!   A value that opens with no scheme word followed by horizontal
+//!   whitespace, such as `Authorization: opaque_tok`,
+//!   `Authorization=opaque_tok`, or `{"authorization": "short_tok"}`, masks
+//!   whole and runs to the earliest strict terminator: a real or literal
+//!   `\r`/`\n` or end of text, `&`, an
 //!   unquoted structural closer (`)]}>"'`, unless opening a quoted or
-//!   closer-led credential), a following `[ \t]+name[ \t]*=`, a known header or
+//!   closer-led credential), a following nonempty `[ \t]+name[ \t]*=value`
+//!   field, a known header or
 //!   key anchor (`Cookie:`, `Set-Cookie:`, `Authorization:`, `x-api-key:`,
 //!   etc.) or PEM `-----BEGIN ` header after any non-word/non-`-` separator or
 //!   whitespace, or a trailing `,`/`;` before Python whitespace, `&`, or end of
@@ -301,6 +317,11 @@
 //!   line end when unclosed; an empty or whitespace-only value is not a mask,
 //!   and an exact `***` or a correlation token is preserved. A leading redacted
 //!   prefix at a clean boundary also survives while the remaining value masks.
+//!   There is no exemption for an unknown `<word> ***`:
+//!   `Authorization: my_secret_token ***` becomes `Authorization: ***`.
+//!   A `=`-padding-shaped `name` never ends a value, so `Authorization: ) abc==`,
+//!   `Authorization: &abc==`, `Authorization: *** abc==`, and
+//!   `Authorization: Bearer abcdef123456)abc==` mask the padded token.
 //!   Strictly O(N). The disclosed tradeoff: an unrecognized scheme word is
 //!   credential material, so `authorization: granted` becomes
 //!   `authorization: ***`.
@@ -3945,7 +3966,7 @@ fn strict_frame_run_glued_content_start(
         Some(c)
             if !is_python_space(c)
                 && !is_strict_anchor_at(bytes, i)
-                && !is_strict_eq_field_at(bytes, i) =>
+                && !is_strict_nonempty_eq_field_at(text, i) =>
         {
             Some(i)
         }
@@ -4059,7 +4080,7 @@ fn is_empty_outer_frame_at(text: &str, pos: usize, query_field: bool) -> bool {
             query_field
                 || is_leading_closer_empty_after(text, pos + 1)
                 || is_strict_anchor_at(bytes, pos + 1)
-                || is_strict_eq_field_at(bytes, pos + 1)
+                || is_strict_nonempty_eq_field_at(text, pos + 1)
         }
         Some(b')' | b']' | b'}' | b'>') => {
             is_leading_closer_empty_after(text, pos + 1) || is_strict_anchor_at(bytes, pos + 1)
@@ -4068,29 +4089,63 @@ fn is_empty_outer_frame_at(text: &str, pos: usize, query_field: bool) -> bool {
     }
 }
 
-/// If `value_start` opens with an RFC 9110 unknown scheme token
-/// (`[A-Za-z][A-Za-z0-9._-]*`) followed by horizontal whitespace, return the
-/// byte offset of the first parameter byte after that whitespace.
+/// Whether `b` is an RFC 9110 `tchar`. The unknown-scheme scan further
+/// excludes `'` and `&`, which frame an enclosing Python/repr string or a
+/// flattened query field.
+fn is_auth_tchar_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// The scheme end and credential start of a bare value that opens with an
+/// unknown RFC 9110 scheme, or `None` when it does not.
 ///
-/// The leading ASCII letter naturally excludes `***`, and the token class
-/// excludes `~` so a `<head>~<12-hex>` correlation token never enters the
-/// `#auth-param` branch.
-fn unknown_auth_scheme_param_start(text: &str, value_start: usize) -> Option<usize> {
+/// The scheme is one or more `tchar` bytes except `'` and `&`, followed by SP
+/// or HTAB. Excluding `'` keeps an enclosing Python/repr quote intact
+/// (`Error('failed Authorization: opaque_tok' status=200)`), and excluding `&`
+/// keeps a flattened query or empty-closer boundary (`Authorization: &
+/// status=200`, `Authorization=foo&bar token=secret`). An already-redacted
+/// `***` or correlation token and an inline `-----BEGIN ` header never enter
+/// this mode, and a non-word scheme byte glued to a recognized header or PEM
+/// anchor ends it so `opaque_tok|-----BEGIN RSA PRIVATE KEY-----` keeps its
+/// header for its own lane.
+fn unknown_auth_scheme_credential_start(text: &str, value_start: usize) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
-    if !bytes.get(value_start).is_some_and(u8::is_ascii_alphabetic) {
+    if strict_preserved_prefix_end(text, value_start).is_some()
+        || bytes[value_start..].starts_with(b"-----BEGIN ")
+    {
         return None;
     }
-    let mut scheme_end = value_start + 1;
-    while bytes
-        .get(scheme_end)
-        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
+    let mut scheme_end = value_start;
+    while let Some(&b) = bytes.get(scheme_end) {
+        if !is_auth_tchar_byte(b) || b == b'\'' || b == b'&' {
+            break;
+        }
+        if !is_ascii_word_byte(b) && b != b'-' && is_strict_anchor_at(bytes, scheme_end + 1) {
+            return None;
+        }
         scheme_end += 1;
     }
-    if !matches!(bytes.get(scheme_end), Some(b' ' | b'\t')) {
+    if scheme_end == value_start || !matches!(bytes.get(scheme_end), Some(b' ' | b'\t')) {
         return None;
     }
-    Some(skip_hspace(bytes, scheme_end))
+    Some((scheme_end, skip_hspace(bytes, scheme_end)))
 }
 
 /// Drop a span that is empty or that would re-mask the already-masked `***`,
@@ -4259,51 +4314,89 @@ fn mask_header_lane_edits(
 /// at the RFC 9110 single-credential boundary, so trailing log prose survives
 /// while nested schemes and malformed quoted or closer-led values fail closed;
 /// an unknown or absent scheme masks whole to `***` (including unknown-scheme
-/// `#auth-param` lists such as `Signature` or `CustomScheme`). See
-/// [`strict_opaque_value`] for the bare-value terminators.
+/// `#auth-param` lists such as `Signature` or `CustomScheme`) and keeps only a
+/// later logfmt field or a recognized header/PEM anchor that follows the
+/// credential. See [`strict_auth_value`] and [`strict_opaque_value`] for the
+/// value grammar.
 fn mask_auth_headers_strict_edits(text: &str) -> Vec<(usize, usize)> {
     mask_header_lane_edits(text, &AUTH_HEADER_NAMES, strict_auth_value, None)
 }
 
-/// The credential span of a strict auth-header value: known schemes delegate
-/// to [`known_scheme_credential`] in [`KnownSchemeBareMode::Strict`], bare
-/// unknown-scheme `#auth-param` lists (comma-chained, quoted, or malformed)
-/// mask whole from `value_start`, and everything else delegates to
-/// [`strict_opaque_value`].
+/// The credential span of a strict auth-header value: a known scheme delegates
+/// to [`known_scheme_credential`] in [`KnownSchemeBareMode::Strict`], a bare
+/// unknown scheme resolves its credential against the `#auth-param` grammar so
+/// a secret parameter or list element masks while a later field survives, and
+/// everything else delegates to [`strict_opaque_value`].
 fn strict_auth_value(
     text: &str,
     value_start: usize,
     frame: AuthValueFrame,
 ) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
     if let Some(scheme_end) = AUTH_HEADER_SCHEMES
         .iter()
         .find_map(|scheme| starts_with_ascii_ci(text, value_start, scheme.as_bytes()))
-        && matches!(text.as_bytes().get(scheme_end), Some(b' ' | b'\t'))
+        && matches!(bytes.get(scheme_end), Some(b' ' | b'\t'))
     {
         return known_scheme_credential(text, scheme_end, frame, KnownSchemeBareMode::Strict);
     }
     if let AuthValueFrame::Bare { query_field } = frame
-        && let Some(param_start) = unknown_auth_scheme_param_start(text, value_start)
+        && let Some((scheme_end, credential_start)) =
+            unknown_auth_scheme_credential_start(text, value_start)
     {
-        match classify_auth_param_start(text, param_start) {
-            AuthParamStart::Malformed(pos) => {
-                return checked_auth_span(
-                    text,
-                    (
-                        value_start,
-                        auth_bare_fail_closed_end(text, pos, query_field),
-                    ),
-                );
-            }
-            AuthParamStart::Valid => {
-                let (end, saw_comma_or_quote) =
-                    auth_param_list_end_detailed(text, param_start, query_field);
-                if saw_comma_or_quote {
-                    return checked_auth_span(text, (value_start, end));
-                }
-            }
-            AuthParamStart::NotParam => {}
+        if matches!(bytes.get(credential_start), None | Some(b'\r' | b'\n')) {
+            return checked_auth_span(text, (value_start, credential_start));
         }
+        let anchor = is_strict_anchor_at(bytes, credential_start);
+        // A `=` glued to the `name` and followed by a spaced value is the shape
+        // a padded `token68` takes before log prose (`YWJjZGVm== value`), so it
+        // fails closed rather than being read as a field or `#auth-param`.
+        let padding = is_glued_eq_padding_before_hspace(text, credential_start);
+        if !(padding && !anchor) {
+            match classify_auth_param_start(text, credential_start) {
+                AuthParamStart::Malformed(pos) => {
+                    return checked_auth_span(
+                        text,
+                        (
+                            value_start,
+                            auth_bare_fail_closed_end(text, pos, query_field),
+                        ),
+                    );
+                }
+                AuthParamStart::Valid => {
+                    let (end, saw_comma_or_quote) =
+                        auth_param_list_end_detailed(text, credential_start, query_field);
+                    // A parameter list, or any non-anchor parameter, is the
+                    // unknown scheme's own credential. A lone anchored
+                    // parameter (`Authorization=Bearer secret`) is the next
+                    // lane's field, so the opaque walk stops before it.
+                    if saw_comma_or_quote || !anchor {
+                        // The parameter parser stops before trailing whitespace.
+                        // Resume the strict walk so a non-field suffix masks in
+                        // this same round while a real field still survives.
+                        let end = strict_value_end_scan(
+                            text,
+                            end,
+                            StrictCommaMode::UnknownSchemeOwsList,
+                            query_field,
+                        );
+                        return checked_auth_span(text, (value_start, end));
+                    }
+                    return strict_opaque_value(text, value_start, frame);
+                }
+                AuthParamStart::NotParam => {}
+            }
+        }
+        if anchor {
+            return checked_auth_span(text, (value_start, scheme_end));
+        }
+        let end = strict_bare_content_end_with_mode(
+            text,
+            credential_start,
+            query_field,
+            StrictCommaMode::UnknownSchemeOwsList,
+        );
+        return checked_auth_span(text, (value_start, end));
     }
     strict_opaque_value(text, value_start, frame)
 }
@@ -4311,9 +4404,10 @@ fn strict_auth_value(
 /// The strict value span of a header value no scheme vouches for.
 ///
 /// A quoted frame masks whole up to its closer and fails closed to the
-/// line/record end when the closer never arrives. A bare value masks from its
-/// first byte to the earliest strict terminator, because nothing in an unknown
-/// or absent scheme says where the credential ends. Both arms skip an empty or
+/// line/record end when the closer never arrives. A bare value walks the
+/// RFC 9110 comma-OWS list under [`StrictCommaMode::CommaOwsList`] and masks
+/// from its first byte to the value's end, because nothing in an unknown or
+/// absent scheme says where the credential stops. Both arms skip an empty or
 /// whitespace-only value, and both leave an already-masked `***` and a
 /// `scrub_secrets` correlation token verbatim (the latter through
 /// [`except_correlation_tokens`]), so the lane is a value fixed point.
@@ -4323,7 +4417,9 @@ fn strict_opaque_value(
     frame: AuthValueFrame,
 ) -> Option<(usize, usize)> {
     match frame {
-        AuthValueFrame::Bare { query_field } => strict_bare_value(text, value_start, query_field),
+        AuthValueFrame::Bare { query_field } => {
+            strict_comma_ows_list_value(text, value_start, query_field)
+        }
         AuthValueFrame::Quoted(_)
         | AuthValueFrame::EscapedQuoted(_)
         | AuthValueFrame::WrapperQuoted(_) => {
@@ -4340,36 +4436,20 @@ fn strict_opaque_value(
 ///
 /// `RecordTail` is the strict lanes' original rule: a comma ends the value
 /// only when followed by a record tail or recognized anchor (otherwise it is
-/// value content). `ApiKeyOwsList` is the `api_key_headers` lane's rule: a
-/// comma followed by RFC 9110 OWS (SP or HTAB) separates two values of one
-/// header, so the credential continues into the next list element. Quoted,
-/// escaped-quoted, and wrapper-quoted frames keep the strict walk in both
-/// modes, because their closer, not a comma, is the value boundary.
+/// value content). `CommaOwsList` is the scheme-less fail-closed value's rule
+/// (the `api_key_headers` lane and a bare value no scheme vouches for): a
+/// comma followed by RFC 9110 OWS separates two values of one header, so the
+/// credential continues into the next list element. `UnknownSchemeOwsList`
+/// additionally treats a following `#auth-param` list separator as belonging to
+/// the unknown scheme's credential, so `CustomScheme k1, token=secret` masks
+/// whole while a later logfmt field still survives. Quoted, escaped-quoted, and
+/// wrapper-quoted frames keep the strict walk in every mode, because their
+/// closer, not a comma, is the value boundary.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StrictCommaMode {
     RecordTail,
-    ApiKeyOwsList,
-}
-
-/// The credential span of one `api_key_headers` value: a bare value walks the
-/// RFC 9110 comma-OWS list under [`StrictCommaMode::ApiKeyOwsList`], while
-/// every quoted frame delegates to [`strict_opaque_value`] unchanged.
-fn api_key_opaque_value(
-    text: &str,
-    value_start: usize,
-    frame: AuthValueFrame,
-) -> Option<(usize, usize)> {
-    match frame {
-        AuthValueFrame::Bare { query_field } => strict_bare_value_with_mode(
-            text,
-            value_start,
-            query_field,
-            StrictCommaMode::ApiKeyOwsList,
-        ),
-        AuthValueFrame::Quoted(_)
-        | AuthValueFrame::EscapedQuoted(_)
-        | AuthValueFrame::WrapperQuoted(_) => strict_opaque_value(text, value_start, frame),
-    }
+    CommaOwsList,
+    UnknownSchemeOwsList,
 }
 
 /// Mask the six `*api-key`/`api_key` header values. The names are separate
@@ -4378,7 +4458,7 @@ fn api_key_opaque_value(
 /// [`strict_opaque_value`]'s scheme-less grammar with comma-OWS list
 /// continuation in bare frames.
 fn mask_api_key_headers_edits(text: &str) -> Vec<(usize, usize)> {
-    mask_header_lane_edits(text, &API_KEY_HEADER_NAMES, api_key_opaque_value, None)
+    mask_header_lane_edits(text, &API_KEY_HEADER_NAMES, strict_opaque_value, None)
 }
 
 /// The API-key edits and the subset that came from bare frames. Only the bare
@@ -4387,12 +4467,7 @@ fn mask_api_key_headers_edits_with_bare_spans(
     text: &str,
     bare: &mut Vec<(usize, usize)>,
 ) -> Vec<(usize, usize)> {
-    mask_header_lane_edits(
-        text,
-        &API_KEY_HEADER_NAMES,
-        api_key_opaque_value,
-        Some(bare),
-    )
+    mask_header_lane_edits(text, &API_KEY_HEADER_NAMES, strict_opaque_value, Some(bare))
 }
 
 fn mask_api_key_headers(text: &str) -> Cow<'_, str> {
@@ -4421,7 +4496,8 @@ fn api_key_exempt_element_spans(
             if bytes[i] == b','
                 // An odd backslash run makes the comma escaped value content.
                 && !has_odd_preceding_backslashes_since(bytes, i, span.0)
-                && let Some(next) = api_key_comma_continuation(text, i)
+                && let Some(next) =
+                    comma_ows_list_continuation(text, i, StrictCommaMode::CommaOwsList)
                 && next <= span.1
             {
                 if let Some(element) = checked_api_key_element_span(text, (element_start, i))
@@ -4452,7 +4528,7 @@ fn checked_api_key_element_span(text: &str, span: (usize, usize)) -> Option<(usi
     {
         None
     } else {
-        checked_api_key_list_span(text, span)
+        checked_comma_ows_list_span(text, span)
     }
 }
 
@@ -4469,12 +4545,6 @@ const API_KEY_HEADER_NAMES: [&str; 6] = [
     "api-key",
     "api_key",
 ];
-
-/// The bare strict value span under [`StrictCommaMode::RecordTail`], the rule
-/// every lane but `api_key_headers` uses.
-fn strict_bare_value(text: &str, value_start: usize, query_field: bool) -> Option<(usize, usize)> {
-    strict_bare_value_with_mode(text, value_start, query_field, StrictCommaMode::RecordTail)
-}
 
 /// The end of an already-redacted value prefix at `start`: an exact `***` or
 /// a `scrub_secrets` correlation token that closes at a value boundary, so it
@@ -4495,46 +4565,47 @@ fn strict_preserved_prefix_end(text: &str, start: usize) -> Option<usize> {
 /// Whether `slice` holds no credential at all, only list separators and
 /// whitespace, so masking it would fabricate a `***` and change a comma-only
 /// value on the first round.
-fn is_api_key_empty_span(slice: &str) -> bool {
+fn is_comma_ows_empty_span(slice: &str) -> bool {
     slice.chars().all(|c| c == ',' || is_python_space(c))
 }
 
-/// Drop an `api_key_headers` span that only covers list separators and
-/// whitespace before applying [`checked_auth_span`]'s own fixed-point rule.
-fn checked_api_key_list_span(text: &str, span: (usize, usize)) -> Option<(usize, usize)> {
-    if is_api_key_empty_span(&text[span.0..span.1]) {
+/// Drop a comma-OWS list span that only covers list separators and whitespace
+/// before applying [`checked_auth_span`]'s own fixed-point rule.
+fn checked_comma_ows_list_span(text: &str, span: (usize, usize)) -> Option<(usize, usize)> {
+    if is_comma_ows_empty_span(&text[span.0..span.1]) {
         None
     } else {
         checked_auth_span(text, span)
     }
 }
 
-/// The bare strict value span under `comma_mode`: a leading `***` or
-/// `scrub_secrets` correlation token at a clean value boundary is the
-/// already-redacted form and stays visible. A whitespace-only suffix or outer
-/// frame closer stays unchanged; otherwise the clean boundary stays and the
-/// remaining value masks to its earliest terminator (including credentials
+/// The bare strict value span of a header value no scheme vouches for: a
+/// leading `***` or `scrub_secrets` correlation token at a clean value boundary
+/// is the already-redacted form and stays visible. A whitespace-only suffix or
+/// outer frame closer stays unchanged; otherwise the clean boundary stays and
+/// the remaining value masks to its earliest terminator (including credentials
 /// that open with a quote or a closer followed by value content).
 ///
-/// In [`StrictCommaMode::ApiKeyOwsList`] a preserved prefix also traverses the
-/// rest of the comma-OWS list, so trailing elements mask while the prefix and
-/// any later redacted element survive as one-round fixed points. Every step
-/// moves `start` forward, so the traversal stays O(N).
-fn strict_bare_value_with_mode(
+/// The value walks the RFC 9110 comma-OWS list of
+/// [`StrictCommaMode::CommaOwsList`], so a preserved prefix traverses the rest
+/// of the list and trailing elements mask while the prefix and any later
+/// redacted element survive as one-round fixed points. Every step moves `start`
+/// forward, so the traversal stays O(N).
+fn strict_comma_ows_list_value(
     text: &str,
     value_start: usize,
     query_field: bool,
-    comma_mode: StrictCommaMode,
 ) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut start = strict_preserved_prefix_end(text, value_start).unwrap_or(value_start);
-    if start > value_start && comma_mode == StrictCommaMode::ApiKeyOwsList {
+    if start > value_start {
         loop {
             let after_ws = skip_hspace(bytes, start);
             if bytes.get(after_ws) != Some(&b',') {
                 break;
             }
-            let next_elem = api_key_comma_continuation(text, after_ws)?;
+            let next_elem =
+                comma_ows_list_continuation(text, after_ws, StrictCommaMode::CommaOwsList)?;
             if bytes.get(next_elem) == Some(&b',') {
                 // An empty RFC 9110 list element: advance to its comma so the
                 // next element is classified on the next iteration.
@@ -4545,8 +4616,9 @@ fn strict_bare_value_with_mode(
                 start = next_end;
                 continue;
             }
-            let end = strict_value_end_with_mode(text, next_elem, comma_mode);
-            return checked_api_key_list_span(text, (next_elem, end));
+            let end =
+                strict_value_end_scan(text, next_elem, StrictCommaMode::CommaOwsList, query_field);
+            return checked_comma_ows_list_span(text, (next_elem, end));
         }
     }
     let end = if start > value_start {
@@ -4555,20 +4627,21 @@ fn strict_bare_value_with_mode(
         // that does not open a field or header anchor still checks for a
         // trailing quoted or closer-led credential suffix.
         match bytes.get(start) {
-            Some(b' ' | b'\t') if !is_strict_field_start(bytes, start) => {
+            Some(b' ' | b'\t') if !is_strict_field_start(text, start) => {
                 let tail_start = skip_hspace(bytes, start);
-                strict_bare_content_end_with_mode(text, tail_start, query_field, comma_mode)
+                strict_bare_content_end_with_mode(
+                    text,
+                    tail_start,
+                    query_field,
+                    StrictCommaMode::CommaOwsList,
+                )
             }
-            _ => strict_value_end_with_mode(text, start, comma_mode),
+            _ => strict_value_end_scan(text, start, StrictCommaMode::CommaOwsList, query_field),
         }
     } else {
-        strict_bare_content_end_with_mode(text, start, query_field, comma_mode)
+        strict_bare_content_end_with_mode(text, start, query_field, StrictCommaMode::CommaOwsList)
     };
-    let empty = match comma_mode {
-        StrictCommaMode::RecordTail => text[start..end].chars().all(is_python_space),
-        StrictCommaMode::ApiKeyOwsList => is_api_key_empty_span(&text[start..end]),
-    };
-    if empty {
+    if is_comma_ows_empty_span(&text[start..end]) {
         return None;
     }
     if start > value_start && start < end {
@@ -4578,10 +4651,7 @@ fn strict_bare_value_with_mode(
         // (and would destroy) a preserved correlation token.
         start += text[start..].chars().next().map_or(1, char::len_utf8);
     }
-    match comma_mode {
-        StrictCommaMode::RecordTail => checked_auth_span(text, (start, end)),
-        StrictCommaMode::ApiKeyOwsList => checked_api_key_list_span(text, (start, end)),
-    }
+    checked_comma_ows_list_span(text, (start, end))
 }
 
 /// The exclusive end of bare strict value content starting at `start`:
@@ -4601,26 +4671,44 @@ fn strict_bare_content_end_with_mode(
     match bytes.get(start) {
         None | Some(b'\r' | b'\n') => start,
         Some(&quote @ (b'"' | b'\'')) => {
-            if is_leading_quote_empty_after(text, start + 1, quote) {
+            // Unknown schemes recheck an empty-looking frame with the
+            // known-scheme predicate so a quote or closer run with a glued
+            // credential suffix is not mistaken for an empty outer frame.
+            // The leading predicate still rejects field-shaped unclosed
+            // content before that recheck.
+            let empty = is_leading_quote_empty_after(text, start + 1, quote)
+                && (comma_mode != StrictCommaMode::UnknownSchemeOwsList
+                    || is_strict_known_scheme_quote_empty(
+                        text,
+                        start + 1,
+                        AuthValueFrame::Quoted(quote),
+                        query_field,
+                    ));
+            if empty {
                 return start;
             }
             let (closer, closed) =
                 auth_quote_closer(text, start + 1, AuthValueFrame::Quoted(quote));
-            if closed && is_auth_param_quoted_tail_boundary(text, closer + 1) {
-                strict_value_end_with_mode(text, closer + 1, comma_mode)
-            } else {
-                strict_value_end_with_mode(text, start + 1, comma_mode)
-            }
+            // A closed quote owns everything through its closer: whether the
+            // closer sits at a clean tail boundary or has credential content
+            // glued to it, the value resumes after the closer. That masks a
+            // desynchronized tail (`CustomScheme "a"secret`) instead of
+            // leaking it, while an enclosing JSON or repr quote still ends the
+            // scan, and a following field still survives. An unclosed quote
+            // resumes after the opening quote and fails closed to the record
+            // end.
+            let scan_from = if closed { closer + 1 } else { start + 1 };
+            strict_value_end_scan(text, scan_from, comma_mode, query_field)
         }
         Some(b'&') => {
             if query_field
                 || is_leading_closer_empty_after(text, start + 1)
                 || is_strict_anchor_at(bytes, start + 1)
-                || is_strict_eq_field_at(bytes, start + 1)
+                || is_strict_nonempty_eq_field_at(text, start + 1)
             {
                 start
             } else {
-                strict_value_end_with_mode(text, start + 1, comma_mode)
+                strict_value_end_scan(text, start + 1, comma_mode, query_field)
             }
         }
         Some(b')' | b']' | b'}' | b'>') => {
@@ -4629,10 +4717,10 @@ fn strict_bare_content_end_with_mode(
             {
                 start
             } else {
-                strict_value_end_with_mode(text, start + 1, comma_mode)
+                strict_value_end_scan(text, start + 1, comma_mode, query_field)
             }
         }
-        Some(_) => strict_value_end_with_mode(text, start, comma_mode),
+        Some(_) => strict_value_end_scan(text, start, comma_mode, query_field),
     }
 }
 
@@ -4660,7 +4748,7 @@ fn is_leading_quote_empty_after(text: &str, pos: usize, quote: u8) -> bool {
     let next = skip_python_non_eol_space(text, pos + c.len_utf8());
     match text[next..].chars().next() {
         None | Some('\r' | '\n' | ',' | ';' | ':' | '&' | ')' | ']' | '}' | '>') => true,
-        Some(_) => is_strict_field_start(text.as_bytes(), next),
+        Some(_) => is_strict_field_start(text, next),
     }
 }
 
@@ -4686,7 +4774,7 @@ fn is_leading_closer_empty_after(text: &str, pos: usize) -> bool {
         None | Some('\r' | '\n' | ',' | ';' | ':' | '&' | ')' | ']' | '}' | '>' | '"' | '\'') => {
             true
         }
-        Some(_) => is_strict_field_start(text.as_bytes(), next),
+        Some(_) => is_strict_field_start(text, next),
     }
 }
 
@@ -4704,15 +4792,7 @@ fn skip_python_non_eol_space(text: &str, mut i: usize) -> usize {
 /// The exclusive end of a bare strict header value from `start` under
 /// [`StrictCommaMode::RecordTail`], the strict lanes' original comma rule.
 fn strict_value_end(text: &str, start: usize) -> usize {
-    strict_value_end_scan(text, start, StrictCommaMode::RecordTail)
-}
-
-/// The exclusive end of a bare value from `start` under `comma_mode`.
-fn strict_value_end_with_mode(text: &str, start: usize, comma_mode: StrictCommaMode) -> usize {
-    match comma_mode {
-        StrictCommaMode::RecordTail => strict_value_end(text, start),
-        StrictCommaMode::ApiKeyOwsList => strict_value_end_scan(text, start, comma_mode),
-    }
+    strict_value_end_scan(text, start, StrictCommaMode::RecordTail, false)
 }
 
 /// The exclusive end of a bare strict header value from `start`: the earliest
@@ -4731,33 +4811,84 @@ fn strict_value_end_with_mode(text: &str, start: usize, comma_mode: StrictCommaM
 /// walk over the value, so the scan is O(N) and a rejected candidate never
 /// re-reads another's bytes.
 ///
-/// A comma is the one byte `comma_mode` changes: `RecordTail` ends the value at
-/// record punctuation, while `ApiKeyOwsList` follows an RFC 9110 list
-/// separator into the next element. Either way each comma is classified once
-/// and the cursor only moves forward.
-fn strict_value_end_scan(text: &str, start: usize, comma_mode: StrictCommaMode) -> usize {
+/// `comma_mode` changes comma handling and, for `UnknownSchemeOwsList`, the
+/// treatment of structural terminators: `RecordTail` ends the value at record
+/// punctuation, while the list modes follow an RFC 9110 list separator into the
+/// next element. The unknown-scheme mode hands a following `#auth-param`
+/// element to the parameter-list parser and continues across a quote, `&`, or
+/// closer with glued credential content, but still stops at a clean outer
+/// boundary. Each comma is classified once and the cursor only moves forward.
+fn strict_value_end_scan(
+    text: &str,
+    start: usize,
+    comma_mode: StrictCommaMode,
+    query_field: bool,
+) -> usize {
     let bytes = text.as_bytes();
     let limit = bytes.len();
     let mut i = start;
     while i < limit {
         match bytes[i] {
-            b'\r' | b'\n' | b'&' | b')' | b']' | b'}' | b'>' | b'"' | b'\'' => return i,
+            b'\r' | b'\n' => return i,
+            b'&' | b')' | b']' | b'}' | b'>' => {
+                if comma_mode == StrictCommaMode::UnknownSchemeOwsList
+                    && let Some(content) =
+                        strict_frame_run_glued_content_start(text, i, query_field)
+                {
+                    i = content;
+                    continue;
+                }
+                return i;
+            }
+            b'"' | b'\'' => {
+                if comma_mode == StrictCommaMode::UnknownSchemeOwsList
+                    && !is_strict_outer_quote_closer(text, i + 1, query_field)
+                {
+                    i += 1;
+                    continue;
+                }
+                return i;
+            }
             b',' => match comma_mode {
                 StrictCommaMode::RecordTail => {
                     if is_strict_record_tail(text, i + 1) || is_strict_anchor_at(bytes, i + 1) {
                         return i;
                     }
                 }
-                StrictCommaMode::ApiKeyOwsList => match api_key_comma_continuation(text, i) {
-                    Some(next) => {
-                        i = next;
-                        continue;
+                StrictCommaMode::CommaOwsList | StrictCommaMode::UnknownSchemeOwsList => {
+                    match comma_ows_list_continuation(text, i, comma_mode) {
+                        Some(next) => {
+                            if comma_mode == StrictCommaMode::UnknownSchemeOwsList
+                                && !is_glued_eq_padding_before_hspace(text, next)
+                                && !is_strict_anchor_at(bytes, next)
+                            {
+                                // A comma-introduced `#auth-param` belongs to
+                                // the unknown scheme's credential, so the
+                                // parameter-list parser owns the rest of the
+                                // list: masking its end keeps a later logfmt
+                                // field while a secret parameter never leaks.
+                                match classify_auth_param_start(text, next) {
+                                    AuthParamStart::Valid => {
+                                        // Resume at the parsed end: a non-field
+                                        // suffix is credential material too.
+                                        i = auth_param_list_end(text, next, query_field);
+                                        continue;
+                                    }
+                                    AuthParamStart::Malformed(pos) => {
+                                        return auth_bare_fail_closed_end(text, pos, query_field);
+                                    }
+                                    AuthParamStart::NotParam => {}
+                                }
+                            }
+                            i = next;
+                            continue;
+                        }
+                        // Not a list separator: the comma is record punctuation,
+                        // so the span ends here without rewinding the OWS before
+                        // it, which keeps the original span geometry.
+                        None => return i,
                     }
-                    // Not a list separator: the comma is record punctuation, so
-                    // the span ends here without rewinding the OWS before it,
-                    // which keeps the original span geometry.
-                    None => return i,
-                },
+                }
             },
             b';' => {
                 if is_strict_record_tail(text, i + 1) || is_strict_anchor_at(bytes, i + 1) {
@@ -4765,7 +4896,7 @@ fn strict_value_end_scan(text: &str, start: usize, comma_mode: StrictCommaMode) 
                 }
             }
             b' ' | b'\t' => {
-                if is_strict_field_start(bytes, i) {
+                if is_strict_field_start(text, i) {
                     return i;
                 }
                 i = skip_hspace(bytes, i);
@@ -4824,17 +4955,24 @@ fn strict_value_end_scan(text: &str, start: usize, comma_mode: StrictCommaMode) 
 }
 
 /// The first byte of the list element after the comma at `comma_pos` when
-/// that comma is an RFC 9110 list separator in `api_key_headers`, or `None`
-/// when the comma is record punctuation.
+/// that comma continues the value under `comma_mode`, or `None` when the comma
+/// is record punctuation.
 ///
 /// A compact comma (no OWS after it) keeps the strict walk's fail-closed
 /// rule: a record tail or an anchor on the next byte ends the value. A comma
 /// followed by OWS is a list separator unless the next element is a terminator
-/// or a construct this lane must leave to its owning rule: a closer or quote, a
+/// or a construct the walk must leave to its owning rule: a closer or quote, a
 /// backslash-escaped terminator, a non-word separator glued to a header/PEM
-/// anchor, a header/PEM anchor itself, or a `name=` field. Either way the scan
-/// reports the first element byte and never rewinds, so the walk stays linear.
-fn api_key_comma_continuation(text: &str, comma_pos: usize) -> Option<usize> {
+/// anchor, or a header/PEM anchor itself. `CommaOwsList` additionally leaves a
+/// nonempty `name=value` field to the logfmt lane, while
+/// `UnknownSchemeOwsList` treats that same shape as the unknown scheme's own
+/// `#auth-param`. Either way the scan reports the first element byte and never
+/// rewinds, so the walk stays linear.
+fn comma_ows_list_continuation(
+    text: &str,
+    comma_pos: usize,
+    comma_mode: StrictCommaMode,
+) -> Option<usize> {
     let bytes = text.as_bytes();
     let next = skip_hspace(bytes, comma_pos + 1);
     if is_strict_record_tail(text, next) || is_strict_anchor_at(bytes, next) {
@@ -4861,19 +4999,24 @@ fn api_key_comma_continuation(text: &str, comma_pos: usize) -> Option<usize> {
         {
             None
         }
-        Some(_) if is_api_key_list_eq_field_at(text, next) => None,
+        Some(_)
+            if comma_mode == StrictCommaMode::CommaOwsList
+                && is_strict_nonempty_eq_field_at(text, next) =>
+        {
+            None
+        }
         Some(_) => Some(next),
     }
 }
 
-/// Whether `pos` opens a nonempty logfmt `name=value` field after comma-OWS,
-/// rather than an empty or `=`/`==`-padding-shaped credential element.
+/// Whether `pos` opens a nonempty logfmt `name=value` field, rather than an
+/// empty or `=`/`==`-padding-shaped token that only looks like one.
 ///
 /// The value has to be attached for a glued field (`foo=`, `YWJjZGVm=`, and
-/// `k2==` fail closed and mask as credential material), while a spaced field
+/// `k2==` are credential material and not boundaries), while a spaced field
 /// (`status = 200`) skips the horizontal whitespace after `=` and still needs
-/// a nonempty value, so `status = ` stays credential material.
-fn is_api_key_list_eq_field_at(text: &str, pos: usize) -> bool {
+/// a nonempty value, so `status = ` is credential material too.
+fn is_strict_nonempty_eq_field_at(text: &str, pos: usize) -> bool {
     let bytes = text.as_bytes();
     let Some((name, after)) = strict_field_name_and_after(bytes, pos) else {
         return false;
@@ -4937,10 +5080,33 @@ fn strict_field_name_and_after(bytes: &[u8], name_start: usize) -> Option<(&[u8]
     Some((&bytes[name_start..j], skip_hspace(bytes, j)))
 }
 
-/// Whether `pos` opens an unquoted `name[ \t]*=` field.
-fn is_strict_eq_field_at(bytes: &[u8], pos: usize) -> bool {
-    strict_field_name_and_after(bytes, pos)
-        .is_some_and(|(_, after)| bytes.get(after) == Some(&b'='))
+/// Whether `pos` opens a `name=` token whose glued `=` is `token68` padding
+/// followed by spaced log prose rather than a field separator: the `=` must sit
+/// directly after the name, then SP or HTAB, then a non-horizontal-whitespace
+/// byte that is neither a `,` nor an opening quote frame.
+///
+/// This is the shape a padded credential takes when it runs into the next log
+/// field (`YWJjZGVm== value`), which must fail closed instead of being read as
+/// a `#auth-param` or a following field. A genuine glued field (`status=200`),
+/// a spaced field (`status = 200`), and a token68 padding run with nothing
+/// after it are not padding.
+fn is_glued_eq_padding_before_hspace(text: &str, pos: usize) -> bool {
+    let bytes = text.as_bytes();
+    let Some((name, after)) = strict_field_name_and_after(bytes, pos) else {
+        return false;
+    };
+    if after != pos + name.len() || bytes.get(after) != Some(&b'=') {
+        return false;
+    }
+    if !matches!(bytes.get(after + 1), Some(b' ' | b'\t')) {
+        return false;
+    }
+    let value_start = skip_hspace(bytes, after + 1);
+    match bytes.get(value_start) {
+        None | Some(b',' | b'"' | b'\'') => false,
+        Some(b'\\') => !matches!(bytes.get(value_start + 1), Some(b'"' | b'\'')),
+        Some(_) => !matches!(text[value_start..].chars().next(), Some(c) if is_python_space(c)),
+    }
 }
 
 /// Whether `pos` opens a recognized header/key anchor owned by this module or
@@ -4975,7 +5141,9 @@ fn is_strict_anchor_at(bytes: &[u8], pos: usize) -> bool {
 /// Whether the horizontal-whitespace run at `i` opens a following boundary
 /// that a bare strict value must stop before:
 ///
-/// * a `name =` field (`[ \t]+` `[A-Za-z0-9][A-Za-z0-9_.-]*` `[ \t]*` `=`),
+/// * a nonempty `name = value` field (`[ \t]+` `[A-Za-z0-9][A-Za-z0-9_.-]*`
+///   `[ \t]*=`, with a real value attached so `abc==` and `foo=` stay
+///   credential material),
 /// * a colon-delimited header/key anchor owned by this module
 ///   (`Authorization:`, `Proxy-Authorization:`, `Cookie:`, `Set-Cookie:`,
 ///   `x-api-key:`, `access_token:`, etc.), so a strict value never overwrites
@@ -4983,7 +5151,8 @@ fn is_strict_anchor_at(bytes: &[u8], pos: usize) -> bool {
 /// * a PEM `-----BEGIN ` block header, so a single-line strict mask never
 ///   destroys the opening marker and leaves a multi-line private key body
 ///   unmasked.
-fn is_strict_field_start(bytes: &[u8], i: usize) -> bool {
+fn is_strict_field_start(text: &str, i: usize) -> bool {
+    let bytes = text.as_bytes();
     let name_start = skip_hspace(bytes, i);
     if bytes[name_start..].starts_with(b"-----BEGIN ") {
         return true;
@@ -4992,7 +5161,10 @@ fn is_strict_field_start(bytes: &[u8], i: usize) -> bool {
         return false;
     };
     match bytes.get(after) {
-        Some(b'=') => true,
+        // An empty recognized anchor (`x-api-key=`) still terminates the
+        // preceding value, while an empty padded token (`abc=`, `abc==`) is
+        // credential content.
+        Some(b'=') => is_strict_eq_anchor(name) || is_strict_nonempty_eq_field_at(text, name_start),
         Some(b':') => is_strict_colon_anchor(name),
         _ => false,
     }
@@ -10165,13 +10337,11 @@ mod tests {
             // A bare value stops at the next flattened field rather than at
             // the end of the line.
             (
-                "Authorization: opaque_tok status=200",
-                "Authorization: *** status=200",
+                "Authorization: opaque_tok status = 200",
+                "Authorization: ***",
             ),
-            (
-                "Authorization: opaque_tok status=500",
-                "Authorization: *** status=500",
-            ),
+            ("Authorization: opaque_tok status=200", "Authorization: ***"),
+            ("Authorization: opaque_tok status=500", "Authorization: ***"),
             (
                 r#"{"msg": "failed Authorization: opaque_tok", "level": "INFO"}"#,
                 r#"{"msg": "failed Authorization: ***", "level": "INFO"}"#,
@@ -10216,8 +10386,257 @@ mod tests {
                 "Authorization: Signature id=, mac=SECRETMARKER123",
                 "Authorization: ***",
             ),
+            // A padded `token68` is credential material on either lane, so an
+            // empty or `=`-padding-shaped `name` never terminates a value.
+            (
+                "Authorization: CustomScheme dXNlcjpwYXNz==",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme dXNlcjpwYXNz=",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme abc== (invalid)",
+                "Authorization: ***)",
+            ),
+            ("Authorization: ) abc==", "Authorization: ***"),
+            (
+                "Authorization: ) abc== status=200",
+                "Authorization: *** status=200",
+            ),
+            ("Authorization: &abc==", "Authorization: ***"),
+            (
+                "Authorization: Bearer \"unclosed abc==",
+                "Authorization: Bearer ***",
+            ),
+            (
+                "Authorization: Bearer \"unclosed abc== status=200",
+                "Authorization: Bearer *** status=200",
+            ),
+            (
+                "Authorization: Bearer abcdef123456)abc==",
+                "Authorization: Bearer ***",
+            ),
+            ("Authorization: *** abc==", "Authorization: *** ***"),
+            (
+                r#"Authorization: *** abc== msg="ok""#,
+                r#"Authorization: *** *** msg="ok""#,
+            ),
         ] {
-            assert_eq!(scrub(text, RuleSet::AUTH_HEADERS_STRICT), want, "{text:?}");
+            assert_eq!(
+                scrub_log_text_once(text, RuleSet::AUTH_HEADERS_STRICT),
+                want,
+                "one round: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn auth_headers_strict_unknown_scheme_lists_mask_whole_and_keep_trailing_logfmt() {
+        // An unknown scheme introduces one credential, so a comma-chained
+        // parameter list belongs to it and masks whole, while a logfmt field
+        // that follows the credential survives. A comma-only value has no
+        // credential and stays untouched.
+        for (text, want) in [
+            ("Authorization: CustomScheme k1, k2", "Authorization: ***"),
+            (
+                "Authorization: CustomScheme k1, token=secret",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme k1, status=200",
+                "Authorization: ***",
+            ),
+            (
+                r#"Authorization: CustomScheme k1, msg="ok""#,
+                "Authorization: ***",
+            ),
+            (
+                r#"Authorization: CustomScheme k1,msg="ok""#,
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme token=secret",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme token=secret abc==",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme k1, token=secret abc==",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization=CustomScheme k1, token=secret abc==&next=1",
+                "Authorization=***&next=1",
+            ),
+            (
+                r#"Authorization: CustomScheme token="secret" abc=="#,
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme token=secret status=200",
+                "Authorization: *** status=200",
+            ),
+            (
+                "Authorization: CustomScheme k1, status=200 request_id=abc",
+                "Authorization: *** request_id=abc",
+            ),
+            (
+                "Authorization: CustomScheme k1, k2 request_id=abc",
+                "Authorization: *** request_id=abc",
+            ),
+            ("Authorization: opaque_tok, k2", "Authorization: ***"),
+            (
+                "Authorization: ***, , k2 request_id=abc",
+                "Authorization: ***, , *** request_id=abc",
+            ),
+            // Unusual but valid `tchar` scheme words are schemes too.
+            ("Authorization: Custom! abcdef", "Authorization: ***"),
+            ("Authorization: 123 abcdef", "Authorization: ***"),
+            ("Authorization: + abcdef", "Authorization: ***"),
+            ("Authorization: ~ abcdef", "Authorization: ***"),
+            ("Authorization: ,,", "Authorization: ,,"),
+            (
+                "Authorization: opaque_tok, next=1",
+                "Authorization: ***, next=1",
+            ),
+            (
+                "Authorization: Bearer k1, k2",
+                "Authorization: Bearer ***, k2",
+            ),
+        ] {
+            assert_eq!(
+                scrub_log_text_once(text, RuleSet::AUTH_HEADERS_STRICT),
+                want,
+                "one round: {text:?}"
+            );
+            // The masked value is a one-round fixed point: the next round
+            // re-matches the same shape but emits no edit.
+            let fixed = scrub_log_text_once(want, RuleSet::AUTH_HEADERS_STRICT);
+            assert!(matches!(fixed, Cow::Borrowed(_)), "fixed point: {want:?}");
+            assert_eq!(fixed, want);
+        }
+    }
+
+    #[test]
+    fn auth_headers_strict_unknown_scheme_detection_keeps_enclosing_frames_and_anchors() {
+        // The unknown-scheme scan excludes the quote and `&` bytes that frame
+        // an enclosing Python/repr string or a flattened query field, never
+        // consumes an inline header or PEM anchor, and leaves a recognized
+        // anchor for its own lane.
+        for (text, want) in [
+            (
+                "Error('failed Authorization: opaque_tok' status=200)",
+                "Error('failed Authorization: ***' status=200)",
+            ),
+            ("Authorization: & status=200", "Authorization: & status=200"),
+            (
+                "Authorization=foo&bar token=secret",
+                "Authorization=***&bar token=secret",
+            ),
+            (
+                "Authorization: opaque_tok|-----BEGIN RSA PRIVATE KEY-----\nMIIB",
+                "Authorization: ***|-----BEGIN RSA PRIVATE KEY-----\nMIIB",
+            ),
+            (
+                "Authorization: opaque_tok Authorization=Bearer secret",
+                "Authorization: *** Authorization=Bearer ***",
+            ),
+            (
+                "Authorization: opaque_tok x-api-key=k1 k2",
+                "Authorization: *** x-api-key=k1 k2",
+            ),
+            (
+                "Authorization: CustomScheme access_token=secret",
+                "Authorization: *** access_token=secret",
+            ),
+            (
+                "Authorization: opaque_tok Cookie: sid=1",
+                "Authorization: *** Cookie: sid=1",
+            ),
+            // Preserved prefixes are the already-redacted form, not schemes.
+            (
+                "Authorization: *** status=200",
+                "Authorization: *** status=200",
+            ),
+            (
+                "Authorization: github~abc1234def56 status=200",
+                "Authorization: github~abc1234def56 status=200",
+            ),
+            // An empty recognized anchor keeps its boundary, while an empty
+            // non-anchor token is still credential material.
+            (
+                "Authorization: *** x-api-key=",
+                "Authorization: *** x-api-key=",
+            ),
+            (
+                "Authorization: opaque_tok x-api-key=",
+                "Authorization: *** x-api-key=",
+            ),
+            ("Authorization: *** abc=", "Authorization: *** ***"),
+            // A desynchronized quote owns its glued tail, while an outer JSON
+            // or repr quote still frames the record.
+            (
+                "Authorization: CustomScheme \"secret\"",
+                "Authorization: ***",
+            ),
+            ("Authorization: CustomScheme )secret", "Authorization: ***"),
+            (
+                "Authorization: CustomScheme \"a\"secret",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme \"\"secret",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme \") \"secret",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme \"\"\"secret",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme \"token=secret",
+                "Authorization: ***",
+            ),
+            ("Authorization: CustomScheme \"abc==", "Authorization: ***"),
+            (
+                "Authorization: CustomScheme \"a\"\"secret",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme token=a)secret",
+                "Authorization: ***",
+            ),
+            ("Authorization: CustomScheme abc&", "Authorization: ***&"),
+            (
+                "Authorization: CustomScheme token=\"a\"&secret",
+                "Authorization: ***",
+            ),
+            (
+                "Authorization: CustomScheme \"a\"|-----BEGIN RSA PRIVATE KEY-----\nMIIB",
+                "Authorization: ***|-----BEGIN RSA PRIVATE KEY-----\nMIIB",
+            ),
+            (
+                r#"{"msg": "failed Authorization: CustomScheme 'a'secret", "level": "INFO"}"#,
+                r#"{"msg": "failed Authorization: ***", "level": "INFO"}"#,
+            ),
+        ] {
+            assert_eq!(
+                scrub_log_text_once(text, RuleSet::AUTH_HEADERS_STRICT),
+                want,
+                "one round: {text:?}"
+            );
+            // The masked value is a one-round fixed point: the next round
+            // re-matches the same shape but emits no edit.
+            let fixed = scrub_log_text_once(want, RuleSet::AUTH_HEADERS_STRICT);
+            assert!(matches!(fixed, Cow::Borrowed(_)), "fixed point: {want:?}");
+            assert_eq!(fixed, want);
         }
     }
 
@@ -11095,8 +11514,28 @@ mod tests {
                 "x-api-key: github~abc1234def56",
                 "x-api-key: github~abc1234def56",
             ),
+            // A padded `token68` is credential material, not a boundary.
+            ("x-api-key: prefix abc==", "x-api-key: ***"),
+            ("x-api-key: prefix dXNlcjpwYXNz=", "x-api-key: ***"),
+            (
+                "x-api-key: prefix abc== status=200",
+                "x-api-key: *** status=200",
+            ),
+            (
+                "x-api-key: prefix abc== status = 200",
+                "x-api-key: *** status = 200",
+            ),
+            ("x-api-key: *** abc==", "x-api-key: *** ***"),
+            (
+                r#"x-api-key: *** abc== msg="ok""#,
+                r#"x-api-key: *** *** msg="ok""#,
+            ),
         ] {
-            assert_eq!(scrub(text, RuleSet::API_KEY_HEADERS), want, "{text:?}");
+            assert_eq!(
+                scrub_log_text_once(text, RuleSet::API_KEY_HEADERS),
+                want,
+                "one round: {text:?}"
+            );
         }
     }
 
@@ -11367,19 +11806,17 @@ mod tests {
             scrub("x-api-key: k1, k2 request_id=abc", RuleSet::ALL),
             "x-api-key: *** request_id=abc"
         );
-        // `auth_headers_strict` keeps its own comma rule byte for byte: a
-        // known scheme keeps its prefix and stops at the first comma, and an
-        // unknown scheme still masks whole.
+        // `auth_headers_strict` keeps the known-scheme single-credential
+        // boundary byte for byte, masks an unknown scheme's whole credential
+        // list, and leaves a comma-only value alone because there is no
+        // credential to redact.
         for (text, want) in [
             (
                 "Authorization: Bearer k1, k2",
                 "Authorization: Bearer ***, k2",
             ),
-            (
-                "Authorization: CustomScheme k1, k2",
-                "Authorization: ***, k2",
-            ),
-            ("Authorization: ,,", "Authorization: ***,"),
+            ("Authorization: CustomScheme k1, k2", "Authorization: ***"),
+            ("Authorization: ,,", "Authorization: ,,"),
         ] {
             assert_eq!(scrub(text, RuleSet::AUTH_HEADERS_STRICT), want, "{text:?}");
         }
